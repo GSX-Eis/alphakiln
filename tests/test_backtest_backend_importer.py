@@ -2687,3 +2687,54 @@ def test_cross_mmr_accepts_venue_level_interest() -> None:
             sess_segs={day: [(t - 1, t + 1)]},
         )
     assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH
+
+
+@pytest.mark.parametrize(
+    ("backend_id", "close_px", "exp_bid_after"),
+    [
+        (BackendId.NAUTILUS, 95.0, 94.0),
+        (BackendId.CRYPTO_PERP_NATIVE, 90.0, 95.0),
+    ],
+    ids=["nautilus_uses_close_book_at_t", "crypto_perp_native_uses_pre_close_book"],
+)
+def test_nere3239_r2_p1_1_close_liquidation_l2_cutoff_by_backend(
+    backend_id: BackendId, close_px: float, exp_bid_after: float,
+) -> None:
+    """NERE-3239 R2 P1-1: only crypto_perp_native uses t-1ns on D-close liquidation; Nautilus keeps book visible at t."""
+    from types import SimpleNamespace
+    from tools.backtest_backends.importer import L2OrderbookStream, _L2BookSnapshot, _check_fills_in_bars, _reconcile_i5
+
+    t, day = pd.Timestamp("2026-03-11T00:00:00Z").value, pd.Timedelta(days=1).value
+    s0, s1 = "2026-03-10", "2026-03-11"
+    fills = pa.Table.from_pylist([
+        dict(fill_id=f, timestamp_utc=pd.Timestamp(ns, tz="UTC"), instrument_id="SYN",
+             side=side, qty=2.0, price=px, multiplier=1.0, fee=0.0)
+        for f, ns, side, px in [
+            ("trade-open-0", t - day, "BUY", 100.0), ("liq-close-trade-1", t, "SELL", close_px),
+        ]
+    ], schema=TABLE_SCHEMAS["fills"])
+    rec = SimpleNamespace(metadata=SimpleNamespace(backend_id=backend_id), fills=fills)
+    books = {"SYN": [
+        _L2BookSnapshot(t - day, 1, ((90.0, 10.0),), ((100.0, 10.0),)),
+        _L2BookSnapshot(t, 2, ((95.0, 2.0), (94.0, 10.0)), ((96.0, 10.0),)),
+    ]}
+    sess_segs = {s0: [(t - day, t)], s1: [(t, t + day)]}
+    matched, _ = _check_fills_in_bars(
+        rec, {}, {}, sess_segs, price_eps=1e-8,
+        fill_model="l2_orderbook", allow_close_liquidation=True, l2_books=books,
+        daily_pos_by_sess={s0: {"SYN": 0.0}},
+    )
+    assert (matched[-1]["session_date"], matched[-1]["price"]) == (s0, close_px)
+
+    sig_df = pd.DataFrame([
+        {"timestamp_utc": pd.Timestamp(t, tz="UTC"), "session_id": s1, "instrument_id": "SYN", "target_weight": -0.1},
+    ])
+    dev_df, _ = _reconcile_i5(
+        sig_df, {s0: {"SYN": 0.0}, s1: {"SYN": 0.0}}, {s0: 1_000.0, s1: 1_000.0}, {},
+        exact_bars={}, bars_by_inst={}, matched_fills=matched, sess_segs=sess_segs,
+        costs_other={}, expected_sessions=[s0, s1], initial_capital=1_000.0,
+        multipliers={"SYN": 1.0}, weight_tolerance=0.01, qty_eps=1e-9,
+        fill_model="l2_orderbook", l2_stream=L2OrderbookStream(books), l2_reference_price="bbo_directional",
+        backend_id=backend_id,
+    )
+    assert float(dev_df["price"].iloc[0]) == pytest.approx(exp_bid_after)

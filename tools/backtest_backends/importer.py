@@ -1104,7 +1104,8 @@ def _check_fills_in_bars(
             else:
                 sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
             _req(sess_date is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
-            l2_cutoff = (ts_ns - 1) if (is_close_liq and (s_segs := sess_segs.get(sess_date)) and ts_ns == s_segs[-1][1]) else ts_ns
+            is_cp_native = getattr(getattr(record, "metadata", None), "backend_id", None) == BackendId.CRYPTO_PERP_NATIVE
+            l2_cutoff = (ts_ns - 1) if (is_cp_native and is_close_liq and (s_segs := sess_segs.get(sess_date)) and ts_ns == s_segs[-1][1]) else ts_ns
             stream.advance_to(l2_cutoff)
             fq, vwap, _ = stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
             l2_consumed = True
@@ -1814,6 +1815,7 @@ def _reconcile_i5(
     l2_reference_price: str = "bbo_directional",
     mark_by_inst: Mapping[str, list[_BarRow]] | None = None,
     reconcile_target_weights: bool = True,
+    backend_id: BackendId | None = None,
 ) -> tuple[pd.DataFrame, ExecutionLossSummary]:
     if not reconcile_target_weights:
         cols = ["timestamp_utc", "session_date", "instrument_id", "target_weight", "actual_qty", "multiplier", "price", "equity", "notional_weight", "actual_weight", "weight_deviation", "abs_deviation", "exceeds_tolerance"]
@@ -1872,7 +1874,8 @@ def _reconcile_i5(
                 if f_ts > ts_ns or (f_ts == ts_ns and not f_is_liq):
                     break
                 f_segs = sess_segs.get(f_it["session_date"])
-                l2_stream.advance_to((f_ts - 1) if (f_is_liq and f_segs and f_ts == f_segs[-1][1]) else f_ts)
+                is_cp_native_i5 = backend_id == BackendId.CRYPTO_PERP_NATIVE
+                l2_stream.advance_to((f_ts - 1) if (is_cp_native_i5 and f_is_liq and f_segs and f_ts == f_segs[-1][1]) else f_ts)
                 if f_it.get("l2_consumed", True) and l2_stream.has_snapshot(f_it["instrument_id"]):
                     f_side = "BUY" if float(f_it["signed_qty"]) > 0.0 else "SELL"
                     l2_stream.sweep(f_it["instrument_id"], f_side, abs(float(f_it["signed_qty"])), commit=True, allow_partial=False, qty_eps=qty_eps)
@@ -2268,6 +2271,7 @@ def import_execution_record(
                 l2_reference_price=l2_reference_price,
                 mark_by_inst=(mark_by_inst if valuation_price_source == "mark_price" else None),
                 reconcile_target_weights=reconcile_target_weights,
+                backend_id=record.metadata.backend_id,
             )
         except ValueError as exc:
             raise _CheckFailed(ImportCheckId.EQUITY_MISMATCH, str(exc)) from exc
