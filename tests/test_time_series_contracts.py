@@ -544,7 +544,7 @@ def test_bar_evaluation_has_no_cross_package_private_imports_and_no_layer1_scc()
     from collections import defaultdict
 
     root = Path(__file__).resolve().parents[1]
-    for path in sorted((root / 'utils/bar_evaluation').glob('*.py')):
+    for path in sorted((root / 'backtest_and_analysis/bar_evaluation').glob('*.py')):
         for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
             if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith('backtest_and_analysis'):
                 privates = [a.name for a in node.names if a.name.startswith('_')]

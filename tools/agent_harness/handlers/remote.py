@@ -489,7 +489,7 @@ def _restore_explicit_outputs(imported_dir: Path, expected_job: JobSpec | None, 
         restored["evaluation"] = json.loads((eval_src / "summary.json").read_text(encoding="utf-8"))
         if db_raw := cli_results_db or (exp.get("results_db") if isinstance(exp, Mapping) else None):
             from backtest_and_analysis.time_series import sha256_file
-            from utils.bar_evaluation import ingest_evaluation
+            from backtest_and_analysis.bar_evaluation import ingest_evaluation
             arts = [{"artifact_type": k, "path": str(eval_src / n), "sha256": sha256_file(eval_src / n)} for k, n in (("evaluation_summary", "summary.json"), ("per_bar_labels", "per_bar_labels.csv"), ("ic_by_horizon", "ic_by_horizon.csv"), ("quantile_stats", "quantile_stats.csv")) if (eval_src / n).is_file()]
             rc = ingest_evaluation(_res_path(str(db_raw)), evaluation_dir=eval_src, artifacts=arts, run_id=cli_run_id or (str(exp.get("run_id") or "") if isinstance(exp, Mapping) else ""))
             restored["results_db"] = {"path": str(rc.db_path), "identity_hash": rc.identity_hash, "status": rc.status}
@@ -543,7 +543,7 @@ def _export_slot_snapshot(snap_dir: Path, window: dict[str, str], frozen: Any, b
     from utils.duckdb_results_writer import connect_read_only_with_retry
     from utils.market_db import open_market_db
     from utils.market_db.identity import slot_market_db_identity
-    from utils.market_db.research import open_research_slot
+    from slots.research import open_research_slot
     _remote_non_native = ("none", "open", "static", "pmc", "custom_sessions", "duckdb_table")
     if any(
         (p := getattr(frozen, c).provider) not in _remote_non_native and not is_native_slot_provider(p)
@@ -805,7 +805,8 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
     from utils.time_axis.frequency import Frequency
     syn_freq = str(syn["frequency_arg"] or raw_cfg.get("frequency") or "1d").strip().lower()
     if (syn["slot"] is not None or slot_decl or store_raw) and not (factor_db and price_db):
-        from utils.market_db.research import resolve_research_slot, synthesis_market_db_paths
+        from slots.research import resolve_research_slot
+        from utils.market_db.research import synthesis_market_db_paths
         if syn.get("resolved_slot_pair") is not None:
             frz, bdir = syn["resolved_slot_pair"]
         else:

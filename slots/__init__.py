@@ -136,7 +136,10 @@ def register_builtin_slots(registry: SlotRegistry, configs: Iterable[SlotConfig 
         registry.register(build_slot_from_config(config, connection=connection, base_dir=base_dir))
 
 
+from .research import open_research_slot, resolve_research_slot
+
 __all__ = [
     'approved_public_remote_configs', 'build_native_futures_slot', 'build_slot_from_config',
-    'is_native_futures_provider', 'is_native_slot_provider', 'native_slot_domains', 'register_builtin_slots',
+    'is_native_futures_provider', 'is_native_slot_provider', 'native_slot_domains',
+    'open_research_slot', 'register_builtin_slots', 'resolve_research_slot',
 ]

@@ -1059,8 +1059,8 @@ def test_worker_cache_fail_closed_when_oversized_or_digest_unavailable(
     import backtest_and_analysis.time_series.csv_reader as ts_csv_reader
     import pandas as pd
     from tools import _mcp_worker as worker, demo_cli
-    import utils.bar_evaluation as bar_eval_pkg
-    import utils.bar_evaluation.query as bar_query
+    import backtest_and_analysis.bar_evaluation as bar_eval_pkg
+    import backtest_and_analysis.bar_evaluation.query as bar_query
     import utils.contracts.csv_reader as csv_reader
 
     for mod, attr in (
@@ -1162,8 +1162,8 @@ def test_worker_bypass_preserves_read_error(
     import backtest_and_analysis.time_series as ts
     import backtest_and_analysis.time_series.csv_reader as tc
     from tools import _mcp_worker as w, demo_cli
-    import utils.bar_evaluation as be
-    import utils.bar_evaluation.query as bq
+    import backtest_and_analysis.bar_evaluation as be
+    import backtest_and_analysis.bar_evaluation.query as bq
     import utils.contracts.csv_reader as cr
 
     for mod in (ts, tc, cr):

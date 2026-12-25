@@ -11,7 +11,7 @@ import threading
 from typing import Any
 import webbrowser
 
-from utils.bar_evaluation.schema import BarEvaluationPreconditionError
+from backtest_and_analysis.bar_evaluation.schema import BarEvaluationPreconditionError
 
 from . import data_adapter as adapter
 

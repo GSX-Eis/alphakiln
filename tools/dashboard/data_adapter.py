@@ -19,8 +19,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from utils.bar_evaluation import BarEvaluationPreconditionError
-from utils.bar_evaluation.readonly_facade import (
+from backtest_and_analysis.bar_evaluation import BarEvaluationPreconditionError
+from backtest_and_analysis.bar_evaluation.readonly_facade import (
     BAR_EVALUATION_BASE_TABLES,
     fetch_grouped_evaluation_tables,
     fetch_portfolio_metrics_for_run,
@@ -29,7 +29,7 @@ from utils.bar_evaluation.readonly_facade import (
     query_runs_on_connection,
     resolve_legacy_factor_id,
 )
-from utils.bar_evaluation.schema import _PORTFOLIO_TABLE, VALID_NEUTRALIZATION_MODES
+from backtest_and_analysis.bar_evaluation.schema import _PORTFOLIO_TABLE, VALID_NEUTRALIZATION_MODES
 from utils.contracts.bar_contracts import sha256_file
 from utils.local_outputs import managed_output
 from utils.market_factor.store import MarketFactorValueStore

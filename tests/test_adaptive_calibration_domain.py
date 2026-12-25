@@ -1374,7 +1374,7 @@ def test_sanitized_manifest_preserves_historical_hac_evidence() -> None:
     from backtest_and_analysis.evaluation.cross_section import bartlett_hac
     from backtest_and_analysis.evaluation.types import interval_usability_payload
     from backtest_and_analysis.time_series.inference import _read_trial_usability
-    from utils.bar_evaluation.interval_validation import _usability
+    from backtest_and_analysis.bar_evaluation.interval_validation import _usability
 
     x = np.random.default_rng(1931).normal(.2, .1, 4096)
     interval = bartlett_hac(x, lag="auto", min_lag=0, calibration_scenario=None)
@@ -1410,8 +1410,8 @@ def test_sanitized_manifest_preserves_historical_hac_evidence() -> None:
 def test_sanitized_manifest_historical_sha_compat_and_rejection(mode, old_sha, new_sha, swapped_sha) -> None:
     from backtest_and_analysis.evaluation.kernels import spearman
     from backtest_and_analysis.evaluation.time_series import _bootstrap_spearman
-    from utils.bar_evaluation.interval_validation import _usability
-    from utils.bar_evaluation.schema import BarEvaluationIntegrityError
+    from backtest_and_analysis.bar_evaluation.interval_validation import _usability
+    from backtest_and_analysis.bar_evaluation.schema import BarEvaluationIntegrityError
 
     rng = np.random.default_rng(1938)
     if mode == "cross_sectional":
@@ -1480,8 +1480,8 @@ def test_sanitized_manifest_historical_sha_compat_and_rejection(mode, old_sha, n
 def test_historical_calibration_match_invalid_field_types(mode, field, value) -> None:
     from backtest_and_analysis.evaluation.kernels import spearman
     from backtest_and_analysis.evaluation.time_series import _bootstrap_spearman
-    from utils.bar_evaluation.interval_validation import _usability
-    from utils.bar_evaluation.schema import BarEvaluationIntegrityError
+    from backtest_and_analysis.bar_evaluation.interval_validation import _usability
+    from backtest_and_analysis.bar_evaluation.schema import BarEvaluationIntegrityError
 
     if mode == "cross_sectional":
         x = np.random.default_rng(1931).normal(.2, .1, 4096)

@@ -36,27 +36,8 @@ KNOWN_LEGACY_PKG_SCCS: tuple[frozenset[str], ...] = (
 )
 
 # Guard 2 shrink-only historical exceptions: exact (source_rel, imported_module) pairs.
-# Do NOT add new entries; remove entries as legacy reverse edges are eliminated.
-LOW_TO_HIGH_WHITELIST: frozenset[tuple[str, str]] = frozenset({
-    ("utils/bar_evaluation/__init__.py", "backtest_and_analysis.time_series.evaluator"),
-    ("utils/bar_evaluation/grid_validation.py", "backtest_and_analysis.time_series.evaluator"),
-    ("utils/bar_evaluation/grid_validation.py", "backtest_and_analysis.time_series.labels"),
-    ("utils/bar_evaluation/inference_validation.py", "backtest_and_analysis.evaluation.calibration"),
-    ("utils/bar_evaluation/inference_validation.py", "backtest_and_analysis.evaluation.types"),
-    ("utils/bar_evaluation/interval_validation.py", "backtest_and_analysis.evaluation.calibration"),
-    ("utils/bar_evaluation/interval_validation.py", "backtest_and_analysis.evaluation.cross_section"),
-    ("utils/bar_evaluation/interval_validation.py", "backtest_and_analysis.evaluation.types"),
-    ("utils/bar_evaluation/interval_validation.py", "backtest_and_analysis.time_series.inference"),
-    ("utils/bar_evaluation/labels_validation.py", "backtest_and_analysis.evaluation.cross_section"),
-    ("utils/bar_evaluation/labels_validation.py", "backtest_and_analysis.evaluation.kernels"),
-    ("utils/bar_evaluation/labels_validation.py", "backtest_and_analysis.evaluation.time_series"),
-    ("utils/bar_evaluation/labels_validation.py", "backtest_and_analysis.time_series.evaluator"),
-    ("utils/bar_evaluation/labels_validation.py", "backtest_and_analysis.time_series.labels"),
-    ("utils/bar_evaluation/schema.py", "backtest_and_analysis.time_series"),
-    ("utils/bar_evaluation/validation.py", "backtest_and_analysis.time_series.evaluator"),
-    ("utils/market_db/research.py", "slots"),
-    ("utils/market_db/research.py", "slots.jq_ashare_local"),
-})
+# Cleared to empty; do NOT add new entries.
+LOW_TO_HIGH_WHITELIST: frozenset[tuple[str, str]] = frozenset()
 
 # Dynamic import shrink-only controlled whitelist: (source_rel, scope, call_kind, target, arg_expr) -> (max_calls, purpose).
 # Covers the 2 known runtime dynamic bridges (4 exact call sites); do NOT add new entries; remove as bridges retire.
@@ -84,8 +65,8 @@ DYNAMIC_IMPORT_WHITELIST: frozenset[tuple[str, str, str, str, str, int]] = froze
 
 # Guard 4 shrink-only ratchet for bare `duckdb.connect(` calls (file -> max count).
 DUCKDB_CONNECT_RATCHET: dict[str, int] = {
+    "backtest_and_analysis/bar_evaluation/query.py": 1,
     "tools/demo_cli.py": 2,
-    "utils/bar_evaluation/query.py": 1,
     "utils/data_store.py": 1,
     "utils/database_copy.py": 2,
     "utils/duckdb_adapter.py": 1,
@@ -103,6 +84,8 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "backtest_and_analysis/analysis_runner/cache_and_persistence.py": 7,
     "backtest_and_analysis/analysis_runner/daily_evaluation.py": 1,
     "backtest_and_analysis/analysis_runner/factor_execution.py": 5,
+    "backtest_and_analysis/bar_evaluation/ingest.py": 2,
+    "backtest_and_analysis/bar_evaluation/validation.py": 2,
     "backtest_and_analysis/evaluation/causal_gate.py": 5,
     "backtest_and_analysis/evaluation/gates/schema.py": 1,
     "backtest_and_analysis/factor_loader.py": 4,
@@ -213,8 +196,6 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "tools/remote/manifest.py": 1,
     "tools/remote/snapshot_export.py": 10,
     "tools/remote/worker.py": 3,
-    "utils/bar_evaluation/ingest.py": 2,
-    "utils/bar_evaluation/validation.py": 2,
     "utils/bars/external_adapter.py": 1,
     "utils/bars/source.py": 1,
     "utils/batch_shared_data.py": 8,

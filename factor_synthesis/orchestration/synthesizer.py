@@ -424,9 +424,8 @@ class FactorSynthesizer:
         from slots import is_native_slot_provider
 
         if self._market_db is not None:
-            from utils.market_db.research import (
-                open_research_slot, synthesis_market_db_paths,
-            )
+            from slots.research import open_research_slot
+            from utils.market_db.research import synthesis_market_db_paths
 
             self._declared_market_db, _ = synthesis_market_db_paths(self.config)
             with open_research_slot(
@@ -675,7 +674,7 @@ class FactorSynthesizer:
 
     def _build_slot_for_conn(self, get_conn_fn):
         if getattr(self, "_market_db", None) is not None:
-            from utils.market_db.research import open_research_slot
+            from slots.research import open_research_slot
 
             with open_research_slot(
                 self._market_db, self._slot_config_obj, self._slot_base_dir,

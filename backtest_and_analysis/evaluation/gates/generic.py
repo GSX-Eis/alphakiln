@@ -20,7 +20,7 @@ import pandas as pd
 from scipy.stats import spearmanr
 
 from backtest_and_analysis.evaluation.cross_section import _ic_summary
-from utils.bar_evaluation import query_bar_evaluation_detail
+from backtest_and_analysis.bar_evaluation import query_bar_evaluation_detail
 from utils.duckdb_results_writer import connect_read_only_with_retry
 
 from .correlation import (

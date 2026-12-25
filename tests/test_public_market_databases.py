@@ -24,7 +24,7 @@ from data_pipeline.extractors.public_markets.common import (
 )
 from tools.agent_harness.cli import main as cli_main
 from utils import session_calendar
-from utils.market_db.research import open_research_slot
+from slots.research import open_research_slot
 from utils.slots.schema import load_slot_config
 from utils.time_axis import Frequency
 

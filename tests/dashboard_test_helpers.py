@@ -10,7 +10,7 @@ from typing import Any
 
 import duckdb
 
-from utils.bar_evaluation import schema as be_schema
+from backtest_and_analysis.bar_evaluation import schema as be_schema
 from utils.contracts.bar_contracts import sha256_file
 
 

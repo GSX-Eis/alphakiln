@@ -67,7 +67,7 @@ def _resolve_signal_export_market_identity(
             resolved_slot_arg = str(runner._resolve_slot_declaration_path(slot_arg))
 
     from utils.data_store import binding_contract
-    from utils.market_db.research import open_research_slot, resolve_research_slot
+    from slots.research import open_research_slot, resolve_research_slot
 
     data_bindings = binding_contract(include_market_dbs=True)
     raw_base = getattr(args, "slot_base_dir", None)

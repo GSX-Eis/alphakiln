@@ -480,7 +480,7 @@ def test_alignment_cycle_script_ignores_cwd_decoy_utils(tmp_path: Path) -> None:
 def test_windows_ingest_skip_and_worker_resource_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, os_name: str, expect_recheck: bool) -> None:
     import duckdb
     from tools.remote import contracts, manifest, pack, worker as worker_mod
-    from utils.bar_evaluation import ingest
+    from backtest_and_analysis.bar_evaluation import ingest
     db, calls = tmp_path / f"{os_name}.duckdb", []
     duckdb.connect(str(db)).close()
     def _recheck(p: Path) -> Path:
@@ -904,7 +904,7 @@ def _win_e2e_backtest_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[
     from targets.jq_cloud import verifier as _jq_verifier
     from utils.bars.catalog import CatalogEntry, register_entry
     from utils.market_db import init_market_db, load_market_db_profile_yaml
-    from utils.market_db.research import open_research_slot, resolve_research_slot
+    from slots.research import open_research_slot, resolve_research_slot
     from utils.session_calendar import SessionCalendar
     from utils.slots import ExecutionProfile
 

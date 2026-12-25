@@ -16,7 +16,7 @@ from backtest_and_analysis.evaluation.gates import (
     GATE_REQUEST_V2_SCHEMA_VERSION, GATE_VERDICT_SCHEMA_VERSION, PORTFOLIO_V2_METRICS,
     GateValidationError, evaluate_gate, evaluate_gate_v2, load_gate_profile, validate_gate_request_v2,
 )
-from utils.bar_evaluation.schema import _create_tables
+from backtest_and_analysis.bar_evaluation.schema import _create_tables
 
 _PROV = {"source_type": "decision", "ref": "ref-df39abc2", "sha256": "a" * 64}
 _IS_DAYS = [(f"2020-01-{d:02d}", 0.06 if d % 2 == 0 else 0.04) for d in range(2, 16)]

@@ -22,7 +22,7 @@ from backtest_and_analysis.time_series import (
 )
 from backtest_and_analysis.time_series.inference import _cross_section_rows, _record_trials
 from test_time_series_cli_end_to_end import base_config, read_outputs, run_cli
-from utils.bar_evaluation import (
+from backtest_and_analysis.bar_evaluation import (
     BarEvaluationIntegrityError, ingest_evaluation, query_bar_evaluation_detail, sha256_file,
 )
 from utils.session_calendar import SessionCalendar
@@ -1243,8 +1243,8 @@ def test_bar_roundtrip_and_prefix_invariance_for_mismatches_and_explanations(tmp
 
     # B1: authentic historical uncalibrated snapshot (omitting calibration_mismatch_reasons and 5 explanation fields) replays cleanly,
     # while explicit null calibration_mismatch_reasons or tampered explanation fields/detail fail.
-    from utils.bar_evaluation.inference_validation import _EXPLANATION_FIELDS, _check_ledger
-    from utils.bar_evaluation.schema import BarEvaluationIntegrityError
+    from backtest_and_analysis.bar_evaluation.inference_validation import _EXPLANATION_FIELDS, _check_ledger
+    from backtest_and_analysis.bar_evaluation.schema import BarEvaluationIntegrityError
 
     summary_path = paths['summary']
     original_summary = json.loads(summary_path.read_text())

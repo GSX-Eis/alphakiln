@@ -188,7 +188,7 @@ def _factor_value_calendar(args: argparse.Namespace) -> tuple[SessionCalendar, d
     from utils.bars.source import resolve_market_db_binding
     from utils.data_store import binding_contract, connect_read_only
     from utils.market_db import open_market_db
-    from utils.market_db.research import open_research_slot
+    from slots.research import open_research_slot
     from utils.slots import load_slot_config
 
     if any((args.calendar, args.calendar_start, args.calendar_end, args.rth_reference_calendar)):

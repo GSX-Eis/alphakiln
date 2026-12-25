@@ -16,7 +16,7 @@ import pyarrow as arrow
 import pytest
 
 from tools.dashboard import app as app_mod, cli as cli_mod, portfolio_adapter as pa
-from utils.bar_evaluation import schema as be_schema
+from backtest_and_analysis.bar_evaluation import schema as be_schema
 from utils.contracts.bar_contracts import sha256_file
 from utils.contracts.execution_record import TABLE_SCHEMAS, write_execution_record
 

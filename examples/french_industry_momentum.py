@@ -20,7 +20,7 @@ from backtest_and_analysis.time_series.evaluator import EvaluationResult, evalua
 from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
 from tools.agent_harness.causal_gate import verify_factor_causality
 from utils.factor_base import FactorBase
-from utils.market_db.research import open_research_slot
+from slots.research import open_research_slot
 from utils.slots.schema import SlotConfig, load_slot_config
 
 DB_ID, DEFAULT_WORK_DIR = "kf_us_portfolios_v1", Path("work/french")

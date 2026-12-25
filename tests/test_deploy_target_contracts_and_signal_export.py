@@ -2898,7 +2898,7 @@ def _run_deploy_cli(argv: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 
 def _freeze_bundle_calendar(bundle: StrategyBundle, db_id: str, slot_path: Path, base_dir: Path) -> tuple[StrategyBundle, str]:
-    from utils.market_db.research import open_research_slot, resolve_research_slot
+    from slots.research import open_research_slot, resolve_research_slot
     from utils.slots import resolve_slot_calendar_hash
 
     cfg, resolved_base = resolve_research_slot(str(slot_path), None, base_dir)
@@ -2912,7 +2912,7 @@ def test_harness_signal_export_v2_roundtrip_and_v1_default(
 ) -> None:
     """CE1 & CE4: harness v2 export/verify roundtrip and v1 compatibility default."""
     from utils.market_db import open_market_db
-    from utils.market_db.research import open_research_slot, resolve_research_slot
+    from slots.research import open_research_slot, resolve_research_slot
     from utils.slots import resolve_slot_calendar_hash
 
     db_path, slot_night, _ = _write_harness_v2_fixture(tmp_path, with_night=True)
@@ -3109,7 +3109,7 @@ def test_harness_v2_rejects_bundle_calendar_mismatch(
     # while its research provenance came from a different calendar.
     from tools.agent_harness import cli
     from tools.agent_harness.handlers import _backtest_config as bt_cfg
-    from utils.market_db.research import open_research_slot, resolve_research_slot
+    from slots.research import open_research_slot, resolve_research_slot
 
     oob_out = bdir / "signal_export" if nested else tmp_path / "oob_day"
     cfg_night, base_night = resolve_research_slot(str(night), None, tmp_path)

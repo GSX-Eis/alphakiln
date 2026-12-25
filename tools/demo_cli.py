@@ -497,7 +497,7 @@ def _bundle_ingest_hashes(bundle: Any) -> dict[str, str]:
 
 
 def _ingest_bundle_results_db(db_path: Path, target_dir: Path, bundle: Any, job_id: str) -> dict[str, Any]:
-    from utils.bar_evaluation import ingest_evaluation
+    from backtest_and_analysis.bar_evaluation import ingest_evaluation
 
     rc = ingest_evaluation(db_path, evaluation_dir=target_dir, expected_hashes=_bundle_ingest_hashes(bundle), run_id=job_id)
     return {"path": str(rc.db_path), "identity_hash": rc.identity_hash, "status": rc.status}
@@ -641,7 +641,7 @@ def _collect_payload(
     db_path: Path | None = None
     if results_db:
         from tools.agent_harness.handlers.time_series import _validate_bar_output_paths
-        from utils.bar_evaluation.validation import _validate_db_target_path
+        from backtest_and_analysis.bar_evaluation.validation import _validate_db_target_path
 
         db_path = _validate_db_target_path(Path(results_db).expanduser().resolve())
         _validate_bar_output_paths(db_path, req_target, None, req_target)

@@ -94,7 +94,7 @@ class _StderrTee:
 
 def _install_read_only_caches(cache: _ReadOnlyWorkerCache) -> None:
     import backtest_and_analysis.time_series as ts_pkg, backtest_and_analysis.time_series.csv_reader as ts_csv_reader
-    import pandas as pd, tools.demo_cli as demo_cli, utils.bar_evaluation as bar_eval_pkg, utils.bar_evaluation.query as bar_query, utils.contracts.csv_reader as csv_reader
+    import pandas as pd, tools.demo_cli as demo_cli, backtest_and_analysis.bar_evaluation as bar_eval_pkg, backtest_and_analysis.bar_evaluation.query as bar_query, utils.contracts.csv_reader as csv_reader
     from utils.batch_shared_data import _frame_nbytes, freeze_pandas_buffers
 
     def _wrap_df(kind: str, orig: Callable[..., pd.DataFrame]) -> Callable[..., pd.DataFrame]:

@@ -17,7 +17,7 @@ from tools.agent_harness.neutralization_backfill import (
 from tools.agent_harness import runner
 from tools.agent_harness.handlers.time_series import _validate_bar_output_paths
 from tools.agent_harness.runner import HarnessResult
-from utils.bar_evaluation import BarEvaluationPreconditionError
+from backtest_and_analysis.bar_evaluation import BarEvaluationPreconditionError
 from utils.local_outputs import json_compatible
 from utils.market_factor import MarketFactorValueStore
 from utils.protected_paths import (

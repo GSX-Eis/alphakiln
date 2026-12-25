@@ -54,7 +54,7 @@ def _resolve_slot_and_defaults(
 ):
     from slots import build_slot_from_config, is_native_slot_provider
     from utils.duckdb_results_writer import connect_read_only_with_retry
-    from utils.market_db.research import open_research_slot, resolve_research_slot
+    from slots.research import open_research_slot, resolve_research_slot
 
     frozen, resolved_base = resolve_research_slot(slot_arg, slot_id, base_dir)
     if market_db is not None:

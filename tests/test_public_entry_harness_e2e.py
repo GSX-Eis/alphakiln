@@ -502,7 +502,7 @@ def _write_market_db_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     import duckdb
 
     from utils.market_db import init_market_db, load_market_db_profile_yaml
-    from utils.market_db.research import open_research_slot
+    from slots.research import open_research_slot
     from utils.market_factor import (
         MarketFactorValueStore, build_identity_record, compute_factor_identity_hash,
     )

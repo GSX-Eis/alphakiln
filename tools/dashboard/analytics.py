@@ -20,7 +20,7 @@ from backtest_and_analysis.evaluation.daily_spearman import (
     _unit_rank_vector as _unit_rank_vector,
     compute_daily_cross_sectional_spearman as compute_daily_cross_sectional_spearman,
 )
-from utils.bar_evaluation.normalization import _json_safe as _repo_json_safe
+from backtest_and_analysis.bar_evaluation.normalization import _json_safe as _repo_json_safe
 from utils.contracts.bar_contracts import EXCLUSION_PRIORITY
 
 _EXCLUSION_ORDER = tuple(reason.value for reason in EXCLUSION_PRIORITY)

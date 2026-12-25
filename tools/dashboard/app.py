@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 import pandas as pd
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from utils.bar_evaluation.schema import BarEvaluationPreconditionError
+from backtest_and_analysis.bar_evaluation.schema import BarEvaluationPreconditionError
 
 from . import analytics as da
 from . import data_adapter as adapter

@@ -19,8 +19,8 @@ from factor_synthesis.core.single_factor_neutralization import (
     generate_neutralized_variants,
     validate_neutralization_modes,
 )
-from utils.bar_evaluation import BarEvaluationPreconditionError
-from utils.bar_evaluation.validation import _validate_db_target_path
+from backtest_and_analysis.bar_evaluation import BarEvaluationPreconditionError
+from backtest_and_analysis.bar_evaluation.validation import _validate_db_target_path
 from utils.batch_shared_data import BatchSharedDataContext
 from utils.data_revision import frame_digest
 from utils.duckdb_results_writer import connect_read_only_with_retry
