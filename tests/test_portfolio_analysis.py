@@ -919,3 +919,80 @@ def test_nere3239_shared_multigroup_liquidation_fail_closed(case: str) -> None:
         res = analyze_drop_top_k(rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal)
         by_id = {e.event_id: e.event_pnl for e in res.ranked_events}
         assert by_id["B"] == pytest.approx(4.9) and by_id["A"] == pytest.approx(3.8)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "solo_zero_liq_fee_external_record",
+        "solo_liq_with_same_ns_reopen",
+        "multigroup_fill_and_cf_map_bypass_blocked",
+        "multigroup_cf_only_map_bypass_blocked",
+        "solo_mismatched_liq_qty_fail_closed",
+    ],
+)
+def test_nere3254_cb1_liquidation_attribution_contracts(case: str) -> None:
+    """NERE-3254 CB-1 (I6): solo named liquidation closes cleanly without ghost rt:*, same-ns reopen isolates liq fee, and multi-group cannot be bypassed via maps."""
+    cal = SessionCalendar("UTC_24X7", "2026-03-10", "2026-03-11")
+    t0, t1 = _utc("2026-03-10", 0), _utc("2026-03-10", 4)
+    if case == "solo_zero_liq_fee_external_record":
+        fills = pa.Table.from_pylist([
+            dict(fill_id="f-000001", timestamp_utc=t0, instrument_id="SYNA.BINANCE", side="SELL", qty=20.0, price=100.0, multiplier=1.0, fee=1.0, leg_id="p", spread_group_id="evt_1"),
+            dict(fill_id="liq-close-000002", timestamp_utc=t1, instrument_id="SYNA.BINANCE", side="BUY", qty=20.0, price=138.0, multiplier=1.0, fee=1.38, leg_id=None, spread_group_id=None),
+        ], schema=TABLE_SCHEMAS["fills"])
+        dp = pa.Table.from_pylist([dict(session_date="2026-03-10", instrument_id="SYNA.BINANCE", qty=0.0)], schema=TABLE_SCHEMAS["daily_positions"])
+        eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11", 0), session_date="2026-03-10", equity=11237.62, pnl=-762.38)], schema=TABLE_SCHEMAS["equity"])
+        costs = pa.Table.from_pylist([dict(session_date="2026-03-10", commission=2.38, slippage=0.0, other=0.0)], schema=TABLE_SCHEMAS["costs"])
+        rec = _make_record(fills=fills, daily_positions=dp, equity=eq, costs=costs)
+        res = analyze_drop_top_k(rec, k=1, book=12000.0, capital_base=12000.0, session_calendar=cal)
+        assert [e.event_id for e in res.ranked_events] == ["evt_1"]
+        assert res.ranked_events[0].is_closed is True
+        assert res.ranked_events[0].event_pnl == pytest.approx(-762.38)
+        return
+
+    if case == "solo_liq_with_same_ns_reopen":
+        fills = pa.Table.from_pylist([
+            dict(fill_id="f-000001", timestamp_utc=t0, instrument_id="BTCUSDT.BINANCE", side="BUY", qty=2.0, price=100.0, multiplier=1.0, fee=0.0, spread_group_id="A"),
+            dict(fill_id="liq-close-000002", timestamp_utc=t1, instrument_id="BTCUSDT.BINANCE", side="SELL", qty=2.0, price=90.0, multiplier=1.0, fee=0.0, spread_group_id=None),
+            dict(fill_id="f-000003", timestamp_utc=t1, instrument_id="BTCUSDT.BINANCE", side="BUY", qty=1.0, price=90.0, multiplier=1.0, fee=0.0, spread_group_id="C"),
+        ], schema=TABLE_SCHEMAS["fills"])
+        cfs = pa.Table.from_pylist([
+            dict(cashflow_id="cf-liq-000001", timestamp_utc=t1, session_date="2026-03-10", instrument_id="BTCUSDT.BINANCE", kind="liquidation", amount=-0.90, currency="USDT", fx_rate_to_base=1.0),
+        ], schema=TABLE_SCHEMAS["cashflows"])
+        eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11", 0), session_date="2026-03-10", equity=979.10, pnl=-20.90)], schema=TABLE_SCHEMAS["equity"])
+        rec = _make_record(fills=fills, equity=eq, cashflows=cfs)
+        res = analyze_drop_top_k(rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal)
+        by_id = {e.event_id: e for e in res.ranked_events}
+        assert sorted(by_id) == ["A", "C"]
+        assert by_id["A"].is_closed is True and by_id["A"].cashflow_pnl == pytest.approx(-0.90) and by_id["A"].event_pnl == pytest.approx(-20.90)
+        assert by_id["C"].is_closed is False and by_id["C"].cashflow_count == 0 and by_id["C"].event_pnl == pytest.approx(0.0)
+        return
+
+    if case == "solo_mismatched_liq_qty_fail_closed":
+        fills = pa.Table.from_pylist([
+            dict(fill_id="f-000001", timestamp_utc=t0, instrument_id="BTCUSDT.BINANCE", side="BUY", qty=2.0, price=100.0, multiplier=1.0, fee=0.0, spread_group_id="A"),
+            dict(fill_id="liq-close-000002", timestamp_utc=t1, instrument_id="BTCUSDT.BINANCE", side="SELL", qty=1.0, price=90.0, multiplier=1.0, fee=0.0, spread_group_id=None),
+        ], schema=TABLE_SCHEMAS["fills"])
+        eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11", 0), session_date="2026-03-10", equity=990.0, pnl=-10.0)], schema=TABLE_SCHEMAS["equity"])
+        rec = _make_record(fills=fills, equity=eq)
+        with pytest.raises(ValueError, match="Cannot attribute ungrouped liquidation"):
+            analyze_drop_top_k(rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal)
+        return
+
+    fill_rows = [
+        dict(fill_id="f-000001", timestamp_utc=t0, instrument_id="BTCUSDT.BINANCE", side="BUY", qty=1.0, price=100.0, multiplier=1.0, fee=0.0, spread_group_id="A"),
+        dict(fill_id="f-000002", timestamp_utc=t0, instrument_id="BTCUSDT.BINANCE", side="BUY", qty=1.0, price=100.0, multiplier=1.0, fee=0.0, spread_group_id="B"),
+    ]
+    if case == "multigroup_fill_and_cf_map_bypass_blocked":
+        fill_rows.append(dict(fill_id="liq-close-000003", timestamp_utc=t1, instrument_id="BTCUSDT.BINANCE", side="SELL", qty=2.0, price=70.0, multiplier=1.0, fee=0.0, spread_group_id=None))
+    cfs = pa.Table.from_pylist([
+        dict(cashflow_id="cf-liq-000001", timestamp_utc=t1, session_date="2026-03-10", instrument_id="BTCUSDT.BINANCE", kind="liquidation", amount=-0.70, currency="USDT", fx_rate_to_base=1.0),
+    ], schema=TABLE_SCHEMAS["cashflows"])
+    eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11", 0), session_date="2026-03-10", equity=939.30, pnl=-60.70)], schema=TABLE_SCHEMAS["equity"])
+    rec = _make_record(fills=pa.Table.from_pylist(fill_rows, schema=TABLE_SCHEMAS["fills"]), equity=eq, cashflows=cfs)
+    with pytest.raises(ValueError, match="shared multi-group position"):
+        analyze_drop_top_k(
+            rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal,
+            fill_event_map={"liq-close-000003": "A"} if case == "multigroup_fill_and_cf_map_bypass_blocked" else None,
+            cashflow_event_map={"cf-liq-000001": "A"},
+        )

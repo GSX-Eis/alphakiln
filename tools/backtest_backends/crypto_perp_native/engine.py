@@ -101,7 +101,7 @@ def _load_pit_events(
     ev_arr, av_arr = _ts_ns(pe_df["event_ts_utc"], "pit_events.event_ts_utc"), _ts_ns(pe_df["available_at_utc"], "pit_events.available_at_utc")
     extra_cols = sorted(c for c in pe_df.columns if c not in ("event_ts_utc", "available_at_utc"))
     seen_ids: dict[tuple[int, int, str], tuple[str | None, str]] = {}
-    records: list[tuple[int, int, int, str, str, str, PitEvent]] = []
+    records: list[tuple[int, int, int, str, int, PitEvent]] = []
     for i in range(len(pe_df)):
         ev_ns, av_ns = int(ev_arr[i]), int(av_arr[i])
         if av_ns < ev_ns:
@@ -114,8 +114,8 @@ def _load_pit_events(
         raw_eid = _norm_cell(pe_df["event_id"].iat[i]) if "event_id" in cols else None
         event_id = str(raw_eid).strip() if raw_eid is not None and str(raw_eid).strip() else None
         raw_payload = {c: _norm_cell(pe_df[c].iat[i]) for c in extra_cols}
-        payload_key = json.dumps(raw_payload, sort_keys=True, separators=(",", ":"), default=str)
         if event_id is not None:
+            payload_key = json.dumps(raw_payload, sort_keys=True, separators=(",", ":"), default=str)
             dkey = (eff_ns, ev_ns, event_id)
             if (prev := seen_ids.get(dkey)) is not None:
                 if prev != (inst_id, payload_key):
@@ -124,11 +124,11 @@ def _load_pit_events(
                 continue
             seen_ids[dkey] = (inst_id, payload_key)
         ev = PitEvent(ev_ns, av_ns, eff_ns, inst_id, event_id, freeze_value(raw_payload))
-        records.append((eff_ns, ev_ns, 0 if event_id is not None else 1, event_id or "", inst_id or "", payload_key, ev))
-    records.sort(key=lambda r: r[:6])
+        records.append((eff_ns, ev_ns, 0 if event_id is not None else 1, event_id or "", 0 if event_id is not None else i, ev))
+    records.sort(key=lambda r: r[:5])
     grouped: dict[int, list[PitEvent]] = {}
     for rec in records:
-        grouped.setdefault(rec[0], []).append(rec[6])
+        grouped.setdefault(rec[0], []).append(rec[5])
     return {k: tuple(v) for k, v in grouped.items()}
 
 
@@ -667,6 +667,9 @@ def run_crypto_perp_backtest(
                         for lev in liq_evs_prev: strategy.on_liquidation(ctx_closed, lev)
                     finally:
                         deactivate_closed()
+                if sess_idx < len(sessions) and l2 is not None:
+                    l2.advance_to(ts_ns)
+                    _schedule_next_l2()
                 continue
             m_up = [r for r in m_up if r[1] >= ts_ns]
         if l2 is not None:

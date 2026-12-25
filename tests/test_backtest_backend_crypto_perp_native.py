@@ -79,14 +79,15 @@ def _build_crypto_env(
     start: str = _S0,
     end: str = _S1,
     write_aux_to_db: bool = False,
+    calendar: SessionCalendar | None = None,
 ) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
-    cal = SessionCalendar("UTC_24X7", "2026-03-09", "2026-03-14")
+    cal = calendar if calendar is not None else SessionCalendar("UTC_24X7", "2026-03-09", "2026-03-14")
     db_path = root / "crypto_perp.duckdb"
     profile = MarketDbProfile(
         schema_version=1, db_id="crypto_perp_syn", market_domain="custom:crypto_perp",
         allowed_slot_providers=("duckdb_table",), asset_classes=("crypto",), exchanges=("BINANCE", "VENUE_A", "VENUE_B"),
-        exchange_aliases={}, timezone="UTC", calendar_id="UTC_24X7", calendar_source="custom_schedule",
+        exchange_aliases={}, timezone="UTC", calendar_id=cal.calendar_id, calendar_source="custom_schedule",
         calendar_coverage="2026-03-09..2026-03-14", instrument_id_pattern=r"^[A-Z0-9_]+\.(BINANCE|VENUE_A|VENUE_B)$",
         currency="USDT", frequencies=(frequency,), session_views=("ETH",),
         default_execution_profile="crypto_perp_sim",
@@ -118,7 +119,7 @@ def _build_crypto_env(
         meta_rows = [
             {
                 "instrument_id": cid, "exchange": cid.rsplit(".", 1)[1], "asset_class": "crypto",
-                "calendar_id": "UTC_24X7", "timezone": "UTC", "point_value": float(meta.get("multiplier", 1.0)),
+                "calendar_id": cal.calendar_id, "timezone": "UTC", "point_value": float(meta.get("multiplier", 1.0)),
                 "qty_step": float(meta.get("qty_step", 0.01)), "min_qty": float(meta.get("min_qty", meta.get("qty_step", 0.01))),
                 "min_notional": float(meta.get("min_notional", 0.0)),
                 "instrument_kind": meta.get("instrument_kind", "linear_perp"),
@@ -2784,3 +2785,286 @@ def test_nere3239_r1_p1_4_fill_sort_preserves_opaque_ids() -> None:
     assert sorted(ext, key=_fill_id_sort_key) == sorted(ext)
     assert _fill_id_sort_key("f-999999") < _fill_id_sort_key("f-1000000")
     assert _fill_id_sort_key("liq-close-999999") < _fill_id_sort_key("liq-close-1000000")
+
+
+@pytest.mark.parametrize("case", ["solo_20_9", "solo_30_35", "shared_bypass", "solo_same_ns_reopen"])
+def test_nere3254_cb1_engine_liquidation_group_attribution(tmp_path: Path, case: str) -> None:
+    """NERE-3254 CB-1 (I6): engine-generated solo liquidation closes cleanly (even with same-ns reopen), while shared multi-group blocks map bypass."""
+    from backtest_and_analysis.execution_record.portfolio_analysis import analyze_drop_top_k
+
+    t0, t4 = _ts(f"{_S0}T00:00:00Z").value, _ts(f"{_S0}T04:00:00Z").value
+
+    class _Strat(CryptoPerpStrategy):
+        def on_step(self, ctx: PerpContext) -> None:
+            if ctx.ts_ns == t0:
+                if case == "solo_20_9":
+                    ctx.submit_order(_C, "BUY", 2.0, spread_group_id="A")
+                elif case == "solo_same_ns_reopen":
+                    ctx.submit_order(_C, "BUY", 2.0, spread_group_id="A")
+                else:
+                    ctx.submit_order(_C, "BUY", 1.0, spread_group_id="A")
+                    if case == "shared_bypass":
+                        ctx.submit_order(_C, "BUY", 1.0, spread_group_id="B")
+            elif case == "solo_same_ns_reopen" and ctx.ts_ns == t4:
+                ctx.submit_order(_C, "BUY", 1.0, spread_group_id="C")
+
+    if case in ("solo_20_9", "solo_same_ns_reopen"):
+        steps = [(0, 90.0, 100.0), (4, 90.0, 90.0)]
+        mark_fn = lambda d, h: (80.0, 100.0, 92.0) if h == 0 else (90.0,) * 3
+    else:
+        steps = [(0, 99.0, 100.0), (4, 70.0, 71.0)]
+        mark_fn = lambda *_: (70.0,) * 3
+
+    env, rec = _review_event_env_and_record(tmp_path, _Strat(), steps, mark=mark_fn)
+    args: dict[str, Any] = dict(k=1, book=1000.0, capital_base=1000.0, session_calendar=env["slot"].calendar)
+    if case == "shared_bypass":
+        f_map = {rec.fills["fill_id"].to_pylist()[-1]: "A"}
+        cf_map = {rec.cashflows["cashflow_id"].to_pylist()[-1]: "A"}
+        with pytest.raises(ValueError, match="shared multi-group position"):
+            analyze_drop_top_k(rec, **args, fill_event_map=f_map, cashflow_event_map=cf_map)
+    elif case == "solo_same_ns_reopen":
+        res = analyze_drop_top_k(rec, **args)
+        by_id = {e.event_id: e for e in res.ranked_events}
+        assert sorted(by_id) == ["A", "C"]
+        assert by_id["A"].is_closed is True and by_id["A"].event_pnl == pytest.approx(-20.9)
+        assert by_id["C"].is_closed is False and by_id["C"].cashflow_count == 0 and by_id["C"].event_pnl == pytest.approx(0.0)
+    else:
+        expected = -20.9 if case == "solo_20_9" else -30.35
+        res = analyze_drop_top_k(rec, **args)
+        assert [(e.event_id, e.is_closed, e.event_pnl) for e in res.ranked_events] == [
+            ("A", True, pytest.approx(expected)),
+        ]
+
+
+@pytest.mark.parametrize("case", ["anon_two_levels", "anon_one_lot", "identified_permutation_invariant"])
+def test_nere3254_cb2_pit_events_tiebreak_row_order_vs_event_id(tmp_path: Path, case: str) -> None:
+    """NERE-3254 CB-2 (I1): anonymous same-ns pit_events preserve snapshot row_idx order; identified events remain permutation-invariant by event_id."""
+    t = _ts(f"{_S0}T00:00:00Z")
+    if case == "identified_permutation_invariant":
+        base_rows = [
+            dict(event_ts_utc=t, available_at_utc=t, instrument_id=_C, event_id="ev_b", tag="Z"),
+            dict(event_ts_utc=t, available_at_utc=t, instrument_id=_C, event_id="ev_a", tag="A"),
+        ]
+        orders: list[list[str]] = []
+        for idx, rows in enumerate((base_rows, list(reversed(base_rows)))):
+            l2 = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, sequence=1, bid_prices=[99.0], bid_sizes=[10.0], ask_prices=[100.0, 101.0], ask_sizes=[1.0, 1.0])])
+            env = _build_crypto_env(
+                tmp_path / f"perm_{idx}", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.0)],
+                specs={_C: {"qty_step": 1.0}}, mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100.0,) * 3)),
+                l2_df=l2, pit_events_df=pd.DataFrame(rows), start=_S0, end=_S0,
+            )
+            seen_tags: list[str] = []
+
+            class _IdStrat(CryptoPerpStrategy):
+                def on_step(self, ctx: PerpContext) -> None:
+                    for ev in ctx.events:
+                        seen_tags.append(str(ev.event_id))
+                        ctx.submit_order(_C, "BUY", 1.0, spread_group_id=str(ev.event_id))
+
+            run = run_crypto_perp_backtest(
+                record_dir=tmp_path / f"rec_{idx}", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+                slot=env["slot"], contract_specs=env["specs"], rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.0),
+                config=CryptoPerpConfig(), bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+                snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=_IdStrat(),
+            )
+            orders.append(read_execution_record(run.record_dir).fills["spread_group_id"].to_pylist())
+            assert seen_tags == ["ev_a", "ev_b"]
+        assert orders == [["ev_a", "ev_b"], ["ev_a", "ev_b"]]
+        return
+
+    pit = pd.DataFrame([dict(event_ts_utc=t, available_at_utc=t, instrument_id=_C, tag=x) for x in ("Z", "A")])
+    if case == "anon_two_levels":
+        l2 = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, sequence=1, bid_prices=[99.0], bid_sizes=[10.0], ask_prices=[100.0, 101.0], ask_sizes=[1.0, 1.0])])
+    else:
+        l2 = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, sequence=1, bid_prices=[99.0], bid_sizes=[1.0], ask_prices=[100.0], ask_sizes=[1.0])])
+    env = _build_crypto_env(
+        tmp_path / "env", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.0)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100.0,) * 3)),
+        l2_df=l2, pit_events_df=pit, start=_S0, end=_S0,
+    )
+    cb_order: list[str] = []
+
+    class _AnonStrat(CryptoPerpStrategy):
+        def on_step(self, ctx: PerpContext) -> None:
+            for ev in ctx.events:
+                cb_order.append(str(ev.payload["tag"]))
+                ctx.submit_order(_C, "BUY", 1.0, spread_group_id=str(ev.payload["tag"]))
+
+    run = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.0),
+        config=CryptoPerpConfig(), bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=_AnonStrat(),
+    )
+    fills = read_execution_record(run.record_dir).fills
+    assert cb_order == ["Z", "A"]
+    if case == "anon_two_levels":
+        assert fills["spread_group_id"].to_pylist() == ["Z", "A"]
+        assert fills["price"].to_pylist() == [pytest.approx(100.0), pytest.approx(101.0)]
+    else:
+        assert fills["spread_group_id"].to_pylist() == ["Z"]
+
+
+@pytest.mark.parametrize(
+    ("case", "body", "params_obj", "expect_ok"),
+    [
+        (
+            "stdout_print_isolated",
+            'print("mod_noise")\nclass S(CryptoPerpStrategy):\n'
+            '    def __init__(self): super().__init__(); print("init_noise")\n'
+            '    def on_step(self, ctx): print("step")',
+            None,
+            True,
+        ),
+        (
+            "kwargs_no_params",
+            'class S(CryptoPerpStrategy):\n'
+            '    def __init__(self, **kwargs): super().__init__(kwargs)\n'
+            '    def on_step(self, ctx): pass',
+            None,
+            True,
+        ),
+        (
+            "kwargs_with_params",
+            'class S(CryptoPerpStrategy):\n'
+            '    def __init__(self, **kwargs):\n'
+            '        super().__init__(kwargs)\n'
+            '        self._tag = kwargs["tag"]\n'
+            '        self._done = False\n'
+            '    def on_step(self, ctx):\n'
+            '        if not self._done:\n'
+            '            self._done = True\n'
+            '            ctx.submit_order("BTCUSDT.BINANCE", "BUY", 1.0, spread_group_id=self._tag)',
+            {"tag": "kw_tag"},
+            True,
+        ),
+        (
+            "unsupported_required_args_precondition_error",
+            'class S(CryptoPerpStrategy):\n'
+            '    def __init__(self, a, b): super().__init__()\n'
+            '    def on_step(self, ctx): pass',
+            None,
+            False,
+        ),
+    ],
+)
+def test_nere3254_cb3_cb4_cli_stdout_isolation_and_init_signatures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    case: str, body: str, params_obj: dict[str, Any] | None, expect_ok: bool,
+) -> None:
+    """NERE-3254 CB-3 & CB-4: isolate strategy stdout across load/init/step, support **kwargs constructors, and fail cleanly on invalid signatures."""
+    from tools.backtest_backends import crypto_perp_native as cp
+
+    t = _ts(f"{_S0}T00:00:00Z")
+    l2 = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, sequence=1, bid_prices=[99.0], bid_sizes=[10.0], ask_prices=[100.0], ask_sizes=[10.0])])
+    env = _build_crypto_env(
+        tmp_path / "env", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.0)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100.0,) * 3)),
+        l2_df=l2, start=_S0, end=_S0, write_aux_to_db=True,
+    )
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    monkeypatch.setattr(cp, "STRATEGIES_DIR", tmp_path)
+    (tmp_path / "syn_cb34.py").write_text(
+        "from tools.backtest_backends.crypto_perp_native import CryptoPerpStrategy\n" + body + "\n",
+        encoding="utf-8",
+    )
+    argv = [
+        "backtest", "--bundle", str(env["signal_dir"]), "--backend", "crypto_perp_native",
+        "--strategy-ref", "syn_cb34:S", "--output-root", str(tmp_path / "out"), "--run-id", case,
+    ]
+    if params_obj is not None:
+        pf = tmp_path / "params.json"
+        pf.write_text(json.dumps(params_obj), encoding="utf-8")
+        argv.extend(["--strategy-params", str(pf)])
+    rc = harness_cli.main(argv)
+    payload = json.loads(capsys.readouterr().out)
+    if expect_ok:
+        assert rc == 0 and payload["ok"] is True
+        if case == "kwargs_with_params":
+            rec_path = next(a["path"] for a in payload["artifacts"] if a["artifact_type"] == "execution_record")
+            assert read_execution_record(rec_path).fills["spread_group_id"].to_pylist() == ["kw_tag"]
+    else:
+        assert rc == 2 and payload["ok"] is False
+        assert "constructor" in payload["error"]["message"]
+
+
+def test_nere3254_cb4_constructor_business_exception_not_swallowed_or_retried() -> None:
+    """NERE-3254 CB-4: exceptions raised inside strategy __init__ propagate once without retry or swallowing."""
+    calls: list[int] = []
+
+    class _InnerTypeErr(CryptoPerpStrategy):
+        def __init__(self, **kwargs: Any) -> None:
+            calls.append(1)
+            raise TypeError("inner_type_bug")
+
+        def on_step(self, ctx: PerpContext) -> None:
+            return None
+
+    with pytest.raises(TypeError, match="inner_type_bug"):
+        bt_handler._instantiate_crypto_perp_strategy(_InnerTypeErr, {"x": 1})
+    assert len(calls) == 1
+
+
+def test_nere3254_cb5_non_continuous_calendar_l2_clock_advances_after_session_close(tmp_path: Path) -> None:
+    """NERE-3254 CB-5 (I1/I2): L2 snapshot on exact session D close does not starve D+1 intraday L2 steps, while D prefix stays invariant."""
+    cal = SessionCalendar(
+        "SYN_BREAK", "2026-03-09", "2026-03-14",
+        custom_sessions={
+            "timezone": "UTC",
+            "weekdays": [0, 1, 2, 3, 4, 5, 6],
+            "segments": [{"open": "08:00", "close": "16:00", "open_day_offset": 0, "close_day_offset": 0}],
+        },
+    )
+    t0 = _ts(f"{_S0}T08:00:00Z")
+    t_close = _ts(f"{_S0}T16:00:00Z")
+    t_d1_mid = _ts(f"{_S1}T10:00:00Z")
+
+    def _run_span(label: str, days: list[str]) -> tuple[list[tuple[int, tuple[float | None, float | None]]], Any]:
+        bars = [
+            dict(instrument_id=_C, timestamp_utc=_ts(f"{d}T{h:02d}:00:00Z"), end_utc=_ts(f"{d}T{h + 4:02d}:00:00Z"), open=100.0, high=100.0, low=100.0, close=100.0, volume=10.0)
+            for d in days for h in (8, 12)
+        ]
+        marks = pd.DataFrame([
+            dict(instrument_id=_C, timestamp_utc=_ts(f"{d}T{h:02d}:00:00Z"), end_utc=_ts(f"{d}T{h + 4:02d}:00:00Z"), mark_low=100.0, mark_high=100.0, mark_close=100.0)
+            for d in days for h in (8, 12)
+        ])
+        l2_rows = [
+            dict(instrument_id=_C, timestamp_utc=t0, available_at_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=_C, timestamp_utc=t_close, available_at_utc=t_close, sequence=2, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=_C, timestamp_utc=t_d1_mid, available_at_utc=t_d1_mid, sequence=3, bid_prices=[200.0], bid_sizes=[100.0], ask_prices=[200.0], ask_sizes=[100.0]),
+        ]
+        env = _build_crypto_env(
+            tmp_path / label, bars_rows=bars, signal_rows=[_signal(_S0, 8, 0.0)],
+            specs={_C: {"qty_step": 1.0}}, mark_df=marks, l2_df=pd.DataFrame(l2_rows),
+            start=days[0], end=days[-1], calendar=cal,
+        )
+        seen: list[tuple[int, tuple[float | None, float | None]]] = []
+
+        class _Probe(CryptoPerpStrategy):
+            def on_step(self, ctx: PerpContext) -> None:
+                seen.append((ctx.ts_ns, ctx.top_of_book(_C)))
+                if ctx.ts_ns == int(t0.value):
+                    ctx.submit_order(_C, "BUY", 1.0, spread_group_id="g0")
+
+        run = run_crypto_perp_backtest(
+            record_dir=tmp_path / f"rec_{label}", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+            slot=env["slot"], contract_specs=env["specs"], rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.0),
+            config=CryptoPerpConfig(), bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=_Probe(),
+        )
+        return seen, read_execution_record(run.record_dir)
+
+    seen_short, rec_short = _run_span("short_d0", [_S0])
+    seen_full, rec_full = _run_span("full_d0_d1", [_S0, _S1])
+    assert (int(t_d1_mid.value), (200.0, 200.0)) in seen_full
+    # D0 prefix invariance: D0 callbacks and D0 tables match identically between [D0] and [D0, D1].
+    assert [s for s in seen_full if s[0] < int(t_close.value)] == seen_short
+    assert rec_short.fills.equals(rec_full.fills)
+    for tbl in ("daily_positions", "equity", "costs", "cashflows"):
+        df_f = getattr(rec_full, tbl).to_pandas()
+        pd.testing.assert_frame_equal(
+            getattr(rec_short, tbl).to_pandas(),
+            df_f.loc[df_f["session_date"] == _S0].reset_index(drop=True),
+            rtol=0.0, atol=1e-12,
+        )
