@@ -2603,3 +2603,77 @@ def test_cli_stdout_cp1252_textiowrapper_handles_non_ascii_paths(
     payload = json.loads(lines[0])
     assert payload["ok"] is True and payload["dry_run"] is True
     assert Path(payload["plan"]["output_dir"]) == out.resolve()
+
+
+def test_nere3265_remote_lock_and_colab_worker_align_with_pyproject() -> None:
+    """NERE-3265 TD-P1-16: requirements-remote.lock, manifest/pack allowlists, and colab_worker.ipynb align with pyproject.toml."""
+    import tomllib
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+    from tools.remote import manifest as remote_manifest, pack as remote_pack
+
+    root = Path(__file__).resolve().parents[1]
+    pyproj = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    lock_text = (root / "tools/remote/requirements-remote.lock").read_text(encoding="utf-8")
+    assert "requirements.txt" not in lock_text and "pyproject.toml" in lock_text
+
+    def _parse_reqs(lines: list[str]) -> dict[str, Requirement]:
+        out: dict[str, Requirement] = {}
+        for raw in lines:
+            clean = raw.split("#", 1)[0].strip()
+            if not clean:
+                continue
+            req = Requirement(clean)
+            out[canonicalize_name(req.name)] = req
+        return out
+
+    lock_reqs = _parse_reqs(lock_text.splitlines())
+    core_reqs = _parse_reqs(pyproj["project"]["dependencies"])
+    opt_groups = pyproj["project"]["optional-dependencies"]
+    expected_reqs = dict(core_reqs)
+    for group in ("dev", "synthesis", "qlib", "acceleration", "backtest"):
+        for name, req in _parse_reqs(opt_groups[group]).items():
+            if name not in expected_reqs and name != "numpy":
+                expected_reqs[name] = req
+
+    # Every core dependency (including pydantic>=2,<3) must be present in requirements-remote.lock.
+    for core_name in core_reqs:
+        assert core_name in lock_reqs, f"Core dependency missing from requirements-remote.lock: {core_name}"
+
+    def _bounds(req: Requirement) -> tuple[Version | None, Version | None, Version | None]:
+        eq = lo = hi = None
+        for sp in req.specifier:
+            v = Version(sp.version)
+            if sp.operator == "==":
+                eq = v
+            elif sp.operator == ">=":
+                lo = v if lo is None or v > lo else lo
+            elif sp.operator == "<":
+                hi = v if hi is None or v < hi else hi
+        return eq, lo, hi
+
+    for name, lock_req in lock_reqs.items():
+        if name not in expected_reqs:
+            continue
+        p_eq, p_lo, p_hi = _bounds(expected_reqs[name])
+        l_eq, l_lo, l_hi = _bounds(lock_req)
+        if p_eq is not None:
+            assert l_eq == p_eq, f"{name}: lock {lock_req} != exact pin {expected_reqs[name]}"
+        if p_lo is not None:
+            assert l_eq is not None or (l_lo is not None and l_lo >= p_lo), (
+                f"{name}: lock {lock_req} weaker lower bound than {expected_reqs[name]}"
+            )
+        if p_hi is not None:
+            assert l_eq is not None or (l_hi is not None and l_hi <= p_hi), (
+                f"{name}: lock {lock_req} missing/weaker upper bound than {expected_reqs[name]}"
+            )
+
+    assert "requirements.txt" not in remote_manifest.DEFAULT_ALLOWED_ROOT_FILES
+    assert "requirements.txt" not in remote_pack.DEFAULT_RUNTIME_INCLUDE_PATHS
+
+    nb_text = (root / "tools/remote/colab_worker.ipynb").read_text(encoding="utf-8")
+    nb = json.loads(nb_text)
+    assert nb["cells"][0]["source"].startswith("# AlphaKiln Remote Colab Worker")
+    assert "ALPHAKILN_REMOTE_DIR" in nb_text
+    assert "Quantation" not in nb_text and "QUANT_REMOTE_DIR" not in nb_text

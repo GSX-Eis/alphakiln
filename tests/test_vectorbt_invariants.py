@@ -1359,3 +1359,131 @@ def test_a5_dynamic_pool_fractional_holding_period_fails_closed() -> None:
         price_db_path=None,
         frequency="1d",
     ) == "first_bar_prewindow_signal_mismatch"
+
+
+@pytest.mark.parametrize("index_order", ["asset_date", "date_asset"])
+def test_nere3265_price_wide_none_fallback_pivot_and_prefix_invariance(
+    tmp_path: Path, index_order: str
+) -> None:
+    """NERE-3265 TD-P0-2 (I1/I5/I6): price_wide=None fallback pivots pricing cleanly and preserves history prefix."""
+    import logging
+    from types import SimpleNamespace as NS
+    from factor_synthesis.orchestration.backtest_bridge import run_vectorbt_backtest
+
+    dates = pd.bdate_range("2026-01-05", periods=10)
+    prices = pd.DataFrame(
+        {
+            "A": np.linspace(10.0, 12.0, len(dates)),
+            "B": np.linspace(20.0, 19.0, len(dates)),
+            "C": np.linspace(15.0, 16.5, len(dates)),
+        },
+        index=dates,
+    )
+    scores = pd.DataFrame(
+        {
+            "A": np.linspace(3.0, 1.0, len(dates)),
+            "B": np.linspace(1.0, 3.0, len(dates)),
+            "C": np.full(len(dates), 2.0),
+        },
+        index=dates,
+    )
+
+    import duckdb
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+
+    with duckdb.connect(":memory:", config={"threads": 1}) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2026-01-01", "2026-01-31")
+        conn.execute(
+            "CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, "
+            "close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER)"
+        )
+
+        def _run(pw: pd.DataFrame, sc: pd.DataFrame) -> pd.Series:
+            stacked = pw.stack()
+            if index_order == "asset_date":
+                stacked = stacked.swaplevel()
+            stacked.index = stacked.index.set_names([None, None])
+            conn.execute("DELETE FROM price_data_daily")
+            conn.executemany(
+                "INSERT INTO price_data_daily VALUES (?, CAST(? AS DATE), ?, ?, ?, ?, 1000.0, 10000.0, 1.0, ?, ?, 0)",
+                [(c, str(d.date()), float(pw.loc[d, c]), float(pw.loc[d, c]) * 1.02, float(pw.loc[d, c]) * 0.98,
+                  float(pw.loc[d, c]), float(pw.loc[d, c]) * 1.1, float(pw.loc[d, c]) * 0.9)
+                 for d in pw.index for c in pw.columns],
+            )
+            synth = NS(
+                config={
+                    "analysis_period": {"start_date": str(pw.index[0].date()), "end_date": str(pw.index[-1].date())},
+                    "synthesis_methods": {"m": {"method": "size_conditional_elasticnet"}},
+                    "performance_evaluation": {
+                        "top_k_strategy": {
+                            "enabled": True, "top_k": 1, "rebalance_freq": "daily",
+                            "score_source": "input_factor", "enable_tday_filter": False,
+                            "init_cash": 10_000.0, "cost_rate": 0.0, "portfolio_audit_enabled": False,
+                        }
+                    },
+                    "output_settings": {"save_alignment_data": False},
+                },
+                config_path=str(tmp_path / "cfg.json"), run_id="fb",
+                factor_duckdb_path=None, price_duckdb_path=None, return_series_output_dir=None,
+                frequency="1d", _vectorbt_result_summaries=[], _execution_metrics={},
+                _p2_benchmark_done=True, skip_months_backtest=True, logger=logging.getLogger("test_fb"),
+                _resolve_active_synthesis_name=lambda fn, synthesis_name=None: "m",
+                _get_price_conn=lambda: conn,
+                _get_complete_price_data_for_vectorbt=lambda s, a, b: (None, None),
+                _use_slot_feeds=lambda: False, _get_slot=lambda: None,
+                _get_open_price_data=lambda s, a, b: None,
+                _compute_dynamic_pools_for_topk=lambda a, b: {},
+                _compute_execution_bars_fingerprint=lambda **kw: {"execution_bars_sha256": "0" * 64},
+                _build_backtest_trial_id=lambda **kw: "t1",
+                _extract_portfolio_returns=lambda pf: pf.returns().copy(),
+                _resolve_effective_execution_profile=lambda **kw: {},
+                _resolve_universe_filter_snapshot=lambda *a, **kw: {},
+            )
+            run_vectorbt_backtest(synth, sc, "m", stacked, synthesis_name="m")
+            assert len(synth._vectorbt_result_summaries) == 1
+            assert "error" not in synth._vectorbt_result_summaries[0], synth._vectorbt_result_summaries[0]
+            return synth._last_bundle_backtest["returns_series"]
+
+        cutoff = dates[5]
+        mutated = prices.copy()
+        mutated.loc[mutated.index > cutoff, :] *= 100.0
+        ret_full = _run(prices, scores)
+        ret_trunc = _run(prices.loc[:cutoff], scores.loc[:cutoff])
+        ret_mut = _run(mutated, scores)
+        pd.testing.assert_series_equal(ret_full.loc[:cutoff], ret_trunc, rtol=0.0, atol=1e-12)
+        pd.testing.assert_series_equal(ret_full.loc[:cutoff], ret_mut.loc[:cutoff], rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [AttributeError, TypeError, ValueError, RuntimeError],
+    ids=["attribute_error", "type_error", "value_error", "runtime_error"],
+)
+def test_nere3265_run_vectorbt_backtest_propagates_programming_and_contract_errors(
+    tmp_path: Path, exc_cls: type[Exception]
+) -> None:
+    """NERE-3265 TD-P0-2: outer run_vectorbt_backtest must never swallow programming/contract exceptions."""
+    import logging
+    from types import SimpleNamespace as NS
+    from factor_synthesis.orchestration.backtest_bridge import run_vectorbt_backtest
+
+    dates = pd.bdate_range("2026-01-05", periods=4)
+    prices = pd.DataFrame({"A": [10.0, 11.0, 12.0, 13.0]}, index=dates)
+    synth = NS(
+        config={
+            "analysis_period": {"start_date": "2026-01-05", "end_date": "2026-01-08"},
+            "synthesis_methods": {"m": {"method": "size_conditional_elasticnet"}},
+            "performance_evaluation": {"top_k_strategy": {"enabled": True, "top_k": 1}},
+            "output_settings": {},
+        },
+        config_path=str(tmp_path / "cfg.json"), run_id="err",
+        factor_duckdb_path=None, price_duckdb_path=None, return_series_output_dir=None,
+        _vectorbt_result_summaries=[], logger=logging.getLogger("test_err"),
+        _resolve_active_synthesis_name=lambda fn, synthesis_name=None: "m",
+        _get_price_conn=lambda: None,
+        _get_complete_price_data_for_vectorbt=lambda *a, **kw: (_ for _ in ()).throw(exc_cls("injected boom")),
+    )
+    with pytest.raises(exc_cls, match="injected boom"):
+        run_vectorbt_backtest(synth, prices, "m", prices.rename_axis(index="date", columns="asset").stack(), synthesis_name="m")

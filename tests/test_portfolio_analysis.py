@@ -1082,3 +1082,38 @@ def test_nere3254_r2_p1_1_liquidation_fee_map_without_verified_owner(paired: boo
         k=1, book=1000., capital_base=1000., session_calendar=SessionCalendar("UTC_24X7", d, "2026-03-11"),
         cashflow_event_map={"cf-liq-000001": "A"})
     assert {e.event_id: e.cashflow_pnl for e in out.ranked_events if e.cashflow_count} == {"A": -0.9}
+
+
+@pytest.mark.parametrize(
+    ("error_payload", "reason", "exit_code", "expected_msg", "expected_exit"),
+    [
+        (None, "runner crashed", 1, "runner crashed", 1),
+        ({}, "empty error map", 2, "empty error map", 2),
+        (None, "", 0, "backtest failed", 1),
+        ({"message": "explicit err"}, "fallback reason", 3, "explicit err", 3),
+    ],
+    ids=["error_none_uses_reason", "empty_error_dict_uses_reason", "empty_error_and_reason_uses_default", "explicit_error_message"],
+)
+def test_nere3265_capital_batch_failed_tier_error_fallback(
+    tmp_path: Path,
+    error_payload: dict[str, Any] | None,
+    reason: str,
+    exit_code: int,
+    expected_msg: str,
+    expected_exit: int,
+) -> None:
+    """NERE-3265 TD-P0-1: failed tier with res.error=None or empty error never raises AttributeError on .summary/.get."""
+    def _failing_runner(ns: argparse.Namespace) -> harness_runner.HarnessResult:
+        return harness_runner.HarnessResult(
+            action="backtest", ok=False, exit_code=exit_code, status="failed", reason=reason,
+            mode="local", output_dir=tmp_path / ns.run_id, command=["backtest"],
+            metrics={}, artifacts=[], warnings=[], run_id=ns.run_id,
+            error=error_payload, backend="vectorbt_native",
+        )
+
+    batch = run_capital_batch(bundle="b", output_root=tmp_path / "out", capitals=[1000.0], backtest_runner=_failing_runner)
+    assert batch.all_ok is False
+    tier = batch.tiers[0]
+    assert tier.ok is False
+    assert tier.exit_code == expected_exit
+    assert tier.error == expected_msg

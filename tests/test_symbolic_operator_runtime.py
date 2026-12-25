@@ -342,3 +342,62 @@ def test_compiled_factor_and_promoted_factors_match_runtime_i5(tmp_path: Path) -
     runtime_df = feat_df[["date", "code"]].assign(factor=runtime_vals).pivot(index="date", columns="code", values="factor").sort_index()
     pd.testing.assert_frame_equal(compiled_df, runtime_df, atol=1e-12, rtol=0.0)
 
+
+def test_nere3265_runtime_namespace_single_source_93_operators_parity() -> None:
+    """NERE-3265 TD-P0-5 (I5): RUNTIME_NAMESPACE_SOURCE is generated from _RUNTIME_OPERATOR_BINDINGS with 93-op parity."""
+    import ast
+    from factor_mining.symbolic import operator_runtime as ort
+
+    # Verify source file no longer duplicates a raw multi-operator string literal for RUNTIME_NAMESPACE_SOURCE.
+    mod_ast = ast.parse(Path(ort.__file__).read_text(encoding="utf-8"))
+    ns_assigns = [
+        node.value
+        for node in mod_ast.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "RUNTIME_NAMESPACE_SOURCE" for t in node.targets)
+    ]
+    assert len(ns_assigns) == 1 and not isinstance(ns_assigns[0], ast.Constant)
+
+    # Verify generated RUNTIME_NAMESPACE_SOURCE matches _RUNTIME_OPERATOR_BINDINGS across all 93 operators.
+    ns_tree = ast.parse(ort.RUNTIME_NAMESPACE_SOURCE)
+    fn_node = next(n for n in ns_tree.body if isinstance(n, ast.FunctionDef) and n.name == "runtime_namespace")
+    dict_arg = next(
+        stmt.value.args[0]
+        for stmt in fn_node.body
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and stmt.value.func.attr == "update"
+    )
+    reserved = {"features", "dates", "codes", "in_pool", "__builtins__"}
+    generated_ops = {
+        ast.literal_eval(k): ast.unparse(v)
+        for k, v in zip(dict_arg.keys, dict_arg.values)
+        if ast.literal_eval(k) not in reserved
+    }
+    expected_ops = {
+        k: ast.unparse(ast.parse(v, mode="eval").body)
+        for k, v in ort._RUNTIME_OPERATOR_BINDINGS.items()
+    }
+    assert len(expected_ops) == 93
+    assert generated_ops == expected_ops
+
+    # Behavioral parity between runtime_namespace and freshly compiled full-operator namespace.
+    full_globals: dict = {}
+    exec(ort.RUNTIME_SOURCE, full_globals)
+    exec(ort.runtime_namespace_source_for_operators(set(ort._RUNTIME_OPERATOR_BINDINGS)), full_globals)
+    dates = pd.Series(pd.bdate_range("2024-01-02", periods=6).tolist() * 2)
+    codes = pd.Series(["A"] * 6 + ["B"] * 6)
+    x = pd.Series([10.0, 11.0, 10.5, 12.0, 11.5, 13.0, 20.0, 19.0, 21.0, 20.5, 22.0, 21.5])
+    y = pd.Series([1.0, 2.0, 1.5, 2.5, 2.0, 3.0, 4.0, 3.5, 4.5, 4.0, 5.0, 4.5])
+    feats = {"x": x, "y": y, "log_market_cap": pd.Series(np.linspace(1.0, 2.0, len(x)))}
+    ns_direct = ort.runtime_namespace(feats, dates, codes)
+    ns_compiled = full_globals["runtime_namespace"](feats, dates, codes)
+    assert set(expected_ops).issubset(ns_direct) and set(expected_ops).issubset(ns_compiled)
+    for op_name, args in (
+        ("add", (x, y)), ("div", (x, y)), ("log", (x,)), ("cs_rank", (x,)),
+        ("ts_mean", (x, 3)), ("ts_corr", (x, y, 4)), ("rsi", (x, 3)), ("where", (x > 15.0, x, y)),
+        ("neutralize_size", (x,)),
+    ):
+        pd.testing.assert_series_equal(ns_direct[op_name](*args), ns_compiled[op_name](*args), atol=1e-12, rtol=0.0)
+

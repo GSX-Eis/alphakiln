@@ -58,6 +58,12 @@ _FORBIDDEN_EMAIL_PATTERNS = (
     ("forbidden_private_email", re.compile(re.escape(_j("ft1148", "137")), re.IGNORECASE)),
     ("forbidden_local_user_email", re.compile(re.escape(_j("shao", "xuan")), re.IGNORECASE)),
 )
+_EMAIL_ALLOWLIST_CUTOFF_SHA = "986382ab5c36f895b44e69fa4347163475959636"
+_ALLOWED_COMMIT_EMAILS: frozenset[str] = frozenset({
+    "269427205+gsx-eis@users.noreply.github.com",
+    "noreply@github.com",
+    "github@multica.ai",
+})
 _BOM_ENCODINGS = (
     (b"\x00\x00\xfe\xff", "utf-32"), (b"\xff\xfe\x00\x00", "utf-32"),
     (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"), (b"\xef\xbb\xbf", "utf-8-sig"),
@@ -174,15 +180,36 @@ def scan_all_tracked(repo: Path) -> list[Finding]:
     return findings
 
 
+def _resolve_allowlist_cutoff(repo: Path) -> str:
+    cutoff = _EMAIL_ALLOWLIST_CUTOFF_SHA.strip()
+    if not cutoff or cutoff.startswith("-"):
+        raise RuntimeError("invalid email allowlist cutoff commit")
+    proc = _git(repo, ["rev-parse", "--verify", "--quiet", f"{cutoff}^{{commit}}"])
+    resolved = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not resolved:
+        raise RuntimeError(f"cannot resolve email allowlist cutoff commit '{cutoff}'")
+    return resolved
+
+
 def check_commit_emails(repo: Path, rev_spec: str | None) -> list[Finding]:
     target = rev_spec or ("HEAD" if _git(repo, ["rev-parse", "--verify", "--quiet", "HEAD"]).returncode == 0 else None)
     if target is None:
         return []
+    if target.startswith("-"):
+        raise RuntimeError(f"invalid commit range '{target}'")
     findings: list[Finding] = []
     for line in filter(None, _git(repo, ["log", "--format=%H%x1f%ae%x1f%ce", target], check=True).stdout.splitlines()):
         sha, author_email, committer_email = (line.split("\x1f") + ["", ""])[:3]
         for role, email in (("author", author_email), ("committer", committer_email)):
             findings.extend(Finding(f"commit:{sha[:12]}", r, f"blocked {role} email") for r, p in _FORBIDDEN_EMAIL_PATTERNS if p.search(email))
+    cutoff_sha = _resolve_allowlist_cutoff(repo)
+    for line in filter(None, _git(repo, ["log", "--format=%H%x1f%ae%x1f%ce", target, f"^{cutoff_sha}"], check=True).stdout.splitlines()):
+        sha, author_email, committer_email = (line.split("\x1f") + ["", ""])[:3]
+        for role, email in (("author", author_email), ("committer", committer_email)):
+            if email.strip().lower() not in _ALLOWED_COMMIT_EMAILS:
+                findings.append(
+                    Finding(f"commit:{sha[:12]}", "unapproved_commit_email", f"unapproved {role} email (not in noreply allowlist)")
+                )
     return findings
 
 

@@ -24,7 +24,7 @@ DEFAULT_ARCHIVE_NAME, DEFAULT_JOB_FILE, _FIXED_MTIME = "source.tar.gz", "job.jso
 DEFAULT_RUNTIME_INCLUDE_PATHS: tuple[str, ...] = (
     "backtest_and_analysis", "config/evaluation/defaults.yaml", "config/markets/_shared/calendar_overrides.yaml",
     "data_pipeline", "factor_synthesis", "slots", "targets", "tools", "utils",
-    "pyproject.toml", "requirements.txt", "run_analysis_main.py", "run_factor_synthesis.py",
+    "pyproject.toml", "run_analysis_main.py", "run_factor_synthesis.py",
 )
 
 
