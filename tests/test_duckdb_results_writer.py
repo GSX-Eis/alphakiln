@@ -79,6 +79,29 @@ def test_connect_read_only_with_retry_respects_wait_budget_and_no_reexport_shell
     assert "pid=42" in exc_info.value.stats.last_holder
 
 
+def test_read_lock_times_out_without_scope(monkeypatch) -> None:
+    """NERE-3274 R1 P1-1: connect_read_only_with_retry enforces a finite default deadline without outer budget."""
+    from types import SimpleNamespace
+    from utils import data_store, duckdb_lock
+    from utils.duckdb_results_writer import connect_read_only_with_retry
+
+    now = 0.0
+
+    def tick(seconds):
+        nonlocal now
+        now += seconds
+        assert now < 40_000, "still retrying without a deadline"
+
+    def locked(*args, **kwargs):
+        raise RuntimeError("Could not set lock on file: Conflicting lock is held in python (PID 42) by user tester.")
+
+    monkeypatch.setattr(data_store.duckdb, "connect", locked)
+    monkeypatch.setattr(duckdb_lock, "time", SimpleNamespace(monotonic=lambda: now, sleep=tick))
+    assert duckdb_lock.current_wait_budget() is None
+    with pytest.raises(duckdb_lock.DuckDBLockTimeout):
+        connect_read_only_with_retry("synthetic.duckdb", retry_interval_sec=10_000)
+
+
 def _factor_df(values: list[float]) -> pd.DataFrame:
     dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
     return pd.DataFrame(

@@ -486,3 +486,21 @@ def test_calendar_hash_is_pure_semantic_and_ignores_package_versions_nere3274(tm
     p_halfday.write_text(json.dumps(spec_halfday), encoding='utf-8')
     cal_meta = SessionCalendar('XSHG', '2026-09-25', '2026-09-30', overrides_path=p_halfday)
     assert cal_meta.calendar_hash != cal_halfday.calendar_hash
+
+
+@pytest.mark.parametrize("package", ["exchange-calendars", "tzdata"])
+def test_calendar_hash_ignores_dependency_version(monkeypatch, package):
+    """NERE-3274 R1 P1-3: individually perturb exchange-calendars and tzdata across both metadata.version and module-level binding."""
+    from importlib import metadata
+    import utils.session_calendar as sc
+
+    args = ("XSHG", "2026-09-25", "2026-09-30")
+    baseline = sc.SessionCalendar(*args).calendar_hash
+    original = metadata.version
+
+    def drifted(name):
+        return "9999.0" if name == package else original(name)
+
+    monkeypatch.setattr(metadata, "version", drifted)
+    monkeypatch.setattr(sc, "version", drifted, raising=False)
+    assert sc.SessionCalendar(*args).calendar_hash == baseline

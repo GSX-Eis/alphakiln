@@ -12,6 +12,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from utils.price_adjustment import PriceScale
+
 _META_KEY = b"alphakiln.cache_meta"
 _TYPE_TAG = "__ak_type__"
 
@@ -20,6 +22,12 @@ def _object_columns(df: pd.DataFrame) -> list[str]:
     if not df.columns.is_unique or not all(isinstance(col, str) for col in df.columns):
         return []
     return [col for col in df.columns if df[col].dtype == object]
+
+
+def _range_index_meta(df: pd.DataFrame) -> dict[str, Any] | None:
+    if not isinstance(df.index, pd.RangeIndex):
+        return None
+    return {"start": df.index.start, "stop": df.index.stop, "step": df.index.step, "name": df.index.name}
 
 
 def _frame_to_ipc_b64(frame: pd.DataFrame) -> str:
@@ -32,6 +40,7 @@ def _frame_to_ipc_b64(frame: pd.DataFrame) -> str:
 
 def encode_json_value(value: Any) -> Any:
     """Encode Python/pandas metadata into strict JSON (allow_nan=False, no pickle)."""
+    if isinstance(value, PriceScale): return {_TYPE_TAG: "price_scale", "v": value.value}
     if isinstance(value, Enum): return encode_json_value(value.value)
     if value is None or isinstance(value, (bool, int, str)): return value
     if isinstance(value, (float, np.floating)):
@@ -51,6 +60,7 @@ def encode_json_value(value: Any) -> Any:
             _TYPE_TAG: "df", "ipc": _frame_to_ipc_b64(value),
             "attrs": encode_json_value(dict(value.attrs)) if value.attrs else {},
             "freq": value.index.freqstr if isinstance(value.index, pd.DatetimeIndex) else None,
+            "range_index": _range_index_meta(value),
             "obj_cols": _object_columns(value),
         }
     if isinstance(value, (tuple, set, frozenset)):
@@ -70,6 +80,7 @@ def decode_json_value(value: Any) -> Any:
     tag = value.get(_TYPE_TAG)
     if tag is None: return {k: decode_json_value(v) for k, v in value.items()}
     if tag == "float": return float(value["v"])
+    if tag == "price_scale": return PriceScale(value["v"])
     if tag == "nat": return pd.NaT
     if tag == "ts":
         ts, tz = pd.Timestamp(value["iso"]), value.get("tz")
@@ -94,7 +105,9 @@ def _restore_frame_metadata(df: pd.DataFrame, meta: dict[str, Any]) -> None:
     for col in meta.get("obj_cols") or ():
         if col in df.columns and df[col].dtype != object:
             df[col] = df[col].astype(object)
-    if (freq := meta.get("freq")) and isinstance(df.index, pd.DatetimeIndex):
+    if isinstance(ri := meta.get("range_index"), dict) and len(df) == len(range(ri["start"], ri["stop"], ri["step"])):
+        df.index = pd.RangeIndex(ri["start"], ri["stop"], ri["step"], name=ri.get("name"))
+    elif (freq := meta.get("freq")) and isinstance(df.index, pd.DatetimeIndex):
         try:
             df.index.freq = pd.tseries.frequencies.to_offset(freq)
         except ValueError:
@@ -131,6 +144,7 @@ def write_parquet_frame(
         "format": "parquet-cache-v1",
         "attrs": encode_json_value(attrs) if attrs else {},
         "freq": df.index.freqstr if isinstance(df.index, pd.DatetimeIndex) else None,
+        "range_index": _range_index_meta(df),
         "obj_cols": _object_columns(df),
         "extra": encode_json_value(extra_meta) if extra_meta else {},
     }

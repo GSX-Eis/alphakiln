@@ -15,6 +15,7 @@ from utils.data_store import _open_duckdb, _reject_sqlite_file, check_side_chann
 
 logger = logging.getLogger(__name__)
 DUCKDB_LOCK_WAIT_INTERVAL_SEC = 30
+DEFAULT_READ_LOCK_TIMEOUT_SEC = 300.0
 _POSTPROCESS_LOCKS_GUARD = threading.Lock()
 _POSTPROCESS_LOCKS: dict[Path, threading.Lock] = {}
 _WAIT_CONFIG: ContextVar[tuple[float, float, str] | None] = ContextVar("duckdb_wait_config", default=None)

@@ -212,6 +212,39 @@ def test_build_training_panel_cache_isolates_distinct_calendars(tmp_path, monkey
     assert p_a_parquet.is_file()
 
 
+def test_symbolic_cache_preserves_index_and_scale(tmp_path, monkeypatch):
+    """NERE-3274 R1 P1-2: Parquet cache hit preserves exact RangeIndex type/name and PriceScale enum attr."""
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.price_adjustment import PRICE_SCALE_ATTR
+    from utils.trading_calendar import TradingCalendar
+
+    monkeypatch.setattr(loader, 'binding_contract', lambda: {})
+    dates = pd.date_range("2024-01-02", periods=3)
+    db = tmp_path / "prices.duckdb"
+    _write_daily_db(db, pd.DataFrame({
+        "stock_code": ["A"] * 3, "date": dates,
+        "open": [10., 11., 12.], "high": [10., 11., 12.], "low": [10., 11., 12.],
+        "close": [10., 11., 12.], "volume": [1000.] * 3,
+        "money": [10000., 11000., 12000.], "factor": [1.] * 3,
+    }))
+    cal = TradingCalendar(dates, "2024-01-02", "2024-01-04", "TEST")
+    rt = {"duckdb_path": str(db), "cache_dir": str(tmp_path / "cache"),
+          "start_date": "2024-01-02", "end_date": "2024-01-04",
+          "code_list": ["A"], "trading_calendar": cal}
+    ctx = AnalysisContext("synthetic.json", {"pit_adjustment": {"enabled": True}}, {}, {}, {}, rt)
+    cfg = {"features": {"daily_price_fields": ["close"]}, "label": {"target_period": 1}}
+    cold = loader.build_training_panel(cfg, ctx, drop_missing_labels=False)
+
+    def unexpected_source_read(*args, **kwargs):
+        raise AssertionError("expected a Parquet cache hit")
+
+    monkeypatch.setattr(loader, "load_daily_price_panel", unexpected_source_read)
+    warm = loader.build_training_panel(cfg, ctx, drop_missing_labels=False)
+    assert type(warm.attrs[PRICE_SCALE_ATTR]) is type(cold.attrs[PRICE_SCALE_ATTR])
+    assert warm.attrs[PRICE_SCALE_ATTR] == cold.attrs[PRICE_SCALE_ATTR]
+    pd.testing.assert_frame_equal(warm, cold, check_exact=True, check_index_type=True)
+
+
 def test_build_training_panel_cache_isolates_post_rerank_periods(tmp_path, monkeypatch):
     from factor_mining.symbolic.config import AnalysisContext
     from utils.trading_calendar import TradingCalendar

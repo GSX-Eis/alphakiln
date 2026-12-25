@@ -97,13 +97,18 @@ def connect_read_only_with_retry(
     if allow_labels:
         kw["allow_labels"] = True
     budget = duckdb_lock.current_wait_budget()
+    effective_timeout = (
+        timeout_sec
+        if timeout_sec is not None
+        else (budget[0] if budget is not None else duckdb_lock.DEFAULT_READ_LOCK_TIMEOUT_SEC)
+    )
     effective_interval = min(retry_interval_sec, budget[1]) if budget is not None else retry_interval_sec
     conn, _ = duckdb_lock._retry_on_duckdb_lock(
         Path(duckdb_path),
         access_mode="read",
         stage="read-connect",
         run_id=budget[2] if budget is not None else "",
-        timeout_sec=timeout_sec,
+        timeout_sec=effective_timeout,
         interval_sec=effective_interval,
         attempt_fn=lambda: connect_read_only(duckdb_path, **kw),
     )
