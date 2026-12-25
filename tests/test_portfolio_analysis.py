@@ -884,3 +884,38 @@ def test_p1_1_midnight_funding_session_boundary_cases(
         verified_fill_sessions=verified_sessions, cashflow_event_map={"cf_mid": "manual_override"},
     )
     assert {e.event_id: e.cashflow_pnl for e in mapped.ranked_events}["manual_override"] == pytest.approx(-10.0)
+
+
+@pytest.mark.parametrize("case", ["ungrouped_liq_fill", "ungrouped_liq_cashflow_only", "normal_grouped_closes"])
+def test_nere3239_shared_multigroup_liquidation_fail_closed(case: str) -> None:
+    """NERE-3239 I6 (Reviewer P0-4): exact per-group drop-Top-k rejects ungrouped liquidation on shared multi-group contract."""
+    days = ["2026-01-01"]
+    cal = SessionCalendar("UTC_24X7", "2026-01-01", "2026-01-02")
+    fill_rows = [
+        dict(fill_id="f-000001", timestamp_utc=_utc("2026-01-01", 1), instrument_id="BTCUSDT.BINANCE", side="BUY", qty=2.0, price=100.0, multiplier=1.0, fee=0.0, spread_group_id="A"),
+        dict(fill_id="f-000002", timestamp_utc=_utc("2026-01-01", 2), instrument_id="BTCUSDT.BINANCE", side="BUY", qty=1.0, price=100.0, multiplier=1.0, fee=0.0, spread_group_id="B"),
+    ]
+    cf_rows: list[dict[str, Any]] = []
+    if case == "ungrouped_liq_fill":
+        fill_rows.append(dict(fill_id="liq-close-000003", timestamp_utc=_utc("2026-01-01", 6), instrument_id="BTCUSDT.BINANCE", side="SELL", qty=3.0, price=80.0, multiplier=1.0, fee=0.0, spread_group_id=None))
+    elif case == "ungrouped_liq_cashflow_only":
+        cf_rows.append(dict(cashflow_id="cf-liq-000001", timestamp_utc=_utc("2026-01-01", 6), session_date="2026-01-01", instrument_id="BTCUSDT.BINANCE", kind="liquidation", amount=-1.5, currency="USDT", fx_rate_to_base=1.0))
+    else:
+        fill_rows.extend([
+            dict(fill_id="f-000003", timestamp_utc=_utc("2026-01-01", 6), instrument_id="BTCUSDT.BINANCE", side="SELL", qty=1.0, price=105.0, multiplier=1.0, fee=0.0, spread_group_id="B"),
+            dict(fill_id="f-000004", timestamp_utc=_utc("2026-01-01", 8), instrument_id="BTCUSDT.BINANCE", side="SELL", qty=2.0, price=102.0, multiplier=1.0, fee=0.0, spread_group_id="A"),
+        ])
+        cf_rows.append(dict(cashflow_id="cf-fund-000001", timestamp_utc=_utc("2026-01-01", 6), session_date="2026-01-01", instrument_id="BTCUSDT.BINANCE", kind="funding", amount=-0.3, currency="USDT", fx_rate_to_base=1.0))
+    eq = pa.table(dict(timestamp_utc=[_utc("2026-01-01", 23, 59)], session_date=days, equity=[1008.7], pnl=[8.7]), schema=TABLE_SCHEMAS["equity"])
+    rec = _make_record(
+        fills=pa.Table.from_pylist(fill_rows, schema=TABLE_SCHEMAS["fills"]),
+        equity=eq,
+        cashflows=pa.Table.from_pylist(cf_rows, schema=TABLE_SCHEMAS["cashflows"]) if cf_rows else None,
+    )
+    if case != "normal_grouped_closes":
+        with pytest.raises(ValueError, match="shared multi-group position"):
+            analyze_drop_top_k(rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal)
+    else:
+        res = analyze_drop_top_k(rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal)
+        by_id = {e.event_id: e.event_pnl for e in res.ranked_events}
+        assert by_id["B"] == pytest.approx(4.9) and by_id["A"] == pytest.approx(3.8)

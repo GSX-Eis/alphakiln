@@ -71,6 +71,7 @@ class ExecutionLossSummary:
     weight_tolerance: float
     coverage: float
     missing_reference_rows: int = 0
+    status: str = "ok"
 
 
 @dataclass(frozen=True)
@@ -875,20 +876,39 @@ class L2OrderbookStream:
         best_ask = next((float(lv[0]) for lv in book[4] if lv[1] > qty_eps), None)
         return best_bid, best_ask
 
-    def sweep(self, inst: str, side: str, qty: float, *, commit: bool = True, allow_partial: bool = False, qty_step: float | None = None, qty_eps: float = 1e-12) -> tuple[float, float, float]:
+    def sweep(
+        self, inst: str, side: str, qty: float, *, commit: bool = True, allow_partial: bool = False,
+        qty_step: float | None = None, qty_eps: float = 1e-12, limit_price: float | None = None,
+    ) -> tuple[float, float, float]:
+        if limit_price is not None:
+            if isinstance(limit_price, bool) or not isinstance(limit_price, Real) or not math.isfinite(float(limit_price)) or float(limit_price) <= 0.0:
+                raise self._err(f"Invalid limit_price: {limit_price!r}")
+            lim = float(limit_price)
+        else:
+            lim = None
         if (book := self._latest.get(inst)) is None: raise self._err(f"No causal orderbook_l2 snapshot for {inst}")
-        if not (levels := [lv for lv in (book[4] if side == "BUY" else book[3]) if lv[1] > qty_eps]): return 0.0, 0.0, 0.0
+        if not (raw_levels := [lv for lv in (book[4] if side == "BUY" else book[3]) if lv[1] > qty_eps]): return 0.0, 0.0, 0.0
+        ref_px = raw_levels[0][0]
+        levels = raw_levels if lim is None else [lv for lv in raw_levels if (lv[0] <= lim if side == "BUY" else lv[0] >= lim)]
+        if not levels: return 0.0, 0.0, ref_px
         avail, fill_q = math.fsum(lv[1] for lv in levels), float(qty)
-        if fill_q <= qty_eps: return 0.0, 0.0, levels[0][0]
+        if fill_q <= qty_eps: return 0.0, 0.0, ref_px
         if fill_q > avail + qty_eps:
-            if not allow_partial: return 0.0, 0.0, levels[0][0]
-            if (fill_q := float(quantize_qty_to_step(avail, qty_step, rounding="floor")) if qty_step is not None else avail) <= qty_eps: return 0.0, 0.0, levels[0][0]
+            if not allow_partial: return 0.0, 0.0, ref_px
+            if (fill_q := float(quantize_qty_to_step(avail, qty_step, rounding="floor")) if qty_step is not None else avail) <= qty_eps: return 0.0, 0.0, ref_px
         rem, notional = fill_q, 0.0
         for lv in levels:
             take = min(rem, lv[1]); notional += take * lv[0]; rem -= take
             if commit: lv[1] = max(0.0, lv[1] - take)
             if rem <= qty_eps: break
-        return fill_q, notional / fill_q, levels[0][0]
+        return fill_q, notional / fill_q, ref_px
+
+
+def _fill_id_sort_key(fill_id: str) -> tuple[int, str, int, str]:
+    prefix, sep, tail = fill_id.rpartition("-")
+    if sep and tail.isdigit():
+        return (0, prefix, int(tail), fill_id)
+    return (1, fill_id, 0, fill_id)
 
 
 def _load_orderbook_l2(by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]], snap_dir: Path) -> dict[str, list[_L2BookSnapshot]]:
@@ -1015,7 +1035,7 @@ def _check_fills_in_bars(
             int(ts_ns_col[i]),
             sess_rank.get(pre_sess[i], len(sess_rank)) if pre_sess[i] is not None else len(sess_rank),
             pre_stage[i],
-            str(df.iloc[i]["fill_id"]),
+            _fill_id_sort_key(str(df.iloc[i]["fill_id"])),
         ),
     )
     batch_signed_by_key: dict[tuple[str, int], float] = {}
@@ -1787,7 +1807,11 @@ def _reconcile_i5(
     l2_stream: L2OrderbookStream | None = None,
     l2_reference_price: str = "bbo_directional",
     mark_by_inst: Mapping[str, list[_BarRow]] | None = None,
+    reconcile_target_weights: bool = True,
 ) -> tuple[pd.DataFrame, ExecutionLossSummary]:
+    if not reconcile_target_weights:
+        cols = ["timestamp_utc", "session_date", "instrument_id", "target_weight", "actual_qty", "multiplier", "price", "equity", "notional_weight", "actual_weight", "weight_deviation", "abs_deviation", "exceeds_tolerance"]
+        return pd.DataFrame(columns=cols), ExecutionLossSummary(0, 0, None, None, 0, float(weight_tolerance), 0.0, 0, "not_applicable")
     if target_weight_basis not in ("notional", "margin"):
         raise ValueError(f"Unsupported target_weight_basis {target_weight_basis!r}; expected 'notional' or 'margin'")
     if isinstance(leverage, bool) or not math.isfinite(float(leverage)) or float(leverage) <= 0.0:
@@ -1808,7 +1832,7 @@ def _reconcile_i5(
         fills_by_sess.setdefault(fill["session_date"], []).append(fill)
     ordered_fills = sorted(
         matched_fills,
-        key=lambda f: (int(f["ts_ns"]), 0 if str(f.get("fill_id", "")).startswith("liq-close-") else 1, str(f.get("fill_id", ""))),
+        key=lambda f: (int(f["ts_ns"]), 0 if str(f.get("fill_id", "")).startswith("liq-close-") else 1, _fill_id_sort_key(str(f.get("fill_id", "")))),
     ) if use_l2 else []
     f_ptr = 0
     ordered_cfs_by_sess: dict[str, list[Mapping[str, Any]]] = {
@@ -2055,6 +2079,7 @@ def import_execution_record(
     l2_reference_price: str = "bbo_directional",
     carry_model_kind: str | None = None,
     funding_settlement_hours: Sequence[int] | None = None,
+    reconcile_target_weights: bool = True,
 ) -> ExecutionRecordImportResult:
     """Validate an execution_record.v2 fail-closed and write an I5 target-weight loss report."""
     checks: list[ImportCheckItem] = []
@@ -2232,9 +2257,10 @@ def import_execution_record(
                 venue_by_instrument=venue_by_instrument,
                 venue_capitals=venue_capitals,
                 fill_model=fill_model,
-                l2_stream=(L2OrderbookStream(l2_path) if l2_path is not None else None),
+                l2_stream=(L2OrderbookStream(l2_path) if (reconcile_target_weights and l2_path is not None) else None),
                 l2_reference_price=l2_reference_price,
                 mark_by_inst=(mark_by_inst if valuation_price_source == "mark_price" else None),
+                reconcile_target_weights=reconcile_target_weights,
             )
         except ValueError as exc:
             raise _CheckFailed(ImportCheckId.EQUITY_MISMATCH, str(exc)) from exc

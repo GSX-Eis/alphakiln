@@ -4,19 +4,23 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_FLOOR
-import json, math
-from numbers import Real
+import heapq, json, math
+from numbers import Integral, Real
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import numpy as np, pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
 from targets._contracts.manifest import verify_deploy_manifest
 from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
+from tools.backtest_backends.crypto_perp_native.strategy import (
+    CryptoPerpStrategy, InstrumentView, LiquidationEvent, OrderResult, PerpContext, PitEvent, PositionView, freeze_value,
+)
 from tools.backtest_backends.registry import BacktestBackendError
 from tools.backtest_backends.snapshot import (
     BacktestSnapshotResult, SNAPSHOT_ROLE_BARS, SNAPSHOT_ROLE_FUNDING_RATES,
-    SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2,
+    SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2, SNAPSHOT_ROLE_PIT_EVENTS,
     read_backtest_snapshot_manifest, resolve_backtest_snapshot_tables,
 )
 from utils.contracts.execution_record import BackendId, TABLE_SCHEMAS, write_execution_record
@@ -68,17 +72,75 @@ def _ts_ns(series: pd.Series, label: str) -> np.ndarray:
     return pd.DatetimeIndex(parsed).as_unit("ns").asi8
 
 
+def _norm_cell(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, pd.Timestamp):
+        return None if pd.isna(val) else val.isoformat()
+    if isinstance(val, np.generic):
+        val = val.item()
+    if isinstance(val, float) and math.isnan(val):
+        return None
+    return val
+
+
+def _load_pit_events(
+    pe_df: pd.DataFrame, *, first_start: int, last_end: int, diag: dict[str, int],
+) -> dict[int, tuple[PitEvent, ...]]:
+    cols = set(pe_df.columns)
+    if missing := {"event_ts_utc", "available_at_utc"} - cols:
+        raise BacktestBackendError(f"pit_events missing required column(s): {sorted(missing)}")
+    if pe_df.empty:
+        return {}
+    ev_arr, av_arr = _ts_ns(pe_df["event_ts_utc"], "pit_events.event_ts_utc"), _ts_ns(pe_df["available_at_utc"], "pit_events.available_at_utc")
+    extra_cols = sorted(c for c in pe_df.columns if c not in ("event_ts_utc", "available_at_utc"))
+    seen_ids: dict[tuple[int, int, str], tuple[str | None, str]] = {}
+    records: list[tuple[int, int, int, str, str, str, PitEvent]] = []
+    for i in range(len(pe_df)):
+        ev_ns, av_ns = int(ev_arr[i]), int(av_arr[i])
+        if av_ns < ev_ns:
+            raise BacktestBackendError(f"pit_events row {i}: available_at_utc ({av_ns}) < event_ts_utc ({ev_ns})")
+        eff_ns = max(ev_ns, av_ns)
+        if not (first_start <= eff_ns < last_end):
+            continue
+        raw_inst = _norm_cell(pe_df["instrument_id"].iat[i]) if "instrument_id" in cols else None
+        inst_id = str(raw_inst).strip() if raw_inst is not None and str(raw_inst).strip() else None
+        raw_eid = _norm_cell(pe_df["event_id"].iat[i]) if "event_id" in cols else None
+        event_id = str(raw_eid).strip() if raw_eid is not None and str(raw_eid).strip() else None
+        raw_payload = {c: _norm_cell(pe_df[c].iat[i]) for c in extra_cols}
+        payload_key = json.dumps(raw_payload, sort_keys=True, separators=(",", ":"), default=str)
+        if event_id is not None:
+            dkey = (eff_ns, ev_ns, event_id)
+            if (prev := seen_ids.get(dkey)) is not None:
+                if prev != (inst_id, payload_key):
+                    raise BacktestBackendError(f"Conflicting duplicate pit_events for event_id={event_id!r} at eff_ns={eff_ns}")
+                diag["duplicate_pit_events_skipped"] = diag.get("duplicate_pit_events_skipped", 0) + 1
+                continue
+            seen_ids[dkey] = (inst_id, payload_key)
+        ev = PitEvent(ev_ns, av_ns, eff_ns, inst_id, event_id, freeze_value(raw_payload))
+        records.append((eff_ns, ev_ns, 0 if event_id is not None else 1, event_id or "", inst_id or "", payload_key, ev))
+    records.sort(key=lambda r: r[:6])
+    grouped: dict[int, list[PitEvent]] = {}
+    for rec in records:
+        grouped.setdefault(rec[0], []).append(rec[6])
+    return {k: tuple(v) for k, v in grouped.items()}
+
+
 def run_crypto_perp_backtest(
     *, record_dir: str | Path, snapshot_dir: str | Path | BacktestSnapshotResult, signal_pack: str | Path,
     slot: Any, contract_specs: Mapping[str, Any], rules: ExecutionRuleSet | None = None,
     config: CryptoPerpConfig | None = None, bundle_hash: str, signal_file_sha256: str,
     snapshot_manifest_sha256: str, backend_config_sha256: str, diagnostics_path: str | Path | None = None,
+    strategy: CryptoPerpStrategy | None = None,
+    strategy_source_sha256: str | None = None, strategy_params_sha256: str | None = None,
 ) -> CryptoPerpRunResult:
     """Run deterministic linear-perpetual simulation and write 5-table execution_record.v2."""
     from tools.backtest_backends.importer import (
         L2OrderbookStream, normalize_slippage_overrides, resolve_effective_slippage,
     )
     cfg = config or CryptoPerpConfig()
+    if strategy is not None and not isinstance(strategy, CryptoPerpStrategy):
+        raise BacktestBackendError(f"strategy must inherit from CryptoPerpStrategy, got {type(strategy).__name__}")
     if (
         cfg.margin_mode not in ("isolated", "cross")
         or cfg.l2_insufficient_depth_policy not in ("partial", "reject")
@@ -188,8 +250,17 @@ def run_crypto_perp_backtest(
         cid, raw_ns = str(r.instrument_id).strip(), int(sig_ts[i])
         exec_ns = bars_map[(cid, raw_ns)][4] if (use_close_px and (cid, raw_ns) in bars_map) else raw_ns
         sig_ev.setdefault(exec_ns, {})[cid] = (float(r.target_weight), str(r.leg_id) if getattr(r, "leg_id", None) is not None and not pd.isna(getattr(r, "leg_id", None)) else None, str(r.spread_group_id) if getattr(r, "spread_group_id", None) is not None and not pd.isna(getattr(r, "spread_group_id", None)) else None)
+    pit_ev: dict[int, tuple[PitEvent, ...]] = (
+        _load_pit_events(pq.read_table(snap_path / by_role[SNAPSHOT_ROLE_PIT_EVENTS][0][1]["relpath"]).to_pandas(), first_start=first_start, last_end=last_end, diag=diag)
+        if (strategy is not None and SNAPSHOT_ROLE_PIT_EVENTS in by_role) else {}
+    )
     l2 = L2OrderbookStream(snap_path / by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"], err_cls=BacktestBackendError) if use_l2 else None
-    pos, last_mark, bankrupted = {c: _Pos() for c in cids}, {}, set()
+    pos, group_pos, last_mark, bankrupted = {c: _Pos() for c in cids}, {c: {} for c in cids}, {}, set()
+    inst_views = {
+        c: InstrumentView(c, meta[c]["venue"], meta[c]["mult"], meta[c]["qty_step"], meta[c]["min_qty"], meta[c]["min_notional"], meta[c]["imr"], meta[c]["mmr"])
+        for c in cids
+    }
+    init_venue_caps = MappingProxyType({v: float(wallet[v]) for v in venues})
     fills_rows, cf_rows, dp_rows, eq_rows, cost_rows, fill_seq, cf_seq, prev_eq = [], [], [], [], [], 0, 0, cfg.initial_capital
     _fee = lambda cid, qa, px, ic: (qa * px * meta[cid]["mult"] * cfg.fee_rate) if meta[cid]["rule"] is None else (qa * (meta[cid]["rule"].fee_close if ic else meta[cid]["rule"].fee_open) * (1.0 if meta[cid]["rule"].fee_mode == "per_lot" else px * meta[cid]["mult"]))
     _veq = lambda v, marks: wallet[v] + math.fsum(float(pos[c].qty) * (marks[c] - pos[c].avg_entry) * meta[c]["mult"] for c in cids if meta[c]["venue"] == v and pos[c].qty != 0)
@@ -210,7 +281,7 @@ def run_crypto_perp_backtest(
         if not use_close_px and (cid, ts_ns) in bars_map: return bars_map[(cid, ts_ns)][0]
         if cid in last_mark: return last_mark[cid][4]
         raise BacktestBackendError(f"Missing causal mark/bar price for {cid} at {ts_ns}")
-    def _apply(cid: str, delta: Decimal, px: float, ref_px: float, ts_ns: int, s_str: str, *, liq: bool = False, leg: str | None = None, sg: str | None = None, s_comm: list[float], s_slip: list[float], s_fill: set[str]) -> None:
+    def _apply(cid: str, delta: Decimal, px: float, ref_px: float, ts_ns: int, s_str: str, *, liq: bool = False, leg: str | None = None, sg: str | None = None, s_comm: list[float], s_slip: list[float], s_fill: set[str]) -> tuple[str, float, float]:
         nonlocal fill_seq, cf_seq
         p, m, iso = pos[cid], meta[cid], cfg.margin_mode == "isolated"
         v, mult, old_q, new_q = m["venue"], m["mult"], p.qty, p.qty + delta
@@ -224,10 +295,13 @@ def run_crypto_perp_backtest(
             p.qty, p.iso_margin = new_q, (p.iso_margin + abs(float(delta)) * px * mult * m["imr"] if iso else 0.0)
         else: p.iso_margin, p.qty = (p.iso_margin * abs(float(new_q)) / abs(float(old_q)) if iso else 0.0), new_q
         fill_seq += 1; s_fill.add(cid); s_comm.append(fv); s_slip.append(abs(px - ref_px) * abs(float(delta)) * mult)
-        fills_rows.append({"fill_id": f"{'liq-close-' if liq else 'f-'}{fill_seq:06d}", "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"), "instrument_id": cid, "side": "BUY" if delta > 0 else "SELL", "qty": abs(float(delta)), "price": px, "multiplier": mult, "fee": fv, "leg_id": leg, "spread_group_id": sg})
+        fid = f"{'liq-close-' if liq else 'f-'}{fill_seq:06d}"
+        fills_rows.append({"fill_id": fid, "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"), "instrument_id": cid, "side": "BUY" if delta > 0 else "SELL", "qty": abs(float(delta)), "price": px, "multiplier": mult, "fee": fv, "leg_id": leg, "spread_group_id": sg})
+        lf = 0.0
         if liq:
             lf = abs(float(delta)) * px * mult * cfg.liquidation_fee_rate; wallet[v] -= lf; cf_seq += 1; diag["liquidation_count"] += 1
             cf_rows.append({"cashflow_id": f"cf-liq-{cf_seq:06d}", "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"), "session_date": s_str, "instrument_id": cid, "venue": v, "kind": "liquidation", "amount": -lf, "currency": base_ccy, "fx_rate_to_base": 1.0})
+        return fid, fv, lf
     sess_idx, s_comm, s_slip, s_fill, sess_mark = 0, [], [], set(), set()
     def _close_session() -> None:
         nonlocal sess_idx, s_comm, s_slip, s_fill, sess_mark, prev_eq
@@ -247,14 +321,19 @@ def run_crypto_perp_backtest(
                 last_mark[cid] = (e_ns, s_ns, lo, hi, cl); fresh.add(cid)
                 if s_ns >= s_start: sess_mark.add(cid)
         return fresh
-    def _run_liq(cur_s: str, ts_ns: int, active: set[str], f_cids: set[str], f_venues: set[str]) -> set[str]:
+    def _run_liq(cur_s: str, ts_ns: int, active: set[str], f_cids: set[str], f_venues: set[str]) -> tuple[set[str], list[LiquidationEvent]]:
         liq_now: set[str] = set()
+        liq_evs: list[LiquidationEvent] = []
         def _do_liq(c: str) -> None:
             cl, lpx = last_mark[c][4], last_mark[c][4]
+            l_side, l_qty = ("SELL" if pos[c].qty > 0 else "BUY"), float(abs(pos[c].qty))
+            cleared = tuple(sorted(g for g, q in group_pos[c].items() if g is not None and abs(q) > _QTY_EPS))
             if use_l2:
-                fq, lpx, _ = l2.sweep(c, "SELL" if pos[c].qty > 0 else "BUY", float(abs(pos[c].qty)), commit=True, allow_partial=False)
-                if fq + 1e-12 < float(abs(pos[c].qty)): raise BacktestBackendError(f"Insufficient L2 depth to liquidate {c}")
-            _apply(c, -pos[c].qty, lpx, cl, ts_ns, cur_s, liq=True, s_comm=s_comm, s_slip=s_slip, s_fill=s_fill); liq_now.add(c)
+                fq, lpx, _ = l2.sweep(c, l_side, l_qty, commit=True, allow_partial=False)
+                if fq + 1e-12 < l_qty: raise BacktestBackendError(f"Insufficient L2 depth to liquidate {c}")
+            fid, fv, lf = _apply(c, -pos[c].qty, lpx, cl, ts_ns, cur_s, liq=True, s_comm=s_comm, s_slip=s_slip, s_fill=s_fill)
+            group_pos[c].clear(); liq_now.add(c)
+            liq_evs.append(LiquidationEvent(ts_ns, cur_s, c, meta[c]["venue"], l_side, l_qty, lpx, fv, lf, fid, cleared))
         if cfg.margin_mode == "isolated":
             for cid in cids:
                 if (cid in active or cid in f_cids) and pos[cid].qty != 0 and cid in last_mark and pos[cid].iso_margin + float(pos[cid].qty) * (_adv(cid, active) - pos[cid].avg_entry) * meta[cid]["mult"] < abs(float(pos[cid].qty)) * _adv(cid, active) * meta[cid]["mult"] * meta[cid]["mmr"]:
@@ -265,7 +344,56 @@ def run_crypto_perp_backtest(
                 if ov and (any(c in active for c in ov) or v in f_venues) and all(c in last_mark for c in ov) and wallet[v] + math.fsum(float(pos[c].qty) * (_adv(c, active) - pos[c].avg_entry) * meta[c]["mult"] for c in ov) < math.fsum(abs(float(pos[c].qty)) * _adv(c, active) * meta[c]["mult"] * meta[c]["mmr"] for c in ov):
                     for c in ov: _do_liq(c)
                     if wallet[v] <= 0.0: bankrupted.add(v)
-        return liq_now
+        return liq_now, liq_evs
+    def _clip_margin(
+        cid: str, side: str, eff_delta: Decimal, ref_px: float, px: float, ts_ns: int, *,
+        pre_tob: Mapping[str, tuple[float | None, float | None]] | None = None, limit_price: float | None = None,
+    ) -> tuple[Decimal, float, float]:
+        old_q, m, v = pos[cid].qty, meta[cid], meta[cid]["venue"]
+        is_close = old_q != 0 and old_q * eff_delta < 0 and abs(eff_delta) <= abs(old_q)
+        if is_close:
+            return eff_delta, px, ref_px
+        sign, step_d = (Decimal("1") if eff_delta > 0 else Decimal("-1")), Decimal(str(m["qty_step"]))
+        is_flip = old_q != 0 and old_q * (old_q + eff_delta) < 0
+        close_q, max_open = (abs(old_q) if is_flip else Decimal("0")), (abs(old_q + eff_delta) if (old_q == 0 or is_flip) else abs(eff_delta))
+        if cfg.margin_mode == "isolated":
+            base_free, val_c = wallet[v] - math.fsum(pos[c].iso_margin for c in cids if meta[c]["venue"] == v and (not is_flip or c != cid)), 0.0
+        else:
+            vm = {c: _px_at(c, ts_ns, pre_tob) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
+            if use_l2:
+                assert l2 is not None
+                b_c, a_c = pre_tob[cid] if (pre_tob is not None and cid in pre_tob) else l2.top_of_book(cid)
+                val_c = vm[cid] if cid in vm else (last_mark[cid][4] if cid in last_mark else (0.5 * (b_c + a_c) if (b_c is not None and a_c is not None) else ref_px))
+            else:
+                val_c = 0.0
+            base_free = wallet[v] + math.fsum(float(pos[c].qty) * (vm[c] - pos[c].avg_entry) * meta[c]["mult"] for c in vm if (not is_flip or c != cid)) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in vm if (not is_flip or c != cid))
+        def _eval_open(oq: Decimal) -> tuple[bool, float, float]:
+            tq = close_q + oq
+            if tq <= _QTY_EPS: return True, ref_px, ref_px
+            if use_l2:
+                assert l2 is not None
+                sfq, evwap, rpx = l2.sweep(cid, side, float(tq), commit=False, allow_partial=False, limit_price=limit_price)
+                if sfq + 1e-12 < float(tq) or evwap <= 0.0: return False, 0.0, 0.0
+                epx = _apply_slip(evwap, cid, side)
+            else: epx, rpx = px, ref_px
+            avail_f = base_free + (((1.0 if old_q > 0 else -1.0) * float(close_q) * (epx - pos[cid].avg_entry) * m["mult"] - _fee(cid, float(close_q), epx, True)) if is_flip else 0.0)
+            open_fee = _fee(cid, float(oq), epx, False)
+            im_ok = float(oq) * epx * m["mult"] * m["imr"] + open_fee <= max(0.0, avail_f) + 1e-12
+            if im_ok and use_l2 and cfg.margin_mode == "cross" and oq > _QTY_EPS:
+                im_ok = avail_f + float(sign) * float(oq) * (val_c - epx) * m["mult"] - float(oq) * val_c * m["mult"] * m["imr"] - open_fee >= -1e-12
+            return im_ok, epx, rpx
+        ok, px, ref_px = _eval_open(max_open)
+        if not ok:
+            diag["margin_clipped_events"] += 1
+            lo, hi = 0, int((max_open / step_d).to_integral_value(rounding=ROUND_FLOOR))
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _eval_open(step_d * mid)[0]: lo = mid
+                else: hi = mid - 1
+            ok, px, ref_px = _eval_open(step_d * lo)
+            eff_delta = (close_q + (step_d * lo if ok else Decimal("0"))) * sign
+        return eff_delta, px, ref_px
+
     def _run_sigs(cur_s: str, ts_ns: int, sigs: Mapping[str, tuple[float, str | None, str | None]], liq_now: set[str]) -> None:
         b_lookup, plan = (bars_by_end if use_close_px else bars_map), []
         pre_tob = {c: l2.top_of_book(c) for c in cids} if use_l2 else {}
@@ -329,42 +457,7 @@ def run_crypto_perp_backtest(
                 px = _apply_slip(vwap, cid, side)
             else:
                 px = _apply_slip(ref_px, cid, side)
-            is_close, is_flip = (old_q != 0 and old_q * eff_delta < 0 and abs(eff_delta) <= abs(old_q)), (old_q != 0 and old_q * (old_q + eff_delta) < 0)
-            if not is_close:
-                close_q, max_open = (abs(old_q) if is_flip else Decimal("0")), (abs(old_q + eff_delta) if (old_q == 0 or is_flip) else abs(eff_delta))
-                if cfg.margin_mode == "isolated":
-                    base_free = wallet[v] - math.fsum(pos[c].iso_margin for c in cids if meta[c]["venue"] == v and (not is_flip or c != cid))
-                    val_c = 0.0
-                else:
-                    vm = {c: _px_at(c, ts_ns, pre_tob) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
-                    val_c = (vm[cid] if cid in vm else _px_at(cid, ts_ns, pre_tob)) if use_l2 else 0.0
-                    base_free = wallet[v] + math.fsum(float(pos[c].qty) * (vm[c] - pos[c].avg_entry) * meta[c]["mult"] for c in vm if (not is_flip or c != cid)) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in vm if (not is_flip or c != cid))
-                def _eval_open(oq: Decimal) -> tuple[bool, float, float]:
-                    tq = close_q + oq
-                    if tq <= _QTY_EPS: return True, ref_px, ref_px
-                    if use_l2:
-                        assert l2 is not None
-                        sfq, evwap, rpx = l2.sweep(cid, side, float(tq), commit=False, allow_partial=False)
-                        if sfq + 1e-12 < float(tq) or evwap <= 0.0: return False, 0.0, 0.0
-                        epx = _apply_slip(evwap, cid, side)
-                    else: epx, rpx = px, ref_px
-                    avail_f = base_free + (((1.0 if old_q > 0 else -1.0) * float(close_q) * (epx - pos[cid].avg_entry) * m["mult"] - _fee(cid, float(close_q), epx, True)) if is_flip else 0.0)
-                    open_fee = _fee(cid, float(oq), epx, False)
-                    im_ok = float(oq) * epx * m["mult"] * m["imr"] + open_fee <= max(0.0, avail_f) + 1e-12
-                    if im_ok and use_l2 and cfg.margin_mode == "cross" and oq > _QTY_EPS:
-                        post_avail = avail_f + float(sign) * float(oq) * (val_c - epx) * m["mult"] - float(oq) * val_c * m["mult"] * m["imr"] - open_fee
-                        im_ok = post_avail >= -1e-12
-                    return im_ok, epx, rpx
-                ok, px, ref_px = _eval_open(max_open)
-                if not ok:
-                    diag["margin_clipped_events"] += 1
-                    lo, hi = 0, int((max_open / step_d).to_integral_value(rounding=ROUND_FLOOR))
-                    while lo < hi:
-                        mid = (lo + hi + 1) // 2
-                        if _eval_open(step_d * mid)[0]: lo = mid
-                        else: hi = mid - 1
-                    ok, px, ref_px = _eval_open(step_d * lo)
-                    eff_delta = (close_q + (step_d * lo if ok else Decimal("0"))) * sign
+            eff_delta, px, ref_px = _clip_margin(cid, side, eff_delta, ref_px, px, ts_ns, pre_tob=pre_tob)
             if abs(eff_delta) <= _QTY_EPS: continue
             final_q = old_q + eff_delta
             if abs(final_q) > _QTY_EPS:
@@ -376,17 +469,144 @@ def run_crypto_perp_backtest(
                 if fq + 1e-12 < float(abs(eff_delta)): diag["l2_depth_rejected_events"] += 1; continue
                 px = _apply_slip(vwap, cid, side)
             _apply(cid, eff_delta, px, ref_px, ts_ns, cur_s, leg=leg, sg=sg, s_comm=s_comm, s_slip=s_slip, s_fill=s_fill)
-    for ts_ns in sorted({*mark_ev, *fund_ev, *sig_ev, *(eb for _, eb in sess_bounds.values())}):
+    def _resolve_venue_arg(venue: str | None) -> str:
+        if venue is None:
+            if len(venues) == 1: return venues[0]
+            raise BacktestBackendError("venue is required in multi-venue mode")
+        v_s = str(venue).strip()
+        if v_s not in wallet: raise BacktestBackendError(f"Unknown venue: {venue!r}")
+        return v_s
+
+    def _free_margin_at(venue: str | None, ts_ns: int) -> float:
+        v = _resolve_venue_arg(venue)
+        if cfg.margin_mode == "isolated":
+            return float(wallet[v] - math.fsum(pos[c].iso_margin for c in cids if meta[c]["venue"] == v))
+        ov = [c for c in cids if meta[c]["venue"] == v and pos[c].qty != 0]
+        vm = {c: _px_at(c, ts_ns) for c in ov}
+        return float(wallet[v] + math.fsum(float(pos[c].qty) * (vm[c] - pos[c].avg_entry) * meta[c]["mult"] for c in ov) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in ov))
+
+    def _make_ctx(cur_s: str, ts_ns: int, events: tuple[PitEvent, ...], *, allow_orders: bool) -> PerpContext:
+        def _timer(target_ns: int) -> None:
+            if isinstance(target_ns, bool) or not isinstance(target_ns, Integral):
+                raise BacktestBackendError(f"schedule_timer requires integer ts_ns, got {target_ns!r}")
+            t_i = int(target_ns)
+            if t_i <= ts_ns:
+                raise BacktestBackendError(f"schedule_timer requires ts_ns ({t_i}) > current ts_ns ({ts_ns})")
+            if t_i <= last_end and t_i not in scheduled_ts:
+                scheduled_ts.add(t_i); heapq.heappush(ts_heap, t_i)
+
+        def _submit(cid: str, side: str, qty: float, *, leg_id: str | None = None, spread_group_id: str | None = None, reduce_only: bool = False, limit_price: float | None = None) -> OrderResult:
+            if not allow_orders: return OrderResult(0.0, 0.0, 0.0, None, "session_closed")
+            c = str(cid).strip()
+            if c not in meta: return OrderResult(0.0, 0.0, 0.0, None, "unknown_instrument")
+            side_u = str(side).strip().upper()
+            if side_u not in ("BUY", "SELL"): return OrderResult(0.0, 0.0, 0.0, None, "invalid_side")
+            if isinstance(qty, bool) or not isinstance(qty, Real) or not math.isfinite(float(qty)) or float(qty) <= 0.0:
+                return OrderResult(0.0, 0.0, 0.0, None, "invalid_qty")
+            lim: float | None = None
+            if limit_price is not None:
+                if isinstance(limit_price, bool) or not isinstance(limit_price, Real) or not math.isfinite(float(limit_price)) or float(limit_price) <= 0.0:
+                    return OrderResult(0.0, 0.0, 0.0, None, "invalid_limit_price")
+                lim = float(limit_price)
+            m, v = meta[c], meta[c]["venue"]
+            req_q = quantize_qty_to_step(float(qty), m["qty_step"], rounding="floor")
+            if req_q <= _QTY_EPS: diag["step_rounded_to_zero_events"] += 1; return OrderResult(0.0, 0.0, 0.0, None, "step_rounded_to_zero")
+            sign = Decimal("1") if side_u == "BUY" else Decimal("-1")
+            delta = req_q * sign
+            leg_s = str(leg_id).strip() if leg_id is not None and str(leg_id).strip() else None
+            sg_s = str(spread_group_id).strip() if spread_group_id is not None and str(spread_group_id).strip() else None
+            old_q, grp_map = pos[c].qty, group_pos[c]
+            grp_q = grp_map.get(sg_s, Decimal("0"))
+            other_qs = [q for g, q in grp_map.items() if g != sg_s and abs(q) > _QTY_EPS]
+            if reduce_only:
+                if old_q == 0 or old_q * delta > 0 or grp_q == 0 or grp_q * delta > 0:
+                    return OrderResult(0.0, 0.0, 0.0, None, "reduce_only_rejected")
+                max_red = quantize_qty_to_step(min(abs(old_q), abs(grp_q)), m["qty_step"], rounding="floor")
+                if max_red <= _QTY_EPS: return OrderResult(0.0, 0.0, 0.0, None, "reduce_only_rejected")
+                if abs(delta) > max_red: delta = max_red * sign
+            else:
+                new_gq = grp_q + delta
+                if other_qs and abs(new_gq) > _QTY_EPS and (other_qs[0] * new_gq < 0):
+                    return OrderResult(0.0, 0.0, 0.0, None, "opposite_direction_shared_position")
+            is_close_req = old_q != 0 and old_q * delta < 0 and abs(delta) <= abs(old_q)
+            if v in bankrupted and not is_close_req:
+                return OrderResult(0.0, 0.0, 0.0, None, "venue_bankrupted")
+            if use_l2:
+                assert l2 is not None
+                if not l2.has_snapshot(c): diag["l2_depth_rejected_events"] += 1; return OrderResult(0.0, 0.0, 0.0, None, "l2_depth_rejected")
+                allow_p = (lim is not None) or (cfg.l2_insufficient_depth_policy == "partial")
+                fq, vwap, ref_px = l2.sweep(c, side_u, float(abs(delta)), commit=False, allow_partial=allow_p, qty_step=m["qty_step"], limit_price=lim)
+                if fq <= 1e-12:
+                    diag["l2_depth_rejected_events"] += 1
+                    has_unlim = lim is not None and l2.sweep(c, side_u, float(abs(delta)), commit=False, allow_partial=True, qty_step=m["qty_step"])[0] > 1e-12
+                    return OrderResult(0.0, 0.0, 0.0, None, "limit_price_no_fill" if has_unlim else "l2_depth_rejected")
+                eff_delta = quantize_qty_to_step(fq, m["qty_step"], rounding="floor") * sign
+                px = _apply_slip(vwap, c, side_u)
+            else:
+                bar = (bars_by_end if use_close_px else bars_map).get((c, ts_ns))
+                if bar is None: return OrderResult(0.0, 0.0, 0.0, None, "missing_bar")
+                ref_px = bar[3] if use_close_px else bar[0]
+                if lim is not None and ((side_u == "BUY" and ref_px > lim) or (side_u == "SELL" and ref_px < lim)):
+                    return OrderResult(0.0, 0.0, 0.0, None, "limit_price_no_fill")
+                eff_delta, px = delta, _apply_slip(ref_px, c, side_u)
+            eff_delta, px, ref_px = _clip_margin(c, side_u, eff_delta, ref_px, px, ts_ns, limit_price=lim)
+            if abs(eff_delta) <= _QTY_EPS: return OrderResult(0.0, 0.0, 0.0, None, "insufficient_margin")
+            is_close = old_q != 0 and old_q * eff_delta < 0 and abs(eff_delta) <= abs(old_q)
+            final_q, new_gq = old_q + eff_delta, grp_q + eff_delta
+            if not (is_close and (abs(final_q) <= _QTY_EPS or abs(new_gq) <= _QTY_EPS)):
+                chk_q = abs(final_q) if (old_q != 0 and old_q * final_q < 0) else abs(eff_delta)
+                if float(chk_q) + 1e-12 < m["min_qty"]: diag["below_min_qty_events"] += 1; return OrderResult(0.0, 0.0, 0.0, None, "below_min_qty")
+                if m["min_notional"] > 0.0 and float(chk_q) * px * m["mult"] + 1e-12 < m["min_notional"]: diag["below_min_notional_events"] += 1; return OrderResult(0.0, 0.0, 0.0, None, "below_min_notional")
+            if use_l2:
+                assert l2 is not None
+                fq, vwap, ref_px = l2.sweep(c, side_u, float(abs(eff_delta)), commit=True, allow_partial=False, limit_price=lim)
+                if fq + 1e-12 < float(abs(eff_delta)): diag["l2_depth_rejected_events"] += 1; return OrderResult(0.0, 0.0, 0.0, None, "l2_depth_rejected")
+                px = _apply_slip(vwap, c, side_u)
+            fid, fv, _ = _apply(c, eff_delta, px, ref_px, ts_ns, cur_s, leg=leg_s, sg=sg_s, s_comm=s_comm, s_slip=s_slip, s_fill=s_fill)
+            if abs(new_gq) <= _QTY_EPS: grp_map.pop(sg_s, None)
+            else: grp_map[sg_s] = new_gq
+            return OrderResult(float(abs(eff_delta)), px, fv, fid, None)
+
+        def _pos_view(cid: str) -> PositionView:
+            c = str(cid).strip()
+            if c not in meta: raise KeyError(f"Unknown instrument {cid!r}")
+            p = pos[c]
+            return PositionView(c, float(p.qty), float(p.avg_entry), float(p.iso_margin), int(p.opened_ns), MappingProxyType({g: float(q) for g, q in sorted(group_pos[c].items()) if g is not None and abs(q) > _QTY_EPS}))
+
+        def _spec_view(cid: str) -> InstrumentView:
+            c = str(cid).strip()
+            if c not in inst_views: raise KeyError(f"Unknown instrument {cid!r}")
+            return inst_views[c]
+
+        return PerpContext(
+            ts_ns=ts_ns, session_date=cur_s, initial_capital=cfg.initial_capital, venue_capitals=init_venue_caps, events=events,
+            wallet_fn=lambda v=None: wallet[_resolve_venue_arg(v)],
+            free_margin_fn=lambda v=None: _free_margin_at(v, ts_ns),
+            position_fn=_pos_view, spec_fn=_spec_view,
+            tob_fn=lambda c: l2.top_of_book(str(c).strip()) if (l2 is not None and str(c).strip() in meta) else (None, None),
+            mark_fn=lambda c: float(last_mark[str(c).strip()][4]) if str(c).strip() in last_mark else None,
+            timer_fn=_timer, submit_fn=_submit,
+        )
+
+    scheduled_ts = {*mark_ev, *fund_ev, *sig_ev, *(eb for _, eb in sess_bounds.values()), *pit_ev}
+    ts_heap = sorted(scheduled_ts)
+    heapq.heapify(ts_heap)
+    while ts_heap:
+        ts_ns = heapq.heappop(ts_heap)
         if ts_ns > last_end or sess_idx >= len(sessions): break
         if l2 is not None: l2.advance_to(ts_ns)
-        m_up = mark_ev.get(ts_ns, [])
+        m_up, liq_evs_prev = mark_ev.get(ts_ns, []), []
         if sess_bounds[sessions[sess_idx]][1] == ts_ns:  # Prefix-invariant session D close-out before D+1 open
             cur_s = sessions[sess_idx]
             fresh_prev = _apply_marks([r for r in m_up if r[1] < ts_ns], sess_bounds[cur_s][0])
-            liq_prev = _run_liq(cur_s, ts_ns, fresh_prev, set(), set()) if fresh_prev else set()
-            if use_close_px and (sigs := sig_ev.get(ts_ns)): _run_sigs(cur_s, ts_ns, sigs, liq_prev)
+            liq_prev, liq_evs_prev = _run_liq(cur_s, ts_ns, fresh_prev, set(), set()) if fresh_prev else (set(), [])
+            if strategy is None and use_close_px and (sigs := sig_ev.get(ts_ns)): _run_sigs(cur_s, ts_ns, sigs, liq_prev)
             _close_session()
-            if sess_idx >= len(sessions) or ts_ns < sess_bounds[sessions[sess_idx]][0]: continue
+            if sess_idx >= len(sessions) or ts_ns < sess_bounds[sessions[sess_idx]][0]:
+                if strategy is not None and liq_evs_prev:
+                    ctx_closed = _make_ctx(cur_s, ts_ns, (), allow_orders=False)
+                    for lev in liq_evs_prev: strategy.on_liquidation(ctx_closed, lev)
+                continue
             m_up = [r for r in m_up if r[1] >= ts_ns]
         cur_s = sessions[sess_idx]
         fresh, f_cids, f_venues = _apply_marks(m_up, sess_bounds[cur_s][0]), set(), set()
@@ -397,15 +617,22 @@ def run_crypto_perp_backtest(
             if cfg.margin_mode == "isolated": pos[cid].iso_margin += amt
             cf_seq += 1; f_cids.add(cid); f_venues.add(m["venue"])
             cf_rows.append({"cashflow_id": f"cf-fund-{cf_seq:06d}", "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"), "session_date": cur_s, "instrument_id": cid, "venue": m["venue"], "kind": "funding", "amount": amt, "currency": base_ccy, "fx_rate_to_base": 1.0})
-        liq_now = _run_liq(cur_s, ts_ns, fresh, f_cids, f_venues) if (fresh or f_cids) else set()
-        if (sigs := sig_ev.get(ts_ns)) and not (use_close_px and ts_ns == sess_bounds[cur_s][0]): _run_sigs(cur_s, ts_ns, sigs, liq_now)
+        liq_now, liq_evs_now = _run_liq(cur_s, ts_ns, fresh, f_cids, f_venues) if (fresh or f_cids) else (set(), [])
+        if strategy is not None:
+            in_sess = sess_bounds[cur_s][0] <= ts_ns < sess_bounds[cur_s][1]
+            ctx = _make_ctx(cur_s, ts_ns, pit_ev.get(ts_ns, ()) if in_sess else (), allow_orders=in_sess)
+            for lev in (*liq_evs_prev, *liq_evs_now): strategy.on_liquidation(ctx, lev)
+            if in_sess: strategy.on_step(ctx)
+        elif (sigs := sig_ev.get(ts_ns)) and not (use_close_px and ts_ns == sess_bounds[cur_s][0]):
+            _run_sigs(cur_s, ts_ns, sigs, liq_now)
     if l2 is not None: l2.validate_remaining()
     _tbl = lambda rows, name: pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS[name]) if rows else pa.table({f.name: pa.array([], type=f.type) for f in TABLE_SCHEMAS[name]}, schema=TABLE_SCHEMAS[name])
     out_dir = write_execution_record(
         record_dir, fills=_tbl(fills_rows, "fills"), daily_positions=_tbl(dp_rows, "daily_positions"), equity=_tbl(eq_rows, "equity"),
         costs=_tbl(cost_rows, "costs"), cashflows=_tbl(cf_rows, "cashflows"), bundle_hash=bundle_hash, signal_file_sha256=signal_file_sha256,
         snapshot_manifest_sha256=snapshot_manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version=ENGINE_VERSION,
-        backend_config_sha256=backend_config_sha256, periods_per_year=float(calendar_annual_sessions(cal)), calendar_id=cal.calendar_id,
+        backend_config_sha256=backend_config_sha256, strategy_source_sha256=strategy_source_sha256,
+        strategy_params_sha256=strategy_params_sha256, periods_per_year=float(calendar_annual_sessions(cal)), calendar_id=cal.calendar_id,
     )
     if diagnostics_path is not None: write_json(Path(diagnostics_path), diag)
     return CryptoPerpRunResult(out_dir, Path(diagnostics_path) if diagnostics_path is not None else None, diag, {v: _veq(v, {c: last_mark[c][4] for c in cids if pos[c].qty != 0}) for v in venues})

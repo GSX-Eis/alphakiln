@@ -160,6 +160,16 @@ def _build_events(
             mapped_eids.add(eid)
             legs = [(eid, sq, fee_f, 1.0)]
         else:
+            if fid.startswith("liq-"):
+                active_groups = sorted(
+                    e for (e, i), (p, _) in inst_state.items()
+                    if i == inst and abs(p) > _EPS and (e in sg_eids or e in mapped_eids)
+                )
+                if len(active_groups) >= 2:
+                    raise ValueError(
+                        f"Cannot perform exact per-group drop-Top-k attribution when ungrouped liquidation "
+                        f"{fid!r} closes shared multi-group position on {inst!r} (active groups: {active_groups})"
+                    )
             seq = rt_seq.get(inst, 0)
             prev_dec = rt_pos.get(inst, Decimal(0))
             dec_sq = Decimal(str(qty)) if sign > 0 else -Decimal(str(qty))
@@ -229,6 +239,13 @@ def _build_events(
                         or [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), sess_j, inclusive=False)) > _EPS]
                         or [(e, 1.0) for e in sorted(cmap) if bounds[e][0] <= sess_j <= bounds[e][1]]
                     )
+                    if kind_j.strip().lower() == "liquidation":
+                        shared_g = sorted(e for e, _ in active if e in sg_eids or e in mapped_eids)
+                        if len(shared_g) >= 2:
+                            raise ValueError(
+                                f"Cannot perform exact per-group drop-Top-k attribution when ungrouped liquidation "
+                                f"cashflow {cid!r} hits shared multi-group position on {inst_j!r} (active groups: {shared_g})"
+                            )
                 if active:
                     tot_w = math.fsum(w for _, w in active)
                     targets = [(e, w / tot_w) for e, w in active]

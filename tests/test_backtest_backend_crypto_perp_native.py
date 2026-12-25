@@ -24,9 +24,10 @@ from tools.backtest_backends import (
     BacktestBackendError, export_backtest_snapshot, get_backend, import_execution_record,
 )
 from tools.backtest_backends.crypto_perp_native import (
-    CryptoPerpConfig, CryptoPerpNativeBackendAdapter, run_crypto_perp_backtest,
+    CryptoPerpConfig, CryptoPerpNativeBackendAdapter, CryptoPerpStrategy,
+    LiquidationEvent, PerpContext, run_crypto_perp_backtest,
 )
-from tools.backtest_backends.importer import ImportCheckId, load_contract_specs
+from tools.backtest_backends.importer import ImportCheckId, L2OrderbookStream, _L2BookSnapshot, load_contract_specs
 from utils.bars.catalog import CatalogEntry, register_entry
 from utils.contracts.execution_record import BackendId, TABLE_SCHEMAS, read_execution_record, write_execution_record
 from utils.contracts.execution_rules import ExecutionRuleSet, parse_execution_rules
@@ -73,6 +74,7 @@ def _build_crypto_env(
     mark_df: pd.DataFrame | None = None,
     funding_df: pd.DataFrame | None = None,
     l2_df: pd.DataFrame | None = None,
+    pit_events_df: pd.DataFrame | None = None,
     frequency: str = "4h",
     start: str = _S0,
     end: str = _S1,
@@ -130,7 +132,10 @@ def _build_crypto_env(
         conn.execute("CREATE TABLE main.instrument_metadata AS SELECT * FROM meta_df")
         conn.unregister("meta_df")
         if write_aux_to_db:
-            for tname, adf in (("mark_and_index_bars", mark_df), ("funding_rates", funding_df), ("orderbook_l2", l2_df)):
+            for tname, adf in (
+                ("mark_and_index_bars", mark_df), ("funding_rates", funding_df),
+                ("orderbook_l2", l2_df), ("pit_events", pit_events_df),
+            ):
                 if adf is not None:
                     conn.register("aux_tmp", adf)
                     conn.execute(f"CREATE TABLE main.{tname} AS SELECT * FROM aux_tmp")
@@ -180,6 +185,8 @@ def _build_crypto_env(
         aux["funding_rates"] = funding_df
     if l2_df is not None:
         aux["orderbook_l2"] = l2_df
+    if pit_events_df is not None:
+        aux["pit_events"] = pit_events_df
     snap = export_backtest_snapshot(
         sig_dir, root / "exec_snap", slot=slot, market_db=db_path, data_bindings=bindings,
         start_date=start, end_date=end, aux_tables=aux or None,
@@ -2025,3 +2032,548 @@ def test_nere3237_r2_l2_margin_fix_preserves_bar_cross_sizing(tmp_path: Path, mo
     fill, = rec.fills.to_pylist()
     assert fill["price"] == pytest.approx(110.0)
     assert fill["qty"] == pytest.approx(90.0)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3239 (S3b): crypto_perp_native --strategy-ref event-driven kernel
+# ---------------------------------------------------------------------------
+
+
+def test_same_ns_gross_depth_is_consumed_in_order() -> None:
+    """NERE-3239 I5 (Reviewer P1-2 golden): same-ns gross SELL/BUY/BUY consumes L2 levels strictly in order."""
+    book = _L2BookSnapshot(
+        ts_ns=0, seq=None, bids=((99.0, 1.0),),
+        asks=((101.0, 1.0), (103.0, 1.0)), avail_ns=5,
+    )
+    stream = L2OrderbookStream({"SYN": [book]})
+    stream.advance_to(5)
+    prices = [stream.sweep("SYN", side, 1.0)[1] for side in ("SELL", "BUY", "BUY")]
+    assert prices == [99.0, 101.0, 103.0]
+
+
+def test_nere3239_i1_prefix_invariance_late_data_permutation_and_immutable_ctx(tmp_path: Path) -> None:
+    """NERE-3239 I1: prefix invariance under future pit_events/L2/mark/funding perturbation, late avail=+1ns, row shuffle, and immutable PerpContext."""
+    t0 = _ts(f"{_S0}T00:00:00Z")
+    t1 = _ts(f"{_S0}T04:00:00Z")
+    t1_late = t1 + pd.Timedelta(nanoseconds=1)
+    t2 = _ts(f"{_S1}T04:00:00Z")
+
+    class _ProbeStrat(CryptoPerpStrategy):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: list[tuple[int, tuple[str | None, ...]]] = []
+            self.immut_checks = 0
+
+        def on_step(self, ctx: PerpContext) -> None:
+            if ctx.ts_ns == int(t0.value):
+                # Verify PerpContext, views, and timer causality are strictly read-only / fail-closed.
+                with pytest.raises(AttributeError):
+                    ctx.ts_ns = 0  # type: ignore[misc]
+                with pytest.raises(TypeError):
+                    ctx.venue_capitals["BINANCE"] = 0.0  # type: ignore[index]
+                with pytest.raises(AttributeError):
+                    ctx.position(_C).qty = 999.0  # type: ignore[misc]
+                with pytest.raises(TypeError):
+                    ctx.position(_C).group_qtys["hack"] = 1.0  # type: ignore[index]
+                with pytest.raises(AttributeError):
+                    ctx.instrument_spec(_C).imr = 0.0  # type: ignore[misc]
+                with pytest.raises(BacktestBackendError, match="schedule_timer"):
+                    ctx.schedule_timer(ctx.ts_ns)
+                ctx.schedule_timer(int(_ts(f"{_S0}T08:00:00Z").value))
+                self.immut_checks += 1
+            if ctx.events:
+                with pytest.raises(TypeError):
+                    ctx.events[0].payload["action"] = "TAMPER"  # type: ignore[index]
+                self.seen.append((ctx.ts_ns, tuple(ev.event_id for ev in ctx.events)))
+                for ev in ctx.events:
+                    act = ev.payload.get("action")
+                    if act == "OPEN":
+                        ctx.submit_order(_C, "BUY", 1.0, spread_group_id=str(ev.event_id))
+                    elif act == "ADD":
+                        ctx.submit_order(_C, "BUY", 1.0, spread_group_id=str(ev.event_id))
+
+    base_l2 = [
+        dict(instrument_id=_C, timestamp_utc=t0, available_at_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[10.0], ask_prices=[100.0], ask_sizes=[10.0]),
+        dict(instrument_id=_C, timestamp_utc=t1, available_at_utc=t1_late, sequence=2, bid_prices=[101.0], bid_sizes=[10.0], ask_prices=[102.0], ask_sizes=[10.0]),
+    ]
+    base_events = [
+        {"event_ts_utc": t0, "available_at_utc": t0, "instrument_id": _C, "event_id": "e1", "action": "OPEN"},
+        {"event_ts_utc": t0, "available_at_utc": t0, "instrument_id": _C, "event_id": "e1", "action": "OPEN"},  # exact dup deduped
+        {"event_ts_utc": t1, "available_at_utc": t1_late, "instrument_id": _C, "event_id": "e_late", "action": "ADD"},
+    ]
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=0.05)
+    cfg = CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated")
+
+    def _run_case(label: str, *, days: list[str], extra_ev: list[dict[str, Any]], extra_l2: list[dict[str, Any]], reverse_ev: bool = False, mark_s1: float = 100.0, fund_s1: float = 0.0) -> tuple[Any, _ProbeStrat, dict[str, Any]]:
+        ev_rows = list(reversed(base_events + extra_ev)) if reverse_ev else (base_events + extra_ev)
+        marks = pd.DataFrame(_mark_4h(_C, days, lambda s, _h: (mark_s1,) * 3 if s == _S1 else (100.0,) * 3))
+        fund = pd.DataFrame([{"instrument_id": _C, "timestamp_utc": _ts(f"{_S1}T08:00:00Z"), "funding_rate": fund_s1}]) if len(days) > 1 else None
+        env = _build_crypto_env(
+            tmp_path / label, bars_rows=_bars_4h(_C, days, 100.0), signal_rows=[_signal(_S0, 0, 0.0)],
+            specs={_C: {"qty_step": 1.0}}, mark_df=marks, funding_df=fund,
+            l2_df=pd.DataFrame(base_l2 + extra_l2), pit_events_df=pd.DataFrame(ev_rows), start=days[0], end=days[-1],
+        )
+        strat = _ProbeStrat()
+        res = run_crypto_perp_backtest(
+            record_dir=tmp_path / f"rec_{label}", snapshot_dir=env["snap"], signal_pack=env["signal_dir"], slot=env["slot"],
+            contract_specs=env["specs"], rules=rules, config=cfg, bundle_hash=env["bundle"].bundle_hash,
+            signal_file_sha256=env["signal_sha"], snapshot_manifest_sha256=env["snap"].manifest_sha256,
+            backend_config_sha256=_CFG_SHA, strategy=strat,
+        )
+        assert res.diagnostics["duplicate_pit_events_skipped"] == 1
+        return read_execution_record(res.record_dir), strat, env
+
+    rec_trunc, st_trunc, _ = _run_case("trunc", days=[_S0], extra_ev=[], extra_l2=[])
+    rec_full, st_full, _ = _run_case(
+        "full_perturbed", days=[_S0, _S1],
+        extra_ev=[{"event_ts_utc": t2, "available_at_utc": t2, "instrument_id": _C, "event_id": "e_future", "action": "ADD"}],
+        extra_l2=[dict(instrument_id=_C, timestamp_utc=t2, available_at_utc=t2, sequence=3, bid_prices=[500.0], bid_sizes=[10.0], ask_prices=[505.0], ask_sizes=[10.0])],
+        reverse_ev=True, mark_s1=500.0, fund_s1=0.05,
+    )
+    assert st_trunc.immut_checks == 1 and st_full.immut_checks == 1
+    # Late event delivered strictly at t1 + 1ns (not t1) and gets late L2 ask=102.0.
+    assert st_trunc.seen == [(int(t0.value), ("e1",)), (int(t1_late.value), ("e_late",))]
+    assert rec_trunc.fills.to_pandas()["price"].tolist() == [100.0, 102.0]
+    # Prefix fills (t <= S0 end) and settled session S0 daily tables match identically.
+    s0_end = _ts(f"{_S1}T00:00:00Z")
+    f_full_prefix = rec_full.fills.to_pandas()
+    f_full_prefix = f_full_prefix.loc[f_full_prefix["timestamp_utc"] < s0_end].reset_index(drop=True)
+    pd.testing.assert_frame_equal(rec_trunc.fills.to_pandas(), f_full_prefix, rtol=0.0, atol=1e-12)
+    for tbl in ("daily_positions", "equity", "costs", "cashflows"):
+        df_f = getattr(rec_full, tbl).to_pandas()
+        df_f_s0 = df_f.loc[df_f["session_date"] == _S0].reset_index(drop=True)
+        pd.testing.assert_frame_equal(getattr(rec_trunc, tbl).to_pandas(), df_f_s0, rtol=0.0, atol=1e-12)
+
+    # Anti-lookahead: available_at_utc < event_ts_utc and conflicting duplicate event_id fail closed.
+    for bad_label, bad_rows, err_pat in (
+        ("lookahead", [{"event_ts_utc": t1, "available_at_utc": t0, "instrument_id": _C, "event_id": "bad", "action": "OPEN"}], "available_at_utc"),
+        ("conflict_dup", [
+            {"event_ts_utc": t0, "available_at_utc": t0, "instrument_id": _C, "event_id": "dup", "action": "OPEN"},
+            {"event_ts_utc": t0, "available_at_utc": t0, "instrument_id": _C, "event_id": "dup", "action": "ADD"},
+        ], "Conflicting duplicate pit_events"),
+    ):
+        env_bad = _build_crypto_env(
+            tmp_path / bad_label, bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.0)],
+            specs={_C: {"qty_step": 1.0}}, mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda _s, _h: (100.0,) * 3)),
+            l2_df=pd.DataFrame(base_l2[:1]), pit_events_df=pd.DataFrame(bad_rows), start=_S0, end=_S0,
+        )
+        with pytest.raises(BacktestBackendError, match=err_pat):
+            run_crypto_perp_backtest(
+                record_dir=tmp_path / f"rec_{bad_label}", snapshot_dir=env_bad["snap"], signal_pack=env_bad["signal_dir"],
+                slot=env_bad["slot"], contract_specs=env_bad["specs"], rules=rules, config=cfg,
+                bundle_hash=env_bad["bundle"].bundle_hash, signal_file_sha256=env_bad["signal_sha"],
+                snapshot_manifest_sha256=env_bad["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=_ProbeStrat(),
+            )
+
+
+@pytest.mark.parametrize("case", ["ce_a_d_close_liq_zero_next_funding", "ce_b_d1_funding_then_liq_and_stoploss"])
+def test_nere3239_i2_midnight_dual_counterexamples_and_cb5_bidirectional(tmp_path: Path, case: str) -> None:
+    """NERE-3239 I2 (Reviewer P1-2): dual UTC midnight counterexamples + CB-5 bidirectional rejection on tampered digests."""
+    is_a = case == "ce_a_d_close_liq_zero_next_funding"
+    t0, t_mid = _ts(f"{_S0}T00:00:00Z"), _ts(f"{_S1}T00:00:00Z")
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=0.05, settlement_hours=[8])
+    cfg = CryptoPerpConfig(initial_capital=1_000.0, margin_mode="isolated", liquidation_fee_rate=0.005)
+    # CE-A: D 20:00-24:00 mark low drops to 80 -> D close liquidates -> D+1 00:00Z funding=0.
+    # CE-B: D 20:00-24:00 mark stays safe at 96 (iso_eq=60 >= mmr 48); D+1 00:00Z funding rate=0.02 (-19.2) pushes iso_eq=40.8 < 48 -> D+1 liquidates;
+    #       simultaneous 00:00Z stop-loss pit_event runs AFTER on_liquidation and reduce_only=True rejects reverse open.
+    def _mfn(s: str, h: int) -> tuple[float, float, float]:
+        if is_a and s == _S0 and h == 20:
+            return (80.0, 100.0, 92.0)
+        if not is_a and s == _S0 and h == 20:
+            return (96.0, 100.0, 96.0)
+        return (100.0, 100.0, 100.0) if is_a else (96.0, 96.0, 96.0)
+
+    marks = pd.DataFrame(_mark_4h(_C, [_S0, _S1], _mfn))
+    fund = pd.DataFrame([{"instrument_id": _C, "timestamp_utc": t_mid, "funding_rate": 0.02}])
+    l2 = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+        dict(instrument_id=_C, timestamp_utc=t_mid, sequence=2, bid_prices=[92.0 if is_a else 96.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+    ])
+    pit = pd.DataFrame([
+        {"event_ts_utc": t0, "available_at_utc": t0, "instrument_id": _C, "event_id": "open_g", "action": "OPEN"},
+        {"event_ts_utc": t_mid, "available_at_utc": t_mid, "instrument_id": _C, "event_id": "sl_mid", "action": "STOPLOSS"},
+    ])
+    env = _build_crypto_env(
+        tmp_path / "env", bars_rows=_bars_4h(_C, [_S0, _S1], 100.0), signal_rows=[_signal(_S0, 0, 0.0)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks, funding_df=fund, l2_df=l2, pit_events_df=pit, start=_S0, end=_S1,
+    )
+
+    class _MidStrat(CryptoPerpStrategy):
+        def __init__(self) -> None:
+            super().__init__()
+            self.order: list[str] = []
+            self.sl_res: Any = None
+            self.liqs: list[LiquidationEvent] = []
+
+        def on_liquidation(self, ctx: PerpContext, event: LiquidationEvent) -> None:
+            self.order.append(f"liq:{event.session_date}:{event.fill_id}")
+            self.liqs.append(event)
+
+        def on_step(self, ctx: PerpContext) -> None:
+            for ev in ctx.events:
+                if ev.payload.get("action") == "OPEN":
+                    r = ctx.submit_order(_C, "BUY", 10.0, spread_group_id="gA")
+                    assert r.reject_reason is None and r.filled_qty == pytest.approx(10.0)
+                elif ev.payload.get("action") == "STOPLOSS":
+                    self.order.append(f"stoploss:{ctx.session_date}")
+                    self.sl_res = ctx.submit_order(_C, "SELL", 10.0, spread_group_id="gA", reduce_only=True)
+
+    strat = _MidStrat()
+    res = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"], slot=env["slot"],
+        contract_specs=env["specs"], rules=rules, config=cfg, bundle_hash=env["bundle"].bundle_hash,
+        signal_file_sha256=env["signal_sha"], snapshot_manifest_sha256=env["snap"].manifest_sha256,
+        backend_config_sha256=_CFG_SHA, strategy=strat,
+    )
+    imp_kw = dict(
+        signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"], initial_capital=1_000.0,
+        fill_model="l2_orderbook", valuation_price_source="mark_price", allow_close_liquidation=True,
+        require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        carry_model_kind="funding_rate", funding_settlement_hours=[8], reconcile_target_weights=False,
+    )
+    imp = import_execution_record(res.record_dir, **imp_kw)
+    assert imp.ok, f"{case}: {imp.failed_check_id}: {imp.error}"
+    assert imp.reconciliation_summary is not None and imp.reconciliation_summary.status == "not_applicable"
+    assert imp.reconciliation_summary.max_abs_deviation is None
+    rec = read_execution_record(res.record_dir)
+    cfs = rec.cashflows.to_pandas()
+    dp = rec.daily_positions.to_pandas()
+    assert strat.sl_res is not None and strat.sl_res.reject_reason == "reduce_only_rejected" and strat.sl_res.filled_qty == 0.0
+    assert len(strat.liqs) == 1 and strat.order[0].startswith("liq:") and strat.order[1] == f"stoploss:{_S1}"
+    if is_a:
+        assert cfs[["session_date", "kind"]].to_dict("records") == [{"session_date": _S0, "kind": "liquidation"}]
+        assert dp.loc[dp["session_date"] == _S0, "qty"].tolist() == [0.0]
+        assert dp.loc[dp["session_date"] == _S1, "qty"].tolist() == []
+    else:
+        assert cfs[["session_date", "kind"]].to_dict("records") == [
+            {"session_date": _S1, "kind": "funding"},
+            {"session_date": _S1, "kind": "liquidation"},
+        ]
+        assert dp.loc[dp["session_date"] == _S0, "qty"].tolist() == [10.0]
+        assert dp.loc[dp["session_date"] == _S1, "qty"].tolist() == [0.0]
+
+    # CB-5 omission check: delete the required liquidation fill & cashflow, rebuild valid digests -> importer MUST reject!
+    f_no_liq = rec.fills.to_pandas()
+    f_no_liq = f_no_liq.loc[~f_no_liq["fill_id"].str.startswith("liq-")].reset_index(drop=True)
+    cf_no_liq = cfs.loc[cfs["kind"] != "liquidation"].reset_index(drop=True)
+    f_amt = 0.0 if is_a else -10.0 * 96.0 * 0.02
+    s0_eod = 1_000.0 + 10.0 * ((92.0 if is_a else 96.0) - 100.0)
+    s1_eod = 1_000.0 + 10.0 * ((100.0 if is_a else 96.0) - 100.0) + f_amt
+    if is_a:
+        # In CE-A, if not liquidated on S0, S1 00:00Z funding would also apply (-10*92*0.02); omit liq keeping valid MTM.
+        f_amt_a = -10.0 * 92.0 * 0.02
+        s1_eod = 1_000.0 + f_amt_a
+        cf_no_liq = pd.DataFrame([{"cashflow_id": "cf-fund-000001", "timestamp_utc": t_mid, "session_date": _S1, "instrument_id": _C, "venue": "BINANCE", "kind": "funding", "amount": f_amt_a, "currency": "USDT", "fx_rate_to_base": 1.0}])
+    tampered_omit = write_execution_record(
+        tmp_path / "rec_omit_liq",
+        fills=pa.Table.from_pandas(f_no_liq, schema=TABLE_SCHEMAS["fills"], preserve_index=False),
+        daily_positions=pa.Table.from_pylist([{"session_date": _S0, "instrument_id": _C, "qty": 10.0}, {"session_date": _S1, "instrument_id": _C, "qty": 10.0}], schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([
+            {"timestamp_utc": t_mid, "session_date": _S0, "equity": s0_eod, "pnl": s0_eod - 1_000.0},
+            {"timestamp_utc": _ts(f"{_S2}T00:00:00Z"), "session_date": _S1, "equity": s1_eod, "pnl": s1_eod - s0_eod},
+        ], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([{"session_date": _S0, "commission": 0.0, "slippage": 0.0, "other": 0.0}, {"session_date": _S1, "commission": 0.0, "slippage": 0.0, "other": 0.0}], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=pa.Table.from_pandas(cf_no_liq, schema=TABLE_SCHEMAS["cashflows"], preserve_index=False) if not cf_no_liq.empty else None,
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp_omit = import_execution_record(tampered_omit, **imp_kw)
+    assert not imp_omit.ok and imp_omit.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value and "Missing required isolated liquidation" in (imp_omit.error or "")
+
+    # CB-5 spurious liquidation check: inject unwarranted liquidation at safe S0 04:00Z with valid digests -> importer MUST reject!
+    t_safe = _ts(f"{_S0}T04:00:00Z")
+    lf_spurious = 10.0 * 99.0 * 0.005
+    eq_spurious = 1_000.0 + 10.0 * (99.0 - 100.0) - lf_spurious
+    tampered_add = write_execution_record(
+        tmp_path / "rec_add_liq",
+        fills=pa.Table.from_pylist([
+            {"fill_id": "f-000001", "timestamp_utc": t0, "instrument_id": _C, "side": "BUY", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "gA"},
+            {"fill_id": "liq-close-000002", "timestamp_utc": t_safe, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 99.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        ], schema=TABLE_SCHEMAS["fills"]),
+        daily_positions=pa.Table.from_pylist([{"session_date": _S0, "instrument_id": _C, "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([
+            {"timestamp_utc": t_mid, "session_date": _S0, "equity": eq_spurious, "pnl": eq_spurious - 1_000.0},
+            {"timestamp_utc": _ts(f"{_S2}T00:00:00Z"), "session_date": _S1, "equity": eq_spurious, "pnl": 0.0},
+        ], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([{"session_date": _S0, "commission": 0.0, "slippage": 10.0, "other": 0.0}, {"session_date": _S1, "commission": 0.0, "slippage": 0.0, "other": 0.0}], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=pa.Table.from_pylist([{"cashflow_id": "cf-liq-000001", "timestamp_utc": t_safe, "session_date": _S0, "instrument_id": _C, "venue": "BINANCE", "kind": "liquidation", "amount": -lf_spurious, "currency": "USDT", "fx_rate_to_base": 1.0}], schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp_add = import_execution_record(tampered_add, **imp_kw)
+    assert not imp_add.ok and imp_add.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value and "unsupported" in (imp_add.error or "")
+
+
+def test_nere3239_i5_same_ns_three_groups_ioc_limit_and_cli_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3239 I5: 3-group same-ns gross depth order, IOC limit_price level cap, out-of-universe reject, CLI gate/cache/SHA binding."""
+    import contextlib, io
+    from tools.backtest_backends import crypto_perp_native as cp_mod
+    from tools.backtest_backends.importer import _fill_id_sort_key
+
+    # Numeric fill_id sort avoids >1M lexicographical inversion.
+    assert _fill_id_sort_key("f-999999") < _fill_id_sort_key("f-1000000")
+
+    t0, t1 = _ts(f"{_S0}T00:00:00Z"), _ts(f"{_S0}T04:00:00Z")
+    l2 = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[10.0], ask_prices=[100.0], ask_sizes=[10.0]),
+        dict(instrument_id=_C, timestamp_utc=t1, sequence=2, bid_prices=[99.0], bid_sizes=[1.0], ask_prices=[101.0, 103.0, 110.0], ask_sizes=[1.0, 1.0, 5.0]),
+    ])
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _s, _h: (100.0, 100.0, 100.0)))
+    pit = pd.DataFrame([
+        {"event_ts_utc": t0, "available_at_utc": t0, "instrument_id": _C, "event_id": "init", "tag": "INIT"},
+        {"event_ts_utc": t1, "available_at_utc": t1, "instrument_id": _C, "event_id": "batch", "tag": "BATCH"},
+    ])
+    # Deliberately omit t1 bar from bars_perp to also verify allow_missing_bars=True in CLI --strategy-ref mode.
+    sparse_bars = [_bars_4h(_C, [_S0], 100.0)[0]]
+    env = _build_crypto_env(
+        tmp_path / "env", bars_rows=sparse_bars, signal_rows=[_signal(_S0, 0, 0.0)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks, l2_df=l2, pit_events_df=pit, start=_S0, end=_S0, write_aux_to_db=True,
+    )
+
+    # 1) Direct engine + importer verification of 3-group same-ns gross depth + IOC limit_price + out-of-universe reject.
+    class _GrossAndIocStrat(CryptoPerpStrategy):
+        def __init__(self) -> None:
+            super().__init__()
+            self.res: dict[str, Any] = {}
+
+        def on_step(self, ctx: PerpContext) -> None:
+            for ev in ctx.events:
+                if ev.payload.get("tag") == "INIT":
+                    self.res["oob"] = ctx.submit_order("UNKNOWN.BINANCE", "BUY", 1.0, spread_group_id="bad")
+                    self.res["open1"] = ctx.submit_order(_C, "BUY", 1.0, spread_group_id="g1")
+                elif ev.payload.get("tag") == "BATCH":
+                    # SELL g1 (bid 99) -> BUY g2 (ask 101) -> BUY g3 with IOC limit_price=104 qty=3 (only ask 103 fills, NOT 110!)
+                    self.res["s1"] = ctx.submit_order(_C, "SELL", 1.0, spread_group_id="g1", reduce_only=True)
+                    self.res["b2"] = ctx.submit_order(_C, "BUY", 1.0, spread_group_id="g2")
+                    self.res["b3_ioc"] = ctx.submit_order(_C, "BUY", 3.0, spread_group_id="g3", limit_price=104.0)
+                    self.res["b4_nofill"] = ctx.submit_order(_C, "BUY", 1.0, spread_group_id="g4", limit_price=105.0)
+
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=0.05)
+    strat = _GrossAndIocStrat()
+    run_res = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec_ioc", snapshot_dir=env["snap"], signal_pack=env["signal_dir"], slot=env["slot"],
+        contract_specs=env["specs"], rules=rules, config=CryptoPerpConfig(initial_capital=10_000.0, slippage_rate=0.01),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=strat,
+    )
+    assert strat.res["oob"].reject_reason == "unknown_instrument" and strat.res["oob"].filled_qty == 0.0
+    assert strat.res["s1"].avg_price == pytest.approx(99.0 * 0.99)
+    assert strat.res["b2"].avg_price == pytest.approx(101.0 * 1.01)
+    assert strat.res["b3_ioc"].filled_qty == pytest.approx(1.0) and strat.res["b3_ioc"].avg_price == pytest.approx(103.0 * 1.01)
+    assert strat.res["b4_nofill"].reject_reason == "limit_price_no_fill" and strat.res["b4_nofill"].filled_qty == 0.0
+    rec = read_execution_record(run_res.record_dir)
+    fpdf = rec.fills.to_pandas()
+    assert fpdf["spread_group_id"].tolist() == ["g1", "g1", "g2", "g3"]
+    assert fpdf["fill_id"].tolist() == ["f-000001", "f-000002", "f-000003", "f-000004"]
+    imp = import_execution_record(
+        run_res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0, fill_model="l2_orderbook",
+        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
+        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        liquidation_fee_rate=0.005, slippage_rate=0.01, reconcile_target_weights=False,
+    )
+    assert imp.ok, imp.error
+    assert imp.reconciliation_summary is not None and imp.reconciliation_summary.status == "not_applicable"
+    assert imp.reconciliation_summary.max_abs_deviation is None
+
+    # 2) CLI end-to-end: auto pit_events discovery, gate.max_abs_weight_deviation fail-closed, cache reuse & 1-byte invalidation.
+    sdir = tmp_path / "strats"; sdir.mkdir()
+    sfile = sdir / "syn_ev.py"
+    sfile.write_text(
+        "from tools.backtest_backends.crypto_perp_native import CryptoPerpStrategy\n"
+        "class SynEv(CryptoPerpStrategy):\n"
+        "    def on_step(self, ctx):\n"
+        "        for ev in ctx.events:\n"
+        "            if ev.payload.get('tag') == 'INIT':\n"
+        "                ctx.submit_order(ev.instrument_id, 'BUY', float(self.params.get('qty', 1.0)), spread_group_id='cli_g1')\n",
+        encoding="utf-8",
+    )
+    pfile = tmp_path / "params.json"
+    pfile.write_text(json.dumps({"qty": 1.0}), encoding="utf-8")
+    monkeypatch.setattr(cp_mod, "STRATEGIES_DIR", sdir)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+
+    # Preflight rejects gate.max_abs_weight_deviation in --strategy-ref mode.
+    bad_cfg = tmp_path / "bad_gate.json"
+    bad_cfg.write_text(json.dumps({"backtest": {"initial_capital": 10_000.0, "gate": {"max_abs_weight_deviation": 0.01}}}), encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()) as out_bad:
+        rc_bad = harness_cli.main([
+            "backtest", "--bundle", str(env["signal_dir"]), "--backend", "crypto_perp_native",
+            "--strategy-ref", "syn_ev:SynEv", "--strategy-params", str(pfile),
+            "--config", str(bad_cfg), "--output-root", str(tmp_path / "cli_out"), "--run-id", "bad_gate",
+        ])
+    p_bad = json.loads(out_bad.getvalue())
+    assert rc_bad == harness_runner.EXIT_PRECONDITION and not p_bad["ok"] and "max_abs_weight_deviation" in p_bad["error"]["message"]
+
+    good_cfg = tmp_path / "good.json"
+    good_cfg.write_text(json.dumps({"backtest": {"initial_capital": 10_000.0}}), encoding="utf-8")
+
+    def _run_cli_ev(run_id: str) -> dict[str, Any]:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = harness_cli.main([
+                "backtest", "--bundle", str(env["signal_dir"]), "--backend", "crypto_perp_native",
+                "--strategy-ref", "syn_ev:SynEv", "--strategy-params", str(pfile),
+                "--config", str(good_cfg), "--output-root", str(tmp_path / "cli_out"), "--run-id", run_id,
+            ])
+        payload = json.loads(out.getvalue())
+        assert rc == 0 and payload["ok"] is True, payload.get("error")
+        return payload
+
+    r1 = _run_cli_ev("ev1")
+    r2 = _run_cli_ev("ev2")
+    assert r1["metrics"]["reused"] is False and r2["metrics"]["reused"] is True
+    assert r1["metrics"]["run_key"] == r2["metrics"]["run_key"]
+    assert r1["metrics"]["reconciliation"]["status"] == "not_applicable"
+    assert r1["metrics"]["reconciliation"]["max_abs_deviation"] is None
+    assert r1["metrics"]["strategy_source_sha256"] == sha256_file(sfile)
+    assert r1["metrics"]["strategy_params_sha256"] == sha256_file(pfile)
+
+    # 1-byte change in strategy source invalidates run_key.
+    sfile.write_text(sfile.read_text(encoding="utf-8") + "#1\n", encoding="utf-8")
+    r3 = _run_cli_ev("ev3")
+    assert r3["metrics"]["reused"] is False and r3["metrics"]["run_key"] != r1["metrics"]["run_key"]
+
+    # 1-byte change in strategy params invalidates run_key.
+    pfile.write_text(json.dumps({"qty": 2.0}), encoding="utf-8")
+    r4 = _run_cli_ev("ev4")
+    assert r4["metrics"]["reused"] is False and r4["metrics"]["run_key"] != r3["metrics"]["run_key"]
+
+    # 1-byte change in pit_events table invalidates run_key.
+    with duckdb.connect(str(env["db_path"])) as conn:
+        conn.execute("UPDATE main.pit_events SET event_id = 'init_v2' WHERE event_id = 'init'")
+    r5 = _run_cli_ev("ev5")
+    assert r5["metrics"]["reused"] is False and r5["metrics"]["run_key"] != r4["metrics"]["run_key"]
+
+    # Adapter runner_source_sha256 covers both engine.py and strategy.py.
+    adp = CryptoPerpNativeBackendAdapter()
+    assert {p.name for p in adp.runner_source_paths()} == {"engine.py", "strategy.py"}
+    assert len(adp.runner_source_sha256()) == 64
+
+
+def test_nere3239_i6_shared_net_position_liquidation_conservation_and_fail_closed_attribution(tmp_path: Path) -> None:
+    """NERE-3239 I6 (Reviewer P0-4): A+2, B+1 same-ns liq 3 zeroes both groups, conserves qty/fees, fails closed in drop-Top-K; normal partial close < $0.01."""
+    from backtest_and_analysis.execution_record.portfolio_analysis import analyze_drop_top_k
+
+    t0, t1, t2 = _ts(f"{_S0}T00:00:00Z"), _ts(f"{_S0}T04:00:00Z"), _ts(f"{_S0}T08:00:00Z")
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.001, imr=0.1, mmr=0.05)
+
+    # Part 1: Shared A +2, B +1 -> opposite open rejected -> mark crashes at t1 -> liquidation 3 zeroes A & B.
+    marks_liq = pd.DataFrame(_mark_4h(_C, [_S0], lambda _s, h: (60.0, 100.0, 70.0) if h == 0 else (70.0, 70.0, 70.0)))
+    l2_liq = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+        dict(instrument_id=_C, timestamp_utc=t1, sequence=2, bid_prices=[70.0], bid_sizes=[100.0], ask_prices=[71.0], ask_sizes=[100.0]),
+    ])
+    env_liq = _build_crypto_env(
+        tmp_path / "shared_liq", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.0)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks_liq, l2_df=l2_liq, start=_S0, end=_S0,
+    )
+
+    class _SharedLiqStrat(CryptoPerpStrategy):
+        def __init__(self) -> None:
+            super().__init__()
+            self.opp_res: Any = None
+            self.over_res: Any = None
+            self.liqs: list[LiquidationEvent] = []
+            self.post_pos: Any = None
+
+        def on_liquidation(self, ctx: PerpContext, event: LiquidationEvent) -> None:
+            self.liqs.append(event)
+            self.post_pos = ctx.position(_C)
+
+        def on_step(self, ctx: PerpContext) -> None:
+            if ctx.ts_ns == int(t0.value):
+                assert ctx.submit_order(_C, "BUY", 2.0, spread_group_id="A").filled_qty == pytest.approx(2.0)
+                assert ctx.submit_order(_C, "BUY", 1.0, spread_group_id="B").filled_qty == pytest.approx(1.0)
+                self.opp_res = ctx.submit_order(_C, "SELL", 1.0, spread_group_id="C")
+                self.over_res = ctx.submit_order(_C, "SELL", 2.0, spread_group_id="B")
+                assert dict(ctx.position(_C).group_qtys) == {"A": 2.0, "B": 1.0}
+
+    st_liq = _SharedLiqStrat()
+    res_liq = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec_shared_liq", snapshot_dir=env_liq["snap"], signal_pack=env_liq["signal_dir"],
+        slot=env_liq["slot"], contract_specs=env_liq["specs"], rules=rules,
+        config=CryptoPerpConfig(initial_capital=1_000.0, margin_mode="isolated", liquidation_fee_rate=0.005),
+        bundle_hash=env_liq["bundle"].bundle_hash, signal_file_sha256=env_liq["signal_sha"],
+        snapshot_manifest_sha256=env_liq["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=st_liq,
+    )
+    assert st_liq.opp_res.reject_reason == "opposite_direction_shared_position"
+    assert st_liq.over_res.reject_reason == "opposite_direction_shared_position"
+    assert len(st_liq.liqs) == 1 and st_liq.liqs[0].qty == pytest.approx(3.0) and st_liq.liqs[0].cleared_groups == ("A", "B")
+    assert st_liq.post_pos.qty == pytest.approx(0.0) and dict(st_liq.post_pos.group_qtys) == {}
+    rec_liq = read_execution_record(res_liq.record_dir)
+    f_df = rec_liq.fills.to_pandas()
+    liq_row = f_df.loc[f_df["fill_id"].str.startswith("liq-close-")].iloc[0]
+    assert float(liq_row["qty"]) == pytest.approx(3.0)
+    assert float(liq_row["fee"]) == pytest.approx(3.0 * 70.0 * 0.001)
+    assert float(rec_liq.cashflows.to_pandas()["amount"].iloc[0]) == pytest.approx(-3.0 * 70.0 * 0.005)
+    imp_liq = import_execution_record(
+        res_liq.record_dir, signal_pack=env_liq["signal_dir"], snapshot_manifest=env_liq["snap"],
+        market_db=env_liq["db_path"], data_bindings=env_liq["bindings"], slot=env_liq["slot"],
+        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+        margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        reconcile_target_weights=False,
+    )
+    assert imp_liq.ok, imp_liq.error
+    with pytest.raises(ValueError, match="shared multi-group position"):
+        analyze_drop_top_k(
+            rec_liq, k=1, book=1_000.0, capital_base=1_000.0,
+            session_calendar=env_liq["slot"].calendar, verified_fill_sessions=imp_liq.fill_session_dates,
+        )
+
+    # Part 2: Normal multi-event same-ns partial close (no liquidation) + funding split -> exact attribution (< $0.01).
+    marks_ok = pd.DataFrame(_mark_4h(_C, [_S0], lambda _s, _h: (100.0, 100.0, 100.0)))
+    fund_ok = pd.DataFrame([{"instrument_id": _C, "timestamp_utc": t1, "funding_rate": 0.001}])
+    l2_ok = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+        dict(instrument_id=_C, timestamp_utc=t1, sequence=2, bid_prices=[105.0], bid_sizes=[100.0], ask_prices=[106.0], ask_sizes=[100.0]),
+        dict(instrument_id=_C, timestamp_utc=t2, sequence=3, bid_prices=[102.0], bid_sizes=[100.0], ask_prices=[103.0], ask_sizes=[100.0]),
+    ])
+    env_ok = _build_crypto_env(
+        tmp_path / "shared_ok", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.0)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks_ok, funding_df=fund_ok, l2_df=l2_ok, start=_S0, end=_S0,
+    )
+
+    class _PartialCloseStrat(CryptoPerpStrategy):
+        def on_step(self, ctx: PerpContext) -> None:
+            if ctx.ts_ns == int(t0.value):
+                ctx.submit_order(_C, "BUY", 2.0, spread_group_id="A")
+                ctx.submit_order(_C, "BUY", 1.0, spread_group_id="B")
+            elif ctx.ts_ns == int(t1.value):
+                # B closes with reduce_only=True requesting 5.0 -> clipped cleanly to B's 1.0!
+                r_b = ctx.submit_order(_C, "SELL", 5.0, spread_group_id="B", reduce_only=True)
+                assert r_b.filled_qty == pytest.approx(1.0)
+                assert dict(ctx.position(_C).group_qtys) == {"A": 2.0}
+            elif ctx.ts_ns == int(t2.value):
+                assert ctx.submit_order(_C, "SELL", 2.0, spread_group_id="A", reduce_only=True).filled_qty == pytest.approx(2.0)
+
+    res_ok = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec_shared_ok", snapshot_dir=env_ok["snap"], signal_pack=env_ok["signal_dir"],
+        slot=env_ok["slot"], contract_specs=env_ok["specs"], rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, settlement_hours=[4]),
+        config=CryptoPerpConfig(initial_capital=1_000.0, margin_mode="isolated"),
+        bundle_hash=env_ok["bundle"].bundle_hash, signal_file_sha256=env_ok["signal_sha"],
+        snapshot_manifest_sha256=env_ok["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=_PartialCloseStrat(),
+    )
+    imp_ok = import_execution_record(
+        res_ok.record_dir, signal_pack=env_ok["signal_dir"], snapshot_manifest=env_ok["snap"],
+        market_db=env_ok["db_path"], data_bindings=env_ok["bindings"], slot=env_ok["slot"],
+        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+        margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        carry_model_kind="funding_rate", funding_settlement_hours=[4], reconcile_target_weights=False,
+    )
+    assert imp_ok.ok, imp_ok.error
+    drop_res = analyze_drop_top_k(
+        read_execution_record(res_ok.record_dir), k=1, book=1_000.0, capital_base=1_000.0,
+        session_calendar=env_ok["slot"].calendar, verified_fill_sessions=imp_ok.fill_session_dates,
+    )
+    by_id = {e.event_id: e for e in drop_res.ranked_events}
+    # Funding at t1 = -3 * 100 * 0.001 = -0.30 split 2/3 (-0.20) to A, 1/3 (-0.10) to B.
+    # B trade PnL = +1*(105-100) = +5.0 -> net +4.90; A trade PnL = +2*(102-100) = +4.0 -> net +3.80.
+    assert abs(by_id["B"].event_pnl - 4.90) < 0.01
+    assert abs(by_id["A"].event_pnl - 3.80) < 0.01
