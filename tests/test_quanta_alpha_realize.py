@@ -1470,3 +1470,139 @@ def test_realize_yaml_analysis_preserves_pit(tmp_path: Path) -> None:
     assert [r["pit_guardrail"] for r in actual] == [
         r["pit_guardrail"] for r in expected
     ]
+
+
+def test_quanta_alpha_max_research_date_override_and_default(tmp_path: Path) -> None:
+    """NERE-3268: MAX_RESEARCH_DATE can be overridden via parameter, payload, or config while keeping 2023-12-31 default."""
+    import factor_mining.symbolic.quanta_alpha as qa
+
+    assert qa.MAX_RESEARCH_DATE == pd.Timestamp("2023-12-31")
+
+    # Default rejects post-2023 dates.
+    with pytest.raises(ValueError, match="2023-12-31"):
+        qa._window(
+            {"validation": {"start": "2024-01-02", "end": "2024-06-28"}},
+            "validation",
+            "2023-01-01",
+            "2023-12-31",
+        )
+
+    # Parameter override, payload override, and config override with precedence param > payload > config > default.
+    assert qa._resolve_max_research_date(
+        payload={"max_research_date": "2024-06-30"},
+        config={"max_research_date": "2024-03-31"},
+        override="2025-12-31",
+    ) == pd.Timestamp("2025-12-31")
+    assert qa._resolve_max_research_date(
+        payload={"max_research_date": "2024-06-30"},
+        config={"max_research_date": "2024-03-31"},
+    ) == pd.Timestamp("2024-06-30")
+    assert qa._resolve_max_research_date(
+        payload={},
+        config={"max_research_date": "2024-03-31"},
+    ) == pd.Timestamp("2024-03-31")
+    # Unquoted YAML dates parse to datetime.date; must be accepted cleanly.
+    from datetime import date as _date
+    assert qa._resolve_max_research_date(
+        config={"max_research_date": _date(2024, 9, 30)},
+    ) == pd.Timestamp("2024-09-30")
+
+    for bad_value in (True, "", "not-a-date", 20241231):
+        with pytest.raises(ValueError, match="Invalid max_research_date"):
+            qa._resolve_max_research_date(override=bad_value)  # type: ignore[arg-type]
+
+    # End-to-end realize_proposals with 2024 data: fails on default, succeeds with payload/param/config override.
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    src, out = _write_input(base_dir, profile="paper_v3_parity")
+    base_payload = json.loads(src.read_text(encoding="utf-8"))
+    base_panel = pd.read_pickle(base_payload["panel_path"])
+    shifted_panel = base_panel.copy()
+    shifted_panel["date"] = pd.to_datetime(shifted_panel["date"]) + pd.DateOffset(years=1)
+    shifted_path = tmp_path / "panel_2024.pkl"
+    shifted_panel.to_pickle(shifted_path)
+
+    # Shift analysis_config & production_analysis_config dates to match the 2019..2024 IS window.
+    shifted_analysis = tmp_path / "analysis_2024.json"
+    a_cfg = json.loads(Path(base_payload["analysis_config"]).read_text(encoding="utf-8"))
+    a_cfg["analysis_period"] = {"start_date": "2019-01-01", "end_date": "2024-12-31"}
+    a_cfg["analysis_settings"]["factor_history_start_date"] = "2019-01-01"
+    shifted_analysis.write_text(json.dumps(a_cfg), encoding="utf-8")
+
+    shifted_payload = {
+        **base_payload,
+        "panel_path": str(shifted_path),
+        "analysis_config": str(shifted_analysis),
+        "production_analysis_config": str(shifted_analysis),
+        "research_start": "2019-01-01",
+        "research_end": "2024-12-31",
+        "windows": {
+            "train": {"start": "2019-01-01", "end": "2023-12-31", "sample_dates": 2},
+            "validation": {"start": "2024-01-01", "end": "2024-12-31", "sample_dates": 2},
+        },
+    }
+    shifted_input = tmp_path / "input_2024.json"
+    shifted_input.write_text(json.dumps(shifted_payload), encoding="utf-8")
+
+    # 1. Default 2023-12-31 rejects 2024 validation window.
+    with pytest.raises(ValueError, match="2023-12-31"):
+        realize_proposals(shifted_input, tmp_path / "out_default.json")
+
+    # 2. Explicit parameter override succeeds.
+    res_param = realize_proposals(
+        shifted_input, tmp_path / "out_param.json", max_research_date="2024-12-31"
+    )
+    assert res_param["windows"]["validation"]["end"] == "2024-12-31"
+    assert len(res_param["proposals"]) == 3
+
+    # 3. Payload config override succeeds without explicit parameter.
+    payload_override_in = tmp_path / "input_2024_payload.json"
+    payload_override_in.write_text(
+        json.dumps({**shifted_payload, "max_research_date": "2024-12-31"}),
+        encoding="utf-8",
+    )
+    res_payload = realize_proposals(payload_override_in, tmp_path / "out_payload.json")
+    assert res_payload["windows"]["validation"]["end"] == "2024-12-31"
+
+    # 4. Symbolic config override succeeds when payload omits max_research_date.
+    cfg_override_in = tmp_path / "input_2024_cfg.json"
+    cfg_override_in.write_text(
+        json.dumps({
+            **shifted_payload,
+            "symbolic_config": {**(shifted_payload.get("symbolic_config") or _config()), "max_research_date": "2024-12-31"},
+        }),
+        encoding="utf-8",
+    )
+    res_cfg = realize_proposals(cfg_override_in, tmp_path / "out_cfg.json")
+    assert res_cfg["windows"]["validation"]["end"] == "2024-12-31"
+
+
+@pytest.mark.parametrize("raw_line", ["max_research_date: 2024-06-30", 'max_research_date: "2024-06-30"'])
+def test_quanta_alpha_max_research_date_from_yaml_file(tmp_path: Path, raw_line: str) -> None:
+    """NERE-3268 Gate1-R1 P1-3: mining YAML schema accepts and validates max_research_date from real YAML files."""
+    from pydantic import ValidationError
+    from factor_mining.symbolic import quanta_alpha as qa
+
+    template = qa.REPO_ROOT / "config/factors/mining/dso_default.yaml"
+    config = tmp_path / "research.yaml"
+    config.write_text(
+        template.read_text(encoding="utf-8") + f"\n{raw_line}\n",
+        encoding="utf-8",
+    )
+    loaded = qa._load_symbolic_config({"config": config.name}, tmp_path / "input.json")
+    assert qa._resolve_max_research_date(config=loaded) == pd.Timestamp("2024-06-30")
+
+    # Invalid YAML values (null, int, malformed/nonexistent date) must still fail closed.
+    for bad_line in (
+        "max_research_date: null",
+        "max_research_date: 20240630",
+        "max_research_date: 2024-02-30",
+        'max_research_date: "not-a-date"',
+    ):
+        bad_cfg = tmp_path / "bad_research.yaml"
+        bad_cfg.write_text(
+            template.read_text(encoding="utf-8") + f"\n{bad_line}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError):
+            qa._load_symbolic_config({"config": bad_cfg.name}, tmp_path / "input.json")

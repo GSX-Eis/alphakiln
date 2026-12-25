@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import lru_cache
-import hashlib, json, math, re, warnings
+import hashlib, json, math, re
 from numbers import Integral, Real
 from pathlib import Path
 from types import MappingProxyType
@@ -20,7 +20,6 @@ from utils.config.loader import ConfigError, load_yaml_text, resolve_yaml_dict
 from utils.slots.contracts import CalendarSlot, InstrumentSpec, MarketSlot, qty_step_precision
 
 SCHEMA_VERSION = "execution_rules.v1"
-LEGACY_SCHEMA_VERSION = "cn_futures_rules.v1"
 LIMIT_REFERENCE_PREV_CLOSE = "prev_close"
 DEFAULT_RULES_PATH = Path(__file__).resolve().parents[2] / "config" / "markets" / "cn_futures" / "rules.yaml"
 
@@ -31,7 +30,6 @@ InstrumentKind = Literal["spot", "dated_futures", "linear_perp", "inverse_perp",
 
 _ALLOWED_OFFSETS = frozenset({"open", "close", "close_today"})
 _FEE_KEYS = ("fee_open", "fee_close", "fee_close_today")
-_LEGACY_TOP_KEYS = frozenset({"schema_version", "limit_reference", "products", "contracts"})
 _REQUIRED_RULE_KEYS = frozenset({"fee_mode", *_FEE_KEYS, "margin_rate", "tick_size"})
 _FLOAT_RULE_KEYS = frozenset({*_FEE_KEYS, "margin_rate", "limit_pct", "tick_size", "point_value", "maintenance_margin_rate"})
 _PREFIX_ALPHA_RE = re.compile(r"^([A-Za-z]+(?:_[A-Za-z]+)?)")
@@ -421,50 +419,12 @@ def _resolve_session_col(frame: pd.DataFrame, *, required: bool = True) -> str |
     return None
 
 
-def _upgrade_legacy_cn_futures_v1(payload: Mapping[str, Any]) -> dict[str, Any]:
-    if unknown := sorted(set(payload) - _LEGACY_TOP_KEYS):
-        raise ExecutionRulesError(f"Unknown top-level fields in legacy {LEGACY_SCHEMA_VERSION}: {unknown}")
-    limit_ref = _req_str(payload.get("limit_reference"), "limit_reference")
-    if limit_ref != LIMIT_REFERENCE_PREV_CLOSE:
-        raise ExecutionRulesError(f"Unsupported limit_reference {limit_ref!r}; expected {LIMIT_REFERENCE_PREV_CLOSE!r}")
-    products = payload.get("products")
-    if not isinstance(products, Mapping) or not products:
-        raise ExecutionRulesError("products must be a non-empty mapping")
-    raw_contracts = payload.get("contracts", {})
-    if not isinstance(raw_contracts, Mapping):
-        raise ExecutionRulesError("contracts must be a mapping")
-    upgraded_contracts: dict[str, dict[str, Any]] = {}
-    for cid, ov in raw_contracts.items():
-        clean_cid = _req_str(cid, "contracts key")
-        if not isinstance(ov, Mapping):
-            raise ExecutionRulesError(f"contracts.{clean_cid} must be a mapping")
-        if "instrument_kind" in ov:
-            raise ExecutionRulesError(f"contracts.{clean_cid} contains unsupported legacy field: 'instrument_kind'")
-        if "product_root" in ov:
-            _req_str(ov["product_root"], f"contracts.{clean_cid}.product_root")
-            upgraded_contracts[clean_cid] = dict(ov)
-        else:
-            if (inf := _infer_prefix_alpha_root(clean_cid, products)) is None:
-                raise ExecutionRulesError(f"Cannot infer product_root for contract {clean_cid!r}")
-            upgraded_contracts[clean_cid] = {**ov, "product_root": inf}
-    warnings.warn(f"schema_version {LEGACY_SCHEMA_VERSION!r} is deprecated; migrate to {SCHEMA_VERSION!r}", DeprecationWarning, stacklevel=3)
-    return {
-        "schema_version": SCHEMA_VERSION, "product_root_inference": "prefix_alpha",
-        "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
-        "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
-        "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": True, "limit_reference": limit_ref},
-        "fill_model": {"kind": "bar_open", "t_plus": 0}, "defaults": {},
-        "products": products, "contracts": upgraded_contracts,
-    }
-
-
 def parse_execution_rules(payload: Mapping[str, Any]) -> ExecutionRuleSet:
-    """Validate execution_rules.v1 (or thin legacy cn_futures_rules.v1) and return immutable ruleset."""
+    """Validate execution_rules.v1 and return immutable ruleset."""
     if not isinstance(payload, Mapping):
         raise ExecutionRulesError("Execution rules payload must be a mapping")
-    data = _upgrade_legacy_cn_futures_v1(payload) if payload.get("schema_version") == LEGACY_SCHEMA_VERSION else payload
     try:
-        cfg = ExecutionRulesConfig.model_validate(data)
+        cfg = ExecutionRulesConfig.model_validate(payload)
     except ValidationError as exc:
         raise ExecutionRulesError(f"Invalid execution rules: {exc}") from exc
     defaults, products, contracts = ({k: _canonical_entry(v) for k, v in mp.items()} for mp in (cfg.defaults, cfg.products, cfg.contracts))
@@ -772,7 +732,7 @@ def build_rule_tables(
 __all__ = [
     "CarryModelSpec", "ContractOverrideSpec", "ContractRule", "DEFAULT_RULES_PATH",
     "ExecutionRuleSet", "ExecutionRulesConfig", "ExecutionRulesError", "FeeMode", "FeeModelSpec",
-    "FillModelSpec", "InstrumentKind", "LEGACY_SCHEMA_VERSION", "LIMIT_REFERENCE_PREV_CLOSE",
+    "FillModelSpec", "InstrumentKind", "LIMIT_REFERENCE_PREV_CLOSE",
     "MarginModelSpec", "OffsetKind", "PriceLimitModelSpec", "ProductRootInference", "RuleEntrySpec",
     "RuleTables", "SCHEMA_VERSION", "build_rule_tables", "fee", "funding_settlement_hour_matches", "limit_prices",
     "load_execution_rules", "load_execution_rules_from_bytes", "margin_rate", "order_rejected",

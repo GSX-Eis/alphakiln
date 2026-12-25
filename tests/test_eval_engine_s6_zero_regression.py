@@ -172,7 +172,11 @@ def test_joinquant_bundle_matches_stage6_sha256(tmp_path, monkeypatch):
     # (time-series max_staleness defaults, validation, and session-date mapping helpers).
     # changes the S6a digest (3c8d7828... -> 0364772d...) solely through inlined
     # utils/strategy_kernel.py (authoritative [td_min, td_max] calendar coverage guard).
-    assert sha256(artifact).hexdigest() == "0364772daf99d26a9f6e9dc3439a98214fd8913211cb7bd8414f901e89a8c441"
+    # NERE-3268: changes the S6a digest (0364772d... -> b92ab9ef...) through synced
+    # targets/jq_cloud/_runtime/{jq_factor_adapter,factor_base}.py.txt (ContextVar runtime
+    # isolation with thread-local py36 fallback, safe df.attrs merge & month_end_dates parity,
+    # removed dead pickle cache / factor_bridge).
+    assert sha256(artifact).hexdigest() == "b92ab9efe86356a9971a5366a2520bdd5545f78b741074771eff196700a61ceb"
 
 
 def test_daily_adapter_has_no_alphalens_import():

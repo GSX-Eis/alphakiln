@@ -90,8 +90,13 @@ def test_m2_futures_calendar_map_parity_and_unknown_fail_fast() -> None:
 
 # M3: I3 futures rules hash, fee, margin, and limit parity + mutation sensitivity.
 def test_m3_cn_futures_rules_hash_and_calc_parity(tmp_path: Path) -> None:
-    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
         rules = load_execution_rules()
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert rules.schema_version == "execution_rules.v1"
     assert rules.rules_hash == rules.rules_sha256 == "10872b706e340fd23c717bd2f1ff21697c1276080319327d6285aff8c4cf96eb"
     assert fee("SYN2602.SHFE", "open", 2, 3500.0, rules=rules) == pytest.approx(6.0)
     assert fee("SYN_RATE2602.SHFE", "close_today", 1, 1000.0, rules=rules, multiplier=10.0) == pytest.approx(2.0)
@@ -105,8 +110,7 @@ def test_m3_cn_futures_rules_hash_and_calc_parity(tmp_path: Path) -> None:
     mutated["products"]["SYN"]["limit_pct"] = 0.06
     mut_path = tmp_path / "rules.yaml"
     mut_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
-    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
-        assert load_execution_rules(mut_path).rules_sha256 != rules.rules_sha256
+    assert load_execution_rules(mut_path).rules_sha256 != rules.rules_sha256
 
 
 # M4: MarketDbProfile hash parity across all 7 markets + DataAccess / StockPool parity.
@@ -439,9 +443,13 @@ def test_market_execution_rules_v1_schema_and_links(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         MarketExecutionRulesConfig.model_validate(broken)
 
-    # Legacy cn_futures_rules.v1 forbids instrument_kind and unknown schema_version fails closed.
-    legacy = load_yaml_raw(MARKETS_DIR / "cn_futures" / "rules.yaml")
-    legacy["contracts"]["SYN2602.SHFE"]["instrument_kind"] = "futures"
+    # Legacy cn_futures_rules.v1 and unknown schema_version both fail closed.
+    legacy = {
+        "schema_version": "cn_futures_rules.v1",
+        "limit_reference": "prev_close",
+        "products": load_yaml_raw(MARKETS_DIR / "cn_futures" / "rules.yaml")["products"],
+        "contracts": {"SYN2602.SHFE": {"margin_rate": 0.15}},
+    }
     with pytest.raises(ValidationError):
         MarketExecutionRulesConfig.model_validate(legacy)
     with pytest.raises(ValidationError):

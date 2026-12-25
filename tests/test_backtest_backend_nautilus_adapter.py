@@ -23,14 +23,16 @@ from utils.contracts.execution_record import TABLE_SCHEMAS, BackendId
 from utils.market_db import load_market_db_profile_yaml
 from utils.session_calendar import SessionCalendar
 
-_EXPECTED_LOCK_SHA256 = "ebea19b1d9fb187fd17cadc97d5f1785b82c7fe2412d9fb1a5ade5713aee4add"
+_EXPECTED_LOCK_SHA256 = "ae1bfbdb58193bde81aec1be07d3ec7d5c3f548921fbe47a8a7a87a8b5e42c23"
 _ROOT = Path(__file__).resolve().parents[1]
 _Case = tuple[dict[str, Any], dict[str, Any], Any]
 
 
 def _write_rules(path: Path, *, fee_open: float = 3.0) -> str:
     raw = (
-        '{"schema_version":"cn_futures_rules.v1","limit_reference":"prev_close","contracts":{},'
+        '{"schema_version":"execution_rules.v1","product_root_inference":"prefix_alpha",'
+        '"fee_model":{"kind":"offset_schedule","supports_close_today":true,"stamp_duty_sell_rate":0.0},'
+        '"price_limit_model":{"enabled":true,"limit_reference":"prev_close"},"contracts":{},'
         f'"products":{{"RB":{{"fee_mode":"per_lot","fee_open":{fee_open},"fee_close":3.0,'
         '"fee_close_today":6.0,"margin_rate":0.1,"limit_pct":0.05,"tick_size":1.0}}}'
     ).encode("utf-8")
@@ -133,6 +135,10 @@ def test_a1_a7_real_profile_calendar_and_job_protocol_v1(
     adapter = NautilusBackendAdapter()
     assert isinstance(BACKEND_REGISTRY[BackendId.NAUTILUS], NautilusBackendAdapter)
     assert hashlib.sha256(adapter.lockfile_path().read_bytes()).hexdigest() == _EXPECTED_LOCK_SHA256
+    pyproject_text = (adapter.lockfile_path().parent / "pyproject.toml").read_text(encoding="utf-8")
+    lock_text = adapter.lockfile_path().read_text(encoding="utf-8")
+    assert 'name = "alphakiln-nautilus-backend"' in pyproject_text and 'name = "alphakiln-nautilus-backend"' in lock_text
+    assert "quantation-nautilus-backend" not in pyproject_text and "quantation-nautilus-backend" not in lock_text
 
     job_dir = tmp_path / "job_a1"
     adapter.prepare_job(job_dir, run_spec, inputs)

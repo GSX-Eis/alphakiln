@@ -642,3 +642,450 @@ def test_exported_requirements_can_be_reused(tmp_path, cloud_bundle):
         factor=files["alpha"], factor_class="Alpha",
         bundle=output / STRATEGY_FILENAME, requirements=bad_path,
     )["status"] == "FAIL"
+
+
+def _unallowlisted_jq_adapter_diffs(local_src: str, cloud_src: str) -> list[str]:
+    """Normalize explicitly allowlisted cloud-compat differences and return any remaining unified diff."""
+    import difflib
+
+    # Explicit allowlist of intentional differences between utils/jq_factor_adapter.py (local)
+    # and targets/jq_cloud/_runtime/jq_factor_adapter.py.txt (Python 3.6 / legacy pandas / no-utils-import cloud).
+    local_norm = local_src
+    cloud_norm = cloud_src
+
+    # 1. Module docstring
+    local_doc = '"""JoinQuant data adapter; cloud bundles inline the synchronized targets/jq_cloud/_runtime/jq_factor_adapter.py.txt."""'
+    cloud_doc = '"""JoinQuant cloud runtime data adapter (synchronized from utils/jq_factor_adapter.py)."""'
+    assert local_doc in local_norm and cloud_doc in cloud_norm
+    cloud_norm = cloud_norm.replace(cloud_doc, local_doc, 1)
+
+    # 2. Python 3.6 stdlib imports & AdapterRuntimeConfig boilerplate (cloud avoids Python 3.7+ dataclasses).
+    # Only exact boilerplate lines are normalized; validation & MappingProxyType freeze stay unmasked!
+    local_imports = (
+        "from contextlib import contextmanager\n"
+        "from dataclasses import dataclass, field, replace\n"
+        "from types import MappingProxyType\n"
+        "from typing import Callable, Optional, Tuple"
+    )
+    cloud_imports = (
+        "from contextlib import contextmanager\n"
+        "import sys\n"
+        "from types import MappingProxyType"
+    )
+    assert local_imports in local_norm and cloud_imports in cloud_norm
+    cloud_norm = cloud_norm.replace(cloud_imports, local_imports, 1)
+
+    local_cal_import = (
+        "try:\n"
+        "    from utils.session_calendar import CalendarCoverageError\n"
+        "except ImportError:  # pragma: no cover - standalone cloud fallback\n"
+        '    CalendarCoverageError = type("_MissingCalendarCoverageError", (ValueError,), {})  # type: ignore[assignment,misc]'
+    )
+    cloud_cal_import = 'CalendarCoverageError = type("_MissingCalendarCoverageError", (ValueError,), {})'
+    assert local_cal_import in local_norm and cloud_cal_import in cloud_norm
+    cloud_norm = cloud_norm.replace(cloud_cal_import, local_cal_import, 1)
+
+    cloud_cfg_head = (
+        "class AdapterRuntimeConfig:\n"
+        '    """Immutable runtime hook and Cloud API mapping configuration for JQFactorAdapter."""\n'
+        "\n"
+        "    _FIELDS = (\n"
+        '        "cloud_api_mapping",\n'
+        '        "external_get_price",\n'
+        '        "external_get_factor_values",\n'
+        '        "external_get_valuation",\n'
+        '        "external_fundamentals_api",\n'
+        '        "external_pit_mode",\n'
+        "    )\n"
+        "\n"
+        "    def __init__(\n"
+        "        self,\n"
+        "        cloud_api_mapping=_UNSET,\n"
+        "        external_get_price=None,\n"
+        "        external_get_factor_values=None,\n"
+        "        external_get_valuation=None,\n"
+        "        external_fundamentals_api=None,\n"
+        "        external_pit_mode=None,\n"
+        "    ):"
+    )
+    local_cfg_head = (
+        "@dataclass(frozen=True)\n"
+        "class AdapterRuntimeConfig:\n"
+        '    """Immutable runtime hook and Cloud API mapping configuration for JQFactorAdapter."""\n'
+        "\n"
+        "    cloud_api_mapping: Mapping = field(default_factory=lambda: MappingProxyType({}))\n"
+        "    external_get_price: Optional[Callable] = None\n"
+        "    external_get_factor_values: Optional[Callable] = None\n"
+        "    external_get_valuation: Optional[Callable] = None\n"
+        "    external_fundamentals_api: Optional[Tuple] = None\n"
+        "    external_pit_mode: Optional[str] = None\n"
+        "\n"
+        "    def __post_init__(self):"
+    )
+    assert cloud_cfg_head in cloud_norm and local_cfg_head in local_norm
+    cloud_norm = cloud_norm.replace(cloud_cfg_head, local_cfg_head, 1)
+
+    cloud_cfg_tail = (
+        '        object.__setattr__(self, "cloud_api_mapping", frozen_map)\n'
+        '        object.__setattr__(self, "external_get_price", external_get_price)\n'
+        '        object.__setattr__(self, "external_get_factor_values", external_get_factor_values)\n'
+        '        object.__setattr__(self, "external_get_valuation", external_get_valuation)\n'
+        '        object.__setattr__(self, "external_fundamentals_api", external_fundamentals_api)\n'
+        '        object.__setattr__(self, "external_pit_mode", external_pit_mode)\n'
+        "\n"
+        "    def __setattr__(self, name, value):\n"
+        '        raise AttributeError("AdapterRuntimeConfig is immutable")\n'
+        "\n"
+        "    def __delattr__(self, name):\n"
+        '        raise AttributeError("AdapterRuntimeConfig is immutable")\n'
+        "\n"
+        "    def __eq__(self, other):\n"
+        "        if not isinstance(other, AdapterRuntimeConfig):\n"
+        "            return NotImplemented\n"
+        "        return all(getattr(self, field_name) == getattr(other, field_name) for field_name in self._FIELDS)\n"
+        "\n"
+        "    def __repr__(self):\n"
+        '        parts = ", ".join("{}={!r}".format(field_name, getattr(self, field_name)) for field_name in self._FIELDS)\n'
+        '        return "AdapterRuntimeConfig({})".format(parts)\n'
+        "\n"
+        "\n"
+        "def _replace_runtime_config(config, **updates):\n"
+        "    values = {field_name: getattr(config, field_name) for field_name in AdapterRuntimeConfig._FIELDS}\n"
+        "    values.update(updates)\n"
+        "    return AdapterRuntimeConfig(**values)"
+    )
+    local_cfg_tail = '        object.__setattr__(self, "cloud_api_mapping", frozen_map)'
+    assert cloud_cfg_tail in cloud_norm and local_cfg_tail in local_norm
+    cloud_norm = cloud_norm.replace(cloud_cfg_tail, local_cfg_tail, 1)
+
+    # Normalize only the exact variable-name binding inside AdapterRuntimeConfig validation body;
+    # any logic change (e.g. disabling external_pit_mode validation) remains exposed in the diff.
+    for cloud_expr, local_expr in (
+        ("if external_pit_mode is not None and external_pit_mode not in (",
+         "if self.external_pit_mode is not None and self.external_pit_mode not in ("),
+        ('raise ValueError("invalid_pit_mode: {!r}".format(external_pit_mode))',
+         'raise ValueError("invalid_pit_mode: {!r}".format(self.external_pit_mode))'),
+        ("if cloud_api_mapping is _UNSET or cloud_api_mapping is None:",
+         "raw_map = self.cloud_api_mapping\n        if raw_map is None:"),
+        ("elif isinstance(cloud_api_mapping, Mapping):\n            frozen_map = _freeze_mapping(cloud_api_mapping)",
+         "elif isinstance(raw_map, Mapping):\n            frozen_map = _freeze_mapping(raw_map)"),
+    ):
+        if cloud_expr in cloud_norm:
+            cloud_norm = cloud_norm.replace(cloud_expr, local_expr, 1)
+    cloud_norm = cloud_norm.replace("_replace_runtime_config(", "replace(")
+
+    # 3. _bars_per_day inline lookup (cloud forbids static `from utils...` imports)
+    local_bars = (
+        "    def _bars_per_day(self, freq: str) -> int:\n"
+        "        from utils.time_axis.stock_requirements import stock_bars_per_session\n"
+        "        return stock_bars_per_session(freq)"
+    )
+    cloud_bars = (
+        "    def _bars_per_day(self, freq: str) -> int:\n"
+        '        if freq == "1m":\n            return 240\n'
+        '        if freq == "5m":\n            return 48\n'
+        '        if freq == "15m":\n            return 16\n'
+        '        if freq == "30m":\n            return 8\n'
+        '        if freq == "60m":\n            return 4\n'
+        "        return 1"
+    )
+    assert local_bars in local_norm and cloud_bars in cloud_norm
+    cloud_norm = cloud_norm.replace(cloud_bars, local_bars, 1)
+
+    # 4. Legacy pandas .stack(...) (JoinQuant pandas 0.x/1.x lacks future_stack=True)
+    for cloud_call, local_call in (
+        ("df.stack(dropna=False).reset_index()", "df.stack(future_stack=True).reset_index()"),
+        ("res_direct.stack(dropna=False).reset_index()", "res_direct.stack(future_stack=True).reset_index()"),
+        ("df.stack(level=lvl_code).reset_index()", 'df.stack(level=lvl_code, future_stack=True).dropna(how="all").reset_index()'),
+        ("dff.stack(dropna=False).reset_index()", "dff.stack(future_stack=True).reset_index()"),
+    ):
+        assert cloud_call in cloud_norm and local_call in local_norm
+        cloud_norm = cloud_norm.replace(cloud_call, local_call, 1)
+
+    # 5. Dynamic CalendarCoverageError resolution in run_factor without static utils import
+    cloud_cov_block = (
+        "            cal_cov_err = getattr(\n"
+        '                sys.modules.get("utils.session_calendar"),\n'
+        '                "CalendarCoverageError",\n'
+        "                CalendarCoverageError,\n"
+        "            )\n"
+        "            calendar_fallback_errors = (\n"
+        "                cal_cov_err,\n"
+        "                CalendarCoverageError,"
+    )
+    local_cov_block = (
+        "            calendar_fallback_errors = (\n"
+        "                CalendarCoverageError,"
+    )
+    assert cloud_cov_block in cloud_norm and local_cov_block in local_norm
+    cloud_norm = cloud_norm.replace(cloud_cov_block, local_cov_block, 1)
+    cloud_norm = cloud_norm.replace("except (cal_cov_err, CalendarCoverageError):", "except CalendarCoverageError:", 1)
+
+    return list(difflib.unified_diff(
+        local_norm.splitlines(), cloud_norm.splitlines(),
+        fromfile="utils/jq_factor_adapter.py",
+        tofile="targets/jq_cloud/_runtime/jq_factor_adapter.py.txt",
+        lineterm="",
+    ))
+
+
+def _canonical_func_ast(
+    source: str, func_name: str, *, class_name: str | None = None, drop_arg: str | None = None,
+    replace_name: tuple[str, str] | None = None,
+) -> str:
+    """Return normalized AST unparse of a function/method (ignoring docstrings and explicit wiring)."""
+    tree = ast.parse(source)
+    body = tree.body
+    if class_name is not None:
+        cls = next(node for node in body if isinstance(node, ast.ClassDef) and node.name == class_name)
+        body = cls.body
+    fn = next(node for node in body if isinstance(node, ast.FunctionDef) and node.name == func_name)
+    fn.decorator_list = []
+    if (fn.body and isinstance(fn.body[0], ast.Expr)
+            and isinstance(fn.body[0].value, ast.Constant)
+            and isinstance(fn.body[0].value.value, str)):
+        fn.body = fn.body[1:]
+    if drop_arg is not None:
+        fn.args.args = [arg for arg in fn.args.args if arg.arg != drop_arg]
+    if replace_name is not None:
+        old_name, new_name = replace_name
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Name) and node.id == old_name:
+                node.id = new_name
+    return ast.unparse(ast.fix_missing_locations(fn))
+
+
+def _unallowlisted_factor_base_shared_diffs(cloud_fb_src: str) -> list[str]:
+    """Compare shared pure-logic FactorBase methods against canonical local utils/factor_core implementations."""
+    import difflib
+
+    legacy_storage_src = (ROOT / "utils/factor_core/legacy_storage.py").read_text(encoding="utf-8")
+    execution_src = (ROOT / "utils/factor_core/execution.py").read_text(encoding="utf-8")
+
+    shared_methods = (
+        ("_parse_stock_pool_intervals", legacy_storage_src, None, None),
+        ("_get_stock_pool_intervals", legacy_storage_src, "factor_base_cls", ("factor_base_cls", "FactorBase")),
+        ("get_stock_pool_for_date", legacy_storage_src, "factor_base_cls", ("factor_base_cls", "FactorBase")),
+        ("_normalize_factor_dataframe", execution_src, None, None),
+        ("vectorized_rolling_window", execution_src, None, None),
+    )
+    diffs: list[str] = []
+    for method_name, local_src, drop_arg, rename in shared_methods:
+        local_norm = _canonical_func_ast(local_src, method_name, drop_arg=drop_arg, replace_name=rename)
+        cloud_norm = _canonical_func_ast(cloud_fb_src, method_name, class_name="FactorBase")
+        if local_norm != cloud_norm:
+            diffs.extend(difflib.unified_diff(
+                local_norm.splitlines(), cloud_norm.splitlines(),
+                fromfile=f"local:{method_name}", tofile=f"cloud:{method_name}", lineterm="",
+            ))
+    return diffs
+
+
+def test_jq_cloud_runtime_sync_and_intentional_allowlist():
+    """NERE-3268 (I5): detect any unallowlisted drift between local and cloud runtime files."""
+    local_adapter = (ROOT / "utils/jq_factor_adapter.py").read_text(encoding="utf-8")
+    cloud_adapter = (ROOT / "targets/jq_cloud/_runtime/jq_factor_adapter.py.txt").read_text(encoding="utf-8")
+    cloud_fb = (ROOT / "targets/jq_cloud/_runtime/factor_base.py.txt").read_text(encoding="utf-8")
+
+    # Line 1 of local adapter no longer falsely claims verbatim inlining.
+    first_line = local_adapter.splitlines()[0]
+    assert "verbatim" not in first_line.lower()
+    assert "targets/jq_cloud/_runtime/jq_factor_adapter.py.txt" in first_line
+
+    # Zero unallowlisted drift between local and cloud adapter.
+    diffs = _unallowlisted_jq_adapter_diffs(local_adapter, cloud_adapter)
+    assert diffs == [], "Unallowlisted drift detected:\n" + "\n".join(diffs[:40])
+
+    # Self-check: injecting a non-allowlisted change MUST trigger drift detection.
+    drifted = cloud_adapter.replace("batch_size = max(1, int(max_rows // per_security))",
+                                    "batch_size = max(2, int(max_rows // per_security))", 1)
+    assert _unallowlisted_jq_adapter_diffs(local_adapter, drifted), "Drift detector failed to catch unallowlisted edit"
+
+    # Cloud factor_base.py.txt has zero obsolete pickle cache or deprecated factor_bridge imports,
+    # and shared pure-logic methods match canonical utils/factor_core implementations.
+    assert "import pickle" not in cloud_fb
+    assert "pickle." not in cloud_fb
+    assert "import tempfile" not in cloud_fb
+    assert "backtest_and_analysis.time_series.factor_bridge" not in cloud_fb
+    fb_diffs = _unallowlisted_factor_base_shared_diffs(cloud_fb)
+    assert fb_diffs == [], "Unallowlisted FactorBase shared-logic drift:\n" + "\n".join(fb_diffs[:40])
+
+    # Self-check: unallowlisted change to shared FactorBase logic MUST fail drift detection.
+    fb_drifted = cloud_fb.replace("if len(data) < window_size:", "if len(data) <= window_size:", 1)
+    assert fb_drifted != cloud_fb
+    assert _unallowlisted_factor_base_shared_diffs(fb_drifted), "FactorBase drift guard missed shared-logic mutation"
+
+    ast.parse(cloud_adapter, feature_version=(3, 6))
+    ast.parse(cloud_fb, feature_version=(3, 6))
+
+
+def test_adapter_drift_guard_rejects_changes_to_pit_validation():
+    """NERE-3268 Gate1-R1 P1-4 (I5): drift guard must not mask changes inside AdapterRuntimeConfig validation."""
+    local = (ROOT / "utils/jq_factor_adapter.py").read_text(encoding="utf-8")
+    cloud = (ROOT / "targets/jq_cloud/_runtime/jq_factor_adapter.py.txt").read_text(encoding="utf-8")
+    changed = cloud.replace(
+        "if external_pit_mode is not None and external_pit_mode not in (",
+        "if False and external_pit_mode not in (",
+        1,
+    )
+    assert changed != cloud
+    assert _unallowlisted_jq_adapter_diffs(local, changed)
+
+
+def test_cloud_factor_sort_preserves_attrs_on_repeat():
+    """NERE-3268 Gate1-R1 P1-1 (I5): repeated optimize_dataframe_operations preserves attrs without TypeError."""
+    from targets.jq_cloud._build.compiler_pipeline import lift_minimal_factor_base
+
+    ns = {"__name__": "__cloud_runtime__"}
+    exec(lift_minimal_factor_base(), ns)
+    cls = ns["FactorBase"]
+    factor = object.__new__(cls)
+    data = pd.DataFrame({
+        "date": pd.to_datetime(["2024-02-28", "2024-02-27"]),
+        "code": ["A", "A"],
+    })
+    data.attrs["month_end_dates"] = ("2024-02-28",)
+    first = factor.optimize_dataframe_operations(data)
+    second = factor.optimize_dataframe_operations(first)
+    pd.testing.assert_frame_equal(second, first)
+    assert second.attrs == {
+        "month_end_dates": ("2024-02-28",), "_sorted_by_code_date": True,
+    }
+
+
+def test_cloud_legacy_runtime_config_is_thread_isolated():
+    """NERE-3268 Gate1-R1 P1-2 (I5): Python 3.6 ContextVar fallback isolates threads and restores nested overrides."""
+    import builtins
+    from concurrent.futures import ThreadPoolExecutor
+    from targets.jq_cloud._build.assembler import compose_adapter_block
+
+    def legacy_import(name, *args, **kwargs):
+        if name == "contextvars":
+            raise ImportError(name)
+        return builtins.__import__(name, *args, **kwargs)
+
+    ns = {"__name__": "__cloud_runtime__",
+          "__builtins__": dict(vars(builtins), __import__=legacy_import)}
+    exec(compose_adapter_block(), ns)
+    adapter = ns["JQFactorAdapter"]({}, freq="daily", window=10)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(adapter._resolve_pit_mode).result() == "backtest"
+        with ns["adapter_runtime_context"](external_pit_mode="research"):
+            assert adapter._resolve_pit_mode() == "research"
+            assert pool.submit(adapter._resolve_pit_mode).result() == "backtest"
+            with ns["adapter_runtime_context"](external_pit_mode="backtest"):
+                assert adapter._resolve_pit_mode() == "backtest"
+            assert adapter._resolve_pit_mode() == "research"
+        assert adapter._resolve_pit_mode() == "backtest"
+
+
+def test_cloud_runtime_vs_local_adapter_parity_i1_i2_i5():
+    """NERE-3268 (I1/I2/I5): cloud runtime matches local adapter on ContextVar, df.attrs, month_end_dates & prefix invariance."""
+    from targets.jq_cloud._build.assembler import compose_adapter_block
+    from targets.jq_cloud._build.compiler_pipeline import lift_minimal_factor_base
+    import utils.factor_base as local_fb
+    import utils.jq_factor_adapter as local_mod
+
+    # Execute cloud runtime sources in an isolated namespace (just like compiled bundles).
+    cloud_ns: dict = {"__name__": "__test_cloud_runtime__"}
+    exec((ROOT / "utils/pit.py").read_text(encoding="utf-8"), cloud_ns)
+    exec(lift_minimal_factor_base(), cloud_ns)
+    exec(compose_adapter_block(), cloud_ns)
+
+    # Verify ContextVar isolation & immutability on cloud runtime.
+    cfg = cloud_ns["AdapterRuntimeConfig"](external_pit_mode="research")
+    with pytest.raises(AttributeError):
+        cfg.external_pit_mode = "backtest"
+    assert cloud_ns["current_adapter_runtime_config"]().external_pit_mode is None
+
+    # Calendar with weekend & custom holiday (Feb 29 removed -> Feb 28 is month-end; Mar 30/31 weekend -> Mar 29).
+    trade_days = [
+        "2024-01-30", "2024-01-31",
+        "2024-02-27", "2024-02-28",
+        "2024-03-28", "2024-03-29",
+    ]
+
+    def fake_trade_days(start_date, end_date):
+        lo, hi = pd.Timestamp(start_date), pd.Timestamp(end_date)
+        return [d for d in trade_days if lo <= pd.Timestamp(d) <= hi]
+
+    def make_probe_cls(base_cls):
+        class MonthEndAttrFactor(base_cls):
+            def __init__(self, **kwargs):
+                super().__init__(pit_enabled=False, **kwargs)
+
+            def _get_month_end_dates(self):
+                return []
+
+            def calculate_factor(self, data):
+                assert data.attrs.get("seed_attr") == "keep_me"
+                month_ends = set(data.attrs.get("month_end_dates", ()))
+                frame = self.optimize_dataframe_operations(data)
+                assert frame.attrs.get("seed_attr") == "keep_me"
+                assert set(frame.attrs.get("month_end_dates", ())) == month_ends
+                wide = frame.pivot(index="date", columns="code", values="close").sort_index()
+                is_me = pd.Series(
+                    [d.strftime("%Y-%m-%d") in month_ends for d in wide.index],
+                    index=wide.index,
+                    dtype="float64",
+                )
+                return wide.mul(1.0 + 0.5 * is_me, axis=0)
+
+        return MonthEndAttrFactor
+
+    dates = pd.to_datetime(trade_days)
+    raw = pd.DataFrame({
+        "date": [d for d in dates for _ in ("A", "B")],
+        "code": ["A", "B"] * len(dates),
+        "close": [10.0, 20.0, 12.0, 22.0, 14.0, 24.0, 16.0, 26.0, 18.0, 28.0, 20.0, 30.0],
+    })
+    raw.attrs = {"seed_attr": "keep_me"}
+
+    # Perturbed future (after 2024-02-28) & truncated prefix for I1 Prefix Invariance.
+    cutoff = pd.Timestamp("2024-02-28")
+    raw_truncated = raw[raw["date"] <= cutoff].copy()
+    raw_truncated.attrs = {"seed_attr": "keep_me"}
+    raw_perturbed = raw.copy()
+    raw_perturbed.loc[raw_perturbed["date"] > cutoff, "close"] = [1e6, float("nan"), 1e6, -999.0]
+    raw_perturbed.attrs = {"seed_attr": "keep_me"}
+
+    def run_pair(mod, base_cls, frame):
+        probe_cls = make_probe_cls(base_cls)
+        with mod["adapter_runtime_context"](
+            external_fundamentals_api=(fake_trade_days, None, None, None, None),
+            external_pit_mode="research",
+        ):
+            adapter = mod["JQFactorAdapter"]({}, freq="daily", window=10)
+            assert adapter._resolve_pit_mode() == "research"
+            out = adapter.run_factor(probe_cls, frame)
+        # Context must restore cleanly after exit.
+        assert mod["current_adapter_runtime_config"]().external_pit_mode is None
+        return out
+
+    local_ns = {
+        "adapter_runtime_context": local_mod.adapter_runtime_context,
+        "current_adapter_runtime_config": local_mod.current_adapter_runtime_config,
+        "JQFactorAdapter": local_mod.JQFactorAdapter,
+    }
+    out_local = run_pair(local_ns, local_fb.FactorBase, raw)
+    out_cloud = run_pair(cloud_ns, cloud_ns["FactorBase"], raw)
+    pd.testing.assert_frame_equal(out_cloud, out_local, check_exact=True)
+
+    # Verify month-end holiday shift actually affected Feb 28 (x1.5) and Mar 29 (x1.5), not Feb 27 (x1.0).
+    assert out_cloud.loc[pd.Timestamp("2024-02-27"), "A"] == pytest.approx(14.0)
+    assert out_cloud.loc[pd.Timestamp("2024-02-28"), "A"] == pytest.approx(24.0)
+    assert out_cloud.loc[pd.Timestamp("2024-03-29"), "A"] == pytest.approx(30.0)
+
+    # I1 Prefix Invariance: both truncation and future perturbation preserve t <= cutoff identically.
+    for variant in (raw_truncated, raw_perturbed):
+        v_local = run_pair(local_ns, local_fb.FactorBase, variant)
+        v_cloud = run_pair(cloud_ns, cloud_ns["FactorBase"], variant)
+        pd.testing.assert_frame_equal(v_cloud.loc[:cutoff], out_cloud.loc[:cutoff], check_exact=True)
+        pd.testing.assert_frame_equal(v_local.loc[:cutoff], out_local.loc[:cutoff], check_exact=True)
+        pd.testing.assert_frame_equal(v_cloud.loc[:cutoff], v_local.loc[:cutoff], check_exact=True)
+
+    # Verify cloud FactorBase cache methods are disabled no-ops without pickle.
+    fb_inst = cloud_ns["FactorBase"](None, "CacheNoop", "2024-01-01", "2024-01-31", stock_pool=["A"], pit_enabled=False)
+    assert fb_inst._get_cache_key(raw) is None
+    assert fb_inst._load_from_cache("any-key") is None
+    assert fb_inst._save_to_cache(out_cloud, "any-key") is None

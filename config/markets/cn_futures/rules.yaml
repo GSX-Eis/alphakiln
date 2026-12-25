@@ -1,5 +1,21 @@
-schema_version: cn_futures_rules.v1
-limit_reference: prev_close
+schema_version: execution_rules.v1
+product_root_inference: prefix_alpha
+fee_model:
+  kind: offset_schedule
+  supports_close_today: true
+  stamp_duty_sell_rate: 0.0
+margin_model:
+  kind: futures_margin
+  liquidation_price_source: bar_close
+carry_model:
+  kind: none
+price_limit_model:
+  enabled: true
+  limit_reference: prev_close
+fill_model:
+  kind: bar_open
+  t_plus: 0
+defaults: {}
 products:
   SYN:
     fee_mode: per_lot
@@ -19,4 +35,5 @@ products:
     tick_size: 0.5
 contracts:
   SYN2602.SHFE:
+    product_root: SYN
     margin_rate: 0.15

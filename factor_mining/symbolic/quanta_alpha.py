@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import date as _date
 import hashlib
 import json
 import math
@@ -49,6 +50,32 @@ from .structural import structural_gate
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_RESEARCH_DATE = pd.Timestamp("2023-12-31")
 PROFILES = {"paper_v3_parity", "paper_v3_funnel"}
+
+
+def _resolve_max_research_date(
+    payload: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+    override: str | pd.Timestamp | None = None,
+) -> pd.Timestamp:
+    """Resolve upper research-date bound: explicit arg > payload > config > MAX_RESEARCH_DATE."""
+    raw: Any = override
+    if raw is None and isinstance(payload, Mapping) and payload.get("max_research_date") is not None:
+        raw = payload.get("max_research_date")
+    if raw is None and isinstance(config, Mapping) and config.get("max_research_date") is not None:
+        raw = config.get("max_research_date")
+    if raw is None:
+        return pd.Timestamp(MAX_RESEARCH_DATE).normalize()
+    if isinstance(raw, bool) or not isinstance(raw, (str, _date, pd.Timestamp)):
+        raise ValueError(f"Invalid max_research_date: {raw!r}")
+    try:
+        ts = pd.Timestamp(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid max_research_date: {raw!r}") from exc
+    if pd.isna(ts):
+        raise ValueError(f"Invalid max_research_date: {raw!r}")
+    if ts.tzinfo is not None:
+        ts = ts.tz_localize(None)
+    return ts.normalize()
 
 
 class QuantaAlphaEvidenceError(RuntimeError):
@@ -127,13 +154,17 @@ def _write_sealed_returns(
     panel_hash: str,
     is_start: str,
     is_end: str,
+    max_research_date: str | pd.Timestamp | None = None,
 ) -> dict[str, str]:
     """Freeze already computed research labels; never query or reconstruct them."""
     targets = _label_targets(config)
     if len(targets) != 1 or int(targets[0]["start"]) != 2:
         raise QuantaAlphaEvidenceError("sealed returns require one T+1 label target")
     period = int(targets[0]["end"]) - int(targets[0]["start"]) + 1
-    if period <= 0 or pd.Timestamp(is_end) > MAX_RESEARCH_DATE:
+    research_limit = _resolve_max_research_date(
+        payload=payload, config=config, override=max_research_date
+    )
+    if period <= 0 or pd.Timestamp(is_end) > research_limit:
         raise QuantaAlphaEvidenceError("invalid sealed returns IS window or period")
     analysis_raw = payload.get("analysis_config")
     production_raw = payload.get("production_analysis_config")
@@ -305,7 +336,12 @@ def _consistency_gate(
 
 
 def _window(
-    payload: Mapping[str, Any], key: str, default_start: str, default_end: str
+    payload: Mapping[str, Any],
+    key: str,
+    default_start: str,
+    default_end: str,
+    *,
+    max_research_date: str | pd.Timestamp | None = None,
 ) -> tuple[pd.Timestamp, pd.Timestamp, int]:
     windows = payload.get("windows")
     raw = payload.get(key)
@@ -316,8 +352,11 @@ def _window(
     end = pd.Timestamp(config.get("end", default_end)).normalize()
     if start > end:
         raise ValueError(f"{key} start must not be after end")
-    if end > MAX_RESEARCH_DATE:
-        raise ValueError(f"{key} may not access dates after {MAX_RESEARCH_DATE.date()}")
+    research_limit = _resolve_max_research_date(
+        payload=payload, override=max_research_date
+    )
+    if end > research_limit:
+        raise ValueError(f"{key} may not access dates after {research_limit.date()}")
     default_samples = 252 if key == "train" else 126
     samples = int(config.get("sample_dates", default_samples))
     if samples <= 0:
@@ -506,21 +545,30 @@ def _panel_hash(panel: pd.DataFrame, source_path: Path | None) -> str:
     return hashlib.sha256(values.tobytes()).hexdigest()
 
 
-def _load_config_and_panel(
-    payload: Mapping[str, Any], input_path: Path
-) -> tuple[dict, pd.DataFrame, Path | None]:
+def _load_symbolic_config(payload: Mapping[str, Any], input_path: Path) -> dict:
     raw_config = payload.get("symbolic_config")
     config_path_raw = payload.get("config") or payload.get("mining_config")
     if isinstance(raw_config, Mapping):
-        config = copy.deepcopy(dict(raw_config))
-    elif config_path_raw:
+        return copy.deepcopy(dict(raw_config))
+    if config_path_raw:
         config_path = _resolve_path(str(config_path_raw), base=input_path.parent)
-        config = load_mining_config(str(config_path))
-    else:
-        config_path = (
-            REPO_ROOT / "config" / "factors" / "mining" / "dso_default.yaml"
-        )
-        config = load_mining_config(str(config_path))
+        return load_mining_config(str(config_path))
+    config_path = REPO_ROOT / "config" / "factors" / "mining" / "dso_default.yaml"
+    return load_mining_config(str(config_path))
+
+
+def _load_config_and_panel(
+    payload: Mapping[str, Any],
+    input_path: Path,
+    *,
+    max_research_date: str | pd.Timestamp | None = None,
+    preloaded_config: Mapping[str, Any] | None = None,
+) -> tuple[dict, pd.DataFrame, Path | None]:
+    config = (
+        copy.deepcopy(dict(preloaded_config))
+        if preloaded_config is not None
+        else _load_symbolic_config(payload, input_path)
+    )
 
     config.setdefault("search", {})["dsl"] = "full_alpha"
     config["search"].setdefault("windows", [3, 5, 10, 20, 60])
@@ -597,12 +645,19 @@ def _load_config_and_panel(
     context.runtime_config["start_date"] = str(
         payload.get("research_start", "2018-01-01")
     )
-    context.runtime_config["end_date"] = str(payload.get("research_end", "2023-12-31"))
+    research_limit = _resolve_max_research_date(
+        payload=payload, config=config, override=max_research_date
+    )
+    context.runtime_config["end_date"] = str(
+        payload.get("research_end", str(research_limit.date()))
+    )
     context.runtime_config["data_snapshot_hash"] = str(
         payload.get("data_snapshot_hash") or ""
     )
-    if pd.Timestamp(context.runtime_config["end_date"]) > MAX_RESEARCH_DATE:
-        raise ValueError("QuantaAlpha realization may not load dates after 2023-12-31")
+    if pd.Timestamp(context.runtime_config["end_date"]) > research_limit:
+        raise ValueError(
+            f"QuantaAlpha realization may not load dates after {research_limit.date()}"
+        )
     anchor_db_path = payload.get("anchor_db_path")
     panel = build_training_panel(
         config,
@@ -671,7 +726,10 @@ def calibrate_funnel_top_k(
 
 
 def realize_proposals(
-    input_path: str | Path, output_path: str | Path
+    input_path: str | Path,
+    output_path: str | Path,
+    *,
+    max_research_date: str | pd.Timestamp | None = None,
 ) -> dict[str, Any]:
     """Compile and fast-screen exactly three hash-bound factor proposals."""
 
@@ -695,16 +753,30 @@ def realize_proposals(
     if top_k not in {1, 2, 3}:
         raise ValueError("paper_v3_funnel requires top_k in {1,2,3}")
 
+    preloaded_config = _load_symbolic_config(payload, source_input)
+    research_limit = _resolve_max_research_date(
+        payload=payload, config=preloaded_config, override=max_research_date
+    )
+
     train_start, train_end, train_count = _window(
-        payload, "train", "2018-01-01", "2022-12-31"
+        payload, "train", "2018-01-01", "2022-12-31", max_research_date=research_limit
     )
     valid_start, valid_end, valid_count = _window(
-        payload, "validation", "2023-01-01", "2023-12-31"
+        payload,
+        "validation",
+        "2023-01-01",
+        str(research_limit.date()),
+        max_research_date=research_limit,
     )
     if train_end >= valid_start:
         raise ValueError("Training window must end before validation starts")
 
-    config, panel, panel_source = _load_config_and_panel(payload, source_input)
+    config, panel, panel_source = _load_config_and_panel(
+        payload,
+        source_input,
+        max_research_date=research_limit,
+        preloaded_config=preloaded_config,
+    )
     required = {"date", "code", "label"}
     missing = required - set(panel.columns)
     if missing:
@@ -712,9 +784,9 @@ def realize_proposals(
     panel = panel.copy()
     panel["date"] = pd.to_datetime(panel["date"], errors="coerce").dt.normalize()
     panel = panel.dropna(subset=["date", "code"])
-    panel = panel[panel["date"] <= MAX_RESEARCH_DATE].sort_values(["date", "code"]).reset_index(drop=True)
+    panel = panel[panel["date"] <= research_limit].sort_values(["date", "code"]).reset_index(drop=True)
     if panel.empty:
-        raise ValueError("No pre-2024 panel rows available")
+        raise ValueError(f"No panel rows available on or before {research_limit.date()}")
 
     # Pool and label validity select scoring rows only; AST evaluation keeps the full panel.
     scoring_mask = panel_scoring_mask(panel)
@@ -1078,6 +1150,7 @@ def realize_proposals(
             target.parent, payload=payload, config=config, input_path=source_input,
             panel=panel, panel_hash=panel_digest,
             is_start=str(train_start.date()), is_end=str(valid_end.date()),
+            max_research_date=research_limit,
         ),
     }
     result["output_hash"] = _stable_hash(result)

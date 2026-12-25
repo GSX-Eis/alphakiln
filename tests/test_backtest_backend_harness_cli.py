@@ -1410,8 +1410,10 @@ def _write_rb_rules(path: Path, *, fee_open: float = 3.0, fee_close: float = 3.0
     path.write_text(
         json.dumps(
             {
-                "schema_version": "cn_futures_rules.v1",
-                "limit_reference": "prev_close",
+                "schema_version": "execution_rules.v1",
+                "product_root_inference": "prefix_alpha",
+                "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
+                "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
                 "products": {
                     "RB": {
                         "fee_mode": "per_lot",
@@ -1796,9 +1798,10 @@ def test_root_only_margin_key_cannot_pass_shared_preflight() -> None:
 
     cid, extra = "RB2605.SHFE", "RB2610.SHFE"
     rules = parse_execution_rules({
-        "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close",
+        "schema_version": "execution_rules.v1", "product_root_inference": "prefix_alpha",
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
         "products": {"RB": dict(fee_mode="per_lot", fee_open=0, fee_close=0, fee_close_today=0, tick_size=1, limit_pct=0.1, margin_rate=0.1)},
-        "contracts": {cid: {"margin_rate": 0.12}},
+        "contracts": {cid: {"product_root": "RB", "margin_rate": 0.12}},
     })
     with pytest.raises(ValueError, match="margin_rates"):
         bt_handler._validate_nautilus_margin_config(FuturesExecutionConfig(margin_rates={"RB": 0.12}, target_weight_basis="margin"), rules, [cid], slot=None)
@@ -1814,10 +1817,11 @@ def test_margin_alias_fails_preflight(alias: str) -> None:
 
     cid = "RB2605.SHFE"
     rules = parse_execution_rules({
-        "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close",
+        "schema_version": "execution_rules.v1", "product_root_inference": "prefix_alpha",
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
         "products": {"RB": dict(fee_mode="per_lot", fee_open=0, fee_close=0,
                                fee_close_today=0, tick_size=1, limit_pct=0.1, margin_rate=0.1)},
-        "contracts": {cid: {"margin_rate": 0.12}},
+        "contracts": {cid: {"product_root": "RB", "margin_rate": 0.12}},
     })
     cfg = FuturesExecutionConfig(margin_rates={alias: 0.1}, target_weight_basis="margin")
     with pytest.raises(ValueError, match="margin_rates"):
@@ -1832,7 +1836,8 @@ def test_nautilus_explicit_margin_rate_one_checked_against_rules(
     """F5 (CB-6): explicit margin_rate=1.0 must fail closed against rules table margin_rate=0.1."""
     rules = tmp_path / "rb_rules.json"
     rules.write_text(json.dumps({
-        "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close",
+        "schema_version": "execution_rules.v1", "product_root_inference": "prefix_alpha",
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
         "products": {"RB": dict(fee_mode="per_lot", fee_open=0, fee_close=0, fee_close_today=0,
                                 tick_size=1, limit_pct=0.1, margin_rate=0.1)},
         "contracts": {},
@@ -1903,9 +1908,10 @@ def test_nautilus_concrete_margin_override_passes_post_snapshot_recheck(
     """post-snapshot recheck validates margin_rates against signal|snapshot union."""
     rules = tmp_path / "rb_override.json"
     rules.write_text(json.dumps({
-        "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close",
+        "schema_version": "execution_rules.v1", "product_root_inference": "prefix_alpha",
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
         "products": {"RB": dict(fee_mode="per_lot", fee_open=0, fee_close=0, fee_close_today=0, tick_size=1, limit_pct=0.1, margin_rate=0.1)},
-        "contracts": {"RB2505.SHFE": {"margin_rate": 0.12}},
+        "contracts": {"RB2505.SHFE": {"product_root": "RB", "margin_rate": 0.12}},
     }), encoding="utf-8")
     cfg = tmp_path / "bt.json"
     cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules), "futures_execution": {"margin_rates": {"RB2505.SHFE": 0.12}}}}), encoding="utf-8")
@@ -1953,7 +1959,8 @@ def test_nautilus_margin_and_liquidation_harness_errors(
     """B3/B6: matching maintenance_margin_rate passes preflight; launch stderr surfaces in error message."""
     rules = tmp_path / "rb_mm.json"
     rules.write_text(json.dumps({
-        "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close",
+        "schema_version": "execution_rules.v1", "product_root_inference": "prefix_alpha",
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
         "products": {"RB": dict(fee_mode="per_lot", fee_open=0, fee_close=0, fee_close_today=0,
                                 tick_size=1, limit_pct=0.1, margin_rate=0.1, maintenance_margin_rate=0.08)},
         "contracts": {},
@@ -2092,7 +2099,8 @@ def test_nautilus_a4_a5_a6_dual_backend_leverage_margin_slippage_parity(
         initial_prev_close={"RB2605.SHFE": 3400.0},
     )
     rules.write_text(json.dumps({
-        "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close", "contracts": {},
+        "schema_version": "execution_rules.v1", "product_root_inference": "prefix_alpha",
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"}, "contracts": {},
         "products": {"RB": {"fee_mode": "notional_rate", "fee_open": fee_r, "fee_close": fee_r, "fee_close_today": fee_r, "margin_rate": 0.1, "limit_pct": 0.1, "tick_size": 1.0}},
     }), encoding="utf-8")
 
