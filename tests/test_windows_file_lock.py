@@ -607,3 +607,61 @@ def test_reserved_names_guard_lexical(
     (tmp_path / "slots").mkdir()
     monkeypatch.setattr(Path, "rglob", lambda self, pattern: iter(self / name for name in names))
     assert _find_reserved_windows_paths(tmp_path, ("slots",)) == expected
+
+
+def test_native_signal_export_bytes_match_manifest_cross_platform(tmp_path: Path) -> None:
+    """NERE-3242 P1-1: native signal_export on Windows/POSIX preserves exact UTF-8 LF bytes & sha256."""
+    from dataclasses import asdict
+    import hashlib
+    import json
+    import stat
+    from factor_synthesis import BundleArtifactRef, StrategyBundle, StrategyFactorSpec, write_strategy_bundle
+    from factor_synthesis.strategy_bundle import sha256_file
+    from targets.signal_export.exporter import export_signal_artifacts
+    from utils.slots import ExecutionProfile
+
+    src = tmp_path / "src"
+    src.mkdir()
+    files = {
+        "models/weights.json": json.dumps({"index": {"models": [{"train_end": "2023-02-24", "weights": {"alpha": 1.0}, "feature_names": ["alpha"]}]}, "metadata": {"method": "weighted_sum"}}) + "\n",
+        "backtest/returns.csv": "date,net_return\n2023-03-01,0.01\n",
+        "backtest/nav.csv": "date,nav\n2023-03-01,1.01\n",
+        "provenance/execution_result.json": json.dumps({"schema_version": "execution_result.v1", "command": "factor-synthesis", "run_id": "r", "execution_id": "e", "config_sha256": "c" * 64, "metrics": {}, "artifacts": [], "execution": {"expected": 1, "completed": 1, "failed": 0, "errors": [], "status": "succeeded"}}),
+    }
+    src_map: dict[str, Path] = {}
+    for rel, txt in files.items():
+        fp = src / Path(rel).name
+        fp.write_text(txt, encoding="utf-8")
+        src_map[rel] = fp
+
+    def _ref(rel: str, atype: str) -> BundleArtifactRef:
+        return BundleArtifactRef(path=rel, sha256=sha256_file(src_map[rel]), artifact_type=atype, size_bytes=src_map[rel].stat().st_size)
+
+    ep = ExecutionProfile(entry_price_field="close", exit_price_field="close", min_entry_offset_bars=0, exit_adjustment=0, return_unit="decimal", gap_rule="endpoints_only", boundary_policy="cross_session", allow_short=False, commission_bps=2.5, sell_tax_bps=0.0, slippage_bps=1.0, benchmark_instrument=None)
+    bundle = StrategyBundle(
+        strategy_id="win_native_byte_parity", slot_id="declarative_custom", slot_config_hash="1" * 64, calendar_hash="2" * 64,
+        slot_data_fingerprint={"snapshot": "declarative_crypto"}, frequency="1d",
+        factors=(StrategyFactorSpec(factor_id="alpha", factor_identity_hash="3" * 64, frequency="1d"),),
+        synthesis_method="weighted_sum", model_artifacts=(_ref("models/weights.json", "model_bundle"),),
+        preprocessing_params={"preprocess": {"alpha": "none"}}, random_seed=42,
+        rebalance_config={"rebalance_freq": "weekly", "selection_mode": "top_k", "top_k": 2},
+        execution_profile=asdict(ep), universe_filter={"use_dynamic_pools": False}, allow_short=False, benchmark_instrument=None,
+        performance_summary={"annual_return": 0.14, "sharpe_ratio": 1.35, "max_drawdown": -0.07, "annual_turnover": 1.8},
+        backtest_returns=_ref("backtest/returns.csv", "backtest_returns"), backtest_nav=_ref("backtest/nav.csv", "backtest_nav"),
+        execution_result_ref="provenance/execution_result.json", execution_result_sha256=sha256_file(src_map["provenance/execution_result.json"]),
+    )
+    bdir = tmp_path / "bundle"
+    write_strategy_bundle(bundle, bdir, source_files=src_map)
+    out_dir = tmp_path / "signals"
+    rows = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01",
+             "instrument_id": "000001.XSHE", "target_weight": 0.5}]
+    manifest = export_signal_artifacts(bdir, out_dir, target_positions=rows, formats=("jsonl",))
+    assert (out_dir / "deploy_manifest.json").is_file()
+    for entry in manifest.artifacts:
+        saved = (out_dir / entry.path).read_bytes()
+        assert len(saved) == entry.size_bytes
+        assert hashlib.sha256(saved).hexdigest() == entry.sha256
+        if entry.path.endswith(".jsonl"):
+            assert b"\r\n" not in saved
+    if os.name == "posix":
+        assert stat.S_IMODE((out_dir / "deploy_manifest.json").stat().st_mode) == 0o600

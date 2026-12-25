@@ -363,7 +363,12 @@ def test_in_place_snapshot_survives_publish_error(
     def fail_once(operation: Any) -> Any:
         def guarded(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
             nonlocal failed
-            if Path(dst) == dest and not failed:
+            dst_fd = kwargs.get("dst_dir_fd")
+            anchored = False
+            if dst_fd is not None and Path(dst) == Path(dest.name):
+                parent, pinned = dest.parent.stat(), os.fstat(dst_fd)
+                anchored = (parent.st_dev, parent.st_ino) == (pinned.st_dev, pinned.st_ino)
+            if (Path(dst) == dest or anchored) and not failed:
                 failed = True
                 raise OSError("publish failed")
             return operation(src, dst, *args, **kwargs)

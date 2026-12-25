@@ -2,13 +2,20 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
 import json
+import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from factor_synthesis.strategy_bundle import StrategyBundle, sha256_file
-from utils.protected_paths import collect_protected_readonly_paths, validate_output_path
+from utils.protected_paths import (
+    check_raw_parent_symlinks, cleanup_flat_dir_by_ids, cleanup_owned_tree_at,
+    collect_protected_readonly_paths, mkdir_temp_at, open_anchored_dir, supports_anchored_dir_fd,
+    validate_output_path, write_file_at, write_file_exclusive_path,
+)
 from targets.jq_cloud._build.assembler import compose_bundle_entry_block
 from targets.jq_cloud._build.compiler_pipeline import (
     build_dependency_map,
@@ -23,9 +30,9 @@ from targets._contracts.manifest import (
     DeployArtifactEntry,
     DeployArtifactManifest,
     verify_deploy_manifest,
-    write_deploy_manifest,
 )
 from targets._contracts.normalization import (
+    DEPLOY_MANIFEST_FILENAME,
     TARGET_ARTIFACT_INTEGRITY_FAILED,
     TARGET_BUNDLE_INVALID,
     DeployTargetError,
@@ -193,36 +200,59 @@ def export_bundle(
     if generate_dumper:
         payloads[DUMPER_FILENAME] = render_bundle_probe(candidate)
 
-    # Stage files beside the destination. Publishing the directory binds the
-    # manifest and every artifact in one rename, including on retry/concurrent export.
+    # Stage files beside the destination and publish via pinned parent dir_fd.
+    encoded = {fn: c.encode("utf-8") for fn, c in payloads.items()}
+    entries = [DeployArtifactEntry(fn, hashlib.sha256(d).hexdigest(), ARTIFACT_TYPES[fn], len(d)) for fn, d in encoded.items()]
+    manifest = DeployArtifactManifest(
+        target_id=TARGET_ID, strategy_id=bundle.strategy_id, bundle_hash=bundle.bundle_hash,
+        slot_id=bundle.slot_id, frequency=bundle.frequency,
+        created_at_utc=utc_now_iso() if created_at_utc is None else created_at_utc,
+        artifacts=tuple(entries),
+        metadata={"auto_deploy_blocked": True, "human_approval_required": True, "frozen_cloud_runtime_hashes": runtime_hashes},
+    )
+    encoded[DEPLOY_MANIFEST_FILENAME] = manifest.to_json().encode("utf-8")
     try:
-        root.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".jq-cloud-", dir=root.parent) as temporary:
-            stage = Path(temporary)
-            entries = []
-            for filename, contents in payloads.items():
-                path = stage / filename
-                path.write_text(contents, encoding="utf-8")
-                entries.append(DeployArtifactEntry(
-                    filename, sha256_file(path), ARTIFACT_TYPES[filename], path.stat().st_size,
-                ))
-            manifest = DeployArtifactManifest(
-                target_id=TARGET_ID,
-                strategy_id=bundle.strategy_id,
-                bundle_hash=bundle.bundle_hash,
-                slot_id=bundle.slot_id,
-                frequency=bundle.frequency,
-                created_at_utc=utc_now_iso() if created_at_utc is None else created_at_utc,
-                artifacts=tuple(entries),
-                metadata={
-                    "auto_deploy_blocked": True,
-                    "human_approval_required": True,
-                    "frozen_cloud_runtime_hashes": runtime_hashes,
-                },
-            )
-            write_deploy_manifest(manifest, stage)
-            stage.replace(root)
-    except OSError as exc:
+        if supports_anchored_dir_fd():
+            with open_anchored_dir(root.parent, protected=protected, label="output_dir_parent", create=True, for_parent=True) as (parent_fd, _, _):
+                stage_name, stage_fd, stage_id = mkdir_temp_at(parent_fd, ".jq-cloud-", label="jq_cloud_stage")
+                published = False
+                try:
+                    for filename, data in encoded.items():
+                        is_manifest = filename == DEPLOY_MANIFEST_FILENAME
+                        write_file_at(stage_fd, filename, data, mode=0o600 if is_manifest else 0o644, exact_mode=is_manifest, label=filename)
+                    sst = os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False)
+                    if (sst.st_dev, sst.st_ino) != stage_id:
+                        raise ValueError(f"jq_cloud_stage directory identity drifted before publish: {stage_name!r}")
+                    os.rename(stage_name, root.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    published = True
+                finally:
+                    try:
+                        if not published:
+                            cleanup_owned_tree_at(parent_fd, stage_name, allowed_relpaths=frozenset(encoded), protected=protected, label="jq_cloud_stage", child_fd=stage_fd, expected_id=stage_id)
+                    finally:
+                        os.close(stage_fd)
+        else:
+            check_raw_parent_symlinks(root, label="output_dir")
+            root.parent.mkdir(parents=True, exist_ok=True)
+            stage_path = Path(tempfile.mkdtemp(prefix=".jq-cloud-", dir=root.parent))
+            sst = os.lstat(stage_path)
+            if not stat.S_ISDIR(sst.st_mode):
+                raise ValueError(f"jq_cloud_stage is not a directory: {stage_path}")
+            stage_id, owned_file_ids, published = (sst.st_dev, sst.st_ino), {}, False
+            try:
+                for filename, data in encoded.items():
+                    is_manifest = filename == DEPLOY_MANIFEST_FILENAME
+                    owned_file_ids[filename] = write_file_exclusive_path(
+                        stage_path / filename, data, mode=0o600 if is_manifest else 0o644, exact_mode=is_manifest,
+                    )
+                if root.is_symlink():
+                    raise ValueError(f"output_dir must not be a symlink: {root}")
+                os.replace(stage_path, root)
+                published = True
+            finally:
+                if not published:
+                    cleanup_flat_dir_by_ids(stage_path, expected_dir_id=stage_id, owned_reg_ids=owned_file_ids)
+    except (OSError, ValueError) as exc:
         raise DeployTargetError(
             f"Cannot publish JoinQuant artifacts: {exc}", code=TARGET_ARTIFACT_INTEGRITY_FAILED,
         ) from exc

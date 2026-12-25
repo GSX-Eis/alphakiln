@@ -161,13 +161,21 @@ def _atomic_write(target: Path, job_resolved: Path, label: str, writer: Any) -> 
     return dst
 
 
-def _write_json_atomic(payload: Mapping[str, Any], target: Path, job_resolved: Path, label: str) -> None:
+def _write_json_atomic(
+    payload: Mapping[str, Any], target: Path, job_resolved: Path, label: str,
+    *, protected: Sequence[Path] = (), expected_under_id: tuple[int, int] | None = None,
+) -> None:
+    from utils.protected_paths import write_bytes_anchored
     raw = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-    _atomic_write(target, job_resolved, label, lambda p: p.write_bytes(raw))
+    try:
+        write_bytes_anchored(target, raw, protected=protected, label=label, must_be_under=job_resolved, expected_under_id=expected_under_id)
+    except ValueError as exc:
+        raise BacktestBackendError(f"{label}: {exc}") from exc
 
 
 def _stage_manifest_files(
-    src_dir: Path, dst_dir: Path, job_resolved: Path, items: Sequence[tuple[str, str | None]], label: str
+    src_dir: Path, dst_dir: Path, job_resolved: Path, items: Sequence[tuple[str, str | None]], label: str,
+    *, expected_manifest: Any = "snapshot", protected: Sequence[Path] = (),
 ) -> None:
     if src_dir.is_symlink() or not src_dir.is_dir():
         raise BacktestBackendError(f"{label} source must be an existing non-symlink directory: {src_dir}")
@@ -196,19 +204,21 @@ def _stage_manifest_files(
             dst.write_bytes(data)
             if hashlib.sha256(dst.read_bytes()).hexdigest() != (expected_sha or src_sha):
                 raise BacktestBackendError(f"Staged sha256 mismatch for {relpath!r}")
-        _publish_staged_snapshot(stage_dir, job_resolved, dst_dir)
+        _publish_staged_snapshot(stage_dir, job_resolved, dst_dir, protected=protected, expected_manifest=expected_manifest)
     finally:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
 
 
-def _stage_signal_pack(src_dir: Path, dst_dir: Path, job_resolved: Path) -> tuple[str, str, Any, pd.DataFrame]:
+def _stage_signal_pack(
+    src_dir: Path, dst_dir: Path, job_resolved: Path, *, protected: Sequence[Path] = (),
+) -> tuple[str, str, Any, pd.DataFrame]:
     try:
         src_manifest = verify_deploy_manifest(src_dir)
     except DeployTargetError as exc:
         raise BacktestBackendError(f"Signal pack manifest verification failed: {exc}") from exc
     items = [(e.path, e.sha256) for e in src_manifest.artifacts] + [(DEPLOY_MANIFEST_FILENAME, None)]
-    _stage_manifest_files(src_dir, dst_dir, job_resolved, items, "signal_pack")
+    _stage_manifest_files(src_dir, dst_dir, job_resolved, items, "signal_pack", expected_manifest="signal_pack", protected=protected)
     try:
         staged_manifest = verify_deploy_manifest(dst_dir)
     except DeployTargetError as exc:
@@ -224,7 +234,9 @@ def _stage_signal_pack(src_dir: Path, dst_dir: Path, job_resolved: Path) -> tupl
     raise BacktestBackendError(f"Signal pack missing target_positions artifact: {dst_dir}")
 
 
-def _stage_snapshot(src_dir: Path, dst_dir: Path, job_resolved: Path, frequency: str) -> tuple[Any, pd.DataFrame, dict[str, dict[str, Any]]]:
+def _stage_snapshot(
+    src_dir: Path, dst_dir: Path, job_resolved: Path, frequency: str, *, protected: Sequence[Path] = (),
+) -> tuple[Any, pd.DataFrame, dict[str, dict[str, Any]]]:
     src_manifest = read_backtest_snapshot_manifest(src_dir)
     try:
         resolve_backtest_snapshot_tables(src_manifest.tables)
@@ -239,7 +251,7 @@ def _stage_snapshot(src_dir: Path, dst_dir: Path, job_resolved: Path, frequency:
                 raise BacktestBackendError(f"Snapshot table {rel!r} missing or mismatched in manifest.files")
             items.append((rel, verified_sha))
     items.append((MANIFEST_FILENAME, None))
-    _stage_manifest_files(src_dir, dst_dir, job_resolved, items, "snapshot_dir")
+    _stage_manifest_files(src_dir, dst_dir, job_resolved, items, "snapshot_dir", expected_manifest="snapshot", protected=protected)
     staged_manifest = read_backtest_snapshot_manifest(dst_dir)
     try:
         by_role = resolve_backtest_snapshot_tables(staged_manifest.tables)
@@ -477,11 +489,18 @@ class NautilusBackendAdapter:
         sig_src, snap_src = inputs.get("signal_pack"), inputs.get("snapshot_dir")
         if sig_src is None or snap_src is None:
             raise BacktestBackendError("Nautilus prepare_job requires 'signal_pack' and 'snapshot_dir' inputs")
+        protected_paths = tuple(Path(p) for p in inputs.get("protected_paths", ()))
+        raw_job_id = inputs.get("expected_job_dir_id")
+        if raw_job_id is not None and (not isinstance(raw_job_id, tuple) or len(raw_job_id) != 2 or not all(type(v) is int for v in raw_job_id)):
+            raise BacktestBackendError("expected_job_dir_id must be a 2-tuple of ints")
+        expected_job_dir_id: tuple[int, int] | None = raw_job_id
         sig_filename, sig_sha, sig_manifest, sig_df = _stage_signal_pack(
-            Path(sig_src), job_dir / "signal_pack", job_resolved
+            Path(sig_src), job_dir / "signal_pack", job_resolved, protected=protected_paths,
         )
         frequency = sig_manifest.frequency
-        snap_manifest, bars_df, aux_tables = _stage_snapshot(Path(snap_src), job_dir / "snapshot", job_resolved, frequency)
+        snap_manifest, bars_df, aux_tables = _stage_snapshot(
+            Path(snap_src), job_dir / "snapshot", job_resolved, frequency, protected=protected_paths,
+        )
         actual_snap_sha = compute_stable_snapshot_sha256(snap_manifest)
         if run_spec.get("snapshot_manifest_sha256") != actual_snap_sha:
             raise BacktestBackendError(f"snapshot_manifest_sha256 mismatch: {actual_snap_sha!r}")
@@ -648,7 +667,7 @@ class NautilusBackendAdapter:
             price_limits_enabled=bool(ruleset.price_limit_model.enabled),
             calendar_hash=rt.calendar_hash,
         )
-        _write_json_atomic(meta, rules_dir / "rules_meta.json", job_resolved, "rules_meta.json")
+        _write_json_atomic(meta, rules_dir / "rules_meta.json", job_resolved, "rules_meta.json", protected=protected_paths, expected_under_id=expected_job_dir_id)
         schema_dir = _checked_job_subdir(job_dir / "record_schema", job_resolved, "record_schema")
         for tname, schema in TABLE_SCHEMAS.items():
             empty = pa.Table.from_pydict({f.name: [] for f in schema}, schema=schema)
@@ -724,4 +743,4 @@ class NautilusBackendAdapter:
             backend_config_sha256=_canonical_sha256(inner),
             **strategy_fields,
         )
-        _write_json_atomic(spec_out, job_dir / "run_spec.json", job_resolved, "run_spec.json")
+        _write_json_atomic(spec_out, job_dir / "run_spec.json", job_resolved, "run_spec.json", protected=protected_paths, expected_under_id=expected_job_dir_id)

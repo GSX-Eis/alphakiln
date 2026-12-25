@@ -644,3 +644,714 @@ def test_backfill_without_dir_fd_returns_json(tmp_path, monkeypatch, capsys):
     assert rc == 2
     assert json.loads(capsys.readouterr().out)["ok"] is False
     assert not out.exists()
+
+
+# ---------------------------------------------------------------------------
+# 7. NERE-3242 (S1b) Spec-First adversarial tests: dir_fd primitives & 4 publishers
+# ---------------------------------------------------------------------------
+
+
+def _make_verified_snapshot_dir(snap_dir: Path, payload: bytes = b"PARQUET_DATA_V1") -> Path:
+    """Create a minimal content-addressed SnapshotManifest + partition file on disk."""
+    import hashlib
+    from tools.remote.contracts import SnapshotFileEntry, SnapshotManifest
+    from tools.remote.manifest import compute_manifest_content_sha256, write_snapshot_manifest
+
+    rel = "partitions/bars/part-0001.parquet"
+    part = snap_dir / rel
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    draft = SnapshotManifest(
+        mode="general",
+        snapshot_id="snap_test_01",
+        content_sha256="0" * 64,
+        files=(SnapshotFileEntry(relpath=rel, sha256=sha, size_bytes=len(payload), role="bars", table="bars"),),
+        tables={"bars": {"relpath": rel, "sha256": sha, "role": "bars", "row_count": 1}},
+        market_db_profile_hash=None,
+        binding_hash=None,
+        date_window={"start": "2026-01-01", "feature_end": "2026-01-02", "label_end": "2026-01-02"},
+        pit_metadata={},
+        created_at="2026-01-01T00:00:00Z",
+    )
+    from dataclasses import replace
+    manifest = replace(draft, content_sha256=compute_manifest_content_sha256(draft))
+    write_snapshot_manifest(snap_dir / "manifest.json", manifest)
+    return part
+
+
+@pytest.mark.parametrize("target_kind", ["read_file_at", "launcher_meta", "snapshot_manifest", "snapshot_partition"])
+def test_s1b_fifo_nonblocking_preflight_fails_closed_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_kind: str,
+) -> None:
+    """Spec-First #1 (R3 P0-4): FIFO in read_file_at / launcher / snapshot fails closed in <1s without blocking or deleting."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("POSIX mkfifo required")
+    import time
+    from contextlib import contextmanager
+    from tools.backtest_backends import launcher as launcher_mod
+    from tools.backtest_backends.snapshot import SnapshotExportError, _publish_staged_snapshot
+    from utils.contracts.execution_record import BackendId, ExecutionRecordError
+    from utils.protected_paths import open_anchored_dir, read_file_at
+
+    t0 = time.monotonic()
+    if target_kind == "read_file_at":
+        fifo = tmp_path / "pipe.json"
+        os.mkfifo(fifo)
+        with open_anchored_dir(tmp_path, label="fifo_dir") as (dfd, _, _):
+            with pytest.raises(ValueError, match="not a safe regular file"):
+                read_file_at(dfd, "pipe.json", label="pipe.json")
+        assert os.path.lexists(fifo)
+    elif target_kind == "launcher_meta":
+        runner_src = tmp_path / "dummy_runner.py"
+        runner_src.write_text("# runner\n", encoding="utf-8")
+        exec_dir = tmp_path / "exec_fifo"
+        rec_dir = exec_dir / launcher_mod.RECORD_DIRNAME
+        rec_dir.mkdir(parents=True)
+        keep_rec = rec_dir / "record.json"
+        keep_rec.write_bytes(b'{"keep": true}')
+        os.mkfifo(exec_dir / launcher_mod.RUN_META_FILENAME)
+        dummy_adapter = SimpleNamespace(backend_id=BackendId.NAUTILUS, implemented=True, runner_source_path=lambda: runner_src)
+
+        @contextmanager
+        def _ok_lease(*a: Any, **kw: Any):
+            yield SimpleNamespace(status="ok", lockfile_sha256="0" * 64, env_dir=tmp_path, repair_command=None, detail=None), None
+
+        monkeypatch.setattr(launcher_mod, "lease_env", _ok_lease)
+        with pytest.raises(ExecutionRecordError, match="unsafe cache cleanup"):
+            launcher_mod.launch_backend(
+                dummy_adapter, execution_dir=exec_dir, bundle_hash="a" * 64,
+                snapshot_manifest_sha256="b" * 64, run_spec={"backend": "nautilus"},
+            )
+        assert keep_rec.read_bytes() == b'{"keep": true}'
+        assert os.path.lexists(exec_dir / launcher_mod.RUN_META_FILENAME)
+    else:
+        stage_dir = tmp_path / "stage"
+        _make_verified_snapshot_dir(stage_dir, b"NEW_DATA_V2")
+        job_dir = tmp_path / "job"
+        snap_dir = job_dir / "snapshot"
+        part = _make_verified_snapshot_dir(snap_dir, b"OLD_DATA_V1")
+        if target_kind == "snapshot_manifest":
+            (snap_dir / "manifest.json").unlink()
+            os.mkfifo(snap_dir / "manifest.json")
+        else:
+            part.unlink()
+            os.mkfifo(part)
+        with pytest.raises(SnapshotExportError, match="unowned snapshot"):
+            _publish_staged_snapshot(
+                stage_dir, job_dir, snap_dir,
+                stage_relpaths=frozenset({"manifest.json", "partitions/bars/part-0001.parquet"}),
+            )
+        assert sorted(p.name for p in job_dir.iterdir()) == ["snapshot"]
+        if target_kind == "snapshot_manifest":
+            assert part.read_bytes() == b"OLD_DATA_V1"
+    assert time.monotonic() - t0 < 1.0
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unowned_record_preserves_meta", "unowned_meta_schema", "unowned_meta_non_json", "bad_backend_id", "protected_meta_inode"],
+)
+def test_s1b_launcher_preflights_full_cache_ownership_before_any_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """Spec-First #2 (R2 P0-1): launcher verifies run_meta.json and execution_record/ before deleting either."""
+    from contextlib import contextmanager
+    from tools.backtest_backends import launcher as launcher_mod
+    from utils.contracts.execution_record import BackendId, ExecutionRecordError
+
+    runner_src = tmp_path / "dummy_runner.py"
+    runner_src.write_text("# runner\n", encoding="utf-8")
+    exec_dir = tmp_path / f"exec_{case}"
+    rec_dir = exec_dir / launcher_mod.RECORD_DIRNAME
+    rec_dir.mkdir(parents=True)
+    meta_path = exec_dir / launcher_mod.RUN_META_FILENAME
+    valid_meta = json.dumps({"backend_id": "nautilus", "run_key": "old-key", "record_dir": launcher_mod.RECORD_DIRNAME})
+    protected: tuple[Path, ...] = ()
+
+    if case == "unowned_record_preserves_meta":
+        meta_path.write_text(valid_meta, encoding="utf-8")
+        (rec_dir / "keep_me.txt").write_bytes(b"KEEP_REC")
+    elif case == "unowned_meta_schema":
+        meta_path.write_text(json.dumps({"backend_id": "nautilus", "run_key": "k", "record_dir": launcher_mod.RECORD_DIRNAME, "extra": 1}), encoding="utf-8")
+        (rec_dir / "record.json").write_text("{}", encoding="utf-8")
+    elif case == "unowned_meta_non_json":
+        meta_path.write_text("not-json-user-notes", encoding="utf-8")
+        (rec_dir / "record.json").write_text("{}", encoding="utf-8")
+    elif case == "bad_backend_id":
+        meta_path.write_text(json.dumps({"backend_id": "unknown_engine", "run_key": "k", "record_dir": launcher_mod.RECORD_DIRNAME}), encoding="utf-8")
+        (rec_dir / "record.json").write_text("{}", encoding="utf-8")
+    else:
+        secret = tmp_path / "ro_meta.json"
+        secret.write_text(valid_meta, encoding="utf-8")
+        os.link(secret, meta_path)
+        (rec_dir / "record.json").write_text("{}", encoding="utf-8")
+        protected = (secret,)
+
+    meta_before = meta_path.read_bytes()
+    rec_files_before = {p.name: p.read_bytes() for p in rec_dir.iterdir()}
+    dummy_adapter = SimpleNamespace(backend_id=BackendId.NAUTILUS, implemented=True, runner_source_path=lambda: runner_src)
+
+    @contextmanager
+    def _ok_lease(*a: Any, **kw: Any):
+        yield SimpleNamespace(status="ok", lockfile_sha256="0" * 64, env_dir=tmp_path, repair_command=None, detail=None), None
+
+    monkeypatch.setattr(launcher_mod, "lease_env", _ok_lease)
+    with pytest.raises(ExecutionRecordError, match="unsafe cache cleanup"):
+        launcher_mod.launch_backend(
+            dummy_adapter, execution_dir=exec_dir, bundle_hash="a" * 64,
+            snapshot_manifest_sha256="b" * 64, run_spec={"backend": "nautilus"}, protected=protected,
+        )
+    assert meta_path.read_bytes() == meta_before
+    assert {p.name: p.read_bytes() for p in rec_dir.iterdir()} == rec_files_before
+
+
+@pytest.mark.parametrize("tamper_kind", ["flip_1_byte_same_size", "append_1_byte", "undeclared_file", "manifest_hash_tamper"])
+def test_s1b_snapshot_publish_rejects_disk_content_tamper_and_preserves_original(
+    tmp_path: Path, tamper_kind: str,
+) -> None:
+    """Spec-First #3 (R3 P0-2): modifying 1 byte of a manifest-declared file blocks snapshot swap and leaves zero temp dirs."""
+    from tools.backtest_backends.snapshot import SnapshotExportError, _publish_staged_snapshot
+
+    stage_dir = tmp_path / "stage"
+    _make_verified_snapshot_dir(stage_dir, b"NEW_SNAPSHOT_PAYLOAD")
+    job_dir = tmp_path / "job"
+    snap_dir = job_dir / "snapshot"
+    part = _make_verified_snapshot_dir(snap_dir, b"OLD_SNAPSHOT_PAYLOAD")
+
+    if tamper_kind == "flip_1_byte_same_size":
+        part.write_bytes(b"XLD_SNAPSHOT_PAYLOAD")
+    elif tamper_kind == "append_1_byte":
+        part.write_bytes(b"OLD_SNAPSHOT_PAYLOAD!")
+    elif tamper_kind == "undeclared_file":
+        (snap_dir / "user_notes.txt").write_bytes(b"KEEP_USER")
+    else:
+        m_path = snap_dir / "manifest.json"
+        m_obj = json.loads(m_path.read_text(encoding="utf-8"))
+        m_obj["content_sha256"] = "f" * 64
+        m_path.write_text(json.dumps(m_obj), encoding="utf-8")
+
+    expected_part_bytes = part.read_bytes()
+    with pytest.raises(SnapshotExportError, match="Refusing to replace"):
+        _publish_staged_snapshot(
+            stage_dir, job_dir, snap_dir,
+            stage_relpaths=frozenset({"manifest.json", "partitions/bars/part-0001.parquet"}),
+        )
+    assert part.read_bytes() == expected_part_bytes
+    assert sorted(p.name for p in job_dir.iterdir()) == ["snapshot"]
+
+
+def test_s1b_snapshot_publish_succeeds_for_valid_existing_snapshot_and_3arg_caller(tmp_path: Path) -> None:
+    """Valid existing snapshot swaps cleanly via dir_fd with zero leftover temp/backup dirs (3-arg caller compatible)."""
+    from tools.backtest_backends.snapshot import _publish_staged_snapshot
+
+    stage_dir = tmp_path / "stage"
+    _make_verified_snapshot_dir(stage_dir, b"V2_PAYLOAD")
+    job_dir = tmp_path / "job"
+    snap_dir = job_dir / "snapshot"
+    _make_verified_snapshot_dir(snap_dir, b"V1_PAYLOAD")
+
+    _publish_staged_snapshot(stage_dir, job_dir, snap_dir)
+    assert (snap_dir / "partitions" / "bars" / "part-0001.parquet").read_bytes() == b"V2_PAYLOAD"
+    assert sorted(p.name for p in job_dir.iterdir()) == ["snapshot"]
+
+
+def test_s1b_signal_export_rollback_preserves_exact_source_mode_under_umask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spec-First #4 (R3 P0-3): existing 0o600 managed files stay 0o600 after rollback under umask 0o022."""
+    import stat
+    from targets.signal_export import exporter as sig_exp
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from utils.protected_paths import open_anchored_dir, write_file_at
+
+    # Direct write_file_at exact_mode unit check under restrictive/permissive umasks.
+    old_umask = os.umask(0o022)
+    try:
+        with open_anchored_dir(tmp_path, label="mode_dir") as (dfd, _, _):
+            write_file_at(dfd, "strict_600.bin", b"secret", mode=0o600, exact_mode=True)
+            write_file_at(dfd, "exact_664.bin", b"group", mode=0o664, exact_mode=True)
+        assert stat.S_IMODE((tmp_path / "strict_600.bin").stat().st_mode) == 0o600
+        assert stat.S_IMODE((tmp_path / "exact_664.bin").stat().st_mode) == 0o664
+
+        bdir = _make_minimal_signal_bundle(tmp_path / "bundle")
+        out_dir = tmp_path / "sig_out"
+        pos = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.5}]
+        sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=pos, formats=("jsonl",), created_at_utc="2024-03-01T08:00:00Z")
+
+        managed = ("target_positions.jsonl", "trade_orders.jsonl", "deploy_manifest.json")
+        orig_bytes: dict[str, bytes] = {}
+        for fname in managed:
+            fp = out_dir / fname
+            os.chmod(fp, 0o600)
+            assert stat.S_IMODE(fp.stat().st_mode) == 0o600
+            orig_bytes[fname] = fp.read_bytes()
+
+        monkeypatch.setattr(
+            sig_exp, "verify_deploy_manifest",
+            lambda *_a, **_kw: (_ for _ in ()).throw(DeployTargetError("injected fail", code=TARGET_ARTIFACT_INTEGRITY_FAILED)),
+        )
+        with pytest.raises(DeployTargetError, match="injected fail"):
+            sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=pos, formats=("jsonl",), created_at_utc="2024-03-01T09:00:00Z")
+
+        for fname in managed:
+            fp = out_dir / fname
+            assert stat.S_IMODE(fp.stat().st_mode) == 0o600
+            assert fp.read_bytes() == orig_bytes[fname]
+        assert not list(out_dir.glob(".signal_export_stage_*"))
+        assert not list(out_dir.glob(".signal_export_backup_*"))
+    finally:
+        os.umask(old_umask)
+
+
+def test_s1b_cleanup_owned_tree_at_identity_bound_refuses_drift_and_cleans_normal(tmp_path: Path) -> None:
+    """Spec-First #5 (R3 P0-1): cleanup_owned_tree_at with child_fd + expected_id refuses rmdir on inode drift and cleans normally."""
+    from utils.protected_paths import cleanup_owned_tree_at, mkdir_temp_at, open_anchored_dir, write_file_at
+
+    with open_anchored_dir(tmp_path, label="parent") as (parent_fd, _, _):
+        # 1. Drift scenario: swap directory name to a sibling directory with a different inode.
+        name, child_fd, child_id = mkdir_temp_at(parent_fd, ".stage_", label="stage")
+        try:
+            write_file_at(child_fd, "a.json", b"{}", mode=0o600)
+            os.rename(name, "relocated_stage", src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+            (tmp_path / name / "innocent.txt").write_bytes(b"DO_NOT_DELETE")
+            with pytest.raises(ValueError, match="identity drifted"):
+                cleanup_owned_tree_at(
+                    parent_fd, name, allowed_relpaths=frozenset({"a.json"}),
+                    label="stage", child_fd=child_fd, expected_id=child_id,
+                )
+            assert (tmp_path / name / "innocent.txt").read_bytes() == b"DO_NOT_DELETE"
+            assert (tmp_path / "relocated_stage" / "a.json").read_bytes() == b"{}"
+        finally:
+            os.close(child_fd)
+
+        # 2. Normal failure cleanup removes owned files and directory via open child_fd with zero leftovers.
+        ok_name, ok_fd, ok_id = mkdir_temp_at(parent_fd, ".clean_", label="clean_stage")
+        try:
+            write_file_at(ok_fd, "ok.json", b'{"v": 1}', mode=0o600)
+            cleanup_owned_tree_at(
+                parent_fd, ok_name, allowed_relpaths=frozenset({"ok.json"}),
+                label="clean_stage", child_fd=ok_fd, expected_id=ok_id,
+            )
+        finally:
+            os.close(ok_fd)
+        assert not (tmp_path / ok_name).exists()
+
+
+def test_s1b_jq_cloud_publish_failure_cleans_stage_with_zero_leftovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spec-First #5b (jq_cloud): os.rename failure cleans staged .jq-cloud-* dir via stage_fd without leftovers."""
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+
+    bundle, bdir, factor_files, req_path, _ = _build_cloud_bundle(tmp_path)
+    out_dir = tmp_path / "jq_fail_out"
+    orig_rename = os.rename
+
+    def _boom_rename(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+        if str(src).startswith(".jq-cloud-"):
+            raise OSError(errno.EACCES, "injected rename failure")
+        orig_rename(src, dst, *a, **kw)
+
+    monkeypatch.setattr(jq_compiler.os, "rename", _boom_rename)
+    with pytest.raises(DeployTargetError, match="Cannot publish JoinQuant artifacts"):
+        jq_compiler.export_bundle(
+            bundle, out_dir, bundle_dir=bdir, factor_files=factor_files,
+            requirements_path=req_path,
+        )
+    assert not out_dir.exists()
+    assert not list(tmp_path.glob(".jq-cloud-*"))
+
+
+# ---------------------------------------------------------------------------
+# 8. NERE-3242 Gate 1 R1 P0-1..P0-6 & P1-1 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_s1b_snapshot_keeps_backup_when_restore_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 P0-1 (Reviewer verbatim): failed publish + failed restore preserves sole backup and cleans sibling."""
+    from tools.backtest_backends import snapshot
+
+    stage, job = tmp_path / "stage", tmp_path / "job"
+    live = job / "snapshot"
+    _make_verified_snapshot_dir(stage, b"new")
+    old = _make_verified_snapshot_dir(live, b"old")
+    rel = old.relative_to(live)
+    rename = os.rename
+
+    def fail_publish_and_restore(src: Any, dst: Any, **kw: Any) -> None:
+        if dst == live.name:
+            raise OSError(errno.EIO, "injected rename failure")
+        rename(src, dst, **kw)
+
+    monkeypatch.setattr(os, "rename", fail_publish_and_restore)
+    with pytest.raises(snapshot.SnapshotExportError, match="injected rename failure.*preserved backup"):
+        snapshot._publish_staged_snapshot(stage, job, live)
+    (backup,) = job.glob(".snapshot_backup_*")
+    assert (backup / rel).read_bytes() == b"old"
+    assert not list(job.glob(".snapshot_publish_*"))
+
+
+def test_s1b_snapshot_rolls_back_backup_on_post_swap_value_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 P0-1: ValueError from sibling identity check after backup swap rolls back live snapshot."""
+    from tools.backtest_backends import snapshot
+
+    stage, job = tmp_path / "stage", tmp_path / "job"
+    live = job / "snapshot"
+    _make_verified_snapshot_dir(stage, b"new")
+    old = _make_verified_snapshot_dir(live, b"old")
+    rel = old.relative_to(live)
+    orig_stat = os.stat
+    swapped = False
+
+    def drift_sibling(path: Any, *a: Any, **kw: Any) -> os.stat_result:
+        nonlocal swapped
+        if isinstance(path, str) and path.startswith(".snapshot_publish_") and not swapped:
+            swapped = True
+            return orig_stat(job)
+        return orig_stat(path, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", drift_sibling)
+    with pytest.raises(snapshot.SnapshotExportError, match="drifted before publish"):
+        snapshot._publish_staged_snapshot(stage, job, live)
+    assert (live / rel).read_bytes() == b"old"
+    assert not list(job.glob(".snapshot_backup_*"))
+
+
+def test_s1b_deploy_manifest_defaults_to_owner_only_0600(tmp_path: Path) -> None:
+    """R1 P0-3: both signal_export and jq_cloud publish deploy_manifest.json with 0o600 under umask 0o022."""
+    import stat
+    from targets.signal_export.exporter import export_signal_artifacts
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+
+    old_umask = os.umask(0o022)
+    try:
+        sig_bundle = _make_minimal_signal_bundle(tmp_path / "bundle")
+        rows = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.5}]
+        export_signal_artifacts(sig_bundle, tmp_path / "signals", target_positions=rows, formats=("jsonl",))
+        cf = tmp_path / "cloud_fixture"
+        cf.mkdir()
+        bundle, bdir, factors, req, _ = _build_cloud_bundle(cf)
+        jq_compiler.export_bundle(bundle, tmp_path / "cloud", bundle_dir=bdir, factor_files=factors, requirements_path=req)
+
+        for name in ("signals", "cloud"):
+            mode = stat.S_IMODE((tmp_path / name / "deploy_manifest.json").stat().st_mode)
+            assert mode == 0o600, f"{name}/deploy_manifest.json mode={oct(mode)}"
+    finally:
+        os.umask(old_umask)
+
+
+@pytest.mark.parametrize("case", ["empty_dir", "deploy_manifest_in_snapshot", "wrong_target_id_in_signal_pack"])
+def test_s1b_snapshot_rejects_empty_dir_and_cross_manifest_type(tmp_path: Path, case: str) -> None:
+    """R1 P0-4: existing snapshot requires SnapshotManifest (empty dir & deploy_manifest rejected); signal_pack checks target_id."""
+    from targets._contracts.manifest import DeployArtifactEntry, DeployArtifactManifest, write_deploy_manifest
+    from tools.backtest_backends.snapshot import SnapshotExportError, _publish_staged_snapshot
+    import hashlib
+
+    stage, job = tmp_path / "stage", tmp_path / "job"
+    _make_verified_snapshot_dir(stage, b"new")
+    live = job / "snapshot"
+    live.mkdir(parents=True)
+    expected_kind = "snapshot"
+
+    if case in ("deploy_manifest_in_snapshot", "wrong_target_id_in_signal_pack"):
+        data = b"artifact"
+        (live / "a.txt").write_bytes(data)
+        tid = "signal_export" if case == "deploy_manifest_in_snapshot" else "jq_cloud"
+        m = DeployArtifactManifest(
+            target_id=tid, strategy_id="s1", bundle_hash="a" * 64, slot_id="jq_ashare_local",
+            frequency="1d", created_at_utc="2026-01-01T00:00:00Z",
+            artifacts=(DeployArtifactEntry("a.txt", hashlib.sha256(data).hexdigest(), "other", len(data)),),
+            metadata={},
+        )
+        write_deploy_manifest(m, live)
+        if case == "wrong_target_id_in_signal_pack":
+            expected_kind = "signal_pack"
+
+    with pytest.raises(SnapshotExportError, match="Refusing to replace unowned"):
+        _publish_staged_snapshot(stage, job, live, expected_manifest=expected_kind)  # type: ignore[arg-type]
+    assert live.is_dir() and not list(job.glob(".snapshot_publish_*"))
+
+
+def test_s1b_nautilus_write_json_atomic_respects_protected_paths(tmp_path: Path) -> None:
+    """R1 P0-5: Nautilus _write_json_atomic writes run_spec.json via dir_fd and rejects protected hardlinks."""
+    from tools.backtest_backends.nautilus.adapter import _write_json_atomic
+    from tools.backtest_backends.registry import BacktestBackendError
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    secret = tmp_path / "ro_secret.json"
+    secret.write_bytes(b"KEEP_SECRET")
+    os.link(secret, job_dir / "run_spec.json")
+
+    with pytest.raises(BacktestBackendError, match="protected"):
+        _write_json_atomic({"k": 1}, job_dir / "run_spec.json", job_dir.resolve(), "run_spec.json", protected=(secret,))
+    assert secret.read_bytes() == b"KEEP_SECRET"
+
+
+def test_s1b_creation_failure_cleanup_checks_identity_before_unlink_or_rmdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P0-6: write_file_at checks identity before unlink on write error; mkdir_temp_at never rmdirs unverified dir."""
+    from utils.protected_paths import mkdir_temp_at, open_anchored_dir, write_file_at
+
+    with open_anchored_dir(tmp_path, label="root") as (dfd, _, _):
+        # 1. write_file_at: if file name is swapped during os.write failure, cleanup refuses to unlink the replacement.
+        orig_write = os.write
+
+        def fail_after_swap(fd: int, buf: Any) -> int:
+            os.rename("target.tmp", "orig.tmp", src_dir_fd=dfd, dst_dir_fd=dfd)
+            (tmp_path / "target.tmp").write_bytes(b"REPLACEMENT")
+            raise OSError(errno.EIO, "disk full")
+
+        monkeypatch.setattr(os, "write", fail_after_swap)
+        with pytest.raises(ValueError, match="identity drifted before cleanup"):
+            write_file_at(dfd, "target.tmp", b"payload", label="target.tmp")
+        monkeypatch.setattr(os, "write", orig_write)
+        assert (tmp_path / "target.tmp").read_bytes() == b"REPLACEMENT"
+
+        # 2. mkdir_temp_at: when os.open fails after os.mkdir, unverified dir is NOT blindly rmdir'd.
+        orig_open = os.open
+
+        def fail_dir_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+            if isinstance(path, str) and path.startswith(".unverified_"):
+                raise OSError(errno.EACCES, "cannot open created dir")
+            return orig_open(path, flags, *a, **kw)
+
+        monkeypatch.setattr(os, "open", fail_dir_open)
+        with pytest.raises(ValueError, match="identity unverified"):
+            mkdir_temp_at(dfd, ".unverified_", label="tmp_sub")
+        monkeypatch.setattr(os, "open", orig_open)
+        assert len(list(tmp_path.glob(".unverified_*"))) == 1
+
+
+def test_s1b_export_on_platform_without_dir_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 P1-1 (Reviewer verbatim): signal_export and jq_cloud retain equivalent-protection export when _HAS_DIR_FD is False."""
+    import hashlib
+    import stat
+    from targets.signal_export.exporter import export_signal_artifacts
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+    from utils import protected_paths
+
+    sig_bundle = _make_minimal_signal_bundle(tmp_path / "bundle")
+    cf = tmp_path / "cloud_fixture"
+    cf.mkdir()
+    bundle, bdir, factors, req, _ = _build_cloud_bundle(cf)
+    monkeypatch.setattr(protected_paths, "_HAS_DIR_FD", False)
+    rows = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01",
+             "instrument_id": "000001.XSHE", "target_weight": 0.5}]
+    sig = export_signal_artifacts(sig_bundle, tmp_path / "signals",
+                                  target_positions=rows, formats=("jsonl",))
+    jq = jq_compiler.export_bundle(bundle, tmp_path / "cloud", bundle_dir=bdir,
+                                   factor_files=factors, requirements_path=req)
+    assert (sig.target_id, jq.target_id) == ("signal_export", "jq_cloud")
+    for name, manifest in (("signals", sig), ("cloud", jq)):
+        root = tmp_path / name
+        assert (root / "deploy_manifest.json").is_file()
+        for entry in manifest.artifacts:
+            saved = (root / entry.path).read_bytes()
+            assert len(saved) == entry.size_bytes
+            assert hashlib.sha256(saved).hexdigest() == entry.sha256
+        if os.name == "posix":
+            assert stat.S_IMODE((root / "deploy_manifest.json").stat().st_mode) == 0o600
+
+
+def test_s1b_expected_under_id_rejects_drifted_job_dir_before_write(tmp_path: Path) -> None:
+    """R2 P0-5: mismatched expected_under_id fails closed before creating or overwriting target file."""
+    from tools.backtest_backends.nautilus.adapter import _write_json_atomic
+    from tools.backtest_backends.registry import BacktestBackendError
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    ost = os.lstat(other_dir)
+    wrong_id = (ost.st_dev, ost.st_ino)
+
+    # Missing must_be_under with expected_under_id fails closed immediately.
+    with pytest.raises(ValueError, match="expected_under_id requires must_be_under"):
+        write_bytes_anchored(job_dir / "x.json", b"{}", protected=(), expected_under_id=wrong_id)
+
+    # Non-existent target is not created when expected_under_id mismatches.
+    new_target = job_dir / "new_spec.json"
+    with pytest.raises(ValueError, match="identity drifted"):
+        write_bytes_anchored(new_target, b'{"a":1}', protected=(), must_be_under=job_dir, expected_under_id=wrong_id)
+    assert not new_target.exists()
+
+    # Existing target is untouched when Nautilus _write_json_atomic sees mismatched job_dir id.
+    existing = job_dir / "run_spec.json"
+    existing.write_bytes(b"ORIGINAL_SPEC")
+    with pytest.raises(BacktestBackendError, match="identity drifted"):
+        _write_json_atomic({"k": 2}, existing, job_dir.resolve(), "run_spec.json", expected_under_id=wrong_id)
+    assert existing.read_bytes() == b"ORIGINAL_SPEC"
+
+
+def test_s1b_non_dir_fd_cleanup_refuses_drift_and_jq_preserves_user_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P0-6: non-dir_fd cleanup verifies creation-time ids; jq_cloud replace error preserves user-created root dir."""
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+    from utils import protected_paths
+
+    # 1. File inode drift inside flat temp dir aborts cleanup without deleting replacement.
+    td = tmp_path / "flat_stage"
+    td.mkdir()
+    dst = os.lstat(td)
+    dir_id = (dst.st_dev, dst.st_ino)
+    fid = protected_paths.write_file_exclusive_path(td / "a.txt", b"v1")
+    (td / "a.txt").unlink()
+    (td / "a.txt").write_bytes(b"SWAPPED")
+    assert protected_paths.cleanup_flat_dir_by_ids(td, expected_dir_id=dir_id, owned_reg_ids={"a.txt": fid}) is False
+    assert (td / "a.txt").read_bytes() == b"SWAPPED"
+
+    # 2. Directory inode drift aborts cleanup without rmdir'ing replacement dir.
+    td2 = tmp_path / "flat_dir_drift"
+    td2.mkdir()
+    d2st = os.lstat(td2)
+    dir2_id = (d2st.st_dev, d2st.st_ino)
+    td2.rename(tmp_path / "flat_dir_moved")
+    td2.mkdir()
+    (td2 / "keep.txt").write_bytes(b"KEEP")
+    assert protected_paths.cleanup_flat_dir_by_ids(td2, expected_dir_id=dir2_id, owned_reg_ids={}) is False
+    assert (td2 / "keep.txt").read_bytes() == b"KEEP"
+
+    # 3. jq_cloud non-dir_fd os.replace failure preserves user-provided existing empty root dir.
+    cf = tmp_path / "cloud_fix"
+    cf.mkdir()
+    bundle, bdir, factors, req, _ = _build_cloud_bundle(cf)
+    user_root = tmp_path / "user_empty_root"
+    user_root.mkdir()
+    monkeypatch.setattr(protected_paths, "_HAS_DIR_FD", False)
+    orig_replace = os.replace
+
+    def _boom_replace(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+        if Path(dst) == user_root.resolve():
+            raise OSError(errno.EACCES, "injected replace failure")
+        orig_replace(src, dst, *a, **kw)
+
+    monkeypatch.setattr(jq_compiler.os, "replace", _boom_replace)
+    with pytest.raises(DeployTargetError, match="Cannot publish JoinQuant artifacts"):
+        jq_compiler.export_bundle(bundle, user_root, bundle_dir=bdir, factor_files=factors, requirements_path=req)
+    assert user_root.is_dir() and not list(tmp_path.glob(".jq-cloud-*"))
+
+
+def test_s1b_non_dir_fd_writes_pass_o_binary_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 P1-1: signal_export and jq_cloud non-dir_fd writes bitwise include os.O_BINARY."""
+    from targets.signal_export.exporter import export_signal_artifacts
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+    from utils import protected_paths
+
+    sentinel = 0x40000000
+    seen_flags: list[tuple[str, int]] = []
+    real_open = os.open
+
+    def _capture_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+        if flags & os.O_EXCL:
+            seen_flags.append((Path(path).name, flags))
+        return real_open(path, flags & ~sentinel, *a, **kw)
+
+    sig_bundle = _make_minimal_signal_bundle(tmp_path / "bundle")
+    cf = tmp_path / "cloud_fix"
+    cf.mkdir()
+    bundle, bdir, factors, req, _ = _build_cloud_bundle(cf)
+    monkeypatch.setattr(protected_paths, "_HAS_DIR_FD", False)
+    monkeypatch.setattr(protected_paths.os, "O_BINARY", sentinel, raising=False)
+    monkeypatch.setattr(protected_paths.os, "open", _capture_open)
+
+    rows = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01",
+             "instrument_id": "000001.XSHE", "target_weight": 0.5}]
+    export_signal_artifacts(sig_bundle, tmp_path / "signals", target_positions=rows, formats=("jsonl",))
+    jq_compiler.export_bundle(bundle, tmp_path / "cloud", bundle_dir=bdir, factor_files=factors, requirements_path=req)
+
+    assert len(seen_flags) >= 6
+    assert all(bool(flags & sentinel) for _, flags in seen_flags), f"Missing O_BINARY in: {seen_flags}"
+
+
+def test_s1b_launcher_forces_verified_job_dir_id_and_merges_protected_paths(tmp_path: Path) -> None:
+    """R3 P0-1a: caller inputs cannot override launcher's verified expected_job_dir_id or strip protected_paths."""
+    from tests.test_backtest_backend_framework import _FakeAdapter, _make_fake_env
+    from tools.backtest_backends.launcher import launch_backend
+
+    lockfile, runner = tmp_path / "uv.lock", tmp_path / "runner.py"
+    lockfile.write_text("version = 1\n", encoding="utf-8")
+    runner.write_text("raise SystemExit(2)\n", encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    class _CaptureAdapter(_FakeAdapter):
+        def prepare_job(self, job_dir: Path, run_spec: Any, inputs: Any) -> None:
+            captured["job_dir"] = job_dir
+            captured["inputs"] = dict(inputs)
+
+    adapter = _CaptureAdapter(lockfile, runner)
+    env_root = tmp_path / "envs"
+    _make_fake_env(adapter, env_root)
+    prot_file = tmp_path / "readonly.duckdb"
+    prot_file.write_bytes(b"DB")
+    exec_dir = tmp_path / "exec"
+
+    launch_backend(
+        adapter,
+        execution_dir=exec_dir,
+        bundle_hash="a" * 64,
+        snapshot_manifest_sha256="b" * 64,
+        run_spec={"mode": "exit_config"},
+        inputs={"expected_job_dir_id": None, "protected_paths": ()},
+        env_root=env_root,
+        protected=(prot_file,),
+    )
+    jst = os.lstat(captured["job_dir"])
+    assert captured["inputs"]["expected_job_dir_id"] == (jst.st_dev, jst.st_ino)
+    assert prot_file in captured["inputs"]["protected_paths"]
+
+
+def test_s1b_expected_under_id_fails_closed_when_bound_base_deleted(tmp_path: Path) -> None:
+    """R3 P0-1b: deleted bound base raises ValueError without recreating it; valid anchor still creates subdirs."""
+    from utils.protected_paths import open_anchored_dir
+
+    # 1. Deleted bound job_dir must NOT be recreated by write_bytes_anchored or open_anchored_dir(create=True).
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    jst = os.lstat(job_dir)
+    job_id = (jst.st_dev, jst.st_ino)
+    job_dir.rmdir()
+
+    with pytest.raises(ValueError, match="anchored directory open failed"):
+        write_bytes_anchored(job_dir / "run_spec.json", b"{}", protected=(), must_be_under=job_dir, expected_under_id=job_id)
+    assert not job_dir.exists()
+
+    with pytest.raises(ValueError, match="anchored directory open failed"):
+        with open_anchored_dir(job_dir, protected=(), must_be_under=job_dir, expected_under_id=job_id, create=True):
+            pass
+    assert not job_dir.exists()
+
+    # 2. Positive case: verified existing exec_dir anchor still allows creating nested job subdir.
+    exec_dir = tmp_path / "exec"
+    exec_dir.mkdir()
+    est = os.lstat(exec_dir)
+    exec_id = (est.st_dev, est.st_ino)
+    nested_job = exec_dir / "job"
+    with open_anchored_dir(nested_job, protected=(), must_be_under=exec_dir, expected_under_id=exec_id, create=True) as (_, res, nid):
+        assert res == nested_job.resolve()
+        nst = os.lstat(nested_job)
+        assert nid == (nst.st_dev, nst.st_ino)
+    assert nested_job.is_dir()
+
+
+def test_s1b_write_file_exclusive_path_never_calls_path_chmod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3 P0-2: write_file_exclusive_path never falls back to post-close path-based os.chmod."""
+    from utils import protected_paths
+
+    chmod_calls: list[Any] = []
+    monkeypatch.delattr(protected_paths.os, "fchmod", raising=False)
+    monkeypatch.setattr(protected_paths.os, "chmod", lambda *a, **kw: chmod_calls.append((a, kw)))
+
+    target = tmp_path / "manifest.json"
+    file_id = protected_paths.write_file_exclusive_path(target, b'{"ok":true}\n', mode=0o600, exact_mode=True)
+    assert chmod_calls == []
+    assert target.read_bytes() == b'{"ok":true}\n'
+    st = os.lstat(target)
+    assert file_id == (st.st_dev, st.st_ino)
