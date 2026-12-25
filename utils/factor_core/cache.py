@@ -19,13 +19,13 @@ from utils.parquet_cache import read_json_encoded, read_parquet_frame, write_jso
 
 READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "../data_pipeline/loaders/market_bar_importer.py",
-    "../slots/jq_ashare_local/panel.py",
     "bars/catalog.py",
     "bars/external_adapter.py",
     "bars/metadata.py",
     "bars/quality.py",
     "bars/source.py",
     "contracts/factor_contract.py",
+    "jq_ashare_local/panel.py",
     "pit_replay.py",
     "time_axis/frequency.py",
     "time_axis/schedule.py",

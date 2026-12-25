@@ -1,6 +1,6 @@
 import json
 
-from scripts.alignment.evidence import archive_previous
+from tools.alignment.evidence import archive_previous
 
 
 def test_retry_moves_large_inputs_without_copying_and_keeps_process_history(tmp_path):
@@ -27,7 +27,7 @@ def test_retry_moves_large_inputs_without_copying_and_keeps_process_history(tmp_
 def test_input_manifest_requirements_binding_and_extends_tamper_detection(tmp_path):
     """Spec-First #5: omit requirements.yaml by default; bind full extends chain when --requirements is passed."""
     import pytest
-    from scripts.alignment.evidence import AlignmentSourceMissingError, input_manifest, intact_inputs
+    from tools.alignment.evidence import AlignmentSourceMissingError, input_manifest, intact_inputs
 
     repo = tmp_path / "repo"
     (repo / "config" / "factors").mkdir(parents=True)

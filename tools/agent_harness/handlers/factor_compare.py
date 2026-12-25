@@ -259,7 +259,7 @@ def _extract_bar_values_with_non_finite(factor: Any) -> pd.DataFrame:
 
 def _resolve_slot_bindings(args: argparse.Namespace, raw_config: Mapping[str, Any] | None, config_path: Path | None) -> tuple[Any, str | None, Path | None, str | None, Path, Any, Path]:
     """Resolve Slot declaration and execution-aligned absolute slot_db path once."""
-    from utils.market_db.research import resolve_research_slot
+    from slots.research import resolve_research_slot
 
     cfg = raw_config or {}
     cli_slot, cli_slot_db = getattr(args, "slot", None), getattr(args, "slot_db", None)

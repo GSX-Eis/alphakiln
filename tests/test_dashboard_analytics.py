@@ -26,7 +26,7 @@ from dashboard_test_helpers import (
     seed_v2_run,
 )
 from tools.dashboard import analytics as da, data_adapter as adapter
-from utils.bar_evaluation import schema as be_schema
+from backtest_and_analysis.bar_evaluation import schema as be_schema
 from utils.contracts.bar_contracts import sha256_file
 from utils.market_factor.identity import build_identity_record, compute_factor_identity_hash
 from utils.market_factor.store import MarketFactorValueStore
@@ -558,7 +558,7 @@ def test_exclusion_scope_zero_counts(alignment_v2_db: Path, tmp_path: Path) -> N
 
 
 def test_nere1967_exclusion_scope_and_facade(tmp_path: Path) -> None:
-    from utils.bar_evaluation import readonly_facade as facade
+    from backtest_and_analysis.bar_evaluation import readonly_facade as facade
 
     es_db, hid = tmp_path / "es_scope.duckdb", "h_es_" + "a" * 59
     with duckdb.connect(str(es_db)) as conn:

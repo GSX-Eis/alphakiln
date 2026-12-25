@@ -13,7 +13,7 @@ from backtest_and_analysis.time_series.contracts import (
 )
 from backtest_and_analysis.time_series.csv_reader import BarAvailability
 from backtest_and_analysis.time_series.labels import BarReturnLabeler
-from slots.jq_ashare_local.panel import ASharePanelReader
+from utils.jq_ashare_local.panel import ASharePanelReader
 from data_pipeline.loaders.market_bar_importer import (
     CONVERSION_MARKER, ExternalBarSourceSpec, adapt_external_bars,
     import_market_bars, validate_instrument_metadata,
@@ -363,7 +363,7 @@ def test_legacy_5m_and_daily_read_only_schema_data_revision_unchanged(conn):
 _RETIRED_BAR_FACTOR_SHIMS = (
     'utils.bar_catalog', 'utils.bar_quality', 'utils.bar_builder',
     'utils.futures_roll', 'utils.continuous_bars', 'utils.market_factor_store',
-    'utils.bar_evaluation_store',
+    'backtest_and_analysis.bar_evaluation_store',
 )
 
 

@@ -40,6 +40,17 @@ LEGACY_5M_TIMEZONE = TIMEZONE
 LEGACY_5M_TIMESTAMP_ANCHOR = 'bar_end'
 _DAILY_SEMANTICS = 'local_midnight_day_identifier_pit'
 _INTRADAY_SEMANTICS = 'Asia/Shanghai_bar_end'
+PRICE_TABLES = {'1d': 'price_data_daily', '5min': 'price_data_5m'}
+BAR_KEYS = ['instrument_id', 'timestamp_utc', 'session_id']
+
+
+def table_columns(connection: duckdb.DuckDBPyConnection, table: str) -> dict[str, str]:
+    return {name: dtype for name, dtype, *_ in
+            connection.execute(f'DESCRIBE {identifier(table)}').fetchall()}
+
+
+def local_day(timestamp: pd.Timestamp) -> pd.Timestamp:
+    return timestamp.tz_convert(TIMEZONE).tz_localize(None).normalize()
 
 
 def require_ashare_panel_profile(

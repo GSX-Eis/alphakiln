@@ -23,14 +23,14 @@ import pytest
 
 from backtest_and_analysis.evaluation import calibration
 from backtest_and_analysis.time_series.contracts import ResultIdentity
-from utils.bar_evaluation.query import _open_read_only
-from utils.bar_evaluation.schema import _create_tables
+from backtest_and_analysis.bar_evaluation.query import _open_read_only
+from backtest_and_analysis.bar_evaluation.schema import _create_tables
 from tools.agent_harness import cli as harness_cli
 from tools.agent_harness import time_series_analysis as ts_worker
 from tools.agent_harness.handlers import time_series as ts_handler
-from utils import bar_evaluation as store
+from backtest_and_analysis import bar_evaluation as store
 from utils import session_calendar
-from utils.bar_evaluation import (
+from backtest_and_analysis.bar_evaluation import (
     BAR_EVALUATION_TABLES,
     BarEvaluationConflictError,
     BarEvaluationIntegrityError,
@@ -896,7 +896,7 @@ def test_v2_store_binds_periodic_gaps_to_split_label_clock(
 ) -> None:
     from backtest_and_analysis.evaluation.types import BootstrapInterval, interval_usability_payload
     from tools.agent_harness.time_series_analysis import evaluate
-    from utils.bar_evaluation.grid_validation import LabelGrid
+    from backtest_and_analysis.bar_evaluation.grid_validation import LabelGrid
 
     config = dict(_ro_calibrated_hac_32["settings"])
     bars = _ro_calibrated_hac_32["a00_csv_df"].copy()
@@ -967,7 +967,7 @@ def test_empirical_hac_ingest_validation_and_pre_registration_replay(source, sce
     from dataclasses import asdict, replace
     from backtest_and_analysis.evaluation.calibration import evaluate_interval_usability
     from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
-    from utils.bar_evaluation.interval_validation import _verified_interval
+    from backtest_and_analysis.bar_evaluation.interval_validation import _verified_interval
 
     rng = np.random.default_rng(81)
     ics = rng.normal(.2, .1, 4096)
@@ -984,7 +984,7 @@ def test_empirical_hac_ingest_validation_and_pre_registration_replay(source, sce
     p, method = hac_p_value(interval, point)
 
     def validate(raw, use, version="new-producer", source=source):
-        from utils.bar_evaluation.interval_validation import _interval_fields
+        from backtest_and_analysis.bar_evaluation.interval_validation import _interval_fields
         from backtest_and_analysis.evaluation.types import HACInterval
 
         _verified_interval(
@@ -1034,7 +1034,7 @@ def test_empirical_hac_ingest_validation_and_pre_registration_replay(source, sce
 
 
 def test_pre_empirical_archive_source_requires_frozen_identity(monkeypatch):
-    from utils.bar_evaluation.interval_validation import _pre_empirical_source
+    from backtest_and_analysis.bar_evaluation.interval_validation import _pre_empirical_source
 
     tips = (
         "f64b32e88fcf8898ad380c6cda1909ce759223d0",
@@ -1074,7 +1074,7 @@ def test_uncalibrated_empirical_replay_and_missing_scenario_rejection():
     from backtest_and_analysis.evaluation.calibration import evaluate_interval_usability
     from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
     from backtest_and_analysis.evaluation.types import HACInterval
-    from utils.bar_evaluation.interval_validation import _interval_fields, _verified_interval
+    from backtest_and_analysis.bar_evaluation.interval_validation import _interval_fields, _verified_interval
 
     rng = np.random.default_rng(1931)
     ics = rng.normal(.2, .1, 600)
@@ -1139,7 +1139,7 @@ def test_sanitized_manifest_historical_evidence_ingest_validation(
     from backtest_and_analysis.evaluation.time_series import _bootstrap_spearman
     from backtest_and_analysis.evaluation.types import BootstrapInterval, HACInterval
     from tools.agent_harness.time_series_analysis import evaluate
-    from utils.bar_evaluation.interval_validation import _interval_fields, _verified_interval
+    from backtest_and_analysis.bar_evaluation.interval_validation import _interval_fields, _verified_interval
 
     if mode == "hac":
         rng = np.random.default_rng(1931)
@@ -1224,7 +1224,7 @@ def test_sanitized_manifest_historical_evidence_ingest_validation(
 
 
 def test_pre_registration_hac_source_requires_a_trusted_clean_commit():
-    from utils.bar_evaluation.interval_validation import _pre_registration_hac_source
+    from backtest_and_analysis.bar_evaluation.interval_validation import _pre_registration_hac_source
 
     sealed = "8ff43272ca14df94c52f2d0a872059a49d43ca05"
     preregistration = "cab61ff20af5c4d038e99fc6a5c5de5f9b97ae91"
@@ -1240,7 +1240,7 @@ def test_pre_registration_v2_packages_require_the_sealed_source_sha(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _ro_calibrated_hac_32: dict, missing_calendar: bool
 ) -> None:
     from tools.agent_harness.time_series_analysis import evaluate
-    from utils.bar_evaluation.grid_validation import matching_calendars
+    from backtest_and_analysis.bar_evaluation.grid_validation import matching_calendars
 
     settings = dict(_ro_calibrated_hac_32["settings"])
     bars = _ro_calibrated_hac_32["a00_csv_df"].copy()
@@ -1566,7 +1566,7 @@ def test_transaction_atomicity_rollback_on_mid_write_failure(
     rc, payload = _run_cli(tmp_path, "--config", str(cfg_path), "--output-dir", str(eval_dir))
     assert rc == 0
 
-    from utils.bar_evaluation import ingest as bar_ingest
+    from backtest_and_analysis.bar_evaluation import ingest as bar_ingest
 
     insert_splits = bar_ingest._insert_split_rows
 
@@ -1608,7 +1608,7 @@ def test_rejects_tampered_sha256_and_missing_summary(
     assert rc == 0
 
     # A retry may replace a published file while ingestion waits for the DB lock.
-    from utils.bar_evaluation import ingest as bar_ingest
+    from backtest_and_analysis.bar_evaluation import ingest as bar_ingest
 
     labels_path = eval_dir / "per_bar_labels.csv"
     original_labels = labels_path.read_bytes()
@@ -2170,7 +2170,7 @@ def _hold_lock_worker(db_path: str, ready, release) -> None:
 
 
 def test_pre_alpha001_source_identity(monkeypatch: pytest.MonkeyPatch) -> None:
-    from utils.bar_evaluation.interval_validation import _PRE_ALPHA001_TIPS, _pre_alpha001_source
+    from backtest_and_analysis.bar_evaluation.interval_validation import _PRE_ALPHA001_TIPS, _pre_alpha001_source
 
     unpinned_ancestors = (
         "e9437cb984870b47a81ae98cfff8b80150ddbb16",
@@ -2205,7 +2205,7 @@ def test_pre_alpha001_source_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     "fcfd08c9732a161327a7e9b803b7654e70fc503d",
 ])
 def test_known_pre_alpha001_archive_without_git(monkeypatch: pytest.MonkeyPatch, sha: str) -> None:
-    from utils.bar_evaluation.inference_validation import _check_ledger
+    from backtest_and_analysis.bar_evaluation.inference_validation import _check_ledger
 
     historical, _, _ = _build_large_sample_trial_ledgers()
     assert historical["best"] is None
@@ -2299,7 +2299,7 @@ def _build_large_sample_trial_ledgers() -> tuple[dict, dict, dict]:
 
 
 def test_pre_alpha001_trial_ledger_replay_and_forged_rejection() -> None:
-    from utils.bar_evaluation.inference_validation import _EXPLANATION_FIELDS, _check_ledger
+    from backtest_and_analysis.bar_evaluation.inference_validation import _EXPLANATION_FIELDS, _check_ledger
 
     hist_nere2058, new_ledger, _ = _build_large_sample_trial_ledgers()
     old_sha = "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04"
@@ -2417,8 +2417,8 @@ def test_pre_alpha001_large_sample_ingest_evaluation_roundtrip(
     from backtest_and_analysis.evaluation.types import (
         AdaptiveCalibrationObservation, CalibrationEvidence, IntervalUsability,
     )
-    from utils.bar_evaluation.inference_validation import _EXPLANATION_FIELDS
-    from utils.bar_evaluation.interval_validation import _interval_fields
+    from backtest_and_analysis.bar_evaluation.inference_validation import _EXPLANATION_FIELDS
+    from backtest_and_analysis.bar_evaluation.interval_validation import _interval_fields
 
     summary = json.loads(json.dumps(_ro_large_sample_hac_32["summary"]))
     rid = summary["result_identity"]
@@ -2540,7 +2540,7 @@ def test_portfolio_metrics_store_s1_three_paths_and_s4_no_drift(
     from backtest_and_analysis.price_fetcher import PriceFetcher
     from calendar_test_support import seed_calendar
     from market_db_samples import declare_market_db
-    from utils.bar_evaluation.readonly_facade import fetch_grouped_evaluation_tables
+    from backtest_and_analysis.bar_evaluation.readonly_facade import fetch_grouped_evaluation_tables
     from utils.session_calendar import SessionCalendar
 
     monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
@@ -2635,7 +2635,7 @@ def test_portfolio_metrics_store_s1_three_paths_and_s4_no_drift(
 
 def test_portfolio_metrics_store_s2_backward_compat_and_s3_overnight(tmp_path: Path) -> None:
     from backtest_and_analysis.time_series import BarReturnLabeler, RESULT_SCHEMA_VERSION, ResultIdentity, evaluate_bars, write_evaluation_artifacts
-    from utils.bar_evaluation.readonly_facade import fetch_grouped_evaluation_tables
+    from backtest_and_analysis.bar_evaluation.readonly_facade import fetch_grouped_evaluation_tables
     from utils.session_calendar import SessionCalendar
 
     bars, facs = _make_cs_bars_and_factors(tmp_path)
@@ -2709,8 +2709,8 @@ def test_pre_mid_sample_source_identity_and_replay_protection(monkeypatch: pytes
     from backtest_and_analysis.evaluation.calibration import evaluate_interval_usability
     from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
     from backtest_and_analysis.evaluation.types import HACInterval
-    import utils.bar_evaluation.interval_validation as iv_mod
-    from utils.bar_evaluation.interval_validation import (
+    import backtest_and_analysis.bar_evaluation.interval_validation as iv_mod
+    from backtest_and_analysis.bar_evaluation.interval_validation import (
         _interval_fields, _pre_mid_sample_source, _verified_interval,
     )
     synthetic_tip = "a" * 40
@@ -2785,7 +2785,7 @@ def test_pre_mid_sample_uncalibrated_replay(T: int, N: int) -> None:
     from dataclasses import asdict, replace
     from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
     from backtest_and_analysis.evaluation.types import HACInterval
-    from utils.bar_evaluation.interval_validation import _interval_fields, _verified_interval
+    from backtest_and_analysis.bar_evaluation.interval_validation import _interval_fields, _verified_interval
 
     x = np.random.default_rng(92).normal(.25, .1, T)
     widths, pt = np.full(T, N), float(x.mean())

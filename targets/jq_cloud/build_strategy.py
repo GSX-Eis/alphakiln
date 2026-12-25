@@ -1,16 +1,10 @@
-#!/usr/bin/env python3
-"""Thin CLI entrypoint and compatibility re-export shell for targets.jq_cloud._build.compiler_pipeline."""
-# ruff: noqa: E402
+"""Public CLI entrypoint for offline JoinQuant single-file strategy compilation."""
+from __future__ import annotations
 
 import sys
-from pathlib import Path
+from typing import Sequence
 
-_THIS_FILE = Path(__file__).resolve()
-_REPO_ROOT = _THIS_FILE.parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from targets.jq_cloud._build.compiler_pipeline import (  # noqa: E402
+from targets.jq_cloud._build.compiler_pipeline import (
     PUBLIC_RELEASE,
     build_dependency_map,
     build_jq_strategy_main,
@@ -42,6 +36,12 @@ from targets.jq_cloud._build.compiler_pipeline import (  # noqa: E402
     write_output_file,
 )
 
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the offline JoinQuant strategy compiler CLI."""
+    return build_jq_strategy_main(list(sys.argv[1:] if argv is None else argv))
+
+
 __all__ = [
     "PUBLIC_RELEASE",
     "build_dependency_map",
@@ -59,6 +59,7 @@ __all__ = [
     "lift_minimal_factor_base",
     "load_cloud_api_mapping",
     "load_factor_requirements",
+    "main",
     "neutralize_numba_decorators",
     "normalize_indexers_in_fstring_expressions",
     "normalize_legacy_symbolic_constants",
@@ -76,4 +77,4 @@ __all__ = [
 
 
 if __name__ == "__main__":
-    sys.exit(build_jq_strategy_main(sys.argv[1:]))
+    raise SystemExit(main())

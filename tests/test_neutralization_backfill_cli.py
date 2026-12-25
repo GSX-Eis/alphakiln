@@ -14,7 +14,7 @@ import pytest
 from test_neutralization_backfill import _seed_market_db, _write_factor_to_store
 from tools.agent_harness import cli as harness_cli
 from tools.agent_harness.runner import EXIT_PRECONDITION
-from utils.bar_evaluation import query_bar_evaluations
+from backtest_and_analysis.bar_evaluation import query_bar_evaluations
 from utils.market_db.storage import market_db_sidecar_path
 from utils.market_factor import MarketFactorValueStore
 

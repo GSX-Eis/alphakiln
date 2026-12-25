@@ -49,12 +49,23 @@ LEGACY_EXPORTS = {
 }
 
 
+PACKAGE_PARENTS = {
+    "market_factor": "utils",
+    "bar_evaluation": "backtest_and_analysis",
+}
+
+
 @pytest.mark.parametrize("package", LEGACY_EXPORTS)
 def test_storage_public_exports_match_original_module(package: str) -> None:
     assert not (ROOT / "utils" / f"{package}_store.py").exists()
     with pytest.raises(ModuleNotFoundError):
         import_module(f"utils.{package}_store")
-    current = import_module(f"utils.{package}")
+    parent_pkg = PACKAGE_PARENTS[package]
+    if parent_pkg != "utils":
+        assert not (ROOT / "utils" / package).exists()
+        with pytest.raises(ModuleNotFoundError):
+            import_module(f"utils.{package}")
+    current = import_module(f"{parent_pkg}.{package}")
     expected = set(LEGACY_EXPORTS[package].split())
 
     assert set(current.__all__) == expected
@@ -74,9 +85,10 @@ def test_market_factor_storage_uses_no_sqlite() -> None:
 
 @pytest.mark.parametrize("package", LEGACY_EXPORTS)
 def test_storage_module_sizes_and_import_graph(package: str) -> None:
-    package_name = f"utils.{package}"
-    directory = ROOT / "utils" / package
-    assert not directory.with_name(f"{package}_store.py").exists()
+    parent_pkg = PACKAGE_PARENTS[package]
+    package_name = f"{parent_pkg}.{package}"
+    directory = ROOT / parent_pkg / package
+    assert not (ROOT / "utils" / f"{package}_store.py").exists()
     modules = {
         (package_name if path.stem == "__init__" else f"{package_name}.{path.stem}"): path
         for path in sorted(directory.glob("*.py"))
@@ -102,14 +114,14 @@ def test_storage_module_sizes_and_import_graph(package: str) -> None:
 
 
 @pytest.mark.parametrize("first", [
-    ("utils.bar_evaluation", "utils.market_factor"),
-    ("utils.bar_evaluation.ingest", "utils.market_factor.writer"),
+    ("backtest_and_analysis.bar_evaluation", "utils.market_factor"),
+    ("backtest_and_analysis.bar_evaluation.ingest", "utils.market_factor.writer"),
     ("tools.dashboard.data_adapter", "tools.agent_harness.cli"),
 ], ids=["package-first", "implementation-first", "integration-first"])
 def test_storage_integrations_import_in_fresh_process(first: tuple[str, str]) -> None:
     modules = [
         *first,
-        "utils.bar_evaluation",
+        "backtest_and_analysis.bar_evaluation",
         "utils.market_factor",
         "tools.dashboard.data_adapter",
         "tools.agent_harness.cli",
@@ -190,8 +202,8 @@ def published_artifacts(tmp_path_factory: pytest.TempPathFactory) -> list[dict[s
 def test_bar_evaluation_verifies_digest_at_both_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published_artifacts: list[dict[str, Any]], stage: str,
 ) -> None:
-    from utils import bar_evaluation
-    from utils.bar_evaluation import artifact_validation, ingest
+    from backtest_and_analysis import bar_evaluation
+    from backtest_and_analysis.bar_evaluation import artifact_validation, ingest
 
     db_path = tmp_path / "evaluation.duckdb"
     original_lock = ingest.acquire_exclusive_write_conn

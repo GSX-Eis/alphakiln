@@ -204,13 +204,13 @@ def test_bar_eval_neutralization_schema_compat_and_legacy_write(tmp_path) -> Non
     """Schema-Compat + B4: missing col/NULL->'raw', migrate backfill, invalid meta fails, pre-upgrade raw insert/noop & non-raw reject."""
     import json
     import duckdb
-    from utils.bar_evaluation import (
+    from backtest_and_analysis.bar_evaluation import (
         BarEvaluationIntegrityError, BarEvaluationPreconditionError,
         migrate_bar_evaluation_db, query_bar_evaluation_runs,
     )
-    from utils.bar_evaluation.ingest import ingest_evaluation
-    from utils.bar_evaluation.schema import _create_tables
-    from utils.bar_evaluation.validation import _validate_and_prepare_payload
+    from backtest_and_analysis.bar_evaluation.ingest import ingest_evaluation
+    from backtest_and_analysis.bar_evaluation.schema import _create_tables
+    from backtest_and_analysis.bar_evaluation.validation import _validate_and_prepare_payload
     from utils.contracts.bar_contracts import ResultIdentity
 
     legacy_db = tmp_path / "legacy.duckdb"
@@ -289,7 +289,7 @@ def test_bar_eval_neutralization_schema_compat_and_legacy_write(tmp_path) -> Non
             rec, *rest = orig_prep(paths, h, run_id)
             rec["neutralization_mode"] = "industry"
             return (rec, *rest)
-        mp.setattr("utils.bar_evaluation.ingest._validate_and_prepare_payload", _as_industry)
+        mp.setattr("backtest_and_analysis.bar_evaluation.ingest._validate_and_prepare_payload", _as_industry)
         with pytest.raises(BarEvaluationPreconditionError, match="migrate_bar_evaluation_db"):
             ingest_evaluation(res_db, pub_dir, expected_hashes=hashes, run_id="r")
 
@@ -597,7 +597,7 @@ def _run_four_mode_publish(db_path, out_dir, res_db, dates, stocks, factors, *, 
     from tools.agent_harness.time_series_analysis import (
         ingest_legacy_daily_evaluations, publish_legacy_daily_evaluation_variants,
     )
-    from utils.bar_evaluation import query_bar_evaluations
+    from backtest_and_analysis.bar_evaluation import query_bar_evaluations
     from utils.batch_shared_data import BatchSharedDataContext
 
     counts = {"read": 0, "label": 0, "eval_slot": 0, "engine": 0}
@@ -1031,7 +1031,7 @@ def test_nere3045_e2e_ingest_expected_count_guard(_published_4mode_full, tmp_pat
     """R4: bad expected_count triggers BarEvaluationStoreFailure; exact 4 ingests all modes."""
     import shutil
     from tools.agent_harness.time_series_analysis import BarEvaluationStoreFailure, ingest_legacy_daily_evaluations
-    from utils.bar_evaluation import query_bar_evaluation_runs
+    from backtest_and_analysis.bar_evaluation import query_bar_evaluation_runs
     full_dir, _, _ = _published_4mode_full
     bad_dir, ok_dir, store_db = tmp_path / "bad", tmp_path / "ok", tmp_path / "store.duckdb"
     shutil.copytree(full_dir, bad_dir); shutil.copytree(full_dir, ok_dir)

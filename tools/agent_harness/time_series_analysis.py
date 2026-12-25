@@ -44,7 +44,7 @@ class BarEvaluationStoreFailure(Exception):
 
     def __init__(self, cause: Exception, destinations: Iterable[Path]) -> None:
         from tools.agent_harness.runner import EXIT_EXECUTION, EXIT_PRECONDITION, EXIT_QUALITY_GATE
-        from utils.bar_evaluation import (
+        from backtest_and_analysis.bar_evaluation import (
             BarEvaluationConflictError, BarEvaluationIntegrityError, BarEvaluationPreconditionError,
         )
 
@@ -88,7 +88,7 @@ def load_config(path: Path) -> dict[str, Any]:
 
 
 def resolve_slot_request(config: dict[str, Any]):
-    from utils.market_db.research import resolve_research_slot
+    from slots.research import resolve_research_slot
 
     conflicts = ('bars_csv', 'factors_csv', 'continuous_futures', 'calendar', 'calendar_by_instrument')
     if any(config.get(name) is not None for name in conflicts):
@@ -205,7 +205,7 @@ def _evaluate_slot(config: dict[str, Any], options: dict[str, Any], *, destinati
     from utils.duckdb_results_writer import connect_read_only_with_retry
     from utils.factor_core.bar_bridge import _session_rollup
     from utils.market_db.identity import slot_market_db_identity
-    from utils.market_db.research import open_research_slot
+    from slots.research import open_research_slot
     from utils.time_axis import Frequency
 
     frozen, base_dir = resolve_slot_request(config)
@@ -1354,8 +1354,8 @@ def ingest_legacy_daily_evaluations(
 ) -> dict[str, Any]:
     """Ingest every publication from the completed single-factor execution."""
     from backtest_and_analysis.time_series import sha256_file
-    from utils.bar_evaluation import BarEvaluationPreconditionError, ingest_evaluation
-    from utils.bar_evaluation.schema import _catalog_columns
+    from backtest_and_analysis.bar_evaluation import BarEvaluationPreconditionError, ingest_evaluation
+    from backtest_and_analysis.bar_evaluation.schema import _catalog_columns
     from utils.duckdb_lock import acquire_exclusive_write_conn
 
     evaluations: list[Path] = []

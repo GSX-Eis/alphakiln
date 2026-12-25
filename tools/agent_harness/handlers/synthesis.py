@@ -228,7 +228,7 @@ def _attach_confirm_backtest(
         with ExitStack() as stk:
             bt_slot: Any = slot_val
             if isinstance(slot_val, Mapping) or slot_base_dir is not None:
-                from utils.market_db.research import open_research_slot, resolve_research_slot
+                from slots.research import open_research_slot, resolve_research_slot
                 frozen, rbase = resolve_research_slot(slot_val, slot_id, slot_base_dir or resolved_config_path.parent)
                 bt_slot, _ = stk.enter_context(open_research_slot(mdb_str, frozen, rbase))
             bt_args = argparse.Namespace(
@@ -303,7 +303,8 @@ def _resolve_synthesis_inputs(
     resolved_slot_pair: tuple[Any, Path] | None = None
     if mdb is not None and not getattr(args, "fake_result", ""):
         from utils.market_db.identity import slot_market_db_identity
-        from utils.market_db.research import open_research_slot, resolve_research_slot, synthesis_market_db_paths
+        from slots.research import open_research_slot, resolve_research_slot
+        from utils.market_db.research import synthesis_market_db_paths
         if not cfg_p.is_file():
             raise FileNotFoundError(cfg_p)
         decl_db, _ = synthesis_market_db_paths(raw)
@@ -349,7 +350,7 @@ def _handle_factor_synthesis(args: argparse.Namespace) -> HarnessResult:
             return _confirm_arg_error_result(args, reason="invalid_config", msg=str(exc))
         if _is_remote_strict() and raw.get("_remote_slot_meta"):
             from tools.agent_harness.time_series_analysis import _materialize_remote_slot_snapshot
-            from utils.market_db.research import resolve_research_slot
+            from slots.research import resolve_research_slot
             eff_in = {**raw, **({"market_db": params.market_db} if params.market_db else {})}
             frz, bdir = resolve_research_slot(params.slot_config or eff_in.get("slot_config") or eff_in.get("slot"), params.slot_id or eff_in.get("slot_id"), Path(eff_in.get("slot_base_dir") or cfg_p.parent).expanduser().resolve())
             eff_cfg, frz, _ = _materialize_remote_slot_snapshot(eff_in, frz, bdir, stk)

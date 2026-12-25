@@ -48,7 +48,7 @@ def _bar_artifact_paths(evaluation_dir: Path, diagnostics_report: bool) -> set[P
 def _validate_bar_output_paths(db_path: Path, output_dir: Path, json_out: str,
                                evaluation_dir: Path | None = None, *, diagnostics_report: bool = False,
                                database_label: str = "results_db") -> None:
-    from utils.bar_evaluation import BarEvaluationPreconditionError
+    from backtest_and_analysis.bar_evaluation import BarEvaluationPreconditionError
 
     targets = [output_dir / "summary.json", output_dir / "config/resolved.json",
                output_dir / "output_bindings.json"]
@@ -321,8 +321,8 @@ def _resolve_ts_results_db(
 def _finalize_ts_config_and_results_db(
     args: argparse.Namespace, config: Dict[str, Any], raw_db: Any, cli_results_db: Any, guarded_db: Path | None,
 ) -> Path | None:
-    from utils.bar_evaluation import BarEvaluationPreconditionError
-    from utils.bar_evaluation.validation import _validate_db_target_path
+    from backtest_and_analysis.bar_evaluation import BarEvaluationPreconditionError
+    from backtest_and_analysis.bar_evaluation.validation import _validate_db_target_path
 
     config.pop("results_db", None)
     if raw_db is not None and guarded_db is None:
@@ -361,7 +361,7 @@ def _handle_time_series_analysis(
     from tools.agent_harness.time_series_analysis import (
         BarEvaluationStoreFailure, resolve_slot_request, revoke_evaluation_completion,
     )
-    from utils.bar_evaluation import (
+    from backtest_and_analysis.bar_evaluation import (
         BarEvaluationPreconditionError,
         ingest_evaluation,
     )
@@ -418,7 +418,8 @@ def _handle_time_series_analysis(
         if config.get("market_db") is not None and not args.fake_result:
             from utils.market_db import market_db_sidecar_path
             from utils.market_db.identity import slot_market_db_identity
-            from utils.market_db.research import open_research_slot, same_database
+            from slots.research import open_research_slot
+            from utils.market_db.research import same_database
 
             guard_reason = "market_db_precondition_failed"
             if config_error is not None:
@@ -618,7 +619,7 @@ def _handle_time_series_analysis(
 
 
 def _handle_read_bar_evaluations(args: argparse.Namespace, *, public_read: bool = False) -> HarnessResult:
-    from utils.bar_evaluation import (
+    from backtest_and_analysis.bar_evaluation import (
         BarEvaluationPreconditionError,
         query_bar_evaluations,
     )

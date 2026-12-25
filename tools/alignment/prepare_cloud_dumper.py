@@ -6,12 +6,8 @@ import json
 import sys
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from targets.jq_cloud._build.probe import _replace_dates, render_bundle_probe  # noqa: E402
-from utils.config.schemas.factors import load_factor_requirements_payload  # noqa: E402
+from targets.jq_cloud._build.probe import _replace_dates, render_bundle_probe
+from utils.config.schemas.factors import load_factor_requirements_payload
 
 __all__ = ["_replace_dates", "main", "render_bundle_probe"]
 

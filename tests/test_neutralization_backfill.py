@@ -25,7 +25,7 @@ from tools.agent_harness.time_series_analysis import (
     build_attribution_neutralization_meta, ingest_legacy_daily_evaluations,
     publish_legacy_daily_evaluation_variants,
 )
-from utils.bar_evaluation import query_bar_evaluations
+from backtest_and_analysis.bar_evaluation import query_bar_evaluations
 from utils.batch_shared_data import BatchSharedDataContext
 from utils.market_db.identity import bind_market_db_fingerprint, slot_market_db_identity
 from utils.market_factor import MarketFactorValueStore

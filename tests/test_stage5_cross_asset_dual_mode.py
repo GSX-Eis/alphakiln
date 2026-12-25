@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from backtest_and_analysis.alphalens_runner import AlphalensRunner
+from backtest_and_analysis.time_series import evaluate_bar_factor
 from backtest_and_analysis.time_series.contracts import validate_factor_frame, ContractValidationError
 from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame, session_daily_frame
 from data_pipeline.loaders.market_bar_importer import import_market_bars
@@ -117,7 +118,7 @@ def test_scenario2_minute_cross_section_and_cli(conn, tmp_path, frequency):
     item = factor(conn, spec, data_frequency=frequency, analysis_mode='cross_sectional')
     frame = item.get_bar_factor_frame()
     validate_factor_frame(frame)
-    result = item.evaluate_bar_factor(n_quantiles=2)
+    result = evaluate_bar_factor(item, n_quantiles=2)
     sections = result.cross_sections
     for row in sections.itertuples():
         valid = result.per_bar_labels.query('signal_timestamp == @row.signal_timestamp and horizon_bars == @row.horizon_bars and status == "valid"')
@@ -150,7 +151,7 @@ def test_scenario2_minute_cross_section_and_cli(conn, tmp_path, frequency):
 def test_scenario3_stock_time_series_lunch_missing_bars_and_session_reset(conn, frequency):
     spec = populate(conn, frequency=frequency, missing=(6,))
     item = factor(conn, spec, data_frequency=frequency)
-    result = item.evaluate_bar_factor(n_quantiles=3)
+    result = evaluate_bar_factor(item, n_quantiles=3)
     check_ts_oracle(result)
     reasons = result.exclusion_summary['exclusion_counts']
     assert reasons['factor_missing'] > 0 and reasons['missing_bar'] > 0
@@ -173,7 +174,7 @@ def test_scenario3_stock_time_series_lunch_missing_bars_and_session_reset(conn, 
 def test_scenario4_future_overnight_maintenance_and_daily_session_ownership(conn):
     spec = populate(conn, future=True)
     item = factor(conn, spec)
-    result = item.evaluate_bar_factor()
+    result = evaluate_bar_factor(item)
     check_ts_oracle(result)
     grid = item.market_bar_grid
     first = grid.loc[grid.session_id.eq(spec[2])]
@@ -191,7 +192,7 @@ def test_scenario5_eth_rth_multi_horizon_counts_windows_and_nonoverlap(conn):
     results = {}
     for view, size in [('ETH', 1380), ('RTH', 390)]:
         item = factor(conn, spec, session_view=view, label_config={'horizons': [1, 5, 15, 60]})
-        result = item.evaluate_bar_factor()
+        result = evaluate_bar_factor(item)
         check_ts_oracle(result)
         results[view] = result
         for row in result.ic_by_horizon.query("scope == 'per_instrument'").itertuples():
@@ -376,7 +377,7 @@ def test_factor_base_derived_signal_requires_complete_bar(conn, monkeypatch):
     item.market_bars['is_complete'] = item.market_bars.timestamp_utc.ne(signal_time)
     monkeypatch.setattr(item, 'get_bar_factor_frame', lambda: values)
 
-    labels = item.evaluate_bar_factor().per_bar_labels
+    labels = evaluate_bar_factor(item).per_bar_labels
     signal = labels.loc[labels.signal_timestamp.eq(signal_time)]
     assert signal.exclusion_reason.tolist() == ['missing_bar', 'missing_bar']
     assert signal.entry_timestamp.isna().all()
@@ -400,7 +401,7 @@ def test_factor_base_export_preserves_signal_completeness_in_cli(conn, monkeypat
 
     monkeypatch.setattr(BarSource, 'read', read_with_incomplete_bar)
     values = item.get_bar_factor_frame()
-    direct = item.evaluate_bar_factor().per_bar_labels
+    direct = evaluate_bar_factor(item).per_bar_labels
     assert not item.market_bars.set_index('timestamp_utc').loc[signal_time, 'is_complete']
     assert direct.loc[direct.signal_timestamp.eq(signal_time), 'entry_timestamp'].isna().all()
 
@@ -419,12 +420,12 @@ def test_factor_base_export_preserves_signal_completeness_in_cli(conn, monkeypat
     assert replay.loc[replay_times.eq(next_signal), 'status'].tolist() == ['valid', 'valid']
 
 
-def test_evaluate_bar_factor_lazy_registers_without_prior_baa_import(conn, monkeypatch):
+def test_evaluate_bar_factor_cold_process_no_import_side_effects(conn):
     import os
     import subprocess
     import sys
     from pathlib import Path
-    from utils.factor_core import bar_bridge
+    from backtest_and_analysis.time_series import evaluator as ts_evaluator
 
     root = Path(__file__).resolve().parents[1]
     cold_script = """
@@ -435,8 +436,23 @@ from utils.session_calendar import SessionCalendar
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from market_db_samples import declare_equity_bars
 
+assert 'slots' not in sys.modules
 assert 'backtest_and_analysis' not in sys.modules
-assert bar_bridge._BAR_FACTOR_EVALUATOR is None
+assert not hasattr(bar_bridge, '_BAR_FACTOR_EVALUATOR')
+assert not hasattr(bar_bridge, 'register_bar_factor_evaluator')
+
+# Gate 1 R1 P0-1: cold-process FactorBase default A-share slot works without pre-importing slots or evaluator.
+with duckdb.connect(':memory:') as default_db:
+    default_factor = fb.FactorBase(
+        default_db, 'cold_default', '2026-01-05', '2026-01-06',
+        stock_pool=['000001.XSHG'], data_bindings={},
+    )
+    try:
+        assert default_factor.slot_id == 'jq_ashare_local'
+        assert 'slots' not in sys.modules
+        assert 'backtest_and_analysis.time_series.evaluator' not in sys.modules
+    finally:
+        default_factor.close()
 
 cal = SessionCalendar('XSHG', '2026-01-05', '2026-01-06')
 times = cal.expected_bar_opens('2026-01-05', '5min')
@@ -463,11 +479,23 @@ with duckdb.connect(':memory:') as c:
     item = ColdFactor(c, 'cold_5m', '2026-01-05', '2026-01-05', stock_pool=['000001.XSHG'],
                       data_bindings={}, data_frequency='5min', analysis_mode='time_series',
                       label_config={'horizons': [1]})
+    assert item.slot_id == 'jq_ashare_local'
+    assert 'slots' not in sys.modules
     assert 'backtest_and_analysis' not in sys.modules
-    assert bar_bridge._BAR_FACTOR_EVALUATOR is None
-    res = item.evaluate_bar_factor()
-    assert 'backtest_and_analysis' in sys.modules
-    assert bar_bridge._BAR_FACTOR_EVALUATOR is not None
+    # Calling FactorBase.evaluate_bar_factor without an explicit evaluator fails cleanly without pulling high packages.
+    try:
+        item.evaluate_bar_factor()
+    except RuntimeError as exc:
+        assert 'evaluate_bar_factor' in str(exc)
+    else:
+        raise AssertionError('Expected RuntimeError without explicit evaluator')
+    assert 'backtest_and_analysis' not in sys.modules
+
+    from backtest_and_analysis.time_series import evaluate_bar_factor
+    from backtest_and_analysis.time_series.evaluator import _evaluate_bar_factor_snapshot
+    res = evaluate_bar_factor(item)
+    res_di = item.evaluate_bar_factor(evaluator=_evaluate_bar_factor_snapshot)
+    pd.testing.assert_frame_equal(res.per_bar_labels, res_di.per_bar_labels)
     valid = res.per_bar_labels.loc[res.per_bar_labels['status'] == 'valid']
     assert len(valid) == 47
     assert np.isclose(valid.iloc[0]['entry_price'], bars.iloc[1]['open'])
@@ -479,8 +507,6 @@ with duckdb.connect(':memory:') as c:
 
     spec = populate(conn, future=True, days=1)
     item = factor(conn, spec)
-    expected = item.evaluate_bar_factor().per_bar_labels
-
-    monkeypatch.setattr(bar_bridge, '_BAR_FACTOR_EVALUATOR', None)
-    actual = item.evaluate_bar_factor().per_bar_labels
+    expected = evaluate_bar_factor(item).per_bar_labels
+    actual = item.evaluate_bar_factor(evaluator=ts_evaluator._evaluate_bar_factor_snapshot).per_bar_labels
     pd.testing.assert_frame_equal(actual, expected)

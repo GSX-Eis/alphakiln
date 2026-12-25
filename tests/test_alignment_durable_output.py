@@ -20,7 +20,7 @@ def load(name, path):
 
 
 def downloader():
-    return load('durable_downloader', WORK / 'scripts/alignment/download_cloud_evidence.py')
+    return load('durable_downloader', WORK / 'tools/alignment/download_cloud_evidence.py')
 
 
 

@@ -482,7 +482,7 @@ def load_factor_data(
         aux_conn = None
         pool_conn = None
         if pit_neutralization or live_dynamic_pool:
-            from slots.jq_ashare_local.aux_features import AShareAuxFeatures
+            from utils.jq_ashare_local.aux_features import AShareAuxFeatures
             from slots.jq_ashare_local.feed import PRICE_TABLES
 
             auxiliary = getattr(slot, "aux_features", None)

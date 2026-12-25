@@ -505,7 +505,7 @@ def test_nere2391_api_bar_multipool_shared_id_and_inf_adj_p_sort(tmp_path: Path)
 
 
 def _insert_pm_rows(conn: duckdb.DuckDBPyConnection, rows: list[dict[str, object]]) -> None:
-    from utils.bar_evaluation.schema import _PORTFOLIO_TABLE, _PORTFOLIO_TABLE_COLUMNS
+    from backtest_and_analysis.bar_evaluation.schema import _PORTFOLIO_TABLE, _PORTFOLIO_TABLE_COLUMNS
 
     placeholders = ", ".join(["?"] * len(_PORTFOLIO_TABLE_COLUMNS))
     conn.executemany(
@@ -633,7 +633,7 @@ def test_nere2441_tearsheet_portfolio_metrics_and_legacy_compat(tmp_path: Path) 
 
 
 def test_nere2441_full_daily_and_frequency(tmp_path: Path) -> None:
-    from utils.bar_evaluation.schema import _PORTFOLIO_TABLE_COLUMNS
+    from backtest_and_analysis.bar_evaluation.schema import _PORTFOLIO_TABLE_COLUMNS
 
     db = tmp_path / "full_freq.duckdb"
     with duckdb.connect(str(db)) as conn:
@@ -668,7 +668,7 @@ def test_nere2441_full_daily_and_frequency(tmp_path: Path) -> None:
 def test_nere2476_cb3_list_skips_portfolio_metrics_and_tearsheet_loads_on_demand(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from utils.bar_evaluation import readonly_facade as ro_facade
+    from backtest_and_analysis.bar_evaluation import readonly_facade as ro_facade
 
     db = tmp_path / "cb3_on_demand.duckdb"
     h1 = "h_cb3_a_" + "1" * 56

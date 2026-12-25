@@ -505,8 +505,8 @@ def test_contracts_package_init_is_docstring_only():
     ('utils/duckdb_results_writer.py', ('backtest_and_analysis', 'data_pipeline')),
     ('slots/declarative/slot.py', ('backtest_and_analysis',)),
     ('slots/futures/slot.py', ('backtest_and_analysis',)),
-    ('slots/jq_ashare_local/panel.py', ('backtest_and_analysis',)),
-    ('slots/jq_ashare_local/universe.py', ('backtest_and_analysis',)),
+    ('utils/jq_ashare_local/panel.py', ('slots', 'data_pipeline', 'backtest_and_analysis')),
+    ('utils/jq_ashare_local/universe.py', ('slots', 'data_pipeline', 'backtest_and_analysis')),
 ])
 def test_layer1_modules_have_no_reverse_imports(relpath, forbidden_roots):
     import ast
@@ -544,7 +544,7 @@ def test_bar_evaluation_has_no_cross_package_private_imports_and_no_layer1_scc()
     from collections import defaultdict
 
     root = Path(__file__).resolve().parents[1]
-    for path in sorted((root / 'utils/bar_evaluation').glob('*.py')):
+    for path in sorted((root / 'backtest_and_analysis/bar_evaluation').glob('*.py')):
         for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
             if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith('backtest_and_analysis'):
                 privates = [a.name for a in node.names if a.name.startswith('_')]

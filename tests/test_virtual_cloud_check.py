@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from scripts.alignment import alignment_cycle as CYCLE
-from scripts.alignment import virtual_cloud_check as MODULE
+from tools.alignment import alignment_cycle as CYCLE
+from tools.alignment import virtual_cloud_check as MODULE
 
 
 def _write(path: Path, text: str) -> Path:
@@ -396,7 +396,7 @@ def test_alignment_cycle_preflight_passes_without_global_requirements_yaml(
     """Spec-First #3/#5 (I5): alignment_cycle preflight runs end-to-end with zero config/factors/requirements.yaml dependency."""
     import ast as _ast
     import sys as _sys
-    from scripts.alignment import static_code_review as STATIC_REVIEW
+    from tools.alignment import static_code_review as STATIC_REVIEW
     from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
 
     real_repo = Path(__file__).resolve().parents[1]
@@ -417,7 +417,7 @@ def test_alignment_cycle_preflight_passes_without_global_requirements_yaml(
         seen_commands[name] = list(command)
         log_path = output_dir / f"{name}.log"
         log_path.write_text("$ " + " ".join(command) + "\n", encoding="utf-8")
-        argv = command[2:]
+        argv = command[3:] if len(command) >= 3 and command[1] == "-m" else command[2:]
         if name == "static_review":
             monkeypatch.setattr(_sys, "argv", ["static_code_review.py", *argv])
             try:
@@ -473,7 +473,7 @@ def test_alignment_cycle_falls_back_to_source_when_valid_override_lacks_factor(
 ) -> None:
     """Gate 1 R1 #4 (I5): valid explicit --requirements lacking target factor falls back to source in both build and virtual_cloud."""
     import sys as _sys
-    from scripts.alignment import static_code_review as STATIC_REVIEW
+    from tools.alignment import static_code_review as STATIC_REVIEW
     from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
 
     real_repo = Path(__file__).resolve().parents[1]
@@ -488,7 +488,7 @@ def test_alignment_cycle_falls_back_to_source_when_valid_override_lacks_factor(
     def run_in_process(name, command, output_dir, finalize=None):
         log_path = output_dir / f"{name}.log"
         log_path.write_text("$ " + " ".join(command) + "\n", encoding="utf-8")
-        argv = command[2:]
+        argv = command[3:] if len(command) >= 3 and command[1] == "-m" else command[2:]
         if name == "static_review":
             monkeypatch.setattr(_sys, "argv", ["static_code_review.py", *argv])
             try:

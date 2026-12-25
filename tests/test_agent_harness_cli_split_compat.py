@@ -395,7 +395,7 @@ def test_cli_help_and_market_db_errors_omit_internal_scheme_b_jargon(
 
 
 def test_cli_alignment_run_accepts_optional_requirements_and_forwards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from scripts.alignment import alignment_cycle
+    from tools.alignment import alignment_cycle
     from tools.agent_harness import alignment
 
     parser = cli.build_parser()

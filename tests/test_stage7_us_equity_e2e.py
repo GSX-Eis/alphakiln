@@ -13,10 +13,10 @@ def _json(path, data):
     path.write_text(json.dumps(data, sort_keys=True, allow_nan=False), encoding='utf-8')
     return path
 from tools.agent_harness.cli import main
-from utils.bar_evaluation import query_bar_evaluation_detail
+from backtest_and_analysis.bar_evaluation import query_bar_evaluation_detail
 from utils.market_db import load_market_db_profile_yaml
 from utils.market_db.identity import market_db_identity
-from utils.market_db.research import open_research_slot
+from slots.research import open_research_slot
 from utils.market_factor import MarketFactorValueStore
 from utils.session_calendar import SessionCalendar
 from utils.slots import ExecutionProfile, ProviderConfig, SlotConfig

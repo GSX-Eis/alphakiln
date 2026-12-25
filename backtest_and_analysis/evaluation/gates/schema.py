@@ -537,7 +537,7 @@ def _try_verifiable_daily_calendars(payload: Mapping[str, Any]) -> tuple[list[An
     cal_id = payload.get("calendar_identity")
     if not isinstance(cal_id, Mapping) or not cal_id or cal_id.get("view") not in ("ETH", "RTH"):
         return None
-    from utils.bar_evaluation.grid_validation import BarEvaluationIntegrityError, matching_calendars
+    from backtest_and_analysis.bar_evaluation.grid_validation import BarEvaluationIntegrityError, matching_calendars
 
     try:
         calendars = matching_calendars(
@@ -581,7 +581,7 @@ def _resolve_bar_daily_grid(
     view = cal_id["view"]
 
     import pandas as pd
-    from utils.bar_evaluation.grid_validation import BarEvaluationIntegrityError, matching_calendars
+    from backtest_and_analysis.bar_evaluation.grid_validation import BarEvaluationIntegrityError, matching_calendars
 
     try:
         calendars = matching_calendars({**payload, "data_identity": payload["data_identity"] if isinstance(payload.get("data_identity"), Mapping) else {}})

@@ -24,11 +24,11 @@ from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
 from market_db_samples import declare_market_db, market_profile
 from slots.jq_ashare_local import build_jq_ashare_local
 from tools.agent_harness import cli
-from utils.bar_evaluation import query_bar_evaluation_detail
+from backtest_and_analysis.bar_evaluation import query_bar_evaluation_detail
 from utils.factor_base import FactorBase
 from utils.market_db import MarketDbProfileError, adopt_market_db_sidecar, init_market_db, load_market_db_profile_yaml
 from utils.market_db.identity import market_db_identity, slot_market_db_identity
-from utils.market_db.research import open_research_slot
+from slots.research import open_research_slot
 from utils.market_factor import (
     MarketFactorValueStore,
     build_identity_record,

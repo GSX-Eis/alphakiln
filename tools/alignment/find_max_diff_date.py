@@ -6,8 +6,7 @@ import sys
 
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.alignment.compare_factors import (
+from tools.alignment.compare_factors import (
     compare_single_factor, load_cloud_data, load_local_data,
 )
 

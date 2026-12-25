@@ -13,9 +13,9 @@ from utils.bars.catalog import table_exists
 from utils.contracts.bar_contracts import _utc
 from utils.dynamic_stock_pool import DynamicStockPoolManager, StockFilter
 from utils.session_calendar import SessionCalendar
-from utils.slots import InstrumentSpec
+from utils.slots.contracts import InstrumentSpec
 
-from .feed import PRICE_TABLES, local_day
+from .panel import PRICE_TABLES, local_day
 
 
 @dataclass(frozen=True)

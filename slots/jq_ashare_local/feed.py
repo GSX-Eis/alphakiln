@@ -27,23 +27,12 @@ from utils.price_adjustment import (
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import Frequency
 
-from .panel import TIMEZONE
+from utils.jq_ashare_local.panel import BAR_KEYS, PRICE_TABLES, TIMEZONE, local_day, table_columns
 
 
-PRICE_TABLES = {'1d': 'price_data_daily', '5min': 'price_data_5m'}
 _FIELDS = ('open', 'high', 'low', 'close', 'volume', 'money', 'factor',
            'pre_close', 'avg', 'high_limit', 'low_limit', 'paused')
 _REQUIRED_FIELDS = {'open', 'high', 'low', 'close', 'volume', 'factor'}
-BAR_KEYS = ['instrument_id', 'timestamp_utc', 'session_id']
-
-
-def table_columns(connection: duckdb.DuckDBPyConnection, table: str) -> dict[str, str]:
-    return {name: dtype for name, dtype, *_ in
-            connection.execute(f'DESCRIBE {identifier(table)}').fetchall()}
-
-
-def local_day(timestamp: pd.Timestamp) -> pd.Timestamp:
-    return timestamp.tz_convert(TIMEZONE).tz_localize(None).normalize()
 
 
 def _empty_bars() -> pd.DataFrame:
@@ -114,6 +103,13 @@ class AShareBarFeed:
     @property
     def supports_prefix_pit_slice(self) -> bool:
         return False
+
+    @property
+    def uses_legacy_daily_evaluation_conventions(self) -> bool:
+        return True
+
+    def daily_evaluation_feed(self) -> AShareBarFeed:
+        return AShareDailyEvaluationFeed(self)
 
     @staticmethod
     def _frequency(frequency: Frequency) -> Frequency:
@@ -227,6 +223,9 @@ class AShareDailyEvaluationFeed(AShareBarFeed):
         self.source_table = source_table
         self.date_column = date_column
         self.instrument_column = instrument_column
+
+    def daily_evaluation_feed(self) -> AShareDailyEvaluationFeed:
+        return self
 
     def _read_raw_daily_close(
         self, instruments: Sequence[str], start_day: date, end_day: date,

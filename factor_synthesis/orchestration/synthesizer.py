@@ -424,9 +424,8 @@ class FactorSynthesizer:
         from slots import is_native_slot_provider
 
         if self._market_db is not None:
-            from utils.market_db.research import (
-                open_research_slot, synthesis_market_db_paths,
-            )
+            from slots.research import open_research_slot
+            from utils.market_db.research import synthesis_market_db_paths
 
             self._declared_market_db, _ = synthesis_market_db_paths(self.config)
             with open_research_slot(
@@ -675,7 +674,7 @@ class FactorSynthesizer:
 
     def _build_slot_for_conn(self, get_conn_fn):
         if getattr(self, "_market_db", None) is not None:
-            from utils.market_db.research import open_research_slot
+            from slots.research import open_research_slot
 
             with open_research_slot(
                 self._market_db, self._slot_config_obj, self._slot_base_dir,
@@ -3172,9 +3171,11 @@ class FactorSynthesizer:
             self.config.get("output_settings", {}).get("diagnostics_output_dir", "")
         ).expanduser()
         run_dir = execution_dir.parent
-        script = self._repo_root() / (
-            "scripts/wind_micro/diagnose_en_lambdarank_rerank.py"
-        )
+        script = Path(
+            top_k.get("local_reranker_script")
+            or os.environ.get("ALPHAKILN_LOCAL_RERANKER_SCRIPT")
+            or (self._repo_root() / ".local_extensions" / "diagnose_en_lambdarank_rerank.py")
+        ).expanduser()
         output_dir = execution_dir / "local_reranker" / profile
         command = [
             sys.executable,

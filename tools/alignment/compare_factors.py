@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Compare cloud values with a frozen CSV or an exact output artifact binding.
 
-Run from the execution repository, for example:
-    python scripts/alignment/compare_factors.py --factor F \
+Run via module entrypoint, for example:
+    python -m tools.alignment.compare_factors --factor F \
         --cloud-csv cloud.csv --local-csv frozen_local.csv
-    python scripts/alignment/compare_factors.py --factor F \
+    python -m tools.alignment.compare_factors --factor F \
         --cloud-csv cloud.csv --data-bindings bindings.json --local-factor F_pool
 """
 
@@ -18,8 +18,6 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 from scipy import stats
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 def load_cloud_data(csv_path: str, factor_name: str) -> pd.DataFrame:
