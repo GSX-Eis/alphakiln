@@ -60,12 +60,14 @@ class DropTopKResult:
     dropped_event_ids: tuple[str, ...]; ranked_events: tuple[EventAttribution, ...]
     dropped_pnl: float; baseline_metrics: PortfolioMetrics; adjusted_metrics: PortfolioMetrics
     window_start: str | None = None; window_end: str | None = None
+    warnings: tuple[str, ...] = ()
     def to_dict(self) -> dict[str, Any]:
         return {
             "mode": self.mode, "k": self.k, "total_events": self.total_events,
             "dropped_event_ids": list(self.dropped_event_ids), "ranked_events": [e.to_dict() for e in self.ranked_events],
             "dropped_pnl": self.dropped_pnl, "baseline_metrics": self.baseline_metrics.to_dict(),
             "adjusted_metrics": self.adjusted_metrics.to_dict(), "window_start": self.window_start, "window_end": self.window_end,
+            "warnings": list(self.warnings),
         }
 
 
@@ -398,6 +400,7 @@ def analyze_drop_top_k(
     base_pm = compute_record_metrics(win_rec, verified_fill_sessions=base_vmap, **m_kw)
     dropped_pnl = _nz(math.fsum(e.event_pnl for e in dropped))
 
+    warnings_list: list[str] = []
     if mode == "attribution":
         drop_set = set(expected_ids)
         base_daily: dict[str, list[float]] = {}
@@ -411,6 +414,16 @@ def analyze_drop_top_k(
         adj_pos = _adjust_positions(win_rec.daily_positions, sorted(base_daily), [it for eid in expected_ids for it in accs[eid]["deltas"]])
         adj_rec = ExecutionRecord(win_rec.metadata, adj_fills, adj_pos, win_rec.equity, win_rec.costs, win_rec.cashflows)
         adj_pm = compute_record_metrics(adj_rec, verified_daily_pnl=adj_daily if win_rec.equity.num_rows else None, verified_fill_sessions=adj_vmap, **m_kw)
+        if multi_day := sorted(e.event_id for e in ranked if e.fill_count > 0 and e.start_session != e.end_session):
+            warnings_list.append(
+                f"multi_day_mtm: post-hoc attribution realizes price PnL on closing fills only for multi-day event(s) "
+                f"{multi_day}; intermediate session MTM is not removed (use mode='counterfactual_rerun' for exact path)."
+            )
+        if unclosed := sorted(e.event_id for e in ranked if not e.is_closed):
+            warnings_list.append(
+                f"unclosed_events: post-hoc attribution omits unrealized MTM PnL for unclosed event(s) "
+                f"{unclosed}; ranking and adjusted metrics are approximate (use mode='counterfactual_rerun' for exact path)."
+            )
     else:
         assert counterfactual_record is not None
         cf_win, cf_sessions = _slice_record(counterfactual_record, session_calendar=session_calendar, bar_frequency=bar_frequency, verified_fill_sessions=None, start=w_start, end=w_end)
@@ -427,29 +440,38 @@ def analyze_drop_top_k(
                 raise ValueError(f"mode='counterfactual_rerun' requires stable fills.spread_group_id or fill_event_map; auto round-trip events {unverified} are only supported in mode='attribution'")
         cf_vmap = dict(zip(cf_win.fills["fill_id"].to_pylist(), cf_sessions)) if cf_win.fills.num_rows else None
         adj_pm = compute_record_metrics(cf_win, verified_fill_sessions=cf_vmap, **m_kw)
-    return DropTopKResult(mode, k, len(ranked), expected_ids, tuple(ranked), dropped_pnl, base_pm, adj_pm, w_start, w_end)
+    return DropTopKResult(mode, k, len(ranked), expected_ids, tuple(ranked), dropped_pnl, base_pm, adj_pm, w_start, w_end, tuple(warnings_list))
 
 
 def _align_returns(
     source: ExecutionRecord | pd.Series, *, label: str, session_calendar: SessionCalendar,
-    expected_dates: list[str], capital_base: float | None,
+    expected_dates: list[str], capital_base: float | None, rebalance: RebalanceRule = "daily",
+    start_date: str | None = None, end_date: str | None = None,
 ) -> np.ndarray:
     expected_set = set(expected_dates)
+    cap = _check_finite(capital_base, f"{label}_capital_base", positive=True) if capital_base is not None else None
     if isinstance(source, ExecutionRecord):
         if source.metadata.calendar_id is not None and source.metadata.calendar_id != session_calendar.calendar_id:
             raise ValueError(f"{label} calendar_id mismatch: {source.metadata.calendar_id!r} != {session_calendar.calendar_id!r}")
         eq = source.equity
-        if capital_base is not None:
-            cap = _check_finite(capital_base, f"{label}_capital_base", positive=True)
-        elif eq.num_rows > 0:
-            cap = _check_finite(float(eq["equity"][0].as_py()) - float(eq["pnl"][0].as_py()), f"{label}_capital_base", positive=True)
-        else:
-            raise ValueError(f"{label}: empty equity requires explicit {label}_capital_base")
+        if eq.num_rows == 0:
+            if cap is None:
+                raise ValueError(f"{label}: empty equity requires explicit {label}_capital_base")
+            return np.full(len(expected_dates), np.nan, dtype=np.float64)
         has_clock = hasattr(session_calendar, "_intervals")
-        by_date: dict[str, list[float]] = {}
-        for raw_ts, d, p in zip(eq["timestamp_utc"].to_pylist(), eq["session_date"].to_pylist(), eq["pnl"].to_pylist()):
-            if d not in expected_set or not math.isfinite(float(p)):
-                raise ValueError(f"{label} invalid session_date/pnl ({d!r}, {p!r}) for {session_calendar.calendar_id!r}")
+        eq_ts_ns = eq["timestamp_utc"].cast(_TS_UTC).cast(pa.int64()).to_numpy(zero_copy_only=False)
+        by_date: dict[str, list[tuple[int, int, float, float]]] = {}
+        for idx, (raw_ts, t_ns, d, raw_e, raw_p) in enumerate(zip(
+            eq["timestamp_utc"].to_pylist(), eq_ts_ns, eq["session_date"].to_pylist(),
+            eq["equity"].to_pylist(), eq["pnl"].to_pylist(),
+        )):
+            if (start_date is not None and d < start_date) or (end_date is not None and d > end_date):
+                continue
+            p_f, e_f = float(raw_p), float(raw_e)
+            if d not in expected_set or not math.isfinite(p_f):
+                raise ValueError(f"{label} invalid session_date/pnl ({d!r}, {raw_p!r}) for {session_calendar.calendar_id!r}")
+            if rebalance == "buy_and_hold" and not math.isfinite(e_f):
+                raise ValueError(f"{label} non-finite equity ({raw_e!r}) on session {d!r}")
             if has_clock:
                 owners = set()
                 for freq in ("1d", None):
@@ -460,28 +482,86 @@ def _align_returns(
                         pass
                 if d not in owners:
                     raise ValueError(f"{label} equity.timestamp_utc {raw_ts!r} does not belong to session_date {d!r} in {session_calendar.calendar_id!r}")
-            by_date.setdefault(d, []).append(float(p))
-        return pd.Series({d: math.fsum(vs) / cap for d, vs in by_date.items()}, dtype=np.float64).reindex(expected_dates).to_numpy(dtype=np.float64)
+            by_date.setdefault(d, []).append((int(t_ns), idx, e_f, p_f))
+        if not by_date:
+            if cap is None:
+                raise ValueError(f"{label}: empty equity in window requires explicit {label}_capital_base")
+            return np.full(len(expected_dates), np.nan, dtype=np.float64)
+        if rebalance == "daily":
+            if cap is None:
+                first_row = min(by_date[min(by_date)], key=lambda r: (r[0], r[1]))
+                cap = _check_finite(first_row[2] - first_row[3], f"{label}_capital_base", positive=True)
+            return pd.Series(
+                {d: math.fsum(r[3] for r in rows) / cap for d, rows in by_date.items()}, dtype=np.float64,
+            ).reindex(expected_dates).to_numpy(dtype=np.float64)
+        # buy_and_hold: per-session opening-equity returns r_t = pnl_t / eq_{t-1}, without bridging missing sessions.
+        out = np.full(len(expected_dates), np.nan, dtype=np.float64)
+        prev_eq: float | None = None
+        shift: float | None = None
+        last_idx = len(expected_dates) - 1
+        for i, d in enumerate(expected_dates):
+            if d not in by_date:
+                prev_eq = None
+                continue
+            rows = sorted(by_date[d], key=lambda r: (r[0], r[1]))
+            raw_open = rows[0][2] - rows[0][3]
+            raw_close = rows[-1][2]
+            sess_pnl = math.fsum(r[3] for r in rows)
+            if shift is None:
+                shift = (cap - raw_open) if cap is not None else 0.0
+            open_eq = prev_eq if prev_eq is not None else (raw_open + shift)
+            close_eq = raw_close + shift
+            if not math.isfinite(open_eq) or open_eq <= 0.0:
+                raise ValueError(f"{label} non-positive or non-finite opening equity ({open_eq!r}) on session {d!r}")
+            implied_close = open_eq + sess_pnl
+            if not math.isfinite(close_eq) or not math.isfinite(implied_close):
+                raise ValueError(f"{label} non-finite closing equity on session {d!r}")
+            if close_eq < -_EPS or implied_close < -_EPS:
+                raise ValueError(f"{label} negative closing equity ({close_eq!r}) on session {d!r}")
+            is_zero_close = close_eq <= _EPS or implied_close <= _EPS
+            if is_zero_close and i < last_idx:
+                raise ValueError(f"{label} non-positive closing equity ({close_eq!r}) before final session on {d!r}")
+            ret = sess_pnl / open_eq
+            if not math.isfinite(ret):
+                raise ValueError(f"{label} non-finite return ({ret!r}) on session {d!r}")
+            out[i] = _nz(ret)
+            prev_eq = 0.0 if is_zero_close else close_eq
+        return out
 
     if not isinstance(source, pd.Series):
         raise TypeError(f"{label} must be ExecutionRecord or pandas.Series, got {type(source).__name__}")
     if (ser_cal := source.attrs.get("calendar_id")) is not None and str(ser_cal) != session_calendar.calendar_id:
         raise ValueError(f"{label} calendar_id mismatch: {ser_cal!r} != {session_calendar.calendar_id!r}")
-    norm_dates, seen = [], set()
-    for v in source.index:
+    norm_dates, keep_idx, seen = [], [], set()
+    for pos, v in enumerate(source.index):
         d_str = (
             _check_date(v, f"{label}.index") if isinstance(v, str) else
             v.strftime("%Y-%m-%d") if (isinstance(v, pd.Timestamp) and not pd.isna(v) and v.tzinfo is None and v == v.normalize()) else
             v.isoformat() if (isinstance(v, date) and not hasattr(v, "hour")) else ""
         )
-        if not d_str or d_str in seen or d_str not in expected_set:
+        if not d_str or d_str in seen:
             raise ValueError(f"{label} invalid/duplicate/non-session date {v!r} for {session_calendar.calendar_id!r}")
         seen.add(d_str)
+        if (start_date is not None and d_str < start_date) or (end_date is not None and d_str > end_date):
+            continue
+        if d_str not in expected_set:
+            raise ValueError(f"{label} invalid/duplicate/non-session date {v!r} for {session_calendar.calendar_id!r}")
         norm_dates.append(d_str)
-    vals = pd.to_numeric(source, errors="raise").to_numpy(dtype=np.float64, copy=True)
+        keep_idx.append(pos)
+    vals = pd.to_numeric(source.iloc[keep_idx], errors="raise").to_numpy(dtype=np.float64, copy=True) if keep_idx else np.array([], dtype=np.float64)
     if bool(np.isinf(vals).any()):
         raise ValueError(f"{label} contains non-finite (+/-inf) return values")
-    return pd.Series(vals, index=norm_dates, dtype=np.float64).reindex(expected_dates).to_numpy(dtype=np.float64)
+    out = pd.Series(vals, index=norm_dates, dtype=np.float64).reindex(expected_dates).to_numpy(dtype=np.float64)
+    if rebalance == "buy_and_hold":
+        last_idx = len(expected_dates) - 1
+        for i, (d, r_val) in enumerate(zip(expected_dates, out)):
+            if not math.isfinite(float(r_val)):
+                continue
+            if float(r_val) < -1.0 - _EPS:
+                raise ValueError(f"{label} return ({r_val!r}) implies negative equity on session {d!r}")
+            if float(r_val) <= -1.0 + _EPS and i < last_idx:
+                raise ValueError(f"{label} return ({r_val!r}) implies non-positive equity before final session on {d!r}")
+    return out
 
 def _blend_returns(r_base: np.ndarray, r_cand: np.ndarray, *, w_base: float, w_cand: float, rebalance: RebalanceRule) -> np.ndarray:
     if rebalance == "daily":
@@ -505,17 +585,37 @@ def compute_delta_sharpe(
     w_base: float = 0.0, w_cand: float = 1.0, rebalance: RebalanceRule = "daily",
     missing_policy: MissingPolicy = "propagate_nan",
 ) -> DeltaSharpeResult:
-    """Compute ``ΔSR = SR(blended) - SR(benchmark)`` on one frozen declarative calendar axis."""
+    """Compute ``ΔSR = SR(blended) - SR(benchmark)`` on one frozen declarative calendar axis.
+
+    Return basis by ``rebalance``:
+    - ``daily``: ``ExecutionRecord`` uses fixed-capital daily returns ``sum(pnl_t) / capital_base``
+      (defaulting to ``equity_0 - pnl_0``); ``pd.Series`` inputs are used directly as daily returns.
+    - ``buy_and_hold``: ``ExecutionRecord`` aggregates per-session PnL and divides by prior valid
+      closing equity (opening session derived from ``equity_0 - pnl_0``; explicit ``*_capital_base``
+      rebases the window equity path by ``capital_base - (equity_0 - pnl_0)``), without bridging
+      missing sessions; ``pd.Series`` inputs are treated directly as per-session period returns.
+      Both ``candidate`` and ``benchmark`` use the identical basis before blending.
+    """
     if not isinstance(session_calendar, SessionCalendar):
         raise TypeError(f"session_calendar must be a SessionCalendar, got {type(session_calendar).__name__}")
     wb, wc = _check_finite(w_base, "w_base"), _check_finite(w_cand, "w_cand")
     if (wb == 0.0 and wc == 0.0) or rebalance not in ("daily", "buy_and_hold") or missing_policy not in ("propagate_nan", "raise", "pairwise"):
         raise ValueError(f"Invalid weights/rebalance/missing_policy: ({wb}, {wc}, {rebalance!r}, {missing_policy!r})")
+    s_date = _check_date(start_date, "start_date") if start_date is not None else None
+    e_date = _check_date(end_date, "end_date") if end_date is not None else None
+    if s_date is not None and e_date is not None and s_date > e_date:
+        raise ValueError(f"start_date ({s_date}) must be <= end_date ({e_date})")
 
-    expected_dates = [ts.strftime("%Y-%m-%d") for ts in session_calendar.sessions(start_date, end_date)]
+    expected_dates = [ts.strftime("%Y-%m-%d") for ts in session_calendar.sessions(s_date, e_date)]
     ann_days = float(calendar_annual_sessions(session_calendar))
-    cand_arr = _align_returns(candidate, label="candidate", session_calendar=session_calendar, expected_dates=expected_dates, capital_base=candidate_capital_base)
-    bench_arr = _align_returns(benchmark, label="benchmark", session_calendar=session_calendar, expected_dates=expected_dates, capital_base=benchmark_capital_base)
+    cand_arr = _align_returns(
+        candidate, label="candidate", session_calendar=session_calendar, expected_dates=expected_dates,
+        capital_base=candidate_capital_base, rebalance=rebalance, start_date=s_date, end_date=e_date,
+    )
+    bench_arr = _align_returns(
+        benchmark, label="benchmark", session_calendar=session_calendar, expected_dates=expected_dates,
+        capital_base=benchmark_capital_base, rebalance=rebalance, start_date=s_date, end_date=e_date,
+    )
     cand_missing = tuple(d for d, ok in zip(expected_dates, np.isfinite(cand_arr)) if not ok)
     bench_missing = tuple(d for d, ok in zip(expected_dates, np.isfinite(bench_arr)) if not ok)
     valid_both = np.isfinite(cand_arr) & np.isfinite(bench_arr)
@@ -528,10 +628,10 @@ def compute_delta_sharpe(
     bah_gap = rebalance == "buy_and_hold" and ((wb != 0.0 and bool(bench_missing)) or (wc != 0.0 and bool(cand_missing)))
     use_pw = missing_policy == "pairwise" and has_missing and not bah_gap
     c_u, b_u = (cand_arr[valid_both], bench_arr[valid_both]) if use_pw else (cand_arr, bench_arr)
-    bl_u = _blend_returns(b_u, c_u, w_base=wb, w_cand=wc, rebalance=rebalance) if use_pw else blend_arr
+    bl_u = blend_arr[valid_both] if use_pw else blend_arr
     cand_sr = None if (not use_pw and cand_missing) else _sharpe(c_u, ann_days)
     bench_sr = None if (not use_pw and bench_missing) else _sharpe(b_u, ann_days)
-    blend_sr = None if (bah_gap or (not use_pw and bool(np.any(~np.isfinite(bl_u))))) else _sharpe(bl_u, ann_days)
+    blend_sr = None if (bah_gap or bool(np.any(~np.isfinite(bl_u)))) else _sharpe(bl_u, ann_days)
     delta_sr = None if (blend_sr is None or bench_sr is None) else float(blend_sr - bench_sr)
     status = "missing_observations" if ((missing_policy == "propagate_nan" and has_missing) or bah_gap) else (("ok_pairwise_excluded_missing" if has_missing else "ok") if delta_sr is not None else "insufficient_variance")
 
