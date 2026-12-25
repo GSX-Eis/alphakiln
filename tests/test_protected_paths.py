@@ -1702,6 +1702,29 @@ def test_cb7_r1_p0_pinned_tree_carried_file_ids_and_win32_no_share_delete(
     assert disp == 3 and (flags & 0x02200000) == 0x02200000  # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
     assert ("os.close", fake_fd) in calls and not any(c[0] == "CloseHandle" for c in calls)
 
+    # NERE-3259: anchor root (path.parent == path) is exempt from fstat link rejection without instantiating Path(...),
+    # while a non-root directory carrying a mount-point reparse tag is still rejected and its fd is closed.
+    root_dir = Path(pin_dir.anchor)
+    reparse_tag = 0xA0000003
+    link_fst = SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_dev=big_dev, st_ino=big_ino, st_reparse_tag=reparse_tag)
+    calls.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(pp.os, "name", "nt")
+        mp.setattr(pp, "_WIN_LINK_REPARSE_TAGS", frozenset({reparse_tag}))
+        mp.setattr(ctypes, "WinDLL", lambda *_a, **_kw: fake_k32, raising=False)
+        mp.setattr(ctypes, "wintypes", fake_wt, raising=False)
+        mp.setitem(sys.modules, "msvcrt", fake_msvcrt)
+        mp.setattr(pp.os, "fstat", lambda fd: link_fst if fd == fake_fd else real_fstat(fd))
+        mp.setattr(pp.os, "lstat", lambda p: fake_st if os.fspath(p) in (os.fspath(root_dir), os.fspath(pin_dir)) else real_lstat(p))
+        mp.setattr(pp.os, "close", lambda fd: calls.append(("os.close", fd)) if fd == fake_fd else real_close(fd))
+        with pp.pin_directory_path(root_dir, expected=(big_dev, big_ino), label="win_root") as (hid, verify_fn):
+            verify_fn()
+            assert hid == (big_dev, big_ino)
+        with pytest.raises(ValueError, match="symlink not allowed"):
+            with pp.pin_directory_path(pin_dir, expected=(big_dev, big_ino), label="win_pin"):
+                pass
+    assert calls.count(("os.close", fake_fd)) == 2
+
     # open_osfhandle failure closes the raw Win32 handle without leaking.
     calls.clear()
     bad_msvcrt = SimpleNamespace(open_osfhandle=lambda *_a: (_ for _ in ()).throw(OSError("osfhandle failed")))

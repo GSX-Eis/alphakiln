@@ -387,7 +387,7 @@ def _win32_pin_dir(
     def _read_hid() -> tuple[int, int]:
         fst = os.fstat(fd)
         if not stat.S_ISDIR(fst.st_mode): raise ValueError(f"{label} handle is not a directory: {path.name!r}")
-        if path != Path(path.anchor) and is_link_stat(fst): raise ValueError(f"{label} symlink not allowed: {path.name!r}")
+        if path.parent != path and is_link_stat(fst): raise ValueError(f"{label} symlink not allowed: {path.name!r}")
         return (fst.st_dev, fst.st_ino)
 
     try:
