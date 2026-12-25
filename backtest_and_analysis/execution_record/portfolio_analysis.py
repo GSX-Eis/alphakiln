@@ -362,6 +362,45 @@ def _adjust_fills(fills: pa.Table, fill_sessions: Sequence[str], fill_legs: Sequ
     return (pa.Table.from_pylist(keep_rows, schema=schema), vmap) if keep_rows else (pa.Table.from_arrays([pa.array([], type=f.type) for f in schema], schema=schema), None)
 
 
+def _attribution_warnings(
+    accs: Mapping[str, Mapping[str, Any]], all_sessions: Sequence[str], window_start: str | None,
+) -> tuple[str, ...]:
+    multi_day: list[str] = []
+    unclosed: list[str] = []
+    for eid in sorted(accs):
+        by_inst_sess: dict[str, dict[str, list[float]]] = {}
+        for sess, inst, dq in accs[eid]["deltas"]:
+            by_inst_sess.setdefault(inst, {}).setdefault(sess, []).append(dq)
+        has_carry_in, is_open = False, False
+        for sess_map in by_inst_sess.values():
+            pos = 0.0
+            for s in all_sessions:
+                if abs(pos) > _EPS and (window_start is None or s >= window_start):
+                    has_carry_in = True
+                if dqs := sess_map.get(s):
+                    pos = math.fsum((pos, *dqs))
+                    if abs(pos) <= _EPS:
+                        pos = 0.0
+            if abs(pos) > _EPS:
+                is_open = True
+        if has_carry_in:
+            multi_day.append(eid)
+        if is_open:
+            unclosed.append(eid)
+    warnings_list: list[str] = []
+    if multi_day:
+        warnings_list.append(
+            f"multi_day_mtm: post-hoc attribution realizes price PnL on closing fills only for multi-day event(s) "
+            f"{multi_day}; intermediate session MTM is not removed (use mode='counterfactual_rerun' for exact path)."
+        )
+    if unclosed:
+        warnings_list.append(
+            f"unclosed_events: post-hoc attribution omits unrealized MTM PnL for unclosed event(s) "
+            f"{unclosed}; ranking and adjusted metrics are approximate (use mode='counterfactual_rerun' for exact path)."
+        )
+    return tuple(warnings_list)
+
+
 def analyze_drop_top_k(
     record: ExecutionRecord, *, k: int, book: float, capital_base: float,
     mode: DropTopKMode = "attribution", counterfactual_record: ExecutionRecord | None = None,
@@ -400,7 +439,7 @@ def analyze_drop_top_k(
     base_pm = compute_record_metrics(win_rec, verified_fill_sessions=base_vmap, **m_kw)
     dropped_pnl = _nz(math.fsum(e.event_pnl for e in dropped))
 
-    warnings_list: list[str] = []
+    warnings: tuple[str, ...] = ()
     if mode == "attribution":
         drop_set = set(expected_ids)
         base_daily: dict[str, list[float]] = {}
@@ -414,16 +453,8 @@ def analyze_drop_top_k(
         adj_pos = _adjust_positions(win_rec.daily_positions, sorted(base_daily), [it for eid in expected_ids for it in accs[eid]["deltas"]])
         adj_rec = ExecutionRecord(win_rec.metadata, adj_fills, adj_pos, win_rec.equity, win_rec.costs, win_rec.cashflows)
         adj_pm = compute_record_metrics(adj_rec, verified_daily_pnl=adj_daily if win_rec.equity.num_rows else None, verified_fill_sessions=adj_vmap, **m_kw)
-        if multi_day := sorted(e.event_id for e in ranked if e.fill_count > 0 and e.start_session != e.end_session):
-            warnings_list.append(
-                f"multi_day_mtm: post-hoc attribution realizes price PnL on closing fills only for multi-day event(s) "
-                f"{multi_day}; intermediate session MTM is not removed (use mode='counterfactual_rerun' for exact path)."
-            )
-        if unclosed := sorted(e.event_id for e in ranked if not e.is_closed):
-            warnings_list.append(
-                f"unclosed_events: post-hoc attribution omits unrealized MTM PnL for unclosed event(s) "
-                f"{unclosed}; ranking and adjusted metrics are approximate (use mode='counterfactual_rerun' for exact path)."
-            )
+        all_sessions = sorted({*prefix_rec.equity["session_date"].to_pylist(), *(s for a in accs.values() for s, _, _ in a["deltas"])})
+        warnings = _attribution_warnings(accs, all_sessions, w_start)
     else:
         assert counterfactual_record is not None
         cf_win, cf_sessions = _slice_record(counterfactual_record, session_calendar=session_calendar, bar_frequency=bar_frequency, verified_fill_sessions=None, start=w_start, end=w_end)
@@ -440,7 +471,7 @@ def analyze_drop_top_k(
                 raise ValueError(f"mode='counterfactual_rerun' requires stable fills.spread_group_id or fill_event_map; auto round-trip events {unverified} are only supported in mode='attribution'")
         cf_vmap = dict(zip(cf_win.fills["fill_id"].to_pylist(), cf_sessions)) if cf_win.fills.num_rows else None
         adj_pm = compute_record_metrics(cf_win, verified_fill_sessions=cf_vmap, **m_kw)
-    return DropTopKResult(mode, k, len(ranked), expected_ids, tuple(ranked), dropped_pnl, base_pm, adj_pm, w_start, w_end, tuple(warnings_list))
+    return DropTopKResult(mode, k, len(ranked), expected_ids, tuple(ranked), dropped_pnl, base_pm, adj_pm, w_start, w_end, warnings)
 
 
 def _align_returns(
@@ -449,10 +480,10 @@ def _align_returns(
     start_date: str | None = None, end_date: str | None = None,
 ) -> np.ndarray:
     expected_set = set(expected_dates)
-    cap = _check_finite(capital_base, f"{label}_capital_base", positive=True) if capital_base is not None else None
     if isinstance(source, ExecutionRecord):
         if source.metadata.calendar_id is not None and source.metadata.calendar_id != session_calendar.calendar_id:
             raise ValueError(f"{label} calendar_id mismatch: {source.metadata.calendar_id!r} != {session_calendar.calendar_id!r}")
+        cap = _check_finite(capital_base, f"{label}_capital_base", positive=True) if capital_base is not None else None
         eq = source.equity
         if eq.num_rows == 0:
             if cap is None:
@@ -465,7 +496,7 @@ def _align_returns(
             eq["timestamp_utc"].to_pylist(), eq_ts_ns, eq["session_date"].to_pylist(),
             eq["equity"].to_pylist(), eq["pnl"].to_pylist(),
         )):
-            if (start_date is not None and d < start_date) or (end_date is not None and d > end_date):
+            if rebalance == "buy_and_hold" and ((start_date is not None and d < start_date) or (end_date is not None and d > end_date)):
                 continue
             p_f, e_f = float(raw_p), float(raw_e)
             if d not in expected_set or not math.isfinite(p_f):
@@ -489,8 +520,7 @@ def _align_returns(
             return np.full(len(expected_dates), np.nan, dtype=np.float64)
         if rebalance == "daily":
             if cap is None:
-                first_row = min(by_date[min(by_date)], key=lambda r: (r[0], r[1]))
-                cap = _check_finite(first_row[2] - first_row[3], f"{label}_capital_base", positive=True)
+                cap = _check_finite(float(eq["equity"][0].as_py()) - float(eq["pnl"][0].as_py()), f"{label}_capital_base", positive=True)
             return pd.Series(
                 {d: math.fsum(r[3] for r in rows) / cap for d, rows in by_date.items()}, dtype=np.float64,
             ).reindex(expected_dates).to_numpy(dtype=np.float64)
@@ -513,6 +543,11 @@ def _align_returns(
             close_eq = raw_close + shift
             if not math.isfinite(open_eq) or open_eq <= 0.0:
                 raise ValueError(f"{label} non-positive or non-finite opening equity ({open_eq!r}) on session {d!r}")
+            for j, (_, _, r_eq, _) in enumerate(rows):
+                adj_eq = r_eq + shift
+                is_final_row = i == last_idx and j == len(rows) - 1
+                if not math.isfinite(adj_eq) or adj_eq < -_EPS or (adj_eq <= _EPS and not is_final_row):
+                    raise ValueError(f"{label} non-positive or non-finite equity ({adj_eq!r}) on session {d!r}")
             implied_close = open_eq + sess_pnl
             if not math.isfinite(close_eq) or not math.isfinite(implied_close):
                 raise ValueError(f"{label} non-finite closing equity on session {d!r}")
@@ -539,13 +574,13 @@ def _align_returns(
             v.strftime("%Y-%m-%d") if (isinstance(v, pd.Timestamp) and not pd.isna(v) and v.tzinfo is None and v == v.normalize()) else
             v.isoformat() if (isinstance(v, date) and not hasattr(v, "hour")) else ""
         )
-        if not d_str or d_str in seen:
+        if not d_str:
+            raise ValueError(f"{label} invalid/duplicate/non-session date {v!r} for {session_calendar.calendar_id!r}")
+        if rebalance == "buy_and_hold" and ((start_date is not None and d_str < start_date) or (end_date is not None and d_str > end_date)):
+            continue
+        if d_str in seen or d_str not in expected_set:
             raise ValueError(f"{label} invalid/duplicate/non-session date {v!r} for {session_calendar.calendar_id!r}")
         seen.add(d_str)
-        if (start_date is not None and d_str < start_date) or (end_date is not None and d_str > end_date):
-            continue
-        if d_str not in expected_set:
-            raise ValueError(f"{label} invalid/duplicate/non-session date {v!r} for {session_calendar.calendar_id!r}")
         norm_dates.append(d_str)
         keep_idx.append(pos)
     vals = pd.to_numeric(source.iloc[keep_idx], errors="raise").to_numpy(dtype=np.float64, copy=True) if keep_idx else np.array([], dtype=np.float64)

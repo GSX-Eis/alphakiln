@@ -1316,9 +1316,9 @@ def test_drop_top_k_attribution_warnings_contract(scenario: str) -> None:
         assert res_cf.warnings == ()
     elif scenario == "unclosed_only":
         fills = pa.Table.from_pylist([
-            dict(fill_id="f0", timestamp_utc=_utc(days[0], 10), instrument_id="SYN", side="BUY", qty=1., price=100., multiplier=1., fee=0., spread_group_id="ev_open"),
+            dict(fill_id="f0", timestamp_utc=_utc(days[2], 10), instrument_id="SYN", side="BUY", qty=1., price=100., multiplier=1., fee=0., spread_group_id="ev_open"),
         ], schema=TABLE_SCHEMAS["fills"])
-        eq = pa.table(dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days], equity=[1010., 1020., 1030.], pnl=[10., 10., 10.]), schema=TABLE_SCHEMAS["equity"])
+        eq = pa.table(dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days], equity=[1000., 1000., 1010.], pnl=[0., 0., 10.]), schema=TABLE_SCHEMAS["equity"])
         res = analyze_drop_top_k(_make_record(fills=fills, equity=eq), k=1, book=1000., capital_base=1000., mode="attribution", session_calendar=cal)
         assert len(res.warnings) == 1
         assert "unclosed_events" in res.warnings[0] and "ev_open" in res.warnings[0]
@@ -1333,3 +1333,79 @@ def test_drop_top_k_attribution_warnings_contract(scenario: str) -> None:
         assert len(res.warnings) == 2
         assert any("multi_day_mtm" in w and "ev_md" in w for w in res.warnings)
         assert any("unclosed_events" in w and "ev_open" in w for w in res.warnings)
+
+
+@pytest.mark.parametrize("intraday_equity", [-100., 0.])
+def test_buy_and_hold_rejects_intraday_nonpositive_equity(intraday_equity: float) -> None:
+    """NERE-3266 R1 P0 #1: buy_and_hold rejects intraday zero/negative equity rows; final-day zero exception applies only to final row of final session."""
+    _, cal, days = _review_ledger([], [200., 200., -100.])
+    equity = pa.table(dict(
+        session_date=[days[0], *days],
+        timestamp_utc=[_utc(days[0], 12), *[_utc(d, 23) for d in days]],
+        equity=[intraday_equity, 1200., 1400., 1300.],
+        pnl=[intraday_equity - 1000., 1200. - intraday_equity, 200., -100.],
+    ), schema=TABLE_SCHEMAS["equity"])
+    bench = pd.Series([.01, -.02, .03], index=days)
+    with pytest.raises(ValueError):
+        compute_delta_sharpe(_make_record(equity=equity), bench,
+                             session_calendar=cal, end_date=days[-1],
+                             rebalance="buy_and_hold")
+    # Also verify non-final intraday zero on the final session fails closed even if closing row recovers.
+    eq_final_dip = pa.table(dict(
+        session_date=[*days[:2], days[2], days[2]],
+        timestamp_utc=[_utc(days[0], 23), _utc(days[1], 23), _utc(days[2], 12), _utc(days[2], 23)],
+        equity=[1200., 1400., 0., 1300.],
+        pnl=[200., 200., -1400., 1300.],
+    ), schema=TABLE_SCHEMAS["equity"])
+    with pytest.raises(ValueError):
+        compute_delta_sharpe(_make_record(equity=eq_final_dip), bench,
+                             session_calendar=cal, end_date=days[-1],
+                             rebalance="buy_and_hold")
+
+
+@pytest.mark.parametrize("extra_session", [False, True])
+def test_delta_sharpe_daily_preserves_input_contract(extra_session: bool) -> None:
+    """NERE-3266 R1 P1 #2: daily mode preserves baseline Series capital_base ignore and strict calendar-axis rejection."""
+    _, cal, days = _review_ledger([], [200., 200., -100.])
+    series = pd.Series([.01, -.02, .03], index=days)
+    kwargs: dict[str, Any] = dict(session_calendar=cal, end_date=days[-1], rebalance="daily")
+    if extra_session:
+        extra = pd.concat([series, pd.Series([.02], index=["2026-01-04"])])
+        with pytest.raises(ValueError, match="non-session date"):
+            compute_delta_sharpe(series, extra, **kwargs)
+    else:
+        result = compute_delta_sharpe(series, series, candidate_capital_base=0., **kwargs)
+        np.testing.assert_allclose(result.aligned_returns["candidate"], series.to_numpy())
+
+
+def test_buy_and_hold_ignores_duplicate_future_sessions() -> None:
+    """NERE-3266 R1 P1 #3 (I1): buy_and_hold truncates out-of-window Series dates before duplicate checks."""
+    rec, cal, days = _review_ledger([], [200., 200., -100.])
+    bench = pd.Series([.01, -.02, .03], index=days)
+    future = pd.Series([.1, .2], index=["2026-01-04"] * 2)
+    kwargs: dict[str, Any] = dict(session_calendar=cal, end_date=days[-1], rebalance="buy_and_hold")
+    expected = compute_delta_sharpe(rec, bench, **kwargs)
+    actual = compute_delta_sharpe(rec, pd.concat([bench, future]), **kwargs)
+    pd.testing.assert_frame_equal(actual.aligned_returns, expected.aligned_returns)
+    assert actual.delta_sharpe == expected.delta_sharpe
+
+
+@pytest.mark.parametrize("carry_in", [True, False])
+def test_attribution_warnings_follow_held_positions(carry_in: bool) -> None:
+    """NERE-3266 R1 P1 #4: attribution warnings track actual cross-session held exposure and carry-in unclosed positions."""
+    rec, cal, days = _review_ledger([("BUY", 1., 100.)], [0., 10., 20.], "evt")
+    if not carry_in:
+        rows = [dict(fill_id=str(i), timestamp_utc=_utc(days[i // 2], 12 + i % 2),
+                     instrument_id="SYN", side=side, qty=1., price=price,
+                     multiplier=1., fee=0., spread_group_id="evt")
+                for i, (side, price) in enumerate(
+                    [("BUY", 100.), ("SELL", 110.), ("BUY", 100.), ("SELL", 120.)])]
+        ledger, _, _ = _review_ledger([], [10., 20., 0.])
+        rec = _make_record(equity=ledger.equity,
+                           fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]))
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal,
+                             window_start=days[1] if carry_in else None, window_end=days[-1])
+    if carry_in:
+        assert any("unclosed_events" in w and "evt" in w for w in out.warnings)
+    else:
+        assert out.warnings == ()
