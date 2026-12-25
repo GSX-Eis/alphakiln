@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from tools.backtest_backends.registry import BacktestBackendError
-from utils.protected_paths import is_forbidden_exact_root, require_anchored_io
+from utils.protected_paths import is_forbidden_exact_root, is_link_stat, pin_directory_path, supports_anchored_dir_fd
 
 OPERATOR_STRATEGY_ROOTS_ENV = "ALPHAKILN_STRATEGY_ROOTS"
 REDACTED_STRATEGY_PARAMS = "<redacted:strategy_params>"
@@ -72,13 +72,6 @@ def redact_strategy_ref(raw: Any) -> str:
     if sep and right and not _is_windows_drive_py(text):
         return f"<redacted>/{PurePosixPath(left.replace(chr(92), '/')).name or '<redacted>'}:{right}"
     return "<redacted:strategy_ref>"
-
-
-def _require_dir_fd(label: str) -> None:
-    try:
-        require_anchored_io(label)
-    except ValueError as exc:
-        raise BacktestBackendError(str(exc)) from exc
 
 
 def _expand_checked(raw: Any, label: str) -> Path:
@@ -149,11 +142,43 @@ def _walk_dir_fd(base_fd: int, parts: Sequence[str], *, label: str) -> int:
             os.close(cur_fd)
 
 
+def _lstat_dir_id(path: Path, *, label: str) -> tuple[int, int]:
+    try: st = os.lstat(path)
+    except OSError as exc: raise BacktestBackendError(f"{label} must be an existing non-symlink directory") from exc
+    if is_link_stat(st): raise BacktestBackendError(f"{label} symlink not allowed: {path.name}")
+    if not stat.S_ISDIR(st.st_mode): raise BacktestBackendError(f"{label} must be an existing non-symlink directory")
+    return (st.st_dev, st.st_ino)
+
+
+def _verify_dir_path_no_symlinks(norm: Path, *, label: str, start_path: Path | None = None) -> tuple[int, int]:
+    """Walk *norm* lexically with ``os.lstat``, rejecting symlinks/reparse junctions without ``Path.resolve()``."""
+    if start_path is None:
+        cur = Path(norm.anchor)
+        try: ast = os.lstat(cur)
+        except OSError as exc: raise BacktestBackendError(f"{label} cannot inspect filesystem anchor: {exc}") from exc
+        if stat.S_ISLNK(ast.st_mode) or not stat.S_ISDIR(ast.st_mode):
+            raise BacktestBackendError(f"{label} filesystem anchor is not a directory")
+        cur_id, parts = (ast.st_dev, ast.st_ino), norm.parts[1:]
+    else:
+        cur, cur_id, parts = start_path, _lstat_dir_id(start_path, label=label), norm.relative_to(start_path).parts
+    for part in parts:
+        cur = cur / part
+        cur_id = _lstat_dir_id(cur, label=label)
+    return cur_id
+
+
 @contextmanager
 def _open_anchored_dir_fd(raw: Any, *, label: str, forbid_exact_root: bool = True) -> Iterator[tuple[int, Path, tuple[int, int]]]:
-    """Normalize lexically and open a directory from filesystem anchor with O_DIRECTORY|O_NOFOLLOW."""
-    _require_dir_fd(label)
+    """Normalize lexically and open a directory via ``dir_fd`` on POSIX or pinned handle otherwise."""
     norm = _normalize_raw_path(raw, label=label, forbid_exact_root=forbid_exact_root)
+    if not supports_anchored_dir_fd():
+        did = _verify_dir_path_no_symlinks(norm, label=label)
+        try:
+            with pin_directory_path(norm, did, label=label):
+                yield -1, norm, did
+        except (OSError, ValueError) as exc:
+            raise BacktestBackendError(str(exc)) from exc
+        return
     anchor_fd: int | None = None
     final_fd: int | None = None
     try:
@@ -217,13 +242,25 @@ def _open_allowed_root_fds(
             if parent_op is None:
                 raise BacktestBackendError(f"backtest.allowed_strategy_roots entry is outside operator-authorized {OPERATOR_STRATEGY_ROOTS_ENV}")
             op_fd, op_norm, op_id = parent_op
-            if _fstat_id(op_fd) != op_id:
-                raise BacktestBackendError("Operator strategy root identity drifted during narrowing")
-            sub_fd = _walk_dir_fd(op_fd, cfg_norm.relative_to(op_norm).parts, label="backtest.allowed_strategy_roots")
-            stack.callback(os.close, sub_fd)
-            sub_id = _fstat_id(sub_fd)
-            if _fstat_id(op_fd) != op_id:
-                raise BacktestBackendError("Operator strategy root identity drifted after narrowing")
+            if op_fd >= 0:
+                if _fstat_id(op_fd) != op_id:
+                    raise BacktestBackendError("Operator strategy root identity drifted during narrowing")
+                sub_fd = _walk_dir_fd(op_fd, cfg_norm.relative_to(op_norm).parts, label="backtest.allowed_strategy_roots")
+                stack.callback(os.close, sub_fd)
+                sub_id = _fstat_id(sub_fd)
+                if _fstat_id(op_fd) != op_id:
+                    raise BacktestBackendError("Operator strategy root identity drifted after narrowing")
+            else:
+                if _lstat_dir_id(op_norm, label=OPERATOR_STRATEGY_ROOTS_ENV) != op_id:
+                    raise BacktestBackendError("Operator strategy root identity drifted during narrowing")
+                sub_fd = -1
+                sub_id = _verify_dir_path_no_symlinks(cfg_norm, label="backtest.allowed_strategy_roots", start_path=op_norm)
+                try:
+                    stack.enter_context(pin_directory_path(cfg_norm, sub_id, label="backtest.allowed_strategy_roots"))
+                except (OSError, ValueError) as exc:
+                    raise BacktestBackendError(str(exc)) from exc
+                if _lstat_dir_id(op_norm, label=OPERATOR_STRATEGY_ROOTS_ENV) != op_id:
+                    raise BacktestBackendError("Operator strategy root identity drifted after narrowing")
             if sub_id not in seen_cfg:
                 seen_cfg.add(sub_id)
                 narrowed.append((sub_fd, cfg_norm, sub_id))
@@ -244,10 +281,70 @@ def resolve_allowed_strategy_roots(
         return tuple(item[1] for item in opened)
 
 
+def _open_and_read_from_path(
+    root_path: Path, root_id: tuple[int, int], rel_parts: Sequence[str], *, label: str, missing_ok: bool,
+) -> bytes | None:
+    """Non-``dir_fd`` counterpart: pin root + every intermediate dir, read bytes with O_BINARY, re-verify full chain."""
+    if not rel_parts or _lstat_dir_id(root_path, label=label) != root_id:
+        raise BacktestBackendError(f"{label} root directory identity verification failed")
+    leaf_fd = -1
+    try:
+        with ExitStack() as stack:
+            _, verify_root = stack.enter_context(pin_directory_path(root_path, root_id, label=label))
+            dir_verifiers = [verify_root]
+            cur = root_path
+            for part in rel_parts[:-1]:
+                cur = cur / part
+                try: st = os.lstat(cur)
+                except OSError as exc:
+                    if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR): return None
+                    raise BacktestBackendError(f"{label} cannot traverse directory safely: {part}") from exc
+                if is_link_stat(st): raise BacktestBackendError(f"{label} symlink not allowed: {part}")
+                if not stat.S_ISDIR(st.st_mode):
+                    if missing_ok: return None
+                    raise BacktestBackendError(f"{label} cannot traverse directory safely: {part}")
+                _, vfn = stack.enter_context(pin_directory_path(cur, (st.st_dev, st.st_ino), label=f"{label}:{part}"))
+                dir_verifiers.append(vfn)
+            leaf, leaf_path = rel_parts[-1], cur / rel_parts[-1]
+            try: pre = os.lstat(leaf_path)
+            except OSError as exc:
+                if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR): return None
+                raise BacktestBackendError(f"{label} must be an existing non-symlink file: {leaf}") from exc
+            if is_link_stat(pre): raise BacktestBackendError(f"{label} symlink not allowed: {leaf}")
+            if not stat.S_ISREG(pre.st_mode):
+                if missing_ok: return None
+                raise BacktestBackendError(f"{label} must be a regular file: {leaf}")
+            pre_id = (pre.st_dev, pre.st_ino)
+            try: leaf_fd = os.open(leaf_path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+            except OSError as exc:
+                if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR): return None
+                raise BacktestBackendError(f"{label} must be an existing non-symlink file: {leaf}") from exc
+            lst = os.fstat(leaf_fd)
+            if not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) != pre_id:
+                raise BacktestBackendError(f"{label} file or root identity drifted during open")
+            with os.fdopen(leaf_fd, "rb") as fh:
+                leaf_fd = -1
+                data = fh.read()
+            for vfn in dir_verifiers: vfn()
+            post = os.lstat(leaf_path)
+            if is_link_stat(post) or not stat.S_ISREG(post.st_mode) or (post.st_dev, post.st_ino) != pre_id:
+                raise BacktestBackendError(f"{label} file or root identity drifted during open")
+            return data
+    except (OSError, ValueError) as exc:
+        raise BacktestBackendError(f"{label} file or directory identity drifted during open: {exc}") from exc
+    finally:
+        if leaf_fd >= 0: os.close(leaf_fd)
+
+
 def _open_and_read_from_dir_fd(
     root_fd: int, root_id: tuple[int, int], rel_parts: Sequence[str], *, label: str, missing_ok: bool,
+    root_path: Path | None = None,
 ) -> bytes | None:
-    """Walk rel_parts strictly from an already-verified root_fd via O_DIRECTORY|O_NOFOLLOW and read leaf bytes."""
+    """Walk rel_parts strictly from an already-verified root (``dir_fd`` on POSIX, lstat-verified path otherwise)."""
+    if root_fd < 0:
+        if root_path is None:
+            raise BacktestBackendError(f"{label} root directory identity verification failed")
+        return _open_and_read_from_path(root_path, root_id, rel_parts, label=label, missing_ok=missing_ok)
     if not rel_parts or _fstat_id(root_fd) != root_id:
         raise BacktestBackendError(f"{label} root directory identity verification failed")
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -314,12 +411,12 @@ def _resolve_relative_from_fds(
     rel_parts: Sequence[str], *, external_enabled: bool, ref_display: str,
 ) -> tuple[Path, Path, bytes, bool]:
     b_fd, b_res, b_id = builtin_entry
-    if (b_data := _open_and_read_from_dir_fd(b_fd, b_id, rel_parts, label="strategy_ref", missing_ok=True)) is not None:
+    if (b_data := _open_and_read_from_dir_fd(b_fd, b_id, rel_parts, label="strategy_ref", missing_ok=True, root_path=b_res)) is not None:
         return b_res.joinpath(*rel_parts), b_res, b_data, False
     matches = [
         (e_res.joinpath(*rel_parts), e_res, e_data)
         for e_fd, e_res, e_id in ext_entries
-        if (e_data := _open_and_read_from_dir_fd(e_fd, e_id, rel_parts, label="strategy_ref", missing_ok=True)) is not None
+        if (e_data := _open_and_read_from_dir_fd(e_fd, e_id, rel_parts, label="strategy_ref", missing_ok=True, root_path=e_res)) is not None
     ]
     if len(matches) > 1:
         raise BacktestBackendError(f"Ambiguous strategy_ref matched multiple allowed strategy roots: {ref_display!r}")
@@ -332,12 +429,11 @@ def _resolve_relative_from_fds(
 def _resolve_params(strategy_params: Any) -> tuple[Path | None, str | None, bytes | None]:
     if strategy_params is None or not str(strategy_params).strip():
         return None, None, None
-    _require_dir_fd("strategy_params")
     norm = _normalize_raw_path(strategy_params, label="strategy_params", forbid_exact_root=False)
     if not norm.name or norm.name in (".", ".."):
         raise BacktestBackendError("Invalid strategy_params path")
     with _open_anchored_dir_fd(norm.parent, label="strategy_params", forbid_exact_root=False) as (p_fd, p_norm, p_id):
-        raw_bytes = _open_and_read_from_dir_fd(p_fd, p_id, (norm.name,), label="strategy_params", missing_ok=False)
+        raw_bytes = _open_and_read_from_dir_fd(p_fd, p_id, (norm.name,), label="strategy_params", missing_ok=False, root_path=p_norm)
         assert raw_bytes is not None
         final_path = p_norm / norm.name
     try:
@@ -382,7 +478,7 @@ def resolve_strategy(
                     matched_entry, is_external = max(matching, key=lambda e: len(e[1].parts)), True
                 m_fd, matched_root, m_id = matched_entry
                 rel_parts = norm.relative_to(matched_root).parts
-                src_bytes = _open_and_read_from_dir_fd(m_fd, m_id, rel_parts, label="strategy_ref", missing_ok=True) if rel_parts else None
+                src_bytes = _open_and_read_from_dir_fd(m_fd, m_id, rel_parts, label="strategy_ref", missing_ok=True, root_path=matched_root) if rel_parts else None
                 if src_bytes is None:
                     raise BacktestBackendError(f"strategy_ref module not found inside strategies directory: {ref_display!r}")
                 matched_path = matched_root.joinpath(*rel_parts)

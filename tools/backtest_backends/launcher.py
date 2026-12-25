@@ -18,7 +18,9 @@ from utils.contracts.execution_record import (
 from utils.file_lock import subprocess_lease_kwargs
 from utils.local_outputs import json_compatible, reserve_output_directory
 from utils.protected_paths import (
-    cleanup_owned_tree_at, open_anchored_dir, read_file_at, verify_owned_tree_at, write_bytes_anchored,
+    assert_lstat_id, cleanup_owned_tree_at, cleanup_owned_tree_path, ensure_dir_identity_path,
+    open_anchored_dir, pin_directory_path, read_file_at, read_regular_file_path,
+    supports_anchored_dir_fd, verify_owned_tree_at, verify_owned_tree_path, write_bytes_anchored,
 )
 
 EXIT_SUCCESS, EXIT_CONFIG_ERROR, EXIT_RUNTIME_ERROR = 0, 2, 3
@@ -121,25 +123,47 @@ def _try_reuse(
         return None
 
 
+def _validate_run_meta_bytes(raw: bytes) -> None:
+    meta = json.loads(raw.decode("utf-8"))
+    if (
+        not isinstance(meta, dict) or not set(meta).issubset(_OWNED_META_KEYS)
+        or not isinstance(meta.get("backend_id"), str) or not isinstance(meta.get("run_key"), str)
+        or not meta["run_key"].strip() or meta.get("record_dir") != RECORD_DIRNAME
+    ):
+        raise ValueError(f"{RUN_META_FILENAME} does not match launcher cache contract")
+    BackendId(meta["backend_id"])
+
+
 def _cleanup_cached_artifacts(exec_dir: Path, *, protected: Sequence[Path]) -> tuple[int, int]:
-    """Verify full cache ownership in one anchored dir_fd before removing any cached artifact."""
+    """Verify full cache ownership before removing any cached artifact (``dir_fd`` on POSIX, identity-checked fallback otherwise)."""
     try:
+        if not supports_anchored_dir_fd():
+            exec_res, exec_id = ensure_dir_identity_path(exec_dir, protected=protected, label="execution_dir", create=False)
+            meta_path, rec_path, meta_id = exec_res / RUN_META_FILENAME, exec_res / RECORD_DIRNAME, None
+            with pin_directory_path(exec_res, exec_id, label="execution_dir") as (_, verify_exec):
+                try: meta_id = assert_lstat_id(meta_path, is_dir=False, label=RUN_META_FILENAME)
+                except FileNotFoundError: pass
+                if meta_id is not None:
+                    _validate_run_meta_bytes(read_regular_file_path(meta_path, protected=protected, label=RUN_META_FILENAME))
+                try: rec_id: tuple[int, int] | None = assert_lstat_id(rec_path, is_dir=True, label=RECORD_DIRNAME)
+                except FileNotFoundError: rec_id = None
+                if rec_id is not None:
+                    verify_owned_tree_path(rec_path, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir", expected_id=rec_id, expected_parent_id=exec_id)
+                    cleanup_owned_tree_path(rec_path, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir", expected_id=rec_id, expected_parent_id=exec_id)
+                if meta_id is not None:
+                    verify_exec()
+                    assert_lstat_id(meta_path, meta_id, is_dir=False, label=RUN_META_FILENAME)
+                    os.unlink(meta_path)
+            return exec_id
         with open_anchored_dir(exec_dir, protected=protected, label="execution_dir", create=False) as (exec_fd, _, exec_id):
-            meta_id: tuple[int, int] | None = None
+            meta_id = None
             try:
                 mst = os.stat(RUN_META_FILENAME, dir_fd=exec_fd, follow_symlinks=False)
                 meta_id = (mst.st_dev, mst.st_ino)
             except FileNotFoundError:
                 pass
             if meta_id is not None:
-                meta = json.loads(read_file_at(exec_fd, RUN_META_FILENAME, protected=protected, label=RUN_META_FILENAME).decode("utf-8"))
-                if (
-                    not isinstance(meta, dict) or not set(meta).issubset(_OWNED_META_KEYS)
-                    or not isinstance(meta.get("backend_id"), str) or not isinstance(meta.get("run_key"), str)
-                    or not meta["run_key"].strip() or meta.get("record_dir") != RECORD_DIRNAME
-                ):
-                    raise ValueError(f"{RUN_META_FILENAME} does not match launcher cache contract")
-                BackendId(meta["backend_id"])
+                _validate_run_meta_bytes(read_file_at(exec_fd, RUN_META_FILENAME, protected=protected, label=RUN_META_FILENAME))
             rec_fd, rec_id = None, None
             try:
                 try:
@@ -204,11 +228,17 @@ def launch_backend(
 
             exec_id = _cleanup_cached_artifacts(exec_dir, protected=protected)
             try:
-                with open_anchored_dir(
-                    job_dir, protected=protected, label=JOB_DIRNAME,
-                    must_be_under=exec_dir, expected_under_id=exec_id, create=True,
-                ) as (_, _, job_id):
-                    pass
+                if supports_anchored_dir_fd():
+                    with open_anchored_dir(
+                        job_dir, protected=protected, label=JOB_DIRNAME,
+                        must_be_under=exec_dir, expected_under_id=exec_id, create=True,
+                    ) as (_, _, job_id):
+                        pass
+                else:
+                    _, job_id = ensure_dir_identity_path(
+                        job_dir, protected=protected, label=JOB_DIRNAME,
+                        must_be_under=exec_dir, expected_under_id=exec_id, create=True,
+                    )
             except ValueError as exc:
                 raise ExecutionRecordError(f"Unsafe {JOB_DIRNAME} directory under {exec_dir}: {exc}") from exc
             job_payload = {
@@ -229,13 +259,24 @@ def launch_backend(
             prepare_inputs["expected_job_dir_id"] = job_id
             adapter.prepare_job(job_dir, job_payload, prepare_inputs)
             try:
-                with open_anchored_dir(
-                    job_dir, protected=protected, label=JOB_DIRNAME,
-                    must_be_under=exec_dir, expected_under_id=exec_id, create=False,
-                ) as (job_fd, _, post_job_id):
+                if supports_anchored_dir_fd():
+                    with open_anchored_dir(
+                        job_dir, protected=protected, label=JOB_DIRNAME,
+                        must_be_under=exec_dir, expected_under_id=exec_id, create=False,
+                    ) as (job_fd, _, post_job_id):
+                        if post_job_id != job_id:
+                            raise ValueError("job directory identity drifted during prepare_job")
+                        read_file_at(job_fd, RUN_SPEC_FILENAME, protected=protected, label=RUN_SPEC_FILENAME)
+                else:
+                    job_res, post_job_id = ensure_dir_identity_path(
+                        job_dir, protected=protected, label=JOB_DIRNAME,
+                        must_be_under=exec_dir, expected_under_id=exec_id, create=False,
+                    )
                     if post_job_id != job_id:
                         raise ValueError("job directory identity drifted during prepare_job")
-                    read_file_at(job_fd, RUN_SPEC_FILENAME, protected=protected, label=RUN_SPEC_FILENAME)
+                    with pin_directory_path(job_res, job_id, label=JOB_DIRNAME) as (_, verify_job):
+                        read_regular_file_path(job_res / RUN_SPEC_FILENAME, protected=protected, label=RUN_SPEC_FILENAME)
+                        verify_job()
             except (OSError, ValueError) as exc:
                 raise ExecutionRecordError(f"Unsafe {RUN_SPEC_FILENAME} after prepare_job under {exec_dir}: {exc}") from exc
 

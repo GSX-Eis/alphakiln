@@ -665,3 +665,131 @@ def test_native_signal_export_bytes_match_manifest_cross_platform(tmp_path: Path
             assert b"\r\n" not in saved
     if os.name == "posix":
         assert stat.S_IMODE((out_dir / "deploy_manifest.json").stat().st_mode) == 0o600
+
+
+def test_native_snapshot_publish_and_anchored_write_cross_platform(tmp_path: Path) -> None:
+    """NERE-3253 CB-7: native write_bytes_anchored, safe_cleanup_owned_dir, and snapshot publish work on Windows & POSIX."""
+    import hashlib
+    from tools.backtest_backends import snapshot
+    from tools.remote.contracts import SnapshotFileEntry, SnapshotManifest
+    from tools.remote.manifest import compute_manifest_content_sha256, write_snapshot_manifest
+    from utils.protected_paths import safe_cleanup_owned_dir, write_bytes_anchored
+
+    def _stage_snap(dst: Path, payload: bytes) -> Path:
+        rel = "partitions/bars/part-0001.parquet"
+        part = dst / rel
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        draft = SnapshotManifest(
+            mode="general", snapshot_id="win_snap", content_sha256="0" * 64,
+            files=(SnapshotFileEntry(relpath=rel, sha256=sha, size_bytes=len(payload), role="bars", table="bars"),),
+            tables={"bars": {"relpath": rel, "sha256": sha, "role": "bars", "row_count": 1}},
+            market_db_profile_hash=None, binding_hash=None,
+            date_window={"start": "2026-01-01", "feature_end": "2026-01-02", "label_end": "2026-01-02"},
+            pit_metadata={}, created_at="2026-01-01T00:00:00Z",
+        )
+        write_snapshot_manifest(dst / snapshot.MANIFEST_FILENAME, draft.__class__(**{**draft.__dict__, "content_sha256": compute_manifest_content_sha256(draft)}))
+        return part
+
+    # 1. Anchored write & protected-path refusal
+    ro_file = tmp_path / "readonly.duckdb"
+    ro_file.write_bytes(b"RO")
+    out_file = tmp_path / "out" / "summary.json"
+    assert write_bytes_anchored(out_file, b'{"ok":true}\n', protected=(ro_file,)) == out_file.resolve()
+    assert out_file.read_bytes() == b'{"ok":true}\n'
+    with pytest.raises(ValueError, match="overlaps protected"):
+        write_bytes_anchored(ro_file, b"BAD", protected=(ro_file,))
+
+    # 2. Owned-dir cleanup & unowned refusal
+    rec_dir = tmp_path / "exec" / "execution_record"
+    rec_dir.mkdir(parents=True)
+    (rec_dir / "record.json").write_text("{}", encoding="utf-8")
+    (rec_dir / "keep.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="unowned or unsafe"):
+        safe_cleanup_owned_dir(rec_dir, controlled_root=tmp_path / "exec", protected=(), allowed_filenames=frozenset({"record.json"}))
+    (rec_dir / "keep.txt").unlink()
+    safe_cleanup_owned_dir(rec_dir, controlled_root=tmp_path / "exec", protected=(), allowed_filenames=frozenset({"record.json"}))
+    assert not rec_dir.exists()
+
+    # 3. Snapshot first publish, second safe replace, and 1-byte tamper refusal
+    s1, s2, job = tmp_path / "s1", tmp_path / "s2", tmp_path / "job"
+    live = job / "snapshot"
+    _stage_snap(s1, b"PARQUET_V1")
+    _stage_snap(s2, b"PARQUET_V2")
+    snapshot._publish_staged_snapshot(s1, job, live)
+    assert (live / "partitions/bars/part-0001.parquet").read_bytes() == b"PARQUET_V1"
+    snapshot._publish_staged_snapshot(s2, job, live)
+    assert (live / "partitions/bars/part-0001.parquet").read_bytes() == b"PARQUET_V2"
+    (live / "partitions/bars/part-0001.parquet").write_bytes(b"XARQUET_V2")
+    with pytest.raises(snapshot.SnapshotExportError, match="digest/size mismatch"):
+        snapshot._publish_staged_snapshot(s1, job, live)
+    assert not list(job.glob(".snapshot_publish_*"))
+
+
+def test_native_builtin_and_whitelisted_strategy_loader_cross_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3253 CB-7: native strategy_loader resolves built-in & whitelisted external strategies on Windows & POSIX."""
+    from tools.backtest_backends import strategy_loader as sl
+    from tools.backtest_backends.crypto_perp_native import STRATEGIES_DIR as PERP_STRATEGIES_DIR
+    from tools.backtest_backends.registry import BacktestBackendError
+
+    # 1. Built-in strategy resolution & loading works without ALPHAKILN_STRATEGY_ROOTS.
+    monkeypatch.delenv(sl.OPERATOR_STRATEGY_ROOTS_ENV, raising=False)
+    res_builtin = sl.resolve_strategy("multi_event_hedge:MultiEventHedgeStrategy", builtin_dir=PERP_STRATEGIES_DIR)
+    assert res_builtin.is_external is False and len(res_builtin.source_sha256) == 64
+    cls_builtin = sl.load_strategy_class(res_builtin)
+    assert cls_builtin.__name__ == "MultiEventHedgeStrategy"
+
+    # 2. Whitelisted external strategy + params work; escalation & MCP disable fail closed.
+    ext_root, outside = tmp_path / "ext_root", tmp_path / "outside"
+    ext_root.mkdir()
+    outside.mkdir()
+    (ext_root / "win_strat.py").write_text("class WinStrat:\n    TAG = 'WIN_OK'\n", encoding="utf-8")
+    pfile = tmp_path / "p.json"
+    pfile.write_text('{"x": 1}\n', encoding="utf-8")
+    monkeypatch.setenv(sl.OPERATOR_STRATEGY_ROOTS_ENV, str(ext_root))
+    res_ext = sl.resolve_strategy("win_strat:WinStrat", pfile, builtin_dir=PERP_STRATEGIES_DIR)
+    assert res_ext.is_external is True and sl.load_strategy_class(res_ext).TAG == "WIN_OK"
+    assert sl.load_strategy_params(res_ext) == {"x": 1}
+    with pytest.raises(BacktestBackendError, match="outside operator-authorized"):
+        sl.resolve_allowed_strategy_roots([str(outside)])
+    with sl.disable_external_strategy_loading():
+        with pytest.raises(BacktestBackendError, match="disabled"):
+            sl.resolve_strategy("win_strat:WinStrat", builtin_dir=PERP_STRATEGIES_DIR)
+
+
+def test_native_win32_pin_directory_blocks_rename_until_exit(tmp_path: Path) -> None:
+    """NERE-3253 R2 P0-1: real Windows kernel FILE_LIST_DIRECTORY without FILE_SHARE_DELETE blocks dir rename while allowing child I/O."""
+    from utils.protected_paths import pin_directory_path
+
+    if os.name != "nt":
+        pytest.skip("requires Windows kernel FILE_SHARE_DELETE enforcement")
+    pinned = tmp_path / "pinned_dir"
+    pinned.mkdir()
+    renamed = tmp_path / "renamed_dir"
+    st = os.lstat(pinned)
+    with pin_directory_path(pinned, expected=(st.st_dev, st.st_ino), label="win_pin") as (hid, verify_fn):
+        assert hid == (st.st_dev, st.st_ino)
+        verify_fn()
+        with pytest.raises(OSError):
+            os.rename(pinned, renamed)
+        tmp_child, dst_child = pinned / "a.tmp", pinned / "a.txt"
+        tmp_child.write_bytes(b"ok")
+        os.replace(tmp_child, dst_child)
+        assert dst_child.read_bytes() == b"ok"
+        os.unlink(dst_child)
+    os.rename(pinned, renamed)
+    assert renamed.is_dir() and not pinned.exists()
+
+
+def test_native_anchored_write_on_128_bit_file_id_volume(tmp_path: Path) -> None:
+    """NERE-3253 R2 P1-2 (Reviewer verbatim): 128-bit st_ino Windows volumes match full-width file ID."""
+    from utils.protected_paths import write_bytes_anchored
+
+    if os.name != "nt" or os.lstat(tmp_path.resolve()).st_ino < (1 << 64):
+        pytest.skip("requires a Windows temp volume with a 128-bit file ID")
+    target = tmp_path / "summary.json"
+    assert write_bytes_anchored(target, b"{}", protected=()) == target.resolve()
+    assert target.read_bytes() == b"{}"
