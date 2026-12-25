@@ -253,10 +253,13 @@ def validate_output_path(
 @contextmanager
 def open_anchored_dir(
     raw_dir: str | Path, *, protected: Sequence[Path] = (), label: str = "output_dir",
-    must_be_under: Path | None = None, create: bool = False, for_parent: bool = False,
+    must_be_under: Path | None = None, expected_under_id: tuple[int, int] | None = None,
+    create: bool = False, for_parent: bool = False,
 ) -> Iterator[tuple[int, Path, tuple[int, int]]]:
     """Validate *raw_dir* and walk from filesystem anchor with ``O_DIRECTORY|O_NOFOLLOW`` (fail-closed)."""
     require_anchored_io(label)
+    if expected_under_id is not None and must_be_under is None:
+        raise ValueError(f"{label} expected_under_id requires must_be_under")
     if for_parent:
         expanded = _expand_user_checked(raw_dir, label)
         if ".." in expanded.parts:
@@ -279,13 +282,18 @@ def open_anchored_dir(
     protected_ids = _protected_stat_ids(protected, label)
     must_under_res = must_be_under.resolve() if must_be_under is not None else None
     must_under_parts = must_under_res.parts if must_under_res is not None else None
-    must_under_id = _stat_id(must_under_res) if must_under_res is not None else None
+    must_under_id = expected_under_id if expected_under_id is not None else (_stat_id(must_under_res) if must_under_res is not None else None)
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     cur_fd: int | None = None
     try:
         cur_fd = os.open(resolved.anchor, dir_flags)
         walked_parts: tuple[str, ...] = (resolved.anchor,)
-        anchor_matched = must_under_parts == walked_parts
+        anchor_matched = False
+        if must_under_parts == walked_parts:
+            ast = os.fstat(cur_fd)
+            if must_under_id is not None and (ast.st_dev, ast.st_ino) != must_under_id:
+                raise ValueError(f"{label} base directory identity drifted: {must_under_res}")
+            anchor_matched = True
         for part in resolved.parts[1:]:
             try:
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
@@ -402,8 +410,8 @@ def verify_file_digest_at(
 
 def write_file_at(
     dir_fd: int, name: str, data: bytes, *, mode: int = 0o600, exact_mode: bool = False, label: str = "file",
-) -> None:
-    """Create and write a new regular file inside *dir_fd* with ``O_EXCL|O_NOFOLLOW``."""
+) -> tuple[int, int]:
+    """Create and write a new regular file inside *dir_fd* with ``O_EXCL|O_NOFOLLOW``; return ``(st_dev, st_ino)``."""
     require_anchored_io(label)
     _check_entry_name(name, label)
     target_mode, fd, created_id, created, done = stat.S_IMODE(mode), None, None, False, False
@@ -418,6 +426,7 @@ def write_file_at(
         if exact_mode:
             os.fchmod(fd, target_mode)
         done = True
+        return created_id
     except OSError as exc:
         raise ValueError(f"{label} anchored write failed: {exc}") from exc
     finally:
@@ -441,6 +450,56 @@ def write_file_at(
             if fd is not None: os.close(fd)
         if cleanup_err is not None:
             raise ValueError(f"{label} anchored write cleanup failed: {cleanup_err}")
+
+
+def write_file_exclusive_path(path: Path, data: bytes, *, mode: int = 0o600, exact_mode: bool = False) -> tuple[int, int]:
+    """Create and write *data* in binary mode with ``O_EXCL`` (for non-``dir_fd`` platforms); return ``(st_dev, st_ino)``."""
+    target_mode, flags = stat.S_IMODE(mode), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    wfd, file_id, done = os.open(path, flags, target_mode), None, False
+    try:
+        fst = os.fstat(wfd); file_id = (fst.st_dev, fst.st_ino)
+        view, written = memoryview(data), 0
+        while written < len(data): written += os.write(wfd, view[written:])
+        if exact_mode and hasattr(os, "fchmod"): os.fchmod(wfd, target_mode)
+        done = True
+    finally:
+        os.close(wfd)
+        if not done and file_id is not None:
+            try:
+                lst = os.lstat(path)
+                if stat.S_ISREG(lst.st_mode) and (lst.st_dev, lst.st_ino) == file_id: os.unlink(path)
+            except OSError: pass
+    if exact_mode and not hasattr(os, "fchmod"): os.chmod(path, target_mode)
+    return file_id
+
+
+def cleanup_flat_dir_by_ids(
+    dir_path: Path, *, expected_dir_id: tuple[int, int],
+    owned_reg_ids: Mapping[str, tuple[int, int]], owned_sym_ids: Mapping[str, tuple[int, int]] = (),
+) -> bool:
+    """Remove a flat temp directory only if directory and every entry match creation-time ``(st_dev, st_ino)``."""
+    sym_map = dict(owned_sym_ids)
+
+    def _matches(entry: Path) -> bool:
+        est = os.lstat(entry); eid = (est.st_dev, est.st_ino)
+        if entry.name in owned_reg_ids: return stat.S_ISREG(est.st_mode) and eid == owned_reg_ids[entry.name]
+        if entry.name in sym_map: return stat.S_ISLNK(est.st_mode) and eid == sym_map[entry.name]
+        return False
+
+    try:
+        dst = os.lstat(dir_path)
+        if not stat.S_ISDIR(dst.st_mode) or (dst.st_dev, dst.st_ino) != expected_dir_id: return False
+        entries = list(dir_path.iterdir())
+        if not all(_matches(e) for e in entries): return False
+        for entry in entries:
+            if not _matches(entry): return False
+            os.unlink(entry)
+        pst = os.lstat(dir_path)
+        if not stat.S_ISDIR(pst.st_mode) or (pst.st_dev, pst.st_ino) != expected_dir_id: return False
+        os.rmdir(dir_path)
+        return True
+    except OSError:
+        return False
 
 
 def mkdir_temp_at(
@@ -584,13 +643,19 @@ def safe_cleanup_owned_dir(
 def write_bytes_anchored(
     raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
     label: str = "output_file", must_be_under: Path | None = None,
+    expected_under_id: tuple[int, int] | None = None,
 ) -> Path:
     """Atomically write *data* anchored to a ``dir_fd`` walked from root with ``O_NOFOLLOW`` (fail-closed)."""
     require_anchored_io(label)
+    if expected_under_id is not None and must_be_under is None:
+        raise ValueError(f"{label} expected_under_id requires must_be_under")
     resolved = validate_output_path(raw_target, label=label, protected=protected, must_be_under=must_be_under, expect_dir=False)
     protected_ids = _protected_stat_ids(protected, label)
     tmp_name = f".{resolved.stem}-{os.getpid()}-{secrets.token_hex(6)}.tmp"
-    with open_anchored_dir(resolved.parent, protected=protected, label=f"{label}_parent", must_be_under=must_be_under, create=True, for_parent=True) as (cur_fd, _, _):
+    with open_anchored_dir(
+        resolved.parent, protected=protected, label=f"{label}_parent",
+        must_be_under=must_be_under, expected_under_id=expected_under_id, create=True, for_parent=True,
+    ) as (cur_fd, _, _):
         try:
             lst = os.stat(resolved.name, dir_fd=cur_fd, follow_symlinks=False)
             if not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) in protected_ids:
@@ -599,28 +664,23 @@ def write_bytes_anchored(
             pass
         except OSError as exc:
             raise ValueError(f"{label} anchored write failed: {exc}") from exc
-        write_file_at(cur_fd, tmp_name, data, mode=0o600, label=label)
-        tmp_id: tuple[int, int] | None = None
+        tmp_id = write_file_at(cur_fd, tmp_name, data, mode=0o600, label=label)
         try:
             tst = os.stat(tmp_name, dir_fd=cur_fd, follow_symlinks=False)
-            if not stat.S_ISREG(tst.st_mode):
-                raise ValueError(f"{label} staged temp file drifted before rename: {tmp_name!r}")
-            tmp_id = (tst.st_dev, tst.st_ino)
+            if not stat.S_ISREG(tst.st_mode) or (tst.st_dev, tst.st_ino) != tmp_id:
+                raise ValueError(f"{label} staged temp file drifted before rename; left {tmp_name!r} untouched")
             os.rename(tmp_name, resolved.name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
         except OSError as exc:
             cleanup_note = ""
-            if tmp_id is not None:
-                try:
-                    cst = os.stat(tmp_name, dir_fd=cur_fd, follow_symlinks=False)
-                    if stat.S_ISREG(cst.st_mode) and (cst.st_dev, cst.st_ino) == tmp_id:
-                        os.unlink(tmp_name, dir_fd=cur_fd)
-                    else:
-                        cleanup_note = f"; staged file {tmp_name!r} identity drifted and was left untouched"
-                except FileNotFoundError:
-                    pass
-                except OSError as uexc:
-                    cleanup_note = f"; cleanup unlink failed: {uexc}"
-            else:
-                cleanup_note = f"; staged file {tmp_name!r} identity unverified and left untouched"
+            try:
+                cst = os.stat(tmp_name, dir_fd=cur_fd, follow_symlinks=False)
+                if stat.S_ISREG(cst.st_mode) and (cst.st_dev, cst.st_ino) == tmp_id:
+                    os.unlink(tmp_name, dir_fd=cur_fd)
+                else:
+                    cleanup_note = f"; staged file {tmp_name!r} identity drifted and was left untouched"
+            except FileNotFoundError:
+                pass
+            except OSError as uexc:
+                cleanup_note = f"; cleanup unlink failed: {uexc}"
             raise ValueError(f"{label} anchored write failed: {exc}{cleanup_note}") from exc
     return resolved

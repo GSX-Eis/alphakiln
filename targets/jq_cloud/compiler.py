@@ -12,8 +12,9 @@ from typing import Any
 
 from factor_synthesis.strategy_bundle import StrategyBundle, sha256_file
 from utils.protected_paths import (
-    check_raw_parent_symlinks, cleanup_owned_tree_at, collect_protected_readonly_paths,
-    mkdir_temp_at, open_anchored_dir, supports_anchored_dir_fd, validate_output_path, write_file_at,
+    check_raw_parent_symlinks, cleanup_flat_dir_by_ids, cleanup_owned_tree_at,
+    collect_protected_readonly_paths, mkdir_temp_at, open_anchored_dir, supports_anchored_dir_fd,
+    validate_output_path, write_file_at, write_file_exclusive_path,
 )
 from targets.jq_cloud._build.assembler import compose_bundle_entry_block
 from targets.jq_cloud._build.compiler_pipeline import (
@@ -234,37 +235,23 @@ def export_bundle(
             check_raw_parent_symlinks(root, label="output_dir")
             root.parent.mkdir(parents=True, exist_ok=True)
             stage_path = Path(tempfile.mkdtemp(prefix=".jq-cloud-", dir=root.parent))
-            published = False
+            sst = os.lstat(stage_path)
+            if not stat.S_ISDIR(sst.st_mode):
+                raise ValueError(f"jq_cloud_stage is not a directory: {stage_path}")
+            stage_id, owned_file_ids, published = (sst.st_dev, sst.st_ino), {}, False
             try:
                 for filename, data in encoded.items():
-                    fmode = 0o600 if filename == DEPLOY_MANIFEST_FILENAME else 0o644
-                    wfd = os.open(stage_path / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, fmode)
-                    try:
-                        view, written = memoryview(data), 0
-                        while written < len(data):
-                            written += os.write(wfd, view[written:])
-                        if filename == DEPLOY_MANIFEST_FILENAME and hasattr(os, "fchmod"):
-                            os.fchmod(wfd, 0o600)
-                    finally:
-                        os.close(wfd)
+                    is_manifest = filename == DEPLOY_MANIFEST_FILENAME
+                    owned_file_ids[filename] = write_file_exclusive_path(
+                        stage_path / filename, data, mode=0o600 if is_manifest else 0o644, exact_mode=is_manifest,
+                    )
                 if root.is_symlink():
                     raise ValueError(f"output_dir must not be a symlink: {root}")
-                try:
-                    os.replace(stage_path, root)
-                except OSError:
-                    if root.is_dir() and not root.is_symlink() and not any(root.iterdir()):
-                        root.rmdir()
-                        os.replace(stage_path, root)
-                    else:
-                        raise
+                os.replace(stage_path, root)
                 published = True
             finally:
-                if not published and stage_path.is_dir() and not stage_path.is_symlink():
-                    entries = list(stage_path.iterdir())
-                    if all(e.name in encoded and stat.S_ISREG(e.lstat().st_mode) for e in entries):
-                        for e in entries:
-                            e.unlink(missing_ok=True)
-                        stage_path.rmdir()
+                if not published:
+                    cleanup_flat_dir_by_ids(stage_path, expected_dir_id=stage_id, owned_reg_ids=owned_file_ids)
     except (OSError, ValueError) as exc:
         raise DeployTargetError(
             f"Cannot publish JoinQuant artifacts: {exc}", code=TARGET_ARTIFACT_INTEGRITY_FAILED,

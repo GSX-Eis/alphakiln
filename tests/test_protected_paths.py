@@ -1129,6 +1129,7 @@ def test_s1b_creation_failure_cleanup_checks_identity_before_unlink_or_rmdir(
 
 def test_s1b_export_on_platform_without_dir_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """R1 P1-1 (Reviewer verbatim): signal_export and jq_cloud retain equivalent-protection export when _HAS_DIR_FD is False."""
+    import hashlib
     import stat
     from targets.signal_export.exporter import export_signal_artifacts
     from tests.test_public_mcp import _make_minimal_signal_bundle
@@ -1147,5 +1148,124 @@ def test_s1b_export_on_platform_without_dir_fd(tmp_path: Path, monkeypatch: pyte
     jq = jq_compiler.export_bundle(bundle, tmp_path / "cloud", bundle_dir=bdir,
                                    factor_files=factors, requirements_path=req)
     assert (sig.target_id, jq.target_id) == ("signal_export", "jq_cloud")
-    assert all((tmp_path / name / "deploy_manifest.json").is_file() for name in ("signals", "cloud"))
-    assert all(stat.S_IMODE((tmp_path / name / "deploy_manifest.json").stat().st_mode) == 0o600 for name in ("signals", "cloud"))
+    for name, manifest in (("signals", sig), ("cloud", jq)):
+        root = tmp_path / name
+        assert (root / "deploy_manifest.json").is_file()
+        for entry in manifest.artifacts:
+            saved = (root / entry.path).read_bytes()
+            assert len(saved) == entry.size_bytes
+            assert hashlib.sha256(saved).hexdigest() == entry.sha256
+        if os.name == "posix":
+            assert stat.S_IMODE((root / "deploy_manifest.json").stat().st_mode) == 0o600
+
+
+def test_s1b_expected_under_id_rejects_drifted_job_dir_before_write(tmp_path: Path) -> None:
+    """R2 P0-5: mismatched expected_under_id fails closed before creating or overwriting target file."""
+    from tools.backtest_backends.nautilus.adapter import _write_json_atomic
+    from tools.backtest_backends.registry import BacktestBackendError
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    ost = os.lstat(other_dir)
+    wrong_id = (ost.st_dev, ost.st_ino)
+
+    # Missing must_be_under with expected_under_id fails closed immediately.
+    with pytest.raises(ValueError, match="expected_under_id requires must_be_under"):
+        write_bytes_anchored(job_dir / "x.json", b"{}", protected=(), expected_under_id=wrong_id)
+
+    # Non-existent target is not created when expected_under_id mismatches.
+    new_target = job_dir / "new_spec.json"
+    with pytest.raises(ValueError, match="identity drifted"):
+        write_bytes_anchored(new_target, b'{"a":1}', protected=(), must_be_under=job_dir, expected_under_id=wrong_id)
+    assert not new_target.exists()
+
+    # Existing target is untouched when Nautilus _write_json_atomic sees mismatched job_dir id.
+    existing = job_dir / "run_spec.json"
+    existing.write_bytes(b"ORIGINAL_SPEC")
+    with pytest.raises(BacktestBackendError, match="identity drifted"):
+        _write_json_atomic({"k": 2}, existing, job_dir.resolve(), "run_spec.json", expected_under_id=wrong_id)
+    assert existing.read_bytes() == b"ORIGINAL_SPEC"
+
+
+def test_s1b_non_dir_fd_cleanup_refuses_drift_and_jq_preserves_user_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P0-6: non-dir_fd cleanup verifies creation-time ids; jq_cloud replace error preserves user-created root dir."""
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+    from utils import protected_paths
+
+    # 1. File inode drift inside flat temp dir aborts cleanup without deleting replacement.
+    td = tmp_path / "flat_stage"
+    td.mkdir()
+    dst = os.lstat(td)
+    dir_id = (dst.st_dev, dst.st_ino)
+    fid = protected_paths.write_file_exclusive_path(td / "a.txt", b"v1")
+    (td / "a.txt").unlink()
+    (td / "a.txt").write_bytes(b"SWAPPED")
+    assert protected_paths.cleanup_flat_dir_by_ids(td, expected_dir_id=dir_id, owned_reg_ids={"a.txt": fid}) is False
+    assert (td / "a.txt").read_bytes() == b"SWAPPED"
+
+    # 2. Directory inode drift aborts cleanup without rmdir'ing replacement dir.
+    td2 = tmp_path / "flat_dir_drift"
+    td2.mkdir()
+    d2st = os.lstat(td2)
+    dir2_id = (d2st.st_dev, d2st.st_ino)
+    td2.rename(tmp_path / "flat_dir_moved")
+    td2.mkdir()
+    (td2 / "keep.txt").write_bytes(b"KEEP")
+    assert protected_paths.cleanup_flat_dir_by_ids(td2, expected_dir_id=dir2_id, owned_reg_ids={}) is False
+    assert (td2 / "keep.txt").read_bytes() == b"KEEP"
+
+    # 3. jq_cloud non-dir_fd os.replace failure preserves user-provided existing empty root dir.
+    cf = tmp_path / "cloud_fix"
+    cf.mkdir()
+    bundle, bdir, factors, req, _ = _build_cloud_bundle(cf)
+    user_root = tmp_path / "user_empty_root"
+    user_root.mkdir()
+    monkeypatch.setattr(protected_paths, "_HAS_DIR_FD", False)
+    orig_replace = os.replace
+
+    def _boom_replace(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+        if Path(dst) == user_root.resolve():
+            raise OSError(errno.EACCES, "injected replace failure")
+        orig_replace(src, dst, *a, **kw)
+
+    monkeypatch.setattr(jq_compiler.os, "replace", _boom_replace)
+    with pytest.raises(DeployTargetError, match="Cannot publish JoinQuant artifacts"):
+        jq_compiler.export_bundle(bundle, user_root, bundle_dir=bdir, factor_files=factors, requirements_path=req)
+    assert user_root.is_dir() and not list(tmp_path.glob(".jq-cloud-*"))
+
+
+def test_s1b_non_dir_fd_writes_pass_o_binary_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 P1-1: signal_export and jq_cloud non-dir_fd writes bitwise include os.O_BINARY."""
+    from targets.signal_export.exporter import export_signal_artifacts
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+    from utils import protected_paths
+
+    sentinel = 0x40000000
+    seen_flags: list[tuple[str, int]] = []
+    real_open = os.open
+
+    def _capture_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+        if flags & os.O_EXCL:
+            seen_flags.append((Path(path).name, flags))
+        return real_open(path, flags & ~sentinel, *a, **kw)
+
+    sig_bundle = _make_minimal_signal_bundle(tmp_path / "bundle")
+    cf = tmp_path / "cloud_fix"
+    cf.mkdir()
+    bundle, bdir, factors, req, _ = _build_cloud_bundle(cf)
+    monkeypatch.setattr(protected_paths, "_HAS_DIR_FD", False)
+    monkeypatch.setattr(protected_paths.os, "O_BINARY", sentinel, raising=False)
+    monkeypatch.setattr(protected_paths.os, "open", _capture_open)
+
+    rows = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01",
+             "instrument_id": "000001.XSHE", "target_weight": 0.5}]
+    export_signal_artifacts(sig_bundle, tmp_path / "signals", target_positions=rows, formats=("jsonl",))
+    jq_compiler.export_bundle(bundle, tmp_path / "cloud", bundle_dir=bdir, factor_files=factors, requirements_path=req)
+
+    assert len(seen_flags) >= 6
+    assert all(bool(flags & sentinel) for _, flags in seen_flags), f"Missing O_BINARY in: {seen_flags}"

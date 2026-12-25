@@ -189,12 +189,13 @@ def _atomic_write(target: Path, job_resolved: Path, label: str, writer: Any) -> 
 
 
 def _write_json_atomic(
-    payload: Mapping[str, Any], target: Path, job_resolved: Path, label: str, *, protected: Sequence[Path] = (),
+    payload: Mapping[str, Any], target: Path, job_resolved: Path, label: str,
+    *, protected: Sequence[Path] = (), expected_under_id: tuple[int, int] | None = None,
 ) -> None:
     from utils.protected_paths import write_bytes_anchored
     raw = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     try:
-        write_bytes_anchored(target, raw, protected=protected, label=label, must_be_under=job_resolved)
+        write_bytes_anchored(target, raw, protected=protected, label=label, must_be_under=job_resolved, expected_under_id=expected_under_id)
     except ValueError as exc:
         raise BacktestBackendError(f"{label}: {exc}") from exc
 
@@ -516,6 +517,10 @@ class NautilusBackendAdapter:
         if sig_src is None or snap_src is None:
             raise BacktestBackendError("Nautilus prepare_job requires 'signal_pack' and 'snapshot_dir' inputs")
         protected_paths = tuple(Path(p) for p in inputs.get("protected_paths", ()))
+        raw_job_id = inputs.get("expected_job_dir_id")
+        if raw_job_id is not None and (not isinstance(raw_job_id, tuple) or len(raw_job_id) != 2 or not all(type(v) is int for v in raw_job_id)):
+            raise BacktestBackendError("expected_job_dir_id must be a 2-tuple of ints")
+        expected_job_dir_id: tuple[int, int] | None = raw_job_id
         sig_filename, sig_sha, sig_manifest, sig_df = _stage_signal_pack(
             Path(sig_src), job_dir / "signal_pack", job_resolved, protected=protected_paths,
         )
@@ -689,7 +694,7 @@ class NautilusBackendAdapter:
             price_limits_enabled=bool(ruleset.price_limit_model.enabled),
             calendar_hash=rt.calendar_hash,
         )
-        _write_json_atomic(meta, rules_dir / "rules_meta.json", job_resolved, "rules_meta.json", protected=protected_paths)
+        _write_json_atomic(meta, rules_dir / "rules_meta.json", job_resolved, "rules_meta.json", protected=protected_paths, expected_under_id=expected_job_dir_id)
         schema_dir = _checked_job_subdir(job_dir / "record_schema", job_resolved, "record_schema")
         for tname, schema in TABLE_SCHEMAS.items():
             empty = pa.Table.from_pydict({f.name: [] for f in schema}, schema=schema)
@@ -764,4 +769,4 @@ class NautilusBackendAdapter:
             backend_config_sha256=_canonical_sha256(inner),
             **strategy_fields,
         )
-        _write_json_atomic(spec_out, job_dir / "run_spec.json", job_resolved, "run_spec.json", protected=protected_paths)
+        _write_json_atomic(spec_out, job_dir / "run_spec.json", job_resolved, "run_spec.json", protected=protected_paths, expected_under_id=expected_job_dir_id)

@@ -203,23 +203,36 @@ def launch_backend(
                 return LaunchResult(True, adapter.backend_id, EXIT_SUCCESS, run_key, True, reused[0], reused[1])
 
             exec_id = _cleanup_cached_artifacts(exec_dir, protected=protected)
-            job_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                with open_anchored_dir(
+                    job_dir, protected=protected, label=JOB_DIRNAME,
+                    must_be_under=exec_dir, expected_under_id=exec_id, create=True,
+                ) as (_, _, job_id):
+                    pass
+            except ValueError as exc:
+                raise ExecutionRecordError(f"Unsafe {JOB_DIRNAME} directory under {exec_dir}: {exc}") from exc
             job_payload = {
                 "backend_id": adapter.backend_id.value, "run_key": run_key, "bundle_hash": bundle_hash,
                 "snapshot_manifest_sha256": snapshot_manifest_sha256, "output_record_dir": str(record_dir),
                 "run_spec": dict(run_spec),
             }
             encoded_spec = (json.dumps(json_compatible(job_payload), ensure_ascii=False, indent=2, default=str, allow_nan=False) + "\n").encode("utf-8")
-            write_bytes_anchored(job_dir / RUN_SPEC_FILENAME, encoded_spec, protected=protected, label=RUN_SPEC_FILENAME, must_be_under=exec_dir)
+            write_bytes_anchored(
+                job_dir / RUN_SPEC_FILENAME, encoded_spec, protected=protected,
+                label=RUN_SPEC_FILENAME, must_be_under=job_dir, expected_under_id=job_id,
+            )
             prepare_inputs = dict(inputs or {})
             if protected:
                 prepare_inputs.setdefault("protected_paths", tuple(protected))
+            prepare_inputs.setdefault("expected_job_dir_id", job_id)
             adapter.prepare_job(job_dir, job_payload, prepare_inputs)
             try:
-                with open_anchored_dir(job_dir, protected=protected, label=JOB_DIRNAME, must_be_under=exec_dir, create=False) as (job_fd, _, _):
-                    est = os.stat(exec_dir, follow_symlinks=False)
-                    if (est.st_dev, est.st_ino) != exec_id:
-                        raise ValueError("execution_dir identity drifted during prepare_job")
+                with open_anchored_dir(
+                    job_dir, protected=protected, label=JOB_DIRNAME,
+                    must_be_under=exec_dir, expected_under_id=exec_id, create=False,
+                ) as (job_fd, _, post_job_id):
+                    if post_job_id != job_id:
+                        raise ValueError("job directory identity drifted during prepare_job")
                     read_file_at(job_fd, RUN_SPEC_FILENAME, protected=protected, label=RUN_SPEC_FILENAME)
             except (OSError, ValueError) as exc:
                 raise ExecutionRecordError(f"Unsafe {RUN_SPEC_FILENAME} after prepare_job under {exec_dir}: {exc}") from exc
