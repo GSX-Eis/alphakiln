@@ -1058,3 +1058,27 @@ def test_nere3254_r1_p0_2_fractional_liquidation_flattens_group(n: int) -> None:
     if n == 5:
         by_id = {e.event_id: e for e in out.ranked_events}
         assert by_id["A"].cashflow_count == 0 and by_id["C"].cashflow_pnl == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize("paired", [True, False])
+def test_nere3254_r2_p1_1_liquidation_fee_map_without_verified_owner(paired: bool) -> None:
+    """NERE-3254 R2 P1-1 (I6): explicit cashflow_event_map retains priority when no pre-liquidation named owner is verified."""
+    d, inst = "2026-03-10", "SYNA.BINANCE"
+    rows = [("f-000001", 0, "BUY", 2., 100., None),
+            ("liq-close-000002", 4, "SELL", 2., 90., None)] if paired else [
+            ("f-000003", 4, "BUY", 1., 90., "C")]
+    fills = pa.Table.from_pylist([
+        dict(fill_id=fid, timestamp_utc=_utc(d, h), instrument_id=inst, side=side,
+             qty=q, price=px, multiplier=1., fee=0., spread_group_id=g)
+        for fid, h, side, q, px, g in rows
+    ], schema=TABLE_SCHEMAS["fills"])
+    cfs = pa.Table.from_pylist([dict(cashflow_id="cf-liq-000001", timestamp_utc=_utc(d, 4),
+        session_date=d, instrument_id=inst, kind="liquidation", amount=-0.9,
+        currency="USDT", fx_rate_to_base=1.)], schema=TABLE_SCHEMAS["cashflows"])
+    pnl = -20.9 if paired else -0.9
+    eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11"), session_date=d,
+        equity=1000. + pnl, pnl=pnl)], schema=TABLE_SCHEMAS["equity"])
+    out = analyze_drop_top_k(_make_record(fills=fills, equity=eq, cashflows=cfs),
+        k=1, book=1000., capital_base=1000., session_calendar=SessionCalendar("UTC_24X7", d, "2026-03-11"),
+        cashflow_event_map={"cf-liq-000001": "A"})
+    assert {e.event_id: e.cashflow_pnl for e in out.ranked_events if e.cashflow_count} == {"A": -0.9}
