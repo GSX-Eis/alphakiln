@@ -2961,3 +2961,63 @@ def test_nere3270_same_availability_l2_sequence_check(recorded_px: float, expect
                 fill_model="l2_orderbook", slippage_rate=0.001, l2_books={cid: books},
             )
         assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+
+
+def test_nere3270_crypto_perp_validates_latest_same_availability_book(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3270 R2 P1-1: crypto_perp_native consumes latest same-avail_ns book only (rejects overwritten earlier book)."""
+    import sys
+
+    backend = BackendId.CRYPTO_PERP_NATIVE
+    monkeypatch.setattr(sys.modules[__name__], "BackendId", SimpleNamespace(NAUTILUS=backend))
+    test_nere3270_same_availability_l2_sequence_check(101.0 * 1.001, False)
+    test_nere3270_same_availability_l2_sequence_check(100.0 * 1.001, True)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "fill_model", "liq_qty", "liq_px", "expect_rem"),
+    [
+        ("partial_l2_ok", "l2_orderbook", 400.0, 90.0, 500.0),
+        ("partial_bar_open_ok", "bar_open", 400.0, 90.0, 500.0),
+        ("partial_l2_slipped_rejected", "l2_orderbook", 400.0, 89.91, None),
+        ("partial_l2_exceeds_depth_rejected", "l2_orderbook", 450.0, 90.0, None),
+        ("partial_bar_open_overshoot_rejected", "bar_open", 950.0, 90.0, None),
+    ],
+)
+def test_nere3270_deferred_liquidation_accepts_partial_l2_fill(
+    case_id: str, fill_model: str, liq_qty: float, liq_px: float, expect_rem: float | None
+) -> None:
+    """NERE-3270 R2 P1-2 (I6): liq-open- accepts valid partial reducing IOC fills while enforcing zero-slippage & bounds."""
+    from tools.backtest_backends.importer import _BarRow, _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+
+    cid, day = "SYN.BINANCE", "2026-01-05"
+    t0 = pd.Timestamp(day, tz="UTC").value
+    t1 = t0 + 60_000_000_000
+    t2 = t1 + 60_000_000_000
+    books = [
+        _L2BookSnapshot(t0, 1, bids=((99.0, 900.0),), asks=((100.0, 900.0),)),
+        _L2BookSnapshot(t1, 2, bids=((90.0, 400.0),), asks=((91.0, 400.0),)),
+    ]
+    b0 = _BarRow(cid, t0, t1, day, 100.0, 100.0, 100.0, 100.0)
+    b1 = _BarRow(cid, t1, t2, day, 90.0, 90.0, 90.0, 90.0)
+    rows = [
+        dict(fill_id=fid, timestamp_utc=pd.Timestamp(ts, tz="UTC"), instrument_id=cid,
+             side=side, qty=qty, price=px, multiplier=10.0, fee=0.0)
+        for fid, ts, side, qty, px in [
+            ("f-0", t0, "BUY", 900.0, 100.1), ("liq-open-1", t1, "SELL", liq_qty, liq_px),
+        ]
+    ]
+    rec = SimpleNamespace(
+        metadata=SimpleNamespace(backend_id=BackendId.NAUTILUS),
+        fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]),
+    )
+    kw = dict(
+        price_eps=1e-9, fill_model=fill_model, slippage_rate=0.001, allow_close_liquidation=True,
+        l2_books={cid: books} if fill_model == "l2_orderbook" else None,
+    )
+    if expect_rem is not None:
+        matched, _ = _check_fills_in_bars(rec, {(cid, t0): b0, (cid, t1): b1}, {cid: [b0, b1]}, {day: [(t0, t2)]}, **kw)
+        assert sum(fill["signed_qty"] for fill in matched) == pytest.approx(expect_rem), case_id
+    else:
+        with pytest.raises(_CheckFailed) as exc_info:
+            _check_fills_in_bars(rec, {(cid, t0): b0, (cid, t1): b1}, {cid: [b0, b1]}, {day: [(t0, t2)]}, **kw)
+        assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE, case_id

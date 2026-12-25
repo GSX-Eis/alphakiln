@@ -1118,13 +1118,21 @@ def _check_fills_in_bars(
     running_pos: dict[str, float] = {}
     exp_tz_obj = ZoneInfo(expiry_tz) if isinstance(expiry_tz, str) else expiry_tz
 
+    rec_backend_id = getattr(getattr(record, "metadata", None), "backend_id", None)
+    is_cp_native = rec_backend_id == BackendId.CRYPTO_PERP_NATIVE
+    l2_latest_only = rec_backend_id != BackendId.NAUTILUS
+
     def _sweep_l2_at_cutoff(
         inst: str, ts_cutoff: int, side: str, qty: float, recorded_px: float, eff_slip: float, *, fill_id: str,
+        latest_only: bool = False,
     ) -> None:
         assert stream is not None
-        stream.stage_same_ts(ts_cutoff)
-        if inst not in stream._same_ts_stepped:
-            stream.step_same_ts(inst)
+        if latest_only:
+            stream.advance_to(ts_cutoff)
+        else:
+            stream.stage_same_ts(ts_cutoff)
+            if inst not in stream._same_ts_stepped:
+                stream.step_same_ts(inst)
         raw_px = _unslip_price(recorded_px, side, eff_slip, fill_id=fill_id, inst=inst)
         last_fq, last_vwap = 0.0, 0.0
         while True:
@@ -1139,7 +1147,7 @@ def _check_fills_in_bars(
                     ):
                         stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
                         return
-            if not stream.step_same_ts(inst):
+            if latest_only or not stream.step_same_ts(inst):
                 break
         _req(stream.has_snapshot(inst), F, f"No causal orderbook_l2 snapshot for {inst}")
         _req(last_fq + qty_eps >= qty and last_vwap > 0.0, F, f"fill {fill_id!r} ({inst}): qty {qty} exceeds remaining L2 {side} depth")
@@ -1178,9 +1186,12 @@ def _check_fills_in_bars(
             l2_matched = False
             if fill_model == "l2_orderbook":
                 assert stream is not None
-                stream.stage_same_ts(ts_ns)
-                if inst not in stream._same_ts_stepped:
-                    stream.step_same_ts(inst)
+                if l2_latest_only:
+                    stream.advance_to(ts_ns)
+                else:
+                    stream.stage_same_ts(ts_ns)
+                    if inst not in stream._same_ts_stepped:
+                        stream.step_same_ts(inst)
                 had_exec_depth, last_vwap = False, 0.0
                 while True:
                     if stream.has_snapshot(inst):
@@ -1192,7 +1203,7 @@ def _check_fills_in_bars(
                                 l2_matched = True
                                 l2_consumed = True
                                 break
-                    if not stream.step_same_ts(inst):
+                    if l2_latest_only or not stream.step_same_ts(inst):
                         break
                 if not l2_matched and had_exec_depth:
                     _req(False, F, f"fill {fill_id!r} ({inst}): expiry price {price} != exact zero-slippage L2 {side} VWAP {last_vwap}")
@@ -1207,15 +1218,18 @@ def _check_fills_in_bars(
             assert stream is not None
             if is_liq:
                 _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): liquidation fill requires allow_close_liquidation")
-                _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): liquidation must close an existing position")
+                pos_ok = (
+                    abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0
+                    and (abs(prior_pos + signed_qty) <= qty_eps if is_close_liq else abs(signed_qty) <= abs(prior_pos) + qty_eps)
+                )
+                _req(pos_ok, F, f"fill {fill_id!r} ({inst}): liquidation must {'close' if is_close_liq else 'reduce'} an existing position")
                 sess_date = _resolve_liq_sess(inst, ts_ns, prior_pos) if is_close_liq else next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
             else:
                 sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
             _req(sess_date is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
-            is_cp_native = getattr(getattr(record, "metadata", None), "backend_id", None) == BackendId.CRYPTO_PERP_NATIVE
             l2_cutoff = (ts_ns - 1) if (is_cp_native and is_close_liq and (s_segs := sess_segs.get(sess_date)) and ts_ns == s_segs[-1][1]) else ts_ns
             eff_slip = 0.0 if is_liq else resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
-            _sweep_l2_at_cutoff(inst, l2_cutoff, side, qty, price, eff_slip, fill_id=fill_id)
+            _sweep_l2_at_cutoff(inst, l2_cutoff, side, qty, price, eff_slip, fill_id=fill_id, latest_only=l2_latest_only)
             l2_consumed = True
         elif is_close_liq:
             # Explicit zero-slippage policy for close liquidation fills.
@@ -1226,9 +1240,9 @@ def _check_fills_in_bars(
             _req(bar is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): invalid close liquidation fill")
             sess_date = _resolve_liq_sess(inst, ts_ns, prior_pos, fallback=bar.session_date)
         elif is_open_liq:
-            # Explicit zero-slippage policy for deferred liquidation fills at first tradable open bar.
+            # Explicit zero-slippage policy for deferred liquidation fills (full or partial IOC reduction) at tradable open bar.
             _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): deferred liquidation fill requires allow_close_liquidation")
-            _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): deferred liquidation must close an existing position")
+            _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(signed_qty) <= abs(prior_pos) + qty_eps, F, f"fill {fill_id!r} ({inst}): deferred liquidation must reduce an existing position without overshooting")
             bar = exact.get((inst, ts_ns))
             _req(bar is not None and math.isfinite(bar.open), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): deferred liquidation requires exact tradable open bar")
             sess_date = bar.session_date
