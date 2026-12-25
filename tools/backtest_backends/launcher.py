@@ -222,9 +222,11 @@ def launch_backend(
                 label=RUN_SPEC_FILENAME, must_be_under=job_dir, expected_under_id=job_id,
             )
             prepare_inputs = dict(inputs or {})
-            if protected:
-                prepare_inputs.setdefault("protected_paths", tuple(protected))
-            prepare_inputs.setdefault("expected_job_dir_id", job_id)
+            caller_prot = tuple(Path(p) for p in (prepare_inputs.get("protected_paths") or ()))
+            merged_prot = tuple(dict.fromkeys((*(Path(p) for p in protected), *caller_prot)))
+            if merged_prot:
+                prepare_inputs["protected_paths"] = merged_prot
+            prepare_inputs["expected_job_dir_id"] = job_id
             adapter.prepare_job(job_dir, job_payload, prepare_inputs)
             try:
                 with open_anchored_dir(

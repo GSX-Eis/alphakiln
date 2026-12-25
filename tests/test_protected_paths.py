@@ -1269,3 +1269,89 @@ def test_s1b_non_dir_fd_writes_pass_o_binary_flag(tmp_path: Path, monkeypatch: p
 
     assert len(seen_flags) >= 6
     assert all(bool(flags & sentinel) for _, flags in seen_flags), f"Missing O_BINARY in: {seen_flags}"
+
+
+def test_s1b_launcher_forces_verified_job_dir_id_and_merges_protected_paths(tmp_path: Path) -> None:
+    """R3 P0-1a: caller inputs cannot override launcher's verified expected_job_dir_id or strip protected_paths."""
+    from tests.test_backtest_backend_framework import _FakeAdapter, _make_fake_env
+    from tools.backtest_backends.launcher import launch_backend
+
+    lockfile, runner = tmp_path / "uv.lock", tmp_path / "runner.py"
+    lockfile.write_text("version = 1\n", encoding="utf-8")
+    runner.write_text("raise SystemExit(2)\n", encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    class _CaptureAdapter(_FakeAdapter):
+        def prepare_job(self, job_dir: Path, run_spec: Any, inputs: Any) -> None:
+            captured["job_dir"] = job_dir
+            captured["inputs"] = dict(inputs)
+
+    adapter = _CaptureAdapter(lockfile, runner)
+    env_root = tmp_path / "envs"
+    _make_fake_env(adapter, env_root)
+    prot_file = tmp_path / "readonly.duckdb"
+    prot_file.write_bytes(b"DB")
+    exec_dir = tmp_path / "exec"
+
+    launch_backend(
+        adapter,
+        execution_dir=exec_dir,
+        bundle_hash="a" * 64,
+        snapshot_manifest_sha256="b" * 64,
+        run_spec={"mode": "exit_config"},
+        inputs={"expected_job_dir_id": None, "protected_paths": ()},
+        env_root=env_root,
+        protected=(prot_file,),
+    )
+    jst = os.lstat(captured["job_dir"])
+    assert captured["inputs"]["expected_job_dir_id"] == (jst.st_dev, jst.st_ino)
+    assert prot_file in captured["inputs"]["protected_paths"]
+
+
+def test_s1b_expected_under_id_fails_closed_when_bound_base_deleted(tmp_path: Path) -> None:
+    """R3 P0-1b: deleted bound base raises ValueError without recreating it; valid anchor still creates subdirs."""
+    from utils.protected_paths import open_anchored_dir
+
+    # 1. Deleted bound job_dir must NOT be recreated by write_bytes_anchored or open_anchored_dir(create=True).
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    jst = os.lstat(job_dir)
+    job_id = (jst.st_dev, jst.st_ino)
+    job_dir.rmdir()
+
+    with pytest.raises(ValueError, match="anchored directory open failed"):
+        write_bytes_anchored(job_dir / "run_spec.json", b"{}", protected=(), must_be_under=job_dir, expected_under_id=job_id)
+    assert not job_dir.exists()
+
+    with pytest.raises(ValueError, match="anchored directory open failed"):
+        with open_anchored_dir(job_dir, protected=(), must_be_under=job_dir, expected_under_id=job_id, create=True):
+            pass
+    assert not job_dir.exists()
+
+    # 2. Positive case: verified existing exec_dir anchor still allows creating nested job subdir.
+    exec_dir = tmp_path / "exec"
+    exec_dir.mkdir()
+    est = os.lstat(exec_dir)
+    exec_id = (est.st_dev, est.st_ino)
+    nested_job = exec_dir / "job"
+    with open_anchored_dir(nested_job, protected=(), must_be_under=exec_dir, expected_under_id=exec_id, create=True) as (_, res, nid):
+        assert res == nested_job.resolve()
+        nst = os.lstat(nested_job)
+        assert nid == (nst.st_dev, nst.st_ino)
+    assert nested_job.is_dir()
+
+
+def test_s1b_write_file_exclusive_path_never_calls_path_chmod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3 P0-2: write_file_exclusive_path never falls back to post-close path-based os.chmod."""
+    from utils import protected_paths
+
+    chmod_calls: list[Any] = []
+    monkeypatch.delattr(protected_paths.os, "fchmod", raising=False)
+    monkeypatch.setattr(protected_paths.os, "chmod", lambda *a, **kw: chmod_calls.append((a, kw)))
+
+    target = tmp_path / "manifest.json"
+    file_id = protected_paths.write_file_exclusive_path(target, b'{"ok":true}\n', mode=0o600, exact_mode=True)
+    assert chmod_calls == []
+    assert target.read_bytes() == b'{"ok":true}\n'
+    st = os.lstat(target)
+    assert file_id == (st.st_dev, st.st_ino)

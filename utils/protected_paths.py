@@ -298,7 +298,7 @@ def open_anchored_dir(
             try:
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
-                if not create:
+                if not create or (expected_under_id is not None and not anchor_matched):
                     raise
                 try:
                     os.mkdir(part, 0o755, dir_fd=cur_fd)
@@ -469,7 +469,6 @@ def write_file_exclusive_path(path: Path, data: bytes, *, mode: int = 0o600, exa
                 lst = os.lstat(path)
                 if stat.S_ISREG(lst.st_mode) and (lst.st_dev, lst.st_ino) == file_id: os.unlink(path)
             except OSError: pass
-    if exact_mode and not hasattr(os, "fchmod"): os.chmod(path, target_mode)
     return file_id
 
 
