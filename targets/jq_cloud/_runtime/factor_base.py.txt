@@ -556,7 +556,9 @@ class FactorBase:
         if filtered_rows:
             result_df = pd.concat(filtered_rows, ignore_index=True)
             if orig_attrs:
-                result_df.attrs = dict(orig_attrs, **dict(getattr(result_df, 'attrs', None) or {}))
+                merged_attrs = dict(orig_attrs)
+                merged_attrs.update(getattr(result_df, 'attrs', None) or {})
+                result_df.attrs = merged_attrs
             self.logger.debug(f"动态股票池过滤后数据形状: {result_df.shape}")
             return result_df
         empty_df = pd.DataFrame(columns=df.columns)
@@ -1406,6 +1408,9 @@ class FactorBase:
         if 'date' in df.columns and 'code' in df.columns:
             orig_attrs = dict(getattr(df, 'attrs', None) or {})
             df = df.sort_values(['code', 'date'], kind='mergesort').reset_index(drop=True)
-            df.attrs = dict(orig_attrs, **dict(getattr(df, 'attrs', None) or {}), _sorted_by_code_date=True)
+            merged_attrs = dict(orig_attrs)
+            merged_attrs.update(getattr(df, 'attrs', None) or {})
+            merged_attrs['_sorted_by_code_date'] = True
+            df.attrs = merged_attrs
         
         return df

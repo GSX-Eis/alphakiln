@@ -1575,3 +1575,34 @@ def test_quanta_alpha_max_research_date_override_and_default(tmp_path: Path) -> 
     )
     res_cfg = realize_proposals(cfg_override_in, tmp_path / "out_cfg.json")
     assert res_cfg["windows"]["validation"]["end"] == "2024-12-31"
+
+
+@pytest.mark.parametrize("raw_line", ["max_research_date: 2024-06-30", 'max_research_date: "2024-06-30"'])
+def test_quanta_alpha_max_research_date_from_yaml_file(tmp_path: Path, raw_line: str) -> None:
+    """NERE-3268 Gate1-R1 P1-3: mining YAML schema accepts and validates max_research_date from real YAML files."""
+    from pydantic import ValidationError
+    from factor_mining.symbolic import quanta_alpha as qa
+
+    template = qa.REPO_ROOT / "config/factors/mining/dso_default.yaml"
+    config = tmp_path / "research.yaml"
+    config.write_text(
+        template.read_text(encoding="utf-8") + f"\n{raw_line}\n",
+        encoding="utf-8",
+    )
+    loaded = qa._load_symbolic_config({"config": config.name}, tmp_path / "input.json")
+    assert qa._resolve_max_research_date(config=loaded) == pd.Timestamp("2024-06-30")
+
+    # Invalid YAML values (null, int, malformed/nonexistent date) must still fail closed.
+    for bad_line in (
+        "max_research_date: null",
+        "max_research_date: 20240630",
+        "max_research_date: 2024-02-30",
+        'max_research_date: "not-a-date"',
+    ):
+        bad_cfg = tmp_path / "bad_research.yaml"
+        bad_cfg.write_text(
+            template.read_text(encoding="utf-8") + f"\n{bad_line}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError):
+            qa._load_symbolic_config({"config": bad_cfg.name}, tmp_path / "input.json")

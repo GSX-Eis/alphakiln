@@ -659,7 +659,8 @@ def _unallowlisted_jq_adapter_diffs(local_src: str, cloud_src: str) -> list[str]
     assert local_doc in local_norm and cloud_doc in cloud_norm
     cloud_norm = cloud_norm.replace(cloud_doc, local_doc, 1)
 
-    # 2. Python 3.6 stdlib imports & AdapterRuntimeConfig (cloud avoids Python 3.7+ dataclasses)
+    # 2. Python 3.6 stdlib imports & AdapterRuntimeConfig boilerplate (cloud avoids Python 3.7+ dataclasses).
+    # Only exact boilerplate lines are normalized; validation & MappingProxyType freeze stay unmasked!
     local_imports = (
         "from contextlib import contextmanager\n"
         "from dataclasses import dataclass, field, replace\n"
@@ -684,9 +685,93 @@ def _unallowlisted_jq_adapter_diffs(local_src: str, cloud_src: str) -> list[str]
     assert local_cal_import in local_norm and cloud_cal_import in cloud_norm
     cloud_norm = cloud_norm.replace(cloud_cal_import, local_cal_import, 1)
 
-    local_cfg_cls = local_norm[local_norm.index("@dataclass(frozen=True)\nclass AdapterRuntimeConfig:"):local_norm.index("# Legacy module-level fallback")]
-    cloud_cfg_cls = cloud_norm[cloud_norm.index("class AdapterRuntimeConfig:"):cloud_norm.index("# Legacy module-level fallback")]
-    cloud_norm = cloud_norm.replace(cloud_cfg_cls, local_cfg_cls, 1)
+    cloud_cfg_head = (
+        "class AdapterRuntimeConfig:\n"
+        '    """Immutable runtime hook and Cloud API mapping configuration for JQFactorAdapter."""\n'
+        "\n"
+        "    _FIELDS = (\n"
+        '        "cloud_api_mapping",\n'
+        '        "external_get_price",\n'
+        '        "external_get_factor_values",\n'
+        '        "external_get_valuation",\n'
+        '        "external_fundamentals_api",\n'
+        '        "external_pit_mode",\n'
+        "    )\n"
+        "\n"
+        "    def __init__(\n"
+        "        self,\n"
+        "        cloud_api_mapping=_UNSET,\n"
+        "        external_get_price=None,\n"
+        "        external_get_factor_values=None,\n"
+        "        external_get_valuation=None,\n"
+        "        external_fundamentals_api=None,\n"
+        "        external_pit_mode=None,\n"
+        "    ):"
+    )
+    local_cfg_head = (
+        "@dataclass(frozen=True)\n"
+        "class AdapterRuntimeConfig:\n"
+        '    """Immutable runtime hook and Cloud API mapping configuration for JQFactorAdapter."""\n'
+        "\n"
+        "    cloud_api_mapping: Mapping = field(default_factory=lambda: MappingProxyType({}))\n"
+        "    external_get_price: Optional[Callable] = None\n"
+        "    external_get_factor_values: Optional[Callable] = None\n"
+        "    external_get_valuation: Optional[Callable] = None\n"
+        "    external_fundamentals_api: Optional[Tuple] = None\n"
+        "    external_pit_mode: Optional[str] = None\n"
+        "\n"
+        "    def __post_init__(self):"
+    )
+    assert cloud_cfg_head in cloud_norm and local_cfg_head in local_norm
+    cloud_norm = cloud_norm.replace(cloud_cfg_head, local_cfg_head, 1)
+
+    cloud_cfg_tail = (
+        '        object.__setattr__(self, "cloud_api_mapping", frozen_map)\n'
+        '        object.__setattr__(self, "external_get_price", external_get_price)\n'
+        '        object.__setattr__(self, "external_get_factor_values", external_get_factor_values)\n'
+        '        object.__setattr__(self, "external_get_valuation", external_get_valuation)\n'
+        '        object.__setattr__(self, "external_fundamentals_api", external_fundamentals_api)\n'
+        '        object.__setattr__(self, "external_pit_mode", external_pit_mode)\n'
+        "\n"
+        "    def __setattr__(self, name, value):\n"
+        '        raise AttributeError("AdapterRuntimeConfig is immutable")\n'
+        "\n"
+        "    def __delattr__(self, name):\n"
+        '        raise AttributeError("AdapterRuntimeConfig is immutable")\n'
+        "\n"
+        "    def __eq__(self, other):\n"
+        "        if not isinstance(other, AdapterRuntimeConfig):\n"
+        "            return NotImplemented\n"
+        "        return all(getattr(self, field_name) == getattr(other, field_name) for field_name in self._FIELDS)\n"
+        "\n"
+        "    def __repr__(self):\n"
+        '        parts = ", ".join("{}={!r}".format(field_name, getattr(self, field_name)) for field_name in self._FIELDS)\n'
+        '        return "AdapterRuntimeConfig({})".format(parts)\n'
+        "\n"
+        "\n"
+        "def _replace_runtime_config(config, **updates):\n"
+        "    values = {field_name: getattr(config, field_name) for field_name in AdapterRuntimeConfig._FIELDS}\n"
+        "    values.update(updates)\n"
+        "    return AdapterRuntimeConfig(**values)"
+    )
+    local_cfg_tail = '        object.__setattr__(self, "cloud_api_mapping", frozen_map)'
+    assert cloud_cfg_tail in cloud_norm and local_cfg_tail in local_norm
+    cloud_norm = cloud_norm.replace(cloud_cfg_tail, local_cfg_tail, 1)
+
+    # Normalize only the exact variable-name binding inside AdapterRuntimeConfig validation body;
+    # any logic change (e.g. disabling external_pit_mode validation) remains exposed in the diff.
+    for cloud_expr, local_expr in (
+        ("if external_pit_mode is not None and external_pit_mode not in (",
+         "if self.external_pit_mode is not None and self.external_pit_mode not in ("),
+        ('raise ValueError("invalid_pit_mode: {!r}".format(external_pit_mode))',
+         'raise ValueError("invalid_pit_mode: {!r}".format(self.external_pit_mode))'),
+        ("if cloud_api_mapping is _UNSET or cloud_api_mapping is None:",
+         "raw_map = self.cloud_api_mapping\n        if raw_map is None:"),
+        ("elif isinstance(cloud_api_mapping, Mapping):\n            frozen_map = _freeze_mapping(cloud_api_mapping)",
+         "elif isinstance(raw_map, Mapping):\n            frozen_map = _freeze_mapping(raw_map)"),
+    ):
+        if cloud_expr in cloud_norm:
+            cloud_norm = cloud_norm.replace(cloud_expr, local_expr, 1)
     cloud_norm = cloud_norm.replace("_replace_runtime_config(", "replace(")
 
     # 3. _bars_per_day inline lookup (cloud forbids static `from utils...` imports)
@@ -744,6 +829,58 @@ def _unallowlisted_jq_adapter_diffs(local_src: str, cloud_src: str) -> list[str]
     ))
 
 
+def _canonical_func_ast(
+    source: str, func_name: str, *, class_name: str | None = None, drop_arg: str | None = None,
+    replace_name: tuple[str, str] | None = None,
+) -> str:
+    """Return normalized AST unparse of a function/method (ignoring docstrings and explicit wiring)."""
+    tree = ast.parse(source)
+    body = tree.body
+    if class_name is not None:
+        cls = next(node for node in body if isinstance(node, ast.ClassDef) and node.name == class_name)
+        body = cls.body
+    fn = next(node for node in body if isinstance(node, ast.FunctionDef) and node.name == func_name)
+    fn.decorator_list = []
+    if (fn.body and isinstance(fn.body[0], ast.Expr)
+            and isinstance(fn.body[0].value, ast.Constant)
+            and isinstance(fn.body[0].value.value, str)):
+        fn.body = fn.body[1:]
+    if drop_arg is not None:
+        fn.args.args = [arg for arg in fn.args.args if arg.arg != drop_arg]
+    if replace_name is not None:
+        old_name, new_name = replace_name
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Name) and node.id == old_name:
+                node.id = new_name
+    return ast.unparse(ast.fix_missing_locations(fn))
+
+
+def _unallowlisted_factor_base_shared_diffs(cloud_fb_src: str) -> list[str]:
+    """Compare shared pure-logic FactorBase methods against canonical local utils/factor_core implementations."""
+    import difflib
+
+    legacy_storage_src = (ROOT / "utils/factor_core/legacy_storage.py").read_text(encoding="utf-8")
+    execution_src = (ROOT / "utils/factor_core/execution.py").read_text(encoding="utf-8")
+
+    shared_methods = (
+        ("_parse_stock_pool_intervals", legacy_storage_src, None, None),
+        ("_get_stock_pool_intervals", legacy_storage_src, "factor_base_cls", ("factor_base_cls", "FactorBase")),
+        ("get_stock_pool_for_date", legacy_storage_src, "factor_base_cls", ("factor_base_cls", "FactorBase")),
+        ("_normalize_factor_dataframe", execution_src, None, None),
+        ("vectorized_rolling_window", execution_src, None, None),
+    )
+    diffs: list[str] = []
+    for method_name, local_src, drop_arg, rename in shared_methods:
+        local_norm = _canonical_func_ast(local_src, method_name, drop_arg=drop_arg, replace_name=rename)
+        cloud_norm = _canonical_func_ast(cloud_fb_src, method_name, class_name="FactorBase")
+        if local_norm != cloud_norm:
+            diffs.extend(difflib.unified_diff(
+                local_norm.splitlines(), cloud_norm.splitlines(),
+                fromfile=f"local:{method_name}", tofile=f"cloud:{method_name}", lineterm="",
+            ))
+    return diffs
+
+
 def test_jq_cloud_runtime_sync_and_intentional_allowlist():
     """NERE-3268 (I5): detect any unallowlisted drift between local and cloud runtime files."""
     local_adapter = (ROOT / "utils/jq_factor_adapter.py").read_text(encoding="utf-8")
@@ -764,13 +901,82 @@ def test_jq_cloud_runtime_sync_and_intentional_allowlist():
                                     "batch_size = max(2, int(max_rows // per_security))", 1)
     assert _unallowlisted_jq_adapter_diffs(local_adapter, drifted), "Drift detector failed to catch unallowlisted edit"
 
-    # Cloud factor_base.py.txt has zero obsolete pickle cache or deprecated factor_bridge imports.
+    # Cloud factor_base.py.txt has zero obsolete pickle cache or deprecated factor_bridge imports,
+    # and shared pure-logic methods match canonical utils/factor_core implementations.
     assert "import pickle" not in cloud_fb
     assert "pickle." not in cloud_fb
     assert "import tempfile" not in cloud_fb
     assert "backtest_and_analysis.time_series.factor_bridge" not in cloud_fb
+    fb_diffs = _unallowlisted_factor_base_shared_diffs(cloud_fb)
+    assert fb_diffs == [], "Unallowlisted FactorBase shared-logic drift:\n" + "\n".join(fb_diffs[:40])
+
+    # Self-check: unallowlisted change to shared FactorBase logic MUST fail drift detection.
+    fb_drifted = cloud_fb.replace("if len(data) < window_size:", "if len(data) <= window_size:", 1)
+    assert fb_drifted != cloud_fb
+    assert _unallowlisted_factor_base_shared_diffs(fb_drifted), "FactorBase drift guard missed shared-logic mutation"
+
     ast.parse(cloud_adapter, feature_version=(3, 6))
     ast.parse(cloud_fb, feature_version=(3, 6))
+
+
+def test_adapter_drift_guard_rejects_changes_to_pit_validation():
+    """NERE-3268 Gate1-R1 P1-4 (I5): drift guard must not mask changes inside AdapterRuntimeConfig validation."""
+    local = (ROOT / "utils/jq_factor_adapter.py").read_text(encoding="utf-8")
+    cloud = (ROOT / "targets/jq_cloud/_runtime/jq_factor_adapter.py.txt").read_text(encoding="utf-8")
+    changed = cloud.replace(
+        "if external_pit_mode is not None and external_pit_mode not in (",
+        "if False and external_pit_mode not in (",
+        1,
+    )
+    assert changed != cloud
+    assert _unallowlisted_jq_adapter_diffs(local, changed)
+
+
+def test_cloud_factor_sort_preserves_attrs_on_repeat():
+    """NERE-3268 Gate1-R1 P1-1 (I5): repeated optimize_dataframe_operations preserves attrs without TypeError."""
+    from targets.jq_cloud._build.compiler_pipeline import lift_minimal_factor_base
+
+    ns = {"__name__": "__cloud_runtime__"}
+    exec(lift_minimal_factor_base(), ns)
+    cls = ns["FactorBase"]
+    factor = object.__new__(cls)
+    data = pd.DataFrame({
+        "date": pd.to_datetime(["2024-02-28", "2024-02-27"]),
+        "code": ["A", "A"],
+    })
+    data.attrs["month_end_dates"] = ("2024-02-28",)
+    first = factor.optimize_dataframe_operations(data)
+    second = factor.optimize_dataframe_operations(first)
+    pd.testing.assert_frame_equal(second, first)
+    assert second.attrs == {
+        "month_end_dates": ("2024-02-28",), "_sorted_by_code_date": True,
+    }
+
+
+def test_cloud_legacy_runtime_config_is_thread_isolated():
+    """NERE-3268 Gate1-R1 P1-2 (I5): Python 3.6 ContextVar fallback isolates threads and restores nested overrides."""
+    import builtins
+    from concurrent.futures import ThreadPoolExecutor
+    from targets.jq_cloud._build.assembler import compose_adapter_block
+
+    def legacy_import(name, *args, **kwargs):
+        if name == "contextvars":
+            raise ImportError(name)
+        return builtins.__import__(name, *args, **kwargs)
+
+    ns = {"__name__": "__cloud_runtime__",
+          "__builtins__": dict(vars(builtins), __import__=legacy_import)}
+    exec(compose_adapter_block(), ns)
+    adapter = ns["JQFactorAdapter"]({}, freq="daily", window=10)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(adapter._resolve_pit_mode).result() == "backtest"
+        with ns["adapter_runtime_context"](external_pit_mode="research"):
+            assert adapter._resolve_pit_mode() == "research"
+            assert pool.submit(adapter._resolve_pit_mode).result() == "backtest"
+            with ns["adapter_runtime_context"](external_pit_mode="backtest"):
+                assert adapter._resolve_pit_mode() == "backtest"
+            assert adapter._resolve_pit_mode() == "research"
+        assert adapter._resolve_pit_mode() == "backtest"
 
 
 def test_cloud_runtime_vs_local_adapter_parity_i1_i2_i5():

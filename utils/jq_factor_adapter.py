@@ -8,19 +8,32 @@ from typing import Callable, Optional, Tuple
 try:
     from contextvars import ContextVar
 except ImportError:  # pragma: no cover - Python 3.6 fallback
+    import threading as _threading
+
     class ContextVar:  # type: ignore[no-redef]
+        _MISSING = object()
+
         def __init__(self, name, default=None):
-            self._value = default
+            self.name = name
+            self._default = default
+            self._local = _threading.local()
 
         def get(self):
-            return self._value
+            return getattr(self._local, "value", self._default)
 
         def set(self, value):
-            prev, self._value = self._value, value
+            prev = getattr(self._local, "value", self._MISSING)
+            self._local.value = value
             return prev
 
         def reset(self, token):
-            self._value = token
+            if token is self._MISSING:
+                try:
+                    delattr(self._local, "value")
+                except AttributeError:
+                    pass
+            else:
+                self._local.value = token
 
 from utils.pit import apply_pit_adjustment
 try:
