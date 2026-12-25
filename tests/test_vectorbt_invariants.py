@@ -1361,16 +1361,37 @@ def test_a5_dynamic_pool_fractional_holding_period_fails_closed() -> None:
     ) == "first_bar_prewindow_signal_mismatch"
 
 
+@pytest.fixture(scope="module")
+def _nere3265_fallback_env() -> Any:
+    import duckdb
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+    from slots.jq_ashare_local import build_jq_ashare_local
+
+    conn = duckdb.connect(":memory:", config={"threads": 1})
+    declare_market_db(conn, "cn_equity")
+    seed_calendar(conn, "2026-01-01", "2026-01-31")
+    conn.execute(
+        "CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, "
+        "close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER)"
+    )
+    slot = build_jq_ashare_local(conn, start="2026-01-01", end="2026-01-31")
+    try:
+        yield conn, slot
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize("index_order", ["asset_date", "date_asset"])
 def test_nere3265_price_wide_none_fallback_pivot_and_prefix_invariance(
-    tmp_path: Path, index_order: str
+    tmp_path: Path, _nere3265_fallback_env: Any, index_order: str
 ) -> None:
-    """NERE-3265 TD-P0-2 (I1/I5/I6): price_wide=None fallback pivots pricing cleanly and preserves history prefix."""
+    """NERE-3265 TD-P0-2 (I1/I5/I6): price_wide=None fallback pivots pricing cleanly, matches normal orders/holdings/cash, and preserves prefix."""
     import logging
     from types import SimpleNamespace as NS
     from factor_synthesis.orchestration.backtest_bridge import run_vectorbt_backtest
 
-    dates = pd.bdate_range("2026-01-05", periods=10)
+    dates = pd.bdate_range("2026-01-05", periods=8)
     prices = pd.DataFrame(
         {
             "A": np.linspace(10.0, 12.0, len(dates)),
@@ -1388,72 +1409,95 @@ def test_nere3265_price_wide_none_fallback_pivot_and_prefix_invariance(
         index=dates,
     )
 
-    import duckdb
-    from calendar_test_support import seed_calendar
-    from market_db_samples import declare_market_db
+    conn, slot = _nere3265_fallback_env
 
-    with duckdb.connect(":memory:", config={"threads": 1}) as conn:
-        declare_market_db(conn, "cn_equity")
-        seed_calendar(conn, "2026-01-01", "2026-01-31")
-        conn.execute(
-            "CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, "
-            "close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER)"
+    def _run(pw: pd.DataFrame, sc: pd.DataFrame, *, fallback: bool = True) -> Any:
+        stacked = pw.stack()
+        if index_order == "asset_date":
+            stacked = stacked.swaplevel()
+        stacked.index = stacked.index.set_names([None, None])
+        conn.execute("DELETE FROM price_data_daily")
+        conn.executemany(
+            "INSERT INTO price_data_daily VALUES (?, CAST(? AS DATE), ?, ?, ?, ?, 1000.0, 10000.0, 1.0, ?, ?, 0)",
+            [(c, str(d.date()), float(pw.loc[d, c]), float(pw.loc[d, c]) * 1.02, float(pw.loc[d, c]) * 0.98,
+              float(pw.loc[d, c]), float(pw.loc[d, c]) * 1.1, float(pw.loc[d, c]) * 0.9)
+             for d in pw.index for c in pw.columns],
         )
+        captured_pf: list[Any] = []
 
-        def _run(pw: pd.DataFrame, sc: pd.DataFrame) -> pd.Series:
-            stacked = pw.stack()
-            if index_order == "asset_date":
-                stacked = stacked.swaplevel()
-            stacked.index = stacked.index.set_names([None, None])
-            conn.execute("DELETE FROM price_data_daily")
-            conn.executemany(
-                "INSERT INTO price_data_daily VALUES (?, CAST(? AS DATE), ?, ?, ?, ?, 1000.0, 10000.0, 1.0, ?, ?, 0)",
-                [(c, str(d.date()), float(pw.loc[d, c]), float(pw.loc[d, c]) * 1.02, float(pw.loc[d, c]) * 0.98,
-                  float(pw.loc[d, c]), float(pw.loc[d, c]) * 1.1, float(pw.loc[d, c]) * 0.9)
-                 for d in pw.index for c in pw.columns],
-            )
-            synth = NS(
-                config={
-                    "analysis_period": {"start_date": str(pw.index[0].date()), "end_date": str(pw.index[-1].date())},
-                    "synthesis_methods": {"m": {"method": "size_conditional_elasticnet"}},
-                    "performance_evaluation": {
-                        "top_k_strategy": {
-                            "enabled": True, "top_k": 1, "rebalance_freq": "daily",
-                            "score_source": "input_factor", "enable_tday_filter": False,
-                            "init_cash": 10_000.0, "cost_rate": 0.0, "portfolio_audit_enabled": False,
-                        }
-                    },
-                    "output_settings": {"save_alignment_data": False},
+        def _capture_returns(pf: Any) -> pd.Series:
+            captured_pf.append(pf)
+            return pf.returns().copy()
+
+        complete_price = (
+            (None, None)
+            if fallback
+            else (pw.rename_axis(index="date", columns="stock_code"), None)
+        )
+        synth = NS(
+            config={
+                "analysis_period": {"start_date": str(pw.index[0].date()), "end_date": str(pw.index[-1].date())},
+                "synthesis_methods": {"m": {"method": "size_conditional_elasticnet"}},
+                "performance_evaluation": {
+                    "top_k_strategy": {
+                        "enabled": True, "top_k": 1, "rebalance_freq": "daily",
+                        "score_source": "input_factor", "enable_tday_filter": False,
+                        "init_cash": 10_000.0, "cost_rate": 0.0, "portfolio_audit_enabled": False,
+                    }
                 },
-                config_path=str(tmp_path / "cfg.json"), run_id="fb",
-                factor_duckdb_path=None, price_duckdb_path=None, return_series_output_dir=None,
-                frequency="1d", _vectorbt_result_summaries=[], _execution_metrics={},
-                _p2_benchmark_done=True, skip_months_backtest=True, logger=logging.getLogger("test_fb"),
-                _resolve_active_synthesis_name=lambda fn, synthesis_name=None: "m",
-                _get_price_conn=lambda: conn,
-                _get_complete_price_data_for_vectorbt=lambda s, a, b: (None, None),
-                _use_slot_feeds=lambda: False, _get_slot=lambda: None,
-                _get_open_price_data=lambda s, a, b: None,
-                _compute_dynamic_pools_for_topk=lambda a, b: {},
-                _compute_execution_bars_fingerprint=lambda **kw: {"execution_bars_sha256": "0" * 64},
-                _build_backtest_trial_id=lambda **kw: "t1",
-                _extract_portfolio_returns=lambda pf: pf.returns().copy(),
-                _resolve_effective_execution_profile=lambda **kw: {},
-                _resolve_universe_filter_snapshot=lambda *a, **kw: {},
-            )
-            run_vectorbt_backtest(synth, sc, "m", stacked, synthesis_name="m")
-            assert len(synth._vectorbt_result_summaries) == 1
-            assert "error" not in synth._vectorbt_result_summaries[0], synth._vectorbt_result_summaries[0]
-            return synth._last_bundle_backtest["returns_series"]
+                "output_settings": {"save_alignment_data": False},
+            },
+            config_path=str(tmp_path / "cfg.json"), run_id="fb",
+            factor_duckdb_path=None, price_duckdb_path=None, return_series_output_dir=None,
+            frequency="1d", _vectorbt_result_summaries=[], _execution_metrics={},
+            _p2_benchmark_done=True, skip_months_backtest=True, logger=logging.getLogger("test_fb"),
+            _resolve_active_synthesis_name=lambda fn, synthesis_name=None: "m",
+            _get_price_conn=lambda: conn,
+            _get_complete_price_data_for_vectorbt=lambda s, a, b, _cp=complete_price: _cp,
+            _use_slot_feeds=lambda: True, _get_slot=lambda: slot,
+            _get_open_price_data=lambda s, a, b: None,
+            _compute_dynamic_pools_for_topk=lambda a, b: {},
+            _compute_execution_bars_fingerprint=lambda **kw: {"execution_bars_sha256": "0" * 64},
+            _build_backtest_trial_id=lambda **kw: "t1",
+            _extract_portfolio_returns=_capture_returns,
+            _resolve_effective_execution_profile=lambda **kw: {},
+            _resolve_universe_filter_snapshot=lambda *a, **kw: {},
+        )
+        run_vectorbt_backtest(synth, sc, "m", stacked, synthesis_name="m")
+        assert len(synth._vectorbt_result_summaries) == 1
+        assert "error" not in synth._vectorbt_result_summaries[0], synth._vectorbt_result_summaries[0]
+        assert len(captured_pf) == 1
+        return captured_pf[0]
 
-        cutoff = dates[5]
-        mutated = prices.copy()
-        mutated.loc[mutated.index > cutoff, :] *= 100.0
-        ret_full = _run(prices, scores)
-        ret_trunc = _run(prices.loc[:cutoff], scores.loc[:cutoff])
-        ret_mut = _run(mutated, scores)
-        pd.testing.assert_series_equal(ret_full.loc[:cutoff], ret_trunc, rtol=0.0, atol=1e-12)
-        pd.testing.assert_series_equal(ret_full.loc[:cutoff], ret_mut.loc[:cutoff], rtol=0.0, atol=1e-12)
+    def _instrument(label: Any) -> Any:
+        return label[-1] if isinstance(label, tuple) else label
+
+    def _holdings_and_orders(pf: Any) -> tuple[pd.DataFrame, pd.DataFrame]:
+        holdings = pf.assets().copy()
+        holdings.columns = holdings.columns.map(_instrument)
+        orders = pf.orders.records_readable.copy()
+        orders["Column"] = orders["Column"].map(_instrument)
+        return holdings, orders
+
+    cutoff = dates[4]
+    mutated = prices.copy()
+    mutated.loc[mutated.index > cutoff, :] *= 100.0
+    pf_fallback = _run(prices, scores, fallback=True)
+    pf_normal = _run(prices, scores, fallback=False)
+    pf_trunc = _run(prices.loc[:cutoff], scores.loc[:cutoff], fallback=True)
+    pf_mut = _run(mutated, scores, fallback=True)
+
+    # I1: history prefix invariance under truncation and future price perturbation.
+    pd.testing.assert_series_equal(pf_fallback.returns().loc[:cutoff], pf_trunc.returns(), rtol=0.0, atol=1e-12)
+    pd.testing.assert_series_equal(pf_fallback.returns().loc[:cutoff], pf_mut.returns().loc[:cutoff], rtol=0.0, atol=1e-12)
+
+    # I6: fallback orders, holdings, and cash match normal complete-price path identically.
+    actual_pos, actual_orders = _holdings_and_orders(pf_fallback)
+    expected_pos, expected_orders = _holdings_and_orders(pf_normal)
+    assert len(actual_orders) >= 2
+    pd.testing.assert_frame_equal(actual_orders, expected_orders)
+    pd.testing.assert_frame_equal(actual_pos, expected_pos, check_names=False)
+    pd.testing.assert_series_equal(pf_fallback.cash(), pf_normal.cash(), check_names=False)
 
 
 @pytest.mark.parametrize(

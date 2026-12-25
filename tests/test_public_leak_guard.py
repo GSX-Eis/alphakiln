@@ -408,13 +408,21 @@ def test_nere3265_commit_email_allowlist_twoside_merge_unresolvable_and_dispatch
     _git(repo, "checkout", "merge_after_cutoff")
     assert guard.main(["--repo", str(repo), "--check-commits"]) == 1
 
+    import re
+
     repo_bl = tmp_path / "blacklist_repo"
     repo_bl.mkdir()
     _init_repo(repo_bl)
+    synthetic_blocked = "blocked.user@private-fixture.example"
     bl_sha = _commit_with_emails(
         repo_bl, "x.py", "X = 1\n", "Historical blacklist email",
-        author_email=_j("ft1148", "137@gmail.com"), committer_email=info["good_author"],
+        author_email=synthetic_blocked, committer_email=info["good_author"],
     )
     monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", bl_sha)
+    monkeypatch.setattr(
+        guard,
+        "_FORBIDDEN_EMAIL_PATTERNS",
+        (("synthetic_blocked_email", re.compile(re.escape(synthetic_blocked), re.IGNORECASE)),),
+    )
     assert guard.main(["--repo", str(repo_bl), "--check-commits"]) == 1
 

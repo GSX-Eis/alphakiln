@@ -401,3 +401,35 @@ def test_nere3265_runtime_namespace_single_source_93_operators_parity() -> None:
     ):
         pd.testing.assert_series_equal(ns_direct[op_name](*args), ns_compiled[op_name](*args), atol=1e-12, rtol=0.0)
 
+
+def test_nere3265_runtime_operator_dependency_closure_parity() -> None:
+    """NERE-3265 R1 P1-4 (I5): all 93 operators compiled via minimal dependency closure match runtime_namespace."""
+    import inspect
+    from factor_mining.symbolic import operator_runtime as rt
+
+    dates = pd.Series(list(pd.bdate_range("2024-01-02", periods=16)) * 3)
+    codes = pd.Series(np.repeat(list("ABC"), 16))
+    x = pd.Series(4.0 + np.arange(48) % 9 / 5)
+    x.iloc[4] = np.nan
+    y = pd.Series(1.1 + np.arange(48) % 7 / 7)
+    pool = pd.Series(np.arange(48) % 5 != 0)
+    features = {"x": x, "y": y, "log_market_cap": y, "log_book_to_market": y}
+    values = dict(
+        a=x, b=y, c=x > y + 3, w=5, q=0.5, m=2, limit=0.04,
+        short=3, long=6, target=1.0,
+    )
+    local = rt.runtime_namespace(features, dates, codes, pool)
+    assert len(rt._RUNTIME_OPERATOR_BINDINGS) == 93
+    for name in rt._RUNTIME_OPERATOR_BINDINGS:
+        env = {"np": np, "pd": pd}
+        exec(rt.runtime_source_for_operators({name}), env)
+        exec(rt.runtime_namespace_source_for_operators({name}), env)
+        compiled = env["runtime_namespace"](features, dates, codes, pool)
+        args = [
+            2.0 if name in ("power", "pow") and p == "b" else values[p]
+            for p in inspect.signature(local[name]).parameters
+        ]
+        pd.testing.assert_series_equal(
+            local[name](*args), compiled[name](*args), atol=1e-12, rtol=0
+        )
+
