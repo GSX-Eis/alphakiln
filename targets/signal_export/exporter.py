@@ -468,18 +468,15 @@ def export_signal_artifacts(
 
     use_dir_fd = supports_anchored_dir_fd()
     root_stack = ExitStack()
-    verify_root = None
+    _noop = lambda: None
+    verify_root: Any = _noop
     root_fd: int | None = None
     try:
         if use_dir_fd:
-            root_fd, root, root_id = root_stack.enter_context(
-                open_anchored_dir(output_dir, protected=protected, label="output_dir", create=True)
-            )
+            root_fd, root, root_id = root_stack.enter_context(open_anchored_dir(output_dir, protected=protected, label="output_dir", create=True))
         else:
             root, root_id = ensure_dir_identity_path(output_dir, protected=protected, label="output_dir", create=True)
-            _, verify_root = root_stack.enter_context(
-                pin_directory_path(root, root_id, label="output_dir", protected_ids=protected_ids)
-            )
+            _, verify_root = root_stack.enter_context(pin_directory_path(root, root_id, label="output_dir", protected_ids=protected_ids))
     except (OSError, ValueError) as exc:
         root_stack.close()
         raise DeployTargetError(str(exc), code=TARGET_ARTIFACT_INTEGRITY_FAILED) from exc
@@ -490,12 +487,7 @@ def export_signal_artifacts(
             _validate_managed_destination(root, rel_name, protected=managed_protected, protected_ids=protected_ids)
         try:
             lst = os.stat(lock_filename, dir_fd=root_fd, follow_symlinks=False) if root_fd is not None else os.lstat(lock_path)
-            if (
-                is_link_stat(lst)
-                or not stat.S_ISREG(lst.st_mode)
-                or (lst.st_dev, lst.st_ino) in protected_ids
-                or any(paths_overlap(lock_path, prot) for prot in managed_protected)
-            ):
+            if is_link_stat(lst) or not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) in protected_ids or any(paths_overlap(lock_path, prot) for prot in managed_protected):
                 raise DeployTargetError(f"Destination path {lock_filename!r} must not be a symlink, protected, or non-regular file", code=TARGET_ARTIFACT_INTEGRITY_FAILED)
         except FileNotFoundError:
             pass
@@ -506,11 +498,9 @@ def export_signal_artifacts(
                 fst = os.fstat(lock_fd)
                 if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) in protected_ids:
                     raise DeployTargetError(f"Destination path {lock_filename!r} is not a safe regular file", code=TARGET_ARTIFACT_INTEGRITY_FAILED)
-                if verify_root is not None:
-                    verify_root()
+                verify_root()
             except (DeployTargetError, OSError, ValueError):
-                os.close(lock_fd)
-                raise
+                os.close(lock_fd); raise
     except (DeployTargetError, OSError, ValueError) as exc:
         root_stack.close()
         if isinstance(exc, DeployTargetError):
@@ -520,12 +510,15 @@ def export_signal_artifacts(
     def _write_entry(
         dir_path: Path, dir_fd: int | None, rel_name: str, data: bytes,
         *, mode: int, exact_mode: bool = False, id_registry: dict[str, tuple[int, int]] | None = None,
+        verify_dir: Any = _noop,
     ) -> None:
-        fid = (
-            write_file_at(dir_fd, rel_name, data, mode=mode, exact_mode=exact_mode, label=rel_name)
-            if dir_fd is not None
-            else write_file_exclusive_path(dir_path / rel_name, data, mode=mode, exact_mode=exact_mode)
-        )
+        if dir_fd is not None:
+            fid = write_file_at(dir_fd, rel_name, data, mode=mode, exact_mode=exact_mode, label=rel_name)
+        else:
+            verify_root(); verify_dir()
+            fid = write_file_exclusive_path(dir_path / rel_name, data, mode=mode, exact_mode=exact_mode)
+            verify_dir()
+            assert_lstat_id(dir_path / rel_name, fid, is_dir=False, label=rel_name, protected_ids=protected_ids)
         if id_registry is not None:
             id_registry[rel_name] = fid
 
@@ -535,8 +528,7 @@ def export_signal_artifacts(
                 raise OSError(f"output_dir identity drifted before unlink: {root}")
             os.unlink(rel_name, dir_fd=root_fd)
         else:
-            if verify_root is not None:
-                verify_root()
+            verify_root()
             os.unlink(root / rel_name)
 
     locked = False
@@ -554,6 +546,8 @@ def export_signal_artifacts(
             _validate_managed_destination(root, rel_name, protected=managed_protected, protected_ids=protected_ids)
 
         stage_name = stage_fd = stage_id = backup_name = backup_fd = backup_id = stage_dir = backup_dir = None
+        stage_pin_stack, backup_pin_stack = ExitStack(), ExitStack()
+        verify_stage = verify_backup = _noop
         preserve_backup, backed_up_symlinks = False, set()
         stage_file_ids: dict[str, tuple[int, int]] = {}
         backup_file_ids: dict[str, tuple[int, int]] = {}
@@ -563,16 +557,20 @@ def export_signal_artifacts(
                 stage_name, stage_fd, stage_id = mkdir_temp_at(root_fd, f".{target_id}_stage_", label="signal_export_stage")
                 stage_dir = root / stage_name
             else:
+                verify_root()
                 stage_dir = Path(tempfile.mkdtemp(prefix=f".{target_id}_stage_", dir=root))
-                sst = os.lstat(stage_dir)
-                if not stat.S_ISDIR(sst.st_mode):
-                    raise ValueError(f"signal_export_stage is not a directory: {stage_dir}")
-                stage_name, stage_id = stage_dir.name, (sst.st_dev, sst.st_ino)
+                verify_root()
+                stage_id = assert_lstat_id(stage_dir, is_dir=True, label="signal_export_stage", protected_ids=protected_ids)
+                stage_name = stage_dir.name
+                _, verify_stage = stage_pin_stack.enter_context(pin_directory_path(stage_dir, stage_id, label="signal_export_stage", protected_ids=protected_ids))
             artifact_entries: list[DeployArtifactEntry] = []
 
             def _stage_bytes(rel_name: str, data: bytes, artifact_type: str) -> None:
                 assert stage_dir is not None
-                _write_entry(stage_dir, stage_fd, rel_name, data, mode=0o644, id_registry=stage_file_ids)
+                _write_entry(
+                    stage_dir, stage_fd, rel_name, data, mode=0o644,
+                    id_registry=stage_file_ids, verify_dir=verify_stage,
+                )
                 artifact_entries.append(DeployArtifactEntry(path=rel_name, sha256=sha256(data).hexdigest(), artifact_type=artifact_type, size_bytes=len(data)))
 
             if "parquet" in norm_formats:
@@ -626,18 +624,22 @@ def export_signal_artifacts(
                 artifacts=tuple(artifact_entries),
                 metadata=metadata,
             )
-            _write_entry(stage_dir, stage_fd, DEPLOY_MANIFEST_FILENAME, manifest.to_json().encode("utf-8"), mode=0o600, exact_mode=True, id_registry=stage_file_ids)
+            _write_entry(
+                stage_dir, stage_fd, DEPLOY_MANIFEST_FILENAME, manifest.to_json().encode("utf-8"),
+                mode=0o600, exact_mode=True, id_registry=stage_file_ids, verify_dir=verify_stage,
+            )
 
             publish_names = [entry.path for entry in manifest.artifacts] + [DEPLOY_MANIFEST_FILENAME]
             if root_fd is not None:
                 backup_name, backup_fd, backup_id = mkdir_temp_at(root_fd, f".{target_id}_backup_", label="signal_export_backup")
                 backup_dir = root / backup_name
             else:
+                verify_root()
                 backup_dir = Path(tempfile.mkdtemp(prefix=f".{target_id}_backup_", dir=root))
-                bst = os.lstat(backup_dir)
-                if not stat.S_ISDIR(bst.st_mode):
-                    raise ValueError(f"signal_export_backup is not a directory: {backup_dir}")
-                backup_name, backup_id = backup_dir.name, (bst.st_dev, bst.st_ino)
+                verify_root()
+                backup_id = assert_lstat_id(backup_dir, is_dir=True, label="signal_export_backup", protected_ids=protected_ids)
+                backup_name = backup_dir.name
+                _, verify_backup = backup_pin_stack.enter_context(pin_directory_path(backup_dir, backup_id, label="signal_export_backup", protected_ids=protected_ids))
             backed_up: list[str] = []
             for rel_name in managed_names:
                 try:
@@ -648,25 +650,26 @@ def export_signal_artifacts(
                     if root_fd is not None and backup_fd is not None:
                         os.symlink(os.readlink(rel_name, dir_fd=root_fd), rel_name, dir_fd=backup_fd)
                     else:
+                        verify_root(); verify_backup()
                         os.symlink(os.readlink(root / rel_name), backup_dir / rel_name)
+                        verify_backup()
                         lst = os.lstat(backup_dir / rel_name)
                         if not stat.S_ISLNK(lst.st_mode):
                             raise ValueError(f"Backup symlink identity check failed: {rel_name!r}")
                         backup_sym_ids[rel_name] = (lst.st_dev, lst.st_ino)
                     backed_up_symlinks.add(rel_name)
                 elif stat.S_ISREG(st.st_mode):
-                    raw_existing = (
-                        read_file_at(root_fd, rel_name, protected=managed_protected, label=rel_name)
-                        if root_fd is not None
-                        else read_regular_file_path(root / rel_name, protected=managed_protected, label=rel_name)
-                    )
-                    _write_entry(backup_dir, backup_fd, rel_name, raw_existing, mode=stat.S_IMODE(st.st_mode), exact_mode=True, id_registry=backup_file_ids)
+                    raw_existing = read_file_at(root_fd, rel_name, protected=managed_protected, label=rel_name) if root_fd is not None else read_regular_file_path(root / rel_name, protected=managed_protected, label=rel_name)
+                    _write_entry(backup_dir, backup_fd, rel_name, raw_existing, mode=stat.S_IMODE(st.st_mode), exact_mode=True, id_registry=backup_file_ids, verify_dir=verify_backup)
                 else:
                     raise ValueError(f"Refusing to back up non-regular managed entry: {rel_name!r}")
                 backed_up.append(rel_name)
 
             def _replace_pinned(
                 src_dir: Path, src_fd: int | None, rel_name: str, src_dir_id: tuple[int, int] | None,
+                *, verify_src: Any = _noop,
+                src_reg_ids: Mapping[str, tuple[int, int]] | None = None,
+                src_sym_ids: Mapping[str, tuple[int, int]] | None = None,
             ) -> None:
                 if root_fd is not None and src_fd is not None:
                     if (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino) != root_id:
@@ -675,17 +678,27 @@ def export_signal_artifacts(
                         raise OSError(f"staging directory identity drifted before publish: {src_dir}")
                     os.replace(rel_name, rel_name, src_dir_fd=src_fd, dst_dir_fd=root_fd)
                     return
-                if verify_root is not None:
-                    verify_root()
+                verify_root(); verify_src()
                 assert_lstat_id(root, root_id, is_dir=True, label="output_dir", protected_ids=protected_ids)
                 if src_dir_id is not None:
                     assert_lstat_id(src_dir, src_dir_id, is_dir=True, label=src_dir.name, protected_ids=protected_ids)
-                os.replace(src_dir / rel_name, root / rel_name)
+                src_path = src_dir / rel_name
+                if src_reg_ids is not None and rel_name in src_reg_ids:
+                    assert_lstat_id(src_path, src_reg_ids[rel_name], is_dir=False, label=rel_name, protected_ids=protected_ids)
+                elif src_sym_ids is not None and rel_name in src_sym_ids:
+                    slst = os.lstat(src_path)
+                    if not stat.S_ISLNK(slst.st_mode) or (slst.st_dev, slst.st_ino) != src_sym_ids[rel_name]:
+                        raise ValueError(f"backup symlink identity drifted before restore: {rel_name!r}")
+                os.replace(src_path, root / rel_name)
+                verify_root(); verify_src()
 
             modified_names: list[str] = []
             try:
                 for rel_name in publish_names:
-                    _replace_pinned(stage_dir, stage_fd, rel_name, stage_id)
+                    _replace_pinned(
+                        stage_dir, stage_fd, rel_name, stage_id,
+                        verify_src=verify_stage, src_reg_ids=stage_file_ids,
+                    )
                     modified_names.append(rel_name)
                 for stale_name in (TARGET_POSITIONS_PARQUET_FILENAME, TARGET_POSITIONS_JSONL_FILENAME):
                     if stale_name not in publish_names:
@@ -701,7 +714,10 @@ def export_signal_artifacts(
                     try:
                         if rel_name in backed_up:
                             try:
-                                _replace_pinned(backup_dir, backup_fd, rel_name, backup_id)
+                                _replace_pinned(
+                                    backup_dir, backup_fd, rel_name, backup_id,
+                                    verify_src=verify_backup, src_reg_ids=backup_file_ids, src_sym_ids=backup_sym_ids,
+                                )
                             except FileNotFoundError:
                                 pass
                         else:
@@ -753,11 +769,12 @@ def export_signal_artifacts(
                             os.unlink(sym_name, dir_fd=backup_fd)
                     except OSError:
                         pass
-            for fd, dir_id, name, dpath, reg_ids, sym_ids, keep, lbl in (
-                (stage_fd, stage_id, stage_name, stage_dir, stage_file_ids, {}, False, "signal_export_stage"),
-                (backup_fd, backup_id, backup_name, backup_dir, backup_file_ids, backup_sym_ids, preserve_backup, "signal_export_backup"),
+            for fd, dir_id, name, dpath, reg_ids, sym_ids, keep, lbl, pin_stack in (
+                (stage_fd, stage_id, stage_name, stage_dir, stage_file_ids, {}, False, "signal_export_stage", stage_pin_stack),
+                (backup_fd, backup_id, backup_name, backup_dir, backup_file_ids, backup_sym_ids, preserve_backup, "signal_export_backup", backup_pin_stack),
             ):
                 try:
+                    pin_stack.close()
                     if name is not None and not keep:
                         if root_fd is not None:
                             try:
@@ -766,8 +783,7 @@ def export_signal_artifacts(
                                 pass
                         elif dpath is not None and dir_id is not None:
                             try:
-                                if verify_root is not None:
-                                    verify_root()
+                                verify_root()
                                 cleanup_flat_dir_by_ids(dpath, expected_dir_id=dir_id, owned_reg_ids=reg_ids, owned_sym_ids=sym_ids)
                             except (OSError, ValueError):
                                 pass

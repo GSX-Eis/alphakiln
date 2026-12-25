@@ -17,7 +17,6 @@ from targets._contracts.alignment import AlignmentCheckItem, AlignmentReport
 from targets._contracts.bundle_resolution import resolve_verified_bundle_with_dir
 from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
 from targets._contracts.normalization import (
-    DEPLOY_MANIFEST_FILENAME,
     TARGET_ALIGNMENT_MISMATCH,
     TARGET_ARTIFACT_INTEGRITY_FAILED,
     TARGET_EXECUTION_CONTRACT_UNSUPPORTED,
@@ -297,9 +296,9 @@ def verify_bundle_alignment(
         elif isinstance(artifact, (str, Path)):
             raw_art = Path(artifact).expanduser()
             raw_report_dir = (
-                raw_art.parent
-                if (not raw_art.is_symlink() and raw_art.is_file()) or raw_art.name == DEPLOY_MANIFEST_FILENAME
-                else raw_art
+                raw_art
+                if raw_art.is_symlink() or raw_art.is_dir()
+                else raw_art.parent
             )
         else:
             raw_report_dir = root

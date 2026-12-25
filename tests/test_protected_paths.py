@@ -2021,3 +2021,164 @@ def test_t2c_verifier_and_local_outputs_reject_protected_and_symlink_targets(
         with pytest.raises(ValueError, match="overlaps protected|symlink"):
             with lo.reserve_output_directory(bad_dir, overwrite=True):
                 pass
+
+
+def test_t2c_r1_p0_signal_export_pins_stage_and_backup_dirs_no_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 1 R1 P0-1: non-dir_fd signal_export pins stage & backup dirs across writes/publish/rollback and unpins before rmdir."""
+    from contextlib import contextmanager
+    from targets.signal_export import exporter as sig_exp
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from utils import protected_paths as pp
+
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+    bdir = _make_minimal_signal_bundle(tmp_path / "bundle")
+    out_dir = tmp_path / "live_pin"
+    pos1 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.25}]
+    pos2 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.55}]
+    sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=pos1, formats=("jsonl",))
+
+    active_pins: set[Path] = set()
+    write_pins: list[tuple[Path, set[Path]]] = []
+    replace_pins: list[tuple[Path, set[Path]]] = []
+    rmdir_pins: list[tuple[Path, set[Path]]] = []
+    real_pin = pp.pin_directory_path
+    real_write = pp.write_file_exclusive_path
+    real_replace = os.replace
+    real_rmdir = os.rmdir
+
+    @contextmanager
+    def _track_pin(path: Path, *a: Any, **kw: Any):
+        with real_pin(path, *a, **kw) as res:
+            active_pins.add(Path(path))
+            try: yield res
+            finally: active_pins.discard(Path(path))
+
+    def _track_write(path: Path, *a: Any, **kw: Any):
+        write_pins.append((Path(path), set(active_pins)))
+        return real_write(path, *a, **kw)
+
+    def _track_replace(src: Any, dst: Any, **kw: Any) -> None:
+        replace_pins.append((Path(src), set(active_pins)))
+        if Path(src).parent.name.startswith(".signal_export_stage_") and Path(dst).name == "trade_orders.jsonl":
+            raise OSError(errno.EIO, "injected publish error")
+        real_replace(src, dst, **kw)
+
+    def _track_rmdir(p: Any) -> None:
+        rmdir_pins.append((Path(p), set(active_pins)))
+        real_rmdir(p)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sig_exp, "pin_directory_path", _track_pin)
+        mp.setattr(sig_exp, "write_file_exclusive_path", _track_write)
+        mp.setattr(sig_exp.os, "replace", _track_replace)
+        mp.setattr(pp.os, "rmdir", _track_rmdir)
+        with pytest.raises(DeployTargetError):
+            sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=pos2, formats=("jsonl",))
+
+    out_res = out_dir.resolve()
+    assert not active_pins
+    assert write_pins and all(out_res in pins and fp.parent in pins for fp, pins in write_pins)
+    assert any(fp.parent.name.startswith(".signal_export_stage_") for fp, _ in write_pins)
+    assert any(fp.parent.name.startswith(".signal_export_backup_") for fp, _ in write_pins)
+    assert replace_pins and all(out_res in pins and src.parent in pins for src, pins in replace_pins)
+    assert any(src.parent.name.startswith(".signal_export_stage_") for src, _ in replace_pins)
+    assert any(src.parent.name.startswith(".signal_export_backup_") for src, _ in replace_pins)
+    assert len(rmdir_pins) == 2
+    for rm_dir, pins in rmdir_pins:
+        assert rm_dir not in pins and out_res in pins
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False], ids=["posix_dir_fd", "no_dir_fd"])
+def test_t2c_r1_p0_stage_demo_output_anchored_publish_and_drift_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool,
+) -> None:
+    """Gate 1 R1 P0-2: stage_demo_output anchors publish/cleanup to pre-verified dir identity and publishes summary.json last."""
+    from utils import local_outputs as lo
+    from utils import protected_paths as pp
+
+    if not use_dir_fd:
+        monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+
+    # 1. Normal publish keeps summary.json strictly last and uses dir_fd on POSIX.
+    out_ok = tmp_path / "demo_ok"
+    publish_order: list[tuple[str, bool]] = []
+    real_replace = os.replace
+
+    def _rec_replace(src: Any, dst: Any, **kw: Any) -> None:
+        publish_order.append((Path(dst).name, "src_dir_fd" in kw and "dst_dir_fd" in kw))
+        real_replace(src, dst, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lo.os, "replace", _rec_replace)
+        with lo.stage_demo_output(out_ok, overwrite=True) as staged:
+            (staged / "a_artifact.txt").write_text("A", encoding="utf-8")
+            (staged / "z_artifact.txt").write_text("Z", encoding="utf-8")
+            (staged / "summary.json").write_text('{"ok": true}\n', encoding="utf-8")
+    assert [name for name, _ in publish_order] == ["a_artifact.txt", "z_artifact.txt", "summary.json"]
+    assert all(used_fd for _, used_fd in publish_order) if use_dir_fd else not any(used_fd for _, used_fd in publish_order)
+    assert not list(out_ok.glob(".demo-*"))
+
+    # 2. Swapping output_dir aside during caller execution (keeping old dir alive to prevent inode reuse) never writes into intruder dir.
+    out_drift = tmp_path / "demo_drift"
+    moved_orig = tmp_path / "demo_orig_alive"
+    if use_dir_fd:
+        with lo.stage_demo_output(out_drift, overwrite=True) as staged:
+            (staged / "data.txt").write_text("NEW", encoding="utf-8")
+            (staged / "summary.json").write_text('{"ok": true}\n', encoding="utf-8")
+            out_drift.rename(moved_orig)
+            out_drift.mkdir()
+        assert not (out_drift / "summary.json").exists() and not (out_drift / "data.txt").exists()
+        assert (moved_orig / "summary.json").is_file() and (moved_orig / "data.txt").read_text(encoding="utf-8") == "NEW"
+        assert not list(moved_orig.glob(".demo-*"))
+    else:
+        with pytest.raises(ValueError, match="identity drifted|identity invalid"):
+            with lo.stage_demo_output(out_drift, overwrite=True) as staged:
+                (staged / "data.txt").write_text("NEW", encoding="utf-8")
+                (staged / "summary.json").write_text('{"ok": true}\n', encoding="utf-8")
+                out_drift.rename(moved_orig)
+                out_drift.mkdir()
+        assert not (out_drift / "summary.json").exists() and not (out_drift / "data.txt").exists()
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False], ids=["posix_dir_fd", "no_dir_fd"])
+def test_t2c_r1_p0_gates_uses_committed_ids_without_post_write_lstat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool,
+) -> None:
+    """Gate 1 R1 P0-3: _write_authorized_json takes parent/file IDs directly from write_bytes_anchored_with_ids without post-write lstat."""
+    from utils import protected_paths as pp
+
+    if not use_dir_fd:
+        monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+
+    target = tmp_path / "gate_ids" / "evidence.json"
+    real_writer = gates_handler.write_bytes_anchored_with_ids
+    real_lstat = os.lstat
+    after_write = False
+    post_write_lstats: list[Any] = []
+
+    def _wrapped_writer(*a: Any, **kw: Any):
+        nonlocal after_write
+        res = real_writer(*a, **kw)
+        after_write = True
+        return res
+
+    def _watch_lstat(p: Any, *a: Any, **kw: Any):
+        if after_write:
+            post_write_lstats.append(p)
+        return real_lstat(p, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gates_handler, "write_bytes_anchored_with_ids", _wrapped_writer)
+        mp.setattr(gates_handler.os, "lstat", _watch_lstat)
+        auth, sha = gates_handler._write_authorized_json(target, {"ev": 1}, protected_inputs=())
+
+    assert post_write_lstats == [] and len(sha) == 64
+    pst, fst = os.lstat(target.parent), os.lstat(target)
+    assert auth.ancestor_id == (pst.st_dev, pst.st_ino) and auth.file_id == (fst.st_dev, fst.st_ino)
+    gates_handler._unlink_authorized_target(auth, protected_inputs=())
+    assert not target.exists()

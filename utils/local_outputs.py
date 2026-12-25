@@ -16,7 +16,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from numbers import Integral, Real
 from pathlib import Path
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import mkdtemp
 from typing import Any
 
 from utils import file_lock
@@ -113,36 +113,140 @@ def reserve_output_directory(
         os.close(fd)
 
 
+def _check_demo_dest_stat(st: os.stat_result, dest: Path, protected_ids: set[tuple[int, int]]) -> None:
+    from utils.protected_paths import is_link_stat
+
+    if is_link_stat(st):
+        raise ValueError(f"Cannot replace symlinked output file: {dest}")
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectoryError(f"Cannot replace output file with an existing directory: {dest}")
+    if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) in protected_ids:
+        raise ValueError(f"Cannot replace protected or non-regular output file: {dest}")
+
+
+def _collect_stage_regular_fd(dir_fd: int, prefix: str, protected_ids: set[tuple[int, int]]) -> list[str]:
+    out: list[str] = []
+    for name in sorted(os.listdir(dir_fd)):
+        rel = f"{prefix}/{name}" if prefix else name
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) in protected_ids:
+            raise ValueError(f"demo_stage entry {rel!r} matches a protected identity")
+        if stat.S_ISREG(st.st_mode):
+            out.append(rel)
+        elif stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            try: out.extend(_collect_stage_regular_fd(sub_fd, rel, protected_ids))
+            finally: os.close(sub_fd)
+        else:
+            raise ValueError(f"demo_stage contains unsafe entry {rel!r}")
+    return out
+
+
+def _collect_stage_regular_path(cur_dir: Path, prefix: str, protected_ids: set[tuple[int, int]]) -> dict[str, tuple[int, int]]:
+    from utils.protected_paths import is_link_stat
+
+    out: dict[str, tuple[int, int]] = {}
+    for name in sorted(os.listdir(cur_dir)):
+        rel, entry = (f"{prefix}/{name}" if prefix else name), cur_dir / name
+        st = os.lstat(entry)
+        eid = (st.st_dev, st.st_ino)
+        if is_link_stat(st) or eid in protected_ids:
+            raise ValueError(f"demo_stage entry {rel!r} is unsafe or matches a protected identity")
+        if stat.S_ISREG(st.st_mode):
+            out[rel] = eid
+        elif stat.S_ISDIR(st.st_mode):
+            out.update(_collect_stage_regular_path(entry, rel, protected_ids))
+        else:
+            raise ValueError(f"demo_stage contains unsafe entry {rel!r}")
+    return out
+
+
 @contextmanager
 def stage_demo_output(target: Path, *, overwrite: bool) -> Iterator[Path]:
-    """Replace only generated files and publish the completion marker last."""
-    from utils.protected_paths import is_link_stat, validate_output_path
-
-    resolved = validate_output_path(
-        target, label="output_dir", protected=_default_protected_paths(), expect_dir=True,
+    """Replace only generated files anchored to pre-verified directory identity and publish the completion marker last."""
+    from utils.protected_paths import (
+        assert_lstat_id, cleanup_owned_tree_at, cleanup_owned_tree_path, ensure_dir_identity_path,
+        mkdir_temp_at, open_anchored_dir, pin_directory_path, supports_anchored_dir_fd, validate_output_path,
     )
-    with reserve_output_directory(resolved, overwrite=overwrite):
-        with TemporaryDirectory(prefix=".demo-", dir=resolved) as staging:
-            staged = Path(staging)
-            yield staged
-            summary = "summary.json"
-            files = [path for path in staged.iterdir() if path.name not in (summary, ".reserve.lock")]
-            marker = staged / summary
-            if not marker.is_file():
-                raise RuntimeError("Demo did not produce a summary")
-            for path in [*files, marker]:
-                dest = resolved / path.name
+
+    eff_protected = _default_protected_paths()
+    protected_ids: set[tuple[int, int]] = set()
+    for prot in eff_protected:
+        try: pst = os.stat(prot); protected_ids.add((pst.st_dev, pst.st_ino))
+        except FileNotFoundError: pass
+    resolved = validate_output_path(target, label="output_dir", protected=eff_protected, expect_dir=True)
+    summary = "summary.json"
+    with reserve_output_directory(resolved, overwrite=overwrite, protected=eff_protected):
+        if supports_anchored_dir_fd():
+            with open_anchored_dir(resolved, protected=eff_protected, label="output_dir", create=False) as (root_fd, resolved_root, root_id):
+                stage_name, stage_fd, stage_id = mkdir_temp_at(root_fd, ".demo-", label="demo_stage")
+                staged = resolved_root / stage_name
                 try:
-                    dst_st = os.lstat(dest)
-                except FileNotFoundError:
-                    continue
-                if is_link_stat(dst_st):
-                    raise ValueError(f"Cannot replace symlinked output file: {dest}")
-                if stat.S_ISDIR(dst_st.st_mode):
-                    raise IsADirectoryError(f"Cannot replace output file with an existing directory: {dest}")
-            (resolved / summary).unlink(missing_ok=True)
-            for path in [*files, marker]:
-                os.replace(path, resolved / path.name)
+                    yield staged
+                    if (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino) != root_id or (os.fstat(stage_fd).st_dev, os.fstat(stage_fd).st_ino) != stage_id:
+                        raise ValueError(f"demo publish directory identity drifted: {resolved_root}")
+                    entries = sorted(os.listdir(stage_fd))
+                    if summary not in entries:
+                        raise RuntimeError("Demo did not produce a summary")
+                    publish_names = [n for n in entries if n not in (summary, ".reserve.lock")] + [summary]
+                    for name in publish_names:
+                        sst = os.stat(name, dir_fd=stage_fd, follow_symlinks=False)
+                        if not stat.S_ISREG(sst.st_mode) or (sst.st_dev, sst.st_ino) in protected_ids:
+                            raise RuntimeError("Demo did not produce a summary") if name == summary else ValueError(f"Staged demo output is not a safe regular file: {staged / name}")
+                        try: _check_demo_dest_stat(os.stat(name, dir_fd=root_fd, follow_symlinks=False), resolved_root / name, protected_ids)
+                        except FileNotFoundError: pass
+                    try: os.unlink(summary, dir_fd=root_fd)
+                    except FileNotFoundError: pass
+                    for name in publish_names:
+                        os.replace(name, name, src_dir_fd=stage_fd, dst_dir_fd=root_fd)
+                finally:
+                    try:
+                        remaining = _collect_stage_regular_fd(stage_fd, "", protected_ids)
+                        cleanup_owned_tree_at(root_fd, stage_name, allowed_relpaths=frozenset(remaining), protected=eff_protected, label="demo_stage", child_fd=stage_fd, expected_id=stage_id)
+                    except ValueError: pass
+                    finally: os.close(stage_fd)
+            return
+
+        resolved_root, root_id = ensure_dir_identity_path(resolved, protected=eff_protected, label="output_dir", create=False)
+        with pin_directory_path(resolved_root, root_id, label="output_dir", protected_ids=protected_ids) as (_, verify_root):
+            staged = Path(mkdtemp(prefix=".demo-", dir=resolved_root))
+            verify_root()
+            stage_id = assert_lstat_id(staged, is_dir=True, label="demo_stage", protected_ids=protected_ids)
+            stage_pin = ExitStack()
+            try:
+                _, verify_stage = stage_pin.enter_context(pin_directory_path(staged, stage_id, label="demo_stage", protected_ids=protected_ids))
+                yield staged
+                verify_root(); verify_stage()
+                entries = sorted(os.listdir(staged))
+                if summary not in entries:
+                    raise RuntimeError("Demo did not produce a summary")
+                publish_names = [n for n in entries if n not in (summary, ".reserve.lock")] + [summary]
+                staged_ids: dict[str, tuple[int, int]] = {}
+                for name in publish_names:
+                    try: staged_ids[name] = assert_lstat_id(staged / name, is_dir=False, label=f"demo_stage/{name}", protected_ids=protected_ids)
+                    except ValueError:
+                        if name == summary: raise RuntimeError("Demo did not produce a summary") from None
+                        raise
+                    try: _check_demo_dest_stat(os.lstat(resolved_root / name), resolved_root / name, protected_ids)
+                    except FileNotFoundError: pass
+                verify_root(); verify_stage()
+                try:
+                    assert_lstat_id(resolved_root / summary, is_dir=False, label=summary, protected_ids=protected_ids)
+                    os.unlink(resolved_root / summary)
+                except FileNotFoundError: pass
+                for name in publish_names:
+                    verify_root(); verify_stage()
+                    assert_lstat_id(staged / name, staged_ids[name], is_dir=False, label=name, protected_ids=protected_ids)
+                    os.replace(staged / name, resolved_root / name)
+            finally:
+                try: verify_root(); rem_ids: dict[str, tuple[int, int]] | None = _collect_stage_regular_path(staged, "", protected_ids)
+                except (OSError, ValueError): rem_ids = None
+                stage_pin.close()
+                if rem_ids is not None:
+                    try:
+                        verify_root()
+                        cleanup_owned_tree_path(staged, allowed_relpaths=frozenset(rem_ids), protected=eff_protected, label="demo_stage", expected_id=stage_id, expected_parent_id=root_id, expected_file_ids=rem_ids)
+                    except (OSError, ValueError): pass
 
 
 def json_compatible(payload: Any) -> Any:

@@ -642,3 +642,23 @@ def test_exported_requirements_can_be_reused(tmp_path, cloud_bundle):
         factor=files["alpha"], factor_class="Alpha",
         bundle=output / STRATEGY_FILENAME, requirements=bad_path,
     )["status"] == "FAIL"
+
+
+def test_report_stays_in_manifest_named_directory(tmp_path, cloud_bundle, monkeypatch):
+    from targets.jq_cloud import verifier
+
+    target = JqCloudTarget()
+    output = tmp_path / "deploy_manifest.json"
+    output.mkdir()
+    manifest = _export(target, cloud_bundle, output)
+    destinations = []
+    monkeypatch.setattr(
+        verifier, "_write_report",
+        lambda report, root, **kwargs: destinations.append(root),
+    )
+    report = _verify(
+        target, cloud_bundle, output,
+        trusted_manifest_hash=manifest.manifest_hash, write_report=True,
+    )
+    assert report.passed
+    assert destinations == [output]

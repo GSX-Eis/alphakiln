@@ -983,7 +983,7 @@ def _write_bytes_no_dir_fd(
     raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
     label: str, must_be_under: Path | None, expected_under_id: tuple[int, int] | None,
     expected_file_id: Any = _UNSET_FILE_ID,
-) -> Path:
+) -> tuple[Path, tuple[int, int], tuple[int, int]]:
     if expected_under_id is not None and must_be_under is None:
         raise ValueError(f"{label} expected_under_id requires must_be_under")
     resolved = validate_output_path(raw_target, label=label, protected=protected, must_be_under=must_be_under, expect_dir=False)
@@ -1031,16 +1031,16 @@ def _write_bytes_no_dir_fd(
             except OSError as uexc: note = f"; cleanup unlink failed: {uexc}"
             if isinstance(exc, ValueError) and not note: raise
             raise ValueError(f"{label} anchored write failed: {exc}{note}") from exc
-    return target_path
+    return target_path, parent_id, tmp_id
 
 
-def write_bytes_anchored(
+def write_bytes_anchored_with_ids(
     raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
     label: str = "output_file", must_be_under: Path | None = None,
     expected_under_id: tuple[int, int] | None = None,
     expected_file_id: Any = _UNSET_FILE_ID,
-) -> Path:
-    """Atomically write *data* anchored via ``dir_fd`` on POSIX or identity-checked atomic replace otherwise."""
+) -> tuple[Path, tuple[int, int], tuple[int, int]]:
+    """Atomically write *data* via anchored I/O and return ``(resolved_path, parent_id, committed_file_id)``."""
     if not supports_anchored_dir_fd():
         return _write_bytes_no_dir_fd(
             raw_target, data, protected=protected, label=label,
@@ -1055,7 +1055,7 @@ def write_bytes_anchored(
     with open_anchored_dir(
         resolved.parent, protected=protected, label=f"{label}_parent",
         must_be_under=must_be_under, expected_under_id=expected_under_id, create=True, for_parent=True,
-    ) as (cur_fd, _, _):
+    ) as (cur_fd, _, parent_id):
         def _check_leaf_at() -> None:
             try:
                 lst = os.stat(resolved.name, dir_fd=cur_fd, follow_symlinks=False)
@@ -1092,4 +1092,18 @@ def write_bytes_anchored(
             if isinstance(exc, ValueError) and not cleanup_note:
                 raise
             raise ValueError(f"{label} anchored write failed: {exc}{cleanup_note}") from exc
-    return resolved
+    return resolved, parent_id, tmp_id
+
+
+def write_bytes_anchored(
+    raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
+    label: str = "output_file", must_be_under: Path | None = None,
+    expected_under_id: tuple[int, int] | None = None,
+    expected_file_id: Any = _UNSET_FILE_ID,
+) -> Path:
+    """Atomically write *data* anchored via ``dir_fd`` on POSIX or identity-checked atomic replace otherwise."""
+    return write_bytes_anchored_with_ids(
+        raw_target, data, protected=protected, label=label,
+        must_be_under=must_be_under, expected_under_id=expected_under_id,
+        expected_file_id=expected_file_id,
+    )[0]

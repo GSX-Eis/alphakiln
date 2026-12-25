@@ -46,7 +46,7 @@ from utils.protected_paths import (
     pin_directory_path,
     raw_output_root as _resolve_raw_output_root,
     supports_anchored_dir_fd,
-    write_bytes_anchored,
+    write_bytes_anchored_with_ids,
 )
 
 _QUALITY_GATE_STATUSES = frozenset({"rejected", "redundant", "watch", "uncalibrated"})
@@ -429,7 +429,7 @@ def _write_authorized_json(
     start_id = expected_target.ancestor_id if expected_target is not None else verified.ancestor_id
     all_protected = (*_protected_directories(), *protected_inputs, *forbidden_targets)
     try:
-        written = write_bytes_anchored(
+        written, parent_id, new_file_id = write_bytes_anchored_with_ids(
             verified.raw_path, encoded, protected=all_protected, label="output_path",
             must_be_under=start_dir, expected_under_id=start_id, expected_file_id=verified.file_id,
         )
@@ -437,10 +437,8 @@ def _write_authorized_json(
         if isinstance(exc.__cause__, OSError) and exc.__cause__.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EEXIST):
             raise exc.__cause__
         raise _precond(str(exc), "GATE_PROTECTED_PATH_CONFLICT") from exc
-    p_st, f_st = os.lstat(written.parent), os.lstat(written)
     return _AuthorizedTarget(
-        verified.raw_path, verified.resolved_path, written.parent,
-        (p_st.st_dev, p_st.st_ino), (f_st.st_dev, f_st.st_ino),
+        verified.raw_path, verified.resolved_path, written.parent, parent_id, new_file_id,
     ), hashlib.sha256(encoded).hexdigest()
 
 
