@@ -60,7 +60,7 @@ def test_daily_harness_preserves_execution_and_persisted_evaluation(tmp_path, mo
         "cache_dir": str(tmp_path / "cache"), "use_duckdb_cache": False,
     }), encoding="utf-8")
     monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
-    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(tmp_path / "outputs"))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(tmp_path / "outputs"))
     mirror = tmp_path / "mirror.json"
     run = subprocess.run([
         sys.executable, "-m", "tools.agent_harness.cli", "single-factor-analysis",

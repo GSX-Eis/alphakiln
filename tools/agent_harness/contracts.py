@@ -124,6 +124,7 @@ class ExportStrategyInput(_HarnessContract):
     requirements: str | None = None
     target_positions: str | None = None
     current_positions: str | None = None
+    dry_run: bool = False
 
     @model_validator(mode="after")
     def _validate_target_options(self) -> ExportStrategyInput:

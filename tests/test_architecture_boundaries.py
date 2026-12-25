@@ -173,7 +173,7 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "tools/remote/backend.py": 2,
     "tools/remote/bundle_import.py": 9,
     "tools/remote/manifest.py": 1,
-    "tools/remote/snapshot_export.py": 10,
+    "tools/remote/snapshot_export.py": 6,
     "tools/remote/worker.py": 3,
     "utils/bars/external_adapter.py": 1,
     "utils/bars/source.py": 1,

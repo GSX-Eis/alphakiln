@@ -184,7 +184,7 @@ def _resolve_ts_output_root(
     if (
         getattr(args, "output_dir", None)
         and not getattr(args, "output_root", "")
-        and not os.environ.get("QUANTATION_OUTPUTS_DIR")
+        and not os.environ.get("ALPHAKILN_OUTPUTS_DIR")
         and (public_output is not None or not runner._is_external_workspace())
     ):
         try:
@@ -193,7 +193,7 @@ def _resolve_ts_output_root(
             return Path(tempfile.gettempdir()).resolve() / "agent_harness_isolated" / "agent_harness", None, exc
         return isolated_task_root / "agent_harness", isolated_task_root, None
     explicit_or_env_root = getattr(args, "output_root", "") or (
-        "" if os.environ.get("QUANTATION_OUTPUTS_DIR") else getattr(args, "_default_public_output_root", "")
+        "" if os.environ.get("ALPHAKILN_OUTPUTS_DIR") else getattr(args, "_default_public_output_root", "")
     )
     return runner._resolve_args_output_root(explicit_or_env_root), None, None
 
@@ -501,7 +501,7 @@ def _handle_time_series_analysis(
         phase = "subprocess"
         if isolated_task_root is not None:
             task_root = isolated_task_root
-        elif args.output_root or os.environ.get("QUANTATION_OUTPUTS_DIR") or public_output is not None:
+        elif args.output_root or os.environ.get("ALPHAKILN_OUTPUTS_DIR") or public_output is not None:
             task_root = output_root
         else:
             task_root = runner._execution_task_root()

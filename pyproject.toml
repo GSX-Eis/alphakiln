@@ -73,10 +73,6 @@ all = ["alphakiln[synthesis,qlib,acceleration,backtest,mining,viz,mcp,markets]"]
 [project.scripts]
 alphakiln = "tools.demo_cli:main"
 alphakiln-mcp = "tools.mcp_server:main"
-jq-factor-lab = "tools.demo_cli:main"
-factorpilot = "tools.demo_cli:main"
-jq-factor-lab-mcp = "tools.mcp_server:main"
-factorpilot-mcp = "tools.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

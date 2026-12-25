@@ -16,7 +16,7 @@ def test_nested_static_config_uses_explicit_database_before_any_result_write(tmp
         'analysis_period': {'start_date': '2022-01-04', 'end_date': '2022-01-31'},
         'analysis_settings': {'code_list': ['A'], 'max_workers': 1},
     }))
-    env = dict(os.environ, QUANTATION_OUTPUTS_DIR=str(tmp_path / 'outputs'),
+    env = dict(os.environ, ALPHAKILN_OUTPUTS_DIR=str(tmp_path / 'outputs'),
                QUANT_DATA_BINDINGS='{}')
     env.pop('QUANT_EXECUTION_DIR', None)
     runner = Path(__file__).resolve().parents[1] / 'run_analysis_main.py'

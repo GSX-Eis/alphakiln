@@ -37,10 +37,27 @@ SCHEMAS = {
     "get_remote_job_status": {"job_id": REQUIRED, "remote_dir": None},
     "collect_remote_job": {"job_id": REQUIRED, "remote_dir": None},
     "cancel_remote_job": {"job_id": REQUIRED, "remote_dir": None},
-    "run_factor_synthesis": {"config_path": REQUIRED, "output_root": None, "slot_config": None, "slot_id": None, "factor_values_store": None, "frequency": None, "market_db": None, "return_series_output_dir": None, "run_id": None, "dry_run": False},
-    "export_strategy": {"bundle_dir": REQUIRED, "target": REQUIRED, "output_dir": REQUIRED, "factor_files": None, "requirements": None, "target_positions": None, "current_positions": None, "dry_run": False},
+    "run_factor_synthesis": {
+        "config_path": REQUIRED, "output_root": None, "slot_config": None, "slot_id": None,
+        "factor_values_store": None, "frequency": None, "market_db": None,
+        "return_series_output_dir": None, "run_id": None, "executor": "local", "remote_dir": None,
+        "wait": False, "confirm_backend": None, "confirm_trial": None, "timeout_sec": None,
+        "dry_run": False,
+    },
+    "export_strategy": {
+        "bundle_dir": REQUIRED, "target": REQUIRED, "output_dir": REQUIRED,
+        "market_db": None, "slot": None, "factor_files": None, "requirements": None,
+        "target_positions": None, "current_positions": None, "dry_run": False,
+    },
     "manage_market_db": {"action": REQUIRED, "db_path": None, "profile": None, "market_db": None, "output_root": None, "run_id": None, "dry_run": False},
-    "verify_factor_causality": {"config_path": None, "factor_file": None, "factor_class": None, "slot": None, "slot_id": None, "slot_db": None, "market_db": None, "start_date": None, "end_date": None, "frequency": None, "analysis_mode": None, "view": None, "instruments": None, "on_failure": "reject", "output_root": None, "dry_run": False},
+    "verify_factor_causality": {
+        "config_path": None, "factor_file": None, "factor_class": None, "slot": None,
+        "slot_id": None, "slot_db": None, "market_db": None, "start_date": None, "end_date": None,
+        "frequency": None, "analysis_mode": None, "view": None, "instruments": None,
+        "slot_execution_mode": None, "n_truncations": None, "n_pit_samples": None, "seed": None,
+        "on_failure": "reject", "output_root": None, "run_id": None, "timeout_sec": None,
+        "dry_run": False,
+    },
     "evaluate_gate": {"request_path": None, "input_path": None, "output_root": None, "run_id": None, "dry_run": False},
 }
 
@@ -1219,11 +1236,20 @@ def test_worker_narrowed_boundaries_in_process(
     from tools import _mcp_worker as worker
     import tools.agent_harness.cli as harness_cli
 
+    assert not hasattr(worker, "_run_export_strategy_dry_run")
+    retired_ep = worker._handle_request({
+        "entrypoint": "export_strategy_dry_run", "cwd": str(tmp_path), "env": dict(os.environ),
+    })
+    assert (retired_ep["ok"], retired_ep["exit_code"], retired_ep["error"]["code"]) == (False, 2, "invalid_arguments")
+
     def _call_dry(bundle_dir: str, target: str, out_dir: str) -> dict[str, object]:
         return worker._handle_request({
-            "entrypoint": "export_strategy_dry_run",
+            "entrypoint": "agent_harness",
             "cwd": str(tmp_path), "env": dict(os.environ),
-            "spec": {"bundle_dir": bundle_dir, "target": target, "output_dir": out_dir},
+            "argv": [
+                "export-strategy", f"--bundle-dir={bundle_dir}", f"--target={target}",
+                f"--output-dir={out_dir}", "--dry-run",
+            ],
         })
 
     missing_res = _call_dry(str(tmp_path / "missing_bundle"), "signal_export", str(tmp_path / "exp_out"))
@@ -1295,9 +1321,12 @@ def test_export_output_resolution_error(tmp_path: Path, monkeypatch: pytest.Monk
 
     monkeypatch.setattr(Path, "resolve", resolve)
     res = worker._handle_request({
-        "entrypoint": "export_strategy_dry_run",
+        "entrypoint": "agent_harness",
         "cwd": str(tmp_path), "env": dict(os.environ),
-        "spec": {"bundle_dir": str(bundle), "target": "signal_export", "output_dir": str(out)},
+        "argv": [
+            "export-strategy", f"--bundle-dir={bundle}", "--target=signal_export",
+            f"--output-dir={out}", "--dry-run",
+        ],
     })
     assert (res["ok"], res["exit_code"], res["error"]["code"]) == (False, 2, "invalid_input")
 
@@ -1345,53 +1374,74 @@ def test_worker_main_catches_json_recursion_error_and_continues(tmp_path: Path) 
     assert lines[1]["id"] == 2 and lines[1]["result"]["ok"] is True
 
 
-_HARNESS_MCP_MAPPINGS: tuple[tuple[str, str, dict[str, str], dict[str, object]], ...] = (
+_HARNESS_MCP_MAPPINGS: tuple[tuple[str, str, dict[str, str], frozenset[str], dict[str, object]], ...] = (
     (
         "run_factor_synthesis", "factor-synthesis",
         {"config_path": "config"},
+        frozenset({"json_out", "fake_result"}),
         {"config_path": "syn.json", "output_root": "out", "slot_config": "slot.yaml", "slot_id": "s1",
          "factor_values_store": "fvs", "frequency": "1d", "market_db": "mdb",
-         "return_series_output_dir": "ret", "run_id": "r1", "dry_run": True},
+         "return_series_output_dir": "ret", "run_id": "r1", "executor": "local",
+         "confirm_backend": "nautilus", "confirm_trial": "trial_001", "timeout_sec": 120, "dry_run": True},
     ),
     (
         "export_strategy", "export-strategy",
         {"factor_files": "factor_file"},
-        {"bundle_dir": "b", "target": "jq_cloud", "output_dir": "o", "factor_files": ["f1.py", "f2.py"], "requirements": "req.json"},
+        frozenset(),
+        {"bundle_dir": "b", "target": "jq_cloud", "output_dir": "o", "factor_files": ["f1.py", "f2.py"],
+         "requirements": "req.json", "dry_run": True},
     ),
     (
         "manage_market_db", "market-db",
         {"action": "market_db_action", "db_path": "db"},
+        frozenset({"json_out", "sidecar"}),
         {"action": "adopt", "db_path": "m.duckdb", "profile": "p.yaml", "output_root": "out", "run_id": "r1", "dry_run": True},
     ),
     (
         "verify_factor_causality", "verify-factor-causality",
         {"factor_file": "factor"},
+        frozenset({"json_out", "fake_result"}),
         {"factor_file": "f.py", "factor_class": "MyFactor", "slot": "s.yaml", "slot_id": "s1", "slot_db": "s.duckdb",
          "market_db": "mdb", "start_date": "2024-01-01", "end_date": "2024-01-10", "frequency": "60min",
-         "analysis_mode": "time_series", "view": "RTH", "instruments": "A,B", "on_failure": "fallback",
-         "output_root": "out", "dry_run": True},
+         "analysis_mode": "time_series", "view": "RTH", "instruments": "A,B",
+         "slot_execution_mode": "vectorized", "n_truncations": 4, "n_pit_samples": 7, "seed": 99,
+         "on_failure": "fallback", "output_root": "out", "run_id": "cg1", "timeout_sec": 90, "dry_run": True},
     ),
     (
         "evaluate_gate", "gate-evaluate",
         {"request_path": "request", "input_path": "request"},
+        frozenset({"json_out"}),
         {"request_path": "g.json", "output_root": "out", "run_id": "r1", "dry_run": True},
     ),
 )
 
 
-@pytest.mark.parametrize("tool_name,cmd,aliases,sample_kwargs", _HARNESS_MCP_MAPPINGS)
+def test_harness_mcp_covers_all_contract_models() -> None:
+    """NERE-3278: every contracts.COMMAND_MODELS entry is locked in _HARNESS_MCP_MAPPINGS."""
+    from tools.agent_harness import contracts
+
+    assert {cmd for _, cmd, *_ in _HARNESS_MCP_MAPPINGS} == set(contracts.COMMAND_MODELS)
+
+
+@pytest.mark.parametrize("tool_name,cmd,aliases,cli_only_fields,sample_kwargs", _HARNESS_MCP_MAPPINGS)
 def test_harness_mcp_params_and_argv_match_contracts_and_parser(
-    monkeypatch: pytest.MonkeyPatch, tool_name: str, cmd: str, aliases: dict[str, str], sample_kwargs: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, cmd: str, aliases: dict[str, str],
+    cli_only_fields: frozenset[str], sample_kwargs: dict[str, object],
 ) -> None:
     from tools.agent_harness import contracts, parser
 
     model_fields = set(contracts.COMMAND_MODELS[cmd].model_fields)
     mcp_params = set(inspect.signature(getattr(mcp_server, tool_name)).parameters)
-    non_model_allowed = {"config_path"} if tool_name == "verify_factor_causality" else ({"dry_run"} if tool_name == "export_strategy" else set())
+    non_model_allowed = {"config_path"} if tool_name == "verify_factor_causality" else set()
+    mapped_fields: set[str] = set()
     for param in mcp_params:
         if param in non_model_allowed:
             continue
-        assert aliases.get(param, param) in model_fields, f"{tool_name}.{param} not mapped to {cmd}"
+        target_field = aliases.get(param, param)
+        assert target_field in model_fields, f"{tool_name}.{param} not mapped to {cmd}"
+        mapped_fields.add(target_field)
+    missing_from_mcp = model_fields - mapped_fields - cli_only_fields
+    assert not missing_from_mcp, f"{cmd} contract fields missing from MCP {tool_name}: {sorted(missing_from_mcp)}"
 
     captured: list[tuple[str, list[str]]] = []
     monkeypatch.setattr(
@@ -1409,6 +1459,91 @@ def test_harness_mcp_params_and_argv_match_contracts_and_parser(
         )
     if tool_name == "manage_market_db":
         assert parsed.sidecar is True
+
+
+def test_harness_mcp_newly_exposed_remote_and_signal_export_params_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3278: colab executor/remote_dir/wait on factor_synthesis and market_db/slot on export_strategy."""
+    from tools.agent_harness import parser
+
+    syn_cfg = tmp_path / "syn.json"
+    syn_cfg.write_text("{}", encoding="utf-8")
+    captured: list[tuple[str, list[str]]] = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        mcp_server, "_call_worker",
+        lambda entrypoint, argv=(), **_kw: (captured.append((entrypoint, list(argv))), {"ok": True, "exit_code": 0})[1],
+    )
+
+    syn_res = mcp_server.run_factor_synthesis(
+        config_path=str(syn_cfg), executor="colab", remote_dir=str(tmp_path / "drive"), wait=True, dry_run=True,
+    )
+    assert syn_res["ok"] is True
+    syn_parsed = parser.build_parser().parse_args(captured[-1][1])
+    assert (syn_parsed.executor, syn_parsed.remote_dir, syn_parsed.wait, syn_parsed.dry_run) == (
+        "colab", str(tmp_path / "drive"), True, True,
+    )
+
+    exp_res = mcp_server.export_strategy(
+        bundle_dir="b", target="signal_export", output_dir="o",
+        market_db="mdb_1", slot="slot.yaml", target_positions="tp.jsonl", current_positions="cp.json", dry_run=True,
+    )
+    assert exp_res["ok"] is True
+    exp_parsed = parser.build_parser().parse_args(captured[-1][1])
+    assert (exp_parsed.market_db, exp_parsed.slot, exp_parsed.dry_run) == ("mdb_1", "slot.yaml", True)
+
+    # ALPHAKILN_DISABLE_REMOTE=1 blocks run_factor_synthesis remote execution before spawning worker.
+    monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", "1")
+    before = len(captured)
+    blocked = mcp_server.run_factor_synthesis(config_path=str(syn_cfg), executor="colab")
+    assert (blocked["ok"], blocked["exit_code"], blocked["error"]["code"]) == (False, 2, "remote_execution_disabled")
+    assert len(captured) == before
+
+
+def test_export_strategy_dry_run_cli_and_mcp_exact_parity_no_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3278: CLI and MCP export-strategy --dry-run return identical payloads and write zero artifacts."""
+    from tools import _mcp_worker as worker
+    from tools.agent_harness import cli as harness_cli
+
+    monkeypatch.chdir(tmp_path)
+    receipt_root = tmp_path / "harness_receipts"
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(receipt_root))
+    monkeypatch.setattr(
+        mcp_server._WORKER, "call",
+        lambda entrypoint, argv=(): worker._handle_request({
+            "entrypoint": entrypoint, "argv": list(argv), "cwd": os.getcwd(), "env": dict(os.environ),
+        }),
+    )
+    bdir = _make_minimal_signal_bundle(tmp_path / "bundle")
+    out_dir = tmp_path / "exp_dry_out"
+
+    cli_rc = harness_cli.main([
+        "export-strategy", "--bundle-dir", str(bdir), "--target", "signal_export",
+        "--output-dir", str(out_dir), "--dry-run",
+    ])
+    cli_payload = json.loads(capsys.readouterr().out)
+    mcp_payload = mcp_server.export_strategy(str(bdir), "signal_export", str(out_dir), dry_run=True)
+
+    assert cli_rc == 0
+    assert cli_payload == mcp_payload
+    assert cli_payload["ok"] is True and cli_payload["dry_run"] is True and cli_payload["plan"]["compatible"] is True
+    assert not out_dir.exists()
+    assert not receipt_root.exists()
+
+    # Mismatched target options rejected identically on both paths with zero writes.
+    cli_bad_rc = harness_cli.main([
+        "export-strategy", "--bundle-dir", str(bdir), "--target", "jq_cloud",
+        "--output-dir", str(out_dir), "--market-db", "mdb", "--dry-run",
+    ])
+    cli_bad = json.loads(capsys.readouterr().out)
+    mcp_bad = mcp_server.export_strategy(str(bdir), "jq_cloud", str(out_dir), market_db="mdb", dry_run=True)
+    assert cli_bad_rc == 2
+    assert (cli_bad["ok"], cli_bad["exit_code"], cli_bad["error"]["code"]) == (False, 2, "invalid_arguments")
+    assert (mcp_bad["ok"], mcp_bad["exit_code"], mcp_bad["error"]["code"]) == (False, 2, "invalid_arguments")
+    assert not out_dir.exists() and not receipt_root.exists()
 
 
 def test_verify_causality_reuses_contracts_merge_without_local_copy(

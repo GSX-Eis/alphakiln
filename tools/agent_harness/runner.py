@@ -897,7 +897,7 @@ def _run_subprocess_body(
 def _resolve_args_output_root(raw: str) -> Path:
     if raw:
         return Path(raw).expanduser().resolve()
-    configured = os.environ.get("QUANTATION_OUTPUTS_DIR")
+    configured = os.environ.get("ALPHAKILN_OUTPUTS_DIR")
     return Path(configured).expanduser().resolve() / "agent_harness" if configured else _default_output_root()
 
 

@@ -52,7 +52,7 @@ class _WorkerClient:
             try: fn()
             except (OSError, subprocess.TimeoutExpired): pass
 
-    def call(self, entrypoint: str, argv: Sequence[str] = (), *, spec: dict[str, Any] | None = None) -> dict[str, Any]:
+    def call(self, entrypoint: str, argv: Sequence[str] = ()) -> dict[str, Any]:
         stderr_id = _fd2_identity()
         with self._lock:
             if self._proc is None or self._proc.poll() is not None or (stderr_id is not None and self._stderr_id is not None and stderr_id != self._stderr_id):
@@ -60,7 +60,7 @@ class _WorkerClient:
                 self._spawn_locked(stderr_id)
             self._next_id += 1
             req_id = self._next_id
-            line = json.dumps({"id": req_id, "entrypoint": entrypoint, "argv": list(argv), "cwd": os.getcwd(), "env": dict(os.environ), **({"spec": spec} if spec is not None else {})}, ensure_ascii=True) + "\n"
+            line = json.dumps({"id": req_id, "entrypoint": entrypoint, "argv": list(argv), "cwd": os.getcwd(), "env": dict(os.environ)}, ensure_ascii=True) + "\n"
             for attempt in range(2):
                 if (proc := self._proc) is None or proc.stdin is None or proc.stdout is None:
                     raise RuntimeError("MCP worker pipes are unavailable.")
@@ -107,10 +107,10 @@ def _build_cli_argv(command: str, *flags: str, **options: Any) -> list[str]:
 
 
 def _call_worker(
-    entrypoint: str, argv: Sequence[str] = (), *, command_label: str, spec: dict[str, Any] | None = None,
+    entrypoint: str, argv: Sequence[str] = (), *, command_label: str,
 ) -> dict[str, Any]:
     try:
-        return _WORKER.call(entrypoint, argv, spec=spec)
+        return _WORKER.call(entrypoint, argv)
     except (OSError, ValueError, RuntimeError):
         return _structured_error(
             1, "cli_execution_failed", f"{command_label} did not return a valid CLI response.",
@@ -317,33 +317,51 @@ def run_factor_synthesis(
     config_path: str, output_root: str | None = None, slot_config: str | None = None,
     slot_id: str | None = None, factor_values_store: str | None = None,
     frequency: str | None = None, market_db: str | None = None,
-    return_series_output_dir: str | None = None, run_id: str | None = None, dry_run: bool = False,
+    return_series_output_dir: str | None = None, run_id: str | None = None,
+    executor: Literal["local", "colab"] = "local", remote_dir: str | None = None,
+    wait: bool = False, confirm_backend: Literal["nautilus"] | None = None,
+    confirm_trial: str | None = None, timeout_sec: int | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run the Harness factor-synthesis pipeline from a local JSON configuration."""
+    """Run the Harness factor-synthesis pipeline from a local JSON or YAML configuration."""
     payload = {
         k: v for k, v in {
             "config": config_path, "output_root": output_root, "slot_config": slot_config,
             "slot_id": slot_id, "factor_values_store": factor_values_store, "frequency": frequency,
             "market_db": market_db, "return_series_output_dir": return_series_output_dir,
-            "run_id": run_id, "dry_run": dry_run,
+            "run_id": run_id, "executor": executor, "remote_dir": remote_dir, "wait": wait,
+            "confirm_backend": confirm_backend, "confirm_trial": confirm_trial,
+            "timeout_sec": timeout_sec, "dry_run": dry_run,
         }.items() if v is not None
     }
     model, err = _validate_harness("factor-synthesis", payload, fix="Pass valid factor-synthesis arguments.")
     if err is not None:
         return err
-    return _run_harness("factor-synthesis", **model.model_dump(exclude_unset=True))
+    if model.executor == "colab" or model.remote_dir is not None or model.wait:
+        if (blocked := _remote_guard_error(config_path)) is not None:
+            return blocked
+    run_opts = model.model_dump(exclude_unset=True)
+    flags: tuple[str, ...] = ()
+    if model.executor == "colab" or model.remote_dir is not None or model.wait:
+        run_opts.pop("wait", None)
+        flags = ("--wait",) if model.wait else ("--no-wait",)
+    return _run_harness("factor-synthesis", *flags, **run_opts)
 
 
 def export_strategy(
     bundle_dir: str, target: Literal["jq_cloud", "signal_export"], output_dir: str,
+    market_db: str | None = None, slot: str | None = None,
     factor_files: list[str] | None = None, requirements: str | None = None,
-    target_positions: str | None = None, current_positions: str | None = None, dry_run: bool = False,
+    target_positions: str | None = None, current_positions: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Export an offline deployment candidate from a verified StrategyBundle."""
     payload = {
         "bundle_dir": bundle_dir, "target": target, "output_dir": output_dir,
+        "market_db": market_db, "slot": slot,
         "factor_file": factor_files, "requirements": requirements,
         "target_positions": target_positions, "current_positions": current_positions,
+        "dry_run": dry_run,
     }
     model, err = _validate_harness(
         "export-strategy", payload,
@@ -351,12 +369,6 @@ def export_strategy(
     )
     if err is not None:
         return err
-    if dry_run:
-        return _call_worker("export_strategy_dry_run", command_label="export-strategy", spec={
-            "bundle_dir": model.bundle_dir, "target": model.target, "output_dir": model.output_dir,
-            "factor_files": model.factor_file, "requirements": model.requirements,
-            "target_positions": model.target_positions, "current_positions": model.current_positions,
-        })
     return _run_harness("export-strategy", **model.model_dump(exclude_unset=True))
 
 
@@ -392,14 +404,20 @@ def verify_factor_causality(
     market_db: str | None = None, start_date: str | None = None, end_date: str | None = None,
     frequency: str | None = None, analysis_mode: Literal["time_series", "cross_sectional"] | None = None,
     view: Literal["ETH", "RTH"] | None = None, instruments: str | None = None,
-    on_failure: Literal["reject", "fallback"] = "reject", output_root: str | None = None, dry_run: bool = False,
+    slot_execution_mode: Literal["auto", "vectorized", "incremental", "pit_replay"] | None = None,
+    n_truncations: int | None = None, n_pit_samples: int | None = None, seed: int | None = None,
+    on_failure: Literal["reject", "fallback"] = "reject",
+    output_root: str | None = None, run_id: str | None = None, timeout_sec: int | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run the automatic causal verification gate (read-only on research inputs)."""
     opts: dict[str, Any] = {
         "factor": factor_file, "factor_class": factor_class, "slot": slot, "slot_id": slot_id,
         "slot_db": slot_db, "market_db": market_db, "start_date": start_date, "end_date": end_date,
         "frequency": frequency, "analysis_mode": analysis_mode, "view": view, "instruments": instruments,
-        "on_failure": on_failure, "output_root": output_root, "dry_run": dry_run,
+        "slot_execution_mode": slot_execution_mode, "n_truncations": n_truncations,
+        "n_pit_samples": n_pit_samples, "seed": seed, "on_failure": on_failure,
+        "output_root": output_root, "run_id": run_id, "timeout_sec": timeout_sec, "dry_run": dry_run,
     }
     if config_path is not None:
         from tools.agent_harness import contracts
@@ -408,7 +426,11 @@ def verify_factor_causality(
             opts = contracts.merge_causality_config(config_path, opts)
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             return _structured_error(2, "invalid_input", str(exc), "Pass a valid JSON config file.")
-    payload = {k: v for k, v in opts.items() if not (k in ("factor", "output_root", "view", "dry_run") and v is None)}
+    non_null_fields = frozenset({
+        "factor", "output_root", "run_id", "view",
+        "n_truncations", "n_pit_samples", "seed", "timeout_sec", "dry_run",
+    })
+    payload = {k: v for k, v in opts.items() if not (k in non_null_fields and v is None)}
     model, err = _validate_harness("verify-factor-causality", payload, fix="Pass valid verify-factor-causality arguments.")
     if err is not None:
         return err

@@ -106,7 +106,13 @@ def _serve_static(static_root: Path, request: Request, rel_path: str) -> Respons
     if not index_file.is_file():
         return JSONResponse(
             status_code=503,
-            content={"detail": "Dashboard static assets are not built; build tools/dashboard/frontend first."},
+            content={
+                "detail": (
+                    "Dashboard static assets are missing from the configured static directory. "
+                    "The dashboard ships as an external pre-built read-only bundle under tools/dashboard/static "
+                    "(or pass --static-dir pointing to a pre-built bundle)."
+                ),
+            },
         )
     clean_rel = rel_path.lstrip("/")
     if clean_rel == "assets" or clean_rel.startswith("assets/"):

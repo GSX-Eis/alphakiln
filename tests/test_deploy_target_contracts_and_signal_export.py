@@ -2892,7 +2892,7 @@ def _run_deploy_cli(argv: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyP
     from tools.agent_harness.handlers.deploy import handle_deploy
     from tools.agent_harness.parser import build_parser
 
-    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(tmp_path / "harness_runs"))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(tmp_path / "harness_runs"))
     args = build_parser().parse_args(argv)
     return handle_deploy(args)
 

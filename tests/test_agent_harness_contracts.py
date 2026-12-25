@@ -133,7 +133,7 @@ def test_p2_valid_argv_and_handler_parity(
     }
     assert contracts.FactorSynthesisInput.model_validate({"timeout_sec": "45"}).timeout_sec == 45
 
-    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(out))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(out))
     bdir, pos = _make_export_fixture(tmp_path)
     exp_dir = tmp_path / "exp_ok"
     exp, exp_rc = deploy_handler.handle_deploy(cli.build_parser().parse_args([
@@ -274,7 +274,7 @@ def test_gate_evaluate_p2_matches_baseline(tmp_path: Path) -> None:
 def test_export_missing_bundle_precedes_conflicting_options(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(tmp_path / "harness"))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(tmp_path / "harness"))
     rc = cli.main([
         "export-strategy", "--target", "jq_cloud", "--bundle-dir", str(tmp_path / "missing"),
         "--output-dir", str(tmp_path / "out"), "--target-positions", str(tmp_path / "positions.parquet"),
@@ -476,3 +476,12 @@ def test_handler_validation_rejects_invalid_direct_namespace(tmp_path: Path) -> 
     assert gate_rc == runner.EXIT_PRECONDITION == 2 and gate_payload["metrics"]["error_code"] == "GATE_REQUEST_INVALID"
     with pytest.raises(ValidationError): contracts.MarketDbInput.model_validate({"market_db_action": "adopt", "db": "a", "profile": "p"})
     with pytest.raises(ValidationError): contracts.MarketDbInput.model_validate({"market_db_action": "show", "db": "a", "profile": "p"})
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_nere3278_cli_emit_json_rejects_non_finite_values(bad_value: float) -> None:
+    """NERE-3278: tools/agent_harness/cli._emit_json enforces allow_nan=False for all payloads."""
+    with pytest.raises(ValueError):
+        cli._emit_json({"metrics": {"score": bad_value}}, exit_code=0)
+    with pytest.raises(ValueError, match="allow_nan=True"):
+        cli._emit_json({"ok": True}, exit_code=0, allow_nan=True)

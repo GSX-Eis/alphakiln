@@ -982,15 +982,15 @@ def test_dashboard_check_only_isolates_output_root(case, tmp_path, monkeypatch, 
 
     if case == "explicit_root_preserved":
         custom_root = tmp_path / "custom_root"
-        monkeypatch.setenv("FACTORPILOT_ROOT", str(custom_root))
+        monkeypatch.setenv("ALPHAKILN_ROOT", str(custom_root))
     else:
-        monkeypatch.delenv("FACTORPILOT_ROOT", raising=False)
+        monkeypatch.delenv("ALPHAKILN_ROOT", raising=False)
 
     observed_roots: list[str | None] = []
     orig_run_preflight = dashboard_cli.run_preflight
 
     def _wrapped_preflight(*args, **kwargs):
-        observed_roots.append(os.environ.get("FACTORPILOT_ROOT"))
+        observed_roots.append(os.environ.get("ALPHAKILN_ROOT"))
         if case == "preflight_exception_restores_env":
             raise RuntimeError("preflight boom")
         return orig_run_preflight(*args, **kwargs)
@@ -1003,11 +1003,11 @@ def test_dashboard_check_only_isolates_output_root(case, tmp_path, monkeypatch, 
     if case == "explicit_root_preserved":
         assert exit_code == 0 and payload["ok"] is True
         assert observed_roots[0] == str(custom_root)
-        assert os.environ.get("FACTORPILOT_ROOT") == str(custom_root)
+        assert os.environ.get("ALPHAKILN_ROOT") == str(custom_root)
     else:
         assert Path(observed_roots[0]).name.startswith("alphakiln-dashboard-preflight-")
         assert not Path(observed_roots[0]).exists()
-        assert "FACTORPILOT_ROOT" not in os.environ
+        assert "ALPHAKILN_ROOT" not in os.environ
         if case == "unset_clean":
             assert exit_code == 0 and payload["ok"] is True
         else:
@@ -2740,3 +2740,71 @@ def test_nere3265_remote_lock_rejects_drift(
     monkeypatch.setattr(Path, "read_text", read_lock)
     with pytest.raises(AssertionError):
         test_nere3265_remote_lock_and_colab_worker_align_with_pyproject()
+
+
+@pytest.mark.parametrize("code, expected", [
+    (0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (99, 1), (True, 1), (None, 1),
+])
+def test_nere3278_demo_cli_preserves_exit_codes_0_through_5(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], code: object, expected: int,
+) -> None:
+    """NERE-3278: demo_cli.main preserves exit codes 0/1/2/3/4/5 without folding 3 or 5 to 1."""
+    from tools import demo_cli
+
+    if code == 0:
+        fake_res = {"ok": True, "exit_code": 0, "dry_run": True}
+    else:
+        fake_res = {"ok": False, "exit_code": code, "error": {"code": "err", "message": "boom"}}
+    monkeypatch.setattr(demo_cli, "_dispatch", lambda _argv: ("daily-demo", dict(fake_res)))
+    rc = demo_cli.main(["daily-demo", "--dry-run"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == expected
+    assert payload["exit_code"] == expected
+
+
+def test_nere3278_dashboard_default_port_is_8765_and_wheel_scripts_and_env_vars_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3278: unified port 8765, clean wheel entry points, and ALPHAKILN_* env vars only."""
+    import duckdb
+    import tomllib
+    from tools import demo_cli
+    from tools.agent_harness import runner as harness_runner
+    from tools.dashboard import cli as dashboard_cli
+    from utils import local_outputs, output_paths, protected_paths
+
+    # 1. Dashboard default port is 8765 across both demo_cli and tools.dashboard.cli.
+    assert dashboard_cli.DEFAULT_PORT == 8765
+    db = tmp_path / "results.duckdb"
+    duckdb.connect(str(db)).close()
+    monkeypatch.setattr(demo_cli, "find_spec", lambda _name: object())
+    assert demo_cli.main(["dashboard", "--dry-run", "--results-db", str(db)]) == 0
+    plan = json.loads(capsys.readouterr().out)["plan"]
+    assert plan["port"] == 8765
+    assert ["--port", "8765"] == plan["command"][plan["command"].index("--port"):plan["command"].index("--port") + 2]
+
+    # 2. pyproject.toml exposes ONLY alphakiln and alphakiln-mcp console scripts.
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    assert set(pyproject["project"]["scripts"]) == {"alphakiln", "alphakiln-mcp"}
+
+    # 3. ALPHAKILN_OUTPUTS_DIR and ALPHAKILN_ROOT govern output resolution; legacy vars are ignored.
+    legacy_out = tmp_path / "legacy_outputs"
+    legacy_root = tmp_path / "legacy_root"
+    new_out = tmp_path / "new_outputs"
+    new_root = tmp_path / "new_root"
+    monkeypatch.delenv("QUANT_EXECUTION_DIR", raising=False)
+    monkeypatch.delenv("ALPHAKILN_OUTPUTS_DIR", raising=False)
+    monkeypatch.delenv("ALPHAKILN_ROOT", raising=False)
+    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(legacy_out))
+    monkeypatch.setenv("FACTORPILOT_ROOT", str(legacy_root))
+    assert local_outputs.output_root() != legacy_root.resolve()
+    assert protected_paths.raw_output_root(None, default_root=tmp_path / "def") == tmp_path / "def"
+    assert harness_runner._resolve_args_output_root("") != legacy_out.resolve() / "agent_harness"
+    assert not output_paths.execution_directory().is_relative_to(legacy_out.resolve())
+
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(new_out))
+    monkeypatch.setenv("ALPHAKILN_ROOT", str(new_root))
+    assert local_outputs.output_root() == new_root.resolve()
+    assert protected_paths.raw_output_root(None, default_root=tmp_path / "def") == new_out / "agent_harness"
+    assert harness_runner._resolve_args_output_root("") == new_out.resolve() / "agent_harness"
+    assert output_paths.execution_directory().is_relative_to(new_out.resolve() / "agent_harness")
