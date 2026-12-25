@@ -1202,8 +1202,10 @@ def test_s1b_non_dir_fd_cleanup_refuses_drift_and_jq_preserves_user_root(
     dst = os.lstat(td)
     dir_id = (dst.st_dev, dst.st_ino)
     fid = protected_paths.write_file_exclusive_path(td / "a.txt", b"v1")
-    (td / "a.txt").unlink()
+    (td / "a.txt").rename(tmp_path / "a_moved.txt")
     (td / "a.txt").write_bytes(b"SWAPPED")
+    swapped_st = os.lstat(td / "a.txt")
+    assert (swapped_st.st_dev, swapped_st.st_ino) != fid
     assert protected_paths.cleanup_flat_dir_by_ids(td, expected_dir_id=dir_id, owned_reg_ids={"a.txt": fid}) is False
     assert (td / "a.txt").read_bytes() == b"SWAPPED"
 
@@ -1214,6 +1216,8 @@ def test_s1b_non_dir_fd_cleanup_refuses_drift_and_jq_preserves_user_root(
     dir2_id = (d2st.st_dev, d2st.st_ino)
     td2.rename(tmp_path / "flat_dir_moved")
     td2.mkdir()
+    d2_swapped = os.lstat(td2)
+    assert (d2_swapped.st_dev, d2_swapped.st_ino) != dir2_id
     (td2 / "keep.txt").write_bytes(b"KEEP")
     assert protected_paths.cleanup_flat_dir_by_ids(td2, expected_dir_id=dir2_id, owned_reg_ids={}) is False
     assert (td2 / "keep.txt").read_bytes() == b"KEEP"
