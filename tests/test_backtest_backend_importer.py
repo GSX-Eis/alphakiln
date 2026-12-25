@@ -3418,3 +3418,24 @@ def test_nere3276_import_verification_options_frozen_and_fail_closed(tmp_path: P
         data_bindings=env["bindings"], slot=env["slot"], options=ImportVerificationOptions(initial_capital=_CAP),
     )
     assert not res.ok and res.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+def test_nere3276_external_import_guide_example_matches_public_signature() -> None:
+    """NERE-3276 R1 P1: CUSTOM_MARKET_AND_DEPLOY_GUIDE external import snippet binds cleanly to public signatures."""
+    import ast
+    from inspect import signature
+
+    guide = (Path(__file__).resolve().parents[1] / "docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md").read_text(encoding="utf-8")
+    assert "options=ImportVerificationOptions(initial_capital=...)" in guide
+    example = next(block for block in guide.split("~~~python\n") if "result = import_execution_record(" in block)
+    tree = ast.parse(example.split("~~~", 1)[0])
+    calls = {
+        node.func.id: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id in ("import_execution_record", "ImportVerificationOptions")
+    }
+    assert set(calls) == {"import_execution_record", "ImportVerificationOptions"}
+    for name, fn in (("import_execution_record", import_execution_record), ("ImportVerificationOptions", ImportVerificationOptions)):
+        call = calls[name]
+        signature(fn).bind(*([None] * len(call.args)), **{kw.arg: None for kw in call.keywords})

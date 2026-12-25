@@ -238,7 +238,7 @@ python3 -m tools.agent_harness.cli verify-target-alignment --target jq_cloud \
 | `vectorbt_native` | 内置向量化引擎（无隔离环境依赖） | A 股 / 美股 ETF 等常规日频/Bar 组合研究与快速回测 | 默认非期货/无显式规则路由 |
 | `nautilus` | `nautilus_trader==1.231.0`（独立 Python 3.12 锁文件子进程，见 `tools/backtest_backends/nautilus/pyproject.toml`；当前适配层使用 `NETTING` + `MARGIN` 账户语义） | 国内期货（`FuturesContract`、平今、涨跌停、保证金）、CME 期货、加密现货（`CurrencyPair` 分数手 `qty_step`）、加密交割期货（`CryptoFuture` 分数手）、股票（`Equity`）、多 Venue 隔离（`venue_capitals`）与流式 L2 撮合；支持 `--strategy-ref` 与 `--strategy-params`（不支持线性永续资金费、逐仓隔离钱包或标记价 MMR 强平） | 先运行 `backend-env sync nautilus`，再运行 `backtest --backend nautilus` |
 | `crypto_perp_native` | AlphaKiln 原生确定性线性永续引擎（`tools/backtest_backends/crypto_perp_native/`） | USDT 本位线性永续（`linear_perp`），支持两种运行模式：① **声明式目标权重模式**：1h/4h/8h 标记价资金费（`funding_rates`）、逐仓/全仓标记价 MMR 强平（强制要求 `mark_and_index_bars`）、因果 L2 盘口定量（`l2_reference_price`，不读 `bars.open`）、常规单附加压测滑点（`slippage_overrides`）与多 Venue 资金隔离（`venue_capitals`）；② **`--strategy-ref` 事件驱动模式**：只读因果 `PerpContext`、`pit_events`、`schedule_timer`、可选 IOC `limit_price` 与 `on_liquidation` 回调（内置合成参考策略 `multi_event_hedge:MultiEventHedgeStrategy`） | 在 `--config` 中声明 `backtest.rules_path` 并运行 `backtest --backend crypto_perp_native --config ...`（事件驱动模式追加 `--strategy-ref multi_event_hedge:MultiEventHedgeStrategy --strategy-params ...`） |
-| 外部导入 `execution_record.v2` | 自有仿真器或纯链上 DeFi 执行器直出 5 表账本 | 任何未内置的外部撮合或纯链上策略（如将链上 Gas 写入 `cashflows(kind="gas")`），需具备同源 `signal_export.v2`、对应快照、可只读解析的匹配 MarketDB 及可信正数 `initial_capital`，统一交由 `tools.backtest_backends.importer.import_execution_record` 做来源哈希、撮合价格/L2 VWAP、持仓连续性、现金守恒与 I5 目标权重核验 | `write_execution_record(...)` + `import_execution_record(..., signal_pack=..., snapshot_manifest=..., market_db=..., initial_capital=...)` |
+| 外部导入 `execution_record.v2` | 自有仿真器或纯链上 DeFi 执行器直出 5 表账本 | 任何未内置的外部撮合或纯链上策略（如将链上 Gas 写入 `cashflows(kind="gas")`），需具备同源 `signal_export.v2`、对应快照、可只读解析的匹配 MarketDB 及可信正数 `initial_capital`，统一交由 `tools.backtest_backends.importer.import_execution_record` 做来源哈希、撮合价格/L2 VWAP、持仓连续性、现金守恒与 I5 目标权重核验 | `write_execution_record(...)` + `import_execution_record(..., signal_pack=..., snapshot_manifest=..., market_db=..., options=ImportVerificationOptions(initial_capital=...))` |
 | `vnpy` | 静态注册占位（`implemented=False`） | 调用时 fail-closed 抛 `BackendNotImplementedError`，不自动回退到其他引擎 | — |
 
 ### 3 级确定性后端路由与 Fail-Closed 边界
@@ -345,10 +345,10 @@ $$E_s = E_0 + \sum_{k \le s} \text{net\_pnl}_k$$
 1. 准备完整验真前置输入：同源 `signal_export.v2` 信号包（`signal_pack`）、基于该信号包与匹配 Slot 导出的只读 Parquet 快照（`snapshot_manifest`，通过 `export_backtest_snapshot` 生成）、可只读解析的匹配 `MarketDB`（直接向 `market_db` 传入匹配的 DuckDB 文件路径，或通过 `data_bindings["market_dbs"]` 绑定显式 `market_db` / 默认取自 `signal_pack` 的 `db_id`；`slot` 仅用于提供日历与核验身份，**不可替代** MarketDB 路径或 `market_dbs` 绑定），以及可信正有限值 **`initial_capital`**（省略 `initial_capital` 会以 `equity_mismatch` fail-closed 拒收）；
 2. 将 writer 切换为 `utils.contracts.execution_record.write_execution_record(...)`，传入 `cashflows`（无现金流策略传 `None` 或 `empty_cashflows_table()`）并按需写入 `periods_per_year` 与 `calendar_id`；
 3. 确认滑点仅体现在 `fills.price` 与备忘列 `costs.slippage` 中，未在 `equity` / `pnl` 中重复扣除；并将原塞入 `costs.other` 的分红、资金费、强平费、Gas 等拆分迁移至 `cashflows.parquet`（对应 `kind`），同日 `costs.other` 置为 `0.0`；
-4. 调用 `import_execution_record(...)` 完成验收，确认 `record_schema`、`provenance_mismatch`、`fill_outside_bar_range`、`position_continuity`、`equity_mismatch` 五项检查全部通过。若账本使用 L2 撮合或标记价估值，必须显式传入匹配的 `fill_model`（`"bar"` / `"bar_open"` / `"bar_close"` / `"l2_orderbook"`）与 `valuation_price_source`（`"bar_close"` / `"mark_price"`）（以及按需传入 `carry_model_kind`、`funding_settlement_hours`、`liquidation_fee_rate`、`venue_capitals`）：
+4. 调用 `import_execution_record(..., options=ImportVerificationOptions(...))` 完成验收，确认 `record_schema`、`provenance_mismatch`、`fill_outside_bar_range`、`position_continuity`、`equity_mismatch` 五项检查全部通过。验证配置统一通过冻结数据类 `ImportVerificationOptions` 传入；若账本使用 L2 撮合或标记价估值，必须在 `options` 中显式设置匹配的 `fill_model`（`"bar"` / `"bar_open"` / `"bar_close"` / `"l2_orderbook"`）与 `valuation_price_source`（`"bar_close"` / `"mark_price"`）（以及按需设置 `carry_model_kind`、`funding_settlement_hours`、`liquidation_fee_rate`、`venue_capitals`）：
 
 ~~~python
-from tools.backtest_backends.importer import import_execution_record
+from tools.backtest_backends.importer import ImportVerificationOptions, import_execution_record
 
 result = import_execution_record(
     "work/external_record_v2",
@@ -357,9 +357,11 @@ result = import_execution_record(
     market_db="crypto_binance_um_perp_v1",
     data_bindings={"market_dbs": {"crypto_binance_um_perp_v1": "work/perp.duckdb"}},
     slot=slot,
-    initial_capital=10_000.0,
-    fill_model="bar_open",              # L2 账本传 "l2_orderbook"，收盘撮合传 "bar_close"
-    valuation_price_source="mark_price", # 常规 bar 估值传 "bar_close"
+    options=ImportVerificationOptions(
+        initial_capital=10_000.0,
+        fill_model="bar_open",               # L2 账本传 "l2_orderbook"，收盘撮合传 "bar_close"
+        valuation_price_source="mark_price",  # 常规 bar 估值传 "bar_close"
+    ),
 )
 assert result.ok, (result.failed_check_id, result.error)
 ~~~
