@@ -3122,3 +3122,180 @@ def test_nere3272_r1_p1_4_runner_source_change_moves_cache_dir(
         key, directory, reused = _run(name.replace(".", "-"))
         assert key != prev_key and directory.name == key and directory.is_dir() and reused is False
         prev_key = key
+
+
+def test_nere3273_engine_class_structure_no_closures_no_semicolons() -> None:
+    """NERE-3273: engine.py uses _CryptoPerpSimulation with explicit methods, zero semicolons, zero nested closures, and zero importer imports."""
+    import ast
+    import io
+    import tokenize
+    from tools.backtest_backends.crypto_perp_native import CryptoPerpNativeBackendAdapter, engine as cp_engine
+
+    engine_path = Path(cp_engine.__file__).resolve()
+    src = engine_path.read_text(encoding="utf-8")
+    semis = [t for t in tokenize.generate_tokens(io.StringIO(src).readline) if t.type == tokenize.OP and t.string == ";"]
+    assert semis == [], f"Unexpected semicolon statement separators in engine.py: {semis}"
+
+    tree = ast.parse(src)
+    nested_defs: list[tuple[str, str]] = []
+    imported_modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.add(node.module)
+    assert not any("importer" in mod for mod in imported_modules), f"engine.py must not import importer: {sorted(imported_modules)}"
+
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            for ch in ast.walk(node):
+                if ch is not node and isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    nested_defs.append((node.name, ch.name))
+        elif isinstance(node, ast.ClassDef):
+            for m in node.body:
+                if isinstance(m, ast.FunctionDef):
+                    for ch in ast.walk(m):
+                        if ch is not m and isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            nested_defs.append((f"{node.name}.{m.name}", ch.name))
+    assert nested_defs == [], f"engine.py should have zero nested closures: {nested_defs}"
+
+    sim_cls = getattr(cp_engine, "_CryptoPerpSimulation")
+    for method in (
+        "_validate_config_and_rules", "_init_instruments_and_venues", "_execute_signals",
+        "_submit_order", "_settle_funding", "_run_liquidations", "_close_session",
+        "_write_outputs", "_dispatch_strategy_events", "run",
+    ):
+        assert callable(getattr(sim_cls, method, None)), f"Missing _CryptoPerpSimulation.{method}"
+
+    adapter = CryptoPerpNativeBackendAdapter()
+    src_names = {p.name for p in adapter.runner_source_paths()}
+    assert {"engine.py", "strategy.py", "_l2_stream.py", "_slippage.py"}.issubset(src_names)
+
+
+def test_nere3273_combined_cb1_cb2_cb5_i1_i5_i6_conservation(tmp_path: Path) -> None:
+    """NERE-3273 (I1/I2/I5/I6): combined CB-1/CB-2/CB-5 + funding + multi-fill + partial IOC preserves I1 prefix, I5 importer acceptance, and I6 conservation."""
+    c1, c2 = "BTCUSDT.BINANCE", "ETHUSDT.BINANCE"
+    cal = SessionCalendar(
+        "SYN_BREAK_3273", "2026-03-09", "2026-03-14",
+        custom_sessions={
+            "timezone": "UTC", "weekdays": [0, 1, 2, 3, 4, 5, 6],
+            "segments": [{"open": "08:00", "close": "16:00", "open_day_offset": 0, "close_day_offset": 0}],
+        },
+    )
+    t_open, t_mid, t_close = _ts(f"{_S0}T08:00:00Z"), _ts(f"{_S0}T12:00:00Z"), _ts(f"{_S0}T16:00:00Z")
+    t_d1_open, t_d1_mid, t_d1_close = _ts(f"{_S1}T08:00:00Z"), _ts(f"{_S1}T10:00:00Z"), _ts(f"{_S1}T16:00:00Z")
+
+    class _CombinedStrategy(CryptoPerpStrategy):
+        def __init__(self) -> None:
+            super().__init__({})
+            self.event_tags: list[str] = []
+            self.liqs: list[LiquidationEvent] = []
+            self.d1_seen = False
+
+        def on_step(self, ctx: PerpContext) -> None:
+            self.event_tags.extend(str(ev.payload.get("tag")) for ev in ctx.events)
+            if ctx.ts_ns == int(t_open.value):
+                ctx.submit_order(c1, "BUY", 4.0, leg_id="L1", spread_group_id="gA")
+                ctx.submit_order(c1, "BUY", 4.0, leg_id="L2", spread_group_id="gB")
+                ctx.submit_order(c2, "SELL", 10.0, leg_id="H1", spread_group_id="gA", limit_price=99.5)
+            elif ctx.ts_ns == int(t_d1_mid.value):
+                self.d1_seen = True
+                ctx.submit_order(c2, "BUY", 1.0, leg_id="H_CLOSE", spread_group_id="gA", reduce_only=True)
+
+        def on_liquidation(self, ctx: PerpContext, event: LiquidationEvent) -> None:
+            self.liqs.append(event)
+
+    def _run_case(tag: str, *, d1_mark: float, d1_l2: float) -> tuple[Any, _CombinedStrategy, dict[str, Any]]:
+        bars = [
+            dict(instrument_id=cid, timestamp_utc=_ts(f"{d}T{h:02d}:00:00Z"), end_utc=_ts(f"{d}T{h + 4:02d}:00:00Z"), session_id=d, frequency="4h", open=100.0, high=100.0, low=100.0, close=100.0, volume=10.0)
+            for cid in (c1, c2) for d in (_S0, _S1) for h in (8, 12)
+        ]
+        marks = pd.DataFrame([
+            dict(instrument_id=c1, timestamp_utc=t_open, end_utc=t_mid, mark_low=100.0, mark_high=100.0, mark_close=100.0),
+            dict(instrument_id=c1, timestamp_utc=t_mid, end_utc=t_close, mark_low=88.0, mark_high=100.0, mark_close=90.0),
+            dict(instrument_id=c1, timestamp_utc=t_d1_open, end_utc=t_d1_close, mark_low=d1_mark, mark_high=d1_mark, mark_close=d1_mark),
+            dict(instrument_id=c2, timestamp_utc=t_open, end_utc=t_close, mark_low=100.0, mark_high=100.0, mark_close=100.0),
+            dict(instrument_id=c2, timestamp_utc=t_d1_open, end_utc=t_d1_close, mark_low=d1_mark, mark_high=d1_mark, mark_close=d1_mark),
+        ])
+        funding = pd.DataFrame([
+            dict(instrument_id=c1, timestamp_utc=t_open, available_at_utc=t_open, funding_rate=0.001),
+            dict(instrument_id=c2, timestamp_utc=t_d1_open, available_at_utc=t_d1_open, funding_rate=-0.0005),
+        ])
+        l2 = pd.DataFrame([
+            dict(instrument_id=c1, timestamp_utc=t_open, available_at_utc=t_open, sequence=1, bid_prices=[99.5, 99.0], bid_sizes=[20.0, 20.0], ask_prices=[100.0, 100.5], ask_sizes=[5.0, 20.0]),
+            dict(instrument_id=c1, timestamp_utc=t_close, available_at_utc=t_close, sequence=2, bid_prices=[89.5, 89.0], bid_sizes=[20.0, 20.0], ask_prices=[90.5], ask_sizes=[20.0]),
+            dict(instrument_id=c1, timestamp_utc=t_d1_mid, available_at_utc=t_d1_mid, sequence=3, bid_prices=[d1_l2 - 0.5], bid_sizes=[20.0], ask_prices=[d1_l2 + 0.5], ask_sizes=[20.0]),
+            dict(instrument_id=c2, timestamp_utc=t_open, available_at_utc=t_open, sequence=1, bid_prices=[100.0, 99.5, 98.0], bid_sizes=[2.0, 3.0, 10.0], ask_prices=[100.5], ask_sizes=[20.0]),
+            dict(instrument_id=c2, timestamp_utc=t_d1_mid, available_at_utc=t_d1_mid, sequence=2, bid_prices=[d1_l2 - 0.5], bid_sizes=[20.0], ask_prices=[d1_l2], ask_sizes=[20.0]),
+        ])
+        pit = pd.DataFrame([
+            dict(event_ts_utc=t_open, available_at_utc=t_open, instrument_id=c1, event_id=None, tag="anon_1"),
+            dict(event_ts_utc=t_open, available_at_utc=t_open, instrument_id=c1, event_id=None, tag="anon_2"),
+            dict(event_ts_utc=t_open, available_at_utc=t_open, instrument_id=c1, event_id="id_0", tag="named_0"),
+        ])
+        env = _build_crypto_env(
+            tmp_path / tag, bars_rows=bars,
+            signal_rows=[
+                {"timestamp_utc": t_open, "session_id": _S0, "instrument_id": c1, "target_weight": 0.0},
+                {"timestamp_utc": t_open, "session_id": _S0, "instrument_id": c2, "target_weight": 0.0},
+            ],
+            specs={c1: {"qty_step": 1.0}, c2: {"qty_step": 1.0}},
+            mark_df=marks, funding_df=funding, l2_df=l2, pit_events_df=pit,
+            start=_S0, end=_S1, calendar=cal,
+        )
+        strat = _CombinedStrategy()
+        rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0005, imr=0.1, mmr=0.05)
+        cfg = CryptoPerpConfig(initial_capital=1_000.0, margin_mode="isolated", slippage_rate=0.001, liquidation_fee_rate=0.005)
+        res = run_crypto_perp_backtest(
+            record_dir=tmp_path / f"rec_{tag}", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+            slot=env["slot"], contract_specs=env["specs"], rules=rules, config=cfg,
+            bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=strat,
+        )
+        return res, strat, env
+
+    base_res, base_strat, base_env = _run_case("base", d1_mark=99.0, d1_l2=99.0)
+    pert_res, _, _ = _run_case("pert", d1_mark=550.0, d1_l2=550.0)
+
+    # CB-1 / CB-2 / CB-5 assertions
+    assert base_strat.event_tags == ["named_0", "anon_1", "anon_2"]
+    assert len(base_strat.liqs) == 1 and base_strat.liqs[0].cleared_groups == ("gA", "gB")
+    assert base_strat.d1_seen is True
+
+    # I1: extreme future D1 mark & L2 perturbation leaves D0 prefix bit-for-bit identical across all 5 tables
+    rec_base, rec_pert = read_execution_record(base_res.record_dir), read_execution_record(pert_res.record_dir)
+    for tbl, col in (("fills", "timestamp_utc"), ("daily_positions", "session_date"), ("equity", "session_date"), ("costs", "session_date"), ("cashflows", "session_date")):
+        df_b, df_p = getattr(rec_base, tbl).to_pandas(), getattr(rec_pert, tbl).to_pandas()
+        if col == "timestamp_utc":
+            df_b = df_b[df_b[col] <= t_close].reset_index(drop=True)
+            df_p = df_p[df_p[col] <= t_close].reset_index(drop=True)
+        else:
+            df_b = df_b[df_b[col] == _S0].reset_index(drop=True)
+            df_p = df_p[df_p[col] == _S0].reset_index(drop=True)
+        pd.testing.assert_frame_equal(df_b, df_p, check_exact=True)
+
+    # I5: independent importer verifies 5-table execution_record.v2 cleanly
+    verdict = import_execution_record(
+        base_res.record_dir, signal_pack=base_env["signal_dir"], snapshot_manifest=base_env["snap"],
+        market_db=base_env["db_path"], data_bindings=base_env["bindings"], slot=base_env["slot"],
+        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+        margin_rates={c1: 0.1, c2: 0.1}, maintenance_margin_rates={c1: 0.05, c2: 0.05},
+        slippage_rate=0.001, liquidation_fee_rate=0.005, carry_model_kind="funding_rate",
+        reconcile_target_weights=False,
+    )
+    assert verdict.ok, f"Importer rejected refactored execution_record: {verdict.failed_check_id}: {verdict.error}"
+
+    # I6: session-by-session pnl telescoping and commission/position conservation
+    fills_df, dp_df, eq_df, costs_df = rec_base.fills.to_pandas(), rec_base.daily_positions.to_pandas(), rec_base.equity.to_pandas(), rec_base.costs.to_pandas()
+    assert math.isclose(float(costs_df["commission"].sum()), float(fills_df["fee"].sum()), rel_tol=1e-12, abs_tol=1e-9)
+    assert math.isclose(float(eq_df["equity"].iloc[-1]) - 1_000.0, float(eq_df["pnl"].sum()), rel_tol=1e-12, abs_tol=1e-9)
+    for _, erow in eq_df.iterrows():
+        s_date, s_end = erow["session_date"], erow["timestamp_utc"]
+        sub_f = fills_df[fills_df["timestamp_utc"] <= s_end]
+        for cid in sorted(set(dp_df[dp_df["session_date"] == s_date]["instrument_id"])):
+            f_c = sub_f[sub_f["instrument_id"] == cid]
+            cum_q = sum(float(r["qty"]) * (1.0 if r["side"] == "BUY" else -1.0) for _, r in f_c.iterrows())
+            rec_q = float(dp_df[(dp_df["session_date"] == s_date) & (dp_df["instrument_id"] == cid)]["qty"].iloc[0])
+            assert math.isclose(cum_q, rec_q, rel_tol=1e-12, abs_tol=1e-9)
+
