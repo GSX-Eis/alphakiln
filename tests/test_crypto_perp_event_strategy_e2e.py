@@ -729,13 +729,19 @@ def test_s4_i6_three_event_collision_online_stoploss_168h_and_counterfactual_rer
     e2_close = fdf.loc[(fdf["spread_group_id"] == "evt_2") & (fdf["timestamp_utc"] > t_col)]
     assert set(e2_close["timestamp_utc"]) == {t_168} and set(e2_close["leg_id"]) == {"primary", "hedge"}
 
-    # 3) Post-hoc drop-Top-1 attribution using importer-confirmed fill sessions.
+    # 3) Post-hoc drop-Top-1 attribution using importer-confirmed fill sessions (including exact per-group cashflow & PnL golden checks).
     attr = analyze_drop_top_k(
         base_rec, k=1, book=12_000.0, capital_base=12_000.0, mode="attribution",
         session_calendar=base_env["cal"], verified_fill_sessions=base_imp.fill_session_dates,
     )
     assert attr.total_events == 3
     assert attr.dropped_event_ids == ("evt_2",)
+    assert {e.event_id: e.cashflow_pnl for e in attr.ranked_events} == pytest.approx(
+        {"evt_1": 0.0, "evt_2": -2.0, "evt_3": -1.90}, abs=1e-9,
+    )
+    assert {e.event_id: e.event_pnl for e in attr.ranked_events} == pytest.approx(
+        {"evt_1": 196.10, "evt_2": 394.20, "evt_3": -686.04}, abs=0.005,
+    )
     total_eq_pnl = float(base_rec.equity.to_pandas()["pnl"].sum())
     assert abs(sum(e.event_pnl for e in attr.ranked_events) - total_eq_pnl) < 0.01
 
@@ -810,3 +816,33 @@ def test_s4_i6_online_stoploss_liquidation_race_and_orphan_hedge_unwind(tmp_path
     # Final daily positions are strictly 0.0 on both legs (no reverse open, no orphan hedge).
     dp = rec.daily_positions.to_pandas()
     assert all(abs(q) < 1e-12 for q in dp["qty"].tolist())
+
+
+@pytest.mark.parametrize("action", ["STOP", "CLOSE"])
+def test_partial_exit_retries_on_next_book(tmp_path: Path, action: str) -> None:
+    """NERE-3240 Gate 1 R1 P1-1 (I6): group close intent persists after partial L2 exit until both legs reach zero."""
+    day = "2026-03-10"
+    t0, t1, t2 = [_ts(f"{day}T{h:02d}:00:00Z") for h in (0, 4, 8)]
+    cids = [_SYNA, _SYNH]
+    marks = _marks_4h(cids, [day], lambda *_: (100.0, 100.0, 100.0))
+    l2 = pd.DataFrame([
+        dict(
+            instrument_id=c, timestamp_utc=t, sequence=i, bid_prices=[100.0],
+            ask_prices=[140.0 if action == "STOP" and c == _SYNA and t == t1 else 100.0],
+            bid_sizes=[depth], ask_sizes=[depth],
+        )
+        for i, (t, depth) in enumerate(((t0, 50.0), (t1, 5.0), (t2, 50.0)), 1) for c in cids
+    ])
+    pit = [dict(event_ts_utc=t0, available_at_utc=t0, instrument_id=_SYNA, event_id="evt", action="OPEN")]
+    if action == "CLOSE":
+        pit.append(dict(pit[0], event_ts_utc=t1, available_at_utc=t1, action="CLOSE"))
+    env = _build_env(tmp_path / "env", cids=cids, days=[day], mark_df=marks, l2_df=l2, pit_events_df=pd.DataFrame(pit))
+    res = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=_perp_rules(fee_rate=0.0, imr=0.5),
+        config=CryptoPerpConfig(initial_capital=12_000.0, margin_mode="isolated"),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+        strategy=MultiEventHedgeStrategy({"hedge_instrument": _SYNH, "hold_hours": 0.0}),
+    )
+    assert read_execution_record(res.record_dir).daily_positions["qty"].to_pylist() == [0.0, 0.0]

@@ -50,7 +50,7 @@ def _causal_px(ctx: PerpContext, cid: str, side: str) -> float | None:
 class _GroupPos:
     primary_cid: str; primary_side: str; primary_qty: float; primary_entry: float; primary_mult: float
     hedge_cid: str | None; hedge_side: str | None; hedge_qty: float; hedge_entry: float; hedge_mult: float
-    expiry_ns: int | None
+    expiry_ns: int | None; closing: bool = False
 
 
 class MultiEventHedgeStrategy(CryptoPerpStrategy):
@@ -95,6 +95,7 @@ class MultiEventHedgeStrategy(CryptoPerpStrategy):
     def _close_group(self, ctx: PerpContext, gid: str) -> None:
         if (gp := self._active.get(gid)) is None:
             return
+        gp.closing = True
         if gp.primary_qty > _QTY_EPS:
             gp.primary_qty = self._close_leg(ctx, gp.primary_cid, gp.primary_side, "primary", gid)
         if gp.hedge_cid is not None and gp.hedge_side is not None and gp.hedge_qty > _QTY_EPS:
@@ -167,6 +168,7 @@ class MultiEventHedgeStrategy(CryptoPerpStrategy):
                 gp.hedge_qty, hit = 0.0, True
             if not hit:
                 continue
+            gp.closing = True
             if gp.primary_qty > _QTY_EPS:
                 gp.primary_qty = self._close_leg(ctx, gp.primary_cid, gp.primary_side, "primary", gid)
             if gp.hedge_cid is not None and gp.hedge_side is not None and gp.hedge_qty > _QTY_EPS:
@@ -181,7 +183,7 @@ class MultiEventHedgeStrategy(CryptoPerpStrategy):
                 gp.hedge_cid is not None and gp.hedge_qty <= _QTY_EPS and gp.primary_qty > _QTY_EPS
             )
             expired = gp.expiry_ns is not None and ctx.ts_ns >= gp.expiry_ns
-            if orphan or expired or self._stop_triggered(ctx, gp):
+            if gp.closing or orphan or expired or self._stop_triggered(ctx, gp):
                 self._close_group(ctx, gid)
         opens: list[tuple[int, PitEvent]] = []
         for idx, ev in enumerate(ctx.events):
