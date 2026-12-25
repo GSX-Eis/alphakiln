@@ -2182,3 +2182,61 @@ def test_t2c_r1_p0_gates_uses_committed_ids_without_post_write_lstat(
     assert auth.ancestor_id == (pst.st_dev, pst.st_ino) and auth.file_id == (fst.st_dev, fst.st_ino)
     gates_handler._unlink_authorized_target(auth, protected_inputs=())
     assert not target.exists()
+
+
+def test_t2c_post_replace_check_failure_keeps_prior(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from targets._contracts.manifest import verify_deploy_manifest
+    from targets.signal_export import exporter as exp
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from utils import protected_paths as pp
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    bundle, out = _make_minimal_signal_bundle(tmp_path / "bundle"), tmp_path / "live"
+    row = dict(timestamp_utc="2024-03-01T07:00:00Z", session_id="2024-03-01",
+               instrument_id="000001.XSHE", target_weight=0.25)
+    prior = exp.export_signal_artifacts(bundle, out, target_positions=[row], formats=("jsonl",))
+    artifact = out / "target_positions.jsonl"
+    saved, real_pin = artifact.read_bytes(), exp.pin_directory_path
+    @contextmanager
+    def pin_with_io_error(path, *args, **kwargs):
+        with real_pin(path, *args, **kwargs) as (identity, verify):
+            def check():
+                verify()
+                if path.name.startswith(".signal_export_stage_") and artifact.read_bytes() != saved:
+                    raise OSError(errno.EIO, "post-publish verification error")
+            yield identity, check
+    monkeypatch.setattr(exp, "pin_directory_path", pin_with_io_error)
+    with pytest.raises(DeployTargetError, match="post-publish verification error"):
+        exp.export_signal_artifacts(bundle, out, target_positions=[dict(row, target_weight=0.55)], formats=("jsonl",))
+    assert artifact.read_bytes() == saved and verify_deploy_manifest(out).manifest_hash == prior.manifest_hash
+
+
+def test_t2c_post_replace_unrecoverable_rollback_preserves_backup(tmp_path, monkeypatch):
+    """Gate 1 R2 P0: when post-replace check fails AND rollback cannot complete, recoverable backup is preserved."""
+    from contextlib import contextmanager
+    from targets.signal_export import exporter as exp
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from utils import protected_paths as pp
+
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    bundle, out = _make_minimal_signal_bundle(tmp_path / "bundle"), tmp_path / "live"
+    row = dict(timestamp_utc="2024-03-01T07:00:00Z", session_id="2024-03-01",
+               instrument_id="000001.XSHE", target_weight=0.25)
+    exp.export_signal_artifacts(bundle, out, target_positions=[row], formats=("jsonl",))
+    artifact = out / "target_positions.jsonl"
+    saved, real_pin = artifact.read_bytes(), exp.pin_directory_path
+
+    @contextmanager
+    def pin_fail_root_after_replace(path, *args, **kwargs):
+        with real_pin(path, *args, **kwargs) as (identity, verify):
+            def check():
+                verify()
+                if Path(path) == out.resolve() and artifact.read_bytes() != saved:
+                    raise OSError(errno.EIO, "root verification failed after replace")
+            yield identity, check
+
+    monkeypatch.setattr(exp, "pin_directory_path", pin_fail_root_after_replace)
+    with pytest.raises(DeployTargetError, match="preserved backup"):
+        exp.export_signal_artifacts(bundle, out, target_positions=[dict(row, target_weight=0.55)], formats=("jsonl",))
+    (backup_dir,) = out.glob(".signal_export_backup_*")
+    assert (backup_dir / "target_positions.jsonl").read_bytes() == saved

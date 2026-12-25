@@ -517,6 +517,8 @@ def export_signal_artifacts(
         else:
             verify_root(); verify_dir()
             fid = write_file_exclusive_path(dir_path / rel_name, data, mode=mode, exact_mode=exact_mode)
+            if id_registry is not None:
+                id_registry[rel_name] = fid
             verify_dir()
             assert_lstat_id(dir_path / rel_name, fid, is_dir=False, label=rel_name, protected_ids=protected_ids)
         if id_registry is not None:
@@ -670,6 +672,7 @@ def export_signal_artifacts(
                 *, verify_src: Any = _noop,
                 src_reg_ids: Mapping[str, tuple[int, int]] | None = None,
                 src_sym_ids: Mapping[str, tuple[int, int]] | None = None,
+                on_replaced: Any = None,
             ) -> None:
                 if root_fd is not None and src_fd is not None:
                     if (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino) != root_id:
@@ -677,6 +680,8 @@ def export_signal_artifacts(
                     if src_dir_id is not None and (os.fstat(src_fd).st_dev, os.fstat(src_fd).st_ino) != src_dir_id:
                         raise OSError(f"staging directory identity drifted before publish: {src_dir}")
                     os.replace(rel_name, rel_name, src_dir_fd=src_fd, dst_dir_fd=root_fd)
+                    if on_replaced is not None:
+                        on_replaced()
                     return
                 verify_root(); verify_src()
                 assert_lstat_id(root, root_id, is_dir=True, label="output_dir", protected_ids=protected_ids)
@@ -690,6 +695,8 @@ def export_signal_artifacts(
                     if not stat.S_ISLNK(slst.st_mode) or (slst.st_dev, slst.st_ino) != src_sym_ids[rel_name]:
                         raise ValueError(f"backup symlink identity drifted before restore: {rel_name!r}")
                 os.replace(src_path, root / rel_name)
+                if on_replaced is not None:
+                    on_replaced()
                 verify_root(); verify_src()
 
             modified_names: list[str] = []
@@ -698,8 +705,8 @@ def export_signal_artifacts(
                     _replace_pinned(
                         stage_dir, stage_fd, rel_name, stage_id,
                         verify_src=verify_stage, src_reg_ids=stage_file_ids,
+                        on_replaced=lambda name=rel_name: modified_names.append(name),
                     )
-                    modified_names.append(rel_name)
                 for stale_name in (TARGET_POSITIONS_PARQUET_FILENAME, TARGET_POSITIONS_JSONL_FILENAME):
                     if stale_name not in publish_names:
                         try:
@@ -735,7 +742,10 @@ def export_signal_artifacts(
                                 rollback_errors.append(
                                     f"{DEPLOY_MANIFEST_FILENAME} withdraw: {unlink_exc}"
                                 )
-                has_backup = bool(os.listdir(backup_fd)) if backup_fd is not None else (backup_dir is not None and any(backup_dir.iterdir()))
+                try:
+                    has_backup = bool(os.listdir(backup_fd)) if backup_fd is not None else (backup_dir is not None and any(backup_dir.iterdir()))
+                except OSError:
+                    has_backup = backup_dir is not None
                 if rollback_errors and has_backup:
                     preserve_backup = True
                 rb_summary = "; ".join(rollback_errors)
@@ -758,6 +768,8 @@ def export_signal_artifacts(
 
             object.__setattr__(verified_manifest, "_base_dir", root)
             return verified_manifest
+        except DeployTargetError:
+            raise
         except (OSError, ValueError) as exc:
             raise DeployTargetError(f"Failed to stage deployment artifacts safely: {exc}", code=TARGET_ARTIFACT_INTEGRITY_FAILED) from exc
         finally:
