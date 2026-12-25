@@ -731,6 +731,18 @@ def resolve_effective_slippage(
     return base_rate
 
 
+def _unslip_price(recorded_px: float, side: str, eff_slip: float, *, fill_id: str, inst: str) -> float:
+    """Invert Step 2 (`recorded_px = raw_px * (1 ± s)`) to recover Step 1 `raw_px`."""
+    if eff_slip == 0.0:
+        return recorded_px
+    _req(
+        side != "SELL" or eff_slip < 1.0,
+        ImportCheckId.FILL_OUTSIDE_BAR_RANGE,
+        f"fill {fill_id!r} ({inst}): SELL slippage_rate must be < 1.0, got {eff_slip!r}",
+    )
+    return recorded_px / ((1.0 + eff_slip) if side == "BUY" else (1.0 - eff_slip))
+
+
 class L2OrderbookStream:
     """O(#instruments)-memory streaming L2 cursor ordered by avail_ns with exact VWAP depth consumption."""
 
@@ -1070,6 +1082,7 @@ def _check_fills_in_bars(
         fb_ok = False
         l2_consumed = False
         if is_expiry_settle:
+            # Explicit zero-slippage policy for expiry settlement fills (raw_px == recorded_px).
             exp_date = (expiries or {}).get(inst)
             _req(exp_date is not None, F, f"fill {fill_id!r} ({inst}): expiry settlement fill requires declared expiry_date")
             _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): expiry settlement must strictly close an existing position to zero")
@@ -1111,14 +1124,20 @@ def _check_fills_in_bars(
             l2_consumed = True
             _req(fq + qty_eps >= qty and vwap > 0.0, F, f"fill {fill_id!r} ({inst}): qty {qty} exceeds remaining L2 {side} depth")
             if is_close_liq:
-                exp_px = vwap
-                _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): liquidation price {price} != exact L2 {side} VWAP {vwap}")
+                # Explicit zero-slippage policy for close liquidation fills.
+                _req(math.isclose(price, vwap, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): liquidation price {price} != exact L2 {side} VWAP {vwap}")
             else:
                 eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
-                _req(side != "SELL" or eff_slip < 1.0, F, f"fill {fill_id!r} ({inst}): SELL slippage_rate must be < 1.0, got {eff_slip!r}")
+                raw_px = _unslip_price(price, side, eff_slip, fill_id=fill_id, inst=inst)
                 exp_px = vwap * (1.0 + eff_slip) if side == "BUY" else vwap * (1.0 - eff_slip)
-                _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): price {price} != exact L2 {side} VWAP {vwap} with slippage {eff_slip} ({exp_px})")
+                _req(
+                    math.isclose(raw_px, vwap, rel_tol=1e-9, abs_tol=price_eps)
+                    and math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps),
+                    F,
+                    f"fill {fill_id!r} ({inst}): price {price} (raw {raw_px}) != exact L2 {side} VWAP {vwap} with slippage {eff_slip} ({exp_px})",
+                )
         elif is_close_liq:
+            # Explicit zero-slippage policy for close liquidation fills.
             _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): close liquidation fill requires allow_close_liquidation")
             bar = _match_close_liquidation_bar(inst, ts_ns, price, signed_qty, prior_pos, by_inst, sess_segs, price_eps=price_eps, qty_eps=qty_eps)
             if bar is None and mark_by_inst:
@@ -1132,8 +1151,14 @@ def _check_fills_in_bars(
             segs = sess_segs.get(sess_date)
             _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
             eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
+            raw_px = _unslip_price(price, side, eff_slip, fill_id=fill_id, inst=inst)
             exp_px = bar.close * (1.0 + eff_slip) if side == "BUY" else bar.close * (1.0 - eff_slip)
-            _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): bar_close price {price} != causal {exp_px}")
+            _req(
+                math.isclose(raw_px, bar.close, rel_tol=1e-9, abs_tol=price_eps)
+                and math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps),
+                F,
+                f"fill {fill_id!r} ({inst}): bar_close price {price} (raw {raw_px}) != causal {exp_px}",
+            )
         else:
             batch_key = (inst, ts_ns)
             if batch_key not in batch_start_pos:
@@ -1144,13 +1169,26 @@ def _check_fills_in_bars(
                 sess_date = bar.session_date
                 segs = sess_segs.get(sess_date)
                 _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
-                if fill_model == "bar_open" and has_slip:
-                    eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
+                eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side) if has_slip else 0.0
+                raw_px = _unslip_price(price, side, eff_slip, fill_id=fill_id, inst=inst)
+                if fill_model == "bar_open" and (has_slip or require_exact_open):
                     exp_px = bar.open * (1.0 + eff_slip) if side == "BUY" else bar.open * (1.0 - eff_slip)
-                    _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): bar_open price {price} != causal {exp_px}")
+                    _req(
+                        math.isclose(raw_px, bar.open, rel_tol=1e-9, abs_tol=price_eps)
+                        and math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps),
+                        F,
+                        f"fill {fill_id!r} ({inst}): bar_open price {price} (raw {raw_px}) != causal {exp_px}",
+                    )
                 else:
-                    _req(math.isfinite(bar.low) and math.isfinite(bar.high) and bar.low - price_eps <= price <= bar.high + price_eps, F, f"fill {fill_id!r} ({inst}): price {price} outside [{bar.low}, {bar.high}]")
+                    range_tol = max(price_eps, 1e-9 * max(abs(bar.low), abs(bar.high), abs(raw_px))) if eff_slip > 0.0 else price_eps
+                    _req(
+                        math.isfinite(bar.low) and math.isfinite(bar.high)
+                        and bar.low - range_tol <= raw_px <= bar.high + range_tol,
+                        F,
+                        f"fill {fill_id!r} ({inst}): raw price {raw_px} (recorded {price}, slippage {eff_slip}) outside [{bar.low}, {bar.high}]",
+                    )
             else:
+                # Explicit zero-slippage policy for roll close fallback fills (recorded_px == causal last_close).
                 fb_ok = bool(allow_roll_close_fallback and _is_causal_last_close_fallback(
                     inst, ts_ns, price, side, qty, bar, by_inst, prior_pos,
                     price_eps=price_eps, qty_eps=qty_eps,

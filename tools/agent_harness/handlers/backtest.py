@@ -2143,8 +2143,10 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                     nautilus_rules_bytes, suffix=rules_file.suffix, label=f"{rules_file} (locked snapshot)"
                 )
+            import_fill_model = "bar_open"
+            import_slippage_rate = slippage_rate
             if nautilus_ruleset is not None:
-                import_fill_model = "l2_orderbook" if nautilus_ruleset.fill_model.kind == "l2_orderbook" else "bar"
+                import_fill_model = "l2_orderbook" if nautilus_ruleset.fill_model.kind == "l2_orderbook" else "bar_open"
                 import_carry_kind = nautilus_ruleset.carry_model.kind
                 if need_ruleset or staged_rules_path is not None or explicit_ruleset is not None:
                     resolved_rules = {

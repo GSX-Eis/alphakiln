@@ -531,8 +531,8 @@ class NautilusBackendAdapter:
             raise BacktestBackendError(f"Unsupported target_weight_basis {raw_basis!r}; expected 'notional' or 'margin'")
         target_weight_basis = raw_basis.strip().lower()
         raw_slip = inner.get("slippage_rate", 0.0)
-        if isinstance(raw_slip, bool) or not isinstance(raw_slip, (int, float)) or not math.isfinite(float(raw_slip)) or float(raw_slip) < 0.0:
-            raise BacktestBackendError(f"Invalid slippage_rate {raw_slip!r}; expected non-negative finite number")
+        if isinstance(raw_slip, bool) or not isinstance(raw_slip, (int, float)) or not math.isfinite(float(raw_slip)) or float(raw_slip) < 0.0 or float(raw_slip) >= 1.0:
+            raise BacktestBackendError(f"Invalid slippage_rate {raw_slip!r}; expected finite number in [0, 1)")
         slippage_rate = float(raw_slip)
         raw_mp = inner.get("insufficient_margin_policy", "clip")
         if not isinstance(raw_mp, str) or raw_mp.strip().lower() not in _ALLOWED_MARGIN_POLICIES:

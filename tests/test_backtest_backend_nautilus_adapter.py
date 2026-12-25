@@ -294,6 +294,7 @@ def test_prepare_job_rejects_mismatched_snapshot_hash(tmp_path: Path, monkeypatc
         ("leverage", True, "leverage"),
         ("basis", "risk", "target_weight_basis"),
         ("slippage", -0.001, "slippage_rate"),
+        ("slippage", 1.0, "slippage_rate"),
         ("slippage", True, "slippage_rate"),
         ("missing_bar", "ignore", "missing_execution_bar_policy"),
         ("missing_bar", 123, "missing_execution_bar_policy"),
