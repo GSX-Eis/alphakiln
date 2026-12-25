@@ -21,10 +21,15 @@ import pandas as pd
 from tools.agent_harness import _json_io, runner
 from tools.agent_harness.handlers.causal_gate import _default_instruments_for_slot, _resolve_slot_and_defaults
 from tools.agent_harness.handlers.gates import (
-    _AuthorizedTarget, _GateHandlerError, _append_binding_path, _assert_authorized_write_target,
-    _extract_contract_paths, _is_writable_output_dir, _paths_overlap, _write_authorized_json,
+    _AuthorizedTarget, _GateHandlerError, _assert_authorized_write_target,
+    _is_writable_output_dir, _paths_overlap, _protected_directories, _write_authorized_json,
 )
 from tools.agent_harness.run_result import SCHEMA_VERSION, config_sha256, validate_execution_result_payload
+from utils.data_store import validate_binding_contract
+from utils.protected_paths import (
+    expand_db_sidecar_paths, extract_binding_protected_paths,
+    raw_output_root as _resolve_raw_output_root, validate_output_path,
+)
 
 COMPARISON_SUMMARY_SCHEMA_VERSION = "factor_revision_comparison.v1"
 DEFAULT_RTOL, DEFAULT_ATOL, DEFAULT_MAX_MISMATCH_SAMPLES = 1e-7, 1e-9, 20
@@ -471,17 +476,34 @@ def _resolve_market_db_strict(val: Any) -> Path:
     return resolved
 
 
+def _append_protected_path(path: Path, out: list[Path], *, include_sidecars: bool = True) -> None:
+    if include_sidecars:
+        out.extend(expand_db_sidecar_paths(path))
+    else:
+        out.append(path.resolve())
+
+
+def _extract_config_binding_paths(contract: Any) -> tuple[Path, ...]:
+    if not isinstance(contract, Mapping):
+        raise _PreconditionError("config.data_bindings must be a JSON object")
+    try:
+        validated = validate_binding_contract(dict(contract))
+        return extract_binding_protected_paths(validated, repo_root=runner.REPO_ROOT, include_outputs=True)
+    except _PRECONDITION_EXCEPTIONS as exc:
+        raise _PreconditionError(f"Invalid config.data_bindings contract: {exc}") from exc
+
+
 def _collect_slot_protected_inputs(args: argparse.Namespace, raw_config: Mapping[str, Any] | None, config_path: Path | None, out: list[Path]) -> None:
     from slots import is_native_slot_provider
     from utils.slots.schema import _COMPONENTS
 
     slot_arg, _, resolved_slot_db, market_db, base_dir, frozen_slot, resolved_base = _resolve_slot_bindings(args, raw_config, config_path)
     if isinstance(slot_arg, str) and slot_arg.strip() and slot_arg != "jq_ashare_local":
-        _append_binding_path(str((base_dir / Path(slot_arg).expanduser()).resolve()), out, include_sidecars=False)
+        _append_protected_path((base_dir / Path(slot_arg).expanduser()).resolve(), out, include_sidecars=False)
     if market_db is not None:
-        _append_binding_path(str(_resolve_market_db_strict(market_db)), out)
+        _append_protected_path(_resolve_market_db_strict(market_db), out)
     if resolved_slot_db is not None:
-        _append_binding_path(str(resolved_slot_db), out)
+        _append_protected_path(resolved_slot_db, out)
     elif is_native_slot_provider(frozen_slot.bar_feed.provider) and market_db is None:
         raise _PreconditionError("Native Slot requires --slot-db or --market-db")
 
@@ -491,7 +513,7 @@ def _collect_slot_protected_inputs(args: argparse.Namespace, raw_config: Mapping
         resolved = (resolved_base / Path(val).expanduser()).resolve()
         if not (resolved.is_file() if require_file else resolved.exists()):
             raise _PreconditionError(f"Slot {comp_name} {label} source not found: {resolved}")
-        _append_binding_path(str(resolved), out, include_sidecars=sidecars)
+        _append_protected_path(resolved, out, include_sidecars=sidecars)
 
     def _protect_seq(comp_name: str, seq: Any, *, require_nonempty: bool, require_file: bool) -> None:
         if not isinstance(seq, (tuple, list)) or (require_nonempty and not seq):
@@ -518,7 +540,7 @@ def _collect_slot_protected_inputs(args: argparse.Namespace, raw_config: Mapping
             if not matched or any(not m.exists() for m in matched):
                 raise _PreconditionError(f"Slot {comp_name} parquet_glob matched no existing files: {raw_pat!r}")
             for match in matched:
-                _append_binding_path(str(match), out, include_sidecars=False)
+                _append_protected_path(match, out, include_sidecars=False)
         else:
             if (raw_p := opts.get("path")) is not None:
                 _protect(comp_name, raw_p, "options.path", sidecars=True, require_file=False)
@@ -529,18 +551,18 @@ def _collect_slot_protected_inputs(args: argparse.Namespace, raw_config: Mapping
 def _collect_protected_inputs(args: argparse.Namespace, raw_config: Mapping[str, Any] | None, config_path: Path | None, base_inputs: Sequence[Path]) -> list[Path]:
     out, cfg_dir = list(base_inputs), (config_path.parent if config_path is not None else None)
     if isinstance(raw_config, Mapping) and raw_config.get("data_bindings") is not None:
-        out.extend(_extract_contract_paths(raw_config["data_bindings"]))
+        out.extend(_extract_config_binding_paths(raw_config["data_bindings"]))
     if _is_slot_mode(args, raw_config) or any(getattr(args, k, None) is not None for k in ("slot", "slot_id", "slot_db")):
         _collect_slot_protected_inputs(args, raw_config, config_path, out)
     elif (cli_market_db := getattr(args, "market_db", None)) is not None:
-        _append_binding_path(str(_resolve_market_db_strict(cli_market_db)), out)
+        _append_protected_path(_resolve_market_db_strict(cli_market_db), out)
     if isinstance(raw_config, Mapping):
         for m in (raw_config, *(raw_config[k] for k in ("analysis_settings", "database") if isinstance(raw_config.get(k), Mapping))):
             for key in ("duckdb_path", "database", "parquet_dir", "data_config_path", "pool_config_path", "pool_snapshot_path", "factor_store_root", "market_db"):
                 if isinstance(val := m.get(key), str) and (s := val.strip()):
                     if "\x00" in s:
                         raise _PreconditionError(f"config.{key} must not contain NUL bytes")
-                    _append_binding_path(str(_resolve_market_db_strict(s) if key == "market_db" else _resolve_config_input_path(s, cfg_dir)), out)
+                    _append_protected_path(_resolve_market_db_strict(s) if key == "market_db" else _resolve_config_input_path(s, cfg_dir), out)
     return list(dict.fromkeys(out))
 
 
@@ -552,7 +574,9 @@ def handle_compare_factor_revisions(args: argparse.Namespace) -> tuple[dict[str,
     try:
         if "\x00" in raw_output_root:
             raise _PreconditionError("--output-root path must not contain NUL bytes")
-        output_dir = runner._output_dir(action, runner._resolve_args_output_root(raw_output_root), "" if invalid_run_id else raw_run_id)
+        raw_root = _resolve_raw_output_root(raw_output_root, default_root=runner._default_output_root())
+        resolved_root = validate_output_path(raw_root, label="--output-root", protected=_protected_directories(), expect_dir=True)
+        output_dir = runner._output_dir(action, resolved_root, "" if invalid_run_id else raw_run_id)
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         output_dir, output_err = runner._output_dir(action, runner._default_output_root(), ""), (exc if isinstance(exc, _PreconditionError) else _PreconditionError(str(exc)))
     run_id, execution_id = output_dir.parent.parent.name, output_dir.name

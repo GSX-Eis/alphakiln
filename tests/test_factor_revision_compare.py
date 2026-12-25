@@ -416,3 +416,115 @@ def test_nested_explicit_market_db_conflict(revision_compare_fixtures, tmp_path,
                         "--output-root", str(tmp_path / "out")], capsys)
     assert rc == cli.EXIT_PRECONDITION
     assert "--market-db conflicts with config duckdb_path" in pay["execution"]["errors"][0]["error"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["fs_root", "volume_root", "symlink_root", "dotdot_root", "env_protected_root"],
+)
+def test_output_root_s1_protection_boundaries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    if case == "fs_root":
+        target = Path("/")
+    elif case == "volume_root":
+        target = Path("/Volumes") / "ExternalDisk"
+    elif case == "symlink_root":
+        real_dir = tmp_path / "real_out"
+        real_dir.mkdir()
+        target = tmp_path / "link_out"
+        target.symlink_to(real_dir)
+    elif case == "dotdot_root":
+        target = tmp_path / "nested" / ".." / "escaped_out"
+    else:
+        prot = tmp_path / "readonly_root"
+        prot.mkdir()
+        monkeypatch.setenv("QUANT_PROTECTED_READONLY_ROOTS", str(prot))
+        target = prot / "sub_out"
+
+    rc, pay = _run_cli(
+        ["--dry-run", "--old-factor", "o.py", "--new-factor", "n.py", "--output-root", str(target)],
+        capsys,
+    )
+    assert rc == cli.EXIT_PRECONDITION
+    assert pay["execution"]["status"] == "failed"
+    assert pay["metrics"]["reason"] == "factor_compare_precondition_failed"
+
+
+@pytest.mark.parametrize(
+    ("target_kind", "bad_bindings"),
+    [
+        ("bound_input_db", None),
+        ("bound_input_profile_sidecar", None),
+        ("bound_output_profile_sidecar", None),
+        ("config_duckdb_profile_sidecar", None),
+        ("invalid_bindings_type", "not-an-object"),
+        ("retired_bindings_sources", {"sources": {"legacy": "legacy.duckdb"}}),
+    ],
+)
+def test_config_data_bindings_and_sidecar_protection(
+    revision_compare_fixtures: dict[str, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    target_kind: str,
+    bad_bindings: object,
+) -> None:
+    from utils.market_db.storage import market_db_sidecar_path
+
+    daily_db = revision_compare_fixtures["daily_db"]
+    bound_in = tmp_path / "bound_in.duckdb"
+    bound_out = tmp_path / "bound_out.duckdb"
+    bound_in.write_bytes(b"in")
+    bound_out.write_bytes(b"out")
+    cfg_doc: dict[str, object] = {
+        "duckdb_path": str(daily_db),
+        "start_date": "2024-01-02",
+        "end_date": "2024-02-20",
+        "code_list": ["A", "B", "C"],
+        "data_bindings": (
+            bad_bindings
+            if bad_bindings is not None
+            else {"input_db": str(bound_in), "output_db": str(bound_out)}
+        ),
+    }
+    cfg_path = tmp_path / f"cfg_{target_kind}.json"
+    cfg_path.write_text(json.dumps(cfg_doc), encoding="utf-8")
+    out_root = tmp_path / f"out_{target_kind}"
+
+    sidecar_targets = {
+        "bound_input_db": bound_in,
+        "bound_input_profile_sidecar": market_db_sidecar_path(bound_in),
+        "bound_output_profile_sidecar": market_db_sidecar_path(bound_out),
+        "config_duckdb_profile_sidecar": market_db_sidecar_path(daily_db),
+    }
+    extra = ["--json-out", str(sidecar_targets[target_kind])] if target_kind in sidecar_targets else []
+    rc, pay = _run_cli(
+        [
+            "--dry-run", "--old-factor", "o.py", "--new-factor", "n.py",
+            "--config", str(cfg_path), "--output-root", str(out_root), *extra,
+        ],
+        capsys,
+    )
+    assert rc == cli.EXIT_PRECONDITION
+    assert pay["execution"]["status"] == "failed"
+    assert pay["metrics"]["reason"] == "factor_compare_precondition_failed"
+    assert not out_root.exists()
+
+
+@pytest.mark.parametrize("db_role", ["input_db", "output_db", "duckdb_path"])
+def test_compare_collects_database_profile_sidecars(tmp_path: Path, db_role: str) -> None:
+    from argparse import Namespace
+    from tools.agent_harness.handlers.factor_compare import _collect_protected_inputs
+
+    input_db = tmp_path / "input.duckdb"
+    output_db = tmp_path / "output.duckdb"
+    daily_db = tmp_path / "daily.duckdb"
+    config = {
+        "data_bindings": {"input_db": str(input_db), "output_db": str(output_db)},
+        "duckdb_path": str(daily_db),
+    }
+    protected = set(_collect_protected_inputs(Namespace(), config, None, ()))
+    target_db = {"input_db": input_db, "output_db": output_db, "duckdb_path": daily_db}[db_role].resolve()
+    assert target_db.with_name(f"{target_db.name}.market_profile.json") in protected
+
+
