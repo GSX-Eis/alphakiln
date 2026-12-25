@@ -19,8 +19,8 @@ from utils.file_lock import subprocess_lease_kwargs
 from utils.local_outputs import json_compatible, reserve_output_directory
 from utils.protected_paths import (
     assert_lstat_id, cleanup_owned_tree_at, cleanup_owned_tree_path, ensure_dir_identity_path,
-    open_anchored_dir, read_file_at, read_regular_file_path, supports_anchored_dir_fd,
-    verify_owned_tree_at, verify_owned_tree_path, write_bytes_anchored,
+    open_anchored_dir, pin_directory_path, read_file_at, read_regular_file_path,
+    supports_anchored_dir_fd, verify_owned_tree_at, verify_owned_tree_path, write_bytes_anchored,
 )
 
 EXIT_SUCCESS, EXIT_CONFIG_ERROR, EXIT_RUNTIME_ERROR = 0, 2, 3
@@ -140,19 +140,20 @@ def _cleanup_cached_artifacts(exec_dir: Path, *, protected: Sequence[Path]) -> t
         if not supports_anchored_dir_fd():
             exec_res, exec_id = ensure_dir_identity_path(exec_dir, protected=protected, label="execution_dir", create=False)
             meta_path, rec_path, meta_id = exec_res / RUN_META_FILENAME, exec_res / RECORD_DIRNAME, None
-            try: meta_id = assert_lstat_id(meta_path, is_dir=False, label=RUN_META_FILENAME)
-            except FileNotFoundError: pass
-            if meta_id is not None:
-                _validate_run_meta_bytes(read_regular_file_path(meta_path, protected=protected, label=RUN_META_FILENAME))
-            try: rec_id: tuple[int, int] | None = assert_lstat_id(rec_path, is_dir=True, label=RECORD_DIRNAME)
-            except FileNotFoundError: rec_id = None
-            if rec_id is not None:
-                verify_owned_tree_path(rec_path, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir", expected_id=rec_id)
-                cleanup_owned_tree_path(rec_path, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir", expected_id=rec_id)
-            if meta_id is not None:
-                assert_lstat_id(exec_res, exec_id, is_dir=True, label="execution_dir")
-                assert_lstat_id(meta_path, meta_id, is_dir=False, label=RUN_META_FILENAME)
-                os.unlink(meta_path)
+            with pin_directory_path(exec_res, exec_id, label="execution_dir") as (_, verify_exec):
+                try: meta_id = assert_lstat_id(meta_path, is_dir=False, label=RUN_META_FILENAME)
+                except FileNotFoundError: pass
+                if meta_id is not None:
+                    _validate_run_meta_bytes(read_regular_file_path(meta_path, protected=protected, label=RUN_META_FILENAME))
+                try: rec_id: tuple[int, int] | None = assert_lstat_id(rec_path, is_dir=True, label=RECORD_DIRNAME)
+                except FileNotFoundError: rec_id = None
+                if rec_id is not None:
+                    verify_owned_tree_path(rec_path, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir", expected_id=rec_id, expected_parent_id=exec_id)
+                    cleanup_owned_tree_path(rec_path, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir", expected_id=rec_id, expected_parent_id=exec_id)
+                if meta_id is not None:
+                    verify_exec()
+                    assert_lstat_id(meta_path, meta_id, is_dir=False, label=RUN_META_FILENAME)
+                    os.unlink(meta_path)
             return exec_id
         with open_anchored_dir(exec_dir, protected=protected, label="execution_dir", create=False) as (exec_fd, _, exec_id):
             meta_id = None
@@ -273,7 +274,9 @@ def launch_backend(
                     )
                     if post_job_id != job_id:
                         raise ValueError("job directory identity drifted during prepare_job")
-                    read_regular_file_path(job_res / RUN_SPEC_FILENAME, protected=protected, label=RUN_SPEC_FILENAME)
+                    with pin_directory_path(job_res, job_id, label=JOB_DIRNAME) as (_, verify_job):
+                        read_regular_file_path(job_res / RUN_SPEC_FILENAME, protected=protected, label=RUN_SPEC_FILENAME)
+                        verify_job()
             except (OSError, ValueError) as exc:
                 raise ExecutionRecordError(f"Unsafe {RUN_SPEC_FILENAME} after prepare_job under {exec_dir}: {exc}") from exc
 

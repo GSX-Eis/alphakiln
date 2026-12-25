@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from tools.backtest_backends.registry import BacktestBackendError
-from utils.protected_paths import is_forbidden_exact_root, is_link_stat, supports_anchored_dir_fd
+from utils.protected_paths import is_forbidden_exact_root, is_link_stat, pin_directory_path, supports_anchored_dir_fd
 
 OPERATOR_STRATEGY_ROOTS_ENV = "ALPHAKILN_STRATEGY_ROOTS"
 REDACTED_STRATEGY_PARAMS = "<redacted:strategy_params>"
@@ -169,10 +169,15 @@ def _verify_dir_path_no_symlinks(norm: Path, *, label: str, start_path: Path | N
 
 @contextmanager
 def _open_anchored_dir_fd(raw: Any, *, label: str, forbid_exact_root: bool = True) -> Iterator[tuple[int, Path, tuple[int, int]]]:
-    """Normalize lexically and open a directory via ``dir_fd`` on POSIX or lstat-verified path otherwise."""
+    """Normalize lexically and open a directory via ``dir_fd`` on POSIX or pinned handle otherwise."""
     norm = _normalize_raw_path(raw, label=label, forbid_exact_root=forbid_exact_root)
     if not supports_anchored_dir_fd():
-        yield -1, norm, _verify_dir_path_no_symlinks(norm, label=label)
+        did = _verify_dir_path_no_symlinks(norm, label=label)
+        try:
+            with pin_directory_path(norm, did, label=label):
+                yield -1, norm, did
+        except (OSError, ValueError) as exc:
+            raise BacktestBackendError(str(exc)) from exc
         return
     anchor_fd: int | None = None
     final_fd: int | None = None
@@ -250,6 +255,10 @@ def _open_allowed_root_fds(
                     raise BacktestBackendError("Operator strategy root identity drifted during narrowing")
                 sub_fd = -1
                 sub_id = _verify_dir_path_no_symlinks(cfg_norm, label="backtest.allowed_strategy_roots", start_path=op_norm)
+                try:
+                    stack.enter_context(pin_directory_path(cfg_norm, sub_id, label="backtest.allowed_strategy_roots"))
+                except (OSError, ValueError) as exc:
+                    raise BacktestBackendError(str(exc)) from exc
                 if _lstat_dir_id(op_norm, label=OPERATOR_STRATEGY_ROOTS_ENV) != op_id:
                     raise BacktestBackendError("Operator strategy root identity drifted after narrowing")
             if sub_id not in seen_cfg:
@@ -275,46 +284,54 @@ def resolve_allowed_strategy_roots(
 def _open_and_read_from_path(
     root_path: Path, root_id: tuple[int, int], rel_parts: Sequence[str], *, label: str, missing_ok: bool,
 ) -> bytes | None:
-    """Non-``dir_fd`` counterpart: lstat-walk rel_parts under root_path, read single bytes with O_BINARY, verify pre/post identity."""
+    """Non-``dir_fd`` counterpart: pin root + every intermediate dir, read bytes with O_BINARY, re-verify full chain."""
     if not rel_parts or _lstat_dir_id(root_path, label=label) != root_id:
         raise BacktestBackendError(f"{label} root directory identity verification failed")
-    cur = root_path
-    for part in rel_parts[:-1]:
-        cur = cur / part
-        try: st = os.lstat(cur)
-        except OSError as exc:
-            if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR): return None
-            raise BacktestBackendError(f"{label} cannot traverse directory safely: {part}") from exc
-        if is_link_stat(st): raise BacktestBackendError(f"{label} symlink not allowed: {part}")
-        if not stat.S_ISDIR(st.st_mode):
-            if missing_ok: return None
-            raise BacktestBackendError(f"{label} cannot traverse directory safely: {part}")
-    leaf, leaf_path = rel_parts[-1], cur / rel_parts[-1]
-    try: pre = os.lstat(leaf_path)
-    except OSError as exc:
-        if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR): return None
-        raise BacktestBackendError(f"{label} must be an existing non-symlink file: {leaf}") from exc
-    if is_link_stat(pre): raise BacktestBackendError(f"{label} symlink not allowed: {leaf}")
-    if not stat.S_ISREG(pre.st_mode):
-        if missing_ok: return None
-        raise BacktestBackendError(f"{label} must be a regular file: {leaf}")
-    pre_id, leaf_fd = (pre.st_dev, pre.st_ino), -1
+    leaf_fd = -1
     try:
-        try: leaf_fd = os.open(leaf_path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
-        except OSError as exc:
-            if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR): return None
-            raise BacktestBackendError(f"{label} must be an existing non-symlink file: {leaf}") from exc
-        lst = os.fstat(leaf_fd)
-        if not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) != pre_id:
-            raise BacktestBackendError(f"{label} file or root identity drifted during open")
-        with os.fdopen(leaf_fd, "rb") as fh:
-            leaf_fd = -1
-            data = fh.read()
-        try: post = os.lstat(leaf_path)
-        except OSError as exc: raise BacktestBackendError(f"{label} file or root identity drifted during open") from exc
-        if is_link_stat(post) or not stat.S_ISREG(post.st_mode) or (post.st_dev, post.st_ino) != pre_id or _lstat_dir_id(root_path, label=label) != root_id:
-            raise BacktestBackendError(f"{label} file or root identity drifted during open")
-        return data
+        with ExitStack() as stack:
+            _, verify_root = stack.enter_context(pin_directory_path(root_path, root_id, label=label))
+            dir_verifiers = [verify_root]
+            cur = root_path
+            for part in rel_parts[:-1]:
+                cur = cur / part
+                try: st = os.lstat(cur)
+                except OSError as exc:
+                    if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR): return None
+                    raise BacktestBackendError(f"{label} cannot traverse directory safely: {part}") from exc
+                if is_link_stat(st): raise BacktestBackendError(f"{label} symlink not allowed: {part}")
+                if not stat.S_ISDIR(st.st_mode):
+                    if missing_ok: return None
+                    raise BacktestBackendError(f"{label} cannot traverse directory safely: {part}")
+                _, vfn = stack.enter_context(pin_directory_path(cur, (st.st_dev, st.st_ino), label=f"{label}:{part}"))
+                dir_verifiers.append(vfn)
+            leaf, leaf_path = rel_parts[-1], cur / rel_parts[-1]
+            try: pre = os.lstat(leaf_path)
+            except OSError as exc:
+                if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR): return None
+                raise BacktestBackendError(f"{label} must be an existing non-symlink file: {leaf}") from exc
+            if is_link_stat(pre): raise BacktestBackendError(f"{label} symlink not allowed: {leaf}")
+            if not stat.S_ISREG(pre.st_mode):
+                if missing_ok: return None
+                raise BacktestBackendError(f"{label} must be a regular file: {leaf}")
+            pre_id = (pre.st_dev, pre.st_ino)
+            try: leaf_fd = os.open(leaf_path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+            except OSError as exc:
+                if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR): return None
+                raise BacktestBackendError(f"{label} must be an existing non-symlink file: {leaf}") from exc
+            lst = os.fstat(leaf_fd)
+            if not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) != pre_id:
+                raise BacktestBackendError(f"{label} file or root identity drifted during open")
+            with os.fdopen(leaf_fd, "rb") as fh:
+                leaf_fd = -1
+                data = fh.read()
+            for vfn in dir_verifiers: vfn()
+            post = os.lstat(leaf_path)
+            if is_link_stat(post) or not stat.S_ISREG(post.st_mode) or (post.st_dev, post.st_ino) != pre_id:
+                raise BacktestBackendError(f"{label} file or root identity drifted during open")
+            return data
+    except (OSError, ValueError) as exc:
+        raise BacktestBackendError(f"{label} file or directory identity drifted during open: {exc}") from exc
     finally:
         if leaf_fd >= 0: os.close(leaf_fd)
 

@@ -426,6 +426,26 @@ def test_p0_1_missing_dir_fd_primitives_fails_closed(
             sl.resolve_strategy("fd_strat:FdStrat", builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
     assert stat.S_ISREG(real_lstat(ext_src).st_mode)
 
+    # 5. Gate 1 R1 P0-1: intermediate directory drift mid-read fails closed via pinned dir chain.
+    nested_dir = sub / "pkg" / "mid"
+    nested_src = _write_ext_strategy(nested_dir / "deep_strat.py", "DeepStrat", "DEEP_OK")
+    mid_swapped = False
+
+    def _swap_mid_dir_on_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+        nonlocal mid_swapped
+        fd = real_open(path, flags, *a, **kw)
+        if not mid_swapped and Path(path) == nested_src:
+            mid_swapped = True
+            nested_dir.rename(sub / "pkg" / "mid_orig")
+            nested_dir.mkdir()
+            (nested_dir / "deep_strat.py").write_bytes(b"# swapped dir\n")
+        return fd
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sl.os, "open", _swap_mid_dir_on_open)
+        with pytest.raises(BacktestBackendError, match="identity drifted"):
+            sl.resolve_strategy("pkg.mid.deep_strat:DeepStrat", builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
+
 
 def test_p0_1_auth_and_load_never_call_path_resolve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

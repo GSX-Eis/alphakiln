@@ -1,8 +1,8 @@
 """Precise output-path protection shared across Harness, targets, and MCP."""
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 import errno, hashlib, hmac, json, os, secrets, stat
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -362,48 +362,156 @@ def ensure_dir_identity_path(
         raise ValueError(f"{label} anchored directory open failed: {exc}") from exc
 
 
-def read_regular_file_path(path: Path, *, protected: Sequence[Path] = (), label: str = "file") -> bytes:
-    """Non-``dir_fd`` regular-file reader with ``O_BINARY`` and pre/fstat/post identity checks."""
+def _win32_pin_dir(
+    path: Path, expected: tuple[int, int] | None, *, label: str,
+    protected_ids: frozenset[tuple[int, int]] | set[tuple[int, int]],
+) -> tuple[tuple[int, int], Callable[[], None], Callable[[], None]]:
+    """Pin *path* via Win32 CreateFileW without FILE_SHARE_DELETE (blocks rename/move/delete of dir & ancestors)."""
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class _FT(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wt.DWORD), ("dwHighDateTime", wt.DWORD)]
+
+    class _BHFI(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wt.DWORD), ("ftCreationTime", _FT), ("ftLastAccessTime", _FT),
+            ("ftLastWriteTime", _FT), ("dwVolumeSerialNumber", wt.DWORD), ("nFileSizeHigh", wt.DWORD),
+            ("nFileSizeLow", wt.DWORD), ("nNumberOfLinks", wt.DWORD), ("nFileIndexHigh", wt.DWORD), ("nFileIndexLow", wt.DWORD),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes, k32.CreateFileW.restype = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE], wt.HANDLE
+    k32.GetFileInformationByHandle.argtypes, k32.GetFileInformationByHandle.restype = [wt.HANDLE, ctypes.POINTER(_BHFI)], wt.BOOL
+    k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wt.HANDLE], wt.BOOL
+    # FILE_READ_ATTRIBUTES|SYNCHRONIZE, share READ|WRITE (no FILE_SHARE_DELETE), OPEN_EXISTING, BACKUP_SEMANTICS|OPEN_REPARSE_POINT
+    handle = k32.CreateFileW(str(path), 0x00100080, 0x00000003, None, 3, 0x02200000, None)
+    if handle in (None, 0, ctypes.c_void_p(-1).value):
+        raise OSError(ctypes.get_last_error(), f"CreateFileW failed for {path}")
+
+    def _read_hid() -> tuple[int, int]:
+        info = _BHFI()
+        if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise OSError(ctypes.get_last_error(), f"GetFileInformationByHandle failed for {path}")
+        if not (info.dwFileAttributes & 0x10): raise ValueError(f"{label} handle is not a directory: {path.name!r}")
+        if (info.dwFileAttributes & 0x400) and path != Path(path.anchor) and is_link_stat(os.lstat(path)):
+            raise ValueError(f"{label} symlink not allowed: {path.name!r}")
+        return (int(info.dwVolumeSerialNumber), (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow))
+
+    try:
+        hid = _read_hid()
+        if hid in protected_ids or (expected is not None and hid != expected):
+            raise ValueError(f"{label} identity invalid or drifted: {path.name!r}")
+        assert_lstat_id(path, hid, is_dir=True, label=label, protected_ids=protected_ids)
+    except (OSError, ValueError):
+        k32.CloseHandle(handle); raise
+
+    def _verify() -> None:
+        if _read_hid() != hid: raise ValueError(f"{label} pinned handle identity drifted: {path.name!r}")
+        assert_lstat_id(path, hid, is_dir=True, label=label, protected_ids=protected_ids)
+
+    return hid, _verify, lambda: k32.CloseHandle(handle)
+
+
+@contextmanager
+def pin_directory_path(
+    path: Path, expected: tuple[int, int] | None = None, *, label: str = "dir",
+    protected_ids: frozenset[tuple[int, int]] | set[tuple[int, int]] = frozenset(),
+) -> Iterator[tuple[tuple[int, int], Callable[[], None]]]:
+    """Pin an existing directory handle (Win32 no-share-delete on Windows, open-fd identity check otherwise)."""
+    if os.name == "nt":
+        hid, verify_fn, close_fn = _win32_pin_dir(path, expected, label=label, protected_ids=protected_ids)
+        try: yield hid, verify_fn
+        finally: close_fn()
+        return
+    pre_id = assert_lstat_id(path, expected, is_dir=True, label=label, protected_ids=protected_ids)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode) or (fst.st_dev, fst.st_ino) != pre_id:
+            raise ValueError(f"{label} directory identity drifted during open: {path.name!r}")
+
+        def _verify() -> None:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != pre_id:
+                raise ValueError(f"{label} pinned directory identity drifted: {path.name!r}")
+            assert_lstat_id(path, pre_id, is_dir=True, label=label, protected_ids=protected_ids)
+
+        yield pre_id, _verify
+    finally: os.close(fd)
+
+
+def copy_regular_file_exclusive_path(
+    src_path: Path, dst_path: Path, *, mode: int = 0o644, protected: Sequence[Path] = (), label: str = "file",
+) -> tuple[int, int]:
+    """Stream-copy *src_path* to new *dst_path* in 1 MiB chunks with O_BINARY|O_EXCL and pre/post identity checks."""
+    protected_ids, r_fd, w_fd, dst_id, done = _protected_stat_ids(protected, label), None, None, None, False
+    try:
+        r_fd, src_id, _ = _open_regular_path(src_path, protected_ids=protected_ids, label=label)
+        w_fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), stat.S_IMODE(mode))
+        wst = os.fstat(w_fd); dst_id = (wst.st_dev, wst.st_ino)
+        while chunk := os.read(r_fd, 1 << 20):
+            view, written = memoryview(chunk), 0
+            while written < len(chunk): written += os.write(w_fd, view[written:])
+        assert_lstat_id(src_path, src_id, is_dir=False, label=label, protected_ids=protected_ids)
+        assert_lstat_id(dst_path, dst_id, is_dir=False, label=label, protected_ids=protected_ids)
+        done = True
+        return dst_id
+    except OSError as exc: raise ValueError(f"{label} safe copy failed: {exc}") from exc
+    finally:
+        if r_fd is not None: os.close(r_fd)
+        if w_fd is not None: os.close(w_fd)
+        if not done and dst_id is not None:
+            try: assert_lstat_id(dst_path, dst_id, is_dir=False, label=label); os.unlink(dst_path)
+            except (OSError, ValueError): pass
+
+
+def read_regular_file_path_with_id(path: Path, *, protected: Sequence[Path] = (), label: str = "file") -> tuple[bytes, tuple[int, int]]:
+    """Read regular *path* with ``O_BINARY`` and pre/fstat/post checks; return ``(bytes, (st_dev, st_ino))``."""
     protected_ids, fd = _protected_stat_ids(protected, label), None
     try:
         fd, pre_id, _ = _open_regular_path(path, protected_ids=protected_ids, label=label)
         chunks: list[bytes] = []
         while chunk := os.read(fd, 1 << 20): chunks.append(chunk)
         assert_lstat_id(path, pre_id, is_dir=False, label=label, protected_ids=protected_ids)
-        return b"".join(chunks)
-    except OSError as exc:
-        raise ValueError(f"{label} safe read failed: {exc}") from exc
+        return b"".join(chunks), pre_id
+    except OSError as exc: raise ValueError(f"{label} safe read failed: {exc}") from exc
     finally:
         if fd is not None: os.close(fd)
 
 
+def read_regular_file_path(path: Path, *, protected: Sequence[Path] = (), label: str = "file") -> bytes:
+    """Non-``dir_fd`` regular-file reader with ``O_BINARY`` and pre/fstat/post identity checks."""
+    return read_regular_file_path_with_id(path, protected=protected, label=label)[0]
+
+
 def verify_file_digest_path(
-    root: Path, relpath: str, *, expected_size: int, expected_sha256: str,
-    protected: Sequence[Path] = (), label: str = "file",
-) -> None:
-    """Non-``dir_fd`` counterpart of :func:`verify_file_digest_at` with lstat walk and streaming SHA-256."""
+    root: Path, relpath: str, *, expected_size: int, expected_sha256: str, protected: Sequence[Path] = (), label: str = "file",
+) -> tuple[int, int]:
+    """Non-``dir_fd`` counterpart of :func:`verify_file_digest_at`; return verified ``(st_dev, st_ino)``."""
     p = PurePosixPath(relpath)
     if p.is_absolute() or not p.parts or ".." in p.parts or "." in p.parts or "\\" in relpath or "\x00" in relpath:
         raise ValueError(f"{label} invalid relative path: {relpath!r}")
     protected_ids, fd = _protected_stat_ids(protected, label), None
     try:
-        cur = root
-        for seg in p.parts[:-1]:
-            _check_entry_name(seg, label)
-            cur = cur / seg
-            assert_lstat_id(cur, is_dir=True, label=f"{label} parent", protected_ids=protected_ids)
-        _check_entry_name(p.parts[-1], label)
-        leaf = cur / p.parts[-1]
-        fd, pre_id, fst = _open_regular_path(leaf, protected_ids=protected_ids, label=label)
-        if fst.st_size != expected_size:
-            raise ValueError(f"{label} size mismatch for {relpath!r}: expected {expected_size}, got {fst.st_size}")
-        digest, total = hashlib.sha256(), 0
-        while chunk := os.read(fd, 1 << 20): digest.update(chunk); total += len(chunk)
-        assert_lstat_id(leaf, pre_id, is_dir=False, label=label, protected_ids=protected_ids)
-        if total != expected_size or not hmac.compare_digest(digest.hexdigest(), expected_sha256):
-            raise ValueError(f"{label} digest/size mismatch for {relpath!r}")
-    except OSError as exc:
-        raise ValueError(f"{label} verification failed for {relpath!r}: {exc}") from exc
+        with ExitStack() as stack:
+            cur, verifiers = root, []
+            for seg in p.parts[:-1]:
+                _check_entry_name(seg, label); cur = cur / seg
+                verifiers.append(stack.enter_context(pin_directory_path(cur, label=f"{label} parent", protected_ids=protected_ids))[1])
+            _check_entry_name(p.parts[-1], label)
+            leaf = cur / p.parts[-1]
+            fd, pre_id, fst = _open_regular_path(leaf, protected_ids=protected_ids, label=label)
+            if fst.st_size != expected_size:
+                raise ValueError(f"{label} size mismatch for {relpath!r}: expected {expected_size}, got {fst.st_size}")
+            digest, total = hashlib.sha256(), 0
+            while chunk := os.read(fd, 1 << 20): digest.update(chunk); total += len(chunk)
+            for vfn in verifiers: vfn()
+            assert_lstat_id(leaf, pre_id, is_dir=False, label=label, protected_ids=protected_ids)
+            if total != expected_size or not hmac.compare_digest(digest.hexdigest(), expected_sha256):
+                raise ValueError(f"{label} digest/size mismatch for {relpath!r}")
+            return pre_id
+    except OSError as exc: raise ValueError(f"{label} verification failed for {relpath!r}: {exc}") from exc
     finally:
         if fd is not None: os.close(fd)
 
@@ -767,36 +875,52 @@ def cleanup_owned_tree_at(
 def _owned_tree_op_path(
     target_dir: Path, *, allowed_relpaths: frozenset[str], protected: Sequence[Path], label: str,
     delete: bool, expected_id: tuple[int, int] | None = None,
+    expected_parent_id: tuple[int, int] | None = None,
+    expected_file_ids: Mapping[str, tuple[int, int]] | None = None,
 ) -> bool:
-    """Non-``dir_fd`` owned tree verification and identity-checked bottom-up removal."""
+    """Non-``dir_fd`` owned tree verification & pinned bottom-up removal (enforcing carried file identities)."""
     protected_ids, (norm_files, allowed_dirs) = _protected_stat_ids(protected, label), _parse_allowed_relpaths(allowed_relpaths, label)
     try:
-        try: root_id = assert_lstat_id(target_dir, expected_id, is_dir=True, label=label, protected_ids=protected_ids)
-        except FileNotFoundError: return False
-        file_ids: list[tuple[Path, tuple[int, int]]] = []
-        dir_ids: list[tuple[Path, tuple[int, int]]] = []
+        with pin_directory_path(target_dir.parent, expected_parent_id, label=f"{label}_parent", protected_ids=protected_ids) as (_, verify_parent):
+            try: root_id = assert_lstat_id(target_dir, expected_id, is_dir=True, label=label, protected_ids=protected_ids)
+            except FileNotFoundError: return False
+            file_ids: list[tuple[Path, str, tuple[int, int]]] = []
+            dir_ids: list[tuple[Path, tuple[int, int]]] = []
+            dir_id_map: dict[Path, tuple[int, int]] = {target_dir: root_id}
+            with pin_directory_path(target_dir, root_id, label=label, protected_ids=protected_ids) as (_, verify_root):
+                def _collect(cur_dir: Path, prefix: str) -> None:
+                    for name in sorted(os.listdir(cur_dir)):
+                        rel, entry = (f"{prefix}/{name}" if prefix else name), cur_dir / name
+                        est = os.lstat(entry)
+                        eid = (est.st_dev, est.st_ino)
+                        if eid in protected_ids:
+                            raise ValueError(f"{label} entry {rel!r} matches a protected identity; refusing cleanup")
+                        if not is_link_stat(est) and stat.S_ISREG(est.st_mode) and rel in norm_files:
+                            if expected_file_ids is not None and expected_file_ids.get(rel) != eid:
+                                raise ValueError(f"{label} entry {rel!r} identity drifted from verified digest; refusing cleanup")
+                            file_ids.append((entry, rel, eid))
+                        elif not is_link_stat(est) and stat.S_ISDIR(est.st_mode) and rel in allowed_dirs:
+                            dir_ids.append((entry, eid)); dir_id_map[entry] = eid; _collect(entry, rel)
+                        else:
+                            raise ValueError(f"{label} contains unowned or unsafe entry {rel!r}; refusing cleanup")
 
-        def _collect(cur_dir: Path, prefix: str) -> None:
-            for name in sorted(os.listdir(cur_dir)):
-                rel, entry = (f"{prefix}/{name}" if prefix else name), cur_dir / name
-                est = os.lstat(entry)
-                eid = (est.st_dev, est.st_ino)
-                if eid in protected_ids:
-                    raise ValueError(f"{label} entry {rel!r} matches a protected identity; refusing cleanup")
-                if not is_link_stat(est) and stat.S_ISREG(est.st_mode) and rel in norm_files:
-                    file_ids.append((entry, eid))
-                elif not is_link_stat(est) and stat.S_ISDIR(est.st_mode) and rel in allowed_dirs:
-                    dir_ids.append((entry, eid)); _collect(entry, rel)
-                else:
-                    raise ValueError(f"{label} contains unowned or unsafe entry {rel!r}; refusing cleanup")
-
-        _collect(target_dir, "")
-        if delete:
-            for fp, fid in file_ids:
-                assert_lstat_id(fp, fid, is_dir=False, label=label, protected_ids=protected_ids); os.unlink(fp)
-            for dp, did in reversed(dir_ids):
-                assert_lstat_id(dp, did, is_dir=True, label=label, protected_ids=protected_ids); os.rmdir(dp)
-            assert_lstat_id(target_dir, root_id, is_dir=True, label=label, protected_ids=protected_ids); os.rmdir(target_dir)
+                _collect(target_dir, "")
+                verify_root(); verify_parent()
+                if delete:
+                    for fp, _, fid in file_ids:
+                        verify_parent(); verify_root()
+                        assert_lstat_id(fp.parent, dir_id_map[fp.parent], is_dir=True, label=label, protected_ids=protected_ids)
+                        assert_lstat_id(fp, fid, is_dir=False, label=label, protected_ids=protected_ids)
+                        os.unlink(fp)
+                    for dp, did in reversed(dir_ids):
+                        verify_parent(); verify_root()
+                        assert_lstat_id(dp.parent, dir_id_map[dp.parent], is_dir=True, label=label, protected_ids=protected_ids)
+                        assert_lstat_id(dp, did, is_dir=True, label=label, protected_ids=protected_ids)
+                        os.rmdir(dp)
+            if delete:
+                verify_parent()
+                assert_lstat_id(target_dir, root_id, is_dir=True, label=label, protected_ids=protected_ids)
+                os.rmdir(target_dir)
         return True
     except OSError as exc:
         raise ValueError(f"{label} {'cleanup' if delete else 'verification'} failed safely: {exc}") from exc
@@ -805,24 +929,34 @@ def _owned_tree_op_path(
 def verify_owned_tree_path(
     target_dir: Path, *, allowed_relpaths: frozenset[str], protected: Sequence[Path] = (),
     label: str = "cleanup_dir", expected_id: tuple[int, int] | None = None,
+    expected_parent_id: tuple[int, int] | None = None,
+    expected_file_ids: Mapping[str, tuple[int, int]] | None = None,
 ) -> bool:
     """Non-``dir_fd`` counterpart of :func:`verify_owned_tree_at`."""
-    return _owned_tree_op_path(target_dir, allowed_relpaths=allowed_relpaths, protected=protected, label=label, delete=False, expected_id=expected_id)
+    return _owned_tree_op_path(
+        target_dir, allowed_relpaths=allowed_relpaths, protected=protected, label=label, delete=False,
+        expected_id=expected_id, expected_parent_id=expected_parent_id, expected_file_ids=expected_file_ids,
+    )
 
 
 def cleanup_owned_tree_path(
     target_dir: Path, *, allowed_relpaths: frozenset[str], protected: Sequence[Path] = (),
     label: str = "cleanup_dir", expected_id: tuple[int, int] | None = None,
+    expected_parent_id: tuple[int, int] | None = None,
+    expected_file_ids: Mapping[str, tuple[int, int]] | None = None,
 ) -> None:
     """Non-``dir_fd`` counterpart of :func:`cleanup_owned_tree_at`."""
-    _owned_tree_op_path(target_dir, allowed_relpaths=allowed_relpaths, protected=protected, label=label, delete=True, expected_id=expected_id)
+    _owned_tree_op_path(
+        target_dir, allowed_relpaths=allowed_relpaths, protected=protected, label=label, delete=True,
+        expected_id=expected_id, expected_parent_id=expected_parent_id, expected_file_ids=expected_file_ids,
+    )
 
 
 def safe_cleanup_owned_dir(
     target_dir: Path, *, controlled_root: Path, protected: Sequence[Path],
     allowed_filenames: frozenset[str], label: str = "cleanup_dir",
 ) -> None:
-    """Remove an owned flat artifact directory anchored under *controlled_root* (``dir_fd`` on POSIX, identity-checked fallback otherwise)."""
+    """Remove an owned flat artifact directory anchored under *controlled_root* (``dir_fd`` on POSIX, pinned fallback otherwise)."""
     root_res = validate_output_path(controlled_root, label=f"{label}_root", protected=protected, expect_dir=True)
     target_res = validate_output_path(target_dir, label=label, protected=protected, must_be_under=root_res, expect_dir=True)
     if target_res == root_res: raise ValueError(f"{label} must be a strict subdirectory of {root_res}")
@@ -831,8 +965,8 @@ def safe_cleanup_owned_dir(
         with open_anchored_dir(target_res.parent, protected=protected, label=f"{label}_parent", must_be_under=root_res, create=False, for_parent=True) as (parent_fd, _, _):
             cleanup_owned_tree_at(parent_fd, target_res.name, allowed_relpaths=allowed_filenames, protected=protected, label=label)
         return
-    ensure_dir_identity_path(target_res.parent, protected=protected, label=f"{label}_parent", must_be_under=root_res, create=False, for_parent=True)
-    cleanup_owned_tree_path(target_res, allowed_relpaths=allowed_filenames, protected=protected, label=label)
+    _, parent_id = ensure_dir_identity_path(target_res.parent, protected=protected, label=f"{label}_parent", must_be_under=root_res, create=False, for_parent=True)
+    cleanup_owned_tree_path(target_res, allowed_relpaths=allowed_filenames, protected=protected, label=label, expected_parent_id=parent_id)
 
 
 def _write_bytes_no_dir_fd(
@@ -853,31 +987,35 @@ def _write_bytes_no_dir_fd(
         try: assert_lstat_id(target_path, is_dir=False, label=f"{label} leaf", protected_ids=protected_ids)
         except FileNotFoundError: pass
 
-    try:
-        _check_leaf()
-        tmp_id = write_file_exclusive_path(tmp_path, data, mode=0o600)
-    except OSError as exc:
-        raise ValueError(f"{label} anchored write failed: {exc}") from exc
-    try:
-        assert_lstat_id(parent_res, parent_id, is_dir=True, label=f"{label} parent", protected_ids=protected_ids)
-        if must_res is not None and expected_under_id is not None:
-            assert_lstat_id(must_res, expected_under_id, is_dir=True, label=f"{label} base directory")
-        assert_lstat_id(tmp_path, tmp_id, is_dir=False, label=f"{label} staged temp file")
-        _check_leaf()
-        os.replace(tmp_path, target_path)
-        assert_lstat_id(parent_res, parent_id, is_dir=True, label=f"{label} parent", protected_ids=protected_ids)
-        assert_lstat_id(target_path, tmp_id, is_dir=False, label=label, protected_ids=protected_ids)
-    except (OSError, ValueError) as exc:
-        note = ""
+    with ExitStack() as stack:
+        verify_base: Callable[[], None] | None = None
+        if must_res is not None:
+            _, verify_base = stack.enter_context(pin_directory_path(must_res, expected_under_id, label=f"{label} base directory", protected_ids=protected_ids))
+        _, verify_parent = stack.enter_context(pin_directory_path(parent_res, parent_id, label=f"{label} parent", protected_ids=protected_ids))
         try:
-            assert_lstat_id(parent_res, parent_id, is_dir=True, label=f"{label} parent", protected_ids=protected_ids)
-            assert_lstat_id(tmp_path, tmp_id, is_dir=False, label=label)
-            os.unlink(tmp_path)
-        except FileNotFoundError: pass
-        except ValueError: note = f"; staged file {tmp_path.name!r} identity drifted and was left untouched"
-        except OSError as uexc: note = f"; cleanup unlink failed: {uexc}"
-        if isinstance(exc, ValueError) and not note: raise
-        raise ValueError(f"{label} anchored write failed: {exc}{note}") from exc
+            _check_leaf()
+            tmp_id = write_file_exclusive_path(tmp_path, data, mode=0o600)
+        except OSError as exc:
+            raise ValueError(f"{label} anchored write failed: {exc}") from exc
+        try:
+            verify_parent()
+            if verify_base is not None: verify_base()
+            assert_lstat_id(tmp_path, tmp_id, is_dir=False, label=f"{label} staged temp file")
+            _check_leaf()
+            os.replace(tmp_path, target_path)
+            verify_parent()
+            assert_lstat_id(target_path, tmp_id, is_dir=False, label=label, protected_ids=protected_ids)
+        except (OSError, ValueError) as exc:
+            note = ""
+            try:
+                verify_parent()
+                assert_lstat_id(tmp_path, tmp_id, is_dir=False, label=label)
+                os.unlink(tmp_path)
+            except FileNotFoundError: pass
+            except ValueError: note = f"; staged file {tmp_path.name!r} identity drifted and was left untouched"
+            except OSError as uexc: note = f"; cleanup unlink failed: {uexc}"
+            if isinstance(exc, ValueError) and not note: raise
+            raise ValueError(f"{label} anchored write failed: {exc}{note}") from exc
     return target_path
 
 

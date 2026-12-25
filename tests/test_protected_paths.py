@@ -1580,3 +1580,126 @@ def test_cb7_launcher_no_dir_fd_run_reuse_cleanup_and_tamper_refusal(
     _make_fake_env(drift_adapter, env_root)
     with pytest.raises(ExecutionRecordError, match="identity drifted"):
         launch_backend(drift_adapter, execution_dir=tmp_path / "exec_drift", bundle_hash="a" * 64, snapshot_manifest_sha256="b" * 64, run_spec={"mode": "ok"}, env_root=env_root)
+
+
+def test_cb7_r1_p1_snapshot_path_publish_has_bounded_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 1 R1 P1-1 (Reviewer verbatim): non-dir_fd snapshot publish streams 16 MiB partition within 8 MiB peak."""
+    import tracemalloc
+    from tools.backtest_backends import snapshot
+    from utils import protected_paths as pp
+
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    stage, job = tmp_path / "stage", tmp_path / "job"
+    stage.mkdir()
+    rel = "partition.parquet"
+    with (stage / rel).open("wb") as handle:
+        handle.truncate(16 << 20)
+    live = job / "snapshot"
+    tracemalloc.start()
+    try:
+        snapshot._publish_staged_snapshot(stage, job, live, stage_relpaths=frozenset({rel}))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert (live / rel).stat().st_size == 16 << 20
+    assert peak < (8 << 20)
+
+
+def test_cb7_r1_p0_pinned_tree_carried_file_ids_and_win32_no_share_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 1 R1 P0-1: carried file ids block drifted cleanup; mid-delete dir drift aborts; Win32 pin omits FILE_SHARE_DELETE."""
+    import ctypes
+    from types import SimpleNamespace
+    from utils import protected_paths as pp
+
+    # 1. Carried verified file identity mismatch refuses cleanup and preserves swapped file.
+    snap = tmp_path / "backup_snap"
+    (snap / "partitions").mkdir(parents=True)
+    part = snap / "partitions" / "p.parquet"
+    part.write_bytes(b"ORIG")
+    orig_st = os.lstat(part)
+    orig_id = (orig_st.st_dev, orig_st.st_ino)
+    part.rename(tmp_path / "orig_saved.parquet")
+    part.write_bytes(b"SWAPPED_BEFORE_CLEANUP")
+    assert (os.lstat(part).st_dev, os.lstat(part).st_ino) != orig_id
+    with pytest.raises(ValueError, match="identity drifted from verified digest"):
+        pp.cleanup_owned_tree_path(
+            snap, allowed_relpaths=frozenset({"partitions/p.parquet"}),
+            expected_file_ids={"partitions/p.parquet": orig_id},
+        )
+    assert part.read_bytes() == b"SWAPPED_BEFORE_CLEANUP"
+
+    # 2. Mid-delete directory drift during tree cleanup aborts before unlinking replacement.
+    tdir = tmp_path / "mid_drift"
+    tdir.mkdir()
+    f1, f2 = tdir / "a.txt", tdir / "b.txt"
+    f1.write_bytes(b"1"); f2.write_bytes(b"2")
+    orig_unlink = os.unlink
+
+    def _drift_after_first_unlink(p: Any) -> None:
+        orig_unlink(p)
+        if Path(p) == f1:
+            tdir.rename(tmp_path / "mid_drift_moved")
+            tdir.mkdir()
+            (tdir / "b.txt").write_bytes(b"INNOCENT")
+
+    monkeypatch.setattr(pp.os, "unlink", _drift_after_first_unlink)
+    with pytest.raises(ValueError, match="identity"):
+        pp.cleanup_owned_tree_path(tdir, allowed_relpaths=frozenset({"a.txt", "b.txt"}))
+    monkeypatch.setattr(pp.os, "unlink", orig_unlink)
+    assert (tdir / "b.txt").read_bytes() == b"INNOCENT"
+
+    # 3. Win32 pin uses FILE_SHARE_READ|FILE_SHARE_WRITE without FILE_SHARE_DELETE and closes handle on exit.
+    pin_dir = tmp_path / "win_pin"
+    pin_dir.mkdir()
+    pst = os.lstat(pin_dir)
+    calls: list[tuple[str, Any]] = []
+
+    class _FakeK32:
+        def __init__(self) -> None:
+            self.CreateFileW = SimpleNamespace(argtypes=None, restype=None)
+            self.GetFileInformationByHandle = SimpleNamespace(argtypes=None, restype=None)
+            self.CloseHandle = SimpleNamespace(argtypes=None, restype=None)
+
+    fake_k32 = _FakeK32()
+
+    def _create_file(path: str, access: int, share: int, sec: Any, disp: int, flags: int, tmpl: Any) -> int:
+        calls.append(("CreateFileW", (access, share, disp, flags)))
+        return 1234
+
+    def _get_info(handle: int, ptr: Any) -> int:
+        info = ptr._obj
+        info.dwFileAttributes = 0x10
+        info.dwVolumeSerialNumber = pst.st_dev & 0xFFFFFFFF
+        info.nFileIndexHigh = (pst.st_ino >> 32) & 0xFFFFFFFF
+        info.nFileIndexLow = pst.st_ino & 0xFFFFFFFF
+        return 1
+
+    def _close_handle(handle: int) -> int:
+        calls.append(("CloseHandle", handle))
+        return 1
+
+    fake_k32.CreateFileW = _create_file
+    fake_k32.GetFileInformationByHandle = _get_info
+    fake_k32.CloseHandle = _close_handle
+
+    fake_wt = SimpleNamespace(
+        DWORD=ctypes.c_uint32, LPCWSTR=ctypes.c_wchar_p, LPVOID=ctypes.c_void_p,
+        HANDLE=ctypes.c_void_p, BOOL=ctypes.c_int,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(pp.os, "name", "nt")
+        mp.setattr(ctypes, "WinDLL", lambda *_a, **_kw: fake_k32, raising=False)
+        mp.setattr(ctypes, "wintypes", fake_wt, raising=False)
+        mp.setattr(pp, "assert_lstat_id", lambda *_a, **_kw: (pst.st_dev & 0xFFFFFFFF, pst.st_ino))
+        with pp.pin_directory_path(pin_dir, label="win_pin") as (hid, verify_fn):
+            verify_fn()
+            assert hid == (pst.st_dev & 0xFFFFFFFF, pst.st_ino)
+    assert calls[0][0] == "CreateFileW"
+    access, share, disp, flags = calls[0][1]
+    assert share == 0x00000003 and (share & 0x00000004) == 0  # NO FILE_SHARE_DELETE
+    assert (flags & 0x02200000) == 0x02200000  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    assert calls[-1] == ("CloseHandle", 1234)
