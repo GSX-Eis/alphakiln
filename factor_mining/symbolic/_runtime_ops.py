@@ -294,7 +294,7 @@ def _rolling_grouped_stat(a, codes, window, method):
 
 def _rolling_full_window_transform(a, codes, window, transform):
     w = _window(window)
-    series = pd.Series(a)
+    series = pd.to_numeric(pd.Series(a), errors="coerce").astype(float)
     out = pd.Series(np.nan, index=series.index, dtype=float)
     if series.empty:
         return out
@@ -443,10 +443,40 @@ def ts_rank(a, window, codes):
     return _rolling_full_window_transform(a, codes, window, rank_last)
 
 
+def _window_zscore(windows):
+    finite_rows = np.isfinite(windows).all(axis=1)
+    out = np.full(windows.shape[0], np.nan, dtype=float)
+    if not finite_rows.any() or windows.shape[1] < 2:
+        return out
+    win = windows[finite_rows]
+    w_min = win.min(axis=1)
+    w_max = win.max(axis=1)
+    max_abs = np.max(np.abs(win), axis=1)
+    _, exp_w = np.frexp(np.where(max_abs > 0.0, max_abs, 1.0))
+    u = np.ldexp(win, -exp_w[:, None])
+    ref = u[:, 0]
+    shifted = u - ref[:, None]
+    rel_mean = shifted.mean(axis=1)
+    diff = shifted - rel_mean[:, None]
+    u_std = np.sqrt(np.sum(diff * diff, axis=1) / float(win.shape[1] - 1))
+    valid = (
+        (w_max > w_min)
+        & np.isfinite(u_std)
+        & (u_std > 0.0)
+        & (u_std > np.abs(ref + rel_mean) * 1e-12)
+    )
+    z = np.full(win.shape[0], np.nan, dtype=float)
+    np.divide(diff[:, -1], u_std, out=z, where=valid)
+    out[finite_rows] = z
+    return out
+
+
 def ts_zscore(a, window, codes):
-    mean = ts_mean(a, window, codes)
-    std = ts_std(a, window, codes).replace(0, np.nan)
-    return (pd.Series(a) - mean) / std
+    w = _window(window)
+    series, code_series = _series_for_codes(a, codes)
+    if w < 2 or series.empty:
+        return pd.Series(np.nan, index=series.index, dtype=float)
+    return _rolling_full_window_transform(series, code_series, w, _window_zscore)
 
 
 def ts_iqr(a, window, codes):
@@ -878,11 +908,14 @@ def _spec_get(spec, key, default=None):
 
 def _safe_group_ratio(numerator, denominator):
     if hasattr(denominator, "replace"):
-        denominator = denominator.replace([np.inf, -np.inf, 0.0], np.nan)
-        return (numerator / denominator).replace([np.inf, -np.inf], np.nan)
-    if not np.isfinite(denominator) or abs(float(denominator)) < 1e-12:
+        num = pd.to_numeric(numerator, errors="coerce") if isinstance(numerator, pd.Series) else numerator
+        den = pd.to_numeric(denominator, errors="coerce") if isinstance(denominator, pd.Series) else denominator
+        den = den.replace([np.inf, -np.inf, 0.0], np.nan)
+        return (num / den).replace([np.inf, -np.inf], np.nan)
+    if not np.isfinite(numerator) or not np.isfinite(denominator) or float(denominator) == 0.0:
         return np.nan
-    return numerator / denominator
+    result = float(numerator) / float(denominator)
+    return result if np.isfinite(result) else np.nan
 
 
 def _group_vwap_series(work, field):
@@ -915,30 +948,30 @@ def _aggregate_intraday_feature_series(work, grouped, spec):
     if field not in work.columns and aggregator not in {"vwap", "realized_vol", "high_low_range", "close_vwap_gap"}:
         return None
 
-    if aggregator == "first":
-        series = grouped[field].first()
-    elif aggregator == "last":
-        series = grouped[field].last()
-    elif aggregator == "max":
-        series = grouped[field].max()
-    elif aggregator == "min":
-        series = grouped[field].min()
-    elif aggregator == "median":
-        series = grouped[field].median()
-    elif aggregator == "mean":
-        series = grouped[field].mean()
-    elif aggregator == "std":
-        series = grouped[field].std()
+    keys = [work["trading_date"], work["code"]]
+    numeric = (
+        pd.to_numeric(work[field], errors="coerce").astype(float)
+        if field in work.columns
+        else None
+    )
+
+    if aggregator in {"first", "last", "max", "min", "median", "mean", "std"}:
+        series = getattr(numeric.groupby(keys, sort=True), aggregator)()
     elif aggregator == "sum":
-        series = grouped[field].sum()
+        series = numeric.groupby(keys, sort=True).sum(min_count=1)
     elif aggregator == "range":
-        series = grouped[field].max() - grouped[field].min()
-    elif aggregator == "morning_mean":
-        series = grouped[field].apply(lambda item: item.iloc[: max(1, len(item) // 2)].mean())
-    elif aggregator == "afternoon_mean":
-        series = grouped[field].apply(lambda item: item.iloc[len(item) // 2 :].mean())
-    elif aggregator == "last_n_mean":
-        series = grouped[field].apply(lambda item: item.tail(6).mean())
+        grp = numeric.groupby(keys, sort=True)
+        series = grp.max() - grp.min()
+    elif aggregator in {"morning_mean", "afternoon_mean", "last_n_mean"}:
+        pos_in_day = grouped.cumcount()
+        day_len = grouped["code"].transform("size")
+        if aggregator == "morning_mean":
+            mask = pos_in_day < np.maximum(1, day_len // 2)
+        elif aggregator == "afternoon_mean":
+            mask = pos_in_day >= (day_len // 2)
+        else:
+            mask = pos_in_day >= (day_len - 6)
+        series = numeric.where(mask).groupby(keys, sort=True).mean()
     elif aggregator == "vwap":
         series = _group_vwap_series(work, field)
         if series is None:
@@ -946,38 +979,44 @@ def _aggregate_intraday_feature_series(work, grouped, spec):
     elif aggregator == "realized_vol":
         if "close" not in work.columns:
             return None
-        returns = grouped["close"].pct_change(fill_method=None)
-        series = returns.groupby([work["trading_date"], work["code"]]).std()
+        close_num = pd.to_numeric(work["close"], errors="coerce").astype(float)
+        returns = close_num.groupby(keys, sort=True).pct_change(fill_method=None)
+        series = returns.groupby(keys, sort=True).std()
     elif aggregator == "high_low_range":
         if not {"high", "low", "close"}.issubset(work.columns):
             return None
-        high = grouped["high"].max()
-        low = grouped["low"].min()
-        close = grouped["close"].last().abs().replace(0, np.nan)
-        series = (high - low) / close
+        high = pd.to_numeric(work["high"], errors="coerce").astype(float).groupby(keys, sort=True).max()
+        low = pd.to_numeric(work["low"], errors="coerce").astype(float).groupby(keys, sort=True).min()
+        close = pd.to_numeric(work["close"], errors="coerce").astype(float).groupby(keys, sort=True).last().abs()
+        series = _safe_group_ratio(high - low, close)
     elif aggregator == "close_open_gap":
         if not {"open", "close"}.issubset(work.columns):
             return None
-        open_ = grouped["open"].first().abs().replace(0, np.nan)
-        series = (grouped["close"].last() - grouped["open"].first()) / open_
+        open_first = pd.to_numeric(work["open"], errors="coerce").astype(float).groupby(keys, sort=True).first()
+        close_last = pd.to_numeric(work["close"], errors="coerce").astype(float).groupby(keys, sort=True).last()
+        series = _safe_group_ratio(close_last - open_first, open_first.abs())
     elif aggregator == "close_vwap_gap":
         if "close" not in work.columns:
             return None
-        close = grouped["close"].last()
+        close_last = pd.to_numeric(work["close"], errors="coerce").astype(float).groupby(keys, sort=True).last()
         vwap = _group_vwap_series(work, field)
         if vwap is None:
             return None
-        series = _safe_group_ratio(close - vwap, vwap.abs())
+        series = _safe_group_ratio(close_last - vwap, vwap.abs())
     elif aggregator in {"volume_imbalance", "money_imbalance"}:
-        series = grouped[field].apply(
-            lambda item: _safe_group_ratio(
-                item.iloc[len(item) // 2 :].sum() - item.iloc[: len(item) // 2].sum(),
-                item.abs().sum(),
-            )
-        )
+        pos_in_day = grouped.cumcount()
+        day_len = grouped["code"].transform("size")
+        morning = numeric.where(pos_in_day < (day_len // 2)).groupby(keys, sort=True).sum(min_count=1)
+        afternoon = numeric.where(pos_in_day >= (day_len // 2)).groupby(keys, sort=True).sum(min_count=1)
+        total_abs = numeric.abs().groupby(keys, sort=True).sum(min_count=1)
+        series = _safe_group_ratio(afternoon - morning, total_abs)
     elif aggregator in {"volume_concentration", "money_concentration"}:
-        series = grouped[field].apply(lambda item: _safe_group_ratio(item.tail(6).sum(), item.abs().sum()))
+        pos_in_day = grouped.cumcount()
+        day_len = grouped["code"].transform("size")
+        tail_sum = numeric.where(pos_in_day >= (day_len - 6)).groupby(keys, sort=True).sum(min_count=1)
+        total_abs = numeric.abs().groupby(keys, sort=True).sum(min_count=1)
+        series = _safe_group_ratio(tail_sum, total_abs)
     else:
         return None
 
-    return series.rename(feature_name)
+    return series.astype(float).replace([np.inf, -np.inf], np.nan).rename(feature_name)

@@ -763,6 +763,7 @@ def aggregate_5m_to_daily_features(
         return df
     work = df.copy()
     work["date"] = pd.to_datetime(work["date"], errors="coerce")
+    work = work.sort_values(["code", "date"], kind="mergesort").reset_index(drop=True)
     work["trading_date"] = work["date"].dt.normalize()
     grouped = work.groupby(["trading_date", "code"], sort=True)
 
@@ -775,7 +776,7 @@ def aggregate_5m_to_daily_features(
         spec.name: pd.NamedAgg(column=spec.field, aggfunc=str(spec.aggregator))
         for spec in selected
         if spec.aggregator
-        in {"first", "last", "max", "min", "median", "mean", "std", "sum"}
+        in {"first", "last", "max", "min", "median", "mean", "std"}
     }
     pieces = [grouped.agg(**simple)] if simple else []
 

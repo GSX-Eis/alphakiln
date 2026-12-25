@@ -213,7 +213,10 @@ def render_factor_class(
             if field not in work.columns:
                 continue
             agg = _daily_agg_for_field(field)
-            pieces.append(grouped[field].agg(agg).rename(daily_col))
+            if agg == "sum":
+                pieces.append(grouped[field].sum(min_count=1).rename(daily_col))
+            else:
+                pieces.append(grouped[field].agg(agg).rename(daily_col))
 
         for feature_name, spec in {class_name}.INTRADAY_SPECS.items():
             series = _aggregate_intraday_feature_series(work, grouped, spec)

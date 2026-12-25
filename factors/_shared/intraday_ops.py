@@ -116,6 +116,9 @@ def aggregate_intraday_feature(
 
     sort_cols = ["trade_date", "code", "_parsed_date"] if "_parsed_date" in work.columns else ["trade_date", "code"]
     work = work.sort_values(sort_cols, kind="mergesort").reset_index(drop=True)
+    for col in {field, "open", "high", "low", "close", "volume", "money"}:
+        if col in work.columns:
+            work[col] = pd.to_numeric(work[col], errors="coerce").astype(np.float64)
     keys = [work["trade_date"], work["code"]]
 
     if aggregator == "sum":
