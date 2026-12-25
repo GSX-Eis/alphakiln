@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import hashlib
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -23,13 +24,42 @@ class BackendEnvironmentError(BacktestBackendError):
 
 @runtime_checkable
 class BacktestBackendAdapter(Protocol):
-    """Minimal protocol implemented by each external backtest backend."""
+    """Base protocol shared by all registered backtest backend adapters."""
     backend_id: BackendId
     implemented: bool
-    def lockfile_path(self) -> Path: ...
     def runner_source_path(self) -> Path: ...
+
+
+@runtime_checkable
+class SubprocessBackendAdapter(BacktestBackendAdapter, Protocol):
+    """Protocol for isolated-subprocess backends launched via ``launcher.py``."""
+    def lockfile_path(self) -> Path: ...
     def prepare_job(self, job_dir: Path, run_spec: Mapping[str, Any], inputs: Mapping[str, Any]) -> None: ...
     def build_command(self, env_dir: Path, job_dir: Path) -> Sequence[str]: ...
+
+
+@runtime_checkable
+class InProcessBackendAdapter(BacktestBackendAdapter, Protocol):
+    """Protocol for deterministic in-process backtest backends."""
+    in_process: bool
+    def runner_source_paths(self) -> Sequence[Path]: ...
+
+
+def compute_runner_source_sha256(adapter: Any) -> str:
+    """Compute deterministic sha256 over all runner source paths declared by ``adapter``."""
+    raw_paths = (
+        tuple(Path(p) for p in adapter.runner_source_paths())
+        if hasattr(adapter, "runner_source_paths")
+        else (Path(adapter.runner_source_path()),)
+    )
+    if len(raw_paths) == 1:
+        return hashlib.sha256(raw_paths[0].read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    for p in raw_paths:
+        h.update(f"{p.name}\0".encode("utf-8"))
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 from tools.backtest_backends.crypto_perp_native import CryptoPerpNativeBackendAdapter  # noqa: E402

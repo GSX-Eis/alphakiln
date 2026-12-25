@@ -474,6 +474,9 @@ class NautilusBackendAdapter:
     def runner_source_path(self) -> Path:
         return _NAUTILUS_DIR / "runner.py"
 
+    def runner_source_paths(self) -> tuple[Path, ...]:
+        return (self.runner_source_path(),)
+
     def build_command(self, env_dir: Path, job_dir: Path) -> Sequence[str]:
         """Run runner.py by file path so package __init__.py never pulls main-repo deps."""
         py = env_dir / "bin" / "python"

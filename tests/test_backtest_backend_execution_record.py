@@ -45,6 +45,7 @@ def _sample_tables() -> dict[str, pa.Table]:
             "fee": [3.5, 1.8],
             "leg_id": ["near", None],
             "spread_group_id": ["rb_cal_1", None],
+            "fill_kind": ["regular", "regular"],
         }, schema=TABLE_SCHEMAS["fills"]),
         "daily_positions": pa.table({
             "session_date": ["2023-12-28", "2023-12-29", "2024-01-02"],

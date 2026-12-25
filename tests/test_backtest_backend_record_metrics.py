@@ -120,6 +120,7 @@ def _sample_tables() -> dict[str, pa.Table]:
             "fee": [3.5, 1.8],
             "leg_id": ["near", None],
             "spread_group_id": ["rb_cal_1", None],
+            "fill_kind": ["regular", "regular"],
         }, schema=TABLE_SCHEMAS["fills"]),
         "daily_positions": pa.table({
             "session_date": ["2023-12-28", "2023-12-29", "2024-01-02"],
@@ -289,6 +290,7 @@ def test_spec3_i1_prefix_invariance_truncation_and_future_mutation(cutoff: int, 
     mut_fills_dict["fee"].append(50.0)
     mut_fills_dict["leg_id"].append(None)
     mut_fills_dict["spread_group_id"].append(None)
+    mut_fills_dict["fill_kind"].append("regular")
     mut_fills = pa.table(mut_fills_dict, schema=TABLE_SCHEMAS["fills"])
     mut_eq = pa.table({
         "timestamp_utc": full["equity"]["timestamp_utc"],
@@ -375,6 +377,7 @@ def test_spec5_turnover_multiplier_and_zero_fill_day(utc_day_cal: SessionCalenda
         "fee": [3.5],
         "leg_id": [None],
         "spread_group_id": [None],
+        "fill_kind": ["regular"],
     }, schema=TABLE_SCHEMAS["fills"])
     tables["equity"] = pa.table({
         "timestamp_utc": [_utc("2024-01-02", 15), _utc("2024-01-03", 15)],
@@ -419,6 +422,7 @@ def test_spec5_out_of_range_fill_fails_closed(case: str, utc_day_cal: SessionCal
         "fee": [3.5],
         "leg_id": [None],
         "spread_group_id": [None],
+        "fill_kind": ["regular"],
     }, schema=TABLE_SCHEMAS["fills"])
     with pytest.raises(ExecutionRecordError, match=r"fills\.timestamp_utc"):
         compute_record_metrics(_make_record(tables), book=100_000.0, capital_base=100_000.0, session_calendar=utc_day_cal)

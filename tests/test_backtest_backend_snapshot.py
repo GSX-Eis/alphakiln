@@ -871,7 +871,7 @@ def test_nere3180_c1_snapshot_export_streams_duckdb_l2_and_sorts_delayed_frames(
 def test_nere3180_r1_p0_1_long_l2_frame_is_atomic(tmp_path: Path, cutoff: int) -> None:
     """NERE-3180 R1 P0-1 (I1/C2): long-format L2 frame is cutoff/sorted/activated atomically by max level available_at_utc."""
     from datetime import date
-    from tools.backtest_backends.importer import L2OrderbookStream, _CheckFailed
+    from tools.backtest_backends._l2_stream import L2OrderbookStream
     from tools.backtest_backends.snapshot import _stream_duckdb_l2_partition
 
     t0 = pd.Timestamp("2026-03-10T00:00:00Z")
@@ -889,7 +889,7 @@ def test_nere3180_r1_p0_1_long_l2_frame_is_atomic(tmp_path: Path, cutoff: int) -
         )
     stream = L2OrderbookStream(tmp_path / entry.relpath)
     stream.advance_to(t0.value + 2)
-    with pytest.raises(_CheckFailed, match="No causal"):
+    with pytest.raises(ValueError, match="No causal"):
         stream.sweep("A", "BUY", 1, commit=False)
     stream.advance_to(t0.value + cutoff)
     if cutoff == 4:
@@ -960,7 +960,7 @@ def test_nere3180_r1_p0_3_l2_cutoff_excludes_future_sequence_from_validation(tmp
 def test_nere3180_r2_p1_1_long_l2_preserves_source_availability(tmp_path: Path, via_frame: bool) -> None:
     """NERE-3180 R2 P1-1 (I1/C1): long-format L2 preserves per-level source available_at_utc while cutting off/sorting/activating atomically."""
     import pyarrow as pa
-    from tools.backtest_backends.importer import L2OrderbookStream, _CheckFailed
+    from tools.backtest_backends._l2_stream import L2OrderbookStream
     from tools.backtest_backends.snapshot import _prepare_aux_frame, _stream_duckdb_l2_partition, _write_l2_frame_partition
 
     t0 = pd.Timestamp("2026-03-10T00:00:00Z")
@@ -994,7 +994,7 @@ def test_nere3180_r2_p1_1_long_l2_preserves_source_availability(tmp_path: Path, 
     assert table["instrument_id"].to_pylist() == ["B", "A", "A"]
     stream = L2OrderbookStream(pq_path)
     stream.advance_to(t0.value + 2)
-    with pytest.raises(_CheckFailed, match="No causal"):
+    with pytest.raises(ValueError, match="No causal"):
         stream.sweep("A", "BUY", 1, commit=False)
     stream.advance_to(t0.value + 4)
     assert stream.sweep("A", "BUY", 2)[:2] == (2.0, 101.0)

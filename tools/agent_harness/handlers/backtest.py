@@ -33,13 +33,14 @@ from targets.signal_export.schema import (
     load_bundle_signal_positions, resolve_slot_calendar_hash, validate_bundle_calendar_hash, validate_market_identity_mapping,
 )
 from tools.agent_harness import runner
+from tools.backtest_backends._slippage import canonical_slippage_overrides
 from tools.backtest_backends.env import check_env, repair_command_for, sha256_file, sync_env
 from tools.backtest_backends.importer import (
-    ContractSpecRecord, canonical_slippage_overrides, import_execution_record, load_contract_specs,
+    ContractSpecRecord, VerificationPolicy, import_execution_record, load_contract_specs,
 )
 from tools.backtest_backends.launcher import (
     EXIT_CONFIG_ERROR, JOB_DIRNAME, RECORD_DIRNAME, RUN_META_FILENAME, FailureReason,
-    _sha256_canonical_json, _try_reuse, compute_run_key, launch_backend,
+    _sha256_canonical_json, _try_reuse, compute_adapter_run_key, compute_run_key, launch_backend,
 )
 from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, CryptoPerpStrategy, resolve_crypto_perp_strategy, run_crypto_perp_backtest
 from tools.backtest_backends.nautilus.adapter import resolve_nautilus_strategy
@@ -1877,8 +1878,10 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 if pit_shas:
                     run_spec["pit_events_sha256"] = pit_shas[0]
             config_sha = _sha256_canonical_json(run_spec)
-            cp_runner_sha = adapter.runner_source_sha256() if hasattr(adapter, "runner_source_sha256") else sha256_file(adapter.runner_source_path())
-            run_key = compute_run_key(bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec, lockfile_sha256=hashlib.sha256(b"crypto_perp_native").hexdigest(), runner_source_sha256=cp_runner_sha)
+            run_key = compute_adapter_run_key(
+                adapter, bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256,
+                run_spec=run_spec, lockfile_sha256=hashlib.sha256(b"crypto_perp_native").hexdigest(),
+            )
             exec_dir = _validate_output_path(cache_root / backend_id.value / run_key, label="backend_execution_dir", protected=protected, must_be_under=cache_root)
             with reserve_output_directory(exec_dir, overwrite=True):
                 diag_p = exec_dir / _NAUTILUS_DIAGNOSTICS_FILENAME
@@ -1993,8 +1996,17 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     run_spec["strategy_params_sha256"] = resolved_strategy.params_sha256
                     ext_inputs["strategy_params"] = resolved_strategy.params_path
             lock_sha = getattr(env_chk, "lockfile_sha256", None) or hashlib.sha256(backend_id.value.encode()).hexdigest()
-            runner_sha = sha256_file(Path(adapter.runner_source_path())) if hasattr(adapter, "runner_source_path") else lock_sha
-            ext_key = compute_run_key(bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec, lockfile_sha256=lock_sha, runner_source_sha256=runner_sha)
+            ext_key = (
+                compute_adapter_run_key(
+                    adapter, bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256,
+                    run_spec=run_spec, lockfile_sha256=lock_sha,
+                )
+                if (hasattr(adapter, "runner_source_paths") or hasattr(adapter, "runner_source_path"))
+                else compute_run_key(
+                    bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256,
+                    run_spec=run_spec, lockfile_sha256=lock_sha, runner_source_sha256=lock_sha,
+                )
+            )
             ext_exec_dir = _validate_output_path(
                 cache_root / backend_id.value / ext_key,
                 label="backend_execution_dir",
@@ -2208,6 +2220,13 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             carry_model_kind=import_carry_kind,
             funding_settlement_hours=import_fund_hours,
             reconcile_target_weights=not (backend_id == BackendId.CRYPTO_PERP_NATIVE and resolved_strategy is not None),
+            verification_policy=VerificationPolicy(
+                close_liq_l2_cutoff_before_session_end=(import_val_src == "mark_price"),
+                require_full_liquidation=(import_val_src == "mark_price"),
+                allow_l2_same_ts_stepping=(backend_id == BackendId.NAUTILUS and resolved_strategy is not None),
+                allow_expiry_settlement=True,
+            ),
+            protected=protected,
         )
         if (
             not import_res.ok or import_res.record is None

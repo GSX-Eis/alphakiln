@@ -438,7 +438,7 @@ def test_c3_isolated_vs_cross_and_cross_venue_isolation(tmp_path: Path) -> None:
     bad_fills = rec_iso.fills.to_pylist() + [{
         "fill_id": "liq-close-999999", "timestamp_utc": _ts(f"{_S0}T08:00:00Z"),
         "instrument_id": "BTCUSDT.BINANCE", "side": "SELL", "qty": 100.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0,
-        "leg_id": None, "spread_group_id": None,
+        "leg_id": None, "spread_group_id": None, "fill_kind": "liquidation_close",
     }]
     bad_fills.sort(key=lambda r: (r["timestamp_utc"], r["fill_id"]))
     bad_dp = pa.Table.from_pylist([{"session_date": _S0, "instrument_id": "ALTUSDT.BINANCE", "qty": 0.0}, {"session_date": _S0, "instrument_id": "BTCUSDT.BINANCE", "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"])
@@ -1272,7 +1272,7 @@ def test_nere3185_cb2_pre_entry_mark_extrema_not_reused_by_funding(tmp_path: Pat
         tmp_path / "forged_liq",
         fills=pa.Table.from_pylist([
             {"fill_id": "f-000001", "timestamp_utc": t_open, "instrument_id": _C, "side": "BUY", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
-            {"fill_id": "liq-close-000002", "timestamp_utc": t_fund, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+            {"fill_id": "liq-close-000002", "timestamp_utc": t_fund, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "liquidation_close"},
         ], schema=TABLE_SCHEMAS["fills"]),
         daily_positions=pa.Table.from_pylist([{"session_date": _S0, "instrument_id": _C, "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"]),
         equity=pa.Table.from_pylist([{"timestamp_utc": _ts(f"{_S1}T00:00:00Z"), "session_date": _S0, "equity": 1_000.0 + f_amt - 5.0, "pnl": f_amt - 5.0}], schema=TABLE_SCHEMAS["equity"]),
@@ -2298,7 +2298,7 @@ def test_nere3239_i2_midnight_dual_counterexamples_and_cb5_bidirectional(tmp_pat
         tmp_path / "rec_add_liq",
         fills=pa.Table.from_pylist([
             {"fill_id": "f-000001", "timestamp_utc": t0, "instrument_id": _C, "side": "BUY", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "gA"},
-            {"fill_id": "liq-close-000002", "timestamp_utc": t_safe, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 99.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+            {"fill_id": "liq-close-000002", "timestamp_utc": t_safe, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 99.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "liquidation_close"},
         ], schema=TABLE_SCHEMAS["fills"]),
         daily_positions=pa.Table.from_pylist([{"session_date": _S0, "instrument_id": _C, "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"]),
         equity=pa.Table.from_pylist([
@@ -2464,9 +2464,9 @@ def test_nere3239_i5_same_ns_three_groups_ioc_limit_and_cli_gates(tmp_path: Path
     rec_path = next(a["path"] for a in r_explicit["artifacts"] if a["artifact_type"] == "execution_record")
     assert read_execution_record(rec_path).fills.num_rows == 1
 
-    # Adapter runner_source_sha256 covers both engine.py and strategy.py.
+    # Adapter runner_source_sha256 covers engine.py, strategy.py, _l2_stream.py, and _slippage.py.
     adp = CryptoPerpNativeBackendAdapter()
-    assert {p.name for p in adp.runner_source_paths()} == {"engine.py", "strategy.py"}
+    assert {p.name for p in adp.runner_source_paths()} == {"engine.py", "strategy.py", "_l2_stream.py", "_slippage.py"}
     assert len(adp.runner_source_sha256()) == 64
 
 

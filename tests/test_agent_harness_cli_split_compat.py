@@ -17,7 +17,7 @@ def test_cli_legacy_imports() -> None:
         "main build_parser HarnessResult "
         "_utc_now _tail _write_json _safe_read_json _resolve_repo_relative_path "
         "_bound_result_metrics _output_dir _success_result _failure_result _complete_result "
-        "_fake_result _kill_process_group _build_extra_metrics _classify_subprocess_failure "
+        "_fake_result _build_extra_metrics _classify_subprocess_failure "
         "_run_subprocess _run_subprocess_body _resolve_args_output_root _common_artifacts "
         "_strip_log_prefix _extract_neutralized_input_warnings _coerce_signature_float "
         "_build_backtest_signature _compact_benchmark_report "

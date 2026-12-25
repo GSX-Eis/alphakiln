@@ -37,16 +37,12 @@ from tools.remote.manifest import (
     sha256_file, write_result_bundle,
 )
 from tools.remote.path_mapper import DEFAULT_PATH_FLAGS, RemotePathMapper
+from utils.process_control import SAFE_HOST_ENV_KEYS
 
 LEASE_FILE, COMPLETE_MARKER, FAILED_MARKER, CANCELLED_MARKER = "lease.json", "COMPLETE", "FAILED", "CANCELLED"
 STAGING_DB_RELPATH, DEFAULT_CLAIM_LOCK_TTL_SEC, EMPTY_LOCK_GRACE_SEC = "staging/captured_outputs.duckdb", 30.0, 0.5
 _HARNESS_COMMANDS: frozenset[str] = frozenset({
     "single-factor-analysis", "time-series-analysis", "factor-synthesis", "parent-factor-screen",
-})
-_SAFE_HOST_ENV_KEYS: frozenset[str] = frozenset({
-    "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME",
-    "VIRTUAL_ENV", "CONDA_PREFIX", "SYSTEMROOT", "COMSPEC", "PATHEXT", "SSL_CERT_FILE", "SSL_CERT_DIR",
-    "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
 })
 
 
@@ -383,7 +379,7 @@ def _build_target_command(command: str, rewritten_argv: Sequence[str], workspace
 def _build_job_env(
     spec: JobSpec, *, workspace_dir: Path, snapshot_stage: Path | None, output_dir: Path, snap_manifest: SnapshotManifest | None,
 ) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k in _SAFE_HOST_ENV_KEYS}
+    env = {k: v for k, v in os.environ.items() if k in SAFE_HOST_ENV_KEYS}
     env["PYTHONPATH"], env["QUANT_REMOTE_STRICT"] = str(workspace_dir), "1"
     staging_db = output_dir / STAGING_DB_RELPATH
     staging_db.parent.mkdir(parents=True, exist_ok=True)

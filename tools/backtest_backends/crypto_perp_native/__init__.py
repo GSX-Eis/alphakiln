@@ -1,14 +1,14 @@
 """In-process deterministic USDT-margined linear perpetual backtest backend."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-import hashlib
 from pathlib import Path
 from typing import Any
+from tools.backtest_backends.registry import compute_runner_source_sha256
 from tools.backtest_backends.strategy_loader import ResolvedStrategy, resolve_strategy
 from utils.contracts.execution_record import BackendId
 
 _CRYPTO_PERP_DIR = Path(__file__).resolve().parent
+_BACKENDS_DIR = _CRYPTO_PERP_DIR.parent
 STRATEGIES_DIR = _CRYPTO_PERP_DIR / "strategies"
 _STRATEGIES_PKG_PREFIX = "tools.backtest_backends.crypto_perp_native.strategies."
 
@@ -35,20 +35,15 @@ def resolve_crypto_perp_strategy(
 class CryptoPerpNativeBackendAdapter:
     """In-process adapter registered under ``BackendId.CRYPTO_PERP_NATIVE``."""
     backend_id, implemented, in_process = BackendId.CRYPTO_PERP_NATIVE, True, True
-    def lockfile_path(self) -> Path: return _CRYPTO_PERP_DIR.parents[2] / "pyproject.toml"
     def runner_source_path(self) -> Path: return _CRYPTO_PERP_DIR / "engine.py"
-    def runner_source_paths(self) -> tuple[Path, ...]: return (_CRYPTO_PERP_DIR / "engine.py", _CRYPTO_PERP_DIR / "strategy.py")
-    def runner_source_sha256(self) -> str:
-        h = hashlib.sha256()
-        for p in self.runner_source_paths():
-            h.update(f"{p.name}\0".encode("utf-8"))
-            h.update(p.read_bytes())
-            h.update(b"\0")
-        return h.hexdigest()
-    def prepare_job(self, job_dir: Path, run_spec: Mapping[str, Any], inputs: Mapping[str, Any]) -> None: del job_dir, run_spec, inputs
-    def build_command(self, env_dir: Path, job_dir: Path) -> Sequence[str]:
-        from tools.backtest_backends.registry import BacktestBackendError
-        raise BacktestBackendError("crypto_perp_native runs in-process and does not use an isolated subprocess")
+    def runner_source_paths(self) -> tuple[Path, ...]:
+        return (
+            _CRYPTO_PERP_DIR / "engine.py",
+            _CRYPTO_PERP_DIR / "strategy.py",
+            _BACKENDS_DIR / "_l2_stream.py",
+            _BACKENDS_DIR / "_slippage.py",
+        )
+    def runner_source_sha256(self) -> str: return compute_runner_source_sha256(self)
 
 
 from tools.backtest_backends.crypto_perp_native.engine import (  # noqa: E402

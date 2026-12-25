@@ -150,8 +150,13 @@ def _build_events(
     timeline: dict[str, dict[str, list[tuple[int, str, float | None]]]] = {}
     liq_fill_groups: dict[tuple[str, int, str], list[tuple[str, bool]]] = {}
 
-    for fid, inst, side, sg, ts_ns, qty, px, mult, fee, sess in zip(
-        fills["fill_id"].to_pylist(), fills["instrument_id"].to_pylist(), fills["side"].to_pylist(),
+    fill_kinds = (
+        fills["fill_kind"].to_pylist()
+        if "fill_kind" in fills.column_names
+        else [None] * fills.num_rows
+    )
+    for fid, fkind, inst, side, sg, ts_ns, qty, px, mult, fee, sess in zip(
+        fills["fill_id"].to_pylist(), fill_kinds, fills["instrument_id"].to_pylist(), fills["side"].to_pylist(),
         fills["spread_group_id"].to_pylist(), fill_ts, fills["qty"].to_pylist(), fills["price"].to_pylist(),
         fills["multiplier"].to_pylist(), fills["fee"].to_pylist(), fill_sessions,
     ):
@@ -160,7 +165,8 @@ def _build_events(
             raise ExecutionRecordError(f"fills.qty: must be >= 0, got {qty!r}")
         sign = 1.0 if side.upper() == "BUY" else -1.0
         sq = sign * qty_f
-        is_liq, liq_full_flat = fid.startswith("liq-"), False
+        is_liq = (fkind in ("liquidation_close", "liquidation_open")) if fkind is not None else fid.startswith("liq-")
+        liq_full_flat = False
         # Event key priority: fills.spread_group_id > pre-liquidation ownership check > explicit fill_event_map > round-trip.
         if sg is not None and sg.strip():
             eid = sg.strip()

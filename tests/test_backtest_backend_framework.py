@@ -343,3 +343,59 @@ def test_adapter_contract_parametrized(fake_setup: Any, backend_kind: str | Back
                           lockfile_sha256=sha256_file(target.lockfile_path()), runner_source_sha256=sha256_file(target.runner_source_path()))
     res = _run(target, exec_dir, env_root)
     assert res.ok and res.run_key == key and res.metadata is not None
+
+
+def test_nere3272_protocol_split_and_unified_cache_digest_invalidation(tmp_path: Path) -> None:
+    """NERE-3272 Spec-First #3: adapter protocols split cleanly and 1-byte source edits invalidate unified run_key."""
+    from tools.backtest_backends import (
+        BacktestBackendError, InProcessBackendAdapter, SubprocessBackendAdapter,
+        compute_adapter_run_key, compute_runner_source_sha256,
+    )
+    from tools.backtest_backends.crypto_perp_native import CryptoPerpNativeBackendAdapter
+    from tools.backtest_backends.nautilus.adapter import NautilusBackendAdapter
+
+    cp_adp = CryptoPerpNativeBackendAdapter()
+    na_adp = NautilusBackendAdapter()
+    assert isinstance(cp_adp, InProcessBackendAdapter)
+    assert not isinstance(cp_adp, SubprocessBackendAdapter)
+    assert not hasattr(cp_adp, "build_command")
+    assert isinstance(na_adp, SubprocessBackendAdapter)
+    assert not isinstance(na_adp, InProcessBackendAdapter)
+    with pytest.raises(BacktestBackendError, match="in-process"):
+        launch_backend(
+            cp_adp, execution_dir=tmp_path / "exec_cp",
+            bundle_hash=_HEX_A, snapshot_manifest_sha256=_HEX_B, run_spec={"mode": "ok"},
+        )
+
+    # Copy all 4 runner_source_paths into tmp_path and mutate 1 byte of each to verify unified run_key invalidation.
+    src_copies: dict[str, Path] = {}
+    for orig in cp_adp.runner_source_paths():
+        dst = tmp_path / orig.name
+        dst.write_bytes(orig.read_bytes())
+        src_copies[orig.name] = dst
+    assert set(src_copies) == {"engine.py", "strategy.py", "_l2_stream.py", "_slippage.py"}
+
+    class _CopyAdapter:
+        backend_id, implemented, in_process = BackendId.CRYPTO_PERP_NATIVE, True, True
+        def runner_source_path(self) -> Path: return src_copies["engine.py"]
+        def runner_source_paths(self) -> tuple[Path, ...]:
+            return tuple(src_copies[n] for n in ("engine.py", "strategy.py", "_l2_stream.py", "_slippage.py"))
+
+    copy_adp = _CopyAdapter()
+    base_sha = compute_runner_source_sha256(copy_adp)
+    assert base_sha == cp_adp.runner_source_sha256()
+    base_key = compute_adapter_run_key(
+        copy_adp, bundle_hash=_HEX_A, snapshot_manifest_sha256=_HEX_B,
+        run_spec={"mode": "ok"}, lockfile_sha256=_HEX_C,
+    )
+    for target_name in ("_l2_stream.py", "_slippage.py", "strategy.py", "engine.py"):
+        orig_bytes = src_copies[target_name].read_bytes()
+        try:
+            src_copies[target_name].write_bytes(orig_bytes + b"\n")
+            new_key = compute_adapter_run_key(
+                copy_adp, bundle_hash=_HEX_A, snapshot_manifest_sha256=_HEX_B,
+                run_spec={"mode": "ok"}, lockfile_sha256=_HEX_C,
+            )
+            assert new_key != base_key, f"1-byte edit to {target_name} failed to invalidate run_key"
+        finally:
+            src_copies[target_name].write_bytes(orig_bytes)

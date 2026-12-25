@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from tools.agent_harness import metrics_parsers, run_result
 from tools.agent_harness.result_content import validate_bound_content
 from tools.agent_harness._json_io import _safe_read_json as _safe_read_json
 from utils.contracts.execution_result import backtest_metric_errors
+from utils.process_control import kill_process_group
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = PACKAGE_ROOT
@@ -650,21 +650,6 @@ def _fake_result(
     )
 
 
-def _kill_process_group(pgid: int) -> None:
-    """Kill the entire process group by PGID."""
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (OSError, ProcessLookupError):
-        pass
-    import time
-
-    time.sleep(0.5)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
-        pass
-
-
 def _build_extra_metrics(
     success_metrics_builder, stdout: str, stderr: str
 ) -> Dict[str, Any]:
@@ -793,7 +778,7 @@ def _run_subprocess_body(
             list(command), popen.returncode, stdout, stderr
         )
     except subprocess.TimeoutExpired:
-        _kill_process_group(popen.pid)
+        kill_process_group(popen.pid)
         stdout, stderr = "", ""
         try:
             stdout, stderr = popen.communicate(timeout=5)
@@ -818,7 +803,7 @@ def _run_subprocess_body(
         )
 
     except BaseException:
-        _kill_process_group(popen.pid)
+        kill_process_group(popen.pid)
         try:
             popen.communicate(timeout=5)
         except BaseException:

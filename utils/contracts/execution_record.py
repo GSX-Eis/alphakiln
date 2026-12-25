@@ -43,6 +43,9 @@ IMPORT_VERDICT_FILENAME = "import_verdict.json"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALID_SIDES = frozenset({"buy", "sell", "BUY", "SELL"})
+FILL_KINDS: frozenset[str] = frozenset({
+    "regular", "liquidation_close", "liquidation_open", "expiry_settlement",
+})
 CASHFLOW_KINDS: frozenset[str] = frozenset({
     "funding", "dividend", "borrow_fee", "gas", "liquidation", "interest", "other",
 })
@@ -74,6 +77,7 @@ TABLE_SCHEMAS: dict[str, pa.Schema] = {
         pa.field("qty", pa.float64(), False), pa.field("price", pa.float64(), False),
         pa.field("multiplier", pa.float64(), False), pa.field("fee", pa.float64(), False),
         pa.field("leg_id", pa.string(), True), pa.field("spread_group_id", pa.string(), True),
+        pa.field("fill_kind", pa.string(), True),
     ]),
     "daily_positions": pa.schema([
         pa.field("session_date", pa.string(), False), pa.field("instrument_id", pa.string(), False),
@@ -223,6 +227,8 @@ def _validate_table(table: pa.Table, name: str) -> pa.Table:
             raise ExecutionRecordError(f"{name}.{col_name}: duplicate column name")
         seen.add(col_name)
     schema = TABLE_SCHEMAS[name]
+    if name == "fills" and "fill_kind" not in table.column_names:
+        table = table.append_column("fill_kind", pa.nulls(table.num_rows, type=pa.string()))
     if missing := [f"{name}.{f.name}" for f in schema if f.name not in table.column_names]:
         raise ExecutionRecordError(f"{name}: missing required column(s): {missing}")
     for f in schema:
@@ -256,6 +262,8 @@ def _validate_table(table: pa.Table, name: str) -> pa.Table:
         mult = canonical["multiplier"].to_numpy(zero_copy_only=False)
         if len(mult) and bool(np.any(mult <= 0.0)):
             raise ExecutionRecordError("fills.multiplier: must be strictly > 0")
+        if bad_fk := [k for k in canonical["fill_kind"].to_pylist() if k is not None and k not in FILL_KINDS]:
+            raise ExecutionRecordError(f"fills.fill_kind: invalid fill_kind {bad_fk[0]!r}")
     elif name == "daily_positions":
         dates, insts = _validate_dates(canonical["session_date"], name), _check_nonempty(canonical["instrument_id"], "daily_positions.instrument_id")
         if len(set(zip(dates, insts))) != len(dates):
