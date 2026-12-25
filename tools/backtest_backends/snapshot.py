@@ -4,9 +4,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-import json, os, shutil, stat, tempfile
+import hmac, json, os, secrets, stat, tempfile
 from numbers import Integral
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -16,14 +16,16 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
-from targets._contracts.normalization import DeployTargetError, TARGET_ARTIFACT_INTEGRITY_FAILED
+from targets._contracts.normalization import (
+    DEPLOY_MANIFEST_FILENAME, DeployTargetError, TARGET_ARTIFACT_INTEGRITY_FAILED,
+)
 from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
 from targets.signal_export.schema import (
     SIGNAL_EXPORT_SCHEMA_VERSION_V2, SIGNAL_EXPORT_TARGET_ID,
     resolve_slot_calendar_hash, validate_instruments_for_market_profile, validate_market_identity_mapping,
 )
 from tools.backtest_backends.registry import BacktestBackendError
-from tools.remote.contracts import ContractValidationError, SnapshotFileEntry, SnapshotManifest
+from tools.remote.contracts import ContractValidationError, SnapshotFileEntry, SnapshotManifest, validate_relative_path
 from tools.remote.manifest import (
     canonical_json_sha256, compute_manifest_content_sha256, read_snapshot_manifest, sha256_file, write_snapshot_manifest,
 )
@@ -38,6 +40,10 @@ from utils.market_db.errors import MarketDbProfileError
 from utils.market_db.storage import _read_sidecar, market_db_sidecar_path
 from utils.market_db.validation import (
     market_db_calendar_bounds, validate_market_db_calendar, validate_market_db_metadata,
+)
+from utils.protected_paths import (
+    cleanup_owned_tree_at, mkdir_temp_at, open_anchored_dir, read_file_at,
+    verify_file_digest_at, verify_owned_tree_at,
 )
 from utils.slots import SlotConfig
 from utils.time_axis import BarSchedule, Frequency
@@ -589,26 +595,147 @@ def _load_verified_contract_bars(
         raise SnapshotExportError(f"Market DB read-only identity verification failed: {exc}") from exc
 
 
-def _publish_staged_snapshot(stage_dir: Path, job_dir: Path, snap_dir: Path) -> None:
-    job_dir.mkdir(parents=True, exist_ok=True)
-    sibling = Path(tempfile.mkdtemp(prefix=".snapshot_publish_", dir=str(job_dir)))
-    backup: Path | None = None
+def _open_verified_snapshot_at(
+    job_fd: int, snap_name: str, *, protected: Sequence[Path],
+) -> tuple[int, tuple[int, int], frozenset[str]] | None:
+    """Open existing *snap_name* under *job_fd* and verify full manifest + on-disk digests before swap."""
     try:
-        shutil.copytree(stage_dir, sibling, dirs_exist_ok=True, symlinks=False)
-        if snap_dir.exists():
-            backup = Path(tempfile.mkdtemp(prefix=".snapshot_backup_", dir=str(job_dir)))
-            backup.rmdir()
-            os.replace(snap_dir, backup)
-        try:
-            os.replace(sibling, snap_dir)
-        except OSError:
-            if backup is not None and backup.exists() and not snap_dir.exists():
-                os.replace(backup, snap_dir)
+        snap_fd = os.open(snap_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=job_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: {exc}") from exc
+    try:
+        sst = os.fstat(snap_fd)
+        snap_id = (sst.st_dev, sst.st_ino)
+        if not os.listdir(snap_fd):
+            verify_owned_tree_at(job_fd, snap_name, allowed_relpaths=frozenset(), protected=protected, label="existing_snapshot", child_fd=snap_fd, expected_id=snap_id)
+            return snap_fd, snap_id, frozenset()
+        manifest_name = next((n for n in (MANIFEST_FILENAME, DEPLOY_MANIFEST_FILENAME) if _exists_at(snap_fd, n)), None)
+        if manifest_name is None:
+            raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: missing manifest")
+        data = json.loads(read_file_at(snap_fd, manifest_name, protected=protected, label=manifest_name).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: invalid manifest")
+        if manifest_name == MANIFEST_FILENAME:
+            manifest = SnapshotManifest.from_dict(data)
+            raw_no_hash = {k: v for k, v in data.items() if k != "content_sha256"}
+            if not hmac.compare_digest(manifest.content_sha256, compute_manifest_content_sha256(manifest)) or not hmac.compare_digest(
+                manifest.content_sha256, canonical_json_sha256(raw_no_hash),
+            ):
+                raise SnapshotExportError(f"Refusing to replace snapshot {snap_name}: manifest content_sha256 mismatch")
+            entries = [(e.relpath, e.size_bytes, e.sha256) for e in manifest.files]
+        else:
+            if not data.get("manifest_hash"):
+                raise SnapshotExportError(f"Refusing to replace unowned directory {snap_name}: missing manifest_hash")
+            entries = [(e.path, e.size_bytes, e.sha256) for e in DeployArtifactManifest.from_mapping(data).artifacts]
+        for raw_rel, size_bytes, sha256_hex in entries:
+            rel = validate_relative_path(raw_rel, error_cls=ContractValidationError)
+            verify_file_digest_at(snap_fd, rel, expected_size=size_bytes, expected_sha256=sha256_hex, protected=protected, label="existing_snapshot")
+        allowed = frozenset({manifest_name, *(raw_rel for raw_rel, _, _ in entries)})
+        verify_owned_tree_at(job_fd, snap_name, allowed_relpaths=allowed, protected=protected, label="existing_snapshot", child_fd=snap_fd, expected_id=snap_id)
+        return snap_fd, snap_id, allowed
+    except (SnapshotExportError, ContractValidationError, DeployTargetError, OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        os.close(snap_fd)
+        if isinstance(exc, SnapshotExportError):
             raise
-    finally:
-        for p in (sibling, backup):
-            if p is not None and p.exists():
-                shutil.rmtree(p, ignore_errors=True)
+        raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: {exc}") from exc
+
+
+def _exists_at(dir_fd: int, name: str) -> bool:
+    try: os.stat(name, dir_fd=dir_fd, follow_symlinks=False); return True
+    except FileNotFoundError: return False
+
+
+def _collect_stage_relpaths(stage_dir: Path) -> frozenset[str]:
+    rels: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(stage_dir, topdown=True, followlinks=False):
+        rel_parent = Path(dirpath).relative_to(stage_dir)
+        if any((Path(dirpath) / d).is_symlink() for d in dirnames):
+            raise ValueError(f"Refusing symlink directory inside staged snapshot: {dirpath}")
+        for fname in filenames:
+            if not stat.S_ISREG((Path(dirpath) / fname).lstat().st_mode):
+                raise ValueError(f"Refusing non-regular entry inside staged snapshot: {fname!r}")
+            rels.add((rel_parent / fname).as_posix() if str(rel_parent) != "." else fname)
+    return frozenset(rels)
+
+
+def _copy_stage_into_fd(stage_dir: Path, dst_fd: int, relpaths: frozenset[str]) -> None:
+    dir_flags, read_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    src_root_fd = os.open(stage_dir, dir_flags)
+    try:
+        for rel in sorted(relpaths):
+            parts = PurePosixPath(rel).parts
+            s_fds, d_fds, r_fd, w_fd = [src_root_fd], [dst_fd], None, None
+            try:
+                for seg in parts[:-1]:
+                    s_fds.append(os.open(seg, dir_flags, dir_fd=s_fds[-1]))
+                    try: os.mkdir(seg, 0o755, dir_fd=d_fds[-1])
+                    except FileExistsError: pass
+                    d_fds.append(os.open(seg, dir_flags, dir_fd=d_fds[-1]))
+                pre = os.stat(parts[-1], dir_fd=s_fds[-1], follow_symlinks=False)
+                if not stat.S_ISREG(pre.st_mode): raise ValueError(f"Staged snapshot entry is not a regular file: {rel!r}")
+                r_fd = os.open(parts[-1], read_flags, dir_fd=s_fds[-1])
+                rst = os.fstat(r_fd)
+                if not stat.S_ISREG(rst.st_mode) or (rst.st_dev, rst.st_ino) != (pre.st_dev, pre.st_ino):
+                    raise ValueError(f"Staged snapshot entry changed during copy: {rel!r}")
+                w_fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=d_fds[-1])
+                while chunk := os.read(r_fd, 1 << 20):
+                    view, written = memoryview(chunk), 0
+                    while written < len(chunk): written += os.write(w_fd, view[written:])
+            finally:
+                for fd in (w_fd, r_fd, *reversed(d_fds[1:]), *reversed(s_fds[1:])):
+                    if fd is not None: os.close(fd)
+    finally: os.close(src_root_fd)
+
+
+def _publish_staged_snapshot(
+    stage_dir: Path, job_dir: Path, snap_dir: Path,
+    *, stage_relpaths: frozenset[str] | None = None, protected: Sequence[Path] = (),
+) -> None:
+    try:
+        relpaths = _collect_stage_relpaths(stage_dir) if stage_relpaths is None else stage_relpaths
+        with open_anchored_dir(job_dir, protected=protected, label="snapshot_job_dir", create=True) as (job_fd, _, _):
+            sibling_name, sibling_fd, sibling_id = mkdir_temp_at(job_fd, ".snapshot_publish_", label="snapshot_sibling")
+            backup_name = backup_fd = backup_id = old_relpaths = None
+            backup_moved = sibling_moved = False
+            try:
+                _copy_stage_into_fd(stage_dir, sibling_fd, relpaths)
+                if (verified_old := _open_verified_snapshot_at(job_fd, snap_dir.name, protected=protected)) is not None:
+                    backup_fd, backup_id, old_relpaths = verified_old
+                    backup_name = next((c for _ in range(64) if not _exists_at(job_fd, c := f".snapshot_backup_{secrets.token_hex(6)}")), None)
+                    if backup_name is None: raise ValueError("Could not allocate unique snapshot backup name")
+                    pst = os.stat(snap_dir.name, dir_fd=job_fd, follow_symlinks=False)
+                    if (pst.st_dev, pst.st_ino) != backup_id: raise ValueError(f"Snapshot directory drifted before swap: {snap_dir.name!r}")
+                    os.rename(snap_dir.name, backup_name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                    backup_moved = True
+                try:
+                    sst = os.stat(sibling_name, dir_fd=job_fd, follow_symlinks=False)
+                    if (sst.st_dev, sst.st_ino) != sibling_id: raise ValueError(f"Staged snapshot drifted before publish: {sibling_name!r}")
+                    os.rename(sibling_name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                    sibling_moved = True
+                except OSError:
+                    if backup_moved and backup_name is not None and backup_id is not None:
+                        try:
+                            bst = os.stat(backup_name, dir_fd=job_fd, follow_symlinks=False)
+                            if (bst.st_dev, bst.st_ino) == backup_id:
+                                os.rename(backup_name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                                backup_moved, backup_name = False, None
+                        except OSError: pass
+                    raise
+            finally:
+                try:
+                    if not sibling_moved:
+                        cleanup_owned_tree_at(job_fd, sibling_name, allowed_relpaths=relpaths, protected=protected, label="snapshot_sibling", child_fd=sibling_fd, expected_id=sibling_id)
+                finally: os.close(sibling_fd)
+                try:
+                    if backup_moved and backup_name is not None and old_relpaths is not None:
+                        cleanup_owned_tree_at(job_fd, backup_name, allowed_relpaths=old_relpaths, protected=protected, label="snapshot_backup", child_fd=backup_fd, expected_id=backup_id)
+                finally:
+                    if backup_fd is not None: os.close(backup_fd)
+    except SnapshotExportError: raise
+    except (OSError, ValueError) as exc:
+        raise SnapshotExportError(f"Snapshot publish failed safety check: {exc}") from exc
 
 
 def compute_stable_snapshot_sha256(manifest: SnapshotManifest) -> str:
@@ -647,6 +774,7 @@ def export_backtest_snapshot(
     tables: Sequence[str] | None = None, view: str | None = None,
     aux_tables: Mapping[str, str | pd.DataFrame] | Sequence[str] | None = None,
     cutoff_utc: str | datetime | pd.Timestamp | None = None,
+    protected: Sequence[Path] = (),
 ) -> BacktestSnapshotResult:
     """Export concrete-contract Parquet bars, optional aux tables, and manifest to <execution_dir>/job/snapshot/."""
     _, job_dir, snap_dir = _validate_execution_dir(execution_dir)
@@ -710,11 +838,12 @@ def export_backtest_snapshot(
                 new_pit = {**manifest.pit_metadata, "table_price_scales": {**(manifest.pit_metadata.get("table_price_scales") or {}), l2_name: "raw"}}
                 draft = replace(manifest, files=tuple(sorted((*manifest.files, l2_entry), key=lambda e: e.table)), tables={**manifest.tables, l2_name: l2_meta}, pit_metadata=new_pit)
                 write_snapshot_manifest(stage_dir / MANIFEST_FILENAME, replace(draft, content_sha256=compute_manifest_content_sha256(draft)))
-            read_snapshot_manifest(stage_dir / MANIFEST_FILENAME, verify_hash=True, root_dir=stage_dir)
+            staged_manifest = read_snapshot_manifest(stage_dir / MANIFEST_FILENAME, verify_hash=True, root_dir=stage_dir)
         except (ContractValidationError, MarketDbProfileError, OSError, ValueError) as exc:
             raise SnapshotExportError(f"Snapshot export failed: {exc}") from exc
         _validate_execution_dir(execution_dir)
-        _publish_staged_snapshot(stage_dir, job_dir, snap_dir)
+        stage_relpaths = frozenset({MANIFEST_FILENAME, *(entry.relpath for entry in staged_manifest.files)})
+        _publish_staged_snapshot(stage_dir, job_dir, snap_dir, stage_relpaths=stage_relpaths, protected=protected)
 
     verified = read_backtest_snapshot_manifest(snap_dir)
     resolve_backtest_snapshot_tables(verified.tables)
