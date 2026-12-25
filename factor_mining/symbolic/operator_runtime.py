@@ -997,115 +997,6 @@ def _aggregate_intraday_feature_series(work, grouped, spec):
     return series.rename(feature_name)
 """
 
-RUNTIME_NAMESPACE_SOURCE = r"""
-
-def runtime_namespace(features, dates, codes, in_pool=None):
-    namespace = globals().copy()
-    namespace.update(
-        {
-            "features": features,
-            "dates": dates,
-            "codes": codes,
-            "in_pool": in_pool,
-            "add": lambda a, b: a + b,
-            "sub": lambda a, b: a - b,
-            "mul": lambda a, b: a * b,
-            "div": lambda a, b: safe_div(a, b),
-            "neg": lambda a: neg(a),
-            "abs": lambda a: a.abs() if isinstance(a, pd.Series) else abs(a),
-            "log": lambda a: log(a),
-            "sqrt": lambda a: sqrt(a),
-            "sign": lambda a: sign(a),
-            "exp": lambda a: exp(a),
-            "floor": lambda a: floor(a),
-            "inv": lambda a: inv(a),
-            "element_max": lambda a, b: element_max(a, b),
-            "element_min": lambda a, b: element_min(a, b),
-            "power": lambda a, b: power(a, b),
-            "pow": lambda a, b: pow(a, b),
-            "clip": lambda a, limit: clip(a, limit),
-            "winsorize": lambda a, limit: winsorize(a, limit, dates) if in_pool is None else _winsorize_in_pool(a, limit, dates, in_pool),
-            "cs_rank": lambda a: cs_rank(a, dates, in_pool=in_pool),
-            "cs_zscore": lambda a: cs_zscore(a, dates, in_pool=in_pool),
-            "cs_demean": lambda a: cs_demean(a, dates, in_pool=in_pool),
-            "cs_scale": lambda a: cs_scale(a, dates, in_pool=in_pool),
-            "cs_quantile": lambda a: cs_quantile(a, dates, in_pool=in_pool),
-            "cs_mean": lambda a: cs_mean(a, dates, in_pool=in_pool),
-            "cs_std": lambda a: cs_std(a, dates, in_pool=in_pool),
-            "cs_skew": lambda a: cs_skew(a, dates, in_pool=in_pool),
-            "cs_kurt": lambda a: cs_kurt(a, dates, in_pool=in_pool),
-            "cs_max": lambda a: cs_max(a, dates, in_pool=in_pool),
-            "cs_min": lambda a: cs_min(a, dates, in_pool=in_pool),
-            "cs_median": lambda a: cs_median(a, dates, in_pool=in_pool),
-            "cs_scale_to": lambda a, target: cs_scale_to(a, target, dates, in_pool=in_pool),
-            "delay": lambda a, w: delay(a, w, codes),
-            "delta": lambda a, w: delta(a, w, codes),
-            "pct_change": lambda a, w: pct_change(a, w, codes),
-            "ts_pctchange": lambda a, w: ts_pctchange(a, w, codes),
-            "ts_mean": lambda a, w: ts_mean(a, w, codes),
-            "ts_median": lambda a, w: ts_median(a, w, codes),
-            "ts_sum": lambda a, w: ts_sum(a, w, codes),
-            "ts_cumsum": lambda a, w: ts_cumsum(a, w, codes),
-            "ts_product": lambda a, w: ts_product(a, w, codes),
-            "prod": lambda a, w: prod(a, w, codes),
-            "ts_std": lambda a, w: ts_std(a, w, codes),
-            "ts_var": lambda a, w: ts_var(a, w, codes),
-            "ts_quantile": lambda a, w, q: ts_quantile(a, w, q, codes),
-            "percentile": lambda a, q, w: percentile(a, q, w, codes),
-            "ts_mad": lambda a, w: ts_mad(a, w, codes),
-            "ts_min": lambda a, w: ts_min(a, w, codes),
-            "ts_max": lambda a, w: ts_max(a, w, codes),
-            "ts_argmin": lambda a, w: ts_argmin(a, w, codes),
-            "ts_argmax": lambda a, w: ts_argmax(a, w, codes),
-            "highday": lambda a, w: highday(a, w, codes),
-            "lowday": lambda a, w: lowday(a, w, codes),
-            "ts_rank": lambda a, w: ts_rank(a, w, codes),
-            "ts_zscore": lambda a, w: ts_zscore(a, w, codes),
-            "ts_iqr": lambda a, w: ts_iqr(a, w, codes),
-            "ts_cv": lambda a, w: ts_cv(a, w, codes),
-            "ts_skew": lambda a, w: ts_skew(a, w, codes),
-            "ts_kurt": lambda a, w: ts_kurt(a, w, codes),
-            "ts_autocorr": lambda a, w: ts_autocorr(a, w, codes),
-            "ts_slope": lambda a, w: ts_slope(a, w, codes),
-            "decay_linear": lambda a, w: decay_linear(a, w, codes),
-            "decaylinear": lambda a, w: decaylinear(a, w, codes),
-            "ema": lambda a, w: ema(a, w, codes),
-            "wma": lambda a, w: wma(a, w, codes),
-            "sma": lambda a, w, m: sma(a, w, m, codes),
-            "ts_corr": lambda a, b, w: ts_corr(a, b, w, codes),
-            "ts_cov": lambda a, b, w: ts_cov(a, b, w, codes),
-            "ts_covariance": lambda a, b, w: ts_covariance(a, b, w, codes),
-            "ts_beta": lambda a, b, w: ts_beta(a, b, w, codes),
-            "ts_residual": lambda a, b, w: ts_residual(a, b, w, codes),
-            "sequence": lambda w: sequence(w, codes),
-            "regbeta": lambda a, b, w: regbeta(a, b, w, codes),
-            "regresi": lambda a, b, w: regresi(a, b, w, codes),
-            "rsi": lambda a, w: rsi(a, w, codes),
-            "macd": lambda a, short, long: macd(a, short, long, codes),
-            "bb_middle": lambda a, w: bb_middle(a, w, codes),
-            "bb_upper": lambda a, w: bb_upper(a, w, codes),
-            "bb_lower": lambda a, w: bb_lower(a, w, codes),
-            "gt": lambda a, b: gt(a, b),
-            "ge": lambda a, b: ge(a, b),
-            "lt": lambda a, b: lt(a, b),
-            "le": lambda a, b: le(a, b),
-            "eq": lambda a, b: eq(a, b),
-            "ne": lambda a, b: ne(a, b),
-            "logical_and": lambda a, b: logical_and(a, b),
-            "logical_or": lambda a, b: logical_or(a, b),
-            "where": lambda c, a, b: where(c, a, b),
-            "filter": lambda a, c: filter(a, c),
-            "count": lambda c, w: count(c, w, codes),
-            "sum_if": lambda a, w, c: sum_if(a, w, c, codes),
-            "sumif": lambda a, w, c: sumif(a, w, c, codes),
-            "neutralize_size": lambda a: neutralize_size(a, features, dates, in_pool=in_pool),
-            "neutralize_styles": lambda a: neutralize_styles(a, features, dates, in_pool=in_pool),
-            "__builtins__": {},
-        }
-    )
-    return namespace
-"""
-
 _RUNTIME_OPERATOR_BINDINGS = {
     "add": "lambda a, b: a + b",
     "sub": "lambda a, b: a - b",
@@ -1242,14 +1133,10 @@ def runtime_source_for_operators(operator_names: set[str]) -> str:
     return "\n\n".join(blocks)
 
 
-def runtime_namespace_source_for_operators(operator_names: set[str]) -> str:
-    """Return a namespace factory containing only operators used by one expression."""
-    unknown = set(operator_names) - set(_RUNTIME_OPERATOR_BINDINGS)
-    if unknown:
-        raise ValueError(f"Unknown symbolic runtime operators: {sorted(unknown)}")
+def _build_runtime_namespace_source(operator_names) -> str:
     bindings = "\n".join(
         f"            {name!r}: {_RUNTIME_OPERATOR_BINDINGS[name]},"
-        for name in sorted(operator_names)
+        for name in operator_names
     )
     return f"""def runtime_namespace(features, dates, codes, in_pool=None):
     namespace = globals().copy()
@@ -1264,6 +1151,17 @@ def runtime_namespace_source_for_operators(operator_names: set[str]) -> str:
         }}
     )
     return namespace"""
+
+
+def runtime_namespace_source_for_operators(operator_names: set[str]) -> str:
+    """Return a namespace factory containing only operators used by one expression."""
+    unknown = set(operator_names) - set(_RUNTIME_OPERATOR_BINDINGS)
+    if unknown:
+        raise ValueError(f"Unknown symbolic runtime operators: {sorted(unknown)}")
+    return _build_runtime_namespace_source(sorted(operator_names))
+
+
+RUNTIME_NAMESPACE_SOURCE = _build_runtime_namespace_source(_RUNTIME_OPERATOR_BINDINGS)
 
 
 _RUNTIME_GLOBALS: dict = {}

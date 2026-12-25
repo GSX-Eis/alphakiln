@@ -998,10 +998,22 @@ def run_vectorbt_backtest(
             )
             try:
                 price_wide = pricing.unstack(level="asset")
-            except Exception:
+            except (KeyError, ValueError, TypeError):
                 price_reset = pricing.reset_index()
-                price_reset.columns = ["asset", "date", "close"]
-                price_wide = price_wide.pivot(
+                if price_reset.shape[1] != 3:
+                    raise ValueError(
+                        f"pricing fallback requires 2-level index + value column, got {price_reset.shape[1]} columns"
+                    )
+                c0, c1 = str(price_reset.columns[0]), str(price_reset.columns[1])
+                date_first = c0 in {"date", "datetime", "timestamp"} or (
+                    c1 not in {"date", "datetime", "timestamp"}
+                    and pd.api.types.is_datetime64_any_dtype(price_reset.iloc[:, 0])
+                    and not pd.api.types.is_datetime64_any_dtype(price_reset.iloc[:, 1])
+                )
+                price_reset.columns = (
+                    ["date", "asset", "close"] if date_first else ["asset", "date", "close"]
+                )
+                price_wide = price_reset.pivot(
                     index="date", columns="asset", values="close"
                 )
             price_wide.index = pd.to_datetime(price_wide.index)
@@ -1503,9 +1515,7 @@ def run_vectorbt_backtest(
         raise
     except Exception as e:
         synth.logger.error(f"[VectorBT] Top-K回测异常: {e}")
-        import traceback
-
-        traceback.print_exc()
+        raise
 
 
 def expected_backtest_trials_for_synthesizer(

@@ -237,3 +237,35 @@ def test_warm_start_equivalence_with_sample_weight():
         np.testing.assert_allclose(
             cold[key]["score"], warm[key]["score"], rtol=1e-4, atol=1e-5
         )
+
+
+def test_nere3265_import_qlib_linear_model_preserves_global_rng_state():
+    """NERE-3265 TD-P1-16: importing qlib_linear_model must not mutate global numpy/stdlib RNG state."""
+    import random
+
+    np.random.seed(98765)
+    random.seed(98765)
+    _ = np.random.rand(3), random.random()
+    np_state_before = np.random.get_state()
+    py_state_before = random.getstate()
+    expected_np = np.random.rand(4)
+    expected_py = [random.random() for _ in range(3)]
+
+    np.random.set_state(np_state_before)
+    random.setstate(py_state_before)
+    reloaded = importlib.reload(_mod)
+    np_state_after = np.random.get_state()
+    py_state_after = random.getstate()
+
+    assert np_state_after[0] == np_state_before[0]
+    np.testing.assert_array_equal(np_state_after[1], np_state_before[1])
+    assert np_state_after[2:] == np_state_before[2:]
+    assert py_state_after == py_state_before
+    np.testing.assert_array_equal(np.random.rand(4), expected_np)
+    assert [random.random() for _ in range(3)] == expected_py
+
+    # Explicit set_random_seed remains callable and deterministic.
+    reloaded.set_random_seed(7)
+    a = (np.random.rand(), random.random())
+    reloaded.set_random_seed(7)
+    assert (np.random.rand(), random.random()) == a

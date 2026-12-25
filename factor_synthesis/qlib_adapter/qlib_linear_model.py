@@ -46,9 +46,6 @@ def set_random_seed(seed: int = 42):
     # import torch
     # torch.manual_seed(seed)
     # torch.cuda.manual_seed_all(seed)
-
-# 在模块加载时自动固定种子
-set_random_seed(42)
 # ==========================================================
 
 
