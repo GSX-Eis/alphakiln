@@ -21,11 +21,8 @@ from utils.bar_evaluation import BarEvaluationPreconditionError
 from utils.local_outputs import json_compatible
 from utils.market_factor import MarketFactorValueStore
 from utils.protected_paths import (
-    collect_protected_readonly_paths,
-    expand_db_sidecar_paths,
-    raw_output_root,
-    validate_output_path,
-    write_bytes_anchored,
+    collect_protected_readonly_paths, expand_db_sidecar_paths, raw_output_root,
+    require_anchored_io, validate_output_path, write_bytes_anchored,
 )
 
 
@@ -206,10 +203,22 @@ def _complete_backfill_anchored(
     result: HarnessResult, *, output_root: Path, json_out: str, protected: tuple[Path, ...],
 ) -> HarnessResult:
     encoded = (json.dumps(json_compatible(result.to_dict()), ensure_ascii=False, indent=2, default=str, allow_nan=False) + "\n").encode("utf-8")
-    for summary_path in runner._result_output_paths(result.output_dir, ""):
-        write_bytes_anchored(summary_path, encoded, protected=protected, label="summary_path", must_be_under=output_root)
-    if json_out:
-        write_bytes_anchored(json_out, encoded, protected=protected, label="--json-out")
+    try:
+        for summary_path in runner._result_output_paths(result.output_dir, ""):
+            write_bytes_anchored(summary_path, encoded, protected=protected, label="summary_path", must_be_under=output_root)
+        if json_out:
+            write_bytes_anchored(json_out, encoded, protected=protected, label="--json-out")
+    except (OSError, ValueError) as exc:
+        if result.ok:
+            failed = runner._failure_result(
+                action=result.action, output_dir=result.output_dir, run_id=result.run_id,
+                command=result.command, started_at=result.started_at, mode=result.mode,
+                reason="backfill_bar_neutralization_precondition_failed",
+                exit_code=runner.EXIT_PRECONDITION, metrics={"error": str(exc)}, artifacts=[],
+            )
+            failed.error["message"] = str(exc)
+            return failed
+        result.metrics = {**result.metrics, "receipt_write_error": str(exc)}
     return result
 
 
@@ -225,6 +234,7 @@ def _handle_backfill_bar_neutralization(args: argparse.Namespace) -> HarnessResu
         "run_id": run_id, "command": ["backfill-bar-neutralization"], "started_at": started_at,
     }
     try:
+        require_anchored_io("backfill-bar-neutralization")
         raw_out_root = raw_output_root(args.output_root, default_root=runner._default_output_root())
         raw_output_dir = runner._output_dir("backfill-bar-neutralization", raw_out_root, run_id)
         raw_pub_root = raw_output_dir / "bar_evaluations"

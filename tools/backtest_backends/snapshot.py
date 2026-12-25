@@ -4,9 +4,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-import json, os, shutil, stat, tempfile
+import json, os, secrets, stat, tempfile
 from numbers import Integral
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -39,7 +39,9 @@ from utils.market_db.storage import _read_sidecar, market_db_sidecar_path
 from utils.market_db.validation import (
     market_db_calendar_bounds, validate_market_db_calendar, validate_market_db_metadata,
 )
-from utils.protected_paths import open_anchored_dir, safe_cleanup_owned_tree
+from utils.protected_paths import (
+    cleanup_owned_tree_at, mkdir_temp_at, open_anchored_dir, read_file_at, verify_owned_tree_at,
+)
 from utils.slots import SlotConfig
 from utils.time_axis import BarSchedule, Frequency
 
@@ -590,71 +592,106 @@ def _load_verified_contract_bars(
         raise SnapshotExportError(f"Market DB read-only identity verification failed: {exc}") from exc
 
 
-def _owned_snapshot_relpaths(snap_dir: Path) -> frozenset[str]:
-    if snap_dir.is_symlink() or not snap_dir.is_dir():
-        raise SnapshotExportError(f"Existing snapshot path is not a real directory: {snap_dir}")
-    entries = list(snap_dir.iterdir())
-    if not entries:
-        return frozenset()
-    m_path = snap_dir / MANIFEST_FILENAME
-    if m_path.is_symlink() or not m_path.is_file() or not stat.S_ISREG(m_path.lstat().st_mode):
-        raise SnapshotExportError(f"Refusing to replace unowned snapshot directory without {MANIFEST_FILENAME}: {snap_dir}")
+def _owned_snapshot_relpaths_at(job_fd: int, snap_name: str, *, protected: Sequence[Path]) -> frozenset[str] | None:
+    snap_fd: int | None = None
     try:
-        manifest = read_snapshot_manifest(m_path, verify_hash=False, root_dir=snap_dir)
-    except (ContractValidationError, OSError, ValueError) as exc:
-        raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_dir}: {exc}") from exc
+        try:
+            snap_fd = os.open(snap_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=job_fd)
+        except FileNotFoundError:
+            return None
+        if not os.listdir(snap_fd):
+            return frozenset()
+        raw_manifest = read_file_at(snap_fd, MANIFEST_FILENAME, protected=protected, label=MANIFEST_FILENAME)
+        data = json.loads(raw_manifest.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: invalid manifest")
+        manifest = SnapshotManifest.from_dict(data)
+    except SnapshotExportError:
+        raise
+    except (ContractValidationError, OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: {exc}") from exc
+    finally:
+        if snap_fd is not None:
+            os.close(snap_fd)
     allowed = frozenset({MANIFEST_FILENAME, *(entry.relpath for entry in manifest.files)})
-    allowed_dirs = {anc.as_posix() for rel in allowed for anc in Path(rel).parents if anc.as_posix() not in ("", ".")}
-    for cur, dirs, files in os.walk(snap_dir, followlinks=False):
-        cur_p = Path(cur)
-        for name in dirs:
-            d = cur_p / name
-            rel = d.relative_to(snap_dir).as_posix()
-            if d.is_symlink() or rel not in allowed_dirs:
-                raise SnapshotExportError(f"Refusing to replace snapshot directory containing unowned subdir {rel!r}: {snap_dir}")
-        for name in files:
-            f = cur_p / name
-            rel = f.relative_to(snap_dir).as_posix()
-            if f.is_symlink() or not stat.S_ISREG(f.lstat().st_mode) or rel not in allowed:
-                raise SnapshotExportError(f"Refusing to replace snapshot directory containing unowned entry {rel!r}: {snap_dir}")
+    try:
+        verify_owned_tree_at(job_fd, snap_name, allowed_relpaths=allowed, protected=protected, label="existing_snapshot")
+    except ValueError as exc:
+        raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: {exc}") from exc
     return allowed
+
+
+def _copy_stage_into_fd(stage_dir: Path, dst_fd: int, relpaths: frozenset[str]) -> None:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    src_root_fd = os.open(stage_dir, dir_flags)
+    try:
+        for rel in sorted(relpaths):
+            parts = PurePosixPath(rel).parts
+            s_fds, d_fds, r_fd, w_fd = [src_root_fd], [dst_fd], None, None
+            try:
+                for seg in parts[:-1]:
+                    s_fds.append(os.open(seg, dir_flags, dir_fd=s_fds[-1]))
+                    try:
+                        os.mkdir(seg, 0o755, dir_fd=d_fds[-1])
+                    except FileExistsError:
+                        pass
+                    d_fds.append(os.open(seg, dir_flags, dir_fd=d_fds[-1]))
+                r_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=s_fds[-1])
+                if not stat.S_ISREG(os.fstat(r_fd).st_mode):
+                    raise ValueError(f"Staged snapshot entry is not a regular file: {rel!r}")
+                w_fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=d_fds[-1])
+                while chunk := os.read(r_fd, 1 << 20):
+                    view, written = memoryview(chunk), 0
+                    while written < len(chunk):
+                        written += os.write(w_fd, view[written:])
+            finally:
+                for fd in (w_fd, r_fd, *reversed(d_fds[1:]), *reversed(s_fds[1:])):
+                    if fd is not None:
+                        os.close(fd)
+    finally:
+        os.close(src_root_fd)
 
 
 def _publish_staged_snapshot(
     stage_dir: Path, job_dir: Path, snap_dir: Path, *, stage_relpaths: frozenset[str], protected: Sequence[Path] = (),
 ) -> None:
     try:
-        with open_anchored_dir(job_dir, protected=protected, label="snapshot_job_dir", create=True) as (job_fd, job_res, _):
-            sibling = Path(tempfile.mkdtemp(prefix=".snapshot_publish_", dir=str(job_res)))
-            backup: Path | None = None
-            old_relpaths: frozenset[str] | None = None
+        with open_anchored_dir(job_dir, protected=protected, label="snapshot_job_dir", create=True) as (job_fd, _, _):
+            sibling_name, sibling_fd = mkdir_temp_at(job_fd, ".snapshot_publish_", label="snapshot_sibling")
+            backup_name, old_relpaths, sibling_moved = None, None, False
             try:
-                shutil.copytree(stage_dir, sibling, dirs_exist_ok=True, symlinks=False)
-                if os.path.lexists(snap_dir):
-                    old_relpaths = _owned_snapshot_relpaths(snap_dir)
-                    # Pre-verify ownership before moving existing snapshot out of place.
-                    backup = Path(tempfile.mkdtemp(prefix=".snapshot_backup_", dir=str(job_res)))
-                    os.rmdir(backup.name, dir_fd=job_fd)
-                    os.replace(snap_dir.name, backup.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                _copy_stage_into_fd(stage_dir, sibling_fd, stage_relpaths)
+                os.close(sibling_fd); sibling_fd = None
+                old_relpaths = _owned_snapshot_relpaths_at(job_fd, snap_dir.name, protected=protected)
+                if old_relpaths is not None:
+                    for _ in range(64):
+                        cand = f".snapshot_backup_{secrets.token_hex(6)}"
+                        try:
+                            os.stat(cand, dir_fd=job_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            backup_name = cand; break
+                    if backup_name is None:
+                        raise ValueError("Could not allocate unique snapshot backup name")
+                    os.rename(snap_dir.name, backup_name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
                 try:
-                    os.replace(sibling.name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                    os.rename(sibling_name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                    sibling_moved = True
                 except OSError:
-                    if backup is not None and os.path.lexists(backup) and not os.path.lexists(snap_dir):
-                        os.replace(backup.name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                    if backup_name is not None:
+                        try:
+                            os.rename(backup_name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                            backup_name = None
+                        except OSError:
+                            pass
                     raise
             finally:
-                if os.path.lexists(sibling):
-                    safe_cleanup_owned_tree(
-                        sibling, controlled_root=job_res, protected=protected,
-                        allowed_relpaths=stage_relpaths, label="snapshot_sibling",
-                    )
-                if backup is not None and os.path.lexists(backup):
-                    assert old_relpaths is not None
-                    safe_cleanup_owned_tree(
-                        backup, controlled_root=job_res, protected=protected,
-                        allowed_relpaths=old_relpaths, label="snapshot_backup",
-                    )
-    except ValueError as exc:
+                if sibling_fd is not None:
+                    os.close(sibling_fd)
+                if not sibling_moved:
+                    cleanup_owned_tree_at(job_fd, sibling_name, allowed_relpaths=stage_relpaths, protected=protected, label="snapshot_sibling")
+                if backup_name is not None and old_relpaths is not None:
+                    cleanup_owned_tree_at(job_fd, backup_name, allowed_relpaths=old_relpaths, protected=protected, label="snapshot_backup")
+    except (OSError, ValueError) as exc:
         raise SnapshotExportError(f"Snapshot publish failed safety check: {exc}") from exc
 
 

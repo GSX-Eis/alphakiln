@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-import hashlib, json, os, subprocess
+import hashlib, json, os, stat, subprocess
 from pathlib import Path
 from typing import Any
 
@@ -17,12 +17,15 @@ from utils.contracts.execution_record import (
 )
 from utils.file_lock import subprocess_lease_kwargs
 from utils.local_outputs import json_compatible, reserve_output_directory
-from utils.protected_paths import safe_cleanup_owned_dir, unlink_file_anchored, write_bytes_anchored
+from utils.protected_paths import (
+    cleanup_owned_tree_at, open_anchored_dir, read_file_at, verify_owned_tree_at, write_bytes_anchored,
+)
 
 EXIT_SUCCESS, EXIT_CONFIG_ERROR, EXIT_RUNTIME_ERROR = 0, 2, 3
 JOB_DIRNAME, RUN_SPEC_FILENAME = "job", "run_spec.json"
 RECORD_DIRNAME, RUN_META_FILENAME = "execution_record", "run_meta.json"
 _OWNED_RECORD_FILENAMES: frozenset[str] = frozenset({RECORD_METADATA_FILENAME, *(f"{name}.parquet" for name in TABLE_SCHEMAS)})
+_OWNED_META_KEYS: frozenset[str] = frozenset({"backend_id", "run_key", "record_dir", "calendar_id", "periods_per_year"})
 _SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = _SAFE_HOST_ENV_KEYS - frozenset({"VIRTUAL_ENV", "CONDA_PREFIX"})
 
 
@@ -118,6 +121,37 @@ def _try_reuse(
         return None
 
 
+def _cleanup_cached_artifacts(exec_dir: Path, *, protected: Sequence[Path]) -> None:
+    """Verify full cache ownership in one anchored dir_fd before removing any cached artifact."""
+    try:
+        with open_anchored_dir(exec_dir, protected=protected, label="execution_dir", create=False) as (exec_fd, _, _):
+            meta_id: tuple[int, int] | None = None
+            try:
+                mst = os.stat(RUN_META_FILENAME, dir_fd=exec_fd, follow_symlinks=False)
+                meta_id = (mst.st_dev, mst.st_ino)
+            except FileNotFoundError:
+                pass
+            if meta_id is not None:
+                meta = json.loads(read_file_at(exec_fd, RUN_META_FILENAME, protected=protected, label=RUN_META_FILENAME).decode("utf-8"))
+                if (
+                    not isinstance(meta, dict) or not set(meta).issubset(_OWNED_META_KEYS)
+                    or not isinstance(meta.get("backend_id"), str) or not isinstance(meta.get("run_key"), str)
+                    or not meta["run_key"].strip() or meta.get("record_dir") != RECORD_DIRNAME
+                ):
+                    raise ValueError(f"{RUN_META_FILENAME} does not match launcher cache contract")
+                BackendId(meta["backend_id"])
+            has_record = verify_owned_tree_at(exec_fd, RECORD_DIRNAME, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir")
+            if has_record:
+                cleanup_owned_tree_at(exec_fd, RECORD_DIRNAME, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir")
+            if meta_id is not None:
+                est = os.stat(RUN_META_FILENAME, dir_fd=exec_fd, follow_symlinks=False)
+                if not stat.S_ISREG(est.st_mode) or (est.st_dev, est.st_ino) != meta_id:
+                    raise ValueError(f"{RUN_META_FILENAME} drifted before unlink")
+                os.unlink(RUN_META_FILENAME, dir_fd=exec_fd)
+    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        raise ExecutionRecordError(f"Refusing unsafe cache cleanup under {exec_dir}: {exc}") from exc
+
+
 def launch_backend(
     backend: BackendId | str | BacktestBackendAdapter,
     *, execution_dir: str | Path, bundle_hash: str, snapshot_manifest_sha256: str,
@@ -156,16 +190,7 @@ def launch_backend(
                                      strategy_source_sha256=exp_src_sha, strategy_params_sha256=exp_params_sha)) is not None:
                 return LaunchResult(True, adapter.backend_id, EXIT_SUCCESS, run_key, True, reused[0], reused[1])
 
-            try:
-                if meta_path.exists() or meta_path.is_symlink():
-                    unlink_file_anchored(meta_path, controlled_root=exec_dir, protected=protected, label=RUN_META_FILENAME)
-                if record_dir.exists() or record_dir.is_symlink():
-                    safe_cleanup_owned_dir(
-                        record_dir, controlled_root=exec_dir, protected=protected,
-                        allowed_filenames=_OWNED_RECORD_FILENAMES, label="record_dir",
-                    )
-            except ValueError as exc:
-                raise ExecutionRecordError(f"Refusing unsafe cache cleanup under {exec_dir}: {exc}") from exc
+            _cleanup_cached_artifacts(exec_dir, protected=protected)
             job_dir.mkdir(parents=True, exist_ok=True)
             job_payload = {
                 "backend_id": adapter.backend_id.value, "run_key": run_key, "bundle_hash": bundle_hash,

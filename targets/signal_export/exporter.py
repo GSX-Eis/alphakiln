@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import math
 import os
-import shutil
 import stat
-import tempfile
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from io import BytesIO
@@ -17,10 +15,9 @@ import pandas as pd
 from factor_synthesis.strategy_bundle import (
     MANIFEST_FILENAME,
     StrategyBundle,
-    sha256_file,
 )
 from utils import file_lock
-from utils.protected_paths import open_anchored_dir, safe_cleanup_owned_dir
+from utils.protected_paths import cleanup_owned_tree_at, mkdir_temp_at, open_anchored_dir, read_file_at, write_file_at
 from targets._contracts.bundle_resolution import (
     StrategyBundleSource,
     resolve_verified_bundle_with_dir,
@@ -29,7 +26,6 @@ from targets._contracts.manifest import (
     DeployArtifactEntry,
     DeployArtifactManifest,
     verify_deploy_manifest,
-    write_deploy_manifest,
 )
 from targets._contracts.normalization import (
     DEPLOY_MANIFEST_FILENAME,
@@ -464,57 +460,39 @@ def export_signal_artifacts(
         for rel_name in managed_names:
             _validate_managed_destination(root, rel_name)
 
-        stage_dir = Path(tempfile.mkdtemp(prefix=f".{target_id}_stage_", dir=root))
-        backup_dir: Path | None = None
-        preserve_backup = False
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        stage_fd: int | None = None
-        backup_fd: int | None = None
+        stage_name = backup_name = stage_dir = backup_dir = stage_fd = backup_fd = None
+        preserve_backup, backed_up_symlinks = False, set()
         try:
+            stage_name, stage_fd = mkdir_temp_at(root_fd, f".{target_id}_stage_", label="signal_export_stage")
+            stage_dir = root / stage_name
             artifact_entries: list[DeployArtifactEntry] = []
+
+            def _stage_bytes(rel_name: str, data: bytes, artifact_type: str) -> None:
+                write_file_at(stage_fd, rel_name, data, mode=0o644, label=rel_name)
+                artifact_entries.append(DeployArtifactEntry(
+                    path=rel_name, sha256=sha256(data).hexdigest(), artifact_type=artifact_type, size_bytes=len(data),
+                ))
+
             if "parquet" in norm_formats:
-                staged_parquet = stage_dir / TARGET_POSITIONS_PARQUET_FILENAME
-                export_df.to_parquet(staged_parquet, index=False)
-                artifact_entries.append(
-                    DeployArtifactEntry(
-                        path=TARGET_POSITIONS_PARQUET_FILENAME,
-                        sha256=sha256_file(staged_parquet),
-                        artifact_type="target_positions_parquet",
-                        size_bytes=staged_parquet.stat().st_size,
-                    )
-                )
+                parquet_buf = BytesIO()
+                export_df.to_parquet(parquet_buf, index=False)
+                _stage_bytes(TARGET_POSITIONS_PARQUET_FILENAME, parquet_buf.getvalue(), "target_positions_parquet")
 
             if "jsonl" in norm_formats:
-                staged_jsonl = stage_dir / TARGET_POSITIONS_JSONL_FILENAME
                 pos_cols = [
                     *POSITION_BASE_OUTPUT_COLUMNS,
                     *(c for c in POSITION_OPTIONAL_COLUMNS if c in export_df.columns),
                 ]
-                staged_jsonl.write_text(
-                    format_jsonl(jsonl_position_records, pos_cols),
-                    encoding="utf-8",
-                )
-                artifact_entries.append(
-                    DeployArtifactEntry(
-                        path=TARGET_POSITIONS_JSONL_FILENAME,
-                        sha256=sha256_file(staged_jsonl),
-                        artifact_type="target_positions_jsonl",
-                        size_bytes=staged_jsonl.stat().st_size,
-                    )
+                _stage_bytes(
+                    TARGET_POSITIONS_JSONL_FILENAME,
+                    format_jsonl(jsonl_position_records, pos_cols).encode("utf-8"),
+                    "target_positions_jsonl",
                 )
 
-            staged_orders = stage_dir / TRADE_ORDERS_JSONL_FILENAME
-            staged_orders.write_text(
-                format_jsonl(trade_orders, ORDER_OUTPUT_COLUMNS),
-                encoding="utf-8",
-            )
-            artifact_entries.append(
-                DeployArtifactEntry(
-                    path=TRADE_ORDERS_JSONL_FILENAME,
-                    sha256=sha256_file(staged_orders),
-                    artifact_type="trade_orders_jsonl",
-                    size_bytes=staged_orders.stat().st_size,
-                )
+            _stage_bytes(
+                TRADE_ORDERS_JSONL_FILENAME,
+                format_jsonl(trade_orders, ORDER_OUTPUT_COLUMNS).encode("utf-8"),
+                "trade_orders_jsonl",
             )
 
             metadata: dict[str, Any] = {
@@ -554,19 +532,23 @@ def export_signal_artifacts(
                 artifacts=tuple(artifact_entries),
                 metadata=metadata,
             )
-            write_deploy_manifest(manifest, stage_dir)
+            write_file_at(stage_fd, DEPLOY_MANIFEST_FILENAME, manifest.to_json().encode("utf-8"), mode=0o644, label=DEPLOY_MANIFEST_FILENAME)
 
             publish_names = [entry.path for entry in manifest.artifacts] + [DEPLOY_MANIFEST_FILENAME]
-            backup_dir = Path(tempfile.mkdtemp(prefix=f".{target_id}_backup_", dir=root))
+            backup_name, backup_fd = mkdir_temp_at(root_fd, f".{target_id}_backup_", label="signal_export_backup")
+            backup_dir = root / backup_name
             backed_up: list[str] = []
             for rel_name in managed_names:
-                existing = root / rel_name
-                if existing.is_file() or existing.is_symlink():
-                    shutil.copy2(existing, backup_dir / rel_name, follow_symlinks=False)
-                    backed_up.append(rel_name)
-
-            stage_fd = os.open(stage_dir.name, dir_flags, dir_fd=root_fd)
-            backup_fd = os.open(backup_dir.name, dir_flags, dir_fd=root_fd)
+                try:
+                    st = os.stat(rel_name, dir_fd=root_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    os.symlink(os.readlink(rel_name, dir_fd=root_fd), rel_name, dir_fd=backup_fd)
+                    backed_up_symlinks.add(rel_name)
+                else:
+                    write_file_at(backup_fd, rel_name, read_file_at(root_fd, rel_name, label=rel_name), mode=0o644, label=rel_name)
+                backed_up.append(rel_name)
 
             def _replace_pinned(src_dir: Path, src_fd: int, rel_name: str) -> None:
                 if (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino) != root_id:
@@ -615,7 +597,7 @@ def export_signal_artifacts(
                                 rollback_errors.append(
                                     f"{DEPLOY_MANIFEST_FILENAME} withdraw: {unlink_exc}"
                                 )
-                if rollback_errors and any(backup_dir.iterdir()):
+                if rollback_errors and backup_fd is not None and bool(os.listdir(backup_fd)):
                     preserve_backup = True
                 rb_summary = "; ".join(rollback_errors)
                 if preserve_backup:
@@ -637,22 +619,27 @@ def export_signal_artifacts(
 
             object.__setattr__(verified_manifest, "_base_dir", root)
             return verified_manifest
+        except (OSError, ValueError) as exc:
+            raise DeployTargetError(f"Failed to stage deployment artifacts safely: {exc}", code=TARGET_ARTIFACT_INTEGRITY_FAILED) from exc
         finally:
-            if stage_fd is not None:
-                os.close(stage_fd)
-            if backup_fd is not None:
-                os.close(backup_fd)
             managed_set = frozenset(managed_names)
-            if os.path.lexists(stage_dir):
-                try:
-                    safe_cleanup_owned_dir(stage_dir, controlled_root=root, protected=(), allowed_filenames=managed_set, label="signal_export_stage")
-                except ValueError:
-                    pass
-            if backup_dir is not None and not preserve_backup and os.path.lexists(backup_dir):
-                try:
-                    safe_cleanup_owned_dir(backup_dir, controlled_root=root, protected=(), allowed_filenames=managed_set, label="signal_export_backup")
-                except ValueError:
-                    pass
+            if backup_fd is not None and not preserve_backup:
+                for sym_name in backed_up_symlinks:
+                    try:
+                        os.unlink(sym_name, dir_fd=backup_fd)
+                    except OSError:
+                        pass
+            for fd, name, keep, lbl in (
+                (stage_fd, stage_name, False, "signal_export_stage"),
+                (backup_fd, backup_name, preserve_backup, "signal_export_backup"),
+            ):
+                if fd is not None:
+                    os.close(fd)
+                if name is not None and not keep:
+                    try:
+                        cleanup_owned_tree_at(root_fd, name, allowed_relpaths=managed_set, label=lbl)
+                    except ValueError:
+                        pass
     finally:
         if locked and lock_fd is not None:
             try:
