@@ -562,7 +562,7 @@ def build_parser(
     bt.add_argument("--timeout-sec", type=float, default=None, help="External backend subprocess timeout in seconds (default 600.0)")
     bt.add_argument("--env-root", default=None, help="Override isolated backend environment root")
     bt.add_argument("--execution-dir", default="", help="Optional stable execution directory for cache/reuse")
-    bt.add_argument("--strategy-ref", default=None, help="Native Nautilus strategy '<module>:<Class>' inside tools/backtest_backends/nautilus/strategies/")
+    bt.add_argument("--strategy-ref", default=None, help="Native strategy '<module>:<Class>' (or whitelisted path) for --backend nautilus or --backend crypto_perp_native")
     bt.add_argument("--strategy-params", default=None, help="Optional JSON parameter file for --strategy-ref")
 
     benv = subparsers.add_parser("backend-env", help="Manage isolated external backtest backend environments")

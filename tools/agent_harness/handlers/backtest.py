@@ -1,7 +1,7 @@
 """Harness handlers for `backtest` and `backend-env` subcommands."""
 from __future__ import annotations
 
-import argparse, hashlib, json, math, os
+import argparse, hashlib, inspect, json, math, os
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import date
@@ -41,16 +41,13 @@ from tools.backtest_backends.launcher import (
     EXIT_CONFIG_ERROR, JOB_DIRNAME, RECORD_DIRNAME, RUN_META_FILENAME, FailureReason,
     _sha256_canonical_json, _try_reuse, compute_run_key, launch_backend,
 )
-from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, run_crypto_perp_backtest
+from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, CryptoPerpStrategy, resolve_crypto_perp_strategy, run_crypto_perp_backtest
 from tools.backtest_backends.nautilus.adapter import resolve_nautilus_strategy
 from tools.backtest_backends.registry import BacktestBackendError, get_backend
-from tools.backtest_backends.snapshot import BacktestSnapshotResult, export_backtest_snapshot
+from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_PIT_EVENTS, BacktestSnapshotResult, export_backtest_snapshot
 from tools.backtest_backends.strategy_loader import (
-    REDACTED_STRATEGY_PARAMS,
-    REDACTED_STRATEGY_PATH,
-    candidate_strategy_source_path,
-    redact_strategy_ref,
-    resolve_allowed_strategy_roots,
+    REDACTED_STRATEGY_PARAMS, REDACTED_STRATEGY_PATH, candidate_strategy_source_path,
+    load_strategy_class, load_strategy_params, redact_strategy_ref, resolve_allowed_strategy_roots,
 )
 from utils.contracts.execution_record import (
     IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, TABLE_SCHEMAS, BackendId, ExecutionRecordError,
@@ -203,16 +200,28 @@ def _redact_sensitive_text(text: str, sensitive_tokens: Sequence[str]) -> str:
     return out
 
 
-def _strategy_source_candidate(strategy_ref: Any, *, allowed_strategy_roots: Any = None) -> Path | None:
-    """Resolve candidate built-in or whitelisted external strategy source path read-only before validation."""
-    from tools.backtest_backends.nautilus import adapter as nautilus_adapter
+def _strategy_source_candidate(strategy_ref: Any, *, allowed_strategy_roots: Any = None, backend_hint: str | None = None) -> Path | None:
+    from tools.backtest_backends import crypto_perp_native as cp_mod
+    from tools.backtest_backends.nautilus import adapter as na_mod
 
-    return candidate_strategy_source_path(
-        strategy_ref,
-        builtin_dir=nautilus_adapter.STRATEGIES_DIR,
-        builtin_pkg_prefix="tools.backtest_backends.nautilus.strategies.",
-        allowed_strategy_roots=allowed_strategy_roots,
-    )
+    n_pair = (na_mod.STRATEGIES_DIR, "tools.backtest_backends.nautilus.strategies.")
+    c_pair = (cp_mod.STRATEGIES_DIR, "tools.backtest_backends.crypto_perp_native.strategies.")
+    pairs = (c_pair,) if backend_hint == BackendId.CRYPTO_PERP_NATIVE.value else ((n_pair,) if backend_hint == BackendId.NAUTILUS.value else (n_pair, c_pair))
+    for bdir, prefix in pairs:
+        if (cand := candidate_strategy_source_path(strategy_ref, builtin_dir=bdir, builtin_pkg_prefix=prefix, allowed_strategy_roots=allowed_strategy_roots)) is not None:
+            return cand
+    return None
+
+
+def _instantiate_crypto_perp_strategy(cls: type, params: Mapping[str, Any]) -> CryptoPerpStrategy:
+    ps = list(inspect.signature(cls.__init__).parameters.values())[1:]
+    accepts = any(p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in ps)
+    if not accepts and params:
+        raise BacktestBackendError(f"Strategy class {cls.__name__!r} does not accept strategy_params")
+    inst = cls(params) if accepts else cls()
+    if not isinstance(inst, CryptoPerpStrategy):
+        raise BacktestBackendError(f"Strategy class {cls.__name__!r} must instantiate CryptoPerpStrategy")
+    return inst
 
 
 def _write_json_anchored(
@@ -1073,11 +1082,15 @@ def _evaluate_backtest_gate(pm: Any, loss_summary: Any, gate_cfg: Mapping[str, f
         ("max_abs_weight_deviation", loss_summary.max_abs_deviation, lambda actual, limit: actual <= limit),
     )
     missing_ref_rows = int(getattr(loss_summary, "missing_reference_rows", 0) or 0)
+    loss_status = str(getattr(loss_summary, "status", "ok") or "ok")
     checks = []
     for key, actual, compare in specs:
         if key not in gate_cfg:
             continue
         limit = gate_cfg[key]
+        if key == "max_abs_weight_deviation" and loss_status == "not_applicable":
+            checks.append({"id": key, "passed": False, "actual": None, "threshold": limit, "reason": "target-weight reconciliation is not_applicable in event-driven mode"})
+            continue
         if key == "max_abs_weight_deviation" and missing_ref_rows > 0:
             reason = (
                 "no valid reconciliation samples"
@@ -1337,7 +1350,11 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             data_bindings,
             extra_readonly=(*binding_files, *_collect_market_db_readonly_paths(eff_market_db, data_bindings)),
         )
-        cand_strat_src = _strategy_source_candidate(strategy_ref_arg, allowed_strategy_roots=cfg_allowed_strategy_roots)
+        cand_strat_src = _strategy_source_candidate(
+            strategy_ref_arg,
+            allowed_strategy_roots=cfg_allowed_strategy_roots,
+            backend_hint=str(args.backend or cfg_bt.get("backend") or "") or None,
+        )
         if cand_strat_src is not None:
             _add_sensitive_paths(cand_strat_src)
         run_inputs = collect_protected_readonly_paths(
@@ -1477,11 +1494,11 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     "backtest.slippage_overrides is only supported for --backend crypto_perp_native",
                 )
             if strategy_ref_arg is not None or strategy_params_arg is not None:
-                if resolved_bid != BackendId.NAUTILUS:
+                if resolved_bid not in (BackendId.NAUTILUS, BackendId.CRYPTO_PERP_NATIVE):
                     return None, fail(
                         FailureReason.BACKEND_FAILED.value,
                         runner.EXIT_PRECONDITION,
-                        "--strategy-ref and --strategy-params are only supported for --backend nautilus",
+                        "--strategy-ref and --strategy-params are only supported for --backend nautilus or --backend crypto_perp_native",
                     )
                 if strategy_ref_arg is None:
                     return None, fail(
@@ -1489,10 +1506,24 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         runner.EXIT_PRECONDITION,
                         "--strategy-params requires --strategy-ref",
                     )
-                resolved = resolve_nautilus_strategy(
-                    strategy_ref_arg,
-                    strategy_params_arg,
-                    allowed_strategy_roots=cfg_allowed_strategy_roots,
+                if resolved_bid == BackendId.CRYPTO_PERP_NATIVE and "max_abs_weight_deviation" in gate_cfg:
+                    return None, fail(
+                        FailureReason.BACKEND_FAILED.value,
+                        runner.EXIT_PRECONDITION,
+                        "backtest.gate.max_abs_weight_deviation is not supported for --backend crypto_perp_native with --strategy-ref (I5 target-weight reconciliation is not_applicable)",
+                    )
+                resolved = (
+                    resolve_crypto_perp_strategy(
+                        strategy_ref_arg,
+                        strategy_params_arg,
+                        allowed_strategy_roots=cfg_allowed_strategy_roots,
+                    )
+                    if resolved_bid == BackendId.CRYPTO_PERP_NATIVE
+                    else resolve_nautilus_strategy(
+                        strategy_ref_arg,
+                        strategy_params_arg,
+                        allowed_strategy_roots=cfg_allowed_strategy_roots,
+                    )
                 )
                 if resolved.is_external:
                     _add_sensitive_paths(resolved.source_path)
@@ -1652,10 +1683,33 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                             metrics={"repair_command": env_chk.repair_command, "env_dir": str(env_chk.env_dir), "lockfile_sha256": env_chk.lockfile_sha256, "recorded_sha256": env_chk.recorded_sha256})
 
         aux_req = cfg_bt.get("aux_tables")
-        if aux_req is None and backend_id == BackendId.CRYPTO_PERP_NATIVE:
-            with open_market_db(db_ref, read_only=True, data_bindings=data_bindings) as (aux_conn, _, _):
-                avail_t = _main_tables(aux_conn)
-            aux_req = {r: r for r in _CRYPTO_AUX_ROLES if r in avail_t} or None
+        if backend_id == BackendId.CRYPTO_PERP_NATIVE:
+            if resolved_strategy is not None and explicit_ruleset is not None and explicit_ruleset.fill_model.kind != "l2_orderbook":
+                return fail(
+                    FailureReason.BACKEND_FAILED.value,
+                    runner.EXIT_PRECONDITION,
+                    f"crypto_perp_native --strategy-ref requires fill_model='l2_orderbook' (orderbook_l2), got {explicit_ruleset.fill_model.kind!r}",
+                )
+            if aux_req is None or resolved_strategy is not None:
+                with open_market_db(db_ref, read_only=True, data_bindings=data_bindings) as (aux_conn, _, _):
+                    avail_t = _main_tables(aux_conn)
+                cp_roles = (*_CRYPTO_AUX_ROLES, SNAPSHOT_ROLE_PIT_EVENTS) if resolved_strategy is not None else _CRYPTO_AUX_ROLES
+                if aux_req is None:
+                    aux_req = {r: r for r in cp_roles if r in avail_t} or None
+                elif isinstance(aux_req, Mapping):
+                    merged_aux = dict(aux_req)
+                    present = {str(k).strip() for k in merged_aux if isinstance(k, str)}
+                    for r in cp_roles:
+                        if r not in present and r in avail_t:
+                            merged_aux[r] = r
+                    aux_req = merged_aux
+                elif isinstance(aux_req, Sequence) and not isinstance(aux_req, (str, bytes)):
+                    merged_list = list(aux_req)
+                    present = {str(k).strip() for k in merged_list if isinstance(k, str)}
+                    for r in cp_roles:
+                        if r not in present and r in avail_t:
+                            merged_list.append(r)
+                    aux_req = merged_list
         elif backend_id == BackendId.NAUTILUS and nautilus_ruleset is not None and nautilus_ruleset.fill_model.kind == "l2_orderbook":
             if aux_req is None:
                 aux_req = {"orderbook_l2": "orderbook_l2"}
@@ -1684,7 +1738,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             )
         snap_bars_df, snap_bar_sids, snap_exact_bars = _load_snapshot_bars_and_validate_signals(
             snap, sig_df, resolved_slot, sig_manifest.frequency,
-            allow_missing_bars=(backend_id in (BackendId.NAUTILUS, BackendId.CRYPTO_PERP_NATIVE) and resolved_strategy is None),
+            allow_missing_bars=(backend_id == BackendId.CRYPTO_PERP_NATIVE or (backend_id == BackendId.NAUTILUS and resolved_strategy is None)),
         )
         canonical_specs = {
             cid: {
@@ -1786,14 +1840,31 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 default_maintenance_margin_rate=futures_cfg.maintenance_margin_rate if futures_cfg.maintenance_margin_rate is not None else 0.05,
             )
             run_spec.update({**asdict(cp_cfg), "rules_sha256": explicit_rules_sha})
+            if resolved_strategy is not None:
+                run_spec["strategy_ref"] = resolved_strategy.strategy_ref
+                run_spec["strategy_source_sha256"] = resolved_strategy.source_sha256
+                if resolved_strategy.params_sha256 is not None:
+                    run_spec["strategy_params_sha256"] = resolved_strategy.params_sha256
+                pit_shas = sorted(
+                    str(info["sha256"]) for info in snap.manifest.tables.values()
+                    if isinstance(info, Mapping) and info.get("role") == SNAPSHOT_ROLE_PIT_EVENTS and info.get("sha256")
+                )
+                if pit_shas:
+                    run_spec["pit_events_sha256"] = pit_shas[0]
             config_sha = _sha256_canonical_json(run_spec)
-            run_key = compute_run_key(bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec, lockfile_sha256=hashlib.sha256(b"crypto_perp_native").hexdigest(), runner_source_sha256=sha256_file(adapter.runner_source_path()))
+            cp_runner_sha = adapter.runner_source_sha256() if hasattr(adapter, "runner_source_sha256") else sha256_file(adapter.runner_source_path())
+            run_key = compute_run_key(bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec, lockfile_sha256=hashlib.sha256(b"crypto_perp_native").hexdigest(), runner_source_sha256=cp_runner_sha)
             exec_dir = _validate_output_path(cache_root / backend_id.value / run_key, label="backend_execution_dir", protected=protected, must_be_under=cache_root)
             with reserve_output_directory(exec_dir, overwrite=True):
                 diag_p = exec_dir / _NAUTILUS_DIAGNOSTICS_FILENAME
                 if (exec_dir / RECORD_DIRNAME).is_symlink() or (exec_dir / RUN_META_FILENAME).is_symlink() or diag_p.is_symlink():
                     raise ExecutionRecordError(f"Refusing to touch symlinked execution path under {exec_dir}")
-                cached = _try_reuse(exec_dir, backend_id=backend_id, run_key=run_key, bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha)
+                cached = _try_reuse(
+                    exec_dir, backend_id=backend_id, run_key=run_key, bundle_hash=sig_manifest.bundle_hash,
+                    snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha,
+                    strategy_source_sha256=resolved_strategy.source_sha256 if resolved_strategy is not None else None,
+                    strategy_params_sha256=resolved_strategy.params_sha256 if resolved_strategy is not None else None,
+                )
                 if cached is not None and not diag_p.is_file():
                     cached = None
                 if cached is not None:
@@ -1808,10 +1879,18 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                             allowed_filenames=_OWNED_RECORD_FILENAMES,
                             label="record_dir",
                         )
+                    strat_inst: CryptoPerpStrategy | None = None
+                    if resolved_strategy is not None:
+                        strat_cls = load_strategy_class(resolved_strategy, expected_sha256=resolved_strategy.source_sha256, base_class=CryptoPerpStrategy)
+                        strat_params = load_strategy_params(resolved_strategy, expected_sha256=resolved_strategy.params_sha256)
+                        strat_inst = _instantiate_crypto_perp_strategy(strat_cls, strat_params)
                     cp_res = run_crypto_perp_backtest(
                         record_dir=rec_out, snapshot_dir=snap, signal_pack=pack_dir, slot=resolved_slot, contract_specs=contract_specs,
                         rules=explicit_ruleset, config=cp_cfg, bundle_hash=sig_manifest.bundle_hash, signal_file_sha256=signal_sha,
                         snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha, diagnostics_path=diag_p,
+                        strategy=strat_inst,
+                        strategy_source_sha256=resolved_strategy.source_sha256 if resolved_strategy is not None else None,
+                        strategy_params_sha256=resolved_strategy.params_sha256 if resolved_strategy is not None else None,
                     )
                     _write_json_anchored(
                         exec_dir / RUN_META_FILENAME,
@@ -2088,6 +2167,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             l2_reference_price=import_l2_reference_price,
             carry_model_kind=import_carry_kind,
             funding_settlement_hours=import_fund_hours,
+            reconcile_target_weights=not (backend_id == BackendId.CRYPTO_PERP_NATIVE and resolved_strategy is not None),
         )
         if (
             not import_res.ok or import_res.record is None
