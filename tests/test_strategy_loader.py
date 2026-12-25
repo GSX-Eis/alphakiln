@@ -341,6 +341,53 @@ def test_p0_1_missing_dir_fd_primitives_fails_closed(
         sl.resolve_strategy("fd_strat:FdStrat", builtin_dir=builtin)
 
 
+def test_p0_1_auth_and_load_never_call_path_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1 (R2): Authorization, narrowing, strategy loading, and params opening use raw lexical dir_fd without Path.resolve()."""
+    builtin, root_a = tmp_path / "builtin", tmp_path / "root_a"
+    sub = root_a / "sub"
+    builtin.mkdir()
+    src = _write_ext_strategy(sub / "no_resolve.py", "NoResolve", "NR")
+    pdir = tmp_path / "pdir"
+    pdir.mkdir()
+    pfile = pdir / "p.json"
+    pfile.write_text('{"k": 42}', encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(pdir)
+    (sub / "sym_leaf.py").symlink_to(src)
+
+    # On macOS, also exercise /var or /tmp system alias parity against /private/{var,tmp}
+    op_root_str = str(root_a)
+    if sys.platform == "darwin":
+        for prefix in ("/private/var/", "/private/tmp/", "/private/etc/"):
+            if op_root_str.startswith(prefix):
+                op_root_str = op_root_str[len("/private") :]
+                break
+    monkeypatch.setenv(sl.OPERATOR_STRATEGY_ROOTS_ENV, op_root_str)
+
+    def _forbid_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        raise AssertionError("Path.resolve() must not be called in strategy auth/load path")
+
+    monkeypatch.setattr(Path, "resolve", _forbid_resolve)
+
+    narrowed = sl.resolve_allowed_strategy_roots([str(sub)])
+    assert narrowed == (sub,)
+
+    r_mod = sl.resolve_strategy("no_resolve:NoResolve", pfile, builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
+    r_abs = sl.resolve_strategy(f"{src}:NoResolve", pfile, builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
+    assert r_mod.source_sha256 == r_abs.source_sha256 == hashlib.sha256(src.read_bytes()).hexdigest()
+    assert r_mod.params_sha256 == hashlib.sha256(pfile.read_bytes()).hexdigest()
+    assert sl.load_strategy_class(r_mod).MARKER == "NR"
+    assert sl.load_strategy_params(r_mod) == {"k": 42}
+
+    # Symlink parent on params and symlink leaf on strategy still rejected strictly via dir_fd O_NOFOLLOW
+    with pytest.raises(BacktestBackendError, match="symlink not allowed"):
+        sl.resolve_strategy("no_resolve:NoResolve", link_dir / "p.json", builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
+    with pytest.raises(BacktestBackendError, match="symlink not allowed"):
+        sl.resolve_strategy("sym_leaf:NoResolve", builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
+
+
 # ---------------------------------------------------------------------------
 # Spec-First #4: Anti-Leak Redaction in Command Echo, Diagnostics & Public Artifacts
 # ---------------------------------------------------------------------------
