@@ -1,4 +1,22 @@
-"""Synthetic multi-event perpetual hedge reference strategy for crypto_perp_native."""
+"""Synthetic multi-event perpetual hedge reference strategy for crypto_perp_native.
+
+Execution contracts:
+- Intentional single-leg vs committed hedge (``hedge_intended``): a group is hedged iff a distinct
+  ``hedge_instrument`` is resolved and ``hedge_ratio > 0``. When ``hedge_intended`` is True, hedge
+  entry failures (unknown instrument, missing quote, zero fill, or partial fill below the
+  step-quantized target) abort before entry or immediately unwind primary + any partial hedge via
+  ``reduce_only=True``, retrying once per subsequent ``on_step`` against live ``group_qtys`` if a
+  close order is rejected or partially filled.
+- 24/7 midnight liquidation boundary (``00:00:00Z``): on continuous 24/7 calendars (``UTC_24X7`` /
+  ``BINANCE_UTC``), session ``D`` close-out liquidations invoke ``on_liquidation`` at ``D+1 00:00Z``
+  with ``allow_orders=True`` (except on the final session or non-continuous session breaks where
+  ``allow_orders=False`` returns ``reject_reason="session_closed"``). Setting ``closing=True`` and
+  retaining any surviving counter-leg ensures automatic unwind on the next active step.
+- IOC ``limit_price`` contract: ``PerpContext.submit_order(..., limit_price=...)`` enforces
+  Immediate-Or-Cancel price caps (sweeping only qualifying L2 levels with partial fills allowed, or
+  returning ``"limit_price_no_fill"``). This strategy intentionally passes ``limit_price=None``
+  (market/aggressive sweep) so risk-reducing exits are never blocked by a price cap.
+"""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -10,6 +28,7 @@ from typing import Any
 from tools.backtest_backends.crypto_perp_native.strategy import (
     CryptoPerpStrategy, LiquidationEvent, PerpContext, PitEvent,
 )
+from utils.slots.contracts import quantize_qty_to_step
 
 _QTY_EPS, _NS_PER_HOUR = 1e-12, 3_600_000_000_000
 
@@ -50,7 +69,7 @@ def _causal_px(ctx: PerpContext, cid: str, side: str) -> float | None:
 class _GroupPos:
     primary_cid: str; primary_side: str; primary_qty: float; primary_entry: float; primary_mult: float
     hedge_cid: str | None; hedge_side: str | None; hedge_qty: float; hedge_entry: float; hedge_mult: float
-    expiry_ns: int | None; closing: bool = False
+    expiry_ns: int | None; hedge_intended: bool = False; closing: bool = False
 
 
 class MultiEventHedgeStrategy(CryptoPerpStrategy):
@@ -127,35 +146,64 @@ class MultiEventHedgeStrategy(CryptoPerpStrategy):
         p_qty = (ctx.initial_capital * alloc) / (p_px * p_spec.multiplier)
         if p_qty <= _QTY_EPS:
             return
-        res_p = ctx.submit_order(primary_cid, p_side, p_qty, leg_id="primary", spread_group_id=gid)
-        if res_p.filled_qty <= _QTY_EPS or res_p.avg_price <= 0.0:
-            return
         raw_h = ev.payload.get("hedge_instrument")
         hedge_cid = (str(raw_h).strip() if raw_h is not None and str(raw_h).strip() else self._hedge_cid)
+        hedge_intended = hedge_cid is not None and hedge_cid != primary_cid and self._hedge_ratio > 0.0
+        h_spec = None
         h_side: str | None = None
-        h_qty, h_entry, h_mult = 0.0, 0.0, 1.0
-        if hedge_cid is not None and hedge_cid != primary_cid and self._hedge_ratio > 0.0:
+        if hedge_intended:
+            assert hedge_cid is not None
             try:
                 h_spec = ctx.instrument_spec(hedge_cid)
             except KeyError:
-                h_spec = None
-            if h_spec is not None:
-                h_side = _opposite(p_side)
-                h_px = _causal_px(ctx, hedge_cid, h_side)
-                if h_px is not None:
-                    h_mult = h_spec.multiplier
-                    h_req = (res_p.filled_qty * res_p.avg_price * p_spec.multiplier * self._hedge_ratio) / (h_px * h_mult)
-                    if h_req > _QTY_EPS:
-                        res_h = ctx.submit_order(hedge_cid, h_side, h_req, leg_id="hedge", spread_group_id=gid)
-                        if res_h.filled_qty > _QTY_EPS and res_h.avg_price > 0.0:
-                            h_qty, h_entry = res_h.filled_qty, res_h.avg_price
+                return
+            h_side = _opposite(p_side)
+            if _causal_px(ctx, hedge_cid, h_side) is None:
+                return
+        res_p = ctx.submit_order(primary_cid, p_side, p_qty, leg_id="primary", spread_group_id=gid)
+        if res_p.filled_qty <= _QTY_EPS or res_p.avg_price <= 0.0:
+            return
+        live_p = abs(ctx.position(primary_cid).group_qtys.get(gid, 0.0))
+        if live_p <= _QTY_EPS:
+            return
+        h_qty, h_entry, h_mult = 0.0, 0.0, 1.0
+        if hedge_intended:
+            assert hedge_cid is not None and h_spec is not None and h_side is not None
+            h_mult = h_spec.multiplier
+            h_px = _causal_px(ctx, hedge_cid, h_side)
+            h_req, h_target = 0.0, 0.0
+            if h_px is not None:
+                h_req = (res_p.filled_qty * res_p.avg_price * p_spec.multiplier * self._hedge_ratio) / (h_px * h_mult)
+                h_target = (
+                    float(quantize_qty_to_step(h_req, h_spec.qty_step, rounding="floor"))
+                    if h_spec.qty_step > 0.0 else h_req
+                )
+            res_h = (
+                ctx.submit_order(hedge_cid, h_side, h_req, leg_id="hedge", spread_group_id=gid)
+                if (h_px is not None and h_target > _QTY_EPS) else None
+            )
+            live_h = abs(ctx.position(hedge_cid).group_qtys.get(gid, 0.0))
+            hedge_ok = (
+                res_h is not None and res_h.filled_qty > _QTY_EPS and res_h.avg_price > 0.0
+                and res_h.filled_qty + _QTY_EPS >= h_target and live_h + _QTY_EPS >= h_target
+            )
+            if not hedge_ok:
+                self._active[gid] = _GroupPos(
+                    primary_cid, p_side, live_p, res_p.avg_price, p_spec.multiplier,
+                    hedge_cid, h_side, live_h, (res_h.avg_price if (res_h is not None and live_h > _QTY_EPS) else 0.0),
+                    h_mult, None, hedge_intended=True, closing=True,
+                )
+                self._close_group(ctx, gid)
+                return
+            assert res_h is not None
+            h_qty, h_entry = live_h, res_h.avg_price
         expiry_ns = (ctx.ts_ns + hold_ns) if hold_ns > 0 else None
         if expiry_ns is not None:
             ctx.schedule_timer(expiry_ns)
         self._active[gid] = _GroupPos(
-            primary_cid, p_side, res_p.filled_qty, res_p.avg_price, p_spec.multiplier,
-            hedge_cid if h_qty > _QTY_EPS else None, h_side if h_qty > _QTY_EPS else None,
-            h_qty, h_entry, h_mult, expiry_ns,
+            primary_cid, p_side, live_p, res_p.avg_price, p_spec.multiplier,
+            hedge_cid if hedge_intended else None, h_side if hedge_intended else None,
+            h_qty, h_entry, h_mult, expiry_ns, hedge_intended=hedge_intended,
         )
 
     def on_liquidation(self, ctx: PerpContext, event: LiquidationEvent) -> None:
@@ -179,8 +227,14 @@ class MultiEventHedgeStrategy(CryptoPerpStrategy):
     def on_step(self, ctx: PerpContext) -> None:
         for gid in sorted(list(self._active)):
             gp = self._active[gid]
+            gp.primary_qty = abs(ctx.position(gp.primary_cid).group_qtys.get(gid, 0.0))
+            if gp.hedge_cid is not None:
+                gp.hedge_qty = abs(ctx.position(gp.hedge_cid).group_qtys.get(gid, 0.0))
+            if gp.primary_qty <= _QTY_EPS and gp.hedge_qty <= _QTY_EPS:
+                self._active.pop(gid, None)
+                continue
             orphan = (gp.primary_qty <= _QTY_EPS and gp.hedge_qty > _QTY_EPS) or (
-                gp.hedge_cid is not None and gp.hedge_qty <= _QTY_EPS and gp.primary_qty > _QTY_EPS
+                gp.hedge_intended and gp.hedge_qty <= _QTY_EPS and gp.primary_qty > _QTY_EPS
             )
             expired = gp.expiry_ns is not None and ctx.ts_ns >= gp.expiry_ns
             if gp.closing or orphan or expired or self._stop_triggered(ctx, gp):

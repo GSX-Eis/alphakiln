@@ -846,3 +846,166 @@ def test_partial_exit_retries_on_next_book(tmp_path: Path, action: str) -> None:
         strategy=MultiEventHedgeStrategy({"hedge_instrument": _SYNH, "hold_hours": 0.0}),
     )
     assert read_execution_record(res.record_dir).daily_positions["qty"].to_pylist() == [0.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "no_hedge_quote",
+        "zero_hedge_fill",
+        "partial_hedge_fill",
+        "primary_unwind_rejected_then_retried",
+        "intentional_single_leg",
+    ],
+)
+def test_s4_i6_multi_event_hedge_orphan_protection_and_retries(tmp_path: Path, scenario: str) -> None:
+    """NERE-3266 (I6): strict hedge_intended separation, orphan unwind on no-quote/zero/partial hedge fill, and controlled retry after close rejection."""
+    day = "2026-03-10"
+    t0, t1, t2 = [_ts(f"{day}T{h:02d}:00:00Z") for h in (0, 4, 8)]
+    cids = [_SYNA, _SYNH]
+
+    if scenario == "no_hedge_quote":
+        # Direct strategy check: pre-open missing hedge quote aborts cleanly; post-open vanished quote unwinds primary.
+        from types import MappingProxyType
+        from tools.backtest_backends.crypto_perp_native.strategy import (
+            InstrumentView, OrderResult, PerpContext, PitEvent, PositionView,
+        )
+
+        for post_open_vanish in (False, True):
+            qtys: dict[str, dict[str, float]] = {_SYNA: {}, _SYNH: {}}
+            submits: list[tuple[str, str, float, bool]] = []
+            specs = {
+                c: InstrumentView(c, "BINANCE", 1.0, 0.001, 0.001, 10.0, 0.5, 0.1)
+                for c in cids
+            }
+
+            def _submit(cid: str, side: str, qty: float, *, leg_id: str | None = None,
+                        spread_group_id: str | None = None, reduce_only: bool = False,
+                        limit_price: float | None = None) -> OrderResult:
+                submits.append((cid, side, qty, reduce_only))
+                sign = 1.0 if side == "BUY" else -1.0
+                gid = spread_group_id or ""
+                qtys[cid][gid] = qtys[cid].get(gid, 0.0) + sign * qty
+                return OrderResult(qty, 100.0, 0.0, f"f{len(submits)}", None)
+
+            def _tob(cid: str) -> tuple[float | None, float | None]:
+                if cid == _SYNA:
+                    return (100.0, 100.0)
+                if post_open_vanish and not submits:
+                    return (100.0, 100.0)
+                return (None, None)
+
+            def _pos(cid: str) -> PositionView:
+                g = {k: v for k, v in qtys[cid].items() if abs(v) > 1e-12}
+                return PositionView(cid, sum(g.values()), 100.0, 0.0, int(t0.value), MappingProxyType(g))
+
+            strat = MultiEventHedgeStrategy({"hedge_instrument": _SYNH, "allocation_fraction": 1.0 / 6.0, "hold_hours": 8.0})
+            ev = PitEvent(int(t0.value), int(t0.value), int(t0.value), _SYNA, "evt_nq", MappingProxyType({"action": "OPEN"}))
+            ctx = PerpContext(
+                ts_ns=int(t0.value), session_date=day, initial_capital=12_000.0,
+                venue_capitals={"BINANCE": 12_000.0}, events=(ev,),
+                wallet_fn=lambda _v=None: 12_000.0, free_margin_fn=lambda _v=None: 12_000.0,
+                position_fn=_pos, spec_fn=lambda c: specs[c], tob_fn=_tob,
+                mark_fn=lambda c: 100.0 if c == _SYNA else None,
+                timer_fn=lambda _ts: None, submit_fn=_submit,
+            )
+            strat.on_step(ctx)
+            assert abs(_pos(_SYNA).qty) < 1e-12 and abs(_pos(_SYNH).qty) < 1e-12
+            assert strat._active == {}
+            if not post_open_vanish:
+                assert submits == []
+            else:
+                assert len(submits) == 2 and submits[1][3] is True
+        return
+
+    marks = _marks_4h(cids, [day], lambda *_: (100.0, 100.0, 100.0))
+    pit = pd.DataFrame([
+        {"event_ts_utc": t0, "available_at_utc": t0, "instrument_id": _SYNA, "event_id": "evt_1", "action": "OPEN", "hold_hours": 8.0},
+    ])
+    policy = "reject"
+    strat_params: dict[str, Any] = {"hedge_instrument": _SYNH, "allocation_fraction": 1.0 / 6.0, "hold_hours": 8.0}
+
+    if scenario == "zero_hedge_fill":
+        # SYNH has a valid top-of-book quote at t0, but insufficient L2 depth (5 < 20 under reject policy) -> 0 fill -> primary unwinds immediately at t0.
+        l2 = pd.DataFrame([
+            dict(instrument_id=_SYNA, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=_SYNH, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[5.0]),
+        ])
+    elif scenario == "partial_hedge_fill":
+        # Partial L2 policy: SYNH only fills 5.0 of 20.0 target -> both SYNA (20.0) and partial SYNH (5.0) unwind immediately.
+        policy = "partial"
+        l2 = pd.DataFrame([
+            dict(instrument_id=_SYNA, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=_SYNH, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[5.0]),
+        ])
+    elif scenario == "primary_unwind_rejected_then_retried":
+        # SYNA opens 20.0 on bid; SYNH fails (5 < 20 under reject policy); SYNA ask has 0.0001 depth at t0 so first reduce_only unwind is rejected;
+        # fresh SYNA ask depth arrives at t1 -> controlled retry flattens primary cleanly.
+        l2 = pd.DataFrame([
+            dict(instrument_id=_SYNA, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[20.0], ask_prices=[100.0], ask_sizes=[0.0001]),
+            dict(instrument_id=_SYNH, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[5.0]),
+            dict(instrument_id=_SYNA, timestamp_utc=t1, sequence=2, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=_SYNH, timestamp_utc=t1, sequence=2, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+        ])
+    else:
+        # intentional_single_leg: hedge_intended=False (no hedge_instrument, hedge_ratio=0.0, and hedge==primary).
+        l2 = pd.DataFrame([
+            dict(instrument_id=c, timestamp_utc=t, sequence=i, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0])
+            for i, t in enumerate((t0, t1, t2), 1) for c in cids
+        ])
+        for tag, params in (
+            ("no_hedge_cid", {"allocation_fraction": 1.0 / 6.0, "hold_hours": 8.0}),
+            ("zero_ratio", {"hedge_instrument": _SYNH, "hedge_ratio": 0.0, "allocation_fraction": 1.0 / 6.0, "hold_hours": 8.0}),
+            ("same_cid", {"hedge_instrument": _SYNA, "allocation_fraction": 1.0 / 6.0, "hold_hours": 8.0}),
+        ):
+            env = _build_env(tmp_path / tag, cids=cids, days=[day], mark_df=marks, l2_df=l2, pit_events_df=pit)
+            res = run_crypto_perp_backtest(
+                record_dir=tmp_path / f"rec_{tag}", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+                slot=env["slot"], contract_specs=env["specs"], rules=_perp_rules(fee_rate=0.0, imr=0.5),
+                config=CryptoPerpConfig(initial_capital=12_000.0, margin_mode="isolated"),
+                bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+                snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+                strategy=MultiEventHedgeStrategy(params),
+            )
+            fdf = read_execution_record(res.record_dir).fills.to_pandas()
+            assert fdf["instrument_id"].tolist() == [_SYNA, _SYNA]
+            assert fdf["timestamp_utc"].tolist() == [t0, t2]  # Held full 8h; NOT falsely unwound as orphan at t0/t1!
+            assert fdf["side"].tolist() == ["SELL", "BUY"]
+        return
+
+    env = _build_env(tmp_path / scenario, cids=cids, days=[day], mark_df=marks, l2_df=l2, pit_events_df=pit)
+    res = run_crypto_perp_backtest(
+        record_dir=tmp_path / f"rec_{scenario}", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=_perp_rules(fee_rate=0.0, imr=0.5),
+        config=CryptoPerpConfig(initial_capital=12_000.0, margin_mode="isolated", l2_insufficient_depth_policy=policy),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+        strategy=MultiEventHedgeStrategy(strat_params),
+    )
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+        margin_rates={c: 0.5 for c in cids}, maintenance_margin_rates={c: 0.1 for c in cids},
+        liquidation_fee_rate=0.005, reconcile_target_weights=False,
+    )
+    assert imp.ok, f"{scenario}: {imp.failed_check_id}: {imp.error}"
+    rec = read_execution_record(res.record_dir)
+    fdf = rec.fills.to_pandas()
+    dp = rec.daily_positions.to_pandas()
+    assert all(abs(q) < 1e-12 for q in dp["qty"].tolist())
+    if scenario == "zero_hedge_fill":
+        assert fdf["instrument_id"].tolist() == [_SYNA, _SYNA]
+        assert fdf["timestamp_utc"].tolist() == [t0, t0]
+        assert fdf["side"].tolist() == ["SELL", "BUY"]
+    elif scenario == "partial_hedge_fill":
+        # Open SYNA (-20), partial open SYNH (+5), immediate unwind SYNA (+20) and SYNH (-5) all at t0.
+        assert len(fdf) == 4 and set(fdf["timestamp_utc"]) == {t0}
+        for cid in cids:
+            net = float((fdf.loc[fdf["instrument_id"] == cid, "qty"] * fdf.loc[fdf["instrument_id"] == cid, "side"].map({"BUY": 1.0, "SELL": -1.0})).sum())
+            assert abs(net) < 1e-12
+    elif scenario == "primary_unwind_rejected_then_retried":
+        assert fdf["instrument_id"].tolist() == [_SYNA, _SYNA]
+        assert fdf["timestamp_utc"].tolist() == [t0, t1]  # Rejected at t0, retried and flattened at t1!
+        assert fdf["side"].tolist() == ["SELL", "BUY"]
