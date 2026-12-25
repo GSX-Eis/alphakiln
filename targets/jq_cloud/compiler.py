@@ -1,12 +1,14 @@
 """Build an offline JoinQuant candidate, probe and content-addressed manifest."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from factor_synthesis.strategy_bundle import StrategyBundle, sha256_file
+from utils.protected_paths import collect_protected_readonly_paths, validate_output_path
 from targets.jq_cloud._build.assembler import compose_bundle_entry_block
 from targets.jq_cloud._build.compiler_pipeline import (
     build_dependency_map,
@@ -125,23 +127,23 @@ def export_bundle(
         raise DeployTargetError(issue.message, code=issue.code)
     assert inputs is not None
 
-    root = resolve_path_checked(
-        Path(output_dir).expanduser(), label="output_dir",
-        code=TARGET_ARTIFACT_INTEGRITY_FAILED,
-    )
-    protected = (
-        verified_dir,
-        RUNTIME_DIR,
-        REPO_ROOT / "factors",
-        REPO_ROOT / "backtest_and_analysis/evaluation/calibration_data",
-        REPO_ROOT / "state",
-        Path("/Volumes"),
-    )
-    if any(root.is_relative_to(path.resolve()) for path in protected):
-        raise DeployTargetError(
-            f"Output directory overlaps a protected input: {root}",
-            code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+    factor_paths = tuple(factor_files.values()) if isinstance(factor_files, Mapping) else tuple(factor_files or ())
+    extra_readonly = (verified_dir, RUNTIME_DIR, requirements_path, cloud_mapping_path, *factor_paths)
+    try:
+        protected = collect_protected_readonly_paths(
+            repo_root=REPO_ROOT, extra_readonly=extra_readonly, include_env=True, include_env_bindings=True,
         )
+        root = validate_output_path(
+            output_dir, label="output_dir", protected=protected, expect_dir=True,
+        )
+    except ValueError as exc:
+        raise DeployTargetError(
+            f"Output directory overlaps a protected input or invalid root: {exc}",
+            code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+        ) from exc
+    root = resolve_path_checked(
+        root, label="output_dir", code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+    )
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise DeployTargetError(
             f"JoinQuant export requires an empty output directory: {root}",

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -11,6 +11,11 @@ from typing import TYPE_CHECKING, Any
 from tools.agent_harness import runner
 from tools.agent_harness.result_content import validate_deploy_content
 from tools.agent_harness.run_result import config_sha256, execution_result
+from utils.protected_paths import (
+    collect_protected_readonly_paths,
+    expand_db_sidecar_paths,
+    validate_output_path,
+)
 
 if TYPE_CHECKING:
     from factor_synthesis.strategy_bundle import StrategyBundle
@@ -108,6 +113,41 @@ def _check_signal_export_db_overlap(root: Path, db_path: Path, target_id: str) -
                 )
 
 
+def validate_export_output_dir(
+    raw_output_dir: str | Path,
+    *,
+    target_name: str,
+    bundle_dir: str | Path | None = None,
+    factor_files: Sequence[str | Path] | Mapping[str, str | Path] | None = None,
+    requirements: str | Path | None = None,
+    target_positions: str | Path | None = None,
+    current_positions: str | Path | None = None,
+    slot_path: str | Path | None = None,
+    db_path: Path | None = None,
+) -> Path:
+    """Shared CLI + MCP export output-path validation (raw symlink + exact roots + overlap)."""
+    factor_paths = tuple(factor_files.values()) if isinstance(factor_files, Mapping) else tuple(factor_files or ())
+    extra_inputs: list[str | Path | None] = [bundle_dir, requirements, target_positions, current_positions, *factor_paths]
+    if isinstance(slot_path, (str, Path)) and str(slot_path).strip() not in ("", "jq_ashare_local"):
+        slot_cand = Path(str(slot_path).strip()).expanduser()
+        if slot_cand.exists() or slot_cand.is_symlink():
+            extra_inputs.append(slot_cand)
+    db_extra = expand_db_sidecar_paths(db_path) if db_path is not None else ()
+    protected = collect_protected_readonly_paths(
+        repo_root=runner.REPO_ROOT, extra_readonly=(*extra_inputs, *db_extra),
+        include_env=True, include_env_bindings=True,
+    )
+    root = validate_output_path(raw_output_dir, label="output_dir", protected=protected, expect_dir=True)
+    managed = (
+        ("target_positions.parquet", "target_positions.jsonl", "trade_orders.jsonl", "deploy_manifest.json", f".{target_name}.lock")
+        if target_name == "signal_export"
+        else ("jq_strategy_candidate.py", "cloud_factor_dumper.py", "factor_requirements_slice.json", "deploy_manifest.json")
+    )
+    for name in managed:
+        validate_output_path(root / name, label=f"output_dir/{name}", protected=protected, must_be_under=root, expect_dir=False)
+    return root
+
+
 def _export(
     args: argparse.Namespace, target: DeployTarget, bundle: StrategyBundle, payload: dict[str, Any],
 ) -> None:
@@ -135,19 +175,37 @@ def _export(
             raise ValueError("--current-positions requires an instrument-to-weight JSON object")
         options["current_positions"] = positions
 
-    root = Path(args.output_dir).expanduser().resolve()
-    protected = (runner.REPO_ROOT / "state",
-                 runner.REPO_ROOT / "targets/jq_cloud/_runtime", runner.REPO_ROOT / "factors",
-                 runner.REPO_ROOT / "backtest_and_analysis/evaluation/calibration_data", Path("/Volumes"))
-    if any(root.is_relative_to(path.resolve()) for path in protected):
-        raise DeployTargetError(f"Output directory overlaps a protected input: {root}",
-                                code=TARGET_ARTIFACT_INTEGRITY_FAILED)
+    slot_arg = getattr(args, "slot", None)
+
+    def _checked_root(db_path: Path | None = None) -> Path:
+        try:
+            return validate_export_output_dir(
+                args.output_dir, target_name=args.target, bundle_dir=args.bundle_dir,
+                factor_files=args.factor_file if args.target == "jq_cloud" else None,
+                requirements=(args.requirements or None) if args.target == "jq_cloud" else None,
+                target_positions=(args.target_positions or None) if args.target == "signal_export" else None,
+                current_positions=(args.current_positions or None) if args.target == "signal_export" else None,
+                slot_path=slot_arg if (args.target == "signal_export" and isinstance(slot_arg, (str, Path))) else None,
+                db_path=db_path,
+            )
+        except ValueError as exc:
+            raise DeployTargetError(
+                f"Output directory overlaps a protected input or invalid root: {exc}",
+                code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+            ) from exc
+
     if args.target == "signal_export":
         with _resolve_signal_export_market_identity(args) as (market_options, db_path):
             if db_path is not None:
-                _check_signal_export_db_overlap(root, db_path, args.target)
+                try:
+                    resolved_out = Path(args.output_dir).expanduser().resolve()
+                except (OSError, RuntimeError) as exc:
+                    raise DeployTargetError(f"Invalid output directory: {exc}", code=TARGET_ARTIFACT_INTEGRITY_FAILED) from exc
+                _check_signal_export_db_overlap(resolved_out, db_path, args.target)
+            root = _checked_root(db_path)
             manifest = target.export(bundle, root, bundle_dir=args.bundle_dir, **options, **market_options)
     else:
+        root = _checked_root()
         manifest = target.export(bundle, root, bundle_dir=args.bundle_dir, **options)
     payload["metrics"]["deploy_manifest"] = manifest.to_dict()
     manifest_path = root / DEPLOY_MANIFEST_FILENAME
@@ -212,8 +270,10 @@ def handle_deploy(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     action = args.command
     output = runner._output_dir(action, runner._resolve_args_output_root(""), "")
-    request = output / "request.json"
-    result = output / "execution_result.json"
+    run_prot = collect_protected_readonly_paths(repo_root=runner.REPO_ROOT, include_env=True, include_env_bindings=True)
+    validate_output_path(output, label="harness_output_dir", protected=run_prot, expect_dir=True)
+    request = validate_output_path(output / "request.json", label="request.json", protected=run_prot, must_be_under=output, expect_dir=False)
+    result = validate_output_path(output / "execution_result.json", label="execution_result.json", protected=run_prot, must_be_under=output, expect_dir=False)
     runner._write_json(request, vars(args))
     exit_code = runner.EXIT_SUCCESS
     try:

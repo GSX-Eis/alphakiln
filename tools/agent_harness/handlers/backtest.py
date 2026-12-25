@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse, hashlib, json, math, os
-import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import date
@@ -45,13 +44,19 @@ from tools.backtest_backends.nautilus.adapter import resolve_nautilus_strategy
 from tools.backtest_backends.registry import BacktestBackendError, get_backend
 from tools.backtest_backends.snapshot import BacktestSnapshotResult, export_backtest_snapshot
 from utils.contracts.execution_record import (
-    IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, BackendId, ExecutionRecordError,
+    IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, TABLE_SCHEMAS, BackendId, ExecutionRecordError,
 )
 from utils.data_store import binding_contract
-from utils.local_outputs import reserve_output_directory, write_json
+from utils.local_outputs import json_compatible, reserve_output_directory, write_json
 from utils.market_db.bindings import open_market_db
 from utils.market_db.errors import MarketDbProfileError
-from utils.market_db.storage import market_db_sidecar_path
+from utils.protected_paths import (
+    collect_protected_readonly_paths,
+    expand_db_sidecar_paths,
+    safe_cleanup_owned_dir,
+    validate_output_path,
+    write_bytes_anchored,
+)
 from utils.session_calendar import calendar_annual_sessions
 from utils.slots.contracts import InstrumentSpec
 from utils.time_axis import BarSchedule, Frequency
@@ -84,10 +89,8 @@ _CRYPTO_PERP_DIAG_COUNT_KEYS = (
     "l2_depth_rejected_events",
     "duplicate_funding_rows_skipped",
 )
-_OS_SYMLINK_PARENTS = frozenset({"/var", "/tmp", "/etc"})
-_PROTECTED_REPO_RELPATHS = (
-    "state", "targets/jq_cloud/_runtime", "factors",
-    "backtest_and_analysis/evaluation/calibration_data",
+_OWNED_RECORD_FILENAMES: frozenset[str] = frozenset(
+    {RECORD_METADATA_FILENAME, *(f"{name}.parquet" for name in TABLE_SCHEMAS)}
 )
 
 
@@ -118,15 +121,12 @@ def _parse_backtest_number(field: str, raw: Any, *, positive: bool = False, allo
     return value
 
 
-def _protected_output_paths(data_bindings: Mapping[str, Any] | None) -> tuple[Path, ...]:
-    protected = [(runner.REPO_ROOT / rel).resolve() for rel in _PROTECTED_REPO_RELPATHS]
-    protected.append(Path("/Volumes").resolve())
-    if isinstance(data_bindings, Mapping) and isinstance(data_bindings.get("market_dbs"), Mapping):
-        for raw_db in data_bindings["market_dbs"].values():
-            if isinstance(raw_db, str) and raw_db.strip():
-                db_p = Path(raw_db).expanduser().resolve()
-                protected.extend((db_p, market_db_sidecar_path(db_p).resolve()))
-    return tuple(protected)
+def _protected_output_paths(
+    data_bindings: Mapping[str, Any] | None, *, extra_readonly: Sequence[str | Path | None] = (),
+) -> tuple[Path, ...]:
+    return collect_protected_readonly_paths(
+        repo_root=runner.REPO_ROOT, data_bindings=data_bindings, extra_readonly=extra_readonly, include_env=True,
+    )
 
 
 def _raw_output_root(raw: str) -> Path:
@@ -137,31 +137,46 @@ def _raw_output_root(raw: str) -> Path:
 
 
 def _validate_output_path(
-    raw_path: Path,
-    *,
-    label: str,
-    protected: Sequence[Path],
-    must_be_under: Path | None = None,
-    expect_dir: bool = True,
+    raw_path: str | Path, *, label: str, protected: Sequence[Path], must_be_under: Path | None = None, expect_dir: bool = True,
 ) -> Path:
-    if "\x00" in str(raw_path) or ".." in raw_path.parts:
-        raise ValueError(f"{label} must not contain '..' or NUL: {raw_path}")
-    abs_raw = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
-    for anc in (abs_raw, *abs_raw.parents):
-        if str(anc) not in _OS_SYMLINK_PARENTS and anc.is_symlink():
-            raise ValueError(f"{label} must not traverse a symlink: {anc}")
-    resolved = abs_raw.resolve()
-    if must_be_under is not None and not resolved.is_relative_to(must_be_under.resolve()):
-        raise ValueError(f"{label} must stay inside {must_be_under.resolve()}: {resolved}")
-    for parent in resolved.parents:
-        if parent.exists() and not parent.is_dir():
-            raise ValueError(f"{label} parent must be a directory: {parent}")
-    if resolved.exists() and (not resolved.is_dir() if expect_dir else resolved.is_dir()):
-        raise ValueError(f"{label} must be a {'directory' if expect_dir else 'file'}: {resolved}")
-    for prot in protected:
-        if resolved.is_relative_to(prot) or prot.is_relative_to(resolved):
-            raise ValueError(f"{label} overlaps protected read-only path ({prot}): {resolved}")
-    return resolved
+    return validate_output_path(raw_path, label=label, protected=protected, must_be_under=must_be_under, expect_dir=expect_dir)
+
+
+def _collect_market_db_readonly_paths(db_ref: Any, data_bindings: Mapping[str, Any] | None) -> tuple[Path, ...]:
+    if not isinstance(db_ref, (str, Path)) or not (text := str(db_ref).strip()):
+        return ()
+    mdbs = data_bindings.get("market_dbs") if isinstance(data_bindings, Mapping) else None
+    if isinstance(mdbs, Mapping) and text in mdbs:
+        return expand_db_sidecar_paths(mdbs[text])
+    cand = Path(text).expanduser()
+    if isinstance(db_ref, Path) or cand.is_absolute() or os.sep in text or cand.suffix.lower() == ".duckdb" or cand.exists() or cand.is_symlink():
+        return expand_db_sidecar_paths(cand)
+    return ()
+
+
+def _collect_slot_readonly_paths(slot_arg: Any) -> tuple[Path, ...]:
+    if not isinstance(slot_arg, (str, Path)) or (text := str(slot_arg).strip()) in ("", "jq_ashare_local"):
+        return ()
+    cand = Path(text).expanduser()
+    return (cand.resolve(),) if (cand.exists() or cand.is_symlink()) else ()
+
+
+def _write_json_anchored(
+    path: Path, payload: Any, *, protected: Sequence[Path], label: str, must_be_under: Path | None = None,
+) -> None:
+    encoded = (json.dumps(json_compatible(payload), ensure_ascii=False, indent=2, default=str, allow_nan=False) + "\n").encode("utf-8")
+    write_bytes_anchored(path, encoded, protected=protected, label=label, must_be_under=must_be_under)
+
+
+def _complete_result_anchored(
+    result: runner.HarnessResult, *, protected: Sequence[Path], output_root: Path | None, json_out: str = "",
+) -> runner.HarnessResult:
+    payload = result.to_dict()
+    for summary_path in runner._result_output_paths(result.output_dir, ""):
+        _write_json_anchored(summary_path, payload, protected=protected, label="summary_path", must_be_under=output_root)
+    if json_out:
+        _write_json_anchored(Path(json_out).expanduser(), payload, protected=protected, label="--json-out")
+    return result
 
 
 def _load_backtest_config(raw_path: str) -> dict[str, Any]:
@@ -774,6 +789,7 @@ def _execute_vectorbt_native(
     bars_df: pd.DataFrame,
     bar_sids: Sequence[str],
     exact_bars: Mapping[tuple[str, int, str], pd.Timestamp],
+    protected: Sequence[Path] = (),
 ) -> Path:
     """Execute v2 signal pack via ``execute_portfolio_simulation`` and write ``execution_record.v2``."""
     cal, freq_obj = slot.calendar, Frequency.parse(sig_manifest.frequency)
@@ -888,8 +904,14 @@ def _execute_vectorbt_native(
         "snapshot_manifest_sha256": snap.manifest_sha256, "backend_config_sha256": backend_config_sha256,
     }
     rec_out = exec_dir / RECORD_DIRNAME
-    if rec_out.is_dir():
-        shutil.rmtree(rec_out)
+    if rec_out.exists() or rec_out.is_symlink():
+        safe_cleanup_owned_dir(
+            rec_out,
+            controlled_root=exec_dir,
+            protected=protected,
+            allowed_filenames=_OWNED_RECORD_FILENAMES,
+            label="record_dir",
+        )
     written, _ = write_execution_record_artifact(
         vbt_runner, pf, orders_frame=orders_df, provenance_overrides=prov,
         output_record_dir=rec_out, fill_timestamp_lookup=session_open_utc,
@@ -1008,7 +1030,7 @@ def _finish_fail(
     *, action: str, output_dir: Path, run_id: str, cmd: list[str], started_at: str, artifacts: list[dict[str, Any]],
     json_out: str, reason: str, exit_code: int, message: str, backend: str,
     metrics: dict[str, Any] | None = None, backend_version: str | None = None, stdout_tail: str = "", stderr_tail: str = "",
-    write_summary: bool = True,
+    write_summary: bool = True, protected: Sequence[Path] = (), output_root: Path | None = None,
 ) -> runner.HarnessResult:
     merged_metrics = {"error": message, **(metrics or {})}
     if backend:
@@ -1019,10 +1041,16 @@ def _finish_fail(
         stdout_tail=stdout_tail, stderr_tail=stderr_tail or message, backend=backend, backend_version=backend_version,
     )
     res.error["message"] = message
-    if write_summary:
-        return runner._complete_result(res, json_out=json_out)
-    if json_out:
-        runner._write_json(Path(json_out).expanduser().resolve(), res.to_dict())
+    try:
+        if write_summary:
+            if output_root is not None:
+                return _complete_result_anchored(res, protected=protected, output_root=output_root, json_out=json_out)
+            return runner._complete_result(res, json_out=json_out)
+        if json_out:
+            _write_json_anchored(Path(json_out).expanduser(), res.to_dict(), protected=protected, label="--json-out")
+    except ValueError as exc:
+        res.artifacts = []
+        res.error["message"] = f"{message}; output write refused: {exc}"
     return res
 
 
@@ -1173,70 +1201,98 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
     backend_label = args.backend or BackendId.VECTORBT_NATIVE.value
     safe_json_out, json_out_err = "", None
     raw_root = _raw_output_root(args.output_root)
+    output_root: Path | None = None
     output_dir = runner._output_dir("backtest", raw_root, args.run_id)
     artifacts: list[dict[str, Any]] = []
+    protected: tuple[Path, ...] = ()
+    outputs_authorized = False
 
     def fail(reason: str, code: int, msg: str, *, write_summary: bool = True, **kw: Any) -> runner.HarnessResult:
+        allow_write = write_summary and outputs_authorized
         return _finish_fail(
             action="backtest", output_dir=output_dir, run_id=args.run_id, cmd=cmd, started_at=started_at,
-            artifacts=artifacts if write_summary else [], json_out=safe_json_out, reason=reason, exit_code=code,
-            message=msg, backend=kw.pop("backend", None) or backend_label, write_summary=write_summary, **kw,
+            artifacts=artifacts if allow_write else [], json_out=safe_json_out, reason=reason, exit_code=code,
+            message=msg, backend=kw.pop("backend", None) or backend_label, write_summary=allow_write,
+            protected=protected, output_root=output_root, **kw,
         )
 
     try:
         data_bindings = binding_contract(include_market_dbs=True)
-        protected = _protected_output_paths(data_bindings)
+        base_protected = _protected_output_paths(
+            data_bindings, extra_readonly=_collect_market_db_readonly_paths(args.market_db, data_bindings),
+        )
+        run_inputs = collect_protected_readonly_paths(
+            extra_readonly=(
+                args.bundle or None, args.config or None, strategy_params_arg,
+                *_collect_slot_readonly_paths(args.slot),
+            ),
+            include_env=False,
+        )
+        protected = tuple(dict.fromkeys((*base_protected, *run_inputs)))
     except (TypeError, ValueError, OSError, json.JSONDecodeError, yaml.YAMLError) as exc:
         return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, str(exc), write_summary=False)
 
-    if args.json_out:
+    def _validate_all_outputs(
+        *, extra_db_inputs: Sequence[str | Path | None] = (), extra_inputs: Sequence[str | Path | None] = (),
+        check_json_out_first: bool = False,
+    ) -> Path:
+        nonlocal base_protected, run_inputs, protected, output_root, output_dir, safe_json_out, json_out_err, outputs_authorized
+        if extra_db_inputs:
+            base_protected = tuple(dict.fromkeys((*base_protected, *collect_protected_readonly_paths(extra_readonly=extra_db_inputs, include_env=False))))
+        if extra_inputs:
+            run_inputs = tuple(dict.fromkeys((*run_inputs, *collect_protected_readonly_paths(extra_readonly=extra_inputs, include_env=False))))
+        protected = tuple(dict.fromkeys((*base_protected, *run_inputs)))
+        if args.json_out:
+            try:
+                safe_json_out = str(_validate_output_path(args.json_out, label="--json-out", protected=protected, expect_dir=False))
+            except ValueError as exc:
+                safe_json_out = ""
+                if check_json_out_first:
+                    json_out_err = str(exc)
+                else:
+                    outputs_authorized = False
+                    raise
         try:
-            safe_json_out = str(
-                _validate_output_path(
-                    Path(args.json_out).expanduser(), label="--json-out", protected=protected, expect_dir=False
-                )
-            )
-        except ValueError as exc:
-            json_out_err = str(exc)
+            validated_root = _validate_output_path(raw_root, label="--output-root", protected=base_protected)
+            for inp in run_inputs:
+                if validated_root.is_relative_to(inp):
+                    raise ValueError(f"--output-root overlaps protected read-only path ({inp}): {validated_root}")
+            if args.run_id and (any(c in args.run_id for c in ("\x00", "/", "\\")) or ".." in args.run_id or args.run_id == "."):
+                raise ValueError(f"--run-id must not contain path separators or '..': {args.run_id!r}")
+            validated_dir = output_dir if output_root is not None else runner._output_dir("backtest", validated_root, args.run_id)
+            _validate_output_path(validated_dir, label="output_dir", protected=protected, must_be_under=validated_root)
+            for summary_path in runner._result_output_paths(validated_dir, ""):
+                _validate_output_path(summary_path, label="summary_path", protected=protected, must_be_under=validated_root, expect_dir=False)
+            if safe_json_out:
+                json_out_path = Path(safe_json_out)
+                if json_out_path == validated_root or json_out_path == validated_dir or validated_dir.is_relative_to(json_out_path):
+                    safe_json_out = ""
+                    raise ValueError(f"--json-out conflicts with output directory: {json_out_path}")
+        except ValueError:
+            outputs_authorized = False
+            raise
+        output_root, output_dir, outputs_authorized = validated_root, validated_dir, True
+        return validated_root
 
     try:
-        output_root = _validate_output_path(raw_root, label="--output-root", protected=protected)
-        if args.run_id and (
-            any(c in args.run_id for c in ("\x00", "/", "\\")) or ".." in args.run_id or args.run_id == "."
-        ):
-            raise ValueError(f"--run-id must not contain path separators or '..': {args.run_id!r}")
-        output_dir = runner._output_dir("backtest", output_root, args.run_id)
-        _validate_output_path(output_dir, label="output_dir", protected=protected, must_be_under=output_root)
-        for summary_path in runner._result_output_paths(output_dir, ""):
-            _validate_output_path(
-                summary_path, label="summary_path", protected=protected, must_be_under=output_root, expect_dir=False
-            )
+        output_root = _validate_all_outputs(check_json_out_first=True)
     except ValueError as exc:
         return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, str(exc), write_summary=False)
 
-    if safe_json_out:
-        json_out_path = Path(safe_json_out)
-        if (
-            json_out_path == output_root
-            or json_out_path == output_dir
-            or output_dir.is_relative_to(json_out_path)
-        ):
-            safe_json_out = ""
-            return fail(
-                FailureReason.BACKEND_FAILED.value,
-                runner.EXIT_PRECONDITION,
-                f"--json-out conflicts with output directory: {json_out_path}",
-                write_summary=False,
-            )
-
     artifacts = runner._common_artifacts(output_dir)
     if json_out_err is not None:
-        return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, json_out_err)
+        return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, json_out_err, write_summary=False)
 
     cfg_bt: dict[str, Any] = {}
     backend_id: BackendId | None = None
     try:
         cfg_bt = _load_backtest_config(args.config)
+        cfg_db_inputs = _collect_market_db_readonly_paths(cfg_bt.get("market_db"), data_bindings)
+        cfg_inputs: list[str | Path | None] = [*_collect_slot_readonly_paths(cfg_bt.get("slot"))]
+        if isinstance(raw_cfg_rules := cfg_bt.get("rules_path"), (str, os.PathLike)) and str(raw_cfg_rules).strip():
+            cfg_inputs.append(Path(raw_cfg_rules).expanduser())
+        if cfg_db_inputs or cfg_inputs:
+            _validate_all_outputs(extra_db_inputs=cfg_db_inputs, extra_inputs=cfg_inputs)
         explicit_backend = args.backend if args.backend is not None else (cfg_bt.get("backend") or None)
         if explicit_backend is not None:
             backend_label = str(explicit_backend)
@@ -1326,6 +1382,13 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             if backend_id != BackendId.VNPY
             else (None, None, None, None)
         )
+        resolved_pre_inputs: list[str | Path | None] = [
+            explicit_rules_file,
+            resolved_strategy.source_path if resolved_strategy is not None else None,
+            resolved_strategy.params_path if resolved_strategy is not None else None,
+        ]
+        if any(p is not None for p in resolved_pre_inputs):
+            _validate_all_outputs(extra_inputs=resolved_pre_inputs)
         route_verified = False
 
         def _resolve_default_backend(
@@ -1341,6 +1404,8 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             backend_label, route_verified = backend_id.value, True
             if was_unset:
                 resolved_strategy, pre_err = _validate_backend_preconditions(backend_id)
+                if pre_err is None and resolved_strategy is not None:
+                    _validate_all_outputs(extra_inputs=(resolved_strategy.source_path, resolved_strategy.params_path))
                 return resolved_strategy, pre_err
             return resolved_strategy, None
 
@@ -1374,6 +1439,11 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         if resolved_hash != identity["calendar_hash"]:
             raise ValueError(f"Resolved calendar_hash {resolved_hash} != market_identity.calendar_hash {identity['calendar_hash']}; pass --slot")
         db_ref = identity["db_id"] if market_db is None else market_db
+        _validate_all_outputs(
+            extra_db_inputs=_collect_market_db_readonly_paths(db_ref, data_bindings),
+            extra_inputs=() if pack_dir.resolve().is_relative_to(output_dir.resolve()) else (pack_dir,),
+        )
+        cache_root = _resolve_cache_root(args.execution_dir, output_root, protected)
         nautilus_rules_file, nautilus_rules_bytes, nautilus_rules_sha, nautilus_ruleset = (
             (explicit_rules_file, explicit_rules_bytes, explicit_rules_sha, explicit_ruleset)
             if backend_id == BackendId.NAUTILUS
@@ -1434,11 +1504,11 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     contract_specs=preflight_specs,
                 )
         if args.dry_run:
-            return runner._complete_result(runner._success_result(
+            return _complete_result_anchored(runner._success_result(
                 action="backtest", mode="dry-run", output_dir=output_dir, run_id=args.run_id, command=cmd, started_at=started_at,
                 artifacts=artifacts, backend=backend_id.value, backend_version=None,
                 metrics={"bundle": str(pack_dir), "bundle_hash": sig_manifest.bundle_hash, "backend": backend_id.value, "initial_capital": initial_capital},
-            ), json_out=safe_json_out)
+            ), protected=protected, output_root=output_root, json_out=safe_json_out)
 
         adapter, env_chk = None, None
         if backend_id not in (BackendId.VECTORBT_NATIVE, BackendId.CRYPTO_PERP_NATIVE):
@@ -1566,6 +1636,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         bars_df=snap_bars_df,
                         bar_sids=snap_bar_sids,
                         exact_bars=snap_exact_bars,
+                        protected=protected,
                     )
                     reused = False
         elif backend_id == BackendId.CRYPTO_PERP_NATIVE:
@@ -1592,8 +1663,15 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 if cached is not None:
                     record_dir, reused, launched_ver = cached[0], True, cached[1].backend_version
                 else:
-                    if (rec_out := exec_dir / RECORD_DIRNAME).is_dir():
-                        shutil.rmtree(rec_out)
+                    rec_out = exec_dir / RECORD_DIRNAME
+                    if rec_out.exists() or rec_out.is_symlink():
+                        safe_cleanup_owned_dir(
+                            rec_out,
+                            controlled_root=exec_dir,
+                            protected=protected,
+                            allowed_filenames=_OWNED_RECORD_FILENAMES,
+                            label="record_dir",
+                        )
                     cp_res = run_crypto_perp_backtest(
                         record_dir=rec_out, snapshot_dir=snap, signal_pack=pack_dir, slot=resolved_slot, contract_specs=contract_specs,
                         rules=explicit_ruleset, config=cp_cfg, bundle_hash=sig_manifest.bundle_hash, signal_file_sha256=signal_sha,
@@ -1631,6 +1709,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 run_spec["initial_prev_close"] = parsed_pc
             if nautilus_rules_file is None or nautilus_rules_bytes is None or nautilus_rules_sha is None:
                 nautilus_rules_file = _resolve_nautilus_rules_file(cfg_bt)
+                _validate_all_outputs(extra_inputs=(nautilus_rules_file,))
                 nautilus_rules_bytes = nautilus_rules_file.read_bytes()
                 nautilus_rules_sha = hashlib.sha256(nautilus_rules_bytes).hexdigest()
             rules_file = nautilus_rules_file
@@ -1885,10 +1964,10 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         if not gate_passed:
             return fail(FailureReason.RECORD_REJECTED.value, runner.EXIT_QUALITY_GATE, "backtest quality gate failed",
                         backend=backend_id.value, backend_version=b_ver, metrics=metrics, stdout_tail=stdout_tail, stderr_tail=stderr_tail)
-        return runner._complete_result(runner._success_result(
+        return _complete_result_anchored(runner._success_result(
             action="backtest", mode="local", output_dir=output_dir, run_id=args.run_id, command=cmd, started_at=started_at,
             metrics=metrics, artifacts=artifacts, stdout_tail=stdout_tail, stderr_tail=stderr_tail, backend=backend_id.value, backend_version=b_ver,
-        ), json_out=safe_json_out)
+        ), protected=protected, output_root=output_root, json_out=safe_json_out)
     except (
         BacktestBackendError,
         DeployTargetError,

@@ -29,22 +29,32 @@ from utils.market_db.identity import market_db_identity
 from utils.market_db.profile import MarketDbProfileError
 from utils.market_db.storage import read_market_db_profile
 from utils.market_factor import MarketFactorValueStore
+from utils.protected_paths import (
+    collect_protected_readonly_paths,
+    expand_db_sidecar_paths,
+    is_forbidden_volume_or_fs_root,
+    paths_overlap,
+    validate_output_path,
+)
 
 _FULL_UNIVERSE_POOLS = frozenset({"", "static", "all", "full"})
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _is_protected_path(path: Path) -> bool:
-    """Reject writes under ``state/``, external mount roots, or ``QUANT_PROTECTED_ROOTS``."""
-    for candidate in (path, path.resolve()):
-        parts = candidate.parts
-        if "state" in parts or (len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes"):
+    """Reject writes under ``state/``, exact mount roots, bindings, or protected env roots."""
+    try:
+        resolved = path.resolve()
+        if is_forbidden_volume_or_fs_root(path, resolved):
             return True
-    raw_roots = os.environ.get("QUANT_PROTECTED_ROOTS", "")
-    resolved = path.resolve()
-    return any(
-        entry.strip() and resolved.is_relative_to(Path(entry.strip()).expanduser().resolve())
-        for entry in raw_roots.split(os.pathsep)
-    )
+        if any("state" in candidate.parts for candidate in (path, resolved)):
+            return True
+        protected = collect_protected_readonly_paths(
+            repo_root=_REPO_ROOT, include_env=True, include_env_bindings=True,
+        )
+        return any(paths_overlap(resolved, item) for item in protected)
+    except (OSError, RuntimeError, ValueError):
+        return True
 
 
 @dataclass(frozen=True)
@@ -79,21 +89,36 @@ def _same_file_or_path(a: Path, b: Path) -> bool:
 def _validate_write_boundaries(
     results_db: Path, *, market_db: Path, store_root: Path, pub_root: Path | None = None,
 ) -> Path:
-    resolved = _validate_db_target_path(results_db)
-    store_resolved = store_root.resolve()
-    if _same_file_or_path(resolved, market_db):
+    raw_results = Path(results_db).expanduser()
+    resolved = _validate_db_target_path(raw_results)
+    market_protected, store_resolved = expand_db_sidecar_paths(market_db), store_root.resolve()
+    if any(paths_overlap(resolved, item) for item in market_protected):
         raise BarEvaluationPreconditionError(f"results_db must differ from read-only market_db: {resolved}")
-    if resolved == store_resolved or store_resolved in resolved.parents:
+    if paths_overlap(resolved, store_resolved):
         raise BarEvaluationPreconditionError(f"results_db must not reside inside Scheme B store: {resolved}")
-    if _is_protected_path(resolved):
-        raise BarEvaluationPreconditionError(f"results_db target is in a protected location: {resolved}")
+    try:
+        protected = collect_protected_readonly_paths(
+            repo_root=_REPO_ROOT, extra_readonly=(*market_protected, store_resolved), include_env=True, include_env_bindings=True,
+        )
+    except ValueError as exc:
+        raise BarEvaluationPreconditionError(f"results_db target is in a protected location: {exc}") from exc
+
+    def _assert_unprotected(raw_p: Path, res_p: Path, label: str, *, expect_dir: bool) -> None:
+        try:
+            validate_output_path(raw_p, label=label, protected=protected, expect_dir=expect_dir)
+        except ValueError as exc:
+            raise BarEvaluationPreconditionError(f"{label} target is in a protected location: {exc}") from exc
+        if any("state" in c.parts for c in (raw_p, res_p)):
+            raise BarEvaluationPreconditionError(f"{label} target is in a protected location: {res_p}")
+
+    _assert_unprotected(raw_results, resolved, "results_db", expect_dir=False)
     if pub_root is not None:
-        pub_resolved = pub_root.resolve()
-        if _same_file_or_path(pub_resolved, market_db) or pub_resolved == store_resolved or store_resolved in pub_resolved.parents:
+        raw_pub = Path(pub_root).expanduser()
+        pub_resolved = raw_pub.resolve()
+        if any(paths_overlap(pub_resolved, item) for item in market_protected) or paths_overlap(pub_resolved, store_resolved):
             raise BarEvaluationPreconditionError(f"publication_dir conflicts with read-only input: {pub_resolved}")
-        if _is_protected_path(pub_resolved):
-            raise BarEvaluationPreconditionError(f"publication_dir target is in a protected location: {pub_resolved}")
-        if resolved == pub_resolved or pub_resolved in resolved.parents or resolved in pub_resolved.parents:
+        _assert_unprotected(raw_pub, pub_resolved, "publication_dir", expect_dir=True)
+        if paths_overlap(resolved, pub_resolved):
             raise BarEvaluationPreconditionError(f"results_db conflicts with publication_dir: {resolved} / {pub_resolved}")
     return resolved
 
