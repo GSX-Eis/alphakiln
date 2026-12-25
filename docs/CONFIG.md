@@ -90,3 +90,17 @@ All market templates under `config/markets/` use synthetic identifiers and synth
 | `config/markets/crypto_multi_venue/` | `crypto_multi_venue_v1` | `UTC_24X7` (`builtin`) | `USDT` | `database.yaml`, `rules.yaml` (`execution_rules.v1`, multi-venue `BINANCE` + `SYNVENUE` with per-venue fee overrides) |
 
 Shared calendar overrides live in `config/markets/_shared/calendar_overrides.yaml`, and public index/academic database profiles live in `config/markets/cn_index_akshare_v1/` and `config/markets/kf_us_portfolios_v1/`.
+
+## Backtest Backend Configuration Keys & Environment Variables (`backtest` Harness)
+
+When invoking `python3 -m tools.agent_harness.cli backtest --config <file>`, the `backtest` mapping supports the following backend execution and security keys:
+
+| Key / Env Var | Scope & Default | Contract / Validation |
+| --- | --- | --- |
+| `backtest.l2_reference_price` | `crypto_perp_native` + `l2_orderbook`, default `"bbo_directional"` | Allowed values: `"bbo_directional"` or `"mid"`. Determines the causal pre-sweep L2 reference price used for declarative order sizing (never falls back to `bars.open`). Hashed into `run_key`. |
+| `backtest.slippage_overrides` | `crypto_perp_native` only, default `None` | Optional mapping of `contract_id -> rate`, `(contract_id, side) -> rate`, or `contract_id -> {"BUY", "SELL", "DEFAULT"}`. Resolution precedence: `(contract_id, side) > contract_id > backtest.slippage_rate`. Rates must be finite and `>= 0` (and `< 1.0` for `SELL` or contract-level defaults). Applied **only to regular strategy fills** (stacked on top of L2 VWAP); **exempt on `liq-close-*` liquidation fills**. Hashed into `run_key`. |
+| `backtest.venue_capitals` | `nautilus` / `crypto_perp_native`, default `None` | Mapping of `{venue: positive_capital}` whose sum must equal `initial_capital`. Isolates per-venue wallets so liquidation on one venue never spills into another. Invoke via standalone `backtest` runs (not `run_capital_batch`, which overrides `initial_capital` per tier). |
+| `backtest.allowed_strategy_roots` | `nautilus` / `crypto_perp_native` with `--strategy-ref`, default `None` | Optional list of external strategy directories that **only narrows** operator-authorized `ALPHAKILN_STRATEGY_ROOTS` (fail-closed if any entry lies outside `ALPHAKILN_STRATEGY_ROOTS` or if the env var is unset). |
+| `backtest.gate.max_abs_weight_deviation` | Declarative mode only | Fail-closed at preflight (`EXIT_PRECONDITION = 2`) when combined with `--backend crypto_perp_native --strategy-ref`, where target-weight I5 reconciliation is explicitly `status="not_applicable"`. |
+| `ALPHAKILN_STRATEGY_ROOTS` | Operator env var, default empty | OS path-separator (`os.pathsep`) list of operator-authorized external strategy root directories for trusted local CLI runs. Empty = built-in strategy directories only. Hard-disabled in low-trust MCP entrypoints (`tools/_mcp_worker.py`). |
+| `QUANT_PROTECTED_READONLY_ROOTS` / `QUANT_PROTECTED_ROOTS` | Operator env vars, default empty | OS path-separator lists of additional read-only root directories protected from writes and recursive cleanup (`QUANT_PROTECTED_ROOTS` kept for backward compatibility). Combined with exact-root protection on `/` and external volume mount roots (`/Volumes` and top-level volume mounts, while allowing writable subdirectories underneath), `QUANT_DATA_BINDINGS` DBs + sidecars, repository read-only assets, and per-run inputs (`utils/protected_paths.py`). |

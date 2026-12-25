@@ -617,13 +617,13 @@ def test_capital_batch_retries_incomplete_diagnostics(tmp_path: Path, monkeypatc
     monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
     args = dict(bundle=env["signal_v2"], output_root=tmp_path / "batch",
                 capitals=[1000., 10000.], backend="vectorbt_native")
-    write = bt_handler.write_json
-    def fail_diagnostics(path: Path, payload: Any) -> Any:
+    write = bt_handler._write_json_anchored
+    def fail_diagnostics(path: Path, payload: Any, **kwargs: Any) -> Any:
         if path.name == "diagnostics.json":
             raise OSError("synthetic diagnostics write failure")
-        return write(path, payload)
+        return write(path, payload, **kwargs)
     with monkeypatch.context() as mp:
-        mp.setattr(bt_handler, "write_json", fail_diagnostics)
+        mp.setattr(bt_handler, "_write_json_anchored", fail_diagnostics)
         assert not run_capital_batch(**args).all_ok
     retry = run_capital_batch(**args)
     assert retry.all_ok

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added & Changed
+
+- **Precise Output-Path Protection & `dir_fd` Hardening (`utils/protected_paths.py`)**:
+  - Replaced coarse external volume blocking across `backtest`, `deploy`, `gates`, `_mcp_worker`, `jq_cloud/compiler.py`, and `neutralization_backfill.py` with exact-root protection (`/` and external volume mount roots) paired with bidirectional read-only overlap protection for repository assets, `QUANT_DATA_BINDINGS` DBs + sidecars, per-run inputs, and `QUANT_PROTECTED_READONLY_ROOTS` (with backward-compatible `QUANT_PROTECTED_ROOTS`).
+  - Upgraded `launcher.py`, `snapshot.py`, `targets/signal_export/exporter.py`, and `targets/jq_cloud/compiler.py` to anchored `dir_fd` (`O_DIRECTORY | O_NOFOLLOW`) preflight, FIFO-safe regular-file reads, full snapshot content verification, mode-preserving rollbacks, and inode-bound cleanup.
+- **Causal L2 Sizing & Configurable Regular-Order Stress Slippage (`crypto_perp_native` & `importer.py`)**:
+  - Eliminated `bars.open` lookahead in `crypto_perp_native` `l2_orderbook` mode via causal `L2OrderbookStream.top_of_book` sizing (`backtest.l2_reference_price ∈ {"bbo_directional", "mid"}`, default `"bbo_directional"`) and aligned `importer.py` I5 reference pricing.
+  - Added `backtest.slippage_overrides` (`(contract_id, side) > contract_id > slippage_rate`) stacked on top of L2 VWAP for regular strategy fills only (exempt on `liq-close-*` liquidation fills; `costs.slippage` remains memo-only without double deduction) with bidirectional `importer.py` VWAP verification and `run_key` hashing.
+- **Shared Whitelisted Strategy Loader (`tools/backtest_backends/strategy_loader.py`)**:
+  - Extracted cross-engine whitelisted strategy loading shared by `nautilus` and `crypto_perp_native` using pure lexical normalization, anchored `dir_fd` walks, verified-bytes execution via `importlib.util.spec_from_file_location`, operator-only authorization (`ALPHAKILN_STRATEGY_ROOTS`), narrow-only `backtest.allowed_strategy_roots`, hard-disabled external loading in MCP (`tools/_mcp_worker.py`), and path/diagnostics redaction.
+- **Event-Driven `crypto_perp_native --strategy-ref` Kernel & Synthetic Reference Strategy**:
+  - Added synchronous read-only `CryptoPerpStrategy` / `PerpContext` (`tools/backtest_backends/crypto_perp_native/strategy.py`), `pit_events` causal delivery, `schedule_timer`, optional level-capped IOC `limit_price`, shared-position liquidation boundaries (fail-closed per-group `analyze_drop_top_k` on ungrouped shared liquidation), and explicit `status="not_applicable"` I5 weight reconciliation (rejecting `gate.max_abs_weight_deviation` at preflight).
+  - Added the built-in synthetic multi-event perpetual hedge reference strategy `MultiEventHedgeStrategy` (`tools/backtest_backends/crypto_perp_native/strategies/multi_event_hedge.py`) with full-chain synthetic E2E coverage (multi-capital `run_capital_batch`, standalone multi-venue `venue_capitals` isolation, 3-event shared-hedge collision, online `-35%` L2 fill-price stop-loss, 168h expiry timers, liquidation/stop-loss race, and `analyze_drop_top_k` true counterfactual rerun parity in `tests/test_crypto_perp_event_strategy_e2e.py`).
+
 ## v0.7.0
 
 Released 2026-12-24.
