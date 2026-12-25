@@ -111,7 +111,7 @@ class GaussianKnockoffPreSelectionStrategy(PreSelectionStrategy):
 
         model = LassoCV(
             cv=splits,
-            n_alphas=int(self.config.get("n_alphas", 30)),
+            alphas=int(self.config.get("n_alphas", 30)),
             max_iter=int(self.config.get("max_iter", 5000)),
             random_state=int(self.config.get("random_seed", 42)),
         ).fit(augmented, target.to_numpy(dtype=float))

@@ -2684,3 +2684,44 @@ def test_non_cache_conn_daily_batch_queries_only_session_id(tmp_path: Path, monk
         p_ro = SlotDataProvider(slot=slot_ro, frequency="1d", tradeability_cache={})
         assert p_ro.filter_tradeable_stocks(days[0], ["A", "B"], side="buy", exec_price_df=exec_df) == ["A", "B"]
         assert recorded[-1] == (days, stocks)
+
+
+def test_nere3265_resolve_pool_rebalance_dates_propagates_market_db_profile_error_and_reentry(
+    tmp_path: Path,
+) -> None:
+    """NERE-3265 TD-P0-4 (I2/I4): MarketDbProfileError propagates without cal=None fallback; pool exit/re-entry stays continuous."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from utils.market_db import MarketDbProfileError
+
+    bar_dates = pd.date_range("2026-01-05 00:00:00Z", periods=6, freq="1h")
+    provider = SlotDataProvider(slot=None, frequency="1h")
+    with duckdb.connect(":memory:", config={"threads": 1}) as unprofiled_conn:
+        with pytest.raises(MarketDbProfileError):
+            provider.resolve_pool_rebalance_dates(bar_dates, ["2026-01-05"], price_db_conn=unprofiled_conn)
+
+    slot, close_df, open_df = _make_24x7_hourly_slot(
+        tmp_path, start="2026-01-05", end="2026-01-07", allow_short=False, symbols=("A", "B")
+    )
+    scores = pd.DataFrame({"A": 5.0, "B": 1.0}, index=close_df.index)
+    dynamic_pools = {
+        "2026-01-05": ["A", "B"],
+        "2026-01-06": ["B"],
+        "2026-01-07": ["A", "B"],
+    }
+    runner = VectorBTBacktestRunner(
+        {"top_k_strategy": {"top_k": 1, "holding_period": 1, "score_source": "input_factor", "cost_rate": 0.0}},
+        slot=slot,
+        frequency="1h",
+    )
+    reb_dates = runner._slot_provider.resolve_pool_rebalance_dates(close_df.index, dynamic_pools.keys())
+    assert [pd.Timestamp(d).strftime("%Y-%m-%d") for d in reb_dates] == ["2026-01-05", "2026-01-06", "2026-01-07"]
+    # First executable bar after T-1 signal (index[1]), followed by out-of-pool day 2 and re-entry day 3.
+    exec_rebs = [close_df.index[1].to_pydatetime(), reb_dates[1], reb_dates[2]]
+    res = runner.run_backtest(scores, close_df, open_df=open_df, dynamic_pools=dynamic_pools, rebalance_dates=exec_rebs)
+    assert "error" not in res, res
+    tw = runner._last_target_weights
+    assert tw.loc[pd.Timestamp(exec_rebs[0]), "A"] > 0
+    assert (pd.isna(tw.loc[pd.Timestamp(exec_rebs[1]), "A"]) or tw.loc[pd.Timestamp(exec_rebs[1]), "A"] == 0.0)
+    assert tw.loc[pd.Timestamp(exec_rebs[1]), "B"] > 0
+    assert tw.loc[pd.Timestamp(exec_rebs[2]), "A"] > 0
+    runner.close()

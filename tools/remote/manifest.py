@@ -25,7 +25,7 @@ DEFAULT_ALLOWED_SOURCE_PREFIXES: tuple[str, ...] = (
     "slots", "targets", "tools", "utils",
 )
 DEFAULT_ALLOWED_ROOT_FILES: frozenset[str] = frozenset({
-    "pyproject.toml", "requirements.txt", "run_analysis_main.py", "run_factor_synthesis.py",
+    "pyproject.toml", "run_analysis_main.py", "run_factor_synthesis.py",
 })
 DEFAULT_ALLOWED_SOURCE_EXTENSIONS: frozenset[str] = frozenset({".py"})
 DEFAULT_APPROVED_EXACT_PATHS: frozenset[str] = frozenset({

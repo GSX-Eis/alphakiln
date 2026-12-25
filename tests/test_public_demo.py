@@ -2603,3 +2603,140 @@ def test_cli_stdout_cp1252_textiowrapper_handles_non_ascii_paths(
     payload = json.loads(lines[0])
     assert payload["ok"] is True and payload["dry_run"] is True
     assert Path(payload["plan"]["output_dir"]) == out.resolve()
+
+
+def test_nere3265_remote_lock_and_colab_worker_align_with_pyproject() -> None:
+    """NERE-3265 TD-P1-16: requirements-remote.lock, manifest/pack allowlists, and colab_worker.ipynb align with pyproject.toml."""
+    import tomllib
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+    from tools.remote import manifest as remote_manifest, pack as remote_pack
+
+    root = Path(__file__).resolve().parents[1]
+    pyproj = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    lock_text = (root / "tools/remote/requirements-remote.lock").read_text(encoding="utf-8")
+    assert "requirements.txt" not in lock_text and "pyproject.toml" in lock_text
+
+    def _parse_reqs(lines: list[str]) -> dict[str, Requirement]:
+        out: dict[str, Requirement] = {}
+        for raw in lines:
+            clean = raw.split("#", 1)[0].strip()
+            if not clean:
+                continue
+            req = Requirement(clean)
+            out[canonicalize_name(req.name)] = req
+        return out
+
+    lock_reqs = _parse_reqs(lock_text.splitlines())
+    core_reqs = _parse_reqs(pyproj["project"]["dependencies"])
+    opt_groups = pyproj["project"]["optional-dependencies"]
+    expected_reqs = dict(core_reqs)
+    for group in ("dev", "synthesis", "qlib", "acceleration", "backtest"):
+        for name, req in _parse_reqs(opt_groups[group]).items():
+            if name not in expected_reqs and name != "numpy":
+                expected_reqs[name] = req
+
+    # Every core dependency plus required Colab runtime extras must be present in requirements-remote.lock.
+    required_colab_extras = {
+        "scikit-learn", "dcor", "threadpoolctl", "joblib", "lightgbm",
+        "matplotlib", "seaborn", "numba", "vectorbt", "plotly",
+        "alphalens-reloaded", "filelock",
+    }
+    required_lock_names = set(core_reqs) | required_colab_extras
+    for req_name in sorted(required_lock_names):
+        assert req_name in lock_reqs, f"Required dependency missing from requirements-remote.lock: {req_name}"
+
+    def _bounds(req: Requirement) -> tuple[Version | None, Version | None, Version | None]:
+        eq = lo = hi = None
+        for sp in req.specifier:
+            v = Version(sp.version)
+            if sp.operator == "==":
+                eq = v
+            elif sp.operator == ">=":
+                lo = v if lo is None or v > lo else lo
+            elif sp.operator == "<":
+                hi = v if hi is None or v < hi else hi
+        return eq, lo, hi
+
+    for name, lock_req in lock_reqs.items():
+        if name not in expected_reqs:
+            continue
+        p_req = expected_reqs[name]
+        p_eq, p_lo, p_hi = _bounds(p_req)
+        l_eq, l_lo, l_hi = _bounds(lock_req)
+        if p_eq is not None:
+            assert l_eq == p_eq, f"{name}: lock {lock_req} != exact pin {p_req}"
+        elif l_eq is not None:
+            assert p_req.specifier.contains(l_eq), f"{name}: exact lock {lock_req} violates {p_req}"
+        else:
+            if p_lo is not None:
+                assert l_lo is not None and l_lo >= p_lo, (
+                    f"{name}: lock {lock_req} weaker lower bound than {p_req}"
+                )
+            if p_hi is not None:
+                assert l_hi is not None and l_hi <= p_hi, (
+                    f"{name}: lock {lock_req} missing/weaker upper bound than {p_req}"
+                )
+            else:
+                assert l_hi is None, (
+                    f"{name}: lock {lock_req} adds unexpected upper cap absent from {p_req}"
+                )
+
+    assert "requirements.txt" not in remote_manifest.DEFAULT_ALLOWED_ROOT_FILES
+    assert "requirements.txt" not in remote_pack.DEFAULT_RUNTIME_INCLUDE_PATHS
+
+    nb_text = (root / "tools/remote/colab_worker.ipynb").read_text(encoding="utf-8")
+    nb = json.loads(nb_text)
+    assert nb["cells"][0]["source"].startswith("# AlphaKiln Remote Colab Worker")
+    assert "ALPHAKILN_REMOTE_DIR" in nb_text
+    assert "Quantation" not in nb_text and "QUANT_REMOTE_DIR" not in nb_text
+
+
+def test_nere3265_colab_worker_honors_max_jobs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """NERE-3265 R1 P1-2: Colab worker loop honors QUANT_MAX_JOBS=1 and stops after one job."""
+    import os
+    from types import SimpleNamespace
+    from tools.remote import worker
+
+    nb = Path(__file__).resolve().parents[1] / "tools/remote/colab_worker.ipynb"
+    cells = json.loads(nb.read_text(encoding="utf-8"))["cells"]
+    source = next(c["source"] for c in cells if c["id"] == "cell-3-worker-loop")
+    claims = iter([SimpleNamespace(job_id="first")])
+    monkeypatch.setenv("QUANT_MAX_JOBS", "1")
+    monkeypatch.delenv("ALPHAKILN_MAX_JOBS", raising=False)
+    monkeypatch.setattr(worker, "claim_pending_job_with_handle", lambda *a, **k: next(claims))
+    monkeypatch.setattr(worker, "run_claimed_job", lambda *a, **k: {
+        "job_id": "first", "result_dir": "synthetic-result",
+    })
+    scope = dict(
+        os=os, REMOTE_DIR=tmp_path, LOCAL_WORK_ROOT=tmp_path,
+        WORKER_ID="test", LEASE_TTL_SEC=1, POLL_INTERVAL_SEC=0,
+    )
+    exec(source, scope)
+    assert scope["processed"] == 1
+
+
+@pytest.mark.parametrize("old, new", [
+    ("pydantic>=2,<3", "pydantic==1.10.0"),
+    ("scikit-learn>=1.7", ""),
+    ("scikit-learn>=1.7", "scikit-learn>=1.7,<1.9"),
+])
+def test_nere3265_remote_lock_rejects_drift(
+    monkeypatch: pytest.MonkeyPatch, old: str, new: str
+) -> None:
+    """NERE-3265 R1 P1-3: lock sync test rejects out-of-range exact pin, missing required extra, and stale upper cap."""
+    read_text = Path.read_text
+
+    def read_lock(path: Path, *args, **kwargs) -> str:
+        content = read_text(path, *args, **kwargs)
+        if path.name == "requirements-remote.lock":
+            assert old in content
+            return content.replace(old, new, 1)
+        return content
+
+    monkeypatch.setattr(Path, "read_text", read_lock)
+    with pytest.raises(AssertionError):
+        test_nere3265_remote_lock_and_colab_worker_align_with_pyproject()

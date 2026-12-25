@@ -32,6 +32,15 @@ def _check_calendar_date(value: str | None) -> str | None:
     return value
 
 
+def _check_yaml_calendar_date(value: object) -> str | date:
+    _reject_null(value)
+    if type(value) is date:
+        return value
+    if isinstance(value, str):
+        return _check_calendar_date(value)  # type: ignore[return-value]
+    raise ValueError("date must use YYYY-MM-DD format")
+
+
 class _ParallelCfg(ConfigBaseModel):
     enabled: StrictBool; n_jobs: StrictInt; backend: str
 
@@ -501,11 +510,17 @@ class DsoMiningTemplateConfig(ConfigBaseModel):
     analysis_config: str | None; label: _DsoLabelCfg; search: _DsoSearchCfg
     features: _DsoFeaturesCfg; objective: _DsoObjectiveCfg; output: _DsoOutputCfg; validation: _DsoValidationCfg
     post_rerank: _DsoPostRerankCfg | None = None
+    max_research_date: str | date | None = None
 
     @field_validator("post_rerank", mode="before")
     @classmethod
     def _no_null(cls, value: object) -> object:
         return _reject_null(value)
+
+    @field_validator("max_research_date", mode="before")
+    @classmethod
+    def _check_max_research_date(cls, value: object) -> str | date:
+        return _check_yaml_calendar_date(value)
 
 
 class _PysrDatabaseCfg(ConfigBaseModel):
@@ -577,6 +592,12 @@ class _PysrOutputCfg(ConfigBaseModel):
 class PysrMiningTemplateConfig(ConfigBaseModel):
     database: _PysrDatabaseCfg; data_settings: _PysrDataSettingsCfg; feature_selection: _PysrFeatureSelectionCfg
     pysr_config: _PysrConfigBody; fitness: _PysrFitnessCfg; training: _PysrTrainingCfg; output: _PysrOutputCfg
+    max_research_date: str | date | None = None
+
+    @field_validator("max_research_date", mode="before")
+    @classmethod
+    def _check_max_research_date(cls, value: object) -> str | date:
+        return _check_yaml_calendar_date(value)
 
 
 FACTORS_SCHEMA_RULES: tuple[SchemaRule, ...] = (

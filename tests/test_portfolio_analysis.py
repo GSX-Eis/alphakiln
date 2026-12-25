@@ -1082,3 +1082,365 @@ def test_nere3254_r2_p1_1_liquidation_fee_map_without_verified_owner(paired: boo
         k=1, book=1000., capital_base=1000., session_calendar=SessionCalendar("UTC_24X7", d, "2026-03-11"),
         cashflow_event_map={"cf-liq-000001": "A"})
     assert {e.event_id: e.cashflow_pnl for e in out.ranked_events if e.cashflow_count} == {"A": -0.9}
+
+
+def test_buy_and_hold_uses_opening_equity() -> None:
+    """NERE-3266 (I1/I2): buy_and_hold uses opening-equity returns for ExecutionRecord while daily keeps fixed capital."""
+    rec, cal, days = _review_ledger([], [200., 200., -100.])
+    bench = pd.Series([.01, -.02, .03], index=days)
+    out = compute_delta_sharpe(
+        rec, bench, session_calendar=cal, end_date=days[-1],
+        rebalance="buy_and_hold",
+    )
+    expected = np.array([.2, 1 / 6, -1 / 14])
+    np.testing.assert_allclose(out.aligned_returns["candidate"], expected)
+    np.testing.assert_allclose(out.aligned_returns["blended"], expected)
+    assert np.prod(1 + out.aligned_returns["blended"]) == pytest.approx(1.3)
+
+    def sharpe(returns: np.ndarray | pd.Series) -> float:
+        return float(np.mean(returns) / np.std(returns, ddof=1) * np.sqrt(365))
+
+    assert out.delta_sharpe == pytest.approx(sharpe(expected) - sharpe(bench))
+    assert out.status == "ok"
+
+    # daily mode keeps fixed-capital simple returns pnl / cap unchanged.
+    daily_out = compute_delta_sharpe(rec, bench, session_calendar=cal, end_date=days[-1], rebalance="daily")
+    np.testing.assert_allclose(daily_out.aligned_returns["candidate"], np.array([0.2, 0.2, -0.1]))
+
+    # Counterexample 2: capital=100, 5-day PnL [20, 20, -10, 5, 10] -> exact terminal 1.45 (not old 1.49688).
+    days5 = [f"2026-01-0{i}" for i in range(1, 6)]
+    pnls5 = [20., 20., -10., 5., 10.]
+    eq5 = pa.table(
+        dict(session_date=days5, timestamp_utc=[_utc(d, 23) for d in days5],
+             equity=100. + np.cumsum(pnls5), pnl=pnls5),
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    out5 = compute_delta_sharpe(
+        _make_record(equity=eq5), pd.Series([.01, -.01, .02, -.005, .015], index=days5),
+        session_calendar=SessionCalendar("UTC_24X7", days5[0], days5[-1]),
+        rebalance="buy_and_hold",
+    )
+    exp5 = np.array([20 / 100, 20 / 120, -10 / 140, 5 / 130, 10 / 135])
+    np.testing.assert_allclose(out5.aligned_returns["blended"], exp5)
+    assert np.prod(1 + out5.aligned_returns["blended"]) == pytest.approx(1.45)
+    assert np.prod(1 + out5.aligned_returns["blended"]) != pytest.approx(1.49688, abs=1e-4)
+
+
+def test_buy_and_hold_multi_row_window_i1_i2_override_and_parity() -> None:
+    """NERE-3266 (I1/I2): multi-row session aggregation, window/prefix invariance, no gap bridging, capital_base override, final-day zeroing, zero weights & parity."""
+    days = [f"2026-01-0{i}" for i in range(1, 6)]
+    cal = SessionCalendar("UTC_24X7", days[0], days[-1])
+    bench5 = pd.Series([.01, -.02, .03, .01, -.01], index=days)
+
+    # 1. Multiple PnL rows within the same session aggregate cleanly with opening equity from first row.
+    multi_eq = pa.table(
+        dict(
+            timestamp_utc=[_utc(days[0], 12), _utc(days[0], 23), _utc(days[1], 12), _utc(days[1], 23), _utc(days[2], 23)],
+            session_date=[days[0], days[0], days[1], days[1], days[2]],
+            equity=[1050., 1200., 1300., 1400., 1300.],
+            pnl=[50., 150., 100., 100., -100.],
+        ),
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    out_multi = compute_delta_sharpe(_make_record(equity=multi_eq), bench5.iloc[:3], session_calendar=cal, end_date=days[2], rebalance="buy_and_hold")
+    np.testing.assert_allclose(out_multi.aligned_returns["blended"], np.array([.2, 1 / 6, -1 / 14]))
+    assert np.prod(1 + out_multi.aligned_returns["blended"]) == pytest.approx(1.3)
+
+    # 2. Window start truncation + I1 future perturbation (including NaN/extreme future beyond end_date).
+    pnls5 = [200., 200., -100., 50., 100.]
+    eq5 = pa.table(
+        dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days], equity=1000. + np.cumsum(pnls5), pnl=pnls5),
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    mut_eq5 = pa.table(
+        dict(
+            session_date=days, timestamp_utc=[_utc(d, 23) for d in days],
+            equity=[1200., 1400., 1300., float("nan"), -9e9], pnl=[200., 200., -100., 9e9, -9e9],
+        ),
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    sub_eq = eq5.slice(1, 2)
+    r_win = compute_delta_sharpe(_make_record(equity=eq5), bench5, session_calendar=cal, start_date=days[1], end_date=days[2], rebalance="buy_and_hold")
+    r_sub = compute_delta_sharpe(_make_record(equity=sub_eq), bench5, session_calendar=cal, start_date=days[1], end_date=days[2], rebalance="buy_and_hold")
+    r_mut = compute_delta_sharpe(_make_record(equity=mut_eq5), bench5, session_calendar=cal, start_date=days[1], end_date=days[2], rebalance="buy_and_hold")
+    np.testing.assert_allclose(r_win.aligned_returns["blended"], np.array([1 / 6, -1 / 14]))
+    pd.testing.assert_frame_equal(r_win.aligned_returns, r_sub.aligned_returns)
+    pd.testing.assert_frame_equal(r_win.aligned_returns, r_mut.aligned_returns)
+    assert r_win.delta_sharpe == pytest.approx(r_mut.delta_sharpe)
+
+    # 3. Missing session (I2): never bridges D0 equity across missing D1 into D2; holiday/weekend bridges across non-session days.
+    gap_eq = pa.table(
+        dict(session_date=[days[0], days[2]], timestamp_utc=[_utc(days[0], 23), _utc(days[2], 23)],
+             equity=[1200., 1870.], pnl=[200., 170.]),
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    r_gap = compute_delta_sharpe(
+        _make_record(equity=gap_eq), bench5.iloc[:3], session_calendar=cal, end_date=days[2],
+        rebalance="buy_and_hold", missing_policy="pairwise",
+    )
+    assert r_gap.candidate_missing_dates == (days[1],)
+    assert r_gap.aligned_returns.loc[days[0], "candidate"] == pytest.approx(0.2)
+    assert np.isnan(r_gap.aligned_returns.loc[days[1], "candidate"])
+    assert r_gap.aligned_returns.loc[days[2], "candidate"] == pytest.approx(0.1)  # 170 / (1870 - 170), NOT 170 / 1200
+    assert r_gap.aligned_returns["blended"].iloc[1:].isna().all()
+    assert r_gap.delta_sharpe is None and r_gap.status == "missing_observations"
+
+    cal_5d = SessionCalendar(
+        "SYNTH_5D", "2026-01-01", "2026-01-07",
+        custom_sessions={"timezone": "UTC", "weekdays": [0, 1, 2, 3, 4], "segments": [{"open": "09:00", "close": "15:00", "open_day_offset": 0, "close_day_offset": 0}]},
+    )
+    wk_days = ["2026-01-02", "2026-01-05", "2026-01-06"]  # Fri -> Mon -> Tue (Sat/Sun closed)
+    wk_eq = pa.table(
+        dict(session_date=wk_days, timestamp_utc=[_utc(d, 15) for d in wk_days], equity=[1200., 1400., 1300.], pnl=[200., 200., -100.]),
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    r_wk = compute_delta_sharpe(
+        _make_record(equity=wk_eq, calendar_id="SYNTH_5D", periods_per_year=252.0),
+        pd.Series([.01, -.02, .03], index=wk_days),
+        session_calendar=cal_5d, start_date=wk_days[0], end_date=wk_days[-1], rebalance="buy_and_hold",
+    )
+    np.testing.assert_allclose(r_wk.aligned_returns["blended"], np.array([.2, 1 / 6, -1 / 14]))
+    assert r_wk.candidate_missing_dates == () and r_wk.status == "ok"
+
+    # 4. capital_base override rebases ExecutionRecord equity path while pd.Series stays direct period returns.
+    rec3, cal3, days3 = _review_ledger([], [200., 200., -100.])
+    r_cap = compute_delta_sharpe(
+        rec3, bench5.iloc[:3], session_calendar=cal3, end_date=days3[-1],
+        candidate_capital_base=2000.0, benchmark_capital_base=5000.0, rebalance="buy_and_hold",
+    )
+    np.testing.assert_allclose(r_cap.aligned_returns["candidate"], np.array([200 / 2000, 200 / 2200, -100 / 2400]))
+    assert np.prod(1 + r_cap.aligned_returns["blended"]) == pytest.approx(2300.0 / 2000.0)
+    np.testing.assert_allclose(r_cap.aligned_returns["benchmark"], bench5.iloc[:3].to_numpy())
+
+    # 5. Final-day zeroing allowed (r_last = -1.0, wealth = 0.0).
+    zero_end_eq = pa.table(
+        dict(session_date=days3, timestamp_utc=[_utc(d, 23) for d in days3], equity=[1200., 1400., 0.0], pnl=[200., 200., -1400.]),
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    r_zero_end = compute_delta_sharpe(_make_record(equity=zero_end_eq), bench5.iloc[:3], session_calendar=cal3, end_date=days3[-1], rebalance="buy_and_hold")
+    np.testing.assert_allclose(r_zero_end.aligned_returns["blended"], np.array([.2, 1 / 6, -1.0]))
+    assert np.prod(1 + r_zero_end.aligned_returns["blended"]) == pytest.approx(0.0, abs=1e-12)
+    assert r_zero_end.status == "ok" and r_zero_end.delta_sharpe is not None
+
+    # 6. Zero-weight policy & benchmark vs blended same-basis parity.
+    for wb, wc in ((0.5, 0.5), (0.0, 1.0), (1.0, 0.0)):
+        r_same = compute_delta_sharpe(rec3, rec3, session_calendar=cal3, end_date=days3[-1], w_base=wb, w_cand=wc, rebalance="buy_and_hold")
+        np.testing.assert_allclose(r_same.aligned_returns["benchmark"], np.array([.2, 1 / 6, -1 / 14]))
+        np.testing.assert_allclose(r_same.aligned_returns["blended"], r_same.aligned_returns["benchmark"])
+        assert r_same.delta_sharpe == pytest.approx(0.0, abs=1e-12)
+
+    # Zero candidate weight ignores candidate missing day under pairwise; 50% cash + 50% cand preserves weight drift.
+    r_wc0 = compute_delta_sharpe(
+        _make_record(equity=gap_eq), rec3, session_calendar=cal3, end_date=days3[-1],
+        w_base=1.0, w_cand=0.0, rebalance="buy_and_hold", missing_policy="pairwise",
+    )
+    assert r_wc0.delta_sharpe == pytest.approx(0.0, abs=1e-12) and r_wc0.status == "ok_pairwise_excluded_missing"
+
+    bench_miss = pd.Series([.01, np.nan, .03], index=days3)
+    r_drift = compute_delta_sharpe(
+        rec3, bench_miss, session_calendar=cal3, end_date=days3[-1],
+        w_base=0.0, w_cand=0.5, rebalance="buy_and_hold", missing_policy="pairwise",
+    )
+    # Full path weights: D0 (0.5+0.6=1.1 -> r=0.1), D1 (0.5+0.7=1.2 -> r=0.1/1.1), D2 (0.5+0.65=1.15 -> r=-0.05/1.2).
+    exp_bl_ov = np.array([0.1, -0.05 / 1.2])
+    exp_sr_bl = float(np.mean(exp_bl_ov) / np.std(exp_bl_ov, ddof=1) * np.sqrt(365.0))
+    assert r_drift.blended_sharpe == pytest.approx(exp_sr_bl, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("equities", "pnls", "cap_override"),
+    [
+        ([1200., float("nan"), 1300.], [200., 200., -100.], None),
+        ([1200., float("inf"), 1300.], [200., 200., -100.], None),
+        ([1200., 1400., 1300.], [200., float("nan"), -100.], None),
+        ([200., 400., 300.], [200., 200., -100.], None),        # opening equity = 0.0
+        ([150., 350., 250.], [200., 200., -100.], None),        # opening equity = -50.0
+        ([1200., 0.0, 100.], [200., -1200., 100.], None),       # mid-session zero equity
+        ([1200., 1400., -10.], [200., 200., -1410.], None),     # final-session negative equity
+        ([400., 500., 600.], [-600., 100., 100.], 500.0),       # capital_base override drives equity negative
+    ],
+    ids=[
+        "nan_equity", "inf_equity", "nan_pnl", "zero_open_equity",
+        "neg_open_equity", "mid_zero_equity", "final_neg_equity", "cap_override_neg_equity",
+    ],
+)
+def test_buy_and_hold_non_finite_or_non_positive_equity_fail_closed(
+    equities: list[float], pnls: list[float], cap_override: float | None,
+) -> None:
+    """NERE-3266: buy_and_hold fails closed on any non-finite, negative, or non-final zero equity."""
+    days = ["2026-01-01", "2026-01-02", "2026-01-03"]
+    cal = SessionCalendar("UTC_24X7", days[0], days[-1])
+    eq = pa.table(
+        dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days], equity=equities, pnl=pnls),
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    bench = pd.Series([.01, -.02, .03], index=days)
+    with pytest.raises(ValueError):
+        compute_delta_sharpe(
+            _make_record(equity=eq), bench, session_calendar=cal,
+            candidate_capital_base=cap_override, rebalance="buy_and_hold",
+        )
+    # pd.Series in buy_and_hold enforces matching equity-positivity rules (final -1.0 allowed, mid -1.0 / <-1.0 fail-closed).
+    for bad_s in ([0.1, -1.0, 0.05], [0.1, 0.05, -1.2]):
+        with pytest.raises(ValueError):
+            compute_delta_sharpe(pd.Series(bad_s, index=days), bench, session_calendar=cal, rebalance="buy_and_hold")
+    ok_zero_end = compute_delta_sharpe(pd.Series([0.2, 1 / 6, -1.0], index=days), bench, session_calendar=cal, rebalance="buy_and_hold")
+    assert ok_zero_end.status == "ok" and np.prod(1 + ok_zero_end.aligned_returns["blended"]) == pytest.approx(0.0, abs=1e-12)
+
+
+@pytest.mark.parametrize("scenario", ["clean_intraday", "multi_day_closed", "unclosed_only", "multi_day_and_unclosed"])
+def test_drop_top_k_attribution_warnings_contract(scenario: str) -> None:
+    """NERE-3266: mode='attribution' flags multi-day MTM and unclosed events in warnings with zero false positives on clean intraday events."""
+    if scenario == "clean_intraday":
+        rec, cal, _ = _c1_five_dual_leg_record()
+        res = analyze_drop_top_k(rec, k=1, book=10_000.0, capital_base=10_000.0, mode="attribution", session_calendar=cal)
+        assert res.warnings == () and res.to_dict()["warnings"] == []
+        return
+
+    days = ["2026-01-01", "2026-01-02", "2026-01-03"]
+    cal = SessionCalendar("UTC_24X7", days[0], days[-1])
+    if scenario == "multi_day_closed":
+        fills = pa.Table.from_pylist([
+            dict(fill_id="f0", timestamp_utc=_utc(days[0], 10), instrument_id="SYN", side="BUY", qty=1., price=100., multiplier=1., fee=0., spread_group_id="ev_md"),
+            dict(fill_id="f1", timestamp_utc=_utc(days[2], 10), instrument_id="SYN", side="SELL", qty=1., price=120., multiplier=1., fee=0., spread_group_id="ev_md"),
+        ], schema=TABLE_SCHEMAS["fills"])
+        eq = pa.table(dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days], equity=[1010., 1015., 1020.], pnl=[10., 5., 5.]), schema=TABLE_SCHEMAS["equity"])
+        rec = _make_record(fills=fills, equity=eq)
+        res = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., mode="attribution", session_calendar=cal)
+        assert len(res.warnings) == 1
+        assert "multi_day_mtm" in res.warnings[0] and "ev_md" in res.warnings[0] and "counterfactual_rerun" in res.warnings[0]
+        assert res.to_dict()["warnings"] == list(res.warnings)
+        # mode='counterfactual_rerun' does not emit attribution approximation warnings.
+        cf_eq = pa.table(dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days], equity=[1000., 1000., 1000.], pnl=[0., 0., 0.]), schema=TABLE_SCHEMAS["equity"])
+        res_cf = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., mode="counterfactual_rerun", counterfactual_record=_make_record(equity=cf_eq), session_calendar=cal)
+        assert res_cf.warnings == ()
+    elif scenario == "unclosed_only":
+        fills = pa.Table.from_pylist([
+            dict(fill_id="f0", timestamp_utc=_utc(days[2], 10), instrument_id="SYN", side="BUY", qty=1., price=100., multiplier=1., fee=0., spread_group_id="ev_open"),
+        ], schema=TABLE_SCHEMAS["fills"])
+        eq = pa.table(dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days], equity=[1000., 1000., 1010.], pnl=[0., 0., 10.]), schema=TABLE_SCHEMAS["equity"])
+        res = analyze_drop_top_k(_make_record(fills=fills, equity=eq), k=1, book=1000., capital_base=1000., mode="attribution", session_calendar=cal)
+        assert len(res.warnings) == 1
+        assert "unclosed_events" in res.warnings[0] and "ev_open" in res.warnings[0]
+    else:
+        fills = pa.Table.from_pylist([
+            dict(fill_id="f0", timestamp_utc=_utc(days[0], 10), instrument_id="SYN", side="BUY", qty=1., price=100., multiplier=1., fee=0., spread_group_id="ev_md"),
+            dict(fill_id="f1", timestamp_utc=_utc(days[1], 10), instrument_id="SYN", side="SELL", qty=1., price=110., multiplier=1., fee=0., spread_group_id="ev_md"),
+            dict(fill_id="f2", timestamp_utc=_utc(days[2], 10), instrument_id="SYN", side="BUY", qty=1., price=110., multiplier=1., fee=0., spread_group_id="ev_open"),
+        ], schema=TABLE_SCHEMAS["fills"])
+        eq = pa.table(dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days], equity=[1005., 1010., 1025.], pnl=[5., 5., 15.]), schema=TABLE_SCHEMAS["equity"])
+        res = analyze_drop_top_k(_make_record(fills=fills, equity=eq), k=1, book=1000., capital_base=1000., mode="attribution", session_calendar=cal)
+        assert len(res.warnings) == 2
+        assert any("multi_day_mtm" in w and "ev_md" in w for w in res.warnings)
+        assert any("unclosed_events" in w and "ev_open" in w for w in res.warnings)
+
+
+@pytest.mark.parametrize("intraday_equity", [-100., 0.])
+def test_buy_and_hold_rejects_intraday_nonpositive_equity(intraday_equity: float) -> None:
+    """NERE-3266 R1 P0 #1: buy_and_hold rejects intraday zero/negative equity rows; final-day zero exception applies only to final row of final session."""
+    _, cal, days = _review_ledger([], [200., 200., -100.])
+    equity = pa.table(dict(
+        session_date=[days[0], *days],
+        timestamp_utc=[_utc(days[0], 12), *[_utc(d, 23) for d in days]],
+        equity=[intraday_equity, 1200., 1400., 1300.],
+        pnl=[intraday_equity - 1000., 1200. - intraday_equity, 200., -100.],
+    ), schema=TABLE_SCHEMAS["equity"])
+    bench = pd.Series([.01, -.02, .03], index=days)
+    with pytest.raises(ValueError):
+        compute_delta_sharpe(_make_record(equity=equity), bench,
+                             session_calendar=cal, end_date=days[-1],
+                             rebalance="buy_and_hold")
+    # Also verify non-final intraday zero on the final session fails closed even if closing row recovers.
+    eq_final_dip = pa.table(dict(
+        session_date=[*days[:2], days[2], days[2]],
+        timestamp_utc=[_utc(days[0], 23), _utc(days[1], 23), _utc(days[2], 12), _utc(days[2], 23)],
+        equity=[1200., 1400., 0., 1300.],
+        pnl=[200., 200., -1400., 1300.],
+    ), schema=TABLE_SCHEMAS["equity"])
+    with pytest.raises(ValueError):
+        compute_delta_sharpe(_make_record(equity=eq_final_dip), bench,
+                             session_calendar=cal, end_date=days[-1],
+                             rebalance="buy_and_hold")
+
+
+@pytest.mark.parametrize("extra_session", [False, True])
+def test_delta_sharpe_daily_preserves_input_contract(extra_session: bool) -> None:
+    """NERE-3266 R1 P1 #2: daily mode preserves baseline Series capital_base ignore and strict calendar-axis rejection."""
+    _, cal, days = _review_ledger([], [200., 200., -100.])
+    series = pd.Series([.01, -.02, .03], index=days)
+    kwargs: dict[str, Any] = dict(session_calendar=cal, end_date=days[-1], rebalance="daily")
+    if extra_session:
+        extra = pd.concat([series, pd.Series([.02], index=["2026-01-04"])])
+        with pytest.raises(ValueError, match="non-session date"):
+            compute_delta_sharpe(series, extra, **kwargs)
+    else:
+        result = compute_delta_sharpe(series, series, candidate_capital_base=0., **kwargs)
+        np.testing.assert_allclose(result.aligned_returns["candidate"], series.to_numpy())
+
+
+def test_buy_and_hold_ignores_duplicate_future_sessions() -> None:
+    """NERE-3266 R1 P1 #3 (I1): buy_and_hold truncates out-of-window Series dates before duplicate checks."""
+    rec, cal, days = _review_ledger([], [200., 200., -100.])
+    bench = pd.Series([.01, -.02, .03], index=days)
+    future = pd.Series([.1, .2], index=["2026-01-04"] * 2)
+    kwargs: dict[str, Any] = dict(session_calendar=cal, end_date=days[-1], rebalance="buy_and_hold")
+    expected = compute_delta_sharpe(rec, bench, **kwargs)
+    actual = compute_delta_sharpe(rec, pd.concat([bench, future]), **kwargs)
+    pd.testing.assert_frame_equal(actual.aligned_returns, expected.aligned_returns)
+    assert actual.delta_sharpe == expected.delta_sharpe
+
+
+@pytest.mark.parametrize("carry_in", [True, False])
+def test_attribution_warnings_follow_held_positions(carry_in: bool) -> None:
+    """NERE-3266 R1 P1 #4: attribution warnings track actual cross-session held exposure and carry-in unclosed positions."""
+    rec, cal, days = _review_ledger([("BUY", 1., 100.)], [0., 10., 20.], "evt")
+    if not carry_in:
+        rows = [dict(fill_id=str(i), timestamp_utc=_utc(days[i // 2], 12 + i % 2),
+                     instrument_id="SYN", side=side, qty=1., price=price,
+                     multiplier=1., fee=0., spread_group_id="evt")
+                for i, (side, price) in enumerate(
+                    [("BUY", 100.), ("SELL", 110.), ("BUY", 100.), ("SELL", 120.)])]
+        ledger, _, _ = _review_ledger([], [10., 20., 0.])
+        rec = _make_record(equity=ledger.equity,
+                           fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]))
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal,
+                             window_start=days[1] if carry_in else None, window_end=days[-1])
+    if carry_in:
+        assert any("unclosed_events" in w and "evt" in w for w in out.warnings)
+    else:
+        assert out.warnings == ()
+
+
+@pytest.mark.parametrize(
+    ("error_payload", "reason", "exit_code", "expected_msg", "expected_exit"),
+    [
+        (None, "runner crashed", 1, "runner crashed", 1),
+        ({}, "empty error map", 2, "empty error map", 2),
+        (None, "", 0, "backtest failed", 1),
+        ({"message": "explicit err"}, "fallback reason", 3, "explicit err", 3),
+    ],
+    ids=["error_none_uses_reason", "empty_error_dict_uses_reason", "empty_error_and_reason_uses_default", "explicit_error_message"],
+)
+def test_nere3265_capital_batch_failed_tier_error_fallback(
+    tmp_path: Path,
+    error_payload: dict[str, Any] | None,
+    reason: str,
+    exit_code: int,
+    expected_msg: str,
+    expected_exit: int,
+) -> None:
+    """NERE-3265 TD-P0-1: failed tier with res.error=None or empty error never raises AttributeError on .summary/.get."""
+    def _failing_runner(ns: argparse.Namespace) -> harness_runner.HarnessResult:
+        return harness_runner.HarnessResult(
+            action="backtest", ok=False, exit_code=exit_code, status="failed", reason=reason,
+            mode="local", output_dir=tmp_path / ns.run_id, command=["backtest"],
+            metrics={}, artifacts=[], warnings=[], run_id=ns.run_id,
+            error=error_payload, backend="vectorbt_native",
+        )
+
+    batch = run_capital_batch(bundle="b", output_root=tmp_path / "out", capitals=[1000.0], backtest_runner=_failing_runner)
+    assert batch.all_ok is False
+    tier = batch.tiers[0]
+    assert tier.ok is False
+    assert tier.exit_code == expected_exit
+    assert tier.error == expected_msg

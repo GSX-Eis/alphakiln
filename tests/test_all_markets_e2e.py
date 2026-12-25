@@ -814,15 +814,13 @@ def test_core_markets_3_4_futures_roll_i3_vectorbt_and_nautilus_staging(
     """Core #3 & #4 + C3 (I3): CN & CME futures roll gap invariance, rules (per_lot/notional/close_today/limit/MMR), VectorBT & Nautilus staging."""
     # 1. Rules verification: per_lot vs notional_rate, close_today, limit_prices + order_rejected, MMR.
     rules_path = MARKETS_DIR / market_id / "rules.yaml"
+    rules = load_execution_rules(rules_path)
+    assert rules.schema_version == "execution_rules.v1"
     if market_id == "cn_futures":
-        with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
-            rules = load_execution_rules(rules_path)
         assert fee(old_cid, "close_today", 2.0, 3500.0, rules=rules) == pytest.approx(12.0)
         assert fee("SYN_RATE2605.SHFE", "open", 1.0, 3000.0, rules=rules, multiplier=10.0) == pytest.approx(3.0)
         exch = "SHFE"
     else:
-        rules = load_execution_rules(rules_path)
-        assert rules.schema_version == "execution_rules.v1"
         assert fee(old_cid, "open", 2.0, 5000.0, rules=rules) == pytest.approx(4.5)
         assert fee(old_cid, "close_today", 2.0, 5000.0, rules=rules) == pytest.approx(4.5)
         assert fee("SYN_RATE2606.CME", "open", 1.0, 5000.0, rules=rules, product_root="SYN_RATE") == pytest.approx(10.0)

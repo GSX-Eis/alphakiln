@@ -114,7 +114,7 @@ def run_capital_batch(
         tier_exit_code = int(res.exit_code) if (tier_ok or int(res.exit_code) != 0) else 1
         err_msg = (
             None if tier_ok else
-            str(res.error.get("message") or res.summary.get("reason") or "backtest failed") if not res.ok else rec_err
+            str(((res.error if isinstance(res.error, Mapping) else None) or {}).get("message") or res.reason or "backtest failed") if not res.ok else rec_err
         )
         tiers.append(CapitalTierResult(
             cap, tier_ok, tier_exit_code, tier_run_id, str(rec_path) if rec_path else None, res.backend, ann_days,

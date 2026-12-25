@@ -13,7 +13,7 @@ from utils.config.lint import LintIssue
 import pandas_market_calendars as pmc
 from utils.config.loader import ConfigError, resolve_yaml_dict
 from utils.config.registry import ConfigBaseModel, SchemaRule
-from utils.contracts.execution_rules import ContractOverrideSpec, ExecutionRulesConfig, RuleEntrySpec
+from utils.contracts.execution_rules import ExecutionRulesConfig
 
 _CURRENCY_RE = re.compile(r"^[A-Z]{3,8}$")
 _DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$")
@@ -234,29 +234,8 @@ class MarketDataAccessConfig(ConfigBaseModel):
     index_constituents: _IndexConstituentsSpec | None = None
 
 
-class _LegacyExecutionRulesConfig(ConfigBaseModel):
-    """Thin YAML compatibility schema for legacy ``cn_futures_rules.v1``."""
-
-    schema_version: Literal["cn_futures_rules.v1"]
-    limit_reference: Literal["prev_close"]
-    products: dict[str, RuleEntrySpec] = Field(min_length=1)
-    contracts: dict[str, ContractOverrideSpec] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def _validate_legacy_rules(self) -> _LegacyExecutionRulesConfig:
-        for prod, rule in self.products.items():
-            if rule.limit_pct is None:
-                raise ValueError(f"products.{prod}.limit_pct is required for legacy schema")
-        for cid, ov in self.contracts.items():
-            if ov.instrument_kind is not None:
-                raise ValueError(f"contracts.{cid}.instrument_kind is not supported in legacy schema")
-        return self
-
-
-class MarketExecutionRulesConfig(
-    RootModel[Annotated[ExecutionRulesConfig | _LegacyExecutionRulesConfig, Field(discriminator="schema_version")]]
-):
-    """Schema for ``config/markets/<market_id>/rules.yaml`` (``execution_rules.v1`` + legacy compat)."""
+class MarketExecutionRulesConfig(ExecutionRulesConfig):
+    """Schema for ``config/markets/<market_id>/rules.yaml`` (``execution_rules.v1``)."""
 
 
 class _ProviderBlock(ConfigBaseModel):
