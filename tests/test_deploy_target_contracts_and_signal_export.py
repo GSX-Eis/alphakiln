@@ -2892,7 +2892,7 @@ def _run_deploy_cli(argv: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyP
     from tools.agent_harness.handlers.deploy import handle_deploy
     from tools.agent_harness.parser import build_parser
 
-    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(tmp_path / "harness_runs"))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(tmp_path / "harness_runs"))
     args = build_parser().parse_args(argv)
     return handle_deploy(args)
 
@@ -3370,3 +3370,45 @@ def test_traditional_futures_rejects_crypto_style_and_continuous_symbols_nere316
         validate_instruments_for_market_profile(
             [bad_symbol], profile, source_name="target_positions", code=TARGET_BUNDLE_INVALID,
         )
+
+
+@pytest.mark.parametrize("bad", ["positions", "calendar"])
+def test_signal_export_dry_run_rejects_invalid_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], bad: str,
+) -> None:
+    """NERE-3278 R1 P1-2: CLI and MCP signal_export --dry-run reject missing positions & mismatched calendar_hash."""
+    import os
+    from tools import _mcp_worker as worker, mcp_server
+    from tools.agent_harness import cli
+
+    db, slot, _ = _write_harness_v2_fixture(tmp_path)
+    db_id = "cn_futures_v2"
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {db_id: str(db)}}))
+    monkeypatch.setattr(
+        mcp_server._WORKER, "call",
+        lambda entrypoint, argv=(): worker._handle_request({
+            "entrypoint": entrypoint, "argv": list(argv), "cwd": os.getcwd(), "env": dict(os.environ),
+        }),
+    )
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="cn_futures", frequency="1d",
+        allow_short=True, benchmark_instrument=None,
+    )
+    bdir, positions, out = (tmp_path / name for name in ("bundle", "positions.jsonl", "out"))
+    if bad == "positions":
+        bundle, _ = _freeze_bundle_calendar(bundle, db_id, slot, tmp_path)
+    else:
+        positions.write_text("\n".join(map(json.dumps, _sample_futures_spread_positions())) + "\n", encoding="utf-8")
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    rc = cli.main([
+        "export-strategy", "--target=signal_export", f"--bundle-dir={bdir}",
+        f"--output-dir={out}", f"--market-db={db_id}", f"--slot={slot}",
+        f"--target-positions={positions}", "--dry-run",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    mcp_payload = mcp_server.export_strategy(
+        str(bdir), "signal_export", str(out),
+        market_db=db_id, slot=str(slot), target_positions=str(positions), dry_run=True,
+    )
+    assert rc == 2 and payload["ok"] is False and payload == mcp_payload and not out.exists()
+    assert ("positions.jsonl" if bad == "positions" else "calendar_hash") in payload["error"]["message"]

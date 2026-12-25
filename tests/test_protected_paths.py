@@ -326,7 +326,7 @@ def test_backtest_protects_resolved_strategy_source_from_json_out(
 def test_deploy_and_mcp_share_identical_output_validation_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CLI deploy and MCP export_strategy_dry_run reject the exact same volume root, symlink, env root, and input overlaps."""
+    """CLI deploy and MCP export-strategy --dry-run reject the exact same volume root, symlink, env root, and input overlaps."""
     from tests.test_public_mcp import _make_minimal_signal_bundle
 
     bdir = _make_minimal_signal_bundle(tmp_path / "bundle")
@@ -339,20 +339,27 @@ def test_deploy_and_mcp_share_identical_output_validation_rules(
     sym_dir.symlink_to(tmp_path / "real_target")
     (tmp_path / "real_target").mkdir()
 
+    def _run_mcp_dry(out_path: Path) -> dict[str, object]:
+        return mcp_worker._handle_request({
+            "entrypoint": "agent_harness",
+            "cwd": str(tmp_path),
+            "env": dict(os.environ),
+            "argv": [
+                "export-strategy", f"--bundle-dir={bdir}", "--target=signal_export",
+                f"--output-dir={out_path}", "--dry-run",
+            ],
+        })
+
     for bad_out in (_VOL_DISK, sym_dir / "child", ro_env / "sub", bdir):
         with pytest.raises(ValueError):
             deploy_handler.validate_export_output_dir(bad_out, target_name="signal_export", bundle_dir=bdir)
-        mcp_res = mcp_worker._run_export_strategy_dry_run(
-            {"bundle_dir": str(bdir), "target": "signal_export", "output_dir": str(bad_out)},
-        )
+        mcp_res = _run_mcp_dry(bad_out)
         assert mcp_res["ok"] is False and mcp_res["exit_code"] == 2
 
     # Legitimate disjoint output succeeds identically in both.
     ok_out = tmp_path / "safe_export"
     assert deploy_handler.validate_export_output_dir(ok_out, target_name="signal_export", bundle_dir=bdir) == ok_out.resolve()
-    mcp_ok = mcp_worker._run_export_strategy_dry_run(
-        {"bundle_dir": str(bdir), "target": "signal_export", "output_dir": str(ok_out)},
-    )
+    mcp_ok = _run_mcp_dry(ok_out)
     assert mcp_ok["ok"] is True and mcp_ok["dry_run"] is True
 
 
@@ -462,7 +469,7 @@ def test_export_binding_preflight_emits_json(tmp_path: Path, monkeypatch: pytest
     from tools.agent_harness.cli import main
 
     receipt_root = tmp_path / "receipts"
-    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(receipt_root))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(receipt_root))
     monkeypatch.setenv("QUANT_DATA_BINDINGS", "[]")
     rc = main([
         "export-strategy", "--target", "signal_export",

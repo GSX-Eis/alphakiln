@@ -1021,11 +1021,11 @@ def test_time_series_output_dir_isolates_repo_root_and_preserves_precedence(
     monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', fake_repo / 'outputs' / 'agent_harness')
     existing_py = os.environ.get('PYTHONPATH', '')
     monkeypatch.setenv('PYTHONPATH', f'{ROOT}{os.pathsep}{existing_py}' if existing_py else str(ROOT))
-    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('ALPHAKILN_OUTPUTS_DIR', raising=False)
     monkeypatch.delenv('TASK_MANAGER_ROOT', raising=False)
     monkeypatch.chdir(fake_repo)
 
-    # C1: --output-dir without --output-root / QUANTATION_OUTPUTS_DIR writes nothing to repo root.
+    # C1: --output-dir without --output-root / ALPHAKILN_OUTPUTS_DIR writes nothing to repo root.
     eval_dir = (tmp_path / 'isolated_eval').resolve()
     args_c1 = cli.build_parser().parse_args([
         'time-series-analysis', '--config', str(cfg_path), '--output-dir', str(eval_dir),
@@ -1047,7 +1047,7 @@ def test_time_series_output_dir_isolates_repo_root_and_preserves_precedence(
     assert res_c2.ok is True
     assert res_c2.output_dir.resolve().is_relative_to(fake_repo / 'outputs' / 'agent_harness' / 'time-series-analysis')
 
-    # C3: explicit --output-root and QUANTATION_OUTPUTS_DIR take precedence; overlap guards still reject.
+    # C3: explicit --output-root and ALPHAKILN_OUTPUTS_DIR take precedence; overlap guards still reject.
     explicit_root = (tmp_path / 'explicit_root').resolve()
     args_c3_root = cli.build_parser().parse_args([
         'time-series-analysis', '--config', str(cfg_path),
@@ -1057,14 +1057,14 @@ def test_time_series_output_dir_isolates_repo_root_and_preserves_precedence(
     assert res_c3_root.output_dir.resolve().is_relative_to(explicit_root / 'time-series-analysis')
 
     env_outputs = (tmp_path / 'env_outputs').resolve()
-    monkeypatch.setenv('QUANTATION_OUTPUTS_DIR', str(env_outputs))
+    monkeypatch.setenv('ALPHAKILN_OUTPUTS_DIR', str(env_outputs))
     args_c3_env = cli.build_parser().parse_args([
         'time-series-analysis', '--config', str(cfg_path),
         '--output-dir', str(eval_dir), '--dry-run',
     ])
     res_c3_env = cli._handle_time_series_analysis(args_c3_env)
     assert res_c3_env.output_dir.resolve().is_relative_to(env_outputs / 'agent_harness' / 'time-series-analysis')
-    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('ALPHAKILN_OUTPUTS_DIR', raising=False)
 
     overlap_db = cli.build_parser().parse_args([
         'time-series-analysis', '--config', str(cfg_path),
@@ -1091,7 +1091,7 @@ def test_invalid_explicit_output_path_is_structured(
     repo.mkdir()
     monkeypatch.setattr(runner, 'REPO_ROOT', repo)
     monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', repo / 'outputs' / 'agent_harness')
-    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('ALPHAKILN_OUTPUTS_DIR', raising=False)
     monkeypatch.chdir(repo)
     rc = cli.main(['time-series-analysis', '--output-dir', '~nere1869reviewnonexistentuser/out', '--dry-run'])
     captured = capsys.readouterr()
@@ -1110,7 +1110,7 @@ def test_writable_output_with_readonly_parent(
     repo.mkdir()
     monkeypatch.setattr(runner, 'REPO_ROOT', repo)
     monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', repo / 'outputs' / 'agent_harness')
-    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('ALPHAKILN_OUTPUTS_DIR', raising=False)
     monkeypatch.chdir(repo)
     out = tmp_path / 'mount' / 'out'
     out.mkdir(parents=True)
@@ -1137,7 +1137,7 @@ def test_writable_output_with_occupied_metadata_sibling(
     repo.mkdir()
     monkeypatch.setattr(runner, 'REPO_ROOT', repo)
     monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', repo / 'outputs' / 'agent_harness')
-    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('ALPHAKILN_OUTPUTS_DIR', raising=False)
     monkeypatch.chdir(repo)
     out = tmp_path / 'out'
     out.mkdir()
@@ -1165,7 +1165,7 @@ def test_unusable_metadata_paths_reject_with_precondition_error(
     repo.mkdir()
     monkeypatch.setattr(runner, 'REPO_ROOT', repo)
     monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', repo / 'outputs' / 'agent_harness')
-    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('ALPHAKILN_OUTPUTS_DIR', raising=False)
     monkeypatch.chdir(repo)
 
     out = tmp_path / 'out'
@@ -1214,7 +1214,7 @@ def test_time_series_output_root_and_public_output_dir_isolate_repo_root(
     monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', fake_repo / 'outputs' / 'agent_harness')
     existing_py = os.environ.get('PYTHONPATH', '')
     monkeypatch.setenv('PYTHONPATH', f'{ROOT}{os.pathsep}{existing_py}' if existing_py else str(ROOT))
-    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('ALPHAKILN_OUTPUTS_DIR', raising=False)
     monkeypatch.delenv('TASK_MANAGER_ROOT', raising=False)
     monkeypatch.chdir(fake_repo)
 
@@ -1418,7 +1418,7 @@ def test_time_series_cli_config_dir_precedence_and_cli_cwd_flags(
     monkeypatch.setenv('PYTHONPATH', f'{ROOT}{os.pathsep}{existing_py}' if existing_py else str(ROOT))
     monkeypatch.setattr(runner, 'REPO_ROOT', ws_root)
     monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', ws_root / 'outputs' / 'agent_harness')
-    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('ALPHAKILN_OUTPUTS_DIR', raising=False)
     monkeypatch.chdir(caller)
 
     cfg: dict = {

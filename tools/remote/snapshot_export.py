@@ -219,6 +219,17 @@ def _valid_for_cal(valid_sessions: Any, r_cal: Any, d: date | None) -> bool:
     return d is not None and target is not None and d in target
 
 
+def _safe_session_owner_date(r_cal: Any, ts_utc: Any, r_view: str, r_freq: Any) -> date | None:
+    """Resolve calendar session owner date, mapping only coverage/lookup misses to None."""
+    from utils.session_calendar import CalendarCoverageError
+
+    try:
+        owner = r_cal.session_at(ts_utc, r_view, frequency=r_freq)
+    except (CalendarCoverageError, LookupError):
+        return None
+    return date.fromisoformat(owner.session_date) if owner is not None else None
+
+
 def _resolve_session_owner_dates(
     df: pd.DataFrame, ts_series: pd.Series, *, calendar: Any, calendar_view: str, calendar_freq: Any, timezone_name: str | None,
 ) -> pd.Series:
@@ -233,11 +244,7 @@ def _resolve_session_owner_dates(
     for idx_pos, ts in enumerate(parsed_ts):
         r_cal = _row_calendar(calendar, df[inst_col].iat[idx_pos] if inst_col is not None else None)
         r_view, r_freq = _row_view_and_freq(df, idx_pos, view_col=view_col, has_freq=has_freq, calendar_view=calendar_view, calendar_freq=calendar_freq)
-        try:
-            owner = r_cal.session_at(ts, r_view, frequency=r_freq)
-            owners.append(date.fromisoformat(owner.session_date) if owner is not None else None)
-        except Exception:
-            owners.append(None)
+        owners.append(_safe_session_owner_date(r_cal, ts, r_view, r_freq))
     return pd.Series(owners, index=df.index, dtype="object")
 
 
@@ -334,14 +341,10 @@ def _filter_calendar_mask(
             for idx_pos, ts in enumerate(parsed_ts):
                 r_cal = _row_calendar(calendar, df[inst_col].iat[idx_pos] if inst_col is not None else None)
                 r_view, r_freq = _row_view_and_freq(df, idx_pos, view_col=view_col, has_freq=has_freq, calendar_view=calendar_view, calendar_freq=calendar_freq)
-                try:
-                    owner = r_cal.session_at(ts, r_view, frequency=r_freq)
-                    owner_d = date.fromisoformat(owner.session_date) if owner is not None else None
-                    ok = owner_d is not None and _valid_for_cal(valid_sessions, r_cal, owner_d)
-                    if ok and sess_dates is not None:
-                        ok = owner_d == sess_dates.iat[idx_pos]
-                except Exception:
-                    ok = False
+                owner_d = _safe_session_owner_date(r_cal, ts, r_view, r_freq)
+                ok = owner_d is not None and _valid_for_cal(valid_sessions, r_cal, owner_d)
+                if ok and sess_dates is not None:
+                    ok = owner_d == sess_dates.iat[idx_pos]
                 valid_list.append(ok)
             mask &= pd.Series(valid_list, index=df.index, dtype=bool)
     return mask
@@ -665,13 +668,9 @@ def _read_csv_window_frozen(
                 raise ContractValidationError(f"Unparseable CSV date in {path}: {row[p_idx]!r}") from exc
             r_view = row[view_idx].strip() if (view_idx is not None and row[view_idx].strip()) else calendar_view
             r_freq = row[freq_idx].strip() if (freq_idx is not None and row[freq_idx].strip()) else calendar_freq
-            try:
-                owner = r_cal.session_at(ts_utc, r_view, frequency=r_freq)
-            except Exception:
-                owner = None
-            if owner is None:
+            p_date = _safe_session_owner_date(r_cal, ts_utc, r_view, r_freq)
+            if p_date is None:
                 continue
-            p_date = date.fromisoformat(owner.session_date)
         else:
             try:
                 p_date = _parse_single_date(row[p_idx], timezone_name=timezone_name)
@@ -969,7 +968,7 @@ def _pit_base_metadata() -> dict[str, Any]:
     try:
         from backtest_and_analysis.time_series import RESULT_SCHEMA_VERSION
         eval_ver = str(RESULT_SCHEMA_VERSION)
-    except Exception:
+    except ImportError:
         eval_ver = "bar_evaluation.v2"
     return {
         "pit_adjustment_semantics": "backward_pit_as_of_t",

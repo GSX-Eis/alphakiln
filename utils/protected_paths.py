@@ -63,9 +63,9 @@ def raw_output_root(raw: str | Path | None, *, default_root: Path) -> Path:
     """Return raw (un-resolved) output root preserving symlinks and exact path characters."""
     if raw is not None and str(raw).strip():
         return _expand_user_checked(raw, "--output-root")
-    configured = os.environ.get("QUANTATION_OUTPUTS_DIR")
+    configured = os.environ.get("ALPHAKILN_OUTPUTS_DIR")
     if configured is not None and configured.strip():
-        return _expand_user_checked(configured, "QUANTATION_OUTPUTS_DIR") / "agent_harness"
+        return _expand_user_checked(configured, "ALPHAKILN_OUTPUTS_DIR") / "agent_harness"
     return default_root
 
 

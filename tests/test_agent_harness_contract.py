@@ -402,7 +402,7 @@ def test_external_cwd_and_site_packages_path_resolution(tmp_path: Path, monkeypa
     site_dir = (tmp_path / "venv" / "lib" / "python3.12" / "site-packages").resolve()
     site_dir.mkdir(parents=True)
 
-    for key in ("QUANTATION_OUTPUTS_DIR", "TASK_MANAGER_ROOT", "FACTORPILOT_ROOT", "QUANT_EXECUTION_DIR"):
+    for key in ("ALPHAKILN_OUTPUTS_DIR", "ALPHAKILN_ROOT", "TASK_MANAGER_ROOT", "QUANT_EXECUTION_DIR"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.chdir(caller_dir)
 
@@ -441,7 +441,7 @@ def test_external_cwd_cli_resolves_relative_paths_and_outputs_to_cwd(tmp_path: P
 
     caller_dir = (tmp_path / "external_caller").resolve()
     _write_external_bar_workspace(caller_dir)
-    env = {k: v for k, v in os.environ.items() if k not in ("QUANTATION_OUTPUTS_DIR", "TASK_MANAGER_ROOT", "FACTORPILOT_ROOT")}
+    env = {k: v for k, v in os.environ.items() if k not in ("ALPHAKILN_OUTPUTS_DIR", "ALPHAKILN_ROOT", "TASK_MANAGER_ROOT")}
     env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO_ROOT)
 
     payload = _run_harness_cli(
@@ -475,7 +475,7 @@ def test_site_packages_install_writes_only_to_cwd_and_keeps_package_assets(tmp_p
         return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None for p in sorted(root.rglob("*"))}
 
     before_snapshot = _snap(site_dir)
-    env = {k: v for k, v in os.environ.items() if k not in ("QUANTATION_OUTPUTS_DIR", "TASK_MANAGER_ROOT", "FACTORPILOT_ROOT", "QUANT_DATA_BINDINGS")}
+    env = {k: v for k, v in os.environ.items() if k not in ("ALPHAKILN_OUTPUTS_DIR", "ALPHAKILN_ROOT", "TASK_MANAGER_ROOT", "QUANT_DATA_BINDINGS")}
     env.update(PYTHONPATH=str(site_dir), PYTHONDONTWRITEBYTECODE="1")
 
     def _set_readonly(readonly: bool) -> None:

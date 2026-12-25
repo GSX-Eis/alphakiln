@@ -253,7 +253,7 @@ def test_nq_intraday_output_dir_from_repo_root_creates_no_repo_artifacts(
     monkeypatch.setenv("PYTHONPATH", f"{ROOT}{os.pathsep}{existing_py}" if existing_py else str(ROOT))
     monkeypatch.setattr(runner, "REPO_ROOT", fake_repo)
     monkeypatch.setattr(runner, "DEFAULT_OUTPUT_ROOT", fake_repo / "outputs" / "agent_harness")
-    monkeypatch.delenv("QUANTATION_OUTPUTS_DIR", raising=False)
+    monkeypatch.delenv("ALPHAKILN_OUTPUTS_DIR", raising=False)
     monkeypatch.delenv("TASK_MANAGER_ROOT", raising=False)
     monkeypatch.chdir(fake_repo)
 
@@ -280,7 +280,7 @@ def full_report_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict:
     external_outputs_dir = tmp_path_factory.mktemp("external_quantation_outputs")
     before_root = {name: (ROOT / name).exists() for name in ("outputs", "tmp", "cache")}
     with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("QUANTATION_OUTPUTS_DIR", str(external_outputs_dir))
+        mp.setenv("ALPHAKILN_OUTPUTS_DIR", str(external_outputs_dir))
         summary = run_full_report(
             out_dir,
             seed=42,
@@ -428,7 +428,7 @@ def test_nq_full_report_e2e_contracts_and_session_isolation(
         for entry in view_info["artifacts"].values()
     )
 
-    # Verify Harness metadata, tmp, and cache stayed under out_dir/.harness/<view> rather than repo root or QUANTATION_OUTPUTS_DIR.
+    # Verify Harness metadata, tmp, and cache stayed under out_dir/.harness/<view> rather than repo root or ALPHAKILN_OUTPUTS_DIR.
     assert (out_dir / ".harness" / view.lower() / "time-series-analysis").is_dir()
     assert not (out_dir / f".{view.lower()}.harness").exists()
 

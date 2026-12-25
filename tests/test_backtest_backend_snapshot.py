@@ -1000,3 +1000,135 @@ def test_nere3180_r2_p1_1_long_l2_preserves_source_availability(tmp_path: Path, 
     assert stream.sweep("A", "BUY", 2)[:2] == (2.0, 101.0)
     stream.validate_remaining()
 
+
+@pytest.mark.parametrize("exc_kind, expect_swallowed", [
+    ("calendar_coverage", True),
+    ("key_error", True),
+    ("value_error", False),
+    ("contract_validation", False),
+    ("runtime_error", False),
+    ("type_error", False),
+    ("attribute_error", False),
+])
+def test_nere3278_snapshot_export_calendar_owner_narrows_exceptions(
+    tmp_path: Path, exc_kind: str, expect_swallowed: bool,
+) -> None:
+    """NERE-3278: snapshot_export narrows calendar ownership catch sites without swallowing invalid inputs or bugs."""
+    from datetime import date
+    from tools.remote import snapshot_export as se
+    from tools.remote.contracts import ContractValidationError
+    from utils.session_calendar import CalendarCoverageError
+
+    exc_cls = {
+        "calendar_coverage": CalendarCoverageError,
+        "key_error": KeyError,
+        "value_error": ValueError,
+        "contract_validation": ContractValidationError,
+        "runtime_error": RuntimeError,
+        "type_error": TypeError,
+        "attribute_error": AttributeError,
+    }[exc_kind]
+
+    class _FaultyCal:
+        timezone = "UTC"
+
+        def session_at(self, ts_utc, view="ETH", *, frequency=None):
+            raise exc_cls("injected failure")
+
+    df = pd.DataFrame({
+        "timestamp_utc": [pd.Timestamp("2026-01-05T10:00:00Z")],
+        "instrument_id": ["A"],
+    })
+    csv_path = tmp_path / "bars.csv"
+    csv_path.write_text("timestamp_utc,instrument_id,close\n2026-01-05T10:00:00Z,A,10.0\n", encoding="utf-8")
+
+    cal = _FaultyCal()
+    if expect_swallowed:
+        owners = se._resolve_session_owner_dates(
+            df, df["timestamp_utc"], calendar=cal, calendar_view="ETH", calendar_freq="1d", timezone_name="UTC",
+        )
+        assert owners.tolist() == [None]
+        mask = se._filter_calendar_mask(
+            df, pd.Series([date(2026, 1, 5)]), valid_sessions={date(2026, 1, 5)},
+            calendar=cal, calendar_view="ETH", calendar_freq="1d", timezone_name="UTC",
+        )
+        assert mask.tolist() == [False]
+        csv_df = se._read_csv_window_frozen(
+            "bars", csv_path, start=date(2026, 1, 1), cutoff=date(2026, 1, 10),
+            declared_cols=None, is_static=False, timezone_name="UTC",
+            calendar=cal, calendar_view="ETH", calendar_freq="1d",
+        )
+        assert csv_df.empty
+    else:
+        with pytest.raises(exc_cls, match="injected failure"):
+            se._resolve_session_owner_dates(
+                df, df["timestamp_utc"], calendar=cal, calendar_view="ETH", calendar_freq="1d", timezone_name="UTC",
+            )
+        with pytest.raises(exc_cls, match="injected failure"):
+            se._filter_calendar_mask(
+                df, pd.Series([date(2026, 1, 5)]), valid_sessions={date(2026, 1, 5)},
+                calendar=cal, calendar_view="ETH", calendar_freq="1d", timezone_name="UTC",
+            )
+        with pytest.raises(exc_cls, match="injected failure"):
+            se._read_csv_window_frozen(
+                "bars", csv_path, start=date(2026, 1, 1), cutoff=date(2026, 1, 10),
+                declared_cols=None, is_static=False, timezone_name="UTC",
+                calendar=cal, calendar_view="ETH", calendar_freq="1d",
+            )
+
+
+def test_nere3278_pit_base_metadata_only_swallows_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3278: _pit_base_metadata falls back on ImportError but surfaces unexpected errors."""
+    import builtins
+    from tools.remote import snapshot_export as se
+
+    orig_import = builtins.__import__
+
+    def _raise_import(name, *a, **kw):
+        if name == "backtest_and_analysis.time_series":
+            raise ImportError("missing optional module")
+        return orig_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", _raise_import)
+    assert se._pit_base_metadata()["bar_evaluation_schema"] == "bar_evaluation.v2"
+
+    def _raise_runtime(name, *a, **kw):
+        if name == "backtest_and_analysis.time_series":
+            raise RuntimeError("corrupt import state")
+        return orig_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", _raise_runtime)
+    with pytest.raises(RuntimeError, match="corrupt import state"):
+        se._pit_base_metadata()
+
+
+@pytest.mark.parametrize("field,value", [("frequency", "invalid"), ("session_view", "bad")])
+def test_snapshot_rejects_invalid_calendar_fields(tmp_path: Path, field: str, value: str) -> None:
+    """NERE-3278 R1 P1-1: real SessionCalendar rejects invalid frequency/session_view instead of silently dropping rows."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    day = "2026-01-05"
+    cal = SessionCalendar("XNYS", day, day)
+    ts = cal.bar_grid("1h", day, day).timestamp_utc.iloc[:2].tolist()
+    bars = pd.DataFrame(dict(
+        timestamp_utc=ts, instrument_id=["A", "A"],
+        frequency=["1h", "1h"], session_view=["ETH", "ETH"], close=[30.0, 31.0],
+    ))
+    bars.loc[1, field] = value
+    with pytest.raises(ValueError, match="frequency|view"):
+        export_snapshot(
+            tmp_path / "snapshot", date_window=dict(start=day, feature_end=day, label_end=day),
+            calendar=cal, frames={"bars": bars}, require_remote_enabled=False,
+        )
+
+    # Real out-of-coverage bar (CalendarCoverageError) still drops cleanly while in-coverage bars survive.
+    out_of_cov = pd.DataFrame(dict(
+        timestamp_utc=[ts[0], pd.Timestamp("2026-01-06T15:00:00Z")], instrument_id=["A", "A"],
+        frequency=["1h", "1h"], session_view=["ETH", "ETH"], close=[30.0, 31.0],
+    ))
+    manifest = export_snapshot(
+        tmp_path / "snapshot_cov", date_window=dict(start=day, feature_end=day, label_end=day),
+        calendar=cal, frames={"bars": out_of_cov}, require_remote_enabled=False,
+    )
+    assert manifest.tables["bars"]["row_count"] == 1
+

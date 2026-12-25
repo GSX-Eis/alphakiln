@@ -136,9 +136,11 @@ def _silence_broken_pipe() -> None:
         os.close(devnull)
 
 
-def _emit_json(payload: Any, *, exit_code: int, allow_nan: bool = True) -> int:
-    """Emit JSON output while silencing EPIPE without masking the computed exit code."""
-    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=allow_nan)
+def _emit_json(payload: Any, *, exit_code: int, allow_nan: bool = False) -> int:
+    """Emit strict finite JSON output while silencing EPIPE without masking the computed exit code."""
+    if allow_nan:
+        raise ValueError("Non-finite JSON (allow_nan=True) is not permitted")
+    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
     try:
         print(text)
         if sys.stdout is not None:

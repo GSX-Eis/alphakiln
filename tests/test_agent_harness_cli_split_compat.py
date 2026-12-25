@@ -87,7 +87,7 @@ def test_cli_monitor_defaults_and_result_hooks(tmp_path: Path, monkeypatch: pyte
         conn.execute("CREATE TABLE factor_analysis_results (factor_name VARCHAR)")
         conn.execute("INSERT INTO factor_analysis_results VALUES ('alpha_demo')")
     output_root = tmp_path / "reports"
-    monkeypatch.delenv("QUANTATION_OUTPUTS_DIR", raising=False)
+    monkeypatch.delenv("ALPHAKILN_OUTPUTS_DIR", raising=False)
     monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
     monkeypatch.setattr(runner, "DEFAULT_MONITOR_DB", db)
     monkeypatch.setattr(runner, "DEFAULT_OUTPUT_ROOT", output_root)
@@ -161,7 +161,7 @@ def test_cli_bar_worker_uses_patched_subprocess_run(
 
     monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(runner, "_output_dir", lambda *args: attempt)
-    monkeypatch.setenv("FACTORPILOT_ROOT", str(tmp_path))
+    monkeypatch.setenv("ALPHAKILN_ROOT", str(tmp_path))
 
     original_run = subprocess.run
 

@@ -300,53 +300,19 @@ def _build_trade_orders(
     return orders, rebalance_count
 
 
-def export_signal_artifacts(
-    bundle: StrategyBundle | StrategyBundleSource | str | Path,
-    output_dir: str | Path,
+def validate_signal_export_inputs(
+    verified_bundle: StrategyBundle,
     *,
+    verified_dir: Path,
     target_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | str | Path | None = None,
     current_positions: Mapping[str, Any] | pd.DataFrame | Sequence[Mapping[str, Any]] | None = None,
-    bundle_dir: str | Path | None = None,
-    formats: Sequence[str] = DEFAULT_EXPORT_FORMATS,
-    created_at_utc: str | None = None,
     market_db: str | Path | None = None,
     slot: Any = None,
     data_bindings: dict[str, Any] | None = None,
-    target_id: str = SIGNAL_EXPORT_TARGET_ID,
-) -> DeployArtifactManifest:
-    """Validate StrategyBundle + signal positions and export standardized artifacts transactionally.
-
-    When ``target_positions`` is omitted, resolves a directory-bound signal artifact
-    (``BundleArtifactRef`` with ``artifact_type`` in ``{"target_positions",
-    "target_positions_parquet", "target_positions_jsonl"}`` inside
-    ``StrategyBundle.model_artifacts``) from the verified ``bundle_dir``.
-    A JSONL or Parquet path records the source bytes' digest and basename.
-    """
-    verified_bundle, verified_dir = resolve_verified_bundle_with_dir(
-        bundle,
-        bundle_dir=bundle_dir,
-        require_verified_source=True,
-    )
-    compat = check_bundle_compatibility(
-        verified_bundle,
-        bundle_dir=verified_dir,
-        target_id=target_id,
-    )
-    if not compat.compatible:
-        first_issue = compat.issues[0]
-        raise DeployTargetError(
-            first_issue.message,
-            code=first_issue.code,
-        )
-
-    timestamp_str = (
-        validate_utc_iso_timestamp(created_at_utc, "created_at_utc")
-        if created_at_utc is not None
-        else utc_now_iso()
-    )
-    norm_formats = normalize_formats(formats)
+    require_positions: bool = True,
+) -> dict[str, Any]:
+    """Read-only validation of signal_export positions, market identity, calendar hash, and instruments."""
     allow_short = bool(verified_bundle.execution_profile["allow_short"])
-
     signal_source_kind = "explicit_target_positions"
     signal_artifact_path: str | None = None
     explicit_ref = None
@@ -396,22 +362,105 @@ def export_signal_artifacts(
         )
         resolved_market_db = resolve_market_db_path(market_db, data_bindings=data_bindings)
 
-    norm_positions = normalize_target_positions(
-        raw_positions,
-        allow_short=allow_short,
-        missing_error_code=TARGET_SIGNAL_SOURCE_MISSING,
+    norm_positions = (
+        normalize_target_positions(
+            raw_positions,
+            allow_short=allow_short,
+            missing_error_code=TARGET_SIGNAL_SOURCE_MISSING,
+        )
+        if (require_positions or raw_positions is not None)
+        else None
     )
     initial_positions = normalize_current_positions(
         current_positions,
         allow_short=allow_short,
     )
-    if market_profile is not None:
+    if market_profile is not None and (norm_positions is not None or initial_positions):
+        pos_insts = norm_positions["instrument_id"].tolist() if norm_positions is not None else []
         validate_instruments_for_market_profile(
-            [*norm_positions["instrument_id"].tolist(), *initial_positions.keys()],
+            [*pos_insts, *initial_positions.keys()],
             market_profile,
             source_name="target_positions/initial_positions",
             code=TARGET_BUNDLE_INVALID,
         )
+    return {
+        "allow_short": allow_short,
+        "signal_source_kind": signal_source_kind,
+        "signal_artifact_path": signal_artifact_path,
+        "explicit_ref": explicit_ref,
+        "explicit_positions_path": explicit_positions_path,
+        "market_identity": market_identity,
+        "market_profile": market_profile,
+        "resolved_market_db": resolved_market_db,
+        "norm_positions": norm_positions,
+        "initial_positions": initial_positions,
+    }
+
+
+def export_signal_artifacts(
+    bundle: StrategyBundle | StrategyBundleSource | str | Path,
+    output_dir: str | Path,
+    *,
+    target_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | str | Path | None = None,
+    current_positions: Mapping[str, Any] | pd.DataFrame | Sequence[Mapping[str, Any]] | None = None,
+    bundle_dir: str | Path | None = None,
+    formats: Sequence[str] = DEFAULT_EXPORT_FORMATS,
+    created_at_utc: str | None = None,
+    market_db: str | Path | None = None,
+    slot: Any = None,
+    data_bindings: dict[str, Any] | None = None,
+    target_id: str = SIGNAL_EXPORT_TARGET_ID,
+) -> DeployArtifactManifest:
+    """Validate StrategyBundle + signal positions and export standardized artifacts transactionally.
+
+    When ``target_positions`` is omitted, resolves a directory-bound signal artifact
+    (``BundleArtifactRef`` with ``artifact_type`` in ``{"target_positions",
+    "target_positions_parquet", "target_positions_jsonl"}`` inside
+    ``StrategyBundle.model_artifacts``) from the verified ``bundle_dir``.
+    A JSONL or Parquet path records the source bytes' digest and basename.
+    """
+    verified_bundle, verified_dir = resolve_verified_bundle_with_dir(
+        bundle,
+        bundle_dir=bundle_dir,
+        require_verified_source=True,
+    )
+    compat = check_bundle_compatibility(
+        verified_bundle,
+        bundle_dir=verified_dir,
+        target_id=target_id,
+    )
+    if not compat.compatible:
+        first_issue = compat.issues[0]
+        raise DeployTargetError(
+            first_issue.message,
+            code=first_issue.code,
+        )
+
+    timestamp_str = (
+        validate_utc_iso_timestamp(created_at_utc, "created_at_utc")
+        if created_at_utc is not None
+        else utc_now_iso()
+    )
+    norm_formats = normalize_formats(formats)
+    validated = validate_signal_export_inputs(
+        verified_bundle,
+        verified_dir=verified_dir,
+        target_positions=target_positions,
+        current_positions=current_positions,
+        market_db=market_db,
+        slot=slot,
+        data_bindings=data_bindings,
+        require_positions=True,
+    )
+    allow_short = validated["allow_short"]
+    signal_source_kind = validated["signal_source_kind"]
+    signal_artifact_path = validated["signal_artifact_path"]
+    explicit_ref = validated["explicit_ref"]
+    explicit_positions_path = validated["explicit_positions_path"]
+    market_identity = validated["market_identity"]
+    resolved_market_db = validated["resolved_market_db"]
+    norm_positions = validated["norm_positions"]
+    initial_positions = validated["initial_positions"]
 
     export_df, jsonl_position_records = _build_position_export_frame(
         norm_positions, verified_bundle

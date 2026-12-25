@@ -1833,20 +1833,20 @@ def _dashboard(
             "synthesis_dir": Path(synthesis_dir) if synthesis_dir else None,
             "backtest_dir": Path(backtest_dir) if backtest_dir else None,
         }
-        previous_root = os.environ.get("FACTORPILOT_ROOT")
+        previous_root = os.environ.get("ALPHAKILN_ROOT")
         if previous_root:
             summary = dashboard_cli.run_preflight(path, **preflight_kwargs)
         else:
-            # Isolate DuckDB spill dirs when caller has no FACTORPILOT_ROOT so --check-only leaves cwd clean.
+            # Isolate DuckDB spill dirs when caller has no ALPHAKILN_ROOT so --check-only leaves cwd clean.
             with TemporaryDirectory(prefix="alphakiln-dashboard-preflight-") as tmp_root:
-                os.environ["FACTORPILOT_ROOT"] = tmp_root
+                os.environ["ALPHAKILN_ROOT"] = tmp_root
                 try:
                     summary = dashboard_cli.run_preflight(path, **preflight_kwargs)
                 finally:
                     if previous_root is None:
-                        os.environ.pop("FACTORPILOT_ROOT", None)
+                        os.environ.pop("ALPHAKILN_ROOT", None)
                     else:
-                        os.environ["FACTORPILOT_ROOT"] = previous_root
+                        os.environ["ALPHAKILN_ROOT"] = previous_root
         return {**summary, "read_only": True, "check_only": True}
     try:
         subprocess.run(command, check=True, stdout=sys.stderr)
@@ -1898,7 +1898,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     dashboard = commands.add_parser("dashboard", help="Launch the read-only AlphaKiln research dashboard")
     dashboard.add_argument("--results-db", help="Results DuckDB (default: QUANT_BAR_RESULTS_DB)")
     dashboard.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    dashboard.add_argument("--port", type=int, default=8501)
+    dashboard.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     dashboard.add_argument("--no-open", action="store_true", help="Do not open a browser window on startup")
     dashboard.add_argument("--check-only", action="store_true", help="Run read-only preflight checks and return JSON")
     dashboard.add_argument("--static-dir", default=None, help="Optional override directory for built SPA static assets")
@@ -2096,7 +2096,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             error = result["error"]
             error.setdefault("fix", fix)
             error.setdefault("retryable", False)
-            result["exit_code"] = result["exit_code"] if result.get("exit_code") in (2, 4) else 1
+            raw_exit_code = result.get("exit_code")
+            result["exit_code"] = (
+                raw_exit_code
+                if type(raw_exit_code) is int and raw_exit_code in (1, 2, 3, 4, 5)
+                else 1
+            )
             details = error.get("details")
             if isinstance(details, dict) and isinstance(details.get("causal_gate"), dict):
                 causal_gate_payload = _causal_gate_error_payload(details["causal_gate"])

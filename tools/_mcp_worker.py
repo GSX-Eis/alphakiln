@@ -224,7 +224,15 @@ def _run_agent_harness(argv: list[str]) -> dict[str, Any]:
     import tools.agent_harness.cli as harness_cli, tools.demo_cli as demo_cli
     command = argv[0] if argv else "agent_harness"
     captured, orig_emit, orig_stderr, err_buf = [], harness_cli._emit_json, sys.stderr, io.StringIO()
-    harness_cli._emit_json = lambda payload, *, exit_code, allow_nan=True: (captured.append((payload, int(exit_code))), int(exit_code))[1]
+
+    def _capture_emit(payload: Any, *, exit_code: int, allow_nan: bool = False) -> int:
+        if allow_nan:
+            raise ValueError("Non-finite JSON (allow_nan=True) is not permitted")
+        json.dumps(payload, allow_nan=False)
+        captured.append((payload, int(exit_code)))
+        return int(exit_code)
+
+    harness_cli._emit_json = _capture_emit
     sys.stderr, rc = _StderrTee(orig_stderr, err_buf), 0
     try:
         with redirect_stdout(sys.stderr):
@@ -234,50 +242,6 @@ def _run_agent_harness(argv: list[str]) -> dict[str, Any]:
     if captured: return _normalize_harness_payload(*captured[-1], command)
     err_lines = [line.strip() for line in err_buf.getvalue().splitlines() if line.strip()]
     return _error_response(rc or 2, "invalid_arguments" if rc == 2 else "cli_execution_failed", err_lines[-1] if err_lines else f"{command} exited with status {rc}.", f"Check arguments for {command}.")
-
-
-def _resolve_user_path(raw: str | Path) -> Path:
-    try:
-        return Path(raw).expanduser().resolve()
-    except RuntimeError as exc:
-        raise ValueError(str(exc)) from exc
-
-
-def _run_export_strategy_dry_run(spec: dict[str, Any]) -> dict[str, Any]:
-    from factor_synthesis.strategy_bundle import verify_strategy_bundle
-    from targets import DeployTargetError, build_default_target_registry
-    from tools.agent_harness.handlers.deploy import validate_export_output_dir
-
-    bdir, target_name, out_dir = (str(spec.get(k) or "") for k in ("bundle_dir", "target", "output_dir"))
-    fix = "Pass a valid StrategyBundle directory, target ('jq_cloud' or 'signal_export'), and non-protected output_dir."
-    if target_name not in ("jq_cloud", "signal_export") or not bdir.strip() or not out_dir.strip():
-        return _error_response(2, "invalid_arguments", "Valid bundle_dir, target, and output_dir are required.", fix)
-    try:
-        bdir_path = _resolve_user_path(bdir)
-        bundle, target = verify_strategy_bundle(bdir_path), build_default_target_registry().get(target_name)
-        if target_name == "jq_cloud" and (spec.get("target_positions") or spec.get("current_positions")):
-            raise ValueError("target_positions and current_positions require target='signal_export'")
-        if target_name != "jq_cloud" and (spec.get("factor_files") or spec.get("requirements")):
-            raise ValueError("factor_files and requirements require target='jq_cloud'")
-        opts = {"factor_files": spec.get("factor_files"), "requirements_path": spec.get("requirements")} if target_name == "jq_cloud" else {}
-        compat = target.check_compatibility(bundle, bundle_dir=bdir_path, **opts)
-        if not compat.compatible:
-            raise DeployTargetError(compat.issues[0].message, code=compat.issues[0].code)
-        root = validate_export_output_dir(
-            out_dir,
-            target_name=target_name,
-            bundle_dir=bdir_path,
-            factor_files=spec.get("factor_files"),
-            requirements=spec.get("requirements"),
-            target_positions=spec.get("target_positions"),
-            current_positions=spec.get("current_positions"),
-        )
-        return {"ok": True, "exit_code": 0, "command": "export-strategy", "dry_run": True,
-                "plan": {"bundle_dir": str(bdir_path), "target": target_name, "output_dir": str(root), "bundle_hash": bundle.bundle_hash, "compatible": True},
-                "metrics": {"bundle_hash": bundle.bundle_hash, "compatibility": compat.to_dict()},
-                "next_actions": ["Run again with dry_run=False to export deployment artifacts."]}
-    except (DeployTargetError, ValueError, TypeError, KeyError, OSError) as exc:
-        return _error_response(2, str(getattr(exc, "code", None) or "invalid_input"), str(exc) or type(exc).__name__, fix)
 
 
 def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
@@ -310,11 +274,6 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
                     return _run_demo_cli(argv)
                 if entrypoint == "agent_harness":
                     return _run_agent_harness(argv)
-                if entrypoint == "export_strategy_dry_run":
-                    spec = req.get("spec")
-                    if spec is not None and not isinstance(spec, dict):
-                        return _error_response(2, "invalid_arguments", "Worker spec must be a JSON object.", "Pass spec as a JSON object.")
-                    return _run_export_strategy_dry_run(spec or {})
                 return _error_response(2, "invalid_arguments", f"Unsupported worker entrypoint: {entrypoint!r}", "Use demo_cli or agent_harness.")
         finally:
             sys.path[:] = prev_sys_path

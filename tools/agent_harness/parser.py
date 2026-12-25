@@ -189,6 +189,7 @@ def build_parser(
     export.add_argument("--requirements", help="JoinQuant factor requirements JSON")
     export.add_argument("--target-positions", help="Signal export target positions in Parquet or JSONL")
     export.add_argument("--current-positions", help="Signal export current weights as an instrument-to-weight JSON object")
+    export.add_argument("--dry-run", action="store_true", help="Validate inputs and compatibility without writing deployment artifacts")
     verify.add_argument("--artifact-dir", required=True)
     verify.add_argument("--reference-positions", help="JoinQuant weights JSON or signal export positions in Parquet or JSONL")
     verify.add_argument("--require-reference", action="store_true", default=None, help="Fail signal_export verification if no position reference is available")

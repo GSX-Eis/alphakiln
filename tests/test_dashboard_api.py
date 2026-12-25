@@ -178,7 +178,11 @@ def test_c3_static_spa_hosting_503_and_traversal_defense(
     api_dbs: dict[str, Path], static_fixture: dict[str, Path],
 ) -> None:
     unbuilt_client = TestClient(app_mod.create_app(api_dbs["rich"], static_dir=static_fixture["unbuilt_dir"]))
-    assert unbuilt_client.get("/").status_code == 503
+    unbuilt_root = unbuilt_client.get("/")
+    assert unbuilt_root.status_code == 503
+    unbuilt_detail = unbuilt_root.json()["detail"]
+    assert "tools/dashboard/frontend" not in unbuilt_detail
+    assert "pre-built" in unbuilt_detail and "tools/dashboard/static" in unbuilt_detail
     assert unbuilt_client.get("/assets/app.js").status_code == 503
     assert unbuilt_client.get("/api/health").status_code == 200
 

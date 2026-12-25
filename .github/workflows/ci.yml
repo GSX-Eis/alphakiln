@@ -67,7 +67,6 @@ jobs:
           python3 -m pip install "$wheel_path"
           python3 -m pip check
           alphakiln --version > version.txt
-          jq-factor-lab --version > legacy-version.txt
           alphakiln daily-demo --dry-run --compact > daily-plan.json
           test ! -e outputs
           alphakiln import-demo > import.json
@@ -101,8 +100,6 @@ jobs:
 
           version_text = Path("version.txt").read_text().strip()
           assert version_text.startswith("alphakiln "), version_text
-          legacy_version_text = Path("legacy-version.txt").read_text().strip()
-          assert legacy_version_text.startswith("alphakiln "), legacy_version_text
 
           plan = compact_payload("daily-plan.json")
           assert plan["ok"] is True and plan["exit_code"] == 0 and plan["dry_run"] is True, plan
@@ -385,7 +382,6 @@ jobs:
           python.exe -m pip install "$wheel_path"
           python.exe -m pip check
           alphakiln --version > version.txt
-          jq-factor-lab --version > legacy-version.txt
           alphakiln daily-demo --dry-run --compact > daily-plan.json
           test ! -e outputs
           alphakiln import-demo > import.json
@@ -405,8 +401,6 @@ jobs:
 
           version_text = Path("version.txt").read_text(encoding="utf-8").strip()
           assert version_text.startswith("alphakiln "), version_text
-          legacy_version_text = Path("legacy-version.txt").read_text(encoding="utf-8").strip()
-          assert legacy_version_text.startswith("alphakiln "), legacy_version_text
 
           plan = compact_payload("daily-plan.json")
           assert plan["ok"] is True and plan["exit_code"] == 0 and plan["dry_run"] is True, plan

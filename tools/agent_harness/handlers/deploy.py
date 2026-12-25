@@ -5,6 +5,7 @@ import argparse
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -265,11 +266,125 @@ def _verify(
     return target.verify_alignment(bundle, args.artifact_dir, bundle_dir=args.bundle_dir, **options)
 
 
+def _resolve_user_path(raw: str | Path) -> Path:
+    text = os.fspath(raw) if isinstance(raw, os.PathLike) else str(raw)
+    if not text.strip() or "\x00" in text:
+        raise ValueError(f"Path must be non-empty without NUL: {raw!r}")
+    try:
+        return Path(text).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _export_dry_run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from pydantic import ValidationError
+    from factor_synthesis.strategy_bundle import verify_strategy_bundle
+    from targets import DeployTargetError, build_default_target_registry
+    from tools.agent_harness.contracts import (
+        EXPORT_STRATEGY_FIX,
+        ExportStrategyInput,
+        validation_error_message,
+    )
+
+    def _err(code: str, message: str) -> tuple[dict[str, Any], int]:
+        return {
+            "ok": False,
+            "exit_code": runner.EXIT_PRECONDITION,
+            "command": "export-strategy",
+            "dry_run": True,
+            "error": {"code": code, "message": message, "fix": EXPORT_STRATEGY_FIX, "retryable": False},
+        }, runner.EXIT_PRECONDITION
+
+    try:
+        ExportStrategyInput.model_validate(vars(args))
+    except ValidationError as exc:
+        return _err("invalid_arguments", validation_error_message(exc))
+
+    try:
+        bdir_path = _resolve_user_path(args.bundle_dir)
+        bundle = verify_strategy_bundle(bdir_path)
+        target = build_default_target_registry().get(args.target)
+        opts = (
+            {"factor_files": args.factor_file, "requirements_path": args.requirements}
+            if args.target == "jq_cloud"
+            else {}
+        )
+        compat = target.check_compatibility(bundle, bundle_dir=bdir_path, **opts)
+        if not compat.compatible:
+            raise DeployTargetError(compat.issues[0].message, code=compat.issues[0].code)
+        positions: dict[str, Any] | None = None
+        if args.current_positions:
+            positions = _read_json(args.current_positions)
+            if not isinstance(positions, dict):
+                raise ValueError("--current-positions requires an instrument-to-weight JSON object")
+        slot_arg = getattr(args, "slot", None)
+        if args.target == "signal_export":
+            from targets.signal_export.exporter import validate_signal_export_inputs
+
+            with _resolve_signal_export_market_identity(args) as (market_options, db_path):
+                validate_signal_export_inputs(
+                    bundle,
+                    verified_dir=bdir_path,
+                    target_positions=args.target_positions or None,
+                    current_positions=positions,
+                    require_positions=False,
+                    **market_options,
+                )
+                if db_path is not None:
+                    _check_signal_export_db_overlap(_resolve_user_path(args.output_dir), db_path, args.target)
+                root = validate_export_output_dir(
+                    args.output_dir,
+                    target_name=args.target,
+                    bundle_dir=bdir_path,
+                    target_positions=args.target_positions or None,
+                    current_positions=args.current_positions or None,
+                    slot_path=slot_arg if isinstance(slot_arg, (str, Path)) else None,
+                    db_path=db_path,
+                )
+        else:
+            root = validate_export_output_dir(
+                args.output_dir,
+                target_name=args.target,
+                bundle_dir=bdir_path,
+                factor_files=args.factor_file,
+                requirements=args.requirements or None,
+            )
+        plan: dict[str, Any] = {
+            "bundle_dir": str(bdir_path),
+            "target": args.target,
+            "output_dir": str(root),
+            "bundle_hash": bundle.bundle_hash,
+            "compatible": True,
+        }
+        if getattr(args, "market_db", None) is not None:
+            plan["market_db"] = args.market_db
+        if slot_arg is not None:
+            plan["slot"] = str(slot_arg)
+        return {
+            "ok": True,
+            "exit_code": runner.EXIT_SUCCESS,
+            "command": "export-strategy",
+            "dry_run": True,
+            "plan": plan,
+            "metrics": {
+                "target_id": args.target,
+                "bundle_hash": bundle.bundle_hash,
+                "compatibility": compat.to_dict(),
+            },
+            "artifacts": [],
+            "next_actions": ["Run again without --dry-run to export deployment artifacts."],
+        }, runner.EXIT_SUCCESS
+    except (DeployTargetError, ValueError, TypeError, KeyError, OSError) as exc:
+        return _err(str(getattr(exc, "code", None) or "invalid_input"), str(exc) or type(exc).__name__)
+
+
 def handle_deploy(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     from factor_synthesis.strategy_bundle import verify_strategy_bundle
     from targets import DeployTargetError, TARGET_BUNDLE_INVALID, build_default_target_registry
 
     action = args.command
+    if action == "export-strategy" and getattr(args, "dry_run", False):
+        return _export_dry_run(args)
     try:
         raw_root = raw_output_root("", default_root=runner._default_output_root())
         run_prot = collect_protected_readonly_paths(repo_root=runner.REPO_ROOT, include_env=True, include_env_bindings=True)

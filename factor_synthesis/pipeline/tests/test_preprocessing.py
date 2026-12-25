@@ -716,7 +716,7 @@ def test_nere2129_c3_synthesis_attrs_and_parity(method, monkeypatch, tmp_path):
     from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
 
     monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(tmp_path / "outputs"))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(tmp_path / "outputs"))
     factors = ["f1", "f2", "f3", "f4", "f5"]
     days, panel, labels, cal, panel_attrs_snap, labels_attrs_snap = _make_nere2129_panel_and_labels(30, factors=factors)
     prep_cfg = {"ALL": "zscore", "f1": "rank_zscore", "f2": "binning", "f3": "winsorize_zscore"}
