@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import errno, hashlib, importlib.machinery, importlib.util, json, keyword, os, stat, sys
@@ -10,10 +10,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from tools.backtest_backends.registry import BacktestBackendError
-from utils.protected_paths import check_raw_parent_symlinks, is_forbidden_exact_root
+from utils.protected_paths import check_raw_parent_symlinks, is_forbidden_exact_root, require_anchored_io
 
 OPERATOR_STRATEGY_ROOTS_ENV = "ALPHAKILN_STRATEGY_ROOTS"
 REDACTED_STRATEGY_PARAMS = "<redacted:strategy_params>"
+REDACTED_STRATEGY_PATH = "<redacted:strategy_path>"
 
 _EXTERNAL_STRATEGIES_DISABLED: ContextVar[bool] = ContextVar("_EXTERNAL_STRATEGIES_DISABLED", default=False)
 _PROCESS_EXTERNAL_STRATEGIES_LOCKED_OFF: bool = False
@@ -28,11 +29,11 @@ def lock_external_strategies_disabled() -> None:
 @contextmanager
 def disable_external_strategy_loading() -> Iterator[None]:
     """Hard-disable external strategy loading for low-trust entrypoints (e.g. MCP worker)."""
-    token = _EXTERNAL_STRATEGIES_DISABLED.set(True)
+    tok = _EXTERNAL_STRATEGIES_DISABLED.set(True)
     try:
         yield
     finally:
-        _EXTERNAL_STRATEGIES_DISABLED.reset(token)
+        _EXTERNAL_STRATEGIES_DISABLED.reset(tok)
 
 
 def external_strategy_loading_allowed() -> bool:
@@ -68,9 +69,15 @@ def redact_strategy_ref(raw: Any) -> str:
         return text
     left, sep, right = text.rpartition(":")
     if sep and right and not _is_windows_drive_py(text):
-        stem = PurePosixPath(left.replace("\\", "/")).name or "<redacted>"
-        return f"<redacted>/{stem}:{right}"
+        return f"<redacted>/{PurePosixPath(left.replace(chr(92), '/')).name or '<redacted>'}:{right}"
     return "<redacted:strategy_ref>"
+
+
+def _require_dir_fd(label: str) -> None:
+    try:
+        require_anchored_io(label)
+    except ValueError as exc:
+        raise BacktestBackendError(str(exc)) from exc
 
 
 def _expand_checked(raw: Any, label: str) -> Path:
@@ -85,91 +92,198 @@ def _expand_checked(raw: Any, label: str) -> Path:
         raise BacktestBackendError(f"Invalid {label} path: {exc}") from exc
 
 
-def _check_parent_symlinks(abs_raw: Path, *, label: str) -> None:
-    try:
-        check_raw_parent_symlinks(abs_raw, label=label)
-    except ValueError as exc:
-        raise BacktestBackendError(f"{label} symlink not allowed") from exc
-
-
-def _validate_strategy_root(raw: Any, *, label: str) -> Path:
+def _validate_raw_path(raw: Any, *, label: str, forbid_exact_root: bool = True) -> Path:
     expanded = _expand_checked(raw, label)
     if ".." in expanded.parts:
         raise BacktestBackendError(f"{label} must not contain '..'")
     abs_raw = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
-    if is_forbidden_exact_root(abs_raw):
+    if forbid_exact_root and is_forbidden_exact_root(abs_raw):
         raise BacktestBackendError(f"{label} must not target filesystem or volume root")
-    _check_parent_symlinks(abs_raw, label=label)
+    try:
+        check_raw_parent_symlinks(abs_raw, label=label)
+    except ValueError as exc:
+        raise BacktestBackendError(f"{label} symlink not allowed") from exc
     try:
         resolved = abs_raw.resolve()
     except (OSError, RuntimeError) as exc:
         raise BacktestBackendError(f"{label} cannot be resolved safely: {exc}") from exc
-    if is_forbidden_exact_root(resolved):
+    if forbid_exact_root and is_forbidden_exact_root(resolved):
         raise BacktestBackendError(f"{label} must not target filesystem or volume root")
-    if resolved.is_symlink() or not resolved.is_dir():
-        raise BacktestBackendError(f"{label} must be an existing non-symlink directory")
     return resolved
+
+
+def _fstat_id(fd: int) -> tuple[int, int]:
+    st = os.fstat(fd)
+    return (st.st_dev, st.st_ino)
+
+
+def _is_symlink_at(dir_fd: int, name: str) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def _walk_dir_fd(base_fd: int, parts: Sequence[str], *, label: str) -> int:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    cur_fd, ok = os.dup(base_fd), False
+    try:
+        for part in parts:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and _is_symlink_at(cur_fd, part)):
+                    raise BacktestBackendError(f"{label} symlink not allowed: {part}") from exc
+                raise BacktestBackendError(f"{label} must be an existing non-symlink directory") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+        ok = True
+        return cur_fd
+    finally:
+        if not ok:
+            os.close(cur_fd)
+
+
+@contextmanager
+def _open_anchored_dir_fd(raw: Any, *, label: str, forbid_exact_root: bool = True) -> Iterator[tuple[int, Path, tuple[int, int]]]:
+    """Validate and open a directory by walking from filesystem anchor with O_DIRECTORY|O_NOFOLLOW."""
+    _require_dir_fd(label)
+    resolved = _validate_raw_path(raw, label=label, forbid_exact_root=forbid_exact_root)
+    anchor_fd: int | None = None
+    final_fd: int | None = None
+    try:
+        try:
+            anchor_fd = os.open(resolved.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise BacktestBackendError(f"{label} cannot open filesystem anchor: {exc}") from exc
+        final_fd = _walk_dir_fd(anchor_fd, resolved.parts[1:], label=label)
+        yield final_fd, resolved, _fstat_id(final_fd)
+    finally:
+        if final_fd is not None:
+            os.close(final_fd)
+        if anchor_fd is not None:
+            os.close(anchor_fd)
+
+
+@contextmanager
+def _open_allowed_root_fds(
+    config_roots: Any = None, *, allow_external: bool = True, env: Mapping[str, str] | None = None,
+) -> Iterator[tuple[tuple[int, Path, tuple[int, int]], ...]]:
+    """Hold open dir_fd + identity for each effective external strategy root (narrowed roots walked from op_fd)."""
+    external_enabled = allow_external and external_strategy_loading_allowed()
+    if config_roots is not None:
+        if isinstance(config_roots, (str, bytes, bytearray)) or not isinstance(config_roots, Sequence):
+            raise BacktestBackendError("backtest.allowed_strategy_roots must be a list of directory paths")
+        if len(config_roots) == 0:
+            yield ()
+            return
+        if not external_enabled:
+            raise BacktestBackendError(
+                "External strategy loading is disabled in this entrypoint; backtest.allowed_strategy_roots is not permitted"
+            )
+    elif not external_enabled:
+        yield ()
+        return
+
+    raw_env = (os.environ if env is None else env).get(OPERATOR_STRATEGY_ROOTS_ENV, "")
+    op_entries = [e.strip() for e in raw_env.split(os.pathsep) if e.strip()] if raw_env else []
+    if not op_entries:
+        if config_roots is not None:
+            raise BacktestBackendError(f"backtest.allowed_strategy_roots cannot expand permissions without {OPERATOR_STRATEGY_ROOTS_ENV}")
+        yield ()
+        return
+
+    with ExitStack() as stack:
+        op_opened: list[tuple[int, Path, tuple[int, int]]] = []
+        seen_op: set[tuple[int, int]] = set()
+        for entry in op_entries:
+            fd, res, did = stack.enter_context(_open_anchored_dir_fd(entry, label=OPERATOR_STRATEGY_ROOTS_ENV))
+            if did not in seen_op:
+                seen_op.add(did)
+                op_opened.append((fd, res, did))
+        if config_roots is None:
+            yield tuple(op_opened)
+            return
+        narrowed: list[tuple[int, Path, tuple[int, int]]] = []
+        seen_cfg: set[tuple[int, int]] = set()
+        for item in config_roots:
+            cfg_res = _validate_raw_path(item, label="backtest.allowed_strategy_roots")
+            parent_op = next((op for op in op_opened if cfg_res == op[1] or cfg_res.is_relative_to(op[1])), None)
+            if parent_op is None:
+                raise BacktestBackendError(f"backtest.allowed_strategy_roots entry is outside operator-authorized {OPERATOR_STRATEGY_ROOTS_ENV}")
+            op_fd, op_res, op_id = parent_op
+            if _fstat_id(op_fd) != op_id:
+                raise BacktestBackendError("Operator strategy root identity drifted during narrowing")
+            sub_fd = _walk_dir_fd(op_fd, cfg_res.relative_to(op_res).parts, label="backtest.allowed_strategy_roots")
+            stack.callback(os.close, sub_fd)
+            sub_id = _fstat_id(sub_fd)
+            if _fstat_id(op_fd) != op_id:
+                raise BacktestBackendError("Operator strategy root identity drifted after narrowing")
+            if sub_id not in seen_cfg:
+                seen_cfg.add(sub_id)
+                narrowed.append((sub_fd, cfg_res, sub_id))
+        yield tuple(narrowed)
 
 
 def parse_operator_strategy_roots(env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
     """Parse and validate operator-authorized external strategy roots from ALPHAKILN_STRATEGY_ROOTS."""
-    raw_val = (os.environ if env is None else env).get(OPERATOR_STRATEGY_ROOTS_ENV, "")
-    if not raw_val or not raw_val.strip():
-        return ()
-    return tuple(dict.fromkeys(
-        _validate_strategy_root(entry.strip(), label=OPERATOR_STRATEGY_ROOTS_ENV)
-        for entry in raw_val.split(os.pathsep) if entry.strip()
-    ))
+    with _open_allowed_root_fds(None, allow_external=True, env=env) as opened:
+        return tuple(item[1] for item in opened)
 
 
 def resolve_allowed_strategy_roots(
     config_roots: Any = None, *, allow_external: bool = True, env: Mapping[str, str] | None = None,
 ) -> tuple[Path, ...]:
     """Compute effective external strategy roots (operator env authorizes; task config may only narrow)."""
-    external_enabled = allow_external and external_strategy_loading_allowed()
-    if config_roots is None:
-        return parse_operator_strategy_roots(env=env) if external_enabled else ()
-    if isinstance(config_roots, (str, bytes, bytearray)) or not isinstance(config_roots, Sequence):
-        raise BacktestBackendError("backtest.allowed_strategy_roots must be a list of directory paths")
-    if len(config_roots) == 0:
-        return ()
-    if not external_enabled:
-        raise BacktestBackendError(
-            "External strategy loading is disabled in this entrypoint; backtest.allowed_strategy_roots is not permitted"
-        )
-    operator_roots = parse_operator_strategy_roots(env=env)
-    if not operator_roots:
-        raise BacktestBackendError(
-            f"backtest.allowed_strategy_roots cannot expand permissions without {OPERATOR_STRATEGY_ROOTS_ENV}"
-        )
-    narrowed: list[Path] = []
-    for item in config_roots:
-        cfg_root = _validate_strategy_root(item, label="backtest.allowed_strategy_roots")
-        if not any(cfg_root == op or cfg_root.is_relative_to(op) for op in operator_roots):
-            raise BacktestBackendError(
-                f"backtest.allowed_strategy_roots entry is outside operator-authorized {OPERATOR_STRATEGY_ROOTS_ENV}"
-            )
-        narrowed.append(cfg_root)
-    return tuple(dict.fromkeys(narrowed))
+    with _open_allowed_root_fds(config_roots, allow_external=allow_external, env=env) as opened:
+        return tuple(item[1] for item in opened)
 
 
-def _read_regular_file_bytes(path: Path, *, label: str) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+def _open_and_read_from_dir_fd(
+    root_fd: int, root_id: tuple[int, int], rel_parts: Sequence[str], *, label: str, missing_ok: bool,
+) -> bytes | None:
+    """Walk rel_parts strictly from an already-verified root_fd via O_DIRECTORY|O_NOFOLLOW and read leaf bytes."""
+    if not rel_parts or _fstat_id(root_fd) != root_id:
+        raise BacktestBackendError(f"{label} root directory identity verification failed")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    cur_fd, leaf_fd = os.dup(root_fd), -1
     try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise BacktestBackendError(f"{label} symlink not allowed: {path.name}") from exc
-        raise BacktestBackendError(f"{label} cannot be opened safely: {path.name}") from exc
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise BacktestBackendError(f"{label} must be a regular file: {path.name}")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
+        for part in rel_parts[:-1]:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and _is_symlink_at(cur_fd, part)):
+                    raise BacktestBackendError(f"{label} symlink not allowed: {part}") from exc
+                if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                    return None
+                raise BacktestBackendError(f"{label} cannot traverse directory safely: {part}") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+        leaf = rel_parts[-1]
+        try:
+            leaf_fd = os.open(leaf, leaf_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise BacktestBackendError(f"{label} symlink not allowed: {leaf}") from exc
+            if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR):
+                return None
+            raise BacktestBackendError(f"{label} must be an existing non-symlink file: {leaf}") from exc
+        lst = os.fstat(leaf_fd)
+        if not stat.S_ISREG(lst.st_mode):
+            if missing_ok:
+                return None
+            raise BacktestBackendError(f"{label} must be a regular file: {leaf}")
+        pst = os.stat(leaf, dir_fd=cur_fd, follow_symlinks=False)
+        if (pst.st_dev, pst.st_ino) != (lst.st_dev, lst.st_ino) or _fstat_id(root_fd) != root_id:
+            raise BacktestBackendError(f"{label} file or root identity drifted during open")
+        with os.fdopen(leaf_fd, "rb") as fh:
+            leaf_fd = -1
             return fh.read()
     finally:
-        if fd >= 0:
-            os.close(fd)
+        if leaf_fd >= 0:
+            os.close(leaf_fd)
+        os.close(cur_fd)
 
 
 def _split_strategy_ref(strategy_ref: Any) -> tuple[str, str]:
@@ -190,28 +304,22 @@ def _logical_strategy_ref(resolved: Path, matched_root: Path, cls_name: str) -> 
     return f"{'.'.join(stem_parts)}:{cls_name}" if all(not _bad_ident(p) for p in stem_parts) else f"{rel.as_posix()}:{cls_name}"
 
 
-def _walk_checked_relative(root: Path, rel_parts: Sequence[str], *, label: str) -> Path | None:
-    cur = root
-    for part in rel_parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise BacktestBackendError(f"{label} symlink not allowed: {part}")
-    resolved = cur.resolve(strict=False)
-    if not resolved.is_relative_to(root):
-        raise BacktestBackendError(f"{label} escapes strategies directory")
-    return resolved if resolved.is_file() else None
-
-
-def _resolve_relative_parts(
-    builtin_res: Path, ext_roots: Sequence[Path], rel_parts: Sequence[str], *, external_enabled: bool, ref_display: str,
-) -> tuple[Path, Path, bool]:
-    if (cand := _walk_checked_relative(builtin_res, rel_parts, label="strategy_ref")) is not None:
-        return cand, builtin_res, False
-    matches = [(c, r) for r in ext_roots if (c := _walk_checked_relative(r, rel_parts, label="strategy_ref")) is not None]
+def _resolve_relative_from_fds(
+    builtin_entry: tuple[int, Path, tuple[int, int]], ext_entries: Sequence[tuple[int, Path, tuple[int, int]]],
+    rel_parts: Sequence[str], *, external_enabled: bool, ref_display: str,
+) -> tuple[Path, Path, bytes, bool]:
+    b_fd, b_res, b_id = builtin_entry
+    if (b_data := _open_and_read_from_dir_fd(b_fd, b_id, rel_parts, label="strategy_ref", missing_ok=True)) is not None:
+        return b_res.joinpath(*rel_parts), b_res, b_data, False
+    matches = [
+        (e_res.joinpath(*rel_parts), e_res, e_data)
+        for e_fd, e_res, e_id in ext_entries
+        if (e_data := _open_and_read_from_dir_fd(e_fd, e_id, rel_parts, label="strategy_ref", missing_ok=True)) is not None
+    ]
     if len(matches) > 1:
         raise BacktestBackendError(f"Ambiguous strategy_ref matched multiple allowed strategy roots: {ref_display!r}")
     if len(matches) == 1:
-        return matches[0][0], matches[0][1], True
+        return matches[0][0], matches[0][1], matches[0][2], True
     suffix = " (external strategy loading is disabled)" if not external_enabled else ""
     raise BacktestBackendError(f"strategy_ref module not found inside strategies directory{suffix}: {ref_display!r}")
 
@@ -219,15 +327,14 @@ def _resolve_relative_parts(
 def _resolve_params(strategy_params: Any) -> tuple[Path | None, str | None, bytes | None]:
     if strategy_params is None or not str(strategy_params).strip():
         return None, None, None
-    expanded = _expand_checked(strategy_params, "strategy_params")
-    if ".." in expanded.parts:
-        raise BacktestBackendError("strategy_params must not contain '..'")
-    abs_raw = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
-    _check_parent_symlinks(abs_raw, label="strategy_params")
-    if abs_raw.is_symlink() or not abs_raw.is_file():
-        raise BacktestBackendError(f"strategy_params must be an existing non-symlink file: {abs_raw.name}")
-    resolved = abs_raw.resolve()
-    raw_bytes = _read_regular_file_bytes(resolved, label="strategy_params")
+    _require_dir_fd("strategy_params")
+    resolved = _validate_raw_path(strategy_params, label="strategy_params", forbid_exact_root=False)
+    if not resolved.name or resolved.name in (".", ".."):
+        raise BacktestBackendError("Invalid strategy_params path")
+    with _open_anchored_dir_fd(resolved.parent, label="strategy_params", forbid_exact_root=False) as (p_fd, p_res, p_id):
+        raw_bytes = _open_and_read_from_dir_fd(p_fd, p_id, (resolved.name,), label="strategy_params", missing_ok=False)
+        assert raw_bytes is not None
+        final_path = p_res / resolved.name
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(parsed, dict):
@@ -235,69 +342,67 @@ def _resolve_params(strategy_params: Any) -> tuple[Path | None, str | None, byte
         json.dumps(parsed, allow_nan=False)
     except (UnicodeDecodeError, ValueError) as exc:
         raise BacktestBackendError(f"strategy_params invalid JSON: {exc}") from exc
-    return resolved, hashlib.sha256(raw_bytes).hexdigest(), raw_bytes
+    return final_path, hashlib.sha256(raw_bytes).hexdigest(), raw_bytes
 
 
 def resolve_strategy(
     strategy_ref: Any, strategy_params: Any = None, *, builtin_dir: Path, builtin_pkg_prefix: str = "",
     allowed_strategy_roots: Any = None, allow_external: bool = True, env: Mapping[str, str] | None = None,
 ) -> ResolvedStrategy:
-    """Resolve, authorize, and hash a built-in or whitelisted external strategy and optional params."""
+    """Resolve, authorize, and hash a built-in or whitelisted external strategy via anchored dir_fd."""
     target_raw, cls_name = _split_strategy_ref(strategy_ref)
-    ref_display = redact_strategy_ref(strategy_ref)
-    external_enabled = allow_external and external_strategy_loading_allowed()
-    ext_roots = resolve_allowed_strategy_roots(allowed_strategy_roots, allow_external=allow_external, env=env)
-    builtin_res = _validate_strategy_root(builtin_dir, label="Strategies directory")
+    ref_display, external_enabled = redact_strategy_ref(strategy_ref), allow_external and external_strategy_loading_allowed()
 
-    if target_raw.endswith(".py"):
-        expanded = _expand_checked(target_raw, "strategy_ref")
-        if ".." in expanded.parts:
-            raise BacktestBackendError(f"strategy_ref module escapes strategies directory: {ref_display!r}")
-        if expanded.is_absolute():
-            _check_parent_symlinks(expanded, label="strategy_ref")
-            resolved = expanded.resolve(strict=False)
-            if resolved.is_relative_to(builtin_res):
-                matched_root, is_external = builtin_res, False
+    with ExitStack() as stack:
+        ext_entries = stack.enter_context(_open_allowed_root_fds(allowed_strategy_roots, allow_external=allow_external, env=env))
+        builtin_entry = stack.enter_context(_open_anchored_dir_fd(builtin_dir, label="Strategies directory"))
+        _, builtin_res, _ = builtin_entry
+
+        if target_raw.endswith(".py"):
+            expanded = _expand_checked(target_raw, "strategy_ref")
+            if ".." in expanded.parts:
+                raise BacktestBackendError(f"strategy_ref module escapes strategies directory: {ref_display!r}")
+            if expanded.is_absolute():
+                resolved = _validate_raw_path(expanded, label="strategy_ref", forbid_exact_root=False)
+                if resolved.is_relative_to(builtin_res):
+                    matched_entry, is_external = builtin_entry, False
+                else:
+                    matching = [e for e in ext_entries if resolved.is_relative_to(e[1])]
+                    if not matching:
+                        msg = (
+                            "External strategy loading is disabled in this entrypoint" if not external_enabled
+                            else f"strategy_ref module escapes strategies directory (outside allowed strategy roots): {ref_display!r}"
+                        )
+                        raise BacktestBackendError(msg)
+                    matched_entry, is_external = max(matching, key=lambda e: len(e[1].parts)), True
+                m_fd, matched_root, m_id = matched_entry
+                rel_parts = resolved.relative_to(matched_root).parts
+                src_bytes = _open_and_read_from_dir_fd(m_fd, m_id, rel_parts, label="strategy_ref", missing_ok=True) if rel_parts else None
+                if src_bytes is None:
+                    raise BacktestBackendError(f"strategy_ref module not found inside strategies directory: {ref_display!r}")
+                matched_path = matched_root.joinpath(*rel_parts)
             else:
-                matching = [r for r in ext_roots if resolved.is_relative_to(r)]
-                if not matching:
-                    msg = (
-                        "External strategy loading is disabled in this entrypoint" if not external_enabled
-                        else f"strategy_ref module escapes strategies directory (outside allowed strategy roots): {ref_display!r}"
-                    )
-                    raise BacktestBackendError(msg)
-                matched_root, is_external = max(matching, key=lambda r: len(r.parts)), True
-            if not resolved.is_file():
-                raise BacktestBackendError(f"strategy_ref module not found inside strategies directory: {ref_display!r}")
-            matched_path = resolved
+                matched_path, matched_root, src_bytes, is_external = _resolve_relative_from_fds(
+                    builtin_entry, ext_entries, expanded.parts, external_enabled=external_enabled, ref_display=ref_display,
+                )
         else:
-            matched_path, matched_root, is_external = _resolve_relative_parts(
-                builtin_res, ext_roots, expanded.parts, external_enabled=external_enabled, ref_display=ref_display,
+            builtin_only = bool(builtin_pkg_prefix and target_raw.startswith(builtin_pkg_prefix))
+            mod_raw = target_raw[len(builtin_pkg_prefix) :] if builtin_only else target_raw
+            if not mod_raw or "/" in mod_raw or "\\" in mod_raw or ".." in mod_raw:
+                raise BacktestBackendError(f"strategy_ref module escapes strategies directory: {ref_display!r}")
+            parts = mod_raw.split(".")
+            if any(_bad_ident(p) for p in parts):
+                raise BacktestBackendError(f"Invalid strategy_ref identifier: {ref_display!r}")
+            matched_path, matched_root, src_bytes, is_external = _resolve_relative_from_fds(
+                builtin_entry, () if builtin_only else ext_entries, (*parts[:-1], f"{parts[-1]}.py"),
+                external_enabled=external_enabled, ref_display=ref_display,
             )
-    else:
-        builtin_only = bool(builtin_pkg_prefix and target_raw.startswith(builtin_pkg_prefix))
-        mod_raw = target_raw[len(builtin_pkg_prefix) :] if builtin_only else target_raw
-        if not mod_raw or "/" in mod_raw or "\\" in mod_raw or ".." in mod_raw:
-            raise BacktestBackendError(f"strategy_ref module escapes strategies directory: {ref_display!r}")
-        parts = mod_raw.split(".")
-        if any(_bad_ident(p) for p in parts):
-            raise BacktestBackendError(f"Invalid strategy_ref identifier: {ref_display!r}")
-        matched_path, matched_root, is_external = _resolve_relative_parts(
-            builtin_res, () if builtin_only else ext_roots, (*parts[:-1], f"{parts[-1]}.py"),
-            external_enabled=external_enabled, ref_display=ref_display,
-        )
 
-    src_bytes = _read_regular_file_bytes(matched_path, label="strategy_ref")
     params_path, params_sha, params_bytes = _resolve_params(strategy_params)
     return ResolvedStrategy(
-        strategy_ref=_logical_strategy_ref(matched_path, matched_root, cls_name),
-        class_name=cls_name,
-        source_path=matched_path,
-        source_sha256=hashlib.sha256(src_bytes).hexdigest(),
-        params_path=params_path,
-        params_sha256=params_sha,
-        source_bytes=src_bytes,
-        params_bytes=params_bytes,
+        strategy_ref=_logical_strategy_ref(matched_path, matched_root, cls_name), class_name=cls_name,
+        source_path=matched_path, source_sha256=hashlib.sha256(src_bytes).hexdigest(),
+        params_path=params_path, params_sha256=params_sha, source_bytes=src_bytes, params_bytes=params_bytes,
         is_external=is_external,
     )
 
@@ -351,24 +456,20 @@ def load_strategy_class(
     resolved: ResolvedStrategy, *, expected_sha256: str | None = None, base_class: type | None = None,
 ) -> type:
     """Load the strategy class strictly from verified bytes via importlib.util.spec_from_file_location."""
-    actual_sha = _verify_bytes_sha256(
-        resolved.source_bytes, resolved.source_sha256, expected_sha256, "strategy_source_sha256"
-    )
+    actual_sha = _verify_bytes_sha256(resolved.source_bytes, resolved.source_sha256, expected_sha256, "strategy_source_sha256")
     mod_name = f"_alphakiln_strategy_{actual_sha[:16]}"
     logical_path = resolved.source_path.name if resolved.is_external else str(resolved.source_path)
-    spec = importlib.util.spec_from_file_location(
-        mod_name, logical_path, loader=_VerifiedBytesLoader(mod_name, logical_path, resolved.source_bytes)
-    )
+    spec = importlib.util.spec_from_file_location(mod_name, logical_path, loader=_VerifiedBytesLoader(mod_name, logical_path, resolved.source_bytes))
     if spec is None or spec.loader is None:
         raise BacktestBackendError(f"Unable to construct module spec for strategy {resolved.strategy_ref!r}")
     module = importlib.util.module_from_spec(spec)
-    prev_mod, succeeded = sys.modules.get(mod_name), False
+    prev_mod, ok = sys.modules.get(mod_name), False
     sys.modules[mod_name] = module
     try:
         spec.loader.exec_module(module)
-        succeeded = True
+        ok = True
     finally:
-        if not succeeded:
+        if not ok:
             if prev_mod is None:
                 sys.modules.pop(mod_name, None)
             else:

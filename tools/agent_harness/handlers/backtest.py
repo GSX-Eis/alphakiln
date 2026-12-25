@@ -47,6 +47,7 @@ from tools.backtest_backends.registry import BacktestBackendError, get_backend
 from tools.backtest_backends.snapshot import BacktestSnapshotResult, export_backtest_snapshot
 from tools.backtest_backends.strategy_loader import (
     REDACTED_STRATEGY_PARAMS,
+    REDACTED_STRATEGY_PATH,
     candidate_strategy_source_path,
     redact_strategy_ref,
     resolve_allowed_strategy_roots,
@@ -172,6 +173,34 @@ def _collect_slot_readonly_paths(slot_arg: Any) -> tuple[Path, ...]:
         return ()
     cand = Path(text).expanduser()
     return (cand.resolve(),) if (cand.exists() or cand.is_symlink()) else ()
+
+
+def _collect_sensitive_strategy_tokens(items: Sequence[str | Path | None]) -> tuple[str, ...]:
+    tokens: list[str] = []
+    for item in items:
+        if item is None:
+            continue
+        raw = os.fspath(item) if isinstance(item, os.PathLike) else str(item)
+        if not raw.strip():
+            continue
+        tokens.append(raw)
+        try:
+            p = Path(raw).expanduser()
+            tokens.append(str(p))
+            tokens.append(str(p.resolve()))
+        except (OSError, RuntimeError):
+            pass
+    return tuple(sorted({t for t in tokens if len(t) > 1}, key=len, reverse=True))
+
+
+def _redact_sensitive_text(text: str, sensitive_tokens: Sequence[str]) -> str:
+    if not text or not sensitive_tokens:
+        return text
+    out = text
+    for tok in sensitive_tokens:
+        if tok in out:
+            out = out.replace(tok, REDACTED_STRATEGY_PATH)
+    return out
 
 
 def _strategy_source_candidate(strategy_ref: Any, *, allowed_strategy_roots: Any = None) -> Path | None:
@@ -1252,13 +1281,36 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
     artifacts: list[dict[str, Any]] = []
     protected: tuple[Path, ...] = ()
     outputs_authorized = False
+    resolved_strategy: Any = None
+    sensitive_strategy_items: list[str | Path | None] = []
+    if isinstance(strategy_ref_arg, str) and ("/" in strategy_ref_arg or "\\" in strategy_ref_arg or strategy_ref_arg.startswith("~")):
+        left_ref, sep_ref, _ = strategy_ref_arg.rpartition(":")
+        sensitive_strategy_items.append(left_ref if sep_ref else strategy_ref_arg)
+    if strategy_params_arg:
+        sensitive_strategy_items.append(strategy_params_arg)
+
+    def _add_sensitive_paths(*items: str | Path | None) -> None:
+        for it in items:
+            if it is not None and str(it).strip():
+                sensitive_strategy_items.append(it)
 
     def fail(reason: str, code: int, msg: str, *, write_summary: bool = True, **kw: Any) -> runner.HarnessResult:
         allow_write = write_summary and outputs_authorized
+        sens_tokens = _collect_sensitive_strategy_tokens(sensitive_strategy_items)
+        safe_msg = _redact_sensitive_text(msg, sens_tokens)
+        is_ext = resolved_strategy is not None and bool(getattr(resolved_strategy, "is_external", False))
+        if is_ext:
+            kw["stdout_tail"] = ""
+            kw["stderr_tail"] = ""
+        else:
+            if "stderr_tail" in kw and isinstance(kw["stderr_tail"], str):
+                kw["stderr_tail"] = _redact_sensitive_text(kw["stderr_tail"], sens_tokens)
+            if "stdout_tail" in kw and isinstance(kw["stdout_tail"], str):
+                kw["stdout_tail"] = _redact_sensitive_text(kw["stdout_tail"], sens_tokens)
         return _finish_fail(
             action="backtest", output_dir=output_dir, run_id=args.run_id, cmd=cmd, started_at=started_at,
             artifacts=artifacts if allow_write else [], json_out=safe_json_out if outputs_authorized else "", reason=reason, exit_code=code,
-            message=msg, backend=kw.pop("backend", None) or backend_label, write_summary=allow_write,
+            message=safe_msg, backend=kw.pop("backend", None) or backend_label, write_summary=allow_write,
             protected=protected, output_root=output_root, **kw,
         )
 
@@ -1272,7 +1324,8 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         cfg_bt = _load_backtest_config(args.config)
         cfg_allowed_strategy_roots = cfg_bt.get("allowed_strategy_roots")
         if cfg_allowed_strategy_roots is not None:
-            resolve_allowed_strategy_roots(cfg_allowed_strategy_roots)
+            for r_path in resolve_allowed_strategy_roots(cfg_allowed_strategy_roots):
+                _add_sensitive_paths(r_path)
         eff_market_db = args.market_db if args.market_db is not None else cfg_bt.get("market_db")
         eff_slot = args.slot or cfg_bt.get("slot") or ""
         cfg_rules_input = (
@@ -1284,12 +1337,15 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             data_bindings,
             extra_readonly=(*binding_files, *_collect_market_db_readonly_paths(eff_market_db, data_bindings)),
         )
+        cand_strat_src = _strategy_source_candidate(strategy_ref_arg, allowed_strategy_roots=cfg_allowed_strategy_roots)
+        if cand_strat_src is not None:
+            _add_sensitive_paths(cand_strat_src)
         run_inputs = collect_protected_readonly_paths(
             extra_readonly=(
                 args.bundle or None,
                 args.config or None,
                 cfg_rules_input,
-                _strategy_source_candidate(strategy_ref_arg, allowed_strategy_roots=cfg_allowed_strategy_roots),
+                cand_strat_src,
                 strategy_params_arg,
                 *_collect_slot_readonly_paths(eff_slot),
             ),
@@ -1438,6 +1494,10 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     strategy_params_arg,
                     allowed_strategy_roots=cfg_allowed_strategy_roots,
                 )
+                if resolved.is_external:
+                    _add_sensitive_paths(resolved.source_path)
+                if resolved.params_path is not None:
+                    _add_sensitive_paths(resolved.params_path)
                 if "--strategy-ref" in cmd:
                     idx = cmd.index("--strategy-ref")
                     if idx + 1 < len(cmd):
@@ -1445,7 +1505,6 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 return resolved, None
             return None, None
 
-        resolved_strategy = None
         if backend_id is not None:
             resolved_strategy, pre_err = _validate_backend_preconditions(backend_id)
             if pre_err is not None:
@@ -1830,15 +1889,34 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec,
                 inputs=ext_inputs, timeout_sec=timeout_sec, env_root=env_root,
             )
-            stdout_tail, stderr_tail = runner._tail(launch_res.stdout), runner._tail(launch_res.stderr)
+            ext_strategy_active = resolved_strategy is not None and resolved_strategy.is_external
+            if ext_strategy_active:
+                if (launch_res.stdout or launch_res.stderr) and ext_exec_dir.is_dir():
+                    diag_blob = f"=== STDOUT ===\n{launch_res.stdout}\n=== STDERR ===\n{launch_res.stderr}\n".encode("utf-8", errors="replace")
+                    try:
+                        write_bytes_anchored(
+                            ext_exec_dir / JOB_DIRNAME / "external_strategy_stdio.log",
+                            diag_blob,
+                            protected=protected,
+                            label="external_strategy_stdio",
+                            must_be_under=ext_exec_dir,
+                        )
+                    except ValueError:
+                        pass
+                stdout_tail, stderr_tail = "", ""
+            else:
+                stdout_tail, stderr_tail = runner._tail(launch_res.stdout), runner._tail(launch_res.stderr)
             if not launch_res.ok or launch_res.record_dir is None:
                 reason = launch_res.failure_reason.value if launch_res.failure_reason else FailureReason.BACKEND_FAILED.value
                 exit_code = runner.EXIT_PRECONDITION if launch_res.exit_code == EXIT_CONFIG_ERROR else runner.EXIT_EXECUTION
-                err_msg = launch_res.error or reason
-                err_lines = [ln.strip() for ln in (launch_res.stderr or "").splitlines() if ln.strip() and ln.strip() != "\x1b[0m"]
-                last_err = next((ln for ln in reversed(err_lines) if "runner runtime error:" in ln or "runner config error:" in ln), err_lines[-1] if err_lines else "")
-                if last_err:
-                    err_msg = f"{err_msg}: {last_err}"
+                if ext_strategy_active:
+                    err_msg = f"{launch_res.error or reason} (external strategy diagnostics redacted; inspect local job/runner.log)"
+                else:
+                    err_msg = launch_res.error or reason
+                    err_lines = [ln.strip() for ln in (launch_res.stderr or "").splitlines() if ln.strip() and ln.strip() != "\x1b[0m"]
+                    last_err = next((ln for ln in reversed(err_lines) if "runner runtime error:" in ln or "runner config error:" in ln), err_lines[-1] if err_lines else "")
+                    if last_err:
+                        err_msg = f"{err_msg}: {last_err}"
                 return fail(reason, exit_code, err_msg, backend=backend_id.value, stdout_tail=stdout_tail, stderr_tail=stderr_tail,
                             metrics={"repair_command": launch_res.repair_command, "run_key": launch_res.run_key})
             record_dir, run_key, reused = launch_res.record_dir, launch_res.run_key, launch_res.reused

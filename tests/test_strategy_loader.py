@@ -316,26 +316,57 @@ def test_ce3_external_strategy_and_params_registered_as_protected_readonly(
         "--output-root", str(out3), "--json-out", str(ext_src),
     ]))
     assert res3.ok is False and ext_src.read_bytes() == orig_src and not out3.exists()
+    # P0-2: Refused-write path-overlap errors must not leak protected external strategy/params paths
+    for res_check in (res1, res2, res3):
+        err_blob = json.dumps(res_check.to_dict(), ensure_ascii=False)
+        assert "ext_priv" not in err_blob and "bad_params.json" not in err_blob
+        assert "guard_strat.py" not in (res_check.error or {}).get("message", "")
+        assert "guard_strat.py" not in res_check.stderr_tail
+
+
+def test_p0_1_missing_dir_fd_primitives_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1: Anchored dir_fd verification fails closed when OS dir_fd primitives are unavailable."""
+    from utils import protected_paths as pp
+
+    builtin, ext_root = tmp_path / "builtin", tmp_path / "ext"
+    builtin.mkdir()
+    _write_ext_strategy(ext_root / "fd_strat.py", "FdStrat")
+    monkeypatch.setenv(sl.OPERATOR_STRATEGY_ROOTS_ENV, str(ext_root))
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    with pytest.raises(BacktestBackendError, match="directory-descriptor anchored I/O"):
+        sl.resolve_allowed_strategy_roots([str(ext_root)])
+    with pytest.raises(BacktestBackendError, match="directory-descriptor anchored I/O"):
+        sl.resolve_strategy("fd_strat:FdStrat", builtin_dir=builtin)
 
 
 # ---------------------------------------------------------------------------
-# Spec-First #4: Anti-Leak Redaction in Command Echo & Public Artifacts
+# Spec-First #4: Anti-Leak Redaction in Command Echo, Diagnostics & Public Artifacts
 # ---------------------------------------------------------------------------
 
 
 def test_ce4_external_paths_source_and_params_redacted_from_public_outputs(
     tmp_path: Path, _base: tuple[Any, Any, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CE #4: External absolute path, source code, and params values never appear in summary, command echo, or run_spec."""
-    secret_dir_token = "SECRET_PRIVATE_ROOT_9981"
-    secret_code_token = "SECRET_ALPHA_FORMULA_7742"
-    secret_param_token = "SECRET_PARAM_VAL_5531"
-    ext_root = tmp_path / secret_dir_token / "strats"
-    ext_src = _write_ext_strategy(ext_root / "alpha_ext.py", "AlphaExt", secret_code_token)
-    params_dir = tmp_path / "SECRET_PARAMS_DIR_4419"
+    """CE #4 + P0-2 + P1: External paths, source, params, and raw stdio never leak into public outputs; CLI stages real job."""
+    from types import SimpleNamespace
+    from tools.backtest_backends.launcher import FailureReason, LaunchResult
+    from utils.contracts.execution_record import BackendId, TABLE_SCHEMAS, read_execution_record, write_execution_record
+    import pyarrow as pa
+
+    private_dir_label = "local_custom_root_alpha"
+    private_code_label = "custom_strategy_body_marker"
+    private_param_label = "custom_param_value_marker"
+    ext_root = tmp_path / private_dir_label / "strats"
+    ext_src = _write_ext_strategy(ext_root / "alpha_ext.py", "AlphaExt", private_code_label)
+    params_dir = tmp_path / "local_params_dir_beta"
     params_dir.mkdir()
-    params_file = params_dir / "secret_cfg.json"
-    params_file.write_text(json.dumps({"token": secret_param_token, "qty": 1}), encoding="utf-8")
+    params_file = params_dir / "custom_cfg.json"
+    params_file.write_text(json.dumps({"label": private_param_label, "qty": 1}), encoding="utf-8")
+    sensitive_markers = (
+        private_dir_label, private_code_label, private_param_label, "local_params_dir_beta", "custom_cfg.json",
+    )
 
     monkeypatch.setenv(sl.OPERATOR_STRATEGY_ROOTS_ENV, str(ext_root))
     monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
@@ -360,15 +391,54 @@ def test_ce4_external_paths_source_and_params_redacted_from_public_outputs(
     ]))
     assert res.ok is True, res.error
     summary_text = json_out.read_text(encoding="utf-8")
-    for secret in (secret_dir_token, secret_code_token, secret_param_token, "SECRET_PARAMS_DIR_4419", "secret_cfg.json"):
-        assert secret not in summary_text
+    for marker in sensitive_markers:
+        assert marker not in summary_text
     assert "--strategy-ref" in res.command and "alpha_ext:AlphaExt" in res.command
     assert sl.REDACTED_STRATEGY_PARAMS in res.command
 
-    # Also verify record.json metadata written via execution_record contract carries only hashes
-    from utils.contracts.execution_record import BackendId, TABLE_SCHEMAS, write_execution_record
-    import pyarrow as pa
+    # P1 + P0-2: Real CLI -> Nautilus prepare_job positive regression + failure raw stderr redaction
+    staged_job = tmp_path / "staged_job"
+    captured_exec_dirs: list[Path] = []
+    monkeypatch.setattr(bt_handler, "check_env", lambda *_a, **_kw: SimpleNamespace(status="ok", lockfile_sha256="a" * 64))
 
+    def _stage_and_fail(adapter: Any, **kwargs: Any) -> LaunchResult:
+        payload = {k: kwargs[k] for k in ("bundle_hash", "snapshot_manifest_sha256", "run_spec")}
+        assert kwargs["inputs"]["allowed_strategy_roots"] == [str(ext_root)]
+        exec_dir = Path(kwargs["execution_dir"])
+        exec_dir.mkdir(parents=True, exist_ok=True)
+        captured_exec_dirs.append(exec_dir)
+        adapter.prepare_job(staged_job, payload, kwargs["inputs"])
+        return LaunchResult(
+            False, BackendId.NAUTILUS, 3, run_key="rk1",
+            failure_reason=FailureReason.BACKEND_FAILED,
+            error="backend subprocess exited with code 3",
+            stdout=f"stdout saw {private_param_label}",
+            stderr=f"nautilus runner runtime error: {private_code_label} at {ext_src}",
+        )
+
+    monkeypatch.setattr(bt_handler, "launch_backend", _stage_and_fail)
+    fail_stage_json = tmp_path / "stage_fail.json"
+    res_stage = bt_handler._handle_backtest(harness_parser.build_parser().parse_args([
+        "backtest", "--backend", "nautilus", "--bundle", str(env["pack"]),
+        "--market-db", str(env["db"]), "--config", str(cfg),
+        "--output-root", str(tmp_path / "out_stage"), "--json-out", str(fail_stage_json),
+        "--strategy-ref", f"{ext_src}:AlphaExt", "--strategy-params", str(params_file),
+    ]))
+    assert res_stage.ok is False and res_stage.stdout_tail == ""
+    spec_text = (staged_job / "run_spec.json").read_text(encoding="utf-8")
+    spec = json.loads(spec_text)
+    assert spec["strategy_ref"] == "alpha_ext:AlphaExt"
+    assert spec["strategy_source_sha256"] == hashlib.sha256(ext_src.read_bytes()).hexdigest()
+    assert spec["strategy_params_sha256"] == hashlib.sha256(params_file.read_bytes()).hexdigest()
+    stage_fail_text = fail_stage_json.read_text(encoding="utf-8")
+    for marker in sensitive_markers:
+        assert marker not in spec_text
+        assert marker not in stage_fail_text
+        assert marker not in res_stage.stderr_tail
+    local_diag = captured_exec_dirs[0] / "job" / "external_strategy_stdio.log"
+    assert local_diag.is_file() and private_code_label in local_diag.read_text(encoding="utf-8")
+
+    # P0-2: External strategy success path also strips stdout_tail / stderr_tail from public summary
     resolved = na.resolve_nautilus_strategy(f"{ext_src}:AlphaExt", params_file, allowed_strategy_roots=[str(ext_root)])
     rec_dir = tmp_path / "rec"
     empty_tables = {name: pa.Table.from_pydict({f.name: [] for f in schema}, schema=schema) for name, schema in TABLE_SCHEMAS.items()}
@@ -385,9 +455,56 @@ def test_ce4_external_paths_source_and_params_redacted_from_public_outputs(
         strategy_params_sha256=resolved.params_sha256,
     )
     record_text = (rec_dir / "record.json").read_text(encoding="utf-8")
-    for secret in (secret_dir_token, secret_code_token, secret_param_token, "SECRET_PARAMS_DIR_4419", "secret_cfg.json"):
-        assert secret not in record_text
+    for marker in sensitive_markers:
+        assert marker not in record_text
     assert resolved.source_sha256 in record_text and resolved.params_sha256 in record_text
+
+    from dataclasses import dataclass
+
+    @dataclass
+    class _ReconStub:
+        max_abs_deviation: float = 0.0
+        compared_count: int = 0
+        missing_reference_rows: int = 0
+
+    fake_rec = read_execution_record(rec_dir)
+    monkeypatch.setattr(
+        bt_handler, "launch_backend",
+        lambda *_a, **kw: LaunchResult(
+            True, BackendId.NAUTILUS, 0, run_key="rk2", record_dir=rec_dir, metadata=fake_rec.metadata,
+            stdout=f"ok stdout {private_param_label}", stderr=f"ok stderr {private_code_label}",
+        ),
+    )
+    monkeypatch.setattr(
+        bt_handler, "import_execution_record",
+        lambda *_a, **_kw: SimpleNamespace(
+            ok=True, record=fake_rec,
+            reconciliation_summary=_ReconStub(),
+            daily_net_pnl=[], fill_session_dates=[], checks=[],
+            report_path=tmp_path / "loss.json", deviations_path=tmp_path / "dev.parquet",
+            failed_check_id=None, error=None,
+        ),
+    )
+    monkeypatch.setattr(
+        bt_handler, "compute_record_metrics",
+        lambda *_a, **_kw: SimpleNamespace(
+            status="ok", n_days=1, n_periods=1, book=1e6, capital_base=1e6,
+            sharpe=0.0, returns=0.0, drawdown=0.0, turnover=0.0, margin_bps=0.0, fitness=0.0, yearly=[],
+        ),
+    )
+    monkeypatch.setattr(bt_handler, "_write_import_verdict", lambda *_a, **_kw: None)
+    monkeypatch.setattr(bt_handler, "_read_nautilus_diagnostics", lambda *_a, **_kw: (None, {}))
+    ok_json = tmp_path / "ok_res.json"
+    res_ok = bt_handler._handle_backtest(harness_parser.build_parser().parse_args([
+        "backtest", "--backend", "nautilus", "--bundle", str(env["pack"]),
+        "--market-db", str(env["db"]), "--config", str(cfg),
+        "--output-root", str(tmp_path / "out_ok"), "--json-out", str(ok_json),
+        "--strategy-ref", f"{ext_src}:AlphaExt", "--strategy-params", str(params_file),
+    ]))
+    assert res_ok.ok is True and res_ok.stdout_tail == "" and res_ok.stderr_tail == ""
+    ok_text = ok_json.read_text(encoding="utf-8")
+    for marker in sensitive_markers:
+        assert marker not in ok_text
 
     # Also verify failure path (unsupported backend) redacts command echo
     fail_json = tmp_path / "fail_res.json"
@@ -398,8 +515,8 @@ def test_ce4_external_paths_source_and_params_redacted_from_public_outputs(
     ]))
     assert res_fail.ok is False
     fail_text = fail_json.read_text(encoding="utf-8")
-    for secret in (secret_dir_token, secret_code_token, secret_param_token, "SECRET_PARAMS_DIR_4419", "secret_cfg.json"):
-        assert secret not in fail_text
+    for marker in sensitive_markers:
+        assert marker not in fail_text
 
 
 # ---------------------------------------------------------------------------
@@ -460,11 +577,11 @@ def test_ce5_nautilus_prepare_job_stages_whitelisted_external_strategy_and_redac
     tmp_path: Path, _base: tuple[Any, Any, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CE #5: Nautilus prepare_job forwards allowed_strategy_roots, verifies sha256, stages bytes, and redacts paths."""
-    root_a = tmp_path / "SECRET_OP_ROOT_8812"
+    root_a = tmp_path / "local_op_root_gamma"
     sub = root_a / "sub"
-    ext_src = _write_ext_strategy(sub / "staged_ext.py", "StagedExt", "SECRET_SRC_MARKER")
-    pp = tmp_path / "SECRET_PARAMS_8812.json"
-    pp.write_text('{"secret_key": "SECRET_VAL_8812"}', encoding="utf-8")
+    ext_src = _write_ext_strategy(sub / "staged_ext.py", "StagedExt", "custom_src_body_gamma")
+    pp = tmp_path / "local_params_gamma.json"
+    pp.write_text('{"note": "custom_param_gamma"}', encoding="utf-8")
 
     monkeypatch.setenv(sl.OPERATOR_STRATEGY_ROOTS_ENV, str(root_a))
     resolved = na.resolve_nautilus_strategy(f"{ext_src}:StagedExt", pp, allowed_strategy_roots=[str(sub)])
@@ -503,10 +620,10 @@ def test_ce5_nautilus_prepare_job_stages_whitelisted_external_strategy_and_redac
     assert spec_out["strategy_ref"] == "staged_ext:StagedExt"
     assert spec_out["strategy_source_sha256"] == resolved.source_sha256
     assert spec_out["strategy_params_sha256"] == resolved.params_sha256
-    assert "SECRET_OP_ROOT_8812" not in spec_text
-    assert "SECRET_PARAMS_8812" not in spec_text
-    assert "SECRET_SRC_MARKER" not in spec_text
-    assert "SECRET_VAL_8812" not in spec_text
+    assert "local_op_root_gamma" not in spec_text
+    assert "local_params_gamma" not in spec_text
+    assert "custom_src_body_gamma" not in spec_text
+    assert "custom_param_gamma" not in spec_text
     assert hashlib.sha256((jdir / "strategy" / "strategy.py").read_bytes()).hexdigest() == resolved.source_sha256
     assert hashlib.sha256((jdir / "strategy" / "params.json").read_bytes()).hexdigest() == resolved.params_sha256
 
