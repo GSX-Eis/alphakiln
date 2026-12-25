@@ -21,7 +21,7 @@ from targets.signal_export import SignalExportTarget
 from tests import test_backtest_backend_nautilus_adapter as s9a
 from tests import test_backtest_backend_snapshot as s6
 from tools.backtest_backends.env import check_env
-from tools.backtest_backends.importer import load_contract_specs
+from tools.backtest_backends.importer import ImportVerificationOptions, load_contract_specs
 from tools.backtest_backends.launcher import (
     EXIT_CONFIG_ERROR,
     EXIT_RUNTIME_ERROR,
@@ -1016,10 +1016,14 @@ def test_b5_liquidation_deferred_across_limit_down(
         )
     imp = import_execution_record(
         rec_dir, signal_pack=tmp_path / "stage" / "signal_pack", snapshot_manifest=job_dir / "snapshot",
-        market_db=_base[0].db_id, data_bindings={"market_dbs": {_base[0].db_id: str(tmp_path / "stage" / "market.duckdb")}},
-        slot=slot, execution_dir=tmp_path / "imp", initial_capital=100_000.0, fill_model="bar_open",
-        slippage_rate=slippage_rate, allow_close_liquidation=True,
-        target_weight_basis="margin", margin_rates={"RB2605.SHFE": 0.1}, weight_tolerance=0.05,
+        market_db=_base[0].db_id,
+        data_bindings={"market_dbs": {_base[0].db_id: str(tmp_path / "stage" / "market.duckdb")}}, slot=slot,
+        execution_dir=tmp_path / "imp",
+        options=ImportVerificationOptions(
+            initial_capital=100_000.0, fill_model="bar_open", slippage_rate=slippage_rate,
+            allow_close_liquidation=True, target_weight_basis="margin", margin_rates={"RB2605.SHFE": 0.1},
+            weight_tolerance=0.05,
+        ),
     )
     assert imp.ok, imp.error
 
@@ -1394,7 +1398,7 @@ def _close_batch_import_env(
         costs = pa.table({"session_date": [d1, d2], "commission": [0.0, 0.0], "slippage": [0.0, 0.0], "other": [0.0, 0.0]}, schema=TABLE_SCHEMAS["costs"])
         return write_execution_record(root / name, fills=fills, daily_positions=pos, equity=eq, costs=costs, bundle_hash=bundle_hash, signal_file_sha256=sig_sha, snapshot_manifest_sha256=snap.manifest_sha256, backend_id=BackendId.NAUTILUS, backend_version="1.231.0", backend_config_sha256="b" * 64)
 
-    imp_kw = dict(signal_pack=pack_dir, snapshot_manifest=snap, data_bindings=bindings, slot=slot, initial_capital=100_000.0)
+    imp_kw = dict(signal_pack=pack_dir, snapshot_manifest=snap, data_bindings=bindings, slot=slot)
     return imp_kw, _stage_rec("rec_ok", 101.0), _stage_rec("rec_bad", 100.0), a, d2
 
 
@@ -1429,15 +1433,24 @@ print(json.dumps([(f["qty"], f["price"]) for f in s.fills] + [s.pending_rolls[0]
     assert json.loads(out.stdout.strip()) == [[5.0, 101.0], "closed", {}]
 
     imp_kw, rec_ok, rec_bad, a, d2 = _close_batch_import_env
-    res_no_fb = import_execution_record(rec_ok, **imp_kw, execution_dir=tmp_path / "imp_no_fb", allow_roll_close_fallback=False)
+    res_no_fb = import_execution_record(
+        rec_ok, **imp_kw, execution_dir=tmp_path / "imp_no_fb",
+        options=ImportVerificationOptions(initial_capital=100_000.0, allow_roll_close_fallback=False),
+    )
     assert not res_no_fb.ok and res_no_fb.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
-    res_ok = import_execution_record(rec_ok, **imp_kw, execution_dir=tmp_path / "imp_ok", allow_roll_close_fallback=True)
+    res_ok = import_execution_record(
+        rec_ok, **imp_kw, execution_dir=tmp_path / "imp_ok",
+        options=ImportVerificationOptions(initial_capital=100_000.0, allow_roll_close_fallback=True),
+    )
     assert res_ok.ok and res_ok.record is not None, res_ok.error
     exit_fills = [f for f in res_ok.record.fills.to_pylist() if f["instrument_id"] == a and f["side"] == "SELL"]
     assert [(f["price"], f["qty"]) for f in exit_fills] == [(101.0, 5.0)]
     assert [r["qty"] for r in res_ok.record.daily_positions.to_pylist() if r["session_date"] == d2] == [0.0]
 
-    res_bad = import_execution_record(rec_bad, **imp_kw, execution_dir=tmp_path / "imp_bad", allow_roll_close_fallback=True)
+    res_bad = import_execution_record(
+        rec_bad, **imp_kw, execution_dir=tmp_path / "imp_bad",
+        options=ImportVerificationOptions(initial_capital=100_000.0, allow_roll_close_fallback=True),
+    )
     assert not res_bad.ok and res_bad.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
 
 
@@ -2072,7 +2085,8 @@ def test_c1_cme_usd_futures_and_cn_roll_gap_zero_regression(tmp_path: Path, _bas
     assert rec.equity["pnl"].to_pylist() == pytest.approx([498.0, 496.0])
     imp = import_execution_record(
         res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
-        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_cme", initial_capital=500_000.0,
+        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_cme",
+        options=ImportVerificationOptions(initial_capital=500_000.0),
     )
     assert imp.ok, imp.error
 
@@ -2125,7 +2139,8 @@ def test_c2_crypto_future_currency_pair_equity_and_perp_fractional_no_dust(tmp_p
     assert pos[pos["session_date"].astype(str) == "2026-01-06"].empty
     imp = import_execution_record(
         res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
-        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_crypto", initial_capital=10_000.0,
+        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_crypto",
+        options=ImportVerificationOptions(initial_capital=10_000.0),
     )
     assert imp.ok, imp.error
 
@@ -2233,10 +2248,10 @@ def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _b
     a_fills_d1 = rec_crash.fills.to_pandas().query("instrument_id == @a_id and timestamp_utc >= @t1")
     assert a_fills_d1.empty and any(r.get("contract_id") == a_id and r.get("reason") == "delisted" for r in log_crash["rejected_orders"])
     imp = import_execution_record(
-        tmp_path / "crash" / "exec" / "execution_record", signal_pack=ctx_crash["pack"], snapshot_manifest=ctx_crash["snap"],
-        market_db=ctx_crash["prof"].db_id, data_bindings=ctx_crash["bindings"], slot=ctx_crash["slot"],
-        execution_dir=tmp_path / "imp_c3", initial_capital=20_000.0, leverage=5.0,
-        allow_close_liquidation=True,
+        tmp_path / "crash" / "exec" / "execution_record", signal_pack=ctx_crash["pack"],
+        snapshot_manifest=ctx_crash["snap"], market_db=ctx_crash["prof"].db_id,
+        data_bindings=ctx_crash["bindings"], slot=ctx_crash["slot"], execution_dir=tmp_path / "imp_c3",
+        options=ImportVerificationOptions(initial_capital=20_000.0, leverage=5.0, allow_close_liquidation=True),
     )
     assert imp.ok, imp.error
 
@@ -2295,9 +2310,10 @@ def test_c4_l2_orderbook_sweep_depth_shortage_and_i1_future_invariance(
     # t1 SELL of 0.8 sweeps 0.5@102 + 0.3@101 = VWAP (51 + 30.3)/0.8 = 101.625
     assert float(fills_a.loc[1, "qty"]) == pytest.approx(0.8) and float(fills_a.loc[1, "price"]) == pytest.approx(101.625)
     imp = import_execution_record(
-        res_a.record_dir, signal_pack=ctx_a["pack"], snapshot_manifest=ctx_a["snap"], market_db=ctx_a["prof"].db_id,
-        data_bindings=ctx_a["bindings"], slot=ctx_a["slot"], execution_dir=tmp_path / f"imp_c4_{l2_format}",
-        initial_capital=10_000.0, fill_model="l2_orderbook",
+        res_a.record_dir, signal_pack=ctx_a["pack"], snapshot_manifest=ctx_a["snap"],
+        market_db=ctx_a["prof"].db_id, data_bindings=ctx_a["bindings"], slot=ctx_a["slot"],
+        execution_dir=tmp_path / f"imp_c4_{l2_format}",
+        options=ImportVerificationOptions(initial_capital=10_000.0, fill_model="l2_orderbook"),
     )
     assert imp.ok, imp.error
 
@@ -2442,9 +2458,10 @@ def test_r1_p0_2_fractional_crypto_future_settles_at_real_expiry(tmp_path: Path,
     assert fills[-1]["timestamp_utc"] == _R1_T2 - pd.Timedelta(seconds=1)
     for req_open in (False, True):
         imp = import_execution_record(
-            res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
-            data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / f"imp_exp_{req_open}",
-            initial_capital=10_000.0, require_exact_open=req_open,
+            res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"],
+            market_db=ctx["prof"].db_id, data_bindings=ctx["bindings"], slot=ctx["slot"],
+            execution_dir=tmp_path / f"imp_exp_{req_open}",
+            options=ImportVerificationOptions(initial_capital=10_000.0, require_exact_open=req_open),
         )
         assert imp.ok, f"require_exact_open={req_open}: {imp.error}"
 
@@ -2483,7 +2500,7 @@ def test_r1_p0_4_multi_venue_weights_reconcile(tmp_path: Path, _base: tuple[Any,
     imp = import_execution_record(
         res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
         data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "import",
-        initial_capital=10_000.0,
+        options=ImportVerificationOptions(initial_capital=10_000.0),
     )
     assert imp.ok, imp.error
 
@@ -2686,14 +2703,18 @@ def test_nere3270_three_step_slippage_exact_arithmetic_and_flat_bar_importer(
     imp_ok = import_execution_record(
         res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
         data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_ok",
-        initial_capital=10_000.0, fill_model="bar_open", slippage_rate=0.001, weight_tolerance=0.05,
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="bar_open", slippage_rate=0.001, weight_tolerance=0.05,
+        ),
     )
     assert imp_ok.ok, imp_ok.error
     # Zero slippage on importer fails closed when record has 10bp slippage on flat bar.
     imp_no_slip = import_execution_record(
         res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
         data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_no_slip",
-        initial_capital=10_000.0, fill_model="bar_open", slippage_rate=0.0, weight_tolerance=0.05,
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="bar_open", slippage_rate=0.0, weight_tolerance=0.05,
+        ),
     )
     assert not imp_no_slip.ok and imp_no_slip.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
 
@@ -2741,7 +2762,9 @@ def test_nere3270_futures_roll_gap_invariance_with_slippage_i3(
     imp = import_execution_record(
         res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
         data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp",
-        initial_capital=10_000.0, fill_model="bar_open", slippage_rate=slip, weight_tolerance=0.05,
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="bar_open", slippage_rate=slip, weight_tolerance=0.05,
+        ),
     )
     assert imp.ok, imp.error
 
@@ -2865,9 +2888,12 @@ def test_nere3270_native_l2_intraday_window_and_prefix_invariance_i1(
         imp = import_execution_record(
             exec_dir / "execution_record", signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"],
             market_db=ctx["prof"].db_id, data_bindings=ctx["bindings"], slot=ctx["slot"],
-            execution_dir=tmp_path / "imp", initial_capital=10_000.0,
-            fill_model="l2_orderbook", slippage_rate=0.001, reconcile_target_weights=False,
-            verification_policy=VerificationPolicy(allow_l2_same_ts_stepping=True),
+            execution_dir=tmp_path / "imp",
+            options=ImportVerificationOptions(
+                initial_capital=10_000.0, fill_model="l2_orderbook", slippage_rate=0.001,
+                reconcile_target_weights=False,
+                verification_policy=VerificationPolicy(allow_l2_same_ts_stepping=True),
+            ),
         )
         assert imp.ok, imp.error
 
@@ -3006,9 +3032,10 @@ def test_nere3270_cross_backend_parity_nautilus_vs_crypto_perp_i5_i6(
         imp = import_execution_record(
             rdir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
             data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / f"imp_{label}",
-            initial_capital=10_000.0, fill_model=mode, valuation_price_source=vsrc,
-            slippage_rate=slip, weight_tolerance=0.05,
-            maintenance_margin_rates={cid: 0.1} if vsrc == "mark_price" else None,
+            options=ImportVerificationOptions(
+                initial_capital=10_000.0, fill_model=mode, valuation_price_source=vsrc, slippage_rate=slip,
+                weight_tolerance=0.05, maintenance_margin_rates={cid: 0.1} if vsrc == "mark_price" else None,
+            ),
         )
         assert imp.ok, f"{label}: {imp.error}"
     nf, cf = rec_nau.fills.to_pylist(), rec_cp.fills.to_pylist()

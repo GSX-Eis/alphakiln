@@ -23,7 +23,7 @@ from targets.signal_export import SignalExportTarget
 from tests import test_backtest_backend_harness_cli as s8
 from tests import test_backtest_backend_snapshot as s6
 from tools.backtest_backends.env import ENV_META_FILENAME, check_env, env_dir_for, sha256_file
-from tools.backtest_backends.importer import import_execution_record
+from tools.backtest_backends.importer import ImportVerificationOptions, import_execution_record
 from tools.backtest_backends.nautilus.adapter import NautilusBackendAdapter
 from tools.dashboard import portfolio_adapter as dash_pa
 from utils.bars.catalog import CatalogEntry, register_entry
@@ -261,8 +261,9 @@ def test_ce2_i3_roll_gap_invariance_and_injection_rejected(
 
     snap_manifest = _artifact_path(results["nautilus"], "snapshot_manifest")
     imp = import_execution_record(
-        tampered, signal_pack=pack, snapshot_manifest=snap_manifest,
-        slot=slot, execution_dir=tmp_path / "imp_out", initial_capital=PARITY_INITIAL_CAPITAL,
+        tampered, signal_pack=pack, snapshot_manifest=snap_manifest, slot=slot,
+        execution_dir=tmp_path / "imp_out",
+        options=ImportVerificationOptions(initial_capital=PARITY_INITIAL_CAPITAL),
     )
     assert not imp.ok and imp.failed_check_id == "equity_mismatch"
 

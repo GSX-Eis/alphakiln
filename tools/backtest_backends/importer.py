@@ -9,6 +9,7 @@ from enum import Enum
 import hashlib, json, math
 from numbers import Integral, Real
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -61,6 +62,65 @@ class VerificationPolicy:
     require_full_liquidation: bool = False
     allow_l2_same_ts_stepping: bool = False
     allow_expiry_settlement: bool = True
+
+
+_FROZEN_OPTION_MAPPING_FIELDS = (
+    "contract_expiries", "multipliers", "margin_rates", "product_roots",
+    "maintenance_margin_rates", "venue_by_instrument", "venue_capitals", "slippage_overrides",
+)
+
+
+def _freeze_mapping(raw: Any) -> Any:
+    if isinstance(raw, Mapping):
+        return MappingProxyType({k: _freeze_mapping(v) for k, v in raw.items()})
+    return raw
+
+
+@dataclass(frozen=True)
+class ImportVerificationOptions:
+    """Frozen verification options governing execution_record.v2 validation and I5 reconciliation."""
+
+    initial_capital: float | None = None
+    contract_expiries: Mapping[str, str | date] | None = None
+    multipliers: Mapping[str, float] | None = None
+    equity_atol: float = 1e-9
+    equity_rtol: float = 1e-9
+    weight_tolerance: float = 0.01
+    price_eps: float = 1e-9
+    qty_eps: float = 1e-9
+    allow_roll_close_fallback: bool = False
+    allow_close_liquidation: bool = False
+    require_exact_open: bool = True
+    target_weight_basis: str = "notional"
+    leverage: float = 1.0
+    margin_rates: Mapping[str, float] | None = None
+    product_roots: Mapping[str, str] | None = None
+    fill_model: str = "bar"
+    valuation_price_source: str = "bar_close"
+    maintenance_margin_rates: Mapping[str, float] | None = None
+    margin_mode: str = "cross"
+    venue_by_instrument: Mapping[str, str] | None = None
+    venue_capitals: Mapping[str, float] | None = None
+    liquidation_fee_rate: float | None = None
+    slippage_rate: float | None = None
+    slippage_overrides: Mapping[Any, Any] | None = None
+    l2_reference_price: str = "bbo_directional"
+    carry_model_kind: str | None = None
+    funding_settlement_hours: Sequence[int] | None = None
+    reconcile_target_weights: bool = True
+    verification_policy: VerificationPolicy | None = None
+
+    def __post_init__(self) -> None:
+        if self.verification_policy is not None and not isinstance(self.verification_policy, VerificationPolicy):
+            raise TypeError(
+                f"verification_policy must be a VerificationPolicy instance or None, got {type(self.verification_policy).__name__}"
+            )
+        for field_name in _FROZEN_OPTION_MAPPING_FIELDS:
+            val = getattr(self, field_name)
+            if isinstance(val, Mapping):
+                object.__setattr__(self, field_name, _freeze_mapping(val))
+        if isinstance(self.funding_settlement_hours, Sequence) and not isinstance(self.funding_settlement_hours, (str, bytes)):
+            object.__setattr__(self, "funding_settlement_hours", tuple(self.funding_settlement_hours))
 
 
 class ImportCheckId(str, Enum):
@@ -1959,45 +2019,24 @@ def _write_loss_report(
 def import_execution_record(
     record_dir: str | Path, *, signal_pack: str | Path, snapshot_manifest: str | Path | BacktestSnapshotResult,
     market_db: str | Path | None = None, data_bindings: dict[str, Any] | None = None, slot: Any = None,
-    execution_dir: str | Path | None = None, contract_expiries: Mapping[str, str | date] | None = None,
-    multipliers: Mapping[str, float] | None = None, initial_capital: float | None = None,
-    equity_atol: float = 1e-9, equity_rtol: float = 1e-9, weight_tolerance: float = 0.01,
-    price_eps: float = 1e-9, qty_eps: float = 1e-9,
-    allow_roll_close_fallback: bool = False,
-    allow_close_liquidation: bool = False,
-    require_exact_open: bool = True,
-    target_weight_basis: str = "notional",
-    leverage: float = 1.0,
-    margin_rates: Mapping[str, float] | None = None,
-    product_roots: Mapping[str, str] | None = None,
-    fill_model: str = "bar",
-    valuation_price_source: str = "bar_close",
-    maintenance_margin_rates: Mapping[str, float] | None = None,
-    margin_mode: str = "cross",
-    venue_by_instrument: Mapping[str, str] | None = None,
-    venue_capitals: Mapping[str, float] | None = None,
-    liquidation_fee_rate: float | None = None,
-    slippage_rate: float | None = None,
-    slippage_overrides: Mapping[Any, Any] | None = None,
-    l2_reference_price: str = "bbo_directional",
-    carry_model_kind: str | None = None,
-    funding_settlement_hours: Sequence[int] | None = None,
-    reconcile_target_weights: bool = True,
-    verification_policy: VerificationPolicy | None = None,
+    execution_dir: str | Path | None = None, options: ImportVerificationOptions | None = None,
     protected: Sequence[Path] = (),
 ) -> ExecutionRecordImportResult:
     """Validate an execution_record.v2 fail-closed and write an I5 target-weight loss report."""
+    opts = ImportVerificationOptions() if options is None else options
+    if not isinstance(opts, ImportVerificationOptions):
+        raise TypeError(f"options must be an ImportVerificationOptions instance or None, got {type(opts).__name__}")
     checks: list[ImportCheckItem] = []
-    policy = verification_policy if verification_policy is not None else VerificationPolicy(
-        close_liq_l2_cutoff_before_session_end=(valuation_price_source == "mark_price"),
-        require_full_liquidation=(valuation_price_source == "mark_price"),
+    policy = opts.verification_policy if opts.verification_policy is not None else VerificationPolicy(
+        close_liq_l2_cutoff_before_session_end=(opts.valuation_price_source == "mark_price"),
+        require_full_liquidation=(opts.valuation_price_source == "mark_price"),
         allow_l2_same_ts_stepping=False,
         allow_expiry_settlement=True,
     )
     try:
-        _req(fill_model in _VALID_FILL_MODELS, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Unsupported fill_model {fill_model!r}")
-        _req(l2_reference_price in _VALID_L2_REF_PRICES, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Unsupported l2_reference_price {l2_reference_price!r}")
-        _req(valuation_price_source in _VALID_VALUATION_SOURCES, ImportCheckId.EQUITY_MISMATCH, f"Unsupported valuation_price_source {valuation_price_source!r}")
+        _req(opts.fill_model in _VALID_FILL_MODELS, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Unsupported fill_model {opts.fill_model!r}")
+        _req(opts.l2_reference_price in _VALID_L2_REF_PRICES, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Unsupported l2_reference_price {opts.l2_reference_price!r}")
+        _req(opts.valuation_price_source in _VALID_VALUATION_SOURCES, ImportCheckId.EQUITY_MISMATCH, f"Unsupported valuation_price_source {opts.valuation_price_source!r}")
         rec_path = _safe_path(record_dir, "record_dir", ImportCheckId.RECORD_SCHEMA)
         _req(not rec_path.is_symlink() and rec_path.is_dir(), ImportCheckId.RECORD_SCHEMA, f"record_dir must be an existing directory: {rec_path}")
         try:
@@ -2042,20 +2081,20 @@ def import_execution_record(
         i5_mirror: L2BookMirror | None = None
         i5_snapshots: dict[int, dict[str, tuple[float | None, float | None]]] | None = None
         i5_capture_ts: list[int] | None = None
-        if fill_model == "l2_orderbook":
+        if opts.fill_model == "l2_orderbook":
             _req(SNAPSHOT_ROLE_ORDERBOOK_L2 in tables_by_role, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, "fill_model='l2_orderbook' requires role='orderbook_l2'")
             l2_path = snap_dir / tables_by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"]
-            if reconcile_target_weights:
+            if opts.reconcile_target_weights:
                 i5_mirror = L2BookMirror(err_cls=_l2_err)
                 i5_snapshots = {}
                 i5_capture_ts = sorted({int(pd.Timestamp(t).value) for t in pd.to_datetime(sig_df["timestamp_utc"], utc=True)})
             l2_stream = L2OrderbookStream(l2_path, err_cls=_l2_err, mirror=i5_mirror)
         mark_by_sess, mark_by_inst = ({}, {})
-        if valuation_price_source == "mark_price":
+        if opts.valuation_price_source == "mark_price":
             _req(SNAPSHOT_ROLE_MARK_AND_INDEX_BARS in tables_by_role, ImportCheckId.EQUITY_MISMATCH, "valuation_price_source='mark_price' requires role='mark_and_index_bars'; refusing fallback to trade close")
             mark_by_sess, mark_by_inst = _build_mark_bar_index(tables_by_role, snap_dir, cal=cal, view=snap_view)
         merged_expiries = dict(db_expiries)
-        for src_label, src_map in (("pit_metadata.contract_expiries", verified_snap.pit_metadata.get("contract_expiries")), ("contract_expiries", contract_expiries)):
+        for src_label, src_map in (("pit_metadata.contract_expiries", verified_snap.pit_metadata.get("contract_expiries")), ("contract_expiries", opts.contract_expiries)):
             if isinstance(src_map, Mapping):
                 for k, v in src_map.items():
                     if (nd := _norm_date(v, f"{src_label}.{k}")):
@@ -2074,18 +2113,18 @@ def import_execution_record(
             raw_dp_by_sess.setdefault(str(dp_row.session_date), {})[str(dp_row.instrument_id)] = float(dp_row.qty)
 
         signal_targets_by_ts = _build_signal_targets_by_ts(sig_df)
-        merged_roots = {**db_roots, **(product_roots or {})}
+        merged_roots = {**db_roots, **(opts.product_roots or {})}
         matched_fills, fill_mults = _check_fills_in_bars(
             record, exact_bars, bars_by_inst, sess_segs,
-            price_eps=price_eps, allow_roll_close_fallback=allow_roll_close_fallback, qty_eps=qty_eps,
-            allow_close_liquidation=allow_close_liquidation,
-            require_exact_open=require_exact_open,
+            price_eps=opts.price_eps, allow_roll_close_fallback=opts.allow_roll_close_fallback, qty_eps=opts.qty_eps,
+            allow_close_liquidation=opts.allow_close_liquidation,
+            require_exact_open=opts.require_exact_open,
             signal_targets_by_ts=signal_targets_by_ts,
             product_roots=merged_roots or None,
-            fill_model=fill_model, l2_stream=l2_stream,
-            mark_by_inst=mark_by_inst if valuation_price_source == "mark_price" else None,
-            slippage_rate=slippage_rate,
-            slippage_overrides=slippage_overrides,
+            fill_model=opts.fill_model, l2_stream=l2_stream,
+            mark_by_inst=mark_by_inst if opts.valuation_price_source == "mark_price" else None,
+            slippage_rate=opts.slippage_rate,
+            slippage_overrides=opts.slippage_overrides,
             expiries=merged_expiries,
             expiry_tz=cal.timezone,
             liq_cf_sessions=liq_cf_sessions or None,
@@ -2097,11 +2136,11 @@ def import_execution_record(
         )
         checks.append(ImportCheckItem(ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value, True, f"All {len(matched_fills)} fill(s) within bar [low, high] and trading session"))
 
-        pos_by_sess = _check_position_continuity(record, matched_fills, expected_sessions=expected_sessions, expiries=merged_expiries, qty_eps=qty_eps)
+        pos_by_sess = _check_position_continuity(record, matched_fills, expected_sessions=expected_sessions, expiries=merged_expiries, qty_eps=opts.qty_eps)
         checks.append(ImportCheckItem(ImportCheckId.POSITION_CONTINUITY.value, True, "I6 position continuity and expiry bounds verified"))
 
         merged_mults = dict(db_mults)
-        for k, v in (multipliers or {}).items():
+        for k, v in (opts.multipliers or {}).items():
             cid, fv = str(k).strip(), float(v)
             _req(cid not in db_mults or abs(db_mults[cid] - fv) <= 1e-9, ImportCheckId.EQUITY_MISMATCH, f"Explicit multiplier for {cid} ({fv}) conflicts with canonical {db_mults.get(cid)}")
             merged_mults[cid] = fv
@@ -2119,38 +2158,38 @@ def import_execution_record(
         )
         funding_schedule = _check_funding_cashflows(
             tables_by_role, snap_dir, matched_fills, cashflows_by_sess,
-            mark_by_inst if valuation_price_source == "mark_price" else bars_by_inst, sess_segs,
-            multipliers=merged_mults, equity_atol=equity_atol, equity_rtol=equity_rtol, qty_eps=qty_eps,
-            valuation_price_source=valuation_price_source, carry_model_kind=carry_model_kind,
-            funding_settlement_hours=funding_settlement_hours,
+            mark_by_inst if opts.valuation_price_source == "mark_price" else bars_by_inst, sess_segs,
+            multipliers=merged_mults, equity_atol=opts.equity_atol, equity_rtol=opts.equity_rtol, qty_eps=opts.qty_eps,
+            valuation_price_source=opts.valuation_price_source, carry_model_kind=opts.carry_model_kind,
+            funding_settlement_hours=opts.funding_settlement_hours,
         )
-        mtm_bars_by_sess = mark_by_sess if valuation_price_source == "mark_price" else bars_by_sess
-        mtm_label = "mark price (mark_and_index_bars)" if valuation_price_source == "mark_price" else "close"
+        mtm_bars_by_sess = mark_by_sess if opts.valuation_price_source == "mark_price" else bars_by_sess
+        mtm_label = "mark price (mark_and_index_bars)" if opts.valuation_price_source == "mark_price" else "close"
         used_mtm_bars: dict[tuple[str, str], _BarRow] = {}
         recomputed_eod_eq, costs_other, daily_net_pnl = _check_equity_mtm(
             record, matched_fills, pos_by_sess, mtm_bars_by_sess, sess_segs, expected_sessions=expected_sessions,
-            multipliers=merged_mults, initial_capital=initial_capital, equity_atol=equity_atol, equity_rtol=equity_rtol, qty_eps=qty_eps,
+            multipliers=merged_mults, initial_capital=opts.initial_capital, equity_atol=opts.equity_atol, equity_rtol=opts.equity_rtol, qty_eps=opts.qty_eps,
             cashflows_by_sess=cashflows_by_sess,
             price_source_label=mtm_label,
-            mark_by_inst=mark_by_inst if valuation_price_source == "mark_price" else None,
-            used_bars_out=used_mtm_bars if valuation_price_source == "mark_price" else None,
+            mark_by_inst=mark_by_inst if opts.valuation_price_source == "mark_price" else None,
+            used_bars_out=used_mtm_bars if opts.valuation_price_source == "mark_price" else None,
         )
-        effective_mtm_bars = used_mtm_bars if valuation_price_source == "mark_price" else mtm_bars_by_sess
-        if valuation_price_source == "mark_price":
+        effective_mtm_bars = used_mtm_bars if opts.valuation_price_source == "mark_price" else mtm_bars_by_sess
+        if opts.valuation_price_source == "mark_price":
             _check_mark_liquidations(
                 matched_fills, cashflows_by_sess, pos_by_sess, recomputed_eod_eq, effective_mtm_bars, mark_by_inst,
-                expected_sessions=expected_sessions, initial_capital=float(initial_capital),
-                multipliers=merged_mults, maintenance_margin_rates=maintenance_margin_rates,
-                equity_atol=equity_atol, qty_eps=qty_eps,
-                margin_mode=margin_mode, margin_rates=margin_rates,
-                venue_by_instrument=venue_by_instrument, venue_capitals=venue_capitals,
-                liquidation_fee_rate=liquidation_fee_rate,
+                expected_sessions=expected_sessions, initial_capital=float(opts.initial_capital),
+                multipliers=merged_mults, maintenance_margin_rates=opts.maintenance_margin_rates,
+                equity_atol=opts.equity_atol, qty_eps=opts.qty_eps,
+                margin_mode=opts.margin_mode, margin_rates=opts.margin_rates,
+                venue_by_instrument=opts.venue_by_instrument, venue_capitals=opts.venue_capitals,
+                liquidation_fee_rate=opts.liquidation_fee_rate,
                 sess_segs=sess_segs, costs_other=costs_other,
                 funding_schedule=funding_schedule, verification_policy=policy,
             )
-        elif liquidation_fee_rate is not None:
+        elif opts.liquidation_fee_rate is not None:
             _check_liquidation_fee_cashflows(
-                matched_fills, cashflows_by_sess, liquidation_fee_rate=liquidation_fee_rate, equity_atol=equity_atol,
+                matched_fills, cashflows_by_sess, liquidation_fee_rate=opts.liquidation_fee_rate, equity_atol=opts.equity_atol,
             )
         checks.append(ImportCheckItem(
             ImportCheckId.EQUITY_MISMATCH.value, True, "Equity deltas, daily MTM PnL, fill fees, and cashflows reconcile",
@@ -2167,21 +2206,21 @@ def import_execution_record(
                 sess_segs=sess_segs,
                 costs_other=costs_other,
                 expected_sessions=expected_sessions,
-                initial_capital=float(initial_capital),
+                initial_capital=float(opts.initial_capital),
                 multipliers=merged_mults,
-                weight_tolerance=weight_tolerance,
-                qty_eps=qty_eps,
-                target_weight_basis=target_weight_basis,
-                leverage=leverage,
-                margin_rates=margin_rates,
+                weight_tolerance=opts.weight_tolerance,
+                qty_eps=opts.qty_eps,
+                target_weight_basis=opts.target_weight_basis,
+                leverage=opts.leverage,
+                margin_rates=opts.margin_rates,
                 cashflows_by_sess=cashflows_by_sess,
-                venue_by_instrument=venue_by_instrument,
-                venue_capitals=venue_capitals,
-                fill_model=fill_model,
+                venue_by_instrument=opts.venue_by_instrument,
+                venue_capitals=opts.venue_capitals,
+                fill_model=opts.fill_model,
                 l2_i5_snapshots=i5_snapshots,
-                l2_reference_price=l2_reference_price,
-                mark_by_inst=(mark_by_inst if valuation_price_source == "mark_price" else None),
-                reconcile_target_weights=reconcile_target_weights,
+                l2_reference_price=opts.l2_reference_price,
+                mark_by_inst=(mark_by_inst if opts.valuation_price_source == "mark_price" else None),
+                reconcile_target_weights=opts.reconcile_target_weights,
                 verification_policy=policy,
             )
         except ValueError as exc:
@@ -2201,7 +2240,8 @@ def import_execution_record(
 
 __all__ = [
     "ContractSpecConflictError", "ContractSpecRecord", "ExecutionLossSummary", "ExecutionRecordImportResult",
-    "ImportCheckId", "ImportCheckItem", "L2BookMirror", "L2OrderbookStream", "LOSS_DEVIATIONS_FILENAME",
-    "LOSS_REPORT_FILENAME", "LOSS_REPORT_SCHEMA_VERSION", "VerificationPolicy", "canonical_slippage_overrides",
-    "import_execution_record", "load_contract_specs", "normalize_slippage_overrides", "resolve_effective_slippage",
+    "ImportCheckId", "ImportCheckItem", "ImportVerificationOptions", "L2BookMirror", "L2OrderbookStream",
+    "LOSS_DEVIATIONS_FILENAME", "LOSS_REPORT_FILENAME", "LOSS_REPORT_SCHEMA_VERSION", "VerificationPolicy",
+    "canonical_slippage_overrides", "import_execution_record", "load_contract_specs",
+    "normalize_slippage_overrides", "resolve_effective_slippage",
 ]

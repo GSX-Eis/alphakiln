@@ -6,7 +6,7 @@ from tools.backtest_backends.env import (
 )
 from tools.backtest_backends.importer import (
     ExecutionLossSummary, ExecutionRecordImportResult, ImportCheckId, ImportCheckItem,
-    LOSS_DEVIATIONS_FILENAME, LOSS_REPORT_FILENAME, LOSS_REPORT_SCHEMA_VERSION,
+    ImportVerificationOptions, LOSS_DEVIATIONS_FILENAME, LOSS_REPORT_FILENAME, LOSS_REPORT_SCHEMA_VERSION,
     VerificationPolicy, import_execution_record,
 )
 from tools.backtest_backends.launcher import (
