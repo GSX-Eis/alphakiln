@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
 from tools.backtest_backends._contract_specs import (
-    ImportCheckId, VerificationPolicy, _BarRow, _CheckFailed, _l2_err,
+    ImportCheckId, VerificationPolicy, _BarRow, _l2_err,
     _latest_causal_bar, _norm_date, _req, _req_finite_float,
 )
 from tools.backtest_backends._l2_stream import L2BookMirror, L2OrderbookStream, _L2BookSnapshot

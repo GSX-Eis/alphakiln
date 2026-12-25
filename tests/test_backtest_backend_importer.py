@@ -3269,7 +3269,9 @@ def test_nere3272_r1_p0_1_loss_report_anchored_dir_no_pre_mkdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool,
 ) -> None:
     """NERE-3272 R1 P0-1: _write_loss_report validates raw path & protected boundary before anchored dir creation."""
-    monkeypatch.setattr(importer_mod, "supports_anchored_dir_fd", lambda: use_dir_fd)
+    from tools.backtest_backends import _reconcile_i5 as reconcile_i5_mod
+
+    monkeypatch.setattr(reconcile_i5_mod, "supports_anchored_dir_fd", lambda: use_dir_fd)
     dummy_rec = SimpleNamespace(metadata=SimpleNamespace(
         bundle_hash="a" * 64, signal_file_sha256="b" * 64, snapshot_manifest_sha256="c" * 64,
         backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0",
@@ -3296,13 +3298,13 @@ def test_nere3272_r1_p0_1_loss_report_anchored_dir_no_pre_mkdir(
 
     # 3) Valid non-existent directory is created through anchored primitives and both files bind to its verified identity.
     seen_under_ids: list[tuple[int, int] | None] = []
-    real_write = importer_mod.write_bytes_anchored
+    real_write = reconcile_i5_mod.write_bytes_anchored
 
     def _spy_write(*args: Any, **kwargs: Any) -> Path:
         seen_under_ids.append(kwargs.get("expected_under_id"))
         return real_write(*args, **kwargs)
 
-    monkeypatch.setattr(importer_mod, "write_bytes_anchored", _spy_write)
+    monkeypatch.setattr(reconcile_i5_mod, "write_bytes_anchored", _spy_write)
     ok_dir = tmp_path / f"ok_{use_dir_fd}" / "sub"
     rep_path, dev_path = importer_mod._write_loss_report(ok_dir, dummy_rec, dev_df, summary, protected=(prot_dir,))
     assert rep_path.is_file() and dev_path.is_file()
