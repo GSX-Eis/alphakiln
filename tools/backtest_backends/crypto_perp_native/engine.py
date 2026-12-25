@@ -337,7 +337,7 @@ def run_crypto_perp_backtest(
                     val_c = 0.0
                 else:
                     vm = {c: _px_at(c, ts_ns, pre_tob) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
-                    val_c = vm[cid] if cid in vm else _px_at(cid, ts_ns, pre_tob)
+                    val_c = (vm[cid] if cid in vm else _px_at(cid, ts_ns, pre_tob)) if use_l2 else 0.0
                     base_free = wallet[v] + math.fsum(float(pos[c].qty) * (vm[c] - pos[c].avg_entry) * meta[c]["mult"] for c in vm if (not is_flip or c != cid)) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in vm if (not is_flip or c != cid))
                 def _eval_open(oq: Decimal) -> tuple[bool, float, float]:
                     tq = close_q + oq
@@ -351,7 +351,7 @@ def run_crypto_perp_backtest(
                     avail_f = base_free + (((1.0 if old_q > 0 else -1.0) * float(close_q) * (epx - pos[cid].avg_entry) * m["mult"] - _fee(cid, float(close_q), epx, True)) if is_flip else 0.0)
                     open_fee = _fee(cid, float(oq), epx, False)
                     im_ok = float(oq) * epx * m["mult"] * m["imr"] + open_fee <= max(0.0, avail_f) + 1e-12
-                    if im_ok and cfg.margin_mode == "cross" and oq > _QTY_EPS:
+                    if im_ok and use_l2 and cfg.margin_mode == "cross" and oq > _QTY_EPS:
                         post_avail = avail_f + float(sign) * float(oq) * (val_c - epx) * m["mult"] - float(oq) * val_c * m["mult"] * m["imr"] - open_fee
                         im_ok = post_avail >= -1e-12
                     return im_ok, epx, rpx

@@ -2009,3 +2009,19 @@ def test_nere3237_r1_i5_partial_batch_evidence_and_suppressed_flip_direction(tmp
     row = imp.reconciliation_table.iloc[-1]
     assert row["price"] == pytest.approx(110.0 if is_buy_flip else 90.0)
     assert row["abs_deviation"] == pytest.approx(0.09)
+
+
+@pytest.mark.parametrize("model", ["bar_open", "bar_close"])
+def test_nere3237_r2_l2_margin_fix_preserves_bar_cross_sizing(tmp_path: Path, model: str) -> None:
+    """NERE-3237 Gate1-R2 P1-3: L2 cross-margin post-trade check does not alter bar_open/bar_close cross sizing."""
+    _, _, rec = _replay(
+        tmp_path, [_signal(_S0, 4, 10.0)], days=(_S0,),
+        bars=_bars_4h(_C, [_S0], 100.0),
+        marks=pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3)),
+        specs={_C: {"qty_step": 1.0}},
+        rules=_perp_rules(fill_kind=model, fee_rate=0, imr=0.1, mmr=0.01),
+        cfg=CryptoPerpConfig(initial_capital=1_000, margin_mode="cross", slippage_rate=0.1),
+    )
+    fill, = rec.fills.to_pylist()
+    assert fill["price"] == pytest.approx(110.0)
+    assert fill["qty"] == pytest.approx(90.0)
