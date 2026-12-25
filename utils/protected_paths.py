@@ -366,37 +366,29 @@ def _win32_pin_dir(
     path: Path, expected: tuple[int, int] | None, *, label: str,
     protected_ids: frozenset[tuple[int, int]] | set[tuple[int, int]],
 ) -> tuple[tuple[int, int], Callable[[], None], Callable[[], None]]:
-    """Pin *path* via Win32 CreateFileW without FILE_SHARE_DELETE (blocks rename/move/delete of dir & ancestors)."""
+    """Pin *path* via Win32 CreateFileW(FILE_LIST_DIRECTORY, no FILE_SHARE_DELETE) + msvcrt/os.fstat full-width ID."""
     import ctypes
     from ctypes import wintypes as wt
-
-    class _FT(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wt.DWORD), ("dwHighDateTime", wt.DWORD)]
-
-    class _BHFI(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", wt.DWORD), ("ftCreationTime", _FT), ("ftLastAccessTime", _FT),
-            ("ftLastWriteTime", _FT), ("dwVolumeSerialNumber", wt.DWORD), ("nFileSizeHigh", wt.DWORD),
-            ("nFileSizeLow", wt.DWORD), ("nNumberOfLinks", wt.DWORD), ("nFileIndexHigh", wt.DWORD), ("nFileIndexLow", wt.DWORD),
-        ]
+    import msvcrt
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateFileW.argtypes, k32.CreateFileW.restype = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE], wt.HANDLE
-    k32.GetFileInformationByHandle.argtypes, k32.GetFileInformationByHandle.restype = [wt.HANDLE, ctypes.POINTER(_BHFI)], wt.BOOL
     k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wt.HANDLE], wt.BOOL
-    # FILE_READ_ATTRIBUTES|SYNCHRONIZE, share READ|WRITE (no FILE_SHARE_DELETE), OPEN_EXISTING, BACKUP_SEMANTICS|OPEN_REPARSE_POINT
-    handle = k32.CreateFileW(str(path), 0x00100080, 0x00000003, None, 3, 0x02200000, None)
+    # FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES|SYNCHRONIZE (0x00100081), share READ|WRITE (no FILE_SHARE_DELETE),
+    # OPEN_EXISTING (3), FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT (0x02200000).
+    handle = k32.CreateFileW(str(path), 0x00100081, 0x00000003, None, 3, 0x02200000, None)
     if handle in (None, 0, ctypes.c_void_p(-1).value):
         raise OSError(ctypes.get_last_error(), f"CreateFileW failed for {path}")
+    try:
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        k32.CloseHandle(handle); raise
 
     def _read_hid() -> tuple[int, int]:
-        info = _BHFI()
-        if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
-            raise OSError(ctypes.get_last_error(), f"GetFileInformationByHandle failed for {path}")
-        if not (info.dwFileAttributes & 0x10): raise ValueError(f"{label} handle is not a directory: {path.name!r}")
-        if (info.dwFileAttributes & 0x400) and path != Path(path.anchor) and is_link_stat(os.lstat(path)):
-            raise ValueError(f"{label} symlink not allowed: {path.name!r}")
-        return (int(info.dwVolumeSerialNumber), (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow))
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode): raise ValueError(f"{label} handle is not a directory: {path.name!r}")
+        if path != Path(path.anchor) and is_link_stat(fst): raise ValueError(f"{label} symlink not allowed: {path.name!r}")
+        return (fst.st_dev, fst.st_ino)
 
     try:
         hid = _read_hid()
@@ -404,13 +396,13 @@ def _win32_pin_dir(
             raise ValueError(f"{label} identity invalid or drifted: {path.name!r}")
         assert_lstat_id(path, hid, is_dir=True, label=label, protected_ids=protected_ids)
     except (OSError, ValueError):
-        k32.CloseHandle(handle); raise
+        os.close(fd); raise
 
     def _verify() -> None:
         if _read_hid() != hid: raise ValueError(f"{label} pinned handle identity drifted: {path.name!r}")
         assert_lstat_id(path, hid, is_dir=True, label=label, protected_ids=protected_ids)
 
-    return hid, _verify, lambda: k32.CloseHandle(handle)
+    return hid, _verify, lambda: os.close(fd)
 
 
 @contextmanager
@@ -886,37 +878,52 @@ def _owned_tree_op_path(
             except FileNotFoundError: return False
             file_ids: list[tuple[Path, str, tuple[int, int]]] = []
             dir_ids: list[tuple[Path, tuple[int, int]]] = []
-            dir_id_map: dict[Path, tuple[int, int]] = {target_dir: root_id}
             with pin_directory_path(target_dir, root_id, label=label, protected_ids=protected_ids) as (_, verify_root):
-                def _collect(cur_dir: Path, prefix: str) -> None:
-                    for name in sorted(os.listdir(cur_dir)):
-                        rel, entry = (f"{prefix}/{name}" if prefix else name), cur_dir / name
-                        est = os.lstat(entry)
-                        eid = (est.st_dev, est.st_ino)
-                        if eid in protected_ids:
-                            raise ValueError(f"{label} entry {rel!r} matches a protected identity; refusing cleanup")
-                        if not is_link_stat(est) and stat.S_ISREG(est.st_mode) and rel in norm_files:
-                            if expected_file_ids is not None and expected_file_ids.get(rel) != eid:
-                                raise ValueError(f"{label} entry {rel!r} identity drifted from verified digest; refusing cleanup")
-                            file_ids.append((entry, rel, eid))
-                        elif not is_link_stat(est) and stat.S_ISDIR(est.st_mode) and rel in allowed_dirs:
-                            dir_ids.append((entry, eid)); dir_id_map[entry] = eid; _collect(entry, rel)
-                        else:
-                            raise ValueError(f"{label} contains unowned or unsafe entry {rel!r}; refusing cleanup")
+                dir_pins: dict[Path, tuple[Callable[[], None], ExitStack]] = {}
+                try:
+                    def _collect(cur_dir: Path, prefix: str) -> None:
+                        for name in sorted(os.listdir(cur_dir)):
+                            rel, entry = (f"{prefix}/{name}" if prefix else name), cur_dir / name
+                            est = os.lstat(entry)
+                            eid = (est.st_dev, est.st_ino)
+                            if eid in protected_ids:
+                                raise ValueError(f"{label} entry {rel!r} matches a protected identity; refusing cleanup")
+                            if not is_link_stat(est) and stat.S_ISREG(est.st_mode) and rel in norm_files:
+                                if expected_file_ids is not None and expected_file_ids.get(rel) != eid:
+                                    raise ValueError(f"{label} entry {rel!r} identity drifted from verified digest; refusing cleanup")
+                                file_ids.append((entry, rel, eid))
+                            elif not is_link_stat(est) and stat.S_ISDIR(est.st_mode) and rel in allowed_dirs:
+                                sub_stack = ExitStack()
+                                try:
+                                    _, vfn = sub_stack.enter_context(pin_directory_path(entry, eid, label=f"{label}:{rel}", protected_ids=protected_ids))
+                                except (OSError, ValueError):
+                                    sub_stack.close(); raise
+                                dir_pins[entry] = (vfn, sub_stack)
+                                dir_ids.append((entry, eid)); _collect(entry, rel)
+                            else:
+                                raise ValueError(f"{label} contains unowned or unsafe entry {rel!r}; refusing cleanup")
 
-                _collect(target_dir, "")
-                verify_root(); verify_parent()
-                if delete:
-                    for fp, _, fid in file_ids:
-                        verify_parent(); verify_root()
-                        assert_lstat_id(fp.parent, dir_id_map[fp.parent], is_dir=True, label=label, protected_ids=protected_ids)
-                        assert_lstat_id(fp, fid, is_dir=False, label=label, protected_ids=protected_ids)
-                        os.unlink(fp)
-                    for dp, did in reversed(dir_ids):
-                        verify_parent(); verify_root()
-                        assert_lstat_id(dp.parent, dir_id_map[dp.parent], is_dir=True, label=label, protected_ids=protected_ids)
-                        assert_lstat_id(dp, did, is_dir=True, label=label, protected_ids=protected_ids)
-                        os.rmdir(dp)
+                    _collect(target_dir, "")
+                    verify_root(); verify_parent()
+                    if delete:
+                        def _verify_dir(d: Path) -> None:
+                            if d == target_dir: verify_root()
+                            else: dir_pins[d][0]()
+
+                        for fp, _, fid in file_ids:
+                            verify_parent(); verify_root(); _verify_dir(fp.parent)
+                            assert_lstat_id(fp, fid, is_dir=False, label=label, protected_ids=protected_ids)
+                            os.unlink(fp)
+                        for dp, did in reversed(dir_ids):
+                            _, sub_stack = dir_pins.pop(dp)
+                            sub_stack.close()
+                            verify_parent(); verify_root(); _verify_dir(dp.parent)
+                            assert_lstat_id(dp, did, is_dir=True, label=label, protected_ids=protected_ids)
+                            os.rmdir(dp)
+                finally:
+                    for dp, _ in reversed(dir_ids):
+                        if (pin := dir_pins.pop(dp, None)) is not None:
+                            pin[1].close()
             if delete:
                 verify_parent()
                 assert_lstat_id(target_dir, root_id, is_dir=True, label=label, protected_ids=protected_ids)

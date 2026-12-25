@@ -1,7 +1,8 @@
 """Read-only Parquet snapshot export for external backtest backends (v2 signal packs)."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 import hmac, json, os, secrets, stat, tempfile
@@ -729,17 +730,23 @@ def _copy_stage_into_path(
     stage_dir: Path, dst_root: Path, dst_id: tuple[int, int], relpaths: frozenset[str],
     copied_ids: dict[str, tuple[int, int]],
 ) -> None:
-    """Bounded 1 MiB chunk copy from *stage_dir* into pinned *dst_root* with O_EXCL|O_BINARY; records file ids."""
-    with pin_directory_path(dst_root, dst_id, label="snapshot_sibling") as (_, verify_dst):
+    """Bounded 1 MiB chunk copy from pinned *stage_dir* + nested subdirs into pinned *dst_root* with O_EXCL|O_BINARY."""
+    with ExitStack() as stack:
+        _, verify_src_root = stack.enter_context(pin_directory_path(stage_dir, label="snapshot_stage"))
+        _, verify_dst_root = stack.enter_context(pin_directory_path(dst_root, dst_id, label="snapshot_sibling"))
+        src_pins: dict[Path, Callable[[], None]] = {stage_dir: verify_src_root}
+        dst_pins: dict[Path, Callable[[], None]] = {dst_root: verify_dst_root}
         for rel in sorted(relpaths):
             parts, src_cur, dst_cur = PurePosixPath(rel).parts, stage_dir, dst_root
             for seg in parts[:-1]:
                 src_cur, dst_cur = src_cur / seg, dst_cur / seg
-                assert_lstat_id(src_cur, is_dir=True, label=f"staged parent {rel!r}")
-                try: os.mkdir(dst_cur, 0o755)
-                except FileExistsError: pass
-                assert_lstat_id(dst_cur, is_dir=True, label=f"dest parent {rel!r}")
-            verify_dst()
+                if src_cur not in src_pins:
+                    _, src_pins[src_cur] = stack.enter_context(pin_directory_path(src_cur, label=f"staged parent {rel!r}"))
+                if dst_cur not in dst_pins:
+                    try: os.mkdir(dst_cur, 0o755)
+                    except FileExistsError: pass
+                    _, dst_pins[dst_cur] = stack.enter_context(pin_directory_path(dst_cur, label=f"dest parent {rel!r}"))
+            src_pins[src_cur](); dst_pins[dst_cur]()
             copied_ids[PurePosixPath(rel).as_posix()] = copy_regular_file_exclusive_path(
                 src_cur / parts[-1], dst_cur / parts[-1], mode=0o644, label=rel,
             )

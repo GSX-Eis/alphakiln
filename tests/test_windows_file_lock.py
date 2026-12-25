@@ -758,3 +758,38 @@ def test_native_builtin_and_whitelisted_strategy_loader_cross_platform(
     with sl.disable_external_strategy_loading():
         with pytest.raises(BacktestBackendError, match="disabled"):
             sl.resolve_strategy("win_strat:WinStrat", builtin_dir=PERP_STRATEGIES_DIR)
+
+
+def test_native_win32_pin_directory_blocks_rename_until_exit(tmp_path: Path) -> None:
+    """NERE-3253 R2 P0-1: real Windows kernel FILE_LIST_DIRECTORY without FILE_SHARE_DELETE blocks dir rename while allowing child I/O."""
+    from utils.protected_paths import pin_directory_path
+
+    if os.name != "nt":
+        pytest.skip("requires Windows kernel FILE_SHARE_DELETE enforcement")
+    pinned = tmp_path / "pinned_dir"
+    pinned.mkdir()
+    renamed = tmp_path / "renamed_dir"
+    st = os.lstat(pinned)
+    with pin_directory_path(pinned, expected=(st.st_dev, st.st_ino), label="win_pin") as (hid, verify_fn):
+        assert hid == (st.st_dev, st.st_ino)
+        verify_fn()
+        with pytest.raises(OSError):
+            os.rename(pinned, renamed)
+        tmp_child, dst_child = pinned / "a.tmp", pinned / "a.txt"
+        tmp_child.write_bytes(b"ok")
+        os.replace(tmp_child, dst_child)
+        assert dst_child.read_bytes() == b"ok"
+        os.unlink(dst_child)
+    os.rename(pinned, renamed)
+    assert renamed.is_dir() and not pinned.exists()
+
+
+def test_native_anchored_write_on_128_bit_file_id_volume(tmp_path: Path) -> None:
+    """NERE-3253 R2 P1-2 (Reviewer verbatim): 128-bit st_ino Windows volumes match full-width file ID."""
+    from utils.protected_paths import write_bytes_anchored
+
+    if os.name != "nt" or os.lstat(tmp_path.resolve()).st_ino < (1 << 64):
+        pytest.skip("requires a Windows temp volume with a 128-bit file ID")
+    target = tmp_path / "summary.json"
+    assert write_bytes_anchored(target, b"{}", protected=()) == target.resolve()
+    assert target.read_bytes() == b"{}"

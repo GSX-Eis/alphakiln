@@ -1652,54 +1652,119 @@ def test_cb7_r1_p0_pinned_tree_carried_file_ids_and_win32_no_share_delete(
     monkeypatch.setattr(pp.os, "unlink", orig_unlink)
     assert (tdir / "b.txt").read_bytes() == b"INNOCENT"
 
-    # 3. Win32 pin uses FILE_SHARE_READ|FILE_SHARE_WRITE without FILE_SHARE_DELETE and closes handle on exit.
+    # 3. Win32 pin requests FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES|SYNCHRONIZE (0x00100081),
+    # omits FILE_SHARE_DELETE, uses msvcrt.open_osfhandle + os.fstat for full 128-bit st_ino / 64-bit st_dev,
+    # closes via os.close(fd) (never CloseHandle), and closes raw handle if open_osfhandle fails.
+    import stat as stat_mod, sys
     pin_dir = tmp_path / "win_pin"
     pin_dir.mkdir()
-    pst = os.lstat(pin_dir)
+    big_dev, big_ino = (1 << 40) | 0x5678, (1 << 80) | 0x1234
+    fake_st = SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_dev=big_dev, st_ino=big_ino, st_reparse_tag=0)
     calls: list[tuple[str, Any]] = []
+    real_fstat, real_close, real_lstat = os.fstat, os.close, os.lstat
 
     class _FakeK32:
         def __init__(self) -> None:
-            self.CreateFileW = SimpleNamespace(argtypes=None, restype=None)
-            self.GetFileInformationByHandle = SimpleNamespace(argtypes=None, restype=None)
-            self.CloseHandle = SimpleNamespace(argtypes=None, restype=None)
-
-    fake_k32 = _FakeK32()
+            self.CreateFileW = _create_file
+            self.CloseHandle = _close_handle
 
     def _create_file(path: str, access: int, share: int, sec: Any, disp: int, flags: int, tmpl: Any) -> int:
         calls.append(("CreateFileW", (access, share, disp, flags)))
         return 1234
 
-    def _get_info(handle: int, ptr: Any) -> int:
-        info = ptr._obj
-        info.dwFileAttributes = 0x10
-        info.dwVolumeSerialNumber = pst.st_dev & 0xFFFFFFFF
-        info.nFileIndexHigh = (pst.st_ino >> 32) & 0xFFFFFFFF
-        info.nFileIndexLow = pst.st_ino & 0xFFFFFFFF
-        return 1
-
     def _close_handle(handle: int) -> int:
         calls.append(("CloseHandle", handle))
         return 1
 
-    fake_k32.CreateFileW = _create_file
-    fake_k32.GetFileInformationByHandle = _get_info
-    fake_k32.CloseHandle = _close_handle
-
+    fake_k32 = _FakeK32()
     fake_wt = SimpleNamespace(
         DWORD=ctypes.c_uint32, LPCWSTR=ctypes.c_wchar_p, LPVOID=ctypes.c_void_p,
         HANDLE=ctypes.c_void_p, BOOL=ctypes.c_int,
     )
+    fake_fd = 98765
+    fake_msvcrt = SimpleNamespace(open_osfhandle=lambda h, fl: (calls.append(("open_osfhandle", (h, fl))), fake_fd)[1])
+
     with monkeypatch.context() as mp:
         mp.setattr(pp.os, "name", "nt")
         mp.setattr(ctypes, "WinDLL", lambda *_a, **_kw: fake_k32, raising=False)
         mp.setattr(ctypes, "wintypes", fake_wt, raising=False)
-        mp.setattr(pp, "assert_lstat_id", lambda *_a, **_kw: (pst.st_dev & 0xFFFFFFFF, pst.st_ino))
-        with pp.pin_directory_path(pin_dir, label="win_pin") as (hid, verify_fn):
+        mp.setitem(sys.modules, "msvcrt", fake_msvcrt)
+        mp.setattr(pp.os, "fstat", lambda fd: fake_st if fd == fake_fd else real_fstat(fd))
+        mp.setattr(pp.os, "lstat", lambda p: fake_st if os.fspath(p) == os.fspath(pin_dir) else real_lstat(p))
+        mp.setattr(pp.os, "close", lambda fd: calls.append(("os.close", fd)) if fd == fake_fd else real_close(fd))
+        with pp.pin_directory_path(pin_dir, expected=(big_dev, big_ino), label="win_pin") as (hid, verify_fn):
             verify_fn()
-            assert hid == (pst.st_dev & 0xFFFFFFFF, pst.st_ino)
+            assert hid == (big_dev, big_ino)
     assert calls[0][0] == "CreateFileW"
     access, share, disp, flags = calls[0][1]
+    assert access == 0x00100081  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
     assert share == 0x00000003 and (share & 0x00000004) == 0  # NO FILE_SHARE_DELETE
-    assert (flags & 0x02200000) == 0x02200000  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-    assert calls[-1] == ("CloseHandle", 1234)
+    assert disp == 3 and (flags & 0x02200000) == 0x02200000  # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    assert ("os.close", fake_fd) in calls and not any(c[0] == "CloseHandle" for c in calls)
+
+    # open_osfhandle failure closes the raw Win32 handle without leaking.
+    calls.clear()
+    bad_msvcrt = SimpleNamespace(open_osfhandle=lambda *_a: (_ for _ in ()).throw(OSError("osfhandle failed")))
+    with monkeypatch.context() as mp:
+        mp.setattr(pp.os, "name", "nt")
+        mp.setattr(ctypes, "WinDLL", lambda *_a, **_kw: fake_k32, raising=False)
+        mp.setattr(ctypes, "wintypes", fake_wt, raising=False)
+        mp.setitem(sys.modules, "msvcrt", bad_msvcrt)
+        with pytest.raises(OSError, match="osfhandle failed"):
+            with pp.pin_directory_path(pin_dir, label="win_pin"):
+                pass
+    assert ("CloseHandle", 1234) in calls
+
+    # 4. Nested subdirs (partitions/bars/p.parquet) are pinned during _copy_stage_into_path and
+    # cleanup_owned_tree_path, and each dir pin is released right before its own os.rmdir while parent stays pinned.
+    from contextlib import contextmanager
+    from tools.backtest_backends import snapshot
+
+    stage_n, dst_n = tmp_path / "nested_stage", tmp_path / "nested_dst"
+    (stage_n / "partitions" / "bars").mkdir(parents=True)
+    (stage_n / "partitions" / "bars" / "p.parquet").write_bytes(b"NESTED")
+    dst_n.mkdir()
+    dst_n_id = (os.lstat(dst_n).st_dev, os.lstat(dst_n).st_ino)
+    active_pins: set[Path] = set()
+    copy_pin_snaps: list[set[Path]] = []
+    unlink_pin_snaps: list[tuple[Path, set[Path]]] = []
+    rmdir_pin_snaps: list[tuple[Path, set[Path]]] = []
+    real_pin = pp.pin_directory_path
+    real_copy = pp.copy_regular_file_exclusive_path
+    real_rmdir = os.rmdir
+
+    @contextmanager
+    def _track_pin(path: Path, *a: Any, **kw: Any):
+        with real_pin(path, *a, **kw) as res:
+            active_pins.add(Path(path))
+            try: yield res
+            finally: active_pins.discard(Path(path))
+
+    def _track_copy(src: Path, dst: Path, *a: Any, **kw: Any):
+        copy_pin_snaps.append(set(active_pins))
+        return real_copy(src, dst, *a, **kw)
+
+    def _track_unlink(p: Any) -> None:
+        unlink_pin_snaps.append((Path(p), set(active_pins)))
+        orig_unlink(p)
+
+    def _track_rmdir(p: Any) -> None:
+        rmdir_pin_snaps.append((Path(p), set(active_pins)))
+        real_rmdir(p)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pp, "pin_directory_path", _track_pin)
+        mp.setattr(snapshot, "pin_directory_path", _track_pin)
+        mp.setattr(snapshot, "copy_regular_file_exclusive_path", _track_copy)
+        mp.setattr(pp.os, "unlink", _track_unlink)
+        mp.setattr(pp.os, "rmdir", _track_rmdir)
+        copied_ids: dict[str, tuple[int, int]] = {}
+        snapshot._copy_stage_into_path(stage_n, dst_n, dst_n_id, frozenset({"partitions/bars/p.parquet"}), copied_ids)
+        assert not active_pins
+        assert {stage_n, stage_n / "partitions", stage_n / "partitions" / "bars", dst_n, dst_n / "partitions", dst_n / "partitions" / "bars"}.issubset(copy_pin_snaps[0])
+
+        pp.cleanup_owned_tree_path(dst_n, allowed_relpaths=frozenset({"partitions/bars/p.parquet"}), expected_id=dst_n_id, expected_file_ids=copied_ids)
+        assert not active_pins and not dst_n.exists()
+    assert {dst_n.parent, dst_n, dst_n / "partitions", dst_n / "partitions" / "bars"}.issubset(unlink_pin_snaps[0][1])
+    for rm_path, pins_at_rm in rmdir_pin_snaps:
+        assert rm_path not in pins_at_rm and rm_path.parent in pins_at_rm
