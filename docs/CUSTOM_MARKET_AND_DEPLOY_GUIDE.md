@@ -236,8 +236,8 @@ python3 -m tools.agent_harness.cli verify-target-alignment --target jq_cloud \
 | 后端 (`--backend`) | 定位与运行时 | 适用市场与能力边界 | 典型配置 / 入口 |
 | --- | --- | --- | --- |
 | `vectorbt_native` | 内置向量化引擎（无隔离环境依赖） | A 股 / 美股 ETF 等常规日频/Bar 组合研究与快速回测 | 默认非期货/无显式规则路由 |
-| `nautilus` | `nautilus_trader==1.231.0`（独立 Python 3.12 锁文件子进程，见 `tools/backtest_backends/nautilus/pyproject.toml`） | 国内期货（`FuturesContract`、平今、涨跌停、保证金）、CME 期货、加密现货（`CurrencyPair` 分数手 `qty_step`）、加密交割期货（`CryptoFuture` 分数手）、股票（`Equity`）、跨所多 Venue 与流式 L2 撮合；支持 `--strategy-ref` 与 `--strategy-params` | 先运行 `backend-env sync nautilus`，再运行 `backtest --backend nautilus` |
-| `crypto_perp_native` | AlphaKiln 原生确定性线性永续状态机（`tools/backtest_backends/crypto_perp_native/engine.py`，≤350 行） | USDT 本位线性永续（`linear_perp`）：1h/4h/8h 标记价资金费（`funding_rates`）、逐仓/全仓标记价 MMR 强平（强制要求 `mark_and_index_bars`，拒绝回退成交收盘价）、流式 L2 扫盘口（`orderbook_l2`）与跨所多 Venue 资金隔离（`venue_capitals`） | 在 `--config` 中声明 `backtest.rules_path`（指向 `config/markets/crypto_binance_um_perp/rules.yaml` 或 `crypto_multi_venue/rules.yaml`）并运行 `backtest --backend crypto_perp_native --config ...` |
+| `nautilus` | `nautilus_trader==1.231.0`（独立 Python 3.12 锁文件子进程，见 `tools/backtest_backends/nautilus/pyproject.toml`；当前适配层使用 `NETTING` + `MARGIN` 账户语义） | 国内期货（`FuturesContract`、平今、涨跌停、保证金）、CME 期货、加密现货（`CurrencyPair` 分数手 `qty_step`）、加密交割期货（`CryptoFuture` 分数手）、股票（`Equity`）、多 Venue 隔离（`venue_capitals`）与流式 L2 撮合；支持 `--strategy-ref` 与 `--strategy-params`（不支持线性永续资金费、逐仓隔离钱包或标记价 MMR 强平） | 先运行 `backend-env sync nautilus`，再运行 `backtest --backend nautilus` |
+| `crypto_perp_native` | AlphaKiln 原生确定性线性永续引擎（`tools/backtest_backends/crypto_perp_native/`） | USDT 本位线性永续（`linear_perp`），支持两种运行模式：① **声明式目标权重模式**：1h/4h/8h 标记价资金费（`funding_rates`）、逐仓/全仓标记价 MMR 强平（强制要求 `mark_and_index_bars`）、因果 L2 盘口定量（`l2_reference_price`，不读 `bars.open`）、常规单附加压测滑点（`slippage_overrides`）与多 Venue 资金隔离（`venue_capitals`）；② **`--strategy-ref` 事件驱动模式**：只读因果 `PerpContext`、`pit_events`、`schedule_timer`、可选 IOC `limit_price` 与 `on_liquidation` 回调（内置合成参考策略 `multi_event_hedge:MultiEventHedgeStrategy`） | 在 `--config` 中声明 `backtest.rules_path` 并运行 `backtest --backend crypto_perp_native --config ...`（事件驱动模式追加 `--strategy-ref multi_event_hedge:MultiEventHedgeStrategy --strategy-params ...`） |
 | 外部导入 `execution_record.v2` | 自有仿真器或纯链上 DeFi 执行器直出 5 表账本 | 任何未内置的外部撮合或纯链上策略（如将链上 Gas 写入 `cashflows(kind="gas")`），需具备同源 `signal_export.v2`、对应快照、可只读解析的匹配 MarketDB 及可信正数 `initial_capital`，统一交由 `tools.backtest_backends.importer.import_execution_record` 做来源哈希、撮合价格/L2 VWAP、持仓连续性、现金守恒与 I5 目标权重核验 | `write_execution_record(...)` + `import_execution_record(..., signal_pack=..., snapshot_manifest=..., market_db=..., initial_capital=...)` |
 | `vnpy` | 静态注册占位（`implemented=False`） | 调用时 fail-closed 抛 `BackendNotImplementedError`，不自动回退到其他引擎 | — |
 
@@ -266,16 +266,41 @@ backtest:
 # 1. 首次使用 Nautilus 后端前同步独立 Python 3.12 锁文件环境
 python3 -m tools.agent_harness.cli backend-env sync nautilus
 
-# 2. 对 v2 信号包执行永续回测（显式传入 --config 加载 rules_path 与辅助表）
+# 2. 对 v2 信号包执行声明式永续回测（显式传入 --config 加载 rules_path 与辅助表）
 python3 -m tools.agent_harness.cli backtest \
   --bundle work/signal-candidate \
   --backend crypto_perp_native \
   --config work/my_perp/backtest.yaml \
   --slot work/my_perp/slot.yaml \
   --initial-capital 10000
+
+# 3. 使用内置合成多事件参考策略运行 crypto_perp_native 事件驱动回测（要求 fill_model=l2_orderbook）
+python3 -m tools.agent_harness.cli backtest \
+  --bundle work/signal-candidate \
+  --backend crypto_perp_native \
+  --strategy-ref multi_event_hedge:MultiEventHedgeStrategy \
+  --strategy-params work/my_perp/strategy_params.json \
+  --config work/my_perp/backtest.yaml \
+  --slot work/my_perp/slot.yaml \
+  --initial-capital 12000
 ~~~
 
-如需评估不同资金规模下的 `qty_step` 离散化、`min_notional` 拒单与 L2 冲击，调用 `tools.agent_harness.handlers.backtest_batch.run_capital_batch(...)` 按资金档位独立批跑（严禁线性缩放净值曲线）。
+### 外部策略白名单授权、L2 滑点口径与外盘输出精准保护
+
+- **跨引擎共享策略加载与权限收敛（`tools/backtest_backends/strategy_loader.py`）**：
+  - 默认仅允许加载仓内内置策略目录（`tools/backtest_backends/nautilus/strategies/` 与 `tools/backtest_backends/crypto_perp_native/strategies/`）；
+  - 外部策略根目录**只能由操作者环境变量 `ALPHAKILN_STRATEGY_ROOTS`**（按系统路径分隔符分隔）授权；任务配置 `backtest.allowed_strategy_roots` **只能缩小允许范围、严禁提权扩权**（出现未在环境变量授权内的根直接 fail-closed 拒收）；
+  - 低信任入口（如 `tools/_mcp_worker.py` / MCP Server）强制硬关闭外部策略加载（仅允许仓内内置策略）；
+  - 全程通过纯词法归一化 + `dir_fd`（`O_DIRECTORY | O_NOFOLLOW`）防符号链接逃逸，仅执行与 `run_key` / `record.json` 绑定的同源 SHA-256 字节，并将外部策略路径与诊断信息从公开产物中脱敏。
+- **`l2_reference_price`、`slippage_overrides` 与事件模式 I5 口径**：
+  - `backtest.l2_reference_price`（`"bbo_directional"` 默认或 `"mid"`）决定 `crypto_perp_native` + `l2_orderbook` 模式下的因果预下单定量参考价（彻底不读 `bars.open`）；
+  - `backtest.slippage_overrides`（仅支持 `crypto_perp_native`）支持按合约或 `(contract_id, side)` 叠加附加 L2 压测滑点，优先级固定为 **`(contract_id, side) > contract_id > 全局 slippage_rate`**；**仅作用于常规策略单，对 `liq-close-*` 强平单豁免**（强平单独立收取 `liquidation_fee_rate`），且 `costs.slippage` 仅为备忘列绝不二次扣减；
+  - `crypto_perp_native --strategy-ref` 事件驱动模式要求 `fill_model="l2_orderbook"` 及完整 `orderbook_l2` / `mark_and_index_bars` 覆盖；导入器的目标权重 I5 对账在该模式下显式标为 `status="not_applicable"`（`max_abs_deviation=None`，绝不伪造 `0.0`），若同时配置 `backtest.gate.max_abs_weight_deviation` 将在预检阶段 fail-closed 拒收（五项结构/账本守恒与 CB-5 强平核验仍 100% 执行）。
+- **外盘输出精准保护（`utils/protected_paths.py`）**：
+  - 精确禁止直接写入或清理文件系统根（`/`）及外部卷挂载根（如 `/Volumes` 与一级卷根），但**放行外部卷下的合法可写子目录**；
+  - 对仓内只读目录、`QUANT_DATA_BINDINGS` 绑定数据库及 sidecar（`.wal`/`.shm`/`.tmp`/`.journal`）、当次输入（`--market-db`/`--bundle`/配置/规则/策略源码与参数）以及环境变量 **`QUANT_PROTECTED_READONLY_ROOTS`**（向后兼容 **`QUANT_PROTECTED_ROOTS`**）声明的只读根执行双向重叠与 `dir_fd` 锚定防覆写保护。
+
+如需评估单钱包下不同资金规模的 `qty_step` 离散化、`min_notional` 拒单与 L2 冲击，调用 `tools.agent_harness.handlers.backtest_batch.run_capital_batch(...)` 按资金档位独立批跑（严禁线性缩放净值曲线；因 `run_capital_batch` 按档位覆写 `initial_capital`，显式多 Venue `venue_capitals` 配置应通过独立 `backtest` 调用验证）。
 
 ## `execution_record.v1 -> v2` 迁移指南
 
