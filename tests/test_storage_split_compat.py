@@ -104,14 +104,14 @@ def test_storage_module_sizes_and_import_graph(package: str) -> None:
 @pytest.mark.parametrize("first", [
     ("utils.bar_evaluation", "utils.market_factor"),
     ("utils.bar_evaluation.ingest", "utils.market_factor.writer"),
-    ("utils.bar_evaluation_app", "tools.agent_harness.cli"),
+    ("tools.dashboard.data_adapter", "tools.agent_harness.cli"),
 ], ids=["package-first", "implementation-first", "integration-first"])
 def test_storage_integrations_import_in_fresh_process(first: tuple[str, str]) -> None:
     modules = [
         *first,
         "utils.bar_evaluation",
         "utils.market_factor",
-        "utils.bar_evaluation_app",
+        "tools.dashboard.data_adapter",
         "tools.agent_harness.cli",
     ]
     command = (
@@ -227,50 +227,3 @@ def test_bar_evaluation_verifies_digest_at_both_checks(
         with duckdb.connect(str(db_path), read_only=True) as conn:
             assert conn.execute("SHOW TABLES").fetchall() == []
 
-
-def test_bar_evaluation_ingests_while_app_module_imports(
-    tmp_path: Path, published_artifacts: list[dict[str, Any]],
-) -> None:
-    command = """
-import json
-import sys
-from concurrent.futures import ThreadPoolExecutor
-from importlib import import_module
-from threading import Event
-
-from utils.bar_evaluation import ingest_evaluation
-
-target = "utils.bar_evaluation_app"
-assert target not in sys.modules
-paused, resume = Event(), Event()
-
-def pause_on_entry(frame, event, arg):
-    if event == "line" and frame.f_globals.get("__name__") == target and not paused.is_set():
-        paused.set()
-        assert resume.wait(15), "module import was not resumed"
-    return pause_on_entry
-
-def import_target():
-    sys.settrace(pause_on_entry)
-    try:
-        import_module(target)
-    finally:
-        sys.settrace(None)
-
-artifacts = json.load(sys.stdin)
-with ThreadPoolExecutor(max_workers=1) as executor:
-    importing = executor.submit(import_target)
-    try:
-        assert paused.wait(10), "module import did not start"
-        assert "_validate_db_target_path" not in vars(sys.modules[target])
-        assert ingest_evaluation(sys.argv[1], artifacts=artifacts).status == "inserted"
-    finally:
-        resume.set()
-    importing.result(timeout=10)
-
-assert ingest_evaluation(sys.argv[1], artifacts=artifacts).status == "noop"
-"""
-    subprocess.run(
-        [sys.executable, "-c", command, str(tmp_path / "evaluation.duckdb")],
-        cwd=ROOT, input=json.dumps(published_artifacts), text=True, check=True, timeout=45,
-    )

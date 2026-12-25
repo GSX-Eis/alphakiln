@@ -9,7 +9,7 @@ import pandas as pd
 
 from backtest_and_analysis.alphalens_runner import AlphalensRunner
 from utils.batch_shared_data import BatchSharedDataContext
-from utils.config_loader import load_pit_config
+from utils.config import load_pit_config
 
 try:
     from utils.dynamic_stock_pool import StockFilter

@@ -10,7 +10,7 @@ import run_analysis_main as runner
 from backtest_and_analysis.result_writer import ResultWriter
 from utils.factor_base import FactorBase
 from utils.data_access_config import load_data_access_config
-from utils.config_loader import load_and_parse_config
+from utils.config import load_and_parse_config
 from utils.market_factor import MarketFactorValueStore
 from backtest_and_analysis.factor_loader import FactorLoader
 
@@ -357,3 +357,78 @@ def test_c3_warmup_covers_hours_before_half_day() -> None:
     assert len(BarSchedule(cal, "1h").for_session("2024-11-29")) == 4
     cfg = {"start_date": "2024-12-02", "factor_history_start_date": "2024-11-15", "session_calendar": cal}
     assert _factor_data_start_date(HourlyFactor, cfg) == "2024-11-27"
+
+
+@pytest.mark.parametrize(
+    "case,payload,expected_exc",
+    [
+        ("missing_file", None, FileNotFoundError),
+        ("malformed_json", "{not-json", ValueError),
+        ("non_object_json", "[1, 2, 3]", ValueError),
+        ("sqlite_results_db", '{"results_database": {"db_backend": "sqlite", "duckdb_path": "r.duckdb"}}', ValueError),
+        ("missing_results_duckdb_path", '{"results_database": {"db_backend": "duckdb"}}', ValueError),
+        ("bad_pool_filter", '{"dynamic_pools": {"p": {"filters": [{"field": "market_cap"}]}}}', ValueError),
+    ],
+)
+def test_config_analysis_loader_rejects_missing_and_invalid_inputs(
+    tmp_path: Path, case: str, payload: str | None, expected_exc: type[Exception]
+) -> None:
+    """NERE-3271: utils.config analysis loader fails closed on missing/invalid configs and config_loader is retired."""
+    import importlib
+
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("utils.config_loader")
+
+    target = tmp_path / f"{case}.json"
+    if payload is not None:
+        target.write_text(payload, encoding="utf-8")
+    with pytest.raises(expected_exc):
+        load_and_parse_config(str(target))
+
+
+@pytest.mark.parametrize(
+    "cfg,expected",
+    [
+        ({}, {"enabled": True}),
+        ({"pit_adjustment": {"enabled": False}}, {"enabled": False}),
+    ],
+)
+def test_load_pit_config_and_pool_filters_via_utils_config(cfg: dict, expected: dict) -> None:
+    """NERE-3271: load_pit_config and create_pool_configs_from_json work from utils.config and validate bad types."""
+    from utils.config import ConfigError, create_pool_configs_from_json, load_pit_config
+
+    assert load_pit_config(cfg) == expected
+    with pytest.raises(ConfigError):
+        load_pit_config({"pit_adjustment": {"enabled": "yes"}})
+
+    pools = create_pool_configs_from_json({
+        "dynamic_pools": {
+            "active": {
+                "enabled": True,
+                "filters": [{"field": "market_cap", "operator": "between", "value": [10, 50]}],
+                "max_stocks": 20,
+            },
+            "disabled": {"enabled": False, "filters": []},
+        }
+    })
+    assert list(pools) == ["active"]
+    assert pools["active"]["filters"][0].value == (10, 50)
+
+
+@pytest.mark.parametrize(
+    "parse_name,payload,field",
+    [
+        ("load_pit_config", {"pit_adjustment": None}, "pit_adjustment"),
+        ("create_pool_configs_from_json", {"dynamic_pools": {"p": {"filters": None}}}, "filters"),
+        ("create_pool_configs_from_json", {"dynamic_pools": None}, "dynamic_pools"),
+    ],
+)
+def test_explicit_null_analysis_config_is_rejected(parse_name: str, payload: dict, field: str) -> None:
+    """NERE-3271 R1 P1-1: explicit null sections must raise ConfigError instead of coercing to defaults."""
+    import utils.config as cfg_mod
+
+    parse = getattr(cfg_mod, parse_name)
+    with pytest.raises(cfg_mod.ConfigError, match=field):
+        parse(payload)
+
+

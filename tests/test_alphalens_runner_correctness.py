@@ -266,3 +266,62 @@ def test_explicit_analysis_input_errors_raise(case):
         returns.iloc[0, 0] = 'invalid'
     with pytest.raises((ValueError, TypeError)):
         AlphalensRunner(**kwargs).run(factors, pricing, returns, max_loss=1.)
+
+
+@pytest.mark.parametrize("stage", ["forward_returns", "evaluation_engine", "process_results"])
+def test_alphalens_runner_propagates_real_computation_errors(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """NERE-3271: real computation exceptions must propagate instead of being swallowed into minimal_results."""
+    from backtest_and_analysis import alphalens_runner as ar_mod
+    from backtest_and_analysis.forward_returns_calculator import ForwardReturnsCalculator
+
+    _, signal, canonical = panel()
+    runner = AlphalensRunner(periods=(1,))
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError(f"injected {stage} failure")
+
+    if stage == "forward_returns":
+        monkeypatch.setattr(ForwardReturnsCalculator, "calculate_forward_returns", _boom)
+        with pytest.raises(RuntimeError, match="injected forward_returns failure"):
+            runner.run(signal, canonical, max_loss=1.0)
+    elif stage == "evaluation_engine":
+        monkeypatch.setattr(ar_mod.EvaluationEngine, "evaluate", _boom)
+        with pytest.raises(RuntimeError, match="injected evaluation_engine failure"):
+            runner.run(signal, canonical, max_loss=1.0)
+    else:
+        monkeypatch.setattr(ar_mod.EvaluationEngine, "evaluate", _boom)
+        dates = pd.bdate_range("2024-01-02", periods=6)
+        idx = pd.MultiIndex.from_product([dates, ["A", "B"]], names=["date", "asset"])
+        clean = pd.DataFrame(
+            {"factor": [1.0, 2.0] * 6, "1D": [0.01, 0.02] * 6, "factor_quantile": [1, 2] * 6},
+            index=idx,
+        )
+        with pytest.raises(RuntimeError, match="injected process_results failure"):
+            runner._process_alphalens_results(clean)
+
+
+def test_runner_historical_ic_survives_future_data_changes() -> None:
+    """NERE-3271 R1 P1-3 (I1): AlphalensRunner.run historical IC is invariant to future price/factor changes."""
+    prices, _, _ = panel()
+    factors = prices.rank(axis=1)
+    cutoff = 20
+    runner = AlphalensRunner(periods=(1,))
+
+    def evaluate(price_panel: pd.DataFrame, signal: pd.DataFrame) -> pd.Series:
+        sessions = price_panel.index
+        pricing = price_panel.rename_axis(index="date", columns="asset").stack()
+        pricing.attrs["trading_calendar"] = TradingCalendar(sessions, sessions[0], sessions[-1])
+        return runner.run(signal, pricing, max_loss=1.0)["ic"]["1D"]
+
+    prefix = evaluate(prices.iloc[:cutoff], factors.iloc[:cutoff])
+    changed_prices = prices.copy()
+    changed_prices.iloc[cutoff:] *= np.arange(1, 11) * 1000
+    changed_factors = factors.copy()
+    changed_factors.iloc[cutoff:] *= -100
+    full = evaluate(changed_prices, changed_factors)
+    assert len(prefix) == cutoff - 2 and prefix.notna().all()
+    pd.testing.assert_series_equal(prefix, full.reindex(prefix.index), check_freq=False)
+
+

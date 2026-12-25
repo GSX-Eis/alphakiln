@@ -702,7 +702,7 @@ def resolve_effective_analysis_config(
                 if "factor_values_store" in results_db:
                     effective["factor_values_store"] = results_db["factor_values_store"]
             if parse_pool_filters:
-                from utils.config_loader import create_pool_configs_from_json
+                from utils.config import create_pool_configs_from_json
 
                 effective["dynamic_pools"] = create_pool_configs_from_json(dict(resolved_doc))
             else:
