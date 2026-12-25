@@ -441,8 +441,10 @@ def _handle_factor_values_store(args: argparse.Namespace) -> HarnessResult:
                 records = store.list_identities(factor_identity_hash=batch_df['factor_identity_hash'].iloc[0])
                 if records.empty:
                     raise ValueError('Full-schema input requires a registered factor identity')
-                identity_rec = records.iloc[0].to_dict()
-                identity_rec['created_at'] = identity_rec['created_at'].isoformat()
+                identity_row = records.iloc[[0]].astype(object)
+                identity_rec = identity_row.where(identity_row.notna(), None).iloc[0].to_dict()
+                if identity_rec['created_at'] is not None:
+                    identity_rec['created_at'] = identity_rec['created_at'].isoformat()
                 if identity_rec['source_schema_version'] != MARKET_FACTOR_IDENTITY_SCHEMA_VERSION:
                     raise ValueError('Historical v1 identities are read-only; supply a v2 identity')
                 slot['adjustment_policy'] = args.adjustment_policy or args.adjust

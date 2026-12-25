@@ -328,7 +328,7 @@ def test_nere3265_commit_email_allowlist_pr_dev_main_and_single_sha(
     """NERE-3265 Decision #5 + CB-8: Scenarios 1-3 (PR base..head, dev->main across cutoff, new ref single SHA)."""
     import shutil
 
-    assert guard._EMAIL_ALLOWLIST_CUTOFF_SHA == "484126430309feb63a861fa68ff5b15da181a0a8"
+    assert guard._EMAIL_ALLOWLIST_CUTOFF_SHA == "e0aa37526fb11a194121869cc4a532841ac79378"
     bad_post_author = _j("secret_author", "@private-mail.example")
     bad_post_committer = _j("secret_committer", "@private-mail.example")
 

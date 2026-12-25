@@ -58,7 +58,7 @@ _FORBIDDEN_EMAIL_PATTERNS = (
     ("forbidden_private_email", re.compile(re.escape(_j("ft1148", "137")), re.IGNORECASE)),
     ("forbidden_local_user_email", re.compile(re.escape(_j("shao", "xuan")), re.IGNORECASE)),
 )
-_EMAIL_ALLOWLIST_CUTOFF_SHA = "484126430309feb63a861fa68ff5b15da181a0a8"
+_EMAIL_ALLOWLIST_CUTOFF_SHA = "e0aa37526fb11a194121869cc4a532841ac79378"
 _ALLOWED_COMMIT_EMAILS: frozenset[str] = frozenset({
     "269427205+gsx-eis@users.noreply.github.com",
     "noreply@github.com",
