@@ -2884,7 +2884,7 @@ def _build_nautilus_multi_market_cli_env(
     SignalExportTarget().export(bundle, pack, market_db=db_path, slot=slot, target_positions=signal_rows)
     rules_path = root / "rules.json"
     rules_path.write_text(json.dumps(rules_payload), encoding="utf-8")
-    bt_cfg: dict[str, Any] = {
+    backtest_config: dict[str, Any] = {
         "rules_path": str(rules_path),
         "start_date": start_date,
         "end_date": end_date,
@@ -2893,7 +2893,7 @@ def _build_nautilus_multi_market_cli_env(
         **(bt_extra or {}),
     }
     cfg_path = root / "bt.json"
-    cfg_path.write_text(json.dumps({"backtest": bt_cfg}), encoding="utf-8")
+    cfg_path.write_text(json.dumps({"backtest": backtest_config}), encoding="utf-8")
     bindings = {"market_dbs": {prof.db_id: str(db_path)}}
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(bindings))
     monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: slot)
@@ -3436,3 +3436,30 @@ def test_nere3179_c3_out_of_order_late_seq2_nautilus_cli_and_importer_e2e(
     rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
     fills = read_execution_record(rec_path).fills.to_pylist()
     assert [f["price"] for f in fills] == pytest.approx([101.0, 101.0])
+
+
+@pytest.mark.parametrize("fixture_kind", ["all_markets", "harness_cli"])
+def test_nautilus_cli_fixture_patches_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixture_kind: str,
+) -> None:
+    """NERE-3275 Gate 1 R1 P0-1: Nautilus CLI test fixtures patch _backtest_config._resolve_slot without shadowing."""
+    from tests.test_all_markets_e2e import _build_nautilus_cli_env
+    from utils.slots.contracts import InstrumentSpec
+
+    build = _build_nautilus_cli_env if fixture_kind == "all_markets" else _build_nautilus_multi_market_cli_env
+    cid, day = "SYNUSDT.BINANCE", "2026-01-05"
+    start = pd.Timestamp(day, tz="UTC")
+    spec = InstrumentSpec(
+        cid, "crypto", "USDT", contract_multiplier=1.0,
+        qty_step=0.001, instrument_kind="spot", venue="BINANCE",
+        settlement_currency="USDT", product_root="SYN",
+    )
+    env = build(
+        tmp_path, monkeypatch, db_id="review_spot_v1", market_domain="custom:crypto_spot",
+        asset_classes=("crypto",), exchanges=("BINANCE",), currency="USDT",
+        calendar_id="UTC_24X7", timezone_name="UTC", start_date=day, end_date=day,
+        specs={cid: spec}, bar_rows=[(cid, start, "1h", 103, 105, 102, 104, 500)],
+        signal_rows=[dict(timestamp_utc=start.isoformat(), session_id=day, instrument_id=cid, target_weight=0.25)],
+        rules_payload={},
+    )
+    assert bt_cfg._resolve_slot() is env["slot"]

@@ -1151,12 +1151,12 @@ def _build_nautilus_cli_env(
     SignalExportTarget().export(root / "bundle", pack, market_db=db_path, slot=slot, target_positions=signal_rows)
     rules_path = root / "rules.json"
     rules_path.write_text(json.dumps(rules_payload), encoding="utf-8")
-    bt_cfg: dict[str, Any] = {
+    backtest_config: dict[str, Any] = {
         "rules_path": str(rules_path), "start_date": start_date, "end_date": end_date,
         "initial_capital": 10_000.0, "weight_tolerance": 0.05, **(bt_extra or {}),
     }
     cfg_path = root / "bt.json"
-    cfg_path.write_text(json.dumps({"backtest": bt_cfg}), encoding="utf-8")
+    cfg_path.write_text(json.dumps({"backtest": backtest_config}), encoding="utf-8")
     bindings = {"market_dbs": {prof.db_id: str(db_path)}}
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(bindings))
     monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: slot)
