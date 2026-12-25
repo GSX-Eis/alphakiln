@@ -438,7 +438,7 @@ def test_c3_isolated_vs_cross_and_cross_venue_isolation(tmp_path: Path) -> None:
     bad_fills = rec_iso.fills.to_pylist() + [{
         "fill_id": "liq-close-999999", "timestamp_utc": _ts(f"{_S0}T08:00:00Z"),
         "instrument_id": "BTCUSDT.BINANCE", "side": "SELL", "qty": 100.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0,
-        "leg_id": None, "spread_group_id": None,
+        "leg_id": None, "spread_group_id": None, "fill_kind": "liquidation_close",
     }]
     bad_fills.sort(key=lambda r: (r["timestamp_utc"], r["fill_id"]))
     bad_dp = pa.Table.from_pylist([{"session_date": _S0, "instrument_id": "ALTUSDT.BINANCE", "qty": 0.0}, {"session_date": _S0, "instrument_id": "BTCUSDT.BINANCE", "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"])
@@ -1272,7 +1272,7 @@ def test_nere3185_cb2_pre_entry_mark_extrema_not_reused_by_funding(tmp_path: Pat
         tmp_path / "forged_liq",
         fills=pa.Table.from_pylist([
             {"fill_id": "f-000001", "timestamp_utc": t_open, "instrument_id": _C, "side": "BUY", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
-            {"fill_id": "liq-close-000002", "timestamp_utc": t_fund, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+            {"fill_id": "liq-close-000002", "timestamp_utc": t_fund, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "liquidation_close"},
         ], schema=TABLE_SCHEMAS["fills"]),
         daily_positions=pa.Table.from_pylist([{"session_date": _S0, "instrument_id": _C, "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"]),
         equity=pa.Table.from_pylist([{"timestamp_utc": _ts(f"{_S1}T00:00:00Z"), "session_date": _S0, "equity": 1_000.0 + f_amt - 5.0, "pnl": f_amt - 5.0}], schema=TABLE_SCHEMAS["equity"]),
@@ -2298,7 +2298,7 @@ def test_nere3239_i2_midnight_dual_counterexamples_and_cb5_bidirectional(tmp_pat
         tmp_path / "rec_add_liq",
         fills=pa.Table.from_pylist([
             {"fill_id": "f-000001", "timestamp_utc": t0, "instrument_id": _C, "side": "BUY", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "gA"},
-            {"fill_id": "liq-close-000002", "timestamp_utc": t_safe, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 99.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+            {"fill_id": "liq-close-000002", "timestamp_utc": t_safe, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 99.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "liquidation_close"},
         ], schema=TABLE_SCHEMAS["fills"]),
         daily_positions=pa.Table.from_pylist([{"session_date": _S0, "instrument_id": _C, "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"]),
         equity=pa.Table.from_pylist([
@@ -2464,9 +2464,9 @@ def test_nere3239_i5_same_ns_three_groups_ioc_limit_and_cli_gates(tmp_path: Path
     rec_path = next(a["path"] for a in r_explicit["artifacts"] if a["artifact_type"] == "execution_record")
     assert read_execution_record(rec_path).fills.num_rows == 1
 
-    # Adapter runner_source_sha256 covers both engine.py and strategy.py.
+    # Adapter runner_source_sha256 covers engine.py, strategy.py, _l2_stream.py, and _slippage.py.
     adp = CryptoPerpNativeBackendAdapter()
-    assert {p.name for p in adp.runner_source_paths()} == {"engine.py", "strategy.py"}
+    assert {p.name for p in adp.runner_source_paths()} == {"engine.py", "strategy.py", "_l2_stream.py", "_slippage.py"}
     assert len(adp.runner_source_sha256()) == 64
 
 
@@ -3083,3 +3083,42 @@ def test_nere3254_cb5_non_continuous_calendar_l2_clock_advances_after_session_cl
             df_f.loc[df_f["session_date"] == _S0].reset_index(drop=True),
             rtol=0.0, atol=1e-12,
         )
+
+
+def test_nere3272_r1_p1_4_runner_source_change_moves_cache_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3272 R1 P1-4: 1-byte edits to runner_source_paths move CLI execution_record cache dir to new run_key with reused=False."""
+    from tools.backtest_backends.crypto_perp_native import CryptoPerpNativeBackendAdapter
+
+    env = _build_crypto_env(
+        tmp_path / "db", bars_rows=_bars_4h(_C, [_S0], 100.0),
+        signal_rows=[_signal(_S0, 0, 0.1)], specs={_C: {"qty_step": 1.0}},
+        mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100.0,) * 3)),
+        start=_S0, end=_S0, write_aux_to_db=True,
+    )
+    monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    paths = CryptoPerpNativeBackendAdapter().runner_source_paths()
+    copies = {p.name: tmp_path / p.name for p in paths}
+    for src in paths:
+        copies[src.name].write_bytes(src.read_bytes())
+    monkeypatch.setattr(CryptoPerpNativeBackendAdapter, "runner_source_paths", lambda self: tuple(copies.values()))
+
+    def _run(run_id: str) -> tuple[str, Path, bool]:
+        assert harness_cli.main([
+            "backtest", "--bundle", str(env["signal_dir"]),
+            "--backend", "crypto_perp_native", "--output-root", str(tmp_path / "out"),
+            "--run-id", run_id,
+        ]) == 0
+        data = json.loads(capsys.readouterr().out)
+        artifact = next(a for a in data["artifacts"] if a["artifact_type"] == "execution_record")
+        return data["metrics"]["run_key"], Path(artifact["path"]).parent, data["metrics"]["reused"]
+
+    prev_key, init_dir, init_reused = _run("initial")
+    assert init_dir.name == prev_key and init_dir.is_dir() and init_reused is False
+    for name in ("_l2_stream.py", "_slippage.py", "strategy.py"):
+        copies[name].write_bytes(copies[name].read_bytes() + b"\n")
+        key, directory, reused = _run(name.replace(".", "-"))
+        assert key != prev_key and directory.name == key and directory.is_dir() and reused is False
+        prev_key = key

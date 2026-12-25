@@ -8,15 +8,17 @@ import hashlib, json, os, stat, subprocess
 from pathlib import Path
 from typing import Any
 
-from tools.agent_harness.runner import _kill_process_group
-from tools.backtest_backends.env import lease_env, sha256_file
-from tools.backtest_backends.registry import BacktestBackendAdapter, get_backend
-from tools.remote.worker import _SAFE_HOST_ENV_KEYS
+from tools.backtest_backends.env import lease_env
+from tools.backtest_backends.registry import (
+    BacktestBackendAdapter, BacktestBackendError, InProcessBackendAdapter, SubprocessBackendAdapter,
+    compute_runner_source_sha256, get_backend,
+)
 from utils.contracts.execution_record import (
     RECORD_METADATA_FILENAME, TABLE_SCHEMAS, BackendId, ExecutionRecordError, ExecutionRecordMetadata, validate_execution_record,
 )
 from utils.file_lock import subprocess_lease_kwargs
 from utils.local_outputs import json_compatible, reserve_output_directory
+from utils.process_control import SAFE_HOST_ENV_KEYS, kill_process_group
 from utils.protected_paths import (
     assert_lstat_id, cleanup_owned_tree_at, cleanup_owned_tree_path, ensure_dir_identity_path,
     open_anchored_dir, pin_directory_path, read_file_at, read_regular_file_path,
@@ -28,7 +30,7 @@ JOB_DIRNAME, RUN_SPEC_FILENAME = "job", "run_spec.json"
 RECORD_DIRNAME, RUN_META_FILENAME = "execution_record", "run_meta.json"
 _OWNED_RECORD_FILENAMES: frozenset[str] = frozenset({RECORD_METADATA_FILENAME, *(f"{name}.parquet" for name in TABLE_SCHEMAS)})
 _OWNED_META_KEYS: frozenset[str] = frozenset({"backend_id", "run_key", "record_dir", "calendar_id", "periods_per_year"})
-_SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = _SAFE_HOST_ENV_KEYS - frozenset({"VIRTUAL_ENV", "CONDA_PREFIX"})
+_SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = SAFE_HOST_ENV_KEYS - frozenset({"VIRTUAL_ENV", "CONDA_PREFIX"})
 
 
 class FailureReason(str, Enum):
@@ -70,6 +72,24 @@ def compute_run_key(
         "run_spec_sha256": _sha256_canonical_json(run_spec),
         "lockfile_sha256": lockfile_sha256, "runner_source_sha256": runner_source_sha256,
     })
+
+
+def compute_adapter_run_key(
+    adapter: Any,
+    *,
+    bundle_hash: str,
+    snapshot_manifest_sha256: str,
+    run_spec: Mapping[str, Any],
+    lockfile_sha256: str,
+) -> str:
+    """Single source of truth for cache-dir and ``run_key`` hashing across all backends."""
+    return compute_run_key(
+        bundle_hash=bundle_hash,
+        snapshot_manifest_sha256=snapshot_manifest_sha256,
+        run_spec=run_spec,
+        lockfile_sha256=lockfile_sha256,
+        runner_source_sha256=compute_runner_source_sha256(adapter),
+    )
 
 
 def build_subprocess_env(env_dir: Path, *, host_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -199,6 +219,10 @@ def launch_backend(
     adapter = get_backend(backend) if isinstance(backend, (BackendId, str)) else backend
     if not getattr(adapter, "implemented", True):
         get_backend(adapter.backend_id, registry={adapter.backend_id: adapter})
+    if isinstance(adapter, InProcessBackendAdapter) or getattr(adapter, "in_process", False):
+        raise BacktestBackendError(
+            f"Backtest backend {adapter.backend_id.value!r} is in-process and cannot be launched as a subprocess"
+        )
 
     with lease_env(adapter, env_root=env_root, task_root=task_root) as (env_check, lease_fd):
         if env_check.status != "ok":
@@ -206,9 +230,10 @@ def launch_backend(
                                 failure_reason=FailureReason(env_check.status),
                                 repair_command=env_check.repair_command, error=env_check.detail)
         config_sha = _sha256_canonical_json(run_spec)
-        run_key = compute_run_key(
-            bundle_hash=bundle_hash, snapshot_manifest_sha256=snapshot_manifest_sha256, run_spec=run_spec,
-            lockfile_sha256=env_check.lockfile_sha256, runner_source_sha256=sha256_file(Path(adapter.runner_source_path())),
+        run_key = compute_adapter_run_key(
+            adapter,
+            bundle_hash=bundle_hash, snapshot_manifest_sha256=snapshot_manifest_sha256,
+            run_spec=run_spec, lockfile_sha256=env_check.lockfile_sha256,
         )
         raw_exec = Path(execution_dir)
         if raw_exec.is_symlink():
@@ -257,6 +282,10 @@ def launch_backend(
             if merged_prot:
                 prepare_inputs["protected_paths"] = merged_prot
             prepare_inputs["expected_job_dir_id"] = job_id
+            if not isinstance(adapter, SubprocessBackendAdapter):
+                raise BacktestBackendError(
+                    f"Backtest backend {adapter.backend_id.value!r} does not implement SubprocessBackendAdapter"
+                )
             adapter.prepare_job(job_dir, job_payload, prepare_inputs)
             try:
                 if supports_anchored_dir_fd():
@@ -293,7 +322,7 @@ def launch_backend(
             try:
                 stdout, stderr = proc.communicate(timeout=timeout_sec)
             except subprocess.TimeoutExpired:
-                _kill_process_group(proc.pid)
+                kill_process_group(proc.pid)
                 try:
                     stdout, stderr = proc.communicate(timeout=5.0)
                 except subprocess.TimeoutExpired:

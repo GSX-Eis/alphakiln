@@ -8,7 +8,9 @@ import hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 from typing import Literal
 
-from tools.backtest_backends.registry import BacktestBackendAdapter, BackendEnvironmentError, get_backend
+from tools.backtest_backends.registry import (
+    BacktestBackendAdapter, BackendEnvironmentError, InProcessBackendAdapter, SubprocessBackendAdapter, get_backend,
+)
 from utils.contracts.execution_record import BackendId
 from utils.file_lock import subprocess_lease_kwargs
 from utils.local_outputs import managed_output, output_directory, output_root, write_json
@@ -55,10 +57,18 @@ def _check_env_target_path(target: Path) -> None:
 def _lock_info(
     backend: BackendId | str | BacktestBackendAdapter,
     *, env_root: str | Path | None = None, task_root: str | Path | None = None,
-) -> tuple[BacktestBackendAdapter, Path, str, str, Path, bool]:
+) -> tuple[SubprocessBackendAdapter, Path, str, str, Path, bool]:
     adapter = get_backend(backend) if isinstance(backend, (BackendId, str)) else backend
     if not getattr(adapter, "implemented", True):
         get_backend(adapter.backend_id, registry={adapter.backend_id: adapter})
+    if (
+        isinstance(adapter, InProcessBackendAdapter)
+        or getattr(adapter, "in_process", False)
+        or not isinstance(adapter, SubprocessBackendAdapter)
+    ):
+        raise BackendEnvironmentError(
+            f"Backtest backend {adapter.backend_id.value!r} runs in-process and does not use an isolated subprocess environment"
+        )
     lock_path = Path(adapter.lockfile_path())
     if not lock_path.is_file():
         raise BackendEnvironmentError(f"Lockfile missing for {adapter.backend_id.value}: {lock_path}")

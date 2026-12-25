@@ -1906,10 +1906,10 @@ import pyarrow.parquet as pq
 m = runpy.run_path(sys.argv[1])
 schemas = {p.stem: pq.read_schema(p) for p in Path(sys.argv[2]).glob("*.parquet")}
 a, d = "RB2605.SHFE", "2026-01-05"
-fills = [dict(zip(m["_FILL_KEYS"], (fid, ts, a, side, qty, px, 10., 0., None, None)))
-         for fid, ts, side, qty, px in [("N-01-0", 1, "BUY", 900., 100.),
-                                        ("liq-close-N-02-1", 2, "SELL", 900., 96.),
-                                        ("N-03-2", 2, "BUY", 6., 97.)]]
+fills = [dict(zip(m["_FILL_KEYS"], (fid, ts, a, side, qty, px, 10., 0., None, None, fkind)))
+         for fid, ts, side, qty, px, fkind in [("N-01-0", 1, "BUY", 900., 100., "regular"),
+                                               ("liq-close-N-02-1", 2, "SELL", 900., 96., "liquidation_close"),
+                                               ("N-03-2", 2, "BUY", 6., 97., "regular")]]
 record = m["_build_record_tables"](fills, [(d, 3)], 100000., {a: 10.},
                                    {(a, d): 97.}, {(a, 1): d, (a, 2): d}, schemas)
 assert record["fills"]["side"].to_pylist() == ["BUY", "SELL", "BUY"]
@@ -2860,11 +2860,14 @@ def test_nere3270_native_l2_intraday_window_and_prefix_invariance_i1(
     rec = read_execution_record(exec_dir / "execution_record")
     log = json.loads((exec_dir / "job" / "runner.log").read_text(encoding="utf-8"))
     if not inject_oob_and_perturb:
+        from tools.backtest_backends.importer import VerificationPolicy
+
         imp = import_execution_record(
             exec_dir / "execution_record", signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"],
             market_db=ctx["prof"].db_id, data_bindings=ctx["bindings"], slot=ctx["slot"],
             execution_dir=tmp_path / "imp", initial_capital=10_000.0,
             fill_model="l2_orderbook", slippage_rate=0.001, reconcile_target_weights=False,
+            verification_policy=VerificationPolicy(allow_l2_same_ts_stepping=True),
         )
         assert imp.ok, imp.error
 

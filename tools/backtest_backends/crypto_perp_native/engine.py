@@ -14,6 +14,8 @@ import numpy as np, pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
 from targets._contracts.manifest import verify_deploy_manifest
 from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
+from tools.backtest_backends._l2_stream import L2OrderbookStream
+from tools.backtest_backends._slippage import normalize_slippage_overrides, resolve_effective_slippage
 from tools.backtest_backends.crypto_perp_native.strategy import (
     CryptoPerpStrategy, InstrumentView, LiquidationEvent, OrderResult, PerpContext, PitEvent, PositionView, freeze_value,
 )
@@ -141,9 +143,6 @@ def run_crypto_perp_backtest(
     strategy_source_sha256: str | None = None, strategy_params_sha256: str | None = None,
 ) -> CryptoPerpRunResult:
     """Run deterministic linear-perpetual simulation and write 5-table execution_record.v2."""
-    from tools.backtest_backends.importer import (
-        L2OrderbookStream, normalize_slippage_overrides, resolve_effective_slippage,
-    )
     cfg = config or CryptoPerpConfig()
     if strategy is not None and not isinstance(strategy, CryptoPerpStrategy):
         raise BacktestBackendError(f"strategy must inherit from CryptoPerpStrategy, got {type(strategy).__name__}")
@@ -321,7 +320,7 @@ def run_crypto_perp_backtest(
         else: p.iso_margin, p.qty = (p.iso_margin * abs(float(new_q)) / abs(float(old_q)) if iso else 0.0), new_q
         fill_seq += 1; s_fill.add(cid); s_comm.append(fv); s_slip.append(abs(px - ref_px) * abs(float(delta)) * mult)
         fid = f"{'liq-close-' if liq else 'f-'}{fill_seq:06d}"
-        fills_rows.append({"fill_id": fid, "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"), "instrument_id": cid, "side": "BUY" if delta > 0 else "SELL", "qty": abs(float(delta)), "price": px, "multiplier": mult, "fee": fv, "leg_id": leg, "spread_group_id": sg})
+        fills_rows.append({"fill_id": fid, "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"), "instrument_id": cid, "side": "BUY" if delta > 0 else "SELL", "qty": abs(float(delta)), "price": px, "multiplier": mult, "fee": fv, "leg_id": leg, "spread_group_id": sg, "fill_kind": "liquidation_close" if liq else "regular"})
         lf = 0.0
         if liq:
             lf = abs(float(delta)) * px * mult * cfg.liquidation_fee_rate; wallet[v] -= lf; cf_seq += 1; diag["liquidation_count"] += 1

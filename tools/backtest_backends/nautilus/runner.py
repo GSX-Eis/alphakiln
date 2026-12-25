@@ -55,7 +55,7 @@ _CRYPTO_QUOTE_CCYS = frozenset({"USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI", 
 _EQUITY_CLASSES = frozenset({"equity", "stock", "etf", "a_share", "us_equity"})
 _UNSUPPORTED_KINDS = frozenset({"inverse_perp", "option"})
 _L2_SEQ_COLS, _L2_BATCH_ROWS = ("sequence", "seq", "update_id"), 4096
-_FILL_KEYS = tuple("fill_id timestamp_utc instrument_id side qty price multiplier fee leg_id spread_group_id".split())
+_FILL_KEYS = tuple("fill_id timestamp_utc instrument_id side qty price multiplier fee leg_id spread_group_id fill_kind".split())
 _UNIT_MAP = {
     "s": ne.BarAggregation.SECOND,
     "m": ne.BarAggregation.MINUTE,
@@ -1287,7 +1287,7 @@ class _SignalTargetStrategy(Strategy):
             fill_id = f"exp-{event.trade_id}-{len(self.fills)}"
             self.fill_sessions[fill_id] = sess
             self.fill_slippages[fill_id] = slip_memo
-            self.fills.append(dict(zip(_FILL_KEYS, (fill_id, ts_ns, cid, side_str, qty, px, mult, fee, None, None))))
+            self.fills.append(dict(zip(_FILL_KEYS, (fill_id, ts_ns, cid, side_str, qty, px, mult, fee, None, None, "expiry_settlement"))))
             return
         leg, sg, sig_ns, sess, liq_kind = self._pending_meta[oid]
         rem = self._order_remaining.get(oid, qty) - qty
@@ -1304,20 +1304,20 @@ class _SignalTargetStrategy(Strategy):
             if abs(self._pos.get(cid, 0.0)) <= _QTY_EPS:
                 rev["status"] = "closed"
         if liq_kind == "liquidated":
-            tid_p = f"liq-close-{event.trade_id}"
+            tid_p, fkind = f"liq-close-{event.trade_id}", "liquidation_close"
         elif liq_kind == "deferred_executed":
-            tid_p = f"liq-open-{event.trade_id}"
+            tid_p, fkind = f"liq-open-{event.trade_id}", "liquidation_open"
         else:
-            tid_p = str(event.trade_id)
+            tid_p, fkind = str(event.trade_id), "regular"
         if self._ctx.get("l2_enabled"):
-            self._l2_fill_buf.setdefault(oid, []).append((tid_p, sig_ns, cid, side_str, qty, px, mult, fee, leg, sg, sess, fb_px is not None, slip_memo))
+            self._l2_fill_buf.setdefault(oid, []).append((tid_p, sig_ns, cid, side_str, qty, px, mult, fee, leg, sg, sess, fb_px is not None, slip_memo, fkind))
         else:
             fill_id = f"{tid_p}-{len(self.fills)}"
             self.fill_sessions[fill_id] = sess
             self.fill_slippages[fill_id] = slip_memo
             if fb_px is not None:
                 self.fallback_fill_ids.add(fill_id)
-            self.fills.append(dict(zip(_FILL_KEYS, (fill_id, sig_ns, cid, side_str, qty, px, mult, fee, leg, sg))))
+            self.fills.append(dict(zip(_FILL_KEYS, (fill_id, sig_ns, cid, side_str, qty, px, mult, fee, leg, sg, fkind))))
         if rem <= _QTY_EPS:
             self._flush_l2_fill(oid)
             self._pending_meta.pop(oid, None)
@@ -1333,14 +1333,14 @@ class _SignalTargetStrategy(Strategy):
     def _flush_l2_fill(self, oid: str) -> None:
         if not (parts := getattr(self, "_l2_fill_buf", {}).pop(oid, None)):
             return
-        tid_p, sig_ns, cid, side_str, _, _, mult, _, leg, sg, sess, is_fb, _ = parts[0]
+        tid_p, sig_ns, cid, side_str, _, _, mult, _, leg, sg, sess, is_fb, _, fkind = parts[0]
         tot_q = math.fsum(p[4] for p in parts)
         fill_id = f"{tid_p}-{len(self.fills)}"
         self.fill_sessions[fill_id] = sess
         self.fill_slippages[fill_id] = math.fsum(p[12] for p in parts)
         if is_fb:
             self.fallback_fill_ids.add(fill_id)
-        self.fills.append(dict(zip(_FILL_KEYS, (fill_id, sig_ns, cid, side_str, tot_q, math.fsum(p[4] * p[5] for p in parts) / tot_q, mult, math.fsum(p[7] for p in parts), leg, sg))))
+        self.fills.append(dict(zip(_FILL_KEYS, (fill_id, sig_ns, cid, side_str, tot_q, math.fsum(p[4] * p[5] for p in parts) / tot_q, mult, math.fsum(p[7] for p in parts), leg, sg, fkind))))
 
     def _on_order_terminal(self, event: Any) -> None:
         oid = str(event.client_order_id)
@@ -1441,7 +1441,7 @@ def _build_record_tables(
 ) -> dict[str, pa.Table]:
     fills_sorted = sorted(
         fills,
-        key=lambda r: (r["timestamp_utc"], 0 if str(r["fill_id"]).startswith(("liq-close-", "liq-open-")) else 1, r["fill_id"]),
+        key=lambda r: (r["timestamp_utc"], 0 if r.get("fill_kind") in ("liquidation_close", "liquidation_open") else 1, r["fill_id"]),
     )
     by_sess: dict[str, list[dict[str, Any]]] = {}
     for fill in fills_sorted:
@@ -1492,7 +1492,7 @@ def _build_record_tables(
                 slip_sum += fill_slippages[fid]
             elif slippage_rate > 0.0 and not (
                 (fallback_fill_ids and fid in fallback_fill_ids)
-                or str(fid).startswith(("liq-close-", "liq-open-", "exp-"))
+                or fill.get("fill_kind") in ("liquidation_close", "liquidation_open", "expiry_settlement")
             ):
                 denom = (1.0 + slippage_rate) if fill["side"] == "BUY" else (1.0 - slippage_rate)
                 raw_px = fill["price"] / denom
@@ -1516,7 +1516,7 @@ def _build_record_tables(
     fs = schemas["fills"]
     return {
         "fills": pa.table(
-            {k: pa.array([r[k] for r in fills_sorted], type=fs.field(k).type) for k in fs.names}, schema=fs
+            {k: pa.array([r.get(k) for r in fills_sorted], type=fs.field(k).type) for k in fs.names}, schema=fs
         ),
         "daily_positions": _tbl(pos_rows, schemas["daily_positions"]),
         "equity": _tbl(eq_rows, schemas["equity"]),
@@ -1647,9 +1647,9 @@ def _collect_native_fills(
             fee_model, oid, raw_px_in, side_str, qty, multipliers[cid], comm_fb,
             slippage_rate, zero_slippage=is_real_expiry or oid.startswith("EXPIRATION-"),
         )
-        tid_prefix = f"exp-{ev.trade_id}" if is_real_expiry else str(ev.trade_id)
+        tid_prefix, fkind = (f"exp-{ev.trade_id}", "expiry_settlement") if is_real_expiry else (str(ev.trade_id), "regular")
         fid = f"{tid_prefix}-{len(fills)}"
-        row = dict(zip(_FILL_KEYS, (fid, ts_ns, cid, side_str, qty, px, multipliers[cid], fee, leg_id, sg_id)))
+        row = dict(zip(_FILL_KEYS, (fid, ts_ns, cid, side_str, qty, px, multipliers[cid], fee, leg_id, sg_id, fkind)))
         if l2_enabled:
             l2_groups.setdefault((oid, ts_ns), []).append((row, slip_memo))
         else:

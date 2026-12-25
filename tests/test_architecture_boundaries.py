@@ -1356,3 +1356,95 @@ def test_broad_except_ratchet_excludes_non_core_dirs(tmp_path: Path) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("try:\n    pass\nexcept:\n    pass\ntry:\n    pass\nexcept Exception:\n    pass\n", encoding="utf-8")
     assert find_broad_except_violations(tmp_path, broad_ratchet={}) == []
+
+
+def find_tools_boundary_violations(root: Path) -> dict[str, list]:
+    """Check Guard 7: zero tools/ subpackage SCCs, zero backtest_backends->agent_harness, zero crypto_perp_native->importer."""
+    subpkg_nodes: set[str] = set()
+    subpkg_edges: dict[str, set[str]] = defaultdict(set)
+    bb_to_ah: list[tuple[str, int, str]] = []
+    cp_to_imp: list[tuple[str, int, str]] = []
+    files = _iter_active_py_files(root, root / "tools")
+    for rel, path in files:
+        parts = rel.split("/")
+        if len(parts) < 2:
+            continue
+        src_sp = f"tools/{parts[1][:-3] if len(parts) == 2 and parts[1].endswith('.py') else parts[1]}"
+        subpkg_nodes.add(src_sp)
+        text = path.read_text(encoding="utf-8")
+        if "import" not in text and "import_module" not in text and "__import__" not in text:
+            continue
+        tree = ast.parse(text, filename=rel)
+        entries: list[tuple[int, str]] = []
+        for node in _iter_import_nodes(tree):
+            for disp, cands in _resolve_import_targets(rel, node):
+                mod = cands[0] if len(cands) == 2 and cands[0].startswith("tools.") else disp
+                entries.append((node.lineno, mod))
+        if "import_module" in text or "__import__" in text:
+            for lineno, _scope, _kind, disp, _arg in _extract_dynamic_imports(tree):
+                entries.append((lineno, disp))
+        for lineno, mod in entries:
+            if not mod.startswith("tools."):
+                continue
+            mparts = mod.split(".")
+            if len(mparts) >= 2:
+                tgt_sp = f"tools/{mparts[1]}"
+                subpkg_nodes.add(tgt_sp)
+                if tgt_sp != src_sp:
+                    subpkg_edges[src_sp].add(tgt_sp)
+            if rel.startswith("tools/backtest_backends/") and (mod == "tools.agent_harness" or mod.startswith("tools.agent_harness.")):
+                bb_to_ah.append((rel, lineno, mod))
+            if rel.startswith("tools/backtest_backends/crypto_perp_native/") and (
+                mod == "tools.backtest_backends.importer" or mod.startswith("tools.backtest_backends.importer.")
+            ):
+                cp_to_imp.append((rel, lineno, mod))
+    return {
+        "tools_subpkg_sccs": _tarjan_sccs(subpkg_nodes, subpkg_edges),
+        "backtest_backends_to_agent_harness": sorted(set(bb_to_ah)),
+        "crypto_perp_native_to_importer": sorted(set(cp_to_imp)),
+    }
+
+
+def test_guard7_tools_subpackage_sccs_and_backend_isolation() -> None:
+    """Guard 7: zero tools/ subpackage SCCs, zero backtest_backends->agent_harness, zero crypto_perp_native->importer."""
+    res = find_tools_boundary_violations(ROOT)
+    assert res["tools_subpkg_sccs"] == [], f"tools/ subpackage SCCs detected: {res['tools_subpkg_sccs']}"
+    assert res["backtest_backends_to_agent_harness"] == [], (
+        f"Forbidden tools/backtest_backends -> tools/agent_harness imports: {res['backtest_backends_to_agent_harness']}"
+    )
+    assert res["crypto_perp_native_to_importer"] == [], (
+        f"Forbidden crypto_perp_native -> importer imports: {res['crypto_perp_native_to_importer']}"
+    )
+
+
+def test_guard7_catches_tools_reverse_edges_and_engine_importer_coupling(tmp_path: Path) -> None:
+    """NERE-3272 Spec-First #4: synthetic reverse edges under tools/ are intercepted by Guard 7."""
+    files = {
+        "tools/__init__.py": "",
+        "tools/agent_harness/__init__.py": "",
+        "tools/agent_harness/backtest.py": "from tools.backtest_backends import launcher\n",
+        "tools/backtest_backends/__init__.py": "",
+        "tools/backtest_backends/launcher.py": (
+            "from tools.agent_harness.runner import run_cmd\n"
+            "import importlib\n"
+            "def f():\n"
+            "    importlib.import_module('tools.agent_harness.cli')\n"
+        ),
+        "tools/backtest_backends/importer.py": "",
+        "tools/backtest_backends/crypto_perp_native/__init__.py": "",
+        "tools/backtest_backends/crypto_perp_native/engine.py": (
+            "def run():\n"
+            "    from tools.backtest_backends.importer import L2OrderbookStream\n"
+        ),
+    }
+    for rel, src in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(src, encoding="utf-8")
+    res = find_tools_boundary_violations(tmp_path)
+    assert ["tools/agent_harness", "tools/backtest_backends"] in res["tools_subpkg_sccs"]
+    assert ("tools/backtest_backends/launcher.py", 1, "tools.agent_harness.runner.run_cmd") in res["backtest_backends_to_agent_harness"]
+    assert ("tools/backtest_backends/launcher.py", 4, "tools.agent_harness.cli") in res["backtest_backends_to_agent_harness"]
+    assert res["crypto_perp_native_to_importer"] == [
+        ("tools/backtest_backends/crypto_perp_native/engine.py", 2, "tools.backtest_backends.importer.L2OrderbookStream")
+    ]

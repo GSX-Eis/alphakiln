@@ -1081,6 +1081,7 @@ def write_execution_record_artifact(
         "fee": pa.array([r[8] for r in fill_records], type=pa.float64()),
         "leg_id": pa.array([r[9] for r in fill_records], type=pa.string()),
         "spread_group_id": pa.array([r[10] for r in fill_records], type=pa.string()),
+        "fill_kind": pa.array(["regular"] * len(fill_records), type=pa.string()),
     }, schema=TABLE_SCHEMAS["fills"])
     positions_table = pa.table({"session_date": pa.array(pos_dates, type=pa.string()), "instrument_id": pa.array(pos_insts, type=pa.string()), "qty": pa.array(pos_qtys, type=pa.float64())}, schema=TABLE_SCHEMAS["daily_positions"])
     equity_table = pa.table({"timestamp_utc": pa.array(eq_ts_list, type=ts_type), "session_date": pa.array(eq_dates, type=pa.string()), "equity": pa.array(eq_vals, type=pa.float64()), "pnl": pa.array(pnl_vals, type=pa.float64())}, schema=TABLE_SCHEMAS["equity"])

@@ -105,7 +105,6 @@ from tools.agent_harness.runner import (
     _fake_result as _fake_result,
     _is_external_workspace as _is_external_workspace,
     _is_package_install as _is_package_install,
-    _kill_process_group as _kill_process_group,
     _output_dir as _output_dir,
     _resolve_args_output_root as _resolve_args_output_root,
     _resolve_repo_relative_path as _resolve_repo_relative_path,

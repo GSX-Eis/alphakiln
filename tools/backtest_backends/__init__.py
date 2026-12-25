@@ -7,15 +7,16 @@ from tools.backtest_backends.env import (
 from tools.backtest_backends.importer import (
     ExecutionLossSummary, ExecutionRecordImportResult, ImportCheckId, ImportCheckItem,
     LOSS_DEVIATIONS_FILENAME, LOSS_REPORT_FILENAME, LOSS_REPORT_SCHEMA_VERSION,
-    import_execution_record,
+    VerificationPolicy, import_execution_record,
 )
 from tools.backtest_backends.launcher import (
     EXIT_CONFIG_ERROR, EXIT_RUNTIME_ERROR, EXIT_SUCCESS, FailureReason, LaunchResult,
-    build_subprocess_env, compute_run_key, launch_backend,
+    build_subprocess_env, compute_adapter_run_key, compute_run_key, launch_backend,
 )
 from tools.backtest_backends.registry import (
     BACKEND_REGISTRY, BacktestBackendAdapter, BacktestBackendError,
-    BackendEnvironmentError, BackendNotImplementedError, BackendNotRegisteredError, get_backend,
+    BackendEnvironmentError, BackendNotImplementedError, BackendNotRegisteredError,
+    InProcessBackendAdapter, SubprocessBackendAdapter, compute_runner_source_sha256, get_backend,
 )
 from tools.backtest_backends.snapshot import (
     BacktestSnapshotResult, SnapshotExportError, compute_stable_snapshot_sha256,
