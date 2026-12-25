@@ -731,12 +731,27 @@ def resolve_effective_slippage(
     return base_rate
 
 
+def _unslip_price(recorded_px: float, side: str, eff_slip: float, *, fill_id: str, inst: str) -> float:
+    """Invert Step 2 (`recorded_px = raw_px * (1 ± s)`) to recover Step 1 `raw_px`."""
+    if eff_slip == 0.0:
+        return recorded_px
+    _req(
+        side != "SELL" or eff_slip < 1.0,
+        ImportCheckId.FILL_OUTSIDE_BAR_RANGE,
+        f"fill {fill_id!r} ({inst}): SELL slippage_rate must be < 1.0, got {eff_slip!r}",
+    )
+    return recorded_px / ((1.0 + eff_slip) if side == "BUY" else (1.0 - eff_slip))
+
+
 class L2OrderbookStream:
     """O(#instruments)-memory streaming L2 cursor ordered by avail_ns with exact VWAP depth consumption."""
 
     def __init__(self, source: Path | Mapping[str, Sequence[_L2BookSnapshot]], *, err_cls: Any = None) -> None:
         self._err = (lambda m: _CheckFailed(ImportCheckId.FILL_OUTSIDE_BAR_RANGE, m)) if err_cls is None else err_cls
         self._latest: dict[str, list[Any]] = {}; self._seen: dict[str, list[Any]] = {}; self._last_avail_ns: int | None = None
+        self._same_ts_ns: int | None = None
+        self._same_ts_queue: dict[str, list[tuple[int, int | None, int, Any, Any]]] = {}
+        self._same_ts_stepped: set[str] = set()
         self._it = self._iter_parquet(source) if isinstance(source, Path) else self._iter_mapping(source)
         self._pending = next(self._it, None)
 
@@ -845,21 +860,65 @@ class L2OrderbookStream:
             if st[4]:
                 raise self._err(f"orderbook_l2 sequence gap for {inst}: unclosed {sorted(st[4])} outside [{st[0]}, {st[1]}]")
 
+    def _apply_book(self, inst: str, b_ts: int, seq: int | None, av_ns: int, bids: Any, asks: Any) -> bool:
+        cur = self._latest.get(inst)
+        is_newer = (
+            cur is None
+            or (seq is not None and cur[1] is not None and seq > cur[1])
+            or ((seq is None or cur[1] is None) and b_ts > cur[0])
+        )
+        if is_newer:
+            self._latest[inst] = [b_ts, seq, av_ns, [[p, s] for p, s in bids], [[p, s] for p, s in asks]]
+        return is_newer
+
+    def _flush_same_ts(self) -> None:
+        if self._same_ts_ns is None:
+            return
+        for inst, items in self._same_ts_queue.items():
+            for b_ts, seq, av_ns, bids, asks in items:
+                self._apply_book(inst, b_ts, seq, av_ns, bids, asks)
+        self._same_ts_queue.clear()
+        self._same_ts_stepped.clear()
+        self._same_ts_ns = None
+
     def advance_to(self, ts_ns: int) -> None:
+        if self._same_ts_ns is not None:
+            if self._same_ts_ns <= ts_ns:
+                self._flush_same_ts()
+            else:
+                return
         while self._pending is not None and self._pending[3] <= ts_ns:
             inst, b_ts, seq, av_ns, bids, asks = self._pending
             self._record_monotonic(inst, b_ts, seq, av_ns)
-            cur = self._latest.get(inst)
-            is_newer = (
-                cur is None
-                or (seq is not None and cur[1] is not None and seq > cur[1])
-                or ((seq is None or cur[1] is None) and b_ts > cur[0])
-            )
-            if is_newer:
-                self._latest[inst] = [b_ts, seq, av_ns, [[p, s] for p, s in bids], [[p, s] for p, s in asks]]
+            self._apply_book(inst, b_ts, seq, av_ns, bids, asks)
             self._pending = next(self._it, None)
 
+    def stage_same_ts(self, ts_ns: int) -> None:
+        """Advance strictly before ``ts_ns`` and stage all snapshots with ``avail_ns == ts_ns`` per instrument."""
+        if self._same_ts_ns == ts_ns:
+            return
+        self.advance_to(ts_ns - 1)
+        self._same_ts_ns = ts_ns
+        self._same_ts_queue.clear()
+        self._same_ts_stepped.clear()
+        while self._pending is not None and self._pending[3] == ts_ns:
+            inst, b_ts, seq, av_ns, bids, asks = self._pending
+            self._record_monotonic(inst, b_ts, seq, av_ns)
+            self._same_ts_queue.setdefault(inst, []).append((b_ts, seq, av_ns, bids, asks))
+            self._pending = next(self._it, None)
+
+    def step_same_ts(self, inst: str) -> bool:
+        """Apply the next genuinely newer staged snapshot for ``inst`` at the staged ``avail_ns``."""
+        q = self._same_ts_queue.get(inst)
+        while q:
+            b_ts, seq, av_ns, bids, asks = q.pop(0)
+            if self._apply_book(inst, b_ts, seq, av_ns, bids, asks):
+                self._same_ts_stepped.add(inst)
+                return True
+        return False
+
     def validate_remaining(self) -> None:
+        self._flush_same_ts()
         while self._pending is not None:
             self._record_monotonic(self._pending[0], self._pending[1], self._pending[2], self._pending[3])
             self._pending = next(self._it, None)
@@ -908,7 +967,7 @@ class L2OrderbookStream:
 
 
 def _fill_id_sort_key(fill_id: str) -> tuple[str, int, int, str]:
-    for prefix in ("f-", "liq-close-"):
+    for prefix in ("f-", "liq-close-", "liq-open-"):
         if fill_id.startswith(prefix):
             tail = fill_id[len(prefix):]
             if tail and tail.isascii() and tail.isdigit():
@@ -1024,6 +1083,9 @@ def _check_fills_in_bars(
         if fid_i.startswith("liq-close-"):
             pre_sess.append(_resolve_liq_sess(inst_i, t_i, 1.0))
             pre_stage.append(0)
+        elif fid_i.startswith("liq-open-"):
+            pre_sess.append(next((s for s, segs in sess_segs.items() if any(a <= t_i < b for a, b in segs)), None))
+            pre_stage.append(0)
         elif fill_model == "bar_close" and not fid_i.startswith("exp-"):
             b_end = next((b for b in reversed(by_inst.get(inst_i, ())) if b.end_ns == t_i), None)
             pre_sess.append(b_end.session_date if b_end is not None else next((s for s, segs in sess_segs.items() if any(a <= t_i < b for a, b in segs)), None))
@@ -1047,7 +1109,7 @@ def _check_fills_in_bars(
     for i in order_idx:
         r = df.iloc[i]
         fid = str(r["fill_id"])
-        if fid.startswith("liq-close-") or fid.startswith("exp-"):
+        if fid.startswith(("liq-close-", "liq-open-", "exp-")):
             continue
         key = (str(r["instrument_id"]), int(ts_ns_col[i]))
         sq = float(r["qty"]) if str(r["side"]).upper() == "BUY" else -float(r["qty"])
@@ -1055,6 +1117,53 @@ def _check_fills_in_bars(
     batch_start_pos: dict[tuple[str, int], float] = {}
     running_pos: dict[str, float] = {}
     exp_tz_obj = ZoneInfo(expiry_tz) if isinstance(expiry_tz, str) else expiry_tz
+
+    rec_meta = getattr(record, "metadata", None)
+    rec_backend_id = getattr(rec_meta, "backend_id", None)
+    rec_strategy_sha = getattr(rec_meta, "strategy_source_sha256", None)
+    is_cp_native = rec_backend_id == BackendId.CRYPTO_PERP_NATIVE
+    is_nautilus_native_strategy = (
+        rec_backend_id == BackendId.NAUTILUS
+        and isinstance(rec_strategy_sha, str)
+        and bool(rec_strategy_sha.strip())
+    )
+    l2_latest_only = not is_nautilus_native_strategy
+
+    def _sweep_l2_at_cutoff(
+        inst: str, ts_cutoff: int, side: str, qty: float, recorded_px: float, eff_slip: float, *, fill_id: str,
+        latest_only: bool = False,
+    ) -> None:
+        assert stream is not None
+        if latest_only:
+            stream.advance_to(ts_cutoff)
+        else:
+            stream.stage_same_ts(ts_cutoff)
+            if inst not in stream._same_ts_stepped:
+                stream.step_same_ts(inst)
+        raw_px = _unslip_price(recorded_px, side, eff_slip, fill_id=fill_id, inst=inst)
+        last_fq, last_vwap = 0.0, 0.0
+        while True:
+            if stream.has_snapshot(inst):
+                fq, vwap, _ = stream.sweep(inst, side, qty, commit=False, allow_partial=False, qty_eps=qty_eps)
+                last_fq, last_vwap = fq, vwap
+                if fq + qty_eps >= qty and vwap > 0.0:
+                    exp_px = vwap * (1.0 + eff_slip) if side == "BUY" else vwap * (1.0 - eff_slip)
+                    if (
+                        math.isclose(raw_px, vwap, rel_tol=1e-9, abs_tol=price_eps)
+                        and math.isclose(recorded_px, exp_px, rel_tol=1e-9, abs_tol=price_eps)
+                    ):
+                        stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
+                        return
+            if latest_only or not stream.step_same_ts(inst):
+                break
+        _req(stream.has_snapshot(inst), F, f"No causal orderbook_l2 snapshot for {inst}")
+        _req(last_fq + qty_eps >= qty and last_vwap > 0.0, F, f"fill {fill_id!r} ({inst}): qty {qty} exceeds remaining L2 {side} depth")
+        exp_px = last_vwap * (1.0 + eff_slip) if side == "BUY" else last_vwap * (1.0 - eff_slip)
+        _req(
+            False,
+            F,
+            f"fill {fill_id!r} ({inst}): price {recorded_px} (raw {raw_px}) != exact L2 {side} VWAP {last_vwap} with slippage {eff_slip} ({exp_px})",
+        )
 
     for idx in order_idx:
         row = df.iloc[idx]
@@ -1066,10 +1175,13 @@ def _check_fills_in_bars(
         signed_qty = qty if side == "BUY" else -qty
         prior_pos = running_pos.get(inst, 0.0)
         is_close_liq = fill_id.startswith("liq-close-")
+        is_open_liq = fill_id.startswith("liq-open-")
+        is_liq = is_close_liq or is_open_liq
         is_expiry_settle = fill_id.startswith("exp-")
         fb_ok = False
         l2_consumed = False
         if is_expiry_settle:
+            # Explicit zero-slippage policy for expiry settlement fills (raw_px == recorded_px).
             exp_date = (expiries or {}).get(inst)
             _req(exp_date is not None, F, f"fill {fill_id!r} ({inst}): expiry settlement fill requires declared expiry_date")
             _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): expiry settlement must strictly close an existing position to zero")
@@ -1081,13 +1193,27 @@ def _check_fills_in_bars(
             l2_matched = False
             if fill_model == "l2_orderbook":
                 assert stream is not None
-                stream.advance_to(ts_ns)
-                if inst in stream._latest:
-                    fq, vwap, _ = stream.sweep(inst, side, qty, commit=False, allow_partial=False, qty_eps=qty_eps)
-                    if fq + qty_eps >= qty and vwap > 0.0 and math.isclose(price, vwap, rel_tol=0.0, abs_tol=price_eps):
-                        stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
-                        l2_matched = True
-                        l2_consumed = True
+                if l2_latest_only:
+                    stream.advance_to(ts_ns)
+                else:
+                    stream.stage_same_ts(ts_ns)
+                    if inst not in stream._same_ts_stepped:
+                        stream.step_same_ts(inst)
+                had_exec_depth, last_vwap = False, 0.0
+                while True:
+                    if stream.has_snapshot(inst):
+                        fq, vwap, _ = stream.sweep(inst, side, qty, commit=False, allow_partial=False, qty_eps=qty_eps)
+                        if fq + qty_eps >= qty and vwap > 0.0:
+                            had_exec_depth, last_vwap = True, vwap
+                            if math.isclose(price, vwap, rel_tol=0.0, abs_tol=price_eps):
+                                stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
+                                l2_matched = True
+                                l2_consumed = True
+                                break
+                    if l2_latest_only or not stream.step_same_ts(inst):
+                        break
+                if not l2_matched and had_exec_depth:
+                    _req(False, F, f"fill {fill_id!r} ({inst}): expiry price {price} != exact zero-slippage L2 {side} VWAP {last_vwap}")
             if not l2_matched:
                 cov_bar = next((b for b in reversed(by_inst.get(inst, ())) if b.session_date == sess_date and b.start_ns <= ts_ns <= b.end_ns), None)
                 if cov_bar is not None:
@@ -1097,34 +1223,39 @@ def _check_fills_in_bars(
                     _req(prev_bar is not None and math.isclose(price, prev_bar.close, rel_tol=0.0, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): expiry price {price} != causal prior close")
         elif fill_model == "l2_orderbook":
             assert stream is not None
-            if is_close_liq:
-                _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): close liquidation fill requires allow_close_liquidation")
-                _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): close liquidation must close an existing position")
-                sess_date = _resolve_liq_sess(inst, ts_ns, prior_pos)
+            if is_liq:
+                _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): liquidation fill requires allow_close_liquidation")
+                pos_ok = (
+                    abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0
+                    and (abs(prior_pos + signed_qty) <= qty_eps if is_close_liq else abs(signed_qty) <= abs(prior_pos) + qty_eps)
+                )
+                _req(pos_ok, F, f"fill {fill_id!r} ({inst}): liquidation must {'close' if is_close_liq else 'reduce'} an existing position")
+                sess_date = _resolve_liq_sess(inst, ts_ns, prior_pos) if is_close_liq else next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
             else:
                 sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
             _req(sess_date is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
-            is_cp_native = getattr(getattr(record, "metadata", None), "backend_id", None) == BackendId.CRYPTO_PERP_NATIVE
             l2_cutoff = (ts_ns - 1) if (is_cp_native and is_close_liq and (s_segs := sess_segs.get(sess_date)) and ts_ns == s_segs[-1][1]) else ts_ns
-            stream.advance_to(l2_cutoff)
-            fq, vwap, _ = stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
+            eff_slip = 0.0 if is_liq else resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
+            _sweep_l2_at_cutoff(inst, l2_cutoff, side, qty, price, eff_slip, fill_id=fill_id, latest_only=l2_latest_only)
             l2_consumed = True
-            _req(fq + qty_eps >= qty and vwap > 0.0, F, f"fill {fill_id!r} ({inst}): qty {qty} exceeds remaining L2 {side} depth")
-            if is_close_liq:
-                exp_px = vwap
-                _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): liquidation price {price} != exact L2 {side} VWAP {vwap}")
-            else:
-                eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
-                _req(side != "SELL" or eff_slip < 1.0, F, f"fill {fill_id!r} ({inst}): SELL slippage_rate must be < 1.0, got {eff_slip!r}")
-                exp_px = vwap * (1.0 + eff_slip) if side == "BUY" else vwap * (1.0 - eff_slip)
-                _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): price {price} != exact L2 {side} VWAP {vwap} with slippage {eff_slip} ({exp_px})")
         elif is_close_liq:
+            # Explicit zero-slippage policy for close liquidation fills.
             _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): close liquidation fill requires allow_close_liquidation")
             bar = _match_close_liquidation_bar(inst, ts_ns, price, signed_qty, prior_pos, by_inst, sess_segs, price_eps=price_eps, qty_eps=qty_eps)
             if bar is None and mark_by_inst:
                 bar = _match_close_liquidation_bar(inst, ts_ns, price, signed_qty, prior_pos, mark_by_inst, sess_segs, price_eps=price_eps, qty_eps=qty_eps, allow_prior_end=True)
             _req(bar is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): invalid close liquidation fill")
             sess_date = _resolve_liq_sess(inst, ts_ns, prior_pos, fallback=bar.session_date)
+        elif is_open_liq:
+            # Explicit zero-slippage policy for deferred liquidation fills (full or partial IOC reduction) at tradable open bar.
+            _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): deferred liquidation fill requires allow_close_liquidation")
+            _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(signed_qty) <= abs(prior_pos) + qty_eps, F, f"fill {fill_id!r} ({inst}): deferred liquidation must reduce an existing position without overshooting")
+            bar = exact.get((inst, ts_ns))
+            _req(bar is not None and math.isfinite(bar.open), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): deferred liquidation requires exact tradable open bar")
+            sess_date = bar.session_date
+            segs = sess_segs.get(sess_date)
+            _req(segs is None or any(a <= ts_ns < b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
+            _req(math.isclose(price, bar.open, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): deferred liquidation price {price} != zero-slippage bar.open {bar.open}")
         elif fill_model == "bar_close":
             bar = next((b for b in reversed(by_inst.get(inst, ())) if b.end_ns == ts_ns), None)
             _req(bar is not None and math.isfinite(bar.close), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): no completed bar ending at bar_close timestamp")
@@ -1132,8 +1263,14 @@ def _check_fills_in_bars(
             segs = sess_segs.get(sess_date)
             _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
             eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
+            raw_px = _unslip_price(price, side, eff_slip, fill_id=fill_id, inst=inst)
             exp_px = bar.close * (1.0 + eff_slip) if side == "BUY" else bar.close * (1.0 - eff_slip)
-            _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): bar_close price {price} != causal {exp_px}")
+            _req(
+                math.isclose(raw_px, bar.close, rel_tol=1e-9, abs_tol=price_eps)
+                and math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps),
+                F,
+                f"fill {fill_id!r} ({inst}): bar_close price {price} (raw {raw_px}) != causal {exp_px}",
+            )
         else:
             batch_key = (inst, ts_ns)
             if batch_key not in batch_start_pos:
@@ -1144,13 +1281,26 @@ def _check_fills_in_bars(
                 sess_date = bar.session_date
                 segs = sess_segs.get(sess_date)
                 _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
-                if fill_model == "bar_open" and has_slip:
-                    eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
+                eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side) if has_slip else 0.0
+                raw_px = _unslip_price(price, side, eff_slip, fill_id=fill_id, inst=inst)
+                if fill_model == "bar_open" and (has_slip or require_exact_open):
                     exp_px = bar.open * (1.0 + eff_slip) if side == "BUY" else bar.open * (1.0 - eff_slip)
-                    _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): bar_open price {price} != causal {exp_px}")
+                    _req(
+                        math.isclose(raw_px, bar.open, rel_tol=1e-9, abs_tol=price_eps)
+                        and math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps),
+                        F,
+                        f"fill {fill_id!r} ({inst}): bar_open price {price} (raw {raw_px}) != causal {exp_px}",
+                    )
                 else:
-                    _req(math.isfinite(bar.low) and math.isfinite(bar.high) and bar.low - price_eps <= price <= bar.high + price_eps, F, f"fill {fill_id!r} ({inst}): price {price} outside [{bar.low}, {bar.high}]")
+                    range_tol = max(price_eps, 1e-9 * max(abs(bar.low), abs(bar.high), abs(raw_px))) if eff_slip > 0.0 else price_eps
+                    _req(
+                        math.isfinite(bar.low) and math.isfinite(bar.high)
+                        and bar.low - range_tol <= raw_px <= bar.high + range_tol,
+                        F,
+                        f"fill {fill_id!r} ({inst}): raw price {raw_px} (recorded {price}, slippage {eff_slip}) outside [{bar.low}, {bar.high}]",
+                    )
             else:
+                # Explicit zero-slippage policy for roll close fallback fills (recorded_px == causal last_close).
                 fb_ok = bool(allow_roll_close_fallback and _is_causal_last_close_fallback(
                     inst, ts_ns, price, side, qty, bar, by_inst, prior_pos,
                     price_eps=price_eps, qty_eps=qty_eps,
@@ -1840,7 +1990,7 @@ def _reconcile_i5(
         fills_by_sess.setdefault(fill["session_date"], []).append(fill)
     ordered_fills = sorted(
         matched_fills,
-        key=lambda f: (int(f["ts_ns"]), 0 if str(f.get("fill_id", "")).startswith("liq-close-") else 1, _fill_id_sort_key(str(f.get("fill_id", "")))),
+        key=lambda f: (int(f["ts_ns"]), 0 if str(f.get("fill_id", "")).startswith(("liq-close-", "liq-open-")) else 1, _fill_id_sort_key(str(f.get("fill_id", "")))),
     ) if use_l2 else []
     f_ptr = 0
     ordered_cfs_by_sess: dict[str, list[Mapping[str, Any]]] = {
@@ -1870,7 +2020,7 @@ def _reconcile_i5(
             assert l2_stream is not None
             while f_ptr < len(ordered_fills):
                 f_it = ordered_fills[f_ptr]
-                f_ts, f_is_liq = int(f_it["ts_ns"]), str(f_it.get("fill_id", "")).startswith("liq-close-")
+                f_ts, f_is_liq = int(f_it["ts_ns"]), str(f_it.get("fill_id", "")).startswith(("liq-close-", "liq-open-"))
                 if f_ts > ts_ns or (f_ts == ts_ns and not f_is_liq):
                     break
                 f_segs = sess_segs.get(f_it["session_date"])
@@ -1884,7 +2034,7 @@ def _reconcile_i5(
         prev_s = prev_sess_map.get(eval_s)
         prev_held = {k: float(v) for k, v in pos_by_sess.get(prev_s, {}).items() if abs(v) > qty_eps} if prev_s else {}
         fills_le_t = [f for f in fills_by_sess.get(eval_s, ()) if f["ts_ns"] <= ts_ns]
-        fills_pre_t = [f for f in fills_le_t if f["ts_ns"] < ts_ns or str(f.get("fill_id", "")).startswith("liq-close-")] if use_l2 else []
+        fills_pre_t = [f for f in fills_le_t if f["ts_ns"] < ts_ns or str(f.get("fill_id", "")).startswith(("liq-close-", "liq-open-"))] if use_l2 else []
         pre_held = dict(prev_held) if use_l2 else {}
         if use_l2:
             for fill in fills_pre_t:

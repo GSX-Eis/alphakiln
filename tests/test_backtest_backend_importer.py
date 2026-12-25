@@ -808,13 +808,13 @@ def test_roll_close_fallback_flat_missing_eod_close_passes(tmp_path: Path, case:
     d0, d1, a, b = env["d0"], env["d1"], "RB2605.SHFE", "RB2610.SHFE"
     t0, t1, c0, c1 = int(env["sig_t0"].value), int(env["sig_t1"].value), int(env["c0"].value), int(env["c1"].value)
     slip_rate = 0.0005 if is_1h else 0.0
-    fee_open_a = 10 * 4000.0 * 10.0 * slip_rate
-    fee_fb_a = (30.0 if is_1h else 0.0) + 10 * 4040.0 * 10.0 * slip_rate
-    fee_open_b = 9 * 4050.0 * 10.0 * slip_rate
+    p0_rec = 4000.0 * (1.0 + slip_rate)
+    p2_rec = 4050.0 * (1.0 + slip_rate)
+    fee_fb_a = 30.0 if is_1h else 0.0
     fills = [
-        {"fill_id": "f0", "timestamp_utc": t0, "instrument_id": a, "side": "BUY", "qty": 10.0, "price": 4000.0, "multiplier": 10.0, "fee": fee_open_a, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "f0", "timestamp_utc": t0, "instrument_id": a, "side": "BUY", "qty": 10.0, "price": p0_rec, "multiplier": 10.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
         {"fill_id": "f1_fb", "timestamp_utc": t1, "instrument_id": a, "side": "SELL", "qty": 10.0, "price": 4040.0, "multiplier": 10.0, "fee": fee_fb_a, "leg_id": None, "spread_group_id": None},
-        {"fill_id": "f2", "timestamp_utc": t1, "instrument_id": b, "side": "BUY", "qty": 9.0, "price": 4050.0, "multiplier": 10.0, "fee": fee_open_b, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "f2", "timestamp_utc": t1, "instrument_id": b, "side": "BUY", "qty": 9.0, "price": p2_rec, "multiplier": 10.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
     ]
     tables = build_tables(
         fills, [(d0, c0), (d1, c1)], _CAP, {a: 10.0, b: 10.0},
@@ -822,8 +822,8 @@ def test_roll_close_fallback_flat_missing_eod_close_passes(tmp_path: Path, case:
         TABLE_SCHEMAS, slippage_rate=slip_rate, fill_sessions={"f0": d0, "f1_fb": d1, "f2": d1},
         fallback_fill_ids={"f1_fb"},
     )
-    exp_pnl0 = 4_000.0 - fee_open_a
-    exp_pnl1 = 4_500.0 - (fee_fb_a + fee_open_b)
+    exp_pnl0 = 10.0 * (4040.0 - p0_rec) * 10.0
+    exp_pnl1 = 9.0 * (4100.0 - p2_rec) * 10.0 - fee_fb_a
     assert [(r["session_date"], r["instrument_id"], r["qty"]) for r in tables["daily_positions"].to_pylist()] == [
         (d0, a, 10.0), (d1, b, 9.0),
     ]
@@ -831,10 +831,11 @@ def test_roll_close_fallback_flat_missing_eod_close_passes(tmp_path: Path, case:
     assert tables["equity"]["pnl"].to_pylist() == pytest.approx([exp_pnl0, exp_pnl1])
     if is_1h:
         c_d1 = [r for r in tables["costs"].to_pylist() if r["session_date"] == d1][0]
-        assert c_d1["commission"] == pytest.approx(fee_fb_a + fee_open_b)
-        assert c_d1["slippage"] == pytest.approx(10 * 4040.0 * 10.0 * slip_rate + 9 * 4050.0 * 10.0 * slip_rate)
+        assert c_d1["commission"] == pytest.approx(fee_fb_a)
+        # Roll close fallback f1_fb carries explicit zero-slippage policy; only regular fill f2 accrues slippage memo.
+        assert c_d1["slippage"] == pytest.approx(9 * 4050.0 * 10.0 * slip_rate)
     rec = _write_tables_record(tmp_path / f"rec_{case}", env, tables)
-    res = _imp(rec, env, allow_roll_close_fallback=True, weight_tolerance=1.0)
+    res = _imp(rec, env, allow_roll_close_fallback=True, slippage_rate=slip_rate, weight_tolerance=1.0)
     assert res.ok, res.error
     assert res.daily_net_pnl == pytest.approx({d0: exp_pnl0, d1: exp_pnl1})
 
@@ -2738,3 +2739,305 @@ def test_nere3239_r2_p1_1_close_liquidation_l2_cutoff_by_backend(
         backend_id=backend_id,
     )
     assert float(dev_df["price"].iloc[0]) == pytest.approx(exp_bid_after)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "fill_model", "slip_rate", "side", "recorded_px", "expect_ok"),
+    [
+        ("bar_open_buy_10bp_ok", "bar_open", 0.001, "BUY", 100.1, True),
+        ("bar_open_sell_10bp_ok", "bar_open", 0.001, "SELL", 99.9, True),
+        ("bar_buy_10bp_flat_ok", "bar", 0.001, "BUY", 100.1, True),
+        ("bar_sell_10bp_flat_ok", "bar", 0.001, "SELL", 99.9, True),
+        ("bar_open_subcent_ok", "bar_open", 0.000004, "BUY", 100.0004, True),
+        ("bar_open_zero_slip_tamper_rej", "bar_open", 0.001, "BUY", 100.0, False),
+        ("bar_zero_slip_tamper_rej", "bar", 0.001, "BUY", 100.0, False),
+        ("bar_open_subcent_tamper_rej", "bar_open", 0.000004, "BUY", 100.0003, False),
+        ("bar_open_1bp_tamper_rej", "bar_open", 0.001, "BUY", 100.11, False),
+        ("bar_1bp_tamper_flat_rej", "bar", 0.001, "BUY", 100.11, False),
+    ],
+)
+def test_nere3270_importer_three_step_flat_bar_and_tamper_matrix(
+    tmp_path: Path, case_id: str, fill_model: str, slip_rate: float, side: str, recorded_px: float, expect_ok: bool
+) -> None:
+    """NERE-3270 CE#2: flat bar O=H=L=C=100 passes 3-step unslip check; zero-slip, sub-cent, and 1bp tampers fail closed."""
+    day, cid = "2026-03-10", "BTCUSDT.BINANCE"
+    b_ovr = {(cid, f"{day}T00:00:00Z"): {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0}}
+    env = _build_crypto_4h_env(
+        tmp_path, days=(day,), instruments=(cid,), bar_overrides=b_ovr,
+        signal_rows=[{"timestamp_utc": f"{day}T00:00:00Z", "session_id": day, "instrument_id": cid, "target_weight": 0.02 if side == "BUY" else -0.02}],
+    )
+    cap, qty = 10_000.0, 2.0
+    signed = qty if side == "BUY" else -qty
+    pnl = signed * (100.0 - recorded_px)
+    rec = write_execution_record(
+        tmp_path / f"rec_{case_id}",
+        fills=pa.Table.from_pylist([{
+            "fill_id": "f-1", "timestamp_utc": pd.Timestamp(f"{day}T00:00:00Z"),
+            "instrument_id": cid, "side": side, "qty": qty, "price": recorded_px, "multiplier": 1.0,
+            "fee": 0.0, "leg_id": None, "spread_group_id": None,
+        }], schema=TABLE_SCHEMAS["fills"]),
+        daily_positions=pa.Table.from_pylist([{"session_date": day, "instrument_id": cid, "qty": signed}], schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([{"timestamp_utc": pd.Timestamp("2026-03-11T00:00:00Z"), "session_date": day, "equity": cap + pnl, "pnl": pnl}], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([{"session_date": day, "commission": 0.0, "slippage": abs(recorded_px - 100.0) * qty, "other": 0.0}], schema=TABLE_SCHEMAS["costs"]),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.NAUTILUS,
+        backend_version="1.231.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp = import_execution_record(
+        rec, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"], initial_capital=cap,
+        fill_model=fill_model, slippage_rate=slip_rate, weight_tolerance=0.05,
+    )
+    if expect_ok:
+        assert imp.ok, imp.error
+    else:
+        assert not imp.ok and imp.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+@pytest.mark.parametrize(
+    ("category", "apply_slip", "expect_ok"),
+    [
+        ("roll_fallback", False, True),
+        ("roll_fallback", True, False),
+        ("expiry", False, True),
+        ("expiry", True, False),
+        ("close_liq", False, True),
+        ("close_liq", True, False),
+        ("open_liq", False, True),
+        ("open_liq", True, False),
+    ],
+)
+def test_nere3270_zero_slippage_policy_for_special_categories(
+    tmp_path: Path, category: str, apply_slip: bool, expect_ok: bool
+) -> None:
+    """NERE-3270 CE#2/P1-3: roll fallback, expiry settlement, close/deferred liquidation enforce explicit zero-slippage."""
+    from types import SimpleNamespace
+    from tools.backtest_backends.importer import _BarRow, _check_fills_in_bars
+
+    slip = 0.001
+    t0 = int(pd.Timestamp("2026-03-10T00:00:00Z").value)
+    t1 = int(pd.Timestamp("2026-03-10T04:00:00Z").value)
+    t2 = int(pd.Timestamp("2026-03-10T08:00:00Z").value)
+    t_exp = int(pd.Timestamp("2026-03-10T23:59:59Z").value)
+    t_end = int(pd.Timestamp("2026-03-11T00:00:00Z").value)
+    day, cid = "2026-03-10", "SYN.BINANCE"
+    b0 = _BarRow(cid, t0, t1, day, 100.0, 100.0, 100.0, 100.0)
+    b1 = _BarRow(cid, t1, t2, day, 90.0, 90.0, 90.0, 90.0)
+    sess_segs = {day: [(t0, t_end)]}
+    exact_bars = {(cid, t0): b0}
+    inst_bars = [b0]
+
+    if category == "roll_fallback":
+        close_px = 100.0 * (1.0 - slip) if apply_slip else 100.0
+        rows = [
+            dict(fill_id="f-0", timestamp_utc=pd.Timestamp(t0, tz="UTC"), instrument_id=cid, side="BUY", qty=2.0, price=100.1, multiplier=1.0, fee=0.0),
+            dict(fill_id="f-1", timestamp_utc=pd.Timestamp(t1, tz="UTC"), instrument_id=cid, side="SELL", qty=2.0, price=close_px, multiplier=1.0, fee=0.0),
+        ]
+        rec = SimpleNamespace(metadata=SimpleNamespace(backend_id=BackendId.NAUTILUS), fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]))
+        kw = dict(allow_roll_close_fallback=True, signal_targets_by_ts={t1: {"SYN2.BINANCE": 0.5}}, product_roots={cid: "SYN", "SYN2.BINANCE": "SYN"})
+        exp_close_px = 100.0
+    elif category == "expiry":
+        close_px = 100.0 * (1.0 - slip) if apply_slip else 100.0
+        rows = [
+            dict(fill_id="f-0", timestamp_utc=pd.Timestamp(t0, tz="UTC"), instrument_id=cid, side="BUY", qty=2.0, price=100.1, multiplier=1.0, fee=0.0),
+            dict(fill_id="exp-1", timestamp_utc=pd.Timestamp(t_exp, tz="UTC"), instrument_id=cid, side="SELL", qty=2.0, price=close_px, multiplier=1.0, fee=0.0),
+        ]
+        rec = SimpleNamespace(metadata=SimpleNamespace(backend_id=BackendId.NAUTILUS), fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]))
+        kw = dict(expiries={cid: day})
+        exp_close_px = 100.0
+    elif category == "open_liq":
+        exact_bars = {(cid, t0): b0, (cid, t1): b1}
+        inst_bars = [b0, b1]
+        close_px = 90.0 * (1.0 - slip) if apply_slip else 90.0
+        rows = [
+            dict(fill_id="f-0", timestamp_utc=pd.Timestamp(t0, tz="UTC"), instrument_id=cid, side="BUY", qty=2.0, price=100.1, multiplier=1.0, fee=0.0),
+            dict(fill_id="liq-open-1", timestamp_utc=pd.Timestamp(t1, tz="UTC"), instrument_id=cid, side="SELL", qty=2.0, price=close_px, multiplier=1.0, fee=0.0),
+        ]
+        rec = SimpleNamespace(metadata=SimpleNamespace(backend_id=BackendId.NAUTILUS), fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]))
+        kw = dict(allow_close_liquidation=True)
+        exp_close_px = 90.0
+    else:
+        close_px = 100.0 * (1.0 - slip) if apply_slip else 100.0
+        rows = [
+            dict(fill_id="f-0", timestamp_utc=pd.Timestamp(t0, tz="UTC"), instrument_id=cid, side="BUY", qty=2.0, price=100.1, multiplier=1.0, fee=0.0),
+            dict(fill_id="liq-close-1", timestamp_utc=pd.Timestamp(t1, tz="UTC"), instrument_id=cid, side="SELL", qty=2.0, price=close_px, multiplier=1.0, fee=0.0),
+        ]
+        rec = SimpleNamespace(metadata=SimpleNamespace(backend_id=BackendId.NAUTILUS), fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]))
+        kw = dict(allow_close_liquidation=True)
+        exp_close_px = 100.0
+
+    if expect_ok:
+        matched, _ = _check_fills_in_bars(
+            rec, exact_bars, {cid: inst_bars}, sess_segs, price_eps=1e-9,
+            fill_model="bar_open", slippage_rate=slip, **kw,
+        )
+        assert len(matched) == 2 and matched[1]["price"] == pytest.approx(exp_close_px)
+    else:
+        with pytest.raises(importer_mod._CheckFailed) as exc_info:
+            _check_fills_in_bars(
+                rec, exact_bars, {cid: inst_bars}, sess_segs, price_eps=1e-9,
+                fill_model="bar_open", slippage_rate=slip, **kw,
+            )
+        assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+
+
+@pytest.mark.parametrize(
+    ("case_id", "exp_px", "book_bids", "expect_ok", "expect_l2_consumed"),
+    [
+        ("slipped_price_rejected_even_in_wide_bar", 99.9, ((100.0, 2.0),), False, False),
+        ("exact_zero_slip_l2_accepted", 100.0, ((100.0, 2.0),), True, True),
+        ("no_executable_l2_depth_falls_back_to_bar", 100.0, ((100.0, 1.0),), True, False),
+    ],
+)
+def test_nere3270_expiry_rejects_slipped_l2_price(
+    case_id: str, exp_px: float, book_bids: tuple[tuple[float, float], ...], expect_ok: bool, expect_l2_consumed: bool
+) -> None:
+    """NERE-3270 R1 P1-5: L2 expiry with sufficient depth enforces exact zero-slippage VWAP (no wide-bar bypass)."""
+    from types import SimpleNamespace as NS
+    from tools.backtest_backends.importer import _BarRow, _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+
+    cid, day = "SYN-20260105.BINANCE", "2026-01-05"
+    t0 = pd.Timestamp(day, tz="UTC").value
+    expiry = pd.Timestamp(f"{day}T23:59:59Z").value
+    end = expiry + 1_000_000_000
+    bar = _BarRow(cid, t0, end, day, low=95.0, high=105.0, close=100.0, open=100.0)
+    book = _L2BookSnapshot(t0, 1, bids=book_bids, asks=((100.0, 2.0),))
+    fills = [
+        dict(fill_id=fid, timestamp_utc=pd.Timestamp(ts, tz="UTC"), instrument_id=cid,
+             side=side, qty=2.0, price=px, multiplier=1.0, fee=0.0)
+        for fid, ts, side, px in [("f-0", t0, "BUY", 100.1), ("exp-1", expiry, "SELL", exp_px)]
+    ]
+    rec = NS(metadata=NS(backend_id=BackendId.NAUTILUS), fills=pa.Table.from_pylist(fills, schema=TABLE_SCHEMAS["fills"]))
+    if expect_ok:
+        matched, _ = _check_fills_in_bars(
+            rec, {(cid, t0): bar}, {cid: [bar]}, {day: [(t0, end)]}, price_eps=1e-9,
+            fill_model="l2_orderbook", slippage_rate=0.001, expiries={cid: day}, l2_books={cid: [book]},
+        )
+        assert matched[1]["l2_consumed"] is expect_l2_consumed, case_id
+    else:
+        with pytest.raises(_CheckFailed) as exc_info:
+            _check_fills_in_bars(
+                rec, {(cid, t0): bar}, {cid: [bar]}, {day: [(t0, end)]}, price_eps=1e-9,
+                fill_model="l2_orderbook", slippage_rate=0.001, expiries={cid: day}, l2_books={cid: [book]},
+            )
+        assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE, case_id
+
+
+@pytest.mark.parametrize(
+    ("backend_id", "strategy_source_sha256", "recorded_px", "expect_ok"),
+    [
+        # Quadrant 1: Nautilus default signal strategy (no strategy_source_sha256) -> latest book only
+        (BackendId.NAUTILUS, None, 101.0 * 1.001, False),
+        (BackendId.NAUTILUS, "   ", 101.0 * 1.001, False),
+        (BackendId.NAUTILUS, None, 100.0 * 1.001, True),
+        # Quadrant 2: Nautilus native strategy (non-empty strategy_source_sha256) -> causal same-avail stepping
+        (BackendId.NAUTILUS, "a" * 64, 101.0 * 1.001, True),
+        (BackendId.NAUTILUS, "a" * 64, 100.0 * 1.001, True),
+        (BackendId.NAUTILUS, "a" * 64, 102.0 * 1.001, False),
+        # Quadrant 3: crypto_perp_native without strategy_source_sha256 -> latest book only
+        (BackendId.CRYPTO_PERP_NATIVE, None, 101.0 * 1.001, False),
+        (BackendId.CRYPTO_PERP_NATIVE, None, 100.0 * 1.001, True),
+        # Quadrant 4: crypto_perp_native with non-empty strategy_source_sha256 -> still latest book only
+        (BackendId.CRYPTO_PERP_NATIVE, "a" * 64, 101.0 * 1.001, False),
+        (BackendId.CRYPTO_PERP_NATIVE, "a" * 64, 100.0 * 1.001, True),
+    ],
+    ids=[
+        "nautilus_default_rejects_early_book",
+        "nautilus_blank_sha_rejects_early_book",
+        "nautilus_default_accepts_latest_book",
+        "nautilus_native_accepts_first_same_avail_book",
+        "nautilus_native_accepts_second_same_avail_book",
+        "nautilus_native_rejects_tampered_price",
+        "crypto_perp_none_sha_rejects_early_book",
+        "crypto_perp_none_sha_accepts_latest_book",
+        "crypto_perp_nonempty_sha_rejects_early_book",
+        "crypto_perp_nonempty_sha_accepts_latest_book",
+    ],
+)
+def test_nere3270_same_availability_l2_sequence_check(
+    backend_id: BackendId, strategy_source_sha256: str | None, recorded_px: float, expect_ok: bool,
+) -> None:
+    """NERE-3270 R1/R2/R3 P1-1: only Nautilus native strategies (non-empty strategy_source_sha256) step same-avail_ns L2."""
+    from tools.backtest_backends.importer import _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+
+    cid, day = "SYN.BINANCE", "2026-01-05"
+    t0 = pd.Timestamp(day, tz="UTC").value
+    t1 = t0 + 10_000_000_000
+    t2 = t0 + 20_000_000_000
+    end = t0 + 86_400_000_000_000
+    books = [
+        _L2BookSnapshot(t0, 1, bids=((99.0, 5.0),), asks=((100.0, 5.0),), avail_ns=t0),
+        _L2BookSnapshot(t1, 2, bids=((99.0, 5.0),), asks=((101.0, 5.0),), avail_ns=t2),
+        _L2BookSnapshot(t2, 3, bids=((99.0, 5.0),), asks=((100.0, 5.0),), avail_ns=t2),
+    ]
+    fills = [dict(
+        fill_id="f-0", timestamp_utc=pd.Timestamp(t2, tz="UTC"), instrument_id=cid,
+        side="BUY", qty=2.0, price=recorded_px, multiplier=1.0, fee=0.0,
+    )]
+    rec = SimpleNamespace(
+        metadata=SimpleNamespace(backend_id=backend_id, strategy_source_sha256=strategy_source_sha256),
+        fills=pa.Table.from_pylist(fills, schema=TABLE_SCHEMAS["fills"]),
+    )
+    if expect_ok:
+        matched, _ = _check_fills_in_bars(
+            rec, {}, {}, {day: [(t0, end)]}, price_eps=1e-9,
+            fill_model="l2_orderbook", slippage_rate=0.001, l2_books={cid: books},
+        )
+        assert len(matched) == 1 and matched[0]["price"] == pytest.approx(recorded_px)
+    else:
+        with pytest.raises(_CheckFailed) as exc_info:
+            _check_fills_in_bars(
+                rec, {}, {}, {day: [(t0, end)]}, price_eps=1e-9,
+                fill_model="l2_orderbook", slippage_rate=0.001, l2_books={cid: books},
+            )
+        assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+
+
+@pytest.mark.parametrize(
+    ("case_id", "fill_model", "liq_qty", "liq_px", "expect_rem"),
+    [
+        ("partial_l2_ok", "l2_orderbook", 400.0, 90.0, 500.0),
+        ("partial_bar_open_ok", "bar_open", 400.0, 90.0, 500.0),
+        ("partial_l2_slipped_rejected", "l2_orderbook", 400.0, 89.91, None),
+        ("partial_l2_exceeds_depth_rejected", "l2_orderbook", 450.0, 90.0, None),
+        ("partial_bar_open_overshoot_rejected", "bar_open", 950.0, 90.0, None),
+    ],
+)
+def test_nere3270_deferred_liquidation_accepts_partial_l2_fill(
+    case_id: str, fill_model: str, liq_qty: float, liq_px: float, expect_rem: float | None
+) -> None:
+    """NERE-3270 R2 P1-2 (I6): liq-open- accepts valid partial reducing IOC fills while enforcing zero-slippage & bounds."""
+    from tools.backtest_backends.importer import _BarRow, _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+
+    cid, day = "SYN.BINANCE", "2026-01-05"
+    t0 = pd.Timestamp(day, tz="UTC").value
+    t1 = t0 + 60_000_000_000
+    t2 = t1 + 60_000_000_000
+    books = [
+        _L2BookSnapshot(t0, 1, bids=((99.0, 900.0),), asks=((100.0, 900.0),)),
+        _L2BookSnapshot(t1, 2, bids=((90.0, 400.0),), asks=((91.0, 400.0),)),
+    ]
+    b0 = _BarRow(cid, t0, t1, day, 100.0, 100.0, 100.0, 100.0)
+    b1 = _BarRow(cid, t1, t2, day, 90.0, 90.0, 90.0, 90.0)
+    rows = [
+        dict(fill_id=fid, timestamp_utc=pd.Timestamp(ts, tz="UTC"), instrument_id=cid,
+             side=side, qty=qty, price=px, multiplier=10.0, fee=0.0)
+        for fid, ts, side, qty, px in [
+            ("f-0", t0, "BUY", 900.0, 100.1), ("liq-open-1", t1, "SELL", liq_qty, liq_px),
+        ]
+    ]
+    rec = SimpleNamespace(
+        metadata=SimpleNamespace(backend_id=BackendId.NAUTILUS),
+        fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]),
+    )
+    kw = dict(
+        price_eps=1e-9, fill_model=fill_model, slippage_rate=0.001, allow_close_liquidation=True,
+        l2_books={cid: books} if fill_model == "l2_orderbook" else None,
+    )
+    if expect_rem is not None:
+        matched, _ = _check_fills_in_bars(rec, {(cid, t0): b0, (cid, t1): b1}, {cid: [b0, b1]}, {day: [(t0, t2)]}, **kw)
+        assert sum(fill["signed_qty"] for fill in matched) == pytest.approx(expect_rem), case_id
+    else:
+        with pytest.raises(_CheckFailed) as exc_info:
+            _check_fills_in_bars(rec, {(cid, t0): b0, (cid, t1): b1}, {cid: [b0, b1]}, {day: [(t0, t2)]}, **kw)
+        assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE, case_id

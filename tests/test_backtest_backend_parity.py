@@ -885,6 +885,7 @@ def _assert_dual_backend_parity_with_paths(
     *,
     initial_capital: float = PARITY_INITIAL_CAPITAL,
     check_commission: bool = False,
+    slippage_rate: float = 0.0,
 ) -> pd.DataFrame:
     nau_rec, vbt_rec = recs["nautilus"], recs["vectorbt_native"]
     nau_fills = (
@@ -908,10 +909,17 @@ def _assert_dual_backend_parity_with_paths(
         assert str(nf["instrument_id"]) == str(vf["instrument_id"])
         assert str(nf["side"]).lower() == str(vf["side"]).lower()
         assert float(nf["qty"]) == pytest.approx(float(vf["qty"]), rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
-        assert float(nf["price"]) == pytest.approx(float(vf["price"]), rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
         assert float(nf["multiplier"]) == pytest.approx(float(vf["multiplier"]), rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
-        # Both backends fold slippage into fills.fee (importer.py:531-537).
-        assert float(nf["fee"]) == pytest.approx(float(vf["fee"]), rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
+        if slippage_rate > 0.0:
+            # Nautilus applies unified 3-step slippage (price = raw * (1 +/- s), pure commission in fills.fee);
+            # vectorbt_native futures ledger keeps raw price and folds slippage into fills.fee.
+            exp_nau_px = float(vf["price"]) * (1.0 + slippage_rate if str(nf["side"]).lower() == "buy" else 1.0 - slippage_rate)
+            assert float(nf["price"]) == pytest.approx(exp_nau_px, rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
+            exp_slip = abs(exp_nau_px - float(vf["price"])) * float(vf["qty"]) * float(vf["multiplier"])
+            assert float(nf["fee"]) + exp_slip == pytest.approx(float(vf["fee"]), rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
+        else:
+            assert float(nf["price"]) == pytest.approx(float(vf["price"]), rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
+            assert float(nf["fee"]) == pytest.approx(float(vf["fee"]), rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
 
     nau_bars = _rebuild_nautilus_bars(
         _artifact_path(results["nautilus"], "execution_record"),
@@ -953,7 +961,12 @@ def _assert_dual_backend_parity_with_paths(
         )
 
     if check_commission:
-        assert nc_df["commission"].tolist() == pytest.approx(vc_df["commission"].tolist(), rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
+        if slippage_rate > 0.0:
+            assert (nc_df["commission"] + nc_df["slippage"]).tolist() == pytest.approx(
+                vc_df["commission"].tolist(), rel=PARITY_EQUITY_REL_TOL, abs=1e-9
+            )
+        else:
+            assert nc_df["commission"].tolist() == pytest.approx(vc_df["commission"].tolist(), rel=PARITY_EQUITY_REL_TOL, abs=1e-9)
     return nau_bars
 
 
@@ -1307,7 +1320,7 @@ def test_d8_slippage_bar_parity(
     )
     assert _runner_log(results["nautilus"])["rejected_orders"] == []
     nau_bars = _assert_dual_backend_parity_with_paths(
-        results, recs, snap_manifest, frequency, check_commission=True
+        results, recs, snap_manifest, frequency, check_commission=True, slippage_rate=slippage_rate
     )
     expected_slip = [
         slippage_rate * expected_qty * 3400.0 * RB_MULTIPLIER,
@@ -1319,11 +1332,18 @@ def test_d8_slippage_bar_parity(
         cdf = recs[backend].costs.to_pandas().sort_values("session_date").reset_index(drop=True)
         assert cdf["session_date"].tolist() == days
         assert cdf["slippage"].tolist() == pytest.approx(expected_slip, rel=PARITY_EQUITY_REL_TOL, abs=1e-12)
-        assert cdf["commission"].tolist() == pytest.approx(expected_slip, rel=PARITY_EQUITY_REL_TOL, abs=1e-12)
         fdf = recs[backend].fills.to_pandas().sort_values("timestamp_utc").reset_index(drop=True)
-        assert fdf["price"].tolist() == [3400.0, 3420.0]
         assert fdf["qty"].tolist() == [expected_qty, expected_qty]
-        assert fdf["fee"].tolist() == pytest.approx(expected_slip, rel=PARITY_EQUITY_REL_TOL, abs=1e-12)
+        if backend == "nautilus":
+            assert cdf["commission"].tolist() == pytest.approx([0.0, 0.0], abs=1e-12)
+            assert fdf["price"].tolist() == pytest.approx(
+                [3400.0 * (1.0 + slippage_rate), 3420.0 * (1.0 - slippage_rate)], abs=1e-12
+            )
+            assert fdf["fee"].tolist() == pytest.approx([0.0, 0.0], abs=1e-12)
+        else:
+            assert cdf["commission"].tolist() == pytest.approx(expected_slip, rel=PARITY_EQUITY_REL_TOL, abs=1e-12)
+            assert fdf["price"].tolist() == [3400.0, 3420.0]
+            assert fdf["fee"].tolist() == pytest.approx(expected_slip, rel=PARITY_EQUITY_REL_TOL, abs=1e-12)
     expected_eod = [
         PARITY_INITIAL_CAPITAL + expected_qty * 20.0 * RB_MULTIPLIER - expected_slip[0],
         PARITY_INITIAL_CAPITAL + expected_qty * 20.0 * RB_MULTIPLIER - expected_slip[0] - expected_slip[1],
@@ -1629,13 +1649,17 @@ def test_d11_insufficient_margin_clip_bar_parity(
     )
     assert _runner_log(results["nautilus"])["rejected_orders"] == []
     nau_bars = _assert_dual_backend_parity_with_paths(
-        results, recs, snap_manifest, frequency, check_commission=True
+        results, recs, snap_manifest, frequency, check_commission=True, slippage_rate=0.001
     )
     # Requested floor(1.5*1_000_000/0.1/34_000 / 3)*3 = 441 lots -> req margin 1_499_400 + slip 14_994.
     # scale = 1_000_000 / 1_514_394 -> floor(441 * scale / 3) * 3 = 291 lots (margin 989_400, slip 9_894).
-    want = [(ts[0], "RB2605.SHFE", "buy", 291.0, 3400.0), (ts[1], "RB2605.SHFE", "sell", 291.0, 3420.0)]
-    for backend in ("vectorbt_native", "nautilus"):
-        assert _extract_fills(recs[backend]) == want
+    want_vbt = [(ts[0], "RB2605.SHFE", "buy", 291.0, 3400.0), (ts[1], "RB2605.SHFE", "sell", 291.0, 3420.0)]
+    want_nau = [
+        (ts[0], "RB2605.SHFE", "buy", 291.0, 3400.0 * 1.001),
+        (ts[1], "RB2605.SHFE", "sell", 291.0, 3420.0 * 0.999),
+    ]
+    assert _extract_fills(recs["vectorbt_native"]) == want_vbt
+    assert _extract_fills(recs["nautilus"]) == want_nau
     expected_eod = [
         1_000_000.0 + 291.0 * 20.0 * RB_MULTIPLIER - 291.0 * 3400.0 * RB_MULTIPLIER * 0.001,
         1_000_000.0 + 291.0 * 20.0 * RB_MULTIPLIER - 291.0 * (3400.0 + 3420.0) * RB_MULTIPLIER * 0.001,

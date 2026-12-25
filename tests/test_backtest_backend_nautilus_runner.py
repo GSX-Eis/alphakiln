@@ -737,31 +737,37 @@ def _run_cloned_subcent_job(staged_job: Path, tmp_path: Path, *, slippage_rate: 
 
 @pytest.mark.slow
 def test_subcent_slippage_reduces_equity(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
-    """A6/I5: sub-cent slippage deducts exact amount from equity matching costs.slippage."""
+    """A6/I5: sub-cent slippage adjusts fill price via 3-step contract and deducts exact amount from equity."""
     a = _run_subcent_case(tmp_path / "base", _base, fee_open=0.0)
     b = _run_subcent_case(tmp_path / "slip", _base, fee_open=0.0, slippage_rate=0.000004)
-    assert a.fills["price"].to_pylist() == b.fills["price"].to_pylist() == [100.0]
-    assert b.costs["slippage"].to_pylist() == pytest.approx([0.004])
-    assert a.equity["equity"][0].as_py() - b.equity["equity"][0].as_py() == pytest.approx(0.004)
+    assert a.fills["price"].to_pylist() == pytest.approx([100.0])
+    assert b.fills["price"].to_pylist() == pytest.approx([100.0 * (1.0 + 0.000004)], abs=1e-12)
+    assert b.fills["fee"].to_pylist() == pytest.approx([0.0], abs=1e-12)
+    assert b.costs["commission"].to_pylist() == pytest.approx([0.0], abs=1e-12)
+    assert b.costs["slippage"].to_pylist() == pytest.approx([0.004], abs=1e-9)
+    assert a.equity["equity"][0].as_py() - b.equity["equity"][0].as_py() == pytest.approx(0.004, abs=1e-9)
 
 
 @pytest.mark.slow
 def test_subcent_slippage_with_subcent_commission(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
     a = _run_subcent_case(tmp_path / "base", _base, fee_open=0.004)
     b = _run_subcent_case(tmp_path / "slip", _base, fee_open=0.004, slippage_rate=0.000004)
-    assert a.fills["price"].to_pylist() == b.fills["price"].to_pylist() == [100.0]
-    assert b.costs["slippage"].to_pylist() == pytest.approx([0.004])
+    assert a.fills["price"].to_pylist() == pytest.approx([100.0])
+    assert b.fills["price"].to_pylist() == pytest.approx([100.0 * (1.0 + 0.000004)], abs=1e-12)
+    assert b.fills["fee"].to_pylist() == pytest.approx([0.004], abs=1e-12)
+    assert b.costs["commission"].to_pylist() == pytest.approx([0.004], abs=1e-12)
+    assert b.costs["slippage"].to_pylist() == pytest.approx([0.004], abs=1e-9)
     drop = a.equity["equity"][0].as_py() - b.equity["equity"][0].as_py()
     assert drop == pytest.approx(0.004, abs=1e-9)
 
 
 def test_subcent_slippage_and_commission_single_run(tmp_path: Path, _subcent_fee_job: Path) -> None:
     rec = _run_cloned_subcent_job(_subcent_fee_job, tmp_path, slippage_rate=0.000004)
-    assert rec.fills["price"].to_pylist() == [100.0]
+    assert rec.fills["price"].to_pylist() == pytest.approx([100.0 * (1.0 + 0.000004)], abs=1e-12)
     assert rec.costs["slippage"].to_pylist() == pytest.approx([0.004], abs=1e-9)
-    assert rec.fills["fee"].to_pylist() == pytest.approx([0.008], abs=1e-9)
-    assert rec.costs["commission"].to_pylist() == pytest.approx([0.008], abs=1e-9)
-    # _run_case uses initial_capital=100_000.0 -> 100_000.0 - (0.004 + 0.004) = 99999.992
+    assert rec.fills["fee"].to_pylist() == pytest.approx([0.004], abs=1e-9)
+    assert rec.costs["commission"].to_pylist() == pytest.approx([0.004], abs=1e-9)
+    # _run_case uses initial_capital=100_000.0 -> 100_000.0 - 0.004 (slip via price) - 0.004 (pure comm) = 99999.992
     assert rec.equity["equity"][0].as_py() == pytest.approx(99999.992, abs=1e-9)
 
 
@@ -963,8 +969,13 @@ def test_b4_close_liquidation_matches_simulator(tmp_path: Path, _b4_b6_job: Path
     assert diag["rejected_orders"] == run_log["rejected_orders"]
 
 
-def test_b5_liquidation_deferred_across_limit_down(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
-    """B5/B10 (I6): limit-down breach defers liquidation across locked bar to first tradable open."""
+@pytest.mark.parametrize("slippage_rate", [0.0, 0.001])
+def test_b5_liquidation_deferred_across_limit_down(
+    tmp_path: Path, _base: tuple[Any, Any, Path], slippage_rate: float
+) -> None:
+    """B5/B10 (I6): limit-down breach defers liquidation across locked bar to first tradable open with zero slippage."""
+    from tools.backtest_backends.importer import import_execution_record
+
     cal = _base[1].calendar
     term = lambda d: pd.Timestamp(cal.bar_grid("1h", d, d, view="ETH", bucket_strategy="segment_anchored")["timestamp_utc"].iloc[-1]).tz_convert("UTC")
     t0, t0_end = _seg_start(_base, "2026-01-05", 0), term("2026-01-05")
@@ -972,7 +983,7 @@ def test_b5_liquidation_deferred_across_limit_down(tmp_path: Path, _base: tuple[
     t2 = _seg_start(_base, "2026-01-07", 0)
     # Day 1: prev_close=100, lower=95 -> open 100 (900 lots), close 95 limit-down (equity 55k < 68.4k, deferred).
     # Day 2: prev_close=95, lower=91 -> open/close 91 limit-down (stays 900).
-    # Day 3: prev_close=91, lower=87 -> open 90 tradable -> deferred liquidation executes at 90.
+    # Day 3: prev_close=91, lower=87 -> open 90 tradable -> deferred liquidation executes at 90 (zero slippage).
     job_dir = _stage_custom_job(
         tmp_path / "stage", _base,
         [_bar(t0, o=100.0, c=95.0), _bar(t0_end, o=95.0, c=95.0),
@@ -981,16 +992,36 @@ def test_b5_liquidation_deferred_across_limit_down(tmp_path: Path, _base: tuple[
         [_sig(t0, 0.9, "RB2605.SHFE", sess="2026-01-05")],
         start_date="2026-01-05", end_date="2026-01-07",
     )
+    spec_path = job_dir / "run_spec.json"
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    spec_path.write_text(json.dumps({**spec, "slippage_rate": slippage_rate}), encoding="utf-8")
     proc = subprocess.run([_nautilus_python(), str(_RUNNER_PATH), "--job", str(job_dir)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    rec = read_execution_record(tmp_path / "stage" / "exec" / "execution_record")
+    rec_dir = tmp_path / "stage" / "exec" / "execution_record"
+    rec = read_execution_record(rec_dir)
     pos_by_sess = _assert_i6_conservation(rec)
     assert pos_by_sess["2026-01-05"] == {"RB2605.SHFE": 900.0}
     assert pos_by_sess["2026-01-06"] == {"RB2605.SHFE": 900.0}
     assert pos_by_sess["2026-01-07"] == {}
     fills = rec.fills.to_pylist()
     assert len(fills) == 2 and fills[1]["side"] == "SELL" and fills[1]["price"] == 90.0 and fills[1]["timestamp_utc"] == t2
+    assert fills[1]["fill_id"].startswith("liq-open-")
     assert not fills[0]["fill_id"].startswith("liq-close-") and not fills[1]["fill_id"].startswith("liq-close-")
+    assert rec.fills["price"].to_pylist() == pytest.approx([100.0 * (1.0 + slippage_rate), 90.0])
+    assert rec.costs["slippage"].to_pylist() == pytest.approx([900 * 100 * 10 * slippage_rate, 0.0, 0.0])
+    with duckdb.connect(str(tmp_path / "stage" / "market.duckdb"), read_only=True) as conn:
+        slot = build_cn_futures_slot(
+            conn, product_root="RB", start="2026-01-05", end="2026-01-07",
+            slot_id=_base[1].slot_id, currency="CNY", view="ETH",
+        )
+    imp = import_execution_record(
+        rec_dir, signal_pack=tmp_path / "stage" / "signal_pack", snapshot_manifest=job_dir / "snapshot",
+        market_db=_base[0].db_id, data_bindings={"market_dbs": {_base[0].db_id: str(tmp_path / "stage" / "market.duckdb")}},
+        slot=slot, execution_dir=tmp_path / "imp", initial_capital=100_000.0, fill_model="bar_open",
+        slippage_rate=slippage_rate, allow_close_liquidation=True,
+        target_weight_basis="margin", margin_rates={"RB2605.SHFE": 0.1}, weight_tolerance=0.05,
+    )
+    assert imp.ok, imp.error
 
 
 @pytest.mark.parametrize("policy", ["record", "raise"])
@@ -2483,8 +2514,8 @@ def test_r1_p0_6_native_chase_cannot_trade_delisted_leg(tmp_path: Path, _base: t
     assert not _review_fills(res)
 
 
-def test_r1_p1_1_native_l2_prunes_to_bounded_event_window(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
-    """NERE-3174 Gate1-R1 P1-1 (C4): native strategy L2 loading prunes 1000 snapshots to bounded event timestamps."""
+def test_r1_p1_1_native_l2_emits_full_verified_window(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3270 (C4/I1): native strategy streams all L2 snapshots inside verified window and drops out-of-window rows."""
     books = [_review_book(_R1_SYN, _R1_T0 + pd.Timedelta(seconds=i), i + 1) for i in range(1000)]
     books.append(_review_book(_R1_SYN2, _R1_T0, 1))
     res, exec_dir, _ = _review_run(
@@ -2494,7 +2525,8 @@ def test_r1_p1_1_native_l2_prunes_to_bounded_event_window(tmp_path: Path, _base:
     )
     assert res.ok, res.stderr
     log = json.loads((exec_dir / "job" / "runner.log").read_text(encoding="utf-8"))
-    assert log["l2_enabled"] is True and log["l2_snapshots_loaded"] == 2
+    assert log["l2_enabled"] is True and log["l2_snapshots_loaded"] == 1001
+    assert log["runner_contract_version"] == 2
 
 
 def test_r1_p1_2_bar_open_does_not_consume_aux_book_and_bar_close_fails_closed(
@@ -2609,4 +2641,382 @@ def test_expiry_l2_fill_ignores_post_expiry_book(
     expiry = _review_fills(res)[-1]
     assert (expiry["side"], expiry["qty"], expiry["price"]) == ("SELL", 3.0, 97.0)
     assert expiry["timestamp_utc"] == t2 - pd.Timedelta(seconds=1)
+
+
+def test_nere3270_three_step_slippage_exact_arithmetic_and_flat_bar_importer(
+    tmp_path: Path, _base: tuple[Any, Any, Path]
+) -> None:
+    """NERE-3270 CE#1+#2: BUY/SELL 10bp on flat bar O=H=L=C=100 yields 100.1/99.9, slip=2.0 (not 2.002), passes importer."""
+    from tools.backtest_backends.importer import ImportCheckId, import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    cid = "SYN-202605.BINANCE"
+    spec = InstrumentSpec(
+        cid, "futures", "USDT", contract_multiplier=10.0, qty_step=1.0, venue="BINANCE",
+        instrument_kind="dated_futures", settlement_currency="USDT", product_root="SYN",
+    )
+    t0, t1 = _R1_T0, _R1_T1
+    rule = dict(fee_mode="notional_rate", fee_open=0.0005, fee_close=0.0005, fee_close_today=0.001, margin_rate=0.2, tick_size=0.01)
+    rules = dict(
+        schema_version="execution_rules.v1", price_limit_model={"enabled": False},
+        defaults={"dated_futures": rule}, products={}, contracts={}, fill_model={"kind": "bar_open"},
+    )
+    # initial_capital=10_000, mult=10, px=100 -> tw=0.20 => qty=2 lots BUY at t0, then tw=0.0 => qty=2 lots SELL at t1 (same session -> close_today!).
+    res, exec_dir, ctx = _build_utc_nautilus_case(
+        tmp_path / "run", _base[2], specs={cid: spec},
+        bar_rows=[_bar(t0, cid, o=100.0, c=100.0), _bar(t1, cid, o=100.0, c=100.0)],
+        signal_rows=[_sig(t0, 0.2, cid), _sig(t1, 0.0, cid)],
+        rules_payload=rules, end_date="2026-01-05", run_spec_extra={"slippage_rate": 0.001},
+    )
+    assert res.ok, res.stderr
+    rec = read_execution_record(res.record_dir)
+    fills = rec.fills.to_pylist()
+    assert [(f["side"], f["qty"]) for f in fills] == [("BUY", 2.0), ("SELL", 2.0)]
+    assert [f["price"] for f in fills] == pytest.approx([100.1, 99.9], abs=1e-12)
+    # Pure commission on settled price with CN close_today split preserved (open 5bp on 100.1, close_today 10bp on 99.9).
+    exp_fee_buy = 2.0 * 100.1 * 10.0 * 0.0005
+    exp_fee_sell = 2.0 * 99.9 * 10.0 * 0.001
+    assert [f["fee"] for f in fills] == pytest.approx([exp_fee_buy, exp_fee_sell], abs=1e-12)
+    costs = rec.costs.to_pylist()
+    assert costs[0]["commission"] == pytest.approx(exp_fee_buy + exp_fee_sell, abs=1e-12)
+    # Exact 2.0 + 2.0 = 4.0 (never 2.002 + 1.998 distortion, never double-deducted).
+    assert costs[0]["slippage"] == pytest.approx(4.0, abs=1e-12)
+    assert rec.equity["equity"][0].as_py() == pytest.approx(10_000.0 - 4.0 - exp_fee_buy - exp_fee_sell, abs=1e-9)
+
+    imp_ok = import_execution_record(
+        res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
+        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_ok",
+        initial_capital=10_000.0, fill_model="bar_open", slippage_rate=0.001, weight_tolerance=0.05,
+    )
+    assert imp_ok.ok, imp_ok.error
+    # Zero slippage on importer fails closed when record has 10bp slippage on flat bar.
+    imp_no_slip = import_execution_record(
+        res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
+        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_no_slip",
+        initial_capital=10_000.0, fill_model="bar_open", slippage_rate=0.0, weight_tolerance=0.05,
+    )
+    assert not imp_no_slip.ok and imp_no_slip.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+@pytest.mark.parametrize("delta", [0.0, 50.0], ids=["zero_gap", "gap_plus_50"])
+def test_nere3270_futures_roll_gap_invariance_with_slippage_i3(
+    tmp_path: Path, _base: tuple[Any, Any, Path], delta: float
+) -> None:
+    """NERE-3270 CE#3 (I3): non-zero futures roll gap delta=+50 causes zero spurious PnL jump under 3-step slippage."""
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    a, b = "SYN2605.BINANCE", "SYN2610.BINANCE"
+    specs = {
+        c: InstrumentSpec(
+            c, "futures", "USDT", contract_multiplier=10.0, qty_step=1.0, venue="BINANCE",
+            instrument_kind="dated_futures", settlement_currency="USDT", product_root="SYN",
+        )
+        for c in (a, b)
+    }
+    t0, t1 = _R1_T0, _R1_T2
+    slip = 0.001
+    p_a, p_b = 100.0, 100.0 + delta
+    rule = dict(fee_mode="per_lot", fee_open=0.0, fee_close=0.0, fee_close_today=0.0, margin_rate=0.2, tick_size=0.01)
+    rules = dict(
+        schema_version="execution_rules.v1", price_limit_model={"enabled": False},
+        defaults={"dated_futures": rule}, products={}, contracts={}, fill_model={"kind": "bar_open"},
+    )
+    # initial_capital=10_000, mult=10: tw_a=0.20 -> 2 lots A on day 0; roll to 2 lots B on day 1.
+    tw_b = (2.0 * p_b * 10.0) / 10_000.0 + 0.01
+    res, _, ctx = _build_utc_nautilus_case(
+        tmp_path, _base[2], specs=specs,
+        bar_rows=[
+            _bar(t0, a, o=p_a, c=p_a), _bar(t0, b, o=p_b, c=p_b),
+            _bar(t1, a, o=p_a, c=p_a), _bar(t1, b, o=p_b, c=p_b),
+        ],
+        signal_rows=[
+            _sig(t0, 0.2, a, "2026-01-05"), _sig(t0, 0.0, b, "2026-01-05"),
+            _sig(t1, 0.0, a, "2026-01-06"), _sig(t1, tw_b, b, "2026-01-06"),
+        ],
+        rules_payload=rules, end_date="2026-01-06", run_spec_extra={"slippage_rate": slip},
+    )
+    assert res.ok, res.stderr
+    rec = read_execution_record(res.record_dir)
+    imp = import_execution_record(
+        res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
+        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp",
+        initial_capital=10_000.0, fill_model="bar_open", slippage_rate=slip, weight_tolerance=0.05,
+    )
+    assert imp.ok, imp.error
+
+    fills = rec.fills.to_pylist()
+    assert [(f["instrument_id"], f["side"], f["qty"]) for f in fills] == [(a, "BUY", 2.0), (a, "SELL", 2.0), (b, "BUY", 2.0)]
+    assert [f["price"] for f in fills] == pytest.approx([p_a * (1.0 + slip), p_a * (1.0 - slip), p_b * (1.0 + slip)], abs=1e-12)
+    slip_a = 2.0 * p_a * 10.0 * slip
+    slip_b = 2.0 * p_b * 10.0 * slip
+    assert rec.costs["slippage"].to_pylist() == pytest.approx([slip_a, slip_a + slip_b], abs=1e-12)
+    assert rec.costs["commission"].to_pylist() == pytest.approx([0.0, 0.0], abs=1e-12)
+    # Day 1 PnL equals strictly -(slip_a + slip_b) with ZERO spurious roll-gap jump regardless of delta.
+    assert rec.equity["pnl"].to_pylist() == pytest.approx([-slip_a, -(slip_a + slip_b)], abs=1e-9)
+    assert rec.equity["pnl"][1].as_py() + (slip_a + slip_b) == pytest.approx(0.0, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("inject_oob_and_perturb", "shared_availability"),
+    [(False, False), (True, False), (False, True)],
+    ids=["clean_window", "perturbed_future_and_oob", "shared_availability"],
+)
+def test_nere3270_native_l2_intraday_window_and_prefix_invariance_i1(
+    tmp_path: Path, _base: tuple[Any, Any, Path], monkeypatch: pytest.MonkeyPatch,
+    inject_oob_and_perturb: bool, shared_availability: bool,
+) -> None:
+    """NERE-3270 CE#4 (I1): native strategy gets full intraday L2 in window, zero out-of-window leaks, prefix-invariant fills."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from tools.backtest_backends.importer import import_execution_record
+    from tools.backtest_backends.nautilus import adapter as na
+
+    sroot = tmp_path / "strategies"
+    sroot.mkdir()
+    (sroot / "intraday_l2.py").write_text(
+        "from nautilus_trader.model import enums as ne\n"
+        "from nautilus_trader.trading.strategy import Strategy, StrategyConfig\n"
+        "class IntradayL2Strategy(Strategy):\n"
+        "    def __init__(self, ctx, params):\n"
+        "        super().__init__(StrategyConfig())\n"
+        "        self._c, self._p = ctx, params\n"
+        "        self._cid = params['contract']\n"
+        "        self._trigger_ns = int(params['trigger_ns'])\n"
+        "        self._win_lo, self._win_hi = int(params['win_lo']), int(params['win_hi'])\n"
+        "        self._sent = False\n"
+        "        self.runtime_error = None\n"
+        "    def on_start(self):\n"
+        "        self.subscribe_order_book_deltas(self._c['c2id'][self._cid], ne.BookType.L2_MBP)\n"
+        "    def on_order_book_deltas(self, deltas):\n"
+        "        ts = int(deltas.ts_init)\n"
+        "        if not (self._win_lo <= ts < self._win_hi):\n"
+        "            self.runtime_error = f'out_of_window_l2:{ts}'\n"
+        "            raise RuntimeError(self.runtime_error)\n"
+        "        if not self._sent and ts == self._trigger_ns:\n"
+        "            self._sent = True\n"
+        "            o = self.order_factory.market(self._c['c2id'][self._cid], ne.OrderSide.BUY, self._c['make_qty'](self._cid, 2.0), ne.TimeInForce.IOC)\n"
+        "            self._c['register_attribution'](o.client_order_id, 'l2_leg', None)\n"
+        "            self.submit_order(o)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(na, "STRATEGIES_DIR", sroot)
+
+    cid = _R1_SYN
+    t0 = _R1_T0
+    win_lo, win_hi = int(t0.value), int((t0 + pd.Timedelta(days=1)).value)
+    t_mid1 = t0 + pd.Timedelta(seconds=10)
+    t_trig = t0 + pd.Timedelta(seconds=20)
+    t_fut = t0 + pd.Timedelta(seconds=30)
+
+    base_books = [
+        _review_book(cid, t0, 1, ask_price=100.0),
+        _review_book(cid, t_mid1, 2, ask_price=101.0),
+        _review_book(cid, t_trig, 3, ask_price=100.0),
+        _review_book(cid, t_fut, 4, ask_price=9999.0 if inject_oob_and_perturb else 102.0),
+    ]
+    if shared_availability and not inject_oob_and_perturb:
+        base_books = [
+            dict(book, available_at_utc=t_trig if book["sequence"] == 2 else book["timestamp_utc"])
+            for book in base_books
+        ]
+    if inject_oob_and_perturb:
+        # Stage job without launching first so we run Nautilus only once after injecting pre/post-window OOB rows.
+        captured: list[tuple[Path, Path]] = []
+
+        def _stage_and_inject(ad: Any, **kw: Any) -> LaunchResult:
+            exec_d = Path(kw["execution_dir"])
+            job_d = exec_d / "job"
+            job_d.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "backend_id": ad.backend_id.value, "run_key": "oob-stage",
+                "bundle_hash": kw["bundle_hash"], "snapshot_manifest_sha256": kw["snapshot_manifest_sha256"],
+                "output_record_dir": str(exec_d / "execution_record"), "run_spec": dict(kw["run_spec"]),
+            }
+            ad.prepare_job(job_d, payload, dict(kw.get("inputs") or {}))
+            spec_p = json.loads((job_d / "run_spec.json").read_text(encoding="utf-8"))
+            l2_p = job_d / spec_p["aux_tables"]["orderbook_l2"]["path"]
+            orig_tbl = pq.read_table(l2_p)
+            oob_books = [
+                _review_book(cid, t0 - pd.Timedelta(seconds=5), 0, ask_price=88.0),
+                *base_books,
+                _review_book(cid, pd.Timestamp(win_hi, tz="UTC"), 5, ask_price=999.0),
+            ]
+            pq.write_table(pa.Table.from_pandas(pd.DataFrame(oob_books), schema=orig_tbl.schema, preserve_index=False), l2_p)
+            proc = subprocess.run([_nautilus_python(), str(_RUNNER_PATH), "--job", str(job_d)], capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stderr
+            captured.append((exec_d, job_d))
+            return LaunchResult(True, ad.backend_id, 0, "oob-stage", False, exec_d / "execution_record")
+
+        monkeypatch.setattr(sys.modules[__name__], "launch_backend", _stage_and_inject)
+    res, exec_dir, ctx = _review_run(
+        tmp_path / "run", _base, {cid: _review_spot(cid)}, [(t0, cid)], [_sig(t0, 0.0, cid)],
+        books=base_books, mode="l2_orderbook",
+        strategy_ref="intraday_l2:IntradayL2Strategy",
+        strategy_params={"contract": cid, "trigger_ns": int(t_trig.value), "win_lo": win_lo, "win_hi": win_hi},
+        run_spec_extra={"slippage_rate": 0.001},
+    )
+    assert res.ok, res.stderr
+    rec = read_execution_record(exec_dir / "execution_record")
+    log = json.loads((exec_dir / "job" / "runner.log").read_text(encoding="utf-8"))
+    if not inject_oob_and_perturb:
+        imp = import_execution_record(
+            exec_dir / "execution_record", signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"],
+            market_db=ctx["prof"].db_id, data_bindings=ctx["bindings"], slot=ctx["slot"],
+            execution_dir=tmp_path / "imp", initial_capital=10_000.0,
+            fill_model="l2_orderbook", slippage_rate=0.001, reconcile_target_weights=False,
+        )
+        assert imp.ok, imp.error
+
+    # Loaded count strictly bounded by the 4 in-window snapshots even with pre/post-window OOB rows injected.
+    assert log["l2_snapshots_loaded"] == 4
+    # Intraday trigger fill at t_trig matches the first delivered book at t_trig and is prefix-invariant (I1).
+    fills = rec.fills.to_pylist()
+    assert len(fills) == 1 and fills[0]["timestamp_utc"] == t_trig
+    first_book_px = 101.0 if shared_availability and not inject_oob_and_perturb else 100.0
+    assert fills[0]["price"] == pytest.approx(first_book_px * 1.001, abs=1e-12)
+    assert fills[0]["fee"] == pytest.approx(0.0, abs=1e-12)
+    assert rec.costs["slippage"].to_pylist() == pytest.approx([first_book_px * 0.002], abs=1e-12)
+
+
+def test_nere3270_l2_keeps_verified_session_close(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3270 R1 P1-2 (I1): native L2 retains verified session-close snapshot at cutoff and excludes post-cutoff OOB."""
+    from datetime import date
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from tools.backtest_backends.snapshot import _prepare_aux_frame
+    from tools.remote.snapshot_export import _default_cutoff_utc
+
+    day, cid, cal = date(2026, 1, 5), "RB2605.SHFE", _base[1].calendar
+    lo = pd.Timestamp(cal.session_on(day.isoformat(), "ETH").segments[0][0]).tz_convert("UTC")
+    hi = _default_cutoff_utc(day, start=day, calendar=cal)
+    dt = pd.Timedelta(seconds=1)
+    books = pd.DataFrame([_review_book(cid, hi + offset * dt, i) for i, offset in enumerate((-1, 0, 1), 1)])
+    frame = _prepare_aux_frame(
+        "orderbook_l2", books, instruments=[cid], start=day, end=day, start_utc=lo, cutoff_utc=hi,
+    )
+    assert frame["sequence"].tolist() == [1, 2]
+    path = tmp_path / "l2.parquet"
+    oob_path = tmp_path / "l2_oob.parquet"
+    pq.write_table(pa.Table.from_pandas(frame, preserve_index=False), path)
+    pq.write_table(pa.Table.from_pandas(books, preserve_index=False), oob_path)
+    probe = (
+        "from pathlib import Path; from types import SimpleNamespace; import runpy, sys\n"
+        "from nautilus_trader.model.identifiers import InstrumentId\n"
+        "ns = runpy.run_path(sys.argv[1])\n"
+        "cid, lo_ns, hi_ns = sys.argv[4], int(sys.argv[5]), int(sys.argv[6])\n"
+        "for p in (Path(sys.argv[2]), Path(sys.argv[3])):\n"
+        "    n = ns['_stream_l2_to_engine'](\n"
+        "        SimpleNamespace(add_data=lambda _: None), p, c2id={cid: InstrumentId.from_str(cid)},\n"
+        "        prec_by_c={cid: 0}, size_prec_by_c={cid: 0}, target_ts_by_c=None, window_bounds=(lo_ns, hi_ns),\n"
+        "    )\n"
+        "    assert n == 2, f'expected 2 for {p.name}, got {n}'\n"
+    )
+    proc = subprocess.run(
+        [_nautilus_python(), "-c", probe, str(_RUNNER_PATH), str(path), str(oob_path), cid, str(lo.value), str(hi.value)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_nere3270_margin_preview_uses_settlement_fee(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3270 R1 P1-4: shadow-ledger margin precheck prices notional_rate commission on direction-aware settled price."""
+    cid, ts = _R1_SYN, _R1_T0
+    rule = dict(
+        fee_mode="notional_rate", fee_open=0.01, fee_close=0.01, fee_close_today=0.01,
+        margin_rate=0.2, maintenance_margin_rate=0.2, tick_size=0.01,
+    )
+    rules = dict(
+        schema_version="execution_rules.v1", price_limit_model={"enabled": False},
+        defaults={"spot": rule}, products={}, contracts={}, fill_model={"kind": "bar_open"},
+    )
+    res, out, _ = _build_utc_nautilus_case(
+        tmp_path, _base[2], bar_rows=[_bar(ts, cid)], signal_rows=[_sig(ts, 0.95, cid)],
+        specs={cid: _review_spot(cid)}, rules_payload=rules, end_date="2026-01-05",
+        initial_capital=21.1005, run_spec_extra={
+            "slippage_rate": 0.001, "target_weight_basis": "margin", "liquidation_policy": "record",
+        },
+    )
+    assert res.ok, res.stderr
+    assert [f["qty"] for f in _review_fills(res)] == pytest.approx([0.9])
+    diag = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))
+    assert (diag["margin_clipped_events"], diag["liquidation_count"]) == (1, 0)
+
+
+@pytest.mark.parametrize("mode", ["bar_open", "l2_orderbook"])
+def test_nere3270_cross_backend_parity_nautilus_vs_crypto_perp_i5_i6(
+    tmp_path: Path, _base: tuple[Any, Any, Path], mode: str
+) -> None:
+    """NERE-3270 CE#5 (I5/I6): Nautilus and crypto_perp_native match identically on 3-step slippage ledger and positions."""
+    from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, run_crypto_perp_backtest
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.contracts.execution_rules import load_execution_rules_from_bytes
+    from utils.slots.contracts import InstrumentSpec
+
+    cid = "BTCUSDT.BINANCE"
+    spec = InstrumentSpec(
+        cid, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.1, venue="BINANCE",
+        instrument_kind="linear_perp", settlement_currency="USDT",
+    )
+    t0, t1 = _R1_T0, _R1_T1
+    slip = 0.001
+    fee_r = 0.0005
+    rule = dict(
+        fee_mode="notional_rate", fee_open=fee_r, fee_close=fee_r, fee_close_today=fee_r,
+        margin_rate=0.2, maintenance_margin_rate=0.1, tick_size=0.01,
+    )
+    rules_nau = dict(
+        schema_version="execution_rules.v1", price_limit_model={"enabled": False},
+        defaults={"linear_perp": rule}, products={}, contracts={}, fill_model={"kind": mode},
+    )
+    rules_cp = {**rules_nau, "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"}}
+    mark_df = pd.DataFrame([
+        dict(instrument_id=cid, timestamp_utc=t0, end_utc=t1, mark_open=100.0, mark_high=100.0, mark_low=100.0, mark_close=100.0),
+        dict(instrument_id=cid, timestamp_utc=t1, end_utc=t1 + pd.Timedelta(hours=1), mark_open=100.0, mark_high=100.0, mark_low=100.0, mark_close=100.0),
+    ])
+    aux: dict[str, pd.DataFrame] = {"mark_and_index_bars": mark_df}
+    if mode == "l2_orderbook":
+        aux["orderbook_l2"] = pd.DataFrame([
+            dict(instrument_id=cid, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=cid, timestamp_utc=t1, sequence=2, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+        ])
+    res_nau, _, ctx = _build_utc_nautilus_case(
+        tmp_path / "nau", _base[2], specs={cid: spec},
+        bar_rows=[_bar(t0, cid, o=100.0, c=100.0), _bar(t1, cid, o=100.0, c=100.0)],
+        signal_rows=[_sig(t0, 0.2, cid), _sig(t1, 0.0, cid)],
+        rules_payload=rules_nau, aux_tables=aux, end_date="2026-01-05",
+        run_spec_extra={"slippage_rate": slip},
+    )
+    assert res_nau.ok, res_nau.stderr
+    cp_ruleset = load_execution_rules_from_bytes(json.dumps(rules_cp).encode("utf-8"), suffix=".json", label="cp.json")
+    cp_res = run_crypto_perp_backtest(
+        record_dir=tmp_path / "cp_rec", snapshot_dir=ctx["snap"], signal_pack=ctx["pack"],
+        slot=ctx["slot"], contract_specs={cid: spec}, rules=cp_ruleset,
+        config=CryptoPerpConfig(initial_capital=10_000.0, slippage_rate=slip, margin_mode="cross"),
+        bundle_hash=ctx["snap"].manifest.pit_metadata["signal_bundle_hash"],
+        signal_file_sha256=read_execution_record(res_nau.record_dir).metadata.signal_file_sha256,
+        snapshot_manifest_sha256=ctx["snap"].manifest_sha256,
+        backend_config_sha256="b" * 64,
+    )
+    rec_nau, rec_cp = read_execution_record(res_nau.record_dir), read_execution_record(cp_res.record_dir)
+    for label, rdir, vsrc in (("nautilus", res_nau.record_dir, "bar_close"), ("crypto_perp", cp_res.record_dir, "mark_price")):
+        imp = import_execution_record(
+            rdir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
+            data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / f"imp_{label}",
+            initial_capital=10_000.0, fill_model=mode, valuation_price_source=vsrc,
+            slippage_rate=slip, weight_tolerance=0.05,
+            maintenance_margin_rates={cid: 0.1} if vsrc == "mark_price" else None,
+        )
+        assert imp.ok, f"{label}: {imp.error}"
+    nf, cf = rec_nau.fills.to_pylist(), rec_cp.fills.to_pylist()
+    assert [(f["side"], f["qty"]) for f in nf] == [(f["side"], f["qty"]) for f in cf] == [("BUY", 20.0), ("SELL", 20.0)]
+    assert [f["price"] for f in nf] == pytest.approx([f["price"] for f in cf], abs=1e-12)
+    assert [f["price"] for f in nf] == pytest.approx([100.1, 99.9], abs=1e-12)
+    assert [f["fee"] for f in nf] == pytest.approx([f["fee"] for f in cf], abs=1e-12)
+    assert rec_nau.costs["commission"].to_pylist() == pytest.approx(rec_cp.costs["commission"].to_pylist(), abs=1e-12)
+    assert rec_nau.costs["slippage"].to_pylist() == pytest.approx(rec_cp.costs["slippage"].to_pylist(), abs=1e-12)
+    assert rec_nau.costs["slippage"].to_pylist() == pytest.approx([4.0], abs=1e-12)
+    assert rec_nau.equity["equity"].to_pylist() == pytest.approx(rec_cp.equity["equity"].to_pylist(), abs=1e-9)
+    _assert_i6_conservation(rec_nau)
+    _assert_i6_conservation(rec_cp)
 

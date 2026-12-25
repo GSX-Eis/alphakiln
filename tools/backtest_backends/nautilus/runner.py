@@ -42,6 +42,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 EXIT_SUCCESS, EXIT_CONFIG_ERROR, EXIT_RUNTIME_ERROR = 0, 2, 3
+RUNNER_CONTRACT_VERSION = 2
 _OPEN_TICK_QTY = 10_000_000
 _FREQ_RE = re.compile(r"^(\d+)\s*([a-zA-Z]+)$")
 _UTC_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|\+00:00)", re.ASCII)
@@ -375,8 +376,9 @@ def _build_l2_deltas(
 def _stream_l2_to_engine(
     engine: BacktestEngine, l2_path: Path, *, c2id: dict[str, InstrumentId],
     prec_by_c: dict[str, int], size_prec_by_c: dict[str, int], target_ts_by_c: dict[str, list[int]] | None,
+    window_bounds: tuple[int, int] | None = None,
 ) -> int:
-    """Stream orderbook_l2.parquet in bounded batches with PIT available_at_utc visibility and event-window pruning."""
+    """Stream orderbook_l2.parquet in bounded batches with PIT available_at_utc visibility and window bounds."""
     pf = pq.ParquetFile(l2_path)
     cols = set(pf.schema_arrow.names)
     seq_col = next((c for c in _L2_SEQ_COLS if c in cols), None)
@@ -453,6 +455,8 @@ def _stream_l2_to_engine(
         max_vis_seq[cid] = seq
         snap = (ts_ns, avail_ns, seq, bids, asks)
         if target_ts_by_c is None:
+            if window_bounds is not None and not (window_bounds[0] <= avail_ns <= window_bounds[1]):
+                return
             _emit(cid, snap); return
         targets = target_ts_by_c.get(cid, ())
         k = bisect.bisect_left(targets, avail_ns)
@@ -533,10 +537,17 @@ def _s_fmt(s: Any, cid: str, q: float) -> int | float:
     return round(q) if (p := _s_prec(s, cid)) == 0 else round(float(q), p)
 
 
+def _apply_slippage(raw_px: float, side_str: str, slippage_rate: float) -> float:
+    """Step 2 of the unified 3-step slippage contract: raw_px -> recorded settlement price."""
+    if slippage_rate == 0.0:
+        return raw_px
+    return raw_px * (1.0 + slippage_rate) if side_str == "BUY" else raw_px * (1.0 - slippage_rate)
+
+
 def _calc_fee(
-    rule: dict[str, Any], pos: float, today: float, signed: float, lots: float, px: float, mult: float, slip_rate: float
-) -> tuple[float, float, float]:
-    """Compute (commission, slippage, close_today_lots) using CN futures offset split."""
+    rule: dict[str, Any], pos: float, today: float, signed: float, lots: float, px: float, mult: float
+) -> tuple[float, float]:
+    """Compute (pure_commission, close_today_lots) on settled price using CN futures offset split."""
     close_today = close_prev = 0.0
     open_lots = lots
     if pos != 0.0 and (pos * signed < 0.0):
@@ -545,11 +556,11 @@ def _calc_fee(
         close_today = min(closing, abs(today) if (today * pos > 0.0) else 0.0)
         close_prev = closing - close_today
     w = open_lots * float(rule["fee_open"]) + close_prev * float(rule["fee_close"]) + close_today * float(rule["fee_close_today"])
-    return (w if rule["fee_mode"] == "per_lot" else w * px * mult), lots * px * mult * slip_rate, close_today
+    return (w if rule["fee_mode"] == "per_lot" else w * px * mult), close_today
 
 
 class _RuleTableFeeModel(FeeModel):
-    """Translates S3 fees.parquet rows into Nautilus per-fill commission."""
+    """Translates S3 fees.parquet rows into pure commission and 3-step slippage settlement."""
 
     def __init__(
         self,
@@ -564,34 +575,47 @@ class _RuleTableFeeModel(FeeModel):
         self._rules, self._mults, self._id2c, self._state = rules, mults, id2c, state
         self._on_fill_session, self._cur_sess = on_fill_session, None
         self._slippage_rate = slippage_rate
-        self._exact_fees: dict[str, list[float]] = {}
+        self._exact_fills: dict[str, list[tuple[float, float, float, float]]] = {}
         self._override_px: dict[str, float] = {}
+        self._zero_slip_oids: set[str] = set()
 
     def set_override_price(self, oid: str, px: float) -> None:
         self._override_px[oid] = float(px)
+        self._zero_slip_oids.add(oid)
+
+    def set_zero_slippage(self, oid: str) -> None:
+        self._zero_slip_oids.add(oid)
 
     def clear_override_price(self, oid: str) -> None:
         self._override_px.pop(oid, None)
+        self._zero_slip_oids.discard(oid)
 
-    def fill_fee(self, oid: str) -> float:
-        q = self._exact_fees.get(oid)
+    def consume_fill(self, oid: str) -> tuple[float, float, float, float]:
+        q = self._exact_fills.get(oid)
         if not q:
-            raise RuntimeError(f"missing exact fee record for order {oid!r}")
+            raise RuntimeError(f"missing exact fill record for order {oid!r}")
         return q.pop(0)
 
     def get_commission(self, order: Any, fill_qty: Quantity, fill_px: Price, instrument: Any) -> Money:
+        oid = str(order.client_order_id)
         cid = self._id2c[instrument.id]
         if self._on_fill_session is not None and (sess := self._on_fill_session(cid)) is not None and sess != self._cur_sess:
             self._cur_sess = sess
             for entry in self._state.values():
                 entry["today_pos"] = 0.0
         rule, lots = self._rules[cid], float(fill_qty.as_double())
-        px = self._override_px.get(str(order.client_order_id), float(fill_px.as_double()))
-        signed = lots if order.side == ne.OrderSide.BUY else -lots
+        side_str = "BUY" if order.side == ne.OrderSide.BUY else "SELL"
+        is_override = oid in self._override_px
+        raw_px = self._override_px[oid] if is_override else float(fill_px.as_double())
+        zero_slip = is_override or (oid in self._zero_slip_oids) or oid.startswith("EXPIRATION-")
+        eff_slip = 0.0 if zero_slip else self._slippage_rate
+        rec_px = _apply_slippage(raw_px, side_str, eff_slip)
+        signed = lots if side_str == "BUY" else -lots
         st = self._state.setdefault(cid, {"pos": 0.0, "today_pos": 0.0})
         pos, today = st["pos"], st["today_pos"]
-        comm, slip, close_today = _calc_fee(rule, pos, today, signed, lots, px, self._mults[cid], self._slippage_rate)
-        self._exact_fees.setdefault(str(order.client_order_id), []).append(comm + slip)
+        comm, close_today = _calc_fee(rule, pos, today, signed, lots, rec_px, self._mults[cid])
+        slip_memo = abs(rec_px - raw_px) * lots * self._mults[cid]
+        self._exact_fills.setdefault(oid, []).append((comm, raw_px, rec_px, slip_memo))
         new_pos = pos + signed
         if pos == 0.0 or (pos * signed > 0.0):
             new_today = today + signed
@@ -601,7 +625,27 @@ class _RuleTableFeeModel(FeeModel):
         else:
             new_today = new_pos
         st["pos"], st["today_pos"] = new_pos, new_today
-        return Money(comm + slip, instrument.quote_currency)
+        return Money(comm, instrument.quote_currency)
+
+
+def _resolve_fill_settlement(
+    fee_model: _RuleTableFeeModel | None,
+    oid: str,
+    raw_px: float,
+    side_str: str,
+    qty: float,
+    mult: float,
+    commission_fallback: float,
+    slippage_rate: float,
+    *,
+    zero_slippage: bool = False,
+) -> tuple[float, float, float, float]:
+    """Return (pure_fee, raw_px, recorded_px, slip_memo) consistently across both fill paths."""
+    if fee_model is not None:
+        return fee_model.consume_fill(oid)
+    eff_slip = 0.0 if zero_slippage else slippage_rate
+    rec_px = _apply_slippage(raw_px, side_str, eff_slip)
+    return commission_fallback, raw_px, rec_px, abs(rec_px - raw_px) * qty * mult
 
 
 class _SignalTargetConfig(StrategyConfig, frozen=True):
@@ -647,6 +691,7 @@ class _SignalTargetStrategy(Strategy):
         self._liq_attempted_bars: set[tuple[str, int]] = set()
         self.fills: list[dict[str, Any]] = []
         self.fill_sessions: dict[str, str] = {}
+        self.fill_slippages: dict[str, float] = {}
         self.rejected_orders: list[dict[str, Any]] = []
         self.margin_clipped_events: list[dict[str, Any]] = []
         self.liquidation_events: list[dict[str, Any]] = []
@@ -722,6 +767,8 @@ class _SignalTargetStrategy(Strategy):
         oid = str(order.client_order_id)
         self._pending_meta[oid] = (leg_id, sg_id, ts_ns, sess, liq_kind)
         self._order_remaining[oid] = float(abs(delta))
+        if liq_kind is not None and (fm := self._ctx.get("fee_model")) is not None:
+            fm.set_zero_slippage(oid)
         if (staged := getattr(self, "_staged_liq_info", None)) is not None:
             self._staged_liq_info = None
             self._pending_liq_info[oid] = staged
@@ -739,9 +786,15 @@ class _SignalTargetStrategy(Strategy):
                 fm.clear_override_price(oid)
         return oid
 
-    def _add_cost_rate(self, cid: str, px: float, mult: float) -> float:
+    def _add_cost_rate(self, cid: str, px: float, mult: float, *, is_buy: bool = True) -> float:
         r = self._ctx["fee_rules"][cid]
-        return (float(r["fee_open"]) / (px * mult) if r["fee_mode"] == "per_lot" else float(r["fee_open"])) + float(self.config.slippage_rate)
+        slip = float(self.config.slippage_rate)
+        if r["fee_mode"] == "per_lot":
+            comm_rate = float(r["fee_open"]) / (px * mult)
+        else:
+            rec_px = _apply_slippage(px, "BUY" if is_buy else "SELL", slip)
+            comm_rate = float(r["fee_open"]) * (rec_px / px)
+        return comm_rate + slip
 
     def _sync_session(self, sess: str | None) -> None:
         if sess is not None and sess != self._cur_sess:
@@ -1105,7 +1158,8 @@ class _SignalTargetStrategy(Strategy):
             if abs(tgt_lots - cur_lots) <= _QTY_EPS:
                 continue
             inc = dict(cid=c_id, cur_lots=cur_lots, tgt_lots=tgt_lots, orig_cur=cur_lots, px=px, mult=mult,
-                       qty_step=_s_step(self, c_id), mr=mrs[c_id], fee_rate=self._add_cost_rate(c_id, px, mult),
+                       qty_step=_s_step(self, c_id), mr=mrs[c_id],
+                       fee_rate=self._add_cost_rate(c_id, px, mult, is_buy=(tgt_lots - cur_lots > 0)),
                        leg_id=leg_id, sg_id=sg_id, sess=sess)
             if abs(cur_lots) > _QTY_EPS and (tgt_lots * cur_lots < 0 or abs(tgt_lots) < abs(cur_lots)):
                 is_roll_exit = (not in_sigs) or self._is_explicit_roll_exit(c_id, abs(tgt_lots) <= _QTY_EPS, cur_lots, ts_sigs)
@@ -1195,14 +1249,15 @@ class _SignalTargetStrategy(Strategy):
         rinfo = self._pending_roll_info.get(oid)
         fb_px = rinfo.get("fallback_px") if rinfo is not None else None
         qty = float(event.last_qty.as_double())
-        px = float(fb_px) if fb_px is not None else float(event.last_px.as_double())
-        fee = (
-            fm.fill_fee(oid)
-            if (fm := self._ctx.get("fee_model")) is not None
-            else (float(event.commission.as_double()) if event.commission is not None else 0.0)
-        )
+        raw_px_in = float(fb_px) if fb_px is not None else float(event.last_px.as_double())
         side_str = "BUY" if event.order_side == ne.OrderSide.BUY else "SELL"
         signed, mult, v_name, prec = (qty if side_str == "BUY" else -qty), self._ctx["multipliers"][cid], _s_venue(self, cid), _s_prec(self, cid)
+        zero_slip = is_real_expiry or (fb_px is not None) or (not is_real_expiry and self._pending_meta[oid][4] is not None)
+        comm_fb = float(event.commission.as_double()) if event.commission is not None else 0.0
+        fee, _raw_px, px, slip_memo = _resolve_fill_settlement(
+            self._ctx.get("fee_model"), oid, raw_px_in, side_str, qty, mult, comm_fb,
+            float(self.config.slippage_rate), zero_slippage=zero_slip,
+        )
         prev_q, prev_avg = self._pos.get(cid, 0.0), self._avg_cost.get(cid, px)
         if prev_q == 0.0 or (prev_q * signed > 0.0):
             new_q = round(prev_q + signed, prec)
@@ -1231,6 +1286,7 @@ class _SignalTargetStrategy(Strategy):
                 raise RuntimeError(self.runtime_error)
             fill_id = f"exp-{event.trade_id}-{len(self.fills)}"
             self.fill_sessions[fill_id] = sess
+            self.fill_slippages[fill_id] = slip_memo
             self.fills.append(dict(zip(_FILL_KEYS, (fill_id, ts_ns, cid, side_str, qty, px, mult, fee, None, None))))
             return
         leg, sg, sig_ns, sess, liq_kind = self._pending_meta[oid]
@@ -1247,12 +1303,18 @@ class _SignalTargetStrategy(Strategy):
             rev["close_price"] = float(px)
             if abs(self._pos.get(cid, 0.0)) <= _QTY_EPS:
                 rev["status"] = "closed"
-        tid_p = f"liq-close-{event.trade_id}" if liq_kind == "liquidated" else str(event.trade_id)
+        if liq_kind == "liquidated":
+            tid_p = f"liq-close-{event.trade_id}"
+        elif liq_kind == "deferred_executed":
+            tid_p = f"liq-open-{event.trade_id}"
+        else:
+            tid_p = str(event.trade_id)
         if self._ctx.get("l2_enabled"):
-            self._l2_fill_buf.setdefault(oid, []).append((tid_p, sig_ns, cid, side_str, qty, px, mult, fee, leg, sg, sess, fb_px is not None))
+            self._l2_fill_buf.setdefault(oid, []).append((tid_p, sig_ns, cid, side_str, qty, px, mult, fee, leg, sg, sess, fb_px is not None, slip_memo))
         else:
             fill_id = f"{tid_p}-{len(self.fills)}"
             self.fill_sessions[fill_id] = sess
+            self.fill_slippages[fill_id] = slip_memo
             if fb_px is not None:
                 self.fallback_fill_ids.add(fill_id)
             self.fills.append(dict(zip(_FILL_KEYS, (fill_id, sig_ns, cid, side_str, qty, px, mult, fee, leg, sg))))
@@ -1271,10 +1333,11 @@ class _SignalTargetStrategy(Strategy):
     def _flush_l2_fill(self, oid: str) -> None:
         if not (parts := getattr(self, "_l2_fill_buf", {}).pop(oid, None)):
             return
-        tid_p, sig_ns, cid, side_str, _, _, mult, _, leg, sg, sess, is_fb = parts[0]
+        tid_p, sig_ns, cid, side_str, _, _, mult, _, leg, sg, sess, is_fb, _ = parts[0]
         tot_q = math.fsum(p[4] for p in parts)
         fill_id = f"{tid_p}-{len(self.fills)}"
         self.fill_sessions[fill_id] = sess
+        self.fill_slippages[fill_id] = math.fsum(p[12] for p in parts)
         if is_fb:
             self.fallback_fill_ids.add(fill_id)
         self.fills.append(dict(zip(_FILL_KEYS, (fill_id, sig_ns, cid, side_str, tot_q, math.fsum(p[4] * p[5] for p in parts) / tot_q, mult, math.fsum(p[7] for p in parts), leg, sg))))
@@ -1374,10 +1437,11 @@ def _build_record_tables(
     slippage_rate: float = 0.0,
     fill_sessions: dict[str, str] | None = None,
     fallback_fill_ids: set[str] | None = None,
+    fill_slippages: dict[str, float] | None = None,
 ) -> dict[str, pa.Table]:
     fills_sorted = sorted(
         fills,
-        key=lambda r: (r["timestamp_utc"], 0 if str(r["fill_id"]).startswith("liq-close-") else 1, r["fill_id"]),
+        key=lambda r: (r["timestamp_utc"], 0 if str(r["fill_id"]).startswith(("liq-close-", "liq-open-")) else 1, r["fill_id"]),
     )
     by_sess: dict[str, list[dict[str, Any]]] = {}
     for fill in fills_sorted:
@@ -1423,7 +1487,16 @@ def _build_record_tables(
             signed = fill["qty"] if fill["side"] == "BUY" else -fill["qty"]
             gross_pnl += signed * (mark - fill["price"]) * fill["multiplier"]
             comm_sum += fill["fee"]
-            slip_sum += slippage_rate * abs(fill["qty"]) * fill["price"] * fill["multiplier"]
+            fid = fill["fill_id"]
+            if fill_slippages is not None and fid in fill_slippages:
+                slip_sum += fill_slippages[fid]
+            elif slippage_rate > 0.0 and not (
+                (fallback_fill_ids and fid in fallback_fill_ids)
+                or str(fid).startswith(("liq-close-", "liq-open-", "exp-"))
+            ):
+                denom = (1.0 + slippage_rate) if fill["side"] == "BUY" else (1.0 - slippage_rate)
+                raw_px = fill["price"] / denom
+                slip_sum += abs(fill["price"] - raw_px) * abs(fill["qty"]) * fill["multiplier"]
         net_pnl = math.fsum((gross_pnl, -comm_sum))
         cum_pnls.append(net_pnl)
         running_eq = init_cap_f + math.fsum(cum_pnls)
@@ -1536,24 +1609,30 @@ def _collect_native_fills(
     fee_model: _RuleTableFeeModel | None = None,
     *,
     l2_enabled: bool = False,
-) -> tuple[list[dict[str, Any]], int, dict[tuple[str, int], str]]:
-    seen_trades: dict[str, OrderFilled] = {}
+    slippage_rate: float = 0.0,
+    real_crypto_expiry_ns: dict[str, int] | None = None,
+) -> tuple[list[dict[str, Any]], int, dict[tuple[str, int], str], dict[str, float]]:
+    seen_trades: dict[str, tuple[int, int, OrderFilled]] = {}
     for order in engine.cache.orders():
-        for ev in order.events:
+        for ev_idx, ev in enumerate(order.events):
             if isinstance(ev, OrderFilled):
-                seen_trades.setdefault(str(ev.trade_id), ev)
-    events = sorted(seen_trades.values(), key=lambda e: (int(e.ts_event), str(e.trade_id)))
+                seen_trades.setdefault(str(ev.trade_id), (int(ev.ts_event), ev_idx, ev))
+    events = [item[2] for item in sorted(seen_trades.values(), key=lambda x: (x[0], str(x[2].client_order_id), x[1], str(x[2].trade_id)))]
     fills: list[dict[str, Any]] = []
-    l2_groups: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    fill_slippages: dict[str, float] = {}
+    l2_groups: dict[tuple[str, int], list[tuple[dict[str, Any], float]]] = {}
     fill_bar_sess = dict(bar_sess)
     matched_oids: set[str] = set()
     ignored = 0
     for ev in events:
         cid, oid, ts_ns = id2c[ev.instrument_id], str(ev.client_order_id), int(ev.ts_event)
+        is_real_expiry = False
         if oid not in attributions:
             if (fb_ns := fallback_expiry_ns.get(cid)) is not None and ts_ns >= fb_ns:
                 ignored += 1
                 continue
+            if real_crypto_expiry_ns and (exp_ns := real_crypto_expiry_ns.get(cid)) is not None and ts_ns >= exp_ns and oid.startswith("EXPIRATION-"):
+                is_real_expiry = True
             leg_id, sg_id = None, None
         else:
             leg_id, sg_id = attributions[oid]
@@ -1561,25 +1640,36 @@ def _collect_native_fills(
         if (sess := _session_for_ts(cid, ts_ns, fill_bar_sess, segs_by_sess)) is None:
             raise RuntimeError(f"fill_outside_session: contract={cid!r} ts_ns={ts_ns}")
         fill_bar_sess[(cid, ts_ns)] = sess
-        qty, px = float(ev.last_qty.as_double()), float(ev.last_px.as_double())
-        fee = (
-            fee_model.fill_fee(oid)
-            if fee_model is not None
-            else (float(ev.commission.as_double()) if ev.commission is not None else 0.0)
-        )
+        qty, raw_px_in = float(ev.last_qty.as_double()), float(ev.last_px.as_double())
         side_str = "BUY" if ev.order_side == ne.OrderSide.BUY else "SELL"
-        row = dict(zip(_FILL_KEYS, (f"{ev.trade_id}-{len(fills)}", ts_ns, cid, side_str, qty, px, multipliers[cid], fee, leg_id, sg_id)))
+        comm_fb = float(ev.commission.as_double()) if ev.commission is not None else 0.0
+        fee, _raw_px, px, slip_memo = _resolve_fill_settlement(
+            fee_model, oid, raw_px_in, side_str, qty, multipliers[cid], comm_fb,
+            slippage_rate, zero_slippage=is_real_expiry or oid.startswith("EXPIRATION-"),
+        )
+        tid_prefix = f"exp-{ev.trade_id}" if is_real_expiry else str(ev.trade_id)
+        fid = f"{tid_prefix}-{len(fills)}"
+        row = dict(zip(_FILL_KEYS, (fid, ts_ns, cid, side_str, qty, px, multipliers[cid], fee, leg_id, sg_id)))
         if l2_enabled:
-            l2_groups.setdefault((oid, ts_ns), []).append(row)
+            l2_groups.setdefault((oid, ts_ns), []).append((row, slip_memo))
         else:
             fills.append(row)
+            fill_slippages[fid] = slip_memo
     if l2_enabled:
         for grp in l2_groups.values():
-            tot_q = math.fsum(r["qty"] for r in grp)
-            fills.append({**grp[0], "fill_id": f"{grp[0]['fill_id'].rsplit('-', 1)[0]}-{len(fills)}", "qty": tot_q, "price": math.fsum(r["qty"] * r["price"] for r in grp) / tot_q, "fee": math.fsum(r["fee"] for r in grp)})
+            tot_q = math.fsum(r["qty"] for r, _ in grp)
+            fid = f"{grp[0][0]['fill_id'].rsplit('-', 1)[0]}-{len(fills)}"
+            fills.append({
+                **grp[0][0],
+                "fill_id": fid,
+                "qty": tot_q,
+                "price": math.fsum(r["qty"] * r["price"] for r, _ in grp) / tot_q,
+                "fee": math.fsum(r["fee"] for r, _ in grp),
+            })
+            fill_slippages[fid] = math.fsum(sm for _, sm in grp)
     if unmatched := sorted(set(attributions) - matched_oids):
         raise RuntimeError(f"unmatched_fill_attribution: {unmatched}")
-    return fills, ignored, fill_bar_sess
+    return fills, ignored, fill_bar_sess, fill_slippages
 
 
 def _load_native_strategy(
@@ -1745,6 +1835,8 @@ def _run_job(job_dir: Path) -> None:
     if target_weight_basis not in ("notional", "margin"):
         raise _ConfigError(f"Unsupported target_weight_basis {target_weight_basis!r}; expected 'notional' or 'margin'")
     slippage_rate = _req_float(spec.get("slippage_rate", 0.0), "slippage_rate", positive=False)
+    if slippage_rate >= 1.0:
+        raise _ConfigError(f"Invalid slippage_rate: must be < 1.0, got {slippage_rate!r}")
     insufficient_margin_policy = str(spec.get("insufficient_margin_policy", "clip")).strip().lower()
     if insufficient_margin_policy not in ("clip", "raise"):
         raise _ConfigError(
@@ -1988,10 +2080,22 @@ def _run_job(job_dir: Path) -> None:
     if l2_enabled and l2_path is not None:
         exp_ts = lambda c: {real_crypto_expiry_ns[c]} if c in real_crypto_expiry_ns else set()
         if is_native:
-            target_ts_by_c = {c: sorted({ts for (cc, ts) in bar_sess if cc == c} | set(signals) | exp_ts(c)) for c in contracts}
+            win_segs = [seg for sid, _ in sessions for seg in segs_by_sess.get(sid, ())]
+            if not win_segs:
+                raise _ConfigError("run_spec.json sessions missing trading_sessions segments")
+            raw_l2_hi = spec.get("l2_window_cutoff_ns")
+            win_hi = int(raw_l2_hi) if isinstance(raw_l2_hi, int) and not isinstance(raw_l2_hi, bool) else last_end_ns
+            win_bounds = (min(s for s, _ in win_segs), win_hi)
+            l2_loaded = _stream_l2_to_engine(
+                engine, l2_path, c2id=c2id, prec_by_c=prec_by_contract,
+                size_prec_by_c=size_precisions, target_ts_by_c=None, window_bounds=win_bounds,
+            )
         else:
             target_ts_by_c = {c: sorted(set(signals) | {e for (cc, e) in close_sess if cc == c} | exp_ts(c)) for c in contracts}
-        l2_loaded = _stream_l2_to_engine(engine, l2_path, c2id=c2id, prec_by_c=prec_by_contract, size_prec_by_c=size_precisions, target_ts_by_c=target_ts_by_c)
+            l2_loaded = _stream_l2_to_engine(
+                engine, l2_path, c2id=c2id, prec_by_c=prec_by_contract,
+                size_prec_by_c=size_precisions, target_ts_by_c=target_ts_by_c,
+            )
     if nautilus_bars:
         nautilus_bars.sort(key=lambda b: (b.ts_event, str(b.bar_type.instrument_id)))
         engine.add_data(nautilus_bars)
@@ -2057,18 +2161,19 @@ def _run_job(job_dir: Path) -> None:
         if getattr(strategy, "runtime_error", None) is not None:
             raise RuntimeError(strategy.runtime_error)
         if is_native:
-            fills_out, ignored, table_bar_sess = _collect_native_fills(
+            fills_out, ignored, table_bar_sess, fill_slippages = _collect_native_fills(
                 engine, id2c, multipliers, fallback_expiry_ns, attributions, bar_sess, segs_by_sess, fee_model,
-                l2_enabled=l2_enabled,
+                l2_enabled=l2_enabled, slippage_rate=slippage_rate, real_crypto_expiry_ns=real_crypto_expiry_ns,
             )
             rej_out, fill_sessions = native_rejected, None
         else:
             fills_out, ignored, table_bar_sess = strategy.fills, strategy.window_close_settlements_ignored, bar_sess
-            rej_out, fill_sessions = strategy.rejected_orders, strategy.fill_sessions
+            rej_out, fill_sessions, fill_slippages = strategy.rejected_orders, strategy.fill_sessions, strategy.fill_slippages
         tables = _build_record_tables(
             fills_out, sessions, initial_capital, multipliers, eod_close, table_bar_sess, schemas,
             slippage_rate=slippage_rate, fill_sessions=fill_sessions,
             fallback_fill_ids=None if is_native else strategy.fallback_fill_ids,
+            fill_slippages=fill_slippages,
         )
         _write_record_atomic(out_dir, tables, spec)
         diagnostics = {
@@ -2096,7 +2201,10 @@ def _run_job(job_dir: Path) -> None:
                     diag_p.unlink(missing_ok=True)
             except OSError:
                 pass
-        log = dict(backend="nautilus", backend_version=str(nautilus_trader.__version__), bars=len(nautilus_bars))
+        log = dict(
+            backend="nautilus", backend_version=str(nautilus_trader.__version__),
+            runner_contract_version=RUNNER_CONTRACT_VERSION, bars=len(nautilus_bars),
+        )
         log.update(
             open_ticks=len(open_ticks),
             fills=len(fills_out),
