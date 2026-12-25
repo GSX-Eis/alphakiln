@@ -510,3 +510,21 @@ def test_config_data_bindings_and_sidecar_protection(
     assert pay["metrics"]["reason"] == "factor_compare_precondition_failed"
     assert not out_root.exists()
 
+
+@pytest.mark.parametrize("db_role", ["input_db", "output_db", "duckdb_path"])
+def test_compare_collects_database_profile_sidecars(tmp_path: Path, db_role: str) -> None:
+    from argparse import Namespace
+    from tools.agent_harness.handlers.factor_compare import _collect_protected_inputs
+
+    input_db = tmp_path / "input.duckdb"
+    output_db = tmp_path / "output.duckdb"
+    daily_db = tmp_path / "daily.duckdb"
+    config = {
+        "data_bindings": {"input_db": str(input_db), "output_db": str(output_db)},
+        "duckdb_path": str(daily_db),
+    }
+    protected = set(_collect_protected_inputs(Namespace(), config, None, ()))
+    target_db = {"input_db": input_db, "output_db": output_db, "duckdb_path": daily_db}[db_role].resolve()
+    assert target_db.with_name(f"{target_db.name}.market_profile.json") in protected
+
+
