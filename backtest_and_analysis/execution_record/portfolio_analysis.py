@@ -122,9 +122,16 @@ def _validate_id_map(mapping: Mapping[str, str] | None, label: str) -> dict[str,
         out[k] = v.strip()
     return out
 
-def _pos_at(timeline: Sequence[tuple[int, str, float]], ts_ns: int, session: str, *, inclusive: bool) -> float:
+def _pos_at(timeline: Sequence[tuple[int, str, float | None]], ts_ns: int, session: str, *, inclusive: bool) -> float:
     key = (ts_ns, session)
-    return math.fsum(sq for f_ts, f_sess, sq in timeline if ((f_ts, f_sess) <= key if inclusive else (f_ts, f_sess) < key))
+    acc: list[float] = []
+    for f_ts, f_sess, sq in timeline:
+        if (f_ts, f_sess) <= key if inclusive else (f_ts, f_sess) < key:
+            if sq is None:
+                acc.clear()
+            else:
+                acc.append(sq)
+    return math.fsum(acc)
 
 
 def _build_events(
@@ -138,7 +145,8 @@ def _build_events(
     rt_pos, rt_seq, fill_legs, sg_eids, mapped_eids = {}, {}, [], set(), set()
     accs: dict[str, dict[str, Any]] = {}
     inst_state: dict[tuple[str, str], list[float]] = {}
-    timeline: dict[str, dict[str, list[tuple[int, str, float]]]] = {}
+    timeline: dict[str, dict[str, list[tuple[int, str, float | None]]]] = {}
+    liq_fill_groups: dict[tuple[str, int, str], list[tuple[str, bool]]] = {}
 
     for fid, inst, side, sg, ts_ns, qty, px, mult, fee, sess in zip(
         fills["fill_id"].to_pylist(), fills["instrument_id"].to_pylist(), fills["side"].to_pylist(),
@@ -150,51 +158,76 @@ def _build_events(
             raise ExecutionRecordError(f"fills.qty: must be >= 0, got {qty!r}")
         sign = 1.0 if side.upper() == "BUY" else -1.0
         sq = sign * qty_f
-        # Event key priority: fills.spread_group_id > explicit fill_event_map > close-out round-trip (splits reversals).
+        is_liq, liq_full_flat = fid.startswith("liq-"), False
+        # Event key priority: fills.spread_group_id > pre-liquidation ownership check > explicit fill_event_map > round-trip.
         if sg is not None and sg.strip():
             eid = sg.strip()
             sg_eids.add(eid)
             legs = [(eid, sq, fee_f, 1.0)]
-        elif fid in f_map:
-            eid = f_map[fid]
-            mapped_eids.add(eid)
-            legs = [(eid, sq, fee_f, 1.0)]
         else:
-            if fid.startswith("liq-"):
-                active_all = sorted(e for (e, i), (p, _) in inst_state.items() if i == inst and abs(p) > _EPS)
-                if len(active_all) >= 2 and any(e in sg_eids or e in mapped_eids for e in active_all):
+            liq_sole_eid: str | None = None
+            if is_liq:
+                active_states = sorted((e, p) for (e, i), (p, _) in inst_state.items() if i == inst and abs(p) > _EPS)
+                active_all = [e for e, _ in active_states]
+                has_named = any(e in sg_eids or e in mapped_eids for e in active_all)
+                if len(active_states) >= 2 and has_named:
                     raise ValueError(
                         f"Cannot perform exact per-group drop-Top-k attribution when ungrouped liquidation "
                         f"{fid!r} closes shared multi-group position on {inst!r} (active groups: {active_all})"
                     )
-            seq = rt_seq.get(inst, 0)
-            prev_dec = rt_pos.get(inst, Decimal(0))
-            dec_sq = Decimal(str(qty)) if sign > 0 else -Decimal(str(qty))
-            new_dec = prev_dec + dec_sq
-            if prev_dec != 0 and prev_dec * new_dec < 0:
-                c_dec, o_dec = abs(prev_dec), abs(new_dec)
-                c_frac = float(c_dec / abs(dec_sq))
-                o_frac = 1.0 - c_frac
-                legs = [(f"rt:{inst}:{seq}", sign * float(c_dec), fee_f * c_frac, c_frac),
-                        (f"rt:{inst}:{seq + 1}", sign * float(o_dec), fee_f * o_frac, o_frac)]
-                rt_seq[inst] = seq + 1
+                if len(active_states) == 1 and has_named:
+                    sole_eid, sole_pos = active_states[0]
+                    if sole_pos * sq < 0.0 and math.isclose(abs(sole_pos), qty_f, rel_tol=1e-9, abs_tol=_EPS):
+                        liq_sole_eid = sole_eid
+                    elif fid not in f_map:
+                        raise ValueError(
+                            f"Cannot attribute ungrouped liquidation {fid!r} on {inst!r} to sole active group "
+                            f"{sole_eid!r}: position={sole_pos!r}, fill_qty={sq!r}"
+                        )
+            if liq_sole_eid is not None:
+                liq_full_flat = True
+                legs = [(liq_sole_eid, sq, fee_f, 1.0)]
+            elif fid in f_map:
+                eid = f_map[fid]
+                mapped_eids.add(eid)
+                legs = [(eid, sq, fee_f, 1.0)]
             else:
-                legs = [(f"rt:{inst}:{seq}", sq, fee_f, 1.0)]
-                if new_dec == 0:
+                seq = rt_seq.get(inst, 0)
+                prev_dec = rt_pos.get(inst, Decimal(0))
+                dec_sq = Decimal(str(qty)) if sign > 0 else -Decimal(str(qty))
+                new_dec = prev_dec + dec_sq
+                if prev_dec != 0 and prev_dec * new_dec < 0:
+                    c_dec, o_dec = abs(prev_dec), abs(new_dec)
+                    c_frac = float(c_dec / abs(dec_sq))
+                    o_frac = 1.0 - c_frac
+                    legs = [(f"rt:{inst}:{seq}", sign * float(c_dec), fee_f * c_frac, c_frac),
+                            (f"rt:{inst}:{seq + 1}", sign * float(o_dec), fee_f * o_frac, o_frac)]
                     rt_seq[inst] = seq + 1
-            rt_pos[inst] = new_dec
+                else:
+                    legs = [(f"rt:{inst}:{seq}", sq, fee_f, 1.0)]
+                    if new_dec == 0:
+                        rt_seq[inst] = seq + 1
+                rt_pos[inst] = new_dec
+        if is_liq:
+            liq_fill_groups.setdefault((inst, int(ts_ns), sess), []).extend((e, liq_full_flat) for e, _, _, _ in legs)
 
         fill_legs.append([(eid, frac) for eid, _, _, frac in legs])
         in_win = window_start is None or sess >= window_start
         for eid, leg_sq, leg_fee, _ in legs:
+            st = inst_state.setdefault((eid, inst), [0.0, 0.0])
+            pos, avg_px = st
             acc = accs.setdefault(eid, _ev_acc())
             acc["sessions"].append(sess)
             acc["fids"].add(fid)
-            acc["deltas"].append((sess, inst, leg_sq))
-            timeline.setdefault(inst, {}).setdefault(eid, []).append((int(ts_ns), sess, leg_sq))
-            st = inst_state.setdefault((eid, inst), [0.0, 0.0])
-            pos, avg_px = st
-            new_pos = pos + leg_sq
+            tl_entries = timeline.setdefault(inst, {}).setdefault(eid, [])
+            if liq_full_flat:
+                acc["deltas"].append((sess, inst, -pos))
+                tl_entries.append((int(ts_ns), sess, None))
+                new_pos = 0.0
+            else:
+                acc["deltas"].append((sess, inst, leg_sq))
+                tl_entries.append((int(ts_ns), sess, leg_sq))
+                new_pos = pos + leg_sq
             # Post-hoc attribution realizes price PnL on closing fills; use mode='counterfactual_rerun' for multi-day MTM.
             if abs(pos) <= _EPS or pos * leg_sq > 0.0:
                 realized = 0.0
@@ -217,17 +250,47 @@ def _build_events(
     if cfs.num_rows > 0:
         cf_ts = cfs["timestamp_utc"].cast(_TS_UTC).cast(pa.int64()).to_numpy(zero_copy_only=False)
         bounds = {eid: (min(a["sessions"]), max(a["sessions"])) for eid, a in accs.items()}
+        liq_cf_idx: dict[tuple[str, int, str], int] = {}
         for cid, ts_j, sess_j, inst_j, kind_j, amt_j, fx_j in zip(
             cfs["cashflow_id"].to_pylist(), cf_ts, cfs["session_date"].to_pylist(),
             cfs["instrument_id"].to_pylist(), cfs["kind"].to_pylist(),
             cfs["amount"].to_pylist(), cfs["fx_rate_to_base"].to_pylist(),
         ):
-            pnl_j, targets = float(amt_j) * float(fx_j), []
-            if cid in cf_map:
+            pnl_j, targets, kind_l = float(amt_j) * float(fx_j), [], kind_j.strip().lower()
+            if kind_l == "liquidation" and inst_j is not None and inst_j in timeline:
+                liq_key = (inst_j, int(ts_j), sess_j)
+                if matched_groups := liq_fill_groups.get(liq_key):
+                    idx = liq_cf_idx.get(liq_key, 0)
+                    liq_cf_idx[liq_key] = idx + 1
+                    owner, verified_owner = matched_groups[min(idx, len(matched_groups) - 1)]
+                    targets = [(owner, 1.0)] if verified_owner else ([(cf_map[cid], 1.0)] if cid in cf_map else [(owner, 1.0)])
+                else:
+                    cmap = timeline[inst_j]
+                    # Evaluate pre-liquidation positions first so same-ns reopens never absorb old liquidation fees.
+                    pre_active = [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), sess_j, inclusive=False)) > _EPS]
+                    active = (
+                        pre_active
+                        or [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), sess_j, inclusive=True)) > _EPS]
+                        or [(e, 1.0) for e in sorted(cmap) if bounds[e][0] <= sess_j <= bounds[e][1]]
+                    )
+                    shared_all = sorted(e for e, _ in active)
+                    if len(shared_all) >= 2 and any(e in sg_eids or e in mapped_eids for e in shared_all):
+                        raise ValueError(
+                            f"Cannot perform exact per-group drop-Top-k attribution when ungrouped liquidation "
+                            f"cashflow {cid!r} hits shared multi-group position on {inst_j!r} (active groups: {shared_all})"
+                        )
+                    if len(pre_active) == 1 and (pre_active[0][0] in sg_eids or pre_active[0][0] in mapped_eids):
+                        targets = [(pre_active[0][0], 1.0)]
+                    elif cid in cf_map:
+                        targets = [(cf_map[cid], 1.0)]
+                    elif active:
+                        tot_w = math.fsum(w for _, w in active)
+                        targets = [(e, w / tot_w) for e, w in active]
+            elif cid in cf_map:
                 targets = [(cf_map[cid], 1.0)]
             elif inst_j is not None and inst_j in timeline:
                 cmap = timeline[inst_j]
-                if kind_j.strip().lower() == "funding":
+                if kind_l == "funding":
                     # Funding settles strictly on pre-fill position: (ts_ns, session) < (ts_j, sess_j); same-session funding precedes same-ns fills.
                     active = [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), sess_j, inclusive=False)) > _EPS]
                 else:
@@ -236,13 +299,6 @@ def _build_events(
                         or [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), sess_j, inclusive=False)) > _EPS]
                         or [(e, 1.0) for e in sorted(cmap) if bounds[e][0] <= sess_j <= bounds[e][1]]
                     )
-                    if kind_j.strip().lower() == "liquidation":
-                        shared_all = sorted(e for e, _ in active)
-                        if len(shared_all) >= 2 and any(e in sg_eids or e in mapped_eids for e in shared_all):
-                            raise ValueError(
-                                f"Cannot perform exact per-group drop-Top-k attribution when ungrouped liquidation "
-                                f"cashflow {cid!r} hits shared multi-group position on {inst_j!r} (active groups: {shared_all})"
-                            )
                 if active:
                     tot_w = math.fsum(w for _, w in active)
                     targets = [(e, w / tot_w) for e, w in active]

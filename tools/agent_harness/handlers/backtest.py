@@ -1,7 +1,7 @@
 """Harness handlers for `backtest` and `backend-env` subcommands."""
 from __future__ import annotations
 
-import argparse, hashlib, inspect, json, math, os
+import argparse, contextlib, hashlib, inspect, io, json, math, os
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import date
@@ -213,12 +213,37 @@ def _strategy_source_candidate(strategy_ref: Any, *, allowed_strategy_roots: Any
     return None
 
 
+def _can_bind_sig(sig: inspect.Signature, /, *args: Any, **kwargs: Any) -> bool:
+    try:
+        sig.bind(*args, **kwargs)
+    except TypeError:
+        return False
+    return True
+
+
 def _instantiate_crypto_perp_strategy(cls: type, params: Mapping[str, Any]) -> CryptoPerpStrategy:
-    ps = list(inspect.signature(cls.__init__).parameters.values())[1:]
-    accepts = any(p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in ps)
-    if not accepts and params:
-        raise BacktestBackendError(f"Strategy class {cls.__name__!r} does not accept strategy_params")
-    inst = cls(params) if accepts else cls()
+    try:
+        sig = inspect.signature(cls)
+    except (TypeError, ValueError) as exc:
+        raise BacktestBackendError(f"Strategy class {cls.__name__!r} has an uninspectable constructor") from exc
+    if not params:
+        if _can_bind_sig(sig):
+            inst = cls()
+        elif _can_bind_sig(sig, params):
+            inst = cls(params)
+        else:
+            raise BacktestBackendError(
+                f"Strategy class {cls.__name__!r} constructor {sig} requires arguments not provided by strategy_params"
+            )
+    else:
+        if _can_bind_sig(sig, params):
+            inst = cls(params)
+        elif all(isinstance(k, str) for k in params) and _can_bind_sig(sig, **params):
+            inst = cls(**params)
+        else:
+            raise BacktestBackendError(
+                f"Strategy class {cls.__name__!r} constructor {sig} does not accept strategy_params"
+            )
     if not isinstance(inst, CryptoPerpStrategy):
         raise BacktestBackendError(f"Strategy class {cls.__name__!r} must instantiate CryptoPerpStrategy")
     return inst
@@ -1880,18 +1905,31 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                             label="record_dir",
                         )
                     strat_inst: CryptoPerpStrategy | None = None
-                    if resolved_strategy is not None:
-                        strat_cls = load_strategy_class(resolved_strategy, expected_sha256=resolved_strategy.source_sha256, base_class=CryptoPerpStrategy)
-                        strat_params = load_strategy_params(resolved_strategy, expected_sha256=resolved_strategy.params_sha256)
-                        strat_inst = _instantiate_crypto_perp_strategy(strat_cls, strat_params)
-                    cp_res = run_crypto_perp_backtest(
-                        record_dir=rec_out, snapshot_dir=snap, signal_pack=pack_dir, slot=resolved_slot, contract_specs=contract_specs,
-                        rules=explicit_ruleset, config=cp_cfg, bundle_hash=sig_manifest.bundle_hash, signal_file_sha256=signal_sha,
-                        snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha, diagnostics_path=diag_p,
-                        strategy=strat_inst,
-                        strategy_source_sha256=resolved_strategy.source_sha256 if resolved_strategy is not None else None,
-                        strategy_params_sha256=resolved_strategy.params_sha256 if resolved_strategy is not None else None,
-                    )
+                    strat_out, strat_err = io.StringIO(), io.StringIO()
+                    try:
+                        with contextlib.ExitStack() as stack:
+                            if resolved_strategy is not None:
+                                stack.enter_context(contextlib.redirect_stdout(strat_out))
+                                stack.enter_context(contextlib.redirect_stderr(strat_err))
+                                strat_cls = load_strategy_class(resolved_strategy, expected_sha256=resolved_strategy.source_sha256, base_class=CryptoPerpStrategy)
+                                strat_params = load_strategy_params(resolved_strategy, expected_sha256=resolved_strategy.params_sha256)
+                                strat_inst = _instantiate_crypto_perp_strategy(strat_cls, strat_params)
+                            cp_res = run_crypto_perp_backtest(
+                                record_dir=rec_out, snapshot_dir=snap, signal_pack=pack_dir, slot=resolved_slot, contract_specs=contract_specs,
+                                rules=explicit_ruleset, config=cp_cfg, bundle_hash=sig_manifest.bundle_hash, signal_file_sha256=signal_sha,
+                                snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha, diagnostics_path=diag_p,
+                                strategy=strat_inst,
+                                strategy_source_sha256=resolved_strategy.source_sha256 if resolved_strategy is not None else None,
+                                strategy_params_sha256=resolved_strategy.params_sha256 if resolved_strategy is not None else None,
+                            )
+                    finally:
+                        if resolved_strategy is not None:
+                            if resolved_strategy.is_external:
+                                stdout_tail, stderr_tail = "", ""
+                            else:
+                                sens_tokens = _collect_sensitive_strategy_tokens(sensitive_strategy_items)
+                                stdout_tail = _redact_sensitive_text(runner._tail(strat_out.getvalue()), sens_tokens)
+                                stderr_tail = _redact_sensitive_text(runner._tail(strat_err.getvalue()), sens_tokens)
                     _write_json_anchored(
                         exec_dir / RUN_META_FILENAME,
                         {"backend_id": backend_id.value, "run_key": run_key, "record_dir": RECORD_DIRNAME, "calendar_id": resolved_slot.calendar.calendar_id, "periods_per_year": float(calendar_annual_sessions(resolved_slot.calendar))},
