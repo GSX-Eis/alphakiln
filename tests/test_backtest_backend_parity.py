@@ -836,9 +836,9 @@ def _run_dual_backend_case(
             ]
             captured_lots: dict[str, pd.DataFrame] = {}
             if backend == "vectorbt_native":
-                from tools.agent_harness.handlers import backtest as bt_handler
+                from tools.agent_harness.handlers import _backtest_executors as bt_exec
 
-                orig_sim = bt_handler.execute_portfolio_simulation
+                orig_sim = bt_exec.execute_portfolio_simulation
 
                 def _capture_lots(*args: Any, **kwargs: Any) -> Any:
                     pf, diag = orig_sim(*args, **kwargs)
@@ -847,7 +847,7 @@ def _run_dual_backend_case(
                     return pf, diag
 
                 with monkeypatch.context() as mp:
-                    mp.setattr(bt_handler, "execute_portfolio_simulation", _capture_lots)
+                    mp.setattr(bt_exec, "execute_portfolio_simulation", _capture_lots)
                     rc, res = s8._run_cli(argv, capsys)
             else:
                 rc, res = s8._run_cli(argv, capsys)
@@ -1105,9 +1105,9 @@ def test_d1_rejects_vectorbt_lot_history_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Gate 1 B2: D1 must fail when VectorBT native pf.lots_history drifts from Nautilus positions."""
-    from tools.agent_harness.handlers import backtest as handler
+    from tools.agent_harness.handlers import _backtest_executors as bt_exec
 
-    simulate = handler.execute_portfolio_simulation
+    simulate = bt_exec.execute_portfolio_simulation
 
     def altered(*args, **kwargs):
         portfolio, diagnostics = simulate(*args, **kwargs)
@@ -1116,7 +1116,7 @@ def test_d1_rejects_vectorbt_lot_history_drift(
         lots.loc[lots.index[0], "RB2605.SHFE"] = 11
         return portfolio, diagnostics
 
-    monkeypatch.setattr(handler, "execute_portfolio_simulation", altered)
+    monkeypatch.setattr(bt_exec, "execute_portfolio_simulation", altered)
     with pytest.raises(AssertionError):
         test_d1_three_contract_two_rolls_bar_parity(tmp_path, monkeypatch, capsys, "1h")
 
@@ -1860,7 +1860,7 @@ def test_explicit_roll_uses_rules_product_root(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.slow
 def test_i5_uses_staged_rules(tmp_path, monkeypatch, capsys):
-    from tools.agent_harness.handlers import backtest as bt
+    from tools.agent_harness.handlers import _backtest_executors as bt_exec
     cid, day = "RB2605.SHFE", "2026-01-05"
     start = _session_bar_starts(day, "1d")[0]
     pack, cfg, out, rules, _ = s8._build_nautilus_1h_cli_case(
@@ -1871,7 +1871,7 @@ def test_i5_uses_staged_rules(tmp_path, monkeypatch, capsys):
     payload["backtest"].update(futures_execution={"target_weight_basis": "margin"},
                                gate={"max_abs_weight_deviation": .01})
     cfg.write_text(json.dumps(payload))
-    launch = bt.launch_backend
+    launch = bt_exec.launch_backend
     def update_source_after_launch(*args, **kwargs):
         result = launch(*args, **kwargs)
         source = json.loads(rules.read_text())
@@ -1879,7 +1879,7 @@ def test_i5_uses_staged_rules(tmp_path, monkeypatch, capsys):
         rules.write_text(json.dumps(source))
         return result
 
-    monkeypatch.setattr(bt, "launch_backend", update_source_after_launch)
+    monkeypatch.setattr(bt_exec, "launch_backend", update_source_after_launch)
     rc, res = s8._run_real_nautilus_cli(pack, cfg, out, capsys)
     assert (rc, res["metrics"]["gate"]["passed"]) == (0, True)
     assert res["metrics"]["reconciliation"]["max_abs_deviation"] == pytest.approx(.0014)
@@ -1887,7 +1887,7 @@ def test_i5_uses_staged_rules(tmp_path, monkeypatch, capsys):
 
 def test_i5_tampered_staged_rules_fails_closed(tmp_path, monkeypatch, capsys):
     """A2 (I5): tampered staged source_rules.json fails closed instead of falling back."""
-    from tools.agent_harness.handlers import backtest as bt
+    from tools.agent_harness.handlers import _backtest_executors as bt_exec, backtest as bt
     from tools.backtest_backends.env import EnvCheckResult
     from tools.backtest_backends.launcher import LaunchResult
     from utils.contracts.execution_record import BackendId
@@ -1932,7 +1932,7 @@ def test_i5_tampered_staged_rules_fails_closed(tmp_path, monkeypatch, capsys):
         )
 
     monkeypatch.setattr(bt, "check_env", fake_check_env)
-    monkeypatch.setattr(bt, "launch_backend", fake_launch)
+    monkeypatch.setattr(bt_exec, "launch_backend", fake_launch)
     rc, res = s8._run_real_nautilus_cli(pack, cfg, out, capsys)
     assert rc != 0
     assert res["ok"] is False

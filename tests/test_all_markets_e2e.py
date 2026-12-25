@@ -36,7 +36,7 @@ from slots.jq_ashare_local import build_jq_ashare_local
 from slots.jq_ashare_local.microstructure import AShareMicrostructure
 from targets.signal_export import SignalExportTarget
 from tools.agent_harness import runner as harness_runner
-from tools.agent_harness.handlers import backtest as bt_handler
+from tools.agent_harness.handlers import _backtest_config as bt_cfg, _backtest_diagnostics as bt_diag, backtest as bt_handler
 from tools.agent_harness.handlers.backtest_batch import (
     DEFAULT_CAPITAL_TIERS,
     _extract_min_notional_rejects,
@@ -1159,7 +1159,7 @@ def _build_nautilus_cli_env(
     cfg_path.write_text(json.dumps({"backtest": bt_cfg}), encoding="utf-8")
     bindings = {"market_dbs": {prof.db_id: str(db_path)}}
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(bindings))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: slot)
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: slot)
     return {"db_path": db_path, "profile": prof, "slot": slot, "pack": pack, "cfg": cfg_path, "cal": cal}
 
 
@@ -1580,7 +1580,7 @@ def test_core_market_6_crypto_perp_l2_sweep_and_mmr_liquidation(
 @pytest.mark.parametrize("backend", [None, BackendId.CRYPTO_PERP_NATIVE])
 def test_dual_venue_routes_with_shipped_rules(backend: BackendId | None) -> None:
     """P0-1: Shipped crypto_multi_venue/{database,rules}.yaml routes cleanly to crypto_perp_native."""
-    from tools.agent_harness.handlers.backtest import _resolve_backend_route
+    from tools.agent_harness.handlers._backtest_config import _resolve_backend_route
 
     market = MARKETS_DIR / "crypto_multi_venue"
     ids = ("SYNUSDT.BINANCE", "SYNUSDT.SYNVENUE")
@@ -1609,7 +1609,7 @@ def test_core_market_8_cross_venue_isolation_and_nautilus_multi_venue(
 ) -> None:
     """Core #8 + P0-1 + C6 (I6): Dual-venue same-UTC same-USDT capital & margin isolation via public backtest CLI + importer."""
     from tools.agent_harness import cli as harness_cli
-    from tools.agent_harness.handlers import backtest as bt_handler
+    from tools.agent_harness.handlers import _backtest_config as bt_cfg, _backtest_diagnostics as bt_diag, backtest as bt_handler
 
     cal = _cals["utc"]
     market = MARKETS_DIR / "crypto_multi_venue"
@@ -1671,7 +1671,7 @@ def test_core_market_8_cross_venue_isolation_and_nautilus_multi_venue(
         },
     }), encoding="utf-8")
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
     rc = harness_cli.main([
         "backtest", "--bundle", str(env["pack_dir"]), "--config", str(cfg_path),
         "--start-date", sessions[0], "--end-date", sessions[-1],
@@ -1753,7 +1753,7 @@ def test_crypto_perp_batch_reads_native_min_notional_counter(tmp_path: Path) -> 
     diag_path = tmp_path / "diagnostics.json"
     diag_path.write_text(json.dumps({"below_min_notional_events": 6, "liquidation_count": 0}), encoding="utf-8")
     assert _extract_min_notional_rejects({}, rec_dir) == 6
-    read_path, read_counts = bt_handler._read_crypto_perp_diagnostics(rec_dir)
+    read_path, read_counts = bt_diag._read_crypto_perp_diagnostics(rec_dir)
     assert read_path == str(diag_path)
     assert read_counts["below_min_notional_events"] == 6
     assert read_counts["liquidation_count"] == 0
@@ -1761,7 +1761,7 @@ def test_crypto_perp_batch_reads_native_min_notional_counter(tmp_path: Path) -> 
 
     # Reject booleans and negative integers; reject symlinked diagnostics.json fail-closed.
     diag_path.write_text(json.dumps({"below_min_notional_events": True, "liquidation_count": -1}), encoding="utf-8")
-    _, bad_counts = bt_handler._read_crypto_perp_diagnostics(rec_dir)
+    _, bad_counts = bt_diag._read_crypto_perp_diagnostics(rec_dir)
     assert bad_counts["below_min_notional_events"] is None
     assert bad_counts["liquidation_count"] is None
     assert _extract_min_notional_rejects({}, rec_dir) is None
@@ -1770,7 +1770,7 @@ def test_crypto_perp_batch_reads_native_min_notional_counter(tmp_path: Path) -> 
     target_file.write_text(json.dumps({"below_min_notional_events": 9}), encoding="utf-8")
     diag_path.unlink()
     diag_path.symlink_to(target_file)
-    sym_path, sym_counts = bt_handler._read_crypto_perp_diagnostics(rec_dir)
+    sym_path, sym_counts = bt_diag._read_crypto_perp_diagnostics(rec_dir)
     assert sym_path is None and sym_counts["below_min_notional_events"] is None
     assert _extract_min_notional_rejects({}, rec_dir) is None
 
@@ -1844,7 +1844,7 @@ def test_synthetic_nere3151_s05_batch_capitals_drop_top3_and_delta_sharpe(
         },
     }), encoding="utf-8")
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
 
     batch = run_capital_batch(
         bundle=env["pack_dir"], output_root=tmp_path / "batch_out",

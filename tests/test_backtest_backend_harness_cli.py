@@ -15,7 +15,9 @@ from targets._contracts.normalization import DEPLOY_MANIFEST_FILENAME
 from targets.signal_export import SignalExportTarget
 from tests.test_backtest_backend_importer import BarSchedule, _S0, _S1, _S2, _build_env, _profile, _slot, _write_bundle
 from tools.agent_harness import cli as harness_cli, runner as harness_runner
-from tools.agent_harness.handlers import backtest as bt_handler
+from tools.agent_harness.handlers import (
+    _backtest_config as bt_cfg, _backtest_diagnostics as bt_diag, _backtest_executors as bt_exec, backtest as bt_handler,
+)
 from tools.backtest_backends import (
     BACKEND_REGISTRY, EnvCheckResult, env_dir_for, repair_command_for, sha256_file as backend_sha256,
 )
@@ -55,7 +57,7 @@ def s8_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     env["signal_v2"], env["signal_v1"] = v2_open_dir, v1_dir
     env["signal_sha"] = sha256_file(v2_open_dir / "target_positions.parquet")
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
     return env
 
 
@@ -101,7 +103,7 @@ def test_ce1_nautilus_env_missing_or_mismatch_no_install(s8_env: dict[str, Any],
 def test_nautilus_unregistered_fails_closed_without_fallback(s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     called: list[Any] = []
     monkeypatch.delitem(BACKEND_REGISTRY, BackendId.NAUTILUS, raising=False)
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: called.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: called.append(kw))
     rc, payload = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus", "--output-root", str(tmp_path / "out")], capsys)
     assert rc != 0 and payload["ok"] is False and payload["backend"] == "nautilus" and called == []
     assert payload["summary"]["reason"] == "backend_failed" and "not registered" in payload["error"]["message"].lower()
@@ -124,7 +126,7 @@ def test_ce2_default_backend_and_cli_overrides_config(s8_env: dict[str, Any], tm
 
     # S4(b): CLI --backend vnpy overrides config backend=vectorbt_native and fails closed.
     native_calls: list[Any] = []
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
     rc2, p2 = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--config", str(cfg_vbt), "--backend", "vnpy", "--output-root", str(tmp_path / "out2")], capsys)
     assert rc2 != 0 and p2["ok"] is False and p2["backend"] == "vnpy" and native_calls == []
     assert p2["summary"]["reason"] == "backend_failed" and "not implemented" in p2["error"]["message"].lower()
@@ -161,10 +163,10 @@ def test_futures_default_routes_to_nautilus_without_fallback(
     monkeypatch.setitem(BACKEND_REGISTRY, BackendId.NAUTILUS, adapter)
     native_calls: list[Any] = []
     launch_backends: list[BackendId] = []
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
     if case == "fake_env_ok":
         monkeypatch.setattr(
-            bt_handler, "launch_backend",
+            bt_exec, "launch_backend",
             lambda adp, **kw: (launch_backends.append(adp.backend_id), LaunchResult(False, adp.backend_id, 2, failure_reason=FailureReason.BACKEND_FAILED, error="fake_stop"))[1],
         )
     rc, payload = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--env-root", str(env_root), "--output-root", str(tmp_path / "out")], capsys)
@@ -180,8 +182,8 @@ def test_non_futures_slot_defaults_to_vectorbt_native(
 ) -> None:
     """S3: non-futures slot omitting --backend defaults to vectorbt_native without checking Nautilus env."""
     equity_slot = _make_equity_proxy_slot(s8_env["slot"])
-    assert not bt_handler._is_futures_slot(equity_slot)
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: equity_slot)
+    assert not bt_cfg._is_futures_slot(equity_slot)
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: equity_slot)
     nautilus_calls: list[str] = []
     monkeypatch.setattr(bt_handler, "get_backend", lambda *a: (nautilus_calls.append("get_backend"), (_ for _ in ()).throw(AssertionError("get_backend must not run"))))
     monkeypatch.setattr(bt_handler, "check_env", lambda *a, **kw: (nautilus_calls.append("check_env"), (_ for _ in ()).throw(AssertionError("check_env must not run"))))
@@ -207,7 +209,7 @@ def test_futures_default_nautilus_preflight_blocks_invalid_configs(
     cfg = tmp_path / "bt.json"
     cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules), **bt_cfg}}), encoding="utf-8")
     native_calls: list[Any] = []
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: native_calls.append(a))
     out_root = tmp_path / "out"
     rc, res = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--config", str(cfg), "--output-root", str(out_root)], capsys)
@@ -244,7 +246,7 @@ def test_strategy_ref_gate_follows_resolved_default_backend(
     """S7: --strategy-ref gate evaluates against the resolved backend."""
     if case == "equity_default":
         equity_slot = _make_equity_proxy_slot(s8_env["slot"])
-        monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: equity_slot)
+        monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: equity_slot)
     argv = [
         "backtest", "--bundle", str(s8_env["signal_v2"]), *extra_argv,
         "--strategy-ref", "active_passive_chase:ActivePassiveChaseStrategy",
@@ -303,7 +305,7 @@ def test_nq_default_remains_runnable(tmp_path, monkeypatch, capsys):
     SignalExportTarget().export(bundle, pack, market_db=db, slot=slot, target_positions=[
         dict(timestamp_utc=ts.isoformat(), session_id=day, instrument_id="NQ2606.CME", target_weight=0.01),
     ])
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: slot)
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: slot)
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {profile.db_id: str(db)}}))
     rc, p = _run_cli(["backtest", "--bundle", str(pack), "--output-root", str(tmp_path / "out")], capsys)
     assert rc == 0 and p["ok"], p["error"]
@@ -399,10 +401,10 @@ def test_default_rb_missing_builtin_rules_hint(tmp_path, monkeypatch, capsys):
 
 
 def test_ce3_identical_runs_reuse_record_and_match_metrics(s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    real_exec, calls = bt_handler._execute_vectorbt_native, 0
+    real_exec, calls = bt_exec._execute_vectorbt_native, 0
     def _spy(**kw: Any) -> Path:
         nonlocal calls; calls += 1; return real_exec(**kw)
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", _spy)
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", _spy)
     out_root = tmp_path / "out"
     rc1, p1 = _run_cli(["backtest", "--backend", "vectorbt_native", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(out_root), "--run-id", "r1"], capsys)
     rc2, p2 = _run_cli(["backtest", "--backend", "vectorbt_native", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(out_root), "--run-id", "r2"], capsys)
@@ -416,7 +418,7 @@ def test_ce3_identical_runs_reuse_record_and_match_metrics(s8_env: dict[str, Any
         session_calendar=s8_env["slot"].calendar,
     )
     assert json.dumps(p1["metrics"]["record_metrics"], sort_keys=True) == json.dumps(
-        bt_handler._record_metrics_dict(legacy_metrics), sort_keys=True,
+        bt_diag._record_metrics_dict(legacy_metrics), sort_keys=True,
     )
 
 
@@ -439,7 +441,7 @@ print("夏普比率: 99.99")
     _make_fake_env(adapter, env_root)
     monkeypatch.setitem(BACKEND_REGISTRY, BackendId.NAUTILUS, adapter)
     native_calls: list[Any] = []
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
     rc, payload = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus", "--env-root", str(env_root), "--output-root", str(tmp_path / "out")], capsys)
     assert rc != 0 and payload["ok"] is False and payload["summary"]["reason"] == "record_rejected"
     assert payload["backend"] == "nautilus" and payload["backend_version"] == "1.231.0-fake" and payload["metrics"]["failed_check_id"] == "fill_outside_bar_range"
@@ -517,7 +519,7 @@ def test_native_executes_both_hourly_targets(tmp_path: Path, monkeypatch: pytest
     SignalExportTarget().export(bundle, pack, market_db=db, slot=slot, target_positions=[
         dict(timestamp_utc=t.strftime("%Y-%m-%dT%H:%M:%SZ"), session_id=_S2, instrument_id=inst, target_weight=w) for t, w in zip(times[:2], [0.1, 0.2])])
     monkeypatch.setattr(bt_handler, "binding_contract", lambda **_: {"market_dbs": {profile.db_id: str(db)}})
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_: slot)
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_: slot)
     rc, p = _run_cli(["backtest", "--backend", "vectorbt_native", "--bundle", str(pack), "--output-root", str(tmp_path / "out")], capsys)
     assert rc == 0 and p["metrics"]["reconciliation"]["max_abs_deviation"] == pytest.approx(0.0)
 
@@ -644,8 +646,8 @@ def test_invalid_timeout_returns_structured_failure(s8_env, tmp_path, monkeypatc
     cfg = tmp_path / "timeout.yaml"
     cfg.write_text(f"backtest:\n  timeout_sec: {raw_val}\n", encoding="utf-8")
     launched: list[Any] = []
-    monkeypatch.setattr(bt_handler, "launch_backend", lambda *a, **kw: launched.append(kw))
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: launched.append(kw))
+    monkeypatch.setattr(bt_exec, "launch_backend", lambda *a, **kw: launched.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: launched.append(kw))
     argv = [
         "backtest", "--bundle", str(s8_env["signal_v2"]), "--config", str(cfg), "--output-root", str(tmp_path / "out")
     ]
@@ -692,8 +694,8 @@ def test_invalid_numeric_config_writes_only_requested_failure_json(
     out = tmp_path / "out"
     json_out = tmp_path / "result.json"
     launched = []
-    monkeypatch.setattr(bt_handler, "launch_backend", lambda *a, **kw: launched.append(kw))
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda *a, **kw: launched.append(kw))
+    monkeypatch.setattr(bt_exec, "launch_backend", lambda *a, **kw: launched.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda *a, **kw: launched.append(kw))
     rc, payload = _run_cli([
         "backtest", "--bundle", str(s8_env["signal_v2"]), "--config", str(cfg),
         "--output-root", str(out), "--json-out", str(json_out),
@@ -732,7 +734,7 @@ def test_backtest_config_timeout_reaches_launcher(
         seen.append(kw["timeout_sec"])
         return LaunchResult(False, BackendId.NAUTILUS, 3, failure_reason=FailureReason.BACKEND_TIMEOUT)
 
-    monkeypatch.setattr(bt_handler, "launch_backend", _fake_launch)
+    monkeypatch.setattr(bt_exec, "launch_backend", _fake_launch)
     rc, p = _run_cli(argv, capsys)
     assert rc != 0 and p["summary"]["reason"] == "backend_timeout" and seen == [expected]
 
@@ -761,7 +763,7 @@ def test_final_backend_dir_symlink_rejected_without_executing_backend(s8_env, tm
     cache_dir.mkdir(parents=True)
     (cache_dir / "vectorbt_native").symlink_to(external)
     called: list[Any] = []
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: called.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: called.append(kw))
     argv = [
         "backtest", "--backend", "vectorbt_native", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(out_root),
         "--execution-dir", str(cache_dir),
@@ -881,7 +883,7 @@ def test_native_fill_prefix_ignores_later_hourly_close(tmp_path, monkeypatch, ca
     sched = BarSchedule(slot.calendar, "1h", view="ETH", bucket_strategy="segment_anchored")
     times = list(sched.for_session(_S2)["start_utc"])
     bundle, _ = _write_bundle(tmp_path, slot, frequency="1h")
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: slot)
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: slot)
     prefix = []
     for close in (100.0, 120.0):
         db, pack = tmp_path / f"m{close}.duckdb", tmp_path / f"s{close}"
@@ -1032,7 +1034,7 @@ def test_execution_price_field_close_rejected_without_running_backend(s8_env, tm
     cfg = tmp_path / "close.yaml"
     cfg.write_text("backtest:\n  execution_price_field: close\n", encoding="utf-8")
     called: list[Any] = []
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: called.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: called.append(kw))
     argv = [
         "backtest", "--bundle", str(s8_env["signal_v2"]),
         "--config", str(cfg), "--output-root", str(tmp_path / "out"),
@@ -1059,8 +1061,8 @@ def test_native_rejects_signal_after_bar_start(
         ],
     )
     called: list[Any] = []
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: called.append(kw))
-    monkeypatch.setattr(bt_handler, "launch_backend", lambda *a, **kw: called.append(kw))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: called.append(kw))
+    monkeypatch.setattr(bt_exec, "launch_backend", lambda *a, **kw: called.append(kw))
     argv = ["backtest", "--backend", backend, "--bundle", str(pack), "--output-root", str(tmp_path / "out")]
     if backend == "nautilus":
         monkeypatch.setattr(bt_handler, "get_backend", lambda *_: object())
@@ -1152,13 +1154,13 @@ def test_native_respects_explicit_slot_delivery_month(
                 }
             ],
         )
-        monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: slot_excl)
+        monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: slot_excl)
         rc, p = _run_cli(["backtest", "--backend", "vectorbt_native", "--bundle", str(pack), "--output-root", str(tmp_path / "out")], capsys)
         assert rc == 0 and p["ok"]
         ref = next(a["path"] for a in p["artifacts"] if a["artifact_type"] == "execution_record")
         assert len(read_execution_record(ref).fills) == 0
         if check_key:
-            monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: slot_incl)
+            monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: slot_incl)
             rc2, p2 = _run_cli(["backtest", "--backend", "vectorbt_native", "--bundle", str(pack), "--output-root", str(tmp_path / "out2")], capsys)
             assert rc2 == 0 and p2["ok"] and p2["metrics"]["run_key"] != p["metrics"]["run_key"]
 
@@ -1804,10 +1806,10 @@ def test_root_only_margin_key_cannot_pass_shared_preflight() -> None:
         "contracts": {cid: {"product_root": "RB", "margin_rate": 0.12}},
     })
     with pytest.raises(ValueError, match="margin_rates"):
-        bt_handler._validate_nautilus_margin_config(FuturesExecutionConfig(margin_rates={"RB": 0.12}, target_weight_basis="margin"), rules, [cid], slot=None)
-    bt_handler._validate_nautilus_margin_config(FuturesExecutionConfig(margin_rates={cid: 0.12}), rules, [cid, extra], slot=None)
+        bt_cfg._validate_nautilus_margin_config(FuturesExecutionConfig(margin_rates={"RB": 0.12}, target_weight_basis="margin"), rules, [cid], slot=None)
+    bt_cfg._validate_nautilus_margin_config(FuturesExecutionConfig(margin_rates={cid: 0.12}), rules, [cid, extra], slot=None)
     with pytest.raises(ValueError, match="margin_rates"):
-        bt_handler._validate_nautilus_margin_config(FuturesExecutionConfig(margin_rates={cid: 0.2}), rules, [cid], slot=None)
+        bt_cfg._validate_nautilus_margin_config(FuturesExecutionConfig(margin_rates={cid: 0.2}), rules, [cid], slot=None)
 
 
 @pytest.mark.parametrize("alias", ["rb", "RB.SHFE"])
@@ -1825,7 +1827,7 @@ def test_margin_alias_fails_preflight(alias: str) -> None:
     })
     cfg = FuturesExecutionConfig(margin_rates={alias: 0.1}, target_weight_basis="margin")
     with pytest.raises(ValueError, match="margin_rates"):
-        bt_handler._validate_nautilus_margin_config(cfg, rules, [cid], slot=None)
+        bt_cfg._validate_nautilus_margin_config(cfg, rules, [cid], slot=None)
 
 
 @pytest.mark.parametrize(("margin_rate_cfg", "expected_rc"), [(None, 0), (1.0, 2), (0.1, 0)])
@@ -1894,7 +1896,7 @@ def test_equity_gate_uses_nominal_execution(
         bundle, _ = _write_bundle(tmp_path, slot)
         SignalExportTarget().export(bundle, pack, market_db=db, slot=slot, target_positions=[
             dict(timestamp_utc=ts.isoformat(), session_id=day, instrument_id=cid, target_weight=0.1)])
-        monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: slot)
+        monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: slot)
         cfg.write_text(json.dumps({"backtest": {"futures_execution": {"leverage": 2.0},
                                                 "gate": {"max_abs_weight_deviation": 0.01}}}), encoding="utf-8")
         rc, res = _run_cli(["backtest", "--bundle", str(pack), "--market-db", str(db),
@@ -1920,7 +1922,7 @@ def test_nautilus_concrete_margin_override_passes_post_snapshot_recheck(
     monkeypatch.setattr(bt_handler, "export_backtest_snapshot", lambda *a, **kw: SimpleNamespace(**{**orig_export(*a, **kw).__dict__, "instruments": ("RB2505.SHFE", "RB2510.SHFE")}))
     monkeypatch.setattr(bt_handler, "get_backend", lambda *_: SimpleNamespace(runner_source_path=lambda: Path(__file__)))
     monkeypatch.setattr(bt_handler, "check_env", lambda *a, **kw: SimpleNamespace(status="ok", lockfile_sha256="a" * 64))
-    monkeypatch.setattr(bt_handler, "launch_backend", lambda *a, **kw: (launched.append(True), LaunchResult(False, BackendId.NAUTILUS, 2, failure_reason=FailureReason.BACKEND_FAILED))[1])
+    monkeypatch.setattr(bt_exec, "launch_backend", lambda *a, **kw: (launched.append(True), LaunchResult(False, BackendId.NAUTILUS, 2, failure_reason=FailureReason.BACKEND_FAILED))[1])
     _run_cli(["backtest", "--backend", "nautilus", "--bundle", str(s8_env["signal_v2"]), "--config", str(cfg), "--output-root", str(tmp_path / "out")], capsys)
     assert launched == [True]
 
@@ -1934,7 +1936,7 @@ def test_nautilus_forwards_missing_bar_and_roll_fallback_policies(
     monkeypatch.setattr(bt_handler, "check_env", lambda *a, **kw: SimpleNamespace(status="ok", lockfile_sha256="a" * 64))
     captured: list[tuple[dict[str, Any], str]] = []
     monkeypatch.setattr(
-        bt_handler, "launch_backend",
+        bt_exec, "launch_backend",
         lambda *a, **kw: (
             captured.append((kw["run_spec"], Path(kw["execution_dir"]).name)),
             LaunchResult(False, BackendId.NAUTILUS, 3, "rk", failure_reason=FailureReason.BACKEND_FAILED,
@@ -1973,7 +1975,7 @@ def test_nautilus_margin_and_liquidation_harness_errors(
     monkeypatch.setattr(bt_handler, "get_backend", lambda *_: SimpleNamespace(runner_source_path=lambda: Path(__file__)))
     monkeypatch.setattr(bt_handler, "check_env", lambda *a, **kw: SimpleNamespace(status="ok", lockfile_sha256="a" * 64))
     monkeypatch.setattr(
-        bt_handler, "launch_backend",
+        bt_exec, "launch_backend",
         lambda *a, **kw: (
             captured.append(kw["run_spec"]),
             LaunchResult(False, BackendId.NAUTILUS, 3, "rk", failure_reason=FailureReason.BACKEND_FAILED,
@@ -2053,7 +2055,7 @@ def test_nautilus_run_key_sensitive_to_exec_fields(
         captured_keys.append(rk)
         return LaunchResult(False, BackendId.NAUTILUS, 2, failure_reason=FailureReason.BACKEND_FAILED, run_key=rk)
 
-    monkeypatch.setattr(bt_handler, "launch_backend", _capture_spec)
+    monkeypatch.setattr(bt_exec, "launch_backend", _capture_spec)
     variants = [
         {"rules_path": str(rules)},
         {"rules_path": str(rules), "futures_execution": {"leverage": 2.0}},
@@ -2397,7 +2399,7 @@ def test_read_nautilus_diagnostics_sidecar(tmp_path: Path, case: str) -> None:
             "rejected_orders": "oops", "margin_clipped_events": True,
             "liquidation_count": -1, "open_deferred_rolls_at_end": "x", "lot_floored_to_zero_events": 1.5,
         }), encoding="utf-8")
-    path_out, counts = bt_handler._read_nautilus_diagnostics(rec_dir)
+    path_out, counts = bt_diag._read_nautilus_diagnostics(rec_dir)
     if case == "valid":
         assert path_out == str(diag_p)
         assert counts == {
@@ -2414,7 +2416,7 @@ def test_read_nautilus_diagnostics_sidecar(tmp_path: Path, case: str) -> None:
 def test_optional_diagnostics_log_lstat_eio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """R4: runner.log lstat EIO degrades cleanly to None diagnostics instead of failing backtest."""
     import errno
-    from tools.agent_harness.handlers.backtest import _read_nautilus_diagnostics
+    from tools.agent_harness.handlers._backtest_diagnostics import _read_nautilus_diagnostics
 
     record_dir = tmp_path / "execution_record"
     record_dir.mkdir()
@@ -2486,7 +2488,7 @@ def test_nautilus_run_key_binds_product_root(s8_env, tmp_path, monkeypatch, caps
         return LaunchResult(False, BackendId.NAUTILUS, 2, failure_reason=FailureReason.BACKEND_FAILED)
 
     monkeypatch.setattr(bt_handler, "check_env", lambda *a, **kw: SimpleNamespace(status="ok", lockfile_sha256="a" * 64))
-    monkeypatch.setattr(bt_handler, "launch_backend", launch)
+    monkeypatch.setattr(bt_exec, "launch_backend", launch)
     with duckdb.connect(str(s8_env["db_path"])) as conn:
         conn.execute(
             "CREATE TABLE instrument_metadata AS SELECT DISTINCT instrument_id, 'ALT' AS product_root, "
@@ -2576,7 +2578,7 @@ def test_c1_declarative_routing_priority_and_no_cn_futures_helper(
         market_db_profile=SimpleNamespace(asset_classes=("futures",), market_domain="global_futures", currency="CNY"),
         bar_feed=SimpleNamespace(provider_kind="futures", view="ETH", frequency=None),
     )
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: non_dom_slot)
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: non_dom_slot)
     monkeypatch.setattr(bt_handler, "resolve_slot_calendar_hash", lambda _s: s8_env["slot"].calendar.calendar_hash)
     rc_gdef, p_gdef = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(tmp_path / "o3"), "--dry-run"], capsys)
     assert rc_gdef == 0 and p_gdef["backend"] == "vectorbt_native"
@@ -2616,7 +2618,7 @@ def test_c1_capability_mismatch_fails_closed(
 ) -> None:
     """NERE-3168/NERE-3179 C4: backend capability mismatches fail closed without silent downgrade or subprocess launch."""
     if use_equity_slot:
-        monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: _make_equity_proxy_slot(s8_env["slot"]))
+        monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: _make_equity_proxy_slot(s8_env["slot"]))
     argv = ["backtest", "--bundle", str(s8_env["signal_v2"]), *extra_argv, "--output-root", str(tmp_path / "out"), "--dry-run"]
     if rules_overrides is not None:
         rules = _write_v1_exec_rules(tmp_path / "bad_rules.json", **rules_overrides)
@@ -2624,7 +2626,7 @@ def test_c1_capability_mismatch_fails_closed(
         cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules)}}), encoding="utf-8")
         argv += ["--config", str(cfg)]
     calls: list[Any] = []
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: calls.append(("vbt", kw)))
+    monkeypatch.setattr(bt_exec, "_execute_vectorbt_native", lambda **kw: calls.append(("vbt", kw)))
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: calls.append(("popen", a)))
     rc, res = _run_cli(argv, capsys)
     assert rc == harness_runner.EXIT_PRECONDITION and res["ok"] is False and calls == []
@@ -2638,21 +2640,21 @@ def test_c1_dynamic_year_freq_derives_252d_and_365d(
     from utils.session_calendar import SessionCalendar
 
     seen_year_freqs: list[str] = []
-    real_sim = bt_handler.execute_portfolio_simulation
+    real_sim = bt_exec.execute_portfolio_simulation
 
     def _spy_sim(*args: Any, **kwargs: Any) -> Any:
         seen_year_freqs.append(str(kwargs["year_freq"]))
         return real_sim(*args, **kwargs)
 
-    monkeypatch.setattr(bt_handler, "execute_portfolio_simulation", _spy_sim)
+    monkeypatch.setattr(bt_exec, "execute_portfolio_simulation", _spy_sim)
     rc1, p1 = _run_cli(["backtest", "--backend", "vectorbt_native", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(tmp_path / "out_252")], capsys)
     assert rc1 == 0 and p1["ok"] is True
     assert seen_year_freqs == ["252D"]
 
     # 7-day 24/7 calendar resolves to 365D.
     cal_365 = SessionCalendar("UTC_24X7", "2025-12-29", "2026-01-08")
-    assert f"{int(round(bt_handler.calendar_annual_sessions(cal_365)))}D" == "365D"
-    monkeypatch.setattr(bt_handler, "calendar_annual_sessions", lambda _cal: 365.0)
+    assert f"{int(round(bt_exec.calendar_annual_sessions(cal_365)))}D" == "365D"
+    monkeypatch.setattr(bt_exec, "calendar_annual_sessions", lambda _cal: 365.0)
     rc2, p2 = _run_cli(["backtest", "--backend", "vectorbt_native", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(tmp_path / "out_365")], capsys)
     assert rc2 == 0 and p2["ok"] is True
     assert seen_year_freqs == ["252D", "365D"]
@@ -2679,7 +2681,7 @@ def test_c4_i6_position_continuity_with_suspended_bar_rejection(
     suspended_slot = SimpleNamespace(
         **{**vars(s8_env["slot"]), "microstructure": SimpleNamespace(tradability_mask=_mask_day2, exclude_delivery_month=False)}
     )
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: suspended_slot)
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: suspended_slot)
     rc, res = _run_cli([
         "backtest", "--backend", "vectorbt_native", "--bundle", str(sig_pack),
         "--weight-tolerance", "1.0", "--output-root", str(tmp_path / "out_c4"),
@@ -2708,7 +2710,7 @@ def test_c4_i6_position_continuity_with_suspended_bar_rejection(
 @pytest.mark.parametrize("explicit", [None, "nautilus"])
 def test_c1_nautilus_multi_currency_routing_and_mixed_currency_fail_closed(explicit: str | None) -> None:
     """NERE-3179 C1/C4: USD CME routes to Nautilus with rules/explicit flag, while mixed currencies and inverse fail closed."""
-    from tools.agent_harness.handlers.backtest import _resolve_backend_route
+    from tools.agent_harness.handlers._backtest_config import _resolve_backend_route
     from utils.contracts.execution_rules import parse_execution_rules
     from utils.session_calendar import SessionCalendar
     from utils.slots.contracts import InstrumentSpec
@@ -2770,7 +2772,7 @@ def test_nere3171_snapshot_universe_and_run_meta_periods_per_year(
         min_qty=0.002, min_notional=10.0, instrument_kind="linear_perp",
         venue="BINANCE", settlement_currency="USDT", pnl_model="linear",
     )
-    uni = bt_handler._SnapshotUniverse({"BTCUSDT.BINANCE": frac_spec}, asset_class="futures", currency="USDT")
+    uni = bt_exec._SnapshotUniverse({"BTCUSDT.BINANCE": frac_spec}, asset_class="futures", currency="USDT")
     inst_spec = uni.instrument_spec("BTCUSDT.BINANCE")
     assert (inst_spec.qty_step, inst_spec.min_qty, inst_spec.min_notional, inst_spec.instrument_kind) == (
         0.001, 0.002, 10.0, "linear_perp"
@@ -2894,7 +2896,7 @@ def _build_nautilus_multi_market_cli_env(
     cfg_path.write_text(json.dumps({"backtest": bt_cfg}), encoding="utf-8")
     bindings = {"market_dbs": {prof.db_id: str(db_path)}}
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(bindings))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: slot)
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: slot)
     return {"db_path": db_path, "profile": prof, "slot": slot, "pack": pack, "cfg": cfg_path, "rules": rules_path, "bindings": bindings}
 
 
@@ -3370,7 +3372,7 @@ def test_l2_auto_export_preserves_alias(
         assert kwargs["inputs"]["snapshot_manifest"].is_file()
         raise ValueError("snapshot staged")
 
-    monkeypatch.setattr(bt_handler, "launch_backend", stop)
+    monkeypatch.setattr(bt_exec, "launch_backend", stop)
     _, result = _run_cli([
         "backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus",
         "--config", str(cfg), "--output-root", str(tmp_path / "out"),

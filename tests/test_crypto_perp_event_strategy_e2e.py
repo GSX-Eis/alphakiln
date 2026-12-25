@@ -23,7 +23,7 @@ from factor_synthesis.strategy_bundle import (
 )
 from targets.signal_export import SignalExportTarget
 from tools.agent_harness import cli as harness_cli
-from tools.agent_harness.handlers import backtest as bt_handler
+from tools.agent_harness.handlers import _backtest_config as bt_cfg, backtest as bt_handler
 from tools.agent_harness.handlers.backtest_batch import run_capital_batch
 from tools.backtest_backends import export_backtest_snapshot, import_execution_record
 from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, run_crypto_perp_backtest
@@ -454,7 +454,7 @@ def test_s4_i5_reference_strategy_cli_cache_and_param_invalidation(
     params_file.write_text(json.dumps({"hedge_instrument": _SYNH, "allocation_fraction": 0.2, "hold_hours": 168.0}), encoding="utf-8")
 
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
 
     def _run_cli(run_id: str, ref: str = _STRATEGY_REF) -> dict[str, Any]:
         with contextlib.redirect_stdout(io.StringIO()) as buf:
@@ -528,7 +528,7 @@ def test_s4_i6_run_capital_batch_l2_impact_and_conservation(
     params_file.write_text(json.dumps({"hedge_instrument": _SYNH, "allocation_fraction": 0.25, "hold_hours": 4.0}), encoding="utf-8")
 
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
 
     batch = run_capital_batch(
         bundle=env["signal_dir"], output_root=tmp_path / "batch_out",
@@ -602,7 +602,7 @@ def test_s4_i6_multi_venue_capitals_isolation_and_single_venue_liquidation(
     params_file.write_text(json.dumps({"allocation_fraction": 0.5, "stop_loss_pct": None, "hold_hours": 8.0}), encoding="utf-8")
 
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
 
     with contextlib.redirect_stdout(io.StringIO()) as buf:
         rc = harness_cli.main([

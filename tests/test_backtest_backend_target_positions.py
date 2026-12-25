@@ -428,7 +428,7 @@ def test_target_positions_path_stat_error_preserves_backtest(tmp_path, monkeypat
 
 def test_shfe_rb_daily_target_positions_bar_start_and_signal_validation_nere2827(tmp_path: Path) -> None:
     """CE4, CE5 & CE6 (I2/I5): daily target_positions uses BarSchedule start_utc while execution_record stays 07:00Z."""
-    from tools.agent_harness.handlers.backtest import _load_snapshot_bars_and_validate_signals
+    from tools.agent_harness.handlers._backtest_executors import _load_snapshot_bars_and_validate_signals
 
     dates = pd.DatetimeIndex(["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"])
     slot, _, prices = _shfe_slot(dates, delta=0.0, roll_idx=3)

@@ -33,7 +33,7 @@ from factor_synthesis.strategy_bundle import (
 )
 from targets.signal_export import SignalExportTarget
 from tools.agent_harness import runner as harness_runner
-from tools.agent_harness.handlers import backtest as bt_handler
+from tools.agent_harness.handlers import _backtest_config as bt_cfg, _backtest_diagnostics as bt_diag, backtest as bt_handler
 from tools.agent_harness.handlers.backtest_batch import DEFAULT_CAPITAL_TIERS, run_capital_batch
 from utils.bars.catalog import CatalogEntry, register_entry
 from utils.contracts.execution_record import (
@@ -462,7 +462,7 @@ def test_c3_multi_capital_batch_independent_paths_and_min_notional(
     """NERE-3172 C3: Independent $1k vs $10k execution produces distinct execution_record.v2 & real min_notional rejection."""
     env = _build_crypto_min_notional_env(tmp_path)
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
 
     batch = run_capital_batch(
         bundle=env["signal_v2"],
@@ -614,16 +614,16 @@ def test_capital_batch_retries_incomplete_diagnostics(tmp_path: Path, monkeypatc
     """Gate 1 R1 P1 #7: Failed diagnostics write must not publish reusable cache without diagnostics."""
     env = _build_crypto_min_notional_env(tmp_path)
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: env["slot"])
     args = dict(bundle=env["signal_v2"], output_root=tmp_path / "batch",
                 capitals=[1000., 10000.], backend="vectorbt_native")
-    write = bt_handler._write_json_anchored
+    write = bt_diag._write_json_anchored
     def fail_diagnostics(path: Path, payload: Any, **kwargs: Any) -> Any:
         if path.name == "diagnostics.json":
             raise OSError("synthetic diagnostics write failure")
         return write(path, payload, **kwargs)
     with monkeypatch.context() as mp:
-        mp.setattr(bt_handler, "_write_json_anchored", fail_diagnostics)
+        mp.setattr(bt_diag, "_write_json_anchored", fail_diagnostics)
         assert not run_capital_batch(**args).all_ok
     retry = run_capital_batch(**args)
     assert retry.all_ok

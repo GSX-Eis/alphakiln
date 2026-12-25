@@ -3108,7 +3108,7 @@ def test_harness_v2_rejects_bundle_calendar_mismatch(
     # Re-create a legacy pack whose market identity matched its execution slot
     # while its research provenance came from a different calendar.
     from tools.agent_harness import cli
-    from tools.agent_harness.handlers import backtest as bt_handler
+    from tools.agent_harness.handlers import _backtest_config as bt_cfg
     from utils.market_db.research import open_research_slot, resolve_research_slot
 
     oob_out = bdir / "signal_export" if nested else tmp_path / "oob_day"
@@ -3124,7 +3124,7 @@ def test_harness_v2_rejects_bundle_calendar_mismatch(
     identity = {**manifest.metadata["market_identity"], "calendar_hash": day_hash}
     if not nested:
         capsys.readouterr()
-        monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_args: slot_day_obj)
+        monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_args: slot_day_obj)
         rc = cli.main(["backtest", "--bundle", str(oob_out),
                        "--output-root", str(tmp_path / "backtest-out"), "--dry-run"])
         backtest = json.loads(capsys.readouterr().out)
@@ -3151,7 +3151,7 @@ def test_harness_v2_rejects_bundle_calendar_mismatch(
                              metadata={**manifest.metadata, "market_identity": identity, "provenance": provenance})
 
     capsys.readouterr()
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_args: slot_day_obj)
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_args: slot_day_obj)
     rc = cli.main(["backtest", "--bundle", str(bdir if nested else oob_out),
                    "--output-root", str(tmp_path / "backtest-out"), "--dry-run"])
     backtest = json.loads(capsys.readouterr().out)
