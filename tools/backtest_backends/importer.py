@@ -43,6 +43,7 @@ from utils.time_axis import BarSchedule, Frequency
 LOSS_REPORT_SCHEMA_VERSION, LOSS_REPORT_FILENAME, LOSS_DEVIATIONS_FILENAME = "execution_loss_report.v1", "execution_loss_report.json", "execution_loss_deviations.parquet"
 _EXPIRY_COLS, _MULT_COLS = ("contract_expiry", "expiry_date", "last_trading_date", "expiration_date"), ("point_value", "contract_multiplier")
 _VALID_FILL_MODELS = frozenset({"bar", "bar_open", "bar_close", "l2_orderbook"})
+_VALID_L2_REF_PRICES = frozenset({"bbo_directional", "mid"})
 _VALID_VALUATION_SOURCES = frozenset({"bar_close", "mark_price"})
 _VALID_CARRY_MODELS = frozenset({"none", "funding_rate", "borrow_dividend"})
 _L2_SEQ_COLS = ("sequence", "seq", "update_id")
@@ -69,6 +70,7 @@ class ExecutionLossSummary:
     exceeding_tolerance_bars: int
     weight_tolerance: float
     coverage: float
+    missing_reference_rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -632,6 +634,102 @@ def _req_finite_float(raw: Any, check_id: ImportCheckId, label: str, *, positive
     return fv
 
 
+def _parse_slip_rate(raw: Any, label: str, *, require_lt_one: bool, err_cls: Any) -> float:
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (Real, Decimal)):
+        raise err_cls(f"{label}: expected finite non-negative number, got {raw!r}")
+    try:
+        val = float(raw)
+    except OverflowError as exc:
+        raise err_cls(f"{label}: expected finite non-negative number, got {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0 or (require_lt_one and val >= 1.0):
+        bound = "in [0, 1)" if require_lt_one else ">= 0"
+        raise err_cls(f"{label}: slippage rate must be finite and {bound}, got {val!r}")
+    return val
+
+
+def normalize_slippage_overrides(
+    raw: Mapping[Any, Any] | None, *, err_cls: Any = ValueError,
+) -> tuple[dict[str, float], dict[tuple[str, str], float]]:
+    """Validate and split slippage overrides into contract-level and (contract_id, side) maps."""
+    contract_rates: dict[str, float] = {}
+    side_rates: dict[tuple[str, str], float] = {}
+    if raw is None:
+        return contract_rates, side_rates
+    if not isinstance(raw, Mapping):
+        raise err_cls(f"slippage_overrides must be a mapping, got {type(raw).__name__}")
+    for key, val in raw.items():
+        if isinstance(key, tuple):
+            if len(key) != 2 or not isinstance(key[0], str) or not isinstance(key[1], str):
+                raise err_cls(f"slippage_overrides tuple key must be (contract_id, side), got {key!r}")
+            cid, side = key[0].strip(), key[1].strip().upper()
+            if not cid or side not in ("BUY", "SELL"):
+                raise err_cls(f"slippage_overrides invalid (contract_id, side) key: {key!r}")
+            if (cid, side) in side_rates:
+                raise err_cls(f"Duplicate slippage_overrides entry for ({cid!r}, {side!r})")
+            side_rates[(cid, side)] = _parse_slip_rate(
+                val, f"slippage_overrides[{cid!r}, {side!r}]", require_lt_one=(side == "SELL"), err_cls=err_cls,
+            )
+            continue
+        if not isinstance(key, str) or not key.strip():
+            raise err_cls(f"slippage_overrides key must be a non-empty contract_id or (contract_id, side), got {key!r}")
+        cid = key.strip()
+        if isinstance(val, Mapping):
+            if not val:
+                raise err_cls(f"slippage_overrides[{cid!r}] mapping must be non-empty")
+            for sk, sv in val.items():
+                if not isinstance(sk, str) or not sk.strip():
+                    raise err_cls(f"slippage_overrides[{cid!r}] side key must be 'BUY', 'SELL', or 'DEFAULT', got {sk!r}")
+                su = sk.strip().upper()
+                if su == "DEFAULT":
+                    if cid in contract_rates:
+                        raise err_cls(f"Duplicate slippage_overrides contract entry for {cid!r}")
+                    contract_rates[cid] = _parse_slip_rate(sv, f"slippage_overrides[{cid!r}]", require_lt_one=True, err_cls=err_cls)
+                elif su in ("BUY", "SELL"):
+                    if (cid, su) in side_rates:
+                        raise err_cls(f"Duplicate slippage_overrides entry for ({cid!r}, {su!r})")
+                    side_rates[(cid, su)] = _parse_slip_rate(
+                        sv, f"slippage_overrides[{cid!r}][{su!r}]", require_lt_one=(su == "SELL"), err_cls=err_cls,
+                    )
+                else:
+                    raise err_cls(f"slippage_overrides[{cid!r}] unsupported side key {sk!r}; expected 'BUY', 'SELL', or 'DEFAULT'")
+        else:
+            if cid in contract_rates:
+                raise err_cls(f"Duplicate slippage_overrides contract entry for {cid!r}")
+            contract_rates[cid] = _parse_slip_rate(val, f"slippage_overrides[{cid!r}]", require_lt_one=True, err_cls=err_cls)
+    return contract_rates, side_rates
+
+
+def canonical_slippage_overrides(
+    raw: Mapping[Any, Any] | None, *, err_cls: Any = ValueError,
+) -> dict[str, dict[str, float]] | None:
+    """Return a JSON-serializable canonical representation of slippage_overrides (or None if empty)."""
+    contract_rates, side_rates = normalize_slippage_overrides(raw, err_cls=err_cls)
+    if not contract_rates and not side_rates:
+        return None
+    out: dict[str, dict[str, float]] = {}
+    for cid, rate in sorted(contract_rates.items()):
+        out.setdefault(cid, {})["DEFAULT"] = rate
+    for (cid, side), rate in sorted(side_rates.items()):
+        out.setdefault(cid, {})[side] = rate
+    return {cid: dict(sorted(sides.items())) for cid, sides in sorted(out.items())}
+
+
+def resolve_effective_slippage(
+    inst: str,
+    side: str,
+    base_rate: float,
+    contract_rates: Mapping[str, float],
+    side_rates: Mapping[tuple[str, str], float],
+) -> float:
+    """Resolve effective slippage with precedence: (contract_id, side) > contract_id > global slippage_rate."""
+    side_u = side.upper()
+    if (inst, side_u) in side_rates:
+        return side_rates[(inst, side_u)]
+    if inst in contract_rates:
+        return contract_rates[inst]
+    return base_rate
+
+
 class L2OrderbookStream:
     """O(#instruments)-memory streaming L2 cursor ordered by avail_ns with exact VWAP depth consumption."""
 
@@ -766,6 +864,17 @@ class L2OrderbookStream:
             self._pending = next(self._it, None)
         self._check_closed_sequences()
 
+    def has_snapshot(self, inst: str) -> bool:
+        return inst in self._latest
+
+    def top_of_book(self, inst: str, *, qty_eps: float = 1e-12) -> tuple[float | None, float | None]:
+        """Return strictly causal (best_bid, best_ask) with positive remaining depth, or (None, None)."""
+        if (book := self._latest.get(inst)) is None:
+            return None, None
+        best_bid = next((float(lv[0]) for lv in book[3] if lv[1] > qty_eps), None)
+        best_ask = next((float(lv[0]) for lv in book[4] if lv[1] > qty_eps), None)
+        return best_bid, best_ask
+
     def sweep(self, inst: str, side: str, qty: float, *, commit: bool = True, allow_partial: bool = False, qty_step: float | None = None, qty_eps: float = 1e-12) -> tuple[float, float, float]:
         if (book := self._latest.get(inst)) is None: raise self._err(f"No causal orderbook_l2 snapshot for {inst}")
         if not (levels := [lv for lv in (book[4] if side == "BUY" else book[3]) if lv[1] > qty_eps]): return 0.0, 0.0, 0.0
@@ -850,6 +959,7 @@ def _check_fills_in_bars(
     l2_stream: L2OrderbookStream | None = None,
     mark_by_inst: Mapping[str, list[_BarRow]] | None = None,
     slippage_rate: float | None = None,
+    slippage_overrides: Mapping[Any, Any] | None = None,
     expiries: Mapping[str, str] | None = None,
     expiry_tz: str | ZoneInfo = "UTC",
     liq_cf_sessions: Mapping[tuple[str, int], str] | None = None,
@@ -857,6 +967,10 @@ def _check_fills_in_bars(
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
     F, df, matched, fill_mults = ImportCheckId.FILL_OUTSIDE_BAR_RANGE, record.fills.to_pandas(), [], {}
     slip = _req_finite_float(slippage_rate, F, "slippage_rate", non_negative=True) if slippage_rate is not None else None
+    if slip is not None:
+        _req(slip < 1.0, F, f"slippage_rate: must be < 1.0, got {slip!r}")
+    ov_contract, ov_side = normalize_slippage_overrides(slippage_overrides, err_cls=lambda m: _CheckFailed(F, m))
+    has_slip = slip is not None or bool(ov_contract or ov_side)
     stream = l2_stream if l2_stream is not None else (L2OrderbookStream(l2_books or {}) if fill_model == "l2_orderbook" else None)
     if df.empty:
         if stream is not None: stream.validate_remaining()
@@ -929,6 +1043,7 @@ def _check_fills_in_bars(
         is_close_liq = fill_id.startswith("liq-close-")
         is_expiry_settle = fill_id.startswith("exp-")
         fb_ok = False
+        l2_consumed = False
         if is_expiry_settle:
             exp_date = (expiries or {}).get(inst)
             _req(exp_date is not None, F, f"fill {fill_id!r} ({inst}): expiry settlement fill requires declared expiry_date")
@@ -947,6 +1062,7 @@ def _check_fills_in_bars(
                     if fq + qty_eps >= qty and vwap > 0.0 and math.isclose(price, vwap, rel_tol=0.0, abs_tol=price_eps):
                         stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
                         l2_matched = True
+                        l2_consumed = True
             if not l2_matched:
                 cov_bar = next((b for b in reversed(by_inst.get(inst, ())) if b.session_date == sess_date and b.start_ns <= ts_ns <= b.end_ns), None)
                 if cov_bar is not None:
@@ -965,8 +1081,16 @@ def _check_fills_in_bars(
             _req(sess_date is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
             stream.advance_to(ts_ns)
             fq, vwap, _ = stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
+            l2_consumed = True
             _req(fq + qty_eps >= qty and vwap > 0.0, F, f"fill {fill_id!r} ({inst}): qty {qty} exceeds remaining L2 {side} depth")
-            _req(math.isclose(price, vwap, rel_tol=0.0, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): price {price} != exact L2 {side} VWAP {vwap}")
+            if is_close_liq:
+                exp_px = vwap
+                _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): liquidation price {price} != exact L2 {side} VWAP {vwap}")
+            else:
+                eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
+                _req(side != "SELL" or eff_slip < 1.0, F, f"fill {fill_id!r} ({inst}): SELL slippage_rate must be < 1.0, got {eff_slip!r}")
+                exp_px = vwap * (1.0 + eff_slip) if side == "BUY" else vwap * (1.0 - eff_slip)
+                _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): price {price} != exact L2 {side} VWAP {vwap} with slippage {eff_slip} ({exp_px})")
         elif is_close_liq:
             _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): close liquidation fill requires allow_close_liquidation")
             bar = _match_close_liquidation_bar(inst, ts_ns, price, signed_qty, prior_pos, by_inst, sess_segs, price_eps=price_eps, qty_eps=qty_eps)
@@ -980,21 +1104,22 @@ def _check_fills_in_bars(
             sess_date = bar.session_date
             segs = sess_segs.get(sess_date)
             _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
-            eff_slip = slip if slip is not None else 0.0
+            eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
             exp_px = bar.close * (1.0 + eff_slip) if side == "BUY" else bar.close * (1.0 - eff_slip)
             _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): bar_close price {price} != causal {exp_px}")
         else:
             batch_key = (inst, ts_ns)
             if batch_key not in batch_start_pos:
                 batch_start_pos[batch_key] = prior_pos
-            use_exact = require_exact_open or (fill_model == "bar_open" and slip is not None)
+            use_exact = require_exact_open or (fill_model == "bar_open" and has_slip)
             bar = exact.get((inst, ts_ns)) if use_exact else _match_bar(inst, ts_ns, exact, by_inst)
             if bar is not None and math.isfinite(bar.open):
                 sess_date = bar.session_date
                 segs = sess_segs.get(sess_date)
                 _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
-                if fill_model == "bar_open" and slip is not None:
-                    exp_px = bar.open * (1.0 + slip) if side == "BUY" else bar.open * (1.0 - slip)
+                if fill_model == "bar_open" and has_slip:
+                    eff_slip = resolve_effective_slippage(inst, side, slip or 0.0, ov_contract, ov_side)
+                    exp_px = bar.open * (1.0 + eff_slip) if side == "BUY" else bar.open * (1.0 - eff_slip)
                     _req(math.isclose(price, exp_px, rel_tol=1e-9, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): bar_open price {price} != causal {exp_px}")
                 else:
                     _req(math.isfinite(bar.low) and math.isfinite(bar.high) and bar.low - price_eps <= price <= bar.high + price_eps, F, f"fill {fill_id!r} ({inst}): price {price} outside [{bar.low}, {bar.high}]")
@@ -1015,7 +1140,7 @@ def _check_fills_in_bars(
         _req(inst not in fill_mults or abs(fill_mults[inst] - mult) <= 1e-9, ImportCheckId.EQUITY_MISMATCH, f"fill {fill_id!r} ({inst}): inconsistent multiplier {mult}")
         fill_mults[inst] = mult
         running_pos[inst] = prior_pos + signed_qty
-        matched.append({"fill_id": fill_id, "instrument_id": inst, "session_date": sess_date, "ts_ns": ts_ns, "qty": qty, "signed_qty": signed_qty, "price": price, "multiplier": mult, "fee": fee, "roll_close_fallback": fb_ok})
+        matched.append({"fill_id": fill_id, "instrument_id": inst, "session_date": sess_date, "ts_ns": ts_ns, "qty": qty, "signed_qty": signed_qty, "price": price, "multiplier": mult, "fee": fee, "roll_close_fallback": fb_ok, "l2_consumed": l2_consumed})
     if stream is not None: stream.validate_remaining()
     return matched, fill_mults
 
@@ -1659,11 +1784,19 @@ def _reconcile_i5(
     venue_by_instrument: Mapping[str, str] | None = None,
     venue_capitals: Mapping[str, float] | None = None,
     fill_model: str = "bar",
+    l2_stream: L2OrderbookStream | None = None,
+    l2_reference_price: str = "bbo_directional",
+    mark_by_inst: Mapping[str, list[_BarRow]] | None = None,
 ) -> tuple[pd.DataFrame, ExecutionLossSummary]:
     if target_weight_basis not in ("notional", "margin"):
         raise ValueError(f"Unsupported target_weight_basis {target_weight_basis!r}; expected 'notional' or 'margin'")
     if isinstance(leverage, bool) or not math.isfinite(float(leverage)) or float(leverage) <= 0.0:
         raise ValueError(f"leverage must be a positive finite number, got {leverage!r}")
+    if l2_reference_price not in _VALID_L2_REF_PRICES:
+        raise ValueError(f"Unsupported l2_reference_price {l2_reference_price!r}; expected 'bbo_directional' or 'mid'")
+    use_l2 = fill_model == "l2_orderbook"
+    if use_l2 and l2_stream is None:
+        raise ValueError("fill_model='l2_orderbook' requires l2_stream for I5 reconciliation")
     lev, use_close = float(leverage), (fill_model == "bar_close")
     sig_by_bar: dict[tuple[pd.Timestamp, str], dict[str, float]] = {}
     ts_col = pd.to_datetime(sig_df["timestamp_utc"], utc=True)
@@ -1673,6 +1806,11 @@ def _reconcile_i5(
     fills_by_sess: dict[str, list[dict[str, Any]]] = {}
     for fill in matched_fills:
         fills_by_sess.setdefault(fill["session_date"], []).append(fill)
+    ordered_fills = sorted(
+        matched_fills,
+        key=lambda f: (int(f["ts_ns"]), 0 if str(f.get("fill_id", "")).startswith("liq-close-") else 1, str(f.get("fill_id", ""))),
+    ) if use_l2 else []
+    f_ptr = 0
     ordered_cfs_by_sess: dict[str, list[Mapping[str, Any]]] = {
         sess_k: sorted(rows_v, key=lambda c: (int(c["ts_ns"]), str(c.get("cashflow_id", ""))))
         for sess_k, rows_v in (cashflows_by_sess or {}).items()
@@ -1696,16 +1834,46 @@ def _reconcile_i5(
             ts_ns, eval_s = (max(ends) if ends else sig_ns), s
         else:
             ts_ns, eval_s = sig_ns, s
+        if use_l2:
+            assert l2_stream is not None
+            while f_ptr < len(ordered_fills):
+                f_it = ordered_fills[f_ptr]
+                f_ts, f_is_liq = int(f_it["ts_ns"]), str(f_it.get("fill_id", "")).startswith("liq-close-")
+                if f_ts > ts_ns or (f_ts == ts_ns and not f_is_liq):
+                    break
+                l2_stream.advance_to(f_ts)
+                if f_it.get("l2_consumed", True) and l2_stream.has_snapshot(f_it["instrument_id"]):
+                    f_side = "BUY" if float(f_it["signed_qty"]) > 0.0 else "SELL"
+                    l2_stream.sweep(f_it["instrument_id"], f_side, abs(float(f_it["signed_qty"])), commit=True, allow_partial=False, qty_eps=qty_eps)
+                f_ptr += 1
+            l2_stream.advance_to(ts_ns)
         prev_s = prev_sess_map.get(eval_s)
         prev_held = {k: float(v) for k, v in pos_by_sess.get(prev_s, {}).items() if abs(v) > qty_eps} if prev_s else {}
         fills_le_t = [f for f in fills_by_sess.get(eval_s, ()) if f["ts_ns"] <= ts_ns]
+        fills_pre_t = [f for f in fills_le_t if f["ts_ns"] < ts_ns or str(f.get("fill_id", "")).startswith("liq-close-")] if use_l2 else []
+        pre_held = dict(prev_held) if use_l2 else {}
+        if use_l2:
+            for fill in fills_pre_t:
+                pre_held[fill["instrument_id"]] = pre_held.get(fill["instrument_id"], 0.0) + fill["signed_qty"]
         held = dict(prev_held)
         for fill in fills_le_t:
             held[fill["instrument_id"]] = held.get(fill["instrument_id"], 0.0) + fill["signed_qty"]
         segs = sess_segs.get(eval_s)
         other = costs_other.get(eval_s, 0.0) if segs and ts_ns >= segs[-1][1] else 0.0
 
-        def _scope_eq(v_name: str | None) -> float:
+        def _l2_val_px(k: str) -> float:
+            if mark_by_inst is not None and (mb := _latest_causal_bar(mark_by_inst.get(k, ()), ts_ns)) is not None:
+                return mb.close
+            assert l2_stream is not None
+            b, a = l2_stream.top_of_book(k, qty_eps=qty_eps)
+            return 0.5 * (b + a) if (b is not None and a is not None) else float("nan")
+
+        def _scope_eq(
+            v_name: str | None,
+            *,
+            fills_subset: Sequence[dict[str, Any]] = fills_le_t,
+            held_map: Mapping[str, float] = held,
+        ) -> float:
             in_v = (lambda k: venue_by_instrument.get(k) == v_name) if (v_name is not None and venue_by_instrument) else (lambda _k: True)
             b_eq = (float(venue_eod[(v_name, prev_s)]) if (prev_s and venue_eod is not None) else float((venue_capitals or {}).get(v_name, float("nan")))) if v_name is not None else (float(recomputed_eod_eq.get(prev_s, float("nan"))) if prev_s else float(initial_capital))
             if not math.isfinite(b_eq): return float("nan")
@@ -1715,14 +1883,17 @@ def _reconcile_i5(
                 pbar, mult = by_sess_bar.get((k, prev_s)), multipliers.get(k)
                 if pbar is None or not math.isfinite(pbar.close) or mult is None or mult <= 0.0: return float("nan")
                 legs.append((k, q_prev, pbar.close, mult))
-            vf = [f for f in fills_le_t if in_v(f["instrument_id"])]
+            vf = [f for f in fills_subset if in_v(f["instrument_id"])]
             legs.extend((f["instrument_id"], f["signed_qty"], f["price"], f["multiplier"]) for f in vf)
             gross_pnl = 0.0
             for k, qty_leg, ref_px, mult_leg in legs:
-                cb, ob = (bars_by_end.get((k, ts_ns)) if use_close else None), exact_bars.get((k, ts_ns))
-                val_px = cb.close if (cb is not None and math.isfinite(cb.close)) else (ob.open if (ob is not None and ob.session_date == eval_s and math.isfinite(ob.open)) else float("nan"))
+                if use_l2:
+                    val_px = _l2_val_px(k)
+                else:
+                    cb, ob = (bars_by_end.get((k, ts_ns)) if use_close else None), exact_bars.get((k, ts_ns))
+                    val_px = cb.close if (cb is not None and math.isfinite(cb.close)) else (ob.open if (ob is not None and ob.session_date == eval_s and math.isfinite(ob.open)) else float("nan"))
                 if math.isfinite(val_px): gross_pnl += qty_leg * (val_px - ref_px) * mult_leg
-                elif abs(held.get(k, 0.0)) > qty_eps: return float("nan")
+                elif abs(held_map.get(k, 0.0)) > qty_eps: return float("nan")
                 else: gross_pnl -= qty_leg * ref_px * mult_leg
             cf_le_t = sum(
                 float(c["base_amount"]) if "base_amount" in c else float(c["amount"]) * float(c.get("fx_rate_to_base", 1.0))
@@ -1735,22 +1906,62 @@ def _reconcile_i5(
             return b_eq + gross_pnl - (sum(f["fee"] for f in vf) + (0.0 if v_name is not None else other)) + cf_le_t
 
         port_eq, eq_cache, bar_key = (float("nan") if use_venue else _scope_eq(None)), {}, (ts, s)
+        pre_port_eq, pre_eq_cache = (float("nan") if (use_venue or not use_l2) else _scope_eq(None, fills_subset=fills_pre_t, held_map=pre_held)), {}
         bar_exceed[bar_key] = False
         for inst in sorted(set(targets) | {i for i, q in held.items() if abs(q) > qty_eps}):
             tw, qty, mult = targets.get(inst, 0.0), float(held.get(inst, 0.0)), float(multipliers.get(inst, 1.0))
             if use_venue and venue_by_instrument is not None and inst in venue_by_instrument:
-                vn = venue_by_instrument[inst]; eq = eq_cache[vn] if vn in eq_cache else eq_cache.setdefault(vn, _scope_eq(vn))
-            else: eq = port_eq
+                vn = venue_by_instrument[inst]
+                eq = eq_cache[vn] if vn in eq_cache else eq_cache.setdefault(vn, _scope_eq(vn))
+                pre_eq = (pre_eq_cache[vn] if vn in pre_eq_cache else pre_eq_cache.setdefault(vn, _scope_eq(vn, fills_subset=fills_pre_t, held_map=pre_held))) if use_l2 else float("nan")
+            else:
+                eq, pre_eq = port_eq, pre_port_eq
             eq_valid = math.isfinite(eq) and eq > 0.0
-            bar = exact_bars.get((inst, sig_ns))
-            if bar is not None and bar.session_date != s: bar = None
-            px = (bar.close if use_close else bar.open) if bar is not None else float("nan")
             mr: float | None = None
-            if abs(qty) > qty_eps and target_weight_basis == "margin":
+            if (abs(qty) > qty_eps or (use_l2 and abs(tw) > qty_eps)) and target_weight_basis == "margin":
                 raw_mr = margin_rates.get(inst) if margin_rates is not None else None
                 if raw_mr is None or isinstance(raw_mr, bool) or not math.isfinite(float(raw_mr)) or not (0.0 < float(raw_mr) <= 1.0):
                     raise ValueError(f"Missing or invalid margin_rate for {inst!r} under target_weight_basis='margin'")
                 mr = float(raw_mr)
+            if use_l2:
+                assert l2_stream is not None
+                bid, ask = l2_stream.top_of_book(inst, qty_eps=qty_eps)
+                if not l2_stream.has_snapshot(inst) or (bid is None and ask is None):
+                    px = float("nan")
+                elif l2_reference_price == "mid":
+                    px = 0.5 * (bid + ask) if (bid is not None and ask is not None) else float("nan")
+                else:
+                    pre_q = float(pre_held.get(inst, 0.0))
+                    denom_mr = mr if (target_weight_basis == "margin" and mr is not None) else 1.0
+                    anchor_px: float | None = None
+                    if bid is not None and ask is not None:
+                        anchor_px = 0.5 * (bid + ask)
+                    elif mark_by_inst is not None and (mb := _latest_causal_bar(mark_by_inst.get(inst, ()), ts_ns)) is not None:
+                        anchor_px = mb.close
+                    prelim_delta: float | None = None
+                    if not math.isfinite(pre_eq):
+                        prelim_delta = None
+                    elif pre_eq <= 0.0:
+                        prelim_delta = -pre_q
+                    elif anchor_px is not None:
+                        raw_t_pre = (tw * pre_eq * lev) / (anchor_px * mult * denom_mr)
+                        prelim_delta = raw_t_pre - pre_q
+                    elif abs(pre_q) <= qty_eps:
+                        prelim_delta = 0.0 if abs(tw) <= qty_eps else (1.0 if tw > 0.0 else -1.0)
+                    if prelim_delta is None:
+                        px = float("nan")
+                    elif prelim_delta > qty_eps:
+                        px = ask if ask is not None else float("nan")
+                    elif prelim_delta < -qty_eps:
+                        px = bid if bid is not None else float("nan")
+                    elif bid is not None and ask is not None:
+                        px = 0.5 * (bid + ask)
+                    else:
+                        px = float(bid if bid is not None else ask) if (abs(qty) <= qty_eps and abs(tw) <= qty_eps) else float("nan")
+            else:
+                bar = exact_bars.get((inst, sig_ns))
+                if bar is not None and bar.session_date != s: bar = None
+                px = (bar.close if use_close else bar.open) if bar is not None else float("nan")
             if eq_valid and math.isfinite(px):
                 row_px, row_eq = px, eq
                 nw = 0.0 if abs(qty) <= qty_eps else (qty * mult * px) / eq
@@ -1772,7 +1983,16 @@ def _reconcile_i5(
                 "notional_weight": nw, "actual_weight": aw, "weight_deviation": dev,
                 "abs_deviation": adev, "exceeds_tolerance": exc,
             })
-    compared_rows = [r for r in rows if math.isfinite(r["abs_deviation"])]
+    if use_l2:
+        incomplete_bars = {(r["timestamp_utc"], r["session_date"]) for r in rows if not math.isfinite(r["abs_deviation"])}
+        missing_ref_rows = sum(1 for r in rows if not math.isfinite(r["abs_deviation"]))
+        compared_rows = [
+            r for r in rows
+            if math.isfinite(r["abs_deviation"]) and (r["timestamp_utc"], r["session_date"]) not in incomplete_bars
+        ]
+    else:
+        missing_ref_rows = 0
+        compared_rows = [r for r in rows if math.isfinite(r["abs_deviation"])]
     finite_devs = [r["abs_deviation"] for r in compared_rows]
     compared_count = len({(r["timestamp_utc"], r["session_date"]) for r in compared_rows})
     return pd.DataFrame(rows), ExecutionLossSummary(
@@ -1783,6 +2003,7 @@ def _reconcile_i5(
         sum(bar_exceed.values()),
         float(weight_tolerance),
         compared_count / len(bar_exceed) if bar_exceed else 0.0,
+        missing_reference_rows=missing_ref_rows,
     )
 
 
@@ -1830,6 +2051,8 @@ def import_execution_record(
     venue_capitals: Mapping[str, float] | None = None,
     liquidation_fee_rate: float | None = None,
     slippage_rate: float | None = None,
+    slippage_overrides: Mapping[Any, Any] | None = None,
+    l2_reference_price: str = "bbo_directional",
     carry_model_kind: str | None = None,
     funding_settlement_hours: Sequence[int] | None = None,
 ) -> ExecutionRecordImportResult:
@@ -1837,6 +2060,7 @@ def import_execution_record(
     checks: list[ImportCheckItem] = []
     try:
         _req(fill_model in _VALID_FILL_MODELS, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Unsupported fill_model {fill_model!r}")
+        _req(l2_reference_price in _VALID_L2_REF_PRICES, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Unsupported l2_reference_price {l2_reference_price!r}")
         _req(valuation_price_source in _VALID_VALUATION_SOURCES, ImportCheckId.EQUITY_MISMATCH, f"Unsupported valuation_price_source {valuation_price_source!r}")
         rec_path = _safe_path(record_dir, "record_dir", ImportCheckId.RECORD_SCHEMA)
         _req(not rec_path.is_symlink() and rec_path.is_dir(), ImportCheckId.RECORD_SCHEMA, f"record_dir must be an existing directory: {rec_path}")
@@ -1878,10 +2102,12 @@ def import_execution_record(
             sessions=expected_sessions,
             contract_strats=contract_strats,
         )
+        l2_path: Path | None = None
         l2_stream: L2OrderbookStream | None = None
         if fill_model == "l2_orderbook":
             _req(SNAPSHOT_ROLE_ORDERBOOK_L2 in tables_by_role, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, "fill_model='l2_orderbook' requires role='orderbook_l2'")
-            l2_stream = L2OrderbookStream(snap_dir / tables_by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"])
+            l2_path = snap_dir / tables_by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"]
+            l2_stream = L2OrderbookStream(l2_path)
         mark_by_sess, mark_by_inst = ({}, {})
         if valuation_price_source == "mark_price":
             _req(SNAPSHOT_ROLE_MARK_AND_INDEX_BARS in tables_by_role, ImportCheckId.EQUITY_MISMATCH, "valuation_price_source='mark_price' requires role='mark_and_index_bars'; refusing fallback to trade close")
@@ -1917,6 +2143,7 @@ def import_execution_record(
             fill_model=fill_model, l2_stream=l2_stream,
             mark_by_inst=mark_by_inst if valuation_price_source == "mark_price" else None,
             slippage_rate=slippage_rate,
+            slippage_overrides=slippage_overrides,
             expiries=merged_expiries,
             expiry_tz=cal.timezone,
             liq_cf_sessions=liq_cf_sessions or None,
@@ -2005,6 +2232,9 @@ def import_execution_record(
                 venue_by_instrument=venue_by_instrument,
                 venue_capitals=venue_capitals,
                 fill_model=fill_model,
+                l2_stream=(L2OrderbookStream(l2_path) if l2_path is not None else None),
+                l2_reference_price=l2_reference_price,
+                mark_by_inst=(mark_by_inst if valuation_price_source == "mark_price" else None),
             )
         except ValueError as exc:
             raise _CheckFailed(ImportCheckId.EQUITY_MISMATCH, str(exc)) from exc
@@ -2024,5 +2254,6 @@ def import_execution_record(
 __all__ = [
     "ContractSpecConflictError", "ContractSpecRecord", "ExecutionLossSummary", "ExecutionRecordImportResult",
     "ImportCheckId", "ImportCheckItem", "L2OrderbookStream", "LOSS_DEVIATIONS_FILENAME", "LOSS_REPORT_FILENAME",
-    "LOSS_REPORT_SCHEMA_VERSION", "import_execution_record", "load_contract_specs",
+    "LOSS_REPORT_SCHEMA_VERSION", "canonical_slippage_overrides", "import_execution_record", "load_contract_specs",
+    "normalize_slippage_overrides", "resolve_effective_slippage",
 ]

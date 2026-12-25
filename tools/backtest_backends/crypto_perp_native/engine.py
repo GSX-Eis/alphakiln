@@ -1,4 +1,4 @@
-"""Deterministic USDT-margined linear perpetual backtest engine (<=350 lines)."""
+"""Deterministic USDT-margined linear perpetual backtest engine."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -37,6 +37,8 @@ class CryptoPerpConfig:
     leverage: float = 1.0; target_weight_basis: Literal["notional", "margin"] = "notional"
     fee_rate: float = 0.0; slippage_rate: float = 0.0; liquidation_fee_rate: float = 0.005
     l2_insufficient_depth_policy: Literal["partial", "reject"] = "partial"
+    l2_reference_price: Literal["bbo_directional", "mid"] = "bbo_directional"
+    slippage_overrides: Mapping[Any, Any] | None = None
     venue_capitals: Mapping[str, float] | None = None
     default_margin_rate: float = 0.1; default_maintenance_margin_rate: float = 0.05
 
@@ -73,11 +75,23 @@ def run_crypto_perp_backtest(
     snapshot_manifest_sha256: str, backend_config_sha256: str, diagnostics_path: str | Path | None = None,
 ) -> CryptoPerpRunResult:
     """Run deterministic linear-perpetual simulation and write 5-table execution_record.v2."""
+    from tools.backtest_backends.importer import (
+        L2OrderbookStream, normalize_slippage_overrides, resolve_effective_slippage,
+    )
     cfg = config or CryptoPerpConfig()
-    if cfg.margin_mode not in ("isolated", "cross") or cfg.l2_insufficient_depth_policy not in ("partial", "reject"):
-        raise BacktestBackendError(f"Unsupported crypto_perp_native config: {cfg.margin_mode!r}/{cfg.l2_insufficient_depth_policy!r}")
+    if (
+        cfg.margin_mode not in ("isolated", "cross")
+        or cfg.l2_insufficient_depth_policy not in ("partial", "reject")
+        or cfg.l2_reference_price not in ("bbo_directional", "mid")
+    ):
+        raise BacktestBackendError(
+            f"Unsupported crypto_perp_native config: {cfg.margin_mode!r}/{cfg.l2_insufficient_depth_policy!r}/{cfg.l2_reference_price!r}"
+        )
     for k, pos_flag in (("initial_capital", True), ("leverage", True), ("fee_rate", False), ("slippage_rate", False), ("liquidation_fee_rate", False)):
         _fin(getattr(cfg, k), k, pos=pos_flag, nonneg=not pos_flag)
+    if float(cfg.slippage_rate) >= 1.0:
+        raise BacktestBackendError(f"slippage_rate must be < 1.0, got {cfg.slippage_rate!r}")
+    ov_contract, ov_side = normalize_slippage_overrides(cfg.slippage_overrides, err_cls=BacktestBackendError)
     if rules is not None:
         if (bad_k := (set(rules.defaults) | {v.get("instrument_kind") for v in rules.contracts.values() if isinstance(v, Mapping)}) & UNSUPPORTED_INSTRUMENT_KINDS):
             raise BacktestBackendError(f"crypto_perp_native rejects unsupported instrument_kind: {sorted(bad_k)}")
@@ -131,16 +145,17 @@ def run_crypto_perp_backtest(
     else:
         if len(active_venues) > 1: raise BacktestBackendError(f"Multi-venue backtest ({active_venues}) requires explicit venue_capitals")
         venues, wallet = active_venues, {active_venues[0]: cfg.initial_capital}
-    bars_df = pd.concat([pq.read_table(snap_path / info["relpath"]).to_pandas() for _, info in by_role[SNAPSHOT_ROLE_BARS]], ignore_index=True)
-    b_ts, b_end = _ts_ns(bars_df["timestamp_utc"], "bars.timestamp_utc"), (_ts_ns(bars_df["end_utc"], "bars.end_utc") if "end_utc" in bars_df.columns else None)
-    if use_close_px and b_end is None: raise BacktestBackendError("fill_model='bar_close' requires bars.end_utc")
     bars_map, bars_by_end = {}, {}
-    for i, r in enumerate(bars_df.itertuples(index=False)):
-        if (cid := str(r.instrument_id).strip()) not in meta: continue
-        s_ns, e_ns = int(b_ts[i]), int(b_end[i]) if b_end is not None else int(b_ts[i])
-        tup = (float(getattr(r, "open", r.close)), float(r.low), float(r.high), float(r.close), e_ns)
-        bars_map[(cid, s_ns)] = tup
-        if b_end is not None: bars_by_end[(cid, e_ns)] = tup
+    if not use_l2:
+        bars_df = pd.concat([pq.read_table(snap_path / info["relpath"]).to_pandas() for _, info in by_role[SNAPSHOT_ROLE_BARS]], ignore_index=True)
+        b_ts, b_end = _ts_ns(bars_df["timestamp_utc"], "bars.timestamp_utc"), (_ts_ns(bars_df["end_utc"], "bars.end_utc") if "end_utc" in bars_df.columns else None)
+        if use_close_px and b_end is None: raise BacktestBackendError("fill_model='bar_close' requires bars.end_utc")
+        for i, r in enumerate(bars_df.itertuples(index=False)):
+            if (cid := str(r.instrument_id).strip()) not in meta: continue
+            s_ns, e_ns = int(b_ts[i]), int(b_end[i]) if b_end is not None else int(b_ts[i])
+            tup = (float(getattr(r, "open", r.close)), float(r.low), float(r.high), float(r.close), e_ns)
+            bars_map[(cid, s_ns)] = tup
+            if b_end is not None: bars_by_end[(cid, e_ns)] = tup
     m_df = pq.read_table(snap_path / by_role[SNAPSHOT_ROLE_MARK_AND_INDEX_BARS][0][1]["relpath"]).to_pandas()
     mcols, mc = set(m_df.columns), next((c for c in ("mark_close", "close") if c in m_df.columns), None)
     if not {"instrument_id", "timestamp_utc"}.issubset(mcols) or mc is None or ((_MARK_OHLC & mcols) and "end_utc" not in mcols):
@@ -173,16 +188,24 @@ def run_crypto_perp_backtest(
         cid, raw_ns = str(r.instrument_id).strip(), int(sig_ts[i])
         exec_ns = bars_map[(cid, raw_ns)][4] if (use_close_px and (cid, raw_ns) in bars_map) else raw_ns
         sig_ev.setdefault(exec_ns, {})[cid] = (float(r.target_weight), str(r.leg_id) if getattr(r, "leg_id", None) is not None and not pd.isna(getattr(r, "leg_id", None)) else None, str(r.spread_group_id) if getattr(r, "spread_group_id", None) is not None and not pd.isna(getattr(r, "spread_group_id", None)) else None)
-    l2 = None
-    if use_l2:
-        from tools.backtest_backends.importer import L2OrderbookStream
-        l2 = L2OrderbookStream(snap_path / by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"], err_cls=BacktestBackendError)
+    l2 = L2OrderbookStream(snap_path / by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"], err_cls=BacktestBackendError) if use_l2 else None
     pos, last_mark, bankrupted = {c: _Pos() for c in cids}, {}, set()
     fills_rows, cf_rows, dp_rows, eq_rows, cost_rows, fill_seq, cf_seq, prev_eq = [], [], [], [], [], 0, 0, cfg.initial_capital
     _fee = lambda cid, qa, px, ic: (qa * px * meta[cid]["mult"] * cfg.fee_rate) if meta[cid]["rule"] is None else (qa * (meta[cid]["rule"].fee_close if ic else meta[cid]["rule"].fee_open) * (1.0 if meta[cid]["rule"].fee_mode == "per_lot" else px * meta[cid]["mult"]))
     _veq = lambda v, marks: wallet[v] + math.fsum(float(pos[c].qty) * (marks[c] - pos[c].avg_entry) * meta[c]["mult"] for c in cids if meta[c]["venue"] == v and pos[c].qty != 0)
     _adv = lambda c, active: (min(last_mark[c][2], last_mark[c][4]) if pos[c].qty > 0 else max(last_mark[c][3], last_mark[c][4])) if (c in active and pos[c].opened_ns >= 0 and last_mark[c][1] >= pos[c].opened_ns and last_mark[c][0] > pos[c].opened_ns) else last_mark[c][4]
-    def _px_at(cid: str, ts_ns: int) -> float:
+    def _apply_slip(base_px: float, cid: str, side: str) -> float:
+        rate = resolve_effective_slippage(cid, side, float(cfg.slippage_rate), ov_contract, ov_side)
+        if side == "SELL" and rate >= 1.0:
+            raise BacktestBackendError(f"{cid}: SELL slippage rate must be < 1.0, got {rate!r}")
+        return base_px * (1.0 + rate) if side == "BUY" else base_px * (1.0 - rate)
+    def _px_at(cid: str, ts_ns: int, pre_tob: Mapping[str, tuple[float | None, float | None]] | None = None) -> float:
+        if use_l2:
+            if cid in last_mark: return last_mark[cid][4]
+            assert l2 is not None
+            b, a = pre_tob[cid] if (pre_tob is not None and cid in pre_tob) else l2.top_of_book(cid)
+            if b is not None and a is not None: return 0.5 * (b + a)
+            raise BacktestBackendError(f"Missing causal valuation price (mark or L2 mid) for {cid} at {ts_ns}")
         if use_close_px and (cid, ts_ns) in bars_by_end: return bars_by_end[(cid, ts_ns)][3]
         if not use_close_px and (cid, ts_ns) in bars_map: return bars_map[(cid, ts_ns)][0]
         if cid in last_mark: return last_mark[cid][4]
@@ -245,45 +268,93 @@ def run_crypto_perp_backtest(
         return liq_now
     def _run_sigs(cur_s: str, ts_ns: int, sigs: Mapping[str, tuple[float, str | None, str | None]], liq_now: set[str]) -> None:
         b_lookup, plan = (bars_by_end if use_close_px else bars_map), []
-        for cid in sorted(set(sigs) | {c for c in cids if pos[c].qty != 0 and (c, ts_ns) in b_lookup}):
-            if cid in liq_now or ((bar := b_lookup.get((cid, ts_ns))) is None and not use_l2): continue
-            tw, leg, sg = sigs.get(cid, (0.0, None, None)); m, v = meta[cid], meta[cid]["venue"]
-            ref_px = (bar[3] if use_close_px else bar[0]) if bar is not None else _px_at(cid, ts_ns)
-            eq_v = _veq(v, {c: _px_at(c, ts_ns) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0})
+        pre_tob = {c: l2.top_of_book(c) for c in cids} if use_l2 else {}
+        def _raw_target(tw: float, eq_v: float, rpx: float, m: Mapping[str, Any], cur_q: Decimal, v: str) -> Decimal:
             if cfg.margin_mode == "isolated" and eq_v <= 0.0:
-                raw_t: Decimal = pos[cid].qty if (tw != 0.0 and pos[cid].qty != 0 and (tw > 0.0) == (pos[cid].qty > 0)) else Decimal("0")
-            elif v in bankrupted or eq_v <= 0.0: raw_t = Decimal("0")
-            else: raw_t = (to_decimal(tw) * to_decimal(eq_v) * to_decimal(cfg.leverage)) / (to_decimal(ref_px) * to_decimal(m["mult"]) * (to_decimal(m["imr"]) if cfg.target_weight_basis == "margin" else Decimal("1")))
-            qr = quantize_order_qty(raw_t, current_qty=pos[cid].qty, qty_step=m["qty_step"], min_qty=m["min_qty"], min_notional=m["min_notional"], exec_price=ref_px, contract_multiplier=m["mult"])
-            if qr.rejected: diag[f"{qr.reject_reason}_events"] = diag.get(f"{qr.reject_reason}_events", 0) + 1
-            elif abs(delta := qr.qty - pos[cid].qty) > _QTY_EPS:
+                return cur_q if (tw != 0.0 and cur_q != 0 and (tw > 0.0) == (cur_q > 0)) else Decimal("0")
+            if v in bankrupted or eq_v <= 0.0: return Decimal("0")
+            return (to_decimal(tw) * to_decimal(eq_v) * to_decimal(cfg.leverage)) / (to_decimal(rpx) * to_decimal(m["mult"]) * (to_decimal(m["imr"]) if cfg.target_weight_basis == "margin" else Decimal("1")))
+        cand_cids = sorted(set(sigs) | {c for c in cids if pos[c].qty != 0 and (pre_tob.get(c, (None, None)) != (None, None) if use_l2 else (c, ts_ns) in b_lookup)})
+        for cid in cand_cids:
+            if cid in liq_now or (not use_l2 and (bar := b_lookup.get((cid, ts_ns))) is None): continue
+            tw, leg, sg = sigs.get(cid, (0.0, None, None)); m, v = meta[cid], meta[cid]["venue"]
+            eq_v = _veq(v, {c: _px_at(c, ts_ns, pre_tob) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0})
+            if use_l2:
+                assert l2 is not None
+                bid, ask = pre_tob[cid]
+                if not l2.has_snapshot(cid) or (bid is None and ask is None):
+                    raise BacktestBackendError(f"Missing visible causal orderbook_l2 for {cid} at {ts_ns}")
+                if cfg.l2_reference_price == "mid":
+                    if bid is None or ask is None:
+                        raise BacktestBackendError(f"Missing two-sided orderbook_l2 for mid reference price on {cid} at {ts_ns}")
+                    ref_px = 0.5 * (bid + ask)
+                    raw_t = _raw_target(tw, eq_v, ref_px, m, pos[cid].qty, v)
+                    qr = quantize_order_qty(raw_t, current_qty=pos[cid].qty, qty_step=m["qty_step"], min_qty=m["min_qty"], min_notional=m["min_notional"], exec_price=ref_px, contract_multiplier=m["mult"])
+                    if qr.rejected: diag[f"{qr.reject_reason}_events"] = diag.get(f"{qr.reject_reason}_events", 0) + 1; continue
+                    delta = qr.qty - pos[cid].qty
+                else:
+                    if bid is not None and ask is not None:
+                        prelim_delta = _raw_target(tw, eq_v, 0.5 * (bid + ask), m, pos[cid].qty, v) - pos[cid].qty
+                    elif cid in last_mark:
+                        prelim_delta = _raw_target(tw, eq_v, last_mark[cid][4], m, pos[cid].qty, v) - pos[cid].qty
+                    elif pos[cid].qty == 0:
+                        prelim_delta = Decimal("0") if (v in bankrupted or eq_v <= 0.0 or tw == 0.0) else (Decimal("1") if tw > 0.0 else Decimal("-1"))
+                    else:
+                        raise BacktestBackendError(f"Missing causal anchor price (L2 mid or mark) for {cid} at {ts_ns}")
+                    if abs(prelim_delta) <= _QTY_EPS: continue
+                    dir_px = ask if prelim_delta > 0 else bid
+                    if dir_px is None: diag["l2_depth_rejected_events"] += 1; continue
+                    ref_px = dir_px
+                    raw_t = _raw_target(tw, eq_v, ref_px, m, pos[cid].qty, v)
+                    qr = quantize_order_qty(raw_t, current_qty=pos[cid].qty, qty_step=m["qty_step"], min_qty=m["min_qty"], min_notional=m["min_notional"], exec_price=ref_px, contract_multiplier=m["mult"])
+                    if qr.rejected: diag[f"{qr.reject_reason}_events"] = diag.get(f"{qr.reject_reason}_events", 0) + 1; continue
+                    delta = qr.qty - pos[cid].qty
+                    if abs(delta) <= _QTY_EPS or (prelim_delta * delta < 0): continue
+            else:
+                ref_px = bar[3] if use_close_px else bar[0]
+                raw_t = _raw_target(tw, eq_v, ref_px, m, pos[cid].qty, v)
+                qr = quantize_order_qty(raw_t, current_qty=pos[cid].qty, qty_step=m["qty_step"], min_qty=m["min_qty"], min_notional=m["min_notional"], exec_price=ref_px, contract_multiplier=m["mult"])
+                if qr.rejected: diag[f"{qr.reject_reason}_events"] = diag.get(f"{qr.reject_reason}_events", 0) + 1; continue
+                delta = qr.qty - pos[cid].qty
+            if abs(delta) > _QTY_EPS:
                 plan.append((0 if (pos[cid].qty != 0 and pos[cid].qty * delta < 0 and abs(delta) <= abs(pos[cid].qty)) else 1, cid, delta, ref_px, leg, sg))
         for _, cid, delta, ref_px, leg, sg in sorted(plan, key=lambda x: (x[0], x[1])):
             m, side, eff_delta, v = meta[cid], ("BUY" if delta > 0 else "SELL"), delta, meta[cid]["venue"]
             old_q, sign, step_d = pos[cid].qty, (Decimal("1") if delta > 0 else Decimal("-1")), Decimal(str(m["qty_step"]))
             if use_l2:
-                fq, px, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=False, allow_partial=(cfg.l2_insufficient_depth_policy == "partial"), qty_step=m["qty_step"])
+                assert l2 is not None
+                fq, vwap, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=False, allow_partial=(cfg.l2_insufficient_depth_policy == "partial"), qty_step=m["qty_step"])
                 if fq <= 1e-12: diag["l2_depth_rejected_events"] += 1; continue
                 eff_delta = quantize_qty_to_step(fq, m["qty_step"], rounding="floor") * sign
+                px = _apply_slip(vwap, cid, side)
             else:
-                px = ref_px * (1.0 + cfg.slippage_rate) if side == "BUY" else ref_px * (1.0 - cfg.slippage_rate)
+                px = _apply_slip(ref_px, cid, side)
             is_close, is_flip = (old_q != 0 and old_q * eff_delta < 0 and abs(eff_delta) <= abs(old_q)), (old_q != 0 and old_q * (old_q + eff_delta) < 0)
             if not is_close:
                 close_q, max_open = (abs(old_q) if is_flip else Decimal("0")), (abs(old_q + eff_delta) if (old_q == 0 or is_flip) else abs(eff_delta))
                 if cfg.margin_mode == "isolated":
                     base_free = wallet[v] - math.fsum(pos[c].iso_margin for c in cids if meta[c]["venue"] == v and (not is_flip or c != cid))
+                    val_c = 0.0
                 else:
-                    vm = {c: _px_at(c, ts_ns) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
+                    vm = {c: _px_at(c, ts_ns, pre_tob) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
+                    val_c = (vm[cid] if cid in vm else _px_at(cid, ts_ns, pre_tob)) if use_l2 else 0.0
                     base_free = wallet[v] + math.fsum(float(pos[c].qty) * (vm[c] - pos[c].avg_entry) * meta[c]["mult"] for c in vm if (not is_flip or c != cid)) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in vm if (not is_flip or c != cid))
                 def _eval_open(oq: Decimal) -> tuple[bool, float, float]:
                     tq = close_q + oq
                     if tq <= _QTY_EPS: return True, ref_px, ref_px
                     if use_l2:
-                        sfq, epx, rpx = l2.sweep(cid, side, float(tq), commit=False, allow_partial=False)
-                        if sfq + 1e-12 < float(tq) or epx <= 0.0: return False, 0.0, 0.0
+                        assert l2 is not None
+                        sfq, evwap, rpx = l2.sweep(cid, side, float(tq), commit=False, allow_partial=False)
+                        if sfq + 1e-12 < float(tq) or evwap <= 0.0: return False, 0.0, 0.0
+                        epx = _apply_slip(evwap, cid, side)
                     else: epx, rpx = px, ref_px
                     avail_f = base_free + (((1.0 if old_q > 0 else -1.0) * float(close_q) * (epx - pos[cid].avg_entry) * m["mult"] - _fee(cid, float(close_q), epx, True)) if is_flip else 0.0)
-                    return (float(oq) * epx * m["mult"] * m["imr"] + _fee(cid, float(oq), epx, False) <= max(0.0, avail_f) + 1e-12), epx, rpx
+                    open_fee = _fee(cid, float(oq), epx, False)
+                    im_ok = float(oq) * epx * m["mult"] * m["imr"] + open_fee <= max(0.0, avail_f) + 1e-12
+                    if im_ok and use_l2 and cfg.margin_mode == "cross" and oq > _QTY_EPS:
+                        post_avail = avail_f + float(sign) * float(oq) * (val_c - epx) * m["mult"] - float(oq) * val_c * m["mult"] * m["imr"] - open_fee
+                        im_ok = post_avail >= -1e-12
+                    return im_ok, epx, rpx
                 ok, px, ref_px = _eval_open(max_open)
                 if not ok:
                     diag["margin_clipped_events"] += 1
@@ -300,8 +371,10 @@ def run_crypto_perp_backtest(
                 if float(abs(final_q)) + 1e-12 < m["min_qty"]: diag["below_min_qty_events"] += 1; continue
                 if m["min_notional"] > 0.0 and float(abs(final_q)) * px * m["mult"] + 1e-12 < m["min_notional"]: diag["below_min_notional_events"] += 1; continue
             if use_l2:
-                fq, px, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=True, allow_partial=False)
+                assert l2 is not None
+                fq, vwap, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=True, allow_partial=False)
                 if fq + 1e-12 < float(abs(eff_delta)): diag["l2_depth_rejected_events"] += 1; continue
+                px = _apply_slip(vwap, cid, side)
             _apply(cid, eff_delta, px, ref_px, ts_ns, cur_s, leg=leg, sg=sg, s_comm=s_comm, s_slip=s_slip, s_fill=s_fill)
     for ts_ns in sorted({*mark_ev, *fund_ev, *sig_ev, *(eb for _, eb in sess_bounds.values())}):
         if ts_ns > last_end or sess_idx >= len(sessions): break
