@@ -133,6 +133,7 @@ def check_synthesis_market_outputs(
 ) -> None:
     """Check synthesis output files and namespaces before any producer can write."""
     from utils.output_paths import bind_output_defaults
+    from utils.protected_paths import is_forbidden_volume_or_fs_root
 
     cwd = cwd or Path.cwd()
     protected_items = (*((source, market_db_sidecar_path(source)) if source is not None else ()), *protected)
@@ -141,6 +142,8 @@ def check_synthesis_market_outputs(
     def check(raw_path: str | Path, *, tree: bool = False) -> Path:
         path = cwd / Path(raw_path).expanduser()
         target = path.resolve()
+        if is_forbidden_volume_or_fs_root(path, target):
+            raise ValueError(f"Output {path} must not target filesystem or volume root")
         for item in protected_paths:
             if (same_database(item, target) or item in target.parents
                     or (tree and target in item.parents)):

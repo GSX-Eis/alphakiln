@@ -34,10 +34,25 @@ from tools.agent_harness.run_result import (
     SCHEMA_VERSION, config_sha256, execution_result, validate_execution_result_payload, validate_gate_verdict,
 )
 from utils.data_store import validate_binding_contract
+from utils.protected_paths import (
+    DB_FILE_SUFFIXES,
+    DB_SIDECAR_SUFFIXES,
+    check_raw_parent_symlinks,
+    collect_protected_readonly_paths,
+    extract_binding_protected_paths,
+    is_forbidden_volume_or_fs_root,
+    load_env_data_bindings,
+    paths_overlap,
+    raw_output_root as _resolve_raw_output_root,
+)
 
 _QUALITY_GATE_STATUSES = frozenset({"rejected", "redundant", "watch", "uncalibrated"})
-_PROTECTED_FILE_SUFFIXES = frozenset({".duckdb", ".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".journal"})
-_DB_SIDECAR_SUFFIXES = (".wal", ".shm", ".journal")
+_PROTECTED_FILE_SUFFIXES = DB_FILE_SUFFIXES
+_DB_SIDECAR_SUFFIXES = DB_SIDECAR_SUFFIXES
+_GATE_PROTECTED_REPO_RELPATHS: tuple[str, ...] = (
+    "state", "data", "targets/jq_cloud/_runtime", "factors",
+    "backtest_and_analysis/evaluation/calibration_data", "config/gate_profiles", "config/evaluation/gates",
+)
 
 
 @dataclass(frozen=True)
@@ -57,96 +72,30 @@ class _GateHandlerError(RuntimeError):
         self.exit_code, self.error_code = exit_code, error_code
 
 
-def _append_binding_path(raw_path: str, out: list[Path], *, include_sidecars: bool = True) -> None:
-    stripped = raw_path.strip()
-    if not stripped or "\x00" in stripped:
-        return
-    cand = Path(stripped).expanduser()
-    for base in ([cand] if cand.is_absolute() else [cand, runner.REPO_ROOT / cand]):
-        resolved = base.resolve()
-        out.append(resolved)
-        if not include_sidecars:
-            continue
-        for ext in _DB_SIDECAR_SUFFIXES:
-            out.append(Path(f"{resolved}{ext}"))
-            if base.name not in ("", ".", ".."):
-                out.append((base.parent / f"{base.name}{ext}").resolve())
-
-
-def _req_binding_path(val: Any, label: str) -> str:
-    if not isinstance(val, str) or not val.strip() or "\x00" in val:
-        raise _precond(f"QUANT_DATA_BINDINGS.{label} must be a non-empty path string", "GATE_BINDINGS_INVALID")
-    return val
-
-
-def _extract_contract_paths(contract: Any) -> tuple[Path, ...]:
-    if not isinstance(contract, Mapping):
-        raise _precond("QUANT_DATA_BINDINGS must be a JSON object", "GATE_BINDINGS_INVALID")
+def _quant_data_bindings_paths() -> tuple[Path, ...]:
     try:
-        validated = validate_binding_contract(dict(contract))
+        parsed, extra_files = load_env_data_bindings()
+    except ValueError as exc:
+        raise _precond(f"Unconfirmed non-empty QUANT_DATA_BINDINGS: {exc}", "GATE_BINDINGS_INVALID") from exc
+    if not parsed:
+        return extra_files
+    try:
+        validated = validate_binding_contract(dict(parsed))
+        paths = extract_binding_protected_paths(validated, repo_root=runner.REPO_ROOT, include_outputs=True)
     except Exception as exc:
         raise _precond(f"Invalid QUANT_DATA_BINDINGS contract: {exc}", "GATE_BINDINGS_INVALID") from exc
-    paths: list[Path] = []
-    for key, sidecars in (("input_db", True), ("output_db", True), ("snapshot_root", False)):
-        if (val := validated.get(key)) is not None:
-            _append_binding_path(_req_binding_path(val, key), paths, include_sidecars=sidecars)
-    for db_path in (validated.get("market_dbs") or {}).values():
-        _append_binding_path(db_path, paths)
-    for sec_key in ("inputs", "outputs", "evaluations", "label_inputs"):
-        if (section := validated.get(sec_key)) is None:
-            continue
-        if not isinstance(section, Mapping):
-            raise _precond(f"QUANT_DATA_BINDINGS.{sec_key} must be a mapping", "GATE_BINDINGS_INVALID")
-        for entry in section.values():
-            if isinstance(entry, str) and entry.strip():
-                if any(s.lower() in _PROTECTED_FILE_SUFFIXES for s in Path(_req_binding_path(entry, sec_key).strip()).suffixes):
-                    _append_binding_path(entry, paths)
-            elif isinstance(entry, Mapping):
-                for sub_key in ("source", "path", "db", "db_path", "database", "duckdb_path", "input_db", "output_db"):
-                    if (sub_val := entry.get(sub_key)) is not None:
-                        _append_binding_path(_req_binding_path(sub_val, f"{sec_key}.{sub_key}"), paths)
-    return tuple(dict.fromkeys(paths))
-
-
-def _quant_data_bindings_paths() -> tuple[Path, ...]:
-    raw = os.environ.get("QUANT_DATA_BINDINGS", "").strip()
-    if not raw:
-        return ()
-    extra_files: list[Path] = []
-    try:
-        if raw.startswith("@sha256:"):
-            _, expected, raw_file = raw.split(":", 2)
-            file_path = Path(raw_file).expanduser()
-            if "\x00" in raw_file or not file_path.is_file():
-                raise ValueError("binding transport file is missing")
-            content = file_path.read_bytes()
-            if hashlib.sha256(content).hexdigest() != expected:
-                raise ValueError("binding transport sha256 mismatch")
-            extra_files.append(file_path.resolve())
-            parsed = json.loads(content.decode("utf-8"))
-        else:
-            try:
-                parsed = json.loads(raw)
-            except json.JSONDecodeError:
-                file_path = Path(raw).expanduser()
-                if "\x00" in raw or not file_path.is_file():
-                    raise ValueError("QUANT_DATA_BINDINGS must be a JSON object or existing JSON file")
-                extra_files.append(file_path.resolve())
-                parsed = json.loads(file_path.read_text(encoding="utf-8"))
-    except (OSError, RuntimeError, ValueError, TypeError) as exc:
-        raise _precond(f"Unconfirmed non-empty QUANT_DATA_BINDINGS: {exc}", "GATE_BINDINGS_INVALID") from exc
-    return (*extra_files, *_extract_contract_paths(parsed))
+    return tuple(dict.fromkeys((*extra_files, *paths)))
 
 
 def _static_protected_directories() -> tuple[Path, ...]:
-    return (
-        runner.REPO_ROOT / "state", runner.REPO_ROOT / "data",
-        runner.REPO_ROOT / "targets/jq_cloud/_runtime",
-        runner.REPO_ROOT / "factors", runner.REPO_ROOT / "backtest_and_analysis/evaluation/calibration_data",
-        runner.REPO_ROOT / "config/gate_profiles",
-        runner.REPO_ROOT / "config/evaluation/gates",
-        Path("/Volumes"),
-    )
+    try:
+        return collect_protected_readonly_paths(
+            repo_root=runner.REPO_ROOT,
+            repo_relpaths=_GATE_PROTECTED_REPO_RELPATHS,
+            include_env=True,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _precond(f"Invalid protected root configuration: {exc}", "GATE_PROTECTED_PATH_CONFLICT") from exc
 
 
 def _protected_directories() -> tuple[Path, ...]:
@@ -154,19 +103,15 @@ def _protected_directories() -> tuple[Path, ...]:
 
 
 def _paths_overlap(target: Path, protected: Path) -> bool:
-    t_res, p_res = target.resolve(), protected.resolve()
-    if t_res == p_res or p_res in t_res.parents or t_res in p_res.parents:
-        return True
-    try:
-        return t_res.exists() and p_res.exists() and t_res.samefile(p_res)
-    except OSError:
-        return False
+    return paths_overlap(target, protected)
 
 
 def _is_writable_output_dir(output: Path) -> bool:
     try:
-        if output.is_symlink():
+        abs_raw = output if output.is_absolute() else (Path.cwd() / output)
+        if is_forbidden_volume_or_fs_root(abs_raw, abs_raw.resolve()):
             return False
+        check_raw_parent_symlinks(abs_raw, label="output_dir")
         if any(_paths_overlap(output, p) for p in _protected_directories()):
             return False
         if output.exists() and not output.is_dir():
@@ -418,11 +363,18 @@ def _assert_authorized_write_target(
 ) -> _AuthorizedTarget:
     if "\x00" in str(target):
         raise _precond("Output path must not contain NUL bytes", "GATE_OUTPUT_PATH_INVALID")
-    raw_target = target.expanduser()
     try:
-        if raw_target.is_symlink():
-            raise _precond(f"Output path must not be a symlink: {raw_target}", "GATE_PROTECTED_PATH_CONFLICT")
-        resolved = raw_target.resolve()
+        raw_target = target.expanduser()
+        abs_raw = raw_target if raw_target.is_absolute() else (Path.cwd() / raw_target)
+        if is_forbidden_volume_or_fs_root(abs_raw):
+            raise _precond(f"Output path must not target filesystem or volume root: {raw_target}", "GATE_PROTECTED_PATH_CONFLICT")
+        try:
+            check_raw_parent_symlinks(abs_raw, label="output_path")
+        except ValueError as exc:
+            raise _precond(str(exc), "GATE_PROTECTED_PATH_CONFLICT") from exc
+        resolved = abs_raw.resolve()
+        if is_forbidden_volume_or_fs_root(abs_raw, resolved):
+            raise _precond(f"Output path must not target filesystem or volume root: {resolved}", "GATE_PROTECTED_PATH_CONFLICT")
         if resolved.exists() and not resolved.is_file():
             raise _precond(f"Output path must be a regular file path: {resolved}", "GATE_OUTPUT_PATH_INVALID")
         if any(s.lower() in _PROTECTED_FILE_SUFFIXES for s in (*raw_target.suffixes, *resolved.suffixes)):
@@ -582,9 +534,22 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
     try:
         if "\x00" in raw_output_root:
             raise ValueError("--output-root path must not contain NUL bytes")
-        output = runner._output_dir(
-            action, runner._resolve_args_output_root(raw_output_root), "" if invalid_run_id else raw_run_id,
-        )
+        raw_root = _resolve_raw_output_root(raw_output_root, default_root=runner._default_output_root())
+        abs_raw_root = raw_root if raw_root.is_absolute() else (Path.cwd() / raw_root)
+        if ".." in raw_root.parts:
+            raise ValueError(f"--output-root must not contain '..': {raw_root}")
+        if is_forbidden_volume_or_fs_root(abs_raw_root):
+            raise _precond(f"--output-root must not target filesystem or volume root: {raw_root}", "GATE_PROTECTED_PATH_CONFLICT")
+        check_raw_parent_symlinks(abs_raw_root, label="--output-root")
+        resolved_root = abs_raw_root.resolve()
+        if is_forbidden_volume_or_fs_root(abs_raw_root, resolved_root):
+            raise _precond(f"--output-root must not target filesystem or volume root: {resolved_root}", "GATE_PROTECTED_PATH_CONFLICT")
+        if any(_paths_overlap(resolved_root, p) for p in _protected_directories()):
+            raise _precond(f"--output-root overlaps protected path: {resolved_root}", "GATE_PROTECTED_PATH_CONFLICT")
+        output = runner._output_dir(action, resolved_root, "" if invalid_run_id else raw_run_id)
+    except _GateHandlerError as exc:
+        output = runner._output_dir(action, runner._default_output_root(), "")
+        output_root_err = exc
     except (OSError, RuntimeError, ValueError) as exc:
         output = runner._output_dir(action, runner._default_output_root(), "")
         output_root_err = _precond(str(exc), "GATE_OUTPUT_DIR_INVALID")

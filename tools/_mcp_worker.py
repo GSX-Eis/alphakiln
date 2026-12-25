@@ -240,7 +240,7 @@ def _resolve_user_path(raw: str | Path) -> Path:
 def _run_export_strategy_dry_run(spec: dict[str, Any]) -> dict[str, Any]:
     from factor_synthesis.strategy_bundle import verify_strategy_bundle
     from targets import DeployTargetError, build_default_target_registry
-    from tools.agent_harness import runner
+    from tools.agent_harness.handlers.deploy import validate_export_output_dir
 
     bdir, target_name, out_dir = (str(spec.get(k) or "") for k in ("bundle_dir", "target", "output_dir"))
     fix = "Pass a valid StrategyBundle directory, target ('jq_cloud' or 'signal_export'), and non-protected output_dir."
@@ -257,10 +257,15 @@ def _run_export_strategy_dry_run(spec: dict[str, Any]) -> dict[str, Any]:
         compat = target.check_compatibility(bundle, bundle_dir=bdir_path, **opts)
         if not compat.compatible:
             raise DeployTargetError(compat.issues[0].message, code=compat.issues[0].code)
-        root = _resolve_user_path(out_dir)
-        protected = ("state", "targets/jq_cloud/_runtime", "factors", "backtest_and_analysis/evaluation/calibration_data")
-        if any(root.is_relative_to((runner.REPO_ROOT / p).resolve()) for p in protected) or root.is_relative_to(Path("/Volumes").resolve()):
-            raise ValueError(f"Output directory overlaps a protected input: {root}")
+        root = validate_export_output_dir(
+            out_dir,
+            target_name=target_name,
+            bundle_dir=bdir_path,
+            factor_files=spec.get("factor_files"),
+            requirements=spec.get("requirements"),
+            target_positions=spec.get("target_positions"),
+            current_positions=spec.get("current_positions"),
+        )
         return {"ok": True, "exit_code": 0, "command": "export-strategy", "dry_run": True,
                 "plan": {"bundle_dir": str(bdir_path), "target": target_name, "output_dir": str(root), "bundle_hash": bundle.bundle_hash, "compatible": True},
                 "metrics": {"bundle_hash": bundle.bundle_hash, "compatibility": compat.to_dict()},
