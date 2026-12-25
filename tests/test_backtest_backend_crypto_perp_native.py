@@ -3006,6 +3006,21 @@ def test_nere3254_cb4_constructor_business_exception_not_swallowed_or_retried() 
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("case", ["keyword_sig", "legacy_mapping"])
+def test_nere3254_r1_p1_1_constructor_parameter_binding_preserves_contract(case: str) -> None:
+    """NERE-3254 R1 P1-1: positional-only sig helper allows 'sig' kwarg and preserves legacy single-arg mapping constructors."""
+    class Keyword(CryptoPerpStrategy):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(kwargs)
+
+    class Legacy(CryptoPerpStrategy):
+        def __init__(self, config: Any) -> None:
+            super().__init__(config)
+
+    cls, params = (Keyword, {"sig": 7}) if case == "keyword_sig" else (Legacy, {"config": 7})
+    assert dict(bt_handler._instantiate_crypto_perp_strategy(cls, params).params) == params
+
+
 def test_nere3254_cb5_non_continuous_calendar_l2_clock_advances_after_session_close(tmp_path: Path) -> None:
     """NERE-3254 CB-5 (I1/I2): L2 snapshot on exact session D close does not starve D+1 intraday L2 steps, while D prefix stays invariant."""
     cal = SessionCalendar(

@@ -213,7 +213,7 @@ def _strategy_source_candidate(strategy_ref: Any, *, allowed_strategy_roots: Any
     return None
 
 
-def _can_bind_sig(sig: inspect.Signature, *args: Any, **kwargs: Any) -> bool:
+def _can_bind_sig(sig: inspect.Signature, /, *args: Any, **kwargs: Any) -> bool:
     try:
         sig.bind(*args, **kwargs)
     except TypeError:
@@ -226,9 +226,6 @@ def _instantiate_crypto_perp_strategy(cls: type, params: Mapping[str, Any]) -> C
         sig = inspect.signature(cls)
     except (TypeError, ValueError) as exc:
         raise BacktestBackendError(f"Strategy class {cls.__name__!r} has an uninspectable constructor") from exc
-    ps = list(sig.parameters.values())
-    pos_params = [p for p in ps if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in ps)
     if not params:
         if _can_bind_sig(sig):
             inst = cls()
@@ -239,11 +236,9 @@ def _instantiate_crypto_perp_strategy(cls: type, params: Mapping[str, Any]) -> C
                 f"Strategy class {cls.__name__!r} constructor {sig} requires arguments not provided by strategy_params"
             )
     else:
-        can_pos = _can_bind_sig(sig, params)
-        can_kw = all(isinstance(k, str) for k in params) and _can_bind_sig(sig, **params)
-        if can_pos and (not can_kw or has_var_pos or (pos_params and pos_params[0].name == "params")):
+        if _can_bind_sig(sig, params):
             inst = cls(params)
-        elif can_kw:
+        elif all(isinstance(k, str) for k in params) and _can_bind_sig(sig, **params):
             inst = cls(**params)
         else:
             raise BacktestBackendError(

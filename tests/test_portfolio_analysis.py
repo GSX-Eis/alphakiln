@@ -996,3 +996,65 @@ def test_nere3254_cb1_liquidation_attribution_contracts(case: str) -> None:
             fill_event_map={"liq-close-000003": "A"} if case == "multigroup_fill_and_cf_map_bypass_blocked" else None,
             cashflow_event_map={"cf-liq-000001": "A"},
         )
+
+
+@pytest.mark.parametrize("maps", [
+    {"fill_event_map": {"liq-close-000002": "C"}},
+    {"cashflow_event_map": {"cf-liq-000001": "C"}},
+])
+def test_nere3254_r1_p0_1_solo_liquidation_owner_takes_precedence(maps: dict[str, dict[str, str]]) -> None:
+    """NERE-3254 R1 P0-1 (I6): verified sole liquidation owner takes precedence over caller fill/cashflow maps."""
+    d, inst = "2026-03-10", "SYNA.BINANCE"
+    fills = pa.Table.from_pylist([
+        dict(fill_id=fid, timestamp_utc=_utc(d, h), instrument_id=inst,
+             side=side, qty=qty, price=price, multiplier=1., fee=0., spread_group_id=group)
+        for fid, h, side, qty, price, group in [
+            ("f-000001", 0, "BUY", 2., 100., "A"),
+            ("liq-close-000002", 4, "SELL", 2., 90., None),
+            ("f-000003", 4, "BUY", 1., 90., "C"),
+        ]
+    ], schema=TABLE_SCHEMAS["fills"])
+    cfs = pa.Table.from_pylist([dict(cashflow_id="cf-liq-000001", timestamp_utc=_utc(d, 4),
+        session_date=d, instrument_id=inst, kind="liquidation", amount=-0.9,
+        currency="USDT", fx_rate_to_base=1.)], schema=TABLE_SCHEMAS["cashflows"])
+    eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11"), session_date=d,
+        equity=979.1, pnl=-20.9)], schema=TABLE_SCHEMAS["equity"])
+    out = analyze_drop_top_k(_make_record(fills=fills, equity=eq, cashflows=cfs),
+        k=1, book=1000., capital_base=1000., session_calendar=SessionCalendar("UTC_24X7", d, "2026-03-11"), **maps)
+    events = {e.event_id: e for e in out.ranked_events}
+    assert events["A"].is_closed and events["A"].event_pnl == pytest.approx(-20.9)
+    assert events["C"].cashflow_count == 0
+
+
+@pytest.mark.parametrize("n", [3, 5])
+def test_nere3254_r1_p0_2_fractional_liquidation_flattens_group(n: int) -> None:
+    """NERE-3254 R1 P0-2 (I6): full-matched fractional liquidation flattens group state, timeline, and deltas without float residue."""
+    d = "2026-03-10"
+    rows = [
+        ("f-000001", 0, "BUY", 10000.1, 100., "A"),
+        ("f-000002", 1, "BUY", 10000.2, 100., "A"),
+        ("liq-close-000003", 4, "SELL", 20000.3, 90., None),
+        ("f-000004", 5, "BUY", 1., 90., "C"),
+        ("liq-close-000005", 8, "SELL", 1., 80., None),
+    ]
+    fills = pa.Table.from_pylist([
+        dict(fill_id=fid, timestamp_utc=_utc(d, h), instrument_id="SYNA.BINANCE",
+             side=side, qty=qty, price=price, multiplier=1., fee=0., spread_group_id=group)
+        for fid, h, side, qty, price, group in rows[:n]
+    ], schema=TABLE_SCHEMAS["fills"])
+    cfs = (
+        pa.Table.from_pylist([dict(cashflow_id="cf-fund-000001", timestamp_utc=_utc(d, 6),
+            session_date=d, instrument_id="SYNA.BINANCE", kind="funding", amount=-1.0,
+            currency="USDT", fx_rate_to_base=1.)], schema=TABLE_SCHEMAS["cashflows"])
+        if n == 5 else None
+    )
+    pnl = -200003. if n == 3 else -200014.
+    eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11"), session_date=d,
+        equity=1e6 + pnl, pnl=pnl)], schema=TABLE_SCHEMAS["equity"])
+    out = analyze_drop_top_k(_make_record(fills=fills, equity=eq, cashflows=cfs), k=1, book=1e6,
+        capital_base=1e6, session_calendar=SessionCalendar("UTC_24X7", d, "2026-03-11"))
+    assert {e.event_id for e in out.ranked_events} == ({"A"} if n == 3 else {"A", "C"})
+    assert all(e.is_closed for e in out.ranked_events)
+    if n == 5:
+        by_id = {e.event_id: e for e in out.ranked_events}
+        assert by_id["A"].cashflow_count == 0 and by_id["C"].cashflow_pnl == pytest.approx(-1.0)
