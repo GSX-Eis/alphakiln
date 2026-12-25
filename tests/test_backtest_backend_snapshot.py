@@ -1002,8 +1002,9 @@ def test_nere3180_r2_p1_1_long_l2_preserves_source_availability(tmp_path: Path, 
 
 
 @pytest.mark.parametrize("exc_kind, expect_swallowed", [
-    ("value_error", True),
+    ("calendar_coverage", True),
     ("key_error", True),
+    ("value_error", False),
     ("contract_validation", False),
     ("runtime_error", False),
     ("type_error", False),
@@ -1012,14 +1013,16 @@ def test_nere3180_r2_p1_1_long_l2_preserves_source_availability(tmp_path: Path, 
 def test_nere3278_snapshot_export_calendar_owner_narrows_exceptions(
     tmp_path: Path, exc_kind: str, expect_swallowed: bool,
 ) -> None:
-    """NERE-3278: snapshot_export narrows calendar ownership catch sites without swallowing bugs."""
+    """NERE-3278: snapshot_export narrows calendar ownership catch sites without swallowing invalid inputs or bugs."""
     from datetime import date
     from tools.remote import snapshot_export as se
     from tools.remote.contracts import ContractValidationError
+    from utils.session_calendar import CalendarCoverageError
 
     exc_cls = {
-        "value_error": ValueError,
+        "calendar_coverage": CalendarCoverageError,
         "key_error": KeyError,
+        "value_error": ValueError,
         "contract_validation": ContractValidationError,
         "runtime_error": RuntimeError,
         "type_error": TypeError,
@@ -1097,4 +1100,35 @@ def test_nere3278_pit_base_metadata_only_swallows_import_error(monkeypatch: pyte
     monkeypatch.setattr(builtins, "__import__", _raise_runtime)
     with pytest.raises(RuntimeError, match="corrupt import state"):
         se._pit_base_metadata()
+
+
+@pytest.mark.parametrize("field,value", [("frequency", "invalid"), ("session_view", "bad")])
+def test_snapshot_rejects_invalid_calendar_fields(tmp_path: Path, field: str, value: str) -> None:
+    """NERE-3278 R1 P1-1: real SessionCalendar rejects invalid frequency/session_view instead of silently dropping rows."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    day = "2026-01-05"
+    cal = SessionCalendar("XNYS", day, day)
+    ts = cal.bar_grid("1h", day, day).timestamp_utc.iloc[:2].tolist()
+    bars = pd.DataFrame(dict(
+        timestamp_utc=ts, instrument_id=["A", "A"],
+        frequency=["1h", "1h"], session_view=["ETH", "ETH"], close=[30.0, 31.0],
+    ))
+    bars.loc[1, field] = value
+    with pytest.raises(ValueError, match="frequency|view"):
+        export_snapshot(
+            tmp_path / "snapshot", date_window=dict(start=day, feature_end=day, label_end=day),
+            calendar=cal, frames={"bars": bars}, require_remote_enabled=False,
+        )
+
+    # Real out-of-coverage bar (CalendarCoverageError) still drops cleanly while in-coverage bars survive.
+    out_of_cov = pd.DataFrame(dict(
+        timestamp_utc=[ts[0], pd.Timestamp("2026-01-06T15:00:00Z")], instrument_id=["A", "A"],
+        frequency=["1h", "1h"], session_view=["ETH", "ETH"], close=[30.0, 31.0],
+    ))
+    manifest = export_snapshot(
+        tmp_path / "snapshot_cov", date_window=dict(start=day, feature_end=day, label_end=day),
+        calendar=cal, frames={"bars": out_of_cov}, require_remote_enabled=False,
+    )
+    assert manifest.tables["bars"]["row_count"] == 1
 

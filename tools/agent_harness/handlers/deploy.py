@@ -280,9 +280,11 @@ def _export_dry_run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     from pydantic import ValidationError
     from factor_synthesis.strategy_bundle import verify_strategy_bundle
     from targets import DeployTargetError, build_default_target_registry
-    from tools.agent_harness.contracts import ExportStrategyInput, validation_error_message
-
-    fix = "Pass a valid StrategyBundle directory, target ('jq_cloud' or 'signal_export'), and non-protected output_dir."
+    from tools.agent_harness.contracts import (
+        EXPORT_STRATEGY_FIX,
+        ExportStrategyInput,
+        validation_error_message,
+    )
 
     def _err(code: str, message: str) -> tuple[dict[str, Any], int]:
         return {
@@ -290,7 +292,7 @@ def _export_dry_run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "exit_code": runner.EXIT_PRECONDITION,
             "command": "export-strategy",
             "dry_run": True,
-            "error": {"code": code, "message": message, "fix": fix, "retryable": False},
+            "error": {"code": code, "message": message, "fix": EXPORT_STRATEGY_FIX, "retryable": False},
         }, runner.EXIT_PRECONDITION
 
     try:
@@ -310,13 +312,24 @@ def _export_dry_run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         compat = target.check_compatibility(bundle, bundle_dir=bdir_path, **opts)
         if not compat.compatible:
             raise DeployTargetError(compat.issues[0].message, code=compat.issues[0].code)
+        positions: dict[str, Any] | None = None
         if args.current_positions:
             positions = _read_json(args.current_positions)
             if not isinstance(positions, dict):
                 raise ValueError("--current-positions requires an instrument-to-weight JSON object")
         slot_arg = getattr(args, "slot", None)
         if args.target == "signal_export":
-            with _resolve_signal_export_market_identity(args) as (_market_options, db_path):
+            from targets.signal_export.exporter import validate_signal_export_inputs
+
+            with _resolve_signal_export_market_identity(args) as (market_options, db_path):
+                validate_signal_export_inputs(
+                    bundle,
+                    verified_dir=bdir_path,
+                    target_positions=args.target_positions or None,
+                    current_positions=positions,
+                    require_positions=False,
+                    **market_options,
+                )
                 if db_path is not None:
                     _check_signal_export_db_overlap(_resolve_user_path(args.output_dir), db_path, args.target)
                 root = validate_export_output_dir(

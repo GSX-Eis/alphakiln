@@ -337,14 +337,14 @@ def run_factor_synthesis(
     model, err = _validate_harness("factor-synthesis", payload, fix="Pass valid factor-synthesis arguments.")
     if err is not None:
         return err
-    if model.executor == "colab" or model.remote_dir is not None or model.wait:
+    if model.executor == "colab":
         if (blocked := _remote_guard_error(config_path)) is not None:
             return blocked
     run_opts = model.model_dump(exclude_unset=True)
     flags: tuple[str, ...] = ()
-    if model.executor == "colab" or model.remote_dir is not None or model.wait:
-        run_opts.pop("wait", None)
-        flags = ("--wait",) if model.wait else ("--no-wait",)
+    if "wait" in run_opts:
+        wait_val = bool(run_opts.pop("wait"))
+        flags = ("--wait",) if wait_val else ("--no-wait",)
     return _run_harness("factor-synthesis", *flags, **run_opts)
 
 
@@ -356,6 +356,8 @@ def export_strategy(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Export an offline deployment candidate from a verified StrategyBundle."""
+    from tools.agent_harness.contracts import EXPORT_STRATEGY_FIX
+
     payload = {
         "bundle_dir": bundle_dir, "target": target, "output_dir": output_dir,
         "market_db": market_db, "slot": slot,
@@ -363,11 +365,16 @@ def export_strategy(
         "target_positions": target_positions, "current_positions": current_positions,
         "dry_run": dry_run,
     }
-    model, err = _validate_harness(
-        "export-strategy", payload,
-        fix="Pass valid bundle_dir, target ('jq_cloud' or 'signal_export'), output_dir, and target-matching options.",
-    )
+    model, err = _validate_harness("export-strategy", payload, fix=EXPORT_STRATEGY_FIX)
     if err is not None:
+        if dry_run:
+            return {
+                "ok": False,
+                "exit_code": err["exit_code"],
+                "command": "export-strategy",
+                "dry_run": True,
+                "error": err["error"],
+            }
         return err
     return _run_harness("export-strategy", **model.model_dump(exclude_unset=True))
 

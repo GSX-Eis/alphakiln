@@ -220,12 +220,12 @@ def _valid_for_cal(valid_sessions: Any, r_cal: Any, d: date | None) -> bool:
 
 
 def _safe_session_owner_date(r_cal: Any, ts_utc: Any, r_view: str, r_freq: Any) -> date | None:
-    """Resolve calendar session owner date, mapping only out-of-coverage/lookup errors to None."""
+    """Resolve calendar session owner date, mapping only coverage/lookup misses to None."""
+    from utils.session_calendar import CalendarCoverageError
+
     try:
         owner = r_cal.session_at(ts_utc, r_view, frequency=r_freq)
-    except ContractValidationError:
-        raise
-    except (LookupError, ValueError):
+    except (CalendarCoverageError, LookupError):
         return None
     return date.fromisoformat(owner.session_date) if owner is not None else None
 

@@ -1541,9 +1541,50 @@ def test_export_strategy_dry_run_cli_and_mcp_exact_parity_no_writes(
     cli_bad = json.loads(capsys.readouterr().out)
     mcp_bad = mcp_server.export_strategy(str(bdir), "jq_cloud", str(out_dir), market_db="mdb", dry_run=True)
     assert cli_bad_rc == 2
+    assert cli_bad == mcp_bad
     assert (cli_bad["ok"], cli_bad["exit_code"], cli_bad["error"]["code"]) == (False, 2, "invalid_arguments")
-    assert (mcp_bad["ok"], mcp_bad["exit_code"], mcp_bad["error"]["code"]) == (False, 2, "invalid_arguments")
     assert not out_dir.exists() and not receipt_root.exists()
+
+
+def test_export_dry_run_validation_payload_parity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3278 R1 P1-3: CLI and MCP export-strategy --dry-run validation error payloads match identically."""
+    from tools.agent_harness import cli
+
+    bundle, out = tmp_path / "bundle", tmp_path / "out"
+    rc = cli.main([
+        "export-strategy", f"--bundle-dir={bundle}", "--target=jq_cloud",
+        f"--output-dir={out}", "--market-db=demo", "--dry-run",
+    ])
+    cli_payload = json.loads(capsys.readouterr().out)
+    mcp_payload = mcp_server.export_strategy(
+        str(bundle), "jq_cloud", str(out), market_db="demo", dry_run=True,
+    )
+    assert rc == 2 and cli_payload == mcp_payload and not out.exists()
+
+
+@pytest.mark.parametrize("option", ["wait", "remote_dir"])
+def test_local_mcp_synthesis_runs_when_remote_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str,
+) -> None:
+    """NERE-3278 R1 P1-4: explicit executor='local' runs even with wait/remote_dir when ALPHAKILN_DISABLE_REMOTE=1."""
+    from tools import _mcp_worker as worker
+
+    monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", "1")
+    monkeypatch.setattr(
+        mcp_server._WORKER, "call",
+        lambda entrypoint, argv=(): worker._handle_request({
+            "entrypoint": entrypoint, "argv": list(argv), "cwd": os.getcwd(), "env": dict(os.environ),
+        }),
+    )
+    config = tmp_path / "syn.json"
+    config.write_text('{"factors": []}', encoding="utf-8")
+    opts = {option: True if option == "wait" else str(tmp_path / "remote")}
+    result = mcp_server.run_factor_synthesis(
+        str(config), output_root=str(tmp_path / "out"), executor="local", dry_run=True, **opts,
+    )
+    assert result["ok"] is True and result["exit_code"] == 0
 
 
 def test_verify_causality_reuses_contracts_merge_without_local_copy(

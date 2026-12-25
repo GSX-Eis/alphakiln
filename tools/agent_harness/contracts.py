@@ -13,6 +13,10 @@ from tools.agent_harness import runner
 
 FakeResult = Literal["", "success", "failure", "degraded", "alignment_failed"]
 MarketDbAction = Literal["init", "adopt", "show", "migrate-profile"]
+EXPORT_STRATEGY_FIX = (
+    "Pass a valid StrategyBundle directory, target ('jq_cloud' or 'signal_export'), "
+    "non-protected output_dir, and target-matching options."
+)
 
 
 class _HarnessContract(BaseModel):
