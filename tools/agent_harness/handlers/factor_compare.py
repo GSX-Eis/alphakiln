@@ -366,7 +366,7 @@ def _explicit_config_duckdb_paths(raw_config: Mapping[str, Any] | None) -> tuple
 def _run_daily_comparison(args: argparse.Namespace, raw_config: Mapping[str, Any] | None, config_path: Path | None, old_cls: type, new_cls: type) -> tuple[pd.DataFrame, pd.DataFrame, bool, dict[str, Any], dict[str, Any], str]:
     from run_analysis_main import _extract_pool_stock_filters, _factor_data_start_date, _load_pool_snapshot
     from tools.agent_harness.result_content import resolve_effective_analysis_config
-    from utils.config_loader import load_pit_config
+    from utils.config import load_pit_config
     from utils.data_store import connect_read_only
     from utils.dynamic_stock_pool import DynamicStockPoolManager
 

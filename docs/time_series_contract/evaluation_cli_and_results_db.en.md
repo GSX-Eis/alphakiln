@@ -106,7 +106,7 @@ Hash fields are 64-character lowercase hexadecimal strings. File mappings are co
 
 ## Stage 6.6: Bar Evaluation Ingestion (`bar_evaluation_*`, `--results-db`, Read-Only Query & Monitoring)
 
-Implemented by [`utils/bar_evaluation/`](../../utils/bar_evaluation/__init__.py) and the read-only monitoring page [`utils/bar_evaluation_app.py`](../../utils/bar_evaluation_app.py). Zero SQLite introduced, and zero changes to daily `factor_analysis_results`, `factor_values`, `price_data_daily`, `price_data_5m`, or existing cache keys.
+Implemented by [`utils/bar_evaluation/`](../../utils/bar_evaluation/__init__.py) and the embedded read-only dashboard [`tools/dashboard/`](../../tools/dashboard/). Zero SQLite introduced, and zero changes to daily `factor_analysis_results`, `factor_values`, `price_data_daily`, `price_data_5m`, or existing cache keys.
 
 ### Schema and Dual-Mode Compatibility
 
@@ -168,10 +168,12 @@ Under an exclusive write lock on the same database, migration validates the orig
   - `read-bar-evaluations --results-db <path>` supports `--identity-hash`, `--analysis-mode`, `--frequency`, `--calendar-id`, `--start-utc`, `--end-utc` (closed interval filter on `ingested_at_utc`, accepting `YYYY-MM-DD` or timezone-aware UTC timestamps), and `--json-out`. Opens DuckDB with `read_only=True`. Missing database, non-DuckDB file, or missing original four required tables returns exit code `2`.
   - Inference filters support `--split {full,train,oos}`, `--calibration-status {uncalibrated,calibrated_pass,calibrated_fail}`, as well as `--descriptive-stats-usable`, `--significance-interpretation-usable`, `--has-trial-ledger`, and their corresponding `--no-...` forms. Matching runs return standard tables and filtered split rows. Lightweight runs without inference rows can match on standard-table calibration usability; when `--split` is specified, only inference rows match.
   - `monitor-refresh --database-path <path>` reports per-table `exists` and `row_count` for all five tables under `metrics.bar_evaluation`, plus `run_count` and `latest_ingested_at_utc`. `all_tables_exist` checks the original four tables for backward compatibility with legacy databases. Empty databases or databases without Bar tables still return exit code `0` with `any_table_exists=false`.
-- **Legacy read-only Streamlit viewer startup (`[legacy-viz]`)**:
+- **Embedded read-only dashboard startup (`[viz]`)**:
   ```bash
-  streamlit run utils/bar_evaluation_app.py -- --results-db work/results.duckdb
+  python3 -m tools.dashboard --results-db work/results.duckdb
   # Or via environment variable (CLI --results-db takes precedence over environment variable):
-  QUANT_BAR_RESULTS_DB=work/results.duckdb streamlit run utils/bar_evaluation_app.py
+  QUANT_BAR_RESULTS_DB=work/results.duckdb python3 -m tools.dashboard
+  # Run read-only preflight check only and print JSON (without starting uvicorn):
+  python3 -m tools.dashboard --check-only --results-db work/results.duckdb
   ```
-  The page filters by evaluation mode, frequency, calendar, and run, displaying raw statistics, identities, candidate ledgers, and per-split ICs, intervals, calibration, and significance gates. Both the page and queries open the database with `read_only=True`; importing the module does not trigger a database connection.
+  Binds to `127.0.0.1:8765` by default, opens DuckDB strictly with `read_only=True` (zero writes, zero auto-migration, preserving the database byte SHA-256), and serves read-only `GET` APIs alongside prebuilt offline assets under `tools/dashboard/static/`.

@@ -12,7 +12,6 @@ from backtest_and_analysis.evaluation.cross_section import (
     _resolved_usability_horizon,
 )
 from backtest_and_analysis.evaluation.panel import EvaluationPanel
-from backtest_and_analysis.forward_returns_calculator import ForwardReturnsValidationError
 from utils.market_db.guards import require_single_market_db
 
 
@@ -51,6 +50,10 @@ class MaxLossExceededError(ValueError):
     """Too few input observations survived alignment, labels and quantiles."""
 
 
+class _EmptyAlignmentError(ValueError):
+    """No overlapping observations survived date or return alignment."""
+
+
 class AlphalensRunner:
     """Optional legacy adapter shaping daily evaluation into the historical Alphalens-style dictionary."""
 
@@ -65,13 +68,13 @@ class AlphalensRunner:
         _force_raw_quantiles: bool = False,
         slot=None,
     ):
-        """
-        初始化 Alphalens 运行器
-        
+        """Initialize the daily Alphalens-compatible evaluation adapter.
+
         Args:
-            n_quantiles: 分层数量
-            periods: 前瞻期间元组，默认为(1, 5, 10)
-            slot: 可选 MarketSlot；传入后通过 UnifiedReturnLabeler.from_slot 计算前瞻收益并排除换月跳空
+            n_quantiles: Number of quantile buckets.
+            periods: Forward return horizons in trading sessions, default (1, 5, 10).
+            execution_lag: Execution lag in trading sessions, default 1.
+            slot: Optional MarketSlot used to compute roll-safe forward returns.
         """
         self.n_quantiles = n_quantiles
         self.periods = periods
@@ -81,22 +84,20 @@ class AlphalensRunner:
         self.logger = logging.getLogger(self.__class__.__name__)
     
     def run(self, factor_df: pd.DataFrame, pricing: pd.Series, forward_returns: pd.DataFrame = None, max_loss: float = 0.35) -> Dict[str, pd.DataFrame]:
-        """
-        运行 Alphalens 分析
-        
+        """Run daily cross-sectional Alphalens-style evaluation.
+
         Args:
-            factor_df: 因子值 DataFrame (日期为索引，股票代码为列)
-            pricing: 价格 Series (MultiIndex: (asset, datetime))
-            forward_returns: 预计算的前瞻收益率 DataFrame，如果提供则跳过收益率计算
-            max_loss: 允许的最大数据丢失比例 (0.0-1.0)，默认为0.35。
-                分母为原始有限因子对；任一请求周期收益有限且分位有效即保留。
-                对齐、常量截面、尾部缺标签及提前返回均计入损失。
-            
+            factor_df: Wide factor DataFrame (date index, asset columns).
+            pricing: Price Series with MultiIndex (asset, date) or (date, asset).
+            forward_returns: Optional precomputed forward returns DataFrame.
+            max_loss: Maximum tolerated fraction of finite input observations lost
+                during alignment, labeling, or quantiling (0.0-1.0, default 0.35).
+
         Returns:
-            包含各种 Alphalens 指标的字典
+            Dictionary containing ``ic``, ``ir``, ``quantile_returns``, and ``std_err``.
 
         Raises:
-            MaxLossExceededError: 最终保留比例低于门槛（等于门槛时允许）。
+            MaxLossExceededError: Retained fraction falls below ``1 - max_loss``.
         """
         if (isinstance(max_loss, bool) or not isinstance(max_loss, Real)
                 or not np.isfinite(max_loss) or not 0 <= max_loss <= 1):
@@ -159,245 +160,166 @@ class AlphalensRunner:
             calendar.validate_coverage(dates.min(), dates.max())
         if not factor_df.empty and len(factor_df.columns.unique()) < 2:
             raise InsufficientCrossSectionAssets()
-        try:
-            input_count = int(np.isfinite(factor_df.to_numpy(dtype=float, na_value=np.nan)).sum())
-            # 0. 基本数据验证
-            if factor_df.empty:
-                self.logger.error("因子数据为空")
-                return minimal_results()
-            
-            # 1. 确保因子数据格式正确
-            self.logger.info(f"Original factor_df shape: {factor_df.shape}")
-            
-            # 检查因子数据质量
-            non_null_count = factor_df.count().sum()
-            total_count = factor_df.size
-            data_coverage = non_null_count / total_count if total_count > 0 else 0
-            
-            self.logger.info(f"Factor data coverage: {data_coverage:.2%} ({non_null_count}/{total_count})")
-            
-            # 如果数据覆盖率太低，返回基本结果
-            if data_coverage < 0.05:  # 少于5%的数据覆盖率
-                self.logger.warning(f"Factor data coverage too low ({data_coverage:.2%}), returning minimal results")
-                return minimal_results()
-            
-            # 2. 确保索引都是DatetimeIndex
-            if not isinstance(factor_df.index, pd.DatetimeIndex):
-                factor_df.index = pd.to_datetime(factor_df.index)
-                self.logger.info("Converted factor index to DatetimeIndex")
-            
-            # 3. 重要：重新格式化价格数据为DataFrame格式而不是Series
-            if isinstance(pricing.index, pd.MultiIndex):
-                # Check the structure of the MultiIndex to handle different cases
-                index_names = pricing.index.names
-                
-                # FIXED: Better detection of the MultiIndex structure
-                # Check if it's (date, asset) or (asset, date) format
-                level_0_sample = pricing.index.get_level_values(0)[0] if len(pricing.index) > 0 else None
-                level_1_sample = pricing.index.get_level_values(1)[0] if len(pricing.index) > 0 else None
-                
-                # Try to determine which level contains dates vs assets
-                level_0_is_date = False
-                level_1_is_date = False
-                
-                try:
-                    pd.to_datetime(level_0_sample)
-                    level_0_is_date = True
-                except:
-                    pass
-                    
-                try:
-                    pd.to_datetime(level_1_sample)
-                    level_1_is_date = True
-                except:
-                    pass
-                
-                self.logger.info(f"MultiIndex analysis: level_0_is_date={level_0_is_date}, level_1_is_date={level_1_is_date}")
-                self.logger.info(f"Level 0 sample: {level_0_sample}, Level 1 sample: {level_1_sample}")
-                
-                # Case 1: (date, asset) format
-                if level_0_is_date and not level_1_is_date:
-                    self.logger.info("Detected (date, asset) MultiIndex format")
-                    dates = pricing.index.get_level_values(0).unique()
-                    assets = pricing.index.get_level_values(1).unique()
-                    
-                    # Pivot the data to get DataFrame with dates as index, assets as columns
-                    prices_df = pricing.unstack(level=1)
-                    
-                # Case 2: (asset, date) format  
-                elif not level_0_is_date and level_1_is_date:
-                    self.logger.info("Detected (asset, date) MultiIndex format")
-                    assets = pricing.index.get_level_values(0).unique()
-                    
-                    # Use dictionary to collect data properly
-                    price_dict = {}
-                    for asset in assets:
-                        try:
-                            asset_prices = pricing.loc[asset].copy()
-                            
-                            # Ensure the index is datetime
-                            if not isinstance(asset_prices.index, pd.DatetimeIndex):
-                                try:
-                                    asset_prices.index = pd.to_datetime(asset_prices.index)
-                                    self.logger.debug(f"Converted {asset} price index to DatetimeIndex")
-                                except Exception as e:
-                                    self.logger.warning(f"Could not convert {asset} price index to datetime: {e}")
-                                    continue
-                            
-                            price_dict[asset] = asset_prices
-                        except Exception as e:
-                            self.logger.warning(f"Error processing asset {asset}: {e}")
-                            continue
-                    
-                    if price_dict:
-                        prices_df = pd.DataFrame(price_dict)
-                    else:
-                        self.logger.error("No valid price data could be processed")
-                        return minimal_results()
-                        
-                else:
-                    # Unknown format - try both approaches
-                    self.logger.warning(f"Unknown MultiIndex structure, trying fallback approaches")
-                    try:
-                        # Try approach 1: assume (asset, date)
-                        assets = pricing.index.get_level_values(0).unique()
-                        price_dict = {}
-                        
-                        for asset in assets:
-                            try:
-                                asset_data = pricing.loc[asset]
-                                price_dict[asset] = asset_data
-                            except:
-                                continue
-                        
-                        if price_dict:
-                            prices_df = pd.DataFrame(price_dict)
-                            self.logger.info("Successfully used fallback (asset, date) approach")
-                        else:
-                            raise ValueError("Fallback approach failed")
-                            
-                    except Exception as e:
-                        self.logger.error(f"All MultiIndex approaches failed: {e}")
-                        return minimal_results()
-                
-                self.logger.info(f"Converted pricing to DataFrame with shape: {prices_df.shape}")
-                
-            # Check for quantile return data
-            elif isinstance(pricing.index, pd.MultiIndex) and ('factor_quantile' in pricing.index.names or 'quantile' in str(pricing.index.names).lower()):
-                self.logger.info("Detected quantile return data structure - skipping price conversion")
-                # This is likely quantile return data from alphalens, not price data
-                self.logger.warning("Received quantile return data instead of price data - this suggests alphalens already processed the data")
-                return minimal_results()
-            else:
-                self.logger.error("Pricing data must have MultiIndex (asset, date)")
-                return minimal_results()
-            
-            # 4. 基本数据验证
-            self._validate_data(factor_df, prices_df)
-            
-            # 5. 使用新的业务日对齐方法
-            try:
-                factor_df_fixed, prices_df_fixed = self._fix_business_day_alignment(factor_df, prices_df)
-                
-                # 准备因子数据为Series (date, asset)
-                factor_series = factor_df_fixed.stack().dropna()
-                factor_series.index.names = ['date', 'asset']
-                
-                self.logger.info(f"Factor data after cleaning: {len(factor_series)} points")
-                
-                # 检查是否有足够的数据进行分析
-                if len(factor_series) < 50:  # 至少需要50个数据点
-                    self.logger.warning(f"Insufficient data points ({len(factor_series)}) for proper analysis")
-                    return minimal_results()
-                
-                # Align daily labels for the evaluation engine
-                try:
-                    self.logger.info("Preparing daily factor and forward returns...")
-                    
-                    # Fix timezone issues - ensure both factor and price indices are timezone-naive
-                    if hasattr(factor_series.index.get_level_values(0), 'tz') and factor_series.index.get_level_values(0).tz is not None:
-                        factor_series.index = factor_series.index.set_levels(
-                            factor_series.index.levels[0].tz_localize(None), level=0
-                        )
-                        self.logger.info("Removed timezone from factor series")
-                    
-                    if hasattr(prices_df_fixed.index, 'tz') and prices_df_fixed.index.tz is not None:
-                        prices_df_fixed.index = prices_df_fixed.index.tz_localize(None)
-                        self.logger.info("Removed timezone from price DataFrame")
-                    
-                    resolved_calendar = pricing.attrs.get('trading_calendar')
-                    if resolved_calendar is None and self.slot is not None:
-                        resolved_calendar = getattr(self.slot, 'calendar', None)
 
-                    if forward_returns is None:
-                        from backtest_and_analysis.forward_returns_calculator import ForwardReturnsCalculator
-
-                        pricing_series = prices_df_fixed.stack().dropna()
-                        pricing_series.index.names = ['date', 'asset']
-                        pricing_series.attrs = pricing.attrs.copy()
-                        forward_returns = ForwardReturnsCalculator(
-                            trading_calendar=resolved_calendar,
-                            slot=self.slot,
-                        ).calculate_forward_returns(
-                            pricing_series,
-                            periods=self.periods,
-                            execution_lag=self.execution_lag,
-                        )
-                    
-                    # Normalize percent-denominated labels (e.g. futures OPEN_TO_CLOSE) to decimals once.
-                    forward_returns = self._normalize_forward_returns_unit(forward_returns, pricing)
-
-                    # Prepare the legacy eligible sample before evaluating the panel.
-                    try:
-                        self.logger.info("使用真实交易日预计算前瞻收益率...")
-                        clean_factor = self._prepare_factor_data_with_precomputed_returns(
-                            factor_series, forward_returns
-                        )
-                        requested = [col for col in clean_factor.columns
-                                     if col in self.periods or col in {f'{p}D' for p in self.periods}]
-                        retained_count = int((
-                            np.isfinite(clean_factor['factor'].to_numpy(dtype=float, na_value=np.nan))
-                            & np.isfinite(clean_factor['factor_quantile'].to_numpy(dtype=float, na_value=np.nan))
-                            & np.isfinite(clean_factor[requested].to_numpy(dtype=float, na_value=np.nan)).any(axis=1)
-                        ).sum())
-                        check_loss()
-                        if clean_factor.empty:
-                            self.logger.warning("No nonconstant cross-sections with valid forward returns")
-                            return minimal_results()
-                        return self._process_alphalens_results(
-                            clean_factor, trading_calendar=resolved_calendar
-                        )
-                        
-                    except MaxLossExceededError:
-                        raise
-                    except Exception as e:
-                        self.logger.warning(f"Standard alphalens approach failed: {e}")
-                        self.logger.warning("Skipping factor analysis (no fallback)")
-                        return minimal_results()
-                
-                except (ForwardReturnsValidationError, MaxLossExceededError):
-                    raise
-                except Exception as e:
-                    self.logger.warning(f"Standard alphalens approach failed: {e}")
-                    self.logger.warning("Skipping factor analysis (no fallback)")
-                    return minimal_results()
-            
-            except (ForwardReturnsValidationError, MaxLossExceededError):
-                raise
-            except Exception as e:
-                self.logger.error(f"Business day alignment failed: {e}")
-                self.logger.warning("Skipping factor analysis (no fallback)")
-                return minimal_results()
-            
-        except (ForwardReturnsValidationError, MaxLossExceededError):
-            raise
-        except Exception as e:
-            self.logger.error(f"Error in Alphalens analysis: {str(e)}")
-            import traceback
-            self.logger.error(traceback.format_exc())
-            self.logger.debug(f"Factor data sample:\n{factor_df.head()}")
-            self.logger.debug(f"Pricing data sample:\n{pricing.head() if hasattr(pricing, 'head') else 'Not available'}")
+        input_count = int(np.isfinite(factor_df.to_numpy(dtype=float, na_value=np.nan)).sum())
+        if factor_df.empty:
+            self.logger.warning("Factor data is empty; returning minimal results")
             return minimal_results()
+
+        self.logger.info("Original factor_df shape: %s", factor_df.shape)
+        non_null_count = factor_df.count().sum()
+        total_count = factor_df.size
+        data_coverage = non_null_count / total_count if total_count > 0 else 0
+        self.logger.info("Factor data coverage: %.2f%% (%d/%d)", data_coverage * 100, non_null_count, total_count)
+
+        if data_coverage < 0.05:
+            self.logger.warning(
+                "Factor data coverage too low (%.2f%%); returning minimal results",
+                data_coverage * 100,
+            )
+            return minimal_results()
+
+        if pricing.empty:
+            self.logger.warning("Pricing data is empty; returning minimal results")
+            return minimal_results()
+
+        if not isinstance(factor_df.index, pd.DatetimeIndex):
+            factor_df = factor_df.copy()
+            factor_df.index = pd.to_datetime(factor_df.index)
+            self.logger.info("Converted factor index to DatetimeIndex")
+
+        if not isinstance(pricing.index, pd.MultiIndex):
+            raise ValueError("pricing must have a two-level asset/date index")
+
+        level_0_sample = pricing.index.get_level_values(0)[0]
+        level_1_sample = pricing.index.get_level_values(1)[0]
+
+        level_0_is_date = False
+        level_1_is_date = False
+        if level_0_sample is not None:
+            try:
+                pd.to_datetime(level_0_sample)
+                level_0_is_date = True
+            except (TypeError, ValueError):
+                pass
+        if level_1_sample is not None:
+            try:
+                pd.to_datetime(level_1_sample)
+                level_1_is_date = True
+            except (TypeError, ValueError):
+                pass
+
+        self.logger.info(
+            "MultiIndex analysis: level_0_is_date=%s, level_1_is_date=%s",
+            level_0_is_date,
+            level_1_is_date,
+        )
+        self.logger.info("Level 0 sample: %s, Level 1 sample: %s", level_0_sample, level_1_sample)
+
+        if level_0_is_date and not level_1_is_date:
+            self.logger.info("Detected (date, asset) MultiIndex format")
+            prices_df = pricing.unstack(level=1)
+        elif not level_0_is_date and level_1_is_date:
+            self.logger.info("Detected (asset, date) MultiIndex format")
+            assets = pricing.index.get_level_values(0).unique()
+            price_dict = {}
+            for asset in assets:
+                asset_prices = pricing.loc[asset].copy()
+                if not isinstance(asset_prices.index, pd.DatetimeIndex):
+                    try:
+                        asset_prices.index = pd.to_datetime(asset_prices.index)
+                        self.logger.debug("Converted %s price index to DatetimeIndex", asset)
+                    except (TypeError, ValueError) as exc:
+                        self.logger.warning("Could not convert %s price index to datetime: %s", asset, exc)
+                        continue
+                price_dict[asset] = asset_prices
+            if not price_dict:
+                self.logger.error("No valid price data could be processed")
+                return minimal_results()
+            prices_df = pd.DataFrame(price_dict)
+        else:
+            self.logger.warning("Ambiguous MultiIndex structure; falling back to (asset, date) layout")
+            assets = pricing.index.get_level_values(0).unique()
+            price_dict = {asset: pricing.loc[asset] for asset in assets}
+            if not price_dict:
+                raise ValueError("Unable to reshape pricing MultiIndex into wide price DataFrame")
+            prices_df = pd.DataFrame(price_dict)
+
+        self.logger.info("Converted pricing to DataFrame with shape: %s", prices_df.shape)
+        self._validate_data(factor_df, prices_df)
+
+        try:
+            factor_df_fixed, prices_df_fixed = self._fix_business_day_alignment(factor_df, prices_df)
+        except _EmptyAlignmentError as exc:
+            self.logger.warning("Business day alignment produced no overlap: %s", exc)
+            return minimal_results()
+
+        factor_series = factor_df_fixed.stack().dropna()
+        factor_series.index.names = ['date', 'asset']
+        self.logger.info("Factor data after cleaning: %d points", len(factor_series))
+
+        if len(factor_series) < 50:
+            self.logger.warning("Insufficient data points (%d) for proper analysis", len(factor_series))
+            return minimal_results()
+
+        self.logger.info("Preparing daily factor and forward returns...")
+        if hasattr(factor_series.index.get_level_values(0), 'tz') and factor_series.index.get_level_values(0).tz is not None:
+            factor_series.index = factor_series.index.set_levels(
+                factor_series.index.levels[0].tz_localize(None), level=0
+            )
+            self.logger.info("Removed timezone from factor series")
+
+        if hasattr(prices_df_fixed.index, 'tz') and prices_df_fixed.index.tz is not None:
+            prices_df_fixed.index = prices_df_fixed.index.tz_localize(None)
+            self.logger.info("Removed timezone from price DataFrame")
+
+        resolved_calendar = pricing.attrs.get('trading_calendar')
+        if resolved_calendar is None and self.slot is not None:
+            resolved_calendar = getattr(self.slot, 'calendar', None)
+
+        if forward_returns is None:
+            from backtest_and_analysis.forward_returns_calculator import ForwardReturnsCalculator
+
+            pricing_series = prices_df_fixed.stack().dropna()
+            pricing_series.index.names = ['date', 'asset']
+            pricing_series.attrs = pricing.attrs.copy()
+            forward_returns = ForwardReturnsCalculator(
+                trading_calendar=resolved_calendar,
+                slot=self.slot,
+            ).calculate_forward_returns(
+                pricing_series,
+                periods=self.periods,
+                execution_lag=self.execution_lag,
+            )
+
+        # Normalize percent-denominated labels (e.g. futures OPEN_TO_CLOSE) to decimals once.
+        forward_returns = self._normalize_forward_returns_unit(forward_returns, pricing)
+
+        self.logger.info("Aligning factor observations with precomputed forward returns...")
+        try:
+            clean_factor = self._prepare_factor_data_with_precomputed_returns(
+                factor_series, forward_returns
+            )
+        except _EmptyAlignmentError as exc:
+            self.logger.warning("Forward return alignment produced no overlap: %s", exc)
+            return minimal_results()
+
+        requested = [
+            col for col in clean_factor.columns
+            if col in self.periods or col in {f'{p}D' for p in self.periods}
+        ]
+        retained_count = int((
+            np.isfinite(clean_factor['factor'].to_numpy(dtype=float, na_value=np.nan))
+            & np.isfinite(clean_factor['factor_quantile'].to_numpy(dtype=float, na_value=np.nan))
+            & np.isfinite(clean_factor[requested].to_numpy(dtype=float, na_value=np.nan)).any(axis=1)
+        ).sum())
+        check_loss()
+        if clean_factor.empty:
+            self.logger.warning("No nonconstant cross-sections with valid forward returns")
+            return minimal_results()
+        return self._process_alphalens_results(
+            clean_factor, trading_calendar=resolved_calendar
+        )
     
     def _normalize_forward_returns_unit(self, forward_returns, pricing):
         """Normalize declared return units at the daily Alphalens boundary (percent -> decimal once)."""
@@ -419,17 +341,10 @@ class AlphalensRunner:
         return scaled
 
     def _create_minimal_results(self):
-        """创建最小的结果结构，支持多个时间周期"""
-        # 为每个周期创建NaN值
+        """Create a minimal NaN result structure covering all requested periods."""
         period_labels = [f'{p}D' for p in self.periods]
-        
-        # 创建IC DataFrame，每个周期一列
-        ic_data = {period: [np.nan] for period in period_labels}
-        ic_df = pd.DataFrame(ic_data)
-        
-        # 创建IR DataFrame，每个周期一行
-        ir_data = {'ir': [np.nan] * len(period_labels)}
-        ir_df = pd.DataFrame(ir_data, index=period_labels)
+        ic_df = pd.DataFrame({period: [np.nan] for period in period_labels})
+        ir_df = pd.DataFrame({'ir': [np.nan] * len(period_labels)}, index=period_labels)
         ir_df.index.name = 'period'
         
         return {
@@ -467,16 +382,16 @@ class AlphalensRunner:
         if not isinstance(factor_dates, pd.DatetimeIndex):
             try:
                 factor_dates = pd.to_datetime(factor_dates)
-            except Exception as e:
-                self.logger.error(f"Cannot convert factor dates to datetime: {e}")
-                raise ValueError("Factor dates must be convertible to datetime")
+            except (TypeError, ValueError) as exc:
+                self.logger.error("Cannot convert factor dates to datetime: %s", exc)
+                raise ValueError("Factor dates must be convertible to datetime") from exc
         
         if not isinstance(price_dates, pd.DatetimeIndex):
             try:
                 price_dates = pd.to_datetime(price_dates)
-            except Exception as e:
-                self.logger.error(f"Cannot convert price dates to datetime: {e}")
-                raise ValueError("Price dates must be convertible to datetime")
+            except (TypeError, ValueError) as exc:
+                self.logger.error("Cannot convert price dates to datetime: %s", exc)
+                raise ValueError("Price dates must be convertible to datetime") from exc
         
         factor_df = factor_df.copy()
         pricing_df = pricing_df.copy()
@@ -487,7 +402,7 @@ class AlphalensRunner:
 
         common_dates = factor_df.index.intersection(pricing_df.index)
         if len(common_dates) == 0:
-            raise ValueError("No overlapping dates after business day alignment")
+            raise _EmptyAlignmentError("No overlapping dates after business day alignment")
 
         factor_final = factor_df.loc[common_dates].dropna(how='all')
         pricing_final = pricing_df.loc[pricing_df.index >= common_dates.min()]
@@ -527,28 +442,20 @@ class AlphalensRunner:
         
         # Convert all dates to datetime objects for comparison
         try:
-            factor_dates_dt = [pd.to_datetime(d) if not pd.isna(d) else None for d in factor_dates]
-            factor_dates_dt = [d for d in factor_dates_dt if d is not None]
+            factor_dates_dt = [pd.to_datetime(d) for d in factor_dates if not pd.isna(d)]
             last_factor_date = max(factor_dates_dt) if factor_dates_dt else None
-        except Exception as e:
-            self.logger.warning(f"Error converting factor dates: {e}")
+        except (TypeError, ValueError) as exc:
+            self.logger.warning("Error converting factor dates: %s", exc)
             last_factor_date = None
         
-        # Convert price dates to datetime if they aren't already
         price_dates_dt = []
         for d in price_dates:
+            if pd.isna(d):
+                continue
             try:
-                if pd.isna(d):
-                    continue
-                if isinstance(d, str):
-                    price_dates_dt.append(pd.to_datetime(d))
-                elif isinstance(d, (pd.Timestamp, pd.datetime)):
-                    price_dates_dt.append(pd.to_datetime(d))
-                else:
-                    # Try to convert other types
-                    price_dates_dt.append(pd.to_datetime(d))
-            except Exception as e:
-                self.logger.debug(f"Could not convert price date {d}: {e}")
+                price_dates_dt.append(pd.to_datetime(d))
+            except (TypeError, ValueError) as exc:
+                self.logger.debug("Could not convert price date %s: %s", d, exc)
                 continue
         
         # Calculate future dates only if we have valid dates
@@ -575,189 +482,168 @@ class AlphalensRunner:
         self.logger.info(f"Price date range: {prices_df.index.min()} to {prices_df.index.max()}")
 
     def _process_alphalens_results(self, factor_data, *, trading_calendar=None):
-        """
-        Process alphalens results and compute metrics
-        
+        """Process aligned factor data and compute Alphalens-compatible metrics.
+
         Args:
-            factor_data: Factor data from alphalens or manual computation
-            trading_calendar: Verified snapshot used by downstream monthly HAC tests
-            
+            factor_data: Aligned factor, quantile, and forward-return DataFrame.
+            trading_calendar: Verified snapshot used by downstream monthly HAC tests.
+
         Returns:
-            dict: Analysis results
+            Dictionary of analysis DataFrames.
         """
-        try:
-            # Check if this is real alphalens factor_data
-            # Real alphalens data has columns like ['1D', '5D', 'factor', 'factor_quantile']
-            is_real_alphalens = (
-                isinstance(factor_data, pd.DataFrame) and 
-                'factor' in factor_data.columns and 
-                'factor_quantile' in factor_data.columns and
-                any(str(col).endswith('D') or isinstance(col, int) for col in factor_data.columns if col not in ['factor', 'factor_quantile'])
+        is_real_alphalens = (
+            isinstance(factor_data, pd.DataFrame) and
+            'factor' in factor_data.columns and
+            'factor_quantile' in factor_data.columns and
+            any(str(col).endswith('D') or isinstance(col, int) for col in factor_data.columns if col not in ['factor', 'factor_quantile'])
+        )
+
+        if not is_real_alphalens:
+            self.logger.warning("Unknown factor_data format; returning minimal results")
+            return self._create_minimal_results()
+
+        self.logger.info("Processing full Alphalens results")
+        values = factor_data.drop(columns="factor_quantile")
+        panel = EvaluationPanel.from_long(pd.DataFrame(
+            values.to_numpy(dtype=float, na_value=np.nan),
+            index=values.index, columns=values.columns,
+        ))
+        buckets = factor_data["factor_quantile"].unstack().reindex(
+            index=panel.datetimes, columns=panel.assets,
+        ).fillna(0).to_numpy(dtype=np.intp)
+        names = {h: f"{h}D" if isinstance(h, int) else str(h) for h in panel.returns}
+        periods = [h for h in panel.returns
+                   if re.fullmatch(r"(?:\d+(?:[Dhms]|ms|us|ns]))+", names[h], re.IGNORECASE)]
+        # Legacy pandas produced object standard-deviation arrays for
+        # nullable Float32, selecting the raw quantile table.
+        raw_quantiles = self._force_raw_quantiles or any(
+            isinstance(factor_data[h].dtype, pd.Float32Dtype) for h in periods
+        )
+        statistics = EvaluationEngine("cross_sectional").evaluate(
+            panel, n_quantiles=max(2, self.n_quantiles, buckets.max(initial=0)),
+            bucket_labels=buckets, _legacy_ic_rounding=True,
+            return_mode="raw" if raw_quantiles else "cross_section_excess",
+            bucket_standard_errors=not raw_quantiles,
+        ).splits["full"].statistics
+        ic_data = pd.DataFrame(
+            {names[h]: result.ic.values for h, result in statistics.horizons.items()},
+            index=panel.datetimes,
+        )
+        hac_inference = {}
+        for h, result in statistics.horizons.items():
+            hac, sizes = _adaptive_usability_inputs(
+                result, h, "daily", datetimes=panel.datetimes, trading_calendar=trading_calendar,
             )
-            
-            if is_real_alphalens:
-                # This is real alphalens results
-                self.logger.info("Processing full Alphalens results")
-                
-                values = factor_data.drop(columns="factor_quantile")
-                panel = EvaluationPanel.from_long(pd.DataFrame(
-                    values.to_numpy(dtype=float, na_value=np.nan),
-                    index=values.index, columns=values.columns,
-                ))
-                buckets = factor_data["factor_quantile"].unstack().reindex(
-                    index=panel.datetimes, columns=panel.assets,
-                ).fillna(0).to_numpy(dtype=np.intp)
-                names = {h: f"{h}D" if isinstance(h, int) else str(h) for h in panel.returns}
-                periods = [h for h in panel.returns
-                           if re.fullmatch(r"(?:\d+(?:[Dhms]|ms|us|ns]))+", names[h], re.IGNORECASE)]
-                # Legacy pandas produced object standard-deviation arrays for
-                # nullable Float32, selecting the raw quantile table.
-                raw_quantiles = self._force_raw_quantiles or any(
-                    isinstance(factor_data[h].dtype, pd.Float32Dtype) for h in periods
+            hac_inference[names[h]] = asdict(evaluate_interval_usability(
+                hac,
+                point_estimate=result.ic_summary.mean,
+                point_reason=None if np.isfinite(result.ic_summary.mean) else result.ic_summary.reason,
+                horizon=_resolved_usability_horizon(h, "daily"),
+                cross_section_sizes=sizes,
+                ic_method="spearman",
+            ))
+        ic_data.attrs["hac_inference"] = hac_inference
+        # Use the historical pandas variance and single-IC convention for the dictionary.
+        ir_by_period = {}
+        for name, series_values in ic_data.items():
+            observed = series_values.dropna()
+            deviation = observed.std()
+            ir_by_period[name] = (observed.mean() if len(observed) == 1 else
+                                  observed.mean() / deviation if deviation > 0 else np.nan)
+        ir_df = pd.Series(ir_by_period, name="ir").rename_axis("period").to_frame()
+
+        if raw_quantiles:
+            # Keep occupied buckets even when a particular horizon lacks labels.
+            occupied = sorted(factor_data["factor_quantile"].unique())
+            periods = [h for h in panel.returns if str(h).endswith("D") or isinstance(h, int)]
+            mean_return_by_q = pd.concat({
+                names[h]: pd.DataFrame(
+                    statistics.horizons[h].bucket_returns[:, np.asarray(occupied) - 1],
+                    index=panel.datetimes, columns=occupied,
+                ) for h in periods
+            }, axis=1)
+            mean_return_by_q.columns.names = ["period", "quantile"]
+            std_err = pd.DataFrame()
+        else:
+            # Match the (bucket, date) layout, including buckets where
+            # every label for a given horizon is missing.
+            present = np.zeros((len(panel.datetimes), statistics.turnover.shape[1] + 1), dtype=bool)
+            rows, cols = np.nonzero(buckets)
+            present[rows, buckets[rows, cols]] = True
+            bucket, date = np.nonzero(present.T)
+            index = pd.MultiIndex.from_arrays(
+                [bucket, panel.datetimes.take(date)], names=["factor_quantile", "date"],
+            )
+            mean_return_by_q = pd.DataFrame({
+                names[h]: statistics.horizons[h].bucket_returns[date, bucket - 1]
+                for h in periods
+            }, index=index)
+            std_err = pd.DataFrame({
+                names[h]: statistics.horizons[h].bucket_standard_errors[date, bucket - 1]
+                for h in periods
+            }, index=index)
+
+            # The legacy adapter rounded demeaning, bucket means, and bucket
+            # standard deviations in the input's single precision.
+            for h in periods:
+                if factor_data[h].dtype != np.dtype("float32"):
+                    continue
+                source = factor_data[h]
+                excess = _demean_float32_by_date(source)
+                moments = excess.groupby([factor_data["factor_quantile"],
+                                          source.index.get_level_values(0)]).agg(["mean", "std", "count"])
+                mean_return_by_q[names[h]] = moments["mean"].astype(float)
+                std_err[names[h]] = moments["std"].astype(float) / np.sqrt(moments["count"])
+
+        if trading_calendar is not None:
+            from utils.session_calendar import SessionCalendar, TradingCalendar
+
+            if not isinstance(trading_calendar, TradingCalendar) and isinstance(trading_calendar, SessionCalendar):
+                trading_calendar = TradingCalendar(
+                    trading_calendar.sessions(),
+                    trading_calendar.start,
+                    trading_calendar.end,
+                    calendar_id=trading_calendar.calendar_id,
                 )
-                statistics = EvaluationEngine("cross_sectional").evaluate(
-                    panel, n_quantiles=max(2, self.n_quantiles, buckets.max(initial=0)),
-                    bucket_labels=buckets, _legacy_ic_rounding=True,
-                    return_mode="raw" if raw_quantiles else "cross_section_excess",
-                    bucket_standard_errors=not raw_quantiles,
-                ).splits["full"].statistics
-                ic_data = pd.DataFrame(
-                    {names[h]: result.ic.values for h, result in statistics.horizons.items()},
-                    index=panel.datetimes,
-                )
-                hac_inference = {}
-                for h, result in statistics.horizons.items():
-                    hac, sizes = _adaptive_usability_inputs(
-                        result, h, "daily", datetimes=panel.datetimes, trading_calendar=trading_calendar,
-                    )
-                    hac_inference[names[h]] = asdict(evaluate_interval_usability(
-                        hac,
-                        point_estimate=result.ic_summary.mean,
-                        point_reason=None if np.isfinite(result.ic_summary.mean) else result.ic_summary.reason,
-                        horizon=_resolved_usability_horizon(h, "daily"),
-                        cross_section_sizes=sizes,
-                        ic_method="spearman",
-                    ))
-                ic_data.attrs["hac_inference"] = hac_inference
-                # Use the historical pandas variance and single-IC convention for the dictionary.
-                ir_by_period = {}
-                for name, values in ic_data.items():
-                    observed = values.dropna()
-                    deviation = observed.std()
-                    ir_by_period[name] = (observed.mean() if len(observed) == 1 else
-                                          observed.mean() / deviation if deviation > 0 else np.nan)
-                ir_df = pd.Series(ir_by_period, name="ir").rename_axis("period").to_frame()
-
-                if raw_quantiles:
-                    # Keep occupied buckets even when a particular horizon lacks labels.
-                    occupied = sorted(factor_data["factor_quantile"].unique())
-                    periods = [h for h in panel.returns if str(h).endswith("D") or isinstance(h, int)]
-                    mean_return_by_q = pd.concat({
-                        names[h]: pd.DataFrame(
-                            statistics.horizons[h].bucket_returns[:, np.asarray(occupied) - 1],
-                            index=panel.datetimes, columns=occupied,
-                        ) for h in periods
-                    }, axis=1)
-                    mean_return_by_q.columns.names = ["period", "quantile"]
-                    std_err = pd.DataFrame()
-                else:
-                    # Match the (bucket, date) layout, including buckets where
-                    # every label for a given horizon is missing.
-                    present = np.zeros((len(panel.datetimes), statistics.turnover.shape[1] + 1), dtype=bool)
-                    rows, cols = np.nonzero(buckets)
-                    present[rows, buckets[rows, cols]] = True
-                    bucket, date = np.nonzero(present.T)
-                    index = pd.MultiIndex.from_arrays(
-                        [bucket, panel.datetimes.take(date)], names=["factor_quantile", "date"],
-                    )
-                    mean_return_by_q = pd.DataFrame({
-                        names[h]: statistics.horizons[h].bucket_returns[date, bucket - 1]
-                        for h in periods
-                    }, index=index)
-                    std_err = pd.DataFrame({
-                        names[h]: statistics.horizons[h].bucket_standard_errors[date, bucket - 1]
-                        for h in periods
-                    }, index=index)
-
-                    # The legacy adapter rounded demeaning, bucket means, and bucket
-                    # standard deviations in the input's single precision.
-                    for h in periods:
-                        if factor_data[h].dtype != np.dtype("float32"):
-                            continue
-                        source = factor_data[h]
-                        excess = _demean_float32_by_date(source)
-                        moments = excess.groupby([factor_data["factor_quantile"],
-                                                  source.index.get_level_values(0)]).agg(["mean", "std", "count"])
-                        mean_return_by_q[names[h]] = moments["mean"].astype(float)
-                        std_err[names[h]] = moments["std"].astype(float) / np.sqrt(moments["count"])
-
-
-            else:
-                # Fallback to minimal results
-                self.logger.warning("Unknown factor_data format, using minimal results")
-                return self._create_minimal_results()
-            
-            if trading_calendar is not None:
-                from utils.session_calendar import SessionCalendar, TradingCalendar
-
-                if not isinstance(trading_calendar, TradingCalendar) and isinstance(trading_calendar, SessionCalendar):
-                    trading_calendar = TradingCalendar(
-                        trading_calendar.sessions(),
-                        trading_calendar.start,
-                        trading_calendar.end,
-                        calendar_id=trading_calendar.calendar_id,
-                    )
-                ic_data.attrs['trading_calendar'] = trading_calendar
-            return {
-                'ic': ic_data,
-                'ir': ir_df,
-                'quantile_returns': mean_return_by_q,
-                'std_err': std_err,
-            }
-            
-        except Exception as e:
-            self.logger.error(f"Error processing alphalens results: {e}")
-            import traceback
-            self.logger.error(traceback.format_exc())
-            
-            # Return empty results as fallback
-            return {
-                'ic': pd.DataFrame(),
-                'ir': pd.DataFrame(),
-                'quantile_returns': pd.DataFrame(),
-                'std_err': pd.DataFrame(),
-            }
+            ic_data.attrs['trading_calendar'] = trading_calendar
+        return {
+            'ic': ic_data,
+            'ir': ir_df,
+            'quantile_returns': mean_return_by_q,
+            'std_err': std_err,
+        }
 
     def _prepare_factor_data_with_precomputed_returns(self, factor_series: pd.Series, forward_returns: pd.DataFrame) -> pd.DataFrame:
-        """
-        使用预计算的前瞻收益率准备因子数据
-        
+        """Align factor observations with precomputed forward returns and assign per-date quantiles.
+
         Args:
-            factor_series: 因子数据Series，MultiIndex (date, asset)
-            forward_returns: 预计算的前瞻收益率DataFrame，MultiIndex (date, asset)，列为各期间
-            
+            factor_series: Factor Series with MultiIndex (date, asset).
+            forward_returns: Forward return DataFrame with MultiIndex (date, asset).
+
         Returns:
-            合并后的因子数据DataFrame，包含因子值、前瞻收益率和分位数信息
+            Merged DataFrame containing factor values, forward returns, and ``factor_quantile``.
         """
-        self.logger.info("开始准备因子数据与预计算前瞻收益率...")
-        
-        # 确保索引格式一致
+        self.logger.info("Preparing factor data with precomputed forward returns...")
+
         if not isinstance(factor_series.index, pd.MultiIndex):
-            raise ValueError("因子数据必须是MultiIndex (date, asset)格式")
-        
+            raise ValueError("factor_series must have a MultiIndex (date, asset)")
+
         if not isinstance(forward_returns.index, pd.MultiIndex):
-            raise ValueError("前瞻收益率数据必须是MultiIndex (date, asset)格式")
-        
+            raise ValueError("forward_returns must have a MultiIndex (date, asset)")
+
         factor_numeric = factor_series.to_numpy(dtype=float, na_value=np.nan)
         valid_factor = factor_series.loc[np.isfinite(factor_numeric)]
 
-        # 对齐因子数据和前瞻收益率数据
         common_index = valid_factor.index.intersection(forward_returns.index)
-        self.logger.info(f"因子数据点数: {len(factor_series)}, 前瞻收益率数据点数: {len(forward_returns)}")
-        self.logger.info(f"对齐后共同数据点数: {len(common_index)}")
-        
+        self.logger.info(
+            "Factor points: %d, forward return points: %d, aligned overlap: %d",
+            len(factor_series),
+            len(forward_returns),
+            len(common_index),
+        )
+
         if len(common_index) == 0:
-            raise ValueError("因子数据与前瞻收益率数据没有重叠的时间-股票点")
+            raise _EmptyAlignmentError("No overlapping date-asset points between factor and forward returns")
 
         # Fix per-date quantiles on the full signal-time cross-section before
         # aligning with forward returns so future return availability never alters bins.
@@ -771,20 +657,16 @@ class AlphalensRunner:
                 else np.nan
             )
         )
-        
-        # 获取对齐后的数据
+
         aligned_factor = valid_factor.loc[common_index]
         aligned_quantiles = signal_quantiles.loc[common_index]
         aligned_returns = forward_returns.loc[common_index]
-        
-        # 创建合并的DataFrame
+
         result_data = {'factor': aligned_factor}
-        
-        # 添加各期间的前瞻收益率
         for col in aligned_returns.columns:
             result_data[col] = aligned_returns[col]
         result_data['factor_quantile'] = aligned_quantiles
-        
+
         clean_factor = pd.DataFrame(result_data)
 
         # Keep rows valid for any requested horizon; each IC column is
@@ -793,8 +675,11 @@ class AlphalensRunner:
         clean_factor = clean_factor.dropna(subset=['factor', 'factor_quantile'])
         clean_factor['factor_quantile'] = clean_factor['factor_quantile'].astype(int)
         clean_factor = clean_factor.dropna(subset=return_columns, how='all')
-        
-        self.logger.info(f"最终因子数据形状: {clean_factor.shape}")
-        self.logger.info(f"包含的前瞻收益率期间: {[col for col in clean_factor.columns if str(col).endswith('D')]}")
-        
+
+        self.logger.info("Prepared factor data shape: %s", clean_factor.shape)
+        self.logger.info(
+            "Forward return periods: %s",
+            [col for col in clean_factor.columns if str(col).endswith('D')],
+        )
+
         return clean_factor

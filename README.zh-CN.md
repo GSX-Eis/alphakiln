@@ -111,7 +111,6 @@ uv pip install '.[synthesis,backtest,viz]'
 | `[backtest]` | VectorBT 本地组合回测引擎与 `backtest-demo` | `python3 -m pip install 'alphakiln[backtest]'` |
 | `[markets]` | 公开基准数据抓取器（Kenneth French、Binance Vision、AKShare） | `python3 -m pip install 'alphakiln[markets]'` |
 | `[viz,mcp]` | FastAPI + uvicorn 只读研究看板（`dashboard`，`tools/dashboard/`）与 Stdio MCP 服务（`alphakiln-mcp`） | `python3 -m pip install 'alphakiln[viz,mcp]'` |
-| `[legacy-viz]` | 旧版 Streamlit Bar 评测页面（`utils/bar_evaluation_app.py`） | `python3 -m pip install 'alphakiln[legacy-viz]'` |
 | `[qlib]` | Qlib 适配器（`pyqlib`、`filelock`） | `python3 -m pip install 'alphakiln[qlib]'` |
 | `[acceleration]` | Numba 内核加速 | `python3 -m pip install 'alphakiln[acceleration]'` |
 | `[dev]` | 测试套件（`pytest`、`pytest-xdist`、`alphalens-reloaded`） | `python3 -m pip install 'alphakiln[dev]'` |

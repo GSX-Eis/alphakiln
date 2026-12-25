@@ -10,8 +10,11 @@ from pathlib import Path
 from typing import Any, Dict
 
 from backtest_and_analysis.config import CONFIG as ANALYSIS_DEFAULT_CONFIG
-from utils.config import resolve_yaml_dict
-from utils.config_loader import create_pool_configs_from_json, load_and_parse_config
+from utils.config import (
+    create_pool_configs_from_json,
+    load_and_parse_config,
+    resolve_yaml_dict,
+)
 from utils.data_store import resolve_database_config
 
 from .artifacts import write_json

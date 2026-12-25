@@ -7,9 +7,13 @@ import hashlib
 import sys
 from pathlib import Path
 
+import duckdb
 import numpy as np
 import pandas as pd
 import pytest
+
+from calendar_test_support import seed_calendar
+from market_db_samples import declare_market_db
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -19,30 +23,37 @@ VectorBTBacktestRunner = importlib.import_module(
 ).VectorBTBacktestRunner
 
 
-class _FakeAdvConn:
-    """Duckdb-like connection returning fixed ADV rows."""
+def _make_adv_duckdb(adv_rows, as_of: str = "2024-01-10") -> duckdb.DuckDBPyConnection:
+    """Real in-memory DuckDB market fixture seeded with daily traded value rows."""
+    conn = duckdb.connect(":memory:")
+    declare_market_db(conn, "cn_equity")
+    seed_calendar(conn, "2023-12-01", "2024-01-31")
+    conn.execute(
+        "CREATE TABLE price_data_daily ("
+        "stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, "
+        "close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, "
+        "paused INTEGER, high_limit DOUBLE, low_limit DOUBLE)"
+    )
+    conn.executemany(
+        "INSERT INTO price_data_daily VALUES "
+        "(?, CAST(? AS DATE), 10.0, 10.0, 10.0, 10.0, ?, ?, 1.0, 0, 11.0, 9.0)",
+        [(code, as_of, float(adv) / 10.0, float(adv)) for code, adv in adv_rows],
+    )
+    return conn
 
-    def __init__(self, adv_rows):
-        self._adv_rows = adv_rows
 
-    def execute(self, sql):
-        return self
-
-    def fetchall(self):
-        return list(self._adv_rows)
-
-
-class _FakeIndexConn:
-    """Duckdb-like connection returning a fixed index_price_daily frame."""
-
-    def __init__(self, frame):
-        self._frame = frame
-
-    def execute(self, sql):
-        return self
-
-    def fetchdf(self):
-        return self._frame.copy()
+def _make_index_duckdb(frame: pd.DataFrame) -> duckdb.DuckDBPyConnection:
+    """Real in-memory DuckDB market fixture seeded with index_price_daily rows."""
+    conn = duckdb.connect(":memory:")
+    declare_market_db(conn, "cn_equity")
+    seed_calendar(conn, "2022-01-01", "2024-01-01")
+    conn.register("_idx_frame", frame)
+    conn.execute(
+        "CREATE TABLE index_price_daily AS "
+        "SELECT CAST(date AS DATE) AS date, index_code, close FROM _idx_frame"
+    )
+    conn.unregister("_idx_frame")
+    return conn
 
 
 def _runner(strategy_extra=None, holding_period=1):
@@ -106,15 +117,19 @@ def test_apply_liquidity_cap_clips_and_redistributes():
     )
     # A is illiquid: cap = 0.1 * 1_000_000 * 1 / 10_000_000 = 0.01
     # B and C are deep enough to absorb the excess.
-    runner.price_db_conn = _FakeAdvConn(
+    conn = _make_adv_duckdb(
         [("A", 1_000_000.0), ("B", 500_000_000.0), ("C", 500_000_000.0)]
     )
-    weights = {"A": 0.5, "B": 0.25, "C": 0.25}
-    capped = runner._apply_liquidity_cap(weights, "2024-01-10", deployed_capital=10_000_000)
-    assert capped["A"] == 1e-2 or abs(capped["A"] - 0.01) < 1e-9
-    # Total weight preserved because B/C had headroom.
-    assert abs(sum(capped.values()) - 1.0) < 1e-9
-    assert capped["B"] > 0.25 and capped["C"] > 0.25
+    try:
+        runner.price_db_conn = conn
+        weights = {"A": 0.5, "B": 0.25, "C": 0.25}
+        capped = runner._apply_liquidity_cap(weights, "2024-01-10", deployed_capital=10_000_000)
+        assert capped["A"] == 1e-2 or abs(capped["A"] - 0.01) < 1e-9
+        # Total weight preserved because B/C had headroom.
+        assert abs(sum(capped.values()) - 1.0) < 1e-9
+        assert capped["B"] > 0.25 and capped["C"] > 0.25
+    finally:
+        conn.close()
 
 
 def test_apply_liquidity_cap_residual_goes_to_cash_when_all_capped():
@@ -129,18 +144,26 @@ def test_apply_liquidity_cap_residual_goes_to_cash_when_all_capped():
         }
     )
     # Both names capped at 0.1 * 2_000_000 / 100_000_000 = 0.002.
-    runner.price_db_conn = _FakeAdvConn([("A", 2_000_000.0), ("B", 2_000_000.0)])
-    capped = runner._apply_liquidity_cap({"A": 0.5, "B": 0.5}, "2024-01-10", deployed_capital=100_000_000)
-    assert abs(capped["A"] - 0.002) < 1e-9
-    assert abs(capped["B"] - 0.002) < 1e-9
-    assert sum(capped.values()) < 1.0  # residual stays in cash
+    conn = _make_adv_duckdb([("A", 2_000_000.0), ("B", 2_000_000.0)])
+    try:
+        runner.price_db_conn = conn
+        capped = runner._apply_liquidity_cap({"A": 0.5, "B": 0.5}, "2024-01-10", deployed_capital=100_000_000)
+        assert abs(capped["A"] - 0.002) < 1e-9
+        assert abs(capped["B"] - 0.002) < 1e-9
+        assert sum(capped.values()) < 1.0  # residual stays in cash
+    finally:
+        conn.close()
 
 
 def test_apply_liquidity_cap_keeps_names_without_adv_data():
     runner = _runner({"liquidity_cap": {"enabled": True, "capital_base": 10_000_000}})
-    runner.price_db_conn = _FakeAdvConn([("A", 1_000_000.0)])  # no row for B
-    capped = runner._apply_liquidity_cap({"A": 0.5, "B": 0.5}, "2024-01-10", deployed_capital=10_000_000)
-    assert capped["B"] >= 0.5  # untouched or grew via redistribution
+    conn = _make_adv_duckdb([("A", 1_000_000.0)])  # no row for B
+    try:
+        runner.price_db_conn = conn
+        capped = runner._apply_liquidity_cap({"A": 0.5, "B": 0.5}, "2024-01-10", deployed_capital=10_000_000)
+        assert capped["B"] >= 0.5  # untouched or grew via redistribution
+    finally:
+        conn.close()
 
 
 def test_regime_spread_zscore_flags_microcap_crash():
@@ -158,10 +181,14 @@ def test_regime_spread_zscore_flags_microcap_crash():
         ignore_index=True,
     )
     runner = _runner({"risk_overlay": {"regime_filter": {"enabled": True}}})
-    runner.price_db_conn = _FakeIndexConn(frame)
-    z = runner._regime_spread_zscore(runner.overlay["risk_overlay"]["regime_filter"])
-    assert z is not None and len(z) > 0
-    assert float(z.iloc[-1]) < -2.0  # crash shows up as a strongly negative z
+    conn = _make_index_duckdb(frame)
+    try:
+        runner.price_db_conn = conn
+        z = runner._regime_spread_zscore(runner.overlay["risk_overlay"]["regime_filter"])
+        assert z is not None and len(z) > 0
+        assert float(z.iloc[-1]) < -2.0  # crash shows up as a strongly negative z
+    finally:
+        conn.close()
 
 
 def test_compute_exposure_applies_regime_derisk_and_exit():

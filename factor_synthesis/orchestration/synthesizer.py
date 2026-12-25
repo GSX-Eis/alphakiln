@@ -69,7 +69,7 @@ from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
 from factor_synthesis.research_split import apply_research_split
 from factor_synthesis.vectorbt_adapter import VectorBTBacktestRunner
 from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates
-from utils.config_loader import load_pit_config
+from utils.config import load_pit_config
 from utils.duckdb_results_writer import connect_read_only_with_retry
 from utils.market_db.identity import slot_market_db_identity
 

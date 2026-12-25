@@ -1,0 +1,168 @@
+"""Analysis, PIT, and dynamic stock pool configuration helpers."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from utils.dynamic_stock_pool import StockFilter
+
+from .loader import ConfigError, resolve_yaml_dict
+
+logger = logging.getLogger(__name__)
+
+
+def _require_optional_mapping(payload: Mapping[str, Any], key: str) -> dict[str, Any]:
+    raw = payload.get(key)
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ConfigError(f"{key} must be a mapping, got {type(raw).__name__}")
+    return dict(raw)
+
+
+def load_pit_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract and validate PIT adjustment configuration from a config mapping."""
+    if not isinstance(config, Mapping):
+        raise ConfigError(f"config must be a mapping, got {type(config).__name__}")
+    pit_section = _require_optional_mapping(config, "pit_adjustment")
+    enabled = pit_section.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError(
+            f"pit_adjustment.enabled must be a boolean, got {type(enabled).__name__}"
+        )
+    if enabled:
+        logger.info("PIT adjustment enabled (factor_end method)")
+    else:
+        logger.debug("PIT adjustment disabled")
+    return {"enabled": enabled}
+
+
+def json_to_stock_filters(filter_configs: Sequence[Mapping[str, Any]]) -> list[StockFilter]:
+    """Convert filter config mappings into StockFilter objects with strict validation."""
+    if isinstance(filter_configs, (str, bytes, Mapping)) or not isinstance(
+        filter_configs, Sequence
+    ):
+        raise ConfigError(
+            f"filters must be a sequence of mappings, got {type(filter_configs).__name__}"
+        )
+    filters: list[StockFilter] = []
+    for idx, filter_config in enumerate(filter_configs):
+        if not isinstance(filter_config, Mapping):
+            raise ConfigError(
+                f"filters[{idx}] must be a mapping, got {type(filter_config).__name__}"
+            )
+        missing = [k for k in ("field", "operator", "value") if k not in filter_config]
+        if missing:
+            raise ConfigError(f"filters[{idx}] missing required keys: {', '.join(missing)}")
+        field = filter_config["field"]
+        operator = filter_config["operator"]
+        value = filter_config["value"]
+        description = filter_config.get("description", "")
+        if not isinstance(field, str) or not field.strip():
+            raise ConfigError(f"filters[{idx}].field must be a non-empty string")
+        if not isinstance(operator, str) or not operator.strip():
+            raise ConfigError(f"filters[{idx}].operator must be a non-empty string")
+        if operator in ("between", "percentile_between") and isinstance(value, list):
+            value = tuple(value)
+        filters.append(StockFilter(field, operator, value, description))
+        if operator.startswith("percentile_"):
+            logger.debug("Loaded percentile filter: %s %s %s", field, operator, value)
+    return filters
+
+
+def create_pool_configs_from_json(json_config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Build enabled dynamic pool configurations with StockFilter objects."""
+    if not isinstance(json_config, Mapping):
+        raise ConfigError(f"config root must be a mapping, got {type(json_config).__name__}")
+    dynamic_pools = _require_optional_mapping(json_config, "dynamic_pools")
+    pool_configs: dict[str, dict[str, Any]] = {}
+    for pool_name, pool_config in dynamic_pools.items():
+        if not isinstance(pool_config, Mapping):
+            raise ConfigError(
+                f"dynamic_pools.{pool_name} must be a mapping, got {type(pool_config).__name__}"
+            )
+        enabled = pool_config.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigError(
+                f"dynamic_pools.{pool_name}.enabled must be a boolean, got {type(enabled).__name__}"
+            )
+        if not enabled:
+            continue
+        raw_filters = pool_config.get("filters")
+        stock_filters = json_to_stock_filters([] if raw_filters is None else raw_filters)
+        pool_configs[str(pool_name)] = {
+            "description": pool_config.get("description", ""),
+            "filters": stock_filters,
+            "max_stocks": pool_config.get("max_stocks"),
+            "sort_by": pool_config.get("sort_by"),
+            "ascending": pool_config.get("ascending", False),
+            "rebalance_period_months": pool_config.get("rebalance_period_months", 1),
+            "rebalance_schedule": pool_config.get("rebalance_schedule", "quarterly"),
+        }
+        logger.info("Loaded pool config '%s' with %d filters", pool_name, len(stock_filters))
+    return pool_configs
+
+
+def load_and_parse_config(
+    config_path: str | Path,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, Any]]]:
+    """Load and parse an analysis configuration file (JSON or YAML)."""
+    target = Path(config_path).expanduser()
+    if not target.is_file():
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+    resolved_target = target.resolve()
+    if resolved_target.suffix.lower() in (".yaml", ".yml"):
+        raw_config = resolve_yaml_dict(resolved_target)
+    else:
+        raw_config = json.loads(resolved_target.read_text(encoding="utf-8"))
+        if not isinstance(raw_config, dict):
+            raise ConfigError(
+                f"Config root must be a JSON object, got {type(raw_config).__name__}",
+                path=resolved_target,
+            )
+
+    from utils.data_store import resolve_database_config
+
+    resolved_config = resolve_database_config(raw_config)
+    database_config = _require_optional_mapping(resolved_config, "database")
+    analysis_config = _require_optional_mapping(resolved_config, "analysis_settings")
+    if database_config.get("data_config_path"):
+        database_config["data_config_path"] = str(
+            (resolved_target.parent / Path(database_config["data_config_path"]).expanduser()).resolve()
+        )
+    for key in ("data_config_path", "source_policy"):
+        analysis_config[key] = database_config.get(key)
+
+    pool_configs = create_pool_configs_from_json(resolved_config)
+    analysis_config.update(_require_optional_mapping(resolved_config, "analysis_period"))
+
+    results_database = _require_optional_mapping(resolved_config, "results_database")
+    if results_database:
+        analysis_config["results_output_table"] = results_database.get(
+            "output_table", "factor_analysis_results"
+        )
+        analysis_config["results_monthly_output_table"] = results_database.get(
+            "monthly_output_table", "monthly_pool_results"
+        )
+        backend = str(results_database.get("db_backend", "auto") or "auto").lower()
+        if backend == "sqlite":
+            raise ValueError(
+                "results_database SQLite backend is no longer supported; configure DuckDB"
+            )
+        if backend not in {"auto", "duckdb"}:
+            raise ValueError("results_database.db_backend must be 'duckdb' or 'auto'")
+        duckdb_path = results_database.get("duckdb_path")
+        if not isinstance(duckdb_path, str) or not duckdb_path.strip():
+            raise ValueError("results_database.duckdb_path is required for DuckDB results")
+        analysis_config["results_db_backend"] = "duckdb"
+        analysis_config["results_duckdb_path"] = duckdb_path
+        analysis_config["results_parquet_dir"] = results_database.get("parquet_dir")
+        analysis_config["results_export_parquet"] = results_database.get("export_parquet", True)
+        if "factor_values_store" in results_database:
+            analysis_config["factor_values_store"] = results_database["factor_values_store"]
+
+    analysis_config.update(_require_optional_mapping(resolved_config, "database_safety"))
+    return database_config, analysis_config, pool_configs

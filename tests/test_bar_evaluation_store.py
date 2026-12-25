@@ -1962,10 +1962,9 @@ def test_monitor_refresh_three_database_states(tmp_path: Path, _ro_empty_duckdb:
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_streamlit_page_importable_pure_queries_and_read_only(
+def test_bar_evaluation_pure_queries_are_read_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     _ro_viewer_seed_db: tuple[Path, str],
-    dashboard_capture: tuple[SimpleNamespace, list[tuple[str | None, pd.DataFrame]], list[dict]],
     legacy: bool,
 ) -> None:
     seed_db, id_hash = _ro_viewer_seed_db
@@ -1980,25 +1979,13 @@ def test_streamlit_page_importable_pure_queries_and_read_only(
                 data_identity = '{"slot_data_fingerprint":{"build_id":"bars-v1"},"sources":["synthetic"],
                                   "data_versions":["v1"],"build_id":"bars-v1"}' """, ["a" * 64])
 
-    # Importing utils.bar_evaluation_app must not touch or write any DB
     connect = duckdb.connect
 
     def readonly_connect(*args, **kwargs):
         assert kwargs.get("read_only") is True
         return connect(*args, **kwargs)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(duckdb, "connect", lambda *a, **kw: pytest.fail("database accessed during import"))
-        app_mod = importlib.reload(importlib.import_module("utils.bar_evaluation_app"))
     monkeypatch.setattr(duckdb, "connect", readonly_connect)
-    assert app_mod.resolve_results_db_path(
-        ["--results-db", str(results_db)],
-        environ={app_mod.RESULTS_DB_ENV_VAR: str(tmp_path / "other.duckdb")},
-    ) == results_db.resolve()
-    assert app_mod.resolve_results_db_path(
-        [],
-        environ={app_mod.RESULTS_DB_ENV_VAR: str(results_db)},
-    ) == results_db.resolve()
 
     # Pure query helpers return expected data without altering DB bytes
     before_bytes = hashlib.sha256(results_db.read_bytes()).hexdigest()
@@ -2013,71 +2000,8 @@ def test_streamlit_page_importable_pure_queries_and_read_only(
     assert len(runs) == 1 and runs[0]["identity_hash"] == id_hash
     all_data = query_bar_evaluations(results_db, identity_hash=id_hash)
     assert all_data["run_count"] == 1
-
-    fake_st, recorded_frames, recorded_json = dashboard_capture
-    fake_st.sidebar.selectbox = lambda label, options, **kwargs: options[-1] if label == "Slot ID" else options[0]
-    monkeypatch.setattr(app_mod, "st", fake_st)
-    app_mod.main(["--results-db", str(results_db)])
-    assert len(recorded_frames) == (3 if legacy else 4)
-    assert recorded_json[0]["has_split"] is (None if legacy else False)
-    assert recorded_json[0]["slot_id"] == (None if legacy else "synthetic")
-    if not legacy:
-        assert recorded_json[0]["slot_config_hash"] == "a" * 64
-        assert "synthetic" in app_mod._format_run_label(runs[0])
-        assert recorded_json[1]["source_and_build"] == {
-            "slot_data_fingerprint": {"build_id": "bars-v1"}, "sources": ["synthetic"],
-            "data_versions": ["v1"], "build_id": "bars-v1",
-        }
-        assert recorded_json[2]["method"] == "holm"
-        split_frame = dict(recorded_frames)["full"]
-        assert "significance_interpretation_usable" in split_frame
-        assert "split_purged_count" in split_frame
     after_bytes = hashlib.sha256(results_db.read_bytes()).hexdigest()
     assert after_bytes == before_bytes
-
-
-@pytest.fixture
-def dashboard_capture() -> tuple[SimpleNamespace, list[tuple[str | None, pd.DataFrame]], list[dict]]:
-    recorded_frames: list[tuple[str | None, pd.DataFrame]] = []
-    recorded_json: list[dict] = []
-    pending_caption: str | None = None
-
-    def record_caption(caption: str | None) -> None:
-        nonlocal pending_caption
-        pending_caption = caption
-
-    def record_frame(frame: pd.DataFrame, **kwargs: object) -> None:
-        recorded_frames.append((pending_caption, frame))
-        record_caption(None)
-
-    class FakeSidebar:
-        def header(self, *args, **kwargs):
-            pass
-
-        def selectbox(self, label, options, **kwargs):
-            return options[0]
-
-    class FakeColumn:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-    fake_st = SimpleNamespace(
-        set_page_config=lambda **kwargs: None,
-        title=lambda *args, **kwargs: None,
-        caption=record_caption,
-        subheader=lambda *args, **kwargs: record_caption(None),
-        info=lambda *args, **kwargs: None,
-        error=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError(f"Unexpected st.error: {args}")),
-        json=lambda data: recorded_json.append(data),
-        dataframe=record_frame,
-        columns=lambda n: [FakeColumn() for _ in range(n)],
-        selectbox=lambda label, options, **kwargs: options[0],
-        sidebar=FakeSidebar(),
-    )
-    return fake_st, recorded_frames, recorded_json
 
 
 @pytest.mark.parametrize("command", ["single-factor-analysis", "time-series-analysis"])
@@ -2243,27 +2167,6 @@ def _hold_lock_worker(db_path: str, ready, release) -> None:
     with acquire_exclusive_write_conn(db_path, retry_interval_sec=0.05):
         ready.set()
         release.wait(timeout=30)
-
-
-def test_c5_1_bar_evaluation_app_lazy_loads_streamlit_and_prompts_legacy_viz(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.setitem(sys.modules, "streamlit", None)
-    app_mod = importlib.reload(importlib.import_module("utils.bar_evaluation_app"))
-    assert app_mod.st is None
-
-    db_path = tmp_path / "viewer.duckdb"
-    assert app_mod.resolve_results_db_path(["--results-db", str(db_path)]) == db_path.resolve()
-
-    with pytest.raises(ImportError, match=r"alphakiln\[legacy-viz\]"):
-        app_mod.render_bar_evaluation_page(db_path)
-
-    with pytest.raises(SystemExit) as exc_info:
-        app_mod.main(["--results-db", str(db_path)])
-    assert exc_info.value.code == 1
-    captured = capsys.readouterr()
-    assert "Run python3 -m pip install 'alphakiln[legacy-viz]' (or pip install streamlit)" in captured.err
-    assert "[viz]" not in captured.err
 
 
 def test_pre_alpha001_source_identity(monkeypatch: pytest.MonkeyPatch) -> None:

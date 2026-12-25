@@ -20,7 +20,7 @@ from backtest_and_analysis.factor_loader import FactorLoader
 from backtest_and_analysis.price_fetcher import PriceFetcher
 from backtest_and_analysis.result_writer import ResultWriter
 from utils.batch_shared_data import BatchSharedDataContext
-from utils.config_loader import load_pit_config
+from utils.config import load_pit_config
 from utils.data_store import connect_read_only
 
 try:

@@ -111,7 +111,6 @@ Install only the extras your workflow needs (`python3 -m pip install 'alphakiln[
 | `[backtest]` | VectorBT local portfolio backtest engine & `backtest-demo` | `python3 -m pip install 'alphakiln[backtest]'` |
 | `[markets]` | Public market extractors (Kenneth French, Binance Vision, AKShare) | `python3 -m pip install 'alphakiln[markets]'` |
 | `[viz,mcp]` | FastAPI + uvicorn read-only research dashboard (`dashboard`, `tools/dashboard/`) & stdio MCP server (`alphakiln-mcp`) | `python3 -m pip install 'alphakiln[viz,mcp]'` |
-| `[legacy-viz]` | Legacy Streamlit Bar evaluation viewer (`utils/bar_evaluation_app.py`) | `python3 -m pip install 'alphakiln[legacy-viz]'` |
 | `[qlib]` | Qlib adapter (`pyqlib`, `filelock`) | `python3 -m pip install 'alphakiln[qlib]'` |
 | `[acceleration]` | Numba kernel acceleration | `python3 -m pip install 'alphakiln[acceleration]'` |
 | `[dev]` | Pytest suite (`pytest`, `pytest-xdist`, `alphalens-reloaded`) | `python3 -m pip install 'alphakiln[dev]'` |

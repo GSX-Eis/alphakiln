@@ -24,10 +24,7 @@ import numpy as np
 import pandas as pd
 
 from slots.jq_ashare_local import build_jq_ashare_local
-from slots.jq_ashare_local.aux_features import (
-    query_legacy_stub,
-    read_legacy_daily_execution_rows,
-)
+from slots.jq_ashare_local.aux_features import read_legacy_daily_execution_rows
 from utils.data_store import binding_contract
 from utils.data_store import connect_read_only as _connect_data_read_only
 from utils.market_db import MarketDbProfileError
@@ -1866,10 +1863,6 @@ class SlotDataProvider:
         lookback = int(lookback_days)
         if lookback <= 0:
             raise ValueError(f"lookback_days must be positive, got {lookback_days!r}")
-        if self.slot is None and price_db_conn is not None and not _is_duckdb_conn(price_db_conn):
-            stocks_str = "', '".join(stocks)
-            rows = query_legacy_stub(price_db_conn, "adv", stocks_str, as_of_date_str, lookback)
-            return {str(stock_code): float(adv) for stock_code, adv in rows}
 
         cache_key = (as_of_date_str, lookback, bool(include_incomplete_session))
         cached = self._adv_cache.setdefault(cache_key, {})
@@ -1988,14 +1981,6 @@ class SlotDataProvider:
         lookback = int(lookback_bars)
         if lookback <= 0:
             raise ValueError(f"lookback_bars must be positive, got {lookback_bars!r}")
-        if self.slot is None and price_db_conn is not None and not _is_duckdb_conn(price_db_conn):
-            if self._freq_obj.kind != "session":
-                raise ValueError(
-                    "Legacy stub connection only supports daily ('1d') bars for ABV"
-                )
-            stocks_str = "', '".join(stocks)
-            rows = query_legacy_stub(price_db_conn, "adv", stocks_str, as_of_date_str, lookback)
-            return {str(stock_code): float(abv) for stock_code, abv in rows}
 
         cache_key = (as_of_date_str, lookback)
         cached = self._abv_cache.setdefault(cache_key, {})
@@ -2106,16 +2091,6 @@ class SlotDataProvider:
         """Latest style exposures (<= ``as_of_date_str``) via ``slot.read_aux_features``."""
         if not stocks:
             return None
-        if self.slot is None and price_db_conn is not None and not _is_duckdb_conn(price_db_conn):
-            try:
-                stocks_str = "', '".join(sorted(set(stocks)))
-                frame = query_legacy_stub(price_db_conn, "style", stocks_str, as_of_date_str)
-            except Exception:
-                return None
-            if frame.empty:
-                return None
-            frame = frame.set_index("stock_code").drop(columns=["date"], errors="ignore")
-            return frame.reindex(stocks).fillna(0.0)
 
         if as_of_date_str not in self._style_exposure_cache:
             slot, _, _ = self._resolve_slot_and_conn(price_db_conn, price_db_path)
@@ -2173,13 +2148,6 @@ class SlotDataProvider:
         """Latest industry membership (<= ``as_of_date_str``) via ``slot.read_aux_features``."""
         if not stocks:
             return {}
-        if self.slot is None and price_db_conn is not None and not _is_duckdb_conn(price_db_conn):
-            try:
-                stocks_str = "', '".join(sorted(set(stocks)))
-                rows = query_legacy_stub(price_db_conn, "industry", stocks_str, as_of_date_str)
-                return {str(code): str(ind) for code, ind in rows if ind}
-            except Exception:
-                return {}
 
         if as_of_date_str not in self._industry_cache:
             slot, _, _ = self._resolve_slot_and_conn(price_db_conn, price_db_path)
@@ -2234,23 +2202,6 @@ class SlotDataProvider:
             or benchmark_instrument
             or self.resolve_benchmark_instrument()
         )
-
-        if self.slot is None and price_db_conn is not None and not _is_duckdb_conn(price_db_conn):
-            default_fn = None
-            from slots.jq_ashare_local.aux_features import AShareAuxFeatures
-
-            default_micro, default_bench = AShareAuxFeatures.default_regime_indices()
-            micro_idx = micro_idx or default_micro
-            bench_idx = bench_idx or default_bench
-            cache_key = (micro_idx, bench_idx, rf["spread_window_days"], rf["zscore_window_days"])
-            if self._regime_z_cache is not None and self._regime_z_cache[0] == cache_key:
-                return self._regime_z_cache[1]
-            try:
-                frame = query_legacy_stub(price_db_conn, "index", micro_idx, bench_idx)
-            except Exception:
-                self._regime_z_cache = (cache_key, None)
-                return None
-            return self._compute_spread_z(frame, micro_idx, bench_idx, rf, cache_key)
 
         slot, _, _ = self._resolve_slot_and_conn(price_db_conn, price_db_path)
         if slot is None:

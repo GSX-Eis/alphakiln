@@ -788,35 +788,3 @@ def read_legacy_daily_execution_rows(
         [date_str, *stock_list],
     ).fetchdf()
 
-
-def query_legacy_stub(connection: Any, kind: str, *args: Any) -> Any:
-    """Invoke historical SQL on non-DuckDB test double connections outside Core."""
-    if kind == 'adv':
-        stocks_str, as_of_date_str, lookback_days = args
-        return connection.execute(
-            f"SELECT stock_code, AVG(money) AS adv FROM (SELECT stock_code, money, "
-            f"ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) AS rn "
-            f"FROM price_data_daily WHERE date <= '{as_of_date_str}' AND stock_code IN ('{stocks_str}') "
-            f"AND money IS NOT NULL AND money > 0) WHERE rn <= {int(lookback_days)} GROUP BY stock_code"
-        ).fetchall()
-    if kind == 'style':
-        stocks_str, as_of_date_str = args
-        return connection.execute(
-            f"SELECT * FROM style_factor_exposure WHERE date = "
-            f"(SELECT MAX(date) FROM style_factor_exposure WHERE date <= '{as_of_date_str}') "
-            f"AND stock_code IN ('{stocks_str}')"
-        ).fetchdf()
-    if kind == 'industry':
-        stocks_str, as_of_date_str = args
-        return connection.execute(
-            f"SELECT stock_code, sw_l1_code FROM industry_membership WHERE date = "
-            f"(SELECT MAX(date) FROM industry_membership WHERE date <= '{as_of_date_str}') "
-            f"AND stock_code IN ('{stocks_str}')"
-        ).fetchall()
-    if kind == 'index':
-        micro_index, benchmark_index = args
-        return connection.execute(
-            f"SELECT date, index_code, close FROM index_price_daily "
-            f"WHERE index_code IN ('{micro_index}', '{benchmark_index}') ORDER BY date"
-        ).fetchdf()
-    raise ValueError(f'Unknown legacy stub query kind: {kind!r}')

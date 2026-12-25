@@ -50,7 +50,7 @@ from backtest_and_analysis.analysis_runner import (
     wait_for_db_connection, wait_for_result_db_write_slot,
 )
 from utils.batch_shared_data import BatchSharedDataContext, fetcher_lock
-from utils.config_loader import load_and_parse_config, load_pit_config
+from utils.config import load_and_parse_config, load_pit_config
 from utils.contracts.factor_contract import resolve_factor_contract
 from utils.data_store import connect_read_only
 
