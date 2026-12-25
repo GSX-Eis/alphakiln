@@ -16,6 +16,12 @@ import stat
 import sys
 from typing import Any, Callable
 
+from tools.backtest_backends.strategy_loader import (
+    OPERATOR_STRATEGY_ROOTS_ENV,
+    disable_external_strategy_loading,
+    lock_external_strategies_disabled,
+)
+
 _MAX_CACHE_ENTRIES, _MAX_CACHE_BYTES = 32, 256 * 1024 * 1024
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1].resolve()
 _PREFIX_ROOTS = tuple({Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()})
@@ -294,20 +300,22 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 return _error_response(2, "invalid_input", f"Working directory does not exist: {req_cwd!r}", "Pass an existing cwd.")
             _evict_dynamic_user_modules()
             os.environ.clear(); os.environ.update({str(k): str(v) for k, v in req_env.items()})
+            os.environ.pop(OPERATOR_STRATEGY_ROOTS_ENV, None)
             for part in reversed([p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]):
                 if part not in sys.path:
                     sys.path.insert(0, part)
             os.chdir(req_cwd)
-            if entrypoint == "demo_cli":
-                return _run_demo_cli(argv)
-            if entrypoint == "agent_harness":
-                return _run_agent_harness(argv)
-            if entrypoint == "export_strategy_dry_run":
-                spec = req.get("spec")
-                if spec is not None and not isinstance(spec, dict):
-                    return _error_response(2, "invalid_arguments", "Worker spec must be a JSON object.", "Pass spec as a JSON object.")
-                return _run_export_strategy_dry_run(spec or {})
-            return _error_response(2, "invalid_arguments", f"Unsupported worker entrypoint: {entrypoint!r}", "Use demo_cli or agent_harness.")
+            with disable_external_strategy_loading():
+                if entrypoint == "demo_cli":
+                    return _run_demo_cli(argv)
+                if entrypoint == "agent_harness":
+                    return _run_agent_harness(argv)
+                if entrypoint == "export_strategy_dry_run":
+                    spec = req.get("spec")
+                    if spec is not None and not isinstance(spec, dict):
+                        return _error_response(2, "invalid_arguments", "Worker spec must be a JSON object.", "Pass spec as a JSON object.")
+                    return _run_export_strategy_dry_run(spec or {})
+                return _error_response(2, "invalid_arguments", f"Unsupported worker entrypoint: {entrypoint!r}", "Use demo_cli or agent_harness.")
         finally:
             sys.path[:] = prev_sys_path
             if prev_cwd is not None:
@@ -320,6 +328,7 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
+    lock_external_strategies_disabled()
     sys.stdout.flush()
     proto_fd, proto_in_fd = os.dup(1), os.dup(0)
     devnull_fd = os.open(os.devnull, os.O_RDONLY)

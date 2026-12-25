@@ -14,12 +14,10 @@ Daily ``price_limits.parquet`` timestamps match snapshot bar starts.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 import hashlib
 import json
-import keyword
 import math
 from numbers import Integral, Real
 import os
@@ -38,6 +36,10 @@ from targets._contracts.manifest import verify_deploy_manifest
 from targets._contracts.normalization import DEPLOY_MANIFEST_FILENAME, DeployTargetError
 from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
 from tools.backtest_backends.registry import BacktestBackendError
+from tools.backtest_backends.strategy_loader import (
+    ResolvedStrategy as ResolvedNativeStrategy,
+    resolve_strategy,
+)
 from tools.backtest_backends.snapshot import (
     AUX_SNAPSHOT_ROLES,
     MANIFEST_FILENAME,
@@ -64,71 +66,42 @@ _ALLOWED_MISSING_BAR_POLICIES = frozenset({"raise", "hold"})
 _ALLOWED_ROLL_FALLBACK_POLICIES = frozenset({"raise", "last_close"})
 
 
-@dataclass(frozen=True)
-class ResolvedNativeStrategy:
-    strategy_ref: str
-    class_name: str
-    source_path: Path
-    source_sha256: str
-    params_path: Path | None = None
-    params_sha256: str | None = None
-
-
 def resolve_nautilus_strategy(
-    strategy_ref: Any, strategy_params: Any = None, *, strategies_dir: Path | None = None
+    strategy_ref: Any,
+    strategy_params: Any = None,
+    *,
+    strategies_dir: Path | None = None,
+    allowed_strategy_roots: Any = None,
+    allow_external: bool = True,
 ) -> ResolvedNativeStrategy:
-    """Resolve and hash a native Nautilus strategy strictly inside ``STRATEGIES_DIR``."""
-    if not isinstance(strategy_ref, str) or not strategy_ref or "\x00" in strategy_ref or strategy_ref.count(":") != 1:
-        raise BacktestBackendError(f"Invalid strategy_ref {strategy_ref!r}; expected '<module>:<Class>'")
-    mod_raw, cls_name = strategy_ref.split(":", 1)
-    if mod_raw.startswith(_STRATEGIES_PKG_PREFIX):
-        mod_raw = mod_raw[len(_STRATEGIES_PKG_PREFIX) :]
-    if not mod_raw or "/" in mod_raw or "\\" in mod_raw or ".." in mod_raw:
-        raise BacktestBackendError(f"strategy_ref module escapes strategies directory: {strategy_ref!r}")
-    parts = mod_raw.split(".")
-    bad_ident = lambda s: not s or not s.isascii() or not s.isidentifier() or keyword.iskeyword(s)
-    if any(bad_ident(p) for p in parts) or bad_ident(cls_name):
-        raise BacktestBackendError(f"Invalid strategy_ref identifier: {strategy_ref!r}")
-    root = STRATEGIES_DIR if strategies_dir is None else strategies_dir
-    if root.is_symlink() or not root.is_dir():
-        raise BacktestBackendError(f"Strategies directory must be an existing non-symlink directory: {root}")
-    cur = root
-    for part in (*parts[:-1], f"{parts[-1]}.py"):
-        if (cur := cur / part).is_symlink():
-            raise BacktestBackendError(f"strategy_ref symlink not allowed: {cur}")
-    resolved = cur.resolve(strict=False)
-    if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
-        raise BacktestBackendError(f"strategy_ref module not found inside strategies directory: {strategy_ref!r}")
-    src_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
-    params_path, params_sha = None, None
-    if strategy_params is not None and str(strategy_params).strip():
-        if not isinstance(strategy_params, (str, os.PathLike)) or "\x00" in str(strategy_params):
-            raise BacktestBackendError(f"Invalid strategy_params path: {strategy_params!r}")
-        p = Path(strategy_params).expanduser()
-        if p.is_symlink() or not p.is_file():
-            raise BacktestBackendError(f"strategy_params must be an existing non-symlink file: {p}")
-        raw_bytes = p.read_bytes()
-        try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-            if not isinstance(parsed, dict):
-                raise ValueError("JSON root must be an object")
-            json.dumps(parsed, allow_nan=False)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise BacktestBackendError(f"strategy_params invalid JSON: {exc}") from exc
-        params_path, params_sha = p.resolve(), hashlib.sha256(raw_bytes).hexdigest()
-    return ResolvedNativeStrategy(f"{mod_raw}:{cls_name}", cls_name, resolved, src_sha, params_path, params_sha)
+    """Resolve and hash a native Nautilus strategy from ``STRATEGIES_DIR`` or whitelisted roots."""
+    return resolve_strategy(
+        strategy_ref,
+        strategy_params,
+        builtin_dir=STRATEGIES_DIR if strategies_dir is None else strategies_dir,
+        builtin_pkg_prefix=_STRATEGIES_PKG_PREFIX,
+        allowed_strategy_roots=allowed_strategy_roots,
+        allow_external=allow_external,
+    )
 
 
 def _stage_native_strategy(
-    ref: Any, params: Any, strat_dir: Path, job_resolved: Path, exp_src: Any, exp_params: Any
+    ref: Any,
+    params: Any,
+    strat_dir: Path,
+    job_resolved: Path,
+    exp_src: Any,
+    exp_params: Any,
+    *,
+    allowed_strategy_roots: Any = None,
 ) -> dict[str, Any]:
-    res = resolve_nautilus_strategy(ref, params)
+    res = resolve_nautilus_strategy(ref, params, allowed_strategy_roots=allowed_strategy_roots)
     if not isinstance(exp_src, str) or res.source_sha256 != exp_src:
         raise BacktestBackendError(f"strategy_source_sha256 mismatch: expected {exp_src!r}, got {res.source_sha256!r}")
     if res.params_sha256 != exp_params:
         raise BacktestBackendError(f"strategy_params_sha256 mismatch: expected {exp_params!r}, got {res.params_sha256!r}")
     _checked_job_subdir(strat_dir, job_resolved, "strategy")
-    src_bytes = res.source_path.read_bytes()
+    src_bytes = res.source_bytes
     dst_src = _atomic_write(strat_dir / "strategy.py", job_resolved, "strategy.py", lambda p: p.write_bytes(src_bytes))
     if hashlib.sha256(dst_src.read_bytes()).hexdigest() != res.source_sha256:
         raise BacktestBackendError("Staged strategy.py sha256 verification failed")
@@ -138,8 +111,8 @@ def _stage_native_strategy(
         strategy_class=res.class_name,
         strategy_source_sha256=res.source_sha256,
     )
-    if res.params_path is not None and res.params_sha256 is not None:
-        p_bytes = res.params_path.read_bytes()
+    if res.params_path is not None and res.params_sha256 is not None and res.params_bytes is not None:
+        p_bytes = res.params_bytes
         dst_p = _atomic_write(strat_dir / "params.json", job_resolved, "params.json", lambda p: p.write_bytes(p_bytes))
         if hashlib.sha256(dst_p.read_bytes()).hexdigest() != res.params_sha256:
             raise BacktestBackendError("Staged params.json sha256 verification failed")
@@ -709,6 +682,7 @@ class NautilusBackendAdapter:
                 job_resolved,
                 inner.get("strategy_source_sha256"),
                 inner.get("strategy_params_sha256"),
+                allowed_strategy_roots=inputs.get("allowed_strategy_roots"),
             )
         spec_out = {**dict(run_spec)}
         spec_out.update(
