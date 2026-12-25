@@ -3264,6 +3264,55 @@ def test_nere3273_combined_cb1_cb2_cb5_i1_i5_i6_conservation(tmp_path: Path) -> 
 
     # I1: extreme future D1 mark & L2 perturbation leaves D0 prefix bit-for-bit identical across all 5 tables
     rec_base, rec_pert = read_execution_record(base_res.record_dir), read_execution_record(pert_res.record_dir)
+
+    # Frozen pre-refactor (origin/dev 14c35cf) 5-table golden baseline: row-by-row, value-by-value parity
+    fills_rows = rec_base.fills.to_pylist()
+    assert [(row["leg_id"], row["side"], row["qty"]) for row in fills_rows] == [
+        ("L1", "BUY", 4.0),
+        ("L2", "BUY", 4.0),
+        ("H1", "SELL", 5.0),
+        (None, "SELL", 8.0),
+        ("H_CLOSE", "BUY", 1.0),
+    ]
+    assert [(row["kind"], row["amount"]) for row in rec_base.cashflows.to_pylist()] == [
+        ("liquidation", -3.98),
+        ("funding", -0.25),
+    ]
+    expected_tables = {
+        "fills": pd.DataFrame([
+            dict(fill_id="f-000001", timestamp_utc=t_open, instrument_id=c1, side="BUY", qty=4.0, price=100.1, multiplier=1.0, fee=0.2002, leg_id="L1", spread_group_id="gA", fill_kind="regular"),
+            dict(fill_id="f-000002", timestamp_utc=t_open, instrument_id=c1, side="BUY", qty=4.0, price=100.475375, multiplier=1.0, fee=0.20095075, leg_id="L2", spread_group_id="gB", fill_kind="regular"),
+            dict(fill_id="f-000003", timestamp_utc=t_open, instrument_id=c2, side="SELL", qty=5.0, price=99.6003, multiplier=1.0, fee=0.24900075, leg_id="H1", spread_group_id="gA", fill_kind="regular"),
+            dict(fill_id="liq-close-000004", timestamp_utc=t_close, instrument_id=c1, side="SELL", qty=8.0, price=99.5, multiplier=1.0, fee=0.398, leg_id=None, spread_group_id=None, fill_kind="liquidation_close"),
+            dict(fill_id="f-000005", timestamp_utc=t_d1_mid, instrument_id=c2, side="BUY", qty=1.0, price=99.099, multiplier=1.0, fee=0.0495495, leg_id="H_CLOSE", spread_group_id="gA", fill_kind="regular"),
+        ]),
+        "daily_positions": pd.DataFrame([
+            dict(session_date=_S0, instrument_id=c1, qty=0.0),
+            dict(session_date=_S0, instrument_id=c2, qty=-5.0),
+            dict(session_date=_S1, instrument_id=c2, qty=-4.0),
+        ]),
+        "equity": pd.DataFrame([
+            dict(timestamp_utc=t_close, session_date=_S0, equity=986.6718485, pnl=-13.3281515),
+            dict(timestamp_utc=t_d1_close, session_date=_S1, equity=991.273299, pnl=4.6014505),
+        ]),
+        "costs": pd.DataFrame([
+            dict(session_date=_S0, commission=1.0481515, slippage=80.3, other=0.0),
+            dict(session_date=_S1, commission=0.0495495, slippage=0.099, other=0.0),
+        ]),
+        "cashflows": pd.DataFrame([
+            dict(cashflow_id="cf-liq-000001", timestamp_utc=t_close, session_date=_S0, instrument_id=c1, venue="BINANCE", kind="liquidation", amount=-3.98, currency="USDT", fx_rate_to_base=1.0),
+            dict(cashflow_id="cf-fund-000002", timestamp_utc=t_d1_open, session_date=_S1, instrument_id=c2, venue="BINANCE", kind="funding", amount=-0.25, currency="USDT", fx_rate_to_base=1.0),
+        ]),
+    }
+    for tbl, exp_df in expected_tables.items():
+        pd.testing.assert_frame_equal(getattr(rec_base, tbl).to_pandas(), exp_df, check_exact=False, rtol=0.0, atol=1e-12)
+    assert base_res.diagnostics == {
+        "liquidation_count": 1, "margin_clipped_events": 0, "below_min_qty_events": 0,
+        "below_min_notional_events": 0, "step_rounded_to_zero_events": 0,
+        "l2_depth_rejected_events": 0, "duplicate_funding_rows_skipped": 0,
+    }
+    assert math.isclose(base_res.venue_equities["BINANCE"], 991.273299, rel_tol=0.0, abs_tol=1e-12)
+
     for tbl, col in (("fills", "timestamp_utc"), ("daily_positions", "session_date"), ("equity", "session_date"), ("costs", "session_date"), ("cashflows", "session_date")):
         df_b, df_p = getattr(rec_base, tbl).to_pandas(), getattr(rec_pert, tbl).to_pandas()
         if col == "timestamp_utc":
