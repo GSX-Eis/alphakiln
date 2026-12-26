@@ -3172,3 +3172,34 @@ def test_check_synthesis_market_outputs_allows_sibling_market_db_in_execution_di
             db_path, {}, fake_vol / "run", fake_vol / "run" / "returns",
             files=(fake_vol / "run" / "result.json",), mount_root=fake_vol,
         )
+
+    # Dynamic composite CSV write allows sibling execution_dir==db.parent while enforcing full protection on the CSV.
+    import logging
+    import pandas as pd
+    from factor_synthesis.orchestration.synthesizer import FactorSynthesizer
+
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"m1": str(db_path)}}))
+    stub = SimpleNamespace(
+        logger=logging.getLogger("test_composite_csv_prot"),
+        _execution_metrics={"synthesis_diagnostics": []},
+        _execution_artifacts=[],
+        execution_dir=tmp_path,
+        frequency="1d",
+        result_writer=object(),
+        _output_mount_info=None,
+        _resolve_active_synthesis_name=lambda f, s: s or "syn",
+    )
+    series = pd.Series([1.0], index=pd.Index(["2026-01-05"]))
+    FactorSynthesizer._record_skipped_alphalens_diagnostic(
+        stub, series, "alpha", ["A"], {}, run_alphalens=True, synthesis_name="syn", reuse_evidence=None,
+    )
+    csv_out = tmp_path / "composite_scores_syn_alpha.csv"
+    assert csv_out.is_file() and db_path.read_bytes() == b"DUCK_FAKE"
+    # Colliding composite CSV hardlinked to protected market_db must be refused without overwriting db_path.
+    collide_csv = tmp_path / "composite_scores_syn_beta.csv"
+    os.link(db_path, collide_csv)
+    with pytest.raises(ValueError, match="overlaps protected|protected identity"):
+        FactorSynthesizer._record_skipped_alphalens_diagnostic(
+            stub, series, "beta", ["A"], {}, run_alphalens=True, synthesis_name="syn", reuse_evidence=None,
+        )
+    assert db_path.read_bytes() == b"DUCK_FAKE"

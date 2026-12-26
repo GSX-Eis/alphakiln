@@ -393,7 +393,7 @@ class FactorSynthesizer:
         self._last_bundle_backtest: Optional[Dict[str, Any]] = None
         self._run_factor_panel_cache: Optional[PreloadedFactorPanelCache] = None
         from utils.output_paths import bind_output_defaults, execution_directory
-        from utils.protected_paths import capture_mount_root, ensure_anchored_dir
+        from utils.protected_paths import capture_mount_root, ensure_anchored_dir, is_forbidden_volume_or_fs_root
 
         self.execution_dir = execution_directory()
         self.config = bind_output_defaults(self._load_config(), directory=self.execution_dir)
@@ -404,12 +404,14 @@ class FactorSynthesizer:
                 resolve_research_market_db(self._market_db), self.config, self.execution_dir, self.return_series_output_dir,
             )
         else:
+            if is_forbidden_volume_or_fs_root(self.execution_dir, self.execution_dir.resolve()):
+                raise ValueError(f"execution_dir must not target filesystem or volume root: {self.execution_dir}")
             self._output_mount_info = capture_mount_root(self.execution_dir, label="execution_dir")
         from utils.local_outputs import _default_protected_paths, write_json
         mount_root, mount_id = self._output_mount_info if self._output_mount_info is not None else (None, None)
         ensure_anchored_dir(
             self.execution_dir, protected=_default_protected_paths(), label="execution_dir",
-            mount_root=mount_root, expected_mount_id=mount_id,
+            mount_root=mount_root, expected_mount_id=mount_id, for_parent=True,
         )
         write_json(self.execution_dir / "resolved_output_paths.json", {
             "schema_version": "execution_outputs.v1",
@@ -1552,17 +1554,22 @@ class FactorSynthesizer:
                     ch if ch.isalnum() or ch in {"-", "_"} else "_"
                     for ch in f"{resolved_sname}_{factor_name}"
                 ).strip("_") or "composite"
-                from utils.protected_paths import ensure_anchored_dir, write_bytes_anchored
+                from utils.local_outputs import _default_protected_paths
+                from utils.protected_paths import ensure_anchored_dir, is_forbidden_volume_or_fs_root, write_bytes_anchored
 
                 scores_path = Path(exec_dir) / f"composite_scores_{safe_name}.csv"
                 mount_info = getattr(self, "_output_mount_info", None)
                 m_root, m_id = mount_info if mount_info is not None else (None, None)
+                prot = _default_protected_paths()
+                if is_forbidden_volume_or_fs_root(scores_path.parent, scores_path.parent.resolve()):
+                    raise ValueError(f"execution_dir must not target filesystem or volume root: {scores_path.parent}")
                 ensure_anchored_dir(
-                    scores_path.parent, label="execution_dir", mount_root=m_root, expected_mount_id=m_id,
+                    scores_path.parent, protected=prot, label="execution_dir",
+                    mount_root=m_root, expected_mount_id=m_id, for_parent=True,
                 )
                 csv_bytes = composite_series.rename("composite_value").to_frame().to_csv().encode("utf-8")
                 write_bytes_anchored(
-                    scores_path, csv_bytes, protected=(), label=scores_path.name,
+                    scores_path, csv_bytes, protected=prot, label=scores_path.name,
                     mount_root=m_root, expected_mount_id=m_id,
                 )
                 exec_artifacts.append({
