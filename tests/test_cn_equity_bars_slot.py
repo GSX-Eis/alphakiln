@@ -1380,3 +1380,17 @@ def test_native_cs_routing_reads_nested_analysis_mode() -> None:
         'analysis_settings': {'analysis_mode': 'cross_sectional'},
     })
 
+
+def test_rollup_factor_raw_bar_fetch_preserves_unique_keys(base_mini_db: Path) -> None:
+    from examples.cn_equity_bars import NativeIntradayVwapGapFactor
+
+    with _open_ro(base_mini_db) as conn:
+        slot = build_slot_from_config(CFG_DIR / 'slots/02_5min.yaml', connection=conn)
+        factor = NativeIntradayVwapGapFactor(
+            None, 'vwap', '2026-01-05', '2026-01-05', stock_pool=['000001.XSHE'],
+            slot=slot, data_frequency='5min', output_frequency='1d',
+            analysis_mode='cross_sectional', slot_execution_mode='pit_replay',
+        )
+        grid = factor._fetch_market_bars()
+    assert (len(grid), grid.duplicated(['instrument_id', 'timestamp_utc']).sum()) == (48, 0)
+

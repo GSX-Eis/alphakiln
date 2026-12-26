@@ -319,6 +319,11 @@ def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, re
 
     input_hash = hashlib.sha256() if has_input_fp and immutable_sha256 is None else None
     clock_avail_ns = replay_mod.utc_ns(clock[_AVAILABLE]) if not clock.empty else np.empty(0, dtype=np.int64)
+    expand_session_remember = (
+        bar and _session_rollup(self) and len(targets) < len(clock)
+        and 'session_id' in targets.columns and 'session_id' in clock.columns
+        and not targets.duplicated(['instrument_id', 'session_id']).any()
+    )
     with _using_prefetched_bars(self, panel_prefetched):
         for cutoff, target in targets.groupby(_AVAILABLE, sort=True):
             c_ns = int((cutoff.tz_convert('UTC') if cutoff.tzinfo is not None else cutoff.tz_localize('UTC')).value)
@@ -336,7 +341,7 @@ def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, re
                             try: raw_no = raw.copy(deep=False)
                             finally: raw.attrs = ra
                         else: raw_no = raw
-                        if bar and _session_rollup(self) and 'session_id' in target.columns and 'session_id' in clock.columns:
+                        if expand_session_remember:
                             rem_keys = clock.merge(target[['instrument_id', 'session_id']].drop_duplicates(), on=['instrument_id', 'session_id'], how='inner')[_BAR_KEYS]
                             d_row = rem_keys.merge(raw_no, on=_BAR_KEYS, validate='one_to_one')
                         elif len(t_ns_arr := replay_mod.utc_ns(take['timestamp_utc'])) and (t_ns_arr == t_ns_arr[0]).all():
