@@ -758,6 +758,18 @@ def _persist_materialized_factor_values(
     )
     if evidence is not None:
         evidence["materialized_rows"] = receipt.inserted + receipt.skipped
+        evidence["factor_identity_hash"] = receipt.factor_identity_hash
+        slot = getattr(factor, "slot", None)
+        if slot is not None:
+            profile = getattr(slot, "market_db_profile", None)
+            evidence.update({
+                "provider": getattr(slot, "provider_kind", None),
+                "slot_id": getattr(slot, "slot_id", None),
+                "profile_hash": getattr(profile, "profile_hash", None) if profile is not None else None,
+                "slot_config_hash": getattr(slot, "slot_config_hash", None) or getattr(factor, "slot_config_hash", None),
+                "calendar_id": getattr(slot.calendar, "calendar_id", None),
+                "calendar_hash": getattr(slot.calendar, "calendar_hash", None),
+            })
         if evidence["materialized_rows"] < 1:
             raise RuntimeError(f"No materialized rows for {factor_name}")
     return True

@@ -43,6 +43,17 @@ def _resolve_factor_db_context(
     return str(resolved_path), None
 
 
+def _slot_provenance(slot: Any, fallback_config_hash: str | None = None) -> dict[str, Any]:
+    profile = getattr(slot, "market_db_profile", None)
+    return {
+        "provider": getattr(slot, "provider_kind", None), "slot_id": getattr(slot, "slot_id", None),
+        "db_id": getattr(profile, "db_id", None) if profile is not None else None,
+        "profile_hash": getattr(profile, "profile_hash", None) if profile is not None else None,
+        "slot_config_hash": getattr(slot, "slot_config_hash", None) or fallback_config_hash,
+        "calendar_id": getattr(slot.calendar, "calendar_id", None), "calendar_hash": getattr(slot.calendar, "calendar_hash", None),
+    }
+
+
 def _resolve_slot_and_defaults(
     *,
     slot_arg: str | None,
@@ -149,6 +160,8 @@ def _instantiate_gate_factor(
         kwargs["duckdb_path"] = duckdb_path
     if data_bindings is not None:
         kwargs["data_bindings"] = data_bindings
+    if (output_freq := getattr(cls, "OUTPUT_FREQUENCY", None)) is not None:
+        kwargs["output_frequency"] = output_freq
     if args.analysis_mode is not None:
         return cls(None, cls.__name__, start_date, end_date, analysis_mode=args.analysis_mode, **kwargs)
     if _prefers_legacy_panel_route(cls, slot, args.frequency):
@@ -237,6 +250,10 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
 
         with ExitStack() as stack:
             slot_arg = params.slot
+            if isinstance(slot_arg, str) and slot_arg and slot_arg != "jq_ashare_local":
+                cand = runner._resolve_repo_relative_path(slot_arg)
+                if cand.is_file():
+                    slot_arg = str(cand)
             market_db = params.market_db
             slot_db = params.slot_db
             slot = None
@@ -307,7 +324,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         metrics: dict[str, Any] = {
             "causal_gate": primary,
             "causal_gates": reports,
-            "slot_id": slot.slot_id,
+            **_slot_provenance(slot),
             "frequency": frequency,
             "start_date": start_date,
             "end_date": end_date,

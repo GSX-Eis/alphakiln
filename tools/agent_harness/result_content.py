@@ -671,7 +671,10 @@ def resolve_effective_analysis_config(
                 effective["source_policy"] = db_cfg.get("source_policy")
             from tools.agent_harness.time_series_analysis import _INFERENCE_OPTIONS
 
-            for key in (*_INFERENCE_OPTIONS, "neutralization_modes", "neutralization"):
+            for key in (*_INFERENCE_OPTIONS, "neutralization_modes", "neutralization",
+                        "slot", "slot_config", "slot_id", "slot_db", "market_db",
+                        "analysis_mode", "min_stocks", "min_cross_section_size",
+                        "data_frequency", "output_frequency"):
                 if key in resolved_doc:
                     effective[key] = resolved_doc[key]
             for section in ("analysis_settings", "analysis_period", "database_safety"):
@@ -753,7 +756,11 @@ def resolve_effective_analysis_config(
     if resolved.get("neutralization_modes") is not None:
         from factor_synthesis.core.single_factor_neutralization import validate_neutralization_modes
         resolved["neutralization_modes"] = list(validate_neutralization_modes(resolved["neutralization_modes"]))
-    if resolved.get("use_dynamic_pools"):
+    is_native_cs_slot = (
+        resolved.get("analysis_mode") == "cross_sectional"
+        and any(resolved.get(k) is not None for k in ("slot", "slot_config", "slot_id", "market_db"))
+    )
+    if resolved.get("use_dynamic_pools") and not is_native_cs_slot:
         fundamental_table = resolved.get("fundamental_table")
         if not isinstance(fundamental_table, str) or not fundamental_table.strip():
             raise ValueError(

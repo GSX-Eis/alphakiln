@@ -77,14 +77,16 @@ def _bucket_strategy(feed, frequency, instrument, *, allow_missing: bool = False
 
 def _metadata_for(slot, instrument, calendar, as_of) -> dict:
     from dataclasses import asdict
+    from datetime import date as _date
 
     try:
         spec = slot.universe.instrument_spec(instrument)
     except (KeyError, ValueError):
         contract = slot.universe.resolve_active_contract(instrument, as_of_utc=as_of)
         spec = slot.universe.instrument_spec(contract)
-    meta = {**asdict(spec), 'instrument_id': instrument, 'point_value': spec.contract_multiplier,
-            'contract_expiry': spec.expiry_date, 'timezone': getattr(calendar, 'timezone', None),
+    spec_dict = {k: v.isoformat() if isinstance(v, _date) else v for k, v in asdict(spec).items()}
+    meta = {**spec_dict, 'instrument_id': instrument, 'point_value': spec.contract_multiplier,
+            'contract_expiry': spec_dict.get('expiry_date'), 'timezone': getattr(calendar, 'timezone', None),
             'calendar_id': getattr(calendar, 'calendar_id', None),
             'rth_reference_calendar': getattr(calendar, 'rth_reference_calendar', None)}
     feed_meta = getattr(getattr(slot, 'bar_feed', None), 'metadata', None)
@@ -387,6 +389,10 @@ def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataF
         return causal_slot_values(self, None, force_recalculate=force_recalculate, remember=False)
     target_clock = self._slot_clock()
     history_clock = target_clock if bar else build_slot_history_clock(self, target_clock)
+    if bar and _session_rollup(self) and not target_clock.empty and 'session_id' in target_clock.columns:
+        target_clock = target_clock.sort_values(['instrument_id', 'timestamp_utc'], kind='mergesort').groupby(
+            ['instrument_id', 'session_id'], sort=False, as_index=False,
+        ).last()
     values = causal_slot_values(self, history_clock, targets=target_clock, force_recalculate=force_recalculate, remember=bar)
     if bar and _session_rollup(self):
         panel = session_daily_frame(mask_incomplete_bars(values, incomplete_bar_keys(self.market_bar_grid)), self.market_bar_grid)

@@ -248,6 +248,27 @@ def read_slot_bars_batched(
     if len(pit_anchors) == 1: bars.attrs['pit_as_of'] = next(iter(pit_anchors))
     aligned = aligned.sort_values(['instrument_id', 'timestamp_utc']).reset_index(drop=True)
     aligned.attrs = bars.attrs.copy()
+    if not execution:
+        if not aligned.empty and (aux_features := getattr(self, 'AUX_FEATURES', None)):
+            aux_keys = aligned[['instrument_id', 'timestamp_utc', 'session_id']]
+            aux_df = slot.read_aux_features(aux_keys, features=aux_features)
+            aux_cols = [c for c in aux_features if c in aux_df.columns and c not in aligned.columns]
+            if aux_cols:
+                aligned = aligned.merge(
+                    aux_df[['instrument_id', 'timestamp_utc', 'session_id', *aux_cols]],
+                    on=['instrument_id', 'timestamp_utc', 'session_id'], how='left', validate='one_to_one',
+                )
+                aligned.attrs = bars.attrs.copy()
+        if pit_tables := getattr(self, 'PIT_FINANCIAL_TABLES', None):
+            reader = getattr(slot.aux_features, 'read_pit_financial_events', None)
+            if callable(reader):
+                pit_cutoff = as_of if as_of is not None else (aligned['timestamp_utc'].max() if not aligned.empty else None)
+                self._slot_pit_financial_events = {
+                    tbl: (pd.DataFrame(columns=['instrument_id', 'report_date', 'available_at_utc', *fields])
+                          if aligned.empty or pit_cutoff is None
+                          else reader(tbl, instruments, fields, as_of_utc=pit_cutoff, deduplicate=False))
+                    for tbl, fields in pit_tables
+                }
     if adjust_signal and not execution and getattr(self, 'pit_enabled', False) and callable(getattr(slot.bar_feed, 'read_factor_panel', None)):
         pit_cutoff = as_of if as_of is not None else (aligned['timestamp_utc'].max() if not aligned.empty else None)
         aligned = adjust_signal_grid_prices(aligned, factor_column=self.pit_factor_column, pit_as_of=pit_cutoff)
@@ -333,7 +354,7 @@ def slice_clock_pit_window(factor, window: pd.DataFrame) -> pd.DataFrame:
 
 
 @trusted_framework_db_read()
-def _apply_dynamic_pit_slice(self, slot, window_bars, raw, cutoff, expected_insts, window_instruments):
+def _apply_dynamic_pit_slice(self, slot, window_bars, raw, cutoff, expected_insts, window_instruments, *, has_no_adj: bool = True):
     adjust_bars = getattr(getattr(slot, 'bar_feed', None), 'adjust_signal_bars', None)
     pit_cutoff = cutoff if cutoff is not None else (raw['timestamp_utc'].max() if not raw.empty else None)
     if callable(adjust_bars):
@@ -359,7 +380,15 @@ def _apply_dynamic_pit_slice(self, slot, window_bars, raw, cutoff, expected_inst
         return window_bars, raw
     if getattr(self, 'pit_enabled', False):
         from utils.price_adjustment import adjust_signal_grid_prices
-        raw = adjust_signal_grid_prices(raw, factor_column=getattr(self, 'pit_factor_column', 'factor'), pit_as_of=pit_cutoff)
+        saved_attrs = raw.attrs
+        keep_keys = ('price_scale', 'price_adjusted', 'price_adjustment_mode', *(('instrument_metadata',) if has_no_adj else ()))
+        raw.attrs = {k: saved_attrs[k] for k in keep_keys if k in saved_attrs}
+        try:
+            raw = adjust_signal_grid_prices(raw, factor_column=getattr(self, 'pit_factor_column', 'factor'), pit_as_of=pit_cutoff)
+            raw.attrs = {**saved_attrs, **raw.attrs}
+        finally:
+            if raw.attrs is not saved_attrs and not raw.attrs:
+                raw.attrs = saved_attrs
     return window_bars, raw
 
 
@@ -376,11 +405,33 @@ def _dynamic_contract_calendars(slot, full_calendars: dict) -> dict:
     return dynamic
 
 
+def _slice_pit_financial_events(pit_events: dict[str, pd.DataFrame], window_instruments: set[str], cutoff: pd.Timestamp | None, slot) -> dict[str, pd.DataFrame]:
+    c_utc = (cutoff.tz_convert('UTC') if cutoff.tzinfo is not None else cutoff.tz_localize('UTC')) if cutoff is not None else None
+    if c_utc is not None:
+        from utils.session_calendar import calendar_timezone
+        local_day = pd.Timestamp(c_utc.tz_convert(calendar_timezone(slot.calendar) if getattr(slot, 'calendar', None) is not None else 'UTC').date())
+    else:
+        local_day = None
+    out: dict[str, pd.DataFrame] = {}
+    for tbl, ev in pit_events.items():
+        if ev.empty:
+            out[tbl] = ev.copy()
+            continue
+        m = ev['instrument_id'].isin(window_instruments)
+        if c_utc is not None:
+            m &= pd.to_datetime(ev['available_at_utc'], utc=True) <= c_utc
+            if 'report_date' in ev.columns:
+                m &= pd.to_datetime(ev['report_date']).dt.normalize() <= local_day
+        out[tbl] = ev.loc[m].reset_index(drop=True)
+    return out
+
+
 @trusted_framework_db_read()
 def make_prefetched_bar_reader(
     full_window: pd.DataFrame, full_bars: pd.DataFrame, full_grid: pd.DataFrame, full_calendars: dict,
     frequency_canonical: str, *, slot=None, metadata_for_fn: Callable | None = None,
     fallback_reader: Callable, raw_coverage_attrs_fn: Callable, dynamic_pit: bool = False,
+    pit_events: dict[str, pd.DataFrame] | None = None,
 ):
     """Return a read_slot_bars-compatible reader slicing immutable or dynamic-PIT bars in memory."""
     avail_map = full_window[[*_BAR_KEYS, _AVAILABLE]].drop_duplicates(subset=_BAR_KEYS)
@@ -394,10 +445,12 @@ def make_prefetched_bar_reader(
     cached_grid.attrs, cached_bars.attrs = {}, {}
     dynamic_insts = _dynamic_contract_calendars(slot, full_calendars) if metadata_for_fn is not None else {}
     adjust_bars = getattr(getattr(slot, 'bar_feed', None), 'adjust_signal_bars', None)
-    all_no_adj = False
+    all_no_adj, has_no_adj = False, False
     if dynamic_pit and not callable(adjust_bars):
         from utils.price_adjustment import _no_adjustment_instruments
-        all_no_adj = (set(full_grid['instrument_id'].unique()) if not full_grid.empty else set()) <= _no_adjustment_instruments(full_grid)
+        no_adj = _no_adjustment_instruments(full_grid)
+        has_no_adj = bool(no_adj)
+        all_no_adj = (set(full_grid['instrument_id'].unique()) if not full_grid.empty else set()) <= no_adj
 
     @trusted_framework_db_read()
     def _reader(self, *, execution: bool = False, expected=None, as_of=None):
@@ -447,7 +500,9 @@ def make_prefetched_bar_reader(
         if dynamic_pit and all_no_adj:
             if getattr(self, 'pit_enabled', False) and cutoff is not None: raw.attrs['pit_as_of'] = cutoff
         elif dynamic_pit:
-            window_bars, raw = _apply_dynamic_pit_slice(self, slot, window_bars, raw, cutoff, expected_insts, window_instruments)
+            window_bars, raw = _apply_dynamic_pit_slice(self, slot, window_bars, raw, cutoff, expected_insts, window_instruments, has_no_adj=has_no_adj)
+        if pit_events is not None:
+            self._slot_pit_financial_events = _slice_pit_financial_events(pit_events, window_instruments, cutoff, slot)
         return window_bars, raw, {i: full_calendars[i] for i in full_calendars if i in window_instruments}
 
     return _reader
@@ -488,6 +543,8 @@ def build_prefetched_bar_reader(
                 full_window, full_bars, full_grid, full_calendars, freq,
                 slot=factor.slot, metadata_for_fn=metadata_for_fn, fallback_reader=read_uncached_fn,
                 raw_coverage_attrs_fn=raw_coverage_attrs_fn, dynamic_pit=dynamic_pit,
+                pit_events=(dict(getattr(factor, '_slot_pit_financial_events', None) or {})
+                            if getattr(factor, 'PIT_FINANCIAL_TABLES', None) else None),
             )
         return None if fallback_only else cached_reader
 
