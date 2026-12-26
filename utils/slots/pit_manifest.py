@@ -118,4 +118,47 @@ def align_pit_events_to_grid(grid: pd.DataFrame, events: pd.DataFrame, *, value_
     return merged.loc[merged[available_col].notna(), out_cols].sort_values([key_col, grid_ts_col], kind='mergesort', ignore_index=True)
 
 
-__all__ = ['align_pit_events_to_grid', 'compute_pit_available_at_utc', 'deduplicate_pit_revisions', 'restore_pit_report_history', 'validate_manifest_aux_schema', 'validate_qualified_table', 'validate_sql_identifier']
+def attach_slot_aux_and_pit_events(
+    factor, slot, aligned: pd.DataFrame, bars_attrs: dict, instruments: Sequence[str], as_of: pd.Timestamp | None,
+) -> pd.DataFrame:
+    """Attach declared AUX_FEATURES and PIT_FINANCIAL_TABLES onto an aligned slot signal grid."""
+    if not aligned.empty and (aux_features := getattr(factor, 'AUX_FEATURES', None)):
+        aux_df = slot.read_aux_features(aligned[list(_GRID_KEYS)], features=aux_features)
+        aux_cols = [c for c in aux_features if c in aux_df.columns and c not in aligned.columns]
+        if aux_cols:
+            aligned = aligned.merge(aux_df[[*_GRID_KEYS, *aux_cols]], on=list(_GRID_KEYS), how='left', validate='one_to_one')
+            aligned.attrs = bars_attrs.copy()
+    if pit_tables := getattr(factor, 'PIT_FINANCIAL_TABLES', None):
+        reader = getattr(slot.aux_features, 'read_pit_financial_events', None)
+        if callable(reader):
+            pit_cutoff = as_of if as_of is not None else (aligned['timestamp_utc'].max() if not aligned.empty else None)
+            factor._slot_pit_financial_events = {
+                tbl: (pd.DataFrame(columns=['instrument_id', 'report_date', 'available_at_utc', *fields])
+                      if aligned.empty or pit_cutoff is None
+                      else reader(tbl, instruments, fields, as_of_utc=pit_cutoff, deduplicate=False))
+                for tbl, fields in pit_tables
+            }
+    return aligned
+
+
+def slice_pit_financial_events(
+    pit_events: dict[str, pd.DataFrame], window_instruments: set[str], cutoff: pd.Timestamp | None, *, timezone: str = 'UTC',
+) -> dict[str, pd.DataFrame]:
+    """Slice prefetched PIT financial events to the active instruments and causal cutoff."""
+    c_utc = (cutoff.tz_convert('UTC') if cutoff.tzinfo is not None else cutoff.tz_localize('UTC')) if cutoff is not None else None
+    local_day = pd.Timestamp(c_utc.tz_convert(timezone).date()) if c_utc is not None else None
+    out: dict[str, pd.DataFrame] = {}
+    for tbl, ev in pit_events.items():
+        if ev.empty:
+            out[tbl] = ev.copy()
+            continue
+        m = ev['instrument_id'].isin(window_instruments)
+        if c_utc is not None:
+            m &= pd.to_datetime(ev['available_at_utc'], utc=True) <= c_utc
+            if 'report_date' in ev.columns:
+                m &= pd.to_datetime(ev['report_date']).dt.normalize() <= local_day
+        out[tbl] = ev.loc[m].reset_index(drop=True)
+    return out
+
+
+__all__ = ['align_pit_events_to_grid', 'attach_slot_aux_and_pit_events', 'compute_pit_available_at_utc', 'deduplicate_pit_revisions', 'restore_pit_report_history', 'slice_pit_financial_events', 'validate_manifest_aux_schema', 'validate_qualified_table', 'validate_sql_identifier']

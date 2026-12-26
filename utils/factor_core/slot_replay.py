@@ -6,8 +6,9 @@ import numpy as np
 import pandas as pd
 
 from utils.data_store import trusted_framework_db_read
-from utils.session_calendar import pin_overrides_cache, resolve_calendar_identity
+from utils.session_calendar import calendar_timezone, pin_overrides_cache, resolve_calendar_identity
 from utils.slots.contracts import ReplayPrefetchMode, resolve_replay_prefetch_mode
+from utils.slots.pit_manifest import attach_slot_aux_and_pit_events, slice_pit_financial_events
 
 
 _BAR_KEYS = ['timestamp_utc', 'instrument_id']
@@ -64,15 +65,12 @@ def slot_clock(self, bucket_strategy: Callable) -> pd.DataFrame:
 def _protocol_bar_end(calendar, frequency, view, strategy, ts):
     """Find the completion boundary from CalendarSlot session segments."""
     session = calendar.session_at(ts, view, frequency=frequency)
-    if frequency.kind != 'intraday':
-        return session.segments[-1][1]
+    if frequency.kind != 'intraday': return session.segments[-1][1]
     remaining = frequency.duration
     for start, end in session.segments:
         left = max(start, ts)
-        if left >= end:
-            continue
-        if strategy != 'session_clock' or remaining <= end - left:
-            return min(left + remaining, end)
+        if left >= end: continue
+        if strategy != 'session_clock' or remaining <= end - left: return min(left + remaining, end)
         remaining -= end - left
     return session.segments[-1][1]
 
@@ -81,51 +79,38 @@ def replay_slot_pools(self, calculate: Callable, to_panel: Callable,
                       window_bars: int, warmup_calendar_days: int, use_last_available: bool,
                       combine_duplicate_dates: bool, rebalance_only: bool) -> pd.DataFrame:
     pools = self._get_stock_pool_intervals()
-    if not self.use_dynamic_pool or not pools:
-        return self.get_factor_values(force_recalculate=True)
-
+    if not self.use_dynamic_pool or not pools: return self.get_factor_values(force_recalculate=True)
     start = pd.Timestamp(getattr(self, '_factor_start_date', self.start_date)).normalize()
     end = pd.Timestamp(getattr(self, '_factor_end_date', self.end_date)).normalize()
-    original_start, original_stocks = self.start_date, self.all_stocks
-    outputs = []
+    original_start, original_stocks, outputs = self.start_date, self.all_stocks, []
     try:
         self.use_dynamic_pool = False
         if warmup_calendar_days > 0:
             self.start_date = (pd.Timestamp(original_start) - pd.Timedelta(days=warmup_calendar_days)).strftime('%Y-%m-%d')
         for pool_start, pool_end, stocks in pools:
-            if not stocks or pool_start > pd.Timestamp(self.end_date):
-                continue
-            if rebalance_only and pool_start <= start:
-                continue
+            if not stocks or pool_start > pd.Timestamp(self.end_date) or (rebalance_only and pool_start <= start): continue
             first_day = max(pool_start, start)
             limit = end + pd.Timedelta(days=1) if pool_end is None else min(pool_end, end + pd.Timedelta(days=1))
-            if not rebalance_only and first_day >= limit:
-                continue
+            if not rebalance_only and first_day >= limit: continue
             self.all_stocks = list(dict.fromkeys(stocks))
             clock = self._slot_clock()
             session_days = pd.to_datetime(clock.session_id)
             prior = clock.loc[session_days.lt(first_day), 'timestamp_utc'].drop_duplicates().sort_values()
-            if len(prior) < window_bars:
-                continue
+            if len(prior) < window_bars: continue
             window = clock.loc[clock.timestamp_utc.ge(prior.iloc[-window_bars])
                                & session_days.lt(first_day if rebalance_only else limit)]
             target_days = pd.to_datetime(window.session_id)
             if rebalance_only:
                 in_range = target_days.between(start, end)
-                targets = window.loc[in_range if use_last_available else
-                                     in_range & window.timestamp_utc.eq(prior.iloc[-1])]
-            else:
-                targets = window.loc[target_days.ge(first_day)]
-
+                targets = window.loc[in_range if use_last_available else in_range & window.timestamp_utc.eq(prior.iloc[-1])]
+            else: targets = window.loc[target_days.ge(first_day)]
             values = calculate(self, window, targets=targets, force_recalculate=True)
             keyed = targets.merge(values, on=['timestamp_utc', 'instrument_id'], validate='one_to_one')
-            if keyed.empty:
-                continue
+            if keyed.empty: continue
             panel = to_panel(self, keyed).replace([np.inf, -np.inf], np.nan).dropna(how='all')
             outputs.append(panel.tail(1) if rebalance_only else panel)
     finally:
-        self.start_date, self.all_stocks = original_start, original_stocks
-        self.use_dynamic_pool = True
+        self.start_date, self.all_stocks, self.use_dynamic_pool = original_start, original_stocks, True
 
     if not outputs: return pd.DataFrame()
     result = pd.concat(outputs)
@@ -143,8 +128,7 @@ def read_slot_bars_batched(
     from utils.price_adjustment import adjust_signal_grid_prices, collect_adjustment_attrs
 
     active = getattr(self, '_slot_input_window', None)
-    if expected is None and active is not None:
-        expected, as_of = active
+    if expected is None and active is not None: expected, as_of = active
     slot, frequency, view = self.slot, self._frequency_route.frequency, self.session_view
     provider_metadata = getattr(slot.universe, 'instrument_metadata', None)
     records = (provider_metadata(self.all_stocks).set_index('instrument_id', drop=False).to_dict('index')
@@ -168,13 +152,11 @@ def read_slot_bars_batched(
         strategy = bucket_strategy_fn(slot.bar_feed, frequency, instrument)
         if expected is None:
             scheduled = grid_cache.get((cal_key, view, strategy))
-            if scheduled is None:
-                scheduled = grid_cache[(cal_key, view, strategy)] = calendar.bar_grid(frequency, self.start_date, self.end_date, view=view, bucket_strategy=strategy)
+            if scheduled is None: scheduled = grid_cache[(cal_key, view, strategy)] = calendar.bar_grid(frequency, self.start_date, self.end_date, view=view, bucket_strategy=strategy)
         else: scheduled = expected_by_inst[instrument]
         if expected is None and view == 'RTH' and record is not None:
             bounds_grid = grid_cache.get((cal_key, 'ETH_BOUNDS', strategy))
-            if bounds_grid is None:
-                bounds_grid = grid_cache[(cal_key, 'ETH_BOUNDS', strategy)] = calendar.bar_grid(frequency, self.start_date, self.end_date, bucket_strategy=strategy)
+            if bounds_grid is None: bounds_grid = grid_cache[(cal_key, 'ETH_BOUNDS', strategy)] = calendar.bar_grid(frequency, self.start_date, self.end_date, bucket_strategy=strategy)
         else: bounds_grid = scheduled
         grid = scheduled.assign(instrument_id=instrument); grids.append(grid)
         if bounds_grid.empty:
@@ -185,8 +167,7 @@ def read_slot_bars_batched(
         if cutoff is None:
             session_view = 'ETH' if record is not None else view
             cutoff = cutoff_cache.get((id(calendar), end, session_view))
-            if cutoff is None:
-                cutoff = cutoff_cache[(id(calendar), end, session_view)] = max(end, calendar.session_at(end, session_view, frequency=frequency).segments[-1][1])
+            if cutoff is None: cutoff = cutoff_cache[(id(calendar), end, session_view)] = max(end, calendar.session_at(end, session_view, frequency=frequency).segments[-1][1])
         metadata.append(record if record is not None else metadata_for_fn(slot, instrument, calendar, cutoff))
         batch_groups.setdefault((cal_key, start, end, cutoff, strategy), []).append((order_idx, instrument, grid, record))
         order_idx += 1
@@ -202,10 +183,8 @@ def read_slot_bars_batched(
         if (slice_probe is not None and any(k in batch_part.attrs for k in _COV_KEYS)
                 and not _coverage_attrs_match_rows(batch_part, frequency.canonical, require_all=False)):
             slice_probe['non_reconstructible_coverage'] = True
-        for name, value in [('frequency', frequency.canonical), ('source', slot.slot_id),
-                            ('data_version', self.data_version or 'unversioned')]:
-            if name not in batch_part:
-                batch_part = batch_part.assign(**{name: value})
+        for name, value in [('frequency', frequency.canonical), ('source', slot.slot_id), ('data_version', self.data_version or 'unversioned')]:
+            if name not in batch_part: batch_part = batch_part.assign(**{name: value})
         batch_set = set(batch_instruments)
         if not batch_part.empty and not batch_part.instrument_id.isin(batch_set).all():
             raise ValueError('MarketSlot returned bars for an unrequested instrument')
@@ -220,8 +199,7 @@ def read_slot_bars_batched(
                 coverage['raw_coverage_by_key'][(instrument, frequency.canonical)] = (raw_start, raw_end)
             if view == 'RTH' and record is None:
                 filtered = part.loc[part.timestamp_utc.isin(grid.timestamp_utc)]
-                if slice_probe is not None and len(filtered) < len(part):
-                    slice_probe['non_reconstructible_coverage'] = True
+                if slice_probe is not None and len(filtered) < len(part): slice_probe['non_reconstructible_coverage'] = True
                 part = filtered
             part = part.assign(timestamp_utc=part.timestamp_utc.astype('datetime64[ns, UTC]'))
             part.attrs = dict(batch_part.attrs)
@@ -236,8 +214,7 @@ def read_slot_bars_batched(
     keys = _BAR_KEYS
     grid = pd.concat(grids, ignore_index=True) if grids else bars[keys].iloc[:0].assign(session_id=pd.Series(dtype=str))
     bars = bars.drop(columns='session_id', errors='ignore').merge(grid, on=keys, how='left', validate='one_to_one')
-    if bars.session_id.isna().any():
-        raise ValueError('bars contain timestamps outside the requested Session grid')
+    if bars.session_id.isna().any(): raise ValueError('bars contain timestamps outside the requested Session grid')
     aligned = grid.merge(bars.drop(columns='session_id'), on=keys, how='left', validate='one_to_one', indicator=True)
     aligned['observed'] = aligned.pop('_merge').eq('both')
     aligned['frequency'] = frequency.canonical
@@ -249,26 +226,7 @@ def read_slot_bars_batched(
     aligned = aligned.sort_values(['instrument_id', 'timestamp_utc']).reset_index(drop=True)
     aligned.attrs = bars.attrs.copy()
     if not execution:
-        if not aligned.empty and (aux_features := getattr(self, 'AUX_FEATURES', None)):
-            aux_keys = aligned[['instrument_id', 'timestamp_utc', 'session_id']]
-            aux_df = slot.read_aux_features(aux_keys, features=aux_features)
-            aux_cols = [c for c in aux_features if c in aux_df.columns and c not in aligned.columns]
-            if aux_cols:
-                aligned = aligned.merge(
-                    aux_df[['instrument_id', 'timestamp_utc', 'session_id', *aux_cols]],
-                    on=['instrument_id', 'timestamp_utc', 'session_id'], how='left', validate='one_to_one',
-                )
-                aligned.attrs = bars.attrs.copy()
-        if pit_tables := getattr(self, 'PIT_FINANCIAL_TABLES', None):
-            reader = getattr(slot.aux_features, 'read_pit_financial_events', None)
-            if callable(reader):
-                pit_cutoff = as_of if as_of is not None else (aligned['timestamp_utc'].max() if not aligned.empty else None)
-                self._slot_pit_financial_events = {
-                    tbl: (pd.DataFrame(columns=['instrument_id', 'report_date', 'available_at_utc', *fields])
-                          if aligned.empty or pit_cutoff is None
-                          else reader(tbl, instruments, fields, as_of_utc=pit_cutoff, deduplicate=False))
-                    for tbl, fields in pit_tables
-                }
+        aligned = attach_slot_aux_and_pit_events(self, slot, aligned, bars.attrs, instruments, as_of)
     if adjust_signal and not execution and getattr(self, 'pit_enabled', False) and callable(getattr(slot.bar_feed, 'read_factor_panel', None)):
         pit_cutoff = as_of if as_of is not None else (aligned['timestamp_utc'].max() if not aligned.empty else None)
         aligned = adjust_signal_grid_prices(aligned, factor_column=self.pit_factor_column, pit_as_of=pit_cutoff)
@@ -375,20 +333,16 @@ def _apply_dynamic_pit_slice(self, slot, window_bars, raw, cutoff, expected_inst
                 raw_keys = pd.MultiIndex.from_frame(raw[_BAR_KEYS])
                 wb_map = window_bars.set_index(_BAR_KEYS)[adj_cols]
                 raw = raw.copy()
-                for col in adj_cols:
-                    raw[col] = wb_map[col].reindex(raw_keys).array
+                for col in adj_cols: raw[col] = wb_map[col].reindex(raw_keys).array
         return window_bars, raw
     if getattr(self, 'pit_enabled', False):
         from utils.price_adjustment import adjust_signal_grid_prices
         saved_attrs = raw.attrs
         keep_keys = ('price_scale', 'price_adjusted', 'price_adjustment_mode', *(('instrument_metadata',) if has_no_adj else ()))
         raw.attrs = {k: saved_attrs[k] for k in keep_keys if k in saved_attrs}
-        try:
-            raw = adjust_signal_grid_prices(raw, factor_column=getattr(self, 'pit_factor_column', 'factor'), pit_as_of=pit_cutoff)
-            raw.attrs = {**saved_attrs, **raw.attrs}
+        try: raw = adjust_signal_grid_prices(raw, factor_column=getattr(self, 'pit_factor_column', 'factor'), pit_as_of=pit_cutoff); raw.attrs = {**saved_attrs, **raw.attrs}
         finally:
-            if raw.attrs is not saved_attrs and not raw.attrs:
-                raw.attrs = saved_attrs
+            if raw.attrs is not saved_attrs and not raw.attrs: raw.attrs = saved_attrs
     return window_bars, raw
 
 
@@ -403,27 +357,6 @@ def _dynamic_contract_calendars(slot, full_calendars: dict) -> dict:
         try: slot.universe.instrument_spec(inst)
         except (KeyError, ValueError): dynamic[inst] = cal
     return dynamic
-
-
-def _slice_pit_financial_events(pit_events: dict[str, pd.DataFrame], window_instruments: set[str], cutoff: pd.Timestamp | None, slot) -> dict[str, pd.DataFrame]:
-    c_utc = (cutoff.tz_convert('UTC') if cutoff.tzinfo is not None else cutoff.tz_localize('UTC')) if cutoff is not None else None
-    if c_utc is not None:
-        from utils.session_calendar import calendar_timezone
-        local_day = pd.Timestamp(c_utc.tz_convert(calendar_timezone(slot.calendar) if getattr(slot, 'calendar', None) is not None else 'UTC').date())
-    else:
-        local_day = None
-    out: dict[str, pd.DataFrame] = {}
-    for tbl, ev in pit_events.items():
-        if ev.empty:
-            out[tbl] = ev.copy()
-            continue
-        m = ev['instrument_id'].isin(window_instruments)
-        if c_utc is not None:
-            m &= pd.to_datetime(ev['available_at_utc'], utc=True) <= c_utc
-            if 'report_date' in ev.columns:
-                m &= pd.to_datetime(ev['report_date']).dt.normalize() <= local_day
-        out[tbl] = ev.loc[m].reset_index(drop=True)
-    return out
 
 
 @trusted_framework_db_read()
@@ -454,11 +387,9 @@ def make_prefetched_bar_reader(
 
     @trusted_framework_db_read()
     def _reader(self, *, execution: bool = False, expected=None, as_of=None):
-        if execution:
-            return fallback_reader(self, execution=True, expected=expected, as_of=as_of)
+        if execution: return fallback_reader(self, execution=True, expected=expected, as_of=as_of)
         active = getattr(self, '_slot_input_window', None)
-        if expected is None and active is not None:
-            expected, as_of = active
+        if expected is None and active is not None: expected, as_of = active
         expected = full_window if expected is None else expected
         cutoff = (pd.Timestamp(as_of) if as_of is not None
                   else (pd.Timestamp(expected[_AVAILABLE].max()) if _AVAILABLE in expected and not expected.empty else None))
@@ -502,7 +433,8 @@ def make_prefetched_bar_reader(
         elif dynamic_pit:
             window_bars, raw = _apply_dynamic_pit_slice(self, slot, window_bars, raw, cutoff, expected_insts, window_instruments, has_no_adj=has_no_adj)
         if pit_events is not None:
-            self._slot_pit_financial_events = _slice_pit_financial_events(pit_events, window_instruments, cutoff, slot)
+            tz = calendar_timezone(slot.calendar) if getattr(slot, 'calendar', None) is not None else 'UTC'
+            self._slot_pit_financial_events = slice_pit_financial_events(pit_events, window_instruments, cutoff, timezone=tz)
         return window_bars, raw, {i: full_calendars[i] for i in full_calendars if i in window_instruments}
 
     return _reader
@@ -514,8 +446,7 @@ def build_prefetched_bar_reader(
 ):
     """Build an eager or lazy single-read in-memory bar slicer (or None if non-reconstructible)."""
     mode = ReplayPrefetchMode.IMMUTABLE_SLICE if prefetch_mode is None else ReplayPrefetchMode(prefetch_mode)
-    if mode is ReplayPrefetchMode.PER_CUTOFF_QUERY:
-        return None, None
+    if mode is ReplayPrefetchMode.PER_CUTOFF_QUERY: return None, None
     dynamic_pit = mode is ReplayPrefetchMode.RAW_PLUS_DYNAMIC_PIT
     cached_reader, cached_full_grid, fallback_only = None, None, False
 
@@ -536,8 +467,7 @@ def build_prefetched_bar_reader(
                 else: factor.__dict__.pop('_slot_slice_probe', None)
             freq = factor._frequency_route.frequency.canonical
             if probe.get('non_reconstructible_coverage') or not _coverage_attrs_match_rows(full_bars, freq):
-                fallback_only = True
-                return None
+                fallback_only = True; return None
             cached_full_grid = full_grid
             cached_reader = make_prefetched_bar_reader(
                 full_window, full_bars, full_grid, full_calendars, freq,
