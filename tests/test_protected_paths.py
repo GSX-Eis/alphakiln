@@ -2649,7 +2649,237 @@ def test_ak1_consolidated_callers_enforce_mount_protection_and_unmounted_volume_
         )
     assert list(fake_vol.iterdir()) == []
 
-    # Implicit macOS volume mount root fails closed when unmounted even without explicit mount_root kwarg.
-    unmounted_vol_sub = _VOL_ROOT / "UnmountedTestVol_AK1" / "runs" / "r1"
+    # Implicit macOS volume mount root fails closed when unmounted even without explicit mount_root kwarg
+    # (simulated via lstat/ismount monkeypatch so the test never probes host volume directories).
+    unmounted_vol = _VOL_ROOT / "UnmountedTestVol_AK1"
+    unmounted_vol_sub = unmounted_vol / "runs" / "r1"
+    orig_lstat = os.lstat
+
+    def _fake_lstat(p: Any, *a: Any, **kw: Any) -> os.stat_result:
+        if Path(p) == unmounted_vol or unmounted_vol in Path(p).parents:
+            raise FileNotFoundError(errno.ENOENT, "simulated unmounted volume", str(p))
+        return orig_lstat(p, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
     with pytest.raises(ValueError, match="missing or inaccessible|not mounted"):
         pp.validate_output_path(unmounted_vol_sub, label="output_dir")
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_mount_drops_after_first_mkdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool) -> None:
+    """Gate 1 R1 P1-1 (Reviewer verbatim): multi-level mkdir rolls back newly-created empty dirs on mid-walk unmount."""
+    from utils import protected_paths as pp
+
+    if use_dir_fd and not pp.supports_anchored_dir_fd():
+        pytest.skip("dir_fd unavailable")
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", use_dir_fd)
+    mount = (tmp_path / "fake_mount").resolve()
+    mount.mkdir()
+    runs = mount / "runs"
+    monkeypatch.setattr(os.path, "ismount", lambda p: Path(p) == mount and not runs.exists())
+    with pytest.raises(ValueError, match="not mounted"):
+        pp.write_bytes_anchored(
+            runs / "r1" / "out.json", b"{}", protected=(), mount_root=mount,
+        )
+    assert list(mount.iterdir()) == []
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+@pytest.mark.parametrize(
+    "scenario",
+    ["direct_child_ok", "drops_before_stage", "drops_before_publish", "identity_drifts_before_stage"],
+)
+def test_ak1_r1_p0_jq_cloud_direct_volume_child_preserves_mount_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool, scenario: str,
+) -> None:
+    """Gate 1 R1 P0-1: jq_cloud captures mount_root & identity from full output_dir (including direct child of volume root)."""
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+    from utils import protected_paths as pp
+
+    if use_dir_fd and not pp.supports_anchored_dir_fd():
+        pytest.skip("dir_fd unavailable")
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", use_dir_fd)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+
+    bundle, bundle_dir, factor_files, req_path, _ = _build_cloud_bundle(tmp_path)
+    fake_vol = (tmp_path / "sim_vol").resolve()
+    fake_vol.mkdir()
+    direct_out = fake_vol / "export_01"
+
+    # Simulate auto-detection (mount_root=None) recognizing fake_vol as volume mount root for its strict children only.
+    orig_infer = pp.external_volume_mount_root
+    monkeypatch.setattr(
+        pp, "external_volume_mount_root",
+        lambda p: fake_vol if (p != fake_vol and p.is_relative_to(fake_vol)) else orig_infer(p),
+    )
+
+    mounted = {"ok": True}
+    monkeypatch.setattr(os.path, "ismount", lambda p: mounted["ok"] and Path(p) == fake_vol)
+
+    export_kw = dict(bundle_dir=bundle_dir, factor_files=factor_files, requirements_path=req_path)
+    if scenario == "direct_child_ok":
+        manifest = jq_compiler.export_bundle(bundle, direct_out, **export_kw)
+        assert manifest.target_id == "jq_cloud"
+        assert (direct_out / "deploy_manifest.json").is_file()
+        return
+
+    if scenario == "drops_before_stage":
+        orig_compile = jq_compiler.compile_single_file_strategy
+
+        def _drop_during_compile(*a: Any, **kw: Any) -> str:
+            res = orig_compile(*a, **kw)
+            mounted["ok"] = False
+            return res
+
+        monkeypatch.setattr(jq_compiler, "compile_single_file_strategy", _drop_during_compile)
+    elif scenario == "drops_before_publish":
+        if use_dir_fd:
+            orig_write = jq_compiler.write_file_at
+
+            def _drop_after_stage(*a: Any, **kw: Any) -> tuple[int, int]:
+                res = orig_write(*a, **kw)
+                mounted["ok"] = False
+                return res
+
+            monkeypatch.setattr(jq_compiler, "write_file_at", _drop_after_stage)
+        else:
+            orig_write = jq_compiler.write_file_exclusive_path
+
+            def _drop_after_stage(*a: Any, **kw: Any) -> tuple[int, int]:
+                res = orig_write(*a, **kw)
+                mounted["ok"] = False
+                return res
+
+            monkeypatch.setattr(jq_compiler, "write_file_exclusive_path", _drop_after_stage)
+    else:
+        detached = (tmp_path / "detached_vol").resolve()
+        orig_compile = jq_compiler.compile_single_file_strategy
+
+        def _swap_vol(*a: Any, **kw: Any) -> str:
+            res = orig_compile(*a, **kw)
+            fake_vol.rename(detached)
+            fake_vol.mkdir()
+            return res
+
+        monkeypatch.setattr(jq_compiler, "compile_single_file_strategy", _swap_vol)
+
+    with pytest.raises(DeployTargetError) as exc_info:
+        jq_compiler.export_bundle(bundle, direct_out, **export_kw)
+    assert exc_info.value.code == TARGET_ARTIFACT_INTEGRITY_FAILED
+    assert not direct_out.exists()
+    assert list(fake_vol.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure_mode", ["unmount_after_preflight", "identity_drift_after_preflight"])
+def test_ak1_r1_p0_synthesizer_carries_mount_identity_to_execution_dir_and_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
+) -> None:
+    """Gate 1 R1 P0-2 (synthesis): synthesizer enforces captured mount identity when creating execution_dir and writing artifacts."""
+    from factor_synthesis.orchestration.synthesizer import FactorSynthesizer
+    from utils import output_paths as out_paths_mod
+    from utils import protected_paths as pp
+
+    fake_vol = (tmp_path / "syn_vol").resolve()
+    fake_vol.mkdir()
+    exec_dir = fake_vol / "runs" / "syn_r1"
+    cfg_file = Path(__file__).resolve().parents[1] / "config" / "synthesis" / "presets" / "lasso.yaml"
+
+    # Auto-detect fake_vol as external volume mount root for strict descendants.
+    orig_infer = pp.external_volume_mount_root
+    monkeypatch.setattr(
+        pp, "external_volume_mount_root",
+        lambda p: fake_vol if (p != fake_vol and p.is_relative_to(fake_vol)) else orig_infer(p),
+    )
+
+    mounted = {"ok": True}
+    detached = (tmp_path / "syn_detached").resolve()
+    monkeypatch.setattr(os.path, "ismount", lambda p: mounted["ok"] and Path(p) == fake_vol)
+    monkeypatch.setattr(out_paths_mod, "execution_directory", lambda *a, **kw: exec_dir)
+
+    orig_capture = pp.capture_mount_root
+
+    def _capture_then_fail(*a: Any, **kw: Any):
+        info = orig_capture(*a, **kw)
+        if failure_mode == "unmount_after_preflight":
+            mounted["ok"] = False
+        else:
+            fake_vol.rename(detached)
+            fake_vol.mkdir()
+        return info
+
+    monkeypatch.setattr(pp, "capture_mount_root", _capture_then_fail)
+    with pytest.raises(ValueError, match="not mounted|identity drifted"):
+        FactorSynthesizer(config_path=str(cfg_file))
+    assert not exec_dir.exists()
+    assert list(fake_vol.iterdir()) == []
+    if failure_mode == "identity_drift_after_preflight":
+        assert list(detached.iterdir()) == []
+
+
+@pytest.mark.parametrize("stage", ["mounted_ok", "drops_before_pub_dir", "drops_before_results_db_write"])
+def test_ak1_r1_p0_neutralization_backfill_enforces_write_time_mount_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    """Gate 1 R1 P0-2 (backfill): backfill carries mount identity into pub_dir creation and results_db ingest while allowing mounted DB writes."""
+    import numpy as np
+    import pandas as pd
+    from tests.test_neutralization_backfill import _seed_market_db, _write_factor_to_store
+    from utils.market_factor import MarketFactorValueStore
+
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+    dates = pd.bdate_range("2024-01-02", periods=10)
+    stocks = [f"{i:06d}.XSHE" for i in range(1, 7)]
+    market_db = tmp_path / "market.duckdb"
+    _seed_market_db(market_db, dates, stocks)
+    store_root = tmp_path / "factor_store"
+    store = MarketFactorValueStore(store_root)
+    rng = np.random.default_rng(7)
+    factor_df = pd.DataFrame(rng.normal(size=(6, len(stocks))), index=dates[:6], columns=stocks)
+    _write_factor_to_store(store, market_db, factor_id="f_ak1", factor_df=factor_df)
+
+    fake_vol = (tmp_path / "bf_vol").resolve()
+    fake_vol.mkdir()
+    pub_root = fake_vol / "pub"
+    res_db = fake_vol / "res" / "eval.duckdb"
+    mounted = {"ok": True}
+    monkeypatch.setattr(os.path, "ismount", lambda p: mounted["ok"] and Path(p) == fake_vol)
+
+    bf_kw = dict(
+        market_db=market_db, results_db=res_db, factor_store_root=store_root,
+        publication_dir=pub_root, factor_ids=["f_ak1"], neutralization_modes=["raw"],
+        horizons=(1,), min_cross_section_size=3, min_stocks=3, min_group=2,
+        mount_root=fake_vol,
+    )
+    if stage == "mounted_ok":
+        summary = nb.backfill_bar_neutralizations(**bf_kw)
+        assert summary["dry_run"] is False and summary["inserted_count"] >= 1
+        assert res_db.is_file() and pub_root.is_dir()
+        return
+
+    if stage == "drops_before_pub_dir":
+        orig_gen = nb.generate_neutralized_variants
+
+        def _drop_before_pub(*a: Any, **kw: Any):
+            out = orig_gen(*a, **kw)
+            mounted["ok"] = False
+            return out
+
+        monkeypatch.setattr(nb, "generate_neutralized_variants", _drop_before_pub)
+        with pytest.raises(ValueError, match="not mounted"):
+            nb.backfill_bar_neutralizations(**bf_kw)
+        assert not pub_root.exists() and not res_db.exists()
+        assert list(fake_vol.iterdir()) == []
+        return
+
+    # drops_before_results_db_write: pub_dir published while mounted, then drive drops right before results_db ingest.
+    orig_map = nb._map_publication_modes
+
+    def _drop_before_ingest(*a: Any, **kw: Any):
+        out = orig_map(*a, **kw)
+        mounted["ok"] = False
+        return out
+
+    monkeypatch.setattr(nb, "_map_publication_modes", _drop_before_ingest)
+    with pytest.raises(ValueError, match="not mounted"):
+        nb.backfill_bar_neutralizations(**bf_kw)
+    assert not res_db.exists() and not res_db.parent.exists()

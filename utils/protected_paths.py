@@ -128,6 +128,24 @@ def _resolve_effective_mount(
     return mount_res, mount_id
 
 
+def capture_mount_root(
+    raw_path: str | Path, *, mount_root: str | Path | None = None,
+    expected_mount_id: tuple[int, int] | None = None, label: str = "output_path",
+    allow_equal: bool = False,
+) -> tuple[Path, tuple[int, int]] | None:
+    """Resolve and verify the effective external mount root for *raw_path*, returning ``(mount_res, mount_id)``."""
+    expanded = _expand_user_checked(raw_path, label)
+    abs_raw = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    try:
+        resolved = abs_raw.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{label} cannot be resolved safely: {exc}") from exc
+    return _resolve_effective_mount(
+        resolved, mount_root=mount_root, expected_mount_id=expected_mount_id,
+        label=label, allow_equal=allow_equal,
+    )
+
+
 def _reverify_open_mount_fd(
     mount_fd: int, mount_res: Path, expected_mount_id: tuple[int, int], *, label: str,
 ) -> None:
@@ -453,6 +471,8 @@ def ensure_dir_identity_path(
     must_id = expected_under_id if expected_under_id is not None else (_stat_id(must_res) if must_res is not None else None)
     mount_res, mount_id = mount_info if mount_info is not None else (None, None)
     mount_parts = mount_res.parts if mount_res is not None else None
+    created_dirs: list[tuple[Path, tuple[int, int]]] = []
+    opened_ok = False
     try:
         with ExitStack() as stack:
             verify_mount: Callable[[], None] | None = None
@@ -471,6 +491,7 @@ def ensure_dir_identity_path(
                 mount_matched = True
             for part in resolved.parts[1:]:
                 cur, walked = cur / part, (*walked, part)
+                created_here = False
                 try: st = os.lstat(cur)
                 except FileNotFoundError:
                     if not create or (expected_under_id is not None and not matched) or (mount_parts is not None and not mount_matched):
@@ -480,12 +501,17 @@ def ensure_dir_identity_path(
                         if verify_mount is not None: verify_mount()
                         if cur_id[0] != mount_id[0]:
                             raise ValueError(f"{label} parent directory drifted off external mount root: {mount_res}")
-                    try: os.mkdir(cur, 0o755)
-                    except FileExistsError: pass
+                    try:
+                        os.mkdir(cur, 0o755)
+                        created_here = True
+                    except FileExistsError:
+                        pass
                     st = os.lstat(cur)
                 if is_link_stat(st) or not stat.S_ISDIR(st.st_mode):
                     raise ValueError(f"{label} component is a symlink or not a directory: {cur}")
                 cur_id = (st.st_dev, st.st_ino)
+                if created_here:
+                    created_dirs.append((cur, cur_id))
                 if cur_id in protected_ids: raise ValueError(f"{label} traversed protected directory identity: {cur}")
                 if must_parts == walked:
                     if must_id is not None and cur_id != must_id: raise ValueError(f"{label} base directory identity drifted: {must_res}")
@@ -504,9 +530,18 @@ def ensure_dir_identity_path(
                 verify_mount()
                 if cur_id[0] != mount_id[0]:
                     raise ValueError(f"{label} target directory drifted off external mount root: {mount_res}")
+            opened_ok = True
             return resolved, cur_id
     except OSError as exc:
         raise ValueError(f"{label} anchored directory open failed: {exc}") from exc
+    finally:
+        if not opened_ok:
+            for dpath, expected_id in reversed(created_dirs):
+                try:
+                    assert_lstat_id(dpath, expected_id, is_dir=True, label=label, protected_ids=protected_ids)
+                    os.rmdir(dpath)
+                except (OSError, ValueError):
+                    pass
 
 
 def _win32_pin_dir(
@@ -678,6 +713,8 @@ def open_anchored_dir(
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     cur_fd: int | None = None
     mount_fd: int | None = None
+    created_dirs: list[tuple[int, str, tuple[int, int]]] = []
+    opened_ok = False
     try:
         cur_fd = os.open(resolved.anchor, dir_flags)
         walked_parts: tuple[str, ...] = (resolved.anchor,)
@@ -696,6 +733,7 @@ def open_anchored_dir(
             _reverify_open_mount_fd(mount_fd, mount_res, mount_id, label=label)
             mount_matched = True
         for part in resolved.parts[1:]:
+            created_here = False
             try:
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
@@ -711,14 +749,21 @@ def open_anchored_dir(
                         raise ValueError(f"{label} parent directory drifted off external mount root: {mount_res}")
                 try:
                     os.mkdir(part, 0o755, dir_fd=cur_fd)
+                    created_here = True
                 except FileExistsError:
                     pass
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            try:
+                st = os.fstat(next_fd)
+                cur_id = (st.st_dev, st.st_ino)
+                if created_here:
+                    created_dirs.append((os.dup(cur_fd), part, cur_id))
+            except OSError:
+                os.close(next_fd)
+                raise
             os.close(cur_fd)
             cur_fd = next_fd
             walked_parts = (*walked_parts, part)
-            st = os.fstat(cur_fd)
-            cur_id = (st.st_dev, st.st_ino)
             if cur_id in protected_ids:
                 raise ValueError(f"{label} traversed protected directory identity: {Path(*walked_parts)}")
             if must_under_parts == walked_parts:
@@ -740,14 +785,51 @@ def open_anchored_dir(
             _reverify_open_mount_fd(mount_fd, mount_res, mount_id, label=label)
             if st.st_dev != mount_id[0]:
                 raise ValueError(f"{label} target directory drifted off external mount root: {mount_res}")
+        for pfd, _, _ in created_dirs:
+            os.close(pfd)
+        created_dirs.clear()
+        opened_ok = True
         yield cur_fd, resolved, (st.st_dev, st.st_ino)
     except OSError as exc:
         raise ValueError(f"{label} anchored directory open failed: {exc}") from exc
     finally:
-        if mount_fd is not None:
-            os.close(mount_fd)
         if cur_fd is not None:
             os.close(cur_fd)
+        if mount_fd is not None:
+            os.close(mount_fd)
+        if not opened_ok:
+            for pfd, name, expected_id in reversed(created_dirs):
+                try:
+                    lst = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+                    if stat.S_ISDIR(lst.st_mode) and (lst.st_dev, lst.st_ino) == expected_id and expected_id not in protected_ids:
+                        os.rmdir(name, dir_fd=pfd)
+                except OSError:
+                    pass
+        for pfd, _, _ in created_dirs:
+            os.close(pfd)
+
+
+def ensure_anchored_dir(
+    raw_dir: str | Path, *, protected: Sequence[Path] = (), label: str = "output_dir",
+    must_be_under: Path | None = None, expected_under_id: tuple[int, int] | None = None,
+    mount_root: str | Path | None = None, expected_mount_id: tuple[int, int] | None = None,
+    for_parent: bool = False,
+) -> tuple[Path, tuple[int, int]]:
+    """Create/open *raw_dir* via anchored I/O (``dir_fd`` on POSIX, pinned identity walk otherwise)."""
+    if supports_anchored_dir_fd():
+        with open_anchored_dir(
+            raw_dir, protected=protected, label=label,
+            must_be_under=must_be_under, expected_under_id=expected_under_id,
+            mount_root=mount_root, expected_mount_id=expected_mount_id,
+            create=True, for_parent=for_parent,
+        ) as (_, resolved, dir_id):
+            return resolved, dir_id
+    return ensure_dir_identity_path(
+        raw_dir, protected=protected, label=label,
+        must_be_under=must_be_under, expected_under_id=expected_under_id,
+        mount_root=mount_root, expected_mount_id=expected_mount_id,
+        create=True, for_parent=for_parent,
+    )
 
 
 def supports_anchored_dir_fd() -> bool:

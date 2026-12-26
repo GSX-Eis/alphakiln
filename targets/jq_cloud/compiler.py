@@ -12,9 +12,9 @@ from typing import Any
 
 from factor_synthesis.strategy_bundle import StrategyBundle, sha256_file
 from utils.protected_paths import (
-    check_raw_parent_symlinks, cleanup_flat_dir_by_ids, cleanup_owned_tree_at,
+    capture_mount_root, check_raw_parent_symlinks, cleanup_flat_dir_by_ids, cleanup_owned_tree_at,
     collect_protected_readonly_paths, ensure_dir_identity_path, mkdir_temp_at, open_anchored_dir,
-    supports_anchored_dir_fd, validate_output_path, write_file_at, write_file_exclusive_path,
+    supports_anchored_dir_fd, validate_output_path, verify_mount_root, write_file_at, write_file_exclusive_path,
 )
 from targets.jq_cloud._build.assembler import compose_bundle_entry_block
 from targets.jq_cloud._build.compiler_pipeline import (
@@ -144,6 +144,8 @@ def export_bundle(
         root = validate_output_path(
             output_dir, label="output_dir", protected=protected, expect_dir=True, mount_root=mount_root,
         )
+        mount_info = capture_mount_root(root, mount_root=mount_root, label="output_dir")
+        eff_mount_root, eff_mount_id = mount_info if mount_info is not None else (None, None)
     except ValueError as exc:
         raise DeployTargetError(
             f"Output directory overlaps a protected input or invalid root: {exc}",
@@ -216,8 +218,10 @@ def export_bundle(
         if supports_anchored_dir_fd():
             with open_anchored_dir(
                 root.parent, protected=protected, label="output_dir_parent",
-                mount_root=mount_root, create=True, for_parent=True,
+                mount_root=eff_mount_root, expected_mount_id=eff_mount_id, create=True, for_parent=True,
             ) as (parent_fd, _, _):
+                if eff_mount_root is not None:
+                    verify_mount_root(eff_mount_root, expected_id=eff_mount_id, label="output_dir")
                 stage_name, stage_fd, stage_id = mkdir_temp_at(parent_fd, ".jq-cloud-", label="jq_cloud_stage")
                 published = False
                 try:
@@ -227,6 +231,8 @@ def export_bundle(
                     sst = os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False)
                     if (sst.st_dev, sst.st_ino) != stage_id:
                         raise ValueError(f"jq_cloud_stage directory identity drifted before publish: {stage_name!r}")
+                    if eff_mount_root is not None:
+                        verify_mount_root(eff_mount_root, expected_id=eff_mount_id, label="output_dir")
                     os.rename(stage_name, root.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                     published = True
                 finally:
@@ -239,8 +245,10 @@ def export_bundle(
             check_raw_parent_symlinks(root, label="output_dir")
             ensure_dir_identity_path(
                 root.parent, protected=protected, label="output_dir_parent",
-                mount_root=mount_root, create=True, for_parent=True,
+                mount_root=eff_mount_root, expected_mount_id=eff_mount_id, create=True, for_parent=True,
             )
+            if eff_mount_root is not None:
+                verify_mount_root(eff_mount_root, expected_id=eff_mount_id, label="output_dir")
             stage_path = Path(tempfile.mkdtemp(prefix=".jq-cloud-", dir=root.parent))
             sst = os.lstat(stage_path)
             if not stat.S_ISDIR(sst.st_mode):
@@ -252,6 +260,8 @@ def export_bundle(
                     owned_file_ids[filename] = write_file_exclusive_path(
                         stage_path / filename, data, mode=0o600 if is_manifest else 0o644, exact_mode=is_manifest,
                     )
+                if eff_mount_root is not None:
+                    verify_mount_root(eff_mount_root, expected_id=eff_mount_id, label="output_dir")
                 if root.is_symlink():
                     raise ValueError(f"output_dir must not be a symlink: {root}")
                 os.replace(stage_path, root)

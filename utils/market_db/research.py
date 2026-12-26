@@ -47,16 +47,17 @@ def check_synthesis_market_outputs(
     cwd: Path | None = None,
     protected: Sequence[Path] = (),
     mount_root: str | Path | None = None,
-) -> None:
-    """Check synthesis output files and namespaces before any producer can write."""
+) -> tuple[Path, tuple[int, int]] | None:
+    """Check synthesis output files and namespaces before any producer can write; return captured mount identity."""
     from utils.output_paths import bind_output_defaults
-    from utils.protected_paths import expand_db_sidecar_paths, validate_output_path, verify_mount_root
+    from utils.protected_paths import capture_mount_root, expand_db_sidecar_paths, validate_output_path, verify_mount_root
 
     cwd = cwd or Path.cwd()
     source_items = expand_db_sidecar_paths(source) if source is not None else ()
     protected_items = tuple(dict.fromkeys((*source_items, *protected)))
     protected_paths = {*protected_items, *(item.resolve() for item in protected_items)}
-    verified_mount: Path | None = verify_mount_root(mount_root, label="Output")[0] if mount_root is not None else None
+    verified_mount_info = verify_mount_root(mount_root, label="Output") if mount_root is not None else None
+    verified_mount = verified_mount_info[0] if verified_mount_info is not None else None
 
     def check(raw_path: str | Path, *, tree: bool = False) -> Path:
         raw = Path(raw_path).expanduser()
@@ -84,7 +85,12 @@ def check_synthesis_market_outputs(
                 ) from exc
             raise
 
-    check(execution_dir, tree=True)
+    exec_resolved = check(execution_dir, tree=True)
+    captured_mount_info = (
+        verified_mount_info
+        if verified_mount_info is not None
+        else capture_mount_root(exec_resolved, label="Output")
+    )
     for directory in directories:
         if directory:
             check(directory, tree=True)
@@ -140,3 +146,4 @@ def check_synthesis_market_outputs(
                 child = Path(parent) / name
                 if linked_input or child.is_symlink():
                     check(child)
+    return captured_mount_info
