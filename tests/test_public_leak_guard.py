@@ -328,7 +328,7 @@ def test_nere3265_commit_email_allowlist_pr_dev_main_and_single_sha(
     """NERE-3265 Decision #5 + CB-8: Scenarios 1-3 (PR base..head, dev->main across cutoff, new ref single SHA)."""
     import shutil
 
-    assert guard._EMAIL_ALLOWLIST_CUTOFF_SHA == "484126430309feb63a861fa68ff5b15da181a0a8"
+    assert guard._EMAIL_ALLOWLIST_CUTOFF_SHA == "e0aa37526fb11a194121869cc4a532841ac79378"
     bad_post_author = _j("secret_author", "@private-mail.example")
     bad_post_committer = _j("secret_committer", "@private-mail.example")
 
@@ -426,3 +426,106 @@ def test_nere3265_commit_email_allowlist_twoside_merge_unresolvable_and_dispatch
     )
     assert guard.main(["--repo", str(repo_bl), "--check-commits"]) == 1
 
+
+def test_nere3280_spoofed_github_merge_commit_non_allowlist_author_is_blocked(
+    tmp_path: Path,
+    _allowlist_base_repo: tuple[Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3280: post-cutoff merge commits cannot bypass author allowlist by self-reporting GitHub committer."""
+    import shutil
+
+    base_repo, info = _allowlist_base_repo
+    repo = tmp_path / "spoofed_gh_merge"
+    shutil.copytree(base_repo, repo)
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", info["cutoff_sha"])
+
+    non_noreply_author = _j("public_owner", "@non-noreply.example")
+    _git(repo, "checkout", "-b", "clean_feat", info["pr_ok"])
+    clean_feat = _commit_with_emails(
+        repo, "feat_clean.py", "F = 1\n", "Clean feat", author_email=info["good_author"], committer_email=info["good_author"]
+    )
+    _git(repo, "checkout", "-b", "spoofed_gh_merge", info["pr_ok"])
+    _git(repo, "merge", "--no-ff", clean_feat, "-m", "Spoofed GitHub merge", env={
+        "PATH": subprocess.os.environ.get("PATH", ""),
+        "GIT_AUTHOR_NAME": "GSX-Eis",
+        "GIT_AUTHOR_EMAIL": non_noreply_author,
+        "GIT_COMMITTER_NAME": "GitHub",
+        "GIT_COMMITTER_EMAIL": info["good_gh"],
+    })
+    merge_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    parents = subprocess.check_output(["git", "-C", str(repo), "show", "-s", "--format=%P", merge_sha], text=True).strip().split()
+    assert len(parents) == 2
+
+    capsys.readouterr()
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{merge_sha}", "--check-commits"]) == 1
+    captured = capsys.readouterr()
+    assert "unapproved_commit_email" in captured.err
+    assert non_noreply_author not in (captured.out + captured.err)
+
+
+def test_nere3280_b2_hashed_commit_email_allowlist_and_blacklist_precedence(
+    tmp_path: Path,
+    _allowlist_base_repo: tuple[Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3280 Option B2: SHA-256 allowlist approves normalized hashes while blacklist still takes precedence."""
+    import hashlib
+    import re
+    import shutil
+
+    assert guard._ALLOWED_COMMIT_EMAIL_SHA256S == frozenset({
+        "1af2b3de9a9ce21d613419bf3267fbe98e732e5d4c6940f554fff5e3485ab3b0",
+    })
+
+    base_repo, info = _allowlist_base_repo
+    repo = tmp_path / "b2_hashed_allowlist"
+    shutil.copytree(base_repo, repo)
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", info["cutoff_sha"])
+
+    approved_raw = "Approved.Hash.Owner@Example.ORG"
+    approved_digest = hashlib.sha256(approved_raw.strip().lower().encode("utf-8")).hexdigest()
+    unapproved_email = _j("unknown_user", "@outside-allowlist.example")
+    blacklisted_but_hashed = "forbidden.overlap@private-fixture.example"
+    blacklisted_digest = hashlib.sha256(blacklisted_but_hashed.encode("utf-8")).hexdigest()
+
+    monkeypatch.setattr(guard, "_ALLOWED_COMMIT_EMAIL_SHA256S", frozenset({approved_digest, blacklisted_digest}))
+
+    # 1. Normalized hash match passes (case-insensitive)
+    _git(repo, "checkout", "-b", "hash_ok", info["pr_ok"])
+    hash_ok_sha = _commit_with_emails(
+        repo, "hash_ok.py", "H = 1\n", "Hashed allowlist ok",
+        author_email=approved_raw, committer_email=info["good_gh"],
+    )
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{hash_ok_sha}", "--check-commits"]) == 0
+
+    # 2. Unapproved email not in plaintext or hash allowlist is still blocked and redacted
+    _git(repo, "checkout", "-b", "hash_miss", info["pr_ok"])
+    hash_miss_sha = _commit_with_emails(
+        repo, "hash_miss.py", "M = 1\n", "Unapproved email",
+        author_email=unapproved_email, committer_email=info["good_author"],
+    )
+    capsys.readouterr()
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{hash_miss_sha}", "--check-commits"]) == 1
+    miss_out = capsys.readouterr()
+    assert "unapproved_commit_email" in miss_out.err
+    assert unapproved_email not in (miss_out.out + miss_out.err)
+
+    # 3. Blacklist takes precedence even if email hash is present in _ALLOWED_COMMIT_EMAIL_SHA256S
+    monkeypatch.setattr(
+        guard,
+        "_FORBIDDEN_EMAIL_PATTERNS",
+        (("synthetic_overlap_blacklist", re.compile(re.escape(blacklisted_but_hashed), re.IGNORECASE)),),
+    )
+    _git(repo, "checkout", "-b", "hash_blacklisted", info["pr_ok"])
+    hash_bl_sha = _commit_with_emails(
+        repo, "hash_bl.py", "B = 1\n", "Blacklisted despite hash",
+        author_email=blacklisted_but_hashed, committer_email=info["good_gh"],
+    )
+    capsys.readouterr()
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{hash_bl_sha}", "--check-commits"]) == 1
+    bl_out = capsys.readouterr()
+    assert "synthetic_overlap_blacklist" in bl_out.err
+    assert blacklisted_but_hashed not in (bl_out.out + bl_out.err)

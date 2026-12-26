@@ -62,21 +62,26 @@ def baseline_base():
     return module.FactorBase
 
 
-def probe(base, connection=None, start='2026-01-05', end='2026-01-06', **options):
+def probe(base, connection=None, start='2026-01-05', end='2026-01-06', *, window=3, **options):
     class DailyProbe(base):
         def _get_cache_inputs(self):
-            return {'window': 3}
+            return {'window': window}
     return DailyProbe(connection, 'daily', start, end,
                       stock_pool=['A'], data_bindings={}, **options)
 
 
 def test_daily_cache_key_invalidates_stage62_and_is_deterministic():
     raw = pd.DataFrame({'date': pd.to_datetime(['2026-01-05']), 'code': ['A'], 'close': [10.]})
-    expected = probe(baseline_base())._get_cache_key(raw)
-    assert expected is not None
+    # NERE-3268 removed obsolete local pickle caching from the JoinQuant cloud runtime.
+    assert probe(baseline_base())._get_cache_key(raw) is None
     key = probe(FactorBase)._get_cache_key(raw)
-    assert key is not None and key != expected
+    assert isinstance(key, str) and key.startswith('factor-v5-')
     assert probe(FactorBase)._get_cache_key(raw) == key
+    raw_changed = raw.assign(close=[11.])
+    key_raw = probe(FactorBase)._get_cache_key(raw_changed)
+    assert isinstance(key_raw, str) and key_raw.startswith('factor-v5-') and key_raw != key
+    key_param = probe(FactorBase, window=5)._get_cache_key(raw)
+    assert isinstance(key_param, str) and key_param.startswith('factor-v5-') and key_param != key
 
 
 @pytest.mark.parametrize('backing', ['borrowed', 'path'])
@@ -95,7 +100,9 @@ def test_daily_sql_pit_and_cache_identity_match_stage62(tmp_path, backing, pit):
         raw = [item._fetch_raw_data(['close'], table_name='price_data') for item in items]
         pd.testing.assert_frame_equal(raw[0], raw[1], check_exact=True)
         assert raw[0].attrs == raw[1].attrs
-        assert items[0]._get_cache_key(raw[0]) != items[1]._get_cache_key(raw[1])
+        assert items[0]._get_cache_key(raw[0]) is None
+        local_key = items[1]._get_cache_key(raw[1])
+        assert isinstance(local_key, str) and local_key.startswith('factor-v5-')
         if pit:
             from utils.pit import apply_pit_adjustment
             pd.testing.assert_frame_equal(

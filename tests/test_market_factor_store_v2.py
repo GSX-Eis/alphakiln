@@ -332,6 +332,10 @@ def test_harness_v2_slot_roundtrip(
     assert cli("write-factor-values", "--input", str(output_csv), *calendar_flags, expected=4)["conflict_count"] == 1
 
 
+def _reject_nonstandard_json_constant(token: str) -> object:
+    raise AssertionError(f"Non-RFC-8259 JSON constant emitted: {token!r}")
+
+
 def _run_storage_cli(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str, *flags: str,
 ) -> dict:
@@ -339,7 +343,8 @@ def _run_storage_cli(
         command, "--factor-values-store", str(tmp_path / "store"),
         "--output-root", str(tmp_path / "out"), *flags,
     ])
-    result = json.loads(capsys.readouterr().out)
+    raw_stdout = capsys.readouterr().out
+    result = json.loads(raw_stdout, parse_constant=_reject_nonstandard_json_constant)
     assert rc == result["exit_code"]
     return result
 
@@ -408,6 +413,10 @@ def test_harness_full_csv_preserves_float64_on_replay(
 
     original = replay()
     assert original["exit_code"] == 0 and original["metrics"]["skipped"] == 1
+    replayed_identity = original["metrics"]["identity_record"]
+    for nullable_col in ("db_id", "profile_hash", "market_domain"):
+        assert replayed_identity[nullable_col] is None
+    assert "NaN" not in json.dumps(original, allow_nan=False)
     exported = output.read_text(encoding="utf-8")
     assert ",0.1," in exported
     output.write_text(exported.replace(",0.1,", ",0.10000000000000002,"), encoding="utf-8")

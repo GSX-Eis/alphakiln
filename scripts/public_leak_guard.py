@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -58,11 +59,15 @@ _FORBIDDEN_EMAIL_PATTERNS = (
     ("forbidden_private_email", re.compile(re.escape(_j("ft1148", "137")), re.IGNORECASE)),
     ("forbidden_local_user_email", re.compile(re.escape(_j("shao", "xuan")), re.IGNORECASE)),
 )
-_EMAIL_ALLOWLIST_CUTOFF_SHA = "484126430309feb63a861fa68ff5b15da181a0a8"
+_EMAIL_ALLOWLIST_CUTOFF_SHA = "e0aa37526fb11a194121869cc4a532841ac79378"
 _ALLOWED_COMMIT_EMAILS: frozenset[str] = frozenset({
     "269427205+gsx-eis@users.noreply.github.com",
     "noreply@github.com",
     "github@multica.ai",
+})
+# NERE-3280 (Option B2): SHA-256 of normalized approved merge-commit author email (no plaintext stored).
+_ALLOWED_COMMIT_EMAIL_SHA256S: frozenset[str] = frozenset({
+    "1af2b3de9a9ce21d613419bf3267fbe98e732e5d4c6940f554fff5e3485ab3b0",
 })
 _BOM_ENCODINGS = (
     (b"\x00\x00\xfe\xff", "utf-32"), (b"\xff\xfe\x00\x00", "utf-32"),
@@ -191,6 +196,14 @@ def _resolve_allowlist_cutoff(repo: Path) -> str:
     return resolved
 
 
+def _is_approved_commit_email(email: str) -> bool:
+    norm = email.strip().lower()
+    return (
+        norm in _ALLOWED_COMMIT_EMAILS
+        or hashlib.sha256(norm.encode("utf-8")).hexdigest() in _ALLOWED_COMMIT_EMAIL_SHA256S
+    )
+
+
 def check_commit_emails(repo: Path, rev_spec: str | None) -> list[Finding]:
     target = rev_spec or ("HEAD" if _git(repo, ["rev-parse", "--verify", "--quiet", "HEAD"]).returncode == 0 else None)
     if target is None:
@@ -206,7 +219,7 @@ def check_commit_emails(repo: Path, rev_spec: str | None) -> list[Finding]:
     for line in filter(None, _git(repo, ["log", "--format=%H%x1f%ae%x1f%ce", target, f"^{cutoff_sha}"], check=True).stdout.splitlines()):
         sha, author_email, committer_email = (line.split("\x1f") + ["", ""])[:3]
         for role, email in (("author", author_email), ("committer", committer_email)):
-            if email.strip().lower() not in _ALLOWED_COMMIT_EMAILS:
+            if not _is_approved_commit_email(email):
                 findings.append(
                     Finding(f"commit:{sha[:12]}", "unapproved_commit_email", f"unapproved {role} email (not in noreply allowlist)")
                 )

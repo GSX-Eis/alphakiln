@@ -176,7 +176,10 @@ def test_joinquant_bundle_matches_stage6_sha256(tmp_path, monkeypatch):
     # targets/jq_cloud/_runtime/{jq_factor_adapter,factor_base}.py.txt (ContextVar runtime
     # isolation with thread-local py36 fallback, safe df.attrs merge & month_end_dates parity,
     # removed dead pickle cache / factor_bridge).
-    assert sha256(artifact).hexdigest() == "b92ab9efe86356a9971a5366a2520bdd5545f78b741074771eff196700a61ceb"
+    # NERE-3277 (654ee5b): changes the S6a digest (b92ab9ef... -> b1831c84...) solely through
+    # targets/jq_cloud/_build/assembler.py:14 banner update
+    # (scripts/build_jq_strategy.py -> targets.jq_cloud.build_strategy).
+    assert sha256(artifact).hexdigest() == "b1831c8447a837439b8f3e622b3a1e78d1a1d000de829a5f60e864788a0fe023"
 
 
 def test_daily_adapter_has_no_alphalens_import():
