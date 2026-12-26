@@ -6,6 +6,7 @@ import json
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 from tools.agent_harness import _json_io, metrics_parsers, run_result, runner
 from tools.agent_harness.handlers import time_series
@@ -62,15 +63,27 @@ def _read_analysis_config(path: Path) -> dict:
     return _json_io._safe_read_json(path)
 
 
+def _is_native_cs_slot_request(args: argparse.Namespace, raw_config: dict | None) -> bool:
+    """Return True for explicit cross-sectional daily/slot factor analysis (not Bar/TS eval)."""
+    cfg = raw_config if isinstance(raw_config, dict) else {}
+    settings = cfg.get("analysis_settings") if isinstance(cfg.get("analysis_settings"), dict) else {}
+    cfg_mode = settings.get("analysis_mode") if settings.get("analysis_mode") is not None else cfg.get("analysis_mode")
+    merged_keys = cfg.keys() | settings.keys()
+    if (args.bars_csv is not None or args.analysis_mode == "time_series"
+            or getattr(args, "horizons", None) is not None or getattr(args, "output_dir", None) is not None
+            or cfg_mode == "time_series"
+            or (merged_keys & {"bars_csv", "time_series_analysis", "continuous_futures", "factor_store_root", "horizons"})):
+        return False
+    explicit_cs = args.analysis_mode == "cross_sectional" or (args.analysis_mode is None and cfg_mode == "cross_sectional")
+    has_slot = any(getattr(args, k, None) is not None for k in ("market_db", "slot", "slot_id")) or bool(merged_keys & {"slot", "slot_config", "slot_id", "market_db"})
+    return explicit_cs and has_slot
+
+
 def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     from tools.agent_harness.handlers import remote
 
     if (remote_res := remote.maybe_dispatch_remote(args)) is not None:
         return remote_res
-    if (getattr(args, "market_db", None) is not None or args.bars_csv is not None
-            or args.analysis_mode == "time_series"
-            or getattr(args, "slot", None) is not None or getattr(args, "slot_id", None) is not None):
-        return time_series._handle_time_series_analysis(args)
     raw_config = None
     resolved_config_path = None
     config_read_error: str | None = None
@@ -80,6 +93,12 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             raw_config = _read_analysis_config(resolved_config_path)
         except (OSError, ValueError, TypeError) as exc:
             config_read_error = str(exc)
+    native_cs_slot = config_read_error is None and _is_native_cs_slot_request(args, raw_config)
+    if not native_cs_slot:
+        if (getattr(args, "market_db", None) is not None or args.bars_csv is not None
+                or args.analysis_mode == "time_series"
+                or getattr(args, "slot", None) is not None or getattr(args, "slot_id", None) is not None):
+            return time_series._handle_time_series_analysis(args)
         if config_read_error is None and time_series._is_ts_config_payload(raw_config):
             routed_args = argparse.Namespace(**{**vars(args), "config": str(resolved_config_path)})
             return time_series._handle_time_series_analysis(routed_args)
@@ -185,12 +204,21 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
         [item.strip() for item in raw_neu_modes.split(",") if item.strip()]
         if raw_neu_modes is not None else None
     )
+    effective_raw_config = raw_config
+    if native_cs_slot and isinstance(raw_config, dict):
+        effective_raw_config = {
+            **raw_config,
+            "analysis_mode": "cross_sectional",
+            **({"slot": args.slot} if getattr(args, "slot", None) is not None else {}),
+            **({"slot_id": args.slot_id} if getattr(args, "slot_id", None) is not None else {}),
+            **({"market_db": args.market_db} if getattr(args, "market_db", None) is not None else {}),
+        }
     if args.materialize_only and not single_raw_pool:
         effective_config: dict = {}
     else:
         try:
             effective_config = resolve_effective_analysis_config(
-                raw_config,
+                effective_raw_config,
                 config_path=resolved_config_path,
                 default_config=default_eval_config,
                 factor=args.factor,
@@ -285,6 +313,44 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                 "--config",
                 str(resolved_config_path) if runner._is_external_workspace() else args.config,
             ])
+    native_slot_meta: dict[str, Any] | None = None
+    if native_cs_slot:
+        raw_dict = raw_config if isinstance(raw_config, dict) else {}
+        cfg_dict = {**raw_dict, **(raw_dict["analysis_settings"] if isinstance(raw_dict.get("analysis_settings"), dict) else {})}
+        slot_arg = getattr(args, "slot", None) or cfg_dict.get("slot_config") or cfg_dict.get("slot")
+        slot_id = getattr(args, "slot_id", None) or cfg_dict.get("slot_id")
+        market_db = getattr(args, "market_db", None) or cfg_dict.get("market_db")
+        slot_db = cfg_dict.get("slot_db") or (cfg_dict.get("database", {}).get("duckdb_path") if isinstance(cfg_dict.get("database"), dict) else None) or cfg_dict.get("duckdb_path")
+        base_dir = resolved_config_path.parent if resolved_config_path is not None else runner._subprocess_cwd()
+        if isinstance(slot_arg, str) and slot_arg and slot_arg != "jq_ashare_local":
+            cand = runner._resolve_repo_relative_path(slot_arg) if getattr(args, "slot", None) else (base_dir / slot_arg).resolve()
+            if cand.is_file():
+                slot_arg = str(cand)
+        if not args.fake_result:
+            from contextlib import ExitStack
+            from tools.agent_harness.handlers.causal_gate import _resolve_slot_and_defaults, _slot_provenance
+
+            try:
+                with ExitStack() as preflight_stack:
+                    opened_slot, _ = _resolve_slot_and_defaults(
+                        slot_arg=slot_arg if isinstance(slot_arg, str) else None,
+                        slot_id=slot_id, slot_db=slot_db, market_db=market_db, base_dir=base_dir, stack=preflight_stack,
+                    )
+                    native_slot_meta = _slot_provenance(opened_slot)
+            except (OSError, ValueError, TypeError, LookupError) as exc:
+                result = runner._failure_result(
+                    action=action, mode="preflight", output_dir=output_dir, run_id=args.run_id, command=command,
+                    started_at=started_at, reason="market_db_precondition_failed", exit_code=runner.EXIT_PRECONDITION,
+                    metrics={"error": str(exc)}, artifacts=[],
+                )
+                result.error["message"] = str(exc)
+                return runner._complete_result(result, json_out=args.json_out)
+        command.extend(["--analysis-mode", "cross_sectional"])
+        for flag, val in (("--slot-config", slot_arg if isinstance(slot_arg, str) else None), ("--slot-id", slot_id),
+                          ("--market-db", market_db), ("--slot-db", slot_db if not market_db else None)):
+            if val:
+                command.extend([flag, str(val)])
+
     if args.factor:
         command.extend([
             "--factor",
@@ -320,6 +386,7 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             "planned_factor": args.factor or "",
             "planned_config": args.config or "",
             "planned_materialize_only": bool(args.materialize_only),
+            **({"slot_identity": native_slot_meta, **native_slot_meta} if native_slot_meta else {}),
         }
         return runner._complete_result(
             runner._success_result(
@@ -339,7 +406,7 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     def bound_metrics(_stdout: str, _stderr: str) -> dict:
         metrics = runner._bound_result_metrics(
             result_path, action=action, run_id=effective_run_id, execution_id=execution_id,
-            source_sha256=source_sha256, config_payload=raw_config, config_path=effective_config_path,
+            source_sha256=source_sha256, config_payload=effective_raw_config, config_path=effective_config_path,
             default_config=default_eval_config, factor=args.factor, pools=args.pool or (),
             use_dynamic=args.use_dynamic, materialize_only=args.materialize_only,
             mining_only=args.mining_only,

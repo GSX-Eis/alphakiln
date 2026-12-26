@@ -77,14 +77,16 @@ def _bucket_strategy(feed, frequency, instrument, *, allow_missing: bool = False
 
 def _metadata_for(slot, instrument, calendar, as_of) -> dict:
     from dataclasses import asdict
+    from datetime import date as _date
 
     try:
         spec = slot.universe.instrument_spec(instrument)
     except (KeyError, ValueError):
         contract = slot.universe.resolve_active_contract(instrument, as_of_utc=as_of)
         spec = slot.universe.instrument_spec(contract)
-    meta = {**asdict(spec), 'instrument_id': instrument, 'point_value': spec.contract_multiplier,
-            'contract_expiry': spec.expiry_date, 'timezone': getattr(calendar, 'timezone', None),
+    spec_dict = {k: v.isoformat() if isinstance(v, _date) else v for k, v in asdict(spec).items()}
+    meta = {**spec_dict, 'instrument_id': instrument, 'point_value': spec.contract_multiplier,
+            'contract_expiry': spec_dict.get('expiry_date'), 'timezone': getattr(calendar, 'timezone', None),
             'calendar_id': getattr(calendar, 'calendar_id', None),
             'rth_reference_calendar': getattr(calendar, 'rth_reference_calendar', None)}
     feed_meta = getattr(getattr(slot, 'bar_feed', None), 'metadata', None)
@@ -317,6 +319,11 @@ def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, re
 
     input_hash = hashlib.sha256() if has_input_fp and immutable_sha256 is None else None
     clock_avail_ns = replay_mod.utc_ns(clock[_AVAILABLE]) if not clock.empty else np.empty(0, dtype=np.int64)
+    expand_session_remember = (
+        bar and _session_rollup(self) and len(targets) < len(clock)
+        and 'session_id' in targets.columns and 'session_id' in clock.columns
+        and not targets.duplicated(['instrument_id', 'session_id']).any()
+    )
     with _using_prefetched_bars(self, panel_prefetched):
         for cutoff, target in targets.groupby(_AVAILABLE, sort=True):
             c_ns = int((cutoff.tz_convert('UTC') if cutoff.tzinfo is not None else cutoff.tz_localize('UTC')).value)
@@ -334,8 +341,10 @@ def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, re
                             try: raw_no = raw.copy(deep=False)
                             finally: raw.attrs = ra
                         else: raw_no = raw
-                        t_ns_arr = replay_mod.utc_ns(take['timestamp_utc'])
-                        if len(t_ns_arr) and (t_ns_arr == t_ns_arr[0]).all():
+                        if expand_session_remember:
+                            rem_keys = clock.merge(target[['instrument_id', 'session_id']].drop_duplicates(), on=['instrument_id', 'session_id'], how='inner')[_BAR_KEYS]
+                            d_row = rem_keys.merge(raw_no, on=_BAR_KEYS, validate='one_to_one')
+                        elif len(t_ns_arr := replay_mod.utc_ns(take['timestamp_utc'])) and (t_ns_arr == t_ns_arr[0]).all():
                             raw_t = raw_no.iloc[np.flatnonzero(replay_mod.utc_ns(raw_no['timestamp_utc']) == int(t_ns_arr[0]))].copy(deep=False)
                             t_inst, r_inst = take['instrument_id'].to_numpy(), raw_t['instrument_id'].to_numpy()
                             if len(t_inst) == 1: d_row = raw_t.iloc[np.flatnonzero(r_inst == t_inst[0])].copy(deep=False)
@@ -387,6 +396,10 @@ def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataF
         return causal_slot_values(self, None, force_recalculate=force_recalculate, remember=False)
     target_clock = self._slot_clock()
     history_clock = target_clock if bar else build_slot_history_clock(self, target_clock)
+    if bar and _session_rollup(self) and not target_clock.empty and 'session_id' in target_clock.columns:
+        target_clock = target_clock.sort_values(['instrument_id', 'timestamp_utc'], kind='mergesort').groupby(
+            ['instrument_id', 'session_id'], sort=False, as_index=False,
+        ).last()
     values = causal_slot_values(self, history_clock, targets=target_clock, force_recalculate=force_recalculate, remember=bar)
     if bar and _session_rollup(self):
         panel = session_daily_frame(mask_incomplete_bars(values, incomplete_bar_keys(self.market_bar_grid)), self.market_bar_grid)

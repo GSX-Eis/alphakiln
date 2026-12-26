@@ -258,9 +258,29 @@ def _instantiate_dynamic_factor(
     shared_context: Optional[BatchSharedDataContext],
     setup: Dict[str, Any],
 ) -> tuple[Any, Optional[Dict[str, Any]]]:
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+
     start_date = (config.get("_resolved_factor_start_dates") or {}).get(
         factor_class.__name__
     ) or facade_attr("_factor_data_start_date", _factor_data_start_date)(factor_class, config)
+    native_slot = config.get("_slot")
+    if native_slot is not None and not uses_legacy_panel_adapter(native_slot):
+        feed_freq = getattr(native_slot.bar_feed, "frequency", None)
+        data_freq = getattr(factor_class, "DATA_FREQUENCY", None) or config.get("_slot_bar_frequency") or (feed_freq.canonical if feed_freq is not None else None) or config.get("data_frequency") or "1d"
+        out_freq = getattr(factor_class, "OUTPUT_FREQUENCY", None) or config.get("output_frequency") or "1d"
+        factor = factor_class(
+            db_connection=None, factor_name=setup['factor_name'], start_date=start_date, end_date=config['end_date'],
+            use_dynamic_pool=True, monthly_stock_pools=monthly_stock_pools, cache_dir=config.get('cache_dir'),
+            rebalance_period_months=pool_config.get('rebalance_period_months', 1),
+            rebalance_schedule=pool_config.get('rebalance_schedule', 'quarterly'),
+            data_frequency=data_freq, output_frequency=out_freq, analysis_mode=config.get('analysis_mode') or 'cross_sectional',
+            slot=native_slot, slot_config_hash=getattr(native_slot, 'slot_config_hash', None),
+            universe_id=pool_config.get('universe_id') or pool_config.get('name'),
+            pit_enabled=setup['pit_enabled'], pit_factor_column=setup['pit_factor_column'],
+        )
+        if shared_context is not None:
+            factor._batch_shared_data = shared_context
+        return factor, facade_attr("_run_causal_gate_for_factor", _run_causal_gate_for_factor)(factor, config)
     factor = factor_class(
         db_connection=engine,
         factor_name=setup['factor_name'],
@@ -295,6 +315,17 @@ def _instantiate_dynamic_factor(
     return factor, causal_gate_report
 
 
+def _local_naive_index_dates(index: pd.Index, factor: Any) -> pd.DatetimeIndex:
+    dts = pd.to_datetime(index)
+    if getattr(dts, "tz", None) is not None:
+        from utils.session_calendar import calendar_timezone
+
+        slot = getattr(factor, "slot", None)
+        tz = calendar_timezone(slot.calendar) if slot is not None else "UTC"
+        dts = dts.tz_convert(tz).tz_localize(None)
+    return pd.DatetimeIndex(dts).normalize()
+
+
 def _compute_and_filter_dynamic_factor(
     factor_class: type,
     factor: Any,
@@ -311,9 +342,9 @@ def _compute_and_filter_dynamic_factor(
         cache_hit = factor_df_unfiltered is not None
         if not cache_hit:
             factor_df_unfiltered = factor.get_factor_values_unfiltered_chunked(chunk_size)
-        analysis_start = pd.Timestamp(config['start_date'])
+        analysis_start = pd.Timestamp(config['start_date']).normalize()
         factor_df_unfiltered = factor_df_unfiltered.loc[
-            pd.to_datetime(factor_df_unfiltered.index) >= analysis_start
+            _local_naive_index_dates(factor_df_unfiltered.index, factor) >= analysis_start
         ]
         performance['factor_seconds'] = time_mod.perf_counter() - factor_started
         performance.update(getattr(factor, 'last_performance_metrics', {}))
@@ -321,12 +352,18 @@ def _compute_and_filter_dynamic_factor(
         active_logger().info(f"因子 {factor_name} 值形状 (未过滤): {factor_df_unfiltered.shape}")
 
         # 在内存中应用动态股票池过滤 - 避免第二次数据库查询
-        if hasattr(factor, 'monthly_stock_pools') and factor.monthly_stock_pools:
+        if hasattr(factor, 'monthly_stock_pools') and factor.monthly_stock_pools and not config.get('materialize_only'):
             from utils.dynamic_stock_pool import apply_date_level_pool_filter_to_wide_df
-            factor_df = apply_date_level_pool_filter_to_wide_df(
-                factor_df_unfiltered,
-                factor.monthly_stock_pools
-            )
+
+            if getattr(pd.DatetimeIndex(factor_df_unfiltered.index), "tz", None) is not None:
+                orig_idx = factor_df_unfiltered.index
+                tmp = factor_df_unfiltered.set_axis(_local_naive_index_dates(orig_idx, factor), axis=0)
+                factor_df = apply_date_level_pool_filter_to_wide_df(tmp, factor.monthly_stock_pools).set_axis(orig_idx, axis=0)
+            else:
+                factor_df = apply_date_level_pool_filter_to_wide_df(
+                    factor_df_unfiltered,
+                    factor.monthly_stock_pools
+                )
             active_logger().info(f"因子 {factor_name} 值形状 (已过滤): {factor_df.shape} (日期级别动态股票池过滤)")
         else:
             factor_df = factor_df_unfiltered.copy()
@@ -355,7 +392,7 @@ def _compute_and_filter_dynamic_factor(
         factor_df = factor_df_unfiltered
         start_date = pd.Timestamp(config['start_date']).normalize()
         end_date = pd.Timestamp(config['end_date']).normalize()
-        factor_dates = pd.to_datetime(factor_df.index).normalize()
+        factor_dates = _local_naive_index_dates(factor_df.index, factor)
         factor_df = factor_df.loc[
             (factor_dates >= start_date) & (factor_dates <= end_date)
         ]
@@ -369,6 +406,8 @@ def _compute_and_filter_dynamic_factor(
 def _validate_dynamic_factor_coverage(
     factor_df: pd.DataFrame,
     factor_name: str,
+    *,
+    min_stocks: int = 5,
 ) -> Optional[tuple[float, List[Any]]]:
     if factor_df.empty:
         active_logger().warning(f"因子 {factor_name} 没有数据，跳过分析")
@@ -381,7 +420,7 @@ def _validate_dynamic_factor_coverage(
         active_logger().warning(f"因子 {factor_name} 数据覆盖率过低 ({data_coverage:.2%})，跳过分析")
         return None
     valid_stocks = factor_df.columns[factor_df.count() > 0].tolist()
-    if len(valid_stocks) < 5:
+    if len(valid_stocks) < min_stocks:
         active_logger().warning(f"因子 {factor_name} 有效股票数量过少 ({len(valid_stocks)})，跳过分析")
         return None
     return data_coverage, valid_stocks
@@ -660,8 +699,12 @@ def analyze_factor_dynamic(
         )(
             factor_class, factor, factor_name, config, performance,
         )
+        min_stocks = int(config.get(
+            "min_cross_section_size",
+            config.get("min_stocks", 1 if (config.get("materialize_only") and config.get("_slot") is not None) else 5),
+        ))
         coverage_info = facade_attr("_validate_dynamic_factor_coverage", _validate_dynamic_factor_coverage)(
-            factor_df, factor_name
+            factor_df, factor_name, min_stocks=min_stocks,
         )
         if coverage_info is None:
             return False

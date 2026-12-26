@@ -282,6 +282,56 @@ def build_factor_daily_wide_panel(
     return panels, mask
 
 
+def build_native_daily_wide_panel(factor: FactorBase, data: pd.DataFrame, fields: Sequence[str], *, start_date: str | pd.Timestamp | None = None, end_date: str | pd.Timestamp | None = None) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """Project non-legacy MarketSlot daily input onto the declared calendar grid with explicit pool mask."""
+    if getattr(factor, "slot", None) is None:
+        raise ValueError("build_native_daily_wide_panel requires a bound MarketSlot")
+    from utils.session_calendar import calendar_timezone
+
+    as_of = data.attrs.get("pit_as_of")
+    saved_attrs = data.attrs
+    if saved_attrs:
+        data.attrs = {}
+        try:
+            work = data.copy()
+        finally:
+            data.attrs = saved_attrs
+    else:
+        work = data.copy()
+    work.attrs = {}
+    if not work.empty:
+        if "date" not in work.columns and "session_id" in work.columns:
+            work["date"] = pd.to_datetime(work["session_id"])
+        if "code" not in work.columns and "instrument_id" in work.columns:
+            work["code"] = work["instrument_id"]
+        if "paused" not in work.columns:
+            work["paused"] = ~work["observed"].astype(bool) if "observed" in work.columns else False
+        elif "observed" in work.columns:
+            fill_val = True if pd.api.types.is_bool_dtype(work["paused"]) else 1
+            work["paused"] = work["paused"].where(work["observed"].astype(bool), fill_val)
+    end = pd.Timestamp(end_date or factor.end_date).normalize()
+    if as_of is not None:
+        as_of_ts = pd.Timestamp(as_of)
+        if as_of_ts.tzinfo is not None:
+            as_of_ts = as_of_ts.tz_convert(calendar_timezone(factor.slot.calendar)).tz_localize(None)
+        end = min(end, as_of_ts.normalize())
+    if not work.empty and "date" in work.columns and pd.notna(max_obs := pd.to_datetime(work["date"], errors="coerce").dropna().max()):
+        end = min(end, pd.Timestamp(max_obs).normalize())
+    codes = factor.all_stocks or (sorted(work["code"].dropna().astype(str).unique().tolist()) if not work.empty and "code" in work.columns else None)
+    panels, tradable = build_daily_wide_panel(work, fields, calendar=factor.slot.calendar, start_date=start_date or factor.start_date, end_date=end, codes=codes)
+    if not getattr(factor, "use_dynamic_pool", False):
+        mask = tradable.eq(True)
+    elif factor.stock_pools_by_period is None:
+        mask = factor._apply_dynamic_pool_to_factor_df(tradable).eq(True)
+    else:
+        mask = pd.DataFrame(False, index=tradable.index, columns=tradable.columns)
+        for first, end_exclusive, stocks in factor._parse_stock_pool_intervals(factor.stock_pools_by_period):
+            left, right = tradable.index.searchsorted(first), len(tradable.index) if end_exclusive is None else tradable.index.searchsorted(end_exclusive)
+            mask.iloc[left:right, tradable.columns.get_indexer(tradable.columns.intersection(stocks))] = tradable.iloc[left:right, tradable.columns.get_indexer(tradable.columns.intersection(stocks))]
+    mask.attrs = tradable.attrs.copy()
+    return panels, mask
+
+
 def safe_div(numerator: FrameOrSeries, denominator: FrameOrSeries | float, *, epsilon: float = 0.0) -> FrameOrSeries:
     """Divide without zero-division or inf; masks non-finite/zero denominators (scale-free by default)."""
     num = numerator.replace([np.inf, -np.inf], np.nan)

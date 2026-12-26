@@ -716,6 +716,24 @@ def _precalculate_dynamic_pools(
     config: Dict[str, Any],
     pool_configs: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+
+    native_slot = config.get("_slot")
+    if native_slot is not None and not uses_legacy_panel_adapter(native_slot):
+        return {
+            pool_config['name']: native_slot.universe.resolve_period_pools(
+                config['start_date'], config['end_date'],
+                universe_id=pool_config.get('universe_id') or pool_config['name'],
+                filters=pool_config.get('filters') or None,
+                max_stocks=pool_config.get('max_stocks'),
+                sort_by=pool_config.get('sort_by'),
+                ascending=bool(pool_config.get('ascending', False)),
+                rebalance_schedule=pool_config.get('rebalance_schedule', 'quarterly'),
+                rebalance_period_months=pool_config.get('rebalance_period_months', 1),
+            )
+            for pool_config in pool_configs
+        }
+
     active_logger().info("开始预计算动态股票池...")
     precalculated_pools = facade_attr("_load_pool_snapshot", _load_pool_snapshot)(config, pool_configs) or {}
 

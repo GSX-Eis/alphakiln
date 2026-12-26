@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -156,6 +156,47 @@ def _validate_main_run_config(
         config['neutralization_modes'] = list(validate_neutralization_modes(config['neutralization_modes']))
 
 
+def _open_native_cross_sectional_slot(config: Dict[str, Any], metrics: Optional[Dict[str, Any]], _resources: Optional[Dict[str, Any]]) -> None:
+    """Open and bind a validated MarketSlot for explicit cross-sectional native execution."""
+    slot_arg, slot_id, market_db = config.get("slot_config") or config.get("slot"), config.get("slot_id"), config.get("market_db")
+    if config.get("analysis_mode") != "cross_sectional" or (slot_arg is None and slot_id is None and market_db is None):
+        return
+    from slots import build_slot_from_config, is_native_slot_provider
+    from slots.research import open_research_slot, resolve_research_slot
+    from utils.duckdb_results_writer import connect_read_only_with_retry
+
+    with ExitStack() as stack:
+        base_dir, explicit_slot_db = Path(str(config.get("_config_dir") or ".")).expanduser().resolve(), config.get("slot_db")
+        frozen, resolved_base = resolve_research_slot(slot_arg if isinstance(slot_arg, str) else None, slot_id, base_dir)
+        if market_db is not None:
+            slot, resolved_db = stack.enter_context(open_research_slot(market_db, frozen, resolved_base, declared_db=explicit_slot_db))
+            config["duckdb_path"] = str(resolved_db)
+        else:
+            slot_db, conn = explicit_slot_db or config.get("duckdb_path"), None
+            if is_native_slot_provider(frozen.bar_feed.provider):
+                if not isinstance(slot_db, str) or not slot_db.strip():
+                    raise ValueError("Native Slot cross-sectional analysis requires --market-db or --slot-db/duckdb_path")
+                conn = connect_read_only_with_retry(Path(slot_db).expanduser().resolve())
+                stack.callback(conn.close)
+            slot = build_slot_from_config(frozen, connection=conn, base_dir=resolved_base)
+            if slot_db:
+                config["duckdb_path"] = str(Path(slot_db).expanduser().resolve())
+        owned = stack.pop_all()
+    if _resources is not None:
+        _resources["_slot_stack"] = owned
+    profile = getattr(slot, "market_db_profile", None)
+    slot_meta = {
+        "provider": getattr(slot, "provider_kind", None), "slot_id": slot.slot_id,
+        "db_id": getattr(profile, "db_id", None) if profile is not None else None,
+        "profile_hash": getattr(profile, "profile_hash", None) if profile is not None else None,
+        "slot_config_hash": getattr(slot, "slot_config_hash", None),
+        "calendar_id": getattr(slot.calendar, "calendar_id", None), "calendar_hash": getattr(slot.calendar, "calendar_hash", None),
+    }
+    config.update(_slot=slot, _slot_bar_frequency=frozen.bar_feed.options.get("frequency"), _slot_identity=slot_meta)
+    if metrics is not None:
+        metrics.update(slot_identity=slot_meta, **slot_meta)
+
+
 def _initialize_main_resources(
     config: Dict[str, Any],
     *,
@@ -181,9 +222,15 @@ def _initialize_main_resources(
     if results_lock_path:
         wait_for_result_db_write_slot(results_lock_path)
 
-    engine = connect_read_only(str(config['duckdb_path']))
-    if _resources is not None:
-        _resources['engine'] = engine
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+
+    native_slot = config.get("_slot")
+    if native_slot is not None and not uses_legacy_panel_adapter(native_slot):
+        engine = getattr(native_slot.bar_feed, "connection", None)
+    else:
+        engine = connect_read_only(str(config['duckdb_path']))
+        if _resources is not None:
+            _resources['engine'] = engine
 
     # PIT 动态复权已移至 FactorBase 中统一处理，PriceFetcher 读取并应用 factor 复权价格 (close * factor)
     price_fetcher = None
@@ -334,7 +381,11 @@ def _run_dynamic_pool_mode(
     if not factor_classes:
         raise RuntimeError("no factor classes loaded")
 
-    shared_context = _init_batch_context(config, factor_classes, price_fetcher, _resources)
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+
+    native_slot = config.get("_slot")
+    is_native_slot = native_slot is not None and not uses_legacy_panel_adapter(native_slot)
+    shared_context = None if is_native_slot else _init_batch_context(config, factor_classes, price_fetcher, _resources)
     total_combinations = len(factor_classes) * len(pool_configs)
     execution['expected'] = total_combinations
 
@@ -343,6 +394,8 @@ def _run_dynamic_pool_mode(
         factor_classes, pool_configs, precalculated_pools, config, engine,
         writer, monthly_writer, shared_context, execution, report_item, succeeded,
     )
+    if is_native_slot:
+        resolved_workers = 1
     success_count = _execute_batch_tasks(
         mode="dynamic", tasks=dyn_tasks, config=config, resolved_workers=resolved_workers,
         shared_context=shared_context, engine=engine, price_fetcher=price_fetcher,
@@ -365,22 +418,42 @@ def _load_static_factors(
     execution: Dict[str, Any],
     report_item: Any,
 ) -> tuple[List[type], List[Any], Dict[int, dict]]:
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+
+    native_slot = config.get('_slot')
+    is_native_slot = native_slot is not None and not uses_legacy_panel_adapter(native_slot)
+    feed_freq = getattr(native_slot.bar_feed, "frequency", None) if is_native_slot else None
     data_options = {key: config[key] for key in (
         'duckdb_path', 'parquet_dir', 'data_config_path', 'source_policy',
         'use_duckdb_cache', 'duckdb_cache_size_mb',
-    ) if config.get(key) is not None}
+    ) if config.get(key) is not None} if not is_native_slot else {}
+
+    def _native_opts(cls: type) -> Dict[str, Any]:
+        return {
+            'slot': native_slot, 'slot_config_hash': getattr(native_slot, 'slot_config_hash', None),
+            'analysis_mode': config.get('analysis_mode') or 'cross_sectional',
+            'data_frequency': getattr(cls, 'DATA_FREQUENCY', None) or config.get('_slot_bar_frequency') or (feed_freq.canonical if feed_freq is not None else None) or config.get('data_frequency') or '1d',
+            'output_frequency': getattr(cls, 'OUTPUT_FREQUENCY', None) or config.get('output_frequency') or '1d',
+        }
+
     if config.get('factor_file'):
         static_classes = FactorLoader.load_factor_class_from_file(config['factor_file'], config.get('factor_class'))
-        batch_load = lambda: FactorLoader.load_factor_from_file(
+        legacy_load = lambda: FactorLoader.load_factor_from_file(
             config['factor_file'], engine, config['start_date'], config['end_date'], config['code_list'],
             config.get('cache_dir'), config.get('factor_class'), **data_options,
         )
     else:
         static_classes = FactorLoader.load_factor_classes(config['factor_dir'])
-        batch_load = lambda: FactorLoader.load_all_factors(
+        legacy_load = lambda: FactorLoader.load_all_factors(
             config['factor_dir'], engine, config['start_date'], config['end_date'], config['code_list'],
             config.get('cache_dir'), **data_options,
         )
+    batch_load = (lambda: [
+        FactorLoader.load_factor_from_file(
+            config.get('factor_file') or inspect.getfile(cls), None, config['start_date'], config['end_date'],
+            config['code_list'], config.get('cache_dir'), class_name=cls.__name__, **_native_opts(cls),
+        )[0] for cls in static_classes
+    ]) if is_native_slot else legacy_load
     if not static_classes:
         raise RuntimeError("no factors loaded")
     execution['expected'] = len(static_classes)
@@ -393,9 +466,10 @@ def _load_static_factors(
         for cls in static_classes:
             item = report_item(cls, None)
             try:
+                opts = _native_opts(cls) if is_native_slot else data_options
                 factor_obj = FactorLoader.load_factor_from_file(
-                    inspect.getfile(cls), engine, config['start_date'], config['end_date'], config['code_list'],
-                    config.get('cache_dir'), class_name=cls.__name__, **data_options,
+                    inspect.getfile(cls), None if is_native_slot else engine, config['start_date'], config['end_date'], config['code_list'],
+                    config.get('cache_dir'), class_name=cls.__name__, **opts,
                 )[0]
                 factors.append(factor_obj); factor_items[id(factor_obj)] = item
             except Exception as exc:
@@ -453,14 +527,17 @@ def _run_static_pool_mode(
     logger.info("使用静态股票池模式")
     static_classes, factors, factor_items = _load_static_factors(config, engine, execution, report_item)
 
-    shared_context = _init_batch_context(config, factors, price_fetcher, _resources)
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+
+    is_native_slot = config.get('_slot') is not None and not uses_legacy_panel_adapter(config.get('_slot'))
+    shared_context = None if is_native_slot else _init_batch_context(config, factors, price_fetcher, _resources)
     if shared_context is not None:
         for factor in factors:
             factor._batch_shared_data = shared_context
 
     forward_returns = _precompute_static_forward_returns(config, factors, price_fetcher, runner, shared_context)
 
-    resolved_workers = resolve_max_workers(config)
+    resolved_workers = 1 if is_native_slot else resolve_max_workers(config)
     static_tasks: List[Dict[str, Any]] = []
     for idx, factor in enumerate(factors):
         cls = type(factor)
@@ -513,6 +590,7 @@ def _main_impl(config: Dict, *, execution=None, metrics=None, _resources: Option
     mode = "materialize_only" if materialize_only else "mining_only" if mining_only else "evaluation"
     report_item, succeeded = _make_analysis_reporters(metrics, mode)
 
+    _open_native_cross_sectional_slot(config, metrics, _resources)
     _validate_main_run_config(config, materialize_only=materialize_only, mining_only=mining_only)
     engine, price_fetcher, runner, writer, monthly_writer = _initialize_main_resources(
         config, materialize_only=materialize_only, mining_only=mining_only, _resources=_resources,
@@ -544,7 +622,7 @@ def main(config: Dict, *, execution=None, metrics=None):
         if (shared_ctx := resources.get("shared_context")) is not None:
             logger.info("Batch shared data stats: %s", shared_ctx.stats())
             shared_ctx.close()
-        for key in ("price_fetcher", "engine"):
+        for key in ("price_fetcher", "engine", "_slot_stack"):
             if (handle := resources.get(key)) is not None and hasattr(handle, "close"):
                 with suppress(Exception): handle.close()
 
@@ -572,7 +650,10 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument('--pools', type=str, nargs='+', help='Specific pool names to analyze (for dynamic mode)')
 
     parser.add_argument("--market-db", help="Database ID in QUANT_DATA_BINDINGS.market_dbs")
-    parser.add_argument("--slot-config", help="SlotConfig YAML/JSON path or jq_ashare_local")
+    parser.add_argument("--slot", "--slot-config", dest="slot_config", help="SlotConfig YAML/JSON path or jq_ashare_local")
+    parser.add_argument("--slot-id", default=None, help="Configured MarketSlot identity")
+    parser.add_argument("--slot-db", default=None, help="Read-only DuckDB path for native slots")
+    parser.add_argument("--analysis-mode", choices=("cross_sectional", "time_series"), default=None)
     parser.add_argument("--dry-run", action="store_true", help="Plan a --market-db Slot evaluation")
     parser.add_argument("--bar-results-db", type=Path)
     parser.add_argument(
@@ -590,7 +671,7 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--run-id", default="")
     parser.add_argument("--execution-id", default="")
     args = parser.parse_args(argv)
-    if args.market_db is not None:
+    if args.market_db is not None and args.analysis_mode != "cross_sectional":
         from tools.agent_harness.cli import main as harness_main
 
         if not args.config:
@@ -609,7 +690,9 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
         if args.dry_run:
             command.append("--dry-run")
         raise SystemExit(harness_main(command))
-    if args.slot_config is not None or args.dry_run:
+    if args.dry_run:
+        parser.error("--dry-run requires --market-db without --analysis-mode cross_sectional")
+    if args.slot_config is not None and args.analysis_mode != "cross_sectional":
         parser.error("--slot-config and --dry-run require --market-db")
     from utils.output_paths import execution_directory, process_output_environment
     directory = Path(args.result_out).resolve().parent if args.result_out else execution_directory()
@@ -666,8 +749,19 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                 [item.strip() for item in args.neutralization_modes.split(",") if item.strip()]
                 if args.neutralization_modes is not None else None
             )
+            effective_raw_file_config = raw_file_config
+            if (args.analysis_mode == "cross_sectional"
+                    and isinstance(raw_file_config, dict)
+                    and any(v is not None for v in (args.slot_config, args.slot_id, args.market_db))):
+                effective_raw_file_config = {
+                    **raw_file_config,
+                    "analysis_mode": "cross_sectional",
+                    **({"slot_config": args.slot_config} if args.slot_config is not None else {}),
+                    **({"slot_id": args.slot_id} if args.slot_id is not None else {}),
+                    **({"market_db": args.market_db} if args.market_db is not None else {}),
+                }
             config = resolve_effective_analysis_config(
-                raw_file_config, config_path=args.config or None, default_config=default_eval_config,
+                effective_raw_file_config, config_path=args.config or None, default_config=default_eval_config,
                 factor=args.factor, pools=args.pools or (), use_dynamic=args.use_dynamic,
                 materialize_only=args.materialize_only, mining_only=args.mining_only,
                 causal_gate_policy=getattr(args, 'causal_gate_policy', None),
@@ -688,6 +782,12 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                 forward_returns_cache_dir=str(cache / "forward_returns"),
                 results_parquet_dir=str(attempt / "analysis_results_parquet"),
             )
+            for attr, key in (('analysis_mode', 'analysis_mode'), ('slot_config', 'slot_config'),
+                              ('slot_id', 'slot_id'), ('slot_db', 'slot_db'), ('market_db', 'market_db')):
+                if (val := getattr(args, attr, None)) is not None:
+                    config[key] = val
+            if args.config:
+                config['_config_dir'] = str(Path(args.config).expanduser().resolve().parent)
             if args.use_legacy_alphalens:
                 config['use_legacy_alphalens'] = True
             if args.factor:
