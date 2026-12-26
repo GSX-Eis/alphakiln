@@ -20,6 +20,14 @@ from utils.slots import InstrumentSpec, MarketSlot, ProviderConfig, load_slot_co
 from utils.time_axis import BarSchedule
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _isolate_pit_chunk_root(tmp_path_factory: pytest.TempPathFactory):
+    """Keep PIT chunk temporary staging out of the shared repository root."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ALPHAKILN_ROOT", str(tmp_path_factory.mktemp("causal_pit_perf_root")))
+        yield
+
+
 def _build_duckdb_slot(
     tmp_path: Path, *, start: str = "2024-01-02", end: str = "2024-01-19",
     instruments: tuple[str, ...] = ("AGRIC_VW.KFDL", "FOOD_VW.KFDL", "SODA_VW.KFDL"),

@@ -271,30 +271,98 @@ def test_nq_intraday_output_dir_from_repo_root_creates_no_repo_artifacts(
         assert not (fake_repo / name).exists()
 
 
+def _copy_isolated_source_tree(dest: Path) -> Path:
+    """Copy runtime packages into an exclusive temporary repo tree for subprocess isolation."""
+    import shutil
+
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "tests", ".git", "static")
+    for name in (
+        "backtest_and_analysis",
+        "config",
+        "data_pipeline",
+        "examples",
+        "factor_mining",
+        "factor_synthesis",
+        "factors",
+        "slots",
+        "targets",
+        "tools",
+        "utils",
+    ):
+        src = ROOT / name
+        if src.is_dir():
+            shutil.copytree(src, dest / name, ignore=ignore)
+    if (ROOT / "pyproject.toml").is_file():
+        shutil.copy2(ROOT / "pyproject.toml", dest / "pyproject.toml")
+    return dest.resolve()
+
+
 @pytest.fixture(scope="module")
 def full_report_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict:
     """Run the deterministic NQ 1m full-report ETH/RTH pipeline once for the module."""
-    from examples.nq_intraday_futures.run_full_report_example import run_full_report
+    import os
+    from examples.nq_intraday_futures import run_full_report_example as full_report_mod
 
     out_dir = tmp_path_factory.mktemp("nq_full_report")
+    isolated_root = _copy_isolated_source_tree(tmp_path_factory.mktemp("nq_isolated_repo_root"))
     external_outputs_dir = tmp_path_factory.mktemp("external_quantation_outputs")
-    before_root = {name: (ROOT / name).exists() for name in ("outputs", "tmp", "cache")}
+    before_entries = {p.name for p in isolated_root.iterdir()}
+    existing_py = os.environ.get("PYTHONPATH", "")
+    orig_run = full_report_mod.subprocess.run
+    checked_cli_invocations = 0
+
+    def _checked_run(command, **kwargs):
+        nonlocal checked_cli_invocations
+        if len(command) >= 3 and command[1:3] == ["-m", "tools.agent_harness.cli"]:
+            assert Path(kwargs["cwd"]).resolve() == isolated_root
+            if checked_cli_invocations == 0:
+                probe_code = (
+                    "from pathlib import Path\n"
+                    "from tools.agent_harness import runner\n"
+                    "from utils.local_outputs import output_root\n"
+                    "cwd = Path.cwd().resolve()\n"
+                    "assert runner.REPO_ROOT.resolve() == cwd, runner.REPO_ROOT\n"
+                    "assert runner._is_external_workspace() is False\n"
+                    "assert output_root().resolve() == cwd, output_root()\n"
+                )
+                check = orig_run(
+                    [command[0], "-c", probe_code],
+                    cwd=kwargs["cwd"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert check.returncode == 0, check.stderr
+            checked_cli_invocations += 1
+        return orig_run(command, **kwargs)
+
     with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(full_report_mod, "REPO_ROOT", isolated_root)
+        mp.setattr(
+            full_report_mod,
+            "FACTOR_FILE",
+            isolated_root / "examples" / "nq_intraday_futures" / "full_report_factor.py",
+        )
+        mp.setattr(full_report_mod.subprocess, "run", _checked_run)
+        mp.setenv("PYTHONPATH", f"{isolated_root}{os.pathsep}{existing_py}" if existing_py else str(isolated_root))
+        mp.delenv("ALPHAKILN_ROOT", raising=False)
         mp.setenv("ALPHAKILN_OUTPUTS_DIR", str(external_outputs_dir))
-        summary = run_full_report(
+        summary = full_report_mod.run_full_report(
             out_dir,
             seed=42,
             n_boot=199,
             min_valid_replicates=180,
             run_dry_readback=False,
         )
-    after_root = {name: (ROOT / name).exists() for name in ("outputs", "tmp", "cache")}
+    after_entries = {p.name for p in isolated_root.iterdir()}
     return {
         "out_dir": out_dir,
+        "isolated_root": isolated_root,
+        "before_entries": before_entries,
+        "after_entries": after_entries,
+        "checked_cli_invocations": checked_cli_invocations,
         "external_outputs_dir": external_outputs_dir,
         "summary": summary,
-        "before_root": before_root,
-        "after_root": after_root,
     }
 
 
@@ -411,9 +479,16 @@ def test_nq_full_report_e2e_contracts_and_session_isolation(
     from utils.session_calendar import SessionCalendar
 
     out_dir = full_report_bundle["out_dir"]
+    isolated_root = full_report_bundle["isolated_root"]
     summary = full_report_bundle["summary"]
     assert summary["ok"] is True
-    assert full_report_bundle["before_root"] == full_report_bundle["after_root"]
+    assert full_report_bundle["checked_cli_invocations"] == 3
+    assert {name: (isolated_root / name).exists() for name in ("outputs", "tmp", "cache")} == {
+        "outputs": False,
+        "tmp": False,
+        "cache": False,
+    }
+    assert full_report_bundle["after_entries"] == full_report_bundle["before_entries"]
     assert list(full_report_bundle["external_outputs_dir"].iterdir()) == []
 
     view_info = summary["views"][view]

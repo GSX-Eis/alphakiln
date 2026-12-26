@@ -612,6 +612,8 @@ def test_run_factor_synthesis_cli_wrapper_contract_2b3_ce3(tmp_path: Path, monke
             execution.update(expected=1, completed=1, failed=0, errors=[])
             metrics.update(ic_summaries=[{"synthesis_name": "s", "factor_name": "s", "status": "succeeded", "overall_ic": 0.1}])
 
+    monkeypatch.setenv("ALPHAKILN_ROOT", str(tmp_path))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(tmp_path / "outputs"))
     monkeypatch.setattr(run_factor_synthesis, "FactorSynthesizer", _StubSynth)
     monkeypatch.setattr(
         "sys.argv",
