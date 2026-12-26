@@ -340,3 +340,22 @@ def test_mcp_manage_market_db_stays_frozen_without_embed():
     assert "embed" not in params
     with pytest.raises(TypeError):
         mcp_server.manage_market_db(action="adopt", db_path="m.duckdb", profile="p.yaml", embed=True)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("env_var", ["QUANT_PROTECTED_READONLY_ROOTS", "QUANT_PROTECTED_ROOTS"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_adopt_embed_rejects_global_protected_readonly_roots(tmp_path, monkeypatch, run_market_db, env_var, dry_run):
+    """NERE-3300 R1-P0: CLI adopt --embed (and --dry-run) fails with EXIT_PRECONDITION on protected read-only roots."""
+    ro_root = tmp_path / "protected_ro"
+    ro_root.mkdir()
+    db = ro_root / "bars.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE keep_me (id INTEGER)")
+    before = db.read_bytes(), db.stat().st_mtime_ns
+    monkeypatch.setenv(env_var, str(ro_root))
+
+    flags = ["--dry-run"] if dry_run else []
+    res = run_market_db("adopt", "--db", db, "--profile", TEMPLATE, "--embed", *flags, code=2)
+    assert res["error"]["code"] == "MARKET_DB_PROFILE_INVALID"
+    assert res["metrics"]["operation_committed"] is False
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == before

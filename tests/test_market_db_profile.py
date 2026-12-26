@@ -737,3 +737,28 @@ def test_cn_equity_bars_v1_template_isolation_and_legacy_regression():
     assert lint_config_tree(
         TEMPLATES.parent, MARKET_SCHEMA_RULES, include_prefixes=("markets",), extra_link_checkers=[check_market_links],
     ) == []
+
+
+@pytest.mark.parametrize("env_var", ["QUANT_PROTECTED_READONLY_ROOTS", "QUANT_PROTECTED_ROOTS"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_embed_profile_rejects_global_protected_readonly_roots(tmp_path, profile, monkeypatch, env_var, dry_run):
+    """NERE-3300 R1-P0: embed_market_db_profile rejects DBs under global protected read-only roots in both apply and dry-run."""
+    ro_root = tmp_path / "readonly_archive"
+    ro_root.mkdir()
+    db = ro_root / "bars.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE fixture AS SELECT 1 AS value")
+    link = tmp_path / "symlink_to_ro.duckdb"
+    link.symlink_to(db)
+    before = db.read_bytes(), db.stat().st_mtime_ns
+    monkeypatch.setenv(env_var, str(ro_root))
+
+    for target in (db, link):
+        with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_INVALID) as exc:
+            embed_market_db_profile(target, profile, dry_run=dry_run)
+        assert "protected read-only" in str(exc.value).lower()
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == before
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = 'market_db_profile'"
+        ).fetchone() == (0,)
