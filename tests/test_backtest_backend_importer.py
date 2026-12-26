@@ -3582,6 +3582,138 @@ def test_nere3286_bar_close_liquidation_trigger_boundaries(
         assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH, case_id
 
 
+@pytest.fixture(scope="module")
+def _nere3318_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    return _build_env(tmp_path_factory.mktemp("nere3318_env"))
+
+
+@pytest.mark.parametrize(
+    ("case_id", "deduction_kind", "liq_kind"),
+    [
+        ("costs_other_liq_close", "costs_other", "liquidation_close"),
+        ("costs_other_liq_open", "costs_other", "liquidation_open"),
+        ("non_funding_cf_other_liq_close", "cf_other", "liquidation_close"),
+        ("non_funding_cf_interest_liq_open", "cf_interest", "liquidation_open"),
+        ("unverified_funding_cf_liq_close", "cf_funding", "liquidation_close"),
+        ("unverified_liq_cf_liq_close", "cf_liquidation", "liquidation_close"),
+    ],
+)
+def test_nere3318_bar_close_liquidation_rejects_unverified_deductions(
+    tmp_path: Path, _nere3318_env: dict[str, Any], case_id: str, deduction_kind: str, liq_kind: str,
+) -> None:
+    """NERE-3318 CB-G2-5 (I6): internally balanced forged costs.other or unverified cashflows cannot fabricate bar_close MMR breaches."""
+    env = _nere3318_env
+    opens, closes = env["opens"], env["closes"]
+    slip, forge_ded = 0.001, 996_000.0
+    buy_px = 2990.0 * (1.0 + slip)
+    # Without forge_ded, equity ~1,000,140 >> maint ~4,800 (zero market breach).
+    # forge_ded balances equity & pnl so _check_equity_mtm passes, leaving _check_bar_close_liquidations as the zero-trust guard.
+    cf_rows: list[dict[str, Any]] = []
+    other_s0 = forge_ded if deduction_kind == "costs_other" else 0.0
+    if deduction_kind.startswith("cf_"):
+        cf_rows.append({
+            "cashflow_id": f"forge-{deduction_kind}", "timestamp_utc": opens[_S0], "session_date": _S0,
+            "instrument_id": "RB2505.SHFE", "venue": "SHFE", "kind": deduction_kind.removeprefix("cf_"),
+            "amount": -forge_ded, "currency": "CNY", "fx_rate_to_base": 1.0,
+        })
+    if deduction_kind == "costs_other":
+        # costs.other on _S0 hits wallet at end of _S0 -> would fabricate breach at closes[_S1] (close liq on _S1 or deferred open on _S2).
+        if liq_kind == "liquidation_close":
+            liq_ts, liq_qty, liq_px = closes[_S1], 2.0, 3020.0
+            dp_rows = [
+                {"session_date": _S0, "instrument_id": "RB2505.SHFE", "qty": 2.0},
+                {"session_date": _S1, "instrument_id": "RB2505.SHFE", "qty": 0.0},
+            ]
+            pnl0 = 2.0 * (3000.0 - buy_px) * 10.0 - forge_ded
+            pnl1 = 2.0 * (3020.0 - 3000.0) * 10.0
+            pnl2 = 0.0
+        else:
+            liq_ts, liq_qty, liq_px = opens[_S2], 1.0, 3020.0
+            dp_rows = [
+                {"session_date": _S0, "instrument_id": "RB2505.SHFE", "qty": 2.0},
+                {"session_date": _S1, "instrument_id": "RB2505.SHFE", "qty": 2.0},
+                {"session_date": _S2, "instrument_id": "RB2505.SHFE", "qty": 1.0},
+            ]
+            pnl0 = 2.0 * (3000.0 - buy_px) * 10.0 - forge_ded
+            pnl1 = 2.0 * (3020.0 - 3000.0) * 10.0
+            pnl2 = 2.0 * (3030.0 - 3020.0) * 10.0 - 1.0 * (3030.0 - liq_px) * 10.0
+    elif liq_kind == "liquidation_close":
+        liq_ts, liq_qty, liq_px = closes[_S0], 2.0, 3000.0
+        dp_rows = [{"session_date": _S0, "instrument_id": "RB2505.SHFE", "qty": 0.0}]
+        pnl0 = 2.0 * (3000.0 - buy_px) * 10.0 - forge_ded
+        pnl1, pnl2 = 0.0, 0.0
+    else:
+        liq_ts, liq_qty, liq_px = opens[_S1], 1.0, 3005.0
+        dp_rows = [
+            {"session_date": _S0, "instrument_id": "RB2505.SHFE", "qty": 2.0},
+            {"session_date": _S1, "instrument_id": "RB2505.SHFE", "qty": 1.0},
+            {"session_date": _S2, "instrument_id": "RB2505.SHFE", "qty": 1.0},
+        ]
+        pnl0 = 2.0 * (3000.0 - buy_px) * 10.0 - forge_ded
+        pnl1 = 2.0 * (3020.0 - 3000.0) * 10.0 - 1.0 * (3020.0 - liq_px) * 10.0
+        pnl2 = 1.0 * (3030.0 - 3020.0) * 10.0
+
+    fills = pa.Table.from_pylist([
+        {"fill_id": "f-000001", "timestamp_utc": opens[_S0], "instrument_id": "RB2505.SHFE", "side": "BUY", "qty": 2.0, "price": buy_px, "multiplier": 10.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "regular"},
+        {"fill_id": "liq-000002", "timestamp_utc": liq_ts, "instrument_id": "RB2505.SHFE", "side": "SELL", "qty": liq_qty, "price": liq_px, "multiplier": 10.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": liq_kind},
+    ], schema=TABLE_SCHEMAS["fills"])
+    eq_vals = [_CAP + pnl0, _CAP + pnl0 + pnl1, _CAP + pnl0 + pnl1 + pnl2]
+    eq_tbl = pa.table({"timestamp_utc": [closes[_S0], closes[_S1], closes[_S2]], "session_date": [_S0, _S1, _S2], "equity": eq_vals, "pnl": [pnl0, pnl1, pnl2]}, schema=TABLE_SCHEMAS["equity"])
+    costs = pa.table({"session_date": [_S0, _S1, _S2], "commission": [0.0, 0.0, 0.0], "slippage": [abs(buy_px - 2990.0) * 20.0, 0.0, 0.0], "other": [other_s0, 0.0, 0.0]}, schema=TABLE_SCHEMAS["costs"])
+    cfs_tbl = pa.Table.from_pylist(cf_rows, schema=TABLE_SCHEMAS["cashflows"]) if cf_rows else TABLE_SCHEMAS["cashflows"].empty_table()
+    rec_dir = write_execution_record(
+        tmp_path / f"rec_{case_id}", fills=fills,
+        daily_positions=pa.Table.from_pylist(dp_rows, schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=eq_tbl, costs=costs, cashflows=cfs_tbl,
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.NAUTILUS,
+        backend_version="1.231.0", backend_config_sha256=_CFG_SHA,
+    )
+    res = import_execution_record(
+        rec_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        data_bindings=env["bindings"], slot=env["slot"], execution_dir=tmp_path / f"imp_{case_id}",
+        options=ImportVerificationOptions(
+            initial_capital=_CAP, fill_model="bar_open", slippage_rate=slip,
+            allow_close_liquidation=True,
+            maintenance_margin_rates={"RB2505.SHFE": 0.08, "RB2510.SHFE": 0.08},
+        ),
+    )
+    assert not res.ok and res.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value, (
+        f"{case_id}: expected fail-closed EQUITY_MISMATCH, got ok={res.ok}, check={res.failed_check_id}, err={res.error}"
+    )
+
+
+def test_nere3318_bar_close_liquidation_accepts_verified_funding_and_liq_fee() -> None:
+    """NERE-3318 CB-G2-5 (I6): verified funding (funding_verified=True) and verified liquidation fee (liquidation_fee_rate) remain accepted."""
+    from tools.backtest_backends._checks_ledger import _check_bar_close_liquidations
+    from tools.backtest_backends._contract_specs import _CheckFailed
+
+    day = "2026-01-05"
+    fills = [
+        dict(session_date=day, instrument_id="A", multiplier=1.0, fee=0.0, fill_id="buy", ts_ns=10, fill_kind="regular", qty=1.0, signed_qty=1.0, price=100.0),
+        dict(session_date=day, instrument_id="A", multiplier=1.0, fee=0.0, fill_id="liq", ts_ns=30, fill_kind="liquidation_close", qty=1.0, signed_qty=-1.0, price=50.0),
+    ]
+    bars = {"A": [_BarRow("A", 10, 30, day, 50.0, 100.0, 50.0, 100.0)]}
+    # Verified funding (-6.0 at ts=20) pushes equity from 60 -> 54 - 50 = 4 < maint 5.0; verified liquidation fee (-0.25 at ts=30) matches 50*0.005.
+    cfs = {day: [
+        dict(cashflow_id="cf-fund", ts_ns=20, session_date=day, instrument_id="A", venue=None, kind="funding", base_amount=-6.0),
+        dict(cashflow_id="cf-liq", ts_ns=30, session_date=day, instrument_id="A", venue=None, kind="liquidation", base_amount=-0.25),
+    ]}
+    _check_bar_close_liquidations(
+        fills, cfs, bars, expected_sessions=[day], initial_capital=60.0,
+        multipliers={"A": 1.0}, maintenance_margin_rates={"A": 0.1}, equity_atol=1e-9, qty_eps=1e-9,
+        liquidation_fee_rate=0.005, funding_verified=True,
+    )
+    # Without funding_verified=True or without liquidation_fee_rate, the same cashflows fail closed.
+    for kw in (dict(liquidation_fee_rate=0.005, funding_verified=False), dict(liquidation_fee_rate=None, funding_verified=True)):
+        with pytest.raises(_CheckFailed) as exc_info:
+            _check_bar_close_liquidations(
+                fills, cfs, bars, expected_sessions=[day], initial_capital=60.0,
+                multipliers={"A": 1.0}, maintenance_margin_rates={"A": 0.1}, equity_atol=1e-9, qty_eps=1e-9, **kw,
+            )
+        assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH
+
+
 @pytest.mark.parametrize("artifact_fmt", ["json", "csv_string", "parquet_string", "parquet_tz_dtype"])
 @pytest.mark.parametrize(
     ("ts_value", "tz_col", "expect_ok"),
