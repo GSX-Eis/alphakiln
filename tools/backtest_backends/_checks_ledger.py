@@ -666,7 +666,7 @@ def _check_bar_close_liquidations(
             if closed_cids:
                 for v_k in sorted(wallet):
                     ov = [c for c in qty if abs(qty[c]) > qty_eps and _venue_of(c) == v_k]
-                    if not ov or not any(c in closed_cids for c in ov):
+                    if not ov:
                         continue
                     px_map = {c: last_close.get(c, avg_e[c]) for c in ov}
                     mmr_map = {}
@@ -678,7 +678,7 @@ def _check_bar_close_liquidations(
                         mmr_map[c] = mmr_c
                     eq_v = wallet[v_k] + math.fsum(qty[c] * (px_map[c] - avg_e[c]) * float(multipliers[c]) for c in ov)
                     maint_v = math.fsum(abs(qty[c]) * px_map[c] * float(multipliers[c]) * mmr_map[c] for c in ov)
-                    if eq_v < maint_v + equity_atol:
+                    if eq_v < maint_v:
                         breached_now.update(ov)
                         pending_liq.update(ov)
             fills_here = fills_by_s_t.get((s, ts_ns), ())

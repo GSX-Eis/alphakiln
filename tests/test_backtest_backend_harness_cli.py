@@ -3578,17 +3578,35 @@ def test_vectorbt_native_equity_flat_bar_slippage_importable_and_tamper_rejected
 
 
 def test_nautilus_three_step_slippage_contract_expectations() -> None:
-    """NERE-3286 CB-G2-7 (Gemini B1): lock Decision #1 3-step slippage + zero-slippage roll_close_fallback contract without requiring Nautilus venv."""
+    """NERE-3286 CB-G2-7 / R1 P1-3 (Gemini B1): execute real Nautilus runner settlement logic without requiring Nautilus venv."""
+    import __future__
+    import ast
+    import math
     from tools.backtest_backends._slippage import unslip_price
 
+    src = Path(__file__).resolve().parents[1] / "tools/backtest_backends/nautilus/runner.py"
+    names = {"_apply_slippage", "_calc_fee", "_RuleTableFeeModel", "_resolve_fill_settlement"}
+    nodes = [n for n in ast.parse(src.read_text(encoding="utf-8")).body if getattr(n, "name", "") in names]
+    ns: dict[str, Any] = dict(
+        math=math, FeeModel=object, Money=lambda amount, currency: amount, ne=SimpleNamespace(OrderSide=SimpleNamespace(BUY="BUY")),
+    )
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(src), "exec", flags=__future__.annotations.compiler_flag), ns)
+
     slip, fee_close = 0.0005, 3.0
-    rec_px = [4000.0 * (1.0 + slip), 4040.0, 4050.0 * (1.0 + slip)]
-    pure_fees = [0.0, 10.0 * fee_close, 0.0]
-    d0_slip = abs(rec_px[0] - 4000.0) * 10.0 * 10.0
-    d1_slip = abs(rec_px[2] - 4050.0) * 9.0 * 10.0  # roll_close_fallback is explicit zero-slip
-    assert rec_px == pytest.approx([4002.0, 4040.0, 4052.025])
-    assert pure_fees == pytest.approx([0.0, 30.0, 0.0])
-    assert d0_slip == pytest.approx(200.0)
-    assert d1_slip == pytest.approx(182.25)
-    assert unslip_price(rec_px[0], "BUY", slip, fill_id="f-0", inst="RB2605.SHFE") == pytest.approx(4000.0)
-    assert unslip_price(rec_px[2], "BUY", slip, fill_id="f-2", inst="RB2610.SHFE") == pytest.approx(4050.0)
+    rule = dict(fee_mode="per_lot", fee_open=0.0, fee_close=fee_close, fee_close_today=fee_close)
+    model = ns["_RuleTableFeeModel"]({"A": rule, "B": rule}, {"A": 10.0, "B": 10.0}, {"A": "A", "B": "B"}, {}, slippage_rate=slip)
+    settle = ns["_resolve_fill_settlement"]
+    inst_a, inst_b = SimpleNamespace(id="A", quote_currency="CNY"), SimpleNamespace(id="B", quote_currency="CNY")
+
+    model.get_commission(SimpleNamespace(client_order_id="entry", side="BUY"), SimpleNamespace(as_double=lambda: 10.0), SimpleNamespace(as_double=lambda: 4000.0), inst_a)
+    assert settle(model, "entry", 4000.0, "BUY", 10.0, 10.0, 0.0, slip) == pytest.approx((0.0, 4000.0, 4002.0, 200.0))
+
+    model.set_override_price("roll", 4040.0)
+    model.get_commission(SimpleNamespace(client_order_id="roll", side="SELL"), SimpleNamespace(as_double=lambda: 10.0), SimpleNamespace(as_double=lambda: 3990.0), inst_a)
+    assert settle(model, "roll", 4040.0, "SELL", 10.0, 10.0, 0.0, slip) == pytest.approx((30.0, 4040.0, 4040.0, 0.0))
+
+    model.get_commission(SimpleNamespace(client_order_id="reopen", side="BUY"), SimpleNamespace(as_double=lambda: 9.0), SimpleNamespace(as_double=lambda: 4050.0), inst_b)
+    assert settle(model, "reopen", 4050.0, "BUY", 9.0, 10.0, 0.0, slip) == pytest.approx((0.0, 4050.0, 4052.025, 182.25))
+
+    assert unslip_price(4002.0, "BUY", slip, fill_id="entry", inst="A") == pytest.approx(4000.0)
+    assert unslip_price(4052.025, "BUY", slip, fill_id="reopen", inst="B") == pytest.approx(4050.0)

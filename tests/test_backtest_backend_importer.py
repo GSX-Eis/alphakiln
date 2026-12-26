@@ -3530,3 +3530,53 @@ def test_nere3286_bar_close_liquidation_labels_require_independent_mmr_breach(
         ),
     )
     assert not res.ok and res.failed_check_id == expected_check, f"{case_id}: got ok={res.ok}, check={res.failed_check_id}, err={res.error}"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "initial_capital", "liquidation_kind", "expect_ok"),
+    [
+        ("unheld_contract_close_triggers_deferred_open", 52.0, "liquidation_open", True),
+        ("exact_mmr_equality_rejected_for_close_liq", 55.0, "liquidation_close", False),
+    ],
+)
+def test_nere3286_bar_close_liquidation_trigger_boundaries(
+    case_id: str, initial_capital: float, liquidation_kind: str, expect_ok: bool,
+) -> None:
+    """NERE-3286 R1 P1-1 & P1-2 (CB-G2-5 / I6): unheld contract close triggers venue MMR check; equality eq==mmr is not a breach."""
+    from tools.backtest_backends._checks_ledger import _check_bar_close_liquidations
+    from tools.backtest_backends._contract_specs import _CheckFailed
+
+    day = "2026-01-05"
+    common = dict(session_date=day, instrument_id="A", multiplier=1.0, fee=0.0)
+    if liquidation_kind == "liquidation_open":
+        fills = [
+            dict(common, fill_id="f-20", ts_ns=20, fill_kind="regular", signed_qty=1.0, price=100.0),
+            dict(common, fill_id="f-40", ts_ns=40, fill_kind="liquidation_open", signed_qty=-1.0, price=100.0),
+        ]
+        bars = {
+            "A": [
+                _BarRow("A", 0, 10, day, 50.0, 50.0, 50.0, 50.0),
+                _BarRow("A", 20, 30, day, 100.0, 100.0, float("nan"), 100.0),
+                _BarRow("A", 40, 50, day, 100.0, 100.0, 100.0, 100.0),
+            ],
+            "B": [_BarRow("B", 20, 30, day, 100.0, 100.0, 100.0, 100.0)],
+        }
+    else:
+        fills = [
+            dict(common, fill_id="buy", ts_ns=20, fill_kind="regular", signed_qty=1.0, price=100.0),
+            dict(common, fill_id="sell", ts_ns=30, fill_kind="liquidation_close", signed_qty=-1.0, price=50.0),
+        ]
+        bars = {"A": [_BarRow("A", 20, 30, day, 50.0, 100.0, 50.0, 100.0)]}
+
+    if expect_ok:
+        _check_bar_close_liquidations(
+            fills, {}, bars, expected_sessions=[day], initial_capital=initial_capital,
+            multipliers={"A": 1.0}, maintenance_margin_rates={"A": 0.1}, equity_atol=1e-9, qty_eps=1e-9,
+        )
+    else:
+        with pytest.raises(_CheckFailed) as exc_info:
+            _check_bar_close_liquidations(
+                fills, {}, bars, expected_sessions=[day], initial_capital=initial_capital,
+                multipliers={"A": 1.0}, maintenance_margin_rates={"A": 0.1}, equity_atol=1e-9, qty_eps=1e-9,
+            )
+        assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH, case_id
