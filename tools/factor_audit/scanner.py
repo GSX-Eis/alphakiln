@@ -15,14 +15,18 @@ MANIFEST_SCHEMA_VERSION, ANALYZER_VERSION, _MAX_REASON_LEN = "factor_audit_manif
 _CATEGORY_PRIORITY: tuple[str, ...] = ("dynamic_unresolved", "missing_data", "pool_dependency", "missing_impl")
 _SQL_CALLS = frozenset({"execute", "sql", "read_sql", "read_sql_query", "read_sql_table"})
 _POOL_CTORS = frozenset({"StockFilter", "UniverseFilter"})
+_MASK_METHODS = frozenset({"isna", "notna", "isnull", "notnull", "isin", "between", "eq", "ne", "gt", "ge", "lt", "le", "astype", "any", "all"})
+_QUOTE_CHARS = "\"'"
 _SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 _SQL_STR_RE = re.compile(r"'(?:''|[^'])*'")
 _SQL_HINT_RE = re.compile(r"\b(?:SELECT|JOIN)\b.*\bFROM\b|\bFROM\b.*\b(?:SELECT|JOIN)\b", re.IGNORECASE | re.DOTALL)
 _CTE_RE = re.compile(r"(?:\bWITH\s+(?:RECURSIVE\s+)?|,)\s*\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s+AS\s*\(", re.IGNORECASE)
-_TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+(?!\()(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?", re.IGNORECASE)
-_QUAL_COL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b")
+_TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+(?!\()(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?(?=\s+(?:AS\s+)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?)?", re.IGNORECASE)
+_QUAL_COL_RE = re.compile(r'"?([A-Za-z_][A-Za-z0-9_]*)"?\."?([A-Za-z_][A-Za-z0-9_]*)"?')
 _SELECT_SLICE_RE = re.compile(r"\bSELECT\s+(.*?)\bFROM\b", re.IGNORECASE | re.DOTALL)
-_SELECT_ALIAS_RE = re.compile(r"\bAS\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?", re.IGNORECASE)
+_EXPLICIT_ALIAS_RE = re.compile(r"\s+AS\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*$", re.IGNORECASE)
+_IMPLICIT_ALIAS_RE = re.compile(r"^(.+?)\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*$")
+_NON_ALIAS_END_RE = re.compile(r"(?:[+\-*/=<>!,(]|\|\||\b(?:DISTINCT|ALL|CASE|WHEN|THEN|ELSE|AND|OR|NOT|IS|IN|LIKE|ILIKE|BETWEEN|AS))$", re.IGNORECASE)
 _CLAUSE_TAIL_RE = re.compile(r"\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY)\b(.*?)(?:\b(?:LIMIT|OFFSET|UNION|EXCEPT|INTERSECT)\b|$)", re.IGNORECASE | re.DOTALL)
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()")
 _SQL_KW = frozenset(
@@ -33,6 +37,10 @@ _SQL_KW = frozenset(
     "FLOAT INT INTEGER BIGINT VARCHAR TEXT BOOLEAN TIMESTAMP TIMESTAMPTZ DECIMAL NUMERIC INTERVAL AT TIME ZONE QUALIFY "
     "WINDOW EXCEPT INTERSECT FETCH NEXT ONLY".split()
 )
+
+
+class _FilterFields(list):
+    """Typed marker list of ``(field_or_none, lineno)`` extracted from pool filter specs."""
 
 
 @dataclass(frozen=True)
@@ -82,9 +90,22 @@ def _dyn_str_frags(expr: ast.AST) -> str | None:
     return None
 
 
+def _is_mask_expr(expr: ast.AST, mask_vars: set[str]) -> bool:
+    if isinstance(expr, (ast.Compare, ast.BoolOp)) or (isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.Invert, ast.Not))):
+        return True
+    if isinstance(expr, ast.Name):
+        return expr.id in mask_vars
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr in _MASK_METHODS:
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+        return True
+    return isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult)) and (_is_mask_expr(expr.left, mask_vars) or _is_mask_expr(expr.right, mask_vars))
+
+
 def _str_seq(expr: ast.AST | None, consts: dict[str, Any]) -> list[str] | None:
-    if isinstance(expr, ast.Name) and isinstance(consts.get(expr.id), list):
-        return list(consts[expr.id])
+    if isinstance(expr, ast.Name):
+        val = consts.get(expr.id)
+        return list(val) if type(val) is list and all(isinstance(x, str) for x in val) else None
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
         vals = [_const_str(e, consts) for e in expr.elts]
         return [v for v in vals if v is not None] if all(v is not None for v in vals) else None
@@ -92,15 +113,25 @@ def _str_seq(expr: ast.AST | None, consts: dict[str, Any]) -> list[str] | None:
 
 
 def _pit_tables(expr: ast.AST | None, consts: dict[str, Any]) -> list[tuple[str, list[str]]] | None:
-    if isinstance(expr, ast.Name) and isinstance(consts.get(expr.id), list):
-        return list(consts[expr.id])
+    if isinstance(expr, ast.Name):
+        val = consts.get(expr.id)
+        return list(val) if type(val) is list and all(isinstance(p, tuple) and len(p) == 2 and isinstance(p[0], str) and isinstance(p[1], list) and all(isinstance(f, str) for f in p[1]) for p in val) else None
     if not isinstance(expr, (ast.List, ast.Tuple)):
         return None
     pairs = [(_const_str(i.elts[0], consts), _str_seq(i.elts[1], consts)) for i in expr.elts if isinstance(i, (ast.List, ast.Tuple)) and len(i.elts) == 2]
     return [(t, f) for t, f in pairs if t is not None and f is not None] if len(pairs) == len(expr.elts) and all(t is not None and f is not None for t, f in pairs) else None
 
 
-def _parse_static_sql(sql: str) -> tuple[list[str], dict[str, list[str]]]:
+def _filter_fields(expr: ast.AST | None, consts: dict[str, Any]) -> _FilterFields | None:
+    if isinstance(expr, ast.Name) and isinstance(consts.get(expr.id), _FilterFields):
+        return consts[expr.id]
+    if not isinstance(expr, (ast.List, ast.Tuple)):
+        return None
+    found = _FilterFields((_const_str(v, consts), it.lineno) for it in expr.elts if isinstance(it, ast.Dict) for k, v in zip(it.keys, it.values) if isinstance(k, ast.Constant) and k.value == "field")
+    return found or None
+
+
+def _parse_static_sql(sql: str) -> tuple[list[str], dict[str, list[str]], list[str]]:
     cleaned = _SQL_STR_RE.sub("''", _SQL_COMMENT_RE.sub(" ", sql))
     ctes = {m.group(1).lower() for m in _CTE_RE.finditer(cleaned)}
     tables, alias_map, schema_pairs = [], {}, set()
@@ -119,23 +150,33 @@ def _parse_static_sql(sql: str) -> tuple[list[str], dict[str, list[str]]]:
     for pfx, col in _QUAL_COL_RE.findall(cleaned):
         if (pfx.lower(), col.lower()) not in schema_pairs and (tgt := alias_map.get(pfx.lower())) and col.upper() not in _SQL_KW and col not in cols[tgt]:
             cols[tgt].append(col)
+    bare_cols, sel_aliases = [], set()
+    for clause in _SELECT_SLICE_RE.findall(cleaned):
+        for item in re.split(r",(?![^()]*\))", clause):
+            s = item.strip()
+            if m := _EXPLICIT_ALIAS_RE.search(s):
+                sel_aliases.add(m.group(1).lower())
+                expr = s[: m.start()].strip()
+            elif (m := _IMPLICIT_ALIAS_RE.match(s)) and m.group(2).upper() not in _SQL_KW and not _NON_ALIAS_END_RE.search(m.group(1).strip()):
+                sel_aliases.add(m.group(2).lower())
+                expr = m.group(1).strip()
+            else:
+                expr = s
+            if expr and expr != "*" and not expr.endswith(".*") and "." not in expr:
+                bare_cols.extend(t for t in _IDENT_RE.findall(expr) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t not in bare_cols)
+    for tail in _CLAUSE_TAIL_RE.findall(cleaned):
+        bare_cols.extend(t for t in _IDENT_RE.findall(_QUAL_COL_RE.sub(" ", tail)) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in bare_cols)
     if len(tables) == 1:
-        sole, sel_aliases = tables[0], {a.lower() for a in _SELECT_ALIAS_RE.findall(cleaned)}
-        for clause in _SELECT_SLICE_RE.findall(cleaned):
-            for item in re.split(r",(?![^()]*\))", clause):
-                expr = re.split(r"\bAS\b", item.strip(), maxsplit=1, flags=re.IGNORECASE)[0].strip()
-                if expr and expr != "*" and not expr.endswith(".*") and "." not in expr:
-                    cols[sole].extend(t for t in _IDENT_RE.findall(expr) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t not in cols[sole])
-        for tail in _CLAUSE_TAIL_RE.findall(cleaned):
-            cols[sole].extend(t for t in _IDENT_RE.findall(_QUAL_COL_RE.sub(" ", tail)) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in cols[sole])
-    return tables, dict(cols)
+        cols[tables[0]].extend(c for c in bare_cols if c not in cols[tables[0]])
+        return tables, dict(cols), []
+    return tables, dict(cols), bare_cols
 
 
 class _FactorFileAuditor:
     """Collects static dependency violations for one parsed Python module."""
 
     def __init__(self, rel_path: str, capability: CapabilityManifest) -> None:
-        self.rel_path, self.cap = rel_path, capability
+        self.rel_path, self.cap, self.class_has_out_freq, self.data_freq = rel_path, capability, False, "1d"
         self.missing_tables: set[str] = set()
         self.missing_fields: dict[str, set[str]] = defaultdict(set)
         self.evidence: list[EvidenceItem] = []
@@ -151,10 +192,14 @@ class _FactorFileAuditor:
         self._add(line, "dynamic_unresolved", detail)
 
     def _check_table(self, table: str, field: str | None, line: int, *, require_aux: bool = False) -> None:
-        qt = qualify_table_name(table)
-        if qt not in self.cap.tables or (require_aux and self.cap.aux_datasets and qt not in self.cap.aux_datasets):
+        raw_t = table.strip().strip(_QUOTE_CHARS)
+        qt = qualify_table_name(raw_t)
+        if qt not in self.cap.tables:
             self.missing_tables.add(qt)
             self._add(line, "missing_data", f"missing table {qt}")
+        elif require_aux and self.cap.aux_datasets and raw_t not in self.cap.aux_datasets:
+            self.missing_tables.add(qt)
+            self._add(line, "missing_data", f"aux dataset {raw_t!r} not registered in slot manifest (table {qt})")
         elif field is not None and field not in self.cap.tables[qt]:
             self.missing_fields[qt].add(field)
             self._add(line, "missing_data", f"missing field {qt}.{field}")
@@ -166,6 +211,14 @@ class _FactorFileAuditor:
         else:
             self.missing_fields["datasets.yaml"].add(feature)
             self._add(line, "missing_data", f"unqualified aux feature {feature!r}")
+
+    def _check_panel_col(self, col: str, line: int, assigned_cols: set[str]) -> None:
+        if "." in col:
+            self._check_feature(col, line, require_aux=True)
+        elif col not in self.cap.bar_columns and col not in assigned_cols:
+            bar_tbl = f"main.market_bars_{self.data_freq}"
+            self.missing_fields[bar_tbl if bar_tbl in self.cap.tables else "main.market_bars_1d"].add(col)
+            self._add(line, "missing_data", f"missing bar column {col!r}")
 
     def _check_pool(self, field: str, line: int, *, for_sort: bool = False) -> None:
         if field not in self.cap.pool_fields or (for_sort and field == "index_code"):
@@ -180,8 +233,8 @@ class _FactorFileAuditor:
             self.impl_notes.append(note)
             self._add(line, "missing_impl", note)
 
-    def _collect_bindings(self, stmts: list[ast.stmt], base_c: dict[str, Any], base_d: set[str]) -> tuple[dict[str, Any], set[str]]:
-        consts, dyn, seen, stack = dict(base_c), set(base_d), set(), list(reversed(stmts))
+    def _collect_bindings(self, stmts: list[ast.stmt], base_c: dict[str, Any], base_d: set[str], base_m: set[str] = frozenset()) -> tuple[dict[str, Any], set[str], set[str]]:
+        consts, dyn, masks, seen, stack = dict(base_c), set(base_d), set(base_m), set(), list(reversed(stmts))
         while stack:
             node = stack.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -195,25 +248,25 @@ class _FactorFileAuditor:
                     if isinstance(sub, list):
                         stack.extend(reversed(sub))
                 continue
-            if _dyn_str_frags(value) is not None:
+            if _is_mask_expr(value, masks):
                 for n in targets:
+                    masks.add(n)
+                    consts.pop(n, None)
+                    dyn.discard(n)
+                continue
+            resolved: Any = None if _dyn_str_frags(value) is not None else _const_str(value, consts)
+            for fn in (_str_seq, _pit_tables, _filter_fields):
+                if resolved is None and _dyn_str_frags(value) is None:
+                    resolved = fn(value, consts)
+            for n in targets:
+                if resolved is None or (n in seen and consts.get(n) != resolved):
                     dyn.add(n)
                     consts.pop(n, None)
-                continue
-            resolved: Any = _const_str(value, consts)
-            if resolved is None:
-                resolved = _str_seq(value, consts)
-            if resolved is None:
-                resolved = _pit_tables(value, consts)
-            if resolved is not None:
-                for n in targets:
-                    if n in seen and consts.get(n) != resolved:
-                        dyn.add(n)
-                        consts.pop(n, None)
-                    elif n not in dyn:
-                        consts[n] = resolved
-                    seen.add(n)
-        return consts, dyn
+                    masks.discard(n)
+                elif n not in dyn:
+                    consts[n] = resolved
+                seen.add(n)
+        return consts, dyn, masks
 
     def _resolve_arg(self, expr: ast.AST, consts: dict[str, Any], dyn: set[str], params: set[str], line: int, label: str, *, allow_param: bool = False) -> str | None:
         if (isinstance(expr, ast.Name) and expr.id in dyn) or _dyn_str_frags(expr) is not None:
@@ -233,7 +286,8 @@ class _FactorFileAuditor:
                 on_item(item, line)
 
     def _audit_class_attrs(self, cls: ast.ClassDef, consts: dict[str, Any]) -> None:
-        c_map, _ = self._collect_bindings(cls.body, consts, set())
+        c_map, _, _ = self._collect_bindings(cls.body, consts, set())
+        data_freq_decl: tuple[str, int] | None = None
         for s in cls.body:
             if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
                 attr, val, line = s.targets[0].id, s.value, s.lineno
@@ -244,8 +298,12 @@ class _FactorFileAuditor:
             if attr in ("DATA_FREQUENCY", "OUTPUT_FREQUENCY") and not (attr == "OUTPUT_FREQUENCY" and isinstance(val, ast.Constant) and val.value is None):
                 if (sv := _const_str(val, c_map)) is None:
                     self._dyn(line, f"non-constant {attr}")
+                elif attr == "DATA_FREQUENCY":
+                    data_freq_decl, self.data_freq = (sv, line), normalize_frequency(sv)
+                    self._check_freq(sv, line, is_output=False)
                 else:
-                    self._check_freq(sv, line, is_output=(attr == "OUTPUT_FREQUENCY"))
+                    self.class_has_out_freq = True
+                    self._check_freq(sv, line, is_output=True)
             elif attr == "AUX_FEATURES":
                 self._check_seq(val, c_map, line, "unresolved AUX_FEATURES", lambda f, ln: self._check_feature(f, ln, require_aux=True))
             elif attr == "PIT_FINANCIAL_TABLES":
@@ -255,27 +313,30 @@ class _FactorFileAuditor:
                     for tbl, fields in pit:
                         for fld in fields:
                             self._check_table(tbl, fld, line, require_aux=True)
+        if data_freq_decl is not None and not self.class_has_out_freq:
+            self._check_freq(data_freq_decl[0], data_freq_decl[1], is_output=True)
 
-    def _audit_call(self, call: ast.Call, consts: dict[str, Any], dyn: set[str], params: set[str]) -> None:
+    def _audit_call(self, call: ast.Call, consts: dict[str, Any], dyn: set[str], params: set[str], assigned_cols: set[str]) -> None:
         name = call.func.id if isinstance(call.func, ast.Name) else (call.func.attr if isinstance(call.func, ast.Attribute) else None)
         kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
         if name in _SQL_CALLS:
             arg = call.args[0] if call.args else kw.get("query") or kw.get("sql")
             if arg is not None and (sql := self._resolve_arg(arg, consts, dyn, params, call.lineno, f"dynamic SQL expression in {name}()")) is not None:
-                tables, cols = _parse_static_sql(sql)
+                tables, cols, bare = _parse_static_sql(sql)
                 for tbl in tables:
                     for col in (cols.get(tbl) or [None]) if tbl in self.cap.tables else [None]:
                         self._check_table(tbl, col, call.lineno)
+                if len(tables) > 1 and all(t in self.cap.tables for t in tables):
+                    for col in bare:
+                        if sum(1 for t in tables if col in self.cap.tables[t]) != 1:
+                            self._dyn(call.lineno, f"ambiguous or unknown unqualified SQL column {col!r}")
         elif name in ("_fetch_raw_data", "_fetch_raw_data_duckdb"):
             idx = 1 if name == "_fetch_raw_data_duckdb" else 3
             tbl_e = kw.get("table_name") or (call.args[idx] if len(call.args) > idx else None)
             tbl = "factor_data" if tbl_e is None else self._resolve_arg(tbl_e, consts, dyn, params, call.lineno, f"dynamic table_name in {name}()")
             f_e = call.args[0] if call.args else kw.get("fields")
             if tbl is not None:
-                if f_e is None:
-                    self._check_table(tbl, None, call.lineno)
-                else:
-                    self._check_seq(f_e, consts, call.lineno, f"unresolved fields in {name}()", lambda fld, ln: self._check_table(tbl, fld, ln))
+                self._check_table(tbl, None, call.lineno) if f_e is None else self._check_seq(f_e, consts, call.lineno, f"unresolved fields in {name}()", lambda fld, ln: self._check_table(tbl, fld, ln))
         elif name == "read_aux_features" and (fe := kw.get("features") or (call.args[1] if len(call.args) >= 2 else None)) is not None:
             self._check_seq(fe, consts, call.lineno, "unresolved features in read_aux_features()", lambda f, ln: self._check_feature(f, ln, require_aux=True))
         elif name == "read_pit_financial_events":
@@ -288,67 +349,78 @@ class _FactorFileAuditor:
             if (fld := self._resolve_arg(fe, consts, dyn, params, call.lineno, f"unresolved pool field in {name}()")) is not None:
                 self._check_pool(fld, call.lineno)
         elif name in ("UniverseDefinition", "__init__", "resolve_period_pools"):
-            if (se := kw.get("sort_by")) is not None and not (isinstance(se, ast.Constant) and se.value is None):
+            se = kw.get("sort_by") or (call.args[2] if name == "UniverseDefinition" and len(call.args) >= 3 else None)
+            if se is not None and not (isinstance(se, ast.Constant) and se.value is None):
                 if (fld := self._resolve_arg(se, consts, dyn, params, call.lineno, "unresolved sort_by in pool config", allow_param=True)) is not None:
                     self._check_pool(fld, call.lineno, for_sort=True)
-            for item in (e for fkw in ("stock_filters", "filters") if isinstance(fe := kw.get(fkw), (ast.List, ast.Tuple)) for e in fe.elts if isinstance(e, ast.Dict)):
-                for k, v in zip(item.keys, item.values):
-                    if isinstance(k, ast.Constant) and k.value == "field" and (fld := self._resolve_arg(v, consts, dyn, params, item.lineno, "unresolved pool filter field")) is not None:
-                        self._check_pool(fld, item.lineno)
+            for fe in (*(kw.get(k) for k in ("stock_filters", "filters")), *(call.args[:1] if name == "UniverseDefinition" else ())):
+                if fe is not None and (ff := _filter_fields(fe, consts)) is not None:
+                    for fld, ln in ff:
+                        self._check_pool(fld, ln) if fld is not None else self._dyn(ln, "unresolved pool filter field")
             if name == "__init__":
+                df_val, has_out = None, self.class_has_out_freq
                 for k_name, is_out in (("data_frequency", False), ("output_frequency", True)):
                     if (fe := kw.get(k_name)) is not None and not (isinstance(fe, ast.Constant) and fe.value is None):
                         if (val := self._resolve_arg(fe, consts, dyn, params, call.lineno, f"unresolved {k_name} in __init__()", allow_param=True)) is not None:
                             self._check_freq(val, call.lineno, is_output=is_out)
+                            df_val, has_out = (val, has_out) if not is_out else (df_val, True)
+                if df_val is not None and not has_out:
+                    self._check_freq(df_val, call.lineno, is_output=True)
                 for tkw in ("fundamental_table", "price_table"):
                     if (te := kw.get(tkw)) is not None and (val := self._resolve_arg(te, consts, dyn, params, call.lineno, f"unresolved {tkw} in __init__()", allow_param=True)) is not None:
                         self._check_table(val, None, call.lineno)
-        elif name == "build_native_daily_wide_panel" and (ce := call.args[2] if len(call.args) >= 3 else kw.get("columns")) is not None:
-            self._check_seq(ce, consts, call.lineno, "unresolved columns in build_native_daily_wide_panel()", self._check_bar_or_feature)
+        elif name == "build_native_daily_wide_panel" and (ce := kw.get("fields") or kw.get("columns") or (call.args[2] if len(call.args) >= 3 else None)) is not None:
+            self._check_seq(ce, consts, call.lineno, "unresolved fields in build_native_daily_wide_panel()", lambda c, ln: self._check_panel_col(c, ln, assigned_cols))
 
-    def _check_bar_or_feature(self, col: str, line: int) -> None:
-        if "." in col:
-            self._check_feature(col, line, require_aux=True)
-        elif col not in self.cap.bar_columns:
-            self.missing_fields["main.market_bars_1d"].add(col)
-            self._add(line, "missing_data", f"missing bar column {col!r}")
-
-    def _audit_body(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, base_c: dict[str, Any], base_d: set[str], data_aliases: set[str]) -> None:
+    def _audit_body(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, base_c: dict[str, Any], base_d: set[str], base_m: set[str], data_aliases: set[str]) -> None:
         consts, params, pos = dict(base_c), {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}, [*fn.args.posonlyargs, *fn.args.args]
         for arg, dflt in (*zip(pos[len(pos) - len(fn.args.defaults) :], fn.args.defaults), *zip(fn.args.kwonlyargs, fn.args.kw_defaults)):
             if dflt is not None and (val := _const_str(dflt, consts)) is not None:
                 consts[arg.arg] = val
-        consts, dyn, aliases = *self._collect_bindings(fn.body, consts, base_d), set(data_aliases)
-        for s in fn.body:
-            if isinstance(s, ast.Assign) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute) and isinstance(s.value.func.value, ast.Name) and s.value.func.value.id in aliases:
-                aliases.update(t.id for t in s.targets if isinstance(t, ast.Name))
+        consts, dyn, masks = self._collect_bindings(fn.body, consts, base_d, base_m)
+        aliases, assigned_cols, assigns = set(data_aliases), set(), [n for n in ast.walk(fn) if isinstance(n, ast.Assign)]
+        while True:
+            prev = len(aliases)
+            for node in assigns:
+                v = node.value
+                if (isinstance(v, ast.Name) and v.id in aliases) or (isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and isinstance(v.func.value, ast.Name) and v.func.value.id in aliases) or (isinstance(v, ast.Subscript) and isinstance(v.value, ast.Name) and v.value.id in aliases):
+                    aliases.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            if len(aliases) == prev:
+                break
+        for node in assigns:
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id in aliases and (ck := _const_str(t.slice, consts)) is not None:
+                    assigned_cols.add(ck)
         for node in ast.walk(fn):
             if (frags := _dyn_str_frags(node)) is not None and _SQL_HINT_RE.search(frags):
                 self._dyn(getattr(node, "lineno", 1), "dynamic SQL string construction")
-            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in aliases:
-                if _dyn_str_frags(node.slice) is not None or (isinstance(node.slice, ast.Name) and node.slice.id in dyn):
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name) and node.value.id in aliases and not (isinstance(node.slice, ast.Slice) or _is_mask_expr(node.slice, masks)):
+                if (key := _const_str(node.slice, consts)) is not None:
+                    self._check_panel_col(key, node.lineno, assigned_cols)
+                elif (seq := _str_seq(node.slice, consts)) is not None:
+                    for col in seq:
+                        self._check_panel_col(col, node.lineno, assigned_cols)
+                else:
                     self._dyn(node.lineno, f"dynamic column reference on {node.value.id}[...]")
-                elif (key := _const_str(node.slice, consts)) is not None and "." in key:
-                    self._check_feature(key, node.lineno, require_aux=True)
             if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and isinstance(node.func.value, ast.Name) and node.func.value.id in aliases and node.args and (key := _const_str(node.args[0], consts)) is not None and "." in key:
-                    self._check_feature(key, node.lineno, require_aux=True)
-                self._audit_call(node, consts, dyn, params)
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and isinstance(node.func.value, ast.Name) and node.func.value.id in aliases and node.args:
+                    self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {node.func.value.id}.get(...)")
+                self._audit_call(node, consts, dyn, params, assigned_cols)
 
     def audit_tree(self, tree: ast.Module) -> bool:
         classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and (any((isinstance(b, ast.Name) and b.id == "FactorBase") or (isinstance(b, ast.Attribute) and b.attr == "FactorBase") for b in n.bases) or any(isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name == "calculate_factor" for m in n.body))]
         if not classes:
             return False
-        mc, md = self._collect_bindings(tree.body, {}, set())
+        mc, md, mm = self._collect_bindings(tree.body, {}, set())
         for cls in classes:
             self._audit_class_attrs(cls, mc)
-            cc, cd = self._collect_bindings(cls.body, mc, md)
+            cc, cd, cm = self._collect_bindings(cls.body, mc, md, mm)
             for item in cls.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    self._audit_body(item, cc, cd, {item.args.args[1].arg} if item.name == "calculate_factor" and len(item.args.args) >= 2 else set())
+                    self._audit_body(item, cc, cd, cm, {item.args.args[1].arg} if item.name == "calculate_factor" and len(item.args.args) >= 2 else set())
         for item in tree.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self._audit_body(item, mc, md, set())
+                self._audit_body(item, mc, md, mm, set())
         return True
 
     def build_result(self, factor_id: str, module_name: str, source_sha256: str) -> dict[str, Any]:
@@ -359,12 +431,9 @@ class _FactorFileAuditor:
             return {**base, "verdict": "native", "reason": "", "missing_tables": [], "missing_fields": {}, "evidence": []}
         primary = next(c for c in _CATEGORY_PRIORITY if c in self.categories)
         df = {k: v for k, v in mf.items() if k != "universe"}
-        bodies = {
-            "dynamic_unresolved": "; ".join(dict.fromkeys(self.dyn_notes)) or "unresolved dynamic data dependency",
-            "missing_data": "; ".join(([f"tables={','.join(mt)}"] if mt else []) + ([f"fields={','.join(f'{t}.{c}' for t, cs in df.items() for c in cs)}"] if df else [])) or "missing required dataset",
-            "pool_dependency": "unsupported pool filter field(s): " + ",".join(sorted(self.pool_missing)),
-            "missing_impl": "; ".join(dict.fromkeys(self.impl_notes)) or "unsupported native factor contract",
-        }
+        tbl_part = [f"tables={','.join(mt)}"] if mt else []
+        fld_part = ["fields=" + ",".join(f"{t}.{c}" for t, cs in df.items() for c in cs)] if df else []
+        bodies = {"dynamic_unresolved": "; ".join(dict.fromkeys(self.dyn_notes)) or "unresolved dynamic data dependency", "missing_data": "; ".join(tbl_part + fld_part) or "missing required dataset", "pool_dependency": "unsupported pool filter field(s): " + ",".join(sorted(self.pool_missing)), "missing_impl": "; ".join(dict.fromkeys(self.impl_notes)) or "unsupported native factor contract"}
         return {**base, "verdict": "blocked", "reason": _clean_line(f"[{primary}] {bodies[primary]}"), "missing_tables": mt, "missing_fields": mf, "evidence": [e.to_dict() for e in ev]}
 
 

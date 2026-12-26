@@ -27,12 +27,16 @@ def normalize_frequency(value: str) -> str:
     return _FREQ_ALIASES.get(key := value.strip().lower(), key)
 
 
+_QUOTE_CHARS = "\"'"
+
+
 def qualify_table_name(table: str) -> str:
-    cleaned = table.strip().strip("\"'")
+    cleaned = table.strip().strip(_QUOTE_CHARS)
     if "." not in cleaned:
         return f"main.{cleaned}"
     schema, rel = cleaned.split(".", 1)
-    return f"{schema.strip().strip('\"')}.{rel.strip().strip('\"')}"
+    s_clean, r_clean = schema.strip().strip(_QUOTE_CHARS), rel.strip().strip(_QUOTE_CHARS)
+    return f"{s_clean}.{r_clean}"
 
 
 def _str_list(raw: Any, field: str) -> list[str]:
@@ -86,7 +90,7 @@ def load_capability(path: str | Path | None = None) -> CapabilityManifest:
         "supported_data_frequencies": sorted({normalize_frequency(f) for f in _str_list(raw.get("supported_data_frequencies"), "supported_data_frequencies")}),
         "supported_output_frequencies": sorted({normalize_frequency(f) for f in _str_list(raw.get("supported_output_frequencies"), "supported_output_frequencies")}),
         "bar_columns": _str_list(raw.get("bar_columns"), "bar_columns"), "pool_fields": _str_list(raw.get("pool_fields"), "pool_fields"),
-        "aux_datasets": sorted({qualify_table_name(t) for t in _str_list(raw.get("aux_datasets", []), "aux_datasets")}),
+        "aux_datasets": _str_list(raw.get("aux_datasets", []), "aux_datasets"),
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
     return CapabilityManifest(

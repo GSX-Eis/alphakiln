@@ -49,9 +49,8 @@ def test_capability_manifest_aligns_with_cn_equity_bars_schema_and_datasets() ->
         assert prefix.rstrip(".") in cap.reserved_namespaces
     for name, spec in ds_raw["datasets"].items():
         if spec.get("aux_read"):
-            qname = f"main.{spec['table']}"
-            assert qname in cap.aux_datasets
-            assert qname in cap.tables
+            assert spec["table"] in cap.aux_datasets
+            assert f"main.{spec['table']}" in cap.tables
 
 
 def test_capability_hash_is_deterministic_and_sensitive_to_changes(tmp_path: Path) -> None:
@@ -440,4 +439,194 @@ def test_sql_cte_join_and_init_passthrough_edge_cases(tmp_path: Path) -> None:
     )
     rec_arith, _ = scan_file(arith_ok, root_dir=tmp_path)
     assert rec_arith is not None and rec_arith["verdict"] == "native"
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P0/P1 regressions (Reviewer minimal snippets folded verbatim)
+# ---------------------------------------------------------------------------
+def test_factor_audit_imports_on_supported_python() -> None:
+    """R1 P0-1: CLI imports cleanly and has zero Python 3.11-incompatible f-string constructs."""
+    for py_path in sorted((ROOT / "tools" / "factor_audit").glob("*.py")):
+        src = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_path), feature_version=(3, 11))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FormattedValue):
+                seg = ast.get_source_segment(src, node.value) or ""
+                assert "\\" not in seg, f"Python 3.11 forbids backslash in f-string expr: {py_path}:{node.lineno}: {seg}"
+                assert not any(isinstance(sub, ast.JoinedStr) for sub in ast.walk(node.value)), (
+                    f"Avoid nested f-string for Python 3.11 compat: {py_path}:{node.lineno}: {seg}"
+                )
+    result = subprocess.run(
+        [sys.executable, "-m", "tools.factor_audit", "--help"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(("body", "line"), [
+    (
+        "q = 'SELECT close FROM main.market_bars_1d'\n"
+        "        q = data.attrs['sql']\n"
+        "        return self.db_connection.execute(q).fetchdf()",
+        5,
+    ),
+    ("return data[self.metric]", 3),
+    ("return data.get(f'equity_valuation_1d.{self.metric}')", 3),
+])
+def test_unresolved_dependency_blocks(tmp_path: Path, body: str, line: int) -> None:
+    """R1 P0-2: unresolved SQL rebinding and dynamic data[]/data.get() fail closed with line evidence."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n"
+        "    def calculate_factor(self, data):\n"
+        f"        {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert rec["reason"].startswith("[dynamic_unresolved]")
+    assert any(e["path"] == p.name and e["line"] == line for e in rec["evidence"])
+
+
+def test_invalid_pit_binding_does_not_abort_manifest(tmp_path: Path) -> None:
+    """R1 P0-3: malformed PIT_FINANCIAL_TABLES name binding fails closed without crashing scan_directory."""
+    (tmp_path / "bad.py").write_text(
+        "TABLES = ['fundamental_income_events']\n"
+        "class Sample(FactorBase):\n    PIT_FINANCIAL_TABLES = TABLES\n",
+        encoding="utf-8",
+    )
+    (record,) = scan_directory(tmp_path)["factors"]
+    assert record["verdict"] == "blocked"
+    assert record["reason"].startswith("[dynamic_unresolved]")
+    assert record["evidence"][0]["line"] == 3
+
+
+@pytest.mark.parametrize(("sql", "prefix", "table", "fields"), [
+    (
+        "SELECT close FROM main.market_bars_1d JOIN flow.equity_money_flow_1d"
+        " USING (instrument_id)",
+        "[missing_data]",
+        ["flow.equity_money_flow_1d"],
+        {},
+    ),
+    (
+        'SELECT v."ghost_metric" FROM main.equity_valuation_1d v',
+        "[missing_data]",
+        [],
+        {"main.equity_valuation_1d": ["ghost_metric"]},
+    ),
+    (
+        "SELECT ghost_metric FROM main.market_bars_1d b JOIN main.equity_valuation_1d v"
+        " USING (instrument_id)",
+        "[dynamic_unresolved]",
+        [],
+        {},
+    ),
+    ("SELECT close px FROM main.market_bars_1d", "", [], {}),
+])
+def test_sql_dependencies(tmp_path: Path, sql: str, prefix: str, table: list[str], fields: dict[str, list[str]]) -> None:
+    """R1 P1-1: SQL JOIN table, quoted qualified col, ambiguous multi-table bare col, and implicit alias."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        return self.db_connection.execute({sql!r}).fetchdf()\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p)
+    assert rec is not None
+    assert rec["verdict"] == ("blocked" if prefix else "native")
+    assert rec["reason"].startswith(prefix) if prefix else rec["reason"] == ""
+    assert rec["missing_tables"] == table
+    assert rec["missing_fields"] == fields
+
+
+@pytest.mark.parametrize("body", [
+    "return build_native_daily_wide_panel(self, data, fields=['ghost_metric'])",
+    "return data['ghost_metric']",
+    "frame = data\n        return frame['equity_valuation_1d.ghost_metric']",
+])
+def test_missing_native_panel_fields(tmp_path: Path, body: str) -> None:
+    """R1 P1-2: fields= kwarg, bare input bar columns, and simple frame=data aliases are checked."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert rec["reason"].startswith("[missing_data]")
+    assert any("ghost_metric" in fields for fields in rec["missing_fields"].values())
+
+
+def test_derived_panel_column_assignment_is_native(tmp_path: Path) -> None:
+    """R1 P1-2 companion: factor-derived column written onto data is not flagged as missing input."""
+    p = tmp_path / "derived.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        "        frame = data\n        frame['derived_col'] = frame['close'] * 2.0\n"
+        "        return frame['derived_col']\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p)
+    assert rec is not None and rec["verdict"] == "native"
+
+
+@pytest.mark.parametrize("body", [
+    "return UniverseDefinition((), 50, 'analyst_rating')",
+    (
+        "filters = [{'field': 'analyst_rating', 'operator': '>', 'value': 3}]\n"
+        "        return self.slot.universe.resolve_period_pools("
+        "self.start_date, self.end_date, filters=filters)"
+    ),
+])
+def test_pool_field_forms(tmp_path: Path, body: str) -> None:
+    """R1 P1-3: positional sort_by on UniverseDefinition and variable-bound dict filters are checked."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert rec["reason"].startswith("[pool_dependency]")
+    assert rec["missing_fields"] == {"universe": ["analyst_rating"]}
+
+
+@pytest.mark.parametrize("output", ["", "    OUTPUT_FREQUENCY = None\n"])
+def test_implicit_bar_output_is_blocked(tmp_path: Path, output: str) -> None:
+    """R1 P1-4: 5min input without explicit supported OUTPUT_FREQUENCY falls back to 5min and blocks."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    DATA_FREQUENCY = '5min'\n"
+        f"{output}    def calculate_factor(self, data):\n"
+        "        return data\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert rec["reason"].startswith("[missing_impl]")
+
+
+@pytest.mark.parametrize(("name", "verdict"), [
+    ("equity_valuation_1d.market_cap", "native"),
+    ("main.equity_valuation_1d.market_cap", "blocked"),
+])
+def test_aux_dataset_name_matches_slot_contract(tmp_path: Path, name: str, verdict: str) -> None:
+    """R1 P1-5: aux dataset names match datasets.yaml runtime contract while keeping schema-qualified table evidence."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n"
+        f"    AUX_FEATURES = ({name!r},)\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p)
+    assert rec is not None and rec["verdict"] == verdict
+    if verdict == "blocked":
+        assert rec["missing_tables"] == ["main.equity_valuation_1d"]
 
