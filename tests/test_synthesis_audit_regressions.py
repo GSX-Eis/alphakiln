@@ -506,3 +506,68 @@ def test_nere3335_cb3_small_scale_and_degenerate_intercept_preserve_sign_and_lp_
         X_nz, y_nz, sample_weight=w_nz * 100.0
     )
     np.testing.assert_allclose(m_w1.predict(X_nz), m_w2.predict(X_nz), atol=1e-10, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("X_rows", "y_vals"),
+    [
+        ([[0.0, 0.0, 0.0], [1.0, 15.0, -7.0], [-4.0, -15.0, 8.0]], [-2.0, 2.0, -2.0]),
+        ([[9.0, 15.0, -5.0], [-6.0, -3.0, 1.0], [3.0, 9.0, -3.0]], [2.0, 2.0, -2.0]),
+    ],
+    ids=["initial-solve", "mm-solve"],
+)
+def test_nere3335_r1_nonnegative_unregularized_quantile_handles_collinear_factors(
+    X_rows: list[list[float]], y_vals: list[float]
+) -> None:
+    """NERE-3335 R1 P0: rank-deficient collinear features with alpha=0, positive=True converge cleanly."""
+    from factor_synthesis.qlib_adapter import QuantileElasticNet
+
+    X = np.array(X_rows, dtype=np.float64)
+    y = np.array(y_vals, dtype=np.float64)
+    model = QuantileElasticNet(alpha=0.0, positive=True).fit(X, y)
+    assert np.isfinite(model.predict(X)).all()
+    assert (model.coef_ >= 0.0).all()
+
+
+@pytest.mark.parametrize("positive", [False, True], ids=["unconstrained", "positive"])
+def test_nere3335_r1_unregularized_quantile_preserves_informative_column(positive: bool) -> None:
+    """NERE-3335 R1 P1-1: column scaling prevents 1e15 nuisance column from truncating informative column."""
+    from factor_synthesis.qlib_adapter import QuantileElasticNet
+
+    X = np.array([[-1e15, 0.0], [-1e15, 1.0], [1e15, 0.0], [1e15, 1.0]])
+    y = np.array([0.0, 1.0, 0.0, 1.0])
+    model = QuantileElasticNet(alpha=0.0, quantile=0.8, positive=positive, max_irls_iter=200).fit(X, y)
+    np.testing.assert_allclose(model.predict(X), y, atol=1e-5, rtol=0.0)
+
+
+@pytest.mark.parametrize(
+    ("X_in", "y_in", "params"),
+    [
+        (np.zeros((3, 1)), [1.0, 2.0, np.inf], {}),
+        (np.array([[-1.0], [0.0], [1.0]]), [1.0, 2.0, 3.0], {"alpha": -1.0, "l1_ratio": 0.0}),
+        (np.array([[np.nan], [0.0], [1.0]]), [1.0, 2.0, 3.0], {"alpha": 0.0}),
+        (np.array([[-1.0], [0.0], [1.0]]), [1.0, 2.0, 3.0], {"alpha": 0.1, "l1_ratio": 1.5}),
+    ],
+    ids=["inf-y-zero-X", "neg-alpha-ridge", "nan-X-unreg", "invalid-l1-ratio"],
+)
+def test_nere3335_r1_quantile_fit_rejects_invalid_inputs_before_solver_selection(
+    X_in: np.ndarray, y_in: list[float], params: dict[str, float]
+) -> None:
+    """NERE-3335 R1 P1-2: invalid X/y/hyperparameters raise ValueError before degenerate/direct-WLS paths."""
+    from factor_synthesis.qlib_adapter import QuantileElasticNet
+
+    with pytest.raises(ValueError):
+        QuantileElasticNet(**params).fit(X_in, y_in)
+
+
+@pytest.mark.parametrize("positive", [False, True], ids=["unconstrained", "positive"])
+def test_nere3335_r1_pure_ridge_quantile_matches_hand_solution(positive: bool) -> None:
+    """NERE-3335 R1 P1-3: pure Ridge (alpha>0, l1_ratio=0) direct branch matches exact optimum 0.375."""
+    from factor_synthesis.qlib_adapter import QuantileElasticNet
+
+    X = np.array([[-1.0], [1.0]])
+    y = X[:, 0].copy()
+    model = QuantileElasticNet(alpha=1.0, l1_ratio=0.0, quantile=0.5, positive=positive).fit(X, y)
+    objective = -model.score(X, y) + 0.5 * float(np.dot(model.coef_, model.coef_))
+    np.testing.assert_allclose(model.coef_, [0.5], atol=1e-5, rtol=0.0)
+    assert objective == pytest.approx(0.375, abs=1e-6)

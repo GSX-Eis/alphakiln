@@ -25,7 +25,7 @@ import logging
 from typing import List, Optional, Sequence, Union
 
 import numpy as np
-from scipy.optimize import nnls
+from scipy.optimize import lsq_linear
 from sklearn.linear_model import ElasticNet
 
 logger = logging.getLogger(__name__)
@@ -119,7 +119,7 @@ def _smoothed_mm_objective(
     return data_term + reg_term
 
 
-def _smoothed_mm_kkt_satisfied(
+def _smoothed_mm_kkt_check(
     X: np.ndarray,
     y: np.ndarray,
     coef: np.ndarray,
@@ -134,21 +134,22 @@ def _smoothed_mm_kkt_satisfied(
     positive: bool,
     col_scales: np.ndarray,
     kkt_tol: float,
-) -> bool:
-    """Check first-order KKT optimality of the Huber-smoothed quantile objective."""
+) -> tuple[bool, float, np.ndarray]:
+    """Check first-order KKT optimality and return (is_optimal, g_b, g_coef)."""
     r = y - (X @ coef + intercept)
     d = np.maximum(np.abs(r), eps)
     dloss_dr = 0.5 * (r / d) + (tau - 0.5)
     w_dloss = (sw * dloss_dr) / sw_sum if sw is not None else dloss_dr / sw_sum
-    if abs(float(np.sum(w_dloss))) > kkt_tol:
-        return False
+    g_b = -float(np.sum(w_dloss))
     if coef.size == 0:
-        return True
+        return abs(g_b) <= kkt_tol, g_b, np.zeros(0, dtype=np.float64)
     g_coef = -(X.T @ w_dloss) + alpha * (1.0 - l1_ratio) * coef
+    if abs(g_b) > kkt_tol:
+        return False, g_b, g_coef
     alpha_l1 = alpha * l1_ratio
     if positive:
         if np.any(coef < -1e-12):
-            return False
+            return False, g_b, g_coef
         viol = np.where(
             coef > 0.0,
             np.abs(g_coef + alpha_l1),
@@ -164,7 +165,7 @@ def _smoothed_mm_kkt_satisfied(
                 np.maximum(np.abs(g_coef) - alpha_l1, 0.0),
             ),
         )
-    return bool(np.all(viol <= kkt_tol * col_scales))
+    return bool(np.all(viol <= kkt_tol * col_scales)), g_b, g_coef
 
 
 def _solve_weighted_ridge_subproblem(
@@ -174,23 +175,29 @@ def _solve_weighted_ridge_subproblem(
     l2_reg: float,
     positive: bool = False,
 ) -> tuple[np.ndarray, float]:
-    """Exact weighted least-squares / ridge solve when no L1 penalty applies."""
+    """Column-scaled weighted least-squares / ridge solve when no L1 penalty applies."""
     w_sum = float(np.sum(combined_w))
     x_mean = (combined_w @ X) / w_sum
     y_mean = float(np.sum(combined_w * y_tilde)) / w_sum
     sqrt_w = np.sqrt(combined_w / w_sum)
     Xw = (X - x_mean) * sqrt_w[:, None]
     yw = (y_tilde - y_mean) * sqrt_w
-    if l2_reg > 0.0:
-        n_features = X.shape[1]
-        A = np.vstack([Xw, np.sqrt(l2_reg) * np.eye(n_features, dtype=np.float64)])
-        b = np.concatenate([yw, np.zeros(n_features, dtype=np.float64)])
-    else:
-        A, b = Xw, yw
-    if positive:
-        coef, _ = nnls(A, b)
-    else:
-        coef, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+    col_norms = np.hypot(np.linalg.norm(Xw, axis=0), np.sqrt(max(l2_reg, 0.0)))
+    active = col_norms > 0.0
+    coef = np.zeros(X.shape[1], dtype=np.float64)
+    if np.any(active):
+        scales = col_norms[active]
+        Xw_scaled = Xw[:, active] / scales
+        if l2_reg > 0.0:
+            A = np.vstack([Xw_scaled, np.diag(np.sqrt(l2_reg) / scales)])
+            b = np.concatenate([yw, np.zeros(int(np.sum(active)), dtype=np.float64)])
+        else:
+            A, b = Xw_scaled, yw
+        if positive:
+            u = np.maximum(lsq_linear(A, b, bounds=(0.0, np.inf), tol=1e-12).x, 0.0)
+        else:
+            u, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+        coef[active] = u / scales
     return coef, float(y_mean - x_mean @ coef)
 
 
@@ -285,11 +292,44 @@ class QuantileElasticNet:
         Returns:
             self
         """
+        alpha_f = float(self.alpha)
+        l1_f = float(self.l1_ratio)
+        tau = float(self.quantile)
+        tol_f = float(self.tol)
+        irls_eps_f = float(self.irls_eps)
+        if not np.isfinite(alpha_f) or alpha_f < 0.0:
+            raise ValueError(f"alpha must be finite and non-negative, got {self.alpha}")
+        if not np.isfinite(l1_f) or not (0.0 <= l1_f <= 1.0):
+            raise ValueError(f"l1_ratio must be in [0, 1], got {self.l1_ratio}")
+        if not np.isfinite(tau) or not (0.0 < tau < 1.0):
+            raise ValueError(f"quantile must be in (0, 1), got {self.quantile}")
+        if not np.isfinite(tol_f) or tol_f < 0.0:
+            raise ValueError(f"tol must be finite and non-negative, got {self.tol}")
+        if not np.isfinite(irls_eps_f) or irls_eps_f <= 0.0:
+            raise ValueError(f"irls_eps must be finite and positive, got {self.irls_eps}")
+        if int(self.max_iter) < 1 or int(self.max_irls_iter) < 1:
+            raise ValueError("max_iter and max_irls_iter must be >= 1")
+
         X = np.asarray(X, dtype=np.float64)
-        y = np.asarray(y, dtype=np.float64).ravel()
+        if X.ndim != 2:
+            raise ValueError(f"X must be a 2-D array, got {X.ndim}-D")
         n_samples, n_features = X.shape
         if n_samples == 0:
             raise ValueError("X must contain at least one sample")
+        if not np.all(np.isfinite(X)):
+            raise ValueError("X contains NaN or infinite values")
+
+        y_arr = np.asarray(y, dtype=np.float64)
+        if y_arr.ndim == 2 and y_arr.shape[1] == 1:
+            y = y_arr.ravel()
+        elif y_arr.ndim == 1:
+            y = y_arr
+        else:
+            raise ValueError(f"y must be 1-D (or column vector), got shape {y_arr.shape}")
+        if y.shape[0] != n_samples:
+            raise ValueError(f"y length {y.shape[0]} does not match X rows {n_samples}")
+        if not np.all(np.isfinite(y)):
+            raise ValueError("y contains NaN or infinite values")
 
         sw: np.ndarray | None = None
         if sample_weight is not None:
@@ -306,7 +346,6 @@ class QuantileElasticNet:
         else:
             sw_sum = float(n_samples)
 
-        tau = self.quantile
         active_mask = (sw > 0.0) if sw is not None else np.ones(n_samples, dtype=bool)
         active_X = X[active_mask]
         active_y = y[active_mask]
@@ -331,21 +370,20 @@ class QuantileElasticNet:
 
         # Adapt smoothing floor to small target scales while keeping self.irls_eps
         # unchanged on normal-scale targets.
-        eps_floor = min(float(self.irls_eps), 1e-12)
-        eps_eff = max(min(float(self.irls_eps), 1e-4 * y_scale), eps_floor)
+        eps_floor = min(irls_eps_f, 1e-12)
+        eps_eff = max(min(irls_eps_f, 1e-4 * y_scale), eps_floor)
 
         # --- Step 0: warm-start with MSE solution + exact weighted quantile intercept ---
-        use_direct_wls = self.alpha == 0.0 or self.l1_ratio == 0.0
+        use_direct_wls = alpha_f == 0.0 or l1_f == 0.0
         if use_direct_wls:
             init_w = sw if sw is not None else np.ones(n_samples, dtype=np.float64)
             self.coef_, _ = _solve_weighted_ridge_subproblem(
-                X, y, init_w, float(self.alpha) * (1.0 - float(self.l1_ratio)),
-                positive=self.positive,
+                X, y, init_w, alpha_f * (1.0 - l1_f), positive=self.positive,
             )
         else:
             init_model = ElasticNet(
-                alpha=self.alpha,
-                l1_ratio=self.l1_ratio,
+                alpha=alpha_f,
+                l1_ratio=l1_f,
                 max_iter=self.max_iter,
                 positive=self.positive,
                 random_state=self.random_state,
@@ -355,11 +393,9 @@ class QuantileElasticNet:
         self.intercept_ = _weighted_quantile(y - X @ self.coef_, tau, sw)
 
         # --- Step 1: Hunter & Lange (2000) MM IRLS iterations ---
-        alpha_f = float(self.alpha)
-        l1_f = float(self.l1_ratio)
-        stop_tol = float(self.tol) * min(1.0, max(y_scale, eps_eff))
-        kkt_tol = max(float(self.tol), 1e-6)
-        inner_tol = max(min(float(self.tol), 1e-8), 1e-12)
+        stop_tol = tol_f * min(1.0, max(y_scale, eps_eff))
+        kkt_tol = max(tol_f, 1e-6)
+        inner_tol = max(min(tol_f, 1e-8), 1e-12)
 
         def _eval_obj(c: np.ndarray, b: float) -> float:
             return _smoothed_mm_objective(
@@ -462,14 +498,41 @@ class QuantileElasticNet:
             f_curr = f_mm
 
             if max(coef_change, intercept_change) <= stop_tol:
-                if _smoothed_mm_kkt_satisfied(
+                kkt_ok, g_b, g_coef = _smoothed_mm_kkt_check(
                     X, y, self.coef_, self.intercept_,
                     tau=tau, alpha=alpha_f, l1_ratio=l1_f, eps=eps_eff,
                     sw=sw, sw_sum=sw_sum,
                     positive=self.positive, col_scales=col_scales, kkt_tol=kkt_tol,
-                ) or (coef_change == 0.0 and intercept_change == 0.0):
+                )
+                if kkt_ok:
                     self.n_iter_irls_ = iteration
                     break
+                if coef_change == 0.0 and intercept_change == 0.0:
+                    # Controlled diagonal-scaled proximal-gradient recovery when stalled off KKT.
+                    inv_diag = 1.0 / (col_scales ** 2)
+                    alpha_l1 = alpha_f * l1_f
+                    recovered = False
+                    for lr in (1.0, 1e-1, 1e-2, 1e-4, 1e-6, 1e-9, 1e-12):
+                        z = self.coef_ - lr * (g_coef * inv_diag)
+                        thresh = lr * alpha_l1 * inv_diag
+                        if self.positive:
+                            c_try = np.maximum(z - thresh, 0.0)
+                        else:
+                            c_try = np.sign(z) * np.maximum(np.abs(z) - thresh, 0.0)
+                        i_try = self.intercept_ - lr * g_b
+                        f_try = _eval_obj(c_try, i_try)
+                        if f_try < f_curr:
+                            self.coef_ = c_try
+                            self.intercept_ = i_try
+                            f_curr = f_try
+                            theta0 = None
+                            theta1 = None
+                            recovered = True
+                            break
+                    if not recovered:
+                        self.n_iter_irls_ = iteration
+                        break
+                    continue
 
             # Monotone SQUAREM extrapolation (Varadhan & Roland 2008) with strict
             # smoothed-objective safeguard; skipped on the last iteration so the
