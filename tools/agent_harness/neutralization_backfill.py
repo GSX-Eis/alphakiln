@@ -32,29 +32,12 @@ from utils.market_factor import MarketFactorValueStore
 from utils.protected_paths import (
     collect_protected_readonly_paths,
     expand_db_sidecar_paths,
-    is_forbidden_volume_or_fs_root,
     paths_overlap,
     validate_output_path,
 )
 
 _FULL_UNIVERSE_POOLS = frozenset({"", "static", "all", "full"})
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _is_protected_path(path: Path) -> bool:
-    """Reject writes under ``state/``, exact mount roots, bindings, or protected env roots."""
-    try:
-        resolved = path.resolve()
-        if is_forbidden_volume_or_fs_root(path, resolved):
-            return True
-        if any("state" in candidate.parts for candidate in (path, resolved)):
-            return True
-        protected = collect_protected_readonly_paths(
-            repo_root=_REPO_ROOT, include_env=True, include_env_bindings=True,
-        )
-        return any(paths_overlap(resolved, item) for item in protected)
-    except (OSError, RuntimeError, ValueError):
-        return True
 
 
 @dataclass(frozen=True)
@@ -88,6 +71,7 @@ def _same_file_or_path(a: Path, b: Path) -> bool:
 
 def _validate_write_boundaries(
     results_db: Path, *, market_db: Path, store_root: Path, pub_root: Path | None = None,
+    mount_root: str | Path | None = None,
 ) -> Path:
     raw_results = Path(results_db).expanduser()
     resolved = _validate_db_target_path(raw_results)
@@ -105,7 +89,9 @@ def _validate_write_boundaries(
 
     def _assert_unprotected(raw_p: Path, res_p: Path, label: str, *, expect_dir: bool) -> None:
         try:
-            validate_output_path(raw_p, label=label, protected=protected, expect_dir=expect_dir)
+            validate_output_path(
+                raw_p, label=label, protected=protected, expect_dir=expect_dir, mount_root=mount_root,
+            )
         except ValueError as exc:
             raise BarEvaluationPreconditionError(f"{label} target is in a protected location: {exc}") from exc
         if any("state" in c.parts for c in (raw_p, res_p)):

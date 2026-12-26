@@ -12,7 +12,7 @@ from typing import Any
 import duckdb
 
 from tools.agent_harness.neutralization_backfill import (
-    _is_protected_path, _same_file_or_path, backfill_bar_neutralizations, resolve_factor_store,
+    _same_file_or_path, backfill_bar_neutralizations, resolve_factor_store,
 )
 from tools.agent_harness import runner
 from tools.agent_harness.handlers.time_series import _validate_bar_output_paths
@@ -60,13 +60,16 @@ def _path_views(path: Path) -> tuple[Path, ...]:
     return (res,) if entry == res else (res, entry)
 
 
-def _check_target(path: Path, label: str, *, expect_dir: bool, protected: tuple[Path, ...] = ()) -> None:
+def _check_target(
+    path: Path, label: str, *, expect_dir: bool, protected: tuple[Path, ...] = (),
+    mount_root: str | Path | None = None,
+) -> None:
     try:
-        validate_output_path(path, label=label, protected=protected, expect_dir=expect_dir)
+        validate_output_path(path, label=label, protected=protected, expect_dir=expect_dir, mount_root=mount_root)
     except ValueError as exc:
         raise BarEvaluationPreconditionError(f"{label} target is in a protected location: {exc}") from exc
     for v in (path, *_path_views(path)):
-        if _is_protected_path(v):
+        if any("state" in candidate.parts for candidate in (v, v.resolve())):
             raise BarEvaluationPreconditionError(f"{label} target is in a protected location: {v}")
     if (expect_dir and path.exists() and not path.is_dir()) or (not expect_dir and path.is_dir()):
         raise BarEvaluationPreconditionError(f"{label} has invalid path type: {path}")

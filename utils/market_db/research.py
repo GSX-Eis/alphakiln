@@ -46,26 +46,48 @@ def check_synthesis_market_outputs(
     directories: Sequence[Path] = (),
     cwd: Path | None = None,
     protected: Sequence[Path] = (),
+    mount_root: str | Path | None = None,
 ) -> None:
     """Check synthesis output files and namespaces before any producer can write."""
     from utils.output_paths import bind_output_defaults
-    from utils.protected_paths import is_forbidden_volume_or_fs_root
+    from utils.protected_paths import expand_db_sidecar_paths, validate_output_path, verify_mount_root
 
     cwd = cwd or Path.cwd()
-    protected_items = (*((source, market_db_sidecar_path(source)) if source is not None else ()), *protected)
+    source_items = expand_db_sidecar_paths(source) if source is not None else ()
+    protected_items = tuple(dict.fromkeys((*source_items, *protected)))
     protected_paths = {*protected_items, *(item.resolve() for item in protected_items)}
+    verified_mount: Path | None = verify_mount_root(mount_root, label="Output")[0] if mount_root is not None else None
 
     def check(raw_path: str | Path, *, tree: bool = False) -> Path:
-        path = cwd / Path(raw_path).expanduser()
-        target = path.resolve()
-        if is_forbidden_volume_or_fs_root(path, target):
-            raise ValueError(f"Output {path} must not target filesystem or volume root")
-        for item in protected_paths:
-            if (same_database(item, target) or item in target.parents
-                    or (tree and target in item.parents)):
-                raise ValueError(f"Output {path} overlaps the selected market database or its profile ({item})")
-        return target
+        raw = Path(raw_path).expanduser()
+        path = raw if raw.is_absolute() else (cwd / raw)
+        path_mount: Path | None = None
+        if verified_mount is not None:
+            try:
+                cand_res = path.resolve()
+                if cand_res == verified_mount or cand_res.is_relative_to(verified_mount):
+                    path_mount = verified_mount
+            except (OSError, RuntimeError):
+                path_mount = verified_mount
+        try:
+            return validate_output_path(
+                path,
+                label=f"Output {path}",
+                protected=protected_items,
+                expect_dir=True if tree else None,
+                mount_root=path_mount,
+            )
+        except ValueError as exc:
+            if source is not None and ("overlaps protected" in str(exc) or "symlink" in str(exc)):
+                raise ValueError(
+                    f"Output {path} overlaps the selected market database or its profile ({source}): {exc}"
+                ) from exc
+            raise
 
+    check(execution_dir, tree=True)
+    for directory in directories:
+        if directory:
+            check(directory, tree=True)
     for path in (*files, *(execution_dir / name for name in (
         "output_bindings.json", "resolved_output_paths.json", "benchmark_reports.json",
         "algorithm_model_evidence.json", "strategy_bundle_manifest.json",

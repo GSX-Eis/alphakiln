@@ -39,6 +39,7 @@ from utils.protected_paths import (
     assert_lstat_id,
     check_raw_parent_symlinks,
     collect_protected_readonly_paths,
+    external_volume_mount_root,
     extract_binding_protected_paths,
     is_forbidden_volume_or_fs_root,
     load_env_data_bindings,
@@ -46,6 +47,8 @@ from utils.protected_paths import (
     pin_directory_path,
     raw_output_root as _resolve_raw_output_root,
     supports_anchored_dir_fd,
+    validate_output_path,
+    verify_mount_root,
     write_bytes_anchored_with_ids,
 )
 
@@ -109,16 +112,12 @@ def _paths_overlap(target: Path, protected: Path) -> bool:
     return paths_overlap(target, protected)
 
 
-def _is_writable_output_dir(output: Path) -> bool:
+def _is_writable_output_dir(output: Path, *, mount_root: str | Path | None = None) -> bool:
     try:
-        abs_raw = output if output.is_absolute() else (Path.cwd() / output)
-        if is_forbidden_volume_or_fs_root(abs_raw, abs_raw.resolve()):
-            return False
-        check_raw_parent_symlinks(abs_raw, label="output_dir")
-        if any(_paths_overlap(output, p) for p in _protected_directories()):
-            return False
-        if output.exists() and not output.is_dir():
-            return False
+        validate_output_path(
+            output, label="output_dir", protected=_protected_directories(),
+            expect_dir=True, mount_root=mount_root,
+        )
         parent = next((p for p in (output, *output.parents) if p.exists()), None)
         return parent is not None and parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
     except _GateHandlerError:
@@ -379,7 +378,8 @@ def _precond(message: str, error_code: str) -> _GateHandlerError:
 
 
 def _assert_authorized_write_target(
-    target: Path, *, protected_inputs: Sequence[Path], forbidden_targets: Sequence[Path] = (), expected_target: _AuthorizedTarget | None = None,
+    target: Path, *, protected_inputs: Sequence[Path], forbidden_targets: Sequence[Path] = (),
+    expected_target: _AuthorizedTarget | None = None, mount_root: str | Path | None = None,
 ) -> _AuthorizedTarget:
     if "\x00" in str(target):
         raise _precond("Output path must not contain NUL bytes", "GATE_OUTPUT_PATH_INVALID")
@@ -401,6 +401,14 @@ def _assert_authorized_write_target(
             raise _precond(f"Output path targets protected database/state suffix: {raw_target}", "GATE_PROTECTED_PATH_CONFLICT")
         if any(_paths_overlap(resolved, item) for item in (*_protected_directories(), *protected_inputs, *forbidden_targets)):
             raise _precond(f"Output path overlaps protected path: {resolved}", "GATE_PROTECTED_PATH_CONFLICT")
+        eff_mount = mount_root if mount_root is not None else external_volume_mount_root(resolved)
+        if eff_mount is not None:
+            try:
+                mount_res, _ = verify_mount_root(eff_mount, label="output_path")
+                if resolved == mount_res or not resolved.is_relative_to(mount_res):
+                    raise ValueError(f"output_path must target a strict path inside external mount root {mount_res}: {resolved}")
+            except ValueError as exc:
+                raise _precond(str(exc), "GATE_PROTECTED_PATH_CONFLICT") from exc
         ancestor = next((p for p in resolved.parents if p.exists()), None)
         if ancestor is None or not ancestor.is_dir() or not os.access(ancestor, os.W_OK | os.X_OK):
             raise _precond(f"Output directory is unavailable: {resolved.parent}", "GATE_OUTPUT_PATH_INVALID")
@@ -422,8 +430,12 @@ def _assert_authorized_write_target(
 def _write_authorized_json(
     target: Path, payload: Mapping[str, Any], *, protected_inputs: Sequence[Path],
     forbidden_targets: Sequence[Path] = (), expected_target: _AuthorizedTarget | None = None,
+    mount_root: str | Path | None = None,
 ) -> tuple[_AuthorizedTarget, str]:
-    verified = _assert_authorized_write_target(target, protected_inputs=protected_inputs, forbidden_targets=forbidden_targets, expected_target=expected_target)
+    verified = _assert_authorized_write_target(
+        target, protected_inputs=protected_inputs, forbidden_targets=forbidden_targets,
+        expected_target=expected_target, mount_root=mount_root,
+    )
     encoded = (json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
     start_dir = expected_target.ancestor_path if expected_target is not None else verified.ancestor_path
     start_id = expected_target.ancestor_id if expected_target is not None else verified.ancestor_id
@@ -432,6 +444,7 @@ def _write_authorized_json(
         written, parent_id, new_file_id = write_bytes_anchored_with_ids(
             verified.raw_path, encoded, protected=all_protected, label="output_path",
             must_be_under=start_dir, expected_under_id=start_id, expected_file_id=verified.file_id,
+            mount_root=mount_root,
         )
     except ValueError as exc:
         if isinstance(exc.__cause__, OSError) and exc.__cause__.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EEXIST):
@@ -527,6 +540,11 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
             raise _precond(f"--output-root must not target filesystem or volume root: {resolved_root}", "GATE_PROTECTED_PATH_CONFLICT")
         if any(_paths_overlap(resolved_root, p) for p in _protected_directories()):
             raise _precond(f"--output-root overlaps protected path: {resolved_root}", "GATE_PROTECTED_PATH_CONFLICT")
+        if (eff_mount := external_volume_mount_root(resolved_root)) is not None:
+            try:
+                verify_mount_root(eff_mount, label="--output-root")
+            except ValueError as exc:
+                raise _precond(str(exc), "GATE_PROTECTED_PATH_CONFLICT") from exc
         output = runner._output_dir(action, resolved_root, "" if invalid_run_id else raw_run_id)
     except _GateHandlerError as exc:
         output = runner._output_dir(action, runner._default_output_root(), "")

@@ -45,6 +45,105 @@ def is_forbidden_volume_or_fs_root(raw_path: Path, resolved_path: Path | None = 
     return is_forbidden_exact_root(raw_path) or (resolved_path is not None and is_forbidden_exact_root(resolved_path))
 
 
+def external_volume_mount_root(path: Path) -> Path | None:
+    """Return the volume mount root when *path* targets a strict subdirectory under a macOS volume mount."""
+    norm = Path(os.path.normpath(str(path)))
+    parts = norm.parts
+    if len(parts) > 3 and parts[0] == "/" and parts[1] == "Volumes":
+        return Path("/", "Volumes", parts[2])
+    return None
+
+
+def _is_posix_non_volume_root(path: Path) -> bool:
+    norm = Path(os.path.normpath(str(path)))
+    parts = norm.parts
+    return norm.anchor == "/" and (len(parts) <= 1 or (len(parts) == 2 and parts[1] == "Volumes"))
+
+
+def _assert_mount_active(mount_path: Path, *, label: str) -> None:
+    ismount_fn = getattr(os.path, "ismount", None)
+    if not callable(ismount_fn):
+        raise ValueError(f"{label} mount detection unavailable (os.path.ismount missing)")
+    try:
+        mounted = ismount_fn(mount_path)
+    except (OSError, NotImplementedError, RuntimeError, ValueError, TypeError) as exc:
+        raise ValueError(f"{label} mount status unavailable for {mount_path}: {exc}") from exc
+    if mounted is not True:
+        raise ValueError(f"{label} external mount root is not mounted: {mount_path}")
+
+
+def _assert_mount_dir_stat(st: os.stat_result, path: Path, *, label: str) -> None:
+    anchor = Path(path.anchor) if path.anchor else None
+    is_link = stat.S_ISLNK(st.st_mode) if (anchor is not None and path == anchor) else is_link_stat(st)
+    if is_link or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{label} external mount root is a symlink or not a directory: {path}")
+
+
+def verify_mount_root(
+    mount_root: str | Path, *, expected_id: tuple[int, int] | None = None, label: str = "mount_root",
+) -> tuple[Path, tuple[int, int]]:
+    """Fail-closed check that *mount_root* exists, is actively mounted, and matches *expected_id*."""
+    expanded = _expand_user_checked(mount_root, f"{label} mount_root")
+    if ".." in expanded.parts:
+        raise ValueError(f"{label} mount_root must not contain '..' or NUL: {mount_root}")
+    abs_mount = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    if _is_posix_non_volume_root(abs_mount):
+        raise ValueError(f"{label} mount_root must target a concrete external mount root: {abs_mount}")
+    check_raw_parent_symlinks(abs_mount, label=f"{label} mount_root")
+    try:
+        raw_st = os.lstat(abs_mount)
+    except OSError as exc:
+        raise ValueError(f"{label} external mount root is missing or inaccessible: {abs_mount} ({exc})") from exc
+    _assert_mount_dir_stat(raw_st, abs_mount, label=label)
+    try:
+        resolved = abs_mount.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{label} external mount root cannot be resolved: {exc}") from exc
+    if _is_posix_non_volume_root(resolved):
+        raise ValueError(f"{label} mount_root must target a concrete external mount root: {resolved}")
+    _assert_mount_active(resolved, label=label)
+    try:
+        res_st = os.lstat(resolved)
+    except OSError as exc:
+        raise ValueError(f"{label} external mount root disappeared during verification: {resolved} ({exc})") from exc
+    _assert_mount_dir_stat(res_st, resolved, label=label)
+    mount_id = (res_st.st_dev, res_st.st_ino)
+    if (raw_st.st_dev, raw_st.st_ino) != mount_id or (expected_id is not None and mount_id != expected_id):
+        raise ValueError(f"{label} external mount root identity drifted: {resolved}")
+    return resolved, mount_id
+
+
+def _resolve_effective_mount(
+    resolved: Path, *, mount_root: str | Path | None,
+    expected_mount_id: tuple[int, int] | None, label: str, allow_equal: bool = False,
+) -> tuple[Path, tuple[int, int]] | None:
+    if expected_mount_id is not None and mount_root is None:
+        raise ValueError(f"{label} expected_mount_id requires mount_root")
+    eff_root: str | Path | None = mount_root if mount_root is not None else external_volume_mount_root(resolved)
+    if eff_root is None:
+        return None
+    mount_res, mount_id = verify_mount_root(eff_root, expected_id=expected_mount_id, label=label)
+    if not resolved.is_relative_to(mount_res) or (not allow_equal and resolved == mount_res):
+        raise ValueError(f"{label} must target a strict path inside external mount root {mount_res}: {resolved}")
+    return mount_res, mount_id
+
+
+def _reverify_open_mount_fd(
+    mount_fd: int, mount_res: Path, expected_mount_id: tuple[int, int], *, label: str,
+) -> None:
+    _assert_mount_active(mount_res, label=label)
+    try:
+        mst = os.fstat(mount_fd)
+    except OSError as exc:
+        raise ValueError(f"{label} external mount root handle became invalid: {mount_res} ({exc})") from exc
+    if not stat.S_ISDIR(mst.st_mode) or (mst.st_dev, mst.st_ino) != expected_mount_id:
+        raise ValueError(f"{label} external mount root identity drifted: {mount_res}")
+    try:
+        assert_lstat_id(mount_res, expected_mount_id, is_dir=True, label=f"{label} mount_root")
+    except OSError as exc:
+        raise ValueError(f"{label} external mount root disappeared: {mount_res} ({exc})") from exc
+
+
 def _has_db_suffix(path: Path) -> bool:
     return any(s.lower() in DB_FILE_SUFFIXES for s in path.suffixes)
 
@@ -231,11 +330,10 @@ def check_raw_parent_symlinks(abs_raw: Path, *, label: str) -> None:
             raise ValueError(f"{label} must not traverse a symlink: {anc}")
 
 
-def validate_output_path(
-    raw_path: str | Path, *, label: str = "output_path", protected: Sequence[Path] = (),
-    must_be_under: Path | None = None, expect_dir: bool | None = True,
+def _validate_output_path_base(
+    raw_path: str | Path, *, label: str, protected: Sequence[Path],
+    must_be_under: Path | None, expect_dir: bool | None,
 ) -> Path:
-    """Validate an output path using raw symlink inspection, exact root bans, and overlap checks."""
     expanded = _expand_user_checked(raw_path, label)
     if ".." in expanded.parts:
         raise ValueError(f"{label} must not contain '..' or NUL: {raw_path}")
@@ -262,10 +360,26 @@ def validate_output_path(
     return resolved
 
 
+def validate_output_path(
+    raw_path: str | Path, *, label: str = "output_path", protected: Sequence[Path] = (),
+    must_be_under: Path | None = None, expect_dir: bool | None = True,
+    mount_root: str | Path | None = None, expected_mount_id: tuple[int, int] | None = None,
+) -> Path:
+    """Validate an output path using raw symlink inspection, exact root bans, overlap, and mount checks."""
+    resolved = _validate_output_path_base(
+        raw_path, label=label, protected=protected, must_be_under=must_be_under, expect_dir=expect_dir,
+    )
+    _resolve_effective_mount(
+        resolved, mount_root=mount_root, expected_mount_id=expected_mount_id, label=label, allow_equal=False,
+    )
+    return resolved
+
+
 def _validate_anchored_dir_target(
     raw_dir: str | Path, *, protected: Sequence[Path], label: str,
-    must_be_under: Path | None, expected_under_id: tuple[int, int] | None, for_parent: bool,
-) -> Path:
+    must_be_under: Path | None, expected_under_id: tuple[int, int] | None,
+    mount_root: str | Path | None, expected_mount_id: tuple[int, int] | None, for_parent: bool,
+) -> tuple[Path, tuple[Path, tuple[int, int]] | None]:
     if expected_under_id is not None and must_be_under is None:
         raise ValueError(f"{label} expected_under_id requires must_be_under")
     if for_parent:
@@ -283,10 +397,14 @@ def _validate_anchored_dir_target(
         for prot in protected:
             if resolved.is_relative_to(prot.resolve()):
                 raise ValueError(f"{label} overlaps protected read-only path ({prot}): {resolved}")
-        return resolved
-    return validate_output_path(
-        raw_dir, label=label, protected=protected, must_be_under=must_be_under, expect_dir=True,
+    else:
+        resolved = _validate_output_path_base(
+            raw_dir, label=label, protected=protected, must_be_under=must_be_under, expect_dir=True,
+        )
+    mount_info = _resolve_effective_mount(
+        resolved, mount_root=mount_root, expected_mount_id=expected_mount_id, label=label, allow_equal=for_parent,
     )
+    return resolved, mount_info
 
 
 def _open_regular_path(path: Path, *, protected_ids: set[tuple[int, int]], label: str) -> tuple[int, tuple[int, int], os.stat_result]:
@@ -320,44 +438,73 @@ def assert_lstat_id(
 def ensure_dir_identity_path(
     raw_dir: str | Path, *, protected: Sequence[Path] = (), label: str = "output_dir",
     must_be_under: Path | None = None, expected_under_id: tuple[int, int] | None = None,
+    mount_root: str | Path | None = None, expected_mount_id: tuple[int, int] | None = None,
     create: bool = False, for_parent: bool = False,
 ) -> tuple[Path, tuple[int, int]]:
     """Non-``dir_fd`` counterpart of :func:`open_anchored_dir`: walk components with lstat and identity checks."""
-    resolved = _validate_anchored_dir_target(
+    resolved, mount_info = _validate_anchored_dir_target(
         raw_dir, protected=protected, label=label,
-        must_be_under=must_be_under, expected_under_id=expected_under_id, for_parent=for_parent,
+        must_be_under=must_be_under, expected_under_id=expected_under_id,
+        mount_root=mount_root, expected_mount_id=expected_mount_id, for_parent=for_parent,
     )
     protected_ids = _protected_stat_ids(protected, label)
     must_res = must_be_under.resolve() if must_be_under is not None else None
     must_parts = must_res.parts if must_res is not None else None
     must_id = expected_under_id if expected_under_id is not None else (_stat_id(must_res) if must_res is not None else None)
+    mount_res, mount_id = mount_info if mount_info is not None else (None, None)
+    mount_parts = mount_res.parts if mount_res is not None else None
     try:
-        cur = Path(resolved.anchor)
-        ast = os.lstat(cur)
-        if stat.S_ISLNK(ast.st_mode) or not stat.S_ISDIR(ast.st_mode):
-            raise ValueError(f"{label} filesystem anchor is not a directory: {cur}")
-        cur_id, walked, matched = (ast.st_dev, ast.st_ino), (resolved.anchor,), False
-        if must_parts == walked:
-            if must_id is not None and cur_id != must_id: raise ValueError(f"{label} base directory identity drifted: {must_res}")
-            matched = True
-        for part in resolved.parts[1:]:
-            cur, walked = cur / part, (*walked, part)
-            try: st = os.lstat(cur)
-            except FileNotFoundError:
-                if not create or (expected_under_id is not None and not matched): raise
-                try: os.mkdir(cur, 0o755)
-                except FileExistsError: pass
-                st = os.lstat(cur)
-            if is_link_stat(st) or not stat.S_ISDIR(st.st_mode):
-                raise ValueError(f"{label} component is a symlink or not a directory: {cur}")
-            cur_id = (st.st_dev, st.st_ino)
-            if cur_id in protected_ids: raise ValueError(f"{label} traversed protected directory identity: {cur}")
+        with ExitStack() as stack:
+            verify_mount: Callable[[], None] | None = None
+            cur = Path(resolved.anchor)
+            ast = os.lstat(cur)
+            if stat.S_ISLNK(ast.st_mode) or not stat.S_ISDIR(ast.st_mode):
+                raise ValueError(f"{label} filesystem anchor is not a directory: {cur}")
+            cur_id, walked, matched, mount_matched = (ast.st_dev, ast.st_ino), (resolved.anchor,), False, False
             if must_parts == walked:
                 if must_id is not None and cur_id != must_id: raise ValueError(f"{label} base directory identity drifted: {must_res}")
                 matched = True
-        if must_parts is not None and not matched:
-            raise ValueError(f"{label} did not stay anchored under {must_res}: {resolved}")
-        return resolved, cur_id
+            if mount_parts == walked and mount_res is not None and mount_id is not None:
+                if cur_id != mount_id: raise ValueError(f"{label} external mount root identity drifted: {mount_res}")
+                _assert_mount_active(mount_res, label=label)
+                _, verify_mount = stack.enter_context(pin_directory_path(mount_res, mount_id, label=f"{label} mount_root"))
+                mount_matched = True
+            for part in resolved.parts[1:]:
+                cur, walked = cur / part, (*walked, part)
+                try: st = os.lstat(cur)
+                except FileNotFoundError:
+                    if not create or (expected_under_id is not None and not matched) or (mount_parts is not None and not mount_matched):
+                        raise
+                    if mount_res is not None and mount_id is not None:
+                        _assert_mount_active(mount_res, label=label)
+                        if verify_mount is not None: verify_mount()
+                        if cur_id[0] != mount_id[0]:
+                            raise ValueError(f"{label} parent directory drifted off external mount root: {mount_res}")
+                    try: os.mkdir(cur, 0o755)
+                    except FileExistsError: pass
+                    st = os.lstat(cur)
+                if is_link_stat(st) or not stat.S_ISDIR(st.st_mode):
+                    raise ValueError(f"{label} component is a symlink or not a directory: {cur}")
+                cur_id = (st.st_dev, st.st_ino)
+                if cur_id in protected_ids: raise ValueError(f"{label} traversed protected directory identity: {cur}")
+                if must_parts == walked:
+                    if must_id is not None and cur_id != must_id: raise ValueError(f"{label} base directory identity drifted: {must_res}")
+                    matched = True
+                if mount_parts == walked and mount_res is not None and mount_id is not None:
+                    if cur_id != mount_id: raise ValueError(f"{label} external mount root identity drifted: {mount_res}")
+                    _assert_mount_active(mount_res, label=label)
+                    _, verify_mount = stack.enter_context(pin_directory_path(mount_res, mount_id, label=f"{label} mount_root"))
+                    mount_matched = True
+            if must_parts is not None and not matched:
+                raise ValueError(f"{label} did not stay anchored under {must_res}: {resolved}")
+            if mount_res is not None and mount_id is not None:
+                if not mount_matched or verify_mount is None:
+                    raise ValueError(f"{label} did not stay anchored under external mount root {mount_res}: {resolved}")
+                _assert_mount_active(mount_res, label=label)
+                verify_mount()
+                if cur_id[0] != mount_id[0]:
+                    raise ValueError(f"{label} target directory drifted off external mount root: {mount_res}")
+            return resolved, cur_id
     except OSError as exc:
         raise ValueError(f"{label} anchored directory open failed: {exc}") from exc
 
@@ -512,35 +659,56 @@ def verify_file_digest_path(
 def open_anchored_dir(
     raw_dir: str | Path, *, protected: Sequence[Path] = (), label: str = "output_dir",
     must_be_under: Path | None = None, expected_under_id: tuple[int, int] | None = None,
+    mount_root: str | Path | None = None, expected_mount_id: tuple[int, int] | None = None,
     create: bool = False, for_parent: bool = False,
 ) -> Iterator[tuple[int, Path, tuple[int, int]]]:
     """Validate *raw_dir* and walk from filesystem anchor with ``O_DIRECTORY|O_NOFOLLOW`` (fail-closed)."""
     require_anchored_io(label)
-    resolved = _validate_anchored_dir_target(
+    resolved, mount_info = _validate_anchored_dir_target(
         raw_dir, protected=protected, label=label,
-        must_be_under=must_be_under, expected_under_id=expected_under_id, for_parent=for_parent,
+        must_be_under=must_be_under, expected_under_id=expected_under_id,
+        mount_root=mount_root, expected_mount_id=expected_mount_id, for_parent=for_parent,
     )
     protected_ids = _protected_stat_ids(protected, label)
     must_under_res = must_be_under.resolve() if must_be_under is not None else None
     must_under_parts = must_under_res.parts if must_under_res is not None else None
     must_under_id = expected_under_id if expected_under_id is not None else (_stat_id(must_under_res) if must_under_res is not None else None)
+    mount_res, mount_id = mount_info if mount_info is not None else (None, None)
+    mount_parts = mount_res.parts if mount_res is not None else None
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     cur_fd: int | None = None
+    mount_fd: int | None = None
     try:
         cur_fd = os.open(resolved.anchor, dir_flags)
         walked_parts: tuple[str, ...] = (resolved.anchor,)
         anchor_matched = False
+        mount_matched = False
         if must_under_parts == walked_parts:
             ast = os.fstat(cur_fd)
             if must_under_id is not None and (ast.st_dev, ast.st_ino) != must_under_id:
                 raise ValueError(f"{label} base directory identity drifted: {must_under_res}")
             anchor_matched = True
+        if mount_parts == walked_parts and mount_res is not None and mount_id is not None:
+            ast = os.fstat(cur_fd)
+            if (ast.st_dev, ast.st_ino) != mount_id:
+                raise ValueError(f"{label} external mount root identity drifted: {mount_res}")
+            mount_fd = os.dup(cur_fd)
+            _reverify_open_mount_fd(mount_fd, mount_res, mount_id, label=label)
+            mount_matched = True
         for part in resolved.parts[1:]:
             try:
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
-                if not create or (expected_under_id is not None and not anchor_matched):
+                if (
+                    not create
+                    or (expected_under_id is not None and not anchor_matched)
+                    or (mount_parts is not None and not mount_matched)
+                ):
                     raise
+                if mount_fd is not None and mount_res is not None and mount_id is not None:
+                    _reverify_open_mount_fd(mount_fd, mount_res, mount_id, label=label)
+                    if os.fstat(cur_fd).st_dev != mount_id[0]:
+                        raise ValueError(f"{label} parent directory drifted off external mount root: {mount_res}")
                 try:
                     os.mkdir(part, 0o755, dir_fd=cur_fd)
                 except FileExistsError:
@@ -557,13 +725,27 @@ def open_anchored_dir(
                 if must_under_id is not None and cur_id != must_under_id:
                     raise ValueError(f"{label} base directory identity drifted: {must_under_res}")
                 anchor_matched = True
+            if mount_parts == walked_parts and mount_res is not None and mount_id is not None:
+                if cur_id != mount_id:
+                    raise ValueError(f"{label} external mount root identity drifted: {mount_res}")
+                mount_fd = os.dup(cur_fd)
+                _reverify_open_mount_fd(mount_fd, mount_res, mount_id, label=label)
+                mount_matched = True
         if must_under_parts is not None and not anchor_matched:
             raise ValueError(f"{label} did not stay anchored under {must_under_res}: {resolved}")
         st = os.fstat(cur_fd)
+        if mount_res is not None and mount_id is not None:
+            if not mount_matched or mount_fd is None:
+                raise ValueError(f"{label} did not stay anchored under external mount root {mount_res}: {resolved}")
+            _reverify_open_mount_fd(mount_fd, mount_res, mount_id, label=label)
+            if st.st_dev != mount_id[0]:
+                raise ValueError(f"{label} target directory drifted off external mount root: {mount_res}")
         yield cur_fd, resolved, (st.st_dev, st.st_ino)
     except OSError as exc:
         raise ValueError(f"{label} anchored directory open failed: {exc}") from exc
     finally:
+        if mount_fd is not None:
+            os.close(mount_fd)
         if cur_fd is not None:
             os.close(cur_fd)
 
@@ -962,17 +1144,30 @@ def cleanup_owned_tree_path(
 def safe_cleanup_owned_dir(
     target_dir: Path, *, controlled_root: Path, protected: Sequence[Path],
     allowed_filenames: frozenset[str], label: str = "cleanup_dir",
+    mount_root: str | Path | None = None, expected_mount_id: tuple[int, int] | None = None,
 ) -> None:
     """Remove an owned flat artifact directory anchored under *controlled_root* (``dir_fd`` on POSIX, pinned fallback otherwise)."""
-    root_res = validate_output_path(controlled_root, label=f"{label}_root", protected=protected, expect_dir=True)
-    target_res = validate_output_path(target_dir, label=label, protected=protected, must_be_under=root_res, expect_dir=True)
+    root_res = validate_output_path(
+        controlled_root, label=f"{label}_root", protected=protected, expect_dir=True,
+        mount_root=mount_root, expected_mount_id=expected_mount_id,
+    )
+    target_res = validate_output_path(
+        target_dir, label=label, protected=protected, must_be_under=root_res, expect_dir=True,
+        mount_root=mount_root, expected_mount_id=expected_mount_id,
+    )
     if target_res == root_res: raise ValueError(f"{label} must be a strict subdirectory of {root_res}")
     if not os.path.lexists(target_res): return
     if supports_anchored_dir_fd():
-        with open_anchored_dir(target_res.parent, protected=protected, label=f"{label}_parent", must_be_under=root_res, create=False, for_parent=True) as (parent_fd, _, _):
+        with open_anchored_dir(
+            target_res.parent, protected=protected, label=f"{label}_parent", must_be_under=root_res,
+            mount_root=mount_root, expected_mount_id=expected_mount_id, create=False, for_parent=True,
+        ) as (parent_fd, _, _):
             cleanup_owned_tree_at(parent_fd, target_res.name, allowed_relpaths=allowed_filenames, protected=protected, label=label)
         return
-    _, parent_id = ensure_dir_identity_path(target_res.parent, protected=protected, label=f"{label}_parent", must_be_under=root_res, create=False, for_parent=True)
+    _, parent_id = ensure_dir_identity_path(
+        target_res.parent, protected=protected, label=f"{label}_parent", must_be_under=root_res,
+        mount_root=mount_root, expected_mount_id=expected_mount_id, create=False, for_parent=True,
+    )
     cleanup_owned_tree_path(target_res, allowed_relpaths=allowed_filenames, protected=protected, label=label, expected_parent_id=parent_id)
 
 
@@ -982,15 +1177,23 @@ _UNSET_FILE_ID: Any = object()
 def _write_bytes_no_dir_fd(
     raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
     label: str, must_be_under: Path | None, expected_under_id: tuple[int, int] | None,
+    mount_root: str | Path | None = None, expected_mount_id: tuple[int, int] | None = None,
     expected_file_id: Any = _UNSET_FILE_ID,
 ) -> tuple[Path, tuple[int, int], tuple[int, int]]:
     if expected_under_id is not None and must_be_under is None:
         raise ValueError(f"{label} expected_under_id requires must_be_under")
-    resolved = validate_output_path(raw_target, label=label, protected=protected, must_be_under=must_be_under, expect_dir=False)
+    resolved = _validate_output_path_base(
+        raw_target, label=label, protected=protected, must_be_under=must_be_under, expect_dir=False,
+    )
+    mount_info = _resolve_effective_mount(
+        resolved, mount_root=mount_root, expected_mount_id=expected_mount_id, label=label, allow_equal=False,
+    )
+    mount_res, mount_id = mount_info if mount_info is not None else (None, None)
     protected_ids, must_res = _protected_stat_ids(protected, label), (must_be_under.resolve() if must_be_under is not None else None)
     parent_res, parent_id = ensure_dir_identity_path(
         resolved.parent, protected=protected, label=f"{label}_parent",
-        must_be_under=must_be_under, expected_under_id=expected_under_id, create=True, for_parent=True,
+        must_be_under=must_be_under, expected_under_id=expected_under_id,
+        mount_root=mount_res, expected_mount_id=mount_id, create=True, for_parent=True,
     )
     target_path, tmp_path = parent_res / resolved.name, parent_res / f".{resolved.stem}-{os.getpid()}-{secrets.token_hex(6)}.tmp"
 
@@ -1006,6 +1209,9 @@ def _write_bytes_no_dir_fd(
         verify_base: Callable[[], None] | None = None
         if must_res is not None and must_res != parent_res:
             _, verify_base = stack.enter_context(pin_directory_path(must_res, expected_under_id, label=f"{label} base directory", protected_ids=protected_ids))
+        verify_mount: Callable[[], None] | None = None
+        if mount_res is not None and mount_id is not None and mount_res != parent_res:
+            _, verify_mount = stack.enter_context(pin_directory_path(mount_res, mount_id, label=f"{label} mount_root"))
         _, verify_parent = stack.enter_context(pin_directory_path(parent_res, parent_id, label=f"{label} parent", protected_ids=protected_ids))
         try:
             _check_leaf()
@@ -1015,6 +1221,9 @@ def _write_bytes_no_dir_fd(
         try:
             verify_parent()
             if verify_base is not None: verify_base()
+            if mount_res is not None:
+                _assert_mount_active(mount_res, label=label)
+                if verify_mount is not None: verify_mount()
             assert_lstat_id(tmp_path, tmp_id, is_dir=False, label=f"{label} staged temp file")
             _check_leaf()
             os.replace(tmp_path, target_path)
@@ -1038,6 +1247,7 @@ def write_bytes_anchored_with_ids(
     raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
     label: str = "output_file", must_be_under: Path | None = None,
     expected_under_id: tuple[int, int] | None = None,
+    mount_root: str | Path | None = None, expected_mount_id: tuple[int, int] | None = None,
     expected_file_id: Any = _UNSET_FILE_ID,
 ) -> tuple[Path, tuple[int, int], tuple[int, int]]:
     """Atomically write *data* via anchored I/O and return ``(resolved_path, parent_id, committed_file_id)``."""
@@ -1045,16 +1255,24 @@ def write_bytes_anchored_with_ids(
         return _write_bytes_no_dir_fd(
             raw_target, data, protected=protected, label=label,
             must_be_under=must_be_under, expected_under_id=expected_under_id,
+            mount_root=mount_root, expected_mount_id=expected_mount_id,
             expected_file_id=expected_file_id,
         )
     if expected_under_id is not None and must_be_under is None:
         raise ValueError(f"{label} expected_under_id requires must_be_under")
-    resolved = validate_output_path(raw_target, label=label, protected=protected, must_be_under=must_be_under, expect_dir=False)
+    resolved = _validate_output_path_base(
+        raw_target, label=label, protected=protected, must_be_under=must_be_under, expect_dir=False,
+    )
+    mount_info = _resolve_effective_mount(
+        resolved, mount_root=mount_root, expected_mount_id=expected_mount_id, label=label, allow_equal=False,
+    )
+    mount_res, mount_id = mount_info if mount_info is not None else (None, None)
     protected_ids = _protected_stat_ids(protected, label)
     tmp_name = f".{resolved.stem}-{os.getpid()}-{secrets.token_hex(6)}.tmp"
     with open_anchored_dir(
         resolved.parent, protected=protected, label=f"{label}_parent",
-        must_be_under=must_be_under, expected_under_id=expected_under_id, create=True, for_parent=True,
+        must_be_under=must_be_under, expected_under_id=expected_under_id,
+        mount_root=mount_res, expected_mount_id=mount_id, create=True, for_parent=True,
     ) as (cur_fd, _, parent_id):
         def _check_leaf_at() -> None:
             try:
@@ -1072,6 +1290,8 @@ def write_bytes_anchored_with_ids(
         _check_leaf_at()
         tmp_id = write_file_at(cur_fd, tmp_name, data, mode=0o600, label=label)
         try:
+            if mount_res is not None and mount_id is not None:
+                verify_mount_root(mount_res, expected_id=mount_id, label=label)
             tst = os.stat(tmp_name, dir_fd=cur_fd, follow_symlinks=False)
             if not stat.S_ISREG(tst.st_mode) or (tst.st_dev, tst.st_ino) != tmp_id:
                 raise ValueError(f"{label} staged temp file drifted before rename; left {tmp_name!r} untouched")
@@ -1099,11 +1319,13 @@ def write_bytes_anchored(
     raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
     label: str = "output_file", must_be_under: Path | None = None,
     expected_under_id: tuple[int, int] | None = None,
+    mount_root: str | Path | None = None, expected_mount_id: tuple[int, int] | None = None,
     expected_file_id: Any = _UNSET_FILE_ID,
 ) -> Path:
     """Atomically write *data* anchored via ``dir_fd`` on POSIX or identity-checked atomic replace otherwise."""
     return write_bytes_anchored_with_ids(
         raw_target, data, protected=protected, label=label,
         must_be_under=must_be_under, expected_under_id=expected_under_id,
+        mount_root=mount_root, expected_mount_id=expected_mount_id,
         expected_file_id=expected_file_id,
     )[0]

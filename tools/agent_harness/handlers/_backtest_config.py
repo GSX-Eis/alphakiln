@@ -146,9 +146,13 @@ def _raw_output_root(raw: str) -> Path:
 
 
 def _validate_output_path(
-    raw_path: str | Path, *, label: str, protected: Sequence[Path], must_be_under: Path | None = None, expect_dir: bool = True,
+    raw_path: str | Path, *, label: str, protected: Sequence[Path], must_be_under: Path | None = None,
+    expect_dir: bool = True, mount_root: str | Path | None = None,
 ) -> Path:
-    return validate_output_path(raw_path, label=label, protected=protected, must_be_under=must_be_under, expect_dir=expect_dir)
+    return validate_output_path(
+        raw_path, label=label, protected=protected, must_be_under=must_be_under,
+        expect_dir=expect_dir, mount_root=mount_root,
+    )
 
 
 def _collect_market_db_readonly_paths(db_ref: Any, data_bindings: Mapping[str, Any] | None) -> tuple[Path, ...]:
