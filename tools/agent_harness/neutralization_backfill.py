@@ -32,7 +32,6 @@ from utils.market_factor import MarketFactorValueStore
 from utils.protected_paths import (
     capture_mount_root,
     collect_protected_readonly_paths,
-    ensure_anchored_dir,
     expand_db_sidecar_paths,
     paths_overlap,
     validate_output_path,
@@ -621,10 +620,6 @@ def backfill_bar_neutralizations(
                 continue
             pub_dir = attempt_root / f"{target.factor_id}_{target.factor_identity_hash[:12]}"
             pub_m_root, pub_m_id = pub_mount if pub_mount is not None else (None, None)
-            ensure_anchored_dir(
-                pub_dir, protected=write_protected, label="publication_dir",
-                mount_root=pub_m_root, expected_mount_id=pub_m_id,
-            )
             if pub_m_root is not None:
                 verify_mount_root(pub_m_root, expected_id=pub_m_id, label="publication_dir")
             publish_legacy_daily_evaluation_variants(
@@ -636,17 +631,15 @@ def backfill_bar_neutralizations(
                 bootstrap=bootstrap, hac_lag=hac_lag, direction=direction, standardization=standardization,
                 calibration_scenario=calibration_scenario, trial_selection=trial_selection,
                 return_legacy_results=False,
+                mount_root=pub_m_root, expected_mount_id=pub_m_id, protected=write_protected,
             )
             mode_by_hash = _map_publication_modes(pub_dir)
             res_m_root, res_m_id = results_mount if results_mount is not None else (None, None)
             if res_m_root is not None:
-                ensure_anchored_dir(
-                    results_db_path.parent, protected=write_protected, label="results_db_parent",
-                    mount_root=res_m_root, expected_mount_id=res_m_id, for_parent=True,
-                )
                 verify_mount_root(res_m_root, expected_id=res_m_id, label="results_db")
             receipt = ingest_legacy_daily_evaluations(
                 pub_dir, results_db_path, expected_count=len(modes), run_id=effective_run_id,
+                mount_root=res_m_root, expected_mount_id=res_m_id, protected=write_protected,
             )
             all_artifacts.extend(receipt.get("artifacts", []))
             runs = []

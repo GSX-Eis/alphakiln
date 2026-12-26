@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -796,6 +796,9 @@ def _publish_one_legacy_variant(
     keys: pd.Series | None = None,
     verified_calendar: Any = None,
     max_loss: float = 0.35,
+    mount_root: str | Path | None = None,
+    expected_mount_id: tuple[int, int] | None = None,
+    protected: Sequence[Path] = (),
 ):
     from backtest_and_analysis.time_series.artifacts import (
         LegacyEvaluationOutputError, validate_evaluation_output_dir,
@@ -848,6 +851,10 @@ def _publish_one_legacy_variant(
         if raw_factor_values_sha256 is not None:
             result.data_identity['raw_factor_values_sha256'] = raw_factor_values_sha256
         result.data_identity['attribution_group_hash'] = group_hash
+        if mount_root is not None:
+            from utils.protected_paths import ensure_anchored_dir, verify_mount_root
+            ensure_anchored_dir(destination, protected=protected, label='publication_dir', mount_root=mount_root, expected_mount_id=expected_mount_id)
+            verify_mount_root(mount_root, expected_id=expected_mount_id, label='publication_dir')
         publish_evaluation(result, pub_config, hashes, destination)
         completed = True
         return result, legacy_out
@@ -856,7 +863,17 @@ def _publish_one_legacy_variant(
         raise
     finally:
         if not completed and not preserve_summary and destination.is_dir():
-            (destination / 'summary.json').unlink(missing_ok=True)
+            if mount_root is None or _mount_is_valid(mount_root, expected_mount_id):
+                (destination / 'summary.json').unlink(missing_ok=True)
+
+
+def _mount_is_valid(mount_root: str | Path, expected_mount_id: tuple[int, int] | None) -> bool:
+    from utils.protected_paths import verify_mount_root
+    try:
+        verify_mount_root(mount_root, expected_id=expected_mount_id, label='publication_dir')
+        return True
+    except ValueError:
+        return False
 
 
 def _union_factor_grid(variants: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
@@ -897,6 +914,9 @@ def publish_legacy_daily_evaluation_variants(
     raw_factor_values_sha256: str | None = None,
     raw_factor_df: pd.DataFrame | None = None,
     attribution_neutralization_meta: Mapping[str, Any] | None = None,
+    mount_root: str | Path | None = None,
+    expected_mount_id: tuple[int, int] | None = None,
+    protected: Sequence[Path] = (),
 ) -> dict[str, pd.DataFrame] | None:
     """Evaluate 1..4 neutralization variants sharing a frozen Slot and union-key label pass."""
     import shutil
@@ -974,9 +994,14 @@ def publish_legacy_daily_evaluation_variants(
         factors=union_frame, bucket_strategy=strategy, capture_data_identity=True,
     )
     base_directory = Path(base_directory)
-    base_directory.mkdir(parents=True, exist_ok=True)
     staging = base_directory / f'.staging_{uuid4().hex}'
-    staging.mkdir(parents=True, exist_ok=True)
+    if mount_root is not None:
+        from utils.protected_paths import ensure_anchored_dir, verify_mount_root
+        ensure_anchored_dir(base_directory, protected=protected, label='publication_dir', mount_root=mount_root, expected_mount_id=expected_mount_id)
+        ensure_anchored_dir(staging, protected=protected, label='publication_staging_dir', must_be_under=base_directory, mount_root=mount_root, expected_mount_id=expected_mount_id)
+    else:
+        base_directory.mkdir(parents=True, exist_ok=True)
+        staging.mkdir(parents=True, exist_ok=True)
     staged: list[tuple[Path, Path]] = []
     raw_legacy_results: dict[str, pd.DataFrame] | None = None
     try:
@@ -995,14 +1020,18 @@ def publish_legacy_daily_evaluation_variants(
                 raw_factor_values_sha256=shared_raw_sha,
                 legacy_factor_df=variant_df if (mode == 'raw' and return_legacy_results) else None, pricing=pricing,
                 keys=keys, verified_calendar=verified, max_loss=max_loss,
+                mount_root=mount_root, expected_mount_id=expected_mount_id, protected=protected,
             )
             staged.append((staging / leaf, base_directory / leaf))
             if mode == 'raw' and return_legacy_results:
                 raw_legacy_results = legacy_out
         for src, dst in staged:
+            if mount_root is not None:
+                verify_mount_root(mount_root, expected_id=expected_mount_id, label='publication_dir')
             shutil.move(str(src), str(dst))
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if mount_root is None or _mount_is_valid(mount_root, expected_mount_id):
+            shutil.rmtree(staging, ignore_errors=True)
     return raw_legacy_results if return_legacy_results else None
 
 
@@ -1017,6 +1046,9 @@ def publish_legacy_daily_evaluation(
     raw_factor_values_sha256: str | None = None,
     raw_factor_df: pd.DataFrame | None = None,
     attribution_neutralization_meta: Mapping[str, Any] | None = None,
+    mount_root: str | Path | None = None,
+    expected_mount_id: tuple[int, int] | None = None,
+    protected: Sequence[Path] = (),
 ) -> dict[str, pd.DataFrame] | None:
     """Use the same daily price snapshot and pool values as the historical runner."""
     import pandas as pd
@@ -1351,6 +1383,9 @@ def publish_daily_bar_evaluation(
 
 def ingest_legacy_daily_evaluations(
     directory: Path, results_db: Path, *, expected_count: int, run_id: str,
+    mount_root: str | Path | None = None,
+    expected_mount_id: tuple[int, int] | None = None,
+    protected: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Ingest every publication from the completed single-factor execution."""
     from backtest_and_analysis.time_series import sha256_file
@@ -1376,7 +1411,9 @@ def ingest_legacy_daily_evaluations(
                     break
         resolved_db = Path(results_db).expanduser().resolve()
         if has_non_raw and resolved_db.exists():
-            with acquire_exclusive_write_conn(resolved_db) as session:
+            with acquire_exclusive_write_conn(
+                resolved_db, mount_root=mount_root, expected_mount_id=expected_mount_id, protected=protected,
+            ) as session:
                 catalog = _catalog_columns(session.conn)
             if 'bar_evaluation_runs' in catalog and 'neutralization_mode' not in catalog['bar_evaluation_runs']:
                 raise BarEvaluationPreconditionError(
@@ -1391,7 +1428,10 @@ def ingest_legacy_daily_evaluations(
                     ('ic_by_horizon', 'ic_by_horizon.csv'), ('quantile_stats', 'quantile_stats.csv'),
                 )
             ]
-            receipt = ingest_evaluation(results_db, evaluation_dir=path, artifacts=publication, run_id=run_id)
+            receipt = ingest_evaluation(
+                results_db, evaluation_dir=path, artifacts=publication, run_id=run_id,
+                mount_root=mount_root, expected_mount_id=expected_mount_id, protected=protected,
+            )
             runs.append(dict(identity_hash=receipt.identity_hash, status=receipt.status))
             artifacts.extend(publication)
     except Exception as exc:

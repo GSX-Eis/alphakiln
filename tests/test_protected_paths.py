@@ -2883,3 +2883,119 @@ def test_ak1_r1_p0_neutralization_backfill_enforces_write_time_mount_identity(
     with pytest.raises(ValueError, match="not mounted"):
         nb.backfill_bar_neutralizations(**bf_kw)
     assert not res_db.exists() and not res_db.parent.exists()
+
+
+@pytest.mark.parametrize(
+    "downstream_stage",
+    [
+        "publish_drops_after_labels_before_dir",
+        "publish_drops_before_shutil_move",
+        "ingest_drops_after_payload_parse_before_lock",
+        "ingest_drops_after_flock_before_open_duckdb",
+    ],
+)
+def test_ak1_r2_p0_backfill_downstream_publish_ingest_and_lock_unmount_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, downstream_stage: str,
+) -> None:
+    """Gate 1 R2 P0: downstream publish, ingest, and duckdb_lock enforce carried mount identity at actual write boundaries."""
+    import numpy as np
+    import pandas as pd
+    from backtest_and_analysis.bar_evaluation import ingest as ingest_mod
+    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+    from tests.test_neutralization_backfill import _seed_market_db, _write_factor_to_store
+    from tools.agent_harness import time_series_analysis as tsa
+    from utils import duckdb_lock as dlock
+    from utils.market_factor import MarketFactorValueStore
+
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+    dates = pd.bdate_range("2024-01-02", periods=10)
+    stocks = [f"{i:06d}.XSHE" for i in range(1, 7)]
+    market_db = tmp_path / "market.duckdb"
+    _seed_market_db(market_db, dates, stocks)
+    store_root = tmp_path / "factor_store"
+    store = MarketFactorValueStore(store_root)
+    rng = np.random.default_rng(11)
+    factor_df = pd.DataFrame(rng.normal(size=(6, len(stocks))), index=dates[:6], columns=stocks)
+    _write_factor_to_store(store, market_db, factor_id="f_ak1_r2", factor_df=factor_df)
+
+    fake_vol = (tmp_path / "bf_r2_vol").resolve()
+    fake_vol.mkdir()
+    pub_root = fake_vol / "pub"
+    res_db = fake_vol / "res" / "eval.duckdb"
+    mounted = {"ok": True}
+    monkeypatch.setattr(os.path, "ismount", lambda p: mounted["ok"] and Path(p) == fake_vol)
+
+    bf_kw = dict(
+        market_db=market_db, results_db=res_db, factor_store_root=store_root,
+        publication_dir=pub_root, factor_ids=["f_ak1_r2"], neutralization_modes=["raw"],
+        horizons=(1,), min_cross_section_size=3, min_stocks=3, min_group=2,
+        mount_root=fake_vol,
+    )
+
+    if downstream_stage == "publish_drops_after_labels_before_dir":
+        orig_label = UnifiedReturnLabeler.label
+
+        def _drop_after_label(self: Any, *a: Any, **kw: Any):
+            out = orig_label(self, *a, **kw)
+            mounted["ok"] = False
+            return out
+
+        monkeypatch.setattr(UnifiedReturnLabeler, "label", _drop_after_label)
+        with pytest.raises(ValueError, match="not mounted"):
+            nb.backfill_bar_neutralizations(**bf_kw)
+        assert not pub_root.exists() and not res_db.exists()
+        assert list(fake_vol.iterdir()) == []
+        return
+
+    if downstream_stage == "publish_drops_before_shutil_move":
+        detached = (tmp_path / "bf_r2_detached").resolve()
+        orig_pub_one = tsa._publish_one_legacy_variant
+
+        def _swap_after_stage(*a: Any, **kw: Any):
+            out = orig_pub_one(*a, **kw)
+            fake_vol.rename(detached)
+            fake_vol.mkdir()
+            return out
+
+        monkeypatch.setattr(tsa, "_publish_one_legacy_variant", _swap_after_stage)
+        with pytest.raises(ValueError, match="identity drifted"):
+            nb.backfill_bar_neutralizations(**bf_kw)
+        # Local replacement dir stays completely clean (no pub_dir, no .staging_*, no rmtree touch on drifted dir).
+        assert list(fake_vol.iterdir()) == []
+        assert not res_db.exists()
+        # Original detached volume never received a published variant directory outside .staging_*.
+        factor_dirs = [p for p in (detached / "pub").rglob("*") if p.is_dir() and p.name.startswith("f_ak1_r2_")]
+        assert len(factor_dirs) == 1
+        assert all(child.name.startswith(".staging_") for child in factor_dirs[0].iterdir())
+        return
+
+    if downstream_stage == "ingest_drops_after_payload_parse_before_lock":
+        orig_parse = ingest_mod._validate_and_prepare_payload
+
+        def _drop_after_parse(*a: Any, **kw: Any):
+            out = orig_parse(*a, **kw)
+            mounted["ok"] = False
+            return out
+
+        monkeypatch.setattr(ingest_mod, "_validate_and_prepare_payload", _drop_after_parse)
+        with pytest.raises(tsa.BarEvaluationStoreFailure) as exc_info:
+            nb.backfill_bar_neutralizations(**bf_kw)
+        assert isinstance(exc_info.value.__cause__, ValueError) and "not mounted" in str(exc_info.value.__cause__)
+        assert not res_db.parent.exists()
+        assert not Path(f"{res_db}.write.lock").exists()
+        assert not res_db.exists()
+        return
+
+    # ingest_drops_after_flock_before_open_duckdb: flock acquired while mounted, then drive drops before _open_duckdb.
+    orig_flock = dlock.file_lock.flock
+
+    def _drop_after_flock(fd: int, op: int) -> None:
+        orig_flock(fd, op)
+        if op & dlock.file_lock.LOCK_EX:
+            mounted["ok"] = False
+
+    monkeypatch.setattr(dlock.file_lock, "flock", _drop_after_flock)
+    with pytest.raises(tsa.BarEvaluationStoreFailure) as exc_info:
+        nb.backfill_bar_neutralizations(**bf_kw)
+    assert isinstance(exc_info.value.__cause__, ValueError) and "not mounted" in str(exc_info.value.__cause__)
+    assert not res_db.exists()

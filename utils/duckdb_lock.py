@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging, math, re, subprocess, threading, time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -251,11 +251,23 @@ def acquire_exclusive_write_conn(
     retry_interval_sec: float = 1,
     *,
     pre_open_check: Optional[Callable[[Path], None]] = None,
+    mount_root: Optional[Union[str, Path]] = None,
+    expected_mount_id: Optional[tuple[int, int]] = None,
+    protected: Sequence[Path] = (),
 ) -> Iterator[DuckDBWriteSession]:
     """Acquire an inter-process write lock and an exclusive DuckDB write connection."""
     db_path = Path(duckdb_path).expanduser().resolve()
     _reject_sqlite_file(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if mount_root is not None:
+        from utils.protected_paths import ensure_anchored_dir, verify_mount_root
+
+        ensure_anchored_dir(
+            db_path.parent, protected=protected, label="results_db_parent",
+            mount_root=mount_root, expected_mount_id=expected_mount_id, for_parent=True,
+        )
+        verify_mount_root(mount_root, expected_id=expected_mount_id, label="results_db")
+    else:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = Path(f"{db_path}.write.lock")
     started = time.monotonic()
     retry_count = 0
@@ -297,6 +309,8 @@ def acquire_exclusive_write_conn(
 
         try:
             _reject_sqlite_file(db_path)
+            if mount_root is not None:
+                verify_mount_root(mount_root, expected_id=expected_mount_id, label="results_db")
             if pre_open_check is not None:
                 pre_open_check(db_path)
             created_db = not db_path.exists()
