@@ -1707,7 +1707,8 @@ def compute_target_weights(
 
     sim_cash = float(runner.init_cash)
     sim_positions: Dict[str, float] = {}
-    enforces_t_plus_one = runner._slot_provider._uses_cn_equity_microstructure_contract(runner.slot)
+    # Enforce session-scoped T+1 buy lots strictly on native non-legacy A-share slots (preserves jq_ashare_local snapshots & 1d batch path).
+    enforces_t_plus_one = runner._slot_provider._is_native_cn_equity_slot(runner.slot)
     sim_buy_lots: Dict[str, Dict[str, float]] = {}
     decision_portfolio_values: dict[pd.Timestamp, float] = {}
     pending_sells: set[str] = set()

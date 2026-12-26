@@ -288,16 +288,7 @@ class SharedPortfolioPolicy:
                     for d in entry_bars:
                         runner.logger.debug(f"[Skip] 识别清仓Bar: {_bar_key(d)}")
 
-        raw_close_exec = getattr(runner, "_native_raw_exec_price_df", None)
-        if open_df is None and raw_close_exec is None and runner.slot is not None:
-            raw_close_exec = runner._slot_provider.read_raw_execution_close_frame(
-                all_dates_idx, all_stocks
-            )
-        exec_price_df = (
-            open_df
-            if open_df is not None
-            else (raw_close_exec if raw_close_exec is not None else price_df)
-        )
+        exec_price_df = open_df if open_df is not None else price_df
         active_exec_price_df = exec_price_df.copy(deep=False)
         active_exec_price_df.attrs = dict(getattr(exec_price_df, "attrs", {}))
         active_exec_price_df.attrs["execution_price_field"] = (

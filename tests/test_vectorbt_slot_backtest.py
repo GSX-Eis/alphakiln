@@ -3191,36 +3191,56 @@ def test_cn_equity_bars_runner_t_plus_one_intraday_add_partial_sell(
             runner_add.close()
 
 
-def test_cn_equity_bars_fills_at_raw_close_and_enforces_buy_limit_with_filter_off(
+def test_cn_equity_bars_pit_split_continuity_i7_scale_and_raw_limit_filter_off(
     tmp_path: Path, _cn_equity_bars_mini_db: tuple[Path, SessionCalendar],
 ) -> None:
-    """NERE-3303 Gate 1 P0-2 (I7) & P0-3 (I6): fills use RAW slot close under PIT input and reject limit-up buys even when enable_tday_filter=False."""
-    from factor_synthesis.core.factor_data_loader import get_complete_price_data
+    """NERE-3303 R3 (I6/I7): PIT accounting preserves 2:1 split continuity & k-scale invariance while microstructure enforces RAW limit-up even with enable_tday_filter=False."""
+    from factor_synthesis.core.factor_data_loader import get_complete_price_data, get_factor_ratio_data
     from slots.cn_equity_bars import build_cn_equity_bars
 
     base_db, base_cal = _cn_equity_bars_mini_db
     a, b = "000001.XSHE", "600000.XSHG"
 
-    # 1. Verbatim P0-2: PIT-adjusted price_df (10.4 on 2026-01-08 across 01-12 split) fills at RAW close 20.8.
+    # 1. Cross-2:1-split continuity + I7 constant-scale invariance (k=3.7) on PIT-adjusted valuation layer.
     with duckdb.connect(str(base_db), read_only=True) as conn:
         slot = build_cn_equity_bars(conn, calendar=base_cal)
         args = (None, "", [a, b], "2026-01-06", "2026-01-12")
         raw = get_complete_price_data(*args, slot=slot, pit_enabled=False)
         pit = get_complete_price_data(*args, slot=slot, pit_enabled=True)
+        ratios = get_factor_ratio_data(*args, slot=slot)
         assert raw[a].iloc[1] == pytest.approx(20.8)
         assert pit[a].iloc[1] == pytest.approx(10.4)
+        assert ratios[a].iloc[-1] == pytest.approx(2.0)
+
         scores = pd.DataFrame({a: 10.0, b: -10.0}, index=pit.index)
         cfg = {"top_k_strategy": {"top_k": 1, "holding_period": 1, "score_source": "input_factor"}}
         runner = VectorBTBacktestRunner(cfg, slot=slot, frequency="1d")
         try:
-            res = runner.run_backtest(scores, pit, rebalance_dates=list(pit.index[1:2]))
-            orders = res["portfolio"].orders.records_readable
-            assert orders.loc[orders.Side == "Buy", "Price"].tolist() == pytest.approx([20.8])
+            res = runner.run_backtest(scores, pit, factor_ratio_df=ratios, rebalance_dates=list(pit.index[1:2]))
+            pf = res["portfolio"]
+            nav = pf.value().to_numpy(dtype=float)
+            assert nav[-1] / nav[-2] == pytest.approx(pit[a].iloc[-1] / pit[a].iloc[-2])
+            orders = pf.orders.records_readable
+            sig_orders = list(zip(orders["Timestamp"], orders["Column"].map(lambda c: c[0] if isinstance(c, tuple) else c), orders["Side"]))
         finally:
             runner.close()
 
-    # 2. Verbatim P0-3: enable_tday_filter=False still enforces market-level limit-up buy rejection on cn_equity_bars.
-    db_lim = tmp_path / "cn_eq_p03.duckdb"
+        pit_scaled = pit * 3.7
+        pit_scaled.attrs = dict(pit.attrs)
+        runner_scaled = VectorBTBacktestRunner(cfg, slot=slot, frequency="1d")
+        try:
+            res_s = runner_scaled.run_backtest(scores, pit_scaled, factor_ratio_df=ratios, rebalance_dates=list(pit.index[1:2]))
+            pf_s = res_s["portfolio"]
+            np.testing.assert_allclose(pf_s.value().to_numpy(dtype=float), nav, rtol=1e-9, atol=1e-6)
+            np.testing.assert_allclose(pf_s.cash().to_numpy(dtype=float), pf.cash().to_numpy(dtype=float), rtol=1e-9, atol=1e-6)
+            orders_s = pf_s.orders.records_readable
+            sig_orders_s = list(zip(orders_s["Timestamp"], orders_s["Column"].map(lambda c: c[0] if isinstance(c, tuple) else c), orders_s["Side"]))
+            assert sig_orders_s == sig_orders
+        finally:
+            runner_scaled.close()
+
+    # 2. RAW limit-up check (high_limit=20.8 == RAW close while PIT close=10.4) rejects buy even with enable_tday_filter=False.
+    db_lim = tmp_path / "cn_eq_p03_pit.duckdb"
     shutil.copy2(base_db, db_lim)
     with duckdb.connect(str(db_lim)) as conn:
         conn.execute(
@@ -3230,9 +3250,10 @@ def test_cn_equity_bars_fills_at_raw_close_and_enforces_buy_limit_with_filter_of
         )
     with duckdb.connect(str(db_lim), read_only=True) as conn:
         slot_lim = build_cn_equity_bars(conn, calendar=base_cal)
-        idx = pd.DatetimeIndex(["2026-01-05", "2026-01-06", "2026-01-08"])
-        prices = pd.DataFrame({a: [20.0, 20.4, 20.8], b: [30.0, 30.6, 31.2]}, index=idx)
-        scores_lim = pd.DataFrame({a: [-10.0, 10.0, 10.0], b: [10.0, -10.0, -10.0]}, index=idx)
+        pit_lim = get_complete_price_data(None, "", [a, b], "2026-01-05", "2026-01-12", slot=slot_lim, pit_enabled=True)
+        pit_3 = pit_lim.iloc[:3]
+        assert pit_3.loc[pd.Timestamp("2026-01-08"), a] == pytest.approx(10.4)
+        scores_lim = pd.DataFrame({a: [-10.0, 10.0, 10.0], b: [10.0, -10.0, -10.0]}, index=pit_3.index)
         cfg_lim = {
             "top_k_strategy": {
                 "top_k": 1,
@@ -3243,11 +3264,106 @@ def test_cn_equity_bars_fills_at_raw_close_and_enforces_buy_limit_with_filter_of
         }
         runner_lim = VectorBTBacktestRunner(cfg_lim, slot=slot_lim, frequency="1d")
         try:
-            res_lim = runner_lim.run_backtest(scores_lim, prices, rebalance_dates=list(idx[1:]))
+            res_lim = runner_lim.run_backtest(scores_lim, pit_3, rebalance_dates=list(pit_3.index[1:]))
             orders_lim = res_lim["portfolio"].orders.records_readable
             symbols = orders_lim["Column"].map(lambda c: c[0] if isinstance(c, tuple) else c)
             assert b in symbols[orders_lim.Side == "Buy"].values
             assert a not in symbols[orders_lim.Side == "Buy"].values
         finally:
             runner_lim.close()
+
+
+def test_cn_equity_bars_invalid_factor_fails_closed_without_pit_fallback(
+    tmp_path: Path, _cn_equity_bars_mini_db: tuple[Path, SessionCalendar],
+) -> None:
+    """NERE-3303 R3 (P0-2 fail-closed): corrupted adjustment factor on queried date raises NATIVE_FACTOR_INVALID instead of silently falling back."""
+    from factor_synthesis.core.factor_data_loader import get_complete_price_data
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    base_db, base_cal = _cn_equity_bars_mini_db
+    a, b = "000001.XSHE", "600000.XSHG"
+    db_bad = tmp_path / "cn_eq_bad_factor.duckdb"
+    shutil.copy2(base_db, db_bad)
+    args = (None, "", [a, b], "2026-01-06", "2026-01-12")
+    with duckdb.connect(str(db_bad)) as conn:
+        pit = get_complete_price_data(*args, slot=build_cn_equity_bars(conn, calendar=base_cal), pit_enabled=True)
+        conn.execute(
+            "DELETE FROM main.equity_adjustment_factors_1d WHERE instrument_id=? AND trade_date='2026-01-08'",
+            [a],
+        )
+    with duckdb.connect(str(db_bad), read_only=True) as conn:
+        cfg = {"top_k_strategy": {"top_k": 1, "holding_period": 1, "score_source": "input_factor"}}
+        runner = VectorBTBacktestRunner(cfg, slot=build_cn_equity_bars(conn, calendar=base_cal), frequency="1d")
+        scores = pd.DataFrame({a: 10.0, b: -10.0}, index=pit.index)
+        try:
+            with pytest.raises(ValueError, match="NATIVE_FACTOR_INVALID"):
+                runner.run_backtest(scores, pit, rebalance_dates=list(pit.index[1:2]))
+        finally:
+            runner.close()
+
+
+def test_jq_ashare_legacy_intraday_rotation_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3303 R3 (P0-R2-2 / I5): legacy jq_ashare_local preserves 5min rotation snapshot and 1d batch sell fast path."""
+    from utils.jq_ashare_local.microstructure import AShareMicrostructure
+
+    stock, day = "000001.XSHE", "2026-01-06"
+    with duckdb.connect(":memory:") as conn:
+        declare_market_db(conn, "cn_equity")
+        fields = (
+            "open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, "
+            "money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER"
+        )
+        conn.execute(f"CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, {fields})")
+        conn.execute(f"CREATE TABLE price_data_5m (stock_code VARCHAR, date TIMESTAMP, {fields})")
+        conn.executemany(
+            "INSERT INTO price_data_daily VALUES (?, CAST(? AS DATE), 10, 10.5, 9.5, 10, 100, 1000, 1, 11, 9, 0)",
+            [(stock, "2026-01-05"), (stock, "2026-01-06"), (stock, "2026-01-07")],
+        )
+        conn.executemany(
+            "INSERT INTO price_data_5m VALUES (?, ?, 10, 10.5, 9.5, 10, 100, 1000, 1, 11, 9, 0)",
+            [(stock, f"{day} {t}") for t in ("09:35:00", "09:40:00", "09:45:00")],
+        )
+        # 1. Verbatim legacy 5min same-day rotation snapshot unchanged.
+        slot_5m = build_jq_ashare_local(conn, start=day, end=day)
+        idx = pd.DatetimeIndex(slot_5m.calendar.bar_grid("5min", day, day).timestamp_utc.iloc[:3])
+        prices = pd.DataFrame({stock: 10.0}, index=idx)
+        cfg = {"top_k_strategy": {"top_k": 1, "holding_period": 1, "score_source": "input_factor"}}
+        runner = VectorBTBacktestRunner(cfg, slot=slot_5m, frequency="5min")
+        try:
+            res = runner.run_backtest(
+                prices,
+                prices,
+                rebalance_dates=list(idx[1:]),
+                dynamic_pools={idx[1].isoformat(): [stock], idx[2].isoformat(): []},
+            )
+            orders = res["portfolio"].orders.records_readable
+            assert list(zip(orders.Timestamp, orders.Side)) == [(idx[1], "Buy"), (idx[2], "Sell")]
+        finally:
+            runner.close()
+
+        # 2. Explicit jq_ashare_local 1d sell continues hitting daily_tradability_table batch fast path (no entry_sessions bypass).
+        counts = {"batch": 0, "mask": 0}
+        for kind, attr in (("batch", "daily_tradability_table"), ("mask", "tradability_mask")):
+            orig = getattr(AShareMicrostructure, attr)
+            monkeypatch.setattr(
+                AShareMicrostructure,
+                attr,
+                lambda self, *a, _k=kind, _fn=orig, **kw: (counts.__setitem__(_k, counts[_k] + 1), _fn(self, *a, **kw))[1],
+            )
+        slot_1d = build_jq_ashare_local(conn, start="2026-01-05", end="2026-01-07")
+        idx_1d = pd.DatetimeIndex(["2026-01-05", "2026-01-06", "2026-01-07"])
+        prices_1d = pd.DataFrame({stock: 10.0}, index=idx_1d)
+        runner_1d = VectorBTBacktestRunner(cfg, slot=slot_1d, frequency="1d")
+        try:
+            res_1d = runner_1d.run_backtest(
+                prices_1d,
+                prices_1d,
+                rebalance_dates=list(idx_1d[1:]),
+                dynamic_pools={"2026-01-06": [stock], "2026-01-07": []},
+            )
+            orders_1d = res_1d["portfolio"].orders.records_readable
+            assert list(zip(orders_1d.Timestamp, orders_1d.Side)) == [(idx_1d[1], "Buy"), (idx_1d[2], "Sell")]
+            assert counts["batch"] >= 1 and counts["mask"] == 0
+        finally:
+            runner_1d.close()
 

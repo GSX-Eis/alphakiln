@@ -543,19 +543,10 @@ class VectorBTBacktestRunner:
             and profile.entry_price_field == "close"
         )
         explicit_open_slot = bool(profile is not None and profile.entry_price_field == "open")
-        self._native_raw_exec_price_df: Optional[pd.DataFrame] = None
         open_aligned = None
         if explicit_close_slot:
             if open_df is not None:
                 self.logger.info("[VectorBT] Slot 显式配置 entry_price_field='close'，忽略开盘价并使用收盘价执行订单")
-            raw_close_exec = self._slot_provider.read_raw_execution_close_frame(
-                all_price_dates, list(common_stocks)
-            )
-            if raw_close_exec is not None:
-                mark_close = raw_close_exec.ffill().combine_first(price_aligned)
-                mark_close.attrs = dict(raw_close_exec.attrs)
-                price_aligned = mark_close
-                self._native_raw_exec_price_df = raw_close_exec
         elif open_df is not None:
             open_dates = pd.DatetimeIndex(open_df.index)
             if expected.tz is not None:
@@ -1017,6 +1008,8 @@ class VectorBTBacktestRunner:
         except FuturesExecutionError:
             raise
         except Exception as e:
+            if isinstance(e, ValueError) and self._slot_provider._is_native_cn_equity_slot(self.slot):
+                raise
             self.logger.error(f"[VectorBT] Simulation failed: {e}")
             import traceback
 
