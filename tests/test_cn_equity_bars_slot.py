@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
 from fixtures.native_cn_equity_mini import (
     CLOSED_DAYS,
     OPEN_DAYS,
@@ -385,3 +386,144 @@ def test_cache_source_hashes_track_cn_equity_bars_and_storage_default_adjustment
     cal, slot_meta = _factor_value_calendar(args)
     assert cal.calendar_id == 'XSHG' and len(cal.calendar_hash) == 64
     assert slot_meta['adjustment_policy'] == 'dynamic_pit'
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P0/P1 regression tests (NERE-3301)
+# ---------------------------------------------------------------------------
+def test_weekly_signal_adjusts_split_inside_week(base_mini_db: Path, base_calendar, tmp_path: Path) -> None:
+    inst = '000001.XSHE'
+    db = _clone_db(
+        base_mini_db, tmp_path / 'weekly_split.duckdb',
+        ("UPDATE equity_adjustment_factors_1d SET factor=1 WHERE instrument_id=? "
+         "AND trade_date BETWEEN '2026-01-12' AND '2026-01-13'", [inst]),
+        ("""UPDATE market_bars_1d SET open=p, high=p, low=p, close=p FROM
+         (SELECT timestamp_utc, CASE WHEN CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)
+         < DATE '2026-01-14' THEN 20 ELSE 10 END AS p FROM market_bars_1d
+         WHERE instrument_id=?) AS d WHERE market_bars_1d.timestamp_utc=d.timestamp_utc
+         AND market_bars_1d.instrument_id=?""", [inst, inst]),
+        ("UPDATE market_bars_1w SET open=20, high=20, low=10, close=10 WHERE instrument_id=? "
+         "AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)=DATE '2026-01-12'", [inst]),
+    )
+    kw = dict(start_utc=_utc_dt(date(2026, 1, 12), 0), end_utc=_utc_dt(date(2026, 1, 16), 7))
+    with _open_ro(db) as conn:
+        feed = build_cn_equity_bars(conn, calendar=base_calendar).bar_feed
+        signal = feed.read_signal_bars([inst], '1w', as_of_utc=kw['end_utc'], **kw)
+        raw = feed.read_execution_bars([inst], '1w', **kw)
+    cols = ['open', 'high', 'low', 'close']
+    np.testing.assert_allclose(signal[cols].to_numpy(), [[10, 10, 10, 10]])
+    np.testing.assert_allclose(raw[cols].to_numpy(), [[20, 20, 10, 10]])
+
+    # Missing daily bars for a split-inside-week fails closed with MissingNativeFieldError.
+    db_missing_1d = _clone_db(
+        db, tmp_path / 'weekly_split_no1d.duckdb',
+        ("DELETE FROM market_bars_1d WHERE instrument_id=? AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE) >= DATE '2026-01-12'", [inst]),
+    )
+    with _open_ro(db_missing_1d) as conn:
+        feed_miss = build_cn_equity_bars(conn, calendar=base_calendar).bar_feed
+        with pytest.raises(MissingNativeFieldError):
+            feed_miss.read_signal_bars([inst], '1w', as_of_utc=kw['end_utc'], **kw)
+
+
+def test_incomplete_native_bar_is_not_a_label_endpoint(base_mini_db: Path, tmp_path: Path) -> None:
+    inst = '000001.XSHE'
+    db = _clone_db(base_mini_db, tmp_path / 'incomplete.duckdb', (
+        "UPDATE market_bars_1d SET is_complete=FALSE WHERE instrument_id=? "
+        "AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)=DATE '2026-01-08'", [inst],
+    ))
+    with _open_ro(db) as conn:
+        slot = build_slot_from_config(daily_slot_config(), connection=conn)
+        labels = UnifiedReturnLabeler.from_slot(slot).label(
+            [inst], '1d', start_date='2026-01-05', end_date='2026-01-09',
+            horizons=[1], entry_offset_bars=0,
+        )
+    row = labels.loc[labels.signal_session_id.eq('2026-01-08')].iloc[0]
+    assert (row.status, row.exclusion_reason) == ('excluded', 'missing_bar')
+
+
+def test_none_adjustment_keeps_signal_prices_raw(base_mini_db: Path, base_calendar) -> None:
+    inst = ['000001.XSHE']
+    kw = dict(start_utc=_utc_dt(date(2026, 1, 5), 0), end_utc=_utc_dt(date(2026, 1, 16), 7))
+    with _open_ro(base_mini_db) as conn:
+        slot = build_cn_equity_bars(conn, adjustment='none', calendar=base_calendar)
+        feed = slot.bar_feed
+        signal = feed.read_signal_view(inst, '1d', as_of_utc=kw['end_utc'], **kw)
+        raw = feed.read_execution_bars(inst, '1d', **kw)
+    assert signal.scale is PriceScale.RAW
+    assert feed.uses_factor_adjusted_pricing is False
+    pd.testing.assert_series_equal(signal.frame.close, raw.close)
+
+
+@pytest.mark.parametrize(('field', 'table', 'ddl'), [
+    ('board', 'ref_security_master', 'ALTER TABLE ref_security_master DROP COLUMN board'),
+    ('sw_l1_code', 'equity_industry_membership_1d', 'DROP TABLE equity_industry_membership_1d'),
+])
+def test_requested_tier1_field_fails_structurally(base_mini_db: Path, base_calendar, tmp_path: Path, field: str, table: str, ddl: str) -> None:
+    db = _clone_db(base_mini_db, tmp_path / f'missing_{field}.duckdb', (ddl, []))
+    definition = UniverseDefinition((UniverseFilter(field, '==', 'main'),))
+    with _open_ro(db) as conn:
+        u = build_cn_equity_bars(conn, calendar=base_calendar, universes={'probe': definition}).universe
+        with pytest.raises(MissingNativeFieldError) as err:
+            u.resolve_universe('probe', as_of_utc=_utc_dt(date(2026, 1, 9), 1, 30))
+    assert (err.value.table, err.value.field) == (table, field)
+
+    # sort_by='index_code' fails structurally instead of raising raw KeyError.
+    with _open_ro(base_mini_db) as conn:
+        u2 = build_cn_equity_bars(conn, calendar=base_calendar, universes={'bad_sort': UniverseDefinition((), sort_by='index_code')}).universe
+        with pytest.raises(MissingNativeFieldError) as err2:
+            u2.resolve_universe('bad_sort', as_of_utc=_utc_dt(date(2026, 1, 9), 1, 30))
+    assert err2.value.field == 'index_code'
+
+
+@pytest.mark.parametrize(('vals', 'op', 'arg', 'expected'), [
+    ((1, 2, 3, 4), 'percentile_between', (20, 80), ['000002.XSHE', '600000.XSHG']),
+    ((1, 2, 2, 4), 'percentile_between', (20, 80), ['000002.XSHE', '600000.XSHG']),
+    ((1, 2, 3, 4), 'percentile_bottom', 50, ['000001.XSHE', '000002.XSHE']),
+    ((1, 2, 3, 4), 'percentile_top', 50, ['600000.XSHG', '600001.XSHG']),
+])
+def test_value_percentile_uses_value_thresholds(base_mini_db: Path, base_calendar, tmp_path: Path, vals: tuple[int, ...], op: str, arg: object, expected: list[str]) -> None:
+    db = _clone_db(base_mini_db, tmp_path / f'pct_{op}_{vals}.duckdb', (
+        f"UPDATE equity_valuation_1d SET market_cap=CASE instrument_id "
+        f"WHEN '000001.XSHE' THEN {vals[0]} WHEN '000002.XSHE' THEN {vals[1]} "
+        f"WHEN '600000.XSHG' THEN {vals[2]} ELSE {vals[3]} END", [],
+    ))
+    d = UniverseDefinition((UniverseFilter('market_cap', op, arg),))
+    with _open_ro(db) as conn:
+        u = build_cn_equity_bars(conn, calendar=base_calendar, universes={'size': d}).universe
+        actual = u.resolve_universe('size', as_of_utc=_utc_dt(date(2026, 1, 9), 1, 30))
+    assert actual == expected
+
+
+def test_native_prefix_matches_physically_truncated_db(base_mini_db: Path, base_calendar, tmp_path: Path) -> None:
+    cut = date(2026, 1, 9)
+    tables = ('equity_st_status_1d', 'equity_daily_limits_and_halt', 'equity_adjustment_factors_1d')
+    sqls: list[tuple[str, list[object]]] = [(f'DELETE FROM {table} WHERE trade_date > ?', [cut]) for table in tables]
+    sqls.append(("DELETE FROM market_bars_1d WHERE CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)>?", [cut]))
+    db = _clone_db(base_mini_db, tmp_path / 'prefix.duckdb', *sqls)
+    with _open_ro(base_mini_db) as full, _open_ro(db) as prefix:
+        a, b = build_cn_equity_bars(full, calendar=base_calendar), build_cn_equity_bars(prefix, calendar=base_calendar)
+        for day in (d for d in OPEN_DAYS if d <= cut):
+            at = _utc_dt(day, 1, 30)
+            left = a.universe.resolve_universe('all_a', as_of_utc=at)
+            assert left == b.universe.resolve_universe('all_a', as_of_utc=at)
+        end = _utc_dt(cut, 7)
+        kw = dict(start_utc=_utc_dt(OPEN_DAYS[0], 0), end_utc=end, as_of_utc=end)
+        args = (['000001.XSHE', '600000.XSHG'], '1d')
+        pd.testing.assert_frame_equal(a.bar_feed.read_signal_bars(*args, **kw), b.bar_feed.read_signal_bars(*args, **kw))
+
+
+def test_tradable_reentry_bar_keys_match_sessions(base_mini_db: Path, base_calendar) -> None:
+    inst = '000002.XSHE'
+    days = [date(2026, 1, n) for n in (13, 14, 15, 16)]
+    kw = dict(start_utc=_utc_dt(days[0], 0), end_utc=_utc_dt(days[-1], 7))
+    with _open_ro(base_mini_db) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_calendar)
+        bars = slot.bar_feed.read_execution_bars([inst], '5min', **kw)
+        members = {d.isoformat() for d in days if inst in slot.universe.resolve_universe('all_a', as_of_utc=_utc_dt(d, 1, 30))}
+    expected = pd.date_range(_utc_dt(days[-1], 1, 30), periods=24, freq='5min').append(
+        pd.date_range(_utc_dt(days[-1], 5), periods=24, freq='5min'))
+    selected = bars[bars.session_id.isin(members)]
+    assert members == {'2026-01-16'}
+    assert set(bars.session_id) == {'2026-01-13', '2026-01-16'}
+    observed = pd.DatetimeIndex(selected.timestamp_utc).as_unit('ns')
+    assert observed.equals(expected.as_unit('ns'))

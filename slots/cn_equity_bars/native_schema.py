@@ -43,7 +43,7 @@ def require_native_table(conn: duckdb.DuckDBPyConnection, table: str, *, require
     if not cols:
         raise MissingNativeFieldError(field or '*', table=table, reason='table_missing')
     if missing := [c for c in required_columns if c not in cols]:
-        raise MissingNativeFieldError(field or missing[0], table=table, reason=f'columns_missing:{",".join(missing)}')
+        raise MissingNativeFieldError(missing[0], table=table, reason=f'columns_missing:{",".join(missing)}')
     return cols
 
 

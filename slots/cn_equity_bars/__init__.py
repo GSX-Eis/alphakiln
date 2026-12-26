@@ -84,7 +84,7 @@ def build_cn_equity_bars(connection: duckdb.DuckDBPyConnection, *, start: str | 
         resolved_cal = calendar
     else:
         resolved_cal = load_cn_equity_calendar(connection, start=left, end=right, calendar_id=calendar_id)
-    return MarketSlot(PROVIDER_KIND, resolved_cal, CnEquityBarFeed(connection, resolved_cal), CnEquityUniverse(connection, resolved_cal, universes), CnEquityAuxFeatures(connection, resolved_cal), CnEquityMicrostructure(connection, resolved_cal, commission_bps=commission_bps, sell_tax_bps=sell_tax_bps, slippage_bps=slippage_bps, benchmark_instrument=benchmark_instrument), adjustment_policy=adjustment, market_db_profile=profile)
+    return MarketSlot(PROVIDER_KIND, resolved_cal, CnEquityBarFeed(connection, resolved_cal, adjustment=adjustment), CnEquityUniverse(connection, resolved_cal, universes), CnEquityAuxFeatures(connection, resolved_cal), CnEquityMicrostructure(connection, resolved_cal, commission_bps=commission_bps, sell_tax_bps=sell_tax_bps, slippage_bps=slippage_bps, benchmark_instrument=benchmark_instrument), adjustment_policy=adjustment, market_db_profile=profile)
 
 
 NATIVE_SLOT_PROVIDER = (PROVIDER_KIND, MARKET_DOMAIN, 'equity', 'CNY', 'build_cn_equity_bars')

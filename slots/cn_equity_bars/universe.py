@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 from utils.bars.catalog import identifier
@@ -26,6 +27,7 @@ DEFAULT_UNIVERSES_YAML = Path(__file__).resolve().parents[2] / 'config' / 'marke
 _INDUSTRY_FIELDS = frozenset({'sw_l1_code', 'sw_l1_name', 'sw_l2_code', 'sw_l2_name', 'zjw_code', 'zjw_name'})
 _HALT_FIELDS = frozenset({'paused', 'high_limit', 'low_limit', 'pre_close'})
 _VALUATION_FIELDS = EOD_SNAPSHOT_FIELDS - {'close'}
+_MASTER_OPT_FIELDS = frozenset({'delist_date', 'exchange', 'board', 'security_type'})
 
 
 @dataclass(frozen=True)
@@ -62,8 +64,15 @@ def _apply_filter(frame: pd.DataFrame, flt: Any) -> pd.DataFrame:
         valid = frame.loc[s.notna()]
         if valid.empty:
             return valid
-        pct = valid[field].rank(pct=True, method='average') * 100.0
-        return valid.loc[pct <= float(val) if op == 'percentile_bottom' else (pct >= 100.0 - float(val) if op == 'percentile_top' else pct.between(float(val[0]), float(val[1])))]
+        vals = pd.to_numeric(valid[field], errors='raise').to_numpy(dtype=float)
+        if not np.isfinite(vals).all():
+            raise ValueError(f'Non-finite percentile values for {field!r}')
+        if op == 'percentile_bottom':
+            return valid.loc[vals <= float(np.percentile(vals, float(val)))]
+        if op == 'percentile_top':
+            return valid.loc[vals >= float(np.percentile(vals, 100.0 - float(val)))]
+        lo_t, hi_t = np.percentile(vals, [float(val[0]), float(val[1])])
+        return valid.loc[(vals >= float(lo_t)) & (vals <= float(hi_t))]
     ops = {'==': s.eq, '!=': s.ne, '>': s.gt, '>=': s.ge, '<': s.lt, '<=': s.le, 'between': lambda v: s.between(v[0], v[1]), 'in': s.isin, 'not_in': lambda v: ~s.isin(v)}
     if op not in ops:
         raise ValueError(f'Unsupported universe filter operator: {op!r}')
@@ -112,10 +121,13 @@ class CnEquityUniverse:
         definition = self.universes.get(universe_id)
         if definition is None:
             return self._index_members(universe_id, open_date)
+        if definition.sort_by == 'index_code':
+            raise MissingNativeFieldError('index_code', table='universe', reason='sort_by_unsupported')
         req = {f.field for f in definition.filters} | ({definition.sort_by} if definition.sort_by else set())
         if unknown := (req - OPEN_VISIBLE_FIELDS - EOD_SNAPSHOT_FIELDS):
             raise MissingNativeFieldError(sorted(unknown)[0], table='universe', reason='unknown_field')
-        cols = require_native_table(self.connection, 'ref_security_master', required_columns=('instrument_id', 'list_date'), field='list_date')
+        req_master = sorted(req & _MASTER_OPT_FIELDS)
+        cols = require_native_table(self.connection, 'ref_security_master', required_columns=('instrument_id', 'list_date', *req_master), field=req_master[0] if req_master else 'list_date')
         opt = [c for c in ('delist_date', 'exchange', 'board', 'security_type') if c in cols]
         df = self.connection.execute(f"SELECT {', '.join(['instrument_id', 'CAST(list_date AS DATE) AS list_date', *(f'CAST({c} AS DATE) AS {c}' if c == 'delist_date' else c for c in opt)])} FROM main.ref_security_master ORDER BY instrument_id").fetchdf()
         if df['instrument_id'].duplicated().any():
