@@ -42,7 +42,7 @@ ETH 采用品种完整时段，去除 PMC 声明的午休和交易中断。RTH �
 
 修正文件包含 schema_version、按 PMC 日历名组织的 add_sessions、remove_sessions 和 special_sessions。每项使用 session_date 与非空 source 核验说明；新增及特殊时段还需提供显式 UTC 的 segments。特殊时段替换当日全部分段，休市修正删除整日。修正同步作用于品种与基准日历。当前 XSHG 与已核验 CSV 的 2611 日逐日一致，三个修正数组为空，核验来源保留在文件中。未来发现差异时逐项登记，禁止无来源补日。
 
-`calendar_hash` 为 SHA256，包含配置、声明覆盖区间、PMC/exchange-calendars/tzdata 版本、实际 UTC 分段和修正文件原始字节哈希，可传给 ResultIdentity。任何修正文件内容变化（包括来源说明）均改变该哈希；已构造对象保留其快照，文件更新后需重新构造。
+`calendar_hash` 为纯语义 SHA256，包含日历/基准配置、声明覆盖区间、时区、实际 UTC 分段、修正文件原始字节哈希（以及非默认 `daily_anchor` / `custom_sessions`），不包含易漂移的第三方日历包版本号，可传给 ResultIdentity。任何修正文件内容变化（包括来源说明）均改变该哈希；已构造对象保留其快照，文件更新后需重新构造。
 
 日频 `TradingCalendar.from_pmc()` 使用同一核心提供交易日；显式 sessions 构造、所有公开日频方法和旧 DuckDB 加载入口继续兼容。`fingerprint` 原公式保持不变，仅使用 calendar_id、覆盖边界与交易日列表，不能替换为分钟级 calendar_hash。默认 `LOCAL_A_SHARE_XSHG_CROSSCHECKED` 的 2611 日快照因此与历史指纹完全一致。`config/markets/cn_equity/calendar.yaml` 的 table/calendar_id 结构不变。
 
@@ -120,7 +120,7 @@ Parquet-only 的价格读取可以通过 `DuckDBAdapter` / `FactorBase` 的 `cal
 
 PMC 的 `open_close_map` 决定全部内部收盘/重开成对边界，另含 interruption 列。
 `night_close→day_open`、`pause_start→pause_end`、午休都从 Session 中扣除。
-XSHG、CME、NYSE 的时段和 calendar_hash 保持阶段 2 身份。
+XSHG、CME、NYSE 的时段语义保持一致（`calendar_hash` 已统一为纯语义哈希，不再包含第三方日历包版本号）。
 国内期货 ETH 包含夜盘和日盘，RTH 与对应 `*_Day` 参考日历相交；
 CFFEX 股指和仅有日盘的 GFEX 均为 ETH=RTH；GFEX 使用自身日历，不存在 `GFEX_Day`。
 GFEX 的 LC/PS/PT/SI 品种根绑定对应 `GFEX_<ROOT>`，RTH 参考为 `GFEX`。

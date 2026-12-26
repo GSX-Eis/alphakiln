@@ -44,8 +44,12 @@ factor = MinuteMean(connection, 'minute_mean', '2026-09-01', '2026-09-02',
                     analysis_mode='time_series', session_view='ETH',
                     label_config={'horizons': [1, 5, 15, 60]}, data_version='v1')
 long = factor.get_bar_factor_frame()
-result = factor.evaluate_bar_factor(n_quantiles=5)
+from backtest_and_analysis.time_series import evaluate_bar_factor
+
+result = evaluate_bar_factor(factor, n_quantiles=5)
 ```
+
+> **Breaking change note**: To eliminate reverse implicit import dependencies from low-level `utils` into `backtest_and_analysis`, `FactorBase.evaluate_bar_factor(...)` no longer auto-registers a default evaluator and raises `RuntimeError` unless an explicit `evaluator` callback is supplied. Callers should use the public module entry point `from backtest_and_analysis.time_series import evaluate_bar_factor` and invoke `evaluate_bar_factor(factor, ...)`.
 
 `session_rolling(data, column, window, min_periods=None, within_session=True, warmup_sessions=0, warmup_bars=0, aggregation='mean')` can also be imported directly from the bridge module. `min_periods=None` equals the full window. The full grid—not compressed observed Bars—must be passed. The grid comes from `expected_bar_opens`, keeping `NaN` for missing Bars, entire missing sessions, and missing close slots without forward-filling or interpolating. Intraday rolling is isolated by `(instrument_id, session_id)`, so night sessions crossing calendar midnight remain in the same group; midday/maintenance breaks have no expected Bars and occupy no missing slots. `within_session=False` allows rolling across sessions, still operating on expected slots and outputting `NaN` whenever the full window has a gap. Warmup counts per instrument from the first requested session: the first `warmup_sessions` trading sessions and first `warmup_bars` expected slots are set to `NaN`, taking their union. When pre-evaluation warmup is needed, shift the requested start back by enough trading sessions and then explicitly slice the formal evaluation interval; the framework neither guesses history length nor counts by calendar days or observed row counts.
 

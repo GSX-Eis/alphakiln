@@ -37,7 +37,7 @@ Coverage ranges are declared by trading-day labels; out-of-range queries raise `
 
 The overrides file contains `schema_version` plus `add_sessions`, `remove_sessions`, and `special_sessions` keyed by PMC calendar name. Each entry uses `session_date` and a non-empty `source` verification note; added and special sessions also require explicit UTC `segments`. Special sessions replace all segments on that day, and holiday removals delete the entire day. Overrides apply symmetrically to both instrument and benchmark calendars. Currently `XSHG` matches the verified CSV across all 2,611 days verbatim with all three override arrays empty and the verification source retained in the file. Future discrepancies must be registered entry by entry; unsourced day patching is forbidden.
 
-`calendar_hash` is a SHA-256 digest covering config, declared coverage range, `PMC`/`exchange-calendars`/`tzdata` versions, actual UTC segments, and the raw byte hash of the overrides file, and can be passed to `ResultIdentity`. Any change to the overrides file (including source notes) changes this hash; already-constructed objects keep their snapshot and must be reconstructed after file updates.
+`calendar_hash` is a pure semantic SHA-256 digest covering calendar/reference config, declared coverage range, timezone, actual UTC segments, the raw byte hash of the overrides file (plus non-default `daily_anchor` / `custom_sessions`), and excludes volatile third-party calendar package versions; it can be passed to `ResultIdentity`. Any change to the overrides file (including source notes) changes this hash; already-constructed objects keep their snapshot and must be reconstructed after file updates.
 
 Daily `TradingCalendar.from_pmc()` uses the same core to supply trading days; explicit `sessions` construction, all public daily methods, and legacy DuckDB load paths remain compatible. The original `fingerprint` formula is preserved, using only `calendar_id`, coverage bounds, and the trading-day list rather than substituting the intraday `calendar_hash`. The default 2,611-day `LOCAL_A_SHARE_XSHG_CROSSCHECKED` snapshot therefore retains bit-identical historical fingerprints. The `table`/`calendar_id` layout of `config/markets/cn_equity/calendar.yaml` is unchanged.
 
@@ -113,7 +113,7 @@ Invalid inputs keep `raw` with `is_valid=False` without raising inside parsing i
 
 PMC's `open_close_map` defines all internal close/reopen paired boundaries along with an `interruption` column.
 `night_close→day_open`, `pause_start→pause_end`, and lunch breaks are deducted from the session.
-XSHG, CME, and NYSE session hours and `calendar_hash` preserve Stage 2 identities.
+XSHG, CME, and NYSE session hours remain consistent (`calendar_hash` uses pure semantic hashing without third-party calendar package versions).
 Domestic futures ETH includes both night and day sessions, while RTH intersects with the corresponding `*_Day` benchmark calendar;
 CFFEX equity index futures and day-only GFEX both have `ETH=RTH`; GFEX uses its own calendar, as no `GFEX_Day` exists.
 GFEX product roots `LC`/`PS`/`PT`/`SI` bind to `GFEX_<ROOT>` with RTH benchmark `GFEX`.

@@ -85,8 +85,12 @@ factor = MinuteMean(connection, 'minute_mean', '2026-09-01', '2026-09-02',
                     analysis_mode='time_series', session_view='ETH',
                     label_config={'horizons': [1, 5, 15, 60]}, data_version='v1')
 long = factor.get_bar_factor_frame()
-result = factor.evaluate_bar_factor(n_quantiles=5)
+from backtest_and_analysis.time_series import evaluate_bar_factor
+
+result = evaluate_bar_factor(factor, n_quantiles=5)
 ```
+
+> **破坏性变化提示**：为消除底层 `utils` 对上层 `backtest_and_analysis` 的反向隐式导入依赖，`FactorBase.evaluate_bar_factor(...)` 不再自动加载默认评测器（未显式传入 `evaluator` 回调时会直接抛出 `RuntimeError`）。外部脚本与研究代码请统一使用公开模块入口 `from backtest_and_analysis.time_series import evaluate_bar_factor` 并调用 `evaluate_bar_factor(factor, ...)`。
 
 `session_rolling(data, column, window, min_periods=None, within_session=True,
 warmup_sessions=0, warmup_bars=0, aggregation='mean')` 在桥接模块中也可直接导入。
