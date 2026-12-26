@@ -1723,7 +1723,7 @@ def test_nere3237_g1_bbo_directional_quantization_flip_and_mid_mode(tmp_path: Pa
 
 @pytest.mark.parametrize("tamper_bps", [1.0, -1.0])
 def test_nere3237_g4_l2_stress_slippage_golden_and_vwap_tamper_rejection(tmp_path: Path, tamper_bps: float) -> None:
-    """NERE-3237 G4 (I5 golden sample): ask BBO 100, VWAP 101, stress 1%, qty 1, EOD 100, fee 0 -> px 102.01, PnL -2.01, costs.slippage 2.01; +/-1 bp tamper rejected."""
+    """NERE-3237 G4 / NERE-3286 CB-G2-2 (I5 golden sample): ask BBO 100, VWAP 101, stress 1%, qty 1, EOD 100, fee 0 -> px 102.01, PnL -2.01, costs.slippage 1.01 (Decision #1: abs(recorded_px - raw_vwap), excluding depth impact); +/-1 bp tamper rejected."""
     t0 = _ts(f"{_S0}T00:00:00Z")
     l2 = pd.DataFrame([dict(
         instrument_id=_C, timestamp_utc=t0, sequence=1,
@@ -1743,7 +1743,7 @@ def test_nere3237_g4_l2_stress_slippage_golden_and_vwap_tamper_rejection(tmp_pat
     assert fill["price"] == pytest.approx(102.01)
     assert eq["pnl"] == pytest.approx(-2.01)
     assert eq["equity"] == pytest.approx(1_000.0 - 2.01)
-    assert cost["slippage"] == pytest.approx(2.01)
+    assert cost["slippage"] == pytest.approx(1.01)
     assert cost["commission"] == pytest.approx(0.0)
 
     imp_ok = import_execution_record(
@@ -1766,7 +1766,7 @@ def test_nere3237_g4_l2_stress_slippage_golden_and_vwap_tamper_rejection(tmp_pat
     eq_bad.loc[0, "pnl"] = tampered_pnl
     eq_bad.loc[0, "equity"] = 1_000.0 + tampered_pnl
     costs_bad = rec.costs.to_pandas()
-    costs_bad.loc[0, "slippage"] = abs(tampered_px - 100.0)
+    costs_bad.loc[0, "slippage"] = abs(tampered_px - 101.0)
     bad_dir = write_execution_record(
         tmp_path / "tampered", fills=f_bad, daily_positions=rec.daily_positions, equity=eq_bad,
         costs=costs_bad, cashflows=rec.cashflows, bundle_hash=env["bundle"].bundle_hash,
@@ -1783,6 +1783,19 @@ def test_nere3237_g4_l2_stress_slippage_golden_and_vwap_tamper_rejection(tmp_pat
         ),
     )
     assert not imp_bad.ok and imp_bad.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+def test_l2_memo_separates_depth(tmp_path: Path) -> None:
+    """NERE-3286 CB-G2-2 (Codex B1): multi-level L2 costs.slippage uses raw_vwap, excluding depth impact."""
+    book = pd.DataFrame([dict(
+        instrument_id=_C, timestamp_utc=_ts(f"{_S0}T00:00:00Z"), sequence=1,
+        bid_prices=[99.], bid_sizes=[10.], ask_prices=[100., 102.], ask_sizes=[.5, .5])])
+    _, _, r = _replay(tmp_path / "case", [_signal(_S0, 0, .1)],
+        l2=book, days=(_S0,), rules=_perp_rules(fill_kind="l2_orderbook",
+        fee_rate=0., imr=.1, mmr=.05),
+        cfg=CryptoPerpConfig(initial_capital=1000., slippage_rate=.01))
+    assert r.fills["price"][0].as_py() == pytest.approx(102.01)
+    assert r.costs["slippage"][0].as_py() == pytest.approx(1.01)
 
 
 @pytest.mark.parametrize("case", ["isolated", "cross_mid", "cross_marked_100"])
@@ -3402,7 +3415,8 @@ def test_nere3273_combined_cb1_cb2_cb5_i1_i5_i6_conservation(tmp_path: Path) -> 
             dict(timestamp_utc=t_d1_close, session_date=_S1, equity=991.273299, pnl=4.6014505),
         ]),
         "costs": pd.DataFrame([
-            dict(session_date=_S0, commission=1.0481515, slippage=80.3, other=0.0),
+            # NERE-3286 CB-G2-2 (Decision #1): raw_vwap slippage memo (0.4 + 0.4015 + 0.4985) + 0.0 for zero-slip L2 liquidation
+            dict(session_date=_S0, commission=1.0481515, slippage=1.3, other=0.0),
             dict(session_date=_S1, commission=0.0495495, slippage=0.099, other=0.0),
         ]),
         "cashflows": pd.DataFrame([

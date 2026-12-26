@@ -35,6 +35,7 @@ class VerificationPolicy:
     require_full_liquidation: bool = False
     allow_l2_same_ts_stepping: bool = False
     allow_expiry_settlement: bool = True
+    allow_liquidation_open: bool = False
 
 
 _FROZEN_OPTION_MAPPING_FIELDS = (

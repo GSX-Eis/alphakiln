@@ -565,6 +565,143 @@ def _check_mark_liquidations(
         _req((inst, ts_ns, s_date) in verified_events, E, f"Unverified liquidation {label} ({inst}) on {s_date}")
 
 
+def _check_bar_close_liquidations(
+    matched_fills: Sequence[Mapping[str, Any]], cashflows_by_sess: Mapping[str, Sequence[Mapping[str, Any]]],
+    bars_by_inst: Mapping[str, Sequence[_BarRow]], *,
+    expected_sessions: Sequence[str], initial_capital: float, multipliers: Mapping[str, float],
+    maintenance_margin_rates: Mapping[str, float] | None, equity_atol: float, qty_eps: float,
+    venue_by_instrument: Mapping[str, str] | None = None, venue_capitals: Mapping[str, float] | None = None,
+    costs_other: Mapping[str, float] | None = None,
+) -> None:
+    """Independently verify bar_close liquidation_close and deferred liquidation_open fills against MMR breaches."""
+    E = ImportCheckId.EQUITY_MISMATCH
+    if not any(_is_liq_fill(f) for f in matched_fills):
+        return
+    _req(
+        isinstance(maintenance_margin_rates, Mapping) and bool(maintenance_margin_rates), E,
+        "Bar-close liquidation fill requires trusted non-empty maintenance_margin_rates for independent trigger verification",
+    )
+    assert maintenance_margin_rates is not None
+    expected_set = set(expected_sessions)
+    use_venues = bool(venue_by_instrument and venue_capitals)
+    wallet: dict[str, float] = (
+        {v: _req_finite_float(cap, E, f"venue_capitals[{v!r}]", positive=True) for v, cap in (venue_capitals or {}).items()}
+        if use_venues else {"__ALL__": float(initial_capital)}
+    )
+
+    def _venue_of(inst: str) -> str:
+        if not use_venues:
+            return "__ALL__"
+        assert venue_by_instrument is not None and venue_capitals is not None
+        _req(inst in venue_by_instrument and venue_by_instrument[inst] in venue_capitals, E, f"Missing venue mapping/capital for {inst!r}")
+        return venue_by_instrument[inst]
+
+    def _cf_venue(c: Mapping[str, Any]) -> str:
+        if not use_venues:
+            return "__ALL__"
+        cid_c = c.get("instrument_id")
+        if cid_c is not None and not pd.isna(cid_c) and str(cid_c).strip():
+            return _venue_of(str(cid_c).strip())
+        raw_v = c.get("venue")
+        v_str = str(raw_v).strip() if raw_v is not None and not pd.isna(raw_v) and str(raw_v).strip() else None
+        _req(v_str is not None and v_str in wallet, E, f"Cashflow {c.get('cashflow_id')!r}: missing or unknown venue {v_str!r} in multi-venue mode")
+        assert v_str is not None
+        return v_str
+
+    fills_by_s_t: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    for f in matched_fills:
+        fills_by_s_t.setdefault((str(f["session_date"]), int(f["ts_ns"])), []).append(f)
+    cfs_by_s_t: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    for s_d, rows in cashflows_by_sess.items():
+        for c in rows:
+            cfs_by_s_t.setdefault((s_d, int(c["ts_ns"])), []).append(c)
+    closes_by_s_t: dict[tuple[str, int], list[_BarRow]] = {}
+    for blist in bars_by_inst.values():
+        for b in blist:
+            if b.session_date in expected_set and math.isfinite(b.close):
+                closes_by_s_t.setdefault((b.session_date, b.end_ns), []).append(b)
+
+    qty: dict[str, float] = {}
+    avg_e: dict[str, float] = {}
+    last_close: dict[str, float] = {}
+    pending_liq: set[str] = set()
+
+    def _apply_fill(f: Mapping[str, Any]) -> None:
+        inst, dq, px = str(f["instrument_id"]), float(f["signed_qty"]), float(f["price"])
+        mult, fv = float(f["multiplier"]), float(f["fee"])
+        old_q, old_avg = qty.get(inst, 0.0), avg_e.get(inst, 0.0)
+        cq = 0.0 if (abs(old_q) <= qty_eps or old_q * dq > 0.0) else min(abs(old_q), abs(dq))
+        realized = ((1.0 if old_q > 0.0 else -1.0) * cq * (px - old_avg) * mult) if cq > 0.0 else 0.0
+        wallet[_venue_of(inst)] += realized - fv
+        nq = old_q + dq
+        if abs(nq) <= qty_eps:
+            qty.pop(inst, None); avg_e.pop(inst, None); pending_liq.discard(inst)
+        elif abs(old_q) <= qty_eps or old_q * nq < 0.0:
+            qty[inst], avg_e[inst] = nq, px
+            pending_liq.discard(inst)
+        elif abs(nq) > abs(old_q):
+            avg_e[inst] = (abs(old_q) * old_avg + abs(dq) * px) / abs(nq)
+            qty[inst] = nq
+        else:
+            qty[inst] = nq
+
+    for s in expected_sessions:
+        ts_list = sorted({
+            *(t for ss, t in fills_by_s_t if ss == s),
+            *(t for ss, t in cfs_by_s_t if ss == s),
+            *(t for ss, t in closes_by_s_t if ss == s),
+        })
+        for ts_ns in ts_list:
+            closed_cids: set[str] = set()
+            for b in closes_by_s_t.get((s, ts_ns), ()):
+                last_close[b.instrument_id] = b.close
+                closed_cids.add(b.instrument_id)
+            liq_cfs_here: list[Mapping[str, Any]] = []
+            for c in cfs_by_s_t.get((s, ts_ns), ()):
+                if c["kind"] == "liquidation":
+                    liq_cfs_here.append(c)
+                    continue
+                wallet[_cf_venue(c)] += float(c["base_amount"])
+            breached_now: set[str] = set()
+            if closed_cids:
+                for v_k in sorted(wallet):
+                    ov = [c for c in qty if abs(qty[c]) > qty_eps and _venue_of(c) == v_k]
+                    if not ov:
+                        continue
+                    px_map = {c: last_close.get(c, avg_e[c]) for c in ov}
+                    mmr_map = {}
+                    for c in ov:
+                        _req(c in multipliers and math.isfinite(float(multipliers[c])) and float(multipliers[c]) > 0.0, E, f"Missing valid multiplier for {c} at bar_close liquidation check")
+                        _req(c in maintenance_margin_rates, E, f"Missing maintenance_margin_rate for {c} at bar_close liquidation check")
+                        mmr_c = _req_finite_float(maintenance_margin_rates[c], E, f"maintenance_margin_rates[{c!r}]", positive=True)
+                        _req(mmr_c <= 1.0, E, f"maintenance_margin_rates[{c!r}] must be <= 1.0, got {mmr_c!r}")
+                        mmr_map[c] = mmr_c
+                    eq_v = wallet[v_k] + math.fsum(qty[c] * (px_map[c] - avg_e[c]) * float(multipliers[c]) for c in ov)
+                    maint_v = math.fsum(abs(qty[c]) * px_map[c] * float(multipliers[c]) * mmr_map[c] for c in ov)
+                    if eq_v < maint_v:
+                        breached_now.update(ov)
+                        pending_liq.update(ov)
+            fills_here = fills_by_s_t.get((s, ts_ns), ())
+            liq_fills_here = [f for f in fills_here if _is_liq_fill(f)]
+            reg_fills_here = [f for f in fills_here if not _is_liq_fill(f)]
+            for lf in liq_fills_here:
+                inst, fk, lq = str(lf["instrument_id"]), str(lf["fill_kind"]), float(lf["signed_qty"])
+                _req(inst in qty and abs(qty[inst]) > qty_eps and qty[inst] * lq < 0.0, E, f"Bar-close liquidation {lf['fill_id']!r} ({inst}) has no open reducing position")
+                if fk == "liquidation_close":
+                    _req(inst in breached_now, E, f"Liquidation fill {lf['fill_id']!r} ({inst}) on {s} unsupported by bar_close MMR breach")
+                    _req(abs(qty[inst] + lq) <= qty_eps, E, f"Close liquidation fill {lf['fill_id']!r} ({inst}) must close full position {qty[inst]}")
+                else:
+                    _req(inst in pending_liq, E, f"Deferred liquidation_open fill {lf['fill_id']!r} ({inst}) on {s} has no prior bar_close MMR breach evidence")
+                    _req(abs(lq) <= abs(qty[inst]) + qty_eps, E, f"Deferred liquidation_open fill {lf['fill_id']!r} ({inst}) overshoots open position {qty[inst]}")
+                _apply_fill(lf)
+            for lc in liq_cfs_here:
+                wallet[_cf_venue(lc)] += float(lc["base_amount"])
+            for rf in reg_fills_here:
+                _apply_fill(rf)
+        if not use_venues and costs_other and (oc := float(costs_other.get(s, 0.0))) != 0.0:
+            wallet["__ALL__"] -= oc
+
+
 def _check_equity_mtm(
     record: ExecutionRecord, matched_fills: list[dict[str, Any]], pos_by_sess: Mapping[str, Mapping[str, float]],
     by_sess_bar: Mapping[tuple[str, str], _BarRow], sess_segs: Mapping[str, list[tuple[int, int]]], *,
