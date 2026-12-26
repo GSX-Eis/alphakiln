@@ -1022,7 +1022,7 @@ def test_b5_liquidation_deferred_across_limit_down(
         options=ImportVerificationOptions(
             initial_capital=100_000.0, fill_model="bar_open", slippage_rate=slippage_rate,
             allow_close_liquidation=True, target_weight_basis="margin", margin_rates={"RB2605.SHFE": 0.1},
-            weight_tolerance=0.05,
+            maintenance_margin_rates={"RB2605.SHFE": 0.08}, weight_tolerance=0.05,
         ),
     )
     assert imp.ok, imp.error
@@ -2251,7 +2251,12 @@ def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _b
         tmp_path / "crash" / "exec" / "execution_record", signal_pack=ctx_crash["pack"],
         snapshot_manifest=ctx_crash["snap"], market_db=ctx_crash["prof"].db_id,
         data_bindings=ctx_crash["bindings"], slot=ctx_crash["slot"], execution_dir=tmp_path / "imp_c3",
-        options=ImportVerificationOptions(initial_capital=20_000.0, leverage=5.0, allow_close_liquidation=True),
+        options=ImportVerificationOptions(
+            initial_capital=20_000.0, leverage=5.0, allow_close_liquidation=True,
+            maintenance_margin_rates={a_id: 0.08, b_id: 0.08},
+            venue_by_instrument={a_id: "VENUE_A", b_id: "VENUE_B"},
+            venue_capitals={"VENUE_A": 10_000.0, "VENUE_B": 10_000.0},
+        ),
     )
     assert imp.ok, imp.error
 
@@ -2972,11 +2977,11 @@ def test_nere3270_margin_preview_uses_settlement_fee(tmp_path: Path, _base: tupl
     assert (diag["margin_clipped_events"], diag["liquidation_count"]) == (1, 0)
 
 
-@pytest.mark.parametrize("mode", ["bar_open", "l2_orderbook"])
+@pytest.mark.parametrize("mode", ["bar_open", "l2_orderbook", "l2_orderbook_multilevel"])
 def test_nere3270_cross_backend_parity_nautilus_vs_crypto_perp_i5_i6(
     tmp_path: Path, _base: tuple[Any, Any, Path], mode: str
 ) -> None:
-    """NERE-3270 CE#5 (I5/I6): Nautilus and crypto_perp_native match identically on 3-step slippage ledger and positions."""
+    """NERE-3270 CE#5 / NERE-3286 CB-G2-2 (I5/I6): Nautilus and crypto_perp_native match identically on 3-step slippage ledger (including multi-level L2) and positions."""
     from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, run_crypto_perp_backtest
     from tools.backtest_backends.importer import import_execution_record
     from utils.contracts.execution_rules import load_execution_rules_from_bytes
@@ -2990,13 +2995,16 @@ def test_nere3270_cross_backend_parity_nautilus_vs_crypto_perp_i5_i6(
     t0, t1 = _R1_T0, _R1_T1
     slip = 0.001
     fee_r = 0.0005
+    is_l2 = mode.startswith("l2_orderbook")
+    is_multilevel = mode == "l2_orderbook_multilevel"
+    fill_kind = "l2_orderbook" if is_l2 else "bar_open"
     rule = dict(
         fee_mode="notional_rate", fee_open=fee_r, fee_close=fee_r, fee_close_today=fee_r,
         margin_rate=0.2, maintenance_margin_rate=0.1, tick_size=0.01,
     )
     rules_nau = dict(
         schema_version="execution_rules.v1", price_limit_model={"enabled": False},
-        defaults={"linear_perp": rule}, products={}, contracts={}, fill_model={"kind": mode},
+        defaults={"linear_perp": rule}, products={}, contracts={}, fill_model={"kind": fill_kind},
     )
     rules_cp = {**rules_nau, "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"}}
     mark_df = pd.DataFrame([
@@ -3004,9 +3012,10 @@ def test_nere3270_cross_backend_parity_nautilus_vs_crypto_perp_i5_i6(
         dict(instrument_id=cid, timestamp_utc=t1, end_utc=t1 + pd.Timedelta(hours=1), mark_open=100.0, mark_high=100.0, mark_low=100.0, mark_close=100.0),
     ])
     aux: dict[str, pd.DataFrame] = {"mark_and_index_bars": mark_df}
-    if mode == "l2_orderbook":
+    if is_l2:
+        t0_asks = ([100.0, 102.0], [10.0, 90.0]) if is_multilevel else ([100.0], [100.0])
         aux["orderbook_l2"] = pd.DataFrame([
-            dict(instrument_id=cid, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=cid, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=t0_asks[0], ask_sizes=t0_asks[1]),
             dict(instrument_id=cid, timestamp_utc=t1, sequence=2, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
         ])
     res_nau, _, ctx = _build_utc_nautilus_case(
@@ -3033,7 +3042,7 @@ def test_nere3270_cross_backend_parity_nautilus_vs_crypto_perp_i5_i6(
             rdir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
             data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / f"imp_{label}",
             options=ImportVerificationOptions(
-                initial_capital=10_000.0, fill_model=mode, valuation_price_source=vsrc, slippage_rate=slip,
+                initial_capital=10_000.0, fill_model=fill_kind, valuation_price_source=vsrc, slippage_rate=slip,
                 weight_tolerance=0.05, maintenance_margin_rates={cid: 0.1} if vsrc == "mark_price" else None,
             ),
         )
@@ -3041,11 +3050,11 @@ def test_nere3270_cross_backend_parity_nautilus_vs_crypto_perp_i5_i6(
     nf, cf = rec_nau.fills.to_pylist(), rec_cp.fills.to_pylist()
     assert [(f["side"], f["qty"]) for f in nf] == [(f["side"], f["qty"]) for f in cf] == [("BUY", 20.0), ("SELL", 20.0)]
     assert [f["price"] for f in nf] == pytest.approx([f["price"] for f in cf], abs=1e-12)
-    assert [f["price"] for f in nf] == pytest.approx([100.1, 99.9], abs=1e-12)
+    assert [f["price"] for f in nf] == pytest.approx([101.101, 99.9] if is_multilevel else [100.1, 99.9], abs=1e-12)
     assert [f["fee"] for f in nf] == pytest.approx([f["fee"] for f in cf], abs=1e-12)
     assert rec_nau.costs["commission"].to_pylist() == pytest.approx(rec_cp.costs["commission"].to_pylist(), abs=1e-12)
     assert rec_nau.costs["slippage"].to_pylist() == pytest.approx(rec_cp.costs["slippage"].to_pylist(), abs=1e-12)
-    assert rec_nau.costs["slippage"].to_pylist() == pytest.approx([4.0], abs=1e-12)
+    assert rec_nau.costs["slippage"].to_pylist() == pytest.approx([4.02 if is_multilevel else 4.0], abs=1e-12)
     assert rec_nau.equity["equity"].to_pylist() == pytest.approx(rec_cp.equity["equity"].to_pylist(), abs=1e-9)
     _assert_i6_conservation(rec_nau)
     _assert_i6_conservation(rec_cp)

@@ -2140,20 +2140,43 @@ def test_nautilus_a4_a5_a6_dual_backend_leverage_margin_slippage_parity(
     assert r_margin["nautilus"].fills["qty"].to_pylist() == [29.0, 29.0]
 
     r_slip = _run_pair("a6_slip", lev=1.0, basis="notional", slip=0.001)
-    assert r_slip["nautilus"].fills["price"].to_pylist() == r_base["nautilus"].fills["price"].to_pylist()
+    base_df = r_base["nautilus"].fills.to_pandas()
     fills_df = r_slip["nautilus"].fills.to_pandas()
-    expected_slip_by_day = (0.001 * fills_df["qty"].abs() * fills_df["price"] * fills_df["multiplier"]).tolist()
+    exp_slip_px = [
+        px * (1.0 + 0.001) if side == "BUY" else px * (1.0 - 0.001)
+        for px, side in zip(base_df["price"].tolist(), base_df["side"].tolist())
+    ]
+    assert fills_df["price"].tolist() == pytest.approx(exp_slip_px, abs=1e-9)
+    exp_slip_fees = (fills_df["qty"].abs() * fills_df["price"] * fills_df["multiplier"] * fee_r).tolist()
+    assert fills_df["fee"].tolist() == pytest.approx(exp_slip_fees, abs=1e-12)
+    assert r_slip["nautilus"].costs["commission"].to_pylist() == pytest.approx(exp_slip_fees, abs=1e-12)
+    expected_slip_by_day = [
+        abs(rec_px - raw_px) * abs(q) * mult
+        for rec_px, raw_px, q, mult in zip(fills_df["price"], base_df["price"], fills_df["qty"], fills_df["multiplier"])
+    ]
     assert r_slip["nautilus"].costs["slippage"].to_pylist() == pytest.approx(expected_slip_by_day, abs=1e-9)
     eq0 = r_base["nautilus"].equity.to_pandas().set_index("session_date")["equity"]
     eqs = r_slip["nautilus"].equity.to_pandas().set_index("session_date")["equity"]
-    cum_slip = pd.Series(expected_slip_by_day, index=days).cumsum()
+    base_comm = r_base["nautilus"].costs["commission"].to_pylist()
+    slip_comm = r_slip["nautilus"].costs["commission"].to_pylist()
+    cum_delta = pd.Series([s + (sc - bc) for s, sc, bc in zip(expected_slip_by_day, slip_comm, base_comm)], index=days).cumsum()
     for d in days:
-        assert (eq0.loc[d] - eqs.loc[d]) == pytest.approx(cum_slip.loc[d], abs=1e-6)
+        assert (eq0.loc[d] - eqs.loc[d]) == pytest.approx(cum_delta.loc[d], abs=1e-6)
     r_sub = _run_pair("a6_subcent", lev=1.0, basis="notional", slip=1e-7)
-    sub_exp = (1e-7 * fills_df["qty"].abs() * fills_df["price"] * fills_df["multiplier"]).tolist()
+    sub_df = r_sub["nautilus"].fills.to_pandas()
+    exp_sub_px = [
+        px * (1.0 + 1e-7) if side == "BUY" else px * (1.0 - 1e-7)
+        for px, side in zip(base_df["price"].tolist(), base_df["side"].tolist())
+    ]
+    assert sub_df["price"].tolist() == pytest.approx(exp_sub_px, abs=1e-12)
+    sub_exp = [
+        abs(rec_px - raw_px) * abs(q) * mult
+        for rec_px, raw_px, q, mult in zip(sub_df["price"], base_df["price"], sub_df["qty"], sub_df["multiplier"])
+    ]
     assert r_sub["nautilus"].costs["slippage"].to_pylist() == pytest.approx(sub_exp, abs=1e-12)
     eq_sub = r_sub["nautilus"].equity.to_pandas().set_index("session_date")["equity"]
-    assert (eq0.loc[days[0]] - eq_sub.loc[days[0]]) == pytest.approx(sub_exp[0], abs=1e-9)
+    sub_comm = r_sub["nautilus"].costs["commission"].to_pylist()
+    assert (eq0.loc[days[0]] - eq_sub.loc[days[0]]) == pytest.approx(sub_exp[0] + (sub_comm[0] - base_comm[0]), abs=1e-9)
 
 
 @pytest.mark.slow
@@ -2352,9 +2375,11 @@ def test_roll_close_fallback_missing_entire_session(tmp_path, monkeypatch, capsy
     assert rc == 0 and res["ok"], res.get("error")
     rec = read_execution_record(next(x["path"] for x in res["artifacts"] if x["artifact_type"] == "execution_record"))
     fills = rec.fills.to_pylist()
-    assert [(f["instrument_id"], f["side"], f["qty"], f["price"]) for f in fills] == [
-        (a, "BUY", 10.0, 4000.0), (a, "SELL", 10.0, 4040.0), (b, "BUY", 9.0, 4050.0),
+    assert [(f["instrument_id"], f["side"], f["qty"]) for f in fills] == [
+        (a, "BUY", 10.0), (a, "SELL", 10.0), (b, "BUY", 9.0),
     ]
+    exp_px = [4000.0 * (1.0 + slip_rate), 4040.0, 4050.0 * (1.0 + slip_rate)]
+    assert [f["price"] for f in fills] == pytest.approx(exp_px, abs=1e-9)
     pos_by_day: dict[str, dict[str, float]] = {}
     for p in rec.daily_positions.to_pylist():
         pos_by_day.setdefault(p["session_date"], {})[p["instrument_id"]] = p["qty"]
@@ -2363,17 +2388,20 @@ def test_roll_close_fallback_missing_entire_session(tmp_path, monkeypatch, capsy
         assert rec.equity["equity"].to_pylist() == pytest.approx([1_004_000.0, 1_008_500.0])
         assert rec.equity["pnl"].to_pylist() == pytest.approx([4_000.0, 4_500.0])
     else:
-        fee_open_a = 10 * 4000.0 * 10.0 * slip_rate
-        fee_fb_a = 10 * fee_close + 10 * 4040.0 * 10.0 * slip_rate
-        fee_open_b = 9 * 4050.0 * 10.0 * slip_rate
-        assert [f["fee"] for f in fills] == pytest.approx([fee_open_a, fee_fb_a, fee_open_b])
+        # Decision #1 three-step slippage + explicit zero-slippage roll_close_fallback (SELL 10 @ 4040.0).
+        fee_fb_a = 10.0 * fee_close
+        slip_open_a = abs(exp_px[0] - 4000.0) * 10.0 * 10.0
+        slip_open_b = abs(exp_px[2] - 4050.0) * 9.0 * 10.0
+        assert [f["fee"] for f in fills] == pytest.approx([0.0, fee_fb_a, 0.0], abs=1e-9)
         costs = {r["session_date"]: r for r in rec.costs.to_pylist()}
-        assert costs[d1]["commission"] == pytest.approx(fee_fb_a + fee_open_b)
-        assert costs[d1]["slippage"] == pytest.approx((10 * 4040.0 + 9 * 4050.0) * 10.0 * slip_rate)
-        exp_pnl0 = 4_000.0 - fee_open_a
-        exp_pnl1 = 4_500.0 - (fee_fb_a + fee_open_b)
-        assert rec.equity["pnl"].to_pylist() == pytest.approx([exp_pnl0, exp_pnl1])
-        assert rec.equity["equity"].to_pylist() == pytest.approx([1_000_000.0 + exp_pnl0, 1_000_000.0 + exp_pnl0 + exp_pnl1])
+        assert costs[d0]["commission"] == pytest.approx(0.0, abs=1e-9)
+        assert costs[d0]["slippage"] == pytest.approx(slip_open_a, abs=1e-9)
+        assert costs[d1]["commission"] == pytest.approx(fee_fb_a, abs=1e-9)
+        assert costs[d1]["slippage"] == pytest.approx(slip_open_b, abs=1e-9)
+        exp_pnl0 = 4_000.0 - slip_open_a
+        exp_pnl1 = 4_500.0 - fee_fb_a - slip_open_b
+        assert rec.equity["pnl"].to_pylist() == pytest.approx([exp_pnl0, exp_pnl1], abs=1e-6)
+        assert rec.equity["equity"].to_pylist() == pytest.approx([1_000_000.0 + exp_pnl0, 1_000_000.0 + exp_pnl0 + exp_pnl1], abs=1e-6)
 
 
 @pytest.mark.parametrize("case", ["valid", "missing", "corrupt", "symlink", "bad_types"])
@@ -3468,3 +3496,99 @@ def test_nautilus_cli_fixture_patches_slot(
         rules_payload={},
     )
     assert bt_cfg._resolve_slot() is env["slot"]
+
+
+def test_vectorbt_native_equity_flat_bar_slippage_importable_and_tamper_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3286 CB-G2-6 (Gemini B3): vectorbt_native equity flat bar O=H=L=C=100 with slippage passes CLI+importer, and 1bp tamper fails closed."""
+    from tools.backtest_backends.importer import ImportCheckId, import_execution_record
+    from tools.backtest_backends.snapshot import export_backtest_snapshot
+    from utils.contracts.execution_record import write_execution_record
+    from utils.market_db import MarketDbProfile
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar("XSHG", "2026-01-01", "2026-01-31")
+    d0, d1 = "2026-01-05", "2026-01-06"
+    t0 = cal.session_on(d0, "RTH").segments[0][0].tz_convert("UTC")
+    t1 = cal.session_on(d1, "RTH").segments[0][0].tz_convert("UTC")
+    db_path = tmp_path / "eq_flat.duckdb"
+    prof = MarketDbProfile(
+        schema_version=1, db_id="eq_flat_cb_g2_6", market_domain="cn_equity", allowed_slot_providers=("duckdb_table",),
+        asset_classes=("equity",), exchanges=("XSHE",), exchange_aliases={}, timezone="Asia/Shanghai",
+        calendar_id="XSHG", calendar_source="exchange_schedule", calendar_coverage="2026-01-01..2026-01-31",
+        instrument_id_pattern=r"^\d{6}\.XSHE$", currency="CNY", frequencies=("1d",), session_views=("RTH",),
+        default_execution_profile="cn_equity_sim", market_rules={"st_filter": False, "price_limit": False, "t_plus": 0},
+        created_at_utc="2026-01-01T00:00:00Z",
+    )
+    init_market_db(db_path, prof)
+    with duckdb.connect(str(db_path)) as conn:
+        conn.register("bars_src", pd.DataFrame([
+            {"instrument_id": "000001.XSHE", "timestamp_utc": ts, "frequency": "1d", "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1_000_000.0}
+            for ts in (t0, t1)
+        ]))
+        conn.execute("CREATE TABLE market_bars AS SELECT * FROM bars_src")
+        register_entry(conn, CatalogEntry("1d", "market_bars", calendar_hash=cal.calendar_hash))
+    slot = SimpleNamespace(
+        slot_id="jq_ashare_local", slot_config_hash="a" * 64, calendar=cal, adjustment_policy="none",
+        market_db_profile=prof, bar_feed=SimpleNamespace(provider_kind="equity", view="RTH", frequency=None, bucket_strategy="session"),
+    )
+    b_dir, _ = _write_bundle(tmp_path / "bundle", slot, frequency="1d")
+    pack_dir = tmp_path / "signal_pack"
+    SignalExportTarget().export(
+        b_dir, pack_dir, market_db=db_path, slot=slot,
+        target_positions=[
+            {"timestamp_utc": t0.isoformat(), "session_id": d0, "instrument_id": "000001.XSHE", "target_weight": 0.5},
+            {"timestamp_utc": t1.isoformat(), "session_id": d1, "instrument_id": "000001.XSHE", "target_weight": 0.0},
+        ],
+    )
+    cfg_path = tmp_path / "bt.json"
+    cfg_path.write_text(json.dumps({"backtest": {"initial_capital": 100_000.0, "slippage_rate": 0.001, "fee_rate": 0.0}}), encoding="utf-8")
+    bindings = {"market_dbs": {prof.db_id: str(db_path)}}
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(bindings))
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: slot)
+    out_root = tmp_path / "out"
+    rc, res = _run_cli([
+        "backtest", "--backend", "vectorbt_native", "--bundle", str(pack_dir),
+        "--config", str(cfg_path), "--output-root", str(out_root), "--run-id", "flat_eq_slip",
+    ], capsys)
+    assert rc == 0 and res["ok"] is True, res.get("error")
+    rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+    snap_verify = export_backtest_snapshot(pack_dir, tmp_path / "snap_verify", slot=slot, data_bindings=bindings)
+    rec = read_execution_record(rec_path)
+    assert rec.fills["price"].to_pylist() == pytest.approx([100.1, 99.9], abs=1e-9)
+    assert rec.costs["slippage"].to_pylist() == pytest.approx([50.0, 50.0], abs=1e-9)
+
+    # Tampering fill[0].price by +1 bp MUST still be rejected fail-closed by importer!
+    f_bad = rec.fills.to_pandas()
+    f_bad.loc[0, "price"] = 100.1 * 1.0001
+    bad_dir = write_execution_record(
+        tmp_path / "tampered_eq", fills=f_bad, daily_positions=rec.daily_positions, equity=rec.equity,
+        costs=rec.costs, cashflows=rec.cashflows, bundle_hash=rec.metadata.bundle_hash,
+        signal_file_sha256=rec.metadata.signal_file_sha256, snapshot_manifest_sha256=snap_verify.manifest_sha256,
+        backend_id=rec.metadata.backend_id, backend_version=rec.metadata.backend_version,
+        backend_config_sha256=rec.metadata.backend_config_sha256,
+    )
+    imp_bad = import_execution_record(
+        bad_dir, signal_pack=pack_dir, snapshot_manifest=snap_verify,
+        data_bindings=bindings, slot=slot, execution_dir=tmp_path / "imp_bad",
+        options=ImportVerificationOptions(initial_capital=100_000.0, fill_model="bar_open", slippage_rate=0.001),
+    )
+    assert not imp_bad.ok and imp_bad.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+def test_nautilus_three_step_slippage_contract_expectations() -> None:
+    """NERE-3286 CB-G2-7 (Gemini B1): lock Decision #1 3-step slippage + zero-slippage roll_close_fallback contract without requiring Nautilus venv."""
+    from tools.backtest_backends._slippage import unslip_price
+
+    slip, fee_close = 0.0005, 3.0
+    rec_px = [4000.0 * (1.0 + slip), 4040.0, 4050.0 * (1.0 + slip)]
+    pure_fees = [0.0, 10.0 * fee_close, 0.0]
+    d0_slip = abs(rec_px[0] - 4000.0) * 10.0 * 10.0
+    d1_slip = abs(rec_px[2] - 4050.0) * 9.0 * 10.0  # roll_close_fallback is explicit zero-slip
+    assert rec_px == pytest.approx([4002.0, 4040.0, 4052.025])
+    assert pure_fees == pytest.approx([0.0, 30.0, 0.0])
+    assert d0_slip == pytest.approx(200.0)
+    assert d1_slip == pytest.approx(182.25)
+    assert unslip_price(rec_px[0], "BUY", slip, fill_id="f-0", inst="RB2605.SHFE") == pytest.approx(4000.0)
+    assert unslip_price(rec_px[2], "BUY", slip, fill_id="f-2", inst="RB2610.SHFE") == pytest.approx(4050.0)

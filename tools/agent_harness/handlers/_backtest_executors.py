@@ -582,6 +582,7 @@ def _resolve_import_params(plan: _BacktestExecPlan, outcome: _BackendExecOutcome
                     for cid in all_import_cids
                 }
                 import_margin_rates = {cid: float(r.margin_rate) for cid, r in resolved_rules.items()}
+                import_mmr = {cid: float(r.maintenance_margin_rate if r.maintenance_margin_rate is not None else r.margin_rate) for cid, r in resolved_rules.items()}
                 import_product_roots = {cid: str(r.product_root) for cid, r in resolved_rules.items()}
         nautilus_venue_map = {cid: _bt_cfg._resolve_contract_venue(cid, contract_specs.get(cid), resolved_slot) for cid in all_import_cids}
         nautilus_venues = sorted({v for v in nautilus_venue_map.values() if v})
@@ -591,6 +592,9 @@ def _resolve_import_params(plan: _BacktestExecPlan, outcome: _BackendExecOutcome
             import_venue_map, import_venue_caps = nautilus_venue_map, {v: plan.params.initial_capital / len(nautilus_venues) for v in nautilus_venues}
     elif use_futures_unit:
         import_margin_rates = {cid: float(futures_cfg.margin_rate_for(cid)) for cid in all_import_cids}
+    elif backend_id == BackendId.VECTORBT_NATIVE:
+        import_fill_model = "bar_open" if plan.execution_price_field == "open" else "bar"
+        import_slippage_rate = plan.params.slippage_rate
 
     return ImportVerificationOptions(
         initial_capital=plan.params.initial_capital,
@@ -612,5 +616,10 @@ def _resolve_import_params(plan: _BacktestExecPlan, outcome: _BackendExecOutcome
             require_full_liquidation=(import_val_src == "mark_price"),
             allow_l2_same_ts_stepping=(backend_id == BackendId.NAUTILUS and plan.resolved_strategy is not None),
             allow_expiry_settlement=True,
+            allow_liquidation_open=(
+                backend_id == BackendId.NAUTILUS
+                and futures_cfg.liquidation_policy == "liquidate"
+                and bool(import_mmr)
+            ),
         ),
     ), None

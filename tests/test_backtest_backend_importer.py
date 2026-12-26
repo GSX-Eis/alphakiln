@@ -2843,7 +2843,7 @@ def test_nere3270_zero_slippage_policy_for_special_categories(
 ) -> None:
     """NERE-3270 CE#2/P1-3: roll fallback, expiry settlement, close/deferred liquidation enforce explicit zero-slippage."""
     from types import SimpleNamespace
-    from tools.backtest_backends.importer import _BarRow, _check_fills_in_bars
+    from tools.backtest_backends.importer import VerificationPolicy, _BarRow, _check_fills_in_bars
 
     slip = 0.001
     t0 = int(pd.Timestamp("2026-03-10T00:00:00Z").value)
@@ -2885,7 +2885,7 @@ def test_nere3270_zero_slippage_policy_for_special_categories(
             dict(fill_id="liq-open-1", timestamp_utc=pd.Timestamp(t1, tz="UTC"), instrument_id=cid, side="SELL", qty=2.0, price=close_px, multiplier=1.0, fee=0.0, fill_kind="liquidation_open"),
         ]
         rec = SimpleNamespace(metadata=SimpleNamespace(backend_id=BackendId.NAUTILUS), fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]))
-        kw = dict(allow_close_liquidation=True)
+        kw = dict(allow_close_liquidation=True, verification_policy=VerificationPolicy(allow_liquidation_open=True))
         exp_close_px = 90.0
     else:
         close_px = 100.0 * (1.0 - slip) if apply_slip else 100.0
@@ -2925,7 +2925,7 @@ def test_nere3270_expiry_rejects_slipped_l2_price(
 ) -> None:
     """NERE-3270 R1 P1-5: L2 expiry with sufficient depth enforces exact zero-slippage VWAP (no wide-bar bypass)."""
     from types import SimpleNamespace as NS
-    from tools.backtest_backends.importer import _BarRow, _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+    from tools.backtest_backends.importer import VerificationPolicy, _BarRow, _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
 
     cid, day = "SYN-20260105.BINANCE", "2026-01-05"
     t0 = pd.Timestamp(day, tz="UTC").value
@@ -3038,7 +3038,7 @@ def test_nere3270_deferred_liquidation_accepts_partial_l2_fill(
     case_id: str, fill_model: str, liq_qty: float, liq_px: float, expect_rem: float | None
 ) -> None:
     """NERE-3270 R2 P1-2 (I6): liq-open- accepts valid partial reducing IOC fills while enforcing zero-slippage & bounds."""
-    from tools.backtest_backends.importer import _BarRow, _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+    from tools.backtest_backends.importer import VerificationPolicy, _BarRow, _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
 
     cid, day = "SYN.BINANCE", "2026-01-05"
     t0 = pd.Timestamp(day, tz="UTC").value
@@ -3064,6 +3064,7 @@ def test_nere3270_deferred_liquidation_accepts_partial_l2_fill(
     kw = dict(
         price_eps=1e-9, fill_model=fill_model, slippage_rate=0.001, allow_close_liquidation=True,
         l2_books={cid: books} if fill_model == "l2_orderbook" else None,
+        verification_policy=VerificationPolicy(allow_liquidation_open=True),
     )
     if expect_rem is not None:
         matched, _ = _check_fills_in_bars(rec, {(cid, t0): b0, (cid, t1): b1}, {cid: [b0, b1]}, {day: [(t0, t2)]}, **kw)
@@ -3439,3 +3440,93 @@ def test_nere3276_external_import_guide_example_matches_public_signature() -> No
     for name, fn in (("import_execution_record", import_execution_record), ("ImportVerificationOptions", ImportVerificationOptions)):
         call = calls[name]
         signature(fn).bind(*([None] * len(call.args)), **{kw.arg: None for kw in call.keywords})
+
+
+def test_liquidation_open_label_cannot_bypass_slippage() -> None:
+    """NERE-3286 CB-G2-5 (Opus B1): untrusted fill_kind='liquidation_open' cannot bypass bar_open slippage under default VerificationPolicy."""
+    from tools.backtest_backends import _checks_fills as cf
+
+    def _f(fid: str, ts: int, side: str, q: float, px: float, k: str) -> dict[str, Any]:
+        return dict(
+            fill_id=fid, timestamp_utc=ts, instrument_id="RB2605.SHFE", side=side, qty=q, price=px,
+            multiplier=10.0, fee=0.0, leg_id=None, spread_group_id=None, fill_kind=k,
+        )
+
+    a, s = "RB2605.SHFE", "2026-01-05"
+    b0 = cf._BarRow(a, 100, 200, s, 99.0, 101.0, 100.0, 100.0)
+    b1 = cf._BarRow(a, 200, 300, s, 99.0, 101.0, 100.0, 100.0)
+    rows = [_f("f-000001", 100, "BUY", 10.0, 100.1, "regular"), _f("f-000002", 200, "SELL", 4.0, 100.0, "liquidation_open")]
+    rec = SimpleNamespace(fills=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["fills"]))
+    with pytest.raises(importer_mod._CheckFailed) as exc_info:
+        cf._check_fills_in_bars(
+            rec, {(a, 100): b0, (a, 200): b1}, {a: [b0, b1]}, {s: [(100, 300)]},
+            price_eps=1e-9, allow_close_liquidation=True, fill_model="bar_open", slippage_rate=0.001,
+        )
+    assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+
+
+@pytest.mark.parametrize(
+    ("case_id", "liq_kind", "mmr_map", "explicit_open_policy", "expected_check"),
+    [
+        ("open_no_mmr_blocked_at_fill", "liquidation_open", None, False, ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value),
+        ("open_with_mmr_no_breach_blocked", "liquidation_open", {"RB2505.SHFE": 0.08, "RB2510.SHFE": 0.08}, True, ImportCheckId.EQUITY_MISMATCH.value),
+        ("close_no_mmr_blocked", "liquidation_close", None, False, ImportCheckId.EQUITY_MISMATCH.value),
+        ("close_with_mmr_no_breach_blocked", "liquidation_close", {"RB2505.SHFE": 0.08, "RB2510.SHFE": 0.08}, False, ImportCheckId.EQUITY_MISMATCH.value),
+    ],
+)
+def test_nere3286_bar_close_liquidation_labels_require_independent_mmr_breach(
+    tmp_path: Path,
+    case_id: str,
+    liq_kind: str,
+    mmr_map: dict[str, float] | None,
+    explicit_open_policy: bool,
+    expected_check: str,
+) -> None:
+    """NERE-3286 CB-G2-5 (Opus B1 + PE1): forged liquidation_open and liquidation_close fills fail closed under bar_close valuation."""
+    from tools.backtest_backends.importer import VerificationPolicy
+
+    env = _build_env(tmp_path)
+    opens, closes = env["opens"], env["closes"]
+    slip = 0.001
+    # S0 open=2990, close=3000 -> BUY 2 @ 2990*1.001 (eq ~1,000,140 >> maint ~4,800, zero MMR breach).
+    # S1 open=3005, close=3020 -> forge SELL as liquidation_open @ 3005 (0 slip) or liquidation_close @ 3000 (S0 close).
+    buy_px = 2990.0 * (1.0 + slip)
+    if liq_kind == "liquidation_open":
+        liq_ts, liq_qty, liq_px = opens[_S1], 1.0, 3005.0
+        dp_rows = [
+            {"session_date": _S0, "instrument_id": "RB2505.SHFE", "qty": 2.0},
+            {"session_date": _S1, "instrument_id": "RB2505.SHFE", "qty": 1.0},
+            {"session_date": _S2, "instrument_id": "RB2505.SHFE", "qty": 1.0},
+        ]
+        pnl0 = 2.0 * (3000.0 - buy_px) * 10.0
+        pnl1 = 2.0 * (3020.0 - 3000.0) * 10.0 - 1.0 * (3020.0 - liq_px) * 10.0
+        pnl2 = 1.0 * (3030.0 - 3020.0) * 10.0
+    else:
+        liq_ts, liq_qty, liq_px = closes[_S0], 2.0, 3000.0
+        dp_rows = [{"session_date": _S0, "instrument_id": "RB2505.SHFE", "qty": 0.0}]
+        pnl0 = 2.0 * (3000.0 - buy_px) * 10.0
+        pnl1, pnl2 = 0.0, 0.0
+    fills = pa.Table.from_pylist([
+        {"fill_id": "f-000001", "timestamp_utc": opens[_S0], "instrument_id": "RB2505.SHFE", "side": "BUY", "qty": 2.0, "price": buy_px, "multiplier": 10.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "regular"},
+        {"fill_id": "liq-000002", "timestamp_utc": liq_ts, "instrument_id": "RB2505.SHFE", "side": "SELL", "qty": liq_qty, "price": liq_px, "multiplier": 10.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": liq_kind},
+    ], schema=TABLE_SCHEMAS["fills"])
+    eq_vals = [_CAP + pnl0, _CAP + pnl0 + pnl1, _CAP + pnl0 + pnl1 + pnl2]
+    eq_tbl = pa.table({"timestamp_utc": [closes[_S0], closes[_S1], closes[_S2]], "session_date": [_S0, _S1, _S2], "equity": eq_vals, "pnl": [pnl0, pnl1, pnl2]}, schema=TABLE_SCHEMAS["equity"])
+    costs = pa.table({"session_date": [_S0, _S1, _S2], "commission": [0.0, 0.0, 0.0], "slippage": [abs(buy_px - 2990.0) * 20.0, 0.0, 0.0], "other": [0.0, 0.0, 0.0]}, schema=TABLE_SCHEMAS["costs"])
+    rec_dir = write_execution_record(
+        tmp_path / f"rec_{case_id}", fills=fills,
+        daily_positions=pa.Table.from_pylist(dp_rows, schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=eq_tbl, costs=costs, bundle_hash=env["bundle_hash"], signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.NAUTILUS,
+        backend_version="1.231.0", backend_config_sha256=_CFG_SHA,
+    )
+    res = import_execution_record(
+        rec_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        data_bindings=env["bindings"], slot=env["slot"], execution_dir=tmp_path / f"imp_{case_id}",
+        options=ImportVerificationOptions(
+            initial_capital=_CAP, fill_model="bar_open", slippage_rate=slip,
+            allow_close_liquidation=True, maintenance_margin_rates=mmr_map,
+            verification_policy=VerificationPolicy(allow_liquidation_open=True) if explicit_open_policy else None,
+        ),
+    )
+    assert not res.ok and res.failed_check_id == expected_check, f"{case_id}: got ok={res.ok}, check={res.failed_check_id}, err={res.error}"

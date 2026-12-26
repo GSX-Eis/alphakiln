@@ -542,7 +542,7 @@ def test_s4_i6_run_capital_batch_l2_impact_and_conservation(
     assert batch.all_ok, [t.error for t in batch.tiers]
     entry_sell_pxs: list[float] = []
     entry_buy_pxs: list[float] = []
-    slip_ratios: list[float] = []
+    net_returns: list[float] = []
     for tier in batch.tiers:
         assert tier.exit_code == 0 and tier.annual_trading_days == pytest.approx(365.0)
         assert tier.fill_count == 4 and tier.execution_record_path is not None
@@ -552,12 +552,14 @@ def test_s4_i6_run_capital_batch_l2_impact_and_conservation(
         h_open = fdf.loc[(fdf["instrument_id"] == _SYNH) & (fdf["side"] == "BUY")].iloc[0]
         entry_sell_pxs.append(float(p_open["price"]))
         entry_buy_pxs.append(float(h_open["price"]))
-        total_slip = float(rec.costs.to_pandas()["slippage"].sum())
-        slip_ratios.append(total_slip / tier.initial_capital)
-    # Larger capital tiers suffer strictly worse L2 fill prices and higher slippage per dollar of capital.
+        # NERE-3286 CB-G2-2 (Decision #1): slippage_rate=0 -> costs.slippage memo is 0 (depth impact lives in fill prices & PnL).
+        assert float(rec.costs.to_pandas()["slippage"].sum()) == pytest.approx(0.0)
+        final_eq = float(rec.equity.to_pandas()["equity"].iloc[-1])
+        net_returns.append((final_eq - tier.initial_capital) / tier.initial_capital)
+    # Larger capital tiers suffer strictly worse L2 fill prices and lower net return due to depth impact.
     assert entry_sell_pxs[0] > entry_sell_pxs[1] > entry_sell_pxs[2]
     assert entry_buy_pxs[0] < entry_buy_pxs[1] < entry_buy_pxs[2]
-    assert slip_ratios[0] < slip_ratios[1] < slip_ratios[2]
+    assert net_returns[0] > net_returns[1] > net_returns[2]
 
 
 def test_s4_i6_multi_venue_capitals_isolation_and_single_venue_liquidation(

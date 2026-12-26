@@ -452,6 +452,7 @@ def _check_fills_in_bars(
             assert stream is not None
             if is_liq:
                 _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): liquidation fill requires allow_close_liquidation")
+                _req(not is_open_liq or policy.allow_liquidation_open, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): deferred liquidation_open fill requires verification_policy.allow_liquidation_open")
                 pos_ok = (
                     abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0
                     and (abs(prior_pos + signed_qty) <= qty_eps if is_close_liq else abs(signed_qty) <= abs(prior_pos) + qty_eps)
@@ -475,7 +476,7 @@ def _check_fills_in_bars(
             sess_date = _resolve_liq_sess(inst, ts_ns, prior_pos, fallback=bar.session_date)
         elif is_open_liq:
             # Explicit zero-slippage policy for deferred liquidation fills (full or partial IOC reduction) at tradable open bar.
-            _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): deferred liquidation fill requires allow_close_liquidation")
+            _req(allow_close_liquidation and policy.allow_liquidation_open, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): deferred liquidation_open fill requires allow_close_liquidation and verification_policy.allow_liquidation_open")
             _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(signed_qty) <= abs(prior_pos) + qty_eps, F, f"fill {fill_id!r} ({inst}): deferred liquidation must reduce an existing position without overshooting")
             bar = exact.get((inst, ts_ns))
             _req(bar is not None and math.isfinite(bar.open), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): deferred liquidation requires exact tradable open bar")

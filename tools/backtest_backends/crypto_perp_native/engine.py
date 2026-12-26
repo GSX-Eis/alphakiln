@@ -716,10 +716,11 @@ class _CryptoPerpSimulation:
                     continue
             if self._use_l2:
                 assert self._l2 is not None
-                fq, vwap, ref_px = self._l2.sweep(cid, side, float(abs(eff_delta)), commit=True, allow_partial=False)
+                fq, vwap, _ = self._l2.sweep(cid, side, float(abs(eff_delta)), commit=True, allow_partial=False)
                 if fq + 1e-12 < float(abs(eff_delta)):
                     self._diag["l2_depth_rejected_events"] += 1
                     continue
+                ref_px = vwap
                 px = self._apply_slippage(vwap, cid, side)
             self._apply_fill(cid, eff_delta, px, ref_px, ts_ns, cur_s, leg=leg, sg=sg)
 
@@ -799,10 +800,11 @@ class _CryptoPerpSimulation:
                 return OrderResult(0.0, 0.0, 0.0, None, "below_min_notional")
         if self._use_l2:
             assert self._l2 is not None
-            fq, vwap, ref_px = self._l2.sweep(c, side_u, float(abs(eff_delta)), commit=True, allow_partial=False, limit_price=lim)
+            fq, vwap, _ = self._l2.sweep(c, side_u, float(abs(eff_delta)), commit=True, allow_partial=False, limit_price=lim)
             if fq + 1e-12 < float(abs(eff_delta)):
                 self._diag["l2_depth_rejected_events"] += 1
                 return OrderResult(0.0, 0.0, 0.0, None, "l2_depth_rejected")
+            ref_px = vwap
             px = self._apply_slippage(vwap, c, side_u)
         fid, fv, _ = self._apply_fill(c, eff_delta, px, ref_px, ts_ns, cur_s, leg=leg_s, sg=sg_s)
         if abs(new_gq) <= _QTY_EPS:
@@ -862,7 +864,7 @@ class _CryptoPerpSimulation:
         )
 
     def _liquidate_instrument(self, cid: str, cur_s: str, ts_ns: int, liq_now: set[str], liq_evs: list[LiquidationEvent]) -> None:
-        cl = lpx = self._last_mark[cid][4]
+        lpx = self._last_mark[cid][4]
         l_side, l_qty = ("SELL" if self._pos[cid].qty > 0 else "BUY"), float(abs(self._pos[cid].qty))
         cleared = tuple(sorted(g for g, q in self._group_pos[cid].items() if g is not None and abs(q) > _QTY_EPS))
         if self._use_l2:
@@ -870,7 +872,7 @@ class _CryptoPerpSimulation:
             fq, lpx, _ = self._l2.sweep(cid, l_side, l_qty, commit=True, allow_partial=False)
             if fq + 1e-12 < l_qty:
                 raise BacktestBackendError(f"Insufficient L2 depth to liquidate {cid}")
-        fid, fv, lf = self._apply_fill(cid, -self._pos[cid].qty, lpx, cl, ts_ns, cur_s, liq=True)
+        fid, fv, lf = self._apply_fill(cid, -self._pos[cid].qty, lpx, lpx, ts_ns, cur_s, liq=True)
         self._group_pos[cid].clear()
         liq_now.add(cid)
         liq_evs.append(LiquidationEvent(ts_ns, cur_s, cid, self._meta[cid]["venue"], l_side, l_qty, lpx, fv, lf, fid, cleared))

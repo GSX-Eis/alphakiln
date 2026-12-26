@@ -20,7 +20,7 @@ from tools.backtest_backends._checks_fills import (
     _fill_id_sort_key, _load_orderbook_l2,  # noqa: F401
 )
 from tools.backtest_backends._checks_ledger import (
-    _build_mark_bar_index, _check_cashflows, _check_equity_mtm, _check_funding_cashflows,
+    _build_mark_bar_index, _check_bar_close_liquidations, _check_cashflows, _check_equity_mtm, _check_funding_cashflows,
     _check_liquidation_fee_cashflows, _check_mark_liquidations, _check_position_continuity,
 )
 from tools.backtest_backends._contract_specs import (
@@ -187,11 +187,13 @@ def import_execution_record(
     if not isinstance(opts, ImportVerificationOptions):
         raise TypeError(f"options must be an ImportVerificationOptions instance or None, got {type(opts).__name__}")
     checks: list[ImportCheckItem] = []
+    has_trusted_mmr = isinstance(opts.maintenance_margin_rates, Mapping) and bool(opts.maintenance_margin_rates)
     policy = opts.verification_policy if opts.verification_policy is not None else VerificationPolicy(
         close_liq_l2_cutoff_before_session_end=(opts.valuation_price_source == "mark_price"),
         require_full_liquidation=(opts.valuation_price_source == "mark_price"),
         allow_l2_same_ts_stepping=False,
         allow_expiry_settlement=True,
+        allow_liquidation_open=(opts.valuation_price_source == "bar_close" and opts.allow_close_liquidation and has_trusted_mmr),
     )
     try:
         _req(opts.fill_model in _VALID_FILL_MODELS, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Unsupported fill_model {opts.fill_model!r}")
@@ -347,10 +349,19 @@ def import_execution_record(
                 sess_segs=sess_segs, costs_other=costs_other,
                 funding_schedule=funding_schedule, verification_policy=policy,
             )
-        elif opts.liquidation_fee_rate is not None:
-            _check_liquidation_fee_cashflows(
-                matched_fills, cashflows_by_sess, liquidation_fee_rate=opts.liquidation_fee_rate, equity_atol=opts.equity_atol,
+        else:
+            _check_bar_close_liquidations(
+                matched_fills, cashflows_by_sess, bars_by_inst,
+                expected_sessions=expected_sessions, initial_capital=float(opts.initial_capital),
+                multipliers=merged_mults, maintenance_margin_rates=opts.maintenance_margin_rates,
+                equity_atol=opts.equity_atol, qty_eps=opts.qty_eps,
+                venue_by_instrument=opts.venue_by_instrument, venue_capitals=opts.venue_capitals,
+                costs_other=costs_other,
             )
+            if opts.liquidation_fee_rate is not None:
+                _check_liquidation_fee_cashflows(
+                    matched_fills, cashflows_by_sess, liquidation_fee_rate=opts.liquidation_fee_rate, equity_atol=opts.equity_atol,
+                )
         checks.append(ImportCheckItem(
             ImportCheckId.EQUITY_MISMATCH.value, True, "Equity deltas, daily MTM PnL, fill fees, and cashflows reconcile",
         ))
