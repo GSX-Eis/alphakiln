@@ -530,7 +530,7 @@ def test_date_range_mode_rejects_removed_sqlite_backend_and_corruption_repair(
             date_range=date_range,
         )
 
-def test_symbolic_read_waits_for_writer_release(monkeypatch):
+def test_symbolic_read_waits_for_writer_release(tmp_path, monkeypatch):
     import select
     import subprocess
     import sys
@@ -539,7 +539,7 @@ def test_symbolic_read_waits_for_writer_release(monkeypatch):
     from utils.local_outputs import managed_output
 
     monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
-    with managed_output(None, "symbolic-reader-lock-test") as (scratch, lease):
+    with managed_output(tmp_path, "symbolic-reader-lock-test") as (scratch, lease):
         path = scratch / "synthetic.duckdb"
         with duckdb.connect(str(path)) as conn:
             conn.execute("SET threads=1")

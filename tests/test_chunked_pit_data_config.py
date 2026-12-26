@@ -9,6 +9,14 @@ from utils.factor_base import FactorBase
 from utils.data_access_config import load_data_access_config
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _isolate_pit_chunk_root(tmp_path_factory: pytest.TempPathFactory):
+    """Keep PIT chunk temporary staging out of the shared repository root."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ALPHAKILN_ROOT", str(tmp_path_factory.mktemp("chunked_pit_root")))
+        yield
+
+
 class CrossSection(FactorBase):
     def _get_raw_data_for_factor(self):
         return self._fetch_raw_data(['close', 'factor'], table_name='price_data')

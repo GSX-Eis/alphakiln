@@ -41,6 +41,14 @@ def _make_manifest(bundle_dir: Path, files: dict[str, str], *, tamper_rel: str |
         (bundle_dir / delete_rel).unlink()
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _isolate_dashboard_output_root(tmp_path_factory: pytest.TempPathFactory):
+    """Keep dashboard DuckDB spill dirs out of the shared repository root."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ALPHAKILN_ROOT", str(tmp_path_factory.mktemp("dashboard_portfolio_root")))
+        yield
+
+
 @pytest.fixture(scope="module")
 def portfolio_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     root = tmp_path_factory.mktemp("dash_portfolio")

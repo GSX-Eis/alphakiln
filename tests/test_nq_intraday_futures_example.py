@@ -274,27 +274,30 @@ def test_nq_intraday_output_dir_from_repo_root_creates_no_repo_artifacts(
 @pytest.fixture(scope="module")
 def full_report_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict:
     """Run the deterministic NQ 1m full-report ETH/RTH pipeline once for the module."""
-    from examples.nq_intraday_futures.run_full_report_example import run_full_report
+    import os
+    from examples.nq_intraday_futures import run_full_report_example as full_report_mod
 
     out_dir = tmp_path_factory.mktemp("nq_full_report")
+    isolated_root = tmp_path_factory.mktemp("nq_isolated_repo_root")
     external_outputs_dir = tmp_path_factory.mktemp("external_quantation_outputs")
-    before_root = {name: (ROOT / name).exists() for name in ("outputs", "tmp", "cache")}
+    existing_py = os.environ.get("PYTHONPATH", "")
     with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(full_report_mod, "REPO_ROOT", isolated_root)
+        mp.setenv("PYTHONPATH", f"{ROOT}{os.pathsep}{existing_py}" if existing_py else str(ROOT))
+        mp.setenv("ALPHAKILN_ROOT", str(isolated_root))
         mp.setenv("ALPHAKILN_OUTPUTS_DIR", str(external_outputs_dir))
-        summary = run_full_report(
+        summary = full_report_mod.run_full_report(
             out_dir,
             seed=42,
             n_boot=199,
             min_valid_replicates=180,
             run_dry_readback=False,
         )
-    after_root = {name: (ROOT / name).exists() for name in ("outputs", "tmp", "cache")}
     return {
         "out_dir": out_dir,
+        "isolated_root": isolated_root,
         "external_outputs_dir": external_outputs_dir,
         "summary": summary,
-        "before_root": before_root,
-        "after_root": after_root,
     }
 
 
@@ -411,9 +414,15 @@ def test_nq_full_report_e2e_contracts_and_session_isolation(
     from utils.session_calendar import SessionCalendar
 
     out_dir = full_report_bundle["out_dir"]
+    isolated_root = full_report_bundle["isolated_root"]
     summary = full_report_bundle["summary"]
     assert summary["ok"] is True
-    assert full_report_bundle["before_root"] == full_report_bundle["after_root"]
+    assert {name: (isolated_root / name).exists() for name in ("outputs", "tmp", "cache")} == {
+        "outputs": False,
+        "tmp": False,
+        "cache": False,
+    }
+    assert list(isolated_root.iterdir()) == []
     assert list(full_report_bundle["external_outputs_dir"].iterdir()) == []
 
     view_info = summary["views"][view]

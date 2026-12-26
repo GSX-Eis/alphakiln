@@ -17,6 +17,13 @@ from utils.market_db.identity import bind_market_db_fingerprint, slot_market_db_
 from utils.market_factor import MarketFactorValueStore, build_identity_record, compute_factor_identity_hash
 
 
+@pytest.fixture(autouse=True)
+def _isolate_synthesis_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep standalone execution_directory() outputs out of the shared repository root."""
+    monkeypatch.setenv("ALPHAKILN_ROOT", str(tmp_path))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(tmp_path / "outputs"))
+
+
 def _seed_synthesis_config(tmp_path: Path, *, factor_names: list[str], synthesis_methods: dict, performance_evaluation: dict, seed_factor: bool = False) -> Path:
     seed_start, start, end, cal_end, stocks = "2025-12-15", "2026-01-05", "2026-01-23", "2026-02-13", ["000001.XSHE", "000002.XSHE", "000003.XSHE", "000004.XSHE"]
     db_path, store = tmp_path / "market.duckdb", MarketFactorValueStore(tmp_path / "store")

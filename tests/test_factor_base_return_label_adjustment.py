@@ -50,6 +50,14 @@ SPLIT_DAY = "2024-01-03"
 SPLIT_EXTENDED = "2024-01-04"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _isolate_pit_chunk_root(tmp_path_factory: pytest.TempPathFactory):
+    """Keep PIT chunk temporary staging out of the shared repository root."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ALPHAKILN_ROOT", str(tmp_path_factory.mktemp("return_label_pit_root")))
+        yield
+
+
 def _create_split_db(path: Path, *, include_third_day: bool = False) -> None:
     """Create a synthetic A-share DuckDB with a 1-for-2 split on stock C (and 1-for-2 split on single stock S)."""
     rows = [
