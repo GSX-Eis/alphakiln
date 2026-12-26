@@ -72,6 +72,50 @@ def pinball_score(
     return -pinball_loss(y_true, y_pred, quantile)
 
 
+def _weighted_quantile(
+    values: np.ndarray,
+    quantile: float,
+    sample_weight: np.ndarray | None = None,
+) -> float:
+    """Exact (weighted) empirical quantile for warm-starting the intercept."""
+    if sample_weight is None:
+        return float(np.quantile(values, quantile))
+    positive_mask = sample_weight > 0.0
+    v = values[positive_mask]
+    w = sample_weight[positive_mask]
+    order = np.argsort(v, kind="mergesort")
+    v_sorted = v[order]
+    cdf = np.cumsum(w[order]) / float(np.sum(w))
+    idx = min(int(np.searchsorted(cdf, quantile, side="left")), len(v_sorted) - 1)
+    return float(v_sorted[idx])
+
+
+def _smoothed_mm_objective(
+    X: np.ndarray,
+    y: np.ndarray,
+    coef: np.ndarray,
+    intercept: float,
+    *,
+    tau: float,
+    alpha: float,
+    l1_ratio: float,
+    eps: float,
+    sw: np.ndarray | None,
+    sw_sum: float,
+) -> float:
+    """Exact Huber-smoothed convex objective majorized by Hunter-Lange MM."""
+    r = y - (X @ coef + intercept)
+    abs_r = np.abs(r)
+    h = np.where(abs_r <= eps, 0.5 * (r ** 2) / eps + 0.5 * eps, abs_r)
+    loss = 0.5 * h + (tau - 0.5) * r
+    data_term = float(np.sum(sw * loss)) / sw_sum if sw is not None else float(np.mean(loss))
+    reg_term = (
+        alpha * l1_ratio * float(np.sum(np.abs(coef)))
+        + 0.5 * alpha * (1.0 - l1_ratio) * float(np.sum(coef ** 2))
+    )
+    return data_term + reg_term
+
+
 # ---------------------------------------------------------------------------
 # QuantileElasticNet
 # ---------------------------------------------------------------------------
@@ -193,7 +237,9 @@ class QuantileElasticNet:
         init_model.fit(X, y, sample_weight=sw)
 
         self.coef_ = init_model.coef_.copy()
-        self.intercept_ = float(init_model.intercept_)
+        # Warm-start intercept at the exact weighted tau-quantile of initial residuals
+        # rather than the MSE mean, avoiding slow drift when weight mass clusters near tau.
+        self.intercept_ = _weighted_quantile(y - X @ self.coef_, self.quantile, sw)
 
         # --- Step 1: Hunter & Lange (2000) MM IRLS iterations ---
         tau = self.quantile
@@ -210,7 +256,12 @@ class QuantileElasticNet:
         # keep it tight so coordinate descent does not stall under large eff_scale.
         inner_tol = max(min(float(self.tol), 1e-8), 1e-12)
 
+        theta0: tuple[np.ndarray, float] | None = None
+        theta1: tuple[np.ndarray, float] | None = None
+
         for iteration in range(1, self.max_irls_iter + 1):
+            prev_coef = self.coef_.copy()
+            prev_intercept = self.intercept_
             y_pred = X @ self.coef_ + self.intercept_
             residual = y - y_pred
 
@@ -245,19 +296,71 @@ class QuantileElasticNet:
             )
             sub_model.fit(X, y_tilde, sample_weight=norm_w)
 
-            # Convergence check
+            # Convergence check on pure MM step
+            mm_coef = sub_model.coef_.copy()
+            mm_intercept = float(sub_model.intercept_)
             coef_change = (
-                float(np.max(np.abs(sub_model.coef_ - self.coef_)))
+                float(np.max(np.abs(mm_coef - prev_coef)))
                 if self.coef_.size
                 else 0.0
             )
-            intercept_change = abs(float(sub_model.intercept_) - self.intercept_)
-            self.coef_ = sub_model.coef_.copy()
-            self.intercept_ = float(sub_model.intercept_)
+            intercept_change = abs(mm_intercept - prev_intercept)
+            self.coef_ = mm_coef
+            self.intercept_ = mm_intercept
 
             if max(coef_change, intercept_change) <= stop_tol:
                 self.n_iter_irls_ = iteration
                 break
+
+            # Monotone SQUAREM extrapolation (Varadhan & Roland 2008) with strict
+            # smoothed-objective safeguard; skipped on the last iteration so the
+            # returned coefficients always come from a stabilizing MM ElasticNet step.
+            if iteration < self.max_irls_iter:
+                if theta0 is None:
+                    theta0 = (prev_coef, prev_intercept)
+                    theta1 = (mm_coef, mm_intercept)
+                else:
+                    r1 = np.append(theta1[0] - theta0[0], theta1[1] - theta0[1])
+                    r2 = np.append(mm_coef - theta1[0], mm_intercept - theta1[1])
+                    v = r2 - r1
+                    v_norm = float(np.linalg.norm(v))
+                    r1_norm = float(np.linalg.norm(r1))
+                    accepted = False
+                    if v_norm > 1e-14 and r1_norm > 0.0:
+                        step = -min(max(r1_norm / v_norm, 1.0), 100.0)
+                        if step < -1.0:
+                            f_mm = _smoothed_mm_objective(
+                                X, y, mm_coef, mm_intercept,
+                                tau=tau, alpha=float(self.alpha),
+                                l1_ratio=float(self.l1_ratio), eps=eps,
+                                sw=sw, sw_sum=sw_sum,
+                            )
+                            t0 = np.append(theta0[0], theta0[1])
+                            s = step
+                            for _ in range(4):
+                                cand = t0 - 2.0 * s * r1 + (s * s) * v
+                                c_cand = np.maximum(cand[:-1], 0.0) if self.positive else cand[:-1]
+                                i_cand = float(cand[-1])
+                                f_cand = _smoothed_mm_objective(
+                                    X, y, c_cand, i_cand,
+                                    tau=tau, alpha=float(self.alpha),
+                                    l1_ratio=float(self.l1_ratio), eps=eps,
+                                    sw=sw, sw_sum=sw_sum,
+                                )
+                                if f_cand < f_mm:
+                                    self.coef_ = c_cand
+                                    self.intercept_ = i_cand
+                                    accepted = True
+                                    break
+                                s = 0.5 * (s - 1.0)
+                                if s >= -1.05:
+                                    break
+                    if accepted:
+                        theta0 = None
+                        theta1 = None
+                    else:
+                        theta0 = theta1
+                        theta1 = (mm_coef, mm_intercept)
         else:
             self.n_iter_irls_ = self.max_irls_iter
 

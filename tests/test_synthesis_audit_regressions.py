@@ -308,3 +308,75 @@ def test_nere3297_quantile_elasticnet_mm_non_oscillatory_convergence(weighted: b
         )
     for prev, curr in zip(smooth_objs, smooth_objs[1:]):
         assert curr <= prev + 1e-8, f"Smoothed MM objective rose from {prev:.8f} to {curr:.8f}: {smooth_objs}"
+
+
+@pytest.mark.parametrize(
+    ("X_rows", "y_vals", "weights", "tau"),
+    [
+        (
+            [[-1.0], [1.0], [-1.0], [1.0]],
+            [0.0, 0.0, 1.0, 1.0],
+            [39.0, 39.0, 11.0, 11.0],
+            0.8,
+        ),
+        (
+            [[-1.0], [1.0], [-1.0], [1.0]],
+            [1.0, 1.0, 0.0, 0.0],
+            [39.0, 39.0, 11.0, 11.0],
+            0.2,
+        ),
+        (
+            [[-1.0], [-1.0], [1.0], [1.0]],
+            [0.0, 1.0, 0.0, -1.0],
+            [39.0, 11.0, 39.0, 11.0],
+            0.8,
+        ),
+        (
+            [[-1.0], [-1.0], [1.0], [1.0]],
+            [0.0, 1.0, 0.0, -1.0],
+            [39.0, 11.0, 39.0, 11.0],
+            0.2,
+        ),
+    ],
+    ids=[
+        "intercept-mass-q80",
+        "intercept-mass-q20",
+        "coef-mass-q80",
+        "coef-mass-q20",
+    ],
+)
+def test_nere3297_quantile_mm_meets_budget_with_mass_near_quantile(
+    X_rows: list[list[float]],
+    y_vals: list[float],
+    weights: list[float],
+    tau: float,
+) -> None:
+    """NERE-3297 R1 P1: weighted mass near tau meets 30/40-iter budget and stays monotone to 200 iters."""
+    from sklearn.linear_model import QuantileRegressor
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+
+    X = np.asarray(X_rows, dtype=np.float64)
+    y = np.asarray(y_vals, dtype=np.float64)
+    sw = np.asarray(weights, dtype=np.float64)
+    oracle = QuantileRegressor(quantile=tau, alpha=0.01, solver="highs").fit(X, y, sample_weight=sw)
+    oracle_obj = _weighted_quantile_objective(
+        X, y, oracle.coef_, float(oracle.intercept_), tau=tau, alpha=0.01, l1_ratio=1.0, sample_weight=sw
+    )
+
+    diffs: list[float] = []
+    for max_it in (30, 40, 200):
+        model = QuantileElasticNet(quantile=tau, alpha=0.01, l1_ratio=1.0, tol=1e-6, max_irls_iter=max_it).fit(
+            X, y, sample_weight=sw
+        )
+        diff = abs(
+            _weighted_quantile_objective(
+                X, y, model.coef_, model.intercept_, tau=tau, alpha=0.01, l1_ratio=1.0, sample_weight=sw
+            )
+            - oracle_obj
+        )
+        assert diff < 1e-3, f"max_irls_iter={max_it}: diff {diff:.6e} >= 1e-3"
+        diffs.append(diff)
+
+    assert diffs[1] <= diffs[0] + 1e-7
+    assert diffs[2] <= diffs[1] + 1e-7
+    assert diffs[2] < 1e-5
