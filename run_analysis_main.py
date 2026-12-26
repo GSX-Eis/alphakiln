@@ -165,10 +165,7 @@ def _open_native_cross_sectional_slot(config: Dict[str, Any], metrics: Optional[
     from slots.research import open_research_slot, resolve_research_slot
     from utils.duckdb_results_writer import connect_read_only_with_retry
 
-    stack = ExitStack()
-    if _resources is not None:
-        _resources["_slot_stack"] = stack
-    try:
+    with ExitStack() as stack:
         base_dir, explicit_slot_db = Path(str(config.get("_config_dir") or ".")).expanduser().resolve(), config.get("slot_db")
         frozen, resolved_base = resolve_research_slot(slot_arg if isinstance(slot_arg, str) else None, slot_id, base_dir)
         if market_db is not None:
@@ -184,9 +181,9 @@ def _open_native_cross_sectional_slot(config: Dict[str, Any], metrics: Optional[
             slot = build_slot_from_config(frozen, connection=conn, base_dir=resolved_base)
             if slot_db:
                 config["duckdb_path"] = str(Path(slot_db).expanduser().resolve())
-    except BaseException:
-        stack.close()
-        raise
+        owned = stack.pop_all()
+    if _resources is not None:
+        _resources["_slot_stack"] = owned
     profile = getattr(slot, "market_db_profile", None)
     slot_meta = {
         "provider": getattr(slot, "provider_kind", None), "slot_id": slot.slot_id,
