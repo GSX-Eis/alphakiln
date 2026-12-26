@@ -143,6 +143,7 @@ def _instantiate_gate_factor(
     slot: Any,
     frequency: str,
     args: argparse.Namespace,
+    output_frequency: str | None = None,
     duckdb_path: str | None = None,
     data_bindings: dict[str, Any] | None = None,
 ) -> Any:
@@ -160,8 +161,8 @@ def _instantiate_gate_factor(
         kwargs["duckdb_path"] = duckdb_path
     if data_bindings is not None:
         kwargs["data_bindings"] = data_bindings
-    if (output_freq := getattr(cls, "OUTPUT_FREQUENCY", None)) is not None:
-        kwargs["output_frequency"] = output_freq
+    if getattr(cls, "OUTPUT_FREQUENCY", None) is not None:
+        kwargs["output_frequency"] = output_frequency or getattr(cls, "OUTPUT_FREQUENCY")
     if args.analysis_mode is not None:
         return cls(None, cls.__name__, start_date, end_date, analysis_mode=args.analysis_mode, **kwargs)
     if _prefers_legacy_panel_route(cls, slot, args.frequency):
@@ -280,27 +281,45 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                 raise ValueError("Slot calendar has no sessions")
             start_date = params.start_date or sessions[0].strftime("%Y-%m-%d")
             end_date = params.end_date or sessions[-1].strftime("%Y-%m-%d")
-            frequency = params.frequency
-            if frequency is None:
-                feed_freq = getattr(slot.bar_feed, "frequency", None)
-                frequency = feed_freq.canonical if feed_freq is not None else "1d"
+            from utils.time_axis.frequency import Frequency, resolve_slot_factor_frequencies
+
+            slot_decl_freq = frozen.bar_feed.options.get("frequency") if frozen is not None else None
+            resolved_specs: list[tuple[type, str, str, str]] = []
+            for cls in classes:
+                canonical_freq, canonical_out_freq = resolve_slot_factor_frequencies(
+                    slot,
+                    cls,
+                    requested_frequency=params.frequency,
+                    slot_declared_frequency=slot_decl_freq,
+                )
+                factor_freq = (
+                    params.frequency
+                    if params.frequency is not None and _prefers_legacy_panel_route(cls, slot, params.frequency)
+                    else canonical_freq
+                )
+                resolved_specs.append((cls, factor_freq, canonical_freq, canonical_out_freq))
             instruments = _default_instruments_for_slot(slot, params.instruments)
 
             reports: list[dict[str, Any]] = []
             warnings: list[str] = []
-            for cls in classes:
+            verified_freqs: list[tuple[str, str]] = []
+            for cls, factor_freq, canonical_freq, canonical_out_freq in resolved_specs:
                 factor = _instantiate_gate_factor(
                     cls,
                     start_date=start_date,
                     end_date=end_date,
                     instruments=instruments,
                     slot=slot,
-                    frequency=frequency,
+                    frequency=factor_freq,
+                    output_frequency=canonical_out_freq,
                     args=params,
                     duckdb_path=duckdb_path,
                     data_bindings=data_bindings,
                 )
                 try:
+                    actual_in = Frequency.parse(getattr(factor, "data_frequency", None)).canonical or canonical_freq
+                    actual_out = Frequency.parse(getattr(factor, "output_frequency", None)).canonical or canonical_out_freq
+                    verified_freqs.append((actual_in, actual_out))
                     gate = verify_factor_causality(
                         factor,
                         n_truncations=params.n_truncations,
@@ -325,7 +344,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             "causal_gate": primary,
             "causal_gates": reports,
             **_slot_provenance(slot),
-            "frequency": frequency,
+            "frequency": verified_freqs[0][0],
+            "output_frequency": verified_freqs[0][1],
             "start_date": start_date,
             "end_date": end_date,
             "instruments": instruments,

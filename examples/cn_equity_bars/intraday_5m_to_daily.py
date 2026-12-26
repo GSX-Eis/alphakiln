@@ -30,11 +30,16 @@ class NativeIntradayVwapGapFactor(FactorBase):
         work.attrs = {}
         obs = work['observed'].astype(bool) if 'observed' in work.columns else pd.Series(True, index=work.index)
         close = pd.to_numeric(work['close'], errors='coerce').where(obs)
-        vol = pd.to_numeric(work['volume'], errors='coerce').where(obs & (pd.to_numeric(work['volume'], errors='coerce') > 0))
-        money = pd.to_numeric(work['money'], errors='coerce').where(obs & vol.notna())
+        raw_vol = pd.to_numeric(work['volume'], errors='coerce')
+        raw_money = pd.to_numeric(work['money'], errors='coerce')
+        vol_arr = raw_vol.to_numpy(dtype=float)
+        money_arr = raw_money.to_numpy(dtype=float)
+        valid = obs & np.isfinite(vol_arr) & (vol_arr > 0) & np.isfinite(money_arr) & (money_arr > 0)
+        vol = raw_vol.where(valid, 0.0)
+        money = raw_money.where(valid, 0.0)
         keys = [work['instrument_id'], work['session_id']]
-        cum_money = money.fillna(0.0).groupby(keys, sort=False).cumsum()
-        cum_vol = vol.fillna(0.0).groupby(keys, sort=False).cumsum()
+        cum_money = money.groupby(keys, sort=False).cumsum()
+        cum_vol = vol.groupby(keys, sort=False).cumsum()
         vwap = (cum_money / cum_vol.where(cum_vol > 0)).where(obs)
         gap = ((close - vwap) / vwap.where(vwap > 0)).replace([np.inf, -np.inf], np.nan)
         return pd.DataFrame({

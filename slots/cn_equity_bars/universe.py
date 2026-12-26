@@ -27,7 +27,7 @@ DEFAULT_UNIVERSES_YAML = Path(__file__).resolve().parents[2] / 'config' / 'marke
 _INDUSTRY_FIELDS = frozenset({'sw_l1_code', 'sw_l1_name', 'sw_l2_code', 'sw_l2_name', 'zjw_code', 'zjw_name'})
 _HALT_FIELDS = frozenset({'paused', 'high_limit', 'low_limit', 'pre_close'})
 _VALUATION_FIELDS = EOD_SNAPSHOT_FIELDS - {'close'}
-_MASTER_OPT_FIELDS = frozenset({'delist_date', 'exchange', 'board', 'security_type'})
+_MASTER_OPT_FIELDS = frozenset({'exchange', 'board', 'security_type'})
 
 
 @dataclass(frozen=True)
@@ -125,6 +125,8 @@ class CnEquityUniverse:
         if definition.sort_by == 'index_code':
             raise MissingNativeFieldError('index_code', table='universe', reason='sort_by_unsupported')
         req = {f.field for f in definition.filters} | ({definition.sort_by} if definition.sort_by else set())
+        if 'delist_date' in req:
+            raise MissingNativeFieldError('delist_date', table='ref_security_master', reason='future_lookahead_unsupported')
         if unknown := (req - OPEN_VISIBLE_FIELDS - EOD_SNAPSHOT_FIELDS):
             raise MissingNativeFieldError(sorted(unknown)[0], table='universe', reason='unknown_field')
         req_master = sorted(req & _MASTER_OPT_FIELDS)
@@ -136,7 +138,9 @@ class CnEquityUniverse:
             raise ValueError('Duplicate instrument_id in ref_security_master')
         open_ts, list_ts = pd.Timestamp(open_date), pd.to_datetime(df['list_date'])
         delist_ts = pd.to_datetime(df['delist_date']) if 'delist_date' in df else pd.Series(pd.NaT, index=df.index)
-        df = df.loc[list_ts.notna() & (list_ts <= open_ts) & (delist_ts.isna() | (delist_ts >= open_ts))].copy()
+        df = df.loc[list_ts.notna() & (list_ts <= open_ts) & (delist_ts.isna() | (delist_ts > open_ts))].copy()
+        if 'delist_date' in df.columns:
+            df = df.drop(columns=['delist_date'])
         if df.empty:
             return []
         df['list_days'] = (open_ts - pd.to_datetime(df['list_date'])).dt.days

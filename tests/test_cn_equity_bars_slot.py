@@ -1106,6 +1106,7 @@ def test_i7_example_factors_scale_invariance(base_mini_db: Path, base_example_ou
     pd.testing.assert_frame_equal(v0_5m, v1_5m, rtol=1e-10, atol=1e-12)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(('factor_rel', 'slot_yaml_name'), [
     ('examples/cn_equity_bars/daily_momentum.py', '01_daily.yaml'),
     ('examples/cn_equity_bars/intraday_5m_to_daily.py', '02_5min.yaml'),
@@ -1210,15 +1211,17 @@ def test_p0_3_e2e_materialize_and_verify_causality_for_three_examples(
     assert code_gate == 0 and gate_payload['ok'] is True, gate_payload
     assert gate_payload['metrics']['causal_gate']['ok'] is True
 
-    # Both stages bind identical native cn_equity_bars identity (never silently falling back to legacy).
+    # Both stages bind identical native cn_equity_bars identity and canonical frequencies.
     mat_m, gate_m = mat_payload['metrics'], gate_payload['metrics']
-    for key in ('provider', 'slot_id', 'profile_hash', 'slot_config_hash', 'calendar_id', 'calendar_hash'):
+    for key in ('provider', 'slot_id', 'profile_hash', 'slot_config_hash', 'calendar_id', 'calendar_hash', 'frequency', 'output_frequency'):
         assert mat_m[key] is not None and mat_m[key] == gate_m[key], f'{key} mismatch: {mat_m[key]} vs {gate_m[key]}'
     assert mat_m['provider'] == 'cn_equity_bars' and mat_m['calendar_id'] == 'XSHG'
     with _open_ro(base_mini_db) as conn:
         assert uses_legacy_panel_adapter(build_slot_from_config(slot_yaml, connection=conn)) is False
     identities = MarketFactorValueStore(store_dir).list_identities()
     assert len(identities) == 1 and identities['slot_id'].iloc[0] == gate_m['slot_id']
+    assert identities['frequency'].iloc[0] == gate_m['frequency']
+    assert identities['output_frequency'].iloc[0] == gate_m['output_frequency']
 
 
 def test_p0_3_lookahead_factor_rejected_by_verify_factor_causality(
@@ -1393,4 +1396,197 @@ def test_rollup_factor_raw_bar_fetch_preserves_unique_keys(base_mini_db: Path) -
         )
         grid = factor._fetch_market_bars()
     assert (len(grid), grid.duplicated(['instrument_id', 'timestamp_utc']).sum()) == (48, 0)
+
+
+# ---------------------------------------------------------------------------
+# Gate 2 verdict regression tests (NERE-3351: CB-2, CB-3, CB-4, CB-5, CB-6)
+# ---------------------------------------------------------------------------
+def test_g2_cb3_future_delist_date_prefix_invariance_and_rejection(base_mini_db: Path, tmp_path: Path) -> None:
+    db_future = _clone_db(
+        base_mini_db, tmp_path / 'future_delist.duckdb',
+        ("UPDATE main.ref_security_master SET delist_date = ? WHERE instrument_id = ?", [date(2026, 1, 16), '000001.XSHE']),
+    )
+    with _open_ro(base_mini_db) as c0, _open_ro(db_future) as c1:
+        s0, s1 = build_cn_equity_bars(c0), build_cn_equity_bars(c1)
+        # Future delist_date does not perturb earlier historical open-visible period pools (I1).
+        assert s0.universe.resolve_period_pools('2026-01-05', '2026-01-09', universe_id='all_a', rebalance_schedule='weekly') == (
+            s1.universe.resolve_period_pools('2026-01-05', '2026-01-09', universe_id='all_a', rebalance_schedule='weekly')
+        )
+        assert s0.universe.resolve_period_pools('2026-01-05', '2026-01-09', sort_by='market_cap', max_stocks=2, rebalance_schedule='weekly') == (
+            s1.universe.resolve_period_pools('2026-01-05', '2026-01-09', sort_by='market_cap', max_stocks=2, rebalance_schedule='weekly')
+        )
+        # On delist_date itself, the delisted instrument is excluded (delist_date > as_of_date).
+        assert '000001.XSHE' not in s1.universe.resolve_universe('all_a', as_of_utc=_utc_dt(date(2026, 1, 16), 1, 30))
+        # Direct user sort_by/filter on delist_date is rejected fail-closed (no announcement clock).
+        with pytest.raises(MissingNativeFieldError, match='future_lookahead_unsupported'):
+            s1.universe.resolve_period_pools('2026-01-05', '2026-01-09', sort_by='delist_date', max_stocks=1, rebalance_schedule='weekly')
+        with pytest.raises(MissingNativeFieldError, match='future_lookahead_unsupported'):
+            s1.universe.resolve_period_pools(
+                '2026-01-05', '2026-01-09',
+                filters=(UniverseFilter('delist_date', '>', '2026-01-10'),),
+                rebalance_schedule='weekly',
+            )
+
+
+def test_g2_cb4_calendar_missing_row_rejected_while_closed_flag_allowed(base_mini_db: Path, tmp_path: Path) -> None:
+    db_gap = _clone_db(
+        base_mini_db, tmp_path / 'calendar_gap.duckdb',
+        ('DELETE FROM main.ref_trading_calendar WHERE trade_date = ?', [date(2026, 1, 8)]),
+    )
+    with _open_ro(db_gap) as conn, pytest.raises(NativeSchemaError, match='CALENDAR_INVALID'):
+        build_cn_equity_bars(conn)
+
+    db_closed = _clone_db(
+        base_mini_db, tmp_path / 'calendar_closed.duckdb',
+        ('UPDATE main.ref_trading_calendar SET is_open = FALSE WHERE trade_date = ?', [date(2026, 1, 8)]),
+    )
+    with _open_ro(db_closed) as conn:
+        slot = build_cn_equity_bars(conn)
+        session_dates = {d.date() for d in slot.calendar.sessions()}
+        assert date(2026, 1, 8) not in session_dates
+        assert date(2026, 1, 6) in session_dates and date(2026, 1, 9) in session_dates
+
+
+def test_g2_cb2_frequency_mismatch_and_non_materialize_preflight_rejected(
+    base_mini_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    import run_analysis_main
+    from tools.agent_harness import cli as harness_cli
+
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps({'market_dbs': {'cn_equity_jq_20y_v1': str(base_mini_db)}}))
+    cfg_path = tmp_path / 'cs_cfg.json'
+    cfg_path.write_text(json.dumps({
+        'analysis_mode': 'cross_sectional',
+        'analysis_period': {'start_date': '2026-01-13', 'end_date': '2026-01-16'},
+        'dynamic_pools': {'all_a': {'enabled': True, 'rebalance_schedule': 'weekly', 'filters': [{'field': 'paused', 'operator': '==', 'value': 0}]}},
+        'results_database': {
+            'db_backend': 'duckdb',
+            'duckdb_path': str(tmp_path / 'results.duckdb'),
+            'factor_values_store': str(tmp_path / 'fv_store'),
+        },
+    }), encoding='utf-8')
+    f5m = str(ROOT / 'examples/cn_equity_bars/intraday_5m_to_daily.py')
+    f1d = str(ROOT / 'examples/cn_equity_bars/daily_momentum.py')
+    slot_1d = str(CFG_DIR / 'slots' / '01_daily.yaml')
+    slot_5m = str(CFG_DIR / 'slots' / '02_5min.yaml')
+
+    # 1. Frequency mismatch (5min factor + 1d slot) rejected at preflight by BOTH stages (EXIT_PRECONDITION=2).
+    code_mat = harness_cli.main([
+        'single-factor-analysis', '--config', str(cfg_path), '--factor', f5m,
+        '--analysis-mode', 'cross_sectional', '--slot', slot_1d, '--market-db', 'cn_equity_jq_20y_v1',
+        '--materialize-only', '--output-root', str(tmp_path / 'out_mismatch_mat'),
+    ])
+    mat_err = json.loads(capsys.readouterr().out)
+    assert code_mat == 2 and mat_err['ok'] is False and 'frequency mismatch' in mat_err['error']['message'].lower()
+
+    code_gate = harness_cli.main([
+        'verify-factor-causality', '--factor', f5m, '--analysis-mode', 'cross_sectional',
+        '--slot', slot_1d, '--market-db', 'cn_equity_jq_20y_v1',
+        '--instruments', '000001.XSHE,600000.XSHG', '--start-date', '2026-01-13', '--end-date', '2026-01-16',
+        '--output-root', str(tmp_path / 'out_mismatch_gate'),
+    ])
+    gate_err = json.loads(capsys.readouterr().out)
+    assert code_gate == 2 and gate_err['ok'] is False and 'frequency mismatch' in gate_err['error']['message'].lower()
+
+    # 2. Non---materialize-only native cross-sectional request rejected at preflight (never constructs legacy PriceFetcher).
+    code_eval = harness_cli.main([
+        'single-factor-analysis', '--config', str(cfg_path), '--factor', f1d,
+        '--analysis-mode', 'cross_sectional', '--slot', slot_1d, '--market-db', 'cn_equity_jq_20y_v1',
+        '--output-root', str(tmp_path / 'out_no_mat'),
+    ])
+    eval_err = json.loads(capsys.readouterr().out)
+    assert code_eval == 2 and eval_err['ok'] is False
+    assert eval_err['summary']['reason'] == 'unsupported_native_cross_sectional_mode'
+    assert '--materialize-only' in eval_err['error']['message']
+
+    # Direct run_analysis_main invocation without --materialize-only also fails closed with exit code 2.
+    with pytest.raises(SystemExit) as direct_exc:
+        run_analysis_main.cli_main([
+            '--config', str(cfg_path), '--factor', f1d,
+            '--analysis-mode', 'cross_sectional', '--slot-config', slot_1d, '--market-db', 'cn_equity_jq_20y_v1',
+            '--result-out', str(tmp_path / 'direct_res' / 'result.json'),
+        ])
+    assert direct_exc.value.code == 2
+
+    # 3. Valid 5m pair reports canonical frequency & output_frequency in dry-run preflight.
+    code_dry = harness_cli.main([
+        'single-factor-analysis', '--config', str(cfg_path), '--factor', f5m,
+        '--analysis-mode', 'cross_sectional', '--slot', slot_5m, '--market-db', 'cn_equity_jq_20y_v1',
+        '--materialize-only', '--dry-run', '--output-root', str(tmp_path / 'out_dry_5m'),
+    ])
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert code_dry == 0 and dry_payload['metrics']['frequency'] == '5min' and dry_payload['metrics']['output_frequency'] == '1d'
+
+
+def test_g2_cb5_pit_financial_tables_auto_invalidates_disk_cache(base_mini_db: Path, tmp_path: Path) -> None:
+    from factors._shared.fundamental_ttm import compute_pit_ttm_panel
+    from utils.factor_base import FactorBase
+
+    assert '../factors/_shared/fundamental_ttm.py' in READER_SOURCE_DEPENDENCIES
+
+    class _AutoPitFinancialFactor(FactorBase):
+        DATA_FREQUENCY = '1d'
+        OUTPUT_FREQUENCY = '1d'
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = 0
+        PIT_FINANCIAL_TABLES = (('fundamental_income_events', ('net_profit',)),)
+
+        def _get_cache_inputs(self) -> dict[str, object]:
+            # Intentionally omit private _slot_pit_financial_events to verify framework auto-digest.
+            return {'metric': 'auto_pit_ttm'}
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            events = (getattr(self, '_slot_pit_financial_events', None) or {}).get('fundamental_income_events', pd.DataFrame())
+            ts_unique = pd.DatetimeIndex(sorted(pd.to_datetime(data['timestamp_utc'].to_numpy(), utc=True).unique()))
+            instruments = sorted(data['instrument_id'].astype(str).unique().tolist())
+            ttm = compute_pit_ttm_panel(events, dates=ts_unique, instruments=instruments, value_col='net_profit')
+            ttm.index.name = 'timestamp_utc'
+            return ttm
+
+    db_10x = _clone_db(
+        base_mini_db, tmp_path / 'fin_10x.duckdb',
+        ('UPDATE main.fundamental_income_events SET net_profit = net_profit * 10.0', []),
+    )
+    cfg_1d = load_slot_config(CFG_DIR / 'slots' / '01_daily.yaml')
+    insts = ['000001.XSHE', '600000.XSHG']
+    cache_dir = tmp_path / 'shared_pit_cache'
+
+    with _open_ro(base_mini_db) as c0, _open_ro(db_10x) as c1:
+        s0 = build_slot_from_config(cfg_1d, connection=c0)
+        s1 = build_slot_from_config(cfg_1d, connection=c1)
+        f0 = _AutoPitFinancialFactor(
+            None, 'auto_pit', '2026-01-13', '2026-01-16', stock_pool=insts, slot=s0,
+            data_frequency='1d', output_frequency='1d', analysis_mode='cross_sectional',
+            slot_execution_mode='pit_replay', cache_dir=str(cache_dir),
+        )
+        v0 = f0.get_factor_values()
+        assert list(cache_dir.rglob('*.parquet')), 'Expected disk cache entry for base run'
+
+        f1 = _AutoPitFinancialFactor(
+            None, 'auto_pit', '2026-01-13', '2026-01-16', stock_pool=insts, slot=s1,
+            data_frequency='1d', output_frequency='1d', analysis_mode='cross_sectional',
+            slot_execution_mode='pit_replay', cache_dir=str(cache_dir),
+        )
+        v1 = f1.get_factor_values()
+    pd.testing.assert_frame_equal(v1, v0 * 10.0, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize('money_vals', [[np.nan, 1000.0], [np.inf, 1000.0], [-100.0, 1000.0]])
+def test_g2_cb6_intraday_vwap_missing_money_no_spurious_gap(money_vals: list[float]) -> None:
+    from examples.cn_equity_bars import NativeIntradayVwapGapFactor
+
+    data = pd.DataFrame({
+        'instrument_id': ['A', 'A'],
+        'session_id': ['2026-01-16', '2026-01-16'],
+        'timestamp_utc': pd.date_range('2026-01-16 01:30Z', periods=2, freq='5min'),
+        'close': [10.0, 10.0],
+        'volume': [100.0, 100.0],
+        'money': money_vals,
+        'observed': [True, True],
+    })
+    out = NativeIntradayVwapGapFactor.calculate_factor(None, data)['factor_value']
+    assert pd.isna(out.iloc[0])
+    assert out.iloc[-1] == pytest.approx(0.0)
+
 

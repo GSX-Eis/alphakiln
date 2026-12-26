@@ -265,9 +265,15 @@ def _instantiate_dynamic_factor(
     ) or facade_attr("_factor_data_start_date", _factor_data_start_date)(factor_class, config)
     native_slot = config.get("_slot")
     if native_slot is not None and not uses_legacy_panel_adapter(native_slot):
-        feed_freq = getattr(native_slot.bar_feed, "frequency", None)
-        data_freq = getattr(factor_class, "DATA_FREQUENCY", None) or config.get("_slot_bar_frequency") or (feed_freq.canonical if feed_freq is not None else None) or config.get("data_frequency") or "1d"
-        out_freq = getattr(factor_class, "OUTPUT_FREQUENCY", None) or config.get("output_frequency") or "1d"
+        from utils.time_axis.frequency import resolve_slot_factor_frequencies
+
+        data_freq, out_freq = resolve_slot_factor_frequencies(
+            native_slot,
+            factor_class,
+            slot_declared_frequency=config.get("_slot_bar_frequency"),
+            configured_frequency=config.get("data_frequency"),
+            configured_output_frequency=config.get("output_frequency"),
+        )
         factor = factor_class(
             db_connection=None, factor_name=setup['factor_name'], start_date=start_date, end_date=config['end_date'],
             use_dynamic_pool=True, monthly_stock_pools=monthly_stock_pools, cache_dir=config.get('cache_dir'),
