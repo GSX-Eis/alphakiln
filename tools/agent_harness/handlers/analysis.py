@@ -22,6 +22,34 @@ _DAILY_UNSUPPORTED_BAR_FLAGS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _validate_daily_single_factor_args(
+    args: argparse.Namespace,
+) -> tuple[str, list[str], object] | None:
+    """Return (message, unsupported_flags, analysis_mode) when legacy daily args are invalid."""
+    unsupported_flags = [
+        flag for attr, flag in _DAILY_UNSUPPORTED_BAR_FLAGS
+        if getattr(args, attr, None) is not None
+    ]
+    analysis_mode = getattr(args, "analysis_mode", None)
+    invalid_mode = analysis_mode is not None and analysis_mode != "cross_sectional"
+    if not unsupported_flags and not invalid_mode:
+        return None
+    reasons: list[str] = []
+    if unsupported_flags:
+        reasons.append(
+            f"Legacy daily single-factor-analysis does not support Bar/Slot options "
+            f"{', '.join(unsupported_flags)}; pass --bars-csv, --market-db, --slot, "
+            "--slot-id, --analysis-mode time_series, or a Bar/Slot config (or use "
+            "time-series-analysis), and use --output-root for daily outputs"
+        )
+    if invalid_mode:
+        reasons.append(
+            f"Unsupported --analysis-mode {analysis_mode!r} for single-factor-analysis; "
+            "expected 'cross_sectional' or 'time_series'"
+        )
+    return "; ".join(reasons), unsupported_flags, analysis_mode
+
+
 def _read_analysis_config(path: Path) -> dict:
     """Read a single-factor analysis YAML (schema-validated) or legacy JSON config."""
     if path.suffix.lower() in {".yaml", ".yml"}:
@@ -71,27 +99,8 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     artifacts = runner._common_artifacts(output_dir) + [{"artifact_type": "execution_result", "path": str(result_path)}]
     artifacts.append({"artifact_type": "analysis_output_dir", "path": str(output_dir)})
 
-    unsupported_flags = [
-        flag for attr, flag in _DAILY_UNSUPPORTED_BAR_FLAGS
-        if getattr(args, attr, None) is not None
-    ]
-    analysis_mode = getattr(args, "analysis_mode", None)
-    invalid_mode = analysis_mode is not None and analysis_mode != "cross_sectional"
-    if unsupported_flags or invalid_mode:
-        reasons: list[str] = []
-        if unsupported_flags:
-            reasons.append(
-                f"Legacy daily single-factor-analysis does not support Bar/Slot options "
-                f"{', '.join(unsupported_flags)}; pass --bars-csv, --market-db, --slot, "
-                "--slot-id, --analysis-mode time_series, or a Bar/Slot config (or use "
-                "time-series-analysis), and use --output-root for daily outputs"
-            )
-        if invalid_mode:
-            reasons.append(
-                f"Unsupported --analysis-mode {analysis_mode!r} for single-factor-analysis; "
-                "expected 'cross_sectional' or 'time_series'"
-            )
-        msg = "; ".join(reasons)
+    if (daily_err := _validate_daily_single_factor_args(args)) is not None:
+        msg, unsupported_flags, analysis_mode = daily_err
         preflight_artifacts = runner._common_artifacts(output_dir) + [
             {"artifact_type": "analysis_output_dir", "path": str(output_dir)}
         ]

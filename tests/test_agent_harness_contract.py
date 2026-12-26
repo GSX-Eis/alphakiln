@@ -805,3 +805,117 @@ def test_nere3289_daily_single_factor_allows_cross_sectional_and_preserves_bar_r
     assert proc_bar.returncode == 0
     assert payload_bar["ok"] is True
     assert "tools.agent_harness.time_series_analysis" in payload_bar["command"]["argv"]
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--horizons", "1,5"),
+        ("--entry-offset-bars", "1"),
+        ("--n-quantiles", "5"),
+        ("--output-dir", "bar_out"),
+        ("--calendar", "XSHG"),
+        ("--view", "ETH"),
+        ("--factors-csv", "factors.csv"),
+        ("--analysis-mode", "invalid"),
+    ],
+)
+def test_nere3289_daily_colab_rejects_unsupported_args(
+    tmp_path: Path, monkeypatch, capsys, flag: str, value: str,
+) -> None:
+    """NERE-3289 Gate 1 R1 P1-1: daily Colab dry-run reuses local validation and fails closed with rc=2."""
+    import duckdb
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("ALPHAKILN_DISABLE_REMOTE", "ALPHAKILN_CONFIG", "QUANT_DATA_BINDINGS", "QUANT_OUTPUT_CONTEXT"):
+        monkeypatch.delenv(key, raising=False)
+    db, cfg = tmp_path / "daily.duckdb", tmp_path / "daily.json"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(
+            "CREATE TABLE price_data_daily AS SELECT DATE '2024-01-02' AS date, "
+            "'DEMO' AS stock_code, 10.0 AS close"
+        )
+        conn.execute(
+            "CREATE TABLE trading_calendar AS SELECT day::DATE AS date, true AS is_open, "
+            "'LOCAL_A_SHARE_XSHG_CROSSCHECKED' AS calendar_id FROM generate_series("
+            "DATE '2024-01-02', DATE '2024-01-05', INTERVAL 1 DAY) AS d(day)"
+        )
+    cfg.write_text(
+        json.dumps({"duckdb_path": str(db), "start_date": "2024-01-02", "end_date": "2024-01-02", "ic_periods": [1]}),
+        encoding="utf-8",
+    )
+    proc = _run(
+        tmp_path / "out",
+        "single-factor-analysis",
+        "--executor", "colab",
+        "--remote-dir", str(tmp_path / "drive"),
+        "--config", str(cfg),
+        "--dry-run",
+        flag, value,
+        capsys=capsys,
+        monkeypatch=monkeypatch,
+    )
+    payload = _payload(proc)
+    assert (proc.returncode, payload["ok"]) == (2, False)
+    assert payload["summary"]["reason"] == "unsupported_daily_arguments"
+    assert flag in payload["error"]["message"]
+
+
+def test_nere3289_daily_colab_preserves_remote_disable_and_valid_cross_sectional(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    """NERE-3289 Gate 1 R1 P1-1: remote disable precedence and valid cross_sectional Colab dry-run stay intact."""
+    import duckdb
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("ALPHAKILN_CONFIG", "QUANT_DATA_BINDINGS", "QUANT_OUTPUT_CONTEXT"):
+        monkeypatch.delenv(key, raising=False)
+    db, cfg = tmp_path / "daily.duckdb", tmp_path / "daily.json"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(
+            "CREATE TABLE price_data_daily AS SELECT DATE '2024-01-02' AS date, "
+            "'DEMO' AS stock_code, 10.0 AS close"
+        )
+        conn.execute(
+            "CREATE TABLE trading_calendar AS SELECT day::DATE AS date, true AS is_open, "
+            "'LOCAL_A_SHARE_XSHG_CROSSCHECKED' AS calendar_id FROM generate_series("
+            "DATE '2024-01-02', DATE '2024-01-05', INTERVAL 1 DAY) AS d(day)"
+        )
+    cfg.write_text(
+        json.dumps({"duckdb_path": str(db), "start_date": "2024-01-02", "end_date": "2024-01-02", "ic_periods": [1]}),
+        encoding="utf-8",
+    )
+
+    # 1. ALPHAKILN_DISABLE_REMOTE=1 still takes precedence over daily argument validation.
+    monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", "1")
+    proc_disabled = _run(
+        tmp_path / "out_disabled",
+        "single-factor-analysis",
+        "--executor", "colab",
+        "--remote-dir", str(tmp_path / "drive"),
+        "--config", str(cfg),
+        "--dry-run",
+        "--horizons", "1,5",
+        capsys=capsys,
+        monkeypatch=monkeypatch,
+    )
+    payload_disabled = _payload(proc_disabled)
+    assert (proc_disabled.returncode, payload_disabled["ok"]) == (2, False)
+    assert payload_disabled["summary"]["reason"] == "remote_execution_disabled"
+
+    # 2. Valid --analysis-mode cross_sectional succeeds on daily Colab dry-run.
+    monkeypatch.delenv("ALPHAKILN_DISABLE_REMOTE", raising=False)
+    proc_ok = _run(
+        tmp_path / "out_ok",
+        "single-factor-analysis",
+        "--executor", "colab",
+        "--remote-dir", str(tmp_path / "drive"),
+        "--config", str(cfg),
+        "--dry-run",
+        "--analysis-mode", "cross_sectional",
+        capsys=capsys,
+        monkeypatch=monkeypatch,
+    )
+    payload_ok = _payload(proc_ok)
+    assert (proc_ok.returncode, payload_ok["ok"]) == (0, True)
+    assert payload_ok["metrics"]["remote_command"] == "single-factor-analysis"
