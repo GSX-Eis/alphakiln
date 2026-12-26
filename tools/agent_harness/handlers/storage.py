@@ -30,6 +30,19 @@ def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
     if action == 'import-bars' and args.manifest:
         common['command'].extend(['--manifest', args.manifest])
     try:
+        if action == 'build-roll-schedule':
+            unsupported = [
+                flag for attr, flag in (
+                    ('instruments', '--instruments'),
+                    ('bucket_strategy', '--bucket-strategy'),
+                )
+                if getattr(args, attr, None) not in (None, '', (), [])
+            ]
+            if unsupported:
+                raise ValueError(
+                    f"build-roll-schedule does not accept {', '.join(unsupported)}; "
+                    "use --product-roots instead"
+                )
         path = Path(args.db).expanduser().resolve()
         uses_profile = action in ('import-bars', 'build-bars')
         if not uses_profile and not path.is_file():
@@ -47,7 +60,8 @@ def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
                     connection = stack.enter_context(acquire_exclusive_write_conn(path)).conn
                 if uses_profile and args.dry_run and not check_only:
                     require_market_db_profile(connection, write=True)
-                instruments = args.instruments.split(',') if args.instruments else None
+                raw_instruments = getattr(args, 'instruments', None)
+                instruments = raw_instruments.split(',') if raw_instruments else None
                 if action == 'audit-bars':
                     # Preserve legacy cn_equity price-table discovery via explicit cn_equity panel reader.
                     metrics = audit_bars(

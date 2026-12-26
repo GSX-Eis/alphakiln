@@ -418,3 +418,75 @@ def test_cli_alignment_run_accepts_optional_requirements_and_forwards(tmp_path: 
     assert alignment.run(default_args, cli.REPO_ROOT)["status"] == "PASS"
     assert alignment.run(explicit_args, cli.REPO_ROOT)["status"] == "PASS"
     assert captured == [None, req_file]
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--instruments", "CU2602.SHFE"],
+        ["--bucket-strategy", "segment_anchored"],
+        ["--instruments", "CU2602.SHFE", "--bucket-strategy", "session"],
+    ],
+)
+def test_nere3289_build_roll_schedule_parser_rejects_unused_flags_and_keeps_siblings(
+    capsys: pytest.CaptureFixture[str], bad_args: list[str],
+) -> None:
+    """NERE-3289 C3 (#12): build-roll-schedule drops --instruments/--bucket-strategy; siblings intact."""
+    parser = cli.build_parser()
+    base = [
+        "build-roll-schedule", "--db", "input.duckdb",
+        "--product-roots", "CU", "--start", "2026-01-06", "--end", "2026-01-08",
+    ]
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args([*base, *bad_args])
+    assert exc_info.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+    subcommands = next(action.choices for action in parser._actions if action.dest == "command")
+    roll_help = subcommands["build-roll-schedule"].format_help()
+    assert "--instruments" not in roll_help
+    assert "--bucket-strategy" not in roll_help
+    for sibling in ("build-bars", "audit-bars", "import-bars"):
+        assert "--bucket-strategy" in subcommands[sibling].format_help()
+    for sibling in ("build-bars", "audit-bars"):
+        assert "--instruments" in subcommands[sibling].format_help()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_flag"),
+    [
+        ({"instruments": "CU2602.SHFE"}, "--instruments"),
+        ({"bucket_strategy": "segment_anchored"}, "--bucket-strategy"),
+        ({"instruments": "CU2602.SHFE", "bucket_strategy": "session"}, "--instruments"),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_nere3289_build_roll_schedule_handler_defensively_rejects_unused_args(
+    tmp_path: Path, overrides: dict[str, str], expected_flag: str, dry_run: bool,
+) -> None:
+    """NERE-3289 C3 (#12): programmatic _handle_bar_storage rejects non-empty instruments/bucket_strategy."""
+    import argparse
+
+    from tools.agent_harness.handlers import storage
+
+    db = tmp_path / "input.duckdb"
+    db.write_bytes(b"")
+    ns_fields = dict(
+        command="build-roll-schedule",
+        db=str(db),
+        product_roots="CU",
+        start="2026-01-06",
+        end="2026-01-08",
+        rule="max_oi",
+        confirm_days=1,
+        forward_only=True,
+        output_root=str(tmp_path / "out"),
+        run_id="roll-guard",
+        json_out="",
+        dry_run=dry_run,
+        **overrides,
+    )
+    res = storage._handle_bar_storage(argparse.Namespace(**ns_fields))
+    assert res.ok is False
+    assert res.exit_code == cli.EXIT_PRECONDITION
+    assert expected_flag in res.metrics["message"]

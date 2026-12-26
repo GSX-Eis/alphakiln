@@ -2808,3 +2808,82 @@ def test_nere3278_dashboard_default_port_is_8765_and_wheel_scripts_and_env_vars_
     assert protected_paths.raw_output_root(None, default_root=tmp_path / "def") == new_out / "agent_harness"
     assert harness_runner._resolve_args_output_root("") == new_out.resolve() / "agent_harness"
     assert output_paths.execution_directory().is_relative_to(new_out.resolve() / "agent_harness")
+
+
+@pytest.mark.parametrize("calibrated_usable", [False, True])
+def test_nere3289_cross_section_horizons_holm_preserves_family_with_terminal_none(
+    monkeypatch: pytest.MonkeyPatch, calibrated_usable: bool,
+) -> None:
+    """NERE-3289 C1 (#3): terminal-uninferable None horizon participates as conservative 1.0 in Holm."""
+    from backtest_and_analysis import evaluation as eval_pkg
+    from backtest_and_analysis.evaluation.calibration import adjust_pvalues
+    from backtest_and_analysis.evaluation.types import IntervalUsability
+    from tools.demo_cli import _cross_section_horizons
+    from utils.trading_calendar import TradingCalendar
+
+    dates = pd.bdate_range("2024-01-02", periods=30)
+    cal = TradingCalendar(dates, dates.min(), dates.max())
+    # 1D has 30 valid observations (finite p-value); 20D has only 5 non-NaN obs (< min_lag=19 -> None p-value).
+    ic = pd.DataFrame({
+        "1D": np.tile([0.18, 0.32, 0.25, 0.14, 0.29], 6),
+        "20D": [0.1, 0.2, 0.15, 0.05, 0.12] + [np.nan] * 25,
+    }, index=dates)
+
+    if calibrated_usable:
+        orig_eval = eval_pkg.evaluate_interval_usability
+
+        def _force_usable(hac, *, point_estimate, horizon, ic_method="spearman"):
+            res = orig_eval(hac, point_estimate=point_estimate, horizon=horizon, ic_method=ic_method)
+            if horizon == 1:
+                return IntervalUsability(
+                    reason=None,
+                    calibration_status="calibrated_pass",
+                    calibration_evidence=res.calibration_evidence,
+                    descriptive_stats_usable=True,
+                    significance_interpretation_usable=True,
+                )
+            return res
+
+        monkeypatch.setattr(eval_pkg, "evaluate_interval_usability", _force_usable)
+
+    rows = _cross_section_horizons(ic, [1, 20], cal)
+    assert [r["period"] for r in rows] == ["1D", "20D"]
+    p1 = rows[0]["adaptive_hac"]["p_value"]
+    assert p1 is not None and np.isfinite(p1)
+    assert rows[1]["adaptive_hac"]["p_value"] is None
+
+    expected_adj_1d = float(adjust_pvalues([p1, 1.0], method="holm")[0])
+    assert rows[0]["holm"]["adjusted_p_value"] == pytest.approx(expected_adj_1d)
+    if calibrated_usable:
+        assert rows[0]["holm"]["inference_adjusted_p_value"] == pytest.approx(expected_adj_1d)
+        assert rows[0]["holm"]["significant"] is (expected_adj_1d <= 0.05)
+    else:
+        assert rows[0]["holm"]["inference_adjusted_p_value"] is None
+        assert rows[0]["holm"]["significant"] is False
+
+    assert rows[1]["holm"]["adjusted_p_value"] is None
+    assert rows[1]["holm"]["inference_adjusted_p_value"] is None
+    assert rows[1]["holm"]["significant"] is False
+
+
+def test_nere3289_cross_section_horizons_holm_all_none_stays_none() -> None:
+    """NERE-3289 C1 (#3): when every horizon is uninferable, Holm outputs stay None/False."""
+    from tools.demo_cli import _cross_section_horizons
+    from utils.trading_calendar import TradingCalendar
+
+    dates = pd.bdate_range("2024-01-02", periods=10)
+    cal = TradingCalendar(dates, dates.min(), dates.max())
+    ic = pd.DataFrame({
+        "20D": [0.1, 0.2] + [np.nan] * 8,
+        "30D": [np.nan] * 10,
+    }, index=dates)
+    rows = _cross_section_horizons(ic, [20, 30], cal)
+    assert [r["period"] for r in rows] == ["20D", "30D"]
+    for row in rows:
+        assert row["adaptive_hac"]["p_value"] is None
+        assert row["holm"] == {
+            "method": "holm",
+            "adjusted_p_value": None,
+            "inference_adjusted_p_value": None,
+            "significant": False,
+        }

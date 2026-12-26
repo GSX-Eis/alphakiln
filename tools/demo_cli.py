@@ -183,8 +183,16 @@ def _cross_section_horizons(
             },
         })
 
-    if raw_p_values and all(p is not None for p in raw_p_values):
-        adjusted = adjust_pvalues([float(p) for p in raw_p_values], method="holm").tolist()
+    if any(p is not None for p in raw_p_values):
+        conservative_p = [1.0 if p is None else float(p) for p in raw_p_values]
+        adjusted = [
+            None if raw_p is None else adj_p
+            for raw_p, adj_p in zip(
+                raw_p_values,
+                adjust_pvalues(conservative_p, method="holm").tolist(),
+                strict=True,
+            )
+        ]
     else:
         adjusted = [None] * len(entries)
 
@@ -1912,6 +1920,18 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+_SYNTHESIS_DEMO_BASE_DEPS: tuple[str, ...] = ("sklearn", "joblib", "threadpoolctl")
+_SYNTHESIS_DEMO_DEPS_BY_METHOD: dict[str, tuple[str, ...]] = {
+    "weighted_sum": _SYNTHESIS_DEMO_BASE_DEPS,
+    "pca": _SYNTHESIS_DEMO_BASE_DEPS,
+    "lasso": _SYNTHESIS_DEMO_BASE_DEPS,
+    "ridge": _SYNTHESIS_DEMO_BASE_DEPS,
+    "elasticnet": _SYNTHESIS_DEMO_BASE_DEPS,
+    "quantile_elasticnet": _SYNTHESIS_DEMO_BASE_DEPS,
+    "lightgbm": (*_SYNTHESIS_DEMO_BASE_DEPS, "lightgbm"),
+}
+
+
 def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
     if argv and argv[0] in {"time-series-analysis", "read-bar-evaluations"}:
         return argv[0], _bar_command(argv)
@@ -1949,11 +1969,8 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
         from examples.synthesis_demo import run_demo
 
         try:
-            if args.dry_run:
-                modules = ["sklearn", "dcor", "joblib", "threadpoolctl"]
-                if args.method == "lightgbm":
-                    modules.append("lightgbm")
-                _require_extra("synthesis", *modules)
+            required = _SYNTHESIS_DEMO_DEPS_BY_METHOD.get(args.method, _SYNTHESIS_DEMO_BASE_DEPS)
+            _require_extra("synthesis", *required)
             if args.output_dir is not None:
                 args.output_dir = check_output_directory(args.output_dir, overwrite=args.overwrite)
             result = run_demo(args.method, args.output_dir, **options)

@@ -758,6 +758,10 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
             b_out["label_inputs"] = {t: {"role": "input", "table": f"main.{t}__label", "version": sm.snapshot_id, "partition_role": "label"} for t in eff_shadows}
         return b_out, sm.binding_hash, sm.market_db_profile_hash
     if args.command == "single-factor-analysis":
+        from tools.agent_harness.handlers.analysis import _validate_daily_single_factor_args
+
+        if (daily_err := _validate_daily_single_factor_args(args)) is not None:
+            raise ValueError(daily_err[0])
         if cfg_path is not None and cfg_path.suffix.lower() in {".yaml", ".yml"}:
             from utils.config.schemas.synthesis import SynthesisPipelineConfig
 
@@ -898,7 +902,20 @@ def maybe_dispatch_remote(args: argparse.Namespace) -> HarnessResult | None:
     from tools.agent_harness.handlers import time_series as ts_handler
     from utils.code_version import resolve_code_version
     json_out = getattr(args, "json_out", "")
-    out_dir = runner._output_dir(action, ts_handler._resolve_ts_output_root(args)[0] if _is_routed_ts(args, preloaded_cfg=preloaded_cfg) else runner._resolve_args_output_root(getattr(args, "output_root", "")), run_id)
+    is_ts = _is_routed_ts(args, preloaded_cfg=preloaded_cfg)
+    out_dir = runner._output_dir(action, ts_handler._resolve_ts_output_root(args)[0] if is_ts else runner._resolve_args_output_root(getattr(args, "output_root", "")), run_id)
+    if action == "single-factor-analysis" and not is_ts:
+        from tools.agent_harness.handlers.analysis import _validate_daily_single_factor_args
+
+        if (daily_err := _validate_daily_single_factor_args(args)) is not None:
+            msg, unsupported_flags, analysis_mode = daily_err
+            return _emit(
+                False, action, "colab", out_dir, run_id, [action, "--executor", "colab"],
+                started_at,
+                {"failure_reason": "unsupported_daily_arguments", "unsupported_flags": unsupported_flags, "analysis_mode": analysis_mode},
+                reason="unsupported_daily_arguments", message=msg, exit_code=runner.EXIT_PRECONDITION,
+                json_out=json_out,
+            )
     try:
         remote_dir = resolve_remote_dir(getattr(args, "remote_dir", None))
     except RemoteDisabledError as exc:
