@@ -364,6 +364,62 @@ def _migration_transaction(connection: duckdb.DuckDBPyConnection) -> Iterator[No
         raise
 
 
+def _reject_protected_readonly_target(path: Path) -> None:
+    from utils.protected_paths import paths_overlap
+
+    try:
+        protected = _default_protected_paths(include_env_bindings=False)
+    except ValueError as exc:
+        raise MarketDbProfileError(MARKET_DB_PROFILE_INVALID, str(exc)) from exc
+    for root in protected:
+        if paths_overlap(path, root):
+            raise MarketDbProfileError(
+                MARKET_DB_PROFILE_INVALID,
+                f"Cannot embed profile into protected read-only path: {path} (overlaps {root})",
+            )
+
+
+def _check_embed_target(
+    connection: duckdb.DuckDBPyConnection, path: Path, profile: MarketDbProfile
+) -> MarketDbProfile | None:
+    _reject_protected_readonly_target(path)
+    sidecar_path = market_db_sidecar_path(path)
+    if os.path.lexists(sidecar_path):
+        raise MarketDbProfileError(
+            MARKET_DB_PROFILE_INVALID,
+            f"Cannot embed profile while sidecar exists: {sidecar_path}",
+        )
+    catalog = connection.execute("SELECT current_database()").fetchone()[0]
+    existing = _profile_table(connection, catalog)
+    if existing is not None and existing.profile_hash != profile.profile_hash:
+        raise MarketDbProfileError(
+            MARKET_DB_PROFILE_HASH_MISMATCH,
+            f"Existing embedded profile disagrees ({existing.profile_hash} != {profile.profile_hash}); "
+            "use `market-db migrate-profile` to update it",
+        )
+    return existing
+
+
+def embed_market_db_profile(
+    db_path: str | Path, profile: MarketDbProfile, *, dry_run: bool = False
+) -> tuple[MarketDbProfile, bool]:
+    """Embed ``main.market_db_profile`` into an existing database in a single transaction."""
+    path = Path(db_path).expanduser().resolve()
+    _reject_protected_readonly_target(path)
+    with _connect_existing(path) as connection:
+        existing = _check_embed_target(connection, path, profile)
+    if existing is not None:
+        return existing, False
+    if dry_run:
+        return profile, False
+    with _connect_existing(path, read_only=False) as connection, _migration_transaction(connection):
+        existing = _check_embed_target(connection, path, profile)
+        if existing is not None:
+            return existing, False
+        _create_profile_table(connection, profile)
+    return profile, True
+
+
 def _migration_source(connection: duckdb.DuckDBPyConnection, path: Path, profile: MarketDbProfile) -> MarketDbProfile:
     previous, source = read_market_db_profile(connection)
     if source == "sidecar" or os.path.lexists(market_db_sidecar_path(path)):

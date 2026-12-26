@@ -141,6 +141,7 @@ def test_init_rejects_known_unsupported_mac_volume_before_staging(tmp_path, monk
 
 @pytest.mark.parametrize("command", [
     ["adopt", "--db", "legacy.duckdb", "--profile", "a.yaml"],
+    ["adopt", "--db", "legacy.duckdb", "--profile", "a.yaml", "--sidecar", "--embed"],
     ["show"],
     ["show", "--db", "example.duckdb", "--market-db", "other"],
 ])
@@ -228,3 +229,133 @@ def test_cli_show_by_id_reports_identity_without_binding_path(tmp_path, monkeypa
         assert path.is_file()
         assert db.name not in path.read_text()
     assert db.name not in json.dumps(payload)
+
+
+def test_cli_adopt_embed_lifecycle_idempotency_and_post_write_show(tmp_path, run_market_db):
+    """NERE-3300: CLI adopt --embed supports dry-run, post-embed writes, idempotent repeat, and conflict rejection."""
+    db = tmp_path / "bars_20y.duckdb"
+    template = Path(__file__).resolve().parents[1] / "config/markets/cn_equity_bars_v1/database.yaml"
+    expected = load_market_db_profile_yaml(template)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE equity_bars_1d (instrument_id VARCHAR, close DOUBLE)")
+        conn.execute("INSERT INTO equity_bars_1d VALUES ('000001.XSHE', 10.5), ('600519.XSHG', 1500.0)")
+
+    before = db.read_bytes(), db.stat().st_mtime_ns
+    dry = run_market_db("adopt", "--db", db, "--profile", template, "--embed", "--dry-run")
+    assert dry["summary"]["status"] == "dry-run"
+    assert dry["metrics"]["operation_committed"] is False
+    assert dry["metrics"]["source_kind"] == "table"
+    assert "--embed" in dry["command"]["argv"] and "--sidecar" not in dry["command"]["argv"]
+    assert "sidecar_path" not in dry["metrics"]
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == before
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = 'market_db_profile'"
+        ).fetchone() == (0,)
+
+    embedded = run_market_db("adopt", "--db", db, "--profile", template, "--embed")
+    assert embedded["metrics"]["operation_committed"] is True
+    assert embedded["metrics"]["source_kind"] == "table"
+    assert embedded["metrics"]["profile_hash"] == expected.profile_hash
+    assert "sidecar_path" not in embedded["metrics"]
+
+    # Adding business rows after embed keeps market-db show valid without invalidating the profile.
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("INSERT INTO equity_bars_1d VALUES ('000002.XSHE', 8.2)")
+    shown = run_market_db("show", "--db", db)
+    assert shown["metrics"]["source_kind"] == "table"
+    assert shown["metrics"]["profile_hash"] == expected.profile_hash
+    with open_market_db(db) as (conn, _, _):
+        assert conn.execute("SELECT count(*) FROM equity_bars_1d").fetchone() == (3,)
+
+    # Idempotent repeat with a different created_at_utc produces zero writes and operation_committed=False.
+    after_insert = db.read_bytes(), db.stat().st_mtime_ns
+    same_hash_file = tmp_path / "same_hash.json"
+    doc = expected.as_dict()
+    del doc["profile_hash"]
+    doc["created_at_utc"] = "2026-12-27T00:00:00Z"
+    same_hash_file.write_text(json.dumps(doc), encoding="utf-8")
+    repeat = run_market_db("adopt", "--db", db, "--profile", same_hash_file, "--embed")
+    assert repeat["metrics"]["operation_committed"] is False
+    assert repeat["metrics"]["source_kind"] == "table"
+    assert repeat["metrics"]["profile"]["created_at_utc"] == expected.created_at_utc
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == after_insert
+
+    # Conflicting profile fails with EXIT_PRECONDITION and leaves embedded profile untouched.
+    other_file = tmp_path / "other_profile.json"
+    other_doc = expected.as_dict()
+    del other_doc["profile_hash"]
+    other_doc["default_execution_profile"] = "open_to_open"
+    other_file.write_text(json.dumps(other_doc), encoding="utf-8")
+    conflict = run_market_db("adopt", "--db", db, "--profile", other_file, "--embed", code=2)
+    assert conflict["error"]["code"] == "MARKET_DB_PROFILE_HASH_MISMATCH"
+    assert conflict["metrics"]["operation_committed"] is False
+    assert "migrate-profile" in conflict["metrics"]["message"]
+    assert run_market_db("show", "--db", db)["metrics"]["profile_hash"] == expected.profile_hash
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_cli_adopt_embed_rejects_sidecar_coexistence(tmp_path, run_market_db, residual):
+    """NERE-3300: CLI adopt --embed refuses valid or residual sidecar files without writing to the DB."""
+    db = tmp_path / "with_sidecar.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE keep_me (id INTEGER)")
+    if residual:
+        market_db_sidecar_path(db).write_text("residual-not-json", encoding="utf-8")
+    else:
+        run_market_db("adopt", "--db", db, "--profile", TEMPLATE, "--sidecar")
+    before = db.read_bytes(), db.stat().st_mtime_ns
+    rejected = run_market_db("adopt", "--db", db, "--profile", TEMPLATE, "--embed", code=2)
+    assert rejected["error"]["code"] == "MARKET_DB_PROFILE_INVALID"
+    assert rejected["metrics"]["operation_committed"] is False
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize(("sidecar", "embed"), [(False, False), (True, True)])
+def test_handler_adopt_enforces_sidecar_embed_xor(tmp_path, sidecar, embed):
+    """NERE-3300: direct handle_market_db calls reject both-set or neither-set adopt modes with EXIT_PRECONDITION."""
+    import argparse
+    from tools.agent_harness.handlers.market_db import handle_market_db
+
+    res = handle_market_db(argparse.Namespace(
+        market_db_action="adopt",
+        db=str(tmp_path / "a.duckdb"),
+        profile=str(TEMPLATE),
+        sidecar=sidecar,
+        embed=embed,
+        output_root=str(tmp_path / "out"),
+        run_id="xor",
+        json_out="",
+        dry_run=False,
+    ))
+    assert res.ok is False and res.exit_code == runner.EXIT_PRECONDITION == 2
+
+
+def test_mcp_manage_market_db_stays_frozen_without_embed():
+    """NERE-3300: MCP manage_market_db remains frozen and does not expose --embed."""
+    import inspect
+    from tools import mcp_server
+
+    params = inspect.signature(mcp_server.manage_market_db).parameters
+    assert "embed" not in params
+    with pytest.raises(TypeError):
+        mcp_server.manage_market_db(action="adopt", db_path="m.duckdb", profile="p.yaml", embed=True)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("env_var", ["QUANT_PROTECTED_READONLY_ROOTS", "QUANT_PROTECTED_ROOTS"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_adopt_embed_rejects_global_protected_readonly_roots(tmp_path, monkeypatch, run_market_db, env_var, dry_run):
+    """NERE-3300 R1-P0: CLI adopt --embed (and --dry-run) fails with EXIT_PRECONDITION on protected read-only roots."""
+    ro_root = tmp_path / "protected_ro"
+    ro_root.mkdir()
+    db = ro_root / "bars.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE keep_me (id INTEGER)")
+    before = db.read_bytes(), db.stat().st_mtime_ns
+    monkeypatch.setenv(env_var, str(ro_root))
+
+    flags = ["--dry-run"] if dry_run else []
+    res = run_market_db("adopt", "--db", db, "--profile", TEMPLATE, "--embed", *flags, code=2)
+    assert res["error"]["code"] == "MARKET_DB_PROFILE_INVALID"
+    assert res["metrics"]["operation_committed"] is False
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == before

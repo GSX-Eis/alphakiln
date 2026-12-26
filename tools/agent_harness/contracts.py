@@ -146,18 +146,25 @@ _MARKET_DB_SCHEMA_EXTRA: dict[str, Any] = {
     "allOf": [
         {
             "if": {"properties": {"market_db_action": {"const": "show"}}, "required": ["market_db_action"]},
-            "then": {"properties": {"profile": {"type": "null"}, "sidecar": {"const": False}}, "oneOf": [
+            "then": {"properties": {"profile": {"type": "null"}, "sidecar": {"const": False}, "embed": {"const": False}}, "oneOf": [
                 {"required": ["db"], "properties": {"db": {"type": "string"}, "market_db": {"type": "null"}}},
                 {"required": ["market_db"], "properties": {"market_db": {"type": "string"}, "db": {"type": "null"}}},
             ]},
         },
         {
             "if": {"properties": {"market_db_action": {"enum": ["init", "migrate-profile"]}}, "required": ["market_db_action"]},
-            "then": {"required": ["db", "profile"], "properties": {"db": {"type": "string"}, "profile": {"type": "string"}, "market_db": {"type": "null"}, "sidecar": {"const": False}}},
+            "then": {"required": ["db", "profile"], "properties": {"db": {"type": "string"}, "profile": {"type": "string"}, "market_db": {"type": "null"}, "sidecar": {"const": False}, "embed": {"const": False}}},
         },
         {
             "if": {"properties": {"market_db_action": {"const": "adopt"}}, "required": ["market_db_action"]},
-            "then": {"required": ["db", "profile", "sidecar"], "properties": {"db": {"type": "string"}, "profile": {"type": "string"}, "sidecar": {"const": True}, "market_db": {"type": "null"}}},
+            "then": {
+                "required": ["db", "profile"],
+                "properties": {"db": {"type": "string"}, "profile": {"type": "string"}, "market_db": {"type": "null"}},
+                "oneOf": [
+                    {"required": ["sidecar"], "properties": {"sidecar": {"const": True}, "embed": {"const": False}}},
+                    {"required": ["embed"], "properties": {"embed": {"const": True}, "sidecar": {"const": False}}},
+                ],
+            },
         },
     ]
 }
@@ -177,6 +184,7 @@ class MarketDbInput(_HarnessContract):
     profile: str | None = None
     market_db: str | None = None
     sidecar: bool = False
+    embed: bool = False
 
     @model_validator(mode="after")
     def _validate_action_options(self) -> MarketDbInput:
@@ -190,10 +198,13 @@ class MarketDbInput(_HarnessContract):
                 raise ValueError(f"market-db {self.market_db_action} does not accept --market-db")
             if self.db is None or self.profile is None:
                 raise ValueError(f"market-db {self.market_db_action} requires --db and --profile")
-            if self.market_db_action == "adopt" and not self.sidecar:
-                raise ValueError("market-db adopt requires --sidecar")
-        if self.market_db_action != "adopt" and self.sidecar:
-            raise ValueError(f"market-db {self.market_db_action} does not accept --sidecar")
+            if self.market_db_action == "adopt" and self.sidecar == self.embed:
+                raise ValueError("market-db adopt requires exactly one of --sidecar or --embed")
+        if self.market_db_action != "adopt":
+            if self.sidecar:
+                raise ValueError(f"market-db {self.market_db_action} does not accept --sidecar")
+            if self.embed:
+                raise ValueError(f"market-db {self.market_db_action} does not accept --embed")
         return self
 
 
