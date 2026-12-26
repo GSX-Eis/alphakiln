@@ -1,0 +1,116 @@
+schema_version: 1
+slot_id: cn_equity_bars
+
+# Reserve schema-qualified Tier 2/3/4 extension namespaces without modifying database.yaml.
+prefix_rules:
+  flow.:
+    kind: session_close
+    columns: [trade_date]
+    instrument: [instrument_id]
+  corp.:
+    kind: published
+    columns: [pub_date]
+    instrument: [instrument_id]
+  alt.:
+    kind: published
+    columns: [pub_date]
+    instrument: [instrument_id]
+
+datasets:
+  equity_valuation_1d:
+    table: equity_valuation_1d
+    role: input
+    clock:
+      kind: session_close
+      columns: [trade_date]
+      instrument: [instrument_id]
+    natural_key: [instrument_id, trade_date]
+    source: cn_equity_bars
+    access_class: input
+    status: active
+    aux_read: true
+    notes: Daily EOD valuation snapshot visible at session close.
+
+  fundamental_income_events:
+    table: fundamental_income_events
+    role: input
+    clock:
+      kind: published
+      columns: [pub_date]
+      instrument: [instrument_id]
+    natural_key: [instrument_id, report_date, pub_date]
+    source: cn_equity_bars
+    access_class: input
+    status: active
+    aux_read: true
+    notes: PIT income statement events (date-precision pub_date visible next day 00:00 CST; announced_at_utc preferred when present).
+
+  fundamental_balance_events:
+    table: fundamental_balance_events
+    role: input
+    clock:
+      kind: published
+      columns: [pub_date]
+      instrument: [instrument_id]
+    natural_key: [instrument_id, report_date, pub_date]
+    source: cn_equity_bars
+    access_class: input
+    status: active
+    aux_read: true
+    notes: PIT balance sheet events with multi-period revision support.
+
+  fundamental_cashflow_events:
+    table: fundamental_cashflow_events
+    role: input
+    clock:
+      kind: published
+      columns: [pub_date]
+      instrument: [instrument_id]
+    natural_key: [instrument_id, report_date, pub_date]
+    source: cn_equity_bars
+    access_class: input
+    status: active
+    aux_read: true
+    notes: PIT cashflow statement events with multi-period revision support.
+
+  fundamental_indicator_events:
+    table: fundamental_indicator_events
+    role: input
+    clock:
+      kind: published
+      columns: [pub_date]
+      instrument: [instrument_id]
+    natural_key: [instrument_id, report_date, pub_date]
+    source: cn_equity_bars
+    access_class: input
+    status: active
+    aux_read: true
+    notes: PIT financial indicator events with multi-period revision support.
+
+  equity_industry_membership_1d:
+    table: equity_industry_membership_1d
+    role: input
+    clock:
+      kind: effective
+      columns: [trade_date]
+      instrument: [instrument_id]
+    natural_key: [instrument_id, trade_date]
+    source: cn_equity_bars
+    access_class: input
+    status: active
+    aux_read: true
+    notes: Tier 1 daily industry membership metadata (open-visible on trade_date).
+
+  equity_st_status_1d:
+    table: equity_st_status_1d
+    role: input
+    clock:
+      kind: effective
+      columns: [trade_date]
+      instrument: [instrument_id]
+    natural_key: [instrument_id, trade_date]
+    source: cn_equity_bars
+    access_class: input
+    status: active
+    aux_read: true
+    notes: Tier 1 daily ST status metadata (open-visible on trade_date).

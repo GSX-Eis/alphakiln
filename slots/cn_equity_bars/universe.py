@@ -97,6 +97,7 @@ class CnEquityUniverse:
     def __init__(self, connection: duckdb.DuckDBPyConnection, calendar: SessionCalendar, universes: Mapping[str, UniverseDefinition] | None = None, *, policy_path: str | Path | None = None) -> None:
         self.connection, self.calendar, self.universes = connection, calendar, {**_BUILTIN_UNIVERSES, **(universes or {})}
         self._policy_path = Path(policy_path) if policy_path is not None else DEFAULT_UNIVERSES_YAML
+        self._spec_cache: dict[str, InstrumentSpec] = {}
 
     def rebalance_dates(self, start: str | pd.Timestamp, end: str | pd.Timestamp, *, schedule: dict[str, Any] | None = None, legacy: str = 'monthly', months: int = 1, allow_missing_previous: bool = False) -> pd.DatetimeIndex:
         return generate_rebalance_dates(self.calendar, start, end, resolve_schedule(load_pool_policy(self._policy_path), schedule=schedule, legacy=legacy, months=months), allow_missing_previous=allow_missing_previous)
@@ -171,6 +172,8 @@ class CnEquityUniverse:
         return (df.head(definition.max_stocks) if definition.max_stocks is not None else df)['instrument_id'].tolist()
 
     def instrument_spec(self, instrument_id: str) -> InstrumentSpec:
+        if instrument_id in self._spec_cache:
+            return self._spec_cache[instrument_id]
         defaults: dict[str, Any] = dict(asset_class='equity', currency='CNY', lot_size=100, contract_multiplier=1.0)
         cols = require_native_table(self.connection, 'ref_security_master', required_columns=('instrument_id',))
         rows = self.connection.execute('SELECT * FROM main.ref_security_master WHERE instrument_id=?', [instrument_id]).fetchdf()
@@ -183,7 +186,18 @@ class CnEquityUniverse:
                     defaults[dst] = pd.Timestamp(row[src]).date()
             if 'exchange' in cols and pd.notna(row['exchange']) and str(row['exchange']).strip():
                 defaults['venue'] = str(row['exchange']).strip()
-        return InstrumentSpec(instrument_id=instrument_id, **defaults)
+        spec = InstrumentSpec(instrument_id=instrument_id, **defaults)
+        self._spec_cache[instrument_id] = spec
+        return spec
+
+    def resolve_period_pools(self, start_date: str | pd.Timestamp, end_date: str | pd.Timestamp, *, universe_id: str | None = None, definition: UniverseDefinition | None = None, filters: Any = None, max_stocks: int | None = None, sort_by: str | None = None, ascending: bool = False, rebalance_schedule: str = 'quarterly', rebalance_period_months: int = 1, schedule: dict[str, Any] | None = None) -> dict[str, list[str]]:
+        """Resolve PIT open-visible stock pools across rebalance dates without legacy tables."""
+        dates = self.rebalance_dates(start_date, end_date, schedule=schedule, legacy=rebalance_schedule, months=rebalance_period_months)
+        if definition is None and (filters or max_stocks is not None or sort_by is not None):
+            u_filters = tuple(UniverseFilter(f['field'], f['operator'], f['value']) if isinstance(f, Mapping) else UniverseFilter(f.field, f.operator, f.value) for f in (filters or ()))
+            definition = UniverseDefinition(u_filters, max_stocks=max_stocks, sort_by=sort_by, ascending=bool(ascending))
+        resolver, target_id = (CnEquityUniverse(self.connection, self.calendar, {'_custom': definition}, policy_path=self._policy_path), '_custom') if definition is not None else (self, universe_id or 'all_a')
+        return {day.strftime('%Y-%m-%d'): resolver.resolve_universe(target_id, as_of_utc=self.calendar.session_on(day).segments[0][0]) for day in dates}
 
     def resolve_active_contract(self, instrument_id: str, *, as_of_utc: datetime) -> str:
         _utc(as_of_utc, 'as_of_utc')

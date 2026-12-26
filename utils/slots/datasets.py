@@ -410,6 +410,15 @@ def load_dataset_manifest(path: str | Path) -> DatasetManifest:
     return DatasetManifest.from_mapping(document)
 
 
+def _manifest_market_and_slot_id(slot_id: str) -> tuple[str, str]:
+    """Map concrete slot instances to their owning market config directory and manifest slot_id."""
+    if slot_id == 'jq_ashare_local':
+        return 'cn_equity', 'jq_ashare_local'
+    if slot_id == 'cn_equity_bars' or slot_id.startswith('cn_equity_bars_'):
+        return 'cn_equity_bars_v1', 'cn_equity_bars'
+    return slot_id, slot_id
+
+
 def resolve_slot_dataset_manifest(slot_id: str, *, repo_root: Path | None = None, package_root: Path | None = None) -> DatasetManifest:
     """Resolve and load the dataset manifest for ``slot_id`` without importing ``slots/``."""
     _name(slot_id, 'slot_id')
@@ -417,13 +426,13 @@ def resolve_slot_dataset_manifest(slot_id: str, *, repo_root: Path | None = None
         raise ValueError(f'Invalid slot_id for manifest resolution: {slot_id!r}')
     resolved_pkg = Path(package_root or _DEFAULT_PACKAGE_ROOT).resolve()
     primary_root = _workspace_root(repo_root=repo_root, package_root=resolved_pkg)
-    market_id = 'cn_equity' if slot_id == 'jq_ashare_local' else slot_id
+    market_id, expected_manifest_slot_id = _manifest_market_and_slot_id(slot_id)
     for root in ((primary_root,) if primary_root == resolved_pkg else (primary_root, resolved_pkg)):
-        for base in (root / 'config' / 'markets' / market_id / 'slots', root / 'slots' / slot_id):
+        for base in (root / 'config' / 'markets' / market_id / 'slots', root / 'slots' / expected_manifest_slot_id):
             for fname in _MANIFEST_FILENAMES:
                 if (candidate := base / fname).is_file():
                     manifest = load_dataset_manifest(candidate)
-                    if manifest.slot_id != slot_id:
+                    if manifest.slot_id not in (slot_id, expected_manifest_slot_id):
                         raise ValueError(f'Manifest slot_id {manifest.slot_id!r} does not match requested {slot_id!r}')
                     return manifest
     raise FileNotFoundError(f'No dataset manifest found for slot {slot_id!r}')
