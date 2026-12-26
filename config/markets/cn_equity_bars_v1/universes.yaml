@@ -1,0 +1,10 @@
+schedules:
+  weekly: {unit: week, interval: 1, session: 3, short_period: last_session, boundary: query_window, include_previous: false}
+  monthly: {unit: month, interval: 1, session: 1, short_period: last_session, boundary: complete_period, include_previous: true}
+  report_based: {unit: month, interval: 1, session: 1, months: [5, 9, 11], short_period: last_session, boundary: complete_period, include_previous: true}
+selection:
+  fundamental_prefixes: [val_, valuation_, income_, indicator_, balance_, cashflow_, fin_]
+  fundamental_fields: [is_new_stock, is_st, market_cap, circulating_market_cap, pe_ratio, pb_ratio, ps_ratio, pcf_ratio, turnover_ratio]
+  state_field_aliases: {close: pre_close}
+  missing_previous: raise
+  source_priority: {state: [fundamental, price], percentile: [fundamental, price], sort: [fundamental, price]}

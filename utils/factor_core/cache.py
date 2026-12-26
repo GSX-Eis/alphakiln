@@ -19,6 +19,12 @@ from utils.parquet_cache import read_json_encoded, read_parquet_frame, write_jso
 
 READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "../data_pipeline/loaders/market_bar_importer.py",
+    "../slots/cn_equity_bars/__init__.py",
+    "../slots/cn_equity_bars/calendar.py",
+    "../slots/cn_equity_bars/feed.py",
+    "../slots/cn_equity_bars/native_schema.py",
+    "../slots/cn_equity_bars/panel.py",
+    "../slots/cn_equity_bars/universe.py",
     "bars/catalog.py",
     "bars/external_adapter.py",
     "bars/metadata.py",
