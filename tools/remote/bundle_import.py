@@ -23,6 +23,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from tools.remote._temporal import parse_temporal_date
 from tools.remote.backend import ensure_remote_enabled
 from tools.remote.contracts import (
     BundleImporter, BundleVerificationError, BundleVerificationResult, ContractValidationError,
@@ -66,16 +67,10 @@ def _resolve_bundle_manifest(bundle_dir: Path) -> Path:
 
 
 def _parse_iso_date(raw: Any, label: str) -> date:
-    if isinstance(raw, date) and not isinstance(raw, datetime):
-        return raw
     try:
-        if isinstance(raw, (datetime, pd.Timestamp)) or (isinstance(raw, str) and raw.strip()):
-            ts = pd.Timestamp(raw.strip() if isinstance(raw, str) else raw)
-            if not pd.isna(ts):
-                return ts.date()
-    except Exception:
-        pass
-    raise BundleVerificationError(f"Invalid date value in {label}: {raw!r}")
+        return parse_temporal_date(raw)
+    except (ValueError, TypeError, OverflowError, LookupError) as exc:
+        raise BundleVerificationError(f"Invalid date value in {label}: {raw!r}") from exc
 
 
 def _check_date_bound(raw: Any, max_allowed: date, tag: str, label: str, errors: list[str]) -> bool:
