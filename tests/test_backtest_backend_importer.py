@@ -3580,3 +3580,98 @@ def test_nere3286_bar_close_liquidation_trigger_boundaries(
                 multipliers={"A": 1.0}, maintenance_margin_rates={"A": 0.1}, equity_atol=1e-9, qty_eps=1e-9,
             )
         assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH, case_id
+
+
+@pytest.mark.parametrize("artifact_fmt", ["json", "csv_string", "parquet_string", "parquet_tz_dtype"])
+@pytest.mark.parametrize(
+    ("ts_value", "tz_col", "expect_ok"),
+    [
+        ("2026-01-10T23:00:00-05:00", "America/New_York", False),
+        ("2026-01-11T01:00:00+08:00", "Asia/Shanghai", True),
+        ("2026-01-10T23:59:59Z", "UTC", True),
+        ("2026-01-11T00:00:00Z", "UTC", False),
+    ],
+    ids=["c1_minus05_utc11_reject", "c2_plus08_utc10_accept", "c3_z_utc10_accept", "c3_z_utc11_reject"],
+)
+def test_nere3290_c1_c2_c3_remote_bundle_tz_offset_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    artifact_fmt: str, ts_value: str, tz_col: str, expect_ok: bool,
+) -> None:
+    """NERE-3290 C1/C2/C3 (I1): remote-bundle verify/import normalize tz-aware dates to UTC across JSON/CSV/Parquet."""
+    from tools.remote.bundle_import import import_bundle, verify_bundle
+    from tools.remote.contracts import BundleVerificationError, ResultBundle, SnapshotFileEntry
+    from tools.remote.manifest import compute_bundle_sha256, sha256_file as remote_sha256, write_result_bundle
+
+    monkeypatch.delenv("ALPHAKILN_DISABLE_REMOTE", raising=False)
+    bdir = tmp_path / f"bnd_{artifact_fmt}"
+    bdir.mkdir(parents=True)
+    if artifact_fmt == "json":
+        rel = "metrics.json"
+        (bdir / rel).write_text(json.dumps({"timestamp_utc": ts_value, "score": 1.0}), encoding="utf-8")
+    elif artifact_fmt == "csv_string":
+        rel = "signals.csv"
+        (bdir / rel).write_text(f"timestamp_utc,val\n{ts_value},1.0\n", encoding="utf-8")
+    elif artifact_fmt == "parquet_string":
+        rel = "signals_str.parquet"
+        pq.write_table(pa.Table.from_pandas(pd.DataFrame({"timestamp_utc": [ts_value], "val": [1.0]}), preserve_index=False), bdir / rel)
+    else:
+        rel = "signals_tz.parquet"
+        ts_idx = pd.DatetimeIndex([ts_value]).tz_convert(tz_col)
+        pq.write_table(pa.Table.from_pandas(pd.DataFrame({"timestamp_utc": ts_idx, "val": [1.0]}), preserve_index=False), bdir / rel)
+
+    entry = SnapshotFileEntry(
+        relpath=rel, sha256=remote_sha256(bdir / rel), size_bytes=(bdir / rel).stat().st_size, role="artifact",
+    )
+    ctx = {"command": "remote-test"}
+    draft = ResultBundle(
+        bundle_id=f"bnd-{artifact_fmt}", job_id="job-tz", bundle_sha256="0" * 64,
+        source_hash="a" * 64, binding_hash=None, profile_hash=None, output_context=ctx,
+        date_window={"start": "2026-01-01", "feature_end": "2026-01-10", "label_end": "2026-01-10"},
+        staging_db_relpath=None, artifacts=(entry,), runtime_metadata={},
+    )
+    bundle = replace(draft, bundle_sha256=compute_bundle_sha256(draft))
+    write_result_bundle(bdir / "bundle.json", bundle)
+    (bdir / "COMPLETE").write_text("ok\n", encoding="utf-8")
+
+    kw = dict(
+        expected_source_hash="a" * 64, expected_binding_hash=None, expected_profile_hash=None,
+        expected_output_context=ctx, max_feature_end="2026-01-10",
+    )
+    res = verify_bundle(bdir, **kw)
+    if expect_ok:
+        assert res.ok, res.errors
+        imp = import_bundle(bdir, tmp_path / "dest", **kw)
+        assert imp["ok"] is True
+    else:
+        assert not res.ok
+        assert any("artifact_date_exceeds_feature_end" in err and "2026-01-11>2026-01-10" in err for err in res.errors)
+        with pytest.raises(BundleVerificationError, match="artifact_date_exceeds_feature_end"):
+            import_bundle(bdir, tmp_path / "dest", **kw)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-01-10", "2026-01-10"),
+        ("2026-01-10T23:00:00", "2026-01-10"),
+        ("2026-01-10T23:00:00-05:00", "2026-01-11"),
+        ("2026-01-11T01:00:00+08:00", "2026-01-10"),
+        ("2026-01-10T23:59:59Z", "2026-01-10"),
+    ],
+)
+def test_nere3290_c4_c5_bundle_parse_iso_date_and_bound_contract(raw: str, expected: str) -> None:
+    """NERE-3290 C4/C5: _parse_iso_date & _check_date_bound preserve pure/naive dates, convert tz to UTC, and fail closed."""
+    from datetime import date, datetime
+    from tools.remote.bundle_import import _check_date_bound, _parse_iso_date
+    from tools.remote.contracts import BundleVerificationError
+
+    assert _parse_iso_date(raw, "field") == date.fromisoformat(expected)
+    assert _parse_iso_date(date(2026, 1, 10), "field") == date(2026, 1, 10)
+    assert _parse_iso_date(datetime(2026, 1, 10, 23, 0), "field") == date(2026, 1, 10)
+
+    for bad in ("", "   ", "not-a-date", "2026-02-30", None, float("nan"), True, 12345):
+        with pytest.raises(BundleVerificationError):
+            _parse_iso_date(bad, "bad_field")
+        errs: list[str] = []
+        assert _check_date_bound(bad, date(2026, 1, 10), "tag", "bad_field", errs) is False
+        assert errs and errs[0].startswith("invalid_date:")

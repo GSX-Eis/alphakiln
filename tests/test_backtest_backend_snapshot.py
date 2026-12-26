@@ -1132,3 +1132,151 @@ def test_snapshot_rejects_invalid_calendar_fields(tmp_path: Path, field: str, va
     )
     assert manifest.tables["bars"]["row_count"] == 1
 
+
+@pytest.mark.parametrize("source_kind", ["csv_string", "frame_string", "frame_tz_dtype"])
+def test_nere3290_c1_c2_c3_snapshot_export_tz_offset_boundary_and_i1_prefix(
+    tmp_path: Path, source_kind: str,
+) -> None:
+    """NERE-3290 C1/C2/C3 (I1): timezone-aware timestamps normalize to UTC before date-window cropping across paths."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    window = {"start": "2026-01-10", "feature_end": "2026-01-10", "label_end": "2026-01-10"}
+    if source_kind == "frame_tz_dtype":
+        ny_df = pd.DataFrame({
+            "timestamp_utc": pd.DatetimeIndex(
+                ["2026-01-10T18:00:00-05:00", "2026-01-10T23:00:00-05:00"]
+            ).tz_convert("America/New_York"),
+            "tag": ["ny_in_utc_10", "ny_c1_leak_utc_11"],
+            "val": [1.0, 2.0],
+        })
+        sh_df = pd.DataFrame({
+            "timestamp_utc": pd.DatetimeIndex(
+                ["2026-01-11T01:00:00+08:00", "2026-01-11T09:00:00+08:00"]
+            ).tz_convert("Asia/Shanghai"),
+            "tag": ["sh_c2_keep_utc_10", "sh_out_utc_11"],
+            "val": [3.0, 4.0],
+        })
+        m1 = export_snapshot(
+            tmp_path / "tz_base", date_window=window, frames={"ny": ny_df, "sh": sh_df},
+            require_remote_enabled=False,
+        )
+        out_ny = pq.read_table(tmp_path / "tz_base" / m1.tables["ny"]["relpath"]).to_pandas()
+        out_sh = pq.read_table(tmp_path / "tz_base" / m1.tables["sh"]["relpath"]).to_pandas()
+        assert out_ny["tag"].tolist() == ["ny_in_utc_10"]
+        assert out_sh["tag"].tolist() == ["sh_c2_keep_utc_10"]
+
+        # I1 Prefix Invariance: mutating out-of-window future tz-aware rows keeps hashes identical.
+        ny_mut = ny_df.copy()
+        ny_mut.loc[ny_mut["tag"] == "ny_c1_leak_utc_11", "val"] = 999999.0
+        sh_mut = sh_df.copy()
+        sh_mut.loc[sh_mut["tag"] == "sh_out_utc_11", "val"] = -999999.0
+        m2 = export_snapshot(
+            tmp_path / "tz_mut", date_window=window, frames={"ny": ny_mut, "sh": sh_mut},
+            require_remote_enabled=False,
+        )
+        assert m2.content_sha256 == m1.content_sha256
+        return
+
+    rows = [
+        {"timestamp_utc": "2026-01-10T10:00:00Z", "pub_date": "2026-01-10", "tag": "utc_in", "val": 1.0},
+        {"timestamp_utc": "2026-01-11T01:00:00+08:00", "pub_date": "2026-01-11T01:00:00+08:00", "tag": "c2_plus08_keep", "val": 2.0},
+        {"timestamp_utc": "2026-01-10T23:00:00-05:00", "pub_date": "2026-01-10", "tag": "c1_minus05_primary_drop", "val": 3.0},
+        {"timestamp_utc": "2026-01-10T12:00:00Z", "pub_date": "2026-01-10T23:00:00-05:00", "tag": "c1_minus05_pit_drop", "val": 4.0},
+        {"timestamp_utc": "2026-01-11T00:00:00Z", "pub_date": "2026-01-10", "tag": "utc_next_day_drop", "val": 5.0},
+    ]
+    mut_rows = [
+        {**r, "val": (999999.0 if "drop" in str(r["tag"]) else r["val"])}
+        for r in rows
+    ] + [{"timestamp_utc": "2026-01-12T00:00:00Z", "pub_date": "2026-01-12", "tag": "extra_future", "val": -1.0}]
+
+    if source_kind == "csv_string":
+        p1, p2 = tmp_path / "base.csv", tmp_path / "mut.csv"
+        pd.DataFrame(rows).to_csv(p1, index=False)
+        pd.DataFrame(mut_rows).to_csv(p2, index=False)
+        m1 = export_snapshot(
+            tmp_path / "csv_base", date_window=window, csv_sources={"events": p1}, require_remote_enabled=False,
+        )
+        m2 = export_snapshot(
+            tmp_path / "csv_mut", date_window=window, csv_sources={"events": p2}, require_remote_enabled=False,
+        )
+    else:
+        m1 = export_snapshot(
+            tmp_path / "df_base", date_window=window, frames={"events": pd.DataFrame(rows)}, require_remote_enabled=False,
+        )
+        m2 = export_snapshot(
+            tmp_path / "df_mut", date_window=window, frames={"events": pd.DataFrame(mut_rows)}, require_remote_enabled=False,
+        )
+    out = pq.read_table((tmp_path / ("csv_base" if source_kind == "csv_string" else "df_base")) / m1.tables["events"]["relpath"]).to_pandas()
+    assert out["tag"].tolist() == ["utc_in", "c2_plus08_keep"]
+    assert m1.tables["events"]["max_date"] == "2026-01-10"
+    assert m2.content_sha256 == m1.content_sha256
+
+
+@pytest.mark.parametrize(
+    ("raw", "tz_name", "expected"),
+    [
+        ("2026-01-10", None, "2026-01-10"),
+        ("2026-01-10", "Asia/Shanghai", "2026-01-10"),
+        ("2026-01-10", "America/New_York", "2026-01-10"),
+        ("2026-01-10T23:00:00", "Asia/Shanghai", "2026-01-10"),
+        ("2026-01-10T23:00:00-05:00", None, "2026-01-11"),
+        ("2026-01-11T01:00:00+08:00", None, "2026-01-10"),
+        ("2026-01-10T18:00:00Z", None, "2026-01-10"),
+        ("2026-01-10T18:00:00Z", "Asia/Shanghai", "2026-01-11"),
+        ("2026-01-11T01:00:00+08:00", "Asia/Shanghai", "2026-01-11"),
+    ],
+)
+def test_nere3290_c4_parse_single_date_pure_naive_and_explicit_tz(
+    raw: str, tz_name: str | None, expected: str,
+) -> None:
+    """NERE-3290 C4: pure dates & naive datetimes keep calendar day; tz-aware honors explicit timezone_name or UTC."""
+    from datetime import date, datetime
+    from tools.remote.snapshot_export import _parse_single_date
+
+    assert _parse_single_date(raw, timezone_name=tz_name) == date.fromisoformat(expected)
+    assert _parse_single_date(date(2026, 1, 10), timezone_name=tz_name) == date(2026, 1, 10)
+    assert _parse_single_date(datetime(2026, 1, 10, 23, 0), timezone_name=tz_name) == date(2026, 1, 10)
+
+
+def test_nere3290_c4_c5_explicit_timezone_csv_frame_parity_and_errors(tmp_path: Path) -> None:
+    """NERE-3290 C4/C5: explicit timezone_name parity across CSV/DatetimeTZDtype, plus fail-closed ContractValidationError."""
+    from tools.remote.contracts import ContractValidationError
+    from tools.remote.snapshot_export import _parse_single_date, _series_to_dates, export_snapshot
+
+    window = {"start": "2026-01-10", "feature_end": "2026-01-10", "label_end": "2026-01-10"}
+    csv_path = tmp_path / "sh.csv"
+    csv_path.write_text(
+        "timestamp_utc,tag\n"
+        "2026-01-10T15:00:00Z,in_sh_10\n"
+        "2026-01-10T18:00:00Z,out_sh_11\n",
+        encoding="utf-8",
+    )
+    m_csv = export_snapshot(
+        tmp_path / "out_csv", date_window=window, csv_sources={"bars": csv_path},
+        timezone_name="Asia/Shanghai", require_remote_enabled=False,
+    )
+    tz_df = pd.DataFrame({
+        "timestamp_utc": pd.DatetimeIndex(["2026-01-10T15:00:00Z", "2026-01-10T18:00:00Z"]),
+        "tag": ["in_sh_10", "out_sh_11"],
+    })
+    m_df = export_snapshot(
+        tmp_path / "out_df", date_window=window, frames={"bars": tz_df},
+        timezone_name="Asia/Shanghai", require_remote_enabled=False,
+    )
+    csv_tags = pq.read_table(tmp_path / "out_csv" / m_csv.tables["bars"]["relpath"]).to_pandas()["tag"].tolist()
+    df_tags = pq.read_table(tmp_path / "out_df" / m_df.tables["bars"]["relpath"]).to_pandas()["tag"].tolist()
+    assert csv_tags == df_tags == ["in_sh_10"]
+
+    for bad in ("", "   ", "not-a-date", "2026-02-30", None, float("nan"), True, 12345):
+        with pytest.raises(ContractValidationError):
+            _parse_single_date(bad)
+    with pytest.raises(ContractValidationError):
+        _series_to_dates(pd.Series(["2026-01-10", "not-a-date"]))
+    bad_csv = tmp_path / "bad.csv"
+    bad_csv.write_text("date,pub_date\n2026-01-10,not-a-date\n", encoding="utf-8")
+    with pytest.raises(ContractValidationError):
+        export_snapshot(
+            tmp_path / "out_bad", date_window=window, csv_sources={"events": bad_csv},
+            require_remote_enabled=False,
+        )
+

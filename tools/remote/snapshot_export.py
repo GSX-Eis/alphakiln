@@ -18,6 +18,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from tools.remote._temporal import parse_temporal_date
 from tools.remote.backend import ensure_remote_enabled
 from tools.remote.contracts import (
     ContractValidationError, SCHEMA_VERSION, SnapshotExporter, SnapshotFileEntry, SnapshotManifest, VALID_SNAPSHOT_MODES,
@@ -73,24 +74,10 @@ def _validate_window(date_window: Mapping[str, str]) -> dict[str, str]:
 
 
 def _parse_single_date(raw: Any, *, timezone_name: str | None = None) -> date:
-    if isinstance(raw, date) and not isinstance(raw, datetime):
-        return raw
-    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
-        raise ContractValidationError("Null date encountered in snapshot date column")
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            raise ContractValidationError("Empty date string encountered in snapshot date column")
-        if len(text) == 10 and text[4] == "-" and text[7] == "-":
-            return date.fromisoformat(text)
-        ts = pd.Timestamp(text)
-    else:
-        ts = pd.Timestamp(raw)
-    if pd.isna(ts):
-        raise ContractValidationError(f"Unparseable date value {raw!r}")
-    if ts.tzinfo is not None and timezone_name:
-        ts = ts.tz_convert(timezone_name)
-    return ts.date()
+    try:
+        return parse_temporal_date(raw, timezone_name=timezone_name)
+    except (ValueError, TypeError, OverflowError, LookupError) as exc:
+        raise ContractValidationError(f"Unparseable date value {raw!r}") from exc
 
 
 def _series_to_dates(series: pd.Series, *, timezone_name: str | None = None) -> pd.Series:
@@ -99,20 +86,19 @@ def _series_to_dates(series: pd.Series, *, timezone_name: str | None = None) -> 
     if isinstance(series.dtype, pd.DatetimeTZDtype):
         if series.isna().any():
             raise ContractValidationError("Null timestamp encountered in snapshot date column")
-        return series.dt.tz_convert(timezone_name or "UTC").dt.date
+        try:
+            return series.dt.tz_convert(timezone_name or "UTC").dt.date
+        except (ValueError, TypeError, OverflowError, LookupError) as exc:
+            raise ContractValidationError(f"Invalid timezone {timezone_name!r} for snapshot date column") from exc
     if pd.api.types.is_datetime64_any_dtype(series.dtype):
         if series.isna().any():
             raise ContractValidationError("Null datetime encountered in snapshot date column")
         return series.dt.date
-    out: list[date] = []
-    for raw in series:
-        try:
-            out.append(_parse_single_date(raw, timezone_name=timezone_name))
-        except ContractValidationError:
-            raise
-        except Exception as exc:
-            raise ContractValidationError(f"Unparseable date value {raw!r}") from exc
-    return pd.Series(out, index=series.index, dtype="object")
+    return pd.Series(
+        [_parse_single_date(raw, timezone_name=timezone_name) for raw in series],
+        index=series.index,
+        dtype="object",
+    )
 
 
 def _resolve_table_date_columns(
@@ -674,7 +660,7 @@ def _read_csv_window_frozen(
         else:
             try:
                 p_date = _parse_single_date(row[p_idx], timezone_name=timezone_name)
-            except Exception as exc:
+            except ContractValidationError as exc:
                 raise ContractValidationError(f"Unparseable CSV date in {path}: {row[p_idx]!r}") from exc
         if not (start <= p_date <= cutoff) or (primary == "available_at_utc" and int(_parse_cutoff_utc(row[p_idx], field_name="available_at_utc").value) > eff_cutoff_ns):
             continue
