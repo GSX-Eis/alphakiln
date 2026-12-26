@@ -110,6 +110,14 @@ class _SampleWeightConfig(_StrictSynthesisModel):
     bottom_weight: float = Field(gt=0)
     cross_sectional: bool = True
     combine_with_time_decay: bool = True
+
+    @model_validator(mode="after")
+    def _validate_quantile_bounds(self) -> _SampleWeightConfig:
+        if self.top_pct + self.bottom_pct > 1.0:
+            raise ValueError(
+                f"top_pct + bottom_pct must be <= 1.0, got {self.top_pct} + {self.bottom_pct}"
+            )
+        return self
 class _DynamicBlendConfig(_StrictSynthesisModel):
     enabled: bool = False
     base_ratio: float = Field(ge=0, le=1)

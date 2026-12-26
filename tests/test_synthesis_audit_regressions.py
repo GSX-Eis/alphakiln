@@ -114,3 +114,89 @@ def test_rank_deficient_condition_number_is_infinite() -> None:
     condition_number = compute_condition_number(factor_df, ["left", "right"], 100, logging.getLogger(__name__))
 
     assert np.isinf(condition_number)
+
+
+def _weighted_quantile_objective(
+    X: np.ndarray,
+    y: np.ndarray,
+    coef: np.ndarray,
+    intercept: float,
+    *,
+    tau: float,
+    alpha: float,
+    l1_ratio: float,
+    sample_weight: np.ndarray | None = None,
+) -> float:
+    r = y - (X @ coef + intercept)
+    pinball = np.where(r >= 0.0, tau * r, (tau - 1.0) * r)
+    s = np.ones(len(y), dtype=np.float64) if sample_weight is None else np.asarray(sample_weight, dtype=np.float64)
+    data_term = float(np.sum(s * pinball) / np.sum(s))
+    reg_term = alpha * l1_ratio * float(np.sum(np.abs(coef))) + 0.5 * alpha * (1.0 - l1_ratio) * float(np.sum(coef ** 2))
+    return data_term + reg_term
+
+
+@pytest.mark.parametrize("weighted", [False, True], ids=["unweighted", "weighted"])
+def test_nere3288_quantile_elasticnet_matches_exact_lp_and_l1_monotonicity(weighted: bool) -> None:
+    """NERE-3288 C1/C2: IRLS penalty scaling matches QuantileRegressor(highs) and L1 norm decreases with alpha."""
+    from sklearn.linear_model import QuantileRegressor
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+
+    rng = np.random.default_rng(3288)
+    X = rng.standard_normal((120, 6))
+    true_beta = np.array([1.5, -1.0, 0.6, 0.0, 0.0, 0.0])
+    y = X @ true_beta + 0.4 + rng.standard_normal(120) * 0.35
+    sw = rng.uniform(0.2, 5.0, size=120) if weighted else None
+    tau = 0.8
+
+    l1_norms: list[float] = []
+    for alpha in (0.01, 0.05, 0.10):
+        qr = QuantileRegressor(quantile=tau, alpha=alpha, solver="highs").fit(X, y, sample_weight=sw)
+        qen = QuantileElasticNet(alpha=alpha, l1_ratio=1.0, quantile=tau, max_irls_iter=40, tol=1e-6).fit(
+            X, y, sample_weight=sw
+        )
+        qr_obj = _weighted_quantile_objective(X, y, qr.coef_, float(qr.intercept_), tau=tau, alpha=alpha, l1_ratio=1.0, sample_weight=sw)
+        qen_obj = _weighted_quantile_objective(X, y, qen.coef_, qen.intercept_, tau=tau, alpha=alpha, l1_ratio=1.0, sample_weight=sw)
+        assert abs(qen_obj - qr_obj) < 1e-3, f"alpha={alpha}: IRLS obj {qen_obj} diverged from LP {qr_obj}"
+        l1_norms.append(float(np.sum(np.abs(qen.coef_))))
+
+    assert l1_norms[0] >= l1_norms[1] >= l1_norms[2]
+    assert l1_norms[0] > l1_norms[2]
+
+
+def test_nere3288_quantile_elasticnet_elastic_positive_zero_alpha_and_invalid_weights() -> None:
+    """NERE-3288 C1/C2: l1_ratio=0.5, positive=True, alpha=0.0, zero-entry weights, and invalid weight rejection."""
+    from sklearn.linear_model import QuantileRegressor
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+
+    rng = np.random.default_rng(3289)
+    X = rng.standard_normal((100, 5))
+    y = X @ np.array([1.2, 0.8, -0.5, 0.0, 0.3]) + 0.2 + rng.standard_normal(100) * 0.3
+
+    qen_en = QuantileElasticNet(alpha=0.05, l1_ratio=0.5, quantile=0.75, positive=True).fit(X, y)
+    assert np.all(qen_en.coef_ >= -1e-12)
+    assert np.isfinite(qen_en.predict(X)).all()
+
+    qr0 = QuantileRegressor(quantile=0.75, alpha=0.0, solver="highs").fit(X, y)
+    qen0 = QuantileElasticNet(alpha=0.0, l1_ratio=0.5, quantile=0.75, max_irls_iter=40).fit(X, y)
+    obj_qr0 = _weighted_quantile_objective(X, y, qr0.coef_, float(qr0.intercept_), tau=0.75, alpha=0.0, l1_ratio=0.5)
+    obj_qen0 = _weighted_quantile_objective(X, y, qen0.coef_, qen0.intercept_, tau=0.75, alpha=0.0, l1_ratio=0.5)
+    assert abs(obj_qen0 - obj_qr0) < 1e-3
+
+    # Non-negative weights with exact zero entries and positive sum remain valid and match LP.
+    sw_partial = np.where(np.arange(100) % 5 == 0, 0.0, rng.uniform(0.5, 3.0, size=100))
+    qr_p = QuantileRegressor(quantile=0.75, alpha=0.05, solver="highs").fit(X, y, sample_weight=sw_partial)
+    qen_p = QuantileElasticNet(alpha=0.05, l1_ratio=1.0, quantile=0.75, max_irls_iter=40).fit(X, y, sample_weight=sw_partial)
+    obj_qr_p = _weighted_quantile_objective(X, y, qr_p.coef_, float(qr_p.intercept_), tau=0.75, alpha=0.05, l1_ratio=1.0, sample_weight=sw_partial)
+    obj_qen_p = _weighted_quantile_objective(X, y, qen_p.coef_, qen_p.intercept_, tau=0.75, alpha=0.05, l1_ratio=1.0, sample_weight=sw_partial)
+    assert abs(obj_qen_p - obj_qr_p) < 1e-3
+
+    for bad_sw in (
+        np.full(100, -1.0),
+        np.r_[-0.1, np.ones(99)],
+        np.zeros(100),
+        np.r_[np.nan, np.ones(99)],
+        np.r_[np.inf, np.ones(99)],
+        np.ones(99),
+    ):
+        with pytest.raises(ValueError):
+            QuantileElasticNet(alpha=0.05, l1_ratio=1.0, quantile=0.8).fit(X, y, sample_weight=bad_sw)
