@@ -99,12 +99,24 @@ def _make_analysis_reporters(metrics: Optional[Dict[str, Any]], mode: str):
     return report_item, succeeded
 
 
+class _NativeSlotPreconditionError(ValueError):
+    """Fail-closed precondition error for native cross-sectional Slot execution."""
+
+
 def _validate_main_run_config(
     config: Dict[str, Any],
     *,
     materialize_only: bool,
     mining_only: bool,
 ) -> None:
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+
+    native_slot = config.get("_slot")
+    if native_slot is not None and not uses_legacy_panel_adapter(native_slot) and not materialize_only:
+        raise _NativeSlotPreconditionError(
+            "Native cross-sectional Slot analysis requires --materialize-only; "
+            "legacy PriceFetcher evaluation is unsupported for native slots"
+        )
     if mining_only:
         if str(pd.Timestamp(config['end_date']).date()) > '2023-12-31':
             raise RuntimeError("mining-only cannot access post-2023 data")
@@ -192,7 +204,7 @@ def _open_native_cross_sectional_slot(config: Dict[str, Any], metrics: Optional[
         "slot_config_hash": getattr(slot, "slot_config_hash", None),
         "calendar_id": getattr(slot.calendar, "calendar_id", None), "calendar_hash": getattr(slot.calendar, "calendar_hash", None),
     }
-    config.update(_slot=slot, _slot_bar_frequency=frozen.bar_feed.options.get("frequency"), _slot_identity=slot_meta)
+    config.update(_slot=slot, _slot_bar_frequency=frozen.bar_feed.options.get("frequency"), _slot_identity=slot_meta, _slot_metrics=metrics)
     if metrics is not None:
         metrics.update(slot_identity=slot_meta, **slot_meta)
 
@@ -385,6 +397,30 @@ def _run_dynamic_pool_mode(
 
     native_slot = config.get("_slot")
     is_native_slot = native_slot is not None and not uses_legacy_panel_adapter(native_slot)
+    if is_native_slot:
+        from utils.time_axis.frequency import resolve_slot_factor_frequencies
+
+        resolved_freqs: list[tuple[str, str]] = []
+        for cls in factor_classes:
+            try:
+                resolved_freqs.append(
+                    resolve_slot_factor_frequencies(
+                        native_slot,
+                        cls,
+                        slot_declared_frequency=config.get("_slot_bar_frequency"),
+                        configured_frequency=config.get("data_frequency"),
+                        configured_output_frequency=config.get("output_frequency"),
+                        analysis_mode=config.get("analysis_mode") or "cross_sectional",
+                    )
+                )
+            except ValueError as exc:
+                raise _NativeSlotPreconditionError(str(exc)) from exc
+        if len(set(resolved_freqs)) == 1:
+            data_freq, out_freq = resolved_freqs[0]
+            if (slot_meta := config.get("_slot_identity")) is not None:
+                slot_meta.update(frequency=data_freq, output_frequency=out_freq)
+            if (run_metrics := config.get("_slot_metrics")) is not None:
+                run_metrics.update(frequency=data_freq, output_frequency=out_freq)
     shared_context = None if is_native_slot else _init_batch_context(config, factor_classes, price_fetcher, _resources)
     total_combinations = len(factor_classes) * len(pool_configs)
     execution['expected'] = total_combinations
@@ -422,19 +458,51 @@ def _load_static_factors(
 
     native_slot = config.get('_slot')
     is_native_slot = native_slot is not None and not uses_legacy_panel_adapter(native_slot)
-    feed_freq = getattr(native_slot.bar_feed, "frequency", None) if is_native_slot else None
     data_options = {key: config[key] for key in (
         'duckdb_path', 'parquet_dir', 'data_config_path', 'source_policy',
         'use_duckdb_cache', 'duckdb_cache_size_mb',
     ) if config.get(key) is not None} if not is_native_slot else {}
 
     def _native_opts(cls: type) -> Dict[str, Any]:
+        from utils.time_axis.frequency import resolve_slot_factor_frequencies
+
+        analysis_mode = config.get('analysis_mode') or 'cross_sectional'
+        try:
+            data_freq, out_freq = resolve_slot_factor_frequencies(
+                native_slot,
+                cls,
+                slot_declared_frequency=config.get('_slot_bar_frequency'),
+                configured_frequency=config.get('data_frequency'),
+                configured_output_frequency=config.get('output_frequency'),
+                analysis_mode=analysis_mode,
+            )
+        except ValueError as exc:
+            raise _NativeSlotPreconditionError(str(exc)) from exc
         return {
             'slot': native_slot, 'slot_config_hash': getattr(native_slot, 'slot_config_hash', None),
-            'analysis_mode': config.get('analysis_mode') or 'cross_sectional',
-            'data_frequency': getattr(cls, 'DATA_FREQUENCY', None) or config.get('_slot_bar_frequency') or (feed_freq.canonical if feed_freq is not None else None) or config.get('data_frequency') or '1d',
-            'output_frequency': getattr(cls, 'OUTPUT_FREQUENCY', None) or config.get('output_frequency') or '1d',
+            'analysis_mode': analysis_mode,
+            'data_frequency': data_freq,
+            'output_frequency': out_freq,
         }
+
+    def _load_one_native(cls: type) -> Any:
+        from utils.time_axis.frequency import validate_slot_factor_instance_frequencies
+
+        opts = _native_opts(cls)
+        factor_obj = FactorLoader.load_factor_from_file(
+            config.get('factor_file') or inspect.getfile(cls), None, config['start_date'], config['end_date'],
+            config['code_list'], config.get('cache_dir'), class_name=cls.__name__, **opts,
+        )[0]
+        try:
+            validate_slot_factor_instance_frequencies(
+                native_slot, factor_obj,
+                expected_input_frequency=opts['data_frequency'],
+                expected_output_frequency=opts['output_frequency'],
+                slot_declared_frequency=config.get('_slot_bar_frequency'),
+            )
+        except ValueError as exc:
+            raise _NativeSlotPreconditionError(str(exc)) from exc
+        return factor_obj
 
     if config.get('factor_file'):
         static_classes = FactorLoader.load_factor_class_from_file(config['factor_file'], config.get('factor_class'))
@@ -448,12 +516,7 @@ def _load_static_factors(
             config['factor_dir'], engine, config['start_date'], config['end_date'], config['code_list'],
             config.get('cache_dir'), **data_options,
         )
-    batch_load = (lambda: [
-        FactorLoader.load_factor_from_file(
-            config.get('factor_file') or inspect.getfile(cls), None, config['start_date'], config['end_date'],
-            config['code_list'], config.get('cache_dir'), class_name=cls.__name__, **_native_opts(cls),
-        )[0] for cls in static_classes
-    ]) if is_native_slot else legacy_load
+    batch_load = (lambda: [_load_one_native(cls) for cls in static_classes]) if is_native_slot else legacy_load
     if not static_classes:
         raise RuntimeError("no factors loaded")
     execution['expected'] = len(static_classes)
@@ -829,8 +892,14 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                     result["metrics"]["failure_reason"] = "invalid_config"
                     result["metrics"]["error"] = config_error
                     raise _ConfigValidationError(config_error)
+                from utils.time_axis.frequency import SlotFrequencyMismatchError
+
                 try:
                     main(config, execution=result["execution"], metrics=result["metrics"])
+                except (_NativeSlotPreconditionError, SlotFrequencyMismatchError) as exc:
+                    result["metrics"]["failure_reason"] = "precondition_failed"
+                    result["metrics"]["error"] = str(exc)
+                    raise _NativeSlotPreconditionError(str(exc)) from exc
                 finally:
                     gate_reports = config.get("_causal_gate_reports") or []
                     if gate_reports:
@@ -884,6 +953,9 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                     ))
         except _ConfigValidationError:
             logger.error(f"加载配置文件失败: {config_error}")
+            raise SystemExit(2)
+        except _NativeSlotPreconditionError as exc:
+            logger.error("原生 Slot 预检失败: %s", exc)
             raise SystemExit(2)
         except Exception:
             if causal_gate_rejected:

@@ -327,16 +327,62 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             if cand.is_file():
                 slot_arg = str(cand)
         if not args.fake_result:
-            from contextlib import ExitStack
+            from contextlib import ExitStack, redirect_stdout
+            from backtest_and_analysis.factor_loader import FactorLoader
             from tools.agent_harness.handlers.causal_gate import _resolve_slot_and_defaults, _slot_provenance
+            from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+            from utils.time_axis.frequency import resolve_slot_factor_frequencies
 
             try:
                 with ExitStack() as preflight_stack:
-                    opened_slot, _ = _resolve_slot_and_defaults(
+                    opened_slot, frozen = _resolve_slot_and_defaults(
                         slot_arg=slot_arg if isinstance(slot_arg, str) else None,
                         slot_id=slot_id, slot_db=slot_db, market_db=market_db, base_dir=base_dir, stack=preflight_stack,
                     )
                     native_slot_meta = _slot_provenance(opened_slot)
+                    if not uses_legacy_panel_adapter(opened_slot):
+                        if not (args.materialize_only or cfg_dict.get("materialize_only")):
+                            msg = (
+                                "Native cross-sectional Slot analysis only supports --materialize-only; "
+                                "pass --materialize-only (or run verify-factor-causality for causal verification)"
+                            )
+                            result = runner._failure_result(
+                                action=action, mode="preflight", output_dir=output_dir, run_id=args.run_id, command=command,
+                                started_at=started_at, reason="unsupported_native_cross_sectional_mode",
+                                exit_code=runner.EXIT_PRECONDITION,
+                                metrics={"error": msg, "failure_reason": "unsupported_native_cross_sectional_mode"},
+                                artifacts=[],
+                            )
+                            result.error["message"] = msg
+                            return runner._complete_result(result, json_out=args.json_out)
+                        factor_arg = args.factor or cfg_dict.get("factor_file")
+                        if isinstance(factor_arg, str) and factor_arg.strip():
+                            factor_path = (
+                                runner._resolve_repo_relative_path(factor_arg)
+                                if args.factor
+                                else (base_dir / factor_arg).resolve()
+                            )
+                            if not factor_path.is_file():
+                                raise FileNotFoundError(f"Factor file not found: {factor_path}")
+                            with redirect_stdout(sys.stderr):
+                                classes = FactorLoader.load_factor_class_from_file(
+                                    str(factor_path), cfg_dict.get("factor_class"),
+                                )
+                            if not classes:
+                                raise ValueError(f"No FactorBase subclasses found in {factor_path}")
+                            slot_decl_freq = frozen.bar_feed.options.get("frequency")
+                            resolved_freqs = [
+                                resolve_slot_factor_frequencies(
+                                    opened_slot,
+                                    cls,
+                                    slot_declared_frequency=slot_decl_freq,
+                                    configured_output_frequency=cfg_dict.get("output_frequency"),
+                                    analysis_mode="cross_sectional",
+                                )
+                                for cls in classes
+                            ]
+                            if len(set(resolved_freqs)) == 1:
+                                native_slot_meta["frequency"], native_slot_meta["output_frequency"] = resolved_freqs[0]
             except (OSError, ValueError, TypeError, LookupError) as exc:
                 result = runner._failure_result(
                     action=action, mode="preflight", output_dir=output_dir, run_id=args.run_id, command=command,

@@ -1,7 +1,7 @@
 """Native trading calendar loader reading ``main.ref_trading_calendar``."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import duckdb
 import pandas as pd
@@ -27,11 +27,16 @@ def load_cn_equity_calendar(conn: duckdb.DuckDBPyConnection, *, start: str | pd.
     seen: set[date] = set()
     open_days: list[pd.Timestamp] = []
     for td, is_open in rows:
-        if is_open is None or td in seen:
+        if td is None or is_open is None or td in seen:
             raise NativeSchemaError('CALENDAR_INVALID', f'ref_trading_calendar invalid/duplicate row on {td}')
         seen.add(td)
         if is_open:
             open_days.append(pd.Timestamp(td))
+    start_d, end_d = start_day.date(), end_day.date()
+    expected_days = (end_d - start_d).days + 1
+    if len(seen) != expected_days:
+        missing = next(start_d + timedelta(days=i) for i in range(expected_days) if (start_d + timedelta(days=i)) not in seen)
+        raise NativeSchemaError('CALENDAR_INVALID', f'ref_trading_calendar missing calendar date(s) in {start_d}..{end_d}, first missing {missing}')
     if not open_days:
         raise MissingNativeFieldError('is_open', table='ref_trading_calendar', reason='no_open_sessions_in_range')
     return SessionCalendar.from_verified_sessions(open_days, start_day, end_day, calendar_id=calendar_id, template_calendar=CALENDAR_ID)

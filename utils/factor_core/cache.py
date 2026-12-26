@@ -19,6 +19,7 @@ from utils.parquet_cache import read_json_encoded, read_parquet_frame, write_jso
 
 READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "../data_pipeline/loaders/market_bar_importer.py",
+    "../factors/_shared/fundamental_ttm.py",
     "../slots/cn_equity_bars/__init__.py",
     "../slots/cn_equity_bars/aux_features.py",
     "../slots/cn_equity_bars/calendar.py",
@@ -135,6 +136,14 @@ def build_cache_identity_parts(
             parameters[name] = context.get(name)
         metadata = context.get('instrument_metadata')
         parameters['instrument_metadata'] = frame_digest(metadata) if isinstance(metadata, pd.DataFrame) else metadata
+    pit_events = getattr(self, "_slot_pit_financial_events", None)
+    if pit_events is not None:
+        if not isinstance(pit_events, Mapping):
+            raise TypeError("_slot_pit_financial_events must be a mapping of table -> DataFrame")
+        parameters["pit_financial_events"] = {
+            str(tbl): frame_digest(ev) if isinstance(ev, pd.DataFrame) else ev
+            for tbl, ev in sorted(pit_events.items(), key=lambda kv: str(kv[0]))
+        }
     calendars = getattr(self, 'session_calendar', None)
     if calendars is not None:
         parameters['session_calendar'] = (calendars.calendar_hash if hasattr(calendars, 'calendar_hash')
@@ -303,6 +312,8 @@ def build_slot_pre_read_cache_key(
 
     slot = getattr(self, "slot", None)
     if slot is not None and self.slot_config_hash is None:
+        return None
+    if getattr(self, "PIT_FINANCIAL_TABLES", None):
         return None
 
     try:

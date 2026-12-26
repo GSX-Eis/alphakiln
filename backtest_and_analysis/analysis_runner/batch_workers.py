@@ -594,6 +594,10 @@ def _execute_batch_tasks(
                 else:
                     execution["errors"].append({"item": task["label"], "error": "analysis returned False; see worker log"})
             except Exception as exc:
+                from utils.time_axis.frequency import SlotFrequencyMismatchError
+
+                if isinstance(exc, SlotFrequencyMismatchError):
+                    raise
                 active_logger().error("组合/因子 %s 分析失败: %s", task["label"], exc, exc_info=True)
                 execution["errors"].append({"item": task["label"], "error": str(exc)})
         return success_count

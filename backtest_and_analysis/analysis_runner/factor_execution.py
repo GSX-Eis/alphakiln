@@ -194,6 +194,10 @@ def analyze_factor_static(
         )
         return True
     except Exception as e:
+        from utils.time_axis.frequency import SlotFrequencyMismatchError
+
+        if isinstance(e, SlotFrequencyMismatchError):
+            raise
         active_logger().error(f"Error analyzing factor {factor_name}: {e}", exc_info=True)
         if result_out is not None:
             result_out["error"] = str(e)
@@ -265,18 +269,33 @@ def _instantiate_dynamic_factor(
     ) or facade_attr("_factor_data_start_date", _factor_data_start_date)(factor_class, config)
     native_slot = config.get("_slot")
     if native_slot is not None and not uses_legacy_panel_adapter(native_slot):
-        feed_freq = getattr(native_slot.bar_feed, "frequency", None)
-        data_freq = getattr(factor_class, "DATA_FREQUENCY", None) or config.get("_slot_bar_frequency") or (feed_freq.canonical if feed_freq is not None else None) or config.get("data_frequency") or "1d"
-        out_freq = getattr(factor_class, "OUTPUT_FREQUENCY", None) or config.get("output_frequency") or "1d"
+        from utils.time_axis.frequency import resolve_slot_factor_frequencies, validate_slot_factor_instance_frequencies
+
+        analysis_mode = config.get('analysis_mode') or 'cross_sectional'
+        data_freq, out_freq = resolve_slot_factor_frequencies(
+            native_slot,
+            factor_class,
+            slot_declared_frequency=config.get("_slot_bar_frequency"),
+            configured_frequency=config.get("data_frequency"),
+            configured_output_frequency=config.get("output_frequency"),
+            analysis_mode=analysis_mode,
+        )
         factor = factor_class(
             db_connection=None, factor_name=setup['factor_name'], start_date=start_date, end_date=config['end_date'],
             use_dynamic_pool=True, monthly_stock_pools=monthly_stock_pools, cache_dir=config.get('cache_dir'),
             rebalance_period_months=pool_config.get('rebalance_period_months', 1),
             rebalance_schedule=pool_config.get('rebalance_schedule', 'quarterly'),
-            data_frequency=data_freq, output_frequency=out_freq, analysis_mode=config.get('analysis_mode') or 'cross_sectional',
+            data_frequency=data_freq, output_frequency=out_freq, analysis_mode=analysis_mode,
             slot=native_slot, slot_config_hash=getattr(native_slot, 'slot_config_hash', None),
             universe_id=pool_config.get('universe_id') or pool_config.get('name'),
             pit_enabled=setup['pit_enabled'], pit_factor_column=setup['pit_factor_column'],
+        )
+        validate_slot_factor_instance_frequencies(
+            native_slot,
+            factor,
+            expected_input_frequency=data_freq,
+            expected_output_frequency=out_freq,
+            slot_declared_frequency=config.get("_slot_bar_frequency"),
         )
         if shared_context is not None:
             factor._batch_shared_data = shared_context
@@ -768,6 +787,10 @@ def analyze_factor_dynamic(
             result_out=result_out,
         )
     except Exception as e:
+        from utils.time_axis.frequency import SlotFrequencyMismatchError
+
+        if isinstance(e, SlotFrequencyMismatchError):
+            raise
         active_logger().error(f"分析因子 {factor_name} 时出错: {e}", exc_info=True)
         if result_out is not None:
             result_out["error"] = str(e)

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
+import sys
 from typing import Any
 
 from tools.agent_harness import runner
@@ -143,10 +144,12 @@ def _instantiate_gate_factor(
     slot: Any,
     frequency: str,
     args: argparse.Namespace,
+    output_frequency: str | None = None,
     duckdb_path: str | None = None,
     data_bindings: dict[str, Any] | None = None,
 ) -> Any:
     """Instantiate cls for causal gate, preserving legacy 5m panel mode when --analysis-mode is omitted."""
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
     from utils.time_axis.frequency import Frequency
 
     kwargs: dict[str, Any] = dict(
@@ -160,8 +163,13 @@ def _instantiate_gate_factor(
         kwargs["duckdb_path"] = duckdb_path
     if data_bindings is not None:
         kwargs["data_bindings"] = data_bindings
-    if (output_freq := getattr(cls, "OUTPUT_FREQUENCY", None)) is not None:
-        kwargs["output_frequency"] = output_freq
+    if output_frequency is not None and (
+        getattr(cls, "OUTPUT_FREQUENCY", None) is not None
+        or (args.analysis_mode == "cross_sectional" and not uses_legacy_panel_adapter(slot))
+    ):
+        kwargs["output_frequency"] = output_frequency
+    elif getattr(cls, "OUTPUT_FREQUENCY", None) is not None:
+        kwargs["output_frequency"] = getattr(cls, "OUTPUT_FREQUENCY")
     if args.analysis_mode is not None:
         return cls(None, cls.__name__, start_date, end_date, analysis_mode=args.analysis_mode, **kwargs)
     if _prefers_legacy_panel_route(cls, slot, args.frequency):
@@ -244,7 +252,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         factor_path = runner._resolve_repo_relative_path(params.factor)
         if not factor_path.is_file():
             raise FileNotFoundError(f"Factor file not found: {factor_path}")
-        classes = FactorLoader.load_factor_class_from_file(str(factor_path), params.factor_class)
+        with redirect_stdout(sys.stderr):
+            classes = FactorLoader.load_factor_class_from_file(str(factor_path), params.factor_class)
         if not classes:
             raise ValueError(f"No FactorBase subclasses found in {factor_path}")
 
@@ -280,27 +289,51 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                 raise ValueError("Slot calendar has no sessions")
             start_date = params.start_date or sessions[0].strftime("%Y-%m-%d")
             end_date = params.end_date or sessions[-1].strftime("%Y-%m-%d")
-            frequency = params.frequency
-            if frequency is None:
-                feed_freq = getattr(slot.bar_feed, "frequency", None)
-                frequency = feed_freq.canonical if feed_freq is not None else "1d"
+            from utils.time_axis.frequency import (
+                resolve_slot_factor_frequencies,
+                validate_slot_factor_instance_frequencies,
+            )
+
+            slot_decl_freq = frozen.bar_feed.options.get("frequency") if frozen is not None else None
+            resolved_specs: list[tuple[type, str, str, str, bool]] = []
+            for cls in classes:
+                canonical_freq, canonical_out_freq = resolve_slot_factor_frequencies(
+                    slot,
+                    cls,
+                    requested_frequency=params.frequency,
+                    slot_declared_frequency=slot_decl_freq,
+                    analysis_mode=params.analysis_mode,
+                )
+                legacy_panel = params.analysis_mode is None and _prefers_legacy_panel_route(cls, slot, params.frequency)
+                factor_freq = params.frequency if (params.frequency is not None and legacy_panel) else canonical_freq
+                resolved_specs.append((cls, factor_freq, canonical_freq, canonical_out_freq, legacy_panel))
             instruments = _default_instruments_for_slot(slot, params.instruments)
 
             reports: list[dict[str, Any]] = []
             warnings: list[str] = []
-            for cls in classes:
+            verified_freqs: list[tuple[str, str]] = []
+            for cls, factor_freq, canonical_freq, canonical_out_freq, legacy_panel in resolved_specs:
                 factor = _instantiate_gate_factor(
                     cls,
                     start_date=start_date,
                     end_date=end_date,
                     instruments=instruments,
                     slot=slot,
-                    frequency=frequency,
+                    frequency=factor_freq,
+                    output_frequency=canonical_out_freq,
                     args=params,
                     duckdb_path=duckdb_path,
                     data_bindings=data_bindings,
                 )
                 try:
+                    actual_in, actual_out = validate_slot_factor_instance_frequencies(
+                        slot,
+                        factor,
+                        expected_input_frequency=None if legacy_panel else canonical_freq,
+                        expected_output_frequency=None if legacy_panel else canonical_out_freq,
+                        slot_declared_frequency=slot_decl_freq,
+                    )
+                    verified_freqs.append((actual_in, actual_out))
                     gate = verify_factor_causality(
                         factor,
                         n_truncations=params.n_truncations,
@@ -325,7 +358,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             "causal_gate": primary,
             "causal_gates": reports,
             **_slot_provenance(slot),
-            "frequency": frequency,
+            "frequency": verified_freqs[0][0],
+            "output_frequency": verified_freqs[0][1],
             "start_date": start_date,
             "end_date": end_date,
             "instruments": instruments,
