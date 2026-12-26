@@ -42,7 +42,9 @@ def test_capability_manifest_aligns_with_cn_equity_bars_schema_and_datasets() ->
 
     expected_main = {f"main.{t}" for t in (*CORE_TABLES, *TIER1_TABLES)}
     assert expected_main.issubset(set(cap.tables))
-    assert (OPEN_VISIBLE_FIELDS | EOD_SNAPSHOT_FIELDS).issubset(cap.pool_fields)
+    assert "delist_date" in cap.tables["main.ref_security_master"]
+    assert "delist_date" not in cap.pool_fields
+    assert ((OPEN_VISIBLE_FIELDS | EOD_SNAPSHOT_FIELDS) - {"delist_date"}).issubset(cap.pool_fields)
 
     ds_raw = yaml.safe_load(DATASETS_YAML.read_text(encoding="utf-8"))
     for prefix in ds_raw["prefix_rules"]:
@@ -629,4 +631,221 @@ def test_aux_dataset_name_matches_slot_contract(tmp_path: Path, name: str, verdi
     assert rec is not None and rec["verdict"] == verdict
     if verdict == "blocked":
         assert rec["missing_tables"] == ["main.equity_valuation_1d"]
+
+
+# ---------------------------------------------------------------------------
+# Gate 2 CB-1 & CB-8 regressions (NERE-3350 Spec-First)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(("body", "expect_missing_col"), [
+    ("return build_factor_daily_wide_panel(self, data, ['close', 'turnover_ratio'])", True),
+    ("return calculate_observed_panel(data, _kernel, ('close', 'turnover_ratio'), 3)", True),
+    ("return build_factor_daily_wide_panel(self, data, ['close'])", False),
+])
+def test_g2_cb1_legacy_panel_helpers_blocked(tmp_path: Path, body: str, expect_missing_col: bool) -> None:
+    """CB-1.1 (Gemini B1): legacy wide-panel helpers block with missing_impl and audit fields."""
+    p = tmp_path / "legacy_panel.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert any(e["category"] == "missing_impl" and e["line"] == 3 and e["path"] == p.name for e in rec["evidence"])
+    if expect_missing_col:
+        assert "turnover_ratio" in rec["missing_fields"].get("main.market_bars_1d", [])
+        assert any(e["category"] == "missing_data" and e["line"] == 3 for e in rec["evidence"])
+    else:
+        assert rec["reason"].startswith("[missing_impl]")
+
+
+@pytest.mark.parametrize(("expr", "expected_prefix", "expected_col"), [
+    ("data.loc[:, 'unknown_metric']", "[missing_data]", "unknown_metric"),
+    ("data.loc[:, ['close', 'unknown_metric']]", "[missing_data]", "unknown_metric"),
+    ("data.copy().loc[:, 'unknown_metric']", "[missing_data]", "unknown_metric"),
+    ("data.at[0, 'unknown_metric']", "[missing_data]", "unknown_metric"),
+    ("data.loc[:, self.column]", "[dynamic_unresolved]", None),
+    ("data.iloc[:, 3]", "[dynamic_unresolved]", None),
+    ("db.execute('SELECT unknown_metric * 1.0 FROM market_bars_1d')", "[missing_data]", "unknown_metric"),
+    ("db.execute('SELECT 1.0 * unknown_metric FROM market_bars_1d')", "[missing_data]", "unknown_metric"),
+    ("db.execute('SELECT b.close + unknown_metric FROM market_bars_1d b')", "[missing_data]", "unknown_metric"),
+])
+def test_g2_cb1_loc_iloc_and_decimal_sql_blocked(
+    tmp_path: Path, expr: str, expected_prefix: str, expected_col: str | None,
+) -> None:
+    """CB-1.2 & CB-1.3 (Codex B4 + Gemini B1): .loc/.iloc column refs and SQL decimal expressions."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        return {expr}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert rec["reason"].startswith(expected_prefix), rec["reason"]
+    assert any(e["path"] == p.name and e["line"] == 3 for e in rec["evidence"])
+    if expected_col is not None:
+        assert expected_col in rec["missing_fields"].get("main.market_bars_1d", [])
+
+
+@pytest.mark.parametrize("body", [
+    "return data.loc[data['close'] > 0]",
+    "return data.loc[:, 'close']",
+    "return data.loc[:, ['close', 'volume']]",
+    "data.loc[:, 'derived_col'] = data['close'] * 2.0\n        return data.loc[:, 'derived_col']",
+    "return data.iloc[-1]",
+    "return data.iloc[0, :]",
+    "return db.execute('SELECT close * 1.0 FROM market_bars_1d').fetchdf()",
+    "return self.slot.read_aux_features(data, **{'features': ['equity_valuation_1d.market_cap']})",
+])
+def test_g2_cb1_valid_loc_sql_and_static_kwargs_remain_native(tmp_path: Path, body: str) -> None:
+    """Positive controls ensuring CB-1 fixes introduce zero false positives on valid native patterns."""
+    p = tmp_path / "valid_sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "native", rec
+
+
+@pytest.mark.parametrize(("body", "expected_line", "expected_prefix"), [
+    (
+        "return self.slot.read_aux_features(data, **{'features': ['equity_valuation_1d.synthetic_missing']})",
+        3,
+        "[missing_data]",
+    ),
+    (
+        "return self.slot.read_aux_features(data, **extra_kwargs)",
+        3,
+        "[dynamic_unresolved]",
+    ),
+    (
+        "return self.slot.read_aux_features(*extra_args)",
+        3,
+        "[dynamic_unresolved]",
+    ),
+    (
+        "opts = {'features': ['equity_valuation_1d.market_cap']}\n"
+        "        opts['features'] = ['equity_valuation_1d.synthetic_missing']\n"
+        "        return self.slot.read_aux_features(data, **opts)",
+        5,
+        "[dynamic_unresolved]",
+    ),
+    (
+        "return self.db_connection.execute(**{'query': 'SELECT ghost FROM market_bars_1d'})",
+        3,
+        "[missing_data]",
+    ),
+    (
+        "return self.db_connection.execute(**extra_sql_kw)",
+        3,
+        "[dynamic_unresolved]",
+    ),
+])
+def test_g2_cb1_unpacked_kwargs_and_args_cannot_hide_dependencies(
+    tmp_path: Path, body: str, expected_line: int, expected_prefix: str,
+) -> None:
+    """CB-1.4 (Opus B2): static dict/tuple unpacking is audited; unresolved *args/**kwargs fail closed."""
+    p = tmp_path / "unpack_sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert rec["reason"].startswith(expected_prefix), rec["reason"]
+    assert any(e["path"] == p.name and e["line"] == expected_line for e in rec["evidence"])
+
+
+@pytest.mark.parametrize("body", [
+    "return StockFilter('delist_date', '>', '2026-01-01')",
+    "return UniverseDefinition((), 50, 'delist_date')",
+    "return self.slot.universe.resolve_period_pools(self.start_date, self.end_date, sort_by='delist_date')",
+])
+def test_g2_cb1_delist_date_forbidden_for_pool_filter_and_sort(tmp_path: Path, body: str) -> None:
+    """CB-3 capability sync: delist_date is excluded from pool_fields to prevent I1 look-ahead."""
+    p = tmp_path / "delist_pool.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert rec["reason"].startswith("[pool_dependency]")
+    assert rec["missing_fields"] == {"universe": ["delist_date"]}
+
+
+def test_g2_cb8_cli_write_protection_and_mount_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CB-8 (Opus B3): CLI rejects protected/DB/input/capability/dropped-mount outputs with zero residue."""
+    fdir = tmp_path / "factors"
+    fdir.mkdir()
+    (fdir / "ok.py").write_text(
+        "from utils.factor_base import FactorBase\n"
+        "class Ok(FactorBase):\n"
+        "    DATA_FREQUENCY = '1d'\n"
+        "    OUTPUT_FREQUENCY = '1d'\n"
+        "    def calculate_factor(self, data):\n"
+        "        return data['close']\n",
+        encoding="utf-8",
+    )
+    cap_src = (ROOT / "tools" / "factor_audit" / "native_capability.yaml").read_text(encoding="utf-8")
+    cap_file = tmp_path / "cap.yaml"
+    cap_file.write_text(cap_src, encoding="utf-8")
+
+    # 1. --output inside --input-dir (nested subdir must not be created)
+    in_subdir = fdir / "nested_out"
+    assert cli_main(["scan", "--input-dir", str(fdir), "--output", str(in_subdir / "m.json")]) == 2
+    assert not in_subdir.exists()
+
+    # 2. --output targeting --capability (file must remain unchanged)
+    assert cli_main(["scan", "--input-dir", str(fdir), "--output", str(cap_file), "--capability", str(cap_file)]) == 2
+    assert cap_file.read_text(encoding="utf-8") == cap_src
+
+    # 3. --output with .duckdb / sidecar suffix (parent subdir must not be created)
+    db_dir = tmp_path / "db_out_dir"
+    assert cli_main(["scan", "--input-dir", str(fdir), "--output", str(db_dir / "bad.duckdb")]) == 2
+    assert cli_main(["scan", "--input-dir", str(fdir), "--output", str(db_dir / "bad.duckdb.wal")]) == 2
+    assert not db_dir.exists()
+
+    # 4. --output under QUANT_PROTECTED_ROOTS (parent subdir must not be created)
+    prot_root = tmp_path / "protected_root"
+    prot_root.mkdir()
+    monkeypatch.setenv("QUANT_PROTECTED_ROOTS", str(prot_root))
+    prot_sub = prot_root / "new_sub"
+    assert cli_main(["scan", "--input-dir", str(fdir), "--output", str(prot_sub / "m.json")]) == 2
+    assert not prot_sub.exists()
+    monkeypatch.delenv("QUANT_PROTECTED_ROOTS")
+
+    # 5. Dropped --mount-root fails closed with zero residue
+    mount_dir = tmp_path / "ext_vol"
+    mount_dir.mkdir()
+    dropped_sub = mount_dir / "dropped_sub"
+    monkeypatch.setattr("os.path.ismount", lambda p: False)
+    assert cli_main(["scan", "--input-dir", str(fdir), "--output", str(dropped_sub / "m.json"), "--mount-root", str(mount_dir)]) == 2
+    assert not dropped_sub.exists()
+
+    # 6. Active --mount-root succeeds atomically
+    mount_res = mount_dir.resolve()
+    monkeypatch.setattr("os.path.ismount", lambda p: Path(p).resolve() == mount_res)
+    active_out = mount_dir / "active_sub" / "manifest.json"
+    assert cli_main(["scan", "--input-dir", str(fdir), "--output", str(active_out), "--mount-root", str(mount_dir)]) == 0
+    assert json.loads(active_out.read_text(encoding="utf-8"))["summary"]["native"] == 1
+
+    # 7. TOCTOU mount drop during write fails closed and leaves zero temp/target residue
+    toctou_out = mount_dir / "toctou_sub" / "manifest.json"
+    calls = {"n": 0}
+
+    def _drop_after_precheck(p: object) -> bool:
+        calls["n"] += 1
+        # Allow pre-scan validation & capture_mount_root; drop mount when write_bytes_anchored runs.
+        return Path(str(p)).resolve() == mount_res and calls["n"] <= 2
+
+    monkeypatch.setattr("os.path.ismount", _drop_after_precheck)
+    assert cli_main(["scan", "--input-dir", str(fdir), "--output", str(toctou_out), "--mount-root", str(mount_dir)]) == 2
+    assert not toctou_out.exists()
+    assert not (mount_dir / "toctou_sub").exists()
 
