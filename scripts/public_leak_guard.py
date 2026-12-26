@@ -203,15 +203,9 @@ def check_commit_emails(repo: Path, rev_spec: str | None) -> list[Finding]:
         for role, email in (("author", author_email), ("committer", committer_email)):
             findings.extend(Finding(f"commit:{sha[:12]}", r, f"blocked {role} email") for r, p in _FORBIDDEN_EMAIL_PATTERNS if p.search(email))
     cutoff_sha = _resolve_allowlist_cutoff(repo)
-    for line in filter(None, _git(repo, ["log", "--format=%H%x1f%P%x1f%ae%x1f%cn%x1f%ce", target, f"^{cutoff_sha}"], check=True).stdout.splitlines()):
-        sha, parents, author_email, committer_name, committer_email = (line.split("\x1f") + ["", "", "", ""])[:5]
-        is_github_merge = (
-            len(parents.split()) >= 2
-            and committer_name.strip() == "GitHub"
-            and committer_email.strip().lower() == "noreply@github.com"
-        )
-        roles = (("committer", committer_email),) if is_github_merge else (("author", author_email), ("committer", committer_email))
-        for role, email in roles:
+    for line in filter(None, _git(repo, ["log", "--format=%H%x1f%ae%x1f%ce", target, f"^{cutoff_sha}"], check=True).stdout.splitlines()):
+        sha, author_email, committer_email = (line.split("\x1f") + ["", ""])[:3]
+        for role, email in (("author", author_email), ("committer", committer_email)):
             if email.strip().lower() not in _ALLOWED_COMMIT_EMAILS:
                 findings.append(
                     Finding(f"commit:{sha[:12]}", "unapproved_commit_email", f"unapproved {role} email (not in noreply allowlist)")

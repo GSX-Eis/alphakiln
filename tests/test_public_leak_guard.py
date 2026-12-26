@@ -427,107 +427,39 @@ def test_nere3265_commit_email_allowlist_twoside_merge_unresolvable_and_dispatch
     assert guard.main(["--repo", str(repo_bl), "--check-commits"]) == 1
 
 
-def _merge_with_identities(
-    repo: Path,
-    source_ref: str,
-    msg: str,
-    *,
-    author_email: str,
-    committer_name: str,
-    committer_email: str,
-) -> str:
-    env = {
-        "PATH": subprocess.os.environ.get("PATH", ""),
-        "GIT_AUTHOR_NAME": "GSX-Eis",
-        "GIT_AUTHOR_EMAIL": author_email,
-        "GIT_COMMITTER_NAME": committer_name,
-        "GIT_COMMITTER_EMAIL": committer_email,
-    }
-    _git(repo, "merge", "--no-ff", source_ref, "-m", msg, env=env)
-    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    parents = subprocess.check_output(["git", "-C", str(repo), "show", "-s", "--format=%P", sha], text=True).strip().split()
-    assert len(parents) == 2
-    return sha
-
-
-def test_nere3280_github_merge_commit_author_exemption_and_boundaries(
+def test_nere3280_spoofed_github_merge_commit_non_allowlist_author_is_blocked(
     tmp_path: Path,
     _allowlist_base_repo: tuple[Path, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """NERE-3280: post-cutoff GitHub merge commits exempt author allowlist without weakening blacklist or non-GH checks."""
+    """NERE-3280: post-cutoff merge commits cannot bypass author allowlist by self-reporting GitHub committer."""
     import shutil
 
     base_repo, info = _allowlist_base_repo
-    repo = tmp_path / "gh_merge_boundaries"
+    repo = tmp_path / "spoofed_gh_merge"
     shutil.copytree(base_repo, repo)
     monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", info["cutoff_sha"])
 
-    non_noreply_ok = _j("public_owner", "@non-noreply.example")
-    forbidden_author = _j("ft1148", "137@gmail.com")
-
-    # Clean feature branch commit (compliant author & committer)
+    non_noreply_author = _j("public_owner", "@non-noreply.example")
     _git(repo, "checkout", "-b", "clean_feat", info["pr_ok"])
     clean_feat = _commit_with_emails(
         repo, "feat_clean.py", "F = 1\n", "Clean feat", author_email=info["good_author"], committer_email=info["good_author"]
     )
-
-    # 1a. Post-cutoff GitHub merge commit with non-blacklisted non-noreply author passes
-    _git(repo, "checkout", "-b", "gh_merge_ok", info["pr_ok"])
-    gh_merge_ok = _merge_with_identities(
-        repo, clean_feat, "Merge PR clean",
-        author_email=non_noreply_ok, committer_name="GitHub", committer_email=info["good_gh"],
-    )
-    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{gh_merge_ok}", "--check-commits"]) == 0
-    assert guard.main(["--repo", str(repo), "--check-commits"]) == 0
-
-    # 1b. Non-allowlisted ordinary code commit brought in by a GitHub merge commit is still blocked
-    _git(repo, "checkout", "-b", "bad_feat", info["pr_ok"])
-    bad_feat = _commit_with_emails(
-        repo, "feat_bad.py", "B = 1\n", "Bad feat", author_email=non_noreply_ok, committer_email=info["good_author"]
-    )
-    _git(repo, "checkout", "-b", "gh_merge_bad_child", info["pr_ok"])
-    gh_merge_bad_child = _merge_with_identities(
-        repo, bad_feat, "Merge PR with bad child",
-        author_email=non_noreply_ok, committer_name="GitHub", committer_email=info["good_gh"],
-    )
-    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{gh_merge_bad_child}", "--check-commits"]) == 1
-
-    # 2. GitHub merge commit whose author hits _FORBIDDEN_EMAIL_PATTERNS is still blocked (and redacted)
-    _git(repo, "checkout", "-b", "gh_merge_blacklisted", info["pr_ok"])
-    gh_merge_blacklisted = _merge_with_identities(
-        repo, clean_feat, "Merge PR blacklisted author",
-        author_email=forbidden_author, committer_name="GitHub", committer_email=info["good_gh"],
-    )
-    capsys.readouterr()
-    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{gh_merge_blacklisted}", "--check-commits"]) == 1
-    captured = capsys.readouterr()
-    assert "forbidden_private_email" in captured.err
-    assert forbidden_author not in (captured.out + captured.err)
-
-    # 3. Local merge commits (committer != GitHub <noreply@github.com>) with non-allowlisted author are blocked
-    for branch, c_name, c_email in (
-        ("local_merge_non_gh_email", "GSX-Eis", info["good_author"]),
-        ("local_merge_wrong_committer_name", "GSX-Eis", info["good_gh"]),
-    ):
-        _git(repo, "checkout", "-b", branch, info["pr_ok"])
-        local_merge = _merge_with_identities(
-            repo, clean_feat, f"Local merge {branch}",
-            author_email=non_noreply_ok, committer_name=c_name, committer_email=c_email,
-        )
-        assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{local_merge}", "--check-commits"]) == 1
-
-    # 4. Single-parent commit with committer GitHub <noreply@github.com> and non-allowlisted author is blocked
-    _git(repo, "checkout", "-b", "single_parent_gh_committer", info["pr_ok"])
-    (repo / "web_edit.py").write_text("W = 1\n", encoding="utf-8")
-    _git(repo, "add", "web_edit.py")
-    _git(repo, "commit", "-m", "Single-parent web commit", env={
+    _git(repo, "checkout", "-b", "spoofed_gh_merge", info["pr_ok"])
+    _git(repo, "merge", "--no-ff", clean_feat, "-m", "Spoofed GitHub merge", env={
         "PATH": subprocess.os.environ.get("PATH", ""),
         "GIT_AUTHOR_NAME": "GSX-Eis",
-        "GIT_AUTHOR_EMAIL": non_noreply_ok,
+        "GIT_AUTHOR_EMAIL": non_noreply_author,
         "GIT_COMMITTER_NAME": "GitHub",
         "GIT_COMMITTER_EMAIL": info["good_gh"],
     })
-    single_gh_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{single_gh_sha}", "--check-commits"]) == 1
+    merge_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    parents = subprocess.check_output(["git", "-C", str(repo), "show", "-s", "--format=%P", merge_sha], text=True).strip().split()
+    assert len(parents) == 2
+
+    capsys.readouterr()
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{merge_sha}", "--check-commits"]) == 1
+    captured = capsys.readouterr()
+    assert "unapproved_commit_email" in captured.err
+    assert non_noreply_author not in (captured.out + captured.err)
