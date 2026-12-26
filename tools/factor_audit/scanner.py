@@ -182,23 +182,51 @@ def _const_args(expr: ast.AST | None, consts: dict[str, Any]) -> _ConstArgs | No
     return _ConstArgs(out)
 
 
+def _root_name(expr: ast.AST) -> str | None:
+    cur = expr
+    while True:
+        if isinstance(cur, ast.Name):
+            return cur.id
+        if isinstance(cur, ast.Subscript):
+            cur = cur.value
+        elif isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute) and cur.func.attr in ("get", "setdefault"):
+            cur = cur.func.value
+        else:
+            return None
+
+
 def _find_mutated_names(stmts: list[ast.stmt]) -> set[str]:
-    mutated, stack = set(), list(stmts)
+    mutated: set[str] = set()
+    alias_parents: dict[str, set[str]] = defaultdict(set)
+    stack = list(stmts)
     while stack:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        if isinstance(node, (ast.Assign, ast.AugAssign)):
-            for t in (node.targets if isinstance(node, ast.Assign) else (node.target,)):
-                if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
-                    mutated.add(t.value.id)
+        if isinstance(node, ast.Assign):
+            if isinstance(node.value, (ast.Subscript, ast.Call)) and (parent := _root_name(node.value)) is not None:
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id != parent:
+                        alias_parents[t.id].add(parent)
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and (root := _root_name(t.value)) is not None:
+                    mutated.add(root)
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Subscript) and (root := _root_name(node.target.value)) is not None:
+                mutated.add(root)
         elif isinstance(node, ast.Delete):
             for t in node.targets:
-                if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
-                    mutated.add(t.value.id)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.attr in _MUTATE_METHODS:
-            mutated.add(node.func.value.id)
+                if isinstance(t, ast.Subscript) and (root := _root_name(t.value)) is not None:
+                    mutated.add(root)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATE_METHODS:
+            if (root := _root_name(node.func.value)) is not None:
+                mutated.add(root)
         stack.extend(ast.iter_child_nodes(node))
+    while True:
+        added = {p for n in mutated for p in alias_parents.get(n, ()) if p not in mutated}
+        if not added:
+            break
+        mutated.update(added)
     return mutated
 
 
@@ -241,6 +269,61 @@ def _is_dataframe_expr(expr: ast.AST, aliases: set[str], masks: set[str]) -> boo
     return False
 
 
+def _is_full_slice(expr: ast.AST) -> bool:
+    if isinstance(expr, ast.Slice):
+        return expr.lower is None and expr.upper is None and expr.step is None
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "slice" and not expr.keywords and 1 <= len(expr.args) <= 3:
+        return all(isinstance(a, ast.Constant) and a.value is None for a in expr.args)
+    return False
+
+
+def _collect_tuple_bindings(stmts: list[ast.stmt], mutated: set[str]) -> tuple[dict[str, tuple[ast.AST, ...]], set[str]]:
+    tuples: dict[str, tuple[ast.AST, ...]] = {}
+    dyn_tuples: set[str] = set()
+    seen: set[str] = set()
+    stack = list(reversed(stmts))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Assign):
+            targets, value = [t.id for t in node.targets if isinstance(t, ast.Name)], node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            targets, value = [node.target.id], node.value
+        else:
+            for sub in (*(getattr(node, a, None) for a in ("finalbody", "orelse", "body")), *(h.body for h in reversed(getattr(node, "handlers", ())))):
+                if isinstance(sub, list):
+                    stack.extend(reversed(sub))
+            continue
+        elts: tuple[ast.AST, ...] | None = None
+        if isinstance(value, ast.Tuple) and len(value.elts) >= 2:
+            elts = tuple(value.elts)
+        elif isinstance(value, ast.Name) and value.id in tuples:
+            elts = tuples[value.id]
+        for n in targets:
+            if n in mutated or elts is None or n in seen:
+                if n in tuples or (isinstance(value, ast.Name) and value.id in dyn_tuples):
+                    dyn_tuples.add(n)
+                tuples.pop(n, None)
+            elif n not in dyn_tuples:
+                tuples[n] = elts
+            seen.add(n)
+    return tuples, dyn_tuples
+
+
+def _extract_indexer_col_sel(
+    slice_node: ast.AST, tuple_bindings: dict[str, tuple[ast.AST, ...]], dyn_tuples: set[str],
+) -> tuple[ast.AST | None, bool]:
+    if isinstance(slice_node, ast.Tuple) and len(slice_node.elts) >= 2:
+        return slice_node.elts[1], False
+    if isinstance(slice_node, ast.Name):
+        if slice_node.id in tuple_bindings:
+            return tuple_bindings[slice_node.id][1], False
+        if slice_node.id in dyn_tuples:
+            return None, True
+    return None, False
+
+
 def _parse_static_sql(sql: str) -> tuple[list[str], dict[str, list[str]], list[str]]:
     cleaned = _SQL_STR_RE.sub("''", _SQL_COMMENT_RE.sub(" ", sql))
     ctes = {m.group(1).lower() for m in _CTE_RE.finditer(cleaned)}
@@ -260,21 +343,25 @@ def _parse_static_sql(sql: str) -> tuple[list[str], dict[str, list[str]], list[s
     for pfx, col in _QUAL_COL_RE.findall(cleaned):
         if (pfx.lower(), col.lower()) not in schema_pairs and (tgt := alias_map.get(pfx.lower())) and col.upper() not in _SQL_KW and col not in cols[tgt]:
             cols[tgt].append(col)
-    bare_cols, sel_aliases = [], set()
+    bare_cols, sel_aliases, prior_cte_aliases = [], set(), set()
     for clause in _SELECT_SLICE_RE.findall(cleaned):
+        clause_aliases: set[str] = set()
         for item in re.split(r",(?![^()]*\))", clause):
             s = item.strip()
             if m := _EXPLICIT_ALIAS_RE.search(s):
-                sel_aliases.add(m.group(1).lower())
+                clause_aliases.add(m.group(1).lower())
                 expr = s[: m.start()].strip()
             elif (m := _IMPLICIT_ALIAS_RE.match(s)) and m.group(2).upper() not in _SQL_KW and not _NON_ALIAS_END_RE.search(m.group(1).strip()):
-                sel_aliases.add(m.group(2).lower())
+                clause_aliases.add(m.group(2).lower())
                 expr = m.group(1).strip()
             else:
                 expr = s
             stripped = _QUAL_COL_RE.sub(" ", _QUAL_STAR_RE.sub(" ", expr)).strip()
             if stripped and stripped != "*":
-                bare_cols.extend(t for t in _IDENT_RE.findall(stripped) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in bare_cols)
+                bare_cols.extend(t for t in _IDENT_RE.findall(stripped) if t.upper() not in _SQL_KW and t.lower() not in prior_cte_aliases and t.lower() not in alias_map and t not in bare_cols)
+        sel_aliases.update(clause_aliases)
+        if ctes:
+            prior_cte_aliases.update(clause_aliases)
     for tail in _CLAUSE_TAIL_RE.findall(cleaned):
         bare_cols.extend(t for t in _IDENT_RE.findall(_QUAL_COL_RE.sub(" ", tail)) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in bare_cols)
     if len(tables) == 1:
@@ -523,12 +610,12 @@ class _FactorFileAuditor:
 
     def _audit_indexer_col_sel(self, attr: str, col_sel: ast.AST, line: int, consts: dict[str, Any], assigned_cols: set[str]) -> None:
         if attr in ("iloc", "iat"):
-            if not (isinstance(col_sel, ast.Slice) and col_sel.lower is None and col_sel.upper is None and col_sel.step is None):
+            if not _is_full_slice(col_sel):
                 self._dyn(line, f"positional/dynamic column reference on .{attr}[..., ...]")
             return
+        if _is_full_slice(col_sel):
+            return
         if isinstance(col_sel, ast.Slice):
-            if col_sel.lower is None and col_sel.upper is None and col_sel.step is None:
-                return
             for bound in (col_sel.lower, col_sel.upper):
                 if bound is not None:
                     if (col := _const_str(bound, consts)) is not None:
@@ -537,6 +624,15 @@ class _FactorFileAuditor:
                         self._dyn(line, f"dynamic column slice on .{attr}[..., ...]")
             if col_sel.step is not None and not (isinstance(col_sel.step, ast.Constant) and isinstance(col_sel.step.value, int)):
                 self._dyn(line, f"dynamic column slice step on .{attr}[..., ...]")
+            return
+        if isinstance(col_sel, ast.Call) and isinstance(col_sel.func, ast.Name) and col_sel.func.id == "slice" and not col_sel.keywords and 1 <= len(col_sel.args) <= 3:
+            bounds = col_sel.args[:2] if len(col_sel.args) >= 2 else col_sel.args
+            for bound in bounds:
+                if not (isinstance(bound, ast.Constant) and bound.value is None):
+                    if (col := _const_str(bound, consts)) is not None:
+                        self._check_panel_col(col, line, assigned_cols)
+                    else:
+                        self._dyn(line, f"dynamic column slice on .{attr}[..., ...]")
             return
         if (key := _const_str(col_sel, consts)) is not None:
             self._check_panel_col(key, line, assigned_cols)
@@ -552,7 +648,9 @@ class _FactorFileAuditor:
         for arg, dflt in (*zip(pos[len(pos) - len(fn.args.defaults) :], fn.args.defaults), *zip(fn.args.kwonlyargs, fn.args.kw_defaults)):
             if dflt is not None and (val := _const_str(dflt, consts)) is not None:
                 consts[arg.arg] = val
+        mutated = _find_mutated_names(fn.body)
         consts, dyn, masks = self._collect_bindings(fn.body, consts, base_d, base_m)
+        tuple_bindings, dyn_tuples = _collect_tuple_bindings(fn.body, mutated)
         aliases, assigned_cols, assigns = set(data_aliases), set(), [n for n in ast.walk(fn) if isinstance(n, ast.Assign)]
         while True:
             prev = len(aliases)
@@ -562,34 +660,106 @@ class _FactorFileAuditor:
                     aliases.update(t.id for t in node.targets if isinstance(t, ast.Name))
             if len(aliases) == prev:
                 break
-        for node in assigns:
-            for t in node.targets:
-                if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id in aliases and (ck := _const_str(t.slice, consts)) is not None:
-                    assigned_cols.add(ck)
-                elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Attribute) and t.value.attr in ("loc", "at") and _is_dataframe_expr(t.value.value, aliases, masks) and isinstance(t.slice, ast.Tuple) and len(t.slice.elts) >= 2:
-                    cs = t.slice.elts[1]
+
+        def _audit_subscript_read(sub: ast.Subscript) -> None:
+            if isinstance(sub.value, ast.Name) and sub.value.id in aliases and not (isinstance(sub.slice, ast.Slice) or _is_mask_expr(sub.slice, masks)):
+                if (key := _const_str(sub.slice, consts)) is not None:
+                    self._check_panel_col(key, sub.lineno, assigned_cols)
+                elif (seq := _str_seq(sub.slice, consts)) is not None:
+                    for col in seq:
+                        self._check_panel_col(col, sub.lineno, assigned_cols)
+                else:
+                    self._dyn(sub.lineno, f"dynamic column reference on {sub.value.id}[...]")
+            elif isinstance(sub.value, ast.Attribute) and sub.value.attr in _INDEXER_ATTRS and _is_dataframe_expr(sub.value.value, aliases, masks):
+                col_sel, is_dyn_tuple = _extract_indexer_col_sel(sub.slice, tuple_bindings, dyn_tuples)
+                if is_dyn_tuple:
+                    self._dyn(sub.lineno, f"dynamic tuple selector on .{sub.value.attr}[...]")
+                elif col_sel is not None:
+                    self._audit_indexer_col_sel(sub.value.attr, col_sel, sub.lineno, consts, assigned_cols)
+
+        def _register_assigned(target: ast.AST) -> None:
+            if isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    _register_assigned(elt)
+            elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id in aliases and (ck := _const_str(target.slice, consts)) is not None:
+                assigned_cols.add(ck)
+            elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute) and target.value.attr in ("loc", "at") and _is_dataframe_expr(target.value.value, aliases, masks):
+                cs, _ = _extract_indexer_col_sel(target.slice, tuple_bindings, dyn_tuples)
+                if cs is not None:
                     if (ck := _const_str(cs, consts)) is not None:
                         assigned_cols.add(ck)
                     elif (seq := _str_seq(cs, consts)) is not None:
                         assigned_cols.update(seq)
-        for node in ast.walk(fn):
-            if (frags := _dyn_str_frags(node)) is not None and _SQL_HINT_RE.search(frags):
-                self._dyn(getattr(node, "lineno", 1), "dynamic SQL string construction")
-            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-                if isinstance(node.value, ast.Name) and node.value.id in aliases and not (isinstance(node.slice, ast.Slice) or _is_mask_expr(node.slice, masks)):
-                    if (key := _const_str(node.slice, consts)) is not None:
-                        self._check_panel_col(key, node.lineno, assigned_cols)
-                    elif (seq := _str_seq(node.slice, consts)) is not None:
-                        for col in seq:
-                            self._check_panel_col(col, node.lineno, assigned_cols)
-                    else:
-                        self._dyn(node.lineno, f"dynamic column reference on {node.value.id}[...]")
-                elif isinstance(node.value, ast.Attribute) and node.value.attr in _INDEXER_ATTRS and _is_dataframe_expr(node.value.value, aliases, masks) and isinstance(node.slice, ast.Tuple) and len(node.slice.elts) >= 2:
-                    self._audit_indexer_col_sel(node.value.attr, node.slice.elts[1], node.lineno, consts, assigned_cols)
-            if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and isinstance(node.func.value, ast.Name) and node.func.value.id in aliases and node.args:
-                    self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {node.func.value.id}.get(...)")
-                self._audit_call(node, consts, dyn, params, assigned_cols, passthrough)
+
+        def _audit_expr(root: ast.AST) -> None:
+            for node in ast.walk(root):
+                if (frags := _dyn_str_frags(node)) is not None and _SQL_HINT_RE.search(frags):
+                    self._dyn(getattr(node, "lineno", 1), "dynamic SQL string construction")
+                if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                    _audit_subscript_read(node)
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and isinstance(node.func.value, ast.Name) and node.func.value.id in aliases and node.args:
+                        self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {node.func.value.id}.get(...)")
+                    self._audit_call(node, consts, dyn, params, assigned_cols, passthrough)
+
+        def _audit_stmts(stmts: list[ast.stmt]) -> None:
+            nonlocal assigned_cols
+            for stmt in stmts:
+                if isinstance(stmt, ast.Assign):
+                    _audit_expr(stmt.value)
+                    for t in stmt.targets:
+                        _audit_expr(t)
+                        _register_assigned(t)
+                elif isinstance(stmt, ast.AnnAssign):
+                    if stmt.value is not None:
+                        _audit_expr(stmt.value)
+                    _audit_expr(stmt.target)
+                    if stmt.value is not None:
+                        _register_assigned(stmt.target)
+                elif isinstance(stmt, ast.AugAssign):
+                    _audit_expr(stmt.value)
+                    _audit_expr(stmt.target)
+                    if isinstance(stmt.target, ast.Subscript):
+                        _audit_subscript_read(stmt.target)
+                elif isinstance(stmt, ast.If):
+                    _audit_expr(stmt.test)
+                    before = set(assigned_cols)
+                    _audit_stmts(stmt.body)
+                    after_body = set(assigned_cols)
+                    assigned_cols = set(before)
+                    _audit_stmts(stmt.orelse)
+                    assigned_cols.update(after_body)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    _audit_expr(stmt.iter)
+                    _audit_expr(stmt.target)
+                    _audit_stmts(stmt.body)
+                    _audit_stmts(stmt.orelse)
+                elif isinstance(stmt, ast.While):
+                    _audit_expr(stmt.test)
+                    _audit_stmts(stmt.body)
+                    _audit_stmts(stmt.orelse)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        _audit_expr(item.context_expr)
+                        if item.optional_vars is not None:
+                            _audit_expr(item.optional_vars)
+                    _audit_stmts(stmt.body)
+                elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+                    _audit_stmts(stmt.body)
+                    for h in stmt.handlers:
+                        _audit_stmts(h.body)
+                    _audit_stmts(stmt.orelse)
+                    _audit_stmts(stmt.finalbody)
+                elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                    _audit_expr(stmt.subject)
+                    for c in stmt.cases:
+                        if c.guard is not None:
+                            _audit_expr(c.guard)
+                        _audit_stmts(c.body)
+                else:
+                    _audit_expr(stmt)
+
+        _audit_stmts(fn.body)
 
     def audit_tree(self, tree: ast.Module) -> bool:
         classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and (any((isinstance(b, ast.Name) and b.id == "FactorBase") or (isinstance(b, ast.Attribute) and b.attr == "FactorBase") for b in n.bases) or any(isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name == "calculate_factor" for m in n.body))]

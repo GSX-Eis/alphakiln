@@ -849,3 +849,73 @@ def test_g2_cb8_cli_write_protection_and_mount_guard(tmp_path: Path, monkeypatch
     assert not toctou_out.exists()
     assert not (mount_dir / "toctou_sub").exists()
 
+
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P1 regressions (NERE-3350 Reviewer minimal snippets folded verbatim)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(("body", "line"), [
+    ("data.loc[:, 'unknown_metric'] = data.loc[:, 'unknown_metric'].fillna(0)", 3),
+    ("data.loc[:, 'unknown_metric'] += 1", 3),
+    ("key = (slice(None), 'unknown_metric')\n        return data.loc[key]", 4),
+    ("data['unknown_metric'] = data['unknown_metric'].fillna(0)", 3),
+    ("data['unknown_metric'] += 1", 3),
+])
+def test_loc_checks_input_column_before_write_or_tuple_selection(tmp_path: Path, body: str, line: int) -> None:
+    """Gate 1 R1 P1-1: RHS read before LHS write, augmented assignment, and tuple-bound .loc selector."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert "unknown_metric" in rec["missing_fields"]["main.market_bars_1d"]
+    assert any(
+        e["category"] == "missing_data" and e["path"] == p.name and e["line"] == line
+        for e in rec["evidence"]
+    )
+
+
+def test_decimal_sql_checks_source_column_with_same_alias(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-2: same-name SELECT output alias must not hide missing source column."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        "        return db.execute('SELECT unknown_metric * 1.0 "
+        "AS unknown_metric FROM market_bars_1d')\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert "unknown_metric" in rec["missing_fields"]["main.market_bars_1d"]
+    assert any(
+        e["category"] == "missing_data" and e["path"] == p.name and e["line"] == 3
+        for e in rec["evidence"]
+    )
+
+
+@pytest.mark.parametrize(("mutation_line", "call_line"), [
+    ("opts['features'].append('equity_valuation_1d.synthetic_missing')", 5),
+    ("opts['features'][0] = 'equity_valuation_1d.synthetic_missing'", 5),
+    ("feats = opts['features']\n        feats.append('equity_valuation_1d.synthetic_missing')", 6),
+])
+def test_unpacked_aux_kwargs_with_nested_list_mutation_blocked(
+    tmp_path: Path, mutation_line: str, call_line: int,
+) -> None:
+    """Gate 1 R1 P1-3: in-place mutation of nested list/dict values invalidates static **kwargs."""
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        "        opts = {'features': ['equity_valuation_1d.market_cap']}\n"
+        f"        {mutation_line}\n"
+        "        return self.slot.read_aux_features(data, **opts)\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "blocked"
+    assert any(
+        e["category"] == "dynamic_unresolved" and e["path"] == p.name and e["line"] == call_line
+        for e in rec["evidence"]
+    )
+
