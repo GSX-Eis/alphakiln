@@ -380,3 +380,129 @@ def test_nere3297_quantile_mm_meets_budget_with_mass_near_quantile(
     assert diffs[1] <= diffs[0] + 1e-7
     assert diffs[2] <= diffs[1] + 1e-7
     assert diffs[2] < 1e-5
+
+
+@pytest.mark.parametrize("alpha", [0.0, 0.01], ids=["alpha0", "alpha001"])
+def test_nere3335_cb1_zero_residual_ties_do_not_trigger_premature_early_stop(alpha: float) -> None:
+    """NERE-3335 CB1: KKT guard prevents premature exit when duplicate zero residuals shrink MM steps."""
+    from sklearn.linear_model import QuantileRegressor
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+
+    X = np.array([[-1.0], [-1.0], [1.0], [1.0], [1.0]])
+    y = np.array([-3.0, 0.0, -6.0, 0.0, 2.0])
+    w = np.array([2.0, 6.0, 2.0, 3.0, 3.0])
+
+    ref = QuantileRegressor(quantile=0.8, alpha=alpha, solver="highs").fit(X, y, sample_weight=w)
+    ref_obj = _weighted_quantile_objective(
+        X, y, ref.coef_, float(ref.intercept_), tau=0.8, alpha=alpha, l1_ratio=1.0, sample_weight=w
+    )
+    for budget in (30, 40, 200):
+        model = QuantileElasticNet(quantile=0.8, alpha=alpha, l1_ratio=1.0, max_irls_iter=budget).fit(
+            X, y, sample_weight=w
+        )
+        model_obj = _weighted_quantile_objective(
+            X, y, model.coef_, model.intercept_, tau=0.8, alpha=alpha, l1_ratio=1.0, sample_weight=w
+        )
+        assert abs(model_obj - ref_obj) < 1e-3, f"alpha={alpha} budget={budget}: {model_obj} vs {ref_obj}"
+
+    # ElasticNet + positive=True variant (exact optima: 0.35 for alpha=0, 0.3575 for alpha=0.01 at beta=1, b=1)
+    expected_pos_obj = 0.35 + alpha * 0.5 * 1.0 + 0.5 * alpha * 0.5 * 1.0
+    for budget in (30, 40, 200):
+        pos_model = QuantileElasticNet(
+            quantile=0.8, alpha=alpha, l1_ratio=0.5, positive=True, max_irls_iter=budget
+        ).fit(X, y, sample_weight=w)
+        pos_obj = _weighted_quantile_objective(
+            X, y, pos_model.coef_, pos_model.intercept_, tau=0.8, alpha=alpha, l1_ratio=0.5, sample_weight=w
+        )
+        assert np.all(pos_model.coef_ >= -1e-12)
+        assert abs(pos_obj - expected_pos_obj) < 1e-3
+
+    # Flipped sign with positive=True hits active zero-coef boundary (exact optimum 0.525 at beta=0, b=0)
+    pos_bound = QuantileElasticNet(
+        quantile=0.8, alpha=alpha, l1_ratio=0.5, positive=True, max_irls_iter=40
+    ).fit(-X, y, sample_weight=w)
+    pos_bound_obj = _weighted_quantile_objective(
+        -X, y, pos_bound.coef_, pos_bound.intercept_, tau=0.8, alpha=alpha, l1_ratio=0.5, sample_weight=w
+    )
+    assert np.all(pos_bound.coef_ >= -1e-12)
+    assert abs(pos_bound_obj - 0.525) < 1e-3
+
+
+@pytest.mark.parametrize("max_iter", [10_000, 20], ids=["default-inner", "tight-inner"])
+def test_nere3335_cb2_monotone_inner_mm_descent_matches_lp(max_iter: int) -> None:
+    """NERE-3335 CB2: warm-started inner solve + monotone acceptance never rebounds above prior iterates."""
+    from sklearn.linear_model import QuantileRegressor
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+
+    X = np.array(
+        [
+            [0.7769, 0.9649],
+            [-1.0822, 0.867],
+            [-0.1682, -0.1897],
+            [1.1206, -0.4368],
+            [-1.2796, -0.4695],
+        ]
+    )
+    y = np.array([-2.8506, 0.0983, -1.6119, -0.523, 2.6505])
+    w = np.array([3.9892, 2.364, 3.3059, 4.4968, 0.3407])
+
+    lp = QuantileRegressor(quantile=0.8, alpha=0.01, solver="highs").fit(X, y, sample_weight=w)
+    lp_obj = _weighted_quantile_objective(
+        X, y, lp.coef_, float(lp.intercept_), tau=0.8, alpha=0.01, l1_ratio=1.0, sample_weight=w
+    )
+    fitted = [
+        QuantileElasticNet(
+            quantile=0.8, alpha=0.01, l1_ratio=1.0, tol=1e-6, max_iter=max_iter, max_irls_iter=n
+        ).fit(X, y, sample_weight=w)
+        for n in (2, 40, 200)
+    ]
+    first, middle, last = (
+        _weighted_quantile_objective(
+            X, y, m.coef_, m.intercept_, tau=0.8, alpha=0.01, l1_ratio=1.0, sample_weight=w
+        )
+        for m in fitted
+    )
+    assert middle <= first + 1e-7 and last <= middle + 1e-7
+    assert last - lp_obj < 1e-3
+
+
+def test_nere3335_cb3_small_scale_and_degenerate_intercept_preserve_sign_and_lp_parity() -> None:
+    """NERE-3335 CB3: degenerate constant/zero X and small-scale targets avoid fixed-eps sign inversion."""
+    from sklearn.linear_model import QuantileRegressor
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+
+    # Degenerate zero-feature matrix
+    X_zero = np.zeros((3, 1))
+    y_small = np.array([-3e-6, -2e-6, -1e-6])
+    lp_zero = QuantileRegressor(quantile=0.8, alpha=0.01, solver="highs").fit(X_zero, y_small)
+    m_zero = QuantileElasticNet(quantile=0.8, alpha=0.01, l1_ratio=1.0).fit(X_zero, y_small)
+    np.testing.assert_allclose(m_zero.predict(X_zero), lp_zero.predict(X_zero), atol=1e-8, rtol=0.0)
+
+    # Constant non-zero active X (with zero-weight outlier row) and n_features == 0
+    X_const = np.array([[999.0], [5.0], [5.0], [5.0]])
+    y_const = np.array([100.0, -3e-6, -2e-6, -1e-6])
+    w_const = np.array([0.0, 1.0, 1.0, 1.0])
+    m_const = QuantileElasticNet(quantile=0.8, alpha=0.01, l1_ratio=1.0).fit(X_const, y_const, sample_weight=w_const)
+    np.testing.assert_allclose(m_const.predict(X_const[1:]), np.full(3, -1e-6), atol=1e-12, rtol=0.0)
+
+    X_empty = np.empty((3, 0))
+    m_empty = QuantileElasticNet(quantile=0.8, alpha=0.01, l1_ratio=1.0).fit(X_empty, y_small)
+    assert m_empty.coef_.shape == (0,)
+    np.testing.assert_allclose(m_empty.predict(X_empty), np.full(3, -1e-6), atol=1e-12, rtol=0.0)
+
+    # Non-degenerate features + tiny negative target (1e-6 scale): adaptive eps_eff preserves negative sign
+    X_nz = np.array([[-2.0], [-1.0], [0.0], [1.0], [2.0]])
+    y_nz = np.array([-3.0e-6, -2.5e-6, -2.0e-6, -1.5e-6, -1.0e-6])
+    lp_nz = QuantileRegressor(quantile=0.8, alpha=1e-8, solver="highs").fit(X_nz, y_nz)
+    m_nz = QuantileElasticNet(quantile=0.8, alpha=1e-8, l1_ratio=1.0).fit(X_nz, y_nz)
+    preds_nz = m_nz.predict(X_nz)
+    assert np.all(preds_nz < 0.0)
+    np.testing.assert_allclose(preds_nz, lp_nz.predict(X_nz), atol=1e-8, rtol=0.0)
+
+    # I7 weight-scale invariance on weighted quantile problem
+    w_nz = np.array([1.0, 2.5, 0.5, 3.0, 1.5])
+    m_w1 = QuantileElasticNet(quantile=0.8, alpha=1e-8, l1_ratio=0.5, tol=1e-6).fit(X_nz, y_nz, sample_weight=w_nz)
+    m_w2 = QuantileElasticNet(quantile=0.8, alpha=1e-8, l1_ratio=0.5, tol=1e-6).fit(
+        X_nz, y_nz, sample_weight=w_nz * 100.0
+    )
+    np.testing.assert_allclose(m_w1.predict(X_nz), m_w2.predict(X_nz), atol=1e-10, rtol=1e-6)
