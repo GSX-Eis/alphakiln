@@ -359,6 +359,7 @@ def test_market_db_schema_requires_options_by_action() -> None:
         {"market_db_action": "init", "db": "market.duckdb", "profile": "profile.yaml"},
         {"market_db_action": "migrate-profile", "db": "market.duckdb", "profile": "profile.yaml"},
         {"market_db_action": "adopt", "db": "market.duckdb", "profile": "profile.yaml", "sidecar": True},
+        {"market_db_action": "adopt", "db": "market.duckdb", "profile": "profile.yaml", "embed": True},
     ): assert v.is_valid(valid), valid
     for invalid in (
         {"market_db_action": "show"},
@@ -369,9 +370,14 @@ def test_market_db_schema_requires_options_by_action() -> None:
         {"market_db_action": "migrate-profile", "db": "market.duckdb"},
         {"market_db_action": "adopt", "db": "market.duckdb", "profile": "profile.yaml"},
         {"market_db_action": "adopt", "db": "market.duckdb", "profile": "profile.yaml", "sidecar": False},
+        {"market_db_action": "adopt", "db": "market.duckdb", "profile": "profile.yaml", "embed": False},
+        {"market_db_action": "adopt", "db": "market.duckdb", "profile": "profile.yaml", "sidecar": True, "embed": True},
         {"market_db_action": "show", "db": "market.duckdb", "sidecar": True},
+        {"market_db_action": "show", "db": "market.duckdb", "embed": True},
         {"market_db_action": "init", "db": "market.duckdb", "profile": "profile.yaml", "sidecar": True},
+        {"market_db_action": "init", "db": "market.duckdb", "profile": "profile.yaml", "embed": True},
         {"market_db_action": "migrate-profile", "db": "market.duckdb", "profile": "profile.yaml", "sidecar": True},
+        {"market_db_action": "migrate-profile", "db": "market.duckdb", "profile": "profile.yaml", "embed": True},
     ): assert not v.is_valid(invalid), invalid
 
 
@@ -403,13 +409,18 @@ def test_market_db_schema_requires_options_by_action() -> None:
     ("export-strategy", {"bundle_dir": "b", "output_dir": "o", "target": "jq_cloud", "target_positions": "", "current_positions": "", "market_db": None, "slot": None}, True),
     ("export-strategy", {"bundle_dir": "b", "output_dir": "o", "target": "signal_export", "target_positions": "p.csv", "market_db": "db"}, True),
     ("export-strategy", {"bundle_dir": "b", "output_dir": "o", "target": "signal_export", "factor_file": [], "requirements": ""}, True),
-    # / Gemini N2: market-db sidecar restrictions (C5)
+    # / Gemini N2: market-db sidecar/embed restrictions (C5 / NERE-3300)
     ("market-db", {"market_db_action": "show", "db": "m.duckdb", "sidecar": True}, False),
+    ("market-db", {"market_db_action": "show", "db": "m.duckdb", "embed": True}, False),
     ("market-db", {"market_db_action": "init", "db": "m.duckdb", "profile": "p.yaml", "sidecar": True}, False),
+    ("market-db", {"market_db_action": "init", "db": "m.duckdb", "profile": "p.yaml", "embed": True}, False),
     ("market-db", {"market_db_action": "migrate-profile", "db": "m.duckdb", "profile": "p.yaml", "sidecar": True}, False),
+    ("market-db", {"market_db_action": "migrate-profile", "db": "m.duckdb", "profile": "p.yaml", "embed": True}, False),
+    ("market-db", {"market_db_action": "adopt", "db": "m.duckdb", "profile": "p.yaml", "sidecar": True, "embed": True}, False),
     ("market-db", {"market_db_action": "show", "db": "m.duckdb", "sidecar": False}, True),
     ("market-db", {"market_db_action": "init", "db": "m.duckdb", "profile": "p.yaml", "sidecar": False}, True),
     ("market-db", {"market_db_action": "adopt", "db": "m.duckdb", "profile": "p.yaml", "sidecar": True}, True),
+    ("market-db", {"market_db_action": "adopt", "db": "m.duckdb", "profile": "p.yaml", "embed": True}, True),
 ])
 def test_cross_field_schema_matches_model(command: str, payload: dict[str, object], expected_valid: bool) -> None:
     """Draft 2020-12 JSON Schema matches Pydantic cross-field validation (CB-7 / N2)."""
@@ -455,6 +466,8 @@ def test_opus_b3_schema_assertions_and_market_db_sidecar_message() -> None:
     ):
         with pytest.raises(ValidationError, match=f"market-db {action} does not accept --sidecar"):
             contracts.MarketDbInput.model_validate({"market_db_action": action, **extra, "sidecar": True})
+        with pytest.raises(ValidationError, match=f"market-db {action} does not accept --embed"):
+            contracts.MarketDbInput.model_validate({"market_db_action": action, **extra, "embed": True})
 
 
 def test_p6_cli_help_cold_start_does_not_import_pydantic() -> None:

@@ -94,7 +94,9 @@ def build_parser(
             market_action.add_argument("--db", required=True, help="Local DuckDB file")
             market_action.add_argument("--profile", required=True, help="Market database YAML or JSON declaration")
         if name == "adopt":
-            market_action.add_argument("--sidecar", action="store_true", required=True)
+            adopt_mode = market_action.add_mutually_exclusive_group(required=True)
+            adopt_mode.add_argument("--sidecar", action="store_true", help="Attach a read-only companion sidecar JSON")
+            adopt_mode.add_argument("--embed", action="store_true", help="Embed main.market_db_profile directly in the DuckDB file")
 
     for name in ('build-bars', 'audit-bars', 'import-bars', 'build-roll-schedule'):
         storage = subparsers.add_parser(name, help='Explicit local Bar storage operation')

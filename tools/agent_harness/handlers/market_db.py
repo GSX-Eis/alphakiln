@@ -11,6 +11,7 @@ from tools.agent_harness import runner
 from utils.market_db import (
     MarketDbProfileError,
     adopt_market_db_sidecar,
+    embed_market_db_profile,
     init_market_db,
     load_market_db_profile_yaml,
     market_db_sidecar_path,
@@ -57,7 +58,10 @@ def handle_market_db(args: argparse.Namespace) -> runner.HarnessResult:
     if declaration:
         command.extend(["--profile", declaration])
     if action == "adopt":
-        command.append("--sidecar")
+        if getattr(args, "sidecar", False):
+            command.append("--sidecar")
+        if getattr(args, "embed", False):
+            command.append("--embed")
     if getattr(args, "dry_run", False):
         command.append("--dry-run")
     common = dict(action="market-db", mode="dry-run" if getattr(args, "dry_run", False) else "local",
@@ -104,10 +108,15 @@ def handle_market_db(args: argparse.Namespace) -> runner.HarnessResult:
                 init_market_db(selection, profile, dry_run=params.dry_run)
                 metrics["operation_committed"] = not params.dry_run
             elif action == "adopt":
-                sidecar = adopt_market_db_sidecar(path, profile, dry_run=params.dry_run)
-                metrics["operation_committed"] = not params.dry_run
-                source = "sidecar"
-                metrics["sidecar_path"] = str(sidecar)
+                if params.embed:
+                    profile, committed = embed_market_db_profile(path, profile, dry_run=params.dry_run)
+                    metrics["operation_committed"] = committed
+                    source = "table"
+                else:
+                    sidecar = adopt_market_db_sidecar(path, profile, dry_run=params.dry_run)
+                    metrics["operation_committed"] = not params.dry_run
+                    source = "sidecar"
+                    metrics["sidecar_path"] = str(sidecar)
             else:
                 previous = migrate_market_db_profile(path, profile, dry_run=params.dry_run)
                 metrics["previous_profile_hash"] = previous.profile_hash

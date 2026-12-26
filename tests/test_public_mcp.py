@@ -1394,7 +1394,7 @@ _HARNESS_MCP_MAPPINGS: tuple[tuple[str, str, dict[str, str], frozenset[str], dic
     (
         "manage_market_db", "market-db",
         {"action": "market_db_action", "db_path": "db"},
-        frozenset({"json_out", "sidecar"}),
+        frozenset({"json_out", "sidecar", "embed"}),
         {"action": "adopt", "db_path": "m.duckdb", "profile": "p.yaml", "output_root": "out", "run_id": "r1", "dry_run": True},
     ),
     (

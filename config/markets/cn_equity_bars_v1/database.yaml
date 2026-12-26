@@ -1,0 +1,22 @@
+schema_version: 1
+db_id: cn_equity_jq_20y_v1
+market_domain: cn_equity
+allowed_slot_providers: [cn_equity_bars]
+asset_classes: [equity]
+timezone: Asia/Shanghai
+calendar_id: XSHG
+calendar_source: local_crosschecked
+calendar_coverage: 2007-01-04..2026-12-31
+exchanges: [XSHG, XSHE]
+exchange_aliases: {SSE: XSHG, SZSE: XSHE}
+instrument_id_pattern: '^\d{6}\.(XSHG|XSHE)$'
+currency: CNY
+frequencies: [1d, 5m, 15m, 30m, 60m, 1w]
+session_views: [ETH]
+market_rules:
+  st_filter: true
+  price_limit: true
+  t_plus: 1
+  bars_per_session: {5m: 48, 15m: 16, 30m: 8, 60m: 4}
+default_execution_profile: close_to_close
+created_at_utc: '2026-12-26T00:00:00Z'

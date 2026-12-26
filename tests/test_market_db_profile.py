@@ -19,6 +19,7 @@ from utils.market_db import (
     MarketDbProfile,
     MarketDbProfileError,
     adopt_market_db_sidecar,
+    embed_market_db_profile,
     init_market_db,
     load_market_db_profile_yaml,
     market_db_sidecar_path,
@@ -37,8 +38,10 @@ from utils.market_db.errors import (
     MARKET_DB_PROFILE_HASH_MISMATCH,
     MARKET_DB_PROFILE_INVALID,
     MARKET_DB_PROFILE_MISSING,
+    MARKET_DB_PROVIDER_MISMATCH,
     MARKET_DB_SIDECAR_FINGERPRINT_MISMATCH,
 )
+from utils.market_db.validation import validate_market_db_provider
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "config/markets"
 
@@ -584,3 +587,153 @@ def test_legacy_three_letter_profile_hash_and_generic_market_calendar_yaml_nere3
         tmp_path, MARKET_SCHEMA_RULES, include_prefixes=("markets",), extra_link_checkers=[check_market_links],
     )
     assert ("markets/global_futures/calendar.yaml", "BROKEN_CALENDAR_REF") in {(i.path, i.code) for i in issues}
+
+
+def test_embed_profile_preserves_tables_supports_idempotency_and_rolls_back(unprofiled_db, tmp_path, profile, monkeypatch):
+    """NERE-3300: embed_market_db_profile covers missing DB, dry-run, post-write reads, idempotency, conflict, and rollback."""
+    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_MISSING):
+        embed_market_db_profile(tmp_path / "absent.duckdb", profile)
+
+    before = unprofiled_db.read_bytes(), unprofiled_db.stat().st_mtime_ns
+    planned, committed = embed_market_db_profile(unprofiled_db, profile, dry_run=True)
+    assert planned == profile and committed is False
+    assert (unprofiled_db.read_bytes(), unprofiled_db.stat().st_mtime_ns) == before
+    with duckdb.connect(str(unprofiled_db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = 'market_db_profile'"
+        ).fetchone() == (0,)
+
+    # Transactional rollback on failure leaves no partial profile table and preserves business rows.
+    rollback_db = tmp_path / "rollback.duckdb"
+    with duckdb.connect(str(rollback_db)) as conn:
+        conn.execute("CREATE TABLE fixture AS SELECT 7 AS value")
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_insert_profile", lambda *_args: (_ for _ in ()).throw(RuntimeError("injected insert error")))
+        with pytest.raises(RuntimeError, match="injected insert error"):
+            embed_market_db_profile(rollback_db, profile)
+    with duckdb.connect(str(rollback_db), read_only=True) as conn:
+        assert conn.execute("SELECT value FROM fixture").fetchall() == [(7,)]
+        assert conn.execute(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = 'market_db_profile'"
+        ).fetchone() == (0,)
+
+    # First embed succeeds, preserves existing business rows, and stays valid after later writes.
+    embedded, committed = embed_market_db_profile(unprofiled_db, profile)
+    assert embedded == profile and committed is True
+    with duckdb.connect(str(unprofiled_db)) as conn:
+        conn.execute("INSERT INTO fixture VALUES (99)")
+    with open_market_db(unprofiled_db) as (conn, loaded, source):
+        assert (loaded, source) == (profile, "table")
+        assert conn.execute("SELECT value FROM fixture ORDER BY value").fetchall() == [(42,), (99,)]
+
+    # Idempotent repeat with different created_at_utc (same profile_hash) does zero writes.
+    after_write = unprofiled_db.read_bytes(), unprofiled_db.stat().st_mtime_ns
+    same_hash_later_ts = replace(profile, created_at_utc="2026-12-26T12:00:00Z", profile_hash="")
+    assert same_hash_later_ts.profile_hash == profile.profile_hash
+    reloaded, committed = embed_market_db_profile(unprofiled_db, same_hash_later_ts)
+    assert reloaded == profile and committed is False
+    assert (unprofiled_db.read_bytes(), unprofiled_db.stat().st_mtime_ns) == after_write
+
+    # Different profile_hash fails closed and guides to migrate-profile without altering the table.
+    different = replace(profile, default_execution_profile="open_to_open", profile_hash="")
+    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_HASH_MISMATCH) as conflict:
+        embed_market_db_profile(unprofiled_db, different)
+    assert "migrate-profile" in str(conflict.value)
+    with open_market_db(unprofiled_db) as (_, loaded, source):
+        assert (loaded, source) == (profile, "table")
+
+
+@pytest.mark.parametrize("sidecar_kind", ["valid", "corrupt", "broken_symlink"])
+def test_embed_profile_rejects_existing_sidecar(unprofiled_db, profile, sidecar_kind):
+    """NERE-3300: any valid, corrupt, or broken-symlink sidecar blocks embedding without touching the DB."""
+    sidecar_path = market_db_sidecar_path(unprofiled_db)
+    if sidecar_kind == "valid":
+        adopt_market_db_sidecar(unprofiled_db, profile)
+    elif sidecar_kind == "corrupt":
+        sidecar_path.write_text("{corrupt", encoding="utf-8")
+    else:
+        sidecar_path.symlink_to(unprofiled_db.parent / "missing-target.json")
+
+    before = unprofiled_db.read_bytes(), unprofiled_db.stat().st_mtime_ns
+    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_INVALID):
+        embed_market_db_profile(unprofiled_db, profile)
+    assert (unprofiled_db.read_bytes(), unprofiled_db.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("race_mode", ["same_hash", "different_hash", "late_sidecar"])
+def test_embed_profile_revalidates_inside_write_transaction(unprofiled_db, profile, monkeypatch, race_mode):
+    """NERE-3300: concurrent changes between read-only precheck and write transaction are re-checked atomically."""
+    real_connect = storage._connect_existing
+    different = replace(profile, default_execution_profile="open_to_open", profile_hash="")
+    raced = False
+
+    def racing_connect(path, *, read_only=True):
+        nonlocal raced
+        if not read_only and not raced:
+            raced = True
+            if race_mode == "late_sidecar":
+                market_db_sidecar_path(path).write_text("{}", encoding="utf-8")
+            else:
+                winner = profile if race_mode == "same_hash" else different
+                with real_connect(path, read_only=False) as conn:
+                    storage._create_profile_table(conn, winner)
+        return real_connect(path, read_only=read_only)
+
+    monkeypatch.setattr(storage, "_connect_existing", racing_connect)
+    if race_mode == "same_hash":
+        stored, committed = embed_market_db_profile(unprofiled_db, profile)
+        assert stored == profile and committed is False
+    elif race_mode == "different_hash":
+        with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_HASH_MISMATCH):
+            embed_market_db_profile(unprofiled_db, profile)
+        with open_market_db(unprofiled_db) as (_, loaded, _):
+            assert loaded == different
+    else:
+        with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_INVALID):
+            embed_market_db_profile(unprofiled_db, profile)
+        with duckdb.connect(str(unprofiled_db), read_only=True) as conn:
+            assert conn.execute(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = 'market_db_profile'"
+            ).fetchone() == (0,)
+
+
+def test_cn_equity_bars_v1_template_isolation_and_legacy_regression():
+    """NERE-3300: cn_equity_bars_v1/database.yaml is hard-isolated from jq_ashare_local and preserves legacy cn_equity hash."""
+    from utils.config import lint_config_tree
+    from utils.config.schemas.markets import MARKET_SCHEMA_RULES, check_market_links
+
+    bars_v1 = load_market_db_profile_yaml(TEMPLATES / "cn_equity_bars_v1/database.yaml")
+    legacy = load_market_db_profile_yaml(TEMPLATES / "cn_equity/database.yaml")
+
+    assert bars_v1.schema_version == 1
+    assert bars_v1.db_id == "cn_equity_jq_20y_v1"
+    assert bars_v1.market_domain == "cn_equity"
+    assert bars_v1.allowed_slot_providers == ("cn_equity_bars",)
+    assert bars_v1.asset_classes == ("equity",)
+    assert bars_v1.timezone == "Asia/Shanghai"
+    assert bars_v1.calendar_id == "XSHG"
+    assert bars_v1.calendar_source == "local_crosschecked"
+    assert bars_v1.calendar_coverage == "2007-01-04..2026-12-31"
+    assert bars_v1.exchanges == ("XSHG", "XSHE")
+    assert dict(bars_v1.exchange_aliases) == {"SSE": "XSHG", "SZSE": "XSHE"}
+    assert bars_v1.currency == "CNY"
+    assert bars_v1.frequencies == ("1d", "5m", "15m", "30m", "60m", "1w")
+    assert bars_v1.session_views == ("ETH",)
+    assert dict(bars_v1.market_rules["bars_per_session"]) == {"5m": 48, "15m": 16, "30m": 8, "60m": 4}
+    assert bars_v1.default_execution_profile == "close_to_close"
+    assert re.fullmatch(bars_v1.instrument_id_pattern, "000001.XSHE")
+    assert re.fullmatch(bars_v1.instrument_id_pattern, "600519.XSHG")
+
+    # Bidirectional provider isolation between cn_equity_bars_v1 and legacy cn_equity.
+    validate_market_db_provider(bars_v1, "cn_equity_bars", domain="cn_equity")
+    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROVIDER_MISMATCH):
+        validate_market_db_provider(bars_v1, "jq_ashare_local", domain="cn_equity")
+    validate_market_db_provider(legacy, "jq_ashare_local", domain="cn_equity")
+    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROVIDER_MISMATCH):
+        validate_market_db_provider(legacy, "cn_equity_bars", domain="cn_equity")
+
+    # Legacy cn_equity template hash stays byte-identical and full markets config lint passes.
+    assert legacy.profile_hash == "09f69efc798adb9a1689e0e952f2cba108b173f3b5a61d12e142d4c337910a63"
+    assert lint_config_tree(
+        TEMPLATES.parent, MARKET_SCHEMA_RULES, include_prefixes=("markets",), extra_link_checkers=[check_market_links],
+    ) == []
