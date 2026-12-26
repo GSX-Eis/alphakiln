@@ -37,8 +37,8 @@ from tools.backtest_backends._slippage import (
 )
 from tools.backtest_backends.launcher import FailureReason
 from tools.backtest_backends.snapshot import (
-    BacktestSnapshotResult, MANIFEST_FILENAME, SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2,
-    SnapshotExportError, compute_stable_snapshot_sha256,
+    BacktestSnapshotResult, MANIFEST_FILENAME, SNAPSHOT_ROLE_FUNDING_RATES, SNAPSHOT_ROLE_MARK_AND_INDEX_BARS,
+    SNAPSHOT_ROLE_ORDERBOOK_L2, SnapshotExportError, compute_stable_snapshot_sha256,
     read_backtest_snapshot_manifest, resolve_backtest_snapshot_tables,
 )
 from tools.remote.contracts import SnapshotManifest
@@ -350,6 +350,9 @@ def import_execution_record(
                 funding_schedule=funding_schedule, verification_policy=policy,
             )
         else:
+            funding_verified = opts.carry_model_kind != "none" and (
+                opts.carry_model_kind == "funding_rate" or SNAPSHOT_ROLE_FUNDING_RATES in tables_by_role
+            )
             _check_bar_close_liquidations(
                 matched_fills, cashflows_by_sess, bars_by_inst,
                 expected_sessions=expected_sessions, initial_capital=float(opts.initial_capital),
@@ -357,6 +360,8 @@ def import_execution_record(
                 equity_atol=opts.equity_atol, qty_eps=opts.qty_eps,
                 venue_by_instrument=opts.venue_by_instrument, venue_capitals=opts.venue_capitals,
                 costs_other=costs_other,
+                liquidation_fee_rate=opts.liquidation_fee_rate,
+                funding_verified=funding_verified,
             )
             if opts.liquidation_fee_rate is not None:
                 _check_liquidation_fee_cashflows(

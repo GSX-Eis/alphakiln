@@ -420,8 +420,30 @@ def test_factor_base_export_preserves_signal_completeness_in_cli(conn, monkeypat
     assert replay.loc[replay_times.eq(next_signal), 'status'].tolist() == ['valid', 'valid']
 
 
+def test_evaluate_bar_factor_requires_explicit_evaluator_no_reverse_registry():
+    """NERE-3318 (CB-G2-1): fast (<0.1s) in-process guard that bar_bridge has no reverse registry and DI fails closed."""
+    from utils.factor_core import bar_bridge
+
+    assert not hasattr(bar_bridge, '_BAR_FACTOR_EVALUATOR')
+    assert not hasattr(bar_bridge, 'register_bar_factor_evaluator')
+    with duckdb.connect(':memory:') as default_db:
+        minute_factor = FactorBase(
+            default_db, 'inproc_5m', '2026-01-05', '2026-01-05',
+            stock_pool=['000001.XSHG'], data_bindings={},
+            data_frequency='5min', analysis_mode='time_series',
+            label_config={'horizons': [1]},
+        )
+        try:
+            assert minute_factor.slot_id == 'jq_ashare_local'
+            with pytest.raises(RuntimeError, match='evaluate_bar_factor'):
+                minute_factor.evaluate_bar_factor()
+        finally:
+            minute_factor.close()
+
+
+@pytest.mark.slow
 def test_evaluate_bar_factor_cold_process_no_import_side_effects():
-    """NERE-3285 (CB-G2-1): lightweight (<2s) cold-import boundary and explicit-evaluator DI contract."""
+    """NERE-3285/NERE-3318 (CB-G2-1): cold-process import boundary and explicit-evaluator DI contract (Tier 2/3 slow suite)."""
     import os
     import subprocess
     import sys

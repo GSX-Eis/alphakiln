@@ -572,6 +572,8 @@ def _check_bar_close_liquidations(
     maintenance_margin_rates: Mapping[str, float] | None, equity_atol: float, qty_eps: float,
     venue_by_instrument: Mapping[str, str] | None = None, venue_capitals: Mapping[str, float] | None = None,
     costs_other: Mapping[str, float] | None = None,
+    liquidation_fee_rate: float | None = None,
+    funding_verified: bool = False,
 ) -> None:
     """Independently verify bar_close liquidation_close and deferred liquidation_open fills against MMR breaches."""
     E = ImportCheckId.EQUITY_MISMATCH
@@ -582,6 +584,34 @@ def _check_bar_close_liquidations(
         "Bar-close liquidation fill requires trusted non-empty maintenance_margin_rates for independent trigger verification",
     )
     assert maintenance_margin_rates is not None
+    for s_cost, raw_other in (costs_other or {}).items():
+        oc = _req_finite_float(raw_other, E, f"costs.other[{s_cost!r}]")
+        _req(
+            oc == 0.0, E,
+            f"Bar-close liquidation verification rejects unverified costs.other={oc!r} on {s_cost}",
+        )
+    if liquidation_fee_rate is not None:
+        _check_liquidation_fee_cashflows(
+            matched_fills, cashflows_by_sess, liquidation_fee_rate=liquidation_fee_rate, equity_atol=equity_atol,
+        )
+    for s_cf, rows in cashflows_by_sess.items():
+        for c in rows:
+            kind = str(c.get("kind", ""))
+            if kind == "funding":
+                _req(
+                    funding_verified, E,
+                    f"Bar-close liquidation verification rejects unverified funding cashflow {c.get('cashflow_id')!r} on {s_cf} without snapshot funding_rates",
+                )
+            elif kind == "liquidation":
+                _req(
+                    liquidation_fee_rate is not None, E,
+                    f"Bar-close liquidation verification rejects unverified liquidation cashflow {c.get('cashflow_id')!r} on {s_cf} without liquidation_fee_rate",
+                )
+            else:
+                _req(
+                    False, E,
+                    f"Bar-close liquidation verification rejects unverified {kind!r} cashflow {c.get('cashflow_id')!r} on {s_cf}",
+                )
     expected_set = set(expected_sessions)
     use_venues = bool(venue_by_instrument and venue_capitals)
     wallet: dict[str, float] = (
@@ -698,8 +728,6 @@ def _check_bar_close_liquidations(
                 wallet[_cf_venue(lc)] += float(lc["base_amount"])
             for rf in reg_fills_here:
                 _apply_fill(rf)
-        if not use_venues and costs_other and (oc := float(costs_other.get(s, 0.0))) != 0.0:
-            wallet["__ALL__"] -= oc
 
 
 def _check_equity_mtm(
