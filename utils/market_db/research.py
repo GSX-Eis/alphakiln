@@ -59,7 +59,7 @@ def check_synthesis_market_outputs(
     verified_mount_info = verify_mount_root(mount_root, label="Output") if mount_root is not None else None
     verified_mount = verified_mount_info[0] if verified_mount_info is not None else None
 
-    def check(raw_path: str | Path, *, tree: bool = False) -> Path:
+    def check(raw_path: str | Path, *, tree: bool = False, check_protected: bool = True) -> Path:
         raw = Path(raw_path).expanduser()
         path = raw if raw.is_absolute() else (cwd / raw)
         path_mount: Path | None = None
@@ -74,7 +74,7 @@ def check_synthesis_market_outputs(
             return validate_output_path(
                 path,
                 label=f"Output {path}",
-                protected=protected_items,
+                protected=protected_items if check_protected else (),
                 expect_dir=True if tree else None,
                 mount_root=path_mount,
             )
@@ -85,7 +85,7 @@ def check_synthesis_market_outputs(
                 ) from exc
             raise
 
-    exec_resolved = check(execution_dir, tree=True)
+    exec_resolved = check(execution_dir, tree=True, check_protected=False)
     captured_mount_info = (
         verified_mount_info
         if verified_mount_info is not None

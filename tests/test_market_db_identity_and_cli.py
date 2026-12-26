@@ -253,10 +253,11 @@ def test_bound_evaluation_manifest_and_backtest_metadata(us_market, tmp_path, ca
 
 
 
-def test_synthesis_loads_only_the_selected_database(us_market, tmp_path, monkeypatch):
+@pytest.mark.parametrize("exec_layout", ("isolated", "sibling_market_db"))
+def test_synthesis_loads_only_the_selected_database(exec_layout, us_market, tmp_path, monkeypatch):
     from run_factor_synthesis import FactorSynthesizer
 
-    profile, _, config = us_market
+    profile, db, config = us_market
     root = tmp_path / "factors"
     with open_research_slot(profile.db_id, config, tmp_path) as (slot, _):
         store = MarketFactorValueStore(root)
@@ -270,13 +271,17 @@ def test_synthesis_loads_only_the_selected_database(us_market, tmp_path, monkeyp
         "factor_groups": {"alpha_group": {"factors": ["alpha"]}},
         "synthesis_methods": {"simple": {"factor_group": "alpha_group"}},
         "cache_settings": {"use_parquet_cache": False, "cache_dir": str(tmp_path / "cache")},
-    }))
-    monkeypatch.setenv("QUANT_EXECUTION_DIR", str(tmp_path / "exec"))
-    synth = FactorSynthesizer(str(request), market_db=profile.db_id)
+    }), encoding="utf-8")
+    exec_dir = db.parent if exec_layout == "sibling_market_db" else tmp_path / "exec"
+    monkeypatch.setenv("QUANT_EXECUTION_DIR", str(exec_dir))
+    before = db.read_bytes()
+    extra = {"return_series_output_dir": str(db.parent / "returns")} if exec_layout == "sibling_market_db" else {}
+    synth = FactorSynthesizer(str(request), market_db=profile.db_id, **extra)
     assert synth._get_slot().slot_data_fingerprint == market_db_identity(profile)
     panel = synth.load_factor_data(["alpha"], START, END)
     assert not panel.empty and panel.alpha.eq(0.5).all()
     assert panel.attrs["market_factor_inputs"]["identities"] == {"alpha": expected}
+    assert db.read_bytes() == before
 
 def test_strategy_bundle_market_metadata_is_hash_bound(us_market, tmp_path):
     from strategy_bundle_test_support import _make_sample_strategy_bundle

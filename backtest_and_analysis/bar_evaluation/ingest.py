@@ -272,10 +272,14 @@ def _write_transaction(
     expected_mount_id: tuple[int, int] | None = None,
     protected: Sequence[Path] = (),
 ) -> Iterator[duckdb.DuckDBPyConnection]:
-    with acquire_exclusive_write_conn(
-        db_path, retry_interval_sec=retry_interval_sec,
-        mount_root=mount_root, expected_mount_id=expected_mount_id, protected=protected,
-    ) as session:
+    lock_kwargs: dict[str, Any] = {"retry_interval_sec": retry_interval_sec}
+    if mount_root is not None:
+        lock_kwargs["mount_root"] = mount_root
+    if expected_mount_id is not None:
+        lock_kwargs["expected_mount_id"] = expected_mount_id
+    if protected:
+        lock_kwargs["protected"] = protected
+    with acquire_exclusive_write_conn(db_path, **lock_kwargs) as session:
         conn = session.conn
         active = conn.execute("SELECT current_database()").fetchone()[0]
         if not any(name == active and filename and Path(filename).resolve() == db_path
@@ -364,10 +368,14 @@ def ingest_evaluation(
     )
 
     identity_hash = run_record["identity_hash"]
-    with _write_transaction(
-        resolved_db, retry_interval_sec,
-        mount_root=mount_root, expected_mount_id=expected_mount_id, protected=protected,
-    ) as conn:
+    tx_kwargs: dict[str, Any] = {}
+    if mount_root is not None:
+        tx_kwargs["mount_root"] = mount_root
+    if expected_mount_id is not None:
+        tx_kwargs["expected_mount_id"] = expected_mount_id
+    if protected:
+        tx_kwargs["protected"] = protected
+    with _write_transaction(resolved_db, retry_interval_sec, **tx_kwargs) as conn:
         # Reject a concurrent retry replacing files while we parsed them or waited for the lock.
         for key, path in paths.items():
             if not path.is_file() or _published_artifact_sha256(path) != hashes[key]:
