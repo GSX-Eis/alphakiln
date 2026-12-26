@@ -85,6 +85,7 @@ examples = ["declarative_crypto/*.yaml", "declarative_crypto/*.csv"]
 "targets.jq_cloud" = ["_runtime/*.py.txt"]
 "backtest_and_analysis.evaluation" = ["calibration_data/*.json"]
 "tools.remote" = ["colab_worker.ipynb", "requirements-remote.lock"]
+"tools.factor_audit" = ["*.yaml"]
 "tools.dashboard" = ["static/*", "static/assets/*"]
 "tools.backtest_backends.nautilus" = ["pyproject.toml", "uv.lock"]
 
