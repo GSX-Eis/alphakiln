@@ -3669,7 +3669,7 @@ def test_nere3290_c4_c5_bundle_parse_iso_date_and_bound_contract(raw: str, expec
     assert _parse_iso_date(date(2026, 1, 10), "field") == date(2026, 1, 10)
     assert _parse_iso_date(datetime(2026, 1, 10, 23, 0), "field") == date(2026, 1, 10)
 
-    for bad in ("", "   ", "not-a-date", "2026-02-30", None, float("nan"), True, 12345):
+    for bad in ("", "   ", "not-a-date", "2026-02-30", None, float("nan"), True, 12345, 1768046400000000000):
         with pytest.raises(BundleVerificationError):
             _parse_iso_date(bad, "bad_field")
         errs: list[str] = []

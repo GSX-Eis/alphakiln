@@ -75,7 +75,7 @@ def _validate_window(date_window: Mapping[str, str]) -> dict[str, str]:
 
 def _parse_single_date(raw: Any, *, timezone_name: str | None = None) -> date:
     try:
-        return parse_temporal_date(raw, timezone_name=timezone_name)
+        return parse_temporal_date(raw, timezone_name=timezone_name, allow_epoch_ns=True)
     except (ValueError, TypeError, OverflowError, LookupError) as exc:
         raise ContractValidationError(f"Unparseable date value {raw!r}") from exc
 
@@ -674,7 +674,8 @@ def _read_csv_window_frozen(
     buf = io.StringIO()
     csv.writer(buf).writerows(kept)
     buf.seek(0)
-    return pd.read_csv(buf, dtype=_CSV_STRING_DTYPES)
+    csv_dtypes = {**_CSV_STRING_DTYPES, **{col: "string" for col in (primary, *extra_pit) if col}}
+    return pd.read_csv(buf, dtype=csv_dtypes)
 
 
 def _load_csv_sources(

@@ -1267,7 +1267,7 @@ def test_nere3290_c4_c5_explicit_timezone_csv_frame_parity_and_errors(tmp_path: 
     df_tags = pq.read_table(tmp_path / "out_df" / m_df.tables["bars"]["relpath"]).to_pandas()["tag"].tolist()
     assert csv_tags == df_tags == ["in_sh_10"]
 
-    for bad in ("", "   ", "not-a-date", "2026-02-30", None, float("nan"), True, 12345):
+    for bad in ("", "   ", "not-a-date", "2026-02-30", None, float("nan"), True, 123.45):
         with pytest.raises(ContractValidationError):
             _parse_single_date(bad)
     with pytest.raises(ContractValidationError):
@@ -1279,4 +1279,35 @@ def test_nere3290_c4_c5_explicit_timezone_csv_frame_parity_and_errors(tmp_path: 
             tmp_path / "out_bad", date_window=window, csv_sources={"events": bad_csv},
             require_remote_enabled=False,
         )
+
+
+@pytest.mark.parametrize("source_kind", ["csv", "csv_primary_compact", "frame"])
+def test_nere3290_r1_p1_1_snapshot_preserves_temporal_inputs(tmp_path: Path, source_kind: str) -> None:
+    """NERE-3290 R1 P1-1: CSV compact YYYYMMDD date cols stay string on re-read and frame epoch-ns ints stay supported."""
+    from tools.remote import export_snapshot
+
+    window = dict.fromkeys(("start", "feature_end", "label_end"), "2026-01-10")
+    if source_kind == "csv":
+        source = tmp_path / "events.csv"
+        source.write_text(
+            "timestamp_utc,pub_date,score\n"
+            "2026-01-10T12:00:00Z,20260110,7\n"
+            "2026-01-10T12:00:00Z,20260111,9\n",
+            encoding="utf-8",
+        )
+        inputs: dict[str, Any] = {"csv_sources": {"events": source}}
+    elif source_kind == "csv_primary_compact":
+        source = tmp_path / "compact.csv"
+        source.write_text("date,score\n20260110,7\n20260111,9\n", encoding="utf-8")
+        inputs = {"csv_sources": {"events": source}}
+    else:
+        frame = pd.DataFrame({"timestamp_utc": [1768046400000000000, 1768132800000000000], "score": [7, 9]})
+        inputs = {"frames": {"events": frame}}
+    manifest = export_snapshot(
+        tmp_path / "out", date_window=window, require_remote_enabled=False, **inputs,
+    )
+    assert manifest.tables["events"]["row_count"] == 1
+    assert manifest.tables["events"]["max_date"] == "2026-01-10"
+    exported = pq.read_table(tmp_path / "out" / manifest.tables["events"]["relpath"]).to_pandas()
+    assert exported["score"].tolist() == [7]
 
