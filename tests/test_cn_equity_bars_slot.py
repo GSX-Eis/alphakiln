@@ -82,10 +82,11 @@ def test_autodiscovery_config_and_open_research_slot(base_mini_db: Path, base_ca
     assert native_slot_domains()['cn_equity_bars'] == 'cn_equity'
     assert resolve_slot_runtime('cn_equity_bars').market_domain is None
 
-    from utils.config.schemas.markets import MarketDataAccessConfig, MarketSlotConfig, MarketUniversesConfig, load_market_yaml
+    from utils.config.schemas.markets import DatasetManifestConfig, MarketDataAccessConfig, MarketSlotConfig, MarketUniversesConfig, load_market_yaml
 
     MarketDataAccessConfig.model_validate(load_market_yaml(CFG_DIR / 'data_access.yaml'))
     MarketUniversesConfig.model_validate(load_market_yaml(CFG_DIR / 'universes.yaml'))
+    DatasetManifestConfig.model_validate(load_market_yaml(CFG_DIR / 'slots' / 'datasets.yaml'))
     for slot_yaml in sorted((CFG_DIR / 'slots').glob('[0-9]*.yaml')):
         MarketSlotConfig.model_validate(load_market_yaml(slot_yaml))
     assert not [i for i in check_market_links(ROOT / 'config') if 'cn_equity_bars_v1' in i.path]
@@ -106,8 +107,10 @@ def test_autodiscovery_config_and_open_research_slot(base_mini_db: Path, base_ca
 
         grid = slot_1d.calendar.bar_grid('1d').assign(instrument_id='000002.XSHE')
         assert len(slot_1d.read_aux_features(grid, features=())) == len(grid)
-        with pytest.raises(MissingNativeFieldError, match='aux_manifest_engine_not_registered_yet'):
+        with pytest.raises(MissingNativeFieldError, match='unqualified_feature_rejected'):
             slot_1d.read_aux_features(grid, features=('pe_ratio',))
+        aux_pe = slot_1d.read_aux_features(grid, features=('equity_valuation_1d.pe_ratio',))
+        assert len(aux_pe) == len(grid) and aux_pe['equity_valuation_1d.pe_ratio'].eq(12.0).all()
         mask = slot_1d.microstructure.tradability_mask(grid, instrument_id='000002.XSHE')
         assert bool(mask.loc[grid['session_id'] == '2026-01-14'].iloc[0]) is False
         assert bool(mask.loc[grid['session_id'] == '2026-01-16'].iloc[0]) is True
@@ -556,3 +559,175 @@ def test_tradable_reentry_bar_keys_match_sessions(base_mini_db: Path, base_calen
     assert set(bars.session_id) == {'2026-01-13', '2026-01-16'}
     observed = pd.DatetimeIndex(selected.timestamp_utc).as_unit('ns')
     assert observed.equals(expected.as_unit('ns'))
+
+
+# ---------------------------------------------------------------------------
+# NERE-3302 (AK-3b-2a): PIT manifest, AuxFeatures, Microstructure, cache deps
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize('slot_id', ['cn_equity_bars', 'cn_equity_bars_1d', 'cn_equity_bars_5min'])
+def test_datasets_manifest_resolution_for_1d_and_5m_instances(slot_id: str) -> None:
+    from utils.slots.datasets import resolve_slot_dataset_manifest
+
+    manifest = resolve_slot_dataset_manifest(slot_id, repo_root=ROOT)
+    assert manifest.slot_id == 'cn_equity_bars'
+    assert manifest.resolve_clock('equity_valuation_1d').kind == 'session_close'
+    assert manifest.resolve_clock('fundamental_income_events').kind == 'published'
+    assert manifest.resolve_clock('equity_st_status_1d').kind == 'effective'
+    assert manifest.resolve_clock('flow.equity_money_flow_1d').kind == 'session_close'
+    assert manifest.resolve_clock('corp.dividend_events').kind == 'published'
+    assert manifest.resolve_clock('alt.news_events').kind == 'published'
+
+
+def test_i1_pit_financial_revisions_announced_at_utc_and_future_shock(base_mini_db: Path, base_calendar, tmp_path: Path) -> None:
+    from utils.slots.pit_manifest import compute_pit_available_at_utc, deduplicate_pit_revisions, restore_pit_report_history
+
+    # Date-precision pub_date = 2026-01-08 -> next-day 00:00 CST (2026-01-08 16:00 UTC); announced_at_utc takes precedence.
+    avail = compute_pit_available_at_utc(
+        pd.Series([date(2026, 1, 8), date(2026, 1, 8)]),
+        clock_kind='published',
+        precise_utc=pd.Series([pd.NaT, pd.Timestamp('2026-01-08T02:00:00Z')]),
+    )
+    assert avail.iloc[0] == pd.Timestamp('2026-01-08T16:00:00Z')
+    assert avail.iloc[1] == pd.Timestamp('2026-01-08T02:00:00Z')
+
+    # Deterministic tie-breaking for same-instant multi-record revisions.
+    ties = pd.DataFrame({
+        'instrument_id': ['000001.XSHE', '000001.XSHE'],
+        'report_date': [date(2025, 9, 30), date(2025, 9, 30)],
+        'available_at_utc': [pd.Timestamp('2026-01-08T16:00:00Z')] * 2,
+        'data_version': ['v2', 'v1'],
+        'net_profit': [99.0, 10.0],
+    })
+    assert deduplicate_pit_revisions(ties, key_columns=('instrument_id', 'report_date'), revision_columns=('data_version',))['net_profit'].iloc[0] == 99.0
+
+    # Multi-period revision restoration on mini-DB:
+    # Q3 2025 initial=7.5 (pub 2025-10-28); revised=9.0 (pub 2026-01-08 -> visible 2026-01-09 00:00 CST);
+    # FY 2025=13.0 (pub 2026-01-13 -> visible 2026-01-14 00:00 CST).
+    def _q3_and_fy(df: pd.DataFrame) -> dict[str, float]:
+        return {pd.Timestamp(r).strftime('%Y-%m-%d'): float(v) for r, v in zip(df['report_date'], df['net_profit'])}
+
+    with _open_ro(base_mini_db) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_calendar)
+        ev_d1 = slot.aux_features.read_pit_financial_events('fundamental_income_events', ['000001.XSHE'], ['net_profit'], as_of_utc=_utc_dt(date(2026, 1, 8), 7, 0))
+        ev_d2 = slot.aux_features.read_pit_financial_events('fundamental_income_events', ['000001.XSHE'], ['net_profit'], as_of_utc=_utc_dt(date(2026, 1, 9), 1, 30))
+        ev_d3 = slot.aux_features.read_pit_financial_events('fundamental_income_events', ['000001.XSHE'], ['net_profit'], as_of_utc=_utc_dt(date(2026, 1, 13), 7, 0))
+        ev_d4 = slot.aux_features.read_pit_financial_events('fundamental_income_events', ['000001.XSHE'], ['net_profit'], as_of_utc=_utc_dt(date(2026, 1, 14), 1, 30))
+
+        assert _q3_and_fy(ev_d1)['2025-09-30'] == pytest.approx(7.5) and '2025-12-31' not in _q3_and_fy(ev_d1)
+        assert _q3_and_fy(ev_d2)['2025-09-30'] == pytest.approx(9.0) and '2025-12-31' not in _q3_and_fy(ev_d2)
+        assert _q3_and_fy(ev_d3)['2025-09-30'] == pytest.approx(9.0) and '2025-12-31' not in _q3_and_fy(ev_d3)
+        assert _q3_and_fy(ev_d4)['2025-12-31'] == pytest.approx(13.0)
+
+        # Declarative aux_features read on session_close valuation + PIT financial history.
+        grid = base_calendar.bar_grid('1d', '2026-01-05', '2026-01-09').assign(instrument_id='000001.XSHE')
+        aux_clean = slot.aux_features.read_aux_features(grid, features=['equity_valuation_1d.market_cap', 'fundamental_income_events.net_profit'])
+        assert len(aux_clean) == 4 and aux_clean['equity_valuation_1d.market_cap'].notna().all()
+        assert aux_clean['fundamental_income_events.net_profit'].iloc[2] == pytest.approx(7.5)  # 2026-01-08: pre-revision
+        assert aux_clean['fundamental_income_events.net_profit'].iloc[3] == pytest.approx(9.0)  # 2026-01-09: revised visible
+        full_events = slot.aux_features.read_pit_financial_events('fundamental_income_events', ['000001.XSHE'], ['net_profit'], as_of_utc=_utc_dt(date(2026, 1, 16), 7, 0), deduplicate=False)
+
+    # Future shock after T1=2026-01-09 must not alter t <= T1 financial or aux prefix.
+    shocked_db = _clone_db(
+        base_mini_db, tmp_path / 'fin_future_shock.duckdb',
+        ("INSERT INTO main.fundamental_income_events(instrument_id, report_date, pub_date, net_profit) VALUES ('000001.XSHE', DATE '2025-09-30', DATE '2026-01-12', 999999.0)", []),
+    )
+    with _open_ro(shocked_db) as cs:
+        s_shock = build_cn_equity_bars(cs, calendar=base_calendar)
+        aux_shock = s_shock.aux_features.read_aux_features(grid, features=['equity_valuation_1d.market_cap', 'fundamental_income_events.net_profit'])
+        shock_events = s_shock.aux_features.read_pit_financial_events('fundamental_income_events', ['000001.XSHE'], ['net_profit'], as_of_utc=_utc_dt(date(2026, 1, 16), 7, 0), deduplicate=False)
+    pd.testing.assert_frame_equal(aux_clean, aux_shock)
+    for cutoff in (_utc_dt(date(2026, 1, 8), 7, 0), _utc_dt(date(2026, 1, 9), 7, 0)):
+        pd.testing.assert_frame_equal(
+            restore_pit_report_history(full_events, as_of_utc=cutoff),
+            restore_pit_report_history(shock_events, as_of_utc=cutoff),
+        )
+
+
+def test_microstructure_capabilities_limits_t_plus_1_and_scale_guard(base_mini_db: Path, base_calendar) -> None:
+    from utils.price_adjustment import ExecutionView, PriceScaleError
+
+    with _open_ro(base_mini_db) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_calendar, commission_bps=1.5, sell_tax_bps=5.0)
+        ms = slot.microstructure
+        assert ms.enforces_t_plus_one is True and ms.t_plus_days == 1
+        assert ms.enforces_price_limits is True and ms.enforces_halt_filter is True and ms.enforces_st_filter is True
+        assert ms.default_lot_size == 100 and ms.allow_short is False
+        assert ms.execution_profile.commission_bps == 1.5 and ms.execution_profile.sell_tax_bps == 5.0
+
+        raw_bars = slot.bar_feed.read_execution_bars(['000001.XSHE'], '1d', start_utc=_utc_dt(date(2026, 1, 5), 0), end_utc=_utc_dt(date(2026, 1, 16), 7))
+        raw_sig = slot.bar_feed.read_raw_signal_bars(['000001.XSHE'], '1d', start_utc=_utc_dt(date(2026, 1, 5), 0), end_utc=_utc_dt(date(2026, 1, 16), 7), as_of_utc=_utc_dt(date(2026, 1, 16), 7))
+        assert resolve_price_scale(raw_sig) is PriceScale.RAW and slot.bar_feed.supports_raw_plus_dynamic_pit is True
+        sig_view = slot.bar_feed.read_signal_view(['000001.XSHE'], '1d', start_utc=_utc_dt(date(2026, 1, 5), 0), end_utc=_utc_dt(date(2026, 1, 16), 7), as_of_utc=_utc_dt(date(2026, 1, 16), 7))
+        with pytest.raises(PriceScaleError):
+            ms.tradability_mask(sig_view, instrument_id='000001.XSHE')
+        with pytest.raises(PriceScaleError):
+            ms.tradability_mask(sig_view.frame, instrument_id='000001.XSHE')
+
+        # Raw ExecutionView passes normal bars, blocks high-limit buy, low-limit sell, and T+1 same-day sell.
+        sample = raw_bars.iloc[:3].copy()
+        sample['side'] = ['buy', 'sell', 'sell']
+        sample['entry_session_id'] = [None, sample['session_id'].iloc[1], sample['session_id'].iloc[0]]
+        mask = ms.tradability_mask(ExecutionView(sample, PriceScale.RAW), instrument_id='000001.XSHE')
+        assert list(mask) == [True, False, True]
+
+        hit_hi = raw_bars.iloc[:1].copy()
+        hit_hi['raw_close'] = hit_hi['high_limit']
+        hit_hi['side'] = 'buy'
+        assert bool(ms.tradability_mask(hit_hi, instrument_id='000001.XSHE').iloc[0]) is False
+        hit_hi['side'] = 'sell'
+        assert bool(ms.tradability_mask(hit_hi, instrument_id='000001.XSHE').iloc[0]) is True
+
+        # ST on 2026-01-13 blocks buy/untyped, allows sell (consistent with daily_tradability_table).
+        st_bar = slot.bar_feed.read_execution_bars(['000002.XSHE'], '1d', start_utc=_utc_dt(date(2026, 1, 13), 0), end_utc=_utc_dt(date(2026, 1, 13), 7))
+        st_bar_buy = st_bar.assign(side='buy')
+        st_bar_sell = st_bar.assign(side='sell')
+        assert bool(ms.tradability_mask(ExecutionView(st_bar_buy, PriceScale.RAW), instrument_id='000002.XSHE').iloc[0]) is False
+        assert bool(ms.tradability_mask(ExecutionView(st_bar_sell, PriceScale.RAW), instrument_id='000002.XSHE').iloc[0]) is True
+
+        tbl = ms.daily_tradability_table(['2026-01-13', '2026-01-14', '2026-01-16'], ['000001.XSHE', '000002.XSHE'], execution_price_field='close')
+        assert bool(tbl['buy_ok'][0, 1]) is False and bool(tbl['sell_ok'][0, 1]) is True  # ST on 2026-01-13: cannot buy, can sell
+        assert bool(tbl['buy_ok'][1, 1]) is False and bool(tbl['sell_ok'][1, 1]) is False  # halted on 2026-01-14
+        assert bool(tbl['buy_ok'][2, 1]) is True and bool(tbl['sell_ok'][2, 1]) is True  # resumed on 2026-01-16
+
+        # I4 open-visible PIT period pool resolution excludes ST on 2026-01-13 and re-admits on 2026-01-16.
+        pools_first = slot.universe.resolve_period_pools('2026-01-13', '2026-01-16', universe_id='all_a', schedule={'unit': 'week', 'session': 1, 'boundary': 'query_window', 'include_previous': False})
+        pools_last = slot.universe.resolve_period_pools('2026-01-13', '2026-01-16', universe_id='all_a', schedule={'unit': 'week', 'session': -1, 'boundary': 'query_window', 'include_previous': False})
+        assert '000002.XSHE' not in pools_first['2026-01-13'] and '000002.XSHE' in pools_last['2026-01-16']
+
+
+def test_cache_source_and_manifest_hash_invalidation(base_mini_db: Path, base_calendar, tmp_path: Path) -> None:
+    from dataclasses import replace
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+    from utils.factor_base import FactorBase
+
+    class _ProbeFactor(FactorBase):
+        DATA_FREQUENCY = '1d'
+        def _get_cache_inputs(self) -> dict[str, object]:
+            return {'probe': 'ak3b2a'}
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data[['timestamp_utc', 'instrument_id']].assign(factor_value=0.0)
+
+    for rel in ('../slots/cn_equity_bars/aux_features.py', '../slots/cn_equity_bars/microstructure.py', 'slots/pit_manifest.py', 'slots/datasets.py'):
+        assert rel in READER_SOURCE_DEPENDENCIES
+
+    cfg_1d = load_slot_config(CFG_DIR / 'slots' / '01_daily.yaml')
+    insts = ['000001.XSHE', '600000.XSHG']
+    with _open_ro(base_mini_db) as conn:
+        slot = build_slot_from_config(cfg_1d, connection=conn)
+        raw = slot.bar_feed.read_signal_bars(insts, '1d', start_utc=_utc_dt(date(2026, 1, 5), 0), end_utc=_utc_dt(date(2026, 1, 16), 7), as_of_utc=_utc_dt(date(2026, 1, 16), 7))
+
+        def _key_for(bound_slot):
+            f = _ProbeFactor(None, 'cache_probe', '2026-01-05', '2026-01-16', stock_pool=insts, slot=bound_slot, data_frequency='1d', analysis_mode='cross_sectional', cache_dir=str(tmp_path / 'cache'))
+            return f._get_cache_key(raw)
+
+        k_base = _key_for(slot)
+        assert k_base is not None and k_base.startswith('factor-v5-')
+        # 1. Mutating slot_config_hash invalidates cache key.
+        assert _key_for(replace(slot, slot_config_hash='0' * 64)) != k_base
+        # 2. Mutating profile_hash (db_id change) invalidates cache key.
+        alt_profile = make_cn_equity_bars_profile(db_id='cn_equity_jq_20y_v2')
+        assert _key_for(replace(slot, market_db_profile=alt_profile, slot_data_fingerprint=None)) != k_base
+        # 3. Mutating aux manifest (datasets.yaml) invalidates cache key via aux_manifest_hash.
+        alt_manifest = replace(slot.aux_features.manifest, prefix_rules={})
+        alt_aux = CnEquityAuxFeatures(conn, slot.calendar, manifest=alt_manifest)
+        assert _key_for(replace(slot, aux_features=alt_aux)) != k_base

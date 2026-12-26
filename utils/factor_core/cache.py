@@ -20,8 +20,10 @@ from utils.parquet_cache import read_json_encoded, read_parquet_frame, write_jso
 READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "../data_pipeline/loaders/market_bar_importer.py",
     "../slots/cn_equity_bars/__init__.py",
+    "../slots/cn_equity_bars/aux_features.py",
     "../slots/cn_equity_bars/calendar.py",
     "../slots/cn_equity_bars/feed.py",
+    "../slots/cn_equity_bars/microstructure.py",
     "../slots/cn_equity_bars/native_schema.py",
     "../slots/cn_equity_bars/panel.py",
     "../slots/cn_equity_bars/universe.py",
@@ -33,6 +35,8 @@ READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "contracts/factor_contract.py",
     "jq_ashare_local/panel.py",
     "pit_replay.py",
+    "slots/datasets.py",
+    "slots/pit_manifest.py",
     "time_axis/frequency.py",
     "time_axis/schedule.py",
     "time_axis/stock_requirements.py",
@@ -119,6 +123,9 @@ def build_cache_identity_parts(
         parameters.update(slot_market_db_identity(slot))
         parameters.update(slot_id=self.slot_id, slot_config_hash=self.slot_config_hash,
                           universe_id=self.universe_id, slot_calendar_hash=slot.calendar.calendar_hash)
+        aux_manifest_hash = getattr(getattr(slot, 'aux_features', None), 'manifest_hash', None)
+        if aux_manifest_hash is not None:
+            parameters['aux_manifest_hash'] = aux_manifest_hash
     for name in ('analysis_mode', 'output_frequency', 'session_view', 'label_config',
                  'data_version', 'source_revision'):
         parameters[name] = getattr(self, name, None)

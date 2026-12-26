@@ -276,6 +276,36 @@ def build_native_cn_equity_mini_db(
         _bulk_insert(conn, 'equity_industry_membership_1d', ['instrument_id', 'trade_date', 'sw_l1_code', 'sw_l1_name', 'sw_l2_code', 'sw_l2_name', 'zjw_code', 'zjw_name'], ind_rows)
         _bulk_insert(conn, 'index_constituents_daily', ['index_code', 'instrument_id', 'trade_date', 'weight'], idx_rows)
 
+        # Synthetic multi-period + revision PIT financial events (visible next-day 00:00 CST).
+        base_profit = {'000001.XSHE': 10.0, '000002.XSHE': 6.0, '600000.XSHG': 25.0, '600001.XSHG': 14.0}
+        inc_rows, bal_rows, cf_rows, indc_rows = [], [], [], []
+        for inst in INSTRUMENTS:
+            bp = base_profit[inst]
+            inc_rows.extend([
+                (inst, date(2024, 9, 30), date(2024, 10, 25), bp * 0.70),
+                (inst, date(2024, 12, 31), date(2025, 4, 20), bp * 1.00),
+                (inst, date(2025, 9, 30), date(2025, 10, 28), bp * 0.75),  # initial Q3 2025 -> TTM = 1.05 * bp
+                (inst, date(2025, 9, 30), date(2026, 1, 8), bp * 0.90),    # revised Q3 2025 -> visible 2026-01-09+ -> TTM = 1.20 * bp
+                (inst, date(2025, 12, 31), date(2026, 1, 13), bp * 1.30),  # FY 2025 -> visible 2026-01-14+ -> TTM = 1.30 * bp
+            ])
+            bal_rows.extend([
+                (inst, date(2025, 9, 30), date(2025, 10, 28), bp * 10.0),
+                (inst, date(2025, 12, 31), date(2026, 1, 13), bp * 11.0),
+            ])
+            cf_rows.extend([
+                (inst, date(2024, 9, 30), date(2024, 10, 25), bp * 0.65),
+                (inst, date(2024, 12, 31), date(2025, 4, 20), bp * 0.95),
+                (inst, date(2025, 9, 30), date(2025, 10, 28), bp * 0.72),
+            ])
+            indc_rows.extend([
+                (inst, date(2025, 9, 30), date(2025, 10, 28), 0.12),
+                (inst, date(2025, 12, 31), date(2026, 1, 13), 0.14),
+            ])
+        _bulk_insert(conn, 'fundamental_income_events', ['instrument_id', 'report_date', 'pub_date', 'net_profit'], inc_rows)
+        _bulk_insert(conn, 'fundamental_balance_events', ['instrument_id', 'report_date', 'pub_date', 'total_assets'], bal_rows)
+        _bulk_insert(conn, 'fundamental_cashflow_events', ['instrument_id', 'report_date', 'pub_date', 'operating_cashflow'], cf_rows)
+        _bulk_insert(conn, 'fundamental_indicator_events', ['instrument_id', 'report_date', 'pub_date', 'roe'], indc_rows)
+
         for tbl in drop_tables:
             conn.execute(f'DROP TABLE IF EXISTS main.{tbl}')
     finally:

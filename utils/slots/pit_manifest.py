@@ -1,0 +1,114 @@
+"""Minimal pure PIT visibility, revision ordering, and grid alignment primitives."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+import re
+
+import pandas as pd
+
+from utils.bars.catalog import identifier
+from utils.slots.datasets import DatasetManifest, DatasetSpec
+
+_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+_GRID_KEYS: tuple[str, ...] = ('instrument_id', 'timestamp_utc', 'session_id')
+
+
+def validate_sql_identifier(name: str, *, field_name: str = 'identifier') -> str:
+    """Validate and quote a single SQL identifier (no schema dots or quotes)."""
+    if not isinstance(name, str) or not _IDENT_RE.fullmatch(name):
+        raise ValueError(f'Invalid SQL {field_name}: {name!r}')
+    return identifier(name)
+
+
+def validate_qualified_table(table: str, *, default_schema: str = 'main') -> tuple[str, str]:
+    """Parse and validate ``table`` or ``schema.table`` into safe ``(schema, table)`` names."""
+    if not isinstance(table, str) or not table or len(parts := table.split('.')) not in (1, 2):
+        raise ValueError(f'Invalid qualified table name: {table!r}')
+    schema, rel = (default_schema, parts[0]) if len(parts) == 1 else (parts[0], parts[1])
+    validate_sql_identifier(schema, field_name='schema')
+    validate_sql_identifier(rel, field_name='table')
+    return schema, rel
+
+
+def validate_manifest_aux_schema(manifest: DatasetManifest, *, expected_slot_id: str | None = None) -> dict[str, DatasetSpec]:
+    """Validate an aux-read DatasetManifest and return ``table -> DatasetSpec`` mapping."""
+    if not isinstance(manifest, DatasetManifest) or manifest.schema_version != 1:
+        raise ValueError('DatasetManifest with schema_version=1 is required')
+    if expected_slot_id is not None and manifest.slot_id != expected_slot_id:
+        raise ValueError(f'Manifest slot_id {manifest.slot_id!r} != expected {expected_slot_id!r}')
+    specs: dict[str, DatasetSpec] = {}
+    for spec in manifest.datasets:
+        if not spec.aux_read:
+            continue
+        if spec.clock is None:
+            raise ValueError(f'Aux dataset {spec.dataset_id!r} missing clock')
+        validate_qualified_table(spec.table)
+        for col in (*spec.clock.columns, *spec.clock.instrument):
+            validate_sql_identifier(col, field_name='clock column')
+        specs[spec.table] = spec
+    return specs
+
+
+def compute_pit_available_at_utc(values: pd.Series, *, clock_kind: str, timezone: str = 'Asia/Shanghai', precise_utc: pd.Series | None = None, column_type: str | None = None) -> pd.Series:
+    """Compute conservative UTC visibility lower-bound (date-precision published -> next-day 00:00 local)."""
+    raw = pd.to_datetime(values, errors='coerce')
+    is_ts = bool(column_type and 'TIMESTAMP' in column_type.upper()) or getattr(raw.dt, 'tz', None) is not None
+    if clock_kind == 'published':
+        avail = raw + pd.Timedelta(days=1) if not is_ts else raw
+        avail = (avail.dt.tz_localize(timezone) if avail.dt.tz is None else avail).dt.tz_convert('UTC')
+    elif clock_kind == 'utc':
+        avail = raw.dt.tz_localize('UTC') if raw.dt.tz is None else raw.dt.tz_convert('UTC')
+    elif clock_kind in ('effective', 'local'):
+        avail = (raw.dt.tz_localize(timezone) if raw.dt.tz is None else raw).dt.tz_convert('UTC')
+    else:
+        raise ValueError(f'Unsupported PIT clock_kind: {clock_kind!r}')
+    avail = avail.astype('datetime64[ns, UTC]')
+    if precise_utc is not None:
+        exact = pd.to_datetime(precise_utc, utc=True, errors='coerce').astype('datetime64[ns, UTC]')
+        avail = exact.where(exact.notna(), avail)
+    return avail
+
+
+def deduplicate_pit_revisions(events: pd.DataFrame, *, key_columns: Sequence[str], available_col: str = 'available_at_utc', revision_columns: Sequence[str] = ()) -> pd.DataFrame:
+    """Deterministically order same-instant revisions and keep the latest record per key."""
+    if events.empty:
+        return events.copy()
+    sort_cols = [*key_columns, available_col, *(c for c in revision_columns if c in events.columns)]
+    return events.sort_values(sort_cols, kind='mergesort', na_position='first').drop_duplicates(subset=list(key_columns), keep='last').reset_index(drop=True)
+
+
+def restore_pit_report_history(events: pd.DataFrame, *, as_of_utc: datetime | pd.Timestamp, key_col: str = 'instrument_id', report_col: str = 'report_date', available_col: str = 'available_at_utc', revision_columns: Sequence[str] = (), timezone: str = 'Asia/Shanghai') -> pd.DataFrame:
+    """Restore each ``(instrument_id, report_date)`` to its latest revision visible at ``as_of_utc``."""
+    cutoff = pd.Timestamp(as_of_utc)
+    if cutoff.tzinfo is None:
+        raise ValueError('as_of_utc must be timezone-aware UTC')
+    cutoff_utc, local_day = cutoff.tz_convert('UTC'), pd.Timestamp(cutoff.tz_convert(timezone).date())
+    if events.empty:
+        return events.copy()
+    avail = pd.to_datetime(events[available_col], utc=True, errors='coerce')
+    report = pd.to_datetime(events[report_col], errors='coerce').dt.normalize()
+    vis = events.loc[avail.notna() & (avail <= cutoff_utc) & report.notna() & (report <= local_day)].copy()
+    if vis.empty:
+        return vis
+    vis[available_col], vis[report_col] = avail.loc[vis.index].astype('datetime64[ns, UTC]'), report.loc[vis.index]
+    return deduplicate_pit_revisions(vis, key_columns=(key_col, report_col), available_col=available_col, revision_columns=revision_columns)
+
+
+def align_pit_events_to_grid(grid: pd.DataFrame, events: pd.DataFrame, *, value_columns: Sequence[str], key_col: str = 'instrument_id', grid_ts_col: str = 'timestamp_utc', available_col: str = 'available_at_utc', revision_columns: Sequence[str] = ()) -> pd.DataFrame:
+    """Backward as-of align PIT events onto ``(instrument_id, timestamp_utc, session_id)`` grid."""
+    out_cols = [*_GRID_KEYS, available_col, *value_columns]
+    empty = lambda: pd.DataFrame({'instrument_id': pd.Series(dtype=object), 'timestamp_utc': pd.DatetimeIndex([], tz='UTC'), 'session_id': pd.Series(dtype=object), available_col: pd.DatetimeIndex([], tz='UTC'), **{c: pd.Series(dtype=float) for c in value_columns}})
+    if grid.empty or events.empty:
+        return empty()
+    left = grid.loc[:, list(_GRID_KEYS)].assign(**{key_col: grid[key_col].astype(object), grid_ts_col: pd.to_datetime(grid[grid_ts_col], utc=True).astype('datetime64[ns, UTC]')})
+    right = events.assign(**{key_col: events[key_col].astype(object), available_col: pd.to_datetime(events[available_col], utc=True, errors='coerce').astype('datetime64[ns, UTC]')})
+    right = right.loc[right[available_col].notna() & right[available_col].le(left[grid_ts_col].max())]
+    if right.empty:
+        return empty()
+    deduped = deduplicate_pit_revisions(right, key_columns=(key_col, available_col), available_col=available_col, revision_columns=revision_columns)
+    merged = pd.merge_asof(left.sort_values([grid_ts_col, key_col], kind='mergesort'), deduped[[key_col, available_col, *value_columns]].sort_values([available_col, key_col], kind='mergesort'), by=key_col, left_on=grid_ts_col, right_on=available_col, direction='backward', allow_exact_matches=True)
+    return merged.loc[merged[available_col].notna(), out_cols].sort_values([key_col, grid_ts_col], kind='mergesort', ignore_index=True)
+
+
+__all__ = ['align_pit_events_to_grid', 'compute_pit_available_at_utc', 'deduplicate_pit_revisions', 'restore_pit_report_history', 'validate_manifest_aux_schema', 'validate_qualified_table', 'validate_sql_identifier']

@@ -39,10 +39,15 @@ class CnEquityBarFeed:
 
     provider_kind, supports_panel_fast_path, supports_prefix_pit_slice = PROVIDER_KIND, False, False
 
-    def __init__(self, connection: duckdb.DuckDBPyConnection, calendar: SessionCalendar, *, adjustment: str = 'dynamic_pit') -> None:
+    @property
+    def supports_raw_plus_dynamic_pit(self) -> bool:
+        return self.adjustment == 'dynamic_pit' and (self.frequency is None or self.frequency.kind != 'week')
+
+    def __init__(self, connection: duckdb.DuckDBPyConnection, calendar: SessionCalendar, *, adjustment: str = 'dynamic_pit', frequency: str | Frequency | None = None) -> None:
         if adjustment not in ('dynamic_pit', 'none'):
             raise ValueError(f'Unsupported adjustment policy for {PROVIDER_KIND}: {adjustment!r}')
         self.connection, self.calendar, self.adjustment = connection, calendar, adjustment
+        self.frequency = self._parse_frequency(frequency) if frequency is not None else None
 
     @property
     def supports_historical_revision(self) -> bool:
@@ -168,6 +173,16 @@ class CnEquityBarFeed:
 
     def read_execution_view(self, instruments: Sequence[str], frequency: str | Frequency, *, start_utc: datetime, end_utc: datetime) -> ExecutionView:
         return ExecutionView(self.read_execution_bars(instruments, frequency, start_utc=start_utc, end_utc=end_utc), PriceScale.RAW)
+
+    def read_raw_signal_bars(self, instruments: Sequence[str], frequency: str | Frequency, *, start_utc: datetime, end_utc: datetime, as_of_utc: datetime) -> pd.DataFrame:
+        ids, (start, end), (as_of, _) = _instrument_ids(instruments), _bounds(start_utc, end_utc), _bounds(as_of_utc, None)
+        if start is None or end is None or as_of is None:
+            raise ValueError('start_utc, end_utc and as_of_utc are required')
+        parsed = self._parse_frequency(frequency)
+        latest = as_of if parsed.kind in ('session', 'week') else as_of - parsed.duration
+        raw = self._query(ids, parsed, start, min(end, latest))
+        tag_price_scale(raw, PriceScale.RAW)
+        return raw
 
     def read_signal_bars(self, instruments: Sequence[str], frequency: str | Frequency, *, start_utc: datetime, end_utc: datetime, as_of_utc: datetime) -> pd.DataFrame:
         ids, (start, end), (as_of, _) = _instrument_ids(instruments), _bounds(start_utc, end_utc), _bounds(as_of_utc, None)
