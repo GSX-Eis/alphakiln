@@ -236,3 +236,72 @@ def test_barra_grouped_default_config_maps_public_example_factors(monkeypatch):
         "momentum": ["DemoMomentum", "signal_0", "signal_1", "signal_2"],
         "intraday": ["signal_3"],
     }
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_nere3289_synthesis_demo_succeeds_without_dcor_in_dry_run_and_real_run(
+    method: str, tmp_path, monkeypatch, capsys,
+):
+    """NERE-3289 C4 (#14): blocking dcor leaves all 7 methods passing in both --dry-run and real run."""
+    import sys
+
+    from tools import demo_cli
+
+    orig_find_spec = demo_cli.find_spec
+    monkeypatch.setattr(demo_cli, "find_spec", lambda name: None if name == "dcor" else orig_find_spec(name))
+    for mod_name in list(sys.modules):
+        if mod_name == "dcor" or mod_name.startswith("dcor.") or mod_name == "factor_synthesis.preselection" or mod_name.startswith("factor_synthesis.preselection."):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setitem(sys.modules, "dcor", None)
+    monkeypatch.setitem(sys.modules, "factor_synthesis.preselection", None)
+
+    dry_target = tmp_path / f"{method}_dry"
+    assert main(["factor-synthesis-demo", "--method", method, "--dry-run", "--output-dir", str(dry_target)]) == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is True and dry_payload["dry_run"] is True
+    assert not dry_target.exists()
+
+    real_target = tmp_path / f"{method}_real"
+    assert main(["factor-synthesis-demo", "--method", method, "--output-dir", str(real_target)]) == 0
+    real_payload = json.loads(capsys.readouterr().out)
+    assert real_payload["ok"] is True and real_payload["method"] == method and real_payload["rows"] > 0
+    assert np.isfinite(pd.read_csv(real_target / "scores.csv").score).all()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("blocked_dep, method, expect_missing", [
+    ("lightgbm", "lightgbm", True),
+    ("lightgbm", "weighted_sum", False),
+    ("lightgbm", "pca", False),
+    ("lightgbm", "lasso", False),
+    ("sklearn", "weighted_sum", True),
+    ("sklearn", "pca", True),
+    ("sklearn", "lasso", True),
+    ("sklearn", "lightgbm", True),
+])
+def test_nere3289_synthesis_demo_dependency_table_matches_runtime(
+    tmp_path, monkeypatch, capsys, dry_run: bool, blocked_dep: str, method: str, expect_missing: bool,
+):
+    """NERE-3289 C4 (#14): --dry-run and real run consistently report missing_optional_dependency per method."""
+    from tools import demo_cli
+
+    orig_find_spec = demo_cli.find_spec
+    monkeypatch.setattr(demo_cli, "find_spec", lambda name: None if name == blocked_dep else orig_find_spec(name))
+
+    target = tmp_path / f"{blocked_dep}_{method}_{int(dry_run)}"
+    argv = ["factor-synthesis-demo", "--method", method, "--output-dir", str(target)]
+    if dry_run:
+        argv.append("--dry-run")
+
+    rc = main(argv)
+    payload = json.loads(capsys.readouterr().out)
+    if expect_missing:
+        assert rc == 1
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "missing_optional_dependency"
+        assert blocked_dep in payload["error"]["message"]
+        assert "[synthesis]" in payload["error"]["fix"]
+        assert not target.exists()
+    else:
+        assert rc == 0
+        assert payload["ok"] is True

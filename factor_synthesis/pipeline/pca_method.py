@@ -111,10 +111,10 @@ def run_pca_synthesis(
         y_filter = forward_returns.loc[common_index]
 
         # Pre-selection based on IC/IR/t-stat (using pluggable strategy)
-        from factor_synthesis.preselection import get_preselection_strategy
-        
         pre_sel_cfg = config.get('pre_selection', {})
         if pre_sel_cfg.get('enabled', False):
+            from factor_synthesis.preselection import get_preselection_strategy
+
             strategy_name = pre_sel_cfg.get('strategy', 'ic_ir')
             strategy = get_preselection_strategy(strategy_name, pre_sel_cfg, logger)
             selected_features = strategy.select(X_filter, y_filter)

@@ -714,3 +714,94 @@ def test_symbolic_mining_default_config_and_null_analysis_config(tmp_path: Path)
         run_symbolic_mining_pipeline(str(default_cfg), novelty_context_path=str(novelty))
     with pytest.raises(ValueError, match="analysis_config"):
         materialize_rerank_candidate(str(default_cfg), run_id="r1", rank=1)
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--horizons", "1,5"),
+        ("--entry-offset-bars", "1"),
+        ("--n-quantiles", "5"),
+        ("--output-dir", "bar_out"),
+        ("--calendar", "XSHG"),
+        ("--view", "ETH"),
+        ("--factors-csv", "factors.csv"),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_nere3289_daily_single_factor_rejects_bar_only_flags(
+    tmp_path: Path, capsys, monkeypatch, flag: str, value: str, dry_run: bool,
+) -> None:
+    """NERE-3289 C2 (#11): legacy daily single-factor-analysis fails closed on 7 Bar/Slot flags."""
+    cfg = tmp_path / "daily.json"
+    cfg.write_text(json.dumps({"database": {"duckdb_path": "unused.duckdb"}}), encoding="utf-8")
+    argv = ["single-factor-analysis", "--config", str(cfg), flag, value]
+    if dry_run:
+        argv.append("--dry-run")
+
+    proc = _run(tmp_path / "harness", *argv, capsys=capsys, monkeypatch=monkeypatch)
+    payload = _payload(proc)
+    assert proc.returncode == 2
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 2
+    assert flag in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("bad_mode", ["invalid", "", "CROSS_SECTIONAL"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_nere3289_daily_single_factor_rejects_invalid_analysis_mode(
+    tmp_path: Path, capsys, monkeypatch, bad_mode: str, dry_run: bool,
+) -> None:
+    """NERE-3289 C2 (#11): legacy daily single-factor-analysis rejects invalid --analysis-mode."""
+    cfg = tmp_path / "daily.json"
+    cfg.write_text(json.dumps({"database": {"duckdb_path": "unused.duckdb"}}), encoding="utf-8")
+    argv = ["single-factor-analysis", "--config", str(cfg), "--analysis-mode", bad_mode]
+    if dry_run:
+        argv.append("--dry-run")
+
+    proc = _run(tmp_path / "harness", *argv, capsys=capsys, monkeypatch=monkeypatch)
+    payload = _payload(proc)
+    assert proc.returncode == 2
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 2
+    assert "--analysis-mode" in payload["error"]["message"]
+
+
+def test_nere3289_daily_single_factor_allows_cross_sectional_and_preserves_bar_route(
+    tmp_path: Path, capsys, monkeypatch,
+) -> None:
+    """NERE-3289 C2 (#11): --analysis-mode cross_sectional passes daily dry-run; Bar route stays intact."""
+    cfg = tmp_path / "daily.json"
+    cfg.write_text(json.dumps({"database": {"duckdb_path": "unused.duckdb"}}), encoding="utf-8")
+    proc_daily = _run(
+        tmp_path / "harness_daily",
+        "single-factor-analysis",
+        "--config",
+        str(cfg),
+        "--analysis-mode",
+        "cross_sectional",
+        "--dry-run",
+        capsys=capsys,
+        monkeypatch=monkeypatch,
+    )
+    payload_daily = _payload(proc_daily)
+    assert proc_daily.returncode == 0
+    assert payload_daily["ok"] is True
+
+    proc_bar = _run(
+        tmp_path / "harness_bar",
+        "single-factor-analysis",
+        "--analysis-mode",
+        "time_series",
+        "--horizons",
+        "1,5",
+        "--view",
+        "ETH",
+        "--dry-run",
+        capsys=capsys,
+        monkeypatch=monkeypatch,
+    )
+    payload_bar = _payload(proc_bar)
+    assert proc_bar.returncode == 0
+    assert payload_bar["ok"] is True
+    assert "tools.agent_harness.time_series_analysis" in payload_bar["command"]["argv"]

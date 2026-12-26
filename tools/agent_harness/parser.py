@@ -100,9 +100,11 @@ def build_parser(
         storage = subparsers.add_parser(name, help='Explicit local Bar storage operation')
         add_common(storage)
         storage.add_argument('--db', required=True, help='Explicit owned DuckDB destination')
-        storage.add_argument('--bucket-strategy', choices=('segment_anchored', 'session_clock', 'session'))
+        if name != 'build-roll-schedule':
+            storage.add_argument('--bucket-strategy', choices=('segment_anchored', 'session_clock', 'session'))
         if name != 'import-bars':
-            storage.add_argument('--instruments', required=name == 'build-bars', help='Comma-separated concrete IDs')
+            if name != 'build-roll-schedule':
+                storage.add_argument('--instruments', required=name == 'build-bars', help='Comma-separated concrete IDs')
             storage.add_argument('--start', required=name in ('build-bars', 'build-roll-schedule'))
             storage.add_argument('--end', required=name in ('build-bars', 'build-roll-schedule'))
         else:

@@ -11,6 +11,16 @@ from tools.agent_harness import _json_io, metrics_parsers, run_result, runner
 from tools.agent_harness.handlers import time_series
 from tools.agent_harness.runner import HarnessResult
 
+_DAILY_UNSUPPORTED_BAR_FLAGS: tuple[tuple[str, str], ...] = (
+    ("horizons", "--horizons"),
+    ("entry_offset_bars", "--entry-offset-bars"),
+    ("n_quantiles", "--n-quantiles"),
+    ("output_dir", "--output-dir"),
+    ("calendar", "--calendar"),
+    ("view", "--view"),
+    ("factors_csv", "--factors-csv"),
+)
+
 
 def _read_analysis_config(path: Path) -> dict:
     """Read a single-factor analysis YAML (schema-validated) or legacy JSON config."""
@@ -60,6 +70,51 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                "--execution-id", execution_id]
     artifacts = runner._common_artifacts(output_dir) + [{"artifact_type": "execution_result", "path": str(result_path)}]
     artifacts.append({"artifact_type": "analysis_output_dir", "path": str(output_dir)})
+
+    unsupported_flags = [
+        flag for attr, flag in _DAILY_UNSUPPORTED_BAR_FLAGS
+        if getattr(args, attr, None) is not None
+    ]
+    analysis_mode = getattr(args, "analysis_mode", None)
+    invalid_mode = analysis_mode is not None and analysis_mode != "cross_sectional"
+    if unsupported_flags or invalid_mode:
+        reasons: list[str] = []
+        if unsupported_flags:
+            reasons.append(
+                f"Legacy daily single-factor-analysis does not support Bar/Slot options "
+                f"{', '.join(unsupported_flags)}; pass --bars-csv, --market-db, --slot, "
+                "--slot-id, --analysis-mode time_series, or a Bar/Slot config (or use "
+                "time-series-analysis), and use --output-root for daily outputs"
+            )
+        if invalid_mode:
+            reasons.append(
+                f"Unsupported --analysis-mode {analysis_mode!r} for single-factor-analysis; "
+                "expected 'cross_sectional' or 'time_series'"
+            )
+        msg = "; ".join(reasons)
+        preflight_artifacts = runner._common_artifacts(output_dir) + [
+            {"artifact_type": "analysis_output_dir", "path": str(output_dir)}
+        ]
+        result = runner._failure_result(
+            action=action,
+            mode="preflight",
+            output_dir=output_dir,
+            run_id=args.run_id,
+            command=command,
+            started_at=started_at,
+            reason="unsupported_daily_arguments",
+            exit_code=runner.EXIT_PRECONDITION,
+            metrics={
+                "error": msg,
+                "failure_reason": "unsupported_daily_arguments",
+                "unsupported_flags": unsupported_flags,
+                "analysis_mode": analysis_mode,
+            },
+            artifacts=preflight_artifacts,
+            stderr_tail=msg,
+        )
+        result.error["message"] = msg
+        return runner._complete_result(result, json_out=args.json_out)
 
     if config_read_error is not None:
         preflight_artifacts = runner._common_artifacts(output_dir) + [
