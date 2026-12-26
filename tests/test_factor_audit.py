@@ -895,6 +895,24 @@ def test_decimal_sql_checks_source_column_with_same_alias(tmp_path: Path) -> Non
     )
 
 
+def test_sql_can_reuse_an_earlier_projection_alias(tmp_path: Path) -> None:
+    """Gate 1 R2 P1: later SELECT projection items may reference an earlier alias in the same SELECT."""
+    import duckdb
+
+    sql = "SELECT close * 1.0 AS px, px + 1 AS adjusted FROM market_bars_1d"
+    with duckdb.connect(":memory:") as db:
+        db.execute("CREATE TABLE market_bars_1d AS SELECT 2 AS close")
+        assert db.execute(sql).fetchall() == [(2, 3)]
+    p = tmp_path / "sample.py"
+    p.write_text(
+        "class Sample(FactorBase):\n    def calculate_factor(self, data):\n"
+        f"        return self.db_connection.execute({sql!r})\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "native", rec
+
+
 @pytest.mark.parametrize(("mutation_line", "call_line"), [
     ("opts['features'].append('equity_valuation_1d.synthetic_missing')", 5),
     ("opts['features'][0] = 'equity_valuation_1d.synthetic_missing'", 5),

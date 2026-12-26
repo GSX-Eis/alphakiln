@@ -348,17 +348,27 @@ def _parse_static_sql(sql: str) -> tuple[list[str], dict[str, list[str]], list[s
         clause_aliases: set[str] = set()
         for item in re.split(r",(?![^()]*\))", clause):
             s = item.strip()
+            item_alias: str | None = None
             if m := _EXPLICIT_ALIAS_RE.search(s):
-                clause_aliases.add(m.group(1).lower())
+                item_alias = m.group(1).lower()
                 expr = s[: m.start()].strip()
             elif (m := _IMPLICIT_ALIAS_RE.match(s)) and m.group(2).upper() not in _SQL_KW and not _NON_ALIAS_END_RE.search(m.group(1).strip()):
-                clause_aliases.add(m.group(2).lower())
+                item_alias = m.group(2).lower()
                 expr = m.group(1).strip()
             else:
                 expr = s
             stripped = _QUAL_COL_RE.sub(" ", _QUAL_STAR_RE.sub(" ", expr)).strip()
             if stripped and stripped != "*":
-                bare_cols.extend(t for t in _IDENT_RE.findall(stripped) if t.upper() not in _SQL_KW and t.lower() not in prior_cte_aliases and t.lower() not in alias_map and t not in bare_cols)
+                bare_cols.extend(
+                    t for t in _IDENT_RE.findall(stripped)
+                    if t.upper() not in _SQL_KW
+                    and t.lower() not in prior_cte_aliases
+                    and t.lower() not in clause_aliases
+                    and t.lower() not in alias_map
+                    and t not in bare_cols
+                )
+            if item_alias is not None:
+                clause_aliases.add(item_alias)
         sel_aliases.update(clause_aliases)
         if ctes:
             prior_cte_aliases.update(clause_aliases)
