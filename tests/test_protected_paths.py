@@ -2986,16 +2986,150 @@ def test_ak1_r2_p0_backfill_downstream_publish_ingest_and_lock_unmount_fail_clos
         assert not res_db.exists()
         return
 
-    # ingest_drops_after_flock_before_open_duckdb: flock acquired while mounted, then drive drops before _open_duckdb.
+    # ingest_drops_after_flock_before_open_duckdb: volume detached/replaced after flock, before _open_duckdb.
+    detached = (tmp_path / "bf_r2_lock_detached").resolve()
     orig_flock = dlock.file_lock.flock
 
-    def _drop_after_flock(fd: int, op: int) -> None:
+    def _swap_after_flock(fd: int, op: int) -> None:
         orig_flock(fd, op)
-        if op & dlock.file_lock.LOCK_EX:
-            mounted["ok"] = False
+        if (op & dlock.file_lock.LOCK_EX) and not detached.exists():
+            fake_vol.rename(detached)
+            fake_vol.mkdir()
 
-    monkeypatch.setattr(dlock.file_lock, "flock", _drop_after_flock)
+    monkeypatch.setattr(dlock.file_lock, "flock", _swap_after_flock)
     with pytest.raises(tsa.BarEvaluationStoreFailure) as exc_info:
         nb.backfill_bar_neutralizations(**bf_kw)
-    assert isinstance(exc_info.value.__cause__, ValueError) and "not mounted" in str(exc_info.value.__cause__)
+    assert isinstance(exc_info.value.__cause__, ValueError) and "identity drifted" in str(exc_info.value.__cause__)
+    # Local replacement directory has zero residue; original detached volume has no DB and retains its lock file.
+    assert not res_db.exists()
+    assert not Path(f"{res_db}.write.lock").exists()
+    assert not res_db.parent.exists()
+    assert list(fake_vol.iterdir()) == []
+    assert not (detached / "res" / "eval.duckdb").exists()
+    assert (detached / "res" / "eval.duckdb.write.lock").is_file()
+
+
+@pytest.mark.parametrize("drop_point", ["before_mkdir", "before_tempdir", "before_replace"])
+def test_ak1_r3_p0_write_evaluation_artifacts_leaf_mount_drop_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_point: str,
+) -> None:
+    """Gate 1 R3 P0-1a: write_evaluation_artifacts enforces mount identity at mkdir, staging, and os.replace."""
+    import pandas as pd
+    from backtest_and_analysis.time_series import artifacts as art_mod
+    from backtest_and_analysis.time_series.contracts import ResultIdentity
+    from backtest_and_analysis.time_series.evaluator import EvaluationResult, RESULT_SCHEMA_VERSION
+    from utils import protected_paths as pp
+
+    fake_vol = (tmp_path / "art_vol").resolve()
+    fake_vol.mkdir()
+    mounted = {"ok": True}
+    monkeypatch.setattr(os.path, "ismount", lambda p: mounted["ok"] and Path(p) == fake_vol)
+    _, mount_id = pp.verify_mount_root(fake_vol)
+
+    ts = pd.Timestamp("2024-01-02T07:00:00Z")
+    ts_exit = pd.Timestamp("2024-01-03T07:00:00Z")
+    labels = pd.DataFrame({
+        "signal_timestamp": pd.DatetimeIndex([ts, ts]),
+        "signal_available_at": pd.DatetimeIndex([ts, ts]),
+        "instrument_id": ["000001.XSHE", "000002.XSHE"],
+        "frequency": ["1d", "1d"],
+        "horizon_bars": [1, 1],
+        "entry_offset_bars": [1, 1],
+        "entry_timestamp": pd.DatetimeIndex([ts, ts]),
+        "exit_bar_timestamp": pd.DatetimeIndex([ts_exit, ts_exit]),
+        "exit_timestamp": pd.DatetimeIndex([ts_exit, ts_exit]),
+        "entry_price": [10.0, 20.0],
+        "exit_price": [10.1, 19.8],
+        "price_change_points": [0.1, -0.2],
+        "return_pct": [1.0, -1.0],
+        "status": ["valid", "valid"],
+        "exclusion_reason": [None, None],
+        "factor_value": [1.0, 2.0],
+    })
+    ev_result = EvaluationResult(
+        analysis_mode="cross_sectional",
+        per_bar_labels=labels,
+        ic_by_horizon=pd.DataFrame({"horizon_bars": [1], "ic": [0.5]}),
+        quantile_stats=pd.DataFrame({"horizon_bars": [1], "quantile": [1], "mean_return": [0.01]}),
+        exclusion_summary={},
+        cross_sections=pd.DataFrame({"timestamp_utc": [ts], "count": [2]}),
+        data_identity={"frequencies": ["1d"], "slot_id": "synthetic"},
+        calendar_identity={"calendar_hash": "c" * 64},
+        ic_inference={},
+    )
+    res_ident = ResultIdentity(
+        config_hash="b" * 64,
+        input_file_hashes={"bars": "a" * 64},
+        calendar_hash="c" * 64,
+        code_version="synthetic",
+        result_schema_version=RESULT_SCHEMA_VERSION,
+    )
+    dest = fake_vol / "pub" / "eval_leaf"
+    detached = (tmp_path / "art_detached").resolve()
+
+    if drop_point == "before_mkdir":
+        mounted["ok"] = False
+    elif drop_point == "before_tempdir":
+        orig_json_val = art_mod._json_value
+
+        def _swap_before_temp(v: Any) -> Any:
+            out = orig_json_val(v)
+            if isinstance(v, dict) and "result_schema_version" in v and not detached.exists():
+                fake_vol.rename(detached)
+                fake_vol.mkdir()
+            return out
+
+        monkeypatch.setattr(art_mod, "_json_value", _swap_before_temp)
+    else:
+        orig_write_text = Path.write_text
+
+        def _swap_before_replace(self: Path, *a: Any, **kw: Any) -> int:
+            written = orig_write_text(self, *a, **kw)
+            if self.name == "summary.json" and not detached.exists():
+                fake_vol.rename(detached)
+                fake_vol.mkdir()
+            return written
+
+        monkeypatch.setattr(Path, "write_text", _swap_before_replace)
+
+    with pytest.raises(ValueError, match="not mounted|identity drifted"):
+        art_mod.write_evaluation_artifacts(
+            ev_result, dest, result_identity=res_ident, config={"k": 1},
+            mount_root=fake_vol, expected_mount_id=mount_id,
+        )
+    assert not dest.exists()
+    assert list(fake_vol.iterdir()) == []
+    if detached.exists():
+        assert not (detached / "pub" / "eval_leaf" / "summary.json").exists()
+
+
+def test_ak1_r3_p0_duckdb_lock_retry_rechecks_mount_before_second_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 1 R3 P0-1b: _retry_on_duckdb_lock re-verifies mount identity before every retry _open_duckdb call."""
+    import duckdb
+    from utils import duckdb_lock as dlock
+    from utils import protected_paths as pp
+
+    fake_vol = (tmp_path / "lock_retry_vol").resolve()
+    fake_vol.mkdir()
+    mounted = {"ok": True}
+    monkeypatch.setattr(os.path, "ismount", lambda p: mounted["ok"] and Path(p) == fake_vol)
+    _, mount_id = pp.verify_mount_root(fake_vol)
+
+    res_db = fake_vol / "res" / "eval.duckdb"
+    open_calls = {"n": 0}
+
+    def _conflict_then_unmount(path: str, *, read_only: bool = False) -> Any:
+        open_calls["n"] += 1
+        mounted["ok"] = False
+        raise duckdb.IOException(f"IO Error: Could not set lock on file {path!r}")
+
+    monkeypatch.setattr(dlock, "_open_duckdb", _conflict_then_unmount)
+    with pytest.raises(ValueError, match="not mounted"):
+        with dlock.acquire_exclusive_write_conn(
+            res_db, retry_interval_sec=0.01, mount_root=fake_vol, expected_mount_id=mount_id,
+        ):
+            pass
+    assert open_calls["n"] == 1
     assert not res_db.exists()

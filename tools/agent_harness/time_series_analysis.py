@@ -449,8 +449,13 @@ def evaluate(config: dict[str, Any], destination: Path | None) -> dict[str, Any]
     return published
 
 
-def publish_evaluation(result: EvaluationResult, config: dict[str, Any], hashes: dict[str, str], destination: Path, *,
-                       diagnostics_report: dict[str, Any] | None = None) -> dict[str, Any]:
+def publish_evaluation(
+    result: EvaluationResult, config: dict[str, Any], hashes: dict[str, str], destination: Path, *,
+    diagnostics_report: dict[str, Any] | None = None,
+    mount_root: str | Path | None = None,
+    expected_mount_id: tuple[int, int] | None = None,
+    protected: Sequence[Path] = (),
+) -> dict[str, Any]:
     from backtest_and_analysis.time_series import (
         RESULT_SCHEMA_VERSION, ResultIdentity, sha256_file, write_evaluation_artifacts,
     )
@@ -465,8 +470,11 @@ def publish_evaluation(result: EvaluationResult, config: dict[str, Any], hashes:
                                             allow_nan=False).encode()).hexdigest(),
         input_file_hashes=hashes, calendar_hash=result.calendar_identity['calendar_hash'],
         code_version=code_version, result_schema_version=RESULT_SCHEMA_VERSION)
-    outputs = write_evaluation_artifacts(result, destination, result_identity=identity, config=config,
-                                         code_version_source=code_version_source, diagnostics_report=diagnostics_report)
+    outputs = write_evaluation_artifacts(
+        result, destination, result_identity=identity, config=config,
+        code_version_source=code_version_source, diagnostics_report=diagnostics_report,
+        mount_root=mount_root, expected_mount_id=expected_mount_id, protected=protected,
+    )
     metrics = json.loads(outputs['summary'].read_text(encoding='utf-8'))
     metrics.pop('config')
     return dict(ok=True, exit_code=0, metrics=metrics,
@@ -855,7 +863,10 @@ def _publish_one_legacy_variant(
             from utils.protected_paths import ensure_anchored_dir, verify_mount_root
             ensure_anchored_dir(destination, protected=protected, label='publication_dir', mount_root=mount_root, expected_mount_id=expected_mount_id)
             verify_mount_root(mount_root, expected_id=expected_mount_id, label='publication_dir')
-        publish_evaluation(result, pub_config, hashes, destination)
+        publish_evaluation(
+            result, pub_config, hashes, destination,
+            mount_root=mount_root, expected_mount_id=expected_mount_id, protected=protected,
+        )
         completed = True
         return result, legacy_out
     except LegacyEvaluationOutputError:

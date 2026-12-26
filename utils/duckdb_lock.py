@@ -315,10 +315,15 @@ def acquire_exclusive_write_conn(
                 pre_open_check(db_path)
             created_db = not db_path.exists()
             remaining_timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+            def _attempt_open_write_conn() -> Any:
+                if mount_root is not None:
+                    verify_mount_root(mount_root, expected_id=expected_mount_id, label="results_db")
+                return _open_duckdb(str(db_path), read_only=False)
+
             conn, connect_stats = _retry_on_duckdb_lock(
                 db_path, access_mode="write", stage="write-connect", run_id=budget_run_id,
                 timeout_sec=remaining_timeout, interval_sec=wait_interval,
-                attempt_fn=lambda: _open_duckdb(str(db_path), read_only=False),
+                attempt_fn=_attempt_open_write_conn,
             )
             retry_count += connect_stats.attempts
             conn.execute("SET memory_limit='3GB'")
