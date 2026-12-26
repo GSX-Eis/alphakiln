@@ -536,7 +536,12 @@ class VectorBTBacktestRunner:
 
         # Align open prices if provided, or read from Slot execution bars if configured
         profile = resolve_slot_backtest_profile(self.slot)
-        explicit_close_slot = bool(self.slot is not None and self.slot.slot_id != "jq_ashare_local" and profile is not None and profile.entry_price_field == "close")
+        explicit_close_slot = bool(
+            self.slot is not None
+            and not self._slot_provider._is_legacy_jq_ashare_slot(self.slot)
+            and profile is not None
+            and profile.entry_price_field == "close"
+        )
         explicit_open_slot = bool(profile is not None and profile.entry_price_field == "open")
         open_aligned = None
         if explicit_close_slot:
@@ -1003,6 +1008,8 @@ class VectorBTBacktestRunner:
         except FuturesExecutionError:
             raise
         except Exception as e:
+            if isinstance(e, ValueError) and self._slot_provider._is_native_cn_equity_slot(self.slot):
+                raise
             self.logger.error(f"[VectorBT] Simulation failed: {e}")
             import traceback
 
@@ -1692,6 +1699,7 @@ class VectorBTBacktestRunner:
         *,
         side: str = "both",
         require_non_st: bool = True,
+        entry_session_ids: Optional[Mapping[str, str]] = None,
     ) -> List[str]:
         """Filter stocks by T-day directional tradeability via ``MicrostructureSlot``."""
         def _on_conn_opened(conn: Any) -> None:
@@ -1706,6 +1714,7 @@ class VectorBTBacktestRunner:
             price_db_conn=self.price_db_conn,
             price_db_path=self.price_db_path,
             exec_price_df=getattr(self, "_active_exec_price_df", None),
+            entry_session_ids=entry_session_ids,
             on_conn_opened=_on_conn_opened,
         )
 

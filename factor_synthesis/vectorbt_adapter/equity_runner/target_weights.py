@@ -1707,6 +1707,9 @@ def compute_target_weights(
 
     sim_cash = float(runner.init_cash)
     sim_positions: Dict[str, float] = {}
+    # Enforce session-scoped T+1 buy lots strictly on native non-legacy A-share slots (preserves jq_ashare_local snapshots & 1d batch path).
+    enforces_t_plus_one = runner._slot_provider._is_native_cn_equity_slot(runner.slot)
+    sim_buy_lots: Dict[str, Dict[str, float]] = {}
     decision_portfolio_values: dict[pd.Timestamp, float] = {}
     pending_sells: set[str] = set()
     pending_sell_since: Dict[str, pd.Timestamp] = {}
@@ -1784,14 +1787,103 @@ def compute_target_weights(
         pending_sells.discard(stock)
         pending_sell_since.pop(stock, None)
 
-    def _closable_for_positions(date_str: str, targets: Iterable[str]) -> set[str]:
+    def _bar_session_id(current_date: Any) -> str:
+        sess_ts = runner._slot_provider.session_date_for_bar(
+            current_date, daily_naive=ctx.is_daily_naive, cal=ctx.market_cal
+        )
+        return pd.Timestamp(sess_ts).strftime("%Y-%m-%d")
+
+    def _earliest_buy_session(stock: str) -> Optional[str]:
+        lots = sim_buy_lots.get(stock)
+        return min(lots) if lots else None
+
+    def _sellable_shares(stock: str, session_id: str) -> float:
+        total = sim_positions.get(stock, 0.0)
+        if total <= 0.0:
+            return 0.0
+        if not enforces_t_plus_one:
+            return total
+        lots = sim_buy_lots.get(stock)
+        if not lots:
+            return total
+        return min(total, sum(qty for sid, qty in lots.items() if sid < session_id))
+
+    def _locked_shares(stock: str, session_id: str) -> float:
+        total = sim_positions.get(stock, 0.0)
+        if total <= 0.0 or not enforces_t_plus_one:
+            return 0.0
+        return max(0.0, total - _sellable_shares(stock, session_id))
+
+    def _record_buy_shares(stock: str, delta_shares: float, session_id: str) -> None:
+        if not enforces_t_plus_one or delta_shares <= 1e-12:
+            return
+        lots = sim_buy_lots.setdefault(stock, {})
+        lots[session_id] = lots.get(session_id, 0.0) + delta_shares
+
+    def _consume_sell_shares(stock: str, sold_shares: float, session_id: str) -> None:
+        if not enforces_t_plus_one or sold_shares <= 1e-12:
+            return
+        lots = sim_buy_lots.get(stock)
+        if not lots:
+            return
+        rem = sold_shares
+        for sid in sorted(lots):
+            if sid >= session_id or rem <= 1e-12:
+                continue
+            take = min(lots[sid], rem)
+            lots[sid] -= take
+            rem -= take
+            if lots[sid] <= 1e-12:
+                del lots[sid]
+        if not lots:
+            sim_buy_lots.pop(stock, None)
+
+    def _filter_tradeable_with_t_plus(
+        date_str: str,
+        instruments: List[str],
+        *,
+        side: str,
+        require_non_st: bool,
+        session_id: Optional[str] = None,
+    ) -> List[str]:
+        if not enforces_t_plus_one or side not in {"sell", "both"}:
+            return runner._filter_tradeable_stocks(
+                date_str, instruments, side=side, require_non_st=require_non_st
+            )
+        entry_map = {
+            s: sid for s in instruments if (sid := _earliest_buy_session(s)) is not None
+        }
+        if not entry_map:
+            return runner._filter_tradeable_stocks(
+                date_str, instruments, side=side, require_non_st=require_non_st
+            )
+        try:
+            return runner._filter_tradeable_stocks(
+                date_str,
+                instruments,
+                side=side,
+                require_non_st=require_non_st,
+                entry_session_ids=entry_map,
+            )
+        except TypeError:
+            # Preserve monkeypatched test doubles that omit entry_session_ids while keeping T+1 guard.
+            allowed = runner._filter_tradeable_stocks(
+                date_str, instruments, side=side, require_non_st=require_non_st
+            )
+            if session_id is None:
+                return allowed
+            return [s for s in allowed if s not in entry_map or entry_map[s] < session_id]
+
+    def _closable_for_positions(
+        date_str: str, targets: Iterable[str], session_id: str
+    ) -> set[str]:
         longs = sorted(s for s in targets if sim_positions.get(s, 0.0) > 0)
         shorts = sorted(s for s in targets if sim_positions.get(s, 0.0) < 0)
         closable: set[str] = set()
         if longs:
             closable.update(
-                runner._filter_tradeable_stocks(
-                    date_str, longs, side="sell", require_non_st=False
+                _filter_tradeable_with_t_plus(
+                    date_str, longs, side="sell", require_non_st=False, session_id=session_id
                 )
             )
         if shorts:
@@ -1829,24 +1921,42 @@ def compute_target_weights(
         target_list = sorted(set(targets))
         if not target_list:
             return
-        closable = _closable_for_positions(date_str, target_list)
+        cur_sid = _bar_session_id(current_date)
+        closable = _closable_for_positions(date_str, target_list, cur_sid)
         for stock in target_list:
             if stock not in sim_positions:
                 continue
             px = execution_price(di, stock)
+            total_shares = sim_positions[stock]
+            if total_shares > 0:
+                sellable_q = _sellable_shares(stock, cur_sid)
+                locked_q = _locked_shares(stock, cur_sid)
+                if stock not in closable or px is None or sellable_q <= 1e-12:
+                    if not retry_only:
+                        _clear_target(di, stock)
+                        block_exit(di, current_date, stock)
+                    continue
+                if locked_q > 1e-12:
+                    sim_cash += sellable_q * px * sell_proceeds_multiplier
+                    sim_positions[stock] = locked_q
+                    _consume_sell_shares(stock, sellable_q, cur_sid)
+                    _set_target(di, stock, locked_q * px, sell_cost_rate_f)
+                    block_exit(di, current_date, stock)
+                    continue
+                sim_positions.pop(stock)
+                sim_buy_lots.pop(stock, None)
+                sim_cash += total_shares * px * sell_proceeds_multiplier
+                _set_target(di, stock, 0.0, sell_cost_rate_f)
+                finish_exit(current_date, stock)
+                continue
             if stock not in closable or px is None:
                 if not retry_only:
                     _clear_target(di, stock)
                     block_exit(di, current_date, stock)
                 continue
             shares = sim_positions.pop(stock)
-            if shares > 0:
-                sim_cash += shares * px * sell_proceeds_multiplier
-                fee = sell_cost_rate_f
-            else:
-                sim_cash += shares * px * buy_cost_multiplier
-                fee = buy_cost_rate_f
-            _set_target(di, stock, 0.0, fee)
+            sim_cash += shares * px * buy_cost_multiplier
+            _set_target(di, stock, 0.0, buy_cost_rate_f)
             finish_exit(current_date, stock)
 
     class _EquityAccountView:
@@ -1909,8 +2019,12 @@ def compute_target_weights(
             side: str,
             require_non_st: bool,
         ) -> List[str]:
-            return runner._filter_tradeable_stocks(
-                date_str, list(instruments), side=side, require_non_st=require_non_st
+            return _filter_tradeable_with_t_plus(
+                date_str,
+                list(instruments),
+                side=side,
+                require_non_st=require_non_st,
+                session_id=_bar_session_id(self._date),
             )
 
         def deployed_capital_for_liquidity(self, exposure: float) -> float:
@@ -1938,8 +2052,9 @@ def compute_target_weights(
             if buy_count <= 0:
                 return 0.0
             projected_cash = sim_cash
+            cur_sid = _bar_session_id(self._date)
             for stock in sorted(executed_sells):
-                shares = sim_positions.get(stock, 0.0)
+                shares = _sellable_shares(stock, cur_sid) if enforces_t_plus_one else sim_positions.get(stock, 0.0)
                 px = execution_price(self._di, stock)
                 if shares > 0 and px is not None:
                     projected_cash += shares * px * sell_proceeds_multiplier
@@ -1996,6 +2111,7 @@ def compute_target_weights(
             continue
 
         if decision.kind == "branch_long_short":
+            cur_sid = _bar_session_id(date)
             for stock in decision.cancelled_exits:
                 cancel_exit(stock)
             for stock in decision.blocked_exits:
@@ -2008,19 +2124,39 @@ def compute_target_weights(
                 if px is None:
                     continue
                 old_shares = sim_positions.get(stock, 0.0)
+                orig_tgt = tgt_val
+                if enforces_t_plus_one and old_shares > 0:
+                    locked_q = _locked_shares(stock, cur_sid)
+                    min_tgt = locked_q * px
+                    if tgt_val < min_tgt - 1e-12:
+                        tgt_val = min_tgt
+                        if abs(tgt_val - old_shares * px) <= 1e-12:
+                            _clear_target(di, stock)
+                            if orig_tgt <= 1e-12:
+                                block_exit(di, date, stock)
+                            continue
                 delta = tgt_val - old_shares * px
                 if abs(delta) > 1e-12:
                     fee_r = ctx.buy_fee_rate if delta > 0.0 else ctx.sell_fee_rate
                     sim_cash -= delta + abs(delta) * fee_r
                 _set_target(di, stock, tgt_val, decision.order_fees.get(stock))
                 if abs(tgt_val) > 1e-12:
-                    sim_positions[stock] = tgt_val / px
+                    new_shares = tgt_val / px
+                    sim_positions[stock] = new_shares
+                    if new_shares > old_shares + 1e-12:
+                        _record_buy_shares(stock, new_shares - max(0.0, old_shares), cur_sid)
+                    elif old_shares > 0 and new_shares < old_shares - 1e-12:
+                        _consume_sell_shares(stock, old_shares - max(0.0, new_shares), cur_sid)
+                    if orig_tgt <= 1e-12 and new_shares > 1e-12:
+                        block_exit(di, date, stock)
                 else:
                     sim_positions.pop(stock, None)
+                    sim_buy_lots.pop(stock, None)
                     finish_exit(date, stock)
             continue
 
         if decision.kind == "branch_overlay":
+            cur_sid = _bar_session_id(date)
             pending_sells.difference_update(decision.cancelled_exits)
             for stock in decision.cancelled_exits:
                 cancel_exit(stock)
@@ -2037,16 +2173,36 @@ def compute_target_weights(
                 px = execution_price(di, stock)
                 if px is None:
                     continue
-                current = sim_positions.get(stock, 0.0) * px
+                old_shares = sim_positions.get(stock, 0.0)
+                orig_target = target
+                if enforces_t_plus_one and old_shares > 0:
+                    locked_q = _locked_shares(stock, cur_sid)
+                    min_target = locked_q * px
+                    if target < min_target - 1e-12:
+                        target = min_target
+                        if abs(target - old_shares * px) <= 1e-12:
+                            _clear_target(di, stock)
+                            if orig_target <= 1e-12:
+                                block_exit(di, date, stock)
+                            continue
+                current = old_shares * px
                 if target < current - 1e-12:
                     sim_cash += (current - target) * sell_proceeds_multiplier
                 elif target > current + 1e-12:
                     sim_cash -= (target - current) * buy_cost_multiplier
                 _set_target(di, stock, target, decision.order_fees.get(stock))
                 if abs(target) > 1e-12:
-                    sim_positions[stock] = target / px
+                    new_shares = target / px
+                    sim_positions[stock] = new_shares
+                    if new_shares > old_shares + 1e-12:
+                        _record_buy_shares(stock, new_shares - max(0.0, old_shares), cur_sid)
+                    elif old_shares > 0 and new_shares < old_shares - 1e-12:
+                        _consume_sell_shares(stock, old_shares - max(0.0, new_shares), cur_sid)
+                    if orig_target <= 1e-12 and new_shares > 1e-12:
+                        block_exit(di, date, stock)
                 else:
                     sim_positions.pop(stock, None)
+                    sim_buy_lots.pop(stock, None)
                     finish_exit(date, stock)
             sim_cash = max(0.0, sim_cash)
             if runner._alignment_writer is not None and decision.snapshot_payload is not None:
@@ -2066,6 +2222,7 @@ def compute_target_weights(
             continue
 
         # branch_topk
+        cur_sid = _bar_session_id(date)
         pending_sells.difference_update(decision.cancelled_exits)
         for stock in decision.cancelled_exits:
             cancel_exit(stock)
@@ -2074,11 +2231,21 @@ def compute_target_weights(
         for stock in sorted(decision.sell_instruments):
             if stock in sim_positions and sim_positions[stock] > 0:
                 sell_price = execution_price(di, stock)
-                if sell_price is None:
+                sellable_q = _sellable_shares(stock, cur_sid)
+                locked_q = _locked_shares(stock, cur_sid)
+                if sell_price is None or sellable_q <= 1e-12:
                     block_exit(di, date, stock)
                     _clear_target(di, stock)
                     continue
+                if locked_q > 1e-12:
+                    sim_cash += sellable_q * sell_price * sell_proceeds_multiplier
+                    sim_positions[stock] = locked_q
+                    _consume_sell_shares(stock, sellable_q, cur_sid)
+                    _set_target(di, stock, locked_q * sell_price, sell_cost_rate_f)
+                    block_exit(di, date, stock)
+                    continue
                 sim_cash += sim_positions.pop(stock) * sell_price * sell_proceeds_multiplier
+                sim_buy_lots.pop(stock, None)
                 _set_target(di, stock, 0.0, sell_cost_rate_f)
                 finish_exit(date, stock)
         for stock in decision.hold_instruments:
@@ -2086,11 +2253,20 @@ def compute_target_weights(
         for stock, target_val in decision.target_values.items():
             if stock in decision.sell_instruments:
                 continue
-            _set_target(di, stock, target_val, buy_cost_rate_f)
             buy_price = execution_price(di, stock)
             if buy_price is not None:
-                sim_positions[stock] = target_val / buy_price
-                sim_cash -= target_val * buy_cost_multiplier
+                old_shares = sim_positions.get(stock, 0.0)
+                new_shares = target_val / buy_price
+                if new_shares > 1e-12:
+                    _set_target(di, stock, target_val, buy_cost_rate_f)
+                    sim_positions[stock] = new_shares
+                    sim_cash -= target_val * buy_cost_multiplier
+                    if new_shares > old_shares + 1e-12:
+                        _record_buy_shares(stock, new_shares - max(0.0, old_shares), cur_sid)
+                elif stock not in sim_positions:
+                    _clear_target(di, stock)
+            else:
+                _set_target(di, stock, target_val, buy_cost_rate_f)
 
         if runner._alignment_writer is not None and decision.snapshot_payload is not None:
             snap = decision.snapshot_payload

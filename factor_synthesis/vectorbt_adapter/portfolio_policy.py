@@ -633,7 +633,8 @@ class SharedPortfolioPolicy:
                 if held_list
                 else set()
             )
-            if runner.enable_tday_filter:
+            enforce_market_orders = runner._slot_provider._is_native_cn_equity_slot(runner.slot)
+            if runner.enable_tday_filter or enforce_market_orders:
                 buyable_open = set(
                     account.filter_tradeable(
                         date_str, order_names, side="buy", require_non_st=True
@@ -1093,9 +1094,9 @@ class SharedPortfolioPolicy:
             stocks_to_buy = ranked_new_targets[:available_slots]
 
         intended_buy_count = len(stocks_to_buy)
+        enforce_market_orders = runner._slot_provider._is_native_cn_equity_slot(runner.slot)
         if (
-            runner.pretrade_fixed_targets
-            and runner.enable_tday_filter
+            ((runner.pretrade_fixed_targets and runner.enable_tday_filter) or enforce_market_orders)
             and stocks_to_buy
         ):
             buyable = set(
