@@ -1,0 +1,14 @@
+schema_version: 1
+price_aliases: {market_bars_1d: 1d, market_bars_5min: 5min, market_bars_15min: 15min, market_bars_30min: 30min, market_bars_60min: 60min, market_bars_1w: 1w}
+price_tables: {1d: market_bars_1d, 5min: market_bars_5min, 15min: market_bars_15min, 30min: market_bars_30min, 60min: market_bars_60min, 1w: market_bars_1w}
+factor_table: equity_valuation_1d
+tables:
+  market_bars_1d: {date_column: timestamp_utc, stock_column: instrument_id, parquet_subdir: market_bars_1d, default_fields: [open, high, low, close, volume, money]}
+  market_bars_5min: {date_column: timestamp_utc, stock_column: instrument_id, parquet_subdir: market_bars_5min, default_fields: [open, high, low, close, volume, money]}
+  market_bars_15min: {date_column: timestamp_utc, stock_column: instrument_id, parquet_subdir: market_bars_15min, default_fields: [open, high, low, close, volume, money]}
+  market_bars_30min: {date_column: timestamp_utc, stock_column: instrument_id, parquet_subdir: market_bars_30min, default_fields: [open, high, low, close, volume, money]}
+  market_bars_60min: {date_column: timestamp_utc, stock_column: instrument_id, parquet_subdir: market_bars_60min, default_fields: [open, high, low, close, volume, money]}
+  market_bars_1w: {date_column: timestamp_utc, stock_column: instrument_id, parquet_subdir: market_bars_1w, default_fields: [open, high, low, close, volume, money]}
+  equity_valuation_1d: {date_column: trade_date, stock_column: instrument_id, parquet_subdir: equity_valuation_1d, default_fields: null}
+  index_constituents_daily: {date_column: trade_date, stock_column: instrument_id, parquet_subdir: index_constituents_daily, default_fields: null}
+index_constituents: {table: index_constituents_daily, index_column: index_code}

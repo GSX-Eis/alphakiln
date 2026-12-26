@@ -252,8 +252,11 @@ def _factor_value_calendar(args: argparse.Namespace) -> tuple[SessionCalendar, d
                     )
                 with connect_read_only(resolved) as connection:
                     calendar = build_slot_from_config(config, connection=connection).calendar
-        default_adjustment = ('dynamic_pit' if provider == 'jq_ashare_local'
-                              else config.bar_feed.options.get('adjustment', 'none'))
+        default_adjustment = (
+            config.bar_feed.options.get('adjustment', 'dynamic_pit')
+            if provider in ('jq_ashare_local', 'cn_equity_bars')
+            else config.bar_feed.options.get('adjustment', 'none')
+        )
     else:
         if config.bar_feed.provider == 'duckdb_table':
             cal_options = config.calendar.options

@@ -1,0 +1,9 @@
+schema_version: 1
+slot_id: cn_equity_bars_1d
+market_domain: cn_equity
+calendar: {provider: cn_equity_bars, options: {calendar_id: XSHG, timezone: Asia/Shanghai}}
+bar_feed: {provider: cn_equity_bars, options: {frequency: 1d, adjustment: dynamic_pit}}
+universe: {provider: cn_equity_bars}
+aux_features: {provider: cn_equity_bars}
+microstructure: {provider: cn_equity_bars}
+execution_profile: {entry_price_field: close, exit_price_field: close, min_entry_offset_bars: 0, exit_adjustment: 0, return_unit: decimal, gap_rule: endpoints_only, boundary_policy: cross_session, allow_short: false, commission_bps: 0.0, sell_tax_bps: 0.0, slippage_bps: 0.0}
