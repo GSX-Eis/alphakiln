@@ -319,7 +319,9 @@ def build_native_daily_wide_panel(factor: FactorBase, data: pd.DataFrame, fields
         end = min(end, pd.Timestamp(max_obs).normalize())
     codes = factor.all_stocks or (sorted(work["code"].dropna().astype(str).unique().tolist()) if not work.empty and "code" in work.columns else None)
     panels, tradable = build_daily_wide_panel(work, fields, calendar=factor.slot.calendar, start_date=start_date or factor.start_date, end_date=end, codes=codes)
-    if factor.stock_pools_by_period is None:
+    if not getattr(factor, "use_dynamic_pool", False):
+        mask = tradable.eq(True)
+    elif factor.stock_pools_by_period is None:
         mask = factor._apply_dynamic_pool_to_factor_df(tradable).eq(True)
     else:
         mask = pd.DataFrame(False, index=tradable.index, columns=tradable.columns)

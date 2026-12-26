@@ -24,8 +24,9 @@ class NativeDailyMomentumFactor(FactorBase):
             return pd.DataFrame(columns=['timestamp_utc', 'instrument_id', 'factor_value'])
         panels, tradable = build_native_daily_wide_panel(self, data, ['close', 'money'])
         close = panels['close'].where(tradable)
-        # Preserve calendar gaps (fill_method=None) so out-of-pool/halted sessions never stitch.
-        mom = np.log(close / close.shift(2)).replace([np.inf, -np.inf], np.nan)
+        # Require 3 consecutive tradable sessions so out-of-pool/halted gaps are never bridged.
+        valid_run = tradable & tradable.shift(1, fill_value=False) & tradable.shift(2, fill_value=False)
+        mom = np.log(close / close.shift(2)).where(valid_run).replace([np.inf, -np.inf], np.nan)
         day_to_ts = pd.Series(data['timestamp_utc'].to_numpy(), index=pd.to_datetime(data['session_id'].to_numpy()).normalize())
         day_to_ts = day_to_ts[~day_to_ts.index.duplicated(keep='first')]
         wide = mom.loc[mom.index.isin(day_to_ts.index)].copy()

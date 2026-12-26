@@ -66,13 +66,16 @@ def _read_analysis_config(path: Path) -> dict:
 def _is_native_cs_slot_request(args: argparse.Namespace, raw_config: dict | None) -> bool:
     """Return True for explicit cross-sectional daily/slot factor analysis (not Bar/TS eval)."""
     cfg = raw_config if isinstance(raw_config, dict) else {}
+    settings = cfg.get("analysis_settings") if isinstance(cfg.get("analysis_settings"), dict) else {}
+    cfg_mode = settings.get("analysis_mode") if settings.get("analysis_mode") is not None else cfg.get("analysis_mode")
+    merged_keys = cfg.keys() | settings.keys()
     if (args.bars_csv is not None or args.analysis_mode == "time_series"
             or getattr(args, "horizons", None) is not None or getattr(args, "output_dir", None) is not None
-            or cfg.get("analysis_mode") == "time_series"
-            or (cfg.keys() & {"bars_csv", "time_series_analysis", "continuous_futures", "factor_store_root", "horizons"})):
+            or cfg_mode == "time_series"
+            or (merged_keys & {"bars_csv", "time_series_analysis", "continuous_futures", "factor_store_root", "horizons"})):
         return False
-    explicit_cs = args.analysis_mode == "cross_sectional" or (args.analysis_mode is None and cfg.get("analysis_mode") == "cross_sectional")
-    has_slot = any(getattr(args, k, None) is not None for k in ("market_db", "slot", "slot_id")) or bool(cfg.keys() & {"slot", "slot_config", "slot_id", "market_db"})
+    explicit_cs = args.analysis_mode == "cross_sectional" or (args.analysis_mode is None and cfg_mode == "cross_sectional")
+    has_slot = any(getattr(args, k, None) is not None for k in ("market_db", "slot", "slot_id")) or bool(merged_keys & {"slot", "slot_config", "slot_id", "market_db"})
     return explicit_cs and has_slot
 
 
@@ -312,7 +315,8 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             ])
     native_slot_meta: dict[str, Any] | None = None
     if native_cs_slot:
-        cfg_dict = raw_config if isinstance(raw_config, dict) else {}
+        raw_dict = raw_config if isinstance(raw_config, dict) else {}
+        cfg_dict = {**raw_dict, **(raw_dict["analysis_settings"] if isinstance(raw_dict.get("analysis_settings"), dict) else {})}
         slot_arg = getattr(args, "slot", None) or cfg_dict.get("slot_config") or cfg_dict.get("slot")
         slot_id = getattr(args, "slot_id", None) or cfg_dict.get("slot_id")
         market_db = getattr(args, "market_db", None) or cfg_dict.get("market_db")

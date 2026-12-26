@@ -1260,7 +1260,7 @@ def test_p0_3_lookahead_factor_rejected_by_verify_factor_causality(
 
 
 def test_p0_4_example_cache_disk_hit_and_invalidation(
-    base_mini_db: Path, base_calendar, tmp_path: Path,
+    base_mini_db: Path, base_calendar, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dataclasses import replace
     from examples.cn_equity_bars import NativeDailyMomentumFactor, NativeEarningsYieldTTMFactor
@@ -1287,6 +1287,16 @@ def test_p0_4_example_cache_disk_hit_and_invalidation(
 
         k_base = _key_for(slot)
         assert k_base is not None and k_base.startswith('factor-v5-')
+        # Mutating reader source (slots/cn_equity_bars/feed.py) invalidates the real calculation cache key.
+        feed = (ROOT / 'slots/cn_equity_bars/feed.py').resolve()
+        read_bytes = Path.read_bytes
+        with monkeypatch.context() as mp:
+            def read_changed_source(path):
+                data = read_bytes(path)
+                return data + b'\n# cache invalidation probe\n' if path.resolve() == feed else data
+            mp.setattr(Path, 'read_bytes', read_changed_source)
+            changed = _key_for(slot)
+            assert changed is not None and changed != k_base
         assert _key_for(replace(slot, slot_config_hash='0' * 64)) != k_base
         alt_profile = make_cn_equity_bars_profile(db_id='cn_equity_jq_20y_v2')
         assert _key_for(replace(slot, market_db_profile=alt_profile, slot_data_fingerprint=None)) != k_base
@@ -1300,4 +1310,73 @@ def test_p0_4_example_cache_disk_hit_and_invalidation(
         f_ep._slot_pit_financial_events = {'fundamental_income_events': pd.DataFrame({'net_profit': [99.0]})}
         k_ev2 = f_ep._get_cache_key(raw)
         assert k_ev1 != k_ev2
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P0/P1 regression tests (NERE-3344 / AK-3b-2b)
+# ---------------------------------------------------------------------------
+def test_native_momentum_reentry_and_materialize_union(base_mini_db: Path) -> None:
+    from examples.cn_equity_bars import NativeDailyMomentumFactor
+
+    a, b = '000001.XSHE', '600000.XSHG'
+    pools = {'2026-01-05': [a, b], '2026-01-06': [b], '2026-01-08': [a, b]}
+    with _open_ro(base_mini_db) as conn:
+        slot = build_slot_from_config(CFG_DIR / 'slots/01_daily.yaml', connection=conn)
+        opts = dict(slot=slot, data_frequency='1d', output_frequency='1d',
+                    analysis_mode='cross_sectional', slot_execution_mode='pit_replay')
+        factor = NativeDailyMomentumFactor(
+            None, 'dynamic', '2026-01-05', '2026-01-09',
+            use_dynamic_pool=True, monthly_stock_pools=pools, **opts)
+        fixed = NativeDailyMomentumFactor(
+            None, 'fixed', '2026-01-05', '2026-01-09', stock_pool=[a, b], **opts)
+        filtered = factor.get_factor_values()
+        union = factor.get_factor_values_unfiltered_chunked(0)
+        expected = fixed.get_factor_values()
+    reentry = pd.Timestamp('2026-01-08 07:00Z')
+    assert pd.isna(filtered.loc[reentry, a])
+    assert np.isfinite(expected.iloc[-1][a])
+    pd.testing.assert_frame_equal(union.sort_index(axis=1), expected.sort_index(axis=1))
+
+
+def test_native_rollup_retains_intraday_grid(base_mini_db: Path) -> None:
+    from examples.cn_equity_bars import NativeIntradayVwapGapFactor
+
+    with _open_ro(base_mini_db) as conn:
+        slot = build_slot_from_config(CFG_DIR / 'slots/02_5min.yaml', connection=conn)
+        factor = NativeIntradayVwapGapFactor(
+            None, 'vwap', '2026-01-05', '2026-01-08', stock_pool=['000001.XSHE'],
+            slot=slot, data_frequency='5min', output_frequency='1d',
+            analysis_mode='cross_sectional', slot_execution_mode='pit_replay')
+        values = factor.get_factor_values()
+        counts = factor.market_bar_grid.groupby('session_id').size().to_dict()
+    assert values.index.strftime('%Y-%m-%d').tolist() == ['2026-01-05', '2026-01-06', '2026-01-08']
+    assert counts == {day: 48 for day in values.index.strftime('%Y-%m-%d')}
+
+
+def test_static_native_factors_receive_declared_slot(base_mini_db: Path) -> None:
+    from run_analysis_main import _load_static_factors
+
+    with _open_ro(base_mini_db) as conn:
+        slot = build_slot_from_config(CFG_DIR / 'slots/01_daily.yaml', connection=conn)
+        cfg = dict(
+            _slot=slot, analysis_mode='cross_sectional',
+            factor_file=str(ROOT / 'examples/cn_equity_bars/daily_momentum.py'),
+            start_date='2026-01-05', end_date='2026-01-09', code_list=['000001.XSHE'],
+        )
+        _, factors, _ = _load_static_factors(cfg, conn, {'errors': []}, lambda *_: {})
+        assert len(factors) == 1
+        assert factors[0].slot is slot
+        assert factors[0].analysis_mode == 'cross_sectional'
+
+
+def test_native_cs_routing_reads_nested_analysis_mode() -> None:
+    from argparse import Namespace
+    from tools.agent_harness.handlers.analysis import _is_native_cs_slot_request
+
+    args = Namespace(analysis_mode=None, bars_csv=None, market_db='cn_equity_jq_20y_v1',
+                     slot='config/markets/cn_equity_bars_v1/slots/01_daily.yaml',
+                     materialize_only=True)
+    assert _is_native_cs_slot_request(args, {
+        'analysis_settings': {'analysis_mode': 'cross_sectional'},
+    })
 

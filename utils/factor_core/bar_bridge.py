@@ -336,8 +336,10 @@ def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, re
                             try: raw_no = raw.copy(deep=False)
                             finally: raw.attrs = ra
                         else: raw_no = raw
-                        t_ns_arr = replay_mod.utc_ns(take['timestamp_utc'])
-                        if len(t_ns_arr) and (t_ns_arr == t_ns_arr[0]).all():
+                        if bar and _session_rollup(self) and 'session_id' in target.columns and 'session_id' in clock.columns:
+                            rem_keys = clock.merge(target[['instrument_id', 'session_id']].drop_duplicates(), on=['instrument_id', 'session_id'], how='inner')[_BAR_KEYS]
+                            d_row = rem_keys.merge(raw_no, on=_BAR_KEYS, validate='one_to_one')
+                        elif len(t_ns_arr := replay_mod.utc_ns(take['timestamp_utc'])) and (t_ns_arr == t_ns_arr[0]).all():
                             raw_t = raw_no.iloc[np.flatnonzero(replay_mod.utc_ns(raw_no['timestamp_utc']) == int(t_ns_arr[0]))].copy(deep=False)
                             t_inst, r_inst = take['instrument_id'].to_numpy(), raw_t['instrument_id'].to_numpy()
                             if len(t_inst) == 1: d_row = raw_t.iloc[np.flatnonzero(r_inst == t_inst[0])].copy(deep=False)

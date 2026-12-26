@@ -418,22 +418,42 @@ def _load_static_factors(
     execution: Dict[str, Any],
     report_item: Any,
 ) -> tuple[List[type], List[Any], Dict[int, dict]]:
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+
+    native_slot = config.get('_slot')
+    is_native_slot = native_slot is not None and not uses_legacy_panel_adapter(native_slot)
+    feed_freq = getattr(native_slot.bar_feed, "frequency", None) if is_native_slot else None
     data_options = {key: config[key] for key in (
         'duckdb_path', 'parquet_dir', 'data_config_path', 'source_policy',
         'use_duckdb_cache', 'duckdb_cache_size_mb',
-    ) if config.get(key) is not None}
+    ) if config.get(key) is not None} if not is_native_slot else {}
+
+    def _native_opts(cls: type) -> Dict[str, Any]:
+        return {
+            'slot': native_slot, 'slot_config_hash': getattr(native_slot, 'slot_config_hash', None),
+            'analysis_mode': config.get('analysis_mode') or 'cross_sectional',
+            'data_frequency': getattr(cls, 'DATA_FREQUENCY', None) or config.get('_slot_bar_frequency') or (feed_freq.canonical if feed_freq is not None else None) or config.get('data_frequency') or '1d',
+            'output_frequency': getattr(cls, 'OUTPUT_FREQUENCY', None) or config.get('output_frequency') or '1d',
+        }
+
     if config.get('factor_file'):
         static_classes = FactorLoader.load_factor_class_from_file(config['factor_file'], config.get('factor_class'))
-        batch_load = lambda: FactorLoader.load_factor_from_file(
+        legacy_load = lambda: FactorLoader.load_factor_from_file(
             config['factor_file'], engine, config['start_date'], config['end_date'], config['code_list'],
             config.get('cache_dir'), config.get('factor_class'), **data_options,
         )
     else:
         static_classes = FactorLoader.load_factor_classes(config['factor_dir'])
-        batch_load = lambda: FactorLoader.load_all_factors(
+        legacy_load = lambda: FactorLoader.load_all_factors(
             config['factor_dir'], engine, config['start_date'], config['end_date'], config['code_list'],
             config.get('cache_dir'), **data_options,
         )
+    batch_load = (lambda: [
+        FactorLoader.load_factor_from_file(
+            config.get('factor_file') or inspect.getfile(cls), None, config['start_date'], config['end_date'],
+            config['code_list'], config.get('cache_dir'), class_name=cls.__name__, **_native_opts(cls),
+        )[0] for cls in static_classes
+    ]) if is_native_slot else legacy_load
     if not static_classes:
         raise RuntimeError("no factors loaded")
     execution['expected'] = len(static_classes)
@@ -446,9 +466,10 @@ def _load_static_factors(
         for cls in static_classes:
             item = report_item(cls, None)
             try:
+                opts = _native_opts(cls) if is_native_slot else data_options
                 factor_obj = FactorLoader.load_factor_from_file(
-                    inspect.getfile(cls), engine, config['start_date'], config['end_date'], config['code_list'],
-                    config.get('cache_dir'), class_name=cls.__name__, **data_options,
+                    inspect.getfile(cls), None if is_native_slot else engine, config['start_date'], config['end_date'], config['code_list'],
+                    config.get('cache_dir'), class_name=cls.__name__, **opts,
                 )[0]
                 factors.append(factor_obj); factor_items[id(factor_obj)] = item
             except Exception as exc:
@@ -506,14 +527,17 @@ def _run_static_pool_mode(
     logger.info("使用静态股票池模式")
     static_classes, factors, factor_items = _load_static_factors(config, engine, execution, report_item)
 
-    shared_context = _init_batch_context(config, factors, price_fetcher, _resources)
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+
+    is_native_slot = config.get('_slot') is not None and not uses_legacy_panel_adapter(config.get('_slot'))
+    shared_context = None if is_native_slot else _init_batch_context(config, factors, price_fetcher, _resources)
     if shared_context is not None:
         for factor in factors:
             factor._batch_shared_data = shared_context
 
     forward_returns = _precompute_static_forward_returns(config, factors, price_fetcher, runner, shared_context)
 
-    resolved_workers = resolve_max_workers(config)
+    resolved_workers = 1 if is_native_slot else resolve_max_workers(config)
     static_tasks: List[Dict[str, Any]] = []
     for idx, factor in enumerate(factors):
         cls = type(factor)
