@@ -1811,6 +1811,41 @@ def test_legacy_intraday_sum_cache_is_recomputed(tmp_path, monkeypatch):
     assert panel_before is not None and panel_legacy is not None and panel_before != panel_legacy
 
 
+@pytest.mark.parametrize("cache_subdir", ["year=2024", "code=A"])
+def test_symbolic_panel_cache_hive_named_dir_cold_warm_parity_nere3285(tmp_path, monkeypatch, cache_subdir):
+    """NERE-3285 (CB-G2-3): Hive-style cache_dir names (year=2024, code=A) never pollute columns or raise ArrowTypeError."""
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.trading_calendar import TradingCalendar
+
+    monkeypatch.setattr(loader, "binding_contract", lambda: {})
+    dates = pd.date_range("2024-01-02", periods=3)
+    db = tmp_path / "prices.duckdb"
+    _write_daily_db(db, pd.DataFrame({
+        "stock_code": ["A"] * 3, "date": dates,
+        "open": [10., 11., 12.], "high": [10., 11., 12.], "low": [10., 11., 12.],
+        "close": [10., 11., 12.], "volume": [1000.] * 3,
+        "money": [10000., 11000., 12000.], "factor": [1.] * 3,
+    }))
+    cal = TradingCalendar(dates, "2024-01-02", "2024-01-04", "HIVE_GUARD")
+    rt = {
+        "duckdb_path": str(db),
+        "cache_dir": str(tmp_path / cache_subdir),
+        "start_date": "2024-01-02",
+        "end_date": "2024-01-04",
+        "code_list": ["A"],
+        "trading_calendar": cal,
+    }
+    ctx = AnalysisContext("synthetic.json", {"pit_adjustment": {"enabled": True}}, {}, {}, {}, rt)
+    cfg = {"features": {"daily_price_fields": ["close"]}, "label": {"target_period": 1}}
+    cold = loader.build_training_panel(cfg, ctx, drop_missing_labels=False)
+
+    monkeypatch.setattr(loader, "load_daily_price_panel", lambda *_a, **_kw: pytest.fail("expected Parquet cache hit"))
+    warm = loader.build_training_panel(cfg, ctx, drop_missing_labels=False)
+    pd.testing.assert_frame_equal(warm, cold, check_exact=True, check_index_type=True)
+    assert list(warm.columns) == list(cold.columns)
+    assert "year" not in warm.columns
+
+
 
 
 

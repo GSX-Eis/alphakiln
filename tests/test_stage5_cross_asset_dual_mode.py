@@ -420,28 +420,25 @@ def test_factor_base_export_preserves_signal_completeness_in_cli(conn, monkeypat
     assert replay.loc[replay_times.eq(next_signal), 'status'].tolist() == ['valid', 'valid']
 
 
-def test_evaluate_bar_factor_cold_process_no_import_side_effects(conn):
+def test_evaluate_bar_factor_cold_process_no_import_side_effects():
+    """NERE-3285 (CB-G2-1): lightweight (<2s) cold-import boundary and explicit-evaluator DI contract."""
     import os
     import subprocess
     import sys
     from pathlib import Path
-    from backtest_and_analysis.time_series import evaluator as ts_evaluator
 
     root = Path(__file__).resolve().parents[1]
     cold_script = """
-import sys, duckdb, numpy as np, pandas as pd
+import sys, duckdb
 import utils.factor_base as fb
 from utils.factor_core import bar_bridge
-from utils.session_calendar import SessionCalendar
-from data_pipeline.loaders.market_bar_importer import import_market_bars
-from market_db_samples import declare_equity_bars
 
 assert 'slots' not in sys.modules
 assert 'backtest_and_analysis' not in sys.modules
 assert not hasattr(bar_bridge, '_BAR_FACTOR_EVALUATOR')
 assert not hasattr(bar_bridge, 'register_bar_factor_evaluator')
 
-# Gate 1 R1 P0-1: cold-process FactorBase default A-share slot works without pre-importing slots or evaluator.
+# Cold-process FactorBase default A-share slot works without pre-importing slots or evaluator.
 with duckdb.connect(':memory:') as default_db:
     default_factor = fb.FactorBase(
         default_db, 'cold_default', '2026-01-05', '2026-01-06',
@@ -450,9 +447,53 @@ with duckdb.connect(':memory:') as default_db:
     try:
         assert default_factor.slot_id == 'jq_ashare_local'
         assert 'slots' not in sys.modules
-        assert 'backtest_and_analysis.time_series.evaluator' not in sys.modules
+        assert 'backtest_and_analysis' not in sys.modules
     finally:
         default_factor.close()
+
+    # Calling FactorBase.evaluate_bar_factor without an explicit evaluator fails cleanly without pulling high packages.
+    minute_factor = fb.FactorBase(
+        default_db, 'cold_5m', '2026-01-05', '2026-01-05',
+        stock_pool=['000001.XSHG'], data_bindings={},
+        data_frequency='5min', analysis_mode='time_series',
+        label_config={'horizons': [1]},
+    )
+    try:
+        assert minute_factor.slot_id == 'jq_ashare_local'
+        assert 'slots' not in sys.modules
+        assert 'backtest_and_analysis' not in sys.modules
+        try:
+            minute_factor.evaluate_bar_factor()
+        except RuntimeError as exc:
+            assert 'evaluate_bar_factor' in str(exc)
+        else:
+            raise AssertionError('Expected RuntimeError without explicit evaluator')
+        assert 'backtest_and_analysis' not in sys.modules
+    finally:
+        minute_factor.close()
+"""
+    env = {**os.environ, 'PYTHONPATH': f"{root / 'tests'}{os.pathsep}{root}"}
+    subprocess.run([sys.executable, '-c', cold_script], cwd=root, env=env, check=True, timeout=30)
+
+
+@pytest.mark.slow
+def test_evaluate_bar_factor_cold_process_full_db_dual_path(conn):
+    """Heavy cold-process + full NQ 1min dual-path evaluation parity (Tier 2/3 slow suite)."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from backtest_and_analysis.time_series import evaluator as ts_evaluator
+
+    root = Path(__file__).resolve().parents[1]
+    cold_script = """
+import duckdb, numpy as np, pandas as pd
+import utils.factor_base as fb
+from utils.session_calendar import SessionCalendar
+from data_pipeline.loaders.market_bar_importer import import_market_bars
+from market_db_samples import declare_equity_bars
+from backtest_and_analysis.time_series import evaluate_bar_factor
+from backtest_and_analysis.time_series.evaluator import _evaluate_bar_factor_snapshot
 
 cal = SessionCalendar('XSHG', '2026-01-05', '2026-01-06')
 times = cal.expected_bar_opens('2026-01-05', '5min')
@@ -479,20 +520,6 @@ with duckdb.connect(':memory:') as c:
     item = ColdFactor(c, 'cold_5m', '2026-01-05', '2026-01-05', stock_pool=['000001.XSHG'],
                       data_bindings={}, data_frequency='5min', analysis_mode='time_series',
                       label_config={'horizons': [1]})
-    assert item.slot_id == 'jq_ashare_local'
-    assert 'slots' not in sys.modules
-    assert 'backtest_and_analysis' not in sys.modules
-    # Calling FactorBase.evaluate_bar_factor without an explicit evaluator fails cleanly without pulling high packages.
-    try:
-        item.evaluate_bar_factor()
-    except RuntimeError as exc:
-        assert 'evaluate_bar_factor' in str(exc)
-    else:
-        raise AssertionError('Expected RuntimeError without explicit evaluator')
-    assert 'backtest_and_analysis' not in sys.modules
-
-    from backtest_and_analysis.time_series import evaluate_bar_factor
-    from backtest_and_analysis.time_series.evaluator import _evaluate_bar_factor_snapshot
     res = evaluate_bar_factor(item)
     res_di = item.evaluate_bar_factor(evaluator=_evaluate_bar_factor_snapshot)
     pd.testing.assert_frame_equal(res.per_bar_labels, res_di.per_bar_labels)

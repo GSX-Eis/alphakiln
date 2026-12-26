@@ -151,7 +151,7 @@ def _load_overrides_yaml(resolved: Path) -> tuple[dict[str, object], bytes]:
     except ConfigError as exc:
         raise ValueError(f'Invalid calendar overrides YAML ({exc})') from exc
     CalendarOverridesConfig.model_validate(spec)
-    # Keep legacy indent=2 JSON bytes for YAML overrides so historical calendar_hash stays unchanged.
+    # Serialize YAML overrides as canonical indent=2 JSON bytes for deterministic overrides_sha256 in calendar_hash.
     return spec, (json.dumps(spec, indent=2) + '\n').encode('utf-8')
 
 

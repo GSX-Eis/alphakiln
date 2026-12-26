@@ -137,7 +137,7 @@ Ingestion accepts only published `bar_evaluation.v2` artifacts. Before writing, 
 2. Run migration on the explicitly specified existing database or a working copy of it:
 
    ```bash
-   python -c 'import sys; from utils.bar_evaluation_store import migrate_bar_evaluation_db; migrate_bar_evaluation_db(sys.argv[1])' work/bar-evaluation/results.duckdb
+   python -c 'import sys; from backtest_and_analysis.bar_evaluation import migrate_bar_evaluation_db; migrate_bar_evaluation_db(sys.argv[1])' work/bar-evaluation/results.duckdb
    ```
 
 3. Verify historical identities and rows with `read-bar-evaluations`, verify with `monitor-refresh` that `bar_evaluation_split_metrics` exists, and confirm newly added columns on legacy runs are `null`. Resume v2 writes after verification.

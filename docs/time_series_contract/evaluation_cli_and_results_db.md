@@ -317,7 +317,7 @@ CLI 的 `config_hash` 绑定合并命令行覆盖后的配置，递归排序、�
 2. 在显式指定的现有库或其工作副本上执行迁移。
 
    ```bash
-   python -c 'import sys; from utils.bar_evaluation import migrate_bar_evaluation_db; migrate_bar_evaluation_db(sys.argv[1])' work/bar-evaluation/results.duckdb
+   python -c 'import sys; from backtest_and_analysis.bar_evaluation import migrate_bar_evaluation_db; migrate_bar_evaluation_db(sys.argv[1])' work/bar-evaluation/results.duckdb
    ```
 
 3. 用 `read-bar-evaluations` 复核历史 identity 和行，用 `monitor-refresh` 检查

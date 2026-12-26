@@ -158,8 +158,9 @@ def write_parquet_frame(
 
 
 def read_parquet_frame(path: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Read a Parquet DataFrame and restore embedded JSON attrs/index metadata."""
-    table = pq.read_table(path)
+    """Read a single Parquet DataFrame without Hive partition discovery and restore embedded metadata."""
+    with pq.ParquetFile(path) as reader:
+        table = reader.read()
     df = table.to_pandas()
     raw_meta = (table.schema.metadata or {}).get(_META_KEY)
     if not raw_meta:

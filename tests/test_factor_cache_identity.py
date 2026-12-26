@@ -712,3 +712,41 @@ def test_parquet_cache_zero_pkl_preserves_attrs_multiindex_nan_and_ignores_legac
         assert not list(tmp_path.glob("*.pkl"))
     finally:
         item._duckdb_adapter.close()
+
+
+def test_cache_folder_never_adds_assets(tmp_path):
+    """NERE-3285 (CB-G2-3): Hive-style cache folder names must never inject ghost asset columns."""
+    db = tmp_path / "prices.duckdb"
+    make_store(db, 1)
+    CALLS.clear()
+    item = factor(db, tmp_path / "year=2024", pit_enabled=False)
+    try:
+        cold = item.get_factor_values()
+        warm = item.get_factor_values()
+        assert len(CALLS) == 1
+        pd.testing.assert_frame_equal(warm, cold, check_exact=True)
+    finally:
+        item._duckdb_adapter.close()
+
+
+@pytest.mark.parametrize("cache_subdir", ["year=2024", "code=A"])
+def test_parquet_cache_single_file_read_bypasses_hive_dataset(tmp_path, monkeypatch, cache_subdir):
+    """NERE-3285 (CB-G2-3): read_parquet_frame reads a single Parquet file without dataset Hive discovery."""
+    expected = pd.DataFrame(
+        {"code": ["A", "B"], "val": [1.5, 2.5]},
+        index=pd.date_range("2024-01-02", periods=2, name="date"),
+    )
+    expected.attrs["source"] = "hive-guard"
+    target = tmp_path / cache_subdir / "frame.parquet"
+    parquet_cache.write_parquet_frame(expected, target, extra_meta={"tag": cache_subdir})
+
+    def forbid_dataset_api(*args, **kwargs):
+        raise AssertionError("single-file cache read must not invoke dataset/Hive API")
+
+    monkeypatch.setattr(parquet_cache.pq, "read_table", forbid_dataset_api)
+    monkeypatch.setattr(parquet_cache.pq, "ParquetDataset", forbid_dataset_api)
+    loaded, extra = parquet_cache.read_parquet_frame(target)
+    pd.testing.assert_frame_equal(loaded, expected, check_exact=True)
+    assert list(loaded.columns) == list(expected.columns)
+    assert loaded.attrs == expected.attrs
+    assert extra == {"tag": cache_subdir}

@@ -168,3 +168,36 @@ def test_ci_and_publish_workflow_engineering_contracts() -> None:
     assert "actions/download-artifact@v8" in publish_text
     assert "actions/upload-artifact@v4" not in publish_text
     assert "actions/download-artifact@v4" not in publish_text
+
+
+def test_time_series_and_calendar_doc_public_entry_contracts() -> None:
+    """NERE-3285 (CB-G2-4): public minute evaluation, DB migration, and calendar_hash docs match live symbols."""
+    from backtest_and_analysis.bar_evaluation import migrate_bar_evaluation_db
+    from backtest_and_analysis.time_series import evaluate_bar_factor
+
+    assert callable(evaluate_bar_factor)
+    assert callable(migrate_bar_evaluation_db)
+
+    for rel in (
+        "docs/time_series_contract/factor_base_and_pit.md",
+        "docs/time_series_contract/factor_base_and_pit.en.md",
+    ):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "from backtest_and_analysis.time_series import evaluate_bar_factor" in text, rel
+        assert "evaluate_bar_factor(factor, n_quantiles=5)" in text, rel
+        assert "factor.evaluate_bar_factor(n_quantiles=5)" not in text, rel
+
+    for rel in (
+        "docs/time_series_contract/evaluation_cli_and_results_db.md",
+        "docs/time_series_contract/evaluation_cli_and_results_db.en.md",
+    ):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "from backtest_and_analysis.bar_evaluation import migrate_bar_evaluation_db" in text, rel
+        assert "utils.bar_evaluation" not in text, rel
+        assert "utils.bar_evaluation_store" not in text, rel
+
+    for rel in ("docs/TRADING_CALENDAR.md", "docs/TRADING_CALENDAR.en.md"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "tzdata" not in text, rel
+        assert "preserve Stage 2 identities" not in text, rel
+        assert "保持阶段 2 身份" not in text, rel
