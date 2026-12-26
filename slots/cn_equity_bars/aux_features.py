@@ -12,11 +12,12 @@ from utils.data_store import trusted_framework_db_read
 from utils.session_calendar import SessionCalendar
 from utils.slots.datasets import DatasetClock, DatasetManifest, resolve_slot_dataset_manifest
 from utils.slots.pit_manifest import (
-    align_pit_events_to_grid, compute_pit_available_at_utc, restore_pit_report_history,
+    align_pit_events_to_grid, compute_pit_available_at_utc, deduplicate_pit_revisions, restore_pit_report_history,
     validate_manifest_aux_schema, validate_qualified_table, validate_sql_identifier,
 )
 
-from .native_schema import BAR_KEYS, MissingNativeFieldError, PROVIDER_KIND, TIMEZONE
+from .calendar import load_cn_equity_calendar
+from .native_schema import BAR_KEYS, MissingNativeFieldError, PROVIDER_KIND, TIMEZONE, table_date_coverage
 
 _RESERVED = frozenset({*BAR_KEYS, 'available_at_utc'})
 
@@ -42,6 +43,23 @@ class CnEquityAuxFeatures:
         self.connection, self.calendar = connection, calendar
         self.manifest = manifest or resolve_slot_dataset_manifest(PROVIDER_KIND, repo_root=repo_root)
         self._aux_specs = validate_manifest_aux_schema(self.manifest, expected_slot_id=PROVIDER_KIND)
+        self._wide_calendar: SessionCalendar | None = None
+
+    def _session_close_map(self, obs_days: pd.Series) -> dict[str, pd.Timestamp]:
+        lo, hi = obs_days.min(), obs_days.max()
+        if pd.isna(lo) or pd.isna(hi):
+            return {}
+        cal = self.calendar
+        if lo < cal.start or hi > cal.end:
+            if self._wide_calendar is None:
+                c_lo, c_hi = table_date_coverage(self.connection, 'ref_trading_calendar', field='trade_date')
+                self._wide_calendar = load_cn_equity_calendar(self.connection, start=c_lo, end=c_hi, calendar_id=cal.calendar_id)
+            cal = self._wide_calendar
+        lo_c, hi_c = max(lo, cal.start), min(hi, cal.end)
+        if lo_c > hi_c:
+            return {}
+        closes = cal.bar_grid('1d', lo_c, hi_c)
+        return dict(zip(closes['session_id'], pd.to_datetime(closes['timestamp_utc'], utc=True)))
 
     @property
     def manifest_hash(self) -> str:
@@ -66,21 +84,24 @@ class CnEquityAuxFeatures:
         if key_col is None or clock_col not in cols or missing:
             raise MissingNativeFieldError(missing[0] if missing else clock_col, table=table, reason='columns_missing')
         rev_cols = [c for c in ('report_date', 'pub_date', 'announced_at_utc', 'data_version', 'source') if c in cols]
-        extras = [c for c in dict.fromkeys((*extra_cols, *(['announced_at_utc'] if 'announced_at_utc' in cols and clock.kind == 'published' else ()), *rev_cols)) if c not in fields.values()]
-        sel = [f'{validate_sql_identifier(key_col)} AS instrument_id', f'{validate_sql_identifier(clock_col)} AS _clock_val', *(f'{validate_sql_identifier(c)} AS {validate_sql_identifier(c)}' for c in extras), *(f'{validate_sql_identifier(s)} AS {validate_sql_identifier(a)}' for a, s in fields.items())]
+        rev_aliases = [f'_rev_{c}' for c in rev_cols]
+        extras = [c for c in dict.fromkeys(extra_cols) if c not in fields]
+        sel = [
+            f'{validate_sql_identifier(key_col)} AS instrument_id',
+            f'{validate_sql_identifier(clock_col)} AS _clock_val',
+            *(f'{validate_sql_identifier(c)} AS {validate_sql_identifier(c)}' for c in extras),
+            *(f'{validate_sql_identifier(c)} AS {validate_sql_identifier(a)}' for c, a in zip(rev_cols, rev_aliases)),
+            *(f'{validate_sql_identifier(s)} AS {validate_sql_identifier(a)}' for a, s in fields.items()),
+        ]
         rows = self.connection.execute(f'SELECT {", ".join(sel)} FROM {validate_sql_identifier(schema)}.{validate_sql_identifier(rel)} WHERE {validate_sql_identifier(key_col)} IN (SELECT unnest(?))', [sorted(set(instruments))]).fetchdf()
         if rows.empty:
-            return rows, rev_cols
+            return rows, rev_aliases
         if clock.kind == 'session_close':
             obs_days = pd.to_datetime(rows['_clock_val']).dt.normalize()
-            lo, hi = max(obs_days.min(), self.calendar.start), min(obs_days.max(), self.calendar.end)
-            if pd.isna(lo) or pd.isna(hi) or lo > hi:
-                return rows.iloc[:0].assign(available_at_utc=pd.DatetimeIndex([], tz='UTC')), rev_cols
-            closes = self.calendar.bar_grid('1d', lo, hi)
-            rows['available_at_utc'] = obs_days.dt.strftime('%Y-%m-%d').map(dict(zip(closes['session_id'], pd.to_datetime(closes['timestamp_utc'], utc=True))))
+            rows['available_at_utc'] = obs_days.dt.strftime('%Y-%m-%d').map(self._session_close_map(obs_days))
         else:
-            rows['available_at_utc'] = compute_pit_available_at_utc(rows['_clock_val'], clock_kind=clock.kind, timezone=TIMEZONE, precise_utc=rows['announced_at_utc'] if 'announced_at_utc' in rows.columns else None, column_type=cols[clock_col])
-        return rows.loc[rows['available_at_utc'].notna() & rows['available_at_utc'].le(cutoff_utc)].reset_index(drop=True), rev_cols
+            rows['available_at_utc'] = compute_pit_available_at_utc(rows['_clock_val'], clock_kind=clock.kind, timezone=TIMEZONE, precise_utc=rows['_rev_announced_at_utc'] if '_rev_announced_at_utc' in rows.columns else None, column_type=cols[clock_col])
+        return rows.loc[rows['available_at_utc'].notna() & rows['available_at_utc'].le(cutoff_utc)].reset_index(drop=True), rev_aliases
 
     @trusted_framework_db_read()
     def read_aux_features(self, grid: pd.DataFrame, *, features: Sequence[str]) -> pd.DataFrame:
@@ -104,7 +125,18 @@ class CnEquityAuxFeatures:
             table = key.split('\x00', 1)[0]
             aliases = {f'_f{i}': src for i, src in enumerate(fmap.values())}
             events, rev_cols = self._read_events(table, clock, insts, aliases, cutoff_utc=cutoff)
-            parts.append(align_pit_events_to_grid(base, events, value_columns=list(aliases), revision_columns=rev_cols).rename(columns={f'_f{i}': out for i, out in enumerate(fmap)}))
+            if clock.kind == 'effective':
+                grid_days = pd.to_datetime(base['session_id']).dt.date
+                lo_c, hi_c = table_date_coverage(self.connection, table, date_column=clock.columns[0], field=next(iter(fmap.values())))
+                if grid_days.min() < lo_c or grid_days.max() > hi_c:
+                    raise MissingNativeFieldError(next(iter(fmap.values())), table=table, reason=f'out_of_coverage:{grid_days.min()}..{grid_days.max()}_not_in_{lo_c}..{hi_c}')
+                ev = events.assign(_eff_day=pd.to_datetime(events['_clock_val']).dt.strftime('%Y-%m-%d')) if not events.empty else events.assign(_eff_day=pd.Series(dtype=object))
+                ev = deduplicate_pit_revisions(ev, key_columns=('instrument_id', '_eff_day'), revision_columns=rev_cols)
+                merged = base.merge(ev[['instrument_id', '_eff_day', 'available_at_utc', *aliases]], left_on=['instrument_id', 'session_id'], right_on=['instrument_id', '_eff_day'], how='left', validate='many_to_one')
+                part = merged.loc[merged['available_at_utc'].notna(), [*BAR_KEYS, 'available_at_utc', *aliases]].rename(columns={f'_f{i}': out for i, out in enumerate(fmap)})
+            else:
+                part = align_pit_events_to_grid(base, events, value_columns=list(aliases), revision_columns=rev_cols).rename(columns={f'_f{i}': out for i, out in enumerate(fmap)})
+            parts.append(part)
         if len(parts) == 1:
             return parts[0].reindex(columns=[*BAR_KEYS, 'available_at_utc', *req])
         combined = parts[0].rename(columns={'available_at_utc': '_a0'})
@@ -136,14 +168,19 @@ class CnEquityAuxFeatures:
             avail, rep = pd.to_datetime(events['available_at_utc'], utc=True, errors='coerce'), pd.to_datetime(events['report_date'], errors='coerce').dt.normalize()
             res = events.loc[avail.notna() & (avail <= cutoff_utc) & rep.notna() & (rep <= local_day)].copy()
             res['available_at_utc'], res['report_date'] = avail.loc[res.index].astype('datetime64[ns, UTC]'), rep.loc[res.index]
-            keep = [*out_cols, *(c for c in rev_cols if c not in out_cols and c in res.columns)]
+            for rc in rev_cols:
+                pub_name = rc.removeprefix('_rev_')
+                if pub_name not in res.columns and rc in res.columns:
+                    res[pub_name] = res[rc]
+            keep = [*out_cols, *(c.removeprefix('_rev_') for c in rev_cols if c.removeprefix('_rev_') not in out_cols and c.removeprefix('_rev_') in res.columns)]
         if res.empty:
             return pd.DataFrame(columns=out_cols)
         if report_date_start is not None:
             res = res.loc[res['report_date'] >= pd.Timestamp(report_date_start)]
         if report_date_end is not None:
             res = res.loc[res['report_date'] <= pd.Timestamp(report_date_end)]
-        return res[keep].sort_values(['instrument_id', 'report_date', 'available_at_utc', *(c for c in rev_cols if c in keep)], kind='mergesort', ignore_index=True)
+        sort_rev = [c.removeprefix('_rev_') for c in rev_cols if c.removeprefix('_rev_') in keep]
+        return res[keep].sort_values(['instrument_id', 'report_date', 'available_at_utc', *sort_rev], kind='mergesort', ignore_index=True)
 
 
 __all__ = ['CnEquityAuxFeatures']

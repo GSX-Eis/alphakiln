@@ -656,7 +656,10 @@ def test_microstructure_capabilities_limits_t_plus_1_and_scale_guard(base_mini_d
 
         raw_bars = slot.bar_feed.read_execution_bars(['000001.XSHE'], '1d', start_utc=_utc_dt(date(2026, 1, 5), 0), end_utc=_utc_dt(date(2026, 1, 16), 7))
         raw_sig = slot.bar_feed.read_raw_signal_bars(['000001.XSHE'], '1d', start_utc=_utc_dt(date(2026, 1, 5), 0), end_utc=_utc_dt(date(2026, 1, 16), 7), as_of_utc=_utc_dt(date(2026, 1, 16), 7))
-        assert resolve_price_scale(raw_sig) is PriceScale.RAW and slot.bar_feed.supports_raw_plus_dynamic_pit is True
+        assert resolve_price_scale(raw_sig) is PriceScale.RAW
+        assert slot.bar_feed.supports_raw_plus_dynamic_pit is False
+        assert build_cn_equity_bars(conn, calendar=base_calendar, frequency='1d').bar_feed.supports_raw_plus_dynamic_pit is True
+        assert build_cn_equity_bars(conn, calendar=base_calendar, frequency='1w').bar_feed.supports_raw_plus_dynamic_pit is False
         sig_view = slot.bar_feed.read_signal_view(['000001.XSHE'], '1d', start_utc=_utc_dt(date(2026, 1, 5), 0), end_utc=_utc_dt(date(2026, 1, 16), 7), as_of_utc=_utc_dt(date(2026, 1, 16), 7))
         with pytest.raises(PriceScaleError):
             ms.tradability_mask(sig_view, instrument_id='000001.XSHE')
@@ -731,3 +734,160 @@ def test_cache_source_and_manifest_hash_invalidation(base_mini_db: Path, base_ca
         alt_manifest = replace(slot.aux_features.manifest, prefix_rules={})
         alt_aux = CnEquityAuxFeatures(conn, slot.calendar, manifest=alt_manifest)
         assert _key_for(replace(slot, aux_features=alt_aux)) != k_base
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P0/P1 regression tests (NERE-3302 / AK-3b-2a)
+# ---------------------------------------------------------------------------
+def test_aux_revision_is_independent_of_projection(base_mini_db: Path, tmp_path: Path) -> None:
+    db = _clone_db(base_mini_db, tmp_path / 'revisions.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        conn.execute('ALTER TABLE fundamental_income_events ADD COLUMN announced_at_utc TIMESTAMPTZ')
+        for value, version in [(90, 'v2'), (70, 'v1')]:
+            conn.execute(
+                """INSERT INTO fundamental_income_events
+                   (instrument_id, report_date, pub_date, net_profit, data_version, announced_at_utc)
+                   VALUES ('000001.XSHE','2025-09-30','2026-01-08',?,?,'2026-01-08 02:00:00+00')""",
+                [value, version],
+            )
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn)
+        day = '2026-01-08'
+        grid = slot.calendar.bar_grid('1d', day, day).assign(instrument_id='000001.XSHE')
+        profit, version = ['fundamental_income_events.' + f for f in ('net_profit', 'data_version')]
+        plain = slot.read_aux_features(grid, features=[profit])
+        both = slot.read_aux_features(grid, features=[profit, version])
+        assert plain['available_at_utc'].iloc[0] == pd.Timestamp('2026-01-08T02:00Z')
+        assert plain[profit].iloc[0] == both[profit].iloc[0] == 90
+        assert both[version].iloc[0] == 'v2'
+
+    # Conflicting values on identical full revision key fail closed deterministically.
+    conflict_db = _clone_db(db, tmp_path / 'rev_conflict.duckdb', (
+        """INSERT INTO fundamental_income_events
+           (instrument_id, report_date, pub_date, net_profit, data_version, announced_at_utc)
+           VALUES ('000001.XSHE','2025-09-30','2026-01-08',999,'v2','2026-01-08 02:00:00+00')""", [],
+    ))
+    with _open_ro(conflict_db) as conn:
+        slot_c = build_cn_equity_bars(conn)
+        grid = slot_c.calendar.bar_grid('1d', '2026-01-08', '2026-01-08').assign(instrument_id='000001.XSHE')
+        with pytest.raises(ValueError, match='Ambiguous PIT revision'):
+            slot_c.read_aux_features(grid, features=['fundamental_income_events.net_profit'])
+
+
+def test_intraday_mask_ignores_future_daily_close(base_mini_db: Path, tmp_path: Path) -> None:
+    day, inst = '2026-01-08', '000001.XSHE'
+    db = _clone_db(base_mini_db, tmp_path / 'future_close.duckdb', (
+        """UPDATE market_bars_1d SET close=1000 WHERE instrument_id=?
+           AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)=?""", [inst, day],
+    ))
+    with _open_ro(base_mini_db) as clean, _open_ro(db) as shocked:
+        a, b = build_cn_equity_bars(clean), build_cn_equity_bars(shocked)
+        grid = a.calendar.bar_grid('5min', day, day).iloc[:1].assign(instrument_id=inst, side='buy')
+        assert a.microstructure.tradability_mask(grid, instrument_id=inst).tolist() == (
+            b.microstructure.tradability_mask(grid, instrument_id=inst).tolist()
+        ) == [True]
+
+
+def test_adjusted_execution_price_is_rejected(base_mini_db: Path) -> None:
+    from utils.price_adjustment import PriceScaleError, tag_price_scale
+
+    day, inst = '2026-01-08', '000001.XSHE'
+    with _open_ro(base_mini_db) as conn:
+        slot = build_cn_equity_bars(conn)
+        grid = slot.calendar.bar_grid('5min', day, day).iloc[:1].assign(
+            instrument_id=inst, side='buy', execution_price=1.0,
+        )
+        with pytest.raises(PriceScaleError):
+            slot.microstructure.tradability_mask(tag_price_scale(grid, PriceScale.BACKWARD_PIT), instrument_id=inst)
+
+
+@pytest.mark.parametrize('mode', ['missing_row', 'null_value'])
+def test_missing_daily_st_is_not_known_non_st(base_mini_db: Path, tmp_path: Path, mode: str) -> None:
+    day, inst = '2026-01-13', '000002.XSHE'
+    sql = (
+        ('DELETE FROM equity_st_status_1d WHERE instrument_id=? AND trade_date=?', [inst, day])
+        if mode == 'missing_row'
+        else ('UPDATE equity_st_status_1d SET is_st=NULL WHERE instrument_id=? AND trade_date=?', [inst, day])
+    )
+    db = _clone_db(base_mini_db, tmp_path / f'st_{mode}.duckdb', sql)
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn)
+        grid = slot.calendar.bar_grid('5min', day, day).iloc[:1].assign(instrument_id=inst, side='buy')
+        ms = slot.microstructure
+        assert ms.is_st_on(day, inst) is None
+        assert ms.tradability_mask(grid, instrument_id=inst).tolist() == [False]
+        assert ms.daily_tradability_table([day], [inst])['buy_ok'].tolist() == [[False]]
+        feature = 'equity_st_status_1d.is_st'
+        assert slot.read_aux_features(grid, features=[feature])[feature].dropna().empty
+
+
+def test_st_out_of_coverage_fails_structurally(base_mini_db: Path, tmp_path: Path) -> None:
+    day, inst = '2026-01-13', '000001.XSHE'
+    db = _clone_db(base_mini_db, tmp_path / 'st_ooc.duckdb', (
+        "DELETE FROM equity_st_status_1d WHERE trade_date > DATE '2026-01-12'", [],
+    ))
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn)
+        grid = slot.calendar.bar_grid('5min', day, day).iloc[:1].assign(instrument_id=inst, side='buy')
+        with pytest.raises(MissingNativeFieldError) as e1:
+            slot.microstructure.tradability_mask(grid, instrument_id=inst)
+        assert e1.value.table == 'equity_st_status_1d' and 'out_of_coverage' in e1.value.reason
+        with pytest.raises(MissingNativeFieldError) as e2:
+            slot.microstructure.daily_tradability_table([day], [inst])
+        assert e2.value.table == 'equity_st_status_1d'
+        with pytest.raises(MissingNativeFieldError) as e3:
+            slot.read_aux_features(grid, features=['equity_st_status_1d.is_st'])
+        assert e3.value.table == 'equity_st_status_1d'
+
+
+@pytest.mark.parametrize('declared_freq', [None, '1d'])
+def test_weekly_replay_keeps_split_reaggregation(base_mini_db: Path, tmp_path: Path, declared_freq: str | None) -> None:
+    from utils.factor_base import FactorBase
+
+    class HighFactor(FactorBase):
+        def calculate_factor(self, data):
+            return data[['instrument_id', 'timestamp_utc']].assign(factor_value=data['high'])
+
+    inst = '000001.XSHE'
+    db = _clone_db(base_mini_db, tmp_path / f'weekly_replay_{declared_freq}.duckdb', (
+        """UPDATE equity_adjustment_factors_1d SET factor=1 WHERE instrument_id=?
+           AND trade_date BETWEEN '2026-01-12' AND '2026-01-13'""", [inst],
+    ), (
+        """UPDATE market_bars_1d SET high=CASE
+           WHEN CAST(timezone('Asia/Shanghai',timestamp_utc) AS DATE)<'2026-01-14' THEN 20 ELSE 10 END
+           WHERE instrument_id=?""", [inst],
+    ), (
+        """UPDATE market_bars_1w SET high=20 WHERE instrument_id=?
+           AND CAST(timezone('Asia/Shanghai',timestamp_utc) AS DATE)='2026-01-12'""", [inst],
+    ))
+    with _open_ro(db) as conn:
+        factor = HighFactor(None, 'weekly_high', '2026-01-05', '2026-01-16',
+                            stock_pool=[inst], slot=build_cn_equity_bars(conn, frequency=declared_freq), data_frequency='1w',
+                            analysis_mode='time_series', slot_execution_mode='pit_replay', pit_enabled=True,
+                            cache_dir=str(tmp_path / f'cache_{declared_freq}'))
+        assert factor.get_factor_values(force_recalculate=True)[inst].iloc[-1] == 10
+
+
+def test_first_intraday_grid_can_read_prior_session_valuation(base_mini_db: Path) -> None:
+    day, inst = '2026-01-08', '000001.XSHE'
+    feature = 'equity_valuation_1d.market_cap'
+    with _open_ro(base_mini_db) as conn:
+        full = build_cn_equity_bars(conn)
+        narrow = build_cn_equity_bars(conn, start=day)
+        grid = full.calendar.bar_grid('5min', day, day).iloc[:1].assign(instrument_id=inst)
+        actual = narrow.read_aux_features(grid, features=[feature])
+        assert actual[feature].tolist() == [101.0]
+        assert actual['available_at_utc'].tolist() == [pd.Timestamp('2026-01-06T07:00Z')]
+
+
+def test_batch_null_paused_is_unknown(base_mini_db: Path, tmp_path: Path) -> None:
+    day, inst = '2026-01-13', '000001.XSHE'
+    db = _clone_db(base_mini_db, tmp_path / 'unknown_pause.duckdb', (
+        'UPDATE equity_daily_limits_and_halt SET paused=NULL WHERE instrument_id=? AND trade_date=?',
+        [inst, day],
+    ))
+    with _open_ro(db) as conn:
+        table = build_cn_equity_bars(conn).microstructure.daily_tradability_table([day], [inst])
+        assert table['limits_ok'].tolist() == [[True]]
+        assert table['buy_ok'].tolist() == [[False]]
+        assert table['paused_known'].tolist() == [[False]]

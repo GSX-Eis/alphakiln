@@ -74,8 +74,15 @@ def deduplicate_pit_revisions(events: pd.DataFrame, *, key_columns: Sequence[str
     """Deterministically order same-instant revisions and keep the latest record per key."""
     if events.empty:
         return events.copy()
-    sort_cols = [*key_columns, available_col, *(c for c in revision_columns if c in events.columns)]
-    return events.sort_values(sort_cols, kind='mergesort', na_position='first').drop_duplicates(subset=list(key_columns), keep='last').reset_index(drop=True)
+    full_key = list(dict.fromkeys([*key_columns, available_col, *(c for c in revision_columns if c in events.columns)]))
+    ordered = events.sort_values(full_key, kind='mergesort', na_position='first')
+    if ordered.duplicated(subset=full_key, keep=False).any():
+        val_cols = [c for c in ordered.columns if c not in full_key]
+        if val_cols:
+            for _, grp in ordered.loc[ordered.duplicated(subset=full_key, keep=False)].groupby(full_key, dropna=False):
+                if grp[val_cols].drop_duplicates().shape[0] > 1:
+                    raise ValueError(f'Ambiguous PIT revision: conflicting records share identical revision key {full_key}')
+    return ordered.drop_duplicates(subset=list(key_columns), keep='last').reset_index(drop=True)
 
 
 def restore_pit_report_history(events: pd.DataFrame, *, as_of_utc: datetime | pd.Timestamp, key_col: str = 'instrument_id', report_col: str = 'report_date', available_col: str = 'available_at_utc', revision_columns: Sequence[str] = (), timezone: str = 'Asia/Shanghai') -> pd.DataFrame:
