@@ -162,6 +162,48 @@ class SlotDataProvider:
         self._slot_scope_cache.clear()
         return owned
 
+    @staticmethod
+    def _is_legacy_jq_ashare_slot(slot: Optional[MarketSlot]) -> bool:
+        """Return True only for the legacy ``jq_ashare_local`` provider (never native ``cn_equity_bars``)."""
+        return bool(
+            slot is not None
+            and slot.slot_id == "jq_ashare_local"
+            and getattr(slot, "provider_kind", None) in (None, "jq_ashare_local")
+        )
+
+    @classmethod
+    def _uses_cn_equity_microstructure_contract(cls, slot: Optional[MarketSlot]) -> bool:
+        """Return whether ``slot`` declares the shared A-share raw-price limit/halt/T+1 contract."""
+        if slot is None:
+            return False
+        if cls._is_legacy_jq_ashare_slot(slot):
+            return True
+        micro = getattr(slot, "microstructure", None)
+        if (
+            getattr(micro, "enforces_price_limits", None) is False
+            or getattr(micro, "enforces_t_plus_one", None) is False
+        ):
+            return False
+        t_plus_days = getattr(micro, "t_plus_days", None)
+        if (
+            getattr(micro, "enforces_price_limits", False) is True
+            and (
+                getattr(micro, "enforces_t_plus_one", False) is True
+                or (type(t_plus_days) is int and t_plus_days == 1)
+            )
+        ):
+            return True
+        profile = getattr(slot, "market_db_profile", None)
+        rules = getattr(profile, "market_rules", None)
+        rule_t_plus = rules.get("t_plus") if isinstance(rules, Mapping) else None
+        return bool(
+            getattr(profile, "market_domain", None) == "cn_equity"
+            and isinstance(rules, Mapping)
+            and rules.get("price_limit") is True
+            and type(rule_t_plus) is int
+            and rule_t_plus == 1
+        )
+
     def resolve_cost_rates(self, top_k_cfg: Mapping[str, Any]) -> Tuple[float, float]:
         """Resolve ``(buy_cost_rate, sell_cost_rate)`` honoring config overrides and A-share defaults."""
         explicit = top_k_cfg.get("cost_rate")
@@ -170,9 +212,11 @@ class SlotDataProvider:
             return rate, rate
         profile = self.execution_profile
         if profile is not None:
+            # Legacy 0.003 fallback applies only to unconfigured jq_ashare_local;
+            # native slots (including cn_equity_bars) always honor their declared ExecutionProfile.
             if (
                 self.slot is not None
-                and self.slot.slot_id == "jq_ashare_local"
+                and self._is_legacy_jq_ashare_slot(self.slot)
                 and not getattr(self.slot.microstructure, "has_explicit_fees", True)
             ):
                 return 0.003, 0.003
@@ -890,7 +934,9 @@ class SlotDataProvider:
         return cached
 
     def _is_ashare_daily_batch_eligible(self, slot: MarketSlot) -> bool:
-        if self.frequency != "1d" or slot.slot_id != "jq_ashare_local":
+        # Concrete-class 1d batch fast path is strictly gated to legacy jq_ashare_local;
+        # cn_equity_bars and future native slots must never enter this branch.
+        if self.frequency != "1d" or not self._is_legacy_jq_ashare_slot(slot):
             return False
         from utils.jq_ashare_local.aux_features import AShareAuxFeatures
         from slots.jq_ashare_local.feed import AShareBarFeed
@@ -1118,13 +1164,15 @@ class SlotDataProvider:
 
         is_st_fn = getattr(slot.microstructure, "is_st_on", None)
         if callable(is_st_fn):
+            fail_closed_st = getattr(slot.microstructure, "enforces_st_filter", False) is True
             for stock in unresolved:
                 if stock in non_st_set:
                     try:
-                        if is_st_fn(session_id, stock):
-                            non_st_set.discard(stock)
+                        st_flag = is_st_fn(session_id, stock)
                     except Exception:
-                        pass
+                        st_flag = None
+                    if st_flag is True or (st_flag is None and fail_closed_st):
+                        non_st_set.discard(stock)
         return non_st_set
 
     def _resolve_stock_exec_price_and_grid(
@@ -1150,7 +1198,8 @@ class SlotDataProvider:
         if bar is not None:
             entry_field = slot.microstructure.execution_profile.entry_price_field
             if is_ashare:
-                raw_px = bar.get(resolved_exec_field or "open")
+                default_field = "open" if self._is_legacy_jq_ashare_slot(slot) else entry_field
+                raw_px = bar.get(resolved_exec_field or default_field)
             else:
                 raw_px = bar.get(entry_field)
                 if (raw_px is None or not pd.notna(raw_px)) and entry_field != "open":
@@ -1184,9 +1233,11 @@ class SlotDataProvider:
         is_unverified_ashare_bar = is_ashare and not exec_px_from_df and exec_px_scale is not PriceScale.RAW
         if exec_px is not None and is_ashare and ((exec_px_from_df and exec_px_adjusted) or is_unverified_ashare_bar):
             if resolved_exec_field in {"open", "close"} and self._freq_obj.canonical in {"1d", "5min"}:
-                row_grid["close"] = exec_px
-                if exec_px_scale is not None:
-                    tag_price_scale(row_grid, exec_px_scale)
+                # Native A-share microstructures reject adjusted close frames fail-closed; pass only raw lookup keys.
+                if self._is_legacy_jq_ashare_slot(slot):
+                    row_grid["close"] = exec_px
+                    if exec_px_scale is not None:
+                        tag_price_scale(row_grid, exec_px_scale)
                 row_grid["execution_price_field"] = resolved_exec_field
                 row_grid["bar_frequency"] = self._freq_obj.canonical
                 row_grid["bar_timestamp_utc"] = pd.DatetimeIndex([ts_utc], tz="UTC")
@@ -1353,7 +1404,7 @@ class SlotDataProvider:
                 slot, conn, unresolved, ts_utc, session_id, date_str
             )
             non_st_set = self._resolve_non_st_stocks(slot, unresolved, ts_utc, session_id, date_str)
-            is_ashare = slot.slot_id == "jq_ashare_local"
+            is_ashare = self._uses_cn_equity_microstructure_contract(slot)
             for stock in unresolved:
                 bar = bars_by_id.get(stock)
                 row_grid, exec_px, exec_px_from_df = self._resolve_stock_exec_price_and_grid(
@@ -2407,6 +2458,7 @@ class SlotDataProvider:
                 slot_id = resolved_slot.slot_id
                 calendar = resolved_slot.calendar
             else:
+                # Legacy default applies only when neither a MarketSlot nor slot_id_override is bound.
                 slot_id = "jq_ashare_local"
                 calendar = None
         return FactorLoader(

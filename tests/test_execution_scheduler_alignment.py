@@ -1237,3 +1237,109 @@ def test_backtest_runner_and_factor_synthesis_fail_fast_on_unsupported_exit_sema
         if summary_path.exists():
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             assert "strategy_bundle" not in summary.get("metrics", {})
+
+
+@pytest.fixture(scope="module")
+def _cn_equity_bars_sched_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, object]:
+    import duckdb
+    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db_path = build_native_cn_equity_mini_db(
+        tmp_path_factory.mktemp("cn_eq_sched") / "mini.duckdb",
+        include_5m=False,
+    )
+    with duckdb.connect(str(db_path), read_only=True) as ro:
+        cal = build_cn_equity_bars(ro).calendar
+    return db_path, cal
+
+
+def test_resolve_runner_execution_legacy_override_vs_cn_equity_bars_strict_profile(
+    _cn_equity_bars_sched_db: tuple[Path, object],
+) -> None:
+    """NERE-3303 (I5): only legacy jq_ashare_local allows entry/exit price-field override; cn_equity_bars strictly enforces ExecutionProfile."""
+    import duckdb
+    from fixtures.native_cn_equity_mini import OPEN_DAYS
+    from market_db_samples import declare_market_db
+    from slots import build_slot_from_config
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from slots.jq_ashare_local import build_jq_ashare_local
+    from utils.execution_schedule import resolve_runner_execution
+    from utils.slots import load_slot_config
+
+    root = Path(__file__).resolve().parents[1]
+    cn_db, cn_cal = _cn_equity_bars_sched_db
+    cfg_1d = load_slot_config(root / "config" / "markets" / "cn_equity_bars_v1" / "slots" / "01_daily.yaml")
+
+    with duckdb.connect(str(cn_db), read_only=True) as ro:
+        cn_slot = build_cn_equity_bars(ro, commission_bps=2.0, sell_tax_bps=5.0, calendar=cn_cal)
+        cn_yaml_slot = build_slot_from_config(cfg_1d, connection=ro)
+        cn_aliased_slot = replace(cn_slot, slot_id="jq_ashare_local")
+
+        # 1. cn_equity_bars rejects mismatched entry_price_field='open' (no implicit entry/exit override).
+        for target_slot in (cn_slot, cn_yaml_slot, cn_aliased_slot):
+            fake_runner = SimpleNamespace(
+                slot=target_slot,
+                entry_offset_bars=None,
+                holding_period=1,
+                buy_cost_rate=0.0002,
+                sell_cost_rate=0.0007,
+                slippage=0.0,
+                allow_short=False,
+                benchmark_instrument=None,
+            )
+            with pytest.raises(ValueError, match="entry_price_field"):
+                resolve_runner_execution(fake_runner, "open")
+
+            sched, eff = resolve_runner_execution(fake_runner, "close")
+            assert sched.resolved_entry_offset_bars == 1
+            assert eff.entry_price_field == "close"
+            assert eff.exit_price_field == "close"
+
+        # 2. End-to-end VectorBTBacktestRunner ignores open_df on cn_equity_bars and executes at close -> close.
+        day_strs = [d.isoformat() for d in OPEN_DAYS[:5]]
+        idx = pd.DatetimeIndex([pd.Timestamp(d) for d in day_strs])
+        close_df = pd.DataFrame({"000001.XSHE": [20.0, 20.4, 20.8, 21.2, 21.6], "600000.XSHG": [30.0, 30.0, 30.0, 30.0, 30.0]}, index=idx)
+        open_df = close_df * 0.99
+        scores = pd.DataFrame({"000001.XSHE": 10.0, "600000.XSHG": -10.0}, index=idx)
+        runner = VectorBTBacktestRunner(
+            {"top_k_strategy": {"top_k": 1, "holding_period": 1, "score_source": "input_factor"}},
+            slot=cn_slot,
+            frequency="1d",
+        )
+        res = runner.run_backtest(
+            scores, close_df, open_df=open_df,
+            dynamic_pools={d: ["000001.XSHE", "600000.XSHG"] for d in day_strs[1:]},
+            rebalance_dates=[d.to_pydatetime() for d in idx[1:]],
+        )
+        assert "error" not in res, res
+        assert runner.effective_entry_price_field == "close"
+        assert runner.effective_execution_profile.entry_price_field == "close"
+        assert runner.effective_execution_profile.exit_price_field == "close"
+        assert runner._execution_diagnostics["effective_use_open"] is False
+        runner.close()
+
+    # 3. Legacy jq_ashare_local preserves historical open->open override (zero regression).
+    with duckdb.connect(":memory:") as ro_jq:
+        declare_market_db(ro_jq, "cn_equity")
+        ro_jq.execute(
+            "CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, "
+            "volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER)"
+        )
+        ro_jq.execute("INSERT INTO price_data_daily VALUES ('000001.XSHE', DATE '2026-01-06', 10, 11, 9, 10, 100, 1000, 1.0, 11, 9, 0)")
+        jq_slot = build_jq_ashare_local(ro_jq, start="2026-01-06", end="2026-01-06")
+        legacy_runner = SimpleNamespace(
+            slot=jq_slot,
+            entry_offset_bars=None,
+            holding_period=1,
+            buy_cost_rate=0.003,
+            sell_cost_rate=0.003,
+            slippage=0.0,
+            allow_short=False,
+            benchmark_instrument=None,
+        )
+        sched_jq, eff_jq = resolve_runner_execution(legacy_runner, "open")
+        assert sched_jq.resolved_entry_offset_bars == 1
+        assert eff_jq.entry_price_field == "open"
+        assert eff_jq.exit_price_field == "open"
+

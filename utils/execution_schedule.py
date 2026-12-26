@@ -326,7 +326,14 @@ def resolve_runner_execution(
     """Build and validate ``(ExecutionScheduler, effective_PortfolioExecutionProfile)`` for a backtest runner."""
     slot = getattr(runner, "slot", None)
     profile = resolve_slot_backtest_profile(slot)
-    allow_override = slot is not None and slot.slot_id == "jq_ashare_local"
+    # Historical entry/exit price-field override applies exclusively to legacy jq_ashare_local;
+    # native slots (including cn_equity_bars) strictly follow their declared ExecutionProfile
+    # so entry overrides can never implicitly rewrite exit_price_field.
+    allow_override = (
+        slot is not None
+        and slot.slot_id == "jq_ashare_local"
+        and getattr(slot, "provider_kind", None) in (None, "jq_ashare_local")
+    )
     if profile is None:
         profile = _portfolio_execution_profile_cls()(
             effective_entry_field, effective_entry_field, 1, 0, "decimal", "endpoints_only", "cross_session"
