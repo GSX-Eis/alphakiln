@@ -271,6 +271,8 @@ def write_json(
     *,
     protected: Sequence[Path] | None = None,
     must_be_under: Path | None = None,
+    mount_root: str | Path | None = None,
+    expected_mount_id: tuple[int, int] | None = None,
 ) -> None:
     """Atomically persist strict JSON via anchored I/O while leaving in-memory research values untouched."""
     from utils.protected_paths import write_bytes_anchored
@@ -293,6 +295,8 @@ def write_json(
         protected=eff_protected,
         label=target_path.name or "output_json",
         must_be_under=must_be_under,
+        mount_root=mount_root,
+        expected_mount_id=expected_mount_id,
     )
 
 

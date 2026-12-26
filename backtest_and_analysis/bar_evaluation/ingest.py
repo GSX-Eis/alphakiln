@@ -267,8 +267,15 @@ def _insert_portfolio_rows(conn: duckdb.DuckDBPyConnection, rows: list[tuple[Any
 @contextmanager
 def _write_transaction(
     db_path: Path, retry_interval_sec: float = 0.2,
+    *,
+    mount_root: str | Path | None = None,
+    expected_mount_id: tuple[int, int] | None = None,
+    protected: Sequence[Path] = (),
 ) -> Iterator[duckdb.DuckDBPyConnection]:
-    with acquire_exclusive_write_conn(db_path, retry_interval_sec=retry_interval_sec) as session:
+    with acquire_exclusive_write_conn(
+        db_path, retry_interval_sec=retry_interval_sec,
+        mount_root=mount_root, expected_mount_id=expected_mount_id, protected=protected,
+    ) as session:
         conn = session.conn
         active = conn.execute("SELECT current_database()").fetchone()[0]
         if not any(name == active and filename and Path(filename).resolve() == db_path
@@ -339,6 +346,9 @@ def ingest_evaluation(
     expected_hashes: Mapping[str, str] | None = None,
     run_id: str | None = None,
     retry_interval_sec: float = 0.2,
+    mount_root: str | Path | None = None,
+    expected_mount_id: tuple[int, int] | None = None,
+    protected: Sequence[Path] = (),
 ) -> BarEvaluationIngestReceipt:
     """Verify published evaluation artifacts and atomically ingest into DuckDB.
 
@@ -354,7 +364,10 @@ def ingest_evaluation(
     )
 
     identity_hash = run_record["identity_hash"]
-    with _write_transaction(resolved_db, retry_interval_sec) as conn:
+    with _write_transaction(
+        resolved_db, retry_interval_sec,
+        mount_root=mount_root, expected_mount_id=expected_mount_id, protected=protected,
+    ) as conn:
         # Reject a concurrent retry replacing files while we parsed them or waited for the lock.
         for key, path in paths.items():
             if not path.is_file() or _published_artifact_sha256(path) != hashes[key]:

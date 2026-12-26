@@ -30,31 +30,16 @@ from utils.market_db.profile import MarketDbProfileError
 from utils.market_db.storage import read_market_db_profile
 from utils.market_factor import MarketFactorValueStore
 from utils.protected_paths import (
+    capture_mount_root,
     collect_protected_readonly_paths,
     expand_db_sidecar_paths,
-    is_forbidden_volume_or_fs_root,
     paths_overlap,
     validate_output_path,
+    verify_mount_root,
 )
 
 _FULL_UNIVERSE_POOLS = frozenset({"", "static", "all", "full"})
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _is_protected_path(path: Path) -> bool:
-    """Reject writes under ``state/``, exact mount roots, bindings, or protected env roots."""
-    try:
-        resolved = path.resolve()
-        if is_forbidden_volume_or_fs_root(path, resolved):
-            return True
-        if any("state" in candidate.parts for candidate in (path, resolved)):
-            return True
-        protected = collect_protected_readonly_paths(
-            repo_root=_REPO_ROOT, include_env=True, include_env_bindings=True,
-        )
-        return any(paths_overlap(resolved, item) for item in protected)
-    except (OSError, RuntimeError, ValueError):
-        return True
 
 
 @dataclass(frozen=True)
@@ -88,6 +73,7 @@ def _same_file_or_path(a: Path, b: Path) -> bool:
 
 def _validate_write_boundaries(
     results_db: Path, *, market_db: Path, store_root: Path, pub_root: Path | None = None,
+    mount_root: str | Path | None = None,
 ) -> Path:
     raw_results = Path(results_db).expanduser()
     resolved = _validate_db_target_path(raw_results)
@@ -105,7 +91,9 @@ def _validate_write_boundaries(
 
     def _assert_unprotected(raw_p: Path, res_p: Path, label: str, *, expect_dir: bool) -> None:
         try:
-            validate_output_path(raw_p, label=label, protected=protected, expect_dir=expect_dir)
+            validate_output_path(
+                raw_p, label=label, protected=protected, expect_dir=expect_dir, mount_root=mount_root,
+            )
         except ValueError as exc:
             raise BarEvaluationPreconditionError(f"{label} target is in a protected location: {exc}") from exc
         if any("state" in c.parts for c in (raw_p, res_p)):
@@ -477,6 +465,7 @@ def backfill_bar_neutralizations(
     run_id: str | None = None, dry_run: bool = False, batch_context: BatchSharedDataContext | None = None,
     split: Any = None, bootstrap: Any = None, hac_lag: Any = None, direction: Any = None,
     standardization: Any = None, calibration_scenario: Any = None, trial_selection: Any = None,
+    mount_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Backfill 4-mode bar_evaluation_* runs directly from Scheme B raw factor values."""
     from backtest_and_analysis.price_fetcher import PriceFetcher
@@ -504,9 +493,15 @@ def backfill_bar_neutralizations(
     )
     results_db_path = _validate_write_boundaries(
         raw_results_db, market_db=market_db_path, store_root=store.root,
-        pub_root=None if dry_run else raw_pub_root,
+        pub_root=None if dry_run else raw_pub_root, mount_root=mount_root,
     )
     pub_root = raw_pub_root.expanduser().resolve()
+    results_mount = capture_mount_root(results_db_path, mount_root=mount_root, label="results_db")
+    pub_mount = None if dry_run else capture_mount_root(pub_root, mount_root=mount_root, label="publication_dir")
+    write_protected = collect_protected_readonly_paths(
+        repo_root=_REPO_ROOT, extra_readonly=(*expand_db_sidecar_paths(market_db_path), store.root.resolve()),
+        include_env=True, include_env_bindings=True,
+    )
     identities = _select_identities(
         store, factor_ids=factor_ids, factor_identity_hashes=factor_identity_hashes,
         frequency=frequency, slot_id=slot_id,
@@ -624,7 +619,9 @@ def backfill_bar_neutralizations(
                 })
                 continue
             pub_dir = attempt_root / f"{target.factor_id}_{target.factor_identity_hash[:12]}"
-            pub_dir.mkdir(parents=True, exist_ok=True)
+            pub_m_root, pub_m_id = pub_mount if pub_mount is not None else (None, None)
+            if pub_m_root is not None:
+                verify_mount_root(pub_m_root, expected_id=pub_m_id, label="publication_dir")
             publish_legacy_daily_evaluation_variants(
                 pub_dir, pricing=pricing, variants=variants, neutralization_meta=neu_meta,
                 raw_factor_df=raw_factor_df, attribution_neutralization_meta=attribution_neu_meta,
@@ -634,10 +631,15 @@ def backfill_bar_neutralizations(
                 bootstrap=bootstrap, hac_lag=hac_lag, direction=direction, standardization=standardization,
                 calibration_scenario=calibration_scenario, trial_selection=trial_selection,
                 return_legacy_results=False,
+                mount_root=pub_m_root, expected_mount_id=pub_m_id, protected=write_protected,
             )
             mode_by_hash = _map_publication_modes(pub_dir)
+            res_m_root, res_m_id = results_mount if results_mount is not None else (None, None)
+            if res_m_root is not None:
+                verify_mount_root(res_m_root, expected_id=res_m_id, label="results_db")
             receipt = ingest_legacy_daily_evaluations(
                 pub_dir, results_db_path, expected_count=len(modes), run_id=effective_run_id,
+                mount_root=res_m_root, expected_mount_id=res_m_id, protected=write_protected,
             )
             all_artifacts.extend(receipt.get("artifacts", []))
             runs = []

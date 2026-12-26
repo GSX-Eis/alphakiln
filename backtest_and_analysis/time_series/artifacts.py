@@ -5,7 +5,7 @@ import csv
 import json
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -93,11 +93,13 @@ def validate_evaluation_output_dir(destination: Path) -> None:
         f'Legacy Bar evaluation sidecar exists at {sidecar}. Choose a new output directory.')
 
 
-def write_evaluation_artifacts(evaluation_result: EvaluationResult, output_dir: str | Path, *,
-                               result_identity: ResultIdentity,
-                               config: Mapping[str, Any] | None = None,
-                               code_version_source: str | None = None,
-                               diagnostics_report: Mapping[str, Any] | None = None) -> dict[str, Path]:
+def write_evaluation_artifacts(
+    evaluation_result: EvaluationResult, output_dir: str | Path, *,
+    result_identity: ResultIdentity, config: Mapping[str, Any] | None = None,
+    code_version_source: str | None = None, diagnostics_report: Mapping[str, Any] | None = None,
+    mount_root: str | Path | None = None, expected_mount_id: tuple[int, int] | None = None,
+    protected: Sequence[Path] = (),
+) -> dict[str, Path]:
     """Stage the evaluation files on the destination filesystem, publish summary last.
 
     Each rename is atomic. Readers must require summary.json; a failed retry
@@ -109,7 +111,12 @@ def write_evaluation_artifacts(evaluation_result: EvaluationResult, output_dir: 
     """
     destination = Path(output_dir)
     validate_evaluation_output_dir(destination)
-    destination.mkdir(parents=True, exist_ok=True)
+    if mount_root is not None:
+        from utils.protected_paths import ensure_anchored_dir, verify_mount_root
+        ensure_anchored_dir(destination, protected=protected, label='evaluation_output_dir', mount_root=mount_root, expected_mount_id=expected_mount_id)
+        verify_mount_root(mount_root, expected_id=expected_mount_id, label='evaluation_output_dir')
+    else:
+        destination.mkdir(parents=True, exist_ok=True)
     summary_path = destination / 'summary.json'
     summary_path.unlink(missing_ok=True)
     if not isinstance(evaluation_result, EvaluationResult):
@@ -166,7 +173,9 @@ def write_evaluation_artifacts(evaluation_result: EvaluationResult, output_dir: 
                      diagnostics_report_markdown=destination / DIAGNOSTICS_MARKDOWN)
     paths['summary'] = summary_path
     # Publication staging is retained only inside this synchronous transaction.
-    with TemporaryDirectory(prefix='.bar-evaluation-', dir=destination) as staging:
+    if mount_root is not None:
+        verify_mount_root(mount_root, expected_id=expected_mount_id, label='evaluation_output_dir')
+    with TemporaryDirectory(prefix='.bar-evaluation-', dir=destination, ignore_cleanup_errors=mount_root is not None) as staging:
         staged = Path(staging)
         for name, table in tables.items():
             _csv_table(table).to_csv(staged / paths[name].name, index=False)
@@ -182,8 +191,15 @@ def write_evaluation_artifacts(evaluation_result: EvaluationResult, output_dir: 
         (staged / 'summary.json').write_text(summary, encoding='utf-8')
         try:
             for path in paths.values():
+                if mount_root is not None:
+                    verify_mount_root(mount_root, expected_id=expected_mount_id, label='evaluation_output_dir')
                 os.replace(staged / path.name, path)
         except BaseException:
-            summary_path.unlink(missing_ok=True)
+            try:
+                if mount_root is not None:
+                    verify_mount_root(mount_root, expected_id=expected_mount_id, label='evaluation_output_dir')
+                summary_path.unlink(missing_ok=True)
+            except ValueError:
+                pass
             raise
     return paths

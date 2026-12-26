@@ -126,8 +126,9 @@ def validate_export_output_dir(
     current_positions: str | Path | None = None,
     slot_path: str | Path | None = None,
     db_path: Path | None = None,
+    mount_root: str | Path | None = None,
 ) -> Path:
-    """Shared CLI + MCP export output-path validation (raw symlink + exact roots + overlap)."""
+    """Shared CLI + MCP export output-path validation (raw symlink + exact roots + overlap + mount)."""
     factor_paths = tuple(factor_files.values()) if isinstance(factor_files, Mapping) else tuple(factor_files or ())
     extra_inputs: list[str | Path | None] = [bundle_dir, requirements, target_positions, current_positions, *factor_paths]
     if isinstance(slot_path, (str, Path)) and str(slot_path).strip() not in ("", "jq_ashare_local"):
@@ -139,14 +140,19 @@ def validate_export_output_dir(
         repo_root=runner.REPO_ROOT, extra_readonly=(*extra_inputs, *db_extra),
         include_env=True, include_env_bindings=True,
     )
-    root = validate_output_path(raw_output_dir, label="output_dir", protected=protected, expect_dir=True)
+    root = validate_output_path(
+        raw_output_dir, label="output_dir", protected=protected, expect_dir=True, mount_root=mount_root,
+    )
     managed = (
         ("target_positions.parquet", "target_positions.jsonl", "trade_orders.jsonl", "deploy_manifest.json", f".{target_name}.lock")
         if target_name == "signal_export"
         else ("jq_strategy_candidate.py", "cloud_factor_dumper.py", "factor_requirements_slice.json", "deploy_manifest.json")
     )
     for name in managed:
-        validate_output_path(root / name, label=f"output_dir/{name}", protected=protected, must_be_under=root, expect_dir=False)
+        validate_output_path(
+            root / name, label=f"output_dir/{name}", protected=protected,
+            must_be_under=root, expect_dir=False, mount_root=mount_root,
+        )
     return root
 
 

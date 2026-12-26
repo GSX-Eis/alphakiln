@@ -393,23 +393,31 @@ class FactorSynthesizer:
         self._last_bundle_backtest: Optional[Dict[str, Any]] = None
         self._run_factor_panel_cache: Optional[PreloadedFactorPanelCache] = None
         from utils.output_paths import bind_output_defaults, execution_directory
+        from utils.protected_paths import capture_mount_root, ensure_anchored_dir
+
         self.execution_dir = execution_directory()
         self.config = bind_output_defaults(self._load_config(), directory=self.execution_dir)
         if self._market_db is not None:
             from utils.market_db.research import check_synthesis_market_outputs, resolve_research_market_db
 
-            check_synthesis_market_outputs(
+            self._output_mount_info = check_synthesis_market_outputs(
                 resolve_research_market_db(self._market_db), self.config, self.execution_dir, self.return_series_output_dir,
             )
-        from utils.local_outputs import write_json
-        self.execution_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            self._output_mount_info = capture_mount_root(self.execution_dir, label="execution_dir")
+        from utils.local_outputs import _default_protected_paths, write_json
+        mount_root, mount_id = self._output_mount_info if self._output_mount_info is not None else (None, None)
+        ensure_anchored_dir(
+            self.execution_dir, protected=_default_protected_paths(), label="execution_dir",
+            mount_root=mount_root, expected_mount_id=mount_id,
+        )
         write_json(self.execution_dir / "resolved_output_paths.json", {
             "schema_version": "execution_outputs.v1",
             "source_config": str(Path(config_path).resolve()),
             "source_config_sha256": hashlib.sha256(Path(config_path).read_bytes()).hexdigest(),
             "output_settings": self.config["output_settings"],
             "cache_settings": self.config["cache_settings"],
-        })
+        }, mount_root=mount_root, expected_mount_id=mount_id)
         self.logger = self._setup_logger()
         self._init_slot_and_store()
 
@@ -1544,9 +1552,19 @@ class FactorSynthesizer:
                     ch if ch.isalnum() or ch in {"-", "_"} else "_"
                     for ch in f"{resolved_sname}_{factor_name}"
                 ).strip("_") or "composite"
+                from utils.protected_paths import ensure_anchored_dir, write_bytes_anchored
+
                 scores_path = Path(exec_dir) / f"composite_scores_{safe_name}.csv"
-                scores_path.parent.mkdir(parents=True, exist_ok=True)
-                composite_series.rename("composite_value").to_frame().to_csv(scores_path)
+                mount_info = getattr(self, "_output_mount_info", None)
+                m_root, m_id = mount_info if mount_info is not None else (None, None)
+                ensure_anchored_dir(
+                    scores_path.parent, label="execution_dir", mount_root=m_root, expected_mount_id=m_id,
+                )
+                csv_bytes = composite_series.rename("composite_value").to_frame().to_csv().encode("utf-8")
+                write_bytes_anchored(
+                    scores_path, csv_bytes, protected=(), label=scores_path.name,
+                    mount_root=m_root, expected_mount_id=m_id,
+                )
                 exec_artifacts.append({
                     "artifact_type": "composite_scores",
                     "synthesis_name": resolved_sname,
