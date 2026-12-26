@@ -536,12 +536,26 @@ class VectorBTBacktestRunner:
 
         # Align open prices if provided, or read from Slot execution bars if configured
         profile = resolve_slot_backtest_profile(self.slot)
-        explicit_close_slot = bool(self.slot is not None and self.slot.slot_id != "jq_ashare_local" and profile is not None and profile.entry_price_field == "close")
+        explicit_close_slot = bool(
+            self.slot is not None
+            and not self._slot_provider._is_legacy_jq_ashare_slot(self.slot)
+            and profile is not None
+            and profile.entry_price_field == "close"
+        )
         explicit_open_slot = bool(profile is not None and profile.entry_price_field == "open")
+        self._native_raw_exec_price_df: Optional[pd.DataFrame] = None
         open_aligned = None
         if explicit_close_slot:
             if open_df is not None:
                 self.logger.info("[VectorBT] Slot 显式配置 entry_price_field='close'，忽略开盘价并使用收盘价执行订单")
+            raw_close_exec = self._slot_provider.read_raw_execution_close_frame(
+                all_price_dates, list(common_stocks)
+            )
+            if raw_close_exec is not None:
+                mark_close = raw_close_exec.ffill().combine_first(price_aligned)
+                mark_close.attrs = dict(raw_close_exec.attrs)
+                price_aligned = mark_close
+                self._native_raw_exec_price_df = raw_close_exec
         elif open_df is not None:
             open_dates = pd.DatetimeIndex(open_df.index)
             if expected.tz is not None:
@@ -1692,6 +1706,7 @@ class VectorBTBacktestRunner:
         *,
         side: str = "both",
         require_non_st: bool = True,
+        entry_session_ids: Optional[Mapping[str, str]] = None,
     ) -> List[str]:
         """Filter stocks by T-day directional tradeability via ``MicrostructureSlot``."""
         def _on_conn_opened(conn: Any) -> None:
@@ -1706,6 +1721,7 @@ class VectorBTBacktestRunner:
             price_db_conn=self.price_db_conn,
             price_db_path=self.price_db_path,
             exec_price_df=getattr(self, "_active_exec_price_df", None),
+            entry_session_ids=entry_session_ids,
             on_conn_opened=_on_conn_opened,
         )
 

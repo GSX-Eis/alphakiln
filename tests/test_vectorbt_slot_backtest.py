@@ -2898,12 +2898,23 @@ def test_cn_equity_bars_backtest_i6_limits_halt_t_plus_one_and_accounting(
         t1_mask = slot.microstructure.tradability_mask(t1_grid, instrument_id="000002.XSHE", exclude_st=False)
         assert t1_mask.tolist() == [False, True]
 
-        # Daily cash + asset value == total portfolio value across all 6 sessions (accounting identity).
+        # Daily cash + asset value == total portfolio value, halted share continuity, and exact cash-flow ledger (P1-1).
         total_val = pf.value().to_numpy(dtype=float)
         asset_val = pf.asset_value().to_numpy(dtype=float)
         cash_val = pf.cash().to_numpy(dtype=float)
         assert len(total_val) == 6 and np.all(np.isfinite(total_val)) and np.all(total_val > 0)
         np.testing.assert_allclose(asset_val + cash_val, total_val, rtol=1e-9, atol=1e-6)
+
+        positions = pf.assets().copy()
+        positions.columns = [c[0] if isinstance(c, tuple) else c for c in positions.columns]
+        halted = positions["000001.XSHE"]
+        assert halted.iloc[2] > 0
+        assert halted.iloc[3] == pytest.approx(halted.iloc[2])
+        assert halted.iloc[4] == pytest.approx(0.0)
+        sign = np.where(orders["Side"].eq("Buy"), -1.0, 1.0)
+        cash_flows = (sign * orders["Size"] * orders["Price"] - orders["Fees"]).groupby(orders["Timestamp"]).sum()
+        expected_cash = runner.init_cash + cash_flows.reindex(idx, fill_value=0.0).cumsum()
+        np.testing.assert_allclose(pf.cash().to_numpy(), expected_cash.to_numpy(), rtol=1e-9, atol=1e-6)
         runner.close()
 
 
@@ -3062,4 +3073,181 @@ def test_cn_equity_bars_i7_raw_limit_scale_fees_factor_loader_and_predicate(
         assert jq_prov.resolve_cost_rates({}) == (0.003, 0.003)
         assert jq_prov._is_ashare_daily_batch_eligible(jq_slot) is True
         assert jq_prov._uses_cn_equity_microstructure_contract(jq_slot) is True
+
+
+@pytest.fixture(scope="module")
+def _cn_equity_bars_5m_db(tmp_path_factory: pytest.TempPathFactory, _warm_backtest_calendars) -> tuple[Path, SessionCalendar]:
+    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db_path = build_native_cn_equity_mini_db(
+        tmp_path_factory.mktemp("cn_eq_vbt_5m") / "mini_5m.duckdb",
+        include_5m=True,
+    )
+    with duckdb.connect(str(db_path), read_only=True) as ro:
+        cal = build_cn_equity_bars(ro).calendar
+    return db_path, cal
+
+
+@pytest.mark.parametrize("unlock_mode", ["rebalance_unlock", "pending_retry_unlock"])
+def test_cn_equity_bars_runner_enforces_t_plus_one(
+    _cn_equity_bars_5m_db: tuple[Path, SessionCalendar], unlock_mode: str,
+) -> None:
+    """NERE-3303 Gate 1 P0-1 (I6): 5min runner enforces T+1 sell lock and unlocks on next session (rebalance & pending_sells retry)."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db, base_cal = _cn_equity_bars_5m_db
+    a, b = "000001.XSHE", "600000.XSHG"
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_cal)
+        grid = slot.calendar.bar_grid("5min", "2026-01-06", "2026-01-08")
+        idx = pd.DatetimeIndex(
+            pd.concat([grid[grid.session_id == "2026-01-06"].tail(3), grid[grid.session_id == "2026-01-08"].head(1)]).timestamp_utc
+        )
+        bars = slot.bar_feed.read_execution_bars([a, b], "5min", start_utc=idx[0], end_utc=idx[-1])
+        prices = bars.pivot(index="timestamp_utc", columns="instrument_id", values="close").reindex(idx)
+        scores = pd.DataFrame({a: [10.0, -10.0, -10.0, -10.0], b: [-10.0, 10.0, 10.0, 10.0]}, index=idx)
+        cfg = {"top_k_strategy": {"top_k": 1, "holding_period": 1, "score_source": "input_factor"}}
+        rebs = list(idx[1:]) if unlock_mode == "rebalance_unlock" else list(idx[1:3])
+
+        runner = VectorBTBacktestRunner(cfg, slot=slot, frequency="5min")
+        try:
+            res = runner.run_backtest(
+                scores, prices, rebalance_dates=rebs, dynamic_pools={d.isoformat(): [a, b] for d in idx[1:]}
+            )
+            orders = res["portfolio"].orders.records_readable
+            cols = orders["Column"].map(lambda c: c[0] if isinstance(c, tuple) else c)
+            fills_a = orders[cols == a]
+            assert fills_a.loc[fills_a.Side == "Buy", "Timestamp"].tolist() == [idx[1]]
+            assert fills_a.loc[fills_a.Side == "Sell", "Timestamp"].tolist() == [idx[3]]
+            if unlock_mode == "rebalance_unlock":
+                fills_b = orders[cols == b]
+                assert fills_b.loc[fills_b.Side == "Buy", "Timestamp"].tolist() == [idx[3]]
+        finally:
+            runner.close()
+
+
+def test_cn_equity_bars_runner_t_plus_one_intraday_add_partial_sell(
+    _cn_equity_bars_5m_db: tuple[Path, SessionCalendar],
+) -> None:
+    """NERE-3303 Gate 1 P0-1 (I6): intraday add on prior-session holding sells only prior-session shares and unlocks same-day add next session."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db, base_cal = _cn_equity_bars_5m_db
+    a, b = "000001.XSHE", "600000.XSHG"
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_cal)
+        grid_add = slot.calendar.bar_grid("5min", "2026-01-05", "2026-01-08")
+        d5_tail = grid_add[grid_add.session_id == "2026-01-05"].tail(2)
+        d6_all = grid_add[grid_add.session_id == "2026-01-06"]
+        d8_head = grid_add[grid_add.session_id == "2026-01-08"].head(1)
+        idx_add = pd.DatetimeIndex(pd.concat([d5_tail, d6_all, d8_head]).timestamp_utc)
+        bars_add = slot.bar_feed.read_execution_bars([a, b], "5min", start_utc=idx_add[0], end_utc=idx_add[-1])
+        prices_add = bars_add.pivot(index="timestamp_utc", columns="instrument_id", values="close").reindex(idx_add)
+        # Rebalance schedule (place intraday add/exit near 01-06 close):
+        #   bar 1  (01-05 15:00): buy 50% a (prior-session lot)
+        #   bar 47 (01-06 14:45): add to 100% a (same-day locked lot)
+        #   bar 48 (01-06 14:50): exit a -> must sell ONLY 01-05 lot, keep 01-06 lot locked
+        #   bar 49 (01-06 14:55): non-rebalance same-session pending_sells retry -> stays locked
+        #   bar 50 (01-08 09:35): cross-session unlock via pending_sells -> remaining 01-06 lot sells to 0.0
+        scores_add = pd.DataFrame({a: 1.0, b: 1.0}, index=idx_add)
+        scores_add.loc[idx_add[0], [a, b]] = [1.0, 1.0]      # -> bar 1 (01-05 15:00): 50% a, 50% b
+        scores_add.loc[idx_add[-5], [a, b]] = [10.0, -1.0]   # -> bar -4 (01-06 14:45): add a to 100%
+        scores_add.loc[idx_add[-4], [a, b]] = [-10.0, 10.0]  # -> bar -3 (01-06 14:50): exit a (partial sell!)
+        cfg_add = {
+            "top_k_strategy": {
+                "top_k": 2,
+                "holding_period": 1,
+                "score_source": "input_factor",
+                "weighting": {"scheme": "raw_score"},
+            }
+        }
+        runner_add = VectorBTBacktestRunner(cfg_add, slot=slot, frequency="5min")
+        try:
+            res_add = runner_add.run_backtest(
+                scores_add,
+                prices_add,
+                rebalance_dates=[idx_add[1], idx_add[-4], idx_add[-3]],
+                dynamic_pools={
+                    idx_add[1].isoformat(): [a, b],
+                    idx_add[-4].isoformat(): [a],
+                    idx_add[-3].isoformat(): [b],
+                },
+            )
+            pf_add = res_add["portfolio"]
+            pos_add = pf_add.assets().copy()
+            pos_add.columns = [c[0] if isinstance(c, tuple) else c for c in pos_add.columns]
+            pos_a = pos_add[a]
+            day1_qty = float(pos_a.iloc[1])
+            after_add_qty = float(pos_a.iloc[-4])
+            locked_qty = after_add_qty - day1_qty
+            assert day1_qty > 0 and locked_qty > 0
+            # On 01-06 14:50 (iloc[-3]) ONLY prior-session day1_qty is sold; 14:55 retry (iloc[-2]) keeps locked_qty.
+            assert float(pos_a.iloc[-3]) == pytest.approx(locked_qty, rel=1e-6)
+            assert float(pos_a.iloc[-2]) == pytest.approx(locked_qty, rel=1e-6)
+            # On 01-08 09:35 (iloc[-1]), cross-session unlock sells remaining locked_qty to 0.
+            assert float(pos_a.iloc[-1]) == pytest.approx(0.0, abs=1e-9)
+        finally:
+            runner_add.close()
+
+
+def test_cn_equity_bars_fills_at_raw_close_and_enforces_buy_limit_with_filter_off(
+    tmp_path: Path, _cn_equity_bars_mini_db: tuple[Path, SessionCalendar],
+) -> None:
+    """NERE-3303 Gate 1 P0-2 (I7) & P0-3 (I6): fills use RAW slot close under PIT input and reject limit-up buys even when enable_tday_filter=False."""
+    from factor_synthesis.core.factor_data_loader import get_complete_price_data
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    base_db, base_cal = _cn_equity_bars_mini_db
+    a, b = "000001.XSHE", "600000.XSHG"
+
+    # 1. Verbatim P0-2: PIT-adjusted price_df (10.4 on 2026-01-08 across 01-12 split) fills at RAW close 20.8.
+    with duckdb.connect(str(base_db), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_cal)
+        args = (None, "", [a, b], "2026-01-06", "2026-01-12")
+        raw = get_complete_price_data(*args, slot=slot, pit_enabled=False)
+        pit = get_complete_price_data(*args, slot=slot, pit_enabled=True)
+        assert raw[a].iloc[1] == pytest.approx(20.8)
+        assert pit[a].iloc[1] == pytest.approx(10.4)
+        scores = pd.DataFrame({a: 10.0, b: -10.0}, index=pit.index)
+        cfg = {"top_k_strategy": {"top_k": 1, "holding_period": 1, "score_source": "input_factor"}}
+        runner = VectorBTBacktestRunner(cfg, slot=slot, frequency="1d")
+        try:
+            res = runner.run_backtest(scores, pit, rebalance_dates=list(pit.index[1:2]))
+            orders = res["portfolio"].orders.records_readable
+            assert orders.loc[orders.Side == "Buy", "Price"].tolist() == pytest.approx([20.8])
+        finally:
+            runner.close()
+
+    # 2. Verbatim P0-3: enable_tday_filter=False still enforces market-level limit-up buy rejection on cn_equity_bars.
+    db_lim = tmp_path / "cn_eq_p03.duckdb"
+    shutil.copy2(base_db, db_lim)
+    with duckdb.connect(str(db_lim)) as conn:
+        conn.execute(
+            "UPDATE main.equity_daily_limits_and_halt SET high_limit=20.8 "
+            "WHERE instrument_id=? AND trade_date='2026-01-08'",
+            [a],
+        )
+    with duckdb.connect(str(db_lim), read_only=True) as conn:
+        slot_lim = build_cn_equity_bars(conn, calendar=base_cal)
+        idx = pd.DatetimeIndex(["2026-01-05", "2026-01-06", "2026-01-08"])
+        prices = pd.DataFrame({a: [20.0, 20.4, 20.8], b: [30.0, 30.6, 31.2]}, index=idx)
+        scores_lim = pd.DataFrame({a: [-10.0, 10.0, 10.0], b: [10.0, -10.0, -10.0]}, index=idx)
+        cfg_lim = {
+            "top_k_strategy": {
+                "top_k": 1,
+                "holding_period": 1,
+                "score_source": "input_factor",
+                "enable_tday_filter": False,
+            }
+        }
+        runner_lim = VectorBTBacktestRunner(cfg_lim, slot=slot_lim, frequency="1d")
+        try:
+            res_lim = runner_lim.run_backtest(scores_lim, prices, rebalance_dates=list(idx[1:]))
+            orders_lim = res_lim["portfolio"].orders.records_readable
+            symbols = orders_lim["Column"].map(lambda c: c[0] if isinstance(c, tuple) else c)
+            assert b in symbols[orders_lim.Side == "Buy"].values
+            assert a not in symbols[orders_lim.Side == "Buy"].values
+        finally:
+            runner_lim.close()
 

@@ -288,7 +288,16 @@ class SharedPortfolioPolicy:
                     for d in entry_bars:
                         runner.logger.debug(f"[Skip] 识别清仓Bar: {_bar_key(d)}")
 
-        exec_price_df = open_df if open_df is not None else price_df
+        raw_close_exec = getattr(runner, "_native_raw_exec_price_df", None)
+        if open_df is None and raw_close_exec is None and runner.slot is not None:
+            raw_close_exec = runner._slot_provider.read_raw_execution_close_frame(
+                all_dates_idx, all_stocks
+            )
+        exec_price_df = (
+            open_df
+            if open_df is not None
+            else (raw_close_exec if raw_close_exec is not None else price_df)
+        )
         active_exec_price_df = exec_price_df.copy(deep=False)
         active_exec_price_df.attrs = dict(getattr(exec_price_df, "attrs", {}))
         active_exec_price_df.attrs["execution_price_field"] = (
@@ -633,7 +642,8 @@ class SharedPortfolioPolicy:
                 if held_list
                 else set()
             )
-            if runner.enable_tday_filter:
+            enforce_market_orders = runner._slot_provider._is_native_cn_equity_slot(runner.slot)
+            if runner.enable_tday_filter or enforce_market_orders:
                 buyable_open = set(
                     account.filter_tradeable(
                         date_str, order_names, side="buy", require_non_st=True
@@ -1093,9 +1103,9 @@ class SharedPortfolioPolicy:
             stocks_to_buy = ranked_new_targets[:available_slots]
 
         intended_buy_count = len(stocks_to_buy)
+        enforce_market_orders = runner._slot_provider._is_native_cn_equity_slot(runner.slot)
         if (
-            runner.pretrade_fixed_targets
-            and runner.enable_tday_filter
+            ((runner.pretrade_fixed_targets and runner.enable_tday_filter) or enforce_market_orders)
             and stocks_to_buy
         ):
             buyable = set(

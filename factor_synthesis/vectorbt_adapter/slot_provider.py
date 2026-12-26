@@ -204,6 +204,15 @@ class SlotDataProvider:
             and rule_t_plus == 1
         )
 
+    @classmethod
+    def _is_native_cn_equity_slot(cls, slot: Optional[MarketSlot]) -> bool:
+        """Return True for non-legacy A-share slots (e.g., ``cn_equity_bars``) enforcing native rules."""
+        return bool(
+            slot is not None
+            and not cls._is_legacy_jq_ashare_slot(slot)
+            and cls._uses_cn_equity_microstructure_contract(slot)
+        )
+
     def resolve_cost_rates(self, top_k_cfg: Mapping[str, Any]) -> Tuple[float, float]:
         """Resolve ``(buy_cost_rate, sell_cost_rate)`` honoring config overrides and A-share defaults."""
         explicit = top_k_cfg.get("cost_rate")
@@ -499,16 +508,17 @@ class SlotDataProvider:
                         seen.add(bar_ts)
         return resolved
 
-    def read_execution_price_frame(
+    def _read_execution_field_frame(
         self,
         all_dates: pd.DatetimeIndex,
         columns: Sequence[str],
+        *,
+        field: str,
+        raise_on_missing: bool,
     ) -> Optional[pd.DataFrame]:
-        """Read the slot's ``entry_price_field`` execution panel when ``open_df`` is omitted."""
+        from utils.price_adjustment import PriceScale, resolve_price_scale, tag_price_scale
+
         if self.slot is None or all_dates.empty or not columns:
-            return None
-        field = self.slot.microstructure.execution_profile.entry_price_field
-        if field != "open":
             return None
         daily_naive = self.is_daily_naive_index(all_dates)
         session_map: Optional[Dict[pd.Timestamp, pd.Timestamp]] = None
@@ -519,9 +529,11 @@ class SlotDataProvider:
                 all_dates.max().strftime("%Y-%m-%d"),
             )
             if grid.empty:
-                raise ValueError(
-                    f"Slot requires entry_price_field={field!r}, but calendar bar_grid is empty"
-                )
+                if raise_on_missing:
+                    raise ValueError(
+                        f"Slot requires entry_price_field={field!r}, but calendar bar_grid is empty"
+                    )
+                return None
             start_utc = pd.Timestamp(grid["timestamp_utc"].min())
             end_utc = pd.Timestamp(grid["timestamp_utc"].max())
             session_map = {
@@ -544,13 +556,17 @@ class SlotDataProvider:
                 end_utc=end_utc.to_pydatetime(),
             )
         except Exception as exc:
-            raise ValueError(
-                f"Slot requires entry_price_field={field!r}, but execution bar read failed: {exc}"
-            ) from exc
+            if raise_on_missing:
+                raise ValueError(
+                    f"Slot requires entry_price_field={field!r}, but execution bar read failed: {exc}"
+                ) from exc
+            return None
         if bars is None or bars.empty or field not in bars.columns:
-            raise ValueError(
-                f"Slot requires entry_price_field={field!r}, but execution bars are missing {field!r}"
-            )
+            if raise_on_missing:
+                raise ValueError(
+                    f"Slot requires entry_price_field={field!r}, but execution bars are missing {field!r}"
+                )
+            return None
         frame = bars.copy()
         if daily_naive:
             if "session_id" in frame.columns and frame["session_id"].notna().all():
@@ -559,16 +575,20 @@ class SlotDataProvider:
                 ts_col = pd.to_datetime(frame["timestamp_utc"], utc=True).dt.as_unit("ns")
                 frame["_axis"] = ts_col.map(session_map)
             else:
-                raise ValueError(
-                    f"Slot requires entry_price_field={field!r}, but execution bars cannot align to session dates"
-                )
+                if raise_on_missing:
+                    raise ValueError(
+                        f"Slot requires entry_price_field={field!r}, but execution bars cannot align to session dates"
+                    )
+                return None
         else:
             frame["_axis"] = pd.to_datetime(frame["timestamp_utc"], utc=True).dt.as_unit("ns")
         frame = frame.dropna(subset=["_axis"])
         if frame.empty:
-            raise ValueError(
-                f"Slot requires entry_price_field={field!r}, but no execution bars align to backtest dates"
-            )
+            if raise_on_missing:
+                raise ValueError(
+                    f"Slot requires entry_price_field={field!r}, but no execution bars align to backtest dates"
+                )
+            return None
         wide = frame.assign(**{field: pd.to_numeric(frame[field], errors="coerce")}).pivot_table(
             index="_axis",
             columns="instrument_id",
@@ -579,15 +599,54 @@ class SlotDataProvider:
             wide.reindex(index=all_dates, columns=list(columns))
         )
         if not has_finite_positive_prices(aligned):
-            raise ValueError(
-                f"Slot requires entry_price_field={field!r}, but execution bars contain no finite positive {field!r} prices"
-            )
+            if raise_on_missing:
+                raise ValueError(
+                    f"Slot requires entry_price_field={field!r}, but execution bars contain no finite positive {field!r} prices"
+                )
+            return None
+        bars_scale = resolve_price_scale(bars)
         aligned.attrs = {
             **dict(getattr(aligned, "attrs", {})),
             PRICE_ADJUSTED_ATTR: bool(getattr(bars, "attrs", {}).get(PRICE_ADJUSTED_ATTR, False)),
             "execution_price_field": field,
         }
+        if bars_scale is PriceScale.RAW:
+            tag_price_scale(aligned, PriceScale.RAW)
         return aligned
+
+    def read_execution_price_frame(
+        self,
+        all_dates: pd.DatetimeIndex,
+        columns: Sequence[str],
+    ) -> Optional[pd.DataFrame]:
+        """Read the slot's ``entry_price_field`` execution panel when ``open_df`` is omitted."""
+        if self.slot is None or all_dates.empty or not columns:
+            return None
+        field = self.slot.microstructure.execution_profile.entry_price_field
+        if field != "open":
+            return None
+        return self._read_execution_field_frame(
+            all_dates, columns, field=field, raise_on_missing=True
+        )
+
+    def read_raw_execution_close_frame(
+        self,
+        all_dates: pd.DatetimeIndex,
+        columns: Sequence[str],
+    ) -> Optional[pd.DataFrame]:
+        """Read RAW close execution prices for native A-share close-execution slots (``cn_equity_bars``)."""
+        from utils.price_adjustment import PriceScale
+
+        if not self._is_native_cn_equity_slot(self.slot) or all_dates.empty or not columns:
+            return None
+        assert self.slot is not None
+        if getattr(self.slot.microstructure, "execution_price_scale", None) is not PriceScale.RAW:
+            return None
+        if self.slot.microstructure.execution_profile.entry_price_field != "close":
+            return None
+        return self._read_execution_field_frame(
+            all_dates, columns, field="close", raise_on_missing=False
+        )
 
     def annualization_spec(
         self,
@@ -1333,6 +1392,7 @@ class SlotDataProvider:
         price_db_path: Optional[str] = None,
         exec_price_df: Optional[pd.DataFrame] = None,
         execution_price_field: Optional[str] = None,
+        entry_session_ids: Optional[Mapping[str, str]] = None,
         on_conn_opened: Optional[Any] = None,
     ) -> List[str]:
         """Filter ``stock_list`` via ``slot.microstructure.tradability_mask``."""
@@ -1341,6 +1401,11 @@ class SlotDataProvider:
         if side not in {"buy", "sell", "both", "hold"}:
             raise ValueError(f"unsupported trade side: {side}")
         resolved_exec_field = self._normalize_execution_price_field(execution_price_field, exec_price_df)
+        entry_sessions = (
+            {str(k): str(v) for k, v in entry_session_ids.items() if v is not None}
+            if entry_session_ids and side in {"sell", "both"}
+            else {}
+        )
 
         try:
             slot, conn, newly_opened = self._resolve_slot_and_conn(
@@ -1367,9 +1432,11 @@ class SlotDataProvider:
             exact_daily_anchor = bool(expected is not None and ts_utc == expected[0])
 
         slot_scope, cache_allowed = self._slot_cache_scope_and_mutability(slot)
+        entry_key = tuple((s, entry_sessions.get(s)) for s in stock_list) if entry_sessions else None
         cache_key = (
-            "directional", self.frequency, slot_scope, exact_daily_anchor,
-            date_str, tuple(stock_list), side, require_non_st, resolved_exec_field,
+            ("directional", self.frequency, slot_scope, exact_daily_anchor, date_str, tuple(stock_list), side, require_non_st, resolved_exec_field)
+            if entry_key is None
+            else ("directional", self.frequency, slot_scope, exact_daily_anchor, date_str, tuple(stock_list), side, require_non_st, resolved_exec_field, entry_key)
         )
         if cache_allowed and exact_daily_anchor and cache_key in self.tradeability_cache:
             return list(self.tradeability_cache[cache_key])
@@ -1380,7 +1447,7 @@ class SlotDataProvider:
                 exec_price_df=exec_price_df, resolved_exec_field=resolved_exec_field,
                 use_cache=cache_allowed, slot_scope=slot_scope,
             )
-            if exact_daily_anchor
+            if exact_daily_anchor and not entry_sessions
             else None
         )
         if batch is not None:
@@ -1394,7 +1461,11 @@ class SlotDataProvider:
             return allowed
 
         row_cache = self.tradeability_cache if cache_allowed else None
-        row_key_fn = lambda s: ("directional_row", self.frequency, slot_scope, exact_daily_anchor, date_str, s, resolved_exec_field)
+        row_key_fn = lambda s: (
+            ("directional_row", self.frequency, slot_scope, exact_daily_anchor, date_str, s, resolved_exec_field)
+            if s not in entry_sessions
+            else ("directional_row", self.frequency, slot_scope, exact_daily_anchor, date_str, s, resolved_exec_field, entry_sessions[s])
+        )
         unresolved = [s for s in stock_list if row_cache is None or row_key_fn(s) not in row_cache]
         local_states: Dict[str, Dict[str, bool]] = {}
         any_df_dependent = False
@@ -1419,6 +1490,8 @@ class SlotDataProvider:
                     ts_utc=ts_utc,
                     session_id=session_id,
                 )
+                if stock in entry_sessions:
+                    row_grid["entry_session_id"] = entry_sessions[stock]
                 is_df_dependent = exec_px is None or exec_px_from_df
                 if is_df_dependent:
                     any_df_dependent = True
