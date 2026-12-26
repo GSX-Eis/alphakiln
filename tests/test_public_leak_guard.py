@@ -463,3 +463,69 @@ def test_nere3280_spoofed_github_merge_commit_non_allowlist_author_is_blocked(
     captured = capsys.readouterr()
     assert "unapproved_commit_email" in captured.err
     assert non_noreply_author not in (captured.out + captured.err)
+
+
+def test_nere3280_b2_hashed_commit_email_allowlist_and_blacklist_precedence(
+    tmp_path: Path,
+    _allowlist_base_repo: tuple[Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3280 Option B2: SHA-256 allowlist approves normalized hashes while blacklist still takes precedence."""
+    import hashlib
+    import re
+    import shutil
+
+    assert guard._ALLOWED_COMMIT_EMAIL_SHA256S == frozenset({
+        "1af2b3de9a9ce21d613419bf3267fbe98e732e5d4c6940f554fff5e3485ab3b0",
+    })
+
+    base_repo, info = _allowlist_base_repo
+    repo = tmp_path / "b2_hashed_allowlist"
+    shutil.copytree(base_repo, repo)
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", info["cutoff_sha"])
+
+    approved_raw = "Approved.Hash.Owner@Example.ORG"
+    approved_digest = hashlib.sha256(approved_raw.strip().lower().encode("utf-8")).hexdigest()
+    unapproved_email = _j("unknown_user", "@outside-allowlist.example")
+    blacklisted_but_hashed = "forbidden.overlap@private-fixture.example"
+    blacklisted_digest = hashlib.sha256(blacklisted_but_hashed.encode("utf-8")).hexdigest()
+
+    monkeypatch.setattr(guard, "_ALLOWED_COMMIT_EMAIL_SHA256S", frozenset({approved_digest, blacklisted_digest}))
+
+    # 1. Normalized hash match passes (case-insensitive)
+    _git(repo, "checkout", "-b", "hash_ok", info["pr_ok"])
+    hash_ok_sha = _commit_with_emails(
+        repo, "hash_ok.py", "H = 1\n", "Hashed allowlist ok",
+        author_email=approved_raw, committer_email=info["good_gh"],
+    )
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{hash_ok_sha}", "--check-commits"]) == 0
+
+    # 2. Unapproved email not in plaintext or hash allowlist is still blocked and redacted
+    _git(repo, "checkout", "-b", "hash_miss", info["pr_ok"])
+    hash_miss_sha = _commit_with_emails(
+        repo, "hash_miss.py", "M = 1\n", "Unapproved email",
+        author_email=unapproved_email, committer_email=info["good_author"],
+    )
+    capsys.readouterr()
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{hash_miss_sha}", "--check-commits"]) == 1
+    miss_out = capsys.readouterr()
+    assert "unapproved_commit_email" in miss_out.err
+    assert unapproved_email not in (miss_out.out + miss_out.err)
+
+    # 3. Blacklist takes precedence even if email hash is present in _ALLOWED_COMMIT_EMAIL_SHA256S
+    monkeypatch.setattr(
+        guard,
+        "_FORBIDDEN_EMAIL_PATTERNS",
+        (("synthetic_overlap_blacklist", re.compile(re.escape(blacklisted_but_hashed), re.IGNORECASE)),),
+    )
+    _git(repo, "checkout", "-b", "hash_blacklisted", info["pr_ok"])
+    hash_bl_sha = _commit_with_emails(
+        repo, "hash_bl.py", "B = 1\n", "Blacklisted despite hash",
+        author_email=blacklisted_but_hashed, committer_email=info["good_gh"],
+    )
+    capsys.readouterr()
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{hash_bl_sha}", "--check-commits"]) == 1
+    bl_out = capsys.readouterr()
+    assert "synthetic_overlap_blacklist" in bl_out.err
+    assert blacklisted_but_hashed not in (bl_out.out + bl_out.err)
