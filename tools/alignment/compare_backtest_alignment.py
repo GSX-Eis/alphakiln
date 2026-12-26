@@ -92,6 +92,20 @@ def _max_abs_diff(
     return float(max(diffs))
 
 
+_SPEARMAN_TOL = 1e-12
+
+
+def _spearman_status(rho: Optional[float]) -> str:
+    """Classify Spearman correlation while tolerating ULP rounding at inclusive bounds."""
+    if rho is None:
+        return "NO_DATA"
+    if rho >= 0.99 - _SPEARMAN_TOL:
+        return "PASS"
+    if rho >= 0.95 - _SPEARMAN_TOL:
+        return "WARN"
+    return "FAIL"
+
+
 def _select_top_k(
     scores: dict[str, float], ranks: dict[str, Any], k: int = 10
 ) -> set[str]:
@@ -181,12 +195,7 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
         "per_factor": factor_correlations,
         "avg_spearman": round(float(avg_rho), 6) if avg_rho is not None else None,
     }
-    if avg_rho is not None:
-        raw_result["status"] = (
-            "PASS" if avg_rho >= 0.99 else ("WARN" if avg_rho >= 0.95 else "FAIL")
-        )
-    else:
-        raw_result["status"] = "NO_DATA"
+    raw_result["status"] = _spearman_status(avg_rho)
     result["levels"]["L2_raw_factors"] = raw_result
 
     # Level 3: Preprocessed Values (stage3_zscore)
@@ -214,12 +223,7 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
         "per_factor": zs_correlations,
         "avg_spearman": round(float(avg_zs_rho), 6) if avg_zs_rho is not None else None,
     }
-    if avg_zs_rho is not None:
-        zs_result["status"] = (
-            "PASS" if avg_zs_rho >= 0.99 else ("WARN" if avg_zs_rho >= 0.95 else "FAIL")
-        )
-    else:
-        zs_result["status"] = "NO_DATA"
+    zs_result["status"] = _spearman_status(avg_zs_rho)
     result["levels"]["L3_preprocessed"] = zs_result
 
     # Level 4: Composite Scores (stage4_composite)
@@ -307,14 +311,7 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
         "top_k_overlap": top_k_overlap,
         "top_k_overlap_pct": top_k_overlap_pct,
     }
-    if composite_rho is not None:
-        composite_result["status"] = (
-            "PASS"
-            if composite_rho >= 0.99
-            else ("WARN" if composite_rho >= 0.95 else "FAIL")
-        )
-    else:
-        composite_result["status"] = "NO_DATA"
+    composite_result["status"] = _spearman_status(composite_rho)
     result["levels"]["L4_composite"] = composite_result
 
     # Level 5: Trading Decisions - target holdings overlap + buy/sell agreement
@@ -447,16 +444,23 @@ def compare_all(jq_data: dict, local_data: dict) -> dict[str, Any]:
         fail_count = statuses.count("FAIL")
         warn_count = statuses.count("WARN")
         pass_count = statuses.count("PASS")
+        no_data_count = statuses.count("NO_DATA")
         total = len(statuses)
+        if fail_count > 0:
+            overall = "FAIL"
+        elif warn_count > 0:
+            overall = "WARN"
+        elif pass_count > 0:
+            overall = "PASS"
+        else:
+            overall = "NO_DATA"
         report["aggregate"][level_name] = {
             "PASS": pass_count,
             "WARN": warn_count,
             "FAIL": fail_count,
-            "NO_DATA": statuses.count("NO_DATA"),
+            "NO_DATA": no_data_count,
             "total": total,
-            "overall": "PASS"
-            if fail_count == 0 and warn_count == 0
-            else ("WARN" if fail_count == 0 else "FAIL"),
+            "overall": overall,
         }
 
     return report
@@ -562,7 +566,15 @@ def print_report(report: dict):
                 )
 
     if shown == 0:
-        print("  ✅ All dates PASS across all levels")
+        has_no_data = any(
+            agg == "NO_DATA"
+            or (isinstance(agg, dict) and agg.get("NO_DATA", 0) > 0)
+            for agg in report["aggregate"].values()
+        )
+        if report["per_date"] and not has_no_data:
+            print("  ✅ All dates PASS across all levels")
+        else:
+            print("  ℹ️ No FAIL/WARN dates (some or all levels have NO_DATA)")
 
 
 def main():

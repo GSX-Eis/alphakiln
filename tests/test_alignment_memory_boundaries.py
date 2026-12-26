@@ -162,3 +162,61 @@ def test_nere3288_compare_backtest_alignment_spearman_max_diff_and_top10_determi
     assert res_unranked["levels"]["L4_composite"]["top10_overlap"] == 10
     assert res_unranked["levels"]["L2_raw_factors"]["avg_spearman"] is None
     assert res_unranked["levels"]["L2_raw_factors"]["status"] == "NO_DATA"
+
+
+def test_nere3288_alignment_summary_preserves_no_data(capsys):
+    """NERE-3288 R1 P1-1: all-NO_DATA levels aggregate to NO_DATA and print_report does not claim all PASS."""
+    from tools.alignment.compare_backtest_alignment import compare_all, print_report
+
+    date = "2024-01-02"
+    a, b = {"f": {"A": 1.0, "B": 2.0}}, {"f": {"A": 2.0, "B": 1.0}}
+    jq = {date: {"stage2_raw": a, "stage3_zscore": a}}
+    local = {date: {"stage2_raw": b, "stage3_zscore": b}}
+    report = compare_all(jq, local)
+    for name in ("L2_raw_factors", "L3_preprocessed"):
+        assert report["per_date"][date]["levels"][name]["status"] == "NO_DATA"
+        assert report["aggregate"][name]["overall"] == "NO_DATA"
+    print_report(report)
+    assert "All dates PASS across all levels" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("n,gaps,rho,status", [
+    (49, (22, 2, 1, 1), 0.95, "WARN"),
+    (400, (230, 20, 5, 2, 2), 0.99, "PASS"),
+])
+def test_nere3288_composite_spearman_inclusive_thresholds(n, gaps, rho, status):
+    """NERE-3288 R1 P1-2: inclusive 0.95/0.99 Spearman thresholds tolerate floating-point rounding."""
+    from tools.alignment.compare_backtest_alignment import compare_date
+
+    left, right = list(range(n)), list(range(n))
+    i = 0
+    for gap in gaps:
+        right[i], right[i + gap] = right[i + gap], right[i]
+        i += gap + 1
+
+    def stage(values):
+        return {"stage4_composite": {f"S{k:03}": {"score": v} for k, v in enumerate(values)}}
+
+    level = compare_date(stage(left), stage(right), "2024-01-02")["levels"]["L4_composite"]
+    assert level["spearman"] == rho
+    assert level["status"] == status
+
+
+def test_nere3288_top10_overlap_uses_rank_then_score_and_code():
+    """NERE-3288 R1 P1-3: rank and score each independently change top-10 membership vs code order."""
+    from tools.alignment.compare_backtest_alignment import compare_date
+
+    codes = [f"S{i:02}" for i in range(12)]
+    forward = list(enumerate(codes))
+    reverse = list(reversed(forward))
+
+    def overlap(left, right):
+        result = compare_date({"stage4_composite": left}, {"stage4_composite": right}, "2024-01-02")
+        return result["levels"]["L4_composite"]["top10_overlap"]
+
+    ranked = {code: {"score": 1.0, "rank": i + 1} for i, code in forward}
+    ranked_reverse = {code: {"score": 1.0, "rank": 12 - i} for i, code in reverse}
+    assert overlap(ranked, ranked_reverse) == 8
+    scored = {code: {"score": float(i >= 10)} for i, code in reverse}
+    tied = {code: {"score": 0.0} for code in codes}
+    assert overlap(scored, tied) == 8

@@ -200,3 +200,17 @@ def test_nere3288_quantile_elasticnet_elastic_positive_zero_alpha_and_invalid_we
     ):
         with pytest.raises(ValueError):
             QuantileElasticNet(alpha=0.05, l1_ratio=1.0, quantile=0.8).fit(X, y, sample_weight=bad_sw)
+
+
+def test_nere3288_positive_mixed_quantile_penalty_matches_hand_solution() -> None:
+    """NERE-3288 R1 P1-4: l1_ratio=0.5, positive=True, alpha>0 matches analytic optimum 0.000505."""
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+
+    X = np.array([[-1.0], [1.0]])
+    y = np.array([-0.02, 0.02])
+    model = QuantileElasticNet(alpha=0.05, l1_ratio=0.5, quantile=0.75, positive=True).fit(X, y)
+    r = y - model.predict(X)
+    beta = model.coef_[0]
+    loss = np.maximum(0.75 * r, -0.25 * r).mean() + 0.025 * abs(beta) + 0.0125 * beta**2
+    assert beta >= 0.0
+    assert abs(loss - 0.000505) < 2e-6
