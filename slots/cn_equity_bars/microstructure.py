@@ -37,18 +37,18 @@ class CnEquityMicrostructure:
         return True if status == 'true' else (False if status == 'false' else None)
 
     def _raw_grid_prices(self, frame: pd.DataFrame, instrument_id: str, days: list[str]) -> pd.Series:
-        sids = frame['session_id'].astype(str)
-        out = pd.Series(np.nan, index=frame.index, dtype=float)
-        raw_fields = frame['execution_price_field'] if 'execution_price_field' in frame.columns else pd.Series('close', index=frame.index)
+        sids = frame['session_id'].astype(str).reset_index(drop=True)
+        out_vals = np.full(len(frame), np.nan, dtype=float)
+        raw_fields = frame['execution_price_field'].reset_index(drop=True) if 'execution_price_field' in frame.columns else pd.Series('close', index=sids.index)
         fields = [str(v).strip() if pd.notna(v) and str(v).strip() else 'close' for v in raw_fields]
         if bad := [f for f in set(fields) if f not in _RAW_PRICE_FIELDS]:
             raise ValueError(f'Unsupported execution_price_field: {bad[0]!r}')
-        ts_bar = pd.to_datetime(frame['bar_timestamp_utc'], utc=True, errors='coerce') if 'bar_timestamp_utc' in frame.columns else pd.Series(pd.NaT, index=frame.index, dtype='datetime64[ns, UTC]')
+        ts_bar = pd.to_datetime(frame['bar_timestamp_utc'].reset_index(drop=True), utc=True, errors='coerce') if 'bar_timestamp_utc' in frame.columns else pd.Series(pd.NaT, index=sids.index, dtype='datetime64[ns, UTC]')
         if 'timestamp_utc' in frame.columns:
-            ts_bar = ts_bar.fillna(pd.to_datetime(frame['timestamp_utc'], utc=True, errors='coerce'))
-        f_bar = frame['bar_frequency'] if 'bar_frequency' in frame.columns else pd.Series(None, index=frame.index, dtype=object)
+            ts_bar = ts_bar.fillna(pd.to_datetime(frame['timestamp_utc'].reset_index(drop=True), utc=True, errors='coerce'))
+        f_bar = frame['bar_frequency'].reset_index(drop=True) if 'bar_frequency' in frame.columns else pd.Series(None, index=sids.index, dtype=object)
         if 'frequency' in frame.columns:
-            f_bar = f_bar.where(f_bar.notna() & f_bar.astype(str).str.strip().ne(''), frame['frequency'])
+            f_bar = f_bar.where(f_bar.notna() & f_bar.astype(str).str.strip().ne(''), frame['frequency'].reset_index(drop=True))
         close_map = {sid: self.calendar.session_on(sid).segments[-1][1] for sid in days if self.calendar.session_on(sid) is not None}
         groups: dict[tuple[str, str], list[int]] = {}
         for pos, (sid, t, f_raw, fld) in enumerate(zip(sids, ts_bar, f_bar, fields)):
@@ -60,20 +60,19 @@ class CnEquityMicrostructure:
             if tbl is not None:
                 groups.setdefault((tbl, fld), []).append(pos)
         for (tbl, fld), positions in groups.items():
-            idx = frame.index[positions]
             if tbl == 'market_bars_1d':
                 d_days = sorted(set(sids.iloc[positions]))
                 bcols = require_native_table(self.connection, tbl, required_columns=('instrument_id', 'timestamp_utc', fld), field=fld)
                 td_sql = trade_date_sql_expr('timestamp_utc', bcols['timestamp_utc'])
                 d_map = {str(s): (float(v) if v is not None else np.nan) for s, v in self.connection.execute(f'SELECT {td_sql}::VARCHAR, CAST({identifier(fld)} AS DOUBLE) FROM main.market_bars_1d WHERE instrument_id=? AND {td_sql} IN (SELECT unnest(?)::DATE)', [instrument_id, d_days]).fetchall()}
-                out.loc[idx] = sids.iloc[positions].map(d_map).to_numpy(dtype=float)
+                out_vals[positions] = sids.iloc[positions].map(d_map).to_numpy(dtype=float)
             elif self.connection.execute("SELECT 1 FROM information_schema.tables WHERE table_schema='main' AND table_name=?", [tbl]).fetchone():
                 sub_ts = ts_bar.iloc[positions]
                 valid_ts = [t.to_pydatetime() for t in sub_ts.dropna().unique()]
                 if valid_ts:
                     px_map = {pd.Timestamp(t).tz_convert('UTC') if pd.Timestamp(t).tzinfo else pd.Timestamp(t, tz='UTC'): (float(v) if v is not None else np.nan) for t, v in self.connection.execute(f'SELECT timestamp_utc, CAST({identifier(fld)} AS DOUBLE) FROM main.{identifier(tbl)} WHERE instrument_id=? AND timestamp_utc IN (SELECT unnest(?))', [instrument_id, valid_ts]).fetchall()}
-                    out.loc[idx] = sub_ts.map(px_map).to_numpy(dtype=float)
-        return out
+                    out_vals[positions] = sub_ts.map(px_map).to_numpy(dtype=float)
+        return pd.Series(out_vals, index=frame.index, dtype=float)
 
     def tradability_mask(self, grid: pd.DataFrame | ExecutionView | SignalView, *, instrument_id: str, exclude_st: bool = True) -> pd.Series:
         """Enforce raw-price limits, halt, ST, and T+1 rules on ``grid`` for ``instrument_id``."""

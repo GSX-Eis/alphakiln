@@ -951,3 +951,19 @@ def test_valuation_outside_verified_calendar_is_empty(base_mini_db: Path, tmp_pa
         grid = slot.calendar.bar_grid('5min', day, day).iloc[:1].assign(instrument_id=inst)
         out = slot.read_aux_features(grid, features=['equity_valuation_1d.market_cap'])
         assert out.empty and str(out['available_at_utc'].dtype) == 'datetime64[ns, UTC]'
+
+
+@pytest.mark.parametrize('freq', ['5min', '1d'])
+def test_raw_grid_lookup_preserves_repeated_index_labels(base_mini_db: Path, freq: str) -> None:
+    inst = '000001.XSHE'
+    with _open_ro(base_mini_db) as conn:
+        slot = build_cn_equity_bars(conn)
+        raw_grid = (
+            slot.calendar.bar_grid('5min', '2026-01-08', '2026-01-08').iloc[:2]
+            if freq == '5min'
+            else slot.calendar.bar_grid('1d', '2026-01-08', '2026-01-09').iloc[:2]
+        )
+        grid = raw_grid.assign(instrument_id=inst, side='buy').set_axis([7, 7])
+        mask = slot.microstructure.tradability_mask(grid, instrument_id=inst)
+        assert mask.index.equals(grid.index)
+        assert mask.tolist() == [True, True]
