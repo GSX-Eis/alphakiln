@@ -410,6 +410,7 @@ def _run_dynamic_pool_mode(
                         slot_declared_frequency=config.get("_slot_bar_frequency"),
                         configured_frequency=config.get("data_frequency"),
                         configured_output_frequency=config.get("output_frequency"),
+                        analysis_mode=config.get("analysis_mode") or "cross_sectional",
                     )
                 )
             except ValueError as exc:
@@ -465,6 +466,7 @@ def _load_static_factors(
     def _native_opts(cls: type) -> Dict[str, Any]:
         from utils.time_axis.frequency import resolve_slot_factor_frequencies
 
+        analysis_mode = config.get('analysis_mode') or 'cross_sectional'
         try:
             data_freq, out_freq = resolve_slot_factor_frequencies(
                 native_slot,
@@ -472,15 +474,35 @@ def _load_static_factors(
                 slot_declared_frequency=config.get('_slot_bar_frequency'),
                 configured_frequency=config.get('data_frequency'),
                 configured_output_frequency=config.get('output_frequency'),
+                analysis_mode=analysis_mode,
             )
         except ValueError as exc:
             raise _NativeSlotPreconditionError(str(exc)) from exc
         return {
             'slot': native_slot, 'slot_config_hash': getattr(native_slot, 'slot_config_hash', None),
-            'analysis_mode': config.get('analysis_mode') or 'cross_sectional',
+            'analysis_mode': analysis_mode,
             'data_frequency': data_freq,
             'output_frequency': out_freq,
         }
+
+    def _load_one_native(cls: type) -> Any:
+        from utils.time_axis.frequency import validate_slot_factor_instance_frequencies
+
+        opts = _native_opts(cls)
+        factor_obj = FactorLoader.load_factor_from_file(
+            config.get('factor_file') or inspect.getfile(cls), None, config['start_date'], config['end_date'],
+            config['code_list'], config.get('cache_dir'), class_name=cls.__name__, **opts,
+        )[0]
+        try:
+            validate_slot_factor_instance_frequencies(
+                native_slot, factor_obj,
+                expected_input_frequency=opts['data_frequency'],
+                expected_output_frequency=opts['output_frequency'],
+                slot_declared_frequency=config.get('_slot_bar_frequency'),
+            )
+        except ValueError as exc:
+            raise _NativeSlotPreconditionError(str(exc)) from exc
+        return factor_obj
 
     if config.get('factor_file'):
         static_classes = FactorLoader.load_factor_class_from_file(config['factor_file'], config.get('factor_class'))
@@ -494,12 +516,7 @@ def _load_static_factors(
             config['factor_dir'], engine, config['start_date'], config['end_date'], config['code_list'],
             config.get('cache_dir'), **data_options,
         )
-    batch_load = (lambda: [
-        FactorLoader.load_factor_from_file(
-            config.get('factor_file') or inspect.getfile(cls), None, config['start_date'], config['end_date'],
-            config['code_list'], config.get('cache_dir'), class_name=cls.__name__, **_native_opts(cls),
-        )[0] for cls in static_classes
-    ]) if is_native_slot else legacy_load
+    batch_load = (lambda: [_load_one_native(cls) for cls in static_classes]) if is_native_slot else legacy_load
     if not static_classes:
         raise RuntimeError("no factors loaded")
     execution['expected'] = len(static_classes)
@@ -875,12 +892,14 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                     result["metrics"]["failure_reason"] = "invalid_config"
                     result["metrics"]["error"] = config_error
                     raise _ConfigValidationError(config_error)
+                from utils.time_axis.frequency import SlotFrequencyMismatchError
+
                 try:
                     main(config, execution=result["execution"], metrics=result["metrics"])
-                except _NativeSlotPreconditionError as exc:
+                except (_NativeSlotPreconditionError, SlotFrequencyMismatchError) as exc:
                     result["metrics"]["failure_reason"] = "precondition_failed"
                     result["metrics"]["error"] = str(exc)
-                    raise
+                    raise _NativeSlotPreconditionError(str(exc)) from exc
                 finally:
                     gate_reports = config.get("_causal_gate_reports") or []
                     if gate_reports:

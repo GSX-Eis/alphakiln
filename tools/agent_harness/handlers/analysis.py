@@ -327,7 +327,7 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             if cand.is_file():
                 slot_arg = str(cand)
         if not args.fake_result:
-            from contextlib import ExitStack
+            from contextlib import ExitStack, redirect_stdout
             from backtest_and_analysis.factor_loader import FactorLoader
             from tools.agent_harness.handlers.causal_gate import _resolve_slot_and_defaults, _slot_provenance
             from utils.factor_core.slot_binding import uses_legacy_panel_adapter
@@ -364,9 +364,10 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                             )
                             if not factor_path.is_file():
                                 raise FileNotFoundError(f"Factor file not found: {factor_path}")
-                            classes = FactorLoader.load_factor_class_from_file(
-                                str(factor_path), cfg_dict.get("factor_class"),
-                            )
+                            with redirect_stdout(sys.stderr):
+                                classes = FactorLoader.load_factor_class_from_file(
+                                    str(factor_path), cfg_dict.get("factor_class"),
+                                )
                             if not classes:
                                 raise ValueError(f"No FactorBase subclasses found in {factor_path}")
                             slot_decl_freq = frozen.bar_feed.options.get("frequency")
@@ -376,6 +377,7 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                                     cls,
                                     slot_declared_frequency=slot_decl_freq,
                                     configured_output_frequency=cfg_dict.get("output_frequency"),
+                                    analysis_mode="cross_sectional",
                                 )
                                 for cls in classes
                             ]

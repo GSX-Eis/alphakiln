@@ -112,6 +112,26 @@ class FactorFrequencyRoute:
         return cls(frequency, explicit, explicit and frequency.kind == 'intraday')
 
 
+class SlotFrequencyMismatchError(ValueError):
+    """Fail-closed error when Slot, factor declaration, or factor instance frequencies conflict."""
+
+
+def _canonical_frequency(raw: Any, label: str) -> str | None:
+    if raw is None:
+        return None
+    parsed = raw if isinstance(raw, Frequency) else Frequency.parse(raw)
+    if not parsed.is_valid or parsed.canonical is None:
+        raise SlotFrequencyMismatchError(f'Invalid {label}: {raw!r}')
+    return parsed.canonical
+
+
+def _slot_feed_frequency(slot: Any, slot_declared_frequency: Any = None) -> str | None:
+    feed = getattr(slot, 'bar_feed', None) if slot is not None else None
+    return _canonical_frequency(getattr(feed, 'frequency', None), 'slot.bar_feed.frequency') or _canonical_frequency(
+        slot_declared_frequency, 'slot bar_feed.options.frequency',
+    )
+
+
 def resolve_slot_factor_frequencies(
     slot: Any,
     factor_class: type | None = None,
@@ -120,27 +140,17 @@ def resolve_slot_factor_frequencies(
     configured_frequency: Any = None,
     configured_output_frequency: Any = None,
     slot_declared_frequency: Any = None,
+    analysis_mode: str | None = None,
 ) -> tuple[str, str]:
     """Validate and resolve canonical ``(input_frequency, output_frequency)`` for a Slot + Factor."""
-    def _canonical(raw: Any, label: str) -> str | None:
-        if raw is None:
-            return None
-        parsed = raw if isinstance(raw, Frequency) else Frequency.parse(raw)
-        if not parsed.is_valid or parsed.canonical is None:
-            raise ValueError(f'Invalid {label}: {raw!r}')
-        return parsed.canonical
-
-    feed = getattr(slot, 'bar_feed', None) if slot is not None else None
-    slot_freq = _canonical(getattr(feed, 'frequency', None), 'slot.bar_feed.frequency') or _canonical(
-        slot_declared_frequency, 'slot bar_feed.options.frequency',
-    )
+    slot_freq = _slot_feed_frequency(slot, slot_declared_frequency)
     factor_name = getattr(factor_class, '__name__', 'factor') if factor_class is not None else 'factor'
-    factor_freq = _canonical(
+    factor_freq = _canonical_frequency(
         getattr(factor_class, 'DATA_FREQUENCY', None) if factor_class is not None else None,
         f'{factor_name}.DATA_FREQUENCY',
     )
-    req_freq = _canonical(requested_frequency, 'requested frequency')
-    cfg_freq = _canonical(configured_frequency, 'configured data_frequency')
+    req_freq = _canonical_frequency(requested_frequency, 'requested frequency')
+    cfg_freq = _canonical_frequency(configured_frequency, 'configured data_frequency')
 
     sources = [
         (name, val)
@@ -154,17 +164,58 @@ def resolve_slot_factor_frequencies(
     distinct = {val for _, val in sources}
     if len(distinct) > 1:
         detail = ', '.join(f'{name}={val!r}' for name, val in sources)
-        raise ValueError(f'Slot/factor frequency mismatch: {detail}')
+        raise SlotFrequencyMismatchError(f'Slot/factor frequency mismatch: {detail}')
 
     input_freq = next(iter(distinct), None) or cfg_freq or '1d'
-    factor_out = _canonical(
+    factor_out = _canonical_frequency(
         getattr(factor_class, 'OUTPUT_FREQUENCY', None) if factor_class is not None else None,
         f'{factor_name}.OUTPUT_FREQUENCY',
     )
-    cfg_out = _canonical(configured_output_frequency, 'configured output_frequency')
+    cfg_out = _canonical_frequency(configured_output_frequency, 'configured output_frequency')
     if factor_out is not None and cfg_out is not None and factor_out != cfg_out:
-        raise ValueError(
+        raise SlotFrequencyMismatchError(
             f'Output frequency mismatch: factor OUTPUT_FREQUENCY={factor_out!r}, '
             f'configured output_frequency={cfg_out!r}'
         )
-    return input_freq, factor_out or cfg_out or input_freq
+    feed = getattr(slot, 'bar_feed', None) if slot is not None else None
+    native_cs_default = (
+        analysis_mode == 'cross_sectional'
+        and slot is not None
+        and getattr(feed, 'provider_kind', None) != 'jq_ashare_local'
+    )
+    default_out = '1d' if native_cs_default else input_freq
+    return input_freq, factor_out or cfg_out or default_out
+
+
+def validate_slot_factor_instance_frequencies(
+    slot: Any,
+    factor: Any,
+    *,
+    expected_input_frequency: Any = None,
+    expected_output_frequency: Any = None,
+    slot_declared_frequency: Any = None,
+) -> tuple[str, str]:
+    """Verify instantiated factor frequencies still match the bound Slot and resolved contract."""
+    actual_in = _canonical_frequency(getattr(factor, 'data_frequency', None), 'factor.data_frequency')
+    actual_out = _canonical_frequency(getattr(factor, 'output_frequency', None), 'factor.output_frequency')
+    if actual_in is None or actual_out is None:
+        raise SlotFrequencyMismatchError(
+            f'Factor instance missing canonical frequency: data_frequency={actual_in!r}, output_frequency={actual_out!r}'
+        )
+    slot_freq = _slot_feed_frequency(slot, slot_declared_frequency)
+    exp_in = _canonical_frequency(expected_input_frequency, 'expected input frequency')
+    exp_out = _canonical_frequency(expected_output_frequency, 'expected output frequency')
+    if slot_freq is not None and actual_in != slot_freq:
+        raise SlotFrequencyMismatchError(
+            f'Slot/factor instance frequency mismatch: slot.bar_feed.frequency={slot_freq!r}, '
+            f'factor.data_frequency={actual_in!r}'
+        )
+    if exp_in is not None and actual_in != exp_in:
+        raise SlotFrequencyMismatchError(
+            f'Factor instance frequency mismatch: expected={exp_in!r}, factor.data_frequency={actual_in!r}'
+        )
+    if exp_out is not None and actual_out != exp_out:
+        raise SlotFrequencyMismatchError(
+            f'Factor instance output_frequency mismatch: expected={exp_out!r}, factor.output_frequency={actual_out!r}'
+        )
+    return actual_in, actual_out

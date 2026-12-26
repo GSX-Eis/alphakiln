@@ -1590,3 +1590,152 @@ def test_g2_cb6_intraday_vwap_missing_money_no_spurious_gap(money_vals: list[flo
     assert out.iloc[-1] == pytest.approx(0.0)
 
 
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P0/P1 regression tests (NERE-3351: P0-1, P1-1, P1-2)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(('slot', 'override', 'settings', 'expected'), [
+    pytest.param('02_5min', '    OUTPUT_FREQUENCY = None\n', {'output_frequency': 'daily'}, (0, 0), marks=pytest.mark.slow),
+    ('01_daily', "    DATA_FREQUENCY = '1d'\n    def __init__(self, *a, **kw):\n        kw['data_frequency'] = '5min'\n        super().__init__(*a, **kw)\n", {}, (2, 2)),
+])
+def test_cb2_review_frequency_contract(
+    base_mini_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    slot: str, override: str, settings: dict[str, object], expected: tuple[int, int],
+) -> None:
+    import json
+    import run_analysis_main
+    from tools.agent_harness import runner as harness_runner
+    from tools.agent_harness.cli import main
+
+    def _inprocess_run_subprocess(
+        *, action, output_dir, run_id, command, timeout_sec, started_at, artifacts, json_out, success_metrics_builder,
+    ):
+        try:
+            run_analysis_main.cli_main(command[2:])
+            rc = 0
+        except SystemExit as exc:
+            rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        extra = success_metrics_builder('', '') if success_metrics_builder is not None else {}
+        if rc != 0 or extra.pop('_execution_failed', False):
+            reason, exit_code, detail = harness_runner._classify_subprocess_failure(
+                action=action, subprocess_exit_code=rc, extra_metrics=extra,
+            )
+            res = harness_runner._failure_result(
+                action=action, mode='subprocess', output_dir=output_dir, run_id=run_id,
+                command=command, started_at=started_at, reason=reason, exit_code=exit_code,
+                metrics={'subprocess_exit_code': rc, **extra}, artifacts=artifacts,
+            )
+            if detail:
+                res.error['message'] = detail
+            return harness_runner._complete_result(res, json_out=json_out)
+        return harness_runner._complete_result(
+            harness_runner._success_result(
+                action=action, mode='subprocess', output_dir=output_dir, run_id=run_id,
+                command=command, started_at=started_at, metrics=extra, artifacts=artifacts,
+            ), json_out=json_out,
+        )
+
+    monkeypatch.setattr(harness_runner, '_run_subprocess', _inprocess_run_subprocess)
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps({'market_dbs': {'cn_equity_jq_20y_v1': str(base_mini_db)}}))
+    factor = tmp_path / 'probe.py'
+    factor.write_text(
+        'from examples.cn_equity_bars import NativeIntradayVwapGapFactor\n'
+        'class Probe(NativeIntradayVwapGapFactor):\n' + override,
+        encoding='utf-8',
+    )
+    cfg = tmp_path / 'analysis.json'
+    cfg.write_text(json.dumps({
+        'analysis_settings': settings,
+        'analysis_period': {'start_date': '2026-01-13', 'end_date': '2026-01-16'},
+        'dynamic_pools': {'all_a': {'rebalance_schedule': 'weekly', 'filters': [{'field': 'paused', 'operator': '==', 'value': 0}]}},
+        'results_database': {'db_backend': 'duckdb', 'duckdb_path': str(tmp_path / 'results.duckdb'), 'factor_values_store': str(tmp_path / 'store')},
+    }), encoding='utf-8')
+    common = [
+        '--factor', str(factor), '--slot', str(CFG_DIR / 'slots' / (slot + '.yaml')),
+        '--market-db', 'cn_equity_jq_20y_v1', '--analysis-mode', 'cross_sectional', '--output-root', str(tmp_path / 'out'),
+    ]
+    rc_mat = main(['single-factor-analysis', *common, '--config', str(cfg), '--materialize-only'])
+    mat = json.loads(capsys.readouterr().out)
+    rc_gate = main([
+        'verify-factor-causality', *common,
+        '--instruments', '000001.XSHE,000002.XSHE,600000.XSHG,600001.XSHG',
+        '--start-date', '2026-01-13', '--end-date', '2026-01-16', '--n-truncations', '1', '--n-pit-samples', '1',
+    ])
+    gate = json.loads(capsys.readouterr().out)
+    assert (rc_mat, rc_gate) == expected
+    if expected == (0, 0):
+        assert tuple(mat['metrics'][k] for k in ('frequency', 'output_frequency')) == tuple(
+            gate['metrics'][k] for k in ('frequency', 'output_frequency')
+        ) == ('5min', '1d')
+
+
+def test_cb2_review_cross_sectional_output_frequency_fast_contract(
+    base_mini_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from examples.cn_equity_bars import NativeIntradayVwapGapFactor
+    from tools.agent_harness.cli import main
+    from tools.agent_harness.handlers.causal_gate import _instantiate_gate_factor
+    from utils.time_axis.frequency import resolve_slot_factor_frequencies, validate_slot_factor_instance_frequencies
+
+    class _NoOutputDecl(NativeIntradayVwapGapFactor):
+        OUTPUT_FREQUENCY = None
+
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps({'market_dbs': {'cn_equity_jq_20y_v1': str(base_mini_db)}}))
+    factor_py = tmp_path / 'probe_no_out.py'
+    factor_py.write_text(
+        'from examples.cn_equity_bars import NativeIntradayVwapGapFactor\n'
+        'class Probe(NativeIntradayVwapGapFactor):\n'
+        '    OUTPUT_FREQUENCY = None\n',
+        encoding='utf-8',
+    )
+    cfg = tmp_path / 'analysis.json'
+    cfg.write_text(json.dumps({
+        'analysis_settings': {'output_frequency': 'daily'},
+        'dynamic_pools': {'all_a': {'enabled': True}},
+    }), encoding='utf-8')
+    rc = main([
+        'single-factor-analysis', '--config', str(cfg), '--factor', str(factor_py), '--materialize-only', '--dry-run',
+        '--analysis-mode', 'cross_sectional', '--slot', str(CFG_DIR / 'slots' / '02_5min.yaml'),
+        '--market-db', 'cn_equity_jq_20y_v1', '--output-root', str(tmp_path / 'out'),
+    ])
+    dry = json.loads(capsys.readouterr().out)
+    assert rc == 0 and (dry['metrics']['frequency'], dry['metrics']['output_frequency']) == ('5min', '1d')
+
+    with _open_ro(base_mini_db) as conn:
+        slot_5m = build_slot_from_config(CFG_DIR / 'slots' / '02_5min.yaml', connection=conn)
+        in_f, out_f = resolve_slot_factor_frequencies(slot_5m, _NoOutputDecl, analysis_mode='cross_sectional')
+        assert (in_f, out_f) == ('5min', '1d')
+        gate_args = argparse.Namespace(analysis_mode='cross_sectional', frequency=None, view='ETH', slot_execution_mode=None)
+        inst = _instantiate_gate_factor(
+            _NoOutputDecl, start_date='2026-01-13', end_date='2026-01-14',
+            instruments=['000001.XSHE'], slot=slot_5m, frequency=in_f, output_frequency=out_f, args=gate_args,
+        )
+        assert validate_slot_factor_instance_frequencies(slot_5m, inst, expected_input_frequency=in_f, expected_output_frequency=out_f) == ('5min', '1d')
+
+
+def test_cb2_review_stdout_contract(
+    base_mini_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from tools.agent_harness.cli import main
+
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps({'market_dbs': {'cn_equity_jq_20y_v1': str(base_mini_db)}}))
+    factor = tmp_path / 'probe.py'
+    factor.write_text(
+        "from examples.cn_equity_bars import NativeDailyMomentumFactor\n"
+        "print('factor startup')\n"
+        "class Probe(NativeDailyMomentumFactor):\n"
+        "    pass\n",
+        encoding='utf-8',
+    )
+    cfg = tmp_path / 'analysis.json'
+    cfg.write_text(json.dumps({'dynamic_pools': {'all_a': {'enabled': True}}}), encoding='utf-8')
+    rc = main([
+        'single-factor-analysis', '--config', str(cfg), '--factor', str(factor), '--materialize-only', '--dry-run',
+        '--analysis-mode', 'cross_sectional', '--slot', str(CFG_DIR / 'slots' / '01_daily.yaml'),
+        '--market-db', 'cn_equity_jq_20y_v1', '--output-root', str(tmp_path / 'out'),
+    ])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)['ok'] is True
+
+
