@@ -178,12 +178,13 @@ def resolve_slot_factor_frequencies(
             f'configured output_frequency={cfg_out!r}'
         )
     feed = getattr(slot, 'bar_feed', None) if slot is not None else None
-    native_cs_default = (
+    native_cs_intraday_rollup = (
         analysis_mode == 'cross_sectional'
         and slot is not None
         and getattr(feed, 'provider_kind', None) != 'jq_ashare_local'
+        and Frequency.parse(input_freq).kind == 'intraday'
     )
-    default_out = '1d' if native_cs_default else input_freq
+    default_out = '1d' if native_cs_intraday_rollup else input_freq
     return input_freq, factor_out or cfg_out or default_out
 
 

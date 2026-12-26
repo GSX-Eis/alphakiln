@@ -1739,3 +1739,33 @@ def test_cb2_review_stdout_contract(
     assert json.loads(capsys.readouterr().out)['ok'] is True
 
 
+def test_cb2_weekly_cross_sectional_gate_keeps_weekly_output(
+    base_mini_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from tools.agent_harness.cli import main
+
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps({'market_dbs': {'cn_equity_jq_20y_v1': str(base_mini_db)}}))
+    slot = tmp_path / 'weekly.yaml'
+    declaration = (CFG_DIR / 'slots' / '01_daily.yaml').read_text(encoding='utf-8')
+    slot.write_text(declaration.replace('cn_equity_bars_1d', 'cn_equity_bars_1w').replace('frequency: 1d', 'frequency: 1w'), encoding='utf-8')
+    factor = tmp_path / 'weekly_factor.py'
+    factor.write_text(
+        "from utils.factor_base import FactorBase\n"
+        "class HighFactor(FactorBase):\n"
+        "    DATA_FREQUENCY = '1w'\n    CAUSAL_VECTORIZED = True\n    WARMUP_SESSIONS = 0\n"
+        "    def calculate_factor(self, data):\n"
+        "        return data[['instrument_id', 'timestamp_utc']].assign(factor_value=data['high'])\n",
+        encoding='utf-8',
+    )
+    rc = main([
+        'verify-factor-causality', '--factor', str(factor), '--slot', str(slot),
+        '--market-db', 'cn_equity_jq_20y_v1', '--analysis-mode', 'cross_sectional',
+        '--instruments', '000001.XSHE,600000.XSHG', '--start-date', '2026-01-05', '--end-date', '2026-01-16',
+        '--n-truncations', '1', '--n-pit-samples', '1', '--output-root', str(tmp_path / 'out'),
+    ])
+    result = json.loads(capsys.readouterr().out)
+    assert rc == 0, result.get('error')
+    assert (result['metrics']['frequency'], result['metrics']['output_frequency']) == ('1w', '1w')
+
+
