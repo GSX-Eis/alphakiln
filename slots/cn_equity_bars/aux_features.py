@@ -95,10 +95,11 @@ class CnEquityAuxFeatures:
         ]
         rows = self.connection.execute(f'SELECT {", ".join(sel)} FROM {validate_sql_identifier(schema)}.{validate_sql_identifier(rel)} WHERE {validate_sql_identifier(key_col)} IN (SELECT unnest(?))', [sorted(set(instruments))]).fetchdf()
         if rows.empty:
+            rows['available_at_utc'] = pd.DatetimeIndex([], tz='UTC')
             return rows, rev_aliases
         if clock.kind == 'session_close':
             obs_days = pd.to_datetime(rows['_clock_val']).dt.normalize()
-            rows['available_at_utc'] = obs_days.dt.strftime('%Y-%m-%d').map(self._session_close_map(obs_days))
+            rows['available_at_utc'] = pd.to_datetime(obs_days.dt.strftime('%Y-%m-%d').map(self._session_close_map(obs_days)), utc=True).astype('datetime64[ns, UTC]')
         else:
             rows['available_at_utc'] = compute_pit_available_at_utc(rows['_clock_val'], clock_kind=clock.kind, timezone=TIMEZONE, precise_utc=rows['_rev_announced_at_utc'] if '_rev_announced_at_utc' in rows.columns else None, column_type=cols[clock_col])
         return rows.loc[rows['available_at_utc'].notna() & rows['available_at_utc'].le(cutoff_utc)].reset_index(drop=True), rev_aliases

@@ -891,3 +891,63 @@ def test_batch_null_paused_is_unknown(base_mini_db: Path, tmp_path: Path) -> Non
         assert table['limits_ok'].tolist() == [[True]]
         assert table['buy_ok'].tolist() == [[False]]
         assert table['paused_known'].tolist() == [[False]]
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 R2 P0/P1 regression tests (Leader-frozen R3 convergence contract)
+# ---------------------------------------------------------------------------
+def test_open_mask_ignores_later_close_in_same_bar(base_mini_db: Path, tmp_path: Path) -> None:
+    day, inst = '2026-01-08', '000001.XSHE'
+    opened = pd.Timestamp(day + 'T01:30:00Z')
+    db = _clone_db(base_mini_db, tmp_path / 'minute_future.duckdb', (
+        'UPDATE market_bars_5min SET high=1000, close=1000 WHERE instrument_id=? AND timestamp_utc=?',
+        [inst, opened],
+    ))
+    with _open_ro(base_mini_db) as clean, _open_ro(db) as shocked:
+        a, b = build_cn_equity_bars(clean), build_cn_equity_bars(shocked)
+        grid = a.calendar.bar_grid('5min', day, day).iloc[:1].assign(
+            instrument_id=inst, side='buy', execution_price_field='open',
+            bar_frequency='5min', bar_timestamp_utc=opened,
+        )
+        assert a.microstructure.tradability_mask(grid, instrument_id=inst).tolist() == (
+            b.microstructure.tradability_mask(grid, instrument_id=inst).tolist()
+        ) == [True]
+
+
+def test_explicit_raw_close_is_usable_on_mixed_scale_frame(base_mini_db: Path) -> None:
+    from utils.price_adjustment import tag_price_scale
+
+    day, inst = '2026-01-08', '000001.XSHE'
+    with _open_ro(base_mini_db) as conn:
+        slot = build_cn_equity_bars(conn)
+        grid = slot.calendar.bar_grid('5min', day, day).iloc[:1].assign(
+            instrument_id=inst, side='buy', close=1000.0, raw_close=20.0,
+        )
+        tag_price_scale(grid, PriceScale.BACKWARD_PIT)
+        assert slot.microstructure.tradability_mask(grid, instrument_id=inst).tolist() == [True]
+
+
+def test_daily_st_aux_with_no_observations_for_symbol(base_mini_db: Path, tmp_path: Path) -> None:
+    day, inst = '2026-01-13', '000002.XSHE'
+    db = _clone_db(base_mini_db, tmp_path / 'no_symbol_st.duckdb', (
+        'DELETE FROM equity_st_status_1d WHERE instrument_id=?', [inst],
+    ))
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn)
+        grid = slot.calendar.bar_grid('5min', day, day).iloc[:1].assign(instrument_id=inst)
+        out = slot.read_aux_features(grid, features=['equity_st_status_1d.is_st'])
+        assert out.empty and str(out['available_at_utc'].dtype) == 'datetime64[ns, UTC]'
+
+
+def test_valuation_outside_verified_calendar_is_empty(base_mini_db: Path, tmp_path: Path) -> None:
+    day, inst = '2026-01-08', '000001.XSHE'
+    db = _clone_db(base_mini_db, tmp_path / 'old_valuation.duckdb', (
+        "DELETE FROM equity_valuation_1d WHERE instrument_id=? AND trade_date<>'2026-01-05'", [inst],
+    ), (
+        "UPDATE equity_valuation_1d SET trade_date='2026-01-02' WHERE instrument_id=?", [inst],
+    ))
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, start=day)
+        grid = slot.calendar.bar_grid('5min', day, day).iloc[:1].assign(instrument_id=inst)
+        out = slot.read_aux_features(grid, features=['equity_valuation_1d.market_cap'])
+        assert out.empty and str(out['available_at_utc'].dtype) == 'datetime64[ns, UTC]'
