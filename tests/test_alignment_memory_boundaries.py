@@ -105,3 +105,118 @@ def test_single_and_shared_factor_groups_preserve_results(count):
     assert result.First.tolist() == [9., 10.]
     if count == 2:
         assert result.Second.tolist() == [18., 20.]
+
+
+def test_nere3288_compare_backtest_alignment_spearman_max_diff_and_top10_determinism():
+    """NERE-3288 C4: _spearman ties/constant/NaN, _max_abs_diff finite filter, and deterministic top10_overlap."""
+    from scipy import stats
+    from tools.alignment.compare_backtest_alignment import (
+        _max_abs_diff,
+        _spearman,
+        compare_date,
+    )
+
+    # 1. Ties must match scipy.stats.spearmanr (average rank + tie correction)
+    x_ties = {"A": 1.0, "B": 1.0, "C": 2.0, "D": 2.0, "E": 3.0}
+    y_ties = {"A": 1.0, "B": 2.0, "C": 1.0, "D": 2.0, "E": 3.0}
+    expected_rho, _ = stats.spearmanr([1.0, 1.0, 2.0, 2.0, 3.0], [1.0, 2.0, 1.0, 2.0, 3.0])
+    assert _spearman(x_ties, y_ties) == pytest.approx(float(expected_rho), abs=1e-12)
+
+    # 2. Constant vectors return None cleanly
+    assert _spearman({"A": 1.0, "B": 1.0, "C": 1.0, "D": 1.0}, {"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0}) is None
+    assert _spearman({"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0}, {"A": 5.0, "B": 5.0, "C": 5.0, "D": 5.0}) is None
+
+    # 3. Pairwise finite filtering: >=3 finite pairs compute Spearman; <3 finite pairs return None
+    x_nf = {"A": 1.0, "B": 2.0, "C": 3.0, "D": np.nan, "E": np.inf}
+    y_nf = {"A": 10.0, "B": 20.0, "C": 30.0, "D": 40.0, "E": 50.0}
+    assert _spearman(x_nf, y_nf) == pytest.approx(1.0, abs=1e-12)
+    assert _spearman({"A": 1.0, "B": 2.0, "C": np.nan, "D": np.inf}, {"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0}) is None
+
+    # 4. _max_abs_diff filters non-finite values and returns None if none remain
+    assert _max_abs_diff({"A": np.nan, "B": 1.0, "C": np.inf, "D": 4.0}, {"A": 1.0, "B": 1.5, "C": 2.0, "D": 3.0}) == pytest.approx(1.0)
+    assert _max_abs_diff({"A": np.nan, "B": -np.inf}, {"A": 1.0, "B": 2.0}) is None
+
+    # 5. top10_overlap determinism: explicit rank asc (even with reversed dict order)
+    stocks = [f"S{i:02d}" for i in range(15)]
+    jq_ranked = {"stage4_composite": {s: {"score": 1.0, "rank": idx + 1} for idx, s in enumerate(stocks)}}
+    local_ranked = {"stage4_composite": {s: {"score": 1.0, "rank": idx + 1} for idx, s in reversed(list(enumerate(stocks)))}}
+    res_ranked = compare_date(jq_ranked, local_ranked, "2024-01-02")
+    assert res_ranked["levels"]["L4_composite"]["top10_overlap"] == 10
+
+    # 6. top10_overlap determinism: missing rank -> score desc + code asc (tied scores + reversed dict + NaN score)
+    jq_unranked = {
+        "stage4_composite": {
+            **{f"S{i:02d}": {"score": 10.0 if i < 6 else 5.0} for i in range(14)},
+            "S_NAN": {"score": float("nan")},
+        },
+        "stage2_raw": {"const_f": {"A": 1.0, "B": 1.0, "C": 1.0}},
+    }
+    local_unranked = {
+        "stage4_composite": {
+            "S_NAN": {"score": float("nan")},
+            **{f"S{i:02d}": {"score": 10.0 if i < 6 else 5.0} for i in reversed(range(14))},
+        },
+        "stage2_raw": {"const_f": {"A": 1.0, "B": 2.0, "C": 3.0}},
+    }
+    res_unranked = compare_date(jq_unranked, local_unranked, "2024-01-02")
+    assert res_unranked["levels"]["L4_composite"]["top10_overlap"] == 10
+    assert res_unranked["levels"]["L2_raw_factors"]["avg_spearman"] is None
+    assert res_unranked["levels"]["L2_raw_factors"]["status"] == "NO_DATA"
+
+
+def test_nere3288_alignment_summary_preserves_no_data(capsys):
+    """NERE-3288 R1 P1-1: all-NO_DATA levels aggregate to NO_DATA and print_report does not claim all PASS."""
+    from tools.alignment.compare_backtest_alignment import compare_all, print_report
+
+    date = "2024-01-02"
+    a, b = {"f": {"A": 1.0, "B": 2.0}}, {"f": {"A": 2.0, "B": 1.0}}
+    jq = {date: {"stage2_raw": a, "stage3_zscore": a}}
+    local = {date: {"stage2_raw": b, "stage3_zscore": b}}
+    report = compare_all(jq, local)
+    for name in ("L2_raw_factors", "L3_preprocessed"):
+        assert report["per_date"][date]["levels"][name]["status"] == "NO_DATA"
+        assert report["aggregate"][name]["overall"] == "NO_DATA"
+    print_report(report)
+    assert "All dates PASS across all levels" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("n,gaps,rho,status", [
+    (49, (22, 2, 1, 1), 0.95, "WARN"),
+    (400, (230, 20, 5, 2, 2), 0.99, "PASS"),
+])
+def test_nere3288_composite_spearman_inclusive_thresholds(n, gaps, rho, status):
+    """NERE-3288 R1 P1-2: inclusive 0.95/0.99 Spearman thresholds tolerate floating-point rounding."""
+    from tools.alignment.compare_backtest_alignment import compare_date
+
+    left, right = list(range(n)), list(range(n))
+    i = 0
+    for gap in gaps:
+        right[i], right[i + gap] = right[i + gap], right[i]
+        i += gap + 1
+
+    def stage(values):
+        return {"stage4_composite": {f"S{k:03}": {"score": v} for k, v in enumerate(values)}}
+
+    level = compare_date(stage(left), stage(right), "2024-01-02")["levels"]["L4_composite"]
+    assert level["spearman"] == rho
+    assert level["status"] == status
+
+
+def test_nere3288_top10_overlap_uses_rank_then_score_and_code():
+    """NERE-3288 R1 P1-3: rank and score each independently change top-10 membership vs code order."""
+    from tools.alignment.compare_backtest_alignment import compare_date
+
+    codes = [f"S{i:02}" for i in range(12)]
+    forward = list(enumerate(codes))
+    reverse = list(reversed(forward))
+
+    def overlap(left, right):
+        result = compare_date({"stage4_composite": left}, {"stage4_composite": right}, "2024-01-02")
+        return result["levels"]["L4_composite"]["top10_overlap"]
+
+    ranked = {code: {"score": 1.0, "rank": i + 1} for i, code in forward}
+    ranked_reverse = {code: {"score": 1.0, "rank": 12 - i} for i, code in reverse}
+    assert overlap(ranked, ranked_reverse) == 8
+    scored = {code: {"score": float(i >= 10)} for i, code in reverse}
+    tied = {code: {"score": 0.0} for code in codes}
+    assert overlap(scored, tied) == 8

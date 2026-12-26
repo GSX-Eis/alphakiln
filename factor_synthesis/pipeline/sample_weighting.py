@@ -84,10 +84,15 @@ def compute_return_based_weights(
         if not np.isfinite(epsilon) or epsilon < 0:
             raise ValueError("epsilon must be nonnegative and finite")
     elif method == "quantile":
-        for key in ("top_pct", "bottom_pct"):
-            value = sw_cfg.get(key, 0.20)
+        top_pct = sw_cfg.get("top_pct", 0.20)
+        bottom_pct = sw_cfg.get("bottom_pct", 0.20)
+        for key, value in (("top_pct", top_pct), ("bottom_pct", bottom_pct)):
             if not np.isfinite(value) or not 0 <= value <= 1:
                 raise ValueError(f"{key} must be finite and between 0 and 1")
+        if top_pct + bottom_pct > 1.0:
+            raise ValueError(
+                f"top_pct + bottom_pct must be <= 1.0, got {top_pct} + {bottom_pct}"
+            )
         for key, default in (("top_weight", 5.0), ("mid_weight", 1.0), ("bottom_weight", 0.5)):
             value = sw_cfg.get(key, default)
             if not np.isfinite(value) or value < 0:
@@ -184,6 +189,13 @@ def _quantile_weights(y: np.ndarray, cfg: dict) -> np.ndarray:
     """
     top_pct = cfg.get("top_pct", 0.20)
     bottom_pct = cfg.get("bottom_pct", 0.20)
+    for key, value in (("top_pct", top_pct), ("bottom_pct", bottom_pct)):
+        if not np.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError(f"{key} must be finite and between 0 and 1")
+    if top_pct + bottom_pct > 1.0:
+        raise ValueError(
+            f"top_pct + bottom_pct must be <= 1.0, got {top_pct} + {bottom_pct}"
+        )
     top_weight = cfg.get("top_weight", 5.0)
     mid_weight = cfg.get("mid_weight", 1.0)
     bottom_weight = cfg.get("bottom_weight", 0.5)

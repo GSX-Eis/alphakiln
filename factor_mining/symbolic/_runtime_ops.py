@@ -922,7 +922,11 @@ def _group_vwap_series(work, field):
     if "volume" not in work.columns:
         return None
     vol = pd.to_numeric(work["volume"], errors="coerce").astype(float)
-    if field in work.columns:
+    if field == "money" and "money" in work.columns:
+        money = pd.to_numeric(work["money"], errors="coerce").astype(float)
+        valid = np.isfinite(money) & np.isfinite(vol) & (vol >= 0.0)
+        num_raw = money
+    elif field != "money" and field in work.columns:
         price = pd.to_numeric(work[field], errors="coerce").astype(float)
         valid = np.isfinite(price) & np.isfinite(vol) & (vol >= 0.0)
         num_raw = price * vol

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
+from scipy import stats
 
 
 def _jaccard(set_a: set, set_b: set) -> float:
@@ -47,28 +48,101 @@ def _overlap_pct(set_a: set, set_b: set) -> float:
 def _spearman(x_dict: dict[str, float], y_dict: dict[str, float]) -> Optional[float]:
     """Compute Spearman rank correlation between two dicts keyed by stock."""
     common = sorted(set(x_dict.keys()) & set(y_dict.keys()))
-    if len(common) < 3:
+    pairs: list[tuple[float, float]] = []
+    for k in common:
+        xv = x_dict[k]
+        yv = y_dict[k]
+        if xv is None or yv is None:
+            continue
+        xf = float(xv)
+        yf = float(yv)
+        if np.isfinite(xf) and np.isfinite(yf):
+            pairs.append((xf, yf))
+    if len(pairs) < 3:
         return None
-    x_vals = np.array([x_dict[k] for k in common])
-    y_vals = np.array([y_dict[k] for k in common])
-    # Rank
-    x_ranks = np.argsort(np.argsort(-x_vals)).astype(float) + 1
-    y_ranks = np.argsort(np.argsort(-y_vals)).astype(float) + 1
-    n = len(common)
-    d_sq = np.sum((x_ranks - y_ranks) ** 2)
-    rho = 1 - (6 * d_sq) / (n * (n**2 - 1))
+    x_vals = np.array([p[0] for p in pairs], dtype=float)
+    y_vals = np.array([p[1] for p in pairs], dtype=float)
+    if np.ptp(x_vals) == 0.0 or np.ptp(y_vals) == 0.0:
+        return None
+    rho, _ = stats.spearmanr(x_vals, y_vals)
+    if not np.isfinite(rho):
+        return None
     return float(rho)
 
 
 def _max_abs_diff(
     x_dict: dict[str, float], y_dict: dict[str, float]
 ) -> Optional[float]:
-    """Max absolute difference between common keys."""
+    """Max absolute difference between common keys with finite values."""
     common = set(x_dict.keys()) & set(y_dict.keys())
-    if not common:
+    diffs: list[float] = []
+    for k in common:
+        xv = x_dict[k]
+        yv = y_dict[k]
+        if xv is None or yv is None:
+            continue
+        xf = float(xv)
+        yf = float(yv)
+        if np.isfinite(xf) and np.isfinite(yf):
+            diff = abs(xf - yf)
+            if np.isfinite(diff):
+                diffs.append(diff)
+    if not diffs:
         return None
-    diffs = [abs(x_dict[k] - y_dict[k]) for k in common]
-    return max(diffs)
+    return float(max(diffs))
+
+
+_SPEARMAN_TOL = 1e-12
+
+
+def _spearman_status(rho: Optional[float]) -> str:
+    """Classify Spearman correlation while tolerating ULP rounding at inclusive bounds."""
+    if rho is None:
+        return "NO_DATA"
+    if rho >= 0.99 - _SPEARMAN_TOL:
+        return "PASS"
+    if rho >= 0.95 - _SPEARMAN_TOL:
+        return "WARN"
+    return "FAIL"
+
+
+def _select_top_k(
+    scores: dict[str, float], ranks: dict[str, Any], k: int = 10
+) -> set[str]:
+    """Deterministically select top-k stocks by explicit rank asc, else score desc + code asc."""
+    if k <= 0:
+        return set()
+    valid_ranks: dict[str, float] = {}
+    for code, rank in ranks.items():
+        if rank is None:
+            continue
+        rf = float(rank)
+        if np.isfinite(rf):
+            valid_ranks[code] = rf
+    valid_scores: dict[str, float] = {}
+    for code, score in scores.items():
+        if score is None:
+            continue
+        sf = float(score)
+        if np.isfinite(sf):
+            valid_scores[code] = sf
+
+    if valid_ranks:
+        ordered = sorted(
+            valid_ranks.keys(),
+            key=lambda code: (
+                valid_ranks[code],
+                -valid_scores[code] if code in valid_scores else float("inf"),
+                code,
+            ),
+        )
+        if len(ordered) < k:
+            unranked = [code for code in valid_scores if code not in valid_ranks]
+            ordered.extend(sorted(unranked, key=lambda code: (-valid_scores[code], code)))
+        return set(ordered[:k])
+
+    ordered = sorted(valid_scores.keys(), key=lambda code: (-valid_scores[code], code))
+    return set(ordered[:k])
 
 
 def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
@@ -108,17 +182,12 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
             "max_abs_diff": round(mad, 8) if mad is not None else None,
             "n_common_stocks": n_common,
         }
-    avg_rho = (
-        np.mean(
-            [
-                v["spearman"]
-                for v in factor_correlations.values()
-                if v["spearman"] is not None
-            ]
-        )
-        if factor_correlations
-        else None
-    )
+    valid_rhos = [
+        v["spearman"]
+        for v in factor_correlations.values()
+        if v["spearman"] is not None
+    ]
+    avg_rho = float(np.mean(valid_rhos)) if valid_rhos else None
     raw_result = {
         "n_common_factors": len(common_factors),
         "jq_factors": sorted(jq_raw.keys()),
@@ -126,12 +195,7 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
         "per_factor": factor_correlations,
         "avg_spearman": round(float(avg_rho), 6) if avg_rho is not None else None,
     }
-    if avg_rho is not None:
-        raw_result["status"] = (
-            "PASS" if avg_rho >= 0.99 else ("WARN" if avg_rho >= 0.95 else "FAIL")
-        )
-    else:
-        raw_result["status"] = "NO_DATA"
+    raw_result["status"] = _spearman_status(avg_rho)
     result["levels"]["L2_raw_factors"] = raw_result
 
     # Level 3: Preprocessed Values (stage3_zscore)
@@ -148,28 +212,18 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
             "max_abs_diff": round(mad, 8) if mad is not None else None,
             "n_common_stocks": n_common,
         }
-    avg_zs_rho = (
-        np.mean(
-            [
-                v["spearman"]
-                for v in zs_correlations.values()
-                if v["spearman"] is not None
-            ]
-        )
-        if zs_correlations
-        else None
-    )
+    valid_zs_rhos = [
+        v["spearman"]
+        for v in zs_correlations.values()
+        if v["spearman"] is not None
+    ]
+    avg_zs_rho = float(np.mean(valid_zs_rhos)) if valid_zs_rhos else None
     zs_result = {
         "n_common_factors": len(common_zs_factors),
         "per_factor": zs_correlations,
         "avg_spearman": round(float(avg_zs_rho), 6) if avg_zs_rho is not None else None,
     }
-    if avg_zs_rho is not None:
-        zs_result["status"] = (
-            "PASS" if avg_zs_rho >= 0.99 else ("WARN" if avg_zs_rho >= 0.95 else "FAIL")
-        )
-    else:
-        zs_result["status"] = "NO_DATA"
+    zs_result["status"] = _spearman_status(avg_zs_rho)
     result["levels"]["L3_preprocessed"] = zs_result
 
     # Level 4: Composite Scores (stage4_composite)
@@ -187,11 +241,6 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
     composite_mad = _max_abs_diff(jq_scores, local_scores)
     n_common_scored = len(set(jq_scores.keys()) & set(local_scores.keys()))
 
-    # Top-K overlap
-    jq_top10 = set(list(jq_scores.keys())[:10]) if jq_scores else set()
-    local_top10 = set(list(local_scores.keys())[:10]) if local_scores else set()
-    top10_overlap = len(jq_top10 & local_top10)
-
     # Rank match: compare explicit rank values from stage4_composite
     jq_ranks_raw = {
         s: v["rank"]
@@ -203,6 +252,12 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
         for s, v in local_data.get("stage4_composite", {}).items()
         if isinstance(v, dict) and "rank" in v
     }
+
+    # Top-10 overlap (explicit rank asc, falling back to score desc + code asc)
+    jq_top10 = _select_top_k(jq_scores, jq_ranks_raw, k=10)
+    local_top10 = _select_top_k(local_scores, local_ranks_raw, k=10)
+    top10_overlap = len(jq_top10 & local_top10)
+
     common_ranked = set(jq_ranks_raw.keys()) & set(local_ranks_raw.keys())
     rank_match_count = sum(
         1 for s in common_ranked if jq_ranks_raw[s] == local_ranks_raw[s]
@@ -215,9 +270,27 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
     jq_target_count = jq_data.get("rebalance", {}).get("target_count", 0)
     local_target_count = local_data.get("rebalance", {}).get("target_count", 0)
     top_k = max(jq_target_count, local_target_count, 1)
-    jq_top_k = {s for s, v in sorted(jq_ranks_raw.items(), key=lambda x: x[1])[:top_k]}
+    jq_top_k = {
+        s
+        for s, _ in sorted(
+            (
+                (s, float(r))
+                for s, r in jq_ranks_raw.items()
+                if r is not None and np.isfinite(float(r))
+            ),
+            key=lambda x: (x[1], x[0]),
+        )[:top_k]
+    }
     local_top_k = {
-        s for s, v in sorted(local_ranks_raw.items(), key=lambda x: x[1])[:top_k]
+        s
+        for s, _ in sorted(
+            (
+                (s, float(r))
+                for s, r in local_ranks_raw.items()
+                if r is not None and np.isfinite(float(r))
+            ),
+            key=lambda x: (x[1], x[0]),
+        )[:top_k]
     }
     top_k_overlap = len(jq_top_k & local_top_k)
     top_k_overlap_pct = round(top_k_overlap / top_k, 4) if top_k > 0 else None
@@ -238,14 +311,7 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
         "top_k_overlap": top_k_overlap,
         "top_k_overlap_pct": top_k_overlap_pct,
     }
-    if composite_rho is not None:
-        composite_result["status"] = (
-            "PASS"
-            if composite_rho >= 0.99
-            else ("WARN" if composite_rho >= 0.95 else "FAIL")
-        )
-    else:
-        composite_result["status"] = "NO_DATA"
+    composite_result["status"] = _spearman_status(composite_rho)
     result["levels"]["L4_composite"] = composite_result
 
     # Level 5: Trading Decisions - target holdings overlap + buy/sell agreement
@@ -378,16 +444,23 @@ def compare_all(jq_data: dict, local_data: dict) -> dict[str, Any]:
         fail_count = statuses.count("FAIL")
         warn_count = statuses.count("WARN")
         pass_count = statuses.count("PASS")
+        no_data_count = statuses.count("NO_DATA")
         total = len(statuses)
+        if fail_count > 0:
+            overall = "FAIL"
+        elif warn_count > 0:
+            overall = "WARN"
+        elif pass_count > 0:
+            overall = "PASS"
+        else:
+            overall = "NO_DATA"
         report["aggregate"][level_name] = {
             "PASS": pass_count,
             "WARN": warn_count,
             "FAIL": fail_count,
-            "NO_DATA": statuses.count("NO_DATA"),
+            "NO_DATA": no_data_count,
             "total": total,
-            "overall": "PASS"
-            if fail_count == 0 and warn_count == 0
-            else ("WARN" if fail_count == 0 else "FAIL"),
+            "overall": overall,
         }
 
     return report
@@ -493,7 +566,15 @@ def print_report(report: dict):
                 )
 
     if shown == 0:
-        print("  ✅ All dates PASS across all levels")
+        has_no_data = any(
+            agg == "NO_DATA"
+            or (isinstance(agg, dict) and agg.get("NO_DATA", 0) > 0)
+            for agg in report["aggregate"].values()
+        )
+        if report["per_date"] and not has_no_data:
+            print("  ✅ All dates PASS across all levels")
+        else:
+            print("  ℹ️ No FAIL/WARN dates (some or all levels have NO_DATA)")
 
 
 def main():

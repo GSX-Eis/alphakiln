@@ -929,6 +929,66 @@ def test_residualize_small_cross_section_inf_baseline():
     np.testing.assert_allclose(res_all.loc[days[1]], cy - (np.sum(cx * cy) / np.sum(cx * cx)) * cx, atol=1e-10, rtol=1e-9)
 
 
+@pytest.mark.parametrize(
+    ("top_pct", "bottom_pct", "valid"),
+    [
+        (0.6, 0.5, False),
+        (0.8, 0.3, False),
+        (0.5, 0.5, True),
+        (0.2, 0.2, True),
+    ],
+)
+def test_nere3288_quantile_weight_sum_bounds_schema_and_runtime(top_pct, bottom_pct, valid):
+    """NERE-3288 C5: Schema and runtime both reject top_pct + bottom_pct > 1.0 while allowing == 1.0."""
+    from pydantic import ValidationError
+    from factor_synthesis.pipeline.sample_weighting import _quantile_weights
+    from utils.config.schemas.synthesis import _SampleWeightConfig
+
+    schema_payload = {
+        "top_pct": top_pct,
+        "bottom_pct": bottom_pct,
+        "top_weight": 5.0,
+        "mid_weight": 1.0,
+        "bottom_weight": 0.5,
+    }
+    singleton_idx = pd.MultiIndex.from_arrays(
+        [pd.to_datetime(["2026-01-02", "2026-01-05"]), ["A", "B"]],
+        names=["date", "stock_code"],
+    )
+    panel_idx = pd.MultiIndex.from_product([[pd.Timestamp("2026-01-02")], ["A", "B", "C", "D"]])
+    y4 = np.array([1.0, 2.0, 3.0, 4.0])
+
+    if not valid:
+        with pytest.raises(ValidationError, match="top_pct"):
+            _SampleWeightConfig.model_validate(schema_payload)
+        for cross_sectional in (True, False):
+            cfg = {
+                "sample_weight_method": "quantile",
+                "sample_weight_config": {
+                    "top_pct": top_pct,
+                    "bottom_pct": bottom_pct,
+                    "cross_sectional": cross_sectional,
+                },
+            }
+            with pytest.raises(ValueError, match="top_pct"):
+                compute_return_based_weights(np.array([0.1, -0.2]), singleton_idx, cfg)
+        with pytest.raises(ValueError, match="top_pct"):
+            _quantile_weights(y4, {"top_pct": top_pct, "bottom_pct": bottom_pct})
+    else:
+        parsed = _SampleWeightConfig.model_validate(schema_payload)
+        assert parsed.top_pct + parsed.bottom_pct <= 1.0
+        w_direct = _quantile_weights(y4, {"top_pct": top_pct, "bottom_pct": bottom_pct})
+        assert np.all(np.isfinite(w_direct)) and len(w_direct) == 4
+        if top_pct == 0.5 and bottom_pct == 0.5:
+            np.testing.assert_array_equal(w_direct, np.array([0.5, 0.5, 5.0, 5.0]))
+        w_full = compute_return_based_weights(
+            y4,
+            panel_idx,
+            {"sample_weight_method": "quantile", "sample_weight_config": {"top_pct": top_pct, "bottom_pct": bottom_pct}},
+        )
+        assert w_full is not None and np.all(np.isfinite(w_full))
+
+
 if __name__ == '__main__':
     unittest.main()
 

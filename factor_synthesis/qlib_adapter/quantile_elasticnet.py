@@ -167,6 +167,21 @@ class QuantileElasticNet:
         y = np.asarray(y, dtype=np.float64).ravel()
         n_samples, n_features = X.shape
 
+        sw: np.ndarray | None = None
+        if sample_weight is not None:
+            sw = np.asarray(sample_weight, dtype=np.float64)
+            if sw.ndim != 1 or sw.shape[0] != n_samples:
+                raise ValueError(
+                    f"sample_weight must be a 1-D array of length {n_samples}, got shape {sw.shape}"
+                )
+            if not np.all(np.isfinite(sw)) or np.any(sw < 0.0):
+                raise ValueError("sample_weight must be finite and non-negative")
+            sw_sum = float(np.sum(sw))
+            if not np.isfinite(sw_sum) or sw_sum <= 0.0:
+                raise ValueError("sample_weight must have a positive sum")
+        else:
+            sw_sum = float(n_samples)
+
         # --- Step 0: warm-start with standard ElasticNet (MSE loss) ---
         init_model = ElasticNet(
             alpha=self.alpha,
@@ -175,7 +190,7 @@ class QuantileElasticNet:
             positive=self.positive,
             random_state=self.random_state,
         )
-        init_model.fit(X, y, sample_weight=sample_weight)
+        init_model.fit(X, y, sample_weight=sw)
 
         self.coef_ = init_model.coef_.copy()
         self.intercept_ = float(init_model.intercept_)
@@ -195,27 +210,26 @@ class QuantileElasticNet:
             abs_res = np.maximum(np.abs(residual), eps)
             irls_w = np.where(residual >= 0, tau / abs_res, (1.0 - tau) / abs_res)
 
-            # Normalise IRLS weights to mean=1 so they don't compete with alpha
-            irls_mean = irls_w.mean()
-            if irls_mean > 0:
-                irls_w = irls_w / irls_mean
-
-            # Combine with external sample_weight
-            if sample_weight is not None:
-                combined_w = irls_w * np.asarray(sample_weight, dtype=np.float64)
-            else:
-                combined_w = irls_w
+            # Combine with external sample_weight and rescale alpha so sklearn's
+            # internal weight normalisation preserves the exact quantile objective.
+            combined_w = irls_w * sw if sw is not None else irls_w
+            eff_scale = float(np.sum(combined_w)) / sw_sum
+            if not np.isfinite(eff_scale) or eff_scale <= 0.0:
+                raise ValueError(f"Non-positive effective IRLS weight scale: {eff_scale}")
+            combined_mean = float(combined_w.mean())
+            norm_w = combined_w / combined_mean if combined_mean > 0.0 else combined_w
+            alpha_sub = 0.0 if self.alpha == 0 else float(self.alpha) / eff_scale
 
             # Solve weighted ElasticNet sub-problem
             sub_model = ElasticNet(
-                alpha=self.alpha,
+                alpha=alpha_sub,
                 l1_ratio=self.l1_ratio,
                 max_iter=self.max_iter,
                 positive=self.positive,
                 random_state=self.random_state,
                 warm_start=False,
             )
-            sub_model.fit(X, y, sample_weight=combined_w)
+            sub_model.fit(X, y, sample_weight=norm_w)
 
             # Convergence check
             coef_change = np.max(np.abs(sub_model.coef_ - self.coef_))

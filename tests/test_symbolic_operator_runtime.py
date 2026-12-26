@@ -940,4 +940,58 @@ def test_nere3269_serialize_cache_dir_rejects_windows_root_relative_and_outside_
     assert _serialize_factor_value_cache_dir("factor_value_cache", win_out) == "factor_value_cache"
 
 
+@pytest.mark.parametrize("field", ["money", "close"])
+@pytest.mark.parametrize("aggregator", ["vwap", "close_vwap_gap"])
+def test_nere3288_intraday_vwap_money_and_close_i5_three_path_parity(field: str, aggregator: str) -> None:
+    """NERE-3288 C3 (I5): intraday_ops, _runtime_ops, and extracted INTRADAY_AGGREGATION_SOURCE agree on field='money' and 'close'."""
+    from factor_mining.symbolic.operator_runtime import INTRADAY_AGGREGATION_SOURCE
+    from factors._shared.intraday_ops import aggregate_intraday_feature
+
+    # Construct bars where money = true_vwap * volume and true_vwap != close, plus an invalid bar (negative volume).
+    d1, d2 = pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03")
+    raw = pd.DataFrame(
+        {
+            "date": pd.to_datetime(
+                [
+                    "2024-01-02 09:35", "2024-01-02 09:40", "2024-01-02 09:45",
+                    "2024-01-03 09:35", "2024-01-03 09:40",
+                ]
+            ),
+            "code": ["A", "A", "A", "B", "B"],
+            "close": [10.0, 12.0, 14.0, 20.0, 25.0],
+            "volume": [100.0, 300.0, -50.0, 200.0, 400.0],
+            # True bar VWAPs: A -> [10.5, 11.5, (ignored)], B -> [21.0, 24.0]
+            "money": [1050.0, 3450.0, 9999.0, 4200.0, 9600.0],
+        }
+    )
+    work = raw.assign(trading_date=raw["date"].dt.normalize())
+    grouped = work.groupby(["trading_date", "code"], sort=True)
+    spec = {"name": f"f_{aggregator}_{field}", "field": field, "aggregator": aggregator}
+
+    # Path 1: factors._shared.intraday_ops
+    shared = aggregate_intraday_feature(raw, field, aggregator, feature_name=spec["name"]).sort_index()
+    # Path 2: factor_mining.symbolic._runtime_ops via operator_runtime
+    runtime = aggregate_intraday_feature_series(work, grouped, spec).sort_index()
+    # Path 3: extracted standalone INTRADAY_AGGREGATION_SOURCE
+    extracted_ns: dict = {"np": np, "pd": pd}
+    exec(INTRADAY_AGGREGATION_SOURCE, extracted_ns)
+    compiled = extracted_ns["_aggregate_intraday_feature_series"](work, grouped, spec).sort_index()
+
+    pd.testing.assert_series_equal(runtime, shared, check_names=False, atol=1e-12, rtol=0.0)
+    pd.testing.assert_series_equal(compiled, shared, check_names=False, atol=1e-12, rtol=0.0)
+
+    # Exact hand-calculated truth
+    if field == "money":
+        vwap_a = (1050.0 + 3450.0) / (100.0 + 300.0)  # 11.25
+        vwap_b = (4200.0 + 9600.0) / (200.0 + 400.0)  # 23.0
+    else:
+        vwap_a = (10.0 * 100.0 + 12.0 * 300.0) / (100.0 + 300.0)  # 11.5
+        vwap_b = (20.0 * 200.0 + 25.0 * 400.0) / (200.0 + 400.0)  # 23.3333...
+
+    expected_a = vwap_a if aggregator == "vwap" else (14.0 - vwap_a) / abs(vwap_a)
+    expected_b = vwap_b if aggregator == "vwap" else (25.0 - vwap_b) / abs(vwap_b)
+    np.testing.assert_allclose(shared.loc[(d1, "A")], expected_a, atol=1e-12, rtol=0.0)
+    np.testing.assert_allclose(shared.loc[(d2, "B")], expected_b, atol=1e-12, rtol=0.0)
+
+
 
