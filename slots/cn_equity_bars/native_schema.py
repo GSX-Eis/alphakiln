@@ -71,7 +71,8 @@ def assert_unique_join_keys(conn: duckdb.DuckDBPyConnection, table: str, *, inst
     require_native_table(conn, table, required_columns=('instrument_id', 'trade_date'))
     clauses = [*(['instrument_id IN (SELECT unnest(?))'] if instruments is not None else []), *(['CAST(trade_date AS DATE) BETWEEN ? AND ?'] if start_date is not None and end_date is not None else [])]
     params: list[object] = [*([list(instruments)] if instruments is not None else []), *([start_date, end_date] if start_date is not None and end_date is not None else [])]
-    bad = conn.execute(f'SELECT instrument_id, CAST(trade_date AS DATE) AS td, count(*) FROM main.{identifier(table)}{f" WHERE {" AND ".join(clauses)}" if clauses else ""} GROUP BY 1, 2 HAVING instrument_id IS NULL OR td IS NULL OR count(*) > 1 LIMIT 1', params).fetchone()
+    where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ''
+    bad = conn.execute(f'SELECT instrument_id, CAST(trade_date AS DATE) AS td, count(*) FROM main.{identifier(table)}{where_clause} GROUP BY 1, 2 HAVING instrument_id IS NULL OR td IS NULL OR count(*) > 1 LIMIT 1', params).fetchone()
     if bad is not None:
         raise NativeSchemaError(NATIVE_JOIN_KEY_DUPLICATE, f'{table} invalid/duplicate key ({bad[0]!r}, {bad[1]}, n={bad[2]})')
 
@@ -91,7 +92,8 @@ def validate_observed_factors(frame: pd.DataFrame) -> None:
 
 def table_date_coverage(conn: duckdb.DuckDBPyConnection, table: str, *, date_column: str = 'trade_date', field: str | None = None, where_sql: str = '', params: Sequence[object] = ()) -> tuple[date, date]:
     require_native_table(conn, table, required_columns=(date_column,), field=field)
-    lo, hi = conn.execute(f'SELECT min(CAST({identifier(date_column)} AS DATE)), max(CAST({identifier(date_column)} AS DATE)) FROM main.{identifier(table)}{f" WHERE {where_sql}" if where_sql else ""}', list(params)).fetchone()
+    where_clause = f' WHERE {where_sql}' if where_sql else ''
+    lo, hi = conn.execute(f'SELECT min(CAST({identifier(date_column)} AS DATE)), max(CAST({identifier(date_column)} AS DATE)) FROM main.{identifier(table)}{where_clause}', list(params)).fetchone()
     if lo is None or hi is None:
         raise MissingNativeFieldError(field or date_column, table=table, reason='empty_table')
     return _to_date(lo), _to_date(hi)

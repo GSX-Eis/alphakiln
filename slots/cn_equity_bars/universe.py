@@ -130,7 +130,8 @@ class CnEquityUniverse:
         req_master = sorted(req & _MASTER_OPT_FIELDS)
         cols = require_native_table(self.connection, 'ref_security_master', required_columns=('instrument_id', 'list_date', *req_master), field=req_master[0] if req_master else 'list_date')
         opt = [c for c in ('delist_date', 'exchange', 'board', 'security_type') if c in cols]
-        df = self.connection.execute(f"SELECT {', '.join(['instrument_id', 'CAST(list_date AS DATE) AS list_date', *(f'CAST({c} AS DATE) AS {c}' if c == 'delist_date' else c for c in opt)])} FROM main.ref_security_master ORDER BY instrument_id").fetchdf()
+        select_cols = ', '.join(['instrument_id', 'CAST(list_date AS DATE) AS list_date', *(f'CAST({c} AS DATE) AS {c}' if c == 'delist_date' else c for c in opt)])
+        df = self.connection.execute(f'SELECT {select_cols} FROM main.ref_security_master ORDER BY instrument_id').fetchdf()
         if df['instrument_id'].duplicated().any():
             raise ValueError('Duplicate instrument_id in ref_security_master')
         open_ts, list_ts = pd.Timestamp(open_date), pd.to_datetime(df['list_date'])

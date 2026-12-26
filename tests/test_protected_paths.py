@@ -3133,3 +3133,42 @@ def test_ak1_r3_p0_duckdb_lock_retry_rechecks_mount_before_second_open(
             pass
     assert open_calls["n"] == 1
     assert not res_db.exists()
+
+
+def test_check_synthesis_market_outputs_allows_sibling_market_db_in_execution_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3346: execution_dir may share a parent with market_db while files/trees/mounts stay fail-closed."""
+    db_path = tmp_path / "result.tmp"
+    db_path.write_bytes(b"DUCK_FAKE")
+    sidecar = market_db_sidecar_path(db_path)
+    sidecar.write_text("{}", encoding="utf-8")
+
+    # Sibling coexistence in execution_dir succeeds when files and output subtrees stay disjoint.
+    assert check_synthesis_market_outputs(
+        db_path, {}, tmp_path, tmp_path / "returns", files=(tmp_path / "result.json",),
+    ) is None
+
+    # Colliding output file, sidecar, output subtree, or execution_dir inside a protected root still fail closed.
+    ro_dir = tmp_path / "ro_root"
+    ro_dir.mkdir()
+    for bad_exec, bad_files, bad_ret, extra_prot in (
+        (tmp_path, (db_path,), tmp_path / "returns", ()),
+        (tmp_path, (sidecar,), tmp_path / "returns", ()),
+        (tmp_path, (tmp_path / "result.json",), tmp_path, ()),
+        (ro_dir / "sub", (ro_dir / "sub" / "result.json",), ro_dir / "sub" / "returns", (ro_dir,)),
+    ):
+        with pytest.raises(ValueError, match="overlaps"):
+            check_synthesis_market_outputs(
+                db_path, {}, bad_exec, bad_ret, files=bad_files, protected=extra_prot,
+            )
+
+    # Unmounted external volume for execution_dir still fails closed.
+    fake_vol = (tmp_path / "unmounted_syn").resolve()
+    fake_vol.mkdir()
+    monkeypatch.setattr(os.path, "ismount", lambda p: False)
+    with pytest.raises(ValueError, match="not mounted"):
+        check_synthesis_market_outputs(
+            db_path, {}, fake_vol / "run", fake_vol / "run" / "returns",
+            files=(fake_vol / "run" / "result.json",), mount_root=fake_vol,
+        )

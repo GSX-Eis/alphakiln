@@ -36,39 +36,33 @@ def initialize_frequency_route(
         raise ValueError('analysis_mode must be time_series or cross_sectional')
     if self._frequency_route.explicit_interface and analysis_mode is None:
         raise ValueError('analysis_mode must be explicit for the new Bar interface')
-    if session_view not in ('ETH', 'RTH'):
-        raise ValueError('session_view must be ETH or RTH')
+    if session_view not in ('ETH', 'RTH'): raise ValueError('session_view must be ETH or RTH')
     out_canonical = Frequency.parse(self.output_frequency).canonical
     if not self._frequency_route.bar_grid and slot is not None and out_canonical != self._frequency_route.frequency.canonical:
         raise ValueError('output_frequency without analysis_mode must match data_frequency')
     if self._frequency_route.bar_grid:
         if _session_rollup(self):
-            if analysis_mode != 'cross_sectional':
-                raise ValueError('daily Session output requires cross_sectional analysis_mode')
+            if analysis_mode != 'cross_sectional': raise ValueError('daily Session output requires cross_sectional analysis_mode')
         elif out_canonical != self._frequency_route.frequency.canonical:
             raise ValueError('Bar output_frequency must match data_frequency or be daily/1d')
 
 
 def _session_rollup(self) -> bool:
-    return self._frequency_route.frequency.kind == 'intraday' and self.output_frequency in ('daily', '1d')
+    freq = getattr(getattr(self, '_frequency_route', None), 'frequency', None)
+    return freq is not None and freq.kind == 'intraday' and getattr(self, 'output_frequency', None) in ('daily', '1d')
 
 
 def _bucket_strategy(feed, frequency, instrument, *, allow_missing: bool = False):
     strategy = getattr(feed, 'bucket_strategy', None)
     # Native futures publish the bucket choice in the physical catalog.
     if getattr(getattr(feed, 'calendar', None), 'is_domestic_futures', False) and strategy is None:
-        catalog = getattr(feed, 'catalog', None)
-        if catalog is not None:
+        if (catalog := getattr(feed, 'catalog', None)) is not None:
             contracts = list(feed.specs) if instrument == feed.root else [instrument]
             strategies = set()
             for contract in contracts:
-                try:
-                    entry = catalog.resolve(frequency.canonical, contract, asset_class='futures')
-                except LookupError:
-                    continue
-                strategies.add(entry.bucket_strategy)
-            if not strategies and allow_missing:
-                return None
+                try: strategies.add(catalog.resolve(frequency.canonical, contract, asset_class='futures').bucket_strategy)
+                except LookupError: continue
+            if not strategies and allow_missing: return None
             if len(strategies) != 1:
                 raise ValueError(f'Expected one bucket strategy for {instrument} at {frequency.canonical}')
             strategy = strategies.pop()
@@ -138,8 +132,7 @@ def _using_prefetched_bars(self, reader):
     sentinel = object()
     prev = self.__dict__.get('_prefetched_slot_bar_reader', sentinel)
     self._prefetched_slot_bar_reader = reader
-    try:
-        yield
+    try: yield
     finally:
         if prev is sentinel: self.__dict__.pop('_prefetched_slot_bar_reader', None)
         else: self._prefetched_slot_bar_reader = prev
@@ -206,11 +199,9 @@ def session_rolling(self, data: pd.DataFrame, column: str, window: int, **kwargs
 
 
 def _window_cache_key(self, raw: pd.DataFrame, targets: pd.DataFrame | None, declared: dict | None) -> str | None:
-    if not self.cache_dir:
-        return None
+    if not self.cache_dir: return None
     identity = raw.copy(deep=False)
-    if targets is not None:
-        identity.attrs['signal_keys'] = list(targets.itertuples(index=False, name=None))
+    if targets is not None: identity.attrs['signal_keys'] = list(targets.itertuples(index=False, name=None))
     return self._get_cache_key(identity, captured_inputs={'declared_params': declared})
 
 
@@ -224,13 +215,10 @@ def _bar_window_values(self, raw, force_recalculate, targets=None):
     declared = capture_factor_inputs(self)
     skip_panel_cache = getattr(self, '_panel_cache_disabled', False) and not self._frequency_route.bar_grid
     key = None if skip_panel_cache else _window_cache_key(self, raw, targets, declared)
-    if key and not force_recalculate:
-        cached = self._load_from_cache(key)
-        if cached is not None:
-            values = bar_factor_frame(cached)
-            if targets is not None:
-                values = targets.merge(values, on=_BAR_KEYS, validate='one_to_one')
-            return carry_factor_inputs(values, declared)
+    if key and not force_recalculate and (cached := self._load_from_cache(key)) is not None:
+        values = bar_factor_frame(cached)
+        if targets is not None: values = targets.merge(values, on=_BAR_KEYS, validate='one_to_one')
+        return carry_factor_inputs(values, declared)
     raw_out = None if calculation_grid.empty else self.calculate_factor(calculation_grid)
     if raw_out is not None and key is None and (aligned := self._slot_execution_bindings()[5].align_validated_bar_values(
             raw, raw_out, pool_mask, self.dynamic_pool_mode, targets)) is not None:
@@ -279,11 +267,6 @@ def _calculate_panel_from_raw(self, raw: pd.DataFrame, targets: pd.DataFrame, fo
     return carry_factor_inputs(result, declared)
 
 
-def _calculate_panel_window(self, targets, force_recalculate, input_hash) -> pd.DataFrame:
-    raw = self._get_raw_data_for_factor()
-    return _calculate_panel_from_raw(self, raw, targets, force_recalculate, input_hash)
-
-
 @pin_overrides_cache()
 def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, remember=False,
                             calculate=True, read_slot_bars=None) -> pd.DataFrame:
@@ -322,8 +305,7 @@ def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, re
     expand_session_remember = (
         bar and _session_rollup(self) and len(targets) < len(clock)
         and 'session_id' in targets.columns and 'session_id' in clock.columns
-        and not targets.duplicated(['instrument_id', 'session_id']).any()
-    )
+        and not targets.duplicated(['instrument_id', 'session_id']).any())
     with _using_prefetched_bars(self, panel_prefetched):
         for cutoff, target in targets.groupby(_AVAILABLE, sort=True):
             c_ns = int((cutoff.tz_convert('UTC') if cutoff.tzinfo is not None else cutoff.tz_localize('UTC')).value)
@@ -331,7 +313,7 @@ def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, re
             window = replay_mod.slice_clock_pit_window(self, prefix)
             self._slot_input_window = (window, cutoff)
             try:
-                if not bar: values.append(_calculate_panel_window(self, target, force_recalculate, input_hash))
+                if not bar: values.append(_calculate_panel_from_raw(self, self._get_raw_data_for_factor(), target, force_recalculate, input_hash))
                 else:
                     window_bars, raw, calendars = bar_reader(self)
                     take = pd.DataFrame({col: target[col].to_numpy() for col in _BAR_KEYS})
@@ -397,9 +379,7 @@ def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataF
     target_clock = self._slot_clock()
     history_clock = target_clock if bar else build_slot_history_clock(self, target_clock)
     if bar and _session_rollup(self) and not target_clock.empty and 'session_id' in target_clock.columns:
-        target_clock = target_clock.sort_values(['instrument_id', 'timestamp_utc'], kind='mergesort').groupby(
-            ['instrument_id', 'session_id'], sort=False, as_index=False,
-        ).last()
+        target_clock = target_clock.sort_values(['instrument_id', 'timestamp_utc'], kind='mergesort').groupby(['instrument_id', 'session_id'], sort=False, as_index=False).last()
     values = causal_slot_values(self, history_clock, targets=target_clock, force_recalculate=force_recalculate, remember=bar)
     if bar and _session_rollup(self):
         panel = session_daily_frame(mask_incomplete_bars(values, incomplete_bar_keys(self.market_bar_grid)), self.market_bar_grid)
@@ -505,9 +485,6 @@ def prepare_bar_factor_snapshot(self) -> tuple[pd.DataFrame, pd.DataFrame | None
 def evaluate_bar_factor(self, *, evaluator=None, **evaluator_options):
     """Label and evaluate using an explicitly supplied evaluator callback."""
     if evaluator is None:
-        raise RuntimeError(
-            'evaluate_bar_factor requires an explicit evaluator callback; '
-            'call backtest_and_analysis.time_series.evaluate_bar_factor(factor, ...) instead'
-        )
+        raise RuntimeError('evaluate_bar_factor requires an explicit evaluator callback; call backtest_and_analysis.time_series.evaluate_bar_factor(factor, ...) instead')
     bars, factors = prepare_bar_factor_snapshot(self)
     return evaluator(self, bars, factors=factors, **evaluator_options)
