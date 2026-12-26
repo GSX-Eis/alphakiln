@@ -425,6 +425,35 @@ def test_weekly_signal_adjusts_split_inside_week(base_mini_db: Path, base_calend
             feed_miss.read_signal_bars([inst], '1w', as_of_utc=kw['end_utc'], **kw)
 
 
+def test_split_week_rejects_missing_tradable_day(base_mini_db: Path, base_calendar, tmp_path: Path) -> None:
+    inst = '000001.XSHE'
+    db = _clone_db(
+        base_mini_db, tmp_path / 'split_missing_friday.duckdb',
+        ("UPDATE equity_adjustment_factors_1d SET factor=1 WHERE instrument_id=? "
+         "AND trade_date BETWEEN '2026-01-12' AND '2026-01-13'", [inst]),
+        ("UPDATE market_bars_1w SET close=12 WHERE instrument_id=? "
+         "AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)=DATE '2026-01-12'", [inst]),
+        ("DELETE FROM market_bars_1d WHERE instrument_id=? "
+         "AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)=DATE '2026-01-16'", [inst]),
+    )
+    start = _utc_dt(date(2026, 1, 12), 0)
+    end = _utc_dt(date(2026, 1, 16), 7)
+    with _open_ro(db) as conn:
+        feed = build_cn_equity_bars(conn, calendar=base_calendar).bar_feed
+        with pytest.raises(MissingNativeFieldError):
+            feed.read_signal_bars([inst], '1w', start_utc=start, end_utc=end, as_of_utc=end)
+
+    # Confirmed halted day missing daily bar inside a split week is allowed and aggregates active days.
+    db_halted = _clone_db(
+        db, tmp_path / 'split_halted_friday.duckdb',
+        ("UPDATE equity_daily_limits_and_halt SET paused=TRUE WHERE instrument_id=? AND trade_date=DATE '2026-01-16'", [inst]),
+    )
+    with _open_ro(db_halted) as conn:
+        feed_h = build_cn_equity_bars(conn, calendar=base_calendar).bar_feed
+        signal = feed_h.read_signal_bars([inst], '1w', start_utc=start, end_utc=end, as_of_utc=end)
+    assert len(signal) == 1 and np.isfinite(signal['close'].iloc[0])
+
+
 def test_incomplete_native_bar_is_not_a_label_endpoint(base_mini_db: Path, tmp_path: Path) -> None:
     inst = '000001.XSHE'
     db = _clone_db(base_mini_db, tmp_path / 'incomplete.duckdb', (

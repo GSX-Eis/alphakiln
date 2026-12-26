@@ -127,6 +127,14 @@ class CnEquityBarFeed:
         if not split_pairs:
             return raw
         split_ids = sorted({inst for inst, _ in split_pairs})
+        assert_unique_join_keys(self.connection, 'equity_daily_limits_and_halt', instruments=split_ids, start_date=lo, end_date=hi)
+        halted_days = {
+            (i, sid) for i, sid, p in self.connection.execute(
+                'SELECT instrument_id, CAST(trade_date AS DATE)::VARCHAR, CAST(paused AS BOOLEAN) '
+                'FROM main.equity_daily_limits_and_halt WHERE instrument_id IN (SELECT unnest(?)) AND CAST(trade_date AS DATE) BETWEEN ? AND ?',
+                [split_ids, lo, hi],
+            ).fetchall() if p is True
+        }
         wk_open_utc = min(self.calendar.session_on(days[0]).segments[0][0] for days in week_days.values() if days)
         daily = self._query(split_ids, Frequency.parse('1d'), wk_open_utc, as_of)
         out = raw.copy()
@@ -134,9 +142,12 @@ class CnEquityBarFeed:
             key = (row['instrument_id'], row['session_id'])
             if key not in split_pairs:
                 continue
-            sub = daily.loc[(daily['instrument_id'] == key[0]) & (daily['session_id'].isin(week_days[key[1]]))].sort_values('timestamp_utc')
-            if sub.empty:
-                raise MissingNativeFieldError('1d', table='market_bars_1d', reason=f'missing_daily_bars_for_intraweek_split:{key[0]}:{key[1]}')
+            expected = week_days[key[1]]
+            sub = daily.loc[(daily['instrument_id'] == key[0]) & (daily['session_id'].isin(expected))].sort_values('timestamp_utc')
+            observed = set(sub['session_id'])
+            missing = [d for d in expected if (key[0], d) not in halted_days and d not in observed]
+            if sub.empty or missing:
+                raise MissingNativeFieldError('1d', table='market_bars_1d', reason=f'missing_daily_bars_for_intraweek_split:{key[0]}:{key[1]}:{",".join(missing or expected)}')
             ratio = sub['factor'].to_numpy(dtype=float) / float(row['factor'])
             out.loc[idx, 'open'] = float(sub['open'].iloc[0] * ratio[0])
             out.loc[idx, 'high'] = float((sub['high'].to_numpy(dtype=float) * ratio).max())
