@@ -195,20 +195,33 @@ class QuantileElasticNet:
         self.coef_ = init_model.coef_.copy()
         self.intercept_ = float(init_model.intercept_)
 
-        # --- Step 1: IRLS iterations ---
+        # --- Step 1: Hunter & Lange (2000) MM IRLS iterations ---
         tau = self.quantile
         eps = self.irls_eps
+        if sw is not None:
+            y_mean = float(np.sum(sw * y)) / sw_sum
+            y_scale = float(np.sqrt(np.sum(sw * (y - y_mean) ** 2) / sw_sum))
+        else:
+            y_scale = float(np.std(y))
+        # Scale outer stopping tolerance down for small-variance targets (e.g. returns)
+        # without ever loosening it above self.tol.
+        stop_tol = float(self.tol) * min(1.0, max(y_scale, 1e-6))
+        # sklearn ElasticNet.tol is dimensionless (relative to weighted Var(y_tilde));
+        # keep it tight so coordinate descent does not stall under large eff_scale.
+        inner_tol = max(min(float(self.tol), 1e-8), 1e-12)
 
         for iteration in range(1, self.max_irls_iter + 1):
             y_pred = X @ self.coef_ + self.intercept_
             residual = y - y_pred
 
-            # IRLS weights: derived from sub-gradient of the pinball loss
-            #   check loss:  rho_tau(u) = u * (tau - I(u < 0))
-            #   IRLS weight:  w_i = tau / max(|r_i|, eps)   if r_i >= 0
-            #                        (1-tau) / max(|r_i|, eps)  if r_i <  0
-            abs_res = np.maximum(np.abs(residual), eps)
-            irls_w = np.where(residual >= 0, tau / abs_res, (1.0 - tau) / abs_res)
+            # Strict quadratic majorizer of smoothed pinball loss:
+            #   rho_tau(r) = 0.5 * |r| + (tau - 0.5) * r
+            #   d_i = max(|r_i|, eps)
+            #   w_i^mm = 1 / (2 * d_i),  y_tilde_i = y_i + (2 * tau - 1) * d_i
+            # Symmetric weights prevent sign-flip oscillation around r_i = 0.
+            d = np.maximum(np.abs(residual), eps)
+            irls_w = 0.5 / d
+            y_tilde = y + (2.0 * tau - 1.0) * d
 
             # Combine with external sample_weight and rescale alpha so sklearn's
             # internal weight normalisation preserves the exact quantile objective.
@@ -225,19 +238,24 @@ class QuantileElasticNet:
                 alpha=alpha_sub,
                 l1_ratio=self.l1_ratio,
                 max_iter=self.max_iter,
+                tol=inner_tol,
                 positive=self.positive,
                 random_state=self.random_state,
                 warm_start=False,
             )
-            sub_model.fit(X, y, sample_weight=norm_w)
+            sub_model.fit(X, y_tilde, sample_weight=norm_w)
 
             # Convergence check
-            coef_change = np.max(np.abs(sub_model.coef_ - self.coef_))
-            intercept_change = abs(sub_model.intercept_ - self.intercept_)
+            coef_change = (
+                float(np.max(np.abs(sub_model.coef_ - self.coef_)))
+                if self.coef_.size
+                else 0.0
+            )
+            intercept_change = abs(float(sub_model.intercept_) - self.intercept_)
             self.coef_ = sub_model.coef_.copy()
             self.intercept_ = float(sub_model.intercept_)
 
-            if max(coef_change, intercept_change) < self.tol:
+            if max(coef_change, intercept_change) <= stop_tol:
                 self.n_iter_irls_ = iteration
                 break
         else:
