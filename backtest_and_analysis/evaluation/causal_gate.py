@@ -315,30 +315,35 @@ def _wide_panel_to_long(panel: pd.DataFrame, *, key_name: str = "date") -> pd.Da
     return pd.DataFrame({key_name: date_col, "instrument_id": np.repeat(cols, len(dates)), "factor_value": vals})
 
 
-def _active_probe_tau(
+def _active_interior(
     df: pd.DataFrame, col: str | None, interior: list[pd.Timestamp],
-) -> pd.Timestamp | None:
-    """Pick the midpoint interior cutoff that holds >= 1 finite factor value (wide or long)."""
+) -> list[pd.Timestamp]:
+    """Find interior cutoffs holding >= 1 finite factor value (wide or long)."""
     if not interior or df.empty:
-        return None
+        return []
     if col is not None and col in df.columns and "factor_value" in df.columns:
         vals = pd.to_numeric(df["factor_value"], errors="coerce")
         valid = vals.notna() & np.isfinite(vals)
         if not valid.any():
-            return None
+            return []
         col_series = pd.to_datetime(df.loc[valid, col])
         valid_ts = set(col_series.tolist())
-        active = [ts for ts in interior if _ts_like_series(ts, col_series) in valid_ts]
-        return active[len(active) // 2] if active else None
+        return [ts for ts in interior if _ts_like_series(ts, col_series) in valid_ts]
     if col is not None and not isinstance(df.index, pd.DatetimeIndex):
-        return None
+        return []
     arr = _panel_to_float_array(df)
     finite_rows = np.isfinite(arr).any(axis=1)
     if not finite_rows.any():
-        return None
+        return []
     idx = pd.to_datetime(df.index)
     valid_ts = set(idx[finite_rows].tolist())
-    active = [ts for ts in interior if _ts_like_index(ts, idx) in valid_ts]
+    return [ts for ts in interior if _ts_like_index(ts, idx) in valid_ts]
+
+
+def _active_probe_tau(
+    df: pd.DataFrame, col: str | None, interior: list[pd.Timestamp],
+) -> pd.Timestamp | None:
+    active = _active_interior(df, col, interior)
     return active[len(active) // 2] if active else None
 
 
@@ -1118,21 +1123,32 @@ def _build_interior_pit_pts(
     period_cutoffs: list[pd.Timestamp],
     active_tau: pd.Timestamp | None,
     trunc_cutoffs: list[pd.Timestamp],
+    *,
+    n_pit_samples: int = 3,
+    active: list[pd.Timestamp] | None = None,
 ) -> list[pd.Timestamp]:
-    return list(dict.fromkeys(
-        ([pit_candidates[0]] if pit_candidates else [])
-        + period_cutoffs[:1]
-        + ([active_tau] if active_tau is not None else [])
-        + list(pit_candidates)
-        + list(trunc_cutoffs)
-    ))[:3]
+    """Prefer active split, month-end and midpoint probes. Legacy panels retain their fixed call budget."""
+    limit = max(3, n_pit_samples)
+    splits, periods = pit_candidates, period_cutoffs
+    fallback = []
+    if active is not None:
+        valid = set(active)
+        splits = [ts for ts in pit_candidates if ts in valid]
+        periods = [ts for ts in period_cutoffs if ts in valid]
+        fallback = [ts for ts in trunc_cutoffs if ts in valid] + active[:limit]
+    midpoint = [active_tau] if active_tau is not None else []
+    # Keep sparse probes for mismatch detection even if they have no finite pairs.
+    return list(dict.fromkeys([
+        *splits[:1], *periods[:1], *midpoint, *splits[1:limit], *fallback,
+        *pit_candidates[:limit], *period_cutoffs[:1], *trunc_cutoffs,
+    ]))[:limit]
 
 
 def _run_interior_global_scale_checks(
     pts: list[pd.Timestamp], *, keys: list[str] | None, eval_raw_fn: Any, eval_mut_fn: Any,
     state: dict[str, Any], rtol: float, atol: float,
 ) -> list[pd.Timestamp]:
-    """Verify up to 3 interior PIT points against global factor scaling and return executed cutoffs.
+    """Verify the selected interior PIT points against global factor scaling and return executed cutoffs.
 
     Threat-model boundary (/ Option A): maintains O(1) calls while catching
     the 8 leak families, unconditional/per-row/split-interval pseudo-PIT, and generalized conditional
@@ -1140,7 +1156,7 @@ def _run_interior_global_scale_checks(
     logic bombs (triggering at 1 hidden cutoff out of T) are explicitly excluded.
     """
     executed: list[pd.Timestamp] = []
-    for d in pts[:3]:
+    for d in pts:
         executed.append(d)
         _record_compare(
             state, eval_raw_fn(d), eval_mut_fn(d), keys=keys, cutoff=d, interior_pit=True,
@@ -2245,7 +2261,7 @@ def _verify_slot_factor(
         trunc_cutoffs = pre_trunc_cutoffs
     pre_tau_0 = pre_trunc_cutoffs[0] if pre_trunc_cutoffs else None
     extra_probe_tau: pd.Timestamp | None = None
-    if not bar_grid and warmup_sessions > 0 and not full_df.empty and interior:
+    if warmup_sessions > 0 and not full_df.empty and interior:
         fv_num = pd.to_numeric(full_df["factor_value"], errors="coerce")
         finite_df = full_df.loc[fv_num.notna() & np.isfinite(fv_num), _BAR_KEYS]
         if not finite_df.empty:
@@ -2704,6 +2720,8 @@ def _run_dynamic_bar_truncation_checks(
     pit_enabled: bool,
     pit_factor_col: str,
     trunc_cutoffs: list[pd.Timestamp],
+    period_bar_cutoffs: list[pd.Timestamp],
+    rng: np.random.Generator,
     eval_bar_win: Any,
     bar_factor_frame: Any,
     state: dict[str, Any],
@@ -2740,7 +2758,8 @@ def _run_dynamic_bar_truncation_checks(
             return sub_raw, eval_bar_win(sub_raw, tau, pre_adj=fixed_full_in.loc[fixed_times.le(tau)], pre_bars=fixed_full_bars)
         return sub_raw, eval_bar_win(sub_raw, None)
 
-    sub_pair_0 = _eval_bar_trunc(trunc_cutoffs[0]) if trunc_cutoffs else None
+    first_tau = trunc_cutoffs[0] if trunc_cutoffs else None
+    sub_pair_0 = _eval_bar_trunc(first_tau) if first_tau is not None else None
     if pit_enabled:
         assert fixed_full_in is not None
         _bind_bar_context(factor, fixed_full_bars, fixed_full_in, calendars)
@@ -2748,8 +2767,19 @@ def _run_dynamic_bar_truncation_checks(
     else:
         full_df = eval_bar_win(raw_work.copy(), None)
 
-    for idx, tau in enumerate(trunc_cutoffs):
-        sub_raw, sub_df = sub_pair_0 if (idx == 0 and sub_pair_0 is not None) else _eval_bar_trunc(tau)
+    if use_slot_clock and key_avail is not None:
+        active = _active_interior(
+            full_df.merge(key_avail, on=_BAR_KEYS, how="left", validate="many_to_one"), _AVAILABLE, bar_ctx["interior"],
+        )
+    else:
+        active = _active_interior(full_df, "timestamp_utc", bar_ctx["interior"])
+    bar_ctx["active_interior"] = active
+    if bar_ctx["sample_active"]:
+        trunc_cutoffs[:] = _supplement_active_cutoffs(
+            trunc_cutoffs, active, [], period_bar_cutoffs, len(trunc_cutoffs), rng,
+        )
+    for tau in trunc_cutoffs:
+        sub_raw, sub_df = sub_pair_0 if (tau == first_tau and sub_pair_0 is not None) else _eval_bar_trunc(tau)
         full_inner = sub_raw[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="inner")
         if pit_enabled and _is_target_only_omission(full_df, full_inner, sub_df, "timestamp_utc", tau, key_avail=key_avail if use_slot_clock else None):
             state["truncation"][_format_ts(tau)] = "missing_target"
@@ -2787,7 +2817,6 @@ def _run_dynamic_bar_future_and_scale_probes(
 ) -> tuple[pd.Timestamp | None, list[pd.Timestamp], list[pd.Timestamp], list[pd.Timestamp]]:
     raw_work = bar_ctx["raw_work"]
     calendars = bar_ctx["calendars"]
-    key_avail = bar_ctx["key_avail"]
     use_slot_clock = bar_ctx["use_slot_clock"]
     raw_times = bar_ctx["raw_times"]
     cutoffs = bar_ctx["cutoffs"]
@@ -2795,12 +2824,8 @@ def _run_dynamic_bar_future_and_scale_probes(
     max_cutoff = bar_ctx["terminal_cutoff"] if use_slot_clock else None
     pit_win = bar_ctx["pit_win"]
 
-    if len(cutoffs) >= 2 and use_slot_clock and key_avail is not None:
-        active_bar_probe_tau = _active_probe_tau(
-            full_df.merge(key_avail, on=_BAR_KEYS, how="left", validate="many_to_one"), _AVAILABLE, interior,
-        )
-    else:
-        active_bar_probe_tau = _active_probe_tau(full_df, "timestamp_utc", interior) if len(cutoffs) >= 2 else None
+    active = bar_ctx["active_interior"]
+    active_bar_probe_tau = active[len(active) // 2] if active else None
 
     if state["reason"] is None and len(cutoffs) >= 2 and active_bar_probe_tau is None:
         checks.append("future_factor_probe_skipped:no_active_interior")
@@ -2836,7 +2861,13 @@ def _run_dynamic_bar_future_and_scale_probes(
             eval_probe_fn=lambda mut: eval_bar_win(mut, max_cutoff), rng=rng, state=state, checks=checks, rtol=rtol, atol=atol,
         )
         if mutated_bar_raw is not None and state["reason"] is None and len(cutoffs) >= 2:
-            pts = _build_interior_pit_pts(pit_candidates, period_bar_cutoffs, active_bar_probe_tau, trunc_cutoffs)
+            if bar_ctx["sample_active"]:
+                pts = _build_interior_pit_pts(
+                    split_bar_cutoffs, period_bar_cutoffs, active_bar_probe_tau, trunc_cutoffs,
+                    n_pit_samples=n_pit_samples, active=active,
+                )
+            else:
+                pts = _build_interior_pit_pts(pit_candidates, period_bar_cutoffs, active_bar_probe_tau, trunc_cutoffs)
             pit_cutoffs = _run_interior_global_scale_checks(
                 pts, keys=_BAR_KEYS,
                 eval_raw_fn=lambda d: bar_pit_cache.setdefault(d, eval_bar_win(_slice_bar_pit_window(raw_work, raw_times, d, pit_win), d)),
@@ -3002,6 +3033,12 @@ def _verify_dynamic_bar_grid_factor(
     trunc_priority = list(dict.fromkeys([*boundary_bar_cutoffs[:1], *period_bar_cutoffs[:1], *boundary_bar_cutoffs[1:]]))
     trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=trunc_priority)
     bar_ctx["pit_win"] = effective_pit_window(factor)
+    # Native equity acceptance needs actual finite observations. Preserve the
+    # fixed probe budget for legacy grids without a declared warmup.
+    bar_ctx["sample_active"] = (
+        pit_replay.resolve_warmup_sessions(factor) > 0
+        or getattr(factor.slot, "provider_kind", None) == "cn_equity_bars"
+    )
     checks = ["random_time_truncation"]
 
     def _eval_bar_win(
@@ -3016,7 +3053,8 @@ def _verify_dynamic_bar_grid_factor(
 
     full_df, fixed_full_in, fixed_full_bars, fixed_times, eval_bar_trunc = _run_dynamic_bar_truncation_checks(
         factor, bar_ctx, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
-        trunc_cutoffs=trunc_cutoffs, eval_bar_win=_eval_bar_win, bar_factor_frame=bar_factor_frame,
+        trunc_cutoffs=trunc_cutoffs, period_bar_cutoffs=period_bar_cutoffs, rng=rng,
+        eval_bar_win=_eval_bar_win, bar_factor_frame=bar_factor_frame,
         state=state, rtol=rtol, atol=atol,
     )
     bar_pit_cache: dict[pd.Timestamp, pd.DataFrame] = {}

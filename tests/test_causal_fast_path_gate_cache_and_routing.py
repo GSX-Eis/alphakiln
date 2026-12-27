@@ -2010,8 +2010,14 @@ def test_observed_panel_outside_calendar_fails_closed(oob_side: str) -> None:
     assert ctx["cutoffs"] == list(pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]))
 
 
-def test_cli_no_cache_evidence(tmp_path, monkeypatch, capsys):
-    _, slot = _build_dense_declarative_slot(tmp_path / "slot_env")
+@pytest.fixture(scope="module")
+def _cold_cli_evidence(tmp_path_factory):
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    tmp_path = tmp_path_factory.mktemp("cold_cli")
+    day = "2026-01-05"
+    _, slot = _build_dense_declarative_slot(tmp_path / "slot_env", days=(day, day), instruments=("BTC-USD",))
     cache = tmp_path / "gate_cache"
     factor = _write_factor_module(tmp_path / "rolling.py", f"""
 class Rolling(FactorBase):
@@ -2023,14 +2029,21 @@ class Rolling(FactorBase):
         return data[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)
 """)
     args = ("verify-factor-causality", "--factor", str(factor), "--slot", str(slot),
-            "--frequency", "60min", "--start-date", "2026-01-05", "--end-date", "2026-01-06")
+            "--frequency", "60min", "--start-date", day, "--end-date", day,
+            "--n-truncations", "1", "--n-pit-samples", "1")
 
     def run(label, *flags):
-        proc = _run_cli_inprocess(capsys, monkeypatch, *args, "--output-root", str(tmp_path / label), *flags)
-        assert proc.returncode == 0, proc.stderr
-        return json.loads(proc.stdout)["metrics"]["causal_gate"]
+        with redirect_stdout(StringIO()) as stdout:
+            rc = harness_cli.main([*args, "--output-root", str(tmp_path / label), *flags])
+        assert rc == 0, stdout.getvalue()
+        return json.loads(stdout.getvalue())["metrics"]["causal_gate"]
 
-    cold, hot = run("cold"), run("hot")
+    return cache, run, run("cold")
+
+
+def test_cli_no_cache_evidence(_cold_cli_evidence):
+    cache, run, cold = _cold_cli_evidence
+    hot = run("hot")
     assert cold["cache_hit"] is False and hot["cache_hit"] is True
     assert hot["resolved_cache_dir"] == str(cache.resolve()) and any(p["cache_hit"] for p in hot["effective_cache_paths"])
 
