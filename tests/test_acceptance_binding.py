@@ -133,6 +133,8 @@ def setup_binding(tmp_path, calendar, policy="dynamic_pit"):
         observed = binding.capture_inputs(conn, commit_sha="1"*40, closure={"alpha": __file__},
                                           execution={"analysis_mode": "cross_sectional"})
     mat.update({key: value for key, value in observed.items() if key.startswith("db_")})
+    mat["factor_source_sha256"] = observed["closure_hashes"]["alpha"]
+    metrics.update(factor_source_sha256=mat["factor_source_sha256"], code_version=observed["commit_sha"])
     config = dict(analysis_period={k: mat[k] for k in ("start_date", "end_date")},
                   results_database={"factor_values_store": mat["factor_values_store"]})
     config_path = tmp_path / "config.json"
@@ -145,7 +147,7 @@ def setup_binding(tmp_path, calendar, policy="dynamic_pit"):
     params = dict(seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3,
                   use_cache=False, analysis_mode="cross_sectional")
     metrics.update(gate_parameters=params, db_snapshot={k: v for k, v in observed.items() if k.startswith("db_")})
-    return dict(materialization=run, mat_inputs=observed,
+    return dict(materialization=run, mat_inputs=observed, gate_inputs=json.loads(json.dumps(observed)),
                 config_bytes=config_path.read_bytes(), execution_result_bytes=result_path.read_bytes(),
                 step1_report_bytes=b'{"passed":true}', resolved_pools=mat["period_pools_map_mat"].copy(),
                 gate_parameters=params, causal_report_bytes=harness(metrics))
@@ -420,8 +422,13 @@ def native_materialization(tmp_path, inputs, monkeypatch, *, disable_pread=False
             evidence["status"] = "succeeded"
             result["execution"].update(expected=1, completed=1)
             result["metrics"]["analysis_items"] = [evidence]
+    gate_inputs = {}
+    if not disable_pread:
+        with duckdb.connect(str(db), read_only=True) as conn:
+            gate_inputs = binding.capture_inputs(conn, commit_sha=resolve_code_version()[0], closure={"ratio": source},
+                                                 execution={"analysis_mode": "cross_sectional"})
     return dict(materialization=dict(store=writer.factor_values_store, evidence=evidence, expected_grid=grid),
-                mat_inputs=observed, config_bytes=config_path.read_bytes(), execution_result_bytes=result_path.read_bytes(),
+                mat_inputs=observed, gate_inputs=gate_inputs, config_bytes=config_path.read_bytes(), execution_result_bytes=result_path.read_bytes(),
                 step1_report_bytes=b'{"passed":true}', resolved_pools=pools,
                 gate_parameters=dict(seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3,
                                      use_cache=False, analysis_mode="cross_sectional"))
@@ -465,3 +472,83 @@ def test_matching_unsafe_parameters_still_rejected(tmp_path, calendar, key, valu
     args["causal_report_bytes"] = harness(metrics)
     with pytest.raises(ValueError, match="gate parameters"):
         binding.build_acceptance_binding_record(**args)
+
+
+def test_binding_rejects_changed_factor_source(
+    tmp_path, native_inputs, monkeypatch, capsys,
+):
+    db, source, slot = native_inputs
+    factor = tmp_path / "ratio.py"
+    original = source.read_text()
+    factor.write_text(original)
+    inputs = (db, factor, slot)
+    args = native_materialization(tmp_path, inputs, monkeypatch)
+    changed = original.replace("data.close / data.open", "2.0 * data.close / data.open")
+    assert changed != original
+    factor.write_text(changed)
+    args["causal_report_bytes"] = native_gate(tmp_path, inputs, capsys)
+    with pytest.raises(ValueError, match="closure|source|stage inputs"):
+        binding.build_acceptance_binding_record(**args)
+
+
+@pytest.mark.parametrize("field,replacement", [
+    ("code_version", "2" * 40), ("code_version", None),
+    ("factor_source_sha256", None), ("factor_source_sha256", "3" * 64),
+])
+def test_gate_source_and_version_required(tmp_path, calendar, field, replacement):
+    args = setup_binding(tmp_path, calendar)
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    if replacement is None:
+        del metrics[field]
+    else:
+        metrics[field] = replacement
+    args["causal_report_bytes"] = harness(metrics)
+    with pytest.raises(ValueError, match="factor source|stage inputs"):
+        binding.build_acceptance_binding_record(**args)
+
+
+def test_helper_change_breaks_binding(tmp_path, calendar):
+    args = setup_binding(tmp_path, calendar)
+    helper = tmp_path / "helper.py"
+    helper.write_text("scale = 1")
+    with duckdb.connect(str(tmp_path / "input.duckdb"), read_only=True) as conn:
+        def capture():
+            return binding.capture_inputs(conn, commit_sha="1"*40, closure={"alpha": __file__, "helper": helper},
+                                          execution={"analysis_mode": "cross_sectional"})
+
+        args.update(mat_inputs=capture(), gate_inputs=capture())
+        assert binding.build_acceptance_binding_record(**args)
+        helper.write_text("scale = 2")
+        args["gate_inputs"] = capture()
+    with pytest.raises(ValueError, match="stage inputs"):
+        binding.build_acceptance_binding_record(**args)
+
+
+def test_closure_must_include_real_source(tmp_path, calendar):
+    args = setup_binding(tmp_path, calendar)
+    helper = tmp_path / "helper.py"
+    helper.write_text("scale = 1")
+    with duckdb.connect(str(tmp_path / "input.duckdb"), read_only=True) as conn:
+        observed = binding.capture_inputs(conn, commit_sha="1"*40, closure={"helper": helper},
+                                          execution={"analysis_mode": "cross_sectional"})
+    args.update(mat_inputs=observed, gate_inputs=observed)
+    with pytest.raises(ValueError, match="factor source"):
+        binding.build_acceptance_binding_record(**args)
+
+
+def test_factor_source_tracks_loader_bytes(tmp_path, native_inputs):
+    from hashlib import sha256
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from examples.cn_equity_bars import NativeDailyMomentumFactor
+    import inspect
+
+    example = Path(inspect.getsourcefile(NativeDailyMomentumFactor))
+    assert binding.factor_source_sha256(NativeDailyMomentumFactor) == sha256(example.read_bytes()).hexdigest()
+    assert binding.factor_source_sha256(int) is None
+    path = tmp_path / "factor.py"
+    path.write_bytes(native_inputs[1].read_bytes())
+    cls, = FactorLoader.load_factor_class_from_file(str(path))
+    assert binding.factor_source_sha256(cls) == sha256(path.read_bytes()).hexdigest()
+    path.write_text(path.read_text() + "\n")
+    with pytest.raises(ValueError, match="factor source"):
+        binding.factor_source_sha256(cls)

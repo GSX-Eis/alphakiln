@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 import sys
@@ -247,7 +248,10 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             json_out=params.json_out,
         )
 
-    from backtest_and_analysis.evaluation.acceptance_binding import database_snapshot, try_database_snapshot
+    from backtest_and_analysis.evaluation.acceptance_binding import (
+        database_snapshot, factor_source_sha256, try_database_snapshot,
+    )
+    from utils.code_version import resolve_code_version
     from backtest_and_analysis.factor_loader import FactorLoader
 
     try:
@@ -261,6 +265,11 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         if not classes:
             raise ValueError(f"No FactorBase subclasses found in {factor_path}")
 
+        sources = {factor_source_sha256(cls) for cls in classes}
+        if len(sources) != 1 or None in sources:
+            raise ValueError("Missing or inconsistent factor source")
+        source_digest, = sources
+        code_version = resolve_code_version()[0]
         with ExitStack() as stack:
             slot_arg = params.slot
             if isinstance(slot_arg, str) and slot_arg and slot_arg != "jq_ashare_local":
@@ -358,11 +367,15 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             if snapshot is not None and database_snapshot(connection) != snapshot:
                 raise ValueError("Causal gate snapshot changed")
 
+        if hashlib.sha256(factor_path.read_bytes()).hexdigest() != source_digest:
+            raise ValueError("Factor source changed during causal verification")
         primary = reports[0]
         all_ok = all(item["ok"] for item in reports)
         metrics: dict[str, Any] = {
             "gate_parameters": {**gate_parameters, "analysis_mode": next(iter(modes)) if len(modes) == 1 else None},
             "db_snapshot": snapshot,
+            "factor_source_sha256": source_digest,
+            "code_version": code_version,
             "causal_gate": primary,
             "causal_gates": reports,
             **_slot_provenance(slot),

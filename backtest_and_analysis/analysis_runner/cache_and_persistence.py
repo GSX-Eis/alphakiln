@@ -776,6 +776,11 @@ def _persist_materialized_factor_values(
         evidence["store_was_empty"] = not store.root.exists() or not any(store.root.iterdir())
         evidence["factor_values_store"] = str(store.root)
     try:
+        if evidence is not None:
+            from backtest_and_analysis.evaluation.acceptance_binding import factor_source_sha256
+
+            if source_digest := factor_source_sha256(type(factor)):
+                evidence["factor_source_sha256"] = source_digest
         receipt = writer.write_market_factor_values(factor, factor_df, factor_name)
     finally:
         facade_attr("_close_factor_duckdb_handles", _close_factor_duckdb_handles)(factor, factor_name)

@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -145,6 +147,24 @@ def verify_dual_cold_start(cold_run_1, cold_run_2):
     return left
 
 
+def factor_source_sha256(factor_cls) -> str | None:
+    """Check the source on disk against the bytes compiled by FactorLoader."""
+    module = sys.modules.get(factor_cls.__module__)
+    path = getattr(module, "__file__", None)
+    if not path:
+        try:
+            path = inspect.getsourcefile(factor_cls)
+        except (TypeError, OSError):
+            return None
+    if not path or not Path(path).is_file():
+        return None
+    digest = _file(Path(path))
+    if hasattr(module, "__factor_source_sha256__"):
+        _require(module.__factor_source_sha256__ == digest and
+                 any(obj is factor_cls for obj in vars(module).values()), "factor source changed after load")
+    return digest
+
+
 def capture_inputs(connection, *, commit_sha, closure, execution):
     """Sample the active DuckDB file and the independently resolved dependency closure.
 
@@ -153,9 +173,9 @@ def capture_inputs(connection, *, commit_sha, closure, execution):
     """
     _require(closure and execution, "closure and execution")
     _require(re.fullmatch("[0-9a-f]{40}", commit_sha), "commit_sha")
-    return dict(commit_sha=commit_sha, dependency_closure_sha256=_sha(_json({
-        name: _file(Path(file)) for name, file in closure.items()
-    })), execution=json.loads(_json(execution))) | database_snapshot(connection)
+    hashes = {name: _file(Path(file)) for name, file in closure.items()}
+    return dict(commit_sha=commit_sha, closure_hashes=hashes, dependency_closure_sha256=_sha(_json(hashes)),
+                execution=json.loads(_json(execution))) | database_snapshot(connection)
 
 
 def _current_database(connection):
@@ -293,7 +313,7 @@ def _gate(report, policy, scale_exception, raw_approval):
     _require(scale is True or (scale is False and _text(scale_exception)), "price_scale_invariant")
 
 
-def build_acceptance_binding_record(*, materialization, mat_inputs, resolved_pools,
+def build_acceptance_binding_record(*, materialization, mat_inputs, gate_inputs, resolved_pools,
                                     config_bytes, execution_result_bytes, step1_report_bytes, causal_report_bytes, gate_parameters,
                                     semantic_card_scale_exception_id=None, semantic_card_raw_approval_id=None):
     """Bind observed stage inputs to a single-factor Harness JSON and verified store."""
@@ -309,9 +329,16 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, resolved_poo
     report = metrics["causal_gate"]
     _require(metrics["causal_gates"] == [report], "single gate")
     _check_gate_provenance(metrics, gate_parameters, mat, mat_inputs)
-    _require(mat_inputs["commit_sha"] == identity.code_version
-             and re.fullmatch("[0-9a-f]{40}", identity.code_version), "stage inputs")
-    _require(re.fullmatch("[0-9a-f]{64}", mat_inputs["dependency_closure_sha256"]), "dependency closure")
+    _require(_json(mat_inputs) == _json(gate_inputs), "stage inputs")
+    _require(metrics.get("code_version") == identity.code_version == mat_inputs.get("commit_sha")
+             and re.fullmatch("[0-9a-f]{40}", identity.code_version), "stage inputs code version")
+    hashes = mat_inputs.get("closure_hashes")
+    _require(isinstance(hashes, dict) and hashes and all(
+        _text(name) and isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+        for name, value in hashes.items()
+    ) and mat_inputs.get("dependency_closure_sha256") == _sha(_json(hashes)), "dependency closure")
+    _require(mat.get("factor_source_sha256") == metrics.get("factor_source_sha256")
+             and mat.get("factor_source_sha256") in hashes.values(), "factor source")
     fields = ("provider", "slot_id", "slot_config_hash", "calendar_id", "calendar_hash", "profile_hash",
               "frequency", "output_frequency", "start_date", "end_date")
     for field in fields:
