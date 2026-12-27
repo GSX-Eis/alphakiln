@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -8,6 +10,7 @@ import pandas as pd
 import pytest
 
 from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+from factor_synthesis.orchestration.bundle_emitter import build_lightgbm_bundle_payload
 from factor_synthesis.pipeline import lightgbm_method
 from factor_synthesis.pipeline.lasso_method import _blend_with_original
 from factor_synthesis.pipeline.lightgbm_method import (
@@ -118,23 +121,24 @@ def _make_lgb_panel_and_labels(
 def _replay_lgb_from_panel(
     panel: pd.DataFrame,
     model_info: dict,
-    model_path: str,
+    bundle_path: Path,
     predict_dates: pd.DatetimeIndex,
     stocks: list[str],
     daily_pools: dict[str, list[str]] | None = None,
 ) -> pd.Series:
-    import lightgbm as lgb
-
-    booster = lgb.Booster(model_file=model_path)
+    _, _, bundle = build_lightgbm_bundle_payload([model_info], "lgb", "all", "replay")
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
 
     class _PanelLoader:
         def load_factors(self, date_str: str, req_stocks: list[str], factors: list[str]) -> pd.DataFrame:
             return panel.loc[pd.Timestamp(date_str)].reindex(index=req_stocks, columns=factors)
 
-    runner = VectorBTBacktestRunner({"top_k_strategy": {}, "calendar_filters": {}})
+    runner = VectorBTBacktestRunner(
+        {"top_k_strategy": {}, "calendar_filters": {}}, bundle_path=str(bundle_path)
+    )
     runner._factor_loader = _PanelLoader()
-    runner._get_model_for_date = lambda _d: model_info
-    runner._load_lgb_booster_for_date = lambda _d: booster
+    saved = runner._load_bundle()["index"]["models"][0]
+    assert saved["blend_with_original_ratio"] == model_info["blend_info"]["blend_ratio_used"]
 
     daily_scores = {}
     for day in predict_dates:
@@ -203,7 +207,7 @@ def test_lightgbm_blend_and_replay_preserve_rank_zscore_and_prevent_scale_swampi
     # Verify synthesis matches exact replay via VectorBTBacktestRunner (I5).
     predict_dates = scores.index.get_level_values("date").unique().sort_values()
     replayed = _replay_lgb_from_panel(
-        panel, model_info, model_info["model_path"], predict_dates, stocks
+        panel, model_info, tmp_path / "bundle.json", predict_dates, stocks
     ).reindex(scores.index)
     np.testing.assert_allclose(scores.values, replayed.values, rtol=0, atol=1e-12)
 
@@ -386,13 +390,14 @@ def test_lightgbm_dynamic_blend_uses_continuous_returns_and_preprocessed_prior(
     # I5: synthesis matches VectorBTBacktestRunner replay point-for-point.
     predict_dates = scores.index.get_level_values("date").unique().sort_values()
     replayed = _replay_lgb_from_panel(
-        panel, model_info, model_info["model_path"], predict_dates, stocks
+        panel, model_info, tmp_path / "bundle.json", predict_dates, stocks
     ).reindex(scores.index)
     np.testing.assert_allclose(scores.values, replayed.values, rtol=0, atol=1e-12)
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
 def test_lightgbm_dynamic_pool_reentry_missing_and_prefix_causality(
-    tmp_path, _isolated_qlib_tracking
+    tmp_path, _isolated_qlib_tracking, dynamic
 ) -> None:
     """[I1/I4/I5 B2] Pool exit/re-entry, partial NaNs, and future mutation/truncation invariance."""
     synth, panel, labels, dates, stocks, train_start, _ = _make_lgb_panel_and_labels(
@@ -431,6 +436,9 @@ def test_lightgbm_dynamic_pool_reentry_missing_and_prefix_causality(
         "lgb_random_state": 42,
     }
 
+    if dynamic:
+        cfg["dynamic_blend"] = {"enabled": True, "correlation_aware": True}
+
     scores, model_info = run_lightgbm_synthesis(
         synth,
         panel,
@@ -445,10 +453,15 @@ def test_lightgbm_dynamic_pool_reentry_missing_and_prefix_causality(
     assert (pred_dates[0], "S02") not in scores.index
     assert (pred_dates[4], "S03") not in scores.index
 
+    blend = model_info["blend_info"]
+    if dynamic:
+        assert blend["dynamic_blend_enabled"] and blend["ml_ic"] > 0 > blend["prior_ic"]
+        assert blend["raw_optimal_ratio"] == 0.0
+        assert blend["blend_ratio_used"] == 0.25
     replayed = _replay_lgb_from_panel(
         panel,
         model_info,
-        model_info["model_path"],
+        tmp_path / "bundle.json",
         pred_dates,
         stocks,
         daily_pools=daily_pools,
@@ -466,7 +479,7 @@ def test_lightgbm_dynamic_pool_reentry_missing_and_prefix_causality(
     pools_trunc = {
         k: v for k, v in daily_pools.items() if pd.Timestamp(k) <= cutoff
     }
-    scores_trunc, _ = run_lightgbm_synthesis(
+    scores_trunc, info_trunc = run_lightgbm_synthesis(
         synth,
         panel_trunc,
         labels_trunc,
@@ -479,14 +492,16 @@ def test_lightgbm_dynamic_pool_reentry_missing_and_prefix_causality(
 
     panel_mut = panel.copy()
     future_mask = panel_mut.index.get_level_values("date") > cutoff
-    panel_mut.loc[future_mask, :] = panel_mut.loc[future_mask, :] * 1000.0
+    panel_mut.loc[future_mask, :] *= -1000.0
     panel_mut.loc[(pred_dates[3], "S05"), "f_prior"] = np.nan
+    labels_mut = labels.copy()
+    labels_mut.loc[labels_mut.index.get_level_values("date") > cutoff] *= -1000.0
     pools_mut = dict(daily_pools)
     pools_mut[pred_dates[3].strftime("%Y-%m-%d")] = ["S05", "S06", "S07"]
-    scores_mut, _ = run_lightgbm_synthesis(
+    scores_mut, info_mut = run_lightgbm_synthesis(
         synth,
         panel_mut,
-        labels,
+        labels_mut,
         train_start,
         train_end,
         cfg,
@@ -494,6 +509,7 @@ def test_lightgbm_dynamic_pool_reentry_missing_and_prefix_causality(
         daily_pools=pools_mut,
     )
 
+    assert info_trunc["blend_info"] == info_mut["blend_info"] == blend
     base_prefix = scores.loc[scores.index.get_level_values("date") <= cutoff]
     mut_prefix = scores_mut.loc[scores_mut.index.get_level_values("date") <= cutoff]
     pd.testing.assert_series_equal(scores_trunc, base_prefix, check_names=False, rtol=0, atol=1e-12)
