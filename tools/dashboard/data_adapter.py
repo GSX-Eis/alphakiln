@@ -590,7 +590,7 @@ def _summarize_run(
     requested_frequency: str | None = None, requested_horizon: int | None = None, requested_instrument: str | None = None,
 ) -> dict[str, Any] | None:
     hid = run["identity_hash"]
-    split_rows, ic_rows, q_rows, cs_rows = snap["splits"].get(hid, []), snap["ic"].get(hid, []), snap["quantiles"].get(hid, []), snap["cross_sections"].get(hid, [])
+    split_rows, ic_rows, q_rows = snap["splits"].get(hid, []), snap["ic"].get(hid, []), snap["quantiles"].get(hid, [])
     avail_freqs = list(run.get("frequencies") or ([run["frequency"]] if run.get("frequency") else []))
     if requested_frequency is not None:
         freq_used = next((f for f in avail_freqs if frequency_matches([f], requested_frequency)), None)
@@ -598,7 +598,7 @@ def _summarize_run(
             return None
     else:
         freq_used = avail_freqs[0] if avail_freqs else None
-    f_splits, f_ic, f_q, f_cs = _match_freq(split_rows, freq_used), _match_freq(ic_rows, freq_used), _match_freq(q_rows, freq_used), _match_freq(cs_rows, freq_used)
+    f_splits, f_ic, f_q = _match_freq(split_rows, freq_used), _match_freq(ic_rows, freq_used), _match_freq(q_rows, freq_used)
     if requested_instrument is not None:
         if f_splits and any(r.get("instrument_id") is not None for r in f_splits) and not any(r.get("instrument_id") == requested_instrument for r in f_splits):
             return None
@@ -622,7 +622,7 @@ def _summarize_run(
     purged = int(stats.get("split_purged_count") or 0)
     if purged == 0 and f_splits and horizon is not None and "train" in avail_splits and split_used == "oos":
         purged = int(_split_slice_stats(run, f_splits, "train", int(horizon), f_ic, freq_used=freq_used, instrument_id=requested_instrument).get("split_purged_count") or 0)
-    cs_for_h = sorted([r for r in f_cs if horizon is None or int(r["horizon_bars"]) == int(horizon)], key=lambda r: da._parse_utc(str(r["signal_timestamp"])))
+    cs_for_h, _ = _cs_timestamps_for_slice(snap, hid, freq_used, horizon)
     had_cs, sparkline_scope = bool(cs_for_h), "full_sample"
     raw_spark = [r.get("spearman_ic") for r in cs_for_h] if had_cs else [_ic_point(r) for r in sorted(f_ic, key=lambda x: int(x["horizon_bars"]))]
     sparkline = [raw_spark[int(i)] for i in np.linspace(0, len(raw_spark) - 1, num=24, dtype=int)] if len(raw_spark) > 24 else list(raw_spark)
@@ -968,8 +968,8 @@ def _compute_daily_factor_values_correlation(
     }, ""
 
 
-def _cs_points(snap: Mapping[str, Any], fid: str, horizon: int | None, frequency: str | None = None) -> dict[str, float]:
-    return {str(r["signal_timestamp"]): float(r["spearman_ic"]) for r in _match_freq(snap["cross_sections"].get(fid, []), frequency)
+def _cs_points(snap: Mapping[str, Any], fid: str, horizon: int | None, frequency: str | None = None) -> dict[pd.Timestamp, float]:
+    return {da._parse_utc(str(r["signal_timestamp"])): float(r["spearman_ic"]) for r in _match_freq(snap["cross_sections"].get(fid, []), frequency)
             if (horizon is None or int(r["horizon_bars"]) == int(horizon)) and r.get("spearman_ic") is not None}
 
 
@@ -2322,12 +2322,15 @@ def _load_tearsheet_variants(
 
 def _cs_timestamps_for_slice(
     snap: Mapping[str, Any], identity_hash: str, freq_used: str | None, selected_h: int | None,
-) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
-    v_cs_h = sorted(
-        [r for r in _match_freq(snap["cross_sections"].get(identity_hash, []), freq_used) if selected_h is None or int(r["horizon_bars"]) == int(selected_h)],
-        key=lambda r: str(r["signal_timestamp"]),
-    )
-    return v_cs_h, tuple(str(r["signal_timestamp"]) for r in v_cs_h)
+) -> tuple[list[dict[str, Any]], tuple[pd.Timestamp, ...]]:
+    # Compare instants while preserving the original timestamp strings in API responses.
+    points = [
+        (da._parse_utc(str(r["signal_timestamp"])), r)
+        for r in _match_freq(snap["cross_sections"].get(identity_hash, []), freq_used)
+        if selected_h is None or int(r["horizon_bars"]) == int(selected_h)
+    ]
+    points.sort(key=lambda point: point[0])
+    return [row for _, row in points], tuple(ts for ts, _ in points)
 
 
 def _match_variant_family(
@@ -2407,7 +2410,7 @@ def _build_tearsheet_uncached(
         active_mode, run, summary = neutralization, dict(cand), dict(matched_summaries[neutralization])
     summary["pool"], summary["pool_label"], summary["display_name"] = by_hid[str(run["identity_hash"])]
     hid = run["identity_hash"]
-    f_splits, f_ic, f_q, f_cs = (_match_freq(snap[k].get(hid, []), freq_used) for k in ("splits", "ic", "quantiles", "cross_sections"))
+    f_splits, f_ic, f_q = (_match_freq(snap[k].get(hid, []), freq_used) for k in ("splits", "ic", "quantiles"))
     if instrument_id is not None:
         if any(r.get("instrument_id") is not None for r in f_splits):
             f_splits = [r for r in f_splits if r.get("instrument_id") == instrument_id]
@@ -2416,7 +2419,7 @@ def _build_tearsheet_uncached(
     ic_for_h = [r for r in f_ic if selected_h is None or int(r["horizon_bars"]) == selected_h]
     split_stats = _split_slice_stats(run, f_splits, split_used, int(selected_h), f_ic, freq_used=freq_used, instrument_id=instrument_id) if selected_h is not None else {"metrics": {}}
     q_rows_used, q_scope = _select_quantile_rows(split_stats, f_q, split_used, selected_h, instrument_id)
-    cs_for_h = sorted([r for r in f_cs if selected_h is None or int(r["horizon_bars"]) == selected_h], key=lambda r: str(r["signal_timestamp"]))
+    cs_for_h, _ = _cs_timestamps_for_slice(snap, hid, freq_used, selected_h)
     ic_series = da.compute_ic_series_metrics([str(r["signal_timestamp"]) for r in cs_for_h], [r.get("spearman_ic") for r in cs_for_h],
                                              rolling_window=rolling_window, brush_start=brush_start, brush_end=brush_end)
     sc_cfg = run.get("split_config_json") if isinstance(run.get("split_config_json"), Mapping) else {}

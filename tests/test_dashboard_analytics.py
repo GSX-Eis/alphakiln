@@ -621,6 +621,31 @@ def test_nere1967_snapshot_cache_invalidation_and_lru(tmp_path: Path, monkeypatc
     assert {k[0] for k in adapter._SNAPSHOT_CACHE} == {db2.resolve(), db3.resolve()}
 
 
+@pytest.mark.parametrize("suffix", ["+00:00", ".000000+00:00", "+08:00"])
+def test_nere3422_correlation_and_variant_utc_keys(suffix: str) -> None:
+    factors = [{"id": fid, "display_name": fid, "horizon_bars": 1} for fid in ("a", "b")]
+    rows = {
+        fid: [{"signal_timestamp": f"2025-01-02T07:{i:02}:00Z", "spearman_ic": ic, "horizon_bars": 1}
+              for i, ic in enumerate(values)]
+        for fid, values in (("a", [0.1, 0.2, 0.3, 0.4, 0.5]), ("b", [0.2, 0.1, 0.3, 0.5, 0.4]))
+    }
+    snap = {"cross_sections": rows, "ic": {}}
+    control = adapter._compute_correlation_core(snap, factors)
+    for row in rows["b"]:
+        row["signal_timestamp"] = row["signal_timestamp"].replace("Z", suffix)
+    rows["b"].reverse()
+    core = adapter._compute_correlation_core(snap, factors)
+    a, b = (adapter._cs_timestamps_for_slice(snap, fid, None, 1)[1] for fid in ("a", "b"))
+    if suffix == "+08:00":
+        assert core["mode"] == "insufficient" and core["overlaps"][0, 1] == 0
+        assert max(b) < min(a)
+    else:
+        assert core["mode"] == "cross_section_ic_spearman"
+        assert core["overlaps"][0, 1] == core["overlaps"][1, 0] == 5
+        assert core["corr_matrix"][0, 1] == control["corr_matrix"][0, 1] == 0.8
+        assert a == b
+
+
 def test_nere1967_correlation_truncation_25_factors(tmp_path: Path) -> None:
     corr_db, hashes = tmp_path / "corr_25.duckdb", [f"h_c{i:02d}_" + f"{i:02x}" * 29 for i in range(25)]
     with duckdb.connect(str(corr_db)) as conn:
