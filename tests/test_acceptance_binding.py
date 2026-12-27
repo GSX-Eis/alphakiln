@@ -21,7 +21,7 @@ def calendar():
     return SessionCalendar("XSHG", "2026-01-05", "2026-01-16", rth_reference_calendar="XSHG")
 
 
-def cold(root, calendar, *, reverse=False, change="", policy="dynamic_pit"):
+def materialized(root, calendar, *, reverse=False, change="", policy="dynamic_pit"):
     frame, identity = _batch(
         calendar, "1m", code_version="1" * 40, adjustment_policy=policy,
         slot_data_fingerprint=dict(db_id="demo", profile_hash="c" * 64, market_domain="cn_equity"),
@@ -53,13 +53,34 @@ def cold(root, calendar, *, reverse=False, change="", policy="dynamic_pit"):
         raw_sha256=binding.raw_hashes(store, receipt),
         db_snapshot_sha256="a" * 64, factor_identity_hash=receipt["factor_identity_hash"],
         effective_cache_paths=paths,
-        period_pools_map_mat={"p1": ["X"], "p2": ["X"]},
+        period_pools_map_mat={"2026-01-05": ["X"]},
+        factor_source_sha256="d" * 64,
         provider="cn_equity_bars", calendar_id="XSHG", calendar_hash=calendar.calendar_hash,
         start_date="2026-01-05", end_date="2026-01-16", slot_id="test_market",
         slot_config_hash="b" * 64, profile_hash="c" * 64, adjustment_policy=policy,
         frequency="1min", output_frequency="1min",
     )
     return dict(store=store, evidence=evidence, expected_grid=grid)
+
+
+def cold(root, calendar, *, reverse=False, change="", config=None):
+    run = materialized(root, calendar, reverse=reverse, change=change)
+    evidence = run["evidence"]
+    if config is None:
+        config = {
+            "analysis_period": {k: evidence[k] for k in ("start_date", "end_date")},
+            "results_database": {"factor_values_store": str(root)},
+        }
+    config_path, result_path = root.with_suffix(".json"), root.with_suffix(".result.json")
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    with execution_result(result_path, command="single-factor-analysis", config_path=config_path,
+                          run_id=root.name, execution_id=root.name) as result:
+        result["execution"].update(expected=1, completed=1)
+        result["metrics"]["analysis_items"] = [evidence.copy()]
+    evidence.update(config_sha256=result["config_sha256"], execution_id=result["execution_id"],
+                    dependency_closure_sha256="e" * 64, execution={"analysis_mode": "cross_sectional"},
+                    output_root=str(root.with_name(root.name + "-output")))
+    return run | dict(config_bytes=config_path.read_bytes(), execution_result_bytes=result_path.read_bytes())
 
 
 def digest(run):
@@ -104,13 +125,88 @@ def test_bad_cold(tmp_path, calendar, fault):
         binding.verify_dual_cold_start(a, b)
 
 
+@pytest.mark.parametrize("fault", [
+    "copy", "cache", "nested_cache", "execution_id", "output_root", "factor_source_sha256",
+    "dependency_closure_sha256", "config_sha256", "execution", "frequency", "missing_config",
+])
+def test_cold_launch_integrity(tmp_path, calendar, fault):
+    first = cold(tmp_path / "first", calendar)
+    second = cold(tmp_path / "second", calendar)
+    a, b = first["evidence"], second["evidence"]
+    if fault == "copy":
+        root = shutil.copytree(first["store"].root, tmp_path / "copy")
+        second["store"] = MarketFactorValueStore(root)
+        b.update(factor_values_store=str(root), receipt=a["receipt"], raw_sha256=a["raw_sha256"])
+    elif fault == "cache":
+        b["effective_cache_paths"] = a["effective_cache_paths"]
+    elif fault == "nested_cache":
+        shared = next(item for item in b["effective_cache_paths"] if item["name"] == "shared")
+        shared["path"] = str(tmp_path / "second-cache" / ".." / "first-cache" / "sub")
+    elif fault in ("execution_id", "output_root"):
+        b[fault] = a[fault]
+    elif fault == "execution":
+        b["execution"]["seed"] = 123
+    elif fault == "missing_config":
+        for item in a, b:
+            del item["config_sha256"]
+    elif fault == "frequency":
+        b[fault] = "5min"
+    else:
+        b[fault] = "0" * 64
+    with pytest.raises(ValueError):
+        binding.verify_dual_cold_start(first, second)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("", None), ("pool", "frozen config"), ("input", "frozen config"), ("seed", "frozen config"),
+    ("table", "frozen config"), ("window", "config window"), ("store", "config store"),
+    ("raw", "config_sha256"), ("result", "config_sha256"), ("id", "execution_id"),
+    ("item", "materialization evidence"), ("missing", "cold launch artifacts"),
+])
+def test_cold_launch_configs_bind_independent_stores(tmp_path, calendar, fault, reason):
+    def launch(side, change=""):
+        root = tmp_path / side
+        outputs = dict(duckdb_path=str(root.with_suffix(".duckdb")), parquet_dir=str(tmp_path / f"{side}-parts"),
+                       factor_values_store=str(tmp_path / "first" if change == "store" else root))
+        if change == "table":
+            outputs["output_table"] = "changed"
+        return cold(root, calendar, config=dict(
+            results_database=outputs, slot_db="other.duckdb" if change == "input" else "input.duckdb",
+            dynamic_pools={"all_a": {"max_stocks": 3 if change == "pool" else 2}},
+            analysis_period=dict(start_date="2026-01-12" if change == "window" else "2026-01-05",
+                                 end_date="2026-01-16"),
+            seed=13 if change == "seed" else 12,
+        ))
+
+    first, second = launch("first"), launch("second", fault)
+    if fault == "raw":
+        second["config_bytes"] += b" "
+    elif fault == "result":
+        second["execution_result_bytes"] = first["execution_result_bytes"]
+    elif fault == "missing":
+        del second["config_bytes"]
+    elif fault == "id":
+        second["evidence"]["execution_id"] = "other"
+    elif fault == "item":
+        result = json.loads(second["execution_result_bytes"])
+        result["metrics"]["analysis_items"] = [first["evidence"]]
+        second["execution_result_bytes"] = json.dumps(result).encode()
+    if reason:
+        with pytest.raises(ValueError, match=reason):
+            binding.verify_dual_cold_start(first, second)
+    else:
+        assert first["evidence"]["config_sha256"] != second["evidence"]["config_sha256"]
+        assert digest(first) == digest(second)
+        assert binding.verify_dual_cold_start(first, second) == digest(first)
+
+
 def harness(metrics):
     return json.dumps(dict(ok=True, exit_code=0, metrics=metrics,
                            command=dict(name="verify-factor-causality", mode="local"))).encode()
 
 
 def setup_binding(tmp_path, calendar, policy="dynamic_pit"):
-    run = cold(tmp_path / "store", calendar, policy=policy)
+    run = materialized(tmp_path / "store", calendar, policy=policy)
     mat = run["evidence"]
     metrics = {k: mat[k] for k in ("slot_id", "slot_config_hash", "calendar_id", "calendar_hash",
                                   "provider", "profile_hash", "frequency", "output_frequency", "start_date", "end_date")}
@@ -118,7 +214,8 @@ def setup_binding(tmp_path, calendar, policy="dynamic_pit"):
     report = dict(
         status="passed", ok=True, causal_passed=True, resolved_mode="vectorized", factor_class="tests.Alpha",
         seed=12, adjustment_policy=policy, cache_hit=False, use_cache=False, resolved_cache_dir=None,
-        effective_cache_paths=[dict(name="causal_gate", path=None, cache_enabled=False, cache_hit=False)],
+        effective_cache_paths=[dict(name=name, path=None, cache_enabled=False, cache_hit=False)
+                               for name in ("causal_gate", "factor")],
         checks_performed=["random_time_truncation", "future_factor_probe", "price_scale_invariant_probe",
                           "pit_replay_sample_comparison", "bfill_nan_probe"], price_scale_invariant=True,
     )
@@ -218,12 +315,105 @@ def test_reject(tmp_path, calendar, fault):
         binding.build_acceptance_binding_record(**args)
 
 
+@pytest.mark.parametrize("pools", [
+    {"2026-01-12": ["X"]},
+    {"2026-01-05": ["X"], "2026-01-12": ["Y"], "2026-01-15": ["X"]},
+    {"2026-01-05..2026-01-15": ["X"]},
+])
+def test_gate_coverage(tmp_path, calendar, pools):
+    args = setup_binding(tmp_path, calendar)
+    mat = args["materialization"]["evidence"]
+    mat["period_pools_map_mat"] = args["resolved_pools"] = pools
+    result = json.loads(args["execution_result_bytes"])
+    result["metrics"]["analysis_items"] = [mat]
+    args["execution_result_bytes"] = json.dumps(result).encode()
+    with pytest.raises(ValueError, match="period pools"):
+        binding.build_acceptance_binding_record(**args)
+
+
+def test_static_coverage_normalizes_members_and_execution(tmp_path, calendar):
+    args = setup_binding(tmp_path, calendar)
+    mat = args["materialization"]["evidence"]
+    mat["period_pools_map_mat"] = {"2026-01-05": ["Y", "X", "X"], "2026-01-12": ["X", "Y"]}
+    args["resolved_pools"] = {"2026-01-05": ["X", "Y"], "2026-01-12": ["Y", "X"]}
+    result = json.loads(args["execution_result_bytes"])
+    result["metrics"]["analysis_items"] = [mat]
+    args["execution_result_bytes"] = json.dumps(result).encode()
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    metrics["instruments"] = ["Y", "Y", "X"]
+    args["causal_report_bytes"] = harness(metrics)
+    for stage in ("mat_inputs", "gate_inputs"):
+        args[stage]["execution"].update(frequency="1m", start_date="2026-1-5")
+    record = binding.build_acceptance_binding_record(**args)
+    expected = {"2026-01-05..2026-01-16": ["X", "Y"]}
+    assert record["period_pools_map_gate"] == expected
+    assert record["common"]["period_pools_sha256"] == binding._sha(binding._json(expected))
+    assert record["common"]["execution"]["frequency"] == "1min"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("frequency", "5min"), ("output_frequency", "1h"), ("start_date", "2026-01-10"),
+    ("end_date", "2026-01-14"), ("analysis_mode", "time_series"), ("calendar_id", "other"),
+])
+def test_conflicting_execution(tmp_path, calendar, field, value):
+    args = setup_binding(tmp_path, calendar)
+    for stage in ("mat_inputs", "gate_inputs"):
+        args[stage]["execution"][field] = value
+    with pytest.raises(ValueError, match=field):
+        binding.build_acceptance_binding_record(**args)
+
+
+@pytest.mark.parametrize("fault", ["unrelated", "duplicate", "missing", "wrong_path", "wrong_root", "wrong_factor", "enabled"])
+def test_gate_cache_evidence(tmp_path, calendar, fault):
+    args = setup_binding(tmp_path, calendar)
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    report = metrics["causal_gate"]
+    paths = report["effective_cache_paths"]
+    if fault == "unrelated":
+        paths[:] = [paths[0] | {"name": "unrelated"}]
+    elif fault == "duplicate":
+        paths.append(paths[-1])
+    elif fault == "missing":
+        paths.pop()
+    elif fault == "wrong_path":
+        paths[0]["path"] = str(tmp_path)
+    elif fault == "wrong_root":
+        paths[1]["path"] = report["resolved_cache_dir"] = str(tmp_path)
+    elif fault == "wrong_factor":
+        paths[1]["path"] = str(tmp_path)
+    else:
+        paths[1].update(cache_enabled=True, path=str(tmp_path))
+    metrics["causal_gates"] = [report]
+    with pytest.raises(ValueError, match="cache"):
+        binding.build_acceptance_binding_record(**(args | {"causal_report_bytes": harness(metrics)}))
+
+
+@pytest.mark.parametrize("fault", ["future", "missing", "I1", "I2", "I4"])
+def test_raw_requires_probes(tmp_path, calendar, fault):
+    args = setup_binding(tmp_path, calendar, "none")
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    report = metrics["causal_gate"]
+    if fault != "missing":
+        report["invariants"] = dict(I1=True, I2=True, I4=True)
+        if fault == "future":
+            report["checks_performed"] = ["random_time_truncation"]
+        else:
+            report["invariants"][fault] = False
+    metrics["causal_gates"] = [report]
+    with pytest.raises(ValueError, match="P-RAW"):
+        binding.build_acceptance_binding_record(**(args | {"causal_report_bytes": harness(metrics)}),
+                                                semantic_card_raw_approval_id="approved")
+
+
 def test_raw_requires_approval(tmp_path, calendar):
     args = setup_binding(tmp_path, calendar, "none")
+    args["raw_invariants"] = dict(I1=True, I2=True, I4=True)
     with pytest.raises(ValueError, match="P-RAW"):
         binding.build_acceptance_binding_record(**args)
-    record = binding.build_acceptance_binding_record(**args, semantic_card_raw_approval_id="approved")
+    args["semantic_card_raw_approval_id"] = "approved"
+    record = binding.build_acceptance_binding_record(**args)
     assert record["common"]["adjustment_policy"] == "none"
+    assert record["raw_invariants"] == args["raw_invariants"]
 
 
 def test_dynamic_pit_scale_exception(tmp_path, calendar):
@@ -351,12 +541,8 @@ def test_invalid_cold_snapshots(tmp_path, calendar, digest):
 
 
 @pytest.fixture(scope="module")
-def native_inputs(tmp_path_factory):
-    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db
-
-    root = tmp_path_factory.mktemp("native_acceptance")
-    db = build_native_cn_equity_mini_db(root / "native.duckdb", include_5m=False)
-    source = root / "ratio.py"
+def native_factor(tmp_path_factory):
+    source = tmp_path_factory.mktemp("native_acceptance") / "ratio.py"
     source.write_text("""
 from utils.factor_base import FactorBase
 
@@ -371,7 +557,15 @@ class Ratio(FactorBase):
     def calculate_factor(self, data):
         return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / data.open)
 """)
-    return db, source, Path("config/markets/cn_equity_bars_v1/slots/01_daily.yaml").resolve()
+    return source, Path("config/markets/cn_equity_bars_v1/slots/01_daily.yaml").resolve()
+
+
+@pytest.fixture(scope="module")
+def native_inputs(native_factor, warm_market_calendars):
+    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db
+
+    db = build_native_cn_equity_mini_db(native_factor[0].with_name("native.duckdb"), include_5m=False)
+    return db, *native_factor
 
 
 def native_gate(tmp_path, inputs, capsys):
@@ -539,7 +733,7 @@ def test_closure_must_include_real_source(tmp_path, calendar):
         binding.build_acceptance_binding_record(**args)
 
 
-def test_factor_source_tracks_loader_bytes(tmp_path, native_inputs):
+def test_factor_source_tracks_loader_bytes(tmp_path, native_factor):
     from hashlib import sha256
     from backtest_and_analysis.factor_loader import FactorLoader
     from examples.cn_equity_bars import NativeDailyMomentumFactor
@@ -549,7 +743,7 @@ def test_factor_source_tracks_loader_bytes(tmp_path, native_inputs):
     assert binding.factor_source_sha256(NativeDailyMomentumFactor) == sha256(example.read_bytes()).hexdigest()
     assert binding.factor_source_sha256(int) is None
     path = tmp_path / "factor.py"
-    path.write_bytes(native_inputs[1].read_bytes())
+    path.write_bytes(native_factor[0].read_bytes())
     cls, = FactorLoader.load_factor_class_from_file(str(path))
     assert binding.factor_source_sha256(cls) == sha256(path.read_bytes()).hexdigest()
     path.write_text(path.read_text() + "\n")
@@ -586,11 +780,8 @@ def changed_db(tmp_path_factory, full_window_db):
     return db
 
 
-@pytest.mark.parametrize("change", ["baseline", "database", "pool", "no_pread", "weekly", "weekly_raw", "monthly_raw"])
-@pytest.mark.parametrize("stage", ["dry", "mat", "gate"])
-def test_native_wrapper_effective_inputs(
-    tmp_path, native_inputs, full_window_db, changed_db, monkeypatch, capsys, change, stage,
-):
+@pytest.fixture
+def run_wrapper(monkeypatch, warm_market_calendars):
     import run_analysis_main
     from tools.agent_harness import runner
     from tools.agent_harness.cli import main
@@ -608,18 +799,29 @@ def test_native_wrapper_effective_inputs(
         )
 
     monkeypatch.setattr(runner, "_run_subprocess", run_worker)
-    db, source, slot = native_inputs
+    return main
+
+
+@pytest.mark.parametrize("change", ["baseline", "database", "pool", "no_pread", "weekly", "weekly_raw", "monthly_raw"])
+@pytest.mark.parametrize("stage", ["dry", "mat", "gate"])
+def test_native_wrapper_effective_inputs(
+    tmp_path, native_factor, full_window_db, run_wrapper, request, monkeypatch, capsys, change, stage,
+):
+    source, slot = native_factor
     weekly = change in {"weekly", "weekly_raw"}
-    if not weekly:
-        db = changed_db if change == "database" else full_window_db
+    if weekly:
+        db = request.getfixturevalue("native_inputs")[0]
+    else:
+        db = request.getfixturevalue("changed_db") if change == "database" else full_window_db
     if change == "no_pread":
         monkeypatch.delattr(os, "pread", raising=False)
     snapshot = hashlib.sha256(db.read_bytes()).hexdigest()
     count = 3 if change == "pool" else 2
     instruments = ["000001.XSHE", "000002.XSHE", "600000.XSHG"][:count]
-    start, end = ("2026-01-13" if weekly else "2026-01-05"), "2026-01-16"
+    # Keep the monthly differential on the first rebalance and one subsequent session.
+    start, end = ("2026-01-13", "2026-01-16") if weekly else ("2026-01-05", "2026-01-06")
     if change in {"weekly_raw", "monthly_raw"}:
-        start, end = ("2026-1-13" if weekly else "2026-1-5"), "2026-1-16"
+        start, end = ("2026-1-13", "2026-1-16") if weekly else ("2026-1-5", "2026-1-6")
     config = tmp_path / "analysis.json"
     config.write_text(json.dumps(dict(
         slot_db=str(db), analysis_period=dict(start_date=start, end_date=end),
@@ -635,7 +837,7 @@ def test_native_wrapper_effective_inputs(
             "--n-truncations", "1", "--n-pit-samples", "1"]
     argv = {"dry": analysis + ["--dry-run"], "mat": analysis, "gate": gate}[stage]
     run_id = f"{stage}-{change}"
-    rc = main([*argv, *common, "--run-id", run_id])
+    rc = run_wrapper([*argv, *common, "--run-id", run_id])
     output = capsys.readouterr()
     assert rc == 0, output.out + output.err
     result = json.loads(output.out)
@@ -644,7 +846,7 @@ def test_native_wrapper_effective_inputs(
     if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
         assert "effective_inputs" not in metrics
     else:
-        period = "2026-01-13..2026-01-16" if weekly else "2026-01-05..2026-01-16"
+        period = "2026-01-13..2026-01-16" if weekly else "2026-01-05..2026-01-06"
         if weekly and stage != "gate":
             period = "2026-01-15"
         if stage == "mat":
@@ -656,6 +858,26 @@ def test_native_wrapper_effective_inputs(
             period_pools_sha256=binding._sha(binding._json(pools)),
             instruments_sha256=binding._sha(binding._json(instruments)),
         )
+
+
+def test_constant_rebalances_share_pool_digest(tmp_path, calendar):
+    args = setup_binding(tmp_path, calendar)
+    pools = {"2026-01-05": ["X"], "2026-01-12": ["X"]}
+    evidence = args["materialization"]["evidence"]
+    evidence["period_pools_map_mat"] = args["resolved_pools"] = pools
+    result = json.loads(args["execution_result_bytes"])
+    result["metrics"]["analysis_items"] = [evidence]
+    args["execution_result_bytes"] = json.dumps(result).encode()
+    record = binding.build_acceptance_binding_record(**args)
+    mat = binding.effective_input_metrics(
+        "mat", evidence, pools, evidence["start_date"], evidence["end_date"]
+    )["effective_inputs"]
+    gate = binding.effective_input_metrics(
+        "gate", evidence, record["period_pools_map_gate"],
+        evidence["start_date"], evidence["end_date"],
+    )["effective_inputs"]
+    assert mat["period_pools_sha256"] == gate["period_pools_sha256"]
+    assert mat["period_pools_sha256"] == record["common"]["period_pools_sha256"]
 
 
 def test_effective_inputs_keep_dated_membership_and_union():
@@ -681,6 +903,9 @@ def test_effective_inputs_keep_dated_membership_and_union():
     continuous = read({**periods, "2026-01-12": ["A", "乙"]})["effective_inputs"]
     assert continuous["instruments_sha256"] == expected["instruments_sha256"]
     assert continuous["period_pools_sha256"] != expected["period_pools_sha256"]
+    assert continuous == read({"2026-01-05..2026-01-23": ["乙", "A"]})["effective_inputs"]
+    late = {"2026-01-12": ["A", "乙"], "2026-01-19": ["A", "乙"]}
+    assert read(late)["effective_inputs"]["period_pools_sha256"] == binding._sha(binding._json(late))
     assert read({}) == read({"2026-01-05": []}) == {}
     for invalid in [None, "", "a" * 63, "g" * 64]:
         snapshot["db_snapshot_sha256"] = invalid
