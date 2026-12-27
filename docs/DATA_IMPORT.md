@@ -336,3 +336,18 @@ Factor Parquet exports support paths containing single quotes.
 Each Portfolio dataset commits independently; `--dataset all` is not a single transaction. The statutory cash claim dataset `statutory_cash_claim_events` defaults to `dividend_lowvol_wide/statutory_cash_claims` under the data root so running `all` no longer fails for a missing default mapping. Resource configuration errors also close any newly created connection.
 
 Raw financial statements commit per statement: data, revision token, two indexes, and summary query now execute within one transaction. Index or summary failures, as well as interrupts, roll back that statement; other already-committed statements are not rolled back. These fixes do not auto-repair historical data and do not change existing date windows, category enums, or CSV extra-field contracts.
+
+## Dividend versions and disclosure dates
+
+Run `python3 -m data_pipeline.loaders.import_dividend_events_duckdb --csv events.csv --db market.duckdb` or replace `--csv events.csv` with `--source directory` to load all `dividend_events_*.csv` partitions together. Rows need a non-null event key of `(stock_code, report_date, a_ex_dividend_date)`. A changed ex-dividend date creates a separate event.
+
+The loader maintains two physical tables in one transaction.
+
+- `dividend_events_history` appends versions. The first import into an empty history copies the existing snapshot with a null `source_record_id`. It can recover only the one version still present per event.
+- `dividend_events` keeps its original 19 columns and three-column primary key. For touched events the loader selects from all recorded versions by descending implementation date, source ID, cancellation date and version key, with nulls last. Replaying an older batch cannot roll the snapshot back.
+
+The `version_key` is the SHA-256 of the JSON array containing the three event fields in order, then `implementation_pub_date` and `bonus_cancel_pub_date`. Dates use `YYYY-MM-DD` and missing dates use JSON null. For equal keys all 19 business fields must match, including nulls. Identical rows in one batch keep the highest non-null source ID. An existing version stays unchanged on replay. A different payload under the same key rolls back the entire import, even if the source ID increased.
+
+Use `utils.jq_ashare_local.read_dividend_events_asof(connection, asof_date)` for implementations and cancellations only. Its `frame` contains one latest visible version per event. An implementation becomes visible on its announcement date. A cancellation becomes visible on the later of the two announcement dates, or on its own announcement date if the implementation date is missing. Undated versions stay invisible. Cancellations win ties on the effective date, so the PIT result may differ from the compatibility snapshot. The cutoff is inclusive. For DATE-only announcements available the next day (`+1 day`), pass `asof_date = D - 1 day` for a signal on trading day D.
+
+Check `source_table` and `history_coverage` before aggregating. `recorded_versions` covers only versions actually stored. If the history table is absent, `snapshot_fallback` reads the snapshot with the same cutoff and may omit events whose earlier versions were overwritten.

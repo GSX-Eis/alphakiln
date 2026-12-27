@@ -4,6 +4,7 @@ from __future__ import annotations
 from utils.slots.registry import SlotProviderRuntime
 
 from .aux_features import AShareAuxFeatures
+from .dividend_history import DividendHistoryResult, read_dividend_events_asof
 from .microstructure import AShareMicrostructure
 from .panel import (
     ASharePanelReader,
@@ -40,12 +41,14 @@ __all__ = [
     'ASharePanelReader',
     'AShareUniverse',
     'BAR_KEYS',
+    'DividendHistoryResult',
     'LEGACY_CALENDAR_ID',
     'PRICE_TABLES',
     'TIMEZONE',
     'UniverseDefinition',
     'builtin_jq_ashare_runtime',
     'local_day',
+    'read_dividend_events_asof',
     'require_ashare_panel_profile',
     'resolve_ashare_slot_profile',
     'table_columns',

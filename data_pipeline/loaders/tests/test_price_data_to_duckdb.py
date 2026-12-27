@@ -481,6 +481,7 @@ def test_portfolio_loader_cli_honors_env_and_explicit_overrides(
         ("index_constituents", ["date", "stock_code", "index_code"]),
         ("industry_membership", ["date", "stock_code"]),
         ("dividend_events", ["stock_code", "report_date", "a_ex_dividend_date"]),
+        ("dividend_events_history", ["version_key"]),
         ("regime_all_a_paused_daily_v1", ["date", "stock_code"]),
         ("security_master", ["stock_code"]),
         ("historical_st_daily", ["stock_code", "date"]),
