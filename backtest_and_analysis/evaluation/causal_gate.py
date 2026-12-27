@@ -2165,6 +2165,56 @@ def _run_slot_i7_probe(
     )
 
 
+def _run_raw_bar_future_probe(
+    factor: Any, clock: pd.DataFrame, full_df: pd.DataFrame, interior: list[pd.Timestamp],
+    *, candidate_mode: str, read_slot_bars: Any, state: dict[str, Any], checks: list[str],
+    rtol: float, atol: float,
+) -> None:
+    key_avail = _clock_avail_map(clock)
+    values = full_df.merge(key_avail, on=_BAR_KEYS, how="left", validate="one_to_one")
+    tau = _active_probe_tau(values, _AVAILABLE, interior)
+    if tau is None:
+        checks.append("future_factor_probe_skipped:no_active_interior")
+        return
+
+    # Use the same availability boundary and shocks for the feed and the
+    # aligned grid. Leave the calendar, missing rows and adjustment factors intact.
+    bars, grid, calendars = read_slot_bars(
+        factor, expected=clock.sort_values(["instrument_id", "timestamp_utc"]), as_of=clock[_AVAILABLE].max(),
+    )
+    future = key_avail.loc[key_avail[_AVAILABLE].gt(tau), _BAR_KEYS].merge(
+        grid.loc[grid.observed, _BAR_KEYS], on=_BAR_KEYS, validate="one_to_one",
+    )
+    future["scale"] = 16.0 + np.arange(len(future)) % 17
+
+    def perturb(frame: pd.DataFrame) -> pd.DataFrame:
+        scale = frame[_BAR_KEYS].merge(future, on=_BAR_KEYS, how="left", validate="one_to_one")["scale"]
+        changed = frame.copy()
+        multiplier = scale.fillna(1.0).to_numpy()
+        for col in (*ADJUSTABLE_PRICE_FIELDS, "volume", "money"):
+            if col in frame:
+                changed[col] = frame[col] * (multiplier ** 2 if col == "money" else multiplier)
+        return changed
+
+    changed_grid = perturb(grid)
+    if not (grid.observed & np.isfinite(changed_grid.close) & changed_grid.close.ne(grid.close)).any():
+        checks.append("future_factor_probe_skipped:no_future_observation")
+        return
+    probe = _build_slot_runner(
+        factor, candidate_mode=candidate_mode, bar_grid=True,
+        read_slot_bars=lambda *args, **kwargs: (perturb(bars), changed_grid, calendars),
+        pit_read_slot_bars=None, single_anchor_reader=None,
+    )
+    replay = probe(clock, clock)
+    prefix = values.loc[values[_AVAILABLE].le(tau)]
+    _record_compare(
+        state, prefix[_BAR_KEYS].merge(replay, on=_BAR_KEYS, how="left", validate="one_to_one"), prefix,
+        keys=_BAR_KEYS, cutoff=tau, check_type="future_factor_probe",
+        reason="lookahead_future_factor_probe_mismatch", rtol=rtol, atol=atol,
+    )
+    checks.append("future_factor_probe")
+
+
 def _verify_slot_factor(
     factor: Any,
     *,
@@ -2283,6 +2333,15 @@ def _verify_slot_factor(
     _run_slot_truncation_checks(
         clock, runner_fn, full_df, trunc_cutoffs, trunc_0_df, pre_tau_0=pre_tau_0, state=state, rtol=rtol, atol=atol,
     )
+    if (
+        state["reason"] is None and bar_grid
+        and getattr(factor.slot, "provider_kind", None) == "cn_equity_bars"
+        and factor.slot.adjustment_policy == "none"
+    ):
+        _run_raw_bar_future_probe(
+            factor, clock, full_df, interior, candidate_mode=candidate_mode, read_slot_bars=prefetch["read_slot_bars"],
+            state=state, checks=checks, rtol=rtol, atol=atol,
+        )
 
     has_dyn_panel = bool(
         not bar_grid and single_anchor_reader is not None

@@ -17,7 +17,6 @@ from slots.cn_futures import build_cn_futures_slot
 from slots.global_futures import build_global_futures_slot
 from test_slot_futures import _populate
 from test_slot_pit_replay_fast_path import _build_minute_declarative_slot
-from tools.agent_harness import cli as harness_cli
 from backtest_and_analysis.evaluation.causal_gate import (
     CAUSAL_GATE_SCHEMA_VERSION,
     validate_causal_gate_evidence,
@@ -2010,12 +2009,12 @@ def test_observed_panel_outside_calendar_fails_closed(oob_side: str) -> None:
     assert ctx["cutoffs"] == list(pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]))
 
 
-@pytest.fixture(scope="module")
-def _cold_cli_evidence(tmp_path_factory):
-    from contextlib import redirect_stdout
-    from io import StringIO
+def test_cli_no_cache_evidence(tmp_path, monkeypatch, capsys):
+    from backtest_and_analysis.evaluation import causal_gate_cache
 
-    tmp_path = tmp_path_factory.mktemp("cold_cli")
+    # Hash the real source seeds only. Transitive imports have their own
+    # integration test in test_gate_cache_invalidates_on_transitive_infra_helper_edit.
+    monkeypatch.setattr(causal_gate_cache, "_parse_repo_infra_imports", lambda *_: ())
     day = "2026-01-05"
     _, slot = _build_dense_declarative_slot(tmp_path / "slot_env", days=(day, day), instruments=("BTC-USD",))
     cache = tmp_path / "gate_cache"
@@ -2033,17 +2032,11 @@ class Rolling(FactorBase):
             "--n-truncations", "1", "--n-pit-samples", "1")
 
     def run(label, *flags):
-        with redirect_stdout(StringIO()) as stdout:
-            rc = harness_cli.main([*args, "--output-root", str(tmp_path / label), *flags])
-        assert rc == 0, stdout.getvalue()
-        return json.loads(stdout.getvalue())["metrics"]["causal_gate"]
+        proc = _run_cli_inprocess(capsys, monkeypatch, *args, "--output-root", str(tmp_path / label), *flags)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return json.loads(proc.stdout)["metrics"]["causal_gate"]
 
-    return cache, run, run("cold")
-
-
-def test_cli_no_cache_evidence(_cold_cli_evidence):
-    cache, run, cold = _cold_cli_evidence
-    hot = run("hot")
+    cold, hot = run("cold"), run("hot")
     assert cold["cache_hit"] is False and hot["cache_hit"] is True
     assert hot["resolved_cache_dir"] == str(cache.resolve()) and any(p["cache_hit"] for p in hot["effective_cache_paths"])
 

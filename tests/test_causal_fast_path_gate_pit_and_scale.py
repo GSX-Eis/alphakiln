@@ -2524,8 +2524,13 @@ def native_90_sessions(tmp_path_factory):
     return db
 
 
-@pytest.mark.parametrize("policy,narrow", [("dynamic_pit", False), ("none", False), ("none", True)])
-def test_native_warmup_gate_and_consumed_pool(native_90_sessions, tmp_path, capsys, monkeypatch, policy, narrow):
+@pytest.mark.parametrize("policy,narrow,leak", [
+    pytest.param("dynamic_pit", False, False, id="dynamic_pit-False"),
+    pytest.param("none", False, False, id="none-False"),
+    pytest.param("none", True, False, id="none-True"),
+    pytest.param("none", False, True, id="none-future-leak"),
+])
+def test_native_warmup_gate_and_consumed_pool(native_90_sessions, tmp_path, capsys, monkeypatch, policy, narrow, leak):
     import os
     from backtest_and_analysis.evaluation import acceptance_binding as binding
 
@@ -2546,6 +2551,9 @@ class Rolling(FactorBase):
     def calculate_factor(self, data):
         assert set(data.instrument_id) == set(self.stock_pool)
         lag = data.groupby("instrument_id").close.shift(20)
+        # The original prices never cross this threshold, even in a truncated run.
+        if {leak} and data.close.max() > 100:
+            lag *= 2
         return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / lag - 1)
 """)
     requested = ["000001.XSHE", "600000.XSHG"]
@@ -2555,10 +2563,14 @@ class Rolling(FactorBase):
         "--start-date", "2026-01-05", "--end-date", "2026-05-11", "--n-truncations", "5", "--n-pit-samples", "5",
         "--seed", "42", "--on-failure", "reject", "--no-cache", "--output-root", str(tmp_path / "out"),
     )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.returncode == (4 if leak else 0), proc.stdout + proc.stderr
     result = json.loads(proc.stdout)
     metrics = result["metrics"]
     report = metrics["causal_gate"]
+    if leak:
+        assert report["failure_reason"] == "lookahead_future_factor_probe_mismatch"
+        assert report["mismatched_samples"][0]["check_type"] == "future_factor_probe"
+        return
     expected = requested[:1] if narrow else requested
     assert metrics["instruments"] == expected
     trunc = report["effective_truncation_comparisons"]
@@ -2569,7 +2581,11 @@ class Rolling(FactorBase):
     if policy == "dynamic_pit":
         assert any(pd.Timestamp(row["cutoff"]).is_month_end for row in pit)
         assert all(pd.Timestamp(row["cutoff"]).date().isoformat() >= "2026-02-03" for row in pit)
-    binding._gate(report, policy, None, "SC-RAW-001" if policy == "none" else None)
+    if policy == "none":
+        assert report["pit_sample_cutoffs"] == []
+        assert "future_factor_probe" in report["checks_performed"]
+    binding._gate(report, policy, None, "SC-RAW-001" if policy == "none" else None,
+                  dict(I1=True, I2=True, I4=True) if policy == "none" else None)
     if hasattr(os, "pread") and Path("/dev/fd").is_dir():
         inputs = metrics["effective_inputs"]
         assert inputs["run_id"] == Path(result["summary"]["output_dir"]).parents[1].name
