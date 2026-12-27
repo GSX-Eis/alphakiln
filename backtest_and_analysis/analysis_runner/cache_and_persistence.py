@@ -200,7 +200,7 @@ def _write_factor_values_bindings(directory: Path, validated_bindings: Sequence[
     return artifacts
 
 
-def _load_factor_value_cache(factor_class, config):
+def _realization_directory(factor_class, config):
     """Load a realization cache only when source and research window match."""
     # Old realization receipts do not identify custom datasets or fallback sources.
     if config.get('data_config_path') or config.get('source_policy'):
@@ -218,6 +218,29 @@ def _load_factor_value_cache(factor_class, config):
         raise RuntimeError("source-bound factor cache has no source path")
     if not os.path.isabs(cache_dir):
         cache_dir = os.path.join(os.path.dirname(os.path.abspath(source_path)), cache_dir)
+    return Path(cache_dir).resolve()
+
+
+def materialization_cache_paths(factor_class, config, hit):
+    """Native materialization bypasses shared, panel and automatic gate caches."""
+    directory = _realization_directory(factor_class, config)
+    paths = [dict(name="factor_value", path=str(directory) if directory else None,
+                  cache_enabled=directory is not None, cache_hit=hit)]
+    for name, path in (
+        ("panel", config.get("cache_dir")), ("causal_gate", config.get("cache_dir")),
+        ("shared", config.get("shared_cache_dir")), ("forward_returns", config.get("forward_returns_cache_dir")),
+        ("quant_cache", os.environ.get("QUANT_CACHE_DIR")),
+    ):
+        paths.append(dict(name=name, path=str(Path(path).resolve()) if path else None,
+                          cache_enabled=False, cache_hit=False))
+    return paths
+
+
+def _load_factor_value_cache(factor_class, config):
+    cache_dir = _realization_directory(factor_class, config)
+    if not cache_dir:
+        return None
+    source_path = facade_attr("inspect", inspect).getsourcefile(factor_class)
     sha256_fn = facade_attr("_sha256_file", _sha256_file)
     source_hash = sha256_fn(source_path)
     metadata_path = os.path.join(cache_dir, f"{source_hash}.json")
@@ -748,6 +771,10 @@ def _persist_materialized_factor_values(
     evidence: dict | None = None,
 ) -> bool:
     """Append the requested factor snapshot without running analysis."""
+    store = getattr(writer, "factor_values_store", None)
+    if evidence is not None and store is not None:
+        evidence["store_was_empty"] = not store.root.exists() or not any(store.root.iterdir())
+        evidence["factor_values_store"] = str(store.root)
     try:
         receipt = writer.write_market_factor_values(factor, factor_df, factor_name)
     finally:
@@ -757,12 +784,21 @@ def _persist_materialized_factor_values(
         factor_name, start_date, end_date, receipt.factor_identity_hash, receipt.inserted, receipt.skipped,
     )
     if evidence is not None:
+        if store is not None:
+            from backtest_and_analysis.evaluation.acceptance_binding import raw_hashes
+
+            evidence["receipt"] = receipt.to_dict()
+            evidence["raw_sha256"] = raw_hashes(store, evidence["receipt"])
         evidence["materialized_rows"] = receipt.inserted + receipt.skipped
         evidence["factor_identity_hash"] = receipt.factor_identity_hash
         slot = getattr(factor, "slot", None)
         if slot is not None:
             profile = getattr(slot, "market_db_profile", None)
             evidence.update({
+                "start_date": start_date, "end_date": end_date,
+                "frequency": getattr(factor, "data_frequency", None),
+                "output_frequency": getattr(factor, "output_frequency", None),
+                "adjustment_policy": getattr(slot, "adjustment_policy", None),
                 "provider": getattr(slot, "provider_kind", None),
                 "slot_id": getattr(slot, "slot_id", None),
                 "profile_hash": getattr(profile, "profile_hash", None) if profile is not None else None,

@@ -168,3 +168,47 @@ def test_pool_policy_change_invalidates_automatic_snapshot(pool_store, tmp_path,
         policy['selection']['source_priority']['percentile'] = ['fundamental', 'price']
     path.write_text(json.dumps(policy))
     assert runner._load_pool_snapshot(config, POOLS) is None
+
+
+def test_materialization_cache_evidence(tmp_path):
+    from backtest_and_analysis.analysis_runner.cache_and_persistence import materialization_cache_paths
+
+    class Cached:
+        DATA_FREQUENCY = "5m"
+        FACTOR_VALUE_CACHE_DIR = str(tmp_path)
+
+    config = {"cache_dir": str(tmp_path / "panel"), "forward_returns_cache_dir": str(tmp_path / "shared")}
+    paths = materialization_cache_paths(Cached, config, True)
+    assert paths[0] == dict(name="factor_value", path=str(tmp_path), cache_enabled=True, cache_hit=True)
+    assert {p["path"] for p in paths[1:]} >= set(config.values())
+    assert all(not p["cache_enabled"] and not p["cache_hit"] for p in paths[1:])
+
+
+def test_native_materialization_records_actual_inputs_and_receipt(tmp_path, monkeypatch):
+    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db
+    from slots import build_slot_from_config
+    from examples.cn_equity_bars import NativeDailyMomentumFactor
+    from backtest_and_analysis.analysis_runner.factor_execution import analyze_factor_dynamic
+    from backtest_and_analysis.result_writer import ResultWriter
+    from backtest_and_analysis.evaluation.acceptance_binding import raw_hashes
+
+    db = build_native_cn_equity_mini_db(tmp_path / "mini.duckdb", include_5m=False)
+    monkeypatch.setenv("QUANT_CACHE_DIR", str(tmp_path / "empty"))
+    writer = ResultWriter(duckdb_path=str(tmp_path / "out.duckdb"), factor_values_store=tmp_path / "store")
+    pools = {"2026-01-05": ["000001.XSHE", "600000.XSHG"], "2026-01-08": ["600000.XSHG"]}
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config("config/markets/cn_equity_bars_v1/slots/01_daily.yaml", connection=conn)
+        config = dict(_slot=slot, analysis_mode="cross_sectional", start_date="2026-01-05",
+                      end_date="2026-01-16", materialize_only=True, cache_dir=str(tmp_path / "panel"),
+                      _resolved_factor_start_dates={"NativeDailyMomentumFactor": "2026-01-05"})
+        evidence = {}
+        assert analyze_factor_dynamic(NativeDailyMomentumFactor, {"name": "all_a"}, config, conn,
+                                      writer, None, pools, evidence=evidence, shared_context=object())
+    item = json.loads(json.dumps(evidence))
+    assert item["period_pools_map_mat"] == pools
+    assert item["store_was_empty"] and item["receipt"]["inserted"] > 0
+    assert item["receipt"]["skipped"] == 0 and item["receipt"]["shards_written"]
+    assert raw_hashes(writer.factor_values_store, item["receipt"]) == item["raw_sha256"]
+    assert item["db_snapshot_sha256"] == runner._sha256_file(db)
+    assert {p["name"] for p in item["effective_cache_paths"]} >= {"panel", "causal_gate", "shared", "factor_value"}
+    assert all(not p["cache_enabled"] and not p["cache_hit"] for p in item["effective_cache_paths"])
