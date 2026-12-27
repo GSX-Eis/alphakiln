@@ -1056,3 +1056,117 @@ def test_frozen_subclass(tmp_path, module, bad):
     assert rec["missing_tables"] == (["main.nonexistent_aux"] if bad else [])
     if bad:
         assert rec["reason"].startswith("[missing_data]")
+
+
+@pytest.mark.parametrize("sql, fields", [
+    pytest.param("WITH market_bars_1d AS (SELECT 1 AS only_col) SELECT close FROM market_bars_1d",
+                 {"market_bars_1d": ["close"]}, id="FC1"),
+    pytest.param("WITH market_bars_1d AS (SELECT nonexistent_col FROM market_bars_1d) "
+                 "SELECT nonexistent_col FROM market_bars_1d",
+                 {"main.market_bars_1d": ["nonexistent_col"]}, id="FC2"),
+    pytest.param("WITH tmp_cte AS (SELECT 1 AS only_col) SELECT nonexistent_col FROM tmp_cte",
+                 {"tmp_cte": ["nonexistent_col"]}, id="FC3"),
+    pytest.param("WITH ok_cte AS (SELECT date, code, close FROM price_data_daily) "
+                 "SELECT date, code, close FROM ok_cte", {}, id="FC4"),
+    ("WITH market_bars_1d AS (SELECT close AS px FROM market_bars_1d) SELECT px FROM market_bars_1d", {}),
+    ("WITH a AS (SELECT close FROM market_bars_1d), b AS (SELECT close FROM a) SELECT volume FROM b",
+     {"b": ["volume"]}),
+    ("WITH a AS (SELECT instrument_id, close FROM market_bars_1d) "
+     "SELECT a.volume FROM a JOIN equity_valuation_1d USING (instrument_id)",
+     {"a": ["volume"]}),
+    ("WITH a AS (SELECT * FROM market_bars_1d) SELECT close FROM a", {}),
+])
+def test_frozen_cte_scope(tmp_path, sql, fields):
+    path = tmp_path / "factor.py"
+    path.write_text(f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n", encoding="utf-8")
+    cap = load_capability()
+    if "price_data_daily" in sql:
+        assert scan_file(path, cap)[0]["missing_tables"] == ["main.price_data_daily"]
+        raw = yaml.safe_load((ROOT / "tools/factor_audit/native_capability.yaml").read_text(encoding="utf-8"))
+        raw["tables"]["main.price_data_daily"] = ["date", "code", "close"]
+        custom = tmp_path / "cap.yaml"
+        custom.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        cap = load_capability(custom)
+    rec, _ = scan_file(path, cap)
+    assert rec["verdict"] == ("blocked" if fields else "native")
+    assert rec["missing_tables"] == []
+    assert rec["missing_fields"] == fields
+
+
+@pytest.mark.parametrize("imports, call, reason", [
+    ("from helper_mod import run_bad_sql", "run_bad_sql(self.conn)", "missing_data"),
+    ("from helper_mod import Reader", "Reader().wrapped(self.conn)", "missing_data"),
+    ("from helper_mod import pure", "pure(2)", ""),
+    ("from helper_mod import Reader as R", "R.load(self.conn)", "missing_data"),
+    ("import helper_mod as h", "h.run_bad_sql(self.conn)", "missing_data"),
+    ("from unavailable import query", "query(self.conn)", "dynamic_unresolved"),
+    ("from helper_mod import unknown", "unknown(self.conn)", "dynamic_unresolved"),
+    ("from helper_mod import get_bad_sql", "self.conn.execute(get_bad_sql())", "dynamic_unresolved"),
+    ("from helper_mod import BAD_SQL", "self.conn.execute(BAD_SQL)", "dynamic_unresolved"),
+])
+def test_frozen_imported_helper_fc5_fc8(tmp_path, imports, call, reason):
+    (tmp_path / "helper_mod.py").write_text("""
+raise RuntimeError("never import")
+BAD_SQL = "SELECT secret_col FROM secret_table"
+def run_bad_sql(conn): return conn.execute(BAD_SQL)
+def pure(x): return x * 2
+def get_bad_sql(): return BAD_SQL
+class Reader:
+    def wrapped(self, conn): return self.load(conn)
+    @staticmethod
+    def load(conn): return conn.execute("SELECT secret_col FROM secret_table")
+""", encoding="utf-8")
+    (tmp_path / "factor.py").write_text(
+        f"{imports}\nclass F(FactorBase):\n    def calculate_factor(self, data): return {call}\n", encoding="utf-8")
+    manifest = scan_directory(tmp_path)
+    rec, = manifest["factors"]
+    assert rec["verdict"] == ("blocked" if reason else "native")
+    assert rec["reason"].startswith(f"[{reason}]") if reason else rec["reason"] == ""
+    if reason == "missing_data":
+        assert rec["missing_tables"] == ["main.secret_table"]
+        assert rec["evidence"][0]["path"] == "helper_mod.py"
+
+
+@pytest.mark.parametrize("body", [
+    "def load(self): return self.conn.execute('SELECT secret_col FROM secret_table')",
+    "AUX_FEATURES = ['secret_table.secret_col']",
+])
+def test_frozen_inherited_findings_fc6(tmp_path, body):
+    (tmp_path / "base_mod.py").write_text(
+        f"class SharedBaseFactor(FactorBase):\n    {body}\nclass Other(FactorBase): AUX_FEATURES = ['other.x']\n",
+        encoding="utf-8")
+    (tmp_path / "child_factor.py").write_text(
+        "from base_mod import SharedBaseFactor\nclass ChildFactor(SharedBaseFactor): pass\n", encoding="utf-8")
+    base, child = scan_directory(tmp_path)["factors"]
+    assert base["verdict"] == child["verdict"] == "blocked"
+    assert child["relative_path"] == "child_factor.py"
+    assert child["missing_tables"] == ["main.secret_table"]
+    assert child["evidence"][0]["path"] == "base_mod.py"
+
+
+@pytest.mark.parametrize("frequency", ["1d", "5min"])
+def test_inherited_panel_frequency_fc6(tmp_path, frequency):
+    (tmp_path / "base_mod.py").write_text(
+        f"class Shared(FactorBase):\n    DATA_FREQUENCY = {frequency!r}\n    OUTPUT_FREQUENCY = '1d'\n"
+        "    def calculate_factor(self, data): return data['absent']\n", encoding="utf-8")
+    child = tmp_path / "child.py"
+    child.write_text("from base_mod import Shared\nclass Child(Shared): pass\n", encoding="utf-8")
+    rec, _ = scan_file(child)
+    assert rec["missing_fields"] == {f"main.market_bars_{frequency}": ["absent"]}
+
+
+@pytest.mark.parametrize("source", [
+    "read_parquet('demo.parquet')", "read_csv('a.csv')", "read_csv_auto('a.csv')",
+    "read_json('a.json')", "main.READ_JSON_AUTO ('a.json')", "range(3)",
+])
+def test_frozen_table_function_fc7(tmp_path, source):
+    path = tmp_path / "factor.py"
+    sql = f"SELECT * FROM {source}" if source == "range(3)" else f"SELECT close FROM {source}"
+    path.write_text(f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n", encoding="utf-8")
+    rec, _ = scan_file(path)
+    assert rec["missing_tables"] == []
+    if source == "range(3)":
+        assert rec["verdict"] == "native"
+    else:
+        assert rec["verdict"] == "blocked"
+        assert "external_file_io" in rec["reason"]

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import ast
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -23,8 +23,15 @@ _QUOTE_CHARS = "\"'"
 _SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 _SQL_STR_RE = re.compile(r"'(?:''|[^'])*'")
 _SQL_HINT_RE = re.compile(r"\b(?:SELECT|JOIN)\b.*\bFROM\b|\bFROM\b.*\b(?:SELECT|JOIN)\b", re.IGNORECASE | re.DOTALL)
-_CTE_RE = re.compile(r"(?:\bWITH\s+(?:RECURSIVE\s+)?|,)\s*\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s+AS\s*\(", re.IGNORECASE)
-_TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+(?!\()(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?\.)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?(?=\s+(?:AS\s+)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?)?", re.IGNORECASE)
+_CTE_RE = re.compile(r"(?:\bWITH\s+(?:RECURSIVE\s+)?|,)\s*\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s+AS", re.IGNORECASE)
+_TABLE_REF_RE = re.compile(
+    r'\b(?:FROM|JOIN)\s+(?:"?([A-Za-z_]\w*)"?\.)?"?([A-Za-z_]\w*)"?'
+    r'(?:(\s*\()|(?=\s+(?:AS\s+)?"?([A-Za-z_]\w*)"?))?', re.I,
+)
+_FILE_FUNCTIONS = frozenset({
+    "read_parquet", "parquet_scan", "read_csv", "read_csv_auto", "read_json", "read_json_auto",
+    "read_ndjson", "read_ndjson_auto", "read_text", "read_blob", "glob",
+})
 _QUAL_COL_RE = re.compile(r'"?([A-Za-z_][A-Za-z0-9_]*)"?\."?([A-Za-z_][A-Za-z0-9_]*)"?')
 _QUAL_STAR_RE = re.compile(r'"?[A-Za-z_][A-Za-z0-9_]*"?\.\*')
 _SELECT_SLICE_RE = re.compile(r"\bSELECT\s+(.*?)\bFROM\b", re.IGNORECASE | re.DOTALL)
@@ -331,37 +338,13 @@ _SQL_SCOPE_TOKEN = re.compile(
 
 
 def _sql_scopes(sql: str) -> list[tuple[str, str]] | None:
-    """Separate scalar projections and retain their visible WITH definitions."""
+    """Emit (query, defined CTE) in visibility order, including statement boundaries."""
     sql = _SQL_STR_RE.sub("''", _SQL_COMMENT_RE.sub(" ", sql))
     scopes: list[tuple[str, str]] = []
-    projections: list[str] = []
-    with_end = 0
     stack: list[tuple[list[str], str]] = []
     parts: list[str] = []
     clause = ""
     start = 0
-
-    def finish_statement() -> None:
-        if not projections or not with_end:
-            scopes.extend((query, "") for query in projections)
-            scopes.append(("".join(parts), ""))
-            return
-        prefix = "".join(parts[:with_end])
-        ctes = {m[1].lower() for m in _CTE_RE.finditer(prefix)}
-
-        def uses_cte(query: str) -> bool:
-            return any(not schema and rel.lower() in ctes for schema, rel, _ in _TABLE_REF_RE.findall(query))
-
-        # Audit the definitions once, independently of the scalar consumers.
-        for query in projections:
-            scopes.append((query, prefix if uses_cte(query) else ""))
-        outer = "".join(parts[with_end:])
-        if uses_cte(outer):
-            outer = prefix + outer
-        else:
-            scopes.append((prefix, ""))
-        scopes.append((outer, ""))
-
     for match in _SQL_SCOPE_TOKEN.finditer(sql):
         parts.append(sql[start:match.start()])
         start = match.end()
@@ -374,28 +357,30 @@ def _sql_scopes(sql: str) -> list[tuple[str, str]] | None:
                 return None
             inner = "".join(parts)
             parts, clause = stack.pop()
-            if re.match(r"\s*SELECT\b", inner, re.I) and clause == "SELECT":
+            if not stack and (cte := _CTE_RE.fullmatch("".join(parts).strip())):
+                scopes.append((inner, cte[1].lower()))
+                parts, clause = [], ""
+            elif re.match(r"\s*SELECT\b", inner, re.I) and clause == "SELECT":
                 if re.search(r"\b(?:SELECT|FROM)\s*$", inner, re.I):
                     return None
-                projections.append(inner)
+                scopes.append((inner, ""))
                 parts.append(" NULL ")
             else:
                 parts.extend(("(", inner, ")"))
         elif token == ";" and not stack:
-            finish_statement()
-            projections, parts, clause, with_end = [], [], "", 0
+            scopes.append(("".join(parts), ""))
+            scopes.append(("", ""))
+            parts, clause = [], ""
         elif token == ",":
             parts.append(" JOIN " if clause == "FROM" else token)
         else:
-            if not stack and token.upper() == "SELECT" and not with_end and _CTE_RE.match("".join(parts).lstrip()):
-                with_end = len(parts)
             if not token.startswith('"'):
                 clause = token.upper()
             parts.append(token)
     if stack:
         return None
     parts.append(sql[start:])
-    finish_statement()
+    scopes.append(("".join(parts), ""))
     return scopes
 
 
@@ -408,37 +393,37 @@ def _select_item(item: str) -> tuple[str, str | None]:
     return s, None
 
 
-def _cte_output_columns(prefix: str, name: str) -> set[str] | None:
-    """Resolve named outputs only. A wildcard still needs the source schema."""
-    for cte in _CTE_RE.finditer(prefix):
-        if cte[1].lower() != name.lower():
-            continue
-        projection = _SELECT_SLICE_RE.search(prefix, cte.end())
-        if not projection:
-            return None
-        outputs = set()
-        items = re.sub(r"^DISTINCT\s+", "", projection[1], flags=re.I)
-        for item in re.split(r",(?![^()]*\))", items):
-            expr, alias = _select_item(item)
-            if alias:
-                outputs.add(alias)
-            elif expr == "*" or _QUAL_STAR_RE.fullmatch(expr):
-                outputs.add("*")
-            elif _QUAL_COL_RE.fullmatch(expr) or _IDENT_RE.fullmatch(expr.strip('"')):
-                outputs.add(expr.rsplit(".", 1)[-1].strip('"').lower())
-            else:
+def _cte_output_columns(query: str, sources: dict[str, set[str] | frozenset[str]]) -> set[str] | None:
+    projection = re.search(r"\bSELECT\s+(.*?)(?:\bFROM\b|$)", query, re.I | re.S)
+    if not projection:
+        return None
+    outputs = set()
+    items = re.sub(r"^DISTINCT\s+", "", projection[1], flags=re.I)
+    for item in re.split(r",(?![^()]*\))", items):
+        expr, alias = _select_item(item)
+        if alias:
+            outputs.add(alias)
+        elif expr == "*" or _QUAL_STAR_RE.fullmatch(expr):
+            if len(sources) != 1:
                 return None
-        return outputs
-    return None
+            outputs.update(next(iter(sources.values())))
+        elif _QUAL_COL_RE.fullmatch(expr) or _IDENT_RE.fullmatch(expr.strip('"')):
+            outputs.add(expr.rsplit(".", 1)[-1].strip('"').lower())
+        else:
+            return None
+    return outputs
 
 
-def _parse_static_sql(cleaned: str) -> tuple[list[str], dict[str, list[str]], list[str]]:
-    ctes = {m.group(1).lower() for m in _CTE_RE.finditer(cleaned)}
-    tables, alias_map, schema_pairs = [], {}, set()
-    for schema, rel, alias in _TABLE_REF_RE.findall(cleaned):
-        if (not schema and rel.lower() in ctes) or rel.upper() in _SQL_KW:
+def _parse_static_sql(cleaned: str, ctes: set[str]) -> tuple[list[str], dict[str, list[str]], list[str], list[str]]:
+    tables, alias_map, schema_pairs, functions = [], {}, set(), []
+    for schema, rel, paren, alias in _TABLE_REF_RE.findall(cleaned):
+        if paren:
+            functions.append(rel.lower())
             continue
-        qt = f"{schema}.{rel}" if schema else qualify_table_name(rel)
+        if rel.upper() in _SQL_KW and rel.lower() not in ctes:
+            continue
+        # CTE names stay unqualified so main.t and a shadowing t cannot collide.
+        qt = rel.lower() if not schema and rel.lower() in ctes else qualify_table_name(f"{schema}.{rel}" if schema else rel)
         if schema:
             schema_pairs.add((schema.lower(), rel.lower()))
         if qt not in tables:
@@ -448,9 +433,9 @@ def _parse_static_sql(cleaned: str) -> tuple[list[str], dict[str, list[str]], li
             alias_map[alias.lower()] = qt
     cols: dict[str, list[str]] = defaultdict(list)
     for pfx, col in _QUAL_COL_RE.findall(cleaned):
-        if (pfx.lower(), col.lower()) not in schema_pairs and (tgt := alias_map.get(pfx.lower())) and col.upper() not in _SQL_KW and col not in cols[tgt]:
+        if (pfx.lower(), col.lower()) not in schema_pairs and (tgt := alias_map.get(pfx.lower())) and col not in cols[tgt]:
             cols[tgt].append(col)
-    bare_cols, sel_aliases, prior_cte_aliases = [], set(), set()
+    bare_cols, sel_aliases = [], set()
     for clause in _SELECT_SLICE_RE.findall(cleaned):
         clause_aliases: set[str] = set()
         for item in re.split(r",(?![^()]*\))", clause):
@@ -459,8 +444,7 @@ def _parse_static_sql(cleaned: str) -> tuple[list[str], dict[str, list[str]], li
             if stripped and stripped != "*":
                 bare_cols.extend(
                     t for t in _IDENT_RE.findall(stripped)
-                    if t.upper() not in _SQL_KW
-                    and t.lower() not in prior_cte_aliases
+                    if (t.upper() not in _SQL_KW or stripped.strip('"').upper() == "DATE")
                     and t.lower() not in clause_aliases
                     and t.lower() not in alias_map
                     and t not in bare_cols
@@ -468,14 +452,12 @@ def _parse_static_sql(cleaned: str) -> tuple[list[str], dict[str, list[str]], li
             if item_alias is not None:
                 clause_aliases.add(item_alias)
         sel_aliases.update(clause_aliases)
-        if ctes:
-            prior_cte_aliases.update(clause_aliases)
     for tail in _CLAUSE_TAIL_RE.findall(cleaned):
         bare_cols.extend(t for t in _IDENT_RE.findall(_QUAL_COL_RE.sub(" ", tail)) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in bare_cols)
     if len(tables) == 1:
         cols[tables[0]].extend(c for c in bare_cols if c not in cols[tables[0]])
-        return tables, dict(cols), []
-    return tables, dict(cols), bare_cols
+        bare_cols = []
+    return tables, dict(cols), bare_cols, functions
 
 
 _METHOD = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -484,45 +466,96 @@ _DATA_METHODS = _SQL_CALLS | {
 }
 
 
-def _factor_classes(tree: ast.Module, path: Path, root: Path, visiting: set[Path]) -> list[ast.ClassDef]:
-    """Resolve local bases and explicit from-imports without loading Python modules."""
-    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
-    bases = {b.id for cls in classes for b in cls.bases if isinstance(b, ast.Name)}
-    names = {"FactorBase"}
-    for node in tree.body:
-        if not isinstance(node, ast.ImportFrom) or not node.module:
-            continue
-        needed = [a for a in node.names if (a.asname or a.name) in bases - names]
-        if not needed or node.level > len(path.parents):
-            continue
-        parent = path.parents[node.level - 1] if node.level else root
-        module = parent.joinpath(*node.module.split("."))
-        source = module.with_suffix(".py")
-        try:
-            if not source.is_file():
-                source = module / "__init__.py"
-            source = source.resolve()
-            if not source.is_relative_to(root) or source in visiting or not source.is_file():
-                continue
-            imported = ast.parse(source.read_bytes(), filename=source.name)
-        except (OSError, SyntaxError, ValueError, RuntimeError):
-            continue
-        parents = _factor_classes(imported, source, root, visiting | {source})
-        exported = {cls.name for cls in parents}
-        names.update(a.asname or a.name for a in needed if a.name in exported)
+class _LocalModules:
+    """Resolve explicit imports inside the scan root without executing module code."""
 
-    factors = set()
-    while True:
-        before = len(factors)
-        for cls in classes:
-            if any(isinstance(m, _METHOD) and m.name == "calculate_factor" for m in cls.body) or any(
-                (isinstance(b, ast.Name) and b.id in names)
-                or (isinstance(b, ast.Attribute) and b.attr == "FactorBase") for b in cls.bases
-            ):
-                factors.add(cls)
-                names.add(cls.name)
-        if len(factors) == before:
-            return [cls for cls in classes if cls in factors]
+    def __init__(self, tree: ast.Module, path: Path, root: Path) -> None:
+        self.root = root
+        self.trees = {path: tree}
+        self.imports = {}
+
+    def bindings(self, path: Path, body: list[ast.stmt]) -> dict[str, tuple[Path | None, str]]:
+        bindings = {}
+        for node in body:
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            level = getattr(node, "level", 0)
+            if level > len(path.parents):
+                continue
+            for alias in node.names:
+                module = node.module if isinstance(node, ast.ImportFrom) else alias.name
+                symbol = alias.name if isinstance(node, ast.ImportFrom) and module else ""
+                key = alias.asname or alias.name
+                bindings[key] = (None, symbol)
+                parents = [path.parents[level - 1]] if level else [self.root, path.parent]
+                for parent in parents:
+                    target = parent.joinpath(*(module or alias.name).split("."))
+                    try:
+                        source = target.with_suffix(".py")
+                        if not source.is_file():
+                            source = target / "__init__.py"
+                        source = source.resolve()
+                        if source.is_relative_to(self.root) and source.is_file():
+                            bindings[key] = (source, symbol)
+                            break
+                    except (OSError, RuntimeError):
+                        continue
+        return bindings
+
+    def resolve(
+        self, path: Path, name: str, local: dict[str, tuple[Path | None, str]] | None = None,
+    ) -> tuple[Path | None, ast.ClassDef | None, ast.FunctionDef | ast.AsyncFunctionDef | None]:
+        if path not in self.imports:
+            self.imports[path] = self.bindings(path, self.trees[path].body)
+        key, _, suffix = name.partition(".")
+        bindings = self.imports[path]
+        if local:
+            bindings = {**bindings, **local}
+        while suffix and key not in bindings:
+            part, _, suffix = suffix.partition(".")
+            key += "." + part
+        imported = bindings.get(key)
+        if imported:
+            path, symbol = imported
+            if path is None:
+                return None, None, None
+            name = ".".join(filter(None, (symbol, suffix)))
+            if path not in self.trees:
+                try:
+                    self.trees[path] = ast.parse(path.read_bytes(), filename=path.name)
+                except (OSError, SyntaxError, ValueError):
+                    return path, None, None
+        owner = None
+        body = self.trees[path].body
+        for part in name.split("."):
+            matches = [n for n in body if isinstance(n, (*_METHOD, ast.ClassDef)) and n.name == part]
+            if len(matches) != 1:
+                return path, None, None
+            node = matches[0]
+            if isinstance(node, ast.ClassDef):
+                owner, body = node, node.body
+            else:
+                return path, owner, node
+        return path, owner, None
+
+    def factor_classes(
+        self, path: Path, cls: ast.ClassDef, visiting: set[ast.ClassDef],
+    ) -> list[tuple[Path, ast.ClassDef]]:
+        if cls in visiting:
+            return []
+        parents = []
+        factor = any(isinstance(m, _METHOD) and m.name == "calculate_factor" for m in cls.body)
+        for base in cls.bases:
+            if not isinstance(base, (ast.Name, ast.Attribute)):
+                continue
+            name = ast.unparse(base)
+            if name.split(".")[-1] == "FactorBase":
+                factor = True
+                continue
+            source, parent, _ = self.resolve(path, name)
+            if parent:
+                parents.extend(self.factor_classes(source, parent, visiting | {cls}))
+        return [*parents, (path, cls)] if factor or parents else []
 
 
 def _is_connection(expr: ast.AST, aliases: set[str]) -> bool:
@@ -545,7 +578,7 @@ class _FactorFileAuditor:
 
     def _add(self, line: int, cat: str, detail: str) -> None:
         self.categories.add(cat)
-        self.evidence.append(EvidenceItem(self.rel_path, max(1, int(line)), cat, detail))
+        self.evidence.append(EvidenceItem(self.source_path, max(1, int(line)), cat, detail))
 
     def _dyn(self, line: int, detail: str) -> None:
         self.dyn_notes.append(detail)
@@ -680,30 +713,54 @@ class _FactorFileAuditor:
         if data_freq_decl is not None and not self.class_has_out_freq:
             self._check_freq(data_freq_decl[0], data_freq_decl[1], is_output=True)
 
-    def _check_cte_projection(self, query: str, prefix: str, line: int) -> bool:
-        """Bind a single-source scalar query to its CTE's projected names."""
-        refs = _TABLE_REF_RE.findall(query)
-        if len(refs) != 1:
-            return False
-        name = refs[0][1]
-        outputs = _cte_output_columns(prefix, name)
-        if outputs is None:
-            return False
-        _, cols, _ = _parse_static_sql(query)
-        missing = [col for col in cols.get(qualify_table_name(name), []) if col.lower() not in outputs]
-        if not missing:
-            return True
-        sources, _, _ = _parse_static_sql(prefix)
-        if "*" in outputs and len(sources) != 1:
-            return False
-        for col in missing:
-            # Keep the existing source diagnostic for a field also missing there.
-            if len(sources) == 1 and ("*" in outputs or not self.cap.has_field(sources[0], col)):
-                self._check_table(sources[0], col, line)
-            else:
-                self.missing_fields[name].add(col)
-                self._add(line, "missing_data", f"missing CTE output {name}.{col}")
-        return True
+    def _audit_sql(self, sql: str, line: int) -> None:
+        scopes = _sql_scopes(sql)
+        if scopes is None:
+            self._dyn(line, "unresolved SQL subquery or parentheses")
+            return
+        ctes: dict[str, set[str]] = {}
+        origins: dict[str, str] = {}
+        for query, name in scopes:
+            if not query and not name:
+                ctes.clear()
+                origins.clear()
+                continue
+            tables, cols, bare, functions = _parse_static_sql(query, set(ctes))
+            for fn in functions:
+                if fn in _FILE_FUNCTIONS:
+                    self._dyn(line, f"external_file_io: {fn}()")
+                elif fn not in {"range", "generate_series", "unnest"}:
+                    self._dyn(line, f"unresolved SQL table function {fn}()")
+            sources = {}
+            for table in tables:
+                if table in ctes:
+                    sources[table] = ctes[table]
+                    for col in cols.get(table, []):
+                        if col.lower() in ctes[table]:
+                            continue
+                        # Preserve physical diagnostics for fields absent in both schemas.
+                        if table in origins and not self.cap.has_field(origins[table], col):
+                            self._check_table(origins[table], col, line)
+                        else:
+                            self.missing_fields[table].add(col)
+                            self._add(line, "missing_data", f"missing CTE output {table}.{col}")
+                elif table in self.cap.tables:
+                    sources[table] = self.cap.tables[table]
+                    for col in cols.get(table, []):
+                        self._check_table(table, col, line)
+                else:
+                    self._check_table(table, None, line)
+            if len(tables) > 1 and len(sources) == len(tables):
+                for col in bare:
+                    if sum(col in fields for fields in sources.values()) != 1:
+                        self._dyn(line, f"ambiguous or unknown unqualified SQL column {col!r}")
+            if name:
+                outputs = _cte_output_columns(query, sources)
+                if outputs is None:
+                    self._dyn(line, f"unresolved CTE projection {name}")
+                ctes[name] = outputs or set()
+                if len(tables) == 1 and tables[0] in self.cap.tables:
+                    origins[name] = tables[0]
 
     def _audit_call(
         self, call: ast.Call, consts: dict[str, Any], dyn: set[str], params: set[str],
@@ -719,21 +776,7 @@ class _FactorFileAuditor:
                 self._dyn(call.lineno, f"unresolved unpacked args in {name}()")
             arg = pos_args[0] if pos_args else kw.get("query") or kw.get("sql")
             if arg is not None and (sql := self._resolve_arg(arg, consts, dyn, params, call.lineno, f"dynamic SQL expression in {name}()")) is not None:
-                scopes = _sql_scopes(sql)
-                if scopes is None:
-                    self._dyn(call.lineno, "unresolved SQL subquery or parentheses")
-                    return
-                for scope, prefix in scopes:
-                    if prefix and self._check_cte_projection(scope, prefix, call.lineno):
-                        continue
-                    tables, cols, bare = _parse_static_sql(prefix + scope)
-                    for tbl in tables:
-                        for col in (cols.get(tbl) or [None]) if tbl in self.cap.tables else [None]:
-                            self._check_table(tbl, col, call.lineno)
-                    if len(tables) > 1 and all(t in self.cap.tables for t in tables):
-                        for col in bare:
-                            if sum(1 for t in tables if col in self.cap.tables[t]) != 1:
-                                self._dyn(call.lineno, f"ambiguous or unknown unqualified SQL column {col!r}")
+                self._audit_sql(sql, call.lineno)
         elif name in ("_fetch_raw_data", "_fetch_raw_data_duckdb"):
             if unresolved_unpack:
                 self._dyn(call.lineno, f"unresolved unpacked args in {name}()")
@@ -886,7 +929,8 @@ class _FactorFileAuditor:
                         assigned_cols.update(seq)
 
         connections = {"conn", "connection", "db"}
-        instances: dict[str, str] = {}
+        instances = {"self": self.owner.name, "cls": self.owner.name} if self.owner else {}
+        local = self.modules.bindings(self.path, fn.body)
 
         def _track_binding(target: ast.AST, value: ast.AST) -> None:
             if not isinstance(target, ast.Name):
@@ -896,8 +940,8 @@ class _FactorFileAuditor:
             else:
                 connections.discard(target.id)
             instances.pop(target.id, None)
-            if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
-                instances[target.id] = value.func.id
+            if isinstance(value, ast.Call) and isinstance(value.func, (ast.Name, ast.Attribute)):
+                instances[target.id] = ast.unparse(value.func)
 
         def _audit_expr(root: ast.AST) -> None:
             for node in ast.walk(root):
@@ -914,14 +958,26 @@ class _FactorFileAuditor:
                             attr = _const_str(node.args[1], consts)
                             if attr is None or attr in _DATA_METHODS:
                                 self._dyn(node.lineno, "indirect connection access via getattr")
-                    if isinstance(func, ast.Attribute):
-                        recv = func.value
-                        if isinstance(recv, ast.Call):
-                            recv = recv.func
-                        if isinstance(recv, ast.Name):
-                            key = (instances.get(recv.id, recv.id), func.attr)
-                            if helper := self.helpers.pop(key, None):
-                                self.pending.append(helper)
+                    target = None
+                    if isinstance(func, ast.Name):
+                        target = func.id
+                    elif isinstance(func, ast.Attribute):
+                        recv = func.value.func if isinstance(func.value, ast.Call) else func.value
+                        if isinstance(recv, (ast.Name, ast.Attribute)):
+                            key = ast.unparse(recv)
+                            target = f"{instances.get(key, key)}.{func.attr}"
+                    if target:
+                        source, owner, method = self.modules.resolve(self.path, target, local)
+                        if owner and not method:
+                            method = next((m for m in owner.body if isinstance(m, _METHOD) and m.name == "__init__"), None)
+                        if method:
+                            self.pending.append((source, owner, method))
+                        elif source is None:
+                            args = [*node.args, *(kw.value for kw in node.keywords)]
+                            if any(_is_connection(arg, connections) for arg in args):
+                                self._dyn(node.lineno, f"unresolved imported helper {target}()")
+                        elif source != self.path and not owner:
+                            self._dyn(node.lineno, f"unresolved local helper {target}()")
                     self._audit_call(node, consts, dyn, params, assigned_cols, passthrough)
 
         def _audit_stmts(stmts: list[ast.stmt]) -> None:
@@ -986,37 +1042,43 @@ class _FactorFileAuditor:
         _audit_stmts(fn.body)
 
     def audit_tree(self, tree: ast.Module, path: Path, root: Path) -> bool:
-        classes = _factor_classes(tree, path, root, {path})
+        self.modules = _LocalModules(tree, path, root)
+        classes = {}
+        for cls in tree.body:
+            if isinstance(cls, ast.ClassDef):
+                for source, factor in self.modules.factor_classes(path, cls, set()):
+                    classes[factor] = source
         if not classes:
             return False
-        mc, md, mm = self._collect_bindings(tree.body, {}, set())
-        local = [n for n in tree.body if isinstance(n, ast.ClassDef)]
-        counts = Counter(c.name for c in local)
-        self.helpers = {}
-        self.pending = []
-        for cls in local:
-            if cls in classes or counts[cls.name] != 1:
-                continue
-            methods = [m for m in cls.body if isinstance(m, _METHOD)]
-            method_counts = Counter(m.name for m in methods)
-            for method in methods:
-                if method_counts[method.name] == 1:
-                    self.helpers[cls.name, method.name] = (cls, method)
-        for cls in classes:
+        self.pending = [(path, None, fn) for fn in tree.body if isinstance(fn, _METHOD)]
+        contexts = {}
+        frequencies = {}
+
+        def context(source, owner=None):
+            module = self.modules.trees[source]
+            if module not in contexts:
+                contexts[module] = self._collect_bindings(module.body, {}, set())
+            if owner and owner not in contexts:
+                contexts[owner] = self._collect_bindings(owner.body, *contexts[module])
+            return contexts[owner or module]
+
+        for cls, source in classes.items():
+            self.source_path = self.rel_path if source == path else source.relative_to(root).as_posix()
             self.class_has_out_freq, self.data_freq = False, "1d"
-            self._audit_class_attrs(cls, mc)
-            cc, cd, cm = self._collect_bindings(cls.body, mc, md, mm)
-            for item in cls.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    self._audit_body(item, cc, cd, cm, {item.args.args[1].arg} if item.name == "calculate_factor" and len(item.args.args) >= 2 else set())
+            self._audit_class_attrs(cls, context(source)[0])
+            frequencies[cls] = self.class_has_out_freq, self.data_freq
+            self.pending.extend((source, cls, fn) for fn in cls.body if isinstance(fn, _METHOD))
+        seen = set()
         while self.pending:
-            owner, method = self.pending.pop()
-            cc, cd, cm = self._collect_bindings(owner.body, mc, md, mm)
-            self._audit_body(method, cc, cd, cm, set())
-        self.helpers.clear()
-        for item in tree.body:
-            if isinstance(item, _METHOD):
-                self._audit_body(item, mc, md, mm, set())
+            self.path, owner, fn = self.pending.pop()
+            if fn in seen:
+                continue
+            seen.add(fn)
+            self.source_path = self.rel_path if self.path == path else self.path.relative_to(root).as_posix()
+            self.owner = owner
+            self.class_has_out_freq, self.data_freq = frequencies.get(owner, (False, "1d"))
+            panel = owner in classes and fn.name == "calculate_factor" and len(fn.args.args) >= 2
+            self._audit_body(fn, *context(self.path, owner), {fn.args.args[1].arg} if panel else set())
         return True
 
     def build_result(self, factor_id: str, module_name: str, source_sha256: str) -> dict[str, Any]:
