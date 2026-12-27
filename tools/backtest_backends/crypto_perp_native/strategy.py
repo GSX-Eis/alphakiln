@@ -56,7 +56,8 @@ class PerpContext:
 
     __slots__ = (
         "_ts_ns", "_session_date", "_initial_capital", "_venue_capitals", "_events",
-        "_wallet_fn", "_free_margin_fn", "_position_fn", "_spec_fn", "_tob_fn", "_mark_fn", "_timer_fn", "_submit_fn",
+        "_wallet_fn", "_free_margin_fn", "_position_fn", "_spec_fn", "_tob_fn", "_tob_ts_fn",
+        "_mark_fn", "_timer_fn", "_submit_fn",
     )
 
     def __init__(
@@ -65,12 +66,14 @@ class PerpContext:
         position_fn: Callable[[str], PositionView], spec_fn: Callable[[str], InstrumentView],
         tob_fn: Callable[[str], tuple[float | None, float | None]], mark_fn: Callable[[str], float | None],
         timer_fn: Callable[[int], None], submit_fn: Callable[..., OrderResult],
+        tob_ts_fn: Callable[[str], tuple[float | None, float | None, int | None]] | None = None,
     ) -> None:
         for k, v in (
             ("_ts_ns", int(ts_ns)), ("_session_date", str(session_date)), ("_initial_capital", float(initial_capital)),
             ("_venue_capitals", MappingProxyType({str(vk): float(vv) for vk, vv in venue_capitals.items()})),
             ("_events", tuple(events)), ("_wallet_fn", wallet_fn), ("_free_margin_fn", free_margin_fn),
             ("_position_fn", position_fn), ("_spec_fn", spec_fn), ("_tob_fn", tob_fn), ("_mark_fn", mark_fn),
+            ("_tob_ts_fn", tob_ts_fn if tob_ts_fn is not None else lambda cid: (*tob_fn(cid), None)),
             ("_timer_fn", timer_fn), ("_submit_fn", submit_fn),
         ):
             object.__setattr__(self, k, v)
@@ -96,6 +99,10 @@ class PerpContext:
     def top_of_book(self, cid: str) -> tuple[float | None, float | None]: return self._tob_fn(cid)
     def mark_price(self, cid: str) -> float | None: return self._mark_fn(cid)
     def schedule_timer(self, ts_ns: int) -> None: self._timer_fn(ts_ns)
+
+    def top_of_book_with_ts(self, cid: str) -> tuple[float | None, float | None, int | None]:
+        """Return remaining best bid, best ask and snapshot observation time in UTC ns, if known."""
+        return self._tob_ts_fn(cid)
 
     def submit_order(
         self, cid: str, side: str, qty: float, *, leg_id: str | None = None,

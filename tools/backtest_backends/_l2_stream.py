@@ -41,14 +41,14 @@ def _apply_book_state(
     return is_newer
 
 
-def _top_of_book_state(
+def _top_of_book_with_ts_state(
     latest: Mapping[str, list[Any]], inst: str, *, qty_eps: float = 1e-12,
-) -> tuple[float | None, float | None]:
+) -> tuple[float | None, float | None, int | None]:
     if (book := latest.get(inst)) is None:
-        return None, None
+        return None, None, None
     best_bid = next((float(lv[0]) for lv in book[3] if lv[1] > qty_eps), None)
     best_ask = next((float(lv[0]) for lv in book[4] if lv[1] > qty_eps), None)
-    return best_bid, best_ask
+    return best_bid, best_ask, int(book[0])
 
 
 def _sweep_book_state(
@@ -104,10 +104,15 @@ class L2BookMirror:
         return inst in self._latest
 
     def top_of_book(self, inst: str, *, qty_eps: float = 1e-12) -> tuple[float | None, float | None]:
-        return _top_of_book_state(self._latest, inst, qty_eps=qty_eps)
+        return self.top_of_book_with_ts(inst, qty_eps=qty_eps)[:2]
+
+    def top_of_book_with_ts(
+        self, inst: str, *, qty_eps: float = 1e-12,
+    ) -> tuple[float | None, float | None, int | None]:
+        return _top_of_book_with_ts_state(self._latest, inst, qty_eps=qty_eps)
 
     def snapshot_tops(self, *, qty_eps: float = 1e-12) -> dict[str, tuple[float | None, float | None]]:
-        return {inst: _top_of_book_state(self._latest, inst, qty_eps=qty_eps) for inst in self._latest}
+        return {inst: self.top_of_book(inst, qty_eps=qty_eps) for inst in self._latest}
 
     def sweep(
         self, inst: str, side: str, qty: float, *, commit: bool = True, allow_partial: bool = False,
@@ -339,7 +344,13 @@ class L2OrderbookStream:
 
     def top_of_book(self, inst: str, *, qty_eps: float = 1e-12) -> tuple[float | None, float | None]:
         """Return strictly causal (best_bid, best_ask) with positive remaining depth, or (None, None)."""
-        return _top_of_book_state(self._latest, inst, qty_eps=qty_eps)
+        return self.top_of_book_with_ts(inst, qty_eps=qty_eps)[:2]
+
+    def top_of_book_with_ts(
+        self, inst: str, *, qty_eps: float = 1e-12,
+    ) -> tuple[float | None, float | None, int | None]:
+        """Keep the latest visible snapshot's observation time even when both sides are exhausted."""
+        return _top_of_book_with_ts_state(self._latest, inst, qty_eps=qty_eps)
 
     def sweep(
         self, inst: str, side: str, qty: float, *, commit: bool = True, allow_partial: bool = False,
