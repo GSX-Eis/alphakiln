@@ -554,6 +554,18 @@ def test_invalid_pit_binding_does_not_abort_manifest(tmp_path: Path) -> None:
      "SELECT (SELECT close FROM cte LIMIT 1) AS ref_c, pe_ratio FROM equity_valuation_1d",
      "", [], {}),
     ("WITH cte AS (SELECT close FROM market_bars_1d) "
+     "SELECT (SELECT cte.bad FROM cte LIMIT 1) AS ref_c, pe_ratio FROM equity_valuation_1d",
+     "[missing_data]", [], {"main.market_bars_1d": ["bad"]}),
+    ("WITH cte AS (SELECT close FROM market_bars_1d) "
+     "SELECT (SELECT volume FROM cte LIMIT 1) AS ref_c, pe_ratio FROM equity_valuation_1d",
+     "[missing_data]", [], {"cte": ["volume"]}),
+    ("WITH cte AS (SELECT b.close AS px FROM market_bars_1d b) "
+     "SELECT (SELECT c.px FROM cte c LIMIT 1), pe_ratio FROM equity_valuation_1d",
+     "", [], {}),
+    ("WITH cte AS (SELECT close AS px FROM market_bars_1d) "
+     "SELECT (SELECT c.close FROM cte c LIMIT 1), pe_ratio FROM equity_valuation_1d",
+     "[missing_data]", [], {"cte": ["close"]}),
+    ("WITH cte AS (SELECT close FROM market_bars_1d) "
      "SELECT (SELECT close FROM secret_missing_table LIMIT 1) AS ref_c, pe_ratio FROM equity_valuation_1d",
      "[missing_data]", ["main.secret_missing_table"], {}),
     ("WITH cte AS (SELECT close FROM market_bars_1d) "
