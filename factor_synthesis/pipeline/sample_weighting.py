@@ -48,8 +48,9 @@ def compute_return_based_weights(
         log: Optional logger.
 
     Returns:
-        1-D weight array normalised to mean = 1, or ``None`` if method is
-        ``"none"`` or not specified.
+        1-D weights normalised to mean 1 per date (globally if cross-sectional
+        weighting is disabled). All-zero groups stay zero. Returns ``None``
+        if method is ``"none"`` or not specified.
     """
     log = log or logger
 
@@ -109,11 +110,9 @@ def compute_return_based_weights(
         weights = _apply_cross_sectional(y_values, y_index, fn, sw_cfg, log)
     else:
         weights = fn(y_values, sw_cfg)
-
-    # Normalise to mean = 1
-    w_mean = weights.mean()
-    if w_mean > 0:
-        weights = weights / w_mean
+        w_mean = weights.mean()
+        if w_mean > 0:
+            weights = weights / w_mean
 
     # Log diagnostics
     n_eff = float(weights.sum() ** 2 / (weights ** 2).sum()) if len(weights) > 0 else 0.0

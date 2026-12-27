@@ -81,3 +81,19 @@ def test_sample_softmax_temperature(temperature, mode):
     else:
         with pytest.raises(ValueError, match="temperature"):
             compute()
+
+
+@pytest.mark.parametrize("future", [[.02, -.03], [-.04, .08]])
+def test_full_bottom_zero_preserves_cross_sectional_prefix(future):
+    from factor_synthesis.pipeline.sample_weighting import compute_return_based_weights
+
+    index = pd.MultiIndex.from_tuples([(1, "A"), (2, "A"), (2, "B")])
+    labels = np.array([.01, *future])
+    config = dict(sample_weight_method="quantile", sample_weight_config=dict(
+        top_pct=0., bottom_pct=1., bottom_weight=0.,
+    ))
+    prefix = compute_return_based_weights(labels[:1], index[:1], config)
+    weights = compute_return_based_weights(labels, index, config)
+    np.testing.assert_array_equal(prefix, [1.])
+    np.testing.assert_array_equal(weights[1:], [0., 0.])
+    np.testing.assert_array_equal(weights[:1], prefix)
