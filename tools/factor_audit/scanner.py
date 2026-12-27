@@ -330,14 +330,38 @@ _SQL_SCOPE_TOKEN = re.compile(
 )
 
 
-def _sql_scopes(sql: str) -> list[str] | None:
-    """Separate scalar projections and normalize FROM lists at their own depth."""
+def _sql_scopes(sql: str) -> list[tuple[str, str]] | None:
+    """Separate scalar projections and retain their visible WITH definitions."""
     sql = _SQL_STR_RE.sub("''", _SQL_COMMENT_RE.sub(" ", sql))
-    scopes: list[str] = []
+    scopes: list[tuple[str, str]] = []
+    projections: list[str] = []
+    with_end = 0
     stack: list[tuple[list[str], str]] = []
     parts: list[str] = []
     clause = ""
     start = 0
+
+    def finish_statement() -> None:
+        if not projections or not with_end:
+            scopes.extend((query, "") for query in projections)
+            scopes.append(("".join(parts), ""))
+            return
+        prefix = "".join(parts[:with_end])
+        ctes = {m[1].lower() for m in _CTE_RE.finditer(prefix)}
+
+        def uses_cte(query: str) -> bool:
+            return any(not schema and rel.lower() in ctes for schema, rel, _ in _TABLE_REF_RE.findall(query))
+
+        # Audit the definitions once, independently of the scalar consumers.
+        for query in projections:
+            scopes.append((query, prefix if uses_cte(query) else ""))
+        outer = "".join(parts[with_end:])
+        if uses_cte(outer):
+            outer = prefix + outer
+        else:
+            scopes.append((prefix, ""))
+        scopes.append((outer, ""))
+
     for match in _SQL_SCOPE_TOKEN.finditer(sql):
         parts.append(sql[start:match.start()])
         start = match.end()
@@ -353,21 +377,59 @@ def _sql_scopes(sql: str) -> list[str] | None:
             if re.match(r"\s*SELECT\b", inner, re.I) and clause == "SELECT":
                 if re.search(r"\b(?:SELECT|FROM)\s*$", inner, re.I):
                     return None
-                scopes.append(inner)
+                projections.append(inner)
                 parts.append(" NULL ")
             else:
                 parts.extend(("(", inner, ")"))
+        elif token == ";" and not stack:
+            finish_statement()
+            projections, parts, clause, with_end = [], [], "", 0
         elif token == ",":
             parts.append(" JOIN " if clause == "FROM" else token)
         else:
+            if not stack and token.upper() == "SELECT" and not with_end and _CTE_RE.match("".join(parts).lstrip()):
+                with_end = len(parts)
             if not token.startswith('"'):
                 clause = token.upper()
             parts.append(token)
     if stack:
         return None
     parts.append(sql[start:])
-    scopes.append("".join(parts))
+    finish_statement()
     return scopes
+
+
+def _select_item(item: str) -> tuple[str, str | None]:
+    s = item.strip()
+    if m := _EXPLICIT_ALIAS_RE.search(s):
+        return s[:m.start()].strip(), m[1].lower()
+    if (m := _IMPLICIT_ALIAS_RE.match(s)) and m[2].upper() not in _SQL_KW and not _NON_ALIAS_END_RE.search(m[1].strip()):
+        return m[1].strip(), m[2].lower()
+    return s, None
+
+
+def _cte_output_columns(prefix: str, name: str) -> set[str] | None:
+    """Resolve named outputs only. A wildcard still needs the source schema."""
+    for cte in _CTE_RE.finditer(prefix):
+        if cte[1].lower() != name.lower():
+            continue
+        projection = _SELECT_SLICE_RE.search(prefix, cte.end())
+        if not projection:
+            return None
+        outputs = set()
+        items = re.sub(r"^DISTINCT\s+", "", projection[1], flags=re.I)
+        for item in re.split(r",(?![^()]*\))", items):
+            expr, alias = _select_item(item)
+            if alias:
+                outputs.add(alias)
+            elif expr == "*" or _QUAL_STAR_RE.fullmatch(expr):
+                outputs.add("*")
+            elif _QUAL_COL_RE.fullmatch(expr) or _IDENT_RE.fullmatch(expr.strip('"')):
+                outputs.add(expr.rsplit(".", 1)[-1].strip('"').lower())
+            else:
+                return None
+        return outputs
+    return None
 
 
 def _parse_static_sql(cleaned: str) -> tuple[list[str], dict[str, list[str]], list[str]]:
@@ -392,16 +454,7 @@ def _parse_static_sql(cleaned: str) -> tuple[list[str], dict[str, list[str]], li
     for clause in _SELECT_SLICE_RE.findall(cleaned):
         clause_aliases: set[str] = set()
         for item in re.split(r",(?![^()]*\))", clause):
-            s = item.strip()
-            item_alias: str | None = None
-            if m := _EXPLICIT_ALIAS_RE.search(s):
-                item_alias = m.group(1).lower()
-                expr = s[: m.start()].strip()
-            elif (m := _IMPLICIT_ALIAS_RE.match(s)) and m.group(2).upper() not in _SQL_KW and not _NON_ALIAS_END_RE.search(m.group(1).strip()):
-                item_alias = m.group(2).lower()
-                expr = m.group(1).strip()
-            else:
-                expr = s
+            expr, item_alias = _select_item(item)
             stripped = _QUAL_COL_RE.sub(" ", _QUAL_STAR_RE.sub(" ", expr)).strip()
             if stripped and stripped != "*":
                 bare_cols.extend(
@@ -627,6 +680,31 @@ class _FactorFileAuditor:
         if data_freq_decl is not None and not self.class_has_out_freq:
             self._check_freq(data_freq_decl[0], data_freq_decl[1], is_output=True)
 
+    def _check_cte_projection(self, query: str, prefix: str, line: int) -> bool:
+        """Bind a single-source scalar query to its CTE's projected names."""
+        refs = _TABLE_REF_RE.findall(query)
+        if len(refs) != 1:
+            return False
+        name = refs[0][1]
+        outputs = _cte_output_columns(prefix, name)
+        if outputs is None:
+            return False
+        _, cols, _ = _parse_static_sql(query)
+        missing = [col for col in cols.get(qualify_table_name(name), []) if col.lower() not in outputs]
+        if not missing:
+            return True
+        sources, _, _ = _parse_static_sql(prefix)
+        if "*" in outputs and len(sources) != 1:
+            return False
+        for col in missing:
+            # Keep the existing source diagnostic for a field also missing there.
+            if len(sources) == 1 and ("*" in outputs or not self.cap.has_field(sources[0], col)):
+                self._check_table(sources[0], col, line)
+            else:
+                self.missing_fields[name].add(col)
+                self._add(line, "missing_data", f"missing CTE output {name}.{col}")
+        return True
+
     def _audit_call(
         self, call: ast.Call, consts: dict[str, Any], dyn: set[str], params: set[str],
         assigned_cols: set[str], passthrough: frozenset[str] = frozenset(),
@@ -645,8 +723,10 @@ class _FactorFileAuditor:
                 if scopes is None:
                     self._dyn(call.lineno, "unresolved SQL subquery or parentheses")
                     return
-                for scope in scopes:
-                    tables, cols, bare = _parse_static_sql(scope)
+                for scope, prefix in scopes:
+                    if prefix and self._check_cte_projection(scope, prefix, call.lineno):
+                        continue
+                    tables, cols, bare = _parse_static_sql(prefix + scope)
                     for tbl in tables:
                         for col in (cols.get(tbl) or [None]) if tbl in self.cap.tables else [None]:
                             self._check_table(tbl, col, call.lineno)

@@ -162,7 +162,9 @@ def _parse_utc_timestamps(series: pd.Series, *, timezone_name: str | None = None
         try:
             if isinstance(raw, str) and not raw.strip():
                 raise ContractValidationError("Empty timestamp encountered in snapshot date column")
-            ts = pd.Timestamp(raw)
+            if isinstance(raw, bool):
+                raise ContractValidationError("Boolean timestamp encountered in snapshot date column")
+            ts = pd.Timestamp(int(raw), tz="UTC") if isinstance(raw, Integral) else pd.Timestamp(raw)
             if pd.isna(ts):
                 raise ContractValidationError("Null timestamp encountered in snapshot date column")
             out.append(ts.tz_localize(timezone_name or "UTC").tz_convert("UTC") if ts.tzinfo is None else ts.tz_convert("UTC"))

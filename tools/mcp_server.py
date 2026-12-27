@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 from collections.abc import Callable, Sequence
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -192,6 +193,18 @@ def _remote_guard_error(config_path: Any = _UNSET) -> dict[str, Any] | None:
     return None
 
 
+def _wait_sec_error(wait_sec: int) -> dict[str, Any] | None:
+    if isinstance(wait_sec, (int, float)) and not isinstance(wait_sec, bool):
+        try:
+            if wait_sec >= 0 and math.isfinite(wait_sec):
+                return None
+        except OverflowError:
+            pass  # An integer outside the CLI float range is invalid too.
+    fix = "Check input paths, configuration and permissions, then run the command again."
+    result = _structured_error(2, "invalid_input", "--wait-sec must be a finite number >= 0", fix)
+    return {**result, "next_actions": [fix]}
+
+
 def _remote_cli_args(
     executor: Literal["local", "colab"], remote_dir: str | None, wait_sec: int,
 ) -> tuple[tuple[str, ...], dict[str, str | bool | int | None]]:
@@ -214,6 +227,8 @@ def run_single_factor_analysis(
     if executor == "colab":
         if (blocked := _remote_guard_error(config_path)) is not None:
             return blocked
+    if (error := _wait_sec_error(wait_sec)) is not None:
+        return error
     flags, remote_opts = _remote_cli_args(executor, remote_dir, wait_sec)
     return _run(
         "single-factor-analysis", *flags, config=config_path, output_dir=output_dir,
@@ -231,6 +246,8 @@ def run_time_series_analysis(
     if executor == "colab":
         if (blocked := _remote_guard_error(config_path)) is not None:
             return blocked
+    if (error := _wait_sec_error(wait_sec)) is not None:
+        return error
     diagnostics = "--diagnostics-report" if diagnostics_report else "--no-diagnostics-report"
     flags, remote_opts = _remote_cli_args(executor, remote_dir, wait_sec)
     return _run(
