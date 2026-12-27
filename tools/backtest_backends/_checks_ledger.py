@@ -1,7 +1,10 @@
 """Ledger-stage validation: position continuity, cashflows, funding, liquidations, and equity MTM."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 import math
 from pathlib import Path
 from typing import Any
@@ -10,7 +13,7 @@ import pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
 from tools.backtest_backends._checks_fills import _is_liq_fill
 from tools.backtest_backends._contract_specs import (
-    ImportCheckId, VerificationPolicy, _BarRow, _CheckFailed,
+    ImportCheckId, VerificationPolicy, _BarRow, _CausalBarIndex, _CheckFailed,
     _MARK_OHLC_RANGE_COLS, _VALID_CARRY_MODELS, _bar_avail_ns,
     _latest_causal_bar, _norm_date, _req, _req_finite_float,
 )
@@ -37,24 +40,31 @@ def _build_mark_bar_index(by_role: Mapping[str, list[tuple[str, Mapping[str, Any
     avail_vals = pd.to_datetime(df["available_at_utc"], utc=True, errors="coerce") if "available_at_utc" in cols else None
     _req(avail_vals is None or not avail_vals.isna().any(), E, "mark_and_index_bars contains null or unparseable available_at_utc")
     by_sess, by_inst = {}, {}
-    for i in range(len(df)):
-        inst, ts = str(df["instrument_id"].iat[i]).strip(), pd.Timestamp(ts_vals.iloc[i]).as_unit("ns")
-        start_ns = int(ts.value)
-        if end_vals is not None:
-            end_ns = int(pd.Timestamp(end_vals.iloc[i]).as_unit("ns").value)
+    starts = pd.DatetimeIndex(ts_vals).as_unit("ns").asi8
+    ends = pd.DatetimeIndex(end_vals).as_unit("ns").asi8 if end_vals is not None else None
+    available = pd.DatetimeIndex(avail_vals).as_unit("ns").asi8 if avail_vals is not None else None
+    declared = df[dcol].tolist() if dcol else None
+    prices = {c: df[c].tolist() for c in {close_col, low_col, high_col, open_col} if c}
+    owners: dict[int, str] = {}
+    for i, raw_inst in enumerate(df["instrument_id"].tolist()):
+        inst, start_ns = str(raw_inst).strip(), int(starts[i])
+        end_ns = int(ends[i]) if ends is not None else start_ns
+        if ends is not None:
             _req(end_ns > start_ns, E, f"mark_and_index_bars end_utc <= timestamp_utc for {inst}")
-        else:
-            end_ns = start_ns
-        avail_ns = max(end_ns, int(pd.Timestamp(avail_vals.iloc[i]).as_unit("ns").value)) if avail_vals is not None else end_ns
-        owner = cal.session_at(ts, view)
-        _req(owner is not None, E, f"mark_and_index_bars timestamp {ts} for {inst} outside declared calendar sessions")
-        sess_str = owner.session_date
-        if dcol and (decl_s := _norm_date(df[dcol].iat[i], "mark_and_index_bars.session_date")) is not None:
-            _req(decl_s == sess_str, E, f"mark_and_index_bars session_date {decl_s!r} disagrees with calendar owner {sess_str!r} for {inst} at {ts}")
-        c_px = _req_finite_float(df[close_col].iat[i], E, f"mark_and_index_bars.{close_col}", positive=True)
-        l_px = _req_finite_float(df[low_col].iat[i], E, f"mark_and_index_bars.{low_col}", positive=True) if pd.notna(df[low_col].iat[i]) else c_px
-        h_px = _req_finite_float(df[high_col].iat[i], E, f"mark_and_index_bars.{high_col}", positive=True) if pd.notna(df[high_col].iat[i]) else c_px
-        o_px = _req_finite_float(df[open_col].iat[i], E, f"mark_and_index_bars.{open_col}", positive=True) if (open_col and pd.notna(df[open_col].iat[i])) else c_px
+        avail_ns = max(end_ns, int(available[i])) if available is not None else end_ns
+        if start_ns not in owners:
+            ts = pd.Timestamp(start_ns, unit="ns", tz="UTC")
+            owner = cal.session_at(ts, view)
+            _req(owner is not None, E, f"mark_and_index_bars timestamp {ts} for {inst} outside declared calendar sessions")
+            owners[start_ns] = owner.session_date
+        sess_str = owners[start_ns]
+        if declared is not None and (decl_s := _norm_date(declared[i], "mark_and_index_bars.session_date")) is not None and decl_s != sess_str:
+            ts = pd.Timestamp(start_ns, unit="ns", tz="UTC")
+            raise _CheckFailed(E, f"mark_and_index_bars session_date {decl_s!r} disagrees with calendar owner {sess_str!r} for {inst} at {ts}")
+        c_px = _req_finite_float(prices[close_col][i], E, f"mark_and_index_bars.{close_col}", positive=True)
+        l_px = _req_finite_float(prices[low_col][i], E, f"mark_and_index_bars.{low_col}", positive=True) if low_col != close_col and pd.notna(prices[low_col][i]) else c_px
+        h_px = _req_finite_float(prices[high_col][i], E, f"mark_and_index_bars.{high_col}", positive=True) if high_col != close_col and pd.notna(prices[high_col][i]) else c_px
+        o_px = _req_finite_float(prices[open_col][i], E, f"mark_and_index_bars.{open_col}", positive=True) if open_col and pd.notna(prices[open_col][i]) else c_px
         bar = _BarRow(inst, start_ns, end_ns, sess_str, l_px, h_px, c_px, o_px, avail_ns)
         by_inst.setdefault(inst, []).append(bar)
         if (prev := by_sess.get((inst, sess_str))) is None or (bar.end_ns, bar.start_ns, _bar_avail_ns(bar)) >= (prev.end_ns, prev.start_ns, _bar_avail_ns(prev)):
@@ -205,6 +215,48 @@ def _close_exact(act: float, exp: float, rel_tol: float) -> bool:
     return math.isclose(act, 0.0, rel_tol=0.0, abs_tol=1e-15) if exp == 0.0 else (act != 0.0 and math.isclose(act, exp, rel_tol=rel_tol, abs_tol=4.0 * math.ulp(exp)))
 
 
+class _SessionIndex:
+    """Half-open calendar segments, including breaks between sessions."""
+
+    def __init__(self, segments: Mapping[str, list[tuple[int, int]]]) -> None:
+        self.segments = sorted((a, b, s) for s, spans in segments.items() for a, b in spans)
+        self.starts = [a for a, _, _ in self.segments]
+        self.sessions = [s for _, _, s in self.segments]
+        self.owners: dict[int, str | None] = {}
+
+    def owner(self, ts: int) -> str | None:
+        if ts not in self.owners:
+            i = bisect_right(self.starts, ts) - 1
+            self.owners[ts] = self.sessions[i] if i >= 0 and ts < self.segments[i][1] else None
+        return self.owners[ts]
+
+
+def _funding_positions(fills: Sequence[Mapping[str, Any]], calendar: _SessionIndex) -> dict[tuple[str, bool], tuple[list[int], list[float]]]:
+    # In-session, a fill counts after its timestamp OR from the first later session.
+    # In a calendar gap only the timestamp predicate applies.
+    events = defaultdict(list)
+    for f in fills:
+        cid, after, qty = f["instrument_id"], int(f["ts_ns"]) + 1, float(f["signed_qty"])
+        events[cid, False].append((after, qty))
+        if "session_date" in f:
+            i = bisect_right(calendar.sessions, f["session_date"])
+            if i < len(calendar.starts):
+                after = min(after, calendar.starts[i])
+        events[cid, True].append((after, qty))
+
+    positions = {}
+    for key, changes in events.items():
+        times, prefix = [], [0.]
+        total = Fraction()
+        for ts, qty in sorted(changes):
+            # Round once per prefix as in math.fsum, even after large offsetting fills.
+            total += Fraction(qty)
+            times.append(ts)
+            prefix.append(float(total))
+        positions[key] = times, prefix
+    return positions
+
+
 def _check_funding_cashflows(
     tables_by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]], snap_dir: Path,
     matched_fills: Sequence[Mapping[str, Any]], cashflows_by_sess: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -230,29 +282,37 @@ def _check_funding_cashflows(
         if "available_at_utc" in cols:
             _req(not (av_vals := pd.to_datetime(df["available_at_utc"], utc=True, errors="coerce")).isna().any(), E, "funding_rates invalid available_at_utc")
             av_arr = pd.DatetimeIndex(av_vals).as_unit("ns").asi8
-        for i in range(len(df)):
-            cid, t_ns = str(df["instrument_id"].iat[i]).strip(), int(ts_arr[i])
-            rate, av_ns = _req_finite_float(df["funding_rate"].iat[i], E, "funding_rates.funding_rate"), (int(av_arr[i]) if av_arr is not None else t_ns)
+        rate_values = df["funding_rate"].tolist()
+        for i, inst in enumerate(df["instrument_id"].tolist()):
+            cid, t_ns = str(inst).strip(), int(ts_arr[i])
+            rate, av_ns = _req_finite_float(rate_values[i], E, "funding_rates.funding_rate"), (int(av_arr[i]) if av_arr is not None else t_ns)
             if (prev := rates.get((cid, t_ns))) is not None:
                 _req(math.isclose(prev[0], rate, rel_tol=0.0, abs_tol=1e-15), E, f"Conflicting duplicate funding_rate for ({cid}, {t_ns})")
                 rates[(cid, t_ns)] = (rate, max(prev[1], av_ns))
             else: rates[(cid, t_ns)] = (rate, av_ns)
-    bounds = [(a, b) for segs in sess_segs.values() for a, b in segs]
-    win_lo, win_hi = (min(a for a, _ in bounds), max(b for _, b in bounds)) if bounds else (None, None)
+    calendar = _SessionIndex(sess_segs)
+    positions = _funding_positions(matched_fills, calendar)
+    prices: dict[str, _CausalBarIndex] = {}
     expected_funding: dict[tuple[str, int], float] = {}
     funding_schedule: list[tuple[str, int, str]] = []
     for (cid, t_ns), (rate, av_ns) in rates.items():
-        if (win_lo is not None and not (win_lo <= t_ns < win_hi)) or (funding_settlement_hours is not None and not funding_settlement_hour_matches(t_ns, funding_settlement_hours)): continue
-        t_sess = next((s for s, segs in sess_segs.items() if any(a <= t_ns < b for a, b in segs)), None)
+        if calendar.segments and not (calendar.starts[0] <= t_ns < calendar.segments[-1][1]):
+            continue
+        if funding_settlement_hours is not None and not funding_settlement_hour_matches(t_ns, funding_settlement_hours):
+            continue
+        t_sess = calendar.owner(t_ns)
         if t_sess is not None:
             funding_schedule.append((cid, t_ns, t_sess))
-        q_pre = math.fsum(
-            f["signed_qty"] for f in matched_fills
-            if f["instrument_id"] == cid and ((t_sess is not None and "session_date" in f and f["session_date"] < t_sess) or int(f["ts_ns"]) < t_ns)
-        )
+        position = positions.get((cid, t_sess is not None))
+        if position is None:
+            continue
+        times, prefix = position
+        q_pre = prefix[bisect_right(times, t_ns)]
         if abs(q_pre) <= qty_eps: continue
         _req(av_ns <= t_ns, E, f"Funding rate for ({cid}, {t_ns}): available_at_utc {av_ns} > settlement {t_ns}")
-        mbar = _latest_causal_bar(price_by_inst.get(cid, ()), t_ns)
+        if cid not in prices:
+            prices[cid] = _CausalBarIndex(price_by_inst.get(cid, ()))
+        mbar = _latest_causal_bar(prices[cid], t_ns)
         _req(mbar is not None, E, f"Missing causal price bar for funding settlement ({cid}, {t_ns})")
         expected_funding[(cid, t_ns)] = -q_pre * mbar.close * _req_finite_float(multipliers.get(cid), E, f"multipliers[{cid!r}]", positive=True) * rate
     seen_cf: set[tuple[str, int]] = set()
@@ -347,37 +407,45 @@ def _check_mark_liquidations(
         return v_str
 
     # Bucket fills, cashflows, trusted funding clock, and causal mark bar deliveries per (session, ts_ns).
+    ts_by_sess: dict[str, set[int]] = defaultdict(set)
     fills_by_s_t: dict[tuple[str, int], list[dict[str, Any]]] = {}
     liq_fills_by_s: dict[str, list[tuple[str, int]]] = {}
     for f in matched_fills:
         key = (str(f["session_date"]), int(f["ts_ns"]))
         fills_by_s_t.setdefault(key, []).append(f)
+        ts_by_sess[key[0]].add(key[1])
         if _is_liq_fill(f):
             liq_fills_by_s.setdefault(key[0], []).append((str(f["instrument_id"]), key[1]))
     cfs_by_s_t: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
     for s_d, rows in cashflows_by_sess.items():
         for c in rows:
             cfs_by_s_t.setdefault((s_d, int(c["ts_ns"])), []).append(c)
+            ts_by_sess[s_d].add(int(c["ts_ns"]))
     sched_fund_by_s_t: dict[tuple[str, int], set[str]] = {}
     for f_cid, f_ts, f_s in (funding_schedule or ()):
         if f_s in expected_set:
             sched_fund_by_s_t.setdefault((f_s, int(f_ts)), set()).add(str(f_cid))
+            ts_by_sess[f_s].add(int(f_ts))
     marks_by_s_t: dict[tuple[str, int], list[_BarRow]] = {}
-    sess_end_list = [(s, sess_segs[s][-1][1]) for s in expected_sessions if sess_segs and s in sess_segs and sess_segs[s]]
+    spans = {s: sess_segs[s] for s in expected_sessions if sess_segs and sess_segs.get(s)}
+    calendar = _SessionIndex(spans)
+    sess_end_ts = [segs[-1][1] for segs in spans.values()]
+    sess_names = list(spans)
     for blist in mark_by_inst.values():
         for b in blist:
             av = _bar_avail_ns(b)
-            if sess_end_list:
-                if av > sess_end_list[-1][1]:
+            if sess_end_ts:
+                if av > sess_end_ts[-1]:
                     continue
                 if b.start_ns < av:
-                    target_s = next((s for s, end_b in sess_end_list if av <= end_b), None)
+                    target_s = sess_names[bisect_left(sess_end_ts, av)]
                 else:
-                    target_s = next((s for s in expected_sessions if s in (sess_segs or {}) and any(a <= av < e for a, e in sess_segs[s])), None) or (b.session_date if b.session_date in expected_set else None)
+                    target_s = calendar.owner(av) or (b.session_date if b.session_date in expected_set else None)
             else:
                 target_s = b.session_date if b.session_date in expected_set else None
             if target_s is not None:
                 marks_by_s_t.setdefault((target_s, av), []).append(b)
+                ts_by_sess[target_s].add(av)
 
     qty: dict[str, float] = {}
     avg_e: dict[str, float] = {}
@@ -422,13 +490,7 @@ def _check_mark_liquidations(
         return b.close
 
     for s in expected_sessions:
-        ts_list = sorted({
-            *(t for ss, t in fills_by_s_t if ss == s),
-            *(t for ss, t in cfs_by_s_t if ss == s),
-            *(t for ss, t in marks_by_s_t if ss == s),
-            *(t for ss, t in sched_fund_by_s_t if ss == s),
-        })
-        for ts_ns in ts_list:
+        for ts_ns in sorted(ts_by_sess.get(s, ())):
             # 1. Causal mark updates becoming visible at (s, ts_ns)
             fresh: set[str] = set()
             for b in sorted(marks_by_s_t.get((s, ts_ns), ()), key=lambda x: (x.end_ns, x.start_ns, _bar_avail_ns(x))):
@@ -638,18 +700,23 @@ def _check_bar_close_liquidations(
         assert v_str is not None
         return v_str
 
+    ts_by_sess: dict[str, set[int]] = defaultdict(set)
     fills_by_s_t: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
     for f in matched_fills:
-        fills_by_s_t.setdefault((str(f["session_date"]), int(f["ts_ns"])), []).append(f)
+        key = (str(f["session_date"]), int(f["ts_ns"]))
+        fills_by_s_t.setdefault(key, []).append(f)
+        ts_by_sess[key[0]].add(key[1])
     cfs_by_s_t: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
     for s_d, rows in cashflows_by_sess.items():
         for c in rows:
             cfs_by_s_t.setdefault((s_d, int(c["ts_ns"])), []).append(c)
+            ts_by_sess[s_d].add(int(c["ts_ns"]))
     closes_by_s_t: dict[tuple[str, int], list[_BarRow]] = {}
     for blist in bars_by_inst.values():
         for b in blist:
             if b.session_date in expected_set and math.isfinite(b.close):
                 closes_by_s_t.setdefault((b.session_date, b.end_ns), []).append(b)
+                ts_by_sess[b.session_date].add(b.end_ns)
 
     qty: dict[str, float] = {}
     avg_e: dict[str, float] = {}
@@ -676,12 +743,7 @@ def _check_bar_close_liquidations(
             qty[inst] = nq
 
     for s in expected_sessions:
-        ts_list = sorted({
-            *(t for ss, t in fills_by_s_t if ss == s),
-            *(t for ss, t in cfs_by_s_t if ss == s),
-            *(t for ss, t in closes_by_s_t if ss == s),
-        })
-        for ts_ns in ts_list:
+        for ts_ns in sorted(ts_by_sess.get(s, ())):
             closed_cids: set[str] = set()
             for b in closes_by_s_t.get((s, ts_ns), ()):
                 last_close[b.instrument_id] = b.close
@@ -780,6 +842,7 @@ def _check_equity_mtm(
     recomputed_eod: dict[str, float] = {}
     daily_net_pnl: dict[str, float] = {}
     cum_pnls: list[float] = []
+    marks: dict[str, _CausalBarIndex] = {}
     for s in sessions:
         s_fills, gross_pnl = fills_by_sess.get(s, []), 0.0
         end_pos = pos_by_sess.get(s, {})
@@ -787,7 +850,9 @@ def _check_equity_mtm(
 
         def _mark_or_fallback(inst: str, kind: str) -> float:
             if price_source_label != "close" and mark_by_inst is not None and s in eod_ts_ns:
-                bar = _latest_causal_bar(mark_by_inst.get(inst, ()), eod_ts_ns[s], session_date=s)
+                if inst not in marks:
+                    marks[inst] = _CausalBarIndex(mark_by_inst.get(inst, ()))
+                bar = _latest_causal_bar(marks[inst], eod_ts_ns[s], session_date=s)
             else:
                 bar = by_sess_bar.get((inst, s))
             if bar is not None and math.isfinite(bar.close):

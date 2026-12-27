@@ -3807,3 +3807,178 @@ def test_nere3290_c4_c5_bundle_parse_iso_date_and_bound_contract(raw: str, expec
         errs: list[str] = []
         assert _check_date_bound(bad, date(2026, 1, 10), "tag", "bad_field", errs) is False
         assert errs and errs[0].startswith("invalid_date:")
+
+
+def test_causal_index_matches_visible_prefix_and_ignores_future_prices() -> None:
+    import math
+    from random import Random
+    from tools.backtest_backends._contract_specs import _CausalBarIndex, _latest_causal_bar
+
+    rng = Random(3398)
+    for _ in range(20):
+        bars = [
+            _BarRow("A", start, end, day, 1., 2., close, avail_ns=av)
+            for start, end, day, close, av in [
+                (1, 4, _S0, 1., 12), (3, 6, _S0, 2., 6), (4, 6, _S0, 3., 6),
+                (4, 6, _S0, 4., 8), (4, 6, _S0, 5., 8), (7, 9, _S0, math.nan, 10),
+                (10, 11, _S1, 6., 15), (12, 13, _S1, 7., None),
+            ]
+        ]
+        rng.shuffle(bars)
+        index = _CausalBarIndex(bars)
+        for t in range(-1, 21):
+            visible = [b for b in bars if (b.avail_ns if b.avail_ns is not None else b.end_ns) <= t]
+            changed = _CausalBarIndex([b if b in visible else replace(b, close=1e12) for b in bars])
+            for day in (None, _S0, _S1, _S2):
+                for finite in (False, True):
+                    kw = dict(session_date=day, require_finite_close=finite)
+                    expected = _latest_causal_bar(visible, t, **kw)
+                    assert _latest_causal_bar(index, t, **kw) is expected
+                    assert _latest_causal_bar(changed, t, **kw) is expected
+
+
+def test_funding_prefix_midnight_close_and_same_ns_entry(tmp_path: Path) -> None:
+    import math
+
+    midnight = pd.Timestamp("2026-01-02T00:00:00Z")
+    t, d0, d1 = midnight.value, "2026-01-01", "2026-01-02"
+    times = [t - 1, t, t + 1, t + 1_000_000_001]
+    fills = [
+        dict(instrument_id="A", session_date=s, ts_ns=ts, signed_qty=q, fill_kind=kind)
+        for s, ts, q, kind in [
+            (d0, t - 4, 1e16, "regular"), (d0, t - 3, 3., "regular"),
+            (d0, t - 2, -1e16, "regular"), (d0, t, -2., "liquidation_close"),
+            (d1, t, 5., "regular"), (d1, t + 1_000_000_000, 7., "regular"),
+        ]
+    ]
+    segments = {d0: [(t - 10, t)], d1: [(t, t + 2_000_000_000)]}
+    path = tmp_path / "funding.parquet"
+    pd.DataFrame(dict(instrument_id="A", timestamp_utc=pd.to_datetime(times, utc=True), funding_rate=.01)).to_parquet(path)
+    rows = {d0: [], d1: []}
+    for ts in times:
+        day = d0 if ts < t else d1
+        q = math.fsum(f["signed_qty"] for f in fills if f["session_date"] < day or f["ts_ns"] < ts)
+        rows[day].append(dict(instrument_id="A", ts_ns=ts, kind="funding", cashflow_id=str(ts), base_amount=-q))
+    assert [c["base_amount"] for cs in rows.values() for c in cs] == [-3., -1., -6., -13.]
+
+    def check():
+        return importer_mod._check_funding_cashflows(
+            {"funding_rates": [("rates", {"relpath": path.name})]}, tmp_path, fills[::-1], rows,
+            {"A": [_BarRow("A", t - 6, t - 5, d0, 100., 100., 100.)]}, segments,
+            multipliers={"A": 1.}, equity_atol=1e-9, equity_rtol=1e-9, qty_eps=1e-9, valuation_price_source="mark_price",
+        )
+
+    assert check() == [("A", ts, d0 if ts < t else d1) for ts in times]
+    rows[d1][0]["base_amount"] = -6.
+    with pytest.raises(importer_mod._CheckFailed, match="expected=-1"):
+        check()
+    rows[d1].pop(0)
+    with pytest.raises(importer_mod._CheckFailed, match="Missing required funding"):
+        check()
+
+
+@pytest.mark.parametrize(("start", "av", "owner"), [(5, 10, _S0), (5, 11, _S1), (5, 21, None), (10, 10, _S1)])
+def test_mark_liquidation_delivery_clock(start: int, av: int, owner: str | None) -> None:
+    fill = dict(instrument_id="A", session_date=_S0, ts_ns=1, signed_qty=1., price=100., multiplier=1., fee=0.)
+    bar = _BarRow("A", start, 10, _S0, 1., 1., 1., avail_ns=av)
+
+    def check():
+        importer_mod._check_mark_liquidations(
+            [fill], {}, {}, {}, {}, {"A": [bar]}, expected_sessions=[_S0, _S1],
+            initial_capital=10., multipliers={"A": 1.}, maintenance_margin_rates={"A": .05},
+            equity_atol=1e-9, qty_eps=1e-9, sess_segs={_S0: [(0, 10)], _S1: [(10, 20)]},
+        )
+
+    if owner is None:
+        check()
+    else:
+        with pytest.raises(importer_mod._CheckFailed, match=f"Missing required cross liquidation .* on {owner} at {av}:"):
+            check()
+
+
+def test_ledger_index_throughput(tmp_path: Path) -> None:
+    """Exercise the real mark, funding and liquidation loops on one continuously held instrument."""
+    from time import perf_counter
+
+    times = pd.date_range("2025-01-01", periods=20_000, freq="864s", tz="UTC")
+    days = times[::100].strftime("%Y-%m-%d").tolist()
+    cal = SessionCalendar("UTC_24X7", days[0], days[-1])
+    edges = times.as_unit("ns").asi8.tolist()
+    segments = {s: [(edges[i * 100], edges[i * 100] + pd.Timedelta(days=1).value)] for i, s in enumerate(days)}
+    pd.DataFrame(dict(instrument_id="A", timestamp_utc=times, mark_close=100.)).to_parquet(tmp_path / "marks.parquet")
+    pd.DataFrame(dict(instrument_id="A", timestamp_utc=times[1::2], funding_rate=.01)).to_parquet(tmp_path / "rates.parquet")
+    roles = {"mark_and_index_bars": [("marks", {"relpath": "marks.parquet"})], "funding_rates": [("rates", {"relpath": "rates.parquet"})]}
+    fills = [
+        dict(instrument_id="A", session_date=days[i // 100], ts_ns=edges[i], signed_qty=1., price=100., multiplier=1., fee=0.)
+        for i in range(0, len(times), 40)
+    ]
+    flows = {
+        s: [dict(instrument_id="A", ts_ns=edges[i], kind="funding", cashflow_id=str(i), base_amount=-(1 + i // 40))
+            for i in range(j * 100 + 1, (j + 1) * 100, 2)]
+        for j, s in enumerate(days)
+    }
+    kw = dict(multipliers={"A": 1.}, equity_atol=1e-9, qty_eps=1e-9)
+    start = perf_counter()
+    by_day, bars = importer_mod._build_mark_bar_index(roles, tmp_path, cal=cal, view="ETH")
+    schedule = importer_mod._check_funding_cashflows(
+        roles, tmp_path, fills, flows, bars, segments, equity_rtol=1e-9, valuation_price_source="mark_price", **kw,
+    )
+    importer_mod._check_mark_liquidations(
+        fills, flows, {}, {}, by_day, bars, expected_sessions=days, initial_capital=1e7,
+        maintenance_margin_rates={"A": .05}, sess_segs=segments, funding_schedule=schedule, **kw,
+    )
+    elapsed = perf_counter() - start
+    assert len(by_day) == 200 and len(bars["A"]) == 20_000
+    assert schedule == [("A", edges[i], days[i // 100]) for i in range(1, len(times), 2)]
+    assert elapsed < 1.5, f"Ledger verification took {elapsed:.6f}s"
+
+
+@pytest.mark.parametrize("case", ["us", "text", "null", "nat", "duplicate", "nonfinite", "bool_seq"])
+def test_l2_column_clocks_and_level_validation(tmp_path: Path, case: str) -> None:
+    t = pd.Timestamp("2026-01-02T00:00:00.123456Z")
+    av = t + pd.Timedelta(1, "ns")
+    ts = pa.array([t, t], type=pa.timestamp("us", tz="UTC"))
+    data = dict(
+        instrument_id=["A", "A"], timestamp_utc=ts, available_at_utc=pa.array([av, av], type=pa.timestamp("ns", tz="UTC")),
+        side=["bid", "ask"], price=[99., 101.], size=[1., 1.], sequence=[1, 1], level=[0, 0],
+    )
+    if case == "text":
+        data["timestamp_utc"] = [t.isoformat()] * 2
+    elif case == "null":
+        data["available_at_utc"] = pa.array([av, None], type=pa.timestamp("ns", tz="UTC"))
+    elif case == "nat":
+        data["timestamp_utc"] = pa.array([pd.NaT.value, t.value], type=pa.timestamp("ns"))
+    elif case == "duplicate":
+        data["side"] = ["bid", "bid"]
+    elif case == "nonfinite":
+        data["price"][0] = float("inf")
+    elif case == "bool_seq":
+        data["sequence"] = [True, True]
+    path = tmp_path / "book.parquet"
+    pq.write_table(pa.table(data), path)
+    if case not in ("us", "text"):
+        with pytest.raises(importer_mod._CheckFailed, match="orderbook_l2"):
+            importer_mod.L2OrderbookStream(path, err_cls=importer_mod._l2_err).advance_to(av.value)
+        return
+    book = importer_mod.L2OrderbookStream(path)
+    book.advance_to(av.value - 1)
+    assert book.top_of_book_with_ts("A") == (None, None, None)
+    book.advance_to(av.value)
+    assert book.top_of_book_with_ts("A") == (99., 101., t.value)
+
+
+@pytest.mark.parametrize("field", ["mark_close", "funding_rate"])
+def test_ledger_rejects_duration_as_numeric_value(tmp_path: Path, field: str) -> None:
+    ts = pd.Timestamp("2026-01-02T00:00:00Z")
+    path = tmp_path / "duration.parquet"
+    pd.DataFrame({"instrument_id": ["A"], "timestamp_utc": [ts], field: [pd.Timedelta(1, "ns")]}).to_parquet(path)
+    entries = [("aux", {"relpath": path.name})]
+    with pytest.raises(importer_mod._CheckFailed, match=f"{field}: expected numeric"):
+        if field == "mark_close":
+            cal = SessionCalendar("UTC_24X7", "2026-01-01", "2026-01-03")
+            importer_mod._build_mark_bar_index({"mark_and_index_bars": entries}, tmp_path, cal=cal, view="ETH")
+        else:
+            importer_mod._check_funding_cashflows(
+                {"funding_rates": entries}, tmp_path, [], {}, {}, {}, multipliers={},
+                equity_atol=1e-9, equity_rtol=1e-9, qty_eps=1e-9, valuation_price_source="mark_price",
+            )
