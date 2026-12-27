@@ -3982,3 +3982,70 @@ def test_ledger_rejects_duration_as_numeric_value(tmp_path: Path, field: str) ->
                 {"funding_rates": entries}, tmp_path, [], {}, {}, {}, multipliers={},
                 equity_atol=1e-9, equity_rtol=1e-9, qty_eps=1e-9, valuation_price_source="mark_price",
             )
+
+
+@pytest.mark.parametrize("interleaved_fills", [False, True])
+def test_funding_excludes_future_fill_in_resumed_session(tmp_path: Path, interleaved_fills: bool) -> None:
+    d0, d1 = "2026-01-01", "2026-01-02"
+    segments = {d0: [(0, 5), (20, 30)], d1: [(10, 15)]}
+    fills = [dict(instrument_id="A", session_date=d0, ts_ns=22, signed_qty=1.)]
+    times, flows = [21], {}
+    if interleaved_fills:
+        fills.extend([
+            dict(instrument_id="A", session_date=d0, ts_ns=1, signed_qty=4.),
+            dict(instrument_id="A", session_date=d1, ts_ns=11, signed_qty=2.),
+        ])
+        # During D1 both D0 fills count by date. In the resumed D0 segment
+        # only the time predicate applies, including the earlier D1 trade.
+        times = [10, 11, 12, 21, 22, 23]
+        flows = {d0: [], d1: []}
+        for t, q in zip(times, [5., 5., 7., 6., 6., 7.], strict=True):
+            flows[d1 if t < 15 else d0].append(
+                dict(instrument_id="A", ts_ns=t, kind="funding", cashflow_id=str(t), base_amount=-q)
+            )
+    pd.DataFrame(dict(instrument_id="A", timestamp_utc=pd.to_datetime(times, utc=True),
+                      funding_rate=.01)).to_parquet(tmp_path / "rates.parquet")
+    schedule = importer_mod._check_funding_cashflows(
+        {"funding_rates": [("rates", {"relpath": "rates.parquet"})]}, tmp_path, fills, flows,
+        {"A": [_BarRow("A", t, t, d0, 100., 100., 100.) for t in (1, 20)]}, segments,
+        multipliers={"A": 1.}, equity_atol=1e-9, equity_rtol=1e-9, qty_eps=1e-9,
+        valuation_price_source="mark_price",
+    )
+    assert schedule == [("A", t, d1 if t < 15 else d0) for t in times]
+
+
+@pytest.mark.parametrize("av", [21, 30])
+def test_mark_liquidation_uses_first_eligible_session_end(av: int) -> None:
+    d0, d1, d2 = "2026-01-01", "2026-01-02", "2026-01-03"
+    segments = {d0: [(0, 5), (20, 30)], d1: [(10, 15)], d2: [(40, 50)]}
+    fill = dict(instrument_id="A", session_date=d0, multiplier=1., fee=0.)
+    fills = [dict(fill, ts_ns=1, signed_qty=1., price=100.),
+             dict(fill, ts_ns=min(av + 1, 30), signed_qty=-1., price=1.)]
+    marks = {"A": [_BarRow("A", 20, 21, d0, 1., 1., 1., avail_ns=av)]}
+    with pytest.raises(importer_mod._CheckFailed, match=f"Missing required cross liquidation .* on {d0} at {av}:"):
+        importer_mod._check_mark_liquidations(
+            fills, {}, {}, {}, {}, marks, expected_sessions=list(segments), initial_capital=10.,
+            multipliers={"A": 1.}, maintenance_margin_rates={"A": .05},
+            equity_atol=1e-9, qty_eps=1e-9, sess_segs=segments,
+        )
+
+
+@pytest.mark.parametrize("clock", ["timestamp_utc", "available_at_utc"])
+def test_l2_later_invalid_clock_does_not_mask_valid_prefix(tmp_path: Path, clock: str) -> None:
+    n, path = 1025, tmp_path / "books.parquet"
+    dtype = pa.timestamp("ns", tz="UTC")
+    data = dict(
+        instrument_id=["A"] * n, sequence=list(range(n)),
+        timestamp_utc=pa.array(range(n), type=dtype),
+        bid_prices=[[99.]] * n, bid_sizes=[[1.]] * n,
+        ask_prices=[[101.]] * n, ask_sizes=[[1.]] * n,
+    )
+    data[clock] = pa.array(list(range(n - 1)) + [None], type=dtype)
+    pq.write_table(pa.table(data), path)
+    stream = importer_mod.L2OrderbookStream(path)
+    stream.advance_to(0)
+    assert stream.top_of_book_with_ts("A") == (99., 101., 0)
+    stream.advance_to(1022)
+    assert stream.top_of_book_with_ts("A") == (99., 101., 1022)
+    with pytest.raises(ValueError, match=f"invalid {clock}"):
+        stream.validate_remaining()

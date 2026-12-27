@@ -188,22 +188,20 @@ class L2OrderbookStream:
                 if (ns == pd.NaT.value).any():
                     raise self._err(f"orderbook_l2 invalid {name}")
                 return ns
-            # The legacy text parser infers a format per 1024 rows.
-            chunks = []
-            for offset in range(0, len(col), 1024):
-                parsed = pd.to_datetime(col.slice(offset, 1024).to_pandas(), utc=True, errors="coerce")
-                if parsed.isna().any():
-                    raise self._err(f"orderbook_l2 invalid {name}")
-                chunks.append(pd.DatetimeIndex(parsed).as_unit("ns").asi8)
-            return np.concatenate(chunks)
+            parsed = pd.to_datetime(col.to_pandas(), utc=True, errors="coerce")
+            if parsed.isna().any():
+                raise self._err(f"orderbook_l2 invalid {name}")
+            return pd.DatetimeIndex(parsed).as_unit("ns").asi8
 
         fields = ("bid_prices", "bid_sizes", "ask_prices", "ask_sizes") if wide else ("side", "price", "size")
         if has_lvl and not wide:
             fields += ("level",)
         active: dict[str, list[Any]] = {}
-        for batch in pf.iter_batches(batch_size=65536):
-            if not batch.num_rows:
-                continue
+        # Keep the original validation horizon: a bad future clock must not
+        # mask earlier snapshots. Arrow slices share the large read buffer.
+        batches = (chunk.slice(offset, 1024) for chunk in pf.iter_batches(batch_size=65536)
+                   for offset in range(0, chunk.num_rows, 1024))
+        for batch in batches:
             ts_arr = clock(batch, "timestamp_utc")
             av_arr = clock(batch, "available_at_utc") if has_av else None
             df = batch.select(["instrument_id", seq_col, *fields]).to_pandas()

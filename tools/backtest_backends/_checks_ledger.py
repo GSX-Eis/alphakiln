@@ -5,6 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
+from itertools import accumulate
 import math
 from pathlib import Path
 from typing import Any
@@ -231,30 +232,49 @@ class _SessionIndex:
         return self.owners[ts]
 
 
-def _funding_positions(fills: Sequence[Mapping[str, Any]], calendar: _SessionIndex) -> dict[tuple[str, bool], tuple[list[int], list[float]]]:
-    # In-session, a fill counts after its timestamp OR from the first later session.
-    # In a calendar gap only the timestamp predicate applies.
-    events = defaultdict(list)
-    for f in fills:
-        cid, after, qty = f["instrument_id"], int(f["ts_ns"]) + 1, float(f["signed_qty"])
-        events[cid, False].append((after, qty))
-        if "session_date" in f:
-            i = bisect_right(calendar.sessions, f["session_date"])
-            if i < len(calendar.starts):
-                after = min(after, calendar.starts[i])
-        events[cid, True].append((after, qty))
+class _FundingPositions:
+    """Index the union of strictly earlier timestamps and strictly earlier sessions."""
 
-    positions = {}
-    for key, changes in events.items():
-        times, prefix = [], [0.]
-        total = Fraction()
-        for ts, qty in sorted(changes):
-            # Round once per prefix as in math.fsum, even after large offsetting fills.
-            total += Fraction(qty)
-            times.append(ts)
-            prefix.append(float(total))
-        positions[key] = times, prefix
-    return positions
+    def __init__(self, fills: Sequence[Mapping[str, Any]]) -> None:
+        rows = sorted(fills, key=lambda f: (int(f["ts_ns"]), f.get("session_date", "")))
+        self.times = [int(f["ts_ns"]) for f in rows]
+        quantities = [Fraction(float(f["signed_qty"])) for f in rows]
+        self.prefix = list(accumulate(quantities, initial=Fraction()))
+        self.days = [f["session_date"] for f in rows if "session_date" in f]
+        self.ordered = len(self.days) == len(rows) and self.days == sorted(self.days)
+        if self.ordered:
+            return
+
+        # Interleaved sessions need a two-dimensional query. Each Fenwick node
+        # covers a range of session labels and stores its own time prefix sums.
+        self.days = sorted(set(self.days))
+        self.blocks: dict[int, list[tuple[int, Fraction]]] = defaultdict(list)
+        for f, ts, qty in zip(rows, self.times, quantities):
+            if "session_date" not in f:
+                continue
+            i = bisect_left(self.days, f["session_date"]) + 1
+            while i <= len(self.days):
+                block = self.blocks[i]
+                block.append((ts, block[-1][1] + qty if block else qty))
+                i += i & -i
+
+    def before(self, ts: int, session: str | None) -> float:
+        count = bisect_left(self.times, ts)
+        if session is None:
+            return float(self.prefix[count])
+        i = bisect_left(self.days, session)
+        if self.ordered:
+            # The union of two prefixes is the longer prefix.
+            return float(self.prefix[max(count, i)])
+
+        total = self.prefix[count]
+        while i:
+            # Add only earlier-session fills not already included by time.
+            block = self.blocks[i]
+            j = bisect_left(block, (ts,))
+            total += block[-1][1] - (block[j - 1][1] if j else 0)
+            i -= i & -i
+        return float(total)
 
 
 def _check_funding_cashflows(
@@ -291,7 +311,10 @@ def _check_funding_cashflows(
                 rates[(cid, t_ns)] = (rate, max(prev[1], av_ns))
             else: rates[(cid, t_ns)] = (rate, av_ns)
     calendar = _SessionIndex(sess_segs)
-    positions = _funding_positions(matched_fills, calendar)
+    fills_by_inst = defaultdict(list)
+    for f in matched_fills:
+        fills_by_inst[f["instrument_id"]].append(f)
+    positions = {cid: _FundingPositions(rows) for cid, rows in fills_by_inst.items()}
     prices: dict[str, _CausalBarIndex] = {}
     expected_funding: dict[tuple[str, int], float] = {}
     funding_schedule: list[tuple[str, int, str]] = []
@@ -303,11 +326,10 @@ def _check_funding_cashflows(
         t_sess = calendar.owner(t_ns)
         if t_sess is not None:
             funding_schedule.append((cid, t_ns, t_sess))
-        position = positions.get((cid, t_sess is not None))
+        position = positions.get(cid)
         if position is None:
             continue
-        times, prefix = position
-        q_pre = prefix[bisect_right(times, t_ns)]
+        q_pre = position.before(t_ns, t_sess)
         if abs(q_pre) <= qty_eps: continue
         _req(av_ns <= t_ns, E, f"Funding rate for ({cid}, {t_ns}): available_at_utc {av_ns} > settlement {t_ns}")
         if cid not in prices:
@@ -429,13 +451,16 @@ def _check_mark_liquidations(
     marks_by_s_t: dict[tuple[str, int], list[_BarRow]] = {}
     spans = {s: sess_segs[s] for s in expected_sessions if sess_segs and sess_segs.get(s)}
     calendar = _SessionIndex(spans)
-    sess_end_ts = [segs[-1][1] for segs in spans.values()]
     sess_names = list(spans)
+    # The first prefix maximum reaching av is the first eligible session in
+    # replay order, even when an earlier session resumes after a later one.
+    ends = [segs[-1][1] for segs in spans.values()]
+    sess_end_ts = list(accumulate(ends, max))
     for blist in mark_by_inst.values():
         for b in blist:
             av = _bar_avail_ns(b)
             if sess_end_ts:
-                if av > sess_end_ts[-1]:
+                if av > ends[-1]:
                     continue
                 if b.start_ns < av:
                     target_s = sess_names[bisect_left(sess_end_ts, av)]
