@@ -223,6 +223,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         result.error["message"] = msg
         return runner._complete_result(result, json_out=getattr(args, "json_out", ""))
 
+    if params.no_cache:
+        command.append("--no-cache")
     if params.fake_result:
         common.pop("artifacts")  # The fake runner builds its own summary artifact.
         return runner._fake_result(**common, fake_result=params.fake_result, json_out=params.json_out)
@@ -339,6 +341,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                         factor,
                         n_truncations=params.n_truncations,
                         n_pit_samples=params.n_pit_samples,
+                        use_cache=not params.no_cache,
                         seed=params.seed,
                         on_failure=params.on_failure,
                         apply_to_factor=True,

@@ -4100,18 +4100,24 @@ def test_nere3413_i5_incomplete_reference_gate(model: str, count: int) -> None:
     )
 
 
-@pytest.mark.parametrize("backend", [BackendId.NAUTILUS, BackendId.CRYPTO_PERP_NATIVE])
-def test_split_bar_close_import_by_backend(tmp_path: Path, backend: BackendId) -> None:
+@pytest.mark.parametrize("backend,quantities,error", [
+    (BackendId.NAUTILUS, (2., 2.), None),
+    (BackendId.CRYPTO_PERP_NATIVE, (2., 2.), "no unique signal batch"),
+    (BackendId.CRYPTO_PERP_NATIVE, (4.,), None),
+    (BackendId.CRYPTO_PERP_NATIVE, (5.,), "inconsistent with signal batch"),
+    (BackendId.CRYPTO_PERP_NATIVE, (3.5,), "inconsistent with signal batch"),
+])
+def test_split_bar_close_import_by_backend(tmp_path: Path, backend: BackendId, quantities, error) -> None:
     day, cid = "2026-03-10", "BTCUSDT.BINANCE"
     env = _build_crypto_4h_env(tmp_path, days=(day,), instruments=(cid,), signal_rows=[
-        dict(timestamp_utc=f"{day}T00:00:00Z", session_id=day, instrument_id=cid, target_weight=.04),
+        dict(timestamp_utc=f"{day}T00:00:00Z", session_id=day, instrument_id=cid, target_weight=.049),
     ])
     fills = [dict(fill_id=f"f-{i}", timestamp_utc=pd.Timestamp(f"{day}T04:00:00Z"),
-                  instrument_id=cid, side="BUY", qty=2., price=100., multiplier=1., fee=0., leg_id=None, spread_group_id=None)
-             for i in (1, 2)]
+                  instrument_id=cid, side="BUY", qty=q, price=100., multiplier=1., fee=0., leg_id=None, spread_group_id=None)
+             for i, q in enumerate(quantities, 1)]
     rec = write_execution_record(
         tmp_path / "record", fills=pd.DataFrame(fills),
-        daily_positions=pd.DataFrame([dict(session_date=day, instrument_id=cid, qty=4.)]),
+        daily_positions=pd.DataFrame([dict(session_date=day, instrument_id=cid, qty=sum(quantities))]),
         equity=pd.DataFrame([dict(timestamp_utc=pd.Timestamp("2026-03-11T00:00:00Z"),
                                   session_date=day, equity=10000., pnl=0.)]),
         costs=pd.DataFrame([dict(session_date=day, commission=0., slippage=0., other=0.)]),
@@ -4124,12 +4130,12 @@ def test_split_bar_close_import_by_backend(tmp_path: Path, backend: BackendId) -
         data_bindings=env["bindings"], slot=env["slot"],
         options=ImportVerificationOptions(initial_capital=10000., fill_model="bar_close"),
     )
-    if backend == BackendId.NAUTILUS:
+    if error is None:
         assert res.ok, res.error
         assert res.reconciliation_table.actual_qty.tolist() == [4.]
     else:
         assert not res.ok and res.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
-        assert "no unique signal batch" in res.error
+        assert error in res.error
 
 
 @pytest.mark.parametrize("side", [1, -1])

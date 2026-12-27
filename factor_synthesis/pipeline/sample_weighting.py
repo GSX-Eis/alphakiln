@@ -95,12 +95,10 @@ def compute_return_based_weights(
             raise ValueError(
                 f"top_pct + bottom_pct must be <= 1.0, got {top_pct} + {bottom_pct}"
             )
-        has_positive_bucket = False
         for key, default in (("top_weight", 5.0), ("mid_weight", 1.0), ("bottom_weight", 0.5)):
             value = sw_cfg.get(key, default)
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{key} must be nonnegative and finite")
-            has_positive_bucket |= value > 0
     elif method == "softmax":
         _softmax_temperature(sw_cfg)
     elif method == "asymmetric_linear":
@@ -140,10 +138,6 @@ def compute_return_based_weights(
                 continue
             if method == "return_magnitude":
                 weights[mask] = epsilon > 0 or (label > 0 and cap > 0)
-                continue
-            if cross_sectional:
-                # A singleton has no relative rank.
-                weights[mask] = float(has_positive_bucket)
                 continue
         group_weights = fn(labels, sw_cfg)
         mean = group_weights.mean()

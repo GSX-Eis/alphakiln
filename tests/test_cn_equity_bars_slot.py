@@ -1957,3 +1957,32 @@ def test_published_varchar_fractional_seconds_with_hour_offset(base_calendar, pu
             grid, features=[feature])
     assert actual["available_at_utc"].tolist() == [stamp]
     assert actual[feature].tolist() == [7.0]
+
+
+@pytest.mark.parametrize("policy", ["none", "dynamic_pit"])
+def test_native_gate_pit_evidence(base_mini_db, tmp_path, capsys, policy):
+    import json
+    from tools.agent_harness.cli import main
+
+    slot = tmp_path / "slot.yaml"
+    config = (CFG_DIR / "slots" / "01_daily.yaml").read_text()
+    slot.write_text(config.replace("adjustment: dynamic_pit", f"adjustment: {policy}"))
+    rc = main([
+        "verify-factor-causality", "--factor", str(ROOT / "examples/cn_equity_bars/daily_momentum.py"),
+        "--slot", str(slot), "--slot-db", str(base_mini_db), "--analysis-mode", "cross_sectional",
+        "--instruments", "000001.XSHE,000002.XSHE,600000.XSHG,600001.XSHG",
+        "--start-date", "2026-01-08", "--end-date", "2026-01-16",
+        "--n-truncations", "5", "--n-pit-samples", "3", "--no-cache",
+        "--output-root", str(tmp_path / "out"),
+    ])
+    gate = json.loads(capsys.readouterr().out)["metrics"]["causal_gate"]
+    assert rc == 0 and gate["status"] == "passed" and gate["adjustment_policy"] == policy
+    assert any(row["completed"] for row in gate["effective_truncation_comparisons"])
+    if policy == "none":
+        assert "pit_replay_sample_comparison" in gate["checks_performed"]
+        assert gate["pit_sample_cutoffs"] == gate["effective_pit_comparisons"] == []
+    else:
+        assert gate["price_scale_invariant"] is True
+        rows = gate["effective_pit_comparisons"]
+        assert [row["cutoff"] for row in rows] == gate["pit_sample_cutoffs"]
+        assert any(row["completed"] and row["valid_finite_count"] > 0 for row in rows)

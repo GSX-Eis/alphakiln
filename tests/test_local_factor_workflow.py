@@ -442,6 +442,8 @@ def test_daily_momentum_preserves_missing_session(tmp_path, name, windows):
 
 @pytest.fixture(scope="module")
 def tutorial_with_gap(tmp_path_factory):
+    import runpy
+    from unittest.mock import patch
     from data_pipeline.loaders.price_data_to_duckdb import DuckDBPriceImporter
 
     sessions = pd.bdate_range("2024-01-02", periods=80)
@@ -453,12 +455,24 @@ def tutorial_with_gap(tmp_path_factory):
         return receipt
 
     output = tmp_path_factory.mktemp("tutorial_gap") / "workflow"
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(DuckDBPriceImporter, "import_directory", import_with_gap)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(DuckDBPriceImporter, "import_directory", import_with_gap)
         run_workflow(output)  # Compares the generated bundle with all 12 final offline scores.
     scores = pd.read_csv(output / "scores.csv", parse_dates=["date"])
     close = pd.read_csv(output / "csv/daily/DEMO000.csv").close
-    return sessions, scores, close
+
+    with duckdb.connect(str(output / "market.duckdb"), read_only=True) as conn:
+        prices = conn.execute("SELECT date, stock_code AS code, close, factor FROM price_data_daily").fetchdf()
+    codes = sorted(prices.code.unique())
+
+    def get_price(security, end_date, count, **kwargs):
+        frame = prices[prices.code.isin(security) & (prices.date <= pd.Timestamp(end_date))]
+        return frame.sort_values("date").groupby("code").tail(count).reset_index(drop=True)
+
+    with patch.dict(sys.modules):
+        bundle = runpy.run_path(str(output / "joinquant_strategy.py"))
+        bundle["set_external_get_price"](get_price)
+    return sessions, scores, close, codes, bundle
 
 
 @pytest.mark.parametrize("day,count", [
@@ -468,10 +482,18 @@ def tutorial_with_gap(tmp_path_factory):
     (-1, 12),  # Both anchors are available again.
 ])
 def test_tutorial_replay_preserves_missing_session(tutorial_with_gap, day, count):
-    sessions, scores, close = tutorial_with_gap
+    sessions, scores, close, codes, bundle = tutorial_with_gap
     section = scores.loc[scores.date == sessions[day]].set_index("stock_code")
     assert len(section) == count
     if count:
         signal = day - 1
         expected = (close.iloc[signal] / close.iloc[signal - 5] + close.iloc[signal] / close.iloc[signal - 10]) / 2 - 1
         assert section.loc["DEMO000", "score"] == pytest.approx(expected, abs=1e-12)
+
+    deployed = bundle["compute_factor_batch"](
+        {"TutorialComposite": bundle["TutorialComposite"]},
+        bundle["FACTOR_REQUIREMENTS"], bundle["FACTOR_DEPENDENCIES"],
+        codes, str(sessions[day - 1].date()), bundle["JQFactorAdapter"],
+        windows=bundle["FACTOR_REQUIRED_WINDOWS"],
+    )["TutorialComposite"]
+    pd.testing.assert_series_equal(deployed, section.score.reindex(codes), check_names=False, rtol=0, atol=1e-12)

@@ -1,7 +1,8 @@
 """Fill-stage validation: bar indexing, L2 orderbook sweep, slippage, and timestamp bounds."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import math
 from pathlib import Path
@@ -11,7 +12,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
 from tools.backtest_backends._contract_specs import (
-    ImportCheckId, VerificationPolicy, _BarRow, _l2_err,
+    ContractSpecRecord, ImportVerificationOptions, ImportCheckId, VerificationPolicy, _BarRow, _CausalBarIndex, _l2_err,
     _latest_causal_bar, _norm_date, _req, _req_finite_float,
 )
 from tools.backtest_backends._l2_stream import L2BookMirror, L2OrderbookStream, _L2BookSnapshot
@@ -19,6 +20,7 @@ from tools.backtest_backends._slippage import normalize_slippage_overrides, reso
 from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2, _complete_bars
 from utils.contracts.execution_record import BackendId, FILL_KINDS, ExecutionRecord
 from utils.session_calendar import SessionCalendar
+from utils.slots.contracts import quantize_order_qty, quantize_qty_to_step, to_decimal
 from utils.time_axis import BarSchedule, Frequency
 
 def _build_bar_index(
@@ -547,19 +549,96 @@ def _check_fills_in_bars(
                 _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
         _req(inst not in fill_mults or abs(fill_mults[inst] - mult) <= 1e-9, ImportCheckId.EQUITY_MISMATCH, f"fill {fill_id!r} ({inst}): inconsistent multiplier {mult}")
         fill_mults[inst] = mult
+        running_pos[inst] = prior_pos + signed_qty
+        if l2_consumed and i5_mirror is not None and i5_mirror.has_snapshot(inst):
+            i5_mirror.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
+        matched.append({"fill_id": fill_id, "fill_kind": fill_kind, "instrument_id": inst, "session_date": sess_date, "ts_ns": ts_ns, "qty": qty, "signed_qty": signed_qty, "price": price, "multiplier": mult, "fee": fee, "roll_close_fallback": fb_ok, "l2_consumed": l2_consumed})
         if check_batch and not is_liq and not is_expiry_settle:
             # A close belongs to the batch at the bar start, even at a session boundary.
             targets = (signal_targets_by_ts or {}).get(bar.start_ns)
             key = (inst, bar.start_ns)
             _req(targets is not None and key not in seen_batches, F, f"fill {fill_id!r}: no unique signal batch for {key}")
             seen_batches.add(key)
-            target = targets.get(inst, 0.0)
-            after = prior_pos + signed_qty
-            _req(abs(after) <= qty_eps or after * target > 0, F, f"fill {fill_id!r}: inconsistent with signal batch for {key}")
-        running_pos[inst] = prior_pos + signed_qty
-        if l2_consumed and i5_mirror is not None and i5_mirror.has_snapshot(inst):
-            i5_mirror.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
-        matched.append({"fill_id": fill_id, "fill_kind": fill_kind, "instrument_id": inst, "session_date": sess_date, "ts_ns": ts_ns, "qty": qty, "signed_qty": signed_qty, "price": price, "multiplier": mult, "fee": fee, "roll_close_fallback": fb_ok, "l2_consumed": l2_consumed})
+            matched[-1]["batch_start"] = bar.start_ns
+            matched[-1]["batch_target"] = targets.get(inst, 0.0)
     _capture_due_i5(None, include_eq=True)
     if stream is not None: stream.validate_remaining()
     return matched, fill_mults
+
+
+@dataclass(frozen=True)
+class _SignalBatchCheck:
+    """Check native bar orders against the ledger immediately before the batch."""
+
+    options: ImportVerificationOptions
+    specs: Mapping[str, ContractSpecRecord]
+    prices: Mapping[tuple[str, int], float]
+    multipliers: Mapping[str, float]
+    fallback_marks: Mapping[str, _CausalBarIndex]
+
+    def position_after(self, inst: str, old: float, delta: float) -> float:
+        # Match the engine's decimal position before computing average entry and PnL.
+        spec = self.specs.get(inst) or ContractSpecRecord(inst)
+        return float(quantize_qty_to_step(to_decimal(old) + to_decimal(delta), spec.qty_step, rounding="nearest"))
+
+    def verify(
+        self, fills: Sequence[Mapping[str, Any]], qty: Mapping[str, float], avg_entry: Mapping[str, float],
+        wallet: Mapping[str, float], venue_of: Callable[[str], str], last_marks: Mapping[str, _BarRow],
+    ) -> None:
+        F, opts = ImportCheckId.FILL_OUTSIDE_BAR_RANGE, self.options
+        equities = {}
+        for fill in fills:
+            if "batch_start" not in fill:
+                continue
+            inst, ts = fill["instrument_id"], fill["ts_ns"]
+            venue = venue_of(inst)
+            if venue not in equities:
+                pnl = []
+                for cid, held in qty.items():
+                    if venue_of(cid) != venue:
+                        continue
+                    px = self.prices.get((cid, ts))
+                    if px is None:
+                        mark = last_marks.get(cid)
+                        if mark is None and cid in self.fallback_marks:
+                            bars = self.fallback_marks[cid]
+                            mark = _latest_causal_bar(bars, ts)
+                            # The next session's point quote follows the closing batch.
+                            if mark and mark.start_ns == ts and mark.session_date != fill["session_date"]:
+                                mark = _latest_causal_bar([b for b in bars if b.start_ns < ts], ts)
+                        _req(mark is not None, F, f"Missing valuation for {cid} at signal batch {ts}")
+                        px = mark.close
+                    pnl.append(held * (px - avg_entry[cid]) * self.multipliers[cid])
+                equities[venue] = wallet[venue] + math.fsum(pnl)
+
+            eq, target = equities[venue], fill["batch_target"]
+            spec = self.specs.get(inst) or ContractSpecRecord(inst)
+            ref = _req_finite_float(self.prices[inst, ts], F, "signal batch price", positive=True)
+            leverage = _req_finite_float(opts.leverage, F, "leverage", positive=True)
+            old, delta = qty.get(inst, 0.), fill["signed_qty"]
+            mult = self.multipliers[inst]
+            rate = 1.
+            if opts.target_weight_basis == "margin":
+                rate = _req_finite_float((opts.margin_rates or {}).get(inst), F, f"margin_rates[{inst}]", positive=True)
+            raw = (to_decimal(target) * to_decimal(max(eq, 0.)) * to_decimal(leverage)) / (
+                to_decimal(ref) * to_decimal(mult) * to_decimal(rate)
+            )
+            if eq <= 0 and opts.margin_mode == "isolated" and old * target > 0:
+                raw = to_decimal(old)
+            step = spec.qty_step
+            _req(step is not None, F, f"Missing quantity step for {inst}")
+            current = quantize_qty_to_step(old, step, rounding="nearest")
+            order = quantize_order_qty(
+                raw, current_qty=current, qty_step=step, min_qty=spec.min_qty, min_notional=spec.min_notional,
+                exec_price=ref, contract_multiplier=mult,
+            )
+            limit = float(order.qty - current)
+            # Margin clipping may trim the opening leg of a flip, never the closing leg.
+            after = old + delta
+            _req(
+                not order.rejected and delta * limit > 0 and abs(delta) <= abs(limit) + opts.qty_eps
+                and abs(delta - float(quantize_qty_to_step(delta, step, rounding="nearest"))) <= opts.qty_eps
+                and (abs(after) <= opts.qty_eps or after * float(order.qty) > 0),
+                F, f"fill {fill['fill_id']!r}: inconsistent with signal batch {(inst, fill['batch_start'])}: "
+                f"prior={old}, delta={delta}, target_qty={order.qty}",
+            )

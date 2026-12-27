@@ -465,8 +465,8 @@ class QlibLGBWrapper:
             raise LabelIsolationError("LightGBM has no training labels exiting before validation")
         train_labels = df_train["label"].to_numpy(dtype=float, na_value=np.nan)
         valid_labels = df_valid["label"].to_numpy(dtype=float, na_value=np.nan)
-        train_ok = eligible.to_numpy() & np.isfinite(train_labels).all(axis=1)
-        valid_ok = np.isfinite(valid_labels).all(axis=1)
+        train_ok = eligible.to_numpy() & np.isfinite(train_labels).reshape(len(df_train), -1).all(axis=1)
+        valid_ok = np.isfinite(valid_labels).reshape(len(df_valid), -1).all(axis=1)
         if not train_ok.any() or not valid_ok.any():
             raise ValueError("LightGBM requires finite labels in both training and validation")
         if not train_ok.all() or not valid_ok.all():

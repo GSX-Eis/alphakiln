@@ -327,6 +327,7 @@ def build_parser(
     verify_causal.add_argument("--instruments", default=None, help="Comma-separated instrument IDs")
     verify_causal.add_argument("--slot-execution-mode", choices=("auto", "vectorized", "incremental", "pit_replay"), default=None)
     verify_causal.add_argument("--n-truncations", type=int, default=3)
+    verify_causal.add_argument("--no-cache", action="store_true", help="Bypass causal gate and factor caches.")
     verify_causal.add_argument("--n-pit-samples", type=int, default=5)
     verify_causal.add_argument("--seed", type=int, default=42)
     verify_causal.add_argument("--on-failure", choices=("reject", "fallback"), default="reject")
