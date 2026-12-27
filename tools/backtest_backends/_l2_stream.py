@@ -184,7 +184,7 @@ class L2OrderbookStream:
                     ns = col.cast(pa.timestamp("ns", tz=col.type.tz)).cast(pa.int64()).to_numpy()
                 except pa.ArrowInvalid:
                     # Preserve pandas' error for timestamps outside the nanosecond range.
-                    return pd.DatetimeIndex(col.to_pandas()).as_unit("ns").asi8
+                    ns = pd.DatetimeIndex(col.to_pandas()).as_unit("ns").asi8
                 if (ns == pd.NaT.value).any():
                     raise self._err(f"orderbook_l2 invalid {name}")
                 return ns

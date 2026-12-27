@@ -3967,6 +3967,28 @@ def test_l2_column_clocks_and_level_validation(tmp_path: Path, case: str) -> Non
     assert book.top_of_book_with_ts("A") == (99., 101., t.value)
 
 
+@pytest.mark.parametrize("clock", ["timestamp_utc", "available_at_utc"])
+@pytest.mark.parametrize("case", ["nat", "out_of_bounds"])
+def test_l2_microsecond_clock_fallback(tmp_path: Path, clock: str, case: str) -> None:
+    dtype = pa.timestamp("us", tz="UTC")
+    valid = pa.array([0], type=dtype)
+    data = dict(
+        instrument_id=["A"], timestamp_utc=valid, available_at_utc=valid,
+        sequence=[1], side=["bid"], price=[99.], size=[1.],
+    )
+    # The raw sentinel is physically non-null in Arrow but decodes to NaT in pandas.
+    value = pd.NaT.value if case == "nat" else pd.Timestamp("2500-01-01T00:00:00Z").to_pydatetime()
+    data[clock] = pa.array([value], type=dtype)
+    path = tmp_path / "book.parquet"
+    pq.write_table(pa.table(data), path)
+    if case == "nat":
+        with pytest.raises(ValueError, match=f"^orderbook_l2 invalid {clock}$"):
+            importer_mod.L2OrderbookStream(path)
+    else:
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            importer_mod.L2OrderbookStream(path)
+
+
 @pytest.mark.parametrize("field", ["mark_close", "funding_rate"])
 def test_ledger_rejects_duration_as_numeric_value(tmp_path: Path, field: str) -> None:
     ts = pd.Timestamp("2026-01-02T00:00:00Z")
