@@ -529,6 +529,27 @@ def test_invalid_pit_binding_does_not_abort_manifest(tmp_path: Path) -> None:
         {},
     ),
     ("SELECT close px FROM main.market_bars_1d", "", [], {}),
+    ("SELECT a.close, b.x FROM market_bars_1d a, secret_missing_table b",
+     "[missing_data]", ["main.secret_missing_table"], {}),
+    ("SELECT close FROM market_bars_1d, secret_missing_table",
+     "[missing_data]", ["main.secret_missing_table"], {}),
+    ("SELECT close FROM market_bars_1d, other.secret_missing_table",
+     "[missing_data]", ["other.secret_missing_table"], {}),
+    ("SELECT (SELECT close FROM market_bars_1d LIMIT 1) AS ref_c, fake_outer_col FROM equity_valuation_1d",
+     "[missing_data]", [], {"main.equity_valuation_1d": ["fake_outer_col"]}),
+    ("SELECT (SELECT bad FROM secret_missing_table LIMIT 1), pe_ratio FROM equity_valuation_1d",
+     "[missing_data]", ["main.secret_missing_table"], {}),
+    ("SELECT (SELECT bad FROM market_bars_1d LIMIT 1), pe_ratio FROM equity_valuation_1d",
+     "[missing_data]", [], {"main.market_bars_1d": ["bad"]}),
+    ("SELECT coalesce((SELECT close FROM market_bars_1d LIMIT 1), 0), fake_outer_col FROM equity_valuation_1d",
+     "[missing_data]", [], {"main.equity_valuation_1d": ["fake_outer_col"]}),
+    ("SELECT (SELECT close FROM market_bars_1d", "[dynamic_unresolved]", [], {}),
+    ("SELECT a.close, b.pe_ratio FROM market_bars_1d a, equity_valuation_1d b WHERE a.instrument_id = b.instrument_id",
+     "", [], {}),
+    ("WITH c1 AS (SELECT close FROM market_bars_1d), c2 AS (SELECT close FROM c1) SELECT close FROM c2",
+     "", [], {}),
+    ("SELECT (SELECT close FROM market_bars_1d LIMIT 1) AS ref_c, pe_ratio FROM equity_valuation_1d",
+     "", [], {}),
 ])
 def test_sql_dependencies(tmp_path: Path, sql: str, prefix: str, table: list[str], fields: dict[str, list[str]]) -> None:
     """R1 P1-1: SQL JOIN table, quoted qualified col, ambiguous multi-table bare col, and implicit alias."""
@@ -937,3 +958,68 @@ def test_unpacked_aux_kwargs_with_nested_list_mutation_blocked(
         for e in rec["evidence"]
     )
 
+
+@pytest.mark.parametrize("body, prefix", [
+    ("SqlHelper.load(self.connection)", "[missing_data]"),
+    ("SqlHelper().load(self.connection)", "[missing_data]"),
+    ("h = SqlHelper(); h.load(self.connection)", "[missing_data]"),
+    ("SqlHelper.valid(self.connection)", ""),
+    ("getattr(self.connection, 'description', None)", ""),
+    ("fn = getattr(self.connection, 'execute'); fn('SELECT * FROM fake_secret_table')", "[dynamic_unresolved]"),
+    ("getattr(self.connection, 'execute')('SELECT 1')", "[dynamic_unresolved]"),
+    ("getattr(self.connection, dyn_method)", "[dynamic_unresolved]"),
+    ("getattr(self.db_connection, 'sql')", "[dynamic_unresolved]"),
+    ("getattr(db, '_fetch_raw_data')", "[dynamic_unresolved]"),
+    ("getattr(conn, '_fetch_raw_data_duckdb')", "[dynamic_unresolved]"),
+    ("getattr(connection, 'read_pit_financial_events')", "[dynamic_unresolved]"),
+    ("alias = self.connection; getattr(alias, 'read_aux_features')", "[dynamic_unresolved]"),
+    ("getattr(self, 'window', 20); getattr(cfg, 'name', 'x')", ""),
+])
+def test_frozen_calls(tmp_path, body, prefix):
+    path = tmp_path / "factor.py"
+    path.write_text(f"""
+class SqlHelper:
+    @staticmethod
+    def load(conn):
+        conn.execute("SELECT * FROM fake_secret_table")
+    @classmethod
+    def valid(cls, conn):
+        if conn is None:
+            return SqlHelper.valid(cls.default_connection)
+        conn.execute("SELECT close FROM market_bars_1d")
+
+class Sample(FactorBase):
+    def calculate_factor(self, data):
+        {body}
+""", encoding="utf-8")
+    rec, _ = scan_file(path)
+    assert rec["verdict"] == ("blocked" if prefix else "native")
+    assert rec["reason"].startswith(prefix)
+    assert rec["missing_tables"] == (["main.fake_secret_table"] if prefix == "[missing_data]" else [])
+
+
+@pytest.mark.parametrize("module, bad", [
+    ("", True), (".base_mod", True), ("factors.pkg.base_mod", True),
+    ("", False), (".base_mod", False), ("factors.pkg.base_mod", False),
+    (None, False),
+])
+def test_frozen_subclass(tmp_path, module, bad):
+    pkg = tmp_path / "factors" / "pkg"
+    pkg.mkdir(parents=True)
+    base = "raise RuntimeError('never import')\nclass BaseFactor(FactorBase): pass\n"
+    path = pkg / "child.py"
+    if module is None:
+        path.write_text("class Ordinary: pass\n", encoding="utf-8")
+        assert scan_file(path, root_dir=tmp_path) == (None, "no_factor_class")
+        return
+    if module:
+        (pkg / "base_mod.py").write_text(base, encoding="utf-8")
+        base = f"from {module} import BaseFactor\n"
+    feature = "nonexistent_aux.bad_field" if bad else "equity_valuation_1d.pe_ratio"
+    path.write_text(base + f"class Child(BaseFactor): AUX_FEATURES = [{feature!r}]\n", encoding="utf-8")
+    rec, _ = scan_file(path, root_dir=tmp_path)
+    assert rec is not None
+    assert rec["verdict"] == ("blocked" if bad else "native")
+    assert rec["missing_tables"] == (["main.nonexistent_aux"] if bad else [])
+    if bad:
+        assert rec["reason"].startswith("[missing_data]")

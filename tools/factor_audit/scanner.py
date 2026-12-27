@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -324,8 +324,53 @@ def _extract_indexer_col_sel(
     return None, False
 
 
-def _parse_static_sql(sql: str) -> tuple[list[str], dict[str, list[str]], list[str]]:
-    cleaned = _SQL_STR_RE.sub("''", _SQL_COMMENT_RE.sub(" ", sql))
+_SQL_SCOPE_TOKEN = re.compile(
+    r'"(?:""|[^"])*"|[(),;]|\b(?:SELECT|FROM|WHERE|GROUP|HAVING|ORDER|LIMIT|OFFSET|'
+    r'QUALIFY|WINDOW|UNION|EXCEPT|INTERSECT|FETCH)\b', re.I,
+)
+
+
+def _sql_scopes(sql: str) -> list[str] | None:
+    """Separate scalar projections and normalize FROM lists at their own depth."""
+    sql = _SQL_STR_RE.sub("''", _SQL_COMMENT_RE.sub(" ", sql))
+    scopes: list[str] = []
+    stack: list[tuple[list[str], str]] = []
+    parts: list[str] = []
+    clause = ""
+    start = 0
+    for match in _SQL_SCOPE_TOKEN.finditer(sql):
+        parts.append(sql[start:match.start()])
+        start = match.end()
+        token = match[0]
+        if token == "(":
+            stack.append((parts, clause))
+            parts, clause = [], "SELECT" if clause == "SELECT" else ""
+        elif token == ")":
+            if not stack:
+                return None
+            inner = "".join(parts)
+            parts, clause = stack.pop()
+            if re.match(r"\s*SELECT\b", inner, re.I) and clause == "SELECT":
+                if re.search(r"\b(?:SELECT|FROM)\s*$", inner, re.I):
+                    return None
+                scopes.append(inner)
+                parts.append(" NULL ")
+            else:
+                parts.extend(("(", inner, ")"))
+        elif token == ",":
+            parts.append(" JOIN " if clause == "FROM" else token)
+        else:
+            if not token.startswith('"'):
+                clause = token.upper()
+            parts.append(token)
+    if stack:
+        return None
+    parts.append(sql[start:])
+    scopes.append("".join(parts))
+    return scopes
+
+
+def _parse_static_sql(cleaned: str) -> tuple[list[str], dict[str, list[str]], list[str]]:
     ctes = {m.group(1).lower() for m in _CTE_RE.finditer(cleaned)}
     tables, alias_map, schema_pairs = [], {}, set()
     for schema, rel, alias in _TABLE_REF_RE.findall(cleaned):
@@ -378,6 +423,60 @@ def _parse_static_sql(sql: str) -> tuple[list[str], dict[str, list[str]], list[s
         cols[tables[0]].extend(c for c in bare_cols if c not in cols[tables[0]])
         return tables, dict(cols), []
     return tables, dict(cols), bare_cols
+
+
+_METHOD = (ast.FunctionDef, ast.AsyncFunctionDef)
+_DATA_METHODS = _SQL_CALLS | {
+    "read_aux_features", "read_pit_financial_events", "_fetch_raw_data", "_fetch_raw_data_duckdb",
+}
+
+
+def _factor_classes(tree: ast.Module, path: Path, root: Path, visiting: set[Path]) -> list[ast.ClassDef]:
+    """Resolve local bases and explicit from-imports without loading Python modules."""
+    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    bases = {b.id for cls in classes for b in cls.bases if isinstance(b, ast.Name)}
+    names = {"FactorBase"}
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom) or not node.module:
+            continue
+        needed = [a for a in node.names if (a.asname or a.name) in bases - names]
+        if not needed or node.level > len(path.parents):
+            continue
+        parent = path.parents[node.level - 1] if node.level else root
+        module = parent.joinpath(*node.module.split("."))
+        source = module.with_suffix(".py")
+        try:
+            if not source.is_file():
+                source = module / "__init__.py"
+            source = source.resolve()
+            if not source.is_relative_to(root) or source in visiting or not source.is_file():
+                continue
+            imported = ast.parse(source.read_bytes(), filename=source.name)
+        except (OSError, SyntaxError, ValueError, RuntimeError):
+            continue
+        parents = _factor_classes(imported, source, root, visiting | {source})
+        exported = {cls.name for cls in parents}
+        names.update(a.asname or a.name for a in needed if a.name in exported)
+
+    factors = set()
+    while True:
+        before = len(factors)
+        for cls in classes:
+            if any(isinstance(m, _METHOD) and m.name == "calculate_factor" for m in cls.body) or any(
+                (isinstance(b, ast.Name) and b.id in names)
+                or (isinstance(b, ast.Attribute) and b.attr == "FactorBase") for b in cls.bases
+            ):
+                factors.add(cls)
+                names.add(cls.name)
+        if len(factors) == before:
+            return [cls for cls in classes if cls in factors]
+
+
+def _is_connection(expr: ast.AST, aliases: set[str]) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in aliases
+    return (isinstance(expr, ast.Attribute) and expr.attr in {"connection", "db_connection", "db", "conn"}
+            and isinstance(expr.value, ast.Name) and expr.value.id == "self")
 
 
 class _FactorFileAuditor:
@@ -542,14 +641,19 @@ class _FactorFileAuditor:
                 self._dyn(call.lineno, f"unresolved unpacked args in {name}()")
             arg = pos_args[0] if pos_args else kw.get("query") or kw.get("sql")
             if arg is not None and (sql := self._resolve_arg(arg, consts, dyn, params, call.lineno, f"dynamic SQL expression in {name}()")) is not None:
-                tables, cols, bare = _parse_static_sql(sql)
-                for tbl in tables:
-                    for col in (cols.get(tbl) or [None]) if tbl in self.cap.tables else [None]:
-                        self._check_table(tbl, col, call.lineno)
-                if len(tables) > 1 and all(t in self.cap.tables for t in tables):
-                    for col in bare:
-                        if sum(1 for t in tables if col in self.cap.tables[t]) != 1:
-                            self._dyn(call.lineno, f"ambiguous or unknown unqualified SQL column {col!r}")
+                scopes = _sql_scopes(sql)
+                if scopes is None:
+                    self._dyn(call.lineno, "unresolved SQL subquery or parentheses")
+                    return
+                for scope in scopes:
+                    tables, cols, bare = _parse_static_sql(scope)
+                    for tbl in tables:
+                        for col in (cols.get(tbl) or [None]) if tbl in self.cap.tables else [None]:
+                            self._check_table(tbl, col, call.lineno)
+                    if len(tables) > 1 and all(t in self.cap.tables for t in tables):
+                        for col in bare:
+                            if sum(1 for t in tables if col in self.cap.tables[t]) != 1:
+                                self._dyn(call.lineno, f"ambiguous or unknown unqualified SQL column {col!r}")
         elif name in ("_fetch_raw_data", "_fetch_raw_data_duckdb"):
             if unresolved_unpack:
                 self._dyn(call.lineno, f"unresolved unpacked args in {name}()")
@@ -701,6 +805,20 @@ class _FactorFileAuditor:
                     elif (seq := _str_seq(cs, consts)) is not None:
                         assigned_cols.update(seq)
 
+        connections = {"conn", "connection", "db"}
+        instances: dict[str, str] = {}
+
+        def _track_binding(target: ast.AST, value: ast.AST) -> None:
+            if not isinstance(target, ast.Name):
+                return
+            if _is_connection(value, connections):
+                connections.add(target.id)
+            else:
+                connections.discard(target.id)
+            instances.pop(target.id, None)
+            if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+                instances[target.id] = value.func.id
+
         def _audit_expr(root: ast.AST) -> None:
             for node in ast.walk(root):
                 if (frags := _dyn_str_frags(node)) is not None and _SQL_HINT_RE.search(frags):
@@ -710,6 +828,20 @@ class _FactorFileAuditor:
                 if isinstance(node, ast.Call):
                     if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and isinstance(node.func.value, ast.Name) and node.func.value.id in aliases and node.args:
                         self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {node.func.value.id}.get(...)")
+                    func = node.func
+                    if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2:
+                        if _is_connection(node.args[0], connections):
+                            attr = _const_str(node.args[1], consts)
+                            if attr is None or attr in _DATA_METHODS:
+                                self._dyn(node.lineno, "indirect connection access via getattr")
+                    if isinstance(func, ast.Attribute):
+                        recv = func.value
+                        if isinstance(recv, ast.Call):
+                            recv = recv.func
+                        if isinstance(recv, ast.Name):
+                            key = (instances.get(recv.id, recv.id), func.attr)
+                            if helper := self.helpers.pop(key, None):
+                                self.pending.append(helper)
                     self._audit_call(node, consts, dyn, params, assigned_cols, passthrough)
 
         def _audit_stmts(stmts: list[ast.stmt]) -> None:
@@ -719,12 +851,14 @@ class _FactorFileAuditor:
                     _audit_expr(stmt.value)
                     for t in stmt.targets:
                         _audit_expr(t)
+                        _track_binding(t, stmt.value)
                         _register_assigned(t)
                 elif isinstance(stmt, ast.AnnAssign):
                     if stmt.value is not None:
                         _audit_expr(stmt.value)
                     _audit_expr(stmt.target)
                     if stmt.value is not None:
+                        _track_binding(stmt.target, stmt.value)
                         _register_assigned(stmt.target)
                 elif isinstance(stmt, ast.AugAssign):
                     _audit_expr(stmt.value)
@@ -771,19 +905,37 @@ class _FactorFileAuditor:
 
         _audit_stmts(fn.body)
 
-    def audit_tree(self, tree: ast.Module) -> bool:
-        classes = [n for n in tree.body if isinstance(n, ast.ClassDef) and (any((isinstance(b, ast.Name) and b.id == "FactorBase") or (isinstance(b, ast.Attribute) and b.attr == "FactorBase") for b in n.bases) or any(isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name == "calculate_factor" for m in n.body))]
+    def audit_tree(self, tree: ast.Module, path: Path, root: Path) -> bool:
+        classes = _factor_classes(tree, path, root, {path})
         if not classes:
             return False
         mc, md, mm = self._collect_bindings(tree.body, {}, set())
+        local = [n for n in tree.body if isinstance(n, ast.ClassDef)]
+        counts = Counter(c.name for c in local)
+        self.helpers = {}
+        self.pending = []
+        for cls in local:
+            if cls in classes or counts[cls.name] != 1:
+                continue
+            methods = [m for m in cls.body if isinstance(m, _METHOD)]
+            method_counts = Counter(m.name for m in methods)
+            for method in methods:
+                if method_counts[method.name] == 1:
+                    self.helpers[cls.name, method.name] = (cls, method)
         for cls in classes:
+            self.class_has_out_freq, self.data_freq = False, "1d"
             self._audit_class_attrs(cls, mc)
             cc, cd, cm = self._collect_bindings(cls.body, mc, md, mm)
             for item in cls.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     self._audit_body(item, cc, cd, cm, {item.args.args[1].arg} if item.name == "calculate_factor" and len(item.args.args) >= 2 else set())
+        while self.pending:
+            owner, method = self.pending.pop()
+            cc, cd, cm = self._collect_bindings(owner.body, mc, md, mm)
+            self._audit_body(method, cc, cd, cm, set())
+        self.helpers.clear()
         for item in tree.body:
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(item, _METHOD):
                 self._audit_body(item, mc, md, mm, set())
         return True
 
@@ -815,7 +967,7 @@ def scan_file(file_path: str | Path, capability: CapabilityManifest | None = Non
         detail = _clean_line(f"syntax_error: {exc.msg if isinstance(exc, SyntaxError) else exc}")
         return ({"factor_id": mod, "module_name": mod, "relative_path": rel, "source_sha256": sha, "capability_hash": cap.capability_hash, "verdict": "blocked", "reason": _clean_line(f"[dynamic_unresolved] {detail}"), "missing_tables": [], "missing_fields": {}, "evidence": [EvidenceItem(rel, line, "dynamic_unresolved", detail).to_dict()]}, None)
     auditor = _FactorFileAuditor(rel, cap)
-    return (auditor.build_result(mod, mod, sha), None) if auditor.audit_tree(tree) else (None, "no_factor_class")
+    return (auditor.build_result(mod, mod, sha), None) if auditor.audit_tree(tree, path, base) else (None, "no_factor_class")
 
 
 def scan_directory(input_dir: str | Path, capability: CapabilityManifest | None = None, *, profile_hash: str | None = None) -> dict[str, Any]:
