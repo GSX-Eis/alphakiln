@@ -228,6 +228,30 @@ def database_snapshot(connection):
                 db_device=before.st_dev, db_inode=before.st_ino)
 
 
+def effective_input_metrics(run_id, snapshot, pools, start_date, end_date) -> dict[str, Any]:
+    """Bind wrapper metrics to observed inputs without changing the dated acceptance evidence."""
+    digest = (snapshot or {}).get("db_snapshot_sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        return {}
+    if not isinstance(pools, dict) or not pools or not all(map(_text, pools)):
+        return {}
+    if not all(isinstance(ids, list) and all(map(_text, ids)) for ids in pools.values()):
+        return {}
+    normalized = {period: sorted(set(ids)) for period, ids in pools.items()}
+    instruments = sorted({code for ids in normalized.values() for code in ids})
+    if not instruments:
+        return {}
+    if len(normalized) == 1:
+        # A single native rebalance covers the same window as a static gate.
+        if not _text(start_date) or not _text(end_date):
+            return {}
+        normalized = {f"{start_date}..{end_date}": instruments}
+    return {"effective_inputs": dict(
+        run_id=run_id, snapshot_sha256=digest,
+        period_pools_sha256=_sha(_json(normalized)), instruments_sha256=_sha(_json(instruments)),
+    )}
+
+
 def _check_snapshot_digest(evidence):
     digest = evidence.get("db_snapshot_sha256")
     _require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "db_snapshot_sha256")

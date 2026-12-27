@@ -1,5 +1,8 @@
 """Synthetic cross-stage evidence and independent cold stores."""
+import hashlib
 import json
+import os
+import shutil
 from pathlib import Path
 
 import duckdb
@@ -552,3 +555,134 @@ def test_factor_source_tracks_loader_bytes(tmp_path, native_inputs):
     path.write_text(path.read_text() + "\n")
     with pytest.raises(ValueError, match="factor source"):
         binding.factor_source_sha256(cls)
+
+
+@pytest.fixture(scope="module")
+def changed_db(tmp_path_factory, native_inputs):
+    db = tmp_path_factory.mktemp("changed") / "other.duckdb"
+    shutil.copyfile(native_inputs[0], db)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE extra AS SELECT 1 AS value")
+    assert db.read_bytes() != native_inputs[0].read_bytes()
+    return db
+
+
+@pytest.mark.parametrize("change", ["baseline", "database", "pool", "no_pread"])
+@pytest.mark.parametrize("stage", ["dry", "mat", "gate"])
+def test_native_wrapper_effective_inputs(tmp_path, native_inputs, changed_db, monkeypatch, capsys, change, stage):
+    import run_analysis_main
+    from tools.agent_harness import runner
+    from tools.agent_harness.cli import main
+
+    # Keep the real worker and result-file binding in process so pread removal
+    # applies to both sides of the subprocess boundary.
+    def run_worker(*, command, success_metrics_builder, json_out, timeout_sec, **common):
+        run_analysis_main.cli_main(command[2:])
+        metrics = success_metrics_builder("", "")
+        assert not metrics.pop("_execution_failed")
+        common["artifacts"].extend(metrics.pop("_artifacts"))
+        return runner._complete_result(
+            runner._success_result(**common, command=command, mode="subprocess", metrics=metrics),
+            json_out=json_out,
+        )
+
+    monkeypatch.setattr(runner, "_run_subprocess", run_worker)
+    db, source, slot = native_inputs
+    if change == "database":
+        db = changed_db
+    if change == "no_pread":
+        monkeypatch.delattr(os, "pread", raising=False)
+    snapshot = hashlib.sha256(db.read_bytes()).hexdigest()
+    count = 3 if change == "pool" else 2
+    instruments = ["000001.XSHE", "000002.XSHE", "600000.XSHG"][:count]
+    start, end = "2026-01-13", "2026-01-16"
+    config = tmp_path / "analysis.json"
+    config.write_text(json.dumps(dict(
+        slot_db=str(db), analysis_period=dict(start_date=start, end_date=end),
+        dynamic_pools=dict(all_a=dict(rebalance_schedule="weekly", max_stocks=count)),
+        results_database=dict(duckdb_path=str(tmp_path / "out.duckdb"),
+                              factor_values_store=str(tmp_path / "store")),
+    )))
+    common = ["--slot", str(slot), "--factor", str(source), "--analysis-mode", "cross_sectional",
+              "--output-root", str(tmp_path / "output")]
+    analysis = ["single-factor-analysis", "--config", str(config), "--materialize-only"]
+    gate = ["verify-factor-causality", "--slot-db", str(db), "--start-date", start, "--end-date", end,
+            "--instruments", ",".join(reversed(instruments)), "--no-cache",
+            "--n-truncations", "1", "--n-pit-samples", "1"]
+    argv = {"dry": analysis + ["--dry-run"], "mat": analysis, "gate": gate}[stage]
+    run_id = f"{stage}-{change}"
+    rc = main([*argv, *common, "--run-id", run_id])
+    output = capsys.readouterr()
+    assert rc == 0, output.out + output.err
+    result = json.loads(output.out)
+    assert result["ok"] and result["exit_code"] == 0
+    metrics = result["metrics"]
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        assert "effective_inputs" not in metrics
+    else:
+        pools = {f"{start}..{end}": instruments}
+        assert metrics["effective_inputs"] == dict(
+            run_id=run_id, snapshot_sha256=snapshot,
+            period_pools_sha256=binding._sha(binding._json(pools)),
+            instruments_sha256=binding._sha(binding._json(instruments)),
+        )
+
+
+def test_effective_inputs_keep_dated_membership_and_union():
+    from random import Random
+
+    snapshot = {"db_snapshot_sha256": "a" * 64}
+    periods = {"2026-01-05": ["A", "乙"], "2026-01-12": ["A"], "2026-01-19": ["A", "乙"]}
+
+    def read(pools):
+        return binding.effective_input_metrics("run", snapshot, pools, "2026-01-05", "2026-01-23")
+
+    expected = dict(run_id="run", snapshot_sha256="a" * 64,
+                    period_pools_sha256=binding._sha(binding._json(periods)),
+                    instruments_sha256=binding._sha('["A","乙"]'.encode()))
+    rng = Random(12)
+    for _ in range(20):
+        mixed = {}
+        for key in rng.sample(list(periods), 3):
+            ids = periods[key] + [rng.choice(periods[key])]
+            rng.shuffle(ids)
+            mixed[key] = ids
+        assert read(mixed) == {"effective_inputs": expected}
+    continuous = read({**periods, "2026-01-12": ["A", "乙"]})["effective_inputs"]
+    assert continuous["instruments_sha256"] == expected["instruments_sha256"]
+    assert continuous["period_pools_sha256"] != expected["period_pools_sha256"]
+    assert read({}) == read({"2026-01-05": []}) == {}
+    for invalid in [None, "", "a" * 63, "g" * 64]:
+        snapshot["db_snapshot_sha256"] = invalid
+        assert read(periods) == {}
+
+
+def test_dry_run_rejects_changed_snapshot(tmp_path, native_inputs, monkeypatch, capsys):
+    from backtest_and_analysis.analysis_runner import batch_workers
+    from tools.agent_harness.cli import main
+
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        pytest.skip("Physical snapshot support required")
+    db, source, slot = native_inputs
+    db = Path(shutil.copyfile(db, tmp_path / "moving.duckdb"))
+    resolve = batch_workers._precalculate_dynamic_pools
+
+    def move_after_read(*args):
+        pools = resolve(*args)
+        stat = db.stat()
+        os.utime(db, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        return pools
+
+    monkeypatch.setattr(batch_workers, "_precalculate_dynamic_pools", move_after_read)
+    config = tmp_path / "analysis.json"
+    config.write_text(json.dumps(dict(
+        slot_db=str(db), analysis_period=dict(start_date="2026-01-13", end_date="2026-01-16"),
+        dynamic_pools=dict(all_a=dict(rebalance_schedule="weekly", max_stocks=2)),
+    )))
+    rc = main(["single-factor-analysis", "--config", str(config), "--slot", str(slot),
+               "--analysis-mode", "cross_sectional", "--factor", str(source), "--dry-run",
+               "--materialize-only", "--output-root", str(tmp_path / "output")])
+    result = json.loads(capsys.readouterr().out)
+    assert rc == result["exit_code"] == 2 and not result["ok"]
+    assert "snapshot changed" in result["error"]["message"]
+    assert "effective_inputs" not in result["metrics"]
