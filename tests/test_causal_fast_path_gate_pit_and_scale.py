@@ -1882,6 +1882,9 @@ def test_dynamic_pit_reports_executed_samples(tmp_path: Path, bar_grid: bool) ->
     r = verify_factor_causality(f, n_truncations=3, n_pit_samples=5, seed=42)
     assert r.ok and f.sampled
     assert set(map(pd.Timestamp, r.pit_sample_cutoffs)) == f.sampled
+    assert r.adjustment_policy == "dynamic_pit"
+    assert [c["cutoff"] for c in r.effective_pit_comparisons] == list(r.pit_sample_cutoffs)
+    assert any(c["completed"] and c["valid_finite_count"] > 0 for c in r.effective_pit_comparisons)
 
 
 @pytest.mark.parametrize("with_chunk_spec", [False, True], ids=["panel_pit", "prepared_chunk_pit"])
@@ -2242,6 +2245,12 @@ def test_i7_all_nan_is_not_positive_evidence(case: str, expect_psi: bool | None)
     g = verify_factor_causality(f, seed=42, on_failure="reject")
     validate_causal_gate_evidence(g.to_dict())
     assert g.ok and g.price_scale_invariant is expect_psi and f._causal_gate_price_scale_invariant is expect_psi
+    assert "price_scale_invariant_probe" in g.checks_performed
+    assert g.to_dict()["price_scale_invariant"] is expect_psi
+    if expect_psi is None:
+        assert g.effective_truncation_comparisons
+        for row in (*g.effective_truncation_comparisons, *g.effective_pit_comparisons):
+            assert row["completed"] is False and row["skipped_reason"] and row["valid_finite_count"] == 0
 
 
 @pytest.mark.parametrize("declared", [None, True])
@@ -2446,3 +2455,39 @@ def test_one_pass_mode_is_actual_one_call(n: int) -> None:
         assert mode != "one_pass" or len(calls) == 1
     finally:
         f.close()
+
+
+@pytest.mark.parametrize("mode", ["warmup", "raw", "future"])
+def test_comparison_evidence_i1(mode):
+    dates = pd.bdate_range("2024-01-02", periods=6)
+    raw = pd.DataFrame(dict(date=dates, code="A", close=[1., 2., 3., 4., 5., 1e9], factor=1.))
+
+    class F(FactorBase):
+        CAUSAL_VECTORIZED = True
+        MIN_REQUIRED_ROWS = 2
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            c = data.pivot(index="date", columns="code", values="close")
+            if mode == "future":
+                return c - c.mean()
+            return c.rolling(2).mean().dropna() if mode == "warmup" else c
+
+    f = F(None, mode, "2024-01-02", "2024-01-09", stock_pool=["A"], data_bindings={}, pit_enabled=mode != "raw")
+    gate = verify_factor_causality(f, n_truncations=5, use_cache=False)
+    report = gate.to_dict()
+    rows = report["effective_truncation_comparisons"]
+    assert [r["cutoff"] for r in rows] == report["truncation_cutoffs"] == [d.isoformat() for d in dates[:-1]]
+    if mode == "future":
+        assert not gate.ok and gate.mismatched_samples and all(r["completed"] for r in rows)
+        assert gate.failure_reason == "lookahead_truncation_mismatch"
+    elif mode == "raw":
+        assert gate.ok and gate.adjustment_policy == "none"
+        assert report["pit_sample_cutoffs"] == report["effective_pit_comparisons"] == []
+    else:
+        assert gate.ok and rows[0]["skipped_reason"]
+        assert [r["valid_finite_count"] for r in rows] == [0, 1, 2, 3, 4]
+        assert [r["completed"] for r in rows] == [False, True, True, True, True]
+        assert all(r["skipped_reason"] is None for r in rows[1:])

@@ -254,7 +254,8 @@ def test_causal_vectorized_repositioned_as_request_and_gate_enforced(tmp_path: P
     assert gate.nan_mismatch_count == 0
     assert gate.failure_reason is None
     assert len(gate.truncation_cutoffs) == 3
-    assert len(gate.pit_sample_cutoffs) == 4
+    assert gate.adjustment_policy == "none" and "pit_replay_sample_comparison" in gate.checks_performed
+    assert gate.pit_sample_cutoffs == gate.effective_pit_comparisons == ()
     validate_causal_gate_evidence(gate.to_dict())
 
     factor._require_causal_verification = True

@@ -1571,7 +1571,7 @@ class _PrefixCausalReturnFactor(FactorBase):
         return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals.reindex(data.index))
 
 
-def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path) -> None:
+def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path, monkeypatch) -> None:
     """E1/E2/E3 (I1/I2): restrict gate cutoffs to observed bars across 20 seeds without false rejections."""
     day = "2026-01-05"
     slot_90 = _build_1m_prefix_crypto_slot(tmp_path, 90, tag="e1_90")
@@ -1597,12 +1597,25 @@ def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path) -> None:
         None, "e3_ok", day, day, stock_pool=["BTC-USD"], slot=slot_90,
         data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
     )
-    gate_ok = verify_factor_causality(fac_ok, seed=42, use_cache=False)
+    # Observe actual replay targets even though raw reports omit adjustment samples.
+    from utils.factor_core import bar_bridge
+
+    replay = bar_bridge._pit_replay_slot_values
+    observed = set()
+
+    def record_targets(factor, clock, targets, **kwargs):
+        observed.update(targets["signal_available_at"])
+        return replay(factor, clock, targets, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bar_bridge, "_pit_replay_slot_values", record_targets)
+        gate_ok = verify_factor_causality(fac_ok, seed=42, use_cache=False)
     assert gate_ok.ok is True and gate_ok.causal_passed is True
     assert gate_ok.resolved_mode == "vectorized" and gate_ok.fast_path_allowed is True
-    assert gate_ok.truncation_cutoffs and gate_ok.pit_sample_cutoffs
+    assert gate_ok.truncation_cutoffs and len(observed) == 5
+    assert gate_ok.pit_sample_cutoffs == gate_ok.effective_pit_comparisons == ()
     assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_ok.truncation_cutoffs)
-    assert all(obs_start <= pd.Timestamp(ts) <= obs_end for ts in gate_ok.pit_sample_cutoffs)
+    assert all(obs_start <= pd.Timestamp(ts) <= obs_end for ts in observed)
 
     # E2: full 1440-bar slot continues to reject lookahead with lookahead_truncation_mismatch.
     slot_full = _build_1m_prefix_crypto_slot(tmp_path, 1440, tag="e2_full")
@@ -1995,3 +2008,129 @@ def test_observed_panel_outside_calendar_fails_closed(oob_side: str) -> None:
         f, raw_aux, n_truncations=2, rng=np.random.default_rng(1), pit_enabled=False, pit_factor_col="factor"
     )
     assert ctx["cutoffs"] == list(pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]))
+
+
+def test_cli_no_cache_evidence(tmp_path, monkeypatch, capsys):
+    _, slot = _build_dense_declarative_slot(tmp_path / "slot_env")
+    cache = tmp_path / "gate_cache"
+    factor = _write_factor_module(tmp_path / "rolling.py", f"""
+class Rolling(FactorBase):
+    CAUSAL_VECTORIZED = True
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, cache_dir={str(cache)!r}, source_revision="synthetic-v1", **kwargs)
+    def calculate_factor(self, data):
+        vals = self.session_rolling(data, "close", 3, min_periods=1, within_session=False)
+        return data[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)
+""")
+    args = ("verify-factor-causality", "--factor", str(factor), "--slot", str(slot),
+            "--frequency", "60min", "--start-date", "2026-01-05", "--end-date", "2026-01-06")
+
+    def run(label, *flags):
+        proc = _run_cli_inprocess(capsys, monkeypatch, *args, "--output-root", str(tmp_path / label), *flags)
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)["metrics"]["causal_gate"]
+
+    cold, hot = run("cold"), run("hot")
+    assert cold["cache_hit"] is False and hot["cache_hit"] is True
+    assert hot["resolved_cache_dir"] == str(cache.resolve()) and any(p["cache_hit"] for p in hot["effective_cache_paths"])
+
+    def snapshot():
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in cache.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    assert any(p.parent == cache / "causal_gate_v2" for p in before)
+    bypass = run("bypass", "--no-cache")
+    assert bypass["use_cache"] is bypass["cache_hit"] is False and snapshot() == before
+    assert bypass["resolved_cache_dir"] == hot["resolved_cache_dir"]
+    assert bypass["effective_cache_paths"]
+    assert all(p["cache_enabled"] is p["cache_hit"] is False for p in bypass["effective_cache_paths"])
+    for report in (cold, hot, bypass):
+        assert report["adjustment_policy"] == "none"
+        assert "pit_replay_sample_comparison" in report["checks_performed"]
+        assert report["pit_sample_cutoffs"] == report["effective_pit_comparisons"] == []
+
+
+@pytest.fixture(scope="module")
+def _cold_gate_evidence(tmp_path_factory, _managed_gate_env_mod):
+    root = tmp_path_factory.mktemp("evidence")
+    env = (*_managed_gate_env_mod[:3], root / "cache")
+    cls, _ = _write_and_load_factor(root / "cached.py", _factor_src())
+    cold, _ = _gate_call(cls, "cache", env)
+    assert cold.ok and cold.cache_hit is False
+    entry, = (env[3] / "causal_gate_v2").glob("*.json")
+    return cls, env, cold, entry
+
+
+def test_cache_evidence_replay_and_bypass(_cold_gate_evidence, monkeypatch):
+    src, env, cold, entry = _cold_gate_evidence
+    runs = _track_cold_gates(monkeypatch)
+    hot, factor = _gate_call(src, "cache", env)
+    assert hot.cache_hit is True and runs == [0]
+    assert hot.resolved_cache_dir == str(env[3])
+    assert factor._causal_gate_report == hot.to_dict()
+    assert any(p["cache_hit"] and p["cache_enabled"] for p in hot.effective_cache_paths)
+    assert hot.effective_truncation_comparisons == cold.effective_truncation_comparisons
+    assert hot.effective_pit_comparisons == cold.effective_pit_comparisons
+    assert hot.adjustment_policy == cold.adjustment_policy == "dynamic_pit"
+    assert hot.price_scale_invariant is cold.price_scale_invariant
+    before = entry.stat().st_mtime_ns
+    bypass, fac = _gate_call(src, "cache", env, use_cache=False)
+    assert runs == [1] and fac.cache_dir == str(env[3])
+    assert bypass.cache_hit is bypass.use_cache is False
+    assert entry.stat().st_mtime_ns == before
+    assert cold.semantic_summary() == hot.semantic_summary() == bypass.semantic_summary()
+    assert not {"use_cache", "cache_hit", "resolved_cache_dir", "effective_cache_paths"} & hot.semantic_summary().keys()
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "invalid_count"])
+def test_cache_evidence_compatibility(_cold_gate_evidence, tmp_path, legacy):
+    src, env, _, entry = _cold_gate_evidence
+    payload = json.loads(entry.read_text())
+    if legacy:
+        for key in ("use_cache", "cache_hit", "resolved_cache_dir", "effective_cache_paths",
+                    "effective_truncation_comparisons", "effective_pit_comparisons", "adjustment_policy"):
+            del payload["gate_result"][key]
+    else:
+        payload["gate_result"]["effective_truncation_comparisons"][0]["valid_finite_count"] = -1
+    target = tmp_path / "causal_gate_v2" / entry.name
+    target.parent.mkdir()
+    target.write_text(json.dumps(payload))
+    gate, _ = _gate_call(src, "cache", (*env[:3], tmp_path))
+    assert gate.resolved_cache_dir == str(tmp_path) and gate.cache_hit is legacy
+    if legacy:
+        assert gate.effective_pit_comparisons == gate.effective_truncation_comparisons == ()
+    else:
+        assert gate.effective_truncation_comparisons[0]["valid_finite_count"] > 0
+
+
+def test_no_cache_isolates_factor_and_restores_settings(tmp_path, _managed_gate_env_mod):
+    from utils.batch_shared_data import BatchSharedDataContext
+
+    dates, stocks, db_path, _ = _managed_gate_env_mod
+    shared = BatchSharedDataContext()
+
+    class F(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            assert self.cache_dir is None and self._batch_shared_data is None
+            assert self._duckdb_adapter.use_cache is self.use_duckdb_cache is False
+            return self._fetch_raw_data(["close"], table_name="price_data")
+
+        def calculate_factor(self, data):
+            return data.pivot(index="date", columns="code", values="close")
+
+    factor_dir = tmp_path / "factor"
+    gate_dir = tmp_path / "gate"
+    f = F(None, "bypass", str(dates[0].date()), str(dates[-1].date()), stock_pool=stocks,
+          duckdb_path=str(db_path), cache_dir=str(factor_dir))
+    f._batch_shared_data = shared
+    try:
+        result = _vc(f, cache_dir=gate_dir, use_cache=False)
+        assert result.ok and result.resolved_cache_dir == str(gate_dir)
+        assert {p["path"] for p in result.effective_cache_paths} == {str(gate_dir), str(factor_dir)}
+        assert not gate_dir.exists() and not list(factor_dir.iterdir())
+        assert f.cache_dir == str(factor_dir) and f._batch_shared_data is shared
+        assert f._duckdb_adapter.use_cache is f.use_duckdb_cache is True
+    finally:
+        f.close()
