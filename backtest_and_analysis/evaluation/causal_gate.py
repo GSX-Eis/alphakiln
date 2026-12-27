@@ -4684,6 +4684,10 @@ def verify_factor_causality(
         candidate_mode=candidate_mode, bar_grid=bar_grid, on_failure=on_failure, failure_reason=failure_reason,
     )
 
+    # Raw slots still run the generic replay check, but it supplies no adjustment evidence.
+    if policy == "none":
+        pit_strs = []
+
     result = _apply_causal_gate_to_factor(
         factor,
         CausalGateResult(

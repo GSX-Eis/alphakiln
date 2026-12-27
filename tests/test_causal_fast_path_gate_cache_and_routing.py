@@ -1571,7 +1571,7 @@ class _PrefixCausalReturnFactor(FactorBase):
         return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals.reindex(data.index))
 
 
-def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path) -> None:
+def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path, monkeypatch) -> None:
     """E1/E2/E3 (I1/I2): restrict gate cutoffs to observed bars across 20 seeds without false rejections."""
     day = "2026-01-05"
     slot_90 = _build_1m_prefix_crypto_slot(tmp_path, 90, tag="e1_90")
@@ -1597,12 +1597,25 @@ def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path) -> None:
         None, "e3_ok", day, day, stock_pool=["BTC-USD"], slot=slot_90,
         data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
     )
-    gate_ok = verify_factor_causality(fac_ok, seed=42, use_cache=False)
+    # Observe actual replay targets even though raw reports omit adjustment samples.
+    from utils.factor_core import bar_bridge
+
+    replay = bar_bridge._pit_replay_slot_values
+    observed = set()
+
+    def record_targets(factor, clock, targets, **kwargs):
+        observed.update(targets["signal_available_at"])
+        return replay(factor, clock, targets, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bar_bridge, "_pit_replay_slot_values", record_targets)
+        gate_ok = verify_factor_causality(fac_ok, seed=42, use_cache=False)
     assert gate_ok.ok is True and gate_ok.causal_passed is True
     assert gate_ok.resolved_mode == "vectorized" and gate_ok.fast_path_allowed is True
-    assert gate_ok.truncation_cutoffs and gate_ok.pit_sample_cutoffs
+    assert gate_ok.truncation_cutoffs and len(observed) == 5
+    assert gate_ok.pit_sample_cutoffs == gate_ok.effective_pit_comparisons == ()
     assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_ok.truncation_cutoffs)
-    assert all(obs_start <= pd.Timestamp(ts) <= obs_end for ts in gate_ok.pit_sample_cutoffs)
+    assert all(obs_start <= pd.Timestamp(ts) <= obs_end for ts in observed)
 
     # E2: full 1440-bar slot continues to reject lookahead with lookahead_truncation_mismatch.
     slot_full = _build_1m_prefix_crypto_slot(tmp_path, 1440, tag="e2_full")
@@ -1998,32 +2011,43 @@ def test_observed_panel_outside_calendar_fails_closed(oob_side: str) -> None:
 
 
 def test_cli_no_cache_evidence(tmp_path, monkeypatch, capsys):
-    _, slot_json = _build_dense_declarative_slot(tmp_path / "slot_env")
-    cache = tmp_path / "history"
-    cache.mkdir()
-    (cache / "old.json").write_text("{}")
-    monkeypatch.setenv("QUANT_CACHE_DIR", str(cache))
-    factor = _write_factor_module(tmp_path / "rolling.py", """
+    _, slot = _build_dense_declarative_slot(tmp_path / "slot_env")
+    cache = tmp_path / "gate_cache"
+    factor = _write_factor_module(tmp_path / "rolling.py", f"""
 class Rolling(FactorBase):
     CAUSAL_VECTORIZED = True
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, cache_dir={str(cache)!r}, source_revision="synthetic-v1", **kwargs)
     def calculate_factor(self, data):
         vals = self.session_rolling(data, "close", 3, min_periods=1, within_session=False)
         return data[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)
 """)
-    proc = _run_cli_inprocess(
-        capsys, monkeypatch, "verify-factor-causality", "--no-cache", "--factor", str(factor),
-        "--slot", str(slot_json), "--frequency", "60min", "--start-date", "2026-01-05",
-        "--end-date", "2026-01-06", "--output-root", str(tmp_path / "out"),
-    )
-    assert proc.returncode == 0, proc.stderr
-    report = json.loads(proc.stdout)["metrics"]["causal_gate"]
-    assert report["use_cache"] is report["cache_hit"] is False
-    assert report["effective_cache_paths"]
-    assert all(p["cache_enabled"] is p["cache_hit"] is False for p in report["effective_cache_paths"])
-    assert list(cache.iterdir()) == [cache / "old.json"]
-    assert (cache / "old.json").read_text() == "{}"
-    assert [c["cutoff"] for c in report["effective_pit_comparisons"]] == report["pit_sample_cutoffs"]
-    assert any(c["completed"] for c in report["effective_pit_comparisons"])
+    args = ("verify-factor-causality", "--factor", str(factor), "--slot", str(slot),
+            "--frequency", "60min", "--start-date", "2026-01-05", "--end-date", "2026-01-06")
+
+    def run(label, *flags):
+        proc = _run_cli_inprocess(capsys, monkeypatch, *args, "--output-root", str(tmp_path / label), *flags)
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)["metrics"]["causal_gate"]
+
+    cold, hot = run("cold"), run("hot")
+    assert cold["cache_hit"] is False and hot["cache_hit"] is True
+    assert hot["resolved_cache_dir"] == str(cache.resolve()) and any(p["cache_hit"] for p in hot["effective_cache_paths"])
+
+    def snapshot():
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in cache.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    assert any(p.parent == cache / "causal_gate_v2" for p in before)
+    bypass = run("bypass", "--no-cache")
+    assert bypass["use_cache"] is bypass["cache_hit"] is False and snapshot() == before
+    assert bypass["resolved_cache_dir"] == hot["resolved_cache_dir"]
+    assert bypass["effective_cache_paths"]
+    assert all(p["cache_enabled"] is p["cache_hit"] is False for p in bypass["effective_cache_paths"])
+    for report in (cold, hot, bypass):
+        assert report["adjustment_policy"] == "none"
+        assert "pit_replay_sample_comparison" in report["checks_performed"]
+        assert report["pit_sample_cutoffs"] == report["effective_pit_comparisons"] == []
 
 
 @pytest.fixture(scope="module")
