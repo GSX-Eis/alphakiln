@@ -1469,8 +1469,7 @@ def test_midnight_funding_liquidates_bar_close_entry(tmp_path: Path, slip: float
         rules=_perp_rules(fill_kind="bar_close", fee_rate=0, settlement_hours=[8]),
     )
     assert rec.fills["side"].to_pylist() == ["BUY", "SELL"]
-    # A slipped entry is not an executable close. Wait for the first post-entry mark.
-    assert rec.fills["timestamp_utc"].to_pylist() == [t, t + pd.Timedelta(hours=4 if slip else 0)]
+    assert rec.fills["timestamp_utc"].to_pylist() == [t, t]
     assert rec.fills["price"].to_pylist() == [100. * (1 + slip), 100.]
     assert rec.cashflows["session_date"].to_pylist() == [_S1, _S1]
     result = import_execution_record(
@@ -4090,3 +4089,65 @@ def test_nere3424_dry_run_rejects_rule_margin_conflict(tmp_path, monkeypatch, ca
     ])
     data = json.loads(capsys.readouterr().out)
     assert rc == 2 and not data["ok"] and f"futures_execution.{field}" in data["error"]["message"]
+
+
+@pytest.mark.parametrize("mode", ["isolated", "cross"])
+@pytest.mark.parametrize("slip,mark", [(.001, 100.), (0., 99.5)])
+def test_rollover_funding_liquidates_despite_slip_or_basis(tmp_path, mode, slip, mark):
+    t = _ts(f"{_S1}T00:00:00Z")
+    marks = _mark_4h(_C, [_S0, _S1], lambda s, h: (mark if s == _S0 else 120.,) * 3)
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 20, 1.)], marks=pd.DataFrame(marks),
+        funding=pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, funding_rate=.12)]),
+        cfg=CryptoPerpConfig(initial_capital=1000, margin_mode=mode, leverage=10, slippage_rate=slip),
+        rules=_perp_rules(fill_kind="bar_close", fee_rate=0, settlement_hours=[8]),
+    )
+    assert run.diagnostics["liquidation_count"] == 1
+    assert rec.fills["fill_kind"].to_pylist() == ["regular", "liquidation_close"]
+    assert rec.fills["timestamp_utc"].to_pylist() == [t, t]
+    assert rec.fills["price"].to_pylist() == [100 * (1 + slip), mark]
+    result = import_execution_record(
+        run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
+        market_db=env["db_path"], data_bindings=env["bindings"],
+        options=ImportVerificationOptions(
+            initial_capital=1000, leverage=10, fill_model="bar_close", valuation_price_source="mark_price",
+            allow_close_liquidation=True, margin_mode=mode, margin_rates={_C: .1},
+            maintenance_margin_rates={_C: .05}, liquidation_fee_rate=.005, carry_model_kind="funding_rate",
+            funding_settlement_hours=[8], slippage_rate=slip,
+        ),
+    )
+    assert result.ok, result.error
+
+
+@pytest.mark.parametrize("first,mid,wrong,side,qty", [
+    (.5, .5, 0., "SELL", 5),
+    (0., .5, .9, "BUY", 9),
+    (.5, .7, .4, "SELL", 1),
+    (.5, .7, .9, "BUY", 4),
+])
+def test_missing_close_cannot_override_prior_batch(tmp_path, first, mid, wrong, side, qty):
+    def play(name, weight):
+        bars = _bars_4h(_C, [_S0], 100)
+        bars.pop(2)
+        signals = [_signal(_S0, 0, first), _signal(_S0, 4, weight), _signal(_S0, 8, 0.)]
+        return _replay(
+            tmp_path / name, signals, bars=bars, days=(_S0,), cfg=CryptoPerpConfig(initial_capital=1000),
+            rules=_perp_rules(fill_kind="bar_close", fee_rate=0),
+        )
+
+    env, run, rec = play("good", mid)
+    assert rec.daily_positions["qty"].to_pylist() == [mid * 10]
+    result = _import_perp_bars(env, run.record_dir)
+    assert result.ok, result.error
+    _, _, old = play("old", wrong)
+    fill = old.fills.to_pylist()[-1]
+    assert (fill["timestamp_utc"].hour, fill["side"], fill["qty"]) == (8, side, qty)
+    bad = write_execution_record(
+        tmp_path / "wrong", fills=old.fills, daily_positions=old.daily_positions,
+        equity=old.equity, costs=old.costs, cashflows=old.cashflows,
+        backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0",
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+    )
+    rejected = _import_perp_bars(env, bad)
+    assert not rejected.ok and "signal batch" in rejected.error

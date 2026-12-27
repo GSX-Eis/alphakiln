@@ -12,7 +12,7 @@ from typing import Any
 
 import pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
-from tools.backtest_backends._checks_fills import _is_liq_fill
+from tools.backtest_backends._checks_fills import _SignalBatchCheck, _is_liq_fill
 from tools.backtest_backends._contract_specs import (
     ImportCheckId, VerificationPolicy, _BarRow, _CausalBarIndex, _CheckFailed,
     _MARK_OHLC_RANGE_COLS, _VALID_CARRY_MODELS, _bar_avail_ns,
@@ -389,6 +389,7 @@ def _check_mark_liquidations(
     costs_other: Mapping[str, float] | None = None,
     funding_schedule: Sequence[tuple[str, int, str]] | None = None,
     verification_policy: VerificationPolicy | None = None,
+    batch_check: _SignalBatchCheck | None = None,
     price_eps: float = 1e-9,
 ) -> None:
     """Verify reported liquidations AND independently detect omitted mandatory MMR liquidations causally."""
@@ -399,14 +400,14 @@ def _check_mark_liquidations(
     has_mmr = isinstance(maintenance_margin_rates, Mapping) and bool(maintenance_margin_rates)
     if liq_events:
         _req(has_mmr, E, "Mark-price liquidation requires trusted non-empty maintenance_margin_rates")
-    elif not has_mmr:
+    elif not has_mmr and batch_check is None:
         return
-    assert maintenance_margin_rates is not None
+    maintenance_margin_rates = maintenance_margin_rates or {}
 
     expected_set = set(expected_sessions)
     strict_clock = sess_segs is not None
     require_full_liq = strict_clock or policy.require_full_liquidation
-    use_venues = bool(margin_mode == "cross" and venue_by_instrument and venue_capitals)
+    use_venues = bool(venue_by_instrument and venue_capitals and (margin_mode == "cross" or batch_check is not None))
     wallet: dict[str, float] = (
         {v: _req_finite_float(cap, E, f"venue_capitals[{v!r}]", positive=True) for v, cap in (venue_capitals or {}).items()}
         if use_venues else {"__ALL__": float(initial_capital)}
@@ -477,7 +478,7 @@ def _check_mark_liquidations(
     qty: dict[str, float] = {}
     avg_e: dict[str, float] = {}
     iso_m: dict[str, float] = {}
-    exposure: dict[str, tuple[int, float, str]] = {}
+    exposure: dict[str, tuple[int, str]] = {}
     last_mark: dict[str, _BarRow] = {}
     verified_events: set[tuple[str, int, str]] = set()
 
@@ -487,7 +488,7 @@ def _check_mark_liquidations(
         old_q, old_avg = qty.get(inst, 0.0), avg_e.get(inst, 0.0)
         cq = 0.0 if (abs(old_q) <= qty_eps or old_q * dq > 0.0) else min(abs(old_q), abs(dq))
         realized = ((1.0 if old_q > 0.0 else -1.0) * cq * (px - old_avg) * mult) if cq > 0.0 else 0.0
-        v_key = _venue_of(inst) if (margin_mode == "cross" and use_venues) else "__ALL__"
+        v_key = _venue_of(inst)
         if v_key in wallet:
             wallet[v_key] += realized - fv
         nq = old_q + dq
@@ -496,10 +497,10 @@ def _check_mark_liquidations(
             qty.pop(inst, None); avg_e.pop(inst, None); iso_m.pop(inst, None); exposure.pop(inst, None)
         elif abs(old_q) <= qty_eps or old_q * nq < 0.0:
             qty[inst], avg_e[inst] = nq, px
-            exposure[inst] = (int(f["ts_ns"]), px, str(f["session_date"]))
+            exposure[inst] = (int(f["ts_ns"]), str(f["session_date"]))
             iso_m[inst] = abs(nq) * px * mult * imr if margin_mode == "isolated" else 0.0
         elif abs(nq) > abs(old_q):
-            exposure[inst] = (int(f["ts_ns"]), px, str(f["session_date"]))
+            exposure[inst] = (int(f["ts_ns"]), str(f["session_date"]))
             avg_e[inst] = (abs(old_q) * old_avg + abs(dq) * px) / abs(nq)
             qty[inst] = nq
             if margin_mode == "isolated":
@@ -513,15 +514,15 @@ def _check_mark_liquidations(
         bar = last_mark.get(inst)
         if bar is None:
             return None
-        since, fill_px, fill_session = exposure[inst]
+        since, fill_session = exposure[inst]
         # At equal timestamps only the next session's point quote follows the fill.
         next_point = bar.start_ns == bar.end_ns == since and bar.session_date != fill_session
         if bar.end_ns > since or next_point:
             return bar.close
         # At rollover, funding may immediately follow a prior-session fill.
         funded = inst in funded_cids if margin_mode == "isolated" else _venue_of(inst) in funded_venues
-        if funded and ts_ns == since == bar.end_ns and fill_px == bar.close:
-            return fill_px
+        if funded and fill_session != s and ts_ns == since == bar.end_ns:
+            return bar.close
         return None
 
     def _adv_px(inst: str, fresh: set[str], *, allow_hist_range: bool) -> float:
@@ -669,6 +670,8 @@ def _check_mark_liquidations(
             for lc in liq_cfs_here:
                 v_c = _cf_venue(lc)
                 wallet[v_c] += float(lc["base_amount"])
+            if batch_check is not None:
+                batch_check.verify(reg_fills_here, qty, avg_e, wallet, _venue_of, last_mark)
             for rf in reg_fills_here:
                 _apply_fill(rf)
         if not use_venues and costs_other and (oc := float(costs_other.get(s, 0.0))) != 0.0:
@@ -686,45 +689,48 @@ def _check_bar_close_liquidations(
     venue_by_instrument: Mapping[str, str] | None = None, venue_capitals: Mapping[str, float] | None = None,
     costs_other: Mapping[str, float] | None = None,
     liquidation_fee_rate: float | None = None,
+    batch_check: _SignalBatchCheck | None = None,
     funding_verified: bool = False,
 ) -> None:
     """Independently verify bar_close liquidation_close and deferred liquidation_open fills against MMR breaches."""
     E = ImportCheckId.EQUITY_MISMATCH
-    if not any(_is_liq_fill(f) for f in matched_fills):
+    has_liq = any(_is_liq_fill(f) for f in matched_fills)
+    if not has_liq and batch_check is None:
         return
-    _req(
-        isinstance(maintenance_margin_rates, Mapping) and bool(maintenance_margin_rates), E,
-        "Bar-close liquidation fill requires trusted non-empty maintenance_margin_rates for independent trigger verification",
-    )
-    assert maintenance_margin_rates is not None
-    for s_cost, raw_other in (costs_other or {}).items():
-        oc = _req_finite_float(raw_other, E, f"costs.other[{s_cost!r}]")
+    if has_liq:
         _req(
-            oc == 0.0, E,
-            f"Bar-close liquidation verification rejects unverified costs.other={oc!r} on {s_cost}",
+            isinstance(maintenance_margin_rates, Mapping) and bool(maintenance_margin_rates), E,
+            "Bar-close liquidation fill requires trusted non-empty maintenance_margin_rates for independent trigger verification",
         )
-    if liquidation_fee_rate is not None:
-        _check_liquidation_fee_cashflows(
-            matched_fills, cashflows_by_sess, liquidation_fee_rate=liquidation_fee_rate, equity_atol=equity_atol,
-        )
-    for s_cf, rows in cashflows_by_sess.items():
-        for c in rows:
-            kind = str(c.get("kind", ""))
-            if kind == "funding":
-                _req(
-                    funding_verified, E,
-                    f"Bar-close liquidation verification rejects unverified funding cashflow {c.get('cashflow_id')!r} on {s_cf} without snapshot funding_rates",
-                )
-            elif kind == "liquidation":
-                _req(
-                    liquidation_fee_rate is not None, E,
-                    f"Bar-close liquidation verification rejects unverified liquidation cashflow {c.get('cashflow_id')!r} on {s_cf} without liquidation_fee_rate",
-                )
-            else:
-                _req(
-                    False, E,
-                    f"Bar-close liquidation verification rejects unverified {kind!r} cashflow {c.get('cashflow_id')!r} on {s_cf}",
-                )
+        assert maintenance_margin_rates is not None
+        for s_cost, raw_other in (costs_other or {}).items():
+            oc = _req_finite_float(raw_other, E, f"costs.other[{s_cost!r}]")
+            _req(
+                oc == 0.0, E,
+                f"Bar-close liquidation verification rejects unverified costs.other={oc!r} on {s_cost}",
+            )
+        if liquidation_fee_rate is not None:
+            _check_liquidation_fee_cashflows(
+                matched_fills, cashflows_by_sess, liquidation_fee_rate=liquidation_fee_rate, equity_atol=equity_atol,
+            )
+        for s_cf, rows in cashflows_by_sess.items():
+            for c in rows:
+                kind = str(c.get("kind", ""))
+                if kind == "funding":
+                    _req(
+                        funding_verified, E,
+                        f"Bar-close liquidation verification rejects unverified funding cashflow {c.get('cashflow_id')!r} on {s_cf} without snapshot funding_rates",
+                    )
+                elif kind == "liquidation":
+                    _req(
+                        liquidation_fee_rate is not None, E,
+                        f"Bar-close liquidation verification rejects unverified liquidation cashflow {c.get('cashflow_id')!r} on {s_cf} without liquidation_fee_rate",
+                    )
+                else:
+                    _req(
+                        False, E,
+                        f"Bar-close liquidation verification rejects unverified {kind!r} cashflow {c.get('cashflow_id')!r} on {s_cf}",
+                    )
     expected_set = set(expected_sessions)
     use_venues = bool(venue_by_instrument and venue_capitals)
     wallet: dict[str, float] = (
@@ -806,7 +812,7 @@ def _check_bar_close_liquidations(
                     continue
                 wallet[_cf_venue(c)] += float(c["base_amount"])
             breached_now: set[str] = set()
-            if closed_cids:
+            if has_liq and closed_cids:
                 for v_k in sorted(wallet):
                     ov = [c for c in qty if abs(qty[c]) > qty_eps and _venue_of(c) == v_k]
                     if not ov:
@@ -839,6 +845,8 @@ def _check_bar_close_liquidations(
                 _apply_fill(lf)
             for lc in liq_cfs_here:
                 wallet[_cf_venue(lc)] += float(lc["base_amount"])
+            if batch_check is not None:
+                batch_check.verify(reg_fills_here, qty, avg_e, wallet, _venue_of, {})
             for rf in reg_fills_here:
                 _apply_fill(rf)
 

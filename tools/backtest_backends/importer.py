@@ -16,7 +16,7 @@ from targets.signal_export.schema import (
     resolve_slot_calendar_hash, validate_market_identity_mapping,
 )
 from tools.backtest_backends._checks_fills import (
-    _build_bar_index, _build_signal_targets_by_ts, _check_fills_in_bars,
+    _SignalBatchCheck, _build_bar_index, _build_signal_targets_by_ts, _check_fills_in_bars,
     _fill_id_sort_key, _load_orderbook_l2,  # noqa: F401
 )
 from tools.backtest_backends._checks_ledger import (
@@ -65,7 +65,7 @@ def _resolve_snapshot_dir(snapshot_manifest: str | Path | BacktestSnapshotResult
 def _verify_provenance(
     record: ExecutionRecord, *, signal_pack: str | Path, snapshot_manifest: str | Path | BacktestSnapshotResult,
     market_db: str | Path | None, data_bindings: dict[str, Any] | None, slot: Any,
-) -> tuple[DeployArtifactManifest, pd.DataFrame, SnapshotManifest, Path, dict[str, str], dict[str, float], dict[str, str], dict[str, str], str]:
+) -> tuple[DeployArtifactManifest, pd.DataFrame, SnapshotManifest, Path, dict[str, ContractSpecRecord], dict[str, str], str]:
     P = ImportCheckId.PROVENANCE_MISMATCH
     pack_dir = _safe_path(signal_pack, "signal_pack", P)
     _req(not pack_dir.is_symlink() and pack_dir.is_dir(), P, f"signal_pack must be an existing directory: {pack_dir}")
@@ -105,15 +105,12 @@ def _verify_provenance(
         _req(getattr(slot, "slot_id", None) == identity["slot_id"] and resolve_slot_calendar_hash(slot) == identity["calendar_hash"], P, "Current slot disagrees with snapshot/signal_pack identity")
 
     cids = sorted({str(v).strip() for v in (*sig_df["instrument_id"].tolist(), *record.fills["instrument_id"].to_pylist()) if isinstance(v, str) and v.strip()})
-    db_expiries, db_mults, contract_strats, db_roots, base_currency = {}, {}, {}, {}, ""
+    contract_strats = {}
     try:
         with open_market_db(identity["db_id"] if market_db is None else market_db, read_only=True, data_bindings=data_bindings) as (conn, profile, _):
             _req(profile.db_id == identity["db_id"] and profile.profile_hash == identity["profile_hash"], P, f"Current market_db ({profile.db_id!r}, {profile.profile_hash}) != manifest")
             base_currency = str(profile.currency)
             specs = load_contract_specs(cids, conn=conn, slot=slot)
-            db_expiries = {cid: s.expiry_date for cid, s in specs.items() if s.expiry_date is not None}
-            db_mults = {cid: s.multiplier for cid, s in specs.items() if s.multiplier is not None}
-            db_roots = {cid: s.product_root for cid, s in specs.items() if s.product_root is not None}
             tbls = {
         r[0]
         for r in conn.execute(
@@ -135,7 +132,7 @@ def _verify_provenance(
         raise _CheckFailed(check_id, str(exc)) from exc
     except (MarketDbProfileError, OSError, ValueError) as exc:
         raise _CheckFailed(P, f"Read-only market_db identity check failed: {exc}") from exc
-    return sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats, db_roots, base_currency
+    return sig_manifest, sig_df, verified_snap, snap_dir, specs, contract_strats, base_currency
 
 
 def _resolve_snapshot_view_and_sessions(snap: SnapshotManifest, slot: Any) -> tuple[SessionCalendar, str, list[str]]:
@@ -209,7 +206,7 @@ def import_execution_record(
             raise _CheckFailed(ImportCheckId.RECORD_SCHEMA, str(exc)) from exc
         checks.append(ImportCheckItem(ImportCheckId.RECORD_SCHEMA.value, True, "execution_record.v2 schema and digests valid"))
 
-        sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats, db_roots, base_currency = _verify_provenance(
+        sig_manifest, sig_df, verified_snap, snap_dir, specs, contract_strats, base_currency = _verify_provenance(
             record, signal_pack=signal_pack, snapshot_manifest=snapshot_manifest, market_db=market_db, data_bindings=data_bindings, slot=slot,
         )
         try:
@@ -255,6 +252,9 @@ def import_execution_record(
         if opts.valuation_price_source == "mark_price":
             _req(SNAPSHOT_ROLE_MARK_AND_INDEX_BARS in tables_by_role, ImportCheckId.EQUITY_MISMATCH, "valuation_price_source='mark_price' requires role='mark_and_index_bars'; refusing fallback to trade close")
             mark_by_sess, mark_by_inst = _build_mark_bar_index(tables_by_role, snap_dir, cal=cal, view=snap_view)
+        db_expiries = {cid: s.expiry_date for cid, s in specs.items() if s.expiry_date is not None}
+        db_mults = {cid: s.multiplier for cid, s in specs.items() if s.multiplier is not None}
+        db_roots = {cid: s.product_root for cid, s in specs.items() if s.product_root is not None}
         merged_expiries = dict(db_expiries)
         for src_label, src_map in (("pit_metadata.contract_expiries", verified_snap.pit_metadata.get("contract_expiries")), ("contract_expiries", opts.contract_expiries)):
             if isinstance(src_map, Mapping):
@@ -336,11 +336,18 @@ def import_execution_record(
             mark_by_inst=mark_by_inst if opts.valuation_price_source == "mark_price" else None,
             used_bars_out=used_mtm_bars if opts.valuation_price_source == "mark_price" else None,
         )
+        batch_check = None
+        if any("batch_start" in f for f in matched_fills):
+            prices = (
+                {(b.instrument_id, b.end_ns): b.close for b in exact_bars.values()}
+                if opts.fill_model == "bar_close" else {key: b.open for key, b in exact_bars.items()}
+            )
+            batch_check = _SignalBatchCheck(opts, specs, prices, merged_mults)
         effective_mtm_bars = used_mtm_bars if opts.valuation_price_source == "mark_price" else mtm_bars_by_sess
         if opts.valuation_price_source == "mark_price":
             _check_mark_liquidations(
                 matched_fills, cashflows_by_sess, pos_by_sess, recomputed_eod_eq, effective_mtm_bars, mark_by_inst,
-                expected_sessions=expected_sessions, initial_capital=float(opts.initial_capital),
+                expected_sessions=expected_sessions, initial_capital=float(opts.initial_capital), batch_check=batch_check,
                 multipliers=merged_mults, maintenance_margin_rates=opts.maintenance_margin_rates,
                 equity_atol=opts.equity_atol, qty_eps=opts.qty_eps,
                 margin_mode=opts.margin_mode, margin_rates=opts.margin_rates,
@@ -355,7 +362,7 @@ def import_execution_record(
             )
             _check_bar_close_liquidations(
                 matched_fills, cashflows_by_sess, bars_by_inst,
-                expected_sessions=expected_sessions, initial_capital=float(opts.initial_capital),
+                expected_sessions=expected_sessions, initial_capital=float(opts.initial_capital), batch_check=batch_check,
                 multipliers=merged_mults, maintenance_margin_rates=opts.maintenance_margin_rates,
                 equity_atol=opts.equity_atol, qty_eps=opts.qty_eps,
                 venue_by_instrument=opts.venue_by_instrument, venue_capitals=opts.venue_capitals,
