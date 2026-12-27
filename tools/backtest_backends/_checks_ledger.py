@@ -476,7 +476,7 @@ def _check_mark_liquidations(
     qty: dict[str, float] = {}
     avg_e: dict[str, float] = {}
     iso_m: dict[str, float] = {}
-    opened_ns: dict[str, int] = {}
+    exposure: dict[str, tuple[int, float]] = {}
     last_mark: dict[str, _BarRow] = {}
     verified_events: set[tuple[str, int, str]] = set()
 
@@ -492,11 +492,13 @@ def _check_mark_liquidations(
         nq = old_q + dq
         imr = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True) if (margin_mode == "isolated" and isinstance(margin_rates, Mapping) and inst in margin_rates) else 0.0
         if abs(nq) <= qty_eps:
-            qty.pop(inst, None); avg_e.pop(inst, None); iso_m.pop(inst, None); opened_ns.pop(inst, None)
+            qty.pop(inst, None); avg_e.pop(inst, None); iso_m.pop(inst, None); exposure.pop(inst, None)
         elif abs(old_q) <= qty_eps or old_q * nq < 0.0:
-            qty[inst], avg_e[inst], opened_ns[inst] = nq, px, int(f["ts_ns"])
+            qty[inst], avg_e[inst] = nq, px
+            exposure[inst] = (int(f["ts_ns"]), px)
             iso_m[inst] = abs(nq) * px * mult * imr if margin_mode == "isolated" else 0.0
         elif abs(nq) > abs(old_q):
+            exposure[inst] = (int(f["ts_ns"]), px)
             avg_e[inst] = (abs(old_q) * old_avg + abs(dq) * px) / abs(nq)
             qty[inst] = nq
             if margin_mode == "isolated":
@@ -506,14 +508,27 @@ def _check_mark_liquidations(
                 iso_m[inst] = iso_m.get(inst, 0.0) * (abs(nq) / abs(old_q))
             qty[inst] = nq
 
+    def _risk_close(inst: str) -> float | None:
+        bar = last_mark.get(inst)
+        if bar is None:
+            return None
+        since, fill_px = exposure[inst]
+        if bar.end_ns > since:
+            return bar.close
+        # At rollover, funding may immediately follow a prior-session fill.
+        funded = inst in funded_cids if margin_mode == "isolated" else _venue_of(inst) in funded_venues
+        if funded and ts_ns == since == bar.end_ns and fill_px == bar.close:
+            return fill_px
+        return None
+
     def _adv_px(inst: str, fresh: set[str], *, allow_hist_range: bool) -> float:
         b = last_mark[inst]
-        op = opened_ns.get(inst)
-        exposed = op is not None and b.start_ns >= op and b.end_ns > op
-        use_range = exposed and (inst in fresh or (allow_hist_range and not strict_clock))
-        if use_range:
-            return min(b.low, b.close) if qty[inst] > 0.0 else max(b.high, b.close)
-        return b.close
+        close = _risk_close(inst)
+        _req(close is not None, E, f"Liquidation ({inst}) unsupported by mark before position exposure")
+        assert close is not None
+        if b.end_ns > exposure[inst][0] and b.start_ns >= exposure[inst][0] and (inst in fresh or (allow_hist_range and not strict_clock)):
+            return min(b.low, close) if qty[inst] > 0.0 else max(b.high, close)
+        return close
 
     for s in expected_sessions:
         for ts_ns in sorted(ts_by_sess.get(s, ())):
@@ -563,6 +578,10 @@ def _check_mark_liquidations(
             liq_signed_by_cid: dict[str, float] = {}
             for lf in liq_fills_here:
                 lc_id = str(lf["instrument_id"])
+                if strict_clock and lc_id in qty and lf.get("fill_kind") == "liquidation_close" and not lf.get("l2_consumed"):
+                    close = _risk_close(lc_id)
+                    _req(close is not None and math.isclose(float(lf["price"]), close, rel_tol=0., abs_tol=1e-9),
+                         E, f"Liquidation ({lc_id}) has no matching exposure-valid close")
                 liq_signed_by_cid[lc_id] = liq_signed_by_cid.get(lc_id, 0.0) + float(lf["signed_qty"])
             fully_liq_cids = {
                 c for c, lq in liq_signed_by_cid.items()
@@ -577,6 +596,7 @@ def _check_mark_liquidations(
                 if policy.require_full_liquidation and inst in liq_signed_by_cid:
                     _req(inst in fully_liq_cids, E, f"Liquidation ({inst}) on {s} must close full position {qty[inst]} (got {liq_signed_by_cid[inst]})")
                 if margin_mode == "isolated":
+                    _req(not strict_clock or inst in fresh or inst in funded_cids, E, f"Isolated liquidation ({inst}) without fresh mark or funding")
                     _req(isinstance(margin_rates, Mapping) and inst in margin_rates, E, f"Isolated liquidation ({inst}) requires margin_rates")
                     imr = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True)
                     mmr = _req_finite_float(maintenance_margin_rates.get(inst), E, f"maintenance_margin_rates[{inst!r}]", positive=True)
@@ -590,6 +610,8 @@ def _check_mark_liquidations(
                     v_k = _venue_of(inst)
                     ov = [c for c in qty if abs(qty[c]) > qty_eps and _venue_of(c) == v_k]
                     _req(bool(ov) and inst in ov, E, f"Liquidation ({inst}) has no open at-risk position")
+                    _req(not strict_clock or v_k in funded_venues or any(c in fresh for c in ov), E,
+                         f"Cross liquidation ({inst}) without fresh mark or funding")
                     adv_map, mmr_map = {}, {}
                     for k in ov:
                         _req(k in multipliers and math.isfinite(float(multipliers[k])) and float(multipliers[k]) > 0.0, E, f"Missing valid multiplier for {k} at liquidation ({inst})")
@@ -610,7 +632,7 @@ def _check_mark_liquidations(
                         for c in list(qty):
                             if c in fully_liq_cids or not (c in fresh or c in funded_cids):
                                 continue
-                            if c not in maintenance_margin_rates or c not in margin_rates or c not in last_mark or c not in multipliers:
+                            if c not in maintenance_margin_rates or c not in margin_rates or _risk_close(c) is None or c not in multipliers:
                                 continue
                             imr = _req_finite_float(margin_rates[c], E, f"margin_rates[{c!r}]", positive=True)
                             mmr = _req_finite_float(maintenance_margin_rates[c], E, f"maintenance_margin_rates[{c!r}]", positive=True)
@@ -627,7 +649,7 @@ def _check_mark_liquidations(
                         ov = [c for c in qty if abs(qty[c]) > qty_eps and _venue_of(c) == v_k]
                         if not ov or not (any(c in fresh for c in ov) or v_k in funded_venues):
                             continue
-                        if not all(c in maintenance_margin_rates and c in last_mark and c in multipliers for c in ov):
+                        if not all(c in maintenance_margin_rates and _risk_close(c) is not None and c in multipliers for c in ov):
                             continue
                         mmr_map = {c: _req_finite_float(maintenance_margin_rates[c], E, f"maintenance_margin_rates[{c!r}]", positive=True) for c in ov}
                         adv_map = {c: _adv_px(c, fresh, allow_hist_range=False) for c in ov}

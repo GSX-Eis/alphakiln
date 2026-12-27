@@ -4125,3 +4125,55 @@ def test_split_bar_close_import_by_backend(tmp_path: Path, backend: BackendId) -
     else:
         assert not res.ok and res.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
         assert "no unique signal batch" in res.error
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize("mode", ["cross", "isolated"])
+@pytest.mark.parametrize("change", ["open", "add", "flip", "reopen", "reduce"])
+def test_delayed_mark_ledger_window(change, mode, side):
+    """Only a reduction preserves exposure to the full delayed range."""
+    def fill(t, q):
+        return dict(instrument_id="A", session_date=_S0, ts_ns=t, signed_qty=q * side,
+                    price=100., multiplier=1., fee=0., fill_id=f"f-{t}", fill_kind="regular")
+
+    fills = {
+        "open": [fill(8, 10)],
+        "add": [fill(0, 1), fill(8, 9)],
+        "flip": [fill(0, -1), fill(8, 11)],
+        "reopen": [fill(0, 1), fill(2, -1), fill(8, 10)],
+        "reduce": [fill(0, 11), fill(8, -1)],
+    }[change]
+    bar = _BarRow("A", 4, 8, _S0, 70., 130., 100. if change in ("add", "reduce") else 100. - side * 20., avail_ns=9)
+    liquidation = dict(fill(9, -10), fill_id="liq-close-1", fill_kind="liquidation_close", price=bar.close)
+
+    def check(rows):
+        importer_mod._check_mark_liquidations(
+            rows, {}, {}, {}, {}, {"A": [bar]}, expected_sessions=[_S0], initial_capital=120.,
+            multipliers={"A": 1.}, margin_mode=mode, margin_rates={"A": .1}, maintenance_margin_rates={"A": .05},
+            equity_atol=1e-9, qty_eps=1e-9, sess_segs={_S0: [(0, 24)]},
+        )
+
+    with pytest.raises(importer_mod._CheckFailed, match="(?i)liquidation"):
+        check(fills if change == "reduce" else fills + [liquidation])
+    check(fills + [liquidation] if change == "reduce" else fills)
+
+
+@pytest.mark.parametrize("at,price", [(9, 100.), (10, 80.)])
+def test_delayed_mark_cannot_supply_trigger_or_fill(at, price):
+    # A loss after the latest mark creates a deficit. Only the funding clock can act on it.
+    opened = dict(instrument_id="A", session_date=_S0, ts_ns=0, signed_qty=10., price=100.,
+                  multiplier=1., fee=0., fill_id="open", fill_kind="regular")
+    sale = dict(opened, ts_ns=8, signed_qty=-5., price=80., fill_id="reduce")
+    close = dict(opened, ts_ns=at, signed_qty=-5., price=price, fill_id="liq-close-1", fill_kind="liquidation_close")
+    marks = [_BarRow("A", 4, 8, _S0, 100., 100., 100.), _BarRow("A", 0, 4, _S0, 80., 80., 80., avail_ns=9)]
+
+    def check(liq):
+        importer_mod._check_mark_liquidations(
+            [opened, sale, liq], {}, {}, {}, {}, {"A": marks}, expected_sessions=[_S0], initial_capital=110.,
+            multipliers={"A": 1.}, maintenance_margin_rates={"A": .05}, equity_atol=1e-9, qty_eps=1e-9,
+            sess_segs={_S0: [(0, 24)]}, funding_schedule=[("A", 10, _S0)],
+        )
+
+    with pytest.raises(importer_mod._CheckFailed, match="(?i)liquidation"):
+        check(close)
+    check(dict(close, ts_ns=10, price=100.))
