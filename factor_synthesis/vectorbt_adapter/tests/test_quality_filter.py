@@ -2,6 +2,7 @@ from pathlib import Path
 
 import duckdb
 import pandas as pd
+import pytest
 
 from factor_synthesis.vectorbt_adapter.quality_filter import apply_pit_quality_filter
 from utils.market_db import init_market_db, load_market_db_profile_yaml
@@ -83,3 +84,90 @@ def test_pit_quality_filter_requires_only_disclosed_history(tmp_path):
     )
     assert filtered["2022-08-01"] == []
     assert diagnostics["veto_counts"]["2022-08-01"] == 1
+
+
+@pytest.mark.parametrize("future,run", [
+    (30., False), (1e6, False), (15., False),
+    pytest.param(30., True, marks=pytest.mark.slow, id="runner"),
+])
+def test_dividend_revision_prefix(tmp_path, future, run, monkeypatch):
+    from data_pipeline.loaders.import_dividend_events_duckdb import import_dividend_events
+    from utils.jq_ashare_local.aux_features import AShareAuxFeatures, AShareDividendQualityPlugin
+
+    db = tmp_path / "revision.duckdb"
+    stock, other = "000001.XSHE", "000002.XSHE"
+    day = "2022-06-10"
+    cfg = {"enabled": True, "mode": "dividend_cut_veto"}
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("""CREATE TABLE dividend_quality_financial_events (
+            statement_type VARCHAR, stock_code VARCHAR, pub_date DATE, start_date DATE, end_date DATE,
+            net_profit DOUBLE, net_operate_cash_flow DOUBLE, total_liability DOUBLE, total_assets DOUBLE)""")
+        conn.execute("CREATE TABLE valuation_daily(stock_code VARCHAR, date DATE, market_cap DOUBLE)")
+        conn.execute("CREATE TABLE industry_membership(stock_code VARCHAR, date DATE, sw_l1_name VARCHAR)")
+
+        def load(years):
+            rows = [dict(stock_code=stock, report_date=f"{y}-12-31", implementation_pub_date=pub,
+                         a_ex_dividend_date=f"{y+1}-06-25", bonus_ratio_rmb=ratio,
+                         bonus_amount_rmb=1., bonus_type="年度分红", company_name="Example",
+                         plan_progress=None, a_registration_date=None, a_bonus_date=None,
+                         dividend_ratio=0., transfer_ratio=0., bonus_cancel_pub_date=cancel)
+                    for y, pub, ratio, cancel in years]
+            path = tmp_path / "events.csv"
+            pd.DataFrame(rows).to_csv(path, index=False)
+            import_dividend_events(db, path)
+
+        plugin = AShareDividendQualityPlugin(conn)
+        sessions = ["2022-06-02", "2022-06-03", day, "2022-06-18"]
+        grid = pd.DataFrame({"instrument_id": stock, "session_id": sessions,
+                             "timestamp_utc": pd.to_datetime(sessions, utc=True) + pd.Timedelta(hours=7)})
+        feature = "dividend_events.bonus_ratio_rmb"
+
+        def evaluate():
+            pools = {d: [stock, other] for d in sessions}
+            selected, diagnostics = apply_pit_quality_filter(pools, config=cfg, plugin=plugin)
+            aux = AShareAuxFeatures(conn, None).read_aux_features(grid, features=[feature])
+            return selected, diagnostics, aux
+
+        def backtest(enabled=True):
+            from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+            from utils.trading_calendar import TradingCalendar
+
+            dates = pd.to_datetime(["2022-06-09", day, "2022-06-13", "2022-06-14"])
+            calendar = TradingCalendar(dates, dates[0], dates[-1])
+            monkeypatch.setattr("utils.trading_calendar.load_trading_calendar", lambda *a, **kw: calendar)
+            runner = VectorBTBacktestRunner({"top_k_strategy": {
+                "quality_filter": dict(cfg, enabled=enabled), "top_k": 1, "score_source": "input_factor",
+                "cost_rate": 0., "slippage": 0., "enable_tday_filter": False,
+            }}, universe_filter_plugin=plugin)
+            scores = pd.DataFrame({stock: 2., other: 1.}, index=dates)
+            prices = pd.DataFrame({stock: [100., 100., 100., 106.], other: 100.}, index=dates)
+            result = runner.run_backtest(scores, prices, open_df=prices, dynamic_pools={day: [stock, other]},
+                                         rebalance_dates=[dates[1]])
+            assert "error" not in result
+            assert result["portfolio"].assets()[other if enabled else stock].iloc[-1] > 0
+            return result["portfolio"].value()
+
+        load([(2019, "2020-06-02", 10, None), (2020, "2021-06-02", 20, None),
+              (2021, "2022-06-02", 10, None)])
+        before = evaluate()
+        if run:
+            control = backtest(enabled=False)
+            assert control.iloc[-1] / control.iloc[0] - 1 == pytest.approx(.06)
+            initial = backtest()
+        load([(2021, "2022-06-18", future, None)])
+        after = evaluate()
+        assert before[0] == after[0] == {d: [stock, other] if d == sessions[0] else [other] for d in sessions}
+        assert before[1] == after[1]
+        pd.testing.assert_frame_equal(before[2], after[2], check_exact=True)
+        assert after[2][feature].tolist() == [20., 10., 10., 10.]
+        if run:
+            pd.testing.assert_series_equal(initial, backtest(), check_exact=True)
+            assert initial.iloc[-1] / initial.iloc[0] - 1 == 0
+        load([(2021, "2022-06-18", future, "2022-06-21")])
+        selected, _ = apply_pit_quality_filter(
+            {d: [stock, other] for d in [day, "2022-06-19", "2022-06-21", "2022-06-22"]},
+            plugin=plugin, config=cfg)
+        # Adding both 10 and 15 would incorrectly pass the previous year's 20.
+        revised = [stock, other] if future >= 20 else [other]
+        assert selected == {day: [other], "2022-06-19": revised, "2022-06-21": revised,
+                            "2022-06-22": [stock, other]}

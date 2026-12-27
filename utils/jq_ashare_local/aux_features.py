@@ -17,6 +17,7 @@ from utils.market_db import MarketDbProfile
 from utils.market_db.validation import calendar_key, market_db_calendar_bounds
 from utils.session_calendar import SessionCalendar
 
+from .dividend_history import dividend_timeline
 from .panel import BAR_KEYS, TIMEZONE, local_day, table_columns
 
 if TYPE_CHECKING:
@@ -261,6 +262,8 @@ class AShareAuxFeatures:
 
     def _read_table(self, grid: pd.DataFrame, table: str, spec: _FeatureTable,
                     fields: dict[str, str]) -> pd.DataFrame:
+        if table == 'dividend_events':
+            return self._read_dividends(grid, spec, fields)
         columns = table_columns(self.connection, table)
         if spec.clock == 'effective' and spec.columns[0] not in columns:
             spec = _FeatureTable('published', ('pub_date',))
@@ -308,6 +311,32 @@ class AShareAuxFeatures:
             observed = observed.dt.tz_localize('UTC' if spec.clock == 'utc' else TIMEZONE)
         rows[_AVAILABLE] = observed.dt.tz_convert('UTC').astype('datetime64[ns, UTC]')
         rows = rows.loc[rows[_AVAILABLE].le(cutoff)]
+        return self._latest_receipts(grid, rows, fields)
+
+    def _read_dividends(self, grid: pd.DataFrame, spec: _FeatureTable,
+                        fields: dict[str, str]) -> pd.DataFrame:
+        timeline = dividend_timeline(self.connection, local_day(grid.timestamp_utc.max()).date(),
+                                     list(grid.instrument_id.unique()))
+        rows = timeline.frame
+        # Do not expose internal interval bounds or version identifiers as features.
+        public = table_columns(self.connection, timeline.source_table).keys() - {'source_record_id', 'version_key'}
+        missing = set(fields.values()) - public
+        if missing:
+            raise ValueError(f'dividend_events lacks requested fields {sorted(missing)}')
+        if len(spec.columns) == 1:
+            # A later stage repeating a note must not re-publish it.
+            rows = rows.loc[rows[spec.columns[0]].eq(rows.effective_pub_date)]
+        elif spec == _DIVIDEND_PAYOUT:
+            rows.loc[rows.bonus_cancel_pub_date.notna(), list(fields.values())] = np.nan
+        projected = rows[list(fields.values())].copy()
+        projected.columns = list(fields)
+        projected['instrument_id'] = rows.stock_code.astype(object)
+        available = rows.effective_pub_date + pd.Timedelta(days=1)
+        projected[_AVAILABLE] = available.dt.tz_localize(TIMEZONE).dt.tz_convert('UTC').astype('datetime64[ns, UTC]')
+        return self._latest_receipts(grid, projected, fields)
+
+    @staticmethod
+    def _latest_receipts(grid: pd.DataFrame, rows: pd.DataFrame, fields: dict[str, str]) -> pd.DataFrame:
         # Retain every record at the most recently available publication instant.
         receipts = rows[['instrument_id', _AVAILABLE]].drop_duplicates().sort_values(_AVAILABLE)
         matched = pd.merge_asof(grid.sort_values('timestamp_utc'), receipts, by='instrument_id',
@@ -321,7 +350,8 @@ class AShareAuxFeatures:
         keyed['instrument_id'] = keyed.instrument_id.astype(object)
         keyed['timestamp_utc'] = keyed.timestamp_utc.astype('datetime64[ns, UTC]')
         frames = [self._read_table(keyed, table, spec, fields) for (table, spec), fields in groups.items()
-                  if not keyed.empty and table_exists(self.connection, table)]
+                  if not keyed.empty and (table_exists(self.connection, table) or
+                     (table == 'dividend_events' and table_exists(self.connection, 'dividend_events_history')))]
         if not frames:
             empty = keyed.iloc[:0].assign(available_at_utc=pd.DatetimeIndex([], tz='UTC'))
             return empty.reindex(columns=[*_RESULT_KEYS, *dict.fromkeys(features)])
@@ -377,43 +407,18 @@ def _read_dividend_quality_history(
         SELECT statement_type, stock_code, pub_date, start_date, end_date,
                net_profit, net_operate_cash_flow, total_liability, total_assets
         FROM dividend_quality_financial_events
-        WHERE stock_code IN ({placeholders}) AND pub_date <= ?
+        WHERE stock_code IN ({placeholders}) AND pub_date < ?
         """,
         [*stock_list, end_date],
     ).df()
-    dividend_sql = f"""
-        SELECT stock_code, report_date, implementation_pub_date,
-               board_plan_pub_date, shareholders_plan_pub_date,
-               bonus_type, bonus_amount_rmb, bonus_ratio_rmb,
-               dividend_ratio, transfer_ratio
-        FROM dividend_events
-        WHERE stock_code IN ({placeholders})
-          AND COALESCE(board_plan_pub_date, shareholders_plan_pub_date,
-                       implementation_pub_date) IS NOT NULL
-          AND COALESCE(board_plan_pub_date, shareholders_plan_pub_date,
-                       implementation_pub_date) <= ?
-          AND bonus_type = '年度分红'
-          AND COALESCE(bonus_amount_rmb, 0) > 0
-    """
-    try:
-        dividends = connection.execute(dividend_sql, [*stock_list, end_date]).df()
-    except duckdb.BinderException:
-        # Legacy fixtures/DBs predate the early announcement columns.
-        dividends = connection.execute(
-            f"""
-            SELECT stock_code, report_date, implementation_pub_date,
-                   bonus_type, bonus_amount_rmb, bonus_ratio_rmb
-            FROM dividend_events
-            WHERE stock_code IN ({placeholders})
-              AND implementation_pub_date IS NOT NULL
-              AND implementation_pub_date <= ?
-              AND bonus_type = '年度分红'
-              AND COALESCE(bonus_amount_rmb, 0) > 0
-            """,
-            [*stock_list, end_date],
-        ).df()
-        for column in ('board_plan_pub_date', 'shareholders_plan_pub_date', 'dividend_ratio', 'transfer_ratio'):
-            dividends[column] = pd.NaT if column.endswith('_pub_date') else 0.0
+    timeline = dividend_timeline(connection, end_date, stock_list)
+    versions = timeline.frame
+    # Compute intervals before filtering. A cancellation closes the previous payout.
+    dividends = versions.loc[
+        versions.bonus_type.eq('年度分红') & versions.bonus_amount_rmb.gt(0)
+        & versions.bonus_cancel_pub_date.isna()
+    ].rename(columns={'effective_pub_date': 'announcement_date'})
+    dividends.attrs['history_coverage'] = timeline.history_coverage
     valuation = connection.execute(
         f"""
         SELECT stock_code, date, market_cap
@@ -483,9 +488,6 @@ class AShareDividendQualityPlugin:
                     frame[col] = pd.to_datetime(frame[col])
 
         financials = financials.sort_values(['stock_code', 'pub_date', 'end_date'])
-        dividends['announcement_date'] = dividends[
-            ['board_plan_pub_date', 'shareholders_plan_pub_date', 'implementation_pub_date']
-        ].bfill(axis=1).iloc[:, 0]
         dividends['comparable_dps'] = (
             pd.to_numeric(dividends['bonus_ratio_rmb'], errors='coerce') / 10.0
         ) * (
@@ -601,10 +603,18 @@ def _apply_dividend_cut_veto(
     return filtered, diagnostics
 
 
+def _disclosed_dividends(dividends: pd.DataFrame, asof: pd.Timestamp) -> pd.DataFrame:
+    visible = dividends['announcement_date'] < asof
+    if 'next_pub_date' in dividends:
+        end = dividends['next_pub_date']
+        visible &= end.isna() | (asof <= end)
+    return dividends.loc[visible].copy()
+
+
 def _latest_disclosed_dps_growth(dividends: pd.DataFrame | None, asof: pd.Timestamp) -> float | None:
     if dividends is None or dividends.empty:
         return None
-    disclosed = dividends.loc[dividends['announcement_date'] <= asof].copy()
+    disclosed = _disclosed_dividends(dividends, asof)
     if disclosed.empty:
         return None
     disclosed['year'] = disclosed['report_date'].dt.year
@@ -627,14 +637,12 @@ def _quality_features_for_stock(
     asof_ns = asof.value
     nat = pd.NaT.value
     fin_pub = financials['pub_date'].to_numpy(dtype='datetime64[ns]').view('int64')
-    fin_mask = (fin_pub != nat) & (fin_pub <= asof_ns)
+    fin_mask = (fin_pub != nat) & (fin_pub < asof_ns)
     fin = financials.iloc[fin_mask]
 
-    div_ann = dividends['announcement_date'].to_numpy(dtype='datetime64[ns]').view('int64')
-    div_mask = (div_ann != nat) & (div_ann <= asof_ns)
-    if not div_mask.any():
+    div = _disclosed_dividends(dividends, asof)
+    if div.empty:
         return None
-    div = dividends.iloc[div_mask].copy()
 
     # Preserve exact pandas sort/drop_duplicates tie-break & groupby aggregation semantics.
     annual = fin.loc[(fin['statement_type'] == 'income') & fin['end_date'].dt.month.eq(12)]
