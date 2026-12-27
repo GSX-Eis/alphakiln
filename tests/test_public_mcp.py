@@ -56,7 +56,7 @@ SCHEMAS = {
         "frequency": None, "analysis_mode": None, "view": None, "instruments": None,
         "slot_execution_mode": None, "n_truncations": None, "n_pit_samples": None, "seed": None,
         "on_failure": "reject", "output_root": None, "run_id": None, "timeout_sec": None,
-        "dry_run": False,
+        "dry_run": False, "no_cache": False,
     },
     "evaluate_gate": {"request_path": None, "input_path": None, "output_root": None, "run_id": None, "dry_run": False},
 }
@@ -1407,7 +1407,8 @@ _HARNESS_MCP_MAPPINGS: tuple[tuple[str, str, dict[str, str], frozenset[str], dic
          "market_db": "mdb", "start_date": "2024-01-01", "end_date": "2024-01-10", "frequency": "60min",
          "analysis_mode": "time_series", "view": "RTH", "instruments": "A,B",
          "slot_execution_mode": "vectorized", "n_truncations": 4, "n_pit_samples": 7, "seed": 99,
-         "on_failure": "fallback", "output_root": "out", "run_id": "cg1", "timeout_sec": 90, "dry_run": True},
+         "on_failure": "fallback", "output_root": "out", "run_id": "cg1", "timeout_sec": 90,
+         "dry_run": True, "no_cache": True},
     ),
     (
         "evaluate_gate", "gate-evaluate",
@@ -1461,6 +1462,12 @@ def test_harness_mcp_params_and_argv_match_contracts_and_parser(
         )
     if tool_name == "manage_market_db":
         assert parsed.sidecar is True
+    if tool_name == "verify_factor_causality":
+        assert captured[0][1].count("--no-cache") == 1
+        for options in ({}, {"no_cache": False}):
+            captured.clear()
+            assert mcp_server.verify_factor_causality(factor_file="f.py", slot="s.yaml", **options)["ok"]
+            assert "--no-cache" not in captured[0][1]
 
 
 def test_harness_mcp_newly_exposed_remote_and_signal_export_params_parse(
