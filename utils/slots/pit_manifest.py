@@ -62,7 +62,8 @@ def compute_pit_available_at_utc(values: pd.Series, *, clock_kind: str, timezone
         aware = text.str.contains(r'(?:[Zz]|UTC|GMT|[+-]\d{2}:?\d{2}|:\d{2}(?:[.,]\d+)?[+-]\d{2})$', na=False)
         local = pd.to_datetime(text.mask(aware), format='mixed', errors='coerce')
         if delay_dates:
-            date_only = ~text.str.contains(r'[Tt ]\d{1,2}:', na=False)
+            # A date serialized with a naive midnight is still only day-precise.
+            date_only = local.eq(local.dt.normalize())
             local = local.where(~date_only, local + pd.Timedelta(days=1))
         avail = local.dt.tz_localize(zone).dt.tz_convert('UTC')
         if aware.any():

@@ -1864,12 +1864,12 @@ def test_published_varchar_precision_and_prefix(reverse, base_calendar):
     day = '2024-04-20'
     rows = [(day, '16:00:00'), (day + ' 14:30:00', '06:30:00'),
             (day + 'T07:00:00Z', '07:00:00'), (day + 'T09:00:00.123+01:00', '08:00:00.123'),
-            (day + ' 00:00:00', None)]
+            (day + ' 00:00:00', '16:00:00')]
     if reverse:
         rows.reverse()
     values = pd.Series([s for s, _ in rows])
     actual = compute_pit_available_at_utc(values, clock_kind='published', column_type='VARCHAR')
-    assert actual.tolist() == [pd.Timestamp(f'{day}T{t}Z' if t else '2024-04-19T16:00Z') for _, t in rows]
+    assert actual.tolist() == [pd.Timestamp(f'{day}T{t}Z') for _, t in rows]
 
     feature = 'fundamental_income_events.net_profit'
     grid = pd.DataFrame(dict(instrument_id='A', session_id=day,
@@ -1891,11 +1891,43 @@ def test_published_varchar_precision_and_prefix(reverse, base_calendar):
             pd.testing.assert_frame_equal(result.iloc[:2], prefix)
 
 
+@pytest.mark.parametrize('deduplicate', [True, False])
+def test_published_midnight_financial_prefix(base_calendar, deduplicate):
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    instruments = ['000001.XSHE', '000002.XSHE']
+    with duckdb.connect(config={'threads': 1}) as conn:
+        conn.execute("""CREATE TABLE fundamental_income_events AS
+            SELECT code AS instrument_id, DATE '2025-03-31' AS report_date, pub_date, net_profit
+            FROM (VALUES ('000001.XSHE', '2025-04-15 00:00:00', 10),
+                         ('000002.XSHE', '2025-04-15', 20)) v(code, pub_date, net_profit)""")
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+
+        def read(cutoff):
+            return reader.read_pit_financial_events(
+                'fundamental_income_events', instruments, ['net_profit'],
+                as_of_utc=pd.Timestamp(cutoff), deduplicate=deduplicate)
+
+        close, opening = '2025-04-15T07:00Z', '2025-04-16T01:30Z'
+        assert read(close).empty
+        prefix = read(opening)
+        assert prefix.instrument_id.tolist() == instruments
+        assert prefix.net_profit.tolist() == [10, 20]
+        assert prefix.available_at_utc.tolist() == [pd.Timestamp('2025-04-15T16:00Z')] * 2
+
+        conn.execute("""INSERT INTO fundamental_income_events VALUES
+            ('000001.XSHE', DATE '2025-03-31', '2025-04-16 00:00:00', 1000000)""")
+        assert read(close).empty
+        pd.testing.assert_frame_equal(read(opening), prefix)
+        assert 1000000 in read('2025-04-16T16:00Z').net_profit.values
+
+
 @pytest.mark.parametrize('kind,value,expected', [
-    ('VARCHAR', '2024-04-20 14:30:00', '06:30'),
-    ('DATE', '2024-04-20', '16:00'),
-    ('TIMESTAMP', '2024-04-20 14:30:00', '06:30'),
-    ('TIMESTAMPTZ', '2024-04-20 14:30:00+02:00', '12:30'),
+    ('VARCHAR', '2024-04-20 14:30:00', '2024-04-20T06:30Z'),
+    ('DATE', '2024-04-20', '2024-04-20T16:00Z'),
+    ('TIMESTAMP', '2024-04-20 14:30:00', '2024-04-20T06:30Z'),
+    ('TIMESTAMP', '2024-04-20 00:00:00', '2024-04-19T16:00Z'),
+    ('TIMESTAMPTZ', '2024-04-20 14:30:00+02:00', '2024-04-20T12:30Z'),
 ])
 def test_published_sql_precision_and_override(kind, value, expected):
     from utils.slots.pit_manifest import compute_pit_available_at_utc
@@ -1905,7 +1937,7 @@ def test_published_sql_precision_and_override(kind, value, expected):
     override = pd.Timestamp('2024-04-20T01:00Z')
     actual = compute_pit_available_at_utc(values.pub_date, clock_kind='published', column_type=kind,
                                           precise_utc=pd.Series([pd.NaT, override]))
-    assert actual.tolist() == [pd.Timestamp(f'2024-04-20T{expected}Z'), override]
+    assert actual.tolist() == [pd.Timestamp(expected), override]
 
 
 @pytest.mark.parametrize("published", ["2024-04-20T14:30:00.123+08", "2024-04-20T01:30:00.123-05"])
