@@ -1571,7 +1571,7 @@ def test_quality_date_visible_next_session(kind, publication, next_session):
     assert _quality_features_for_stock(pd.Timestamp(next_session), fin, div, val, None)['dividend_years'] == 3
 
 
-@pytest.mark.parametrize("field", ["next_pub_date", "batch_id", "combined_stage", "stage_id"])
+@pytest.mark.parametrize("field", ["next_pub_date", "combined_stage", "stage_id"])
 def test_dividend_internal_interval_is_not_a_feature(connection, field):
     from utils.jq_ashare_local.aux_features import AShareAuxFeatures
 

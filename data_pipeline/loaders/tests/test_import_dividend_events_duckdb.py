@@ -424,3 +424,28 @@ def test_later_shareholder_disclosure_preserves_board_prefix(db, conn, future):
     assert result.history_coverage == "combined_stage_gap"
     assert read(conn, days[-1]).frame.bonus_amount_rmb.tolist() == [future]
     assert aux.read_aux_features(grid, features=[key])[key].tolist() == [10, 10, future]
+
+
+@pytest.mark.parametrize("shareholder", [False, True])
+@pytest.mark.parametrize("order", ["combined", "forward", "reverse"])
+def test_combined_batch_preserves_board_prefix(db, conn, shareholder, order):
+    from utils.jq_ashare_local.aux_features import AShareAuxFeatures
+
+    original = dict(EVENT, board_plan_pub_date=T0, shareholders_plan_pub_date=None,
+                    implementation_pub_date=date(2026, 1, 20) if shareholder else T1,
+                    bonus_amount_rmb=10, bonus_ratio_rmb=10)
+    correction = dict(original, source_record_id=101, bonus_amount_rmb=30,
+                      bonus_ratio_rmb=30, shareholders_plan_pub_date=T2 if shareholder else None,
+                      implementation_pub_date=None if shareholder else T2)
+    if order == "combined":
+        load(db, original, correction)
+    else:
+        for row in ((original, correction) if order == "forward" else (correction, original)):
+            load(db, row)
+    days = [T1, T2, T2 + timedelta(days=1)]
+    grid = pd.DataFrame({"instrument_id": "S00", "session_id": [str(day) for day in days],
+                         "timestamp_utc": pd.to_datetime(days, utc=True)})
+    key = "dividend_events.bonus_ratio_rmb"
+    amount = [read(conn, day).frame.bonus_amount_rmb.tolist() for day in days]
+    feature = AShareAuxFeatures(conn, None).read_aux_features(grid, features=[key])[key].tolist()
+    assert (amount, feature) == ([[10], [10], [30]], [10, 10, 30])
