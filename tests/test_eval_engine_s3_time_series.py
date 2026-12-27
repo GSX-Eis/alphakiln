@@ -361,3 +361,14 @@ def test_portfolio_metrics_time_series_degenerate_and_no_drift() -> None:
     assert pm is not None and pm.summary.status == "horizon_1_not_present" and (pm.summary.sharpe, pm.summary.returns, pm.summary.turnover) == (None, None, None)
     assert "NaN" not in (enc := json.dumps(pm.to_dict(), allow_nan=False)) and "Infinity" not in enc
     assert res_off.portfolio_metrics is None and res_no_h1.horizons[2].ic_summary == res_off.horizons[2].ic_summary
+
+
+@pytest.mark.parametrize("days", [252.0, 365.0])
+def test_time_series_portfolio_annual_sessions(days):
+    times = pd.bdate_range("2026-12-04", periods=3, tz="UTC")
+    panel = _panel([1., 1., 1.], {1: [.01, .02, .03]}, times=times)
+    result = evaluate_time_series(panel, None, block_length=1, annual_trading_days=days)
+    for pm in (result.portfolio_metrics.instruments["A"], result.portfolio_metrics.summary):
+        assert pm.annual_trading_days == days
+        assert pm.returns == pytest.approx(.02 * days)
+        assert pm.sharpe == pytest.approx(2 * np.sqrt(days))

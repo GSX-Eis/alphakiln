@@ -889,3 +889,50 @@ def test_split_cross_window_interleaved_calendars_isolated():
     intra = {r['split']: r for r in evaluate_bars(bars_in_train, labeler=BarReturnLabeler(cals_in_train, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2, split=split_in_train).portfolio_metrics}
     assert intra['train']['status'] == 'conflicting_session_calendars'
     assert intra['oos']['status'] == 'ok' and [y['year'] for y in intra['oos']['yearly']] == [2026]
+
+
+@pytest.mark.parametrize('mode,assets', [('time_series', 'A'), ('time_series', 'AB'), ('cross_sectional', 'AB')])
+@pytest.mark.parametrize('split', [None, {'train_end': '2026-12-07T23:00Z', 'oos_start': '2026-12-08T00:00Z'}])
+def test_bar_portfolio_annual_sessions(mode, assets, split):
+    """NERE-3421 I2: identical daily PnL across a weekend, with different declared calendars."""
+    days = ['2026-12-04', '2026-12-07', '2026-12-08', '2026-12-09']
+    weekday = SessionCalendar('Weekday', days[0], days[-1], custom_sessions={
+        'timezone': 'UTC', 'dates': days,
+        'segments': [{'open': '14:30', 'close': '14:50', 'open_day_offset': 0, 'close_day_offset': 0}],
+    })
+    utc = SessionCalendar('UTC_24X7', days[0], days[-1])
+    bars = pd.concat([
+        pd.DataFrame(dict(
+            timestamp_utc=pd.date_range(f'{day}T14:30Z', periods=4, freq='5min'), instrument_id=asset,
+            frequency='5min', open=100., high=110., low=90., close=100. + sign * change,
+            volume=1., source='SYNTHETIC', data_version='v1', factor_value=sign,
+        ))
+        for day, change in zip(days, [1., 2., 3., 4.])
+        for asset, sign in zip(assets, [1., -1.])
+    ], ignore_index=True)
+
+    def metrics(calendar):
+        return evaluate_bars(
+            bars, labeler=BarReturnLabeler(calendar, horizons=[1]), analysis_mode=mode,
+            split=split, min_cross_section_size=2,
+        ).portfolio_metrics
+
+    base = metrics(weekday)
+    continuous = metrics(utc if len(assets) == 1 else dict.fromkeys(assets, utc))
+    assert {row['split'] for row in continuous} == ({'train', 'oos'} if split else {'full'})
+    for stock, crypto in zip(base, continuous, strict=True):
+        assert stock['annual_trading_days'] == 252.0
+        assert crypto['annual_trading_days'] == 365.0
+        assert stock['n_days'] == crypto['n_days'] == (2 if split else 4)
+        assert crypto['sharpe'] / stock['sharpe'] == pytest.approx(np.sqrt(365 / 252))
+        assert crypto['returns'] / stock['returns'] == pytest.approx(365 / 252)
+        assert crypto['yearly'][0]['returns'] == pytest.approx(crypto['returns'])
+
+    if len(assets) == 2:
+        mixed = metrics({'A': utc, 'B': weekday})
+        assert [(r['split'], r['instrument_id']) for r in mixed] == [
+            (r['split'], r['instrument_id']) for r in continuous
+        ]
+        for row in mixed:
+            assert row['annual_trading_days'] == (365.0 if row['instrument_id'] == 'A' else 252.0)
+            assert row['status'] == 'ok'

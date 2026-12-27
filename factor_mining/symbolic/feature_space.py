@@ -474,14 +474,6 @@ def build_operator_registry(config: dict) -> Dict[str, OperatorSpec]:
                 arg_types=("expr", "expr", "window"),
                 lookback="rolling",
             ),
-            "sequence": OperatorSpec(
-                "sequence",
-                1,
-                2,
-                category="auxiliary",
-                arg_types=("window",),
-                lookback="rolling",
-            ),
             # delta(1) + ts_mean(w) requires child_history + w input bars.
             "rsi": OperatorSpec(
                 "rsi",
