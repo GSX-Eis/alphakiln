@@ -48,8 +48,9 @@ def compute_return_based_weights(
         log: Optional logger.
 
     Returns:
-        1-D weight array normalised to mean = 1, or ``None`` if method is
-        ``"none"`` or not specified.
+        1-D weights normalised to mean 1 per date (globally if cross-sectional
+        weighting is disabled). All-zero groups stay zero. Returns ``None``
+        if method is ``"none"`` or not specified.
     """
     log = log or logger
 
@@ -98,8 +99,7 @@ def compute_return_based_weights(
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{key} must be nonnegative and finite")
     elif method == "softmax":
-        if np.isnan(sw_cfg.get("temperature", 1.0)):
-            raise ValueError("temperature must not be NaN")
+        _softmax_temperature(sw_cfg)
     elif method == "asymmetric_linear":
         for key, default in (("positive_scale", 3.0), ("negative_scale", 1.0), ("epsilon", 0.01)):
             value = sw_cfg.get(key, default)
@@ -110,11 +110,9 @@ def compute_return_based_weights(
         weights = _apply_cross_sectional(y_values, y_index, fn, sw_cfg, log)
     else:
         weights = fn(y_values, sw_cfg)
-
-    # Normalise to mean = 1
-    w_mean = weights.mean()
-    if w_mean > 0:
-        weights = weights / w_mean
+        w_mean = weights.mean()
+        if w_mean > 0:
+            weights = weights / w_mean
 
     # Log diagnostics
     n_eff = float(weights.sum() ** 2 / (weights ** 2).sum()) if len(weights) > 0 else 0.0
@@ -209,10 +207,21 @@ def _quantile_weights(y: np.ndarray, cfg: dict) -> np.ndarray:
     pct = ranks / max(n - 1, 1)  # percentile in [0, 1]
 
     weights = np.full(n, mid_weight, dtype=float)
-    weights[pct >= (1.0 - top_pct)] = top_weight
-    weights[pct < bottom_pct] = bottom_weight
+    if top_pct > 0:
+        weights[pct >= (1.0 - top_pct)] = top_weight
+    if bottom_pct == 1:
+        weights.fill(bottom_weight)
+    else:
+        weights[pct < bottom_pct] = bottom_weight
 
     return weights
+
+
+def _softmax_temperature(cfg: dict) -> float:
+    tau = cfg.get("temperature", 1.0)
+    if not np.isfinite(tau) or tau <= 0:
+        raise ValueError("temperature must be positive and finite")
+    return tau
 
 
 def _softmax_weights(y: np.ndarray, cfg: dict) -> np.ndarray:
@@ -221,9 +230,7 @@ def _softmax_weights(y: np.ndarray, cfg: dict) -> np.ndarray:
 
     ``w_i = softmax(y_i / tau)`` — low tau concentrates weight on the best stocks.
     """
-    tau = cfg.get("temperature", 1.0)
-    if tau <= 0:
-        tau = 1.0
+    tau = _softmax_temperature(cfg)
 
     z = y / tau
     # Numerical stability: subtract max before exp
