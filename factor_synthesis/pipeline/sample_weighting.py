@@ -124,10 +124,27 @@ def compute_return_based_weights(
         labels = y_values[mask]
         if not len(labels):
             continue
-        if cross_sectional and method == "quantile" and len(labels) == 1:
-            # A singleton has no relative rank. Only an all-zero bucket policy excludes it.
-            weights[mask] = float(has_positive_bucket)
-            continue
+        if len(labels) == 1:
+            # A positive singleton normalizes to one. Check its sign without
+            # forming a potentially overflowing product, sum or logit.
+            label = labels[0]
+            if method == "softmax":
+                weights[mask] = 1.0
+                continue
+            if method == "asymmetric_linear":
+                weights[mask] = (
+                    sw_cfg.get("epsilon", 0.01) > 0
+                    or (label > 0 and sw_cfg.get("positive_scale", 3.0) > 0)
+                    or (label < 0 and sw_cfg.get("negative_scale", 1.0) > 0)
+                )
+                continue
+            if method == "return_magnitude":
+                weights[mask] = epsilon > 0 or (label > 0 and cap > 0)
+                continue
+            if cross_sectional:
+                # A singleton has no relative rank.
+                weights[mask] = float(has_positive_bucket)
+                continue
         group_weights = fn(labels, sw_cfg)
         mean = group_weights.mean()
         weights[mask] = group_weights / mean if mean > 0 else group_weights

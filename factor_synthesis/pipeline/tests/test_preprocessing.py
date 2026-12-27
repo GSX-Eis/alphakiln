@@ -3,6 +3,7 @@
 Test preprocessing utilities that use Qlib processors.
 """
 
+from importlib.util import find_spec
 import logging
 import os
 import sys
@@ -313,6 +314,60 @@ def test_finite_label_weights_and_reentry(method, raw):
             np.testing.assert_array_equal(weights[~valid], 0.)
             np.testing.assert_allclose(weights[valid], compute_return_based_weights(
                 labels[valid], index[valid], cfg))
+
+
+@pytest.mark.parametrize("method,label,options", [
+    ("softmax", .05, {"temperature": 1e-310}),
+    ("asymmetric_linear", 2., {"positive_scale": 1e308}),
+    ("asymmetric_linear", -2., {"negative_scale": 1e308, "epsilon": 0.}),
+    ("return_magnitude", 1e308, {"cap": np.inf, "epsilon": 1e308}),
+])
+@pytest.mark.parametrize("extra", [[], [np.nan, np.inf]])
+def test_single_finite_label_has_unit_weight(method, label, options, extra):
+    y = np.array([label, *extra])
+    index = pd.MultiIndex.from_product([[1], range(len(y))])
+    cfg = dict(sample_weight_method=method, sample_weight_config=options)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        weights = compute_return_based_weights(y, index, cfg)
+    np.testing.assert_array_equal(weights, [1.] + [0.] * len(extra))
+
+
+@pytest.mark.parametrize("backend", ["native", "qlib"] if find_spec("qlib") else ["native"])
+def test_weighted_lgb_roundtrip_with_nonfinite_labels(monkeypatch, tmp_path, request, backend):
+    from lightgbm import Booster
+    from factor_synthesis.qlib_adapter import qlib_lgb_model as lgb
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    if backend == "native":
+        monkeypatch.setattr(lgb, "QLIB_LGB_AVAILABLE", False)
+    else:
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        monkeypatch.setenv("QUANT_EXECUTION_DIR", str(tmp_path / "model-tracking"))
+        from qlib.workflow import R
+        request.addfinalizer(lambda: R.end_exp())
+
+    dates = pd.date_range("2024-01-01", periods=7)
+    idx = pd.MultiIndex.from_product([dates, list("ABCD")], names=["datetime", "instrument"])
+    X = pd.DataFrame({"x": np.arange(len(idx)) % 4}, index=idx)
+    y = X.astype(float).rename(columns={"x": "y"})
+    y.iloc[[1, 5, 21], 0] = [np.nan, np.inf, -np.inf]
+    segments = {"train": (dates[0], dates[3]), "valid": (dates[5], dates[5])}
+    cfg = dict(_label_exit_dates=dict(zip(dates[:4], dates[1:5])),
+               sample_weight_method="quantile", lgb_n_estimators=4,
+               lgb_min_child_samples=2, lgb_n_jobs=1, lgb_bagging_freq=0)
+    predictions = []
+    for rows in (np.ones(len(y), dtype=bool), np.isfinite(y.y)):
+        model = lgb.QlibLGBWrapper(cfg.copy())
+        model.fit(FactorPilotDataset(X.loc[rows], y.loc[rows], segments))
+        booster = model.qlib_model.model if backend == "qlib" else model.model.booster_
+        actual = booster.predict(X, num_threads=1)
+        assert np.isfinite(actual).all()
+        reloaded = Booster(model_str=booster.model_to_string())
+        np.testing.assert_allclose(actual, reloaded.predict(X, num_threads=1), rtol=0, atol=1e-12)
+        predictions.append(actual)
+    assert np.ptp(predictions[0]) > 0
+    np.testing.assert_allclose(*predictions, rtol=0, atol=1e-12)
 
 
 @pytest.mark.parametrize("backend", ["native", "qlib"])
