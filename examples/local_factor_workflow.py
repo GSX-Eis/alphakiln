@@ -9,12 +9,17 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-FACTOR_SOURCE = '''from utils.factor_base import FactorBase
+FACTOR_SOURCE = '''import pandas as pd
+from utils.factor_base import FactorBase
 
-def _session_prices(data, calendar):
+def _session_prices(data, factor):
     prices = data.pivot(index="date", columns="code", values="close").sort_index()
-    if calendar is not None and not prices.empty:
-        sessions = calendar.sessions(prices.index.min(), prices.index.max())
+    if not prices.empty:
+        if factor.session_calendar is None:
+            # The standalone bundle uses the tutorial's Monday-Friday calendar.
+            sessions = pd.bdate_range(prices.index.min(), factor.end_date)
+        else:
+            sessions = factor.session_calendar.sessions(prices.index.min(), prices.index.max())
         prices = prices.reindex(sessions.rename("date"))
     return prices
 
@@ -23,7 +28,7 @@ class TutorialFast(FactorBase):
         return self._fetch_raw_data(["close", "factor"], table_name="price_data_daily")
 
     def calculate_factor(self, data):
-        prices = _session_prices(data, self.session_calendar)
+        prices = _session_prices(data, self)
         return prices.pct_change(5, fill_method=None)
 
 class TutorialSlow(FactorBase):
@@ -31,7 +36,7 @@ class TutorialSlow(FactorBase):
         return self._fetch_raw_data(["close", "factor"], table_name="price_data_daily")
 
     def calculate_factor(self, data):
-        prices = _session_prices(data, self.session_calendar)
+        prices = _session_prices(data, self)
         return prices.pct_change(10, fill_method=None)
 
 class TutorialComposite(FactorBase):
@@ -39,7 +44,7 @@ class TutorialComposite(FactorBase):
         return self._fetch_raw_data(["close", "factor"], table_name="price_data_daily")
 
     def calculate_factor(self, data):
-        prices = _session_prices(data, self.session_calendar)
+        prices = _session_prices(data, self)
         # The generated strategy computes at context.previous_date.  Keep this
         # formula contemporaneous so that strategy execution on t uses the
         # same t-1 inputs as the offline synthesis signal on t.
@@ -116,7 +121,7 @@ def run_workflow(output_dir: Path | None = None) -> dict:
     source.write_text(FACTOR_SOURCE)
     classes = {cls.__name__: cls for cls in FactorLoader.load_factor_class_from_file(str(source))}
     requirements = root/'requirements.json'
-    requirements.write_text(json.dumps({'factors': {name: {'requirements': {'daily': {
+    requirements.write_text(json.dumps({'factors': {name: {'runtime': {'output_date': 'exact'}, 'requirements': {'daily': {
         'min_days': 12, 'fields': ['close', 'factor']}}} for name in classes}}, indent=2))
     names = ['TutorialFast', 'TutorialSlow']
     store = MarketFactorValueStore(root/'market_factor_values')
@@ -217,20 +222,12 @@ def run_workflow(output_dir: Path | None = None) -> dict:
         spec.loader.exec_module(bundle_module)
         bundle_module.set_external_get_price(mock_get_price)
 
-        class TutorialAdapter(bundle_module.JQFactorAdapter):
-            def fetch_price(self, securities, end_date, fields):
-                frame = super().fetch_price(securities, end_date, fields)
-                # Restore missing sessions after PIT adjustment, before the bundle slices its window.
-                days = sessions[(sessions >= frame.date.min()) & (sessions <= pd.Timestamp(end_date))]
-                index = pd.MultiIndex.from_product([days, securities], names=['date', 'code'])
-                return frame.set_index(['date', 'code']).reindex(index).reset_index()
-
         execution_date = pd.Timestamp(dates[-1])
         previous_date = pd.Timestamp(dates[-2])
         deployed = bundle_module.compute_factor_batch(
             {'TutorialComposite': bundle_module.TutorialComposite},
             bundle_module.FACTOR_REQUIREMENTS, bundle_module.FACTOR_DEPENDENCIES,
-            codes, str(previous_date.date()), TutorialAdapter,
+            codes, str(previous_date.date()), bundle_module.JQFactorAdapter,
             windows=bundle_module.FACTOR_REQUIRED_WINDOWS,
         )['TutorialComposite'].sort_index()
         offline = scores.reindex(grid).xs(execution_date, level='date').sort_index()

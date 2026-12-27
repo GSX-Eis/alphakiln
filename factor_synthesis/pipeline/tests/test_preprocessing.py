@@ -413,6 +413,35 @@ def test_lgb_finite_label_and_weight_alignment(monkeypatch, backend):
         model.fit(data)
 
 
+@pytest.mark.parametrize("buckets,expected", [
+    ({"top_pct": 0., "bottom_pct": 0., "mid_weight": 0.}, [0., 0., 0., 0.]),
+    ({"bottom_weight": 0.}, [0., 2., 0., 0.]),
+    ({"bottom_pct": 0., "mid_weight": 0.}, [0., 2., 0., 0.]),
+    ({"top_pct": 1., "bottom_pct": 0.}, [1., 1., 1., 0.]),
+])
+def test_quantile_singleton_uses_its_ranked_bucket(buckets, expected):
+    dates = pd.MultiIndex.from_product([pd.to_datetime(["2026-01-05", "2026-01-06"]), ["A", "B"]])
+    config = {"sample_weight_method": "quantile", "sample_weight_config": buckets}
+    labels = np.array([.1, .2, .1, np.nan])
+    np.testing.assert_array_equal(compute_return_based_weights(labels, dates, config), expected)
+
+
+@pytest.mark.parametrize("missing", ["train", "valid"])
+def test_lgb_rejects_nonfinite_series_labels(missing):
+    from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
+
+    dates = pd.date_range("2024-01-02", periods=3)
+
+    class Dataset:
+        def prepare(self, segment, col_set):
+            index = pd.MultiIndex.from_product([[dates[0 if segment == "train" else 2]], ["A"]])
+            return pd.DataFrame({"label": [np.nan if segment == missing else 1.]}, index=index)
+
+    model = QlibLGBWrapper({"_label_exit_dates": {dates[0]: dates[1]}})
+    with pytest.raises(ValueError, match="finite labels"):
+        model.fit(Dataset())
+
+
 @pytest.mark.parametrize("method", ["return_magnitude", "quantile", "softmax", "asymmetric_linear"])
 def test_inactive_strategy_parameters_are_ignored(method):
     index = pd.MultiIndex.from_product([[pd.Timestamp("2026-01-02")], ["A", "B", "C"]])
@@ -1130,4 +1159,3 @@ def test_nere3288_quantile_weight_sum_bounds_schema_and_runtime(top_pct, bottom_
 
 if __name__ == '__main__':
     unittest.main()
-

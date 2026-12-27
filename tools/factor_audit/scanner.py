@@ -762,8 +762,9 @@ class _FactorFileAuditor:
                 else:
                     self._check_table(table, None, line)
             if len(tables) > 1 and len(sources) == len(tables):
+                schemas = [{field.lower() for field in fields} for fields in sources.values()]
                 for col in bare:
-                    if sum(col in fields for fields in sources.values()) != 1:
+                    if sum(col.lower() in fields for fields in schemas) != 1:
                         self._dyn(line, f"ambiguous or unknown unqualified SQL column {col!r}")
             if name:
                 outputs = _cte_output_columns(query, sources, aliases)
