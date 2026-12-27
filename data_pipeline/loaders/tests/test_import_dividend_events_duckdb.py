@@ -365,3 +365,21 @@ def test_future_implementation_does_not_reassign_past_proposals(db, conn, future
                           "timestamp_utc": pd.to_datetime(days, utc=True)})
     assert aux.read_aux_features(mixed, features=[feature])[feature].tolist() == [15, 15, 1e6]
     assert sorted(read(conn, days[-1]).frame.bonus_amount_rmb) == [15, 1e6]
+
+
+@pytest.mark.parametrize("second_implementation", [T2, T2 + timedelta(days=1)])
+def test_dated_proposals_remain_separate_before_implementation(db, conn, second_implementation):
+    first = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=T2,
+                 bonus_amount_rmb=10)
+    second = dict(first, a_ex_dividend_date="2026-02-15", implementation_pub_date=second_implementation,
+                  bonus_amount_rmb=15, source_record_id=101)
+    load(db, first, second)
+    visible = read(conn, T1).frame
+    assert visible.a_ex_dividend_date.isna().all()
+    assert sorted(visible.bonus_amount_rmb) == [10, 15]
+    pd.testing.assert_frame_equal(read(conn, T2).frame, visible, check_exact=True)
+    after = read(conn, T2 + timedelta(days=1)).frame
+    assert sorted(after.bonus_amount_rmb) == [10, 15]
+    assert after.a_ex_dividend_date.count() == (2 if second_implementation == T2 else 1)
+    final = read(conn, second_implementation + timedelta(days=1)).frame
+    assert final.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]

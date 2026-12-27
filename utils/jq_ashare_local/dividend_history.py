@@ -1,8 +1,8 @@
 """Dividend disclosures become visible on the day after publication.
 
 A dated payout is keyed by stock, report and ex-date. An undated plan
-shares an identity with the first ex-date disclosed for that report. Each disclosure replaces
-the preceding state of that event, including when the new state is cancelled.
+shares the first dated event's identity for that report in disclosure order.
+Combined records hide the ex-date before the implementation disclosure.
 """
 from __future__ import annotations
 
@@ -89,11 +89,11 @@ def dividend_timeline(
             FROM stages
             WHERE effective_pub_date < ?::DATE {zeroed}
         ), versions AS (
-            -- Keep NULL as the provisional event key. Only the first disclosed
-            -- ex-date takes over that key, without reassigning earlier rows.
-            SELECT *, nullif(visible_ex, first_value(visible_ex IGNORE NULLS) OVER (
+            -- Distinct raw ex-dates identify separate events even while masked.
+            -- Only the first dated event shares the provisional NULL key.
+            SELECT *, nullif(a_ex_dividend_date, first_value(a_ex_dividend_date IGNORE NULLS) OVER (
                        PARTITION BY stock_code, report_date
-                       ORDER BY effective_pub_date, visible_ex NULLS LAST
+                       ORDER BY effective_pub_date, visible_ex NULLS LAST, a_ex_dividend_date NULLS LAST
                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                    )) AS event_ex
             FROM visible
@@ -111,7 +111,7 @@ def dividend_timeline(
                    PARTITION BY {event} ORDER BY effective_pub_date
                ) AS next_pub_date
         FROM disclosures
-        ORDER BY stock_code, report_date, visible_ex, effective_pub_date
+        ORDER BY stock_code, report_date, visible_ex, effective_pub_date, event_ex
     """, params).fetchdf()
     return DividendHistoryResult(frame, source, coverage)
 
