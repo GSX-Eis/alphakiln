@@ -334,10 +334,31 @@ def _sql_scopes(sql: str) -> list[str] | None:
     """Separate scalar projections and normalize FROM lists at their own depth."""
     sql = _SQL_STR_RE.sub("''", _SQL_COMMENT_RE.sub(" ", sql))
     scopes: list[str] = []
+    projections: list[str] = []
+    with_end = 0
     stack: list[tuple[list[str], str]] = []
     parts: list[str] = []
     clause = ""
     start = 0
+
+    def finish_statement() -> None:
+        if not projections or not with_end:
+            scopes.extend(projections)
+            scopes.append("".join(parts))
+            return
+        # Keep the WITH definitions with their consumers so bare columns are
+        # checked against the right source, not unrelated outer tables.
+        prefix = "".join(parts[:with_end])
+        ctes = {m[1].lower() for m in _CTE_RE.finditer(prefix)}
+        used = False
+        for query in [*projections, "".join(parts[with_end:])]:
+            if any(not schema and rel.lower() in ctes for schema, rel, _ in _TABLE_REF_RE.findall(query)):
+                query = prefix + query
+                used = True
+            scopes.append(query)
+        if not used:
+            scopes.append(prefix)
+
     for match in _SQL_SCOPE_TOKEN.finditer(sql):
         parts.append(sql[start:match.start()])
         start = match.end()
@@ -353,20 +374,25 @@ def _sql_scopes(sql: str) -> list[str] | None:
             if re.match(r"\s*SELECT\b", inner, re.I) and clause == "SELECT":
                 if re.search(r"\b(?:SELECT|FROM)\s*$", inner, re.I):
                     return None
-                scopes.append(inner)
+                projections.append(inner)
                 parts.append(" NULL ")
             else:
                 parts.extend(("(", inner, ")"))
+        elif token == ";" and not stack:
+            finish_statement()
+            projections, parts, clause, with_end = [], [], "", 0
         elif token == ",":
             parts.append(" JOIN " if clause == "FROM" else token)
         else:
+            if not stack and token.upper() == "SELECT" and not with_end and _CTE_RE.match("".join(parts).lstrip()):
+                with_end = len(parts)
             if not token.startswith('"'):
                 clause = token.upper()
             parts.append(token)
     if stack:
         return None
     parts.append(sql[start:])
-    scopes.append("".join(parts))
+    finish_statement()
     return scopes
 
 

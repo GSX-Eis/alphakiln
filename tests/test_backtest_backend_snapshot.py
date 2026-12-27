@@ -1343,3 +1343,30 @@ def test_epoch_session_date_and_snapshot(tmp_path, zone, expected):
     )
     tags = pq.read_table(tmp_path / manifest.tables["events"]["relpath"])["tag"].to_pylist()
     assert tags == (["early"] if zone else ["early", "late"])
+
+
+def test_calendar_snapshot_epoch_ns_matches_iso_and_prefix(tmp_path):
+    from tools.remote.contracts import ContractValidationError
+    from tools.remote.snapshot_export import export_snapshot
+
+    day = "2025-01-02"
+    calendar = SessionCalendar("XSHG", day, "2025-01-03")
+
+    def export(name, times):
+        frame = pd.DataFrame({"timestamp_utc": times, "tag": ["in_s1", "after_close_s1", "future"][:len(times)]})
+        out = tmp_path / name
+        manifest = export_snapshot(
+            out, date_window=dict.fromkeys(("start", "feature_end", "label_end"), day),
+            frames={"bars": frame}, timezone_name="Asia/Shanghai", calendar=calendar, require_remote_enabled=False,
+        )
+        return pq.read_table(out / manifest.tables["bars"]["relpath"]).to_pandas()
+
+    iso = ["2025-01-02T02:00:00Z", "2025-01-02T10:00:00Z"]
+    epoch = [pd.Timestamp(t).value for t in iso]
+    assert export("iso", iso)["tag"].tolist() == ["in_s1"]
+    bars = export("epoch", epoch)
+    assert bars["tag"].tolist() == ["in_s1"]
+    pd.testing.assert_frame_equal(bars, export("prefix", epoch[:1]))
+    pd.testing.assert_frame_equal(bars, export("extended", [*epoch, pd.Timestamp("2025-01-03T02:00Z").value]))
+    with pytest.raises(ContractValidationError):
+        export("invalid", [True])

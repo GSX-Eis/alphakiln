@@ -710,6 +710,8 @@ def test_mcp_remote_disable_switch_blocks_all_remote_entries_without_subprocess_
             _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), executor="colab"))
             _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), executor="colab", remote_dir=str(remote_dir)))
             _assert_rejected(mcp_server.run_time_series_analysis(str(bars_cfg), executor="colab", wait_sec=1))
+            _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), executor="colab", wait_sec=-5))
+            _assert_rejected(mcp_server.run_time_series_analysis(str(bars_cfg), executor="colab", wait_sec=-5))
             _assert_rejected(mcp_server.get_remote_job_status("job-1", remote_dir=str(remote_dir)))
             _assert_rejected(mcp_server.collect_remote_job("job-1", remote_dir=str(remote_dir)))
             _assert_rejected(mcp_server.cancel_remote_job("job-1", remote_dir=str(remote_dir)))
@@ -1688,6 +1690,17 @@ def test_verify_causality_rejects_invalid_enum_from_config_and_pyproject_declare
 @pytest.mark.parametrize("disabled", ["0", "1"])
 def test_local_wait_sec_mcp(run, wait, disabled, monkeypatch):
     monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", disabled)
+    monkeypatch.setattr(mcp_server._WORKER, "call", lambda *args: pytest.fail("invalid wait started worker"))
     result = run("unused.json", executor="local", wait_sec=wait, dry_run=True)
     assert (result["ok"], result["exit_code"], result["error"]["code"]) == (False, 2, "invalid_input")
-    assert "--wait-sec" in result["error"]["message"]
+    assert result["error"]["message"] == "--wait-sec must be a finite number >= 0"
+    assert result["error"]["retryable"] is False
+    assert result["next_actions"] == [result["error"]["fix"]]
+
+
+@pytest.mark.parametrize("wait", [False, True, "1", None, pytest.param(10**400, id="overflow")])
+def test_mcp_invalid_wait_types_without_worker(wait, monkeypatch):
+    monkeypatch.setattr(mcp_server._WORKER, "call", lambda *args: pytest.fail("invalid wait started worker"))
+    for run in (mcp_server.run_single_factor_analysis, mcp_server.run_time_series_analysis):
+        result = run("unused.json", wait_sec=wait)
+        assert (result["exit_code"], result["error"]["code"]) == (2, "invalid_input")

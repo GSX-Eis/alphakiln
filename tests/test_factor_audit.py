@@ -550,6 +550,27 @@ def test_invalid_pit_binding_does_not_abort_manifest(tmp_path: Path) -> None:
      "", [], {}),
     ("SELECT (SELECT close FROM market_bars_1d LIMIT 1) AS ref_c, pe_ratio FROM equity_valuation_1d",
      "", [], {}),
+    ("WITH cte AS (SELECT close FROM market_bars_1d) "
+     "SELECT (SELECT close FROM cte LIMIT 1) AS ref_c, pe_ratio FROM equity_valuation_1d",
+     "", [], {}),
+    ("WITH cte AS (SELECT close FROM market_bars_1d) "
+     "SELECT (SELECT close FROM secret_missing_table LIMIT 1) AS ref_c, pe_ratio FROM equity_valuation_1d",
+     "[missing_data]", ["main.secret_missing_table"], {}),
+    ("WITH cte AS (SELECT close FROM market_bars_1d) "
+     "SELECT (SELECT bad FROM market_bars_1d LIMIT 1), pe_ratio FROM equity_valuation_1d",
+     "[missing_data]", [], {"main.market_bars_1d": ["bad"]}),
+    ("WITH cte AS (SELECT close FROM market_bars_1d) "
+     "SELECT (SELECT close FROM cte LIMIT 1), v.fake_outer_col FROM equity_valuation_1d v",
+     "[missing_data]", [], {"main.equity_valuation_1d": ["fake_outer_col"]}),
+    ("WITH cte AS (SELECT close FROM market_bars_1d) "
+     "SELECT (SELECT bad FROM cte LIMIT 1), pe_ratio FROM equity_valuation_1d",
+     "[missing_data]", [], {"main.market_bars_1d": ["bad"]}),
+    ("WITH cte AS (SELECT close FROM market_bars_1d) "
+     "SELECT (SELECT close FROM cte LIMIT 1), fake_outer_col FROM equity_valuation_1d",
+     "[missing_data]", [], {"main.equity_valuation_1d": ["fake_outer_col"]}),
+    ("WITH cte AS (SELECT close FROM market_bars_1d) "
+     "SELECT (SELECT close FROM main.cte LIMIT 1), pe_ratio FROM equity_valuation_1d",
+     "[missing_data]", ["main.cte"], {}),
 ])
 def test_sql_dependencies(tmp_path: Path, sql: str, prefix: str, table: list[str], fields: dict[str, list[str]]) -> None:
     """R1 P1-1: SQL JOIN table, quoted qualified col, ambiguous multi-table bare col, and implicit alias."""
