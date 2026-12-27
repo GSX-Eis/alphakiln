@@ -7,7 +7,6 @@ from datetime import date
 import duckdb
 import pandas as pd
 
-from utils.bars.catalog import table_exists
 from .panel import table_columns
 
 
@@ -30,7 +29,10 @@ def read_dividend_events_asof(
     source = "dividend_events_history"
     coverage = "recorded_versions"
     extra = ""
-    if not table_exists(connection, source):
+    try:
+        # Resolve the same unqualified name as the read, ignoring unrelated attached catalogs.
+        table_columns(connection, source)
+    except duckdb.CatalogException:
         source = "dividend_events"
         coverage = "snapshot_fallback"
         extra = ", NULL::BIGINT AS source_record_id, NULL::VARCHAR AS version_key"

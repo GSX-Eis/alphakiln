@@ -169,3 +169,38 @@ def test_cancellation_clock_and_tie_break(db, conn):
     assert visible.stock_code.tolist() == ["B", "C", "S00"]
     assert visible.bonus_amount_rmb.tolist() == [1, 1, 0]
     assert visible.effective_pub_date.dt.date.tolist() == [T2] * 3
+
+
+@pytest.mark.parametrize("report,ex_date,implementation", [
+    ("31/12/2025", "15/02/2026", "15/01/2026"),
+    ("2025-12-31", "2026-02-15", "2026-01-15"),
+])
+def test_import_preserves_legacy_csv_date_format(db, conn, report, ex_date, implementation):
+    load(db, dict(EVENT, report_date=report, a_ex_dividend_date=ex_date,
+                  implementation_pub_date=implementation))
+    expected = [(date(2025, 12, 31), date(2026, 2, 15), date(2026, 1, 15))]
+    columns = "report_date, a_ex_dividend_date, implementation_pub_date"
+    assert query(conn, f"SELECT {columns} FROM dividend_events") == expected
+    assert query(conn, f"SELECT {columns} FROM dividend_events_history") == expected
+    key = hashlib.sha256(b'["S00","2025-12-31","2026-02-15","2026-01-15",null]').hexdigest()
+    assert query(conn, "SELECT version_key FROM dividend_events_history") == [(key,)]
+
+
+@pytest.mark.parametrize("setup,namespace", [
+    ("ATTACH ':memory:' AS research", "research.main"),
+    ("CREATE SCHEMA research", "research"),
+])
+def test_snapshot_fallback_with_history_in_another_catalog(conn, setup, namespace):
+    conn.execute(get_table_ddl("dividend_events"))
+    conn.execute("""
+        INSERT INTO dividend_events
+            (stock_code, report_date, a_ex_dividend_date, implementation_pub_date, bonus_amount_rmb)
+        VALUES ('S00', DATE '2025-12-31', DATE '2026-02-01', DATE '2026-01-05', 1)
+    """)
+    conn.execute(setup)
+    conn.execute(get_table_ddl("dividend_events_history").replace(
+        "EXISTS dividend_events_history", f"EXISTS {namespace}.dividend_events_history",
+    ))
+    result = read(conn, T1)
+    assert (result.source_table, result.history_coverage) == ("dividend_events", "snapshot_fallback")
+    assert result.frame.bonus_amount_rmb.tolist() == [1.0]

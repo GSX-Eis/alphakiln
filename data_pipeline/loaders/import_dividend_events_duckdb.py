@@ -52,7 +52,7 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
 def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> None:
     con.execute("""
         CREATE OR REPLACE TEMP TABLE _div_raw AS
-        SELECT * FROM read_csv_auto(?, header=true, union_by_name=true, all_varchar=true)
+        SELECT * FROM read_csv_auto(?, header=true, union_by_name=true)
     """, [str(csv_path)])
     for name in (*_LEGACY_MISSING, "source_record_id"):
         con.execute(f"ALTER TABLE _div_raw ADD COLUMN IF NOT EXISTS {name} VARCHAR")
