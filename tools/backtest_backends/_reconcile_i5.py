@@ -297,7 +297,7 @@ def _reconcile_i5(
         float(weight_tolerance),
         compared_count / len(bar_exceed) if bar_exceed else 0.0,
         missing_reference_rows=missing_ref_rows,
-        status="incomplete" if missing_ref_rows and not use_l2 else "ok",
+        status="incomplete" if missing_ref_rows else "ok",
     )
 
 

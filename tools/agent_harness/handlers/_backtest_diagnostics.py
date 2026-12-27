@@ -121,7 +121,10 @@ def _evaluate_backtest_gate(pm: Any, loss_summary: Any, gate_cfg: Mapping[str, f
             checks.append({"id": key, "passed": False, "actual": None, "threshold": limit, "reason": "target-weight reconciliation is not_applicable in event-driven mode"})
             continue
         if key == "max_abs_weight_deviation" and missing_ref_rows > 0:
-            reason = "no valid reconciliation samples" if actual is None else f"incomplete L2 reconciliation evidence ({missing_ref_rows} row(s) missing reference price)"
+            reason = (
+                "no valid reconciliation samples" if actual is None
+                else f"incomplete reconciliation evidence ({missing_ref_rows} row(s) missing reference price)"
+            )
             checks.append({"id": key, "passed": False, "actual": actual, "threshold": limit, "reason": reason})
             continue
         check = {"id": key, "passed": actual is not None and compare(actual, limit), "actual": actual, "threshold": limit}
