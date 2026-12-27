@@ -178,13 +178,20 @@ def resolve_slot_factor_frequencies(
             f'configured output_frequency={cfg_out!r}'
         )
     feed = getattr(slot, 'bar_feed', None) if slot is not None else None
-    native_cs_intraday_rollup = (
+    is_native_cs = (
         analysis_mode == 'cross_sectional'
         and slot is not None
         and getattr(feed, 'provider_kind', None) != 'jq_ashare_local'
-        and Frequency.parse(input_freq).kind == 'intraday'
     )
-    default_out = '1d' if native_cs_intraday_rollup else input_freq
+    default_out = (
+        '1d' if (is_native_cs and Frequency.parse(input_freq).kind == 'intraday') else input_freq
+    )
+    if is_native_cs and factor_out is None and cfg_out is not None and cfg_out != default_out:
+        raise SlotFrequencyMismatchError(
+            f'Output frequency mismatch: {factor_name} does not declare OUTPUT_FREQUENCY, '
+            f'so configured output_frequency={cfg_out!r} cannot override default {default_out!r} '
+            f'for native cross-sectional Slot; declare OUTPUT_FREQUENCY={cfg_out!r} on {factor_name}'
+        )
     return input_freq, factor_out or cfg_out or default_out
 
 
