@@ -1591,20 +1591,25 @@ def test_g2_cb6_intraday_vwap_missing_money_no_spurious_gap(money_vals: list[flo
 
 
 # ---------------------------------------------------------------------------
-# Gate 1 R1 P0/P1 regression tests (NERE-3351: P0-1, P1-1, P1-2)
+# Gate 1 R1 P0/P1 & Gate 2 CB-2 regression tests (NERE-3351, NERE-3365)
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize(('slot', 'override', 'settings', 'expected'), [
-    pytest.param('02_5min', '    OUTPUT_FREQUENCY = None\n', {'output_frequency': 'daily'}, (0, 0), marks=pytest.mark.slow),
-    ('01_daily', "    DATA_FREQUENCY = '1d'\n    def __init__(self, *a, **kw):\n        kw['data_frequency'] = '5min'\n        super().__init__(*a, **kw)\n", {}, (2, 2)),
+@pytest.mark.parametrize(('slot', 'override', 'settings', 'expected', 'expected_freqs'), [
+    pytest.param('02_5min', '    OUTPUT_FREQUENCY = None\n', {'output_frequency': 'daily'}, (0, 0), ('5min', '1d'), marks=pytest.mark.slow),
+    ('02_5min', '    OUTPUT_FREQUENCY = None\n', {'output_frequency': '5min'}, (2, None), None),
+    pytest.param('02_5min', "    OUTPUT_FREQUENCY = '5min'\n", {'output_frequency': '5min'}, (0, 0), ('5min', '5min'), marks=pytest.mark.slow),
+    pytest.param('02_5min', "    OUTPUT_FREQUENCY = '5min'\n", {}, (0, 0), ('5min', '5min'), marks=pytest.mark.slow),
+    ('01_daily', "    DATA_FREQUENCY = '1d'\n    def __init__(self, *a, **kw):\n        kw['data_frequency'] = '5min'\n        super().__init__(*a, **kw)\n", {}, (2, 2), None),
 ])
 def test_cb2_review_frequency_contract(
     base_mini_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    slot: str, override: str, settings: dict[str, object], expected: tuple[int, int],
+    slot: str, override: str, settings: dict[str, object],
+    expected: tuple[int, int | None], expected_freqs: tuple[str, str] | None,
 ) -> None:
     import json
     import run_analysis_main
     from tools.agent_harness import runner as harness_runner
     from tools.agent_harness.cli import main
+    from utils.market_factor import MarketFactorValueStore
 
     def _inprocess_run_subprocess(
         *, action, output_dir, run_id, command, timeout_sec, started_at, artifacts, json_out, success_metrics_builder,
@@ -1642,12 +1647,13 @@ def test_cb2_review_frequency_contract(
         'class Probe(NativeIntradayVwapGapFactor):\n' + override,
         encoding='utf-8',
     )
+    store_dir = tmp_path / 'store'
     cfg = tmp_path / 'analysis.json'
     cfg.write_text(json.dumps({
         'analysis_settings': settings,
         'analysis_period': {'start_date': '2026-01-13', 'end_date': '2026-01-16'},
         'dynamic_pools': {'all_a': {'rebalance_schedule': 'weekly', 'filters': [{'field': 'paused', 'operator': '==', 'value': 0}]}},
-        'results_database': {'db_backend': 'duckdb', 'duckdb_path': str(tmp_path / 'results.duckdb'), 'factor_values_store': str(tmp_path / 'store')},
+        'results_database': {'db_backend': 'duckdb', 'duckdb_path': str(tmp_path / 'results.duckdb'), 'factor_values_store': str(store_dir)},
     }), encoding='utf-8')
     common = [
         '--factor', str(factor), '--slot', str(CFG_DIR / 'slots' / (slot + '.yaml')),
@@ -1655,43 +1661,72 @@ def test_cb2_review_frequency_contract(
     ]
     rc_mat = main(['single-factor-analysis', *common, '--config', str(cfg), '--materialize-only'])
     mat = json.loads(capsys.readouterr().out)
-    rc_gate = main([
-        'verify-factor-causality', *common,
-        '--instruments', '000001.XSHE,000002.XSHE,600000.XSHG,600001.XSHG',
-        '--start-date', '2026-01-13', '--end-date', '2026-01-16', '--n-truncations', '1', '--n-pit-samples', '1',
-    ])
-    gate = json.loads(capsys.readouterr().out)
-    assert (rc_mat, rc_gate) == expected
-    if expected == (0, 0):
-        assert tuple(mat['metrics'][k] for k in ('frequency', 'output_frequency')) == tuple(
-            gate['metrics'][k] for k in ('frequency', 'output_frequency')
-        ) == ('5min', '1d')
+    assert rc_mat == expected[0], mat.get('error')
+    if expected[0] != 0:
+        assert not store_dir.exists()
+    if expected[1] is not None:
+        rc_gate = main([
+            'verify-factor-causality', *common,
+            '--instruments', '000001.XSHE,000002.XSHE,600000.XSHG,600001.XSHG',
+            '--start-date', '2026-01-13', '--end-date', '2026-01-16', '--n-truncations', '1', '--n-pit-samples', '1',
+        ])
+        gate = json.loads(capsys.readouterr().out)
+        assert rc_gate == expected[1], gate.get('error')
+        if expected == (0, 0):
+            assert expected_freqs is not None
+            assert tuple(mat['metrics'][k] for k in ('frequency', 'output_frequency')) == tuple(
+                gate['metrics'][k] for k in ('frequency', 'output_frequency')
+            ) == expected_freqs
+            identities = MarketFactorValueStore(store_dir).list_identities()
+            assert len(identities) == 1
+            assert (identities['frequency'].iloc[0], identities['output_frequency'].iloc[0]) == expected_freqs
 
 
+@pytest.mark.parametrize(('declared_out', 'settings', 'expected_rc', 'expected_freqs'), [
+    (None, {'output_frequency': 'daily'}, 0, ('5min', '1d')),
+    (None, {}, 0, ('5min', '1d')),
+    (None, {'output_frequency': '5min'}, 2, None),
+    ('5min', {'output_frequency': '5min'}, 0, ('5min', '5min')),
+    ('5min', {}, 0, ('5min', '5min')),
+    ('1d', {'output_frequency': '5min'}, 2, None),
+])
 def test_cb2_review_cross_sectional_output_frequency_fast_contract(
     base_mini_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    declared_out: str | None, settings: dict[str, object], expected_rc: int, expected_freqs: tuple[str, str] | None,
 ) -> None:
     import json
+    import run_analysis_main
     from examples.cn_equity_bars import NativeIntradayVwapGapFactor
     from tools.agent_harness.cli import main
     from tools.agent_harness.handlers.causal_gate import _instantiate_gate_factor
-    from utils.time_axis.frequency import resolve_slot_factor_frequencies, validate_slot_factor_instance_frequencies
+    from utils.time_axis.frequency import (
+        SlotFrequencyMismatchError,
+        resolve_slot_factor_frequencies,
+        validate_slot_factor_instance_frequencies,
+    )
 
-    class _NoOutputDecl(NativeIntradayVwapGapFactor):
-        OUTPUT_FREQUENCY = None
+    class _ProbeDecl(NativeIntradayVwapGapFactor):
+        OUTPUT_FREQUENCY = declared_out
 
     monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps({'market_dbs': {'cn_equity_jq_20y_v1': str(base_mini_db)}}))
-    factor_py = tmp_path / 'probe_no_out.py'
+    factor_py = tmp_path / 'probe_out.py'
     factor_py.write_text(
         'from examples.cn_equity_bars import NativeIntradayVwapGapFactor\n'
         'class Probe(NativeIntradayVwapGapFactor):\n'
-        '    OUTPUT_FREQUENCY = None\n',
+        f'    OUTPUT_FREQUENCY = {declared_out!r}\n',
         encoding='utf-8',
     )
+    store_dir = tmp_path / 'store'
     cfg = tmp_path / 'analysis.json'
     cfg.write_text(json.dumps({
-        'analysis_settings': {'output_frequency': 'daily'},
+        'analysis_settings': settings,
+        'analysis_period': {'start_date': '2026-01-13', 'end_date': '2026-01-16'},
         'dynamic_pools': {'all_a': {'enabled': True}},
+        'results_database': {
+            'db_backend': 'duckdb',
+            'duckdb_path': str(tmp_path / 'results.duckdb'),
+            'factor_values_store': str(store_dir),
+        },
     }), encoding='utf-8')
     rc = main([
         'single-factor-analysis', '--config', str(cfg), '--factor', str(factor_py), '--materialize-only', '--dry-run',
@@ -1699,18 +1734,40 @@ def test_cb2_review_cross_sectional_output_frequency_fast_contract(
         '--market-db', 'cn_equity_jq_20y_v1', '--output-root', str(tmp_path / 'out'),
     ])
     dry = json.loads(capsys.readouterr().out)
-    assert rc == 0 and (dry['metrics']['frequency'], dry['metrics']['output_frequency']) == ('5min', '1d')
+    assert rc == expected_rc, dry.get('error')
 
     with _open_ro(base_mini_db) as conn:
         slot_5m = build_slot_from_config(CFG_DIR / 'slots' / '02_5min.yaml', connection=conn)
-        in_f, out_f = resolve_slot_factor_frequencies(slot_5m, _NoOutputDecl, analysis_mode='cross_sectional')
-        assert (in_f, out_f) == ('5min', '1d')
+        if expected_rc != 0:
+            assert dry['ok'] is False and 'output_frequency' in dry['error']['message'].lower()
+            assert not store_dir.exists()
+            with pytest.raises(SlotFrequencyMismatchError):
+                resolve_slot_factor_frequencies(
+                    slot_5m, _ProbeDecl,
+                    configured_output_frequency=settings.get('output_frequency'),
+                    analysis_mode='cross_sectional',
+                )
+            with pytest.raises(SystemExit) as direct_exc:
+                run_analysis_main.cli_main([
+                    '--config', str(cfg), '--factor', str(factor_py), '--materialize-only',
+                    '--analysis-mode', 'cross_sectional', '--slot-config', str(CFG_DIR / 'slots' / '02_5min.yaml'),
+                    '--market-db', 'cn_equity_jq_20y_v1', '--result-out', str(tmp_path / 'direct' / 'result.json'),
+                ])
+            assert direct_exc.value.code == 2 and not store_dir.exists()
+            return
+
+        assert expected_freqs is not None
+        assert (dry['metrics']['frequency'], dry['metrics']['output_frequency']) == expected_freqs
+        in_f, out_f = resolve_slot_factor_frequencies(slot_5m, _ProbeDecl, analysis_mode='cross_sectional')
+        assert (in_f, out_f) == expected_freqs
         gate_args = argparse.Namespace(analysis_mode='cross_sectional', frequency=None, view='ETH', slot_execution_mode=None)
         inst = _instantiate_gate_factor(
-            _NoOutputDecl, start_date='2026-01-13', end_date='2026-01-14',
+            _ProbeDecl, start_date='2026-01-13', end_date='2026-01-14',
             instruments=['000001.XSHE'], slot=slot_5m, frequency=in_f, output_frequency=out_f, args=gate_args,
         )
-        assert validate_slot_factor_instance_frequencies(slot_5m, inst, expected_input_frequency=in_f, expected_output_frequency=out_f) == ('5min', '1d')
+        assert validate_slot_factor_instance_frequencies(
+            slot_5m, inst, expected_input_frequency=in_f, expected_output_frequency=out_f,
+        ) == expected_freqs
 
 
 def test_cb2_review_stdout_contract(
@@ -1768,4 +1825,32 @@ def test_cb2_weekly_cross_sectional_gate_keeps_weekly_output(
     assert rc == 0, result.get('error')
     assert (result['metrics']['frequency'], result['metrics']['output_frequency']) == ('1w', '1w')
 
+    cfg_default = tmp_path / 'weekly_default.json'
+    cfg_default.write_text(json.dumps({'dynamic_pools': {'all_a': {'enabled': True}}}), encoding='utf-8')
+    rc_ok = main([
+        'single-factor-analysis', '--config', str(cfg_default), '--factor', str(factor),
+        '--materialize-only', '--dry-run', '--analysis-mode', 'cross_sectional', '--slot', str(slot),
+        '--market-db', 'cn_equity_jq_20y_v1', '--output-root', str(tmp_path / 'out_w_ok'),
+    ])
+    res_ok = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0 and (res_ok['metrics']['frequency'], res_ok['metrics']['output_frequency']) == ('1w', '1w')
 
+    store_dir = tmp_path / 'weekly_store'
+    cfg_override = tmp_path / 'weekly_override.json'
+    cfg_override.write_text(json.dumps({
+        'analysis_settings': {'output_frequency': '1d'},
+        'dynamic_pools': {'all_a': {'enabled': True}},
+        'results_database': {
+            'db_backend': 'duckdb',
+            'duckdb_path': str(tmp_path / 'weekly_results.duckdb'),
+            'factor_values_store': str(store_dir),
+        },
+    }), encoding='utf-8')
+    rc_bad = main([
+        'single-factor-analysis', '--config', str(cfg_override), '--factor', str(factor),
+        '--materialize-only', '--analysis-mode', 'cross_sectional', '--slot', str(slot),
+        '--market-db', 'cn_equity_jq_20y_v1', '--output-root', str(tmp_path / 'out_w_bad'),
+    ])
+    res_bad = json.loads(capsys.readouterr().out)
+    assert rc_bad == 2 and res_bad['ok'] is False and 'output_frequency' in res_bad['error']['message'].lower()
+    assert not store_dir.exists()
