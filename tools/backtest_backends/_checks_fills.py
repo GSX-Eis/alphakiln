@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
 from tools.backtest_backends._contract_specs import (
-    ContractSpecRecord, ImportVerificationOptions, ImportCheckId, VerificationPolicy, _BarRow, _l2_err,
+    ContractSpecRecord, ImportVerificationOptions, ImportCheckId, VerificationPolicy, _BarRow, _CausalBarIndex, _l2_err,
     _latest_causal_bar, _norm_date, _req, _req_finite_float,
 )
 from tools.backtest_backends._l2_stream import L2BookMirror, L2OrderbookStream, _L2BookSnapshot
@@ -574,6 +574,12 @@ class _SignalBatchCheck:
     specs: Mapping[str, ContractSpecRecord]
     prices: Mapping[tuple[str, int], float]
     multipliers: Mapping[str, float]
+    fallback_marks: Mapping[str, _CausalBarIndex]
+
+    def position_after(self, inst: str, old: float, delta: float) -> float:
+        # Match the engine's decimal position before computing average entry and PnL.
+        spec = self.specs.get(inst) or ContractSpecRecord(inst)
+        return float(quantize_qty_to_step(to_decimal(old) + to_decimal(delta), spec.qty_step, rounding="nearest"))
 
     def verify(
         self, fills: Sequence[Mapping[str, Any]], qty: Mapping[str, float], avg_entry: Mapping[str, float],
@@ -593,8 +599,15 @@ class _SignalBatchCheck:
                         continue
                     px = self.prices.get((cid, ts))
                     if px is None:
-                        _req(cid in last_marks, F, f"Missing valuation for {cid} at signal batch {ts}")
-                        px = last_marks[cid].close
+                        mark = last_marks.get(cid)
+                        if mark is None and cid in self.fallback_marks:
+                            bars = self.fallback_marks[cid]
+                            mark = _latest_causal_bar(bars, ts)
+                            # The next session's point quote follows the closing batch.
+                            if mark and mark.start_ns == ts and mark.session_date != fill["session_date"]:
+                                mark = _latest_causal_bar([b for b in bars if b.start_ns < ts], ts)
+                        _req(mark is not None, F, f"Missing valuation for {cid} at signal batch {ts}")
+                        px = mark.close
                     pnl.append(held * (px - avg_entry[cid]) * self.multipliers[cid])
                 equities[venue] = wallet[venue] + math.fsum(pnl)
 

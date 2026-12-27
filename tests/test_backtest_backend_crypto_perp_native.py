@@ -3517,12 +3517,12 @@ def test_nere3273_combined_cb1_cb2_cb5_i1_i5_i6_conservation(tmp_path: Path) -> 
             assert math.isclose(cum_q, rec_q, rel_tol=1e-12, abs_tol=1e-9)
 
 
-def _import_perp_bars(env: dict[str, Any], record_dir: Path, model: str = "bar_close"):
+def _import_perp_bars(env: dict[str, Any], record_dir: Path, model: str = "bar_close", source: str = "mark_price"):
     return import_execution_record(
         record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
         options=ImportVerificationOptions(
-            initial_capital=1000, fill_model=model, valuation_price_source="mark_price", require_exact_open=False,
+            initial_capital=1000, fill_model=model, valuation_price_source=source, require_exact_open=False,
             margin_mode="isolated", margin_rates={c: 0.1 for c in env["specs"]},
             maintenance_margin_rates={c: 0.05 for c in env["specs"]},
         ),
@@ -4151,3 +4151,52 @@ def test_missing_close_cannot_override_prior_batch(tmp_path, first, mid, wrong, 
     )
     rejected = _import_perp_bars(env, bad)
     assert not rejected.ok and "signal batch" in rejected.error
+
+
+@pytest.mark.parametrize("model,source", [
+    ("bar_open", "mark_price"), ("bar_close", "mark_price"), ("bar_close", "bar_close"),
+])
+def test_fractional_position_preserves_next_batch_size(tmp_path, model, source):
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, h, w) for h, w in [(0, .3), (4, .9), (8, 1.)]],
+        bars=_bars_4h(_C, [_S0], 1000.),
+        marks=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (1000.,) * 3)),
+        specs={_C: {"qty_step": .1}}, days=(_S0,),
+        rules=_perp_rules(fill_kind=model, fee_rate=0),
+        cfg=CryptoPerpConfig(initial_capital=1000),
+    )
+    assert rec.fills["qty"].to_pylist() == [.3, .6, .1]
+    result = _import_perp_bars(env, run.record_dir, model, source)
+    assert result.ok, result.error
+
+
+@pytest.mark.parametrize("delayed,expected", [(False, 3.), (True, 3.06)])
+def test_held_perp_gap_allows_other_contract_fill_with_close_mtm(tmp_path, delayed, expected):
+    other = "ETHUSDT.BINANCE"
+    bars = _bars_4h(_C, [_S0], 100.)
+    bars.pop(1)
+    marks = pd.DataFrame([
+        row for cid in (_C, other)
+        for row in _mark_4h(cid, [_S0], lambda *_: (100.,) * 3)
+    ])
+    if delayed:
+        # At 08:00 the 04:00 close is visible, but the 08:00 close is not.
+        marks["available_at_utc"] = marks.end_utc
+        marks.loc[0, ["mark_high", "mark_close"]] = 104.
+        marks.loc[1, "available_at_utc"] = _ts(f"{_S0}T12:00Z")
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 0, .5), _signal(_S0, 4, 0.), _signal(_S0, 4, .3, other)],
+        bars=bars + _bars_4h(other, [_S0], 100.), marks=marks,
+        specs={_C: {}, other: {}}, days=(_S0,),
+        cfg=CryptoPerpConfig(initial_capital=1000),
+        rules=_perp_rules(fill_kind="bar_close", fee_rate=0),
+    )
+    assert dict(zip(rec.daily_positions["instrument_id"].to_pylist(),
+                    rec.daily_positions["qty"].to_pylist())) == {_C: 5., other: expected}
+    result = import_execution_record(
+        run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=1000, fill_model="bar_close", valuation_price_source="bar_close"),
+    )
+    assert result.ok, result.error

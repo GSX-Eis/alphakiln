@@ -27,7 +27,7 @@ from tools.backtest_backends._contract_specs import (
     ContractSpecConflictError, ContractSpecRecord, ExecutionLossSummary, ExecutionRecordImportResult,
     ImportCheckId, ImportCheckItem, ImportVerificationOptions, LOSS_DEVIATIONS_FILENAME,
     LOSS_REPORT_FILENAME, LOSS_REPORT_SCHEMA_VERSION, VerificationPolicy,
-    _BarRow, _CheckFailed, _VALID_FILL_MODELS, _VALID_L2_REF_PRICES, _VALID_VALUATION_SOURCES,
+    _BarRow, _CausalBarIndex, _CheckFailed, _VALID_FILL_MODELS, _VALID_L2_REF_PRICES, _VALID_VALUATION_SOURCES,
     _l2_err, _norm_date, _req, _safe_path, load_contract_specs,
 )
 from tools.backtest_backends._l2_stream import L2BookMirror, L2OrderbookStream, _L2BookSnapshot  # noqa: F401
@@ -342,7 +342,12 @@ def import_execution_record(
                 {(b.instrument_id, b.end_ns): b.close for b in exact_bars.values()}
                 if opts.fill_model == "bar_close" else {key: b.open for key, b in exact_bars.items()}
             )
-            batch_check = _SignalBatchCheck(opts, specs, prices, merged_mults)
+            fallback_marks = {}
+            if opts.valuation_price_source == "bar_close":
+                # Signal sizing uses visible marks for held gaps independently of EOD MTM.
+                _, marks = _build_mark_bar_index(tables_by_role, snap_dir, cal=cal, view=snap_view)
+                fallback_marks = {cid: _CausalBarIndex(rows) for cid, rows in marks.items()}
+            batch_check = _SignalBatchCheck(opts, specs, prices, merged_mults, fallback_marks)
         effective_mtm_bars = used_mtm_bars if opts.valuation_price_source == "mark_price" else mtm_bars_by_sess
         if opts.valuation_price_source == "mark_price":
             _check_mark_liquidations(

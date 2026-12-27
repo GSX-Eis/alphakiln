@@ -491,7 +491,7 @@ def _check_mark_liquidations(
         v_key = _venue_of(inst)
         if v_key in wallet:
             wallet[v_key] += realized - fv
-        nq = old_q + dq
+        nq = batch_check.position_after(inst, old_q, dq) if batch_check is not None else old_q + dq
         imr = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True) if (margin_mode == "isolated" and isinstance(margin_rates, Mapping) and inst in margin_rates) else 0.0
         if abs(nq) <= qty_eps:
             qty.pop(inst, None); avg_e.pop(inst, None); iso_m.pop(inst, None); exposure.pop(inst, None)
@@ -787,7 +787,7 @@ def _check_bar_close_liquidations(
         cq = 0.0 if (abs(old_q) <= qty_eps or old_q * dq > 0.0) else min(abs(old_q), abs(dq))
         realized = ((1.0 if old_q > 0.0 else -1.0) * cq * (px - old_avg) * mult) if cq > 0.0 else 0.0
         wallet[_venue_of(inst)] += realized - fv
-        nq = old_q + dq
+        nq = batch_check.position_after(inst, old_q, dq) if batch_check is not None else old_q + dq
         if abs(nq) <= qty_eps:
             qty.pop(inst, None); avg_e.pop(inst, None); pending_liq.discard(inst)
         elif abs(old_q) <= qty_eps or old_q * nq < 0.0:
