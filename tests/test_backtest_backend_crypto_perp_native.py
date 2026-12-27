@@ -44,11 +44,15 @@ def _ts(iso: str) -> pd.Timestamp:
     return pd.Timestamp(iso, tz="UTC")
 
 
-def _perp_rules(
+def _perp_rules(**kwargs: Any) -> ExecutionRuleSet:
+    return parse_execution_rules(_perp_rule_data(**kwargs))
+
+
+def _perp_rule_data(
     *, fill_kind: str = "bar_open", fee_rate: float = 0.0005, imr: float = 0.1, mmr: float = 0.05,
     settlement_hours: list[int] | None = None, kind: str = "linear_perp",
-) -> ExecutionRuleSet:
-    return parse_execution_rules({
+) -> dict[str, Any]:
+    return {
         "schema_version": "execution_rules.v1",
         "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
         "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
@@ -63,7 +67,7 @@ def _perp_rules(
         },
         "products": {},
         "contracts": {},
-    })
+    }
 
 
 def _build_crypto_env(
@@ -3238,7 +3242,9 @@ def test_nere3254_cb5_non_continuous_calendar_l2_clock_advances_after_session_cl
         )
 
 
+@pytest.mark.parametrize("sources", [("engine.py", "strategy.py"), ("_l2_stream.py", "_slippage.py")])
 def test_nere3272_r1_p1_4_runner_source_change_moves_cache_dir(
+    sources: tuple[str, ...],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """NERE-3272 R1 P1-4: 1-byte edits to runner_source_paths move CLI execution_record cache dir to new run_key with reused=False."""
@@ -3270,7 +3276,8 @@ def test_nere3272_r1_p1_4_runner_source_change_moves_cache_dir(
 
     prev_key, init_dir, init_reused = _run("initial")
     assert init_dir.name == prev_key and init_dir.is_dir() and init_reused is False
-    for name in ("_l2_stream.py", "_slippage.py", "strategy.py"):
+    assert _run("repeat") == (prev_key, init_dir, True)
+    for name in sources:
         copies[name].write_bytes(copies[name].read_bytes() + b"\n")
         key, directory, reused = _run(name.replace(".", "-"))
         assert key != prev_key and directory.name == key and directory.is_dir() and reused is False
@@ -3925,3 +3932,127 @@ def test_mark_liquidation_import_honors_price_eps(tmp_path, price_eps, accepted)
     if not accepted:
         assert result.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
         assert "no matching exposure-valid close" in result.error
+
+
+@pytest.mark.parametrize("minimum,event", [
+    ({"min_qty": 2}, "below_min_qty_events"),
+    ({"min_notional": 200}, "below_min_notional_events"),
+])
+def test_nere3424_clipped_add_preserves_position(tmp_path, minimum, event):
+    # At 10x, 990 supports 99 contracts. Target 98, then 110, then a legal reduction.
+    _, run, rec = _replay(
+        tmp_path, [_signal(_S0, 0, .99), _signal(_S0, 4, 1.12), _signal(_S1, 0, .97)],
+        specs={_C: {"qty_step": 1, **minimum}}, cfg=CryptoPerpConfig(initial_capital=990, leverage=10),
+    )
+    assert run.diagnostics["margin_clipped_events"] == 1
+    assert run.diagnostics[event] == 1
+    assert rec.daily_positions["qty"].to_pylist() == [98, 96]
+    assert [(f["side"], f["qty"]) for f in rec.fills.to_pylist()] == [("BUY", 98), ("SELL", 2)]
+    assert rec.equity["equity"].to_pylist() == [990, 990]
+
+
+@pytest.mark.parametrize("target,depth,expected,rejected", [
+    (.2, 1, 10, True), (.2, 2, 12, False), (-.2, 11, 10, True), (0, 9, 0, False),
+    (-.2, 12, -2, False), (-.2, 10, 0, False), (.05, 1, 10, True),
+])
+def test_nere3424_partial_l2_threshold(tmp_path, target, depth, expected, rejected):
+    # Price and contract multiplier offset each other. One lot is worth 100.
+    buying = target > .1
+    depths = [(0, 10), (4, depth)]
+    signals = [_signal(_S0, 0, .1), _signal(_S0, 4, target)]
+    if target == 0:
+        # The first partial close leaves one lot below the minimum. It must still be closable.
+        depths.append((8, 1))
+        signals.append(_signal(_S0, 8, 0))
+    book = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T{hour:02d}:00:00Z"), sequence=i,
+             bid_prices=[49 if hour == 0 or buying else 50], ask_prices=[50 if hour == 0 or buying else 51],
+             bid_sizes=[size], ask_sizes=[size])
+        for i, (hour, size) in enumerate(depths, 1)
+    ])
+    _, run, rec = _replay(
+        tmp_path, signals, l2=book, days=(_S0,),
+        bars=_bars_4h(_C, [_S0], 50), marks=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (50,) * 3)),
+        specs={_C: {"qty_step": 1, "multiplier": 2, "min_notional": 200}},
+        rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0),
+    )
+    assert run.diagnostics["below_min_notional_events"] == int(rejected)
+    assert rec.daily_positions["qty"].to_pylist() == [expected]
+    assert rec.fills["qty"].to_pylist() == ([10] if rejected else [size for _, size in depths])
+    assert rec.equity["equity"].to_pylist() == [10_000]
+
+
+@pytest.mark.parametrize("policy", [None, "hold", "raise"])
+def test_nere3424_missing_bar_cli(tmp_path, monkeypatch, capsys, policy):
+    bars = _bars_4h(_C, [_S0], 100)
+    bars.pop(2)
+    env = _build_crypto_env(
+        tmp_path / "db", bars_rows=bars, signal_rows=[_signal(_S0, 0, .5), _signal(_S0, 8, 0)],
+        specs={_C: {"qty_step": 1}}, mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100,) * 3)),
+        write_aux_to_db=True, end=_S0,
+    )
+    monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: env["slot"])
+    cfg = tmp_path / "bt.json"
+    bt = {"initial_capital": 1000}
+    if policy:
+        bt["futures_execution"] = {"execution_mode": "nominal_weight", "missing_execution_bar_policy": "raise"}
+        bt["top_k_strategy"] = {"futures_execution": {
+            "execution_mode": "futures_contract", "missing_execution_bar_policy": policy,
+        }}
+    cfg.write_text(json.dumps({"backtest": bt}))
+    rc = harness_cli.main(["backtest", "--bundle", str(env["signal_dir"]), "--backend", "crypto_perp_native",
+                           "--config", str(cfg), "--output-root", str(tmp_path / "out")])
+    data = json.loads(capsys.readouterr().out)
+    if policy == "raise":
+        assert rc == 2 and "Missing execution bar" in data["error"]["message"]
+    else:
+        assert rc == 0, data.get("error")
+        record = next(a["path"] for a in data["artifacts"] if a["artifact_type"] == "execution_record")
+        assert read_execution_record(record).daily_positions["qty"].to_pylist() == [5]
+
+
+@pytest.mark.parametrize("overrides,second_rule,conflict", [
+    ({}, {"margin_rate": .2}, None),
+    ({"margin_rate": .1, "maintenance_margin_rate": .05}, {}, None),
+    ({"margin_rate": .2}, {}, "margin_rate"),
+    ({"maintenance_margin_rate": .02}, {}, "maintenance_margin_rate"),
+    ({"margin_rate": .1}, {"margin_rate": .2}, "margin_rate"),
+    ({"maintenance_margin_rate": .05}, {"maintenance_margin_rate": .02}, "maintenance_margin_rate"),
+])
+def test_nere3424_perp_rule_margins(tmp_path, monkeypatch, capsys, overrides, second_rule, conflict):
+    other = "ETHUSDT.BINANCE"
+    cids = (_C, other)
+    env = _build_crypto_env(
+        tmp_path / "db", bars_rows=[b for c in cids for b in _bars_4h(c, [_S0], 100)],
+        signal_rows=[_signal(_S0, 0, .1, c) for c in cids], specs={c: {"qty_step": 1} for c in cids},
+        mark_df=pd.DataFrame([r for c in cids for r in _mark_4h(c, [_S0], lambda *_: (100,) * 3)]),
+        write_aux_to_db=True, end=_S0,
+    )
+    monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: env["slot"])
+    rules = _perp_rule_data(fee_rate=0)
+    rules["carry_model"] = {"kind": "none"}
+    if second_rule:
+        rules["contracts"][other] = {"instrument_kind": "linear_perp", **second_rule}
+    path = tmp_path / "rules.json"
+    path.write_text(json.dumps(rules))
+    cfg = tmp_path / "bt.json"
+    cfg.write_text(json.dumps({"backtest": {
+        "rules_path": str(path), "top_k_strategy": overrides,
+        "futures_execution": {"execution_mode": "futures_contract", "lot_rounding": "floor",
+                              "insufficient_margin_policy": "clip", "liquidation_policy": "liquidate"},
+    }}))
+    for i in range(1 if conflict else 2):
+        rc = harness_cli.main(["backtest", "--bundle", str(env["signal_dir"]), "--config", str(cfg),
+                               "--output-root", str(tmp_path / "out"), "--run-id", f"run{i}"])
+        data = json.loads(capsys.readouterr().out)
+        if conflict:
+            assert rc == 2 and f"futures_execution.{conflict}" in data["error"]["message"]
+            assert (other if second_rule else _C) in data["error"]["message"]
+        else:
+            assert rc == 0, data.get("error")
+            assert data["metrics"]["reused"] is bool(i)
+            if i:
+                assert data["metrics"]["run_key"] == key
+            key = data["metrics"]["run_key"]

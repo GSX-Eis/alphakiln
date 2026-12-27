@@ -300,3 +300,39 @@ def test_native_loader_preserves_annotation_semantics(tmp_path: Path, _base: tup
     ts = s9b._seg_start(_base, "2026-01-05", 0)
     res = _run(_prep(tmp_path / "d", _base, [s9b._bar(ts)], [s9b._sig(ts, 0)]), tmp_path / "exec", "probe:Probe")
     assert res.ok, res.stderr
+
+
+@pytest.mark.parametrize("minimum", [{"min_qty": 2}, {"min_notional": 190}])
+def test_nere3424_perp_group_close_exempts_last_lot(tmp_path, minimum):
+    from tests import test_backtest_backend_crypto_perp_native as cp
+
+    cid, day = cp._C, cp._S0
+    ts = cp._ts(f"{day}T00:00:00Z")
+    book = pd.DataFrame([dict(instrument_id=cid, timestamp_utc=ts, sequence=1,
+                              bid_prices=[99], ask_prices=[100], bid_sizes=[10], ask_sizes=[10])])
+    env = cp._build_crypto_env(
+        tmp_path, bars_rows=cp._bars_4h(cid, [day], 100), signal_rows=[cp._signal(day, 0, 0)],
+        specs={cid: {"qty_step": 1, **minimum}}, l2_df=book, end=day,
+        mark_df=pd.DataFrame(cp._mark_4h(cid, [day], lambda *_: (100,) * 3)),
+    )
+
+    class CloseGroup(cp.CryptoPerpStrategy):
+        def on_step(self, ctx):
+            if ctx.ts_ns == ts.value:
+                for group in ("a", "b"):
+                    ctx.submit_order(cid, "BUY", 3, spread_group_id=group)
+                for qty in (2, 1):
+                    ctx.submit_order(cid, "SELL", qty, spread_group_id="a", reduce_only=True)
+
+    run = cp.run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=cp._perp_rules(fill_kind="l2_orderbook", fee_rate=0),
+        config=cp.CryptoPerpConfig(), strategy=CloseGroup(), bundle_hash=env["bundle"].bundle_hash,
+        signal_file_sha256=env["signal_sha"], snapshot_manifest_sha256=env["snap"].manifest_sha256,
+        backend_config_sha256=cp._CFG_SHA,
+    )
+    rec = read_execution_record(run.record_dir)
+    assert [(f["spread_group_id"], f["side"], f["qty"]) for f in rec.fills.to_pylist()] == [
+        ("a", "BUY", 3), ("b", "BUY", 3), ("a", "SELL", 2), ("a", "SELL", 1),
+    ]
+    assert rec.daily_positions["qty"].to_pylist() == [3]

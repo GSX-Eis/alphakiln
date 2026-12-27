@@ -740,10 +740,51 @@ def _find_staged_rules_file(exec_dir: Path) -> Path | None:
     return None
 
 
-def _has_explicit_margin_rate(cfg_bt: Mapping[str, Any]) -> bool:
+def _has_explicit_futures_field(cfg_bt: Mapping[str, Any], field: str) -> bool:
+    # Match the non-null layers in parse_futures_execution_config before defaults.
     top_fut, top_k = cfg_bt.get("futures_execution"), cfg_bt.get("top_k_strategy")
     sub_fut = top_k.get("futures_execution") if isinstance(top_k, Mapping) else None
-    return any(isinstance(src, Mapping) and src.get("margin_rate") is not None for src in (top_fut, top_k, sub_fut))
+    return any(isinstance(src, Mapping) and src.get(field) is not None for src in (top_fut, top_k, sub_fut))
+
+
+def _has_explicit_margin_rate(cfg_bt: Mapping[str, Any]) -> bool:
+    return _has_explicit_futures_field(cfg_bt, "margin_rate")
+
+
+def _validate_crypto_perp_config(cfg_bt: Mapping[str, Any], futures_cfg: FuturesExecutionConfig) -> None:
+    if _has_explicit_futures_field(cfg_bt, "margin_rates"):
+        raise ValueError("crypto_perp_native does not support futures_execution.margin_rates; use rules_path for contract margins")
+    supported = {
+        "lot_rounding": "floor", "insufficient_margin_policy": "clip", "liquidation_policy": "liquidate",
+        "roll_sizing": "same_lots", "roll_close_fallback_policy": "raise",
+    }
+    if _has_explicit_futures_field(cfg_bt, "execution_mode"):
+        supported["execution_mode"] = "futures_contract"
+    for field, expected in supported.items():
+        value = getattr(futures_cfg, field)
+        if value != expected:
+            raise ValueError(f"crypto_perp_native only supports futures_execution.{field}={expected!r}, got {value!r}")
+
+
+def _validate_crypto_perp_margins(
+    futures_cfg: FuturesExecutionConfig, ruleset: execution_rules.ExecutionRuleSet, contracts: Sequence[str],
+    *, slot: Any, explicit_margin_rate: bool, contract_specs: Mapping[str, ContractSpecRecord],
+) -> None:
+    imr = futures_cfg.margin_rate if explicit_margin_rate else None
+    mmr = futures_cfg.maintenance_margin_rate
+    if imr is None and mmr is None:
+        return
+    for cid in contracts:
+        rule = ruleset.resolve(
+            cid, slot=slot, instrument_kind="linear_perp",
+            product_root=contract_specs[cid].product_root if cid in contract_specs else None,
+        )
+        rule_mmr = rule.margin_rate if rule.maintenance_margin_rate is None else rule.maintenance_margin_rate
+        for field, value, expected in (("margin_rate", imr, rule.margin_rate), ("maintenance_margin_rate", mmr, rule_mmr)):
+            if value is not None and not math.isclose(value, expected, rel_tol=0.0, abs_tol=1e-12):
+                raise ValueError(
+                    f"crypto_perp_native futures_execution.{field} ({value}) must match rules table {field} ({expected}) for {cid!r}"
+                )
 
 
 def _validate_nautilus_margin_config(
@@ -785,6 +826,8 @@ def _validate_backend_preconditions(
         if params.fee_rate != 0.0:
             return None, "nautilus backend reads fees from the shared rules table configured via rules_path; set fee_rate=0"
         _validate_nautilus_config(cfg_bt, futures_cfg, is_native=strategy_ref_arg is not None)
+    if resolved_bid == BackendId.CRYPTO_PERP_NATIVE:
+        _validate_crypto_perp_config(cfg_bt, futures_cfg)
     if params.slippage_overrides is not None and resolved_bid != BackendId.CRYPTO_PERP_NATIVE:
         return None, "backtest.slippage_overrides is only supported for --backend crypto_perp_native"
     if strategy_ref_arg is not None or strategy_params_arg is not None:
