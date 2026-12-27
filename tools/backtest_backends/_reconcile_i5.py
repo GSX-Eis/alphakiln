@@ -182,7 +182,9 @@ def _reconcile_i5(
                         val_px = bar.close if use_close else bar.open
                     # A visible mark can value a holding, never supply an execution reference.
                     if not math.isfinite(val_px) and mark_by_inst is not None:
-                        mark = _latest_causal_bar(mark_by_inst.get(k, ()), ts_ns)
+                        # Session close precedes the next open, even at the same timestamp.
+                        closing_session = eval_s if use_close and segs and ts_ns == segs[-1][1] else None
+                        mark = _latest_causal_bar(mark_by_inst.get(k, ()), ts_ns, session_date=closing_session)
                         if mark is not None:
                             val_px = mark.close
                 if math.isfinite(val_px): gross_pnl += qty_leg * (val_px - ref_px) * mult_leg

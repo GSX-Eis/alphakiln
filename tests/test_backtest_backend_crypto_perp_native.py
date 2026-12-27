@@ -3681,3 +3681,37 @@ def test_i5_marks_held_leg_through_execution_gap(tmp_path: Path, model: str, del
     assert pd.isna(table.loc[table.instrument_id == _C, "price"].iloc[-1])
     row = table.loc[table.instrument_id == other].iloc[0]
     assert (row.price, row.equity, row.actual_weight) == pytest.approx((100, 1020 if delayed else 1000, .3))
+
+
+@pytest.mark.parametrize("closing_mark,next_open", [(100, 120), (104, 98)])
+def test_i5_midnight_recovery_prefix_uses_previous_session_mark(
+    tmp_path: Path, closing_mark: int, next_open: int,
+) -> None:
+    other, days = "ETHUSDT.BINANCE", [_S0, _S1]
+    bars = [b for b in _bars_4h(_C, days, 100)
+            if b["timestamp_utc"] != _ts(f"{_S0}T20:00Z")]
+    bars += _bars_4h(other, days, 100)
+    marks = pd.DataFrame([r for c in (_C, other)
+                          for r in _mark_4h(c, days, lambda *_: (100,) * 3)])
+    marks = marks[["instrument_id", "timestamp_utc", "mark_close"]].copy()
+    midnight = (marks.instrument_id == _C) & (marks.timestamp_utc == _ts(f"{_S1}T00:00Z"))
+    marks.loc[midnight, "mark_close"] = next_open
+    if closing_mark != 100:
+        # The last point belongs to day D but becomes visible exactly at its close.
+        last = (marks.instrument_id == _C) & (marks.timestamp_utc == _ts(f"{_S0}T20:00Z"))
+        marks["available_at_utc"] = marks.timestamp_utc
+        marks.loc[last, "available_at_utc"] = _ts(f"{_S1}T00:00Z")
+        marks.loc[last, "mark_close"] = closing_mark
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 16, .5), _signal(_S0, 20, .3, other)],
+        bars=bars, marks=marks, specs={_C: {}, other: {}}, days=tuple(days),
+        cfg=CryptoPerpConfig(initial_capital=1000),
+        rules=_perp_rules(fill_kind="bar_close", fee_rate=0),
+    )
+    expected = 1000 + 5 * (closing_mark - 100)
+    assert rec.equity["equity"].to_pylist()[0] == pytest.approx(expected)
+    result = _import_perp_bars(env, run.record_dir)
+    assert result.ok, result.error
+    assert result.reconciliation_summary.missing_reference_rows == 1
+    row = result.reconciliation_table.loc[lambda table: table.instrument_id == other].iloc[0]
+    assert (row.equity, row.actual_weight) == pytest.approx((expected, .3))
