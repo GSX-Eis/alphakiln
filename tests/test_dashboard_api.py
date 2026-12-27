@@ -1048,6 +1048,37 @@ def _seed_4mode_db(db_path: Path, root: Path, *, modes_by_factor: dict[str, tupl
     return hashes
 
 
+@pytest.mark.parametrize("variant_suffix", ["+00:00", ".000000+00:00", "+08:00"])
+def test_nere3422_utc_alignment_across_dashboard_views(tmp_path: Path, variant_suffix: str) -> None:
+    db = tmp_path / "utc.duckdb"
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"a": ("raw", "industry"), "b": ("raw",)})
+    # Inject mixed spellings after DuckDB's TIMESTAMPTZ conversion normalizes them.
+    sections = app_mod.adapter._load_snapshot(db)["cross_sections"]
+    utc = [f"2025-01-02T07:{minute:02}:00" for minute in range(0, 25, 5)]
+    raw = [utc[0] + "Z", "2025-01-02T15:05:00+08:00", *(t + "Z" for t in utc[2:])]
+    for key, stamps in [(("a", "raw"), raw), (("a", "industry"), [t + variant_suffix for t in utc]),
+                        (("b", "raw"), [t + "+00:00" for t in utc])]:
+        sections[ids[key]] = [
+            {"signal_timestamp": t, "frequency": "5min", "horizon_bars": 1, "spearman_ic": i / 10}
+            for i, t in enumerate(stamps)
+        ]
+    client = TestClient(app_mod.create_app(db))
+    sheet = client.get("/api/factors/a/tearsheet").json()
+    if variant_suffix == "+08:00":
+        assert sheet["available_neutralizations"] == ["raw"]
+    else:
+        assert sheet["available_neutralizations"] == ["raw", "industry"]
+        assert sheet["variant_summary_strip"][1]["identity_hash"] == ids["a", "industry"]
+    assert sheet["ic_series"]["timestamps"] == raw
+    assert sheet["ic_series"]["raw_ic"] == [0, 0.1, 0.2, 0.3, 0.4]
+    assert sheet["variant_cum_ic_series"]["raw"]["cumulative_ic"] == pytest.approx([0, 0.1, 0.3, 0.6, 1])
+    corr = client.get("/api/factors/correlation").json()
+    assert corr["mode"] == "cross_section_ic_spearman"
+    assert corr["overlap_counts"][0][1] == 5 and corr["matrix"][0][1] == 1
+    compare = client.get("/api/factors/compare", params={"ids": "a,b"}).json()
+    assert compare["equal_weight_summary"]["n_observations"] == 5
+
+
 def test_nere3013_dedup_tearsheet_4mode_and_cache_isolation(tmp_path: Path) -> None:
     db = tmp_path / "four_mode.duckdb"
     modes = ("raw", "industry", "market_cap", "both")
