@@ -270,28 +270,8 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
     jq_target_count = jq_data.get("rebalance", {}).get("target_count", 0)
     local_target_count = local_data.get("rebalance", {}).get("target_count", 0)
     top_k = max(jq_target_count, local_target_count, 1)
-    jq_top_k = {
-        s
-        for s, _ in sorted(
-            (
-                (s, float(r))
-                for s, r in jq_ranks_raw.items()
-                if r is not None and np.isfinite(float(r))
-            ),
-            key=lambda x: (x[1], x[0]),
-        )[:top_k]
-    }
-    local_top_k = {
-        s
-        for s, _ in sorted(
-            (
-                (s, float(r))
-                for s, r in local_ranks_raw.items()
-                if r is not None and np.isfinite(float(r))
-            ),
-            key=lambda x: (x[1], x[0]),
-        )[:top_k]
-    }
+    jq_top_k = _select_top_k(jq_scores, jq_ranks_raw, k=top_k)
+    local_top_k = _select_top_k(local_scores, local_ranks_raw, k=top_k)
     top_k_overlap = len(jq_top_k & local_top_k)
     top_k_overlap_pct = round(top_k_overlap / top_k, 4) if top_k > 0 else None
 
