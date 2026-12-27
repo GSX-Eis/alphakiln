@@ -1170,3 +1170,45 @@ def test_frozen_table_function_fc7(tmp_path, source):
     else:
         assert rec["verdict"] == "blocked"
         assert "external_file_io" in rec["reason"]
+
+
+@pytest.mark.parametrize("imports, call, reason", [
+    ("import pandas as pd", "pd.read_sql_query('SELECT close FROM market_bars_1d', self.conn)", ""),
+    ("from pandas import read_sql_query", "read_sql_query(sql='SELECT close FROM market_bars_1d', con=self.conn)", ""),
+    ("import pandas as pd", "pd.read_sql('SELECT absent FROM market_bars_1d', self.conn)", "missing_data"),
+    ("import pandas as pd", "pd.read_sql_query(self.query, self.conn)", "dynamic_unresolved"),
+    ("from unknown import read_sql_query", "read_sql_query('SELECT close FROM market_bars_1d', self.conn)", "dynamic_unresolved"),
+])
+def test_pandas_native_sql_stays_native(tmp_path, imports, call, reason):
+    path = tmp_path / "factor.py"
+    path.write_text(
+        f"{imports}\nclass F(FactorBase):\n    def load(self):\n        return {call}\n", encoding="utf-8",
+    )
+    rec, _ = scan_file(path)
+    assert rec["verdict"] == ("blocked" if reason else "native"), rec
+    if reason:
+        assert rec["reason"].startswith(f"[{reason}]")
+
+
+@pytest.mark.parametrize("prefix, source, qualifier, column, reason", [
+    ("", "market_bars_1d", "b", "close", ""),
+    ("", "market_bars_1d", "v", "close", "missing_data"),
+    ("", "market_bars_1d", "unknown", "close", "dynamic_unresolved"),
+    ("prices AS (SELECT instrument_id, close AS px FROM market_bars_1d), ", "prices", "b", "px", ""),
+    ("prices AS (SELECT instrument_id, close AS px FROM market_bars_1d), ", "prices", "b", "close", "missing_data"),
+])
+def test_cte_join_expands_qualified_star(tmp_path, prefix, source, qualifier, column, reason):
+    sql = (
+        f"WITH {prefix}bars AS (SELECT {qualifier}.* FROM {source} b "
+        "JOIN equity_valuation_1d v ON b.instrument_id = v.instrument_id) "
+        f"SELECT {column} FROM bars"
+    )
+    path = tmp_path / "factor.py"
+    path.write_text(
+        f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(path)
+    assert rec["verdict"] == ("blocked" if reason else "native"), rec
+    if reason:
+        assert rec["reason"].startswith(f"[{reason}]")

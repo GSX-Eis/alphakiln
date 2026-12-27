@@ -393,7 +393,9 @@ def _select_item(item: str) -> tuple[str, str | None]:
     return s, None
 
 
-def _cte_output_columns(query: str, sources: dict[str, set[str] | frozenset[str]]) -> set[str] | None:
+def _cte_output_columns(
+    query: str, sources: dict[str, set[str] | frozenset[str]], aliases: dict[str, str],
+) -> set[str] | None:
     projection = re.search(r"\bSELECT\s+(.*?)(?:\bFROM\b|$)", query, re.I | re.S)
     if not projection:
         return None
@@ -403,7 +405,13 @@ def _cte_output_columns(query: str, sources: dict[str, set[str] | frozenset[str]
         expr, alias = _select_item(item)
         if alias:
             outputs.add(alias)
-        elif expr == "*" or _QUAL_STAR_RE.fullmatch(expr):
+        elif _QUAL_STAR_RE.fullmatch(expr):
+            qualifier = expr[:-2].strip('"').lower()
+            source = aliases.get(qualifier)
+            if source not in sources:
+                return None
+            outputs.update(sources[source])
+        elif expr == "*":
             if len(sources) != 1:
                 return None
             outputs.update(next(iter(sources.values())))
@@ -414,7 +422,9 @@ def _cte_output_columns(query: str, sources: dict[str, set[str] | frozenset[str]
     return outputs
 
 
-def _parse_static_sql(cleaned: str, ctes: set[str]) -> tuple[list[str], dict[str, list[str]], list[str], list[str]]:
+def _parse_static_sql(
+    cleaned: str, ctes: set[str],
+) -> tuple[list[str], dict[str, list[str]], list[str], list[str], dict[str, str]]:
     tables, alias_map, schema_pairs, functions = [], {}, set(), []
     for schema, rel, paren, alias in _TABLE_REF_RE.findall(cleaned):
         if paren:
@@ -457,7 +467,7 @@ def _parse_static_sql(cleaned: str, ctes: set[str]) -> tuple[list[str], dict[str
     if len(tables) == 1:
         cols[tables[0]].extend(c for c in bare_cols if c not in cols[tables[0]])
         bare_cols = []
-    return tables, dict(cols), bare_cols, functions
+    return tables, dict(cols), bare_cols, functions, alias_map
 
 
 _METHOD = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -486,7 +496,8 @@ class _LocalModules:
                 module = node.module if isinstance(node, ast.ImportFrom) else alias.name
                 symbol = alias.name if isinstance(node, ast.ImportFrom) and module else ""
                 key = alias.asname or alias.name
-                bindings[key] = (None, symbol)
+                external = ".".join(filter(None, (module, symbol)))
+                bindings[key] = (None, "." * level + external)
                 parents = [path.parents[level - 1]] if level else [self.root, path.parent]
                 for parent in parents:
                     target = parent.joinpath(*(module or alias.name).split("."))
@@ -725,7 +736,7 @@ class _FactorFileAuditor:
                 ctes.clear()
                 origins.clear()
                 continue
-            tables, cols, bare, functions = _parse_static_sql(query, set(ctes))
+            tables, cols, bare, functions, aliases = _parse_static_sql(query, set(ctes))
             for fn in functions:
                 if fn in _FILE_FUNCTIONS:
                     self._dyn(line, f"external_file_io: {fn}()")
@@ -755,7 +766,7 @@ class _FactorFileAuditor:
                     if sum(col in fields for fields in sources.values()) != 1:
                         self._dyn(line, f"ambiguous or unknown unqualified SQL column {col!r}")
             if name:
-                outputs = _cte_output_columns(query, sources)
+                outputs = _cte_output_columns(query, sources, aliases)
                 if outputs is None:
                     self._dyn(line, f"unresolved CTE projection {name}")
                 ctes[name] = outputs or set()
@@ -974,7 +985,15 @@ class _FactorFileAuditor:
                             self.pending.append((source, owner, method))
                         elif source is None:
                             args = [*node.args, *(kw.value for kw in node.keywords)]
-                            if any(_is_connection(arg, connections) for arg in args):
+                            root_name, _, suffix = target.partition(".")
+                            binding = local.get(root_name) or self.modules.imports[self.path].get(root_name)
+                            external = ".".join(filter(None, (binding[1], suffix))) if binding else ""
+                            # Pandas queries are checked by _audit_call below.
+                            known_sql = (
+                                external in {"pandas.read_sql", "pandas.read_sql_query"}
+                                and target.rsplit(".", 1)[-1] in _SQL_CALLS
+                            )
+                            if not known_sql and any(_is_connection(arg, connections) for arg in args):
                                 self._dyn(node.lineno, f"unresolved imported helper {target}()")
                         elif source != self.path and not owner:
                             self._dyn(node.lineno, f"unresolved local helper {target}()")
