@@ -3496,3 +3496,153 @@ def test_nere3273_combined_cb1_cb2_cb5_i1_i5_i6_conservation(tmp_path: Path) -> 
             rec_q = float(dp_df[(dp_df["session_date"] == s_date) & (dp_df["instrument_id"] == cid)]["qty"].iloc[0])
             assert math.isclose(cum_q, rec_q, rel_tol=1e-12, abs_tol=1e-9)
 
+
+def _import_perp_bars(env: dict[str, Any], record_dir: Path, model: str = "bar_close"):
+    return import_execution_record(
+        record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=1000, fill_model=model, valuation_price_source="mark_price", require_exact_open=False,
+            margin_mode="isolated", margin_rates={c: 0.1 for c in env["specs"]},
+            maintenance_margin_rates={c: 0.05 for c in env["specs"]},
+        ),
+    )
+
+
+@pytest.mark.parametrize("signals, expected", [
+    ([(8, 0.5)], []),
+    pytest.param([(4, 0.5), (8, -0.5)], [("BUY", 5.0)], id="missing_close"),
+])
+def test_nere3413_missing_close_batch(tmp_path: Path, signals, expected) -> None:
+    bars = _bars_4h(_C, [_S0], 100)
+    bars.pop(2)
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, h, w) for h, w in signals], bars=bars, days=(_S0,),
+        rules=_perp_rules(fill_kind="bar_close", fee_rate=0), cfg=CryptoPerpConfig(initial_capital=1000),
+    )
+    assert [(f["side"], f["qty"]) for f in rec.fills.to_pylist()] == expected
+    assert rec.equity["equity"].to_pylist() == pytest.approx([1000.0])
+    assert run.diagnostics["missing_execution_bar_events"] == 1
+    result = _import_perp_bars(env, run.record_dir)
+    assert result.ok, result.error
+    assert result.reconciliation_summary.coverage == (0.5 if expected else 0.0)
+    assert result.reconciliation_summary.missing_reference_rows == 1
+    assert result.reconciliation_table.actual_qty.tolist() == ([5, 5] if expected else [0])
+
+
+@pytest.mark.parametrize("model", ["bar_open", "bar_close"])
+def test_nere3413_missing_execution_raise(tmp_path: Path, model: str) -> None:
+    bars = _bars_4h(_C, [_S0], 100)
+    bars.pop(2)
+    with pytest.raises(BacktestBackendError, match="Missing execution bar"):
+        _replay(tmp_path, [_signal(_S0, 8, 0.5)], bars=bars, days=(_S0,),
+                cfg=CryptoPerpConfig(initial_capital=1000, missing_execution_bar_policy="raise"),
+                rules=_perp_rules(fill_kind=model, fee_rate=0))
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_nere3413_implicit_flat_in_sparse_batch(tmp_path: Path, missing: bool) -> None:
+    other = "ETHUSDT.BINANCE"
+    bars = _bars_4h(other, [_S0], 100)
+    if missing:
+        bars.pop(2)
+    marks = pd.DataFrame([r for c in (_C, other) for r in _mark_4h(c, [_S0], lambda *_: (100,) * 3)])
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 4, 0.5), _signal(_S0, 8, 0.3, other)], marks=marks,
+        bars=bars + _bars_4h(_C, [_S0], 100), specs={_C: {}, other: {}}, days=(_S0,),
+        cfg=CryptoPerpConfig(initial_capital=1000), rules=_perp_rules(fill_kind="bar_close", fee_rate=0),
+    )
+    assert [(r["timestamp_utc"].hour, r["instrument_id"], r["side"], r["qty"]) for r in rec.fills.to_pylist()] == [
+        (8, _C, "BUY", 5), (12, _C, "SELL", 5),
+    ] + ([] if missing else [(12, other, "BUY", 3)])
+    result = _import_perp_bars(env, run.record_dir)
+    assert result.ok, result.error
+    assert result.reconciliation_summary.coverage == (0.5 if missing else 1.0)
+    assert result.reconciliation_summary.missing_reference_rows == int(missing)
+
+
+@pytest.mark.parametrize("future_px", [90, 105])
+def test_nere3413_gap_midnight_recovery_prefix(tmp_path: Path, future_px: int) -> None:
+    def replay(days):
+        bars = _bars_4h(_C, days, {_S0: 100, _S1: future_px})
+        bars.pop(5)
+        signals = [_signal(_S0, 16, 0.5), _signal(_S0, 20, -0.5)]
+        if len(days) > 1:
+            signals.append(_signal(_S1, 0, 0))
+        env, run, rec = _replay(
+            tmp_path / days[-1], signals, bars=bars, days=days,
+            rules=_perp_rules(fill_kind="bar_close", fee_rate=0),
+            cfg=CryptoPerpConfig(initial_capital=1000, missing_execution_bar_policy="hold"),
+        )
+        result = _import_perp_bars(env, run.record_dir)
+        assert result.ok, result.error
+        return rec
+
+    prefix, full = replay((_S0,)), replay((_S0, _S1))
+    assert prefix.fills.to_pylist() == full.fills.to_pylist()[:1]
+    assert prefix.equity.to_pylist() == full.equity.to_pylist()[:1]
+    assert full.fills["timestamp_utc"].to_pylist() == [_ts(f"{_S0}T20:00Z"), _ts(f"{_S1}T04:00Z")]
+    assert full.fills["side"].to_pylist() == ["BUY", "SELL"] and full.fills["qty"].to_pylist() == [5, 5]
+    assert full.daily_positions["qty"].to_pylist() == [5, 0]
+    assert full.equity["equity"].to_pylist() == pytest.approx([1000, 1000 + 5 * (future_px - 100)])
+
+
+@pytest.mark.parametrize("model", ["bar_open", "bar_close"])
+@pytest.mark.parametrize("provisional", [90, 105])
+def test_nere3413_legacy_incomplete_bars_and_forged_fills(tmp_path: Path, provisional: int, model: str) -> None:
+    """Recreate a pre-filter snapshot with valid file digests and provisional rows."""
+    from dataclasses import replace
+    from tools.backtest_backends.snapshot import compute_stable_snapshot_sha256
+    from tools.remote.manifest import compute_manifest_content_sha256, write_snapshot_manifest
+
+    rules = _perp_rules(fill_kind=model, fee_rate=0)
+    cfg = CryptoPerpConfig(initial_capital=1000)
+    bars = _bars_4h(_C, [_S0], 100)
+    marks = _mark_4h(_C, [_S0], lambda *_: (100,) * 3)
+    for row in bars + marks:
+        row["is_complete"] = True
+    env, _, original = _replay(
+        tmp_path, [_signal(_S0, 8, 0.5), _signal(_S0, 12, 0.2)], bars=bars, days=(_S0,),
+        marks=pd.DataFrame(marks), cfg=cfg, rules=rules,
+    )
+    snap = env["snap"]
+    files, tables = [], {}
+    for entry in snap.manifest.files:
+        path = snap.snapshot_dir / entry.relpath
+        frame = pd.read_parquet(path)
+        trade = entry.role == "bars"
+        idx = 2 if trade else 5
+        frame.loc[idx, "is_complete"] = False
+        frame.loc[idx, "close" if trade else "mark_close"] = provisional
+        frame.to_parquet(path, index=False)
+        digest = sha256_file(path)
+        files.append(replace(entry, sha256=digest, size_bytes=path.stat().st_size))
+        tables[entry.table] = dict(snap.manifest.tables[entry.table], sha256=digest)
+    draft = replace(snap.manifest, files=tuple(files), tables=tables)
+    manifest = replace(draft, content_sha256=compute_manifest_content_sha256(draft))
+    write_snapshot_manifest(snap.manifest_path, manifest)
+    env["snap"] = replace(snap, manifest=manifest, manifest_sha256=compute_stable_snapshot_sha256(manifest))
+    meta = dict(bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+                snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA)
+    run = run_crypto_perp_backtest(
+        record_dir=tmp_path / "filtered", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=rules, config=cfg, **meta,
+    )
+    rec = read_execution_record(run.record_dir)
+    assert [(f["timestamp_utc"].hour, f["qty"]) for f in rec.fills.to_pylist()] == [(16 if model == "bar_close" else 12, 2)]
+    assert rec.equity["equity"].to_pylist() == [1000]
+    result = _import_perp_bars(env, run.record_dir, model)
+    assert result.ok, result.error
+    assert result.reconciliation_summary.missing_reference_rows == 1
+    forged = [(8, 100), (12, provisional)] if model == "bar_close" else [(8, 100)]
+    for hour, price in forged:
+        fills = original.fills.to_pandas()
+        fills.loc[0, "timestamp_utc"] = _ts(f"{_S0}T{hour:02d}:00Z")
+        fills.loc[0, "price"] = price
+        bad = write_execution_record(
+            tmp_path / f"bad-{hour}", fills=fills, daily_positions=original.daily_positions,
+            equity=original.equity, costs=original.costs, cashflows=original.cashflows,
+            backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0", **meta,
+        )
+        rejected = _import_perp_bars(env, bad, model)
+        assert not rejected.ok and rejected.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value

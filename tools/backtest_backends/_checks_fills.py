@@ -16,7 +16,7 @@ from tools.backtest_backends._contract_specs import (
 )
 from tools.backtest_backends._l2_stream import L2BookMirror, L2OrderbookStream, _L2BookSnapshot
 from tools.backtest_backends._slippage import normalize_slippage_overrides, resolve_effective_slippage, unslip_price
-from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2
+from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2, _complete_bars
 from utils.contracts.execution_record import FILL_KINDS, ExecutionRecord
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule, Frequency
@@ -36,7 +36,7 @@ def _build_bar_index(
     for tname, info in by_role.get(SNAPSHOT_ROLE_BARS, ()):
         df = pq.read_table(snap_dir / info["relpath"]).to_pandas()
         _req(req_cols.issubset(df.columns), ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Snapshot bars table {tname!r} missing required columns")
-        frames.append(df)
+        frames.append(_complete_bars(df))
     _req(bool(frames), ImportCheckId.FILL_OUTSIDE_BAR_RANGE, "Snapshot contains no role='bars' table")
     bars_df = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
 
@@ -390,6 +390,8 @@ def _check_fills_in_bars(
             f"fill {fill_id!r} ({inst}): price {recorded_px} (raw {raw_px}) != exact L2 {side} VWAP {last_vwap} with slippage {eff_slip} ({exp_px})",
         )
 
+    check_batch = fill_model == "bar_close" or (fill_model == "bar_open" and mark_by_inst is not None)
+    seen_batches: set[tuple[str, int]] = set()
     for idx in order_idx:
         row = df.iloc[idx]
         fill_id, fill_kind = str(row["fill_id"]), row_kinds[idx]
@@ -503,7 +505,7 @@ def _check_fills_in_bars(
             batch_key = (inst, ts_ns)
             if batch_key not in batch_start_pos:
                 batch_start_pos[batch_key] = prior_pos
-            use_exact = require_exact_open or (fill_model == "bar_open" and has_slip)
+            use_exact = check_batch or require_exact_open or (fill_model == "bar_open" and has_slip)
             bar = exact.get((inst, ts_ns)) if use_exact else _match_bar(inst, ts_ns, exact, by_inst)
             if bar is not None and math.isfinite(bar.open):
                 sess_date = bar.session_date
@@ -529,7 +531,7 @@ def _check_fills_in_bars(
                     )
             else:
                 # Explicit zero-slippage policy for roll close fallback fills (recorded_px == causal last_close).
-                fb_ok = bool(allow_roll_close_fallback and _is_causal_last_close_fallback(
+                fb_ok = bool(not check_batch and allow_roll_close_fallback and _is_causal_last_close_fallback(
                     inst, ts_ns, price, side, qty, bar, by_inst, prior_pos,
                     price_eps=price_eps, qty_eps=qty_eps,
                     signal_targets_by_ts=signal_targets_by_ts,
@@ -544,6 +546,15 @@ def _check_fills_in_bars(
                 _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
         _req(inst not in fill_mults or abs(fill_mults[inst] - mult) <= 1e-9, ImportCheckId.EQUITY_MISMATCH, f"fill {fill_id!r} ({inst}): inconsistent multiplier {mult}")
         fill_mults[inst] = mult
+        if check_batch and not is_liq and not is_expiry_settle:
+            # A close belongs to the batch at the bar start, even at a session boundary.
+            targets = (signal_targets_by_ts or {}).get(bar.start_ns)
+            key = (inst, bar.start_ns)
+            _req(targets is not None and key not in seen_batches, F, f"fill {fill_id!r}: no unique signal batch for {key}")
+            seen_batches.add(key)
+            target = targets.get(inst, 0.0)
+            after = prior_pos + signed_qty
+            _req(abs(after) <= qty_eps or after * target > 0, F, f"fill {fill_id!r}: inconsistent with signal batch for {key}")
         running_pos[inst] = prior_pos + signed_qty
         if l2_consumed and i5_mirror is not None and i5_mirror.has_snapshot(inst):
             i5_mirror.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)

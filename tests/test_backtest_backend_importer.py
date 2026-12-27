@@ -4071,3 +4071,25 @@ def test_l2_later_invalid_clock_does_not_mask_valid_prefix(tmp_path: Path, clock
     assert stream.top_of_book_with_ts("A") == (99., 101., 1022)
     with pytest.raises(ValueError, match=f"invalid {clock}"):
         stream.validate_remaining()
+
+
+@pytest.mark.parametrize("model", ["bar_open", "bar_close"])
+@pytest.mark.parametrize("count", [1, 2])
+def test_nere3413_i5_incomplete_reference_gate(model: str, count: int) -> None:
+    from tools.agent_harness.handlers._backtest_diagnostics import _evaluate_backtest_gate
+
+    times = pd.date_range(f"{_S0} 01:00", periods=count, freq="h", tz="UTC")
+    signals = pd.DataFrame(dict(timestamp_utc=times, session_id=_S0, instrument_id="X", target_weight=0.5))
+    bars = [_BarRow("X", t.value, t.value + 3600_000_000_000, _S0, 99, 101, 100, 100) for t in times[:-1]]
+    rows, summary = _reconcile_i5(
+        signals, {}, {}, {}, exact_bars={("X", b.start_ns): b for b in bars}, bars_by_inst={"X": bars},
+        matched_fills=[], sess_segs={}, costs_other={}, expected_sessions=[_S0], initial_capital=1000,
+        multipliers={"X": 1}, weight_tolerance=0.01, qty_eps=1e-9, fill_model=model,
+    )
+    assert rows.price.isna().tolist() == [False] * (count - 1) + [True]
+    assert (summary.missing_reference_rows, summary.compared_count, summary.coverage) == (1, count - 1, (count - 1) / count)
+    assert summary.status != "ok"
+    passed, checks = _evaluate_backtest_gate(
+        SimpleNamespace(sharpe=None, drawdown=None), summary, {"max_abs_weight_deviation": 1.0},
+    )
+    assert not passed and not checks[0]["passed"]
