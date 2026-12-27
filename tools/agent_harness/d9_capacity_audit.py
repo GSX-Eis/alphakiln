@@ -541,17 +541,18 @@ def build_capacity_audit(
                 raise _artifact_error(
                     "non-finite coefficient", ordinal=ordinal, factor=factor
                 )
-        active = dict(weights) if gamma > 0 else {}
+        active = {}
         if gamma > 0:
+            active = {
+                factor: value
+                for factor, value in weights.items()
+                if type(value) in (int, float) and math.isfinite(value) and value != 0
+            }
             positive_counts.append(len(active))
             for factor, coefficient in active.items():
                 selected[str(factor)] += 1
                 signs.setdefault(str(factor), Counter())[
-                    "positive"
-                    if coefficient > 0
-                    else "negative"
-                    if coefficient < 0
-                    else "zero"
+                    "positive" if coefficient > 0 else "negative"
                 ] += 1
         fallback = selection.get("cv_fallback_reason")
         fallbacks[str(fallback) if fallback else "none"] += 1

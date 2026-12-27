@@ -252,3 +252,59 @@ def test_dynamic_top_k_overlap(k, ranks, jq_scores, local_scores, expected):
     assert level["top_k_overlap_pct"] == round(expected / k, 4)
     if k == 10:
         assert level["top_k_overlap"] == level["top10_overlap"]
+
+
+@pytest.mark.parametrize("left,right,overlap,pct", [
+    (5, 5, 5, 1.0), (3, 5, 3, 0.6), (5, 0, 0, 0.0), (0, 0, 0, None),
+])
+def test_nere3419_small_top10_overlap(left, right, overlap, pct):
+    from tools.alignment.compare_backtest_alignment import compare_date
+
+    def scores(n):
+        return {"top10_final": [(f"S{i}", i) for i in range(n)]}
+
+    level = compare_date(scores(left), scores(right), "2025-01-08")["levels"]["L4_composite"]
+    assert (level["top10_overlap"], level["top10_overlap_pct"]) == (overlap, pct)
+
+
+@pytest.mark.parametrize("section,key,level,metric,n,common,display", [
+    ("pool", "stocks", "L1_pool", "overlap_pct", 100000, 94996, 0.95),
+    ("pool", "stocks", "L1_pool", "overlap_pct", 100000, 79996, 0.80),
+    ("trades", "buy", "L5_trades", "holdings_overlap_pct", 20000, 19999, 1.0),
+    ("rebalance", "top3", "L5_trades", "target_overlap_pct", 100000, 79996, 0.80),
+])
+def test_nere3419_overlap_status_before_rounding(section, key, level, metric, n, common, display):
+    from tools.alignment.compare_backtest_alignment import compare_date
+
+    stocks = [str(i) for i in range(n)]
+    jq, local = {section: {key: stocks}}, {section: {key: stocks[:common]}}
+    result = compare_date(jq, local, "2025-01-08")["levels"][level]
+    assert result[metric] == display
+    assert result["status"] == ("WARN" if common / n >= 0.80 else "FAIL")
+
+
+@pytest.mark.parametrize("stage,level", [
+    ("stage2_raw", "L2_raw_factors"), ("stage3_zscore", "L3_preprocessed"),
+])
+def test_nere3419_factor_status_before_rounding(stage, level):
+    from tools.alignment.compare_backtest_alignment import compare_date
+
+    # Disjoint rank swaps give rho = 1 - 12 * 28607 / (325 * (325**2 - 1)).
+    left = {str(i): i for i in range(325)}
+    right = left.copy()
+    for a, b in [("0", "169"), ("170", "176"), ("177", "180"), ("181", "182")]:
+        right[a], right[b] = right[b], right[a]
+    jq, local = {stage: {"f": left}}, {stage: {"f": right}}
+    result = compare_date(jq, local, "2025-01-08")["levels"][level]
+    assert result["per_factor"]["f"]["spearman"] == result["avg_spearman"] == 0.99
+    assert result["status"] == "WARN"
+
+
+def test_nere3419_small_top10_report(capsys):
+    from tools.alignment.compare_backtest_alignment import compare_all, print_report
+
+    stocks = ["A", "B", "C", "D", "E"]
+    left = {"top10_final": list(zip(stocks, range(5)))}
+    right = {"top10_final": list(zip(stocks, reversed(range(5))))}
+    print_report(compare_all({"2025-01-08": left}, {"2025-01-08": right}))
+    assert "Top10=5 (100.00%)" in capsys.readouterr().out

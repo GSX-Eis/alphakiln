@@ -47,11 +47,15 @@ def parse_jq_log(log_path: str) -> dict[str, Any]:
         }
     )
 
+    rebalance_date = None
+    pool_date = None
+    trade_keys = {"买入": "buy", "卖出": "sell", "已持有": "hold"}
     for line in lines:
         # POOL_DUMP|2025-01-08|127|000001.XSHE,...
         m = re.search(r"POOL_DUMP\|(\d{4}-\d{2}-\d{2})\|(\d+)\|(.+)", line)
         if m:
             date, size, stocks_str = m.group(1), int(m.group(2)), m.group(3)
+            pool_date = date
             dates[date]["pool"]["size"] = size
             dates[date]["pool"]["stocks"] = stocks_str.split(",")
             continue
@@ -122,12 +126,13 @@ def parse_jq_log(log_path: str) -> dict[str, Any]:
 
         # REBALANCE|2025-01-08|target_count=6|top3=000001.XSHE,000002.XSHE,...
         m = re.search(
-            r"REBALANCE\|(\d{4}-\d{2}-\d{2})\|target_count=(\d+)\|top3=(.+)", line
+            r"REBALANCE\|(\d{4}-\d{2}-\d{2})\|target_count=(\d+)\|top3=(.*)", line
         )
         if m:
             date, count, top3_str = m.group(1), int(m.group(2)), m.group(3)
+            rebalance_date = date
             dates[date]["rebalance"]["target_count"] = count
-            dates[date]["rebalance"]["top3"] = top3_str.split(",")
+            dates[date]["rebalance"]["top3"] = top3_str.split(",") if top3_str else []
             continue
 
         # ALIGN_SUMMARY|2025-01-07|n_stocks=127|n_factors=5|blend_ratio=0.3|top1=...
@@ -150,34 +155,12 @@ def parse_jq_log(log_path: str) -> dict[str, Any]:
             dates[date]["zscore_pool_size"] = n_valid
             continue
 
-        # 买入[000001.XSHE]
-        m = re.search(r"买入\[(\d+\.\w+)\]", line)
+        # Before the first rebalance, only a pool date provides trade context.
+        m = re.search(r"(买入|卖出|已持有)\[(\d+\.\w+)\]", line)
         if m:
-            stock = m.group(1)
-            # Find the date context from nearby REBALANCE log
-            # We'll associate with the latest date seen
-            if dates:
-                latest_date = max(dates.keys())
-                dates[latest_date]["trades"]["buy"].append(stock)
-            continue
-
-        # 卖出[000001.XSHE]
-        m = re.search(r"卖出\[(\d+\.\w+)\]", line)
-        if m:
-            stock = m.group(1)
-            if dates:
-                latest_date = max(dates.keys())
-                dates[latest_date]["trades"]["sell"].append(stock)
-            continue
-
-        # 已持有[000001.XSHE]
-        m = re.search(r"已持有\[(\d+\.\w+)\]", line)
-        if m:
-            stock = m.group(1)
-            if dates:
-                latest_date = max(dates.keys())
-                dates[latest_date]["trades"]["hold"].append(stock)
-            continue
+            trade_date = rebalance_date or pool_date
+            if trade_date is not None:
+                dates[trade_date]["trades"][trade_keys[m.group(1)]].append(m.group(2))
 
     # --- Merge T-1 factor entries into T rebalance entries ---
     # JQ strategy uses context.current_dt for POOL_DUMP/REBALANCE (T date)
