@@ -31,7 +31,7 @@ _VERSION_KEY = f"""
               AND board_plan_bonusnote IS NULL AND shareholders_plan_bonusnote IS NULL
          THEN {_LEGACY_KEY}
          ELSE sha256(to_json(row({_LEGACY_KEY}, board_plan_pub_date, board_plan_bonusnote,
-                                 shareholders_plan_pub_date, shareholders_plan_bonusnote,
+                                 shareholders_plan_pub_date, shareholders_plan_bonusnote, plan_progress,
                                  bonus_ratio_rmb, dividend_ratio, transfer_ratio, bonus_amount_rmb)))
     END
 """
@@ -54,11 +54,13 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("CREATE SCHEMA IF NOT EXISTS meta")
     con.execute("CREATE TABLE IF NOT EXISTS meta.dividend_snapshot_backfill (version_key VARCHAR PRIMARY KEY)")
     con.execute("CREATE TABLE IF NOT EXISTS meta.dividend_plan_migration (legacy_history_gap BOOLEAN)")
+    con.execute("ALTER TABLE meta.dividend_plan_migration ADD COLUMN IF NOT EXISTS progress_key BOOLEAN DEFAULT false")
     if not con.execute("SELECT 1 FROM meta.dividend_plan_migration").fetchone():
         con.execute("""
-            INSERT INTO meta.dividend_plan_migration
+            INSERT INTO meta.dividend_plan_migration (legacy_history_gap)
             SELECT EXISTS (FROM dividend_events_history) OR EXISTS (FROM dividend_events)
         """)
+    if not con.execute("SELECT progress_key FROM meta.dividend_plan_migration").fetchone()[0]:
         con.execute(f"""
             CREATE OR REPLACE TEMP TABLE _div_rekey AS
             SELECT version_key, {_VERSION_KEY} AS new_key FROM dividend_events_history
@@ -69,6 +71,7 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
                 UPDATE {table} AS t SET version_key = r.new_key
                 FROM _div_rekey r WHERE r.version_key = t.version_key
             """)
+        con.execute("UPDATE meta.dividend_plan_migration SET progress_key = true")
     if not con.execute("SELECT 1 FROM dividend_events_history LIMIT 1").fetchone():
         con.execute(f"""
             INSERT INTO dividend_events_history BY NAME

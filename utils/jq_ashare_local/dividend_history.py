@@ -1,7 +1,7 @@
 """Dividend disclosures become visible on the day after publication.
 
 A dated payout is keyed by stock, report and ex-date. An undated plan
-belongs to the first dated payout for that report. Each disclosure replaces
+shares an identity with the first ex-date disclosed for that report. Each disclosure replaces
 the preceding state of that event, including when the new state is cancelled.
 """
 from __future__ import annotations
@@ -62,9 +62,7 @@ def dividend_timeline(
     for field in ("source_record_id", "version_key", "plan_progress"):
         if field in columns:
             mask.append(f"IF(last_pub = effective_pub_date, {field}, NULL) AS {field}")
-    if "a_ex_dividend_date" in columns:
-        mask.append("""IF(implementation_pub_date > effective_pub_date, NULL, a_ex_dividend_date)
-                       AS a_ex_dividend_date""")
+    mask.append("visible_ex AS a_ex_dividend_date")
 
     # A cancellation carrying only a zeroed payout is not evidence of a prior payment.
     zeroed = ""
@@ -83,18 +81,24 @@ def dividend_timeline(
     frame = connection.execute(f"""
         WITH raw AS (
             SELECT *{extra}, row_number() OVER () AS snapshot_row FROM {source} {where}
-        ), versions AS (
-            SELECT *, greatest({clocks}) AS last_pub,
-                   coalesce(a_ex_dividend_date, first_value(a_ex_dividend_date IGNORE NULLS) OVER (
-                       PARTITION BY stock_code, report_date
-                       ORDER BY implementation_pub_date NULLS LAST, a_ex_dividend_date
-                       ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-                   )) AS event_ex,
-                   unnest([{clocks}]) AS effective_pub_date
+        ), stages AS (
+            SELECT *, greatest({clocks}) AS last_pub, unnest([{clocks}]) AS effective_pub_date
             FROM raw
+        ), visible AS (
+            SELECT *, IF(implementation_pub_date > effective_pub_date, NULL, a_ex_dividend_date) AS visible_ex
+            FROM stages
+            WHERE effective_pub_date < ?::DATE {zeroed}
+        ), versions AS (
+            -- Keep NULL as the provisional event key. Only the first disclosed
+            -- ex-date takes over that key, without reassigning earlier rows.
+            SELECT *, nullif(visible_ex, first_value(visible_ex IGNORE NULLS) OVER (
+                       PARTITION BY stock_code, report_date
+                       ORDER BY effective_pub_date, visible_ex NULLS LAST
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                   )) AS event_ex
+            FROM visible
         ), disclosures AS (
             SELECT * FROM versions
-            WHERE effective_pub_date < ?::DATE {zeroed}
             QUALIFY row_number() OVER (
                 PARTITION BY {event}, effective_pub_date
                 ORDER BY coalesce(bonus_cancel_pub_date <= effective_pub_date, false) DESC,
@@ -102,12 +106,12 @@ def dividend_timeline(
                          source_record_id DESC NULLS LAST, version_key DESC
             ) = 1
         )
-        SELECT * EXCLUDE (snapshot_row, event_ex, last_pub) REPLACE ({", ".join(mask)}),
+        SELECT * EXCLUDE (snapshot_row, visible_ex, event_ex, last_pub) REPLACE ({", ".join(mask)}),
                lead(effective_pub_date) OVER (
                    PARTITION BY {event} ORDER BY effective_pub_date
                ) AS next_pub_date
         FROM disclosures
-        ORDER BY stock_code, report_date, event_ex, effective_pub_date
+        ORDER BY stock_code, report_date, visible_ex, effective_pub_date
     """, params).fetchdf()
     return DividendHistoryResult(frame, source, coverage)
 

@@ -290,25 +290,44 @@ def test_proposal_stages_and_cancellation(db, conn, with_ex):
         assert row.bonus_cancel_pub_date.notna().tolist() == [day > cancel]
 
 
-@pytest.mark.parametrize("change", [dict(board_plan_bonusnote="updated"), dict(bonus_ratio_rmb=5)])
+@pytest.mark.parametrize("change", [
+    dict(board_plan_bonusnote="updated"), dict(bonus_ratio_rmb=5), dict(plan_progress="revised"),
+])
 def test_proposal_payloads_do_not_collide(db, conn, change):
     first = dict(REVISION, board_plan_pub_date=T0, board_plan_bonusnote="first")
-    second = dict(first, source_record_id=102, **change)
-    load(db, first, second)
+    if "plan_progress" in change:
+        first["plan_progress"] = "proposed"
+        load(db, first)
+        load(db, dict(first, source_record_id=102, **change))
+        assert query(conn, "SELECT plan_progress FROM dividend_events_history "
+                           "ORDER BY source_record_id") == [("proposed",), ("revised",)]
+    else:
+        load(db, first, dict(first, source_record_id=102, **change))
     assert query(conn, "SELECT count(DISTINCT version_key) FROM dividend_events_history") == [(2,)]
     visible = read(conn, T1).frame
     assert visible.effective_pub_date.dt.date.tolist() == [T0]
     assert visible.implementation_pub_date.isna().all()
+    if "plan_progress" in change:
+        assert visible.plan_progress.isna().all()
+        visible = read(conn, T2 + timedelta(days=1)).frame
     assert visible[next(iter(change))].tolist() == list(change.values())
 
 
-def test_legacy_proposal_key_preserves_backfill(db, conn):
+@pytest.mark.parametrize("previous_migration", [False, True])
+def test_legacy_proposal_key_preserves_backfill(db, conn, previous_migration):
     seed_snapshot(conn)
     conn.execute("UPDATE dividend_events SET board_plan_pub_date = DATE '2026-01-01'")
     conn.execute(get_table_ddl("dividend_events_history"))
     old = hashlib.sha256(b'["S00","2025-12-31","2026-02-01","2026-01-05",null]').hexdigest()
-    conn.execute("INSERT INTO dividend_events_history SELECT *, NULL, ? FROM dividend_events", [old])
     conn.execute("CREATE SCHEMA IF NOT EXISTS meta")
+    if previous_migration:
+        conn.execute("CREATE TABLE meta.dividend_plan_migration AS SELECT true AS legacy_history_gap")
+        old = conn.execute("""
+            SELECT sha256(to_json(row(?, board_plan_pub_date, board_plan_bonusnote,
+                   shareholders_plan_pub_date, shareholders_plan_bonusnote, bonus_ratio_rmb,
+                   dividend_ratio, transfer_ratio, bonus_amount_rmb))) FROM dividend_events
+        """, [old]).fetchone()[0]
+    conn.execute("INSERT INTO dividend_events_history SELECT *, NULL, ? FROM dividend_events", [old])
     conn.execute("CREATE TABLE meta.dividend_snapshot_backfill (version_key VARCHAR PRIMARY KEY)")
     conn.execute("INSERT INTO meta.dividend_snapshot_backfill VALUES (?)", [old])
     row = dict(EVENT, board_plan_pub_date="2026-01-01")
@@ -318,3 +337,31 @@ def test_legacy_proposal_key_preserves_backfill(db, conn):
     assert query(conn, "SELECT count(*) FROM dividend_events_history "
                        "JOIN meta.dividend_snapshot_backfill USING(version_key)") == [(1,)]
     assert read(conn, T1).history_coverage == "legacy_history_gap"
+
+
+@pytest.mark.parametrize("future_ex", ["2026-02-15", "2026-01-20"])
+def test_future_implementation_does_not_reassign_past_proposals(db, conn, future_ex):
+    from utils.jq_ashare_local.aux_features import AShareAuxFeatures
+
+    dated = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=None,
+                 bonus_amount_rmb=10, bonus_ratio_rmb=10)
+    pending = dict(dated, a_ex_dividend_date=None, bonus_amount_rmb=15,
+                   bonus_ratio_rmb=15, source_record_id=101)
+    load(db, dated, pending)
+    grid = pd.DataFrame({"instrument_id": ["S00"], "session_id": [T1.isoformat()],
+                         "timestamp_utc": pd.to_datetime([T1], utc=True)})
+    aux = AShareAuxFeatures(conn, None)
+    feature = "dividend_events.bonus_ratio_rmb"
+    before = read(conn, T1).frame
+    aux_before = aux.read_aux_features(grid, features=[feature])
+    assert before.bonus_amount_rmb.tolist() == aux_before[feature].tolist() == [15]
+    load(db, dict(EVENT, a_ex_dividend_date=future_ex, implementation_pub_date=T2,
+                  bonus_amount_rmb=1e6, bonus_ratio_rmb=1e6, source_record_id=102))
+    pd.testing.assert_frame_equal(read(conn, T1).frame, before, check_exact=True)
+    pd.testing.assert_frame_equal(
+        aux.read_aux_features(grid, features=[feature]), aux_before, check_exact=True)
+    days = [T1, T2, T2 + timedelta(days=1)]
+    mixed = pd.DataFrame({"instrument_id": "S00", "session_id": [d.isoformat() for d in days],
+                          "timestamp_utc": pd.to_datetime(days, utc=True)})
+    assert aux.read_aux_features(mixed, features=[feature])[feature].tolist() == [15, 15, 1e6]
+    assert sorted(read(conn, days[-1]).frame.bonus_amount_rmb) == [15, 1e6]
