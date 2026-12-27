@@ -7,6 +7,7 @@ import os
 import re
 import struct
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -135,6 +136,8 @@ def verify_dual_cold_start(cold_run_1, cold_run_2):
     """Re-read both stores, never trust a caller-supplied canonical digest."""
     first, second = cold_run_1["store"].root, cold_run_2["store"].root
     _require(not first.is_relative_to(second) and not second.is_relative_to(first), "independent roots")
+    for run in (cold_run_1, cold_run_2):
+        _check_snapshot_digest(run["evidence"])
     for field in ("db_snapshot_sha256", "period_pools_map_mat", "start_date", "end_date"):
         _require(cold_run_1["evidence"][field] == cold_run_2["evidence"][field], field)
     left = _materialized(**cold_run_1)
@@ -155,11 +158,23 @@ def capture_inputs(connection, *, commit_sha, closure, execution):
     })), execution=json.loads(_json(execution))) | database_snapshot(connection)
 
 
-def database_snapshot(connection):
-    """Hash the open read-only DuckDB descriptor without reopening or moving its offset."""
-    path, readonly = connection.execute(
+def _current_database(connection):
+    return connection.execute(
         "SELECT path, readonly FROM duckdb_databases() WHERE database_name=current_database()"
     ).fetchone()
+
+
+def try_database_snapshot(connection) -> dict[str, Any] | None:
+    """Ordinary execution may proceed without a verifiable physical snapshot."""
+    if connection is None or not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        return None
+    path, readonly = _current_database(connection)
+    return database_snapshot(connection) if path and readonly else None
+
+
+def database_snapshot(connection):
+    """Hash the open read-only DuckDB descriptor without reopening or moving its offset."""
+    path, readonly = _current_database(connection)
     _require(path and readonly, "opened read-only database")
     database = Path(path).resolve(strict=True)
     before = database.stat()
@@ -193,19 +208,31 @@ def database_snapshot(connection):
                 db_device=before.st_dev, db_inode=before.st_ino)
 
 
-def observe_gate(connection, run_gate, *, gate_parameters, **inputs):
-    """Dispatch the gate on the sampled connection and bind its exact output bytes.
+def _check_snapshot_digest(evidence):
+    digest = evidence.get("db_snapshot_sha256")
+    _require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "db_snapshot_sha256")
 
-    The runner receives the live connection and resolved gate keyword arguments.
-    It must return the raw Harness JSON bytes from that invocation. Persist both
-    returned byte strings (report and observation) without re-serialization.
-    """
-    observed = capture_inputs(connection, **inputs)
-    parameters = json.loads(_json(gate_parameters))
-    report = run_gate(connection, **parameters)
-    _require(isinstance(report, bytes), "gate report bytes")
-    _require(observed == capture_inputs(connection, **inputs), "gate snapshot changed")
-    return report, _json(dict(inputs=observed, gate_parameters=parameters, causal_report_sha256=_sha(report)))
+
+def _check_gate_provenance(metrics, expected, mat, mat_inputs):
+    params = metrics.get("gate_parameters")
+    report = metrics["causal_gate"]
+    fields = {"seed", "n_truncations", "n_pit_samples", "analysis_mode", "on_failure", "use_cache"}
+    _require(isinstance(params, dict) and params.keys() == fields and _json(params) == _json(expected)
+             and params["analysis_mode"] == "cross_sectional" and params["on_failure"] == "reject"
+             and params["use_cache"] is False and report.get("use_cache") is False
+             and type(params["seed"]) is int and type(report.get("seed")) is int and params["seed"] == report["seed"]
+             and type(params["n_truncations"]) is int and params["n_truncations"] >= 5
+             and type(params["n_pit_samples"]) is int and params["n_pit_samples"] >= 3, "gate parameters")
+    snapshot = metrics.get("db_snapshot")
+    _require(isinstance(snapshot, dict), "gate snapshot")
+    _check_snapshot_digest(snapshot)
+    for field in ("db_size", "db_mtime_ns", "db_device", "db_inode"):
+        _require(type(snapshot.get(field)) is int and snapshot[field] >= 0, field)
+    _require(snapshot["db_size"] > 0 and snapshot["db_mtime_ns"] > 0, "snapshot")
+    for source in (mat, mat_inputs):
+        _check_snapshot_digest(source)
+        for key in ("db_snapshot_sha256", "db_size", "db_mtime_ns", "db_device", "db_inode"):
+            _require(type(source.get(key)) is type(snapshot[key]) and source[key] == snapshot[key], "stage inputs " + key)
 
 
 def _execution_artifact(raw, config_bytes, evidence):
@@ -266,14 +293,14 @@ def _gate(report, policy, scale_exception, raw_approval):
     _require(scale is True or (scale is False and _text(scale_exception)), "price_scale_invariant")
 
 
-def build_acceptance_binding_record(*, materialization, mat_inputs, gate_observation_bytes, resolved_pools,
+def build_acceptance_binding_record(*, materialization, mat_inputs, resolved_pools,
                                     config_bytes, execution_result_bytes, step1_report_bytes, causal_report_bytes, gate_parameters,
                                     semantic_card_scale_exception_id=None, semantic_card_raw_approval_id=None):
     """Bind observed stage inputs to a single-factor Harness JSON and verified store."""
-    canonical = _materialized(**materialization)
     mat = materialization["evidence"]
+    _check_snapshot_digest(mat)
+    canonical = _materialized(**materialization)
     identity = materialization["store"].list_identities().iloc[0]
-    gate_inputs = json.loads(gate_observation_bytes)
     payload = json.loads(causal_report_bytes)
     _require(payload["ok"] is True and payload["exit_code"] == 0
              and payload["command"]["name"] == "verify-factor-causality"
@@ -281,13 +308,10 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_observa
     metrics = payload["metrics"]
     report = metrics["causal_gate"]
     _require(metrics["causal_gates"] == [report], "single gate")
-    _require(_json(mat_inputs) == _json(gate_inputs["inputs"]) and mat_inputs["commit_sha"] == identity.code_version
+    _check_gate_provenance(metrics, gate_parameters, mat, mat_inputs)
+    _require(mat_inputs["commit_sha"] == identity.code_version
              and re.fullmatch("[0-9a-f]{40}", identity.code_version), "stage inputs")
-    for field in ("db_snapshot_sha256", "dependency_closure_sha256"):
-        _require(re.fullmatch("[0-9a-f]{64}", mat_inputs[field]), field)
-    _require(mat_inputs["db_size"] > 0 and mat_inputs["db_mtime_ns"] > 0 and mat_inputs["execution"], "snapshot")
-    for field in ("db_snapshot_sha256", "db_size", "db_mtime_ns", "db_device", "db_inode"):
-        _require(mat[field] == mat_inputs[field], field)
+    _require(re.fullmatch("[0-9a-f]{64}", mat_inputs["dependency_closure_sha256"]), "dependency closure")
     fields = ("provider", "slot_id", "slot_config_hash", "calendar_id", "calendar_hash", "profile_hash",
               "frequency", "output_frequency", "start_date", "end_date")
     for field in fields:
@@ -305,10 +329,6 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_observa
              and len(set(instruments)) == len(instruments), "instruments")
     gate_pools = {period: instruments for period in resolved_pools}
     _require(pools and metrics["instruments"] and pools == resolved_pools == gate_pools, "period pools")
-    _require(_json(gate_parameters) == _json(gate_inputs["gate_parameters"])
-             and _json(metrics.get("gate_parameters", gate_parameters)) == _json(gate_parameters), "gate parameters")
-    _require(gate_parameters["on_failure"] == "reject" and gate_parameters["seed"] == report["seed"]
-             and gate_parameters["n_truncations"] >= 5 and gate_parameters["n_pit_samples"] >= 3, "gate parameters")
     _gate(report, identity.adjustment_policy, semantic_card_scale_exception_id, semantic_card_raw_approval_id)
     config = json.loads(config_bytes)
     _require(all(config["analysis_period"][k] == mat[k] for k in ("start_date", "end_date")), "config window")
@@ -316,14 +336,13 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_observa
              == materialization["store"].root, "config store")
     _require(mat_inputs["execution"]["analysis_mode"] == "cross_sectional", "analysis_mode")
     _execution_artifact(execution_result_bytes, config_bytes, mat)
-    _require(gate_inputs["causal_report_sha256"] == _sha(causal_report_bytes), "binding record gate report")
     common = mat_inputs | {field: mat[field] for field in fields} | dict(
         factor_id=identity.factor_id, factor_class=identity.factor_class, adjustment_policy=identity.adjustment_policy,
         period_pools_sha256=_sha(_json(pools)),
     )
     return json.loads(_json(dict(
         common=common, materialization=mat, execution_result_sha256=_sha(execution_result_bytes),
-        config_sha256=_sha(config_bytes), gate_observation_sha256=_sha(gate_observation_bytes),
+        config_sha256=_sha(config_bytes),
         step1_report_sha256=_sha(step1_report_bytes), gate=report, gate_parameters=gate_parameters,
         period_pools_map_gate=gate_pools, causal_report_sha256=_sha(causal_report_bytes),
         semantic_card_scale_exception_id=semantic_card_scale_exception_id,

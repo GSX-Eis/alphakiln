@@ -1,7 +1,9 @@
 """Synthetic cross-stage evidence and independent cold stores."""
 import json
+from pathlib import Path
 
 import duckdb
+import pandas as pd
 import pytest
 
 from test_market_factor_store_v2 import _batch
@@ -104,16 +106,6 @@ def harness(metrics):
                            command=dict(name="verify-factor-causality", mode="local"))).encode()
 
 
-def observe(db, params, report):
-    def run_gate(conn, **actual):
-        assert actual == params and conn.execute("SELECT price FROM bars").fetchone() == (1,)
-        return report
-
-    with duckdb.connect(str(db), read_only=True) as conn:
-        return binding.observe_gate(conn, run_gate, gate_parameters=params, commit_sha="1"*40,
-                                    closure={"alpha": __file__}, execution={"analysis_mode": "cross_sectional"})
-
-
 def setup_binding(tmp_path, calendar, policy="dynamic_pit"):
     run = cold(tmp_path / "store", calendar, policy=policy)
     mat = run["evidence"]
@@ -150,12 +142,13 @@ def setup_binding(tmp_path, calendar, policy="dynamic_pit"):
                           run_id="mat", execution_id="one") as result:
         result["execution"].update(expected=1, completed=1)
         result["metrics"]["analysis_items"] = [mat]
-    params = dict(seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3)
-    raw, observation = observe(db, params, harness(metrics))
-    return dict(materialization=run, mat_inputs=observed, gate_observation_bytes=observation,
+    params = dict(seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3,
+                  use_cache=False, analysis_mode="cross_sectional")
+    metrics.update(gate_parameters=params, db_snapshot={k: v for k, v in observed.items() if k.startswith("db_")})
+    return dict(materialization=run, mat_inputs=observed,
                 config_bytes=config_path.read_bytes(), execution_result_bytes=result_path.read_bytes(),
                 step1_report_bytes=b'{"passed":true}', resolved_pools=mat["period_pools_map_mat"].copy(),
-                gate_parameters=params, causal_report_bytes=raw)
+                gate_parameters=params, causal_report_bytes=harness(metrics))
 
 
 def test_verified_and_replaced(tmp_path, calendar):
@@ -168,15 +161,11 @@ def test_verified_and_replaced(tmp_path, calendar):
     with duckdb.connect(str(tmp_path / "input.duckdb")) as conn:
         conn.execute("UPDATE bars SET price=2")
     with duckdb.connect(str(tmp_path / "input.duckdb"), read_only=True) as conn:
-        def repeat(connection, **params):
-            assert connection.execute("SELECT price FROM bars").fetchone() == (2,)
-            return args["causal_report_bytes"]
-
-        _, observation = binding.observe_gate(conn, repeat, gate_parameters=args["gate_parameters"],
-                                              commit_sha="1"*40, closure={"alpha": __file__},
-                                              execution={"analysis_mode": "cross_sectional"})
-    args["gate_observation_bytes"] = observation
-    assert json.loads(observation)["inputs"]["db_snapshot_sha256"] != args["mat_inputs"]["db_snapshot_sha256"]
+        snapshot = binding.database_snapshot(conn)
+    assert snapshot["db_snapshot_sha256"] != args["mat_inputs"]["db_snapshot_sha256"]
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    metrics["db_snapshot"] = snapshot
+    args["causal_report_bytes"] = harness(metrics)
     with pytest.raises(ValueError, match="stage inputs"):
         binding.build_acceptance_binding_record(**args)
 
@@ -240,9 +229,7 @@ def test_dynamic_pit_scale_exception(tmp_path, calendar):
     report["checks_performed"].append("global_factor_scale_probe")
     report["price_scale_invariant"] = False
     metrics["causal_gates"] = [report]
-    args["causal_report_bytes"], args["gate_observation_bytes"] = observe(
-        tmp_path / "input.duckdb", args["gate_parameters"], harness(metrics)
-    )
+    args["causal_report_bytes"] = harness(metrics)
     with pytest.raises(ValueError, match="price_scale_invariant"):
         binding.build_acceptance_binding_record(**args)
     assert binding.build_acceptance_binding_record(**args, semantic_card_scale_exception_id="exception-1")
@@ -314,7 +301,11 @@ def test_cross_check_unmodified_artifacts(tmp_path, calendar, stage):
     elif stage == "gate parameters":
         args["gate_parameters"]["n_pit_samples"] = 30
     elif stage == "gate report":
+        record = binding.build_acceptance_binding_record(**args)
         args["causal_report_bytes"] += b" "
+        with pytest.raises(ValueError, match="binding record"):
+            binding.verify_acceptance_binding_record(record, **args)
+        return
     else:
         result = json.loads(args["execution_result_bytes"])
         result["metrics"]["analysis_items"][0]["receipt"]["batch_id"] = "other"
@@ -323,17 +314,154 @@ def test_cross_check_unmodified_artifacts(tmp_path, calendar, stage):
         binding.build_acceptance_binding_record(**args)
 
 
-def test_gate_rechecks_snapshot_before_issuing_observation(tmp_path):
-    db = tmp_path / "bars.duckdb"
-    with duckdb.connect(str(db)) as conn:
-        conn.execute("CREATE TABLE bars AS SELECT 1")
+def test_gate_observation_rejects_relabelled_report(tmp_path, calendar):
+    args = setup_binding(tmp_path, calendar)
+    assert binding.build_acceptance_binding_record(**args)
+    args["gate_parameters"].update(n_truncations=50, n_pit_samples=30)
+    with pytest.raises(ValueError, match="gate parameters|gate provenance"):
+        binding.build_acceptance_binding_record(**args)
 
-    def substitute(conn, **params):
-        replacement = tmp_path / "copy.duckdb"
-        replacement.write_bytes(db.read_bytes())
-        replacement.replace(db)
-        return b"{}"
 
-    with duckdb.connect(str(db), read_only=True) as conn, pytest.raises(ValueError, match="database"):
-        binding.observe_gate(conn, substitute, gate_parameters={"seed": 12}, commit_sha="1"*40,
-                             closure={"alpha": __file__}, execution={"analysis_mode": "cross_sectional"})
+@pytest.mark.parametrize("field", ["db_snapshot", "gate_parameters"])
+@pytest.mark.parametrize("invalid", [None, {}, [], "missing"])
+def test_missing_gate_provenance(tmp_path, calendar, field, invalid):
+    args = setup_binding(tmp_path, calendar)
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    if invalid == "missing":
+        del metrics[field]
+    else:
+        metrics[field] = invalid
+    args["causal_report_bytes"] = harness(metrics)
+    with pytest.raises(ValueError, match="gate parameters|snapshot"):
+        binding.build_acceptance_binding_record(**args)
+
+
+@pytest.mark.parametrize("digest", [None, "x" * 64, "0" * 63])
+def test_invalid_cold_snapshots(tmp_path, calendar, digest):
+    runs = [cold(tmp_path / name, calendar) for name in ("one", "two")]
+    for run in runs:
+        run["evidence"]["db_snapshot_sha256"] = digest
+    with pytest.raises(ValueError, match="db_snapshot_sha256"):
+        binding.verify_dual_cold_start(*runs)
+
+
+@pytest.fixture(scope="module")
+def native_inputs(tmp_path_factory):
+    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db
+
+    root = tmp_path_factory.mktemp("native_acceptance")
+    db = build_native_cn_equity_mini_db(root / "native.duckdb", include_5m=False)
+    source = root / "ratio.py"
+    source.write_text("""
+from utils.factor_base import FactorBase
+
+class Ratio(FactorBase):
+    DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+    CAUSAL_VECTORIZED = True
+    WARMUP_SESSIONS = 0
+
+    def _get_cache_inputs(self):
+        return {"basis": "open"}
+
+    def calculate_factor(self, data):
+        return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / data.open)
+""")
+    return db, source, Path("config/markets/cn_equity_bars_v1/slots/01_daily.yaml").resolve()
+
+
+def native_gate(tmp_path, inputs, capsys):
+    from tools.agent_harness.cli import main
+
+    db, source, slot = inputs
+    rc = main(["verify-factor-causality", "--factor", str(source), "--slot", str(slot),
+               "--slot-db", str(db), "--instruments", "000001.XSHE,600000.XSHG",
+               "--start-date", "2026-01-05", "--end-date", "2026-01-16", "--no-cache",
+               "--analysis-mode", "cross_sectional", "--n-truncations", "5", "--n-pit-samples", "3",
+               "--on-failure", "reject", "--seed", "12", "--output-root", str(tmp_path / "gate")])
+    output = capsys.readouterr()
+    assert rc == 0, output.out + output.err
+    return output.out.encode()
+
+
+def native_materialization(tmp_path, inputs, monkeypatch, *, disable_pread=False):
+    from backtest_and_analysis.analysis_runner.factor_execution import analyze_factor_dynamic
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from backtest_and_analysis.result_writer import ResultWriter
+    from slots import build_slot_from_config
+    from utils.code_version import resolve_code_version
+
+    db, source, slot_file = inputs
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("QUANT_CACHE_DIR", str(cache))
+    monkeypatch.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+    cls, = FactorLoader.load_factor_class_from_file(str(source))
+    root = tmp_path / "store"
+    writer = ResultWriter(duckdb_path=str(tmp_path / "out.duckdb"), factor_values_store=root)
+    pools = {"2026-01-05": ["000001.XSHE", "600000.XSHG"]}
+    period = dict(start_date="2026-01-05", end_date="2026-01-16")
+    config_path, result_path = tmp_path / "config.json", tmp_path / "execution.json"
+    config_path.write_text(json.dumps(dict(analysis_period=period, results_database=dict(factor_values_store=str(root)))))
+    with duckdb.connect(str(db), read_only=True) as conn:
+        observed = binding.capture_inputs(conn, commit_sha=resolve_code_version()[0], closure={"ratio": source},
+                                          execution={"analysis_mode": "cross_sectional"})
+        if disable_pread:
+            monkeypatch.delattr("os.pread", raising=False)
+        slot = build_slot_from_config(slot_file, connection=conn)
+        config = dict(_slot=slot, analysis_mode="cross_sectional", materialize_only=True, **period,
+                      cache_dir=str(cache / "factor_values"), forward_returns_cache_dir=str(cache / "forward_returns"),
+                      _resolved_factor_start_dates={"Ratio": period["start_date"]})
+        grid = slot.calendar.bar_grid("1d")[["timestamp_utc"]]
+        grid = grid.merge(pd.DataFrame({"instrument_id": pools["2026-01-05"]}), how="cross")
+        with execution_result(result_path, command="single-factor-analysis", config_path=config_path,
+                              run_id="native", execution_id="mat") as result:
+            evidence = dict(mode="materialize_only")
+            assert analyze_factor_dynamic(cls, {"name": "all_a"}, config, conn, writer, None, pools, evidence=evidence)
+            evidence["status"] = "succeeded"
+            result["execution"].update(expected=1, completed=1)
+            result["metrics"]["analysis_items"] = [evidence]
+    return dict(materialization=dict(store=writer.factor_values_store, evidence=evidence, expected_grid=grid),
+                mat_inputs=observed, config_bytes=config_path.read_bytes(), execution_result_bytes=result_path.read_bytes(),
+                step1_report_bytes=b'{"passed":true}', resolved_pools=pools,
+                gate_parameters=dict(seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3,
+                                     use_cache=False, analysis_mode="cross_sectional"))
+
+
+def test_native_two_stage_binding(tmp_path, native_inputs, monkeypatch, capsys):
+    args = native_materialization(tmp_path, native_inputs, monkeypatch)
+    args["causal_report_bytes"] = native_gate(tmp_path, native_inputs, capsys)
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    assert binding.build_acceptance_binding_record(**args)["gate_parameters"] == args["gate_parameters"]
+    for field, key, value in (("gate_parameters", "n_pit_samples", 30), ("db_snapshot", "db_inode", 0)):
+        changed = json.loads(args["causal_report_bytes"])
+        assert metrics[field][key] != value
+        changed["metrics"][field][key] = value
+        with pytest.raises(ValueError, match="stage inputs|gate parameters"):
+            binding.build_acceptance_binding_record(**(args | {"causal_report_bytes": json.dumps(changed).encode()}))
+
+
+def test_native_without_pread_cannot_sign(tmp_path, native_inputs, monkeypatch, capsys, calendar):
+    args = native_materialization(tmp_path, native_inputs, monkeypatch, disable_pread=True)
+    run = args["materialization"]
+    assert run["evidence"]["receipt"]["inserted"] > 0
+    assert "db_snapshot_sha256" not in run["evidence"]
+    args["causal_report_bytes"] = native_gate(tmp_path, native_inputs, capsys)
+    assert json.loads(args["causal_report_bytes"])["metrics"]["db_snapshot"] is None
+    with pytest.raises(ValueError, match="db_snapshot_sha256"):
+        binding.build_acceptance_binding_record(**args)
+    with pytest.raises(ValueError, match="db_snapshot_sha256"):
+        binding.verify_dual_cold_start(run, cold(tmp_path / "other", calendar))
+
+
+@pytest.mark.parametrize("key,value", [
+    ("analysis_mode", "time_series"), ("use_cache", True), ("seed", 10), ("on_failure", "fallback"),
+    ("n_truncations", 4), ("n_pit_samples", 2),
+])
+def test_matching_unsafe_parameters_still_rejected(tmp_path, calendar, key, value):
+    args = setup_binding(tmp_path, calendar)
+    args["gate_parameters"][key] = value
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    metrics["gate_parameters"][key] = value
+    args["causal_report_bytes"] = harness(metrics)
+    with pytest.raises(ValueError, match="gate parameters"):
+        binding.build_acceptance_binding_record(**args)

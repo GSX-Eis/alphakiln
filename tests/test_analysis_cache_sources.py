@@ -217,3 +217,28 @@ def test_native_materialization_records_actual_inputs_and_receipt(tmp_path, monk
                                shared=None, factor_value=None, quant_cache=str(cache),
                                forward_returns=str(cache / "forward_returns"))
     assert all(not p["cache_enabled"] and not p["cache_hit"] for p in item["effective_cache_paths"])
+
+
+def test_native_materializes_without_pread(tmp_path, monkeypatch):
+    import os
+    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db
+    from slots import build_slot_from_config
+    from examples.cn_equity_bars import NativeDailyMomentumFactor
+    from backtest_and_analysis.analysis_runner.factor_execution import analyze_factor_dynamic
+    from backtest_and_analysis.result_writer import ResultWriter
+
+    db = build_native_cn_equity_mini_db(tmp_path / "mini.duckdb", include_5m=False)
+    root = tmp_path / "store"
+    writer = ResultWriter(duckdb_path=str(tmp_path / "out.duckdb"), factor_values_store=root)
+    monkeypatch.delattr(os, "pread", raising=False)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config("config/markets/cn_equity_bars_v1/slots/01_daily.yaml", connection=conn)
+        config = dict(_slot=slot, analysis_mode="cross_sectional", materialize_only=True,
+                      start_date="2026-01-05", end_date="2026-01-16",
+                      _resolved_factor_start_dates={"NativeDailyMomentumFactor": "2026-01-05"})
+        pools = {"2026-01-05": ["000001.XSHE", "600000.XSHG"]}
+        evidence = {}
+        assert analyze_factor_dynamic(NativeDailyMomentumFactor, {"name": "all_a"},
+                                      config, conn, writer, None, pools, evidence=evidence)
+        assert "db_snapshot_sha256" not in evidence
+    assert list(root.rglob("*.parquet"))

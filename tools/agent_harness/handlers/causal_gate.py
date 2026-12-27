@@ -247,6 +247,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             json_out=params.json_out,
         )
 
+    from backtest_and_analysis.evaluation.acceptance_binding import database_snapshot, try_database_snapshot
     from backtest_and_analysis.factor_loader import FactorLoader
 
     try:
@@ -312,6 +313,11 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                 resolved_specs.append((cls, factor_freq, canonical_freq, canonical_out_freq, legacy_panel))
             instruments = _default_instruments_for_slot(slot, params.instruments)
 
+            connection = getattr(slot.bar_feed, "connection", None)
+            snapshot = try_database_snapshot(connection)
+            gate_parameters = dict(n_truncations=params.n_truncations, n_pit_samples=params.n_pit_samples,
+                                   seed=params.seed, on_failure=params.on_failure, use_cache=not params.no_cache)
+            modes = set()
             reports: list[dict[str, Any]] = []
             warnings: list[str] = []
             verified_freqs: list[tuple[str, str]] = []
@@ -337,15 +343,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                         slot_declared_frequency=slot_decl_freq,
                     )
                     verified_freqs.append((actual_in, actual_out))
-                    gate = verify_factor_causality(
-                        factor,
-                        n_truncations=params.n_truncations,
-                        n_pit_samples=params.n_pit_samples,
-                        use_cache=not params.no_cache,
-                        seed=params.seed,
-                        on_failure=params.on_failure,
-                        apply_to_factor=True,
-                    )
+                    modes.add(factor.analysis_mode)
+                    gate = verify_factor_causality(factor, **gate_parameters, apply_to_factor=True)
                 finally:
                     factor.close()
                 report = gate.to_dict()
@@ -356,9 +355,14 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                         f"falling back to pit_replay"
                     )
 
+            if snapshot is not None and database_snapshot(connection) != snapshot:
+                raise ValueError("Causal gate snapshot changed")
+
         primary = reports[0]
         all_ok = all(item["ok"] for item in reports)
         metrics: dict[str, Any] = {
+            "gate_parameters": {**gate_parameters, "analysis_mode": next(iter(modes)) if len(modes) == 1 else None},
+            "db_snapshot": snapshot,
             "causal_gate": primary,
             "causal_gates": reports,
             **_slot_provenance(slot),

@@ -719,9 +719,9 @@ def analyze_factor_dynamic(
         slot = config.get("_slot")
         if (config.get("materialize_only") and evidence is not None
                 and getattr(slot, "provider_kind", None) == "cn_equity_bars"):
-            from backtest_and_analysis.evaluation.acceptance_binding import database_snapshot
+            from backtest_and_analysis.evaluation.acceptance_binding import database_snapshot, try_database_snapshot
 
-            snapshot = database_snapshot(slot.bar_feed.connection)
+            snapshot = try_database_snapshot(slot.bar_feed.connection)
         factor, causal_gate_report = facade_attr("_instantiate_dynamic_factor", _instantiate_dynamic_factor)(
             factor_class, pool_config, config, engine, monthly_stock_pools, shared_context, setup,
         )
