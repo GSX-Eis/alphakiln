@@ -715,6 +715,13 @@ def analyze_factor_dynamic(
     analysis_started = setup['analysis_started']
 
     try:
+        snapshot = None
+        slot = config.get("_slot")
+        if (config.get("materialize_only") and evidence is not None
+                and getattr(slot, "provider_kind", None) == "cn_equity_bars"):
+            from backtest_and_analysis.evaluation.acceptance_binding import database_snapshot
+
+            snapshot = database_snapshot(slot.bar_feed.connection)
         factor, causal_gate_report = facade_attr("_instantiate_dynamic_factor", _instantiate_dynamic_factor)(
             factor_class, pool_config, config, engine, monthly_stock_pools, shared_context, setup,
         )
@@ -737,10 +744,12 @@ def analyze_factor_dynamic(
         if materialize_range is not None:
             if (evidence is not None and config.get("_slot") is not None
                     and not getattr(factor, "_uses_legacy_panel_adapter", False)):
-                if factor.slot.provider_kind == "cn_equity_bars":
-                    from backtest_and_analysis.evaluation.acceptance_binding import database_snapshot
-
-                    evidence.update(database_snapshot(factor.slot.bar_feed.connection))
+                if snapshot is not None:
+                    if factor.slot.bar_feed.connection is not slot.bar_feed.connection or (
+                        database_snapshot(factor.slot.bar_feed.connection) != snapshot
+                    ):
+                        raise ValueError("Materialization snapshot changed")
+                    evidence.update(snapshot)
                 evidence["period_pools_map_mat"] = getattr(factor, "monthly_stock_pools", None)
                 evidence["effective_cache_paths"] = materialization_cache_paths(
                     factor_class, config, performance["factor_value_cache_hit"],
