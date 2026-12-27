@@ -1,0 +1,171 @@
+"""Synthetic cross-snapshot dividend imports and disclosure-date cutoffs."""
+import csv
+from datetime import date
+import hashlib
+import sys
+
+import duckdb
+import pandas as pd
+import pytest
+
+from data_pipeline.loaders import import_dividend_events_duckdb as loader
+from data_pipeline.loaders.schema_registry import get_table_ddl
+
+T0, T1, T2 = (date(2026, 1, day) for day in (5, 10, 12))
+EVENT = dict(
+    stock_code="S00", report_date="2025-12-31", a_ex_dividend_date="2026-02-01",
+    company_name="Example", bonus_type="cash", plan_progress=None,
+    a_registration_date=None, a_bonus_date=None, bonus_ratio_rmb=None,
+    dividend_ratio=None, transfer_ratio=None, bonus_amount_rmb=1.0,
+    implementation_pub_date=T0, source_record_id=100, bonus_cancel_pub_date=None,
+)
+REVISION = dict(EVENT, implementation_pub_date=T2, bonus_amount_rmb=1.5, source_record_id=101)
+
+
+def write_csv(path, *rows):
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+@pytest.fixture
+def db(tmp_path):
+    return tmp_path / "market.duckdb"
+
+
+def load(db, *rows):
+    loader.import_dividend_events(db, write_csv(db.with_suffix(".csv"), *rows))
+
+
+@pytest.fixture
+def conn(db):
+    # Keep one observer open across commits to avoid reopening the store for every assertion.
+    with duckdb.connect(str(db)) as connection:
+        yield connection
+
+
+def read(conn, cutoff):
+    from utils.jq_ashare_local import read_dividend_events_asof
+
+    return read_dividend_events_asof(conn, cutoff)
+
+
+def query(conn, sql):
+    return conn.execute(sql).fetchall()
+
+
+@pytest.mark.parametrize("future", [1.5, 1_000_000.0])
+def test_history_prefix_invariance(db, conn, future):
+    original = [dict(EVENT, stock_code=f"S{i:02}", bonus_amount_rmb=i + 1.0) for i in range(20)]
+    load(db, *original)
+    prefix = {day: read(conn, day).frame for day in (T0, T1)}
+    assert prefix[T1].bonus_amount_rmb.tolist() == list(range(1, 21))
+
+    load(db, *(dict(row, implementation_pub_date=T2, bonus_amount_rmb=future + i)
+               for i, row in enumerate(original)))
+    for day, before in prefix.items():
+        after = read(conn, day).frame
+        pd.testing.assert_frame_equal(before, after, check_exact=True)
+        assert after.groupby(after.report_date.dt.year).bonus_amount_rmb.sum().to_dict() == {2025: 210}
+    result = read(conn, T2)
+    assert (result.source_table, result.history_coverage) == ("dividend_events_history", "recorded_versions")
+    assert result.frame.bonus_amount_rmb.tolist() == [future + i for i in range(20)]
+    assert result.frame.stock_code.is_unique
+
+
+@pytest.mark.parametrize("same_batch", [True, False])
+@pytest.mark.parametrize("change", [{"bonus_amount_rmb": 1.5}, {"plan_progress": "complete"}])
+def test_conflicting_payload_rolls_back(db, conn, same_batch, change):
+    load(db, EVENT)
+    first = dict(EVENT, stock_code="NEW") if same_batch else EVENT
+    conflict = dict(first, source_record_id=101, **change)
+    generation = query(conn, "SELECT generation FROM meta.cache_revision")
+    batch = [REVISION, first, conflict] if same_batch else [REVISION, conflict]
+    with pytest.raises(ValueError, match="version_key"):
+        load(db, *batch)
+    assert query(conn, "SELECT source_record_id FROM dividend_events_history") == [(100,)]
+    assert query(conn, "SELECT bonus_amount_rmb FROM dividend_events") == [(1.0,)]
+    assert query(conn, "SELECT generation FROM meta.cache_revision") == generation
+    assert read(conn, T1).frame.bonus_amount_rmb.tolist() == [1.0]
+
+
+def test_nullable_versions_and_invalid_event_keys(db, conn):
+    rows = [
+        dict(EVENT, implementation_pub_date=None),
+        dict(EVENT, source_record_id=None),
+        dict(EVENT, stock_code="B", implementation_pub_date=None, source_record_id=None),
+        *(dict(EVENT, **{key: None}) for key in ("stock_code", "report_date", "a_ex_dividend_date")),
+    ]
+    for _ in range(2):
+        load(db, *rows)
+        assert query(conn, "SELECT stock_code, implementation_pub_date, source_record_id "
+                         "FROM dividend_events_history ORDER BY 1, 2 NULLS LAST") == [
+            ("B", None, None), ("S00", T0, None), ("S00", None, 100)]
+    key = hashlib.sha256(b'["S00","2025-12-31","2026-02-01",null,null]').hexdigest()
+    assert query(conn, "SELECT version_key FROM dividend_events_history WHERE source_record_id=100") == [(key,)]
+    assert read(conn, T1).frame.stock_code.tolist() == ["S00"]
+
+
+def test_reimport_old_csv_keeps_latest_snapshot(db, monkeypatch, capsys):
+    path = db.with_suffix(".csv")
+    monkeypatch.setattr(sys, "argv", ["loader", "--db", str(db), "--csv", str(path)])
+    for row in (EVENT, REVISION, EVENT):
+        write_csv(path, row)
+        assert loader.main() == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "[OK] dividend_events: staged=1 before=1 after=1 (+0) distinct_stocks=1"
+    )
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert query(conn, "SELECT bonus_amount_rmb FROM dividend_events") == [(1.5,)]
+        assert query(conn, "SELECT COUNT(*) FROM dividend_events_history") == [(2,)]
+
+
+def test_snapshot_fallback_and_atomic_migration_retry(db, conn):
+    conn.execute(get_table_ddl("dividend_events"))
+    conn.execute("ALTER TABLE dividend_events DROP COLUMN bonus_cancel_pub_date")
+    conn.execute("""
+        INSERT INTO dividend_events (stock_code, company_name, report_date, a_ex_dividend_date,
+                                     bonus_type, implementation_pub_date, bonus_amount_rmb)
+        VALUES ('S00', 'Example', '2025-12-31', '2026-02-01', 'cash', '2026-01-05', 1)
+    """)
+    fallback = read(conn, T1)
+    assert (fallback.source_table, fallback.history_coverage) == ("dividend_events", "snapshot_fallback")
+    assert fallback.frame.bonus_amount_rmb.tolist() == [1.0]
+    assert read(conn, date(2026, 1, 4)).frame.empty
+    with pytest.raises(ValueError, match="version_key"):
+        load(db, dict(EVENT, bonus_amount_rmb=9), REVISION)
+    assert query(conn, "SHOW TABLES") == [("dividend_events",)]
+    assert "bonus_cancel_pub_date" not in {row[0] for row in query(conn, "DESCRIBE dividend_events")}
+    assert query(conn, "SELECT bonus_amount_rmb FROM dividend_events") == [(1.0,)]
+    load(db, EVENT, REVISION)
+    assert query(conn, "SELECT source_record_id, bonus_amount_rmb FROM dividend_events_history "
+                     "ORDER BY implementation_pub_date") == [(None, 1.0), (101, 1.5)]
+    assert query(conn, "SELECT bonus_amount_rmb FROM dividend_events") == [(1.5,)]
+    assert read(conn, T1).frame.bonus_amount_rmb.tolist() == [1.0]
+
+
+def test_cancellation_and_snapshot_order(db, monkeypatch):
+    paid = dict(EVENT, source_record_id=101, bonus_amount_rmb=1.5)
+    cancelled = dict(EVENT, bonus_cancel_pub_date=T2, source_record_id=99, bonus_amount_rmb=0.0)
+    write_csv(db.parent / "dividend_events_a.csv", paid, dict(paid, source_record_id=None))
+    write_csv(db.parent / "dividend_events_b.csv", cancelled, dict(paid, source_record_id=98))
+    monkeypatch.setattr(sys, "argv", ["loader", "--source", str(db.parent), "--db", str(db)])
+    assert loader.main() == 0
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert query(conn, "SELECT source_record_id FROM dividend_events_history ORDER BY 1") == [(99,), (101,)]
+        assert query(conn, "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events") == [(1.5, None)]
+        assert read(conn, T1).frame.bonus_amount_rmb.tolist() == [1.5]
+        assert read(conn, T2).frame.bonus_amount_rmb.tolist() == [0.0]
+
+
+def test_cancellation_clock_and_tie_break(db, conn):
+    load(db, REVISION, dict(EVENT, bonus_cancel_pub_date=T2, bonus_amount_rmb=0),
+         dict(EVENT, stock_code="B", implementation_pub_date=None, bonus_cancel_pub_date=T2),
+         dict(EVENT, stock_code="C", implementation_pub_date=T2, bonus_cancel_pub_date=T0))
+    assert read(conn, T1).frame.empty
+    visible = read(conn, T2).frame
+    assert visible.stock_code.tolist() == ["B", "C", "S00"]
+    assert visible.bonus_amount_rmb.tolist() == [1, 1, 0]
+    assert visible.effective_pub_date.dt.date.tolist() == [T2] * 3

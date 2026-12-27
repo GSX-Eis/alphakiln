@@ -54,6 +54,29 @@ def build_factor_data_ddl(schema: Mapping[str, str] | None = None) -> str:
     )
 
 
+DIVIDEND_COLUMNS = {
+    "stock_code": "VARCHAR",
+    "company_name": "VARCHAR",
+    "report_date": "DATE",
+    "bonus_type": "VARCHAR",
+    "plan_progress": "VARCHAR",
+    "board_plan_pub_date": "DATE",
+    "board_plan_bonusnote": "VARCHAR",
+    "shareholders_plan_pub_date": "DATE",
+    "shareholders_plan_bonusnote": "VARCHAR",
+    "a_registration_date": "DATE",
+    "a_ex_dividend_date": "DATE",
+    "a_bonus_date": "DATE",
+    "bonus_ratio_rmb": "DOUBLE",
+    "dividend_ratio": "DOUBLE",
+    "transfer_ratio": "DOUBLE",
+    "bonus_amount_rmb": "DOUBLE",
+    "implementation_pub_date": "DATE",
+    "implementation_bonusnote": "VARCHAR",
+    "bonus_cancel_pub_date": "DATE",
+}
+_DIVIDEND_DDL = ",\n            ".join(f"{name} {dtype}" for name, dtype in DIVIDEND_COLUMNS.items())
+
 CORE_TABLE_DDLS: dict[str, str] = {
     "price_data_5m": """
         CREATE TABLE IF NOT EXISTS price_data_5m (
@@ -117,28 +140,17 @@ CORE_TABLE_DDLS: dict[str, str] = {
             PRIMARY KEY (date, stock_code)
         )
     """.strip(),
-    "dividend_events": """
+    "dividend_events": f"""
         CREATE TABLE IF NOT EXISTS dividend_events (
-            stock_code VARCHAR,
-            company_name VARCHAR,
-            report_date DATE,
-            bonus_type VARCHAR,
-            plan_progress VARCHAR,
-            board_plan_pub_date DATE,
-            board_plan_bonusnote VARCHAR,
-            shareholders_plan_pub_date DATE,
-            shareholders_plan_bonusnote VARCHAR,
-            a_registration_date DATE,
-            a_ex_dividend_date DATE,
-            a_bonus_date DATE,
-            bonus_ratio_rmb DOUBLE,
-            dividend_ratio DOUBLE,
-            transfer_ratio DOUBLE,
-            bonus_amount_rmb DOUBLE,
-            implementation_pub_date DATE,
-            implementation_bonusnote VARCHAR,
-            bonus_cancel_pub_date DATE,
+            {_DIVIDEND_DDL},
             PRIMARY KEY (stock_code, report_date, a_ex_dividend_date)
+        )
+    """.strip(),
+    "dividend_events_history": f"""
+        CREATE TABLE IF NOT EXISTS dividend_events_history (
+            {_DIVIDEND_DDL},
+            source_record_id BIGINT,
+            version_key VARCHAR NOT NULL PRIMARY KEY
         )
     """.strip(),
     "regime_all_a_paused_daily_v1": """
