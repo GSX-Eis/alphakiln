@@ -75,6 +75,27 @@ def test_dynamic_blend_preserves_negative_rank_ic_and_favors_positive_signal(
     assert not np.allclose(blended.to_numpy(), 0.0)
 
 
+@pytest.mark.parametrize("shrinkage, expected", [(0.0, 0.0), (0.5, 0.25)])
+def test_correlation_aware_blend_rejects_stronger_negative_prior(shrinkage, expected):
+    # NERE-3414: unequal opposite ICIRs with positively correlated predictions.
+    rng = np.random.default_rng(42)
+    index = pd.MultiIndex.from_product(
+        [pd.bdate_range("2025-01-02", periods=30), range(40)], names=["date", "stock_code"]
+    )
+    y, common, e1, e2 = [pd.Series(rng.normal(size=len(index)), index=index) for _ in range(4)]
+    ml = 0.55 * y + 0.60 * common + 0.45 * e1
+    prior = -0.95 * y + 0.95 * common + 0.12 * e2
+    config = DynamicBlendConfig(correlation_aware=True, shrinkage=shrinkage)
+    result = compute_dynamic_blend_ratio(ml, prior, y, config)
+
+    assert result.computation_successful and result.signal_correlation > 0
+    assert (result.ml_ic, result.prior_ic) == pytest.approx((0.56468, -0.66728), abs=1e-5)
+    assert result.raw_optimal_ratio == 0.0
+    assert result.blend_ratio == expected
+    blended = blend_predictions(ml, prior, result.blend_ratio)
+    assert compute_rolling_ic_stats(blended, y)[0] > 0
+
+
 def test_forward_returns_are_order_independent_and_validate_horizons() -> None:
     dates = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
     index = pd.MultiIndex.from_product([["A", "B"], dates], names=["asset", "date"])

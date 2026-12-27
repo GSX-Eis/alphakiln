@@ -31,7 +31,7 @@ class DynamicBlendConfig:
     """
     Configuration for dynamic blend ratio computation.
     
-    The dynamic ratio is computed as:
+    By default, the dynamic ratio is computed as:
         dynamic_ratio = base_ratio + max_delta * adjustment + bias
     
     Where adjustment is in [-1, 1], computed via tanh smoothing.
@@ -50,7 +50,7 @@ class DynamicBlendConfig:
         use_icir: If True, use ICIR (IC/IC_std) instead of raw IC for stability
         smoothing_scale: Scale parameter for tanh smoothing (controls sensitivity)
         min_samples: Minimum samples required to compute IC
-        correlation_aware: If True, use unified ICIR+correlation formula instead of tanh
+        correlation_aware: If True, use positive ICIRs and score correlation instead of tanh
         shrinkage: Shrinkage toward base_ratio (0=trust optimal, 1=ignore optimal)
         topk_ic_pct: Fraction of top stocks (by ML prediction) used for IC computation.
             0.0 = disabled (full cross-section IC, default).
@@ -381,7 +381,11 @@ def compute_dynamic_blend_ratio(
     """
     Compute dynamic blend ratio based on recent IC performance.
     
-    The algorithm:
+    Correlation-aware mode assigns raw weight to the only positive ICIR,
+    or uses score correlation when both are positive. With no positive ICIR
+    or a near-singular denominator, the configured base ratio is retained.
+
+    The default algorithm:
     1. Calculate rolling IC for ML predictions and prior composite
     2. Compute adjustment based on IC difference (or ICIR if enabled)
     3. Apply tanh smoothing to bound adjustment to [-1, 1]
@@ -489,7 +493,6 @@ def compute_dynamic_blend_ratio(
         )
 
     if config.correlation_aware:
-        # Unified formula: jointly considers ICIR and inter-signal correlation
         rho = compute_signal_correlation(
             ml_predictions,
             prior_composite,
@@ -497,19 +500,30 @@ def compute_dynamic_blend_ratio(
             min_periods=config.min_samples,
             logger=logger,
         )
+        rho = float(np.clip(rho, -1.0, 1.0)) if np.isfinite(rho) else 0.0
         icir_ml = ml_ic / (ml_ic_std + 1e-8)
         icir_prior = prior_ic / (prior_ic_std + 1e-8)
 
-        # Bates & Granger (1969) inverse-variance weighting cross-term:
-        # Use geometric mean sqrt(|ICIR_ml|·|ICIR_prior|) instead of min()
-        # to match the standard σ_ml·σ_prior form (always positive, ρ carries sign)
-        geo_mean_icir = float(np.sqrt(abs(icir_ml) * abs(icir_prior)))
-        denom = icir_ml + icir_prior - 2 * rho * geo_mean_icir
-        if abs(denom) < 1e-8:
-            w_raw = 0.5
+        # Only positive ICIRs can serve as precision proxies.
+        reason = None
+        if icir_ml > 0 and icir_prior > 0:
+            g = np.sqrt(icir_ml * icir_prior)
+            denom = (np.sqrt(icir_ml) - np.sqrt(icir_prior)) ** 2 + 2.0 * (1.0 - rho) * g
+            if denom <= 1e-8 * (icir_ml + icir_prior):
+                w_raw = config.base_ratio
+                reason = "near-singular correlation-aware denominator"
+            else:
+                w_raw = float(np.clip((icir_prior - rho * g) / denom, 0.0, 1.0))
+        elif icir_ml > 0:
+            w_raw = 0.0
+        elif icir_prior > 0:
+            w_raw = 1.0
         else:
-            w_raw = (icir_prior - rho * geo_mean_icir) / denom
-        w_raw = float(np.clip(w_raw, 0.0, 1.0))
+            w_raw = config.base_ratio
+            reason = "both ICIRs are non-positive"
+
+        if reason:
+            logger.warning("[DynamicBlend] %s, keeping base_ratio=%s", reason, config.base_ratio)
 
         dynamic_ratio = config.shrinkage * config.base_ratio + (1 - config.shrinkage) * w_raw
         dynamic_ratio = float(np.clip(dynamic_ratio, 0.0, 1.0))
@@ -528,6 +542,8 @@ def compute_dynamic_blend_ratio(
             adjustment=0.0,
             n_samples=n_samples,
             computation_successful=True,
+            fallback_reason=reason,
+            diagnostic_version="signed_icir_v3",
             signal_correlation=rho,
             raw_optimal_ratio=w_raw,
         )

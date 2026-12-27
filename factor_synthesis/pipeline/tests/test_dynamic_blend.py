@@ -5,10 +5,15 @@ Tests for Dynamic Blend Module
 Tests the dynamic blend ratio computation based on IC/ICIR.
 """
 
+from dataclasses import asdict
+
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
+from pydantic import ValidationError
 
+from factor_synthesis.pipeline import dynamic_blend
 from factor_synthesis.pipeline.dynamic_blend import (
     DynamicBlendConfig,
     DynamicBlendResult,
@@ -17,10 +22,35 @@ from factor_synthesis.pipeline.dynamic_blend import (
     compute_dynamic_blend_ratio,
     blend_predictions,
 )
+from utils.config.schemas.synthesis import SynthesisMethodConfig, load_synthesis_config_dict
 
 
 class TestDynamicBlendConfig:
     """Tests for DynamicBlendConfig validation."""
+
+    @pytest.mark.parametrize("options", [
+        {},
+        {"enabled": True, "correlation_aware": True, "shrinkage": 0.0, "topk_ic_pct": 0.0},
+        {"correlation_aware": False, "use_icir": True, "shrinkage": 1.0, "topk_ic_pct": 0.75},
+    ])
+    def test_dynamic_blend_yaml_defaults(self, tmp_path, options):
+        data = dict(method="lightgbm", factor_group="all", dynamic_blend=options)
+        path = tmp_path / "method.yaml"
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        loaded = load_synthesis_config_dict(path, schema=SynthesisMethodConfig)
+        assert loaded == data
+        cfg = SynthesisMethodConfig.model_validate(loaded).dynamic_blend
+        # Both synthesis callers require explicit opt-in before constructing the dataclass.
+        runtime = DynamicBlendConfig(**{"enabled": False, **options})
+        assert cfg.model_dump() == asdict(runtime)
+        assert cfg.correlation_aware is options.get("correlation_aware", False)
+
+    @pytest.mark.parametrize("key,value", [
+        ("topk_ic_pct", 1.0), ("topk_ic_pct", -0.01), ("shrinkage", -0.01), ("shrinkage", 1.01),
+    ])
+    def test_dynamic_blend_schema_bounds(self, key, value):
+        with pytest.raises(ValidationError, match=key):
+            SynthesisMethodConfig(method="lasso", factor_group="all", dynamic_blend={key: value})
     
     def test_default_config(self):
         """Test default configuration values."""
@@ -226,6 +256,45 @@ class TestComputePriorComposite:
 
 class TestComputeDynamicBlendRatio:
     """Tests for compute_dynamic_blend_ratio function."""
+
+    @pytest.mark.parametrize("m,p,rho,base,s,raw,reason", [
+        (4.649, -9.716, 0.0508, 0.5, 0.0, 0.0, None),
+        (4.649, -9.716, 0.0508, 0.5, 0.5, 0.0, None),
+        (4.649, -9.716, 0.0508, 0.5, 1.0, 0.0, None),
+        *((1, -4, r, 0.5, 0.0, 0.0, None) for r in (-0.750001, -0.75, -0.749999)),
+        (-2, 3, 0.2, 0.3, 0.5, 1.0, None),
+        (0, 3, 1.0, 0.3, 0.5, 1.0, None),
+        (3, 0, 1.0, 0.3, 0.5, 0.0, None),
+        *((m, p, 0.0, 0.3, 0.5, 0.3, "non-positive") for m, p in [(-1, -4), (-1, 0), (0, -1), (0, 0)]),
+        *((2, 2, r, 0.35, 0.5, 0.35, "near-singular") for r in (1.1, 1.0, 1 - 1e-12, 1 - 9e-9)),
+        (2, 2, 1 - 2e-8, 0.35, 0.5, 0.5, None),
+        (1e-10, 4e-10, 0.0, 0.35, 0.5, 0.8, None),
+        (1, 4, np.nan, 0.5, 0.5, 0.8, None),
+        (1, 4, np.inf, 0.5, 0.5, 0.8, None),
+        (1, 4, -1.2, 0.5, 0.5, 2 / 3, None),
+        (4, 1, 0.25, 0.5, 0.5, 0.125, None),
+        (4, 1, 0.9, 0.5, 0.5, 0.0, None),
+    ])
+    def test_correlation_aware_quadrants(self, monkeypatch, m, p, rho, base, s, raw, reason):
+        # Inject only the sufficient statistics to hit exact ICIR and rho boundaries.
+        ml, prior = pd.Series([1.0]), pd.Series([2.0])
+
+        def stats(predictions, returns, **kwargs):
+            return (m if predictions is ml else p) * 0.1, 0.1 - 1e-8, 30
+
+        monkeypatch.setattr(dynamic_blend, "compute_rolling_ic_stats", stats)
+        monkeypatch.setattr(dynamic_blend, "compute_signal_correlation", lambda *a, **kw: rho)
+        config = DynamicBlendConfig(correlation_aware=True, base_ratio=base, shrinkage=s)
+        result = compute_dynamic_blend_ratio(ml, prior, ml, config)
+        assert result.computation_successful
+        assert result.diagnostic_version == "signed_icir_v3"
+        assert result.raw_optimal_ratio == pytest.approx(raw)
+        assert result.blend_ratio == pytest.approx(s * base + (1 - s) * raw)
+        assert result.signal_correlation == (np.clip(rho, -1, 1) if np.isfinite(rho) else 0.0)
+        if reason:
+            assert reason in result.fallback_reason
+        else:
+            assert result.fallback_reason is None
     
     @pytest.fixture
     def sample_blend_data(self):

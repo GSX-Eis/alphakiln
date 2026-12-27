@@ -120,15 +120,16 @@ class _SampleWeightConfig(_StrictSynthesisModel):
         return self
 class _DynamicBlendConfig(_StrictSynthesisModel):
     enabled: bool = False
-    base_ratio: float = Field(ge=0, le=1)
-    max_delta: float = Field(ge=0, le=1)
-    bias: float | int = 0
-    lookback_window: int = Field(gt=0)
-    use_icir: bool = True
-    correlation_aware: bool = True
-    smoothing_scale: float = Field(gt=0)
-    topk_ic_pct: float = Field(gt=0, le=1)
-    min_samples: int = Field(gt=0)
+    base_ratio: float = Field(default=0.5, ge=0, le=1)
+    max_delta: float = Field(default=0.3, ge=0, le=1)
+    bias: float = 0.0
+    lookback_window: int = Field(default=60, gt=0)
+    use_icir: bool = False
+    correlation_aware: bool = False
+    smoothing_scale: float = Field(default=0.1, gt=0)
+    shrinkage: float = Field(default=0.5, ge=0, le=1)
+    topk_ic_pct: float = Field(default=0.0, ge=0, lt=1)
+    min_samples: int = Field(default=20, gt=0)
 class _CrossGroupCorrelationFilterConfig(_StrictSynthesisModel):
     enabled: bool = False
     max_correlation: float = Field(ge=0, le=1)
