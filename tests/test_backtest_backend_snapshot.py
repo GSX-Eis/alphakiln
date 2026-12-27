@@ -1311,3 +1311,35 @@ def test_nere3290_r1_p1_1_snapshot_preserves_temporal_inputs(tmp_path: Path, sou
     exported = pq.read_table(tmp_path / "out" / manifest.tables["events"]["relpath"]).to_pandas()
     assert exported["score"].tolist() == [7]
 
+
+
+@pytest.mark.parametrize("zone,expected", [("Asia/Shanghai", "2025-01-02"), (None, "2025-01-01")])
+def test_epoch_session_date_and_snapshot(tmp_path, zone, expected):
+    from datetime import date, datetime
+
+    import numpy as np
+    from tools.remote._temporal import parse_temporal_date
+    from tools.remote.snapshot_export import export_snapshot
+
+    def parse(raw):
+        return parse_temporal_date(raw, timezone_name=zone, allow_epoch_ns=True)
+
+    day = date(2025, 1, 1)
+    iso = "2025-01-01T23:00:00Z"
+    epoch = pd.Timestamp(iso).value
+    assert parse(epoch) == parse(np.int64(epoch)) == parse(iso) == date.fromisoformat(expected)
+    for raw in (day, str(day), datetime(2025, 1, 1, 23), pd.Timestamp("2025-01-01 23:00"),
+                np.datetime64("2025-01-01T23:00")):
+        assert parse(raw) == day
+    for flag in (True, False):
+        with pytest.raises(ValueError):
+            parse(flag)
+
+    frame = pd.DataFrame({"timestamp_utc": [pd.Timestamp("2025-01-01T15:59Z").value, epoch],
+                          "tag": ["early", "late"]})
+    manifest = export_snapshot(
+        tmp_path, date_window=dict.fromkeys(("start", "feature_end", "label_end"), str(day)),
+        frames={"events": frame}, timezone_name=zone, require_remote_enabled=False,
+    )
+    tags = pq.read_table(tmp_path / manifest.tables["events"]["relpath"])["tag"].to_pylist()
+    assert tags == (["early"] if zone else ["early", "late"])
