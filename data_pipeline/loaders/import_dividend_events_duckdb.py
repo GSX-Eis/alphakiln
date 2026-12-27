@@ -82,6 +82,14 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
     """).fetchone()
     if conflict:
         raise ValueError(f"Conflicting dividend payloads for version_key {conflict[0]}")
+    # Recover the snapshot tie-breaker missing from backfilled versions.
+    con.execute("""
+        UPDATE dividend_events_history AS h
+        SET source_record_id = b.source_record_id
+        FROM _div_batch AS b
+        WHERE h.version_key = b.version_key
+          AND h.source_record_id IS NULL AND b.source_record_id IS NOT NULL
+    """)
     con.execute("""
         INSERT INTO dividend_events_history BY NAME
         SELECT * FROM _div_batch ANTI JOIN dividend_events_history USING (version_key)

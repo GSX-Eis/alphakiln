@@ -122,14 +122,18 @@ def test_reimport_old_csv_keeps_latest_snapshot(db, monkeypatch, capsys):
         assert query(conn, "SELECT COUNT(*) FROM dividend_events_history") == [(2,)]
 
 
-def test_snapshot_fallback_and_atomic_migration_retry(db, conn):
+def seed_snapshot(conn):
     conn.execute(get_table_ddl("dividend_events"))
-    conn.execute("ALTER TABLE dividend_events DROP COLUMN bonus_cancel_pub_date")
     conn.execute("""
         INSERT INTO dividend_events (stock_code, company_name, report_date, a_ex_dividend_date,
                                      bonus_type, implementation_pub_date, bonus_amount_rmb)
         VALUES ('S00', 'Example', '2025-12-31', '2026-02-01', 'cash', '2026-01-05', 1)
     """)
+
+
+def test_snapshot_fallback_and_atomic_migration_retry(db, conn):
+    seed_snapshot(conn)
+    conn.execute("ALTER TABLE dividend_events DROP COLUMN bonus_cancel_pub_date")
     fallback = read(conn, T1)
     assert (fallback.source_table, fallback.history_coverage) == ("dividend_events", "snapshot_fallback")
     assert fallback.frame.bonus_amount_rmb.tolist() == [1.0]
@@ -141,9 +145,42 @@ def test_snapshot_fallback_and_atomic_migration_retry(db, conn):
     assert query(conn, "SELECT bonus_amount_rmb FROM dividend_events") == [(1.0,)]
     load(db, EVENT, REVISION)
     assert query(conn, "SELECT source_record_id, bonus_amount_rmb FROM dividend_events_history "
-                     "ORDER BY implementation_pub_date") == [(None, 1.0), (101, 1.5)]
+                     "ORDER BY implementation_pub_date") == [(100, 1.0), (101, 1.5)]
     assert query(conn, "SELECT bonus_amount_rmb FROM dividend_events") == [(1.5,)]
     assert read(conn, T1).frame.bonus_amount_rmb.tolist() == [1.0]
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["same-batch", "split-batch"])
+def test_migrated_snapshot_matches_fresh_import(db, conn, split):
+    paid = dict(EVENT, source_record_id=101)
+    cancelled = dict(EVENT, source_record_id=99, bonus_cancel_pub_date=T2, bonus_amount_rmb=0.0)
+    seed_snapshot(conn)
+    if split:
+        load(db, paid)
+        prefix = read(conn, T1).frame
+        load(db, cancelled)
+        pd.testing.assert_frame_equal(read(conn, T1).frame, prefix, check_exact=True)
+    else:
+        load(db, paid, cancelled)
+
+    fresh_db = db.with_name("fresh.duckdb")
+    load(fresh_db, paid, cancelled)
+    with duckdb.connect(str(fresh_db), read_only=True) as fresh:
+        snapshot = "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events"
+        assert query(conn, snapshot) == query(fresh, snapshot) == [(1.0, None)]
+        history = "SELECT * FROM dividend_events_history ORDER BY version_key"
+        assert query(conn, history) == query(fresh, history)
+        for day, amount in [(T1, 1.0), (T2, 0.0)]:
+            actual = read(conn, day).frame
+            assert actual.bonus_amount_rmb.tolist() == [amount]
+            pd.testing.assert_frame_equal(actual, read(fresh, day).frame, check_exact=True)
+
+
+def test_replay_only_fills_missing_source_id(db, conn):
+    seed_snapshot(conn)
+    for supplied, expected in [(None, None), (100, 100), (200, 100)]:
+        load(db, dict(EVENT, source_record_id=supplied))
+        assert query(conn, "SELECT source_record_id FROM dividend_events_history") == [(expected,)]
 
 
 def test_cancellation_and_snapshot_order(db, monkeypatch):
