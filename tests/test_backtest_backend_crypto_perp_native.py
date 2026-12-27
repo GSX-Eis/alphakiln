@@ -23,6 +23,7 @@ from tools.agent_harness.handlers import _backtest_config as bt_cfg, _backtest_d
 from tools.backtest_backends import (
     BacktestBackendError, ImportVerificationOptions, export_backtest_snapshot, get_backend, import_execution_record,
 )
+from tools.backtest_backends._l2_stream import L2BookMirror
 from tools.backtest_backends.crypto_perp_native import (
     CryptoPerpConfig, CryptoPerpNativeBackendAdapter, CryptoPerpStrategy,
     LiquidationEvent, PerpContext, run_crypto_perp_backtest,
@@ -2147,6 +2148,29 @@ def test_nere3237_r2_l2_margin_fix_preserves_bar_cross_sizing(tmp_path: Path, mo
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("eps", "take"), [(1e-12, 1.0), (0.25, 0.75)])
+def test_quote_timestamp_survives_depth_consumption(eps: float, take: float) -> None:
+    t0 = _ts(f"{_S0}T00:00:00Z").value
+    arrival = t0 + 5_000_000_000
+    snapshot = _L2BookSnapshot(t0, 1, ((99.0, 2.0),), ((100.0, 1.0), (101.0, 2.0)), arrival)
+    mirror = L2BookMirror()
+    stream = L2OrderbookStream({_C: [snapshot]}, mirror=mirror)
+    stream.advance_to(arrival - 1)
+    for book in (stream, mirror):
+        assert book.top_of_book_with_ts(_C) == (None, None, None)
+    stream.advance_to(arrival)
+    for book in (stream, mirror):
+        assert book.top_of_book_with_ts(_C) == (99.0, 100.0, t0)
+        assert book.top_of_book(_C) == (99.0, 100.0)
+        book.sweep(_C, "BUY", take)
+        assert book.top_of_book_with_ts(_C, qty_eps=eps) == (99.0, 101.0, t0)
+        assert book.top_of_book(_C, qty_eps=eps) == (99.0, 101.0)
+        book.sweep(_C, "BUY", 2.0, qty_eps=eps)
+        book.sweep(_C, "SELL", 2.0)
+        assert book.top_of_book_with_ts(_C, qty_eps=eps) == (None, None, t0)
+        assert book.top_of_book(_C, qty_eps=eps) == (None, None)
+
+
 def test_same_ns_gross_depth_is_consumed_in_order() -> None:
     """NERE-3239 I5 (Reviewer P1-2 golden): same-ns gross SELL/BUY/BUY consumes L2 levels strictly in order."""
     book = _L2BookSnapshot(
@@ -2766,6 +2790,8 @@ def test_nere3239_r1_p0_1_retained_context_cannot_backdate_fill(tmp_path: Path) 
                     self.old.schedule_timer(t4 + 1)
                 with pytest.raises(BacktestBackendError, match="context"):
                     self.old.top_of_book(_C)
+                with pytest.raises(BacktestBackendError, match="Expired PerpContext"):
+                    self.old.top_of_book_with_ts(_C)
 
     steps = [(0, 90.0, 100.0), (4, 101.0, 102.0)]
     assert _review_event_record(tmp_path, Strategy(), steps).fills.num_rows == 0

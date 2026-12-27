@@ -26,7 +26,9 @@ from tools.agent_harness import cli as harness_cli
 from tools.agent_harness.handlers import _backtest_config as bt_cfg, backtest as bt_handler
 from tools.agent_harness.handlers.backtest_batch import run_capital_batch
 from tools.backtest_backends import ImportVerificationOptions, export_backtest_snapshot, import_execution_record
-from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, run_crypto_perp_backtest
+from tools.backtest_backends.crypto_perp_native import (
+    CryptoPerpConfig, CryptoPerpStrategy, PerpContext, run_crypto_perp_backtest,
+)
 from tools.backtest_backends.crypto_perp_native.strategies import MultiEventHedgeStrategy
 from tools.backtest_backends.importer import load_contract_specs
 from utils.bars.catalog import CatalogEntry, register_entry
@@ -56,13 +58,14 @@ def _perp_rules(
     imr: float = 0.1,
     mmr: float = 0.05,
     settlement_hours: list[int] | None = None,
+    carry_model: dict[str, Any] | None = None,
     venues: tuple[str, ...] = ("BINANCE",),
 ) -> ExecutionRuleSet:
     return parse_execution_rules({
         "schema_version": "execution_rules.v1",
         "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
         "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
-        "carry_model": (
+        "carry_model": carry_model if carry_model is not None else (
             {"kind": "funding_rate", "settlement_hours": settlement_hours}
             if settlement_hours is not None
             else {"kind": "none"}
@@ -377,6 +380,134 @@ def test_s4_i1_reference_strategy_prefix_invariance(tmp_path: Path) -> None:
             getattr(rec_trunc, tbl).to_pandas(), df_full.loc[df_full["session_date"] == d0].reset_index(drop=True),
             rtol=0.0, atol=1e-12,
         )
+
+
+def _run_midnight_strategy(
+    root: Path, cids: list[str], days: list[str], l2: pd.DataFrame, strategy: CryptoPerpStrategy,
+    rules: ExecutionRuleSet, funding: pd.DataFrame | None = None,
+) -> tuple[dict[str, Any], Any]:
+    env = _build_env(
+        root / "env", cids=cids, days=days, l2_df=l2, funding_df=funding,
+        mark_df=_marks_4h(cids, days, lambda *_: (100.0,) * 3),
+    )
+    res = run_crypto_perp_backtest(
+        record_dir=root / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=rules,
+        config=CryptoPerpConfig(initial_capital=10_000.0, margin_mode="cross"),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+        strategy=strategy,
+    )
+    return env, read_execution_record(res.record_dir)
+
+
+def test_i1_i4_quote_timestamp_prefix_and_freshness(tmp_path: Path) -> None:
+    days = ["2026-03-13", "2026-03-14"]
+    cids = [_SYNA, _SYNB]
+    mid = _ts(f"{days[1]}T00:00:00Z")
+    t0 = mid - pd.Timedelta(hours=1)
+    arrival = t0 + pd.Timedelta(seconds=5)
+    recovery = mid + pd.Timedelta(seconds=1)
+    check = recovery + pd.Timedelta(seconds=60)
+
+    class FreshOnly(CryptoPerpStrategy):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen = {}
+
+        def on_step(self, ctx: PerpContext) -> None:
+            quotes = tuple(ctx.top_of_book_with_ts(c) for c in cids)
+            self.seen[ctx.ts_ns] = quotes
+            if ctx.ts_ns == t0.value:
+                ctx.schedule_timer(arrival.value - 1)
+            if ctx.ts_ns == mid.value:
+                assert ctx.top_of_book_with_ts("UNKNOWN") == (None, None, None)
+                ctx.schedule_timer(check.value)
+            if ctx.ts_ns in (mid.value, check.value):
+                for cid, (_, ask, observed) in zip(cids, quotes):
+                    if ask is not None and observed is not None and ctx.ts_ns - observed <= 60_000_000_000:
+                        ctx.submit_order(cid, "BUY", 1.0)
+
+    def run(label: str, future: bool) -> tuple[dict, list]:
+        rows = [(_SYNA, t0, arrival, 1, 100.0), (_SYNB, t0, t0, 1, 101.0), (_SYNA, mid, mid, 2, 102.0)]
+        if future:
+            rows.append((_SYNB, recovery, recovery, 2, 150.0))
+        l2 = pd.DataFrame([
+            dict(instrument_id=c, timestamp_utc=t, available_at_utc=av, sequence=seq,
+                 bid_prices=[px - 1], bid_sizes=[10.0], ask_prices=[px], ask_sizes=[10.0])
+            for c, t, av, seq, px in rows
+        ])
+        strategy = FreshOnly()
+        _, rec = _run_midnight_strategy(tmp_path / label, cids, days, l2, strategy, _perp_rules())
+        return strategy.seen, [(f["timestamp_utc"], f["instrument_id"], f["price"]) for f in rec.fills.to_pylist()]
+
+    base, fills = run("prefix", False)
+    full, recovered = run("future", True)
+    assert {t: q for t, q in base.items() if t <= mid.value} == {t: q for t, q in full.items() if t <= mid.value}
+    assert base[t0.value][0] == base[arrival.value - 1][0] == (None, None, None)
+    assert base[arrival.value][0] == (99.0, 100.0, t0.value)
+    assert base[mid.value] == ((101.0, 102.0, mid.value), (100.0, 101.0, t0.value))
+    assert fills == [(mid, _SYNA, 102.0)]
+    assert full[check.value][1] == (149.0, 150.0, recovery.value)
+    assert recovered == fills + [(check, _SYNB, 150.0)]
+
+
+def test_i2_i6_mixed_funding_midnight_timer_rollover(tmp_path: Path) -> None:
+    days = ["2026-03-13", "2026-03-14"]
+    mid = _ts(f"{days[1]}T00:00:00Z")
+    start = mid - pd.Timedelta(hours=9)
+    close = mid + pd.Timedelta(milliseconds=500)
+    entry = mid + pd.Timedelta(seconds=1)
+    cadence = {_SYNA: 1, _SYNB: 4, _SYNC: 8}
+    l2 = pd.DataFrame([
+        dict(instrument_id=c, timestamp_utc=t, sequence=i, bid_prices=[100.0], bid_sizes=[10.0],
+             ask_prices=[100.0], ask_sizes=[10.0])
+        for i, t in enumerate((start, mid), 1) for c in cadence
+    ])
+    funding = pd.DataFrame([
+        dict(instrument_id=c, timestamp_utc=mid + pd.Timedelta(hours=h), funding_rate=0.01)
+        for c, step in cadence.items() for h in range(-8, 9, step)
+    ])
+    rules = _perp_rules(fee_rate=0.0, carry_model={"kind": "funding_rate"})
+    assert rules.carry_model.settlement_hours is None
+
+    class Roll(CryptoPerpStrategy):
+        def on_step(self, ctx: PerpContext) -> None:
+            if ctx.ts_ns == start.value:
+                ctx.schedule_timer(close.value)
+                ctx.schedule_timer(entry.value)
+                for c in cadence:
+                    ctx.submit_order(c, "BUY", 1.0, spread_group_id="old")
+            elif ctx.ts_ns == close.value:
+                for c in cadence:
+                    ctx.submit_order(c, "SELL", 1.0, spread_group_id="old", reduce_only=True)
+            elif ctx.ts_ns == entry.value:
+                for c in cadence:
+                    assert ctx.position(c).qty == 0
+                    ctx.submit_order(c, "SELL", 2.0, spread_group_id="new")
+
+    env, rec = _run_midnight_strategy(tmp_path, list(cadence), days, l2, Roll(), rules, funding)
+    for c, step in cadence.items():
+        fills = [f for f in rec.fills.to_pylist() if f["instrument_id"] == c]
+        assert [(f["timestamp_utc"], f["spread_group_id"], f["side"], f["qty"]) for f in fills] == [
+            (start, "old", "BUY", 1.0), (close, "old", "SELL", 1.0), (entry, "new", "SELL", 2.0),
+        ]
+        flows = [f for f in rec.cashflows.to_pylist() if f["instrument_id"] == c]
+        assert [(f["timestamp_utc"], f["session_date"], f["amount"]) for f in flows] == [
+            (mid + pd.Timedelta(hours=h), days[int(h >= 0)], -1.0 if h <= 0 else 2.0)
+            for h in range(-8, 9) if h % step == 0
+        ]
+    imp = import_execution_record(
+        tmp_path / "rec", signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="cross",
+            margin_rates={c: 0.1 for c in cadence}, maintenance_margin_rates={c: 0.05 for c in cadence},
+            carry_model_kind="funding_rate", funding_settlement_hours=None, reconcile_target_weights=False,
+        ),
+    )
+    assert imp.ok, f"{imp.failed_check_id}: {imp.error}"
 
 
 def test_s4_i2_utc_midnight_expiry_event_and_funding_ownership(tmp_path: Path) -> None:
@@ -878,7 +1009,7 @@ def test_s4_i6_multi_event_hedge_orphan_protection_and_retries(tmp_path: Path, s
         # Direct strategy check: pre-open missing hedge quote aborts cleanly; post-open vanished quote unwinds primary.
         from types import MappingProxyType
         from tools.backtest_backends.crypto_perp_native.strategy import (
-            InstrumentView, OrderResult, PerpContext, PitEvent, PositionView,
+            InstrumentView, OrderResult, PitEvent, PositionView,
         )
 
         for post_open_vanish in (False, True):
@@ -919,6 +1050,7 @@ def test_s4_i6_multi_event_hedge_orphan_protection_and_retries(tmp_path: Path, s
                 mark_fn=lambda c: 100.0 if c == _SYNA else None,
                 timer_fn=lambda _ts: None, submit_fn=_submit,
             )
+            assert ctx.top_of_book_with_ts(_SYNA) == (100.0, 100.0, None)
             strat.on_step(ctx)
             assert abs(_pos(_SYNA).qty) < 1e-12 and abs(_pos(_SYNH).qty) < 1e-12
             assert strat._active == {}

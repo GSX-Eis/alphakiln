@@ -199,9 +199,14 @@ class _CallbackGuard:
         return self._sim._inst_views[c]
 
     def tob(self, cid: str) -> tuple[float | None, float | None]:
+        return self.tob_with_ts(cid)[:2]
+
+    def tob_with_ts(self, cid: str) -> tuple[float | None, float | None, int | None]:
         self._require_active()
         c = str(cid).strip()
-        return self._sim._l2.top_of_book(c) if (self._sim._l2 is not None and c in self._sim._meta) else (None, None)
+        if self._sim._l2 is not None and c in self._sim._meta:
+            return self._sim._l2.top_of_book_with_ts(c)
+        return None, None, None
 
     def mark(self, cid: str) -> float | None:
         self._require_active()
@@ -975,7 +980,8 @@ class _CryptoPerpSimulation:
             ts_ns=ts_ns, session_date=cur_s, initial_capital=self._cfg.initial_capital,
             venue_capitals=self._init_venue_caps, events=events, wallet_fn=guard.wallet,
             free_margin_fn=guard.free_margin, position_fn=guard.position, spec_fn=guard.spec,
-            tob_fn=guard.tob, mark_fn=guard.mark, timer_fn=guard.timer, submit_fn=guard.submit,
+            tob_fn=guard.tob, tob_ts_fn=guard.tob_with_ts, mark_fn=guard.mark,
+            timer_fn=guard.timer, submit_fn=guard.submit,
         )
         return ctx, guard
 
