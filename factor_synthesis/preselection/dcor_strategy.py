@@ -11,12 +11,11 @@ from typing import List, Dict, Any, Optional
 import pandas as pd
 import numpy as np
 import logging
-import dcor
 from joblib import Parallel, delayed
 
 from .base import PreSelectionStrategy, get_global_cache
 from .registry import register_strategy
-from .dcor_cv_strategy import _compute_single_dcor
+from .dcor_cv_strategy import _compute_single_dcor, _require_dcor
 
 
 @register_strategy
@@ -71,6 +70,7 @@ class DCorPreSelectionStrategy(PreSelectionStrategy):
         self.logger.info("执行因子预筛选 (dCor Strategy)...")
         
         # 计算性能指标
+        _require_dcor()
         perf_df = self._calculate_performance(X, y)
         perf_df.attrs['correlation_filter_version'] = 'input_priority_v2'
         perf_df.attrs['fallback_correlation_version'] = 'cap_first_v2'

@@ -11,12 +11,19 @@ from typing import List, Dict, Any, Optional, Tuple
 import pandas as pd
 import numpy as np
 import logging
-import dcor
 from scipy.stats import spearmanr
 from joblib import Parallel, delayed
 
 from .base import PreSelectionStrategy, get_global_cache
 from .registry import register_strategy
+
+
+def _require_dcor():
+    try:
+        import dcor
+    except ImportError as exc:
+        raise ImportError("Distance correlation requires dcor. Run pip install 'alphakiln[synthesis]'") from exc
+    return dcor
 
 
 def _compute_single_dcor(
@@ -44,7 +51,7 @@ def _compute_single_dcor(
         if len(factor_clean) < 10:
             return None
         
-        dcor_value = dcor.distance_correlation(
+        dcor_value = _require_dcor().distance_correlation(
             factor_clean, 
             y_clean, 
             method='AVL'
@@ -167,6 +174,7 @@ class DCorCVPreSelectionStrategy(PreSelectionStrategy):
         initial_count = len(X.columns)
         
         # Step 1: 计算所有因子的 dCor (用于排序)
+        _require_dcor()
         perf_df = self._calculate_dcor_performance(X_aligned, y_aligned)
         perf_df.attrs['correlation_filter_version'] = 'input_priority_v2'
         perf_df.attrs['cv_preselection_version'] = 'fold_train_only_v2'
@@ -592,7 +600,7 @@ class DCorCVPreSelectionStrategy(PreSelectionStrategy):
                 if len(df) < 10:
                     continue
                 
-                dcor_value = dcor.distance_correlation(
+                dcor_value = _require_dcor().distance_correlation(
                     df['factor'].values,
                     df['y'].values,
                     method='AVL'

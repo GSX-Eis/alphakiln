@@ -97,3 +97,28 @@ def test_full_bottom_zero_preserves_cross_sectional_prefix(future):
     np.testing.assert_array_equal(prefix, [1.])
     np.testing.assert_array_equal(weights[1:], [0., 0.])
     np.testing.assert_array_equal(weights[:1], prefix)
+
+
+@pytest.mark.parametrize("k,scores", [
+    (3, pd.Series([2., 1., np.nan, np.nan], index=list("ABCD"))),
+    (1, pd.Series([1., -np.inf])),
+    (1, pd.Series(["10", "2"])),
+    (1, pd.Series([1., pd.NA], dtype="Float64")),
+    (1, pd.Series([2., 1.], index=["A", "A"])),
+    *((k, pd.Series([3., 2., 1.])) for k in (0, -1, 1.5, True)),
+])
+def test_equal_weight_rejects_invalid_selection(k, scores):
+    with pytest.raises(ValueError, match="top_k|unique stock keys"):
+        get_weight_strategy("equal", {"top_k": k}).calculate_weights(scores)
+
+
+@pytest.mark.parametrize("k", [2, 3, 5])
+def test_equal_weight_exact_count_and_ties(k):
+    strategy = get_weight_strategy("equal", {"top_k": k})
+    assert strategy.calculate_weights(pd.Series(dtype=object)).empty
+    scores = pd.Series({"A": 3., "B": 2., "C": 1.})
+    expected = scores.iloc[:k]
+    pd.testing.assert_series_equal(strategy.calculate_weights(scores),
+                                   pd.Series(1 / len(expected), index=expected.index))
+    tied = pd.Series(1., index=range(7))
+    assert strategy.get_selected_stocks(tied) == list(range(k))

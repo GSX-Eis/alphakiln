@@ -1,14 +1,20 @@
-"""Factory contracts checked without imports from the parent test process."""
+"""Factory contracts for optional preselection dependencies."""
 
 from pathlib import Path
 import subprocess
 import sys
 import textwrap
 
+import numpy as np
+import pandas as pd
+import pytest
+
 
 def test_mi_factory_selects_signal_in_fresh_process() -> None:
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent("""
+            import sys
+            sys.modules["dcor"] = None
             import numpy as np
             import pandas as pd
             from factor_synthesis.preselection import get_preselection_strategy
@@ -33,3 +39,35 @@ def test_mi_factory_selects_signal_in_fresh_process() -> None:
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("name,metric", [
+    ("stability_selection", "ic"), ("stability_selection", "ir"),
+    ("hierarchical_clustering", "ic"), ("hierarchical_clustering", "ir"),
+    ("hierarchical_clustering", "icir"),
+    ("dcor", "dcor"), ("dcor_cv", "dcor"), ("stability_selection", "dcor"),
+    ("hierarchical_clustering", "dcor"), ("hierarchical_clustering", "nested_dcor"),
+])
+def test_optional_dcor(monkeypatch, name, metric):
+    monkeypatch.setitem(sys.modules, "dcor", None)
+    from factor_synthesis.preselection import get_preselection_strategy
+
+    idx = pd.MultiIndex.from_product([range(6), range(20)], names=["date", "stock_code"])
+    rng = np.random.default_rng(42)
+    y = pd.Series(rng.normal(size=len(idx)), index=idx)
+    X = pd.DataFrame({"noise": rng.normal(size=len(idx)), "signal": y + rng.normal(0, .2, len(idx))})
+    nested = metric == "nested_dcor"
+    if nested:
+        X = X.assign(**{f"extra{i}": rng.normal(size=len(idx)) for i in range(8)})
+    strategy = get_preselection_strategy(name, {
+        "parallel": {"enabled": False}, "base_metric": metric,
+        "selection_metric": "ic" if nested else metric,
+        "pre_filter": {"enabled": nested, "strategy": "dcor"},
+        "fallback_top_n": 1, "subsample_ratio": 1., "n_bootstrap": 1,
+        "selection_mode": "top_k", "per_sample_top_k": 1,
+    })
+    if metric == "dcor" or nested:
+        with pytest.raises(ImportError, match="pip install"):
+            strategy.select(X, y)
+    else:
+        assert strategy.select(X, y) == ["signal"]

@@ -25,12 +25,22 @@ import numpy as np
 from typing import Dict, Optional, List
 
 
-def _select_scores(scores: pd.Series, top_pct: float) -> pd.Series:
-    if not np.isfinite(top_pct) or not 0 < top_pct <= 1:
-        raise ValueError("top_pct must be in (0, 1]")
-    if not scores.index.is_unique or not np.isfinite(scores.to_numpy()).all():
+def _select_scores(
+    scores: pd.Series, top_pct: Optional[float] = None, *, top_k: Optional[int] = None
+) -> pd.Series:
+    if top_pct is None:
+        if isinstance(top_k, bool) or not isinstance(top_k, (int, np.integer)) or top_k <= 0:
+            raise ValueError("top_k must be a positive integer")
+        count = int(top_k)
+    else:
+        if not np.isfinite(top_pct) or not 0 < top_pct <= 1:
+            raise ValueError("top_pct must be in (0, 1]")
+        count = int((Decimal(len(scores)) * Decimal(str(top_pct))).to_integral_value(rounding=ROUND_FLOOR))
+    if scores.empty:
+        return scores
+    if (not scores.index.is_unique or not pd.api.types.is_numeric_dtype(scores.dtype)
+            or scores.hasnans or not np.isfinite(scores).all()):
         raise ValueError("Scores must have unique stock keys and finite values")
-    count = int((Decimal(len(scores)) * Decimal(str(top_pct))).to_integral_value(rounding=ROUND_FLOOR))
     return scores.sort_values(ascending=False, kind='stable').head(max(1, count))
 
 
@@ -111,14 +121,10 @@ class EqualWeightStrategy(WeightStrategy):
         self.top_k = top_k
     
     def calculate_weights(self, scores: pd.Series, **kwargs) -> pd.Series:
-        if scores.empty:
+        selected = _select_scores(scores, top_k=self.top_k)
+        if selected.empty:
             return pd.Series(dtype=float)
-        
-        sorted_stocks = scores.sort_values(ascending=False).head(self.top_k)
-        n = len(sorted_stocks)
-        if n == 0:
-            return pd.Series(dtype=float)
-        return pd.Series(1.0 / n, index=sorted_stocks.index)
+        return pd.Series(1.0 / len(selected), index=selected.index)
 
 
 class ScoreWeightStrategy(WeightStrategy):

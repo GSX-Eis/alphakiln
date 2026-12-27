@@ -463,14 +463,20 @@ class QlibLGBWrapper:
         eligible = exits < valid_dates.min()
         if not eligible.any():
             raise LabelIsolationError("LightGBM has no training labels exiting before validation")
-        if not eligible.all():
-            rejected_keys = df_train.index[~eligible.to_numpy()]
+        train_labels = df_train["label"].to_numpy(dtype=float, na_value=np.nan)
+        valid_labels = df_valid["label"].to_numpy(dtype=float, na_value=np.nan)
+        train_ok = eligible.to_numpy() & np.isfinite(train_labels).all(axis=1)
+        valid_ok = np.isfinite(valid_labels).all(axis=1)
+        if not train_ok.any() or not valid_ok.any():
+            raise ValueError("LightGBM requires finite labels in both training and validation")
+        if not train_ok.all() or not valid_ok.all():
+            rejected_keys = df_train.index[~train_ok].append(df_valid.index[~valid_ok])
             dataset = copy(dataset)
             dataset.feature_df = dataset.feature_df.loc[
                 ~dataset.feature_df.index.isin(rejected_keys)
             ]
             dataset._segment_cache = {}
-            df_train = dataset.prepare("train", col_set=["feature", "label"])
+            df_train, df_valid = dataset.prepare(["train", "valid"], col_set=["feature", "label"])
 
         X_train = df_train["feature"]
         y_train = df_train["label"]
@@ -531,18 +537,9 @@ class QlibLGBWrapper:
         # distort magnitude-based weighting methods. Use raw returns instead.
         return_weights: np.ndarray | None = None
         try:
-            raw_ret = getattr(dataset, 'raw_returns', None)
-            if raw_ret is not None:
-                y_for_weights = raw_ret.reindex(X_train.index).values
-                if np.isnan(y_for_weights).any():
-                    self.logger.warning(
-                        "[QlibLGBWrapper] raw_returns contains NaN, "
-                        "falling back to preprocessed labels"
-                    )
-                    y_for_weights = y_train.values if isinstance(y_train, pd.Series) else y_train
-            else:
-                y_for_weights = y_train.values if isinstance(y_train, pd.Series) else y_train
-
+            raw_ret = getattr(dataset, "raw_returns", None)
+            labels = raw_ret.reindex(X_train.index) if raw_ret is not None else y_train
+            y_for_weights = labels.to_numpy(dtype=float, na_value=np.nan)
             return_weights = compute_return_based_weights(
                 y_for_weights, X_train.index, self.config, log=self.logger,
             )
@@ -554,6 +551,11 @@ class QlibLGBWrapper:
         sw_cfg = self.config.get("sample_weight_config", {})
         do_combine = sw_cfg.get("combine_with_time_decay", True)
         sample_weight = combine_weights(time_weights, return_weights, combine=do_combine)
+        if sample_weight is not None and (
+            not np.isfinite(sample_weight).all() or (sample_weight < 0).any()
+            or not (sample_weight > 0).any()
+        ):
+            raise ValueError("LightGBM sample weights must be finite, nonnegative and not all zero")
         
         # Parameter search if enabled
         param_search_info = None

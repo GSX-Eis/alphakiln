@@ -25,11 +25,11 @@ from typing import List, Dict, Any, Optional
 import pandas as pd
 import numpy as np
 import logging
-import dcor
 from scipy.stats import spearmanr
 from joblib import Parallel, delayed
 
 from .base import PreSelectionStrategy, get_global_cache
+from .dcor_cv_strategy import _require_dcor
 from .registry import register_strategy
 
 
@@ -74,7 +74,7 @@ def _compute_single_dcor(
             factor_clean = factor_clean[sample_idx]
             y_clean = y_clean[sample_idx]
         
-        dcor_value = dcor.distance_correlation(
+        dcor_value = _require_dcor().distance_correlation(
             factor_clean, 
             y_clean, 
             method='AVL'
@@ -484,6 +484,9 @@ class StabilitySelectionPreStrategy(PreSelectionStrategy):
             )
             base_metric = 'dcor'
         
+        if base_metric == 'dcor':
+            _require_dcor()
+
         # 验证 selection_mode
         if selection_mode not in self.SUPPORTED_SELECTION_MODES:
             self.logger.warning(

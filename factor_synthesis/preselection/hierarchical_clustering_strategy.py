@@ -77,19 +77,18 @@ import numpy as np
 import logging
 from collections import defaultdict
 
-import dcor
-
 # scipy聚类库
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import squareform
 
 from .base import PreSelectionStrategy, get_global_cache
+from .dcor_cv_strategy import _require_dcor
 from .registry import register_strategy, get_preselection_strategy
 
 
 def _compute_dcor_value(x_values: np.ndarray, y_values: np.ndarray) -> float:
     """计算单个因子的dCor值(与PreSelectionCache签名对齐)"""
-    return dcor.distance_correlation(x_values, y_values, method='AVL')
+    return _require_dcor().distance_correlation(x_values, y_values, method='AVL')
 
 
 def select_nested_fold_representatives(
@@ -282,6 +281,9 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
             self.logger.info("[层次聚类] 未启用,返回所有因子")
             return list(X.columns)
         
+        if self.selection_metric == 'dcor':
+            _require_dcor()
+
         n_factors = len(X.columns)
         self.logger.info(
             f"[层次聚类] 开始执行 - 输入因子数={n_factors}, "
@@ -408,7 +410,7 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
             
             return selected_factors
             
-        except LabelIsolationError:
+        except (LabelIsolationError, ImportError):
             raise
         except Exception as e:
             if self.strict_no_fallback:
@@ -730,7 +732,7 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
                 metrics = {'factor_name': factor}
                 
                 # 计算dCor(如果需要)
-                if self.selection_metric in ['dcor', 'icir']:
+                if self.selection_metric == 'dcor':
                     try:
                         if self.bypass_global_cache:
                             dcor_val = _compute_dcor_value(
@@ -791,7 +793,7 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
         results_df = pd.DataFrame(results)
         
         # 诊断日志: dCor统计
-        if self.selection_metric in ['dcor', 'icir'] and 'dcor' in results_df.columns:
+        if self.selection_metric == 'dcor' and 'dcor' in results_df.columns:
             dcor_series = results_df['dcor'].astype(float)
             self.logger.debug(
                 f"[指标计算] dCor统计: count={len(dcor_series)}, "
@@ -1126,7 +1128,7 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
             )
             return []
             
-        except LabelIsolationError:
+        except (LabelIsolationError, ImportError):
             raise
         except Exception as e:
             if self.strict_no_fallback:
