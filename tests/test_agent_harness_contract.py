@@ -919,3 +919,49 @@ def test_nere3289_daily_colab_preserves_remote_disable_and_valid_cross_sectional
     payload_ok = _payload(proc_ok)
     assert (proc_ok.returncode, payload_ok["ok"]) == (0, True)
     assert payload_ok["metrics"]["remote_command"] == "single-factor-analysis"
+
+
+@pytest.mark.parametrize("gamma,weight,inactive", [
+    (0.5, 0.5, 0.0), (0.5, -0.5, -0.0), (0.0, 0.5, 0.0), (0.5, 0.5, float("nan")),
+])
+def test_nere3419_capacity_excludes_inactive_weights(tmp_path, gamma, weight, inactive):
+    import hashlib
+    from tools.agent_harness.d9_capacity_audit import build_capacity_audit
+
+    models, windows = [], []
+    for day in range(1, 13):
+        train = {"train_start": f"2024-12-{day:02}", "train_end": "2024-12-31"}
+        date = f"2025-01-{day:02}"
+        selection = {**train, "validation_start": date, "validation_end": date,
+                     "selected_residual_gamma": gamma}
+        weights = {"f_pos": weight, "f_zero": inactive}
+        if inactive != 0:
+            selection["residual_sleeve_coefficients"] = {"f_pos": weight}
+        models.append({"selection": selection, "weights": weights})
+        windows.append({**train, "configured_factor_count": 2, "surviving_factor_count": 2})
+
+    def write(name, payload):
+        path = tmp_path / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return str(path)
+
+    end = "2025-01-12"
+    context = {
+        "model_bundle_path": write("models.json", {"index": {"models": models}}),
+        "training_audit_path": write("training.json", {"windows": windows}),
+        "expected_factor_count": 2, "max_allowed_date": end, "synthesis_name": "test",
+        "group_name": "pair", "protocol_path": "protocol.json", "snapshot_path": "snapshot.json",
+    }
+    returns = tmp_path / "returns.csv"
+    returns.write_bytes(b"date,return\n2025-01-12,0.0\n")
+    metadata = {"end_date": end, "sha256": hashlib.sha256(returns.read_bytes()).hexdigest()}
+    artifact = {"artifact_type": "algorithm_return_series", "format": "csv", "path": str(returns),
+                "metadata_path": write("metadata.json", metadata)}
+    audit = build_capacity_audit(context, {}, {"backtest_summary": {"return_series_artifact": artifact}})
+    active = {"f_pos": weight} if gamma else {}
+    for window in audit["windows"]:
+        assert window["active_residual_nonzero_count"] == len(active)
+        assert window["active_factor_ids"] == list(active)
+        assert window["active_coefficients"] == active
+    for key in ("factor_selection_frequency", "coefficient_sign_stability"):
+        assert audit["aggregate"][key] == ({"f_pos": 1.0} if gamma else {})

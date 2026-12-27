@@ -152,19 +152,20 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
     # Level 1: Stock Pool
     jq_pool = set(jq_data.get("pool", {}).get("stocks", []))
     local_pool = set(local_data.get("pool", {}).get("stocks", []))
+    pool_overlap_pct = _overlap_pct(jq_pool, local_pool)
     pool_result = {
         "jq_size": len(jq_pool),
         "local_size": len(local_pool),
         "overlap": len(jq_pool & local_pool),
-        "overlap_pct": round(_overlap_pct(jq_pool, local_pool), 4),
+        "overlap_pct": round(pool_overlap_pct, 4),
         "jaccard": round(_jaccard(jq_pool, local_pool), 4),
         "jq_only": sorted(jq_pool - local_pool)[:10],
         "local_only": sorted(local_pool - jq_pool)[:10],
     }
     pool_result["status"] = (
         "PASS"
-        if pool_result["overlap_pct"] >= 0.95
-        else ("WARN" if pool_result["overlap_pct"] >= 0.80 else "FAIL")
+        if pool_overlap_pct >= 0.95
+        else ("WARN" if pool_overlap_pct >= 0.80 else "FAIL")
     )
     result["levels"]["L1_pool"] = pool_result
 
@@ -173,8 +174,11 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
     local_raw = local_data.get("stage2_raw", {})
     common_factors = sorted(set(jq_raw.keys()) & set(local_raw.keys()))
     factor_correlations = {}
+    valid_rhos = []
     for fname in common_factors:
         rho = _spearman(jq_raw[fname], local_raw[fname])
+        if rho is not None:
+            valid_rhos.append(rho)
         mad = _max_abs_diff(jq_raw[fname], local_raw[fname])
         n_common = len(set(jq_raw[fname].keys()) & set(local_raw[fname].keys()))
         factor_correlations[fname] = {
@@ -182,11 +186,6 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
             "max_abs_diff": round(mad, 8) if mad is not None else None,
             "n_common_stocks": n_common,
         }
-    valid_rhos = [
-        v["spearman"]
-        for v in factor_correlations.values()
-        if v["spearman"] is not None
-    ]
     avg_rho = float(np.mean(valid_rhos)) if valid_rhos else None
     raw_result = {
         "n_common_factors": len(common_factors),
@@ -203,8 +202,11 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
     local_zs = local_data.get("stage3_zscore", {})
     common_zs_factors = sorted(set(jq_zs.keys()) & set(local_zs.keys()))
     zs_correlations = {}
+    valid_zs_rhos = []
     for fname in common_zs_factors:
         rho = _spearman(jq_zs[fname], local_zs[fname])
+        if rho is not None:
+            valid_zs_rhos.append(rho)
         mad = _max_abs_diff(jq_zs[fname], local_zs[fname])
         n_common = len(set(jq_zs[fname].keys()) & set(local_zs[fname].keys()))
         zs_correlations[fname] = {
@@ -212,11 +214,6 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
             "max_abs_diff": round(mad, 8) if mad is not None else None,
             "n_common_stocks": n_common,
         }
-    valid_zs_rhos = [
-        v["spearman"]
-        for v in zs_correlations.values()
-        if v["spearman"] is not None
-    ]
     avg_zs_rho = float(np.mean(valid_zs_rhos)) if valid_zs_rhos else None
     zs_result = {
         "n_common_factors": len(common_zs_factors),
@@ -282,7 +279,7 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
         "spearman": round(composite_rho, 6) if composite_rho is not None else None,
         "max_abs_diff": round(composite_mad, 8) if composite_mad is not None else None,
         "top10_overlap": top10_overlap,
-        "top10_overlap_pct": round(top10_overlap / 10, 2)
+        "top10_overlap_pct": round(_overlap_pct(jq_top10, local_top10), 2)
         if jq_top10 or local_top10
         else None,
         "rank_match_pct": rank_match_pct,
@@ -314,14 +311,14 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
     target_overlap = len(jq_target & local_target)
     target_denom = max(len(jq_target), len(local_target))
     target_overlap_pct = (
-        round(target_overlap / target_denom, 4) if target_denom > 0 else None
+        target_overlap / target_denom if target_denom > 0 else None
     )
 
     # Holdings overlap (buys + holds)
     holdings_overlap = len(jq_all_holdings & local_all_holdings)
     holdings_denom = max(len(jq_all_holdings), len(local_all_holdings))
     holdings_overlap_pct = (
-        round(holdings_overlap / holdings_denom, 4) if holdings_denom > 0 else None
+        holdings_overlap / holdings_denom if holdings_denom > 0 else None
     )
 
     # Buy/sell agreement
@@ -332,13 +329,17 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
         "jq_target_count": jq_data.get("rebalance", {}).get("target_count", 0),
         "local_target_count": local_data.get("rebalance", {}).get("target_count", 0),
         "target_overlap": target_overlap,
-        "target_overlap_pct": target_overlap_pct,
+        "target_overlap_pct": round(target_overlap_pct, 4)
+        if target_overlap_pct is not None
+        else None,
         "target_jq_only": sorted(jq_target - local_target)[:10],
         "target_local_only": sorted(local_target - jq_target)[:10],
         "jq_holdings": len(jq_all_holdings),
         "local_holdings": len(local_all_holdings),
         "holdings_overlap": holdings_overlap,
-        "holdings_overlap_pct": holdings_overlap_pct,
+        "holdings_overlap_pct": round(holdings_overlap_pct, 4)
+        if holdings_overlap_pct is not None
+        else None,
         "holdings_jq_only": sorted(jq_all_holdings - local_all_holdings)[:10],
         "holdings_local_only": sorted(local_all_holdings - jq_all_holdings)[:10],
         "jq_buys": len(jq_buys),
@@ -517,8 +518,8 @@ def print_report(report: dict):
                     and level_data["max_abs_diff"] is not None
                 ):
                     detail += f" MaxDiff={level_data['max_abs_diff']:.6f}"
-                if "top10_overlap" in level_data:
-                    detail += f" Top10={level_data['top10_overlap']}/10"
+                if level_data.get("top10_overlap_pct") is not None:
+                    detail += f" Top10={level_data['top10_overlap']} ({level_data['top10_overlap_pct']:.2%})"
                 if (
                     "rank_match_pct" in level_data
                     and level_data["rank_match_pct"] is not None

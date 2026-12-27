@@ -145,3 +145,52 @@ def test_spearman_script_direct_import_without_pythonpath():
     result = subprocess.run([sys.executable, '-c', code, str(script)],
                             cwd=root, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("later_pool_position", ["before", "between", "after"])
+def test_nere3419_jq_trades_follow_rebalance(tmp_path, later_pool_position):
+    from tools.alignment.compare_backtest_alignment import compare_date
+    from tools.alignment.parse_jq_backtest_log import parse_jq_log
+
+    date, later = "2025-01-08", "2025-01-10"
+    stocks = ["000001.XSHE", "000002.XSHE", "000003.XSHE"]
+    lines = [
+        f"POOL_DUMP|{date}|3|{','.join(stocks)}",
+        f"REBALANCE|{date}|target_count=2|top3={stocks[0]},{stocks[2]}",
+        f"买入[{stocks[0]}]", f"卖出[{stocks[1]}]", f"已持有[{stocks[2]}]",
+    ]
+    lines.insert({"before": 0, "between": 3, "after": 5}[later_pool_position],
+                 f"POOL_DUMP|{later}|1|{stocks[0]}")
+    log = tmp_path / "jq.log"
+    log.write_text("\n".join(lines), encoding="utf-8")
+    jq = parse_jq_log(str(log))
+
+    pd.DataFrame({"rebalance_date": date, "stock_code": stocks, "rank": [1, 3, 2],
+                  "action": ["BUY", "SELL", "HOLD"]}).to_csv(tmp_path / "holdings_snapshot.csv", index=False)
+    local = parse_from_alignment_dir(tmp_path, data_bindings={})[date]
+    assert jq[date]["trades"] == local["trades"] == {
+        "buy": [stocks[0]], "sell": [stocks[1]], "hold": [stocks[2]],
+    }
+    assert jq[later]["trades"] == {"buy": [], "sell": [], "hold": []}
+    assert compare_date(jq[date], local, date)["levels"]["L5_trades"]["status"] == "PASS"
+
+
+def test_nere3419_trade_context_fallback_and_reset(tmp_path):
+    from tools.alignment.parse_jq_backtest_log import parse_jq_log
+
+    log = tmp_path / "jq.log"
+    log.write_text(
+        "买入[000000.XSHE]\n"
+        "POOL_DUMP|2025-01-07|1|000001.XSHE\n买入[000001.XSHE]\n"
+        "REBALANCE|2025-01-10|target_count=1|top3=000002.XSHE\n买入[000002.XSHE]\n"
+        "REBALANCE|2025-01-08|target_count=1|top3=000003.XSHE\n买入[000003.XSHE]\n"
+        "REBALANCE|2025-01-09|target_count=0|top3=\n卖出[000003.XSHE]\n",
+        encoding="utf-8",
+    )
+    parsed = parse_jq_log(str(log))
+    assert {day: entry["trades"]["buy"] for day, entry in parsed.items()} == {
+        "2025-01-07": ["000001.XSHE"], "2025-01-10": ["000002.XSHE"],
+        "2025-01-08": ["000003.XSHE"], "2025-01-09": [],
+    }
+    assert parsed["2025-01-09"]["rebalance"]["top3"] == []
+    assert parsed["2025-01-09"]["trades"]["sell"] == ["000003.XSHE"]
