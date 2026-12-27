@@ -1,0 +1,383 @@
+"""Read-only acceptance checks for isolated native bar materializations."""
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import os
+import re
+import struct
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from utils.market_factor.schema import TABLE_COLUMNS, canonical_float_bits
+
+
+def _require(condition, field):
+    if not condition:
+        raise ValueError(f"Invalid acceptance evidence: {field}")
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _string(value):
+    if pd.isna(value):
+        return struct.pack("<i", -1)
+    data = value.encode("utf-8")
+    return struct.pack("<I", len(data)) + data
+
+
+def compute_canonical_data_sha256(store, *, factor_id, factor_identity_hash, expected_grid, batch_ids=None):
+    """Hash a frozen two-column UTC grid and verified store, independent of physical layout."""
+    _require(store.verify_store()["ok"] is True, "verify_store")
+    query = dict(factor_id=factor_id, factor_identity_hash=factor_identity_hash)
+    identities = store.list_identities(**query)
+    _require(len(identities) == 1, "identity")
+    identity = identities.drop(columns=["created_at", "batch_id", "shard_name"], errors="ignore")
+    stable = identity.astype(object).where(identity.notna(), None).iloc[0].to_dict()
+    stable["identity_payload_json"] = json.loads(stable["identity_payload_json"])
+    metadata_bytes = _json(stable)
+    digest = hashlib.sha256(struct.pack("<I", len(metadata_bytes)) + metadata_bytes)
+    frame = store.read_factor_values(**query).loc[:, list(TABLE_COLUMNS)]
+    if batch_ids is not None:
+        batches = set(batch_ids)
+        _require(batches and batches <= set(frame.batch_id), "batch_ids")
+        frame = frame[frame.batch_id.isin(batches)]
+    keys = ["instrument_id", "timestamp_utc"]
+    grid = expected_grid[keys].copy()
+    _require(len(grid) and not grid.isna().any().any() and not grid.duplicated().any(), "expected_grid")
+    _require(isinstance(grid.timestamp_utc.dtype, pd.DatetimeTZDtype), "UTC grid")
+    grid["timestamp_utc"] = grid.timestamp_utc.dt.tz_convert("UTC").dt.as_unit("ns")
+    rows = grid.merge(frame, how="left", on=keys, validate="1:1", indicator=True).sort_values(keys)
+    present = rows["_merge"].eq("both").to_numpy()
+    _require(present.sum() == len(frame), "unexpected store keys")
+    values = rows.factor_value.to_numpy(dtype=float, na_value=np.nan)
+    _require(not np.isinf(values).any(), "infinite factor value")
+    bits = canonical_float_bits(values)
+    fields = [c for c in TABLE_COLUMNS if c not in (*keys, "factor_value", "created_at", "batch_id")]
+    for i, row in enumerate(rows[keys + fields].itertuples(index=False, name=None)):
+        instrument, timestamp, *metadata = row
+        state = 0 if not present[i] else (1 if np.isnan(values[i]) else 2)
+        digest.update(_string(instrument))
+        digest.update(struct.pack("<qB", timestamp.value, state))
+        if state:
+            digest.update(b"".join(map(_string, metadata)))
+            digest.update(struct.pack("<Q", bits[i]))
+    return digest.hexdigest()
+
+
+def raw_hashes(store, receipt):
+    """Capture write-time byte digests separately from logical equivalence."""
+    files = [store.identities_path, store.batches_path]
+    for part in receipt["shards_written"]:
+        path = (store.parquet_root / part).resolve()
+        _require(path.is_relative_to(store.parquet_root), "shard path")
+        files.append(path)
+    return {str(p.relative_to(store.root)): _file(p) for p in files} | {"receipt": _sha(_json(receipt))}
+
+
+def _cache(paths):
+    _require(isinstance(paths, list) and paths, "effective_cache_paths")
+    for item in paths:
+        _require(set(item) == {"name", "path", "cache_enabled", "cache_hit"}
+                 and _text(item["name"]) and type(item["cache_enabled"]) is bool
+                 and (item["path"] is None and not item["cache_enabled"] or _text(item["path"]))
+                 and item["cache_hit"] is False, "cache miss")
+
+
+def _materialized(*, store, evidence, expected_grid):
+    _cache(evidence["effective_cache_paths"])
+    paths = evidence["effective_cache_paths"]
+    directories = {item["name"]: item["path"] for item in paths}
+    expected = {"factor_value", "panel", "shared", "causal_gate", "quant_cache", "forward_returns"}
+    _require(directories.keys() == expected and len(paths) == len(expected), "incomplete cache paths")
+    _require(_text(directories["quant_cache"]), "quant cache")
+    root = Path(directories["quant_cache"])
+    _require(root.is_absolute() and directories["forward_returns"] == str((root / "forward_returns").resolve())
+             and directories["panel"] == directories["causal_gate"] == str((root / "factor_values").resolve()),
+             "configured cache directories")
+    r = evidence["receipt"]
+    _require(evidence["factor_identity_hash"] == r["factor_identity_hash"], "factor_identity_hash")
+    _require(type(r["inserted"]) is int and r["inserted"] > 0 and type(r["skipped"]) is int
+             and r["skipped"] == 0 and r["shards_written"], "write receipt")
+    _require(evidence["store_was_empty"] is True and
+             Path(evidence["factor_values_store"]).resolve() == store.root, "store root")
+    _require(raw_hashes(store, r) == evidence["raw_sha256"], "raw_sha256")
+    batch = json.loads(store.batches_path.read_bytes())
+    for field in ("batch_id", "factor_id", "factor_identity_hash", "frequency", "session_view", "created_at"):
+        _require(batch[field] == r[field], field)
+    _require(batch["row_count"] == r["inserted"] and
+             [s["part_path"] for s in batch["shards"]] == r["shards_written"], "shards")
+    _require(len(store.list_identities()) == 1, "isolated identity")
+    return compute_canonical_data_sha256(
+        store, factor_id=r["factor_id"], factor_identity_hash=r["factor_identity_hash"],
+        expected_grid=expected_grid, batch_ids=[r["batch_id"]],
+    )
+
+
+def verify_dual_cold_start(cold_run_1, cold_run_2):
+    """Re-read both stores, never trust a caller-supplied canonical digest."""
+    first, second = cold_run_1["store"].root, cold_run_2["store"].root
+    _require(not first.is_relative_to(second) and not second.is_relative_to(first), "independent roots")
+    for run in (cold_run_1, cold_run_2):
+        _check_snapshot_digest(run["evidence"])
+    for field in ("db_snapshot_sha256", "period_pools_map_mat", "start_date", "end_date"):
+        _require(cold_run_1["evidence"][field] == cold_run_2["evidence"][field], field)
+    left = _materialized(**cold_run_1)
+    _require(left == _materialized(**cold_run_2), "canonical_data_sha256")
+    return left
+
+
+def factor_source_sha256(factor_cls) -> str | None:
+    """Check the source on disk against the bytes compiled by FactorLoader."""
+    module = sys.modules.get(factor_cls.__module__)
+    path = getattr(module, "__file__", None)
+    if not path:
+        try:
+            path = inspect.getsourcefile(factor_cls)
+        except (TypeError, OSError):
+            return None
+    if not path or not Path(path).is_file():
+        return None
+    digest = _file(Path(path))
+    if hasattr(module, "__factor_source_sha256__"):
+        _require(module.__factor_source_sha256__ == digest and
+                 any(obj is factor_cls for obj in vars(module).values()), "factor source changed after load")
+    return digest
+
+
+def capture_inputs(connection, *, commit_sha, closure, execution):
+    """Sample the active DuckDB file and the independently resolved dependency closure.
+
+    Call in each stage with the opened connection, observed revision, a mapping
+    of stable dependency names to files and resolved common execution settings.
+    """
+    _require(closure and execution, "closure and execution")
+    _require(re.fullmatch("[0-9a-f]{40}", commit_sha), "commit_sha")
+    hashes = {name: _file(Path(file)) for name, file in closure.items()}
+    return dict(commit_sha=commit_sha, closure_hashes=hashes, dependency_closure_sha256=_sha(_json(hashes)),
+                execution=json.loads(_json(execution))) | database_snapshot(connection)
+
+
+def _current_database(connection):
+    return connection.execute(
+        "SELECT path, readonly FROM duckdb_databases() WHERE database_name=current_database()"
+    ).fetchone()
+
+
+def try_database_snapshot(connection) -> dict[str, Any] | None:
+    """Ordinary execution may proceed without a verifiable physical snapshot."""
+    if connection is None or not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        return None
+    path, readonly = _current_database(connection)
+    return database_snapshot(connection) if path and readonly else None
+
+
+def database_snapshot(connection):
+    """Hash the open read-only DuckDB descriptor without reopening or moving its offset."""
+    path, readonly = _current_database(connection)
+    _require(path and readonly, "opened read-only database")
+    database = Path(path).resolve(strict=True)
+    before = database.stat()
+    directory = Path("/dev/fd")
+    _require(directory.is_dir() and hasattr(os, "pread"), "open database descriptor unavailable")
+    matches = []
+    for entry in directory.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        fd = int(entry.name)
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            continue  # The descriptor used to enumerate the directory may already be closed.
+        if os.path.samestat(info, before):
+            matches.append(fd)
+        elif not info.st_nlink and Path("/proc/self/fd").is_dir():
+            _require(os.readlink(entry) != f"{database} (deleted)", "replaced database")
+    _require(len(matches) == 1, "ambiguous or replaced database descriptor")
+    fd, = matches
+    digest = hashlib.sha256()
+    offset = 0
+    while block := os.pread(fd, 1024 * 1024, offset):
+        digest.update(block)
+        offset += len(block)
+    for after in (os.fstat(fd), database.stat()):
+        _require(os.path.samestat(before, after) and offset == before.st_size == after.st_size
+                 and before.st_mtime_ns == after.st_mtime_ns and before.st_ctime_ns == after.st_ctime_ns,
+                 "snapshot changed")
+    return dict(db_snapshot_sha256=digest.hexdigest(), db_size=offset, db_mtime_ns=before.st_mtime_ns,
+                db_device=before.st_dev, db_inode=before.st_ino)
+
+
+def _check_snapshot_digest(evidence):
+    digest = evidence.get("db_snapshot_sha256")
+    _require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "db_snapshot_sha256")
+
+
+def _check_gate_provenance(metrics, expected, mat, mat_inputs):
+    params = metrics.get("gate_parameters")
+    report = metrics["causal_gate"]
+    fields = {"seed", "n_truncations", "n_pit_samples", "analysis_mode", "on_failure", "use_cache"}
+    _require(isinstance(params, dict) and params.keys() == fields and _json(params) == _json(expected)
+             and params["analysis_mode"] == "cross_sectional" and params["on_failure"] == "reject"
+             and params["use_cache"] is False and report.get("use_cache") is False
+             and type(params["seed"]) is int and type(report.get("seed")) is int and params["seed"] == report["seed"]
+             and type(params["n_truncations"]) is int and params["n_truncations"] >= 5
+             and type(params["n_pit_samples"]) is int and params["n_pit_samples"] >= 3, "gate parameters")
+    snapshot = metrics.get("db_snapshot")
+    _require(isinstance(snapshot, dict), "gate snapshot")
+    _check_snapshot_digest(snapshot)
+    for field in ("db_size", "db_mtime_ns", "db_device", "db_inode"):
+        _require(type(snapshot.get(field)) is int and snapshot[field] >= 0, field)
+    _require(snapshot["db_size"] > 0 and snapshot["db_mtime_ns"] > 0, "snapshot")
+    for source in (mat, mat_inputs):
+        _check_snapshot_digest(source)
+        for key in ("db_snapshot_sha256", "db_size", "db_mtime_ns", "db_device", "db_inode"):
+            _require(type(source.get(key)) is type(snapshot[key]) and source[key] == snapshot[key], "stage inputs " + key)
+
+
+def _execution_artifact(raw, config_bytes, evidence):
+    result = json.loads(raw)
+    _require(result["schema_version"] == "execution_result.v1"
+             and result["command"] == "single-factor-analysis"
+             and result["execution"]["status"] == "succeeded", "materialization execution")
+    _require(result["config_sha256"] == _sha(config_bytes), "config_sha256")
+    _require(_json(result["metrics"]["analysis_items"]) == _json([evidence])
+             and evidence["mode"] == "materialize_only" and evidence["status"] == "succeeded",
+             "materialization evidence")
+
+
+def _comparisons(report, kind, minimum):
+    candidates = report["truncation_cutoffs" if kind == "truncation" else "pit_sample_cutoffs"]
+    _require(isinstance(candidates, list), "cutoffs")
+    entries = report[f"effective_{kind}_comparisons"]
+    completed = set()
+    for item in entries:
+        cutoff = item["cutoff"]
+        _require(_text(cutoff) and cutoff in candidates, "cutoff")
+        if item["completed"] is True:
+            count = item["valid_finite_count"]
+            _require(type(count) is int and count > 0 and item["skipped_reason"] is None, "finite count")
+            completed.add(cutoff)
+        else:
+            _require(item["completed"] is False and _text(item["skipped_reason"]), "skipped comparison")
+    _require(len(completed) >= minimum, kind)
+
+
+def _gate(report, policy, scale_exception, raw_approval):
+    _require(report["status"] == "passed" and report["causal_passed"] is True and report["ok"] is True
+             and report["resolved_mode"] in {"vectorized", "incremental", "pit_replay"}, "causal gate")
+    _require(report["cache_hit"] is False and report["adjustment_policy"] == policy, "gate policy/cache")
+    paths = report["effective_cache_paths"]
+    _cache(paths)
+    _require(type(report["use_cache"]) is bool and (report["use_cache"] or
+             not any(item["cache_enabled"] for item in paths)), "gate cache state")
+    directory = report["resolved_cache_dir"]
+    if directory is not None:
+        _require(_text(directory) and any(item["path"] == directory for item in paths), "resolved cache")
+    checks = set(report["checks_performed"])
+    _require("random_time_truncation" in checks and not any(
+        "skipped" in c or "unverifiable_" in c or "side_channel_db_read_guard" in c for c in checks
+    ), "checks_performed")
+    _comparisons(report, "truncation", 5)
+    if policy == "none":
+        _require(_text(raw_approval) and report["pit_sample_cutoffs"] == []
+                 and report["effective_pit_comparisons"] == [], "P-RAW")
+        return
+    _require(policy == "dynamic_pit", "P-PIT")
+    _comparisons(report, "pit", 3)
+    # Native dynamic anchors use interior global-scale comparisons instead of slot replay.
+    _require({"future_factor_probe", "bfill_nan_probe"} <= checks
+             and checks & {"global_factor_scale_probe", "pit_replay_sample_comparison"}
+             and checks & {"price_scale_invariant_probe", "global_factor_scale_probe"}, "PIT checks")
+    scale = report["price_scale_invariant"]
+    _require(scale is True or (scale is False and _text(scale_exception)), "price_scale_invariant")
+
+
+def build_acceptance_binding_record(*, materialization, mat_inputs, gate_inputs, resolved_pools,
+                                    config_bytes, execution_result_bytes, step1_report_bytes, causal_report_bytes, gate_parameters,
+                                    semantic_card_scale_exception_id=None, semantic_card_raw_approval_id=None):
+    """Bind observed stage inputs to a single-factor Harness JSON and verified store."""
+    mat = materialization["evidence"]
+    _check_snapshot_digest(mat)
+    canonical = _materialized(**materialization)
+    identity = materialization["store"].list_identities().iloc[0]
+    payload = json.loads(causal_report_bytes)
+    _require(payload["ok"] is True and payload["exit_code"] == 0
+             and payload["command"]["name"] == "verify-factor-causality"
+             and payload["command"]["mode"] == "local", "causal execution")
+    metrics = payload["metrics"]
+    report = metrics["causal_gate"]
+    _require(metrics["causal_gates"] == [report], "single gate")
+    _check_gate_provenance(metrics, gate_parameters, mat, mat_inputs)
+    _require(_json(mat_inputs) == _json(gate_inputs), "stage inputs")
+    _require(metrics.get("code_version") == identity.code_version == mat_inputs.get("commit_sha")
+             and re.fullmatch("[0-9a-f]{40}", identity.code_version), "stage inputs code version")
+    hashes = mat_inputs.get("closure_hashes")
+    _require(isinstance(hashes, dict) and hashes and all(
+        _text(name) and isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+        for name, value in hashes.items()
+    ) and mat_inputs.get("dependency_closure_sha256") == _sha(_json(hashes)), "dependency closure")
+    _require(mat.get("factor_source_sha256") == metrics.get("factor_source_sha256")
+             and mat.get("factor_source_sha256") in hashes.values(), "factor source")
+    fields = ("provider", "slot_id", "slot_config_hash", "calendar_id", "calendar_hash", "profile_hash",
+              "frequency", "output_frequency", "start_date", "end_date")
+    for field in fields:
+        _require(_text(mat[field]) and mat[field] == metrics[field], field)
+    for field in ("slot_id", "slot_config_hash", "profile_hash", "frequency", "output_frequency", "adjustment_policy"):
+        _require(mat[field] == identity[field], field)
+    calendar = json.loads(identity.identity_payload_json)["calendar_hash"]
+    hashes = set(calendar.values()) if isinstance(calendar, dict) else {calendar}
+    _require(hashes == {mat["calendar_hash"]}, "calendar_hash")
+    _require(mat["provider"] == "cn_equity_bars" and identity.analysis_mode == "cross_sectional"
+             and identity.factor_class == report["factor_class"], "factor")
+    pools = mat["period_pools_map_mat"]
+    instruments = metrics["instruments"]
+    _require(isinstance(instruments, list) and all(map(_text, instruments))
+             and len(set(instruments)) == len(instruments), "instruments")
+    gate_pools = {period: instruments for period in resolved_pools}
+    _require(pools and metrics["instruments"] and pools == resolved_pools == gate_pools, "period pools")
+    _gate(report, identity.adjustment_policy, semantic_card_scale_exception_id, semantic_card_raw_approval_id)
+    config = json.loads(config_bytes)
+    _require(all(config["analysis_period"][k] == mat[k] for k in ("start_date", "end_date")), "config window")
+    _require(step1_report_bytes and Path(config["results_database"]["factor_values_store"]).resolve()
+             == materialization["store"].root, "config store")
+    _require(mat_inputs["execution"]["analysis_mode"] == "cross_sectional", "analysis_mode")
+    _execution_artifact(execution_result_bytes, config_bytes, mat)
+    common = mat_inputs | {field: mat[field] for field in fields} | dict(
+        factor_id=identity.factor_id, factor_class=identity.factor_class, adjustment_policy=identity.adjustment_policy,
+        period_pools_sha256=_sha(_json(pools)),
+    )
+    return json.loads(_json(dict(
+        common=common, materialization=mat, execution_result_sha256=_sha(execution_result_bytes),
+        config_sha256=_sha(config_bytes),
+        step1_report_sha256=_sha(step1_report_bytes), gate=report, gate_parameters=gate_parameters,
+        period_pools_map_gate=gate_pools, causal_report_sha256=_sha(causal_report_bytes),
+        semantic_card_scale_exception_id=semantic_card_scale_exception_id,
+        semantic_card_raw_approval_id=semantic_card_raw_approval_id, canonical_data_sha256=canonical,
+    )))
+
+
+def verify_acceptance_binding_record(record, **observations):
+    """Rebuild from independently re-sampled artifacts and reject any substitution."""
+    _require(_json(record) == _json(build_acceptance_binding_record(**observations)), "binding record")
+    return True

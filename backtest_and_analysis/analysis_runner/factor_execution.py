@@ -24,6 +24,7 @@ from .cache_and_persistence import (
     _persist_materialized_factor_values,
     _pool_snapshot_fingerprint,
     log_pool_statistics,
+    materialization_cache_paths,
 )
 from .daily_evaluation import (
     _compute_mining_only_ic,
@@ -282,7 +283,8 @@ def _instantiate_dynamic_factor(
         )
         factor = factor_class(
             db_connection=None, factor_name=setup['factor_name'], start_date=start_date, end_date=config['end_date'],
-            use_dynamic_pool=True, monthly_stock_pools=monthly_stock_pools, cache_dir=config.get('cache_dir'),
+            use_dynamic_pool=True, monthly_stock_pools=monthly_stock_pools,
+            cache_dir=None if config.get("materialize_only") else config.get("cache_dir"),
             rebalance_period_months=pool_config.get('rebalance_period_months', 1),
             rebalance_schedule=pool_config.get('rebalance_schedule', 'quarterly'),
             data_frequency=data_freq, output_frequency=out_freq, analysis_mode=analysis_mode,
@@ -297,7 +299,10 @@ def _instantiate_dynamic_factor(
             expected_output_frequency=out_freq,
             slot_declared_frequency=config.get("_slot_bar_frequency"),
         )
-        if shared_context is not None:
+        if config.get("materialize_only"):
+            if factor.cache_dir or getattr(factor, "_batch_shared_data", None) is not None:
+                raise ValueError("Unexpected native materialization cache")
+        elif shared_context is not None:
             factor._batch_shared_data = shared_context
         return factor, facade_attr("_run_causal_gate_for_factor", _run_causal_gate_for_factor)(factor, config)
     factor = factor_class(
@@ -710,6 +715,13 @@ def analyze_factor_dynamic(
     analysis_started = setup['analysis_started']
 
     try:
+        snapshot = None
+        slot = config.get("_slot")
+        if (config.get("materialize_only") and evidence is not None
+                and getattr(slot, "provider_kind", None) == "cn_equity_bars"):
+            from backtest_and_analysis.evaluation.acceptance_binding import database_snapshot, try_database_snapshot
+
+            snapshot = try_database_snapshot(slot.bar_feed.connection)
         factor, causal_gate_report = facade_attr("_instantiate_dynamic_factor", _instantiate_dynamic_factor)(
             factor_class, pool_config, config, engine, monthly_stock_pools, shared_context, setup,
         )
@@ -730,6 +742,18 @@ def analyze_factor_dynamic(
         data_coverage, valid_stocks = coverage_info
 
         if materialize_range is not None:
+            if (evidence is not None and config.get("_slot") is not None
+                    and not getattr(factor, "_uses_legacy_panel_adapter", False)):
+                if snapshot is not None:
+                    if factor.slot.bar_feed.connection is not slot.bar_feed.connection or (
+                        database_snapshot(factor.slot.bar_feed.connection) != snapshot
+                    ):
+                        raise ValueError("Materialization snapshot changed")
+                    evidence.update(snapshot)
+                evidence["period_pools_map_mat"] = getattr(factor, "monthly_stock_pools", None)
+                evidence["effective_cache_paths"] = materialization_cache_paths(
+                    factor_class, config, performance["factor_value_cache_hit"],
+                )
             return facade_attr("_persist_materialized_factor_values", _persist_materialized_factor_values)(
                 factor=factor,
                 factor_name=factor_name,
