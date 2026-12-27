@@ -78,6 +78,7 @@ class _Pos:
     opened_ns: int = -1
     exposure_ns: int = -1
     exposure_px: float = 0.0
+    exposure_at_close: bool = False
 
 
 def _fin(raw: Any, label: str, *, pos: bool = False, nonneg: bool = False) -> float:
@@ -555,13 +556,15 @@ class _CryptoPerpSimulation:
         self._wallet[v] += ((1.0 if old_q > 0 else -1.0) * float(cq) * (px - p.avg_entry) * mult if cq > 0 else 0.0) - fv
         if new_q == 0:
             p.qty, p.avg_entry, p.iso_margin, p.opened_ns = Decimal("0"), 0.0, 0.0, -1
-            p.exposure_ns, p.exposure_px = -1, 0.0
+            p.exposure_ns, p.exposure_px, p.exposure_at_close = -1, 0.0, False
         elif old_q == 0 or old_q * new_q < 0:
             p.qty, p.avg_entry, p.iso_margin, p.opened_ns = new_q, px, (abs(float(new_q)) * px * mult * m["imr"] if iso else 0.0), ts_ns
             p.exposure_ns, p.exposure_px = ts_ns, px
+            p.exposure_at_close = ts_ns == self._sess_bounds[s_str][1]
         elif abs(new_q) > abs(old_q):
             # Preserve the strategy's opening time but reset risk for the enlarged position.
             p.exposure_ns, p.exposure_px = ts_ns, px
+            p.exposure_at_close = ts_ns == self._sess_bounds[s_str][1]
             p.avg_entry = (abs(float(old_q)) * p.avg_entry + abs(float(delta)) * px) / abs(float(new_q))
             p.qty, p.iso_margin = new_q, (p.iso_margin + abs(float(delta)) * px * mult * m["imr"] if iso else 0.0)
         else:
@@ -892,6 +895,9 @@ class _CryptoPerpSimulation:
         if mark is None:
             return None
         end, start, low, high, close = mark
+        # The next session's point quote follows the closing fill at the same timestamp.
+        if p.exposure_at_close and start == end == p.exposure_ns:
+            return close, close
         if end <= p.exposure_ns:
             # A session-close fill can precede funding at the very same instant.
             if funded and ts_ns == p.exposure_ns == end and p.exposure_px == close:

@@ -3841,3 +3841,87 @@ def test_delayed_mark_cross_prefix(tmp_path, future):
         ),
     )
     assert result.ok, result.error
+
+
+@pytest.mark.parametrize("point,rate,equity", [(99., .06, 9925.65), (90., None, 9895.50)])
+def test_midnight_point_mark_liquidates_after_bar_close_entry(tmp_path, point, rate, equity):
+    t = _ts(f"{_S1}T00:00:00Z")
+    marks = pd.DataFrame(_mark_4h(_C, [_S0, _S1], lambda *_: (100.,) * 3))
+    marks.loc[marks["timestamp_utc"] == t, "mark_close"] = point
+    marks = marks[["instrument_id", "timestamp_utc", "mark_close"]]
+    funding = None if rate is None else pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, funding_rate=rate)])
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 20, .1)], marks=marks, funding=funding,
+        rules=_perp_rules(fill_kind="bar_close", fee_rate=0, settlement_hours=[8]),
+        cfg=CryptoPerpConfig(initial_capital=10000, margin_mode="isolated"),
+    )
+    assert rec.fills["timestamp_utc"].to_pylist() == [t, t]
+    assert rec.fills["price"].to_pylist() == [100., point]
+    assert rec.equity["equity"].to_pylist() == pytest.approx([10000., equity])
+    assert rec.cashflows["amount"].to_pylist() == pytest.approx([-4.5] if rate is None else [-59.4, -4.95])
+    kwargs = dict(
+        signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10000, fill_model="bar_close", valuation_price_source="mark_price",
+            allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: .1},
+            maintenance_margin_rates={_C: .05}, liquidation_fee_rate=.005,
+            carry_model_kind="none" if rate is None else "funding_rate", funding_settlement_hours=[8],
+        ),
+    )
+    result = import_execution_record(run.record_dir, **kwargs)
+    assert result.ok, result.error
+    assert result.fill_session_dates == {"f-000001": _S0, "liq-close-000002": _S1}
+    if rate is not None:
+        # The old engine waited until 04:00 and closed at 100. All five tables balance.
+        fills, flows, daily = rec.fills.to_pylist(), rec.cashflows.to_pylist(), rec.equity.to_pylist()
+        later = t + pd.Timedelta(hours=4)
+        fills[-1].update(timestamp_utc=later, price=100.)
+        flows[-1].update(timestamp_utc=later, amount=-5.)
+        daily[-1].update(equity=9935.60, pnl=-64.40)
+        delayed = write_execution_record(
+            tmp_path / "delayed", fills=pa.Table.from_pylist(fills, schema=rec.fills.schema),
+            costs=rec.costs, daily_positions=rec.daily_positions,
+            cashflows=pa.Table.from_pylist(flows, schema=rec.cashflows.schema),
+            equity=pa.Table.from_pylist(daily, schema=rec.equity.schema),
+            bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+            backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+        )
+        bad = import_execution_record(delayed, **kwargs)
+        assert not bad.ok and "Missing required isolated liquidation" in bad.error, bad.error
+
+
+@pytest.mark.parametrize("price_eps,accepted", [(1e-5, True), (1e-8, False)])
+def test_mark_liquidation_import_honors_price_eps(tmp_path, price_eps, accepted):
+    bars = _bars_4h(_C, [_S0], 100.)
+    if not accepted:
+        # Match the trade close exactly so only the ledger can catch the mark mismatch.
+        bars[2].update(low=80., close=80. + 1e-7)
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: ((80. if h == 8 else 100.),) * 3))
+    env, _, rec = _replay(
+        tmp_path, [_signal(_S0, 8, 1.)], days=(_S0,), marks=marks, bars=bars,
+        rules=_perp_rules(fill_kind="bar_open", fee_rate=0),
+        cfg=CryptoPerpConfig(initial_capital=1000, margin_mode="isolated", liquidation_fee_rate=0.),
+    )
+    rows = rec.fills.to_pylist()
+    rows[-1]["price"] += 1e-7
+    path = write_execution_record(
+        tmp_path / "rounded", fills=pa.Table.from_pylist(rows, schema=rec.fills.schema),
+        costs=rec.costs, cashflows=rec.cashflows, daily_positions=rec.daily_positions, equity=rec.equity,
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    result = import_execution_record(
+        path, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(initial_capital=1000, fill_model="bar_open",
+            valuation_price_source="mark_price", allow_close_liquidation=True, margin_mode="isolated",
+            margin_rates={_C: .1}, maintenance_margin_rates={_C: .05}, liquidation_fee_rate=0.,
+            price_eps=price_eps, equity_atol=1e-5),
+    )
+    assert result.ok is accepted, result.error
+    if not accepted:
+        assert result.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
+        assert "no matching exposure-valid close" in result.error

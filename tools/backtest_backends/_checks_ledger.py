@@ -389,6 +389,7 @@ def _check_mark_liquidations(
     costs_other: Mapping[str, float] | None = None,
     funding_schedule: Sequence[tuple[str, int, str]] | None = None,
     verification_policy: VerificationPolicy | None = None,
+    price_eps: float = 1e-9,
 ) -> None:
     """Verify reported liquidations AND independently detect omitted mandatory MMR liquidations causally."""
     E = ImportCheckId.EQUITY_MISMATCH
@@ -476,7 +477,7 @@ def _check_mark_liquidations(
     qty: dict[str, float] = {}
     avg_e: dict[str, float] = {}
     iso_m: dict[str, float] = {}
-    exposure: dict[str, tuple[int, float]] = {}
+    exposure: dict[str, tuple[int, float, str]] = {}
     last_mark: dict[str, _BarRow] = {}
     verified_events: set[tuple[str, int, str]] = set()
 
@@ -495,10 +496,10 @@ def _check_mark_liquidations(
             qty.pop(inst, None); avg_e.pop(inst, None); iso_m.pop(inst, None); exposure.pop(inst, None)
         elif abs(old_q) <= qty_eps or old_q * nq < 0.0:
             qty[inst], avg_e[inst] = nq, px
-            exposure[inst] = (int(f["ts_ns"]), px)
+            exposure[inst] = (int(f["ts_ns"]), px, str(f["session_date"]))
             iso_m[inst] = abs(nq) * px * mult * imr if margin_mode == "isolated" else 0.0
         elif abs(nq) > abs(old_q):
-            exposure[inst] = (int(f["ts_ns"]), px)
+            exposure[inst] = (int(f["ts_ns"]), px, str(f["session_date"]))
             avg_e[inst] = (abs(old_q) * old_avg + abs(dq) * px) / abs(nq)
             qty[inst] = nq
             if margin_mode == "isolated":
@@ -512,8 +513,10 @@ def _check_mark_liquidations(
         bar = last_mark.get(inst)
         if bar is None:
             return None
-        since, fill_px = exposure[inst]
-        if bar.end_ns > since:
+        since, fill_px, fill_session = exposure[inst]
+        # At equal timestamps only the next session's point quote follows the fill.
+        next_point = bar.start_ns == bar.end_ns == since and bar.session_date != fill_session
+        if bar.end_ns > since or next_point:
             return bar.close
         # At rollover, funding may immediately follow a prior-session fill.
         funded = inst in funded_cids if margin_mode == "isolated" else _venue_of(inst) in funded_venues
@@ -580,7 +583,7 @@ def _check_mark_liquidations(
                 lc_id = str(lf["instrument_id"])
                 if strict_clock and lc_id in qty and lf.get("fill_kind") == "liquidation_close" and not lf.get("l2_consumed"):
                     close = _risk_close(lc_id)
-                    _req(close is not None and math.isclose(float(lf["price"]), close, rel_tol=0., abs_tol=1e-9),
+                    _req(close is not None and math.isclose(float(lf["price"]), close, rel_tol=0., abs_tol=price_eps),
                          E, f"Liquidation ({lc_id}) has no matching exposure-valid close")
                 liq_signed_by_cid[lc_id] = liq_signed_by_cid.get(lc_id, 0.0) + float(lf["signed_qty"])
             fully_liq_cids = {
