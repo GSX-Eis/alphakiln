@@ -212,6 +212,8 @@ When running formal backtests from a `signal_export.v2` pack (`python3 -m tools.
 | External `execution_record.v2` import | Custom simulator or pure on-chain DeFi executor emitting the 5-table ledger directly | Any external matching engine or pure on-chain strategy (e.g., logging gas fees in `cashflows(kind="gas")`), verified via `tools.backtest_backends.importer.import_execution_record` for provenance hashes, fill price/L2 VWAP bounds, position continuity, cash conservation, and I5 target-weight alignment given matching `signal_export.v2`, snapshot, readable MarketDB, and positive `initial_capital` | `write_execution_record(...)` + `import_execution_record(..., signal_pack=..., snapshot_manifest=..., market_db=..., options=ImportVerificationOptions(initial_capital=...))` |
 | `vnpy` | Static registration placeholder (`implemented=False`) | Raises `BackendNotImplementedError` fail-closed on invocation without falling back to another engine | — |
 
+For IOC orders, `crypto_perp_native` checks `limit_price` against the raw executable quote before applying slippage. Slippage can push the final buy price above the limit or the final sell price below it.
+
 ### 3-Level Deterministic Backend Routing & Fail-Closed Boundaries
 
 The `backtest` subcommand resolves the backend in this precedence order (`tools/agent_harness/handlers/backtest.py`):

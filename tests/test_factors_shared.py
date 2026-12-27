@@ -339,3 +339,16 @@ def test_panel_normalization_and_import_boundaries() -> None:
         ts_zscore(wide, window=0)
     with pytest.raises(ValueError):
         aggregate_intraday_feature(raw.rename(columns={"stock_code": "code"}), "open", "unknown_agg")
+
+
+@pytest.mark.parametrize("field,expected", [("volume", 0.5), ("money", 5 / 7)])
+def test_intraday_imbalance_needs_both_halves_and_is_scale_invariant(field, expected):
+    bars = pd.DataFrame({
+        "date": pd.to_datetime(["2025-02-03 09:30", "2025-02-04 09:30", "2025-02-04 14:30"]),
+        "code": "A", "close": [10., 10., 20.], "volume": [5., 1., 3.],
+    })
+    for scale in (1., 0.01, 3.7, 100.):
+        scaled = bars.assign(close=bars.close * scale, volume=bars.volume / scale)
+        scaled["money"] = scaled.close * scaled.volume
+        result = aggregate_intraday_feature(scaled, field, f"{field}_imbalance")
+        np.testing.assert_allclose(result, [np.nan, expected], atol=1e-12, rtol=0)

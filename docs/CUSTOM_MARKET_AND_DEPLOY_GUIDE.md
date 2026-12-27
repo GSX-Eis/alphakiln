@@ -241,6 +241,8 @@ python3 -m tools.agent_harness.cli verify-target-alignment --target jq_cloud \
 | 外部导入 `execution_record.v2` | 自有仿真器或纯链上 DeFi 执行器直出 5 表账本 | 任何未内置的外部撮合或纯链上策略（如将链上 Gas 写入 `cashflows(kind="gas")`），需具备同源 `signal_export.v2`、对应快照、可只读解析的匹配 MarketDB 及可信正数 `initial_capital`，统一交由 `tools.backtest_backends.importer.import_execution_record` 做来源哈希、撮合价格/L2 VWAP、持仓连续性、现金守恒与 I5 目标权重核验 | `write_execution_record(...)` + `import_execution_record(..., signal_pack=..., snapshot_manifest=..., market_db=..., options=ImportVerificationOptions(initial_capital=...))` |
 | `vnpy` | 静态注册占位（`implemented=False`） | 调用时 fail-closed 抛 `BackendNotImplementedError`，不自动回退到其他引擎 | — |
 
+在 `crypto_perp_native` 中，IOC 订单的 `limit_price` 约束加滑点前的原始可成交报价。引擎对符合限价的报价另加滑点，因此最终买入价可能高于限价，卖出价可能低于限价。
+
 ### 3 级确定性后端路由与 Fail-Closed 边界
 
 `backtest` 子命令按以下优先级解析后端（`tools/agent_harness/handlers/backtest.py`）：

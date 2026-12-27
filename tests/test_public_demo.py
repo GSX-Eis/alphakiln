@@ -2896,3 +2896,48 @@ def test_local_wait_sec_cli(command, wait, capsys):
     error = json.loads(capsys.readouterr().out)["error"]
     assert error["code"] == "invalid_input"
     assert "--wait-sec" in error["message"]
+
+
+@pytest.mark.parametrize("extra_ic", [0.99, -0.75])
+def test_daily_summary_uses_declared_sessions(tmp_path, monkeypatch, extra_ic):
+    from backtest_and_analysis.alphalens_runner import AlphalensRunner
+    from tools.demo_cli import _cross_section_horizons
+    from utils.trading_calendar import TradingCalendar
+
+    prices = make_prices(sessions=25)
+    dates = pd.DatetimeIndex(prices.date.unique())
+    calendar = TradingCalendar(dates, dates[0], dates[-1])
+    ic = pd.DataFrame({"1D": 0.10}, index=dates)
+    ic.loc[pd.Timestamp("2020-01-04")] = extra_ic  # Saturday.
+    monkeypatch.setattr(AlphalensRunner, "run", lambda self, values, pricing: {"ic": ic.sort_index()})
+    prices.loc[prices.date != dates[10]].to_csv(tmp_path / "prices.csv", index=False)
+    root = Path(__file__).resolve().parents[1]
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "input_csv": "prices.csv", "output_dir": "result", "periods": [1],
+        "calendar_file": str(root / "config/demo_calendar.json"),
+        "factor_file": str(root / "examples/momentum.py"), "factor_class": "DemoMomentum",
+    }))
+    result = analyze(config)
+    assert result["ic_observations"] == {"1D": 25}
+    assert result["ic_mean"]["1D"] == pytest.approx(0.10)
+    for row in [result["horizons"][0], _cross_section_horizons(ic, [1], calendar)[0]]:
+        assert row["valid_cross_sections"] == 25
+        assert row["mean_spearman_ic"] == pytest.approx(0.10)
+    values = pd.read_csv(tmp_path / "result/factor_values.csv", index_col=0, parse_dates=True)
+    assert values.loc[dates[[10, 15]]].isna().all().all()
+    close = prices.pivot(index="date", columns="stock_code", values="close")
+    np.testing.assert_allclose(values.loc[dates[11]], close.iloc[11] / close.iloc[6] - 1, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("only_closed,expected", [(True, None), (False, 0.25)])
+def test_horizon_mean_uses_hac_valid_observations(only_closed, expected):
+    from tools.demo_cli import _cross_section_horizons
+    from utils.trading_calendar import TradingCalendar
+
+    dates = pd.date_range("2024-01-04", periods=3)
+    calendar = TradingCalendar(dates[:2], dates[0], dates[-1])
+    ic = pd.DataFrame({"1D": [0.25, np.inf, 0.99]}, index=dates)
+    row, = _cross_section_horizons(ic.iloc[-1:] if only_closed else ic, [1], calendar)
+    assert row["valid_cross_sections"] == (0 if only_closed else 1)
+    assert row["mean_spearman_ic"] == expected

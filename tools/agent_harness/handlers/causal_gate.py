@@ -224,6 +224,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         return runner._complete_result(result, json_out=getattr(args, "json_out", ""))
 
     if params.fake_result:
+        common.pop("artifacts")  # The fake runner builds its own summary artifact.
         return runner._fake_result(**common, fake_result=params.fake_result, json_out=params.json_out)
 
     if params.dry_run:
