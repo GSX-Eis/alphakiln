@@ -19,6 +19,7 @@ from utils import session_calendar
 from utils.bars.catalog import table_exists
 from utils.bars.continuous import ContinuousBarSource
 from utils.bars.futures_roll import build_roll_schedule
+from utils.bars.roll_policy import RollContract, RollInputs, resolve_roll_policy
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule, Frequency
 
@@ -319,23 +320,61 @@ def test_custom_policy_cannot_observe_an_effective_session():
                                 rule=FutureVolume())
 
 
-@pytest.mark.usefixtures('warm_market_calendars')
-def test_max_volume_confirmation_tie_and_no_backward_roll():
-    with duckdb.connect(config={'threads': 1}) as conn:
-        bars, _, _ = futures_sample(conn, start='2026-01-05', end='2026-01-12')
-        timestamps = sorted(bars.timestamp_utc.unique())
+@pytest.mark.parametrize('rule', ['max_oi', 'max_volume'])
+@pytest.mark.parametrize('incumbent', [None, 'RB2501'])
+def test_liquidity_roll_confirmation_window(rule, incumbent):
+    """NERE-3417: only an incumbent needs three consecutive wins to be replaced."""
+    near, far = 'RB2501', 'RB2505'
+    contracts = (RollContract(near, '2025-01', pd.Timestamp('2025-01-15')),
+                 RollContract(far, '2025-05', pd.Timestamp('2025-05-15')))
+    days = ('2024-12-04', '2024-12-05', '2024-12-06', '2024-12-09',
+            '2024-12-10', '2024-12-11', '2024-12-12', '2024-12-13')
+    leaders = dict(zip(days, [near, far, far, far, near, near, near]))
+    policy = resolve_roll_policy(rule)
+
+    def observe(day, contract, field):
+        return 300 if contract == leaders[day] else 100
+
+    chain = []
+    current = incumbent
+    for i in range(3, len(days)):
+        current = policy.select(RollInputs(contracts, current, days[i-3:i], days[i],
+                                           True, observe, lambda *_: 10))
+        chain.append(current)
+    assert chain == [near if incumbent else far, far, far, far, far]
+
+
+@pytest.mark.parametrize('days,expiry,error', [
+    ((), '2025-01-15', 'decision session'),
+    (('2024-12-06',), '2024-12-09', 'No unexpired contracts'),
+])
+def test_liquidity_roll_requires_decision_and_candidate(days, expiry, error):
+    contract = RollContract('RB2501', '2025-01', pd.Timestamp(expiry))
+    inputs = RollInputs((contract,), None, days, '2024-12-09', True,
+                        lambda *_: pytest.fail('unexpected observation'), lambda *_: 10)
+    with pytest.raises(ValueError, match=error):
+        resolve_roll_policy('max_oi').select(inputs)
+
+
+@pytest.mark.parametrize('forward_only,last', [(True, 'CU2603.SHFE'), (False, 'CU2602.SHFE')])
+def test_max_volume_confirmation_tie_and_no_backward_roll(_as_of_sample_db, tmp_path, forward_only, last):
+    db = shutil.copy2(_as_of_sample_db, tmp_path / _as_of_sample_db.name)
+    with duckdb.connect(str(db), config={'threads': 1}) as conn:
+        conn.execute('DELETE FROM futures_roll_schedule')
+        timestamps = conn.execute('SELECT DISTINCT timestamp_utc FROM market_bars_1d ORDER BY 1').fetchdf().timestamp_utc
         for timestamp, volumes in zip(timestamps, [
                 (100, 100, 50), (50, 100, 25), (70, 100, 40), (90, 80, 30), (90, 80, 30)]):
             for contract, volume in zip(('CU2602.SHFE', 'CU2603.SHFE', 'CU2604.SHFE'), volumes):
                 conn.execute('UPDATE market_bars_1d SET volume=? '
                              'WHERE timestamp_utc=? AND instrument_id=?', [volume, timestamp, contract])
 
-        for forward_only, last in [(True, 'CU2603.SHFE'), (False, 'CU2602.SHFE')]:
-            build_roll_schedule(conn, product_roots=['CU'], start='2026-01-07', end='2026-01-12',
-                                rule='max_volume', confirm_days=2, forward_only=forward_only)
-            rows = conn.execute('SELECT to_contract FROM futures_roll_schedule '
-                                'ORDER BY effective_session_id').fetchall()
-            assert rows == [('CU2602.SHFE',), ('CU2603.SHFE',), ('CU2603.SHFE',), (last,)]
+        build_roll_schedule(conn, product_roots=['CU'], start='2026-01-06', end='2026-01-06',
+                            rule='max_volume')
+        build_roll_schedule(conn, product_roots=['CU'], start='2026-01-07', end='2026-01-12',
+                            rule='max_volume', confirm_days=2, forward_only=forward_only)
+        rows = conn.execute('SELECT to_contract FROM futures_roll_schedule '
+                            'ORDER BY effective_session_id').fetchall()
+        assert rows == [('CU2602.SHFE',), ('CU2602.SHFE',), ('CU2603.SHFE',), ('CU2603.SHFE',), (last,)]
 
 
 def test_delivery_month_mask_uses_contract_month_not_expiry_month():
