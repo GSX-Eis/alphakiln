@@ -183,6 +183,26 @@ def test_replay_only_fills_missing_source_id(db, conn):
         assert query(conn, "SELECT source_record_id FROM dividend_events_history") == [(expected,)]
 
 
+@pytest.mark.parametrize("with_backfill", [False, True], ids=["fresh", "same-event-backfill"])
+def test_csv_version_with_missing_id_does_not_change_on_replay(db, conn, with_backfill):
+    if with_backfill:
+        seed_snapshot(conn)
+        conn.execute("UPDATE dividend_events SET implementation_pub_date = DATE '2026-01-04'")
+    paid = dict(EVENT, source_record_id=None)
+    cancelled = dict(EVENT, source_record_id=99, bonus_cancel_pub_date=T2,
+                     bonus_amount_rmb=0.0)
+    load(db, paid, cancelled)
+    snapshot = "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events"
+    assert query(conn, snapshot) == [(0.0, T2)]
+    prefix = read(conn, T1).frame
+    assert prefix.source_record_id.isna().all()
+
+    load(db, dict(paid, source_record_id=101))
+
+    assert query(conn, snapshot) == [(0.0, T2)]
+    pd.testing.assert_frame_equal(read(conn, T1).frame, prefix, check_exact=True)
+
+
 def test_cancellation_and_snapshot_order(db, monkeypatch):
     paid = dict(EVENT, source_record_id=101, bonus_amount_rmb=1.5)
     cancelled = dict(EVENT, bonus_cancel_pub_date=T2, source_record_id=99, bonus_amount_rmb=0.0)

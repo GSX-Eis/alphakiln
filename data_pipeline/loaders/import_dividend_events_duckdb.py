@@ -41,11 +41,19 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
         CREATE INDEX IF NOT EXISTS idx_dividend_events_history_event_key
         ON dividend_events_history ({_EVENT})
     """)
+    # CSV versions can also lack IDs. Only snapshot copies qualify for later repair.
+    con.execute("CREATE SCHEMA IF NOT EXISTS meta")
+    con.execute("CREATE TABLE IF NOT EXISTS meta.dividend_snapshot_backfill (version_key VARCHAR PRIMARY KEY)")
     if not con.execute("SELECT 1 FROM dividend_events_history LIMIT 1").fetchone():
         con.execute(f"""
             INSERT INTO dividend_events_history BY NAME
             SELECT {_COLUMNS}, NULL::BIGINT AS source_record_id, {_VERSION_KEY} AS version_key
             FROM dividend_events
+        """)
+        con.execute("DELETE FROM meta.dividend_snapshot_backfill")
+        con.execute("""
+            INSERT INTO meta.dividend_snapshot_backfill
+            SELECT version_key FROM dividend_events_history
         """)
 
 
@@ -82,11 +90,11 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
     """).fetchone()
     if conflict:
         raise ValueError(f"Conflicting dividend payloads for version_key {conflict[0]}")
-    # Recover the snapshot tie-breaker missing from backfilled versions.
     con.execute("""
         UPDATE dividend_events_history AS h
         SET source_record_id = b.source_record_id
         FROM _div_batch AS b
+        SEMI JOIN meta.dividend_snapshot_backfill USING (version_key)
         WHERE h.version_key = b.version_key
           AND h.source_record_id IS NULL AND b.source_record_id IS NOT NULL
     """)
