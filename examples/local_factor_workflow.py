@@ -216,15 +216,24 @@ def run_workflow(output_dir: Path | None = None) -> dict:
         bundle_module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(bundle_module)
         bundle_module.set_external_get_price(mock_get_price)
+
+        class TutorialAdapter(bundle_module.JQFactorAdapter):
+            def fetch_price(self, securities, end_date, fields):
+                frame = super().fetch_price(securities, end_date, fields)
+                # Restore missing sessions after PIT adjustment, before the bundle slices its window.
+                days = sessions[(sessions >= frame.date.min()) & (sessions <= pd.Timestamp(end_date))]
+                index = pd.MultiIndex.from_product([days, securities], names=['date', 'code'])
+                return frame.set_index(['date', 'code']).reindex(index).reset_index()
+
         execution_date = pd.Timestamp(dates[-1])
         previous_date = pd.Timestamp(dates[-2])
         deployed = bundle_module.compute_factor_batch(
             {'TutorialComposite': bundle_module.TutorialComposite},
             bundle_module.FACTOR_REQUIREMENTS, bundle_module.FACTOR_DEPENDENCIES,
-            codes, str(previous_date.date()), bundle_module.JQFactorAdapter,
+            codes, str(previous_date.date()), TutorialAdapter,
             windows=bundle_module.FACTOR_REQUIRED_WINDOWS,
         )['TutorialComposite'].sort_index()
-        offline = scores.xs(execution_date, level='date').sort_index()
+        offline = scores.reindex(grid).xs(execution_date, level='date').sort_index()
         pd.testing.assert_series_equal(deployed, offline, check_names=False)
     finally:
         for name, original in saved_modules.items():
