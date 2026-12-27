@@ -845,3 +845,10 @@ def test_weighted_sum_prefix_invariance_i1(
         pd.testing.assert_series_equal(truncated_scores, full_prefix, rtol=0.0, atol=1e-12)
         pd.testing.assert_series_equal(pert_prefix, full_prefix, rtol=0.0, atol=1e-12)
 
+
+
+@pytest.mark.parametrize("row,expected", [([8., np.nan], 2.), ([np.nan, 4.], 3.), ([8., 4.], 5.)])
+def test_weighted_score_zero_fills_without_renormalizing(row, expected):
+    values = pd.DataFrame([row, [np.nan, np.nan]], columns=["a", "b"])
+    scores = kernel.weighted_score(values, {"a": 0.25, "b": 0.75})
+    assert scores.to_dict() == {0: expected}

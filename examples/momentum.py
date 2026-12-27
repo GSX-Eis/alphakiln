@@ -12,4 +12,8 @@ class DemoMomentum(FactorBase):
 
     def calculate_factor(self, data):
         prices = data.pivot(index="date", columns="code", values="close").sort_index()
+        calendar = getattr(self, "session_calendar", None)
+        if calendar is not None and not prices.empty:
+            sessions = calendar.sessions(prices.index.min(), prices.index.max())
+            prices = prices.reindex(sessions.rename("date"))
         return prices.pct_change(periods=5, fill_method=None)

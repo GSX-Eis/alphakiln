@@ -11,12 +11,19 @@ from types import SimpleNamespace
 
 FACTOR_SOURCE = '''from utils.factor_base import FactorBase
 
+def _session_prices(data, calendar):
+    prices = data.pivot(index="date", columns="code", values="close").sort_index()
+    if calendar is not None and not prices.empty:
+        sessions = calendar.sessions(prices.index.min(), prices.index.max())
+        prices = prices.reindex(sessions.rename("date"))
+    return prices
+
 class TutorialFast(FactorBase):
     def _get_raw_data_for_factor(self):
         return self._fetch_raw_data(["close", "factor"], table_name="price_data_daily")
 
     def calculate_factor(self, data):
-        prices = data.pivot(index="date", columns="code", values="close").sort_index()
+        prices = _session_prices(data, self.session_calendar)
         return prices.pct_change(5, fill_method=None)
 
 class TutorialSlow(FactorBase):
@@ -24,7 +31,7 @@ class TutorialSlow(FactorBase):
         return self._fetch_raw_data(["close", "factor"], table_name="price_data_daily")
 
     def calculate_factor(self, data):
-        prices = data.pivot(index="date", columns="code", values="close").sort_index()
+        prices = _session_prices(data, self.session_calendar)
         return prices.pct_change(10, fill_method=None)
 
 class TutorialComposite(FactorBase):
@@ -32,7 +39,7 @@ class TutorialComposite(FactorBase):
         return self._fetch_raw_data(["close", "factor"], table_name="price_data_daily")
 
     def calculate_factor(self, data):
-        prices = data.pivot(index="date", columns="code", values="close").sort_index()
+        prices = _session_prices(data, self.session_calendar)
         # The generated strategy computes at context.previous_date.  Keep this
         # formula contemporaneous so that strategy execution on t uses the
         # same t-1 inputs as the offline synthesis signal on t.
@@ -139,6 +146,9 @@ def run_workflow(output_dir: Path | None = None) -> dict:
                              for name, values in loaded.items()}).dropna().sort_index()
     features.to_csv(root/'features.csv')
 
+    # Keep missing sessions in the panel until weighted_sum has applied its lag.
+    sessions = calendar.sessions()
+    grid = pd.MultiIndex.from_product([sessions, codes], names=['date', 'stock_code'])
     captured = []
     context = SimpleNamespace(logger=logging.getLogger(__name__), config={
         'factor_groups': {'tutorial': {'factors': names}},
@@ -146,12 +156,12 @@ def run_workflow(output_dir: Path | None = None) -> dict:
         'performance_evaluation': {'skip_alphalens_analysis': True}},
         direct_analyze_composite_factor=lambda values, *_a, **_kw: captured.append(values))
     run_weighted_sum_synthesis(context, 'equal', {'factor_group': 'tutorial',
-        'weights': dict.fromkeys(names, .5), 'preprocess': dict.fromkeys(names, 'none')}, features)
+        'weights': dict.fromkeys(names, .5), 'preprocess': dict.fromkeys(names, 'none')}, features.reindex(grid))
     scores = captured[0].sort_index()
     # weighted_sum shifts the feature panel once.  A deployed strategy is
     # called on t with context.previous_date=t-1, which applies that same
     # delay without shifting the factor formula itself.
-    deploy_values = (local['TutorialComposite'].shift(1)
+    deploy_values = (local['TutorialComposite'].reindex(sessions).shift(1)
                      .rename_axis(index='date', columns='stock_code').stack().sort_index())
     pd.testing.assert_series_equal(scores, deploy_values, check_names=False)
     scores.rename('score').to_csv(root/'scores.csv')

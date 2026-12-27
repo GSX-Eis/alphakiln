@@ -127,7 +127,7 @@ def _cross_section_horizons(
 
     sessions = calendar.sessions()
     grid = sessions[(sessions >= ic.index.min()) & (sessions <= ic.index.max())]
-    ic_on_grid = ic.reindex(grid) if not grid.empty else ic
+    ic_on_grid = ic.reindex(grid)
 
     entries: list[dict[str, Any]] = []
     raw_p_values: list[float | None] = []
@@ -139,7 +139,7 @@ def _cross_section_horizons(
             else np.empty(0, dtype=float)
         )
         hac = bartlett_hac(series, lag="auto", min_lag=period - 1)
-        ic_mean = _opt_float(ic[col].mean()) if col in ic.columns else None
+        ic_mean = _opt_float(series[np.isfinite(series)].mean()) if hac.n_valid else None
         p_value, p_value_method = (
             hac_p_value(hac, ic_mean) if ic_mean is not None else (None, None)
         )
@@ -302,6 +302,8 @@ def _prepare_single_factor_inputs(
 def analyze(
     config_path: Path, output_dir: Path | None = None, *, overwrite: bool = False, dry_run: bool = False,
 ) -> dict[str, Any]:
+    import inspect
+
     import duckdb
     import pandas as pd
     from backtest_and_analysis.alphalens_runner import AlphalensRunner
@@ -339,11 +341,11 @@ def analyze(
             "db_backend": "duckdb",
             "pit_enabled": True,
         }
-        if str(config["input_csv"]).startswith("@snapshot"):
-            import inspect
-
-            if "data_bindings" in inspect.signature(classes[0].__init__).parameters:
-                factor_kwargs["data_bindings"] = {}
+        parameters = inspect.signature(classes[0].__init__).parameters
+        if "session_calendar" in parameters:
+            factor_kwargs["session_calendar"] = calendar
+        if str(config["input_csv"]).startswith("@snapshot") and "data_bindings" in parameters:
+            factor_kwargs["data_bindings"] = {}
         factor = classes[0](
             connection, config["factor_class"],
             frame.date.min().strftime("%Y-%m-%d"), frame.date.max().strftime("%Y-%m-%d"),
@@ -370,7 +372,11 @@ def analyze(
         n_quantiles=quantiles, periods=tuple(periods), execution_lag=lag,
     ).run(values, pricing)
     ic = results["ic"]
-    if ic.empty or not isinstance(ic.index, pd.DatetimeIndex) or ic.dropna(how="all").empty:
+    horizons = (
+        _cross_section_horizons(ic, periods, calendar)
+        if isinstance(ic.index, pd.DatetimeIndex) and not ic.empty else []
+    )
+    if not any(row["valid_cross_sections"] for row in horizons):
         raise RuntimeError("Factor evaluation failed or returned no usable IC observations")
     isolated = target is None
     if target is None:
@@ -381,13 +387,13 @@ def analyze(
         "assets": assets,
         "periods": periods,
         "execution_lag": lag,
-        "ic_mean": ic.mean().to_dict(),
-        "ic_observations": ic.count().to_dict(),
+        "ic_mean": {row["period"]: row["mean_spearman_ic"] for row in horizons},
+        "ic_observations": {row["period"]: row["valid_cross_sections"] for row in horizons},
         "calendar_id": calendar.calendar_id,
         "calendar_sha256": calendar.fingerprint,
         "return_definition": "price[t + lag + period] / price[t + lag] - 1",
         "causal_gate": gate_report,
-        "horizons": _cross_section_horizons(ic, periods, calendar),
+        "horizons": horizons,
     }
     artifacts = {
         "output_dir": str(target),
@@ -401,7 +407,9 @@ def analyze(
         "artifacts": artifacts,
     }
     with stage_demo_output(target, overwrite=overwrite or isolated) as staging:
-        values.to_csv(staging / "factor_values.csv")
+        # PIT replay returns observed dates only. Show missing sessions in the daily export.
+        sessions = calendar.sessions(frame.date.min(), frame.date.max()).rename("date")
+        values.reindex(sessions).to_csv(staging / "factor_values.csv")
         for name, value in results.items():
             if isinstance(value, (pd.Series, pd.DataFrame)):
                 value.to_csv(staging / f"{name}.csv")

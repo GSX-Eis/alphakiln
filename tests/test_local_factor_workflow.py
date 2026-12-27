@@ -410,3 +410,31 @@ def test_bar_source_and_storage_slot_db_keep_empty_and_mixed_compatibility(
         assert len(reader.read(['000001.XSHG'], '5min', '2026-01-06', '2026-01-06', 'ETH')) == 48
     with pytest.raises(ValueError, match='no frozen binding'):
         BarSource(duckdb_path=dbs['undeclared_db'])
+
+
+@pytest.mark.parametrize("name,windows", [
+    ("DemoMomentum", [5]), ("TutorialFast", [5]),
+    ("TutorialSlow", [10]), ("TutorialComposite", [5, 10]),
+])
+def test_daily_momentum_preserves_missing_session(tmp_path, name, windows):
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from examples.local_factor_workflow import FACTOR_SOURCE
+    from examples.momentum import DemoMomentum
+    from utils.trading_calendar import TradingCalendar
+
+    cls = DemoMomentum
+    if name != "DemoMomentum":
+        source = tmp_path / "tutorial.py"
+        source.write_text(FACTOR_SOURCE)
+        cls, = FactorLoader._load_classes_from_file(str(source), name)
+    dates = pd.bdate_range("2024-01-02", periods=26).delete(4)  # Declared holiday.
+    factor = object.__new__(cls)
+    factor.session_calendar = TradingCalendar(dates, dates[0], dates[-1])
+    prices = pd.DataFrame({"A": range(100, 125), "B": range(80, 55, -1)}, index=dates, dtype=float)
+    prices = prices.rename_axis(index="date", columns="code")
+    prices.loc[dates[11]] = float("nan")
+    data = prices.stack().rename("close").reset_index()
+    actual = factor.calculate_factor(data)
+    expected = sum(prices / prices.shift(n) - 1 for n in windows) / len(windows)
+    pd.testing.assert_frame_equal(actual, expected, rtol=0, atol=1e-12)
+    assert actual.loc[dates[11]].isna().all()

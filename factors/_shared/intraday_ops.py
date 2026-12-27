@@ -169,6 +169,7 @@ def aggregate_intraday_feature(
             mask = pos_in_day < np.maximum(1, day_len // 2) if aggregator == "morning_mean" else pos_in_day >= (day_len // 2 if aggregator == "afternoon_mean" else day_len - tail_bars)
             series = work[field].where(mask).groupby(keys, sort=False).mean()
         elif aggregator in {"volume_imbalance", "money_imbalance"}:
+            # A single bar has no first half. Preserve NaN to avoid a spurious +1 imbalance.
             morning = work[field].where(pos_in_day < (day_len // 2)).groupby(keys, sort=False).sum(min_count=1)
             afternoon = work[field].where(pos_in_day >= (day_len // 2)).groupby(keys, sort=False).sum(min_count=1)
             series = safe_div(afternoon - morning, work[field].abs().groupby(keys, sort=False).sum(min_count=1), epsilon=epsilon)

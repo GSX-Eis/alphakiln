@@ -2474,3 +2474,22 @@ def test_pit_gate_accepts_target_only_factor() -> None:
         def _get_raw_data_for_factor(self): return raw.copy()
         def calculate_factor(self, x): return x.pivot(index="date", columns="code", values="close").sort_index().shift(-1)
     assert verify_factor_causality(ShiftLeak(None, "sl", "2024-01-02", "2024-01-05", stock_pool=["A"], data_bindings={}, pit_enabled=True), n_truncations=2, seed=42).failure_reason == "lookahead_truncation_mismatch"
+
+
+@pytest.mark.parametrize("fake,code,status,reason", [
+    ("success", 0, "fake", "ok"),
+    ("failure", 3, "failed", "command_failed"),
+    ("degraded", 4, "failed", "research_metrics_degraded"),
+    ("alignment_failed", 4, "failed", "alignment_threshold_failed"),
+])
+def test_verify_causality_fake_result(tmp_path, capsys, monkeypatch, fake, code, status, reason):
+    proc = _run_cli_inprocess(
+        capsys, monkeypatch, "verify-factor-causality", "--factor", "examples/momentum.py",
+        "--fake-result", fake, "--output-root", str(tmp_path),
+    )
+    payload = json.loads(proc.stdout)
+    assert proc.returncode == payload["exit_code"] == code
+    assert payload["ok"] is (code == 0)
+    assert payload["summary"]["status"] == status
+    assert payload["summary"]["reason"] == reason
+    assert payload["metrics"]["fake_result"] == fake
