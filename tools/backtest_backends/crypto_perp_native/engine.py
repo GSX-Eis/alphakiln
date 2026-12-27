@@ -76,6 +76,9 @@ class _Pos:
     avg_entry: float = 0.0
     iso_margin: float = 0.0
     opened_ns: int = -1
+    exposure_ns: int = -1
+    exposure_px: float = 0.0
+    exposure_at_close: bool = False
 
 
 def _fin(raw: Any, label: str, *, pos: bool = False, nonneg: bool = False) -> float:
@@ -553,9 +556,15 @@ class _CryptoPerpSimulation:
         self._wallet[v] += ((1.0 if old_q > 0 else -1.0) * float(cq) * (px - p.avg_entry) * mult if cq > 0 else 0.0) - fv
         if new_q == 0:
             p.qty, p.avg_entry, p.iso_margin, p.opened_ns = Decimal("0"), 0.0, 0.0, -1
+            p.exposure_ns, p.exposure_px, p.exposure_at_close = -1, 0.0, False
         elif old_q == 0 or old_q * new_q < 0:
             p.qty, p.avg_entry, p.iso_margin, p.opened_ns = new_q, px, (abs(float(new_q)) * px * mult * m["imr"] if iso else 0.0), ts_ns
+            p.exposure_ns, p.exposure_px = ts_ns, px
+            p.exposure_at_close = ts_ns == self._sess_bounds[s_str][1]
         elif abs(new_q) > abs(old_q):
+            # Preserve the strategy's opening time but reset risk for the enlarged position.
+            p.exposure_ns, p.exposure_px = ts_ns, px
+            p.exposure_at_close = ts_ns == self._sess_bounds[s_str][1]
             p.avg_entry = (abs(float(old_q)) * p.avg_entry + abs(float(delta)) * px) / abs(float(new_q))
             p.qty, p.iso_margin = new_q, (p.iso_margin + abs(float(delta)) * px * mult * m["imr"] if iso else 0.0)
         else:
@@ -880,11 +889,23 @@ class _CryptoPerpSimulation:
             for c in self._cids if self._meta[c]["venue"] == venue and self._pos[c].qty != 0
         )
 
-    def _adverse_mark(self, cid: str, active: set[str]) -> float:
-        mark, p = self._last_mark[cid], self._pos[cid]
-        if cid in active and p.opened_ns >= 0 and mark[1] >= p.opened_ns and mark[0] > p.opened_ns:
-            return min(mark[2], mark[4]) if p.qty > 0 else max(mark[3], mark[4])
-        return mark[4]
+    def _liquidation_prices(self, cid: str, active: set[str], ts_ns: int, funded: bool) -> tuple[float, float] | None:
+        """Return the adverse trigger and executable close, independently of MTM."""
+        mark, p = self._last_mark.get(cid), self._pos[cid]
+        if mark is None:
+            return None
+        end, start, low, high, close = mark
+        # The next session's point quote follows the closing fill at the same timestamp.
+        if p.exposure_at_close and start == end == p.exposure_ns:
+            return close, close
+        if end <= p.exposure_ns:
+            # A session-close fill can precede funding at the very same instant.
+            if funded and ts_ns == p.exposure_ns == end and p.exposure_px == close:
+                return p.exposure_px, p.exposure_px
+            return None
+        if cid in active and start >= p.exposure_ns:
+            return (min(low, close) if p.qty > 0 else max(high, close)), close
+        return close, close
 
     def _free_margin_at(self, venue: str | None, ts_ns: int) -> float:
         v = self._resolve_venue_arg(venue)
@@ -898,8 +919,7 @@ class _CryptoPerpSimulation:
             - math.fsum(abs(float(self._pos[c].qty)) * vm[c] * self._meta[c]["mult"] * self._meta[c]["imr"] for c in ov)
         )
 
-    def _liquidate_instrument(self, cid: str, cur_s: str, ts_ns: int, liq_now: set[str], liq_evs: list[LiquidationEvent]) -> None:
-        lpx = self._last_mark[cid][4]
+    def _liquidate_instrument(self, cid: str, lpx: float, cur_s: str, ts_ns: int, liq_now: set[str], liq_evs: list[LiquidationEvent]) -> None:
         l_side, l_qty = ("SELL" if self._pos[cid].qty > 0 else "BUY"), float(abs(self._pos[cid].qty))
         cleared = tuple(sorted(g for g, q in self._group_pos[cid].items() if g is not None and abs(q) > _QTY_EPS))
         if self._use_l2:
@@ -916,20 +936,29 @@ class _CryptoPerpSimulation:
         liq_now, liq_evs = set(), []
         if self._cfg.margin_mode == "isolated":
             for cid in self._cids:
-                if (cid in active or cid in f_cids) and self._pos[cid].qty != 0 and cid in self._last_mark:
-                    adv, p, m = self._adverse_mark(cid, active), self._pos[cid], self._meta[cid]
-                    if p.iso_margin + float(p.qty) * (adv - p.avg_entry) * m["mult"] < abs(float(p.qty)) * adv * m["mult"] * m["mmr"]:
-                        self._liquidate_instrument(cid, cur_s, ts_ns, liq_now, liq_evs)
+                p, m = self._pos[cid], self._meta[cid]
+                if p.qty == 0 or (cid not in active and cid not in f_cids):
+                    continue
+                prices = self._liquidation_prices(cid, active, ts_ns, cid in f_cids)
+                if prices is None:
+                    continue
+                adv, close = prices
+                if p.iso_margin + float(p.qty) * (adv - p.avg_entry) * m["mult"] < abs(float(p.qty)) * adv * m["mult"] * m["mmr"]:
+                    self._liquidate_instrument(cid, close, cur_s, ts_ns, liq_now, liq_evs)
         else:
             for v in self._venues:
                 ov = [c for c in self._cids if self._meta[c]["venue"] == v and self._pos[c].qty != 0]
-                if not ov or not (any(c in active for c in ov) or v in f_venues) or not all(c in self._last_mark for c in ov):
+                if not ov or not (any(c in active for c in ov) or v in f_venues):
                     continue
-                eq_adv = self._wallet[v] + math.fsum(float(self._pos[c].qty) * (self._adverse_mark(c, active) - self._pos[c].avg_entry) * self._meta[c]["mult"] for c in ov)
-                mm_req = math.fsum(abs(float(self._pos[c].qty)) * self._adverse_mark(c, active) * self._meta[c]["mult"] * self._meta[c]["mmr"] for c in ov)
+                prices_by_cid = {c: pair for c in ov if (pair := self._liquidation_prices(c, active, ts_ns, v in f_venues)) is not None}
+                if len(prices_by_cid) != len(ov):
+                    continue
+                adverse = {c: pair[0] for c, pair in prices_by_cid.items()}
+                eq_adv = self._venue_equity(v, adverse)
+                mm_req = math.fsum(abs(float(self._pos[c].qty)) * adverse[c] * self._meta[c]["mult"] * self._meta[c]["mmr"] for c in ov)
                 if eq_adv < mm_req:
                     for c in ov:
-                        self._liquidate_instrument(c, cur_s, ts_ns, liq_now, liq_evs)
+                        self._liquidate_instrument(c, prices_by_cid[c][1], cur_s, ts_ns, liq_now, liq_evs)
                     if self._wallet[v] <= 0.0:
                         self._bankrupted.add(v)
         return liq_now, liq_evs

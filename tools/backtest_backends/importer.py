@@ -347,7 +347,7 @@ def import_execution_record(
                 venue_by_instrument=opts.venue_by_instrument, venue_capitals=opts.venue_capitals,
                 liquidation_fee_rate=opts.liquidation_fee_rate,
                 sess_segs=sess_segs, costs_other=costs_other,
-                funding_schedule=funding_schedule, verification_policy=policy,
+                funding_schedule=funding_schedule, verification_policy=policy, price_eps=opts.price_eps,
             )
         else:
             funding_verified = opts.carry_model_kind != "none" and (

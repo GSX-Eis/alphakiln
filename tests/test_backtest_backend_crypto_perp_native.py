@@ -1454,17 +1454,20 @@ def test_nere3185_cb6_decimal_order_qty_exact_steps(tmp_path: Path, weight: floa
     assert rec.daily_positions.to_pandas()["qty"].tolist() == [expected_qty]
 
 
-def test_midnight_funding_liquidates_bar_close_entry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("slip", [0., .01])
+def test_midnight_funding_liquidates_bar_close_entry(tmp_path: Path, slip: float) -> None:
     """NERE-3185 Gate1-R1 P0-1 (CB-1 / I1, I2, I6): D bar_close entry precedes D+1 00:00Z funding liquidation at same ns."""
     t = _ts(f"{_S1}T00:00:00Z")
     funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, funding_rate=0.06)])
-    cfg = CryptoPerpConfig(initial_capital=10_000, margin_mode="isolated", liquidation_fee_rate=0.005)
+    cfg = CryptoPerpConfig(initial_capital=10_000, margin_mode="isolated", liquidation_fee_rate=0.005, slippage_rate=slip)
     env, res, rec = _replay(
         tmp_path, [_signal(_S0, 20, 0.1)], funding=funding, cfg=cfg,
         rules=_perp_rules(fill_kind="bar_close", fee_rate=0, settlement_hours=[8]),
     )
     assert rec.fills["side"].to_pylist() == ["BUY", "SELL"]
-    assert rec.fills["timestamp_utc"].to_pylist() == [t, t]
+    # A slipped entry is not an executable close. Wait for the first post-entry mark.
+    assert rec.fills["timestamp_utc"].to_pylist() == [t, t + pd.Timedelta(hours=4 if slip else 0)]
+    assert rec.fills["price"].to_pylist() == [100. * (1 + slip), 100.]
     assert rec.cashflows["session_date"].to_pylist() == [_S1, _S1]
     result = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
@@ -1473,7 +1476,7 @@ def test_midnight_funding_liquidates_bar_close_entry(tmp_path: Path) -> None:
             initial_capital=10_000, fill_model="bar_close", valuation_price_source="mark_price",
             allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
             maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005, carry_model_kind="funding_rate",
-            funding_settlement_hours=[8],
+            funding_settlement_hours=[8], slippage_rate=slip,
         ),
     )
     assert result.ok, result.error
@@ -1512,20 +1515,25 @@ def test_partial_liq_does_not_satisfy_native_mmr(tmp_path: Path) -> None:
 
 def test_zero_funding_clock_cannot_hide_liquidation(tmp_path: Path) -> None:
     """NERE-3185 Gate1-R1 P0-3 (CB-5 / I6): omitting a 0% funding row must not skip trusted funding-clock MMR check."""
-    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (90.0 if h == 0 else 100.0,) * 3))
-    funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T05:00:00Z"), funding_rate=0.0)])
-    cfg = CryptoPerpConfig(initial_capital=1_000, margin_mode="isolated", liquidation_fee_rate=0.005)
+    # A partial sale after the healthy 04:00 mark leaves 4.47 for 15 of maintenance.
+    bars = _bars_4h(_C, [_S0], 100.)
+    bars[1].update(open=89., low=89.)
+    funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T05:00:00Z"), funding_rate=0.)])
+    cfg = CryptoPerpConfig(initial_capital=1000, margin_mode="cross", leverage=8)
     env, res, rec = _replay(
-        tmp_path, [_signal(_S0, 4, 1.0)], days=(_S0,), marks=marks, funding=funding, cfg=cfg,
-        rules=_perp_rules(fee_rate=0, settlement_hours=[1]),
+        tmp_path, [_signal(_S0, 0, 1.), _signal(_S0, 4, .84)], days=(_S0,), bars=bars, funding=funding, cfg=cfg,
+        rules=_perp_rules(fee_rate=.01, settlement_hours=[1]),
     )
     assert res.diagnostics["liquidation_count"] == 1
+    assert rec.fills["qty"].to_pylist() == [80., 77., 3.]
+    assert rec.fills["timestamp_utc"][-1].as_py() == _ts(f"{_S0}T05:00:00Z")
     pos, eq = rec.daily_positions.to_pylist(), rec.equity.to_pylist()
-    pos[0]["qty"] = 10.0
-    eq[0].update(equity=1_000.0, pnl=0.0)
+    pos[0]["qty"] = 3.
+    eq[0].update(equity=4.47, pnl=-995.53)
     forged = write_execution_record(
-        tmp_path / "omitted", fills=rec.fills.slice(0, 1), cashflows=rec.cashflows.slice(0, 0),
-        costs=rec.costs, daily_positions=pa.Table.from_pylist(pos, schema=TABLE_SCHEMAS["daily_positions"]),
+        tmp_path / "omitted", fills=rec.fills.slice(0, 2), cashflows=rec.cashflows.slice(0, 0),
+        costs=pa.Table.from_pylist([dict(rec.costs.to_pylist()[0], commission=148.53)], schema=rec.costs.schema),
+        daily_positions=pa.Table.from_pylist(pos, schema=TABLE_SCHEMAS["daily_positions"]),
         equity=pa.Table.from_pylist(eq, schema=TABLE_SCHEMAS["equity"]),
         bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
         snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
@@ -1536,11 +1544,11 @@ def test_zero_funding_clock_cannot_hide_liquidation(tmp_path: Path) -> None:
         market_db=env["db_path"], data_bindings=env["bindings"],
         options=ImportVerificationOptions(
             initial_capital=1_000, valuation_price_source="mark_price", allow_close_liquidation=True,
-            margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+            margin_mode="cross", leverage=8, margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
             liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[1],
         ),
     )
-    assert not result.ok and "liquidation" in (result.error or "").lower()
+    assert not result.ok and "Missing required cross liquidation" in (result.error or ""), result.error
 
 
 def test_overlapping_mark_extrema_cannot_predate_entry(tmp_path: Path) -> None:
@@ -3715,3 +3723,205 @@ def test_i5_midnight_recovery_prefix_uses_previous_session_mark(
     assert result.reconciliation_summary.missing_reference_rows == 1
     row = result.reconciliation_table.loc[lambda table: table.instrument_id == other].iloc[0]
     assert (row.equity, row.actual_weight) == pytest.approx((expected, .3))
+
+
+@pytest.mark.parametrize("case,mode,leverage,signals,expected,equity", [
+    ("late_pre_open", "isolated", 1, [(8, 1.)], [("BUY", 10.)], 1000.),
+    ("late_pre_open", "cross", 8, [(8, 1.)], [("BUY", 80.)], 1000.),
+    ("late_pre_add_range", "isolated", 1, [(0, .083), (8, .99)], [("BUY", 1.), ("BUY", 9.)], 1020.),
+    ("overlap_safe", "isolated", 1, [(8, 1.)], [("BUY", 10.)], 1000.),
+    ("overlap_breach", "isolated", 1, [(8, 1.)], [("BUY", 10.), ("SELL", 10.)], 796.),
+    ("funding", "isolated", 1, [(8, 1.)], [("BUY", 10.), ("SELL", 10.)], 935.),
+    ("funding", "cross", 8, [(8, 1.)], [("BUY", 80.), ("SELL", 80.)], 320.),
+])
+def test_delayed_mark_exposure(tmp_path, case, mode, leverage, signals, expected, equity):
+    bars = _bars_4h(_C, [_S0], 100.)
+    marks = _mark_4h(_C, [_S0], lambda *_: (100.,) * 3)
+    late = _ts(f"{_S0}T09:00:00Z")
+    funding = None
+    if case == "late_pre_add_range":
+        bars[0].update(open=80., low=80., high=80., close=80.)
+        marks[0].update(mark_open=80., mark_high=80., mark_low=80., mark_close=80.)
+        marks[1].update(mark_low=80., available_at_utc=late)
+    elif case == "late_pre_open":
+        del marks[1]
+        marks[0].update(mark_low=80., mark_close=80., available_at_utc=late)
+    elif case.startswith("overlap"):
+        marks[1].update(mark_low=70., mark_close=80. if case == "overlap_breach" else 100.,
+                        end_utc=_ts(f"{_S0}T10:00:00Z"))
+    else:
+        late = _ts(f"{_S0}T13:00:00Z")
+        marks[1].update(mark_high=120., mark_close=120., available_at_utc=late)
+        funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=late, funding_rate=.06 if leverage == 1 else .08)])
+    for row in marks:
+        row.setdefault("available_at_utc", row["end_utc"])
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, h, w) for h, w in signals], days=(_S0,), bars=bars,
+        marks=pd.DataFrame(marks), funding=funding, rules=_perp_rules(fill_kind="bar_open", fee_rate=0, settlement_hours=[1]),
+        cfg=CryptoPerpConfig(initial_capital=1000, margin_mode=mode, leverage=leverage),
+    )
+
+    def verify(path):
+        return import_execution_record(
+            path, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
+            market_db=env["db_path"], data_bindings=env["bindings"],
+            options=ImportVerificationOptions(
+                initial_capital=1000, leverage=leverage, fill_model="bar_open", valuation_price_source="mark_price",
+                margin_mode=mode, margin_rates={_C: .1}, maintenance_margin_rates={_C: .05},
+                allow_close_liquidation=True, liquidation_fee_rate=.005, funding_settlement_hours=[1],
+            ),
+        )
+
+    fills = rec.fills.to_pylist()
+    if case.startswith("late_pre"):
+        # Replay the balanced legacy record independently of the engine's decision.
+        buys = [f for f in fills if f["side"] == "BUY"]
+        qty = sum(f["qty"] for f in buys)
+        px = 80. if case == "late_pre_open" else 100.
+        fee = .005 * qty * px
+        pnl = sum(f["qty"] * (px - f["price"]) for f in buys) - fee
+        legacy = write_execution_record(
+            tmp_path / "legacy",
+            fills=pa.Table.from_pylist(buys + [dict(buys[0], fill_id="liq-close-000003", fill_kind="liquidation_close",
+                                                    timestamp_utc=late, side="SELL", qty=qty, price=px)], schema=rec.fills.schema),
+            daily_positions=pa.Table.from_pylist([dict(rec.daily_positions.to_pylist()[0], qty=0.)], schema=rec.daily_positions.schema),
+            equity=pa.Table.from_pylist([dict(rec.equity.to_pylist()[0], equity=1000 + pnl, pnl=pnl)], schema=rec.equity.schema),
+            costs=rec.costs, cashflows=pa.Table.from_pylist([dict(
+                cashflow_id="cf-liq-000001", timestamp_utc=late, session_date=_S0, instrument_id=_C, venue="BINANCE",
+                kind="liquidation", amount=-fee, currency="USDT", fx_rate_to_base=1.,
+            )], schema=TABLE_SCHEMAS["cashflows"]),
+            bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+            backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+        )
+        bad = verify(legacy)
+        assert not bad.ok and bad.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value, (bad.error, fills, pnl)
+        assert "liquidation" in bad.error.lower()
+    assert [(f["side"], f["qty"]) for f in fills] == expected
+    assert rec.daily_positions["qty"].to_pylist() == [sum(q if side == "BUY" else -q for side, q in expected)]
+    assert rec.equity["equity"].to_pylist() == pytest.approx([equity])
+    assert run.diagnostics["liquidation_count"] == int(expected[-1][0] == "SELL")
+    if case == "funding":
+        assert rec.cashflows["amount"].to_pylist() == pytest.approx([-60., -5.] if leverage == 1 else [-640., -40.])
+        assert (fills[-1]["timestamp_utc"], fills[-1]["price"]) == (late, 100.)
+    if case == "overlap_breach":
+        assert fills[-1]["price"] == 80.
+    result = verify(run.record_dir)
+    assert result.ok, result.error
+
+
+@pytest.mark.parametrize("future", [None, 100., 1.])
+def test_delayed_mark_cross_prefix(tmp_path, future):
+    alt = "ETHUSDT.BINANCE"
+    days = [_S0] if future is None else [_S0, _S1]
+    marks = _mark_4h(_C, days, lambda s, h: (100. if s == _S0 else future,) * 3)
+    del marks[1]
+    t = _ts(f"{_S0}T09:00:00Z")
+    marks[0].update(mark_low=50., mark_close=50., available_at_utc=t)
+    marks.extend(_mark_4h(alt, days, lambda *_: (100.,) * 3))
+    for row in marks:
+        row.setdefault("available_at_utc", row["end_utc"])
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 8, .5, c) for c in (_C, alt)], days=tuple(days),
+        bars=_bars_4h(_C, days, 100.) + _bars_4h(alt, days, 100.), specs={c: {"qty_step": 1.} for c in (_C, alt)},
+        marks=pd.DataFrame(marks), funding=pd.DataFrame([dict(instrument_id=alt, timestamp_utc=t, funding_rate=.01)]),
+        rules=_perp_rules(fee_rate=0, settlement_hours=[1]), cfg=CryptoPerpConfig(initial_capital=1000, margin_mode="cross", leverage=8),
+    )
+    assert rec.equity["equity"][0].as_py() == 960.
+    assert [(r["instrument_id"], r["qty"]) for r in rec.daily_positions.to_pylist() if r["session_date"] == _S0] == [(_C, 40.), (alt, 40.)]
+    assert [(r["kind"], r["amount"]) for r in rec.cashflows.to_pylist() if r["session_date"] == _S0] == [("funding", -40.)]
+    assert run.diagnostics["liquidation_count"] == (2 if future == 1. else 0)
+    result = import_execution_record(
+        run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
+        market_db=env["db_path"], data_bindings=env["bindings"],
+        options=ImportVerificationOptions(
+            initial_capital=1000, leverage=8, fill_model="bar_open", valuation_price_source="mark_price",
+            margin_mode="cross", maintenance_margin_rates={_C: .05, alt: .05},
+            allow_close_liquidation=True, liquidation_fee_rate=.005, funding_settlement_hours=[1],
+        ),
+    )
+    assert result.ok, result.error
+
+
+@pytest.mark.parametrize("point,rate,equity", [(99., .06, 9925.65), (90., None, 9895.50)])
+def test_midnight_point_mark_liquidates_after_bar_close_entry(tmp_path, point, rate, equity):
+    t = _ts(f"{_S1}T00:00:00Z")
+    marks = pd.DataFrame(_mark_4h(_C, [_S0, _S1], lambda *_: (100.,) * 3))
+    marks.loc[marks["timestamp_utc"] == t, "mark_close"] = point
+    marks = marks[["instrument_id", "timestamp_utc", "mark_close"]]
+    funding = None if rate is None else pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, funding_rate=rate)])
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 20, .1)], marks=marks, funding=funding,
+        rules=_perp_rules(fill_kind="bar_close", fee_rate=0, settlement_hours=[8]),
+        cfg=CryptoPerpConfig(initial_capital=10000, margin_mode="isolated"),
+    )
+    assert rec.fills["timestamp_utc"].to_pylist() == [t, t]
+    assert rec.fills["price"].to_pylist() == [100., point]
+    assert rec.equity["equity"].to_pylist() == pytest.approx([10000., equity])
+    assert rec.cashflows["amount"].to_pylist() == pytest.approx([-4.5] if rate is None else [-59.4, -4.95])
+    kwargs = dict(
+        signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10000, fill_model="bar_close", valuation_price_source="mark_price",
+            allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: .1},
+            maintenance_margin_rates={_C: .05}, liquidation_fee_rate=.005,
+            carry_model_kind="none" if rate is None else "funding_rate", funding_settlement_hours=[8],
+        ),
+    )
+    result = import_execution_record(run.record_dir, **kwargs)
+    assert result.ok, result.error
+    assert result.fill_session_dates == {"f-000001": _S0, "liq-close-000002": _S1}
+    if rate is not None:
+        # The old engine waited until 04:00 and closed at 100. All five tables balance.
+        fills, flows, daily = rec.fills.to_pylist(), rec.cashflows.to_pylist(), rec.equity.to_pylist()
+        later = t + pd.Timedelta(hours=4)
+        fills[-1].update(timestamp_utc=later, price=100.)
+        flows[-1].update(timestamp_utc=later, amount=-5.)
+        daily[-1].update(equity=9935.60, pnl=-64.40)
+        delayed = write_execution_record(
+            tmp_path / "delayed", fills=pa.Table.from_pylist(fills, schema=rec.fills.schema),
+            costs=rec.costs, daily_positions=rec.daily_positions,
+            cashflows=pa.Table.from_pylist(flows, schema=rec.cashflows.schema),
+            equity=pa.Table.from_pylist(daily, schema=rec.equity.schema),
+            bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+            backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+        )
+        bad = import_execution_record(delayed, **kwargs)
+        assert not bad.ok and "Missing required isolated liquidation" in bad.error, bad.error
+
+
+@pytest.mark.parametrize("price_eps,accepted", [(1e-5, True), (1e-8, False)])
+def test_mark_liquidation_import_honors_price_eps(tmp_path, price_eps, accepted):
+    bars = _bars_4h(_C, [_S0], 100.)
+    if not accepted:
+        # Match the trade close exactly so only the ledger can catch the mark mismatch.
+        bars[2].update(low=80., close=80. + 1e-7)
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: ((80. if h == 8 else 100.),) * 3))
+    env, _, rec = _replay(
+        tmp_path, [_signal(_S0, 8, 1.)], days=(_S0,), marks=marks, bars=bars,
+        rules=_perp_rules(fill_kind="bar_open", fee_rate=0),
+        cfg=CryptoPerpConfig(initial_capital=1000, margin_mode="isolated", liquidation_fee_rate=0.),
+    )
+    rows = rec.fills.to_pylist()
+    rows[-1]["price"] += 1e-7
+    path = write_execution_record(
+        tmp_path / "rounded", fills=pa.Table.from_pylist(rows, schema=rec.fills.schema),
+        costs=rec.costs, cashflows=rec.cashflows, daily_positions=rec.daily_positions, equity=rec.equity,
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    result = import_execution_record(
+        path, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(initial_capital=1000, fill_model="bar_open",
+            valuation_price_source="mark_price", allow_close_liquidation=True, margin_mode="isolated",
+            margin_rates={_C: .1}, maintenance_margin_rates={_C: .05}, liquidation_fee_rate=0.,
+            price_eps=price_eps, equity_atol=1e-5),
+    )
+    assert result.ok is accepted, result.error
+    if not accepted:
+        assert result.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
+        assert "no matching exposure-valid close" in result.error
