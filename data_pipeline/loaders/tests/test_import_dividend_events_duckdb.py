@@ -1,6 +1,6 @@
 """Synthetic cross-snapshot dividend imports and disclosure-date cutoffs."""
 import csv
-from datetime import date
+from datetime import date, timedelta
 import hashlib
 import sys
 
@@ -60,7 +60,7 @@ def query(conn, sql):
 def test_history_prefix_invariance(db, conn, future):
     original = [dict(EVENT, stock_code=f"S{i:02}", bonus_amount_rmb=i + 1.0) for i in range(20)]
     load(db, *original)
-    prefix = {day: read(conn, day).frame for day in (T0, T1)}
+    prefix = {day: read(conn, day).frame for day in (T0 + timedelta(days=1), T1)}
     assert prefix[T1].bonus_amount_rmb.tolist() == list(range(1, 21))
 
     load(db, *(dict(row, implementation_pub_date=T2, bonus_amount_rmb=future + i)
@@ -69,7 +69,7 @@ def test_history_prefix_invariance(db, conn, future):
         after = read(conn, day).frame
         pd.testing.assert_frame_equal(before, after, check_exact=True)
         assert after.groupby(after.report_date.dt.year).bonus_amount_rmb.sum().to_dict() == {2025: 210}
-    result = read(conn, T2)
+    result = read(conn, T2 + timedelta(days=1))
     assert (result.source_table, result.history_coverage) == ("dividend_events_history", "recorded_versions")
     assert result.frame.bonus_amount_rmb.tolist() == [future + i for i in range(20)]
     assert result.frame.stock_code.is_unique
@@ -170,7 +170,7 @@ def test_migrated_snapshot_matches_fresh_import(db, conn, split):
         assert query(conn, snapshot) == query(fresh, snapshot) == [(1.0, None)]
         history = "SELECT * FROM dividend_events_history ORDER BY version_key"
         assert query(conn, history) == query(fresh, history)
-        for day, amount in [(T1, 1.0), (T2, 0.0)]:
+        for day, amount in [(T1, 1.0), (T2 + timedelta(days=1), 0.0)]:
             actual = read(conn, day).frame
             assert actual.bonus_amount_rmb.tolist() == [amount]
             pd.testing.assert_frame_equal(actual, read(fresh, day).frame, check_exact=True)
@@ -214,15 +214,18 @@ def test_cancellation_and_snapshot_order(db, monkeypatch):
         assert query(conn, "SELECT source_record_id FROM dividend_events_history ORDER BY 1") == [(99,), (101,)]
         assert query(conn, "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events") == [(1.5, None)]
         assert read(conn, T1).frame.bonus_amount_rmb.tolist() == [1.5]
-        assert read(conn, T2).frame.bonus_amount_rmb.tolist() == [0.0]
+        assert read(conn, T2 + timedelta(days=1)).frame.bonus_amount_rmb.tolist() == [0.0]
 
 
 def test_cancellation_clock_and_tie_break(db, conn):
     load(db, REVISION, dict(EVENT, bonus_cancel_pub_date=T2, bonus_amount_rmb=0),
          dict(EVENT, stock_code="B", implementation_pub_date=None, bonus_cancel_pub_date=T2),
          dict(EVENT, stock_code="C", implementation_pub_date=T2, bonus_cancel_pub_date=T0))
-    assert read(conn, T1).frame.empty
-    visible = read(conn, T2).frame
+    # C disclosed its cancellation first. The implementation is still private.
+    early = read(conn, T1).frame
+    assert early.stock_code.tolist() == ["C"]
+    assert early.implementation_pub_date.isna().all()
+    visible = read(conn, T2 + timedelta(days=1)).frame
     assert visible.stock_code.tolist() == ["B", "C", "S00"]
     assert visible.bonus_amount_rmb.tolist() == [1, 1, 0]
     assert visible.effective_pub_date.dt.date.tolist() == [T2] * 3
@@ -261,3 +264,57 @@ def test_snapshot_fallback_with_history_in_another_catalog(conn, setup, namespac
     result = read(conn, T1)
     assert (result.source_table, result.history_coverage) == ("dividend_events", "snapshot_fallback")
     assert result.frame.bonus_amount_rmb.tolist() == [1.0]
+
+
+@pytest.mark.parametrize("with_ex", [False, True])
+def test_proposal_stages_and_cancellation(db, conn, with_ex):
+    proposal = dict(EVENT, implementation_pub_date=None, board_plan_pub_date=T0,
+                    shareholders_plan_pub_date=None, board_plan_bonusnote="first")
+    if not with_ex:
+        del proposal["a_ex_dividend_date"]
+    load(db, proposal)
+    assert read(conn, T0).frame.empty
+    prefix = read(conn, T0 + timedelta(days=1)).frame
+    assert prefix.bonus_amount_rmb.tolist() == [1]
+    proposal.setdefault("a_ex_dividend_date", None)
+    approved = dict(proposal, shareholders_plan_pub_date=T1, bonus_amount_rmb=2)
+    paid = dict(approved, a_ex_dividend_date=EVENT["a_ex_dividend_date"],
+                implementation_pub_date=T2, bonus_amount_rmb=3)
+    cancel = T2 + timedelta(days=2)
+    load(db, approved, paid, dict(paid, bonus_cancel_pub_date=cancel, bonus_amount_rmb=0))
+    pd.testing.assert_frame_equal(read(conn, T1).frame, prefix, check_exact=True)
+    for day, amount, disclosed in [(T2, 2, T1), (cancel, 3, T2), (cancel + timedelta(days=1), 0, cancel)]:
+        row = read(conn, day).frame
+        assert row.bonus_amount_rmb.tolist() == [amount]
+        assert row.effective_pub_date.dt.date.tolist() == [disclosed]
+        assert row.bonus_cancel_pub_date.notna().tolist() == [day > cancel]
+
+
+@pytest.mark.parametrize("change", [dict(board_plan_bonusnote="updated"), dict(bonus_ratio_rmb=5)])
+def test_proposal_payloads_do_not_collide(db, conn, change):
+    first = dict(REVISION, board_plan_pub_date=T0, board_plan_bonusnote="first")
+    second = dict(first, source_record_id=102, **change)
+    load(db, first, second)
+    assert query(conn, "SELECT count(DISTINCT version_key) FROM dividend_events_history") == [(2,)]
+    visible = read(conn, T1).frame
+    assert visible.effective_pub_date.dt.date.tolist() == [T0]
+    assert visible.implementation_pub_date.isna().all()
+    assert visible[next(iter(change))].tolist() == list(change.values())
+
+
+def test_legacy_proposal_key_preserves_backfill(db, conn):
+    seed_snapshot(conn)
+    conn.execute("UPDATE dividend_events SET board_plan_pub_date = DATE '2026-01-01'")
+    conn.execute(get_table_ddl("dividend_events_history"))
+    old = hashlib.sha256(b'["S00","2025-12-31","2026-02-01","2026-01-05",null]').hexdigest()
+    conn.execute("INSERT INTO dividend_events_history SELECT *, NULL, ? FROM dividend_events", [old])
+    conn.execute("CREATE SCHEMA IF NOT EXISTS meta")
+    conn.execute("CREATE TABLE meta.dividend_snapshot_backfill (version_key VARCHAR PRIMARY KEY)")
+    conn.execute("INSERT INTO meta.dividend_snapshot_backfill VALUES (?)", [old])
+    row = dict(EVENT, board_plan_pub_date="2026-01-01")
+    load(db, row)
+    load(db, dict(row, source_record_id=200))
+    assert query(conn, "SELECT source_record_id FROM dividend_events_history") == [(100,)]
+    assert query(conn, "SELECT count(*) FROM dividend_events_history "
+                       "JOIN meta.dividend_snapshot_backfill USING(version_key)") == [(1,)]
+    assert read(conn, T1).history_coverage == "legacy_history_gap"

@@ -20,11 +20,20 @@ from data_pipeline.loaders.schema_registry import DIVIDEND_COLUMNS, get_table_dd
 
 _COLUMNS = ", ".join(DIVIDEND_COLUMNS)
 _EVENT = "stock_code, report_date, a_ex_dividend_date"
-_VERSION_KEY = """
+_LEGACY_KEY = """
     sha256(to_json([stock_code, strftime(report_date, '%Y-%m-%d'),
                     strftime(a_ex_dividend_date, '%Y-%m-%d'),
                     strftime(implementation_pub_date, '%Y-%m-%d'),
                     strftime(bonus_cancel_pub_date, '%Y-%m-%d')]))
+"""
+_VERSION_KEY = f"""
+    CASE WHEN board_plan_pub_date IS NULL AND shareholders_plan_pub_date IS NULL
+              AND board_plan_bonusnote IS NULL AND shareholders_plan_bonusnote IS NULL
+         THEN {_LEGACY_KEY}
+         ELSE sha256(to_json(row({_LEGACY_KEY}, board_plan_pub_date, board_plan_bonusnote,
+                                 shareholders_plan_pub_date, shareholders_plan_bonusnote,
+                                 bonus_ratio_rmb, dividend_ratio, transfer_ratio, bonus_amount_rmb)))
+    END
 """
 _LEGACY_MISSING = (
     "board_plan_pub_date", "board_plan_bonusnote", "shareholders_plan_pub_date",
@@ -44,6 +53,22 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
     # CSV versions can also lack IDs. Only snapshot copies qualify for later repair.
     con.execute("CREATE SCHEMA IF NOT EXISTS meta")
     con.execute("CREATE TABLE IF NOT EXISTS meta.dividend_snapshot_backfill (version_key VARCHAR PRIMARY KEY)")
+    con.execute("CREATE TABLE IF NOT EXISTS meta.dividend_plan_migration (legacy_history_gap BOOLEAN)")
+    if not con.execute("SELECT 1 FROM meta.dividend_plan_migration").fetchone():
+        con.execute("""
+            INSERT INTO meta.dividend_plan_migration
+            SELECT EXISTS (FROM dividend_events_history) OR EXISTS (FROM dividend_events)
+        """)
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE _div_rekey AS
+            SELECT version_key, {_VERSION_KEY} AS new_key FROM dividend_events_history
+            WHERE version_key <> {_VERSION_KEY}
+        """)
+        for table in ("dividend_events_history", "meta.dividend_snapshot_backfill"):
+            con.execute(f"""
+                UPDATE {table} AS t SET version_key = r.new_key
+                FROM _div_rekey r WHERE r.version_key = t.version_key
+            """)
     if not con.execute("SELECT 1 FROM dividend_events_history LIMIT 1").fetchone():
         con.execute(f"""
             INSERT INTO dividend_events_history BY NAME
@@ -62,7 +87,7 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
         CREATE OR REPLACE TEMP TABLE _div_raw AS
         SELECT * FROM read_csv_auto(?, header=true, union_by_name=true)
     """, [str(csv_path)])
-    for name in (*_LEGACY_MISSING, "source_record_id"):
+    for name in (*_LEGACY_MISSING, "a_ex_dividend_date", "implementation_pub_date", "source_record_id"):
         con.execute(f"ALTER TABLE _div_raw ADD COLUMN IF NOT EXISTS {name} VARCHAR")
 
     # Group by the entire normalized payload (including NULLs), never by source ID.
@@ -74,7 +99,9 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
         )
         SELECT {_COLUMNS}, max(source_record_id) AS source_record_id, {_VERSION_KEY} AS version_key
         FROM normalized
-        WHERE stock_code IS NOT NULL AND report_date IS NOT NULL AND a_ex_dividend_date IS NOT NULL
+        WHERE stock_code IS NOT NULL AND report_date IS NOT NULL
+          AND (a_ex_dividend_date IS NOT NULL OR board_plan_pub_date IS NOT NULL
+               OR shareholders_plan_pub_date IS NOT NULL OR bonus_cancel_pub_date IS NOT NULL)
         GROUP BY ALL
     """)
 

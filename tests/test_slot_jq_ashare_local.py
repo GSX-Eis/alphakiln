@@ -1547,3 +1547,37 @@ def test_bar_grid_reentry_session_rolling_and_daily_frame_i4():
         assert pd.isna(daily_wide.loc[pd.Timestamp('2026-01-07'), 'A'])
         rolled_daily = daily_wide.rolling(2, min_periods=2).mean()
         assert pd.isna(rolled_daily.loc[pd.Timestamp('2026-01-08'), 'A'])
+
+
+@pytest.mark.parametrize('kind,publication,next_session', [
+    ('financials', '2022-04-29', '2022-05-05'),
+    ('dividends', '2022-06-02', '2022-06-03'),
+])
+def test_quality_date_visible_next_session(kind, publication, next_session):
+    from utils.jq_ashare_local.aux_features import _quality_features_for_stock
+
+    fin = _build_quarterly_financials()
+    div = pd.DataFrame({
+        'report_date': pd.to_datetime(['2019-12-31', '2020-12-31', '2021-12-31']),
+        'announcement_date': pd.to_datetime(['2020-04-10', '2021-04-10', '2022-04-10']),
+        'bonus_amount_rmb': 0.005, 'comparable_dps': 0.1,
+    })
+    if kind == 'financials':
+        fin.loc[fin.end_date.eq('2021-12-31'), 'pub_date'] = pd.Timestamp(publication)
+    else:
+        div.loc[2, 'announcement_date'] = pd.Timestamp(publication)
+    val = pd.DataFrame({'date': [pd.Timestamp('2022-04-01')], 'market_cap': [10.]})
+    assert _quality_features_for_stock(pd.Timestamp(publication), fin, div, val, None) is None
+    assert _quality_features_for_stock(pd.Timestamp(next_session), fin, div, val, None)['dividend_years'] == 3
+
+
+def test_dividend_internal_interval_is_not_a_feature(connection):
+    from utils.jq_ashare_local.aux_features import AShareAuxFeatures
+
+    connection.execute("""CREATE TABLE dividend_events AS SELECT 'A' stock_code,
+        DATE '2026-01-05' board_plan_pub_date, DATE '2026-01-07' implementation_pub_date,
+        DATE '2026-01-08' a_ex_dividend_date""")
+    grid = pd.DataFrame({'instrument_id': 'A', 'session_id': DATES,
+                         'timestamp_utc': pd.to_datetime(list(DATES), utc=True)})
+    with pytest.raises(ValueError, match='next_pub_date'):
+        AShareAuxFeatures(connection, None).read_aux_features(grid, features=['dividend_events.next_pub_date'])
