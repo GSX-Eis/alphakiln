@@ -1906,3 +1906,22 @@ def test_published_sql_precision_and_override(kind, value, expected):
     actual = compute_pit_available_at_utc(values.pub_date, clock_kind='published', column_type=kind,
                                           precise_utc=pd.Series([pd.NaT, override]))
     assert actual.tolist() == [pd.Timestamp(f'2024-04-20T{expected}Z'), override]
+
+
+@pytest.mark.parametrize("published", ["2024-04-20T14:30:00.123+08", "2024-04-20T01:30:00.123-05"])
+def test_published_varchar_fractional_seconds_with_hour_offset(base_calendar, published):
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    stamp = pd.Timestamp("2024-04-20T06:30:00.123Z")
+    grid = pd.DataFrame({"instrument_id": ["A"], "session_id": ["2024-04-20"],
+                         "timestamp_utc": [stamp]})
+    feature = "fundamental_income_events.net_profit"
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute("CREATE TABLE fundamental_income_events "
+                     "(instrument_id VARCHAR, pub_date VARCHAR, net_profit DOUBLE)")
+        conn.execute("INSERT INTO fundamental_income_events VALUES (?, ?, ?)",
+                     ["A", published, 7.0])
+        actual = CnEquityAuxFeatures(conn, base_calendar).read_aux_features(
+            grid, features=[feature])
+    assert actual["available_at_utc"].tolist() == [stamp]
+    assert actual[feature].tolist() == [7.0]
