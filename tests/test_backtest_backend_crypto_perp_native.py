@@ -4043,16 +4043,43 @@ def test_nere3424_perp_rule_margins(tmp_path, monkeypatch, capsys, overrides, se
         "futures_execution": {"execution_mode": "futures_contract", "lot_rounding": "floor",
                               "insufficient_margin_policy": "clip", "liquidation_policy": "liquidate"},
     }}))
-    for i in range(1 if conflict else 2):
-        rc = harness_cli.main(["backtest", "--bundle", str(env["signal_dir"]), "--config", str(cfg),
-                               "--output-root", str(tmp_path / "out"), "--run-id", f"run{i}"])
+    args = ["backtest", "--bundle", str(env["signal_dir"]), "--config", str(cfg),
+            "--output-root", str(tmp_path / "out")]
+    runs = ("dry", "first") if conflict else ("dry", "first", "repeat")
+    for run_id in runs:
+        flags = ["--dry-run"] if run_id == "dry" else []
+        rc = harness_cli.main([*args, "--run-id", run_id, *flags])
         data = json.loads(capsys.readouterr().out)
         if conflict:
-            assert rc == 2 and f"futures_execution.{conflict}" in data["error"]["message"]
+            assert rc == 2 and not data["ok"] and f"futures_execution.{conflict}" in data["error"]["message"]
             assert (other if second_rule else _C) in data["error"]["message"]
+        elif run_id == "dry":
+            assert rc == 0 and data["ok"] and data["command"]["mode"] == "dry-run"
         else:
             assert rc == 0, data.get("error")
-            assert data["metrics"]["reused"] is bool(i)
-            if i:
+            assert data["metrics"]["reused"] is (run_id == "repeat")
+            if run_id == "first":
+                key = data["metrics"]["run_key"]
+            else:
                 assert data["metrics"]["run_key"] == key
-            key = data["metrics"]["run_key"]
+
+
+@pytest.mark.parametrize("field,value", [("margin_rate", .2), ("maintenance_margin_rate", .02)])
+def test_nere3424_dry_run_rejects_rule_margin_conflict(tmp_path, monkeypatch, capsys, field, value):
+    env = _build_crypto_env(
+        tmp_path / "db", bars_rows=_bars_4h(_C, [_S0], 100),
+        signal_rows=[_signal(_S0, 0, .1)], specs={_C: {"qty_step": 1}},
+        mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100,) * 3)),
+        write_aux_to_db=True, end=_S0,
+    )
+    monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: env["slot"])
+    rules, cfg = tmp_path / "rules.json", tmp_path / "config.json"
+    rules.write_text(json.dumps({**_perp_rule_data(fee_rate=0), "carry_model": {"kind": "none"}}))
+    cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules), "futures_execution": {field: value}}}))
+    rc = harness_cli.main([
+        "backtest", "--backend", "crypto_perp_native", "--bundle", str(env["signal_dir"]),
+        "--config", str(cfg), "--output-root", str(tmp_path / "out"), "--dry-run",
+    ])
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 2 and not data["ok"] and f"futures_execution.{field}" in data["error"]["message"]

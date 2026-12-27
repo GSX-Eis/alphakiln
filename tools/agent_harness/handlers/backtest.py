@@ -268,6 +268,12 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             if preflight_err is not None:
                 return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, preflight_err)
         if args.dry_run:
+            if backend_id == BackendId.CRYPTO_PERP_NATIVE and explicit_ruleset is not None and has_margin_override:
+                specs = load_contract_specs(sig_instruments, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
+                _bt_cfg._validate_crypto_perp_margins(
+                    futures_cfg, explicit_ruleset, sig_instruments, slot=resolved_slot,
+                    explicit_margin_rate=explicit_margin_rate, contract_specs=specs,
+                )
             return _bt_diag._complete_result_anchored(runner._success_result(
                 action="backtest", mode="dry-run", output_dir=output_dir, run_id=args.run_id, command=cmd, started_at=started_at,
                 artifacts=artifacts, backend=backend_id.value, backend_version=None,
