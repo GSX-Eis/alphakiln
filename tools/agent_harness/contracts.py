@@ -232,6 +232,7 @@ class VerifyFactorCausalityInput(_HarnessContract):
     slot_execution_mode: Literal["auto", "vectorized", "incremental", "pit_replay"] | None = None
     n_truncations: int = 3
     n_pit_samples: int = 5
+    no_cache: bool = False
     seed: int = 42
     on_failure: Literal["reject", "fallback"] = "reject"
 

@@ -1995,3 +1995,118 @@ def test_observed_panel_outside_calendar_fails_closed(oob_side: str) -> None:
         f, raw_aux, n_truncations=2, rng=np.random.default_rng(1), pit_enabled=False, pit_factor_col="factor"
     )
     assert ctx["cutoffs"] == list(pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]))
+
+
+def test_cli_no_cache_evidence(tmp_path, monkeypatch, capsys):
+    _, slot_json = _build_dense_declarative_slot(tmp_path / "slot_env")
+    cache = tmp_path / "history"
+    cache.mkdir()
+    (cache / "old.json").write_text("{}")
+    monkeypatch.setenv("QUANT_CACHE_DIR", str(cache))
+    factor = _write_factor_module(tmp_path / "rolling.py", """
+class Rolling(FactorBase):
+    CAUSAL_VECTORIZED = True
+    def calculate_factor(self, data):
+        vals = self.session_rolling(data, "close", 3, min_periods=1, within_session=False)
+        return data[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)
+""")
+    proc = _run_cli_inprocess(
+        capsys, monkeypatch, "verify-factor-causality", "--no-cache", "--factor", str(factor),
+        "--slot", str(slot_json), "--frequency", "60min", "--start-date", "2026-01-05",
+        "--end-date", "2026-01-06", "--output-root", str(tmp_path / "out"),
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)["metrics"]["causal_gate"]
+    assert report["use_cache"] is report["cache_hit"] is False
+    assert report["effective_cache_paths"]
+    assert all(p["cache_enabled"] is p["cache_hit"] is False for p in report["effective_cache_paths"])
+    assert list(cache.iterdir()) == [cache / "old.json"]
+    assert (cache / "old.json").read_text() == "{}"
+    assert [c["cutoff"] for c in report["effective_pit_comparisons"]] == report["pit_sample_cutoffs"]
+    assert any(c["completed"] for c in report["effective_pit_comparisons"])
+
+
+@pytest.fixture(scope="module")
+def _cold_gate_evidence(tmp_path_factory, _managed_gate_env_mod):
+    root = tmp_path_factory.mktemp("evidence")
+    env = (*_managed_gate_env_mod[:3], root / "cache")
+    cls, _ = _write_and_load_factor(root / "cached.py", _factor_src())
+    cold, _ = _gate_call(cls, "cache", env)
+    assert cold.ok and cold.cache_hit is False
+    entry, = (env[3] / "causal_gate_v2").glob("*.json")
+    return cls, env, cold, entry
+
+
+def test_cache_evidence_replay_and_bypass(_cold_gate_evidence, monkeypatch):
+    src, env, cold, entry = _cold_gate_evidence
+    runs = _track_cold_gates(monkeypatch)
+    hot, factor = _gate_call(src, "cache", env)
+    assert hot.cache_hit is True and runs == [0]
+    assert hot.resolved_cache_dir == str(env[3])
+    assert factor._causal_gate_report == hot.to_dict()
+    assert any(p["cache_hit"] and p["cache_enabled"] for p in hot.effective_cache_paths)
+    assert hot.effective_truncation_comparisons == cold.effective_truncation_comparisons
+    assert hot.effective_pit_comparisons == cold.effective_pit_comparisons
+    assert hot.adjustment_policy == cold.adjustment_policy == "dynamic_pit"
+    assert hot.price_scale_invariant is cold.price_scale_invariant
+    before = entry.stat().st_mtime_ns
+    bypass, fac = _gate_call(src, "cache", env, use_cache=False)
+    assert runs == [1] and fac.cache_dir == str(env[3])
+    assert bypass.cache_hit is bypass.use_cache is False
+    assert entry.stat().st_mtime_ns == before
+    assert cold.semantic_summary() == hot.semantic_summary() == bypass.semantic_summary()
+    assert not {"use_cache", "cache_hit", "resolved_cache_dir", "effective_cache_paths"} & hot.semantic_summary().keys()
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "invalid_count"])
+def test_cache_evidence_compatibility(_cold_gate_evidence, tmp_path, legacy):
+    src, env, _, entry = _cold_gate_evidence
+    payload = json.loads(entry.read_text())
+    if legacy:
+        for key in ("use_cache", "cache_hit", "resolved_cache_dir", "effective_cache_paths",
+                    "effective_truncation_comparisons", "effective_pit_comparisons", "adjustment_policy"):
+            del payload["gate_result"][key]
+    else:
+        payload["gate_result"]["effective_truncation_comparisons"][0]["valid_finite_count"] = -1
+    target = tmp_path / "causal_gate_v2" / entry.name
+    target.parent.mkdir()
+    target.write_text(json.dumps(payload))
+    gate, _ = _gate_call(src, "cache", (*env[:3], tmp_path))
+    assert gate.resolved_cache_dir == str(tmp_path) and gate.cache_hit is legacy
+    if legacy:
+        assert gate.effective_pit_comparisons == gate.effective_truncation_comparisons == ()
+    else:
+        assert gate.effective_truncation_comparisons[0]["valid_finite_count"] > 0
+
+
+def test_no_cache_isolates_factor_and_restores_settings(tmp_path, _managed_gate_env_mod):
+    from utils.batch_shared_data import BatchSharedDataContext
+
+    dates, stocks, db_path, _ = _managed_gate_env_mod
+    shared = BatchSharedDataContext()
+
+    class F(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            assert self.cache_dir is None and self._batch_shared_data is None
+            assert self._duckdb_adapter.use_cache is self.use_duckdb_cache is False
+            return self._fetch_raw_data(["close"], table_name="price_data")
+
+        def calculate_factor(self, data):
+            return data.pivot(index="date", columns="code", values="close")
+
+    factor_dir = tmp_path / "factor"
+    gate_dir = tmp_path / "gate"
+    f = F(None, "bypass", str(dates[0].date()), str(dates[-1].date()), stock_pool=stocks,
+          duckdb_path=str(db_path), cache_dir=str(factor_dir))
+    f._batch_shared_data = shared
+    try:
+        result = _vc(f, cache_dir=gate_dir, use_cache=False)
+        assert result.ok and result.resolved_cache_dir == str(gate_dir)
+        assert {p["path"] for p in result.effective_cache_paths} == {str(gate_dir), str(factor_dir)}
+        assert not gate_dir.exists() and not list(factor_dir.iterdir())
+        assert f.cache_dir == str(factor_dir) and f._batch_shared_data is shared
+        assert f._duckdb_adapter.use_cache is f.use_duckdb_cache is True
+    finally:
+        f.close()

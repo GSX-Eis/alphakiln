@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import copy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 from pathlib import Path
 import time
@@ -65,6 +65,9 @@ _KEY_OR_META_COLS = {
     "stock_code",
 }
 _SNAPSHOT_ATTRS = (
+    "cache_dir",
+    "use_duckdb_cache",
+    "_batch_shared_data",
     "last_raw_data",
     "last_slot_execution_mode",
     "last_performance_metrics",
@@ -117,13 +120,22 @@ class CausalGateResult:
     mismatched_samples: tuple[dict[str, Any], ...]
     elapsed_sec: float
     price_scale_invariant: bool | None = None
+    use_cache: bool = True
+    cache_hit: bool = False
+    resolved_cache_dir: str | None = None
+    effective_cache_paths: tuple[dict[str, Any], ...] = ()
+    effective_truncation_comparisons: tuple[dict[str, Any], ...] = ()
+    effective_pit_comparisons: tuple[dict[str, Any], ...] = ()
+    adjustment_policy: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["checks_performed"] = list(self.checks_performed)
         payload["truncation_cutoffs"] = list(self.truncation_cutoffs)
         payload["pit_sample_cutoffs"] = list(self.pit_sample_cutoffs)
-        payload["mismatched_samples"] = list(self.mismatched_samples)
+        for name in ("mismatched_samples", "effective_cache_paths", "effective_truncation_comparisons",
+                     "effective_pit_comparisons"):
+            payload[name] = list(payload[name])
         return payload
 
     def semantic_summary(self) -> dict[str, Any]:
@@ -215,7 +227,9 @@ def _mismatch_sample(
 
 def _compare_long_values(
     actual_df: pd.DataFrame, expected_df: pd.DataFrame, *, keys: list[str],
+    sampled_targets: pd.DataFrame | None = None,
     cutoff_label: str, check_type: str, rtol: float, atol: float, max_samples: int = 5,
+    counts: dict[str, int] | None = None,
 ) -> tuple[bool, float | None, int, list[dict[str, Any]]]:
     if actual_df.empty and expected_df.empty:
         return True, 0.0, 0, []
@@ -233,6 +247,15 @@ def _compare_long_values(
 
     exp_vals = pd.to_numeric(merged["_expected"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
     act_vals = pd.to_numeric(merged["_actual"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    if counts is not None:
+        finite = np.isfinite(exp_vals) & np.isfinite(act_vals)
+        if sampled_targets is None:
+            counts[cutoff_label] = int(finite.sum())
+        else:
+            # Replay is batched. Attribute matched keys to their actual availability time.
+            matched = merged.loc[finite, keys].merge(sampled_targets[[*keys, _AVAILABLE]], on=keys)
+            for ts, count in matched.groupby(_AVAILABLE).size().items():
+                counts[_format_ts(ts)] = int(count)
     passed, max_abs_diff, nan_mismatch_count, any_mismatch = _compare_value_arrays(exp_vals, act_vals, rtol=rtol, atol=atol)
     samples = [
         _mismatch_sample(check_type, cutoff_label, row[keys[1]], act_vals[idx], exp_vals[idx], keys[0], row[keys[0]])
@@ -254,6 +277,7 @@ def _panel_to_float_array(panel: pd.DataFrame) -> np.ndarray:
 def _compare_wide_panels(
     actual_panel: pd.DataFrame, expected_panel: pd.DataFrame, *,
     cutoff_label: str, check_type: str, rtol: float, atol: float, max_samples: int = 5,
+    counts: dict[str, int] | None = None,
 ) -> tuple[bool, float | None, int, list[dict[str, Any]]]:
     if actual_panel.empty and expected_panel.empty:
         return True, 0.0, 0, []
@@ -265,6 +289,8 @@ def _compare_wide_panels(
     if act_a.empty and exp_a.empty:
         return True, 0.0, 0, []
     exp_flat, act_flat = _panel_to_float_array(exp_a).ravel(), _panel_to_float_array(act_a).ravel()
+    if counts is not None:
+        counts[cutoff_label] = int(np.count_nonzero(np.isfinite(exp_flat) & np.isfinite(act_flat)))
     passed, max_abs_diff, nan_cnt, any_mismatch = _compare_value_arrays(exp_flat, act_flat, rtol=rtol, atol=atol)
     samples = [
         _mismatch_sample(check_type, cutoff_label, cols[c], act_flat[flat_idx], exp_flat[flat_idx], "date", dates[r])
@@ -1117,7 +1143,7 @@ def _run_interior_global_scale_checks(
     for d in pts[:3]:
         executed.append(d)
         _record_compare(
-            state, eval_raw_fn(d), eval_mut_fn(d), keys=keys, cutoff=d,
+            state, eval_raw_fn(d), eval_mut_fn(d), keys=keys, cutoff=d, interior_pit=True,
             check_type="global_factor_scale_probe", reason="lookahead_global_factor_scale_mismatch", rtol=rtol, atol=atol,
         )
         if state["reason"] is not None:
@@ -1884,6 +1910,7 @@ def _run_slot_pit_replay_check(
             calculate=True,
             read_slot_bars=pit_read_slot_bars,
         )
+        state["pit"].update({_format_ts(ts): 0 for ts in pit_cutoffs})
         checks.append("pit_replay_sample_comparison")
         full_slice = sampled_targets[_BAR_KEYS].merge(
             full_df, on=_BAR_KEYS, how="left", validate="one_to_one",
@@ -1894,6 +1921,7 @@ def _run_slot_pit_replay_check(
             keys=_BAR_KEYS,
             cutoff_label=",".join(_format_ts(ts) for ts in pit_cutoffs[:3]),
             check_type="pit_replay_sample_comparison",
+            sampled_targets=sampled_targets, counts=state["pit"],
             rtol=rtol,
             atol=atol,
         )
@@ -1906,6 +1934,7 @@ def _run_slot_pit_replay_check(
     except NotImplementedError:
         if candidate_mode != "incremental":
             raise
+        state["pit"].update({_format_ts(ts): "incremental_only" for ts in pit_cutoffs})
         checks.append("pit_replay_skipped_incremental_only")
 
 
@@ -2123,6 +2152,7 @@ def _run_slot_i7_probe(
 def _verify_slot_factor(
     factor: Any,
     *,
+    state: dict[str, Any],
     candidate_mode: str,
     bar_grid: bool,
     n_truncations: int,
@@ -2234,7 +2264,6 @@ def _verify_slot_factor(
     pit_cutoffs = _select_cutoffs(cutoffs, n_pit_samples, rng, priority=trunc_priority)
 
     checks: list[str] = ["random_time_truncation"]
-    state: dict[str, Any] = {"diff": None, "nan": 0, "reason": None, "samples": []}
     _run_slot_truncation_checks(
         clock, runner_fn, full_df, trunc_cutoffs, trunc_0_df, pre_tau_0=pre_tau_0, state=state, rtol=rtol, atol=atol,
     )
@@ -2301,11 +2330,28 @@ def _verify_slot_factor(
     )
 
 
+def _comparison_rows(cutoffs: list[str], counts: dict[str, int | str]) -> tuple[dict[str, Any], ...]:
+    rows = []
+    for cutoff in cutoffs:
+        value = counts.get(cutoff, "not_compared")
+        count = value if isinstance(value, int) else 0
+        rows.append({
+            "cutoff": cutoff, "completed": count > 0, "valid_finite_count": count,
+            "skipped_reason": value if isinstance(value, str) else (None if count else "no_finite_pairs"),
+        })
+    return tuple(rows)
+
+
 def _record_compare(
     state: dict[str, Any], full_df: pd.DataFrame, trunc_df: pd.DataFrame, *,
     keys: list[str] | None, cutoff: pd.Timestamp, check_type: str, reason: str, rtol: float, atol: float,
+    interior_pit: bool = False,
 ) -> None:
     kw = {"cutoff_label": _format_ts(cutoff), "check_type": check_type, "rtol": rtol, "atol": atol}
+    if check_type == "random_time_truncation" or interior_pit:
+        counts = state["pit" if interior_pit else "truncation"]
+        counts[kw["cutoff_label"]] = 0
+        kw["counts"] = counts
     passed, diff, nan_cnt, samples = (
         _compare_wide_panels(full_df, trunc_df, **kw) if keys is None else _compare_long_values(full_df, trunc_df, keys=keys, **kw)
     )
@@ -2706,6 +2752,7 @@ def _run_dynamic_bar_truncation_checks(
         sub_raw, sub_df = sub_pair_0 if (idx == 0 and sub_pair_0 is not None) else _eval_bar_trunc(tau)
         full_inner = sub_raw[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="inner")
         if pit_enabled and _is_target_only_omission(full_df, full_inner, sub_df, "timestamp_utc", tau, key_avail=key_avail if use_slot_clock else None):
+            state["truncation"][_format_ts(tau)] = "missing_target"
             continue
         full_slice = sub_raw[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
         _record_compare(
@@ -2927,6 +2974,7 @@ def _run_dynamic_bar_i7_probe(
 def _verify_dynamic_bar_grid_factor(
     factor: Any,
     *,
+    state: dict[str, Any],
     n_truncations: int,
     n_pit_samples: int,
     rng: np.random.Generator,
@@ -2955,7 +3003,6 @@ def _verify_dynamic_bar_grid_factor(
     trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=trunc_priority)
     bar_ctx["pit_win"] = effective_pit_window(factor)
     checks = ["random_time_truncation"]
-    state: dict[str, Any] = {"diff": None, "nan": 0, "reason": None, "samples": []}
 
     def _eval_bar_win(
         win_raw: pd.DataFrame, as_of: pd.Timestamp | None,
@@ -3226,6 +3273,8 @@ def _run_panel_truncation_checks(
                 keys=None, cutoff=pre_tau, check_type="random_time_truncation",
                 reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol,
             )
+        else:
+            state["truncation"][_format_ts(pre_tau)] = "insufficient_warmup" if trunc_0[1].empty else "missing_target"
 
     for idx, tau in enumerate(ctx["trunc_cutoffs"]):
         if multi_session_pending and inferred_daily_realigned and pre_tau is not None and tau == pre_tau:
@@ -3236,10 +3285,12 @@ def _run_panel_truncation_checks(
             else _eval_panel_trunc_at(factor, raw, ctx, tau, pit_enabled=pit_enabled)
         )
         if pit_enabled and sub_out.empty and min_rows > 0 and adj_full is not None and sub_len < min_rows and len(adj_full) >= min_rows:
+            state["truncation"][_format_ts(tau)] = "insufficient_warmup"
             continue
         tau_idx = _ts_like_index(tau, full_panel.index) if not full_panel.empty else tau
         full_slice = full_panel.loc[full_panel.index <= tau_idx] if not full_panel.empty else full_panel
         if pit_enabled and _is_target_only_omission_wide(full_panel, full_slice, sub_out, tau):
+            state["truncation"][_format_ts(tau)] = "missing_target"
             continue
         _record_compare(
             state, full_slice, sub_out,
@@ -3977,6 +4028,7 @@ def _verify_panel_route_factor(
     factor: Any,
     chunk_spec: tuple[Any, Any, str, int] | None,
     *,
+    state: dict[str, Any],
     rebal_spec: dict[str, Any] | None = None,
     n_truncations: int,
     n_pit_samples: int,
@@ -4001,7 +4053,6 @@ def _verify_panel_route_factor(
     if len(ctx["cutoffs"]) < _MIN_OBSERVED_CUTOFFS:
         return _insufficient_observed_rejection()
     checks = ["random_time_truncation"]
-    state: dict[str, Any] = {"diff": None, "nan": 0, "reason": None, "samples": []}
 
     full_panel, early = _run_panel_truncation_checks(
         factor, raw, ctx, pit_enabled=pit_enabled, n_truncations=n_truncations,
@@ -4069,7 +4120,7 @@ def _verify_panel_route_factor(
 
 
 def _verify_panel_or_dynamic_bar_factor(
-    factor: Any, *, bar_grid: bool, n_truncations: int, n_pit_samples: int = 5, seed: int, rtol: float, atol: float,
+    factor: Any, *, state: dict[str, Any], bar_grid: bool, n_truncations: int, n_pit_samples: int = 5, seed: int, rtol: float, atol: float,
     requested_chunk_size: int | None = None,
     prepared_chunk_state_out: dict[str, Any] | None = None,
 ) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
@@ -4105,12 +4156,12 @@ def _verify_panel_or_dynamic_bar_factor(
 
     if bar_grid:
         return _verify_dynamic_bar_grid_factor(
-            factor, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rng=rng,
+            factor, state=state, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rng=rng,
             pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, rtol=rtol, atol=atol,
             bar_factor_frame=bar_factor_frame, price_adjusted_attr=PRICE_ADJUSTED_ATTR,
         )
     return _verify_panel_route_factor(
-        factor, chunk_spec, rebal_spec=rebal_spec, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rng=rng,
+        factor, chunk_spec, state=state, rebal_spec=rebal_spec, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rng=rng,
         pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, rtol=rtol, atol=atol,
         requested_chunk_size=requested_chunk_size, prepared_chunk_state_out=prepared_chunk_state_out,
         price_adjusted_attr=PRICE_ADJUSTED_ATTR,
@@ -4156,8 +4207,21 @@ def _apply_causal_gate_to_factor(
     return result
 
 
+def _cache_evidence(factor: Any, directory: str | Path | None, use_cache: bool, *,
+                    enabled: bool = False, hit: bool = False) -> dict[str, Any]:
+    gate_dir = str(Path(directory).resolve()) if directory else None
+    factor_dir = getattr(factor, "cache_dir", None)
+    paths = (
+        {"name": "causal_gate", "path": gate_dir, "cache_enabled": enabled, "cache_hit": hit},
+        {"name": "factor", "path": str(Path(factor_dir).resolve()) if factor_dir else None,
+         "cache_enabled": False, "cache_hit": False},
+    )
+    return dict(use_cache=use_cache, cache_hit=hit, resolved_cache_dir=gate_dir, effective_cache_paths=paths)
+
+
 def _build_short_circuit_gate_result(
     *,
+    diagnostics: dict[str, Any],
     factor_name: str,
     factor_class: str,
     requested_mode: str,
@@ -4176,6 +4240,7 @@ def _build_short_circuit_gate_result(
     failure_reason: str | None = None,
 ) -> CausalGateResult:
     return CausalGateResult(
+        **diagnostics,
         schema_version=CAUSAL_GATE_SCHEMA_VERSION,
         ok=ok,
         causal_passed=causal_passed,
@@ -4205,6 +4270,7 @@ def _build_short_circuit_gate_result(
 def _resolve_causal_gate_short_circuit(
     factor: Any,
     *,
+    diagnostics: dict[str, Any],
     factor_name: str,
     factor_class: str,
     requested: str,
@@ -4221,6 +4287,7 @@ def _resolve_causal_gate_short_circuit(
     on_failure: str,
 ) -> tuple[CausalGateResult | None, str]:
     common = {
+        "diagnostics": diagnostics,
         "factor_name": factor_name,
         "factor_class": factor_class,
         "requested_mode": requested,
@@ -4317,6 +4384,7 @@ def _try_load_cached_causal_gate(
     if hit is None:
         return None
     cached_result, cached_chunk_sizes = hit
+    cached_result = replace(cached_result, **_cache_evidence(factor, resolved_cache_dir, True, enabled=True, hit=True))
     if apply_to_factor:
         if cached_result.causal_passed and cached_chunk_sizes is not None:
             factor._verified_prepared_chunk_sizes = frozenset(cached_chunk_sizes)
@@ -4331,6 +4399,8 @@ def _try_load_cached_causal_gate(
 def _execute_causal_gate_verification(
     factor: Any,
     *,
+    state: dict[str, Any],
+    use_cache: bool,
     precheck_err: str | None,
     is_panel_or_dyn_bar: bool,
     bar_grid: bool,
@@ -4347,7 +4417,18 @@ def _execute_causal_gate_verification(
     if precheck_err is not None:
         return False, [precheck_err], [], [], None, 0, precheck_err, [], None
     saved = _snapshot_factor_state(factor)
+    adapter = getattr(factor, "_duckdb_adapter", None)
+    if adapter is None:
+        adapter = getattr(getattr(getattr(factor, "slot", None), "bar_feed", None), "adapter", None)
+    adapter_cache = getattr(adapter, "use_cache", None)
     try:
+        # Only the gate evidence may be reused. Probes must recompute factor values.
+        factor.cache_dir = None
+        if not use_cache:
+            factor.use_duckdb_cache = False
+            factor._batch_shared_data = None
+            if adapter_cache is not None:
+                adapter.use_cache = False
         with (
             slot_execution_mode._causal_probe_context(factor),
             _guard_side_channel_db_reads(factor, guard_state),
@@ -4355,7 +4436,7 @@ def _execute_causal_gate_verification(
         ):
             if is_panel_or_dyn_bar:
                 res = _verify_panel_or_dynamic_bar_factor(
-                    factor,
+                    factor, state=state,
                     bar_grid=bar_grid,
                     n_truncations=n_truncations,
                     n_pit_samples=n_pit_samples,
@@ -4367,7 +4448,7 @@ def _execute_causal_gate_verification(
                 )
             else:
                 res = _verify_slot_factor(
-                    factor,
+                    factor, state=state,
                     candidate_mode=candidate_mode,
                     bar_grid=bar_grid,
                     n_truncations=n_truncations,
@@ -4386,6 +4467,8 @@ def _execute_causal_gate_verification(
             return False, ["side_channel_db_read_guard"], [], [], None, 0, "unverifiable_side_channel_db_read", [], None
         return False, ["input_contract_attrs_guard"], [], [], None, 0, "lookahead_input_attrs_tampered", [], None
     finally:
+        if not use_cache and adapter_cache is not None:
+            adapter.use_cache = adapter_cache
         _restore_factor_state(factor, saved)
 
 
@@ -4477,8 +4560,13 @@ def verify_factor_causality(
     if has_pit_fallback:
         has_rev, rev_reason = slot_execution_mode.slot_has_historical_revision(factor)
 
+    resolved_cache_dir = cache_dir if cache_dir is not None else getattr(factor, "cache_dir", None)
+    policy = getattr(getattr(factor, "slot", None), "adjustment_policy", None)
+    if policy is None and getattr(factor, "_uses_legacy_panel_adapter", False):
+        policy = "dynamic_pit" if _effective_pit_enabled(factor) else "none"
+    diagnostics = dict(adjustment_policy=policy, **_cache_evidence(factor, resolved_cache_dir, use_cache))
     short_circuit, candidate_mode = _resolve_causal_gate_short_circuit(
-        factor,
+        factor, diagnostics=diagnostics,
         factor_name=factor_name, factor_class=factor_class, requested=requested,
         candidate_mode=candidate_mode, fp_requested=fp_requested, req_reason=req_reason,
         has_pit_fallback=has_pit_fallback, uses_adj_pricing=uses_adj_pricing,
@@ -4495,7 +4583,7 @@ def verify_factor_causality(
                     raise SideChannelDbReadError("unverifiable_side_channel_db_read")
             except SideChannelDbReadError:
                 res = _build_short_circuit_gate_result(
-                    factor_name=factor_name, factor_class=factor_class, requested_mode=requested,
+                    diagnostics=diagnostics, factor_name=factor_name, factor_class=factor_class, requested_mode=requested,
                     candidate_mode=candidate_mode, seed=seed, started=started,
                     ok=False, causal_passed=False, status="failed_rejected", fast_path_requested=bool(fp_requested),
                     resolved_mode="rejected", resolved_reason="rejected:unverifiable_side_channel_db_read",
@@ -4508,7 +4596,7 @@ def verify_factor_causality(
                 )
         if not rebal_ok or rebal_spec is not None:
             res = _build_short_circuit_gate_result(
-                factor_name=factor_name, factor_class=factor_class, requested_mode=requested,
+                diagnostics=diagnostics, factor_name=factor_name, factor_class=factor_class, requested_mode=requested,
                 candidate_mode=candidate_mode, seed=seed, started=started,
                 ok=False, causal_passed=False, status="failed_rejected", fast_path_requested=bool(fp_requested),
                 resolved_mode="rejected", resolved_reason="rejected:unverifiable_invalid_rebalance_pool_spec",
@@ -4522,7 +4610,6 @@ def verify_factor_causality(
             )
         return short_circuit
 
-    resolved_cache_dir = cache_dir if cache_dir is not None else getattr(factor, "cache_dir", None)
     gate_cache_key: str | None = None
     is_panel_or_dyn_bar = not has_pit_fallback or (bar_grid and uses_adj_pricing)
     precheck_err = _panel_or_dynamic_bar_precheck(factor, bar_grid=bar_grid) if is_panel_or_dyn_bar else None
@@ -4534,6 +4621,7 @@ def verify_factor_causality(
             on_failure=on_failure, chunk_size=chunk_size, has_pit_fallback=has_pit_fallback, has_rev=has_rev, rev_reason=rev_reason,
         )
 
+    state = {"diff": None, "nan": 0, "reason": None, "samples": [], "truncation": {}, "pit": {}}
     prepared_chunk_state: dict[str, Any] = {"present": False, "sizes": set()}
     cached_hit: CausalGateResult | None = None
     post_key: str | None = None
@@ -4556,7 +4644,8 @@ def verify_factor_causality(
                     causal_passed, checks, trunc_strs, pit_strs,
                     max_diff, nan_cnt, failure_reason, samples, price_scale_invariant,
                 ) = _execute_causal_gate_verification(
-                    factor, precheck_err=precheck_err, is_panel_or_dyn_bar=is_panel_or_dyn_bar, bar_grid=bar_grid,
+                    factor, state=state, use_cache=use_cache, precheck_err=precheck_err,
+                    is_panel_or_dyn_bar=is_panel_or_dyn_bar, bar_grid=bar_grid,
                     candidate_mode=candidate_mode, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
                     seed=seed, rtol=rtol, atol=atol, chunk_size=chunk_size, prepared_chunk_state=prepared_chunk_state,
                     guard_state=guard_state,
@@ -4614,6 +4703,10 @@ def verify_factor_causality(
             historical_revision_reason=rev_reason,
             checks_performed=tuple(checks),
             seed=seed,
+            adjustment_policy=policy,
+            **_cache_evidence(factor, resolved_cache_dir, use_cache, enabled=gate_cache_key is not None),
+            effective_truncation_comparisons=_comparison_rows(trunc_strs, state["truncation"]),
+            effective_pit_comparisons=_comparison_rows(pit_strs, state["pit"]),
             truncation_cutoffs=tuple(trunc_strs),
             pit_sample_cutoffs=tuple(pit_strs),
             max_abs_diff=max_diff,

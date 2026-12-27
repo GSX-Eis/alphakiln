@@ -886,6 +886,27 @@ def build_causal_gate_cache_key(
         return None
 
 
+_COMPARISON_KEYS = ("effective_truncation_comparisons", "effective_pit_comparisons")
+_RUNTIME_KEYS = ("use_cache", "cache_hit", "resolved_cache_dir", "effective_cache_paths")
+_NEW_KEYS = {*_COMPARISON_KEYS, *_RUNTIME_KEYS, "adjustment_policy"}
+
+
+def _valid_comparisons(rows: Any, cutoffs: list[str]) -> bool:
+    if not isinstance(rows, list) or len(rows) != len(cutoffs):
+        return False
+    for row, cutoff in zip(rows, cutoffs):
+        if not isinstance(row, dict) or set(row) != {"cutoff", "completed", "valid_finite_count", "skipped_reason"}:
+            return False
+        count, reason = row["valid_finite_count"], row["skipped_reason"]
+        if row["cutoff"] != cutoff or type(count) is not int or count < 0 or row["completed"] is not (count > 0):
+            return False
+        if count and reason is not None:
+            return False
+        if not count and (not isinstance(reason, str) or not reason.strip()):
+            return False
+    return True
+
+
 def load_causal_gate_cache(
     cache_dir: str | Path, cache_key: str, *, validate_evidence_fn: Callable[[Mapping[str, Any]], None],
     result_cls: type, started: float, require_prepared_chunks: bool = False,
@@ -895,12 +916,23 @@ def load_causal_gate_cache(
         return None
     try:
         pl = json.loads(target.read_text(encoding="utf-8"))
+        fields = set(result_cls.__dataclass_fields__)
         g = pl.get("gate_result") if isinstance(pl, dict) else None
         if (not isinstance(pl, dict) or set(pl.keys()) != _PAYLOAD_KEYS or pl.get("cache_schema") != _CACHE_SCHEMA
                 or pl.get("cache_key") != cache_key or not isinstance(g, dict)
-                or set(g.keys()) != set(result_cls.__dataclass_fields__)):
+                or set(g) not in (fields, fields - _NEW_KEYS)):
             return None
         validate_evidence_fn(g)
+        if "adjustment_policy" in g:
+            if g["adjustment_policy"] is not None and not isinstance(g["adjustment_policy"], str):
+                return None
+            for key, cutoffs in zip(_COMPARISON_KEYS, ("truncation_cutoffs", "pit_sample_cutoffs")):
+                if not _valid_comparisons(g[key], g[cutoffs]):
+                    return None
+                g[key] = tuple(g[key])
+            # Runtime paths and hits belong to this invocation, never to the writer.
+            for key in _RUNTIME_KEYS:
+                del g[key]
         cs, samples, max_diff, reason = (
             pl["verified_prepared_chunk_sizes"], g["mismatched_samples"], g["max_abs_diff"], g["failure_reason"])
         ok_num = lambda v, nn=False: (type(v) is not bool and isinstance(v, (int, float))
