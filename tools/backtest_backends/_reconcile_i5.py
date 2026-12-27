@@ -96,14 +96,16 @@ def _reconcile_i5(
         if use_venue else None
     )
     bars_by_end = {(inst, b.end_ns): b for inst, blist in bars_by_inst.items() for b in blist} if use_close else {}
+    # An omitted holding can still close when every explicit target is missing its bar.
+    batch_ends: dict[tuple[int, str], int] = {}
+    if use_close:
+        for bar in exact_bars.values():
+            key = (bar.start_ns, bar.session_date)
+            batch_ends[key] = max(batch_ends.get(key, bar.end_ns), bar.end_ns)
     rows, bar_exceed = [], {}
     for ts, s in sorted(sig_by_bar):
         sig_ns, targets = int(ts.value), sig_by_bar[(ts, s)]
-        if use_close:
-            ends = [b.end_ns for inst in targets if (b := exact_bars.get((inst, sig_ns))) is not None and b.session_date == s]
-            ts_ns, eval_s = (max(ends) if ends else sig_ns), s
-        else:
-            ts_ns, eval_s = sig_ns, s
+        ts_ns, eval_s = batch_ends.get((sig_ns, s), sig_ns), s
         snap_tops: Mapping[str, tuple[float | None, float | None]] | None = None
         if use_l2:
             if l2_i5_snapshots is not None:
@@ -174,8 +176,17 @@ def _reconcile_i5(
                 if use_l2:
                     val_px = _l2_val_px(k)
                 else:
-                    cb, ob = (bars_by_end.get((k, ts_ns)) if use_close else None), exact_bars.get((k, ts_ns))
-                    val_px = cb.close if (cb is not None and math.isfinite(cb.close)) else (ob.open if (ob is not None and ob.session_date == eval_s and math.isfinite(ob.open)) else float("nan"))
+                    bar = (bars_by_end if use_close else exact_bars).get((k, ts_ns))
+                    val_px = float("nan")
+                    if bar is not None and bar.session_date == eval_s:
+                        val_px = bar.close if use_close else bar.open
+                    # A visible mark can value a holding, never supply an execution reference.
+                    if not math.isfinite(val_px) and mark_by_inst is not None:
+                        # Session close precedes the next open, even at the same timestamp.
+                        closing_session = eval_s if use_close and segs and ts_ns == segs[-1][1] else None
+                        mark = _latest_causal_bar(mark_by_inst.get(k, ()), ts_ns, session_date=closing_session)
+                        if mark is not None:
+                            val_px = mark.close
                 if math.isfinite(val_px): gross_pnl += qty_leg * (val_px - ref_px) * mult_leg
                 elif abs(held_map.get(k, 0.0)) > qty_eps: return float("nan")
                 else: gross_pnl -= qty_leg * ref_px * mult_leg
@@ -266,15 +277,14 @@ def _reconcile_i5(
                 "notional_weight": nw, "actual_weight": aw, "weight_deviation": dev,
                 "abs_deviation": adev, "exceeds_tolerance": exc,
             })
+    missing_ref_rows = sum(1 for r in rows if not math.isfinite(r["abs_deviation"]))
     if use_l2:
         incomplete_bars = {(r["timestamp_utc"], r["session_date"]) for r in rows if not math.isfinite(r["abs_deviation"])}
-        missing_ref_rows = sum(1 for r in rows if not math.isfinite(r["abs_deviation"]))
         compared_rows = [
             r for r in rows
             if math.isfinite(r["abs_deviation"]) and (r["timestamp_utc"], r["session_date"]) not in incomplete_bars
         ]
     else:
-        missing_ref_rows = 0
         compared_rows = [r for r in rows if math.isfinite(r["abs_deviation"])]
     finite_devs = [r["abs_deviation"] for r in compared_rows]
     compared_count = len({(r["timestamp_utc"], r["session_date"]) for r in compared_rows})
@@ -287,6 +297,7 @@ def _reconcile_i5(
         float(weight_tolerance),
         compared_count / len(bar_exceed) if bar_exceed else 0.0,
         missing_reference_rows=missing_ref_rows,
+        status="incomplete" if missing_ref_rows and not use_l2 else "ok",
     )
 
 

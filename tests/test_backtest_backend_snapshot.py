@@ -1370,3 +1370,25 @@ def test_calendar_snapshot_epoch_ns_matches_iso_and_prefix(tmp_path):
     pd.testing.assert_frame_equal(bars, export("extended", [*epoch, pd.Timestamp("2025-01-03T02:00Z").value]))
     with pytest.raises(ContractValidationError):
         export("invalid", [True])
+
+
+@pytest.mark.parametrize("via_db", [False, True])
+def test_nere3413_snapshot_only_complete_trade_and_mark_bars(tmp_path: Path, via_db: bool) -> None:
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("ALTER TABLE market_bars ADD COLUMN is_complete BOOLEAN")
+        conn.execute("""UPDATE market_bars SET is_complete = CASE day(timestamp_utc)
+                        WHEN 9 THEN FALSE WHEN 10 THEN TRUE ELSE NULL END""")
+        conn.execute("""CREATE TABLE marks AS SELECT instrument_id, timestamp_utc, close AS mark_close,
+                        is_complete FROM market_bars""")
+        marks = conn.execute("SELECT * FROM marks").df()
+    snap = export_backtest_snapshot(
+        pack, tmp_path / "exec", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}},
+        aux_tables={"mark_and_index_bars": "marks" if via_db else marks},
+        start_date="2026-03-09", end_date="2026-03-11",
+    )
+    assert len(snap.manifest.tables) == 2
+    for info in snap.manifest.tables.values():
+        frame = pd.read_parquet(snap.snapshot_dir / info["relpath"])
+        assert frame.timestamp_utc.tolist() == [pd.Timestamp("2026-03-10T00:00Z")]
+        assert frame.is_complete.tolist() == [True]

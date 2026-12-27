@@ -18,7 +18,7 @@ from tools.backtest_backends._contract_specs import (
     _MARK_OHLC_RANGE_COLS, _VALID_CARRY_MODELS, _bar_avail_ns,
     _latest_causal_bar, _norm_date, _req, _req_finite_float,
 )
-from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_FUNDING_RATES, SNAPSHOT_ROLE_MARK_AND_INDEX_BARS
+from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_FUNDING_RATES, SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, _complete_bars
 from utils.contracts.execution_record import ExecutionRecord
 from utils.contracts.execution_rules import funding_settlement_hour_matches
 from utils.session_calendar import CalendarCoverageError, SessionCalendar
@@ -27,6 +27,7 @@ def _build_mark_bar_index(by_role: Mapping[str, list[tuple[str, Mapping[str, Any
     if not (entries := by_role.get(SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, ())):
         return {}, {}
     E, df = ImportCheckId.EQUITY_MISMATCH, pq.read_table(snap_dir / entries[0][1]["relpath"]).to_pandas()
+    df = _complete_bars(df)
     cols = set(df.columns)
     close_col = next((c for c in ("mark_close", "close") if c in cols), None)
     _req({"instrument_id", "timestamp_utc"}.issubset(cols) and close_col is not None, E, "mark_and_index_bars missing instrument_id, timestamp_utc, or mark_close/close")

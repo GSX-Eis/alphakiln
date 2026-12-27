@@ -182,6 +182,11 @@ def _parse_session_label(raw: Any) -> date | None:
         return None
 
 
+def _complete_bars(df: pd.DataFrame) -> pd.DataFrame:
+    """Legacy partitions may omit the flag. Filter each partition before concatenation."""
+    return df.loc[df["is_complete"].eq(True).fillna(False)] if "is_complete" in df else df
+
+
 def select_contract_grid_bars(
     df: pd.DataFrame, *, calendar: Any, frequency: str, start: date, cutoff: date,
     view: str = "ETH", bucket_strategy: str | None = None,
@@ -193,7 +198,7 @@ def select_contract_grid_bars(
         raise SnapshotExportError(f"Invalid snapshot frequency: {frequency!r}")
     if "timestamp_utc" not in df.columns:
         raise SnapshotExportError("Market bar table missing required timestamp_utc column")
-    work = df
+    work = _complete_bars(df)
     if "frequency" in work.columns and not work.empty:
         fmask = work["frequency"].map(lambda v: isinstance(v, str) and v.strip() != "" and Frequency.parse(v.strip()).canonical == freq_obj.canonical)
         work = work.loc[fmask]
@@ -271,6 +276,8 @@ def _prepare_aux_frame(
     bar_end_cutoff_utc: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Validate and UTC-nanosecond-window an auxiliary table without BarSchedule grid filtering."""
+    if role == SNAPSHOT_ROLE_MARK_AND_INDEX_BARS:
+        df = _complete_bars(df)
     cols, work, inst_set = set(df.columns), df.copy(), {str(i) for i in instruments}
     start_ns, cutoff_ns = int(start_utc.as_unit("ns").value), int(cutoff_utc.as_unit("ns").value)
     bar_end_ns = int((bar_end_cutoff_utc or cutoff_utc).as_unit("ns").value)

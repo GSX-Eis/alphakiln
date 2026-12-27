@@ -28,7 +28,7 @@ from tools.backtest_backends.registry import BacktestBackendError
 from tools.backtest_backends.snapshot import (
     BacktestSnapshotResult, SNAPSHOT_ROLE_BARS, SNAPSHOT_ROLE_FUNDING_RATES,
     SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2, SNAPSHOT_ROLE_PIT_EVENTS,
-    read_backtest_snapshot_manifest, resolve_backtest_snapshot_tables,
+    _complete_bars, read_backtest_snapshot_manifest, resolve_backtest_snapshot_tables,
 )
 from utils.contracts.execution_record import BackendId, TABLE_SCHEMAS, write_execution_record
 from utils.contracts.execution_rules import ExecutionRuleSet, funding_settlement_hour_matches
@@ -58,6 +58,7 @@ class CryptoPerpConfig:
     venue_capitals: Mapping[str, float] | None = None
     default_margin_rate: float = 0.1
     default_maintenance_margin_rate: float = 0.05
+    missing_execution_bar_policy: Literal["hold", "raise"] = "hold"
 
 
 @dataclass(frozen=True)
@@ -310,11 +311,20 @@ class _CryptoPerpSimulation:
         self._fill_seq, self._cf_seq, self._prev_eq = 0, 0, self._cfg.initial_capital
         self._sess_idx, self._s_comm, self._s_slip, self._s_fill, self._sess_mark = 0, [], [], set(), set()
         self._scheduled_ts: set[int] = {*self._mark_ev, *self._fund_ev, *self._sig_ev, *(eb for _, eb in self._sess_bounds.values()), *self._pit_ev}
+        # Include bars of omitted instruments: an existing position has an implicit zero target.
+        self._close_batches: dict[int, set[int]] = {}
+        if self._use_close_px:
+            for (_, start), bar in self._bars_map.items():
+                if start in self._sig_ev:
+                    self._close_batches.setdefault(bar[4], set()).add(start)
+            self._scheduled_ts.update(self._close_batches)
         self._ts_heap: list[int] = sorted(self._scheduled_ts)
         heapq.heapify(self._ts_heap)
 
     def _validate_config_and_rules(self) -> tuple[dict[str, float], dict[tuple[str, str], float]]:
         cfg, rules = self._cfg, self._rules
+        if cfg.missing_execution_bar_policy not in ("hold", "raise"):
+            raise BacktestBackendError(f"Unsupported missing_execution_bar_policy: {cfg.missing_execution_bar_policy!r}")
         if self._strategy is not None and not isinstance(self._strategy, CryptoPerpStrategy):
             raise BacktestBackendError(f"strategy must inherit from CryptoPerpStrategy, got {type(self._strategy).__name__}")
         if (
@@ -401,7 +411,10 @@ class _CryptoPerpSimulation:
         bars_map, bars_by_end = {}, {}
         if self._use_l2:
             return bars_map, bars_by_end
-        bars_df = pd.concat([pq.read_table(self._snap_path / info["relpath"]).to_pandas() for _, info in self._by_role[SNAPSHOT_ROLE_BARS]], ignore_index=True)
+        bars_df = pd.concat([
+            _complete_bars(pq.read_table(self._snap_path / info["relpath"]).to_pandas())
+            for _, info in self._by_role[SNAPSHOT_ROLE_BARS]
+        ], ignore_index=True)
         b_ts = _ts_ns(bars_df["timestamp_utc"], "bars.timestamp_utc")
         b_end = _ts_ns(bars_df["end_utc"], "bars.end_utc") if "end_utc" in bars_df.columns else None
         if self._use_close_px and b_end is None:
@@ -418,6 +431,7 @@ class _CryptoPerpSimulation:
 
     def _load_marks(self) -> dict[int, list[tuple[int, int, str, float, float, float]]]:
         m_df = pq.read_table(self._snap_path / self._by_role[SNAPSHOT_ROLE_MARK_AND_INDEX_BARS][0][1]["relpath"]).to_pandas()
+        m_df = _complete_bars(m_df)
         mcols, mc = set(m_df.columns), next((c for c in ("mark_close", "close") if c in m_df.columns), None)
         if not {"instrument_id", "timestamp_utc"}.issubset(mcols) or mc is None or ((_MARK_OHLC & mcols) and "end_utc" not in mcols):
             raise BacktestBackendError("mark_and_index_bars missing required columns or end_utc")
@@ -469,9 +483,8 @@ class _CryptoPerpSimulation:
         sig_ts, sig_ev = _ts_ns(sig_df["timestamp_utc"], "signals.timestamp_utc"), {}
         for i, r in enumerate(sig_df.itertuples(index=False)):
             cid, raw_ns = str(r.instrument_id).strip(), int(sig_ts[i])
-            exec_ns = self._bars_map[(cid, raw_ns)][4] if (self._use_close_px and (cid, raw_ns) in self._bars_map) else raw_ns
             raw_leg, raw_sg = getattr(r, "leg_id", None), getattr(r, "spread_group_id", None)
-            sig_ev.setdefault(exec_ns, {})[cid] = (
+            sig_ev.setdefault(raw_ns, {})[cid] = (
                 float(r.target_weight),
                 str(raw_leg) if raw_leg is not None and not pd.isna(raw_leg) else None,
                 str(raw_sg) if raw_sg is not None and not pd.isna(raw_sg) else None,
@@ -654,13 +667,28 @@ class _CryptoPerpSimulation:
             return None
         return qr.qty - self._pos[cid].qty
 
-    def _execute_signals(self, cur_s: str, ts_ns: int, sigs: Mapping[str, tuple[float, str | None, str | None]], liq_now: set[str]) -> None:
-        b_lookup, plan = (self._bars_by_end if self._use_close_px else self._bars_map), []
-        pre_tob = {c: self._l2.top_of_book(c) for c in self._cids} if (self._use_l2 and self._l2 is not None) else {}
-        cand_cids = sorted(set(sigs) | {c for c in self._cids if self._pos[c].qty != 0 and (pre_tob.get(c, (None, None)) != (None, None) if self._use_l2 else (c, ts_ns) in b_lookup)})
-        for cid in cand_cids:
-            if cid in liq_now or (not self._use_l2 and (bar := b_lookup.get((cid, ts_ns))) is None):
+    def _check_missing_bars(self, raw_ns: int) -> None:
+        for cid in self._cids:
+            if cid not in self._sig_ev[raw_ns] and self._pos[cid].qty == 0:
                 continue
+            if (cid, raw_ns) not in self._bars_map:
+                if self._cfg.missing_execution_bar_policy == "raise":
+                    raise BacktestBackendError(f"Missing execution bar for {cid} at {raw_ns}")
+                self._diag["missing_execution_bar_events"] = self._diag.get("missing_execution_bar_events", 0) + 1
+
+    def _execute_signals(self, cur_s: str, ts_ns: int, raw_ns: int, liq_now: set[str]) -> None:
+        sigs, plan = self._sig_ev[raw_ns], []
+        pre_tob = {c: self._l2.top_of_book(c) for c in self._cids} if (self._use_l2 and self._l2 is not None) else {}
+        for cid in self._cids:
+            if cid in liq_now or (cid not in sigs and self._pos[cid].qty == 0):
+                continue
+            if self._use_l2:
+                if cid not in sigs and pre_tob[cid] == (None, None):
+                    continue
+            else:
+                bar = self._bars_map.get((cid, raw_ns))
+                if bar is None or (self._use_close_px and bar[4] != ts_ns):
+                    continue
             tw, leg, sg = sigs.get(cid, (0.0, None, None))
             m, v = self._meta[cid], self._meta[cid]["venue"]
             eq_v = self._venue_equity(v, {c: self._valuation_price(c, ts_ns, pre_tob) for c in self._cids if self._meta[c]["venue"] == v and self._pos[c].qty != 0})
@@ -1020,8 +1048,8 @@ class _CryptoPerpSimulation:
                 cur_s = self._sessions[self._sess_idx]
                 fresh_prev = self._apply_marks([r for r in m_up if r[1] < ts_ns], self._sess_bounds[cur_s][0])
                 liq_prev, liq_evs_prev = self._run_liquidations(cur_s, ts_ns, fresh_prev, set(), set()) if fresh_prev else (set(), [])
-                if self._strategy is None and self._use_close_px and (sigs := self._sig_ev.get(ts_ns)):
-                    self._execute_signals(cur_s, ts_ns, sigs, liq_prev)
+                for raw_ns in sorted(self._close_batches.get(ts_ns, ())):
+                    self._execute_signals(cur_s, ts_ns, raw_ns, liq_prev)
                 self._close_session()
                 if self._sess_idx >= len(self._sessions) or ts_ns < self._sess_bounds[self._sessions[self._sess_idx]][0]:
                     if self._strategy is not None and liq_evs_prev:
@@ -1045,8 +1073,15 @@ class _CryptoPerpSimulation:
             liq_now, liq_evs_now = self._run_liquidations(cur_s, ts_ns, fresh, f_cids, f_venues) if (fresh or f_cids) else (set(), [])
             if self._strategy is not None:
                 self._dispatch_strategy_events(cur_s, ts_ns, liq_evs_prev, liq_evs_now)
-            elif (sigs := self._sig_ev.get(ts_ns)) and not (self._use_close_px and ts_ns == self._sess_bounds[cur_s][0]):
-                self._execute_signals(cur_s, ts_ns, sigs, liq_now)
+            else:
+                if ts_ns != self._sess_bounds[cur_s][0]:
+                    for raw_ns in sorted(self._close_batches.get(ts_ns, ())):
+                        self._execute_signals(cur_s, ts_ns, raw_ns, liq_now)
+                if ts_ns in self._sig_ev:
+                    if not self._use_l2:
+                        self._check_missing_bars(ts_ns)
+                    if not self._use_close_px:
+                        self._execute_signals(cur_s, ts_ns, ts_ns, liq_now)
         if self._l2 is not None:
             self._l2.validate_remaining()
         return self._write_outputs()
