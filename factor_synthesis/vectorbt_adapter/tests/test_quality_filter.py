@@ -86,6 +86,14 @@ def test_pit_quality_filter_requires_only_disclosed_history(tmp_path):
     assert diagnostics["veto_counts"]["2022-08-01"] == 1
 
 
+def create_quality_tables(conn):
+    conn.execute("""CREATE TABLE dividend_quality_financial_events (
+        statement_type VARCHAR, stock_code VARCHAR, pub_date DATE, start_date DATE, end_date DATE,
+        net_profit DOUBLE, net_operate_cash_flow DOUBLE, total_liability DOUBLE, total_assets DOUBLE)""")
+    conn.execute("CREATE TABLE valuation_daily(stock_code VARCHAR, date DATE, market_cap DOUBLE)")
+    conn.execute("CREATE TABLE industry_membership(stock_code VARCHAR, date DATE, sw_l1_name VARCHAR)")
+
+
 @pytest.mark.parametrize("future,run", [
     (30., False), (1e6, False), (15., False),
     pytest.param(30., True, marks=pytest.mark.slow, id="runner"),
@@ -99,11 +107,7 @@ def test_dividend_revision_prefix(tmp_path, future, run, monkeypatch):
     day = "2022-06-10"
     cfg = {"enabled": True, "mode": "dividend_cut_veto"}
     with duckdb.connect(str(db)) as conn:
-        conn.execute("""CREATE TABLE dividend_quality_financial_events (
-            statement_type VARCHAR, stock_code VARCHAR, pub_date DATE, start_date DATE, end_date DATE,
-            net_profit DOUBLE, net_operate_cash_flow DOUBLE, total_liability DOUBLE, total_assets DOUBLE)""")
-        conn.execute("CREATE TABLE valuation_daily(stock_code VARCHAR, date DATE, market_cap DOUBLE)")
-        conn.execute("CREATE TABLE industry_membership(stock_code VARCHAR, date DATE, sw_l1_name VARCHAR)")
+        create_quality_tables(conn)
 
         def load(years):
             rows = [dict(stock_code=stock, report_date=f"{y}-12-31", implementation_pub_date=pub,
@@ -171,3 +175,35 @@ def test_dividend_revision_prefix(tmp_path, future, run, monkeypatch):
         revised = [stock, other] if future >= 20 else [other]
         assert selected == {day: [other], "2022-06-19": revised, "2022-06-21": revised,
                             "2022-06-22": [stock, other]}
+
+
+@pytest.mark.parametrize("future", [10, 1e6])
+def test_dividend_assignment_veto_prefix(tmp_path, future):
+    from data_pipeline.loaders.import_dividend_events_duckdb import import_dividend_events
+    from utils.jq_ashare_local.aux_features import AShareDividendQualityPlugin
+
+    db = tmp_path / "assignment.duckdb"
+    plan = dict(stock_code="S00", report_date="2025-12-31", board_plan_pub_date="2026-01-05",
+                bonus_ratio_rmb=10, bonus_amount_rmb=10, bonus_type="年度分红", company_name="Example",
+                plan_progress=None, a_registration_date=None, a_bonus_date=None,
+                dividend_ratio=0., transfer_ratio=0., source_record_id=100)
+    first = dict(plan, board_plan_pub_date=None, implementation_pub_date="2026-01-10",
+                 a_ex_dividend_date="2026-02-01", bonus_ratio_rmb=20, source_record_id=101)
+    prior = dict(first, report_date="2024-12-31", implementation_pub_date="2025-01-10",
+                 a_ex_dividend_date="2025-02-01", bonus_ratio_rmb=25, source_record_id=99)
+    path = tmp_path / "events.csv"
+    pd.DataFrame([prior, plan, first]).to_csv(path, index=False)
+    import_dividend_events(db, path)
+    with duckdb.connect(str(db)) as conn:
+        create_quality_tables(conn)
+        plugin = AShareDividendQualityPlugin(conn)
+        cfg = {"enabled": True, "mode": "dividend_cut_veto"}
+        pools = {day: ["S00", "B"] for day in ("2026-01-11", "2026-01-12")}
+        before = plugin.filter_universe(pools, config=cfg)
+        assert before[0] == {day: ["B"] for day in pools}
+        pd.DataFrame([dict(plan, implementation_pub_date="2026-01-12", source_record_id=102,
+                           a_ex_dividend_date="2026-02-15", bonus_ratio_rmb=future)]).to_csv(path, index=False)
+        import_dividend_events(db, path)
+        assert plugin.filter_universe(pools, config=cfg) == before
+        pools["2026-01-13"] = ["S00", "B"]
+        assert plugin.filter_universe(pools, config=cfg)[0] == {**before[0], "2026-01-13": ["S00", "B"]}

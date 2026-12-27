@@ -1571,7 +1571,8 @@ def test_quality_date_visible_next_session(kind, publication, next_session):
     assert _quality_features_for_stock(pd.Timestamp(next_session), fin, div, val, None)['dividend_years'] == 3
 
 
-def test_dividend_internal_interval_is_not_a_feature(connection):
+@pytest.mark.parametrize("field", ["next_pub_date", "batch_id", "combined_stage", "stage_id"])
+def test_dividend_internal_interval_is_not_a_feature(connection, field):
     from utils.jq_ashare_local.aux_features import AShareAuxFeatures
 
     connection.execute("""CREATE TABLE dividend_events AS SELECT 'A' stock_code,
@@ -1579,5 +1580,5 @@ def test_dividend_internal_interval_is_not_a_feature(connection):
         DATE '2026-01-08' a_ex_dividend_date""")
     grid = pd.DataFrame({'instrument_id': 'A', 'session_id': DATES,
                          'timestamp_utc': pd.to_datetime(list(DATES), utc=True)})
-    with pytest.raises(ValueError, match='next_pub_date'):
-        AShareAuxFeatures(connection, None).read_aux_features(grid, features=['dividend_events.next_pub_date'])
+    with pytest.raises(ValueError, match=field):
+        AShareAuxFeatures(connection, None).read_aux_features(grid, features=[f'dividend_events.{field}'])

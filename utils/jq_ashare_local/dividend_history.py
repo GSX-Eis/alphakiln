@@ -35,6 +35,8 @@ def dividend_timeline(
 ) -> DividendHistoryResult:
     """Read changes with publication bounds (effective_pub_date, next_pub_date]."""
     source = "dividend_events_history"
+    batch = "0 AS batch_id"
+    join = ""
     try:
         columns = table_columns(connection, source)
     except duckdb.CatalogException:
@@ -47,6 +49,13 @@ def dividend_timeline(
         except duckdb.CatalogException:
             gap = None
         coverage = "recorded_versions" if gap and not gap[0] else "legacy_history_gap"
+
+        if connection.execute("""
+            SELECT 1 FROM information_schema.tables WHERE table_catalog = current_database()
+            AND table_schema = 'meta' AND table_name = 'dividend_import_batch'
+        """).fetchone():
+            batch = "coalesce(b.batch_id, 0) AS batch_id"
+            join = "LEFT JOIN meta.dividend_import_batch b USING (version_key)"
 
     # Legacy snapshots may omit optional clocks or even the event key.
     defaults = {name: "DATE" for name in _STAGE_FIELDS}
@@ -78,22 +87,34 @@ def dividend_timeline(
         params.insert(0, stocks)
     # Each compatibility snapshot row already represents one event.
     event = "stock_code, report_date, event_ex" if source == "dividend_events_history" else "snapshot_row"
+    payout = "stock_code, report_date, a_ex_dividend_date" if source == "dividend_events_history" else event
+    # A repeated clock in a later combined record is not another disclosure.
+    # Preserve separate proposals first supplied together, including masked dates.
+    freeze = "" if source == "dividend_events" else """
+        WINDOW stage AS (PARTITION BY stock_code, report_date, stage_id, effective_pub_date)
+        QUALIFY last_pub = effective_pub_date OR (
+            batch_id = min(batch_id) OVER stage
+            AND NOT bool_or(last_pub = effective_pub_date AND a_ex_dividend_date IS NULL) OVER stage
+        )
+    """
     frame = connection.execute(f"""
         WITH raw AS (
-            SELECT *{extra}, row_number() OVER () AS snapshot_row FROM {source} {where}
+            SELECT h.*{extra}, {batch}, row_number() OVER () AS snapshot_row
+            FROM {source} h {join} {where}
         ), stages AS (
-            SELECT *, greatest({clocks}) AS last_pub, unnest([{clocks}]) AS effective_pub_date
+            SELECT *, greatest({clocks}) AS last_pub, unnest([{clocks}]) AS effective_pub_date,
+                   generate_subscripts([{clocks}], 1) AS stage_id
             FROM raw
         ), visible AS (
             SELECT *, IF(implementation_pub_date > effective_pub_date, NULL, a_ex_dividend_date) AS visible_ex
             FROM stages
             WHERE effective_pub_date < ?::DATE {zeroed}
+            {freeze}
         ), versions AS (
-            -- Distinct raw ex-dates identify separate events even while masked.
-            -- Only the first dated event shares the provisional NULL key.
-            SELECT *, nullif(a_ex_dividend_date, first_value(a_ex_dividend_date IGNORE NULLS) OVER (
+            -- Only a disclosed date can take over the provisional key.
+            SELECT *, nullif(a_ex_dividend_date, first_value(visible_ex IGNORE NULLS) OVER (
                        PARTITION BY stock_code, report_date
-                       ORDER BY effective_pub_date, visible_ex NULLS LAST, a_ex_dividend_date NULLS LAST
+                       ORDER BY effective_pub_date, visible_ex NULLS LAST
                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                    )) AS event_ex
             FROM visible
@@ -102,17 +123,23 @@ def dividend_timeline(
             QUALIFY row_number() OVER (
                 PARTITION BY {event}, effective_pub_date
                 ORDER BY coalesce(bonus_cancel_pub_date <= effective_pub_date, false) DESC,
-                         last_pub ASC, implementation_pub_date DESC NULLS LAST,
+                         (last_pub = effective_pub_date) DESC,
                          source_record_id DESC NULLS LAST, version_key DESC
             ) = 1
         )
-        SELECT * EXCLUDE (snapshot_row, visible_ex, event_ex, last_pub) REPLACE ({", ".join(mask)}),
-               lead(effective_pub_date) OVER (
-                   PARTITION BY {event} ORDER BY effective_pub_date
+        SELECT * EXCLUDE (snapshot_row, visible_ex, event_ex, last_pub, batch_id, stage_id)
+               REPLACE ({", ".join(mask)}),
+               last_pub > effective_pub_date AS combined_stage,
+               -- Publication can close both a masked proposal and the provisional plan.
+               least(
+                   lead(effective_pub_date) OVER (PARTITION BY {event} ORDER BY effective_pub_date),
+                   lead(effective_pub_date) OVER (PARTITION BY {payout} ORDER BY effective_pub_date)
                ) AS next_pub_date
         FROM disclosures
         ORDER BY stock_code, report_date, visible_ex, effective_pub_date, event_ex
     """, params).fetchdf()
+    if frame.pop("combined_stage").any() and coverage == "recorded_versions":
+        coverage = "combined_stage_gap"
     return DividendHistoryResult(frame, source, coverage)
 
 

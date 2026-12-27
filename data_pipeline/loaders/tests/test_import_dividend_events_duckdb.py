@@ -383,3 +383,44 @@ def test_dated_proposals_remain_separate_before_implementation(db, conn, second_
     assert after.a_ex_dividend_date.count() == (2 if second_implementation == T2 else 1)
     final = read(conn, second_implementation + timedelta(days=1)).frame
     assert final.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+
+
+@pytest.mark.parametrize("ex_date,amount", [("2026-02-15", 10), ("2026-01-20", 1e6)])
+def test_future_implementation_keeps_assignment(db, conn, ex_date, amount):
+    plan = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=None,
+                a_ex_dividend_date=None, bonus_amount_rmb=10)
+    first = dict(EVENT, implementation_pub_date=T1, bonus_amount_rmb=20, source_record_id=101)
+    load(db, plan, first)
+    before = {day: read(conn, day).frame for day in (T0, T1, T2)}
+    assert before[T1].bonus_amount_rmb.tolist() == [10]
+    assert before[T2].bonus_amount_rmb.tolist() == [20]
+    load(db, dict(plan, implementation_pub_date=T2, a_ex_dividend_date=ex_date,
+                  source_record_id=102, bonus_amount_rmb=amount))
+    for day, frame in before.items():
+        pd.testing.assert_frame_equal(frame, read(conn, day).frame, check_exact=True)
+    assert sorted(read(conn, T2 + timedelta(days=1)).frame.bonus_amount_rmb) == sorted([20, amount])
+
+
+@pytest.mark.parametrize("future", [30, 1e6])
+def test_later_shareholder_disclosure_preserves_board_prefix(db, conn, future):
+    from utils.jq_ashare_local.aux_features import AShareAuxFeatures
+
+    original = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=date(2026, 1, 20),
+                    bonus_amount_rmb=10, bonus_ratio_rmb=10)
+    load(db, original)
+    days = [T1, T2, T2 + timedelta(days=1)]
+    grid = pd.DataFrame({"instrument_id": "S00", "session_id": [str(d) for d in days],
+                         "timestamp_utc": pd.to_datetime(days, utc=True)})
+    aux = AShareAuxFeatures(conn, None)
+    key = "dividend_events.bonus_ratio_rmb"
+    result = read(conn, T1)
+    before = result.frame
+    assert before.bonus_amount_rmb.tolist() == [10]
+    assert aux.read_aux_features(grid, features=[key])[key].tolist() == [10] * 3
+    load(db, dict(original, implementation_pub_date=None, shareholders_plan_pub_date=T2,
+                  source_record_id=101, bonus_amount_rmb=future, bonus_ratio_rmb=future))
+    for day in days[:2]:
+        pd.testing.assert_frame_equal(before, read(conn, day).frame, check_exact=True)
+    assert result.history_coverage == "combined_stage_gap"
+    assert read(conn, days[-1]).frame.bonus_amount_rmb.tolist() == [future]
+    assert aux.read_aux_features(grid, features=[key])[key].tolist() == [10, 10, future]

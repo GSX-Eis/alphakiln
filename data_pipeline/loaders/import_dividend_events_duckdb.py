@@ -128,6 +128,17 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
         WHERE h.version_key = b.version_key
           AND h.source_record_id IS NULL AND b.source_record_id IS NOT NULL
     """)
+    # Leave pre-upgrade versions unmarked (batch zero). Replays never move a stage.
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS meta.dividend_import_batch (
+            version_key VARCHAR PRIMARY KEY, batch_id BIGINT NOT NULL
+        )
+    """)
+    con.execute("""
+        INSERT INTO meta.dividend_import_batch
+        SELECT version_key, (SELECT coalesce(max(batch_id), 0) + 1 FROM meta.dividend_import_batch)
+        FROM _div_batch ANTI JOIN dividend_events_history USING (version_key)
+    """)
     con.execute("""
         INSERT INTO dividend_events_history BY NAME
         SELECT * FROM _div_batch ANTI JOIN dividend_events_history USING (version_key)
