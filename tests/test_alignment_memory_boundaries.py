@@ -220,3 +220,35 @@ def test_nere3288_top10_overlap_uses_rank_then_score_and_code():
     scored = {code: {"score": float(i >= 10)} for i, code in reverse}
     tied = {code: {"score": 0.0} for code in codes}
     assert overlap(scored, tied) == 8
+
+
+@pytest.mark.parametrize("k, ranks, jq_scores, local_scores, expected", [
+    pytest.param(3, {}, [1, 2, 3, 4, 5], [1, 2, 3, 4, 5], 3, id="scores-only"),
+    pytest.param(3, dict.fromkeys(range(1, 13), 1),
+                 [50, 40, 30] + [2] * 8 + [100],
+                 [50, 40, 30] + [2] * 8 + [1], 2, id="tied-ranks"),
+    pytest.param(3, {1: 1}, [0, 9, 8, 8], [0, 9, 8, 10], 2, id="fill-unranked"),
+    pytest.param(10, dict.fromkeys(range(1, 13), 1),
+                 [1] * 12, [1] * 11 + [2], 9, id="code-tiebreak"),
+    pytest.param(10, {}, [1] * 12, [1] * 10 + [2, 3], 8, id="top10-scores"),
+])
+def test_dynamic_top_k_overlap(k, ranks, jq_scores, local_scores, expected):
+    from tools.alignment.compare_backtest_alignment import compare_date
+
+    def stage(scores):
+        rows = {}
+        for i, score in enumerate(scores, 1):
+            row = {"score": score}
+            if i in ranks:
+                row["rank"] = ranks[i]
+            rows[f"S{i:02}"] = row
+        return {"stage4_composite": rows, "rebalance": {"target_count": k}}
+
+    jq, local = stage(jq_scores), stage(local_scores)
+    jq["stage4_composite"] = dict(reversed(jq["stage4_composite"].items()))
+    level = compare_date(jq, local, "2024-01-02")["levels"]["L4_composite"]
+    assert level["top_k"] == k
+    assert level["top_k_overlap"] == expected
+    assert level["top_k_overlap_pct"] == round(expected / k, 4)
+    if k == 10:
+        assert level["top_k_overlap"] == level["top10_overlap"]
