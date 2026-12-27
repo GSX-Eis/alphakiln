@@ -685,6 +685,22 @@ class _CryptoPerpSimulation:
                     raise BacktestBackendError(f"Missing execution bar for {cid} at {raw_ns}")
                 self._diag["missing_execution_bar_events"] = self._diag.get("missing_execution_bar_events", 0) + 1
 
+    def _fill_minimum_rejection(self, cid: str, delta: Decimal, px: float) -> str | None:
+        """Check the executable change before consuming depth. A flip opens only its residual."""
+        old_q, m = self._pos[cid].qty, self._meta[cid]
+        final_q = old_q + delta
+        if abs(final_q) <= _QTY_EPS:
+            return None
+        qty = float(abs(final_q) if old_q * final_q < 0 else abs(delta))
+        if qty + 1e-12 < m["min_qty"]:
+            reason = "below_min_qty"
+        elif qty * px * m["mult"] + 1e-12 < m["min_notional"]:
+            reason = "below_min_notional"
+        else:
+            return None
+        self._diag[f"{reason}_events"] += 1
+        return reason
+
     def _execute_signals(self, cur_s: str, ts_ns: int, raw_ns: int, liq_now: set[str]) -> None:
         sigs, plan = self._sig_ev[raw_ns], []
         pre_tob = {c: self._l2.top_of_book(c) for c in self._cids} if (self._use_l2 and self._l2 is not None) else {}
@@ -737,7 +753,7 @@ class _CryptoPerpSimulation:
                 plan.append((0 if (self._pos[cid].qty != 0 and self._pos[cid].qty * delta < 0 and abs(delta) <= abs(self._pos[cid].qty)) else 1, cid, delta, ref_px, leg, sg))
         for _, cid, delta, ref_px, leg, sg in sorted(plan, key=lambda x: (x[0], x[1])):
             m, side, eff_delta = self._meta[cid], ("BUY" if delta > 0 else "SELL"), delta
-            old_q, sign = self._pos[cid].qty, (Decimal("1") if delta > 0 else Decimal("-1"))
+            sign = Decimal("1") if delta > 0 else Decimal("-1")
             if self._use_l2:
                 assert self._l2 is not None
                 fq, vwap, ref_px = self._l2.sweep(cid, side, float(abs(eff_delta)), commit=False, allow_partial=(self._cfg.l2_insufficient_depth_policy == "partial"), qty_step=m["qty_step"])
@@ -750,14 +766,8 @@ class _CryptoPerpSimulation:
             eff_delta, px, ref_px = self._clip_margin(cid, side, eff_delta, ref_px, px, ts_ns, pre_tob=pre_tob)
             if abs(eff_delta) <= _QTY_EPS:
                 continue
-            final_q = old_q + eff_delta
-            if abs(final_q) > _QTY_EPS:
-                if float(abs(final_q)) + 1e-12 < m["min_qty"]:
-                    self._diag["below_min_qty_events"] += 1
-                    continue
-                if m["min_notional"] > 0.0 and float(abs(final_q)) * px * m["mult"] + 1e-12 < m["min_notional"]:
-                    self._diag["below_min_notional_events"] += 1
-                    continue
+            if self._fill_minimum_rejection(cid, eff_delta, px):
+                continue
             if self._use_l2:
                 assert self._l2 is not None
                 fq, vwap, _ = self._l2.sweep(cid, side, float(abs(eff_delta)), commit=True, allow_partial=False)
@@ -833,15 +843,10 @@ class _CryptoPerpSimulation:
         if abs(eff_delta) <= _QTY_EPS:
             return OrderResult(0.0, 0.0, 0.0, None, "insufficient_margin")
         is_close = old_q != 0 and old_q * eff_delta < 0 and abs(eff_delta) <= abs(old_q)
-        final_q, new_gq = old_q + eff_delta, grp_q + eff_delta
-        if not (is_close and (abs(final_q) <= _QTY_EPS or abs(new_gq) <= _QTY_EPS)):
-            chk_q = abs(final_q) if (old_q != 0 and old_q * final_q < 0) else abs(eff_delta)
-            if float(chk_q) + 1e-12 < m["min_qty"]:
-                self._diag["below_min_qty_events"] += 1
-                return OrderResult(0.0, 0.0, 0.0, None, "below_min_qty")
-            if m["min_notional"] > 0.0 and float(chk_q) * px * m["mult"] + 1e-12 < m["min_notional"]:
-                self._diag["below_min_notional_events"] += 1
-                return OrderResult(0.0, 0.0, 0.0, None, "below_min_notional")
+        new_gq = grp_q + eff_delta
+        if not (is_close and abs(new_gq) <= _QTY_EPS):
+            if reason := self._fill_minimum_rejection(c, eff_delta, px):
+                return OrderResult(0.0, 0.0, 0.0, None, reason)
         if self._use_l2:
             assert self._l2 is not None
             fq, vwap, _ = self._l2.sweep(c, side_u, float(abs(eff_delta)), commit=True, allow_partial=False, limit_price=lim)

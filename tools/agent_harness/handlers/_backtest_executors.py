@@ -334,7 +334,17 @@ def _run_vectorbt_native_backend(
 def _run_crypto_perp_backend(
     plan: _BacktestExecPlan, *, adapter: Any, sensitive_strategy_items: Sequence[str | Path | None],
 ) -> _BackendExecOutcome:
+    if plan.explicit_ruleset is not None:
+        _bt_cfg._validate_crypto_perp_margins(
+            plan.futures_cfg, plan.explicit_ruleset, sorted(set(plan.sig_instruments) | set(plan.snap.instruments)),
+            slot=plan.resolved_slot, explicit_margin_rate=plan.explicit_margin_rate, contract_specs=plan.contract_specs,
+        )
     cp_cfg = CryptoPerpConfig(
+        # Shared futures default to raise, while perpetual signals hold through missing bars.
+        missing_execution_bar_policy=(
+            plan.futures_cfg.missing_execution_bar_policy
+            if _bt_cfg._has_explicit_futures_field(plan.cfg_bt, "missing_execution_bar_policy") else "hold"
+        ),
         initial_capital=plan.params.initial_capital, margin_mode=str(plan.cfg_bt.get("margin_mode", "isolated")),  # type: ignore[arg-type]
         leverage=plan.futures_cfg.leverage, target_weight_basis=plan.futures_cfg.target_weight_basis,  # type: ignore[arg-type]
         fee_rate=plan.params.fee_rate, slippage_rate=plan.params.slippage_rate,

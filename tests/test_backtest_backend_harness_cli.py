@@ -3610,3 +3610,27 @@ def test_nautilus_three_step_slippage_contract_expectations() -> None:
 
     assert unslip_price(4002.0, "BUY", slip, fill_id="entry", inst="A") == pytest.approx(4000.0)
     assert unslip_price(4052.025, "BUY", slip, fill_id="reopen", inst="B") == pytest.approx(4050.0)
+
+
+@pytest.mark.parametrize("field,value,layer", [
+    ("lot_rounding", "nearest", 0), ("insufficient_margin_policy", "raise", 1),
+    ("liquidation_policy", "record", 2), ("liquidation_policy", "raise", 0),
+    ("margin_rates", {"BTCUSDT": .2}, 1), ("margin_rates", {}, 2),
+    ("roll_sizing", "match_notional", 0), ("roll_close_fallback_policy", "last_close", 2),
+    *(("execution_mode", "nominal_weight", i) for i in range(3)),
+])
+def test_nere3424_perp_preconditions_before_bundle(tmp_path, capsys, field, value, layer):
+    bt = {"futures_execution": {}, "top_k_strategy": {"futures_execution": {}}}
+    top = bt["top_k_strategy"]
+    if layer:
+        bt["futures_execution"]["execution_mode"] = "futures_contract"
+    (bt["futures_execution"], top, top["futures_execution"])[layer][field] = value
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"backtest": bt}))
+    rc, data = _run_cli([
+        "backtest", "--backend", "crypto_perp_native", "--bundle", str(tmp_path / "unread"),
+        "--config", str(cfg), "--output-root", str(tmp_path / "out"), "--dry-run",
+    ], capsys)
+    assert rc == 2 and f"futures_execution.{field}" in data["error"]["message"]
+    if field == "margin_rates":
+        assert "rules_path" in data["error"]["message"]
