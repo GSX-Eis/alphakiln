@@ -73,9 +73,11 @@ class _LiquidityRollPolicy:
             if not scores:
                 raise ValueError(f'Missing {self.field}: Session={decision} has no unexpired contracts')
             winners.append(min(scores)[2])
-        incumbent = inputs.incumbent or winners[0]
+        if not winners:
+            raise ValueError('Liquidity roll requires at least one decision session')
         candidate = winners[-1]
-        if forced_roll:
+        incumbent = inputs.incumbent
+        if incumbent is None or forced_roll:
             return candidate
         if len(set(winners)) == 1 and (not inputs.forward_only or
                 by_id[candidate].contract_month > by_id[incumbent].contract_month):

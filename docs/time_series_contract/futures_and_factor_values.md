@@ -57,8 +57,10 @@ python3 -m tools.agent_harness.cli build-roll-schedule --db work/input.duckdb \
 4. 品种已注册、未到期的具体合约组成候选全集，必须有 `contract_month`，共享日历。
    不从缺失报价推断尚未上市。决定所需持仓量 NULL、缺 Session、收盘桶不完整均报错，
    指明 `product_root`、Session、合约；批次校验后统一事务写入。
-   初始状态取首次确认窗口中最早 Session 的领先者，再应用 N 日确认与向远月限制；
-   后续增量从已有上一 Session 的 `to_contract` 延续。
+   首次建表时，`max_oi` 和 `max_volume` 取确认窗口中最近一个已完成决策 Session 的领先者作为初始主力。
+   仍对整个窗口校验缺失数据，并在 `oi_sources` 或 `volume_sources` 中记录源表。
+   后续增量从上一 Session 的 `to_contract` 延续，沿用连续确认、换月方向和到期规则。
+   对 `confirm_days > 1` 的旧表从首日重建时，首日合约及 `source_hash` 可能变化。
 
 表每天保存一条决定（无切换也保存），主键 `(product_root, effective_session_id)`：
 

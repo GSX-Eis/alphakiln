@@ -15,7 +15,7 @@ from backtest_and_analysis.time_series.labels import BarReturnLabeler
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from market_db_samples import declare_futures_bars
 from utils.bars.continuous import ContinuousBarSource, apply_roll_adjustments
-from utils.bars.futures_roll import build_roll_schedule, product_metadata
+from utils.bars.futures_roll import MissingSessionCloseError, build_roll_schedule, product_metadata
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule
 
@@ -173,6 +173,63 @@ def test_roll_adjustment_gap_zero_pollution_and_causality(
         apply_roll_adjustments(conn, hist_diff_mut, plans[:4], by_id, "diff_back_adjust")
         pd.testing.assert_frame_equal(hist_ratio_mut, hist_ratio_base)
         pd.testing.assert_frame_equal(hist_diff_mut, hist_diff_base)
+
+
+@pytest.mark.parametrize("rule,source_key", [("max_oi", "oi_sources"), ("max_volume", "volume_sources")])
+def test_cold_start_checks_entire_decision_window(roll_db_template, tmp_path, rule, source_key):
+    template, starts = roll_db_template
+    db = shutil.copy2(template, tmp_path / template.name)
+    with duckdb.connect(str(db), config={"threads": 1}) as conn:
+        conn.execute("DELETE FROM futures_roll_schedule")
+        # Jan 6-9 leaders: front, middle, middle, middle. Friday's decision takes effect on Monday.
+        front, middle, _ = CONTRACTS
+        conn.execute("UPDATE market_bars_1d SET open_interest=900 WHERE instrument_id=? AND timestamp_utc=?",
+                     [middle, starts[4]])
+        conn.execute("UPDATE market_bars_1d SET volume=open_interest")
+        args = dict(product_roots=["ES"], start="2026-01-09", end="2026-01-12", rule=rule, confirm_days=3)
+        build_roll_schedule(conn, **args)
+        rows = conn.execute("SELECT effective_session_id, decision_session_id, from_contract, to_contract, "
+                            "rule_params FROM futures_roll_schedule ORDER BY 1").fetchall()
+        assert [row[:4] for row in rows] == [
+            ("2026-01-09", "2026-01-08", None, middle),
+            ("2026-01-12", "2026-01-09", middle, middle),
+        ]
+        assert json.loads(rows[0][4])[source_key] == {
+            f"{day}/{contract}": "market_bars_1d" for day in SESSIONS[:3] for contract in CONTRACTS
+        }
+        conn.execute("DELETE FROM market_bars_1d WHERE instrument_id=? AND timestamp_utc=?", [front, starts[1]])
+        with pytest.raises(MissingSessionCloseError, match=r"Session=2026-01-06 contract=ES2602\.CME"):
+            build_roll_schedule(conn, **args)
+
+
+@pytest.mark.parametrize("gap", [0, 50, -30])
+def test_cold_start_then_confirmed_roll_returns(roll_db_template, tmp_path, gap):
+    """NERE-3417: compare the continuous return with closing and reopening across the weekend."""
+    template, starts = roll_db_template
+    _, old, new = CONTRACTS
+    with duckdb.connect(str(shutil.copy2(template, tmp_path / template.name)), config={"threads": 1}) as conn:
+        conn.execute("DELETE FROM futures_roll_schedule")
+        # Jan 5-9 winners: front, old, old, new, new. Only Monday should roll.
+        for i, contract in [(1, old), (3, new)]:
+            conn.execute("UPDATE market_bars_1d SET open_interest=900 WHERE timestamp_utc=? AND instrument_id=?",
+                         [starts[i], contract])
+        entry = 100.0 + gap
+        for i, contract, price in [(2, old, 98.0), (3, old, 101.0), (4, new, entry), (5, new, entry * 1.02)]:
+            conn.execute("UPDATE market_bars_1d SET open=?, high=?, low=?, close=? "
+                         "WHERE timestamp_utc=? AND instrument_id=?",
+                         [price, price + 1, price - 1, price, starts[i], contract])
+        build_roll_schedule(conn, product_roots=["ES"], start="2026-01-07", end="2026-01-12", confirm_days=2)
+        bars = ContinuousBarSource(conn).read("ES", "1d", "2026-01-07", "2026-01-12", adjust="ratio_back_adjust")
+        assert bars["contract_id"].tolist() == [old, old, old, new]
+        assert bars["is_roll_session"].tolist() == [False, False, False, True]
+        raw = conn.execute("SELECT timestamp_utc, instrument_id, close FROM market_bars_1d").fetchdf()
+        prices = raw.pivot(index="timestamp_utc", columns="instrument_id", values="close")
+        assert prices.loc[starts[4], new] - prices.loc[starts[4], old] == gap
+        old_leg = prices.loc[starts[2:5], old].pct_change().dropna()
+        new_leg = prices.loc[starts[5], new] / prices.loc[starts[4], new] - 1
+        returns = bars["close"].pct_change().iloc[1:]
+        np.testing.assert_allclose(returns, [*old_leg, new_leg], rtol=0, atol=1e-12)
+        assert bars["close"].iloc[-1] / bars["close"].iloc[0] == pytest.approx(100 / 98 * 1.02)
 
 
 def test_continuous_source_c3_gap_and_cross_roll_label(
