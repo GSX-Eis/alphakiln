@@ -1,6 +1,7 @@
 """Verification contracts, frozen options, policy, and canonical contract specs."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -148,10 +149,36 @@ def _bar_avail_ns(bar: _BarRow) -> int:
     return bar.end_ns if bar.avail_ns is None else bar.avail_ns
 
 
+class _CausalBarIndex(tuple[_BarRow, ...]):
+    """Immutable bar sequence with lazy prefix maxima for each requested view."""
+
+    def __init__(self, bars: Sequence[_BarRow]) -> None:
+        self._views: dict[tuple[bool, bool], dict[str | None, list[_BarRow]]] = {}
+
+    def latest(self, as_of_ns: int, session_date: str | None, finite: bool) -> _BarRow | None:
+        grouped = session_date is not None
+        mode = (grouped, finite)
+        if mode not in self._views:
+            buckets: dict[str | None, list[_BarRow]] = {}
+            for b in sorted(self, key=_bar_avail_ns):
+                if finite and not math.isfinite(b.close):
+                    continue
+                prefix = buckets.setdefault(b.session_date if grouped else None, [])
+                # Stable availability order breaks event-time ties, including exact duplicates.
+                if not prefix or (b.end_ns, b.start_ns) >= (prefix[-1].end_ns, prefix[-1].start_ns):
+                    prefix.append(b)
+            self._views[mode] = buckets
+        rows = self._views[mode].get(session_date, ())
+        i = bisect_right(rows, as_of_ns, key=_bar_avail_ns)
+        return rows[i - 1] if i else None
+
+
 def _latest_causal_bar(
     bars: Sequence[_BarRow], as_of_ns: int, *, session_date: str | None = None, require_finite_close: bool = True,
 ) -> _BarRow | None:
     """Filter bars by visible clock ``avail_ns <= as_of_ns`` first, then pick newest by event time ``(end_ns, start_ns)``."""
+    if isinstance(bars, _CausalBarIndex):
+        return bars.latest(as_of_ns, session_date, require_finite_close)
     best: _BarRow | None = None
     best_key: tuple[int, int, int] | None = None
     for b in bars:

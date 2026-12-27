@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from utils.slots.contracts import quantize_qty_to_step
@@ -173,22 +174,43 @@ class L2OrderbookStream:
         has_lvl, has_av = "level" in cols, "available_at_utc" in cols
         if not {"instrument_id", "timestamp_utc"}.issubset(cols) or seq_col is None or not (wide or long_fmt):
             raise self._err("orderbook_l2 missing required columns")
+
+        def clock(batch: pa.RecordBatch, name: str) -> np.ndarray:
+            col = batch.column(name)
+            if pa.types.is_timestamp(col.type):
+                if col.null_count:
+                    raise self._err(f"orderbook_l2 invalid {name}")
+                try:
+                    ns = col.cast(pa.timestamp("ns", tz=col.type.tz)).cast(pa.int64()).to_numpy()
+                except pa.ArrowInvalid:
+                    # Preserve pandas' error for timestamps outside the nanosecond range.
+                    return pd.DatetimeIndex(col.to_pandas()).as_unit("ns").asi8
+                if (ns == pd.NaT.value).any():
+                    raise self._err(f"orderbook_l2 invalid {name}")
+                return ns
+            parsed = pd.to_datetime(col.to_pandas(), utc=True, errors="coerce")
+            if parsed.isna().any():
+                raise self._err(f"orderbook_l2 invalid {name}")
+            return pd.DatetimeIndex(parsed).as_unit("ns").asi8
+
+        fields = ("bid_prices", "bid_sizes", "ask_prices", "ask_sizes") if wide else ("side", "price", "size")
+        if has_lvl and not wide:
+            fields += ("level",)
         active: dict[str, list[Any]] = {}
-        for batch in pf.iter_batches(batch_size=1024):
-            if (df := batch.to_pandas()).empty:
-                continue
-            if (ts_c := pd.to_datetime(df["timestamp_utc"], utc=True, errors="coerce")).isna().any():
-                raise self._err("orderbook_l2 invalid timestamp_utc")
-            ts_arr, av_arr = pd.DatetimeIndex(ts_c).as_unit("ns").asi8, None
-            if has_av:
-                if (av_c := pd.to_datetime(df["available_at_utc"], utc=True, errors="coerce")).isna().any():
-                    raise self._err("orderbook_l2 invalid available_at_utc")
-                av_arr = pd.DatetimeIndex(av_c).as_unit("ns").asi8
-            for i in range(len(df)):
-                inst, ts_ns, seq = str(df["instrument_id"].iat[i]).strip(), int(ts_arr[i]), self._ival(df[seq_col].iat[i], "sequence")
+        # Keep the original validation horizon: a bad future clock must not
+        # mask earlier snapshots. Arrow slices share the large read buffer.
+        batches = (chunk.slice(offset, 1024) for chunk in pf.iter_batches(batch_size=65536)
+                   for offset in range(0, chunk.num_rows, 1024))
+        for batch in batches:
+            ts_arr = clock(batch, "timestamp_utc")
+            av_arr = clock(batch, "available_at_utc") if has_av else None
+            df = batch.select(["instrument_id", seq_col, *fields]).to_pandas()
+            cols = {c: df[c].tolist() for c in df}
+            for i, raw_inst in enumerate(cols["instrument_id"]):
+                inst, ts_ns, seq = str(raw_inst).strip(), int(ts_arr[i]), self._ival(cols[seq_col][i], "sequence")
                 av_ns = max(ts_ns, int(av_arr[i])) if av_arr is not None else ts_ns
                 if wide:
-                    bp, bs, ap, asz = (df[c].iat[i] for c in ("bid_prices", "bid_sizes", "ask_prices", "ask_sizes"))
+                    bp, bs, ap, asz = (cols[c][i] for c in fields)
                     if not all(isinstance(x, (list, tuple, np.ndarray)) for x in (bp, bs, ap, asz)) or len(bp) != len(bs) or len(ap) != len(asz):
                         raise self._err(f"orderbook_l2 {inst}: expected equal-length level sequences")
                     yield (
@@ -197,9 +219,9 @@ class L2OrderbookStream:
                         tuple(sorted(((self._fval(p, f"{inst}.ap", pos=True), self._fval(s, f"{inst}.as")) for p, s in zip(ap, asz)))),
                     )
                     continue
-                if (side := str(df["side"].iat[i]).strip().lower()) not in ("bid", "ask"):
+                if (side := str(cols["side"][i]).strip().lower()) not in ("bid", "ask"):
                     raise self._err(f"orderbook_l2 {inst}: invalid side {side!r}")
-                px, sz = self._fval(df["price"].iat[i], f"{inst}.price", pos=True), self._fval(df["size"].iat[i], f"{inst}.size")
+                px, sz = self._fval(cols["price"][i], f"{inst}.price", pos=True), self._fval(cols["size"][i], f"{inst}.size")
                 for old_i in sorted((k for k, v in active.items() if k != inst and (v[2], v[0], k) < (av_ns, ts_ns, inst)), key=lambda k: (active[k][2], active[k][0], k)):
                     oc = active.pop(old_i)
                     yield (old_i, oc[0], oc[1], oc[2], tuple(sorted(oc[3], reverse=True)), tuple(sorted(oc[4])))
@@ -214,7 +236,7 @@ class L2OrderbookStream:
                         raise self._err(f"orderbook_l2 conflicting sequence for {inst} at {ts_ns}")
                     cur[2] = max(cur[2], av_ns)
                 if has_lvl:
-                    if (lk := (side, self._ival(df["level"].iat[i], f"{inst}.level", 0))) in cur[5]:
+                    if (lk := (side, self._ival(cols["level"][i], f"{inst}.level", 0))) in cur[5]:
                         raise self._err(f"orderbook_l2 duplicate level {lk} for {inst}")
                     cur[5].add(lk)
                 (cur[3] if side == "bid" else cur[4]).append((px, sz))

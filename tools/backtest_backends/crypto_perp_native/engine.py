@@ -426,16 +426,17 @@ class _CryptoPerpSimulation:
         me = _ts_ns(m_df["end_utc"], "mark.end") if "end_utc" in mcols else None
         ma = _ts_ns(m_df["available_at_utc"], "mark.avail") if "available_at_utc" in mcols else None
         mark_ev: dict[int, list[tuple[int, int, str, float, float, float]]] = {}
-        for i in range(len(m_df)):
-            if (cid := str(m_df["instrument_id"].iat[i]).strip()) not in self._meta:
+        prices = {c: m_df[c].tolist() for c in {mc, ml, mh}}
+        for i, raw_inst in enumerate(m_df["instrument_id"].tolist()):
+            if (cid := str(raw_inst).strip()) not in self._meta:
                 continue
             s_ns, e_ns = int(ms[i]), (int(me[i]) if me is not None else int(ms[i]))
             if me is not None and e_ns <= s_ns:
                 raise BacktestBackendError(f"mark_and_index_bars end_utc <= timestamp_utc for {cid}")
             if (eff_ns := max(e_ns, int(ma[i])) if ma is not None else e_ns) <= self._last_end:
-                c_px = _fin(m_df[mc].iat[i], f"mark.{mc}", pos=True)
-                lo_px = _fin(m_df[ml].iat[i], f"mark.{ml}", pos=True) if pd.notna(m_df[ml].iat[i]) else c_px
-                hi_px = _fin(m_df[mh].iat[i], f"mark.{mh}", pos=True) if pd.notna(m_df[mh].iat[i]) else c_px
+                c_px = _fin(prices[mc][i], f"mark.{mc}", pos=True)
+                lo_px = _fin(prices[ml][i], f"mark.{ml}", pos=True) if ml != mc and pd.notna(prices[ml][i]) else c_px
+                hi_px = _fin(prices[mh][i], f"mark.{mh}", pos=True) if mh != mc and pd.notna(prices[mh][i]) else c_px
                 mark_ev.setdefault(eff_ns, []).append((e_ns, s_ns, cid, lo_px, hi_px, c_px))
         return mark_ev
 
@@ -450,13 +451,14 @@ class _CryptoPerpSimulation:
         fts = _ts_ns(f_df["settlement_ts_utc" if "settlement_ts_utc" in f_df.columns else "timestamp_utc"], "funding_rates.ts")
         fav = _ts_ns(f_df["available_at_utc"], "funding_rates.avail") if "available_at_utc" in f_df.columns else None
         allowed_h = rules.carry_model.settlement_hours if (rules is not None and rules.carry_model.kind == "funding_rate") else None
-        for i in range(len(f_df)):
-            cid, ts_ns = str(f_df["instrument_id"].iat[i]).strip(), int(fts[i])
+        rates = f_df["funding_rate"].tolist()
+        for i, raw_inst in enumerate(f_df["instrument_id"].tolist()):
+            cid, ts_ns = str(raw_inst).strip(), int(fts[i])
             if cid not in self._meta or not funding_settlement_hour_matches(ts_ns, allowed_h) or not (self._first_start <= ts_ns < self._last_end):
                 continue
             if fav is not None and int(fav[i]) > ts_ns:
                 raise BacktestBackendError(f"funding_rates {cid}: available_at_utc ({int(fav[i])}) > settlement ({ts_ns})")
-            rate, bkt = _fin(f_df["funding_rate"].iat[i], f"funding_rate[{cid}]"), fund_ev.setdefault(ts_ns, {})
+            rate, bkt = _fin(rates[i], f"funding_rate[{cid}]"), fund_ev.setdefault(ts_ns, {})
             if cid in bkt and not math.isclose(bkt[cid], rate, rel_tol=0.0, abs_tol=1e-15):
                 raise BacktestBackendError(f"Conflicting duplicate funding_rate for ({cid}, {ts_ns})")
             self._diag["duplicate_funding_rows_skipped"] += int(cid in bkt)
