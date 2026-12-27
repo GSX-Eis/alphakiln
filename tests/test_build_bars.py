@@ -223,3 +223,31 @@ def test_legacy_source_in_database_with_other_instrument_metadata(tmp_path):
         from utils.bars.quality import BarDataQualityWarning
         with pytest.warns(BarDataQualityWarning):
             assert len(BarSource(conn).read(['000001.XSHG'], '15min', '2026-01-06', '2026-01-06', 'ETH')) == 1
+
+
+@pytest.mark.parametrize('flag,money,complete,total', [
+    (None, [1., 2., 3.], False, 6.),
+    (pd.NA, [1., 2., 3.], False, 6.),
+    ('absent', [1., 2., 3.], True, 6.),
+    (True, [1., None, 3.], True, None),
+    (True, [1., float('nan'), 3.], True, None),
+    (True, [None, np.nan, None], True, None),
+    (True, [0., 0., 0.], True, 0.),
+])
+def test_bucket_completeness_and_turnover(tmp_path, _bar_build_templates, flag, money, complete, total):
+    template, bars, meta, _ = _bar_build_templates('XSHG', 'segment_anchored')
+    db = shutil.copy2(template, tmp_path / 'bucket.duckdb')
+
+    class InputBars(BarSource):
+        def read_catalog_bars(self, *args, **kwargs):
+            frame = bars.iloc[:3].copy().assign(volume=200., money=money)
+            if not isinstance(flag, str):
+                frame['is_complete'] = pd.array([True, flag, True], dtype='boolean')
+            return frame
+
+    with duckdb.connect(str(db), config={'threads': 1}) as conn:
+        build_bars(conn, source='5min', targets=['15min'], instruments=meta.instrument_id.tolist(),
+                   start='2026-01-06', end='2026-01-06', bucket_strategy='segment_anchored',
+                   reader=InputBars(conn))
+        assert conn.execute('SELECT volume, money, is_complete FROM market_bars_15min').fetchall() == [
+            (600., total, complete)]

@@ -1854,3 +1854,74 @@ def test_cb2_weekly_cross_sectional_gate_keeps_weekly_output(
     res_bad = json.loads(capsys.readouterr().out)
     assert rc_bad == 2 and res_bad['ok'] is False and 'output_frequency' in res_bad['error']['message'].lower()
     assert not store_dir.exists()
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_published_varchar_precision_and_prefix(reverse, base_calendar):
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+    from utils.slots.pit_manifest import compute_pit_available_at_utc
+
+    day = '2024-04-20'
+    rows = [(day, '16:00:00'), (day + ' 14:30:00', '06:30:00'),
+            (day + 'T07:00:00Z', '07:00:00'), (day + 'T09:00:00.123+01:00', '08:00:00.123'),
+            (day + ' 00:00:00', None)]
+    if reverse:
+        rows.reverse()
+    values = pd.Series([s for s, _ in rows])
+    actual = compute_pit_available_at_utc(values, clock_kind='published', column_type='VARCHAR')
+    assert actual.tolist() == [pd.Timestamp(f'{day}T{t}Z' if t else '2024-04-19T16:00Z') for _, t in rows]
+
+    feature = 'fundamental_income_events.net_profit'
+    grid = pd.DataFrame(dict(instrument_id='A', session_id=day,
+                             timestamp_utc=pd.to_datetime([day + 'T' + t + 'Z' for t in
+                                                           ('06:29', '06:30', '06:31', '16:00')])))
+    with duckdb.connect() as conn:
+        conn.execute('CREATE TABLE fundamental_income_events(instrument_id VARCHAR, pub_date VARCHAR, net_profit DOUBLE)')
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        events = [(day, 90), (day + ' 14:30:00', 7)]
+        conn.executemany("INSERT INTO fundamental_income_events VALUES ('A', ?, ?)", events[::-1] if reverse else events)
+        full = reader.read_aux_features(grid, features=[feature])
+        assert full.timestamp_utc.tolist() == grid.timestamp_utc.iloc[1:].tolist()
+        assert full[feature].tolist() == [7, 7, 90]
+        conn.execute("UPDATE fundamental_income_events SET net_profit=1e6 WHERE net_profit=90")
+        shocked = reader.read_aux_features(grid, features=[feature])
+        conn.execute("DELETE FROM fundamental_income_events WHERE net_profit=1e6")
+        prefix = reader.read_aux_features(grid.iloc[:3], features=[feature])
+        for result in (full, shocked):
+            pd.testing.assert_frame_equal(result.iloc[:2], prefix)
+
+
+@pytest.mark.parametrize('kind,value,expected', [
+    ('VARCHAR', '2024-04-20 14:30:00', '06:30'),
+    ('DATE', '2024-04-20', '16:00'),
+    ('TIMESTAMP', '2024-04-20 14:30:00', '06:30'),
+    ('TIMESTAMPTZ', '2024-04-20 14:30:00+02:00', '12:30'),
+])
+def test_published_sql_precision_and_override(kind, value, expected):
+    from utils.slots.pit_manifest import compute_pit_available_at_utc
+
+    with duckdb.connect() as conn:
+        values = conn.execute(f'SELECT ?::{kind} AS pub_date FROM range(2)', [value]).fetchdf()
+    override = pd.Timestamp('2024-04-20T01:00Z')
+    actual = compute_pit_available_at_utc(values.pub_date, clock_kind='published', column_type=kind,
+                                          precise_utc=pd.Series([pd.NaT, override]))
+    assert actual.tolist() == [pd.Timestamp(f'2024-04-20T{expected}Z'), override]
+
+
+@pytest.mark.parametrize("published", ["2024-04-20T14:30:00.123+08", "2024-04-20T01:30:00.123-05"])
+def test_published_varchar_fractional_seconds_with_hour_offset(base_calendar, published):
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    stamp = pd.Timestamp("2024-04-20T06:30:00.123Z")
+    grid = pd.DataFrame({"instrument_id": ["A"], "session_id": ["2024-04-20"],
+                         "timestamp_utc": [stamp]})
+    feature = "fundamental_income_events.net_profit"
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute("CREATE TABLE fundamental_income_events "
+                     "(instrument_id VARCHAR, pub_date VARCHAR, net_profit DOUBLE)")
+        conn.execute("INSERT INTO fundamental_income_events VALUES (?, ?, ?)",
+                     ["A", published, 7.0])
+        actual = CnEquityAuxFeatures(conn, base_calendar).read_aux_features(
+            grid, features=[feature])
+    assert actual["available_at_utc"].tolist() == [stamp]
+    assert actual[feature].tolist() == [7.0]

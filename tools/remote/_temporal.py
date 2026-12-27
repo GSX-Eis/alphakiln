@@ -33,7 +33,7 @@ def parse_temporal_date(
     elif isinstance(raw, (datetime, pd.Timestamp, np.datetime64)):
         ts = pd.Timestamp(raw)
     elif allow_epoch_ns and isinstance(raw, Integral) and not isinstance(raw, bool):
-        ts = pd.Timestamp(int(raw))
+        ts = pd.Timestamp(int(raw), tz="UTC")
     else:
         raise ValueError(f"Unsupported temporal date value: {raw!r}")
     if pd.isna(ts):
