@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, field, replace
+from functools import partial
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -1149,11 +1150,15 @@ def _evaluate_bar_groups(
                 )
                 for group, table in observed
             }
+            if split is not None and not time_series and None not in calendars:
+                annualization = dict(annual_trading_days_resolver=partial(_portfolio_annual_trading_days, calendars))
+            else:
+                annualization = dict(annual_trading_days=_portfolio_annual_trading_days(calendars, panel.assets))
             evaluation = engine.evaluate(
                 panel, split=split, expected_grid=expected, signal_valid=signal_valid,
                 signal_available_at=clock, entry_timestamps=entries, exit_timestamps=exits,
                 descriptive_samples=samples, return_unit=return_unit, session_dates=session_dates,
-                annual_trading_days=_portfolio_annual_trading_days(calendars, panel.assets),
+                **annualization,
                 **({
                     'session_calendar_conflict': session_calendar_conflict,
                     'session_dates_resolver': session_dates_resolver,

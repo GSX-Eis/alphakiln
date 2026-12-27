@@ -936,3 +936,36 @@ def test_bar_portfolio_annual_sessions(mode, assets, split):
         for row in mixed:
             assert row['annual_trading_days'] == (365.0 if row['instrument_id'] == 'A' else 252.0)
             assert row['status'] == 'ok'
+
+
+@pytest.mark.parametrize("mixed_split,weekday_signal", [("oos", 1.), ("train", 1.), ("oos", np.nan)])
+def test_cs_split_annualization_uses_only_scheduled_assets(mixed_split, weekday_signal):
+    """NERE-3421 I1/I2: the other window's calendar cannot change a clean split."""
+    days = ["2026-12-04", "2026-12-07", "2026-12-08", "2026-12-09"]
+    mixed_days = days[2:] if mixed_split == "oos" else days[:2]
+    utc = SessionCalendar("UTC_24X7", days[0], days[-1])
+    weekday = SessionCalendar("Weekday", days[0], days[-1], custom_sessions={
+        "timezone": "UTC", "dates": mixed_days, "segments": [{
+            "open": "14:30", "close": "14:50", "open_day_offset": 0, "close_day_offset": 0}],
+    })
+    bars = pd.concat([pd.DataFrame(dict(
+        timestamp_utc=pd.date_range(f"{day}T14:30Z", periods=4, freq="5min"),
+        instrument_id=asset, frequency="5min", open=100., high=120., low=80.,
+        close=100. + sign * step * np.arange(4), volume=1., source="SYNTHETIC",
+        data_version="v1", factor_value=weekday_signal if asset == "B" else sign,
+    )) for step, day in enumerate(days, 1)
+        for asset, sign in [("A", -1), ("C", 1), ("B", 1)] if asset != "B" or day in mixed_days])
+    split = {"train_end": "2026-12-07T23:00Z", "oos_start": "2026-12-08T00:00Z"}
+
+    def metrics(data):
+        rows = evaluate_bars(
+            data, labeler=BarReturnLabeler({"A": utc, "B": weekday, "C": utc}, horizons=[1]),
+            analysis_mode="cross_sectional", split=split, min_cross_section_size=2,
+        ).portfolio_metrics
+        return {row["split"]: row for row in rows}
+
+    before, after = metrics(bars[bars.instrument_id != "B"]), metrics(bars)
+    clean_split = "train" if mixed_split == "oos" else "oos"
+    assert before[clean_split] == after[clean_split]
+    assert after[clean_split]["annual_trading_days"] == 365.0
+    assert after[mixed_split]["annual_trading_days"] == 252.0
