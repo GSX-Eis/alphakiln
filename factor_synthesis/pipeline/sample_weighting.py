@@ -48,8 +48,9 @@ def compute_return_based_weights(
         log: Optional logger.
 
     Returns:
-        1-D weights normalised to mean 1 per date (globally if cross-sectional
-        weighting is disabled). All-zero groups stay zero. Returns ``None``
+        Non-finite labels get zero weight. Finite labels are normalised to
+        mean 1 per date (globally if cross-sectional weighting is disabled).
+        All-zero groups stay zero. Returns ``None``
         if method is ``"none"`` or not specified.
     """
     log = log or logger
@@ -76,7 +77,7 @@ def compute_return_based_weights(
         )
         return None
 
-    # Validate the active strategy before singleton date groups can skip it.
+    # Validate even when every label is missing.
     if method == "return_magnitude":
         cap = sw_cfg.get("cap", 0.10)
         if np.isnan(cap) or cap < 0:
@@ -94,10 +95,12 @@ def compute_return_based_weights(
             raise ValueError(
                 f"top_pct + bottom_pct must be <= 1.0, got {top_pct} + {bottom_pct}"
             )
+        has_positive_bucket = False
         for key, default in (("top_weight", 5.0), ("mid_weight", 1.0), ("bottom_weight", 0.5)):
             value = sw_cfg.get(key, default)
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{key} must be nonnegative and finite")
+            has_positive_bucket |= value > 0
     elif method == "softmax":
         _softmax_temperature(sw_cfg)
     elif method == "asymmetric_linear":
@@ -106,16 +109,31 @@ def compute_return_based_weights(
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{key} must be nonnegative and finite")
 
-    if cross_sectional:
-        weights = _apply_cross_sectional(y_values, y_index, fn, sw_cfg, log)
-    else:
-        weights = fn(y_values, sw_cfg)
-        w_mean = weights.mean()
-        if w_mean > 0:
-            weights = weights / w_mean
+    weights = np.zeros(len(y_values), dtype=float)
+    if not len(weights):
+        return weights
 
-    # Log diagnostics
-    n_eff = float(weights.sum() ** 2 / (weights ** 2).sum()) if len(weights) > 0 else 0.0
+    finite = np.isfinite(y_values)
+    if cross_sectional:
+        dates = y_index.get_level_values(0)
+        groups = (finite & (dates == dt) for dt in dates.unique())
+    else:
+        groups = (finite,)
+
+    for mask in groups:
+        labels = y_values[mask]
+        if not len(labels):
+            continue
+        if cross_sectional and method == "quantile" and len(labels) == 1:
+            # A singleton has no relative rank. Only an all-zero bucket policy excludes it.
+            weights[mask] = float(has_positive_bucket)
+            continue
+        group_weights = fn(labels, sw_cfg)
+        mean = group_weights.mean()
+        weights[mask] = group_weights / mean if mean > 0 else group_weights
+
+    denom = float((weights ** 2).sum())
+    n_eff = float(weights.sum() ** 2 / denom) if denom > 0.0 else 0.0
     log.info(
         "[ReturnWeight] method=%s, n=%d, n_eff=%.1f (%.1f%%), "
         "w_min=%.4f, w_max=%.4f, w_std=%.4f",
@@ -134,34 +152,6 @@ def compute_return_based_weights(
 # ---------------------------------------------------------------------------
 # Internal strategy implementations
 # ---------------------------------------------------------------------------
-
-def _apply_cross_sectional(
-    y_values: np.ndarray,
-    y_index: pd.MultiIndex,
-    fn,
-    sw_cfg: dict,
-    log: logging.Logger,
-) -> np.ndarray:
-    """Apply a weighting function cross-sectionally (per date)."""
-    dates = y_index.get_level_values(0)
-    unique_dates = dates.unique()
-    weights = np.ones(len(y_values), dtype=float)
-
-    for dt in unique_dates:
-        mask = dates == dt
-        y_cs = y_values[mask]
-        if len(y_cs) < 2:
-            # Too few stocks on this date – uniform weight
-            continue
-        w_cs = fn(y_cs, sw_cfg)
-        # Per-date normalise to mean = 1 so dates are equally represented
-        w_mean = w_cs.mean()
-        if w_mean > 0:
-            w_cs = w_cs / w_mean
-        weights[mask] = w_cs
-
-    return weights
-
 
 def _return_magnitude_weights(y: np.ndarray, cfg: dict) -> np.ndarray:
     """

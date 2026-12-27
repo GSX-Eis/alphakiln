@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -264,14 +265,97 @@ def test_disabled_or_unknown_strategy_does_not_validate_unused_parameters(method
     ("quantile", {"top_weight": 0.0, "mid_weight": 0.0, "bottom_weight": 0.0}),
     ("asymmetric_linear", {"positive_scale": 0.0, "negative_scale": 0.0, "epsilon": 0.0}),
 ])
-def test_legal_zero_weights_are_not_replaced(method, config):
+@pytest.mark.parametrize("labels", [[-0.2, 0.0, 0.2], [np.inf, np.nan, 0.2]])
+def test_legal_zero_weights_are_not_replaced(method, config, labels, caplog):
     index = pd.MultiIndex.from_product([[pd.Timestamp("2026-01-02")], ["A", "B", "C"]])
-    with np.errstate(invalid="ignore"):
+    with warnings.catch_warnings(), caplog.at_level(logging.INFO):
+        warnings.simplefilter("error", RuntimeWarning)
         weights = compute_return_based_weights(
-            np.array([-0.2, 0.0, 0.2]), index,
+            np.array(labels), index,
             {"sample_weight_method": method, "sample_weight_config": config},
         )
     np.testing.assert_array_equal(weights, np.zeros(3))
+    assert "n_eff=0.0 (" in caplog.text
+
+
+# NERE-3412: missing labels must not change another sample's rank or scale.
+@pytest.mark.parametrize("method,raw", [
+    ("quantile", [.5, 1., 1., 5.]),
+    ("softmax", np.exp([-.03, .01, .02, .05])),
+    ("return_magnitude", [.01, .02, .03, .06]),
+    ("asymmetric_linear", [.04, .04, .07, .16]),
+])
+def test_finite_label_weights_and_reentry(method, raw):
+    cfg = {"sample_weight_method": method}
+    index = pd.MultiIndex.from_product([[1, 2, 3], list("ABCDE")])
+    y = np.array([-.03, .01, .02, .05, np.nan])
+    prefix = compute_return_based_weights(y, index[:5], cfg)
+    np.testing.assert_allclose(prefix[:4], raw / np.mean(raw))
+    assert prefix[4] == 0.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        missing = np.full(5, np.nan)
+        np.testing.assert_array_equal(compute_return_based_weights(missing, index[:5], cfg), 0.)
+        for future in (y[::-1], [np.inf, -np.inf, np.nan, 1e6, -1e6]):
+            panel = compute_return_based_weights(np.r_[y, missing, future], index, cfg)
+            np.testing.assert_array_equal(panel[:5], prefix)
+            np.testing.assert_array_equal(panel[5:10], 0.)
+            np.testing.assert_allclose(panel[10:], compute_return_based_weights(
+                np.asarray(future), index[10:], cfg))
+            assert np.isfinite(panel).all()
+            np.testing.assert_array_equal(panel[10:][~np.isfinite(future)], 0.)
+        rng = np.random.default_rng(3412)
+        for i in range(20):
+            cfg["sample_weight_config"] = {"cross_sectional": bool(i % 2)}
+            labels = rng.permutation(np.r_[rng.normal(size=12), np.nan, np.inf, -np.inf])
+            valid = np.isfinite(labels)
+            weights = compute_return_based_weights(labels, index, cfg)
+            np.testing.assert_array_equal(weights[~valid], 0.)
+            np.testing.assert_allclose(weights[valid], compute_return_based_weights(
+                labels[valid], index[valid], cfg))
+
+
+@pytest.mark.parametrize("backend", ["native", "qlib"])
+def test_lgb_finite_label_and_weight_alignment(monkeypatch, backend):
+    from factor_synthesis.qlib_adapter import qlib_lgb_model as lgb
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    dates = pd.date_range("2024-01-02", periods=3)
+    index = pd.MultiIndex.from_product([dates[::2], list("ABCD")], names=["datetime", "instrument"])
+    data = FactorPilotDataset(
+        pd.DataFrame({"x": np.arange(8.)}, index=index),
+        pd.DataFrame({"y": [1., np.nan, 2., 3., np.inf, 4., -np.inf, 5.]}, index=index),
+        {"train": (dates[0], dates[0]), "valid": (dates[2], dates[2])},
+    )
+    data.raw_returns = pd.Series([.05, .1, np.nan, -.03], index=index[:4])
+    monkeypatch.setattr(lgb, "QLIB_LGB_AVAILABLE", backend == "qlib")
+    monkeypatch.setattr(lgb, "_ensure_qlib_initialized", lambda: True)
+    model = lgb.QlibLGBWrapper({"_label_exit_dates": {dates[0]: dates[1]},
+                                "sample_weight_method": "quantile"})
+
+    def check(X, y, Xv, yv, weights):
+        assert X.index.equals(y.index) and y.index.equals(index[[0, 2, 3]])
+        assert Xv.index.equals(yv.index) and yv.index.equals(index[[5, 7]])
+        np.testing.assert_array_equal(y, [1., 2., 3.])
+        np.testing.assert_array_equal(yv, [4., 5.])
+        np.testing.assert_allclose(weights, [20 / 11, 0., 2 / 11])
+        return {"n": len(X)}
+
+    def reprepare(dataset, weights):
+        train, valid = dataset.prepare(["train", "valid"])
+        assert weights.index.equals(train.index)
+        return check(train.feature, train.label.y, valid.feature, valid.label.y, weights)
+
+    monkeypatch.setattr(model, "_fit_with_native", check)
+    monkeypatch.setattr(model, "_fit_with_qlib", reprepare)
+    assert model.fit(data) == {"n": 3}
+    assert data.feature_df.index.equals(index)
+    data.raw_returns[:] = np.nan
+    with pytest.raises(ValueError, match="weight"):
+        model.fit(data)
+    data.label_df.loc[index[4:], "y"] = np.nan
+    with pytest.raises(ValueError, match="finite labels"):
+        model.fit(data)
 
 
 @pytest.mark.parametrize("method", ["return_magnitude", "quantile", "softmax", "asymmetric_linear"])
