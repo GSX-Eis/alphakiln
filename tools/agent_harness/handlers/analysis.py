@@ -79,6 +79,26 @@ def _is_native_cs_slot_request(args: argparse.Namespace, raw_config: dict | None
     return explicit_cs and has_slot
 
 
+def _dry_run_inputs(slot, config, run_id, snapshot):
+    from backtest_and_analysis.analysis_runner.batch_workers import (
+        _precalculate_dynamic_pools, parse_dynamic_pool_config,
+    )
+    from backtest_and_analysis.evaluation.acceptance_binding import database_snapshot, effective_input_metrics
+    from utils.session_calendar import CalendarCoverageError
+
+    pools = None
+    selected = parse_dynamic_pool_config(config)
+    if config.get("use_dynamic_pools") and len(selected) == 1:
+        try:
+            pools = _precalculate_dynamic_pools({**config, "_slot": slot}, selected)[selected[0]["name"]]
+        except CalendarCoverageError:
+            # Frequency-only preflights can use defaults outside the Slot calendar.
+            pass
+    if database_snapshot(slot.bar_feed.connection) != snapshot:
+        raise ValueError("Analysis preflight snapshot changed")
+    return effective_input_metrics(run_id, snapshot, pools, config.get("start_date"), config.get("end_date"))
+
+
 def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     from tools.agent_harness.handlers import remote
 
@@ -229,6 +249,7 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                 causal_gate_policy=getattr(args, "causal_gate_policy", None),
                 neutralization_modes=parsed_neu_modes,
                 filter_pools=True,
+                parse_pool_filters=native_cs_slot and args.dry_run and single_raw_pool,
             )
         except (OSError, ValueError, TypeError) as exc:
             preflight_artifacts = runner._common_artifacts(output_dir) + [
@@ -313,6 +334,7 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                 "--config",
                 str(resolved_config_path) if runner._is_external_workspace() else args.config,
             ])
+    dry_inputs = {}
     native_slot_meta: dict[str, Any] | None = None
     if native_cs_slot:
         raw_dict = raw_config if isinstance(raw_config, dict) else {}
@@ -355,6 +377,11 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                             )
                             result.error["message"] = msg
                             return runner._complete_result(result, json_out=args.json_out)
+                        snapshot = None
+                        if args.dry_run and opened_slot.provider_kind == "cn_equity_bars":
+                            from backtest_and_analysis.evaluation.acceptance_binding import try_database_snapshot
+
+                            snapshot = try_database_snapshot(opened_slot.bar_feed.connection)
                         factor_arg = args.factor or cfg_dict.get("factor_file")
                         if isinstance(factor_arg, str) and factor_arg.strip():
                             factor_path = (
@@ -383,6 +410,8 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                             ]
                             if len(set(resolved_freqs)) == 1:
                                 native_slot_meta["frequency"], native_slot_meta["output_frequency"] = resolved_freqs[0]
+                        if snapshot is not None:
+                            dry_inputs = _dry_run_inputs(opened_slot, effective_config, effective_run_id, snapshot)
             except (OSError, ValueError, TypeError, LookupError) as exc:
                 result = runner._failure_result(
                     action=action, mode="preflight", output_dir=output_dir, run_id=args.run_id, command=command,
@@ -432,6 +461,7 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             "planned_factor": args.factor or "",
             "planned_config": args.config or "",
             "planned_materialize_only": bool(args.materialize_only),
+            **dry_inputs,
             **({"slot_identity": native_slot_meta, **native_slot_meta} if native_slot_meta else {}),
         }
         return runner._complete_result(
@@ -457,6 +487,16 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             use_dynamic=args.use_dynamic, materialize_only=args.materialize_only,
             mining_only=args.mining_only,
         )
+        if native_cs_slot and not metrics["_execution_failed"]:
+            from backtest_and_analysis.evaluation.acceptance_binding import effective_input_metrics
+
+            items = metrics["analysis_items"]
+            if len(items) == 1 and items[0]["mode"] == "materialize_only":
+                item = items[0]
+                metrics.update(effective_input_metrics(
+                    effective_run_id, item, item.get("period_pools_map_mat"),
+                    item.get("start_date"), item.get("end_date"),
+                ))
         if resolved_config_sha256 is not None:
             metrics.setdefault("source_config_path", str(resolved_config_path))
             metrics.setdefault("resolved_config_sha256", resolved_config_sha256)

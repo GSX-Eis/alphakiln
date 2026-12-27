@@ -249,7 +249,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         )
 
     from backtest_and_analysis.evaluation.acceptance_binding import (
-        database_snapshot, factor_source_sha256, try_database_snapshot,
+        database_snapshot, effective_input_metrics, factor_source_sha256, try_database_snapshot,
     )
     from utils.code_version import resolve_code_version
     from backtest_and_analysis.factor_loader import FactorLoader
@@ -406,6 +406,10 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             }
             return runner._complete_result(result, json_out=params.json_out)
 
+        if modes == {"cross_sectional"} and metrics["provider"] == "cn_equity_bars":
+            metrics.update(effective_input_metrics(
+                params.run_id, snapshot, {f"{start_date}..{end_date}": instruments}, start_date, end_date,
+            ))
         return runner._complete_result(
             runner._success_result(
                 **common,
