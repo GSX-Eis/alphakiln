@@ -1212,3 +1212,16 @@ def test_cte_join_expands_qualified_star(tmp_path, prefix, source, qualifier, co
     assert rec["verdict"] == ("blocked" if reason else "native"), rec
     if reason:
         assert rec["reason"].startswith(f"[{reason}]")
+
+
+@pytest.mark.parametrize("column,verdict", [
+    ("MyAlias", "native"), ("MYALIAS", "native"), ("UnknownAlias", "blocked"),
+    ("INSTRUMENT_ID", "blocked"),
+])
+def test_cte_join_mixed_case_alias(tmp_path, column, verdict):
+    sql = ("WITH c AS (SELECT close AS MyAlias, instrument_id FROM market_bars_1d) "
+           f"SELECT {column} FROM c JOIN market_bars_1d p ON c.instrument_id = p.instrument_id")
+    path = tmp_path / "factor.py"
+    path.write_text(f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n", encoding="utf-8")
+    rec, _ = scan_file(path, load_capability(), root_dir=tmp_path)
+    assert rec["verdict"] == verdict, rec
