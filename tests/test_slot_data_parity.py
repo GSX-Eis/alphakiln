@@ -22,6 +22,29 @@ DATES = ('2026-01-06', '2026-01-07', '2026-01-08')
 pytestmark = pytest.mark.usefixtures('warm_market_calendars')
 
 
+@pytest.mark.parametrize('value,kind,expected', [
+    ('2025-04-15', 'DATE', '2025-04-15T16:00Z'),
+    ('2025-04-15 00:00:00', 'DATE', '2025-04-15T16:00Z'),
+    ('2025-04-15T00:00:00', 'DATE', '2025-04-15T16:00Z'),
+    (' 2025-04-15 00:00 ', 'DATE', '2025-04-15T16:00Z'),
+    ('2025-04-15 00:00:00.000', 'DATE', '2025-04-15T16:00Z'),
+    ('2025-04-15T00:00:00.000000', 'DATE', '2025-04-15T16:00Z'),
+    ('2025-04-15 08:30:00', 'TIMESTAMP', '2025-04-15T00:30Z'),
+    ('2025-04-15T00:00:01', 'TIMESTAMP', '2025-04-14T16:00:01Z'),
+    ('2025-04-15 00:00:00.000001', 'TIMESTAMP', '2025-04-14T16:00:00.000001Z'),
+    ('2025-04-15T00:00:00+08:00', 'TIMESTAMPTZ', '2025-04-14T16:00Z'),
+    ('2025-04-15T00:00:00Z', 'TIMESTAMPTZ', '2025-04-15T00:00Z'),
+])
+def test_published_clock_parity(value, kind, expected):
+    from utils.slots.pit_manifest import compute_pit_available_at_utc
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        row = conn.execute(f'SELECT ? AS text_value, ?::{kind} AS typed_value', [value, value]).fetchdf()
+    for values, dtype in [(row.text_value, 'VARCHAR'), (row.typed_value, kind)]:
+        actual = compute_pit_available_at_utc(values, clock_kind='published', column_type=dtype)
+        assert actual.item() == pd.Timestamp(expected)
+
+
 @pytest.fixture(scope='module')
 def _ashare_parity_db(tmp_path_factory):
     from test_slot_jq_ashare_local import _prices
