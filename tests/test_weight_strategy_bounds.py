@@ -94,8 +94,8 @@ def test_full_bottom_zero_preserves_cross_sectional_prefix(future):
     ))
     prefix = compute_return_based_weights(labels[:1], index[:1], config)
     weights = compute_return_based_weights(labels, index, config)
-    np.testing.assert_array_equal(prefix, [1.])
-    np.testing.assert_array_equal(weights[1:], [0., 0.])
+    np.testing.assert_array_equal(prefix, [0.])
+    np.testing.assert_array_equal(weights, [0., 0., 0.])
     np.testing.assert_array_equal(weights[:1], prefix)
 
 
