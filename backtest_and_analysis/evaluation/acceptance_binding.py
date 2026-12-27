@@ -242,10 +242,13 @@ def effective_input_metrics(run_id, snapshot, pools, start_date, end_date) -> di
     if not instruments:
         return {}
     if len(normalized) == 1:
-        # A single native rebalance covers the same window as a static gate.
         if not _text(start_date) or not _text(end_date):
             return {}
-        normalized = {f"{start_date}..{end_date}": instruments}
+        # Only a gate window or a single pool effective from the start spans the full window.
+        start = pd.Timestamp(start_date).date().isoformat()
+        if start in normalized or f"{start_date}..{end_date}" in normalized:
+            end = pd.Timestamp(end_date).date().isoformat()
+            normalized = {f"{start}..{end}": instruments}
     return {"effective_inputs": dict(
         run_id=run_id, snapshot_sha256=digest,
         period_pools_sha256=_sha(_json(normalized)), instruments_sha256=_sha(_json(instruments)),

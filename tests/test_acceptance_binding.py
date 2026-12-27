@@ -558,18 +558,39 @@ def test_factor_source_tracks_loader_bytes(tmp_path, native_inputs):
 
 
 @pytest.fixture(scope="module")
-def changed_db(tmp_path_factory, native_inputs):
-    db = tmp_path_factory.mktemp("changed") / "other.duckdb"
-    shutil.copyfile(native_inputs[0], db)
+def full_window_db(tmp_path_factory):
+    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db, make_cn_equity_bars_profile
+
+    # Monthly selection needs a complete month. Keep the original open sessions
+    # so the first rebalance is exactly the first day of the analysis window.
+    profile = make_cn_equity_bars_profile(coverage_start="2026-01-01", coverage_end="2026-01-31")
+    db = build_native_cn_equity_mini_db(tmp_path_factory.mktemp("month") / "full.duckdb",
+                                       include_5m=False, profile=profile)
     with duckdb.connect(str(db)) as conn:
-        conn.execute("CREATE TABLE extra AS SELECT 1 AS value")
-    assert db.read_bytes() != native_inputs[0].read_bytes()
+        conn.execute("""
+            INSERT INTO ref_trading_calendar (calendar_id, trade_date, is_open)
+            SELECT 'XSHG', day, false
+            FROM generate_series(DATE '2026-01-01', DATE '2026-01-31', INTERVAL 1 DAY) AS days(day)
+            WHERE day NOT BETWEEN DATE '2026-01-05' AND DATE '2026-01-16'
+        """)
     return db
 
 
-@pytest.mark.parametrize("change", ["baseline", "database", "pool", "no_pread"])
+@pytest.fixture(scope="module")
+def changed_db(tmp_path_factory, full_window_db):
+    db = tmp_path_factory.mktemp("changed") / "other.duckdb"
+    shutil.copyfile(full_window_db, db)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE extra AS SELECT 1 AS value")
+    assert db.read_bytes() != full_window_db.read_bytes()
+    return db
+
+
+@pytest.mark.parametrize("change", ["baseline", "database", "pool", "no_pread", "weekly", "weekly_raw", "monthly_raw"])
 @pytest.mark.parametrize("stage", ["dry", "mat", "gate"])
-def test_native_wrapper_effective_inputs(tmp_path, native_inputs, changed_db, monkeypatch, capsys, change, stage):
+def test_native_wrapper_effective_inputs(
+    tmp_path, native_inputs, full_window_db, changed_db, monkeypatch, capsys, change, stage,
+):
     import run_analysis_main
     from tools.agent_harness import runner
     from tools.agent_harness.cli import main
@@ -588,18 +609,21 @@ def test_native_wrapper_effective_inputs(tmp_path, native_inputs, changed_db, mo
 
     monkeypatch.setattr(runner, "_run_subprocess", run_worker)
     db, source, slot = native_inputs
-    if change == "database":
-        db = changed_db
+    weekly = change in {"weekly", "weekly_raw"}
+    if not weekly:
+        db = changed_db if change == "database" else full_window_db
     if change == "no_pread":
         monkeypatch.delattr(os, "pread", raising=False)
     snapshot = hashlib.sha256(db.read_bytes()).hexdigest()
     count = 3 if change == "pool" else 2
     instruments = ["000001.XSHE", "000002.XSHE", "600000.XSHG"][:count]
-    start, end = "2026-01-13", "2026-01-16"
+    start, end = ("2026-01-13" if weekly else "2026-01-05"), "2026-01-16"
+    if change in {"weekly_raw", "monthly_raw"}:
+        start, end = ("2026-1-13" if weekly else "2026-1-5"), "2026-1-16"
     config = tmp_path / "analysis.json"
     config.write_text(json.dumps(dict(
         slot_db=str(db), analysis_period=dict(start_date=start, end_date=end),
-        dynamic_pools=dict(all_a=dict(rebalance_schedule="weekly", max_stocks=count)),
+        dynamic_pools=dict(all_a=dict(rebalance_schedule="weekly" if weekly else "monthly", max_stocks=count)),
         results_database=dict(duckdb_path=str(tmp_path / "out.duckdb"),
                               factor_values_store=str(tmp_path / "store")),
     )))
@@ -620,7 +644,13 @@ def test_native_wrapper_effective_inputs(tmp_path, native_inputs, changed_db, mo
     if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
         assert "effective_inputs" not in metrics
     else:
-        pools = {f"{start}..{end}": instruments}
+        period = "2026-01-13..2026-01-16" if weekly else "2026-01-05..2026-01-16"
+        if weekly and stage != "gate":
+            period = "2026-01-15"
+        if stage == "mat":
+            effective_date = "2026-01-15" if weekly else "2026-01-05"
+            assert metrics["analysis_items"][0]["period_pools_map_mat"] == {effective_date: instruments}
+        pools = {period: instruments}
         assert metrics["effective_inputs"] == dict(
             run_id=run_id, snapshot_sha256=snapshot,
             period_pools_sha256=binding._sha(binding._json(pools)),
