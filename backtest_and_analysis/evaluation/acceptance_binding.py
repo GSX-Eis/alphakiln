@@ -106,9 +106,9 @@ def _cache(paths):
                  and item["cache_hit"] is False, "cache miss")
 
 
-def _materialized(*, store, evidence, expected_grid):
-    _cache(evidence["effective_cache_paths"])
-    paths = evidence["effective_cache_paths"]
+def _materialization_paths(evidence):
+    paths = evidence.get("effective_cache_paths")
+    _cache(paths)
     directories = {item["name"]: item["path"] for item in paths}
     expected = {"factor_value", "panel", "shared", "causal_gate", "quant_cache", "forward_returns"}
     _require(directories.keys() == expected and len(paths) == len(expected), "incomplete cache paths")
@@ -117,6 +117,11 @@ def _materialized(*, store, evidence, expected_grid):
     _require(root.is_absolute() and directories["forward_returns"] == str((root / "forward_returns").resolve())
              and directories["panel"] == directories["causal_gate"] == str((root / "factor_values").resolve()),
              "configured cache directories")
+    return paths
+
+
+def _materialized(*, store, evidence, expected_grid):
+    _materialization_paths(evidence)
     r = evidence["receipt"]
     _require(evidence["factor_identity_hash"] == r["factor_identity_hash"], "factor_identity_hash")
     _require(type(r["inserted"]) is int and r["inserted"] > 0 and type(r["skipped"]) is int
@@ -148,8 +153,7 @@ def _pool_map(pools):
 
 def _launch_paths(run):
     evidence = run["evidence"]
-    paths = evidence.get("effective_cache_paths")
-    _cache(paths)
+    paths = _materialization_paths(evidence)
     roots = {run["store"].root.resolve()}
     for path in [item["path"] for item in paths] + [evidence.get("output_root")]:
         if path is not None:
@@ -158,12 +162,37 @@ def _launch_paths(run):
     return roots
 
 
+def _cold_config(run):
+    config_bytes, raw = run.get("config_bytes"), run.get("execution_result_bytes")
+    _require(isinstance(config_bytes, bytes) and isinstance(raw, bytes), "cold launch artifacts")
+    evidence = run["evidence"]
+    # The orchestrator adds launch metadata after the worker emits its analysis item.
+    item = evidence.copy()
+    for key in ("execution_id", "config_sha256", "output_root", "execution", "dependency_closure_sha256",
+                "closure_hashes", "commit_sha", "analysis_mode"):
+        item.pop(key, None)
+    result = _execution_artifact(raw, config_bytes, item)
+    _require(result.get("execution_id") == evidence["execution_id"], "execution_id")
+    _require(result["config_sha256"] == evidence["config_sha256"], "config_sha256")
+    config = json.loads(config_bytes)
+    _require(isinstance(config, dict), "config")
+    period, outputs = config.get("analysis_period"), config.get("results_database")
+    _require(isinstance(period, dict) and all(period.get(k) == evidence[k] for k in ("start_date", "end_date")),
+             "config window")
+    _require(isinstance(outputs, dict) and _text(outputs.get("factor_values_store"))
+             and Path(outputs["factor_values_store"]).resolve() == run["store"].root, "config store")
+    # Only per-launch write locations may differ. Keep all input paths and settings.
+    for key in ("factor_values_store", "duckdb_path", "parquet_dir"):
+        outputs.pop(key, None)
+    return _sha(_json(config))
+
+
 def verify_dual_cold_start(cold_run_1, cold_run_2):
     """Compare independently sampled launches before re-reading the stores.
 
-    Enrich each materialization's evidence with the frozen config digest,
-    dependency closure digest, execution settings and launch ID from the
-    orchestrator. Include output_root when supplied.
+    Supply config_bytes and execution_result_bytes alongside each store.
+    Enrich evidence with its raw config digest, dependency closure digest,
+    execution settings, launch ID and output_root when supplied.
     """
     a, b = cold_run_1["evidence"], cold_run_2["evidence"]
     for evidence in (a, b):
@@ -181,15 +210,20 @@ def verify_dual_cold_start(cold_run_1, cold_run_2):
     _require(a["receipt"] != b["receipt"] and
              a["raw_sha256"].get("batches.jsonl") != b["raw_sha256"].get("batches.jsonl"),
              "independent write receipts")
-    for field in ("factor_source_sha256", "dependency_closure_sha256", "config_sha256", "db_snapshot_sha256",
+    for field in ("factor_source_sha256", "dependency_closure_sha256", "db_snapshot_sha256",
                   "provider", "slot_id", "slot_config_hash", "calendar_id", "calendar_hash", "profile_hash",
                   "adjustment_policy", "frequency", "output_frequency", "start_date", "end_date", "execution"):
         _require(a.get(field) is not None and _json(a[field]) == _json(b.get(field)), field)
     for field in ("commit_sha", "closure_hashes", "db_size", "db_mtime_ns", "db_device", "db_inode", "analysis_mode"):
         _require(_json(a.get(field)) == _json(b.get(field)), field)
     _require(_pool_map(a.get("period_pools_map_mat")) == _pool_map(b.get("period_pools_map_mat")), "period pools")
-    left = _materialized(**cold_run_1)
-    _require(left == _materialized(**cold_run_2), "canonical_data_sha256")
+    _require(_cold_config(cold_run_1) == _cold_config(cold_run_2), "frozen config")
+
+    def read(run):
+        return _materialized(store=run["store"], evidence=run["evidence"], expected_grid=run["expected_grid"])
+
+    left = read(cold_run_1)
+    _require(left == read(cold_run_2), "canonical_data_sha256")
     return left
 
 
@@ -287,14 +321,9 @@ def effective_input_metrics(run_id, snapshot, pools, start_date, end_date) -> di
     instruments = sorted({code for ids in normalized.values() for code in ids})
     if not instruments:
         return {}
-    if len(normalized) == 1:
-        if not _text(start_date) or not _text(end_date):
-            return {}
-        # Only a gate window or a single pool effective from the start spans the full window.
-        start = pd.Timestamp(start_date).date().isoformat()
-        if start in normalized or f"{start_date}..{end_date}" in normalized:
-            end = pd.Timestamp(end_date).date().isoformat()
-            normalized = {f"{start}..{end}": instruments}
+    if not _text(start_date) or not _text(end_date):
+        return {}
+    normalized = _pool_coverage(normalized, start_date, end_date)
     return {"effective_inputs": dict(
         run_id=run_id, snapshot_sha256=digest,
         period_pools_sha256=_sha(_json(normalized)), instruments_sha256=_sha(_json(instruments)),
@@ -330,13 +359,15 @@ def _check_gate_provenance(metrics, expected, mat, mat_inputs):
 
 def _execution_artifact(raw, config_bytes, evidence):
     result = json.loads(raw)
-    _require(result["schema_version"] == "execution_result.v1"
-             and result["command"] == "single-factor-analysis"
-             and result["execution"]["status"] == "succeeded", "materialization execution")
-    _require(result["config_sha256"] == _sha(config_bytes), "config_sha256")
-    _require(_json(result["metrics"]["analysis_items"]) == _json([evidence])
+    _require(isinstance(result, dict) and result.get("schema_version") == "execution_result.v1"
+             and result.get("command") == "single-factor-analysis"
+             and isinstance(result.get("execution"), dict) and result["execution"].get("status") == "succeeded",
+             "materialization execution")
+    _require(result.get("config_sha256") == _sha(config_bytes), "config_sha256")
+    _require(isinstance(result.get("metrics"), dict) and _json(result["metrics"].get("analysis_items")) == _json([evidence])
              and evidence["mode"] == "materialize_only" and evidence["status"] == "succeeded",
              "materialization evidence")
+    return result
 
 
 def _comparisons(report, kind, minimum):
@@ -396,19 +427,25 @@ def _day(value):
     return date(*map(int, value.split("-"))).isoformat()
 
 
-def _static_pools(metrics, materialized, resolved):
-    start, end = _day(metrics["start_date"]), _day(metrics["end_date"])
+def _pool_coverage(pools, start_date, end_date):
+    """Collapse a dated schedule only when the same members cover the entire window."""
+    start, end = _day(start_date), _day(end_date)
+    _require(start <= end, "period pools")
     window = f"{start}..{end}"
-    members = _members(metrics["instruments"])
-    gate = {window: members}
+    if pools.keys() == {f"{start_date}..{end_date}"}:
+        return {window: next(iter(pools.values()))}
+    if min(pools) == start and all(
+        start <= key <= end and key == _day(key) and ids == pools[start] for key, ids in pools.items()
+    ):
+        return {window: pools[start]}
+    return pools
+
+
+def _static_pools(metrics, materialized, resolved):
+    start, end = metrics["start_date"], metrics["end_date"]
+    gate = _pool_coverage({f"{start}..{end}": _members(metrics["instruments"])}, start, end)
     pools = _pool_map(materialized)
-    _require(start <= end and pools == _pool_map(resolved), "period pools")
-    if pools != gate:
-        # Dated memberships persist until the next change. A later first
-        # rebalance leaves the prefix uncovered, even if the union matches.
-        _require(min(pools) == start and all(
-            start <= key <= end and key == _day(key) and ids == members for key, ids in pools.items()
-        ), "period pools")
+    _require(pools == _pool_map(resolved) and _pool_coverage(pools, start, end) == gate, "period pools")
     return gate
 
 

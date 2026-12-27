@@ -21,7 +21,7 @@ def calendar():
     return SessionCalendar("XSHG", "2026-01-05", "2026-01-16", rth_reference_calendar="XSHG")
 
 
-def cold(root, calendar, *, reverse=False, change="", policy="dynamic_pit"):
+def materialized(root, calendar, *, reverse=False, change="", policy="dynamic_pit"):
     frame, identity = _batch(
         calendar, "1m", code_version="1" * 40, adjustment_policy=policy,
         slot_data_fingerprint=dict(db_id="demo", profile_hash="c" * 64, market_domain="cn_equity"),
@@ -54,15 +54,33 @@ def cold(root, calendar, *, reverse=False, change="", policy="dynamic_pit"):
         db_snapshot_sha256="a" * 64, factor_identity_hash=receipt["factor_identity_hash"],
         effective_cache_paths=paths,
         period_pools_map_mat={"2026-01-05": ["X"]},
-        factor_source_sha256="d" * 64, dependency_closure_sha256="e" * 64, config_sha256="f" * 64,
-        execution={"analysis_mode": "cross_sectional"}, execution_id=root.name,
-        output_root=str(root.with_name(root.name + "-output")),
+        factor_source_sha256="d" * 64,
         provider="cn_equity_bars", calendar_id="XSHG", calendar_hash=calendar.calendar_hash,
         start_date="2026-01-05", end_date="2026-01-16", slot_id="test_market",
         slot_config_hash="b" * 64, profile_hash="c" * 64, adjustment_policy=policy,
         frequency="1min", output_frequency="1min",
     )
     return dict(store=store, evidence=evidence, expected_grid=grid)
+
+
+def cold(root, calendar, *, reverse=False, change="", config=None):
+    run = materialized(root, calendar, reverse=reverse, change=change)
+    evidence = run["evidence"]
+    if config is None:
+        config = {
+            "analysis_period": {k: evidence[k] for k in ("start_date", "end_date")},
+            "results_database": {"factor_values_store": str(root)},
+        }
+    config_path, result_path = root.with_suffix(".json"), root.with_suffix(".result.json")
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    with execution_result(result_path, command="single-factor-analysis", config_path=config_path,
+                          run_id=root.name, execution_id=root.name) as result:
+        result["execution"].update(expected=1, completed=1)
+        result["metrics"]["analysis_items"] = [evidence.copy()]
+    evidence.update(config_sha256=result["config_sha256"], execution_id=result["execution_id"],
+                    dependency_closure_sha256="e" * 64, execution={"analysis_mode": "cross_sectional"},
+                    output_root=str(root.with_name(root.name + "-output")))
+    return run | dict(config_bytes=config_path.read_bytes(), execution_result_bytes=result_path.read_bytes())
 
 
 def digest(run):
@@ -139,16 +157,57 @@ def test_cold_launch_integrity(tmp_path, calendar, fault):
         binding.verify_dual_cold_start(first, second)
 
 
+@pytest.mark.parametrize("fault,reason", [
+    ("", None), ("pool", "frozen config"), ("input", "frozen config"), ("seed", "frozen config"),
+    ("table", "frozen config"), ("window", "config window"), ("store", "config store"),
+    ("raw", "config_sha256"), ("result", "config_sha256"), ("id", "execution_id"),
+    ("item", "materialization evidence"), ("missing", "cold launch artifacts"),
+])
+def test_cold_launch_configs_bind_independent_stores(tmp_path, calendar, fault, reason):
+    def launch(side, change=""):
+        root = tmp_path / side
+        outputs = dict(duckdb_path=str(root.with_suffix(".duckdb")), parquet_dir=str(tmp_path / f"{side}-parts"),
+                       factor_values_store=str(tmp_path / "first" if change == "store" else root))
+        if change == "table":
+            outputs["output_table"] = "changed"
+        return cold(root, calendar, config=dict(
+            results_database=outputs, slot_db="other.duckdb" if change == "input" else "input.duckdb",
+            dynamic_pools={"all_a": {"max_stocks": 3 if change == "pool" else 2}},
+            analysis_period=dict(start_date="2026-01-12" if change == "window" else "2026-01-05",
+                                 end_date="2026-01-16"),
+            seed=13 if change == "seed" else 12,
+        ))
+
+    first, second = launch("first"), launch("second", fault)
+    if fault == "raw":
+        second["config_bytes"] += b" "
+    elif fault == "result":
+        second["execution_result_bytes"] = first["execution_result_bytes"]
+    elif fault == "missing":
+        del second["config_bytes"]
+    elif fault == "id":
+        second["evidence"]["execution_id"] = "other"
+    elif fault == "item":
+        result = json.loads(second["execution_result_bytes"])
+        result["metrics"]["analysis_items"] = [first["evidence"]]
+        second["execution_result_bytes"] = json.dumps(result).encode()
+    if reason:
+        with pytest.raises(ValueError, match=reason):
+            binding.verify_dual_cold_start(first, second)
+    else:
+        assert first["evidence"]["config_sha256"] != second["evidence"]["config_sha256"]
+        assert digest(first) == digest(second)
+        assert binding.verify_dual_cold_start(first, second) == digest(first)
+
+
 def harness(metrics):
     return json.dumps(dict(ok=True, exit_code=0, metrics=metrics,
                            command=dict(name="verify-factor-causality", mode="local"))).encode()
 
 
 def setup_binding(tmp_path, calendar, policy="dynamic_pit"):
-    run = cold(tmp_path / "store", calendar, policy=policy)
+    run = materialized(tmp_path / "store", calendar, policy=policy)
     mat = run["evidence"]
-    for field in ("config_sha256", "dependency_closure_sha256", "execution", "execution_id", "output_root"):
-        del mat[field]
     metrics = {k: mat[k] for k in ("slot_id", "slot_config_hash", "calendar_id", "calendar_hash",
                                   "provider", "profile_hash", "frequency", "output_frequency", "start_date", "end_date")}
     metrics["instruments"] = ["X"]
@@ -801,6 +860,26 @@ def test_native_wrapper_effective_inputs(
         )
 
 
+def test_constant_rebalances_share_pool_digest(tmp_path, calendar):
+    args = setup_binding(tmp_path, calendar)
+    pools = {"2026-01-05": ["X"], "2026-01-12": ["X"]}
+    evidence = args["materialization"]["evidence"]
+    evidence["period_pools_map_mat"] = args["resolved_pools"] = pools
+    result = json.loads(args["execution_result_bytes"])
+    result["metrics"]["analysis_items"] = [evidence]
+    args["execution_result_bytes"] = json.dumps(result).encode()
+    record = binding.build_acceptance_binding_record(**args)
+    mat = binding.effective_input_metrics(
+        "mat", evidence, pools, evidence["start_date"], evidence["end_date"]
+    )["effective_inputs"]
+    gate = binding.effective_input_metrics(
+        "gate", evidence, record["period_pools_map_gate"],
+        evidence["start_date"], evidence["end_date"],
+    )["effective_inputs"]
+    assert mat["period_pools_sha256"] == gate["period_pools_sha256"]
+    assert mat["period_pools_sha256"] == record["common"]["period_pools_sha256"]
+
+
 def test_effective_inputs_keep_dated_membership_and_union():
     from random import Random
 
@@ -824,6 +903,9 @@ def test_effective_inputs_keep_dated_membership_and_union():
     continuous = read({**periods, "2026-01-12": ["A", "乙"]})["effective_inputs"]
     assert continuous["instruments_sha256"] == expected["instruments_sha256"]
     assert continuous["period_pools_sha256"] != expected["period_pools_sha256"]
+    assert continuous == read({"2026-01-05..2026-01-23": ["乙", "A"]})["effective_inputs"]
+    late = {"2026-01-12": ["A", "乙"], "2026-01-19": ["A", "乙"]}
+    assert read(late)["effective_inputs"]["period_pools_sha256"] == binding._sha(binding._json(late))
     assert read({}) == read({"2026-01-05": []}) == {}
     for invalid in [None, "", "a" * 63, "g" * 64]:
         snapshot["db_snapshot_sha256"] = invalid
