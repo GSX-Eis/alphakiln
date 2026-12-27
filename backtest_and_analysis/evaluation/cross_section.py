@@ -450,6 +450,7 @@ def evaluate_cross_section(
     portfolio_diagnostics: bool = True,
     return_unit: ReturnUnit = "decimal",
     session_dates: npt.ArrayLike | None = None,
+    annual_trading_days: float | None = None,
     session_calendar_conflict: bool = False,
     _point_ic: kernels.CorrelationResult | None = None,
     _point_hac: HACInterval | None = None,
@@ -657,6 +658,7 @@ def evaluate_cross_section(
             direction=direction,
             return_unit=return_unit,
             session_dates=session_dates,
+            annual_trading_days=annual_trading_days,
             session_calendar_conflict=session_calendar_conflict,
         )
         if portfolio_diagnostics else None

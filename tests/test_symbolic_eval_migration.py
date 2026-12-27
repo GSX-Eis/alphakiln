@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from scripts.migrate_symbolic_eval_to_namespace import (
     render_namespace_expression,
     rewrite_source,
@@ -45,3 +47,11 @@ def test_rewrite_source_skips_non_matching_files() -> None:
 
     assert result.changed is False
     assert result.skipped_reason == "no_matching_eval_assignment"
+
+
+@pytest.mark.parametrize("expression,expected", [
+    ("sequence(3)", "namespace['sequence'](3)"),
+    ("ts_slope(features['daily_close'], 3)", "namespace['ts_slope'](features['daily_close'], 3)"),
+])
+def test_render_trend_expression(expression, expected):
+    assert render_namespace_expression(expression) == expected

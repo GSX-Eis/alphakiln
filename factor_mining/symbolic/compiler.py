@@ -35,9 +35,14 @@ def _expression_uses_operator(node, names: set[str]) -> bool:
 
 @lru_cache(maxsize=1)
 def _default_operator_registry() -> dict[str, OperatorSpec]:
-    return build_operator_registry(
+    operators = build_operator_registry(
         {"search": {"enable_full_dsl": True, "constants": {"enabled": True}}}
     )
+    # Historical sequence expressions still require their original warmup on replay.
+    operators["sequence"] = OperatorSpec(
+        "sequence", 1, 2, category="auxiliary", arg_types=("window",), lookback="rolling",
+    )
+    return operators
 
 
 def _used_operators(node) -> set[str]:

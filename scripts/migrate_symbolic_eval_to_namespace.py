@@ -36,6 +36,7 @@ ALLOWED_CALLS = frozenset(
         "neutralize_styles",
         "pct_change",
         "power",
+        "sequence",
         "sign",
         "sqrt",
         "sub",

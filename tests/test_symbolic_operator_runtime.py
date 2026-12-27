@@ -994,4 +994,43 @@ def test_nere3288_intraday_vwap_money_and_close_i5_three_path_parity(field: str,
     np.testing.assert_allclose(shared.loc[(d2, "B")], expected_b, atol=1e-12, rtol=0.0)
 
 
+@pytest.mark.parametrize("search", [{"enable_full_dsl": True}, {"dsl": "full"}])
+def test_trend_candidates_use_slope_without_sequence(search):
+    from factor_mining.symbolic.dso_tokens import build_dso_vocab
+    from factor_mining.symbolic.feature_space import build_operator_registry
 
+    cfg = {"search": search, "features": {"daily_price_fields": ["close"]}}
+    space = build_feature_space(cfg)
+    vocab = build_dso_vocab(space, search)
+    for names in (build_operator_registry(cfg), space.operators, {t.value for t in vocab.tokens}):
+        assert "sequence" not in names and "ts_slope" in names
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["sequence", "ts_slope"])
+def test_trend_compiled_replay_i5(tmp_path, legacy):
+    from factor_mining.symbolic.expression import deserialize_expression
+
+    cfg = {"search": {"enable_full_dsl": True}, "features": {"daily_price_fields": ["close"]}}
+    days = pd.bdate_range("2024-01-02", periods=6)
+    raw = pd.DataFrame({"date": days, "code": "A", "close": np.arange(6) * 2., "factor": 1.})
+    frame = raw.rename(columns={"close": "daily_close"})
+    close = _feature("daily_close")
+    if legacy:
+        seq = deserialize_expression({"kind": "operator", "value": "sequence",
+                                      "children": [{"kind": "window", "value": 3}]})
+        np.testing.assert_array_equal(evaluate_expression(seq, frame), [1, 2, 3, 3, 3, 3])
+        expr, expected = _op("add", close, seq), [1, 4, 7, 9, 11, 13]
+    else:
+        expr, expected = _op("ts_slope", close, _window(3)), [np.nan, np.nan, 2., 2., 2., 2.]
+    np.testing.assert_allclose(evaluate_expression(expr, frame), expected)
+    prefix = evaluate_expression(expr, frame.iloc[:4])
+    frame.loc[4:, "daily_close"] = [1e6, np.nan]
+    np.testing.assert_allclose(evaluate_expression(expr, frame).iloc[:4], prefix)
+    path = compile_factor_file(
+        SearchCandidate(expr, {}, {}, 0., 1), cfg, build_feature_space(cfg), tmp_path / "trend.py",
+    )
+    cls = FactorLoader.load_factor_class_from_file(str(path))[0]
+    sys.modules.pop(FactorLoader._module_name_for_path(path), None)
+    assert cls.REQUIRED_HISTORY_WINDOW == 3
+    factor = cls(None, "trend", "2024-01-02", "2024-01-09", ["A"], pit_enabled=False)
+    np.testing.assert_allclose(factor.calculate_factor(raw)["A"], expected)

@@ -1003,3 +1003,12 @@ def test_split_session_dates_resolver_per_window(conflict_split: str) -> None:
             panel, split=split, signal_available_at=times, exit_timestamps={1: exits},
             entry_timestamps={1: exits}, session_dates_resolver=_resolver,
         )
+
+
+@pytest.mark.parametrize("days", [252.0, 365.0])
+def test_cross_section_portfolio_annual_sessions(days):
+    panel = _panel([[-1., 0., 1.]] * 3, [[0., 0., x] for x in (.01, .02, .03)])
+    pm = evaluate_cross_section(panel, hac_lag=0, annual_trading_days=days).portfolio_metrics
+    assert pm.annual_trading_days == days
+    assert pm.returns == pytest.approx(.02 * days)
+    assert pm.sharpe == pytest.approx(2 * np.sqrt(days))

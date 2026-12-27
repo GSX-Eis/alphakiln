@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, field, replace
+from functools import partial
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -396,7 +397,7 @@ def _observed_panel(group: _LabelGroup) -> _ObservedLabels:
 def _scheduled_group_slices(
     group: _LabelGroup, observed: _ObservedLabels, calendar_identity: Mapping[str, Any] | None,
     *, declared_calendars: Mapping[str | None, SessionCalendar] | None = None, by_availability: bool,
-) -> tuple[pd.Index, list[tuple[str, pd.DatetimeIndex, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+) -> tuple[dict[str | None, SessionCalendar], list[tuple[str, pd.DatetimeIndex, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
     times, assets = group.times, observed.panel.assets
     calendars = _calendars_from_identity(calendar_identity, declared_calendars=declared_calendars) if calendar_identity and not times.empty else {}
     view = calendar_identity.get('view', 'ETH') if calendar_identity else 'ETH'
@@ -432,14 +433,27 @@ def _scheduled_group_slices(
                 slices.append((asset, axis, owners, fac_out, ret_out, val_out, elig_out))
                 continue
         slices.append((asset, axis, owners, factor_c, ret_c, valid_c, elig_c))
-    return assets, slices
+    return calendars, slices
+
+
+def _portfolio_annual_trading_days(
+    calendars: Mapping[str | None, object], assets: Iterable[str],
+) -> float | None:
+    from utils.session_calendar import calendar_annual_sessions
+
+    if None in calendars:
+        return calendar_annual_sessions(calendars[None])
+    bases = {calendar_annual_sessions(calendars.get(asset)) for asset in assets}
+    # Keep the portfolio default for mixed bases, independently of session-date conflicts.
+    return next(iter(bases)) if len(bases) == 1 else None
 
 
 def _scheduled_cs_portfolio(
     group: _LabelGroup, observed: _ObservedLabels, calendar_identity: Mapping[str, Any] | None,
     *, declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
 ) -> PortfolioMetrics:
-    assets, slices = _scheduled_group_slices(
+    assets = observed.panel.assets
+    calendars, slices = _scheduled_group_slices(
         group, observed, calendar_identity, declared_calendars=declared_calendars, by_availability=True,
     )
     grid = pd.DatetimeIndex([], tz='UTC')
@@ -470,6 +484,7 @@ def _scheduled_cs_portfolio(
     return compute_cross_section_portfolio_metrics(
         panel, eligible=elig_mat, direction=1, return_unit='percent',
         session_dates=session_dates, session_calendar_conflict=session_calendar_conflict,
+        annual_trading_days=_portfolio_annual_trading_days(calendars, assets),
     )
 
 
@@ -477,7 +492,7 @@ def _scheduled_ts_portfolio_rows(
     group: _LabelGroup, observed: _ObservedLabels, calendar_identity: Mapping[str, Any] | None,
     *, declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
 ) -> list[dict[str, Any]]:
-    _, slices = _scheduled_group_slices(
+    calendars, slices = _scheduled_group_slices(
         group, observed, calendar_identity, declared_calendars=declared_calendars, by_availability=False,
     )
     has_h1 = group.horizon == 1
@@ -492,6 +507,7 @@ def _scheduled_ts_portfolio_rows(
         ts_a = compute_time_series_portfolio_metrics(
             panel_a, eligible=elig[:, None], directional_signal=panel_a.factor, direction=1,
             expected_grid=np.ones((len(axis), 1), dtype=bool), return_unit='percent', session_dates=owners,
+            annual_trading_days=_portfolio_annual_trading_days(calendars, (asset,)),
         )
         inst_pm = ts_a.instruments[asset]
         dates_arr = owners if owners is not None else axis.strftime('%Y-%m-%d').to_numpy(dtype=object)
@@ -1099,6 +1115,7 @@ def _evaluate_bar_groups(
     mode = evaluator.analysis_mode
     time_series = mode == 'time_series'
     engine = EvaluationEngine(mode, 'bar')
+    calendars = labeler.calendar if isinstance(labeler.calendar, Mapping) else {None: labeler.calendar}
     groups: dict[tuple[str, str | None], list[_LabelGroup]] = {}
     for group in prepared.groups(by_instrument=time_series):
         instrument = group.assets[group.instruments[0]] if time_series else None
@@ -1133,10 +1150,15 @@ def _evaluate_bar_groups(
                 )
                 for group, table in observed
             }
+            if split is not None and not time_series and None not in calendars:
+                annualization = dict(annual_trading_days_resolver=partial(_portfolio_annual_trading_days, calendars))
+            else:
+                annualization = dict(annual_trading_days=_portfolio_annual_trading_days(calendars, panel.assets))
             evaluation = engine.evaluate(
                 panel, split=split, expected_grid=expected, signal_valid=signal_valid,
                 signal_available_at=clock, entry_timestamps=entries, exit_timestamps=exits,
                 descriptive_samples=samples, return_unit=return_unit, session_dates=session_dates,
+                **annualization,
                 **({
                     'session_calendar_conflict': session_calendar_conflict,
                     'session_dates_resolver': session_dates_resolver,

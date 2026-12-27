@@ -496,6 +496,7 @@ def evaluate_time_series(
     portfolio_diagnostics: bool = True,
     return_unit: ReturnUnit = "decimal",
     session_dates: npt.ArrayLike | None = None,
+    annual_trading_days: float | None = None,
     _point_estimates: Mapping[Hashable, TimeSeriesInstrument] | None = None,
     _reuse_phase_zero: Set[Hashable] = frozenset(),
 ) -> TimeSeriesResult:
@@ -663,6 +664,7 @@ def evaluate_time_series(
             expected_grid=grid,
             return_unit=return_unit,
             session_dates=session_dates,
+            annual_trading_days=annual_trading_days,
         )
         if portfolio_diagnostics else None
     )

@@ -85,6 +85,7 @@ def evaluate_splits(
     session_dates_resolver: Callable[
         [npt.NDArray[np.bool_]], tuple[npt.ArrayLike | Sequence[str] | None, bool]
     ] | None = None,
+    annual_trading_days_resolver: Callable[[pd.Index], float | None] | None = None,
     **statistics_options: Any,
 ) -> dict[str, SplitEvaluation]:
     """Evaluate the two signal-time windows with horizon-specific exit purging.
@@ -106,6 +107,8 @@ def evaluate_splits(
             raise ValueError("session_dates_resolver must be callable")
         if mode != "cross_section":
             raise ValueError("session_dates_resolver requires cross_section mode")
+    if annual_trading_days_resolver is not None and mode != "cross_section":
+        raise ValueError("annual_trading_days_resolver requires cross_section mode")
     validate_return_unit(return_unit)
     normalized_session_dates = (
         None if (session_calendar_conflict or session_dates_resolver is not None)
@@ -202,6 +205,10 @@ def evaluate_splits(
             split_conflict = session_calendar_conflict
             split_dates = None if normalized_session_dates is None else normalized_session_dates[rows]
         if mode == "cross_section":
+            if annual_trading_days_resolver is not None:
+                # Use scheduled assets even when their factors or forward returns are missing.
+                assets = panel.assets if grid is None else panel.assets[grid[rows].any(axis=0)]
+                statistics_options["annual_trading_days"] = annual_trading_days_resolver(assets)
             statistics = evaluate_cross_section(
                 current, signal_valid=signal_mask, n_quantiles=n_quantiles, direction=direction,
                 portfolio_diagnostics=portfolio_diagnostics, return_unit=return_unit, session_dates=split_dates,
