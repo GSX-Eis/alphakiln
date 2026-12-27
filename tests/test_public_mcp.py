@@ -708,8 +708,8 @@ def test_mcp_remote_disable_switch_blocks_all_remote_entries_without_subprocess_
         with monkeypatch.context() as mp:
             _no_worker(mp, "worker/subprocess called while remote disabled")
             _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), executor="colab"))
-            _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), remote_dir=str(remote_dir)))
-            _assert_rejected(mcp_server.run_time_series_analysis(str(bars_cfg), wait_sec=1))
+            _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), executor="colab", remote_dir=str(remote_dir)))
+            _assert_rejected(mcp_server.run_time_series_analysis(str(bars_cfg), executor="colab", wait_sec=1))
             _assert_rejected(mcp_server.get_remote_job_status("job-1", remote_dir=str(remote_dir)))
             _assert_rejected(mcp_server.collect_remote_job("job-1", remote_dir=str(remote_dir)))
             _assert_rejected(mcp_server.cancel_remote_job("job-1", remote_dir=str(remote_dir)))
@@ -717,8 +717,8 @@ def test_mcp_remote_disable_switch_blocks_all_remote_entries_without_subprocess_
     # 1. Environment variable switch across all 6 MCP remote entry modes + local unaffected.
     monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", "1")
     _assert_all_6_blocked_without_subprocess()
-    assert mcp_server.run_single_factor_analysis(str(daily_cfg), executor="local", dry_run=True)["ok"] is True
-    assert mcp_server.run_time_series_analysis(str(bars_cfg), executor="local", dry_run=True)["ok"] is True
+    assert mcp_server.run_single_factor_analysis(str(daily_cfg), executor="local", wait_sec=10, dry_run=True)["ok"] is True
+    assert mcp_server.run_time_series_analysis(str(bars_cfg), executor="local", remote_dir=str(remote_dir), wait_sec=10, dry_run=True)["ok"] is True
     monkeypatch.delenv("ALPHAKILN_DISABLE_REMOTE")
 
     # 2. Config-file switches (ALPHAKILN_CONFIG and ./alphakiln.toml) across all 6 MCP remote entry modes.
@@ -755,10 +755,10 @@ def test_mcp_remote_disable_switch_blocks_all_remote_entries_without_subprocess_
     with monkeypatch.context() as mp:
         _no_worker(mp, "worker/subprocess called at MCP guard")
         _assert_rejected(mcp_server.run_single_factor_analysis(str(disabled_daily), executor="colab"))
-        _assert_rejected(mcp_server.run_time_series_analysis(str(disabled_bars), remote_dir=str(remote_dir)))
+        _assert_rejected(mcp_server.run_time_series_analysis(str(disabled_bars), executor="colab", remote_dir=str(remote_dir)))
         for bad_cfg in ("", str(tmp_path / "missing.json"), str(sym_cfg), str(bad_ext)):
             _assert_rejected(mcp_server.run_single_factor_analysis(bad_cfg, executor="colab"), expected_code="security_audit_failed")
-            _assert_rejected(mcp_server.run_time_series_analysis(bad_cfg, wait_sec=1), expected_code="security_audit_failed")
+            _assert_rejected(mcp_server.run_time_series_analysis(bad_cfg, executor="colab", wait_sec=1), expected_code="security_audit_failed")
         _assert_rejected(mcp_server.run_single_factor_analysis(str(malformed_cfg), executor="colab"), expected_code="remote_config_invalid")
 
 
@@ -789,8 +789,8 @@ def test_fastmcp_stdio_remote_disable_switch_and_local_parity(tmp_path: Path) ->
                 await session.initialize()
                 for tool_name, args in (
                     ("run_single_factor_analysis", {"config_path": str(daily_cfg), "executor": "colab"}),
-                    ("run_single_factor_analysis", {"config_path": str(daily_cfg), "remote_dir": str(remote_dir)}),
-                    ("run_time_series_analysis", {"config_path": str(bars_cfg), "wait_sec": 1}),
+                    ("run_single_factor_analysis", {"config_path": str(daily_cfg), "executor": "colab", "remote_dir": str(remote_dir)}),
+                    ("run_time_series_analysis", {"config_path": str(bars_cfg), "executor": "colab", "wait_sec": 1}),
                     ("get_remote_job_status", {"job_id": "job-1", "remote_dir": str(remote_dir)}),
                     ("collect_remote_job", {"job_id": "job-1", "remote_dir": str(remote_dir)}),
                     ("cancel_remote_job", {"job_id": "job-1", "remote_dir": str(remote_dir)}),
@@ -801,7 +801,7 @@ def test_fastmcp_stdio_remote_disable_switch_and_local_parity(tmp_path: Path) ->
                     assert res.structuredContent["error"]["code"] == "remote_execution_disabled"
                     assert json.loads(res.content[0].text) == res.structuredContent
                 local_res = await session.call_tool(
-                    "run_single_factor_analysis", {"config_path": str(daily_cfg), "executor": "local", "dry_run": True},
+                    "run_single_factor_analysis", {"config_path": str(daily_cfg), "executor": "local", "remote_dir": str(remote_dir), "dry_run": True},
                 )
                 assert local_res.isError is False
                 assert local_res.structuredContent["ok"] is True
@@ -1681,3 +1681,13 @@ def test_verify_causality_rejects_invalid_enum_from_config_and_pyproject_declare
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert "pydantic>=2,<3" in pyproject["project"]["dependencies"]
+
+
+@pytest.mark.parametrize("run", [mcp_server.run_single_factor_analysis, mcp_server.run_time_series_analysis])
+@pytest.mark.parametrize("wait", [-5, float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("disabled", ["0", "1"])
+def test_local_wait_sec_mcp(run, wait, disabled, monkeypatch):
+    monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", disabled)
+    result = run("unused.json", executor="local", wait_sec=wait, dry_run=True)
+    assert (result["ok"], result["exit_code"], result["error"]["code"]) == (False, 2, "invalid_input")
+    assert "--wait-sec" in result["error"]["message"]

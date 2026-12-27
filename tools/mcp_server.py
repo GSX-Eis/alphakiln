@@ -211,7 +211,7 @@ def run_single_factor_analysis(
     remote_dir: str | None = None, wait_sec: int = 0,
 ) -> dict[str, Any]:
     """Evaluate local daily prices or submit to Colab. Execution imports Python code from the trusted local config."""
-    if executor == "colab" or remote_dir is not None or wait_sec != 0:
+    if executor == "colab":
         if (blocked := _remote_guard_error(config_path)) is not None:
             return blocked
     flags, remote_opts = _remote_cli_args(executor, remote_dir, wait_sec)
@@ -228,7 +228,7 @@ def run_time_series_analysis(
     remote_dir: str | None = None, wait_sec: int = 0,
 ) -> dict[str, Any]:
     """Evaluate local Bar data or submit to Colab. An explicit results_db requests ingestion into that database."""
-    if executor == "colab" or remote_dir is not None or wait_sec != 0:
+    if executor == "colab":
         if (blocked := _remote_guard_error(config_path)) is not None:
             return blocked
     diagnostics = "--diagnostics-report" if diagnostics_report else "--no-diagnostics-report"

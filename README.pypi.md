@@ -223,7 +223,7 @@ All commands emit strict JSON and support `--dry-run` preflight:
 | **Remote Colab execution** | `remote` (`status` / `collect` / `cancel`), `remote-snapshot`, `remote-job`, `remote-bundle` |
 | **Monitoring & cleanup** | `monitor-refresh`, `outputs-gc` |
 
-Software-level disable guard for remote entry points: set `ALPHAKILN_DISABLE_REMOTE=1` or `[remote] disabled = true` in `alphakiln.toml` / `ALPHAKILN_CONFIG` to reject `--executor colab`, `remote*` commands, and MCP remote parameters/tools (`remote_execution_disabled`) without touching `remote_dir`.
+Software-level disable guard for remote entry points: set `ALPHAKILN_DISABLE_REMOTE=1` or `[remote] disabled = true` in `alphakiln.toml` / `ALPHAKILN_CONFIG` to reject `--executor colab`, `remote*` commands, and MCP remote jobs (`remote_execution_disabled`) without touching `remote_dir`. Local daily and time-series analyses accept unused remote options but reject negative or non-finite wait times.
 
 ```bash
 # Export and verify portable cross-market target positions and orders from a StrategyBundle

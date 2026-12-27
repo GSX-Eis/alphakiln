@@ -1279,6 +1279,7 @@ def _bar_command(argv: list[str]) -> dict[str, Any]:
     if args.command == "time-series-analysis":
         if getattr(args, "executor", "local") == "colab":
             return _submit_time_series_colab(args)
+        _effective_wait_sec(args.wait, args.wait_sec)
         with TemporaryDirectory(prefix="alphakiln-ts-mat-") as mat_dir, ExitStack() as output:
             _materialize_remote_bar_config(args, Path(mat_dir))
             result = _handle_time_series_analysis(args, public_output=output, write_dry_run=False)
@@ -1984,6 +1985,7 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
     elif args.executor == "colab":
         result = _submit_single_factor_colab(args)
     else:
+        _effective_wait_sec(args.wait, args.wait_sec)
         result = analyze(args.config, args.output_dir, **options)
     return args.command, result
 

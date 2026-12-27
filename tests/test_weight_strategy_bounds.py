@@ -36,3 +36,48 @@ def test_selection_and_empty_input(method):
     weights = strategy.calculate_weights(pd.Series(range(10)))
     assert set(weights.index) == set(range(5, 10))
     assert weights.sum() == pytest.approx(1)
+
+
+@pytest.mark.parametrize("top,bottom,expected", [
+    (0., .2, [.5, 1., 1., 1., 1.]),
+    (0., 1., [.5] * 5),
+    (0., 0., [1.] * 5),
+    (1., 0., [5.] * 5),
+    (.25, .25, [.5, 1., 1., 5., 5.]),
+])
+def test_sample_quantile_buckets_and_prefix(top, bottom, expected):
+    from factor_synthesis.pipeline.sample_weighting import _quantile_weights, compute_return_based_weights
+
+    cfg = dict(top_pct=top, bottom_pct=bottom)
+    config = dict(sample_weight_method="quantile", sample_weight_config=cfg)
+    y = np.arange(1., 6.)
+    np.testing.assert_array_equal(_quantile_weights(y, cfg), expected)
+    index = pd.MultiIndex.from_product([[1, 2], list("ABCDE")])
+    for future in (y, -y, np.ones_like(y)):
+        weights = compute_return_based_weights(np.r_[y, future], index, config)
+        np.testing.assert_allclose(weights[:5], expected / np.mean(expected))
+        if top == .25 and np.ptp(future) == 0:
+            np.testing.assert_array_equal(_quantile_weights(future, cfg), np.ones(5))
+
+
+@pytest.mark.parametrize("temperature", [0., -5., np.inf, -np.inf, np.nan, .5])
+@pytest.mark.parametrize("mode", ["panel", "singleton", "direct"])
+def test_sample_softmax_temperature(temperature, mode):
+    from factor_synthesis.pipeline.sample_weighting import _softmax_weights, compute_return_based_weights
+
+    cfg = dict(temperature=temperature)
+    y = np.array([0., 1.])
+
+    def compute():
+        if mode == "direct":
+            return _softmax_weights(y, cfg)
+        dates = [1, 2] if mode == "singleton" else [1, 1]
+        index = pd.MultiIndex.from_arrays([dates, ["A", "B"]])
+        return compute_return_based_weights(y, index, dict(sample_weight_method="softmax", sample_weight_config=cfg))
+
+    if temperature == .5:
+        expected = np.ones(2) if mode == "singleton" else 2 * np.array([1., np.exp(2)]) / (1 + np.exp(2))
+        np.testing.assert_allclose(compute(), expected)
+    else:
+        with pytest.raises(ValueError, match="temperature"):
+            compute()

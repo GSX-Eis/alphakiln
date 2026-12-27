@@ -4,6 +4,9 @@
 
 ### Added & Changed
 
+- Return-based sample weights now respect empty top and full bottom quantiles. Active softmax weighting requires a finite positive temperature even on singleton dates.
+- The CLI and MCP now validate wait times for local daily and time-series analyses and accept unused remote options even when remote execution is disabled.
+
 - **Precise Output-Path Protection & `dir_fd` Hardening (`utils/protected_paths.py`)**:
   - Replaced coarse external volume blocking across `backtest`, `deploy`, `gates`, `_mcp_worker`, `jq_cloud/compiler.py`, and `neutralization_backfill.py` with exact-root protection (`/` and external volume mount roots) paired with bidirectional read-only overlap protection for repository assets, `QUANT_DATA_BINDINGS` DBs + sidecars, per-run inputs, and `QUANT_PROTECTED_READONLY_ROOTS` (with backward-compatible `QUANT_PROTECTED_ROOTS`).
   - Upgraded `launcher.py`, `snapshot.py`, `targets/signal_export/exporter.py`, and `targets/jq_cloud/compiler.py` to anchored `dir_fd` (`O_DIRECTORY | O_NOFOLLOW`) preflight, FIFO-safe regular-file reads, full snapshot content verification, mode-preserving rollbacks, and inode-bound cleanup.

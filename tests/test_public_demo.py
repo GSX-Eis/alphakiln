@@ -2189,7 +2189,7 @@ def test_cli_remote_disable_switch_blocks_remote_without_io_and_keeps_local(
             ["single-factor-analysis", "--config", str(sfa_cfg), "--executor", "local", "--dry-run", "--compact"],
             ["time-series-analysis", "--config", str(ts_cfg), "--executor", "local", "--dry-run", "--compact"],
         ):
-            assert main(local_argv) == 0, (label, local_argv)
+            assert main([*local_argv, "--wait-sec", "10", "--remote-dir", str(remote_dir)]) == 0, (label, local_argv)
             local_plan = json.loads(capsys.readouterr().out)
             assert local_plan["ok"] is True and local_plan["dry_run"] is True
 
@@ -2887,3 +2887,12 @@ def test_nere3289_cross_section_horizons_holm_all_none_stays_none() -> None:
             "inference_adjusted_p_value": None,
             "significant": False,
         }
+
+
+@pytest.mark.parametrize("command", ["single-factor-analysis", "time-series-analysis"])
+@pytest.mark.parametrize("wait", ["-5", "nan", "inf", "-inf"])
+def test_local_wait_sec_cli(command, wait, capsys):
+    assert main([command, "--executor", "local", "--config", "unused.json", f"--wait-sec={wait}", "--dry-run"]) == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "invalid_input"
+    assert "--wait-sec" in error["message"]
