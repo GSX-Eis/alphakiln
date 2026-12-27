@@ -1278,9 +1278,13 @@ def test_native_daily_equity_and_fills_preserve_prefix(s8_env, tmp_path, capsys)
     assert short.fills["qty"].to_pylist() == [10.0]
 
 
-@pytest.mark.parametrize("has_comparison", [True, False], ids=["partial_coverage", "no_coverage"])
+@pytest.mark.parametrize(("has_comparison", "gated"), [
+    pytest.param(True, True, id="partial_coverage"),
+    pytest.param(False, True, id="no_coverage"),
+    pytest.param(True, False, id="partial_coverage_no_gate"),
+])
 def test_native_hold_with_missing_open_keeps_eod_mark(
-    s8_env: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str], has_comparison: bool,
+    s8_env: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str], has_comparison: bool, gated: bool,
 ) -> None:
     _add_rb_specs(s8_env)
     inst, opens = "RB2505.SHFE", s8_env["opens"]
@@ -1293,7 +1297,7 @@ def test_native_hold_with_missing_open_keeps_eod_mark(
     pack, cfg = tmp_path / "hold", tmp_path / "hold.yaml"
     cfg.write_text(
         "backtest:\n  futures_execution:\n    missing_execution_bar_policy: hold\n"
-        "  gate:\n    max_abs_weight_deviation: 0.01\n",
+        + ("  gate:\n    max_abs_weight_deviation: 0.01\n" if gated else ""),
         encoding="utf-8",
     )
     SignalExportTarget().export(
@@ -1310,19 +1314,24 @@ def test_native_hold_with_missing_open_keeps_eod_mark(
         ["backtest", "--backend", "vectorbt_native", "--bundle", str(pack), "--config", str(cfg), "--output-root", str(tmp_path / "out")],
         capsys,
     )
-    if not has_comparison:
+    loss = p["metrics"]["reconciliation"]
+    assert loss["missing_reference_rows"] == 1 and loss["status"] == "incomplete"
+    if gated:
         assert rc == harness_runner.EXIT_QUALITY_GATE and p["ok"] is False
-        loss = p["metrics"]["reconciliation"]
-        assert (loss["bar_count"], loss["compared_count"], loss["coverage"]) == (1, 0, 0.0)
-        assert loss["mean_abs_deviation"] is None and loss["max_abs_deviation"] is None
         gate = p["metrics"]["gate"]
         assert gate["passed"] is False
         check, = gate["checks"]
         assert check["id"] == "max_abs_weight_deviation" and check["passed"] is False
-        assert check["actual"] is None and "no valid reconciliation" in check["reason"]
-        return
-    assert rc == 0 and p["ok"]
-    assert p["metrics"]["reconciliation"]["coverage"] == 0.5
+        if not has_comparison:
+            assert (loss["bar_count"], loss["compared_count"], loss["coverage"]) == (1, 0, 0.0)
+            assert loss["mean_abs_deviation"] is None and loss["max_abs_deviation"] is None
+            assert check["actual"] is None and "no valid reconciliation" in check["reason"]
+            return
+        assert check["actual"] <= check["threshold"]
+        assert "incomplete reconciliation evidence" in check["reason"]
+    else:
+        assert rc == 0 and p["ok"] is True
+    assert (loss["bar_count"], loss["compared_count"], loss["coverage"]) == (2, 1, 0.5)
     ref = next(a["path"] for a in p["artifacts"] if a["artifact_type"] == "execution_record")
     rec = read_execution_record(ref)
     assert len(rec.fills) == 1 and rec.daily_positions["qty"].to_pylist() == [10.0, 10.0]

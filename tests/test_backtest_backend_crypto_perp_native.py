@@ -2015,6 +2015,7 @@ def test_nere3237_cli_run_key_and_i5_l2_reference_coverage(tmp_path: Path, monke
         data = json.loads(out.getvalue())
         assert rc == 0 and data["ok"] is True, data.get("error")
         assert data["metrics"]["reconciliation"]["coverage"] == pytest.approx(1.0)
+        assert data["metrics"]["reconciliation"]["status"] == "ok"
         run_keys.append(data["metrics"]["run_key"])
     assert len(set(run_keys)) == 3
 
@@ -2107,10 +2108,15 @@ def test_nere3237_r1_i5_partial_batch_evidence_and_suppressed_flip_direction(tmp
         exp_cov = 0.0 if case == "single_bar_partial_batch" else 0.5
         assert imp.reconciliation_summary.coverage == pytest.approx(exp_cov)
         assert imp.reconciliation_summary.missing_reference_rows == 1
+        assert imp.reconciliation_summary.status == "incomplete"
         gate_ok, gate_checks = bt_diag._evaluate_backtest_gate(
             SimpleNamespace(sharpe=0.0, drawdown=0.0), imp.reconciliation_summary, {"max_abs_weight_deviation": 0.01},
         )
         assert not gate_ok and not gate_checks[0]["passed"]
+        assert gate_checks[0]["reason"] == (
+            "no valid reconciliation samples" if exp_cov == 0.0
+            else "incomplete reconciliation evidence (1 row(s) missing reference price)"
+        )
         return
 
     is_buy_flip = case == "suppressed_buy_flip_keeps_ask"
@@ -3574,6 +3580,7 @@ def test_nere3413_implicit_flat_in_sparse_batch(tmp_path: Path, missing: bool) -
     assert result.ok, result.error
     assert result.reconciliation_summary.coverage == (0.5 if missing else 1.0)
     assert result.reconciliation_summary.missing_reference_rows == int(missing)
+    assert result.reconciliation_summary.status == ("incomplete" if missing else "ok")
 
 
 @pytest.mark.parametrize("future_px", [90, 105])

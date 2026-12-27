@@ -672,6 +672,7 @@ def test_i5_reconciliation_uses_bar_open_without_close_fallback(open_px: float, 
         multipliers={"RB": 10.0}, weight_tolerance=0.01, qty_eps=1e-9,
     )
     assert summary.compared_count == expect_compared
+    assert summary.status == ("ok" if expect_compared else "incomplete")
     if expect_compared:
         assert table.iloc[0]["price"] == pytest.approx(3000.0) and summary.max_abs_deviation == pytest.approx(0.01)
     else:
@@ -4088,11 +4089,15 @@ def test_nere3413_i5_incomplete_reference_gate(model: str, count: int) -> None:
     )
     assert rows.price.isna().tolist() == [False] * (count - 1) + [True]
     assert (summary.missing_reference_rows, summary.compared_count, summary.coverage) == (1, count - 1, (count - 1) / count)
-    assert summary.status != "ok"
+    assert summary.status == "incomplete"
     passed, checks = _evaluate_backtest_gate(
         SimpleNamespace(sharpe=None, drawdown=None), summary, {"max_abs_weight_deviation": 1.0},
     )
     assert not passed and not checks[0]["passed"]
+    assert checks[0]["reason"] == (
+        "no valid reconciliation samples" if count == 1
+        else "incomplete reconciliation evidence (1 row(s) missing reference price)"
+    )
 
 
 @pytest.mark.parametrize("backend", [BackendId.NAUTILUS, BackendId.CRYPTO_PERP_NATIVE])
