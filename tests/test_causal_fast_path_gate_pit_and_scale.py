@@ -2491,3 +2491,104 @@ def test_comparison_evidence_i1(mode):
         assert [r["valid_finite_count"] for r in rows] == [0, 1, 2, 3, 4]
         assert [r["completed"] for r in rows] == [False, True, True, True, True]
         assert all(r["skipped_reason"] is None for r in rows[1:])
+
+
+@pytest.fixture(scope="module")
+def native_90_sessions(tmp_path_factory):
+    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db, make_cn_equity_bars_profile
+
+    root = tmp_path_factory.mktemp("native_warmup")
+    profile = make_cn_equity_bars_profile(coverage_end="2026-05-11")
+    db = build_native_cn_equity_mini_db(root / "daily.duckdb", include_5m=False, profile=profile)
+    # Extend the nine-session fixture, retaining its holiday and early split.
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("""
+            INSERT INTO ref_trading_calendar (calendar_id, trade_date, is_open)
+            SELECT 'XSHG', d, isodow(d) <= 5
+            FROM generate_series(DATE '2026-01-17', DATE '2026-05-11', INTERVAL 1 DAY) days(d);
+            CREATE TEMP TABLE extra AS
+            SELECT trade_date AS d, row_number() OVER (ORDER BY trade_date) AS i
+            FROM ref_trading_calendar WHERE is_open AND trade_date > DATE '2026-01-16';
+            INSERT INTO market_bars_1d
+            SELECT b.* REPLACE (timestamp_utc + (d - DATE '2026-01-16') * INTERVAL 1 DAY AS timestamp_utc,
+                                close + i * 0.001 AS close, money + volume * i * 0.001 AS money)
+            FROM market_bars_1d b CROSS JOIN extra WHERE timestamp_utc::DATE = DATE '2026-01-16';
+            INSERT INTO equity_adjustment_factors_1d
+            SELECT a.* REPLACE (d AS trade_date, IF(i >= 41, factor * 2, factor) AS factor)
+            FROM equity_adjustment_factors_1d a CROSS JOIN extra WHERE trade_date = DATE '2026-01-16';
+            INSERT INTO equity_daily_limits_and_halt
+            SELECT h.* REPLACE (d AS trade_date)
+            FROM equity_daily_limits_and_halt h CROSS JOIN extra WHERE trade_date = DATE '2026-01-16';
+        """)
+        assert conn.execute("SELECT count(*) FROM ref_trading_calendar WHERE is_open").fetchone() == (90,)
+    return db
+
+
+@pytest.mark.parametrize("policy,narrow,leak", [
+    pytest.param("dynamic_pit", False, False, id="dynamic_pit-False"),
+    pytest.param("none", False, False, id="none-False"),
+    pytest.param("none", True, False, id="none-True"),
+    pytest.param("none", False, True, id="none-future-leak"),
+])
+def test_native_warmup_gate_and_consumed_pool(native_90_sessions, tmp_path, capsys, monkeypatch, policy, narrow, leak):
+    import os
+    from backtest_and_analysis.evaluation import acceptance_binding as binding
+
+    slot = tmp_path / "slot.yaml"
+    config = (REPO_ROOT / "config/markets/cn_equity_bars_v1/slots/01_daily.yaml").read_text()
+    slot.write_text(config.replace("adjustment: dynamic_pit", f"adjustment: {policy}"))
+    source = _write_factor_module(tmp_path / "rolling.py", f"""
+class Rolling(FactorBase):
+    DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+    CAUSAL_VECTORIZED = True
+    WARMUP_SESSIONS = 20
+
+    def __init__(self, *args, **kwargs):
+        if {narrow}:
+            kwargs["stock_pool"] = kwargs["stock_pool"][:1]
+        super().__init__(*args, **kwargs)
+
+    def calculate_factor(self, data):
+        assert set(data.instrument_id) == set(self.stock_pool)
+        lag = data.groupby("instrument_id").close.shift(20)
+        # The original prices never cross this threshold, even in a truncated run.
+        if {leak} and data.close.max() > 100:
+            lag *= 2
+        return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / lag - 1)
+""")
+    requested = ["000001.XSHE", "600000.XSHG"]
+    proc = _run_cli_inprocess(
+        capsys, monkeypatch, "verify-factor-causality", "--slot", str(slot), "--slot-db", str(native_90_sessions),
+        "--factor", str(source), "--analysis-mode", "cross_sectional", "--instruments", ",".join(requested),
+        "--start-date", "2026-01-05", "--end-date", "2026-05-11", "--n-truncations", "5", "--n-pit-samples", "5",
+        "--seed", "42", "--on-failure", "reject", "--no-cache", "--output-root", str(tmp_path / "out"),
+    )
+    assert proc.returncode == (4 if leak else 0), proc.stdout + proc.stderr
+    result = json.loads(proc.stdout)
+    metrics = result["metrics"]
+    report = metrics["causal_gate"]
+    if leak:
+        assert report["failure_reason"] == "lookahead_future_factor_probe_mismatch"
+        assert report["mismatched_samples"][0]["check_type"] == "future_factor_probe"
+        return
+    expected = requested[:1] if narrow else requested
+    assert metrics["instruments"] == expected
+    trunc = report["effective_truncation_comparisons"]
+    pit = report["effective_pit_comparisons"]
+    counts = (sum(row["completed"] for row in trunc), sum(row["completed"] for row in pit))
+    assert counts == (5, 5 if policy == "dynamic_pit" else 0)
+    assert any(row["skipped_reason"] == "no_finite_pairs" and not row["completed"] for row in trunc)
+    if policy == "dynamic_pit":
+        assert any(pd.Timestamp(row["cutoff"]).is_month_end for row in pit)
+        assert all(pd.Timestamp(row["cutoff"]).date().isoformat() >= "2026-02-03" for row in pit)
+    if policy == "none":
+        assert report["pit_sample_cutoffs"] == []
+        assert "future_factor_probe" in report["checks_performed"]
+    binding._gate(report, policy, None, "SC-RAW-001" if policy == "none" else None,
+                  dict(I1=True, I2=True, I4=True) if policy == "none" else None)
+    if hasattr(os, "pread") and Path("/dev/fd").is_dir():
+        inputs = metrics["effective_inputs"]
+        assert inputs["run_id"] == Path(result["summary"]["output_dir"]).parents[1].name
+        assert inputs["instruments_sha256"] == binding._sha(binding._json(expected))
+        pools = {"2026-01-05..2026-05-11": expected}
+        assert inputs["period_pools_sha256"] == binding._sha(binding._json(pools))

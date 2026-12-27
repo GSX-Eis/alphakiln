@@ -320,7 +320,9 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                 legacy_panel = params.analysis_mode is None and _prefers_legacy_panel_route(cls, slot, params.frequency)
                 factor_freq = params.frequency if (params.frequency is not None and legacy_panel) else canonical_freq
                 resolved_specs.append((cls, factor_freq, canonical_freq, canonical_out_freq, legacy_panel))
-            instruments = _default_instruments_for_slot(slot, params.instruments)
+            requested = _default_instruments_for_slot(slot, params.instruments)
+            consumed_pools: list[list[str]] = []
+            static_pool = True
 
             connection = getattr(slot.bar_feed, "connection", None)
             snapshot = try_database_snapshot(connection)
@@ -335,7 +337,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                     cls,
                     start_date=start_date,
                     end_date=end_date,
-                    instruments=instruments,
+                    instruments=requested.copy(),
                     slot=slot,
                     frequency=factor_freq,
                     output_frequency=canonical_out_freq,
@@ -354,6 +356,9 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                     verified_freqs.append((actual_in, actual_out))
                     modes.add(factor.analysis_mode)
                     gate = verify_factor_causality(factor, **gate_parameters, apply_to_factor=True)
+                    # The Slot clock and Bar reader both consume all_stocks.
+                    consumed_pools.append(list(dict.fromkeys(factor.all_stocks)))
+                    static_pool = static_pool and not factor.use_dynamic_pool
                 finally:
                     factor.close()
                 report = gate.to_dict()
@@ -370,6 +375,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         if hashlib.sha256(factor_path.read_bytes()).hexdigest() != source_digest:
             raise ValueError("Factor source changed during causal verification")
         primary = reports[0]
+        instruments = consumed_pools[0]
         all_ok = all(item["ok"] for item in reports)
         metrics: dict[str, Any] = {
             "gate_parameters": {**gate_parameters, "analysis_mode": next(iter(modes)) if len(modes) == 1 else None},
@@ -406,9 +412,12 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             }
             return runner._complete_result(result, json_out=params.json_out)
 
-        if modes == {"cross_sectional"} and metrics["provider"] == "cn_equity_bars":
+        if (modes == {"cross_sectional"} and metrics["provider"] == "cn_equity_bars"
+                and static_pool and all(set(pool) == set(instruments) for pool in consumed_pools[1:])):
+            # The attempt directory is nested under <run_id>/attempts/.
+            effective_run_id = params.run_id or output_dir.parents[1].name
             metrics.update(effective_input_metrics(
-                params.run_id, snapshot, {f"{start_date}..{end_date}": instruments}, start_date, end_date,
+                effective_run_id, snapshot, {f"{start_date}..{end_date}": instruments}, start_date, end_date,
             ))
         return runner._complete_result(
             runner._success_result(
