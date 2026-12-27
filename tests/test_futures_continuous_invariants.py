@@ -214,10 +214,14 @@ def test_cold_start_then_confirmed_roll_returns(roll_db_template, tmp_path, gap)
             conn.execute("UPDATE market_bars_1d SET open_interest=900 WHERE timestamp_utc=? AND instrument_id=?",
                          [starts[i], contract])
         entry = 100.0 + gap
-        for i, contract, price in [(2, old, 98.0), (3, old, 101.0), (4, new, entry), (5, new, entry * 1.02)]:
+        # Both contracts open at Friday's close. The new contract gains 2% after the roll.
+        for i, contract, opening, closing in [
+            (2, old, 98.0, 98.0), (3, old, 101.0, 101.0),
+            (4, new, entry, entry), (5, new, entry, entry * 1.02),
+        ]:
             conn.execute("UPDATE market_bars_1d SET open=?, high=?, low=?, close=? "
                          "WHERE timestamp_utc=? AND instrument_id=?",
-                         [price, price + 1, price - 1, price, starts[i], contract])
+                         [opening, closing + 1, opening - 1, closing, starts[i], contract])
         build_roll_schedule(conn, product_roots=["ES"], start="2026-01-07", end="2026-01-12", confirm_days=2)
         bars = ContinuousBarSource(conn).read("ES", "1d", "2026-01-07", "2026-01-12", adjust="ratio_back_adjust")
         assert bars["contract_id"].tolist() == [old, old, old, new]
@@ -225,10 +229,21 @@ def test_cold_start_then_confirmed_roll_returns(roll_db_template, tmp_path, gap)
         raw = conn.execute("SELECT timestamp_utc, instrument_id, close FROM market_bars_1d").fetchdf()
         prices = raw.pivot(index="timestamp_utc", columns="instrument_id", values="close")
         assert prices.loc[starts[4], new] - prices.loc[starts[4], old] == gap
-        old_leg = prices.loc[starts[2:5], old].pct_change().dropna()
-        new_leg = prices.loc[starts[5], new] / prices.loc[starts[4], new] - 1
+        opens = conn.execute(
+            "SELECT instrument_id, open FROM market_bars_1d WHERE timestamp_utc=?",
+            [starts[-1]],
+        ).fetchdf().set_index("instrument_id")["open"]
+        np.testing.assert_array_equal(opens[[old, new]], prices.loc[starts[-2], [old, new]])
+        roll_return = (opens[old] / prices.loc[starts[-2], old]
+                       * prices.loc[starts[-1], new] / opens[new] - 1)
         returns = bars["close"].pct_change().iloc[1:]
-        np.testing.assert_allclose(returns, [*old_leg, new_leg], rtol=0, atol=1e-12)
+        old_leg = prices.loc[starts[2:5], old].pct_change().dropna()
+        np.testing.assert_allclose(returns.iloc[:-1], old_leg, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(
+            [opens[new] - opens[old], roll_return],
+            [gap, returns.iloc[-1]],
+            rtol=0, atol=1e-12,
+        )
         assert bars["close"].iloc[-1] / bars["close"].iloc[0] == pytest.approx(100 / 98 * 1.02)
 
 
