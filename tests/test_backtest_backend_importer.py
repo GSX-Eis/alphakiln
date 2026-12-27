@@ -4093,3 +4093,35 @@ def test_nere3413_i5_incomplete_reference_gate(model: str, count: int) -> None:
         SimpleNamespace(sharpe=None, drawdown=None), summary, {"max_abs_weight_deviation": 1.0},
     )
     assert not passed and not checks[0]["passed"]
+
+
+@pytest.mark.parametrize("backend", [BackendId.NAUTILUS, BackendId.CRYPTO_PERP_NATIVE])
+def test_split_bar_close_import_by_backend(tmp_path: Path, backend: BackendId) -> None:
+    day, cid = "2026-03-10", "BTCUSDT.BINANCE"
+    env = _build_crypto_4h_env(tmp_path, days=(day,), instruments=(cid,), signal_rows=[
+        dict(timestamp_utc=f"{day}T00:00:00Z", session_id=day, instrument_id=cid, target_weight=.04),
+    ])
+    fills = [dict(fill_id=f"f-{i}", timestamp_utc=pd.Timestamp(f"{day}T04:00:00Z"),
+                  instrument_id=cid, side="BUY", qty=2., price=100., multiplier=1., fee=0., leg_id=None, spread_group_id=None)
+             for i in (1, 2)]
+    rec = write_execution_record(
+        tmp_path / "record", fills=pd.DataFrame(fills),
+        daily_positions=pd.DataFrame([dict(session_date=day, instrument_id=cid, qty=4.)]),
+        equity=pd.DataFrame([dict(timestamp_utc=pd.Timestamp("2026-03-11T00:00:00Z"),
+                                  session_date=day, equity=10000., pnl=0.)]),
+        costs=pd.DataFrame([dict(session_date=day, commission=0., slippage=0., other=0.)]),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=backend,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    res = import_execution_record(
+        rec, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(initial_capital=10000., fill_model="bar_close"),
+    )
+    if backend == BackendId.NAUTILUS:
+        assert res.ok, res.error
+        assert res.reconciliation_table.actual_qty.tolist() == [4.]
+    else:
+        assert not res.ok and res.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+        assert "no unique signal batch" in res.error

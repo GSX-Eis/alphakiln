@@ -17,7 +17,7 @@ from tools.backtest_backends._contract_specs import (
 from tools.backtest_backends._l2_stream import L2BookMirror, L2OrderbookStream, _L2BookSnapshot
 from tools.backtest_backends._slippage import normalize_slippage_overrides, resolve_effective_slippage, unslip_price
 from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2, _complete_bars
-from utils.contracts.execution_record import FILL_KINDS, ExecutionRecord
+from utils.contracts.execution_record import BackendId, FILL_KINDS, ExecutionRecord
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule, Frequency
 
@@ -390,7 +390,8 @@ def _check_fills_in_bars(
             f"fill {fill_id!r} ({inst}): price {recorded_px} (raw {raw_px}) != exact L2 {side} VWAP {last_vwap} with slippage {eff_slip} ({exp_px})",
         )
 
-    check_batch = fill_model == "bar_close" or (fill_model == "bar_open" and mark_by_inst is not None)
+    strict_bar_clock = fill_model == "bar_close" or (fill_model == "bar_open" and mark_by_inst is not None)
+    check_batch = strict_bar_clock and record.metadata.backend_id == BackendId.CRYPTO_PERP_NATIVE
     seen_batches: set[tuple[str, int]] = set()
     for idx in order_idx:
         row = df.iloc[idx]
@@ -505,7 +506,7 @@ def _check_fills_in_bars(
             batch_key = (inst, ts_ns)
             if batch_key not in batch_start_pos:
                 batch_start_pos[batch_key] = prior_pos
-            use_exact = check_batch or require_exact_open or (fill_model == "bar_open" and has_slip)
+            use_exact = strict_bar_clock or require_exact_open or (fill_model == "bar_open" and has_slip)
             bar = exact.get((inst, ts_ns)) if use_exact else _match_bar(inst, ts_ns, exact, by_inst)
             if bar is not None and math.isfinite(bar.open):
                 sess_date = bar.session_date
@@ -531,7 +532,7 @@ def _check_fills_in_bars(
                     )
             else:
                 # Explicit zero-slippage policy for roll close fallback fills (recorded_px == causal last_close).
-                fb_ok = bool(not check_batch and allow_roll_close_fallback and _is_causal_last_close_fallback(
+                fb_ok = bool(not strict_bar_clock and allow_roll_close_fallback and _is_causal_last_close_fallback(
                     inst, ts_ns, price, side, qty, bar, by_inst, prior_pos,
                     price_eps=price_eps, qty_eps=qty_eps,
                     signal_targets_by_ts=signal_targets_by_ts,

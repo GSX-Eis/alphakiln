@@ -3646,3 +3646,38 @@ def test_nere3413_legacy_incomplete_bars_and_forged_fills(tmp_path: Path, provis
         )
         rejected = _import_perp_bars(env, bad, model)
         assert not rejected.ok and rejected.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+@pytest.mark.parametrize("model", ["bar_open", "bar_close"])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_i5_marks_held_leg_through_execution_gap(tmp_path: Path, model: str, delayed: bool) -> None:
+    other, price = "ETHUSDT.BINANCE", 100
+    bars = [b for b in _bars_4h(_C, [_S0], price)
+            if b["timestamp_utc"].hour not in ((8,) if delayed else (8, 12))]
+    bars += _bars_4h(other, [_S0], price)
+    marks = pd.DataFrame([r for c in (_C, other)
+                          for r in _mark_4h(c, [_S0], lambda *_: (price,) * 3)])
+    if delayed:
+        # At noon, only the 08:00 mark is visible. The next trade open is not a close.
+        bars[2].update(open=150, high=150)
+        marks["available_at_utc"] = marks.end_utc
+        marks.loc[1, ["mark_close", "mark_high"]] = 104
+        marks.loc[2, ["mark_close", "mark_high"]] = 109
+        marks.loc[2, "available_at_utc"] = _ts(f"{_S0}T16:00Z")
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 4, .5), _signal(_S0, 8, .3, other)],
+        bars=bars, marks=marks, specs={_C: {}, other: {}}, days=(_S0,),
+        cfg=CryptoPerpConfig(initial_capital=1000),
+        rules=_perp_rules(fill_kind=model, fee_rate=0),
+    )
+    assert [(f["instrument_id"], f["qty"]) for f in rec.fills.to_pylist()] == [
+        (_C, 5), (other, 3.06 if delayed else 3),
+    ]
+    result = _import_perp_bars(env, run.record_dir, model)
+    assert result.ok, result.error
+    assert result.reconciliation_summary.missing_reference_rows == 1
+    assert run.diagnostics["missing_execution_bar_events"] == 1
+    table = result.reconciliation_table
+    assert pd.isna(table.loc[table.instrument_id == _C, "price"].iloc[-1])
+    row = table.loc[table.instrument_id == other].iloc[0]
+    assert (row.price, row.equity, row.actual_weight) == pytest.approx((100, 1020 if delayed else 1000, .3))

@@ -176,8 +176,15 @@ def _reconcile_i5(
                 if use_l2:
                     val_px = _l2_val_px(k)
                 else:
-                    cb, ob = (bars_by_end.get((k, ts_ns)) if use_close else None), exact_bars.get((k, ts_ns))
-                    val_px = cb.close if (cb is not None and math.isfinite(cb.close)) else (ob.open if (ob is not None and ob.session_date == eval_s and math.isfinite(ob.open)) else float("nan"))
+                    bar = (bars_by_end if use_close else exact_bars).get((k, ts_ns))
+                    val_px = float("nan")
+                    if bar is not None and bar.session_date == eval_s:
+                        val_px = bar.close if use_close else bar.open
+                    # A visible mark can value a holding, never supply an execution reference.
+                    if not math.isfinite(val_px) and mark_by_inst is not None:
+                        mark = _latest_causal_bar(mark_by_inst.get(k, ()), ts_ns)
+                        if mark is not None:
+                            val_px = mark.close
                 if math.isfinite(val_px): gross_pnl += qty_leg * (val_px - ref_px) * mult_leg
                 elif abs(held_map.get(k, 0.0)) > qty_eps: return float("nan")
                 else: gross_pnl -= qty_leg * ref_px * mult_leg
