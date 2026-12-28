@@ -23,6 +23,7 @@ from .identity import (
 )
 from .ledger import (
     _append_jsonl_line,
+    _read_jsonl_cached,
     _trim_unterminated_trailing_line,
 )
 from .schema import (
@@ -30,11 +31,14 @@ from .schema import (
     LEAF_ARROW_SCHEMA,
     LEAF_COLUMNS,
     _EPOCH_NS_COLUMNS,
+    _require_nonempty_str,
     _shard_ownership_fields,
     _shard_ownership_mismatches,
     FactorValueConflictError,
     FactorWriteReceipt,
     canonical_float_bits,
+    validate_factor_id,
+    validate_sha256_hex,
 )
 from .validation import (
     _is_strictly_sorted_inst_ts,
@@ -58,8 +62,10 @@ def append_factor_values(
     calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
     strict_source_build_id: bool = False,
     write_owner: str | None = None,
+    revision_id: str | None = None,
 ) -> FactorWriteReceipt:
     """Validate and idempotently append a single-identity batch; never updates or deletes."""
+    validated_rev = _require_nonempty_str(revision_id, "revision_id") if revision_id is not None else None
     clean = _validate_and_prepare_batch(df, calendar=calendar)
     if clean.empty:
         if identity_record is None:
@@ -310,6 +316,8 @@ def append_factor_values(
                 "created_at": now_iso,
                 "shards": shards_meta,
             }
+            if validated_rev is not None:
+                batch_rec["revision_id"] = validated_rev
             _append_jsonl_line(batches_path, batch_rec)
             committed = True
         finally:
@@ -369,6 +377,72 @@ def _cleanup_uncommitted_owned_locked(root: Path, parquet_root: Path, committed_
                         path.unlink(missing_ok=True); removed += 1
         shutil.rmtree(entry, ignore_errors=True); removed += 1
     return removed
+
+
+def bind_batch_revision(
+    *,
+    root: Path,
+    parquet_root: Path,
+    identities_path: Path,
+    batches_path: Path,
+    revision_bindings_path: Path,
+    write_lock: Callable[[], AbstractContextManager[None]],
+    load_committed_state: Callable[[], tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]],
+    factor_id: str,
+    batch_id: str,
+    factor_identity_hash: str,
+    revision_id: str,
+) -> dict[str, Any]:
+    """Idempotently bind a unique committed batch to a trusted revision_id without rewriting shards."""
+    fid = validate_factor_id(factor_id)
+    bid = _require_nonempty_str(batch_id, "batch_id")
+    fhash = validate_sha256_hex(factor_identity_hash, "factor_identity_hash")
+    rev = _require_nonempty_str(revision_id, "revision_id")
+    resolved_pq = parquet_root.expanduser().resolve()
+    with write_lock():
+        _trim_unterminated_trailing_line(revision_bindings_path)
+        identities, committed_batches = load_committed_state()
+        if str(identities.get(fhash, {}).get("factor_id")) != fid:
+            raise ValueError(f"factor_identity_hash {fhash} for factor_id={fid!r} is missing or mismatched")
+        matched = [
+            b for b in committed_batches
+            if str(b.get("factor_id") or "") == fid
+            and str(b.get("batch_id") or "") == bid
+            and str(b.get("factor_identity_hash") or "") == fhash
+        ]
+        if len(matched) != 1:
+            raise ValueError(
+                f"Cannot bind revision_id for ({fid!r}, {bid!r}): expected 1 committed batch, found {len(matched)}"
+            )
+        batch = matched[0]
+        if batch.get("revision_id") is not None and str(batch["revision_id"]) != rev:
+            raise ValueError(f"Committed batch ({fid!r}, {bid!r}) already has revision_id={batch['revision_id']!r}")
+        bshards = batch.get("shards")
+        if not isinstance(bshards, list) or not bshards:
+            raise ValueError(f"Committed batch ({fid!r}, {bid!r}) has no shards")
+        shard_paths = [str(s["part_path"]) for s in bshards]
+        for rel in shard_paths:
+            if not (resolved_pq / rel).resolve().is_relative_to(resolved_pq) or not (resolved_pq / rel).is_file():
+                raise ValueError(f"Committed shard file missing for ({fid!r}, {bid!r}): {rel!r}")
+        existing_rows, corrupt, _ = _read_jsonl_cached(revision_bindings_path)
+        if corrupt:
+            raise ValueError(f"Corrupt revision_bindings ledger entries: {corrupt}")
+        for row in existing_rows:
+            if (row.get("factor_id"), row.get("batch_id"), row.get("factor_identity_hash")) == (fid, bid, fhash):
+                if row.get("revision_id") == rev and list(row.get("shard_paths") or []) == shard_paths:
+                    return dict(row)
+                raise ValueError(f"Conflicting revision binding already exists for ({fid!r}, {bid!r})")
+        record = {
+            "record_type": "revision_binding",
+            "factor_id": fid,
+            "batch_id": bid,
+            "factor_identity_hash": fhash,
+            "revision_id": rev,
+            "shard_paths": shard_paths,
+            "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        _append_jsonl_line(revision_bindings_path, record)
+        return record
 
 
 def recover_uncommitted(

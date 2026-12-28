@@ -24,6 +24,7 @@ from utils.market_factor import (
     MarketFactorValueStore,
     build_identity_record,
     compute_factor_identity_hash,
+    reader as market_factor_reader,
     writer as market_factor_writer,
 )
 from utils.session_calendar import CalendarCoverageError, Session, SessionCalendar
@@ -1099,3 +1100,238 @@ def test_recovery_preserves_incomplete_owner_marker(tmp_path: Path, dir_name: st
     assert store.recover_uncommitted(write_owner="owner-a") == 0
     assert marker.is_file()
     assert staging.name in store.verify_store()["staging_leftovers"]
+
+
+def _commit_month_batch(
+    store: MarketFactorValueStore,
+    calendar: SessionCalendar,
+    *,
+    factor_id: str,
+    batch_id: str,
+    start_session: str,
+    end_session: str,
+    value_offset: float = 0.0,
+    revision_id: str | None = None,
+) -> tuple[pd.DataFrame, dict, object]:
+    opts = _identity_options(calendar, "1d") | {"factor_id": factor_id}
+    digest, payload = compute_factor_identity_hash(**opts)
+    record = build_identity_record(factor_identity_hash=digest, payload=payload, code_version_source="test")
+    grid = calendar.bar_grid("1d")
+    keys = grid.loc[(grid["session_id"] >= start_session) & (grid["session_id"] <= end_session)].iloc[:3]
+    frame = keys.assign(
+        factor_id=factor_id,
+        factor_identity_hash=digest,
+        frequency="1d",
+        session_view="ETH",
+        instrument_id="X",
+        factor_value=np.arange(len(keys), dtype=float) + value_offset,
+        source_build_id="test-build",
+        calendar_hash=calendar.calendar_hash,
+        code_version="test-code",
+        created_at=pd.Timestamp("2026-03-01", tz="UTC"),
+        batch_id=batch_id,
+    )
+    receipt = store.append_factor_values(frame, identity_record=record, calendar=calendar, revision_id=revision_id)
+    return frame, record, receipt
+
+
+def _manifest_entry(
+    store: MarketFactorValueStore,
+    factor_id: str,
+    batch_ids: tuple[str, ...],
+    fhash: str,
+    revision_id: str,
+    receipt_char: str = "1",
+) -> dict[str, object]:
+    return {
+        "factor_id": factor_id,
+        "store_root": str(store.root),
+        "approved_batch_ids": list(batch_ids),
+        "revision_id": revision_id,
+        "factor_identity_hash": fhash,
+        "receipt_sha256": receipt_char * 64,
+    }
+
+
+def _write_manifest_json(path: Path, approved_by_id: dict[str, dict[str, object]]) -> Path:
+    payload = {
+        "schema_version": market_factor_reader.PUBLISH_MANIFEST_SCHEMA_VERSION,
+        "approved_batches_by_id": approved_by_id,
+        "last_known_good_approved_set": None,
+    }
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def test_whitelist_filters_same_root_same_identity_batches_w1(tmp_path: Path) -> None:
+    """W1 (G1-14): same root & same factor_identity_hash isolates approved batch A from deprecated batch B."""
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "shared_store")
+    df_jan, rec_a, _ = _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="batch_jan", start_session="2026-01-05", end_session="2026-01-30",
+        value_offset=1.0, revision_id="rev-1",
+    )
+    df_feb, _, _ = _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="batch_feb", start_session="2026-02-02", end_session="2026-02-27",
+        value_offset=100.0, revision_id="rev-2",
+    )
+    df_beta, _, _ = _commit_month_batch(
+        store, cal, factor_id="beta", batch_id="batch_beta", start_session="2026-01-05", end_session="2026-01-30",
+        value_offset=50.0, revision_id="rev-b1",
+    )
+
+    # Backward compatibility: unfiltered read/view returns all committed batches.
+    assert len(store.read_factor_values()) == len(df_jan) + len(df_feb) + len(df_beta)
+
+    fhash = rec_a["factor_identity_hash"]
+    approved_map = {"alpha": {"approved_batch_ids": ["batch_jan"], "revision_id": "rev-1", "factor_identity_hash": fhash}}
+    manifest_path = _write_manifest_json(
+        tmp_path / "publish_manifest.json",
+        {"alpha": _manifest_entry(store, "alpha", ("batch_jan",), fhash, "rev-1")},
+    )
+
+    for wl_kwargs in ({"approved_batches_by_id": approved_map}, {"approved_manifest": manifest_path}):
+        plan = store.plan_read(**wl_kwargs)
+        assert len(plan.shard_paths) == 1
+        assert plan.resolved_year_months == ("2026-01",)
+        assert "EMPTY_PLAN" not in store.explain_read(**wl_kwargs)
+
+        vals = store.read_factor_values(**wl_kwargs)
+        assert vals["factor_id"].tolist() == ["alpha"] * len(df_jan)
+        assert vals["batch_id"].tolist() == ["batch_jan"] * len(df_jan)
+        assert vals["factor_value"].tolist() == df_jan["factor_value"].tolist()
+        assert (vals["batch_id"] == "batch_feb").sum() == 0
+        assert store.read_factor_values(factor_id="beta", **wl_kwargs).empty
+
+        wide = store.read_factor_wide(**wl_kwargs)
+        assert list(wide.columns.get_level_values("factor_id")) == ["alpha"]
+        assert wide.iloc[:, 0].tolist() == df_jan["factor_value"].tolist()
+
+        with duckdb.connect() as conn:
+            store.create_view(conn, view_name="wl_view", **wl_kwargs)
+            view_rows = conn.execute("SELECT factor_id, batch_id, factor_value FROM wl_view ORDER BY timestamp_utc").fetchall()
+            assert view_rows == [("alpha", "batch_jan", v) for v in df_jan["factor_value"].tolist()]
+            assert conn.execute("SELECT COUNT(*) FROM wl_view WHERE batch_id = 'batch_feb' OR factor_id = 'beta'").fetchone() == (0,)
+
+    # Empty whitelist must yield strictly 0 rows (never fall back to full root).
+    assert store.plan_read(approved_batches_by_id={}).shard_paths == ()
+    assert store.read_factor_values(approved_batches_by_id={}).empty
+    assert store.read_factor_wide(approved_batches_by_id={}).empty
+    with duckdb.connect() as conn:
+        store.create_view(conn, view_name="empty_wl", approved_batches_by_id={})
+        assert conn.execute("SELECT COUNT(*) FROM empty_wl").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("bad_case", [
+    "missing_batch_id",
+    "uncommitted_batch_id",
+    "mismatched_identity_hash",
+    "mismatched_factor_id_for_hash",
+    "mismatched_store_root",
+    "missing_shard_file",
+    "both_whitelist_args",
+    "empty_batch_ids",
+    "raw_str_batch_ids",
+    "corrupt_manifest_file",
+])
+def test_whitelist_fail_closed_invalid_references_w2(tmp_path: Path, calendar: SessionCalendar, bad_case: str) -> None:
+    """W2 (G1-14): invalid, uncommitted, or mismatched whitelist entries fail closed across all read/view paths."""
+    store = MarketFactorValueStore(tmp_path / "store")
+    _, rec_a, receipt_a = _commit_month_batch(
+        store, calendar, factor_id="alpha", batch_id="batch_ok", start_session="2026-01-05", end_session="2026-01-16",
+        revision_id="r1",
+    )
+    _, rec_b, _ = _commit_month_batch(
+        store, calendar, factor_id="beta", batch_id="batch_beta", start_session="2026-01-05", end_session="2026-01-16",
+        revision_id="rb1",
+    )
+    fhash_a, fhash_b = rec_a["factor_identity_hash"], rec_b["factor_identity_hash"]
+    kwargs: dict[str, object]
+
+    if bad_case == "missing_batch_id":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["nonexistent"], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "uncommitted_batch_id":
+        with store.batches_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"record_type": "batch", "status": "staging", "batch_id": "staged_only", "factor_id": "alpha", "factor_identity_hash": fhash_a, "shards": []}) + "\n")
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["staged_only"], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "mismatched_identity_hash":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": "f" * 64}}}
+    elif bad_case == "mismatched_factor_id_for_hash":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": fhash_b}}}
+    elif bad_case == "mismatched_store_root":
+        other = tmp_path / "other_root"
+        other.mkdir()
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": fhash_a, "store_root": str(other)}}}
+    elif bad_case == "missing_shard_file":
+        (store.parquet_root / receipt_a.shards_written[0]).unlink()
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "both_whitelist_args":
+        manifest_path = _write_manifest_json(
+            tmp_path / "both_manifest.json",
+            {"alpha": _manifest_entry(store, "alpha", ("batch_ok",), fhash_a, "r1")},
+        )
+        kwargs = {"approved_manifest": manifest_path, "approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "empty_batch_ids":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": [], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "raw_str_batch_ids":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": "batch_ok", "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    else:
+        bad_manifest = tmp_path / "bad_manifest.json"
+        bad_manifest.write_text('{"schema_version": "wrong.v0", "approved_batches_by_id": {}}', encoding="utf-8")
+        kwargs = {"approved_manifest": bad_manifest}
+
+    for call in (
+        lambda: store.plan_read(**kwargs),
+        lambda: store.read_factor_values(**kwargs),
+        lambda: store.read_factor_wide(**kwargs),
+        lambda: store.view_sql("v_bad", **kwargs),
+    ):
+        with pytest.raises(ValueError):
+            call()
+
+
+def test_whitelist_requires_verified_revision_binding(tmp_path: Path, calendar: SessionCalendar) -> None:
+    """W2/P0-2 (G1-14): unbound or mismatched revision_id fails closed; G6 bind_batch_revision unlocks exact rev."""
+    store = MarketFactorValueStore(tmp_path / "store")
+    _, rec, _ = _commit_month_batch(
+        store, calendar, factor_id="alpha", batch_id="b1", start_session="2026-01-05", end_session="2026-01-16",
+    )
+    fhash = rec["factor_identity_hash"]
+    wrong = {"alpha": _manifest_entry(store, "alpha", ("b1",), fhash, "wrong-rev")}
+    with pytest.raises(ValueError):
+        store.read_factor_values(approved_batches_by_id=wrong)
+    with pytest.raises(ValueError):
+        store.view_sql("published", approved_batches_by_id=wrong)
+
+    # Bind b1 to rev-1 via zero-recompute G6 binding; wrong-rev still rejected, conflicting rebind rejected, rev-1 passes.
+    b_rec = store.bind_batch_revision(factor_id="alpha", batch_id="b1", factor_identity_hash=fhash, revision_id="rev-1")
+    assert store.bind_batch_revision(factor_id="alpha", batch_id="b1", factor_identity_hash=fhash, revision_id="rev-1") == b_rec
+    with pytest.raises(ValueError, match="Conflicting revision binding"):
+        store.bind_batch_revision(factor_id="alpha", batch_id="b1", factor_identity_hash=fhash, revision_id="rev-2")
+    with pytest.raises(ValueError, match="revision_id mismatch"):
+        store.read_factor_values(approved_batches_by_id=wrong)
+    good = {"alpha": _manifest_entry(store, "alpha", ("b1",), fhash, "rev-1")}
+    assert len(store.read_factor_values(approved_batches_by_id=good)) == 3
+    with duckdb.connect() as con:
+        store.create_view(con, "published", approved_batches_by_id=good)
+        assert con.execute("SELECT COUNT(*) FROM published").fetchone() == (3,)
+    assert store.verify_store()["ok"] is True
+
+
+def test_approved_batch_membership_does_not_expand(tmp_path: Path) -> None:
+    """W2b/P1-1 (G1-14): reusing an approved batch_id fails closed rather than silently expanding reads or views."""
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "store")
+    jan, rec, _ = _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="same", start_session="2026-01-05", end_session="2026-01-27", revision_id="r1",
+    )
+    approval = {"alpha": _manifest_entry(store, "alpha", ("same",), rec["factor_identity_hash"], "r1")}
+    manifest_path = _write_manifest_json(tmp_path / "publish.json", approval)
+    assert len(store.read_factor_values(approved_manifest=manifest_path)) == len(jan)
+    _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="same", start_session="2026-02-05", end_session="2026-02-27", revision_id="r1",
+    )
+    with pytest.raises(ValueError, match="ambiguous"):
+        store.read_factor_values(approved_manifest=manifest_path)
+    with pytest.raises(ValueError, match="ambiguous"):
+        store.view_sql("published", approved_batches_by_id=approval)
