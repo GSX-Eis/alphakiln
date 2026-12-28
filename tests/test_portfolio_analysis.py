@@ -1551,3 +1551,25 @@ def test_nere3502_date_only_weekly_window_matches_bar_grid(
     clocked = SessionCalendar("XSHG", "2025-01-06", "2025-01-24")
     expected_labels = [str(d) for d in clocked.bar_grid("1w", start_date, end_date)["session_id"].tolist()]
     assert list(dsr.aligned_returns.index) == expected_labels
+
+
+@pytest.mark.parametrize(("cal_start", "cal_end", "win_start", "win_end", "expected_dates"), [
+    ("2025-01-08", "2025-01-24", "2025-01-10", "2025-01-24", ["2025-01-17", "2025-01-24"]),
+    ("2025-01-06", "2025-01-22", "2025-01-06", "2025-01-22", ["2025-01-10", "2025-01-17"]),
+])
+def test_nere3502_date_only_weekly_excludes_incomplete_calendar_week(
+    cal_start: str, cal_end: str, win_start: str, win_end: str, expected_dates: list[str],
+) -> None:
+    """NERE-3502 R1 P1-1 (I2): date-only TradingCalendar excludes incomplete boundary calendar weeks like SessionCalendar."""
+    from utils.session_calendar import TradingCalendar
+
+    clocked = SessionCalendar("XSHG", cal_start, cal_end)
+    date_only = TradingCalendar(clocked.sessions(), cal_start, cal_end, "XSHG")
+    returns = pd.Series([0.01, 0.02], index=pd.to_datetime(expected_dates))
+    for cal in (clocked, date_only):
+        result = compute_delta_sharpe(
+            returns, returns, session_calendar=cal, bar_frequency="1w",
+            start_date=win_start, end_date=win_end,
+        )
+        assert (result.status, result.n_calendar_sessions, result.annual_trading_days) == ("ok", 2, 52.0)
+        assert list(result.aligned_returns.index) == expected_dates

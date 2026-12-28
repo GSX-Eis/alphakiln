@@ -519,15 +519,18 @@ def test_nere3502_reuse_record_refreshes_stale_periods_per_year(tmp_path: Path) 
     assert read_execution_record(path2).metadata.periods_per_year == pytest.approx(metrics2["annual_trading_days"])
     assert read_execution_record(path2).metadata.periods_per_year == pytest.approx(365.0 / 7.0)
 
-    # 2. Auto-path (output_record_dir=None) also refreshes stale periods_per_year on matching content reuse.
+    # 2. Auto-path (output_record_dir=None) isolates distinct periods_per_year without mutating prior path.
     auto_path1, _ = write_execution_record_artifact(runner, pf, orders_frame=pd.DataFrame())
     auto_meta = Path(auto_path1) / "record.json"
     auto_stale = json.loads(auto_meta.read_text(encoding="utf-8"))
     auto_stale["periods_per_year"] = 252.0
     auto_meta.write_text(json.dumps(auto_stale, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     auto_path2, auto_metrics2 = write_execution_record_artifact(runner, pf, orders_frame=pd.DataFrame())
-    assert auto_path2 == auto_path1
+    assert auto_path2 != auto_path1
+    assert read_execution_record(auto_path1).metadata.periods_per_year == 252.0
     assert read_execution_record(auto_path2).metadata.periods_per_year == pytest.approx(auto_metrics2["annual_trading_days"])
+    auto_path3, _ = write_execution_record_artifact(runner, pf, orders_frame=pd.DataFrame())
+    assert auto_path3 == auto_path2
 
     # 3. Genuine content collision still fails closed with ExecutionRecordError without overwriting dst.
     altered_equity = pd.Series([1000.0, 1010.0, 1020.0, 1099.0], index=dates)
@@ -537,3 +540,26 @@ def test_nere3502_reuse_record_refreshes_stale_periods_per_year(tmp_path: Path) 
             orders_frame=pd.DataFrame(), output_record_dir=dst,
         )
     assert read_execution_record(dst).equity["equity"].to_pylist() == [1000.0, 1010.0, 1020.0, 1035.0]
+
+
+def test_nere3502_automatic_record_path_preserves_distinct_annualization(tmp_path: Path) -> None:
+    """NERE-3502 R1 P1-3 (CB-7): auto-path keeps distinct valid annualization bases isolated."""
+    cal = SessionCalendar("XSHG", "2025-01-06", "2025-01-10")
+    times = pd.date_range("2025-01-06T01:30:00Z", periods=4, freq="D")
+    pf = SimpleNamespace(value=lambda: pd.Series([1000.0, 1010.0, 1005.0, 1020.0], index=times))
+
+    def export(bucket_strategy: str) -> str:
+        feed = SimpleNamespace(view="ETH", bucket_strategy=bucket_strategy)
+        slot = SimpleNamespace(calendar=cal, bar_feed=feed)
+        runner = SimpleNamespace(
+            slot=slot, frequency="90min", init_cash=1000.0,
+            return_series_output_dir=tmp_path, return_series_trial_id="same-trial",
+        )
+        return write_execution_record_artifact(runner, pf, orders_frame=pd.DataFrame())[0]
+
+    first = export("segment_anchored")
+    second = export("session_clock")
+    assert first != second
+    assert read_execution_record(first).metadata.periods_per_year == 1008.0
+    assert read_execution_record(second).metadata.periods_per_year == 756.0
+    assert export("session_clock") == second

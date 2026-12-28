@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
 import json
 import math
 import re
@@ -11,6 +12,7 @@ from urllib.parse import unquote
 
 import numpy as np
 import pandas as pd
+import pandas_market_calendars as pmc
 
 from utils.contracts.bar_contracts import sha256_file
 from utils.contracts.execution_result import RATIO_KEYS, ratio_status
@@ -25,12 +27,17 @@ from . import analytics as da
 
 _CALENDARS_24X7 = frozenset({"24/7", "24X7", UTC_24X7, BINANCE_UTC})
 _CALENDARS_252 = frozenset({"XNYS", "NYSE", "XNAS", "NASDAQ", "XSHG", "LOCAL_A_SHARE_XSHG_CROSSCHECKED"})
-_STANDARD_FULL_WEEK_CALENDARS = _CALENDARS_24X7 | _CALENDARS_252 | frozenset({
-    "XSHE", "CME", "CME_EQUITY", "CME GLOBEX EQUITY",
-    "SHFE", "DCE", "CZCE", "CFFEX", "INE", "GFEX",
+_STANDARD_CALENDAR_ALIASES = _CALENDARS_24X7 | _CALENDARS_252 | frozenset({
+    "NQ", "ES", "CME", "CME_EQUITY", "CMEGLOBEX_EQUITY", "CME GLOBEX EQUITY",
+    "CN_FUTURES", "XSHE", "SHFE", "DCE", "CZCE", "CFFEX", "INE", "GFEX",
     "HKEX", "XHKG", "XLON", "XTKS",
 })
 _STANDARD_DAILY_CONSTANTS = (252.0, 365.0, 365.25, 366.0)
+
+
+@lru_cache(maxsize=1)
+def _known_standard_calendars() -> frozenset[str]:
+    return _STANDARD_CALENDAR_ALIASES | frozenset(str(n).strip().upper() for n in pmc.get_calendar_names())
 
 _SYNTH_MARKERS = frozenset({"summary.json", "result.json", "manifest.json", "strategy_bundle_manifest.json", "strategy_bundle", "strategy_bundles", "scores.csv"})
 _BT_FILES = ("backtest/returns.csv", "returns.csv", "equity_curve.csv")
@@ -559,7 +566,7 @@ def _resolve_periods_per_year(
                     return None, mismatch_note
                 is_sparse_custom_intraday = (
                     bool(calendar)
-                    and calendar not in _STANDARD_FULL_WEEK_CALENDARS
+                    and calendar not in _known_standard_calendars()
                     and not any(math.isclose(exp, c, rel_tol=0.0, abs_tol=1e-9) for c in _STANDARD_DAILY_CONSTANTS)
                 )
                 if obs_kind == "intraday" and exp <= 366.0 and not is_sparse_custom_intraday:

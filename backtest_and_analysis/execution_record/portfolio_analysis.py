@@ -662,15 +662,24 @@ def compute_delta_sharpe(
                 session_calendar.start if s_date is None else s_date,
                 session_calendar.end if e_date is None else e_date,
             )
+            all_sessions = session_calendar.sessions()
             by_week: dict[pd.Timestamp, list[pd.Timestamp]] = {}
-            for ts in session_calendar.sessions():
+            for ts in all_sessions:
                 monday = ts - pd.Timedelta(days=int(ts.weekday()))
                 by_week.setdefault(monday, []).append(ts)
-            expected_dates = [
-                week[-1].strftime("%Y-%m-%d")
-                for _, week in sorted(by_week.items())
-                if win_start <= week[-1] <= win_end
-            ]
+            if all_sessions.size:
+                weekdays = {int(ts.weekday()) for ts in all_sessions}
+                min_wd, max_wd = min(weekdays), max(weekdays)
+                cal_start, cal_end = session_calendar.start, session_calendar.end
+                expected_dates = [
+                    week[-1].strftime("%Y-%m-%d")
+                    for monday, week in sorted(by_week.items())
+                    if cal_start <= monday + pd.Timedelta(days=min_wd)
+                    and monday + pd.Timedelta(days=max_wd) <= cal_end
+                    and win_start <= week[-1] <= win_end
+                ]
+            else:
+                expected_dates = []
     else:
         expected_dates = [ts.strftime("%Y-%m-%d") for ts in session_calendar.sessions(s_date, e_date)]
     cand_arr = _align_returns(

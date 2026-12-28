@@ -908,6 +908,9 @@ def test_nere3171_c1_dashboard_rejects_retired_v1_execution_record(tmp_path: Pat
     ({"frequency": "1h", "calendar_id": "W_MON", "periods_per_year": 365.0 / 7.0 * 4.0}, True),
     ({"frequency": "1h", "calendar_id": "XSHG", "periods_per_year": 252.0}, False),
     ({"frequency": "1h", "calendar_id": "XSHG", "periods_per_year": 365.0 / 7.0 * 4.0}, False),
+    ({"frequency": "1h", "calendar_id": "SHFE_AG", "periods_per_year": 250.0}, False),
+    ({"frequency": "1h", "calendar_id": "CN_FUTURES", "periods_per_year": 250.0}, False),
+    ({"frequency": "1h", "calendar_id": "CMEGlobex_Equity", "periods_per_year": 250.0}, False),
     ({"frequency": "1h", "periods_per_year": 252.0}, False),
     ({"frequency": "1h", "periods_per_year": 365.0 / 7.0 * 4.0}, False),
     ({"frequency": "1h", "calendar_id": "W_MON", "periods_per_year": 252.0}, False),
@@ -916,7 +919,7 @@ def test_nere3171_c1_dashboard_rejects_retired_v1_execution_record(tmp_path: Pat
 def test_nere3502_sparse_custom_intraday_periods_per_year(
     tmp_path: Path, meta: dict[str, object], expect_valid: bool,
 ) -> None:
-    """NERE-3502 CB-6 (I2/I5): allow sparse custom-calendar intraday ppy <= 366 while keeping daily-on-intraday guards."""
+    """NERE-3502 CB-6 / R1 P1-2 (I2/I5): allow sparse custom-calendar intraday ppy <= 366 while blocking standard calendars."""
     from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
     from utils.session_calendar import SessionCalendar
 
@@ -949,4 +952,4 @@ def test_nere3502_sparse_custom_intraday_periods_per_year(
         assert kpis["annualization_basis"] == "explicit:periods_per_year"
     else:
         assert kpis["sharpe"] is None and kpis["annual_return"] is None
-        assert str(kpis["annualization_basis"]).startswith("frequency_mismatch:")
+        assert kpis["annualization_basis"] == "frequency_mismatch:explicit_periods_per_year_daily_on_intraday"
