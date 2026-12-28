@@ -161,8 +161,8 @@ def _annual_sessions_from_explicit_dates(
         raw = 365.0 * (len(session_dates) - 1) / float(interval_days)
     else:
         raw = 365.0 * len(session_dates) / float(span_days)
-    if len(active_weekdays) == 7:
-        cap = 365.0
+    if span_days >= 7:
+        cap = _annual_sessions_from_weekdays(active_weekdays)
     elif len(active_weekdays) == 6:
         cap = 365.0 * 6.0 / 7.0
     else:

@@ -697,12 +697,12 @@ def test_standard_calendar_id_declarative_basis_across_holidays_nere3525(
 @pytest.mark.parametrize(
     ('sessions', 'start_a', 'end_a', 'start_b', 'end_b', 'expected_a', 'expected_b', 'max_ratio'),
     [
-        # SF-D3: weekly sparse anonymous dates must not cliff from 252.0 (13d) -> 52.14 (14d)
+        # SF-D3 + R2 P1: weekly sparse anonymous dates keep exact 365/7 across 13d and 14d windows
         (
             ['2024-01-01', '2024-01-08'],
             '2024-01-01', '2024-01-13',
             '2024-01-01', '2024-01-14',
-            365.0 * 2.0 / 13.0, 365.0 * 2.0 / 14.0, 14.0 / 13.0,
+            365.0 / 7.0, 365.0 / 7.0, 1.0,
         ),
         # R1 P1-1: 7 sessions across 5 weekdays extending 13d -> 14d stays smooth (no 252 -> 182.5 jump)
         (
@@ -725,12 +725,12 @@ def test_standard_calendar_id_declarative_basis_across_holidays_nere3525(
             '2024-01-01', '2024-01-05',
             252.0, 252.0, 1.0,
         ),
-        # 2-weekday sparse schedule (Mon + Thu) stays continuous across 13 -> 14
+        # 2-weekday sparse schedule (Mon + Thu) stays exact 365*2/7 across 13 -> 14
         (
             ['2024-01-01', '2024-01-04', '2024-01-08', '2024-01-11'],
             '2024-01-01', '2024-01-13',
             '2024-01-01', '2024-01-14',
-            365.0 * 4.0 / 13.0, 365.0 * 4.0 / 14.0, 14.0 / 13.0,
+            365.0 * 2.0 / 7.0, 365.0 * 2.0 / 7.0, 1.0,
         ),
         # Irregular non-weekday-aligned sparse schedule transitions smoothly (14/13 ratio, no cliff)
         (
