@@ -1170,6 +1170,7 @@ def test_nere3561_c5b_shallow_shell_blocks_column_and_attrs_pollution(
         ("1d", "1d", "both", 2, False),
         ("1d", "1d", "factor", 4, True),
         ("5min", "1d", "factor", 4, False),
+        ("5min", "1d", "raw", 2, False),
         ("5min", "5min", "raw", 2, False),
     ],
 )
@@ -1187,14 +1188,15 @@ def test_nere3561_c5c_batch_shared_matches_single_factor_oracle(
     from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
 
     db_path, days = _cn_eq_batch_shared_db
-    # Construct dynamic pool with exit + re-entry (I4): 000002.XSHE drops out in middle period then re-enters.
+    # Construct dynamic pool with exit + halt re-entry + recovery (I4):
+    # 000002.XSHE drops out at days[3..5], re-enters halted at days[6..7], recovers observed on days[-1].
     insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
     pools = {
         days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
         days[3]: ["000001.XSHE", "600000.XSHG"],
         days[6]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
     }
-    use_days = (days[0], days[-1]) if data_frequency == "1d" else (days[0], days[4])
+    use_days = (days[0], days[-1])
     specs = [(2, 1.0), (3, -0.5), (4, 2.0), (5, 0.25)]
 
     with duckdb.connect(str(db_path), read_only=True) as conn:
@@ -1249,10 +1251,18 @@ def test_nere3561_c5c_batch_shared_matches_single_factor_oracle(
         assert batch_res.stats["entries"] == 0
         assert len(batch_res.results) == len(specs)
 
-        for idx, (actual, expected) in enumerate(zip(batch_res.results, solo_outputs)):
-            _assert_panels_equal(actual, expected)
+        for idx, (actual, expected) in enumerate(zip(batch_res.results, solo_outputs, strict=True)):
+            pd.testing.assert_frame_equal(actual, expected, check_exact=True)
             np.testing.assert_array_equal(actual.isna().to_numpy(), expected.isna().to_numpy())
-            _assert_panels_equal(batch_res.by_name[f"batch_{idx}"], expected)
+            pd.testing.assert_frame_equal(batch_res.by_name[f"batch_{idx}"], expected, check_exact=True)
+        if data_frequency == "5min":
+            inst = "000002.XSHE"
+            factor = batch_factors[0]
+            assert inst not in factor.get_stock_pool_for_date(days[4])
+            assert inst in factor.get_stock_pool_for_date(days[6])
+            grid = solo_factors[0].market_bar_grid
+            assert grid.loc[grid.instrument_id.eq(inst) & grid.session_id.eq(days[-1]), "observed"].any()
+            assert factor.market_bar_grid is None
 
 
 def test_nere3561_c5d_fail_closed_isolation_across_keys_revisions_and_probes(
@@ -1449,4 +1459,163 @@ def test_nere3561_lru_eviction_validation_exception_cleanup_and_mixed_batch_orde
         assert mixed.stats["entries"] == 0
         assert list(mixed.by_name.keys()) == ["mix_1d_1", "mix_5m_1", "mix_1d_2", "mix_5m_2"]
         for got, fac in zip(mixed.results, [f1, f2, f3, f4]):
-            _assert_panels_equal(got, fac.get_factor_values())
+            pd.testing.assert_frame_equal(got, fac.get_factor_values(), check_exact=True)
+
+
+@pytest.mark.parametrize("fingerprint", [None, "fp-v1"])
+def test_nere3561_p0_1_shared_key_distinguishes_actual_bar_sources(tmp_path: Path, fingerprint: str | None) -> None:
+    """P0-1 (C5-d): Actual BarFeed/Universe source identity and revision cannot be spoofed by factor.db_connection."""
+    from utils.data_revision import advance_revision
+    from utils.factor_core.bar_bridge import _read_slot_bars
+    from utils.factor_core.batch_shared_bar_context import BatchSharedBarContext
+
+    kwargs = dict(slot_config_hash=None, slot_data_fingerprint=fingerprint)
+    a = _build_minute_declarative_slot(tmp_path, **kwargs)
+    b = _build_minute_declarative_slot(
+        tmp_path, mutate_future_after=pd.Timestamp("2026-01-05T00:00Z"), **kwargs,
+    )
+    with duckdb.connect() as conn:
+        advance_revision(conn)
+        fa, fb = [
+            _SharedBarRatioFactor(
+                conn, name, "2026-01-05", "2026-01-06", stock_pool=["BTC-USD"],
+                slot=slot, data_frequency="5min", analysis_mode="cross_sectional",
+            )
+            for name, slot in (("a", a), ("b", b))
+        ]
+        clock = fa._slot_clock()
+        args = dict(expected=clock, as_of=clock.signal_available_at.max())
+        oracle = _read_slot_bars(fb, **args)[1]
+        with BatchSharedBarContext() as ctx:
+            _read_slot_bars(fa, **args)
+            actual = _read_slot_bars(fb, **args)[1]
+            pd.testing.assert_series_equal(actual.close, oracle.close, check_exact=True)
+            assert ctx.hits == 0
+            if fingerprint is None:
+                assert ctx.bypasses == 2 and ctx.misses == 0
+            else:
+                assert ctx.misses == 2
+
+
+@pytest.mark.parametrize("tz_kind", ["shanghai", "naive"])
+def test_nere3561_p1_1_shared_hit_preserves_cutoff_validation(tmp_path: Path, tz_kind: str) -> None:
+    """P1-1 (C5-d): Non-UTC or naive as_of bypasses cache so source-side UTC validation still runs."""
+    from utils.factor_core.bar_bridge import _read_slot_bars
+    from utils.factor_core.batch_shared_bar_context import BatchSharedBarContext
+
+    factor = _SharedBarRatioFactor(
+        None, "cutoff", "2026-01-05", "2026-01-06", stock_pool=["BTC-USD"],
+        slot=_build_minute_declarative_slot(tmp_path), data_frequency="5min",
+        analysis_mode="cross_sectional",
+    )
+    clock = factor._slot_clock()
+    utc = clock.signal_available_at.max()
+    invalid = utc.tz_convert("Asia/Shanghai") if tz_kind == "shanghai" else utc.tz_localize(None)
+    with pytest.raises(ValueError, match="timezone-aware UTC"):
+        _read_slot_bars(factor, expected=clock, as_of=invalid)
+    with BatchSharedBarContext() as ctx:
+        _read_slot_bars(factor, expected=clock, as_of=utc)
+        assert ctx.misses == 1
+        with pytest.raises(ValueError, match="timezone-aware UTC"):
+            _read_slot_bars(factor, expected=clock, as_of=invalid)
+        assert ctx.hits == 0 and ctx.bypasses == 1
+
+
+def test_nere3561_p1_2_batch_releases_previous_bar_backing(_cn_eq_batch_shared_db: tuple[Path, list[str]]) -> None:
+    """P1-2 (C5-c): Batch scheduler releases per-factor shared bar references before next batch and on return."""
+    import weakref
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    path, days = _cn_eq_batch_shared_db
+    with duckdb.connect(str(path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        factors = [
+            _unlock_one_pass_for_test(_SharedBarRatioFactor(
+                None, name, days[0], days[-1], stock_pool=["000001.XSHE", "000002.XSHE"],
+                slot=slot, data_frequency="5min", analysis_mode="cross_sectional",
+            ))
+            for name in ("first", "second")
+        ]
+        refs: list[weakref.ReferenceType[np.ndarray]] = []
+
+        def materialize(factor: FactorBase) -> pd.DataFrame:
+            assert all(ref() is None for ref in refs)
+            output = factor.get_factor_values()
+            refs.append(weakref.ref(factor.market_bar_grid.close.to_numpy(copy=False).base))
+            return output
+
+        batch_materialize_bar_factors(factors, batch_size=1, materialize_fn=materialize)
+        assert len(refs) == 2
+        assert all(ref() is None for ref in refs)
+
+
+def test_nere3561_p1_3_child_task_cannot_use_exited_batch_and_restores_outer() -> None:
+    """P1-3: Child asyncio tasks never see exited batch contexts and restore still-active outer scopes."""
+    import asyncio
+    from utils.factor_core.batch_shared_bar_context import (
+        BatchSharedBarContext,
+        get_active_batch_shared_bar_context,
+    )
+
+    async def lookup() -> BatchSharedBarContext | None:
+        return get_active_batch_shared_bar_context()
+
+    async def scenario() -> None:
+        with BatchSharedBarContext():
+            pending_single = asyncio.create_task(lookup())
+        assert await pending_single is None
+
+        with BatchSharedBarContext() as outer:
+            with BatchSharedBarContext():
+                pending_nested = asyncio.create_task(lookup())
+            assert await pending_nested is outer
+            pending_outer = asyncio.create_task(lookup())
+        assert await pending_outer is None
+
+    asyncio.run(scenario())
+
+
+def test_nere3561_p1_4_batch_i1_prefix_invariance_under_future_shock(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+    tmp_path: Path,
+) -> None:
+    """P1-4 (I1): Batch shared materialization preserves exact prefix values under future market shock."""
+    import shutil
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_revision import advance_revision
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    base_db, days = _cn_eq_batch_shared_db
+    shocked_db = tmp_path / "shocked.duckdb"
+    shutil.copy2(base_db, shocked_db)
+    cutoff_day = days[4]
+    shock_cutoff_utc = pd.Timestamp(cutoff_day, tz="Asia/Shanghai").tz_convert("UTC") + pd.Timedelta(hours=16)
+    with duckdb.connect(str(shocked_db)) as wconn:
+        wconn.execute(
+            "UPDATE main.market_bars_1d SET open=open+1e6, high=high+1e6, low=low+1e6, close=close+1e6 WHERE timestamp_utc > ?",
+            [shock_cutoff_utc.to_pydatetime()],
+        )
+        advance_revision(wconn)
+
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    with duckdb.connect(str(base_db), read_only=True) as c_base, duckdb.connect(str(shocked_db), read_only=True) as c_shock:
+        s_base = build_cn_equity_bars(c_base, frequency="1d")
+        s_shock = build_cn_equity_bars(c_shock, frequency="1d")
+
+        def _run(slot, end_day: str):
+            facs = [
+                _unlock_one_pass_for_test(_SharedBarRatioFactor(
+                    None, f"i1_{w}", days[0], end_day, stock_pool=insts,
+                    slot=slot, data_frequency="1d", analysis_mode="cross_sectional", window=w,
+                ))
+                for w in (2, 3, 4)
+            ]
+            return batch_materialize_bar_factors(facs, batch_size=3)
+
+        base_trunc = _run(s_base, cutoff_day)
+        shock_full = _run(s_shock, days[-1])
+        assert base_trunc.stats["hits"] == 2 and shock_full.stats["hits"] == 2
+        for trunc_df, full_df in zip(base_trunc.results, shock_full.results, strict=True):
+            prefix_df = full_df.loc[full_df.index <= trunc_df.index.max()]
+            pd.testing.assert_frame_equal(prefix_df, trunc_df, check_exact=True)

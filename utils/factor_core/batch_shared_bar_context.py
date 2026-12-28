@@ -5,8 +5,10 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import struct
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -27,15 +29,30 @@ from utils.market_db.identity import slot_market_db_identity
 DEFAULT_BATCH_SIZE = 10
 DEFAULT_MAX_ENTRIES = 2
 _GRID_KEY_COLUMNS = ("instrument_id", "timestamp_utc", "session_id")
+_BATCH_RELEASE_ATTRS = ("market_bars", "market_bar_grid", "last_raw_data")
 _INVALID = object()
-_ACTIVE_BATCH_SHARED_BAR_CONTEXT: ContextVar[BatchSharedBarContext | None] = ContextVar(
-    "_active_batch_shared_bar_context", default=None,
+
+
+class _ContextScope:
+    __slots__ = ("ctx", "parent", "active")
+
+    def __init__(self, ctx: BatchSharedBarContext, parent: _ContextScope | None) -> None:
+        self.ctx = ctx
+        self.parent = parent
+        self.active = True
+
+
+_ACTIVE_BATCH_SHARED_BAR_SCOPE: ContextVar[_ContextScope | None] = ContextVar(
+    "_active_batch_shared_bar_scope", default=None,
 )
 
 
 def get_active_batch_shared_bar_context() -> BatchSharedBarContext | None:
-    """Return the active BatchSharedBarContext bound to the current execution context."""
-    return _ACTIVE_BATCH_SHARED_BAR_CONTEXT.get()
+    """Return the innermost still-active BatchSharedBarContext for this execution context."""
+    scope = _ACTIVE_BATCH_SHARED_BAR_SCOPE.get()
+    while scope is not None and not scope.active:
+        scope = scope.parent
+    return scope.ctx if scope is not None else None
 
 
 def _freeze_column(series: pd.Series) -> Any:
@@ -87,27 +104,32 @@ class _FrozenBarEntry:
         return self.bars.checkout(), self.grid.checkout(), dict(self.calendars)
 
 
+def _is_utc_tz(tz: Any) -> bool:
+    return tz is not None and (tz == timezone.utc or str(tz) in ("UTC", "Etc/UTC"))
+
+
 def _normalize_as_of_key(as_of: Any) -> Any:
     if as_of is None:
         return None
+    if not isinstance(as_of, (pd.Timestamp, datetime)):
+        return _INVALID
     try:
         ts = pd.Timestamp(as_of)
     except (TypeError, ValueError, OverflowError):
         return _INVALID
-    if pd.isna(ts):
+    if pd.isna(ts) or not _is_utc_tz(ts.tzinfo):
         return _INVALID
-    return (
-        ("utc", int(ts.tz_convert("UTC").as_unit("ns").value))
-        if ts.tzinfo is not None
-        else ("naive", int(ts.tz_localize("UTC").as_unit("ns").value))
-    )
+    return int(ts.as_unit("ns").value)
 
 
 def _hash_expected_grid(expected: pd.DataFrame) -> tuple[str, tuple[str, ...]] | None:
     if not isinstance(expected, pd.DataFrame) or not expected.columns.is_unique or not set(_GRID_KEY_COLUMNS) <= set(expected.columns):
         return None
+    ts_col = expected["timestamp_utc"]
+    if not isinstance(ts_col.dtype, pd.DatetimeTZDtype) or not _is_utc_tz(ts_col.dtype.tz):
+        return None
     try:
-        ts_ns = utc_ns(expected["timestamp_utc"])
+        ts_ns = utc_ns(ts_col)
     except (TypeError, ValueError, OverflowError):
         return None
     if (ts_ns == int(pd.NaT.value)).any():
@@ -131,6 +153,11 @@ def _hash_expected_grid(expected: pd.DataFrame) -> tuple[str, tuple[str, ...]] |
 
 def _opt_str(value: Any) -> Any:
     return None if value is None else (value if isinstance(value, str) else _INVALID)
+
+
+def _resolve_bar_feed_revision(factor: Any, slot: Any) -> tuple[Any, Any, Any] | None:
+    """Resolve reliable revision for the actual BarFeed source, ignoring unrelated factor DB handles."""
+    return resolve_reliable_data_revision(SimpleNamespace(source_revision=getattr(factor, "source_revision", None)), slot)
 
 
 def _build_shared_bar_key(factor: Any, *, expected: Any, as_of: Any, adjust_signal: bool) -> tuple[str, tuple[Any, ...]] | None:
@@ -160,7 +187,7 @@ def _build_shared_bar_key(factor: Any, *, expected: Any, as_of: Any, adjust_sign
     freq_canonical = getattr(getattr(getattr(factor, "_frequency_route", None), "frequency", None), "canonical", None)
     session_view = getattr(factor, "session_view", None)
     calendar_hash = _resolve_scope_calendar_hash(factor, slot)
-    rev_parts = resolve_reliable_data_revision(factor, slot)
+    rev_parts = _resolve_bar_feed_revision(factor, slot)
     as_of_key = _normalize_as_of_key(eff_as_of)
     if (
         _INVALID in opt_strs.values() or not isinstance(freq_canonical, str) or not freq_canonical.strip()
@@ -196,8 +223,7 @@ def _build_shared_bar_key(factor: Any, *, expected: Any, as_of: Any, adjust_sign
     if feed_meta is not None and not isinstance(feed_meta, pd.DataFrame):
         return None
     has_read_factor_panel = callable(getattr(bar_feed, "read_factor_panel", None))
-    has_catalog_rev = rev_parts[0] is not None
-    pinned_refs: tuple[Any, ...] = () if has_catalog_rev else (bar_feed, universe)
+    pinned_refs: tuple[Any, ...] = (bar_feed, universe)
     try:
         feed_meta_digest = frame_digest(feed_meta) if isinstance(feed_meta, pd.DataFrame) else None
         payload = {
@@ -206,8 +232,8 @@ def _build_shared_bar_key(factor: Any, *, expected: Any, as_of: Any, adjust_sign
             "uses_factor_adjusted_pricing": bool(getattr(slot, "uses_factor_adjusted_pricing", False)),
             "has_read_factor_panel": has_read_factor_panel,
             "universe_type": f"{type(universe).__module__}.{type(universe).__qualname__}" if universe is not None else None,
-            "feed_instance_id": None if has_catalog_rev else id(bar_feed),
-            "universe_instance_id": None if has_catalog_rev else (id(universe) if universe is not None else None),
+            "feed_instance_id": id(bar_feed),
+            "universe_instance_id": id(universe) if universe is not None else None,
             "feed_metadata_digest": feed_meta_digest, "market_db_identity": slot_market_db_identity(slot),
             "data_revision": _canonical_json_sha256(list(rev_parts)), "calendar_hash": calendar_hash,
             "frequency": freq_canonical, "session_view": session_view, "adjust_signal": bool(adjust_signal),
@@ -227,7 +253,7 @@ class BatchSharedBarContext:
         self._batch_size = _validate_non_bool_int("batch_size", batch_size, 1)
         self._max_entries = _validate_non_bool_int("max_entries", max_entries, 1)
         self._cache: OrderedDict[str, _FrozenBarEntry] = OrderedDict()
-        self._tokens: list[Token[BatchSharedBarContext | None]] = []
+        self._frames: list[tuple[_ContextScope, Token[_ContextScope | None]]] = []
         self._hits = self._misses = self._bypasses = self._evictions = 0
 
     @property
@@ -252,20 +278,23 @@ class BatchSharedBarContext:
     def record_bypass(self) -> None: self._bypasses += 1
 
     def __enter__(self) -> BatchSharedBarContext:
-        self._tokens.append(_ACTIVE_BATCH_SHARED_BAR_CONTEXT.set(self))
+        scope = _ContextScope(self, _ACTIVE_BATCH_SHARED_BAR_SCOPE.get())
+        self._frames.append((scope, _ACTIVE_BATCH_SHARED_BAR_SCOPE.set(scope)))
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         try:
-            if self._tokens:
-                _ACTIVE_BATCH_SHARED_BAR_CONTEXT.reset(self._tokens.pop())
+            if self._frames:
+                scope, token = self._frames.pop()
+                scope.active = False
+                _ACTIVE_BATCH_SHARED_BAR_SCOPE.reset(token)
         finally:
-            if not self._tokens:
+            if not self._frames:
                 self.clear()
 
     def _should_bypass(self, factor: Any, *, execution: bool) -> bool:
         return bool(
-            execution or id(factor) in _ACTIVE_CAUSAL_PROBE_IDS.get()
+            not self._frames or execution or id(factor) in _ACTIVE_CAUSAL_PROBE_IDS.get()
             or getattr(factor, "_prefetched_slot_bar_reader", None) is not None
             or getattr(factor, "_slot_slice_probe", None) is not None
             or getattr(factor, "AUX_FEATURES", None) or getattr(factor, "PIT_FINANCIAL_TABLES", None)
@@ -331,13 +360,7 @@ def _batch_group_key(factor: Any, index: int) -> tuple[Any, ...]:
     if start_date is None or end_date is None or calendar_hash is None:
         return ("ungrouped", index)
 
-    rev_parts = resolve_reliable_data_revision(factor, slot)
-    source_token: Any = ("feed", id(getattr(slot, "bar_feed", None)))
-    if rev_parts is not None and rev_parts[0] is not None:
-        try:
-            source_token = ("rev", _canonical_json_sha256(list(rev_parts)))
-        except (TypeError, ValueError):
-            pass
+    source_token = ("feed", id(getattr(slot, "bar_feed", None)), id(getattr(slot, "universe", None)))
 
     return (
         "bar_group", getattr(slot, "slot_id", None), getattr(slot, "slot_config_hash", None),
@@ -345,6 +368,16 @@ def _batch_group_key(factor: Any, index: int) -> tuple[Any, ...]:
         getattr(factor, "session_view", None), getattr(factor, "data_version", None),
         start_date, end_date, calendar_hash, tuple(sorted(set(all_stocks))),
     )
+
+
+def _release_factor_batch_frames(factors: Sequence[Any]) -> None:
+    """Drop per-factor cached bar frames at batch exit so shared backing arrays are freed."""
+    for factor in factors:
+        fdict = getattr(factor, "__dict__", None)
+        if isinstance(fdict, dict):
+            for attr in _BATCH_RELEASE_ATTRS:
+                if attr in fdict:
+                    fdict[attr] = None
 
 
 def batch_materialize_bar_factors(
@@ -372,9 +405,13 @@ def batch_materialize_bar_factors(
     totals = {"hits": 0, "misses": 0, "bypasses": 0, "evictions": 0, "entries": 0, "batches": 0}
     for bucket in groups.values():
         for offset in range(0, len(bucket), k):
-            with BatchSharedBarContext(batch_size=k, max_entries=cap) as ctx:
-                for orig_idx, factor in bucket[offset : offset + k]:
-                    results[orig_idx] = runner(factor)
+            chunk = bucket[offset : offset + k]
+            try:
+                with BatchSharedBarContext(batch_size=k, max_entries=cap) as ctx:
+                    for orig_idx, factor in chunk:
+                        results[orig_idx] = runner(factor)
+            finally:
+                _release_factor_batch_frames([factor for _, factor in chunk])
             for stat_key, stat_val in ctx.stats().items():
                 totals[stat_key] += stat_val
             totals["batches"] += 1
