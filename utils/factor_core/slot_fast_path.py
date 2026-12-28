@@ -61,6 +61,7 @@ def run_vectorized_bar_slot(
 ) -> pd.DataFrame:
     """Single-read causal vectorized fast path for immutable Bar slots."""
     from utils.contracts.factor_bridge import bar_factor_frame
+    from utils.factor_core.bar_bridge import mask_bar_grid_out_of_pool
 
     if targets.empty:
         if remember:
@@ -76,22 +77,21 @@ def run_vectorized_bar_slot(
     remember_market_bars(self, full_bars, full_grid, calendars)
 
     pool_mask = pool_mask_fn(self, full_grid) if self.use_dynamic_pool else None
-    calculation_grid = (
-        full_grid if pool_mask is None or self.dynamic_pool_mode == "factor" else full_grid.loc[pool_mask]
-    )
+    mask_input = pool_mask is not None and self.dynamic_pool_mode != "factor"
+    calculation_grid = mask_bar_grid_out_of_pool(full_grid, pool_mask) if mask_input else full_grid
     self.last_raw_data = calculation_grid
     declared = capture_factor_inputs(self)
     expected = full_grid[_BAR_KEYS]
     raw_values = (
         expected.iloc[:0].assign(factor_value=pd.Series(dtype=float))
-        if calculation_grid.empty
+        if (calculation_grid.empty or (mask_input and not pool_mask.any()))
         else bar_factor_frame(self.calculate_factor(calculation_grid))
     )
     checked = raw_values.merge(expected, on=_BAR_KEYS, how="left", indicator=True)
     if (checked._merge.eq("left_only") & checked.factor_value.notna()).any():
         raise ValueError("factor output contains keys outside the Session grid")
     values = expected.merge(raw_values, on=_BAR_KEYS, how="left", validate="one_to_one")
-    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None and self.dynamic_pool_mode in ("factor", "both") else False)
+    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None else False)
     values["factor_value"] = _mask_unavailable_factor_values(values["factor_value"], unavail)
 
     if remember and len(effective_clock) < len(clock):
@@ -123,10 +123,11 @@ def run_incremental_bar_slot(
     input_sha256 = frame_digest(full_grid) if getattr(self.slot, "slot_data_fingerprint", None) in (None, slot_market_db_identity(self.slot)) else None
     remember_market_bars(self, full_bars, full_grid, calendars)
 
+    from utils.factor_core.bar_bridge import mask_bar_grid_out_of_pool
+
     pool_mask = pool_mask_fn(self, full_grid) if self.use_dynamic_pool else None
-    calculation_grid = (
-        full_grid if pool_mask is None or self.dynamic_pool_mode == "factor" else full_grid.loc[pool_mask]
-    )
+    mask_input = pool_mask is not None and self.dynamic_pool_mode != "factor"
+    calculation_grid = mask_bar_grid_out_of_pool(full_grid, pool_mask) if mask_input else full_grid
     self.last_raw_data = calculation_grid
     declared = capture_factor_inputs(self)
     expected = full_grid[_BAR_KEYS]
@@ -141,7 +142,7 @@ def run_incremental_bar_slot(
         state = self.init_incremental_state()
         step_fn = self.step_incremental
 
-    if calculation_grid.empty:
+    if calculation_grid.empty or (mask_input and not pool_mask.any()):
         values = expected.assign(factor_value=np.nan)
     else:
         with_avail = calculation_grid.merge(
@@ -173,7 +174,7 @@ def run_incremental_bar_slot(
         )
         values = expected.merge(combined, on=_BAR_KEYS, how="left", validate="one_to_one")
 
-    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None and self.dynamic_pool_mode in ("factor", "both") else False)
+    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None else False)
     values["factor_value"] = _mask_unavailable_factor_values(values["factor_value"], unavail)
 
     if remember and len(effective_clock) < len(clock):
@@ -388,7 +389,7 @@ def _align_validated_bar_values_body(raw: pd.DataFrame, raw_attrs: dict, raw_out
     fv = fv_col.to_numpy(dtype=float, na_value=np.nan, copy=True)
     if np.isinf(fv).any(): raise ContractValidationError("factor_value must not be infinite (NaN is allowed)")
     fv[~raw.observed.to_numpy()] = np.nan
-    if pool_mask is not None and dynamic_pool_mode in ("factor", "both"): fv[~pool_mask] = np.nan
+    if pool_mask is not None: fv[~pool_mask] = np.nan
     if targets is not None and len(targets) and ((t_ts_ns := _utc_ns(targets["timestamp_utc"])) == t_ts_ns[0]).all():
         pos, t_inst = np.flatnonzero(r_ts_ns == int(t_ts_ns[0])), targets["instrument_id"].to_numpy()
         if len(t_inst) == 1:

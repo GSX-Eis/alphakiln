@@ -332,6 +332,9 @@ def test_p4_merge_causality_config_resolves_relative_paths(tmp_path: Path) -> No
     assert contracts.VerifyFactorCausalityInput.model_validate(merged).view == "RTH"
     cfg_local = cfg_dir / "local_slot.json"; cfg_local.write_text(json.dumps({"slot": "jq_ashare_local"}), encoding="utf-8")
     assert contracts.merge_causality_config(str(cfg_local))["slot"] == "jq_ashare_local"
+    cfg_pools = cfg_dir / "pools_cfg.json"; (cfg_dir / "pools.json").write_text('{"2026-01-05":["A"]}', encoding="utf-8")
+    cfg_pools.write_text(json.dumps({"period_pools_json": "pools.json"}), encoding="utf-8")
+    assert contracts.merge_causality_config(str(cfg_pools))["period_pools_json"] == str((cfg_dir / "pools.json").resolve())
     with pytest.raises(ValueError, match="empty"): contracts.merge_causality_config("   ")
     bad_cfg = cfg_dir / "bad.json"; bad_cfg.write_text("[1, 2, 3]", encoding="utf-8")
     with pytest.raises(ValueError, match="JSON object"): contracts.merge_causality_config(str(bad_cfg))

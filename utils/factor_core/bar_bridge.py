@@ -187,9 +187,39 @@ def read_slot_panel(self, fields, table_name: str, price: bool) -> pd.DataFrame:
     return out
 
 
+_POOL_MASK_META_COLS = frozenset({
+    'timestamp_utc', 'instrument_id', 'session_id', 'observed', 'frequency',
+    'signal_available_at', 'date', 'code', 'stock_code',
+})
+
+
 def _pool_mask(self, frame: pd.DataFrame) -> np.ndarray:
     members = {day: set(self.get_stock_pool_for_date(day)) for day in frame.session_id.unique()}
     return np.array([inst in members[day] for inst, day in zip(frame.instrument_id, frame.session_id)], dtype=bool)
+
+
+def mask_bar_grid_out_of_pool(grid: pd.DataFrame, pool_mask: np.ndarray) -> pd.DataFrame:
+    """Keep all calendar slots while masking out-of-pool feature columns to NaN and observed to False."""
+    out_of_pool = ~np.asarray(pool_mask, dtype=bool)
+    if grid.empty or not out_of_pool.any():
+        return grid
+    masked = grid.copy()
+    for col in masked.columns:
+        if col in _POOL_MASK_META_COLS:
+            continue
+        if pd.api.types.is_bool_dtype(masked[col].dtype):
+            if col == 'is_complete':
+                masked.loc[out_of_pool, col] = False
+            continue
+        if pd.api.types.is_numeric_dtype(masked[col].dtype):
+            if not pd.api.types.is_float_dtype(masked[col].dtype):
+                masked[col] = masked[col].astype(float)
+            masked.loc[out_of_pool, col] = np.nan
+    if 'observed' in masked.columns:
+        masked.loc[out_of_pool, 'observed'] = False
+    if grid.attrs:
+        masked.attrs = dict(grid.attrs)
+    return masked
 
 
 def session_rolling(self, data: pd.DataFrame, column: str, window: int, **kwargs) -> pd.Series:
@@ -210,7 +240,8 @@ def _bar_window_values(self, raw, force_recalculate, targets=None):
     from utils.contracts.factor_bridge import bar_factor_frame
 
     pool_mask = _pool_mask(self, raw) if self.use_dynamic_pool else None
-    calculation_grid = raw if pool_mask is None or self.dynamic_pool_mode == 'factor' else raw.loc[pool_mask]
+    mask_input = pool_mask is not None and self.dynamic_pool_mode != 'factor'
+    calculation_grid = mask_bar_grid_out_of_pool(raw, pool_mask) if mask_input else raw
     self.last_raw_data = calculation_grid
     declared = capture_factor_inputs(self)
     skip_panel_cache = getattr(self, '_panel_cache_disabled', False) and not self._frequency_route.bar_grid
@@ -219,7 +250,7 @@ def _bar_window_values(self, raw, force_recalculate, targets=None):
         values = bar_factor_frame(cached)
         if targets is not None: values = targets.merge(values, on=_BAR_KEYS, validate='one_to_one')
         return carry_factor_inputs(values, declared)
-    raw_out = None if calculation_grid.empty else self.calculate_factor(calculation_grid)
+    raw_out = None if (calculation_grid.empty or (mask_input and not pool_mask.any())) else self.calculate_factor(calculation_grid)
     if raw_out is not None and key is None and (aligned := self._slot_execution_bindings()[5].align_validated_bar_values(
             raw, raw_out, pool_mask, self.dynamic_pool_mode, targets)) is not None:
         return carry_factor_inputs(aligned, declared)
@@ -229,7 +260,7 @@ def _bar_window_values(self, raw, force_recalculate, targets=None):
     checked = values.merge(expected, on=_BAR_KEYS, how='left', indicator=True)
     if (checked._merge.eq('left_only') & checked.factor_value.notna()).any(): raise ValueError('factor output contains keys outside the Session grid')
     values = expected.merge(values, on=_BAR_KEYS, how='left', validate='one_to_one')
-    unavail = ~raw.observed.to_numpy() | (~pool_mask if pool_mask is not None and self.dynamic_pool_mode in ('factor', 'both') else False)
+    unavail = ~raw.observed.to_numpy() | (~pool_mask if pool_mask is not None else False)
     values['factor_value'] = _mask_unavailable_factor_values(values['factor_value'], unavail)
     if targets is not None: values = targets[_BAR_KEYS].reset_index(drop=True).merge(values, on=_BAR_KEYS, validate='one_to_one')
     if key: self._save_to_cache(_wide_bar_values(values), key)

@@ -54,6 +54,7 @@ SCHEMAS = {
         "config_path": None, "factor_file": None, "factor_class": None, "slot": None,
         "slot_id": None, "slot_db": None, "market_db": None, "start_date": None, "end_date": None,
         "frequency": None, "analysis_mode": None, "view": None, "instruments": None,
+        "period_pools_json": None,
         "slot_execution_mode": None, "n_truncations": None, "n_pit_samples": None, "seed": None,
         "on_failure": "reject", "output_root": None, "run_id": None, "timeout_sec": None,
         "dry_run": False, "no_cache": False,
@@ -1468,6 +1469,20 @@ def test_harness_mcp_params_and_argv_match_contracts_and_parser(
             captured.clear()
             assert mcp_server.verify_factor_causality(factor_file="f.py", slot="s.yaml", **options)["ok"]
             assert "--no-cache" not in captured[0][1]
+        for pools_arg in ("pools.json", '{"2026-01-05":["A","B"],"2026-01-12":["B","C"]}'):
+            captured.clear()
+            res_p = mcp_server.verify_factor_causality(
+                factor_file="f.py", slot="s.yaml", period_pools_json=pools_arg, no_cache=True,
+            )
+            assert res_p["ok"] is True and len(captured) == 1
+            parsed_p = parser.build_parser().parse_args(captured[0][1])
+            assert parsed_p.period_pools_json == pools_arg and parsed_p.instruments is None and parsed_p.no_cache is True
+        captured.clear()
+        conflict = mcp_server.verify_factor_causality(
+            factor_file="f.py", slot="s.yaml", instruments="A,B", period_pools_json="pools.json",
+        )
+        assert conflict["ok"] is False and conflict["exit_code"] == 2 and conflict["error"]["code"] == "invalid_arguments"
+        assert captured == []
 
 
 def test_harness_mcp_newly_exposed_remote_and_signal_export_params_parse(
