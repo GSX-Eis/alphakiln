@@ -489,21 +489,24 @@ def _select_out_of_pool_isolation_sessions(
                     ordered_prio.append(all_sessions[sess_idx[s] + 1])
     eligible_set = set(eligible)
     ordered_candidates = list(dict.fromkeys([*(s for s in ordered_prio if s in eligible_set), *eligible]))
-    # Prefer non-terminal sessions that have subsequent observed in-pool rows for instruments not masked on that session.
+    # Keep priority boundary sessions for same-day isolation, while ensuring at least one chosen
+    # session is non-terminal with subsequent observed unmasked in-pool rows when available.
     sess_inst = pd.DataFrame({"inst": grid["instrument_id"], "sess": sessions_col})
     last_in_sess = sess_inst.loc[obs & pool_mask].groupby("inst", sort=False, observed=True)["sess"].max().to_dict()
     masked_by_sess = sess_inst.loc[~pool_mask].groupby("sess", sort=False, observed=True)["inst"].agg(set).to_dict()
-    lag_capable: list[str] = []
-    fallback: list[str] = []
-    for s in ordered_candidates:
-        masked = masked_by_sess.get(s, set())
-        if any(last_s > s and inst not in masked for inst, last_s in last_in_sess.items()):
-            lag_capable.append(s)
-            if len(lag_capable) >= max_sessions:
-                return lag_capable
-        elif len(fallback) < max_sessions:
-            fallback.append(s)
-    return [*lag_capable, *fallback][:max_sessions]
+
+    def _is_lag_capable(sess: str) -> bool:
+        masked = masked_by_sess.get(sess, set())
+        return any(last_s > sess and inst not in masked for inst, last_s in last_in_sess.items())
+
+    chosen = ordered_candidates[:max_sessions]
+    lag_in_chosen = [s for s in chosen if _is_lag_capable(s)]
+    if lag_in_chosen:
+        return [*lag_in_chosen, *(s for s in chosen if s not in lag_in_chosen)]
+    for s in ordered_candidates[max_sessions:]:
+        if _is_lag_capable(s):
+            return [s, *chosen[:-1]]
+    return chosen
 
 
 def _run_dynamic_pool_union_truncation(

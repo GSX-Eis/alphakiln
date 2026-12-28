@@ -2108,15 +2108,29 @@ def test_select_out_of_pool_isolation_sessions_prefers_non_terminal_lag_capable(
         "2026-01-05", "2026-01-08",
     ]
 
-    # When two non-terminal lag-capable sessions exist, neither slot degrades to the terminal session.
+    # Preserve priority terminal switch session (01-09) while putting a lag-capable session (01-05) first.
     fac_two_lag = _StubFactor({
         "2026-01-05": ["A", "B"],
         "2026-01-06": ["A", "B"],
         "2026-01-08": ["A", "B", "C"],
         "2026-01-09": ["B", "C"],
     })
+    assert _select_out_of_pool_isolation_sessions(fac_two_lag, grid, times, prio_tail, max_sessions=1) == [
+        "2026-01-05",
+    ]
     assert _select_out_of_pool_isolation_sessions(fac_two_lag, grid, times, prio_tail, max_sessions=2) == [
-        "2026-01-05", "2026-01-06",
+        "2026-01-05", "2026-01-09",
+    ]
+
+    # When priority boundary pair already includes a lag-capable session (01-08), do not evict terminal switch (01-09).
+    fac_terminal_switch = _StubFactor({
+        "2026-01-05": ["A", "B"],
+        "2026-01-06": ["A", "B"],
+        "2026-01-08": ["A", "B"],
+        "2026-01-09": ["B", "C"],
+    })
+    assert _select_out_of_pool_isolation_sessions(fac_terminal_switch, grid, times, prio_tail, max_sessions=2) == [
+        "2026-01-08", "2026-01-09",
     ]
 
 
@@ -2168,5 +2182,37 @@ def test_dynamic_pool_isolation_probe_empty_future_keys_guard(
         finally:
             f_clean.close()
             f_leak.close()
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_isolation_preserves_same_day_check_at_terminal_pool_switch(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str,
+) -> None:
+    """NERE-3526 R1 P1: keep priority boundary session same-day isolation when a lag-capable session is already selected."""
+    class TerminalSection(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            mean = data.groupby("session_id").close.transform("mean")
+            values = data.close.where(data.session_id.ne("2026-01-09"), mean)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=values)
+
+    db, pit, raw = _native_bar_pool_mini_db
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+    pools = {"2026-01-05": [a, b], "2026-01-09": [b, c]}
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        factor = TerminalSection(
+            None, "terminal_section", "2026-01-05", "2026-01-09",
+            slot=slot, use_dynamic_pool=True, stock_pools_by_period=pools,
+            analysis_mode="cross_sectional",
+        )
+        try:
+            gate = verify_factor_causality(factor, n_truncations=2, n_pit_samples=1, use_cache=False)
+            assert (gate.ok, gate.failure_reason) == (False, "out_of_pool_section_contamination")
+        finally:
+            factor.close()
+
 
 
