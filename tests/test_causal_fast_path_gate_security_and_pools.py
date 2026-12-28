@@ -1903,3 +1903,51 @@ def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
         "--analysis-mode", "cross_sectional", "--no-cache", "--output-root", str(tmp_path / "out_bad"),
     )
     assert p_bad.returncode == 2 and json.loads(p_bad.stdout)["ok"] is False
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_raw_mode_masks_outputs_for_preserved_exit_slots(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str,
+) -> None:
+    """R3 P1: raw mode preserves calendar input slots while masking out-of-pool outputs across vec/inc/PIT/gate."""
+    class ConstantBar(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=0.0)
+
+    class ConstantIncBar(ConstantBar):
+        CAUSAL_VECTORIZED, CAUSAL_INCREMENTAL = False, True
+
+        def init_incremental_state(self) -> dict:
+            return {}
+
+        def step_incremental(self, state: dict, bar_slice: pd.DataFrame) -> tuple[dict, pd.DataFrame]:
+            return state, bar_slice[["timestamp_utc", "instrument_id"]].assign(factor_value=0.0)
+
+    db, pit, raw = _native_bar_pool_mini_db
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2026-01-05": [a, b], "2026-01-08": [b], "2026-01-09": [a, b]}
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        for cls, name in ((ConstantBar, "const_vec"), (ConstantIncBar, "const_inc")):
+            f = cls(
+                None, name, "2026-01-05", "2026-01-13", slot=slot,
+                use_dynamic_pool=True, stock_pools_by_period=pools,
+                dynamic_pool_mode="raw", analysis_mode="cross_sectional",
+            )
+            try:
+                values = f.get_factor_values(force_recalculate=True)
+                day = values.index.tz_convert("Asia/Shanghai").strftime("%Y-%m-%d")
+                assert values.loc[day == "2026-01-08", b].iloc[0] == 0.0
+                assert pd.isna(values.loc[day == "2026-01-08", a].iloc[0])
+                assert values.loc[day == "2026-01-09", a].iloc[0] == 0.0
+                if cls is ConstantBar:
+                    unfiltered = f.get_factor_values_unfiltered(force_recalculate=True)
+                    u_day = unfiltered.index.tz_convert("Asia/Shanghai").strftime("%Y-%m-%d")
+                    assert unfiltered.loc[u_day == "2026-01-08", a].iloc[0] == 0.0
+                    assert verify_factor_causality(f, n_truncations=2, n_pit_samples=1, use_cache=False).ok
+            finally:
+                f.close()
+

@@ -260,7 +260,7 @@ def _bar_window_values(self, raw, force_recalculate, targets=None):
     checked = values.merge(expected, on=_BAR_KEYS, how='left', indicator=True)
     if (checked._merge.eq('left_only') & checked.factor_value.notna()).any(): raise ValueError('factor output contains keys outside the Session grid')
     values = expected.merge(values, on=_BAR_KEYS, how='left', validate='one_to_one')
-    unavail = ~raw.observed.to_numpy() | (~pool_mask if pool_mask is not None and self.dynamic_pool_mode in ('factor', 'both') else False)
+    unavail = ~raw.observed.to_numpy() | (~pool_mask if pool_mask is not None else False)
     values['factor_value'] = _mask_unavailable_factor_values(values['factor_value'], unavail)
     if targets is not None: values = targets[_BAR_KEYS].reset_index(drop=True).merge(values, on=_BAR_KEYS, validate='one_to_one')
     if key: self._save_to_cache(_wide_bar_values(values), key)

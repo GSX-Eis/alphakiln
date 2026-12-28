@@ -447,8 +447,7 @@ def _eval_bar_grid_factor_frame(
     raw_out = bar_factor_frame(factor.calculate_factor(calc_in))
     raw_out.attrs = {}
     values = expected.merge(raw_out, on=_BAR_KEYS, how="left", validate="one_to_one")
-    if mode in ("factor", "both"):
-        values.loc[~pool_mask, "factor_value"] = np.nan
+    values.loc[~pool_mask, "factor_value"] = np.nan
     return values
 
 

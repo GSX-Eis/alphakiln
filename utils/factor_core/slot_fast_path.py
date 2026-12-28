@@ -91,7 +91,7 @@ def run_vectorized_bar_slot(
     if (checked._merge.eq("left_only") & checked.factor_value.notna()).any():
         raise ValueError("factor output contains keys outside the Session grid")
     values = expected.merge(raw_values, on=_BAR_KEYS, how="left", validate="one_to_one")
-    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None and self.dynamic_pool_mode in ("factor", "both") else False)
+    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None else False)
     values["factor_value"] = _mask_unavailable_factor_values(values["factor_value"], unavail)
 
     if remember and len(effective_clock) < len(clock):
@@ -174,7 +174,7 @@ def run_incremental_bar_slot(
         )
         values = expected.merge(combined, on=_BAR_KEYS, how="left", validate="one_to_one")
 
-    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None and self.dynamic_pool_mode in ("factor", "both") else False)
+    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None else False)
     values["factor_value"] = _mask_unavailable_factor_values(values["factor_value"], unavail)
 
     if remember and len(effective_clock) < len(clock):
@@ -389,7 +389,7 @@ def _align_validated_bar_values_body(raw: pd.DataFrame, raw_attrs: dict, raw_out
     fv = fv_col.to_numpy(dtype=float, na_value=np.nan, copy=True)
     if np.isinf(fv).any(): raise ContractValidationError("factor_value must not be infinite (NaN is allowed)")
     fv[~raw.observed.to_numpy()] = np.nan
-    if pool_mask is not None and dynamic_pool_mode in ("factor", "both"): fv[~pool_mask] = np.nan
+    if pool_mask is not None: fv[~pool_mask] = np.nan
     if targets is not None and len(targets) and ((t_ts_ns := _utc_ns(targets["timestamp_utc"])) == t_ts_ns[0]).all():
         pos, t_inst = np.flatnonzero(r_ts_ns == int(t_ts_ns[0])), targets["instrument_id"].to_numpy()
         if len(t_inst) == 1:
