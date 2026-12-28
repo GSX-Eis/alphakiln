@@ -1,7 +1,7 @@
 """Fail-closed disk cache for Causal Gate v2 verification evidence."""
 from __future__ import annotations
 
-import ast, contextvars, datetime, enum, functools, hashlib, importlib.util, inspect, json, logging, math, os, re, sys, sysconfig
+import abc, ast, collections.abc, contextvars, datetime, enum, functools, hashlib, importlib.util, inspect, json, logging, math, os, re, sys, sysconfig
 import tempfile, time, types, typing, zoneinfo
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
@@ -63,6 +63,10 @@ _PAYLOAD_KEYS = frozenset({
 })
 _CLASS_META_KEYS = frozenset("__module__ __doc__ __dict__ __weakref__ __annotations__ __firstlineno__ "
                              "__static_attributes__ __slots__ __abstractmethods__ _abc_impl".split())
+_STDLIB_ABC_TYPES: dict[tuple[str, str], type] = {
+    **{("collections.abc", name): getattr(collections.abc, name) for name in collections.abc.__all__},
+    ("abc", "ABCMeta"): abc.ABCMeta,
+}
 _DC_DUNDERS = frozenset("__init__ __repr__ __eq__ __ne__ __lt__ __le__ __gt__ __ge__ "
                         "__hash__ __setattr__ __delattr__".split())
 _GATE_BOOL_KEYS = ("ok", "fast_path_requested", "fast_path_allowed", "historical_revision")
@@ -407,6 +411,8 @@ class _LiveFingerprinter:
         if isinstance(val, (list, tuple, set, frozenset)):
             return [type(val).__name__, [fp(v) for v in val]
                     if isinstance(val, (list, tuple)) else sorted(_sha256(fp(v)) for v in val)]
+        if type(val) is slice:
+            return ["slice", fp(val.start), fp(val.stop), fp(val.step)]
         if isinstance(val, Mapping):
             return ["mapping", sorted(([fp(k), fp(v)] for k, v in val.items()), key=_sha256)]
         if hasattr(val, "py_func") and isinstance(val.py_func, types.FunctionType):
@@ -473,6 +479,13 @@ class _LiveFingerprinter:
             if isinstance(val, type) and (csrc := _disk_source_path(val)) is not None:
                 if _is_repo_infra_file(csrc):
                     return self._pinned_ref("type", ma, val.__qualname__, csrc)
+                if (
+                    _classify_py_path(csrc) == (True, None)
+                    and val.__qualname__ == val.__name__
+                    and _STDLIB_ABC_TYPES.get((ma, val.__name__)) is val
+                    and getattr(collections.abc if ma == "collections.abc" else abc, val.__name__, None) is val
+                ):
+                    return self._pinned_ref("type", ma, val.__qualname__, None)
                 is_imm_ext_c = bool(getattr(val, "__flags__", 0) & (1 << 8)) and _classify_py_path(csrc)[1] is None
                 if not is_imm_ext_c:
                     self.helper_hashes[str(csrc)] = _sha256(csrc)

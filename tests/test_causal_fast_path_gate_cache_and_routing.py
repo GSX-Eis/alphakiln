@@ -2769,3 +2769,250 @@ def test_nere3551_concurrent_readonly_shares_valid_token(_nere3551_f1_ro_env_mod
     assert rev_a == rev_b == rev_c
     assert str(rev_a[0][0][2]).startswith("readonly_profile_v1:")
 
+
+# ---------------------------------------------------------------------------
+# NERE-3560: built-in slice & stdlib collections.abc causal gate cache keys
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def _nere3560_warm_shared_mods():
+    """Pre-import shared helper modules once per module to keep per-test runtime <2s."""
+    import factors._shared.fundamental_ttm  # noqa: F401
+    import factors._shared.panel_ops  # noqa: F401
+
+
+def _nere3560_cache_key(fac: FactorBase) -> str | None:
+    from backtest_and_analysis.evaluation.causal_gate_cache import build_causal_gate_cache_key
+
+    return build_causal_gate_cache_key(
+        fac,
+        schema_version=CAUSAL_GATE_SCHEMA_VERSION,
+        requested_mode="auto",
+        candidate_mode="vectorized",
+        n_truncations=1,
+        n_pit_samples=1,
+        seed=7,
+        rtol=1e-10,
+        atol=1e-12,
+        on_failure="reject",
+        chunk_size=None,
+        has_pit_fallback=False,
+        has_rev=True,
+        rev_reason="dynamic_pit",
+    )
+
+
+@pytest.mark.parametrize("variant", ["panel_ops", "slice_default_invalidation"])
+def test_nere3560_c_slice_1_panel_ops_and_slice_default_cache_hit_and_invalidation(
+    _nere3551_f1_ro_env_mod, _nere3560_warm_shared_mods, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str,
+) -> None:
+    """NERE-3560 C-slice-1 (I1): panel_ops slice(None) & slice(0,10,2) default hit cache, unlock one_pass, and invalidate on edit."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+    from utils.market_db.bindings import open_market_db
+
+    db_path, days, insts, _, pools, _ = _nere3551_f1_ro_env_mod
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    cdir = tmp_path / "gate_cache"
+    cold_runs = _track_cold_gates(monkeypatch)
+    fpy = tmp_path / f"nere3560_slice_{variant}.py"
+    if variant == "panel_ops":
+        src_v1 = (
+            "from factors._shared.panel_ops import calculate_observed_panel\n"
+            "from utils.factor_base import FactorBase\n"
+            "class SlicePanelOpsFactor(FactorBase):\n"
+            "    CAUSAL_VECTORIZED = True\n"
+            "    def calculate_factor(self, data):\n"
+            "        _ = calculate_observed_panel\n"
+            "        ordered = data.sort_values(['instrument_id', 'timestamp_utc'])\n"
+            "        vals = ordered.groupby('instrument_id', sort=False)['close'].pct_change(fill_method=None)\n"
+            "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=vals).reindex(data.index)\n"
+        )
+    else:
+        src_v1 = (
+            "from utils.factor_base import FactorBase\n"
+            "def _slice_helper(win=slice(0, 10, 2)):\n"
+            "    return win\n"
+            "class SliceDefaultFactor(FactorBase):\n"
+            "    CAUSAL_VECTORIZED = True\n"
+            "    def calculate_factor(self, data):\n"
+            "        _ = _slice_helper()\n"
+            "        ordered = data.sort_values(['instrument_id', 'timestamp_utc'])\n"
+            "        vals = ordered.groupby('instrument_id', sort=False)['close'].pct_change(fill_method=None)\n"
+            "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=vals).reindex(data.index)\n"
+        )
+    fpy.write_text(src_v1, encoding="utf-8")
+    cls1 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+
+    with open_market_db(db_path) as (conn, _, _):
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        kw = dict(
+            stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        f1 = cls1(None, "s1", days[0], days[-1], **kw)
+        g1 = verify_factor_causality(f1, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g1.ok and g1.cache_hit is False and cold_runs[0] == 1
+        assert g1.resolved_reason == "dynamic_pit_one_pass"
+        cache_files_1 = list((cdir / "causal_gate_v2").glob("*.json"))
+        assert len(cache_files_1) == 1
+        key1 = cache_files_1[0].stem
+        assert len(key1) == 64
+
+        f2 = cls1(None, "s1", days[0], days[-1], **kw)
+        g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g2.ok and g2.cache_hit is True and cold_runs[0] == 1
+        assert f2._causal_gate_scope == build_causal_gate_scope(f2)
+        calls = [0]
+        orig = f2.calculate_factor
+        f2.calculate_factor = lambda d: (calls.__setitem__(0, calls[0] + 1) or orig(d))
+        f2.get_factor_values(force_recalculate=True)
+        assert calls[0] == 1 and f2.last_slot_execution_mode == "vectorized"
+        assert f2.last_performance_metrics["pit_execution_mode"] == "one_pass"
+
+        if variant == "slice_default_invalidation":
+            # Mutate default arg slice(0, 10, 2) -> slice(0, 20, 2): key must change and miss cache.
+            fpy.write_text(src_v1.replace("slice(0, 10, 2)", "slice(0, 20, 2)"), encoding="utf-8")
+            cls2 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+            f3 = cls2(None, "s1", days[0], days[-1], **kw)
+            g3 = verify_factor_causality(f3, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g3.ok and g3.cache_hit is False and cold_runs[0] == 2
+            keys_after = {p.stem for p in (cdir / "causal_gate_v2").glob("*.json")}
+            assert len(keys_after) == 2 and key1 in keys_after
+            assert all(len(k) == 64 for k in keys_after)
+
+
+@pytest.mark.parametrize("pos", ["start", "stop", "step"])
+def test_nere3560_c_slice_2_unsupported_slice_operand_fail_closed(
+    _nere3551_f1_ro_env_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pos: str,
+) -> None:
+    """NERE-3560 C-slice-2 (I1): slice containing unsupported custom object raises TypeError and fails closed to None."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.market_db.bindings import open_market_db
+
+    class _CustomUnsupportedObj:
+        pass
+
+    bad = (
+        slice(_CustomUnsupportedObj(), None, None)
+        if pos == "start"
+        else (slice(None, _CustomUnsupportedObj(), None) if pos == "stop" else slice(None, None, _CustomUnsupportedObj()))
+    )
+    with pytest.raises(TypeError, match=r"Unsupported live object.*_CustomUnsupportedObj"):
+        cgc._LiveFingerprinter(None, {}).fingerprint(bad)
+
+    db_path, days, insts, _, pools, _ = _nere3551_f1_ro_env_mod
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    cdir = tmp_path / "gate_cache"
+    fpy = tmp_path / f"nere3560_bad_slice_{pos}.py"
+    slice_expr = (
+        "slice(_BadObj(), None, None)"
+        if pos == "start"
+        else ("slice(None, _BadObj(), None)" if pos == "stop" else "slice(None, None, _BadObj())")
+    )
+    fpy.write_text(
+        "from utils.factor_base import FactorBase\n"
+        "class _BadObj: pass\n"
+        f"def _bad_default(win={slice_expr}): return win\n"
+        "class BadSliceFactor(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    def calculate_factor(self, data):\n"
+        "        _ = _bad_default()\n"
+        "        ordered = data.sort_values(['instrument_id', 'timestamp_utc'])\n"
+        "        vals = ordered.groupby('instrument_id', sort=False)['close'].pct_change(fill_method=None)\n"
+        "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=vals).reindex(data.index)\n",
+        encoding="utf-8",
+    )
+    cls = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+    with open_market_db(db_path) as (conn, _, _):
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        fac = cls(
+            None, "s2", days[0], days[-1], stock_pool=insts, slot=slot, data_frequency="1d",
+            analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        assert _nere3560_cache_key(fac) is None
+        g = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g.ok and g.cache_hit is False
+        assert not (cdir / "causal_gate_v2").exists()
+
+
+def test_nere3560_c_abc_1_collections_abc_and_local_subclass_fingerprinting(
+    _nere3551_f1_ro_env_mod, _nere3560_warm_shared_mods, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3560 C-abc-1 (I1): stdlib collections.abc Sequence/Mapping cache cleanly; local subclasses & spoofs stay fail-closed."""
+    import collections.abc
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+    from utils.market_db.bindings import open_market_db
+
+    # Direct unit assertions on stdlib pinning, spoof rejection, and tampered path rejection.
+    fp = cgc._LiveFingerprinter(None, {})
+    assert fp.fingerprint(collections.abc.Sequence) == ["ext_type", "collections.abc.Sequence"]
+    assert fp.fingerprint(collections.abc.Mapping) == ["ext_type", "collections.abc.Mapping"]
+    spoof = type("Sequence", (), {"__module__": "collections.abc"})
+    assert fp.fingerprint(spoof)[0] == "local_type"
+    with monkeypatch.context() as m:
+        m.setattr(cgc, "_classify_py_path", lambda p: (True, p))
+        with pytest.raises(TypeError, match="Dynamic non-disk code object"):
+            cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Sequence)
+
+    db_path, days, insts, _, pools, _ = _nere3551_f1_ro_env_mod
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    cdir = tmp_path / "gate_cache"
+    cold_runs = _track_cold_gates(monkeypatch)
+    fpy = tmp_path / "nere3560_abc_factor.py"
+    src_v1 = (
+        "from collections.abc import Mapping, Sequence\n"
+        "from factors._shared.fundamental_ttm import compute_pit_ttm_panel\n"
+        "from utils.factor_base import FactorBase\n"
+        "class LocalSeq(Sequence):\n"
+        "    def __init__(self, items): self._items = items\n"
+        "    def __getitem__(self, i): return self._items[i] + 1\n"
+        "    def __len__(self): return len(self._items)\n"
+        "class AbcFactor(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    def calculate_factor(self, data):\n"
+        "        _ = (Mapping, Sequence, LocalSeq, compute_pit_ttm_panel)\n"
+        "        ordered = data.sort_values(['instrument_id', 'timestamp_utc'])\n"
+        "        vals = ordered.groupby('instrument_id', sort=False)['close'].pct_change(fill_method=None)\n"
+        "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=vals).reindex(data.index)\n"
+    )
+    fpy.write_text(src_v1, encoding="utf-8")
+    cls1 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+    mod1 = sys.modules[cls1.__module__]
+    assert cgc._LiveFingerprinter(None, {}).fingerprint(mod1.LocalSeq)[0] == "local_type"
+
+    with open_market_db(db_path) as (conn, _, _):
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        kw = dict(
+            stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        f1 = cls1(None, "abc1", days[0], days[-1], **kw)
+        g1 = verify_factor_causality(f1, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g1.ok and g1.cache_hit is False and cold_runs[0] == 1
+        assert g1.resolved_reason == "dynamic_pit_one_pass"
+        cache_files = list((cdir / "causal_gate_v2").glob("*.json"))
+        assert len(cache_files) == 1
+        key1 = cache_files[0].stem
+        assert len(key1) == 64
+
+        f2 = cls1(None, "abc1", days[0], days[-1], **kw)
+        g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g2.ok and g2.cache_hit is True and cold_runs[0] == 1
+        assert f2._causal_gate_scope == build_causal_gate_scope(f2)
+
+        # Modify LocalSeq method body: local_type fingerprint must change cache key and miss existing cache.
+        fpy.write_text(src_v1.replace("self._items[i] + 1", "self._items[i] + 2"), encoding="utf-8")
+        cls2 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+        f3 = cls2(None, "abc1", days[0], days[-1], **kw)
+        key2 = _nere3560_cache_key(f3)
+        assert isinstance(key2, str) and len(key2) == 64 and key2 != key1
+        assert not (cdir / "causal_gate_v2" / f"{key2}.json").exists()
+
