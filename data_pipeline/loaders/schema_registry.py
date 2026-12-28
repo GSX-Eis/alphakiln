@@ -75,6 +75,14 @@ DIVIDEND_COLUMNS = {
     "implementation_bonusnote": "VARCHAR",
     "bonus_cancel_pub_date": "DATE",
 }
+DIVIDEND_REQUIRED_COLUMNS: frozenset[str] = frozenset({"stock_code", "report_date"})
+DIVIDEND_CLOCK_COLUMNS: frozenset[str] = frozenset({
+    "a_ex_dividend_date",
+    "board_plan_pub_date",
+    "shareholders_plan_pub_date",
+    "implementation_pub_date",
+    "bonus_cancel_pub_date",
+})
 _DIVIDEND_DDL = ",\n            ".join(f"{name} {dtype}" for name, dtype in DIVIDEND_COLUMNS.items())
 
 CORE_TABLE_DDLS: dict[str, str] = {

@@ -15,37 +15,42 @@ from data_pipeline.loaders._path_defaults import (
     resolve_loader_write_db_path,
 )
 from data_pipeline.loaders._transactions import import_transaction
-from data_pipeline.loaders.schema_registry import DIVIDEND_COLUMNS, get_table_ddl
+from data_pipeline.loaders.schema_registry import (
+    DIVIDEND_CLOCK_COLUMNS,
+    DIVIDEND_COLUMNS,
+    DIVIDEND_REQUIRED_COLUMNS,
+    get_table_ddl,
+)
 
 
 _COLUMNS = ", ".join(DIVIDEND_COLUMNS)
 _EVENT = "stock_code, report_date, a_ex_dividend_date"
-_LEGACY_KEY = """
+_CLOCK_FILTER = " OR ".join(f"{col} IS NOT NULL" for col in sorted(DIVIDEND_CLOCK_COLUMNS))
+_EVENT_IDENTITY_KEY = """
     sha256(to_json([stock_code, strftime(report_date, '%Y-%m-%d'),
                     strftime(a_ex_dividend_date, '%Y-%m-%d'),
                     strftime(implementation_pub_date, '%Y-%m-%d'),
-                    strftime(bonus_cancel_pub_date, '%Y-%m-%d')]))
+                    strftime(bonus_cancel_pub_date, '%Y-%m-%d'),
+                    nullif(trim(bonus_type), '')]))
 """
 _VERSION_KEY = f"""
     CASE WHEN board_plan_pub_date IS NULL AND shareholders_plan_pub_date IS NULL
               AND board_plan_bonusnote IS NULL AND shareholders_plan_bonusnote IS NULL
-         THEN {_LEGACY_KEY}
-         ELSE sha256(to_json(row({_LEGACY_KEY}, board_plan_pub_date, board_plan_bonusnote,
+         THEN {_EVENT_IDENTITY_KEY}
+         ELSE sha256(to_json(row({_EVENT_IDENTITY_KEY}, board_plan_pub_date, board_plan_bonusnote,
                                  shareholders_plan_pub_date, shareholders_plan_bonusnote, plan_progress,
                                  bonus_ratio_rmb, dividend_ratio, transfer_ratio, bonus_amount_rmb)))
     END
 """
-_LEGACY_MISSING = (
-    "board_plan_pub_date", "board_plan_bonusnote", "shareholders_plan_pub_date",
-    "shareholders_plan_bonusnote", "implementation_bonusnote", "bonus_cancel_pub_date",
-)
 
 
 def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(get_table_ddl("dividend_events"))
-    for name in _LEGACY_MISSING:
-        con.execute(f"ALTER TABLE dividend_events ADD COLUMN IF NOT EXISTS {name} {DIVIDEND_COLUMNS[name]}")
+    for name, dtype in DIVIDEND_COLUMNS.items():
+        con.execute(f"ALTER TABLE dividend_events ADD COLUMN IF NOT EXISTS {name} {dtype}")
     con.execute(get_table_ddl("dividend_events_history"))
+    for name, dtype in DIVIDEND_COLUMNS.items():
+        con.execute(f"ALTER TABLE dividend_events_history ADD COLUMN IF NOT EXISTS {name} {dtype}")
     con.execute(f"""
         CREATE INDEX IF NOT EXISTS idx_dividend_events_history_event_key
         ON dividend_events_history ({_EVENT})
@@ -53,14 +58,23 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
     # CSV versions can also lack IDs. Only snapshot copies qualify for later repair.
     con.execute("CREATE SCHEMA IF NOT EXISTS meta")
     con.execute("CREATE TABLE IF NOT EXISTS meta.dividend_snapshot_backfill (version_key VARCHAR PRIMARY KEY)")
-    con.execute("CREATE TABLE IF NOT EXISTS meta.dividend_plan_migration (legacy_history_gap BOOLEAN)")
-    con.execute("ALTER TABLE meta.dividend_plan_migration ADD COLUMN IF NOT EXISTS progress_key BOOLEAN DEFAULT false")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS meta.dividend_plan_migration (
+            legacy_history_gap BOOLEAN,
+            progress_key BOOLEAN DEFAULT false,
+            event_type_key BOOLEAN DEFAULT false
+        )
+    """)
+    mig_cols = {row[0] for row in con.execute("DESCRIBE meta.dividend_plan_migration").fetchall()}
+    if "event_type_key" not in mig_cols:
+        con.execute("ALTER TABLE meta.dividend_plan_migration ADD COLUMN event_type_key BOOLEAN DEFAULT false")
     if not con.execute("SELECT 1 FROM meta.dividend_plan_migration").fetchone():
         con.execute("""
             INSERT INTO meta.dividend_plan_migration (legacy_history_gap)
             SELECT EXISTS (FROM dividend_events_history) OR EXISTS (FROM dividend_events)
         """)
-    if not con.execute("SELECT progress_key FROM meta.dividend_plan_migration").fetchone()[0]:
+    rekeyed = con.execute("SELECT coalesce(event_type_key, false) FROM meta.dividend_plan_migration").fetchone()[0]
+    if not rekeyed:
         con.execute(f"""
             CREATE OR REPLACE TEMP TABLE _div_rekey AS
             SELECT version_key, {_VERSION_KEY} AS new_key FROM dividend_events_history
@@ -71,7 +85,8 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
                 UPDATE {table} AS t SET version_key = r.new_key
                 FROM _div_rekey r WHERE r.version_key = t.version_key
             """)
-        con.execute("UPDATE meta.dividend_plan_migration SET progress_key = true")
+        set_clause = "progress_key = true, event_type_key = true" if "progress_key" in mig_cols else "event_type_key = true"
+        con.execute(f"UPDATE meta.dividend_plan_migration SET {set_clause}")
     if not con.execute("SELECT 1 FROM dividend_events_history LIMIT 1").fetchone():
         con.execute(f"""
             INSERT INTO dividend_events_history BY NAME
@@ -90,21 +105,35 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
         CREATE OR REPLACE TEMP TABLE _div_raw AS
         SELECT * FROM read_csv_auto(?, header=true, union_by_name=true)
     """, [str(csv_path)])
-    for name in (*_LEGACY_MISSING, "a_ex_dividend_date", "implementation_pub_date", "source_record_id"):
-        con.execute(f"ALTER TABLE _div_raw ADD COLUMN IF NOT EXISTS {name} VARCHAR")
+    raw_cols = {row[0] for row in con.execute("DESCRIBE _div_raw").fetchall()}
+    missing_required = sorted(DIVIDEND_REQUIRED_COLUMNS - raw_cols)
+    if missing_required:
+        raise ValueError(f"Dividend CSV missing required identity columns: {missing_required}")
+    if not (raw_cols & DIVIDEND_CLOCK_COLUMNS):
+        raise ValueError(
+            "Dividend CSV must include at least one stage or ex-dividend clock column: "
+            f"{sorted(DIVIDEND_CLOCK_COLUMNS)}"
+        )
 
-    # Group by the entire normalized payload (including NULLs), never by source ID.
-    casts = ", ".join(f"TRY_CAST({name} AS {dtype}) AS {name}" for name, dtype in DIVIDEND_COLUMNS.items())
+    # Derive all optional columns from DIVIDEND_COLUMNS single source of truth.
+    casts = ", ".join(
+        f"TRY_CAST({name} AS {dtype}) AS {name}" if name in raw_cols else f"NULL::{dtype} AS {name}"
+        for name, dtype in DIVIDEND_COLUMNS.items()
+    )
+    src_id_expr = (
+        "TRY_CAST(source_record_id AS BIGINT) AS source_record_id"
+        if "source_record_id" in raw_cols
+        else "NULL::BIGINT AS source_record_id"
+    )
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE _div_batch AS
         WITH normalized AS (
-            SELECT {casts}, TRY_CAST(source_record_id AS BIGINT) AS source_record_id FROM _div_raw
+            SELECT {casts}, {src_id_expr} FROM _div_raw
         )
         SELECT {_COLUMNS}, max(source_record_id) AS source_record_id, {_VERSION_KEY} AS version_key
         FROM normalized
         WHERE stock_code IS NOT NULL AND report_date IS NOT NULL
-          AND (a_ex_dividend_date IS NOT NULL OR board_plan_pub_date IS NOT NULL
-               OR shareholders_plan_pub_date IS NOT NULL OR bonus_cancel_pub_date IS NOT NULL)
+          AND ({_CLOCK_FILTER})
         GROUP BY ALL
     """)
 

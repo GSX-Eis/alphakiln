@@ -1582,3 +1582,27 @@ def test_dividend_internal_interval_is_not_a_feature(connection, field):
                          'timestamp_utc': pd.to_datetime(list(DATES), utc=True)})
     with pytest.raises(ValueError, match=field):
         AShareAuxFeatures(connection, None).read_aux_features(grid, features=[f'dividend_events.{field}'])
+
+
+@pytest.mark.parametrize('col_type,pub_literal,expected_utc', [
+    ('DATE', "DATE '2026-01-06'", '2026-01-06 16:00:00Z'),
+    ('TIMESTAMP', "TIMESTAMP '2026-01-06 09:30:00'", '2026-01-06 01:30:00Z'),
+    ('VARCHAR', "'2026-01-06'", '2026-01-06 16:00:00Z'),
+    ('VARCHAR', "'2026-01-06 09:30:00'", '2026-01-06 01:30:00Z'),
+])
+def test_aux_published_clock_delegates_to_pit_manifest(connection, col_type, pub_literal, expected_utc):
+    """NERE-3478: AShareAuxFeatures._read_table delegates published clock conversion to compute_pit_available_at_utc."""
+    from utils.jq_ashare_local.aux_features import AShareAuxFeatures
+
+    connection.execute(
+        f"CREATE TABLE earnings_forecast_events AS SELECT 'A' AS stock_code, "
+        f"CAST({pub_literal} AS {col_type}) AS pub_date, 42.0 AS forecast"
+    )
+    grid = pd.DataFrame({
+        'instrument_id': ['A', 'A'],
+        'session_id': ['2026-01-06', '2026-01-07'],
+        'timestamp_utc': pd.to_datetime(['2026-01-06 07:00:00Z', '2026-01-07 07:00:00Z']),
+    })
+    out = AShareAuxFeatures(connection, None).read_aux_features(grid, features=['earnings_forecast_events.forecast'])
+    assert not out.empty
+    assert out['available_at_utc'].iloc[0] == pd.Timestamp(expected_utc)

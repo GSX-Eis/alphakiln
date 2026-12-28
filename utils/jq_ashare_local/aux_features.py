@@ -16,6 +16,7 @@ from utils.bars.catalog import identifier, table_exists
 from utils.market_db import MarketDbProfile
 from utils.market_db.validation import calendar_key, market_db_calendar_bounds
 from utils.session_calendar import SessionCalendar
+from utils.slots.pit_manifest import compute_pit_available_at_utc
 
 from .dividend_history import dividend_timeline
 from .panel import BAR_KEYS, TIMEZONE, local_day, table_columns
@@ -284,19 +285,27 @@ class AShareAuxFeatures:
         cutoff = grid.timestamp_utc.max()
         lower = ''
         params = [ids]
+        col_dtype = columns[spec.columns[0]]
+        is_text_clock = spec.clock != 'session_close' and any(
+            tok in col_dtype.upper() for tok in ('CHAR', 'TEXT', 'STRING')
+        )
         if spec.clock == 'session_close':
             lower = f'AND {clock} >= ?'
             params.append(grid.session_id.min())
-        params.append(cutoff if 'WITH TIME ZONE' in columns[spec.columns[0]]
-                      else (cutoff.tz_localize(None) if spec.clock == 'utc'
-                            else cutoff.tz_convert(TIMEZONE).tz_localize(None)))
+        upper = ''
+        if not is_text_clock:
+            upper = f'AND {clock} <= ?'
+            params.append(cutoff if 'WITH TIME ZONE' in col_dtype
+                          else (cutoff.tz_localize(None) if spec.clock == 'utc'
+                                else cutoff.tz_convert(TIMEZONE).tz_localize(None)))
         rows = self.connection.execute(
             f'SELECT {identifier(key)} AS instrument_id, {clock} AS observed_at, {projection} '
             f'FROM {identifier(table)} WHERE {identifier(key)} IN (SELECT unnest(?)) '
-            f'{lower} AND {clock} <= ?', params).fetchdf()
+            f'{lower} {upper}', params).fetchdf()
         rows['instrument_id'] = rows.instrument_id.astype(object)
-        observed = pd.to_datetime(rows.pop('observed_at'))
+        raw_observed = rows.pop('observed_at')
         if spec.clock == 'session_close':
+            observed = pd.to_datetime(raw_observed)
             rows['session_id'] = observed.dt.strftime('%Y-%m-%d')
             start = local_day(grid.timestamp_utc.min())
             end = local_day(cutoff)
@@ -304,12 +313,12 @@ class AShareAuxFeatures:
             rows = rows.merge(closes, on='session_id')
             aligned = grid.merge(rows, on=['instrument_id', 'session_id'])
             return aligned.loc[aligned[_AVAILABLE].le(aligned.timestamp_utc), [*_RESULT_KEYS, *fields]]
-        if spec.clock == 'published':
-            if 'TIMESTAMP' not in columns[spec.columns[0]]:
-                observed += pd.Timedelta(days=1)
-        if observed.dt.tz is None:
-            observed = observed.dt.tz_localize('UTC' if spec.clock == 'utc' else TIMEZONE)
-        rows[_AVAILABLE] = observed.dt.tz_convert('UTC').astype('datetime64[ns, UTC]')
+        rows[_AVAILABLE] = compute_pit_available_at_utc(
+            raw_observed,
+            clock_kind=spec.clock,
+            timezone=TIMEZONE,
+            column_type=columns[spec.columns[0]],
+        )
         rows = rows.loc[rows[_AVAILABLE].le(cutoff)]
         return self._latest_receipts(grid, rows, fields)
 
@@ -722,7 +731,8 @@ def _quality_features_for_stock(
     market_cap = _asof_value(valuation, asof, 'market_cap')
     if market_cap is None or market_cap <= 0:
         return None
-    dividend_yield = float(yearly['bonus_amount_rmb'].sum()) / float(market_cap) / 10000.0
+    # 3-year average annual dividend yield (bonus_amount_rmb in 10k RMB, market_cap in 100M RMB).
+    dividend_yield = float(yearly['bonus_amount_rmb'].mean()) / float(market_cap) / 10000.0
     roe = np.asarray(roe_values[-12:], dtype=float)
     cfo = np.asarray(cfo_values[-12:], dtype=float)
     industry_name = ''
