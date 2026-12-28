@@ -2655,3 +2655,8 @@ def test_compact_streaming_write_bitwise_parity_w_par_1(
         expected_grid=expected_grid, batch_ids=[r_legacy.batch_id],
     )
     assert sha_c == sha_l
+    with duckdb.connect(config={"threads": "1"}) as conn_c, duckdb.connect(config={"threads": "1"}) as conn_l:
+        store_compact.create_view(conn_c)
+        store_legacy.create_view(conn_l)
+        sql = "SELECT count(*), count(factor_value) FROM market_factor_values"
+        assert conn_c.execute(sql).fetchone() == conn_l.execute(sql).fetchone()

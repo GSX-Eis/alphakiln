@@ -85,7 +85,7 @@ def _build_month_table(b: _PreparedBatch, row_idx: np.ndarray, *, use_arrow_repe
             "instrument_id": pa.array(inst_s, type=pa.string()),
             "timestamp_utc": pa.array(b.timestamp_utc.asi8[row_idx], type=pa.timestamp("ns", tz="UTC")),
             "session_id": pa.array(sid_s, type=pa.string()),
-            "factor_value": pa.array(b.factor_value[row_idx], type=pa.float64()),
+            "factor_value": pa.array(b.factor_value[row_idx], type=pa.float64(), from_pandas=True),
             "source_build_id": _col(b.source_build_id), "calendar_hash": _col(b.calendar_hash),
             "code_version": _col(b.code_version), "created_at": ca_arr,
             "batch_id": pa.repeat(pa.scalar(b.batch_id, type=pa.string()), n),

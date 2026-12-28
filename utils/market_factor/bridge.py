@@ -136,10 +136,12 @@ def _wide_values(
     calendars = _resolve_instrument_calendars(factor, panel.columns.tolist(), bar_grid=bar_grid)
     if bar_grid is not None and dates.tz is not None:
         ts_col = bar_grid["timestamp_utc"]
-        grid_ts = (ts_col.array if isinstance(ts_col.dtype, pd.DatetimeTZDtype) and str(ts_col.dt.tz) == "UTC" and ts_col.dtype.unit == "ns"
+        is_utc_tz = isinstance(ts_col.dtype, pd.DatetimeTZDtype) and str(ts_col.dt.tz) in ("UTC", "Etc/UTC")
+        grid_ts = (ts_col.array if is_utc_tz and ts_col.dtype.unit == "ns"
+                   else ts_col.dt.as_unit("ns").array if is_utc_tz
                    else pd.to_datetime(ts_col, utc=True).dt.as_unit("ns").array)
         grid_ts_ns = grid_ts.asi8
-        grid_insts, grid_sids = bar_grid["instrument_id"].to_numpy(dtype=object, copy=False), bar_grid["session_id"].to_numpy(dtype=object, copy=False)
+        grid_insts, grid_sids = bar_grid["instrument_id"].to_numpy(dtype=object, copy=False), bar_grid["session_id"].array
         row_idx, col_idx = pd.Index(dates_ns.asi8).get_indexer(grid_ts_ns), panel.columns.get_indexer(grid_insts)
         in_panel = (row_idx >= 0) & (col_idx >= 0)
         all_in, strictly_sorted = bool(in_panel.all()), _is_strictly_sorted_inst_ts_arrays(grid_insts, grid_ts_ns)
@@ -159,16 +161,17 @@ def _wide_values(
             raise ValueError("Factor output contains values outside the Slot output grid")
         del on_grid_mask, populated
 
+        panel_cols = panel.columns.to_numpy(dtype=object, copy=False)
         incomp = ~bar_grid["is_complete"].eq(True).fillna(False).to_numpy(dtype=bool, copy=False) if mask_incomplete_from_grid and "is_complete" in bar_grid else None
         if strictly_sorted and all_in:
             factor_vals: Any = _index_panel_values(panel, r_in, c_in)
-            out_inst, out_ts, out_sid, incomp_in = grid_insts, grid_ts, grid_sids, incomp
+            out_inst, out_ts, out_sid, incomp_in = panel_cols[c_in], grid_ts, grid_sids, incomp
         else:
             pos = np.arange(len(grid_insts)) if all_in else np.flatnonzero(in_panel)
             if not strictly_sorted and len(pos) > 1:
                 pos = pos[np.lexsort((grid_ts_ns[pos], grid_insts[pos]))]
             factor_vals = _index_panel_values(panel, row_idx[pos], col_idx[pos])
-            out_inst, out_ts, out_sid = grid_insts[pos], grid_ts[pos], grid_sids[pos]
+            out_inst, out_ts, out_sid = panel_cols[col_idx[pos]], grid_ts[pos], grid_sids[pos]
             incomp_in = None if incomp is None else incomp[pos]
         if incomp_in is not None and incomp_in.any():
             if isinstance(factor_vals, np.ndarray) and factor_vals.dtype.kind == "f" and factor_vals.flags.writeable:
@@ -218,7 +221,7 @@ def _wide_values(
         sub_vals = (
             panel.iloc[kept_rows, col_idx_arr].to_numpy(copy=False).T.flatten()
             if isinstance(dtypes.iloc[0], np.dtype) and all(dt == dtypes.iloc[0] for dt in dtypes)
-            else pd.Series(np.concatenate([panel.iloc[:, int(c)].to_numpy()[kept_rows] for c in col_idx_arr])).to_numpy()
+            else pd.Series([item for c in col_idx_arr for item in panel.iloc[:, int(c)].array[kept_rows]]).to_numpy()
         )
         pieces.append(pd.DataFrame({
             "instrument_id": np.repeat(inst_names, t_k), "factor_value": sub_vals,
@@ -315,11 +318,18 @@ def _session_coverage_summary(values: pd.DataFrame) -> dict[str, Any]:
 
 
 def _realized_panel_digest(values: pd.DataFrame) -> str:
-    key_frame = pd.DataFrame({
-        "instrument_id": values["instrument_id"].to_numpy(dtype=object, copy=False),
-        "session_id": values["session_id"].to_numpy(dtype=object, copy=False),
-    })
-    key_frame.insert(1, "timestamp_utc", values["timestamp_utc"].array)
+    if values["instrument_id"].dtype == object and values["session_id"].dtype == object:
+        key_frame = pd.DataFrame({
+            "instrument_id": values["instrument_id"].to_numpy(dtype=object, copy=False),
+            "session_id": values["session_id"].to_numpy(dtype=object, copy=False),
+        })
+        key_frame.insert(1, "timestamp_utc", values["timestamp_utc"].array)
+    else:
+        key_frame = pd.DataFrame({
+            "instrument_id": values["instrument_id"].array,
+            "timestamp_utc": values["timestamp_utc"].array,
+            "session_id": values["session_id"].array,
+        }, copy=False)
     keys = _frame_digest(key_frame)
     del key_frame
     h = hashlib.sha256(keys.encode())
@@ -404,7 +414,7 @@ def _validate_explicit_bar_grid(bar_grid: pd.DataFrame) -> pd.DataFrame:
     if bar_grid["instrument_id"].isna().any() or bar_grid["session_id"].isna().any():
         raise ValueError("bar_grid instrument_id and session_id must not contain nulls")
     if ts.dtype.unit != "ns":
-        cols = {"timestamp_utc": pd.to_datetime(ts, utc=True).dt.as_unit("ns"),
+        cols = {"timestamp_utc": ts.dt.as_unit("ns"),
                 "instrument_id": bar_grid["instrument_id"], "session_id": bar_grid["session_id"]}
         if "is_complete" in bar_grid.columns:
             cols["is_complete"] = bar_grid["is_complete"]
