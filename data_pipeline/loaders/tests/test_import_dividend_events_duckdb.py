@@ -903,3 +903,26 @@ def test_nere3501_shareholder_stage_matches_prefix_at_april_15(db, conn):
     after = read(conn, cutoff)
     pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
     assert before.history_coverage == after.history_coverage
+
+
+@pytest.mark.parametrize("cancel_both", [False, True], ids=["second-cancelled", "both-cancelled"])
+def test_nere3501_later_cancellation_does_not_hide_same_day_implementation(db, conn, cancel_both):
+    """Gate 1 R2 P0 (I1): future cancellation must not drop a same-day visible ex-date implementation."""
+    first = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=T2, bonus_amount_rmb=10)
+    second = dict(first, a_ex_dividend_date="2026-02-15", bonus_amount_rmb=15, source_record_id=101)
+    load(db, first, second)
+    cutoff = T2 + timedelta(days=1)
+    assert sorted(read(conn, cutoff).frame.bonus_amount_rmb) == [10, 15]
+
+    cancel_day = T2 + timedelta(days=2)
+    full_db = db.with_name(f"with_later_cancellation_{cancel_both}.duckdb")
+    row1 = dict(first, bonus_cancel_pub_date=cancel_day) if cancel_both else first
+    row2 = dict(second, bonus_cancel_pub_date=cancel_day)
+    load(full_db, row1, row2)
+    with duckdb.connect(str(full_db), read_only=True) as full:
+        visible = read(full, cutoff).frame
+        assert sorted(visible.bonus_amount_rmb) == [10, 15]
+        assert visible.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+        after_cancel = read(full, cancel_day + timedelta(days=1)).frame
+        assert after_cancel.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+        assert after_cancel.bonus_cancel_pub_date.notna().tolist() == [cancel_both, True]

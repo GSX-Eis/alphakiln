@@ -352,14 +352,17 @@ def dividend_timeline(
     # Resolve repeated clocks per bucket and visible proposal anchors before causal slot matching.
     # Prefer a standalone disclosure, then the earliest version of each later stage.
     freeze = "" if source == "dividend_events" else """
-        QUALIFY (last_pub = effective_pub_date OR NOT bool_or(
-            last_pub = effective_pub_date
-        ) OVER (PARTITION BY stock_code, report_date, _event_bucket, _explicit_event_id,
-                             _vis_board, _vis_sh, _stage_id, effective_pub_date))
+        QUALIFY NOT (
+            visible_ex IS NULL
+            AND last_pub > effective_pub_date
+            AND bool_or(last_pub = effective_pub_date) OVER (
+                PARTITION BY stock_code, report_date, _event_bucket, _explicit_event_id,
+                             _vis_board, _vis_sh, _stage_id, effective_pub_date
+            )
+        )
         AND row_number() OVER (
             PARTITION BY stock_code, report_date, _event_bucket, _explicit_event_id,
-                         IF(last_pub = effective_pub_date, visible_ex, NULL),
-                         _vis_board, _vis_sh, _stage_id, effective_pub_date
+                         visible_ex, _vis_board, _vis_sh, _stage_id, effective_pub_date
             ORDER BY (last_pub = effective_pub_date) DESC,
                      IF(shareholders_plan_pub_date > effective_pub_date,
                         shareholders_plan_pub_date, NULL) ASC NULLS FIRST,
@@ -382,7 +385,8 @@ def dividend_timeline(
             FROM raw
         ), visible AS (
             SELECT *,
-                   IF(implementation_pub_date > effective_pub_date, NULL, a_ex_dividend_date) AS visible_ex,
+                   IF(coalesce(implementation_pub_date <= effective_pub_date, false)
+                      OR last_pub = effective_pub_date, a_ex_dividend_date, NULL) AS visible_ex,
                    IF(board_plan_pub_date <= effective_pub_date, board_plan_pub_date, NULL) AS _vis_board,
                    IF(shareholders_plan_pub_date <= effective_pub_date, shareholders_plan_pub_date, NULL) AS _vis_sh,
                    coalesce(bonus_cancel_pub_date <= effective_pub_date, false) AS _is_cancelled,
