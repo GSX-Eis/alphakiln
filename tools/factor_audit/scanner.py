@@ -14,6 +14,7 @@ from .capability import CapabilityManifest, load_capability, normalize_frequency
 MANIFEST_SCHEMA_VERSION, ANALYZER_VERSION, _MAX_REASON_LEN = "factor_audit_manifest.v1", "1.0.0", 200
 _CATEGORY_PRIORITY: tuple[str, ...] = ("dynamic_unresolved", "missing_data", "pool_dependency", "missing_impl")
 _SQL_CALLS = frozenset({"execute", "sql", "read_sql", "read_sql_query"})
+_SAFE_CONN_ATTRS = frozenset({"description"})
 _PANDAS_SQL_DISPATCH: dict[str, str] = {
     "pandas.read_sql": "read_sql", "pandas.io.sql.read_sql": "read_sql",
     "pandas.read_sql_query": "read_sql_query", "pandas.io.sql.read_sql_query": "read_sql_query",
@@ -44,8 +45,12 @@ _FILE_FUNCTIONS = frozenset({
     "read_parquet", "parquet_scan", "read_csv", "read_csv_auto", "read_json", "read_json_auto",
     "read_ndjson", "read_ndjson_auto", "read_text", "read_blob", "glob",
 })
-_QUAL_COL_RE = re.compile(r'"?([A-Za-z_][A-Za-z0-9_]*)"?\."?([A-Za-z_][A-Za-z0-9_]*)"?(?!\s*\()')
-_QUAL_COL_CHAIN_RE = re.compile(r'"?[A-Za-z_][A-Za-z0-9_]*"?(?:\."?[A-Za-z_][A-Za-z0-9_]*"?)+(?!\s*\()')
+_QUAL_COL_RE = re.compile(
+    r'(?<![A-Za-z0-9_"])"?([A-Za-z_][A-Za-z0-9_]*)"?\."?([A-Za-z_][A-Za-z0-9_]*)"?(?![A-Za-z0-9_"])(?!\s*\()'
+)
+_QUAL_COL_CHAIN_RE = re.compile(
+    r'(?<![A-Za-z0-9_"])"?[A-Za-z_][A-Za-z0-9_]*"?(?:\."?[A-Za-z_][A-Za-z0-9_]*"?)+(?![A-Za-z0-9_"])'
+)
 _QUAL_STAR_RE = re.compile(r'"?[A-Za-z_][A-Za-z0-9_]*"?\.\*')
 _SELECT_SLICE_RE = re.compile(r"\bSELECT\s+(.*?)\bFROM\b", re.IGNORECASE | re.DOTALL)
 _EXPLICIT_ALIAS_RE = re.compile(r"\s+AS\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*$", re.IGNORECASE)
@@ -551,12 +556,12 @@ def _unwrap_sql_parens(text: str) -> str | None:
     return s
 
 
-def _extract_with_ctes(query: str) -> tuple[list[tuple[str, str, set[str] | None]], str] | None:
+def _extract_with_ctes(query: str) -> tuple[list[tuple[str, str, list[str] | None]], str] | None:
     head = _SQL_WITH_HEAD_RE.match(query)
     if not head:
         return [], query
     pos, n = head.end(), len(query)
-    ctes: list[tuple[str, str, set[str] | None]] = []
+    ctes: list[tuple[str, str, list[str] | None]] = []
     while True:
         name_m = _SQL_CTE_NAME_RE.match(query, pos)
         if not name_m:
@@ -564,7 +569,7 @@ def _extract_with_ctes(query: str) -> tuple[list[tuple[str, str, set[str] | None
         cte_name, pos = name_m[1].lower(), name_m.end()
         while pos < n and query[pos].isspace():
             pos += 1
-        col_list: set[str] | None = None
+        col_list: list[str] | None = None
         if pos < n and query[pos] == "(":
             end_cols = _find_matching_paren(query, pos)
             if end_cols is None:
@@ -572,7 +577,7 @@ def _extract_with_ctes(query: str) -> tuple[list[tuple[str, str, set[str] | None
             raw_cols = [c.strip().strip('"').lower() for c in query[pos + 1 : end_cols].split(",")]
             if not raw_cols or any(not _IDENT_RE.fullmatch(c) for c in raw_cols):
                 return None
-            col_list, pos = set(raw_cols), end_cols + 1
+            col_list, pos = list(raw_cols), end_cols + 1
         as_m = _SQL_CTE_AS_RE.match(query, pos)
         if not as_m:
             return None
@@ -606,7 +611,7 @@ def _select_item(item: str) -> tuple[str, str | None]:
 
 
 def _cte_output_columns(
-    query: str, sources: dict[str, set[str] | frozenset[str]], aliases: dict[str, str],
+    query: str, sources: dict[str, list[str] | set[str] | frozenset[str]], aliases: dict[str, str],
 ) -> list[str] | None:
     projection = _CTE_PROJECTION_RE.search(query)
     if not projection:
@@ -625,11 +630,13 @@ def _cte_output_columns(
             source = aliases.get(qualifier)
             if source not in sources:
                 return None
-            outputs.extend(sorted(sources[source]))
+            cols = sources[source]
+            outputs.extend(cols if isinstance(cols, list) else sorted(cols))
         elif expr == "*":
             if len(sources) != 1:
                 return None
-            outputs.extend(sorted(next(iter(sources.values()))))
+            cols = next(iter(sources.values()))
+            outputs.extend(cols if isinstance(cols, list) else sorted(cols))
         elif _QUAL_COL_RE.fullmatch(expr) or (
             _IDENT_RE.fullmatch(expr.strip('"')) and expr.strip('"').upper() not in _CTE_NON_IDENT_KW
         ):
@@ -1019,7 +1026,7 @@ class _FactorFileAuditor:
         self._add(line, "missing_impl", _UNSUPPORTED_READ_SQL_TABLE_NOTE)
 
     def _check_source_col(
-        self, tgt: str, col: str, tgt_fields: set[str] | frozenset[str], tgt_origin: str | None, line: int,
+        self, tgt: str, col: str, tgt_fields: list[str] | set[str] | frozenset[str], tgt_origin: str | None, line: int,
     ) -> None:
         if tgt in self.cap.tables:
             self._check_table(tgt, col, line)
@@ -1113,10 +1120,10 @@ class _FactorFileAuditor:
         self,
         query: str,
         line: int,
-        parent_ctes: dict[str, set[str]],
+        parent_ctes: dict[str, list[str]],
         parent_origins: dict[str, str],
         subq_counter: list[int],
-        outer_bindings: dict[str, tuple[str, set[str] | frozenset[str] | None, str | None]] | None = None,
+        outer_bindings: dict[str, tuple[str, list[str] | set[str] | frozenset[str] | None, str | None]] | None = None,
         outer_scopes: tuple[tuple[list[set[str]], dict[str, int]], ...] = (),
         *,
         need_outputs: bool = False,
@@ -1144,11 +1151,11 @@ class _FactorFileAuditor:
             if not ok:
                 return None, None, False
             if explicit_cols is not None:
-                ctes[cte_name] = set(explicit_cols)
+                ctes[cte_name] = list(explicit_cols)
             else:
                 if cte_out is None:
                     self._dyn(line, f"unresolved CTE projection {cte_name}")
-                ctes[cte_name] = set(cte_out) if cte_out is not None else set()
+                ctes[cte_name] = list(cte_out) if cte_out is not None else []
             if cte_origin is not None and explicit_cols is None:
                 origins[cte_name] = cte_origin
             else:
@@ -1250,18 +1257,18 @@ class _FactorFileAuditor:
                                 alias_name, raw_cols, next_pos = explicit_derived
                                 if sub_out is not None and len(raw_cols) > len(sub_out):
                                     self._dyn(line, f"too many derived table column aliases for {alias_name!r}")
-                                    ctes[synth] = set(raw_cols)
+                                    ctes[synth] = list(raw_cols)
                                 elif sub_out is not None and len(raw_cols) < len(sub_out):
-                                    ctes[synth] = set(raw_cols) | set(sub_out[len(raw_cols):])
+                                    ctes[synth] = [*raw_cols, *sub_out[len(raw_cols):]]
                                 else:
-                                    ctes[synth] = set(raw_cols)
+                                    ctes[synth] = list(raw_cols)
                                 origins.pop(synth, None)
                                 parts.append(f" {synth} AS {alias_name} ")
                                 pos = next_pos
                             else:
                                 if sub_out is None:
                                     self._dyn(line, "unresolved SQL derived table projection")
-                                ctes[synth] = set(sub_out) if sub_out is not None else set()
+                                ctes[synth] = list(sub_out) if sub_out is not None else []
                                 if sub_origin is not None:
                                     origins[synth] = sub_origin
                                 parts.append(f" {synth} ")
@@ -1308,7 +1315,7 @@ class _FactorFileAuditor:
             return 0
 
         join_merges = _extract_using_merges(flat_query)
-        sources: dict[str, set[str] | frozenset[str]] = {}
+        sources: dict[str, list[str] | set[str] | frozenset[str]] = {}
         for table in tables:
             if table in ctes:
                 sources[table] = ctes[table]
@@ -1634,10 +1641,7 @@ class _FactorFileAuditor:
                     func = node.func
                     handled, skip_call, eff_name, b_attr, target = False, False, None, None, None
                     if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2 and _is_connection(node.args[0], connections):
-                        handled = True
-                        attr = _const_str(node.args[1], consts)
-                        if attr is None or attr in _DATA_METHODS:
-                            self._dyn(node.lineno, "indirect connection access via getattr")
+                        handled = _const_str(node.args[1], consts) in _SAFE_CONN_ATTRS
                     elif isinstance(func, ast.Attribute) and _is_connection(func.value, connections):
                         if func.attr in _SQL_CALLS:
                             eff_name, handled = func.attr, True

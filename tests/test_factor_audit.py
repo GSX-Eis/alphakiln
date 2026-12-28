@@ -1618,6 +1618,26 @@ def test_pandas_read_sql_table_runtime_parity_on_native_duckdb() -> None:
             '        return fn("SELECT close FROM market_bars_1d")\n',
             "[dynamic_unresolved]", [], id="sf_b4_branch_reassigned_conn_alias_fail_closed",
         ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): return getattr(self.connection, "table")("secret")\n',
+            "[dynamic_unresolved]", [], id="r1_p0_getattr_conn_table_fail_closed",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): fn = getattr(self.connection, "query"); return fn("SELECT 1")\n',
+            "[dynamic_unresolved]", [], id="r1_p0_getattr_conn_query_fail_closed",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): return getattr(self.connection, "read_parquet")("a.parquet")\n',
+            "[dynamic_unresolved]", [], id="r1_p0_getattr_conn_read_parquet_fail_closed",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): return getattr(self.connection, "description", None)\n',
+            "", [], id="r1_p0_getattr_conn_description_safe",
+        ),
     ],
 )
 def test_nere3523_read_sql_and_callable_alias_governance(
@@ -1639,84 +1659,87 @@ def test_nere3523_read_sql_and_callable_alias_governance(
 @pytest.mark.parametrize(
     ("sql", "expected_prefix", "expected_tables", "expected_fields", "duckdb_mode"),
     [
-        # SF-B2: TABLE [schema.]rel
+        # SF-B2: TABLE [schema.]rel (unapproved table exists in DuckDB but is absent from capability manifest)
         pytest.param(
             "TABLE secret_unapproved_table",
-            "[missing_data]", ["main.secret_unapproved_table"], {}, "err",
+            "[missing_data]", ["main.secret_unapproved_table"], {}, "ok_nonempty",
             id="sf_b2_table_unapproved_blocked",
         ),
         pytest.param(
             "TABLE market_bars_1d",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b2_table_registered_native",
         ),
         pytest.param(
             "TABLE main.market_bars_1d LIMIT 5",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b2_table_qualified_limit_native",
         ),
-        # SF-B3: Unsupported non-SELECT/WITH/TABLE/VALUES statements fail closed
-        pytest.param("DESCRIBE market_bars_1d", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_describe"),
-        pytest.param("SUMMARIZE market_bars_1d", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_summarize"),
-        pytest.param("SHOW TABLES", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_show_tables"),
-        pytest.param("PRAGMA version", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_pragma"),
-        pytest.param("COPY market_bars_1d TO 'out.parquet'", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_copy"),
-        pytest.param("ATTACH 'other.duckdb'", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_attach"),
-        pytest.param("EXPORT DATABASE 'out_dir'", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_export"),
+        # SF-B3: Unsupported non-SELECT/WITH/TABLE/VALUES statements (legal in DuckDB, fail-closed in scanner)
+        pytest.param("DESCRIBE market_bars_1d", "[dynamic_unresolved]", [], {}, "ok_nonempty", id="sf_b3_describe"),
+        pytest.param("SUMMARIZE market_bars_1d", "[dynamic_unresolved]", [], {}, "ok_nonempty", id="sf_b3_summarize"),
+        pytest.param("SHOW TABLES", "[dynamic_unresolved]", [], {}, "ok_nonempty", id="sf_b3_show_tables"),
+        pytest.param("PRAGMA version", "[dynamic_unresolved]", [], {}, "ok_nonempty", id="sf_b3_pragma"),
+        pytest.param("COPY market_bars_1d TO '{output}'", "[dynamic_unresolved]", [], {}, "ok_nonempty", id="sf_b3_copy"),
+        pytest.param("ATTACH '{attach_db}'", "[dynamic_unresolved]", [], {}, "ok", id="sf_b3_attach"),
+        pytest.param("EXPORT DATABASE '{export_dir}'", "[dynamic_unresolved]", [], {}, "ok", id="sf_b3_export"),
         pytest.param("secret_unapproved_table", "[dynamic_unresolved]", [], {}, "err", id="sf_b3_bare_ident"),
-        # SF-B5: Unknown qualifier vs struct_col.field + FROM (VALUES ...) AS t(c1, c2)
+        # SF-B5 + R1 P1-1: Unknown qualifier vs struct_col.field vs schema-qualified function + FROM (VALUES ...)
         pytest.param(
             "SELECT ghost_alias.bad_col FROM market_bars_1d m",
-            "[dynamic_unresolved]", [], {}, "err",
+            "[dynamic_unresolved]", [], {}, "binder_err",
             id="sf_b5_unknown_qualifier_blocked",
         ),
         pytest.param(
+            "SELECT main.abs(close) FROM market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="r1_p1_1_qualified_function_native",
+        ),
+        pytest.param(
+            'SELECT main."abs"(close) FROM market_bars_1d',
+            "", [], {}, "ok_nonempty",
+            id="r1_p1_1_quoted_qualified_function_native",
+        ),
+        pytest.param(
+            "SELECT main.abs(bad_col) FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["bad_col"]}, "binder_err",
+            id="r1_p1_1_qualified_function_missing_arg_blocked",
+        ),
+        pytest.param(
             "WITH s AS (SELECT {'field': 1} AS struct_col) SELECT struct_col.field FROM s",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b5_struct_col_field_native",
         ),
         pytest.param(
             "SELECT bad_col FROM (VALUES (1, 2)) AS t(c1, c2)",
-            "[missing_data]", [], {"__subq_0": ["bad_col"]}, "err",
+            "[missing_data]", [], {"__subq_0": ["bad_col"]}, "binder_err",
             id="sf_b5_values_bad_col_blocked",
         ),
         pytest.param(
             "SELECT c1, c2 FROM (VALUES (1, 2), (3, 4)) AS t(c1, c2)",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b5_values_valid_cols_native",
         ),
         # SF-B6: Top-level ORDER BY / LIMIT / OFFSET on UNION / INTERSECT / EXCEPT
         pytest.param(
             "SELECT close AS v FROM market_bars_1d UNION ALL SELECT open FROM market_bars_1d ORDER BY v LIMIT 10",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b6_union_order_by_first_alias_native",
         ),
         pytest.param(
             "SELECT close AS v FROM market_bars_1d UNION ALL SELECT open FROM market_bars_1d ORDER BY 1 DESC LIMIT 10",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b6_union_order_by_position_native",
         ),
         pytest.param(
             "SELECT close AS v FROM market_bars_1d UNION ALL SELECT open FROM market_bars_1d ORDER BY 2 DESC LIMIT 10",
-            "[dynamic_unresolved]", [], {}, "err",
+            "[dynamic_unresolved]", [], {}, "binder_err",
             id="sf_b6_union_order_by_oob_position_blocked",
         ),
         pytest.param(
             "SELECT close AS v FROM market_bars_1d UNION ALL SELECT open FROM market_bars_1d ORDER BY volume LIMIT 10",
-            "[dynamic_unresolved]", [], {}, "err",
+            "[dynamic_unresolved]", [], {}, "binder_err",
             id="sf_b6_union_order_by_hidden_col_blocked",
-        ),
-        pytest.param(
-            "(SELECT close AS v FROM market_bars_1d ORDER BY volume LIMIT 1) "
-            "UNION ALL (SELECT open FROM market_bars_1d ORDER BY volume LIMIT 1)",
-            "", [], {}, "ok",
-            id="sf_b6_paren_branch_order_by_preserved_native",
-        ),
-        pytest.param(
-            "(SELECT close AS v FROM market_bars_1d ORDER BY missing_col LIMIT 1) "
-            "UNION ALL (SELECT open FROM market_bars_1d ORDER BY volume LIMIT 1)",
-            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]}, "err",
-            id="sf_b6_paren_branch_order_by_missing_col_blocked",
         ),
         pytest.param(
             "SELECT close AS v FROM market_bars_1d INTERSECT SELECT open FROM market_bars_1d ORDER BY v LIMIT 10",
@@ -1725,54 +1748,64 @@ def test_nere3523_read_sql_and_callable_alias_governance(
         ),
         pytest.param(
             "SELECT close AS v FROM market_bars_1d EXCEPT SELECT open FROM market_bars_1d ORDER BY volume LIMIT 10",
-            "[dynamic_unresolved]", [], {}, "err",
+            "[dynamic_unresolved]", [], {}, "binder_err",
             id="sf_b6_except_order_by_volume_blocked",
         ),
-        # SF-B7: Derived table column alias list AS t(a, b) + sever physical origin
+        # SF-B7 + R1 P1-2: Derived table column alias list AS t(a, b) + order preservation through star expansion
         pytest.param(
             "SELECT a, b FROM (SELECT close, open FROM market_bars_1d) AS t(a, b)",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b7_derived_col_aliases_native",
         ),
         pytest.param(
             "SELECT a, b FROM (SELECT close, open FROM market_bars_1d) t(a, b)",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b7_derived_col_aliases_no_as_native",
         ),
         pytest.param(
+            "SELECT close FROM (SELECT s.* FROM (SELECT open, close FROM market_bars_1d) AS s) AS t(a)",
+            "", [], {}, "ok_nonempty",
+            id="r1_p1_2_derived_star_order_partial_alias_native",
+        ),
+        pytest.param(
+            "SELECT open FROM (SELECT s.* FROM (SELECT open, close FROM market_bars_1d) AS s) AS t(a)",
+            "[missing_data]", [], {"__subq_1": ["open"]}, "binder_err",
+            id="r1_p1_2_derived_star_order_renamed_col_blocked",
+        ),
+        pytest.param(
             "SELECT close FROM (SELECT close, open FROM market_bars_1d) AS t(a, b)",
-            "[missing_data]", [], {"__subq_0": ["close"]}, "err",
+            "[missing_data]", [], {"__subq_0": ["close"]}, "binder_err",
             id="sf_b7_derived_old_col_blocked_no_phys_origin",
         ),
         pytest.param(
             "SELECT bad_col FROM (SELECT close, open FROM market_bars_1d) AS t(a, b)",
-            "[missing_data]", [], {"__subq_0": ["bad_col"]}, "err",
+            "[missing_data]", [], {"__subq_0": ["bad_col"]}, "binder_err",
             id="sf_b7_derived_missing_col_no_phys_origin",
         ),
         pytest.param(
             "SELECT a, b, c FROM (SELECT close, open FROM market_bars_1d) AS t(a, b, c)",
-            "[dynamic_unresolved]", [], {}, "err",
+            "[dynamic_unresolved]", [], {}, "binder_err",
             id="sf_b7_derived_too_many_aliases_blocked",
         ),
         # SF-B8: NATURAL JOIN vs JOIN ON / CROSS JOIN
         pytest.param(
             "SELECT close FROM market_bars_1d a NATURAL JOIN market_bars_1d b",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b8_natural_join_native",
         ),
         pytest.param(
             "SELECT instrument_id, close FROM market_bars_1d a NATURAL LEFT JOIN equity_valuation_1d v",
-            "", [], {}, "ok",
+            "", [], {}, "ok_nonempty",
             id="sf_b8_natural_left_join_native",
         ),
         pytest.param(
             "SELECT close FROM market_bars_1d a JOIN market_bars_1d b ON a.instrument_id = b.instrument_id",
-            "[dynamic_unresolved]", [], {}, "err",
+            "[dynamic_unresolved]", [], {}, "binder_err",
             id="sf_b8_join_on_ambiguous_blocked",
         ),
         pytest.param(
             "SELECT close FROM market_bars_1d a CROSS JOIN market_bars_1d b",
-            "[dynamic_unresolved]", [], {}, "err",
+            "[dynamic_unresolved]", [], {}, "binder_err",
             id="sf_b8_cross_join_ambiguous_blocked",
         ),
     ],
@@ -1788,18 +1821,28 @@ def test_nere3523_sql_syntax_boundaries_and_duckdb_parity(
     """NERE-3523 SF-B2, SF-B3, SF-B5..SF-B8: SQL syntax boundaries verified with DuckDB execution parity."""
     import duckdb
 
-    if duckdb_mode != "skip":
-        with duckdb.connect(":memory:") as db:
-            db.execute(
-                "CREATE TABLE market_bars_1d AS "
-                "SELECT '000001.XSHE' AS instrument_id, 10.0 AS close, 9.0 AS open, 100.0 AS volume"
-            )
-            db.execute("CREATE TABLE equity_valuation_1d AS SELECT '000001.XSHE' AS instrument_id, 15.0 AS pe_ratio")
-            if duckdb_mode == "ok":
-                assert db.execute(sql).fetchall() is not None
-            else:
-                with pytest.raises(duckdb.Error):
-                    db.execute(sql).fetchall()
+    sql = (
+        sql.replace("{output}", (tmp_path / "out.parquet").as_posix().replace("'", "''"))
+        .replace("{attach_db}", (tmp_path / "other.duckdb").as_posix().replace("'", "''"))
+        .replace("{export_dir}", (tmp_path / "export_dir").as_posix().replace("'", "''"))
+    )
+    with duckdb.connect(":memory:") as db:
+        db.execute(
+            "CREATE TABLE market_bars_1d AS "
+            "SELECT '000001.XSHE' AS instrument_id, 10.0 AS close, 9.0 AS open, 100.0 AS volume"
+        )
+        db.execute("CREATE TABLE equity_valuation_1d AS SELECT '000001.XSHE' AS instrument_id, 15.0 AS pe_ratio")
+        db.execute("CREATE TABLE secret_unapproved_table AS SELECT 7 AS sample")
+        if duckdb_mode == "ok_nonempty":
+            assert db.execute(sql).fetchall()
+        elif duckdb_mode == "ok":
+            assert db.execute(sql).fetchall() is not None
+        elif duckdb_mode == "binder_err":
+            with pytest.raises(duckdb.BinderException):
+                db.execute(sql).fetchall()
+        else:
+            with pytest.raises(duckdb.Error):
+                db.execute(sql).fetchall()
 
     p = tmp_path / "sql_boundary_factor.py"
     p.write_text(
@@ -1812,5 +1855,38 @@ def test_nere3523_sql_syntax_boundaries_and_duckdb_parity(
     assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
     assert rec["missing_tables"] == expected_tables
     assert rec["missing_fields"] == expected_fields
-    if "AS t(a, b)" in sql and expected_prefix:
+    if "AS t(" in sql and expected_prefix:
         assert "main.market_bars_1d" not in rec["missing_fields"]
+
+
+@pytest.mark.parametrize("op", ["UNION ALL", "INTERSECT", "EXCEPT"])
+@pytest.mark.parametrize("order_col", ["volume", "missing_col"])
+def test_nere3523_set_op_branch_order_parity(tmp_path: Path, op: str, order_col: str) -> None:
+    """NERE-3523 SF-B6 / R1 P1-4: parenthesized branch ORDER BY stays scoped per branch across all set ops."""
+    import duckdb
+
+    sql = (
+        f"(SELECT close FROM market_bars_1d ORDER BY {order_col} LIMIT 1) "
+        f"{op} (SELECT open FROM market_bars_1d ORDER BY volume LIMIT 1)"
+    )
+    with duckdb.connect(":memory:") as db:
+        db.execute("CREATE TABLE market_bars_1d AS SELECT 10 AS close, 9 AS open, 100 AS volume")
+        if order_col == "missing_col":
+            with pytest.raises(duckdb.BinderException):
+                db.execute(sql)
+        else:
+            expected_rows = [(10,), (9,)] if op == "UNION ALL" else ([] if op == "INTERSECT" else [(10,)])
+            assert db.execute(sql).fetchall() == expected_rows
+
+    p = tmp_path / "set_op_branch_order.py"
+    p.write_text(
+        f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None
+    if order_col == "missing_col":
+        assert rec["verdict"] == "blocked"
+        assert rec["missing_fields"] == {"main.market_bars_1d": ["missing_col"]}
+    else:
+        assert rec["verdict"] == "native", rec
