@@ -207,9 +207,7 @@ def _attach_trading_calendar_attr(ic_df: pd.DataFrame, trading_calendar: Any) ->
     from utils.session_calendar import SessionCalendar, TradingCalendar
 
     if not isinstance(trading_calendar, TradingCalendar) and isinstance(trading_calendar, SessionCalendar):
-        trading_calendar = TradingCalendar(
-            trading_calendar.sessions(), trading_calendar.start, trading_calendar.end, calendar_id=trading_calendar.calendar_id,
-        )
+        trading_calendar = TradingCalendar.from_calendar(trading_calendar)
     ic_df.attrs["trading_calendar"] = trading_calendar
 
 

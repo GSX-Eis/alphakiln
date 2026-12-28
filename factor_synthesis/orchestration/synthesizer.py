@@ -285,17 +285,7 @@ def _attach_trading_calendar_attr(ic_df: pd.DataFrame, trading_calendar: Any) ->
     if not isinstance(trading_calendar, TradingCalendar) and isinstance(
         trading_calendar, SessionCalendar
     ):
-        converted = TradingCalendar(
-            trading_calendar.sessions(),
-            trading_calendar.start,
-            trading_calendar.end,
-            calendar_id=trading_calendar.calendar_id,
-        )
-        if hasattr(trading_calendar, "_calendar_hash"):
-            converted._calendar_hash = trading_calendar._calendar_hash
-        elif hasattr(trading_calendar, "_intervals"):
-            converted._calendar_hash = trading_calendar.calendar_hash
-        trading_calendar = converted
+        trading_calendar = TradingCalendar.from_calendar(trading_calendar)
     ic_df.attrs["trading_calendar"] = trading_calendar
 
 
