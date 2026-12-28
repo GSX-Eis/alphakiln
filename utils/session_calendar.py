@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, time
-from functools import cached_property
+from functools import cached_property, lru_cache
 import hashlib
 import json
 from numbers import Integral
@@ -44,6 +44,12 @@ BUILTIN_CALENDARS: Mapping[str, Mapping[str, object]] = MappingProxyType({
     BINANCE_UTC: _UTC_24X7_SESSIONS,
 })
 BUILTIN_CALENDAR_IDS: frozenset[str] = frozenset(BUILTIN_CALENDARS)
+_CALENDAR_ALIASES: Mapping[str, str] = MappingProxyType({
+    'NQ': 'CME Globex Equity',
+    'ES': 'CME Globex Equity',
+    'CMEGlobex_Equity': 'CME Globex Equity',
+})
+_PMC_CALENDAR_NAMES: frozenset[str] = frozenset(pmc.get_calendar_names())
 
 
 _OVERRIDES_CACHE: ContextVar[dict[str, tuple[tuple[str, int, int, str], bytes]] | None] = ContextVar(
@@ -106,6 +112,44 @@ def _pmc_annual_sessions_basis(calendar: object, padded_eth: Mapping[str, Sessio
     return _annual_sessions_from_weekdays(set(active_days.weekday.tolist()))
 
 
+def _validate_annual_sessions_basis(value: float) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f'annual_sessions_basis must be a finite positive number, got {value!r}')
+    val = float(value)
+    if not np.isfinite(val) or val <= 0.0:
+        raise ValueError(f'annual_sessions_basis must be a finite positive number, got {value!r}')
+    return val
+
+
+@lru_cache(maxsize=64)
+def _standard_calendar_annual_sessions(calendar_id: str) -> float | None:
+    """Return declarative annual sessions for known builtin or PMC calendar IDs, else None."""
+    if not isinstance(calendar_id, str) or not calendar_id:
+        return None
+    if calendar_id in BUILTIN_CALENDARS:
+        weekdays = set(BUILTIN_CALENDARS[calendar_id].get('weekdays', ()))
+        return _annual_sessions_from_weekdays(weekdays) if weekdays else None
+    resolved = 'XSHG' if calendar_id == VERIFIED_XSHG else _CALENDAR_ALIASES.get(calendar_id, calendar_id)
+    if resolved not in _PMC_CALENDAR_NAMES:
+        return None
+    try:
+        cal = pmc.get_calendar(resolved)
+    except (KeyError, ValueError, RuntimeError):
+        return None
+    raw = getattr(cal, 'weekmask', None)
+    if isinstance(raw, str):
+        days = {_WEEKMASK_WEEKDAYS[tok] for tok in raw.split() if tok in _WEEKMASK_WEEKDAYS}
+        if days:
+            return _annual_sessions_from_weekdays(days)
+    return None
+
+
+def _count_weekdays_in_span(start: pd.Timestamp, span_days: int, weekdays: Iterable[int]) -> int:
+    full_weeks, rem = divmod(span_days, 7)
+    start_wd = start.weekday()
+    return sum(full_weeks + (1 if ((wd - start_wd) % 7) < rem else 0) for wd in weekdays)
+
+
 def _annual_sessions_from_explicit_dates(
     session_dates: pd.DatetimeIndex,
     start: pd.Timestamp,
@@ -118,18 +162,18 @@ def _annual_sessions_from_explicit_dates(
         return 252.0
     active_weekdays = set(session_dates.weekday.tolist())
     span_days = int((end - start).days) + 1
-    if span_days < 14:
-        # Short (<2 week) date fixtures cannot distinguish 5-day markets from sparse schedules.
-        if len(active_weekdays) == 7:
-            return 365.0
-        if len(active_weekdays) == 6:
-            return 365.0 * 6.0 / 7.0
-        return 252.0
     density = len(session_dates) / float(span_days)
-    if len(active_weekdays) == 7 and density >= 0.90:
+    possible_active = _count_weekdays_in_span(start, span_days, active_weekdays)
+    fill_ratio = len(session_dates) / float(possible_active) if possible_active > 0 else 0.0
+    if len(active_weekdays) == 7 and fill_ratio >= 0.90:
         return 365.0
-    if len(active_weekdays) == 5 and 0.55 <= density <= 0.80:
+    if len(active_weekdays) == 5 and fill_ratio >= 0.77:
         return 252.0
+    possible_bdays = _count_weekdays_in_span(start, span_days, (0, 1, 2, 3, 4))
+    if possible_bdays < 5 and active_weekdays <= {0, 1, 2, 3, 4} and len(session_dates) == possible_bdays:
+        return 252.0
+    if fill_ratio >= 0.85 and len(active_weekdays) in (1, 2, 3, 4, 6):
+        return _annual_sessions_from_weekdays(active_weekdays)
     if use_intervals and len(session_dates) >= 2 and (interval_days := int((end - start).days)) > 0:
         return 365.0 * (len(session_dates) - 1) / float(interval_days)
     return 365.0 * density
@@ -195,6 +239,9 @@ def _calendar_base_annual_sessions(cal: object | None) -> float:
             [day for day, sess in padded['ETH'].items() if getattr(sess, 'segments', ())]
         )
         return _annual_sessions_from_weekdays(set(active_days.weekday.tolist()))
+    cal_id = getattr(cal, 'calendar_id', None)
+    if isinstance(cal_id, str) and (standard_basis := _standard_calendar_annual_sessions(cal_id)) is not None:
+        return standard_basis
     sessions_fn = getattr(cal, 'sessions', None)
     if callable(sessions_fn):
         try:
@@ -567,12 +614,10 @@ class SessionCalendar:
                  end_date: str | pd.Timestamp | None = None, *, rth_reference_calendar: str | None = None,
                  overrides_path: str | Path | None = None,
                  custom_sessions: Mapping[str, object] | None = None, daily_anchor: str = 'close') -> None:
-        aliases = {'NQ': 'CME Globex Equity', 'ES': 'CME Globex Equity',
-                   'CMEGlobex_Equity': 'CME Globex Equity'}
         effective_custom = custom_sessions
         if effective_custom is None and calendar_id in BUILTIN_CALENDARS:
             effective_custom = BUILTIN_CALENDARS[calendar_id]
-        self.calendar_id = aliases.get(calendar_id, calendar_id) if effective_custom is None else calendar_id
+        self.calendar_id = _CALENDAR_ALIASES.get(calendar_id, calendar_id) if effective_custom is None else calendar_id
         calendar = pmc.get_calendar(self.calendar_id) if effective_custom is None else None
         self.is_domestic_futures = calendar is not None and calendar.__class__.__module__.endswith('.china_futures')
         if start_date is None or end_date is None:
@@ -659,7 +704,8 @@ class SessionCalendar:
         self._set_dates(self._sessions['ETH'], self.start, self.end, self.calendar_id, allow_empty=True)
 
     def _set_dates(self, sessions: Iterable[str | pd.Timestamp], start: str | pd.Timestamp,
-                   end: str | pd.Timestamp, calendar_id: str, *, allow_empty: bool = False) -> None:
+                   end: str | pd.Timestamp, calendar_id: str, *, allow_empty: bool = False,
+                   annual_sessions_basis: float | None = None) -> None:
         self.start, self.end = _day(start), _day(end)
         days = pd.DatetimeIndex([_day(day) for day in sessions], dtype='datetime64[ns]')
         if (self.start > self.end or (days.empty and not allow_empty)
@@ -669,18 +715,26 @@ class SessionCalendar:
             raise ValueError('Sessions extend outside declared coverage')
         self._session_dates = days
         self.calendar_id = calendar_id
-        if not hasattr(self, '_annual_sessions_basis'):
-            self._annual_sessions_basis = _annual_sessions_from_explicit_dates(days, self.start, self.end)
+        if annual_sessions_basis is not None:
+            self._annual_sessions_basis = _validate_annual_sessions_basis(annual_sessions_basis)
+        elif not hasattr(self, '_annual_sessions_basis'):
+            standard_basis = _standard_calendar_annual_sessions(calendar_id)
+            self._annual_sessions_basis = (
+                standard_basis
+                if standard_basis is not None
+                else _annual_sessions_from_explicit_dates(days, self.start, self.end)
+            )
         self.fingerprint = hashlib.sha256(json.dumps([
             calendar_id, str(self.start), str(self.end), days.strftime('%Y-%m-%d').tolist()
         ]).encode()).hexdigest()
 
     @classmethod
     def from_sessions(cls, sessions: Iterable[str | pd.Timestamp], start: str | pd.Timestamp,
-                      end: str | pd.Timestamp, calendar_id: str = 'explicit') -> SessionCalendar:
+                      end: str | pd.Timestamp, calendar_id: str = 'explicit', *,
+                      annual_sessions_basis: float | None = None) -> SessionCalendar:
         """Build a verified date snapshot when no trading clock was supplied."""
         calendar = cls.__new__(cls)
-        calendar._set_dates(sessions, start, end, calendar_id)
+        calendar._set_dates(sessions, start, end, calendar_id, annual_sessions_basis=annual_sessions_basis)
         return calendar
 
     @classmethod
@@ -1016,8 +1070,33 @@ class TradingCalendar(SessionCalendar):
     """Legacy date-only constructor and PMC snapshot entry point."""
 
     def __init__(self, sessions: Iterable[str | pd.Timestamp], start: str | pd.Timestamp,
-                 end: str | pd.Timestamp, calendar_id: str = 'explicit') -> None:
-        self._set_dates(sessions, start, end, calendar_id)
+                 end: str | pd.Timestamp, calendar_id: str = 'explicit', *,
+                 annual_sessions_basis: float | None = None) -> None:
+        self._set_dates(sessions, start, end, calendar_id, annual_sessions_basis=annual_sessions_basis)
+
+    @classmethod
+    def from_calendar(
+        cls,
+        calendar: SessionCalendar,
+        start: str | pd.Timestamp | None = None,
+        end: str | pd.Timestamp | None = None,
+    ) -> TradingCalendar:
+        """Convert or slice a SessionCalendar into a TradingCalendar, preserving annual basis and hash."""
+        sub_start = calendar.start if start is None else _day(start)
+        sub_end = calendar.end if end is None else _day(end)
+        converted = cls(
+            calendar.sessions(sub_start, sub_end),
+            sub_start,
+            sub_end,
+            calendar_id=calendar.calendar_id,
+            annual_sessions_basis=_calendar_base_annual_sessions(calendar),
+        )
+        if (sub_start, sub_end) == (calendar.start, calendar.end):
+            if hasattr(calendar, '_calendar_hash'):
+                converted._calendar_hash = calendar._calendar_hash
+            elif hasattr(calendar, '_intervals'):
+                converted._calendar_hash = calendar.calendar_hash
+        return converted
 
     def __setstate__(self, state: dict) -> None:
         # Price panels can carry pickled calendars in their pandas attrs.
@@ -1030,10 +1109,7 @@ class TradingCalendar(SessionCalendar):
                  calendar_id: str = VERIFIED_XSHG,
                  overrides_path: str | Path | None = None) -> TradingCalendar:
         core = SessionCalendar.from_pmc(start, end, calendar_id=calendar_id, overrides_path=overrides_path)
-        calendar = cls(core.sessions(), start, end, calendar_id)
-        calendar._calendar_hash = core._calendar_hash
-        calendar._annual_sessions_basis = core._annual_sessions_basis
-        return calendar
+        return cls.from_calendar(core)
 
 
 _SNAPSHOT_VIEW_RE = re.compile(

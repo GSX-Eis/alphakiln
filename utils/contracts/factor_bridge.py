@@ -230,9 +230,7 @@ def session_daily_pricing(
     daily = session_daily_frame(values, grid)
     pricing = daily.rename_axis(columns='asset').unstack().rename('close')
     calendar = next(iter(calendars.values()))
-    days = calendar.sessions()
-    pricing.attrs['trading_calendar'] = TradingCalendar(days, calendar.start, calendar.end,
-                                                       calendar_id=calendar.calendar_id)
+    pricing.attrs['trading_calendar'] = TradingCalendar.from_calendar(calendar)
     pricing.attrs[PRICE_ADJUSTED_ATTR] = bool(grid.attrs.get(PRICE_ADJUSTED_ATTR, False))
     if PRICE_ADJUSTMENT_MODE_ATTR in grid.attrs:
         pricing.attrs[PRICE_ADJUSTMENT_MODE_ATTR] = grid.attrs[PRICE_ADJUSTMENT_MODE_ATTR]

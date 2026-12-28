@@ -300,7 +300,7 @@ class SlotDataProvider:
         verified.validate_coverage(start, end)
         if (start, end) == (verified.start, verified.end):
             return verified
-        return TradingCalendar(verified.sessions(start, end), start, end, verified.calendar_id)
+        return TradingCalendar.from_calendar(verified, start=start, end=end)
 
     def is_daily_naive_index(self, index: pd.DatetimeIndex) -> bool:
         return bool(
