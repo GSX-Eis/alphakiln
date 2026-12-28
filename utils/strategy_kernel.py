@@ -5,6 +5,31 @@ import pandas as pd
 from decimal import Decimal, ROUND_FLOOR
 
 
+def _sanitize_nonfinite(series):
+    inf_mask = series.isin([np.inf, -np.inf])
+    if not bool(inf_mask.any()):
+        return series
+    if hasattr(series.dtype, "numpy_dtype") and pd.api.types.is_float_dtype(series.dtype):
+        arr = series.to_numpy(dtype=series.dtype.numpy_dtype, na_value=np.nan)
+        return pd.Series(
+            np.where(np.isfinite(arr), arr, np.nan),
+            index=series.index,
+            name=series.name,
+            dtype=series.dtype,
+        )
+    return series.mask(inf_mask)
+
+
+def _cast_float64_if_narrow(series):
+    dtype = series.dtype
+    if not pd.api.types.is_float_dtype(dtype):
+        return series, None
+    np_dtype = getattr(dtype, "numpy_dtype", dtype)
+    if getattr(np_dtype, "itemsize", 8) < 8:
+        return series.astype(np.float64), dtype
+    return series, None
+
+
 def preprocess_series(
     series, method="zscore", percentile=0.025, min_samples=0, zero_degenerate=True
 ):
@@ -12,19 +37,24 @@ def preprocess_series(
         raise ValueError("invalid_winsorize_percentile")
     if method in (None, "", "none") or series.empty:
         return series.copy()
+    series = _sanitize_nonfinite(series)
+    series, restore_dtype = _cast_float64_if_narrow(series)
     # BEGIN LOCAL REPLAY
     if method == "residual_zscore":
         std = series.std()
         centered = series - series.mean()
-        return centered / std if pd.notna(std) and std > 1e-8 else centered
+        out = centered / std if pd.notna(std) and std > 1e-8 else centered
+        return out.astype(restore_dtype) if restore_dtype is not None else out
     # END LOCAL REPLAY
     if method == "rank":
         return series.rank(pct=True, method="average")
     if method == "rank_zscore":
         values = series.rank(pct=True, method="average")
+        restore_dtype = None
     elif method in ("zscore", "winsorize_zscore"):
         if series.notna().sum() < min_samples:
-            return series - series.mean()
+            out = series - series.mean()
+            return out.astype(restore_dtype) if restore_dtype is not None else out
         values = series.clip(
             lower=series.quantile(percentile), upper=series.quantile(1 - percentile)
         )
@@ -35,7 +65,8 @@ def preprocess_series(
 
         n = series.notna().sum()
         if n < 2:
-            return series * 0.0
+            out = series * 0.0
+            return out.astype(restore_dtype) if restore_dtype is not None else out
         return pd.Series(
             norm.ppf(series.rank(pct=True) * n / (n + 1)), index=series.index
         )
@@ -43,8 +74,10 @@ def preprocess_series(
         raise ValueError("unsupported_preprocessing: " + str(method))
     mean, std = values.mean(), values.std()
     if pd.isna(std) or std == 0 or (not zero_degenerate and std < 1e-8):
-        return values.where(values.isna(), 0.0) if zero_degenerate else values - mean
-    return (values - mean) / std
+        out = values.where(values.isna(), 0.0) if zero_degenerate else values - mean
+    else:
+        out = (values - mean) / std
+    return out.astype(restore_dtype) if restore_dtype is not None else out
 
 
 TIME_SERIES_METHODS = frozenset(["time_series_zscore", "time_series_rank"])
@@ -563,8 +596,11 @@ def preprocess_signal_series(series, method, methods, column=None):
         return preprocess_series(series, method, percentile, min_samples, zero_degenerate=False)
     if method == "raw_zscore":
         return preprocess_series(series, "residual_zscore")
-    if method == "binning" and series.count() < min_samples:
-        return series.rank(pct=True)
+    if method == "binning":
+        cleaned = _sanitize_nonfinite(series)
+        if cleaned.count() < min_samples:
+            return cleaned.rank(pct=True)
+        return preprocess_cross_section_series(cleaned, method, methods)
     return preprocess_cross_section_series(series, method, methods)
 # END LOCAL REPLAY
 
@@ -653,6 +689,7 @@ def equal_target_weights(stocks, slots=None):
 
 
 def bin_series(series, n_bins=5):
+    series = _sanitize_nonfinite(series)
     if series.notna().sum() < n_bins:
         return series.rank(pct=True)
     bins = pd.qcut(series, q=n_bins, labels=False, duplicates="drop")

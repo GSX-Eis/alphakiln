@@ -16,9 +16,11 @@ from scipy.stats import norm
 from factor_synthesis.core.feature_preprocessor import (
     _bucketed_zscore_f64,
     _dispatch_native,
+    _sanitize_f64_frame,
     restore_pandas_attrs,
     strip_pandas_attrs,
 )
+from utils.strategy_kernel import _cast_float64_if_narrow, _sanitize_nonfinite
 
 try:
     from qlib.data.dataset.processor import Processor
@@ -70,11 +72,11 @@ class PerFactorPreprocessor(Processor):
     
     def _zscore(self, series: pd.Series) -> pd.Series:
         """Cross-sectional Z-score."""
+        series, restore_dtype = _cast_float64_if_narrow(series)
         m = series.mean()
         s = series.std()
-        if pd.notna(s) and s > 1e-8:
-            return (series - m) / s
-        return series - m
+        out = (series - m) / s if pd.notna(s) and s > 1e-8 else series - m
+        return out.astype(restore_dtype) if restore_dtype is not None else out
     
     def _rank(self, series: pd.Series) -> pd.Series:
         """Cross-sectional percentile rank."""
@@ -86,13 +88,14 @@ class PerFactorPreprocessor(Processor):
         if n < 2:
             result = pd.Series(0.0, index=series.index)
             return result.where(series.notna())
-        ranks = series.rank(method='average', pct=True) * (n / (n + 1))
+        ranks = series.rank(method='average', pct=True) * n / (n + 1)
         return pd.Series(norm.ppf(ranks), index=series.index)
     
     def _apply_mode(self, series: pd.Series, mode: Optional[str]) -> pd.Series:
         """Apply preprocessing mode to a series."""
         if mode in (None, "", "none"):
             return series
+        series = _sanitize_nonfinite(series)
         if mode in ("raw_zscore", "residual_zscore"):
             return self._zscore(series)
         elif mode == "rank":
@@ -128,14 +131,15 @@ class PerFactorPreprocessor(Processor):
             if mode in ("raw_zscore", "residual_zscore"):
                 f64_fn = lambda d: _bucketed_zscore_f64(d, date_level="datetime", strict_cutoff=True)
             elif mode == "rank":
-                f64_fn = lambda d: d.groupby(level="datetime", sort=False).rank(method="average", pct=True)
+                f64_fn = lambda d: _sanitize_f64_frame(d).groupby(level="datetime", sort=False).rank(method="average", pct=True)
             elif mode == "rank_zscore":
-                f64_fn = lambda d: _bucketed_zscore_f64(d.groupby(level="datetime", sort=False).rank(method="average", pct=True), date_level="datetime", strict_cutoff=True)
+                f64_fn = lambda d: _bucketed_zscore_f64(_sanitize_f64_frame(d).groupby(level="datetime", sort=False).rank(method="average", pct=True), date_level="datetime", strict_cutoff=True)
             else:  # gauss_rank
                 def f64_fn(d):
+                    d = _sanitize_f64_frame(d)
                     g = d.groupby(level="datetime", sort=False)
                     cnt = g.transform("count")
-                    scaled = g.rank(method="average", pct=True) * (cnt / (cnt + 1.0))
+                    scaled = g.rank(method="average", pct=True) * cnt / (cnt + 1.0)
                     fallback = pd.DataFrame(0.0, index=d.index, columns=d.columns).where(d.notna() & cnt.notna())
                     return pd.DataFrame(norm.ppf(scaled), index=d.index, columns=d.columns).where(cnt >= 2, fallback)
             out_sub = _dispatch_native(source[cols], f64_fn, lambda s, m=mode: self._apply_mode(s, m), date_level="datetime")

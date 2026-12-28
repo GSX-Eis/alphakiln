@@ -330,13 +330,19 @@ def test_nere2130_c3_reentry_and_degenerate_cross_sections(case):
         s.loc[(days[6], stocks[0])], s.loc[(days[7], stocks[1])], s.loc[(days[8], stocks[2:10])] = np.inf, -np.inf, 0.0
 
     df = s.to_frame()
+    df_nan = df.mask(df.isin([np.inf, -np.inf]))
     for mode in ("zscore", "winsorize_zscore", "binning", "rank_zscore", "gauss_rank"):
         out = apply_feature_preprocessing(df, {"ALL": mode})["f1"]
         min_s = 10 if mode in ("zscore", "winsorize_zscore") else 0
         expected = df["f1"].groupby(level="date", group_keys=False).apply(
             lambda g: (bin_series(g, 5) if len(g.dropna()) >= 10 else g.rank(pct=True)) if mode == "binning" else preprocess_series(g, mode, 0.025, min_s, zero_degenerate=False)
         )
+        assert not np.isinf(out.to_numpy(dtype=float)).any()
         np.testing.assert_allclose(out.to_numpy(), expected.to_numpy(), rtol=1e-9, atol=1e-10, equal_nan=True)
+        if case == "inf_and_ties":
+            ref_nan = apply_feature_preprocessing(df_nan, {"ALL": mode})["f1"]
+            np.testing.assert_allclose(out.to_numpy(), ref_nan.to_numpy(), rtol=1e-9, atol=1e-10, equal_nan=True)
+            assert np.isnan(out.loc[(days[6], stocks[0])]) and np.isnan(out.loc[(days[7], stocks[1])])
         if case == "all_nan_day":
             assert out.loc[days[3]].isna().all()
 
@@ -390,6 +396,267 @@ def test_standardize_mixed_dtype_nat_fill():
     ref = pd.DataFrame({c: df[c].groupby(level="date").transform(lambda s: (s - s.mean()) / s.std() if pd.notna(s.std()) and s.std() > 1e-8 else s - s.mean()).fillna(0) for c in df.columns}, index=idx)
     got = cross_sectional_standardize(df)
     np.testing.assert_allclose(got.to_numpy(dtype=float), ref.to_numpy(dtype=float), atol=1e-10, rtol=1e-9)
+
+
+@pytest.mark.parametrize("missing_val", [np.inf, np.nan], ids=["pos_inf", "nan"])
+@pytest.mark.parametrize("dtype", ["float64", "float32", "Float32", "Float64", "object"])
+def test_nere3550_ce1_standardize_inf_matches_nan_and_fills_zero(dtype, missing_val):
+    """CE-1 (I4/I5): cross_sectional_standardize treats +/-inf as NaN, fills missing with 0.0, and keeps numeric output dtype."""
+    d = pd.Timestamp("2025-01-02")
+    idx = pd.MultiIndex.from_product([[d], ["S0", "S1", "S2", "S3", "S4"]], names=["date", "stock_code"])
+    raw_in = pd.DataFrame({"f": pd.Series([1.0, 2.0, 3.0, 4.0, missing_val], index=idx, dtype=dtype)})
+    raw_nan64 = pd.DataFrame({"f": pd.Series([1.0, 2.0, 3.0, 4.0, np.nan], index=idx, dtype="float64")})
+    got_s = cross_sectional_standardize(raw_in)["f"]
+    ref64 = cross_sectional_standardize(raw_nan64)["f"].to_numpy(dtype=np.float64)
+
+    expected_dtype = np.dtype("float64") if dtype == "object" else pd.Series(dtype=dtype).dtype
+    assert got_s.dtype == expected_dtype
+    if dtype in ("float64", "float32", "object"):
+        got_arr = got_s.to_numpy()
+        assert np.isfinite(got_arr).all()
+    else:
+        got_arr = got_s.to_numpy(dtype=np.float32 if dtype == "Float32" else np.float64)
+        assert np.isfinite(got_arr).all()
+    assert got_arr[-1] == 0.0
+    if dtype in ("float32", "Float32"):
+        np.testing.assert_array_equal(got_arr.astype(np.float32), ref64.astype(np.float32))
+    else:
+        np.testing.assert_array_equal(got_arr, ref64)
+
+
+@pytest.fixture(scope="module")
+def _nere3550_backends():
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from factor_synthesis.qlib_adapter.processors import PerFactorPreprocessor
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_cs_matrix
+    from utils.strategy_kernel import (
+        SIGNAL_MIN_SAMPLES_ATTR,
+        bin_series,
+        linear_signal,
+        preprocess_cross_section_series,
+        preprocess_series,
+        preprocess_signal_series,
+    )
+
+    return {
+        "apply_feature_preprocessing": apply_feature_preprocessing,
+        "PerFactorPreprocessor": PerFactorPreprocessor,
+        "preprocess_cs_matrix": preprocess_cs_matrix,
+        "SIGNAL_MIN_SAMPLES_ATTR": SIGNAL_MIN_SAMPLES_ATTR,
+        "bin_series": bin_series,
+        "linear_signal": linear_signal,
+        "preprocess_cross_section_series": preprocess_cross_section_series,
+        "preprocess_series": preprocess_series,
+        "preprocess_signal_series": preprocess_signal_series,
+    }
+
+
+@pytest.mark.parametrize("vec", [
+    list(range(1, 12)) + [np.inf],
+    [-np.inf] + list(range(1, 11)) + [np.inf],
+], ids=["single_pos_inf", "mixed_pos_neg_inf"])
+@pytest.mark.parametrize("mode", [
+    "zscore", "winsorize_zscore", "raw_zscore", "residual_zscore", "rank", "rank_zscore", "gauss_rank", "binning",
+])
+def test_nere3550_ce2_ce3_four_way_i5_parity_with_inf(vec, mode, _nere3550_backends):
+    """CE-2/CE-3 (I5): All 4 cross-sectional preprocessing backends match bit-for-bit and treat +/-inf as NaN."""
+    PerFactorPreprocessor = _nere3550_backends["PerFactorPreprocessor"]
+    preprocess_cs_matrix = _nere3550_backends["preprocess_cs_matrix"]
+    bin_series = _nere3550_backends["bin_series"]
+    preprocess_cross_section_series = _nere3550_backends["preprocess_cross_section_series"]
+    preprocess_series = _nere3550_backends["preprocess_series"]
+    preprocess_signal_series = _nere3550_backends["preprocess_signal_series"]
+
+    d = pd.Timestamp("2025-01-02")
+    stocks = [f"S{i:02d}" for i in range(len(vec))]
+    idx = pd.MultiIndex.from_product([[d], stocks], names=["date", "stock_code"])
+    q_idx = pd.MultiIndex.from_product([[d], stocks], names=["datetime", "instrument"])
+    arr_inf = np.asarray(vec, dtype=np.float64)
+    arr_nan = np.where(np.isfinite(arr_inf), arr_inf, np.nan)
+    cfg = {"ALL": mode, "_winsorize_percentile": 0.025, "_binning_n_bins": 5}
+
+    # 1. strategy_kernel (zd=True and zd=False / bin_series)
+    s_inf = pd.Series(arr_inf, index=stocks, name="f")
+    s_nan = pd.Series(arr_nan, index=stocks, name="f")
+    if mode == "binning":
+        sk_true = bin_series(s_inf, 5).to_numpy(dtype=np.float64)
+        sk_ref = bin_series(s_nan, 5).to_numpy(dtype=np.float64)
+        sk_sig = preprocess_signal_series(s_inf, "binning", cfg).to_numpy(dtype=np.float64)
+        np.testing.assert_array_equal(sk_sig, sk_ref)
+    else:
+        sk_true = preprocess_series(s_inf, mode, 0.025, min_samples=2, zero_degenerate=True).to_numpy(dtype=np.float64)
+        sk_false = preprocess_series(s_inf, mode, 0.025, min_samples=2, zero_degenerate=False).to_numpy(dtype=np.float64)
+        sk_ref = preprocess_series(s_nan, mode, 0.025, min_samples=2, zero_degenerate=True).to_numpy(dtype=np.float64)
+        np.testing.assert_array_equal(sk_false, sk_ref)
+
+    assert not np.isinf(sk_true).any()
+    assert np.isnan(sk_true[~np.isfinite(arr_inf)]).all()
+    assert np.isfinite(sk_true[np.isfinite(arr_inf)]).all()
+    np.testing.assert_array_equal(sk_true, sk_ref)
+
+    # 2. vectorized_scoring.preprocess_cs_matrix
+    vs_out = preprocess_cs_matrix(arr_inf[:, None], ["f"], cfg, default_method=mode)[:, 0]
+    np.testing.assert_array_equal(vs_out, sk_ref)
+    # Also cross-check preprocess_cross_section_series
+    pcs_out = preprocess_cross_section_series(s_inf, mode, cfg).to_numpy(dtype=np.float64)
+    np.testing.assert_array_equal(pcs_out, sk_ref)
+
+    # 3. feature_preprocessor (f64 + f32 + Float32) for native methods
+    if mode in ("zscore", "winsorize_zscore", "binning"):
+        for dt in ("float64", "float32", "Float32"):
+            df_in = pd.DataFrame({"f": pd.Series(arr_inf, index=idx, dtype=dt)})
+            if mode == "zscore":
+                fp_out = cross_sectional_zscore(df_in, percentile=0.025, min_samples=2)["f"]
+            elif mode == "winsorize_zscore":
+                fp_out = cross_sectional_winsorize_zscore(df_in, percentile=0.025, min_samples=2)["f"]
+            else:
+                fp_out = cross_sectional_binning(df_in, n_bins=5, min_samples=2)["f"]
+            if mode in ("zscore", "winsorize_zscore") and dt in ("float32", "Float32"):
+                assert fp_out.dtype == df_in["f"].dtype
+                fp_arr = fp_out.to_numpy(dtype=np.float32, na_value=np.nan)
+                assert not np.isinf(fp_arr).any()
+                np.testing.assert_array_equal(fp_arr, sk_ref.astype(np.float32))
+            else:
+                fp_arr = fp_out.to_numpy(dtype=np.float64, na_value=np.nan)
+                assert not np.isinf(fp_arr).any()
+                np.testing.assert_array_equal(fp_arr, sk_ref)
+            if mode == "binning":
+                fin_vals = fp_arr[np.isfinite(arr_inf)]
+                assert (fin_vals >= 0.0).all() and (fin_vals <= 1.0).all()
+
+    # 4. Qlib PerFactorPreprocessor (f64 + f32 + Float32) for qlib modes
+    if mode in ("raw_zscore", "residual_zscore", "rank", "rank_zscore", "gauss_rank"):
+        proc = PerFactorPreprocessor({"ALL": mode})
+        for dt in ("float64", "float32", "Float32"):
+            q_df = pd.DataFrame({"f": pd.Series(arr_inf, index=q_idx, dtype=dt)})
+            q_out = proc(q_df)["f"]
+            if mode in ("raw_zscore", "residual_zscore") and dt in ("float32", "Float32"):
+                assert q_out.dtype == q_df["f"].dtype
+                q_arr = q_out.to_numpy(dtype=np.float32, na_value=np.nan)
+                assert not np.isinf(q_arr).any()
+                np.testing.assert_array_equal(q_arr, sk_ref.astype(np.float32))
+            else:
+                q_arr = q_out.to_numpy(dtype=np.float64, na_value=np.nan)
+                assert not np.isinf(q_arr).any()
+                np.testing.assert_array_equal(q_arr, sk_ref)
+
+
+@pytest.mark.parametrize("case_name,vec", [
+    ("single_finite_and_inf", [5.0, np.inf]),
+    ("all_inf", [np.inf, -np.inf, np.inf]),
+    ("constant_and_inf", [3.0, 3.0, np.inf]),
+    ("nine_finite_one_inf", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, np.inf]),
+])
+@pytest.mark.parametrize("mode", [
+    "zscore", "winsorize_zscore", "raw_zscore", "residual_zscore", "rank", "rank_zscore", "gauss_rank", "binning",
+])
+def test_nere3550_ce4_degenerate_inf_sections_and_linear_signal(case_name, vec, mode, _nere3550_backends):
+    """CE-4 (I4/I5): Degenerate +/-inf sections match NaN replacement across all modes and linear_signal excludes all-inf stocks."""
+    apply_feature_preprocessing = _nere3550_backends["apply_feature_preprocessing"]
+    preprocess_cs_matrix = _nere3550_backends["preprocess_cs_matrix"]
+    SIGNAL_MIN_SAMPLES_ATTR = _nere3550_backends["SIGNAL_MIN_SAMPLES_ATTR"]
+    linear_signal = _nere3550_backends["linear_signal"]
+    preprocess_cross_section_series = _nere3550_backends["preprocess_cross_section_series"]
+    preprocess_signal_series = _nere3550_backends["preprocess_signal_series"]
+
+    d = pd.Timestamp("2025-01-02")
+    stocks = [f"S{i:02d}" for i in range(len(vec))]
+    idx = pd.MultiIndex.from_product([[d], stocks], names=["date", "stock_code"])
+    arr_inf = np.asarray(vec, dtype=np.float64)
+    arr_nan = np.where(np.isfinite(arr_inf), arr_inf, np.nan)
+    cfg = {"ALL": mode, "_winsorize_percentile": 0.025, "_binning_n_bins": 5}
+
+    # Panel apply_feature_preprocessing (min_samples=10 for zscore/winsorize_zscore/binning)
+    if mode != "residual_zscore":
+        out_inf = apply_feature_preprocessing(pd.DataFrame({"f": arr_inf}, index=idx), cfg)["f"].to_numpy(dtype=float)
+        out_nan = apply_feature_preprocessing(pd.DataFrame({"f": arr_nan}, index=idx), cfg)["f"].to_numpy(dtype=float)
+        assert not np.isinf(out_inf).any()
+        np.testing.assert_allclose(out_inf, out_nan, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # preprocess_signal_series with min_samples=10 (crucial for 9 finite + 1 inf)
+    s_inf = pd.Series(arr_inf, index=stocks, name="f")
+    s_nan = pd.Series(arr_nan, index=stocks, name="f")
+    s_inf.attrs[SIGNAL_MIN_SAMPLES_ATTR] = 10
+    s_nan.attrs[SIGNAL_MIN_SAMPLES_ATTR] = 10
+    sig_inf = preprocess_signal_series(s_inf, mode, cfg).to_numpy(dtype=float)
+    sig_nan = preprocess_signal_series(s_nan, mode, cfg).to_numpy(dtype=float)
+    assert not np.isinf(sig_inf).any()
+    np.testing.assert_allclose(sig_inf, sig_nan, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # preprocess_cs_matrix vs preprocess_cross_section_series
+    vs_inf = preprocess_cs_matrix(arr_inf[:, None], ["f"], cfg, default_method=mode)[:, 0]
+    vs_nan = preprocess_cs_matrix(arr_nan[:, None], ["f"], cfg, default_method=mode)[:, 0]
+    pcs_nan = preprocess_cross_section_series(s_nan, mode, cfg).to_numpy(dtype=float)
+    assert not np.isinf(vs_inf).any()
+    np.testing.assert_allclose(vs_inf, vs_nan, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(vs_inf, pcs_nan, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # linear_signal excludes all-inf stocks and never leaks inf into score
+    score, processed = linear_signal(
+        pd.DataFrame({"f": arr_inf}, index=stocks),
+        {"weights": {"f": 1.0}, "standardize": True, "standardization_method": cfg, "postprocess_cs_standardize": True},
+    )
+    finite_stocks = [stocks[i] for i, ok in enumerate(np.isfinite(arr_inf)) if ok]
+    assert list(score.index) == finite_stocks
+    assert np.isfinite(score.to_numpy(dtype=float)).all()
+    for st in stocks:
+        if st not in finite_stocks:
+            assert np.isnan(processed.loc[st, "f"])
+
+
+def test_nere3550_none_passthrough_and_n_bins_one(_nere3550_backends):
+    """Verify method in (None, '', 'none') passes +/-inf through unchanged and n_bins=1 cleans +/-inf."""
+    preprocess_cs_matrix = _nere3550_backends["preprocess_cs_matrix"]
+    preprocess_cross_section_series = _nere3550_backends["preprocess_cross_section_series"]
+    preprocess_series = _nere3550_backends["preprocess_series"]
+
+    s = pd.Series([1.0, np.inf, -np.inf, np.nan], index=["A", "B", "C", "D"])
+    for m in (None, "", "none"):
+        out_s = preprocess_series(s, m)
+        out_cs = preprocess_cross_section_series(s, m)
+        assert np.isposinf(out_s.loc["B"]) and np.isneginf(out_s.loc["C"])
+        assert np.isposinf(out_cs.loc["B"]) and np.isneginf(out_cs.loc["C"])
+    vs_none = preprocess_cs_matrix(s.to_numpy(dtype=float)[:, None], ["f"], {"ALL": "none"}, default_method="none")[:, 0]
+    assert np.isposinf(vs_none[1]) and np.isneginf(vs_none[2])
+
+    d = pd.Timestamp("2025-01-02")
+    idx = pd.MultiIndex.from_product([[d], ["A", "B", "C", "D"]], names=["date", "stock_code"])
+    df = pd.DataFrame({"f": [1.0, 2.0, np.inf, -np.inf]}, index=idx)
+    b1 = cross_sectional_binning(df, n_bins=1, min_samples=1)["f"].to_numpy(dtype=float)
+    np.testing.assert_allclose(b1, [0.5, 1.0, np.nan, np.nan], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+@pytest.mark.parametrize("mode", ["zscore", "winsorize_zscore", "raw_zscore", "rank", "rank_zscore", "gauss_rank", "binning"])
+def test_nere3550_ce6_scale_invariance_i7_and_future_inf_prefix_i1(mode, _nere3550_backends):
+    """CE-6 (I7 + I1): Positive scaling invariance with +/-inf and prefix invariance when appending a future all-inf date."""
+    apply_feature_preprocessing = _nere3550_backends["apply_feature_preprocessing"]
+    preprocess_cs_matrix = _nere3550_backends["preprocess_cs_matrix"]
+
+    days = pd.bdate_range("2025-01-02", periods=3)
+    stocks = [f"S{i:02d}" for i in range(12)]
+    idx_hist = pd.MultiIndex.from_product([days[:2], stocks], names=["date", "stock_code"])
+    base_d0 = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, np.inf, -np.inf], dtype=float)
+    base_d1 = np.array([-np.inf, 2.5, 1.5, 4.5, 3.5, 6.5, 5.5, 8.5, 7.5, 9.5, 10.5, np.inf], dtype=float)
+    df_hist = pd.DataFrame({"f": np.concatenate([base_d0, base_d1])}, index=idx_hist)
+    cfg = {"ALL": mode, "_winsorize_percentile": 0.025, "_binning_n_bins": 5}
+
+    ref = apply_feature_preprocessing(df_hist, cfg)["f"].to_numpy(dtype=float)
+    vs_ref = preprocess_cs_matrix(base_d0[:, None], ["f"], cfg, default_method=mode)[:, 0]
+    assert not np.isinf(ref).any()
+
+    # I7: positive scale invariance k in (0.01, 3.7, 100.0)
+    for k in (0.01, 3.7, 100.0):
+        scaled = apply_feature_preprocessing(df_hist * k, cfg)["f"].to_numpy(dtype=float)
+        np.testing.assert_allclose(scaled, ref, rtol=1e-9, atol=1e-9, equal_nan=True)
+        vs_scaled = preprocess_cs_matrix((base_d0 * k)[:, None], ["f"], cfg, default_method=mode)[:, 0]
+        np.testing.assert_allclose(vs_scaled, vs_ref, rtol=1e-9, atol=1e-9, equal_nan=True)
+
+    # I1: appending a future all-inf date never alters historical dates
+    idx_fut = pd.MultiIndex.from_product([[days[2]], stocks], names=["date", "stock_code"])
+    df_fut = pd.DataFrame({"f": np.where(np.arange(len(stocks)) % 2 == 0, np.inf, -np.inf)}, index=idx_fut)
+    full = apply_feature_preprocessing(pd.concat([df_hist, df_fut]), cfg)["f"]
+    np.testing.assert_allclose(full.loc[idx_hist].to_numpy(dtype=float), ref, rtol=0.0, atol=0.0, equal_nan=True)
+    assert full.loc[idx_fut].isna().all()
 
 
 if __name__ == '__main__':

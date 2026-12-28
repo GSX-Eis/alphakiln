@@ -382,28 +382,37 @@ def test_target_standardize_old_contract():
 
 @pytest.mark.parametrize("inf_val", [np.inf, -np.inf])
 def test_gauss_rank_nat_and_single_inf_parity(inf_val: float):
-    """CB-1 (I4/I5): gauss_rank fallback preserves NaT->NaN and single +/-inf->0.0 across float64/float32."""
-    d0, d1, d2 = pd.Timestamp("2025-01-02"), pd.Timestamp("2025-01-03"), pd.Timestamp("2025-01-04")
+    """CB-1 (I4/I5): gauss_rank maps NaT and +/-inf to NaN while preserving single finite value -> 0.0 across float64/float32/Float32."""
+    d0, d1, d2, d3 = (
+        pd.Timestamp("2025-01-02"),
+        pd.Timestamp("2025-01-03"),
+        pd.Timestamp("2025-01-04"),
+        pd.Timestamp("2025-01-05"),
+    )
     idx = pd.MultiIndex.from_arrays(
         [
-            [pd.NaT, pd.NaT, pd.NaT, d0, d0, d1, d1, d2, d2, d2],
-            ["S0", "S1", "S2", "S0", "S1", "S0", "S1", "S0", "S1", "S2"],
+            [pd.NaT, pd.NaT, pd.NaT, d0, d0, d1, d1, d2, d2, d2, d3, d3],
+            ["S0", "S1", "S2", "S0", "S1", "S0", "S1", "S0", "S1", "S2", "S0", "S1"],
         ],
         names=["datetime", "instrument"],
     )
-    vals = [1.5, inf_val, np.nan, inf_val, np.nan, np.nan, np.nan, 1.0, 3.0, 2.0]
+    vals = [1.5, inf_val, np.nan, inf_val, np.nan, np.nan, np.nan, 1.0, 3.0, 2.0, 1.5, np.nan]
     df64 = pd.DataFrame({"f": np.asarray(vals, dtype=np.float64)}, index=idx)
     df32 = pd.DataFrame({"f": np.asarray(vals, dtype=np.float32)}, index=idx)
+    df_f32 = pd.DataFrame({"f": pd.Series(vals, index=idx, dtype="Float32")}, index=idx)
 
     proc = PerFactorPreprocessor({"ALL": "gauss_rank"})
     expected = df64["f"].groupby(level="datetime", group_keys=False).transform(lambda s: proc._apply_mode(s, "gauss_rank"))
     got64 = proc(df64)["f"]
     got32 = proc(df32)["f"]
+    got_f32 = proc(df_f32)["f"]
 
     np.testing.assert_allclose(got64.to_numpy(), expected.to_numpy(), rtol=1e-10, atol=1e-10, equal_nan=True)
     np.testing.assert_allclose(got32.to_numpy(dtype=np.float64), expected.to_numpy(), rtol=1e-6, atol=1e-6, equal_nan=True)
+    np.testing.assert_allclose(got_f32.to_numpy(dtype=np.float64, na_value=np.nan), expected.to_numpy(), rtol=1e-6, atol=1e-6, equal_nan=True)
     assert got64.iloc[:3].isna().all()
-    assert got64.loc[(d0, "S0")] == 0.0 and np.isnan(got64.loc[(d0, "S1")])
+    assert np.isnan(got64.loc[(d0, "S0")]) and np.isnan(got64.loc[(d0, "S1")])
+    assert got64.loc[(d3, "S0")] == 0.0 and np.isnan(got64.loc[(d3, "S1")])
 
 
 if __name__ == '__main__':

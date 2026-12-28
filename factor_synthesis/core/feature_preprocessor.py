@@ -19,6 +19,8 @@ Updated: 2026-02-11 - Added cross_sectional_zscore (winsorize + zscore)
 from utils.strategy_kernel import (
     DEFAULT_TS_MAX_STALENESS,
     TIME_SERIES_METHODS,
+    _cast_float64_if_narrow,
+    _sanitize_nonfinite,
     preprocess_series,
     resolve_ts_max_staleness,
     time_series_standardize,
@@ -192,6 +194,11 @@ def _cut_edges_row(row: np.ndarray, row_edges: np.ndarray) -> np.ndarray:
     return (q_out / actual_bins) if actual_bins > 0.0 else np.empty(0, dtype=np.float64)
 
 
+def _sanitize_f64_frame(df: pd.DataFrame) -> pd.DataFrame:
+    arr = df.to_numpy(dtype=np.float64)
+    return pd.DataFrame(np.where(np.isfinite(arr), arr, np.nan), index=df.index, columns=df.columns) if np.isinf(arr).any() else df
+
+
 def _run_sorted_date_kernel(
     df: pd.DataFrame,
     fn,
@@ -202,6 +209,7 @@ def _run_sorted_date_kernel(
     """Sort rows by date key once, run fn(sub_sorted, starts, ends) -> array, restore order."""
     valid_key, order, starts, ends = _slice_date_spans(df.index.get_level_values(date_level))
     arr = df.to_numpy(dtype=np.float64)
+    arr = np.where(np.isfinite(arr), arr, np.nan)
     if not len(starts):
         out_empty = np.zeros_like(arr) if fillna_unmapped else np.full_like(arr, np.nan)
         return pd.DataFrame(out_empty, index=df.index, columns=df.columns)
@@ -224,7 +232,7 @@ def _run_sorted_date_kernel(
 def _binning_f64(df: pd.DataFrame, n_bins: int, min_samples: int) -> pd.DataFrame:
     """Vectorized float64 cross-sectional equal-frequency binning."""
     if n_bins == 1:
-        return df.groupby(level="date", sort=False).rank(pct=True)
+        return _sanitize_f64_frame(df).groupby(level="date", sort=False).rank(pct=True)
     qs_pct = np.linspace(0.0, 1.0, n_bins + 1) * 100.0
 
     def _kernel(sub_s: np.ndarray, starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
@@ -270,6 +278,11 @@ def _winsorize_zscore_f64(df: pd.DataFrame, percentile: float, min_samples: int)
     return _run_sorted_date_kernel(df, _kernel)
 
 
+def _fillna_zero_compat(s: pd.Series) -> pd.Series:
+    out = s.where(s.notna(), 0.0)
+    return out.infer_objects(copy=False) if out.dtype == object else out
+
+
 def _dispatch_native(
     data: _PandasObj, f64_fn, compat_fn, *, date_level: Union[str, int] = "date", fillna_zero: bool = False
 ) -> _PandasObj:
@@ -284,7 +297,7 @@ def _dispatch_native(
         parts = {c: f64_out[c] for f64_out in ([f64_fn(plain[f64_cols])] if f64_cols else []) for c in f64_cols}
         for c in compat_cols:
             col_out = plain[c].groupby(level=date_level, sort=False).transform(compat_fn)
-            parts[c] = col_out.fillna(0) if fillna_zero else col_out
+            parts[c] = _fillna_zero_compat(col_out) if fillna_zero else col_out
         return restore_pandas_attrs(pd.DataFrame({c: parts[c] for c in plain.columns}, index=plain.index), orig_attrs)
     if plain.dtype == np.float64:
         col_name = plain.name if plain.name is not None else "__val__"
@@ -292,12 +305,15 @@ def _dispatch_native(
         out_s.name = plain.name
         return restore_pandas_attrs(out_s, orig_attrs)
     out_compat = plain.groupby(level=date_level, sort=False).transform(compat_fn)
-    return restore_pandas_attrs(out_compat.fillna(0) if fillna_zero else out_compat, orig_attrs)
+    return restore_pandas_attrs(_fillna_zero_compat(out_compat) if fillna_zero else out_compat, orig_attrs)
 
 
 def _std_compat(s: pd.Series) -> pd.Series:
+    s = _sanitize_nonfinite(s)
+    s, restore_dtype = _cast_float64_if_narrow(s)
     diff, std = s - s.mean(), s.std()
-    return diff / std if pd.notna(std) and std > 1e-8 else diff
+    out = diff / std if pd.notna(std) and std > 1e-8 else diff
+    return out.astype(restore_dtype) if restore_dtype is not None else out
 
 
 def cross_sectional_standardize(df: pd.DataFrame) -> pd.DataFrame:
@@ -355,6 +371,7 @@ def cross_sectional_binning(
     require_single_market_db(data)
 
     def _bin_group(x: pd.Series) -> pd.Series:
+        x = _sanitize_nonfinite(x)
         n_valid = len(x.dropna())
         if n_valid < min_samples or n_valid < n_bins:
             return x.rank(pct=True)
