@@ -3949,7 +3949,7 @@ def test_nere3562_m2_chunked_memory_release_and_compact_remember(
     import gc
     import weakref
     from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
-    from utils.factor_core import bar_bridge
+    from utils.factor_core import bar_bridge, intraday_streaming
 
     base_db, days = native_5min_16d_db
     win_days = days[:9]
@@ -3962,10 +3962,29 @@ def test_nere3562_m2_chunked_memory_release_and_compact_remember(
     with _open_ro(base_db) as conn:
         slot = build_cn_equity_bars(conn, frequency="5min")
         fac = cls(None, f"m2_{streaming_mode}", win_days[0], win_days[-1], stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+        orig_read = bar_bridge._read_slot_bars
+        gate_generated: list[int] = []
+        gate_reads: list[int] = []
+        if streaming_mode == "two_stage":
+            orig_iter = intraday_streaming.iter_session_chunks
+
+            def _track_iter(*args, **kwargs):
+                for part in orig_iter(*args, **kwargs):
+                    gate_generated.append(len(part[1]))
+                    yield part
+
+            def _track_gate_read(*args, **kwargs):
+                gate_reads.append(len(gate_generated))
+                return orig_read(*args, **kwargs)
+
+            monkeypatch.setattr(intraday_streaming, "iter_session_chunks", _track_iter)
+            monkeypatch.setattr(bar_bridge, "_read_slot_bars", _track_gate_read)
         gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
         assert gate.ok
+        if streaming_mode == "two_stage":
+            assert gate_reads == [1, 2, 3] and gate_generated == [288, 288, 288]
+            monkeypatch.setattr(intraday_streaming, "iter_session_chunks", orig_iter)
 
-        orig_read = bar_bridge._read_slot_bars
         chunk_refs: list[weakref.ref] = []
         read_bytes: list[int] = []
         peak_live = [0]

@@ -4237,13 +4237,13 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
         k = keys_df[_BAR_KEYS].reset_index(drop=True); k.attrs = {}
         _record_compare(state, k.merge(lhs, on=_BAR_KEYS, how="left", validate="one_to_one"), k.merge(rhs, on=_BAR_KEYS, how="left", validate="one_to_one"), keys=_BAR_KEYS, cutoff=cutoff, check_type=ctype, reason=reason, rtol=rtol, atol=atol)
 
-    chunks = list(intraday_streaming.iter_session_chunks(clock, chunk_sessions))
+    n_chunks = (len(all_sessions) + chunk_sessions - 1) // chunk_sessions
     has_calc = type(factor).calculate_factor is not FactorBase.calculate_factor
     par_done = not has_calc
     sample_cap, probed_s, checked_unobs, checked_shock = max(3, min(len(all_sessions), n_truncations + 2)), set(), False, False
     stage1_psi, stage1_scale_obs, stage1_pit_cutoffs, prev_fac, prev_pool, prev_c_in = None, False, [], {}, None, None
 
-    for c_idx, (c_sessions, chunk_clock) in enumerate(chunks):
+    for c_idx, (c_sessions, chunk_clock) in enumerate(intraday_streaming.iter_session_chunks(clock, chunk_sessions)):
         cc = chunk_clock[_AVAILABLE].max()
         c_bars, c_raw, c_cals = bar_bridge._read_slot_bars(factor, execution=False, expected=chunk_clock, as_of=cc, adjust_signal=False)
         if getattr(c_bars, "attrs", {}).get(price_adjusted_attr) or getattr(c_raw, "attrs", {}).get(price_adjusted_attr):
@@ -4289,7 +4289,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                     checked_shock = True
 
         if f_cols and state["reason"] is None and pit_enabled and len(probed_s) < sample_cap:
-            cands = list(dict.fromkeys([*c_splits[:1], *c_pools[:1], *([c_sessions[0]] if c_idx == 0 else []), *([c_sessions[-1]] if c_idx in (len(chunks) // 2, len(chunks) - 1) else [])]))
+            cands = list(dict.fromkeys([*c_splits[:1], *c_pools[:1], *([c_sessions[0]] if c_idx == 0 else []), *([c_sessions[-1]] if c_idx in (n_chunks // 2, n_chunks - 1) else [])]))
             for s in cands:
                 if state["reason"] is not None or len(probed_s) >= sample_cap or s in probed_s: continue
                 single_in = c_in.loc[c_in["session_id"].astype(str).eq(s)].copy()
@@ -4330,7 +4330,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                     _cmp_keys(c_in.loc[~fut_m & c_in["observed"].astype(bool)], ref_out, _eval_bar_grid_factor_frame(factor, _shock_bar_rows(c_in, fut_m), bar_factor_frame=bar_factor_frame), tau_mid, "stage1_intraday_future_bar_probe", "lookahead_intraday_future_bar_leak")
             par_done = True; del ref_out
         prev_c_in = c_in if len(c_sessions) == 1 else None
-        del c_bars, c_raw, c_in, c_red
+        del c_bars, c_raw, c_in, c_red, chunk_clock
         if state["reason"] is not None:
             return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
 
