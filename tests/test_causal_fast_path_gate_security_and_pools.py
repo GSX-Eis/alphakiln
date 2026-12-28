@@ -2358,3 +2358,26 @@ def test_counterfactual_preserves_pre_window_membership() -> None:
             assert factor.get_stock_pool_for_date("2026-01-28") == [b]
             assert factor.get_stock_pool_for_date("2026-03-02") == []
         assert factor.stock_pools_by_period == pools
+
+
+def test_counterfactual_refs_preserve_array_metadata() -> None:
+    """NERE-3535 R2 P1: stripping attrs before concat preserves ndarray instrument_metadata on input and output."""
+    from backtest_and_analysis.evaluation.causal_gate import _augment_counterfactual_refs
+
+    a, b = "000001.XSHE", "000002.XSHE"
+    days = np.repeat(["2026-01-05", "2026-01-08", "2026-01-09"], 2)
+    grid = pd.DataFrame({
+        "session_id": days,
+        "timestamp_utc": pd.to_datetime(days, utc=True),
+        "instrument_id": [a, b] * 3,
+        "close": np.arange(1.0, 7.0),
+    })
+    grid.attrs["instrument_metadata"] = [{"instrument_id": a, "custom": np.array([1, 2])}]
+    future = days > "2026-01-08"
+    pool = np.array([True, True, False, True, True, True])
+    masked = grid["instrument_id"].eq(a).to_numpy()
+    keys = grid.loc[future & pool & ~masked, ["timestamp_utc", "instrument_id"]]
+    augmented, refs = _augment_counterfactual_refs(grid, keys, future, pool, masked)
+    assert len(refs) == 2
+    np.testing.assert_array_equal(augmented.attrs["instrument_metadata"][0]["custom"], [1, 2])
+    np.testing.assert_array_equal(grid.attrs["instrument_metadata"][0]["custom"], [1, 2])

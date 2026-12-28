@@ -577,6 +577,8 @@ def _augment_counterfactual_refs(
     base_rows = grid.loc[grid["instrument_id"].eq(base_inst)].copy()
     if base_rows.empty:
         return grid, ()
+    # Strip attrs from temporary inputs before concat: pandas dict equality fails on ndarray values.
+    base_rows.attrs = {}
     num_cols = [
         col for col in _numeric_feature_columns(base_rows)
         if not pd.api.types.is_bool_dtype(base_rows[col].dtype)
@@ -587,7 +589,9 @@ def _augment_counterfactual_refs(
         1.0 + 0.07 * np.sin(0.9 * idx + 0.5),
         1.0 + 0.13 * np.cos(0.7 * idx + 0.3),
     )
-    parts = [grid]
+    grid_clean = grid.copy(deep=False)
+    grid_clean.attrs = {}
+    parts = [grid_clean]
     ref_ids: list[str] = []
     for k in range(need):
         ref_id = f"__causal_probe_ref_{k}_{base_inst}"
@@ -595,6 +599,7 @@ def _augment_counterfactual_refs(
             ref_id = f"_{ref_id}"
         existing.add(ref_id)
         ref = base_rows.copy()
+        ref.attrs = {}
         ref["instrument_id"] = pd.Series(ref_id, index=ref.index, dtype=object)
         mult = curves[k]
         for col in num_cols:
@@ -670,6 +675,7 @@ def _run_dynamic_pool_isolation_probe(
         masked_grid = bar_bridge.mask_bar_grid_out_of_pool(grid, ~(sess_hit & ~pool_mask))
         iso_df = eval_masked_fn(masked_grid)
         in_keys = grid.loc[sess_hit & pool_mask, _BAR_KEYS]
+        in_keys.attrs = {}
         _record_compare(
             state,
             in_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
@@ -687,6 +693,7 @@ def _run_dynamic_pool_isolation_probe(
         inst_masked = grid["instrument_id"].isin(masked_ids).to_numpy()
         future_mask = future_sess & pool_mask & ~inst_masked
         future_keys = grid.loc[future_mask, _BAR_KEYS]
+        future_keys.attrs = {}
         if not future_keys.empty:
             future_full = future_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
             future_iso = future_keys.merge(iso_df, on=_BAR_KEYS, how="left", validate="one_to_one")
@@ -2778,9 +2785,16 @@ def _verify_slot_factor(
                 known = set(clock["instrument_id"])
                 extra = mg.loc[~mg["instrument_id"].isin(known), _BAR_KEYS]
                 if not extra.empty:
+                    extra.attrs = {}
                     ts_meta = clock.drop_duplicates(subset=["timestamp_utc"]).drop(columns=["instrument_id"])
+                    ts_meta.attrs = {}
                     extra_clk = extra.merge(ts_meta, on="timestamp_utc", how="left", validate="many_to_one")[clock.columns]
-                    eval_clk = pd.concat([clock, extra_clk], ignore_index=True)
+                    extra_clk.attrs = {}
+                    clk_clean = clock.copy(deep=False)
+                    clk_clean.attrs = {}
+                    eval_clk = pd.concat([clk_clean, extra_clk], ignore_index=True)
+                    if clock.attrs:
+                        eval_clk.attrs = dict(clock.attrs)
             return _build_slot_runner(
                 factor, candidate_mode=candidate_mode, bar_grid=True,
                 read_slot_bars=lambda *a, _b=bars_iso, _g=mg, _c=cals_iso, **kw: (_b, _g, _c),
