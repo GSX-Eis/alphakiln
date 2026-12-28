@@ -79,6 +79,30 @@ def json_to_stock_filters(
     return filters
 
 
+def _normalize_universe_id(raw_universe_id: Any, *, field_label: str) -> str | None:
+    if raw_universe_id is None:
+        return None
+    if isinstance(raw_universe_id, str) and raw_universe_id.strip():
+        return raw_universe_id.strip()
+    raise ConfigError(f"{field_label} must be a non-empty string")
+
+
+def resolve_optional_factor_id(config: Mapping[str, Any]) -> str | None:
+    """Resolve and validate an optional top-level or analysis_settings.factor_id."""
+    from utils.market_factor.schema import validate_factor_id
+
+    top_has = "factor_id" in config
+    settings = config.get("analysis_settings")
+    settings_has = isinstance(settings, Mapping) and "factor_id" in settings
+    top_val = validate_factor_id(config["factor_id"]) if top_has else None
+    settings_val = validate_factor_id(settings["factor_id"]) if settings_has else None
+    if top_has and settings_has and top_val != settings_val:
+        raise ValueError(
+            f"Conflicting factor_id between top-level ({top_val!r}) and analysis_settings ({settings_val!r})"
+        )
+    return settings_val if settings_has else top_val
+
+
 def create_pool_configs_from_json(json_config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Build enabled dynamic pool configurations with StockFilter objects."""
     if not isinstance(json_config, Mapping):
@@ -97,12 +121,17 @@ def create_pool_configs_from_json(json_config: Mapping[str, Any]) -> dict[str, d
             )
         if not enabled:
             continue
+        universe_id = _normalize_universe_id(
+            pool_config.get("universe_id"),
+            field_label=f"dynamic_pools.{pool_name}.universe_id",
+        )
         raw_filters = pool_config["filters"] if "filters" in pool_config else []
         stock_filters = json_to_stock_filters(
             raw_filters, field_label=f"dynamic_pools.{pool_name}.filters"
         )
         pool_configs[str(pool_name)] = {
             "description": pool_config.get("description", ""),
+            "universe_id": universe_id,
             "filters": stock_filters,
             "max_stocks": pool_config.get("max_stocks"),
             "sort_by": pool_config.get("sort_by"),

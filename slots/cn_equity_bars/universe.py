@@ -28,6 +28,22 @@ _INDUSTRY_FIELDS = frozenset({'sw_l1_code', 'sw_l1_name', 'sw_l2_code', 'sw_l2_n
 _HALT_FIELDS = frozenset({'paused', 'high_limit', 'low_limit', 'pre_close'})
 _VALUATION_FIELDS = EOD_SNAPSHOT_FIELDS - {'close'}
 _MASTER_OPT_FIELDS = frozenset({'exchange', 'board', 'security_type'})
+_CN_VENUE_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ('.XSHG', 'XSHG'),
+    ('.XSHE', 'XSHE'),
+    ('.XBEJ', 'XBEJ'),
+    ('.BJSE', 'XBEJ'),
+)
+
+
+def _infer_cn_venue(instrument_id: str) -> str | None:
+    if not isinstance(instrument_id, str):
+        return None
+    upper = instrument_id.strip().upper()
+    for suffix, venue in _CN_VENUE_SUFFIXES:
+        if upper.endswith(suffix):
+            return venue
+    return None
 
 
 @dataclass(frozen=True)
@@ -180,17 +196,23 @@ class CnEquityUniverse:
         if instrument_id in self._spec_cache:
             return self._spec_cache[instrument_id]
         defaults: dict[str, Any] = dict(asset_class='equity', currency='CNY', lot_size=100, contract_multiplier=1.0)
-        cols = require_native_table(self.connection, 'ref_security_master', required_columns=('instrument_id',))
-        rows = self.connection.execute('SELECT * FROM main.ref_security_master WHERE instrument_id=?', [instrument_id]).fetchdf()
-        if len(rows) > 1:
-            raise ValueError(f'Duplicate ref_security_master rows for {instrument_id!r}')
-        if not rows.empty:
-            row = rows.iloc[0]
-            for src, dst in (('list_date', 'listing_date'), ('delist_date', 'delisting_date')):
-                if src in cols and pd.notna(row[src]):
-                    defaults[dst] = pd.Timestamp(row[src]).date()
-            if 'exchange' in cols and pd.notna(row['exchange']) and str(row['exchange']).strip():
-                defaults['venue'] = str(row['exchange']).strip()
+        try:
+            cols = require_native_table(self.connection, 'ref_security_master', required_columns=('instrument_id',))
+        except MissingNativeFieldError as exc:
+            if exc.reason != 'table_missing':
+                raise
+            defaults['venue'] = _infer_cn_venue(instrument_id)
+        else:
+            rows = self.connection.execute('SELECT * FROM main.ref_security_master WHERE instrument_id=?', [instrument_id]).fetchdf()
+            if len(rows) > 1:
+                raise ValueError(f'Duplicate ref_security_master rows for {instrument_id!r}')
+            if not rows.empty:
+                row = rows.iloc[0]
+                for src, dst in (('list_date', 'listing_date'), ('delist_date', 'delisting_date')):
+                    if src in cols and pd.notna(row[src]):
+                        defaults[dst] = pd.Timestamp(row[src]).date()
+                if 'exchange' in cols and pd.notna(row['exchange']) and str(row['exchange']).strip():
+                    defaults['venue'] = str(row['exchange']).strip()
         spec = InstrumentSpec(instrument_id=instrument_id, **defaults)
         self._spec_cache[instrument_id] = spec
         return spec

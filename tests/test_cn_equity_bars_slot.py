@@ -2392,3 +2392,124 @@ def test_cb1_5min_halted_placeholder_works_through_factor_and_causal_gate(
     assert len(halted_raw) == 48
     assert (~halted_raw['observed'].astype(bool)).all()
     assert halted_raw[['open', 'high', 'low', 'close', 'volume', 'money', 'pre_close', 'high_limit', 'low_limit']].isna().all().all()
+
+
+# ---------------------------------------------------------------------------
+# NERE-3519: SF-1 & SF-2 missing ref_security_master default spec & fail-closed
+# ---------------------------------------------------------------------------
+def test_sf1_missing_ref_security_master_default_spec_factor_and_causal_gate(
+    base_mini_db: Path, base_calendar, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import inspect
+    import json
+    from examples.cn_equity_bars import NativeDailyMomentumFactor
+    from tools.agent_harness.cli import main as harness_main
+
+    db = _clone_db(base_mini_db, tmp_path / 'no_master.duckdb', ('DROP TABLE main.ref_security_master', []))
+    cfg_1d = load_slot_config(CFG_DIR / 'slots' / '01_daily.yaml')
+    with _open_ro(db) as conn:
+        slot = build_slot_from_config(cfg_1d, connection=conn)
+        for code, expected_venue in (
+            ('000001.XSHE', 'XSHE'),
+            ('600519.XSHG', 'XSHG'),
+            ('430047.XBEJ', 'XBEJ'),
+            ('830799.BJSE', 'XBEJ'),
+            ('OTHER', None),
+        ):
+            spec = slot.universe.instrument_spec(code)
+            assert (spec.instrument_id, spec.asset_class, spec.currency, spec.lot_size, spec.contract_multiplier, spec.venue) == (
+                code, 'equity', 'CNY', 100, 1.0, expected_venue
+            )
+            assert spec.listing_date is None and spec.delisting_date is None
+
+        pools = slot.universe.resolve_period_pools(
+            '2026-01-05', '2026-01-16', universe_id='000300.XSHG', filters=[],
+            schedule={'unit': 'week', 'session': 1, 'boundary': 'query_window', 'include_previous': False},
+        )
+        assert pools and all(members == ['000001.XSHE', '600000.XSHG'] for members in pools.values())
+
+        fac = NativeDailyMomentumFactor(
+            None, 'mom_no_master', '2026-01-05', '2026-01-16',
+            stock_pool=['000001.XSHE', '600000.XSHG'], slot=slot,
+            data_frequency='1d', output_frequency='1d', analysis_mode='cross_sectional',
+        )
+        try:
+            vals = fac.get_factor_values(force_recalculate=True)
+        finally:
+            fac.close()
+        assert not vals.empty and np.isfinite(vals.to_numpy(dtype=float)).any()
+
+    factor_src = Path(inspect.getsourcefile(NativeDailyMomentumFactor)).resolve()
+    rc = harness_main([
+        'verify-factor-causality', '--factor', str(factor_src),
+        '--slot', str(CFG_DIR / 'slots' / '01_daily.yaml'), '--slot-db', str(db),
+        '--instruments', '000001.XSHE,600000.XSHG',
+        '--start-date', '2026-01-05', '--end-date', '2026-01-16',
+        '--no-cache', '--analysis-mode', 'cross_sectional',
+        '--n-truncations', '2', '--n-pit-samples', '1', '--on-failure', 'reject', '--seed', '12',
+        '--output-root', str(tmp_path / 'gate_out'),
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    payload = json.loads(captured.out)
+    assert payload['ok'] is True and payload['exit_code'] == 0
+
+
+@pytest.mark.parametrize('case', ['missing_col', 'duplicate_row', 'resolve_all_a_no_table'])
+def test_sf2_ref_security_master_fail_closed_preserved(
+    base_mini_db: Path, base_calendar, tmp_path: Path, case: str,
+) -> None:
+    if case == 'missing_col':
+        db = _clone_db(base_mini_db, tmp_path / 'bad_col.duckdb', ('ALTER TABLE main.ref_security_master DROP COLUMN instrument_id', []))
+        with _open_ro(db) as conn:
+            slot = build_cn_equity_bars(conn, calendar=base_calendar)
+            with pytest.raises(MissingNativeFieldError, match='columns_missing:instrument_id'):
+                slot.universe.instrument_spec('000001.XSHE')
+    elif case == 'duplicate_row':
+        db = _clone_db(
+            base_mini_db, tmp_path / 'dup_row.duckdb',
+            ("INSERT INTO main.ref_security_master SELECT * FROM main.ref_security_master WHERE instrument_id='000001.XSHE'", []),
+        )
+        with _open_ro(db) as conn:
+            slot = build_cn_equity_bars(conn, calendar=base_calendar)
+            with pytest.raises(ValueError, match='Duplicate ref_security_master'):
+                slot.universe.instrument_spec('000001.XSHE')
+    else:
+        db = _clone_db(base_mini_db, tmp_path / 'no_master_u.duckdb', ('DROP TABLE main.ref_security_master', []))
+        with _open_ro(db) as conn:
+            slot = build_cn_equity_bars(conn, calendar=base_calendar)
+            with pytest.raises(MissingNativeFieldError, match='table_missing'):
+                slot.universe.resolve_universe('all_a', as_of_utc=_utc_dt(date(2026, 1, 9), 1, 30))
+
+
+def test_configured_index_pool_reentry() -> None:
+    """NERE-3519 R1 P1-2 (I4): configured named index pool exit and re-entry without ref_security_master."""
+    from types import SimpleNamespace
+    from backtest_and_analysis.analysis_runner.batch_workers import (
+        _precalculate_dynamic_pools, parse_dynamic_pool_config,
+    )
+    from slots.cn_equity_bars.universe import CnEquityUniverse
+    from utils.config import create_pool_configs_from_json
+    from utils.session_calendar import SessionCalendar
+
+    start, end = "2026-01-05", "2026-01-23"
+    cal = SessionCalendar.from_verified_sessions(
+        pd.bdate_range(start, end), start, end, calendar_id="XSHG", template_calendar="XSHG",
+    )
+    a, b = "000001.XSHE", "600000.XSHG"
+    expected = {"2026-01-07": [a, b], "2026-01-14": [b], "2026-01-21": [a, b]}
+    raw = {"dynamic_pools": {"alias": {"universe_id": " 000300.XSHG ", "rebalance_schedule": "weekly"}}}
+    pools = parse_dynamic_pool_config({"dynamic_pools": create_pool_configs_from_json(raw)})
+    with duckdb.connect(":memory:") as conn:
+        conn.execute("CREATE TABLE index_constituents_daily (index_code VARCHAR, instrument_id VARCHAR, trade_date DATE)")
+        conn.executemany(
+            "INSERT INTO index_constituents_daily VALUES ('000300.XSHG', ?, ?)",
+            [(member, day) for day, members in expected.items() for member in members],
+        )
+        slot = SimpleNamespace(
+            market_db_profile=None,
+            bar_feed=SimpleNamespace(provider_kind="cn_equity_bars"),
+            universe=CnEquityUniverse(conn, cal),
+        )
+        cfg = {"_slot": slot, "start_date": start, "end_date": end}
+        assert _precalculate_dynamic_pools(cfg, pools) == {"alias": expected}

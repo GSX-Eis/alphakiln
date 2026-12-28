@@ -1340,3 +1340,52 @@ def test_resolve_effective_analysis_config_isolates_implicit_results_db(tmp_path
 
     monkeypatch.setattr(harness_runner, "REPO_ROOT", site_dir)
     assert resolve_effective_analysis_config(None)["results_duckdb_path"] == expected_ext
+
+
+@pytest.mark.parametrize(
+    "raw_cfg,expected_id",
+    [
+        ({"factor_id": "synthetic_alpha_factor"}, "synthetic_alpha_factor"),
+        ({"analysis_settings": {"factor_id": "synthetic_alpha_factor"}}, "synthetic_alpha_factor"),
+        ({"database": {"duckdb_path": "x.duckdb"}, "factor_id": "top_factor_1"}, "top_factor_1"),
+        (
+            {"database": {"duckdb_path": "x.duckdb"}, "analysis_settings": {"factor_id": "nested_factor_1"}},
+            "nested_factor_1",
+        ),
+        (
+            {"factor_id": "same_id", "analysis_settings": {"factor_id": "same_id"}},
+            "same_id",
+        ),
+        ({}, None),
+    ],
+)
+def test_resolve_effective_analysis_config_factor_id_passthrough(raw_cfg, expected_id):
+    from tools.agent_harness.result_content import resolve_effective_analysis_config
+
+    resolved = resolve_effective_analysis_config(raw_cfg, default_config={})
+    if expected_id is None:
+        assert "factor_id" not in resolved
+    else:
+        assert resolved["factor_id"] == expected_id
+
+
+@pytest.mark.parametrize(
+    "bad_cfg",
+    [
+        {"factor_id": ""},
+        {"factor_id": "bad id"},
+        {"factor_id": " lead"},
+        {"factor_id": 123},
+        {"factor_id": None},
+        {"factor_id": "../escape"},
+        {"analysis_settings": {"factor_id": ""}},
+        {"analysis_settings": {"factor_id": "bad\tid"}},
+        {"database": {"duckdb_path": "x.duckdb"}, "analysis_settings": {"factor_id": None}},
+        {"factor_id": "alpha_1", "analysis_settings": {"factor_id": "alpha_2"}},
+    ],
+)
+def test_resolve_effective_analysis_config_rejects_invalid_factor_id(bad_cfg):
+    from tools.agent_harness.result_content import resolve_effective_analysis_config
+
+    with pytest.raises(ValueError, match="factor_id"):
+        resolve_effective_analysis_config(bad_cfg, default_config={})
