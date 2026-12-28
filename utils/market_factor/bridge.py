@@ -82,7 +82,8 @@ def _wide_values(
         id_vars="date", var_name="instrument_id", value_name="factor_value",
     )
     calendars = {
-        inst: getattr(factor, "market_calendars", {}).get(inst, factor.slot.calendar) for inst in panel.columns
+        inst: (getattr(factor, "market_calendars", None) or {}).get(inst, factor.slot.calendar)
+        for inst in panel.columns
     }
     if bar_grid is not None and dates.tz is not None:
         grid = bar_grid[["timestamp_utc", "instrument_id", "session_id"]].assign(
@@ -244,6 +245,31 @@ def _build_ids(
     return builds
 
 
+_BAR_GRID_REQUIRED_COLUMNS: tuple[str, ...] = ("timestamp_utc", "instrument_id", "session_id")
+
+
+def _validate_explicit_bar_grid(bar_grid: pd.DataFrame) -> pd.DataFrame:
+    if not isinstance(bar_grid, pd.DataFrame):
+        raise TypeError("bar_grid must be a pandas DataFrame")
+    if not bar_grid.columns.is_unique:
+        raise ValueError("bar_grid columns must be unique")
+    missing = [col for col in _BAR_GRID_REQUIRED_COLUMNS if col not in bar_grid.columns]
+    if missing:
+        raise ValueError(f"bar_grid is missing required columns: {missing}")
+    if bar_grid.empty:
+        raise ValueError("bar_grid must not be empty")
+    ts = bar_grid["timestamp_utc"]
+    if not isinstance(ts.dtype, pd.DatetimeTZDtype) or str(ts.dt.tz) not in ("UTC", "Etc/UTC"):
+        raise ValueError("bar_grid timestamp_utc must be timezone-aware UTC datetime64")
+    if ts.isna().any():
+        raise ValueError("bar_grid timestamp_utc must not contain NaT")
+    if bar_grid["instrument_id"].isna().any() or bar_grid["session_id"].isna().any():
+        raise ValueError("bar_grid instrument_id and session_id must not contain nulls")
+    if ts.dtype.unit != "ns":
+        return bar_grid.assign(timestamp_utc=pd.to_datetime(ts, utc=True).dt.as_unit("ns"))
+    return bar_grid
+
+
 def save_factor_values(
     factor: FactorBase,
     store: MarketFactorValueStore,
@@ -255,6 +281,7 @@ def save_factor_values(
     source_build_ids: str | Mapping | None = None,
     identity_scope: str = "exact",
     batch_id: str | None = None,
+    bar_grid: pd.DataFrame | None = None,
 ) -> FactorWriteReceipt:
     """Append calculated or precomputed values, with per-Slot identity and provenance."""
     from utils.contracts.factor_bridge import incomplete_bar_keys, mask_incomplete_bars
@@ -264,6 +291,7 @@ def save_factor_values(
         raise TypeError("store must be a MarketFactorValueStore")
     if identity_scope not in ("exact", "incremental"):
         raise ValueError("identity_scope must be 'exact' or 'incremental'")
+    validated_bar_grid = _validate_explicit_bar_grid(bar_grid) if bar_grid is not None else None
 
     slot = factor.slot
     feed = slot.bar_feed
@@ -288,11 +316,13 @@ def save_factor_values(
             and panel.index.equals(panel.index.normalize())):
         output_frequency = Frequency.parse("1d")
 
-    bar_grid = None
+    resolved_bar_grid: pd.DataFrame | None = None
     if bar_output:
-        bar_grid = getattr(factor, "market_bar_grid", None)
-        if bar_grid is None:
-            bar_grid = factor._fetch_market_bars()
+        resolved_bar_grid = validated_bar_grid
+        if resolved_bar_grid is None:
+            resolved_bar_grid = getattr(factor, "market_bar_grid", None)
+        if resolved_bar_grid is None:
+            resolved_bar_grid = factor._fetch_market_bars()
 
     slot = factor.slot
     feed = slot.bar_feed
@@ -315,11 +345,13 @@ def save_factor_values(
         strategy = "session"
     values, calendars = _wide_values(
         factor, panel, output_frequency, "session" if output_frequency.kind == "session" else strategy,
-        bar_grid=bar_grid,
+        bar_grid=resolved_bar_grid,
     )
-    if bar_grid is not None:
+    if resolved_bar_grid is not None:
         incomplete = panel.attrs.get("incomplete_bar_keys")
-        values = mask_incomplete_bars(values, incomplete if incomplete is not None else incomplete_bar_keys(bar_grid))
+        values = mask_incomplete_bars(
+            values, incomplete if incomplete is not None else incomplete_bar_keys(resolved_bar_grid),
+        )
 
     slots_hash = slot.slot_config_hash or factor.slot_config_hash
     if slots_hash is None:

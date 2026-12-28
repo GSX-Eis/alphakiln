@@ -1917,3 +1917,514 @@ def test_write_factor_values_duckdb_table_missing_calendar_bounds_f4(
         json.loads(ok_payload["metrics"]["identity_record"]["identity_payload_json"])["calendar_hash"]
         == expected_cal.calendar_hash
     )
+
+
+def _make_multimonth_daily_batch(
+    start_date: str,
+    end_date: str,
+    *,
+    instruments: tuple[str, ...] = ("000001.XSHE", "000002.XSHE", "600000.XSHG"),
+    factor_id: str = "alpha_monthly",
+    batch_id: str = "batch-monthly-001",
+    seed: int = 2026,
+) -> tuple[pd.DataFrame, dict, SessionCalendar]:
+    cal = SessionCalendar("XSHG", start_date, end_date, rth_reference_calendar="XSHG")
+    grid = cal.bar_grid("1d", view="ETH", bucket_strategy="session")
+    now_ts = pd.Timestamp("2026-06-01T00:00:00Z")
+    fhash, payload = compute_factor_identity_hash(
+        factor_id=factor_id,
+        factor_class="tests.SyntheticMonthlyFactor",
+        source_sha256="c" * 64,
+        params={"window": 10},
+        frequency="1d",
+        session_view="ETH",
+        analysis_mode="cross_sectional",
+        bucket_strategy="session",
+        calendar_hash=cal.calendar_hash,
+        source_build_id="build-monthly-1",
+        code_version="cv-monthly-1",
+    )
+    id_rec = build_identity_record(
+        factor_identity_hash=fhash,
+        payload=payload,
+        code_version_source="explicit",
+        created_at=now_ts.isoformat(),
+    )
+    rng = np.random.default_rng(seed)
+    n_sessions = len(grid)
+    frames = []
+    for inst in instruments:
+        frames.append(
+            pd.DataFrame(
+                {
+                    "factor_id": factor_id,
+                    "factor_identity_hash": fhash,
+                    "frequency": "1d",
+                    "session_view": "ETH",
+                    "instrument_id": inst,
+                    "timestamp_utc": grid["timestamp_utc"],
+                    "session_id": grid["session_id"],
+                    "factor_value": rng.normal(0.0, 1.0, size=n_sessions),
+                    "source_build_id": "build-monthly-1",
+                    "calendar_hash": cal.calendar_hash,
+                    "code_version": "cv-monthly-1",
+                    "created_at": now_ts,
+                    "batch_id": batch_id,
+                }
+            )
+        )
+    df = pd.concat(frames, ignore_index=True)
+    df["timestamp_utc"] = pd.to_datetime(df["timestamp_utc"], utc=True).dt.as_unit("ns")
+    df["created_at"] = pd.to_datetime(df["created_at"], utc=True).dt.as_unit("ns")
+    return df, id_rec, cal
+
+
+def test_writer_monthly_chunked_differential_parity_w1(tmp_path: Path) -> None:
+    """W1 (NERE-3540): monthly chunked Arrow write matches legacy full-table take() across months/NaN/signed-zero."""
+    from backtest_and_analysis.evaluation.acceptance_binding import compute_canonical_data_sha256
+    from utils.market_factor.schema import DEFAULT_ROW_GROUP_SIZE, _EPOCH_NS_COLUMNS
+
+    df, id_rec, cal = _make_multimonth_daily_batch("2025-11-26", "2026-02-06")
+    alt_nan = np.array([0x7FF8000000000042], dtype=np.uint64).view(np.float64)[0]
+    df.loc[0, "factor_value"] = np.nan
+    df.loc[1, "factor_value"] = alt_nan
+    df.loc[2, "factor_value"] = -0.0
+    df.loc[3, "factor_value"] = +0.0
+    unsorted_df = df.sample(frac=1.0, random_state=7).reset_index(drop=True)
+
+    store_new = MarketFactorValueStore(tmp_path / "new_store")
+    receipt_new = store_new.append_factor_values(unsorted_df, identity_record=id_rec, calendar=cal)
+    assert receipt_new.inserted == len(df)
+    assert receipt_new.skipped == 0
+
+    # Build an independent reference store using the legacy full-table Arrow conversion + take(row_idx).
+    store_ref = MarketFactorValueStore(tmp_path / "ref_store")
+    store_ref.parquet_root.mkdir(parents=True, exist_ok=True)
+    ref_sorted = (
+        unsorted_df.assign(factor_value=canonical_float_bits(unsorted_df["factor_value"]).view(np.float64))
+        .sort_values(["factor_identity_hash", "instrument_id", "timestamp_utc"], kind="mergesort")
+        .reset_index(drop=True)
+    )
+    ref_sorted["year_month"] = ref_sorted["session_id"].str.slice(0, 7)
+    full_table = pa.Table.from_pandas(
+        ref_sorted.loc[:, list(LEAF_COLUMNS)], schema=LEAF_ARROW_SCHEMA, preserve_index=False,
+    )
+    for name, epoch_col in _EPOCH_NS_COLUMNS.items():
+        full_table = full_table.append_column(epoch_col, full_table[name].cast(pa.int64()))
+
+    ref_shards_meta = []
+    ref_tables_by_ym: dict[str, pa.Table] = {}
+    for ym, row_idx in ref_sorted.groupby("year_month", sort=True).indices.items():
+        rel = Path(f"factor_id={receipt_new.factor_id}") / "frequency=1d" / f"year_month={ym}" / f"part-ref-{ym}.parquet"
+        dest = store_ref.parquet_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shard_table = full_table.take(row_idx)
+        pq.write_table(shard_table, str(dest), compression="zstd", row_group_size=DEFAULT_ROW_GROUP_SIZE)
+        ref_tables_by_ym[str(ym)] = pq.read_table(dest)
+        part_ts = ref_sorted["timestamp_utc"].array.asi8[row_idx]
+        uniq_sids, counts = np.unique(ref_sorted["session_id"].to_numpy(copy=False)[row_idx], return_counts=True)
+        ref_shards_meta.append(
+            {
+                "year_month": str(ym),
+                "part_path": str(rel),
+                "row_count": int(len(row_idx)),
+                "has_epoch_ns": True,
+                "sessions": {str(k): int(v) for k, v in zip(uniq_sids, counts)},
+                "min_timestamp_ns": int(part_ts.min()),
+                "max_timestamp_ns": int(part_ts.max()),
+            }
+        )
+    store_ref.identities_path.write_text(json.dumps(id_rec, sort_keys=True) + "\n", encoding="utf-8")
+    store_ref.batches_path.write_text(
+        json.dumps(
+            {
+                "record_type": "batch",
+                "status": "committed",
+                "batch_id": receipt_new.batch_id,
+                "factor_id": receipt_new.factor_id,
+                "factor_identity_hash": receipt_new.factor_identity_hash,
+                "slot_id": id_rec["slot_id"],
+                "frequency": "1d",
+                "session_view": "ETH",
+                "row_count": len(ref_sorted),
+                "created_at": receipt_new.created_at,
+                "shards": ref_shards_meta,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    expected_yms = ["2025-11", "2025-12", "2026-01", "2026-02"]
+    new_batch_rec = json.loads(store_new.batches_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert [s["year_month"] for s in new_batch_rec["shards"]] == expected_yms
+    for new_shard, ref_shard in zip(new_batch_rec["shards"], ref_shards_meta):
+        ym = new_shard["year_month"]
+        assert new_shard["row_count"] == ref_shard["row_count"]
+        assert new_shard["sessions"] == ref_shard["sessions"]
+        assert new_shard["min_timestamp_ns"] == ref_shard["min_timestamp_ns"]
+        assert new_shard["max_timestamp_ns"] == ref_shard["max_timestamp_ns"]
+        assert new_shard["has_epoch_ns"] is True
+        new_table = pq.read_table(store_new.parquet_root / new_shard["part_path"])
+        ref_table = ref_tables_by_ym[ym]
+        assert new_table.column_names == ref_table.column_names
+        assert new_table.schema.types == ref_table.schema.types
+        new_pdf = new_table.to_pandas()
+        ref_pdf = ref_table.to_pandas()
+        assert np.array_equal(canonical_float_bits(new_pdf["factor_value"]), canonical_float_bits(ref_pdf["factor_value"]))
+        pd.testing.assert_frame_equal(new_pdf, ref_pdf, check_exact=True)
+
+    new_read = store_new.read_factor_values(factor_identity_hash=receipt_new.factor_identity_hash)
+    ref_read = store_ref.read_factor_values(factor_identity_hash=receipt_new.factor_identity_hash)
+    pd.testing.assert_frame_equal(new_read, ref_read, check_exact=True)
+    assert np.array_equal(canonical_float_bits(new_read["factor_value"]), canonical_float_bits(ref_read["factor_value"]))
+    assert store_new.verify_store()["ok"] is True
+    assert store_ref.verify_store()["ok"] is True
+
+    expected_grid = ref_sorted[["instrument_id", "timestamp_utc"]]
+    sha_new = compute_canonical_data_sha256(
+        store_new, factor_id=receipt_new.factor_id, factor_identity_hash=receipt_new.factor_identity_hash,
+        expected_grid=expected_grid, batch_ids=[receipt_new.batch_id],
+    )
+    sha_ref = compute_canonical_data_sha256(
+        store_ref, factor_id=receipt_new.factor_id, factor_identity_hash=receipt_new.factor_identity_hash,
+        expected_grid=expected_grid, batch_ids=[receipt_new.batch_id],
+    )
+    assert sha_new == sha_ref
+
+
+def test_writer_monthly_chunked_idempotency_conflict_and_rollback_w2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W2 (NERE-3540): multi-month idempotency, conflict detection, and mid-write failure rollback."""
+    from utils.market_factor import writer as market_factor_writer
+
+    df_all, id_rec, cal = _make_multimonth_daily_batch("2025-12-25", "2026-03-05", batch_id="w2-init")
+    df_3m = df_all.loc[df_all["session_id"] < "2026-03-01"].copy()
+    df_3m.loc[df_3m.index[0], "factor_value"] = -0.0
+
+    store = MarketFactorValueStore(tmp_path / "w2_store")
+    r1 = store.append_factor_values(df_3m, identity_record=id_rec, calendar=cal)
+    assert r1.inserted == len(df_3m) and r1.skipped == 0 and len(r1.shards_written) == 3
+
+    # 1) Exact idempotency (with -0.0 -> +0.0) and partial-overlap incremental append.
+    replay = df_3m.copy()
+    replay.loc[replay.index[0], "factor_value"] = +0.0
+    replay["batch_id"] = "w2-replay"
+    r2 = store.append_factor_values(replay, identity_record=id_rec, calendar=cal)
+    assert r2.inserted == 0 and r2.skipped == len(df_3m) and r2.shards_written == ()
+
+    # 2) Same-key value mutation raises FactorValueConflictError without writing shards.
+    conflict_df = df_3m.copy()
+    mid_idx = conflict_df.loc[conflict_df["session_id"].str.startswith("2026-01")].index[0]
+    conflict_df.loc[mid_idx, "factor_value"] = float(np.nextafter(conflict_df.loc[mid_idx, "factor_value"], np.inf))
+    conflict_df["batch_id"] = "w2-conflict"
+    shards_before_conflict = sorted(store.parquet_root.rglob("*.parquet"))
+    with pytest.raises(FactorValueConflictError) as exc_info:
+        store.append_factor_values(conflict_df, identity_record=id_rec, calendar=cal)
+    assert exc_info.value.conflict_count == 1
+    assert sorted(store.parquet_root.rglob("*.parquet")) == shards_before_conflict
+
+    # 3) Mid-batch shard failure on month 2 rolls back month 1 replaced shard, clears staging, keeps ledger clean.
+    fail_store = MarketFactorValueStore(tmp_path / "w2_fail_store")
+    real_write_table = market_factor_writer.pq.write_table
+    call_count = {"n": 0}
+
+    def fail_on_second_month(table, where, *args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise OSError("simulated disk error on month 2")
+        return real_write_table(table, where, *args, **kwargs)
+
+    monkeypatch.setattr(market_factor_writer.pq, "write_table", fail_on_second_month)
+    with pytest.raises(OSError, match="simulated disk error on month 2"):
+        fail_store.append_factor_values(df_3m, identity_record=id_rec, calendar=cal)
+
+    assert call_count["n"] == 2
+    assert list(fail_store.parquet_root.rglob("*.parquet")) == []
+    assert [p for p in fail_store.root.iterdir() if p.name.startswith(".staging")] == []
+    assert not fail_store.batches_path.exists() or fail_store.batches_path.read_text(encoding="utf-8") == ""
+    assert not fail_store.identities_path.exists() or fail_store.identities_path.read_text(encoding="utf-8") == ""
+    assert fail_store.verify_store()["ok"] is True
+
+
+@pytest.fixture(scope="module")
+def _b1_bar_grid_fixture(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, SessionCalendar, str, pd.DataFrame, pd.DataFrame]:
+    db_path = tmp_path_factory.mktemp("b1_shared") / "b1_native.duckdb"
+    cal, inst = _build_derived_factor_db(db_path, with_build=False)
+    seed_factor = _MinuteMeanFactor(
+        None,
+        "minute_mean_b1",
+        "2026-01-05",
+        "2026-01-05",
+        stock_pool=[inst],
+        duckdb_path=str(db_path),
+        data_frequency="5min",
+        analysis_mode="time_series",
+        session_view="ETH",
+        data_version="v1",
+        session_calendar=cal,
+    )
+    panel_orig = seed_factor.get_factor_values(force_recalculate=True)
+    explicit_grid = seed_factor.market_bar_grid.copy()
+    return db_path, cal, inst, panel_orig, explicit_grid
+
+
+@pytest.mark.parametrize("strip_incomplete_attr", [False, True])
+def test_save_factor_values_explicit_bar_grid_avoids_fetch_b1(
+    tmp_path: Path,
+    _b1_bar_grid_fixture: tuple[Path, SessionCalendar, str, pd.DataFrame, pd.DataFrame],
+    monkeypatch: pytest.MonkeyPatch,
+    strip_incomplete_attr: bool,
+) -> None:
+    """B1 (NERE-3540): explicit bar_grid bypasses _fetch_market_bars and matches market_bar_grid masking row-for-row."""
+    from utils.contracts.factor_bridge import incomplete_bar_keys
+    from utils.market_factor import save_factor_values
+
+    db_path, cal, inst, panel_orig, base_grid = _b1_bar_grid_fixture
+
+    def _make_factor() -> _MinuteMeanFactor:
+        return _MinuteMeanFactor(
+            None,
+            "minute_mean_b1",
+            "2026-01-05",
+            "2026-01-05",
+            stock_pool=[inst],
+            duckdb_path=str(db_path),
+            data_frequency="5min",
+            analysis_mode="time_series",
+            session_view="ETH",
+            data_version="v1",
+            session_calendar=cal,
+        )
+
+    explicit_grid = base_grid.copy()
+    # Mark two bars incomplete in the bar_grid to verify incomplete_bar_keys masking parity.
+    explicit_grid["is_complete"] = True
+    incomplete_rows = explicit_grid.index[[4, 12]]
+    explicit_grid.loc[incomplete_rows, "is_complete"] = False
+    incomplete_timestamps = set(explicit_grid.loc[incomplete_rows, "timestamp_utc"].tolist())
+
+    panel = panel_orig.copy()
+    panel.attrs = dict(panel_orig.attrs)
+    if strip_incomplete_attr:
+        panel.attrs.pop("incomplete_bar_keys", None)
+    else:
+        panel.attrs["incomplete_bar_keys"] = incomplete_bar_keys(explicit_grid)
+
+    factor_ref = _make_factor()
+    factor_ref.market_bar_grid = explicit_grid
+    store_ref = MarketFactorValueStore(tmp_path / "store_ref")
+    receipt_ref = save_factor_values(factor_ref, store_ref, factor_values=panel)
+
+    # Fresh factor with market_bar_grid=None and market_calendars=None must never call _fetch_market_bars().
+    factor_explicit = _make_factor()
+    factor_explicit.market_bar_grid = None
+    factor_explicit.market_calendars = None
+    fetch_calls = {"n": 0}
+
+    def _forbid_fetch() -> pd.DataFrame:
+        fetch_calls["n"] += 1
+        raise AssertionError("_fetch_market_bars must not be called when explicit bar_grid is passed")
+
+    monkeypatch.setattr(factor_explicit, "_fetch_market_bars", _forbid_fetch)
+    store_explicit = MarketFactorValueStore(tmp_path / "store_explicit")
+    # Also verify non-ns UTC precision (us) is normalized cleanly without losing masking parity.
+    grid_us = explicit_grid.assign(timestamp_utc=explicit_grid["timestamp_utc"].dt.as_unit("us"))
+    receipt_explicit = save_factor_values(
+        factor_explicit, store_explicit, factor_values=panel, bar_grid=grid_us,
+    )
+
+    assert fetch_calls["n"] == 0
+    assert receipt_explicit.factor_identity_hash == receipt_ref.factor_identity_hash
+    assert receipt_explicit.inserted == receipt_ref.inserted
+
+    df_ref = store_ref.read_factor_values(factor_identity_hash=receipt_ref.factor_identity_hash)
+    df_exp = store_explicit.read_factor_values(factor_identity_hash=receipt_explicit.factor_identity_hash)
+    assert np.array_equal(canonical_float_bits(df_exp["factor_value"]), canonical_float_bits(df_ref["factor_value"]))
+    pd.testing.assert_frame_equal(
+        df_exp.drop(columns=["created_at", "batch_id"]),
+        df_ref.drop(columns=["created_at", "batch_id"]),
+        check_exact=True,
+    )
+    masked_vals = df_exp.loc[df_exp["timestamp_utc"].isin(incomplete_timestamps), "factor_value"]
+    assert len(masked_vals) == len(incomplete_timestamps) and masked_vals.isna().all()
+    assert df_exp.loc[~df_exp["timestamp_utc"].isin(incomplete_timestamps), "factor_value"].notna().sum() > 0
+
+    if strip_incomplete_attr:
+        # Explicit bar_grid takes priority over a stale factor.market_bar_grid (all is_complete=True).
+        factor_override = _make_factor()
+        factor_override.market_bar_grid = explicit_grid.assign(is_complete=True)
+        monkeypatch.setattr(factor_override, "_fetch_market_bars", _forbid_fetch)
+        store_override = MarketFactorValueStore(tmp_path / "store_override")
+        r_override = save_factor_values(factor_override, store_override, factor_values=panel, bar_grid=explicit_grid)
+        df_override = store_override.read_factor_values(factor_identity_hash=r_override.factor_identity_hash)
+        assert df_override.loc[df_override["timestamp_utc"].isin(incomplete_timestamps), "factor_value"].isna().all()
+        assert fetch_calls["n"] == 0
+    else:
+        # When both explicit bar_grid and factor.market_bar_grid are None, fallback to _fetch_market_bars still works.
+        factor_fallback = _make_factor()
+        factor_fallback.market_bar_grid = None
+        fallback_calls = {"n": 0}
+        orig_fetch = factor_fallback._fetch_market_bars
+
+        def _count_fetch() -> pd.DataFrame:
+            fallback_calls["n"] += 1
+            return orig_fetch()
+
+        monkeypatch.setattr(factor_fallback, "_fetch_market_bars", _count_fetch)
+        store_fallback = MarketFactorValueStore(tmp_path / "store_fallback")
+        assert save_factor_values(factor_fallback, store_fallback, factor_values=panel_orig).inserted == len(panel_orig)
+        assert fallback_calls["n"] == 1
+
+
+@pytest.mark.parametrize(
+    "case, exc_type, match",
+    [
+        ("non_df", TypeError, "DataFrame"),
+        ("empty_no_cols", ValueError, "missing required columns"),
+        ("empty_with_cols", ValueError, "must not be empty"),
+        ("missing_session_id", ValueError, "session_id"),
+        ("missing_instrument_id", ValueError, "instrument_id"),
+        ("missing_timestamp_utc", ValueError, "timestamp_utc"),
+        ("naive_timestamp", ValueError, "timezone-aware UTC"),
+        ("non_utc_timestamp", ValueError, "timezone-aware UTC"),
+        ("nat_timestamp", ValueError, "NaT"),
+        ("null_session_id", ValueError, "must not contain nulls"),
+        ("duplicate_cols", ValueError, "unique"),
+    ],
+)
+def test_save_factor_values_explicit_bar_grid_validation_b1(
+    tmp_path: Path,
+    _b1_bar_grid_fixture: tuple[Path, SessionCalendar, str, pd.DataFrame, pd.DataFrame],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    exc_type: type[Exception],
+    match: str,
+) -> None:
+    """B1 (NERE-3540): malformed explicit bar_grid fails fast with clear ValueError/TypeError before any fetch."""
+    from utils.market_factor import save_factor_values
+
+    db_path, cal, inst, _, _ = _b1_bar_grid_fixture
+    factor = _MinuteMeanFactor(
+        None, "minute_mean_b1_val", "2026-01-05", "2026-01-05",
+        stock_pool=[inst], duckdb_path=str(db_path), data_frequency="5min",
+        analysis_mode="time_series", session_view="ETH", data_version="v1", session_calendar=cal,
+    )
+    valid_grid = pd.DataFrame(
+        {
+            "timestamp_utc": pd.DatetimeIndex([pd.Timestamp("2026-01-05T01:30:00Z")]),
+            "instrument_id": [inst],
+            "session_id": ["2026-01-05"],
+        }
+    )
+    if case == "non_df":
+        bad_grid: object = {"timestamp_utc": [], "instrument_id": [], "session_id": []}
+    elif case == "empty_no_cols":
+        bad_grid = pd.DataFrame()
+    elif case == "empty_with_cols":
+        bad_grid = valid_grid.iloc[:0].copy()
+    elif case == "missing_session_id":
+        bad_grid = valid_grid.drop(columns=["session_id"])
+    elif case == "missing_instrument_id":
+        bad_grid = valid_grid.drop(columns=["instrument_id"])
+    elif case == "missing_timestamp_utc":
+        bad_grid = valid_grid.drop(columns=["timestamp_utc"])
+    elif case == "naive_timestamp":
+        bad_grid = valid_grid.assign(timestamp_utc=valid_grid["timestamp_utc"].dt.tz_localize(None))
+    elif case == "non_utc_timestamp":
+        bad_grid = valid_grid.assign(timestamp_utc=valid_grid["timestamp_utc"].dt.tz_convert("Asia/Shanghai"))
+    elif case == "nat_timestamp":
+        bad_grid = valid_grid.assign(timestamp_utc=pd.Series([pd.NaT], dtype="datetime64[ns, UTC]"))
+    elif case == "null_session_id":
+        bad_grid = valid_grid.assign(session_id=[None])
+    else:
+        bad_grid = pd.concat([valid_grid, valid_grid[["session_id"]]], axis=1)
+
+    monkeypatch.setattr(
+        factor, "_fetch_market_bars", lambda: (_ for _ in ()).throw(AssertionError("should fail before fetch")),
+    )
+    store = MarketFactorValueStore(tmp_path / "store_val")
+    with pytest.raises(exc_type, match=match):
+        save_factor_values(factor, store, bar_grid=bad_grid)  # type: ignore[arg-type]
+
+
+def test_writer_monthly_chunked_peak_memory_bound_m1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1 (NERE-3540): 24-month write converts one month at a time with dramatically lower peak allocation than full-table."""
+    import gc
+    import tracemalloc
+    from utils.market_factor import writer as market_factor_writer
+    from utils.market_factor.schema import _EPOCH_NS_COLUMNS
+
+    instruments = tuple(f"{i:06d}.XSHG" for i in range(40))
+    df, id_rec, cal = _make_multimonth_daily_batch(
+        "2024-01-02", "2025-12-31", instruments=instruments, batch_id="m1-24m",
+    )
+    month_counts = df["session_id"].str.slice(0, 7).value_counts()
+    assert len(month_counts) == 24
+    max_single_month_rows = int(month_counts.max())
+
+    # Warm up PyArrow pandas conversion helpers once so import overhead is excluded.
+    _warm = pa.Table.from_pandas(df.iloc[:1].loc[:, list(LEAF_COLUMNS)], schema=LEAF_ARROW_SCHEMA, preserve_index=False)
+    del _warm
+    pool = pa.default_memory_pool()
+    pool.release_unused()
+    gc.collect()
+
+    # Baseline: legacy full-table pa.Table.from_pandas + epoch_ns cast.
+    tracemalloc.start()
+    pa_before_full = pool.bytes_allocated()
+    full_table = pa.Table.from_pandas(df.loc[:, list(LEAF_COLUMNS)], schema=LEAF_ARROW_SCHEMA, preserve_index=False)
+    for name, epoch_col in _EPOCH_NS_COLUMNS.items():
+        full_table = full_table.append_column(epoch_col, full_table[name].cast(pa.int64()))
+    full_pa_peak = pool.bytes_allocated() - pa_before_full
+    _, full_py_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    del full_table
+    pool.release_unused()
+    gc.collect()
+
+    # Actual append_factor_values monthly chunked conversion: measure per-call Arrow & Python heap peaks.
+    real_pa = market_factor_writer.pa
+    observed_rows: list[int] = []
+    monthly_py_peaks: list[int] = []
+    monthly_pa_peaks: list[int] = []
+
+    class _TableProxy:
+        @staticmethod
+        def from_pandas(frame: pd.DataFrame, *args, **kwargs) -> pa.Table:
+            observed_rows.append(len(frame))
+            pa_before = pool.bytes_allocated()
+            tracemalloc.start()
+            try:
+                tbl = real_pa.Table.from_pandas(frame, *args, **kwargs)
+                _, py_peak = tracemalloc.get_traced_memory()
+                monthly_py_peaks.append(py_peak)
+                monthly_pa_peaks.append(max(0, pool.bytes_allocated() - pa_before))
+                return tbl
+            finally:
+                tracemalloc.stop()
+
+    class _PaProxy:
+        Table = _TableProxy
+
+        def __getattr__(self, name: str):
+            return getattr(real_pa, name)
+
+    monkeypatch.setattr(market_factor_writer, "pa", _PaProxy())
+    store = MarketFactorValueStore(tmp_path / "m1_store")
+    receipt = store.append_factor_values(df, identity_record=id_rec, calendar=cal)
+
+    assert receipt.inserted == len(df)
+    assert len(receipt.shards_written) == 24
+    assert len(observed_rows) == 24
+    assert max(observed_rows) == max_single_month_rows
+    assert sum(observed_rows) == len(df)
+    assert max(monthly_py_peaks) < full_py_peak * 0.25, (max(monthly_py_peaks), full_py_peak)
+    assert max(monthly_pa_peaks) < full_pa_peak * 0.15, (max(monthly_pa_peaks), full_pa_peak)
+    assert store.verify_store()["ok"] is True
