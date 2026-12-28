@@ -335,6 +335,11 @@ def _extract_indexer_col_sel(
 
 _SQL_PAREN_TOKEN = re.compile(r'"(?:""|[^"])*"|[()]')
 _SQL_STMT_TOKEN = re.compile(r'"(?:""|[^"])*"|[();]')
+_SQL_SET_OP_TOKEN = re.compile(
+    r'"(?:""|[^"])*"|[()]|\b(?:UNION|INTERSECT|EXCEPT)(?:\s+(?:ALL|DISTINCT))?(?:\s+BY\s+NAME)?\b',
+    re.I,
+)
+_SQL_USING_RE = re.compile(r"\bUSING\s*\(([^()]*)\)", re.I)
 _SQL_WITH_HEAD_RE = re.compile(r"\s*WITH\b(?:\s+RECURSIVE\b)?", re.I)
 _SQL_CTE_NAME_RE = re.compile(r'\s*"?([A-Za-z_][A-Za-z0-9_]*)"?')
 _SQL_CTE_AS_RE = re.compile(r"\s*AS\b(?:\s+(?:NOT\s+)?MATERIALIZED\b)?\s*", re.I)
@@ -388,6 +393,44 @@ def _split_sql_statements(sql: str) -> list[str] | None:
     if tail := cleaned[start:].strip():
         stmts.append(tail)
     return stmts
+
+
+def _split_sql_set_ops(query: str) -> list[str] | None:
+    branches: list[str] = []
+    depth, start = 0, 0
+    for match in _SQL_SET_OP_TOKEN.finditer(query):
+        tok = match[0]
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif depth == 0 and not tok.startswith('"'):
+            branch = query[start:match.start()].strip()
+            if not branch:
+                return None
+            branches.append(branch)
+            start = match.end()
+    if depth != 0:
+        return None
+    if not branches:
+        return [query]
+    tail = query[start:].strip()
+    if not tail:
+        return None
+    branches.append(tail)
+    return branches
+
+
+def _extract_using_merges(flat_query: str) -> dict[str, int]:
+    merges: dict[str, int] = defaultdict(int)
+    for match in _SQL_USING_RE.finditer(flat_query):
+        for raw in match[1].split(","):
+            col = raw.strip().strip('"').lower()
+            if col and _IDENT_RE.fullmatch(col):
+                merges[col] += 1
+    return dict(merges)
 
 
 def _unwrap_sql_parens(text: str) -> str | None:
@@ -816,7 +859,7 @@ class _FactorFileAuditor:
         parent_origins: dict[str, str],
         subq_counter: list[int],
         outer_bindings: dict[str, tuple[str, set[str] | frozenset[str] | None, str | None]] | None = None,
-        outer_scopes: tuple[list[set[str]], ...] = (),
+        outer_scopes: tuple[tuple[list[set[str]], dict[str, int]], ...] = (),
         *,
         need_outputs: bool = False,
     ) -> tuple[set[str] | None, str | None, bool]:
@@ -852,6 +895,25 @@ class _FactorFileAuditor:
                 origins[cte_name] = cte_origin
             else:
                 origins.pop(cte_name, None)
+
+        branches = _split_sql_set_ops(main_query)
+        if branches is None:
+            return None, None, False
+        if len(branches) > 1:
+            first_outputs: set[str] | None = None
+            branch_origins: set[str | None] = set()
+            for idx, branch in enumerate(branches):
+                b_out, b_origin, ok = self._audit_sql_block(
+                    branch, line, ctes, origins, subq_counter,
+                    outer_bindings, outer_scopes, need_outputs=(need_outputs and idx == 0),
+                )
+                if not ok:
+                    return None, None, False
+                if idx == 0:
+                    first_outputs = b_out
+                branch_origins.add(b_origin)
+            origin = next(iter(branch_origins)) if len(branch_origins) == 1 else None
+            return first_outputs, origin, True
 
         reserved = set(ctes) | set(outer_bindings) | {m.lower() for m in _IDENT_RE.findall(main_query)}
         deferred_subqueries: list[str] = []
@@ -940,12 +1002,13 @@ class _FactorFileAuditor:
                     self._add(line, "missing_data", f"missing CTE output {tgt}.{col}")
 
         def _resolve_in_outer(col_lower: str) -> int:
-            for scope_schemas in outer_scopes:
-                hits = sum(col_lower in fields for fields in scope_schemas)
-                if hits:
-                    return 1 if hits == 1 else 2
+            for scope_schemas, scope_using in outer_scopes:
+                raw_hits = sum(col_lower in fields for fields in scope_schemas)
+                if raw_hits:
+                    return 1 if (raw_hits - scope_using.get(col_lower, 0)) == 1 else 2
             return 0
 
+        using_merges = _extract_using_merges(flat_query)
         sources: dict[str, set[str] | frozenset[str]] = {}
         for table in tables:
             if table in ctes:
@@ -977,8 +1040,10 @@ class _FactorFileAuditor:
         elif len(table_refs) > 1 and len(sources) == len(tables):
             schemas = [{field.lower() for field in sources[t]} for t in table_refs]
             for col in bare:
-                inner_hits = sum(col.lower() in fields for fields in schemas)
-                if inner_hits != 1 and not (inner_hits == 0 and _resolve_in_outer(col.lower()) == 1):
+                col_lower = col.lower()
+                raw_hits = sum(col_lower in fields for fields in schemas)
+                inner_hits = raw_hits - using_merges.get(col_lower, 0)
+                if inner_hits != 1 and not (raw_hits == 0 and _resolve_in_outer(col_lower) == 1):
                     self._dyn(line, f"ambiguous or unknown unqualified SQL column {col!r}")
 
         if deferred_subqueries:
@@ -988,7 +1053,7 @@ class _FactorFileAuditor:
             }
             child_bindings = {**outer_bindings, **current_bindings}
             current_scope = [{field.lower() for field in sources[t]} for t in table_refs if t in sources]
-            child_scopes = (current_scope, *outer_scopes) if current_scope else outer_scopes
+            child_scopes = ((current_scope, dict(using_merges)), *outer_scopes) if current_scope else outer_scopes
             for sub_sql in deferred_subqueries:
                 _, _, ok = self._audit_sql_block(
                     sub_sql, line, ctes, origins, subq_counter,

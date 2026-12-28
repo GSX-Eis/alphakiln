@@ -1389,6 +1389,31 @@ def test_cte_join_mixed_case_alias(tmp_path, column, verdict):
             "", [], {},
             id="nere3479_r2_p1_correlated_qualified_col_outer_self_join_native",
         ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d UNION ALL SELECT close FROM market_bars_1d",
+            "", [], {},
+            id="nere3479_r3_p1_union_all_same_table_bare_col_native",
+        ),
+        pytest.param(
+            "SELECT instrument_id FROM market_bars_1d a JOIN market_bars_1d b USING (instrument_id)",
+            "", [], {},
+            id="nere3479_r3_p1_self_join_using_bare_col_native",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d a JOIN market_bars_1d b USING (instrument_id)",
+            "[dynamic_unresolved]", [], {},
+            id="nere3479_r3_p1_self_join_using_non_using_bare_col_ambiguous",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d UNION ALL SELECT missing_col FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]},
+            id="nere3479_r3_p1_union_all_branch_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d UNION ALL ",
+            "[dynamic_unresolved]", [], {},
+            id="nere3479_r3_p1_dangling_union_all_fail_closed",
+        ),
     ],
 )
 def test_nested_with_lexical_scope_and_duckdb_parity(
@@ -1409,7 +1434,7 @@ def test_nested_with_lexical_scope_and_duckdb_parity(
         elif expected_prefix == "[missing_data]":
             with pytest.raises(duckdb.Error):
                 db.execute(sql).fetchall()
-        elif "WHERE close > 0" in sql:
+        elif "WHERE close > 0" in sql or "SELECT close FROM market_bars_1d a JOIN market_bars_1d b USING" in sql:
             with pytest.raises(duckdb.BinderException, match="(?i)ambiguous"):
                 db.execute(sql).fetchall()
 
