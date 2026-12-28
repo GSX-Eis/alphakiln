@@ -2227,3 +2227,27 @@ def test_calendar_path_rejects_nullable_bool_mixed_with_float(
     assert not list(store.parquet_root.rglob("*.parquet"))
 
 
+@pytest.mark.parametrize(("unit", "same_identity"), [("ns", False), ("us", True)])
+def test_explicit_grid_timezone_normalization_preserves_identity(
+    tmp_path: Path, calendar: SessionCalendar, unit: str, same_identity: bool,
+) -> None:
+    """Gate 1 R2 P0-1 (NERE-3559): non-ns explicit bar_grid normalizes Etc/UTC to UTC while ns preserves Etc/UTC."""
+    from utils.market_factor import save_factor_values
+
+    grid = calendar.bar_grid("1d", view="ETH").iloc[:2].assign(instrument_id="asset-a")
+    grid["timestamp_utc"] = grid.timestamp_utc.dt.as_unit("ns")
+    panel = pd.DataFrame({"asset-a": [np.nan, 2.5]}, index=pd.DatetimeIndex(grid.timestamp_utc))
+    slot = SimpleNamespace(
+        slot_id="review_slot", calendar=calendar, slot_config_hash="b" * 64,
+        adjustment_policy="none", slot_data_fingerprint={"rev": "v1"},
+        bar_feed=SimpleNamespace(provider_kind="synthetic", uses_factor_adjusted_pricing=False),
+        universe=None, aux_features=None,
+    )
+    factor = _CE3BridgeFactor(slot, "1d", "ETH")
+    factor._frequency_route = SimpleNamespace(bar_grid=True)
+    alias_grid = grid.assign(timestamp_utc=grid.timestamp_utc.dt.tz_convert("Etc/UTC").dt.as_unit(unit))
+    utc = save_factor_values(factor, MarketFactorValueStore(tmp_path / "utc"), factor_values=panel, bar_grid=grid)
+    alias = save_factor_values(factor, MarketFactorValueStore(tmp_path / "alias"), factor_values=panel, bar_grid=alias_grid)
+    assert (utc.factor_identity_hash == alias.factor_identity_hash) is same_identity
+
+

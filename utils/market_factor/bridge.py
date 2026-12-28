@@ -414,7 +414,7 @@ def _validate_explicit_bar_grid(bar_grid: pd.DataFrame) -> pd.DataFrame:
     if bar_grid["instrument_id"].isna().any() or bar_grid["session_id"].isna().any():
         raise ValueError("bar_grid instrument_id and session_id must not contain nulls")
     if ts.dtype.unit != "ns":
-        cols = {"timestamp_utc": ts.dt.as_unit("ns"),
+        cols = {"timestamp_utc": pd.to_datetime(ts, utc=True).dt.as_unit("ns"),
                 "instrument_id": bar_grid["instrument_id"], "session_id": bar_grid["session_id"]}
         if "is_complete" in bar_grid.columns:
             cols["is_complete"] = bar_grid["is_complete"]
