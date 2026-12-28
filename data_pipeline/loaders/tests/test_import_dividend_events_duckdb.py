@@ -964,7 +964,7 @@ def test_nere3501_cancel_clock_preserves_previously_disclosed_proposal_ex_date(d
 
 
 def test_nere3517_future_cancel_keeps_standalone_board_winner(db, conn):
-    """Gate 1 R1 P0 #1 (I1): future cancel must not alter standalone board winner via last_pub."""
+    """Gate 1 R1 P0 #1 (I1) & NERE-3524 P0-2: append-only standalone board winner stays invariant to future cancel."""
     first = dict(
         EVENT, board_plan_pub_date=T0, implementation_pub_date=None,
         a_ex_dividend_date=None, bonus_amount_rmb=10.0,
@@ -974,18 +974,13 @@ def test_nere3517_future_cancel_keeps_standalone_board_winner(db, conn):
     before = read(conn, T1).frame
     assert before.bonus_amount_rmb.tolist() == [15.0]
 
-    # Separate DB replacing standalone second with combined cancel row: all PIT disclosure columns match.
+    # Separate DB without standalone second (non-append-only overwrite): standalone first wins at T1 over future-cancel row.
     full_db = db.with_name("later_cancel.duckdb")
     load(full_db, first, dict(second, bonus_cancel_pub_date=T2))
     with duckdb.connect(str(full_db), read_only=True) as full:
         after = read(full, T1).frame
-        assert after.bonus_amount_rmb.tolist() == [15.0]
-        provenance = ["source_record_id", "version_key"]
-        pd.testing.assert_frame_equal(
-            before.drop(columns=provenance),
-            after.drop(columns=provenance),
-            check_exact=True,
-        )
+        assert after.bonus_amount_rmb.tolist() == [10.0]
+        assert after.source_record_id.tolist() == [100]
         cancelled = read(full, T2 + timedelta(days=1)).frame
         assert cancelled.bonus_cancel_pub_date.dt.date.tolist() == [T2]
 
@@ -1007,3 +1002,240 @@ def test_nere3517_future_cancel_keeps_disclosed_zero_payout(db, conn):
     load(full_db, dict(proposal, bonus_cancel_pub_date=T2))
     with duckdb.connect(str(full_db), read_only=True) as full:
         pd.testing.assert_frame_equal(before, read(full, T1).frame, check_exact=True)
+
+
+def _create_empty_quality_aux_tables(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS dividend_quality_financial_events (
+        statement_type VARCHAR, stock_code VARCHAR, pub_date DATE, start_date DATE, end_date DATE,
+        net_profit DOUBLE, net_operate_cash_flow DOUBLE, total_liability DOUBLE, total_assets DOUBLE)""")
+    conn.execute("CREATE TABLE IF NOT EXISTS valuation_daily(stock_code VARCHAR, date DATE, market_cap DOUBLE)")
+    conn.execute("CREATE TABLE IF NOT EXISTS industry_membership(stock_code VARCHAR, date DATE, sw_l1_name VARCHAR)")
+
+
+@pytest.mark.parametrize("direction", ["null_to_named", "named_to_null"])
+@pytest.mark.parametrize("outcome", ["impl", "cancel"])
+@pytest.mark.parametrize("carry_board", [True, False], ids=["anchored", "unanchored"])
+def test_nere3524_bidirectional_bonus_type_wildcard_and_quality_history(
+    db, conn, direction, outcome, carry_board,
+):
+    """Spec-First SF-A1 & SF-A2 (I1): NULL <-> named bonus_type merges without double-count or leaked cancellation."""
+    from utils.jq_ashare_local.aux_features import (
+        AShareAuxFeatures,
+        _disclosed_dividends,
+        _read_dividend_quality_history,
+    )
+
+    prop_type, next_type = (None, "年度分红") if direction == "null_to_named" else ("年度分红", None)
+    base = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=None,
+        shareholders_plan_pub_date=None, implementation_pub_date=None,
+        bonus_cancel_pub_date=None, a_ex_dividend_date=None,
+    )
+    proposal = dict(
+        base, bonus_type=prop_type, board_plan_pub_date=date(2024, 3, 15),
+        bonus_amount_rmb=10000.0, bonus_ratio_rmb=1.0, source_record_id=100,
+    )
+    load(db, proposal)
+    asof_plan = date(2024, 3, 20)
+    before = read(conn, asof_plan)
+    assert before.history_coverage == "recorded_versions"
+    assert before.frame.bonus_amount_rmb.tolist() == [10000.0]
+
+    board_anchor = date(2024, 3, 15) if carry_board else None
+    if outcome == "impl":
+        followup = dict(
+            base, bonus_type=next_type, board_plan_pub_date=board_anchor,
+            implementation_pub_date=date(2024, 5, 10), a_ex_dividend_date="2024-05-20",
+            bonus_amount_rmb=10000.0, bonus_ratio_rmb=1.0, source_record_id=101,
+        )
+    else:
+        followup = dict(
+            base, bonus_type=next_type, board_plan_pub_date=board_anchor,
+            bonus_cancel_pub_date=date(2024, 4, 10),
+            bonus_amount_rmb=0.0, bonus_ratio_rmb=0.0, source_record_id=101,
+        )
+    load(db, followup)
+
+    after_plan = read(conn, asof_plan)
+    assert after_plan.history_coverage == "recorded_versions"
+    pd.testing.assert_frame_equal(before.frame, after_plan.frame, check_exact=True)
+
+    grid = pd.DataFrame({
+        "instrument_id": ["S00"],
+        "session_id": [asof_plan.isoformat()],
+        "timestamp_utc": pd.to_datetime([asof_plan], utc=True),
+    })
+    aux_plan = AShareAuxFeatures(conn, None).read_aux_features(grid, features=["dividend_events.bonus_ratio_rmb"])
+    assert aux_plan["dividend_events.bonus_ratio_rmb"].tolist() == [1.0]
+
+    if outcome == "impl":
+        after_impl = read(conn, date(2024, 6, 1))
+        assert after_impl.history_coverage == "recorded_versions"
+        assert after_impl.frame.bonus_amount_rmb.tolist() == [10000.0]
+    else:
+        after_cancel = read(conn, date(2024, 4, 15))
+        assert after_cancel.history_coverage == "recorded_versions"
+        assert len(after_cancel.frame) == 1
+        assert after_cancel.frame.bonus_cancel_pub_date.dt.date.tolist() == [date(2024, 4, 10)]
+        if direction == "named_to_null":
+            _create_empty_quality_aux_tables(conn)
+            hist = _read_dividend_quality_history(conn, ["S00"], date(2024, 3, 1), date(2024, 5, 1))
+            divs = hist["dividends"]
+            assert _disclosed_dividends(divs, pd.Timestamp("2024-03-20")).bonus_amount_rmb.tolist() == [10000.0]
+            assert _disclosed_dividends(divs, pd.Timestamp("2024-04-15")).empty
+
+
+@pytest.mark.parametrize("raw_type", ["2023年度分红", "  2023 年度分红\u3000", "２０２３ 年度分红"])
+def test_nere3524_canonical_bonus_type_normalization_and_named_isolation(db, conn, raw_type):
+    """Spec-First SF-A3: leading 4-digit year + whitespace/fullwidth normalization and same-day named isolation."""
+    from utils.jq_ashare_local.aux_features import _disclosed_dividends, _read_dividend_quality_history
+    from utils.jq_ashare_local.dividend_history import canonical_bonus_type
+
+    assert canonical_bonus_type(raw_type) == "年度分红"
+    assert canonical_bonus_type(None) is None
+    assert canonical_bonus_type(" \u3000 ") is None
+    assert canonical_bonus_type("2023") == "2023"
+
+    base = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=None,
+        shareholders_plan_pub_date=None, implementation_pub_date=None,
+        bonus_cancel_pub_date=None, a_ex_dividend_date=None,
+    )
+    prop = dict(
+        base, bonus_type=raw_type, board_plan_pub_date=date(2024, 3, 15),
+        bonus_amount_rmb=10000.0, bonus_ratio_rmb=1.0, source_record_id=100,
+    )
+    impl = dict(
+        base, bonus_type="年度分红", board_plan_pub_date=date(2024, 3, 15),
+        implementation_pub_date=date(2024, 5, 10), a_ex_dividend_date="2024-05-20",
+        bonus_amount_rmb=10000.0, bonus_ratio_rmb=1.0, source_record_id=101,
+    )
+    load(db, prop)
+    before = read(conn, date(2024, 3, 20))
+    load(db, impl)
+    after_plan = read(conn, date(2024, 3, 20))
+    assert after_plan.history_coverage == "recorded_versions"
+    pd.testing.assert_frame_equal(before.frame, after_plan.frame, check_exact=True)
+    after_impl = read(conn, date(2024, 6, 1))
+    assert after_impl.history_coverage == "recorded_versions"
+    assert after_impl.frame.bonus_amount_rmb.tolist() == [10000.0]
+
+    _create_empty_quality_aux_tables(conn)
+    hist = _read_dividend_quality_history(conn, ["S00"], date(2024, 3, 1), date(2024, 6, 1))
+    assert _disclosed_dividends(hist["dividends"], pd.Timestamp("2024-03-20")).bonus_amount_rmb.tolist() == [10000.0]
+    assert _disclosed_dividends(hist["dividends"], pd.Timestamp("2024-06-01")).bonus_amount_rmb.tolist() == [10000.0]
+
+    # Standalone named proposal must not suppress a combined proposal of a different named bonus_type on the same day.
+    iso_db = db.with_name("named_qualify_iso.duckdb")
+    interim = dict(
+        base, bonus_type="中期分红", board_plan_pub_date=date(2024, 3, 15),
+        bonus_amount_rmb=5000.0, bonus_ratio_rmb=0.5, source_record_id=200,
+    )
+    annual = dict(
+        base, bonus_type="年度分红", board_plan_pub_date=date(2024, 3, 15),
+        implementation_pub_date=date(2024, 5, 10), a_ex_dividend_date="2024-05-20",
+        bonus_amount_rmb=10000.0, bonus_ratio_rmb=1.0, source_record_id=201,
+    )
+    load(iso_db, interim, annual)
+    with duckdb.connect(str(iso_db), read_only=True) as icon:
+        assert sorted(read(icon, date(2024, 3, 20)).frame.bonus_amount_rmb.tolist()) == [5000.0, 10000.0]
+        assert sorted(read(icon, date(2024, 6, 1)).frame.bonus_amount_rmb.tolist()) == [5000.0, 10000.0]
+
+
+@pytest.mark.parametrize("case", [
+    "two_named_open_null_impl",
+    "two_named_open_null_cancel",
+    "null_open_two_named_same_day_anchored",
+    "null_open_two_named_same_day_unanchored",
+])
+def test_nere3524_ambiguous_wildcard_linking_fails_visibly(db, conn, case):
+    """Spec-First SF-A4: competing wildcard/named links must flag ambiguous_event_link instead of mis-binding."""
+    base = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=None,
+        shareholders_plan_pub_date=None, implementation_pub_date=None,
+        bonus_cancel_pub_date=None, a_ex_dividend_date=None,
+    )
+    if case.startswith("two_named_open"):
+        p1 = dict(base, bonus_type="中期分红", board_plan_pub_date=date(2024, 3, 10), bonus_amount_rmb=10000.0, source_record_id=100)
+        p2 = dict(base, bonus_type="年度分红", board_plan_pub_date=date(2024, 3, 15), bonus_amount_rmb=20000.0, source_record_id=101)
+        load(db, p1, p2)
+        before = read(conn, date(2024, 3, 20))
+        assert before.history_coverage == "recorded_versions"
+        if case.endswith("impl"):
+            event = dict(
+                base, bonus_type=None, implementation_pub_date=date(2024, 5, 10),
+                a_ex_dividend_date="2024-05-20", bonus_amount_rmb=20000.0, source_record_id=102,
+            )
+            asof_after = date(2024, 5, 11)
+        else:
+            event = dict(
+                base, bonus_type=None, bonus_cancel_pub_date=date(2024, 4, 10),
+                bonus_amount_rmb=0.0, source_record_id=102,
+            )
+            asof_after = date(2024, 4, 11)
+        load(db, event)
+        pd.testing.assert_frame_equal(before.frame, read(conn, date(2024, 3, 20)).frame, check_exact=True)
+        after = read(conn, asof_after)
+        assert after.history_coverage == "ambiguous_event_link"
+    else:
+        anchored = case.endswith("_anchored")
+        prop = dict(base, bonus_type=None, board_plan_pub_date=date(2024, 3, 15), bonus_amount_rmb=10000.0, source_record_id=100)
+        load(db, prop)
+        before = read(conn, date(2024, 3, 20))
+        assert before.history_coverage == "recorded_versions"
+        board_anchor = date(2024, 3, 15) if anchored else None
+        impl_a = dict(
+            base, bonus_type="中期分红", board_plan_pub_date=board_anchor,
+            implementation_pub_date=date(2024, 5, 10), a_ex_dividend_date="2024-05-20",
+            bonus_amount_rmb=10000.0, source_record_id=101,
+        )
+        impl_b = dict(
+            base, bonus_type="年度分红", board_plan_pub_date=board_anchor,
+            implementation_pub_date=date(2024, 5, 10), a_ex_dividend_date="2024-05-25",
+            bonus_amount_rmb=20000.0, source_record_id=102,
+        )
+        load(db, impl_a, impl_b)
+        pd.testing.assert_frame_equal(before.frame, read(conn, date(2024, 3, 20)).frame, check_exact=True)
+        after = read(conn, date(2024, 5, 11))
+        assert after.history_coverage == "ambiguous_event_link"
+        assert sorted(after.frame.bonus_amount_rmb.tolist()) == [10000.0, 20000.0]
+
+
+@pytest.mark.parametrize("types", [
+    pytest.param(("年度分红", "年度分红"), id="same-bonus-type-sql"),
+    pytest.param((None, "年度分红"), id="null-to-named-tie-key"),
+])
+def test_nere3524_future_nonzero_cancel_prefix_invariance(db, conn, types):
+    """Spec-First SF-A5 (P0-2, I1): appending a future non-zero cancel must not overwrite prior proposal prefix."""
+    prop_type, cancel_type = types
+    base = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=date(2024, 3, 10),
+        shareholders_plan_pub_date=None, implementation_pub_date=None,
+        a_ex_dividend_date=None,
+    )
+    proposal = dict(
+        base, bonus_type=prop_type, bonus_cancel_pub_date=None,
+        bonus_ratio_rmb=2.0, bonus_amount_rmb=20000.0,
+        board_plan_bonusnote="原方案", source_record_id=10,
+    )
+    load(db, proposal)
+    cutoff = date(2024, 3, 15)
+    before = read(conn, cutoff)
+    assert before.history_coverage == "recorded_versions"
+    assert before.frame.bonus_ratio_rmb.tolist() == [2.0]
+    assert before.frame.bonus_amount_rmb.tolist() == [20000.0]
+    assert before.frame.board_plan_bonusnote.tolist() == ["原方案"]
+    assert before.frame.source_record_id.tolist() == [10]
+
+    cancel = dict(
+        base, bonus_type=cancel_type, bonus_cancel_pub_date=date(2024, 4, 1),
+        bonus_ratio_rmb=1.0, bonus_amount_rmb=10000.0,
+        board_plan_bonusnote="取消原方案", source_record_id=20,
+    )
+    load(db, cancel)
+    after = read(conn, cutoff)
+    assert after.history_coverage == "recorded_versions"
+    pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
+    after_cancel = read(conn, date(2024, 4, 2)).frame
+    assert after_cancel.bonus_cancel_pub_date.dt.date.tolist() == [date(2024, 4, 1)]
+    assert after_cancel.source_record_id.tolist() == [20]
