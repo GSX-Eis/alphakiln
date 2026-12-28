@@ -225,6 +225,83 @@ def _mismatch_sample(
     }
 
 
+_NAT_I64 = np.iinfo(np.int64).min
+
+
+def _series_to_float_array(series: pd.Series) -> np.ndarray:
+    if isinstance(series.dtype, np.dtype) and series.dtype.kind == "f":
+        return series.to_numpy(dtype=float, copy=False)
+    return pd.to_numeric(series, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+
+
+def _extract_datetime_i8(series: pd.Series) -> np.ndarray | None:
+    if not isinstance(series.dtype, pd.DatetimeTZDtype) and not (
+        isinstance(series.dtype, np.dtype) and series.dtype.kind == "M"
+    ):
+        return None
+    return pd.Index(series).asi8
+
+
+def _keys_equal_aligned(
+    a_df: pd.DataFrame, b_df: pd.DataFrame, keys: list[str],
+) -> tuple[bool, np.ndarray | None, np.ndarray | None]:
+    """Return (True, k0_i8, k1_arr) iff a_df and b_df share identical non-NA 2-key columns row-for-row."""
+    if len(a_df) != len(b_df) or len(keys) != 2 or a_df.empty:
+        return False, None, None
+    k0, k1 = keys[0], keys[1]
+    if k0 not in a_df.columns or k0 not in b_df.columns or k1 not in a_df.columns or k1 not in b_df.columns:
+        return False, None, None
+    a0, b0 = a_df[k0], b_df[k0]
+    a1, b1 = a_df[k1], b_df[k1]
+    if a0.dtype != b0.dtype or a1.dtype != b1.dtype or isinstance(a1.dtype, pd.CategoricalDtype):
+        return False, None, None
+    a0_i8, b0_i8 = _extract_datetime_i8(a0), _extract_datetime_i8(b0)
+    if a0_i8 is None or b0_i8 is None or bool((a0_i8 == _NAT_I64).any()) or not bool(np.array_equal(a0_i8, b0_i8)):
+        return False, None, None
+    if isinstance(a1.dtype, pd.StringDtype):
+        a1_arr = a1.to_numpy(dtype=object, na_value=None)
+        b1_arr = b1.to_numpy(dtype=object, na_value=None)
+    else:
+        a1_arr = a1.to_numpy(copy=False)
+        b1_arr = b1.to_numpy(copy=False)
+    if a1_arr.dtype == object or a1_arr.dtype.kind in ("f", "c", "m", "M"):
+        if bool(pd.isna(b1_arr).any()) or bool(pd.isna(a1_arr).any()):
+            return False, None, None
+    if not bool(np.array_equal(a1_arr, b1_arr)):
+        return False, None, None
+    return True, b0_i8, b1_arr
+
+
+def _pair_keys_unique(k0_i8: np.ndarray, k1_arr: np.ndarray) -> bool:
+    """Prove 2-key uniqueness in O(N) without MultiIndex when rows are grouped by either key."""
+    if len(k0_i8) <= 1:
+        return True
+    same_k1 = k1_arr[1:] == k1_arr[:-1]
+    if bool((k0_i8[1:][same_k1] > k0_i8[:-1][same_k1]).all()):
+        change_pos = np.flatnonzero(~same_k1)
+        if len(change_pos) == 0:
+            return True
+        try:
+            run_heads = k1_arr[np.concatenate(([0], change_pos + 1))].tolist()
+            if len(set(run_heads)) == len(run_heads):
+                return True
+        except TypeError:
+            pass
+    same_k0 = k0_i8[1:] == k0_i8[:-1]
+    try:
+        k1_inc = bool((k1_arr[1:][same_k0] > k1_arr[:-1][same_k0]).all())
+    except TypeError:
+        k1_inc = False
+    if k1_inc:
+        change_pos = np.flatnonzero(~same_k0)
+        if len(change_pos) == 0:
+            return True
+        run_heads_0 = k0_i8[np.concatenate(([0], change_pos + 1))]
+        if len(np.unique(run_heads_0)) == len(run_heads_0):
+            return True
+    return False
+
+
 def _compare_long_values(
     actual_df: pd.DataFrame, expected_df: pd.DataFrame, *, keys: list[str],
     sampled_targets: pd.DataFrame | None = None,
@@ -233,6 +310,55 @@ def _compare_long_values(
 ) -> tuple[bool, float | None, int, list[dict[str, Any]]]:
     if actual_df.empty and expected_df.empty:
         return True, 0.0, 0, []
+    aligned, k0_i8, k1_arr = _keys_equal_aligned(actual_df, expected_df, keys)
+    if (
+        aligned
+        and k0_i8 is not None
+        and k1_arr is not None
+        and "factor_value" in actual_df.columns
+        and "factor_value" in expected_df.columns
+        and _pair_keys_unique(k0_i8, k1_arr)
+    ):
+        exp_vals = _series_to_float_array(expected_df["factor_value"])
+        act_vals = _series_to_float_array(actual_df["factor_value"])
+        if counts is not None:
+            finite = np.isfinite(exp_vals) & np.isfinite(act_vals)
+            if sampled_targets is None:
+                counts[cutoff_label] = int(finite.sum())
+            else:
+                st_aligned, _, _ = _keys_equal_aligned(expected_df, sampled_targets, keys)
+                if st_aligned:
+                    avail_matched = sampled_targets[_AVAILABLE].iloc[np.flatnonzero(finite)]
+                    for ts, count in avail_matched.value_counts(sort=False).items():
+                        counts[_format_ts(ts)] = int(count)
+                else:
+                    fin_keys = expected_df.iloc[np.flatnonzero(finite)][keys].copy(deep=False)
+                    fin_keys.attrs = {}
+                    st_plain = sampled_targets[[*keys, _AVAILABLE]].copy(deep=False)
+                    st_plain.attrs = {}
+                    matched = fin_keys.merge(st_plain, on=keys)
+                    for ts, count in matched.groupby(_AVAILABLE).size().items():
+                        counts[_format_ts(ts)] = int(count)
+        passed, max_abs_diff, nan_mismatch_count, any_mismatch = _compare_value_arrays(
+            exp_vals, act_vals, rtol=rtol, atol=atol,
+        )
+        if passed or max_samples <= 0:
+            samples: list[dict[str, Any]] = []
+        else:
+            # Match outer-merge lexicographic key order on mismatch samples without merging on pass.
+            bad_idx = np.flatnonzero(any_mismatch)
+            bad_keys = expected_df.iloc[bad_idx][keys].copy(deep=False)
+            bad_keys.attrs = {}
+            bad_keys["_pos"] = bad_idx
+            ordered_bad = bad_keys.sort_values(keys, kind="mergesort").head(max_samples)
+            samples = [
+                _mismatch_sample(check_type, cutoff_label, inst_v, act_vals[pos], exp_vals[pos], keys[0], ts_v)
+                for pos, ts_v, inst_v in zip(
+                    ordered_bad["_pos"].tolist(), ordered_bad[keys[0]].tolist(), ordered_bad[keys[1]].tolist(),
+                )
+            ]
+        return passed, max_abs_diff, nan_mismatch_count, samples
+
     actual = actual_df[[*keys, "factor_value"]].rename(columns={"factor_value": "_actual"})
     expected = expected_df[[*keys, "factor_value"]].rename(columns={"factor_value": "_expected"})
     # Clear transient attrs (e.g. ndarray instrument_metadata) before merge to avoid pandas __finalize__ equality errors.
@@ -245,8 +371,8 @@ def _compare_long_values(
     if merged.empty:
         return True, 0.0, 0, []
 
-    exp_vals = pd.to_numeric(merged["_expected"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
-    act_vals = pd.to_numeric(merged["_actual"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    exp_vals = _series_to_float_array(merged["_expected"])
+    act_vals = _series_to_float_array(merged["_actual"])
     if counts is not None:
         finite = np.isfinite(exp_vals) & np.isfinite(act_vals)
         if sampled_targets is None:
@@ -446,7 +572,12 @@ def _eval_bar_grid_factor_frame(
         return expected.assign(factor_value=np.nan)
     raw_out = bar_factor_frame(factor.calculate_factor(calc_in))
     raw_out.attrs = {}
-    values = expected.merge(raw_out, on=_BAR_KEYS, how="left", validate="one_to_one")
+    aligned, k0_i8, k1_arr = _keys_equal_aligned(expected, raw_out, _BAR_KEYS)
+    if aligned and k0_i8 is not None and k1_arr is not None and _pair_keys_unique(k0_i8, k1_arr):
+        values = raw_out[[*_BAR_KEYS, "factor_value"]].reset_index(drop=True).copy()
+        values.attrs = {}
+    else:
+        values = expected.merge(raw_out, on=_BAR_KEYS, how="left", validate="one_to_one")
     values.loc[~pool_mask, "factor_value"] = np.nan
     return values
 
@@ -652,6 +783,8 @@ def _run_dynamic_pool_union_truncation(
                 check_type="dynamic_pool_union_truncation", reason="lookahead_truncation_mismatch",
                 rtol=rtol, atol=atol,
             )
+            del sub_frame, scoped, union_trunc_df, union_full_slice
+        del union_full_df
 
 
 def _run_dynamic_pool_isolation_probe(
@@ -740,12 +873,14 @@ def _run_dynamic_pool_isolation_probe(
                             reason="out_of_pool_section_contamination",
                             rtol=rtol, atol=atol,
                         )
+                        del cf_full_df, cf_iso_df, aug_grid, masked_grid, iso_df
                         continue
             state["diff"] = _merge_max_diff(state["diff"], diff)
             state["nan"] += nan_cnt
             if state["reason"] is None:
                 state["reason"] = "out_of_pool_section_contamination"
             state["samples"].extend(samples[: max(0, 5 - len(state["samples"]))])
+        del masked_grid, iso_df
 
 
 def _find_dynamic_pool_boundary_cutoffs(
@@ -958,8 +1093,10 @@ def _run_bar_bfill_nan_probe(
         return True, False, None, 0, [], f"bfill_nan_probe_skipped:{type(exc).__name__}"
 
     trunc_keys = probe_trunc[_BAR_KEYS]
+    del probe_full, with_avail
     full_slice = trunc_keys.merge(full_raw, on=_BAR_KEYS, how="left", validate="one_to_one")
     trunc_slice = trunc_keys.merge(trunc_raw, on=_BAR_KEYS, how="left", validate="one_to_one")
+    del full_raw, trunc_raw, probe_trunc
     passed, diff, nan_cnt, samples = _compare_long_values(
         full_slice,
         trunc_slice,
@@ -1138,6 +1275,7 @@ def _run_future_factor_probe(
             rtol=rtol,
             atol=atol,
         )
+        del mutated
         return state["reason"] is not None
 
     def _split_scale_map(
@@ -1510,8 +1648,23 @@ def _sync_bars_factor_col(
     mut_bars = bars.copy(deep=False)
     mut_bars.attrs = dict(getattr(bars, "attrs", {}) or {})
     if pit_factor_col in mut_bars.columns and pit_factor_col in source_grid.columns and not mut_bars.empty:
-        f_map = source_grid.set_index(_BAR_KEYS)[pit_factor_col]
-        mut_bars[pit_factor_col] = f_map.reindex(pd.MultiIndex.from_frame(mut_bars[_BAR_KEYS])).to_numpy()
+        aligned, k0_i8, k1_arr = _keys_equal_aligned(mut_bars, source_grid, _BAR_KEYS)
+        if aligned and k0_i8 is not None and k1_arr is not None and _pair_keys_unique(k0_i8, k1_arr):
+            mut_bars[pit_factor_col] = source_grid[pit_factor_col].to_numpy(copy=True)
+            return mut_bars
+        if "observed" in source_grid.columns:
+            obs_src = source_grid.loc[source_grid["observed"]]
+            obs_aligned, ok0, ok1 = _keys_equal_aligned(mut_bars, obs_src, _BAR_KEYS)
+            if obs_aligned and ok0 is not None and ok1 is not None and _pair_keys_unique(ok0, ok1):
+                mut_bars[pit_factor_col] = obs_src[pit_factor_col].to_numpy(copy=True)
+                return mut_bars
+        src = source_grid[[*_BAR_KEYS, pit_factor_col]].copy(deep=False)
+        src.attrs = {}
+        bkeys = mut_bars[_BAR_KEYS].copy(deep=False)
+        bkeys.attrs = {}
+        mut_bars[pit_factor_col] = bkeys.merge(
+            src, on=_BAR_KEYS, how="left", validate="many_to_one",
+        )[pit_factor_col].to_numpy()
     return mut_bars
 
 
@@ -1553,7 +1706,7 @@ def _build_interior_pit_pts(
 
 def _run_interior_global_scale_checks(
     pts: list[pd.Timestamp], *, keys: list[str] | None, eval_raw_fn: Any, eval_mut_fn: Any,
-    state: dict[str, Any], rtol: float, atol: float,
+    state: dict[str, Any], rtol: float, atol: float, on_cutoff_compared: Any = None,
 ) -> list[pd.Timestamp]:
     """Verify the selected interior PIT points against global factor scaling and return executed cutoffs.
 
@@ -1565,10 +1718,15 @@ def _run_interior_global_scale_checks(
     executed: list[pd.Timestamp] = []
     for d in pts:
         executed.append(d)
+        raw_out = eval_raw_fn(d)
+        mut_out = eval_mut_fn(d)
         _record_compare(
-            state, eval_raw_fn(d), eval_mut_fn(d), keys=keys, cutoff=d, interior_pit=True,
+            state, raw_out, mut_out, keys=keys, cutoff=d, interior_pit=True,
             check_type="global_factor_scale_probe", reason="lookahead_global_factor_scale_mismatch", rtol=rtol, atol=atol,
         )
+        if on_cutoff_compared is not None:
+            on_cutoff_compared(d, raw_out)
+        del raw_out, mut_out
         if state["reason"] is not None:
             break
     return executed
@@ -1666,7 +1824,14 @@ def _clock_avail_map(clock: pd.DataFrame) -> pd.DataFrame:
 
 
 def _map_bar_available_at(frame: pd.DataFrame, key_avail: pd.DataFrame) -> pd.Series:
-    return pd.to_datetime(frame[_BAR_KEYS].merge(key_avail, on=_BAR_KEYS, how="left", validate="one_to_one")[_AVAILABLE])
+    aligned, k0_i8, k1_arr = _keys_equal_aligned(frame, key_avail, _BAR_KEYS)
+    if aligned and k0_i8 is not None and k1_arr is not None and _pair_keys_unique(k0_i8, k1_arr):
+        return pd.to_datetime(key_avail[_AVAILABLE]).reset_index(drop=True)
+    fkeys = frame[_BAR_KEYS].copy(deep=False)
+    fkeys.attrs = {}
+    ka = key_avail.copy(deep=False)
+    ka.attrs = {}
+    return pd.to_datetime(fkeys.merge(ka, on=_BAR_KEYS, how="left", validate="one_to_one")[_AVAILABLE])
 
 
 _RAW_COVERAGE_KEYS = ("raw_coverage_start_utc", "raw_coverage_end_utc", "raw_coverage_by_instrument", "raw_coverage_by_key")
@@ -1919,6 +2084,45 @@ def _rebuild_raw_coverage(frame: pd.DataFrame) -> dict[str, Any]:
     return {k: cov.attrs[k] for k in _RAW_COVERAGE_KEYS if k in cov.attrs}
 
 
+def _prefilter_bar_time_range(frame: pd.DataFrame, ts_min: int, ts_max: int) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    ts_i8 = _extract_datetime_i8(frame["timestamp_utc"])
+    if ts_i8 is None:
+        return frame
+    mask = (ts_i8 >= ts_min) & (ts_i8 <= ts_max)
+    return frame if bool(mask.all()) else frame.loc[mask]
+
+
+def _filter_by_bar_keys(frame: pd.DataFrame, key_frame: pd.DataFrame) -> pd.DataFrame:
+    """Filter frame to rows whose _BAR_KEYS appear in key_frame without constructing MultiIndex."""
+    if frame.empty or key_frame.empty:
+        return frame.iloc[:0].copy()
+    orig_attrs = getattr(frame, "attrs", None)
+    f_plain = frame.copy(deep=False)
+    f_plain.attrs = {}
+    k_plain = key_frame[_BAR_KEYS].copy(deep=False)
+    k_plain.attrs = {}
+    k_i8 = _extract_datetime_i8(k_plain["timestamp_utc"])
+    if k_i8 is not None and not bool((k_i8 == _NAT_I64).any()) and f_plain["timestamp_utc"].dtype == k_plain["timestamp_utc"].dtype:
+        cand = _prefilter_bar_time_range(f_plain, int(k_i8.min()), int(k_i8.max()))
+    else:
+        cand = f_plain
+    if cand.empty:
+        out = frame.iloc[:0].copy()
+    else:
+        aligned, _, _ = _keys_equal_aligned(cand, k_plain, _BAR_KEYS)
+        if aligned:
+            out = cand.copy()
+        else:
+            dedup_keys = k_plain.drop_duplicates()
+            joined = cand[_BAR_KEYS].merge(dedup_keys.assign(_keep=True), on=_BAR_KEYS, how="left", validate="many_to_one")
+            out = cand.loc[joined["_keep"].notna().to_numpy(dtype=bool)].copy()
+    if orig_attrs:
+        out.attrs = dict(orig_attrs)
+    return out
+
+
 def _slice_window_bars(
     bars: pd.DataFrame | None, window_raw: pd.DataFrame, *, sync_from_raw: bool = True,
 ) -> pd.DataFrame | None:
@@ -1929,18 +2133,43 @@ def _slice_window_bars(
     bars_plain.attrs = {}
     raw_plain = window_raw.copy(deep=False)
     raw_plain.attrs = {}
-    keys = raw_plain.loc[raw_plain["observed"], _BAR_KEYS] if "observed" in raw_plain.columns else raw_plain[_BAR_KEYS]
-    if keys.empty or bars_plain.empty:
+    obs_raw = raw_plain.loc[raw_plain["observed"]] if "observed" in raw_plain.columns else raw_plain
+    if obs_raw.empty or bars_plain.empty:
         window_bars = bars_plain.iloc[:0].copy()
     else:
-        key_idx = pd.MultiIndex.from_frame(keys.drop_duplicates())
-        window_bars = bars_plain.loc[pd.MultiIndex.from_frame(bars_plain[_BAR_KEYS]).isin(key_idx)].copy()
-        win_idx = pd.MultiIndex.from_frame(window_bars[_BAR_KEYS])
-        sync_cols = [col for col in window_bars.columns if col not in _BAR_KEYS and col in raw_plain.columns] if sync_from_raw else []
-        if sync_cols:
-            raw_reindexed = raw_plain.set_index(_BAR_KEYS)[sync_cols].reindex(win_idx)
+        sync_cols = [col for col in bars_plain.columns if col not in _BAR_KEYS and col in raw_plain.columns] if sync_from_raw else []
+        k_i8 = _extract_datetime_i8(obs_raw["timestamp_utc"])
+        if k_i8 is not None and not bool((k_i8 == _NAT_I64).any()) and bars_plain["timestamp_utc"].dtype == obs_raw["timestamp_utc"].dtype:
+            cand = _prefilter_bar_time_range(bars_plain, int(k_i8.min()), int(k_i8.max()))
+        else:
+            cand = bars_plain
+        aligned, k0_i8, k1_arr = _keys_equal_aligned(cand, obs_raw, _BAR_KEYS)
+        if aligned and (not sync_cols or (k0_i8 is not None and k1_arr is not None and _pair_keys_unique(k0_i8, k1_arr))):
+            window_bars = cand.copy()
             for col in sync_cols:
-                window_bars[col] = raw_reindexed[col].to_numpy()
+                window_bars[col] = obs_raw[col].to_numpy(copy=True)
+        elif cand.empty:
+            window_bars = bars_plain.iloc[:0].copy()
+        elif sync_cols:
+            right = obs_raw[[*_BAR_KEYS, *sync_cols]].copy(deep=False)
+            right.attrs = {}
+            joined = cand[_BAR_KEYS].merge(
+                right[_BAR_KEYS].assign(_rpos=np.arange(len(right), dtype=np.int64)),
+                on=_BAR_KEYS, how="left", validate="many_to_one",
+            )
+            rpos = joined["_rpos"].to_numpy()
+            hit_mask = ~np.isnan(rpos)
+            window_bars = cand.loc[hit_mask].copy()
+            matched_rpos = rpos[hit_mask].astype(np.intp)
+            for col in sync_cols:
+                window_bars[col] = right[col].take(matched_rpos).to_numpy()
+        else:
+            dedup_keys = obs_raw[_BAR_KEYS].drop_duplicates().copy(deep=False)
+            dedup_keys.attrs = {}
+            joined = cand[_BAR_KEYS].merge(
+                dedup_keys.assign(_keep=True), on=_BAR_KEYS, how="left", validate="many_to_one",
+            )
+            window_bars = cand.loc[joined["_keep"].notna().to_numpy(dtype=bool)].copy()
     if orig_attrs is not None:
         window_bars.attrs = _strip_coverage_attrs(orig_attrs)
         if any(k in orig_attrs for k in _RAW_COVERAGE_KEYS):
@@ -2314,13 +2543,8 @@ def _make_dyn_panel_evaluators(
     def _eval_dyn_pit_point(src_bars: pd.DataFrame, src_grid: pd.DataFrame, d: pd.Timestamp) -> pd.DataFrame:
         sub_clk, target_clk = clock.loc[clock[_AVAILABLE].le(d)].copy(), clock.loc[clock[_AVAILABLE].eq(d)].copy()
         win_clk = slot_replay.slice_clock_pit_window(factor, sub_clk)
-        win_keys = pd.MultiIndex.from_frame(win_clk[_BAR_KEYS])
-        sub_grid = src_grid.loc[pd.MultiIndex.from_frame(src_grid[_BAR_KEYS]).isin(win_keys)].copy()
-        sub_bars = (
-            src_bars.loc[pd.MultiIndex.from_frame(src_bars[_BAR_KEYS]).isin(win_keys)].copy()
-            if not src_bars.empty
-            else src_bars.iloc[:0].copy()
-        )
+        sub_grid = _filter_by_bar_keys(src_grid, win_clk)
+        sub_bars = _filter_by_bar_keys(src_bars, win_clk) if not src_bars.empty else src_bars.iloc[:0].copy()
         adj_b, adj_g = slot_replay._apply_dynamic_pit_slice(
             factor, slot, sub_bars, sub_grid, d, set(win_clk["instrument_id"].unique()),
             set(sub_grid["instrument_id"].unique()) if not sub_grid.empty else set(),
@@ -3333,17 +3557,36 @@ def _run_dynamic_bar_truncation_checks(
             trunc_cutoffs, active, [], period_bar_cutoffs, len(trunc_cutoffs), rng,
         )
     for tau in trunc_cutoffs:
-        sub_raw, sub_df = sub_pair_0 if (tau == first_tau and sub_pair_0 is not None) else _eval_bar_trunc(tau)
+        if tau == first_tau and sub_pair_0 is not None:
+            sub_raw, sub_df = sub_pair_0
+            sub_pair_0 = None
+        else:
+            sub_raw, sub_df = _eval_bar_trunc(tau)
         full_inner = sub_raw[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="inner")
         if pit_enabled and _is_target_only_omission(full_df, full_inner, sub_df, "timestamp_utc", tau, key_avail=key_avail if use_slot_clock else None):
             state["truncation"][_format_ts(tau)] = "missing_target"
+            del sub_raw, sub_df, full_inner
             continue
         full_slice = sub_raw[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
         _record_compare(
             state, full_slice, sub_df, keys=_BAR_KEYS, cutoff=tau,
             check_type="random_time_truncation", reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol,
         )
+        del sub_raw, sub_df, full_inner, full_slice
     return full_df, fixed_full_in, fixed_full_bars, fixed_times, _eval_bar_trunc
+
+
+def _trim_bar_pit_cache_entry(
+    raw_work: pd.DataFrame, raw_times: pd.Series, d: pd.Timestamp, pit_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Retain only cutoff-d rows needed by I7 after full-prefix scale checks finish."""
+    dkeys = raw_work.loc[raw_times.eq(d), _BAR_KEYS].reset_index(drop=True)
+    dkeys.attrs = {}
+    if dkeys.empty or pit_df.empty:
+        return dkeys.assign(factor_value=np.nan)
+    pit_plain = pit_df[[*_BAR_KEYS, "factor_value"]].copy(deep=False)
+    pit_plain.attrs = {}
+    return dkeys.merge(pit_plain, on=_BAR_KEYS, how="left", validate="one_to_one")
 
 
 def _run_dynamic_bar_future_and_scale_probes(
@@ -3422,12 +3665,16 @@ def _run_dynamic_bar_future_and_scale_probes(
                 )
             else:
                 pts = _build_interior_pit_pts(pit_candidates, period_bar_cutoffs, active_bar_probe_tau, trunc_cutoffs)
+            def _store_trimmed_bar_pit(d: pd.Timestamp, raw_out: pd.DataFrame) -> None:
+                bar_pit_cache[d] = _trim_bar_pit_cache_entry(raw_work, raw_times, d, raw_out)
+
             pit_cutoffs = _run_interior_global_scale_checks(
                 pts, keys=_BAR_KEYS,
-                eval_raw_fn=lambda d: bar_pit_cache.setdefault(d, eval_bar_win(_slice_bar_pit_window(raw_work, raw_times, d, pit_win), d)),
+                eval_raw_fn=lambda d: eval_bar_win(_slice_bar_pit_window(raw_work, raw_times, d, pit_win), d),
                 eval_mut_fn=lambda d: eval_bar_win(_slice_bar_pit_window(mutated_bar_raw, raw_times, d, pit_win), d),
-                state=state, rtol=rtol, atol=atol,
+                state=state, rtol=rtol, atol=atol, on_cutoff_compared=_store_trimmed_bar_pit,
             )
+        del mutated_bar_raw
 
     return active_bar_probe_tau, pit_cutoffs, pit_candidates, split_bar_cutoffs
 
@@ -3495,6 +3742,7 @@ def _run_dynamic_bar_bfill_nan_probe(
                 pre_adj=pre_adj_trunc,
                 pre_bars=full_probe_bars,
             )
+        del full_in, full_probe_bars, full_in_times, probe_full
     except (ValueError, TypeError, KeyError, ZeroDivisionError) as exc:
         checks.append(f"bfill_nan_probe_skipped:{type(exc).__name__}")
     else:
@@ -3507,6 +3755,8 @@ def _run_dynamic_bar_bfill_nan_probe(
                 keys=_BAR_KEYS, cutoff=probe_tau, check_type="bfill_nan_probe",
                 reason="lookahead_bfill_nan_probe_mismatch", rtol=rtol, atol=atol,
             )
+        del full_probe, trunc_probe
+    del probe_trunc
 
 
 def _run_dynamic_bar_i7_probe(
@@ -3540,11 +3790,22 @@ def _run_dynamic_bar_i7_probe(
     )
 
     def _bar_pit_pair(d: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame]:
+        dkeys = raw_work.loc[raw_times.eq(d), _BAR_KEYS].reset_index(drop=True)
+        dkeys.attrs = {}
         pit_d = bar_pit_cache.get(d)
         if pit_d is None:
-            pit_d = eval_bar_win(_slice_bar_pit_window(raw_work, raw_times, d, pit_win), d)
-        dkeys = raw_work.loc[raw_times.eq(d), _BAR_KEYS]
-        return dkeys.merge(pit_d, on=_BAR_KEYS, how="left", validate="one_to_one"), dkeys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+            pit_d = _trim_bar_pit_cache_entry(
+                raw_work, raw_times, d, eval_bar_win(_slice_bar_pit_window(raw_work, raw_times, d, pit_win), d),
+            )
+        else:
+            aligned_pit, _, _ = _keys_equal_aligned(dkeys, pit_d, _BAR_KEYS)
+            if not aligned_pit:
+                pit_plain = pit_d[[*_BAR_KEYS, "factor_value"]].copy(deep=False)
+                pit_plain.attrs = {}
+                pit_d = dkeys.merge(pit_plain, on=_BAR_KEYS, how="left", validate="one_to_one")
+        full_plain = full_df[[*_BAR_KEYS, "factor_value"]].copy(deep=False)
+        full_plain.attrs = {}
+        return pit_d, dkeys.merge(full_plain, on=_BAR_KEYS, how="left", validate="one_to_one")
 
     def _bar_scaled_full(s_map: Mapping[Any, float]) -> pd.DataFrame | None:
         assert fixed_full_in is not None
@@ -3555,7 +3816,9 @@ def _run_dynamic_bar_i7_probe(
         if not (did_grid or did_bars):
             return None
         _bind_bar_context(factor, scaled_bars, scaled_in, calendars)
-        return _eval_bar_grid_factor_frame(factor, scaled_in, bar_factor_frame=bar_factor_frame)
+        out = _eval_bar_grid_factor_frame(factor, scaled_in, bar_factor_frame=bar_factor_frame)
+        del scaled_in, scaled_bars
+        return out
 
     return _measure_price_scale_invariant(
         factor, pit_cutoffs=i7_bar_pts, scale_frames=(fixed_full_in, fixed_full_bars),
@@ -3674,6 +3937,7 @@ def _verify_dynamic_bar_grid_factor(
         n_pit_samples=n_pit_samples, rng=rng, bar_pit_cache=bar_pit_cache,
         state=state, checks=checks, rtol=rtol, atol=atol,
     )
+    del fixed_times, eval_bar_trunc
     _run_dynamic_bar_bfill_nan_probe(
         factor, bar_ctx, active_bar_probe_tau, _eval_bar_win, bar_factor_frame,
         pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
@@ -3687,6 +3951,8 @@ def _verify_dynamic_bar_grid_factor(
             pit_factor_col=pit_factor_col, n_pit_samples=n_pit_samples, bar_pit_cache=bar_pit_cache,
             state=state, checks=checks, rtol=rtol, atol=atol,
         )
+    bar_pit_cache.clear()
+    del fixed_full_in, fixed_full_bars, full_df
     return (
         state["reason"] is None, checks, [_format_ts(ts) for ts in trunc_cutoffs],
         [_format_ts(ts) for ts in pit_cutoffs],
@@ -5033,15 +5299,23 @@ def _try_load_cached_causal_gate(
             has_prep_spec = prep_fn() is not None
     if guard_state is not None and guard_state.tripped:
         raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+    expected_scope = slot_execution_mode.build_causal_gate_scope(factor)
+    if guard_state is not None and guard_state.tripped:
+        raise SideChannelDbReadError("unverifiable_side_channel_db_read")
     hit = load_causal_gate_cache(
         resolved_cache_dir, gate_cache_key, validate_evidence_fn=validate_causal_gate_evidence,
         result_cls=CausalGateResult, started=started, require_prepared_chunks=has_prep_spec,
+        expected_scope=expected_scope,
     )
     if guard_state is not None and guard_state.tripped:
         raise SideChannelDbReadError("unverifiable_side_channel_db_read")
     if hit is None:
         return None
-    cached_result, cached_chunk_sizes = hit
+    cached_result, cached_chunk_sizes, cached_scope = hit
+    if cached_result.causal_passed is True and cached_scope is not None:
+        scope_ok, _ = slot_execution_mode.causal_gate_scope_matches(factor, stored_scope=cached_scope)
+        if not scope_ok:
+            return None
     cached_result = replace(cached_result, **_cache_evidence(factor, resolved_cache_dir, True, enabled=True, hit=True))
     if apply_to_factor:
         if cached_result.causal_passed and cached_chunk_sizes is not None:
@@ -5051,6 +5325,7 @@ def _try_load_cached_causal_gate(
     return _apply_causal_gate_to_factor(
         factor, cached_result, gate_passed=cached_result.causal_passed,
         apply_to_factor=apply_to_factor, on_failure=on_failure, has_pit_fallback=has_pit_fallback,
+        gate_scope=cached_scope,
     )
 
 
@@ -5406,6 +5681,7 @@ def verify_factor_causality(
                 if (causal_passed and prepared_chunk_state["present"])
                 else None
             ),
+            causal_gate_scope=gate_scope,
         )
     return result
 
