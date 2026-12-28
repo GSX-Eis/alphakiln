@@ -1892,3 +1892,52 @@ def test_publish_reorder_and_commit_visibility_cb2_cb3(tmp_path: Path, case: str
             assert set(store.read_factor_values(approved_manifest=path).batch_id) == {"a"}
             assert db.execute("SELECT DISTINCT batch_id FROM published").fetchall() == [("a",)]
 
+
+@pytest.mark.parametrize("reader_kind", ["read_approved_values", "load_publish_manifest", "single_root", "create_approved_view"])
+def test_first_failed_publish_is_invisible(
+    tmp_path: Path, calendar: SessionCalendar, monkeypatch: pytest.MonkeyPatch, reader_kind: str,
+) -> None:
+    """Gate 1 R1 P1-1 (NERE-3504): reader observing missing lock before initial failed commit never reads uncommitted manifest."""
+    store, path = MarketFactorValueStore(tmp_path / "store"), tmp_path / "publish.json"
+    _, rec, _ = _commit_month_batch(
+        store, calendar, factor_id="alpha", batch_id="a", revision_id="v1",
+        start_session="2026-01-05", end_session="2026-01-16",
+    )
+    entry = _published_entry(store, "alpha", ("a",), rec["factor_identity_hash"], "v1")
+    checked, written, exists = Event(), Event(), Path.exists
+
+    def pause_after_missing_lock(target: Path) -> bool:
+        found = exists(target)
+        if target == path.with_name(".publish.json.lock") and not found:
+            checked.set()
+            written.wait(timeout=2)
+        return found
+
+    monkeypatch.setattr(Path, "exists", pause_after_missing_lock)
+
+    def invoke_reader() -> object:
+        if reader_kind == "read_approved_values":
+            return read_approved_values(path)
+        if reader_kind == "load_publish_manifest":
+            return load_publish_manifest(path)
+        if reader_kind == "single_root":
+            return store.read_factor_values(approved_manifest=path)
+        with duckdb.connect() as view_db:
+            return create_approved_view(view_db, path, "v_first")
+
+    with duckdb.connect() as db, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(invoke_reader)
+        assert checked.wait(timeout=0.5)
+
+        def fail_commit() -> None:
+            written.set()
+            wait([future], timeout=0.5)
+            raise duckdb.IOException("F5")
+
+        conn = SimpleNamespace(execute=db.execute, begin=db.begin, rollback=db.rollback, commit=fail_commit)
+        with pytest.raises(duckdb.IOException, match="F5"):
+            apply_approved_publish(path, [entry], duckdb_conn=conn)
+        with pytest.raises(ValueError, match="Failed to load publish manifest"):
+            future.result(timeout=3)
+
+

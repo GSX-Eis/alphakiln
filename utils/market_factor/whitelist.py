@@ -49,11 +49,13 @@ def _manifest_lock(manifest_path: Path, *, shared: bool = False) -> Iterator[Non
 def _read_manifest_json_file(manifest_path: str | Path, *, locked: bool = True) -> Any:
     path = Path(manifest_path).expanduser().resolve()
     try:
-        if locked and (path.exists() or path.with_name(f".{path.name}.lock").exists()):
+        if not locked:
+            raw_text = path.read_text(encoding="utf-8")
+        elif not path.exists() and not path.with_name(f".{path.name}.lock").exists():
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+        else:
             with _manifest_lock(path, shared=True):
                 raw_text = path.read_text(encoding="utf-8")
-        else:
-            raw_text = path.read_text(encoding="utf-8")
         return json.loads(raw_text)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Failed to load publish manifest {path}: {exc}") from exc

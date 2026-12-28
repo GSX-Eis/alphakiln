@@ -1,6 +1,7 @@
 """Immutable publish manifest management, multi-root reads, rollback, and removal."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -199,7 +200,7 @@ def create_approved_view(
     if isinstance(manifest, (str, Path)):
         path = Path(manifest).expanduser().resolve()
         if not path.parent.is_dir() or (not path.exists() and not path.with_name(f".{path.name}.lock").exists()):
-            _load_publish_manifest_unlocked(path)
+            raise ValueError(f"Failed to load publish manifest {path}: {os.strerror(errno.ENOENT)}")
         with _manifest_lock(path):
             _apply(_load_publish_manifest_unlocked(path))
     else:
