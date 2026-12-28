@@ -1444,3 +1444,73 @@ def test_nere3265_capital_batch_failed_tier_error_fallback(
     assert tier.ok is False
     assert tier.exit_code == expected_exit
     assert tier.error == expected_msg
+
+
+def test_nere3476_execution_record_weekly_and_sparse_calendar_annualization() -> None:
+    """NERE-3476 Spec-First #5 (I2): execution_record metrics, drop-Top-k, and delta-Sharpe align on 52.0 / 365/7."""
+    utc = SessionCalendar("UTC_24X7", "2024-12-23", "2026-02-01")
+    grid = utc.bar_grid("1w", "2025-01-05", "2026-01-18")
+    ts = pd.DatetimeIndex(grid["timestamp_utc"][:52])
+    sids = [str(s) for s in grid["session_id"][:52]]
+    pnls = [1.0 if i % 2 == 0 else 2.0 for i in range(52)]
+    eq = pa.table({
+        "timestamp_utc": pa.array(ts, type=pa.timestamp("ns", tz="UTC")),
+        "session_date": pa.array(sids, type=pa.string()),
+        "equity": pa.array(100.0 + np.cumsum(pnls), type=pa.float64()),
+        "pnl": pa.array(pnls, type=pa.float64()),
+    }, schema=TABLE_SCHEMAS["equity"])
+    rec = _make_record(equity=eq, calendar_id="UTC_24X7")
+
+    pm_1w = compute_record_metrics(rec, book=100.0, capital_base=100.0, session_calendar=utc, bar_frequency="1w")
+    expected_sharpe = 0.015 / float(np.std([p / 100.0 for p in pnls], ddof=1)) * float(np.sqrt(52.0))
+    assert pm_1w.annual_trading_days == 52.0
+    assert pm_1w.returns == pytest.approx(0.78, abs=1e-12)
+    assert pm_1w.sharpe == pytest.approx(expected_sharpe, abs=1e-10)
+
+    # Intraday bar_frequency still annualizes session-aggregated PnL by sessions/year (365.0)
+    pm_1h = compute_record_metrics(rec, book=100.0, capital_base=100.0, session_calendar=utc, bar_frequency="1h")
+    assert pm_1h.annual_trading_days == 365.0
+
+    # drop-Top-k and compute_delta_sharpe propagate bar_frequency='1w' -> 52.0
+    drop_res = analyze_drop_top_k(rec, k=0, book=100.0, capital_base=100.0, session_calendar=utc, bar_frequency="1w")
+    assert drop_res.baseline_metrics.annual_trading_days == 52.0
+    assert drop_res.adjusted_metrics.annual_trading_days == 52.0
+
+    bench_pnls = [0.5 if i % 2 == 0 else 1.5 for i in range(52)]
+    bench_eq = pa.table({
+        "timestamp_utc": pa.array(ts, type=pa.timestamp("ns", tz="UTC")),
+        "session_date": pa.array(sids, type=pa.string()),
+        "equity": pa.array(100.0 + np.cumsum(bench_pnls), type=pa.float64()),
+        "pnl": pa.array(bench_pnls, type=pa.float64()),
+    }, schema=TABLE_SCHEMAS["equity"])
+    bench_rec = _make_record(equity=bench_eq, calendar_id="UTC_24X7")
+    dsr_1w = compute_delta_sharpe(
+        rec, bench_rec, session_calendar=utc, start_date=sids[0], end_date=sids[-1],
+        candidate_capital_base=100.0, benchmark_capital_base=100.0, bar_frequency="1w",
+    )
+    assert dsr_1w.status == "ok"
+    assert dsr_1w.annual_trading_days == 52.0
+    assert dsr_1w.candidate_sharpe == pytest.approx(expected_sharpe, abs=1e-10)
+
+    # Sparse custom W-MON calendar -> 365.0 / 7.0
+    w_mon = SessionCalendar("W_MON", "2025-01-01", "2025-12-31", custom_sessions={
+        "timezone": "UTC", "weekdays": [0],
+        "segments": [{"open": "09:00", "close": "16:00", "open_day_offset": 0, "close_day_offset": 0}],
+    })
+    w_grid = w_mon.bar_grid("1d", "2025-01-06", "2025-02-03")
+    w_pnls = [1.0, 2.0, 1.0, 2.0, 1.0][: len(w_grid)]
+    w_eq = pa.table({
+        "timestamp_utc": pa.array(pd.DatetimeIndex(w_grid["timestamp_utc"]), type=pa.timestamp("ns", tz="UTC")),
+        "session_date": pa.array([str(s) for s in w_grid["session_id"]], type=pa.string()),
+        "equity": pa.array(100.0 + np.cumsum(w_pnls), type=pa.float64()),
+        "pnl": pa.array(w_pnls, type=pa.float64()),
+    }, schema=TABLE_SCHEMAS["equity"])
+    w_rec = _make_record(equity=w_eq, calendar_id="W_MON")
+    w_pm = compute_record_metrics(w_rec, book=100.0, capital_base=100.0, session_calendar=w_mon)
+    assert w_pm.annual_trading_days == pytest.approx(365.0 / 7.0)
+    w_dsr = compute_delta_sharpe(
+        w_rec, w_rec, session_calendar=w_mon,
+        start_date=str(w_grid["session_id"].iloc[0]), end_date=str(w_grid["session_id"].iloc[-1]),
+        candidate_capital_base=100.0, benchmark_capital_base=100.0,
+    )
+    assert w_dsr.annual_trading_days == pytest.approx(365.0 / 7.0)

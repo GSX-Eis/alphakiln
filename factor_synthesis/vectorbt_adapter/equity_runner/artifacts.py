@@ -32,7 +32,7 @@ from utils.contracts.execution_record import (
 )
 from utils.data_store import binding_contract, publish_outputs
 from utils.local_outputs import write_json
-from utils.session_calendar import CalendarCoverageError, SessionCalendar, calendar_annual_sessions
+from utils.session_calendar import CalendarCoverageError, SessionCalendar, calendar_annual_periods
 from utils.time_axis import BarSchedule, Frequency
 
 
@@ -868,12 +868,10 @@ def _resolve_record_periods_per_year(
     bucket_strategy: str | None = None,
 ) -> Optional[float]:
     del eq_dates
-    sessions_per_year = float(calendar_annual_sessions(cal))
     freq_obj = Frequency.parse(bar_freq)
-    if freq_obj.kind == "session":
-        return sessions_per_year
-    if freq_obj.kind == "week":
-        return 52.0
+    if freq_obj.kind in ("session", "week"):
+        return float(calendar_annual_periods(cal, freq_obj))
+    sessions_per_year = float(calendar_annual_periods(cal, freq_obj, series_unit="session"))
     profile = getattr(slot, "market_db_profile", None) if slot is not None else None
     if profile is not None:
         for raw_f, count in (getattr(profile, "market_rules", None) or {}).get("bars_per_session", {}).items():
@@ -1195,6 +1193,7 @@ def write_execution_record_artifact(
     metrics = compute_record_metrics(
         record, book=init_cash, capital_base=init_cash,
         session_calendar=cal, bar_frequency=None if fill_timestamp_lookup is not None else bar_freq,
+        annual_trading_days=float(calendar_annual_periods(cal, bar_freq)),
     ).to_dict()
     return str(written_dir), metrics
 

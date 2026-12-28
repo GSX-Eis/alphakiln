@@ -10,9 +10,12 @@ from typing import Any, Literal
 
 import numpy as np, pandas as pd, pyarrow as pa
 from backtest_and_analysis.evaluation.types import PortfolioMetrics
-from backtest_and_analysis.execution_record.metrics import _group_session_dates, _resolve_fill_session_positions, compute_record_metrics
+from backtest_and_analysis.execution_record.metrics import (
+    _group_session_dates, _resolve_annual_trading_days, _resolve_fill_session_positions, compute_record_metrics,
+)
 from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError, TABLE_SCHEMAS
-from utils.session_calendar import CalendarCoverageError, SessionCalendar, calendar_annual_sessions
+from utils.session_calendar import CalendarCoverageError, SessionCalendar
+from utils.time_axis import Frequency
 
 DropTopKMode = Literal["attribution", "counterfactual_rerun"]
 RebalanceRule = Literal["daily", "buy_and_hold"]
@@ -624,7 +627,7 @@ def compute_delta_sharpe(
     session_calendar: SessionCalendar, start_date: str | None = None, end_date: str | None = None,
     candidate_capital_base: float | None = None, benchmark_capital_base: float | None = None,
     w_base: float = 0.0, w_cand: float = 1.0, rebalance: RebalanceRule = "daily",
-    missing_policy: MissingPolicy = "propagate_nan",
+    missing_policy: MissingPolicy = "propagate_nan", bar_frequency: str | None = None,
 ) -> DeltaSharpeResult:
     """Compute ``ΔSR = SR(blended) - SR(benchmark)`` on one frozen declarative calendar axis.
 
@@ -647,8 +650,18 @@ def compute_delta_sharpe(
     if s_date is not None and e_date is not None and s_date > e_date:
         raise ValueError(f"start_date ({s_date}) must be <= end_date ({e_date})")
 
-    expected_dates = [ts.strftime("%Y-%m-%d") for ts in session_calendar.sessions(s_date, e_date)]
-    ann_days = float(calendar_annual_sessions(session_calendar))
+    ann_days = _resolve_annual_trading_days(
+        session_calendar=session_calendar, bar_frequency=bar_frequency,
+    )
+    if (
+        bar_frequency is not None
+        and Frequency.parse(bar_frequency).kind == "week"
+        and hasattr(session_calendar, "_intervals")
+    ):
+        grid = session_calendar.bar_grid(bar_frequency, s_date, e_date)
+        expected_dates = [str(d) for d in grid["session_id"].tolist()]
+    else:
+        expected_dates = [ts.strftime("%Y-%m-%d") for ts in session_calendar.sessions(s_date, e_date)]
     cand_arr = _align_returns(
         candidate, label="candidate", session_calendar=session_calendar, expected_dates=expected_dates,
         capital_base=candidate_capital_base, rebalance=rebalance, start_date=s_date, end_date=e_date,

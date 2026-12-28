@@ -2901,3 +2901,101 @@ def test_preflight_accepts_open_modern_results_db(tmp_path: Path) -> None:
         _create_tables(conn)
         tsa.ingest_legacy_daily_evaluations(out, results, expected_count=1, run_id="modern")
         assert conn.execute("SELECT neutralization_mode FROM bar_evaluation_runs").fetchall() == [("industry",)]
+
+
+def test_nere3476_portfolio_annual_trading_days_persistence_and_legacy_compat(tmp_path: Path) -> None:
+    """NERE-3476 Spec-First #5: persist annual_trading_days=52.0 in DuckDB and read/migrate legacy tables."""
+    from backtest_and_analysis.bar_evaluation.readonly_facade import (
+        fetch_grouped_evaluation_tables, fetch_portfolio_metrics_for_run,
+    )
+    from backtest_and_analysis.time_series import (
+        BarReturnLabeler, RESULT_SCHEMA_VERSION, ResultIdentity, evaluate_bars, write_evaluation_artifacts,
+    )
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis import BarSchedule
+
+    utc = SessionCalendar("UTC_24X7", "2025-12-22", "2026-02-08")
+    slots = BarSchedule(utc, "1w").session_slots()
+    ts = pd.DatetimeIndex(slots["start_utc"][:5])
+    cov_end = slots["end_utc"].iloc[4] - pd.Timedelta(seconds=1)
+    bars = pd.DataFrame({
+        "timestamp_utc": ts, "instrument_id": "BTC", "frequency": "1w",
+        "open": [100.0] * 5, "high": [102.0] * 5, "low": [100.0] * 5,
+        "close": [100.0, 101.0, 102.0, 101.0, 102.0], "volume": 1.0,
+        "source": "SYNTHETIC", "data_version": "v1", "factor_value": 1.0,
+    })
+    bars.attrs["raw_coverage_by_key"] = {("BTC", "1w"): (ts[0], cov_end)}
+    res = evaluate_bars(
+        bars,
+        labeler=BarReturnLabeler(utc, horizons=[1], boundary_policy="cross_session", continuous_source="unadjusted_spot"),
+        analysis_mode="time_series", min_ic_samples=2, n_quantiles=2,
+    )
+    rid = ResultIdentity("9" * 64, {"bars.csv": "8" * 64}, utc.calendar_hash, "test", RESULT_SCHEMA_VERSION)
+    eval_dir = tmp_path / "weekly_eval"
+    paths = write_evaluation_artifacts(res, eval_dir, result_identity=rid)
+    hashes = {k: store.sha256_file(p) for k, p in paths.items()}
+
+    db = tmp_path / "weekly.duckdb"
+    receipt = ingest_evaluation(db, eval_dir, expected_hashes=hashes, run_id="w1")
+    assert receipt.status == "inserted" and receipt.portfolio_rows == 2
+    detail = query_bar_evaluation_detail(db, receipt.identity_hash)
+    assert all(row["annual_trading_days"] == 52.0 for row in detail["portfolio_metrics"])
+    with _open_read_only(db) as conn:
+        per_run = fetch_portfolio_metrics_for_run(conn, receipt.identity_hash)
+        grouped = fetch_grouped_evaluation_tables(conn, [receipt.identity_hash])["portfolio_metrics"][receipt.identity_hash]
+        assert all(row["annual_trading_days"] == 52.0 for row in per_run)
+        assert all(row["annual_trading_days"] == 52.0 for row in grouped)
+
+    # Conflict detection when annual_trading_days is tampered on re-ingest
+    tampered_dir = tmp_path / "tampered_eval"
+    copytree(eval_dir, tampered_dir)
+    t_sum = json.loads((tampered_dir / "summary.json").read_text(encoding="utf-8"))
+    t_sum["portfolio_metrics"][0]["annual_trading_days"] = 252.0
+    (tampered_dir / "summary.json").write_text(json.dumps(t_sum), encoding="utf-8")
+    t_hashes = {**hashes, "summary": store.sha256_file(tampered_dir / "summary.json")}
+    with pytest.raises(BarEvaluationConflictError, match="annual_trading_days"):
+        ingest_evaluation(db, tampered_dir, expected_hashes=t_hashes, run_id="w1")
+
+    # Fail-closed validation on invalid annual_trading_days values
+    for bad_val in (0, -10.0, True, "52"):
+        t_sum["portfolio_metrics"][0]["annual_trading_days"] = bad_val
+        (tampered_dir / "summary.json").write_text(json.dumps(t_sum), encoding="utf-8")
+        bad_hashes = {**hashes, "summary": store.sha256_file(tampered_dir / "summary.json")}
+        with pytest.raises(BarEvaluationIntegrityError, match="annual_trading_days"):
+            ingest_evaluation(db, tampered_dir, expected_hashes=bad_hashes, run_id="w1")
+
+    # Legacy summary.json without annual_trading_days + legacy DuckDB table without annual_trading_days column
+    legacy_dir = tmp_path / "legacy_eval"
+    rid_legacy = ResultIdentity("7" * 64, {"bars.csv": "6" * 64}, utc.calendar_hash, "test", RESULT_SCHEMA_VERSION)
+    l_paths = write_evaluation_artifacts(res, legacy_dir, result_identity=rid_legacy)
+    l_sum = json.loads(l_paths["summary"].read_text(encoding="utf-8"))
+    for row in l_sum["portfolio_metrics"]:
+        row.pop("annual_trading_days", None)
+    l_paths["summary"].write_text(json.dumps(l_sum), encoding="utf-8")
+    l_hashes = {k: store.sha256_file(p) for k, p in l_paths.items()}
+    legacy_hid = rid_legacy.identity_hash()
+
+    legacy_db = tmp_path / "legacy_pm_col.duckdb"
+    with duckdb.connect(str(legacy_db)) as conn:
+        _create_tables(conn)
+        conn.execute("ALTER TABLE bar_evaluation_portfolio_metrics DROP COLUMN annual_trading_days")
+    l_receipt = ingest_evaluation(legacy_db, legacy_dir, expected_hashes=l_hashes, run_id="legacy")
+    assert l_receipt.status == "inserted" and l_receipt.portfolio_rows == 2
+    assert ingest_evaluation(legacy_db, legacy_dir, expected_hashes=l_hashes, run_id="legacy").status == "noop"
+
+    # Read-only queries on legacy DuckDB table (without annual_trading_days column) return None cleanly
+    assert all(r["annual_trading_days"] is None for r in query_bar_evaluations(legacy_db)["portfolio_metrics"])
+    assert all(r["annual_trading_days"] is None for r in query_bar_evaluation_detail(legacy_db, legacy_hid)["portfolio_metrics"])
+    with _open_read_only(legacy_db) as conn:
+        assert all(r["annual_trading_days"] is None for r in fetch_portfolio_metrics_for_run(conn, legacy_hid))
+        assert all(
+            r["annual_trading_days"] is None
+            for r in fetch_grouped_evaluation_tables(conn, [legacy_hid])["portfolio_metrics"][legacy_hid]
+        )
+
+    # Ingesting a new run with annual_trading_days=52.0 upgrades the nullable column seamlessly
+    w_receipt = ingest_evaluation(legacy_db, eval_dir, expected_hashes=hashes, run_id="new_after_legacy")
+    assert w_receipt.status == "inserted"
+    assert all(r["annual_trading_days"] is None for r in query_bar_evaluation_detail(legacy_db, legacy_hid)["portfolio_metrics"])
+    assert all(r["annual_trading_days"] == 52.0 for r in query_bar_evaluation_detail(legacy_db, receipt.identity_hash)["portfolio_metrics"])
+    store.migrate_bar_evaluation_db(legacy_db)

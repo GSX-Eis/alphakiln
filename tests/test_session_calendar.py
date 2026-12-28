@@ -504,3 +504,86 @@ def test_calendar_hash_ignores_dependency_version(monkeypatch, package):
     monkeypatch.setattr(metadata, "version", drifted)
     monkeypatch.setattr(sc, "version", drifted, raising=False)
     assert sc.SessionCalendar(*args).calendar_hash == baseline
+
+
+@pytest.mark.parametrize(
+    ("cal_factory", "frequency", "series_unit", "expected"),
+    [
+        # W-MON sparse custom calendar (Mondays only)
+        (lambda: SessionCalendar('W_MON', '2025-01-01', '2025-12-31', custom_sessions={
+            'timezone': 'UTC', 'weekdays': [0], 'segments': [{'open': '09:00', 'close': '16:00'}],
+        }), '1d', 'session', 365.0 / 7.0),
+        (lambda: SessionCalendar('W_MON', '2025-01-01', '2025-12-31', custom_sessions={
+            'timezone': 'UTC', 'weekdays': [0], 'segments': [{'open': '09:00', 'close': '16:00'}],
+        }), '1h', 'session', 365.0 / 7.0),
+        (lambda: SessionCalendar('W_MON', '2025-01-01', '2025-12-31', custom_sessions={
+            'timezone': 'UTC', 'weekdays': [0], 'segments': [{'open': '09:00', 'close': '16:00'}],
+        }), '4h', 'session', 365.0 / 7.0),
+        (lambda: SessionCalendar('W_MON', '2025-01-01', '2025-12-31', custom_sessions={
+            'timezone': 'UTC', 'weekdays': [0], 'segments': [{'open': '09:00', 'close': '16:00'}],
+        }), '1w', 'session', 52.0),
+        # Multi-weekday sparse calendars (2, 3, 4 weekdays)
+        (lambda: SessionCalendar('W_2D', '2025-01-01', '2025-01-31', custom_sessions={
+            'timezone': 'UTC', 'weekdays': [0, 3], 'segments': [{'open': '09:00', 'close': '15:00'}],
+        }), '1d', 'session', 365.0 * 2.0 / 7.0),
+        (lambda: SessionCalendar('W_3D', '2025-01-01', '2025-01-31', custom_sessions={
+            'timezone': 'UTC', 'weekdays': [0, 2, 4], 'segments': [{'open': '09:00', 'close': '15:00'}],
+        }), '1d', 'session', 365.0 * 3.0 / 7.0),
+        (lambda: SessionCalendar('W_4D', '2025-01-01', '2025-01-31', custom_sessions={
+            'timezone': 'UTC', 'weekdays': [0, 1, 2, 3], 'segments': [{'open': '09:00', 'close': '15:00'}],
+        }), '1d', 'session', 365.0 * 4.0 / 7.0),
+        # Weekly 1w always 52.0 across calendars (including None)
+        (lambda: None, '1w', 'session', 52.0),
+        (lambda: SessionCalendar('UTC_24X7', '2025-01-01', '2025-12-31'), '1w', 'session', 52.0),
+        (lambda: SessionCalendar('XSHG', '2025-01-01', '2025-12-31'), '1w', 'session', 52.0),
+        # Intraday session-unit zero drift
+        (lambda: SessionCalendar('XSHG', '2025-01-01', '2025-01-31'), '1m', 'session', 252.0),
+        (lambda: SessionCalendar('XSHG', '2025-01-01', '2025-01-31'), '1h', 'session', 252.0),
+        (lambda: SessionCalendar('XSHG', '2025-01-01', '2025-01-31'), '4h', 'session', 252.0),
+        (lambda: SessionCalendar('UTC_24X7', '2025-01-01', '2025-01-31'), '1m', 'session', 365.0),
+        (lambda: SessionCalendar('UTC_24X7', '2025-01-01', '2025-01-31'), '1h', 'session', 365.0),
+        (lambda: SessionCalendar('UTC_24X7', '2025-01-01', '2025-01-31'), '4h', 'session', 365.0),
+        # Intraday period-unit multiplies by regular bars/session
+        (lambda: SessionCalendar('UTC_24X7', '2025-01-01', '2025-01-31'), '1h', 'period', 365.0 * 24.0),
+        (lambda: SessionCalendar('UTC_24X7', '2025-01-01', '2025-01-31'), '4h', 'period', 365.0 * 6.0),
+        # Explicit dates-only full-year sparse calendar freezes static basis from declared span
+        (lambda: SessionCalendar('DATES_52_MON', '2025-01-01', '2025-12-31', custom_sessions={
+            'timezone': 'UTC',
+            'dates': [d.strftime('%Y-%m-%d') for d in pd.date_range('2025-01-01', '2025-12-31', freq='W-MON')],
+            'segments': [{'open': '09:00', 'close': '16:00'}],
+        }), '1d', 'session', 52.0),
+        (lambda: SessionCalendar('DATES_12_MONTHLY', '2025-01-01', '2025-12-31', custom_sessions={
+            'timezone': 'UTC',
+            'dates': [f'2025-{m:02d}-01' for m in range(1, 13)],
+            'segments': [{'open': '09:00', 'close': '16:00'}],
+        }), '1d', 'session', 12.0),
+    ],
+)
+def test_calendar_annual_periods_contract_nere3476(cal_factory, frequency, series_unit, expected):
+    """NERE-3476 (I1/I2): declarative static annualization across 1w, sparse custom, and intraday."""
+    from utils.session_calendar import calendar_annual_periods, calendar_annual_sessions
+
+    cal = cal_factory()
+    assert calendar_annual_periods(cal, frequency, series_unit=series_unit) == pytest.approx(expected)
+    if frequency == '1d' and series_unit == 'session':
+        assert calendar_annual_sessions(cal) == pytest.approx(expected)
+
+
+def test_calendar_annual_periods_fail_closed_and_i1_static_nere3476():
+    """NERE-3476: 1M stays fail-closed; W-MON basis is invariant to coverage truncation and holidays."""
+    from utils.session_calendar import calendar_annual_periods
+
+    w_mon_2y = SessionCalendar('W_MON', '2025-01-01', '2026-12-31', custom_sessions={
+        'timezone': 'UTC', 'weekdays': [0], 'overrides': {'2025-01-06': None},
+        'segments': [{'open': '09:00', 'close': '16:00'}],
+    })
+    w_mon_1y = SessionCalendar('W_MON', '2025-01-01', '2025-12-31', custom_sessions={
+        'timezone': 'UTC', 'weekdays': [0], 'overrides': {'2025-01-06': None},
+        'segments': [{'open': '09:00', 'close': '16:00'}],
+    })
+    assert calendar_annual_periods(w_mon_2y, '1d') == pytest.approx(365.0 / 7.0)
+    assert calendar_annual_periods(w_mon_1y, '1d') == pytest.approx(365.0 / 7.0)
+    with pytest.raises(ValueError, match='Invalid frequency'):
+        calendar_annual_periods(w_mon_2y, '1M')
+    with pytest.raises(ValueError, match='series_unit'):
+        calendar_annual_periods(w_mon_2y, '1d', series_unit='invalid')  # type: ignore[arg-type]

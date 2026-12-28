@@ -25,7 +25,7 @@ from .schema import (
     _IC_TABLE_COLUMNS, _PORTFOLIO_JSON_COLUMNS, _PORTFOLIO_TABLE, _PORTFOLIO_TABLE_COLUMNS, _QUANTILE_TABLE_COLUMNS,
     _RUN_ALL_COLUMNS, _RUN_JSON_COLUMNS, _RUN_OPTIONAL_COLUMN_TYPES, _SPLIT_JSON_COLUMNS, _SPLIT_NAMES,
     _SPLIT_TABLE, _SPLIT_TABLE_COLUMNS, BAR_EVALUATION_TABLES, VALID_ANALYSIS_MODES,
-    BarEvaluationPreconditionError, _catalog_columns,
+    BarEvaluationPreconditionError, _catalog_columns, _portfolio_select_sql,
 )
 from .validation import _validate_db_target_path
 
@@ -395,7 +395,8 @@ def query_bar_evaluations(
             split_rows = _decode_table_rows(_SPLIT_TABLE_COLUMNS, rows, json_cols=_SPLIT_JSON_COLUMNS)
         if hashes and _PORTFOLIO_TABLE in catalog:
             p_where, p_params = (" AND split = ?", [hashes, split]) if split is not None else ("", [hashes])
-            p_rows = conn.execute(f"SELECT {', '.join(_PORTFOLIO_TABLE_COLUMNS)} FROM {_PORTFOLIO_TABLE} WHERE identity_hash IN (SELECT unnest(?)){p_where} ORDER BY identity_hash, row_index", p_params).fetchall()
+            p_select = _portfolio_select_sql(catalog[_PORTFOLIO_TABLE])
+            p_rows = conn.execute(f"SELECT {p_select} FROM {_PORTFOLIO_TABLE} WHERE identity_hash IN (SELECT unnest(?)){p_where} ORDER BY identity_hash, row_index", p_params).fetchall()
             portfolio_rows = _decode_table_rows(_PORTFOLIO_TABLE_COLUMNS, p_rows, json_cols=_PORTFOLIO_JSON_COLUMNS)
         if not hashes:
             return {"run_count": 0, "runs": [], "ic_by_horizon": [], "quantile_stats": [], "cross_sections": [], "split_metrics": [], "portfolio_metrics": []}

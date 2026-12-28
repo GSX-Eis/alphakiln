@@ -11,7 +11,7 @@ import numpy.typing as npt
 import pyarrow as pa
 
 from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError
-from utils.session_calendar import CalendarCoverageError, SessionCalendar, calendar_annual_sessions
+from utils.session_calendar import CalendarCoverageError, SessionCalendar, calendar_annual_periods
 
 if TYPE_CHECKING:
     from backtest_and_analysis.evaluation.types import (
@@ -32,8 +32,9 @@ def _resolve_annual_trading_days(
     annual_trading_days: float | None = None,
     *,
     session_calendar: SessionCalendar | None = None,
+    bar_frequency: str | None = None,
 ) -> float:
-    """Resolve positive finite annualization basis: explicit > calendar > 252.0."""
+    """Resolve positive finite annualization basis: explicit > calendar/frequency > 252.0."""
     if annual_trading_days is not None:
         if isinstance(annual_trading_days, (bool, np.bool_)) or not isinstance(
             annual_trading_days, (int, float, np.integer, np.floating)
@@ -43,8 +44,8 @@ def _resolve_annual_trading_days(
         if not isfinite(resolved) or resolved <= 0.0:
             raise ValueError(f"annual_trading_days must be finite and > 0, got {annual_trading_days!r}")
         return resolved
-    if session_calendar is not None:
-        return float(calendar_annual_sessions(session_calendar))
+    if session_calendar is not None or bar_frequency is not None:
+        return float(calendar_annual_periods(session_calendar, bar_frequency or "1d"))
     return ANNUAL_TRADING_DAYS
 
 
@@ -273,8 +274,8 @@ def compute_record_metrics(
     require a declarative ``session_calendar``; missing calendar, non-session gaps, uncovered
     dates, or timestamps exceeding ``equity.timestamp_utc[-1]`` raise ``ExecutionRecordError``
     naming ``fills.timestamp_utc``. Annualization uses explicit ``annual_trading_days``,
-    otherwise derives sessions/year from ``session_calendar`` via ``calendar_annual_sessions``,
-    and defaults to ``252.0``.
+    otherwise derives periods/year from ``session_calendar`` and ``bar_frequency`` via
+    ``calendar_annual_periods``, and defaults to ``252.0``.
     """
     from backtest_and_analysis.evaluation.types import LongShortCountSummary, PortfolioMetrics
 
@@ -282,7 +283,9 @@ def compute_record_metrics(
         raise ValueError(f"book must be finite and > 0, got {book!r}")
     if not isfinite(capital_base) or capital_base <= 0.0:
         raise ValueError(f"capital_base must be finite and > 0, got {capital_base!r}")
-    ann_days = _resolve_annual_trading_days(annual_trading_days, session_calendar=session_calendar)
+    ann_days = _resolve_annual_trading_days(
+        annual_trading_days, session_calendar=session_calendar, bar_frequency=bar_frequency,
+    )
 
     eq = record.equity
     n_periods = int(eq.num_rows)

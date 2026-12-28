@@ -3367,3 +3367,35 @@ def test_jq_ashare_legacy_intraday_rotation_snapshot(monkeypatch: pytest.MonkeyP
         finally:
             runner_1d.close()
 
+
+def test_nere3476_slot_provider_and_record_artifacts_sparse_and_weekly_annualization() -> None:
+    """NERE-3476: slot_provider and equity_runner/artifacts delegate to calendar_annual_periods."""
+    from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import _resolve_record_periods_per_year
+    from utils.session_calendar import SessionCalendar
+
+    w_mon = SessionCalendar(
+        "W_MON",
+        "2025-01-01",
+        "2025-12-31",
+        custom_sessions={
+            "timezone": "UTC",
+            "weekdays": [0],
+            "segments": [{"open": "09:00", "close": "13:00", "open_day_offset": 0, "close_day_offset": 0}],
+        },
+    )
+    runner_1d = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}}, frequency="1d")
+    runner_1h = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}}, frequency="1h")
+    runner_1w = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}}, frequency="1w")
+    try:
+        assert runner_1d._slot_provider.annualization_spec(calendar=w_mon) == ("1D", "52D", 52.0)
+        wf_1h, _, bars_1h = runner_1h._slot_provider.annualization_spec(calendar=w_mon)
+        assert pd.Timedelta(wf_1h) == pd.Timedelta("1h") and bars_1h == pytest.approx((365.0 / 7.0) * 4.0)
+        assert runner_1w._slot_provider.annualization_spec(calendar=w_mon) == ("1W", "52W", 52.0)
+        assert _resolve_record_periods_per_year(w_mon, "1d", []) == pytest.approx(365.0 / 7.0)
+        assert _resolve_record_periods_per_year(w_mon, "1w", []) == pytest.approx(52.0)
+        assert _resolve_record_periods_per_year(w_mon, "1h", []) == pytest.approx((365.0 / 7.0) * 4.0)
+    finally:
+        runner_1d.close()
+        runner_1h.close()
+        runner_1w.close()
+
