@@ -49,6 +49,18 @@ LEGACY_EXPORTS = {
 }
 
 
+# Explicit public API additions introduced after the original storage module split
+# (kept disjoint from LEGACY_EXPORTS so exact export-surface drift is still caught).
+PUBLIC_EXPORT_ADDITIONS = {
+    "market_factor": """
+        DEFAULT_APPROVED_VIEW_NAME PUBLISH_MANIFEST_SCHEMA_VERSION
+        PublishManifest PublishedFactorEntry apply_approved_publish
+        approved_view_sql create_approved_view load_publish_manifest
+        read_approved_values remove_published_factor rollback_to_last_known_good
+    """,
+}
+
+
 PACKAGE_PARENTS = {
     "market_factor": "utils",
     "bar_evaluation": "backtest_and_analysis",
@@ -66,7 +78,10 @@ def test_storage_public_exports_match_original_module(package: str) -> None:
         with pytest.raises(ModuleNotFoundError):
             import_module(f"utils.{package}")
     current = import_module(f"{parent_pkg}.{package}")
-    expected = set(LEGACY_EXPORTS[package].split())
+    legacy = set(LEGACY_EXPORTS[package].split())
+    additions = set(PUBLIC_EXPORT_ADDITIONS.get(package, "").split())
+    assert legacy.isdisjoint(additions)
+    expected = legacy | additions
 
     assert set(current.__all__) == expected
     assert expected <= {name for name in vars(current) if not name.startswith("_")}
