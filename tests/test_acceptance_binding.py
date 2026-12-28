@@ -1161,3 +1161,233 @@ def test_dynamic_two_period_pool_end_to_end_binding(
     assert record["period_pools_map_gate"] == expected_canonical
     assert record["common"]["period_pools_sha256"] == mat_payload["metrics"]["effective_inputs"]["period_pools_sha256"]
     assert binding.verify_acceptance_binding_record(record, **binding_args) is True
+
+
+@pytest.fixture(scope="module")
+def sf4_no_master_context(tmp_path_factory, full_window_db, native_factor, warm_market_calendars):
+    """Module-scoped dropped-ref_security_master DB and dual cold materializations for SF-4 (<2s per test)."""
+    import io
+    from contextlib import redirect_stdout
+    import run_analysis_main
+    from slots import build_slot_from_config
+    from tools.agent_harness import runner
+    from tools.agent_harness.cli import main
+    from utils.code_version import resolve_code_version
+
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        return None
+    source, slot_file = native_factor
+    root = tmp_path_factory.mktemp("sf4_no_master")
+    db = root / "no_master.duckdb"
+    shutil.copyfile(full_window_db, db)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("DROP TABLE main.ref_security_master")
+    start, end = "2026-01-05", "2026-01-16"
+    with pytest.MonkeyPatch.context() as mp, duckdb.connect(str(db), read_only=True) as conn:
+        mp.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+        slot = build_slot_from_config(slot_file, connection=conn)
+        ts_grid = slot.calendar.bar_grid("1d", start, end)[["timestamp_utc"]].copy()
+        observed = binding.capture_inputs(
+            conn, commit_sha=resolve_code_version()[0], closure={"ratio": source},
+            execution={"analysis_mode": "cross_sectional"},
+        )
+    grid = ts_grid.merge(pd.DataFrame({"instrument_id": ["000001.XSHE", "600000.XSHG"]}), how="cross")
+
+    def _run_cold(name: str):
+        run_root = root / name
+        env_out = run_root / "env_outputs"
+        env_out.mkdir(parents=True)
+        store_root = run_root / "store"
+        out_root = run_root / "output"
+        cfg = {
+            "slot_db": str(db),
+            "analysis_period": {"start_date": start, "end_date": end},
+            "analysis_settings": {"factor_id": "synthetic_alpha_factor"},
+            "dynamic_pools": {
+                "csi300_idx": {
+                    "enabled": True,
+                    "universe_id": "000300.XSHG",
+                    "filters": [],
+                    "rebalance_schedule": "monthly",
+                }
+            },
+            "results_database": {
+                "duckdb_path": str(run_root / "out.duckdb"),
+                "factor_values_store": str(store_root),
+            },
+        }
+        cfg_path = run_root / "analysis.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        def run_worker(*, command, success_metrics_builder, json_out, timeout_sec, **common):
+            run_analysis_main.cli_main(command[2:])
+            metrics = success_metrics_builder("", "")
+            assert not metrics.pop("_execution_failed")
+            common["artifacts"].extend(metrics.pop("_artifacts"))
+            return runner._complete_result(
+                runner._success_result(**common, command=command, mode="subprocess", metrics=metrics),
+                json_out=json_out,
+            )
+
+        buf = io.StringIO()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("ALPHAKILN_ROOT", str(env_out))
+            mp.setenv("ALPHAKILN_OUTPUTS_DIR", str(env_out))
+            mp.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+            mp.setattr(runner, "_run_subprocess", run_worker)
+            with redirect_stdout(buf):
+                rc = main([
+                    "single-factor-analysis", "--config", str(cfg_path), "--materialize-only",
+                    "--slot", str(slot_file), "--factor", str(source), "--analysis-mode", "cross_sectional",
+                    "--output-root", str(out_root), "--run-id", f"sf4-{name}",
+                ])
+        assert rc == 0, buf.getvalue()
+        payload = json.loads(buf.getvalue())
+        item = payload["metrics"]["analysis_items"][0]
+        store = MarketFactorValueStore(store_root)
+        exec_art = Path(next(a["path"] for a in payload["artifacts"] if a["artifact_type"] == "execution_result"))
+        exec_doc = json.loads(exec_art.read_text(encoding="utf-8"))
+        ev_cold = dict(
+            item,
+            config_sha256=exec_doc["config_sha256"],
+            execution_id=exec_doc["execution_id"],
+            dependency_closure_sha256=observed["dependency_closure_sha256"],
+            closure_hashes=observed["closure_hashes"],
+            commit_sha=observed["commit_sha"],
+            execution=observed["execution"],
+            output_root=str(out_root),
+        )
+        return dict(
+            payload=payload, store=store, evidence=ev_cold, raw_item=item, expected_grid=grid,
+            config_bytes=cfg_path.read_bytes(), execution_result_bytes=exec_art.read_bytes(),
+        )
+
+    return dict(
+        db=db, source=source, slot_file=slot_file, start=start, end=end,
+        observed=observed, grid=grid, cold_runs=[_run_cold("cold1"), _run_cold("cold2")],
+    )
+
+
+def test_sf4_materialize_only_canonical_factor_id_and_dual_cold_start(sf4_no_master_context):
+    """NERE-3519 SF-4a: canonical factor_id + universe_id without ref_security_master + dual cold start."""
+    if sf4_no_master_context is None:
+        pytest.skip("Physical snapshot support required")
+    c0, c1 = sf4_no_master_context["cold_runs"]
+    for run in (c0, c1):
+        assert run["payload"]["ok"] is True
+        assert run["raw_item"]["factor_name"] == "Ratio"
+        assert run["raw_item"]["receipt"]["factor_id"] == "synthetic_alpha_factor"
+        assert json.loads(run["store"].identities_path.read_text(encoding="utf-8").splitlines()[0])["factor_id"] == "synthetic_alpha_factor"
+        assert json.loads(run["store"].batches_path.read_text(encoding="utf-8").splitlines()[0])["factor_id"] == "synthetic_alpha_factor"
+    assert len(binding.verify_dual_cold_start(c0, c1)) == 64
+
+
+def test_sf4_materialize_only_acceptance_binding_with_canonical_factor_id(
+    tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys,
+):
+    """NERE-3519 SF-4b: end-to-end build_acceptance_binding_record + verify_acceptance_binding_record."""
+    if sf4_no_master_context is None:
+        pytest.skip("Physical snapshot support required")
+    ctx = sf4_no_master_context
+    c0 = ctx["cold_runs"][0]
+    pools = c0["raw_item"]["period_pools_map_mat"]
+    monkeypatch.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+    rc_gate = run_wrapper([
+        "verify-factor-causality", "--factor", str(ctx["source"]),
+        "--slot", str(ctx["slot_file"]), "--slot-db", str(ctx["db"]),
+        "--period-pools-json", json.dumps(pools), "--no-cache",
+        "--start-date", ctx["start"], "--end-date", ctx["end"],
+        "--analysis-mode", "cross_sectional", "--n-truncations", "5",
+        "--n-pit-samples", "3", "--on-failure", "reject", "--seed", "12",
+        "--output-root", str(tmp_path / "gate_out"), "--run-id", "sf4-gate",
+    ])
+    gate_out = capsys.readouterr()
+    assert rc_gate == 0, gate_out.out + gate_out.err
+    gate_metrics = json.loads(gate_out.out)["metrics"]
+    assert gate_metrics["period_pools_map_gate"] == {
+        key: sorted(set(members)) for key, members in pools.items()
+    }
+    binding_args = dict(
+        materialization=dict(store=c0["store"], evidence=c0["raw_item"], expected_grid=ctx["grid"]),
+        mat_inputs=ctx["observed"],
+        gate_inputs=json.loads(json.dumps(ctx["observed"])),
+        resolved_pools=pools,
+        config_bytes=c0["config_bytes"],
+        execution_result_bytes=c0["execution_result_bytes"],
+        step1_report_bytes=b'{"passed":true}',
+        causal_report_bytes=gate_out.out.encode(),
+        gate_parameters=dict(
+            seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3,
+            use_cache=False, analysis_mode="cross_sectional",
+        ),
+    )
+    record = binding.build_acceptance_binding_record(**binding_args)
+    assert record["common"]["factor_id"] == "synthetic_alpha_factor"
+    assert binding.verify_acceptance_binding_record(record, **binding_args) is True
+
+
+def _sf4_run_config(tmp_path, ctx, run_wrapper, monkeypatch, capsys, name: str, *, settings: dict | None = None):
+    run_root = tmp_path / name
+    env_out = run_root / "env_outputs"
+    env_out.mkdir(parents=True)
+    store_root = run_root / "store"
+    cfg = {
+        "slot_db": str(ctx["db"]),
+        "analysis_period": {"start_date": ctx["start"], "end_date": ctx["end"]},
+        "dynamic_pools": {
+            "csi300_idx": {
+                "enabled": True,
+                "universe_id": "000300.XSHG",
+                "filters": [],
+                "rebalance_schedule": "monthly",
+            }
+        },
+        "results_database": {
+            "duckdb_path": str(run_root / "out.duckdb"),
+            "factor_values_store": str(store_root),
+        },
+    }
+    if settings is not None:
+        cfg["analysis_settings"] = settings
+    cfg_path = run_root / "analysis.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setenv("ALPHAKILN_ROOT", str(env_out))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(env_out))
+    monkeypatch.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+    rc = run_wrapper([
+        "single-factor-analysis", "--config", str(cfg_path), "--materialize-only",
+        "--slot", str(ctx["slot_file"]), "--factor", str(ctx["source"]), "--analysis-mode", "cross_sectional",
+        "--output-root", str(run_root / "output"), "--run-id", f"sf4-{name}",
+    ])
+    return rc, capsys.readouterr().out, store_root
+
+
+def test_sf4_materialize_only_default_factor_id(
+    tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys,
+):
+    """NERE-3519 SF-4c: omitted factor_id preserves legacy default '{ClassName}_{pool_name}'."""
+    if sf4_no_master_context is None:
+        pytest.skip("Physical snapshot support required")
+    rc_def, out_def, store_def = _sf4_run_config(tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys, "default_id")
+    assert rc_def == 0, out_def
+    item_def = json.loads(out_def)["metrics"]["analysis_items"][0]
+    assert item_def["receipt"]["factor_id"] == "Ratio_csi300_idx"
+    assert json.loads(MarketFactorValueStore(store_def).identities_path.read_text(encoding="utf-8").splitlines()[0])["factor_id"] == "Ratio_csi300_idx"
+
+
+@pytest.mark.parametrize("bad_id", ["", "bad id", 123, None])
+def test_sf4_materialize_only_invalid_factor_id_fails_closed(
+    tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys, bad_id,
+):
+    """NERE-3519 SF-4d: illegal factor_id fails closed at preflight (rc=2) and runner setup."""
+    from backtest_and_analysis.analysis_runner.factor_execution import _parse_dynamic_factor_setup
+
+    if sf4_no_master_context is None:
+        pytest.skip("Physical snapshot support required")
+    rc_bad, out_bad, _ = _sf4_run_config(
+        tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys, "bad", settings={"factor_id": bad_id},
+    )
+    assert rc_bad == 2
+    assert json.loads(out_bad)["ok"] is False
+    with pytest.raises(ValueError, match="factor_id"):
+        _parse_dynamic_factor_setup(object, {"name": "csi300_idx"}, {"factor_id": bad_id})

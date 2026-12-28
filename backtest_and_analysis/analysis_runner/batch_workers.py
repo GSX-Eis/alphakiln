@@ -21,6 +21,7 @@ from backtest_and_analysis.price_fetcher import PriceFetcher
 from backtest_and_analysis.result_writer import ResultWriter
 from utils.batch_shared_data import BatchSharedDataContext
 from utils.config import load_pit_config
+from utils.config.analysis import _normalize_universe_id
 from utils.data_store import connect_read_only
 
 try:
@@ -55,9 +56,14 @@ def parse_dynamic_pool_config(config: Dict) -> List[Dict]:
     dynamic_pools = config.get('dynamic_pools', {})
     for pool_name, pool_settings in dynamic_pools.items():
         if pool_settings.get('enabled', True):
+            universe_id = _normalize_universe_id(
+                pool_settings.get('universe_id'),
+                field_label=f"dynamic_pools.{pool_name}.universe_id",
+            )
             pool_config = {
                 'name': pool_name,
                 'description': pool_settings.get('description', pool_name),
+                'universe_id': universe_id,
                 'filters': pool_settings.get('filters', []),
                 'max_stocks': pool_settings.get('max_stocks'),
                 'sort_by': pool_settings.get('sort_by'),
