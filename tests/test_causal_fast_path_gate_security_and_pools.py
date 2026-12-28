@@ -2020,3 +2020,199 @@ def test_verify_causality_rejects_factor_ignoring_or_mutating_period_pools_json(
     payload = json.loads(proc.stdout)
     assert proc.returncode == 2 and payload["ok"] is False, proc.stdout + proc.stderr
 
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_dynamic_pool_isolation_lagged_section_and_i4_reentry(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str,
+) -> None:
+    """NERE-3526 (SF-C1/SF-C2 · I1/I4): reject lagged cross-section leak while preserving I4 reentry rolling."""
+    class LaggedCsLeak(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            lag_mean = data.groupby("session_id")["close"].mean().sort_index().shift(1)
+            return data[["timestamp_utc", "instrument_id"]].assign(
+                factor_value=data["session_id"].map(lag_mean)
+            )
+
+    class ReentryRoll2(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma2 = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=ma2)
+
+    db, pit_slot, raw_slot = _native_bar_pool_mini_db
+    slot_path = raw_slot if slot_kind == "raw" else pit_slot
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2026-01-05": [a, b], "2026-01-08": [b], "2026-01-09": [a, b]}
+
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(slot_path, connection=conn)
+        f_leak = LaggedCsLeak(
+            None, f"lagged_cs_leak_{slot_kind}", "2026-01-05", "2026-01-13", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=pools, analysis_mode="cross_sectional",
+        )
+        f_roll = ReentryRoll2(
+            None, f"reentry_roll2_{slot_kind}", "2026-01-05", "2026-01-13", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=pools, analysis_mode="cross_sectional",
+        )
+        try:
+            g_leak = verify_factor_causality(f_leak, n_truncations=3, n_pit_samples=2, use_cache=False)
+            assert not g_leak.ok and not g_leak.causal_passed
+            assert g_leak.failure_reason == "out_of_pool_section_contamination"
+            assert "dynamic_pool_out_of_pool_isolation" in g_leak.checks_performed
+
+            g_roll = verify_factor_causality(f_roll, n_truncations=3, n_pit_samples=2, use_cache=False)
+            assert g_roll.ok and g_roll.causal_passed and g_roll.failure_reason is None
+            assert "dynamic_pool_out_of_pool_isolation" in g_roll.checks_performed
+        finally:
+            f_leak.close()
+            f_roll.close()
+
+
+def test_select_out_of_pool_isolation_sessions_prefers_non_terminal_lag_capable() -> None:
+    """NERE-3526 (SF-C3): prefer non-terminal sessions with subsequent unmasked in-pool instruments."""
+    from backtest_and_analysis.evaluation.causal_gate import _select_out_of_pool_isolation_sessions
+
+    sessions = ["2026-01-05", "2026-01-06", "2026-01-08", "2026-01-09"]
+    insts = ["A", "B", "C"]
+    rows = [
+        {"timestamp_utc": pd.Timestamp(f"{s}T07:00:00Z"), "instrument_id": inst, "session_id": s, "observed": True}
+        for s in sessions
+        for inst in insts
+    ]
+    grid = pd.DataFrame(rows)
+    times = grid["timestamp_utc"]
+
+    class _StubFactor:
+        def __init__(self, pools: dict[str, list[str]]) -> None:
+            self._pools = pools
+
+        def get_stock_pool_for_date(self, day: str) -> list[str]:
+            return self._pools[str(day)]
+
+    # 01-05 has out-of-pool C with unmasked A/B still in-pool later (lag-capable);
+    # 01-08 swaps to full complement on 01-09 (not lag-capable); 01-09 is terminal (not lag-capable).
+    fac_swap = _StubFactor({
+        "2026-01-05": ["A", "B"],
+        "2026-01-06": ["A", "B", "C"],
+        "2026-01-08": ["B"],
+        "2026-01-09": ["A", "C"],
+    })
+    prio_tail = [pd.Timestamp("2026-01-08T07:00:00Z")]
+    assert _select_out_of_pool_isolation_sessions(fac_swap, grid, times, prio_tail, max_sessions=1) == ["2026-01-05"]
+    assert _select_out_of_pool_isolation_sessions(fac_swap, grid, times, prio_tail, max_sessions=2) == [
+        "2026-01-05", "2026-01-08",
+    ]
+
+    # Preserve priority terminal switch session (01-09) while putting a lag-capable session (01-05) first.
+    fac_two_lag = _StubFactor({
+        "2026-01-05": ["A", "B"],
+        "2026-01-06": ["A", "B"],
+        "2026-01-08": ["A", "B", "C"],
+        "2026-01-09": ["B", "C"],
+    })
+    assert _select_out_of_pool_isolation_sessions(fac_two_lag, grid, times, prio_tail, max_sessions=1) == [
+        "2026-01-05",
+    ]
+    assert _select_out_of_pool_isolation_sessions(fac_two_lag, grid, times, prio_tail, max_sessions=2) == [
+        "2026-01-05", "2026-01-09",
+    ]
+
+    # When priority boundary pair already includes a lag-capable session (01-08), do not evict terminal switch (01-09).
+    fac_terminal_switch = _StubFactor({
+        "2026-01-05": ["A", "B"],
+        "2026-01-06": ["A", "B"],
+        "2026-01-08": ["A", "B"],
+        "2026-01-09": ["B", "C"],
+    })
+    assert _select_out_of_pool_isolation_sessions(fac_terminal_switch, grid, times, prio_tail, max_sessions=2) == [
+        "2026-01-08", "2026-01-09",
+    ]
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_dynamic_pool_isolation_probe_empty_future_keys_guard(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str,
+) -> None:
+    """NERE-3526 (SF-C4): full roster swap leaves future_keys empty without crashing and still enforces same-day check."""
+    class CleanRatio(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / data["open"])
+
+    class SameDayCsLeak(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            cs_mean = data.groupby("session_id")["close"].transform("mean")
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / cs_mean)
+
+    db, pit_slot, raw_slot = _native_bar_pool_mini_db
+    slot_path = raw_slot if slot_kind == "raw" else pit_slot
+    a, b = "000001.XSHE", "000002.XSHE"
+    # Full roster swap after full-universe start: 01-08 masks {b} covering all subsequent in-pool rows (01-09: [b]),
+    # and 01-09 is terminal -> future_keys is empty for every eligible isolation session.
+    swap_pools = {"2026-01-05": [a, b], "2026-01-08": [a], "2026-01-09": [b]}
+
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(slot_path, connection=conn)
+        f_clean = CleanRatio(
+            None, f"swap_clean_{slot_kind}", "2026-01-05", "2026-01-09", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=swap_pools, analysis_mode="cross_sectional",
+        )
+        f_leak = SameDayCsLeak(
+            None, f"swap_leak_{slot_kind}", "2026-01-05", "2026-01-09", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=swap_pools, analysis_mode="cross_sectional",
+        )
+        try:
+            g_clean = verify_factor_causality(f_clean, n_truncations=2, n_pit_samples=1, use_cache=False)
+            assert g_clean.ok and g_clean.causal_passed and g_clean.failure_reason is None
+            assert "dynamic_pool_out_of_pool_isolation" in g_clean.checks_performed
+
+            g_leak = verify_factor_causality(f_leak, n_truncations=2, n_pit_samples=1, use_cache=False)
+            assert not g_leak.ok and not g_leak.causal_passed
+            assert g_leak.failure_reason == "out_of_pool_section_contamination"
+        finally:
+            f_clean.close()
+            f_leak.close()
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_isolation_preserves_same_day_check_at_terminal_pool_switch(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str,
+) -> None:
+    """NERE-3526 R1 P1: keep priority boundary session same-day isolation when a lag-capable session is already selected."""
+    class TerminalSection(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            mean = data.groupby("session_id").close.transform("mean")
+            values = data.close.where(data.session_id.ne("2026-01-09"), mean)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=values)
+
+    db, pit, raw = _native_bar_pool_mini_db
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+    pools = {"2026-01-05": [a, b], "2026-01-09": [b, c]}
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        factor = TerminalSection(
+            None, "terminal_section", "2026-01-05", "2026-01-09",
+            slot=slot, use_dynamic_pool=True, stock_pools_by_period=pools,
+            analysis_mode="cross_sectional",
+        )
+        try:
+            gate = verify_factor_causality(factor, n_truncations=2, n_pit_samples=1, use_cache=False)
+            assert (gate.ok, gate.failure_reason) == (False, "out_of_pool_section_contamination")
+        finally:
+            factor.close()
+
+
+
