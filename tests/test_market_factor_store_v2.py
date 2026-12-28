@@ -20,10 +20,20 @@ import yaml
 from tools.agent_harness.cli import main as harness_main
 from utils.market_factor import (
     MARKET_FACTOR_IDENTITY_SCHEMA_VERSION,
+    PUBLISH_MANIFEST_SCHEMA_VERSION,
     FactorValueConflictError,
     MarketFactorValueStore,
+    PublishedFactorEntry,
+    PublishManifest,
+    apply_approved_publish,
+    approved_view_sql,
     build_identity_record,
     compute_factor_identity_hash,
+    create_approved_view,
+    load_publish_manifest,
+    read_approved_values,
+    remove_published_factor,
+    rollback_to_last_known_good,
     writer as market_factor_writer,
 )
 from utils.session_calendar import CalendarCoverageError, Session, SessionCalendar
@@ -1099,3 +1109,305 @@ def test_recovery_preserves_incomplete_owner_marker(tmp_path: Path, dir_name: st
     assert store.recover_uncommitted(write_owner="owner-a") == 0
     assert marker.is_file()
     assert staging.name in store.verify_store()["staging_leftovers"]
+
+
+def _commit_month_batch(
+    store: MarketFactorValueStore,
+    calendar: SessionCalendar,
+    *,
+    factor_id: str,
+    batch_id: str,
+    start_session: str,
+    end_session: str,
+    value_offset: float = 0.0,
+) -> tuple[pd.DataFrame, dict, object]:
+    opts = _identity_options(calendar, "1d") | {"factor_id": factor_id}
+    digest, payload = compute_factor_identity_hash(**opts)
+    record = build_identity_record(factor_identity_hash=digest, payload=payload, code_version_source="test")
+    grid = calendar.bar_grid("1d")
+    keys = grid.loc[(grid["session_id"] >= start_session) & (grid["session_id"] <= end_session)].iloc[:3]
+    frame = keys.assign(
+        factor_id=factor_id,
+        factor_identity_hash=digest,
+        frequency="1d",
+        session_view="ETH",
+        instrument_id="X",
+        factor_value=np.arange(len(keys), dtype=float) + value_offset,
+        source_build_id="test-build",
+        calendar_hash=calendar.calendar_hash,
+        code_version="test-code",
+        created_at=pd.Timestamp("2026-03-01", tz="UTC"),
+        batch_id=batch_id,
+    )
+    receipt = store.append_factor_values(frame, identity_record=record, calendar=calendar)
+    return frame, record, receipt
+
+
+def _manifest_entry(
+    store: MarketFactorValueStore,
+    factor_id: str,
+    batch_ids: tuple[str, ...],
+    fhash: str,
+    revision_id: str,
+    receipt_char: str = "1",
+) -> PublishedFactorEntry:
+    return PublishedFactorEntry(
+        factor_id=factor_id,
+        store_root=str(store.root),
+        approved_batch_ids=batch_ids,
+        revision_id=revision_id,
+        factor_identity_hash=fhash,
+        receipt_sha256=receipt_char * 64,
+    )
+
+
+def test_whitelist_filters_same_root_same_identity_batches_w1(tmp_path: Path) -> None:
+    """W1 (G1-14): same root & same factor_identity_hash isolates approved batch A from deprecated batch B."""
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "shared_store")
+    df_jan, rec_a, _ = _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="batch_jan", start_session="2026-01-05", end_session="2026-01-30", value_offset=1.0,
+    )
+    df_feb, _, _ = _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="batch_feb", start_session="2026-02-02", end_session="2026-02-27", value_offset=100.0,
+    )
+    df_beta, _, _ = _commit_month_batch(
+        store, cal, factor_id="beta", batch_id="batch_beta", start_session="2026-01-05", end_session="2026-01-30", value_offset=50.0,
+    )
+
+    # Backward compatibility: unfiltered read/view returns all committed batches.
+    assert len(store.read_factor_values()) == len(df_jan) + len(df_feb) + len(df_beta)
+
+    fhash = rec_a["factor_identity_hash"]
+    approved_map = {"alpha": {"approved_batch_ids": ["batch_jan"], "revision_id": "rev-1", "factor_identity_hash": fhash}}
+    manifest_path = tmp_path / "publish_manifest.json"
+    apply_approved_publish(manifest_path, [_manifest_entry(store, "alpha", ("batch_jan",), fhash, "rev-1")])
+
+    for wl_kwargs in ({"approved_batches_by_id": approved_map}, {"approved_manifest": manifest_path}):
+        plan = store.plan_read(**wl_kwargs)
+        assert len(plan.shard_paths) == 1
+        assert plan.resolved_year_months == ("2026-01",)
+        assert "EMPTY_PLAN" not in store.explain_read(**wl_kwargs)
+
+        vals = store.read_factor_values(**wl_kwargs)
+        assert vals["factor_id"].tolist() == ["alpha"] * len(df_jan)
+        assert vals["batch_id"].tolist() == ["batch_jan"] * len(df_jan)
+        assert vals["factor_value"].tolist() == df_jan["factor_value"].tolist()
+        assert (vals["batch_id"] == "batch_feb").sum() == 0
+        assert store.read_factor_values(factor_id="beta", **wl_kwargs).empty
+
+        wide = store.read_factor_wide(**wl_kwargs)
+        assert list(wide.columns.get_level_values("factor_id")) == ["alpha"]
+        assert wide.iloc[:, 0].tolist() == df_jan["factor_value"].tolist()
+
+        with duckdb.connect() as conn:
+            store.create_view(conn, view_name="wl_view", **wl_kwargs)
+            view_rows = conn.execute("SELECT factor_id, batch_id, factor_value FROM wl_view ORDER BY timestamp_utc").fetchall()
+            assert view_rows == [("alpha", "batch_jan", v) for v in df_jan["factor_value"].tolist()]
+            assert conn.execute("SELECT COUNT(*) FROM wl_view WHERE batch_id = 'batch_feb' OR factor_id = 'beta'").fetchone() == (0,)
+
+    # Empty whitelist must yield strictly 0 rows (never fall back to full root).
+    assert store.plan_read(approved_batches_by_id={}).shard_paths == ()
+    assert store.read_factor_values(approved_batches_by_id={}).empty
+    assert store.read_factor_wide(approved_batches_by_id={}).empty
+    with duckdb.connect() as conn:
+        store.create_view(conn, view_name="empty_wl", approved_batches_by_id={})
+        assert conn.execute("SELECT COUNT(*) FROM empty_wl").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("bad_case", [
+    "missing_batch_id",
+    "uncommitted_batch_id",
+    "mismatched_identity_hash",
+    "mismatched_factor_id_for_hash",
+    "mismatched_store_root",
+    "missing_shard_file",
+    "both_whitelist_args",
+    "empty_batch_ids",
+    "raw_str_batch_ids",
+    "corrupt_manifest_file",
+])
+def test_whitelist_fail_closed_invalid_references_w2(tmp_path: Path, calendar: SessionCalendar, bad_case: str) -> None:
+    """W2 (G1-14): invalid, uncommitted, or mismatched whitelist entries fail closed across all read/view paths."""
+    store = MarketFactorValueStore(tmp_path / "store")
+    _, rec_a, receipt_a = _commit_month_batch(
+        store, calendar, factor_id="alpha", batch_id="batch_ok", start_session="2026-01-05", end_session="2026-01-16",
+    )
+    _, rec_b, _ = _commit_month_batch(
+        store, calendar, factor_id="beta", batch_id="batch_beta", start_session="2026-01-05", end_session="2026-01-16",
+    )
+    fhash_a, fhash_b = rec_a["factor_identity_hash"], rec_b["factor_identity_hash"]
+    kwargs: dict[str, object]
+
+    if bad_case == "missing_batch_id":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["nonexistent"], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "uncommitted_batch_id":
+        with store.batches_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"record_type": "batch", "status": "staging", "batch_id": "staged_only", "factor_id": "alpha", "factor_identity_hash": fhash_a, "shards": []}) + "\n")
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["staged_only"], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "mismatched_identity_hash":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": "f" * 64}}}
+    elif bad_case == "mismatched_factor_id_for_hash":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": fhash_b}}}
+    elif bad_case == "mismatched_store_root":
+        other = tmp_path / "other_root"
+        other.mkdir()
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": fhash_a, "store_root": str(other)}}}
+    elif bad_case == "missing_shard_file":
+        (store.parquet_root / receipt_a.shards_written[0]).unlink()
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "both_whitelist_args":
+        m = PublishManifest({"alpha": _manifest_entry(store, "alpha", ("batch_ok",), fhash_a, "r1")})
+        kwargs = {"approved_manifest": m, "approved_batches_by_id": {"alpha": {"approved_batch_ids": ["batch_ok"], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "empty_batch_ids":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": [], "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    elif bad_case == "raw_str_batch_ids":
+        kwargs = {"approved_batches_by_id": {"alpha": {"approved_batch_ids": "batch_ok", "revision_id": "r1", "factor_identity_hash": fhash_a}}}
+    else:
+        bad_manifest = tmp_path / "bad_manifest.json"
+        bad_manifest.write_text('{"schema_version": "wrong.v0", "approved_batches_by_id": {}}', encoding="utf-8")
+        kwargs = {"approved_manifest": bad_manifest}
+
+    for call in (
+        lambda: store.plan_read(**kwargs),
+        lambda: store.read_factor_values(**kwargs),
+        lambda: store.read_factor_wide(**kwargs),
+        lambda: store.view_sql("v_bad", **kwargs),
+    ):
+        with pytest.raises(ValueError):
+            call()
+
+
+def test_multi_root_approved_aggregation_excludes_unapproved_w3(tmp_path: Path, calendar: SessionCalendar) -> None:
+    """W3 (G1-15): multi-root aggregation exposes approved factors A/C and keeps unapproved factor B at 0 rows."""
+    store_a = MarketFactorValueStore(tmp_path / "staging_stores" / "b1" / "factor_a")
+    store_b = MarketFactorValueStore(tmp_path / "staging_stores" / "b2" / "factor_b")
+    store_c = MarketFactorValueStore(tmp_path / "staging_stores" / "b3" / "factor_c")
+    df_a, rec_a, _ = _commit_month_batch(store_a, calendar, factor_id="factor_a", batch_id="b1_a", start_session="2026-01-05", end_session="2026-01-16", value_offset=10.0)
+    _commit_month_batch(store_b, calendar, factor_id="factor_b", batch_id="b2_b", start_session="2026-01-05", end_session="2026-01-16", value_offset=20.0)
+    df_c, rec_c, _ = _commit_month_batch(store_c, calendar, factor_id="factor_c", batch_id="b3_c", start_session="2026-01-05", end_session="2026-01-16", value_offset=30.0)
+
+    manifest_path = tmp_path / "publish" / "manifest.json"
+    with duckdb.connect() as conn:
+        pub = apply_approved_publish(
+            manifest_path,
+            [
+                _manifest_entry(store_a, "factor_a", ("b1_a",), rec_a["factor_identity_hash"], "rev-a1", "a"),
+                _manifest_entry(store_c, "factor_c", ("b3_c",), rec_c["factor_identity_hash"], "rev-c1", "c"),
+            ],
+            duckdb_conn=conn,
+            view_name="prod_factors",
+        )
+        assert pub["verification"]["ok"] is True
+        assert pub["verification"]["view_row_count"] == pub["verification"]["read_row_count"] == len(df_a) + len(df_c)
+        manifest = load_publish_manifest(manifest_path)
+        assert manifest.schema_version == PUBLISH_MANIFEST_SCHEMA_VERSION
+        assert set(manifest.approved_batches_by_id) == {"factor_a", "factor_c"}
+        assert "factor_b" not in manifest.approved_batches_by_id
+
+        # Dual-path read: view_sql + read_approved_values both expose A/C and strictly 0 rows for unapproved B.
+        view_df = conn.execute("SELECT factor_id, batch_id, factor_value FROM prod_factors ORDER BY factor_id, timestamp_utc").fetchdf()
+        read_df = read_approved_values(manifest_path, connection=conn)
+        assert set(view_df["factor_id"]) == {"factor_a", "factor_c"}
+        assert (view_df["factor_id"] == "factor_b").sum() == 0
+        assert set(read_df["factor_id"]) == {"factor_a", "factor_c"}
+        assert read_approved_values(manifest_path, factor_id="factor_b", connection=conn).empty
+        assert read_approved_values(manifest_path, factor_id="factor_a", connection=conn)["factor_value"].tolist() == df_a["factor_value"].tolist()
+        assert "UNION ALL" in approved_view_sql(manifest_path, view_name="prod_factors")
+
+
+def test_publish_rollback_and_idempotent_reapply_w4(tmp_path: Path) -> None:
+    """W4 (G1-15 / S4): v1 -> v2 -> idempotent re-apply -> rollback restores v1 with 0 rows for v2 on both paths."""
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "staging_stores" / "factor_a")
+    df_v1, rec_a, _ = _commit_month_batch(store, cal, factor_id="factor_a", batch_id="batch_v1", start_session="2026-01-05", end_session="2026-01-30", value_offset=1.0)
+    df_v2, _, _ = _commit_month_batch(store, cal, factor_id="factor_a", batch_id="batch_v2", start_session="2026-02-02", end_session="2026-02-27", value_offset=200.0)
+    fhash = rec_a["factor_identity_hash"]
+    entry_v1 = _manifest_entry(store, "factor_a", ("batch_v1",), fhash, "rev-1", "1")
+    entry_v2 = _manifest_entry(store, "factor_a", ("batch_v2",), fhash, "rev-2", "2")
+    manifest_path = tmp_path / "manifest.json"
+
+    with duckdb.connect() as conn:
+        pub1 = apply_approved_publish(manifest_path, [entry_v1], duckdb_conn=conn, view_name="v_roll")
+        assert pub1["last_known_good_approved_set"] is None
+        with pytest.raises(ValueError, match="remove_published_factor"):
+            rollback_to_last_known_good(manifest_path, duckdb_conn=conn, view_name="v_roll")
+
+        pub2 = apply_approved_publish(manifest_path, [entry_v2], duckdb_conn=conn, view_name="v_roll")
+        assert pub2["changed"] is True
+        assert pub2["last_known_good_approved_set"]["factor_a"]["approved_batch_ids"] == ["batch_v1"]
+        assert conn.execute("SELECT DISTINCT batch_id FROM v_roll").fetchall() == [("batch_v2",)]
+
+        # Idempotent re-apply of v2 must NOT overwrite last_known_good_approved_set (v1 stays recoverable).
+        pub2_again = apply_approved_publish(manifest_path, [entry_v2], duckdb_conn=conn, view_name="v_roll")
+        assert pub2_again["changed"] is False
+        assert pub2_again["last_known_good_approved_set"]["factor_a"]["approved_batch_ids"] == ["batch_v1"]
+
+        rb = rollback_to_last_known_good(manifest_path, duckdb_conn=conn, view_name="v_roll")
+        assert rb["verification"]["ok"] is True
+        assert rb["verification"]["view_deprecated_rows"] == 0
+        assert rb["verification"]["read_deprecated_rows"] == 0
+        assert rb["restored_factor_ids"] == ["factor_a"]
+        assert conn.execute("SELECT batch_id, factor_value FROM v_roll ORDER BY timestamp_utc").fetchall() == [
+            ("batch_v1", v) for v in df_v1["factor_value"].tolist()
+        ]
+        assert conn.execute("SELECT COUNT(*) FROM v_roll WHERE batch_id = 'batch_v2'").fetchone() == (0,)
+        read_after = read_approved_values(manifest_path, connection=conn)
+        assert read_after["batch_id"].tolist() == ["batch_v1"] * len(df_v1)
+        assert (read_after["batch_id"] == "batch_v2").sum() == 0
+        assert len(df_v2) > 0
+
+
+def test_remove_published_factor_w5_and_tamper_fail_closed(tmp_path: Path, calendar: SessionCalendar) -> None:
+    """W5 (G1-15 / S4): first-publish removal leaves 0 rows for B while keeping A intact; tampered shard fails closed."""
+    store_a = MarketFactorValueStore(tmp_path / "staging_stores" / "b1" / "factor_a")
+    store_b = MarketFactorValueStore(tmp_path / "staging_stores" / "b2" / "factor_b")
+    df_a, rec_a, _ = _commit_month_batch(store_a, calendar, factor_id="factor_a", batch_id="b1_a", start_session="2026-01-05", end_session="2026-01-16", value_offset=5.0)
+    _, rec_b, receipt_b = _commit_month_batch(store_b, calendar, factor_id="factor_b", batch_id="b2_b", start_session="2026-01-05", end_session="2026-01-16", value_offset=9.0)
+    entry_a = _manifest_entry(store_a, "factor_a", ("b1_a",), rec_a["factor_identity_hash"], "rev-a1", "a")
+    entry_b = _manifest_entry(store_b, "factor_b", ("b2_b",), rec_b["factor_identity_hash"], "rev-b1", "b")
+    manifest_path = tmp_path / "manifest.json"
+
+    with duckdb.connect() as conn:
+        apply_approved_publish(manifest_path, [entry_a], duckdb_conn=conn, view_name="v_rem")
+        apply_approved_publish(manifest_path, [entry_b], duckdb_conn=conn, view_name="v_rem")
+        assert set(read_approved_values(manifest_path, connection=conn)["factor_id"]) == {"factor_a", "factor_b"}
+
+        rem = remove_published_factor(manifest_path, "factor_b", duckdb_conn=conn, view_name="v_rem")
+        assert rem["removed_factor_id"] == "factor_b"
+        assert rem["verification"]["ok"] is True
+        assert rem["verification"]["view_deprecated_rows"] == 0
+        assert rem["verification"]["read_deprecated_rows"] == 0
+        assert conn.execute("SELECT COUNT(*) FROM v_rem WHERE factor_id = 'factor_b'").fetchone() == (0,)
+        assert conn.execute("SELECT factor_id, factor_value FROM v_rem ORDER BY timestamp_utc").fetchall() == [
+            ("factor_a", v) for v in df_a["factor_value"].tolist()
+        ]
+        read_after = read_approved_values(manifest_path, connection=conn)
+        assert read_after["factor_id"].tolist() == ["factor_a"] * len(df_a)
+        assert read_approved_values(manifest_path, factor_id="factor_b", connection=conn).empty
+
+        with pytest.raises(ValueError, match="not present"):
+            remove_published_factor(manifest_path, "factor_b", duckdb_conn=conn, view_name="v_rem")
+
+        # Tampering with Parquet shard batch_id must fail closed before mutating manifest or view.
+        before_bytes = manifest_path.read_bytes()
+        shard_path = store_b.parquet_root / receipt_b.shards_written[0]
+        tbl = pq.ParquetFile(shard_path).read()
+        tbl = tbl.set_column(tbl.schema.get_field_index("batch_id"), "batch_id", pa.array(["tampered"] * len(tbl)))
+        pq.write_table(tbl, shard_path)
+        with pytest.raises(ValueError, match="Dual-path publish verification mismatch"):
+            apply_approved_publish(manifest_path, [entry_b], duckdb_conn=conn, view_name="v_rem")
+        assert manifest_path.read_bytes() == before_bytes
+        assert conn.execute("SELECT DISTINCT factor_id FROM v_rem").fetchall() == [("factor_a",)]
+
+        # Removing the last remaining factor yields a valid empty approved set (strictly 0 rows on both paths).
+        rem_last = remove_published_factor(manifest_path, "factor_a", duckdb_conn=conn, view_name="v_rem")
+        assert rem_last["verification"]["view_row_count"] == 0
+        assert rem_last["verification"]["read_row_count"] == 0
+        create_approved_view(conn, manifest_path, view_name="v_rem_empty")
+        assert conn.execute("SELECT COUNT(*) FROM v_rem_empty").fetchone() == (0,)
+        assert read_approved_values(manifest_path, connection=conn).empty
+        with pytest.raises(ValueError, match="session_start"):
+            read_approved_values(manifest_path, session_start="not-a-date")
+        with pytest.raises(ValueError, match="Unsupported filter arguments"):
+            read_approved_values(manifest_path, approved_batches_by_id={})

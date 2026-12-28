@@ -102,10 +102,13 @@ class MarketFactorValueStore:
         end_utc: dt.datetime | pd.Timestamp | str | None = None,
         session_start: str | None = None,
         session_end: str | None = None,
+        approved_manifest: Any = None,
+        approved_batches_by_id: Mapping[str, Any] | None = None,
     ) -> FactorReadPlan:
         """Resolve target partitions and committed Parquet shard paths from the ledger."""
         return reader.plan_read(
             self.parquet_root, self._load_committed_state,
+            store_root=self.root,
             factor_id=factor_id,
             factor_identity_hash=factor_identity_hash,
             frequency=frequency,
@@ -116,15 +119,30 @@ class MarketFactorValueStore:
             end_utc=end_utc,
             session_start=session_start,
             session_end=session_end,
+            approved_manifest=approved_manifest,
+            approved_batches_by_id=approved_batches_by_id,
         )
 
-    def view_sql(self, view_name: str = "market_factor_values") -> str:
+    def view_sql(
+        self, view_name: str = "market_factor_values", *,
+        approved_manifest: Any = None, approved_batches_by_id: Mapping[str, Any] | None = None,
+    ) -> str:
         """Build a committed-shard view with UTC values in DuckDB TIMESTAMP_NS columns."""
-        return reader.view_sql(self.parquet_root, self._committed_shards, view_name)
+        return reader.view_sql(
+            self.parquet_root, self._committed_shards, view_name,
+            load_committed_state=self._load_committed_state, store_root=self.root,
+            approved_manifest=approved_manifest, approved_batches_by_id=approved_batches_by_id,
+        )
 
-    def create_view(self, connection: duckdb.DuckDBPyConnection, view_name: str = "market_factor_values") -> None:
+    def create_view(
+        self, connection: duckdb.DuckDBPyConnection, view_name: str = "market_factor_values", *,
+        approved_manifest: Any = None, approved_batches_by_id: Mapping[str, Any] | None = None,
+    ) -> None:
         """Create or refresh a DuckDB view over committed shards only."""
-        reader.create_view(connection, view_name, self.view_sql)
+        reader.create_view(
+            connection, view_name,
+            lambda name: self.view_sql(name, approved_manifest=approved_manifest, approved_batches_by_id=approved_batches_by_id),
+        )
 
     def explain_read(self, **kwargs: Any) -> str:
         """Return DuckDB EXPLAIN output for a planned read query."""
@@ -143,6 +161,8 @@ class MarketFactorValueStore:
         end_utc: dt.datetime | pd.Timestamp | str | None = None,
         session_start: str | None = None,
         session_end: str | None = None,
+        approved_manifest: Any = None,
+        approved_batches_by_id: Mapping[str, Any] | None = None,
         connection: duckdb.DuckDBPyConnection | None = None,
     ) -> pd.DataFrame:
         """Read committed factor values with inclusive UTC nanosecond bounds (lock-free)."""
@@ -157,6 +177,8 @@ class MarketFactorValueStore:
             end_utc=end_utc,
             session_start=session_start,
             session_end=session_end,
+            approved_manifest=approved_manifest,
+            approved_batches_by_id=approved_batches_by_id,
         )
         self._last_read_plan = plan
         return reader.read_factor_values(plan, connection)
