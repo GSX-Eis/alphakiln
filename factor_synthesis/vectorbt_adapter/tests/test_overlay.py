@@ -569,6 +569,67 @@ class TestPartialRebalance:
         blended = runner._blend_partial_rebalance({"S2": -1.0}, {"S1": -1.0})
         assert blended == pytest.approx({"S1": -0.5, "S2": -0.5}, abs=1e-12)
 
+    @pytest.mark.parametrize(
+        "prev_map",
+        [{}, {"A": 0.0, "B": 0.0}, {"C": 1e-15}],
+    )
+    def test_nere3555_cb7_allow_zero_prev_blends_signed_and_keeps_cold_start_and_long_only(
+        self, prev_map: dict[str, float]
+    ):
+        """CB-7 (I6): allow_zero_prev blends 0 + rate*target on signed books; default & long-only unchanged."""
+        runner = _runner(
+            {"partial_rebalance": {"enabled": True, "trade_rate": 0.5, "min_weight": 0.0}}
+        )
+        signed_target = {"A": -0.5, "B": 0.5}
+        assert runner._blend_partial_rebalance(signed_target, prev_map) == pytest.approx(
+            signed_target, abs=1e-12
+        )
+        assert runner._blend_partial_rebalance(
+            signed_target, prev_map, allow_zero_prev=True
+        ) == pytest.approx({"A": -0.25, "B": 0.25}, abs=1e-12)
+
+        # min_weight filtering still applies when allow_zero_prev=True.
+        filtered_runner = _runner(
+            {"partial_rebalance": {"enabled": True, "trade_rate": 0.5, "min_weight": 0.3}}
+        )
+        assert (
+            filtered_runner._blend_partial_rebalance(
+                signed_target, prev_map, allow_zero_prev=True
+            )
+            == {}
+        )
+
+        # Pure short respects allow_zero_prev=True/False.
+        assert runner._blend_partial_rebalance({"S": -1.0}, prev_map) == pytest.approx(
+            {"S": -1.0}, abs=1e-12
+        )
+        assert runner._blend_partial_rebalance(
+            {"S": -1.0}, prev_map, allow_zero_prev=True
+        ) == pytest.approx({"S": -0.5}, abs=1e-12)
+
+        # Long-only branch stays 100% unchanged regardless of allow_zero_prev.
+        long_target = {"A": 0.5, "B": 0.5}
+        assert runner._blend_partial_rebalance(
+            long_target, prev_map, allow_zero_prev=True
+        ) == pytest.approx(long_target, abs=1e-12)
+
+    def test_nere3555_cb7_signed_reversal_through_flat_geometric_convergence(self):
+        """CB-7 (I6): Reversal at trade_rate=0.5 converges geometrically after hitting flat."""
+        runner = _runner(
+            {"partial_rebalance": {"enabled": True, "trade_rate": 0.5, "min_weight": 0.0}}
+        )
+        target = {"A": -0.5, "B": 0.5}
+        w1 = runner._blend_partial_rebalance(
+            target, {"A": 0.5, "B": -0.5}, allow_zero_prev=True
+        )
+        assert w1 == {}
+        w2 = runner._blend_partial_rebalance(target, w1, allow_zero_prev=True)
+        assert w2 == pytest.approx({"A": -0.25, "B": 0.25}, abs=1e-12)
+        w3 = runner._blend_partial_rebalance(target, w2, allow_zero_prev=True)
+        assert w3 == pytest.approx({"A": -0.375, "B": 0.375}, abs=1e-12)
+        w4 = runner._blend_partial_rebalance(target, w3, allow_zero_prev=True)
+        assert w4 == pytest.approx({"A": -0.4375, "B": 0.4375}, abs=1e-12)
+
 
 class TestCrisisGuard:
     def _runner_cg(self, **cg_kwargs) -> VectorBTBacktestRunner:
@@ -1652,3 +1713,88 @@ class TestEquityRunnerInvariantsAndAnnualization:
             rtol=0,
             atol=1e-9,
         )
+
+    def test_reversal_through_flat_keeps_signed_trade_rate(self, monkeypatch) -> None:
+        """CB-7 (NERE-3555 / I6): Reversal crossing zero keeps trade_rate step on next rebalance."""
+        days = pd.bdate_range("2024-02-01", periods=5)
+        monkeypatch.setattr(
+            "utils.trading_calendar.load_trading_calendar",
+            lambda *a, **k: TradingCalendar(days, days[0], days[-1]),
+        )
+        scores = pd.DataFrame([[2, 1]] + [[1, 2]] * 4, index=days, columns=["A", "B"])
+        prices = pd.DataFrame(100.0, index=days, columns=scores.columns)
+        runner = _runner(
+            {
+                "top_k": 1,
+                "allow_short": True,
+                "score_source": "input_factor",
+                "cost_rate": 0.0,
+                "slippage": 0.0,
+                "init_cash": 100000.0,
+                "enable_tday_filter": False,
+                "portfolio_audit_enabled": False,
+                "partial_rebalance": {
+                    "enabled": True,
+                    "trade_rate": 0.5,
+                    "min_weight": 0.0,
+                },
+            }
+        )
+        result = runner.run_backtest(
+            scores, prices, open_df=prices, rebalance_dates=list(days[1:4])
+        )
+        assert "error" not in result, result
+        pf = result["portfolio"]
+        w = pf.asset_value(group_by=False).div(pf.value(), axis=0)
+        np.testing.assert_allclose(
+            w.loc[days[1:4]], [[0.5, -0.5], [0.0, 0.0], [-0.25, 0.25]]
+        )
+
+    def test_nere3555_cb7_trade_rate_continuity_across_half(self, monkeypatch) -> None:
+        """CB-7 (NERE-3555 / I6): No 2x cliff between trade_rate=0.499, 0.500, and 0.501."""
+        days = pd.bdate_range("2024-02-01", periods=6)
+        monkeypatch.setattr(
+            "utils.trading_calendar.load_trading_calendar",
+            lambda *a, **k: TradingCalendar(days, days[0], days[-1]),
+        )
+        scores = pd.DataFrame([[2, 1]] + [[1, 2]] * 5, index=days, columns=["A", "B"])
+        prices = pd.DataFrame(100.0, index=days, columns=scores.columns)
+
+        weights_by_rate: dict[float, pd.DataFrame] = {}
+        for rate in (0.499, 0.500, 0.501):
+            runner = _runner(
+                {
+                    "top_k": 1,
+                    "allow_short": True,
+                    "score_source": "input_factor",
+                    "cost_rate": 0.0,
+                    "slippage": 0.0,
+                    "init_cash": 100000.0,
+                    "enable_tday_filter": False,
+                    "portfolio_audit_enabled": False,
+                    "partial_rebalance": {
+                        "enabled": True,
+                        "trade_rate": rate,
+                        "min_weight": 0.0,
+                    },
+                }
+            )
+            result = runner.run_backtest(
+                scores, prices, open_df=prices, rebalance_dates=list(days[1:5])
+            )
+            assert "error" not in result, result
+            pf = result["portfolio"]
+            weights_by_rate[rate] = pf.asset_value(group_by=False).div(pf.value(), axis=0)
+
+        np.testing.assert_allclose(
+            weights_by_rate[0.500].loc[days[1:5]],
+            [[0.5, -0.5], [0.0, 0.0], [-0.25, 0.25], [-0.375, 0.375]],
+            rtol=0.0,
+            atol=1e-9,
+        )
+        for neighbor in (0.499, 0.501):
+            diff = (
+                weights_by_rate[0.500].loc[days[1:5]]
+                - weights_by_rate[neighbor].loc[days[1:5]]
+            ).abs().to_numpy(float)
+            assert float(diff.max()) < 2e-3

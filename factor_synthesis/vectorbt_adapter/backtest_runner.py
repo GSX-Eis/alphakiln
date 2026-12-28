@@ -1238,10 +1238,15 @@ class VectorBTBacktestRunner:
         self,
         target_map: Dict[str, float],
         prev_weight_map: Dict[str, float],
+        *,
+        allow_zero_prev: bool = False,
     ) -> Dict[str, float]:
         """Garleanu-Pedersen style partial adjustment toward the target book."""
         return blend_partial_rebalance(
-            target_map, prev_weight_map, self.overlay["partial_rebalance"]
+            target_map,
+            prev_weight_map,
+            self.overlay["partial_rebalance"],
+            allow_zero_prev=allow_zero_prev,
         )
 
     def _liquidity_weight_caps(
