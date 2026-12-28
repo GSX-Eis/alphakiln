@@ -1310,7 +1310,7 @@ def _cn5_i4_mod(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[st
     rows = [{"stock_code": s, "date": pd.Timestamp(f"{d} {t}"), **dict.fromkeys(("open", "high", "low", "close"), (50.0 + i * 1.7 + j * 3 + k) / fv),
              "volume": 100.0 * fv, "money": 5e3, "factor": fv, "paused": 0}
             for j, s in enumerate(syms) for i, d in enumerate(days) for fv in ((1.0 if i < 2 else 2.0),)
-            for k, t in enumerate(("09:35:00", "11:30:00", "15:00:00"))]
+            for k, t in enumerate(("09:35:00", "09:40:00", "09:45:00", "15:00:00"))]
     with duckdb.connect(str(db)) as conn:
         conn.from_df(pd.DataFrame(rows)).create("price_data_5m")
     f = _DynRatioBarFactor(None, "i4_full", days[0], days[-1], stock_pool=syms, duckdb_path=str(db),
@@ -1336,7 +1336,9 @@ def test_ashare_bar_grid_dynamic_pool_exit_reentry_i4(
         pooled = f.get_factor_values(force_recalculate=True)
     finally:
         f.close()
-    day = pooled.index.tz_convert("Asia/Shanghai").strftime("%Y-%m-%d")
+    local_ts = pooled.index.tz_convert("Asia/Shanghai")
+    day = local_ts.strftime("%Y-%m-%d")
+    hhmm = local_ts.strftime("%H:%M:%S")
     outp = day == days[1]
     assert pooled.loc[outp, syms[0]].isna().all()
     assert pooled.loc[day == days[2], syms[0]].notna().any()
@@ -1344,7 +1346,16 @@ def test_ashare_bar_grid_dynamic_pool_exit_reentry_i4(
     if mode == "factor":
         pd.testing.assert_series_equal(pooled.loc[~outp, syms[0]], full.loc[~outp, syms[0]])
     else:
+        # Bar-grid timestamps are bar-start (09:30/09:35/09:40 for bar-end 09:35/09:40/09:45):
+        # 09:30 stays NaN (no stale days[0] 15:00 stitching across masked days[1]);
+        # 09:35 isolates out-of-pool days[1] 15:00 from the 3-bar window; 09:40 recovers cleanly.
+        assert pooled.loc[(day == days[2]) & (hhmm == "09:30:00"), syms[0]].isna().all()
+        assert pooled.loc[(day == days[2]) & (hhmm == "09:35:00"), syms[0]].notna().all()
         assert (pooled.loc[day == days[2], syms[0]] - full.loc[day == days[2], syms[0]]).abs().max() > 1e-3
+        pd.testing.assert_series_equal(
+            pooled.loc[(day == days[2]) & (hhmm == "09:40:00"), syms[0]],
+            full.loc[(day == days[2]) & (hhmm == "09:40:00"), syms[0]],
+        )
 
 
 def test_windowed_pit_replay_contract_and_one_pass_complexity_ce5(monkeypatch: pytest.MonkeyPatch) -> None:

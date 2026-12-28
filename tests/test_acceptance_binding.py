@@ -1018,6 +1018,7 @@ def test_dynamic_period_pools_binding_contract(tmp_path, calendar, case):
 @pytest.fixture(scope="module")
 def two_period_context(tmp_path_factory, full_window_db, native_factor):
     from slots import build_slot_from_config
+    from utils.code_version import resolve_code_version
 
     source, slot_file = native_factor
     db = tmp_path_factory.mktemp("two_period") / "dyn_two_period.duckdb"
@@ -1036,12 +1037,13 @@ def two_period_context(tmp_path_factory, full_window_db, native_factor):
                 ELSE 10.0
             END
         """)
-    with duckdb.connect(str(db), read_only=True) as conn:
+    with pytest.MonkeyPatch.context() as mp, duckdb.connect(str(db), read_only=True) as conn:
+        mp.setenv("QUANTATION_CODE_VERSION", "1" * 40)
         slot = build_slot_from_config(slot_file, connection=conn)
         ts_grid = slot.calendar.bar_grid("1d", "2026-01-05", "2026-01-16")[["timestamp_utc"]].copy()
         observed = (
             binding.capture_inputs(
-                conn, commit_sha="1" * 40, closure={"ratio": source},
+                conn, commit_sha=resolve_code_version()[0], closure={"ratio": source},
                 execution={"analysis_mode": "cross_sectional"},
             )
             if hasattr(os, "pread") and Path("/dev/fd").is_dir()

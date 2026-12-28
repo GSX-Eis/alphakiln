@@ -77,6 +77,36 @@ def mask_incomplete_bars(
     return values.assign(factor_value=_mask_unavailable_factor_values(values.factor_value, unavailable))
 
 
+_POOL_MASK_META_COLS = frozenset({
+    'timestamp_utc', 'instrument_id', 'session_id', 'observed', 'frequency',
+    'signal_available_at', 'date', 'code', 'stock_code',
+})
+
+
+def mask_bar_grid_out_of_pool(grid: pd.DataFrame, pool_mask: np.ndarray) -> pd.DataFrame:
+    """Keep all calendar slots while masking out-of-pool feature columns to NaN and observed to False."""
+    out_of_pool = ~np.asarray(pool_mask, dtype=bool)
+    if grid.empty or not out_of_pool.any():
+        return grid
+    masked = grid.copy()
+    for col in masked.columns:
+        if col in _POOL_MASK_META_COLS:
+            continue
+        if pd.api.types.is_bool_dtype(masked[col].dtype):
+            if col == 'is_complete':
+                masked.loc[out_of_pool, col] = False
+            continue
+        if pd.api.types.is_numeric_dtype(masked[col].dtype):
+            if not pd.api.types.is_float_dtype(masked[col].dtype):
+                masked[col] = masked[col].astype(float)
+            masked.loc[out_of_pool, col] = np.nan
+    if 'observed' in masked.columns:
+        masked.loc[out_of_pool, 'observed'] = False
+    if grid.attrs:
+        masked.attrs = dict(grid.attrs)
+    return masked
+
+
 def session_grid(bars: pd.DataFrame, calendars: dict, frequency: str, *,
                  view: str = 'ETH', start_date: str, end_date: str,
                  bucket_strategy: str | None = None) -> pd.DataFrame:
