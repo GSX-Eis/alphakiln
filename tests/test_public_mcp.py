@@ -1726,3 +1726,94 @@ def test_mcp_invalid_wait_types_without_worker(wait, monkeypatch):
     for run in (mcp_server.run_single_factor_analysis, mcp_server.run_time_series_analysis):
         result = run("unused.json", wait_sec=wait)
         assert (result["exit_code"], result["error"]["code"]) == (2, "invalid_input")
+
+
+@pytest.mark.parametrize("cfg_payload,call_kwargs", [
+    pytest.param({"instruments": ["A"], "period_pools_json": {"2026-01-05": ["B"]}}, {}, id="cb4_1_cfg_both_top"),
+    pytest.param(
+        {"instruments": ["A"], "time_series_analysis": {"period_pools_json": {"2026-01-05": ["B"]}}},
+        {}, id="cb4_1_cfg_both_nested",
+    ),
+    pytest.param({"instruments": ["A", "B"], "period_pools_json": {}}, {}, id="cb4_2_cfg_empty_dict_with_instruments"),
+    pytest.param({"instruments": ["A", "B"], "period_pools_json": 123}, {}, id="cb4_2_cfg_bad_type_with_instruments"),
+    pytest.param({"instruments": ["A", "B"], "period_pools_json": ""}, {}, id="cb4_2_cfg_empty_str_with_instruments"),
+    pytest.param({"period_pools_json": {}}, {}, id="cb4_2_cfg_empty_dict"),
+    pytest.param({"period_pools_json": "{}"}, {}, id="cb4_2_cfg_empty_json_str"),
+    pytest.param({"period_pools_json": "   "}, {}, id="cb4_2_cfg_blank_str"),
+    pytest.param({"period_pools_json": 123}, {}, id="cb4_2_cfg_int"),
+    pytest.param({"period_pools_json": []}, {}, id="cb4_2_cfg_list"),
+    pytest.param({"instruments": ["A", "B"]}, {"period_pools_json": {}}, id="cb4_2_arg_empty_dict_over_cfg"),
+    pytest.param({"instruments": ["A", "B"]}, {"period_pools_json": "{}"}, id="cb4_2_arg_empty_json_over_cfg"),
+    pytest.param({"instruments": ["A", "B"]}, {"period_pools_json": ""}, id="cb4_2_arg_empty_str_over_cfg"),
+    pytest.param({"instruments": ["A", "B"]}, {"period_pools_json": 123}, id="cb4_2_arg_bad_type_over_cfg"),
+    pytest.param(None, {"period_pools_json": {}}, id="cb4_2_arg_empty_dict_direct"),
+    pytest.param(None, {"period_pools_json": "{}"}, id="cb4_2_arg_empty_json_direct"),
+    pytest.param(None, {"period_pools_json": 123}, id="cb4_2_arg_bad_type_direct"),
+    pytest.param(
+        {"instruments": ["A"]},
+        {"instruments": "A", "period_pools_json": {"2026-01-05": ["B"]}},
+        id="cb4_3_arg_both_with_cfg",
+    ),
+])
+def test_verify_causality_pool_selection_rejects_conflicts_and_invalid_pools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    cfg_payload: dict[str, object] | None, call_kwargs: dict[str, object],
+) -> None:
+    """NERE-3505 (AK2-CB-4): fail closed on conflicting or invalid instruments/period_pools_json."""
+    monkeypatch.setattr(mcp_server._WORKER, "call", lambda *_a, **_kw: pytest.fail("invalid pool selection started worker"))
+    kwargs: dict[str, object] = {"dry_run": True, "output_root": str(tmp_path), **call_kwargs}
+    if cfg_payload is not None:
+        cfg_file = tmp_path / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg_payload), encoding="utf-8")
+        kwargs["config_path"] = str(cfg_file)
+    res = mcp_server.verify_factor_causality(**kwargs)  # type: ignore[arg-type]
+    assert res["ok"] is False and res["exit_code"] == 2
+
+
+@pytest.mark.parametrize("cfg_payload,call_kwargs,expected_opt,forbidden_opt", [
+    pytest.param(
+        {"instruments": ["A"]},
+        {"period_pools_json": {"2026-01-05": ["A", "B"]}},
+        "--period-pools-json", "--instruments",
+        id="cb4_3_dict_pools_overrides_cfg_instruments",
+    ),
+    pytest.param(
+        {"instruments": ["A"]},
+        {"period_pools_json": '{"2026-01-05":["A","B"]}'},
+        "--period-pools-json", "--instruments",
+        id="cb4_3_str_pools_overrides_cfg_instruments",
+    ),
+    pytest.param(
+        {"period_pools_json": {"2026-01-05": ["A"]}},
+        {"instruments": "X,Y"},
+        "--instruments", "--period-pools-json",
+        id="cb4_3_instruments_overrides_cfg_pools",
+    ),
+])
+def test_verify_causality_explicit_pool_arg_overrides_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    cfg_payload: dict[str, object], call_kwargs: dict[str, object],
+    expected_opt: str, forbidden_opt: str,
+) -> None:
+    """NERE-3505 (AK2-CB-4 · CB4-3): explicit pool selection cleanly overrides config layer."""
+    from tools import _mcp_worker as worker
+
+    cfg_file = tmp_path / "cfg.json"
+    cfg_file.write_text(json.dumps(cfg_payload), encoding="utf-8")
+    captured_argv: list[list[str]] = []
+
+    def _inprocess_worker(entrypoint: str, argv: tuple[str, ...] | list[str] = ()) -> dict[str, object]:
+        captured_argv.append(list(argv))
+        return worker._handle_request({
+            "entrypoint": entrypoint, "argv": list(argv), "cwd": os.getcwd(), "env": dict(os.environ),
+        })
+
+    monkeypatch.setattr(mcp_server._WORKER, "call", _inprocess_worker)
+    res = mcp_server.verify_factor_causality(
+        config_path=str(cfg_file), dry_run=True, output_root=str(tmp_path / "out"), **call_kwargs,  # type: ignore[arg-type]
+    )
+    assert res["ok"] is True and res["exit_code"] == 0, res
+    assert len(captured_argv) == 1
+    argv = captured_argv[0]
+    assert any(a == expected_opt or a.startswith(f"{expected_opt}=") for a in argv), argv
+    assert not any(a == forbidden_opt or a.startswith(f"{forbidden_opt}=") for a in argv), argv

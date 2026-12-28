@@ -116,6 +116,31 @@ def _load_period_pools_json(raw: str) -> dict[str, list[str]]:
     return dict(sorted(normalized.items()))
 
 
+def _normalize_consumed_period_pools(raw_consumed: Any) -> dict[str, list[str]]:
+    if not isinstance(raw_consumed, dict) or not raw_consumed:
+        raise ValueError("Dynamic-pool causal gate did not retain stock_pools_by_period")
+    norm: dict[str, list[str]] = {}
+    for k, ids in sorted(raw_consumed.items()):
+        if not isinstance(k, str) or not k.strip() or not isinstance(ids, (list, tuple, set)):
+            raise ValueError("Dynamic-pool causal gate stock_pools_by_period must map period keys to instrument lists")
+        if not all(isinstance(x, str) and x.strip() for x in ids):
+            raise ValueError(f"Dynamic-pool causal gate stock_pools_by_period[{k!r}] contains invalid instrument IDs")
+        norm[k] = sorted({x.strip() for x in ids})
+    return norm
+
+
+def _assert_factor_honors_period_pools(factor: Any, expected: dict[str, list[str]], expected_union: list[str]) -> dict[str, list[str]]:
+    if not getattr(factor, "use_dynamic_pool", False):
+        raise ValueError("Factor ignored requested --period-pools-json (use_dynamic_pool is not True)")
+    norm = _normalize_consumed_period_pools(getattr(factor, "stock_pools_by_period", None))
+    if norm != expected:
+        raise ValueError("Factor stock_pools_by_period does not match requested --period-pools-json")
+    raw_stocks = getattr(factor, "all_stocks", None)
+    if not isinstance(raw_stocks, (list, tuple, set)) or sorted({str(x).strip() for x in raw_stocks}) != expected_union:
+        raise ValueError("Factor all_stocks does not match requested --period-pools-json union")
+    return norm
+
+
 def _default_instruments_for_slot(slot: Any, explicit: str | None) -> list[str]:
     if explicit:
         items = [item.strip() for item in explicit.split(",") if item.strip()]
@@ -376,6 +401,11 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                         raise ValueError(
                             f"--period-pools-json period key {period_key!r} starts after end_date {end_date!r}"
                         )
+            expected_period_union = (
+                sorted({s for ids in period_pools.values() for s in ids})
+                if period_pools is not None
+                else []
+            )
             requested = None if period_pools is not None else _default_instruments_for_slot(slot, params.instruments)
             consumed_pools: list[list[str]] = []
             consumed_period_maps: list[dict[str, list[str]] | None] = []
@@ -413,17 +443,17 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                     )
                     verified_freqs.append((actual_in, actual_out))
                     modes.add(factor.analysis_mode)
+                    if period_pools is not None:
+                        _assert_factor_honors_period_pools(factor, period_pools, expected_period_union)
                     gate = verify_factor_causality(factor, **gate_parameters, apply_to_factor=True)
-                    if factor.use_dynamic_pool:
-                        raw_consumed = getattr(factor, "stock_pools_by_period", None)
-                        if not isinstance(raw_consumed, dict) or not raw_consumed:
-                            raise ValueError("Dynamic-pool causal gate did not retain stock_pools_by_period")
-                        norm_consumed = {
-                            str(k): sorted({str(x).strip() for x in ids})
-                            for k, ids in sorted(raw_consumed.items())
-                        }
+                    if period_pools is not None or getattr(factor, "use_dynamic_pool", False):
+                        norm_consumed = (
+                            _assert_factor_honors_period_pools(factor, period_pools, expected_period_union)
+                            if period_pools is not None
+                            else _normalize_consumed_period_pools(getattr(factor, "stock_pools_by_period", None))
+                        )
                         consumed_period_maps.append(norm_consumed)
-                        consumed_pools.append(sorted(set(factor.all_stocks)))
+                        consumed_pools.append(expected_period_union if period_pools is not None else sorted(set(factor.all_stocks)))
                         static_pool = False
                     else:
                         consumed_period_maps.append(None)

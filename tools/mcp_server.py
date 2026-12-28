@@ -428,7 +428,7 @@ def verify_factor_causality(
     market_db: str | None = None, start_date: str | None = None, end_date: str | None = None,
     frequency: str | None = None, analysis_mode: Literal["time_series", "cross_sectional"] | None = None,
     view: Literal["ETH", "RTH"] | None = None, instruments: str | None = None,
-    period_pools_json: str | None = None,
+    period_pools_json: str | dict[str, list[str]] | None = None,
     slot_execution_mode: Literal["auto", "vectorized", "incremental", "pit_replay"] | None = None,
     n_truncations: int | None = None, n_pit_samples: int | None = None, seed: int | None = None,
     on_failure: Literal["reject", "fallback"] = "reject",
@@ -446,6 +446,13 @@ def verify_factor_causality(
         "output_root": output_root, "run_id": run_id, "timeout_sec": timeout_sec, "dry_run": dry_run,
         "no_cache": no_cache,
     }
+    if period_pools_json is not None:
+        from tools.agent_harness import contracts
+
+        try:
+            opts["period_pools_json"] = contracts.normalize_period_pools_option(period_pools_json)
+        except ValueError as exc:
+            return _structured_error(2, "invalid_arguments", str(exc), "Pass valid verify-factor-causality arguments.")
     if config_path is not None:
         from tools.agent_harness import contracts
 

@@ -241,8 +241,8 @@ class VerifyFactorCausalityInput(_HarnessContract):
     def _validate_pool_selection(self) -> VerifyFactorCausalityInput:
         if self.instruments is not None and self.period_pools_json is not None:
             raise ValueError("Pass either --instruments or --period-pools-json, not both")
-        if self.period_pools_json is not None and not self.period_pools_json.strip():
-            raise ValueError("--period-pools-json must not be empty")
+        if self.period_pools_json is not None:
+            normalize_period_pools_option(self.period_pools_json)
         return self
 
 
@@ -293,6 +293,41 @@ _CAUSALITY_CONFIG_MAP = (
 )
 
 
+def _validate_period_pools_mapping(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("--period-pools-json must be a non-empty JSON object")
+    for key, ids in payload.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("--period-pools-json keys must be non-empty strings")
+        if not isinstance(ids, list) or not all(isinstance(x, str) and x.strip() for x in ids):
+            raise ValueError(f"--period-pools-json[{key!r}] must be a list of non-empty instrument IDs")
+    if not any(payload.values()):
+        raise ValueError("--period-pools-json must contain at least one instrument across periods")
+    return payload
+
+
+def normalize_period_pools_option(raw: Any, *, config_dir: Path | None = None) -> str:
+    """Validate and serialize a period_pools_json option (inline JSON, path, or non-empty dict)."""
+    if isinstance(raw, dict):
+        _validate_period_pools_mapping(raw)
+        return json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            raise ValueError("--period-pools-json must not be empty")
+        if stripped.startswith(("{", "[")):
+            try:
+                _validate_period_pools_mapping(json.loads(stripped))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid --period-pools-json JSON object: {exc}") from exc
+            return stripped
+        if config_dir is not None:
+            from tools.agent_harness.handlers.time_series import _resolve_config_path_value
+            return _resolve_config_path_value(stripped, config_dir=config_dir, field_name="period_pools_json")
+        return stripped
+    raise ValueError("--period-pools-json must be a non-empty JSON object or path string")
+
+
 def merge_causality_config(
     config_path: str, opts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -317,19 +352,26 @@ def merge_causality_config(
                     else _resolve_config_path_value(raw, config_dir=cfg_dir, field_name=dst) if is_path
                     else raw
                 )
-    if merged.get("instruments") is None and merged.get("period_pools_json") is None:
-        raw_pools = cfg.get("period_pools_json")
-        if isinstance(raw_pools, str) and raw_pools.strip():
-            stripped = raw_pools.strip()
-            merged["period_pools_json"] = (
-                stripped
-                if stripped.startswith("{")
-                else _resolve_config_path_value(stripped, config_dir=cfg_dir, field_name="period_pools_json")
-            )
-        elif isinstance(raw_pools, dict) and raw_pools:
-            merged["period_pools_json"] = json.dumps(raw_pools, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        elif isinstance(cfg.get("instruments"), list) and cfg["instruments"]:
-            merged["instruments"] = ",".join(str(x) for x in cfg["instruments"])
+    exp_inst, exp_pools = merged.get("instruments"), merged.get("period_pools_json")
+    if exp_inst is not None and exp_pools is not None:
+        raise ValueError("Pass either instruments or period_pools_json, not both.")
+    if exp_pools is not None:
+        merged["period_pools_json"] = normalize_period_pools_option(exp_pools)
+    cfg_inst, cfg_pools = cfg.get("instruments"), cfg.get("period_pools_json")
+    if cfg_inst is not None and cfg_pools is not None:
+        raise ValueError("Config must specify either instruments or period_pools_json, not both.")
+    resolved_cfg_pools = normalize_period_pools_option(cfg_pools, config_dir=cfg_dir) if cfg_pools is not None else None
+    if exp_inst is None and exp_pools is None:
+        if resolved_cfg_pools is not None:
+            merged["period_pools_json"] = resolved_cfg_pools
+        elif cfg_inst is not None:
+            if isinstance(cfg_inst, list):
+                if cfg_inst:
+                    merged["instruments"] = ",".join(str(x) for x in cfg_inst)
+            elif isinstance(cfg_inst, str) and cfg_inst.strip():
+                merged["instruments"] = cfg_inst.strip()
+            else:
+                raise ValueError("Config instruments must be a list or non-empty string.")
     return merged
 
 
