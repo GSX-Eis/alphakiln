@@ -1665,9 +1665,9 @@ def simulate_futures_contract_portfolio(
             ctx, bar_idx, dt, missing_bar_insts, desired_lots, rolled_from, roll_carry_sides
         )
         if (
-            ctx.policy_ctx is not None
+            ctx.ledger.positions
+            and hasattr(ctx.policy_ctx, "has_prior_positions")
             and not ctx.policy_ctx.has_prior_positions
-            and ctx.ledger.positions
         ):
             ctx.policy_ctx.has_prior_positions = True
         _record_alignment_snapshot(ctx, decision)
