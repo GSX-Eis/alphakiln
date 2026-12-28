@@ -748,10 +748,18 @@ def test_nere3501_standalone_board_plus_combined_impl_and_cancel_no_double_count
         pref_mid = read(con2, date(2024, 4, 15)).frame
         assert len(pref_mid) == 1 and float(pref_mid.bonus_ratio_rmb.sum()) == 3.0
         load(db2, i_eq)
-        for asof in (date(2024, 4, 15), date(2024, 5, 16)):
-            df = read(con2, asof).frame
+        before_cancel = {asof: read(con2, asof).frame for asof in (date(2024, 4, 15), date(2024, 5, 16))}
+        for asof, df in before_cancel.items():
             assert len(df) == 1 and float(df.bonus_ratio_rmb.sum()) == 3.0
             assert float(df.bonus_amount_rmb.sum()) == 30000.0
+        c_eq = dict(
+            i_eq, bonus_cancel_pub_date="2024-05-25",
+            bonus_ratio_rmb=0.0, bonus_amount_rmb=0.0, source_record_id=102,
+        )
+        load(db2, c_eq)
+        for asof, prev in before_cancel.items():
+            pd.testing.assert_frame_equal(read(con2, asof).frame, prev, check_exact=True)
+        assert read(con2, date(2024, 5, 26)).frame.bonus_amount_rmb.tolist() == [0.0]
 
 
 @pytest.mark.parametrize(
@@ -905,9 +913,15 @@ def test_nere3501_shareholder_stage_matches_prefix_at_april_15(db, conn):
     assert before.history_coverage == after.history_coverage
 
 
-@pytest.mark.parametrize("cancel_both", [False, True], ids=["second-cancelled", "both-cancelled"])
-def test_nere3501_later_cancellation_does_not_hide_same_day_implementation(db, conn, cancel_both):
-    """Gate 1 R2 P0 (I1): future cancellation must not drop a same-day visible ex-date implementation."""
+@pytest.mark.parametrize(
+    "cancel_first,cancel_second",
+    [(False, True), (True, True), (True, False)],
+    ids=["second-cancelled", "both-cancelled", "first-cancelled"],
+)
+def test_nere3501_later_cancellation_does_not_hide_same_day_implementation(
+    db, conn, cancel_first, cancel_second,
+):
+    """Gate 1 R2 P0 & NERE-3517 (I1): future cancellation must not alter prior prefix or hide same-day impl."""
     first = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=T2, bonus_amount_rmb=10)
     second = dict(first, a_ex_dividend_date="2026-02-15", bonus_amount_rmb=15, source_record_id=101)
     load(db, first, second)
@@ -915,17 +929,22 @@ def test_nere3501_later_cancellation_does_not_hide_same_day_implementation(db, c
     assert sorted(read(conn, cutoff).frame.bonus_amount_rmb) == [10, 15]
 
     cancel_day = T2 + timedelta(days=2)
-    full_db = db.with_name(f"with_later_cancellation_{cancel_both}.duckdb")
-    row1 = dict(first, bonus_cancel_pub_date=cancel_day) if cancel_both else first
-    row2 = dict(second, bonus_cancel_pub_date=cancel_day)
+    full_db = db.with_name(f"with_later_cancellation_{cancel_first}_{cancel_second}.duckdb")
+    row1 = dict(first, bonus_cancel_pub_date=cancel_day) if cancel_first else first
+    row2 = dict(second, bonus_cancel_pub_date=cancel_day) if cancel_second else second
     load(full_db, row1, row2)
     with duckdb.connect(str(full_db), read_only=True) as full:
+        pd.testing.assert_frame_equal(
+            read(conn, T1).frame,
+            read(full, T1).frame,
+            check_exact=True,
+        )
         visible = read(full, cutoff).frame
         assert sorted(visible.bonus_amount_rmb) == [10, 15]
         assert visible.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
         after_cancel = read(full, cancel_day + timedelta(days=1)).frame
         assert after_cancel.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
-        assert after_cancel.bonus_cancel_pub_date.notna().tolist() == [cancel_both, True]
+        assert after_cancel.bonus_cancel_pub_date.notna().tolist() == [cancel_first, cancel_second]
 
 
 def test_nere3501_cancel_clock_preserves_previously_disclosed_proposal_ex_date(db, conn):

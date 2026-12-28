@@ -340,9 +340,11 @@ def dividend_timeline(
     # A cancellation carrying only a zeroed payout is not evidence of a prior payment.
     zeroed = ""
     if "bonus_amount_rmb" in columns:
-        zeroed = """AND NOT coalesce(bonus_cancel_pub_date > effective_pub_date
-                                    AND bonus_amount_rmb = 0 AND board_plan_pub_date IS NULL
-                                    AND shareholders_plan_pub_date IS NULL, false)"""
+        ratio_zero = " AND coalesce(bonus_ratio_rmb, 0) = 0" if "bonus_ratio_rmb" in columns else ""
+        zeroed = f"""AND NOT coalesce(bonus_cancel_pub_date > effective_pub_date
+                                    AND bonus_amount_rmb = 0{ratio_zero}
+                                    AND coalesce(dividend_ratio, 0) = 0
+                                    AND coalesce(transfer_ratio, 0) = 0, false)"""
 
     params: list[Any] = [end_date]
     where = ""
@@ -368,7 +370,8 @@ def dividend_timeline(
                         shareholders_plan_pub_date, NULL) ASC NULLS FIRST,
                      IF(implementation_pub_date > effective_pub_date,
                         implementation_pub_date, NULL) ASC NULLS FIRST,
-                     bonus_cancel_pub_date ASC NULLS FIRST,
+                     IF(bonus_cancel_pub_date <= effective_pub_date,
+                        bonus_cancel_pub_date, NULL) DESC NULLS LAST,
                      source_record_id DESC NULLS LAST, version_key DESC
         ) = 1
     """
