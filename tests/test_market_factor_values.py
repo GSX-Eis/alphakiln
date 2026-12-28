@@ -2500,3 +2500,158 @@ def test_writer_monthly_chunked_peak_memory_bound_m1(
     assert len(live_pa_bytes) == 24 and max(live_pa_bytes) < full_pa_peak * 0.25, (max(live_pa_bytes), full_pa_peak)
     assert pool.bytes_allocated() - batch_pa_baseline < full_pa_peak * 0.15
     assert store.verify_store()["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "single_cal_1d_bar_grid",
+        "single_cal_1d_unsorted_bar_grid",
+        "multi_cal_multi_inst",
+        "per_inst_builds",
+        "per_session_builds",
+        "incremental_scope",
+        "intraday_5min",
+    ],
+)
+def test_compact_streaming_write_bitwise_parity_w_par_1(
+    tmp_path: Path,
+    _b1_bar_grid_fixture: tuple[Path, SessionCalendar, str, pd.DataFrame, pd.DataFrame],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """W-par-1 (NERE-3559): compact streaming write matches legacy append_factor_values bitwise."""
+    from types import SimpleNamespace
+    from backtest_and_analysis.evaluation.acceptance_binding import compute_canonical_data_sha256
+    from utils.market_factor import save_factor_values
+    from utils.slots import ExecutionProfile
+
+    class _DummyBridgeFactor:
+        start_date, end_date = "2026-01-05", "2026-01-09"
+        analysis_mode, slot_config_hash, source_revision, data_version = "cross_sectional", "b" * 64, "rev1", "v1"
+        dynamic_pool_mode, use_dynamic_pool, universe_id = None, False, None
+        pit_factor_column, pit_window, pit_enabled = None, None, False
+
+        def __init__(self, slot_obj, *, freq: str, bar_grid_route: bool, cals: dict | None = None) -> None:
+            self.slot = slot_obj
+            self.session_view = "ETH"
+            self.factor_name = f"wpar1_{case}"
+            self.data_frequency = self.output_frequency = freq
+            self._frequency_route = SimpleNamespace(bar_grid=bar_grid_route)
+            if cals is not None:
+                self.market_calendars = cals
+
+    cal_cn = SessionCalendar("XSHG", "2026-01-05", "2026-01-09", rth_reference_calendar="XSHG")
+    cal_us = SessionCalendar("XNYS", "2026-01-05", "2026-01-09", rth_reference_calendar="XNYS")
+    micro = SimpleNamespace(
+        execution_profile=ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session"),
+    )
+    save_kw: dict[str, object] = {"batch_id": f"b-{case}"}
+
+    if case == "intraday_5min":
+        db_path, _, inst, _, _ = _b1_bar_grid_fixture
+        factor = _MinuteMeanFactor(
+            None, "wpar1_5min", "2026-01-05", "2026-01-05",
+            stock_pool=[inst], duckdb_path=str(db_path), data_frequency="5min",
+            analysis_mode="time_series", session_view="ETH", data_version="v1",
+        )
+        panel = factor.get_factor_values(force_recalculate=True)
+        grid = factor.market_bar_grid
+        assert grid is not None
+        monkeypatch.setattr(factor, "_fetch_market_bars", lambda: pytest.fail("unexpected fetch"))
+        save_kw.update(factor_values=panel, bar_grid=grid, factor_params={"w": 2})
+    elif case in ("single_cal_1d_bar_grid", "single_cal_1d_unsorted_bar_grid"):
+        grid_base = cal_cn.bar_grid("1d", view="ETH")
+        bar_grid = pd.concat(
+            [
+                grid_base.assign(instrument_id="000001.XSHE", is_complete=[True, False, True, True, True]),
+                grid_base.iloc[:-1].assign(instrument_id="600000.XSHG", is_complete=[True, True, True, True]),
+            ],
+            ignore_index=True,
+        )
+        if case == "single_cal_1d_unsorted_bar_grid":
+            bar_grid = bar_grid.sample(frac=1.0, random_state=11).reset_index(drop=True)
+        panel = pd.DataFrame(
+            {
+                "000001.XSHE": [1.5, 2.5, -0.0, np.nan, 4.5],
+                "600000.XSHG": [0.0, -3.25, 7.0, 8.0, np.nan],
+            },
+            index=pd.DatetimeIndex(grid_base["timestamp_utc"], tz="UTC").as_unit("ns"),
+        )
+        slot = SimpleNamespace(
+            slot_id="wpar1_slot", calendar=cal_cn,
+            bar_feed=SimpleNamespace(provider_kind="synthetic", uses_factor_adjusted_pricing=False),
+            universe=None, aux_features=None, microstructure=micro,
+            slot_config_hash="b" * 64, adjustment_policy="none", slot_data_fingerprint=None,
+        )
+        factor = _DummyBridgeFactor(slot, freq="1d", bar_grid_route=True)
+        # Leave factor_params=None & slot_data_fingerprint=None to exercise _realized_panel_digest parity.
+        save_kw.update(factor_values=panel, bar_grid=bar_grid)
+    elif case == "multi_cal_multi_inst":
+        slot = SimpleNamespace(
+            slot_id="wpar1_multi", calendar=cal_cn,
+            bar_feed=SimpleNamespace(provider_kind="synthetic", uses_factor_adjusted_pricing=False),
+            universe=None, aux_features=None, microstructure=micro,
+            slot_config_hash="b" * 64, adjustment_policy="none", slot_data_fingerprint={"rev": "v1"},
+        )
+        factor = _DummyBridgeFactor(slot, freq="1d", bar_grid_route=False, cals={"CN_A": cal_cn, "US_B": cal_us})
+        dates = pd.DatetimeIndex(["2026-01-05", "2026-01-06", "2026-01-07"])
+        panel = pd.DataFrame({"CN_A": [1.0, -0.0, np.nan], "US_B": [2.0, 3.0, 4.0]}, index=dates)
+        save_kw.update(factor_values=panel, factor_params={"k": 1})
+    else:
+        grid_base = cal_cn.bar_grid("1d", view="ETH").iloc[:3]
+        dates = pd.DatetimeIndex(grid_base["session_id"])
+        panel = pd.DataFrame({"A": [1.0, -0.0, 3.0], "B": [4.0, np.nan, 6.0]}, index=dates)
+        slot = SimpleNamespace(
+            slot_id="wpar1_builds", calendar=cal_cn,
+            bar_feed=SimpleNamespace(provider_kind="synthetic", uses_factor_adjusted_pricing=False),
+            universe=None, aux_features=None, microstructure=micro,
+            slot_config_hash="b" * 64, adjustment_policy="none", slot_data_fingerprint={"rev": "v1"},
+        )
+        factor = _DummyBridgeFactor(slot, freq="1d", bar_grid_route=False)
+        if case == "per_inst_builds":
+            save_kw.update(factor_values=panel, factor_params={"m": 1}, source_build_ids={"A": "b-a", "B": "b-b"})
+        elif case == "per_session_builds":
+            sids = grid_base["session_id"].tolist()
+            save_kw.update(
+                factor_values=panel, factor_params={"m": 2},
+                source_build_ids={(inst, sid): f"b-{inst}-{idx}" for inst in ("A", "B") for idx, sid in enumerate(sids)},
+            )
+        else:
+            save_kw.update(
+                factor_values=panel, factor_params={"m": 3},
+                source_build_ids="b-inc", identity_scope="incremental",
+            )
+
+    store_compact = MarketFactorValueStore(tmp_path / "compact")
+    store_legacy = MarketFactorValueStore(tmp_path / "legacy")
+    # Instance-level binding forces save_factor_values onto the legacy 13-col append_factor_values path.
+    store_legacy.append_factor_values = store_legacy.append_factor_values  # type: ignore[method-assign]
+
+    r_compact = save_factor_values(factor, store_compact, **save_kw)
+    r_legacy = save_factor_values(factor, store_legacy, **save_kw)
+
+    assert r_compact.factor_identity_hash == r_legacy.factor_identity_hash
+    assert r_compact.inserted == r_legacy.inserted > 0
+    assert store_compact.verify_store()["ok"] is True
+    assert store_legacy.verify_store()["ok"] is True
+
+    id_c = store_compact.list_identities(factor_identity_hash=r_compact.factor_identity_hash).iloc[0]
+    id_l = store_legacy.list_identities(factor_identity_hash=r_legacy.factor_identity_hash).iloc[0]
+    assert id_c["identity_payload_json"] == id_l["identity_payload_json"]
+
+    df_c = store_compact.read_factor_values(factor_identity_hash=r_compact.factor_identity_hash).drop(columns=["created_at"])
+    df_l = store_legacy.read_factor_values(factor_identity_hash=r_legacy.factor_identity_hash).drop(columns=["created_at"])
+    pd.testing.assert_frame_equal(df_c, df_l, check_exact=True)
+    assert np.array_equal(canonical_float_bits(df_c["factor_value"]), canonical_float_bits(df_l["factor_value"]))
+
+    expected_grid = df_l[["instrument_id", "timestamp_utc"]]
+    sha_c = compute_canonical_data_sha256(
+        store_compact, factor_id=r_compact.factor_id, factor_identity_hash=r_compact.factor_identity_hash,
+        expected_grid=expected_grid, batch_ids=[r_compact.batch_id],
+    )
+    sha_l = compute_canonical_data_sha256(
+        store_legacy, factor_id=r_legacy.factor_id, factor_identity_hash=r_legacy.factor_identity_hash,
+        expected_grid=expected_grid, batch_ids=[r_legacy.batch_id],
+    )
+    assert sha_c == sha_l

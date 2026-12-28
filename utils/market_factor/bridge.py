@@ -12,8 +12,10 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pandas as pd
 
+from utils.contracts.bar_contracts import _mask_unavailable_factor_values
 from utils.market_db.identity import bind_market_db_fingerprint, slot_market_db_identity
 from utils.code_version import resolve_code_version
 from utils.data_revision import FactorFrameDigest
@@ -24,7 +26,8 @@ from .identity import build_identity_record, compute_factor_identity_hash
 from .schema import (
     TABLE_COLUMNS, FactorWriteReceipt, _canonical_json, _frame_digest, canonical_float_bits, validate_factor_id,
 )
-from .store import MarketFactorValueStore
+from .store import _DEFAULT_APPEND_FACTOR_VALUES, MarketFactorValueStore
+from .validation import _is_strictly_sorted_inst_ts, _is_strictly_sorted_inst_ts_arrays
 
 if TYPE_CHECKING:
     from utils.factor_base import FactorBase
@@ -103,9 +106,22 @@ def _resolve_instrument_calendars(
     return calendars
 
 
+def _index_panel_values(panel: pd.DataFrame, row_idx: np.ndarray, col_idx: np.ndarray) -> np.ndarray:
+    if len(row_idx) == 0:
+        return np.empty(0, dtype=np.float64)
+    first_dt = panel.dtypes.iloc[0]
+    if isinstance(first_dt, np.dtype) and all(dt == first_dt for dt in panel.dtypes):
+        return panel.to_numpy(copy=False)[row_idx, col_idx]
+    out = np.empty(len(row_idx), dtype=object)
+    for c in np.unique(col_idx):
+        mask = col_idx == c
+        out[mask] = list(panel.iloc[:, int(c)].array[row_idx[mask]])
+    return pd.Series(out.tolist()).to_numpy()
+
+
 def _wide_values(
     factor: FactorBase, panel: pd.DataFrame, frequency: Frequency, strategy: str | None,
-    bar_grid: pd.DataFrame | None = None,
+    bar_grid: pd.DataFrame | None = None, *, mask_incomplete_from_grid: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, CalendarSlot]]:
     """Map date labels or UTC bar openings onto authoritative Slot anchors."""
     if not panel.columns.is_unique or not all(isinstance(key, str) and key for key in panel.columns):
@@ -116,49 +132,105 @@ def _wide_values(
 
     if dates.tz is not None:
         dates = dates.tz_convert("UTC")
-    values = panel.set_axis(dates.as_unit("ns"), axis=0).rename_axis(index="date", columns=None).reset_index().melt(
-        id_vars="date", var_name="instrument_id", value_name="factor_value",
-    )
+    dates_ns = dates.as_unit("ns")
     calendars = _resolve_instrument_calendars(factor, panel.columns.tolist(), bar_grid=bar_grid)
     if bar_grid is not None and dates.tz is not None:
-        grid = bar_grid[["timestamp_utc", "instrument_id", "session_id"]].assign(
-            date=lambda frame: frame.timestamp_utc.dt.as_unit("ns"),
-        )
-        keyed = values.merge(grid, on=["date", "instrument_id"], how="left", validate="one_to_one")
-    else:
-        cal_groups: dict[int, tuple[CalendarSlot, int]] = {}
-        inst_to_group: dict[str, int] = {}
-        for inst, calendar in calendars.items():
-            idx = cal_groups.setdefault(id(calendar), (calendar, len(cal_groups)))[1]
-            inst_to_group[inst] = idx
-        grids = []
-        for calendar, group_idx in cal_groups.values():
-            if dates.tz is not None or frequency.kind == "intraday":
-                cal_grid = calendar.bar_grid(frequency, factor.start_date, factor.end_date,
-                                             view=factor.session_view, bucket_strategy=strategy)
-                labels = cal_grid.timestamp_utc
-                if dates.tz is None:
-                    clock = getattr(calendar, "default", calendar)
-                    schedule = BarSchedule(clock, frequency, view=factor.session_view, bucket_strategy=strategy)
-                    # Historical minute panels label the end of each intraday bar.
-                    ends = pd.DatetimeIndex([schedule.end_at(ts) for ts in labels], tz="UTC")
-                    labels = ends.tz_convert(clock.timezone).tz_localize(None)
-            else:
-                cal_grid = calendar.bar_grid(frequency, dates.min().date(), dates.max().date(),
-                                             view=factor.session_view, bucket_strategy=strategy)
-                labels = pd.to_datetime(cal_grid.session_id)
-            grids.append(cal_grid.assign(date=pd.DatetimeIndex(labels).as_unit("ns"), _cal_group=group_idx))
-        if not grids:
-            empty_grid = pd.DataFrame({"timestamp_utc": pd.DatetimeIndex([], tz="UTC").as_unit("ns"),
-                                       "session_id": pd.Series(dtype=object), "date": pd.DatetimeIndex([]).as_unit("ns")})
-            keyed = values.merge(empty_grid, on="date", how="left", validate="many_to_one")
-        elif len(cal_groups) == 1:
-            keyed = values.merge(grids[0].drop(columns="_cal_group"), on="date", how="left", validate="many_to_one")
+        ts_col = bar_grid["timestamp_utc"]
+        grid_ts = (ts_col.array if isinstance(ts_col.dtype, pd.DatetimeTZDtype) and str(ts_col.dt.tz) == "UTC" and ts_col.dtype.unit == "ns"
+                   else pd.to_datetime(ts_col, utc=True).dt.as_unit("ns").array)
+        grid_ts_ns = grid_ts.asi8
+        grid_insts, grid_sids = bar_grid["instrument_id"].to_numpy(dtype=object, copy=False), bar_grid["session_id"].to_numpy(dtype=object, copy=False)
+        row_idx, col_idx = pd.Index(dates_ns.asi8).get_indexer(grid_ts_ns), panel.columns.get_indexer(grid_insts)
+        in_panel = (row_idx >= 0) & (col_idx >= 0)
+        all_in, strictly_sorted = bool(in_panel.all()), _is_strictly_sorted_inst_ts_arrays(grid_insts, grid_ts_ns)
+
+        on_grid_mask = np.zeros(panel.shape, dtype=bool)
+        r_in, c_in = (row_idx, col_idx) if all_in else (row_idx[in_panel], col_idx[in_panel])
+        on_grid_mask[r_in, c_in] = True
+        if not strictly_sorted and (
+            int(on_grid_mask.sum()) != len(r_in)
+            or (not all_in and bar_grid.loc[~in_panel, ["instrument_id", "timestamp_utc"]].duplicated().any())
+        ):
+            raise ValueError("bar_grid contains duplicate (timestamp_utc, instrument_id) keys")
+        populated = (~np.isnan(panel.to_numpy(copy=False))
+                     if len(panel.dtypes) > 0 and panel.dtypes.iloc[0] == np.dtype(np.float64) and all(dt == np.dtype(np.float64) for dt in panel.dtypes)
+                     else panel.notna().to_numpy(dtype=bool, copy=False))
+        if (~on_grid_mask & populated).any():
+            raise ValueError("Factor output contains values outside the Slot output grid")
+        del on_grid_mask, populated
+
+        incomp = ~bar_grid["is_complete"].eq(True).fillna(False).to_numpy(dtype=bool, copy=False) if mask_incomplete_from_grid and "is_complete" in bar_grid else None
+        if strictly_sorted and all_in:
+            factor_vals: Any = _index_panel_values(panel, r_in, c_in)
+            out_inst, out_ts, out_sid, incomp_in = grid_insts, grid_ts, grid_sids, incomp
         else:
-            values["_cal_group"] = values["instrument_id"].map(inst_to_group)
-            keyed = values.merge(pd.concat(grids, ignore_index=True), on=["date", "_cal_group"], how="left", validate="many_to_one").drop(columns="_cal_group")
-    on_grid = factor_rows_on_grid(keyed.session_id.notna(), keyed.factor_value.notna())
-    return keyed.loc[on_grid].drop(columns="date"), calendars
+            pos = np.arange(len(grid_insts)) if all_in else np.flatnonzero(in_panel)
+            if not strictly_sorted and len(pos) > 1:
+                pos = pos[np.lexsort((grid_ts_ns[pos], grid_insts[pos]))]
+            factor_vals = _index_panel_values(panel, row_idx[pos], col_idx[pos])
+            out_inst, out_ts, out_sid = grid_insts[pos], grid_ts[pos], grid_sids[pos]
+            incomp_in = None if incomp is None else incomp[pos]
+        if incomp_in is not None and incomp_in.any():
+            if isinstance(factor_vals, np.ndarray) and factor_vals.dtype.kind == "f" and factor_vals.flags.writeable:
+                factor_vals[incomp_in] = np.nan
+            else:
+                factor_vals = _mask_unavailable_factor_values(pd.Series(factor_vals, copy=False), incomp_in)
+        del row_idx, col_idx, in_panel
+        return pd.DataFrame({"instrument_id": out_inst, "factor_value": factor_vals, "timestamp_utc": out_ts, "session_id": out_sid}, copy=False), calendars
+
+    cal_groups: dict[int, tuple[CalendarSlot, list[int]]] = {}
+    for col_pos, inst in enumerate(panel.columns):
+        cal_groups.setdefault(id(calendars[inst]), (calendars[inst], []))[1].append(col_pos)
+    pieces: list[pd.DataFrame] = []
+    for calendar, col_positions in cal_groups.values():
+        if dates.tz is not None or frequency.kind == "intraday":
+            cal_grid = calendar.bar_grid(frequency, factor.start_date, factor.end_date,
+                                         view=factor.session_view, bucket_strategy=strategy)
+            labels = cal_grid.timestamp_utc
+            if dates.tz is None:
+                clock = getattr(calendar, "default", calendar)
+                schedule = BarSchedule(clock, frequency, view=factor.session_view, bucket_strategy=strategy)
+                # Historical minute panels label the end of each intraday bar.
+                ends = pd.DatetimeIndex([schedule.end_at(ts) for ts in labels], tz="UTC")
+                labels = ends.tz_convert(clock.timezone).tz_localize(None)
+        else:
+            cal_grid = calendar.bar_grid(frequency, dates.min().date(), dates.max().date(),
+                                         view=factor.session_view, bucket_strategy=strategy)
+            labels = pd.to_datetime(cal_grid.session_id)
+        cal_dates_idx = pd.Index(pd.DatetimeIndex(labels).as_unit("ns").asi8)
+        if not cal_dates_idx.is_unique:
+            raise ValueError("Calendar bar_grid contains duplicate date labels")
+        grid_pos = cal_dates_idx.get_indexer(dates_ns.asi8)
+        col_idx_arr = np.array(col_positions, dtype=np.intp)
+        if (grid_pos < 0).any() and panel.iloc[grid_pos < 0, col_idx_arr].notna().to_numpy().any():
+            raise ValueError("Factor output contains values outside the Slot output grid")
+        kept_rows = np.flatnonzero(grid_pos >= 0)
+        if len(kept_rows) == 0:
+            continue
+        kept_gpos = grid_pos[kept_rows]
+        cal_ts_ns = pd.DatetimeIndex(cal_grid["timestamp_utc"], tz="UTC").as_unit("ns").asi8
+        ts_ord = np.argsort(cal_ts_ns[kept_gpos], kind="stable")
+        kept_rows, kept_gpos = kept_rows[ts_ord], kept_gpos[ts_ord]
+        inst_names = np.array([panel.columns[c] for c in col_idx_arr], dtype=object)
+        inst_ord = np.argsort(inst_names, kind="stable")
+        inst_names, col_idx_arr = inst_names[inst_ord], col_idx_arr[inst_ord]
+        t_k, n_g, dtypes = len(kept_rows), len(col_idx_arr), panel.dtypes.iloc[col_idx_arr]
+        sub_vals = (
+            panel.iloc[kept_rows, col_idx_arr].to_numpy(copy=False).T.flatten()
+            if isinstance(dtypes.iloc[0], np.dtype) and all(dt == dtypes.iloc[0] for dt in dtypes)
+            else pd.Series(np.concatenate([panel.iloc[:, int(c)].to_numpy()[kept_rows] for c in col_idx_arr])).to_numpy()
+        )
+        pieces.append(pd.DataFrame({
+            "instrument_id": np.repeat(inst_names, t_k), "factor_value": sub_vals,
+            "timestamp_utc": pd.DatetimeIndex(np.tile(cal_ts_ns[kept_gpos], n_g), tz="UTC").as_unit("ns"),
+            "session_id": np.tile(cal_grid["session_id"].to_numpy(dtype=object, copy=False)[kept_gpos], n_g),
+        }, copy=False))
+    if not pieces:
+        return pd.DataFrame({
+            "instrument_id": pd.Series([], dtype=object), "factor_value": pd.Series([], dtype=np.float64),
+            "timestamp_utc": pd.DatetimeIndex([], tz="UTC").as_unit("ns"), "session_id": pd.Series([], dtype=object),
+        }), calendars
+    return (pieces[0] if len(pieces) == 1 else pd.concat(pieces, ignore_index=True)), calendars
 
 
 def _resolve_and_fold_builds(
@@ -192,7 +264,7 @@ def _resolve_and_fold_builds(
             else:
                 inst_map[inst] = fallback_build
         uniq = set(inst_map.values())
-        return (next(iter(uniq)), next(iter(uniq))) if len(uniq) == 1 else (inst_map, values["instrument_id"].map(inst_map))
+        return (next(iter(uniq)), next(iter(uniq))) if len(uniq) == 1 else (inst_map, inst_map)
 
     pairs = sorted(set(zip(values["instrument_id"].tolist(), values["session_id"].tolist())))
     build_map = _build_ids(set(pairs), dict(entries), dict(builds), supplied)
@@ -208,17 +280,29 @@ def _resolve_and_fold_builds(
         per_inst.setdefault(inst, set()).add(bid)
     if all(len(bids) == 1 for bids in per_inst.values()):
         inst_map = {inst: next(iter(bids)) for inst, bids in sorted(per_inst.items())}
-        return inst_map, values["instrument_id"].map(inst_map)
+        return inst_map, inst_map
     digest = hashlib.sha256()
     for inst, session in pairs:
         digest.update(_canonical_json([inst, session, pair_map[(inst, session)]]).encode("utf-8") + b"\n")
     folded: dict[str, Any] = {"format": "per_session_sha256.v1", "pair_count": len(pairs), "sha256": digest.hexdigest()}
-    return folded, [pair_map[p] for p in zip(values["instrument_id"].tolist(), values["session_id"].tolist())]
+    return folded, pair_map
 
 
 def _session_coverage_summary(values: pd.DataFrame) -> dict[str, Any]:
+    inst_codes, inst_u = pd.factorize(values["instrument_id"].to_numpy(dtype=object, copy=False), sort=True)
+    sid_codes, sid_u = pd.factorize(values["session_id"].to_numpy(dtype=object, copy=False), sort=True)
+    insts, sids = inst_u.tolist(), sid_u.tolist()
+    if len(insts) * len(sids) <= 50_000_000:
+        seen = np.zeros((len(insts), len(sids)), dtype=bool)
+        seen[inst_codes, sid_codes] = True
+        pair_count = int(seen.sum())
+        if pair_count == len(insts) * len(sids):
+            return {"pair_count": pair_count, "sha256": _digest({"rectangular": True, "instruments": insts, "sessions": sids})}
+        h = hashlib.sha256()
+        for i, j in zip(*map(np.ndarray.tolist, np.nonzero(seen))):
+            h.update(_canonical_json([insts[i], sids[j]]).encode("utf-8") + b"\n")
+        return {"pair_count": pair_count, "sha256": h.hexdigest()}
     pairs = values[["instrument_id", "session_id"]].drop_duplicates()
-    insts, sids = sorted(pairs["instrument_id"].unique().tolist()), sorted(pairs["session_id"].unique().tolist())
     if len(pairs) == len(insts) * len(sids):
         cov_sha = _digest({"rectangular": True, "instruments": insts, "sessions": sids})
     else:
@@ -228,6 +312,19 @@ def _session_coverage_summary(values: pd.DataFrame) -> dict[str, Any]:
             h.update(_canonical_json([inst, sid]).encode("utf-8") + b"\n")
         cov_sha = h.hexdigest()
     return {"pair_count": int(len(pairs)), "sha256": cov_sha}
+
+
+def _realized_panel_digest(values: pd.DataFrame) -> str:
+    key_frame = pd.DataFrame({
+        "instrument_id": values["instrument_id"].to_numpy(dtype=object, copy=False),
+        "session_id": values["session_id"].to_numpy(dtype=object, copy=False),
+    })
+    key_frame.insert(1, "timestamp_utc", values["timestamp_utc"].array)
+    keys = _frame_digest(key_frame)
+    del key_frame
+    h = hashlib.sha256(keys.encode())
+    h.update(memoryview(canonical_float_bits(values["factor_value"]).astype("<u8", copy=False)))
+    return h.hexdigest()
 
 
 def _match_legacy_nested_identity(
@@ -249,7 +346,13 @@ def _match_legacy_nested_identity(
             continue
         if actual_map is None:
             pairs_iter = zip(values["instrument_id"].tolist(), values["session_id"].tolist())
-            actual_map = {pair: row_build_ids for pair in pairs_iter} if isinstance(row_build_ids, str) else dict(zip(pairs_iter, row_build_ids))
+            if isinstance(row_build_ids, str):
+                actual_map = {pair: row_build_ids for pair in pairs_iter}
+            elif isinstance(row_build_ids, Mapping):
+                actual_map = (dict(row_build_ids) if isinstance(next(iter(row_build_ids), None), tuple)
+                              else {(i, s): row_build_ids[i] for i, s in pairs_iter})
+            else:
+                actual_map = dict(zip(pairs_iter, row_build_ids))
         if {(i, s): b for i, sm in cand_builds.items() for s, b in sm.items()} != actual_map:
             continue
         recomputed, _ = compute_factor_identity_hash(**(hash_kwargs | {"source_identity": legacy_src_id, "source_build_id": cand_builds}))
@@ -301,7 +404,11 @@ def _validate_explicit_bar_grid(bar_grid: pd.DataFrame) -> pd.DataFrame:
     if bar_grid["instrument_id"].isna().any() or bar_grid["session_id"].isna().any():
         raise ValueError("bar_grid instrument_id and session_id must not contain nulls")
     if ts.dtype.unit != "ns":
-        return bar_grid.assign(timestamp_utc=pd.to_datetime(ts, utc=True).dt.as_unit("ns"))
+        cols = {"timestamp_utc": pd.to_datetime(ts, utc=True).dt.as_unit("ns"),
+                "instrument_id": bar_grid["instrument_id"], "session_id": bar_grid["session_id"]}
+        if "is_complete" in bar_grid.columns:
+            cols["is_complete"] = bar_grid["is_complete"]
+        return pd.DataFrame(cols, copy=False)
     return bar_grid
 
 
@@ -378,11 +485,16 @@ def save_factor_values(
     strategy = next(iter(strategies), "segment_anchored")
     if input_frequency.kind == "session":
         strategy = "session"
+    mask_from_grid = (
+        resolved_bar_grid is not None and "is_complete" in resolved_bar_grid
+        and isinstance(panel.index, pd.DatetimeIndex) and panel.index.tz is not None
+        and (validated_bar_grid is not None or panel.attrs.get("incomplete_bar_keys") is None)
+    )
     values, calendars = _wide_values(
         factor, panel, output_frequency, "session" if output_frequency.kind == "session" else strategy,
-        bar_grid=resolved_bar_grid,
+        bar_grid=resolved_bar_grid, mask_incomplete_from_grid=mask_from_grid,
     )
-    if resolved_bar_grid is not None:
+    if resolved_bar_grid is not None and not mask_from_grid:
         if validated_bar_grid is not None and "is_complete" in resolved_bar_grid:
             incomplete = incomplete_bar_keys(resolved_bar_grid)
         else:
@@ -424,7 +536,10 @@ def save_factor_values(
             raise TypeError("factor_params must be a mapping with string keys")
         params.update({f"factor.{key}": value for key, value in declared_params.items()})
 
-    values = values.sort_values(["instrument_id", "timestamp_utc"], ignore_index=True)
+    if not _is_strictly_sorted_inst_ts(values):
+        values = values.sort_values(["instrument_id", "timestamp_utc"], ignore_index=True)
+    elif not isinstance(values.index, pd.RangeIndex) or values.index.start != 0 or values.index.step != 1:
+        values = values.set_axis(pd.RangeIndex(len(values)), axis=0)
     market_db = slot_market_db_identity(slot)
     registered = slot.slot_data_fingerprint
     if registered == market_db:
@@ -450,9 +565,7 @@ def save_factor_values(
             else:
                 source_identity["factor_input_fingerprint"] = inputs
         if registered is None or declared_params is None:
-            keys = _frame_digest(values[["instrument_id", "timestamp_utc", "session_id"]])
-            bits = canonical_float_bits(values.factor_value).astype("<u8", copy=False).tobytes()
-            digest = hashlib.sha256(keys.encode() + bits).hexdigest()
+            digest = _realized_panel_digest(values)
             if registered is None:
                 inferred_fingerprint["realized_panel_sha256"] = digest
             elif declared_params is None:
@@ -507,18 +620,38 @@ def save_factor_values(
             fhash, payload = matched
 
     now = dt.datetime.now(dt.timezone.utc)
+    resolved_batch_id = batch_id or uuid.uuid4().hex
+    id_record = build_identity_record(factor_identity_hash=fhash, payload=payload,
+                                      code_version_source=code_source, created_at=now.isoformat())
+    if getattr(type(store), "append_factor_values", None) is _DEFAULT_APPEND_FACTOR_VALUES and "append_factor_values" not in vars(store):
+        compact_cols = {
+            "instrument_id": values["instrument_id"].to_numpy(dtype=object, copy=False),
+            "timestamp_utc": values["timestamp_utc"].array,
+            "session_id": values["session_id"].to_numpy(dtype=object, copy=False),
+            "factor_value": values["factor_value"].to_numpy(copy=False),
+        }
+        del values
+        return store._append_compact_factor_values(
+            compact_cols,
+            meta={
+                "factor_id": fid, "factor_identity_hash": fhash, "frequency": output_frequency.canonical,
+                "session_view": view, "source_build_id": row_build_ids, "calendar_hash": cal_hashes,
+                "code_version": code_version, "created_at": pd.Timestamp(now), "batch_id": resolved_batch_id,
+            },
+            identity_record=id_record, calendar=calendars, strict_source_build_id=True, values_owned=True,
+        )
+    expanded_builds: Any = (
+        [row_build_ids[p] for p in zip(values["instrument_id"].tolist(), values["session_id"].tolist())]
+        if isinstance(row_build_ids, Mapping) and isinstance(next(iter(row_build_ids), None), tuple)
+        else values["instrument_id"].map(row_build_ids) if isinstance(row_build_ids, Mapping) else row_build_ids
+    )
     values = values.assign(
         factor_id=fid, factor_identity_hash=fhash, frequency=output_frequency.canonical, session_view=view,
-        source_build_id=row_build_ids,
-        calendar_hash=values.instrument_id.map(cal_hashes), code_version=code_version,
-        created_at=pd.Timestamp(now), batch_id=batch_id or uuid.uuid4().hex,
+        source_build_id=expanded_builds, calendar_hash=values.instrument_id.map(cal_hashes),
+        code_version=code_version, created_at=pd.Timestamp(now), batch_id=resolved_batch_id,
     )
     return store.append_factor_values(
-        values.loc[:, list(TABLE_COLUMNS)],
-        identity_record=build_identity_record(factor_identity_hash=fhash, payload=payload,
-                                              code_version_source=code_source, created_at=now.isoformat()),
-        calendar=calendars,
-        strict_source_build_id=True,
+        values.loc[:, list(TABLE_COLUMNS)], identity_record=id_record, calendar=calendars, strict_source_build_id=True,
     )
 
 
