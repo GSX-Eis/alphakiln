@@ -237,6 +237,7 @@ def append_factor_values(
                 created_at=now_iso,
             )
 
+        del clean
         if not _is_strictly_sorted_inst_ts(to_write):
             to_write = to_write.sort_values(
                 ["factor_identity_hash", "instrument_id", "timestamp_utc"], kind="mergesort"
@@ -253,17 +254,15 @@ def append_factor_values(
         shards_written: list[str] = []
         replaced_dest_files: list[Path] = []
         committed = False
+        total_rows = int(len(to_write))
         try:
-            full_table = pa.Table.from_pandas(
-                to_write.loc[:, list(LEAF_COLUMNS)], schema=LEAF_ARROW_SCHEMA, preserve_index=False,
-            )
-            # DuckDB 1.x reads UTC-adjusted Parquet timestamps at microsecond precision.
-            for name, epoch_col in _EPOCH_NS_COLUMNS.items():
-                full_table = full_table.append_column(epoch_col, full_table[name].cast(pa.int64()))
+            leaf_arrays = {col: to_write[col].array for col in LEAF_COLUMNS}
             to_write_ts_ns = to_write["timestamp_utc"].array.asi8
             to_write_sids = to_write["session_id"].to_numpy(copy=False)
             ym_groups = to_write.groupby("year_month", sort=True).indices
-            for ym, row_idx in ym_groups.items():
+            del to_write
+            for ym in list(ym_groups):
+                row_idx = ym_groups.pop(ym)
                 part_dir_rel = Path(f"factor_id={fid}") / f"frequency={freq}" / f"year_month={ym}"
                 part_name = f"part-{fhash[:12]}-{batch_id}-{uuid.uuid4().hex[:6]}.parquet"
                 staged_file = staging_dir / f"{ym}_{part_name}"
@@ -273,13 +272,31 @@ def append_factor_values(
                 if dest_file.exists():
                     raise FileExistsError(f"Refusing to overwrite existing Parquet shard: {dest_file}")
 
-                table = full_table.take(row_idx)
-                pq.write_table(
-                    table,
-                    str(staged_file),
-                    compression="zstd",
-                    row_group_size=DEFAULT_ROW_GROUP_SIZE,
-                )
+                month_df: pd.DataFrame | None = None
+                table: pa.Table | None = None
+                try:
+                    month_df = pd.DataFrame(
+                        {col: arr[row_idx] for col, arr in leaf_arrays.items()},
+                        copy=False,
+                    )
+                    table = pa.Table.from_pandas(
+                        month_df, schema=LEAF_ARROW_SCHEMA, preserve_index=False,
+                    )
+                    month_df = None
+                    # DuckDB 1.x reads UTC-adjusted Parquet timestamps at microsecond precision.
+                    for name, epoch_col in _EPOCH_NS_COLUMNS.items():
+                        table = table.append_column(epoch_col, table[name].cast(pa.int64()))
+                    pq.write_table(
+                        table,
+                        str(staged_file),
+                        compression="zstd",
+                        row_group_size=DEFAULT_ROW_GROUP_SIZE,
+                    )
+                finally:
+                    month_df = None
+                    table = None
+                    pa.default_memory_pool().release_unused()
+
                 os.replace(staged_file, dest_file)
                 replaced_dest_files.append(dest_file)
                 rel_path = str(part_dir_rel / part_name)
@@ -312,7 +329,7 @@ def append_factor_values(
                 "slot_id": registered["slot_id"],
                 "frequency": freq,
                 "session_view": view,
-                "row_count": int(len(to_write)),
+                "row_count": total_rows,
                 "created_at": now_iso,
                 "shards": shards_meta,
             }
@@ -337,7 +354,7 @@ def append_factor_values(
             factor_identity_hash=fhash,
             frequency=freq,
             session_view=view,
-            inserted=int(len(to_write)),
+            inserted=total_rows,
             skipped=skipped,
             shards_written=tuple(shards_written),
             created_at=now_iso,
