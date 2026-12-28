@@ -443,7 +443,7 @@ def _readonly_profile_catalog_token(
 ) -> str | None:
     """Derive a fail-closed revision token for a controlled read-only catalog with embedded market_db_profile."""
     import duckdb
-    from utils.data_store import get_opened_duckdb_pin, trusted_framework_db_read
+    from utils.data_store import _ro_pin_tag, get_opened_duckdb_pin, trusted_framework_db_read
     from utils.file_lock import fetcher_lock
     from utils.market_db.errors import MarketDbProfileError
     from utils.market_db.storage import _profile_table
@@ -477,6 +477,9 @@ def _readonly_profile_catalog_token(
         return None
     try:
         with trusted_framework_db_read(), fetcher_lock(conn_obj):
+            user_row = conn_obj.execute("SELECT current_setting('user')").fetchone()
+            if not user_row or user_row[0] != _ro_pin_tag(pin_sig):
+                return None
             profile = _profile_table(conn_obj, catalog_name)
     except (duckdb.Error, MarketDbProfileError, TypeError, ValueError, RuntimeError, OSError):
         return None

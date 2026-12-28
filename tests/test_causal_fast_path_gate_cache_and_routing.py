@@ -2706,3 +2706,66 @@ def test_nere3551_market_db_alias_wal(_nere3551_f1_ro_env_mod, tmp_path):
         )
     assert rev is None
     assert missing
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX open-file replacement")
+@pytest.mark.parametrize("opener", ["open_readonly_duckdb", "open_market_db"])
+def test_nere3551_reopen_during_replace(_nere3551_f1_ro_env_mod, tmp_path, opener: str):
+    """NERE-3551 Gate 1 R4 P0-1 (I1): overlapping controlled reopen after atomic replace must fail closed."""
+    import shutil
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from utils.data_store import open_readonly_duckdb
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+    from utils.market_db.bindings import open_market_db
+
+    @contextmanager
+    def _open_conn(path: Path):
+        if opener == "open_readonly_duckdb":
+            with open_readonly_duckdb(path) as conn:
+                yield conn
+        else:
+            with open_market_db(path) as (conn, _, _):
+                yield conn
+
+    def observe(conn):
+        total = conn.execute("SELECT sum(close) FROM main.market_bars_1d").fetchone()[0]
+        return total, resolve_reliable_data_revision(SimpleNamespace(db_connection=conn), None)
+
+    src, *_ = _nere3551_f1_ro_env_mod
+    live, staged = tmp_path / "live.duckdb", tmp_path / "staged.duckdb"
+    shutil.copyfile(src, live)
+    shutil.copyfile(src, staged)
+    with duckdb.connect(str(staged)) as writer:
+        writer.execute("UPDATE main.market_bars_1d SET close = close * 2")
+    with _open_conn(live):
+        staged.replace(live)
+        with _open_conn(live) as overlap:
+            overlap_sum, overlap_rev = observe(overlap)
+    with _open_conn(live) as fresh:
+        fresh_sum, fresh_rev = observe(fresh)
+    assert fresh_rev is not None
+    assert overlap_sum != fresh_sum
+    assert overlap_rev is None
+
+
+def test_nere3551_concurrent_readonly_shares_valid_token(_nere3551_f1_ro_env_mod, tmp_path):
+    """NERE-3551 Gate 1 R4 P0-1 (I1): concurrent controlled RO opens on unchanged DB share one valid token."""
+    import shutil
+    from types import SimpleNamespace
+    from utils.data_store import open_readonly_duckdb
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+    from utils.market_db.bindings import open_market_db
+
+    src, *_ = _nere3551_f1_ro_env_mod
+    live = tmp_path / "live.duckdb"
+    shutil.copyfile(src, live)
+    with open_readonly_duckdb(live) as conn_a, open_readonly_duckdb(live) as conn_b:
+        rev_a = resolve_reliable_data_revision(SimpleNamespace(db_connection=conn_a), None)
+        rev_b = resolve_reliable_data_revision(SimpleNamespace(db_connection=conn_b), None)
+        with open_market_db(live) as (conn_c, _, _):
+            rev_c = resolve_reliable_data_revision(SimpleNamespace(db_connection=conn_c), None)
+    assert rev_a is not None
+    assert rev_a == rev_b == rev_c
+    assert str(rev_a[0][0][2]).startswith("readonly_profile_v1:")
+

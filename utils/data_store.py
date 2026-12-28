@@ -54,23 +54,33 @@ _OPEN_CONN_LOCK = threading.RLock()
 _OPEN_CONN_PINS: weakref.WeakKeyDictionary[
     Any, tuple[Path, Path, tuple[int, int, int, int, int]]
 ] = weakref.WeakKeyDictionary()
+_RO_PIN_TAINTED = "alphakiln_ro_pin:tainted"
 
 
 def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _ro_pin_tag(sig: tuple[int, int, int, int, int]) -> str:
+    return f"alphakiln_ro_pin:{sig[0]}:{sig[1]}:{sig[2]}:{sig[3]}:{sig[4]}"
+
+
 def _open_duckdb(*args, **kwargs):
     """Single internal DuckDB connection helper to satisfy DUCKDB_CONNECT_RATCHET."""
     alias_path = kwargs.pop("_alias_path", None)
     raw_db = args[0] if args else kwargs.get("database")
-    pre_pin: tuple[Path, Path, tuple[int, int, int, int, int]] | None = None
-    open_target: Path | None = None
-    if bool(kwargs.get("read_only", False)) is True and isinstance(raw_db, (str, Path)):
-        text = str(raw_db).strip()
-        if text and text != ":memory:":
-            raw_path = Path(alias_path).expanduser() if alias_path is not None else Path(text).expanduser()
-            open_target = Path(text).expanduser()
+    text = str(raw_db).strip() if isinstance(raw_db, (str, Path)) else ""
+    is_disk_ro = bool(kwargs.get("read_only", False)) is True and bool(text) and text != ":memory:"
+    lock_ctx = _OPEN_CONN_LOCK if is_disk_ro else nullcontext()
+    with lock_ctx:
+        raw_path = (
+            Path(alias_path).expanduser()
+            if alias_path is not None
+            else (Path(text).expanduser() if is_disk_ro else None)
+        )
+        open_target = Path(text).expanduser() if is_disk_ro else None
+        pre_pin: tuple[Path, Path, tuple[int, int, int, int, int]] | None = None
+        if is_disk_ro and raw_path is not None and open_target is not None:
             try:
                 before_res = raw_path.resolve(strict=True)
                 if open_target.resolve(strict=True) == before_res:
@@ -79,20 +89,40 @@ def _open_duckdb(*args, **kwargs):
                         pre_pin = (raw_path, before_res, _stat_sig(st))
             except OSError:
                 pre_pin = None
-    conn = duckdb.connect(*args, **kwargs)
-    if pre_pin is not None and open_target is not None:
-        raw_path, before_res, before_sig = pre_pin
+
+        conn = duckdb.connect(*args, **kwargs)
+        if not is_disk_ro or not isinstance(conn, duckdb.DuckDBPyConnection):
+            return conn
+
+        post_ok = False
+        if pre_pin is not None and raw_path is not None and open_target is not None:
+            _, before_res, before_sig = pre_pin
+            try:
+                after_res = raw_path.resolve(strict=True)
+                if after_res == before_res and open_target.resolve(strict=True) == after_res:
+                    after_st = after_res.stat()
+                    post_ok = (
+                        stat.S_ISREG(after_st.st_mode)
+                        and after_st.st_size > 0
+                        and _stat_sig(after_st) == before_sig
+                    )
+            except OSError:
+                post_ok = False
+
         try:
-            after_res = raw_path.resolve(strict=True)
-            if after_res == before_res and open_target.resolve(strict=True) == after_res:
-                after_st = after_res.stat()
-                if stat.S_ISREG(after_st.st_mode) and after_st.st_size > 0 and _stat_sig(after_st) == before_sig:
-                    with _OPEN_CONN_LOCK:
-                        try:
-                            _OPEN_CONN_PINS[conn] = pre_pin
-                        except TypeError:
-                            pass
-        except OSError:
+            with trusted_framework_db_read():
+                row = conn.execute("SELECT current_setting('user')").fetchone()
+                existing = "" if (not row or row[0] is None) else str(row[0])
+                if post_ok and pre_pin is not None:
+                    expected_tag = _ro_pin_tag(pre_pin[2])
+                    if existing == "":
+                        conn.execute("SET GLOBAL user = ?", [expected_tag])
+                        _OPEN_CONN_PINS[conn] = pre_pin
+                    elif existing == expected_tag:
+                        _OPEN_CONN_PINS[conn] = pre_pin
+                elif existing == "":
+                    conn.execute("SET GLOBAL user = ?", [_RO_PIN_TAINTED])
+        except (duckdb.Error, TypeError, ValueError, OSError):
             pass
     return conn
 
