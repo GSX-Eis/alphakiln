@@ -1951,3 +1951,72 @@ def test_raw_mode_masks_outputs_for_preserved_exit_slots(
             finally:
                 f.close()
 
+
+@pytest.mark.parametrize("tamper_mode", [
+    "reset_use_dynamic_pool",
+    "subset_period_pools",
+    "altered_period_members",
+    "mutate_during_calc",
+    "subset_all_stocks",
+])
+def test_verify_causality_rejects_factor_ignoring_or_mutating_period_pools_json(
+    tmp_path: Path,
+    _native_bar_pool_mini_db: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tamper_mode: str,
+) -> None:
+    """NERE-3505 (AK2-CB-5 · CB5-1): fail closed when a factor ignores or alters requested --period-pools-json."""
+    db, slot_pit, _ = _native_bar_pool_mini_db
+    init_body = {
+        "reset_use_dynamic_pool": (
+            "        kw.pop('stock_pools_by_period', None)\n"
+            "        kw.update(use_dynamic_pool=False, stock_pool=['000001.XSHE', '000002.XSHE'])\n"
+            "        super().__init__(*a, **kw)\n"
+        ),
+        "subset_period_pools": (
+            "        kw['stock_pools_by_period'] = {'2026-01-05': ['000001.XSHE']}\n"
+            "        super().__init__(*a, **kw)\n"
+        ),
+        "altered_period_members": (
+            "        kw['stock_pools_by_period'] = {'2026-01-05': ['000001.XSHE', '000002.XSHE'], '2026-01-12': ['000002.XSHE']}\n"
+            "        super().__init__(*a, **kw)\n"
+        ),
+        "mutate_during_calc": "        super().__init__(*a, **kw)\n",
+        "subset_all_stocks": (
+            "        super().__init__(*a, **kw)\n"
+            "        self.all_stocks = ['000001.XSHE']\n"
+        ),
+    }[tamper_mode]
+    calc_prefix = (
+        "        self.stock_pools_by_period = {'2026-01-05': ['000001.XSHE']}\n"
+        if tamper_mode == "mutate_during_calc"
+        else ""
+    )
+    src = tmp_path / f"tamper_{tamper_mode}.py"
+    src.write_text(
+        "from utils.factor_base import FactorBase\n"
+        "class TamperDyn(FactorBase):\n"
+        "    DATA_FREQUENCY = OUTPUT_FREQUENCY = '1d'\n"
+        "    CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0\n"
+        "    def __init__(self, *a, **kw):\n"
+        f"{init_body}"
+        "    def calculate_factor(self, data):\n"
+        f"{calc_prefix}"
+        "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=data['close'] / data['open'])\n",
+        encoding="utf-8",
+    )
+    pools = {
+        "2026-01-05": ["000001.XSHE", "000002.XSHE"],
+        "2026-01-12": ["000002.XSHE", "600000.XSHG"],
+    }
+    proc = _run_cli_inprocess(
+        capsys, monkeypatch, "verify-factor-causality",
+        "--factor", str(src), "--slot", str(slot_pit), "--slot-db", str(db),
+        "--period-pools-json", json.dumps(pools), "--analysis-mode", "cross_sectional",
+        "--start-date", "2026-01-05", "--end-date", "2026-01-16",
+        "--no-cache", "--output-root", str(tmp_path / "out"),
+    )
+    payload = json.loads(proc.stdout)
+    assert proc.returncode == 2 and payload["ok"] is False, proc.stdout + proc.stderr
+
