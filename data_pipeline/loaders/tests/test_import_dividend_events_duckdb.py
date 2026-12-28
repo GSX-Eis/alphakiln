@@ -1408,3 +1408,68 @@ def test_nere3536_future_null_cancel_keeps_two_named_combined_plans(db, conn, ca
     assert cancelled.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
     assert cancelled.bonus_cancel_pub_date.notna().tolist() == [True, False]
     assert cancelled.bonus_amount_rmb.tolist() == [10.0, 30.0]
+
+
+def test_nere3536_future_null_cancel_missing_board_preserves_shareholder_prefix(db, conn):
+    """Gate 1 R1 P0 #1 (I1): future NULL cancel missing board anchor must not erase dual named shareholder plans."""
+    sh = T0 + timedelta(days=2)
+    a = dict(
+        EVENT, board_plan_pub_date=T0, shareholders_plan_pub_date=sh,
+        implementation_pub_date=T2, bonus_type="年度分红",
+        bonus_amount_rmb=20.0, source_record_id=10,
+    )
+    b = dict(
+        a, bonus_type="中期分红", bonus_amount_rmb=30.0,
+        a_ex_dividend_date="2026-02-15", source_record_id=11,
+    )
+    load(db, a, b)
+    before = read(conn, T1)
+    assert sorted(before.frame.bonus_amount_rmb.tolist()) == [20.0, 30.0]
+
+    cancel_day = T2 + timedelta(days=3)
+    load(db, dict(
+        a, board_plan_pub_date=None, bonus_type=None,
+        bonus_cancel_pub_date=cancel_day, bonus_amount_rmb=10.0, source_record_id=20,
+    ))
+    after = read(conn, T1)
+    assert after.history_coverage == before.history_coverage == "combined_stage_gap"
+    pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
+
+    # Before cancel disclosure (after impl), both distinct ex-date implementations stay active.
+    at_impl = read(conn, T2 + timedelta(days=1))
+    assert at_impl.history_coverage == "combined_stage_gap"
+    assert sorted(at_impl.frame.bonus_amount_rmb.tolist()) == [20.0, 30.0]
+    assert at_impl.frame.bonus_cancel_pub_date.isna().all()
+
+    # After cancel disclosure, 2026-02-01 is cancelled while 2026-02-15 stays active.
+    after_cancel = read(conn, cancel_day + timedelta(days=1))
+    assert after_cancel.history_coverage == "combined_stage_gap"
+    cancelled = after_cancel.frame.sort_values("a_ex_dividend_date")
+    assert cancelled.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+    assert cancelled.bonus_cancel_pub_date.notna().tolist() == [True, False]
+    assert cancelled.bonus_amount_rmb.tolist() == [10.0, 30.0]
+
+
+@pytest.mark.parametrize("use_event_id", [True, False], ids=["explicit-event-id", "bucket-slot"])
+def test_nere3536_later_cancel_preserves_future_cancel_only_fallback(db, conn, use_event_id):
+    """Gate 1 R1 P0 #2 (I1): cross-type fallback keeps earlier future cancel over later higher-src cancel."""
+    a = dict(
+        EVENT, board_plan_pub_date=T0, implementation_pub_date=T2,
+        bonus_type="年度分红", bonus_amount_rmb=20.0, source_record_id=10,
+        bonus_cancel_pub_date=T2 + timedelta(days=3),
+    )
+    load(db, a)
+    if use_event_id:
+        conn.execute("ALTER TABLE dividend_events_history ADD COLUMN event_id VARCHAR DEFAULT 'E1'")
+    before = read(conn, T1)
+    assert before.frame.bonus_amount_rmb.tolist() == [20.0]
+
+    load(db, dict(
+        a, bonus_type=None, bonus_amount_rmb=10.0, source_record_id=20,
+        bonus_cancel_pub_date=T2 + timedelta(days=5),
+    ))
+    if use_event_id:
+        conn.execute("UPDATE dividend_events_history SET event_id = 'E1' WHERE source_record_id = 20")
+    after = read(conn, T1)
+    assert after.history_coverage == before.history_coverage
+    pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
