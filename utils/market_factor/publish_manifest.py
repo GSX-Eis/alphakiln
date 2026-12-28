@@ -1,12 +1,12 @@
 """Immutable publish manifest management, multi-root reads, rollback, and removal."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -15,11 +15,10 @@ from typing import Any
 import duckdb
 import pandas as pd
 
-from utils import file_lock
-
 from . import ledger, reader
 from .reader import PUBLISH_MANIFEST_SCHEMA_VERSION
 from .schema import FactorReadPlan, TABLE_COLUMNS, validate_factor_id
+from .whitelist import _manifest_lock, _read_manifest_json_file
 
 DEFAULT_APPROVED_VIEW_NAME = "market_factor_values"
 
@@ -105,30 +104,19 @@ class PublishManifest:
         return hashlib.sha256(self.canonical_bytes()).hexdigest()
 
 
+def _load_publish_manifest_unlocked(manifest_path: str | Path) -> PublishManifest:
+    return PublishManifest.from_mapping(_read_manifest_json_file(manifest_path, locked=False))
+
+
 def load_publish_manifest(manifest_path: str | Path) -> PublishManifest:
-    """Load and validate an immutable publish manifest JSON file (fail-closed)."""
-    path = Path(manifest_path).expanduser().resolve()
-    try:
-        return PublishManifest.from_mapping(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Failed to load publish manifest {path}: {exc}") from exc
+    """Load and validate an immutable publish manifest JSON file under shared publish lock (fail-closed)."""
+    return PublishManifest.from_mapping(_read_manifest_json_file(manifest_path, locked=True))
 
 
 def _coerce_manifest(manifest: str | Path | PublishManifest | Mapping[str, Any]) -> PublishManifest:
     if isinstance(manifest, PublishManifest):
         return manifest
     return load_publish_manifest(manifest) if isinstance(manifest, (str, Path)) else PublishManifest.from_mapping(manifest)
-
-
-@contextmanager
-def _manifest_lock(manifest_path: Path) -> Iterator[None]:
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(manifest_path.with_name(f".{manifest_path.name}.lock")), os.O_CREAT | os.O_RDWR, 0o644)
-    try:
-        with file_lock.locked(fd, file_lock.LOCK_EX):
-            yield
-    finally:
-        os.close(fd)
 
 
 def _atomic_write_bytes(manifest_path: Path, payload: bytes) -> str:
@@ -211,10 +199,10 @@ def create_approved_view(
 
     if isinstance(manifest, (str, Path)):
         path = Path(manifest).expanduser().resolve()
-        if not path.parent.is_dir():
-            load_publish_manifest(path)
+        if not path.parent.is_dir() or (not path.exists() and not path.with_name(f".{path.name}.lock").exists()):
+            raise ValueError(f"Failed to load publish manifest {path}: {os.strerror(errno.ENOENT)}")
         with _manifest_lock(path):
-            _apply(load_publish_manifest(path))
+            _apply(_load_publish_manifest_unlocked(path))
     else:
         _apply(_coerce_manifest(manifest))
 
@@ -223,7 +211,7 @@ def read_approved_values(
     manifest: str | Path | PublishManifest | Mapping[str, Any],
     *, factor_id: str | Sequence[str] | None = None, connection: duckdb.DuckDBPyConnection | None = None, **filters: Any,
 ) -> pd.DataFrame:
-    """Read approved factor values across one or more physical store roots (lock-free, fail-closed)."""
+    """Read approved factor values across one or more physical store roots (fail-closed; path reads share publish lock)."""
     disallowed = set(filters) & {"approved_manifest", "approved_batches_by_id", "store_root"}
     if disallowed:
         raise ValueError(f"Unsupported filter arguments for read_approved_values: {sorted(disallowed)}")
@@ -305,11 +293,12 @@ def _verify_dual_paths(
 
 def _commit_change(
     path: Path, candidate: PublishManifest, *, target_view: str, deprecated: Sequence[Mapping[str, str]],
-    removed_fids: Sequence[str] = (), duckdb_conn: duckdb.DuckDBPyConnection | None = None, **extra: Any,
+    removed_fids: Sequence[str] = (), duckdb_conn: duckdb.DuckDBPyConnection | None = None,
+    write_manifest: bool = True, **extra: Any,
 ) -> dict[str, Any]:
     verification = _verify_dual_paths(candidate, view_name=target_view, deprecated_batches=deprecated, removed_factor_ids=removed_fids)
     if duckdb_conn is None:
-        sha = _atomic_write_manifest(path, candidate)
+        sha = _atomic_write_manifest(path, candidate) if write_manifest else hashlib.sha256(path.read_bytes()).hexdigest()
     else:
         qualified_view = _resolve_qualified_view(duckdb_conn, target_view)
         qualified_ddl, _ = _build_approved_view_sql(candidate, target_view, target_sql=qualified_view)
@@ -323,8 +312,11 @@ def _commit_change(
                 candidate, view_name=target_view, deprecated_batches=deprecated, removed_factor_ids=removed_fids,
                 connection=duckdb_conn, target_sql=qualified_view, execute_ddl=False,
             )
-            sha = _atomic_write_manifest(path, candidate)
-            manifest_written = True
+            if write_manifest or prior_bytes is None:
+                sha = _atomic_write_manifest(path, candidate)
+                manifest_written = True
+            else:
+                sha = hashlib.sha256(prior_bytes).hexdigest()
             duckdb_conn.commit()
             committed = True
         finally:
@@ -377,7 +369,7 @@ def apply_approved_publish(
     incoming = _normalize_entries(entries)
     with _manifest_lock(path):
         existed = path.is_file()
-        current = load_publish_manifest(path) if existed else None
+        current = _load_publish_manifest_unlocked(path) if existed else None
         prev = dict(current.approved_batches_by_id) if current is not None else {}
         nxt = dict(prev) | incoming
         changed = (not existed) or (nxt != prev)
@@ -385,7 +377,7 @@ def apply_approved_publish(
         candidate = PublishManifest(nxt, next_lkg)
         return _commit_change(
             path, candidate, target_view=target_view, deprecated=_collect_deprecated(prev, nxt),
-            duckdb_conn=duckdb_conn, changed=changed,
+            duckdb_conn=duckdb_conn, write_manifest=changed, changed=changed,
         )
 
 
@@ -396,7 +388,7 @@ def rollback_to_last_known_good(
     path = Path(manifest_path).expanduser().resolve()
     target_view = DEFAULT_APPROVED_VIEW_NAME if view_name is None else reader._validate_view_name(view_name)
     with _manifest_lock(path):
-        current = load_publish_manifest(path)
+        current = _load_publish_manifest_unlocked(path)
         if current.last_known_good_approved_set is None:
             raise ValueError("No last_known_good_approved_set available for rollback; use remove_published_factor for first-publish removal")
         restored = dict(current.last_known_good_approved_set)
@@ -417,7 +409,7 @@ def remove_published_factor(
     fid = validate_factor_id(factor_id)
     target_view = DEFAULT_APPROVED_VIEW_NAME if view_name is None else reader._validate_view_name(view_name)
     with _manifest_lock(path):
-        current = load_publish_manifest(path)
+        current = _load_publish_manifest_unlocked(path)
         if fid not in current.approved_batches_by_id:
             raise ValueError(f"factor_id {fid!r} is not present in publish manifest {path}")
         removed_entry = current.approved_batches_by_id[fid]

@@ -1,11 +1,16 @@
 """Approved publish-manifest whitelist parsing, revision bindings, and shard selection."""
 from __future__ import annotations
 
+import errno
 import json
-from collections.abc import Mapping, Sequence
+import os
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import is_dataclass
 from pathlib import Path
 from typing import Any
+
+from utils import file_lock
 
 from .ledger import _read_jsonl_cached
 from .schema import (
@@ -16,6 +21,44 @@ from .schema import (
 )
 
 PUBLISH_MANIFEST_SCHEMA_VERSION = "market_factor_publish_manifest.v1"
+
+
+@contextmanager
+def _manifest_lock(manifest_path: Path, *, shared: bool = False) -> Iterator[None]:
+    if not shared:
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = manifest_path.with_name(f".{manifest_path.name}.lock")
+    mode = file_lock.LOCK_SH if shared else file_lock.LOCK_EX
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError as exc:
+        if not shared or exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        if lock_path.exists():
+            fd = os.open(str(lock_path), os.O_RDONLY)
+        else:
+            yield
+            return
+    try:
+        with file_lock.locked(fd, mode):
+            yield
+    finally:
+        os.close(fd)
+
+
+def _read_manifest_json_file(manifest_path: str | Path, *, locked: bool = True) -> Any:
+    path = Path(manifest_path).expanduser().resolve()
+    try:
+        if not locked:
+            raw_text = path.read_text(encoding="utf-8")
+        elif not path.exists() and not path.with_name(f".{path.name}.lock").exists():
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+        else:
+            with _manifest_lock(path, shared=True):
+                raw_text = path.read_text(encoding="utf-8")
+        return json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Failed to load publish manifest {path}: {exc}") from exc
 
 
 def _coerce_mapping(value: Any, label: str) -> Mapping[str, Any]:
@@ -39,6 +82,7 @@ def _normalize_approved_entry(factor_id: str, raw: Any, *, require_manifest_fiel
     batch_ids = tuple(_require_nonempty_str(b, f"approved_batch_ids[{fid!r}]") for b in raw_batches)
     if len(set(batch_ids)) != len(batch_ids):
         raise ValueError(f"Duplicate batch_id in approved_batch_ids for {fid!r}")
+    batch_ids = tuple(sorted(batch_ids))
     revision_id = _require_nonempty_str(entry.get("revision_id"), f"revision_id[{fid!r}]")
     fhash = validate_sha256_hex(entry.get("factor_identity_hash"), f"factor_identity_hash[{fid!r}]")
     raw_root, raw_receipt = entry.get("store_root"), entry.get("receipt_sha256")
@@ -67,13 +111,7 @@ def _resolve_approved_whitelist(approved_manifest: Any, approved_batches_by_id: 
     if approved_manifest is not None and approved_batches_by_id is not None:
         raise ValueError("Pass at most one of approved_manifest or approved_batches_by_id")
     if approved_manifest is not None:
-        raw = approved_manifest
-        if isinstance(raw, (str, Path)):
-            path = Path(raw).expanduser().resolve()
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError(f"Failed to load publish manifest {path}: {exc}") from exc
+        raw = _read_manifest_json_file(approved_manifest, locked=True) if isinstance(approved_manifest, (str, Path)) else approved_manifest
         return _parse_manifest_mapping(_coerce_mapping(raw, "publish manifest"))["approved_batches_by_id"]
     if approved_batches_by_id is not None:
         return {validate_factor_id(k): _normalize_approved_entry(k, v) for k, v in _coerce_mapping(approved_batches_by_id, "approved_batches_by_id").items()}

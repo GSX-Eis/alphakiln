@@ -1828,3 +1828,116 @@ def test_refresh_uses_current_manifest_across_rollback(tmp_path: Path, calendar:
         rollback.result()
         assert set(read_approved_values(path, connection=con).batch_id) == {"v1"}
         assert con.execute("SELECT DISTINCT batch_id FROM published").fetchall() == [("v1",)]
+
+
+@pytest.mark.parametrize("case", ["order", "legacy_unsorted_disk", "commit"])
+def test_publish_reorder_and_commit_visibility_cb2_cb3(tmp_path: Path, case: str) -> None:
+    """Gate 2 AK2-CB-2/3 (NERE-3504): reordered replay keeps LKG/bytes; commit failure hides candidate from concurrent path reads."""
+    store, path = MarketFactorValueStore(tmp_path / "store"), tmp_path / "publish.json"
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-03-26", rth_reference_calendar="XSHG")
+    for bid, month, rev in (("a", "01", "v1"), ("b", "02", "v2"), ("c", "03", "v2")):
+        _, rec, _ = _commit_month_batch(
+            store, cal, factor_id="alpha", batch_id=bid,
+            start_session=f"2026-{month}-05", end_session=f"2026-{month}-26", revision_id=rev,
+        )
+    fhash = rec["factor_identity_hash"]
+    entry_a = _published_entry(store, "alpha", ("a",), fhash, "v1", "1")
+    entry_bc = _published_entry(store, "alpha", ("b", "c"), fhash, "v2", "2")
+    entry_cb = _published_entry(store, "alpha", ("c", "b"), fhash, "v2", "2")
+
+    with duckdb.connect(str(tmp_path / "view.duckdb")) as db, db.cursor() as observer, ThreadPoolExecutor(2) as pool:
+        apply_approved_publish(path, [entry_a], duckdb_conn=db, view_name="published")
+        if case in ("order", "legacy_unsorted_disk"):
+            if case == "order":
+                apply_approved_publish(path, [entry_bc], duckdb_conn=db, view_name="published")
+            else:
+                # Simulate a pre-existing unsorted manifest on disk with LKG pointing to batch "a".
+                raw_payload = {
+                    "schema_version": PUBLISH_MANIFEST_SCHEMA_VERSION,
+                    "approved_batches_by_id": {"alpha": _manifest_entry(store, "alpha", ("c", "b"), fhash, "v2", "2")},
+                    "last_known_good_approved_set": {"alpha": entry_a.to_dict()},
+                }
+                path.write_text(json.dumps(raw_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            before_bytes = path.read_bytes()
+            replay = apply_approved_publish(path, [entry_cb if case == "order" else entry_bc], duckdb_conn=db, view_name="published")
+            assert replay["changed"] is False
+            assert path.read_bytes() == before_bytes
+            assert replay["last_known_good_approved_set"]["alpha"]["approved_batch_ids"] == ["a"]
+            with pytest.raises(ValueError, match="Duplicate batch_id"):
+                _published_entry(store, "alpha", ("b", "b"), fhash, "v2", "2")
+            rollback_to_last_known_good(path, duckdb_conn=db, view_name="published")
+            assert set(read_approved_values(path).batch_id) == {"a"}
+            assert db.execute("SELECT DISTINCT batch_id FROM published").fetchall() == [("a",)]
+        else:
+            def read_all_paths() -> tuple[set[str], set[str], tuple[str, ...], list[tuple[str]]]:
+                multi = set(read_approved_values(path).batch_id)
+                single = set(store.read_factor_values(approved_manifest=path).batch_id)
+                loaded = load_publish_manifest(path).approved_batches_by_id["alpha"].approved_batch_ids
+                view = observer.execute("SELECT DISTINCT batch_id FROM published").fetchall()
+                return multi, single, loaded, view
+
+            class CommitFail:
+                def __getattr__(self, name: str) -> object:
+                    return getattr(db, name)
+
+                def commit(self) -> None:
+                    self.fut = pool.submit(read_all_paths)
+                    wait([self.fut], timeout=0.2)
+                    raise duckdb.IOException("F5")
+
+            with pytest.raises(duckdb.IOException, match="F5"):
+                apply_approved_publish(path, [entry_bc], duckdb_conn=(fault := CommitFail()), view_name="published")
+            assert fault.fut.result(timeout=5) == ({"a"}, {"a"}, ("a",), [("a",)])
+            assert set(read_approved_values(path).batch_id) == {"a"}
+            assert set(store.read_factor_values(approved_manifest=path).batch_id) == {"a"}
+            assert db.execute("SELECT DISTINCT batch_id FROM published").fetchall() == [("a",)]
+
+
+@pytest.mark.parametrize("reader_kind", ["read_approved_values", "load_publish_manifest", "single_root", "create_approved_view"])
+def test_first_failed_publish_is_invisible(
+    tmp_path: Path, calendar: SessionCalendar, monkeypatch: pytest.MonkeyPatch, reader_kind: str,
+) -> None:
+    """Gate 1 R1 P1-1 (NERE-3504): reader observing missing lock before initial failed commit never reads uncommitted manifest."""
+    store, path = MarketFactorValueStore(tmp_path / "store"), tmp_path / "publish.json"
+    _, rec, _ = _commit_month_batch(
+        store, calendar, factor_id="alpha", batch_id="a", revision_id="v1",
+        start_session="2026-01-05", end_session="2026-01-16",
+    )
+    entry = _published_entry(store, "alpha", ("a",), rec["factor_identity_hash"], "v1")
+    checked, written, exists = Event(), Event(), Path.exists
+
+    def pause_after_missing_lock(target: Path) -> bool:
+        found = exists(target)
+        if target == path.with_name(".publish.json.lock") and not found:
+            checked.set()
+            written.wait(timeout=2)
+        return found
+
+    monkeypatch.setattr(Path, "exists", pause_after_missing_lock)
+
+    def invoke_reader() -> object:
+        if reader_kind == "read_approved_values":
+            return read_approved_values(path)
+        if reader_kind == "load_publish_manifest":
+            return load_publish_manifest(path)
+        if reader_kind == "single_root":
+            return store.read_factor_values(approved_manifest=path)
+        with duckdb.connect() as view_db:
+            return create_approved_view(view_db, path, "v_first")
+
+    with duckdb.connect() as db, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(invoke_reader)
+        assert checked.wait(timeout=0.5)
+
+        def fail_commit() -> None:
+            written.set()
+            wait([future], timeout=0.5)
+            raise duckdb.IOException("F5")
+
+        conn = SimpleNamespace(execute=db.execute, begin=db.begin, rollback=db.rollback, commit=fail_commit)
+        with pytest.raises(duckdb.IOException, match="F5"):
+            apply_approved_publish(path, [entry], duckdb_conn=conn)
+        with pytest.raises(ValueError, match="Failed to load publish manifest"):
+            future.result(timeout=3)
+
+
