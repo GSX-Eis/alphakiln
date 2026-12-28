@@ -1664,6 +1664,12 @@ def simulate_futures_contract_portfolio(
         _execute_openings_and_increases(
             ctx, bar_idx, dt, missing_bar_insts, desired_lots, rolled_from, roll_carry_sides
         )
+        if (
+            ctx.ledger.positions
+            and hasattr(ctx.policy_ctx, "has_prior_positions")
+            and not ctx.policy_ctx.has_prior_positions
+        ):
+            ctx.policy_ctx.has_prior_positions = True
         _record_alignment_snapshot(ctx, decision)
         bar_margin_used = _mark_close_and_check_liquidation(
             ctx, bar_idx, dt, missing_bar_insts, liq_attempted

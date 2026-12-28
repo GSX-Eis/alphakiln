@@ -183,6 +183,8 @@ def blend_partial_rebalance(
     target_map: Dict[str, float],
     prev_weight_map: Dict[str, float],
     partial_rebalance_cfg: Mapping[str, Any],
+    *,
+    allow_zero_prev: bool = False,
 ) -> Dict[str, float]:
     """Garleanu-Pedersen style partial adjustment toward the target book."""
     rate = float(partial_rebalance_cfg["trade_rate"])
@@ -214,13 +216,16 @@ def blend_partial_rebalance(
 
     prev_gross = sum(abs(w) for w in prev_vals.values())
     if prev_gross <= 1e-12:
-        return dict(target_vals)
-    target_gross = sum(abs(w) for w in target_vals.values())
-    if target_gross > 1e-12 and prev_gross > target_gross:
-        scale = target_gross / prev_gross
-        prev_eff = {s: w * scale for s, w in prev_vals.items()}
+        if not allow_zero_prev:
+            return dict(target_vals)
+        prev_eff: Dict[str, float] = {}
     else:
-        prev_eff = prev_vals
+        target_gross = sum(abs(w) for w in target_vals.values())
+        if target_gross > 1e-12 and prev_gross > target_gross:
+            scale = target_gross / prev_gross
+            prev_eff = {s: w * scale for s, w in prev_vals.items()}
+        else:
+            prev_eff = prev_vals
     names = sorted(set(prev_eff) | set(target_vals))
     cutoff = max(min_weight, 1e-9)
     blended = {

@@ -196,6 +196,7 @@ class PortfolioPolicyContext:
     bar_key_fn: Callable[[Any], str]
     norm_bar_fn: Callable[[Any], pd.Timestamp]
     risk_price_df: Optional[pd.DataFrame] = None
+    has_prior_positions: bool = False
 
 
 class SharedPortfolioPolicy:
@@ -347,6 +348,8 @@ class SharedPortfolioPolicy:
         exposure_by_date: Optional[Dict[Any, float]] = None,
     ) -> BarPolicyDecision:
         runner = self.runner
+        if not ctx.has_prior_positions and account.held_instruments():
+            ctx.has_prior_positions = True
         date_normalized = ctx.norm_bar_fn(date)
         skip_lookup_day = runner._slot_provider.session_date_for_bar(
             date, daily_naive=ctx.is_daily_naive, cal=ctx.market_cal
@@ -758,7 +761,12 @@ class SharedPortfolioPolicy:
                     if has_signed and exposure > 1e-12
                     else prev_weight_map
                 )
-                weight_map = runner._blend_partial_rebalance(weight_map, blend_prev)
+                if has_signed and ctx.has_prior_positions:
+                    weight_map = runner._blend_partial_rebalance(
+                        weight_map, blend_prev, allow_zero_prev=True
+                    )
+                else:
+                    weight_map = runner._blend_partial_rebalance(weight_map, blend_prev)
                 if max_weight_cfg is not None and weight_map:
                     if all(float(w) >= 0.0 for w in weight_map.values()):
                         weight_map = runner._apply_max_weight_cap(

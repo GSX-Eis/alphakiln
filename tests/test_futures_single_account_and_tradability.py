@@ -3247,3 +3247,124 @@ def test_continuous_returns_preserves_unbound_attribute_contract(mode):
         rows = rows.drop(columns="concrete_instrument_id")
     with pytest.raises(AttributeError, match="frequency" if mode == "frequency" else "_resolve_roll_schedule_contract"):
         SlotDataProvider.build_futures_continuous_returns(p, x)
+
+
+def test_signed_partial_rebalance_after_first_fill_is_liquidated() -> None:
+    """NERE-3555 P1-1 (I6): First-bar fill liquidated at close still preserves trade_rate next bar."""
+    days = pd.bdate_range("2026-01-05", periods=5)
+    opens = {"A": [100.0] * 5, "B": [100.0] * 5}
+    closes = {
+        "A": [100.0, 10.0, 100.0, 100.0, 100.0],
+        "B": [100.0, 190.0, 100.0, 100.0, 100.0],
+    }
+    slot = _make_mock_futures_slot(
+        dates=days,
+        instruments=["A", "B"],
+        open_panel=opens,
+        close_panel=closes,
+    )
+    scores = pd.DataFrame([[2, 1]] + [[1, 2]] * 4, index=days, columns=["A", "B"])
+    runner = VectorBTBacktestRunner(
+        {
+            "top_k_strategy": {
+                "top_k": 1,
+                "score_source": "input_factor",
+                "holding_period": 1,
+                "init_cash": 80_000.0,
+                "execution_mode": "futures_contract",
+                "allow_short": True,
+                "margin_rate": 1.0,
+                "maintenance_margin_rate": 0.5,
+                "liquidation_policy": "liquidate",
+                "cost_rate": 0.0,
+                "slippage": 0.0,
+                "enable_tday_filter": False,
+                "partial_rebalance": {
+                    "enabled": True,
+                    "trade_rate": 0.5,
+                    "min_weight": 0.0,
+                },
+            }
+        },
+        slot=slot,
+        frequency="1d",
+    )
+    try:
+        result = runner.run_backtest(
+            scores,
+            pd.DataFrame(closes, index=days),
+            open_df=pd.DataFrame(opens, index=days),
+            rebalance_dates=list(days[1:3]),
+        )
+    finally:
+        runner.close()
+    assert "error" not in result, result
+    assert result["futures_execution"]["liquidation_count"] == 1
+    lots = result["portfolio"].lots_history.loc[days[1:3], ["A", "B"]]
+    np.testing.assert_array_equal(lots.to_numpy(), [[0, 0], [-2, 2]])
+
+
+@pytest.mark.parametrize(
+    "case,bar1_price,expected_lots",
+    [
+        ("reversal_through_flat", 100.0, [[40, -40], [0, 0], [-20, 20], [-30, 30]]),
+        ("cold_start_floored_zero", 100_000.0, [[0, 0], [-40, 40], [-40, 40], [-40, 40]]),
+    ],
+)
+def test_nere3555_cb7_futures_signed_partial_rebalance_cases(
+    case: str, bar1_price: float, expected_lots: list[list[int]]
+) -> None:
+    """NERE-3555 (I6): Futures signed partial_rebalance keeps step after flat & cold-start when bar 1 floors to 0."""
+    del case
+    days = pd.bdate_range("2026-01-05", periods=6)
+    opens = {"A": [bar1_price, bar1_price, 100.0, 100.0, 100.0, 100.0], "B": [bar1_price, bar1_price, 100.0, 100.0, 100.0, 100.0]}
+    closes = dict(opens)
+    specs = {
+        "A": InstrumentSpec("A", "futures", "CNY", lot_size=1, contract_multiplier=10.0),
+        "B": InstrumentSpec("B", "futures", "CNY", lot_size=1, contract_multiplier=10.0),
+    }
+    slot = _make_mock_futures_slot(
+        dates=days,
+        instruments=["A", "B"],
+        open_panel=opens,
+        close_panel=closes,
+        specs=specs,
+        allow_short=True,
+    )
+    scores = pd.DataFrame([[2.0, 1.0]] + [[1.0, 2.0]] * 5, index=days, columns=["A", "B"])
+    runner = VectorBTBacktestRunner(
+        {
+            "top_k_strategy": {
+                "top_k": 1,
+                "score_source": "input_factor",
+                "holding_period": 1,
+                "init_cash": 80_000.0,
+                "execution_mode": "futures_contract",
+                "allow_short": True,
+                "margin_rate": 1.0,
+                "lot_rounding": "floor",
+                "cost_rate": 0.0,
+                "slippage": 0.0,
+                "enable_tday_filter": False,
+                "partial_rebalance": {
+                    "enabled": True,
+                    "trade_rate": 0.5,
+                    "min_weight": 0.0,
+                },
+            }
+        },
+        slot=slot,
+        frequency="1d",
+    )
+    try:
+        result = runner.run_backtest(
+            scores,
+            pd.DataFrame(closes, index=days),
+            open_df=pd.DataFrame(opens, index=days),
+            rebalance_dates=[d.to_pydatetime() for d in days[1:5]],
+        )
+    finally:
+        runner.close()
+    assert "error" not in result, result
+    lots = result["portfolio"].lots_history.loc[days[1:5], ["A", "B"]]
+    np.testing.assert_array_equal(lots.to_numpy(int), expected_lots)
