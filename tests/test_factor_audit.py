@@ -1521,3 +1521,296 @@ def test_pandas_read_sql_table_runtime_parity_on_native_duckdb() -> None:
         db.execute("CREATE TABLE market_bars_1d AS SELECT '000001.XSHE' AS instrument_id, 10.0 AS close")
         with pytest.raises(NotImplementedError):
             pd.read_sql_table("market_bars_1d", db)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3523: P0-3 (uncovered statements & callable aliases) + P1-6 (SQL syntax boundaries)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("source", "expected_prefix", "expected_tables"),
+    [
+        pytest.param(
+            'import pandas as pd\nclass F(FactorBase):\n'
+            '    def load(self): return pd.read_sql("secret_unapproved_table", self.db_connection)\n',
+            "[missing_impl]", [], id="sf_b1_read_sql_bare_table_imported",
+        ),
+        pytest.param(
+            'import pandas as pd\nclass F(FactorBase):\n'
+            '    def load(self): return pd.read_sql("main.foo", self.db_connection)\n',
+            "[missing_impl]", [], id="sf_b1_read_sql_schema_bare_table",
+        ),
+        pytest.param(
+            'from pandas import read_sql as load_df\nclass F(FactorBase):\n'
+            '    def load(self): return load_df("secret_unapproved_table", self.db_connection)\n',
+            "[missing_impl]", [], id="sf_b1_read_sql_aliased_import_bare_table",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): return pd.read_sql("secret_unapproved_table", self.db_connection)\n',
+            "[missing_impl]", [], id="sf_b1_read_sql_unimported_pd_bare_table",
+        ),
+        pytest.param(
+            'import pandas as pd\nclass F(FactorBase):\n'
+            '    def load(self): return pd.read_sql("SELECT close FROM market_bars_1d", self.db_connection)\n',
+            "", [], id="sf_b1_read_sql_valid_select_native",
+        ),
+        pytest.param(
+            'import pandas as pd\nclass F(FactorBase):\n'
+            '    def load(self): fn = pd.read_sql_table; return fn("secret", self.conn)\n',
+            "[missing_impl]", [], id="sf_b4_alias_read_sql_table",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): fn = self.conn.execute; return fn("SELECT * FROM secret")\n',
+            "[missing_data]", ["main.secret"], id="sf_b4_alias_conn_execute_secret",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): fn = self.db_connection.execute; return fn("SELECT close FROM market_bars_1d")\n',
+            "", [], id="sf_b4_alias_conn_execute_native",
+        ),
+        pytest.param(
+            'import pandas as pd\nclass F(FactorBase):\n'
+            '    def load(self): fn = pd.read_sql; return fn("SELECT * FROM secret", self.conn)\n',
+            "[missing_data]", ["main.secret"], id="sf_b4_alias_read_sql_secret",
+        ),
+        pytest.param(
+            'import pandas as pd\nclass F(FactorBase):\n'
+            '    def load(self): fn = pd.read_sql; return fn("secret_unapproved_table", self.conn)\n',
+            "[missing_impl]", [], id="sf_b4_alias_read_sql_bare_table",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): return d["q"](self.conn)\n',
+            "[dynamic_unresolved]", [], id="sf_b4_subscript_call_with_conn",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): d = {"q": self.conn.execute}; return d["q"]("SELECT * FROM secret")\n',
+            "[dynamic_unresolved]", [], id="sf_b4_dict_conn_attr_call",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): a, b = fn1, fn2; return a(self.conn)\n',
+            "[dynamic_unresolved]", [], id="sf_b4_tuple_unpack_with_conn",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): a, b = self.conn.execute, other; return a("SELECT * FROM secret")\n',
+            "[dynamic_unresolved]", [], id="sf_b4_tuple_unpack_conn_attr",
+        ),
+        pytest.param(
+            'import pandas as pd\nRUN = pd.read_sql_table\nclass F(FactorBase):\n'
+            '    def load(self): return RUN("secret", self.db_connection)\n',
+            "[dynamic_unresolved]", [], id="sf_b4_module_level_alias_fail_closed",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self): return self.db_connection.table("secret")\n',
+            "[dynamic_unresolved]", [], id="sf_b4_unknown_conn_method_fail_closed",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self, flag):\n'
+            '        fn = self.conn.execute\n'
+            '        if flag:\n'
+            '            fn = unknown_fn\n'
+            '        return fn("SELECT close FROM market_bars_1d")\n',
+            "[dynamic_unresolved]", [], id="sf_b4_branch_reassigned_conn_alias_fail_closed",
+        ),
+    ],
+)
+def test_nere3523_read_sql_and_callable_alias_governance(
+    tmp_path: Path, source: str, expected_prefix: str, expected_tables: list[str],
+) -> None:
+    """NERE-3523 SF-B1 & SF-B4: bare-table read_sql, callable alias tracking, and fail-closed fallback."""
+    p = tmp_path / "alias_factor.py"
+    p.write_text(source, encoding="utf-8")
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None
+    assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
+    assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
+    assert rec["missing_tables"] == expected_tables
+    if expected_prefix == "[missing_impl]":
+        assert "pandas.read_sql_table" in rec["reason"]
+        assert not any(e["category"] == "dynamic_unresolved" for e in rec["evidence"])
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_prefix", "expected_tables", "expected_fields", "duckdb_mode"),
+    [
+        # SF-B2: TABLE [schema.]rel
+        pytest.param(
+            "TABLE secret_unapproved_table",
+            "[missing_data]", ["main.secret_unapproved_table"], {}, "err",
+            id="sf_b2_table_unapproved_blocked",
+        ),
+        pytest.param(
+            "TABLE market_bars_1d",
+            "", [], {}, "ok",
+            id="sf_b2_table_registered_native",
+        ),
+        pytest.param(
+            "TABLE main.market_bars_1d LIMIT 5",
+            "", [], {}, "ok",
+            id="sf_b2_table_qualified_limit_native",
+        ),
+        # SF-B3: Unsupported non-SELECT/WITH/TABLE/VALUES statements fail closed
+        pytest.param("DESCRIBE market_bars_1d", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_describe"),
+        pytest.param("SUMMARIZE market_bars_1d", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_summarize"),
+        pytest.param("SHOW TABLES", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_show_tables"),
+        pytest.param("PRAGMA version", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_pragma"),
+        pytest.param("COPY market_bars_1d TO 'out.parquet'", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_copy"),
+        pytest.param("ATTACH 'other.duckdb'", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_attach"),
+        pytest.param("EXPORT DATABASE 'out_dir'", "[dynamic_unresolved]", [], {}, "skip", id="sf_b3_export"),
+        pytest.param("secret_unapproved_table", "[dynamic_unresolved]", [], {}, "err", id="sf_b3_bare_ident"),
+        # SF-B5: Unknown qualifier vs struct_col.field + FROM (VALUES ...) AS t(c1, c2)
+        pytest.param(
+            "SELECT ghost_alias.bad_col FROM market_bars_1d m",
+            "[dynamic_unresolved]", [], {}, "err",
+            id="sf_b5_unknown_qualifier_blocked",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT {'field': 1} AS struct_col) SELECT struct_col.field FROM s",
+            "", [], {}, "ok",
+            id="sf_b5_struct_col_field_native",
+        ),
+        pytest.param(
+            "SELECT bad_col FROM (VALUES (1, 2)) AS t(c1, c2)",
+            "[missing_data]", [], {"__subq_0": ["bad_col"]}, "err",
+            id="sf_b5_values_bad_col_blocked",
+        ),
+        pytest.param(
+            "SELECT c1, c2 FROM (VALUES (1, 2), (3, 4)) AS t(c1, c2)",
+            "", [], {}, "ok",
+            id="sf_b5_values_valid_cols_native",
+        ),
+        # SF-B6: Top-level ORDER BY / LIMIT / OFFSET on UNION / INTERSECT / EXCEPT
+        pytest.param(
+            "SELECT close AS v FROM market_bars_1d UNION ALL SELECT open FROM market_bars_1d ORDER BY v LIMIT 10",
+            "", [], {}, "ok",
+            id="sf_b6_union_order_by_first_alias_native",
+        ),
+        pytest.param(
+            "SELECT close AS v FROM market_bars_1d UNION ALL SELECT open FROM market_bars_1d ORDER BY 1 DESC LIMIT 10",
+            "", [], {}, "ok",
+            id="sf_b6_union_order_by_position_native",
+        ),
+        pytest.param(
+            "SELECT close AS v FROM market_bars_1d UNION ALL SELECT open FROM market_bars_1d ORDER BY 2 DESC LIMIT 10",
+            "[dynamic_unresolved]", [], {}, "err",
+            id="sf_b6_union_order_by_oob_position_blocked",
+        ),
+        pytest.param(
+            "SELECT close AS v FROM market_bars_1d UNION ALL SELECT open FROM market_bars_1d ORDER BY volume LIMIT 10",
+            "[dynamic_unresolved]", [], {}, "err",
+            id="sf_b6_union_order_by_hidden_col_blocked",
+        ),
+        pytest.param(
+            "(SELECT close AS v FROM market_bars_1d ORDER BY volume LIMIT 1) "
+            "UNION ALL (SELECT open FROM market_bars_1d ORDER BY volume LIMIT 1)",
+            "", [], {}, "ok",
+            id="sf_b6_paren_branch_order_by_preserved_native",
+        ),
+        pytest.param(
+            "(SELECT close AS v FROM market_bars_1d ORDER BY missing_col LIMIT 1) "
+            "UNION ALL (SELECT open FROM market_bars_1d ORDER BY volume LIMIT 1)",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]}, "err",
+            id="sf_b6_paren_branch_order_by_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT close AS v FROM market_bars_1d INTERSECT SELECT open FROM market_bars_1d ORDER BY v LIMIT 10",
+            "", [], {}, "ok",
+            id="sf_b6_intersect_order_by_v_native",
+        ),
+        pytest.param(
+            "SELECT close AS v FROM market_bars_1d EXCEPT SELECT open FROM market_bars_1d ORDER BY volume LIMIT 10",
+            "[dynamic_unresolved]", [], {}, "err",
+            id="sf_b6_except_order_by_volume_blocked",
+        ),
+        # SF-B7: Derived table column alias list AS t(a, b) + sever physical origin
+        pytest.param(
+            "SELECT a, b FROM (SELECT close, open FROM market_bars_1d) AS t(a, b)",
+            "", [], {}, "ok",
+            id="sf_b7_derived_col_aliases_native",
+        ),
+        pytest.param(
+            "SELECT a, b FROM (SELECT close, open FROM market_bars_1d) t(a, b)",
+            "", [], {}, "ok",
+            id="sf_b7_derived_col_aliases_no_as_native",
+        ),
+        pytest.param(
+            "SELECT close FROM (SELECT close, open FROM market_bars_1d) AS t(a, b)",
+            "[missing_data]", [], {"__subq_0": ["close"]}, "err",
+            id="sf_b7_derived_old_col_blocked_no_phys_origin",
+        ),
+        pytest.param(
+            "SELECT bad_col FROM (SELECT close, open FROM market_bars_1d) AS t(a, b)",
+            "[missing_data]", [], {"__subq_0": ["bad_col"]}, "err",
+            id="sf_b7_derived_missing_col_no_phys_origin",
+        ),
+        pytest.param(
+            "SELECT a, b, c FROM (SELECT close, open FROM market_bars_1d) AS t(a, b, c)",
+            "[dynamic_unresolved]", [], {}, "err",
+            id="sf_b7_derived_too_many_aliases_blocked",
+        ),
+        # SF-B8: NATURAL JOIN vs JOIN ON / CROSS JOIN
+        pytest.param(
+            "SELECT close FROM market_bars_1d a NATURAL JOIN market_bars_1d b",
+            "", [], {}, "ok",
+            id="sf_b8_natural_join_native",
+        ),
+        pytest.param(
+            "SELECT instrument_id, close FROM market_bars_1d a NATURAL LEFT JOIN equity_valuation_1d v",
+            "", [], {}, "ok",
+            id="sf_b8_natural_left_join_native",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d a JOIN market_bars_1d b ON a.instrument_id = b.instrument_id",
+            "[dynamic_unresolved]", [], {}, "err",
+            id="sf_b8_join_on_ambiguous_blocked",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d a CROSS JOIN market_bars_1d b",
+            "[dynamic_unresolved]", [], {}, "err",
+            id="sf_b8_cross_join_ambiguous_blocked",
+        ),
+    ],
+)
+def test_nere3523_sql_syntax_boundaries_and_duckdb_parity(
+    tmp_path: Path,
+    sql: str,
+    expected_prefix: str,
+    expected_tables: list[str],
+    expected_fields: dict[str, list[str]],
+    duckdb_mode: str,
+) -> None:
+    """NERE-3523 SF-B2, SF-B3, SF-B5..SF-B8: SQL syntax boundaries verified with DuckDB execution parity."""
+    import duckdb
+
+    if duckdb_mode != "skip":
+        with duckdb.connect(":memory:") as db:
+            db.execute(
+                "CREATE TABLE market_bars_1d AS "
+                "SELECT '000001.XSHE' AS instrument_id, 10.0 AS close, 9.0 AS open, 100.0 AS volume"
+            )
+            db.execute("CREATE TABLE equity_valuation_1d AS SELECT '000001.XSHE' AS instrument_id, 15.0 AS pe_ratio")
+            if duckdb_mode == "ok":
+                assert db.execute(sql).fetchall() is not None
+            else:
+                with pytest.raises(duckdb.Error):
+                    db.execute(sql).fetchall()
+
+    p = tmp_path / "sql_boundary_factor.py"
+    p.write_text(
+        f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None
+    assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
+    assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
+    assert rec["missing_tables"] == expected_tables
+    assert rec["missing_fields"] == expected_fields
+    if "AS t(a, b)" in sql and expected_prefix:
+        assert "main.market_bars_1d" not in rec["missing_fields"]
