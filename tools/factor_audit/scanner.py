@@ -489,7 +489,7 @@ def _cte_output_columns(
 
 def _parse_static_sql(
     cleaned: str, ctes: set[str],
-) -> tuple[list[str], dict[str, list[str]], list[str], list[str], dict[str, str]]:
+) -> tuple[list[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str]]:
     tables, alias_map, schema_pairs, functions = [], {}, set(), []
     for schema, rel, paren, alias in _TABLE_REF_RE.findall(cleaned):
         if paren:
@@ -507,9 +507,15 @@ def _parse_static_sql(
         if alias and alias.upper() not in _SQL_KW:
             alias_map[alias.lower()] = qt
     cols: dict[str, list[str]] = defaultdict(list)
+    ext_cols: list[tuple[str, str]] = []
     for pfx, col in _QUAL_COL_RE.findall(cleaned):
-        if (pfx.lower(), col.lower()) not in schema_pairs and (tgt := alias_map.get(pfx.lower())) and col not in cols[tgt]:
-            cols[tgt].append(col)
+        if (pfx.lower(), col.lower()) in schema_pairs:
+            continue
+        if (tgt := alias_map.get(pfx.lower())) is not None:
+            if col not in cols[tgt]:
+                cols[tgt].append(col)
+        elif (pfx.lower(), col) not in ext_cols:
+            ext_cols.append((pfx.lower(), col))
     bare_cols, sel_aliases = [], set()
     for clause in _SELECT_SLICE_RE.findall(cleaned):
         clause_aliases: set[str] = set()
@@ -529,10 +535,7 @@ def _parse_static_sql(
         sel_aliases.update(clause_aliases)
     for tail in _CLAUSE_TAIL_RE.findall(cleaned):
         bare_cols.extend(t for t in _IDENT_RE.findall(_QUAL_COL_RE.sub(" ", tail)) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in bare_cols)
-    if len(tables) == 1:
-        cols[tables[0]].extend(c for c in bare_cols if c not in cols[tables[0]])
-        bare_cols = []
-    return tables, dict(cols), bare_cols, functions, alias_map
+    return tables, dict(cols), ext_cols, bare_cols, functions, alias_map
 
 
 _METHOD = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -811,9 +814,12 @@ class _FactorFileAuditor:
         parent_ctes: dict[str, set[str]],
         parent_origins: dict[str, str],
         subq_counter: list[int],
+        outer_bindings: dict[str, tuple[str, set[str] | frozenset[str] | None, str | None]] | None = None,
+        outer_scopes: tuple[list[set[str]], ...] = (),
         *,
         need_outputs: bool = False,
     ) -> tuple[set[str] | None, str | None, bool]:
+        outer_bindings = outer_bindings or {}
         unwrapped = _unwrap_sql_parens(query)
         if unwrapped is None or not unwrapped:
             return None, None, False
@@ -830,7 +836,8 @@ class _FactorFileAuditor:
                 return None, None, False
             seen_in_with.add(cte_name)
             cte_out, cte_origin, ok = self._audit_sql_block(
-                cte_body, line, ctes, origins, subq_counter, need_outputs=(explicit_cols is None),
+                cte_body, line, ctes, origins, subq_counter,
+                outer_bindings, outer_scopes, need_outputs=(explicit_cols is None),
             )
             if not ok:
                 return None, None, False
@@ -844,6 +851,9 @@ class _FactorFileAuditor:
                 origins[cte_name] = cte_origin
             else:
                 origins.pop(cte_name, None)
+
+        reserved = set(ctes) | set(outer_bindings) | {m.lower() for m in _IDENT_RE.findall(main_query)}
+        deferred_subqueries: list[str] = []
 
         def _rewrite_body(fragment: str, *, allow_from_subq: bool) -> str | None:
             parts: list[str] = []
@@ -865,15 +875,17 @@ class _FactorFileAuditor:
                     if inner_unwrapped is None:
                         return None
                     if _SQL_SUBQUERY_START_RE.match(inner_unwrapped):
-                        is_derived = allow_from_subq and clause == "FROM"
-                        sub_out, sub_origin, ok = self._audit_sql_block(
-                            inner_unwrapped, line, ctes, origins, subq_counter, need_outputs=is_derived,
-                        )
-                        if not ok:
-                            return None
-                        if is_derived:
-                            synth = f"__subq_{subq_counter[0]}"
+                        if allow_from_subq and clause == "FROM":
+                            sub_out, sub_origin, ok = self._audit_sql_block(
+                                inner_unwrapped, line, ctes, origins, subq_counter,
+                                outer_bindings, outer_scopes, need_outputs=True,
+                            )
+                            if not ok:
+                                return None
+                            while (synth := f"__subq_{subq_counter[0]}") in reserved or f"main.{synth}" in self.cap.tables:
+                                subq_counter[0] += 1
                             subq_counter[0] += 1
+                            reserved.add(synth)
                             if sub_out is None:
                                 self._dyn(line, "unresolved SQL derived table projection")
                             ctes[synth] = sub_out or set()
@@ -881,6 +893,8 @@ class _FactorFileAuditor:
                                 origins[synth] = sub_origin
                             parts.append(f" {synth} ")
                         else:
+                            # Defer non-derived subqueries so correlated outer aliases resolve after FROM.
+                            deferred_subqueries.append(inner_unwrapped)
                             parts.append(" (NULL) ")
                     else:
                         rewritten_inner = _rewrite_body(inner, allow_from_subq=False)
@@ -890,7 +904,11 @@ class _FactorFileAuditor:
                 elif tok == ")":
                     return None
                 elif tok == ",":
-                    parts.append(" JOIN " if (allow_from_subq and clause == "FROM") else tok)
+                    if allow_from_subq and clause in ("FROM", "ON", "USING"):
+                        parts.append(" JOIN ")
+                        clause = "FROM"
+                    else:
+                        parts.append(tok)
                 else:
                     if not tok.startswith('"'):
                         upper = tok.upper()
@@ -902,36 +920,77 @@ class _FactorFileAuditor:
         if flat_query is None:
             return None, None, False
 
-        tables, cols, bare, functions, aliases = _parse_static_sql(flat_query, set(ctes))
+        tables, cols, ext_cols, bare, functions, aliases = _parse_static_sql(flat_query, set(ctes))
         for fn in functions:
             if fn in _FILE_FUNCTIONS:
                 self._dyn(line, f"external_file_io: {fn}()")
             elif fn not in {"range", "generate_series", "unnest"}:
                 self._dyn(line, f"unresolved SQL table function {fn}()")
+
+        def _check_source_col(tgt: str, col: str, tgt_fields: set[str] | frozenset[str], tgt_origin: str | None) -> None:
+            if tgt in self.cap.tables:
+                self._check_table(tgt, col, line)
+            elif col.lower() not in tgt_fields:
+                # Preserve physical diagnostics for fields absent in both schemas.
+                if tgt_origin is not None and not self.cap.has_field(tgt_origin, col):
+                    self._check_table(tgt_origin, col, line)
+                else:
+                    self.missing_fields[tgt].add(col)
+                    self._add(line, "missing_data", f"missing CTE output {tgt}.{col}")
+
+        def _resolves_in_outer(col_lower: str) -> bool:
+            for scope_schemas in outer_scopes:
+                hits = sum(col_lower in fields for fields in scope_schemas)
+                if hits:
+                    return hits == 1
+            return False
+
         sources: dict[str, set[str] | frozenset[str]] = {}
         for table in tables:
             if table in ctes:
                 sources[table] = ctes[table]
                 for col in cols.get(table, []):
-                    if col.lower() in ctes[table]:
-                        continue
-                    # Preserve physical diagnostics for fields absent in both schemas.
-                    if table in origins and not self.cap.has_field(origins[table], col):
-                        self._check_table(origins[table], col, line)
-                    else:
-                        self.missing_fields[table].add(col)
-                        self._add(line, "missing_data", f"missing CTE output {table}.{col}")
+                    _check_source_col(table, col, ctes[table], origins.get(table))
             elif table in self.cap.tables:
                 sources[table] = self.cap.tables[table]
                 for col in cols.get(table, []):
                     self._check_table(table, col, line)
             else:
                 self._check_table(table, None, line)
-        if len(tables) > 1 and len(sources) == len(tables):
+        for pfx, col in ext_cols:
+            if (binding := outer_bindings.get(pfx)) is not None:
+                tgt, tgt_fields, tgt_origin = binding
+                if tgt_fields is not None:
+                    _check_source_col(tgt, col, tgt_fields, tgt_origin)
+        if len(tables) == 1 and tables[0] in sources:
+            tgt = tables[0]
+            tgt_fields_lower = {field.lower() for field in sources[tgt]}
+            for col in bare:
+                if col.lower() not in tgt_fields_lower and not _resolves_in_outer(col.lower()):
+                    _check_source_col(tgt, col, sources[tgt], origins.get(tgt))
+        elif len(tables) > 1 and len(sources) == len(tables):
             schemas = [{field.lower() for field in fields} for fields in sources.values()]
             for col in bare:
-                if sum(col.lower() in fields for fields in schemas) != 1:
+                inner_hits = sum(col.lower() in fields for fields in schemas)
+                if inner_hits != 1 and not (inner_hits == 0 and _resolves_in_outer(col.lower())):
                     self._dyn(line, f"ambiguous or unknown unqualified SQL column {col!r}")
+
+        if deferred_subqueries:
+            current_bindings = {
+                alias_name: (tgt, sources.get(tgt), origins.get(tgt))
+                for alias_name, tgt in aliases.items()
+            }
+            child_bindings = {**outer_bindings, **current_bindings}
+            current_scope = [{field.lower() for field in sources[t]} for t in tables if t in sources]
+            child_scopes = (current_scope, *outer_scopes) if current_scope else outer_scopes
+            for sub_sql in deferred_subqueries:
+                _, _, ok = self._audit_sql_block(
+                    sub_sql, line, ctes, origins, subq_counter,
+                    child_bindings, child_scopes, need_outputs=False,
+                )
+                if not ok:
+                    return None, None, False
+
         outputs = _cte_output_columns(flat_query, sources, aliases) if need_outputs else None
         origin = tables[0] if len(tables) == 1 and tables[0] in self.cap.tables else None
         return outputs, origin, True

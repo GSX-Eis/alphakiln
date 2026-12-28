@@ -1327,6 +1327,54 @@ def test_cte_join_mixed_case_alias(tmp_path, column, verdict):
             "[dynamic_unresolved]", [], {},
             id="nere3479_duplicate_cte_same_with_fail_closed",
         ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b WHERE EXISTS "
+            "(SELECT 1 FROM equity_valuation_1d v WHERE v.instrument_id = b.missing_col)",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]},
+            id="nere3479_r1_p1_1_correlated_where_checks_outer_column",
+        ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b WHERE EXISTS "
+            "(SELECT 1 FROM equity_valuation_1d v WHERE v.instrument_id = b.instrument_id)",
+            "", [], {},
+            id="nere3479_r1_p1_1_correlated_where_valid_outer_column",
+        ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b WHERE EXISTS "
+            "(SELECT 1 FROM equity_valuation_1d b WHERE b.pe_ratio > 0)",
+            "", [], {},
+            id="nere3479_r1_p1_1_correlated_inner_alias_shadows_outer",
+        ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b WHERE EXISTS "
+            "(SELECT 1 FROM equity_valuation_1d b WHERE b.missing_col > 0)",
+            "[missing_data]", [], {"main.equity_valuation_1d": ["missing_col"]},
+            id="nere3479_r1_p1_1_correlated_inner_alias_missing_col",
+        ),
+        pytest.param(
+            "SELECT (SELECT v.pe_ratio FROM equity_valuation_1d v WHERE v.instrument_id = b.missing_col LIMIT 1) "
+            "FROM market_bars_1d b",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]},
+            id="nere3479_r1_p1_1_correlated_scalar_select_checks_outer_column",
+        ),
+        pytest.param(
+            "WITH __subq_0 AS (SELECT close FROM market_bars_1d) "
+            "SELECT t.close, d.x FROM __subq_0 t JOIN (SELECT 1 AS x) d ON 1=1",
+            "", [], {},
+            id="nere3479_r1_p1_2_derived_table_preserves_user_cte",
+        ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b JOIN equity_valuation_1d v "
+            "ON b.instrument_id = v.instrument_id, nonexistent_table n",
+            "[missing_data]", ["main.nonexistent_table"], {},
+            id="nere3479_r1_p1_3_comma_after_join_on_checks_next_table",
+        ),
+        pytest.param(
+            "SELECT b.close, d.x FROM market_bars_1d b JOIN equity_valuation_1d v "
+            "ON b.instrument_id = v.instrument_id, (SELECT 1 AS x) d",
+            "", [], {},
+            id="nere3479_r1_p1_3_comma_after_join_on_allows_derived_table",
+        ),
     ],
 )
 def test_nested_with_lexical_scope_and_duckdb_parity(
