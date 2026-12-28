@@ -65,6 +65,44 @@ def factor_rows_on_grid(on_grid: pd.Series, populated: pd.Series) -> pd.Series:
     return on_grid
 
 
+def _resolve_instrument_calendars(
+    factor: FactorBase,
+    instruments: list[str],
+    *,
+    bar_grid: pd.DataFrame | None,
+) -> dict[str, CalendarSlot]:
+    """Resolve per-instrument calendars, matching slot_replay when market_calendars is unpopulated."""
+    existing = getattr(factor, "market_calendars", None) or {}
+    calendars: dict[str, CalendarSlot] = {inst: existing[inst] for inst in instruments if inst in existing}
+    missing = [inst for inst in instruments if inst not in calendars]
+    if not missing:
+        return calendars
+
+    slot = factor.slot
+    for_instrument = getattr(slot.calendar, "for_instrument", None) if bar_grid is not None else None
+    if callable(for_instrument):
+        override = getattr(slot.calendar, "override", None)
+        records: dict[str, dict[str, Any]] = {}
+        if override is None:
+            provider_metadata = getattr(slot.universe, "instrument_metadata", None)
+            if callable(provider_metadata):
+                meta = provider_metadata(missing)
+                if isinstance(meta, pd.DataFrame) and not meta.empty and "instrument_id" in meta.columns:
+                    records = meta.set_index("instrument_id", drop=False).to_dict("index")
+        for inst in missing:
+            record = records.get(inst)
+            if record is not None:
+                calendars[inst] = for_instrument(record)
+            elif override is not None:
+                calendars[inst] = for_instrument({"instrument_id": inst})
+            else:
+                calendars[inst] = slot.calendar
+    else:
+        for inst in missing:
+            calendars[inst] = slot.calendar
+    return calendars
+
+
 def _wide_values(
     factor: FactorBase, panel: pd.DataFrame, frequency: Frequency, strategy: str | None,
     bar_grid: pd.DataFrame | None = None,
@@ -81,10 +119,7 @@ def _wide_values(
     values = panel.set_axis(dates.as_unit("ns"), axis=0).rename_axis(index="date", columns=None).reset_index().melt(
         id_vars="date", var_name="instrument_id", value_name="factor_value",
     )
-    calendars = {
-        inst: (getattr(factor, "market_calendars", None) or {}).get(inst, factor.slot.calendar)
-        for inst in panel.columns
-    }
+    calendars = _resolve_instrument_calendars(factor, panel.columns.tolist(), bar_grid=bar_grid)
     if bar_grid is not None and dates.tz is not None:
         grid = bar_grid[["timestamp_utc", "instrument_id", "session_id"]].assign(
             date=lambda frame: frame.timestamp_utc.dt.as_unit("ns"),
@@ -348,10 +383,13 @@ def save_factor_values(
         bar_grid=resolved_bar_grid,
     )
     if resolved_bar_grid is not None:
-        incomplete = panel.attrs.get("incomplete_bar_keys")
-        values = mask_incomplete_bars(
-            values, incomplete if incomplete is not None else incomplete_bar_keys(resolved_bar_grid),
-        )
+        if validated_bar_grid is not None and "is_complete" in resolved_bar_grid:
+            incomplete = incomplete_bar_keys(resolved_bar_grid)
+        else:
+            incomplete = panel.attrs.get("incomplete_bar_keys")
+            if incomplete is None:
+                incomplete = incomplete_bar_keys(resolved_bar_grid)
+        values = mask_incomplete_bars(values, incomplete)
 
     slots_hash = slot.slot_config_hash or factor.slot_config_hash
     if slots_hash is None:

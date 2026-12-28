@@ -2173,14 +2173,14 @@ def _b1_bar_grid_fixture(
     return db_path, cal, inst, panel_orig, explicit_grid
 
 
-@pytest.mark.parametrize("strip_incomplete_attr", [False, True])
+@pytest.mark.parametrize("attr_mode", ["matching", "stripped", "stale_empty"])
 def test_save_factor_values_explicit_bar_grid_avoids_fetch_b1(
     tmp_path: Path,
     _b1_bar_grid_fixture: tuple[Path, SessionCalendar, str, pd.DataFrame, pd.DataFrame],
     monkeypatch: pytest.MonkeyPatch,
-    strip_incomplete_attr: bool,
+    attr_mode: str,
 ) -> None:
-    """B1 (NERE-3540): explicit bar_grid bypasses _fetch_market_bars and matches market_bar_grid masking row-for-row."""
+    """B1 (NERE-3540): explicit bar_grid bypasses _fetch_market_bars and masks incomplete bars even over stale attrs."""
     from utils.contracts.factor_bridge import incomplete_bar_keys
     from utils.market_factor import save_factor_values
 
@@ -2202,23 +2202,28 @@ def test_save_factor_values_explicit_bar_grid_avoids_fetch_b1(
         )
 
     explicit_grid = base_grid.copy()
-    # Mark two bars incomplete in the bar_grid to verify incomplete_bar_keys masking parity.
+    # Mark two populated bars incomplete in the bar_grid to verify incomplete_bar_keys masking parity.
     explicit_grid["is_complete"] = True
-    incomplete_rows = explicit_grid.index[[4, 12]]
-    explicit_grid.loc[incomplete_rows, "is_complete"] = False
-    incomplete_timestamps = set(explicit_grid.loc[incomplete_rows, "timestamp_utc"].tolist())
+    populated_ts = panel_orig[inst].dropna().index
+    incomplete_timestamps = {populated_ts[0], populated_ts[5]}
+    explicit_grid.loc[explicit_grid["timestamp_utc"].isin(incomplete_timestamps), "is_complete"] = False
 
     panel = panel_orig.copy()
     panel.attrs = dict(panel_orig.attrs)
-    if strip_incomplete_attr:
+    if attr_mode == "stripped":
         panel.attrs.pop("incomplete_bar_keys", None)
+    elif attr_mode == "stale_empty":
+        # Gate 1 R1 P1-1: real Bar panels carry incomplete_bar_keys=(); explicit grid is_complete must still mask.
+        panel.attrs["incomplete_bar_keys"] = ()
     else:
         panel.attrs["incomplete_bar_keys"] = incomplete_bar_keys(explicit_grid)
 
+    panel_ref = panel_orig.copy()
+    panel_ref.attrs = {**panel_orig.attrs, "incomplete_bar_keys": incomplete_bar_keys(explicit_grid)}
     factor_ref = _make_factor()
     factor_ref.market_bar_grid = explicit_grid
     store_ref = MarketFactorValueStore(tmp_path / "store_ref")
-    receipt_ref = save_factor_values(factor_ref, store_ref, factor_values=panel)
+    receipt_ref = save_factor_values(factor_ref, store_ref, factor_values=panel_ref)
 
     # Fresh factor with market_bar_grid=None and market_calendars=None must never call _fetch_market_bars().
     factor_explicit = _make_factor()
@@ -2254,7 +2259,7 @@ def test_save_factor_values_explicit_bar_grid_avoids_fetch_b1(
     assert len(masked_vals) == len(incomplete_timestamps) and masked_vals.isna().all()
     assert df_exp.loc[~df_exp["timestamp_utc"].isin(incomplete_timestamps), "factor_value"].notna().sum() > 0
 
-    if strip_incomplete_attr:
+    if attr_mode == "stripped":
         # Explicit bar_grid takes priority over a stale factor.market_bar_grid (all is_complete=True).
         factor_override = _make_factor()
         factor_override.market_bar_grid = explicit_grid.assign(is_complete=True)
@@ -2263,6 +2268,17 @@ def test_save_factor_values_explicit_bar_grid_avoids_fetch_b1(
         r_override = save_factor_values(factor_override, store_override, factor_values=panel, bar_grid=explicit_grid)
         df_override = store_override.read_factor_values(factor_identity_hash=r_override.factor_identity_hash)
         assert df_override.loc[df_override["timestamp_utc"].isin(incomplete_timestamps), "factor_value"].isna().all()
+        assert fetch_calls["n"] == 0
+    elif attr_mode == "matching":
+        # Minimal 3-column explicit bar_grid without is_complete still respects panel.attrs['incomplete_bar_keys'].
+        factor_min = _make_factor()
+        factor_min.market_bar_grid = None
+        monkeypatch.setattr(factor_min, "_fetch_market_bars", _forbid_fetch)
+        store_min = MarketFactorValueStore(tmp_path / "store_min")
+        minimal_grid = explicit_grid[["timestamp_utc", "instrument_id", "session_id"]].copy()
+        r_min = save_factor_values(factor_min, store_min, factor_values=panel, bar_grid=minimal_grid)
+        df_min = store_min.read_factor_values(factor_identity_hash=r_min.factor_identity_hash)
+        assert df_min.loc[df_min["timestamp_utc"].isin(incomplete_timestamps), "factor_value"].isna().all()
         assert fetch_calls["n"] == 0
     else:
         # When both explicit bar_grid and factor.market_bar_grid are None, fallback to _fetch_market_bars still works.
@@ -2279,6 +2295,54 @@ def test_save_factor_values_explicit_bar_grid_avoids_fetch_b1(
         store_fallback = MarketFactorValueStore(tmp_path / "store_fallback")
         assert save_factor_values(factor_fallback, store_fallback, factor_values=panel_orig).inserted == len(panel_orig)
         assert fallback_calls["n"] == 1
+
+
+@pytest.mark.parametrize("calendar_source", ["mapping_override", "metadata_default"])
+def test_save_factor_values_explicit_bar_grid_preserves_instrument_calendar_b1(
+    tmp_path: Path,
+    _b1_bar_grid_fixture: tuple[Path, SessionCalendar, str, pd.DataFrame, pd.DataFrame],
+    monkeypatch: pytest.MonkeyPatch,
+    calendar_source: str,
+) -> None:
+    """Gate 1 R1 P1-2 (NERE-3540): explicit bar_grid resolves per-instrument calendars matching implicit load."""
+    from utils.market_factor import save_factor_values
+
+    db_path, _, inst, _, _ = _b1_bar_grid_fixture
+    declared_cal = SessionCalendar("XSHG", "2025-12-29", "2026-01-09", rth_reference_calendar="XSHG")
+    cal_arg = {inst: declared_cal} if calendar_source == "mapping_override" else None
+
+    def _make_factor() -> _MinuteMeanFactor:
+        return _MinuteMeanFactor(
+            None,
+            f"minute_calendar_{calendar_source}",
+            "2026-01-05",
+            "2026-01-05",
+            stock_pool=[inst],
+            duckdb_path=str(db_path),
+            data_frequency="5min",
+            analysis_mode="time_series",
+            session_view="ETH",
+            data_version="v1",
+            session_calendar=cal_arg,
+        )
+
+    loaded, fresh = _make_factor(), _make_factor()
+    panel = loaded.get_factor_values(force_recalculate=True)
+    reference = save_factor_values(loaded, MarketFactorValueStore(tmp_path / "ref"), factor_values=panel)
+    monkeypatch.setattr(fresh, "_fetch_market_bars", lambda: pytest.fail("unexpected fetch"))
+
+    store = MarketFactorValueStore(tmp_path / "explicit")
+    result = save_factor_values(fresh, store, factor_values=panel, bar_grid=loaded.market_bar_grid)
+    rows = store.read_factor_values(factor_identity_hash=result.factor_identity_hash)
+    ref_rows = MarketFactorValueStore(tmp_path / "ref").read_factor_values(
+        factor_identity_hash=reference.factor_identity_hash,
+    )
+    assert result.factor_identity_hash == reference.factor_identity_hash
+    assert not rows.empty
+    if calendar_source == "mapping_override":
+        assert rows["calendar_hash"].eq(declared_cal.calendar_hash).all()
+    else:
+        assert rows["calendar_hash"].tolist() == ref_rows["calendar_hash"].tolist()
 
 
 @pytest.mark.parametrize(
@@ -2389,23 +2453,25 @@ def test_writer_monthly_chunked_peak_memory_bound_m1(
     pool.release_unused()
     gc.collect()
 
-    # Actual append_factor_values monthly chunked conversion: measure per-call Arrow & Python heap peaks.
+    # Actual append_factor_values monthly chunked conversion:
+    # - Unified single batch baseline in pq.write_table catches cross-month Arrow table retention
+    #   and measures live allocation while both the monthly table and _EPOCH_NS_COLUMNS are live (R1 P1-3).
     real_pa = market_factor_writer.pa
+    real_write_table = market_factor_writer.pq.write_table
     observed_rows: list[int] = []
     monthly_py_peaks: list[int] = []
-    monthly_pa_peaks: list[int] = []
+    live_pa_bytes: list[int] = []
+    batch_pa_baseline = pool.bytes_allocated()
 
     class _TableProxy:
         @staticmethod
         def from_pandas(frame: pd.DataFrame, *args, **kwargs) -> pa.Table:
             observed_rows.append(len(frame))
-            pa_before = pool.bytes_allocated()
             tracemalloc.start()
             try:
                 tbl = real_pa.Table.from_pandas(frame, *args, **kwargs)
                 _, py_peak = tracemalloc.get_traced_memory()
                 monthly_py_peaks.append(py_peak)
-                monthly_pa_peaks.append(max(0, pool.bytes_allocated() - pa_before))
                 return tbl
             finally:
                 tracemalloc.stop()
@@ -2416,7 +2482,12 @@ def test_writer_monthly_chunked_peak_memory_bound_m1(
         def __getattr__(self, name: str):
             return getattr(real_pa, name)
 
+    def _measure_write_table(table: pa.Table, *args, **kwargs):
+        live_pa_bytes.append(pool.bytes_allocated() - batch_pa_baseline)
+        return real_write_table(table, *args, **kwargs)
+
     monkeypatch.setattr(market_factor_writer, "pa", _PaProxy())
+    monkeypatch.setattr(market_factor_writer.pq, "write_table", _measure_write_table)
     store = MarketFactorValueStore(tmp_path / "m1_store")
     receipt = store.append_factor_values(df, identity_record=id_rec, calendar=cal)
 
@@ -2426,5 +2497,6 @@ def test_writer_monthly_chunked_peak_memory_bound_m1(
     assert max(observed_rows) == max_single_month_rows
     assert sum(observed_rows) == len(df)
     assert max(monthly_py_peaks) < full_py_peak * 0.25, (max(monthly_py_peaks), full_py_peak)
-    assert max(monthly_pa_peaks) < full_pa_peak * 0.15, (max(monthly_pa_peaks), full_pa_peak)
+    assert len(live_pa_bytes) == 24 and max(live_pa_bytes) < full_pa_peak * 0.25, (max(live_pa_bytes), full_pa_peak)
+    assert pool.bytes_allocated() - batch_pa_baseline < full_pa_peak * 0.15
     assert store.verify_store()["ok"] is True
