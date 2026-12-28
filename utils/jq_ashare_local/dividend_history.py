@@ -18,33 +18,38 @@ import unicodedata
 import duckdb
 import pandas as pd
 
+from utils.data_store import open_readonly_duckdb
+
 from .panel import table_columns
 
 _SPACE_RE = re.compile(r"\s+")
-_LEADING_YEAR_RE = re.compile(r"^[0-9]{4} *(?=\S)")
-_SQL_FW_SRC = "\u3000\u00a0" + "".join(chr(c) for c in range(0xFF01, 0xFF5F))
-_SQL_FW_DST = "  " + "".join(chr(c) for c in range(0x21, 0x7F))
+_LEADING_YEAR_PATTERN = r"^[0-9]{4} *(?:年 +(.+)|年([^度报 ].*)|([^ 年].*|年[度报].*))$"
+_LEADING_YEAR_RE = re.compile(_LEADING_YEAR_PATTERN)
+_BONUS_TYPE_BUCKETS: tuple[tuple[str, str], ...] = (
+    (r"^(?:年度|年报|全年)(?:分红|权益分派|利润分配|分配|派息|现金分红|现金派息|分红派息|红利分配)?$", "年度分红"),
+    (r"^(?:中期|半年度|中报|半年报)(?:分红|权益分派|利润分配|分配|派息|现金分红|现金派息|分红派息|红利分配)?$", "中期分红"),
+    (r"^(?:一季度|第一季度|一季报|1季度|Q1)(?:分红|权益分派|利润分配|分配|派息|现金分红)?$", "一季度分红"),
+    (r"^(?:三季度|第三季度|三季报|3季度|Q3)(?:分红|权益分派|利润分配|分配|派息|现金分红)?$", "三季度分红"),
+    (r"^(?:特别)(?:分红|权益分派|利润分配|分配|派息|现金分红|现金派息|分红派息)?$", "特别分红"),
+    (r"^(?:分红|现金分红|派息|现金派息|权益分派|利润分配|分红派息|现金分配|红利分配)$", ""),
+)
+_COMPILED_BONUS_TYPE_BUCKETS = tuple((re.compile(pat), canon) for pat, canon in _BONUS_TYPE_BUCKETS)
 
 
 def canonical_bonus_type(value: Any) -> str | None:
-    """Normalize read-side bonus_type (fullwidth/whitespace + leading 4-digit year)."""
+    """Normalize read-side bonus_type (full Unicode NFKC/space, leading year, controlled period buckets)."""
     if value is None or pd.isna(value):
         return None
     text = _SPACE_RE.sub(" ", unicodedata.normalize("NFKC", str(value))).strip()
     if not text:
         return None
-    text = _LEADING_YEAR_RE.sub("", text).strip()
+    match = _LEADING_YEAR_RE.match(text)
+    if match:
+        text = match.group(1) or match.group(2) or match.group(3)
+    for pat, canon in _COMPILED_BONUS_TYPE_BUCKETS:
+        if pat.match(text):
+            return canon or None
     return text or None
-
-
-def _sql_canonical_bonus_type_expr() -> str:
-    src = _SQL_FW_SRC.replace("'", "''")
-    dst = _SQL_FW_DST.replace("'", "''")
-    cleaned = (
-        f"trim(regexp_replace(translate(CAST(bonus_type AS VARCHAR), '{src}', '{dst}'), "
-        "'[[:space:]]+', ' ', 'g'))"
-    )
-    return f"nullif(trim(regexp_replace({cleaned}, '^[0-9]{{4}} *([^ ].*)$', '\\1')), '')"
 
 
 def _bonus_types_compatible(slot_type: str | None, row_type: str | None) -> bool:
@@ -77,6 +82,7 @@ class _EventSlot:
     impl_pub: Any
     last_pub_date: Any
     bonus_type: str | None = None
+    orig_bonus_type: str | None = None
     cancel_pub: Any = None
     ambiguous_closed_at: Any = None
 
@@ -179,6 +185,10 @@ def _match_open_anchor(
         if len(group) == 1:
             return group[0], False, []
         if len(group) > 1:
+            if row_type is not None:
+                exact = [s for s in group if s.bonus_type == row_type]
+                if len(exact) == 1:
+                    return exact[0], False, []
             return None, True, group
     return None, False, []
 
@@ -233,12 +243,92 @@ def _match_closed_identity(
         )
     ]
     if len(candidates) == 1:
-        return candidates[0], False
+        cand = candidates[0]
+        if (
+            cand.ex_date is not None
+            and vis_ex is None
+            and vis_cancel is not None
+            and cand.bonus_type != row_type
+        ):
+            return None, True
+        return cand, False
     return None, len(candidates) > 1
 
 
+def _hijacked_null_slot_exists(
+    slots: list[_EventSlot], vis_board: Any, vis_sh: Any, row_type: str | None,
+) -> bool:
+    """Detect cross-day hijacking where an originally NULL slot was claimed by a different named type."""
+    if row_type is None or (vis_board is None and vis_sh is None):
+        return False
+    return any(
+        s.orig_bonus_type is None
+        and s.bonus_type is not None
+        and s.bonus_type != row_type
+        and (
+            (vis_board is not None and s.board_pub == vis_board)
+            or (vis_sh is not None and s.shareholders_pub == vis_sh)
+        )
+        for s in slots
+    )
+
+
+def _resolve_closing_slot(
+    slots: list[_EventSlot], open_slots: list[_EventSlot],
+    vis_ex: Any, vis_board: Any, vis_sh: Any, vis_impl: Any, vis_cancel: Any,
+    row_type: str | None,
+) -> tuple[_EventSlot | None, bool, list[_EventSlot]]:
+    """Resolve a closing row prioritizing strong closed-event identity over open-slot wildcard matching."""
+    closed_ex, ex_ambig = _match_closed_ex(
+        slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
+    )
+    if ex_ambig:
+        return None, True, []
+    if closed_ex is not None and (
+        vis_cancel is not None
+        or (vis_board is not None and closed_ex.board_pub == vis_board)
+        or (vis_sh is not None and closed_ex.shareholders_pub == vis_sh)
+        or (vis_impl is not None and closed_ex.impl_pub == vis_impl)
+    ):
+        return closed_ex, False, []
+
+    closed_id, id_ambig = _match_closed_identity(
+        slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
+    )
+    if closed_id is not None and vis_impl is not None and closed_id.impl_pub == vis_impl:
+        return closed_id, False, []
+
+    open_target, open_ambig, open_cands = _match_open_anchor(open_slots, vis_board, vis_sh, row_type)
+    if open_target is not None and row_type is not None and open_target.bonus_type == row_type:
+        return open_target, False, []
+
+    if vis_cancel is not None:
+        if id_ambig:
+            return None, True, []
+        if closed_id is not None and row_type is not None and closed_id.bonus_type == row_type:
+            return closed_id, False, []
+
+    if open_target is not None or open_ambig:
+        return open_target, open_ambig, open_cands
+    if closed_ex is not None:
+        return closed_ex, False, []
+    if closed_id is not None or id_ambig:
+        return closed_id, id_ambig, []
+    if open_slots:
+        type_open = [s for s in open_slots if _bonus_types_compatible(s.bonus_type, row_type)]
+        if len(type_open) == 1:
+            if _anchors_compatible(type_open[0], vis_board, vis_sh):
+                return type_open[0], False, []
+        elif len(type_open) > 1 and any(_anchors_compatible(s, vis_board, vis_sh) for s in type_open):
+            exact = [s for s in type_open if s.bonus_type == row_type] if row_type is not None else []
+            if len(exact) == 1 and _anchors_compatible(exact[0], vis_board, vis_sh):
+                return exact[0], False, []
+            return None, True, type_open
+    return None, False, []
+
+
 def _claimed_open_slot(
-    slots: list[_EventSlot], open_slots: list[_EventSlot], row: dict[str, Any], row_type: str,
+    slots: list[_EventSlot], open_slots: list[_EventSlot], row: dict[str, Any], row_type: str, eff: Any,
 ) -> _EventSlot | None:
     """Return the unique open slot a named row would claim, without mutating slots."""
     vis_ex = _clean(row["a_ex_dividend_date"])
@@ -246,24 +336,22 @@ def _claimed_open_slot(
     vis_impl, vis_cancel = _clean(row["implementation_pub_date"]), _clean(row["bonus_cancel_pub_date"])
     closes_event = (vis_ex is not None) or (vis_impl is not None) or (vis_cancel is not None)
 
-    target, is_ambig, _ = _match_open_anchor(open_slots, vis_board, vis_sh, row_type)
+    if closes_event:
+        target, _, _ = _resolve_closing_slot(
+            slots, open_slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
+        )
+        return target if target is not None and target.state == "open" else None
+
+    prior_open = [s for s in open_slots if s.last_pub_date < eff]
+    target, is_ambig, _ = _match_open_anchor(prior_open, vis_board, vis_sh, row_type)
     if target is not None or is_ambig:
         return target
-    if closes_event:
-        closed_ex, ex_ambig = _match_closed_ex(slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type)
-        if closed_ex is not None or ex_ambig:
-            return None
-        closed_id, id_ambig = _match_closed_identity(slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type)
-        if closed_id is not None or id_ambig:
-            return None
-        type_open = [s for s in open_slots if _bonus_types_compatible(s.bonus_type, row_type)]
-        if len(type_open) == 1 and _anchors_compatible(type_open[0], vis_board, vis_sh):
-            return type_open[0]
-        return None
     if vis_sh is not None and vis_board is None:
         board_only = [
             s for s in open_slots
-            if s.shareholders_pub is None and _bonus_types_compatible(s.bonus_type, row_type)
+            if s.shareholders_pub is None
+            and _bonus_types_compatible(s.bonus_type, row_type)
+            and (s.last_pub_date < eff or s.bonus_type == row_type)
         ]
         if len(board_only) == 1:
             return board_only[0]
@@ -281,7 +369,7 @@ def _close_contested_open_slots(
         row_type = canonical_bonus_type(row.get("bonus_type"))
         if row_type is None:
             continue
-        claimed = _claimed_open_slot(slots, open_slots, row, row_type)
+        claimed = _claimed_open_slot(slots, open_slots, row, row_type, eff)
         if claimed is not None:
             claims.setdefault(claimed.slot_id, set()).add(row_type)
     contested = False
@@ -374,7 +462,7 @@ def _assign_bucket_slots(
     ) -> _EventSlot:
         slot = _EventSlot(
             len(slots), state, ex_date, board_pub, sh_pub, impl_pub, eff,
-            bonus_type=bonus_type, cancel_pub=cancel_pub,
+            bonus_type=bonus_type, orig_bonus_type=bonus_type, cancel_pub=cancel_pub,
         )
         slots.append(slot)
         return slot
@@ -404,26 +492,9 @@ def _assign_bucket_slots(
             open_slots = [s for s in slots if s.state == "open"]
 
             if closes_event:
-                # 1. Open slot sharing an explicit visible board/shareholders anchor.
-                target, is_ambig, ambig_cands = _match_open_anchor(open_slots, vis_board, vis_sh, row_type)
-                # 2. Closed slot with exact visible ex-dividend date and compatible anchors/bonus_type.
-                if target is None and not is_ambig:
-                    target, is_ambig = _match_closed_ex(
-                        slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
-                    )
-                # 3. Closed slot sharing explicit identity (supplemental ex-date or anchor cancellation).
-                if target is None and not is_ambig:
-                    target, is_ambig = _match_closed_identity(
-                        slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
-                    )
-                # 4. Unique type-compatible open slot in bucket; >1 compatible open slots is ambiguous.
-                if target is None and not is_ambig and open_slots:
-                    type_open = [s for s in open_slots if _bonus_types_compatible(s.bonus_type, row_type)]
-                    if len(type_open) == 1:
-                        if _anchors_compatible(type_open[0], vis_board, vis_sh):
-                            target = type_open[0]
-                    elif len(type_open) > 1 and any(_anchors_compatible(s, vis_board, vis_sh) for s in type_open):
-                        is_ambig, ambig_cands = True, type_open
+                target, is_ambig, ambig_cands = _resolve_closing_slot(
+                    slots, open_slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
+                )
 
                 if target is not None:
                     key = (target.slot_id, eff)
@@ -434,7 +505,7 @@ def _assign_bucket_slots(
                         vis_bonus_type=row_type if wins else None, close=True,
                     )
                 else:
-                    if is_ambig:
+                    if is_ambig or _hijacked_null_slot_exists(slots, vis_board, vis_sh, row_type):
                         ambiguous = True
                         # Close ambiguous open proposals at this cutoff without mis-linking or double-counting.
                         for cand in ambig_cands:
@@ -446,11 +517,21 @@ def _assign_bucket_slots(
                     )
             else:
                 # Proposal stage (board or shareholders, vis_ex=None): match only by visible anchors.
+                # Standalone same-day NULL + named proposals stay separate (11-A); combined-stage projections
+                # without a standalone anchor still collapse compatibly so later stages preserve I1.
                 same_day = [
                     s for s in slots
                     if s.last_pub_date == eff
                     and s.ambiguous_closed_at is None
-                    and _bonus_types_compatible(s.bonus_type, row_type)
+                    and (
+                        s.bonus_type == row_type
+                        or (
+                            bool(row["_combined_stage"])
+                            and (s.slot_id, eff) in winners_by_slot
+                            and bool(winners_by_slot[(s.slot_id, eff)]["_combined_stage"])
+                            and _bonus_types_compatible(s.bonus_type, row_type)
+                        )
+                    )
                     and _anchors_compatible(s, vis_board, vis_sh)
                     and (
                         (vis_board is not None and s.board_pub == vis_board)
@@ -460,11 +541,14 @@ def _assign_bucket_slots(
                 if len(same_day) == 1:
                     target = same_day[0]
                 else:
-                    target, is_ambig, ambig_cands = _match_open_anchor(open_slots, vis_board, vis_sh, row_type)
+                    prior_open = [s for s in open_slots if s.last_pub_date < eff]
+                    target, is_ambig, ambig_cands = _match_open_anchor(prior_open, vis_board, vis_sh, row_type)
                     if target is None and not is_ambig and vis_sh is not None and vis_board is None:
                         board_only = [
                             s for s in open_slots
-                            if s.shareholders_pub is None and _bonus_types_compatible(s.bonus_type, row_type)
+                            if s.shareholders_pub is None
+                            and _bonus_types_compatible(s.bonus_type, row_type)
+                            and (s.last_pub_date < eff or s.bonus_type == row_type)
                         ]
                         if len(board_only) == 1:
                             target = board_only[0]
@@ -473,13 +557,24 @@ def _assign_bucket_slots(
                 created_open = False
                 if target is not None:
                     key = (target.slot_id, eff)
-                    wins = key not in winners_by_slot or _tie_key(row) > _tie_key(winners_by_slot[key])
+                    prev_win = winners_by_slot.get(key)
+                    wins = prev_win is None or _tie_key(row) > _tie_key(prev_win)
+                    if (
+                        wins
+                        and prev_win is not None
+                        and bool(row["_combined_stage"])
+                        and bool(prev_win["_combined_stage"])
+                        and target.state == "open"
+                        and sum(1 for sid, _ in winners_by_slot if sid == target.slot_id) == 1
+                    ):
+                        target.bonus_type = row_type
+                        target.orig_bonus_type = row_type
                     target.update(
                         vis_board, vis_sh, None, eff,
                         vis_bonus_type=row_type if wins else None,
                     )
                 else:
-                    if is_ambig:
+                    if is_ambig or _hijacked_null_slot_exists(slots, vis_board, vis_sh, row_type):
                         ambiguous = True
                         for cand in ambig_cands:
                             cand.state = "closed"
@@ -522,7 +617,7 @@ def dividend_timeline(
                     a_ex_dividend_date="DATE", dividend_ratio="DOUBLE", transfer_ratio="DOUBLE")
     extra = "".join(f", NULL::{dtype} AS {name}" for name, dtype in defaults.items() if name not in columns)
     clocks = ", ".join(_STAGE_FIELDS)
-    canon_type_expr = _sql_canonical_bonus_type_expr() if "bonus_type" in columns else "NULL::VARCHAR"
+    has_bonus_type = "bonus_type" in columns
     explicit_id_expr = (
         "nullif(trim(CAST(event_id AS VARCHAR)), '')"
         if "event_id" in columns else "NULL::VARCHAR"
@@ -554,11 +649,28 @@ def dividend_timeline(
         )
         zeroed_cancel = f"{zeroed_cancel_expr} ASC,\n                     "
 
-    params: list[Any] = [end_date]
-    where = ""
+    present_clocks = [c for c in _STAGE_FIELDS if c in columns]
+    filters: list[str] = []
+    snapshot_params: list[Any] = []
     if stocks is not None:
-        where = "WHERE stock_code IN (SELECT unnest(?))"
-        params.insert(0, stocks)
+        filters.append("stock_code IN (SELECT unnest(?))")
+        snapshot_params.append(stocks)
+    if present_clocks:
+        clock_expr = (
+            f"least({', '.join(present_clocks)})"
+            if len(present_clocks) > 1
+            else present_clocks[0]
+        )
+        filters.append(f"{clock_expr} < ?::DATE")
+        snapshot_params.append(end_date)
+    else:
+        filters.append("false")
+    snapshot_where = f"WHERE {' AND '.join(filters)}"
+    # Capture one atomic MVCC snapshot from caller connection (safe for read_only and active transactions).
+    raw_arrow = connection.execute(
+        f"SELECT *{extra} FROM {source} {snapshot_where}",
+        snapshot_params,
+    ).to_arrow_table()
     # Resolve repeated clocks per bucket and visible proposal anchors before causal slot matching.
     # Enforce acyclic 4-tier priority C0 (standalone uncancelled) > C1 (combined uncancelled)
     # > C2 (standalone future-cancel) > C3 (combined future-cancel) across QUALIFY, ORDER BY, and _tie_key.
@@ -581,6 +693,14 @@ def dividend_timeline(
                         {future_cancel}
                         AND (
                             {_compat_exists_sql("_stage_last_pub = effective_pub_date", stage_part)}
+                        )
+                    )
+                    OR (
+                        _canon_bonus_type IS NULL
+                        AND coalesce(
+                            min(IF(NOT {future_cancel}, _canon_bonus_type, NULL)) OVER (PARTITION BY {stage_part})
+                            <> max(IF(NOT {future_cancel}, _canon_bonus_type, NULL)) OVER (PARTITION BY {stage_part}),
+                            false
                         )
                     )
                 )
@@ -610,14 +730,39 @@ def dividend_timeline(
                      version_key DESC
         ) = 1
     """
-    staged = connection.execute(f"""
-        WITH raw AS (
-            SELECT *{extra},
+    with open_readonly_duckdb(":memory:") as local:
+        local.register("_raw_snapshot", raw_arrow)
+        if has_bonus_type:
+            distinct_rows = local.execute(
+                "SELECT DISTINCT CAST(bonus_type AS VARCHAR) FROM _raw_snapshot"
+            ).fetchall()
+            distinct_raw = list(dict.fromkeys(r[0] for r in distinct_rows if r[0] is not None))
+            canon_vals = [canonical_bonus_type(v) for v in distinct_raw]
+            local_params: list[Any] = [distinct_raw, canon_vals, end_date]
+            raw_cte = f"""
+        WITH _canon_map AS (
+            SELECT unnest(?::VARCHAR[]) AS _raw_bt,
+                   unnest(?::VARCHAR[]) AS _canon_bt
+        ), raw AS (
+            SELECT _raw_snapshot.*,
                    row_number() OVER () AS _snapshot_row,
-                   {canon_type_expr} AS _canon_bonus_type,
+                   _canon_map._canon_bt AS _canon_bonus_type,
                    {explicit_id_expr} AS _explicit_event_id
-            FROM {source} {where}
-        ), stages AS (
+            FROM _raw_snapshot
+            LEFT JOIN _canon_map
+                   ON CAST(_raw_snapshot.bonus_type AS VARCHAR) = _canon_map._raw_bt
+        )"""
+        else:
+            local_params = [end_date]
+            raw_cte = f"""
+        WITH raw AS (
+            SELECT _raw_snapshot.*,
+                   row_number() OVER () AS _snapshot_row,
+                   NULL::VARCHAR AS _canon_bonus_type,
+                   {explicit_id_expr} AS _explicit_event_id
+            FROM _raw_snapshot
+        )"""
+        staged = local.execute(f"""{raw_cte}, stages AS (
             SELECT *,
                    coalesce(_canon_bonus_type, '__UNSPECIFIED__') AS _event_bucket,
                    greatest({clocks}) AS last_pub, unnest([{clocks}]) AS effective_pub_date,
@@ -654,7 +799,7 @@ def dividend_timeline(
         SELECT * EXCLUDE (visible_ex, last_pub, _stage_last_pub, _canon_bonus_type)
                REPLACE ({", ".join(mask)})
         FROM visible
-    """, params).fetchdf()
+    """, local_params).fetchdf()
 
     public_cols = [c for c in staged.columns if c not in _INTERNAL_COLS]
     if staged.empty:
@@ -752,5 +897,10 @@ def read_dividend_events_asof(
     """Return one visible state per event on signal day D (publication date < D)."""
     result = dividend_timeline(connection, asof_date)
     frame = result.frame
-    visible = frame.loc[frame.next_pub_date.isna()].drop(columns="next_pub_date").reset_index(drop=True)
-    return DividendHistoryResult(visible, result.source_table, result.history_coverage)
+    mask = frame.next_pub_date.isna()
+    visible = frame.loc[mask].drop(columns="next_pub_date").reset_index(drop=True)
+    resolved = (
+        result.resolved_bonus_types.loc[mask].reset_index(drop=True)
+        if result.resolved_bonus_types is not None else None
+    )
+    return DividendHistoryResult(visible, result.source_table, result.history_coverage, resolved_bonus_types=resolved)
