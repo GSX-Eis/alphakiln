@@ -1586,12 +1586,12 @@ def test_sf2_frozen_readonly_profile_end_to_end_binding_and_dual_cold_start(froz
 
     summaries = gate_snap["db_table_summaries"]
     assert "market_db_profile" not in summaries
-    assert "equity_bars_1d" in summaries
+    assert "equity_valuation_1d" in summaries
     with duckdb.connect(str(ctx["db"]), read_only=True) as conn:
         row_count, lo, hi = conn.execute(
-            "SELECT COUNT(*), MIN(trade_date), MAX(trade_date) FROM main.equity_bars_1d"
+            "SELECT COUNT(*), MIN(trade_date), MAX(trade_date) FROM main.equity_valuation_1d"
         ).fetchone()
-    assert summaries["equity_bars_1d"] == {
+    assert summaries["equity_valuation_1d"] == {
         "row_count": int(row_count),
         "date_column": "trade_date",
         "min_date": lo.isoformat(),
@@ -1799,7 +1799,7 @@ def test_sf4_anti_spoofing_and_cross_mode_isolation(
         gate_inputs.update(full_snap)
     elif case == "tampered_summaries":
         def _tamper(m):
-            m["db_table_summaries"]["equity_bars_1d"]["row_count"] += 1
+            m["db_table_summaries"]["equity_valuation_1d"]["row_count"] += 1
         _sync_all_snapshots(_tamper)
     elif case == "tampered_data_version":
         _sync_all_snapshots(lambda m: m.__setitem__("db_data_version", "profile:spoofed:2026:0000000000000000"))
