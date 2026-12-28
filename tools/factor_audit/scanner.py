@@ -489,8 +489,8 @@ def _cte_output_columns(
 
 def _parse_static_sql(
     cleaned: str, ctes: set[str],
-) -> tuple[list[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str]]:
-    tables, alias_map, schema_pairs, functions = [], {}, set(), []
+) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str]]:
+    tables, table_refs, alias_map, schema_pairs, functions = [], [], {}, set(), []
     for schema, rel, paren, alias in _TABLE_REF_RE.findall(cleaned):
         if paren:
             functions.append(rel.lower())
@@ -501,6 +501,7 @@ def _parse_static_sql(
         qt = rel.lower() if not schema and rel.lower() in ctes else qualify_table_name(f"{schema}.{rel}" if schema else rel)
         if schema:
             schema_pairs.add((schema.lower(), rel.lower()))
+        table_refs.append(qt)
         if qt not in tables:
             tables.append(qt)
         alias_map[rel.lower()] = qt
@@ -535,7 +536,7 @@ def _parse_static_sql(
         sel_aliases.update(clause_aliases)
     for tail in _CLAUSE_TAIL_RE.findall(cleaned):
         bare_cols.extend(t for t in _IDENT_RE.findall(_QUAL_COL_RE.sub(" ", tail)) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in bare_cols)
-    return tables, dict(cols), ext_cols, bare_cols, functions, alias_map
+    return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map
 
 
 _METHOD = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -920,7 +921,7 @@ class _FactorFileAuditor:
         if flat_query is None:
             return None, None, False
 
-        tables, cols, ext_cols, bare, functions, aliases = _parse_static_sql(flat_query, set(ctes))
+        tables, table_refs, cols, ext_cols, bare, functions, aliases = _parse_static_sql(flat_query, set(ctes))
         for fn in functions:
             if fn in _FILE_FUNCTIONS:
                 self._dyn(line, f"external_file_io: {fn}()")
@@ -938,12 +939,12 @@ class _FactorFileAuditor:
                     self.missing_fields[tgt].add(col)
                     self._add(line, "missing_data", f"missing CTE output {tgt}.{col}")
 
-        def _resolves_in_outer(col_lower: str) -> bool:
+        def _resolve_in_outer(col_lower: str) -> int:
             for scope_schemas in outer_scopes:
                 hits = sum(col_lower in fields for fields in scope_schemas)
                 if hits:
-                    return hits == 1
-            return False
+                    return 1 if hits == 1 else 2
+            return 0
 
         sources: dict[str, set[str] | frozenset[str]] = {}
         for table in tables:
@@ -962,17 +963,22 @@ class _FactorFileAuditor:
                 tgt, tgt_fields, tgt_origin = binding
                 if tgt_fields is not None:
                     _check_source_col(tgt, col, tgt_fields, tgt_origin)
-        if len(tables) == 1 and tables[0] in sources:
+        if len(table_refs) == 1 and tables[0] in sources:
             tgt = tables[0]
             tgt_fields_lower = {field.lower() for field in sources[tgt]}
             for col in bare:
-                if col.lower() not in tgt_fields_lower and not _resolves_in_outer(col.lower()):
+                if col.lower() in tgt_fields_lower:
+                    continue
+                outer_hit = _resolve_in_outer(col.lower())
+                if outer_hit == 2:
+                    self._dyn(line, f"ambiguous or unknown unqualified SQL column {col!r}")
+                elif outer_hit == 0:
                     _check_source_col(tgt, col, sources[tgt], origins.get(tgt))
-        elif len(tables) > 1 and len(sources) == len(tables):
-            schemas = [{field.lower() for field in fields} for fields in sources.values()]
+        elif len(table_refs) > 1 and len(sources) == len(tables):
+            schemas = [{field.lower() for field in sources[t]} for t in table_refs]
             for col in bare:
                 inner_hits = sum(col.lower() in fields for fields in schemas)
-                if inner_hits != 1 and not (inner_hits == 0 and _resolves_in_outer(col.lower())):
+                if inner_hits != 1 and not (inner_hits == 0 and _resolve_in_outer(col.lower()) == 1):
                     self._dyn(line, f"ambiguous or unknown unqualified SQL column {col!r}")
 
         if deferred_subqueries:
@@ -981,7 +987,7 @@ class _FactorFileAuditor:
                 for alias_name, tgt in aliases.items()
             }
             child_bindings = {**outer_bindings, **current_bindings}
-            current_scope = [{field.lower() for field in sources[t]} for t in tables if t in sources]
+            current_scope = [{field.lower() for field in sources[t]} for t in table_refs if t in sources]
             child_scopes = (current_scope, *outer_scopes) if current_scope else outer_scopes
             for sub_sql in deferred_subqueries:
                 _, _, ok = self._audit_sql_block(
@@ -992,7 +998,7 @@ class _FactorFileAuditor:
                     return None, None, False
 
         outputs = _cte_output_columns(flat_query, sources, aliases) if need_outputs else None
-        origin = tables[0] if len(tables) == 1 and tables[0] in self.cap.tables else None
+        origin = tables[0] if len(table_refs) == 1 and tables[0] in self.cap.tables else None
         return outputs, origin, True
 
     def _audit_sql(self, sql: str, line: int) -> None:

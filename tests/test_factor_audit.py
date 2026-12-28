@@ -1375,6 +1375,20 @@ def test_cte_join_mixed_case_alias(tmp_path, column, verdict):
             "", [], {},
             id="nere3479_r1_p1_3_comma_after_join_on_allows_derived_table",
         ),
+        pytest.param(
+            "SELECT a.close FROM market_bars_1d a "
+            "JOIN market_bars_1d b ON a.instrument_id = b.instrument_id "
+            "WHERE EXISTS (SELECT 1 FROM equity_valuation_1d v WHERE close > 0)",
+            "[dynamic_unresolved]", [], {},
+            id="nere3479_r2_p1_correlated_bare_col_ambiguous_outer_self_join",
+        ),
+        pytest.param(
+            "SELECT a.close FROM market_bars_1d a "
+            "JOIN market_bars_1d b ON a.instrument_id = b.instrument_id "
+            "WHERE EXISTS (SELECT 1 FROM equity_valuation_1d v WHERE a.close > 0)",
+            "", [], {},
+            id="nere3479_r2_p1_correlated_qualified_col_outer_self_join_native",
+        ),
     ],
 )
 def test_nested_with_lexical_scope_and_duckdb_parity(
@@ -1394,6 +1408,9 @@ def test_nested_with_lexical_scope_and_duckdb_parity(
             assert db.execute(sql).fetchall() is not None
         elif expected_prefix == "[missing_data]":
             with pytest.raises(duckdb.Error):
+                db.execute(sql).fetchall()
+        elif "WHERE close > 0" in sql:
+            with pytest.raises(duckdb.BinderException, match="(?i)ambiguous"):
                 db.execute(sql).fetchall()
 
     p = tmp_path / "nested_with_factor.py"
