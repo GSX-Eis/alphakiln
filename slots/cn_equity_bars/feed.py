@@ -17,8 +17,8 @@ from utils.time_axis import BarSchedule, Frequency
 
 from .native_schema import (
     BAR_KEYS, BAR_TABLES, MissingNativeFieldError, PROVIDER_KIND, assert_single_ref_date,
-    assert_unique_join_keys, require_native_table, trade_date_sql_expr, utc_to_local_trade_date,
-    validate_observed_factors,
+    assert_unique_join_keys, halted_placeholder_mask, invalid_factor_mask, require_native_table,
+    trade_date_sql_expr, utc_to_local_trade_date, validate_observed_factors,
 )
 
 _OUTPUT_FIELDS: tuple[str, ...] = ('open', 'high', 'low', 'close', 'volume', 'money', 'factor', 'pre_close', 'high_limit', 'low_limit', 'paused', 'is_complete')
@@ -184,20 +184,32 @@ class CnEquityBarFeed:
         tag_price_scale(raw, PriceScale.RAW)
         return raw
 
+    @staticmethod
+    def _adjust_pit_frame(frame: pd.DataFrame) -> pd.DataFrame:
+        work = frame.copy()
+        work.attrs = {}
+        if 'factor' in work.columns:
+            mask = halted_placeholder_mask(work) & invalid_factor_mask(work['factor'])
+            if mask.any():
+                limit_cols = [c for c in ('pre_close', 'high_limit', 'low_limit') if c in work.columns]
+                if limit_cols:
+                    work.loc[mask, limit_cols] = np.nan
+        return apply_pit_adjustment(
+            work.rename(columns={'instrument_id': 'code', 'timestamp_utc': 'date'})
+        ).rename(columns={'code': 'instrument_id', 'date': 'timestamp_utc'})
+
     def adjust_signal_bars(self, bars: pd.DataFrame, *, as_of_utc: datetime | pd.Timestamp | None = None, instruments: Sequence[str] | None = None) -> pd.DataFrame:
         scale = PriceScale.RAW if self.adjustment == 'none' else PriceScale.BACKWARD_PIT
         saved = dict(bars.attrs)
         if bars.empty or self.adjustment == 'none':
             out = bars.copy()
         else:
-            work = bars.copy()
-            work.attrs = {}
-            is_week = 'frequency' in work.columns and (work['frequency'] == '1w').any()
-            if is_week:
+            work = bars
+            if 'frequency' in work.columns and (work['frequency'] == '1w').any():
                 ids = _instrument_ids(instruments) if instruments else sorted(work['instrument_id'].astype(str).unique().tolist())
                 latest = pd.Timestamp(as_of_utc).tz_convert('UTC') if as_of_utc is not None else pd.to_datetime(work['timestamp_utc'], utc=True).max()
                 work = self._reaggregate_split_weeks(work, ids, latest)
-            out = apply_pit_adjustment(work.rename(columns={'instrument_id': 'code', 'timestamp_utc': 'date'})).rename(columns={'code': 'instrument_id', 'date': 'timestamp_utc'})
+            out = self._adjust_pit_frame(work)
         out.attrs = {**saved, **({'pit_as_of': as_of_utc} if as_of_utc is not None else {})}
         tag_price_scale(out, scale)
         return out
@@ -215,7 +227,7 @@ class CnEquityBarFeed:
         else:
             if parsed.kind == 'week':
                 raw = self._reaggregate_split_weeks(raw, ids, latest)
-            adjusted = apply_pit_adjustment(raw.rename(columns={'instrument_id': 'code', 'timestamp_utc': 'date'})).rename(columns={'code': 'instrument_id', 'date': 'timestamp_utc'})
+            adjusted = self._adjust_pit_frame(raw)
             result = adjusted.loc[adjusted['timestamp_utc'].le(end)].reset_index(drop=True)
         result.attrs.update(sources=raw.attrs.get('sources', []), calendar_id=self.calendar.calendar_id, calendar_hash=self.calendar.calendar_hash)
         tag_price_scale(result, scale)
