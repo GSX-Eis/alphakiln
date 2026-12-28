@@ -2592,3 +2592,300 @@ class Rolling(FactorBase):
         assert inputs["instruments_sha256"] == binding._sha(binding._json(expected))
         pools = {"2026-01-05..2026-05-11": expected}
         assert inputs["period_pools_sha256"] == binding._sha(binding._json(pools))
+
+
+def _make_nere3541_bar_db(db_path: Path) -> tuple[Path, list[str], list[str]]:
+    """Build a compact synthetic cn_equity_bars 1d DuckDB spanning 2026-01 and 2026-02 with splits."""
+    from fixtures.native_cn_equity_mini import (
+        INSTRUMENTS,
+        build_native_cn_equity_mini_db,
+        make_cn_equity_bars_profile,
+    )
+    from utils.data_revision import advance_revision
+
+    profile = make_cn_equity_bars_profile(coverage_start="2026-01-05", coverage_end="2026-02-05")
+    build_native_cn_equity_mini_db(db_path, include_5m=False, profile=profile)
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute("""
+            INSERT INTO ref_trading_calendar (calendar_id, trade_date, is_open)
+            SELECT 'XSHG', d, isodow(d) <= 5
+            FROM generate_series(DATE '2026-01-17', DATE '2026-02-05', INTERVAL 1 DAY) days(d);
+            CREATE TEMP TABLE extra AS
+            SELECT trade_date AS d, row_number() OVER (ORDER BY trade_date) AS i
+            FROM ref_trading_calendar WHERE is_open AND trade_date > DATE '2026-01-16';
+            INSERT INTO market_bars_1d
+            SELECT b.* REPLACE (timestamp_utc + (d - DATE '2026-01-16') * INTERVAL 1 DAY AS timestamp_utc,
+                                close * (1.0 + i * 0.005) AS close, money * (1.0 + i * 0.005) AS money)
+            FROM market_bars_1d b CROSS JOIN extra
+            WHERE CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE) = DATE '2026-01-16';
+            INSERT INTO equity_adjustment_factors_1d
+            SELECT a.* REPLACE (d AS trade_date)
+            FROM equity_adjustment_factors_1d a CROSS JOIN extra WHERE trade_date = DATE '2026-01-16';
+            INSERT INTO equity_daily_limits_and_halt
+            SELECT h.* REPLACE (d AS trade_date)
+            FROM equity_daily_limits_and_halt h CROSS JOIN extra WHERE trade_date = DATE '2026-01-16';
+        """)
+        open_rows = conn.execute(
+            "SELECT trade_date FROM ref_trading_calendar WHERE is_open ORDER BY trade_date"
+        ).fetchall()
+        advance_revision(conn)
+    days = [r[0].isoformat() for r in open_rows]
+    return db_path, days, list(INSTRUMENTS[:3])
+
+
+@pytest.fixture(scope="module")
+def _nere3541_bar_db_mod(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str], list[str]]:
+    return _make_nere3541_bar_db(tmp_path_factory.mktemp("nere3541_bar") / "cn_1d.duckdb")
+
+
+def test_nere3541_g1_post_compare_bar_pit_cache_trim_catches_early_key_tamper_i1(
+    _nere3541_bar_db_mod: tuple[Path, list[str], list[str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3541 G1 (I1 / NERE-3529 P1-4): bar_pit_cache trims ONLY after full-prefix comparison."""
+    from backtest_and_analysis.evaluation import causal_gate as cg
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    # Part A: direct P1-4 counterexample ([1.0, 2.0] vs [9.0, 2.0] with identical terminal row d).
+    t0 = pd.Timestamp("2026-01-26T07:00:00Z")
+    t1 = pd.Timestamp("2026-01-27T07:00:00Z")
+    raw_df = pd.DataFrame({
+        "timestamp_utc": [t0, t1], "instrument_id": ["000001.XSHE", "000001.XSHE"], "factor_value": [1.0, 2.0],
+    })
+    mut_df = pd.DataFrame({
+        "timestamp_utc": [t0, t1], "instrument_id": ["000001.XSHE", "000001.XSHE"], "factor_value": [9.0, 2.0],
+    })
+    raw_times = raw_df["timestamp_utc"]
+    pit_cache: dict[pd.Timestamp, pd.DataFrame] = {}
+    state_bad = {"diff": None, "nan": 0, "reason": None, "samples": [], "truncation": {}, "pit": {}}
+    cg._run_interior_global_scale_checks(
+        [t1], keys=["timestamp_utc", "instrument_id"],
+        eval_raw_fn=lambda d: raw_df.copy(),
+        eval_mut_fn=lambda d: mut_df.copy(),
+        state=state_bad, rtol=1e-10, atol=1e-12,
+        on_cutoff_compared=lambda d, out: pit_cache.__setitem__(d, cg._trim_bar_pit_cache_entry(raw_df, raw_times, d, out)),
+    )
+    assert state_bad["reason"] == "lookahead_global_factor_scale_mismatch"
+    assert state_bad["pit"][cg._format_ts(t1)] == 2
+    assert len(pit_cache[t1]) == 1 and pit_cache[t1]["timestamp_utc"].iloc[0] == t1
+
+    # Repeated cutoff d in pts must NOT read trimmed cache entry (still catches early tamper on 2nd call).
+    call_idx = [0]
+    state_rep = {"diff": None, "nan": 0, "reason": None, "samples": [], "truncation": {}, "pit": {}}
+    pit_cache_rep: dict[pd.Timestamp, pd.DataFrame] = {}
+    cg._run_interior_global_scale_checks(
+        [t1, t1], keys=["timestamp_utc", "instrument_id"],
+        eval_raw_fn=lambda d: raw_df.copy(),
+        eval_mut_fn=lambda d: (call_idx.__setitem__(0, call_idx[0] + 1) or (raw_df.copy() if call_idx[0] == 1 else mut_df.copy())),
+        state=state_rep, rtol=1e-10, atol=1e-12,
+        on_cutoff_compared=lambda d, out: pit_cache_rep.__setitem__(d, cg._trim_bar_pit_cache_entry(raw_df, raw_times, d, out)),
+    )
+    assert state_rep["reason"] == "lookahead_global_factor_scale_mismatch"
+    assert state_rep["pit"][cg._format_ts(t1)] == 2
+    assert len(pit_cache_rep[t1]) == 1
+
+    # Part B: end-to-end real verify_factor_causality on cn_equity_bars (tamper caught + clean trimmed cache).
+    db_path, days, insts = _nere3541_bar_db_mod
+
+    class _EarlyKeyFactorTamper(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ordered = data.sort_values(["instrument_id", "timestamp_utc"])
+            ret = ordered.groupby("instrument_id", sort=False)["close"].pct_change(fill_method=None).fillna(0.0)
+            vals = ret.to_numpy(dtype=float).copy()
+            # Passes truncation, future_factor_probe, and full-window scale check;
+            # on interior PIT cutoffs (max_sess < terminal), keeps terminal row d scale-invariant
+            # while leaking mutated factor scale exclusively on the earliest historical row.
+            max_sess = ordered["session_id"].astype(str).max()
+            if max_sess < days[-1]:
+                first_ts = ordered["timestamp_utc"].min()
+                f_arr = ordered["factor"].to_numpy(dtype=float)
+                early_tamper = ordered["timestamp_utc"].eq(first_ts).to_numpy(dtype=bool) & (f_arr != 1.0)
+                vals = np.where(early_tamper, vals + f_arr, vals)
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals).reindex(data.index)
+
+    class _CleanRatioFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ordered = data.sort_values(["instrument_id", "timestamp_utc"])
+            vals = ordered.groupby("instrument_id", sort=False)["close"].pct_change(fill_method=None)
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals).reindex(data.index)
+
+    observed_cache_lens: list[tuple[pd.Timestamp, int, set[pd.Timestamp]]] = []
+    orig_i7 = cg._run_dynamic_bar_i7_probe
+
+    def _spy_i7(*args, **kwargs):
+        cache_arg = kwargs.get("bar_pit_cache", {})
+        for k_ts, df_v in cache_arg.items():
+            observed_cache_lens.append((k_ts, len(df_v), set(pd.to_datetime(df_v["timestamp_utc"]).tolist())))
+        return orig_i7(*args, **kwargs)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        bad = _EarlyKeyFactorTamper(
+            None, "g1_bad", days[0], days[-1], stock_pool=insts, slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        res_bad = verify_factor_causality(bad, n_truncations=2, n_pit_samples=2, seed=7, use_cache=False)
+        assert not res_bad.ok and res_bad.failure_reason == "lookahead_global_factor_scale_mismatch"
+        assert res_bad.effective_pit_comparisons
+        assert any(row["valid_finite_count"] > len(insts) for row in res_bad.effective_pit_comparisons)
+
+        monkeypatch.setattr(cg, "_run_dynamic_bar_i7_probe", _spy_i7)
+        good = _CleanRatioFactor(
+            None, "g1_good", days[0], days[-1], stock_pool=insts, slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        res_good = verify_factor_causality(good, n_truncations=2, n_pit_samples=2, seed=7, use_cache=False)
+        assert res_good.ok and res_good.price_scale_invariant is True
+        assert observed_cache_lens, "expected bar_pit_cache entries passed to I7 probe"
+        for k_ts, row_len, ts_set in observed_cache_lens:
+            assert row_len == len(insts) and ts_set == {k_ts}
+        # Effective PIT comparisons must cover full prefix (> 1 day of instruments), not trimmed 1-day rows.
+        assert res_good.effective_pit_comparisons
+        assert any(row["valid_finite_count"] > len(insts) for row in res_good.effective_pit_comparisons)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["aligned_inst_order", "aligned_ts_order", "aligned_mismatch_sample_order", "nan_and_inf_edges",
+     "shuffled_and_missing_keys", "sampled_targets_aligned", "sampled_targets_unaligned", "duplicate_keys_raises"],
+)
+def test_nere3541_g2_compare_long_values_fast_vs_outer_merge_parity(
+    monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """NERE-3541 G2: zero-merge fast path in _compare_long_values is bit-equivalent to outer merge."""
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    t0, t1 = pd.Timestamp("2026-01-26T07:00:00Z"), pd.Timestamp("2026-01-27T07:00:00Z")
+    keys = ["timestamp_utc", "instrument_id"]
+    sampled_targets = None
+    if case == "aligned_inst_order":
+        exp = pd.DataFrame({"timestamp_utc": [t0, t1, t0, t1], "instrument_id": ["B", "B", "A", "A"], "factor_value": [1.0, 2.0, 3.0, 4.0]})
+        act = exp.copy()
+    elif case == "aligned_ts_order":
+        exp = pd.DataFrame({"timestamp_utc": [t0, t0, t1, t1], "instrument_id": ["A", "B", "A", "B"], "factor_value": [1.0, 2.0, 3.0, 4.0]})
+        act = exp.copy()
+    elif case == "aligned_mismatch_sample_order":
+        exp = pd.DataFrame({"timestamp_utc": [t0, t1, t0, t1], "instrument_id": ["B", "B", "A", "A"], "factor_value": [1.0, 2.0, 3.0, 4.0]})
+        act = pd.DataFrame({"timestamp_utc": [t0, t1, t0, t1], "instrument_id": ["B", "B", "A", "A"], "factor_value": [9.0, 2.0, 8.0, 7.0]})
+    elif case == "nan_and_inf_edges":
+        exp = pd.DataFrame({"timestamp_utc": [t0, t1, t0, t1], "instrument_id": ["A", "A", "B", "B"], "factor_value": [np.nan, np.inf, -np.inf, np.nan]})
+        act = pd.DataFrame({"timestamp_utc": [t0, t1, t0, t1], "instrument_id": ["A", "A", "B", "B"], "factor_value": [np.nan, np.inf, np.inf, 1.0]})
+    elif case == "shuffled_and_missing_keys":
+        exp = pd.DataFrame({"timestamp_utc": [t0, t1, t0], "instrument_id": ["A", "A", "B"], "factor_value": [1.0, 2.0, 3.0]})
+        act = pd.DataFrame({"timestamp_utc": [t1, t0], "instrument_id": ["A", "B"], "factor_value": [2.0, 3.5]})
+    elif case in ("sampled_targets_aligned", "sampled_targets_unaligned"):
+        exp = pd.DataFrame({"timestamp_utc": [t0, t1, t0, t1], "instrument_id": ["A", "A", "B", "B"], "factor_value": [1.0, np.nan, 3.0, 4.0]})
+        act = exp.copy()
+        sampled_targets = exp[keys].assign(signal_available_at=exp["timestamp_utc"])
+        if case == "sampled_targets_unaligned":
+            sampled_targets = sampled_targets.iloc[::-1].reset_index(drop=True)
+    else:
+        exp = pd.DataFrame({"timestamp_utc": [t0, t0], "instrument_id": ["A", "A"], "factor_value": [1.0, 2.0]})
+        act = exp.copy()
+        with pytest.raises(pd.errors.MergeError):
+            cg._compare_long_values(act, exp, keys=keys, cutoff_label="c", check_type="t", rtol=1e-10, atol=1e-12)
+        return
+
+    counts_fast: dict[str, int] = {}
+    res_fast = cg._compare_long_values(
+        act, exp, keys=keys, sampled_targets=sampled_targets, cutoff_label="c", check_type="t",
+        rtol=1e-10, atol=1e-12, counts=counts_fast,
+    )
+    monkeypatch.setattr(cg, "_keys_equal_aligned", lambda a, b, k: (False, None, None))
+    counts_ref: dict[str, int] = {}
+    res_ref = cg._compare_long_values(
+        act, exp, keys=keys, sampled_targets=sampled_targets, cutoff_label="c", check_type="t",
+        rtol=1e-10, atol=1e-12, counts=counts_ref,
+    )
+    assert res_fast == res_ref
+    assert counts_fast == counts_ref
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["normal_causal", "future_leak", "dynamic_pool_leak", "bfill_leak", "non_scale_invariant", "monthly_yyyy_mm_pool"],
+)
+def test_nere3541_g2_seven_probes_zero_degradation_parity(
+    _nere3541_bar_db_mod: tuple[Path, list[str], list[str]], monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    """NERE-3541 G2 (I1/I7): 7 causal gate sub-probes match outer-merge reference 100% across leak/clean/YYYY-MM cases."""
+    from backtest_and_analysis.evaluation import causal_gate as cg
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db_path, days, insts = _nere3541_bar_db_mod
+
+    def _build_factor(conn):
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        kw: dict[str, object] = dict(
+            stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        if scenario == "normal_causal":
+            def _calc(self, d):
+                o = d.sort_values(["instrument_id", "timestamp_utc"])
+                return o[["timestamp_utc", "instrument_id"]].assign(
+                    factor_value=o.groupby("instrument_id", sort=False)["close"].pct_change(fill_method=None),
+                ).reindex(d.index)
+        elif scenario == "future_leak":
+            def _calc(self, d):
+                o = d.sort_values(["instrument_id", "timestamp_utc"])
+                return o[["timestamp_utc", "instrument_id"]].assign(
+                    factor_value=o.groupby("instrument_id", sort=False)["close"].shift(-1) / o["close"] - 1.0,
+                ).reindex(d.index)
+        elif scenario == "dynamic_pool_leak":
+            kw.update(
+                use_dynamic_pool=True, dynamic_pool_mode="factor",
+                stock_pools_by_period={days[0]: insts[:2], days[5]: insts},
+            )
+            def _calc(self, d):
+                cs_mean = d.groupby("timestamp_utc")["close"].transform("mean")
+                return d[["timestamp_utc", "instrument_id"]].assign(factor_value=d["close"] / cs_mean)
+        elif scenario == "bfill_leak":
+            def _calc(self, d):
+                o = d.sort_values(["instrument_id", "timestamp_utc"])
+                filled = o.groupby("instrument_id", sort=False)["close"].bfill()
+                return o[["timestamp_utc", "instrument_id"]].assign(
+                    factor_value=filled / filled.groupby(o["instrument_id"]).shift(1) - 1.0,
+                ).reindex(d.index)
+        elif scenario == "non_scale_invariant":
+            def _calc(self, d):
+                o = d.sort_values(["instrument_id", "timestamp_utc"])
+                return o[["timestamp_utc", "instrument_id"]].assign(
+                    factor_value=o.groupby("instrument_id", sort=False)["close"].diff(),
+                ).reindex(d.index)
+        else:
+            kw.update(
+                use_dynamic_pool=True, dynamic_pool_mode="factor",
+                stock_pools_by_period={"2026-01": insts[:2], "2026-02": insts},
+            )
+            def _calc(self, d):
+                o = d.sort_values(["instrument_id", "timestamp_utc"])
+                return o[["timestamp_utc", "instrument_id"]].assign(
+                    factor_value=o.groupby("instrument_id", sort=False)["close"].pct_change(fill_method=None),
+                ).reindex(d.index)
+
+        cls = type(f"_G2_{scenario}", (FactorBase,), {"CAUSAL_VECTORIZED": True, "calculate_factor": _calc})
+        return cls(None, f"g2_{scenario}", days[0], days[-1], **kw)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        fast_res = verify_factor_causality(_build_factor(conn), n_truncations=2, n_pit_samples=2, seed=11, use_cache=False)
+        monkeypatch.setattr(cg, "_keys_equal_aligned", lambda a, b, k: (False, None, None))
+        ref_res = verify_factor_causality(_build_factor(conn), n_truncations=2, n_pit_samples=2, seed=11, use_cache=False)
+
+    assert fast_res.semantic_summary() == ref_res.semantic_summary()
+    assert fast_res.checks_performed == ref_res.checks_performed
+    assert fast_res.max_abs_diff == ref_res.max_abs_diff
+    assert fast_res.nan_mismatch_count == ref_res.nan_mismatch_count
+    assert fast_res.mismatched_samples == ref_res.mismatched_samples
+    assert fast_res.effective_truncation_comparisons == ref_res.effective_truncation_comparisons
+    assert fast_res.effective_pit_comparisons == ref_res.effective_pit_comparisons
+    if scenario == "normal_causal":
+        assert fast_res.ok and fast_res.price_scale_invariant is True
+    elif scenario == "non_scale_invariant":
+        assert fast_res.ok and fast_res.price_scale_invariant is False
+    elif scenario == "monthly_yyyy_mm_pool":
+        assert fast_res.ok and fast_res.price_scale_invariant is True
+    else:
+        assert not fast_res.ok and fast_res.failure_reason is not None

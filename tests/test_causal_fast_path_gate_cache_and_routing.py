@@ -2140,3 +2140,175 @@ def test_no_cache_isolates_factor_and_restores_settings(tmp_path, _managed_gate_
         assert f._duckdb_adapter.use_cache is f.use_duckdb_cache is True
     finally:
         f.close()
+
+
+def _build_nere3541_g3_bar_db(db_path: Path) -> tuple[Path, list[str], list[str]]:
+    """Build a synthetic cn_equity_bars 1d DuckDB with cache_revision for G3 scope cache tests."""
+    from fixtures.native_cn_equity_mini import INSTRUMENTS, OPEN_DAYS, build_native_cn_equity_mini_db
+    from utils.data_revision import advance_revision
+
+    build_native_cn_equity_mini_db(db_path, include_5m=False)
+    with duckdb.connect(str(db_path)) as conn:
+        advance_revision(conn)
+    return db_path, [d.isoformat() for d in OPEN_DAYS], list(INSTRUMENTS[:3])
+
+
+def _load_nere3541_g3_factor_cls(factor_path: Path):
+    src = (
+        "import pandas as pd\n"
+        "from utils.factor_base import FactorBase\n"
+        "class NativeBarRatioG3(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    def _get_cache_inputs(self):\n"
+        "        return {'kind': 'nere3541_g3'}\n"
+        "    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:\n"
+        "        ordered = data.sort_values(['instrument_id', 'timestamp_utc'])\n"
+        "        vals = ordered.groupby('instrument_id', sort=False)['close'].pct_change(fill_method=None)\n"
+        "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=vals).reindex(data.index)\n"
+    )
+    cls, _ = _write_and_load_factor(factor_path, src)
+    return cls
+
+
+@pytest.fixture(scope="module")
+def _nere3541_g3_env_mod(tmp_path_factory: pytest.TempPathFactory):
+    """Build synthetic cn_equity_bars DB + factor module + cold cache once per module (<2s/test)."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.slot_execution_mode import CAUSAL_GATE_SCOPE_KEYS, build_causal_gate_scope
+
+    root = tmp_path_factory.mktemp("nere3541_g3")
+    db_path, days, insts = _build_nere3541_g3_bar_db(root / "g3.duckdb")
+    cls = _load_nere3541_g3_factor_cls(root / "g3_factor.py")
+    base_pools = {days[0]: insts[:2], days[5]: insts}
+    cdir_full = root / "cache_full"
+    cdir_trim = root / "cache_trim"
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        f_full = cls(
+            None, "g3_scope", days[0], days[-1], stock_pool=insts, slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=base_pools, dynamic_pool_mode="factor",
+        )
+        g_full = verify_factor_causality(f_full, n_truncations=2, n_pit_samples=2, seed=7, cache_dir=cdir_full, use_cache=True)
+        assert g_full.ok and g_full.cache_hit is False and g_full.resolved_reason == "dynamic_pit_one_pass"
+        cf_full, = (cdir_full / "causal_gate_v2").glob("*.json")
+        pl_full = json.loads(cf_full.read_text(encoding="utf-8"))
+        assert set(pl_full["causal_gate_scope"].keys()) == set(CAUSAL_GATE_SCOPE_KEYS)
+        assert pl_full["causal_gate_scope"] == build_causal_gate_scope(f_full)
+
+        f_trim = cls(
+            None, "g3_base", days[0], days[-2], stock_pool=insts, slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=base_pools, dynamic_pool_mode="factor",
+        )
+        g_trim = verify_factor_causality(f_trim, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir_trim, use_cache=True)
+        assert g_trim.ok and g_trim.cache_hit is False
+        cf_trim, = (cdir_trim / "causal_gate_v2").glob("*.json")
+    return db_path, days, insts, cls, base_pools, cf_full, cf_trim
+
+
+def test_nere3541_g3_scope_cache_hit_restores_scope_and_unlocks_one_pass(
+    _nere3541_g3_env_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3541 G3 (I1/I7): warm causal_gate_v2 cache hit restores 6-key scope and unlocks one_pass directly."""
+    import shutil
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+
+    db_path, days, insts, cls, pools, cf_full, _ = _nere3541_g3_env_mod
+    cdir = tmp_path / "gate_cache"
+    (cdir / "causal_gate_v2").mkdir(parents=True)
+    shutil.copy2(cf_full, cdir / "causal_gate_v2" / cf_full.name)
+    cold_runs = _track_cold_gates(monkeypatch)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        kw = dict(
+            stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        # Warm hit on fresh instance restores _causal_gate_scope and directly unlocks one_pass.
+        f2 = cls(None, "g3_scope", days[0], days[-1], **kw)
+        g2 = verify_factor_causality(f2, n_truncations=2, n_pit_samples=2, seed=7, cache_dir=cdir, use_cache=True)
+        assert g2.ok and g2.cache_hit is True and cold_runs[0] == 0
+        assert f2._causal_gate_passed is True and f2._causal_gate_price_scale_invariant is True
+        assert f2._causal_gate_scope == build_causal_gate_scope(f2)
+
+        calc_calls = [0]
+        orig_calc = f2.calculate_factor
+        f2.calculate_factor = lambda d: (calc_calls.__setitem__(0, calc_calls[0] + 1) or orig_calc(d))
+        vals_fast = f2.get_factor_values(force_recalculate=True)
+        assert calc_calls[0] == 1
+        assert f2.last_slot_execution_mode == "vectorized"
+        assert f2.last_performance_metrics["pit_execution_mode"] == "one_pass"
+
+        # Repeat verify after get_factor_values populated f2.calendar_hash/rth_reference_calendar still hits cache.
+        del f2.calculate_factor
+        g3 = verify_factor_causality(f2, n_truncations=2, n_pit_samples=2, seed=7, cache_dir=cdir, use_cache=True)
+        assert g3.ok and g3.cache_hit is True and cold_runs[0] == 0
+
+        ref = cls(None, "g3_ref", days[0], days[-1], **kw, slot_execution_mode="pit_replay")
+        vals_ref = ref.get_factor_values(force_recalculate=True)
+        pd.testing.assert_frame_equal(vals_fast, vals_ref, check_exact=False, atol=1e-9, rtol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "perturbation",
+    [
+        "start_date", "end_date", "calendar_hash", "data_revision", "dynamic_pool_mode", "stock_pools_hash",
+        "tamper_missing_scope_field", "tamper_null_scope", "tamper_missing_one_scope_key",
+        "tamper_extra_scope_key", "tamper_mutated_scope_value",
+    ],
+)
+def test_nere3541_g3_scope_key_drift_and_payload_tamper_fail_closed(
+    _nere3541_g3_env_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, perturbation: str,
+) -> None:
+    """NERE-3541 G3 (I1): perturbing any of the 6 scope keys or tampering persisted scope yields 0 false cache hits."""
+    import shutil
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_revision import advance_revision
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+
+    base_db, days, insts, cls, base_pools, _, cf_trim = _nere3541_g3_env_mod
+    cdir = tmp_path / "gate_cache"
+    (cdir / "causal_gate_v2").mkdir(parents=True)
+    cache_file = cdir / "causal_gate_v2" / cf_trim.name
+    shutil.copy2(cf_trim, cache_file)
+    cold_runs = _track_cold_gates(monkeypatch)
+
+    db_path = base_db
+    if perturbation.startswith("tamper_"):
+        pl = json.loads(cache_file.read_text(encoding="utf-8"))
+        if perturbation == "tamper_missing_scope_field":
+            del pl["causal_gate_scope"]
+        elif perturbation == "tamper_null_scope":
+            pl["causal_gate_scope"] = None
+        elif perturbation == "tamper_missing_one_scope_key":
+            del pl["causal_gate_scope"]["data_revision"]
+        elif perturbation == "tamper_extra_scope_key":
+            pl["causal_gate_scope"]["rogue"] = "1"
+        elif perturbation == "tamper_mutated_scope_value":
+            pl["causal_gate_scope"]["end_date"] = days[-1]
+        cache_file.write_text(json.dumps(pl), encoding="utf-8")
+    elif perturbation == "data_revision":
+        db_path = tmp_path / "g3_rev.duckdb"
+        shutil.copy2(base_db, db_path)
+        with duckdb.connect(str(db_path)) as rw_conn:
+            advance_revision(rw_conn)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot2 = build_cn_equity_bars(conn, frequency="1d")
+        start_s = days[1] if perturbation == "start_date" else days[0]
+        end_s = days[-1] if perturbation == "end_date" else days[-2]
+        dyn_mode = "raw" if perturbation == "dynamic_pool_mode" else "factor"
+        pools2 = {days[0]: insts, days[5]: insts} if perturbation == "stock_pools_hash" else base_pools
+        f2 = cls(
+            None, "g3_base", start_s, end_s, stock_pool=insts, slot=slot2,
+            data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools2, dynamic_pool_mode=dyn_mode,
+        )
+        if perturbation == "calendar_hash":
+            f2.calendar_hash = "mutated_calendar_hash_g3"
+        g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g2.ok and g2.cache_hit is False and cold_runs[0] == 1
+        assert f2._causal_gate_scope == build_causal_gate_scope(f2)

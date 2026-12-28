@@ -56,7 +56,9 @@ _SCALAR_CONTRACT_ATTRS = (
     "sort_by ascending rebalance_period_months rebalance_schedule pool_schedule universe_id data_frequency "
     "output_frequency analysis_mode session_view pit_factor_column pit_window price_table fundamental_table "
     "data_bindings data_version db_backend source_policy label_config").split()
-_PAYLOAD_KEYS = frozenset({"cache_schema", "cache_key", "gate_result", "verified_prepared_chunk_sizes"})
+_PAYLOAD_KEYS = frozenset({
+    "cache_schema", "cache_key", "gate_result", "verified_prepared_chunk_sizes", "causal_gate_scope",
+})
 _CLASS_META_KEYS = frozenset("__module__ __doc__ __dict__ __weakref__ __annotations__ __firstlineno__ "
                              "__static_attributes__ __slots__ __abstractmethods__ _abc_impl".split())
 _DC_DUNDERS = frozenset("__init__ __repr__ __eq__ __ne__ __lt__ __le__ __gt__ __ge__ "
@@ -805,17 +807,42 @@ def build_causal_gate_cache_key(
         _ch = lambda c: None if c is None else (
             c.calendar_hash if hasattr(c, "calendar_hash") else {k: v.calendar_hash for k, v in c.items()}
         )
+        slot_cal_hash = _ch(getattr(slot, "calendar", None))
+        raw_cal_hash = getattr(factor, "calendar_hash", None)
+        norm_cal_hash = (
+            None
+            if (isinstance(raw_cal_hash, Mapping) and isinstance(slot_cal_hash, str)
+                and raw_cal_hash and set(raw_cal_hash.values()) == {slot_cal_hash})
+            else raw_cal_hash
+        )
+        slot_rth = getattr(getattr(slot, "calendar", None), "rth_reference_calendar", None)
+        raw_rth = getattr(factor, "rth_reference_calendar", None)
+        norm_rth = (
+            None
+            if (isinstance(raw_rth, Mapping) and isinstance(slot_rth, str)
+                and raw_rth and set(raw_rth.values()) == {slot_rth})
+            else raw_rth
+        )
         all_norm = None if all_s is None else (sorted(all_s) if (dyn or pools is not None) else list(all_s))
-        pools_norm = {str(k): list(v) for k, v in sorted(pools.items())} if isinstance(pools, Mapping) else pools
+        pools_norm = (
+            {str(k): (sorted(v) if isinstance(v, (set, frozenset)) else list(v))
+             for k, v in sorted(pools.items(), key=lambda kv: str(kv[0]))}
+            if isinstance(pools, Mapping) else pools
+        )
+        causal_scope = slot_execution_mode.build_causal_gate_scope(factor)
         data_contract = {
-            **{k: getattr(factor, k, None) for k in _SCALAR_CONTRACT_ATTRS},
+            **{k: (norm_cal_hash if k == "calendar_hash"
+                   else norm_rth if k == "rth_reference_calendar"
+                   else getattr(factor, k, None))
+               for k in _SCALAR_CONTRACT_ATTRS},
             **{k: v if (v := getattr(factor, k, None)) is not None else getattr(slot, k, None)
                for k in ("slot_id", "slot_config_hash")},
             **{k: str(Path(p).resolve()) if (p := getattr(factor, k, None)) is not None else None
                for k in ("duckdb_path", "parquet_dir")},
             "market_db_identity": slot_market_db_identity(slot) if slot is not None else {},
             "source_revision": conn_rev, "explicit_source_revision": explicit_rev, "slot_data_fingerprint": slot_fp,
-            "slot_calendar_hash": _ch(getattr(slot, "calendar", None)),
+            "causal_gate_scope": causal_scope,
+            "slot_calendar_hash": slot_cal_hash,
             "factor_calendar_hash": _ch(getattr(factor, "session_calendar", None)),
             "stock_pool_hash": _sha256(list(sp_pool) if sp_pool is not None else None),
             "all_stocks_hash": _sha256(all_norm), "stock_pools_by_period_hash": _sha256(pools_norm),
@@ -867,10 +894,26 @@ def _valid_comparisons(rows: Any, cutoffs: list[str]) -> bool:
     return True
 
 
+def _validate_cached_scope(
+    stored_scope: Any, expected_scope: Mapping[str, str] | None, *, causal_passed: bool | None,
+) -> dict[str, str] | None | object:
+    """Validate persisted 6-key causal_gate_scope against current expected_scope (fail-closed)."""
+    if causal_passed is not True or expected_scope is None:
+        return None if stored_scope is None else _MISSING
+    if not isinstance(stored_scope, dict) or set(stored_scope.keys()) != set(slot_execution_mode.CAUSAL_GATE_SCOPE_KEYS):
+        return _MISSING
+    for key in slot_execution_mode.CAUSAL_GATE_SCOPE_KEYS:
+        val = stored_scope.get(key)
+        if not isinstance(val, str) or not val.strip() or val != expected_scope.get(key):
+            return _MISSING
+    return dict(stored_scope)
+
+
 def load_causal_gate_cache(
     cache_dir: str | Path, cache_key: str, *, validate_evidence_fn: Callable[[Mapping[str, Any]], None],
     result_cls: type, started: float, require_prepared_chunks: bool = False,
-) -> tuple[Any, list[int] | None] | None:
+    expected_scope: Mapping[str, str] | None = None,
+) -> tuple[Any, list[int] | None, dict[str, str] | None] | None:
     """Load and validate cached Causal Gate v2 evidence; return None on any mismatch or corruption."""
     if not (target := Path(cache_dir) / _CACHE_SUBDIR / f"{cache_key}.json").is_file():
         return None
@@ -893,6 +936,11 @@ def load_causal_gate_cache(
             # Runtime paths and hits belong to this invocation, never to the writer.
             for key in _RUNTIME_KEYS:
                 del g[key]
+        validated_scope = _validate_cached_scope(
+            pl["causal_gate_scope"], expected_scope, causal_passed=g["causal_passed"],
+        )
+        if validated_scope is _MISSING:
+            return None
         cs, samples, max_diff, reason = (
             pl["verified_prepared_chunk_sizes"], g["mismatched_samples"], g["max_abs_diff"], g["failure_reason"])
         ok_num = lambda v, nn=False: (type(v) is not bool and isinstance(v, (int, float))
@@ -912,14 +960,16 @@ def load_causal_gate_cache(
         return result_cls(**{
             **g, **{k: tuple(g[k]) for k in _GATE_TUPLE_KEYS}, "mismatched_samples": tuple(samples),
             "max_abs_diff": (float(max_diff) if max_diff is not None else None),
-            "elapsed_sec": time.perf_counter() - started}), cs
+            "elapsed_sec": time.perf_counter() - started}), cs, validated_scope
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         logger.debug("Ignoring invalid causal gate cache %s: %s", target, exc)
         return None
 
 
 def save_causal_gate_cache(
-    cache_dir: str | Path, cache_key: str, result: Any, *, verified_prepared_chunk_sizes: list[int] | None = None,
+    cache_dir: str | Path, cache_key: str, result: Any, *,
+    verified_prepared_chunk_sizes: list[int] | None = None,
+    causal_gate_scope: Mapping[str, str] | None = None,
 ) -> None:
     """Atomically persist validated Causal Gate v2 evidence via temp file + os.replace."""
     subdir, tmp_path = Path(cache_dir) / _CACHE_SUBDIR, None
@@ -931,7 +981,8 @@ def save_causal_gate_cache(
             tmp_path = Path(tmp_name)
             handle.write(_json_dumps({
                 "cache_schema": _CACHE_SCHEMA, "cache_key": cache_key,
-                "gate_result": result.to_dict(), "verified_prepared_chunk_sizes": verified_prepared_chunk_sizes}))
+                "gate_result": result.to_dict(), "verified_prepared_chunk_sizes": verified_prepared_chunk_sizes,
+                "causal_gate_scope": (dict(causal_gate_scope) if causal_gate_scope is not None else None)}))
         os.replace(tmp_path, target)
         tmp_path = None
     except (OSError, TypeError, ValueError) as exc:
