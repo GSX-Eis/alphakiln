@@ -2339,25 +2339,177 @@ def test_reentry_normalized_lag_leak(
 
 
 def test_counterfactual_preserves_pre_window_membership() -> None:
-    """NERE-3535 R1 P1-2 (I4): monthly pool counterfactual preserves pre-window membership and month expiration."""
+    """NERE-3535 R1 P1-2 / NERE-3537 (I4): monthly pool counterfactual preserves YYYY-MM keys, tz-aware local month boundaries, gap expiration, and restore."""
     from contextlib import closing
     from backtest_and_analysis.evaluation.causal_gate import _without_future_pool_members
 
     a, b = "000001.XSHE", "000002.XSHE"
-    pools = {"2026-01": [b], "2026-02": [a, b]}
-    sessions = pd.Series(["2026-01-29", "2026-01-30", "2026-02-02"])
+    pools = {"2025-12": [a, b], "2026-01": [b], "2026-03": [a, b]}
+    sessions = pd.Series(["2026-01-29", "2026-01-30", "2026-03-02"])
     with closing(FactorBase(
-        None, "pool_history", "2026-01-29", "2026-02-02",
+        None, "pool_history", "2026-01-29", "2026-03-02",
         use_dynamic_pool=True, stock_pools_by_period=pools, data_bindings={},
     )) as factor:
+        assert factor.get_stock_pool_for_date("2025-12-31") == [a, b]
         assert factor.get_stock_pool_for_date("2026-01-28") == [b]
-        assert factor.get_stock_pool_for_date("2026-03-02") == []
-        with _without_future_pool_members(factor, sessions, "2026-01-30", {a}) as applied:
+        assert factor.get_stock_pool_for_date("2026-02-15") == []
+        assert factor.get_stock_pool_for_date("2026-04-02") == []
+        with _without_future_pool_members(
+            factor, sessions, "2026-01-30", {a}, extra_future_ids=("__ref_0",),
+        ) as applied:
             assert applied
-            assert factor.get_stock_pool_for_date("2026-02-02") == [b]
+            assert set(factor.stock_pools_by_period) == set(pools)
+            assert all(isinstance(k, str) and len(k) == 7 for k in factor.stock_pools_by_period)
+            assert factor.get_stock_pool_for_date("2025-12-31") == [a, b]
+            assert factor.get_stock_pool_for_date(pd.Timestamp("2025-12-31 23:59", tz="Asia/Shanghai")) == [a, b]
             assert factor.get_stock_pool_for_date("2026-01-28") == [b]
-            assert factor.get_stock_pool_for_date("2026-03-02") == []
+            assert factor.get_stock_pool_for_date(pd.Timestamp("2026-01-31 23:59", tz="Asia/Shanghai")) == [b]
+            assert factor.get_stock_pool_for_date(pd.Timestamp("2026-01-31 23:59", tz="UTC")) == [b]
+            assert factor.get_stock_pool_for_date("2026-02-15") == []
+            assert factor.get_stock_pool_for_date(pd.Timestamp("2026-02-01 00:00", tz="Asia/Shanghai")) == []
+            assert factor.get_stock_pool_for_date(pd.Timestamp("2026-02-01 00:00", tz="UTC")) == []
+            assert factor.get_stock_pool_for_date("2026-03-02") == [b, "__ref_0"]
+            assert factor.get_stock_pool_for_date(pd.Timestamp("2026-03-01 00:00", tz="Asia/Shanghai")) == [b, "__ref_0"]
+            assert factor.get_stock_pool_for_date(pd.Timestamp("2026-03-02 07:00", tz="UTC")) == [b, "__ref_0"]
+            assert factor.get_stock_pool_for_date("2026-04-02") == []
+            assert factor.get_stock_pool_for_date(pd.Timestamp("2026-04-01 00:00", tz="Asia/Shanghai")) == []
         assert factor.stock_pools_by_period == pools
+        with pytest.raises(RuntimeError, match="restore_check"):
+            with _without_future_pool_members(factor, sessions, "2026-01-30", {a}):
+                raise RuntimeError("restore_check")
+        assert factor.stock_pools_by_period == pools
+
+
+@pytest.fixture(scope="module")
+def _cross_month_bar_pool_mini_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
+    from datetime import date
+    from fixtures.native_cn_equity_mini import (
+        _BAR_COLS, _bulk_insert, _create_all_tables, make_cn_equity_bars_profile,
+    )
+    from utils.market_db.storage import embed_market_db_profile
+
+    root = tmp_path_factory.mktemp("cross_month_bar_pools")
+    db = root / "cross_month.duckdb"
+    all_days = tuple(pd.date_range("2026-01-28", "2026-02-04").date)
+    closed = frozenset({date(2026, 1, 31), date(2026, 2, 1)})
+    open_days = tuple(d for d in all_days if d not in closed)
+    cal = SessionCalendar.from_verified_sessions(
+        [pd.Timestamp(d) for d in open_days], "2026-01-28", "2026-02-04",
+        calendar_id="XSHG", template_calendar="XSHG",
+    )
+    sched_1d = BarSchedule(cal, "1d")
+    d_starts = {d: sched_1d.for_session(d.isoformat())["start_utc"].iloc[0].to_pydatetime() for d in open_days}
+    insts = ("000001.XSHE", "000002.XSHE")
+    base_px = {"000001.XSHE": 20.0, "000002.XSHE": 12.0}
+    split_day = date(2026, 2, 2)
+    with duckdb.connect(str(db)) as conn:
+        _create_all_tables(conn)
+        _bulk_insert(
+            conn, "ref_trading_calendar",
+            ["calendar_id", "trade_date", "is_open", "prev_trade_date", "next_trade_date"],
+            [
+                ("XSHG", d, d not in closed, next((x for x in reversed(open_days) if x < d), None),
+                 next((x for x in open_days if x > d), None))
+                for d in all_days
+            ],
+        )
+        _bulk_insert(
+            conn, "ref_security_master",
+            ["instrument_id", "display_name", "short_name", "list_date", "delist_date", "exchange", "board", "security_type"],
+            [
+                ("000001.XSHE", "StockA", "SA", date(2020, 1, 2), None, "XSHE", "main", "stock"),
+                ("000002.XSHE", "StockB", "SB", date(2025, 11, 10), None, "XSHE", "main", "stock"),
+            ],
+        )
+        bars_1d, adj_rows, halt_rows = [], [], []
+        for idx, d in enumerate(open_days):
+            for inst in insts:
+                split_mult = 0.5 if (inst == "000001.XSHE" and d >= split_day) else 1.0
+                factor_val = 2.0 if (inst == "000001.XSHE" and d >= split_day) else 1.0
+                px = base_px[inst] * (1.0 + 0.02 * idx) * split_mult
+                vol = 1000.0 / split_mult
+                bars_1d.append((
+                    inst, d_starts[d], "1d", px * 0.99, px * 1.02, px * 0.98, px, vol,
+                    "synthetic", "v1", px * vol, None, 48, 48, True,
+                ))
+                adj_rows.append((inst, d, factor_val, date(2026, 2, 4)))
+                halt_rows.append((inst, d, False, px * 1.1, px * 0.9, px / 1.02))
+        _bulk_insert(conn, "market_bars_1d", _BAR_COLS, bars_1d)
+        _bulk_insert(conn, "equity_adjustment_factors_1d", ["instrument_id", "trade_date", "factor", "ref_date"], adj_rows)
+        _bulk_insert(conn, "equity_daily_limits_and_halt", ["instrument_id", "trade_date", "paused", "high_limit", "low_limit", "pre_close"], halt_rows)
+    embed_market_db_profile(db, make_cn_equity_bars_profile(coverage_start="2026-01-28", coverage_end="2026-02-04"))
+    slot_pit = (REPO_ROOT / "config/markets/cn_equity_bars_v1/slots/01_daily.yaml").resolve()
+    slot_raw = root / "slot_raw.yaml"
+    slot_raw.write_text(
+        slot_pit.read_text(encoding="utf-8").replace("adjustment: dynamic_pit", "adjustment: none", 1),
+        encoding="utf-8",
+    )
+    return db, slot_pit, slot_raw
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+@pytest.mark.parametrize("case", ["rolling_section", "lag_leak"])
+def test_monthly_pool_tz_aware_counterfactual_raw_and_pit(
+    _cross_month_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str, case: str,
+) -> None:
+    """NERE-3537 (I1/I4): monthly pool counterfactual preserves YYYY-MM local timezone semantics on raw and pit paths."""
+    from contextlib import closing
+
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2025-12": [a, b], "2026-01": [b], "2026-02": [a, b]}
+
+    class TzMonthlyRollingSection(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ts_local = data["timestamp_utc"].dt.tz_convert("Asia/Shanghai")
+            if self.use_dynamic_pool:
+                assert self.get_stock_pool_for_date(pd.Timestamp("2025-12-31 23:59", tz="Asia/Shanghai")) == [a, b]
+                assert self.get_stock_pool_for_date(pd.Timestamp("2026-01-31 23:59", tz="Asia/Shanghai")) == [b]
+                assert self.get_stock_pool_for_date(pd.Timestamp("2026-03-01 00:00", tz="Asia/Shanghai")) == []
+                assert self.get_stock_pool_for_date(data["timestamp_utc"].iloc[0]) == [b]
+            ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            keep = [i in self.get_stock_pool_for_date(ts) for i, ts in zip(data["instrument_id"], ts_local)]
+            x = (data["close"] / ma).where(keep)
+            return data[["timestamp_utc", "instrument_id"]].assign(
+                factor_value=x / x.groupby(data["session_id"]).transform("sum")
+            )
+
+    class TzMonthlyLaggedLeak(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            day, inst = data["session_id"], data["instrument_id"]
+            ts_local = data["timestamp_utc"].dt.tz_convert("Asia/Shanghai")
+            ret = data.groupby(inst)["close"].pct_change(fill_method=None) * (1 + inst.eq(a))
+            lag = ret.groupby(day).mean().sort_index().shift(1)
+            keep = [i in self.get_stock_pool_for_date(ts) for i, ts in zip(inst, ts_local)]
+            x = (1 + day.map(lag).where(day.eq("2026-02-02") & inst.eq(b), 0)).where(keep)
+            return data[["timestamp_utc", "instrument_id"]].assign(
+                factor_value=x / x.groupby(day).transform("sum")
+            )
+
+    db, pit, raw = _cross_month_bar_pool_mini_db
+    cls = TzMonthlyRollingSection if case == "rolling_section" else TzMonthlyLaggedLeak
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        with closing(cls(
+            None, f"monthly_tz_{case}_{slot_kind}", "2026-01-28", "2026-02-04",
+            slot=slot, use_dynamic_pool=True, stock_pools_by_period=pools,
+            analysis_mode="cross_sectional",
+        )) as factor:
+            orig_pools = {k: list(v) for k, v in factor.stock_pools_by_period.items()}
+            gate = verify_factor_causality(factor, n_truncations=3, n_pit_samples=2, use_cache=False)
+            assert factor.stock_pools_by_period == orig_pools
+            assert "dynamic_pool_out_of_pool_isolation" in gate.checks_performed
+            if case == "rolling_section":
+                assert gate.ok and gate.causal_passed and gate.failure_reason is None
+            else:
+                assert (gate.ok, gate.causal_passed, gate.failure_reason) == (
+                    False, False, "out_of_pool_section_contamination",
+                )
 
 
 def test_counterfactual_refs_preserve_array_metadata() -> None:

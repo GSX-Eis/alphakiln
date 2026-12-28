@@ -520,8 +520,8 @@ def _without_future_pool_members(
 ):
     """Temporarily exclude masked instruments from dynamic pools strictly after iso_sess.
 
-    Preserves all effective intervals and month-key expiration semantics on or before iso_sess,
-    including pre-window dates queried via FactorBase.get_stock_pool_for_date.
+    Preserves YYYY-MM month keys (local timezone and missing-month expiration) and effective-date
+    intervals on or before iso_sess, including pre-window dates queried via get_stock_pool_for_date.
     """
     orig_pools = getattr(factor, "stock_pools_by_period", None)
     if not _is_dynamic_pool_active(factor) or not orig_pools or not excluded_ids:
@@ -531,7 +531,6 @@ def _without_future_pool_members(
         yield False
         return
     intervals = FactorBase._parse_stock_pool_intervals(orig_pools)
-    after_ts = pd.Timestamp(iso_sess).normalize() + pd.Timedelta(days=1)
     cf_pools: dict[str, list[str]] = {}
 
     def _future_members(members: list[str]) -> list[str]:
@@ -540,17 +539,24 @@ def _without_future_pool_members(
             kept = [*kept, *(r for r in extra_future_ids if r not in kept)]
         return kept
 
-    for idx, (start_ts, end_ts, raw_stocks) in enumerate(intervals):
-        members = list(raw_stocks)
-        if start_ts < after_ts:
-            cf_pools[start_ts.strftime("%Y-%m-%d")] = members
-        if end_ts is None or end_ts > after_ts:
-            fut_start = max(start_ts, after_ts)
-            cf_pools[fut_start.strftime("%Y-%m-%d")] = _future_members(members)
-        if end_ts is not None:
-            next_start = intervals[idx + 1][0] if idx + 1 < len(intervals) else None
-            if next_start is None or end_ts < next_start:
-                cf_pools[end_ts.strftime("%Y-%m-%d")] = []
+    if all(isinstance(k, str) and len(k) == 7 for k in orig_pools):
+        iso_month = pd.Timestamp(iso_sess).strftime("%Y-%m")
+        for period_key, raw_stocks in orig_pools.items():
+            members = list(raw_stocks)
+            cf_pools[period_key] = members if period_key <= iso_month else _future_members(members)
+    else:
+        after_ts = pd.Timestamp(iso_sess).normalize() + pd.Timedelta(days=1)
+        for idx, (start_ts, end_ts, raw_stocks) in enumerate(intervals):
+            members = list(raw_stocks)
+            if start_ts < after_ts:
+                cf_pools[start_ts.strftime("%Y-%m-%d")] = members
+            if end_ts is None or end_ts > after_ts:
+                fut_start = max(start_ts, after_ts)
+                cf_pools[fut_start.strftime("%Y-%m-%d")] = _future_members(members)
+            if end_ts is not None:
+                next_start = intervals[idx + 1][0] if idx + 1 < len(intervals) else None
+                if next_start is None or end_ts < next_start:
+                    cf_pools[end_ts.strftime("%Y-%m-%d")] = []
     factor.stock_pools_by_period = cf_pools
     try:
         yield True
