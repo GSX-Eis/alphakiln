@@ -460,7 +460,7 @@ def _select_out_of_pool_isolation_sessions(
     max_sessions: int = 2,
 ) -> list[str]:
     """Select up to max_sessions sessions containing both observed in-pool and out-of-pool rows."""
-    if grid is None or grid.empty or "session_id" not in grid.columns:
+    if max_sessions <= 0 or grid is None or grid.empty or "session_id" not in grid.columns:
         return []
     pool_mask = bar_bridge._pool_mask(factor, grid)
     obs = grid["observed"].astype(bool).to_numpy() if "observed" in grid.columns else np.ones(len(grid), dtype=bool)
@@ -487,13 +487,23 @@ def _select_out_of_pool_isolation_sessions(
                 ordered_prio.append(s)
                 if sess_idx[s] + 1 < len(all_sessions):
                     ordered_prio.append(all_sessions[sess_idx[s] + 1])
-    chosen = [s for s in dict.fromkeys(ordered_prio) if s in eligible][:max_sessions]
-    for s in eligible:
-        if len(chosen) >= max_sessions:
-            break
-        if s not in chosen:
-            chosen.append(s)
-    return chosen
+    eligible_set = set(eligible)
+    ordered_candidates = list(dict.fromkeys([*(s for s in ordered_prio if s in eligible_set), *eligible]))
+    # Prefer non-terminal sessions that have subsequent observed in-pool rows for instruments not masked on that session.
+    sess_inst = pd.DataFrame({"inst": grid["instrument_id"], "sess": sessions_col})
+    last_in_sess = sess_inst.loc[obs & pool_mask].groupby("inst", sort=False, observed=True)["sess"].max().to_dict()
+    masked_by_sess = sess_inst.loc[~pool_mask].groupby("sess", sort=False, observed=True)["inst"].agg(set).to_dict()
+    lag_capable: list[str] = []
+    fallback: list[str] = []
+    for s in ordered_candidates:
+        masked = masked_by_sess.get(s, set())
+        if any(last_s > s and inst not in masked for inst, last_s in last_in_sess.items()):
+            lag_capable.append(s)
+            if len(lag_capable) >= max_sessions:
+                return lag_capable
+        elif len(fallback) < max_sessions:
+            fallback.append(s)
+    return [*lag_capable, *fallback][:max_sessions]
 
 
 def _run_dynamic_pool_union_truncation(
@@ -565,6 +575,26 @@ def _run_dynamic_pool_isolation_probe(
             check_type="dynamic_pool_out_of_pool_isolation", reason="out_of_pool_section_contamination",
             rtol=rtol, atol=atol,
         )
+        if state["reason"] is not None:
+            break
+        # Check subsequent in-pool rows for lagged cross-sectional contamination, excluding instruments
+        # masked on iso_sess so legitimate I4 reentry rolling factors are not penalized.
+        masked_ids = set(grid.loc[sess_hit & ~pool_mask, "instrument_id"])
+        future_mask = (
+            sess_series.gt(iso_sess).to_numpy()
+            & pool_mask
+            & ~grid["instrument_id"].isin(masked_ids).to_numpy()
+        )
+        future_keys = grid.loc[future_mask, _BAR_KEYS]
+        if not future_keys.empty:
+            _record_compare(
+                state,
+                future_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
+                future_keys.merge(iso_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
+                keys=_BAR_KEYS, cutoff=pd.Timestamp(iso_sess),
+                check_type="dynamic_pool_out_of_pool_isolation", reason="out_of_pool_section_contamination",
+                rtol=rtol, atol=atol,
+            )
 
 
 def _find_dynamic_pool_boundary_cutoffs(
