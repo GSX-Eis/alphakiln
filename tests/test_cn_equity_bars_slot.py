@@ -2050,3 +2050,271 @@ def test_native_gate_pit_evidence(base_mini_db, tmp_path, capsys, policy):
         rows = gate["effective_pit_comparisons"]
         assert [row["cutoff"] for row in rows] == gate["pit_sample_cutoffs"]
         assert any(row["completed"] and row["valid_finite_count"] > 0 for row in rows)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3490 (CODE-P0-1-5MIN-HALT): 5min halted placeholder rows & I4/I7 safety
+# ---------------------------------------------------------------------------
+def _insert_5min_placeholder_day(
+    conn: duckdb.DuckDBPyConnection,
+    calendar,
+    instrument_id: str,
+    trade_day: date,
+    *,
+    factor: object = None,
+    paused: object = True,
+    pre_close: float = 10.5,
+    high_limit: float = 11.55,
+    low_limit: float = 9.45,
+    open_val: object = None,
+    high_val: object = None,
+    low_val: object = None,
+    close_val: object = None,
+    volume_val: object = None,
+    money_val: object = None,
+    is_complete: bool = False,
+) -> None:
+    for col in ('open', 'high', 'low', 'close', 'volume'):
+        conn.execute(f'ALTER TABLE main.market_bars_5min ALTER COLUMN {col} DROP NOT NULL')
+    grid = calendar.bar_grid('5min', trade_day.isoformat(), trade_day.isoformat())
+    rows = [
+        (
+            instrument_id, ts.to_pydatetime(), '5min',
+            open_val, high_val, low_val, close_val, volume_val,
+            'synthetic', 'v1', money_val, None, 0, 1, is_complete,
+        )
+        for ts in grid['timestamp_utc']
+    ]
+    conn.execute(
+        "DELETE FROM main.market_bars_5min WHERE instrument_id=? AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)=?",
+        [instrument_id, trade_day],
+    )
+    conn.executemany(
+        'INSERT INTO main.market_bars_5min('
+        'instrument_id, timestamp_utc, frequency, open, high, low, close, volume, '
+        'source, data_version, money, factor, n_source_bars, n_expected_bars, is_complete'
+        ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        rows,
+    )
+    conn.execute(
+        'UPDATE main.equity_adjustment_factors_1d SET factor=? WHERE instrument_id=? AND trade_date=?',
+        [factor, instrument_id, trade_day],
+    )
+    conn.execute(
+        'UPDATE main.equity_daily_limits_and_halt SET paused=?, pre_close=?, high_limit=?, low_limit=? '
+        'WHERE instrument_id=? AND trade_date=?',
+        [paused, pre_close, high_limit, low_limit, instrument_id, trade_day],
+    )
+
+
+@pytest.mark.parametrize('money_placeholder', [None, 0.0], ids=['money_null', 'money_zero'])
+def test_h1_5min_halted_placeholder_reads_cleanly_without_raw_price_leak(
+    base_mini_db: Path, base_calendar, tmp_path: Path, money_placeholder: object,
+) -> None:
+    db = _clone_db(base_mini_db, tmp_path / f'h1_5min_halt_{money_placeholder}.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        _insert_5min_placeholder_day(
+            conn, base_calendar, '000002.XSHE', date(2026, 1, 14),
+            factor=None, paused=True, pre_close=10.5, high_limit=11.55, low_limit=9.45,
+            money_val=money_placeholder, is_complete=False,
+        )
+
+    start, end = _utc_dt(date(2026, 1, 14), 0), _utc_dt(date(2026, 1, 14), 7)
+    with _open_ro(base_mini_db) as c_ref, _open_ro(db) as c_halt:
+        feed_ref = build_cn_equity_bars(c_ref, calendar=base_calendar).bar_feed
+        feed_halt = build_cn_equity_bars(c_halt, calendar=base_calendar).bar_feed
+
+        ref_sig = feed_ref.read_signal_bars(['000001.XSHE'], '5min', start_utc=start, end_utc=end, as_of_utc=end)
+        ref_exec = feed_ref.read_execution_bars(['000001.XSHE'], '5min', start_utc=start, end_utc=end)
+
+        sig = feed_halt.read_signal_bars(['000001.XSHE', '000002.XSHE'], '5min', start_utc=start, end_utc=end, as_of_utc=end)
+        exe = feed_halt.read_execution_bars(['000001.XSHE', '000002.XSHE'], '5min', start_utc=start, end_utc=end)
+        raw_sig = feed_halt.read_raw_signal_bars(['000001.XSHE', '000002.XSHE'], '5min', start_utc=start, end_utc=end, as_of_utc=end)
+        adj_sig = feed_halt.adjust_signal_bars(raw_sig, as_of_utc=end)
+
+    assert resolve_price_scale(sig) is PriceScale.BACKWARD_PIT
+    assert resolve_price_scale(adj_sig) is PriceScale.BACKWARD_PIT
+    assert resolve_price_scale(exe) is PriceScale.RAW
+
+    # Active stock 48 bars are exact; halted stock has 48 placeholder rows with NaN OHLCV and no raw leak in PIT mode.
+    act_sig = sig.loc[sig['instrument_id'].eq('000001.XSHE')].reset_index(drop=True)
+    act_exe = exe.loc[exe['instrument_id'].eq('000001.XSHE')].reset_index(drop=True)
+    assert len(act_sig) == 48 and len(act_exe) == 48
+    pd.testing.assert_frame_equal(act_sig, ref_sig)
+    pd.testing.assert_frame_equal(act_exe, ref_exec)
+    pd.testing.assert_frame_equal(sig, adj_sig)
+
+    for frame in (sig, adj_sig):
+        halted = frame.loc[frame['instrument_id'].eq('000002.XSHE')]
+        assert len(halted) == 48
+        assert halted[['open', 'high', 'low', 'close', 'volume', 'money', 'factor', 'pre_close', 'high_limit', 'low_limit']].isna().all().all()
+        assert halted['paused'].eq(1.0).all()
+        assert (~halted['is_complete']).all()
+
+    halted_exe = exe.loc[exe['instrument_id'].eq('000002.XSHE')]
+    assert len(halted_exe) == 48
+    assert halted_exe[['open', 'high', 'low', 'close', 'volume']].isna().all().all()
+    assert halted_exe['paused'].eq(1.0).all()
+
+
+@pytest.mark.parametrize(('case_id', 'overrides'), [
+    ('paused_with_close', {'close_val': 10.5}),
+    ('paused_with_open', {'open_val': 10.5}),
+    ('paused_with_volume', {'volume_val': 0.0}),
+    ('paused_with_money', {'money_val': 1000.0}),
+])
+def test_h2_halted_row_with_observed_bar_still_fails_closed(
+    base_mini_db: Path, base_calendar, tmp_path: Path, case_id: str, overrides: dict[str, object],
+) -> None:
+    db = _clone_db(base_mini_db, tmp_path / f'h2_{case_id}.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        _insert_5min_placeholder_day(
+            conn, base_calendar, '000002.XSHE', date(2026, 1, 14),
+            factor=None, paused=True, pre_close=10.5, high_limit=11.55, low_limit=9.45,
+            **overrides,
+        )
+    start, end = _utc_dt(date(2026, 1, 14), 0), _utc_dt(date(2026, 1, 14), 7)
+    with _open_ro(db) as conn:
+        feed = build_cn_equity_bars(conn, calendar=base_calendar).bar_feed
+        with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
+            feed.read_execution_bars(['000002.XSHE'], '5min', start_utc=start, end_utc=end)
+        with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
+            feed.read_signal_bars(['000002.XSHE'], '5min', start_utc=start, end_utc=end, as_of_utc=end)
+
+
+@pytest.mark.parametrize('paused_val', [False, None], ids=['paused_false', 'paused_null'])
+@pytest.mark.parametrize('bad_factor', [None, 0.0, -1.5, float('nan')], ids=['null', 'zero', 'neg', 'nan'])
+def test_h3_unpaused_pre_close_without_valid_factor_fails_closed(
+    base_mini_db: Path, base_calendar, tmp_path: Path, paused_val: object, bad_factor: object,
+) -> None:
+    db = _clone_db(base_mini_db, tmp_path / f'h3_{paused_val}_{bad_factor}.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        _insert_5min_placeholder_day(
+            conn, base_calendar, '000002.XSHE', date(2026, 1, 14),
+            factor=bad_factor, paused=paused_val, pre_close=10.5, high_limit=11.55, low_limit=9.45,
+        )
+    start, end = _utc_dt(date(2026, 1, 14), 0), _utc_dt(date(2026, 1, 14), 7)
+    with _open_ro(db) as conn:
+        feed = build_cn_equity_bars(conn, calendar=base_calendar).bar_feed
+        with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
+            feed.read_execution_bars(['000002.XSHE'], '5min', start_utc=start, end_utc=end)
+        with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
+            feed.read_signal_bars(['000002.XSHE'], '5min', start_utc=start, end_utc=end, as_of_utc=end)
+
+
+@pytest.fixture(scope='module')
+def h4_clean_and_halt_dbs(base_mini_db: Path, base_calendar, tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    # Active (2026-01-13) -> Halted placeholders with NULL factor (2026-01-14..15) -> Resumed active with 2x split (2026-01-16).
+    work = tmp_path_factory.mktemp('h4_5min_halt')
+    db_clean = _clone_db(
+        base_mini_db, work / 'h4_clean.duckdb',
+        ("UPDATE main.equity_adjustment_factors_1d SET factor=2.0 WHERE instrument_id='000002.XSHE' AND trade_date=DATE '2026-01-16'", []),
+        ("UPDATE main.market_bars_5min SET open=open*0.5, high=high*0.5, low=low*0.5, close=close*0.5, volume=volume*2.0 "
+         "WHERE instrument_id='000002.XSHE' AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)=DATE '2026-01-16'", []),
+    )
+    db_halt = _clone_db(db_clean, work / 'h4_halt.duckdb')
+    with duckdb.connect(str(db_halt)) as conn:
+        for d in (date(2026, 1, 14), date(2026, 1, 15)):
+            _insert_5min_placeholder_day(
+                conn, base_calendar, '000002.XSHE', d,
+                factor=None, paused=True, pre_close=12.0, high_limit=13.2, low_limit=10.8,
+            )
+    return db_clean, db_halt
+
+
+@pytest.mark.parametrize('scale_k', [0.05, 3.7, 50.0])
+def test_h4_i4_i7_5min_active_halt_resumed_continuity_and_scale_invariance(
+    h4_clean_and_halt_dbs: tuple[Path, Path], base_calendar, tmp_path: Path, scale_k: float,
+) -> None:
+    db_clean, db_halt = h4_clean_and_halt_dbs
+    db_scaled = _clone_db(
+        db_halt, tmp_path / f'h4_scaled_{scale_k}.duckdb',
+        ('UPDATE main.market_bars_5min SET open=open*?, high=high*?, low=low*?, close=close*?, volume=volume/?', [scale_k, scale_k, scale_k, scale_k, scale_k]),
+        ('UPDATE main.equity_daily_limits_and_halt SET pre_close=pre_close*?, high_limit=high_limit*?, low_limit=low_limit*?', [scale_k, scale_k, scale_k]),
+        ('UPDATE main.equity_adjustment_factors_1d SET factor=factor*4.25 WHERE factor IS NOT NULL', []),
+    )
+
+    start, end = _utc_dt(date(2026, 1, 13), 0), _utc_dt(date(2026, 1, 16), 7)
+    with _open_ro(db_clean) as c_clean, _open_ro(db_halt) as c_halt, _open_ro(db_scaled) as c_scaled:
+        f_clean = build_cn_equity_bars(c_clean, calendar=base_calendar).bar_feed
+        f_halt = build_cn_equity_bars(c_halt, calendar=base_calendar).bar_feed
+        f_scaled = build_cn_equity_bars(c_scaled, calendar=base_calendar).bar_feed
+
+        b_clean = f_clean.read_signal_bars(['000002.XSHE'], '5min', start_utc=start, end_utc=end, as_of_utc=end)
+        b_halt = f_halt.read_signal_bars(['000002.XSHE'], '5min', start_utc=start, end_utc=end, as_of_utc=end)
+        b_scaled = f_scaled.read_signal_bars(['000002.XSHE'], '5min', start_utc=start, end_utc=end, as_of_utc=end)
+        b_halt_adj = f_halt.adjust_signal_bars(
+            f_halt.read_raw_signal_bars(['000002.XSHE'], '5min', start_utc=start, end_utc=end, as_of_utc=end),
+            as_of_utc=end,
+        )
+
+    assert len(b_halt) == 4 * 48
+    pd.testing.assert_frame_equal(b_halt, b_halt_adj)
+
+    # I4: halted placeholder days stay NaN and do not contaminate active pre/post days.
+    active_days = {'2026-01-13', '2026-01-16'}
+    halt_days = {'2026-01-14', '2026-01-15'}
+    pd.testing.assert_frame_equal(
+        b_halt.loc[b_halt['session_id'].isin(active_days)].reset_index(drop=True),
+        b_clean.reset_index(drop=True),
+    )
+    for frame in (b_halt, b_scaled):
+        mid = frame.loc[frame['session_id'].isin(halt_days)]
+        assert len(mid) == 96
+        assert mid[['open', 'high', 'low', 'close', 'volume', 'money', 'factor', 'pre_close', 'high_limit', 'low_limit']].isna().all().all()
+
+    # I7: scale invariance on returns and money across active bars spanning the halt + split.
+    ret_halt = b_halt['close'].dropna().pct_change().dropna().to_numpy()
+    ret_scaled = b_scaled['close'].dropna().pct_change().dropna().to_numpy()
+    np.testing.assert_allclose(ret_halt, ret_scaled, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        b_halt.loc[b_halt['session_id'].isin(active_days), 'money'].to_numpy(),
+        b_scaled.loc[b_scaled['session_id'].isin(active_days), 'money'].to_numpy(),
+        rtol=1e-12, atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize('freq', ['1w', '1d'])
+def test_halt_placeholder_exemption_keeps_weekly_fail_closed(
+    base_mini_db: Path, base_calendar, tmp_path: Path, freq: str,
+) -> None:
+    inst = '000001.XSHE'
+    db = _clone_db(base_mini_db, tmp_path / f'weekly_halt_{freq}.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        for col in ('open', 'high', 'low', 'close', 'volume'):
+            conn.execute(f'ALTER TABLE market_bars_1d ALTER COLUMN {col} DROP NOT NULL')
+        conn.execute(
+            "UPDATE equity_adjustment_factors_1d SET factor=1 WHERE instrument_id=? "
+            "AND trade_date BETWEEN '2026-01-12' AND '2026-01-13'",
+            [inst],
+        )
+        conn.execute(
+            "UPDATE equity_adjustment_factors_1d SET factor=NULL WHERE instrument_id=? "
+            "AND trade_date='2026-01-14'",
+            [inst],
+        )
+        conn.execute(
+            "UPDATE equity_daily_limits_and_halt SET paused=TRUE, pre_close=10.5 "
+            "WHERE instrument_id=? AND trade_date='2026-01-14'",
+            [inst],
+        )
+        conn.execute(
+            "UPDATE market_bars_1d SET open=NULL, high=NULL, low=NULL, close=NULL, "
+            "volume=NULL, money=NULL, is_complete=FALSE WHERE instrument_id=? "
+            "AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)='2026-01-14'",
+            [inst],
+        )
+    start, end = _utc_dt(date(2026, 1, 12), 0), _utc_dt(date(2026, 1, 16), 7)
+    with _open_ro(db) as conn:
+        feed = build_cn_equity_bars(conn, calendar=base_calendar).bar_feed
+        with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
+            feed.read_signal_bars([inst], freq, start_utc=start, end_utc=end, as_of_utc=end)
+        if freq == '1d':
+            raw_1d_halt = pd.DataFrame({
+                'instrument_id': [inst], 'timestamp_utc': [pd.Timestamp('2026-01-14T07:00:00Z')],
+                'frequency': ['1d'], 'open': [np.nan], 'high': [np.nan], 'low': [np.nan],
+                'close': [np.nan], 'volume': [np.nan], 'money': [np.nan], 'factor': [np.nan],
+                'pre_close': [10.5], 'high_limit': [11.55], 'low_limit': [9.45], 'paused': [1.0],
+            })
+            with pytest.raises(ValueError, match='pit_factor_missing_or_invalid'):
+                feed.adjust_signal_bars(raw_1d_halt, as_of_utc=end)

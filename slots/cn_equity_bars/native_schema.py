@@ -77,16 +77,56 @@ def assert_unique_join_keys(conn: duckdb.DuckDBPyConnection, table: str, *, inst
         raise NativeSchemaError(NATIVE_JOIN_KEY_DUPLICATE, f'{table} invalid/duplicate key ({bad[0]!r}, {bad[1]}, n={bad[2]})')
 
 
-def validate_observed_factors(frame: pd.DataFrame) -> None:
+_CORE_BAR_COLS: tuple[str, ...] = ('open', 'high', 'low', 'close', 'volume')
+
+
+def invalid_factor_mask(series: pd.Series) -> pd.Series:
+    """Return True where adjustment factors are missing, boolean, non-finite, or non-positive."""
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return pd.Series(True, index=series.index, dtype=bool)
+    if pd.api.types.is_numeric_dtype(series.dtype):
+        vals = series.to_numpy(dtype=float, na_value=np.nan)
+        return pd.Series(~np.isfinite(vals) | (vals <= 0.0), index=series.index, dtype=bool)
+    valid_type = series.map(lambda v: not isinstance(v, (bool, np.bool_)))
+    vals = pd.to_numeric(series.where(valid_type), errors='coerce').to_numpy(dtype=float, na_value=np.nan)
+    return pd.Series(~valid_type.to_numpy(dtype=bool) | ~np.isfinite(vals) | (vals <= 0.0), index=series.index, dtype=bool)
+
+
+def _core_observed_mask(frame: pd.DataFrame) -> pd.Series:
+    bar_cols = [c for c in _CORE_BAR_COLS if c in frame.columns]
+    observed = frame[bar_cols].notna().any(axis=1) if bar_cols else pd.Series(False, index=frame.index, dtype=bool)
+    if 'money' in frame.columns:
+        money_raw = frame['money']
+        money_num = pd.to_numeric(money_raw, errors='coerce').to_numpy(dtype=float, na_value=np.nan)
+        observed = observed | (money_raw.notna() & pd.Series(~np.isfinite(money_num) | (money_num != 0.0), index=frame.index, dtype=bool))
+    return observed
+
+
+def halted_placeholder_mask(frame: pd.DataFrame) -> pd.Series:
+    """Return True for explicitly paused rows with NULL OHLCV and NULL/zero money."""
+    if frame.empty or 'paused' not in frame.columns or not any(c in frame.columns for c in _CORE_BAR_COLS):
+        return pd.Series(False, index=frame.index, dtype=bool)
+    paused = pd.to_numeric(frame['paused'], errors='coerce').to_numpy(dtype=float, na_value=np.nan)
+    is_halted = pd.Series(np.isfinite(paused) & (paused != 0.0), index=frame.index, dtype=bool)
+    return is_halted & ~_core_observed_mask(frame)
+
+
+def validate_observed_factors(frame: pd.DataFrame, *, allow_halted_placeholders: bool = False) -> None:
     if frame.empty:
         return
     if 'factor' not in frame.columns:
         raise NativeSchemaError(NATIVE_FACTOR_INVALID, 'factor column missing from joined bars')
-    price_cols = [c for c in ('open', 'high', 'low', 'close', 'volume', 'pre_close') if c in frame.columns]
-    observed = frame[price_cols].notna().any(axis=1) if price_cols else pd.Series(True, index=frame.index)
-    if 'money' in frame.columns:
-        observed = observed | (frame['money'].notna() & frame['money'].ne(0))
-    if observed.any() and (~np.isfinite(f := pd.to_numeric(frame.loc[observed, 'factor'], errors='coerce').to_numpy(dtype=float)) | (f <= 0.0)).any():
+    has_obs_cols = any(c in frame.columns for c in (*_CORE_BAR_COLS, 'pre_close', 'money'))
+    if not has_obs_cols:
+        observed = pd.Series(True, index=frame.index, dtype=bool)
+    else:
+        observed = _core_observed_mask(frame)
+        if 'pre_close' in frame.columns:
+            pre_close_obs = frame['pre_close'].notna()
+            if allow_halted_placeholders:
+                pre_close_obs = pre_close_obs & ~halted_placeholder_mask(frame)
+            observed = observed | pre_close_obs
+    if observed.any() and invalid_factor_mask(frame.loc[observed, 'factor']).any():
         raise NativeSchemaError(NATIVE_FACTOR_INVALID, 'Observed bars contain NULL/non-finite/non-positive factor')
 
 
