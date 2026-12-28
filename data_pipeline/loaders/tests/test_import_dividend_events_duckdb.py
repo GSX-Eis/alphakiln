@@ -1475,11 +1475,11 @@ def test_nere3536_later_cancel_preserves_future_cancel_only_fallback(db, conn, u
     pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
 
 
-def test_nere3547_canonical_bonus_type_python_duckdb_parity(conn):
-    """Spec-First CE-10c: Python canonical_bonus_type and DuckDB RE2 expression match bit-for-bit."""
+def test_nere3547_canonical_bonus_type_python_duckdb_parity(db, conn):
+    """Spec-First CE-10c & Leader SSOT ruling: full Unicode NFKC/whitespace parity across SQL and Python."""
     from utils.jq_ashare_local.dividend_history import (
-        _sql_canonical_bonus_type_expr,
         canonical_bonus_type,
+        dividend_timeline,
     )
 
     cases = [
@@ -1522,6 +1522,9 @@ def test_nere3547_canonical_bonus_type_python_duckdb_parity(conn):
         ("Q③分红", "三季度分红"),
         ("\u2003\u202f现金分红\u205f", None),
         ("＇cash＇", "'cash'"),
+        ("㍻", "平成"),
+        ("⑩", "10"),
+        ("ﬃ", "ffi"),
         ("三季度分红", "三季度分红"),
         ("第三季度权益分派", "三季度分红"),
         ("三季报分配", "三季度分红"),
@@ -1547,12 +1550,74 @@ def test_nere3547_canonical_bonus_type_python_duckdb_parity(conn):
         ("custom_unknown_label", "custom_unknown_label"),
         ("2023年2024年度分红", "2024年度分红"),
     ]
-    expr = _sql_canonical_bonus_type_expr()
-    for raw, expected in cases:
-        py_val = canonical_bonus_type(raw)
-        sql_val = conn.execute(f"SELECT {expr} FROM (SELECT ?::VARCHAR AS bonus_type)", [raw]).fetchone()[0]
-        assert py_val == expected, f"Python mismatch for {raw!r}: {py_val!r} != {expected!r}"
-        assert sql_val == py_val, f"DuckDB SQL mismatch for {raw!r}: {sql_val!r} != {py_val!r}"
+    rows = []
+    expected_by_stock = {}
+    for idx, (raw, expected) in enumerate(cases):
+        assert canonical_bonus_type(raw) == expected, f"Python mismatch for {raw!r}"
+        code = f"S{idx:03d}"
+        rows.append(dict(EVENT, stock_code=code, bonus_type=raw, source_record_id=1000 + idx))
+        expected_by_stock[code] = (raw, expected)
+    load(db, *rows)
+
+    res = read(conn, T1)
+    assert len(res.frame) == len(cases)
+    assert res.history_coverage == "recorded_versions"
+    for row_idx, rec in res.frame.iterrows():
+        raw_exp, canon_exp = expected_by_stock[rec["stock_code"]]
+        actual_raw = None if pd.isna(rec["bonus_type"]) else rec["bonus_type"]
+        actual_canon = None if pd.isna(res.resolved_bonus_types.iloc[row_idx]) else res.resolved_bonus_types.iloc[row_idx]
+        expected_stored = None if raw_exp is None or raw_exp == "" else raw_exp
+        assert actual_raw == expected_stored
+        assert actual_canon == canon_exp
+
+    # End-to-end multi-character NFKC slot merging ('㍻' -> '平成') with strict I1 prefix invariance.
+    nfkc_db = db.with_name("nfkc_multi_char_merge.duckdb")
+    base = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=date(2024, 3, 1),
+        shareholders_plan_pub_date=None, implementation_pub_date=None,
+        bonus_cancel_pub_date=None, a_ex_dividend_date=None,
+    )
+    prop = dict(base, bonus_type="㍻", bonus_amount_rmb=100.0, source_record_id=10)
+    impl = dict(
+        base, bonus_type="平成", implementation_pub_date=date(2024, 4, 1),
+        a_ex_dividend_date="2024-04-20", bonus_amount_rmb=100.0, source_record_id=11,
+    )
+    load(nfkc_db, prop)
+    with duckdb.connect(str(nfkc_db), read_only=True) as ro:
+        before = read(ro, date(2024, 3, 10))
+        assert before.history_coverage == "recorded_versions"
+        assert before.frame.bonus_type.tolist() == ["㍻"]
+        assert before.resolved_bonus_types.tolist() == ["平成"]
+    load(nfkc_db, impl)
+    with duckdb.connect(str(nfkc_db), read_only=True) as ro:
+        after_plan = read(ro, date(2024, 3, 10))
+        pd.testing.assert_frame_equal(before.frame, after_plan.frame, check_exact=True)
+        after_impl = read(ro, date(2024, 4, 25))
+        assert after_impl.history_coverage == "recorded_versions"
+        assert len(after_impl.frame) == 1
+        assert after_impl.frame.bonus_type.tolist() == ["平成"]
+        assert after_impl.resolved_bonus_types.tolist() == ["平成"]
+        # Read-only empty stock filter returns empty cleanly with zero state mutation.
+        empty_ro = dividend_timeline(ro, date(2024, 4, 25), stocks=[])
+        assert empty_ro.frame.empty
+
+    # Read-only degenerate boundaries: all-None canonical map ('现金分红'), all-NULL bonus_type, and empty table.
+    for tag, deg_rows in [
+        ("all-generic-none", [dict(base, bonus_type="现金分红", bonus_amount_rmb=10.0, source_record_id=20)]),
+        ("all-null-type", [dict(base, bonus_type=None, bonus_amount_rmb=10.0, source_record_id=21)]),
+    ]:
+        deg_db = db.with_name(f"ro_{tag}.duckdb")
+        load(deg_db, *deg_rows)
+        with duckdb.connect(str(deg_db), read_only=True) as ro:
+            deg_res = read(ro, date(2024, 3, 10))
+            assert deg_res.history_coverage == "recorded_versions"
+            assert deg_res.frame.bonus_amount_rmb.tolist() == [10.0]
+            assert deg_res.resolved_bonus_types.isna().all()
+    empty_db = db.with_name("ro_empty.duckdb")
+    with duckdb.connect(str(empty_db)) as wcon:
+        wcon.execute(get_table_ddl("dividend_events_history"))
+    with duckdb.connect(str(empty_db), read_only=True) as ro:
+        assert read(ro, date(2024, 3, 10)).frame.empty
 
 
 @pytest.mark.parametrize("proposal_type", ["2023年年度分红", "现金分红", None], ids=["annual-synonym", "generic-wildcard", "null-proposal"])

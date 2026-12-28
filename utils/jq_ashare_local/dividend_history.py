@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from functools import lru_cache
 from itertools import groupby
 import re
 from typing import Any
@@ -33,44 +32,10 @@ _BONUS_TYPE_BUCKETS: tuple[tuple[str, str], ...] = (
     (r"^(?:分红|现金分红|派息|现金派息|权益分派|利润分配|分红派息|现金分配|红利分配)$", ""),
 )
 _COMPILED_BONUS_TYPE_BUCKETS = tuple((re.compile(pat), canon) for pat, canon in _BONUS_TYPE_BUCKETS)
-_NFKC_TARGET_CHARS = frozenset(chr(c) for c in range(0x20, 0x7F)) | frozenset(
-    "年度报全中期半一第季三特别分红权益派利润配息现金"
-)
-_ASCII_SPACE_CHARS = frozenset("\t\n\x0b\x0c\r ")
-
-
-@lru_cache(maxsize=1)
-def _sql_nfkc_translation() -> tuple[str, str]:
-    """Build DuckDB translate() tables matching Python NFKC + Unicode whitespace on read."""
-    src_chars: list[str] = []
-    dst_chars: list[str] = []
-    for cp_range in (
-        range(0x0000, 0xD800),
-        range(0xE000, 0x10000),
-        range(0x1D400, 0x1D800),
-        range(0x1F100, 0x1F200),
-        range(0x2F800, 0x2FA20),
-    ):
-        for cp in cp_range:
-            ch = chr(cp)
-            if _SPACE_RE.match(ch):
-                if ch not in _ASCII_SPACE_CHARS:
-                    src_chars.append(ch)
-                    dst_chars.append(" ")
-                continue
-            norm = unicodedata.normalize("NFKC", ch)
-            if norm != ch and len(norm) == 1:
-                if _SPACE_RE.match(norm):
-                    src_chars.append(ch)
-                    dst_chars.append(" ")
-                elif norm in _NFKC_TARGET_CHARS:
-                    src_chars.append(ch)
-                    dst_chars.append(norm)
-    return "".join(src_chars).replace("'", "''"), "".join(dst_chars).replace("'", "''")
 
 
 def canonical_bonus_type(value: Any) -> str | None:
-    """Normalize read-side bonus_type (NFKC/space, leading year, controlled period buckets)."""
+    """Normalize read-side bonus_type (full Unicode NFKC/space, leading year, controlled period buckets)."""
     if value is None or pd.isna(value):
         return None
     text = _SPACE_RE.sub(" ", unicodedata.normalize("NFKC", str(value))).strip()
@@ -83,18 +48,6 @@ def canonical_bonus_type(value: Any) -> str | None:
         if pat.match(text):
             return canon or None
     return text or None
-
-
-def _sql_canonical_bonus_type_expr() -> str:
-    src, dst = _sql_nfkc_translation()
-    expr = (
-        f"trim(regexp_replace(translate(CAST(bonus_type AS VARCHAR), '{src}', '{dst}'), "
-        "'[[:space:]]+', ' ', 'g'))"
-    )
-    expr = f"regexp_replace({expr}, '{_LEADING_YEAR_PATTERN}', '\\1\\2\\3')"
-    for pat, canon in _BONUS_TYPE_BUCKETS:
-        expr = f"regexp_replace({expr}, '{pat}', '{canon}')"
-    return f"nullif({expr}, '')"
 
 
 def _bonus_types_compatible(slot_type: str | None, row_type: str | None) -> bool:
@@ -662,7 +615,7 @@ def dividend_timeline(
                     a_ex_dividend_date="DATE", dividend_ratio="DOUBLE", transfer_ratio="DOUBLE")
     extra = "".join(f", NULL::{dtype} AS {name}" for name, dtype in defaults.items() if name not in columns)
     clocks = ", ".join(_STAGE_FIELDS)
-    canon_type_expr = _sql_canonical_bonus_type_expr() if "bonus_type" in columns else "NULL::VARCHAR"
+    has_bonus_type = "bonus_type" in columns
     explicit_id_expr = (
         "nullif(trim(CAST(event_id AS VARCHAR)), '')"
         if "event_id" in columns else "NULL::VARCHAR"
@@ -694,11 +647,45 @@ def dividend_timeline(
         )
         zeroed_cancel = f"{zeroed_cancel_expr} ASC,\n                     "
 
-    params: list[Any] = [end_date]
     where = ""
+    base_params: list[Any] = []
     if stocks is not None:
         where = "WHERE stock_code IN (SELECT unnest(?))"
-        params.insert(0, stocks)
+        base_params.append(stocks)
+
+    if has_bonus_type:
+        distinct_rows = connection.execute(
+            f"SELECT DISTINCT CAST(bonus_type AS VARCHAR) FROM {source} {where}",
+            base_params,
+        ).fetchall()
+        distinct_raw = list(dict.fromkeys(r[0] for r in distinct_rows if r[0] is not None))
+        canon_vals = [canonical_bonus_type(v) for v in distinct_raw]
+        params: list[Any] = [*base_params, distinct_raw, canon_vals, end_date]
+        raw_cte = f"""
+        WITH _filtered AS (
+            SELECT * FROM {source} {where}
+        ), _canon_map AS (
+            SELECT unnest(?::VARCHAR[]) AS _raw_bt,
+                   unnest(?::VARCHAR[]) AS _canon_bt
+        ), raw AS (
+            SELECT _filtered.*{extra},
+                   row_number() OVER () AS _snapshot_row,
+                   _canon_map._canon_bt AS _canon_bonus_type,
+                   {explicit_id_expr} AS _explicit_event_id
+            FROM _filtered
+            LEFT JOIN _canon_map
+                   ON CAST(_filtered.bonus_type AS VARCHAR) = _canon_map._raw_bt
+        )"""
+    else:
+        params = [*base_params, end_date]
+        raw_cte = f"""
+        WITH raw AS (
+            SELECT *{extra},
+                   row_number() OVER () AS _snapshot_row,
+                   NULL::VARCHAR AS _canon_bonus_type,
+                   {explicit_id_expr} AS _explicit_event_id
+            FROM {source} {where}
+        )"""
     # Resolve repeated clocks per bucket and visible proposal anchors before causal slot matching.
     # Enforce acyclic 4-tier priority C0 (standalone uncancelled) > C1 (combined uncancelled)
     # > C2 (standalone future-cancel) > C3 (combined future-cancel) across QUALIFY, ORDER BY, and _tie_key.
@@ -758,14 +745,7 @@ def dividend_timeline(
                      version_key DESC
         ) = 1
     """
-    staged = connection.execute(f"""
-        WITH raw AS (
-            SELECT *{extra},
-                   row_number() OVER () AS _snapshot_row,
-                   {canon_type_expr} AS _canon_bonus_type,
-                   {explicit_id_expr} AS _explicit_event_id
-            FROM {source} {where}
-        ), stages AS (
+    staged = connection.execute(f"""{raw_cte}, stages AS (
             SELECT *,
                    coalesce(_canon_bonus_type, '__UNSPECIFIED__') AS _event_bucket,
                    greatest({clocks}) AS last_pub, unnest([{clocks}]) AS effective_pub_date,
