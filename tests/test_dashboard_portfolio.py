@@ -902,3 +902,54 @@ def test_nere3171_c1_dashboard_rejects_retired_v1_execution_record(tmp_path: Pat
     assert resp.status_code == 422
     assert "execution_record.v1 is retired" in resp.json()["detail"]
     assert "execution_record.v2" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize(("meta", "expect_valid"), [
+    ({"frequency": "1h", "calendar_id": "W_MON", "periods_per_year": 365.0 / 7.0 * 4.0}, True),
+    ({"frequency": "1h", "calendar_id": "XSHG", "periods_per_year": 252.0}, False),
+    ({"frequency": "1h", "calendar_id": "XSHG", "periods_per_year": 365.0 / 7.0 * 4.0}, False),
+    ({"frequency": "1h", "calendar_id": "SHFE_AG", "periods_per_year": 250.0}, False),
+    ({"frequency": "1h", "calendar_id": "CN_FUTURES", "periods_per_year": 250.0}, False),
+    ({"frequency": "1h", "calendar_id": "CMEGlobex_Equity", "periods_per_year": 250.0}, False),
+    ({"frequency": "1h", "periods_per_year": 252.0}, False),
+    ({"frequency": "1h", "periods_per_year": 365.0 / 7.0 * 4.0}, False),
+    ({"frequency": "1h", "calendar_id": "W_MON", "periods_per_year": 252.0}, False),
+    ({"frequency": "1h", "calendar_id": "W_MON", "periods_per_year": 365.0}, False),
+])
+def test_nere3502_sparse_custom_intraday_periods_per_year(
+    tmp_path: Path, meta: dict[str, object], expect_valid: bool,
+) -> None:
+    """NERE-3502 CB-6 / R1 P1-2 (I2/I5): allow sparse custom-calendar intraday ppy <= 366 while blocking standard calendars."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from utils.session_calendar import SessionCalendar
+
+    w_mon = SessionCalendar("W_MON", "2025-01-01", "2025-12-31", custom_sessions={
+        "timezone": "UTC", "weekdays": [0],
+        "segments": [{"open": "09:00", "close": "13:00", "open_day_offset": 0, "close_day_offset": 0}],
+    })
+    provider_ppy = float(SlotDataProvider(frequency="1h").annualization_spec(calendar=w_mon)[2])
+    assert provider_ppy == pytest.approx(365.0 / 7.0 * 4.0)
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    rets = np.array([0.002, -0.001, 0.003, 0.001], dtype=np.float64)
+    timestamps = ["2025-01-06T09:00:00Z", "2025-01-06T10:00:00Z", "2025-01-06T11:00:00Z", "2025-01-06T12:00:00Z"]
+    (run_dir / "returns.csv").write_text(
+        "\n".join(["date,net_return"] + [f"{t},{r}" for t, r in zip(timestamps, rets)]) + "\n",
+        encoding="utf-8",
+    )
+    payload_meta = dict(meta)
+    if expect_valid:
+        payload_meta["periods_per_year"] = provider_ppy
+    (run_dir / "summary.json").write_text(json.dumps(payload_meta), encoding="utf-8")
+
+    kpis = pa.build_backtest_detail_payload(tmp_path, "run")["kpis"]
+    if expect_valid:
+        exp_sharpe = (float(np.mean(rets)) / float(np.std(rets, ddof=1))) * math.sqrt(provider_ppy)
+        exp_ann = float(np.prod(1.0 + rets)) ** (provider_ppy / len(rets)) - 1.0
+        assert kpis["sharpe"] == pytest.approx(exp_sharpe, rel=0, abs=1e-12)
+        assert kpis["annual_return"] == pytest.approx(exp_ann, rel=0, abs=1e-12)
+        assert kpis["annualization_basis"] == "explicit:periods_per_year"
+    else:
+        assert kpis["sharpe"] is None and kpis["annual_return"] is None
+        assert kpis["annualization_basis"] == "frequency_mismatch:explicit_periods_per_year_daily_on_intraday"

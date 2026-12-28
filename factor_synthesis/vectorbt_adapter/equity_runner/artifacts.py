@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -25,6 +26,7 @@ from utils.contracts.execution_result import RATIO_KEYS, comparable_ratio, ratio
 from utils.contracts.execution_record import (
     BackendId,
     ExecutionRecordError,
+    RECORD_METADATA_FILENAME,
     TABLE_SCHEMAS,
     empty_cashflows_table,
     read_execution_record,
@@ -1153,43 +1155,91 @@ def write_execution_record_artifact(
         if record_dir.is_symlink():
             raise ExecutionRecordError(f"record_dir: invalid directory ({record_dir})")
 
-    def _load_matching_record() -> Optional[Any]:
-        if not (record_dir.is_dir() and not record_dir.is_symlink()):
-            return None
-        existing = read_execution_record(record_dir)
+    def _ppy_matches(existing_ppy: Optional[float], target_ppy: Optional[float]) -> bool:
+        if existing_ppy is None or target_ppy is None:
+            return existing_ppy is target_ppy
+        return math.isclose(float(existing_ppy), float(target_ppy), rel_tol=1e-9, abs_tol=1e-9)
+
+    def _refresh_record_metadata(target_dir: Path) -> Any:
+        if record_ppy is not None and (not math.isfinite(record_ppy) or record_ppy <= 0.0):
+            raise ExecutionRecordError(f"record_dir: invalid periods_per_year ({record_ppy!r})")
+        meta_path = target_dir / RECORD_METADATA_FILENAME
+        if meta_path.is_symlink() or not meta_path.is_file():
+            raise ExecutionRecordError(f"record_dir: invalid metadata file ({meta_path})")
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        if record_ppy is None:
+            payload.pop("periods_per_year", None)
+        else:
+            payload["periods_per_year"] = float(record_ppy)
+        if cal.calendar_id is not None and payload.get("calendar_id") is None:
+            payload["calendar_id"] = cal.calendar_id
+        fd, tmp_name = tempfile.mkstemp(prefix=".record_meta_tmp_", suffix=".json", dir=target_dir)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n")
+            os.replace(tmp_path, meta_path)
+        except (OSError, TypeError, ValueError):
+            with suppress(OSError):
+                tmp_path.unlink()
+            raise
+        return read_execution_record(target_dir)
+
+    def _load_matching_record(target_dir: Path, *, allow_ppy_refresh: bool) -> Tuple[Optional[Any], bool]:
+        if not (target_dir.is_dir() and not target_dir.is_symlink()):
+            return None, False
+        existing = read_execution_record(target_dir)
         m = existing.metadata
         existing_key = _compute_record_key(
             m.bundle_hash, m.signal_file_sha256, m.snapshot_manifest_sha256,
             m.backend_config_sha256, m.backend_id.value, m.backend_version,
             existing.fills, existing.daily_positions, existing.equity, existing.costs, existing.cashflows,
         )
-        return existing if existing_key == record_key else None
+        if existing_key != record_key:
+            return None, False
+        if _ppy_matches(m.periods_per_year, record_ppy):
+            return existing, True
+        if allow_ppy_refresh:
+            return _refresh_record_metadata(target_dir), True
+        return None, True
 
-    if os.path.lexists(record_dir):
-        if (record := _load_matching_record()) is None:
-            raise ExecutionRecordError(f"record_dir: content key collision or invalid path ({record_dir})")
-        written_dir = record_dir
-    else:
+    def _publish_or_load(target_dir: Path, *, allow_ppy_refresh: bool) -> Tuple[Optional[Path], Optional[Any], bool]:
+        if os.path.lexists(target_dir):
+            rec, matched = _load_matching_record(target_dir, allow_ppy_refresh=allow_ppy_refresh)
+            return target_dir, rec, matched
         try:
-            written_dir = write_execution_record(
-                record_dir, fills=fills_table, daily_positions=positions_table,
+            w_dir = write_execution_record(
+                target_dir, fills=fills_table, daily_positions=positions_table,
                 equity=equity_table, costs=costs_table, cashflows=cashflows_table,
                 bundle_hash=bundle_hash, signal_file_sha256=signal_sha,
                 snapshot_manifest_sha256=snapshot_sha, backend_id=BackendId.VECTORBT_NATIVE,
                 backend_version=backend_version, backend_config_sha256=backend_cfg_sha,
                 periods_per_year=record_ppy, calendar_id=cal.calendar_id,
             )
-            record = read_execution_record(written_dir)
+            return w_dir, read_execution_record(w_dir), True
         except (ExecutionRecordError, OSError):
-            record = None
-            if os.path.lexists(record_dir):
+            rec, matched = None, False
+            if os.path.lexists(target_dir):
                 try:
-                    record = _load_matching_record()
+                    rec, matched = _load_matching_record(target_dir, allow_ppy_refresh=allow_ppy_refresh)
                 except (OSError, ValueError):
-                    record = None
-            if record is None:
-                raise
-            written_dir = record_dir
+                    rec, matched = None, False
+            if rec is not None or (matched and not allow_ppy_refresh):
+                return target_dir, rec, matched
+            raise
+
+    if output_record_dir is None:
+        written_dir, record, content_matched = _publish_or_load(record_dir, allow_ppy_refresh=False)
+        if record is None and content_matched:
+            ppy_token = "none" if record_ppy is None else f"{float(record_ppy):.12g}"
+            record_dir = trial_root / f"{record_key[:16]}_{_json_sha256([record_key, ppy_token])[:8]}"
+            written_dir, record, _ = _publish_or_load(record_dir, allow_ppy_refresh=False)
+        if record is None:
+            raise ExecutionRecordError(f"record_dir: content key collision or invalid path ({record_dir})")
+    else:
+        written_dir, record, _ = _publish_or_load(record_dir, allow_ppy_refresh=True)
+        if record is None:
+            raise ExecutionRecordError(f"record_dir: content key collision or invalid path ({record_dir})")
     metrics = compute_record_metrics(
         record, book=init_cash, capital_base=init_cash,
         session_calendar=cal, bar_frequency=None if fill_timestamp_lookup is not None else bar_freq,

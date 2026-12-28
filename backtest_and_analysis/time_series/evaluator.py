@@ -461,9 +461,16 @@ def _portfolio_annual_trading_days(
     from utils.time_axis import Frequency
 
     parsed = Frequency.parse(frequency)
-    eff_freq: str | Frequency = parsed if parsed.is_valid else '1d'
-    if not parsed.is_valid and Frequency.contract_duration(frequency) >= pd.Timedelta(days=1):
+    if parsed.kind == 'month':
         raise ValueError(f'Unsupported frequency for portfolio annualization: {frequency!r}')
+    if parsed.is_valid:
+        eff_freq: str | Frequency = parsed
+    else:
+        try:
+            Frequency.contract_duration(frequency)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f'Unsupported frequency for portfolio annualization: {frequency!r}') from exc
+        eff_freq = '1d'
     if None in calendars:
         return calendar_annual_periods(calendars[None], eff_freq)
     bases = {calendar_annual_periods(calendars.get(asset), eff_freq) for asset in assets}
