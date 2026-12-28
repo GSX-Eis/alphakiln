@@ -383,11 +383,13 @@ _SQL_SCOPE_TOKEN = re.compile(
     r'QUALIFY|WINDOW|UNION|EXCEPT|INTERSECT|FETCH)\b', re.I,
 )
 _BY_PREFIX_RE = re.compile(r"\s*BY\b", re.I)
-_OVER_WIN_RE = re.compile(r'\bOVER\s+"?([A-Za-z_][A-Za-z0-9_]*)"?(?!\s*\()', re.I)
-_OVER_WIN_INHERIT_RE = re.compile(r'\bOVER\s*\(\s*"?([A-Za-z_][A-Za-z0-9_]*)"?(?=\s|\))', re.I)
+_OVER_WIN_RE = re.compile(r'\bOVER\s+(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))(?!\s*\()', re.I)
+_OVER_WIN_INHERIT_RE = re.compile(r'\bOVER\s*\(\s*(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))(?=\s|\))', re.I)
 _STAR_HEAD_RE = re.compile(r'^(?:((?:"?[A-Za-z_][A-Za-z0-9_]*"?\.){1,3}))?\*(?:\s+(.*))?$', re.S)
-_WINDOW_DEF_RE = re.compile(r'^"?([A-Za-z_][A-Za-z0-9_]*)"?\s+AS\s*\(', re.I)
-_WINDOW_BASE_RE = re.compile(r'^"?([A-Za-z_][A-Za-z0-9_]*)"?(?=\s|$)')
+_EXCLUDE_COL_RE = re.compile(r'(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)){0,3}')
+_EXPLICIT_ALIAS_Q_RE = re.compile(r'\s+AS\s+(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))\s*$', re.I)
+_WINDOW_DEF_RE = re.compile(r'^(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))\s+AS\s*\(', re.I)
+_WINDOW_BASE_RE = re.compile(r'^(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))(?=\s|$)')
 _LAMBDA_FUNCTIONS = frozenset({
     "apply", "array_apply", "array_filter", "array_reduce", "array_transform",
     "filter", "list_apply", "list_filter", "list_reduce", "list_transform", "reduce",
@@ -395,6 +397,11 @@ _LAMBDA_FUNCTIONS = frozenset({
 _CALL_OPEN_RE = re.compile(r'"(?:""|[^"])*"|\b([A-Za-z_][A-Za-z0-9_]*)\s*\(')
 _SQL_ARROW_TOKEN = re.compile(r'"(?:""|[^"])*"|[()]|->>?')
 _LAMBDA_KW_RE = re.compile(r"^LAMBDA\s+([^:]+?)\s*:(?!:)(.+)$", re.I | re.S)
+_LAMBDA_CHAIN_RE = re.compile(
+    r'(?<![A-Za-z0-9_"])(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))'
+    r'(?:\s*\.\s*(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*))*'
+    r'(?![A-Za-z0-9_"])(?!\s*(?:\(|\.))'
+)
 _CTE_NON_IDENT_KW = _SQL_KW - {"DATE"}
 
 
@@ -713,7 +720,21 @@ def _strip_distinct_prefix(select_clause: str) -> tuple[str, str] | None:
     return "", rest
 
 
-def _parse_star_modifiers(item: str) -> tuple[str | None, tuple[str, ...], tuple[tuple[str, str], ...], bool] | None:
+def _parse_exclude_col(raw: str) -> tuple[str | None, str] | None:
+    parts = [p.strip() for p in raw.strip().split(".")]
+    if not 1 <= len(parts) <= 4:
+        return None
+    idents: list[str] = []
+    for p in parts:
+        quoted = len(p) >= 2 and p[0] == '"' and p[-1] == '"'
+        ident = p[1:-1] if quoted else p
+        if not _IDENT_RE.fullmatch(ident) or (not quoted and ident.upper() in _CTE_NON_IDENT_KW):
+            return None
+        idents.append(ident)
+    return (".".join(idents[:-1]) if len(idents) > 1 else None), idents[-1]
+
+
+def _parse_star_modifiers(item: str) -> tuple[str | None, tuple[tuple[str | None, str], ...], tuple[tuple[str, str], ...], bool] | None:
     if not (m := _STAR_HEAD_RE.match(item.strip())):
         return None
     qual, tail = (m[1][:-1] if m[1] else None), (m[2] or "").strip()
@@ -725,12 +746,16 @@ def _parse_star_modifiers(item: str) -> tuple[str | None, tuple[str, ...], tuple
         if pos < n and tail[pos] == "(":
             if (end := _find_matching_paren(tail, pos)) is None or not (raw := _split_top_level_commas(tail[pos + 1 : end])) or any(not c for c in raw):
                 return qual, (), (), False
-            excluded, pos = [c.strip().strip('"') for c in raw], end + 1
-        elif m_col := re.match(r'"?([A-Za-z_][A-Za-z0-9_]*)"?', tail[pos:]):
-            excluded, pos = [m_col[1]], pos + m_col.end()
+            raw_cols, pos = raw, end + 1
+        elif m_col := _EXCLUDE_COL_RE.match(tail, pos):
+            raw_cols, pos = [m_col[0]], m_col.end()
         else:
             return qual, (), (), False
-        if any(not _IDENT_RE.fullmatch(c) or c.upper() in _SQL_KW for c in excluded) or len({c.lower() for c in excluded}) != len(excluded):
+        for rc in raw_cols:
+            if (parsed := _parse_exclude_col(rc)) is None:
+                return qual, (), (), False
+            excluded.append(parsed)
+        if len({(q.lower() if q else None, c.lower()) for q, c in excluded}) != len(excluded):
             return qual, (), (), False
         pos = n - len(tail[pos:].lstrip())
     if m_rep := re.match(r"REPLACE\b\s*", tail[pos:], re.I):
@@ -744,9 +769,12 @@ def _parse_star_modifiers(item: str) -> tuple[str | None, tuple[str, ...], tuple
         if not entries or any(not e for e in entries):
             return qual, (), (), False
         for entry in entries:
-            if not (m_as := _EXPLICIT_ALIAS_RE.search(entry)) or not (ep := entry[:m_as.start()].strip()) or m_as[1].upper() in _SQL_KW:
+            if not (m_as := _EXPLICIT_ALIAS_Q_RE.search(entry)) or not (ep := entry[:m_as.start()].strip()):
                 return qual, (), (), False
-            replacements.append((ep, m_as[1]))
+            target_col = m_as[1] or m_as[2]
+            if m_as[1] is None and target_col.upper() in _CTE_NON_IDENT_KW:
+                return qual, (), (), False
+            replacements.append((ep, target_col))
         if len({c.lower() for _, c in replacements}) != len(replacements):
             return qual, (), (), False
         pos = n - len(tail[pos:].lstrip())
@@ -761,21 +789,47 @@ def _resolve_star_source(qual: str | None, sources: dict[str, _Projection | froz
     return tgt if tgt in sources else None
 
 
-def _project_star(qual: str | None, excluded: tuple[str, ...], sources: dict[str, _Projection | frozenset[str]], aliases: dict[str, str], table_by_lower: dict[str, str]) -> list[str | None | _UnorderedSpan] | None:
-    if (source := _resolve_star_source(qual, sources, aliases, table_by_lower)) is None:
+def _project_star(
+    qual: str | None,
+    excluded: tuple[tuple[str | None, str], ...],
+    sources: dict[str, _Projection | frozenset[str]],
+    aliases: dict[str, str],
+    table_by_lower: dict[str, str],
+    table_refs: list[str] | None = None,
+    join_merges: dict[str, int] | None = None,
+) -> list[str | None | _UnorderedSpan] | None:
+    def _proj_one(src_name: str) -> list[str | None | _UnorderedSpan]:
+        ex = {ec.lower() for eq, ec in excluded if eq is None or _resolve_star_source(eq, sources, aliases, table_by_lower) == src_name}
+        cols = sources[src_name]
+        if not isinstance(cols, _Projection):
+            lowered = frozenset(c.lower() for c in cols) - ex
+            return [_UnorderedSpan(len(lowered), lowered)] if lowered else []
+        out: list[str | None | _UnorderedSpan] = []
+        for s in cols.slots:
+            if isinstance(s, _UnorderedSpan):
+                if (w := s.width - len(s.candidates & ex)) > 0:
+                    out.append(_UnorderedSpan(w, s.candidates - ex))
+            elif s is None or s.lower() not in ex:
+                out.append(s)
+        return out
+
+    if qual is not None:
+        return None if (source := _resolve_star_source(qual, sources, aliases, table_by_lower)) is None else _proj_one(source)
+    refs = table_refs if table_refs is not None else list(sources)
+    if not refs or any(t not in sources for t in refs):
         return None
-    cols, ex = sources[source], {c.lower() for c in excluded}
-    if not isinstance(cols, _Projection):
-        lowered = frozenset(c.lower() for c in cols) - ex
-        return [_UnorderedSpan(len(lowered), lowered)] if lowered else []
-    out: list[str | None | _UnorderedSpan] = []
-    for s in cols.slots:
-        if isinstance(s, _UnorderedSpan):
-            if (w := s.width - len(s.candidates & ex)) > 0:
-                out.append(_UnorderedSpan(w, s.candidates - ex))
-        elif s is None or s.lower() not in ex:
-            out.append(s)
-    return out
+    if len(refs) == 1:
+        return _proj_one(refs[0])
+    per_tbl = [_proj_one(t) for t in refs]
+    all_slots = [s for slots in per_tbl for s in slots]
+    unnamed = [None for s in all_slots if s is None]
+    total_w = sum(s.width if isinstance(s, _UnorderedSpan) else 1 for s in all_slots if s is not None)
+    for mcol, mcnt in (join_merges or {}).items():
+        occ = sum(any(mcol in (s.candidates if isinstance(s, _UnorderedSpan) else ((s.lower(),) if s is not None else ())) for s in slots) for slots in per_tbl)
+        if occ > 1:
+            total_w -= min(mcnt, occ - 1)
+    cands = frozenset(c for s in all_slots for c in (s.candidates if isinstance(s, _UnorderedSpan) else ((s.lower(),) if s is not None else ())))
+    return [*unnamed, *([_UnorderedSpan(total_w, cands)] if total_w > 0 else [])]
 
 
 def _parse_window_clauses(window_slices: list[str]) -> tuple[dict[str, str], bool]:
@@ -784,12 +838,15 @@ def _parse_window_clauses(window_slices: list[str]) -> tuple[dict[str, str], boo
         if not (defs := _split_top_level_commas(w_slice)) or any(not d for d in defs):
             return {}, False
         for d in defs:
-            if not (m := _WINDOW_DEF_RE.match(d)) or (wn := m[1].lower()).upper() in _SQL_KW or wn in seen or (end := _find_matching_paren(d, m.end() - 1)) is None or d[end + 1:].strip():
+            if not (m := _WINDOW_DEF_RE.match(d)):
+                return {}, False
+            wn = (m[1] or m[2]).lower()
+            if (m[1] is None and wn.upper() in _SQL_KW) or wn in seen or (end := _find_matching_paren(d, m.end() - 1)) is None or d[end + 1:].strip():
                 return {}, False
             seen.add(wn); raw_defs.append((wn, d[m.end():end].strip()))
     for wn, body in raw_defs:
-        if (mb := _WINDOW_BASE_RE.match(body)) and mb[1].upper() not in _SQL_KW:
-            if (base := mb[1].lower()) not in seen or base == wn:
+        if (mb := _WINDOW_BASE_RE.match(body)) and (mb[1] is not None or mb[2].upper() not in _SQL_KW):
+            if (base := (mb[1] or mb[2]).lower()) not in seen or base == wn:
                 return {}, False
             bases[wn], windows[wn] = base, body[mb.end():].strip()
         else:
@@ -810,12 +867,22 @@ def _strip_duckdb_lambdas(sql: str) -> str:
     def _parse_params(raw: str) -> tuple[str, ...] | None:
         s = raw.strip()
         s = s[1:-1].strip() if s.startswith("(") and s.endswith(")") and _find_matching_paren(s, 0) == len(s) - 1 else s
-        parts = [p.strip().strip('"') for p in s.split(",")]
-        return tuple(parts) if parts and all(_IDENT_RE.fullmatch(p) and p.upper() not in _SQL_KW for p in parts) else None
+        out: list[str] = []
+        for raw_p in s.split(","):
+            p = raw_p.strip()
+            quoted = len(p) >= 2 and p[0] == '"' and p[-1] == '"'
+            ident = p[1:-1] if quoted else p
+            if not _IDENT_RE.fullmatch(ident) or (not quoted and ident.upper() in _SQL_KW):
+                return None
+            out.append(ident)
+        return tuple(out) if out else None
 
     def _replace(body: str, params: tuple[str, ...]) -> str:
-        alts = "|".join(re.escape(p) for p in sorted({p.lower() for p in params}, key=len, reverse=True))
-        return re.sub(rf'(?<![A-Za-z0-9_."])(?:"(?:{alts})"|\b(?:{alts})\b)(?:\."?[A-Za-z_][A-Za-z0-9_]*"?)*(?![A-Za-z0-9_".])(?!\s*\()', "NULL", body, flags=re.I)
+        pset = {p.lower() for p in params}
+        return _LAMBDA_CHAIN_RE.sub(
+            lambda m: "NULL" if (tok := (m[1] or m[2]).lower()) in pset and (m[1] is not None or tok.upper() not in _SQL_KW) else m[0],
+            body,
+        )
 
     def _strip_arg(arg: str, *, allow_arrow: bool) -> str:
         if not (s := _unwrap_sql_parens(arg)):
@@ -850,6 +917,7 @@ def _strip_duckdb_lambdas(sql: str) -> str:
 
 def _cte_output_columns(
     query: str, sources: dict[str, _Projection | frozenset[str]], aliases: dict[str, str], table_by_lower: dict[str, str],
+    table_refs: list[str] | None = None, join_merges: dict[str, int] | None = None,
 ) -> _Projection | None:
     select_clauses = _split_select_clauses(query).get("SELECT")
     if not select_clauses or (stripped := _strip_distinct_prefix(select_clauses[0])) is None:
@@ -862,7 +930,7 @@ def _cte_output_columns(
         if not item.strip():
             return None
         if (star := _parse_star_modifiers(item)) is not None:
-            if not star[3] or (projected := _project_star(star[0], star[1], sources, aliases, table_by_lower)) is None:
+            if not star[3] or (projected := _project_star(star[0], star[1], sources, aliases, table_by_lower, table_refs, join_merges)) is None:
                 return None
             slots.extend(projected)
             continue
@@ -967,7 +1035,7 @@ def _parse_static_sql(
 
     def _collect_bare(text: str, excluded_names: set[str], *, allow_bare_date: bool = False) -> None:
         if window_names:
-            text = _OVER_WIN_INHERIT_RE.sub(lambda m: "OVER (" if m[1].lower() in window_names else m[0], _OVER_WIN_RE.sub(lambda m: "OVER " if m[1].lower() in window_names else m[0], text))
+            text = _OVER_WIN_INHERIT_RE.sub(lambda m: "OVER (" if (m[1] or m[2]).lower() in window_names else m[0], _OVER_WIN_RE.sub(lambda m: "OVER " if (m[1] or m[2]).lower() in window_names else m[0], text))
         stripped = _QUAL_COL_CHAIN_RE.sub(" ", _QUAL_STAR_RE.sub(" ", text)).strip()
         if stripped and stripped != "*":
             bare_cols.extend(
@@ -1147,25 +1215,37 @@ def _contains_connection(
     self_conn_attrs: set[str] | frozenset[str] = frozenset(), self_conn_derived: set[str] | frozenset[str] = frozenset(),
     consts: dict[str, Any] | None = None,
 ) -> bool:
-    def rec(node: ast.AST | None) -> bool:
+    def rec(node: ast.AST | None, shadowed: frozenset[str] = frozenset()) -> bool:
         if node is None:
             return False
-        if _is_connection(node, connections, self_conn_attrs, consts) or (isinstance(node, ast.Name) and node.id in conn_derived) or (
-            isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self" and node.attr in self_conn_derived
+        if isinstance(node, ast.Name):
+            return node.id not in shadowed and (node.id in connections or node.id in conn_derived)
+        if ("self" not in shadowed and _is_connection(node, connections - shadowed, self_conn_attrs, consts)) or (
+            "self" not in shadowed and isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self" and node.attr in self_conn_derived
         ):
             return True
         if isinstance(node, (ast.Attribute, ast.Subscript, ast.Starred, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
-            return rec(node.value)
+            return rec(node.value, shadowed)
         if isinstance(node, (ast.BoolOp, ast.List, ast.Tuple, ast.Set)):
-            return any(rec(x) for x in (node.values if isinstance(node, ast.BoolOp) else node.elts))
+            return any(rec(x, shadowed) for x in (node.values if isinstance(node, ast.BoolOp) else node.elts))
         if isinstance(node, (ast.IfExp, ast.BinOp)):
-            return rec(node.body if isinstance(node, ast.IfExp) else node.left) or rec(node.orelse if isinstance(node, ast.IfExp) else node.right)
+            return rec(node.body if isinstance(node, ast.IfExp) else node.left, shadowed) or rec(node.orelse if isinstance(node, ast.IfExp) else node.right, shadowed)
         if isinstance(node, ast.Dict):
-            return any(rec(x) for x in (*node.values, *node.keys))
+            return any(rec(x, shadowed) for x in (*node.values, *node.keys))
         if isinstance(node, (ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            cur_sh = shadowed
+            for g in node.generators:
+                if rec(g.iter, cur_sh):
+                    return True
+                cur_sh = cur_sh | frozenset(_iter_assigned_names(g.target))
             roots = (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)
-            return any(rec(x) for x in (*roots, *(g.iter for g in node.generators)))
-        return isinstance(node, ast.Lambda) and (rec(node.body) or any(rec(d) for d in (*node.args.defaults, *node.args.kw_defaults)))
+            return any(rec(x, cur_sh) for x in roots)
+        if isinstance(node, ast.Lambda):
+            if any(rec(d, shadowed) for d in (*node.args.defaults, *node.args.kw_defaults)):
+                return True
+            lparams = frozenset(a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg) if a)
+            return rec(node.body, shadowed | lparams)
+        return False
 
     return rec(expr)
 
@@ -1663,11 +1743,17 @@ class _FactorFileAuditor:
                 return None, None, False
             if not (excluded or replacements):
                 continue
-            ex_lower = {c.lower() for c in excluded}
             tgt = _resolve_star_source(qual, sources, aliases, table_by_lower) if qual is not None else (tables[0] if len(table_refs) == 1 and tables[0] in sources else None)
             if tgt is not None:
-                for ex_col in excluded:
-                    self._check_source_col(tgt, ex_col, sources[tgt], origins.get(tgt), line)
+                ex_lower: set[str] = set()
+                for eq, ex_col in excluded:
+                    ex_tgt = _resolve_star_source(eq, sources, aliases, table_by_lower) if eq is not None else tgt
+                    if ex_tgt is None:
+                        self._dyn(line, f"unknown EXCLUDE qualifier {eq!r}")
+                    else:
+                        self._check_source_col(ex_tgt, ex_col, sources[ex_tgt], origins.get(ex_tgt), line)
+                        if ex_tgt == tgt:
+                            ex_lower.add(ex_col.lower())
                 for _, rc in replacements:
                     if rc.lower() in ex_lower:
                         self.missing_fields[tgt].add(rc); self._add(line, "missing_data", f"replaced column {tgt}.{rc} was excluded")
@@ -1679,11 +1765,17 @@ class _FactorFileAuditor:
                     self._dyn(line, f"unknown star qualifier {qual!r}")
             elif len(table_refs) > 1 and len(sources) == len(tables):
                 all_fields = {f.lower() for src in sources.values() for f in _source_fields(src)}
-                for col in excluded:
-                    if col.lower() not in all_fields:
+                ex_unqual = {ec.lower() for eq, ec in excluded if eq is None}
+                for eq, col in excluded:
+                    if eq is not None:
+                        if (ex_tgt := _resolve_star_source(eq, sources, aliases, table_by_lower)) is None:
+                            self._dyn(line, f"unknown EXCLUDE qualifier {eq!r}")
+                        else:
+                            self._check_source_col(ex_tgt, col, sources[ex_tgt], origins.get(ex_tgt), line)
+                    elif col.lower() not in all_fields:
                         self._dyn(line, f"unknown column {col!r} in EXCLUDE")
                 for _, col in replacements:
-                    if col.lower() not in all_fields or col.lower() in ex_lower:
+                    if col.lower() not in all_fields or col.lower() in ex_unqual:
                         self._dyn(line, f"unknown column {col!r} in REPLACE")
             elif not table_refs:
                 return None, None, False
@@ -1737,7 +1829,7 @@ class _FactorFileAuditor:
                 if not ok:
                     return None, None, False
 
-        outputs = _cte_output_columns(flat_query, sources, aliases, table_by_lower) if need_outputs else None
+        outputs = _cte_output_columns(flat_query, sources, aliases, table_by_lower, table_refs, join_merges) if need_outputs else None
         origin = tables[0] if len(table_refs) == 1 and tables[0] in self.cap.tables else None
         return outputs, origin, True
 
@@ -1877,6 +1969,7 @@ class _FactorFileAuditor:
     def _audit_body(
         self, fn: ast.FunctionDef | ast.AsyncFunctionDef, base_c: dict[str, Any], base_d: set[str], base_m: set[str], data_aliases: set[str],
         *, init_state: tuple[set[str], dict[str, str], dict[str, _CallableBinding], set[str], set[str], set[str]] | None = None,
+        init_assigned: set[str] | frozenset[str] = frozenset(),
     ) -> tuple[bool, set[str], set[str]]:
         consts, params, pos = dict(base_c), {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}, [*fn.args.posonlyargs, *fn.args.args]
         passthrough = frozenset(a.arg for a in (fn.args.vararg, fn.args.kwarg) if a is not None)
@@ -1886,7 +1979,7 @@ class _FactorFileAuditor:
         mutated = _find_mutated_names(fn.body)
         consts, dyn, masks = self._collect_bindings(fn.body, consts, base_d, base_m)
         tuple_bindings, dyn_tuples = _collect_tuple_bindings(fn.body, mutated)
-        aliases, assigned_cols, assigns = set(data_aliases), set(), [n for n in ast.walk(fn) if isinstance(n, ast.Assign)]
+        aliases, assigned_cols, assigns = set(data_aliases), set(init_assigned), [n for n in ast.walk(fn) if isinstance(n, ast.Assign)]
         while True:
             prev = len(aliases)
             for node in assigns:
@@ -2243,6 +2336,7 @@ class _FactorFileAuditor:
                     child_ret, child_sa, child_sd = self._audit_body(
                         stmt, consts, dyn, masks, aliases - iparams,
                         init_state=(c_conn, {k: v for k, v in instances.items() if k not in iparams}, {k: v for k, v in callables.items() if k not in iparams}, c_der, set(self_conn_attrs), set(self_conn_derived)),
+                        init_assigned=set(assigned_cols),
                     )
                     self_conn_attrs.update(child_sa); self_conn_derived.update(child_sd)
                     connections.discard(stmt.name); instances.pop(stmt.name, None); callables.pop(stmt.name, None)

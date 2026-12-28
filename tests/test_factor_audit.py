@@ -2283,6 +2283,18 @@ def test_nere3533_cb3_connection_tracking_duckdb_parity(
             "        self._c = self.conn\n        return getattr(self, 'window', 20)\n",
             "", [], id="nere3548_12_pos_getattr_window_and_self_attr_isolation_native",
         ),
+        # Gate 1 R1 P1-2: lexical shadowing in lambda parameters and comprehension targets
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        c = self.conn\n        fn = lambda c: c + 1\n        return fn(1)\n",
+            "", [], id="lambda_parameter_shadows_outer_name",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        c = self.conn\n        values = [c + 1 for c in [1]]\n"
+            "        return sum(values)\n",
+            "", [], id="comprehension_target_shadows_outer_name",
+        ),
     ],
 )
 def test_nere3548_ast_connection_tracking_hardening(
@@ -2492,6 +2504,36 @@ def test_nere3548_ast_connection_tracking_hardening(
             "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]}, "binder_err",
             id="nere3548_15e_lambda_first_arg_json_arrow_not_erased_blocked",
         ),
+        # Gate 1 R1 P1-3, P1-4, P1-5: qualified/quoted EXCLUDE, JOIN CTE star projection, quoted WINDOW/lambda params, dotted ws
+        pytest.param(
+            "SELECT * EXCLUDE (a.volume) FROM market_bars_1d a",
+            "", [], {}, "ok_nonempty", id="exclude_qualified_column",
+        ),
+        pytest.param(
+            'WITH c AS (SELECT close, volume AS "date" FROM market_bars_1d) '
+            'SELECT * EXCLUDE ("date") FROM c',
+            "", [], {}, "ok_nonempty", id="exclude_quoted_column",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT * EXCLUDE (volume) FROM market_bars_1d "
+            "JOIN (SELECT 10 AS close, 2 AS measure) r USING (close)) "
+            "SELECT close, measure FROM c",
+            "", [], {}, "ok_nonempty", id="cte_exclude_after_using_join",
+        ),
+        pytest.param(
+            'SELECT sum(close) OVER "order" FROM market_bars_1d '
+            'WINDOW "order" AS (ORDER BY close)',
+            "", [], {}, "ok_nonempty", id="named_window_quoted_identifier",
+        ),
+        pytest.param(
+            'SELECT list_transform([1, 2], lambda "order": "order" + close) '
+            'FROM market_bars_1d',
+            "", [], {}, "ok_nonempty", id="lambda_quoted_parameter",
+        ),
+        pytest.param(
+            "SELECT list_transform([{'a': 1}], x -> x . a + close) FROM market_bars_1d",
+            "", [], {}, "ok_nonempty", id="lambda_field_with_dot_whitespace",
+        ),
     ],
 )
 def test_nere3548_duckdb_sql_fidelity_and_parity(
@@ -2558,3 +2600,19 @@ def test_nere3548_star_exclude_derived_alias_width_parity(tmp_path: Path) -> Non
             assert rec["verdict"] == "blocked" and rec["reason"].startswith("[dynamic_unresolved]"), rec
         else:
             assert rec["verdict"] == "native", rec
+
+
+def test_nested_function_reads_computed_panel_column(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-1: nested closure inherits visible outer assigned panel columns while keeping inner writes isolated."""
+    path = tmp_path / "factor.py"
+    path.write_text(
+        'class F(FactorBase):\n'
+        '    def calculate_factor(self, data):\n'
+        '        data["signal"] = data["close"] * 2\n'
+        '        def extract():\n'
+        '            return data["signal"]\n'
+        '        return extract()\n',
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(path, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "native", rec
