@@ -12,6 +12,9 @@ import json
 import logging
 import math
 from numbers import Integral, Real
+import os
+from pathlib import Path
+import stat
 from typing import Any, Protocol, runtime_checkable
 import numpy as np
 import pandas as pd
@@ -30,6 +33,9 @@ _BAR_KEYS = ["timestamp_utc", "instrument_id"]
 _SUPPORTED_ROLLING_AGGS = ("mean", "sum", "std", "min", "max", "median")
 _ACTIVE_CAUSAL_PROBE_IDS: ContextVar[frozenset[int]] = ContextVar("_active_causal_probe_ids", default=frozenset())
 _ACTIVE_ASHARE_PROBE_IDS = _ACTIVE_CAUSAL_PROBE_IDS
+_UNFILTERED_FACTOR_POOL_SCOPE_IDS: ContextVar[frozenset[int]] = ContextVar(
+    "_unfiltered_factor_pool_scope_ids", default=frozenset(),
+)
 
 
 @runtime_checkable
@@ -409,6 +415,169 @@ def _resolve_scope_calendar_hash(factor: Any, slot: Any) -> str | None:
     return slot_ch if (isinstance(slot_ch, str) and sess_ch is None and attr_ch is None) else _canonical_json_sha256({"slot": slot_ch, "session": sess_ch, "attr": attr_ch})
 
 
+def _symlink_chain_has_wal(start_path: Path, *, max_hops: int = 40) -> bool:
+    """Return True if any hop along start_path's symlink chain has a sibling .wal or cannot be traversed."""
+    cur = start_path
+    seen: set[Path] = set()
+    for _ in range(max_hops):
+        if os.path.lexists(f"{cur}.wal"):
+            return True
+        if cur in seen:
+            return True
+        seen.add(cur)
+        try:
+            if not cur.is_symlink():
+                return False
+            target = Path(os.readlink(cur))
+        except OSError:
+            return True
+        cur = target if target.is_absolute() else (cur.parent / target)
+    return True
+
+
+def _readonly_profile_catalog_token(
+    conn_obj: Any,
+    catalog_name: str,
+    db_path: Any,
+    readonly: Any,
+) -> str | None:
+    """Derive a fail-closed revision token for a controlled read-only catalog with embedded market_db_profile."""
+    import duckdb
+    from utils.data_store import _ro_pin_tag, get_opened_duckdb_pin, trusted_framework_db_read
+    from utils.file_lock import fetcher_lock
+    from utils.market_db.errors import MarketDbProfileError
+    from utils.market_db.storage import _profile_table
+
+    pin = get_opened_duckdb_pin(conn_obj)
+    if pin is None:
+        return None
+    pin_raw_path, pin_resolved_path, pin_sig = pin
+
+    if readonly is not True or not isinstance(db_path, str):
+        return None
+    raw_path_str = db_path.strip()
+    if not raw_path_str or raw_path_str == ":memory:":
+        return None
+    orig_path = Path(raw_path_str)
+    try:
+        resolved_path = orig_path.resolve(strict=True)
+        if resolved_path != pin_resolved_path or pin_raw_path.resolve(strict=True) != resolved_path:
+            return None
+    except OSError:
+        return None
+
+    def _has_wal() -> bool:
+        if os.path.lexists(f"{resolved_path}.wal"):
+            return True
+        if str(orig_path) != str(resolved_path) and os.path.lexists(f"{orig_path}.wal"):
+            return True
+        return _symlink_chain_has_wal(pin_raw_path)
+
+    if _has_wal():
+        return None
+    try:
+        with trusted_framework_db_read(), fetcher_lock(conn_obj):
+            user_row = conn_obj.execute("SELECT current_setting('user')").fetchone()
+            if not user_row or user_row[0] != _ro_pin_tag(pin_sig):
+                return None
+            profile = _profile_table(conn_obj, catalog_name)
+    except (duckdb.Error, MarketDbProfileError, TypeError, ValueError, RuntimeError, OSError):
+        return None
+    if profile is None:
+        return None
+    if not all(
+        isinstance(v, str) and v.strip()
+        for v in (profile.db_id, profile.profile_hash, profile.market_domain)
+    ):
+        return None
+
+    def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    try:
+        with resolved_path.open("rb") as handle:
+            fd = handle.fileno()
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_size <= 0 or _stat_sig(before) != pin_sig:
+                return None
+            head_sha256 = hashlib.sha256(handle.read(65536)).hexdigest()
+            handle.seek(max(0, before.st_size - 65536))
+            tail_sha256 = hashlib.sha256(handle.read(65536)).hexdigest()
+            if _stat_sig(os.fstat(fd)) != pin_sig or _stat_sig(resolved_path.stat()) != pin_sig:
+                return None
+            if (
+                pin_raw_path.resolve(strict=True) != resolved_path
+                or orig_path.resolve(strict=True) != resolved_path
+                or _has_wal()
+            ):
+                return None
+    except OSError:
+        return None
+
+    payload = {
+        "db_id": profile.db_id,
+        "profile_hash": profile.profile_hash,
+        "market_domain": profile.market_domain,
+        "st_dev": before.st_dev,
+        "st_ino": before.st_ino,
+        "st_size": before.st_size,
+        "st_mtime_ns": before.st_mtime_ns,
+        "st_ctime_ns": before.st_ctime_ns,
+        "head_sha256": head_sha256,
+        "tail_sha256": tail_sha256,
+    }
+    return f"readonly_profile_v1:{_canonical_json_sha256(payload)}"
+
+
+def _resolve_catalog_revisions(
+    rev: Any, *, pq: bool = False, conn_obj: Any = None,
+) -> tuple[tuple[Any, ...], ...] | None:
+    """Validate connection_revision entries; fall back to readonly_profile_v1 only when all checks pass."""
+    if pq and rev == (("memory", None, None),):
+        return rev
+    if not isinstance(rev, tuple) or not rev:
+        return None
+    if not all(isinstance(e, (tuple, list)) and len(e) == 3 for e in rev):
+        return None
+    if all(isinstance(e[2], str) and e[2].strip() for e in rev):
+        return tuple(tuple(e) for e in rev)
+    if conn_obj is None:
+        return None
+
+    import duckdb
+    from utils.data_store import trusted_framework_db_read
+    from utils.file_lock import fetcher_lock
+
+    try:
+        with trusted_framework_db_read(), fetcher_lock(conn_obj):
+            db_rows = conn_obj.execute(
+                "SELECT database_name, path, readonly FROM duckdb_databases() WHERE NOT internal"
+            ).fetchall()
+    except (duckdb.Error, TypeError, ValueError, RuntimeError, OSError):
+        return None
+    db_info: dict[str, tuple[Any, Any]] = {}
+    for row in db_rows:
+        if len(row) != 3 or not isinstance(row[0], str) or row[0] in db_info:
+            return None
+        db_info[row[0]] = (row[1], row[2])
+
+    resolved: list[tuple[Any, Any, str]] = []
+    for name, entry_path, gen in rev:
+        if isinstance(gen, str) and gen.strip():
+            resolved.append((name, entry_path, gen))
+            continue
+        if not isinstance(name, str) or name not in db_info:
+            return None
+        if isinstance(entry_path, str) and entry_path.strip() == ":memory:":
+            return None
+        db_path, readonly = db_info[name]
+        token = _readonly_profile_catalog_token(conn_obj, name, db_path, readonly)
+        if token is None:
+            return None
+        resolved.append((name, entry_path, token))
+    return tuple(resolved)
+
+
 def resolve_reliable_data_revision(
     factor: Any, slot: Any, *, on_missing_revision: Any = None,
 ) -> tuple[Any, Any, Any] | None:
@@ -417,29 +586,29 @@ def resolve_reliable_data_revision(
     from utils.data_store import trusted_framework_db_read
     from utils.market_db.identity import slot_market_db_identity
 
-    def _vrev(rev: Any, *, pq: bool = False) -> tuple[tuple[Any, ...], ...] | None:
-        if pq and rev == (("memory", None, None),): return rev
-        ok = isinstance(rev, tuple) and bool(rev) and all(isinstance(e, (tuple, list)) and len(e) == 3 and isinstance(e[2], str) and e[2].strip() for e in rev)
-        return tuple(tuple(e) for e in rev) if ok else None
-
     def _adapter_rev(adp: Any, conn_hint: Any) -> Any:
         raw = adp.cache_revision()
         if raw is None: return None
+        adp_conn = conn_hint if conn_hint is not None else getattr(adp, "_conn", None)
         if getattr(adp, "parquet_dir", None):
-            vc = _vrev(raw[0], pq=not getattr(adp, "duckdb_path", None)) if isinstance(raw, tuple) and len(raw) == 2 else None
+            vc = (
+                _resolve_catalog_revisions(raw[0], pq=not getattr(adp, "duckdb_path", None), conn_obj=adp_conn)
+                if isinstance(raw, tuple) and len(raw) == 2
+                else None
+            )
             if vc is None and callable(on_missing_revision) and isinstance(raw, tuple) and len(raw) == 2:
-                on_missing_revision(raw[0], adapter=adp, conn=conn_hint)
+                on_missing_revision(raw[0], adapter=adp, conn=adp_conn)
             return (vc, raw[1]) if (vc is not None and raw[1] is not None) else None
-        vc = _vrev(raw)
+        vc = _resolve_catalog_revisions(raw, conn_obj=adp_conn)
         if vc is None and callable(on_missing_revision):
-            on_missing_revision(raw, adapter=adp, conn=conn_hint)
+            on_missing_revision(raw, adapter=adp, conn=adp_conn)
         return vc
 
     def _conn_rev_of(conn_obj: Any, adp_hint: Any) -> Any:
         try:
             with trusted_framework_db_read(): raw_conn_rev = connection_revision(conn_obj)
         except (TypeError, ValueError, RuntimeError, OSError): return None
-        vc = _vrev(raw_conn_rev)
+        vc = _resolve_catalog_revisions(raw_conn_rev, conn_obj=conn_obj)
         if vc is None and callable(on_missing_revision):
             on_missing_revision(raw_conn_rev, adapter=adp_hint, conn=conn_obj)
         return vc
@@ -489,11 +658,21 @@ def build_causal_gate_scope(factor: Any) -> dict[str, str] | None:
         return None
     all_s, pools = getattr(factor, "all_stocks", None), getattr(factor, "stock_pools_by_period", None)
     dyn, sp_pool = bool(getattr(factor, "use_dynamic_pool", False)), getattr(factor, "stock_pool", None)
+    effective_dyn = (
+        True
+        if (
+            not dyn
+            and id(factor) in _UNFILTERED_FACTOR_POOL_SCOPE_IDS.get()
+            and dyn_mode == "factor"
+            and pools is not None
+        )
+        else dyn
+    )
     try:
-        all_norm = None if all_s is None else (sorted(all_s) if (dyn or pools is not None) else list(all_s))
+        all_norm = None if all_s is None else (sorted(all_s) if (effective_dyn or pools is not None) else list(all_s))
         pools_norm = ({str(k): (sorted(v) if isinstance(v, (set, frozenset)) else list(v)) for k, v in sorted(pools.items(), key=lambda kv: str(kv[0]))}
                       if isinstance(pools, Mapping) else pools)
-        stock_pools_hash = _canonical_json_sha256({"use_dynamic_pool": dyn, "stock_pool": list(sp_pool) if sp_pool is not None else None, "all_stocks": all_norm, "stock_pools_by_period": pools_norm})
+        stock_pools_hash = _canonical_json_sha256({"use_dynamic_pool": effective_dyn, "stock_pool": list(sp_pool) if sp_pool is not None else None, "all_stocks": all_norm, "stock_pools_by_period": pools_norm})
         data_revision = _canonical_json_sha256(list(rev_parts))
     except (TypeError, ValueError):
         return None
@@ -556,6 +735,9 @@ def _resolve_dynamic_bar_grid_mode(
     if verified is not True: return "pit_replay", "fallback_pit_replay:causal_verification_required"
     scope_ok, scope_reason = causal_gate_scope_matches(factor, stored_scope=causal_scope)
     if not scope_ok: return "pit_replay", f"fallback_pit_replay:{scope_reason}"
+    if id(factor) in _UNFILTERED_FACTOR_POOL_SCOPE_IDS.get():
+        if getattr(factor, "_causal_gate_unfiltered_union_verified", None) is not True:
+            return "pit_replay", "fallback_pit_replay:unfiltered_union_pit_i7_unverified"
     psi = price_scale_invariant if price_scale_invariant is not None else getattr(factor, "_causal_gate_price_scale_invariant", None)
     if psi is True and effective_factor_contract(factor).price_scale_invariant is not False:
         return "vectorized", "dynamic_pit_one_pass"
@@ -686,6 +868,16 @@ def _causal_probe_context(factor: Any):
         yield
     finally:
         _ACTIVE_CAUSAL_PROBE_IDS.reset(token)
+
+
+@contextmanager
+def _unfiltered_factor_mode_scope_context(factor: Any):
+    """Preserve verified dynamic_pool_mode='factor' scope during get_factor_values_unfiltered."""
+    token = _UNFILTERED_FACTOR_POOL_SCOPE_IDS.set(_UNFILTERED_FACTOR_POOL_SCOPE_IDS.get() | {id(factor)})
+    try:
+        yield
+    finally:
+        _UNFILTERED_FACTOR_POOL_SCOPE_IDS.reset(token)
 
 
 _ashare_causal_probe_context = _causal_probe_context

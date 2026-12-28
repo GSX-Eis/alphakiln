@@ -43,7 +43,8 @@ _FRAMEWORK_RUNTIME_ATTRS = frozenset((
     "pit_enabled pit_factor_column pit_window all_stocks stock_pools_by_period last_raw_data "
     "last_performance_metrics market_bars market_bar_grid instrument_metadata market_calendars calendar_hash "
     "rth_reference_calendar _require_causal_verification _warned_unverified_pit_replay _causal_gate_passed "
-    "_causal_gate_price_scale_invariant _causal_gate_scope _causal_gate_report "
+    "_causal_gate_price_scale_invariant _causal_gate_scope _causal_gate_unfiltered_union_verified "
+    "_causal_gate_report "
     "_verified_prepared_chunk_sizes "
     "_slot_input_window _prefetched_slot_bar_reader _panel_cache_disabled _batch_shared_data").split())
 _FACTOR_METHOD_ATTRS = (
@@ -58,6 +59,7 @@ _SCALAR_CONTRACT_ATTRS = (
     "data_bindings data_version db_backend source_policy label_config").split()
 _PAYLOAD_KEYS = frozenset({
     "cache_schema", "cache_key", "gate_result", "verified_prepared_chunk_sizes", "causal_gate_scope",
+    "unfiltered_union_verified",
 })
 _CLASS_META_KEYS = frozenset("__module__ __doc__ __dict__ __weakref__ __annotations__ __firstlineno__ "
                              "__static_attributes__ __slots__ __abstractmethods__ _abc_impl".split())
@@ -922,7 +924,7 @@ def load_causal_gate_cache(
     cache_dir: str | Path, cache_key: str, *, validate_evidence_fn: Callable[[Mapping[str, Any]], None],
     result_cls: type, started: float, require_prepared_chunks: bool = False,
     expected_scope: Mapping[str, str] | None = None,
-) -> tuple[Any, list[int] | None, dict[str, str] | None] | None:
+) -> tuple[Any, list[int] | None, dict[str, str] | None, bool | None] | None:
     """Load and validate cached Causal Gate v2 evidence; return None on any mismatch or corruption."""
     if not (target := Path(cache_dir) / _CACHE_SUBDIR / f"{cache_key}.json").is_file():
         return None
@@ -950,6 +952,11 @@ def load_causal_gate_cache(
         )
         if validated_scope is _MISSING:
             return None
+        unfiltered_union_verified = pl["unfiltered_union_verified"]
+        if unfiltered_union_verified is not None and type(unfiltered_union_verified) is not bool:
+            return None
+        if unfiltered_union_verified is True and (g["causal_passed"] is not True or validated_scope is None):
+            return None
         cs, samples, max_diff, reason = (
             pl["verified_prepared_chunk_sizes"], g["mismatched_samples"], g["max_abs_diff"], g["failure_reason"])
         ok_num = lambda v, nn=False: (type(v) is not bool and isinstance(v, (int, float))
@@ -969,7 +976,7 @@ def load_causal_gate_cache(
         return result_cls(**{
             **g, **{k: tuple(g[k]) for k in _GATE_TUPLE_KEYS}, "mismatched_samples": tuple(samples),
             "max_abs_diff": (float(max_diff) if max_diff is not None else None),
-            "elapsed_sec": time.perf_counter() - started}), cs, validated_scope
+            "elapsed_sec": time.perf_counter() - started}), cs, validated_scope, unfiltered_union_verified
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         logger.debug("Ignoring invalid causal gate cache %s: %s", target, exc)
         return None
@@ -979,6 +986,7 @@ def save_causal_gate_cache(
     cache_dir: str | Path, cache_key: str, result: Any, *,
     verified_prepared_chunk_sizes: list[int] | None = None,
     causal_gate_scope: Mapping[str, str] | None = None,
+    unfiltered_union_verified: bool | None = None,
 ) -> None:
     """Atomically persist validated Causal Gate v2 evidence via temp file + os.replace."""
     subdir, tmp_path = Path(cache_dir) / _CACHE_SUBDIR, None
@@ -991,7 +999,8 @@ def save_causal_gate_cache(
             handle.write(_json_dumps({
                 "cache_schema": _CACHE_SCHEMA, "cache_key": cache_key,
                 "gate_result": result.to_dict(), "verified_prepared_chunk_sizes": verified_prepared_chunk_sizes,
-                "causal_gate_scope": (dict(causal_gate_scope) if causal_gate_scope is not None else None)}))
+                "causal_gate_scope": (dict(causal_gate_scope) if causal_gate_scope is not None else None),
+                "unfiltered_union_verified": (bool(unfiltered_union_verified) if unfiltered_union_verified is not None else None)}))
         os.replace(tmp_path, target)
         tmp_path = None
     except (OSError, TypeError, ValueError) as exc:

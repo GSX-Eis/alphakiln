@@ -2350,3 +2350,422 @@ def test_nere3541_g3_scope_key_drift_and_payload_tamper_fail_closed(
         g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
         assert g2.ok and g2.cache_hit is False and cold_runs[0] == 1
         assert f2._causal_gate_scope == build_causal_gate_scope(f2)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3551 (F1): read-only native market_db_profile reliable data revision
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def _nere3551_f1_ro_env_mod(tmp_path_factory: pytest.TempPathFactory):
+    """Build synthetic cn_equity_bars DB with embedded market_db_profile and NO meta.cache_revision."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from fixtures.native_cn_equity_mini import INSTRUMENTS, OPEN_DAYS, build_native_cn_equity_mini_db
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    root = tmp_path_factory.mktemp("nere3551_f1")
+    db_path = root / "ro_native_no_rev.duckdb"
+    build_native_cn_equity_mini_db(db_path, include_5m=False)
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute("DROP TABLE IF EXISTS meta.cache_revision")
+    cls = _load_nere3541_g3_factor_cls(root / "f1_factor.py")
+    days = [d.isoformat() for d in OPEN_DAYS]
+    insts = list(INSTRUMENTS[:3])
+    pools = {days[0]: insts[:2], days[5]: insts}
+    # Pre-warm AST closure lru_cache and reference pit_replay output once per module to keep each test <2s.
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        ref = cls(
+            None, "f1a_ref", days[0], days[-1], stock_pool=insts, slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+            slot_execution_mode="pit_replay",
+        )
+        cgc._collect_factor_sources(ref)
+        ref_vals = ref.get_factor_values(force_recalculate=True)
+    return db_path, days, insts, cls, pools, ref_vals
+
+
+def test_nere3551_f1a_readonly_profile_unlocks_one_pass_and_gate_cache(
+    _nere3551_f1_ro_env_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3551 F1-a (I1/I7): controlled RO native DB without meta.cache_revision unlocks one_pass and causal_gate_v2 cache."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.slot_execution_mode import (
+        CAUSAL_GATE_SCOPE_KEYS, build_causal_gate_scope, resolve_reliable_data_revision,
+    )
+    from utils.market_db.bindings import open_market_db
+
+    db_path, days, insts, cls, pools, vals_ref = _nere3551_f1_ro_env_mod
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    cdir = tmp_path / "gate_cache"
+    cold_runs = _track_cold_gates(monkeypatch)
+    with open_market_db(db_path) as (conn, _, _):
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        kw = dict(
+            stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        f1 = cls(None, "f1a", days[0], days[-1], **kw)
+        rev = resolve_reliable_data_revision(f1, slot)
+        assert rev is not None and rev[0][0][2].startswith("readonly_profile_v1:")
+
+        g1 = verify_factor_causality(f1, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g1.ok and g1.cache_hit is False and cold_runs[0] == 1
+        assert g1.resolved_mode == "vectorized" and g1.resolved_reason == "dynamic_pit_one_pass"
+        assert isinstance(f1._causal_gate_scope, dict) and set(f1._causal_gate_scope) == set(CAUSAL_GATE_SCOPE_KEYS)
+        assert len(list((cdir / "causal_gate_v2").glob("*.json"))) == 1
+
+        c1 = [0]
+        orig1 = f1.calculate_factor
+        f1.calculate_factor = lambda d: (c1.__setitem__(0, c1[0] + 1) or orig1(d))
+        vals_cold = f1.get_factor_values(force_recalculate=True)
+        assert c1[0] == 1 and f1.last_slot_execution_mode == "vectorized"
+        assert f1.last_performance_metrics["pit_execution_mode"] == "one_pass"
+        pd.testing.assert_frame_equal(vals_cold, vals_ref, check_exact=False, atol=1e-9, rtol=1e-7)
+
+        f2 = cls(None, "f1a", days[0], days[-1], **kw)
+        g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g2.ok and g2.cache_hit is True and cold_runs[0] == 1
+        assert f2._causal_gate_scope == build_causal_gate_scope(f2)
+        assert f2._causal_gate_unfiltered_union_verified is True
+        c2 = [0]
+        orig2 = f2.calculate_factor
+        f2.calculate_factor = lambda d: (c2.__setitem__(0, c2[0] + 1) or orig2(d))
+        vals_warm = f2.get_factor_values(force_recalculate=True)
+        assert c2[0] == 1 and f2.last_slot_execution_mode == "vectorized"
+        assert f2.last_performance_metrics["pit_execution_mode"] == "one_pass"
+        pd.testing.assert_frame_equal(vals_warm, vals_ref, check_exact=False, atol=1e-9, rtol=1e-7)
+        c2[0] = 0
+        f2.get_factor_values_unfiltered(force_recalculate=True)
+        assert c2[0] == 1 and f2.last_slot_execution_mode == "vectorized"
+        assert f2.last_performance_metrics["pit_execution_mode"] == "one_pass"
+
+
+def test_nere3551_f1b_readonly_profile_invalidates_on_data_mutation(
+    _nere3551_f1_ro_env_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3551 F1-b (I1): mutating market_bars_1d invalidates readonly_profile_v1 token, gate cache, and stale scope."""
+    import shutil
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision, resolve_slot_execution_mode
+    from utils.market_db.bindings import open_market_db
+
+    src_db, days, insts, cls, pools, _ = _nere3551_f1_ro_env_mod
+    # Skip transitive AST walking here (covered separately in test_gate_cache_invalidates_on_transitive_infra_helper_edit)
+    # so running 2 cold verify_factor_causality calls stays well under the 2s unit test budget.
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    db_path = tmp_path / "f1b_mut.duckdb"
+    shutil.copy2(src_db, db_path)
+    cdir = tmp_path / "gate_cache"
+    cold_runs = _track_cold_gates(monkeypatch)
+
+    with open_market_db(db_path) as (conn_ro, _, _):
+        slot1 = build_cn_equity_bars(conn_ro, frequency="1d")
+        f1 = cls(
+            None, "f1b", days[0], days[-1], stock_pool=insts, slot=slot1, data_frequency="1d",
+            analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        rev_before = resolve_reliable_data_revision(f1, slot1)
+        g1 = verify_factor_causality(f1, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g1.ok and g1.cache_hit is False and cold_runs[0] == 1
+        old_scope = dict(f1._causal_gate_scope)
+
+    # Mutate market_bars_1d in RW mode while keeping main.market_db_profile completely unchanged.
+    with duckdb.connect(str(db_path)) as conn_rw:
+        conn_rw.execute("UPDATE main.market_bars_1d SET close = close * 1.05, high = high * 1.05")
+
+    with open_market_db(db_path) as (conn_ro2, _, _):
+        slot2 = build_cn_equity_bars(conn_ro2, frequency="1d")
+        f2 = cls(
+            None, "f1b", days[0], days[-1], stock_pool=insts, slot=slot2, data_frequency="1d",
+            analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        rev_after = resolve_reliable_data_revision(f2, slot2)
+        assert rev_before is not None and rev_after is not None and rev_after != rev_before
+
+        # Stale _causal_gate_scope from before mutation must be rejected with data_revision mismatch.
+        f2._causal_gate_passed = True
+        f2._causal_gate_price_scale_invariant = True
+        f2._causal_gate_scope = old_scope
+        mode, reason = resolve_slot_execution_mode(f2, FactorBase, bar_grid=True)
+        assert mode == "pit_replay" and "causal_gate_scope_mismatch:data_revision" in reason
+
+        g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+        assert g2.ok and g2.cache_hit is False and cold_runs[0] == 2
+
+
+@pytest.mark.parametrize(
+    "neg_case",
+    [
+        "writable_ro_false", "wal_present", "symlink_wal_present", "legacy_no_profile",
+        "manual_source_revision_writable", "concurrent_stat_change", "untracked_raw_connect",
+    ],
+)
+def test_nere3551_f1c_readonly_profile_negative_matrix_fail_closed(
+    _nere3551_f1_ro_env_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, neg_case: str,
+) -> None:
+    """NERE-3551 F1-c (I1): writable, WAL, missing profile, manual source_revision, race, or raw connect fail closed."""
+    import logging
+    import os
+    import shutil
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_store import open_readonly_duckdb
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+
+    src_db, days, insts, cls, pools, _ = _nere3551_f1_ro_env_mod
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    cdir = tmp_path / "gate_cache"
+    db_path = tmp_path / f"f1c_{neg_case}.duckdb"
+    shutil.copy2(src_db, db_path)
+
+    if neg_case == "legacy_no_profile":
+        with duckdb.connect(str(db_path)) as conn_rw:
+            conn_rw.execute("DROP TABLE main.market_db_profile")
+        cgc._WARNED_MISSING_CACHE_REVISION.discard(f"path:{db_path.resolve()}")
+        with open_readonly_duckdb(db_path) as conn_ro:
+            # Build a legacy-style factor directly bound to conn_ro (no embedded market_db_profile).
+            fac = cls(
+                conn_ro, "f1c_legacy", days[0], days[-1], stock_pool=insts,
+                cache_dir=str(cdir), data_bindings={},
+            )
+            assert resolve_reliable_data_revision(fac, None) is None
+            key_kw = dict(
+                schema_version=CAUSAL_GATE_SCHEMA_VERSION, requested_mode="auto", candidate_mode="vectorized",
+                n_truncations=1, n_pit_samples=1, seed=7, rtol=1e-10, atol=1e-12, on_failure="reject",
+                chunk_size=None, has_pit_fallback=False, has_rev=False, rev_reason="test",
+            )
+            with caplog.at_level(logging.WARNING, logger=cgc.__name__):
+                assert cgc.build_causal_gate_cache_key(fac, **key_kw) is None
+                assert cgc.build_causal_gate_cache_key(fac, **key_kw) is None
+            warns = [r.getMessage() for r in caplog.records if "python -m utils.data_revision --database" in r.getMessage()]
+            assert len(warns) == 1
+        assert not (cdir / "causal_gate_v2").exists()
+        return
+
+    open_path = db_path
+    if neg_case == "symlink_wal_present":
+        link_path = tmp_path / "link_f1c.duckdb"
+        link_path.symlink_to(db_path)
+        open_path = link_path
+
+    read_only = neg_case not in ("writable_ro_false", "manual_source_revision_writable")
+    if neg_case == "concurrent_stat_change":
+        orig_fstat = os.fstat
+        target_ino = db_path.stat().st_ino
+        fstat_calls = [0]
+
+        def _mutating_fstat(fd: int):
+            st = orig_fstat(fd)
+            if st.st_ino == target_ino:
+                fstat_calls[0] += 1
+                if fstat_calls[0] % 2 == 0:
+                    vals = list(st)
+                    vals[6] = int(st.st_size) + 1
+                    return os.stat_result(vals)
+            return st
+
+        monkeypatch.setattr(os, "fstat", _mutating_fstat)
+
+    conn_ctx = (
+        open_readonly_duckdb(open_path)
+        if (read_only and neg_case != "untracked_raw_connect")
+        else duckdb.connect(str(open_path), read_only=read_only)
+    )
+    if neg_case == "untracked_raw_connect":
+        cgc._WARNED_MISSING_CACHE_REVISION.discard(f"path:{db_path.resolve()}")
+    with conn_ctx as conn:
+        if neg_case in ("wal_present", "symlink_wal_present"):
+            Path(f"{open_path}.wal").write_bytes(b"pending-wal")
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        kw = dict(
+            stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        if neg_case == "manual_source_revision_writable":
+            kw["source_revision"] = "manual_override"
+        fac = cls(None, f"f1c_{neg_case}", days[0], days[-1], **kw)
+        try:
+            assert resolve_reliable_data_revision(fac, slot) is None
+            with caplog.at_level(logging.WARNING, logger=cgc.__name__):
+                gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            if neg_case == "untracked_raw_connect":
+                warns = [r.getMessage() for r in caplog.records if "python -m utils.data_revision --database" in r.getMessage()]
+                assert len(warns) == 1
+            assert gate.ok and gate.cache_hit is False and gate.resolved_mode == "pit_replay"
+            assert getattr(fac, "_causal_gate_scope", None) is None
+            assert not (cdir / "causal_gate_v2").exists()
+            fac.get_factor_values(force_recalculate=True)
+            assert fac.last_slot_execution_mode == "pit_replay"
+            assert fac.last_performance_metrics["pit_execution_mode"] == "pit_replay"
+        finally:
+            fac.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX open-file replacement")
+@pytest.mark.parametrize("check_before_replace", [True, False])
+def test_nere3551_revision_tracks_open_snapshot(_nere3551_f1_ro_env_mod, tmp_path, check_before_replace: bool):
+    """NERE-3551 Gate 1 R3 P0-1 (I1): controlled RO pin rejects replaced open snapshot on both branches; raw connect always returns None."""
+    import shutil
+    from types import SimpleNamespace
+    from utils.data_store import open_readonly_duckdb
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+
+    src, *_ = _nere3551_f1_ro_env_mod
+    live, staged = tmp_path / "live.duckdb", tmp_path / "staged.duckdb"
+    shutil.copyfile(src, live)
+    shutil.copyfile(src, staged)
+    with duckdb.connect(str(staged)) as conn:
+        conn.execute("UPDATE main.market_bars_1d SET close = close * 2")
+    sql = "SELECT sum(close) FROM main.market_bars_1d"
+    with open_readonly_duckdb(live) as old:
+        factor = SimpleNamespace(db_connection=old)
+        if check_before_replace:
+            assert resolve_reliable_data_revision(factor, None) is not None
+        staged.replace(live)
+        old_value = old.execute(sql).fetchone()[0]
+        old_rev = resolve_reliable_data_revision(factor, None)
+    with open_readonly_duckdb(live) as new:
+        assert new.execute(sql).fetchone()[0] != old_value
+        new_rev = resolve_reliable_data_revision(SimpleNamespace(db_connection=new), None)
+    assert new_rev is not None
+    assert old_rev is None
+
+    # Untracked raw duckdb.connect() must always fail closed for both old and new connections.
+    live2, staged2 = tmp_path / "live_raw.duckdb", tmp_path / "staged_raw.duckdb"
+    shutil.copyfile(src, live2)
+    shutil.copyfile(src, staged2)
+    with duckdb.connect(str(live2), read_only=True) as raw_old:
+        staged2.replace(live2)
+        assert resolve_reliable_data_revision(SimpleNamespace(db_connection=raw_old), None) is None
+    with duckdb.connect(str(live2), read_only=True) as raw_new:
+        assert resolve_reliable_data_revision(SimpleNamespace(db_connection=raw_new), None) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink fixture")
+@pytest.mark.parametrize("mode", ["same_dir_external", "cross_dir_controlled"])
+def test_nere3551_external_connection_alias_wal(_nere3551_f1_ro_env_mod, tmp_path, mode: str):
+    """NERE-3551 Gate 1 R3 P1-1 (I1): external raw connect and controlled symlink WAL both fail closed."""
+    import shutil
+    from types import SimpleNamespace
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_store import open_readonly_duckdb
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+
+    src, *_ = _nere3551_f1_ro_env_mod
+    live = tmp_path / "live.duckdb"
+    shutil.copyfile(src, live)
+    if mode == "same_dir_external":
+        alias = tmp_path / "alias.duckdb"
+        alias.symlink_to(live)
+        ctx = duckdb.connect(str(alias), read_only=True)
+    else:
+        alias_dir = tmp_path / "aliases"
+        alias_dir.mkdir()
+        alias = alias_dir / "alias.duckdb"
+        alias.symlink_to(live)
+        ctx = open_readonly_duckdb(alias)
+    with ctx as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        Path(f"{alias}.wal").touch()
+        missing = []
+        rev = resolve_reliable_data_revision(
+            SimpleNamespace(), slot, on_missing_revision=lambda *_a, **_kw: missing.append(True),
+        )
+    assert rev is None
+    assert missing
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink fixture")
+def test_nere3551_market_db_alias_wal(_nere3551_f1_ro_env_mod, tmp_path):
+    """NERE-3551 Gate 1 R3 P1-1 (I1): open_market_db preserves cross-dir symlink alias for WAL rejection."""
+    import shutil
+    from types import SimpleNamespace
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+    from utils.market_db.bindings import open_market_db
+
+    src, *_ = _nere3551_f1_ro_env_mod
+    live = tmp_path / "live.duckdb"
+    shutil.copyfile(src, live)
+    aliases = tmp_path / "aliases"
+    aliases.mkdir()
+    alias = aliases / "alias.duckdb"
+    alias.symlink_to(live)
+    with open_market_db(alias) as (conn, _, _):
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        Path(f"{alias}.wal").touch()
+        missing = []
+        rev = resolve_reliable_data_revision(
+            SimpleNamespace(), slot, on_missing_revision=lambda *_a, **_kw: missing.append(True),
+        )
+    assert rev is None
+    assert missing
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX open-file replacement")
+@pytest.mark.parametrize("opener", ["open_readonly_duckdb", "open_market_db"])
+def test_nere3551_reopen_during_replace(_nere3551_f1_ro_env_mod, tmp_path, opener: str):
+    """NERE-3551 Gate 1 R4 P0-1 (I1): overlapping controlled reopen after atomic replace must fail closed."""
+    import shutil
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from utils.data_store import open_readonly_duckdb
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+    from utils.market_db.bindings import open_market_db
+
+    @contextmanager
+    def _open_conn(path: Path):
+        if opener == "open_readonly_duckdb":
+            with open_readonly_duckdb(path) as conn:
+                yield conn
+        else:
+            with open_market_db(path) as (conn, _, _):
+                yield conn
+
+    def observe(conn):
+        total = conn.execute("SELECT sum(close) FROM main.market_bars_1d").fetchone()[0]
+        return total, resolve_reliable_data_revision(SimpleNamespace(db_connection=conn), None)
+
+    src, *_ = _nere3551_f1_ro_env_mod
+    live, staged = tmp_path / "live.duckdb", tmp_path / "staged.duckdb"
+    shutil.copyfile(src, live)
+    shutil.copyfile(src, staged)
+    with duckdb.connect(str(staged)) as writer:
+        writer.execute("UPDATE main.market_bars_1d SET close = close * 2")
+    with _open_conn(live):
+        staged.replace(live)
+        with _open_conn(live) as overlap:
+            overlap_sum, overlap_rev = observe(overlap)
+    with _open_conn(live) as fresh:
+        fresh_sum, fresh_rev = observe(fresh)
+    assert fresh_rev is not None
+    assert overlap_sum != fresh_sum
+    assert overlap_rev is None
+
+
+def test_nere3551_concurrent_readonly_shares_valid_token(_nere3551_f1_ro_env_mod, tmp_path):
+    """NERE-3551 Gate 1 R4 P0-1 (I1): concurrent controlled RO opens on unchanged DB share one valid token."""
+    import shutil
+    from types import SimpleNamespace
+    from utils.data_store import open_readonly_duckdb
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+    from utils.market_db.bindings import open_market_db
+
+    src, *_ = _nere3551_f1_ro_env_mod
+    live = tmp_path / "live.duckdb"
+    shutil.copyfile(src, live)
+    with open_readonly_duckdb(live) as conn_a, open_readonly_duckdb(live) as conn_b:
+        rev_a = resolve_reliable_data_revision(SimpleNamespace(db_connection=conn_a), None)
+        rev_b = resolve_reliable_data_revision(SimpleNamespace(db_connection=conn_b), None)
+        with open_market_db(live) as (conn_c, _, _):
+            rev_c = resolve_reliable_data_revision(SimpleNamespace(db_connection=conn_c), None)
+    assert rev_a is not None
+    assert rev_a == rev_b == rev_c
+    assert str(rev_a[0][0][2]).startswith("readonly_profile_v1:")
+
