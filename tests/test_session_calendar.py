@@ -844,11 +844,25 @@ def test_anonymous_explicit_dates_smooth_6_to_13_transition_nere3534(ctor):
     days_7d = pd.date_range('2026-03-01', '2026-03-10')  # span=10
     assert calendar_annual_sessions(ctor(days_7d, '2026-03-01', '2026-03-10')) == 365.0
 
-    # Confirmed multi-week periodic cadence (repeated weekday) keeps exact empirical rate across 8..14d
-    weekly_2 = ['2024-01-01', '2024-01-08']
-    for span in range(8, 15):
-        end = (pd.Timestamp('2024-01-01') + pd.Timedelta(days=span - 1)).strftime('%Y-%m-%d')
-        assert calendar_annual_sessions(ctor(weekly_2, '2024-01-01', end)) == pytest.approx(365.0 / 7.0)
+    # NERE-3549 (#14a): weekly Mon and Mon/Thu calendars smoothly converge over 6..14d without 7d->8d cliff
+    for full_dates, expected_long in (
+        (['2024-01-01', '2024-01-08', '2024-01-15'], 365.0 / 7.0),
+        (['2024-01-01', '2024-01-04', '2024-01-08', '2024-01-11', '2024-01-15'], 365.0 * 2.0 / 7.0),
+    ):
+        vals = []
+        for span in range(6, 15):
+            end = (pd.Timestamp('2024-01-01') + pd.Timedelta(days=span - 1)).strftime('%Y-%m-%d')
+            sub = [d for d in full_dates if d <= end]
+            vals.append(calendar_annual_sessions(ctor(sub, '2024-01-01', end)))
+        assert vals[0] == 252.0
+        assert vals[7] == pytest.approx(expected_long)
+        assert vals[8] == pytest.approx(expected_long)
+        assert all(b <= a + 1e-12 and (a / b) <= 1.3 for a, b in zip(vals, vals[1:]))
+
+    # NERE-3549 (#14a): 1-day shift inside an 8d window avoids 3.62x jump
+    v_sun = calendar_annual_sessions(ctor(['2024-01-01', '2024-01-07'], '2024-01-01', '2024-01-08'))
+    v_mon = calendar_annual_sessions(ctor(['2024-01-01', '2024-01-08'], '2024-01-01', '2024-01-08'))
+    assert max(v_sun, v_mon) / min(v_sun, v_mon) <= 1.3
 
 
 def test_custom_sessions_explicit_dates_smooth_6_to_13_transition_nere3534():
@@ -869,12 +883,12 @@ def test_custom_sessions_explicit_dates_smooth_6_to_13_transition_nere3534():
     assert val_7d == pytest.approx(252.0 * ((365.0 * 2.0 / 6.0) / 252.0) ** (1.0 / 7.0))
     assert 0.9 <= val_7d / val_6d <= 1.1
 
-    # R1 P1-2: two Monday-only assets (2 Mondays vs 3 Mondays) preserve unified 365/7 portfolio basis in evaluate_bars
-    days = ['2024-01-01', '2024-01-08', '2024-01-15']
+    # R1 P1-2 + NERE-3549 (#14a): two Monday-only assets (>=13d span: 3 Mondays vs 4 Mondays) preserve unified 365/7 basis
+    days = ['2024-01-01', '2024-01-08', '2024-01-15', '2024-01-22']
     spec = {'timezone': 'UTC', 'segments': [{'open': '09:00', 'close': '09:20'}]}
     calendars = {
         asset: SessionCalendar(asset, days[0], days[-1], custom_sessions=dict(spec, dates=days[:n]))
-        for asset, n in [('A', 2), ('B', 3)]
+        for asset, n in [('A', 3), ('B', 4)]
     }
     assert calendar_annual_sessions(calendars['A']) == pytest.approx(365.0 / 7.0)
     assert calendar_annual_sessions(calendars['B']) == pytest.approx(365.0 / 7.0)

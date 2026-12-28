@@ -170,8 +170,7 @@ def _annual_sessions_from_explicit_dates(
     else:
         raw = 365.0 * len(session_dates) / float(span_days)
     empirical = min(_annual_sessions_from_weekdays(active_weekdays), raw)
-    if span_days >= 13 or len(session_dates) > len(active_weekdays):
-        # Confirmed multi-week cadence (repeated weekday) or >=13d span uses empirical rate directly.
+    if span_days >= 13:
         return empirical
     if empirical == short_fallback:
         return short_fallback

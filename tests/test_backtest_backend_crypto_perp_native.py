@@ -4200,3 +4200,122 @@ def test_held_perp_gap_allows_other_contract_fill_with_close_mtm(tmp_path, delay
             initial_capital=1000, fill_model="bar_close", valuation_price_source="bar_close"),
     )
     assert result.ok, result.error
+
+
+@pytest.fixture(scope="module")
+def _nere3549_crypto_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    root = tmp_path_factory.mktemp("nere3549_specs")
+    bars = _bars_4h(_C, [_S0], 100.0)
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda *_a: (100.0,) * 3))
+    return _build_crypto_env(
+        root, bars_rows=bars, signal_rows=[_signal(_S0, 0, 0.1)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks, start=_S0, end=_S0,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "mult_zero", "mult_false", "mult_neg", "mult_nan", "mult_inf",
+        "contract_mult_zero", "rule_point_value_zero",
+        "qty_step_zero", "qty_step_false", "qty_step_neg",
+        "min_qty_zero", "min_qty_false",
+        "lot_size_zero", "lot_size_false", "lot_size_conflict",
+        "min_notional_neg", "min_notional_false",
+    ],
+)
+def test_nere3549_init_instruments_rejects_zero_and_invalid_spec_values(
+    tmp_path: Path, _nere3549_crypto_env: dict[str, Any], case: str
+) -> None:
+    """NERE-3549 (#9): _init_instruments_and_venues fails closed on 0.0/False/negative/NaN/inf/conflicting spec fields."""
+    from tools.backtest_backends._contract_specs import _SPEC_UNSET, ContractSpecRecord
+
+    env = _nere3549_crypto_env
+    base_kw: dict[str, Any] = dict(
+        multiplier=1.0, qty_step=1.0, min_qty=1.0, min_notional=0.0,
+        instrument_kind="linear_perp", venue="BINANCE", settlement_currency="USDT", pnl_model="linear",
+    )
+    rules: Any = _perp_rules(fee_rate=0.0)
+    if case == "mult_zero":
+        spec: Any = ContractSpecRecord(_C, **{**base_kw, "multiplier": 0.0})
+    elif case == "mult_false":
+        spec = ContractSpecRecord(_C, **{**base_kw, "multiplier": False})
+    elif case == "mult_neg":
+        spec = ContractSpecRecord(_C, **{**base_kw, "multiplier": -1.0})
+    elif case == "mult_nan":
+        spec = ContractSpecRecord(_C, **{**base_kw, "multiplier": float("nan")})
+    elif case == "mult_inf":
+        spec = ContractSpecRecord(_C, **{**base_kw, "multiplier": float("inf")})
+    elif case == "contract_mult_zero":
+        spec = SimpleNamespace(
+            multiplier=None, contract_multiplier=0.0, qty_step=1.0, min_qty=1.0, min_notional=0.0,
+            instrument_kind="linear_perp", venue="BINANCE", settlement_currency="USDT", pnl_model="linear",
+        )
+    elif case == "rule_point_value_zero":
+        spec = ContractSpecRecord(_C, **{**base_kw, "multiplier": None})
+        orig_rules = rules
+        rules = SimpleNamespace(
+            defaults=orig_rules.defaults, contracts=orig_rules.contracts,
+            carry_model=orig_rules.carry_model, margin_model=orig_rules.margin_model,
+            price_limit_model=orig_rules.price_limit_model, fill_model=orig_rules.fill_model,
+            fee_model=orig_rules.fee_model,
+            resolve=lambda cid, **_kw: SimpleNamespace(
+                qty_step=1.0, min_qty=1.0, min_notional=0.0, margin_rate=0.1,
+                maintenance_margin_rate=0.05, point_value=0.0,
+            ),
+        )
+    elif case == "qty_step_zero":
+        spec = ContractSpecRecord(_C, **{**base_kw, "qty_step": 0.0})
+        assert spec.lot_size is None and spec.lot_size is not _SPEC_UNSET
+    elif case == "qty_step_false":
+        spec = ContractSpecRecord(_C, **{**base_kw, "qty_step": False})
+    elif case == "qty_step_neg":
+        spec = ContractSpecRecord(_C, **{**base_kw, "qty_step": -0.5})
+    elif case == "min_qty_zero":
+        spec = ContractSpecRecord(_C, **{**base_kw, "min_qty": 0.0})
+    elif case == "min_qty_false":
+        spec = ContractSpecRecord(_C, **{**base_kw, "min_qty": False})
+    elif case == "lot_size_zero":
+        spec = ContractSpecRecord(_C, **{**{k: v for k, v in base_kw.items() if k != "qty_step"}, "lot_size": 0})
+    elif case == "lot_size_false":
+        spec = ContractSpecRecord(_C, **{**{k: v for k, v in base_kw.items() if k != "qty_step"}, "lot_size": False})
+    elif case == "lot_size_conflict":
+        spec = SimpleNamespace(
+            multiplier=1.0, lot_size=2, qty_step=0.5, min_qty=0.5, min_notional=0.0,
+            instrument_kind="linear_perp", venue="BINANCE", settlement_currency="USDT", pnl_model="linear",
+        )
+    elif case == "min_notional_neg":
+        spec = ContractSpecRecord(_C, **{**base_kw, "min_notional": -1.0})
+    else:
+        spec = ContractSpecRecord(_C, **{**base_kw, "min_notional": False})
+
+    with pytest.raises(BacktestBackendError):
+        run_crypto_perp_backtest(
+            record_dir=tmp_path / case / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+            slot=env["slot"], contract_specs={_C: spec}, rules=rules,
+            config=CryptoPerpConfig(initial_capital=10_000.0),
+            bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+        )
+
+
+@pytest.mark.parametrize("via_slot", [False, True])
+def test_nere3549_fractional_instrument_spec(tmp_path: Path, via_slot: bool) -> None:
+    """NERE-3549 R1 P1-1: fractional-step InstrumentSpec succeeds via explicit contract_specs and slot fallback."""
+    env = _build_crypto_env(
+        tmp_path / "inputs", bars_rows=_bars_4h(_C, [_S0], 100.0),
+        signal_rows=[_signal(_S0, 0, 0.1)], specs={_C: {"qty_step": 0.1}},
+        mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100.0,) * 3)),
+        start=_S0, end=_S0,
+    )
+    spec = env["slot"].universe.instrument_spec(_C)
+    result = run_crypto_perp_backtest(
+        record_dir=tmp_path / "record", snapshot_dir=env["snap"],
+        signal_pack=env["signal_dir"], slot=env["slot"],
+        contract_specs={} if via_slot else {_C: spec}, rules=_perp_rules(fee_rate=0.0),
+        config=CryptoPerpConfig(initial_capital=10_000.0),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+    )
+    assert read_execution_record(result.record_dir) is not None
+

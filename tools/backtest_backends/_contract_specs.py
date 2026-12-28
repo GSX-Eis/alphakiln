@@ -251,6 +251,8 @@ class ContractSpecRecord:
                 object.__setattr__(self, "lot_size", 1)
                 object.__setattr__(self, "qty_step", 1.0)
                 valid_qs = True
+            else:
+                object.__setattr__(self, "lot_size", None)
         else:
             valid_ls = isinstance(self.lot_size, Integral) and not isinstance(self.lot_size, bool) and int(self.lot_size) >= 1
             if self.qty_step is None and valid_ls:
@@ -290,6 +292,16 @@ def load_contract_specs(
     smaps: dict[str, dict[str, str]] = {k: {} for k in ("product_root", "instrument_kind", "venue", "settlement_currency", "pnl_model")}
     _STR_COLS = tuple(smaps)
 
+    def _merge_mult(cid: str, val: Any) -> None:
+        if val is None or val is pd.NA:
+            return
+        if isinstance(val, bool) or not isinstance(val, (Real, Decimal)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+            raise ContractSpecConflictError("multiplier", f"Invalid multiplier for {cid}: {val!r}")
+        fv = float(val)
+        if cid in db_mults and abs(db_mults[cid] - fv) > 1e-9:
+            raise ContractSpecConflictError("multiplier", f"Conflicting multiplier for {cid}")
+        db_mults[cid] = fv
+
     def _merge_float(kind: str, cid: str, val: Any, *, allow_zero: bool = False) -> None:
         if val is None or (isinstance(val, float) and math.isnan(val)) or pd.isna(val):
             return
@@ -326,8 +338,7 @@ def load_contract_specs(
             cid = inst_id.strip()
             if (norm_exp := _norm_date_value(raw_exp, f"instrument_metadata.{cid}")) is not None:
                 db_expiries[cid] = norm_exp
-            if raw_m is not None and not pd.isna(raw_m) and math.isfinite(float(raw_m)) and float(raw_m) > 0.0:
-                db_mults[cid] = float(raw_m)
+            _merge_mult(cid, raw_m)
             _merge_float("qty_step", cid, raw_qs)
             _merge_float("qty_step", cid, raw_ls)
             _merge_float("min_qty", cid, raw_mq)
@@ -348,11 +359,7 @@ def load_contract_specs(
                 spec = universe.instrument_spec(cid)
             except (KeyError, LookupError, ValueError):
                 continue
-            sm = getattr(spec, "contract_multiplier", None)
-            if sm is not None and math.isfinite(float(sm)) and float(sm) > 0.0:
-                if cid in db_mults and abs(db_mults[cid] - float(sm)) > 1e-9:
-                    raise ContractSpecConflictError("multiplier", f"Conflicting multiplier for {cid}")
-                db_mults[cid] = float(sm)
+            _merge_mult(cid, getattr(spec, "contract_multiplier", None))
             for attr in _EXPIRY_COLS:
                 if (se := _norm_date_value(getattr(spec, attr, None), f"slot.universe.{cid}")) is not None:
                     if cid in db_expiries and db_expiries[cid] != se:

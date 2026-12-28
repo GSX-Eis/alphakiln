@@ -592,3 +592,75 @@ def test_nere3335_r1_pure_ridge_quantile_matches_hand_solution(positive: bool) -
     objective = -model.score(X, y) + 0.5 * float(np.dot(model.coef_, model.coef_))
     np.testing.assert_allclose(model.coef_, [0.5], atol=1e-5, rtol=0.0)
     assert objective == pytest.approx(0.375, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("w0", "w1", "expected"),
+    [
+        ({"f1": 0.5, "f2": np.nan, "f3": 0.0}, {"f1": 0.0, "f2": np.nan, "f3": 0.5}, 0.0),
+        ({"f1": np.nan, "f2": np.inf}, {"f1": np.nan, "f2": -np.inf}, 0.0),
+        ({"f1": 0.5, "f2": np.inf}, {"f1": 0.5, "f2": 0.0}, 1.0),
+        ({"f1": 0.0, "f2": np.nan}, {"f1": 0.0, "f2": -np.inf}, 0.0),
+        ({"f1": 0.5, "f2": None}, {"f1": 0.5, "f2": "bad"}, 1.0),
+    ],
+    ids=["nan-disjoint", "all-nonfinite", "inf-ignored", "empty-union", "coerced-nonnumeric"],
+)
+def test_nere3549_jaccard_stability_excludes_nonfinite_weights(
+    w0: dict[str, object], w1: dict[str, object], expected: float
+) -> None:
+    """NERE-3549 (#8): NaN/±inf/non-numeric weights are excluded from selected factor sets."""
+    from factor_synthesis.diagnostics.stability_analyzer import compute_jaccard_stability
+
+    mean_j, series_j = compute_jaccard_stability([pd.Series(w0), pd.Series(w1)], logging.getLogger(__name__))
+    assert mean_j == pytest.approx(expected)
+    assert series_j == [pytest.approx(expected)]
+
+
+def test_nere3549_multicollinearity_diagnostics_excludes_nonfinite_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """NERE-3549 (#8): run_multicollinearity_diagnostics excludes NaN/±inf weights and fails closed on non-finite Jaccard."""
+    import factor_synthesis.diagnostics as diag_mod
+
+    rng = np.random.default_rng(3549)
+    factor_df = pd.DataFrame(
+        {"f1": rng.normal(size=40), "f2": rng.normal(size=40), "f3": rng.normal(size=40), "f4": rng.normal(size=40)}
+    )
+    cfg = {
+        "multicollinearity_diagnostics": {
+            "enabled": True,
+            "jaccard_threshold": 0.5,
+            "vif_threshold": 10.0,
+            "condition_number_threshold": 30.0,
+            "weight_cv_threshold": 2.0,
+            "save_detailed_report": True,
+        },
+        "output_settings": {"weights_output_dir": str(tmp_path)},
+        "synthesis_methods": {"lasso": {}},
+    }
+    w_rows = [
+        pd.Series({"f1": 0.5, "f2": 0.4, "f3": np.nan, "f4": np.inf}),
+        pd.Series({"f1": 0.5, "f2": 0.4, "f3": -np.inf, "f4": np.nan}),
+    ]
+    res = diag_mod.run_multicollinearity_diagnostics(
+        w_rows, ["f1", "f2", "f3", "f4"], factor_df, cfg, logging.getLogger(__name__)
+    )
+    assert res["jaccard_mean"] == pytest.approx(1.0)
+    assert set(res["vif_metrics"].keys()) == {"f1", "f2"}
+
+    # Non-finite jaccard_mean must fail closed across diagnostics_passed, recommendations, and CSV report.
+    for bad_j in (np.nan, np.inf):
+        monkeypatch.setattr(diag_mod, "compute_jaccard_stability", lambda _rows, _log, v=bad_j: (v, []))
+        bad_dir = tmp_path / f"bad_{'nan' if np.isnan(bad_j) else 'inf'}"
+        bad_cfg = {**cfg, "output_settings": {"weights_output_dir": str(bad_dir)}}
+        bad_res = diag_mod.run_multicollinearity_diagnostics(
+            w_rows, ["f1", "f2", "f3", "f4"], factor_df, bad_cfg, logging.getLogger(__name__)
+        )
+        assert bad_res["diagnostics_passed"] is False
+        assert any("Jaccard" in msg for msg in bad_res["issues_found"])
+        assert any("Stability Selection" in rec for rec in bad_res["recommendations"])
+        reports = list(bad_dir.glob("lasso_diagnostics_*.csv"))
+        assert len(reports) == 1
+        j_row = pd.read_csv(reports[0]).loc[lambda df: df["metric_type"] == "jaccard_stability"].iloc[0]
+        assert bool(j_row["passed"]) is False
+
