@@ -1,8 +1,12 @@
 """Fail-closed disk cache for Causal Gate v2 verification evidence."""
 from __future__ import annotations
 
-import ast, contextvars, datetime, enum, functools, hashlib, importlib.util, inspect, json, logging, math, os, re, sys, sysconfig
+import abc, ast, collections.abc, contextvars, datetime, enum, functools, hashlib, importlib.util, inspect, json, logging, math, os, re, sys, sysconfig
 import tempfile, time, types, typing, zoneinfo
+try:
+    import _abc
+except ImportError:
+    _abc = None
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
@@ -63,6 +67,16 @@ _PAYLOAD_KEYS = frozenset({
 })
 _CLASS_META_KEYS = frozenset("__module__ __doc__ __dict__ __weakref__ __annotations__ __firstlineno__ "
                              "__static_attributes__ __slots__ __abstractmethods__ _abc_impl".split())
+_STDLIB_ABC_TYPES: dict[tuple[str, str], type] = {
+    **{("collections.abc", name): getattr(collections.abc, name) for name in collections.abc.__all__},
+    ("abc", "ABCMeta"): abc.ABCMeta,
+}
+_STDLIB_ABC_HOOKS: dict[type, Any] = {
+    cls: cls.__dict__.get("__subclasshook__")
+    for (mod, _), cls in _STDLIB_ABC_TYPES.items()
+    if mod == "collections.abc"
+}
+_STDLIB_ABCMETA_CHECKS = (abc.ABCMeta.__instancecheck__, abc.ABCMeta.__subclasscheck__)
 _DC_DUNDERS = frozenset("__init__ __repr__ __eq__ __ne__ __lt__ __le__ __gt__ __ge__ "
                         "__hash__ __setattr__ __delattr__".split())
 _GATE_BOOL_KEYS = ("ok", "fast_path_requested", "fast_path_allowed", "historical_revision")
@@ -340,6 +354,39 @@ class _LiveFingerprinter:
             factor, helper_hashes, on_local_module, {}, set(),
         )
 
+    def _abc_registration_state(self, root: type) -> list[Any]:
+        seen, stack, reg_fps, hook_fps = set(), [root], set(), set()
+        while stack:
+            cls = stack.pop()
+            if cls in seen:
+                continue
+            seen.add(cls)
+            if cls in _STDLIB_ABC_HOOKS and cls.__dict__.get("__subclasshook__") is not _STDLIB_ABC_HOOKS[cls]:
+                raise TypeError(f"Mutated stdlib ABC __subclasshook__ cannot be cached: {cls.__qualname__}")
+            if _abc is not None:
+                try:
+                    raw_reg = _abc._get_dump(cls)[0]
+                except TypeError as exc:
+                    raise TypeError(f"Unable to inspect ABC registration state for {cls.__qualname__}") from exc
+            else:
+                raw_reg = getattr(cls, "_abc_registry", None)
+            if raw_reg is None:
+                raise TypeError(f"Unable to inspect ABC registration state for {cls.__qualname__}")
+            for entry in raw_reg:
+                target = entry() if callable(entry) else entry
+                if target is None:
+                    continue
+                if (_disk_source_path(target) is None and bool(getattr(target, "__flags__", 0) & (1 << 9))
+                        and getattr(sys.modules.get(getattr(target, "__module__", "")), target.__name__, None) is not target):
+                    raise TypeError(f"Dynamic ABC virtual subclass cannot be cached: {target.__qualname__}")
+                reg_fps.add(_sha256(self.fingerprint(target)))
+            if cls is not root and "__subclasshook__" in cls.__dict__:
+                csrc = _disk_source_path(cls)
+                if csrc is None or _classify_py_path(csrc) != (True, None):
+                    hook_fps.add(_sha256(self.fingerprint(cls)))
+            stack.extend(cls.__subclasses__())
+        return [sorted(reg_fps), sorted(hook_fps)]
+
     def _pinned_ref(self, kind: str, mod_name: str, qname: str, path: Path | None) -> list[Any]:
         if path is None:
             return [f"ext_{kind}", f"{mod_name}.{qname}"]
@@ -407,6 +454,8 @@ class _LiveFingerprinter:
         if isinstance(val, (list, tuple, set, frozenset)):
             return [type(val).__name__, [fp(v) for v in val]
                     if isinstance(val, (list, tuple)) else sorted(_sha256(fp(v)) for v in val)]
+        if type(val) is slice:
+            return ["slice", fp(val.start), fp(val.stop), fp(val.step)]
         if isinstance(val, Mapping):
             return ["mapping", sorted(([fp(k), fp(v)] for k, v in val.items()), key=_sha256)]
         if hasattr(val, "py_func") and isinstance(val.py_func, types.FunctionType):
@@ -473,6 +522,18 @@ class _LiveFingerprinter:
             if isinstance(val, type) and (csrc := _disk_source_path(val)) is not None:
                 if _is_repo_infra_file(csrc):
                     return self._pinned_ref("type", ma, val.__qualname__, csrc)
+                if (
+                    _classify_py_path(csrc) == (True, None)
+                    and val.__qualname__ == val.__name__
+                    and _STDLIB_ABC_TYPES.get((ma, val.__name__)) is val
+                    and getattr(collections.abc if ma == "collections.abc" else abc, val.__name__, None) is val
+                ):
+                    if (abc.ABCMeta.__instancecheck__, abc.ABCMeta.__subclasscheck__) != _STDLIB_ABCMETA_CHECKS:
+                        raise TypeError("Mutated abc.ABCMeta checks cannot be cached")
+                    ref = self._pinned_ref("type", ma, val.__qualname__, None)
+                    if ma == "abc":
+                        return ref
+                    return ["stdlib_abc", ref, self._abc_registration_state(val)]
                 is_imm_ext_c = bool(getattr(val, "__flags__", 0) & (1 << 8)) and _classify_py_path(csrc)[1] is None
                 if not is_imm_ext_c:
                     self.helper_hashes[str(csrc)] = _sha256(csrc)
