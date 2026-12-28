@@ -263,6 +263,19 @@ def test_nere3419_trade_context_fallback_and_reset(tmp_path):
             {"2025-01-08": ["000001.XSHE"]},
             {"2025-01-08": []},
         ),
+        (
+            [
+                "POOL_DUMP|2025-01-08|1|000001.XSHE",
+                "REBALANCE|2025-01-08|target_count=1|top3=000001.XSHE",
+                "POOL_DUMP|2025-01-10|1|000002.XSHE",
+                "卖出[000001.XSHE]",
+                "POOL_DUMP|2025-01-10|1|000002.XSHE",
+                "买入[000002.XSHE]",
+                "REBALANCE|2025-01-10|target_count=1|top3=000002.XSHE",
+            ],
+            {"2025-01-08": [], "2025-01-10": ["000002.XSHE"]},
+            {"2025-01-08": ["000001.XSHE"], "2025-01-10": []},
+        ),
     ],
     ids=[
         "period2_pre_rebalance_trades",
@@ -270,6 +283,7 @@ def test_nere3419_trade_context_fallback_and_reset(tmp_path):
         "pending_flushes_to_current_on_next_pool",
         "pending_flushes_to_current_on_mismatched_rebalance",
         "first_period_pool_fallback_at_eof",
+        "next_pool_marker_flushes_pending_even_on_same_date",
     ],
 )
 def test_nere3477_jq_log_two_layer_trade_date_binding(
@@ -282,3 +296,26 @@ def test_nere3477_jq_log_two_layer_trade_date_binding(
     parsed = parse_jq_log(str(log))
     assert {d: e["trades"]["buy"] for d, e in parsed.items()} == expected_buys
     assert {d: e["trades"]["sell"] for d, e in parsed.items()} == expected_sells
+
+
+def test_nere3477_prefixed_trade_survives_factor_date_merge(tmp_path):
+    from tools.alignment.parse_jq_backtest_log import parse_jq_log
+
+    log = tmp_path / "jq.log"
+    log.write_text(
+        "\n".join(
+            [
+                "REBALANCE|2025-01-10|target_count=1|top3=000002.XSHE",
+                "WEIGHT|2025-01-10|f1|w=1.0",
+                "POOL_DUMP|2025-01-13|1|000001.XSHE",
+                "REBALANCE|2025-01-13|target_count=1|top3=000001.XSHE",
+                "2025-01-10 09:30:00 - INFO - 买入[000002.XSHE]",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    parsed = parse_jq_log(str(log))
+    assert parsed["2025-01-10"]["trades"]["buy"] == ["000002.XSHE"]
+    assert parsed["2025-01-10"]["rebalance"] == {"target_count": 1, "top3": ["000002.XSHE"]}
+    assert parsed["2025-01-10"]["weights"] == {}
+    assert parsed["2025-01-13"]["weights"] == {"f1": 1.0}

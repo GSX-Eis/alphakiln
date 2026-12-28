@@ -138,7 +138,7 @@ def build_lasso_selection_record(model_info: dict, synthesis_config: dict) -> di
             "residual_sleeve_selected_features", []
         ),
         "residual_sleeve_coefficients": model_info.get(
-            "residual_sleeve_coefficients", {}
+            "residual_sleeve_coefficients"
         ),
         "cv_factor_count": model_info.get("cv_factor_count"),
         "factor_count_grid": model_info.get("factor_count_grid", []),

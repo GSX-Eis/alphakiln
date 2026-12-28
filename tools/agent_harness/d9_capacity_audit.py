@@ -561,14 +561,29 @@ def build_capacity_audit(
             ordinal=ordinal,
             field="weights",
         )
-        if (
-            "residual_sleeve_coefficients" in selection
-            and selection["residual_sleeve_coefficients"] is not None
-        ):
-            fitted_coefficients = _validate_numeric_mapping(
-                selection["residual_sleeve_coefficients"],
+        raw_fitted_count = selection.get("residual_sleeve_n_selected")
+        if isinstance(raw_fitted_count, bool):
+            raise _artifact_error(
+                "invalid residual_sleeve_n_selected",
+                ordinal=ordinal,
+                field="residual_sleeve_n_selected",
+            )
+        raw_residual_coeffs = selection.get("residual_sleeve_coefficients")
+        if raw_residual_coeffs is not None:
+            validated_residual_coeffs = _validate_numeric_mapping(
+                raw_residual_coeffs,
                 ordinal=ordinal,
                 field="residual_sleeve_coefficients",
+            )
+            # Legacy positive-gamma bundles defaulted missing sleeve coefficients to `{}`
+            # with `residual_sleeve_n_selected=None`; treat that exact shape as omitted.
+            is_legacy_empty = (
+                len(validated_residual_coeffs) == 0
+                and raw_fitted_count is None
+                and gamma > 0
+            )
+            fitted_coefficients = (
+                weights if is_legacy_empty else validated_residual_coeffs
             )
         else:
             fitted_coefficients = weights
@@ -587,8 +602,8 @@ def build_capacity_audit(
                 ] += 1
         fallback = selection.get("cv_fallback_reason")
         fallbacks[str(fallback) if fallback else "none"] += 1
-        fitted_count = selection.get("residual_sleeve_n_selected")
-        if isinstance(fitted_count, bool) or not isinstance(fitted_count, int):
+        fitted_count = raw_fitted_count
+        if not isinstance(fitted_count, int):
             fitted_count = sum(value != 0 for value in fitted_coefficients.values())
         windows.append(
             {
