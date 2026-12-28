@@ -14,7 +14,7 @@ from backtest_and_analysis.execution_record.metrics import (
     _group_session_dates, _resolve_annual_trading_days, _resolve_fill_session_positions, compute_record_metrics,
 )
 from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError, TABLE_SCHEMAS
-from utils.session_calendar import CalendarCoverageError, SessionCalendar
+from utils.session_calendar import CalendarCoverageError, SessionCalendar, VERIFIED_XSHG
 from utils.time_axis import Frequency
 
 DropTopKMode = Literal["attribution", "counterfactual_rerun"]
@@ -607,6 +607,42 @@ def _align_returns(
                 raise ValueError(f"{label} return ({r_val!r}) implies non-positive equity before final session on {d!r}")
     return out
 
+def _date_only_weekly_dates(
+    session_calendar: SessionCalendar, s_date: str | None, e_date: str | None,
+) -> list[str]:
+    win_start, win_end = session_calendar.validate_coverage(
+        session_calendar.start if s_date is None else s_date,
+        session_calendar.end if e_date is None else e_date,
+    )
+    all_sessions = session_calendar.sessions()
+    if not all_sessions.size:
+        return []
+    by_week: dict[pd.Timestamp, list[pd.Timestamp]] = {}
+    for ts in all_sessions:
+        monday = ts - pd.Timedelta(days=int(ts.weekday()))
+        by_week.setdefault(monday, []).append(ts)
+    cal_start, cal_end = session_calendar.start, session_calendar.end
+    weekdays = {int(ts.weekday()) for ts in all_sessions}
+    min_wd, max_wd = min(weekdays), max(weekdays)
+    ref_id = "XSHG" if session_calendar.calendar_id == VERIFIED_XSHG else session_calendar.calendar_id
+
+    def _week_covered(monday: pd.Timestamp) -> bool:
+        sunday = monday + pd.Timedelta(days=6)
+        if cal_start <= monday and sunday <= cal_end:
+            return True
+        try:
+            ref_sessions = SessionCalendar(ref_id, monday, sunday).sessions()
+        except (KeyError, ValueError, RuntimeError):
+            return cal_start <= monday + pd.Timedelta(days=min_wd) and monday + pd.Timedelta(days=max_wd) <= cal_end
+        return all(cal_start <= ts <= cal_end for ts in ref_sessions)
+
+    return [
+        week[-1].strftime("%Y-%m-%d")
+        for monday, week in sorted(by_week.items())
+        if win_start <= week[-1] <= win_end and _week_covered(monday)
+    ]
+
+
 def _blend_returns(r_base: np.ndarray, r_cand: np.ndarray, *, w_base: float, w_cand: float, rebalance: RebalanceRule) -> np.ndarray:
     if rebalance == "daily":
         return (w_base * r_base if w_base != 0.0 else 0.0) + (w_cand * r_cand if w_cand != 0.0 else 0.0)
@@ -658,28 +694,7 @@ def compute_delta_sharpe(
             grid = session_calendar.bar_grid(bar_frequency, s_date, e_date)
             expected_dates = [str(d) for d in grid["session_id"].tolist()]
         else:
-            win_start, win_end = session_calendar.validate_coverage(
-                session_calendar.start if s_date is None else s_date,
-                session_calendar.end if e_date is None else e_date,
-            )
-            all_sessions = session_calendar.sessions()
-            by_week: dict[pd.Timestamp, list[pd.Timestamp]] = {}
-            for ts in all_sessions:
-                monday = ts - pd.Timedelta(days=int(ts.weekday()))
-                by_week.setdefault(monday, []).append(ts)
-            if all_sessions.size:
-                weekdays = {int(ts.weekday()) for ts in all_sessions}
-                min_wd, max_wd = min(weekdays), max(weekdays)
-                cal_start, cal_end = session_calendar.start, session_calendar.end
-                expected_dates = [
-                    week[-1].strftime("%Y-%m-%d")
-                    for monday, week in sorted(by_week.items())
-                    if cal_start <= monday + pd.Timedelta(days=min_wd)
-                    and monday + pd.Timedelta(days=max_wd) <= cal_end
-                    and win_start <= week[-1] <= win_end
-                ]
-            else:
-                expected_dates = []
+            expected_dates = _date_only_weekly_dates(session_calendar, s_date, e_date)
     else:
         expected_dates = [ts.strftime("%Y-%m-%d") for ts in session_calendar.sessions(s_date, e_date)]
     cand_arr = _align_returns(

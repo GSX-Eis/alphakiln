@@ -1556,11 +1556,13 @@ def test_nere3502_date_only_weekly_window_matches_bar_grid(
 @pytest.mark.parametrize(("cal_start", "cal_end", "win_start", "win_end", "expected_dates"), [
     ("2025-01-08", "2025-01-24", "2025-01-10", "2025-01-24", ["2025-01-17", "2025-01-24"]),
     ("2025-01-06", "2025-01-22", "2025-01-06", "2025-01-22", ["2025-01-10", "2025-01-17"]),
+    ("2024-09-23", "2024-09-30", None, None, ["2024-09-27", "2024-09-30"]),
+    ("2024-10-08", "2024-10-18", None, None, ["2024-10-11", "2024-10-18"]),
 ])
 def test_nere3502_date_only_weekly_excludes_incomplete_calendar_week(
-    cal_start: str, cal_end: str, win_start: str, win_end: str, expected_dates: list[str],
+    cal_start: str, cal_end: str, win_start: str | None, win_end: str | None, expected_dates: list[str],
 ) -> None:
-    """NERE-3502 R1 P1-1 (I2): date-only TradingCalendar excludes incomplete boundary calendar weeks like SessionCalendar."""
+    """NERE-3502 R1 P1-1 & R2 P1-4 (I2): date-only TradingCalendar matches SessionCalendar on truncated and holiday boundary weeks."""
     from utils.session_calendar import TradingCalendar
 
     clocked = SessionCalendar("XSHG", cal_start, cal_end)
