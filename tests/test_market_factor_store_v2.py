@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from base64 import b64decode
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -1766,3 +1766,65 @@ def test_commit_failure_restores_manifest_and_view_f5(tmp_path: Path, scenario: 
             assert retry["verification"]["ok"] is True
             assert set(read_approved_values(path, connection=con).batch_id) == {"v1"}
             assert con.execute("SELECT DISTINCT batch_id FROM memory.main.published").fetchall() == [("v1",)]
+
+
+def test_publish_temp_cleanup_failure_f3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calendar: SessionCalendar,
+) -> None:
+    """Gate 1 R1 P0-1 (NERE-3489): successful os.replace skips temp unlink so cleanup errors cannot split manifest/view."""
+    store = MarketFactorValueStore(tmp_path / "store")
+    _, rec, _ = _commit_month_batch(
+        store, calendar, factor_id="alpha", batch_id="v1",
+        revision_id="v1", start_session="2026-01-05", end_session="2026-01-16",
+    )
+    entry = _published_entry(store, "alpha", ("v1",), rec["factor_identity_hash"], "v1")
+    path = tmp_path / "publish.json"
+    unlink = Path.unlink
+
+    def cleanup(candidate: Path, *args: object, **kwargs: object) -> None:
+        if candidate.name.startswith(".publish.json.") and candidate.suffix == ".tmp" and path.is_file():
+            raise OSError("injected temporary-file cleanup failure")
+        return unlink(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", cleanup)
+    with duckdb.connect() as con:
+        try:
+            apply_approved_publish(path, [entry], duckdb_conn=con, view_name="published")
+        except OSError:
+            views = con.execute("SELECT view_name FROM duckdb_views() WHERE view_name = 'published'").fetchall()
+            assert views == [] and not path.exists(), (views, path.exists())
+        else:
+            assert set(read_approved_values(path, connection=con).batch_id) == {"v1"}
+            assert con.execute("SELECT DISTINCT batch_id FROM published").fetchall() == [("v1",)]
+
+
+def test_refresh_uses_current_manifest_across_rollback(tmp_path: Path, calendar: SessionCalendar) -> None:
+    """Gate 1 R1 P1-1 (NERE-3489): create_approved_view locks manifest path across load+DDL so rollback is never overwritten."""
+    path = tmp_path / "publish.json"
+    ready, resume = Event(), Event()
+    with duckdb.connect() as con, con.cursor() as refresh_con, ThreadPoolExecutor(2) as pool:
+        for rev in ("v1", "v2"):
+            store = MarketFactorValueStore(tmp_path / rev)
+            _, rec, _ = _commit_month_batch(
+                store, calendar, factor_id="alpha", batch_id=rev,
+                revision_id=rev, start_session="2026-01-05", end_session="2026-01-16",
+            )
+            entry = _published_entry(store, "alpha", (rev,), rec["factor_identity_hash"], rev)
+            apply_approved_publish(path, [entry], duckdb_conn=con, view_name="published")
+
+        class PausedRefresh:
+            def execute(self, sql: str) -> object:
+                if sql.startswith("CREATE OR REPLACE VIEW"):
+                    ready.set()
+                    assert resume.wait(5)
+                return refresh_con.execute(sql)
+
+        refresh = pool.submit(create_approved_view, PausedRefresh(), path, "published")
+        assert ready.wait(5)
+        rollback = pool.submit(rollback_to_last_known_good, path, duckdb_conn=con, view_name="published")
+        wait([rollback], timeout=1)
+        resume.set()
+        refresh.result()
+        rollback.result()
+        assert set(read_approved_values(path, connection=con).batch_id) == {"v1"}
+        assert con.execute("SELECT DISTINCT batch_id FROM published").fetchall() == [("v1",)]

@@ -132,16 +132,20 @@ def _manifest_lock(manifest_path: Path) -> Iterator[None]:
 
 
 def _atomic_write_bytes(manifest_path: Path, payload: bytes) -> str:
+    digest = hashlib.sha256(payload).hexdigest()
     tmp_path = manifest_path.with_name(f".{manifest_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    replaced = False
     try:
         with tmp_path.open("wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, manifest_path)
+        replaced = True
     finally:
-        tmp_path.unlink(missing_ok=True)
-    return hashlib.sha256(payload).hexdigest()
+        if not replaced:
+            tmp_path.unlink(missing_ok=True)
+    return digest
 
 
 def _atomic_write_manifest(manifest_path: Path, manifest: PublishManifest) -> str:
@@ -197,10 +201,22 @@ def create_approved_view(
     view_name: str = DEFAULT_APPROVED_VIEW_NAME,
 ) -> None:
     """Create or refresh a DuckDB view aggregating approved batches across physical store roots."""
-    qualified = _resolve_qualified_view(connection, view_name)
-    ddl, _ = _build_approved_view_sql(_coerce_manifest(manifest), view_name, target_sql=qualified)
-    connection.execute("SET TimeZone = 'UTC'")
-    connection.execute(ddl)
+    reader._validate_view_name(view_name)
+
+    def _apply(resolved: PublishManifest) -> None:
+        qualified = _resolve_qualified_view(connection, view_name)
+        ddl, _ = _build_approved_view_sql(resolved, view_name, target_sql=qualified)
+        connection.execute("SET TimeZone = 'UTC'")
+        connection.execute(ddl)
+
+    if isinstance(manifest, (str, Path)):
+        path = Path(manifest).expanduser().resolve()
+        if not path.parent.is_dir():
+            load_publish_manifest(path)
+        with _manifest_lock(path):
+            _apply(load_publish_manifest(path))
+    else:
+        _apply(_coerce_manifest(manifest))
 
 
 def read_approved_values(
