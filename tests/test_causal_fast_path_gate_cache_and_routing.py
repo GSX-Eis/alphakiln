@@ -3147,3 +3147,97 @@ def test_nere3560_stdlib_abc_registration_invalidates_fingerprint_and_cache(
         f1 = f2 = f3 = cls = reg_probe = None
         gc.collect()
 
+
+def test_nere3562_two_stage_causal_gate_cache_invalidation_and_scope_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3562: two-stage gate cache restores _causal_gate_scope & streaming mode; source/chunk/scope edits miss 100%."""
+    import gc
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from test_cn_equity_bars_slot import _build_5min_16d_native_db
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+    from utils.market_db.bindings import open_market_db
+
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    db_path, days = _build_5min_16d_native_db(tmp_path / "two_stage_cache.duckdb")
+    insts = ["000001.XSHE", "600000.XSHG", "600001.XSHG"]
+    cdir = tmp_path / "gate_cache"
+    cold_runs = _track_cold_gates(monkeypatch)
+    fpy = tmp_path / "nere3562_two_stage_cached.py"
+
+    def _write_factor(s1_expr: str, s2_expr: str, chunk_sessions: int = 4) -> None:
+        fpy.write_text(
+            "import numpy as np\n"
+            "import pandas as pd\n"
+            "from utils.factor_base import FactorBase\n"
+            "class CachedTwoStage5Min(FactorBase):\n"
+            "    CAUSAL_VECTORIZED = True\n"
+            f"    CHUNK_SESSIONS = {chunk_sessions}\n"
+            "    def reduce_intraday_session(self, bar_chunk):\n"
+            "        ordered = bar_chunk.sort_values(['instrument_id', 'timestamp_utc'])\n"
+            "        obs = ordered.loc[ordered['observed']]\n"
+            "        grp = obs.groupby(['session_id', 'instrument_id'], sort=False)\n"
+            f"        val = ({s1_expr}).rename('f').reset_index()\n"
+            "        return val\n"
+            "    def calculate_daily_from_reduced(self, daily_panel):\n"
+            "        ordered = daily_panel.sort_values(['instrument_id', 'timestamp_utc'])\n"
+            f"        out = ordered.groupby('instrument_id', sort=False)['f'].transform(lambda s: {s2_expr})\n"
+            "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=out.to_numpy())\n",
+            encoding="utf-8",
+        )
+
+    loaded_mods: list[str] = []
+    try:
+        _write_factor("(grp['close'].last() / grp['open'].first()) - 1.0", "s.rolling(3, min_periods=2).mean()", chunk_sessions=4)
+        cls1 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+        loaded_mods.append(cls1.__module__)
+        with open_market_db(db_path) as (conn, _, _):
+            slot = build_cn_equity_bars(conn, frequency="5min")
+            kw = dict(stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+            f1 = cls1(None, "ts_c", days[0], days[9], **kw)
+            g1 = verify_factor_causality(f1, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g1.ok and g1.cache_hit is False and g1.resolved_reason == "dynamic_pit_intraday_two_stage"
+            assert cold_runs[0] == 1
+
+            # Warm hit restores _causal_gate_scope and _causal_gate_intraday_streaming.
+            f2 = cls1(None, "ts_c", days[0], days[9], **kw)
+            g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g2.ok and g2.cache_hit is True and g2.resolved_reason == "dynamic_pit_intraday_two_stage"
+            assert f2._causal_gate_scope == build_causal_gate_scope(f2)
+            assert f2._causal_gate_intraday_streaming == "two_stage"
+            assert cold_runs[0] == 1
+
+            # Expanding end_date misses cache (Scope-Bound).
+            f_exp = cls1(None, "ts_c", days[0], days[-1], **kw)
+            g_exp = verify_factor_causality(f_exp, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g_exp.ok and g_exp.cache_hit is False and cold_runs[0] == 2
+
+            # Changing chunk_sessions misses cache.
+            f_cs = cls1(None, "ts_c", days[0], days[9], **kw)
+            f_cs.chunk_sessions = 5
+            g_cs = verify_factor_causality(f_cs, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g_cs.ok and g_cs.cache_hit is False and cold_runs[0] == 3
+
+            # Editing Stage-1 reduce_intraday_session source misses cache.
+            _write_factor("(grp['high'].max() / grp['low'].min()) - 1.0", "s.rolling(3, min_periods=2).mean()", chunk_sessions=4)
+            cls2 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+            loaded_mods.append(cls2.__module__)
+            f_s1 = cls2(None, "ts_c", days[0], days[9], **kw)
+            g_s1 = verify_factor_causality(f_s1, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g_s1.ok and g_s1.cache_hit is False and cold_runs[0] == 4
+
+            # Editing Stage-2 calculate_daily_from_reduced source misses cache.
+            _write_factor("(grp['high'].max() / grp['low'].min()) - 1.0", "s.rolling(4, min_periods=2).mean()", chunk_sessions=4)
+            cls3 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+            loaded_mods.append(cls3.__module__)
+            f_s2 = cls3(None, "ts_c", days[0], days[9], **kw)
+            g_s2 = verify_factor_causality(f_s2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g_s2.ok and g_s2.cache_hit is False and cold_runs[0] == 5
+    finally:
+        for m in loaded_mods:
+            sys.modules.pop(m, None)
+        gc.collect()
+
+

@@ -570,47 +570,48 @@ def dispatch_causal_slot_values(
             self, clock, targets, force_recalculate=force_recalculate, remember=remember, calculate=False
         )
 
-    mode, reason = mode_mod.resolve_slot_execution_mode(
-        self, factor_base_cls, requested_mode=execution_mode, bar_grid=bar
-    )
+    from utils.factor_core import intraday_streaming
+
+    mode, reason = mode_mod.resolve_slot_execution_mode(self, factor_base_cls, requested_mode=execution_mode, bar_grid=bar)
     self.last_slot_execution_mode = mode
-    metrics = dict(getattr(self, "last_performance_metrics", {}) or {})
-    metrics.update({"slot_execution_mode": mode, "slot_execution_reason": reason, "slot_cache_hit": False})
+    metrics = {**(getattr(self, "last_performance_metrics", {}) or {}), "slot_execution_mode": mode, "slot_execution_reason": reason, "slot_cache_hit": False}
+    streaming_mode = ("two_stage" if (bar and reason in ("dynamic_pit_intraday_two_stage", "intraday_two_stage"))
+                      else "overlap_window" if (bar and reason in ("dynamic_pit_intraday_overlap", "intraday_overlap")) else None)
+    exp_cs = intraday_streaming.resolve_intraday_chunk_sessions(self) if streaming_mode is not None else None
     is_dyn_bar = bar and mode_mod.uses_factor_adjusted_pricing(self)
-    planned_pit_mode = (
-        "one_pass" if (is_dyn_bar and reason == "dynamic_pit_one_pass")
-        else ("same_anchor_pit_replay" if (is_dyn_bar and reason == "dynamic_pit_same_anchor_pit_replay")
-              else ("pit_replay" if is_dyn_bar else None))
-    )
+    planned_pit_mode = ("one_pass" if (is_dyn_bar and reason in ("dynamic_pit_one_pass", "dynamic_pit_intraday_two_stage", "dynamic_pit_intraday_overlap"))
+                        else "same_anchor_pit_replay" if (is_dyn_bar and reason == "dynamic_pit_same_anchor_pit_replay")
+                        else ("pit_replay" if is_dyn_bar else None))
 
     inc_spec = mode_mod.get_incremental_spec(self)
     skip_panel_cache = not bar and getattr(self, "_panel_cache_disabled", False)
     pre_key = None if skip_panel_cache else cache_mod.build_slot_pre_read_cache_key(
-        self, factor_base_cls, stock_filter_cls, apply_pit_adjustment,
-        clock, targets, mode, remember=remember, incremental_spec=inc_spec,
-        pit_execution_mode=planned_pit_mode,
+        self, factor_base_cls, stock_filter_cls, apply_pit_adjustment, clock, targets, mode,
+        remember=remember, incremental_spec=inc_spec, pit_execution_mode=planned_pit_mode,
     )
     if not force_recalculate and pre_key is not None:
         cached = cache_mod.load_slot_pre_read_cache(self, pre_key, targets, remember=remember)
+        cached_fp = cached.attrs.get("factor_input_fingerprint") if cached is not None else None
         if cached is not None:
-            cached_fp = cached.attrs.get("factor_input_fingerprint")
-            cached_pit = cached_fp.get("pit_execution_mode") if isinstance(cached_fp, dict) else None
-            if planned_pit_mode is not None and cached_pit != planned_pit_mode:
+            c_pit, c_sm, c_cs = (cached_fp.get(k) if isinstance(cached_fp, dict) else None for k in ("pit_execution_mode", "intraday_streaming_mode", "chunk_sessions"))
+            if (planned_pit_mode is not None and c_pit != planned_pit_mode) or (streaming_mode is not None and (c_sm != streaming_mode or c_cs != exp_cs)) or (streaming_mode is None and c_sm is not None):
                 cached = None
         if cached is not None:
             metrics["slot_cache_hit"] = True
-            if planned_pit_mode is not None:
-                metrics["pit_execution_mode"] = planned_pit_mode
+            if planned_pit_mode is not None: metrics["pit_execution_mode"] = planned_pit_mode
+            if streaming_mode is not None and isinstance(cached_fp, dict):
+                metrics.update({k: cached_fp[k] for k in ("intraday_streaming_mode", "chunk_sessions", "chunk_count", "overlap_sessions") if k in cached_fp})
             self.last_performance_metrics = metrics
             return cached
 
     actual_pit_mode = planned_pit_mode
     if mode == "vectorized":
-        if bar:
-            result = run_vectorized_bar_slot(
-                self, clock, targets, read_slot_bars=read_slot_bars,
-                remember_market_bars=remember_market_bars, pool_mask_fn=pool_mask_fn, remember=remember,
-            )
+        if bar and streaming_mode is not None:
+            stream_fn = intraday_streaming.run_intraday_two_stage_bar_slot if streaming_mode == "two_stage" else intraday_streaming.run_intraday_overlap_bar_slot
+            result, stream_metrics = stream_fn(self, clock, targets, read_slot_bars=read_slot_bars, remember_market_bars=remember_market_bars, pool_mask_fn=pool_mask_fn, remember=remember)
+            metrics.update(stream_metrics)
+        elif bar:
+            result = run_vectorized_bar_slot(self, clock, targets, read_slot_bars=read_slot_bars, remember_market_bars=remember_market_bars, pool_mask_fn=pool_mask_fn, remember=remember)
         else:
             result = run_vectorized_panel_slot(self, clock, targets, panel_dates_fn=panel_dates_fn)
     elif mode == "incremental":

@@ -23,7 +23,7 @@ from utils.data_revision import capture_factor_inputs, normalize_factor_inputs
 from utils.data_store import SideChannelDbReadError, forbidden_factor_db_read
 from utils.dynamic_stock_pool import StockFilter
 from utils.factor_base import FactorBase
-from utils.factor_core import slot_execution_mode
+from utils.factor_core import intraday_streaming, slot_execution_mode
 from utils.factor_core.cache import factor_core_source_hashes
 from utils.factor_core.execution import REBALANCE_POOL_SPEC_HOOK_ERRORS, validate_rebalance_pool_spec
 from utils.market_db.identity import slot_market_db_identity
@@ -48,11 +48,12 @@ _FRAMEWORK_RUNTIME_ATTRS = frozenset((
     "last_performance_metrics market_bars market_bar_grid instrument_metadata market_calendars calendar_hash "
     "rth_reference_calendar _require_causal_verification _warned_unverified_pit_replay _causal_gate_passed "
     "_causal_gate_price_scale_invariant _causal_gate_scope _causal_gate_unfiltered_union_verified "
-    "_causal_gate_report "
+    "_causal_gate_intraday_streaming _causal_gate_report "
     "_verified_prepared_chunk_sizes "
     "_slot_input_window _prefetched_slot_bar_reader _panel_cache_disabled _batch_shared_data").split())
 _FACTOR_METHOD_ATTRS = (
     "calculate_factor", "_get_raw_data_for_factor", "_apply_pit_adjustment",
+    "reduce_intraday_session", "calculate_daily_from_reduced",
     "_get_prepared_stock_chunk_spec", "_get_rebalance_pool_spec",
     "init_incremental_state", "step_incremental", "_get_cache_inputs",
     "get_factor_contract", "get_warmup_sessions")
@@ -63,7 +64,7 @@ _SCALAR_CONTRACT_ATTRS = (
     "data_bindings data_version db_backend source_policy label_config").split()
 _PAYLOAD_KEYS = frozenset({
     "cache_schema", "cache_key", "gate_result", "verified_prepared_chunk_sizes", "causal_gate_scope",
-    "unfiltered_union_verified",
+    "unfiltered_union_verified", "intraday_streaming_verified",
 })
 _CLASS_META_KEYS = frozenset("__module__ __doc__ __dict__ __weakref__ __annotations__ __firstlineno__ "
                              "__static_attributes__ __slots__ __abstractmethods__ _abc_impl".split())
@@ -917,6 +918,7 @@ def build_causal_gate_cache_key(
             "supports_pit_replay_fallback": has_pit_fallback, "has_historical_revision": has_rev,
             "historical_revision_reason": rev_reason,
             "bar_grid": bool(getattr(getattr(factor, "_frequency_route", None), "bar_grid", False))}
+        is_i2d = intraday_streaming.is_intraday_to_daily_bar_slot(factor)
         gate_params = {
             "factor_name": str(getattr(factor, "factor_name", type(factor).__name__)), "factor_class": _qname(factor),
             "requested_mode": requested_mode, "candidate_mode": candidate_mode, "n_truncations": int(n_truncations),
@@ -926,6 +928,9 @@ def build_causal_gate_cache_key(
             "MIN_REQUIRED_ROWS": int(getattr(type(factor), "MIN_REQUIRED_ROWS", 0) or 0),
             "STOCK_CHUNK_INDEPENDENT": type(factor).__dict__.get("STOCK_CHUNK_INDEPENDENT", None),
             "INCREMENTAL_ENGINE": {"type": _qname(eng), **asdict(eng)} if eng is not None else None,
+            "intraday_two_stage": intraday_streaming.factor_supports_two_stage_intraday(factor) if is_i2d else False,
+            "intraday_chunk_sessions": intraday_streaming.resolve_intraday_chunk_sessions(factor) if is_i2d else None,
+            "intraday_overlap_sessions": intraday_streaming.resolve_overlap_sessions(factor) if is_i2d else None,
             "prepared_chunk_spec": prep_spec, "rebalance_pool_spec": rebal_spec,
             "declared_inputs": declared_inputs, "instance_attrs": extra_attrs}
         return _sha256({
@@ -1018,6 +1023,11 @@ def load_causal_gate_cache(
             return None
         if unfiltered_union_verified is True and (g["causal_passed"] is not True or validated_scope is None):
             return None
+        intraday_streaming_verified = pl["intraday_streaming_verified"]
+        if intraday_streaming_verified is not None and intraday_streaming_verified not in intraday_streaming.INTRADAY_STREAMING_MODES:
+            return None
+        if intraday_streaming_verified is not None and (g["causal_passed"] is not True or validated_scope is None):
+            return None
         cs, samples, max_diff, reason = (
             pl["verified_prepared_chunk_sizes"], g["mismatched_samples"], g["max_abs_diff"], g["failure_reason"])
         ok_num = lambda v, nn=False: (type(v) is not bool and isinstance(v, (int, float))
@@ -1037,7 +1047,7 @@ def load_causal_gate_cache(
         return result_cls(**{
             **g, **{k: tuple(g[k]) for k in _GATE_TUPLE_KEYS}, "mismatched_samples": tuple(samples),
             "max_abs_diff": (float(max_diff) if max_diff is not None else None),
-            "elapsed_sec": time.perf_counter() - started}), cs, validated_scope, unfiltered_union_verified
+            "elapsed_sec": time.perf_counter() - started}), cs, validated_scope, unfiltered_union_verified, intraday_streaming_verified
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         logger.debug("Ignoring invalid causal gate cache %s: %s", target, exc)
         return None
@@ -1048,6 +1058,7 @@ def save_causal_gate_cache(
     verified_prepared_chunk_sizes: list[int] | None = None,
     causal_gate_scope: Mapping[str, str] | None = None,
     unfiltered_union_verified: bool | None = None,
+    intraday_streaming_verified: str | None = None,
 ) -> None:
     """Atomically persist validated Causal Gate v2 evidence via temp file + os.replace."""
     subdir, tmp_path = Path(cache_dir) / _CACHE_SUBDIR, None
@@ -1061,7 +1072,8 @@ def save_causal_gate_cache(
                 "cache_schema": _CACHE_SCHEMA, "cache_key": cache_key,
                 "gate_result": result.to_dict(), "verified_prepared_chunk_sizes": verified_prepared_chunk_sizes,
                 "causal_gate_scope": (dict(causal_gate_scope) if causal_gate_scope is not None else None),
-                "unfiltered_union_verified": (bool(unfiltered_union_verified) if unfiltered_union_verified is not None else None)}))
+                "unfiltered_union_verified": (bool(unfiltered_union_verified) if unfiltered_union_verified is not None else None),
+                "intraday_streaming_verified": intraday_streaming_verified}))
         os.replace(tmp_path, target)
         tmp_path = None
     except (OSError, TypeError, ValueError) as exc:

@@ -3305,3 +3305,605 @@ def test_nere3551_unfiltered_scale_at_reentry(tmp_path: Path, monkeypatch: pytes
             assert fast2.last_slot_execution_mode == "pit_replay"
             pd.testing.assert_frame_equal(actual2, expected, check_exact=False, atol=1e-9, rtol=1e-7)
 
+
+# ---------------------------------------------------------------------------
+# NERE-3562: 5min->1d two-stage & overlap-window streaming + two-stage gate
+# ---------------------------------------------------------------------------
+def _build_5min_16d_native_db(
+    db_path: Path,
+    *,
+    scale_k: float = 1.0,
+    future_shock_after_idx: int | None = None,
+) -> tuple[Path, list[str]]:
+    """Build 4-stock x 16-session 5min native DuckDB with weekends, 2 holiday gaps, 48-bar halted placeholders, and 2 splits."""
+    from utils.bars.catalog import create_bar_table
+    from utils.data_revision import advance_revision
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis import BarSchedule
+
+    # 16 open sessions spanning weekends + two explicit holiday gaps (2026-01-08, 2026-01-15).
+    b_days = [d.date() for d in pd.bdate_range("2026-01-05", periods=18)]
+    holidays = {date(2026, 1, 8), date(2026, 1, 15)}
+    open_days = [d for d in b_days if d not in holidays][:16]
+    all_days = [d.date() for d in pd.date_range(open_days[0], open_days[-1])]
+    open_set = set(open_days)
+    cal = SessionCalendar.from_verified_sessions(
+        [pd.Timestamp(d) for d in open_days], open_days[0].isoformat(), open_days[-1].isoformat(),
+        calendar_id="XSHG", template_calendar="XSHG",
+    )
+    sched_5m = BarSchedule(cal, "5min")
+    insts = ("000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG")
+    base_px = {"000001.XSHE": 20.0, "000002.XSHE": 12.0, "600000.XSHG": 30.0, "600001.XSHG": 15.0}
+
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute("""
+            CREATE TABLE main.market_bars_5min (
+                instrument_id VARCHAR NOT NULL, timestamp_utc TIMESTAMPTZ NOT NULL, frequency VARCHAR NOT NULL,
+                open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE,
+                source VARCHAR, data_version VARCHAR, money DOUBLE, factor DOUBLE,
+                n_source_bars INTEGER, n_expected_bars INTEGER, is_complete BOOLEAN,
+                PRIMARY KEY (instrument_id, timestamp_utc)
+            );
+            CREATE TABLE main.equity_adjustment_factors_1d (
+                instrument_id VARCHAR, trade_date DATE, factor DOUBLE, ref_date DATE,
+                source VARCHAR DEFAULT 'synthetic', data_version VARCHAR DEFAULT 'v1'
+            );
+            CREATE TABLE main.equity_daily_limits_and_halt (
+                instrument_id VARCHAR, trade_date DATE, paused BOOLEAN,
+                high_limit DOUBLE, low_limit DOUBLE, pre_close DOUBLE,
+                source VARCHAR DEFAULT 'synthetic', data_version VARCHAR DEFAULT 'v1'
+            );
+            CREATE TABLE main.ref_trading_calendar (
+                calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN,
+                prev_trade_date DATE, next_trade_date DATE, source VARCHAR DEFAULT 'synthetic'
+            );
+            CREATE TABLE main.ref_security_master (
+                instrument_id VARCHAR, display_name VARCHAR, short_name VARCHAR,
+                list_date DATE, delist_date DATE, exchange VARCHAR, board VARCHAR, security_type VARCHAR,
+                source VARCHAR DEFAULT 'synthetic', data_version VARCHAR DEFAULT 'v1'
+            );
+        """)
+        conn.executemany(
+            "INSERT INTO main.ref_trading_calendar VALUES (?,?,?,?,?,'synthetic')",
+            [
+                ("XSHG", d, d in open_set,
+                 next((x for x in reversed(open_days) if x < d), None),
+                 next((x for x in open_days if x > d), None))
+                for d in all_days
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO main.ref_security_master VALUES (?,?,?,?,?,?,?,?,'synthetic','v1')",
+            [(inst, inst, inst, date(2020, 1, 2), None, "XSHE" if inst.endswith("XSHE") else "XSHG", "main", "stock") for inst in insts],
+        )
+        bars_5m, adj_rows, halt_rows = [], [], []
+        for idx, d in enumerate(open_days):
+            ts_list = [ts.to_pydatetime() for ts in sched_5m.for_session(d.isoformat())["start_utc"]]
+            assert len(ts_list) == 48
+            for j, inst in enumerate(insts):
+                is_halted = inst == "000002.XSHE" and idx == 7
+                fac = 2.0 if (inst == "000001.XSHE" and idx >= 8) else (1.5 if (inst == "600000.XSHG" and idx >= 12) else 1.0)
+                split_mult = 1.0 / fac
+                day_mult = 1.0 + 0.02 * idx + 0.01 * np.sin(idx + j)
+                shock_px = 1e6 if (future_shock_after_idx is not None and idx > future_shock_after_idx) else 1.0
+                shock_vol = 0.0 if (future_shock_after_idx is not None and idx > future_shock_after_idx and j == 0) else 1.0
+                day_base = base_px[inst] * day_mult * split_mult * scale_k * shock_px
+                adj_rows.append((inst, d, fac, open_days[-1]))
+                halt_rows.append((inst, d, is_halted, day_base * 1.1, day_base * 0.9, day_base / 1.01))
+                for b_idx, ts in enumerate(ts_list):
+                    if is_halted:
+                        # 48 halted placeholder rows (paused=True, OHLCV=NULL, money=0) to exercise halted_placeholder_mask.
+                        bars_5m.append((inst, ts, "5min", None, None, None, None, None, "synthetic", "v1", 0.0, None, 1, 1, False))
+                        continue
+                    intra = 1.0 + 0.0015 * np.sin(b_idx * 0.3 + idx + j) + 0.0004 * b_idx
+                    o = day_base * (intra - 0.0005)
+                    c = day_base * intra
+                    h = max(o, c) * 1.002
+                    lo = min(o, c) * 0.998
+                    v = ((100.0 + 5.0 * b_idx + 3.0 * idx) * fac / scale_k) * shock_vol
+                    bars_5m.append((inst, ts, "5min", o, h, lo, c, v, "synthetic", "v1", c * v, None, 1, 1, True))
+        bar_cols = ["instrument_id", "timestamp_utc", "frequency", "open", "high", "low", "close", "volume", "source", "data_version", "money", "factor", "n_source_bars", "n_expected_bars", "is_complete"]
+        conn.register("_b5", pd.DataFrame(bars_5m, columns=bar_cols))
+        conn.execute(f"INSERT INTO main.market_bars_5min({', '.join(bar_cols)}) SELECT {', '.join(bar_cols)} FROM _b5")
+        conn.unregister("_b5")
+        conn.register("_adj", pd.DataFrame(adj_rows, columns=["instrument_id", "trade_date", "factor", "ref_date"]))
+        conn.execute("INSERT INTO main.equity_adjustment_factors_1d SELECT instrument_id, trade_date, factor, ref_date, 'synthetic', 'v1' FROM _adj")
+        conn.unregister("_adj")
+        conn.register("_hlt", pd.DataFrame(halt_rows, columns=["instrument_id", "trade_date", "paused", "high_limit", "low_limit", "pre_close"]))
+        conn.execute("INSERT INTO main.equity_daily_limits_and_halt SELECT instrument_id, trade_date, paused, high_limit, low_limit, pre_close, 'synthetic', 'v1' FROM _hlt")
+        conn.unregister("_hlt")
+        advance_revision(conn)
+
+    embed_market_db_profile(
+        db_path,
+        make_cn_equity_bars_profile(coverage_start=open_days[0].isoformat(), coverage_end=open_days[-1].isoformat()),
+    )
+    return db_path, [d.isoformat() for d in open_days]
+
+
+@pytest.fixture(scope="module")
+def native_5min_16d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
+    return _build_5min_16d_native_db(tmp_path_factory.mktemp("cn_eq_5min_16d") / "native_5min_16d.duckdb")
+
+
+def _make_two_stage_5min_factor(
+    *,
+    chunk_sessions: int = 4,
+    window_days: int = 4,
+    stage2_format: str = "bar_long",
+    contract=None,
+    aux_features=None,
+    nominal_stage1: bool = False,
+    with_calculate_factor: bool = True,
+):
+    from utils.factor_base import FactorBase
+
+    def _reduce_impl(bar_chunk: pd.DataFrame) -> pd.DataFrame:
+        ordered = bar_chunk.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+        obs = ordered.loc[ordered["observed"]]
+        if obs.empty:
+            return pd.DataFrame({"session_id": pd.Series(dtype=str), "instrument_id": pd.Series(dtype=str), "intra_stat": pd.Series(dtype=float)})
+        grp = obs.groupby(["session_id", "instrument_id"], sort=False)
+        if nominal_stage1:
+            stat = grp["close"].mean().rename("intra_stat").reset_index()
+        else:
+            first_o = grp["open"].first()
+            last_c = grp["close"].last()
+            up_vol = obs["volume"].where(obs["close"] > obs["open"], 0.0).groupby([obs["session_id"], obs["instrument_id"]], sort=False).sum()
+            tot_vol = grp["volume"].sum()
+            money_sum = grp["money"].sum()
+            ret = (last_c / first_o) - 1.0
+            abr = up_vol / tot_vol.replace(0.0, np.nan)
+            stat = (ret + 0.1 * abr + 1e-9 * money_sum).rename("intra_stat").reset_index()
+        return stat
+
+    def _stage2_impl(daily_panel: pd.DataFrame) -> pd.DataFrame:
+        ordered = daily_panel.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+        rolled = ordered.groupby("instrument_id", sort=False)["intra_stat"].transform(
+            lambda s: s.rolling(window_days, min_periods=2).mean()
+        )
+        if stage2_format == "session_long":
+            return ordered[["session_id", "instrument_id"]].assign(factor_value=rolled.to_numpy())
+        if stage2_format == "wide_daily":
+            tmp = ordered[["session_id", "instrument_id"]].assign(factor_value=rolled.to_numpy())
+            wide = tmp.pivot(index="session_id", columns="instrument_id", values="factor_value")
+            wide.index = pd.DatetimeIndex(wide.index, name="date")
+            return wide
+        return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=rolled.to_numpy())
+
+    class _TwoStage5MinFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+        CHUNK_SESSIONS = chunk_sessions
+        WARMUP_SESSIONS = window_days
+        FACTOR_CONTRACT = contract
+        AUX_FEATURES = aux_features
+
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            return _reduce_impl(bar_chunk)
+
+        def calculate_daily_from_reduced(self, daily_panel: pd.DataFrame) -> pd.DataFrame:
+            return _stage2_impl(daily_panel)
+
+        def _get_cache_inputs(self) -> dict:
+            return {"kind": "two_stage_5min", "w": window_days, "fmt": stage2_format, "nom": nominal_stage1}
+
+    if with_calculate_factor:
+        def _calc_ref(self, data: pd.DataFrame) -> pd.DataFrame:
+            from utils.factor_core.intraday_streaming import normalize_stage1_reduced_frame, normalize_stage2_daily_output
+            is_close_bar = (data["timestamp_utc"].dt.hour == 6) & (data["timestamp_utc"].dt.minute == 55)
+            full_sess = set(data.loc[is_close_bar, "session_id"].astype(str).unique())
+            sub = data.loc[data["session_id"].astype(str).isin(full_sess)]
+            if sub.empty:
+                return data[["timestamp_utc", "instrument_id"]].assign(factor_value=np.nan)
+            daily = normalize_stage1_reduced_frame(_reduce_impl(sub), sub)
+            vals = normalize_stage2_daily_output(_stage2_impl(daily), daily)
+            return data[["timestamp_utc", "instrument_id"]].merge(vals, on=["timestamp_utc", "instrument_id"], how="left")
+
+        _TwoStage5MinFactor.calculate_factor = _calc_ref
+    return _TwoStage5MinFactor
+
+
+def _make_overlap_5min_factor(
+    *,
+    chunk_sessions: int = 4,
+    window_days: int = 4,
+    warmup_sessions: int = 4,
+    contract=None,
+    aux_features=None,
+    expanding: bool = False,
+):
+    from utils.factor_base import FactorBase
+
+    class _Overlap5MinFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+        CHUNK_SESSIONS = chunk_sessions
+        WARMUP_SESSIONS = warmup_sessions
+        FACTOR_CONTRACT = contract
+        AUX_FEATURES = aux_features
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ordered = data.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+            is_close_bar = (ordered["timestamp_utc"].dt.hour == 6) & (ordered["timestamp_utc"].dt.minute == 55)
+            close_keys = ordered.loc[is_close_bar, ["instrument_id", "session_id", "timestamp_utc"]].drop_duplicates(subset=["instrument_id", "session_id"], keep="last")
+            if close_keys.empty:
+                return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=np.nan)
+            full_sess = set(close_keys["session_id"].astype(str).unique())
+            obs = ordered.loc[ordered["observed"] & ordered["session_id"].astype(str).isin(full_sess)]
+            if obs.empty:
+                return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=np.nan)
+            grp = obs.groupby(["instrument_id", "session_id"], sort=False)
+            daily_ret = ((grp["close"].last() / grp["open"].first()) - 1.0).rename("r").reset_index()
+            daily = close_keys.merge(daily_ret, on=["instrument_id", "session_id"], how="left").sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+            if expanding:
+                daily["factor_value"] = daily.groupby("instrument_id", sort=False)["r"].transform(lambda s: s.expanding(min_periods=2).mean())
+            else:
+                daily["factor_value"] = daily.groupby("instrument_id", sort=False)["r"].transform(lambda s: s.rolling(window_days, min_periods=2).mean())
+            return ordered[["timestamp_utc", "instrument_id"]].merge(daily[["timestamp_utc", "instrument_id", "factor_value"]], on=["timestamp_utc", "instrument_id"], how="left")
+
+        def _get_cache_inputs(self) -> dict:
+            return {"kind": "overlap_5min", "w": window_days, "exp": expanding}
+
+    return _Overlap5MinFactor
+
+
+@pytest.mark.parametrize("streaming_mode", ["two_stage", "overlap_window"])
+def test_nere3562_c1a_prefix_invariance_under_future_shock(
+    native_5min_16d_db: tuple[Path, list[str]], tmp_path: Path, streaming_mode: str,
+) -> None:
+    """NERE-3562 C1-a (I1): two-stage & overlap-window 5min->1d streaming preserve prefix under extreme future bar shock."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    base_db, days = native_5min_16d_db
+    cut_idx = 9
+    shock_db = _clone_db(
+        base_db, tmp_path / f"shock_{streaming_mode}.duckdb",
+        ("UPDATE main.market_bars_5min SET open=open*1e6, high=high*1e6, low=low*1e6, close=close*1e6 "
+         "WHERE CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE) > ?", [date.fromisoformat(days[cut_idx])]),
+        ("UPDATE main.market_bars_5min SET volume=0.0, money=0.0 "
+         "WHERE instrument_id='000001.XSHE' AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE) > ?", [date.fromisoformat(days[cut_idx])]),
+    )
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    cls = _make_two_stage_5min_factor(chunk_sessions=4, window_days=4) if streaming_mode == "two_stage" else _make_overlap_5min_factor(chunk_sessions=4, window_days=4, warmup_sessions=4)
+    exp_reason = "dynamic_pit_intraday_two_stage" if streaming_mode == "two_stage" else "dynamic_pit_intraday_overlap"
+
+    with _open_ro(base_db) as conn_b, _open_ro(shock_db) as conn_s:
+        slot_b = build_cn_equity_bars(conn_b, frequency="5min")
+        slot_s = build_cn_equity_bars(conn_s, calendar=slot_b.calendar, frequency="5min")
+        kw = dict(stock_pool=insts, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+        f_base = cls(None, f"c1a_b_{streaming_mode}", days[0], days[-1], slot=slot_b, **kw)
+        f_shock = cls(None, f"c1a_s_{streaming_mode}", days[0], days[-1], slot=slot_s, **kw)
+        g_b = verify_factor_causality(f_base, n_truncations=2, n_pit_samples=2, seed=7, use_cache=False)
+        g_s = verify_factor_causality(f_shock, n_truncations=2, n_pit_samples=2, seed=7, use_cache=False)
+        assert g_b.ok and g_b.causal_passed is True and g_b.resolved_reason == exp_reason
+        assert g_s.ok and g_s.causal_passed is True and g_s.resolved_reason == exp_reason
+        out_b = f_base.get_factor_values(force_recalculate=True)
+        out_s = f_shock.get_factor_values(force_recalculate=True)
+
+    assert f_base.last_performance_metrics["intraday_streaming_mode"] == streaming_mode
+    assert f_base.last_performance_metrics["chunk_count"] == 4
+    prefix_b = out_b.loc[out_b.index <= pd.Timestamp(days[cut_idx])]
+    prefix_s = out_s.loc[out_s.index <= pd.Timestamp(days[cut_idx])]
+    pd.testing.assert_frame_equal(prefix_b, prefix_s, check_exact=False, rtol=1e-7, atol=1e-9)
+    np.testing.assert_array_equal(prefix_b.isna(), prefix_s.isna())
+
+
+@pytest.mark.parametrize(
+    "leak_kind",
+    ["stage1_next_day_leak", "stage1_unobserved_leak", "stage2_future_shift", "stage2_bfill_nan", "intraday_future_bar_leak", "calc_factor_parity_mismatch"],
+)
+def test_nere3562_c1a_malicious_two_stage_leaks_blocked(
+    native_5min_16d_db: tuple[Path, list[str]], leak_kind: str,
+) -> None:
+    """NERE-3562 C1-a (I1): two-stage causal gate blocks Stage-1 cross-day/unobserved/intraday/parity & Stage-2 future/bfill leaks."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.factor_base import FactorBase
+
+    base_db, days = native_5min_16d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+
+    class _LeakyTwoStage(FactorBase):
+        CAUSAL_VECTORIZED = True
+        CHUNK_SESSIONS = 4
+
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            ordered = bar_chunk.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+            if leak_kind == "stage1_unobserved_leak":
+                stat = ordered.groupby(["session_id", "instrument_id"], sort=False)["close"].mean().rename("v").reset_index()
+                return stat
+            obs = ordered.loc[ordered["observed"]]
+            grp = obs.groupby(["session_id", "instrument_id"], sort=False)
+            ret = ((grp["close"].last() / grp["open"].first()) - 1.0).rename("v").reset_index().sort_values(["instrument_id", "session_id"])
+            if leak_kind == "stage1_next_day_leak":
+                ret["v"] = ret["v"] + 0.5 * ret.groupby("instrument_id", sort=False)["v"].shift(-1).fillna(0.0)
+            return ret
+
+        def calculate_daily_from_reduced(self, daily_panel: pd.DataFrame) -> pd.DataFrame:
+            ordered = daily_panel.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+            if leak_kind == "stage2_future_shift":
+                val = ordered.groupby("instrument_id", sort=False)["v"].shift(-1)
+            elif leak_kind == "stage2_bfill_nan":
+                val = ordered.groupby("instrument_id", sort=False)["v"].bfill()
+            else:
+                val = ordered.groupby("instrument_id", sort=False)["v"].transform(lambda s: s.rolling(3, min_periods=1).mean())
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=val.to_numpy())
+
+    if leak_kind in ("intraday_future_bar_leak", "calc_factor_parity_mismatch"):
+        def _leaky_calc(self, data: pd.DataFrame) -> pd.DataFrame:
+            ordered = data.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+            if leak_kind == "intraday_future_bar_leak":
+                # Emit future-leaking close at every intraday timestamp within session.
+                fut = ordered.groupby(["instrument_id", "session_id"], sort=False)["close"].transform("last")
+                return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=(fut / ordered["open"] - 1.0).to_numpy())
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=999.0)
+
+        _LeakyTwoStage.calculate_factor = _leaky_calc
+
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        fac = _LeakyTwoStage(None, f"leak_{leak_kind}", days[0], days[-1], stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+        gate = verify_factor_causality(fac, n_truncations=2, n_pit_samples=2, seed=7, use_cache=False, on_failure="fallback")
+        assert gate.causal_passed is False
+        assert gate.fast_path_allowed is False
+        assert gate.resolved_mode == "pit_replay"
+        assert getattr(fac, "_causal_gate_intraday_streaming", None) is None
+
+
+@pytest.mark.parametrize("mutation", ["end_date", "start_date", "calendar_hash", "data_revision", "dynamic_pool_mode", "stock_pools_hash"])
+def test_nere3562_c1b_scope_bound_blocks_extrapolation_and_invalid_chunks(
+    native_5min_16d_db: tuple[Path, list[str]], mutation: str,
+) -> None:
+    """NERE-3562 C1-b (I1): short-window two-stage proof cannot extrapolate to expanded window or mutated 6 scope keys."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.factor_base import FactorBase
+    from utils.factor_core.intraday_streaming import resolve_intraday_chunk_sessions
+    from utils.factor_core.slot_execution_mode import resolve_slot_execution_mode
+
+    base_db, days = native_5min_16d_db
+    insts = ["000001.XSHE", "600000.XSHG", "600001.XSHG"]
+    pools = {days[0]: insts, days[3]: [insts[0], insts[1]]}
+    cls = _make_two_stage_5min_factor(chunk_sessions=3, window_days=2)
+
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        fac = cls(
+            None, f"c1b_{mutation}", days[0], days[4], stock_pool=insts, slot=slot,
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        assert gate.ok and gate.resolved_reason == "dynamic_pit_intraday_two_stage"
+
+        if mutation == "end_date":
+            fac.end_date = days[9]
+        elif mutation == "start_date":
+            fac.start_date = days[1]
+        elif mutation == "calendar_hash":
+            fac.calendar_hash = "mutated_cal_hash"
+        elif mutation == "data_revision":
+            fac.source_revision = "rev_mutated"
+        elif mutation == "dynamic_pool_mode":
+            fac.dynamic_pool_mode = "raw"
+        elif mutation == "stock_pools_hash":
+            fac.stock_pools_by_period = {days[0]: [insts[0], insts[1]]}
+
+        mode, reason = resolve_slot_execution_mode(fac, FactorBase, bar_grid=True)
+        assert mode == "pit_replay" and f"causal_gate_scope_mismatch:{mutation}" in reason
+
+        for bad in (0, -4, True):
+            fac.chunk_sessions = bad
+            with pytest.raises(ValueError, match="chunk_sessions"):
+                resolve_intraday_chunk_sessions(fac)
+
+
+@pytest.mark.parametrize(
+    "streaming_mode,chunk_sessions,stage2_format",
+    [
+        ("two_stage", 3, "bar_long"),
+        ("two_stage", 5, "session_long"),
+        ("two_stage", 5, "wide_daily"),
+        ("overlap_window", 3, "bar_long"),
+        ("overlap_window", 5, "bar_long"),
+    ],
+)
+def test_nere3562_c2_calendar_halted_and_chunk_size_invariance(
+    native_5min_16d_db: tuple[Path, list[str]], streaming_mode: str, chunk_sessions: int, stage2_format: str,
+) -> None:
+    """NERE-3562 C2 (I2): frozen XSHG calendar (weekends + 2 holidays + 48-bar halted placeholders) matches pit_replay across chunk sizes."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    base_db, days = native_5min_16d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    cls = (
+        _make_two_stage_5min_factor(chunk_sessions=chunk_sessions, window_days=4, stage2_format=stage2_format)
+        if streaming_mode == "two_stage"
+        else _make_overlap_5min_factor(chunk_sessions=chunk_sessions, window_days=4, warmup_sessions=4)
+    )
+    exp_reason = "dynamic_pit_intraday_two_stage" if streaming_mode == "two_stage" else "dynamic_pit_intraday_overlap"
+
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        kw = dict(stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+        fast = cls(None, f"c2_fast_{streaming_mode}_{chunk_sessions}", days[0], days[-1], **kw)
+        ref = cls(None, f"c2_ref_{streaming_mode}_{chunk_sessions}", days[0], days[-1], **kw, slot_execution_mode="pit_replay")
+        gate = verify_factor_causality(fast, n_truncations=2, n_pit_samples=2, seed=7, use_cache=False)
+        assert gate.ok and gate.resolved_reason == exp_reason
+        actual = fast.get_factor_values(force_recalculate=True)
+        expected = ref.get_factor_values(force_recalculate=True)
+
+    # Zero ghost bars (exact 16 open sessions, excluding weekends & 2 holiday gaps), halted day 7 masked to NaN.
+    assert [ts.strftime("%Y-%m-%d") for ts in actual.index] == days
+    assert pd.isna(actual.loc[pd.Timestamp(days[7]), "000002.XSHE"])
+    assert fast.last_performance_metrics["intraday_streaming_mode"] == streaming_mode
+    assert fast.last_performance_metrics["chunk_sessions"] == chunk_sessions
+    pd.testing.assert_frame_equal(actual, expected, check_exact=False, atol=1e-9, rtol=1e-7)
+    np.testing.assert_array_equal(actual.isna(), expected.isna())
+
+
+@pytest.mark.parametrize("streaming_mode", ["two_stage", "overlap_window"])
+@pytest.mark.parametrize("pool_mode", ["factor", "raw", "both"])
+def test_nere3562_c3_cross_chunk_dynamic_pool_reentry_parity(
+    native_5min_16d_db: tuple[Path, list[str]], streaming_mode: str, pool_mode: str,
+) -> None:
+    """NERE-3562 C3 (I4): cross-chunk dynamic pool exit/re-entry (chunk_sessions=4 on boundary) matches pit_replay for Class A & B."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    base_db, days = native_5min_16d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    # Stock A in [0..4], out [5..9], re-enters [10..15]; chunk_sessions=4 cuts [0..3], [4..7], [8..11], [12..15].
+    pools = {days[0]: insts, days[5]: insts[1:], days[10]: insts}
+    cls = (
+        _make_two_stage_5min_factor(chunk_sessions=4, window_days=3)
+        if streaming_mode == "two_stage"
+        else _make_overlap_5min_factor(chunk_sessions=4, window_days=3, warmup_sessions=3)
+    )
+    exp_reason = "dynamic_pit_intraday_two_stage" if streaming_mode == "two_stage" else "dynamic_pit_intraday_overlap"
+
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        kw = dict(
+            stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode=pool_mode,
+        )
+        fast = cls(None, f"c3_{streaming_mode}_{pool_mode}", days[0], days[-1], **kw)
+        ref = cls(None, f"c3_ref_{streaming_mode}_{pool_mode}", days[0], days[-1], **kw, slot_execution_mode="pit_replay")
+        gate = verify_factor_causality(fast, n_truncations=2, n_pit_samples=2, seed=7, use_cache=False)
+        assert gate.ok and gate.resolved_reason == exp_reason
+        actual = fast.get_factor_values(force_recalculate=True)
+        expected = ref.get_factor_values(force_recalculate=True)
+
+    assert actual.loc[pd.Timestamp(days[5]) : pd.Timestamp(days[9]), "000001.XSHE"].isna().all()
+    assert pd.notna(actual.loc[pd.Timestamp(days[11]), "000001.XSHE"])
+    pd.testing.assert_frame_equal(actual, expected, check_exact=False, atol=1e-9, rtol=1e-7)
+    np.testing.assert_array_equal(actual.isna(), expected.isna())
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_nere3562_c4_i7_scale_invariance_two_stage_and_overlap(
+    native_5min_16d_db: tuple[Path, list[str]], tmp_path: Path, scale_k: float,
+) -> None:
+    """NERE-3562 C4-1 (I7): OHLC*k & volume/k invariance holds under two-stage streaming."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    base_db, days = native_5min_16d_db
+    scaled_db = _clone_db(
+        base_db, tmp_path / f"scale_{scale_k}.duckdb",
+        ("UPDATE main.market_bars_5min SET open=open*?, high=high*?, low=low*?, close=close*?, volume=volume/?", [scale_k, scale_k, scale_k, scale_k, scale_k]),
+    )
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    cls = _make_two_stage_5min_factor(chunk_sessions=4, window_days=4)
+
+    with _open_ro(base_db) as conn_b, _open_ro(scaled_db) as conn_s:
+        slot_b = build_cn_equity_bars(conn_b, frequency="5min")
+        slot_s = build_cn_equity_bars(conn_s, calendar=slot_b.calendar, frequency="5min")
+        kw = dict(stock_pool=insts, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+        f_b = cls(None, "c4_base", days[0], days[-1], slot=slot_b, **kw)
+        f_s = cls(None, "c4_scaled", days[0], days[-1], slot=slot_s, **kw)
+        assert verify_factor_causality(f_b, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False).resolved_reason == "dynamic_pit_intraday_two_stage"
+        assert verify_factor_causality(f_s, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False).resolved_reason == "dynamic_pit_intraday_two_stage"
+        out_b = f_b.get_factor_values(force_recalculate=True)
+        out_s = f_s.get_factor_values(force_recalculate=True)
+
+    pd.testing.assert_frame_equal(out_b, out_s, check_exact=False, atol=1e-9, rtol=1e-7)
+
+
+@pytest.mark.parametrize("reject_case", ["psi_false", "contract_psi_false", "aux_revision", "explicit_pit_window", "overlap_no_window", "overlap_expanding"])
+def test_nere3562_c4_fail_closed_rejects_non_admissible_streaming(
+    native_5min_16d_db: tuple[Path, list[str]], reject_case: str,
+) -> None:
+    """NERE-3562 C4-2 (I7/Fail-Closed): non-admissible conditions reject two-stage/overlap streaming cleanly."""
+    from dataclasses import replace
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.contracts.factor_contract import FactorContract
+
+    base_db, days = native_5min_16d_db
+    insts = ["000001.XSHE", "600000.XSHG"]
+
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        kw: dict = dict(stock_pool=insts, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+        if reject_case == "psi_false":
+            cls = _make_two_stage_5min_factor(chunk_sessions=4, window_days=3, nominal_stage1=True)
+        elif reject_case == "contract_psi_false":
+            cls = _make_two_stage_5min_factor(chunk_sessions=4, window_days=3, contract=FactorContract(price_scale_invariant=False))
+        elif reject_case == "aux_revision":
+            class _RevisingAux:
+                has_historical_revision = True
+                def read_aux_features(self, grid, *, features):
+                    return grid[["instrument_id", "timestamp_utc", "session_id"]].assign(available_at_utc=grid["timestamp_utc"])
+            slot = replace(slot, aux_features=_RevisingAux())
+            cls = _make_two_stage_5min_factor(chunk_sessions=4, window_days=3)
+        elif reject_case == "explicit_pit_window":
+            cls = _make_two_stage_5min_factor(chunk_sessions=4, window_days=3)
+            kw["pit_window"] = 4
+        elif reject_case == "overlap_no_window":
+            cls = _make_overlap_5min_factor(chunk_sessions=4, window_days=3, warmup_sessions=0)
+        else:
+            cls = _make_overlap_5min_factor(chunk_sessions=4, window_days=3, warmup_sessions=2, expanding=True)
+
+        fac = cls(None, f"c4_rej_{reject_case}", days[0], days[-1], slot=slot, **kw)
+        gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        if reject_case in ("overlap_no_window", "overlap_expanding"):
+            assert gate.ok and gate.resolved_reason == "dynamic_pit_one_pass"
+            assert getattr(fac, "_causal_gate_intraday_streaming", None) is None
+        else:
+            assert gate.ok and gate.resolved_mode == "pit_replay"
+            assert gate.resolved_reason not in ("dynamic_pit_intraday_two_stage", "dynamic_pit_intraday_overlap")
+            out = fac.get_factor_values(force_recalculate=True)
+            assert fac.last_slot_execution_mode == "pit_replay"
+            assert not out.empty
+
+
+@pytest.mark.parametrize("streaming_mode", ["two_stage", "overlap_window"])
+def test_nere3562_m2_chunked_memory_release_and_compact_remember(
+    native_5min_16d_db: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch, streaming_mode: str,
+) -> None:
+    """NERE-3562 M2: raw 5min chunks are released per chunk (not accumulated) and remember=True stores compact daily metadata."""
+    import gc
+    import weakref
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.factor_core import bar_bridge
+
+    base_db, days = native_5min_16d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    cls = (
+        _make_two_stage_5min_factor(chunk_sessions=4, window_days=4)
+        if streaming_mode == "two_stage"
+        else _make_overlap_5min_factor(chunk_sessions=4, window_days=4, warmup_sessions=4)
+    )
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        fac = cls(None, f"m2_{streaming_mode}", days[0], days[-1], stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+        gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        assert gate.ok
+
+        orig_read = bar_bridge._read_slot_bars
+        chunk_refs: list[weakref.ref] = []
+        peak_live = [0]
+
+        def _tracked_read(self_obj, **kwargs):
+            gc.collect()
+            peak_live[0] = max(peak_live[0], sum(1 for r in chunk_refs if r() is not None))
+            bars, grid, cals = orig_read(self_obj, **kwargs)
+            chunk_refs.append(weakref.ref(grid))
+            return bars, grid, cals
+
+        monkeypatch.setattr(bar_bridge, "_read_slot_bars", _tracked_read)
+        out = fac.get_factor_values(force_recalculate=True)
+        gc.collect()
+        final_live = sum(1 for r in chunk_refs if r() is not None)
+
+    assert fac.last_performance_metrics["intraday_streaming_mode"] == streaming_mode
+    assert fac.last_performance_metrics["chunk_sessions"] == 4
+    assert fac.last_performance_metrics["chunk_count"] == 4
+    assert len(chunk_refs) == 4
+    # Previous chunk's 5min raw frame must be freed before the next chunk is read; zero retained after finish.
+    assert peak_live[0] == 0
+    assert final_live == 0
+    # remember=True keeps only compact target-level metadata (1 row per (inst, session)), no 5min OHLCV payload.
+    assert len(fac.market_bar_grid) == len(insts) * len(days)
+    assert "close" not in fac.market_bar_grid.columns
+    fp = out.attrs["factor_input_fingerprint"]
+    assert fp["intraday_streaming_mode"] == streaming_mode and fp["chunk_sessions"] == 4
+    assert isinstance(fp.get("factor_input_sha256"), str) and len(fp["factor_input_sha256"]) == 64
+
+
