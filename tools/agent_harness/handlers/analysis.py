@@ -79,7 +79,7 @@ def _is_native_cs_slot_request(args: argparse.Namespace, raw_config: dict | None
     return explicit_cs and has_slot
 
 
-def _dry_run_inputs(slot, config, run_id, snapshot):
+def _dry_run_inputs(slot, config, run_id, snapshot, *, snapshot_mode: str = "full_sha256"):
     from backtest_and_analysis.analysis_runner.batch_workers import (
         _precalculate_dynamic_pools, parse_dynamic_pool_config,
     )
@@ -94,7 +94,7 @@ def _dry_run_inputs(slot, config, run_id, snapshot):
         except CalendarCoverageError:
             # Frequency-only preflights can use defaults outside the Slot calendar.
             pass
-    if database_snapshot(slot.bar_feed.connection) != snapshot:
+    if database_snapshot(slot.bar_feed.connection, snapshot_mode=snapshot_mode) != snapshot:
         raise ValueError("Analysis preflight snapshot changed")
     return effective_input_metrics(run_id, snapshot, pools, config.get("start_date"), config.get("end_date"))
 
@@ -378,10 +378,16 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                             result.error["message"] = msg
                             return runner._complete_result(result, json_out=args.json_out)
                         snapshot = None
+                        snapshot_mode = "full_sha256"
                         if args.dry_run and opened_slot.provider_kind == "cn_equity_bars":
                             from backtest_and_analysis.evaluation.acceptance_binding import try_database_snapshot
+                            from utils.config.analysis import resolve_optional_db_snapshot_mode
 
-                            snapshot = try_database_snapshot(opened_slot.bar_feed.connection)
+                            snapshot_mode = resolve_optional_db_snapshot_mode(effective_config or raw_dict)
+                            snapshot = try_database_snapshot(
+                                opened_slot.bar_feed.connection,
+                                snapshot_mode=snapshot_mode,
+                            )
                         factor_arg = args.factor or cfg_dict.get("factor_file")
                         if isinstance(factor_arg, str) and factor_arg.strip():
                             factor_path = (
@@ -411,7 +417,10 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                             if len(set(resolved_freqs)) == 1:
                                 native_slot_meta["frequency"], native_slot_meta["output_frequency"] = resolved_freqs[0]
                         if snapshot is not None:
-                            dry_inputs = _dry_run_inputs(opened_slot, effective_config, effective_run_id, snapshot)
+                            dry_inputs = _dry_run_inputs(
+                                opened_slot, effective_config, effective_run_id, snapshot,
+                                snapshot_mode=snapshot_mode,
+                            )
             except (OSError, ValueError, TypeError, LookupError) as exc:
                 result = runner._failure_result(
                     action=action, mode="preflight", output_dir=output_dir, run_id=args.run_id, command=command,

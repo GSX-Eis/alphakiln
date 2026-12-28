@@ -1391,3 +1391,564 @@ def test_sf4_materialize_only_invalid_factor_id_fails_closed(
     assert json.loads(out_bad)["ok"] is False
     with pytest.raises(ValueError, match="factor_id"):
         _parse_dynamic_factor_setup(object, {"name": "csi300_idx"}, {"factor_id": bad_id})
+
+
+def test_sf1_default_full_sha256_purity_never_silently_downgrades(tmp_path, calendar, full_window_db, monkeypatch):
+    """NERE-3520 SF-1: default full_sha256 stays exact 5 keys & full-file digest even when file > sampling window."""
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        pytest.skip("Physical snapshot support required")
+    monkeypatch.setattr(binding, "_SAMPLED_HEAD_BYTES", 4096)
+    monkeypatch.setattr(binding, "_SAMPLED_TAIL_BYTES", 4096)
+    monkeypatch.setattr(binding, "_SAMPLED_INTERIOR_COUNT", 4)
+    monkeypatch.setattr(binding, "_SAMPLED_INTERIOR_BLOCK_BYTES", 1024)
+    assert full_window_db.stat().st_size > 4096 + 4096 + 4 * 1024
+
+    expected_sha = hashlib.sha256(full_window_db.read_bytes()).hexdigest()
+    with duckdb.connect(str(full_window_db), read_only=True) as conn:
+        snap = binding.database_snapshot(conn)
+        observed = binding.capture_inputs(
+            conn, commit_sha="1" * 40, closure={"alpha": __file__},
+            execution={"analysis_mode": "cross_sectional"},
+        )
+    assert set(snap.keys()) == {"db_snapshot_sha256", "db_size", "db_mtime_ns", "db_device", "db_inode"}
+    assert snap["db_snapshot_sha256"] == observed["db_snapshot_sha256"] == expected_sha
+    assert binding.effective_input_metrics(
+        "r1", snap, {"2026-01-05": ["X"]}, "2026-01-05", "2026-01-16",
+    )["effective_inputs"]["snapshot_sha256"] == expected_sha
+
+    args = setup_binding(tmp_path, calendar)
+    record = binding.build_acceptance_binding_record(**args)
+    assert record["snapshot_attestation"] == {
+        "snapshot_mode": "full_sha256",
+        "verification_scope": "full_file_byte_digest",
+        "covers_full_file_bytes": True,
+    }
+    assert binding.verify_acceptance_binding_record(record, **args) is True
+    assert binding.verify_dual_cold_start(cold(tmp_path / "c1", calendar), cold(tmp_path / "c2", calendar))
+
+
+@pytest.fixture(scope="module")
+def frozen_e2e_context(tmp_path_factory, full_window_db, native_factor, warm_market_calendars):
+    """Module-scoped frozen_readonly_profile E2E fixture (dual cold starts + causal gate, <2s per test)."""
+    import io
+    from contextlib import redirect_stdout
+    import run_analysis_main
+    from slots import build_slot_from_config
+    from tools.agent_harness import runner
+    from tools.agent_harness.cli import main
+    from utils.code_version import resolve_code_version
+
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        return None
+    source, slot_file = native_factor
+    root = tmp_path_factory.mktemp("sf2_frozen_e2e")
+    start, end = "2026-01-05", "2026-01-16"
+    with pytest.MonkeyPatch.context() as mp, duckdb.connect(str(full_window_db), read_only=True) as conn:
+        mp.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+        slot = build_slot_from_config(slot_file, connection=conn)
+        ts_grid = slot.calendar.bar_grid("1d", start, end)[["timestamp_utc"]].copy()
+        observed_frozen = binding.capture_inputs(
+            conn, commit_sha=resolve_code_version()[0], closure={"ratio": source},
+            execution={"analysis_mode": "cross_sectional"},
+            snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY,
+        )
+        observed_full = binding.capture_inputs(
+            conn, commit_sha=resolve_code_version()[0], closure={"ratio": source},
+            execution={"analysis_mode": "cross_sectional"},
+            snapshot_mode=binding.SNAPSHOT_MODE_FULL,
+        )
+    grid = ts_grid.merge(pd.DataFrame({"instrument_id": ["000001.XSHE", "600000.XSHG"]}), how="cross")
+
+    def _run_cold(name: str, *, dry_run: bool = False):
+        run_root = root / name
+        env_out = run_root / "env_outputs"
+        env_out.mkdir(parents=True)
+        store_root = run_root / "store"
+        out_root = run_root / "output"
+        cfg = {
+            "slot_db": str(full_window_db),
+            "analysis_period": {"start_date": start, "end_date": end},
+            "analysis_settings": {
+                "factor_id": "synthetic_ratio_factor",
+                "db_snapshot_mode": "frozen_readonly_profile",
+            },
+            "dynamic_pools": {
+                "csi300_idx": {
+                    "enabled": True,
+                    "universe_id": "000300.XSHG",
+                    "filters": [],
+                    "rebalance_schedule": "monthly",
+                }
+            },
+            "results_database": {
+                "duckdb_path": str(run_root / "out.duckdb"),
+                "factor_values_store": str(store_root),
+            },
+        }
+        cfg_path = run_root / "analysis.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        def run_worker(*, command, success_metrics_builder, json_out, timeout_sec, **common):
+            run_analysis_main.cli_main(command[2:])
+            metrics = success_metrics_builder("", "")
+            assert not metrics.pop("_execution_failed")
+            common["artifacts"].extend(metrics.pop("_artifacts"))
+            return runner._complete_result(
+                runner._success_result(**common, command=command, mode="subprocess", metrics=metrics),
+                json_out=json_out,
+            )
+
+        argv = [
+            "single-factor-analysis", "--config", str(cfg_path), "--materialize-only",
+            "--slot", str(slot_file), "--factor", str(source), "--analysis-mode", "cross_sectional",
+            "--output-root", str(out_root), "--run-id", f"sf2-{name}",
+        ]
+        if dry_run:
+            argv.append("--dry-run")
+        buf = io.StringIO()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("ALPHAKILN_ROOT", str(env_out))
+            mp.setenv("ALPHAKILN_OUTPUTS_DIR", str(env_out))
+            mp.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+            mp.setattr(runner, "_run_subprocess", run_worker)
+            with redirect_stdout(buf):
+                rc = main(argv)
+        assert rc == 0, buf.getvalue()
+        payload = json.loads(buf.getvalue())
+        if dry_run:
+            return payload
+        item = payload["metrics"]["analysis_items"][0]
+        store = MarketFactorValueStore(store_root)
+        exec_art = Path(next(a["path"] for a in payload["artifacts"] if a["artifact_type"] == "execution_result"))
+        exec_doc = json.loads(exec_art.read_text(encoding="utf-8"))
+        ev_cold = dict(
+            item,
+            config_sha256=exec_doc["config_sha256"],
+            execution_id=exec_doc["execution_id"],
+            dependency_closure_sha256=observed_frozen["dependency_closure_sha256"],
+            closure_hashes=observed_frozen["closure_hashes"],
+            commit_sha=observed_frozen["commit_sha"],
+            execution=observed_frozen["execution"],
+            output_root=str(out_root),
+        )
+        return dict(
+            payload=payload, store=store, evidence=ev_cold, raw_item=item, expected_grid=grid,
+            config_bytes=cfg_path.read_bytes(), execution_result_bytes=exec_art.read_bytes(),
+        )
+
+    c0 = _run_cold("cold1")
+    c1 = _run_cold("cold2")
+    dry_payload = _run_cold("dry", dry_run=True)
+    pools = c0["raw_item"]["period_pools_map_mat"]
+    gate_buf = io.StringIO()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+        with redirect_stdout(gate_buf):
+            rc_gate = main([
+                "verify-factor-causality", "--factor", str(source),
+                "--slot", str(slot_file), "--slot-db", str(full_window_db),
+                "--period-pools-json", json.dumps(pools), "--no-cache",
+                "--db-snapshot-mode", "frozen_readonly_profile",
+                "--start-date", start, "--end-date", end,
+                "--analysis-mode", "cross_sectional", "--n-truncations", "5",
+                "--n-pit-samples", "3", "--on-failure", "reject", "--seed", "12",
+                "--output-root", str(root / "gate_out"), "--run-id", "sf2-gate",
+            ])
+    assert rc_gate == 0, gate_buf.getvalue()
+    return dict(
+        db=full_window_db, source=source, slot_file=slot_file, start=start, end=end,
+        observed_frozen=observed_frozen, observed_full=observed_full, grid=grid,
+        cold_runs=[c0, c1], dry_payload=dry_payload, gate_bytes=gate_buf.getvalue().encode(),
+        pools=pools,
+    )
+
+
+def test_sf2_frozen_readonly_profile_end_to_end_binding_and_dual_cold_start(frozen_e2e_context):
+    """NERE-3520 SF-2: frozen_readonly_profile E2E materialization, causal gate, dual cold start & binding."""
+    if frozen_e2e_context is None:
+        pytest.skip("Physical snapshot support required")
+    ctx = frozen_e2e_context
+    c0, c1 = ctx["cold_runs"]
+    gate_payload = json.loads(ctx["gate_bytes"])
+    gate_metrics = gate_payload["metrics"]
+    gate_snap = gate_metrics["db_snapshot"]
+
+    assert "effective_inputs" not in ctx["dry_payload"]["metrics"]
+    assert "effective_inputs" not in c0["payload"]["metrics"]
+    assert "effective_inputs" not in gate_metrics
+    for stage_map in (c0["raw_item"], c1["raw_item"], ctx["observed_frozen"], gate_snap):
+        assert "db_snapshot_sha256" not in stage_map
+        assert stage_map["db_snapshot_mode"] == "frozen_readonly_profile"
+    assert binding.effective_input_metrics(
+        "r1", gate_snap, ctx["pools"], ctx["start"], ctx["end"],
+    ) == {}
+    assert len(binding.verify_dual_cold_start(c0, c1)) == 64
+
+    summaries = gate_snap["db_table_summaries"]
+    assert "market_db_profile" not in summaries
+    assert "equity_valuation_1d" in summaries
+    with duckdb.connect(str(ctx["db"]), read_only=True) as conn:
+        row_count, lo, hi = conn.execute(
+            "SELECT COUNT(*), MIN(trade_date), MAX(trade_date) FROM main.equity_valuation_1d"
+        ).fetchone()
+    assert summaries["equity_valuation_1d"] == {
+        "row_count": int(row_count),
+        "date_column": "trade_date",
+        "min_date": lo.isoformat(),
+        "max_date": hi.isoformat(),
+    }
+
+    binding_args = dict(
+        materialization=dict(store=c0["store"], evidence=c0["raw_item"], expected_grid=ctx["grid"]),
+        mat_inputs=ctx["observed_frozen"],
+        gate_inputs=json.loads(json.dumps(ctx["observed_frozen"])),
+        resolved_pools=ctx["pools"],
+        config_bytes=c0["config_bytes"],
+        execution_result_bytes=c0["execution_result_bytes"],
+        step1_report_bytes=b'{"passed":true}',
+        causal_report_bytes=ctx["gate_bytes"],
+        gate_parameters=dict(
+            seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3,
+            use_cache=False, analysis_mode="cross_sectional",
+        ),
+    )
+    record = binding.build_acceptance_binding_record(**binding_args)
+    att = record["snapshot_attestation"]
+    assert att["snapshot_mode"] == "frozen_readonly_profile"
+    assert att["covers_full_file_bytes"] is False
+    assert att["total_bytes"] == ctx["db"].stat().st_size
+    assert 0 < att["sampled_bytes"] <= att["total_bytes"]
+    assert att["table_count_verified"] == len(summaries)
+    assert binding.verify_acceptance_binding_record(record, **binding_args) is True
+
+
+def test_sf3_sampled_window_coverage_and_change_sensitivity(tmp_path, full_window_db, monkeypatch):
+    """NERE-3520 SF-3: determinism, SQL/meta mutations, head/interior/tail byte flips, and early EOF."""
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        pytest.skip("Physical snapshot support required")
+    monkeypatch.setattr(binding, "_SAMPLED_HEAD_BYTES", 4096)
+    monkeypatch.setattr(binding, "_SAMPLED_TAIL_BYTES", 4096)
+    monkeypatch.setattr(binding, "_SAMPLED_INTERIOR_COUNT", 4)
+    monkeypatch.setattr(binding, "_SAMPLED_INTERIOR_BLOCK_BYTES", 1024)
+
+    db = tmp_path / "sample_sens.duckdb"
+    shutil.copyfile(full_window_db, db)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE SCHEMA IF NOT EXISTS meta")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta.cache_revision "
+            "(singleton BOOLEAN PRIMARY KEY CHECK(singleton), generation VARCHAR NOT NULL)"
+        )
+        conn.execute("INSERT OR REPLACE INTO meta.cache_revision VALUES (TRUE, 'gen-001')")
+    assert db.stat().st_size > 4096 + 4096 + 4 * 1024
+
+    def _snap():
+        with duckdb.connect(str(db), read_only=True) as conn:
+            return binding.database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+
+    # 1. Cross-connection determinism + exact sampled_bytes < total_bytes.
+    s1, s2 = _snap(), _snap()
+    assert s1 == s2
+    assert s1["db_sampled_bytes"] == 4096 + 4 * 1024 + 4096 < s1["db_size"]
+    assert s1["db_snapshot_attestation"]["covers_full_file_bytes"] is False
+
+    # 4. In-place byte flip at head / interior / tail with identical stat (mtime/ctime/size unchanged).
+    ranges = binding._sampled_block_ranges(s1["db_size"])
+    assert len(ranges) == 6  # head + 4 interior + tail
+    real_pread = os.pread
+    for target_off, _ in (ranges[0], ranges[2], ranges[-1]):
+        def _flip_pread(fd, length, offset, _t=target_off):
+            data = real_pread(fd, length, offset)
+            if offset <= _t < offset + len(data):
+                idx = _t - offset
+                buf = bytearray(data)
+                buf[idx] ^= 0xFF
+                return bytes(buf)
+            return data
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "pread", _flip_pread)
+            flipped = _snap()
+        assert flipped["db_size"] == s1["db_size"] and flipped["db_mtime_ns"] == s1["db_mtime_ns"]
+        assert flipped["db_sampled_blocks_sha256"] != s1["db_sampled_blocks_sha256"]
+        assert flipped["db_snapshot_fingerprint_sha256"] != s1["db_snapshot_fingerprint_sha256"]
+
+    # 5. Early EOF during _pread_exact raises ValueError("Invalid acceptance evidence: snapshot changed").
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "pread", lambda fd, length, offset: b"")
+        with pytest.raises(ValueError, match="Invalid acceptance evidence: snapshot changed"):
+            _snap()
+
+    # 3. Updating meta.cache_revision changes db_data_version and db_snapshot_fingerprint_sha256.
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("UPDATE meta.cache_revision SET generation = 'gen-002'")
+    s_meta = _snap()
+    assert s_meta["db_data_version"] != s1["db_data_version"]
+    assert s_meta["db_snapshot_fingerprint_sha256"] != s1["db_snapshot_fingerprint_sha256"]
+
+    # 2. SQL INSERT changing row count & date range changes db_table_summaries & fingerprint.
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(
+            "INSERT INTO main.ref_trading_calendar (calendar_id, trade_date, is_open) "
+            "VALUES ('XSHG', DATE '2026-02-02', true)"
+        )
+    s_sql = _snap()
+    assert s_sql["db_table_summaries"]["ref_trading_calendar"]["row_count"] == (
+        s_meta["db_table_summaries"]["ref_trading_calendar"]["row_count"] + 1
+    )
+    assert s_sql["db_table_summaries"]["ref_trading_calendar"]["max_date"] == "2026-02-02"
+    assert s_sql["db_table_summaries_sha256"] != s_meta["db_table_summaries_sha256"]
+    assert s_sql["db_snapshot_fingerprint_sha256"] != s_meta["db_snapshot_fingerprint_sha256"]
+
+
+@pytest.mark.parametrize("case", [
+    "missing_profile",
+    "invalid_mode_sampled",
+    "invalid_mode_empty",
+    "invalid_mode_conflict",
+    "forged_sha256_hex",
+    "forged_sha256_none",
+    "cross_mode_mat_full_gate_frozen",
+    "cross_mode_mat_frozen_gate_full",
+    "cross_mode_dual_cold",
+    "tampered_summaries",
+    "tampered_data_version",
+    "tampered_covers_full_true",
+    "forged_effective_inputs",
+    "mismatched_db_profile_hash",
+])
+def test_sf4_anti_spoofing_and_cross_mode_isolation(
+    tmp_path, frozen_e2e_context, case,
+):
+    """NERE-3520 SF-4: all 6 classes of spoofing, illegal modes, and cross-mode mixing fail closed."""
+    from backtest_and_analysis.analysis_runner.factor_execution import _parse_dynamic_factor_setup
+    from utils.config.analysis import resolve_optional_db_snapshot_mode
+
+    if frozen_e2e_context is None:
+        pytest.skip("Physical snapshot support required")
+
+    if case == "missing_profile":
+        db = tmp_path / "no_profile.duckdb"
+        with duckdb.connect(str(db)) as conn:
+            conn.execute("CREATE TABLE bars AS SELECT 1 AS price")
+        with duckdb.connect(str(db), read_only=True) as conn:
+            with pytest.raises(ValueError, match="Invalid acceptance evidence"):
+                binding.database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+        return
+
+    if case in ("invalid_mode_sampled", "invalid_mode_empty", "invalid_mode_conflict"):
+        bad = "sampled" if case == "invalid_mode_sampled" else ""
+        if case != "invalid_mode_conflict":
+            with pytest.raises(ValueError, match="db_snapshot_mode"):
+                binding.normalize_snapshot_mode(bad)
+            with pytest.raises(ValueError, match="db_snapshot_mode"):
+                resolve_optional_db_snapshot_mode({"db_snapshot_mode": bad})
+            with pytest.raises(ValueError, match="db_snapshot_mode"):
+                _parse_dynamic_factor_setup(object, {"name": "all_a"}, {"analysis_settings": {"db_snapshot_mode": bad}})
+        else:
+            conflict = {
+                "db_snapshot_mode": "full_sha256",
+                "analysis_settings": {"db_snapshot_mode": "frozen_readonly_profile"},
+            }
+            with pytest.raises(ValueError, match="Conflicting db_snapshot_mode"):
+                resolve_optional_db_snapshot_mode(conflict)
+            with pytest.raises(ValueError, match="Conflicting db_snapshot_mode"):
+                _parse_dynamic_factor_setup(object, {"name": "all_a"}, conflict)
+        return
+
+    ctx = frozen_e2e_context
+    c0, c1 = ctx["cold_runs"]
+    if case == "cross_mode_dual_cold":
+        c1_copy = dict(c1, evidence=json.loads(json.dumps(c1["evidence"])))
+        for k in binding._FROZEN_SNAPSHOT_FIELDS:
+            c1_copy["evidence"].pop(k, None)
+        c1_copy["evidence"].update({k: v for k, v in ctx["observed_full"].items() if k.startswith("db_")})
+        with pytest.raises(ValueError, match="db_snapshot_mode"):
+            binding.verify_dual_cold_start(c0, c1_copy)
+        return
+
+    mat_ev = json.loads(json.dumps(c0["raw_item"]))
+    mat_inputs = json.loads(json.dumps(ctx["observed_frozen"]))
+    gate_inputs = json.loads(json.dumps(ctx["observed_frozen"]))
+    gate_payload = json.loads(ctx["gate_bytes"])
+    gate_snap = gate_payload["metrics"]["db_snapshot"]
+    exec_doc = json.loads(c0["execution_result_bytes"])
+
+    def _sync_exec():
+        exec_doc["metrics"]["analysis_items"] = [mat_ev]
+        return json.dumps(exec_doc).encode()
+
+    def _sync_all_snapshots(mutator):
+        for target in (mat_ev, mat_inputs, gate_inputs, gate_snap):
+            mutator(target)
+
+    if case == "forged_sha256_hex":
+        _sync_all_snapshots(lambda m: m.__setitem__("db_snapshot_sha256", "a" * 64))
+    elif case == "forged_sha256_none":
+        _sync_all_snapshots(lambda m: m.__setitem__("db_snapshot_sha256", None))
+    elif case == "cross_mode_mat_full_gate_frozen":
+        for target in (mat_ev, mat_inputs):
+            for k in binding._FROZEN_SNAPSHOT_FIELDS:
+                target.pop(k, None)
+            target.update({k: v for k, v in ctx["observed_full"].items() if k.startswith("db_")})
+    elif case == "cross_mode_mat_frozen_gate_full":
+        full_snap = {k: v for k, v in ctx["observed_full"].items() if k.startswith("db_")}
+        gate_payload["metrics"]["db_snapshot"] = dict(full_snap)
+        for k in binding._FROZEN_SNAPSHOT_FIELDS:
+            gate_inputs.pop(k, None)
+        gate_inputs.update(full_snap)
+    elif case == "tampered_summaries":
+        def _tamper(m):
+            m["db_table_summaries"]["equity_valuation_1d"]["row_count"] += 1
+        _sync_all_snapshots(_tamper)
+    elif case == "tampered_data_version":
+        _sync_all_snapshots(lambda m: m.__setitem__("db_data_version", "profile:spoofed:2026:0000000000000000"))
+    elif case == "tampered_covers_full_true":
+        _sync_all_snapshots(lambda m: m["db_snapshot_attestation"].__setitem__("covers_full_file_bytes", True))
+    elif case == "forged_effective_inputs":
+        gate_payload["metrics"]["effective_inputs"] = {
+            "run_id": "sf2-gate", "snapshot_sha256": "a" * 64,
+            "period_pools_sha256": "b" * 64, "instruments_sha256": "c" * 64,
+        }
+    elif case == "mismatched_db_profile_hash":
+        def _rehash_profile(m):
+            m["db_profile_hash"] = "0" * 64
+            m["db_snapshot_fingerprint_sha256"] = binding._frozen_snapshot_fingerprint(m)
+        _sync_all_snapshots(_rehash_profile)
+
+    binding_args = dict(
+        materialization=dict(store=c0["store"], evidence=mat_ev, expected_grid=ctx["grid"]),
+        mat_inputs=mat_inputs,
+        gate_inputs=gate_inputs,
+        resolved_pools=ctx["pools"],
+        config_bytes=c0["config_bytes"],
+        execution_result_bytes=_sync_exec(),
+        step1_report_bytes=b'{"passed":true}',
+        causal_report_bytes=json.dumps(gate_payload).encode(),
+        gate_parameters=dict(
+            seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3,
+            use_cache=False, analysis_mode="cross_sectional",
+        ),
+    )
+    with pytest.raises(ValueError, match="Invalid acceptance evidence"):
+        binding.build_acceptance_binding_record(**binding_args)
+
+
+def test_frozen_summary_clean_and_after_delete_cache(tmp_path):
+    """NERE-3520 R2 P1-1: clean table uses 0 SEQ_SCAN on first capture; deleted table uses 0 table SQL on repeat & invalidates on change."""
+    from utils.market_db import init_market_db, load_market_db_profile_yaml
+
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        pytest.skip("Physical snapshot support required")
+
+    profile = load_market_db_profile_yaml(Path("config/markets/cn_equity/database.yaml"))
+    db = tmp_path / "summary.duckdb"
+    init_market_db(db, profile)
+
+    class _SpyConn:
+        def __init__(self, inner, *, forbid_seq_scan: bool = False, forbid_table_sql: bool = False):
+            self._inner = inner
+            self._forbid_seq_scan = forbid_seq_scan
+            self._forbid_table_sql = forbid_table_sql
+            self.table_queries: list[str] = []
+
+        def execute(self, sql, *args):
+            if '"daily"' in sql:
+                self.table_queries.append(sql)
+                if self._forbid_table_sql:
+                    raise AssertionError(f"Unexpected repeated table scan SQL: {sql}")
+                if self._forbid_seq_scan:
+                    plan = self._inner.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql).fetchone()[1]
+                    assert '"operator_name": "SEQ_SCAN"' not in plan
+            return self._inner.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    # 1. Clean table (no committed deletes): 0 SEQ_SCAN even on first capture.
+    with duckdb.connect(str(db), config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE daily AS SELECT DATE '2020-01-01' + (i % 3)::INT AS trade_date FROM range(300000) t(i)"
+        )
+        conn.execute("CHECKPOINT")
+    with duckdb.connect(str(db), read_only=True, config={"threads": 1}) as conn:
+        spy_clean = _SpyConn(conn, forbid_seq_scan=True)
+        snap_clean = binding.database_snapshot(spy_clean, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+    assert len(spy_clean.table_queries) == 1
+    assert snap_clean["db_table_summaries"]["daily"] == {
+        "row_count": 300000, "date_column": "trade_date",
+        "min_date": "2020-01-01", "max_date": "2020-01-03",
+    }
+
+    # 2. Committed DELETE + CHECKPOINT: 1st capture exact; 2nd capture (new read-only conn) does 0 table SQL;
+    #    mutating returned summary dict does not poison the cache.
+    with duckdb.connect(str(db), config={"threads": 1}) as conn:
+        conn.execute("DELETE FROM daily WHERE trade_date = DATE '2020-01-01'")
+        conn.execute("CHECKPOINT")
+    with duckdb.connect(str(db), read_only=True, config={"threads": 1}) as conn:
+        snap_del_1 = binding.database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+    expected_del = {
+        "row_count": 200000, "date_column": "trade_date",
+        "min_date": "2020-01-02", "max_date": "2020-01-03",
+    }
+    assert snap_del_1["db_table_summaries"]["daily"] == expected_del
+    snap_del_1["db_table_summaries"]["daily"]["row_count"] = -1  # verify deep-copy isolation
+
+    with duckdb.connect(str(db), read_only=True, config={"threads": 1}) as conn:
+        spy_repeat = _SpyConn(conn, forbid_table_sql=True)
+        snap_del_2 = binding.database_snapshot(spy_repeat, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+    assert spy_repeat.table_queries == []
+    assert snap_del_2["db_table_summaries"]["daily"] == expected_del
+
+    # 3. Subsequent mutation + CHECKPOINT invalidates the cache and returns updated exact stats.
+    with duckdb.connect(str(db), config={"threads": 1}) as conn:
+        conn.execute("INSERT INTO daily VALUES (DATE '2020-01-04')")
+        conn.execute("CHECKPOINT")
+    with duckdb.connect(str(db), read_only=True, config={"threads": 1}) as conn:
+        snap_after = binding.database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+    assert snap_after["db_table_summaries"]["daily"] == {
+        "row_count": 200001, "date_column": "trade_date",
+        "min_date": "2020-01-02", "max_date": "2020-01-04",
+    }
+    assert snap_after["db_snapshot_fingerprint_sha256"] != snap_del_2["db_snapshot_fingerprint_sha256"]
+
+
+@pytest.mark.parametrize("kind", ["memory", "writable_file", "none", "no_pread"])
+def test_explicit_frozen_snapshot_requires_readonly_file(tmp_path, full_window_db, monkeypatch, kind):
+    """NERE-3520 R2 P1-2: frozen_readonly_profile fails closed without a verifiable read-only file handle."""
+    if kind == "none":
+        assert binding.try_database_snapshot(None) is None
+        with pytest.raises(ValueError, match="opened read-only database"):
+            binding.try_database_snapshot(None, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+        return
+    if kind == "no_pread":
+        monkeypatch.delattr(os, "pread", raising=False)
+        with duckdb.connect(str(full_window_db), read_only=True) as conn:
+            assert binding.try_database_snapshot(conn) is None
+            with pytest.raises(ValueError, match="descriptor unavailable"):
+                binding.try_database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+        return
+    db = ":memory:" if kind == "memory" else str(tmp_path / "writable.duckdb")
+    with duckdb.connect(db) as conn:
+        assert binding.try_database_snapshot(conn) is None
+        with pytest.raises(ValueError, match="opened read-only database"):
+            binding.try_database_snapshot(
+                conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY,
+            )
+
+
+def test_frozen_snapshot_requires_embedded_profile(tmp_path):
+    """NERE-3520 R2 P1-3: frozen_readonly_profile rejects sidecar-only databases."""
+    from utils.market_db import adopt_market_db_sidecar, load_market_db_profile_yaml
+
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        pytest.skip("Physical snapshot support required")
+    profile = load_market_db_profile_yaml(Path("config/markets/cn_equity/database.yaml"))
+    db = tmp_path / "sidecar_only.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE daily AS SELECT DATE '2020-01-01' AS trade_date")
+    adopt_market_db_sidecar(db, profile)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert binding.read_market_db_profile(conn)[1] == "sidecar"
+        with pytest.raises(ValueError, match="market_db_profile"):
+            binding.database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)

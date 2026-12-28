@@ -87,6 +87,26 @@ def _normalize_universe_id(raw_universe_id: Any, *, field_label: str) -> str | N
     raise ConfigError(f"{field_label} must be a non-empty string")
 
 
+_VALID_DB_SNAPSHOT_MODES: tuple[str, str] = ("full_sha256", "frozen_readonly_profile")
+
+
+def resolve_optional_db_snapshot_mode(config: Mapping[str, Any]) -> str:
+    """Resolve and validate an optional top-level or analysis_settings.db_snapshot_mode."""
+    def _validate(raw: Any, label: str) -> str:
+        if isinstance(raw, str) and raw in _VALID_DB_SNAPSHOT_MODES:
+            return raw
+        raise ValueError(f"Invalid {label}: {raw!r}; expected one of {', '.join(_VALID_DB_SNAPSHOT_MODES)}")
+
+    top_has = "db_snapshot_mode" in config
+    settings = config.get("analysis_settings")
+    settings_has = isinstance(settings, Mapping) and "db_snapshot_mode" in settings
+    top_val = _validate(config["db_snapshot_mode"], "db_snapshot_mode") if top_has else None
+    settings_val = _validate(settings["db_snapshot_mode"], "analysis_settings.db_snapshot_mode") if settings_has else None
+    if top_has and settings_has and top_val != settings_val:
+        raise ValueError(f"Conflicting db_snapshot_mode between top-level ({top_val!r}) and analysis_settings ({settings_val!r})")
+    return settings_val if settings_val is not None else (top_val if top_val is not None else "full_sha256")
+
+
 def resolve_optional_factor_id(config: Mapping[str, Any]) -> str | None:
     """Resolve and validate an optional top-level or analysis_settings.factor_id."""
     from utils.market_factor.schema import validate_factor_id

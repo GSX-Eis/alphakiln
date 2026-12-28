@@ -288,6 +288,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         command.append("--no-cache")
     if params.period_pools_json is not None:
         command.extend(["--period-pools-json", str(params.period_pools_json)])
+    if params.db_snapshot_mode != "full_sha256":
+        command.extend(["--db-snapshot-mode", params.db_snapshot_mode])
     if params.fake_result:
         common.pop("artifacts")  # The fake runner builds its own summary artifact.
         return runner._fake_result(**common, fake_result=params.fake_result, json_out=params.json_out)
@@ -303,6 +305,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         }
         if params.period_pools_json is not None:
             dry_metrics["planned_period_pools_json"] = params.period_pools_json
+        if params.db_snapshot_mode != "full_sha256":
+            dry_metrics["planned_db_snapshot_mode"] = params.db_snapshot_mode
         return runner._complete_result(
             runner._success_result(
                 **common,
@@ -412,7 +416,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             static_pool = True
 
             connection = getattr(slot.bar_feed, "connection", None)
-            snapshot = try_database_snapshot(connection)
+            snapshot = try_database_snapshot(connection, snapshot_mode=params.db_snapshot_mode)
             gate_parameters = dict(n_truncations=params.n_truncations, n_pit_samples=params.n_pit_samples,
                                    seed=params.seed, on_failure=params.on_failure, use_cache=not params.no_cache)
             modes = set()
@@ -469,7 +473,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                         f"falling back to pit_replay"
                     )
 
-            if snapshot is not None and database_snapshot(connection) != snapshot:
+            if snapshot is not None and database_snapshot(connection, snapshot_mode=params.db_snapshot_mode) != snapshot:
                 raise ValueError("Causal gate snapshot changed")
 
         if hashlib.sha256(factor_path.read_bytes()).hexdigest() != source_digest:

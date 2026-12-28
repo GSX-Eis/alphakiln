@@ -638,9 +638,14 @@ def resolve_effective_analysis_config(
         else:
             raw_config = json.loads(cfg_file.read_text(encoding="utf-8"))
     if raw_config is not None:
-        from utils.config.analysis import resolve_optional_factor_id
+        from utils.config.analysis import resolve_optional_db_snapshot_mode, resolve_optional_factor_id
 
         configured_factor_id = resolve_optional_factor_id(raw_config)
+        configured_db_snapshot_mode = resolve_optional_db_snapshot_mode(raw_config)
+        has_configured_snapshot_mode = "db_snapshot_mode" in raw_config or (
+            isinstance(raw_config.get("analysis_settings"), Mapping)
+            and "db_snapshot_mode" in raw_config["analysis_settings"]
+        )
         configured_pools = raw_config.get("dynamic_pools")
         has_dynamic = (
             dynamic_pool_available
@@ -739,6 +744,8 @@ def resolve_effective_analysis_config(
                 )
         if configured_factor_id is not None:
             effective["factor_id"] = configured_factor_id
+        if has_configured_snapshot_mode:
+            effective["db_snapshot_mode"] = configured_db_snapshot_mode
     if (
         not explicit_results_db
         and default_results_db is not None
@@ -775,6 +782,10 @@ def resolve_effective_analysis_config(
         from utils.market_factor.schema import validate_factor_id
 
         resolved["factor_id"] = validate_factor_id(resolved["factor_id"])
+    if "db_snapshot_mode" in resolved:
+        from utils.config.analysis import resolve_optional_db_snapshot_mode
+
+        resolved["db_snapshot_mode"] = resolve_optional_db_snapshot_mode(resolved)
     return resolved
 
 

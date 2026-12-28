@@ -10,7 +10,7 @@ import pandas as pd
 from backtest_and_analysis.alphalens_runner import AlphalensRunner
 from utils.batch_shared_data import BatchSharedDataContext
 from utils.config import load_pit_config
-from utils.config.analysis import resolve_optional_factor_id
+from utils.config.analysis import resolve_optional_db_snapshot_mode, resolve_optional_factor_id
 
 try:
     from utils.dynamic_stock_pool import StockFilter
@@ -238,6 +238,7 @@ def _parse_dynamic_factor_setup(
     ascending = pool_config.get('ascending', False)
     factor_name = f"{factor_class.__name__}_{pool_name}"
     configured_factor_id = resolve_optional_factor_id(config)
+    db_snapshot_mode = resolve_optional_db_snapshot_mode(config)
     analysis_started = facade_attr("time", time).perf_counter()
     active_logger().info(f"开始分析因子: {factor_name}")
     # PIT 动态复权配置：因子计算时启用动态复权，IC/IR 分析时由 PriceFetcher 应用 factor 复权价格
@@ -251,6 +252,7 @@ def _parse_dynamic_factor_setup(
         'ascending': ascending,
         'factor_name': factor_name,
         'factor_id': configured_factor_id,
+        'db_snapshot_mode': db_snapshot_mode,
         'analysis_started': analysis_started,
         'pit_enabled': pit_config.get('enabled', True),
         'pit_factor_column': pit_config.get('factor_column', 'factor'),
@@ -719,12 +721,13 @@ def analyze_factor_dynamic(
 
     try:
         snapshot = None
+        snapshot_mode = setup.get('db_snapshot_mode') or resolve_optional_db_snapshot_mode(config)
         slot = config.get("_slot")
         if (config.get("materialize_only") and evidence is not None
                 and getattr(slot, "provider_kind", None) == "cn_equity_bars"):
             from backtest_and_analysis.evaluation.acceptance_binding import database_snapshot, try_database_snapshot
 
-            snapshot = try_database_snapshot(slot.bar_feed.connection)
+            snapshot = try_database_snapshot(slot.bar_feed.connection, snapshot_mode=snapshot_mode)
         factor, causal_gate_report = facade_attr("_instantiate_dynamic_factor", _instantiate_dynamic_factor)(
             factor_class, pool_config, config, engine, monthly_stock_pools, shared_context, setup,
         )
@@ -749,7 +752,7 @@ def analyze_factor_dynamic(
                     and not getattr(factor, "_uses_legacy_panel_adapter", False)):
                 if snapshot is not None:
                     if factor.slot.bar_feed.connection is not slot.bar_feed.connection or (
-                        database_snapshot(factor.slot.bar_feed.connection) != snapshot
+                        database_snapshot(factor.slot.bar_feed.connection, snapshot_mode=snapshot_mode) != snapshot
                     ):
                         raise ValueError("Materialization snapshot changed")
                     evidence.update(snapshot)
