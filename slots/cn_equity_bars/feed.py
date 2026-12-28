@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
+import sys
 
 import duckdb
 import numpy as np
@@ -13,10 +14,10 @@ from utils.bars.source import _bounds, _instrument_ids
 from utils.pit import apply_pit_adjustment
 from utils.price_adjustment import ExecutionView, PriceScale, SignalView, tag_price_scale
 from utils.session_calendar import SessionCalendar
-from utils.time_axis import BarSchedule, Frequency
+from utils.time_axis import Frequency
 
 from .native_schema import (
-    BAR_KEYS, BAR_TABLES, MissingNativeFieldError, PROVIDER_KIND, assert_single_ref_date,
+    BAR_KEYS, BAR_TABLES, MissingNativeFieldError, PROVIDER_KIND, TIMEZONE, assert_single_ref_date,
     assert_unique_join_keys, halted_placeholder_mask, invalid_factor_mask, require_native_table,
     trade_date_sql_expr, utc_to_local_trade_date, validate_observed_factors,
 )
@@ -70,6 +71,7 @@ class CnEquityBarFeed:
         assert_single_ref_date(self.connection)
         table = BAR_TABLES[frequency.canonical]
         bar_cols = require_native_table(self.connection, table, required_columns=('instrument_id', 'timestamp_utc', 'open', 'high', 'low', 'close', 'volume'))
+        adj_cols = require_native_table(self.connection, 'equity_adjustment_factors_1d', required_columns=('instrument_id', 'trade_date', 'factor'))
         halt_cols = require_native_table(self.connection, 'equity_daily_limits_and_halt', required_columns=('instrument_id', 'trade_date', 'paused'))
         day_start, day_end = pd.Timestamp(utc_to_local_trade_date(start)), pd.Timestamp(utc_to_local_trade_date(end))
         grid = self.calendar.bar_grid(frequency, day_start, day_end)
@@ -80,40 +82,65 @@ class CnEquityBarFeed:
         comp_sql = 'CAST(b.is_complete AS BOOLEAN)' if 'is_complete' in bar_cols else 'CAST(TRUE AS BOOLEAN)'
         coarse, ts_map = frequency.kind in ('session', 'week'), {}
         if coarse:
-            sched = BarSchedule(self.calendar, frequency)
-            for sid, anchor in zip(grid['session_id'], grid['timestamp_utc']):
-                ts_map[sched.for_session(sid)['start_utc'].iloc[0]] = ts_map[anchor] = (sid, anchor)
-            where_b, params = (f'{td_expr} BETWEEN ? AND ?', [ids, day_start.date(), day_end.date()]) if frequency.kind == 'session' else ('b.timestamp_utc BETWEEN ? AND ?', [ids, min(ts_map).to_pydatetime(), max(ts_map).to_pydatetime()])
+            is_week = frequency.kind == 'week'
+            for sid_raw, anchor in zip(grid['session_id'], grid['timestamp_utc']):
+                sid = sys.intern(str(sid_raw))
+                start_ts = (self.calendar._week_on(sid, 'ETH')[0].segments[0][0] if is_week
+                            else self.calendar.session_on(sid).segments[0][0])
+                ts_map[start_ts] = ts_map[anchor] = (sid, anchor)
+            if is_week:
+                where_b, params = 'b.timestamp_utc BETWEEN ? AND ?', [ids, min(ts_map).to_pydatetime(), max(ts_map).to_pydatetime()]
+            else:
+                utc_lo_ts = pd.Timestamp(day_start, tz=TIMEZONE).tz_convert('UTC')
+                utc_hi_ts = (pd.Timestamp(day_end, tz=TIMEZONE) + pd.Timedelta(days=1)).tz_convert('UTC')
+                ts_tz = 'WITH TIME ZONE' in bar_cols['timestamp_utc'].upper() or 'TIMESTAMPTZ' in bar_cols['timestamp_utc'].upper()
+                utc_lo = (utc_lo_ts if ts_tz else utc_lo_ts.tz_localize(None)).to_pydatetime()
+                utc_hi = (utc_hi_ts if ts_tz else utc_hi_ts.tz_localize(None)).to_pydatetime()
+                where_b = f'b.timestamp_utc >= ? AND b.timestamp_utc < ? AND {td_expr} BETWEEN ? AND ?'
+                params = [ids, utc_lo, utc_hi, day_start.date(), day_end.date()]
         else:
             where_b, params = 'b.timestamp_utc BETWEEN ? AND ?', [ids, start.to_pydatetime(), end.to_pydatetime()]
         # Never read b.factor (100% NULL in 20y DB); join equity_adjustment_factors_1d below.
         raw = self.connection.execute(f'SELECT b.instrument_id, b.timestamp_utc, CAST(b.open AS DOUBLE) AS open, CAST(b.high AS DOUBLE) AS high, CAST(b.low AS DOUBLE) AS low, CAST(b.close AS DOUBLE) AS close, CAST(b.volume AS DOUBLE) AS volume, {money_sql} AS money, {comp_sql} AS is_complete FROM main.{identifier(table)} b WHERE b.instrument_id IN (SELECT unnest(?)) AND {where_b} ORDER BY b.instrument_id, b.timestamp_utc', params).fetchdf()
         if raw.empty:
             return _empty_bars(self.calendar)
-        raw['timestamp_utc'] = pd.to_datetime(raw['timestamp_utc'], utc=True)
+        uniq_inst = pd.unique(raw['instrument_id'])
+        inst_intern = {s: sys.intern(s) for s in uniq_inst if isinstance(s, str)}
+        if len(inst_intern) == len(uniq_inst) and raw['instrument_id'].dtype == object:
+            raw['instrument_id'] = raw['instrument_id'].map(inst_intern)
+        if raw['timestamp_utc'].dtype != 'datetime64[ns, UTC]':
+            raw['timestamp_utc'] = pd.to_datetime(raw['timestamp_utc'], utc=True).dt.as_unit('ns')
         if coarse:
             mapped = raw['timestamp_utc'].map(ts_map)
             if mapped.isna().any():
                 raise ValueError(f'{table} contains off-grid or non-calendar {frequency.canonical} timestamps')
-            raw['session_id'], raw['timestamp_utc'] = [m[0] for m in mapped], pd.DatetimeIndex([m[1] for m in mapped], tz='UTC')
+            raw['session_id'] = [m[0] for m in mapped]
+            raw['timestamp_utc'] = pd.DatetimeIndex([m[1] for m in mapped], tz='UTC').as_unit('ns')
         else:
+            grid = grid.copy(deep=False)
+            grid['session_id'] = [sys.intern(str(s)) for s in grid['session_id']]
             raw = raw.merge(grid, how='left', on='timestamp_utc', validate='many_to_one')
             if raw['session_id'].isna().any():
                 raise ValueError(f'{table} contains off-grid intraday timestamps')
         if raw[list(BAR_KEYS)].isna().any().any() or raw.duplicated(list(BAR_KEYS)).any():
             raise ValueError(f'{table} contains off-grid or duplicate price rows')
-        raw = raw.loc[raw['timestamp_utc'].between(start, end)].reset_index(drop=True)
-        if raw.empty:
-            return _empty_bars(self.calendar)
-        raw['_jd'] = pd.to_datetime(raw['session_id']).dt.date
-        join_lo, join_hi = raw['_jd'].min(), raw['_jd'].max()
+        in_range = raw['timestamp_utc'].between(start, end)
+        if not in_range.all():
+            raw = raw.loc[in_range].reset_index(drop=True)
+            if raw.empty:
+                return _empty_bars(self.calendar)
+        join_lo, join_hi = date.fromisoformat(raw['session_id'].min()), date.fromisoformat(raw['session_id'].max())
         for tbl in ('equity_adjustment_factors_1d', 'equity_daily_limits_and_halt'):
             assert_unique_join_keys(self.connection, tbl, instruments=ids, start_date=join_lo, end_date=join_hi)
+        obs_ids = sorted(inst_intern) if inst_intern else ids
+        adj_td = 'trade_date' if adj_cols['trade_date'].upper() == 'DATE' else 'CAST(trade_date AS DATE)'
+        halt_td = 'l.trade_date' if halt_cols['trade_date'].upper() == 'DATE' else 'CAST(l.trade_date AS DATE)'
         opt = lambda c: f'CAST(l.{c} AS DOUBLE) AS {c}' if c in halt_cols else f'CAST(NULL AS DOUBLE) AS {c}'
-        adj = self.connection.execute('SELECT instrument_id, CAST(trade_date AS DATE) AS _jd, CAST(factor AS DOUBLE) AS factor FROM main.equity_adjustment_factors_1d WHERE instrument_id IN (SELECT unnest(?)) AND CAST(trade_date AS DATE) BETWEEN ? AND ?', [ids, join_lo, join_hi]).fetchdf()
-        halt = self.connection.execute(f'SELECT l.instrument_id, CAST(l.trade_date AS DATE) AS _jd, {opt("pre_close")}, {opt("high_limit")}, {opt("low_limit")}, CAST(l.paused AS DOUBLE) AS paused FROM main.equity_daily_limits_and_halt l WHERE l.instrument_id IN (SELECT unnest(?)) AND CAST(l.trade_date AS DATE) BETWEEN ? AND ?', [ids, join_lo, join_hi]).fetchdf()
-        adj['_jd'], halt['_jd'] = pd.to_datetime(adj['_jd']).dt.date, pd.to_datetime(halt['_jd']).dt.date
-        result = raw.merge(adj, on=['instrument_id', '_jd'], how='left', validate='many_to_one').merge(halt, on=['instrument_id', '_jd'], how='left', validate='many_to_one')[[*BAR_KEYS, *_OUTPUT_FIELDS]].reset_index(drop=True)
+        adj = self.connection.execute(f"SELECT instrument_id, strftime({adj_td}, '%Y-%m-%d') AS session_id, CAST(factor AS DOUBLE) AS factor FROM main.equity_adjustment_factors_1d WHERE instrument_id IN (SELECT unnest(?)) AND {adj_td} BETWEEN ? AND ?", [obs_ids, join_lo, join_hi]).fetchdf()
+        halt = self.connection.execute(f"SELECT l.instrument_id, strftime({halt_td}, '%Y-%m-%d') AS session_id, {opt('pre_close')}, {opt('high_limit')}, {opt('low_limit')}, CAST(l.paused AS DOUBLE) AS paused FROM main.equity_daily_limits_and_halt l WHERE l.instrument_id IN (SELECT unnest(?)) AND {halt_td} BETWEEN ? AND ?", [obs_ids, join_lo, join_hi]).fetchdf()
+        daily_meta = adj.merge(halt, on=['instrument_id', 'session_id'], how='outer', validate='one_to_one')
+        result = raw.merge(daily_meta, on=['instrument_id', 'session_id'], how='left', validate='many_to_one')[[*BAR_KEYS, *_OUTPUT_FIELDS]]
+        result['is_complete'] = result['is_complete'].eq(True).to_numpy(dtype=bool, na_value=False)
         allow_halted = frequency.canonical == '5min'
         validate_observed_factors(result, allow_halted_placeholders=allow_halted)
         if allow_halted:
@@ -200,8 +227,8 @@ class CnEquityBarFeed:
                 if limit_cols:
                     work.loc[mask, limit_cols] = np.nan
         return apply_pit_adjustment(
-            work.rename(columns={'instrument_id': 'code', 'timestamp_utc': 'date'})
-        ).rename(columns={'code': 'instrument_id', 'date': 'timestamp_utc'})
+            work.rename(columns={'instrument_id': 'code', 'timestamp_utc': 'date'}, copy=False)
+        ).rename(columns={'code': 'instrument_id', 'date': 'timestamp_utc'}, copy=False)
 
     def _is_5min_bars(self, bars: pd.DataFrame, saved_attrs: dict[str, object]) -> bool:
         if 'frequency' in bars.columns:

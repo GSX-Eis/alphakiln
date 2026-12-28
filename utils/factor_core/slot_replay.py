@@ -1,5 +1,7 @@
 """Replay explicit Slot factors over session-effective pool memberships."""
 import copy
+import enum
+import sys
 from typing import Callable
 
 import numpy as np
@@ -158,7 +160,8 @@ def read_slot_bars_batched(
             bounds_grid = grid_cache.get((cal_key, 'ETH_BOUNDS', strategy))
             if bounds_grid is None: bounds_grid = grid_cache[(cal_key, 'ETH_BOUNDS', strategy)] = calendar.bar_grid(frequency, self.start_date, self.end_date, bucket_strategy=strategy)
         else: bounds_grid = scheduled
-        grid = scheduled.assign(instrument_id=instrument); grids.append(grid)
+        inst_intern = sys.intern(str(instrument))
+        grid = scheduled.assign(instrument_id=inst_intern); grids.append(grid)
         if bounds_grid.empty:
             if record is not None: metadata.append(record)
             continue
@@ -169,62 +172,91 @@ def read_slot_bars_batched(
             cutoff = cutoff_cache.get((id(calendar), end, session_view))
             if cutoff is None: cutoff = cutoff_cache[(id(calendar), end, session_view)] = max(end, calendar.session_at(end, session_view, frequency=frequency).segments[-1][1])
         metadata.append(record if record is not None else metadata_for_fn(slot, instrument, calendar, cutoff))
-        batch_groups.setdefault((cal_key, start, end, cutoff, strategy), []).append((order_idx, instrument, grid, record))
+        batch_groups.setdefault((cal_key, start, end, cutoff, strategy), []).append((order_idx, inst_intern, grid, record))
         order_idx += 1
 
     _COV_KEYS = ('raw_coverage_by_instrument', 'raw_coverage_by_key', 'raw_coverage_start_utc', 'raw_coverage_end_utc')
     slice_probe = getattr(self, '_slot_slice_probe', None)
-    ordered_parts = [None] * order_idx
+    freq_canon = sys.intern(str(frequency.canonical))
+    source_id = sys.intern(str(slot.slot_id))
+    data_ver = sys.intern(str(self.data_version or 'unversioned'))
+    batch_frames: list[pd.DataFrame] = []
+    batch_attr_holders: list[pd.DataFrame] = []
     for (_, start, end, cutoff, _), items in batch_groups.items():
         batch_instruments = [inst for _, inst, _, _ in items]
         if execution: batch_part = slot.bar_feed.read_execution_bars(batch_instruments, frequency, start_utc=start, end_utc=end)
         elif not adjust_signal and hasattr(slot.bar_feed, 'read_raw_signal_bars'): batch_part = slot.bar_feed.read_raw_signal_bars(batch_instruments, frequency, start_utc=start, end_utc=end, as_of_utc=cutoff)
         else: batch_part = slot.bar_feed.read_signal_bars(batch_instruments, frequency, start_utc=start, end_utc=end, as_of_utc=cutoff)
         if (slice_probe is not None and any(k in batch_part.attrs for k in _COV_KEYS)
-                and not _coverage_attrs_match_rows(batch_part, frequency.canonical, require_all=False)):
+                and not _coverage_attrs_match_rows(batch_part, freq_canon, require_all=False)):
             slice_probe['non_reconstructible_coverage'] = True
-        for name, value in [('frequency', frequency.canonical), ('source', slot.slot_id), ('data_version', self.data_version or 'unversioned')]:
-            if name not in batch_part: batch_part = batch_part.assign(**{name: value})
+        batch_attrs = dict(batch_part.attrs)
+        batch_part = batch_part.copy(deep=False)
+        batch_part.attrs = {}
+        for name, value in (('frequency', freq_canon), ('source', source_id), ('data_version', data_ver)):
+            if name not in batch_part.columns:
+                batch_part[name] = value
+        if not batch_part.empty and batch_part['timestamp_utc'].dtype != 'datetime64[ns, UTC]':
+            batch_part['timestamp_utc'] = batch_part['timestamp_utc'].astype('datetime64[ns, UTC]')
         batch_set = set(batch_instruments)
         if not batch_part.empty and not batch_part.instrument_id.isin(batch_set).all():
             raise ValueError('MarketSlot returned bars for an unrequested instrument')
-        by_inst = ({inst: grp for inst, grp in batch_part.groupby('instrument_id', sort=False)}
-                   if not batch_part.empty else {})
-        empty_template = batch_part.iloc[:0]
-        for idx, instrument, grid, record in items:
-            part = by_inst.get(instrument, empty_template)
-            if not part.empty:
-                raw_start, raw_end = part.timestamp_utc.min(), part.timestamp_utc.max()
-                coverage['raw_coverage_by_instrument'][instrument] = (raw_start, raw_end)
-                coverage['raw_coverage_by_key'][(instrument, frequency.canonical)] = (raw_start, raw_end)
-            if view == 'RTH' and record is None:
-                filtered = part.loc[part.timestamp_utc.isin(grid.timestamp_utc)]
-                if slice_probe is not None and len(filtered) < len(part): slice_probe['non_reconstructible_coverage'] = True
-                part = filtered
-            part = part.assign(timestamp_utc=part.timestamp_utc.astype('datetime64[ns, UTC]'))
-            part.attrs = dict(batch_part.attrs)
-            ordered_parts[idx] = part
-        for name in coverage: coverage[name].update(batch_part.attrs.get(name, {}))
-    parts = ordered_parts
-    bars = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(
-        columns=BAR_COLUMNS).astype({'timestamp_utc': 'datetime64[ns, UTC]', **dict.fromkeys((*PRICE_COLUMNS, 'volume'), float)})
+        if not batch_part.empty:
+            for inst, raw_start, raw_end in batch_part.groupby('instrument_id', sort=False)['timestamp_utc'].agg(['min', 'max']).itertuples(name=None):
+                coverage['raw_coverage_by_instrument'][inst] = (raw_start, raw_end)
+                coverage['raw_coverage_by_key'][(inst, freq_canon)] = (raw_start, raw_end)
+        needs_rth_filter = view == 'RTH' and any(rec is None for _, _, _, rec in items) and not batch_part.empty
+        group_parts: list[pd.DataFrame] = []
+        if needs_rth_filter:
+            by_inst = {inst: grp for inst, grp in batch_part.groupby('instrument_id', sort=False)}
+            empty_template = batch_part.iloc[:0]
+            for _, instrument, grid, record in items:
+                part = by_inst.get(instrument, empty_template)
+                if record is None and not part.empty:
+                    filtered = part.loc[part.timestamp_utc.isin(grid.timestamp_utc)]
+                    if slice_probe is not None and len(filtered) < len(part): slice_probe['non_reconstructible_coverage'] = True
+                    part = filtered
+                if not part.empty:
+                    group_parts.append(part)
+                    batch_frames.append(part)
+        elif not batch_part.empty or not batch_frames:
+            batch_frames.append(batch_part)
+            if not batch_part.empty:
+                group_parts.append(batch_part)
+        holder = (group_parts[0] if group_parts else batch_part.iloc[:0]).copy(deep=False)
+        holder.attrs = batch_attrs
+        batch_attr_holders.append(holder)
+        for name in coverage: coverage[name].update(batch_attrs.get(name, {}))
+    non_empty_parts = [p for p in batch_frames if not p.empty]
+    if len(non_empty_parts) == 1:
+        bars = non_empty_parts[0]
+    elif non_empty_parts:
+        bars = pd.concat(non_empty_parts, ignore_index=True)
+    elif batch_frames:
+        bars = batch_frames[0].iloc[:0].copy(deep=False)
+    else:
+        bars = pd.DataFrame(columns=BAR_COLUMNS).astype({'timestamp_utc': 'datetime64[ns, UTC]', **dict.fromkeys((*PRICE_COLUMNS, 'volume'), float)})
+    bars.attrs = {}
     bars = validate_bar_frame(bars)
-    if not bars.frequency.eq(frequency.canonical).all(): raise ValueError('market Bars do not match the requested frequency')
+    if not bars.frequency.eq(freq_canon).all(): raise ValueError('market Bars do not match the requested frequency')
     if not execution and self.data_version is not None and not bars.data_version.eq(self.data_version).all(): raise ValueError('market Bars do not match the requested data_version')
     keys = _BAR_KEYS
     grid = pd.concat(grids, ignore_index=True) if grids else bars[keys].iloc[:0].assign(session_id=pd.Series(dtype=str))
+    grid.attrs = {}
     bars = bars.drop(columns='session_id', errors='ignore').merge(grid, on=keys, how='left', validate='one_to_one')
     if bars.session_id.isna().any(): raise ValueError('bars contain timestamps outside the requested Session grid')
     aligned = grid.merge(bars.drop(columns='session_id'), on=keys, how='left', validate='one_to_one', indicator=True)
     aligned['observed'] = aligned.pop('_merge').eq('both')
-    aligned['frequency'] = frequency.canonical
+    aligned['frequency'] = freq_canon
+    if 'is_complete' in aligned.columns:
+        aligned['is_complete'] = aligned['is_complete'].eq(True).to_numpy(dtype=bool, na_value=False)
     hashes = {i: (cal_cache[id(c)][3] if id(c) in cal_cache and cal_cache[id(c)][3] is not None else c.calendar_hash) for i, c in calendars.items()}
     bars.attrs = dict(raw_coverage_attrs_fn(coverage), session_view=view, calendar_hash=hashes, instrument_metadata=metadata)
-    bars.attrs.update(collect_adjustment_attrs(parts))
-    pit_anchors = {p.attrs['pit_as_of'] for p in parts if 'pit_as_of' in p.attrs}
+    bars.attrs.update(collect_adjustment_attrs(batch_attr_holders))
+    pit_anchors = {p.attrs['pit_as_of'] for p in batch_attr_holders if 'pit_as_of' in p.attrs}
     if len(pit_anchors) == 1: bars.attrs['pit_as_of'] = next(iter(pit_anchors))
     aligned = aligned.sort_values(['instrument_id', 'timestamp_utc']).reset_index(drop=True)
-    aligned.attrs = bars.attrs.copy()
+    aligned.attrs = _clone_slot_attrs(bars.attrs)
     if not execution:
         aligned = attach_slot_aux_and_pit_events(self, slot, aligned, bars.attrs, instruments, as_of)
     if adjust_signal and not execution and getattr(self, 'pit_enabled', False) and callable(getattr(slot.bar_feed, 'read_factor_panel', None)):
@@ -233,7 +265,7 @@ def read_slot_bars_batched(
     return bars, aligned, calendars
 
 
-_FLAT_ATOMS = (str, bytes, bool, int, float, pd.Timestamp, np.number, np.bool_, np.str_, np.bytes_, np.datetime64, np.timedelta64)
+_FLAT_ATOMS = (str, bytes, bool, int, float, enum.Enum, pd.Timestamp, np.number, np.bool_, np.str_, np.bytes_, np.datetime64, np.timedelta64)
 _HANDLED_ATTRS = {'raw_coverage_by_instrument', 'raw_coverage_by_key', 'raw_coverage_start_utc', 'raw_coverage_end_utc', 'session_view', 'calendar_hash', 'instrument_metadata', 'pit_as_of'}
 
 def _copy_flat_dict(item: dict) -> dict:
@@ -244,6 +276,7 @@ def _clone_slot_attrs(attrs: dict) -> dict:
     return {k: (dict(v) if k in ('raw_coverage_by_instrument', 'raw_coverage_by_key') and isinstance(v, dict)
                 else _copy_flat_dict(v) if k == 'calendar_hash' and isinstance(v, dict)
                 else [_copy_flat_dict(x) for x in v] if k == 'instrument_metadata' and isinstance(v, list)
+                else list(v) if isinstance(v, list) and all(x is None or x is pd.NaT or isinstance(x, _FLAT_ATOMS) for x in v)
                 else v if v is None or v is pd.NaT or isinstance(v, _FLAT_ATOMS) else copy.deepcopy(v))
             for k, v in attrs.items()}
 
@@ -330,10 +363,27 @@ def _apply_dynamic_pit_slice(self, slot, window_bars, raw, cutoff, expected_inst
         if (scale := scale_attrs.get('price_scale')) is not None and scale.is_adjusted and not raw.empty:
             adj_cols = [c for c in (*ADJUSTABLE_PRICE_FIELDS, 'volume', 'factor', 'money') if c in window_bars and c in raw]
             if adj_cols:
-                raw_keys = pd.MultiIndex.from_frame(raw[_BAR_KEYS])
-                wb_map = window_bars.set_index(_BAR_KEYS)[adj_cols]
-                raw = raw.copy()
-                for col in adj_cols: raw[col] = wb_map[col].reindex(raw_keys).array
+                wb_attrs, raw_attrs = window_bars.attrs, raw.attrs
+                window_bars.attrs, raw.attrs = {}, {}
+                try:
+                    raw_out = raw.copy()
+                    same_keys = (
+                        len(window_bars) == len(raw)
+                        and np.array_equal(window_bars['instrument_id'].to_numpy(), raw['instrument_id'].to_numpy())
+                        and np.array_equal(utc_ns(window_bars['timestamp_utc']), utc_ns(raw['timestamp_utc']))
+                    )
+                    if same_keys:
+                        for col in adj_cols:
+                            raw_out[col] = window_bars[col].array.copy()
+                    else:
+                        raw_keys = pd.MultiIndex.from_frame(raw[_BAR_KEYS])
+                        wb_reindexed = window_bars.set_index(_BAR_KEYS)[adj_cols].reindex(raw_keys)
+                        for col in adj_cols:
+                            raw_out[col] = wb_reindexed[col].array
+                finally:
+                    window_bars.attrs, raw.attrs = wb_attrs, raw_attrs
+                raw_out.attrs = _clone_slot_attrs(raw_attrs)
+                raw = raw_out
         return window_bars, raw
     if getattr(self, 'pit_enabled', False):
         from utils.price_adjustment import adjust_signal_grid_prices

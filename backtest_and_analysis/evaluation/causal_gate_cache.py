@@ -43,7 +43,7 @@ _FRAMEWORK_RUNTIME_ATTRS = frozenset((
     "pit_enabled pit_factor_column pit_window all_stocks stock_pools_by_period last_raw_data "
     "last_performance_metrics market_bars market_bar_grid instrument_metadata market_calendars calendar_hash "
     "rth_reference_calendar _require_causal_verification _warned_unverified_pit_replay _causal_gate_passed "
-    "_causal_gate_price_scale_invariant _causal_gate_report "
+    "_causal_gate_price_scale_invariant _causal_gate_scope _causal_gate_report "
     "_verified_prepared_chunk_sizes "
     "_slot_input_window _prefetched_slot_bar_reader _panel_cache_disabled _batch_shared_data").split())
 _FACTOR_METHOD_ATTRS = (

@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import date, datetime
+import hashlib
+import json
 import logging
 import math
 from numbers import Integral, Real
@@ -14,6 +18,14 @@ import pandas as pd
 
 SLOT_EXECUTION_MODES = ("auto", "vectorized", "incremental", "pit_replay")
 RESOLVED_EXECUTION_MODES = ("vectorized", "incremental", "pit_replay")
+CAUSAL_GATE_SCOPE_KEYS: tuple[str, ...] = (
+    "start_date",
+    "end_date",
+    "calendar_hash",
+    "data_revision",
+    "dynamic_pool_mode",
+    "stock_pools_hash",
+)
 _BAR_KEYS = ["timestamp_utc", "instrument_id"]
 _SUPPORTED_ROLLING_AGGS = ("mean", "sum", "std", "min", "max", "median")
 _ACTIVE_CAUSAL_PROBE_IDS: ContextVar[frozenset[int]] = ContextVar("_active_causal_probe_ids", default=frozenset())
@@ -355,6 +367,173 @@ def fast_path_request_status(
     return False, "pit_replay", "fallback_pit_replay:unverified_factor_causality"
 
 
+def _canonical_json_sha256(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _normalize_scope_date(value: Any) -> str | None:
+    if isinstance(value, str):
+        return text if (text := value.strip()) else None
+    return value.isoformat() if isinstance(value, (date, datetime, pd.Timestamp)) and not pd.isna(value) else None
+
+
+def _calendar_hash_repr(cal: Any) -> Any:
+    if cal is None: return None
+    if isinstance(cal, str):
+        return cal if cal.strip() else None
+    if isinstance(cal, Mapping):
+        out: dict[str, str] = {}
+        for k, v in sorted(cal.items(), key=lambda kv: str(kv[0])):
+            try: h = getattr(v, "calendar_hash", v)
+            except ValueError: return None
+            if not isinstance(h, str) or not h.strip(): return None
+            out[str(k)] = h
+        return out or None
+    try:
+        h = getattr(cal, "calendar_hash", None)
+    except ValueError:
+        return None
+    return h if isinstance(h, str) and h.strip() else None
+
+
+def _resolve_scope_calendar_hash(factor: Any, slot: Any) -> str | None:
+    slot_ch = _calendar_hash_repr(getattr(slot, "calendar", None))
+    sess_ch = _calendar_hash_repr(getattr(factor, "session_calendar", None))
+    raw_attr = getattr(factor, "calendar_hash", None)
+    attr_ch = _calendar_hash_repr(raw_attr)
+    if raw_attr is not None and attr_ch is None: return None
+    # Ignore the identical per-instrument dict cached by _remember_market_bars so repeat runs match.
+    if isinstance(attr_ch, dict) and isinstance(slot_ch, str) and set(attr_ch.values()) == {slot_ch}:
+        attr_ch = None
+    if slot_ch is None and sess_ch is None and attr_ch is None: return None
+    return slot_ch if (isinstance(slot_ch, str) and sess_ch is None and attr_ch is None) else _canonical_json_sha256({"slot": slot_ch, "session": sess_ch, "attr": attr_ch})
+
+
+def resolve_reliable_data_revision(factor: Any, slot: Any) -> tuple[Any, Any, Any] | None:
+    """Resolve deterministic data revision components; return None (fail-closed) when unreliable."""
+    from utils.data_revision import connection_revision
+    from utils.data_store import trusted_framework_db_read
+    from utils.market_db.identity import slot_market_db_identity
+
+    def _vrev(rev: Any, *, pq: bool = False) -> tuple[tuple[Any, ...], ...] | None:
+        if pq and rev == (("memory", None, None),): return rev
+        ok = isinstance(rev, tuple) and bool(rev) and all(isinstance(e, (tuple, list)) and len(e) == 3 and isinstance(e[2], str) and e[2].strip() for e in rev)
+        return tuple(tuple(e) for e in rev) if ok else None
+
+    bf = getattr(slot, "bar_feed", None)
+    adapter = getattr(factor, "_duckdb_adapter", None) or getattr(bf, "adapter", None)
+    conn = getattr(factor, "db_connection", None) or getattr(bf, "connection", None)
+    conn_rev: Any = None
+    if adapter is not None:
+        raw = adapter.cache_revision()
+        if raw is None: return None
+        if getattr(adapter, "parquet_dir", None):
+            vc = _vrev(raw[0], pq=not getattr(adapter, "duckdb_path", None)) if isinstance(raw, tuple) and len(raw) == 2 else None
+            conn_rev = (vc, raw[1]) if (vc is not None and raw[1] is not None) else None
+        else:
+            conn_rev = _vrev(raw)
+        if conn_rev is None: return None
+    elif getattr(factor, "parquet_dir", None) or getattr(bf, "parquet_dir", None):
+        return None
+    elif conn is not None:
+        try:
+            with trusted_framework_db_read(): raw_conn_rev = connection_revision(conn)
+        except (TypeError, ValueError, RuntimeError, OSError): return None
+        if (conn_rev := _vrev(raw_conn_rev)) is None: return None
+
+    exp = getattr(factor, "source_revision", None)
+    has_exp = isinstance(exp, str) and bool(exp.strip())
+    raw_fp = getattr(slot, "slot_data_fingerprint", None) if slot is not None else None
+    try:
+        sfp = json.loads(json.dumps(dict(raw_fp), sort_keys=True, separators=(",", ":"), allow_nan=False)) if isinstance(raw_fp, Mapping) else raw_fp
+    except (TypeError, ValueError): return None
+    sid = slot_market_db_identity(slot) if slot is not None else {}
+    has_fp = sfp is not None and (not isinstance(sfp, str) or bool(sfp.strip())) and sfp not in (sid, {})
+    return None if (conn_rev is None and not has_exp and not has_fp) else (conn_rev, (exp if has_exp else None), (sfp if has_fp else None))
+
+
+def build_causal_gate_scope(factor: Any) -> dict[str, str] | None:
+    """Build the authoritative 6-key causal gate scope for fail-closed fast-path admission."""
+    slot = getattr(factor, "slot", None)
+    start_date, end_date = _normalize_scope_date(getattr(factor, "start_date", None)), _normalize_scope_date(getattr(factor, "end_date", None))
+    calendar_hash, rev_parts = _resolve_scope_calendar_hash(factor, slot), resolve_reliable_data_revision(factor, slot)
+    dyn_mode = getattr(factor, "dynamic_pool_mode", "factor")
+    if None in (start_date, end_date, calendar_hash, rev_parts) or not isinstance(dyn_mode, str) or not dyn_mode.strip():
+        return None
+    all_s, pools = getattr(factor, "all_stocks", None), getattr(factor, "stock_pools_by_period", None)
+    dyn, sp_pool = bool(getattr(factor, "use_dynamic_pool", False)), getattr(factor, "stock_pool", None)
+    try:
+        all_norm = None if all_s is None else (sorted(all_s) if (dyn or pools is not None) else list(all_s))
+        pools_norm = ({str(k): (sorted(v) if isinstance(v, (set, frozenset)) else list(v)) for k, v in sorted(pools.items(), key=lambda kv: str(kv[0]))}
+                      if isinstance(pools, Mapping) else pools)
+        stock_pools_hash = _canonical_json_sha256({"use_dynamic_pool": dyn, "stock_pool": list(sp_pool) if sp_pool is not None else None, "all_stocks": all_norm, "stock_pools_by_period": pools_norm})
+        data_revision = _canonical_json_sha256(list(rev_parts))
+    except (TypeError, ValueError):
+        return None
+    return {"start_date": start_date, "end_date": end_date, "calendar_hash": calendar_hash, "data_revision": data_revision, "dynamic_pool_mode": dyn_mode, "stock_pools_hash": stock_pools_hash}
+
+
+def causal_gate_scope_matches(factor: Any, *, stored_scope: Mapping[str, Any] | None = None) -> tuple[bool, str]:
+    """Verify exact 6-key equality between the stored gate scope and current factor scope."""
+    scope = stored_scope if stored_scope is not None else getattr(factor, "_causal_gate_scope", None)
+    if not isinstance(scope, Mapping) or set(scope.keys()) != set(CAUSAL_GATE_SCOPE_KEYS):
+        return False, "missing_causal_gate_scope"
+    if any(not isinstance(scope.get(k), str) or not str(scope.get(k)).strip() for k in CAUSAL_GATE_SCOPE_KEYS):
+        return False, "invalid_causal_gate_scope"
+    current = build_causal_gate_scope(factor)
+    if current is None:
+        return False, "unverifiable_causal_gate_scope"
+    for key in CAUSAL_GATE_SCOPE_KEYS:
+        if scope[key] != current[key]:
+            return False, f"causal_gate_scope_mismatch:{key}"
+    return True, "scope_matched"
+
+
+def _dynamic_bar_grid_revision_only(factor: Any) -> tuple[bool, str]:
+    """Return True iff historical revision comes exclusively from dynamic_pit price adjustment."""
+    from utils.contracts.factor_contract import explicit_pit_window
+    from utils.slots.contracts import bar_feed_supports_raw_plus_dynamic_pit, component_revision_flag
+
+    slot = getattr(factor, "slot", None)
+    if slot is None: return False, "missing_slot"
+    if getattr(slot, "adjustment_policy", None) != "dynamic_pit": return False, f"adjustment_policy={getattr(slot, 'adjustment_policy', None)}"
+    if getattr(slot, "has_historical_revision", None) is True: return False, "slot_has_historical_revision"
+    feed = getattr(slot, "bar_feed", None)
+    route_freq, feed_freq = getattr(getattr(factor, "_frequency_route", None), "frequency", None), getattr(feed, "frequency", None)
+    if any(getattr(f, "kind", None) == "week" or getattr(f, "canonical", None) == "1w" for f in (route_freq, feed_freq)):
+        return False, "weekly_intraweek_split_revision"
+    if not bar_feed_supports_raw_plus_dynamic_pit(feed): return False, "feed_not_dynamic_pit_only"
+    universe, aux = getattr(slot, "universe", None), getattr(slot, "aux_features", None)
+    if component_revision_flag(universe) is True: return False, "universe_has_historical_revision"
+    if not (component_revision_flag(universe) is False or hasattr(universe, "instrument_metadata")): return False, "unverified_universe"
+    if component_revision_flag(aux) is True: return False, "aux_features_has_historical_revision"
+    if aux is not None and component_revision_flag(aux) is not False: return False, "unverified_aux_features"
+    if getattr(factor, "AUX_FEATURES", None) or getattr(factor, "PIT_FINANCIAL_TABLES", None): return False, "aux_or_pit_financial_revision"
+    if explicit_pit_window(factor) is not None: return False, "explicit_pit_window"
+    return True, "dynamic_pit_only"
+
+
+def _resolve_dynamic_bar_grid_mode(
+    factor: Any, *, requested: str, verified: bool | None, price_scale_invariant: bool | None, causal_scope: Mapping[str, Any] | None,
+) -> tuple[str, str] | None:
+    """Resolve Scope-Bound one_pass or same_anchor_pit_replay for dynamic_pit bar_grid slots."""
+    from utils.contracts.factor_contract import effective_factor_contract
+
+    if getattr(getattr(factor, "slot", None), "adjustment_policy", None) != "dynamic_pit": return None
+    if requested == "incremental": return "pit_replay", "fallback_pit_replay:adjustment_policy=dynamic_pit"
+    if getattr(factor, "CAUSAL_VECTORIZED", None) is False: return "pit_replay", "fallback_pit_replay:non_causal_factor"
+    dyn_only, dyn_reason = _dynamic_bar_grid_revision_only(factor)
+    if not dyn_only: return "pit_replay", f"fallback_pit_replay:{dyn_reason}"
+    if verified is False: return "pit_replay", "fallback_pit_replay:causal_gate_failed"
+    if verified is not True: return "pit_replay", "fallback_pit_replay:causal_verification_required"
+    scope_ok, scope_reason = causal_gate_scope_matches(factor, stored_scope=causal_scope)
+    if not scope_ok: return "pit_replay", f"fallback_pit_replay:{scope_reason}"
+    psi = price_scale_invariant if price_scale_invariant is not None else getattr(factor, "_causal_gate_price_scale_invariant", None)
+    if psi is True and effective_factor_contract(factor).price_scale_invariant is not False:
+        return "vectorized", "dynamic_pit_one_pass"
+    return "pit_replay", "dynamic_pit_same_anchor_pit_replay"
+
+
 def _causal_gate_block_reason(verified: bool | None, require_verified: bool) -> str | None:
     if verified is False:
         return "causal_gate_failed"
@@ -371,6 +550,8 @@ def resolve_slot_execution_mode(
     bar_grid: bool = True,
     causal_verified: bool | None = None,
     require_causal_verification: bool = False,
+    price_scale_invariant: bool | None = None,
+    causal_scope: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Resolve safe Slot execution mode and human-readable rationale.
 
@@ -384,15 +565,25 @@ def resolve_slot_execution_mode(
     if requested == "pit_replay":
         return "pit_replay", "explicit_pit_replay"
 
+    verified = causal_verified if causal_verified is not None else getattr(factor, "_causal_gate_passed", None)
     has_revision, revision_reason = slot_has_historical_revision(factor)
     if has_revision:
+        if bar_grid:
+            dyn_resolved = _resolve_dynamic_bar_grid_mode(
+                factor,
+                requested=requested,
+                verified=verified,
+                price_scale_invariant=price_scale_invariant,
+                causal_scope=causal_scope,
+            )
+            if dyn_resolved is not None:
+                return dyn_resolved
         if requested in ("vectorized", "incremental"):
             factor.logger.warning("Slot execution mode %s rejected due to %s; falling back to pit_replay", requested, revision_reason)
         return "pit_replay", f"fallback_pit_replay:{revision_reason}"
 
     supports_inc = bar_grid and factor_supports_incremental(factor, factor_base_cls)
     causal_flag = getattr(factor, "CAUSAL_VECTORIZED", None)
-    verified = causal_verified if causal_verified is not None else getattr(factor, "_causal_gate_passed", None)
     require_verified = require_causal_verification or bool(getattr(factor, "_require_causal_verification", False))
     gate_block = _causal_gate_block_reason(verified, require_verified)
 
