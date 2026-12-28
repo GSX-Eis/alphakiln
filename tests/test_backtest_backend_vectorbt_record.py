@@ -483,3 +483,57 @@ def test_nere3171_record_annualization_is_independent_of_first_session() -> None
         bar_feed=SimpleNamespace(view="RTH", bucket_strategy="segment_anchored"),
     )
     assert _resolve_record_periods_per_year(cal, "1h", ["2026-11-27"], slot=declared_slot) == 252.0 * 6.0
+
+
+def test_nere3502_reuse_record_refreshes_stale_periods_per_year(tmp_path: Path) -> None:
+    """NERE-3502 CB-7 (I2/I5): reusing a content-matching record refreshes stale periods_per_year atomically."""
+    import json
+
+    w_mon = SessionCalendar("W_MON", "2025-01-01", "2025-12-31", custom_sessions={
+        "timezone": "UTC", "weekdays": [0],
+        "segments": [{"open": "09:00", "close": "13:00", "open_day_offset": 0, "close_day_offset": 0}],
+    })
+    dates = w_mon.sessions("2025-01-06", "2025-01-27")
+    equity = pd.Series([1000.0, 1010.0, 1020.0, 1035.0], index=dates)
+    slot = SimpleNamespace(calendar=w_mon, bar_feed=SimpleNamespace(view="ETH", bucket_strategy=None))
+    runner = SimpleNamespace(
+        slot=slot, frequency="1d", init_cash=1000.0,
+        return_series_output_dir=tmp_path, return_series_trial_id="wmon_trial",
+    )
+    pf = SimpleNamespace(value=lambda: equity)
+
+    # 1. Explicit output_record_dir: stale 252.0 metadata is refreshed to 365/7 on matching content reuse.
+    dst = tmp_path / "explicit_record"
+    path1, metrics1 = write_execution_record_artifact(runner, pf, orders_frame=pd.DataFrame(), output_record_dir=dst)
+    assert read_execution_record(path1).metadata.periods_per_year == pytest.approx(365.0 / 7.0)
+    assert metrics1["annual_trading_days"] == pytest.approx(365.0 / 7.0)
+
+    meta_path = Path(path1) / "record.json"
+    stale_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    stale_payload["periods_per_year"] = 252.0
+    meta_path.write_text(json.dumps(stale_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert read_execution_record(path1).metadata.periods_per_year == 252.0
+
+    path2, metrics2 = write_execution_record_artifact(runner, pf, orders_frame=pd.DataFrame(), output_record_dir=dst)
+    assert Path(path2) == dst
+    assert read_execution_record(path2).metadata.periods_per_year == pytest.approx(metrics2["annual_trading_days"])
+    assert read_execution_record(path2).metadata.periods_per_year == pytest.approx(365.0 / 7.0)
+
+    # 2. Auto-path (output_record_dir=None) also refreshes stale periods_per_year on matching content reuse.
+    auto_path1, _ = write_execution_record_artifact(runner, pf, orders_frame=pd.DataFrame())
+    auto_meta = Path(auto_path1) / "record.json"
+    auto_stale = json.loads(auto_meta.read_text(encoding="utf-8"))
+    auto_stale["periods_per_year"] = 252.0
+    auto_meta.write_text(json.dumps(auto_stale, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    auto_path2, auto_metrics2 = write_execution_record_artifact(runner, pf, orders_frame=pd.DataFrame())
+    assert auto_path2 == auto_path1
+    assert read_execution_record(auto_path2).metadata.periods_per_year == pytest.approx(auto_metrics2["annual_trading_days"])
+
+    # 3. Genuine content collision still fails closed with ExecutionRecordError without overwriting dst.
+    altered_equity = pd.Series([1000.0, 1010.0, 1020.0, 1099.0], index=dates)
+    with pytest.raises(ExecutionRecordError, match="content key collision"):
+        write_execution_record_artifact(
+            runner, SimpleNamespace(value=lambda: altered_equity),
+            orders_frame=pd.DataFrame(), output_record_dir=dst,
+        )
+    assert read_execution_record(dst).equity["equity"].to_pylist() == [1000.0, 1010.0, 1020.0, 1035.0]

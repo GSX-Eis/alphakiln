@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -25,6 +26,7 @@ from utils.contracts.execution_result import RATIO_KEYS, comparable_ratio, ratio
 from utils.contracts.execution_record import (
     BackendId,
     ExecutionRecordError,
+    RECORD_METADATA_FILENAME,
     TABLE_SCHEMAS,
     empty_cashflows_table,
     read_execution_record,
@@ -1153,6 +1155,36 @@ def write_execution_record_artifact(
         if record_dir.is_symlink():
             raise ExecutionRecordError(f"record_dir: invalid directory ({record_dir})")
 
+    def _ppy_matches(existing_ppy: Optional[float], target_ppy: Optional[float]) -> bool:
+        if existing_ppy is None or target_ppy is None:
+            return existing_ppy is target_ppy
+        return math.isclose(float(existing_ppy), float(target_ppy), rel_tol=1e-9, abs_tol=1e-9)
+
+    def _refresh_record_metadata() -> Any:
+        if record_ppy is not None and (not math.isfinite(record_ppy) or record_ppy <= 0.0):
+            raise ExecutionRecordError(f"record_dir: invalid periods_per_year ({record_ppy!r})")
+        meta_path = record_dir / RECORD_METADATA_FILENAME
+        if meta_path.is_symlink() or not meta_path.is_file():
+            raise ExecutionRecordError(f"record_dir: invalid metadata file ({meta_path})")
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        if record_ppy is None:
+            payload.pop("periods_per_year", None)
+        else:
+            payload["periods_per_year"] = float(record_ppy)
+        if cal.calendar_id is not None and payload.get("calendar_id") is None:
+            payload["calendar_id"] = cal.calendar_id
+        fd, tmp_name = tempfile.mkstemp(prefix=".record_meta_tmp_", suffix=".json", dir=record_dir)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n")
+            os.replace(tmp_path, meta_path)
+        except (OSError, TypeError, ValueError):
+            with suppress(OSError):
+                tmp_path.unlink()
+            raise
+        return read_execution_record(record_dir)
+
     def _load_matching_record() -> Optional[Any]:
         if not (record_dir.is_dir() and not record_dir.is_symlink()):
             return None
@@ -1163,7 +1195,11 @@ def write_execution_record_artifact(
             m.backend_config_sha256, m.backend_id.value, m.backend_version,
             existing.fills, existing.daily_positions, existing.equity, existing.costs, existing.cashflows,
         )
-        return existing if existing_key == record_key else None
+        if existing_key != record_key:
+            return None
+        if not _ppy_matches(m.periods_per_year, record_ppy):
+            return _refresh_record_metadata()
+        return existing
 
     if os.path.lexists(record_dir):
         if (record := _load_matching_record()) is None:

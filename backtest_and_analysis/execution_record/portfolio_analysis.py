@@ -669,7 +669,7 @@ def compute_delta_sharpe(
             expected_dates = [
                 week[-1].strftime("%Y-%m-%d")
                 for _, week in sorted(by_week.items())
-                if week[0] >= win_start and week[-1] <= win_end
+                if win_start <= week[-1] <= win_end
             ]
     else:
         expected_dates = [ts.strftime("%Y-%m-%d") for ts in session_calendar.sessions(s_date, e_date)]

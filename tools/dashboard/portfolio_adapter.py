@@ -25,6 +25,12 @@ from . import analytics as da
 
 _CALENDARS_24X7 = frozenset({"24/7", "24X7", UTC_24X7, BINANCE_UTC})
 _CALENDARS_252 = frozenset({"XNYS", "NYSE", "XNAS", "NASDAQ", "XSHG", "LOCAL_A_SHARE_XSHG_CROSSCHECKED"})
+_STANDARD_FULL_WEEK_CALENDARS = _CALENDARS_24X7 | _CALENDARS_252 | frozenset({
+    "XSHE", "CME", "CME_EQUITY", "CME GLOBEX EQUITY",
+    "SHFE", "DCE", "CZCE", "CFFEX", "INE", "GFEX",
+    "HKEX", "XHKG", "XLON", "XTKS",
+})
+_STANDARD_DAILY_CONSTANTS = (252.0, 365.0, 365.25, 366.0)
 
 _SYNTH_MARKERS = frozenset({"summary.json", "result.json", "manifest.json", "strategy_bundle_manifest.json", "strategy_bundle", "strategy_bundles", "scores.csv"})
 _BT_FILES = ("backtest/returns.csv", "returns.csv", "equity_curve.csv")
@@ -551,11 +557,16 @@ def _resolve_periods_per_year(
             if (exp := da._finite_float(source.get(key))) is not None and exp > 0:
                 if mismatch_note is not None:
                     return None, mismatch_note
-                if obs_kind == "intraday" and exp <= 366.0:
+                is_sparse_custom_intraday = (
+                    bool(calendar)
+                    and calendar not in _STANDARD_FULL_WEEK_CALENDARS
+                    and not any(math.isclose(exp, c, rel_tol=0.0, abs_tol=1e-9) for c in _STANDARD_DAILY_CONSTANTS)
+                )
+                if obs_kind == "intraday" and exp <= 366.0 and not is_sparse_custom_intraday:
                     return None, f"frequency_mismatch:explicit_{key}_daily_on_intraday"
                 if obs_kind == "daily" and exp > 366.0:
                     return None, f"frequency_mismatch:explicit_{key}_intraday_on_daily"
-                if freq_kind == "intraday" and obs_kind != "daily" and exp <= 366.0:
+                if freq_kind == "intraday" and obs_kind != "daily" and exp <= 366.0 and not is_sparse_custom_intraday:
                     return None, f"frequency_mismatch:explicit_{key}_daily_for_{freq_raw}"
                 if freq_kind == "daily" and exp > 366.0:
                     return None, f"frequency_mismatch:explicit_{key}_intraday_for_{freq_raw}"

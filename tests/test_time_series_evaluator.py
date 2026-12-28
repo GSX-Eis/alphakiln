@@ -1202,3 +1202,33 @@ def test_sparse_w_mon_and_prefix_invariance_i1_i2_nere3476():
     assert trunc_full['annual_trading_days'] == 52.0
     assert full_split['train']['returns'] == pytest.approx(mut_split['train']['returns'], abs=1e-12)
     assert full_split['train']['sharpe'] == pytest.approx(mut_split['train']['sharpe'], abs=1e-12)
+
+
+@pytest.mark.parametrize('freq', ['2d', '48h'])
+def test_nere3502_multiday_precomputed_label_annualization(freq):
+    """NERE-3502 CB-5 (I2): valid fixed-duration multi-day precomputed labels (2d/48h) annualize on 252.0."""
+    times = pd.date_range('2025-01-06T00:00Z', periods=6, freq=freq)
+    step = pd.Timedelta(freq)
+    frame = pd.DataFrame(dict(
+        instrument_id='A', frequency=freq, entry_offset_bars=1, horizon_bars=1,
+        signal_timestamp=times, signal_available_at=times + step,
+        entry_timestamp=times + step, exit_bar_timestamp=times + step,
+        exit_timestamp=times + 2 * step,
+        entry_price=100.0, exit_price=[101.0, 102.0, 101.0, 102.0, 101.0, 102.0],
+        price_change_points=[1.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+        return_pct=[1.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+        status='valid', exclusion_reason=None,
+        factor_value=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+    ))
+    res = TimeSeriesEvaluator(analysis_mode='time_series').evaluate(frame)
+    assert res.portfolio_metrics
+    assert all(row['annual_trading_days'] == 252.0 for row in res.portfolio_metrics)
+
+
+@pytest.mark.parametrize('bad_freq', ['1M', 'invalid_freq'])
+def test_nere3502_unsupported_monthly_frequency_still_fails_closed(bad_freq):
+    """NERE-3502 CB-5: unsupported monthly/invalid frequencies remain fail-closed with ValueError."""
+    from backtest_and_analysis.time_series.evaluator import _portfolio_annual_trading_days
+
+    with pytest.raises(ValueError, match='Unsupported frequency'):
+        _portfolio_annual_trading_days({None: None}, ('A',), frequency=bad_freq)

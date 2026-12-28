@@ -1526,3 +1526,28 @@ def test_nere3476_execution_record_weekly_and_sparse_calendar_annualization() ->
     assert (dsr_date_only.status, dsr_date_only.n_calendar_sessions, dsr_date_only.annual_trading_days) == (
         "ok", 2, 52.0
     )
+
+
+@pytest.mark.parametrize(("start_date", "end_date", "friday_indices", "expected_n"), [
+    ("2025-01-10", "2025-01-24", [4, 9, 14], 3),
+    ("2025-01-13", "2025-01-24", [9, 14], 2),
+    ("2025-01-06", "2025-01-22", [4, 9], 2),
+])
+def test_nere3502_date_only_weekly_window_matches_bar_grid(
+    start_date: str, end_date: str, friday_indices: list[int], expected_n: int,
+) -> None:
+    """NERE-3502 CB-4 (I2): date-only TradingCalendar weekly window filters by week-end label."""
+    from utils.session_calendar import TradingCalendar
+
+    b_dates = pd.bdate_range("2025-01-06", "2025-01-24")
+    cal = TradingCalendar(b_dates, "2025-01-06", "2025-01-24", "SYNTH")
+    x = pd.Series([0.01 * (i + 1) for i in range(len(friday_indices))], index=b_dates[friday_indices])
+    dsr = compute_delta_sharpe(
+        x, x, session_calendar=cal, bar_frequency="1w", start_date=start_date, end_date=end_date,
+    )
+    assert (dsr.status, dsr.n_calendar_sessions, dsr.annual_trading_days) == ("ok", expected_n, 52.0)
+
+    # Differential check against clocked SessionCalendar.bar_grid('1w', start_date, end_date)
+    clocked = SessionCalendar("XSHG", "2025-01-06", "2025-01-24")
+    expected_labels = [str(d) for d in clocked.bar_grid("1w", start_date, end_date)["session_id"].tolist()]
+    assert list(dsr.aligned_returns.index) == expected_labels
