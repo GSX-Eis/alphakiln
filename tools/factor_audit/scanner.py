@@ -14,10 +14,21 @@ from .capability import CapabilityManifest, load_capability, normalize_frequency
 MANIFEST_SCHEMA_VERSION, ANALYZER_VERSION, _MAX_REASON_LEN = "factor_audit_manifest.v1", "1.0.0", 200
 _CATEGORY_PRIORITY: tuple[str, ...] = ("dynamic_unresolved", "missing_data", "pool_dependency", "missing_impl")
 _SQL_CALLS = frozenset({"execute", "sql", "read_sql", "read_sql_query"})
-_UNSUPPORTED_PANDAS_SQL_APIS = frozenset({"pandas.read_sql_table", "pandas.io.sql.read_sql_table"})
+_SAFE_CONN_ATTRS = frozenset({"description"})
+_PANDAS_SQL_DISPATCH: dict[str, str] = {
+    "pandas.read_sql": "read_sql", "pandas.io.sql.read_sql": "read_sql",
+    "pandas.read_sql_query": "read_sql_query", "pandas.io.sql.read_sql_query": "read_sql_query",
+    "pandas.read_sql_table": "read_sql_table", "pandas.io.sql.read_sql_table": "read_sql_table",
+}
+_UNIMPORTED_PD_SQL: dict[str, str] = {
+    "pd.read_sql": "read_sql", "pandas.read_sql": "read_sql",
+    "pd.read_sql_query": "read_sql_query", "pandas.read_sql_query": "read_sql_query",
+    "pd.read_sql_table": "read_sql_table", "pandas.read_sql_table": "read_sql_table",
+}
 _UNSUPPORTED_READ_SQL_TABLE_NOTE = (
     "unsupported_api: pandas.read_sql_table requires SQLAlchemy and is unsupported on native DuckDB connections"
 )
+_BARE_TABLE_NAME_RE = re.compile(r'^\s*(?:"?([A-Za-z_][A-Za-z0-9_]*)"?\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?\s*$')
 _POOL_CTORS = frozenset({"StockFilter", "UniverseFilter"})
 _LEGACY_PANEL_HELPERS = frozenset({"build_factor_daily_wide_panel", "calculate_observed_panel"})
 _INDEXER_ATTRS = frozenset({"loc", "iloc", "at", "iat"})
@@ -34,7 +45,12 @@ _FILE_FUNCTIONS = frozenset({
     "read_parquet", "parquet_scan", "read_csv", "read_csv_auto", "read_json", "read_json_auto",
     "read_ndjson", "read_ndjson_auto", "read_text", "read_blob", "glob",
 })
-_QUAL_COL_RE = re.compile(r'"?([A-Za-z_][A-Za-z0-9_]*)"?\."?([A-Za-z_][A-Za-z0-9_]*)"?')
+_QUAL_COL_RE = re.compile(
+    r'(?<![A-Za-z0-9_"])"?([A-Za-z_][A-Za-z0-9_]*)"?\."?([A-Za-z_][A-Za-z0-9_]*)"?(?![A-Za-z0-9_"])(?!\s*\()'
+)
+_QUAL_COL_CHAIN_RE = re.compile(
+    r'(?<![A-Za-z0-9_"])"?[A-Za-z_][A-Za-z0-9_]*"?(?:\."?[A-Za-z_][A-Za-z0-9_]*"?)+(?![A-Za-z0-9_"])'
+)
 _QUAL_STAR_RE = re.compile(r'"?[A-Za-z_][A-Za-z0-9_]*"?\.\*')
 _SELECT_SLICE_RE = re.compile(r"\bSELECT\s+(.*?)\bFROM\b", re.IGNORECASE | re.DOTALL)
 _EXPLICIT_ALIAS_RE = re.compile(r"\s+AS\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*$", re.IGNORECASE)
@@ -343,7 +359,24 @@ _SQL_USING_RE = re.compile(r"\bUSING\s*\(([^()]*)\)", re.I)
 _SQL_WITH_HEAD_RE = re.compile(r"\s*WITH\b(?:\s+RECURSIVE\b)?", re.I)
 _SQL_CTE_NAME_RE = re.compile(r'\s*"?([A-Za-z_][A-Za-z0-9_]*)"?')
 _SQL_CTE_AS_RE = re.compile(r"\s*AS\b(?:\s+(?:NOT\s+)?MATERIALIZED\b)?\s*", re.I)
-_SQL_SUBQUERY_START_RE = re.compile(r"\s*(?:SELECT|WITH)\b", re.I)
+_SQL_SUBQUERY_START_RE = re.compile(r"\s*(?:SELECT|WITH|TABLE|VALUES)\b", re.I)
+_SQL_TABLE_STMT_RE = re.compile(
+    r'^\s*TABLE\s+(?:"?([A-Za-z_][A-Za-z0-9_]*)"?\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?(?:\s+(.*))?$',
+    re.I | re.S,
+)
+_SQL_TABLE_TAIL_RE = re.compile(r"^(?:ORDER\s+BY|LIMIT|OFFSET|FETCH)\b", re.I)
+_SQL_VALUES_HEAD_RE = re.compile(r"^\s*VALUES\b", re.I)
+_SQL_SELECT_HEAD_RE = re.compile(r"^\s*SELECT\b", re.I)
+_SQL_SET_TAIL_TOKEN = re.compile(
+    r'"(?:""|[^"])*"|[()]|\b(?:ORDER\s+BY|LIMIT|OFFSET|FETCH)\b',
+    re.I,
+)
+_SQL_ORDER_DIR_RE = re.compile(r"(?:\s+(?:ASC|DESC))?(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$", re.I)
+_DERIVED_ALIAS_COLS_RE = re.compile(r'\s*(?:AS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?\s*\(', re.I)
+_NATURAL_JOIN_PREFIX_RE = re.compile(
+    r"\bNATURAL(?:\s+(?:INNER|(?:LEFT|RIGHT|FULL)(?:\s+OUTER)?))?\s+$",
+    re.I,
+)
 _SQL_MALFORMED_TAIL_RE = re.compile(r"\b(?:SELECT|FROM|WITH|JOIN)\s*$", re.I)
 _SQL_SCOPE_TOKEN = re.compile(
     r'"(?:""|[^"])*"|[(),]|\b(?:SELECT|FROM|JOIN|ON|USING|WHERE|GROUP|HAVING|ORDER|LIMIT|OFFSET|'
@@ -393,6 +426,84 @@ def _split_sql_statements(sql: str) -> list[str] | None:
     if tail := cleaned[start:].strip():
         stmts.append(tail)
     return stmts
+
+
+_SQL_COMMA_TOKEN = re.compile(r'"(?:""|[^"])*"|[(),]')
+
+
+def _is_bare_table_name(sql: str) -> bool:
+    m = _BARE_TABLE_NAME_RE.fullmatch(sql)
+    return bool(m) and (m[1] is not None or m[2].upper() not in _SQL_KW)
+
+
+def _split_top_level_commas(text: str) -> list[str] | None:
+    parts, depth, start = [], 0, 0
+    for match in _SQL_COMMA_TOKEN.finditer(text):
+        tok = match[0]
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif tok == "," and depth == 0:
+            parts.append(text[start:match.start()].strip())
+            start = match.end()
+    if depth != 0:
+        return None
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _extract_inline_subqueries(text: str) -> tuple[str, list[str]] | None:
+    parts, subqueries, pos, n = [], [], 0, len(text)
+    while pos < n:
+        m = _SQL_PAREN_TOKEN.search(text, pos)
+        if m is None:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos:m.start()])
+        tok = m[0]
+        if tok == "(":
+            close_idx = _find_matching_paren(text, m.start())
+            if close_idx is None:
+                return None
+            inner = text[m.start() + 1 : close_idx]
+            inner_unwrapped = _unwrap_sql_parens(inner)
+            if inner_unwrapped is None:
+                return None
+            if _SQL_SUBQUERY_START_RE.match(inner_unwrapped):
+                subqueries.append(inner_unwrapped)
+                parts.append(" (NULL) ")
+            else:
+                nested = _extract_inline_subqueries(inner)
+                if nested is None:
+                    return None
+                parts.extend(("(", nested[0], ")"))
+                subqueries.extend(nested[1])
+            pos = close_idx + 1
+        elif tok == ")":
+            return None
+        else:
+            parts.append(tok)
+            pos = m.end()
+    return "".join(parts), subqueries
+
+
+def _strip_set_op_tail(branch: str) -> tuple[str, str] | None:
+    depth = 0
+    for match in _SQL_SET_TAIL_TOKEN.finditer(branch):
+        tok = match[0]
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif depth == 0 and not tok.startswith('"'):
+            head = branch[:match.start()].strip()
+            return (head, branch[match.start():].strip()) if head else None
+    return (branch, "") if depth == 0 else None
 
 
 def _split_sql_set_ops(query: str) -> list[str] | None:
@@ -445,12 +556,12 @@ def _unwrap_sql_parens(text: str) -> str | None:
     return s
 
 
-def _extract_with_ctes(query: str) -> tuple[list[tuple[str, str, set[str] | None]], str] | None:
+def _extract_with_ctes(query: str) -> tuple[list[tuple[str, str, list[str] | None]], str] | None:
     head = _SQL_WITH_HEAD_RE.match(query)
     if not head:
         return [], query
     pos, n = head.end(), len(query)
-    ctes: list[tuple[str, str, set[str] | None]] = []
+    ctes: list[tuple[str, str, list[str] | None]] = []
     while True:
         name_m = _SQL_CTE_NAME_RE.match(query, pos)
         if not name_m:
@@ -458,7 +569,7 @@ def _extract_with_ctes(query: str) -> tuple[list[tuple[str, str, set[str] | None
         cte_name, pos = name_m[1].lower(), name_m.end()
         while pos < n and query[pos].isspace():
             pos += 1
-        col_list: set[str] | None = None
+        col_list: list[str] | None = None
         if pos < n and query[pos] == "(":
             end_cols = _find_matching_paren(query, pos)
             if end_cols is None:
@@ -466,7 +577,7 @@ def _extract_with_ctes(query: str) -> tuple[list[tuple[str, str, set[str] | None
             raw_cols = [c.strip().strip('"').lower() for c in query[pos + 1 : end_cols].split(",")]
             if not raw_cols or any(not _IDENT_RE.fullmatch(c) for c in raw_cols):
                 return None
-            col_list, pos = set(raw_cols), end_cols + 1
+            col_list, pos = list(raw_cols), end_cols + 1
         as_m = _SQL_CTE_AS_RE.match(query, pos)
         if not as_m:
             return None
@@ -500,31 +611,36 @@ def _select_item(item: str) -> tuple[str, str | None]:
 
 
 def _cte_output_columns(
-    query: str, sources: dict[str, set[str] | frozenset[str]], aliases: dict[str, str],
-) -> set[str] | None:
+    query: str, sources: dict[str, list[str] | set[str] | frozenset[str]], aliases: dict[str, str],
+) -> list[str] | None:
     projection = _CTE_PROJECTION_RE.search(query)
     if not projection:
         return None
-    outputs = set()
+    outputs: list[str] = []
     items = re.sub(r"^DISTINCT\s+", "", projection[1], flags=re.I)
-    for item in re.split(r",(?![^()]*\))", items):
+    split_items = _split_top_level_commas(items)
+    if split_items is None:
+        return None
+    for item in split_items:
         expr, alias = _select_item(item)
         if alias:
-            outputs.add(alias)
+            outputs.append(alias)
         elif _QUAL_STAR_RE.fullmatch(expr):
             qualifier = expr[:-2].strip('"').lower()
             source = aliases.get(qualifier)
             if source not in sources:
                 return None
-            outputs.update(sources[source])
+            cols = sources[source]
+            outputs.extend(cols if isinstance(cols, list) else sorted(cols))
         elif expr == "*":
             if len(sources) != 1:
                 return None
-            outputs.update(next(iter(sources.values())))
+            cols = next(iter(sources.values()))
+            outputs.extend(cols if isinstance(cols, list) else sorted(cols))
         elif _QUAL_COL_RE.fullmatch(expr) or (
             _IDENT_RE.fullmatch(expr.strip('"')) and expr.strip('"').upper() not in _CTE_NON_IDENT_KW
         ):
-            outputs.add(expr.rsplit(".", 1)[-1].strip('"').lower())
+            outputs.append(expr.rsplit(".", 1)[-1].strip('"').lower())
         else:
             return None
     return outputs
@@ -532,24 +648,39 @@ def _cte_output_columns(
 
 def _parse_static_sql(
     cleaned: str, ctes: set[str],
-) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str]]:
+) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str], list[tuple[int, int]]]:
     tables, table_refs, alias_map, schema_pairs, functions = [], [], {}, set(), []
-    for schema, rel, paren, alias in _TABLE_REF_RE.findall(cleaned):
+    natural_pairs: list[tuple[int, int]] = []
+    prev_end, prev_ref_idx = 0, -1
+    for match in _TABLE_REF_RE.finditer(cleaned):
+        schema, rel, paren, alias = match.groups()
         if paren:
+            if schema:
+                schema_pairs.add((schema.lower(), rel.lower()))
             functions.append(rel.lower())
+            prev_end, prev_ref_idx = match.end(), -1
             continue
         if rel.upper() in _SQL_KW and rel.lower() not in ctes:
+            prev_end, prev_ref_idx = match.end(), -1
             continue
         # CTE names stay unqualified so main.t and a shadowing t cannot collide.
         qt = rel.lower() if not schema and rel.lower() in ctes else qualify_table_name(f"{schema}.{rel}" if schema else rel)
         if schema:
             schema_pairs.add((schema.lower(), rel.lower()))
+        curr_idx = len(table_refs)
+        if (
+            prev_ref_idx >= 0
+            and match.group(0).lstrip().upper().startswith("JOIN")
+            and _NATURAL_JOIN_PREFIX_RE.search(cleaned[prev_end:match.start()])
+        ):
+            natural_pairs.append((prev_ref_idx, curr_idx))
         table_refs.append(qt)
         if qt not in tables:
             tables.append(qt)
         alias_map[rel.lower()] = qt
         if alias and alias.upper() not in _SQL_KW:
             alias_map[alias.lower()] = qt
+        prev_end, prev_ref_idx = match.end(), curr_idx
     cols: dict[str, list[str]] = defaultdict(list)
     ext_cols: list[tuple[str, str]] = []
     for pfx, col in _QUAL_COL_RE.findall(cleaned):
@@ -563,9 +694,9 @@ def _parse_static_sql(
     bare_cols, sel_aliases = [], set()
     for clause in _SELECT_SLICE_RE.findall(cleaned):
         clause_aliases: set[str] = set()
-        for item in re.split(r",(?![^()]*\))", clause):
+        for item in (_split_top_level_commas(clause) or []):
             expr, item_alias = _select_item(item)
-            stripped = _QUAL_COL_RE.sub(" ", _QUAL_STAR_RE.sub(" ", expr)).strip()
+            stripped = _QUAL_COL_CHAIN_RE.sub(" ", _QUAL_STAR_RE.sub(" ", expr)).strip()
             if stripped and stripped != "*":
                 bare_cols.extend(
                     t for t in _IDENT_RE.findall(stripped)
@@ -578,8 +709,8 @@ def _parse_static_sql(
                 clause_aliases.add(item_alias)
         sel_aliases.update(clause_aliases)
     for tail in _CLAUSE_TAIL_RE.findall(cleaned):
-        bare_cols.extend(t for t in _IDENT_RE.findall(_QUAL_COL_RE.sub(" ", tail)) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in bare_cols)
-    return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map
+        bare_cols.extend(t for t in _IDENT_RE.findall(_QUAL_COL_CHAIN_RE.sub(" ", tail)) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in bare_cols)
+    return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map, natural_pairs
 
 
 _METHOD = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -696,11 +827,50 @@ class _LocalModules:
         return [*parents, (path, cls)] if factor or parents else []
 
 
+@dataclass(frozen=True)
+class _CallableBinding:
+    target: str | None = None
+    conn_attr: str | None = None
+    method_attr: str | None = None
+
+
 def _is_connection(expr: ast.AST, aliases: set[str]) -> bool:
     if isinstance(expr, ast.Name):
         return expr.id in aliases
     return (isinstance(expr, ast.Attribute) and expr.attr in {"connection", "db_connection", "db", "conn"}
             and isinstance(expr.value, ast.Name) and expr.value.id == "self")
+
+
+def _expr_has_conn_attr(expr: ast.AST, connections: set[str], conn_derived: set[str]) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in conn_derived
+    if isinstance(expr, ast.Attribute):
+        return _is_connection(expr.value, connections) or _expr_has_conn_attr(expr.value, connections, conn_derived)
+    if isinstance(expr, ast.Subscript):
+        return _expr_has_conn_attr(expr.value, connections, conn_derived)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return any(_expr_has_conn_attr(e, connections, conn_derived) for e in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return any(_expr_has_conn_attr(v, connections, conn_derived) for v in expr.values)
+    return isinstance(expr, ast.IfExp) and (_expr_has_conn_attr(expr.body, connections, conn_derived) or _expr_has_conn_attr(expr.orelse, connections, conn_derived))
+
+
+def _contains_connection(expr: ast.AST, connections: set[str], conn_derived: set[str]) -> bool:
+    if _is_connection(expr, connections) or _expr_has_conn_attr(expr, connections, conn_derived):
+        return True
+    if isinstance(expr, ast.Starred):
+        return _contains_connection(expr.value, connections, conn_derived)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return any(_contains_connection(e, connections, conn_derived) for e in expr.elts)
+    return isinstance(expr, ast.Dict) and any(_contains_connection(v, connections, conn_derived) for v in expr.values)
+
+
+def _iter_assigned_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [n for elt in target.elts for n in _iter_assigned_names(elt)]
+    return _iter_assigned_names(target.value) if isinstance(target, ast.Starred) else []
 
 
 class _FactorFileAuditor:
@@ -851,18 +1021,113 @@ class _FactorFileAuditor:
         if data_freq_decl is not None and not self.class_has_out_freq:
             self._check_freq(data_freq_decl[0], data_freq_decl[1], is_output=True)
 
+    def _unsupported_read_sql_table(self, line: int) -> None:
+        self.impl_notes.append(_UNSUPPORTED_READ_SQL_TABLE_NOTE)
+        self._add(line, "missing_impl", _UNSUPPORTED_READ_SQL_TABLE_NOTE)
+
+    def _check_source_col(
+        self, tgt: str, col: str, tgt_fields: list[str] | set[str] | frozenset[str], tgt_origin: str | None, line: int,
+    ) -> None:
+        if tgt in self.cap.tables:
+            self._check_table(tgt, col, line)
+        elif col.lower() not in tgt_fields:
+            if tgt_origin is not None and not self.cap.has_field(tgt_origin, col):
+                self._check_table(tgt_origin, col, line)
+            else:
+                self.missing_fields[tgt].add(col)
+                self._add(line, "missing_data", f"missing CTE output {tgt}.{col}")
+
+    def _audit_expr_idents(self, expr: str, allowed_lower: set[str], outer_bindings: dict[str, Any], line: int, label: str) -> None:
+        for pfx, col in _QUAL_COL_RE.findall(expr):
+            if pfx.lower() in allowed_lower:
+                continue
+            if (binding := outer_bindings.get(pfx.lower())) is not None:
+                if binding[1] is not None:
+                    self._check_source_col(binding[0], col, binding[1], binding[2], line)
+            else:
+                self._dyn(line, f"unknown {label} qualifier {pfx!r} in {pfx}.{col}")
+        for tok in _IDENT_RE.findall(_QUAL_COL_CHAIN_RE.sub(" ", expr)):
+            if tok.upper() not in _SQL_KW and tok.lower() not in allowed_lower:
+                self._dyn(line, f"unknown {label} column {tok!r}")
+
+    def _validate_set_op_tail(
+        self, set_tail: str, first_outputs: list[str] | None, line: int,
+        ctes: dict[str, set[str]], origins: dict[str, str], subq_counter: list[int],
+        outer_bindings: dict[str, Any], outer_scopes: tuple[tuple[list[set[str]], dict[str, int]], ...],
+    ) -> bool:
+        extracted = _extract_inline_subqueries(set_tail)
+        if extracted is None:
+            return False
+        flat_tail, subqs = extracted[0].strip(), extracted[1]
+        if any(not self._audit_sql_block(s, line, ctes, origins, subq_counter, outer_bindings, outer_scopes)[2] for s in subqs):
+            return False
+        m_order = re.match(r"^ORDER\s+BY\b", flat_tail, re.I)
+        if not m_order:
+            return True
+        stripped_order = _strip_set_op_tail(flat_tail[m_order.end():].strip())
+        if stripped_order is None or not stripped_order[0]:
+            return False
+        items = _split_top_level_commas(stripped_order[0])
+        if not items or any(not it for it in items):
+            return False
+        first_lower = {c.lower() for c in first_outputs} if first_outputs is not None else None
+        for item in items:
+            expr = _SQL_ORDER_DIR_RE.sub("", item).strip()
+            if not expr:
+                return False
+            if re.fullmatch(r"\d+", expr):
+                if (idx_pos := int(expr)) < 1 or (first_outputs is not None and idx_pos > len(first_outputs)):
+                    self._dyn(line, f"set-operation ORDER BY position {idx_pos} out of range")
+            elif first_lower is None:
+                self._dyn(line, "unresolved set-operation ORDER BY")
+            else:
+                self._audit_expr_idents(expr, first_lower, outer_bindings, line, "set-operation ORDER BY")
+        return True
+
+    def _audit_values_block(
+        self, main_query: str, line: int,
+        ctes: dict[str, set[str]], origins: dict[str, str], subq_counter: list[int],
+        outer_bindings: dict[str, Any], outer_scopes: tuple[tuple[list[set[str]], dict[str, int]], ...],
+        *, need_outputs: bool,
+    ) -> tuple[list[str] | None, str | None, bool]:
+        stripped = _strip_set_op_tail(main_query)
+        if stripped is None or not (rest := _SQL_VALUES_HEAD_RE.sub("", stripped[0], count=1).strip()):
+            return None, None, False
+        rows = _split_top_level_commas(rest)
+        if not rows or any(not (r.startswith("(") and _find_matching_paren(r, 0) == len(r) - 1) for r in rows):
+            return None, None, False
+        outer_cols = {f for scope_schemas, _ in outer_scopes for fields in scope_schemas for f in fields}
+        width: int | None = None
+        for row in rows:
+            if (extracted := _extract_inline_subqueries(row[1:-1])) is None:
+                return None, None, False
+            elts = _split_top_level_commas(extracted[0])
+            if not elts or any(not e for e in elts) or (width is not None and len(elts) != width):
+                return None, None, False
+            width = len(elts)
+            if any(not self._audit_sql_block(s, line, ctes, origins, subq_counter, outer_bindings, outer_scopes)[2] for s in extracted[1]):
+                return None, None, False
+            for elt in elts:
+                self._audit_expr_idents(elt, outer_cols, outer_bindings, line, "VALUES")
+        val_outputs = [f"col{i}" for i in range(width or 0)]
+        if stripped[1] and not self._validate_set_op_tail(
+            stripped[1], val_outputs, line, ctes, origins, subq_counter, outer_bindings, outer_scopes,
+        ):
+            return None, None, False
+        return (val_outputs if need_outputs else None), None, True
+
     def _audit_sql_block(
         self,
         query: str,
         line: int,
-        parent_ctes: dict[str, set[str]],
+        parent_ctes: dict[str, list[str]],
         parent_origins: dict[str, str],
         subq_counter: list[int],
-        outer_bindings: dict[str, tuple[str, set[str] | frozenset[str] | None, str | None]] | None = None,
+        outer_bindings: dict[str, tuple[str, list[str] | set[str] | frozenset[str] | None, str | None]] | None = None,
         outer_scopes: tuple[tuple[list[set[str]], dict[str, int]], ...] = (),
         *,
         need_outputs: bool = False,
-    ) -> tuple[set[str] | None, str | None, bool]:
+    ) -> tuple[list[str] | None, str | None, bool]:
         outer_bindings = outer_bindings or {}
         unwrapped = _unwrap_sql_parens(query)
         if unwrapped is None or not unwrapped:
@@ -886,12 +1151,12 @@ class _FactorFileAuditor:
             if not ok:
                 return None, None, False
             if explicit_cols is not None:
-                ctes[cte_name] = set(explicit_cols)
+                ctes[cte_name] = list(explicit_cols)
             else:
                 if cte_out is None:
                     self._dyn(line, f"unresolved CTE projection {cte_name}")
-                ctes[cte_name] = cte_out or set()
-            if cte_origin is not None:
+                ctes[cte_name] = list(cte_out) if cte_out is not None else []
+            if cte_origin is not None and explicit_cols is None:
                 origins[cte_name] = cte_origin
             else:
                 origins.pop(cte_name, None)
@@ -900,20 +1165,48 @@ class _FactorFileAuditor:
         if branches is None:
             return None, None, False
         if len(branches) > 1:
-            first_outputs: set[str] | None = None
+            stripped_last = _strip_set_op_tail(branches[-1])
+            if stripped_last is None:
+                return None, None, False
+            branches[-1], set_tail = stripped_last
+            has_tail_order = bool(re.match(r"^ORDER\s+BY\b", set_tail, re.I))
+            first_outputs: list[str] | None = None
             branch_origins: set[str | None] = set()
             for idx, branch in enumerate(branches):
                 b_out, b_origin, ok = self._audit_sql_block(
                     branch, line, ctes, origins, subq_counter,
-                    outer_bindings, outer_scopes, need_outputs=(need_outputs and idx == 0),
+                    outer_bindings, outer_scopes,
+                    need_outputs=((need_outputs or has_tail_order) and idx == 0),
                 )
                 if not ok:
                     return None, None, False
                 if idx == 0:
                     first_outputs = b_out
                 branch_origins.add(b_origin)
+            if set_tail and not self._validate_set_op_tail(
+                set_tail, first_outputs, line, ctes, origins, subq_counter, outer_bindings, outer_scopes,
+            ):
+                return None, None, False
             origin = next(iter(branch_origins)) if len(branch_origins) == 1 else None
-            return first_outputs, origin, True
+            return (first_outputs if need_outputs else None), origin, True
+
+        if re.match(r"^\s*TABLE\b", main_query, re.I):
+            m_tbl = _SQL_TABLE_STMT_RE.match(main_query)
+            if not m_tbl:
+                return None, None, False
+            schema, rel, rest = m_tbl[1], m_tbl[2], (m_tbl[3] or "").strip()
+            if schema is None and rel.upper() in _SQL_KW and rel.lower() not in ctes:
+                return None, None, False
+            if rest and not _SQL_TABLE_TAIL_RE.match(rest):
+                return None, None, False
+            table_ref = f"{schema}.{rel}" if schema else rel
+            main_query = f"SELECT * FROM {table_ref}" + (f" {rest}" if rest else "")
+        elif _SQL_VALUES_HEAD_RE.match(main_query):
+            return self._audit_values_block(
+                main_query, line, ctes, origins, subq_counter, outer_bindings, outer_scopes, need_outputs=need_outputs,
+            )
+        elif not _SQL_SELECT_HEAD_RE.match(main_query):
+            return None, None, False
 
         reserved = set(ctes) | set(outer_bindings) | {m.lower() for m in _IDENT_RE.findall(main_query)}
         deferred_subqueries: list[str] = []
@@ -939,6 +1232,17 @@ class _FactorFileAuditor:
                         return None
                     if _SQL_SUBQUERY_START_RE.match(inner_unwrapped):
                         if allow_from_subq and clause == "FROM":
+                            m_alias = _DERIVED_ALIAS_COLS_RE.match(fragment, pos)
+                            explicit_derived: tuple[str, list[str], int] | None = None
+                            if m_alias and m_alias[1].upper() not in _SQL_KW:
+                                open_col = m_alias.end() - 1
+                                close_col = _find_matching_paren(fragment, open_col)
+                                if close_col is None:
+                                    return None
+                                raw_cols = [c.strip().strip('"').lower() for c in fragment[open_col + 1 : close_col].split(",")]
+                                if not raw_cols or any(not _IDENT_RE.fullmatch(c) for c in raw_cols):
+                                    return None
+                                explicit_derived = (m_alias[1], raw_cols, close_col + 1)
                             sub_out, sub_origin, ok = self._audit_sql_block(
                                 inner_unwrapped, line, ctes, origins, subq_counter,
                                 outer_bindings, outer_scopes, need_outputs=True,
@@ -949,12 +1253,25 @@ class _FactorFileAuditor:
                                 subq_counter[0] += 1
                             subq_counter[0] += 1
                             reserved.add(synth)
-                            if sub_out is None:
-                                self._dyn(line, "unresolved SQL derived table projection")
-                            ctes[synth] = sub_out or set()
-                            if sub_origin is not None:
-                                origins[synth] = sub_origin
-                            parts.append(f" {synth} ")
+                            if explicit_derived is not None:
+                                alias_name, raw_cols, next_pos = explicit_derived
+                                if sub_out is not None and len(raw_cols) > len(sub_out):
+                                    self._dyn(line, f"too many derived table column aliases for {alias_name!r}")
+                                    ctes[synth] = list(raw_cols)
+                                elif sub_out is not None and len(raw_cols) < len(sub_out):
+                                    ctes[synth] = [*raw_cols, *sub_out[len(raw_cols):]]
+                                else:
+                                    ctes[synth] = list(raw_cols)
+                                origins.pop(synth, None)
+                                parts.append(f" {synth} AS {alias_name} ")
+                                pos = next_pos
+                            else:
+                                if sub_out is None:
+                                    self._dyn(line, "unresolved SQL derived table projection")
+                                ctes[synth] = list(sub_out) if sub_out is not None else []
+                                if sub_origin is not None:
+                                    origins[synth] = sub_origin
+                                parts.append(f" {synth} ")
                         else:
                             # Defer non-derived subqueries so correlated outer aliases resolve after FROM.
                             deferred_subqueries.append(inner_unwrapped)
@@ -983,23 +1300,12 @@ class _FactorFileAuditor:
         if flat_query is None:
             return None, None, False
 
-        tables, table_refs, cols, ext_cols, bare, functions, aliases = _parse_static_sql(flat_query, set(ctes))
+        tables, table_refs, cols, ext_cols, bare, functions, aliases, natural_pairs = _parse_static_sql(flat_query, set(ctes))
         for fn in functions:
             if fn in _FILE_FUNCTIONS:
                 self._dyn(line, f"external_file_io: {fn}()")
             elif fn not in {"range", "generate_series", "unnest"}:
                 self._dyn(line, f"unresolved SQL table function {fn}()")
-
-        def _check_source_col(tgt: str, col: str, tgt_fields: set[str] | frozenset[str], tgt_origin: str | None) -> None:
-            if tgt in self.cap.tables:
-                self._check_table(tgt, col, line)
-            elif col.lower() not in tgt_fields:
-                # Preserve physical diagnostics for fields absent in both schemas.
-                if tgt_origin is not None and not self.cap.has_field(tgt_origin, col):
-                    self._check_table(tgt_origin, col, line)
-                else:
-                    self.missing_fields[tgt].add(col)
-                    self._add(line, "missing_data", f"missing CTE output {tgt}.{col}")
 
         def _resolve_in_outer(col_lower: str) -> int:
             for scope_schemas, scope_using in outer_scopes:
@@ -1008,24 +1314,33 @@ class _FactorFileAuditor:
                     return 1 if (raw_hits - scope_using.get(col_lower, 0)) == 1 else 2
             return 0
 
-        using_merges = _extract_using_merges(flat_query)
-        sources: dict[str, set[str] | frozenset[str]] = {}
+        join_merges = _extract_using_merges(flat_query)
+        sources: dict[str, list[str] | set[str] | frozenset[str]] = {}
         for table in tables:
             if table in ctes:
                 sources[table] = ctes[table]
                 for col in cols.get(table, []):
-                    _check_source_col(table, col, ctes[table], origins.get(table))
+                    self._check_source_col(table, col, ctes[table], origins.get(table), line)
             elif table in self.cap.tables:
                 sources[table] = self.cap.tables[table]
                 for col in cols.get(table, []):
                     self._check_table(table, col, line)
             else:
                 self._check_table(table, None, line)
+        for left_idx, right_idx in natural_pairs:
+            left_tbl, right_tbl = table_refs[left_idx], table_refs[right_idx]
+            if left_tbl in sources and right_tbl in sources:
+                for shared_col in {f.lower() for f in sources[left_tbl]} & {f.lower() for f in sources[right_tbl]}:
+                    join_merges[shared_col] = join_merges.get(shared_col, 0) + 1
+        known_scope_cols = {f.lower() for fields in sources.values() for f in fields} | {
+            f for scope_schemas, _ in outer_scopes for fields in scope_schemas for f in fields
+        }
         for pfx, col in ext_cols:
             if (binding := outer_bindings.get(pfx)) is not None:
-                tgt, tgt_fields, tgt_origin = binding
-                if tgt_fields is not None:
-                    _check_source_col(tgt, col, tgt_fields, tgt_origin)
+                if binding[1] is not None:
+                    self._check_source_col(binding[0], col, binding[1], binding[2], line)
+            elif pfx not in known_scope_cols:
+                self._dyn(line, f"unknown SQL qualifier {pfx!r} in {pfx}.{col}")
         if len(table_refs) == 1 and tables[0] in sources:
             tgt = tables[0]
             tgt_fields_lower = {field.lower() for field in sources[tgt]}
@@ -1036,13 +1351,13 @@ class _FactorFileAuditor:
                 if outer_hit == 2:
                     self._dyn(line, f"ambiguous or unknown unqualified SQL column {col!r}")
                 elif outer_hit == 0:
-                    _check_source_col(tgt, col, sources[tgt], origins.get(tgt))
+                    self._check_source_col(tgt, col, sources[tgt], origins.get(tgt), line)
         elif len(table_refs) > 1 and len(sources) == len(tables):
             schemas = [{field.lower() for field in sources[t]} for t in table_refs]
             for col in bare:
                 col_lower = col.lower()
                 raw_hits = sum(col_lower in fields for fields in schemas)
-                inner_hits = raw_hits - using_merges.get(col_lower, 0)
+                inner_hits = raw_hits - join_merges.get(col_lower, 0)
                 if inner_hits != 1 and not (raw_hits == 0 and _resolve_in_outer(col_lower) == 1):
                     self._dyn(line, f"ambiguous or unknown unqualified SQL column {col!r}")
 
@@ -1053,7 +1368,7 @@ class _FactorFileAuditor:
             }
             child_bindings = {**outer_bindings, **current_bindings}
             current_scope = [{field.lower() for field in sources[t]} for t in table_refs if t in sources]
-            child_scopes = ((current_scope, dict(using_merges)), *outer_scopes) if current_scope else outer_scopes
+            child_scopes = ((current_scope, dict(join_merges)), *outer_scopes) if current_scope else outer_scopes
             for sub_sql in deferred_subqueries:
                 _, _, ok = self._audit_sql_block(
                     sub_sql, line, ctes, origins, subq_counter,
@@ -1068,21 +1383,22 @@ class _FactorFileAuditor:
 
     def _audit_sql(self, sql: str, line: int) -> None:
         stmts = _split_sql_statements(sql)
-        if stmts is None:
-            self._dyn(line, "unresolved SQL subquery or parentheses")
+        if not stmts:
+            self._dyn(line, "unsupported or unresolved SQL statement")
             return
         subq_counter = [0]
         for stmt in stmts:
             _, _, ok = self._audit_sql_block(stmt, line, {}, {}, subq_counter, need_outputs=False)
             if not ok:
-                self._dyn(line, "unresolved SQL subquery or parentheses")
+                self._dyn(line, "unsupported or unresolved SQL statement")
                 return
 
     def _audit_call(
         self, call: ast.Call, consts: dict[str, Any], dyn: set[str], params: set[str],
         assigned_cols: set[str], passthrough: frozenset[str] = frozenset(),
+        *, name_override: str | None = None,
     ) -> None:
-        name = call.func.id if isinstance(call.func, ast.Name) else (call.func.attr if isinstance(call.func, ast.Attribute) else None)
+        name = name_override or (call.func.id if isinstance(call.func, ast.Name) else (call.func.attr if isinstance(call.func, ast.Attribute) else None))
         if name is None:
             return
         pt = passthrough if name == "__init__" else frozenset()
@@ -1092,7 +1408,10 @@ class _FactorFileAuditor:
                 self._dyn(call.lineno, f"unresolved unpacked args in {name}()")
             arg = pos_args[0] if pos_args else kw.get("query") or kw.get("sql")
             if arg is not None and (sql := self._resolve_arg(arg, consts, dyn, params, call.lineno, f"dynamic SQL expression in {name}()")) is not None:
-                self._audit_sql(sql, call.lineno)
+                if name == "read_sql" and _is_bare_table_name(sql):
+                    self._unsupported_read_sql_table(call.lineno)
+                else:
+                    self._audit_sql(sql, call.lineno)
         elif name in ("_fetch_raw_data", "_fetch_raw_data_duckdb"):
             if unresolved_unpack:
                 self._dyn(call.lineno, f"unresolved unpacked args in {name}()")
@@ -1244,20 +1563,71 @@ class _FactorFileAuditor:
                     elif (seq := _str_seq(cs, consts)) is not None:
                         assigned_cols.update(seq)
 
-        connections = {"conn", "connection", "db"}
+        connections = {"conn", "connection", "db", "db_connection"}
         instances = {"self": self.owner.name, "cls": self.owner.name} if self.owner else {}
+        callables: dict[str, _CallableBinding] = {}
+        conn_derived: set[str] = set()
         local = self.modules.bindings(self.path, fn.body)
 
+        def _run_branches(blocks: list[list[ast.stmt]], *, include_pre: bool = False, isolate_assigned: bool = False) -> None:
+            nonlocal assigned_cols
+            snap = (set(connections), dict(instances), dict(callables), set(conn_derived))
+            before_assigned = set(assigned_cols)
+            merged_assigned = set(before_assigned)
+            states = [snap] if include_pre else []
+            for blk in blocks:
+                if isolate_assigned:
+                    assigned_cols = set(before_assigned)
+                connections.clear(); connections.update(snap[0])
+                instances.clear(); instances.update(snap[1])
+                callables.clear(); callables.update(snap[2])
+                conn_derived.clear(); conn_derived.update(snap[3])
+                _audit_stmts(blk)
+                merged_assigned.update(assigned_cols)
+                states.append((set(connections), dict(instances), dict(callables), set(conn_derived)))
+            if isolate_assigned:
+                assigned_cols = merged_assigned
+            connections.clear(); connections.update(*(s[0] for s in states))
+            conn_derived.clear(); conn_derived.update(*(s[3] for s in states))
+            instances.clear(); instances.update({k: v for k, v in states[0][1].items() if all(s[1].get(k) == v for s in states[1:])})
+            callables.clear(); callables.update({k: v for k, v in states[0][2].items() if all(s[2].get(k) == v for s in states[1:])})
+
+        def _set_conn_derived(name: str, flag: bool) -> None:
+            conn_derived.add(name) if flag else conn_derived.discard(name)
+
         def _track_binding(target: ast.AST, value: ast.AST) -> None:
-            if not isinstance(target, ast.Name):
+            if isinstance(target, ast.Subscript):
+                if _expr_has_conn_attr(value, connections, conn_derived) and (root := _root_name(target.value)) is not None:
+                    conn_derived.add(root)
                 return
-            if _is_connection(value, connections):
-                connections.add(target.id)
-            else:
-                connections.discard(target.id)
-            instances.pop(target.id, None)
+            if not isinstance(target, ast.Name):
+                has_ca = _expr_has_conn_attr(value, connections, conn_derived)
+                for n in _iter_assigned_names(target):
+                    connections.discard(n); instances.pop(n, None); callables.pop(n, None)
+                    _set_conn_derived(n, has_ca)
+                return
+            name = target.id
+            connections.add(name) if _is_connection(value, connections) else connections.discard(name)
+            instances.pop(name, None)
             if isinstance(value, ast.Call) and isinstance(value.func, (ast.Name, ast.Attribute)):
-                instances[target.id] = ast.unparse(value.func)
+                instances[name] = ast.unparse(value.func)
+            if name in mutated:
+                callables.pop(name, None)
+                if _expr_has_conn_attr(value, connections, conn_derived):
+                    conn_derived.add(name)
+                return
+            if isinstance(value, ast.Attribute) and _is_connection(value.value, connections):
+                callables[name] = _CallableBinding(conn_attr=value.attr); conn_derived.add(name)
+            elif isinstance(value, ast.Name) and value.id in callables:
+                callables[name] = callables[value.id]; _set_conn_derived(name, value.id in conn_derived)
+            elif isinstance(value, ast.Name) and value.id not in connections and value.id not in aliases and value.id not in conn_derived:
+                callables[name] = _CallableBinding(target=value.id); conn_derived.discard(name)
+            elif isinstance(value, ast.Attribute) and isinstance(value.value, (ast.Name, ast.Attribute)) and not _expr_has_conn_attr(value.value, connections, conn_derived):
+                key = ast.unparse(value.value)
+                callables[name] = _CallableBinding(target=f"{instances.get(key, key)}.{value.attr}", method_attr=value.attr if value.attr in _DATA_METHODS else None)
+                conn_derived.discard(name)
+            else:
+                callables.pop(name, None); _set_conn_derived(name, _expr_has_conn_attr(value, connections, conn_derived))
 
         def _audit_expr(root: ast.AST) -> None:
             for node in ast.walk(root):
@@ -1269,45 +1639,66 @@ class _FactorFileAuditor:
                     if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and isinstance(node.func.value, ast.Name) and node.func.value.id in aliases and node.args:
                         self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {node.func.value.id}.get(...)")
                     func = node.func
-                    if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2:
-                        if _is_connection(node.args[0], connections):
-                            attr = _const_str(node.args[1], consts)
-                            if attr is None or attr in _DATA_METHODS:
-                                self._dyn(node.lineno, "indirect connection access via getattr")
-                    target = None
-                    if isinstance(func, ast.Name):
+                    handled, skip_call, eff_name, b_attr, target = False, False, None, None, None
+                    if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2 and _is_connection(node.args[0], connections):
+                        handled = _const_str(node.args[1], consts) in _SAFE_CONN_ATTRS
+                    elif isinstance(func, ast.Attribute) and _is_connection(func.value, connections):
+                        if func.attr in _SQL_CALLS:
+                            eff_name, handled = func.attr, True
+                    elif isinstance(func, ast.Name) and func.id in callables:
+                        b = callables[func.id]
+                        if b.conn_attr is not None:
+                            if b.conn_attr in _SQL_CALLS:
+                                eff_name, handled = b.conn_attr, True
+                        else:
+                            target, b_attr = b.target, b.method_attr
+                    elif isinstance(func, ast.Name):
                         target = func.id
                     elif isinstance(func, ast.Attribute):
                         recv = func.value.func if isinstance(func.value, ast.Call) else func.value
                         if isinstance(recv, (ast.Name, ast.Attribute)):
                             key = ast.unparse(recv)
                             target = f"{instances.get(key, key)}.{func.attr}"
-                    if target:
+
+                    if target and not handled:
                         source, owner, method = self.modules.resolve(self.path, target, local)
                         if owner and not method:
                             method = next((m for m in owner.body if isinstance(m, _METHOD) and m.name == "__init__"), None)
                         if method:
-                            self.pending.append((source, owner, method))
+                            self.pending.append((source, owner, method)); handled = True
                         elif source is None:
-                            external = self.modules.external_name(self.path, target, local)
-                            if external in _UNSUPPORTED_PANDAS_SQL_APIS:
-                                self.impl_notes.append(_UNSUPPORTED_READ_SQL_TABLE_NOTE)
-                                self._add(node.lineno, "missing_impl", _UNSUPPORTED_READ_SQL_TABLE_NOTE)
+                            api = _PANDAS_SQL_DISPATCH.get(self.modules.external_name(self.path, target, local))
+                            if api == "read_sql_table":
+                                self._unsupported_read_sql_table(node.lineno); handled = skip_call = True
+                            elif api is not None:
+                                eff_name, handled = api, True
                             else:
-                                args = [*node.args, *(kw.value for kw in node.keywords)]
-                                # Pandas queries are checked by _audit_call below.
-                                known_sql = (
-                                    external in {"pandas.read_sql", "pandas.read_sql_query"}
-                                    and target.rsplit(".", 1)[-1] in _SQL_CALLS
-                                )
-                                if not known_sql and any(_is_connection(arg, connections) for arg in args):
-                                    self._dyn(node.lineno, f"unresolved imported helper {target}()")
+                                if any(_contains_connection(a, connections, conn_derived) for a in (*node.args, *(k.value for k in node.keywords))):
+                                    self._dyn(node.lineno, f"unresolved imported helper {target}()"); handled = skip_call = True
+                                elif target.rsplit(".", 1)[-1] in _SQL_CALLS:
+                                    skip_call = True
                         elif source != self.path and not owner:
-                            self._dyn(node.lineno, f"unresolved local helper {target}()")
-                    self._audit_call(node, consts, dyn, params, assigned_cols, passthrough)
+                            self._dyn(node.lineno, f"unresolved local helper {target}()"); handled = True
+                        elif (api := _UNIMPORTED_PD_SQL.get(target)) is not None:
+                            if api == "read_sql_table":
+                                self._unsupported_read_sql_table(node.lineno); handled = skip_call = True
+                            else:
+                                eff_name, handled = api, True
+                        elif b_attr in _DATA_METHODS:
+                            eff_name, handled = b_attr, True
+                        elif isinstance(func, ast.Attribute) and func.attr in ((_DATA_METHODS - _SQL_CALLS) | {"__init__"}):
+                            handled = True
+
+                    if not handled:
+                        pos_a, kw_a, _ = _resolve_call_args(node, consts)
+                        all_args = (*node.args, *(k.value for k in node.keywords), *pos_a, *kw_a.values())
+                        if any(_contains_connection(a, connections, conn_derived) for a in all_args) or _expr_has_conn_attr(func, connections, conn_derived):
+                            self._dyn(node.lineno, f"unresolved callable with connection access: {target or ast.unparse(func)}")
+                            skip_call = True
+                    if not skip_call:
+                        self._audit_call(node, consts, dyn, params, assigned_cols, passthrough, name_override=eff_name)
 
         def _audit_stmts(stmts: list[ast.stmt]) -> None:
-            nonlocal assigned_cols
             for stmt in stmts:
                 if isinstance(stmt, ast.Assign):
                     _audit_expr(stmt.value)
@@ -1329,39 +1720,31 @@ class _FactorFileAuditor:
                         _audit_subscript_read(stmt.target)
                 elif isinstance(stmt, ast.If):
                     _audit_expr(stmt.test)
-                    before = set(assigned_cols)
-                    _audit_stmts(stmt.body)
-                    after_body = set(assigned_cols)
-                    assigned_cols = set(before)
-                    _audit_stmts(stmt.orelse)
-                    assigned_cols.update(after_body)
+                    _run_branches([stmt.body, stmt.orelse], isolate_assigned=True)
                 elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                     _audit_expr(stmt.iter)
                     _audit_expr(stmt.target)
-                    _audit_stmts(stmt.body)
-                    _audit_stmts(stmt.orelse)
+                    _track_binding(stmt.target, stmt.iter)
+                    _run_branches([stmt.body, stmt.orelse], include_pre=True)
                 elif isinstance(stmt, ast.While):
                     _audit_expr(stmt.test)
-                    _audit_stmts(stmt.body)
-                    _audit_stmts(stmt.orelse)
+                    _run_branches([stmt.body, stmt.orelse], include_pre=True)
                 elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                     for item in stmt.items:
                         _audit_expr(item.context_expr)
                         if item.optional_vars is not None:
                             _audit_expr(item.optional_vars)
+                            _track_binding(item.optional_vars, item.context_expr)
                     _audit_stmts(stmt.body)
                 elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
-                    _audit_stmts(stmt.body)
-                    for h in stmt.handlers:
-                        _audit_stmts(h.body)
-                    _audit_stmts(stmt.orelse)
+                    _run_branches([stmt.body + stmt.orelse, *(h.body for h in stmt.handlers)])
                     _audit_stmts(stmt.finalbody)
                 elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                     _audit_expr(stmt.subject)
                     for c in stmt.cases:
                         if c.guard is not None:
                             _audit_expr(c.guard)
-                        _audit_stmts(c.body)
+                    _run_branches([c.body for c in stmt.cases], include_pre=True)
                 else:
                     _audit_expr(stmt)
 
