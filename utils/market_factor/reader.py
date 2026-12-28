@@ -110,12 +110,28 @@ def _resolve_approved_whitelist(approved_manifest: Any, approved_batches_by_id: 
     return None
 
 
+def _load_revision_bindings(store_root: Path) -> dict[tuple[str, str, str], dict[str, Any]]:
+    rows, corrupt, _ = _read_jsonl_cached(store_root / "revision_bindings.jsonl")
+    if corrupt:
+        raise ValueError(f"Corrupt revision_bindings ledger entries in {store_root}: {corrupt}")
+    bindings: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (str(row.get("factor_id") or ""), str(row.get("batch_id") or ""), str(row.get("factor_identity_hash") or ""))
+        rev = _require_nonempty_str(row.get("revision_id"), "revision_binding.revision_id")
+        prev = bindings.get(key)
+        if prev is not None and (prev.get("revision_id") != rev or prev.get("shard_paths") != row.get("shard_paths")):
+            raise ValueError(f"Conflicting revision bindings in {store_root} for {key}")
+        bindings[key] = row
+    return bindings
+
+
 def _select_approved_shards(
     parquet_root: Path, identities: dict[str, dict[str, Any]], committed_batches: list[dict[str, Any]],
     whitelist: Mapping[str, Mapping[str, Any]], *, store_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     resolved_root = (store_root if store_root is not None else parquet_root.parent).expanduser().resolve()
     resolved_pq = parquet_root.expanduser().resolve()
+    bindings = _load_revision_bindings(resolved_root)
     by_fid_bid: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for batch in committed_batches:
         by_fid_bid.setdefault((str(batch.get("factor_id") or ""), str(batch.get("batch_id") or "")), []).append(batch)
@@ -133,18 +149,38 @@ def _select_approved_shards(
             matched = [b for b in candidates if str(b.get("factor_identity_hash")) == fhash]
             if not matched:
                 raise ValueError(f"Approved batch_id {bid!r} for factor_id={fid!r} has factor_identity_hash mismatch (expected {fhash})")
-            for batch in matched:
-                if batch.get("revision_id") is not None and str(batch["revision_id"]) != entry["revision_id"]:
-                    raise ValueError(f"Approved batch_id {bid!r} for factor_id={fid!r} has revision_id mismatch")
-                bshards = batch.get("shards")
-                if not isinstance(bshards, list) or not bshards or any(
-                    not isinstance(s.get("part_path"), str)
-                    or not (resolved_pq / s["part_path"]).resolve().is_relative_to(resolved_pq)
-                    or not (resolved_pq / s["part_path"]).is_file()
-                    for s in bshards
-                ):
-                    raise ValueError(f"Approved batch_id {bid!r} for factor_id={fid!r} has missing committed shard files")
-                selected_batches.append(batch)
+            if len(matched) != 1:
+                raise ValueError(
+                    f"Approved batch_id {bid!r} for factor_id={fid!r} is ambiguous: found {len(matched)} committed batch records"
+                )
+            batch = matched[0]
+            binding = bindings.get((fid, bid, fhash))
+            inline_rev = batch.get("revision_id")
+            bound_rev = binding.get("revision_id") if binding is not None else None
+            if inline_rev is not None and bound_rev is not None and str(inline_rev) != str(bound_rev):
+                raise ValueError(f"Conflicting revision_id bindings for factor_id={fid!r} batch_id={bid!r}")
+            verified_rev = str(inline_rev) if inline_rev is not None else (str(bound_rev) if bound_rev is not None else None)
+            if verified_rev is None:
+                raise ValueError(
+                    f"Approved batch_id {bid!r} for factor_id={fid!r} has no verified revision_id binding in {resolved_root}"
+                )
+            if verified_rev != entry["revision_id"]:
+                raise ValueError(
+                    f"Approved batch_id {bid!r} for factor_id={fid!r} has revision_id mismatch: "
+                    f"expected {entry['revision_id']!r}, found {verified_rev!r}"
+                )
+            bshards = batch.get("shards")
+            if not isinstance(bshards, list) or not bshards or any(
+                not isinstance(s.get("part_path"), str)
+                or not (resolved_pq / s["part_path"]).resolve().is_relative_to(resolved_pq)
+                or not (resolved_pq / s["part_path"]).is_file()
+                for s in bshards
+            ):
+                raise ValueError(f"Approved batch_id {bid!r} for factor_id={fid!r} has missing committed shard files")
+            if binding is not None and binding.get("shard_paths") is not None:
+                if list(binding["shard_paths"]) != [str(s["part_path"]) for s in bshards]:
+                    raise ValueError(f"Approved batch_id {bid!r} for factor_id={fid!r} shard set differs from bound revision")
+            selected_batches.append(batch)
     selected = _committed_shards(identities, selected_batches)
     if any(shard["batch_id"] is None for shard in selected):
         raise ValueError("Whitelist filtering requires v2 committed batches with explicit batch_id ownership")

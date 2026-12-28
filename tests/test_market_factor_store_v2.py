@@ -1120,6 +1120,7 @@ def _commit_month_batch(
     start_session: str,
     end_session: str,
     value_offset: float = 0.0,
+    revision_id: str | None = None,
 ) -> tuple[pd.DataFrame, dict, object]:
     opts = _identity_options(calendar, "1d") | {"factor_id": factor_id}
     digest, payload = compute_factor_identity_hash(**opts)
@@ -1139,7 +1140,7 @@ def _commit_month_batch(
         created_at=pd.Timestamp("2026-03-01", tz="UTC"),
         batch_id=batch_id,
     )
-    receipt = store.append_factor_values(frame, identity_record=record, calendar=calendar)
+    receipt = store.append_factor_values(frame, identity_record=record, calendar=calendar, revision_id=revision_id)
     return frame, record, receipt
 
 
@@ -1166,13 +1167,16 @@ def test_whitelist_filters_same_root_same_identity_batches_w1(tmp_path: Path) ->
     cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
     store = MarketFactorValueStore(tmp_path / "shared_store")
     df_jan, rec_a, _ = _commit_month_batch(
-        store, cal, factor_id="alpha", batch_id="batch_jan", start_session="2026-01-05", end_session="2026-01-30", value_offset=1.0,
+        store, cal, factor_id="alpha", batch_id="batch_jan", start_session="2026-01-05", end_session="2026-01-30",
+        value_offset=1.0, revision_id="rev-1",
     )
     df_feb, _, _ = _commit_month_batch(
-        store, cal, factor_id="alpha", batch_id="batch_feb", start_session="2026-02-02", end_session="2026-02-27", value_offset=100.0,
+        store, cal, factor_id="alpha", batch_id="batch_feb", start_session="2026-02-02", end_session="2026-02-27",
+        value_offset=100.0, revision_id="rev-2",
     )
     df_beta, _, _ = _commit_month_batch(
-        store, cal, factor_id="beta", batch_id="batch_beta", start_session="2026-01-05", end_session="2026-01-30", value_offset=50.0,
+        store, cal, factor_id="beta", batch_id="batch_beta", start_session="2026-01-05", end_session="2026-01-30",
+        value_offset=50.0, revision_id="rev-b1",
     )
 
     # Backward compatibility: unfiltered read/view returns all committed batches.
@@ -1232,9 +1236,11 @@ def test_whitelist_fail_closed_invalid_references_w2(tmp_path: Path, calendar: S
     store = MarketFactorValueStore(tmp_path / "store")
     _, rec_a, receipt_a = _commit_month_batch(
         store, calendar, factor_id="alpha", batch_id="batch_ok", start_session="2026-01-05", end_session="2026-01-16",
+        revision_id="r1",
     )
     _, rec_b, _ = _commit_month_batch(
         store, calendar, factor_id="beta", batch_id="batch_beta", start_session="2026-01-05", end_session="2026-01-16",
+        revision_id="rb1",
     )
     fhash_a, fhash_b = rec_a["factor_identity_hash"], rec_b["factor_identity_hash"]
     kwargs: dict[str, object]
@@ -1284,8 +1290,9 @@ def test_multi_root_approved_aggregation_excludes_unapproved_w3(tmp_path: Path, 
     store_b = MarketFactorValueStore(tmp_path / "staging_stores" / "b2" / "factor_b")
     store_c = MarketFactorValueStore(tmp_path / "staging_stores" / "b3" / "factor_c")
     df_a, rec_a, _ = _commit_month_batch(store_a, calendar, factor_id="factor_a", batch_id="b1_a", start_session="2026-01-05", end_session="2026-01-16", value_offset=10.0)
-    _commit_month_batch(store_b, calendar, factor_id="factor_b", batch_id="b2_b", start_session="2026-01-05", end_session="2026-01-16", value_offset=20.0)
-    df_c, rec_c, _ = _commit_month_batch(store_c, calendar, factor_id="factor_c", batch_id="b3_c", start_session="2026-01-05", end_session="2026-01-16", value_offset=30.0)
+    store_a.bind_batch_revision(factor_id="factor_a", batch_id="b1_a", factor_identity_hash=rec_a["factor_identity_hash"], revision_id="rev-a1")
+    _commit_month_batch(store_b, calendar, factor_id="factor_b", batch_id="b2_b", start_session="2026-01-05", end_session="2026-01-16", value_offset=20.0, revision_id="rev-b1")
+    df_c, rec_c, _ = _commit_month_batch(store_c, calendar, factor_id="factor_c", batch_id="b3_c", start_session="2026-01-05", end_session="2026-01-16", value_offset=30.0, revision_id="rev-c1")
 
     manifest_path = tmp_path / "publish" / "manifest.json"
     with duckdb.connect() as conn:
@@ -1320,8 +1327,8 @@ def test_publish_rollback_and_idempotent_reapply_w4(tmp_path: Path) -> None:
     """W4 (G1-15 / S4): v1 -> v2 -> idempotent re-apply -> rollback restores v1 with 0 rows for v2 on both paths."""
     cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
     store = MarketFactorValueStore(tmp_path / "staging_stores" / "factor_a")
-    df_v1, rec_a, _ = _commit_month_batch(store, cal, factor_id="factor_a", batch_id="batch_v1", start_session="2026-01-05", end_session="2026-01-30", value_offset=1.0)
-    df_v2, _, _ = _commit_month_batch(store, cal, factor_id="factor_a", batch_id="batch_v2", start_session="2026-02-02", end_session="2026-02-27", value_offset=200.0)
+    df_v1, rec_a, _ = _commit_month_batch(store, cal, factor_id="factor_a", batch_id="batch_v1", start_session="2026-01-05", end_session="2026-01-30", value_offset=1.0, revision_id="rev-1")
+    df_v2, _, _ = _commit_month_batch(store, cal, factor_id="factor_a", batch_id="batch_v2", start_session="2026-02-02", end_session="2026-02-27", value_offset=200.0, revision_id="rev-2")
     fhash = rec_a["factor_identity_hash"]
     entry_v1 = _manifest_entry(store, "factor_a", ("batch_v1",), fhash, "rev-1", "1")
     entry_v2 = _manifest_entry(store, "factor_a", ("batch_v2",), fhash, "rev-2", "2")
@@ -1362,8 +1369,8 @@ def test_remove_published_factor_w5_and_tamper_fail_closed(tmp_path: Path, calen
     """W5 (G1-15 / S4): first-publish removal leaves 0 rows for B while keeping A intact; tampered shard fails closed."""
     store_a = MarketFactorValueStore(tmp_path / "staging_stores" / "b1" / "factor_a")
     store_b = MarketFactorValueStore(tmp_path / "staging_stores" / "b2" / "factor_b")
-    df_a, rec_a, _ = _commit_month_batch(store_a, calendar, factor_id="factor_a", batch_id="b1_a", start_session="2026-01-05", end_session="2026-01-16", value_offset=5.0)
-    _, rec_b, receipt_b = _commit_month_batch(store_b, calendar, factor_id="factor_b", batch_id="b2_b", start_session="2026-01-05", end_session="2026-01-16", value_offset=9.0)
+    df_a, rec_a, _ = _commit_month_batch(store_a, calendar, factor_id="factor_a", batch_id="b1_a", start_session="2026-01-05", end_session="2026-01-16", value_offset=5.0, revision_id="rev-a1")
+    _, rec_b, receipt_b = _commit_month_batch(store_b, calendar, factor_id="factor_b", batch_id="b2_b", start_session="2026-01-05", end_session="2026-01-16", value_offset=9.0, revision_id="rev-b1")
     entry_a = _manifest_entry(store_a, "factor_a", ("b1_a",), rec_a["factor_identity_hash"], "rev-a1", "a")
     entry_b = _manifest_entry(store_b, "factor_b", ("b2_b",), rec_b["factor_identity_hash"], "rev-b1", "b")
     manifest_path = tmp_path / "manifest.json"
@@ -1411,3 +1418,105 @@ def test_remove_published_factor_w5_and_tamper_fail_closed(tmp_path: Path, calen
             read_approved_values(manifest_path, session_start="not-a-date")
         with pytest.raises(ValueError, match="Unsupported filter arguments"):
             read_approved_values(manifest_path, approved_batches_by_id={})
+
+
+def test_rollback_view_failure_preserves_published_state(tmp_path: Path) -> None:
+    """R1 P0-1 (NERE-3483): view refresh failure keeps manifest, last_known_good, direct read, and view intact."""
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "store")
+    _, rec, _ = _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="v1", start_session="2026-01-05", end_session="2026-01-27", revision_id="v1",
+    )
+    _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="v2", start_session="2026-02-05", end_session="2026-02-27", revision_id="v2",
+    )
+    fhash = rec["factor_identity_hash"]
+    path, db = tmp_path / "publish.json", tmp_path / "view.duckdb"
+    with duckdb.connect(str(db)) as con:
+        for batch in ("v1", "v2"):
+            apply_approved_publish(
+                path, [_manifest_entry(store, "alpha", (batch,), fhash, batch)],
+                duckdb_conn=con, view_name="published",
+            )
+    before = path.read_bytes()
+    with duckdb.connect(str(db), read_only=True) as con:
+        with pytest.raises((duckdb.Error, ValueError)):
+            rollback_to_last_known_good(path, duckdb_conn=con, view_name="published")
+        assert path.read_bytes() == before
+        assert set(read_approved_values(path, connection=con).batch_id) == {"v2"}
+        assert con.execute("SELECT DISTINCT batch_id FROM published").fetchall() == [("v2",)]
+    # Retrying with a writable connection must still succeed using preserved last_known_good_approved_set.
+    with duckdb.connect(str(db)) as con:
+        rb = rollback_to_last_known_good(path, duckdb_conn=con, view_name="published")
+        assert rb["verification"]["ok"] is True
+        assert set(read_approved_values(path, connection=con).batch_id) == {"v1"}
+        assert con.execute("SELECT DISTINCT batch_id FROM published").fetchall() == [("v1",)]
+
+
+def test_whitelist_requires_verified_revision_binding(tmp_path: Path, calendar: SessionCalendar) -> None:
+    """R1 P0-2 (NERE-3483): unbound or mismatched revision_id fails closed; G6 bind_batch_revision unlocks exact rev."""
+    store = MarketFactorValueStore(tmp_path / "store")
+    _, rec, _ = _commit_month_batch(
+        store, calendar, factor_id="alpha", batch_id="b1", start_session="2026-01-05", end_session="2026-01-16",
+    )
+    fhash = rec["factor_identity_hash"]
+    wrong = _manifest_entry(store, "alpha", ("b1",), fhash, "wrong-rev")
+    wl = {"alpha": wrong}
+    with pytest.raises(ValueError):
+        store.read_factor_values(approved_batches_by_id=wl)
+    with pytest.raises(ValueError):
+        store.view_sql("published", approved_batches_by_id=wl)
+    path = tmp_path / "publish.json"
+    with pytest.raises(ValueError):
+        apply_approved_publish(path, [wrong])
+    assert not path.exists()
+
+    # Bind b1 to rev-1 via zero-recompute G6 binding; wrong-rev still rejected, conflicting rebind rejected, rev-1 passes.
+    b_rec = store.bind_batch_revision(factor_id="alpha", batch_id="b1", factor_identity_hash=fhash, revision_id="rev-1")
+    assert store.bind_batch_revision(factor_id="alpha", batch_id="b1", factor_identity_hash=fhash, revision_id="rev-1") == b_rec
+    with pytest.raises(ValueError, match="Conflicting revision binding"):
+        store.bind_batch_revision(factor_id="alpha", batch_id="b1", factor_identity_hash=fhash, revision_id="rev-2")
+    with pytest.raises(ValueError, match="revision_id mismatch"):
+        store.read_factor_values(approved_batches_by_id=wl)
+    good = _manifest_entry(store, "alpha", ("b1",), fhash, "rev-1")
+    pub = apply_approved_publish(path, [good])
+    assert pub["verification"]["read_row_count"] == 3
+    assert store.verify_store()["ok"] is True
+
+
+def test_approved_batch_membership_does_not_expand(tmp_path: Path) -> None:
+    """R1 P1-1 (NERE-3483): reusing an approved batch_id fails closed rather than silently expanding direct reads."""
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "store")
+    jan, rec, _ = _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="same", start_session="2026-01-05", end_session="2026-01-27", revision_id="r1",
+    )
+    approval = _manifest_entry(store, "alpha", ("same",), rec["factor_identity_hash"], "r1")
+    path = tmp_path / "publish.json"
+    with duckdb.connect() as con:
+        apply_approved_publish(path, [approval], duckdb_conn=con, view_name="published")
+        before = path.read_bytes()
+        _commit_month_batch(
+            store, cal, factor_id="alpha", batch_id="same", start_session="2026-02-05", end_session="2026-02-27", revision_id="r1",
+        )
+        assert path.read_bytes() == before
+        assert con.execute("SELECT COUNT(*) FROM published").fetchone() == (len(jan),)
+        with pytest.raises(ValueError, match="ambiguous"):
+            read_approved_values(path, connection=con)
+        with pytest.raises(ValueError, match="ambiguous"):
+            store.read_factor_values(approved_manifest=path, connection=con)
+
+
+@pytest.mark.parametrize("use_dict", [True, False], ids=["dict_entry", "dataclass_entry"])
+def test_publish_rejects_mismatched_entry_key(tmp_path: Path, calendar: SessionCalendar, use_dict: bool) -> None:
+    """R1 P1-2 (NERE-3483): mapping key mismatch rejects both dict and PublishedFactorEntry without mutating manifest."""
+    store = MarketFactorValueStore(tmp_path / "store")
+    _, rec, _ = _commit_month_batch(
+        store, calendar, factor_id="alpha", batch_id="b1", start_session="2026-01-05", end_session="2026-01-16", revision_id="r1",
+    )
+    entry = _manifest_entry(store, "alpha", ("b1",), rec["factor_identity_hash"], "r1")
+    path = tmp_path / "publish.json"
+    value = entry.to_dict() if use_dict else entry
+    with pytest.raises(ValueError, match="factor_id"):
+        apply_approved_publish(path, {"beta": value})
+    assert not path.exists()

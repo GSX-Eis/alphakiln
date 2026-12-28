@@ -56,8 +56,9 @@ class PublishedFactorEntry:
 
 def _freeze_entries(entries: Mapping[str, PublishedFactorEntry | Mapping[str, Any]]) -> Mapping[str, PublishedFactorEntry]:
     out: dict[str, PublishedFactorEntry] = {}
-    for fid in sorted(entries):
-        raw = entries[fid]
+    for raw_fid in sorted(entries):
+        fid = validate_factor_id(raw_fid)
+        raw = entries[raw_fid]
         entry = raw if isinstance(raw, PublishedFactorEntry) else PublishedFactorEntry.from_mapping(raw, factor_id=fid)
         if entry.factor_id != fid:
             raise ValueError(f"Entry factor_id {entry.factor_id!r} does not match key {fid!r}")
@@ -266,12 +267,21 @@ def _verify_dual_paths(
 
 def _commit_change(
     path: Path, candidate: PublishManifest, *, target_view: str, deprecated: Sequence[Mapping[str, str]],
-    removed_fids: Sequence[str] = (), duckdb_conn: duckdb.DuckDBPyConnection | None = None, **extra: Any,
+    removed_fids: Sequence[str] = (), duckdb_conn: duckdb.DuckDBPyConnection | None = None,
+    previous: PublishManifest | None = None, **extra: Any,
 ) -> dict[str, Any]:
     verification = _verify_dual_paths(candidate, view_name=target_view, deprecated_batches=deprecated, removed_factor_ids=removed_fids)
-    sha = _atomic_write_manifest(path, candidate)
     if duckdb_conn is not None:
         verification = _verify_dual_paths(candidate, view_name=target_view, deprecated_batches=deprecated, removed_factor_ids=removed_fids, connection=duckdb_conn)
+    try:
+        sha = _atomic_write_manifest(path, candidate)
+    except OSError:
+        if duckdb_conn is not None:
+            if previous is not None:
+                create_approved_view(duckdb_conn, previous, view_name=target_view)
+            else:
+                duckdb_conn.execute(f'DROP VIEW IF EXISTS "{target_view}"')
+        raise
     payload = candidate.to_dict()
     return {
         "manifest_path": str(path), "manifest_sha256": sha, "deprecated_batches": list(deprecated),
@@ -287,7 +297,7 @@ def _normalize_entries(
     if isinstance(entries, Mapping):
         if not entries:
             raise ValueError("apply_approved_publish requires at least one entry")
-        return {(e := (v if isinstance(v, PublishedFactorEntry) else PublishedFactorEntry.from_mapping(v, factor_id=k))).factor_id: e for k, v in entries.items()}
+        return dict(_freeze_entries(entries))
     if isinstance(entries, (str, bytes)) or not isinstance(entries, Sequence) or not entries:
         raise ValueError("apply_approved_publish requires a non-empty sequence or mapping of entries")
     out: dict[str, PublishedFactorEntry] = {}
@@ -316,7 +326,10 @@ def apply_approved_publish(
         changed = (not existed) or (nxt != prev)
         next_lkg = None if not existed else (prev if changed else (current.last_known_good_approved_set if current is not None else None))
         candidate = PublishManifest(nxt, next_lkg)
-        return _commit_change(path, candidate, target_view=target_view, deprecated=_collect_deprecated(prev, nxt), duckdb_conn=duckdb_conn, changed=changed)
+        return _commit_change(
+            path, candidate, target_view=target_view, deprecated=_collect_deprecated(prev, nxt),
+            duckdb_conn=duckdb_conn, previous=current, changed=changed,
+        )
 
 
 def rollback_to_last_known_good(
@@ -334,7 +347,8 @@ def rollback_to_last_known_good(
         candidate = PublishManifest(restored, None)
         return _commit_change(
             path, candidate, target_view=target_view, deprecated=_collect_deprecated(current.approved_batches_by_id, restored),
-            removed_fids=removed_fids, duckdb_conn=duckdb_conn, restored_factor_ids=sorted(restored), removed_factor_ids=removed_fids,
+            removed_fids=removed_fids, duckdb_conn=duckdb_conn, previous=current,
+            restored_factor_ids=sorted(restored), removed_factor_ids=removed_fids,
         )
 
 
@@ -354,5 +368,6 @@ def remove_published_factor(
         candidate = PublishManifest(remaining, current.last_known_good_approved_set)
         return _commit_change(
             path, candidate, target_view=target_view, deprecated=_collect_deprecated({fid: removed_entry}, remaining),
-            removed_fids=(fid,), duckdb_conn=duckdb_conn, removed_factor_id=fid, removed_entry=removed_entry.to_dict(),
+            removed_fids=(fid,), duckdb_conn=duckdb_conn, previous=current,
+            removed_factor_id=fid, removed_entry=removed_entry.to_dict(),
         )

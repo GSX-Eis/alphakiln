@@ -29,6 +29,7 @@ class MarketFactorValueStore:
         self.parquet_root = self.root / "parquet_data"
         self.identities_path = self.root / "identities.jsonl"
         self.batches_path = self.root / "batches.jsonl"
+        self.revision_bindings_path = self.root / "revision_bindings.jsonl"
         self.lock_path = self.root / ".ledger.lock"
         self.write_owner = write_owner
         self._last_read_plan: FactorReadPlan | None = None
@@ -56,6 +57,7 @@ class MarketFactorValueStore:
         calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
         strict_source_build_id: bool = False,
         write_owner: str | None = None,
+        revision_id: str | None = None,
     ) -> FactorWriteReceipt:
         """Validate and idempotently append a single-identity batch; never updates or deletes."""
         return writer.append_factor_values(
@@ -70,6 +72,25 @@ class MarketFactorValueStore:
             calendar=calendar,
             strict_source_build_id=strict_source_build_id,
             write_owner=(write_owner if write_owner is not None else self.write_owner),
+            revision_id=revision_id,
+        )
+
+    def bind_batch_revision(
+        self, *, factor_id: str, batch_id: str, factor_identity_hash: str, revision_id: str,
+    ) -> dict[str, Any]:
+        """Idempotently bind a committed batch in this store to a trusted revision_id."""
+        return writer.bind_batch_revision(
+            root=self.root,
+            parquet_root=self.parquet_root,
+            identities_path=self.identities_path,
+            batches_path=self.batches_path,
+            revision_bindings_path=self.revision_bindings_path,
+            write_lock=self._write_lock,
+            load_committed_state=self._load_committed_state,
+            factor_id=factor_id,
+            batch_id=batch_id,
+            factor_identity_hash=factor_identity_hash,
+            revision_id=revision_id,
         )
 
     def list_identities(
