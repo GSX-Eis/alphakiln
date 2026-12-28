@@ -1225,3 +1225,299 @@ def test_cte_join_mixed_case_alias(tmp_path, column, verdict):
     path.write_text(f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n", encoding="utf-8")
     rec, _ = scan_file(path, load_capability(), root_dir=tmp_path)
     assert rec["verdict"] == verdict, rec
+
+
+# ---------------------------------------------------------------------------
+# NERE-3479: Nested WITH lexical scope stack & pandas.read_sql_table governance
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("sql", "expected_prefix", "expected_tables", "expected_fields"),
+    [
+        pytest.param(
+            "WITH t AS (SELECT close FROM market_bars_1d), "
+            "u AS (WITH t AS (SELECT 1 AS x) SELECT x FROM t) "
+            "SELECT x FROM u",
+            "", [], {},
+            id="nere3479_fc1_nested_shadow_native",
+        ),
+        pytest.param(
+            "WITH t AS (SELECT close FROM market_bars_1d), "
+            "u AS (WITH t AS (SELECT 1 AS x) SELECT x FROM t) "
+            "SELECT t.close, u.x FROM t JOIN u ON 1=1",
+            "", [], {},
+            id="nere3479_fc2_pop_restores_outer_cte",
+        ),
+        pytest.param(
+            "WITH t AS (SELECT close FROM market_bars_1d), "
+            "u AS (WITH t AS (SELECT 1 AS x) SELECT close FROM t) "
+            "SELECT close FROM u",
+            "[missing_data]", [], {"t": ["close"]},
+            id="nere3479_fc3_inner_shadow_missing_col_blocked",
+        ),
+        pytest.param(
+            "WITH u AS (WITH inner_cte AS (SELECT close FROM market_bars_1d) SELECT close FROM inner_cte) "
+            "SELECT close FROM inner_cte",
+            "[missing_data]", ["main.inner_cte"], {},
+            id="nere3479_fc4_outer_cannot_see_inner_cte",
+        ),
+        pytest.param(
+            "SELECT x FROM (WITH s AS (SELECT close AS x FROM market_bars_1d) SELECT x FROM s) sub",
+            "", [], {},
+            id="nere3479_fc5_derived_table_with_native",
+        ),
+        pytest.param(
+            "SELECT x FROM (WITH s AS (SELECT missing_col AS x FROM market_bars_1d) SELECT x FROM s) sub",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]},
+            id="nere3479_fc5_derived_table_with_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT y FROM (WITH s AS (SELECT close AS x FROM market_bars_1d) SELECT x FROM s) sub",
+            "[missing_data]", [], {"__subq_0": ["y"]},
+            id="nere3479_derived_table_outer_missing_col_blocked",
+        ),
+        pytest.param(
+            "WITH a AS (SELECT close FROM market_bars_1d), "
+            "b AS (WITH a AS (WITH a AS (SELECT 1 AS z) SELECT z FROM a) SELECT z FROM a) "
+            "SELECT a.close, b.z FROM a JOIN b ON 1=1",
+            "", [], {},
+            id="nere3479_three_level_nested_shadow_restores_outer",
+        ),
+        pytest.param(
+            "WITH t AS (SELECT close FROM market_bars_1d) "
+            "SELECT (WITH t AS (SELECT 1 AS x) SELECT x FROM t) AS y, close FROM t",
+            "", [], {},
+            id="nere3479_scalar_subquery_nested_with_isolated",
+        ),
+        pytest.param(
+            "WITH t AS (SELECT close FROM market_bars_1d) "
+            "SELECT (WITH t AS (SELECT 1 AS x) SELECT close FROM t) AS y, pe_ratio FROM equity_valuation_1d",
+            "[missing_data]", [], {"t": ["close"]},
+            id="nere3479_scalar_subquery_nested_with_shadow_blocks_missing",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d "
+            "WHERE instrument_id IN (WITH s AS (SELECT instrument_id FROM equity_valuation_1d) SELECT instrument_id FROM s)",
+            "", [], {},
+            id="nere3479_where_in_nested_with_native",
+        ),
+        pytest.param(
+            "SELECT b.close, d.x FROM market_bars_1d b "
+            "JOIN (WITH s AS (SELECT instrument_id, pe_ratio AS x FROM equity_valuation_1d) "
+            "SELECT instrument_id, x FROM s) d ON b.instrument_id = d.instrument_id",
+            "", [], {},
+            id="nere3479_join_derived_table_with_native",
+        ),
+        pytest.param(
+            "WITH u AS (WITH t AS (SELECT 1 AS x) SELECT x FROM t",
+            "[dynamic_unresolved]", [], {},
+            id="nere3479_unclosed_nested_with_fail_closed",
+        ),
+        pytest.param(
+            "SELECT * FROM (SELECT 1) sub",
+            "[dynamic_unresolved]", [], {},
+            id="nere3479_unresolved_derived_projection_fail_closed",
+        ),
+        pytest.param(
+            "WITH a AS (SELECT close FROM market_bars_1d) SELECT close FROM a; SELECT close FROM a",
+            "[missing_data]", ["main.a"], {},
+            id="nere3479_semicolon_resets_cte_scope",
+        ),
+        pytest.param(
+            "WITH t AS (SELECT close FROM market_bars_1d), t AS (SELECT 1 AS x) SELECT x FROM t",
+            "[dynamic_unresolved]", [], {},
+            id="nere3479_duplicate_cte_same_with_fail_closed",
+        ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b WHERE EXISTS "
+            "(SELECT 1 FROM equity_valuation_1d v WHERE v.instrument_id = b.missing_col)",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]},
+            id="nere3479_r1_p1_1_correlated_where_checks_outer_column",
+        ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b WHERE EXISTS "
+            "(SELECT 1 FROM equity_valuation_1d v WHERE v.instrument_id = b.instrument_id)",
+            "", [], {},
+            id="nere3479_r1_p1_1_correlated_where_valid_outer_column",
+        ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b WHERE EXISTS "
+            "(SELECT 1 FROM equity_valuation_1d b WHERE b.pe_ratio > 0)",
+            "", [], {},
+            id="nere3479_r1_p1_1_correlated_inner_alias_shadows_outer",
+        ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b WHERE EXISTS "
+            "(SELECT 1 FROM equity_valuation_1d b WHERE b.missing_col > 0)",
+            "[missing_data]", [], {"main.equity_valuation_1d": ["missing_col"]},
+            id="nere3479_r1_p1_1_correlated_inner_alias_missing_col",
+        ),
+        pytest.param(
+            "SELECT (SELECT v.pe_ratio FROM equity_valuation_1d v WHERE v.instrument_id = b.missing_col LIMIT 1) "
+            "FROM market_bars_1d b",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]},
+            id="nere3479_r1_p1_1_correlated_scalar_select_checks_outer_column",
+        ),
+        pytest.param(
+            "WITH __subq_0 AS (SELECT close FROM market_bars_1d) "
+            "SELECT t.close, d.x FROM __subq_0 t JOIN (SELECT 1 AS x) d ON 1=1",
+            "", [], {},
+            id="nere3479_r1_p1_2_derived_table_preserves_user_cte",
+        ),
+        pytest.param(
+            "SELECT b.close FROM market_bars_1d b JOIN equity_valuation_1d v "
+            "ON b.instrument_id = v.instrument_id, nonexistent_table n",
+            "[missing_data]", ["main.nonexistent_table"], {},
+            id="nere3479_r1_p1_3_comma_after_join_on_checks_next_table",
+        ),
+        pytest.param(
+            "SELECT b.close, d.x FROM market_bars_1d b JOIN equity_valuation_1d v "
+            "ON b.instrument_id = v.instrument_id, (SELECT 1 AS x) d",
+            "", [], {},
+            id="nere3479_r1_p1_3_comma_after_join_on_allows_derived_table",
+        ),
+        pytest.param(
+            "SELECT a.close FROM market_bars_1d a "
+            "JOIN market_bars_1d b ON a.instrument_id = b.instrument_id "
+            "WHERE EXISTS (SELECT 1 FROM equity_valuation_1d v WHERE close > 0)",
+            "[dynamic_unresolved]", [], {},
+            id="nere3479_r2_p1_correlated_bare_col_ambiguous_outer_self_join",
+        ),
+        pytest.param(
+            "SELECT a.close FROM market_bars_1d a "
+            "JOIN market_bars_1d b ON a.instrument_id = b.instrument_id "
+            "WHERE EXISTS (SELECT 1 FROM equity_valuation_1d v WHERE a.close > 0)",
+            "", [], {},
+            id="nere3479_r2_p1_correlated_qualified_col_outer_self_join_native",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d UNION ALL SELECT close FROM market_bars_1d",
+            "", [], {},
+            id="nere3479_r3_p1_union_all_same_table_bare_col_native",
+        ),
+        pytest.param(
+            "SELECT instrument_id FROM market_bars_1d a JOIN market_bars_1d b USING (instrument_id)",
+            "", [], {},
+            id="nere3479_r3_p1_self_join_using_bare_col_native",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d a JOIN market_bars_1d b USING (instrument_id)",
+            "[dynamic_unresolved]", [], {},
+            id="nere3479_r3_p1_self_join_using_non_using_bare_col_ambiguous",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d UNION ALL SELECT missing_col FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]},
+            id="nere3479_r3_p1_union_all_branch_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d UNION ALL ",
+            "[dynamic_unresolved]", [], {},
+            id="nere3479_r3_p1_dangling_union_all_fail_closed",
+        ),
+    ],
+)
+def test_nested_with_lexical_scope_and_duckdb_parity(
+    tmp_path: Path,
+    sql: str,
+    expected_prefix: str,
+    expected_tables: list[str],
+    expected_fields: dict[str, list[str]],
+) -> None:
+    """NERE-3479 I5 parity: nested WITH & derived table lexical scoping matches DuckDB execution."""
+    import duckdb
+
+    with duckdb.connect(":memory:") as db:
+        db.execute("CREATE TABLE market_bars_1d AS SELECT '000001.XSHE' AS instrument_id, 10.0 AS close")
+        db.execute("CREATE TABLE equity_valuation_1d AS SELECT '000001.XSHE' AS instrument_id, 15.0 AS pe_ratio")
+        if not expected_prefix:
+            assert db.execute(sql).fetchall() is not None
+        elif expected_prefix == "[missing_data]":
+            with pytest.raises(duckdb.Error):
+                db.execute(sql).fetchall()
+        elif "WHERE close > 0" in sql or "SELECT close FROM market_bars_1d a JOIN market_bars_1d b USING" in sql:
+            with pytest.raises(duckdb.BinderException, match="(?i)ambiguous"):
+                db.execute(sql).fetchall()
+
+    p = tmp_path / "nested_with_factor.py"
+    p.write_text(
+        f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None
+    assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
+    assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
+    assert rec["missing_tables"] == expected_tables
+    assert rec["missing_fields"] == expected_fields
+
+
+@pytest.mark.parametrize(
+    ("imports", "call", "expected_prefix"),
+    [
+        pytest.param(
+            "import pandas as pd",
+            "pd.read_sql_table('market_bars_1d', self.conn)",
+            "[missing_impl]",
+            id="nere3479_fc6_pd_read_sql_table_existing",
+        ),
+        pytest.param(
+            "import pandas as pd",
+            "pd.read_sql_table('nonexistent_table', self.conn)",
+            "[missing_impl]",
+            id="nere3479_fc6_pd_read_sql_table_nonexistent",
+        ),
+        pytest.param(
+            "from pandas import read_sql_table",
+            "read_sql_table('market_bars_1d', self.conn)",
+            "[missing_impl]",
+            id="nere3479_fc6_from_pandas_import",
+        ),
+        pytest.param(
+            "from pandas import read_sql_table as load_tbl",
+            "load_tbl('nonexistent_table', con=self.conn)",
+            "[missing_impl]",
+            id="nere3479_fc6_aliased_import",
+        ),
+        pytest.param(
+            "import pandas.io.sql",
+            "pandas.io.sql.read_sql_table('market_bars_1d', self.conn)",
+            "[missing_impl]",
+            id="nere3479_fc6_pandas_io_sql_qualified",
+        ),
+        pytest.param(
+            "from unknown import read_sql_table",
+            "read_sql_table('market_bars_1d', self.conn)",
+            "[dynamic_unresolved]",
+            id="nere3479_fc6_unknown_module_read_sql_table_unresolved",
+        ),
+    ],
+)
+def test_pandas_read_sql_table_explicit_missing_impl(
+    tmp_path: Path, imports: str, call: str, expected_prefix: str,
+) -> None:
+    """NERE-3479 FC6: pandas.read_sql_table is explicitly rejected as missing_impl with zero false negatives."""
+    p = tmp_path / "read_sql_table_factor.py"
+    p.write_text(
+        f"{imports}\nclass F(FactorBase):\n    def load(self):\n        return {call}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None
+    assert rec["verdict"] == "blocked", rec
+    assert rec["reason"].startswith(expected_prefix), rec["reason"]
+    assert rec["missing_tables"] == []
+    assert rec["missing_fields"] == {}
+    if expected_prefix == "[missing_impl]":
+        assert "pandas.read_sql_table" in rec["reason"]
+        assert not any(e["category"] == "dynamic_unresolved" for e in rec["evidence"])
+
+
+def test_pandas_read_sql_table_runtime_parity_on_native_duckdb() -> None:
+    """NERE-3479 I5 parity: native DuckDB connection rejects pandas.read_sql_table at runtime."""
+    import duckdb
+    import pandas as pd
+
+    with duckdb.connect(":memory:") as db:
+        db.execute("CREATE TABLE market_bars_1d AS SELECT '000001.XSHE' AS instrument_id, 10.0 AS close")
+        with pytest.raises(NotImplementedError):
+            pd.read_sql_table("market_bars_1d", db)
