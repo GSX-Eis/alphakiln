@@ -179,9 +179,9 @@ def test_joinquant_bundle_matches_stage6_sha256(tmp_path, monkeypatch):
     # NERE-3277 (654ee5b): changes the S6a digest (b92ab9ef... -> b1831c84...) solely through
     # targets/jq_cloud/_build/assembler.py:14 banner update
     # (scripts/build_jq_strategy.py -> targets.jq_cloud.build_strategy).
-    # NERE-3550: changes the S6a digest (b1831c84... -> 611c9db5...) solely through inlined
-    # utils/strategy_kernel.py (_sanitize_nonfinite in preprocess_series and bin_series).
-    assert sha256(artifact).hexdigest() == "611c9db5d8415fda99f78b49038810d76959c6955ad73fd7ade291bafabda30b"
+    # NERE-3550: changes the S6a digest (b1831c84... -> e178d643...) solely through inlined
+    # utils/strategy_kernel.py (_sanitize_nonfinite and _cast_float64_if_narrow in preprocess_series and bin_series).
+    assert sha256(artifact).hexdigest() == "e178d643908dd650be94be70b68d8de45bd98e2bcb6e129469700954f33ff127"
 
 
 def test_daily_adapter_has_no_alphalens_import():

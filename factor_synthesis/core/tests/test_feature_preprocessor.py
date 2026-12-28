@@ -398,18 +398,30 @@ def test_standardize_mixed_dtype_nat_fill():
     np.testing.assert_allclose(got.to_numpy(dtype=float), ref.to_numpy(dtype=float), atol=1e-10, rtol=1e-9)
 
 
+@pytest.mark.parametrize("missing_val", [np.inf, np.nan], ids=["pos_inf", "nan"])
 @pytest.mark.parametrize("dtype", ["float64", "float32", "Float32", "Float64", "object"])
-def test_nere3550_ce1_standardize_inf_matches_nan_and_fills_zero(dtype):
-    """CE-1 (I4/I5): cross_sectional_standardize treats +/-inf as NaN and fills missing with 0.0."""
+def test_nere3550_ce1_standardize_inf_matches_nan_and_fills_zero(dtype, missing_val):
+    """CE-1 (I4/I5): cross_sectional_standardize treats +/-inf as NaN, fills missing with 0.0, and keeps numeric output dtype."""
     d = pd.Timestamp("2025-01-02")
     idx = pd.MultiIndex.from_product([[d], ["S0", "S1", "S2", "S3", "S4"]], names=["date", "stock_code"])
-    raw_inf = pd.DataFrame({"f": pd.Series([1.0, 2.0, 3.0, 4.0, np.inf], index=idx, dtype=dtype)})
-    raw_nan = pd.DataFrame({"f": pd.Series([1.0, 2.0, 3.0, 4.0, np.nan], index=idx, dtype=dtype)})
-    got = cross_sectional_standardize(raw_inf)["f"].to_numpy(dtype=float)
-    ref = cross_sectional_standardize(raw_nan)["f"].to_numpy(dtype=float)
-    assert np.isfinite(got).all()
-    assert got[-1] == 0.0
-    np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-6)
+    raw_in = pd.DataFrame({"f": pd.Series([1.0, 2.0, 3.0, 4.0, missing_val], index=idx, dtype=dtype)})
+    raw_nan64 = pd.DataFrame({"f": pd.Series([1.0, 2.0, 3.0, 4.0, np.nan], index=idx, dtype="float64")})
+    got_s = cross_sectional_standardize(raw_in)["f"]
+    ref64 = cross_sectional_standardize(raw_nan64)["f"].to_numpy(dtype=np.float64)
+
+    expected_dtype = np.dtype("float64") if dtype == "object" else pd.Series(dtype=dtype).dtype
+    assert got_s.dtype == expected_dtype
+    if dtype in ("float64", "float32", "object"):
+        got_arr = got_s.to_numpy()
+        assert np.isfinite(got_arr).all()
+    else:
+        got_arr = got_s.to_numpy(dtype=np.float32 if dtype == "Float32" else np.float64)
+        assert np.isfinite(got_arr).all()
+    assert got_arr[-1] == 0.0
+    if dtype in ("float32", "Float32"):
+        np.testing.assert_array_equal(got_arr.astype(np.float32), ref64.astype(np.float32))
+    else:
+        np.testing.assert_array_equal(got_arr, ref64)
 
 
 @pytest.fixture(scope="module")
@@ -467,31 +479,31 @@ def test_nere3550_ce2_ce3_four_way_i5_parity_with_inf(vec, mode, _nere3550_backe
     s_inf = pd.Series(arr_inf, index=stocks, name="f")
     s_nan = pd.Series(arr_nan, index=stocks, name="f")
     if mode == "binning":
-        sk_true = bin_series(s_inf, 5).to_numpy(dtype=float)
-        sk_ref = bin_series(s_nan, 5).to_numpy(dtype=float)
-        sk_sig = preprocess_signal_series(s_inf, "binning", cfg).to_numpy(dtype=float)
-        np.testing.assert_allclose(sk_sig, sk_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+        sk_true = bin_series(s_inf, 5).to_numpy(dtype=np.float64)
+        sk_ref = bin_series(s_nan, 5).to_numpy(dtype=np.float64)
+        sk_sig = preprocess_signal_series(s_inf, "binning", cfg).to_numpy(dtype=np.float64)
+        np.testing.assert_array_equal(sk_sig, sk_ref)
     else:
-        sk_true = preprocess_series(s_inf, mode, 0.025, min_samples=2, zero_degenerate=True).to_numpy(dtype=float)
-        sk_false = preprocess_series(s_inf, mode, 0.025, min_samples=2, zero_degenerate=False).to_numpy(dtype=float)
-        sk_ref = preprocess_series(s_nan, mode, 0.025, min_samples=2, zero_degenerate=True).to_numpy(dtype=float)
-        np.testing.assert_allclose(sk_false, sk_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+        sk_true = preprocess_series(s_inf, mode, 0.025, min_samples=2, zero_degenerate=True).to_numpy(dtype=np.float64)
+        sk_false = preprocess_series(s_inf, mode, 0.025, min_samples=2, zero_degenerate=False).to_numpy(dtype=np.float64)
+        sk_ref = preprocess_series(s_nan, mode, 0.025, min_samples=2, zero_degenerate=True).to_numpy(dtype=np.float64)
+        np.testing.assert_array_equal(sk_false, sk_ref)
 
     assert not np.isinf(sk_true).any()
     assert np.isnan(sk_true[~np.isfinite(arr_inf)]).all()
     assert np.isfinite(sk_true[np.isfinite(arr_inf)]).all()
-    np.testing.assert_allclose(sk_true, sk_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_array_equal(sk_true, sk_ref)
 
     # 2. vectorized_scoring.preprocess_cs_matrix
     vs_out = preprocess_cs_matrix(arr_inf[:, None], ["f"], cfg, default_method=mode)[:, 0]
-    np.testing.assert_allclose(vs_out, sk_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_array_equal(vs_out, sk_ref)
     # Also cross-check preprocess_cross_section_series
-    pcs_out = preprocess_cross_section_series(s_inf, mode, cfg).to_numpy(dtype=float)
-    np.testing.assert_allclose(pcs_out, sk_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+    pcs_out = preprocess_cross_section_series(s_inf, mode, cfg).to_numpy(dtype=np.float64)
+    np.testing.assert_array_equal(pcs_out, sk_ref)
 
     # 3. feature_preprocessor (f64 + f32 + Float32) for native methods
     if mode in ("zscore", "winsorize_zscore", "binning"):
-        for dt, tol in [("float64", 1e-12), ("float32", 1e-5), ("Float32", 1e-5)]:
+        for dt in ("float64", "float32", "Float32"):
             df_in = pd.DataFrame({"f": pd.Series(arr_inf, index=idx, dtype=dt)})
             if mode == "zscore":
                 fp_out = cross_sectional_zscore(df_in, percentile=0.025, min_samples=2)["f"]
@@ -499,9 +511,15 @@ def test_nere3550_ce2_ce3_four_way_i5_parity_with_inf(vec, mode, _nere3550_backe
                 fp_out = cross_sectional_winsorize_zscore(df_in, percentile=0.025, min_samples=2)["f"]
             else:
                 fp_out = cross_sectional_binning(df_in, n_bins=5, min_samples=2)["f"]
-            fp_arr = fp_out.to_numpy(dtype=float, na_value=np.nan)
-            assert not np.isinf(fp_arr).any()
-            np.testing.assert_allclose(fp_arr, sk_ref, rtol=tol, atol=tol, equal_nan=True)
+            if mode in ("zscore", "winsorize_zscore") and dt in ("float32", "Float32"):
+                assert fp_out.dtype == df_in["f"].dtype
+                fp_arr = fp_out.to_numpy(dtype=np.float32, na_value=np.nan)
+                assert not np.isinf(fp_arr).any()
+                np.testing.assert_array_equal(fp_arr, sk_ref.astype(np.float32))
+            else:
+                fp_arr = fp_out.to_numpy(dtype=np.float64, na_value=np.nan)
+                assert not np.isinf(fp_arr).any()
+                np.testing.assert_array_equal(fp_arr, sk_ref)
             if mode == "binning":
                 fin_vals = fp_arr[np.isfinite(arr_inf)]
                 assert (fin_vals >= 0.0).all() and (fin_vals <= 1.0).all()
@@ -509,11 +527,18 @@ def test_nere3550_ce2_ce3_four_way_i5_parity_with_inf(vec, mode, _nere3550_backe
     # 4. Qlib PerFactorPreprocessor (f64 + f32 + Float32) for qlib modes
     if mode in ("raw_zscore", "residual_zscore", "rank", "rank_zscore", "gauss_rank"):
         proc = PerFactorPreprocessor({"ALL": mode})
-        for dt, tol in [("float64", 1e-12), ("float32", 1e-5), ("Float32", 1e-5)]:
+        for dt in ("float64", "float32", "Float32"):
             q_df = pd.DataFrame({"f": pd.Series(arr_inf, index=q_idx, dtype=dt)})
-            q_arr = proc(q_df)["f"].to_numpy(dtype=float, na_value=np.nan)
-            assert not np.isinf(q_arr).any()
-            np.testing.assert_allclose(q_arr, sk_ref, rtol=tol, atol=tol, equal_nan=True)
+            q_out = proc(q_df)["f"]
+            if mode in ("raw_zscore", "residual_zscore") and dt in ("float32", "Float32"):
+                assert q_out.dtype == q_df["f"].dtype
+                q_arr = q_out.to_numpy(dtype=np.float32, na_value=np.nan)
+                assert not np.isinf(q_arr).any()
+                np.testing.assert_array_equal(q_arr, sk_ref.astype(np.float32))
+            else:
+                q_arr = q_out.to_numpy(dtype=np.float64, na_value=np.nan)
+                assert not np.isinf(q_arr).any()
+                np.testing.assert_array_equal(q_arr, sk_ref)
 
 
 @pytest.mark.parametrize("case_name,vec", [

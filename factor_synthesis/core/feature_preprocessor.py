@@ -19,6 +19,7 @@ Updated: 2026-02-11 - Added cross_sectional_zscore (winsorize + zscore)
 from utils.strategy_kernel import (
     DEFAULT_TS_MAX_STALENESS,
     TIME_SERIES_METHODS,
+    _cast_float64_if_narrow,
     _sanitize_nonfinite,
     preprocess_series,
     resolve_ts_max_staleness,
@@ -277,6 +278,11 @@ def _winsorize_zscore_f64(df: pd.DataFrame, percentile: float, min_samples: int)
     return _run_sorted_date_kernel(df, _kernel)
 
 
+def _fillna_zero_compat(s: pd.Series) -> pd.Series:
+    out = s.where(s.notna(), 0.0)
+    return out.infer_objects(copy=False) if out.dtype == object else out
+
+
 def _dispatch_native(
     data: _PandasObj, f64_fn, compat_fn, *, date_level: Union[str, int] = "date", fillna_zero: bool = False
 ) -> _PandasObj:
@@ -291,7 +297,7 @@ def _dispatch_native(
         parts = {c: f64_out[c] for f64_out in ([f64_fn(plain[f64_cols])] if f64_cols else []) for c in f64_cols}
         for c in compat_cols:
             col_out = plain[c].groupby(level=date_level, sort=False).transform(compat_fn)
-            parts[c] = col_out.where(col_out.notna(), 0.0) if fillna_zero else col_out
+            parts[c] = _fillna_zero_compat(col_out) if fillna_zero else col_out
         return restore_pandas_attrs(pd.DataFrame({c: parts[c] for c in plain.columns}, index=plain.index), orig_attrs)
     if plain.dtype == np.float64:
         col_name = plain.name if plain.name is not None else "__val__"
@@ -299,13 +305,15 @@ def _dispatch_native(
         out_s.name = plain.name
         return restore_pandas_attrs(out_s, orig_attrs)
     out_compat = plain.groupby(level=date_level, sort=False).transform(compat_fn)
-    return restore_pandas_attrs(out_compat.where(out_compat.notna(), 0.0) if fillna_zero else out_compat, orig_attrs)
+    return restore_pandas_attrs(_fillna_zero_compat(out_compat) if fillna_zero else out_compat, orig_attrs)
 
 
 def _std_compat(s: pd.Series) -> pd.Series:
     s = _sanitize_nonfinite(s)
+    s, restore_dtype = _cast_float64_if_narrow(s)
     diff, std = s - s.mean(), s.std()
-    return diff / std if pd.notna(std) and std > 1e-8 else diff
+    out = diff / std if pd.notna(std) and std > 1e-8 else diff
+    return out.astype(restore_dtype) if restore_dtype is not None else out
 
 
 def cross_sectional_standardize(df: pd.DataFrame) -> pd.DataFrame:
