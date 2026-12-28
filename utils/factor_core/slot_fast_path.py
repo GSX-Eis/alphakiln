@@ -61,6 +61,7 @@ def run_vectorized_bar_slot(
 ) -> pd.DataFrame:
     """Single-read causal vectorized fast path for immutable Bar slots."""
     from utils.contracts.factor_bridge import bar_factor_frame
+    from utils.factor_core.bar_bridge import mask_bar_grid_out_of_pool
 
     if targets.empty:
         if remember:
@@ -76,15 +77,14 @@ def run_vectorized_bar_slot(
     remember_market_bars(self, full_bars, full_grid, calendars)
 
     pool_mask = pool_mask_fn(self, full_grid) if self.use_dynamic_pool else None
-    calculation_grid = (
-        full_grid if pool_mask is None or self.dynamic_pool_mode == "factor" else full_grid.loc[pool_mask]
-    )
+    mask_input = pool_mask is not None and self.dynamic_pool_mode != "factor"
+    calculation_grid = mask_bar_grid_out_of_pool(full_grid, pool_mask) if mask_input else full_grid
     self.last_raw_data = calculation_grid
     declared = capture_factor_inputs(self)
     expected = full_grid[_BAR_KEYS]
     raw_values = (
         expected.iloc[:0].assign(factor_value=pd.Series(dtype=float))
-        if calculation_grid.empty
+        if (calculation_grid.empty or (mask_input and not pool_mask.any()))
         else bar_factor_frame(self.calculate_factor(calculation_grid))
     )
     checked = raw_values.merge(expected, on=_BAR_KEYS, how="left", indicator=True)
@@ -123,10 +123,11 @@ def run_incremental_bar_slot(
     input_sha256 = frame_digest(full_grid) if getattr(self.slot, "slot_data_fingerprint", None) in (None, slot_market_db_identity(self.slot)) else None
     remember_market_bars(self, full_bars, full_grid, calendars)
 
+    from utils.factor_core.bar_bridge import mask_bar_grid_out_of_pool
+
     pool_mask = pool_mask_fn(self, full_grid) if self.use_dynamic_pool else None
-    calculation_grid = (
-        full_grid if pool_mask is None or self.dynamic_pool_mode == "factor" else full_grid.loc[pool_mask]
-    )
+    mask_input = pool_mask is not None and self.dynamic_pool_mode != "factor"
+    calculation_grid = mask_bar_grid_out_of_pool(full_grid, pool_mask) if mask_input else full_grid
     self.last_raw_data = calculation_grid
     declared = capture_factor_inputs(self)
     expected = full_grid[_BAR_KEYS]
@@ -141,7 +142,7 @@ def run_incremental_bar_slot(
         state = self.init_incremental_state()
         step_fn = self.step_incremental
 
-    if calculation_grid.empty:
+    if calculation_grid.empty or (mask_input and not pool_mask.any()):
         values = expected.assign(factor_value=np.nan)
     else:
         with_avail = calculation_grid.merge(

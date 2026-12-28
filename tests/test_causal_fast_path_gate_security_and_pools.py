@@ -1561,48 +1561,128 @@ def test_causal_gate_checks_value_used_on_reentry(
     assert json.loads(proc.stdout)["metrics"]["causal_gate"]["failure_reason"] == "lookahead_truncation_mismatch"
 
 
-@pytest.mark.parametrize("mode", ["factor", "both"])
-def test_pool_exit_preserves_section_and_calendar(mode: str) -> None:
-    """P1-1 (NERE-3481 R1 · I4): out-of-pool exit isolates cross-section without stitching rolling calendar slots."""
-    from types import SimpleNamespace
-    from backtest_and_analysis.evaluation.causal_gate import _eval_bar_grid_factor_frame
-    from utils.contracts.factor_bridge import bar_factor_frame, session_rolling
-
-    days = pd.date_range("2026-01-05", periods=4, tz="UTC")
-    grid = pd.DataFrame(dict(
-        timestamp_utc=days.repeat(2),
-        session_id=days.strftime("%Y-%m-%d").repeat(2),
-        instrument_id=["A", "B"] * 4,
-        close=[10, 1, 20, 1, 90, 1, 40, 1],
-        observed=True,
-    ))
-
-    def calculate(data: pd.DataFrame) -> pd.DataFrame:
-        if mode == "factor":
-            denominator = data.groupby("session_id").close.transform("mean")
-        else:
-            denominator = session_rolling(data, "close", 3, min_periods=3, within_session=False)
-        return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / denominator)
-
-    factor = SimpleNamespace(
-        use_dynamic_pool=True,
-        dynamic_pool_mode=mode,
-        stock_pools_by_period={"2026-01-05": ["A", "B"], "2026-01-07": ["B"], "2026-01-08": ["A", "B"]},
-        get_stock_pool_for_date=lambda day: ["B"] if day == "2026-01-07" else ["A", "B"],
-        calculate_factor=calculate,
+@pytest.mark.parametrize("slot_kind", ["pit", "raw"])
+def test_future_entrant_cannot_change_materialized_prefix(
+    tmp_path: Path,
+    _native_bar_pool_mini_db: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    slot_kind: str,
+) -> None:
+    """P0 (NERE-3481 R2 · I1): future period entrant must not alter past materialized cross-sectional values."""
+    db, pit, raw = _native_bar_pool_mini_db
+    slot = pit if slot_kind == "pit" else raw
+    source = tmp_path / f"cs_pool_{slot_kind}.py"
+    source.write_text(
+        "from utils.factor_base import FactorBase\n"
+        "class CsPool(FactorBase):\n"
+        "    DATA_FREQUENCY = OUTPUT_FREQUENCY = '1d'\n"
+        "    CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0\n"
+        "    def calculate_factor(self, data):\n"
+        "        mean = data.groupby('timestamp_utc').close.transform('mean')\n"
+        "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=data.close / mean)\n",
+        encoding="utf-8",
     )
-    values = _eval_bar_grid_factor_frame(factor, grid, bar_factor_frame=bar_factor_frame)
-    result = values.set_index(["timestamp_utc", "instrument_id"]).factor_value
-    if mode == "factor":
-        assert result.loc[days[2], "B"] == pytest.approx(1.0)
-    else:
-        assert pd.isna(result.loc[days[3], "A"]) or result.loc[days[3], "A"] == pytest.approx(40 / 50)
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+    pools = {"2026-01-05": [a, b], "2026-01-12": [b, c]}
+    proc = _run_cli_inprocess(
+        capsys, monkeypatch, "verify-factor-causality",
+        "--factor", str(source), "--slot", str(slot), "--slot-db", str(db),
+        "--period-pools-json", json.dumps(pools), "--analysis-mode", "cross_sectional",
+        "--start-date", "2026-01-05", "--end-date", "2026-01-16", "--no-cache",
+        "--n-truncations", "3", "--n-pit-samples", "2", "--seed", "12",
+        "--output-root", str(tmp_path / "out"),
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+@pytest.mark.parametrize("mode", ["factor", "both"])
+def test_native_pool_exit_and_reentry(
+    tmp_path: Path,
+    _native_bar_pool_mini_db: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    slot_kind: str,
+    mode: str,
+) -> None:
+    """P1-1 (NERE-3481 R2 · I4): real raw/pit paths preserve both-mode section+calendar and reject factor-mode cross-section leak."""
+    db, pit, raw = _native_bar_pool_mini_db
+    slot_path = raw if slot_kind == "raw" else pit
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2026-01-05": [a, b], "2026-01-08": [b], "2026-01-09": [a, b]}
+
+    if mode == "both":
+        class CsBoth(FactorBase):
+            DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+            CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                base = data.groupby("session_id").close.transform("mean")
+                return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / base)
+
+        class RollBoth(FactorBase):
+            DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+            CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                base = self.session_rolling(data, "close", 3, min_periods=3, within_session=False)
+                return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / base)
+
+        with duckdb.connect(str(db), read_only=True) as conn:
+            slot_obj = build_slot_from_config(slot_path, connection=conn)
+            f_cs = CsBoth(
+                None, "cs_both", "2026-01-05", "2026-01-13", use_dynamic_pool=True,
+                stock_pools_by_period=pools, dynamic_pool_mode="both", analysis_mode="cross_sectional",
+                slot=slot_obj,
+            )
+            f_roll = RollBoth(
+                None, "roll_both", "2026-01-05", "2026-01-13", use_dynamic_pool=True,
+                stock_pools_by_period=pools, dynamic_pool_mode="both", analysis_mode="cross_sectional",
+                slot=slot_obj,
+            )
+            try:
+                v_cs = f_cs.get_factor_values(force_recalculate=True)
+                day_cs = v_cs.index.tz_convert("Asia/Shanghai").strftime("%Y-%m-%d")
+                assert v_cs.loc[day_cs == "2026-01-08", b].iloc[0] == pytest.approx(1.0)
+                assert pd.isna(v_cs.loc[day_cs == "2026-01-08", a].iloc[0])
+
+                v_roll = f_roll.get_factor_values(force_recalculate=True)
+                day_r = v_roll.index.tz_convert("Asia/Shanghai").strftime("%Y-%m-%d")
+                assert pd.isna(v_roll.loc[day_r == "2026-01-09", a].iloc[0])
+                assert v_roll.loc[day_r == "2026-01-09", a].iloc[0] != pytest.approx(1.0324675324675325)
+            finally:
+                f_cs.close()
+                f_roll.close()
+        return
+
+    # mode == "factor": cross-sectional aggregation using out-of-pool rows must be rejected by causal gate.
+    cs_py = tmp_path / f"cs_factor_mode_{slot_kind}.py"
+    cs_py.write_text(
+        "from utils.factor_base import FactorBase\n"
+        "class CsFactorMode(FactorBase):\n"
+        "    DATA_FREQUENCY = OUTPUT_FREQUENCY = '1d'\n"
+        "    CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0\n"
+        "    def calculate_factor(self, data):\n"
+        "        base = data.groupby('session_id').close.transform('mean')\n"
+        "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=data.close / base)\n",
+        encoding="utf-8",
+    )
+    proc = _run_cli_inprocess(
+        capsys, monkeypatch, "verify-factor-causality",
+        "--factor", str(cs_py), "--slot", str(slot_path), "--slot-db", str(db),
+        "--period-pools-json", json.dumps(pools), "--analysis-mode", "cross_sectional",
+        "--start-date", "2026-01-05", "--end-date", "2026-01-13", "--no-cache",
+        "--n-truncations", "3", "--n-pit-samples", "2", "--seed", "12",
+        "--output-root", str(tmp_path / "out_cs_reject"),
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout)["metrics"]["causal_gate"]["failure_reason"] == "out_of_pool_section_contamination"
 
 
 @pytest.mark.parametrize("case", [
     "reentry_rolling_pit",
     "reentry_rolling_raw",
-    "cs_in_pool_factor_pass",
     "cs_in_pool_both_pass",
     "future_rebalance_shift_leak_reject",
     "cli_inline_and_conflict",
@@ -1683,9 +1763,8 @@ def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
                 fac.close()
         return
 
-    if case in ("cs_in_pool_factor_pass", "cs_in_pool_both_pass"):
-        mode_line = "        kwargs['dynamic_pool_mode'] = 'both'\n" if case == "cs_in_pool_both_pass" else ""
-        f_py = tmp_path / f"{case}.py"
+    if case == "cs_in_pool_both_pass":
+        f_py = tmp_path / "cs_in_pool_both_pass.py"
         f_py.write_text(
             "from utils.factor_base import FactorBase\n"
             "class CsPoolFactor(FactorBase):\n"
@@ -1693,7 +1772,7 @@ def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
             "    CAUSAL_VECTORIZED = True\n"
             "    WARMUP_SESSIONS = 0\n"
             "    def __init__(self, *args, **kwargs):\n"
-            f"{mode_line}"
+            "        kwargs['dynamic_pool_mode'] = 'both'\n"
             "        super().__init__(*args, **kwargs)\n"
             "    def calculate_factor(self, data):\n"
             "        cs_mean = data['close'].groupby(data['timestamp_utc']).transform('mean')\n"
@@ -1703,8 +1782,8 @@ def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
         proc = _run_cli_inprocess(
             capsys, monkeypatch,
             "verify-factor-causality", "--factor", str(f_py), "--slot", str(slot_pit),
-            "--slot-db", str(db), "--period-pools-json", json.dumps(rotate_pools),
-            "--start-date", "2026-01-05", "--end-date", "2026-01-16",
+            "--slot-db", str(db), "--period-pools-json", json.dumps(reentry_pools),
+            "--start-date", "2026-01-05", "--end-date", "2026-01-13",
             "--analysis-mode", "cross_sectional", "--no-cache",
             "--n-truncations", "3", "--n-pit-samples", "2", "--seed", "12",
             "--output-root", str(tmp_path / "out"),
@@ -1712,7 +1791,7 @@ def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
         payload = json.loads(proc.stdout)
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert payload["metrics"]["causal_gate"]["causal_passed"] is True
-        assert payload["metrics"]["period_pools_map_gate"] == rotate_pools
+        assert payload["metrics"]["period_pools_map_gate"] == reentry_pools
         return
 
     if case == "future_rebalance_shift_leak_reject":

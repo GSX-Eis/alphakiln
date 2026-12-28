@@ -1104,6 +1104,7 @@ def two_period_materialization(tmp_path_factory, two_period_context, warm_market
     )
 
 
+@pytest.mark.slow
 def test_dynamic_two_period_pool_end_to_end_binding(
     tmp_path, two_period_materialization, run_wrapper, monkeypatch, capsys,
 ):
