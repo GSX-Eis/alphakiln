@@ -936,3 +936,517 @@ def test_ashare_scale_invariant_vectorized_fast_path_matches_day_by_day_pit_repl
     replay_out = pd.concat(replay_rows, axis=0)
 
     _assert_panels_equal(vec_out, replay_out)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3561: BatchSharedBarContext & batch_materialize_bar_factors (C5-a..d)
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def _cn_eq_batch_shared_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
+    """Module-scoped native cn_equity_bars DB (1d + 5min) with cache_revision."""
+    from fixtures.native_cn_equity_mini import OPEN_DAYS, build_native_cn_equity_mini_db
+    from utils.data_revision import advance_revision
+
+    db_path = build_native_cn_equity_mini_db(
+        tmp_path_factory.mktemp("cn_eq_batch_shared") / "mini.duckdb",
+        include_5m=True,
+    )
+    with duckdb.connect(str(db_path)) as conn:
+        advance_revision(conn)
+    return db_path, [d.isoformat() for d in OPEN_DAYS]
+
+
+def _unlock_one_pass_for_test(factor: FactorBase) -> FactorBase:
+    """Attach a verified Scope-Bound one_pass credential matching build_causal_gate_scope."""
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+
+    scope = build_causal_gate_scope(factor)
+    assert scope is not None
+    factor._causal_gate_passed = True
+    factor._causal_gate_price_scale_invariant = True
+    factor._causal_gate_scope = scope
+    factor._causal_gate_unfiltered_union_verified = True
+    return factor
+
+
+class _SharedBarRatioFactor(FactorBase):
+    """Pure Bar scale-invariant factor parameterized by window & weight for batch parity tests."""
+
+    CAUSAL_VECTORIZED = True
+
+    def __init__(self, *args, window: int = 3, weight: float = 1.0, **kwargs):
+        self.window = window
+        self.weight = weight
+        super().__init__(*args, **kwargs)
+
+    def _get_cache_inputs(self) -> dict[str, object]:
+        return {"window": self.window, "weight": self.weight}
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        wide = data.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index()
+        ma = wide.rolling(self.window, min_periods=1).mean()
+        return (wide / ma - 1.0) * self.weight
+
+
+class _SharedBarMutatingFactor(FactorBase):
+    """Adversarial factor attempting column replacement, insertion, drop, and attrs poisoning."""
+
+    CAUSAL_VECTORIZED = True
+
+    def __init__(self, *args, probe_inplace_write: bool = False, **kwargs):
+        self.probe_inplace_write = probe_inplace_write
+        self.inplace_errors: list[str] = []
+        super().__init__(*args, **kwargs)
+
+    def _get_cache_inputs(self) -> dict[str, object]:
+        return {"probe_inplace_write": self.probe_inplace_write}
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        if self.probe_inplace_write:
+            for op in (
+                lambda: data["close"].to_numpy(copy=False).__setitem__(0, 999.0),
+                lambda: data["observed"].to_numpy(copy=False).__setitem__(0, False),
+                lambda: data["timestamp_utc"].array._ndarray.__setitem__(0, 0),
+            ):
+                try:
+                    op()
+                except ValueError as exc:
+                    self.inplace_errors.append(str(exc))
+        # Mutate the shallow shell and attrs aggressively (NERE-3529 P1-3 C5 counterexample).
+        orig_close = data["close"].copy()
+        data["close"] = 99.0
+        data["injected"] = 1.0
+        if "open" in data.columns:
+            data.drop(columns=["open"], inplace=True)
+        data.attrs["poison"] = "bad"
+        if isinstance(data.attrs.get("calendar_hash"), dict) and data.attrs["calendar_hash"]:
+            first_key = next(iter(data.attrs["calendar_hash"]))
+            data.attrs["calendar_hash"][first_key] = "CORRUPTED_HASH"
+        if isinstance(data.attrs.get("instrument_metadata"), list) and data.attrs["instrument_metadata"]:
+            data.attrs["instrument_metadata"][0]["currency"] = "POISON_CCY"
+        if isinstance(data.attrs.get("raw_coverage_by_instrument"), dict):
+            data.attrs["raw_coverage_by_instrument"].clear()
+        wide = pd.DataFrame(
+            {"timestamp_utc": data["timestamp_utc"], "instrument_id": data["instrument_id"], "v": orig_close}
+        ).pivot(index="timestamp_utc", columns="instrument_id", values="v").sort_index()
+        return wide / wide.rolling(2, min_periods=1).mean()
+
+
+class _SharedBarInspectingFactor(FactorBase):
+    """Records exact columns, close values, and attrs seen during calculate_factor."""
+
+    CAUSAL_VECTORIZED = True
+
+    def __init__(self, *args, **kwargs):
+        self.observed_columns: list[str] = []
+        self.observed_attrs: dict[str, object] = {}
+        self.observed_close: np.ndarray | None = None
+        super().__init__(*args, **kwargs)
+
+    def _get_cache_inputs(self) -> dict[str, object]:
+        return {}
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        self.observed_columns = list(data.columns)
+        self.observed_attrs = {
+            "has_poison": "poison" in data.attrs,
+            "calendar_hash": dict(data.attrs.get("calendar_hash", {})),
+            "currencies": [m.get("currency") for m in data.attrs.get("instrument_metadata", [])],
+            "coverage_keys": sorted(data.attrs.get("raw_coverage_by_instrument", {}).keys()),
+        }
+        self.observed_close = data["close"].to_numpy(copy=True)
+        wide = data.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index()
+        return wide / wide.rolling(2, min_periods=1).mean()
+
+
+def test_nere3561_c5a_readonly_arrays_block_inplace_write(_cn_eq_batch_shared_db: tuple[Path, list[str]]) -> None:
+    """C5-a: Shared backing arrays are read-only on both miss and hit; in-place writes raise ValueError."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core import bar_bridge
+    from utils.factor_core.batch_shared_bar_context import BatchSharedBarContext
+
+    db_path, days = _cn_eq_batch_shared_db
+    insts = ["000001.XSHE", "000002.XSHE"]
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn)
+        f1 = _SharedBarRatioFactor(
+            None, "ro_1", days[0], days[-1], stock_pool=insts,
+            slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        f2 = _SharedBarRatioFactor(
+            None, "ro_2", days[0], days[-1], stock_pool=insts,
+            slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        clock = f1._slot_clock()
+        max_cutoff = clock["signal_available_at"].max()
+
+        with BatchSharedBarContext(batch_size=4) as ctx:
+            bars1, grid1, cals1 = bar_bridge._read_slot_bars(f1, expected=clock, as_of=max_cutoff)
+            orig_close = grid1["close"].to_numpy(copy=True)
+            assert ctx.misses == 1 and ctx.hits == 0
+            assert not grid1["close"].to_numpy(copy=False).flags.writeable
+            assert not bars1["close"].to_numpy(copy=False).flags.writeable
+            assert not grid1["observed"].to_numpy(copy=False).flags.writeable
+            assert not grid1["timestamp_utc"].array._ndarray.flags.writeable
+
+            with pytest.raises(ValueError, match="read-only"):
+                grid1["close"].to_numpy(copy=False)[0] = 999.0
+            with pytest.raises(ValueError, match="read-only"):
+                grid1.loc[0, "close"] = 999.0
+            with pytest.raises(ValueError, match="read-only"):
+                bars1["close"].to_numpy(copy=False)[0] = 888.0
+            with pytest.raises(ValueError, match="read-only"):
+                grid1["timestamp_utc"].array._ndarray[0] = 0
+
+            # Mutate returned calendars dict; next checkout must still see pristine calendars.
+            cals1.clear()
+            bars2, grid2, cals2 = bar_bridge._read_slot_bars(f2, expected=clock, as_of=max_cutoff)
+            assert ctx.hits == 1 and ctx.misses == 1
+            assert np.shares_memory(grid1["close"].to_numpy(copy=False), grid2["close"].to_numpy(copy=False))
+            assert not grid2["close"].to_numpy(copy=False).flags.writeable
+            with pytest.raises(ValueError, match="read-only"):
+                grid2["close"].to_numpy(copy=False)[0] = 777.0
+            np.testing.assert_array_equal(grid2["close"].to_numpy(copy=True), orig_close)
+            assert set(cals2.keys()) == set(insts)
+        assert ctx.entries == 0
+
+
+def test_nere3561_c5b_shallow_shell_blocks_column_and_attrs_pollution(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+) -> None:
+    """C5-b (NERE-3529 P1-3): Column replacement, drop, and attrs poisoning never leak across factors."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    db_path, days = _cn_eq_batch_shared_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        # Baseline isolated run for reference inspection.
+        ref_inspector = _unlock_one_pass_for_test(_SharedBarInspectingFactor(
+            None, "ref_insp", days[0], days[-1], stock_pool=insts,
+            slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+        ))
+        ref_out = ref_inspector.get_factor_values()
+        assert ref_inspector.last_slot_execution_mode == "vectorized"
+
+        attacker = _unlock_one_pass_for_test(_SharedBarMutatingFactor(
+            None, "attacker", days[0], days[-1], stock_pool=insts,
+            slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+            probe_inplace_write=True,
+        ))
+        victim = _unlock_one_pass_for_test(_SharedBarInspectingFactor(
+            None, "victim", days[0], days[-1], stock_pool=insts,
+            slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+        ))
+
+        batch_res = batch_materialize_bar_factors([attacker, victim], batch_size=10)
+        assert attacker.last_slot_execution_mode == "vectorized"
+        assert victim.last_slot_execution_mode == "vectorized"
+        assert len(attacker.inplace_errors) == 3
+        assert all("read-only" in msg for msg in attacker.inplace_errors)
+        assert batch_res.stats["misses"] == 1
+        assert batch_res.stats["hits"] == 1
+        assert batch_res.stats["entries"] == 0
+
+        assert victim.observed_columns == ref_inspector.observed_columns
+        assert "injected" not in victim.observed_columns
+        assert "open" in victim.observed_columns
+        assert victim.observed_attrs == ref_inspector.observed_attrs
+        assert victim.observed_attrs["has_poison"] is False
+        assert "POISON_CCY" not in victim.observed_attrs["currencies"]
+        assert "CORRUPTED_HASH" not in victim.observed_attrs["calendar_hash"].values()
+        np.testing.assert_array_equal(victim.observed_close, ref_inspector.observed_close)
+        _assert_panels_equal(batch_res.results[1], ref_out)
+        _assert_panels_equal(batch_res.by_name["victim"], ref_out)
+
+
+@pytest.mark.parametrize(
+    "data_frequency,output_frequency,pool_mode,batch_size,use_unfiltered",
+    [
+        ("1d", "1d", "factor", 4, False),
+        ("1d", "1d", "factor", 2, False),
+        ("1d", "1d", "raw", 4, False),
+        ("1d", "1d", "both", 2, False),
+        ("1d", "1d", "factor", 4, True),
+        ("5min", "1d", "factor", 4, False),
+        ("5min", "5min", "raw", 2, False),
+    ],
+)
+def test_nere3561_c5c_batch_shared_matches_single_factor_oracle(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    data_frequency: str,
+    output_frequency: str,
+    pool_mode: str,
+    batch_size: int,
+    use_unfiltered: bool,
+) -> None:
+    """C5-c (I1/I4/I5): K=4 batch materialization reads bar_feed once/batch and matches solo runs bit-for-bit."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    db_path, days = _cn_eq_batch_shared_db
+    # Construct dynamic pool with exit + re-entry (I4): 000002.XSHE drops out in middle period then re-enters.
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[3]: ["000001.XSHE", "600000.XSHG"],
+        days[6]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+    }
+    use_days = (days[0], days[-1]) if data_frequency == "1d" else (days[0], days[4])
+    specs = [(2, 1.0), (3, -0.5), (4, 2.0), (5, 0.25)]
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency=data_frequency)
+
+        def _make_factors(prefix: str) -> list[FactorBase]:
+            out = []
+            for idx, (win, wt) in enumerate(specs):
+                f = _SharedBarRatioFactor(
+                    None, f"{prefix}_{idx}", use_days[0], use_days[1],
+                    stock_pool=insts,
+                    use_dynamic_pool=True,
+                    dynamic_pool_mode=pool_mode,
+                    stock_pools_by_period=pools,
+                    slot=slot,
+                    data_frequency=data_frequency,
+                    output_frequency=output_frequency,
+                    analysis_mode="cross_sectional",
+                    window=win,
+                    weight=wt,
+                )
+                out.append(_unlock_one_pass_for_test(f))
+            return out
+
+        run_fn = (lambda f: f.get_factor_values_unfiltered()) if use_unfiltered else (lambda f: f.get_factor_values())
+        solo_factors = _make_factors("solo")
+        solo_outputs = [run_fn(f) for f in solo_factors]
+
+        feed_calls = 0
+        orig_read = slot.bar_feed.read_signal_bars
+
+        def _counting_read(*args, **kwargs):
+            nonlocal feed_calls
+            feed_calls += 1
+            return orig_read(*args, **kwargs)
+
+        monkeypatch.setattr(slot.bar_feed, "read_signal_bars", _counting_read)
+        batch_factors = _make_factors("batch")
+        batch_res = batch_materialize_bar_factors(
+            batch_factors,
+            batch_size=batch_size,
+            materialize_fn=(lambda f: f.get_factor_values_unfiltered()) if use_unfiltered else None,
+        )
+
+        expected_batches = (len(specs) + batch_size - 1) // batch_size
+        assert all(f.last_slot_execution_mode == "vectorized" for f in batch_factors)
+        assert batch_res.batches == expected_batches
+        assert feed_calls == expected_batches
+        assert batch_res.stats["misses"] == expected_batches
+        assert batch_res.stats["hits"] == len(specs) - expected_batches
+        assert batch_res.stats["bypasses"] == 0
+        assert batch_res.stats["entries"] == 0
+        assert len(batch_res.results) == len(specs)
+
+        for idx, (actual, expected) in enumerate(zip(batch_res.results, solo_outputs)):
+            _assert_panels_equal(actual, expected)
+            np.testing.assert_array_equal(actual.isna().to_numpy(), expected.isna().to_numpy())
+            _assert_panels_equal(batch_res.by_name[f"batch_{idx}"], expected)
+
+
+def test_nere3561_c5d_fail_closed_isolation_across_keys_revisions_and_probes(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+    tmp_path: Path,
+) -> None:
+    """C5-d: Cross-frequency/pool/as_of/adjust_signal/revision/execution/probe/unrevisioned have 0 false hits."""
+    import shutil
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_revision import advance_revision
+    from utils.factor_core import bar_bridge
+    from utils.factor_core.batch_shared_bar_context import BatchSharedBarContext
+    from utils.factor_core.slot_execution_mode import _causal_probe_context
+
+    db_path, days = _cn_eq_batch_shared_db
+    # Clone DB to a writable path so we can mutate data & advance_revision mid-context.
+    mut_db = tmp_path / "mut.duckdb"
+    shutil.copy2(db_path, mut_db)
+    inst_ab = ["000001.XSHE", "000002.XSHE"]
+    inst_ac = ["000001.XSHE", "600000.XSHG"]
+
+    with duckdb.connect(str(mut_db)) as conn:
+        slot_1d = build_cn_equity_bars(conn, frequency="1d")
+        slot_5m = build_cn_equity_bars(conn, frequency="5min")
+
+        f_1d_ab = _SharedBarRatioFactor(
+            None, "f1d_ab", days[0], days[4], stock_pool=inst_ab,
+            slot=slot_1d, data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        f_1d_ac = _SharedBarRatioFactor(
+            None, "f1d_ac", days[0], days[4], stock_pool=inst_ac,
+            slot=slot_1d, data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        f_5m_ab = _SharedBarRatioFactor(
+            None, "f5m_ab", days[0], days[1], stock_pool=inst_ab,
+            slot=slot_5m, data_frequency="5min", analysis_mode="cross_sectional",
+        )
+        f_aux = _SharedBarRatioFactor(
+            None, "f_aux", days[0], days[4], stock_pool=inst_ab,
+            slot=slot_1d, data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        f_aux.AUX_FEATURES = ("equity_valuation_1d.pe_ratio",)
+
+        clk_1d_ab = f_1d_ab._slot_clock()
+        clk_1d_ac = f_1d_ac._slot_clock()
+        clk_5m_ab = f_5m_ab._slot_clock()
+        as_of_end = clk_1d_ab["signal_available_at"].max()
+        as_of_mid = clk_1d_ab["signal_available_at"].iloc[1]
+
+        with BatchSharedBarContext(batch_size=10, max_entries=8) as ctx:
+            _, g_base, _ = bar_bridge._read_slot_bars(f_1d_ab, expected=clk_1d_ab, as_of=as_of_end, adjust_signal=True)
+            assert ctx.misses == 1 and ctx.hits == 0
+
+            # 1) Different frequency -> miss (no false hit).
+            _, g_5m, _ = bar_bridge._read_slot_bars(f_5m_ab, expected=clk_5m_ab, as_of=clk_5m_ab["signal_available_at"].max())
+            assert ctx.misses == 2 and ctx.hits == 0 and len(g_5m) > len(g_base)
+
+            # 2) Different stock pool / expected grid -> miss.
+            _, g_ac, _ = bar_bridge._read_slot_bars(f_1d_ac, expected=clk_1d_ac, as_of=as_of_end)
+            assert ctx.misses == 3 and ctx.hits == 0 and set(g_ac["instrument_id"].unique()) == set(inst_ac)
+
+            # 3) Different as_of -> miss.
+            bar_bridge._read_slot_bars(f_1d_ab, expected=clk_1d_ab, as_of=as_of_mid, adjust_signal=True)
+            assert ctx.misses == 4 and ctx.hits == 0
+
+            # 4) Different adjust_signal -> miss.
+            bar_bridge._read_slot_bars(f_1d_ab, expected=clk_1d_ab, as_of=as_of_end, adjust_signal=False)
+            assert ctx.misses == 5 and ctx.hits == 0
+
+            # 5) execution=True -> 100% bypass.
+            byp_before = ctx.bypasses
+            bar_bridge._read_slot_bars(f_1d_ab, execution=True, expected=clk_1d_ab)
+            assert ctx.bypasses == byp_before + 1 and ctx.hits == 0
+
+            # 6) Inside _causal_probe_context -> 100% bypass.
+            with _causal_probe_context(f_1d_ab):
+                bar_bridge._read_slot_bars(f_1d_ab, expected=clk_1d_ab, as_of=as_of_end, adjust_signal=True)
+            assert ctx.bypasses == byp_before + 2 and ctx.hits == 0
+
+            # 7) Active _prefetched_slot_bar_reader -> 100% bypass.
+            prefetched_called = 0
+
+            def _fake_prefetched(self_f, *, execution=False, expected=None, as_of=None):
+                nonlocal prefetched_called
+                prefetched_called += 1
+                return bar_bridge._read_slot_bars_uncached(self_f, execution=execution, expected=expected, as_of=as_of)
+
+            with bar_bridge._using_prefetched_bars(f_1d_ab, _fake_prefetched):
+                bar_bridge._read_slot_bars(f_1d_ab, expected=clk_1d_ab, as_of=as_of_end)
+            assert prefetched_called == 1 and ctx.bypasses == byp_before + 3 and ctx.hits == 0
+
+            # 8) Non-pure-Bar AUX_FEATURES -> 100% bypass.
+            bar_bridge._read_slot_bars(f_aux, expected=clk_1d_ab, as_of=as_of_end, adjust_signal=True)
+            assert ctx.bypasses == byp_before + 4 and ctx.hits == 0
+
+            # 9) Mutate DB + advance_revision -> new key (miss, returns updated close).
+            conn.execute("UPDATE main.market_bars_1d SET close = close + 5.0 WHERE instrument_id = '000001.XSHE'")
+            advance_revision(conn)
+            _, g_rev2, _ = bar_bridge._read_slot_bars(f_1d_ab, expected=clk_1d_ab, as_of=as_of_end, adjust_signal=True)
+            assert ctx.misses == 6 and ctx.hits == 0
+            assert not np.allclose(
+                g_rev2.loc[g_rev2["instrument_id"] == "000001.XSHE", "close"].to_numpy(),
+                g_base.loc[g_base["instrument_id"] == "000001.XSHE", "close"].to_numpy(),
+                equal_nan=True,
+            )
+
+            # 10) Unverifiable revision (drop meta.cache_revision) -> 100% fail-closed bypass.
+            conn.execute("DROP TABLE meta.cache_revision")
+            bar_bridge._read_slot_bars(f_1d_ab, expected=clk_1d_ab, as_of=as_of_end, adjust_signal=True)
+            assert ctx.bypasses == byp_before + 5 and ctx.hits == 0
+
+        assert ctx.entries == 0
+
+
+def test_nere3561_lru_eviction_validation_exception_cleanup_and_mixed_batch_order(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+) -> None:
+    """Verify bounded max_entries LRU eviction, arg validation, exception cleanup, and multi-group ordering."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core import bar_bridge
+    from utils.factor_core.batch_shared_bar_context import (
+        BatchSharedBarContext,
+        batch_materialize_bar_factors,
+        get_active_batch_shared_bar_context,
+    )
+
+    for bad_val in (0, -3, True, False, 1.5, "10"):
+        with pytest.raises(ValueError):
+            BatchSharedBarContext(batch_size=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            BatchSharedBarContext(max_entries=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            batch_materialize_bar_factors([], batch_size=bad_val)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        batch_materialize_bar_factors([], materialize_fn="not-callable")  # type: ignore[arg-type]
+
+    empty_res = batch_materialize_bar_factors([])
+    assert empty_res.results == [] and empty_res.by_name == {} and empty_res.batches == 0
+
+    db_path, days = _cn_eq_batch_shared_db
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot_1d = build_cn_equity_bars(conn, frequency="1d")
+        slot_5m = build_cn_equity_bars(conn, frequency="5min")
+        f_a = _unlock_one_pass_for_test(_SharedBarRatioFactor(
+            None, "g_1d_a", days[0], days[3], stock_pool=["000001.XSHE"],
+            slot=slot_1d, data_frequency="1d", analysis_mode="cross_sectional", window=2,
+        ))
+        f_b = _unlock_one_pass_for_test(_SharedBarRatioFactor(
+            None, "g_1d_b", days[0], days[3], stock_pool=["000002.XSHE"],
+            slot=slot_1d, data_frequency="1d", analysis_mode="cross_sectional", window=2,
+        ))
+        f_c = _unlock_one_pass_for_test(_SharedBarRatioFactor(
+            None, "g_1d_c", days[0], days[3], stock_pool=["600000.XSHG"],
+            slot=slot_1d, data_frequency="1d", analysis_mode="cross_sectional", window=2,
+        ))
+
+        # Bounded max_entries=2 LRU eviction + exception cleanup.
+        ctx = BatchSharedBarContext(batch_size=4, max_entries=2)
+        with pytest.raises(RuntimeError, match="boom"):
+            with ctx:
+                assert get_active_batch_shared_bar_context() is ctx
+                bar_bridge._read_slot_bars(f_a, expected=f_a._slot_clock())
+                bar_bridge._read_slot_bars(f_b, expected=f_b._slot_clock())
+                assert ctx.entries == 2 and ctx.evictions == 0
+                # Touch f_a so f_b becomes LRU, then load f_c -> evicts f_b.
+                bar_bridge._read_slot_bars(f_a, expected=f_a._slot_clock())
+                bar_bridge._read_slot_bars(f_c, expected=f_c._slot_clock())
+                assert ctx.entries == 2 and ctx.evictions == 1 and ctx.hits == 1
+                raise RuntimeError("boom")
+        assert get_active_batch_shared_bar_context() is None
+        assert ctx.entries == 0
+
+        # Interleaved multi-frequency factors: grouped into 2 batches, results returned in exact input order.
+        f1 = _unlock_one_pass_for_test(_SharedBarRatioFactor(
+            None, "mix_1d_1", days[0], days[4], stock_pool=["000001.XSHE", "600000.XSHG"],
+            slot=slot_1d, data_frequency="1d", analysis_mode="cross_sectional", window=2,
+        ))
+        f2 = _unlock_one_pass_for_test(_SharedBarRatioFactor(
+            None, "mix_5m_1", days[0], days[2], stock_pool=["000001.XSHE", "600000.XSHG"],
+            slot=slot_5m, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional", window=3,
+        ))
+        f3 = _unlock_one_pass_for_test(_SharedBarRatioFactor(
+            None, "mix_1d_2", days[0], days[4], stock_pool=["600000.XSHG", "000001.XSHE"],
+            slot=slot_1d, data_frequency="1d", analysis_mode="cross_sectional", window=4,
+        ))
+        f4 = _unlock_one_pass_for_test(_SharedBarRatioFactor(
+            None, "mix_5m_2", days[0], days[2], stock_pool=["000001.XSHE", "600000.XSHG"],
+            slot=slot_5m, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional", window=5,
+        ))
+        mixed = batch_materialize_bar_factors([f1, f2, f3, f4], batch_size=10)
+        assert mixed.batches == 2
+        assert mixed.stats["misses"] == 2
+        assert mixed.stats["hits"] == 2
+        assert mixed.stats["entries"] == 0
+        assert list(mixed.by_name.keys()) == ["mix_1d_1", "mix_5m_1", "mix_1d_2", "mix_5m_2"]
+        for got, fac in zip(mixed.results, [f1, f2, f3, f4]):
+            _assert_panels_equal(got, fac.get_factor_values())
