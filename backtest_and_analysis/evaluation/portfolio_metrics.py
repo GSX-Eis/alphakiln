@@ -261,6 +261,23 @@ def _cross_sectional_weights(factor: FloatArray, eligible: npt.NDArray[np.bool_]
     return w
 
 
+def _partial_leg_weight_tol(factor: FloatArray, eligible: npt.NDArray[np.bool_]) -> FloatArray:
+    """Scale-invariant per-weight bound on float center-tie ULP dust for partial-return rows."""
+    if factor.dtype.kind != "f" or factor.shape[0] == 0:
+        return np.zeros((factor.shape[0], 1), dtype=np.float64)
+    x = np.where(eligible, factor.astype(np.float64), 0.0)
+    _, x_exp = np.frexp(np.max(np.abs(x), axis=1, keepdims=True))
+    u = np.where(eligible, np.ldexp(x, -x_exp), 0.0)
+    first = u[np.arange(len(u)), np.argmax(eligible, axis=1)][:, None]
+    shifted = np.where(eligible, u - first, 0.0)
+    u_mean = shifted.sum(axis=1, keepdims=True) / eligible.sum(axis=1, keepdims=True)
+    u_l1 = np.where(eligible, np.abs(shifted - u_mean), 0.0).sum(axis=1, keepdims=True)
+    u_max = np.max(np.abs(u), axis=1, keepdims=True)
+    eps = float(np.finfo(factor.dtype).eps)
+    cond = np.divide(u_max, u_l1, out=np.zeros_like(u_max), where=u_l1 > 0.0)
+    return np.minimum(4.0 * eps * cond, 1e-6)
+
+
 def compute_cross_section_portfolio_metrics(
     panel: EvaluationPanel, *, eligible: npt.NDArray[np.bool_], direction: int,
     return_unit: ReturnUnit = "decimal", session_dates: npt.ArrayLike | Sequence[str] | None = None,
@@ -287,7 +304,8 @@ def compute_cross_section_portfolio_metrics(
         if partial_idx.size:
             w_p, p_p = w[partial_idx], paired[partial_idx]
             r_p = np.where(p_p, r1_dec[partial_idx], 0.0)
-            pos_m, neg_m = (w_p > 0.0) & p_p, (w_p < 0.0) & p_p
+            leg_tol = _partial_leg_weight_tol(panel.factor[partial_idx], eligible[partial_idx])
+            pos_m, neg_m = (w_p > leg_tol) & p_p, (w_p < -leg_tol) & p_p
             long_sum = np.where(pos_m, w_p, 0.0).sum(axis=1)
             short_sum = np.where(neg_m, -w_p, 0.0).sum(axis=1)
             both_legs = (long_sum > 0.0) & (short_sum > 0.0)
