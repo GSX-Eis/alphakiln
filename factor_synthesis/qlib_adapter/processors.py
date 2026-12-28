@@ -16,9 +16,11 @@ from scipy.stats import norm
 from factor_synthesis.core.feature_preprocessor import (
     _bucketed_zscore_f64,
     _dispatch_native,
+    _sanitize_f64_frame,
     restore_pandas_attrs,
     strip_pandas_attrs,
 )
+from utils.strategy_kernel import _sanitize_nonfinite
 
 try:
     from qlib.data.dataset.processor import Processor
@@ -93,6 +95,7 @@ class PerFactorPreprocessor(Processor):
         """Apply preprocessing mode to a series."""
         if mode in (None, "", "none"):
             return series
+        series = _sanitize_nonfinite(series)
         if mode in ("raw_zscore", "residual_zscore"):
             return self._zscore(series)
         elif mode == "rank":
@@ -128,11 +131,12 @@ class PerFactorPreprocessor(Processor):
             if mode in ("raw_zscore", "residual_zscore"):
                 f64_fn = lambda d: _bucketed_zscore_f64(d, date_level="datetime", strict_cutoff=True)
             elif mode == "rank":
-                f64_fn = lambda d: d.groupby(level="datetime", sort=False).rank(method="average", pct=True)
+                f64_fn = lambda d: _sanitize_f64_frame(d).groupby(level="datetime", sort=False).rank(method="average", pct=True)
             elif mode == "rank_zscore":
-                f64_fn = lambda d: _bucketed_zscore_f64(d.groupby(level="datetime", sort=False).rank(method="average", pct=True), date_level="datetime", strict_cutoff=True)
+                f64_fn = lambda d: _bucketed_zscore_f64(_sanitize_f64_frame(d).groupby(level="datetime", sort=False).rank(method="average", pct=True), date_level="datetime", strict_cutoff=True)
             else:  # gauss_rank
                 def f64_fn(d):
+                    d = _sanitize_f64_frame(d)
                     g = d.groupby(level="datetime", sort=False)
                     cnt = g.transform("count")
                     scaled = g.rank(method="average", pct=True) * (cnt / (cnt + 1.0))

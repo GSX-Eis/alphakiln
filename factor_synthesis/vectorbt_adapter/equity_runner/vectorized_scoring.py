@@ -98,30 +98,20 @@ def _fallback_cs_cols(
         out[:, cols[idx_sub]] = preprocess_cross_section_series(pd.Series(sub[:, idx_sub]), method, cfg).to_numpy(dtype=np.float64, copy=False)
 
 
-def _apply_zscore_or_winsorize(sub: np.ndarray, cols: List[int], pct: Optional[float], cfg: Mapping[str, Any], out: np.ndarray) -> None:
-    method = "raw_zscore" if pct is None else "winsorize_zscore"
-    has_inf = np.isinf(sub).any(axis=0)
-    if has_inf.any():
-        _fallback_cs_cols(sub, cols, has_inf, method, cfg, out)
-    fin_idx = np.flatnonzero(~has_inf)
-    if not len(fin_idx):
-        return
-    sub_fin = sub[:, fin_idx]
+def _apply_zscore_or_winsorize(sub: np.ndarray, cols: List[int], pct: Optional[float], out: np.ndarray) -> None:
     if pct is None:
-        z = _zscore_2d(sub_fin)
-        for k, idx_sub in enumerate(fin_idx):
-            out[:, cols[idx_sub]] = z[:, k]
+        out[:, cols] = _zscore_2d(sub)
         return
-    n_valid = sub_fin.shape[0] - np.isnan(sub_fin).sum(axis=0)
+    n_valid = sub.shape[0] - np.isnan(sub).sum(axis=0)
     for k in np.flatnonzero(n_valid <= 1):
-        out[:, cols[fin_idx[k]]] = np.nan if n_valid[k] == 0 else np.where(np.isnan(sub_fin[:, k]), np.nan, 0.0)
+        out[:, cols[k]] = np.nan if n_valid[k] == 0 else np.where(np.isnan(sub[:, k]), np.nan, 0.0)
     multi = n_valid >= 2
     if multi.any():
-        m_sub = sub_fin[:, multi]
+        m_sub = sub[:, multi]
         q = np.nanquantile(m_sub, [pct, 1.0 - pct], axis=0)
         z = _zscore_2d(np.clip(m_sub, q[0], q[1]))
         for pos, k in enumerate(np.flatnonzero(multi)):
-            out[:, cols[fin_idx[k]]] = z[:, pos]
+            out[:, cols[k]] = z[:, pos]
 
 
 def _apply_binning_group(sub: np.ndarray, cols: List[int], n_bins: Any, cfg: Mapping[str, Any], out: np.ndarray) -> None:
@@ -135,7 +125,7 @@ def _apply_binning_group(sub: np.ndarray, cols: List[int], n_bins: Any, cfg: Map
             out[:, col_out] = np.nan
             continue
         v = col[valid]
-        if not valid_nb or np.isinf(v).any():
+        if not valid_nb:
             out[:, col_out] = preprocess_cross_section_series(pd.Series(col), "binning", cfg).to_numpy(dtype=np.float64, copy=False)
             continue
         bins = np.unique(np.quantile(v, quantiles)) if n >= n_bins else ()
@@ -179,8 +169,10 @@ def preprocess_cs_matrix(
         sub = raw_mat[:, cols]
         if kind == "none":
             out[:, cols] = sub
-        elif kind in ("winsorize_zscore", "raw_zscore"):
-            _apply_zscore_or_winsorize(sub, cols, param, preprocess_cfg, out)
+            continue
+        sub = np.where(np.isfinite(sub), sub, np.nan)
+        if kind in ("winsorize_zscore", "raw_zscore"):
+            _apply_zscore_or_winsorize(sub, cols, param, out)
         elif kind == "residual_zscore":
             _fallback_cs_cols(sub, cols, np.ones(len(cols), dtype=bool), kind, preprocess_cfg, out)
         elif kind == "rank":

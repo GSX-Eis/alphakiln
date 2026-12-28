@@ -5,6 +5,21 @@ import pandas as pd
 from decimal import Decimal, ROUND_FLOOR
 
 
+def _sanitize_nonfinite(series):
+    inf_mask = series.isin([np.inf, -np.inf])
+    if not bool(inf_mask.any()):
+        return series
+    if hasattr(series.dtype, "numpy_dtype") and pd.api.types.is_float_dtype(series.dtype):
+        arr = series.to_numpy(dtype=series.dtype.numpy_dtype, na_value=np.nan)
+        return pd.Series(
+            np.where(np.isfinite(arr), arr, np.nan),
+            index=series.index,
+            name=series.name,
+            dtype=series.dtype,
+        )
+    return series.mask(inf_mask)
+
+
 def preprocess_series(
     series, method="zscore", percentile=0.025, min_samples=0, zero_degenerate=True
 ):
@@ -12,6 +27,7 @@ def preprocess_series(
         raise ValueError("invalid_winsorize_percentile")
     if method in (None, "", "none") or series.empty:
         return series.copy()
+    series = _sanitize_nonfinite(series)
     # BEGIN LOCAL REPLAY
     if method == "residual_zscore":
         std = series.std()
@@ -563,8 +579,11 @@ def preprocess_signal_series(series, method, methods, column=None):
         return preprocess_series(series, method, percentile, min_samples, zero_degenerate=False)
     if method == "raw_zscore":
         return preprocess_series(series, "residual_zscore")
-    if method == "binning" and series.count() < min_samples:
-        return series.rank(pct=True)
+    if method == "binning":
+        cleaned = _sanitize_nonfinite(series)
+        if cleaned.count() < min_samples:
+            return cleaned.rank(pct=True)
+        return preprocess_cross_section_series(cleaned, method, methods)
     return preprocess_cross_section_series(series, method, methods)
 # END LOCAL REPLAY
 
@@ -653,6 +672,7 @@ def equal_target_weights(stocks, slots=None):
 
 
 def bin_series(series, n_bins=5):
+    series = _sanitize_nonfinite(series)
     if series.notna().sum() < n_bins:
         return series.rank(pct=True)
     bins = pd.qcut(series, q=n_bins, labels=False, duplicates="drop")

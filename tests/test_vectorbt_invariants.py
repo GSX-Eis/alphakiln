@@ -443,6 +443,11 @@ def test_vectorized_preprocess_cs_matrix_parity_2172_ce1(method: str) -> None:
         actual = preprocess_cs_matrix(mat, ["f0"], {**cfg, "f0": method}, default_method="zscore")[:, 0]
         expected = preprocess_cross_section_series(pd.Series(vec, dtype=float), method, cfg).to_numpy(dtype=np.float64)
         np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-12, equal_nan=True)
+        if method != "none":
+            assert not np.isinf(actual).any()
+            nan_mat = np.where(np.isfinite(mat), mat, np.nan)
+            ref_nan = preprocess_cs_matrix(nan_mat, ["f0"], {**cfg, "f0": method}, default_method="zscore")[:, 0]
+            np.testing.assert_allclose(actual, ref_nan, rtol=0.0, atol=1e-12, equal_nan=True)
 
     # Multi-column heterogeneous batch check for N=10.
     mat_10 = np.column_stack([vectors[-1], [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0, 3.0, 4.0, 5.0], np.full(10, np.nan)])
