@@ -578,9 +578,11 @@ def dispatch_causal_slot_values(
     streaming_mode = ("two_stage" if (bar and reason in ("dynamic_pit_intraday_two_stage", "intraday_two_stage"))
                       else "overlap_window" if (bar and reason in ("dynamic_pit_intraday_overlap", "intraday_overlap")) else None)
     exp_cs = intraday_streaming.resolve_intraday_chunk_sessions(self) if streaming_mode is not None else None
+    exp_ov = intraday_streaming.resolve_overlap_sessions(self) if streaming_mode == "overlap_window" else None
     is_dyn_bar = bar and mode_mod.uses_factor_adjusted_pricing(self)
+    proto_only = bar and intraday_streaming.is_protocol_only_two_stage_intraday(self, factor_base_cls)
     planned_pit_mode = ("one_pass" if (is_dyn_bar and reason in ("dynamic_pit_one_pass", "dynamic_pit_intraday_two_stage", "dynamic_pit_intraday_overlap"))
-                        else "same_anchor_pit_replay" if (is_dyn_bar and reason == "dynamic_pit_same_anchor_pit_replay")
+                        else "same_anchor_pit_replay" if (is_dyn_bar and reason == "dynamic_pit_same_anchor_pit_replay" and not proto_only)
                         else ("pit_replay" if is_dyn_bar else None))
 
     inc_spec = mode_mod.get_incremental_spec(self)
@@ -593,8 +595,8 @@ def dispatch_causal_slot_values(
         cached = cache_mod.load_slot_pre_read_cache(self, pre_key, targets, remember=remember)
         cached_fp = cached.attrs.get("factor_input_fingerprint") if cached is not None else None
         if cached is not None:
-            c_pit, c_sm, c_cs = (cached_fp.get(k) if isinstance(cached_fp, dict) else None for k in ("pit_execution_mode", "intraday_streaming_mode", "chunk_sessions"))
-            if (planned_pit_mode is not None and c_pit != planned_pit_mode) or (streaming_mode is not None and (c_sm != streaming_mode or c_cs != exp_cs)) or (streaming_mode is None and c_sm is not None):
+            c_pit, c_sm, c_cs, c_ov = (cached_fp.get(k) if isinstance(cached_fp, dict) else None for k in ("pit_execution_mode", "intraday_streaming_mode", "chunk_sessions", "overlap_sessions"))
+            if (planned_pit_mode is not None and c_pit != planned_pit_mode) or (streaming_mode is not None and (c_sm != streaming_mode or c_cs != exp_cs or (streaming_mode == "overlap_window" and c_ov != exp_ov))) or (streaming_mode is None and c_sm is not None):
                 cached = None
         if cached is not None:
             metrics["slot_cache_hit"] = True
@@ -619,6 +621,11 @@ def dispatch_causal_slot_values(
             self, clock, targets, read_slot_bars=read_slot_bars,
             remember_market_bars=remember_market_bars, pool_mask_fn=pool_mask_fn,
             get_incremental_spec_fn=mode_mod.get_incremental_spec, remember=remember,
+        )
+    elif bar and proto_only:
+        result = intraday_streaming.run_intraday_two_stage_pit_replay_bar_slot(
+            self, clock, targets, read_slot_bars=read_slot_bars,
+            remember_market_bars=remember_market_bars, pool_mask_fn=pool_mask_fn, remember=remember,
         )
     elif bar and reason == "dynamic_pit_same_anchor_pit_replay":
         actual_pit_mode, result = run_same_anchor_bar_slot(

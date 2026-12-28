@@ -1024,10 +1024,10 @@ def load_causal_gate_cache(
         if unfiltered_union_verified is True and (g["causal_passed"] is not True or validated_scope is None):
             return None
         intraday_streaming_verified = pl["intraday_streaming_verified"]
-        if intraday_streaming_verified is not None and intraday_streaming_verified not in intraday_streaming.INTRADAY_STREAMING_MODES:
-            return None
-        if intraday_streaming_verified is not None and (g["causal_passed"] is not True or validated_scope is None):
-            return None
+        if intraday_streaming_verified is not None:
+            intraday_streaming_verified = intraday_streaming.validate_intraday_streaming_proof(intraday_streaming_verified)
+            if intraday_streaming_verified is None or g["causal_passed"] is not True or validated_scope is None:
+                return None
         cs, samples, max_diff, reason = (
             pl["verified_prepared_chunk_sizes"], g["mismatched_samples"], g["max_abs_diff"], g["failure_reason"])
         ok_num = lambda v, nn=False: (type(v) is not bool and isinstance(v, (int, float))
@@ -1058,7 +1058,7 @@ def save_causal_gate_cache(
     verified_prepared_chunk_sizes: list[int] | None = None,
     causal_gate_scope: Mapping[str, str] | None = None,
     unfiltered_union_verified: bool | None = None,
-    intraday_streaming_verified: str | None = None,
+    intraday_streaming_verified: Mapping[str, Any] | None = None,
 ) -> None:
     """Atomically persist validated Causal Gate v2 evidence via temp file + os.replace."""
     subdir, tmp_path = Path(cache_dir) / _CACHE_SUBDIR, None
@@ -1073,7 +1073,7 @@ def save_causal_gate_cache(
                 "gate_result": result.to_dict(), "verified_prepared_chunk_sizes": verified_prepared_chunk_sizes,
                 "causal_gate_scope": (dict(causal_gate_scope) if causal_gate_scope is not None else None),
                 "unfiltered_union_verified": (bool(unfiltered_union_verified) if unfiltered_union_verified is not None else None),
-                "intraday_streaming_verified": intraday_streaming_verified}))
+                "intraday_streaming_verified": (dict(intraday_streaming_verified) if intraday_streaming_verified is not None else None)}))
         os.replace(tmp_path, target)
         tmp_path = None
     except (OSError, TypeError, ValueError) as exc:

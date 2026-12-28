@@ -714,26 +714,24 @@ def _dynamic_bar_grid_revision_only(factor: Any, *, allow_contract_lookback: boo
     return True, "dynamic_pit_only"
 
 
+_UNSET: Any = object()
+
+
 def _resolve_verified_intraday_streaming_reason(
-    factor: Any, *, verified: bool | None, causal_scope: Mapping[str, Any] | None, intraday_streaming_verified: str | None, dynamic_pit: bool,
+    factor: Any, *, verified: bool | None, causal_scope: Mapping[str, Any] | None, intraday_streaming_verified: Any = _UNSET, dynamic_pit: bool,
 ) -> str | None:
     from utils.factor_core import intraday_streaming
-    sv = intraday_streaming_verified if intraday_streaming_verified is not None else getattr(factor, "_causal_gate_intraday_streaming", None)
-    if verified is not True or sv not in intraday_streaming.INTRADAY_STREAMING_MODES or not intraday_streaming.is_intraday_to_daily_bar_slot(factor):
+    proof = getattr(factor, "_causal_gate_intraday_streaming", None) if intraday_streaming_verified is _UNSET else intraday_streaming_verified
+    matched = intraday_streaming.intraday_streaming_proof_matches(factor, proof) if verified is True else None
+    if matched is None or not causal_gate_scope_matches(factor, stored_scope=causal_scope)[0]:
         return None
-    if not causal_gate_scope_matches(factor, stored_scope=causal_scope)[0]:
-        return None
-    intraday_streaming.resolve_intraday_chunk_sessions(factor)
-    if sv == "two_stage" and intraday_streaming.factor_supports_two_stage_intraday(factor):
-        return "dynamic_pit_intraday_two_stage" if dynamic_pit else "intraday_two_stage"
-    if sv == "overlap_window" and not intraday_streaming.factor_supports_two_stage_intraday(factor) and intraday_streaming.resolve_overlap_sessions(factor) is not None:
-        return "dynamic_pit_intraday_overlap" if dynamic_pit else "intraday_overlap"
-    return None
+    if matched == "two_stage": return "dynamic_pit_intraday_two_stage" if dynamic_pit else "intraday_two_stage"
+    return "dynamic_pit_intraday_overlap" if dynamic_pit else "intraday_overlap"
 
 
 def _resolve_dynamic_bar_grid_mode(
-    factor: Any, *, requested: str, verified: bool | None, price_scale_invariant: bool | None,
-    causal_scope: Mapping[str, Any] | None, intraday_streaming_verified: str | None = None,
+    factor: Any, factor_base_cls: type, *, requested: str, verified: bool | None, price_scale_invariant: bool | None,
+    causal_scope: Mapping[str, Any] | None, intraday_streaming_verified: Any = _UNSET,
 ) -> tuple[str, str] | None:
     """Resolve Scope-Bound one_pass, intraday streaming, or same_anchor_pit_replay for dynamic_pit bar_grid."""
     from utils.contracts.factor_contract import effective_factor_contract, effective_pit_window
@@ -742,8 +740,9 @@ def _resolve_dynamic_bar_grid_mode(
     if getattr(getattr(factor, "slot", None), "adjustment_policy", None) != "dynamic_pit": return None
     if requested == "incremental": return "pit_replay", "fallback_pit_replay:adjustment_policy=dynamic_pit"
     if getattr(factor, "CAUSAL_VECTORIZED", None) is False: return "pit_replay", "fallback_pit_replay:non_causal_factor"
-    sv = intraday_streaming_verified if intraday_streaming_verified is not None else getattr(factor, "_causal_gate_intraday_streaming", None)
-    dyn_only, dyn_reason = _dynamic_bar_grid_revision_only(factor, allow_contract_lookback=intraday_streaming.is_intraday_to_daily_bar_slot(factor) and sv in intraday_streaming.INTRADAY_STREAMING_MODES)
+    proof = getattr(factor, "_causal_gate_intraday_streaming", None) if intraday_streaming_verified is _UNSET else intraday_streaming_verified
+    matched_sv = intraday_streaming.intraday_streaming_proof_matches(factor, proof)
+    dyn_only, dyn_reason = _dynamic_bar_grid_revision_only(factor, allow_contract_lookback=matched_sv in intraday_streaming.INTRADAY_STREAMING_MODES)
     if not dyn_only: return "pit_replay", f"fallback_pit_replay:{dyn_reason}"
     if verified is False: return "pit_replay", "fallback_pit_replay:causal_gate_failed"
     if verified is not True: return "pit_replay", "fallback_pit_replay:causal_verification_required"
@@ -753,8 +752,10 @@ def _resolve_dynamic_bar_grid_mode(
         return "pit_replay", "fallback_pit_replay:unfiltered_union_pit_i7_unverified"
     psi = price_scale_invariant if price_scale_invariant is not None else getattr(factor, "_causal_gate_price_scale_invariant", None)
     if psi is True and effective_factor_contract(factor).price_scale_invariant is not False:
-        if (sr := _resolve_verified_intraday_streaming_reason(factor, verified=verified, causal_scope=causal_scope, intraday_streaming_verified=sv, dynamic_pit=True)) is not None:
+        if (sr := _resolve_verified_intraday_streaming_reason(factor, verified=verified, causal_scope=causal_scope, intraday_streaming_verified=proof, dynamic_pit=True)) is not None:
             return "vectorized", sr
+        if intraday_streaming.is_protocol_only_two_stage_intraday(factor, factor_base_cls):
+            return "pit_replay", "fallback_pit_replay:two_stage_streaming_proof_required"
         return ("pit_replay", "fallback_pit_replay:effective_pit_window") if effective_pit_window(factor) is not None else ("vectorized", "dynamic_pit_one_pass")
     return ("pit_replay", "fallback_pit_replay:effective_pit_window") if effective_pit_window(factor) is not None else ("pit_replay", "dynamic_pit_same_anchor_pit_replay")
 
@@ -777,7 +778,7 @@ def resolve_slot_execution_mode(
     require_causal_verification: bool = False,
     price_scale_invariant: bool | None = None,
     causal_scope: Mapping[str, Any] | None = None,
-    intraday_streaming_verified: str | None = None,
+    intraday_streaming_verified: Any = _UNSET,
 ) -> tuple[str, str]:
     """Resolve safe Slot execution mode and human-readable rationale.
 
@@ -797,6 +798,7 @@ def resolve_slot_execution_mode(
         if bar_grid:
             dyn_resolved = _resolve_dynamic_bar_grid_mode(
                 factor,
+                factor_base_cls,
                 requested=requested,
                 verified=verified,
                 price_scale_invariant=price_scale_invariant,
@@ -823,6 +825,8 @@ def resolve_slot_execution_mode(
             return "pit_replay", f"fallback_pit_replay:{gate_block}"
         return "incremental", "explicit_incremental"
 
+    from utils.factor_core import intraday_streaming
+
     stream_reason = (
         _resolve_verified_intraday_streaming_reason(
             factor, verified=verified, causal_scope=causal_scope,
@@ -831,6 +835,7 @@ def resolve_slot_execution_mode(
         if bar_grid and gate_block is None and causal_flag is not False
         else None
     )
+    proto_only = bar_grid and intraday_streaming.is_protocol_only_two_stage_intraday(factor, factor_base_cls)
 
     if requested == "vectorized":
         if causal_flag is False:
@@ -838,6 +843,8 @@ def resolve_slot_execution_mode(
             return "pit_replay", "fallback_pit_replay:non_causal_factor"
         if stream_reason is not None:
             return "vectorized", stream_reason
+        if proto_only:
+            return "pit_replay", "fallback_pit_replay:two_stage_streaming_proof_required"
         if causal_flag is not True:
             _warn_unverified_pit_replay_once(factor, requested="vectorized")
             return "pit_replay", "fallback_pit_replay:unverified_factor_causality"
@@ -854,6 +861,8 @@ def resolve_slot_execution_mode(
         return "incremental", "auto_incremental"
     if stream_reason is not None:
         return "vectorized", stream_reason
+    if proto_only:
+        return "pit_replay", "fallback_pit_replay:two_stage_streaming_proof_required"
     if causal_flag is True:
         if gate_block is not None:
             factor.logger.warning("Slot execution mode auto vectorized blocked (%s); falling back to pit_replay", gate_block)
@@ -886,8 +895,18 @@ def supports_pit_replay_fallback(factor: Any) -> bool:
     """Return whether evaluation routes through clock-driven pit_replay fallback."""
     route = getattr(factor, "_frequency_route", None)
     bar_grid = bool(route.bar_grid) if route is not None else False
+    if bar_grid:
+        from utils.factor_base import FactorBase
+        from utils.factor_core import intraday_streaming
+        if (
+            isinstance(factor, FactorBase)
+            and type(factor).calculate_factor is FactorBase.calculate_factor
+            and type(factor).get_factor_values is FactorBase.get_factor_values
+        ):
+            return intraday_streaming.is_intraday_to_daily_bar_slot(factor) and intraday_streaming.factor_supports_two_stage_intraday(factor)
+        return True
     feed = getattr(getattr(factor, "slot", None), "bar_feed", None)
-    return bar_grid or (feed is not None and not callable(getattr(feed, "read_factor_panel", None)))
+    return feed is not None and not callable(getattr(feed, "read_factor_panel", None))
 
 
 @contextmanager
