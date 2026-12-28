@@ -47,6 +47,7 @@ BUILTIN_CALENDAR_IDS: frozenset[str] = frozenset(BUILTIN_CALENDARS)
 _CALENDAR_ALIASES: Mapping[str, str] = MappingProxyType({
     'NQ': 'CME Globex Equity',
     'ES': 'CME Globex Equity',
+    'CME': 'CME Globex Equity',
     'CMEGlobex_Equity': 'CME Globex Equity',
 })
 _PMC_CALENDAR_NAMES: frozenset[str] = frozenset(pmc.get_calendar_names())
@@ -144,12 +145,6 @@ def _standard_calendar_annual_sessions(calendar_id: str) -> float | None:
     return None
 
 
-def _count_weekdays_in_span(start: pd.Timestamp, span_days: int, weekdays: Iterable[int]) -> int:
-    full_weeks, rem = divmod(span_days, 7)
-    start_wd = start.weekday()
-    return sum(full_weeks + (1 if ((wd - start_wd) % 7) < rem else 0) for wd in weekdays)
-
-
 def _annual_sessions_from_explicit_dates(
     session_dates: pd.DatetimeIndex,
     start: pd.Timestamp,
@@ -162,21 +157,17 @@ def _annual_sessions_from_explicit_dates(
         return 252.0
     active_weekdays = set(session_dates.weekday.tolist())
     span_days = int((end - start).days) + 1
-    density = len(session_dates) / float(span_days)
-    possible_active = _count_weekdays_in_span(start, span_days, active_weekdays)
-    fill_ratio = len(session_dates) / float(possible_active) if possible_active > 0 else 0.0
-    if len(active_weekdays) == 7 and fill_ratio >= 0.90:
-        return 365.0
-    if len(active_weekdays) == 5 and fill_ratio >= 0.77:
-        return 252.0
-    possible_bdays = _count_weekdays_in_span(start, span_days, (0, 1, 2, 3, 4))
-    if possible_bdays < 5 and active_weekdays <= {0, 1, 2, 3, 4} and len(session_dates) == possible_bdays:
-        return 252.0
-    if fill_ratio >= 0.85 and len(active_weekdays) in (1, 2, 3, 4, 6):
-        return _annual_sessions_from_weekdays(active_weekdays)
     if use_intervals and len(session_dates) >= 2 and (interval_days := int((end - start).days)) > 0:
-        return 365.0 * (len(session_dates) - 1) / float(interval_days)
-    return 365.0 * density
+        raw = 365.0 * (len(session_dates) - 1) / float(interval_days)
+    else:
+        raw = 365.0 * len(session_dates) / float(span_days)
+    if len(active_weekdays) == 7:
+        cap = 365.0
+    elif len(active_weekdays) == 6:
+        cap = 365.0 * 6.0 / 7.0
+    else:
+        cap = 252.0
+    return min(cap, raw)
 
 
 def _declared_custom_dates(spec: Mapping[str, object]) -> pd.DatetimeIndex:
@@ -568,6 +559,70 @@ def _custom_schedule(spec: Mapping[str, object], start: pd.Timestamp, end: pd.Ti
     return result, timezone.key
 
 
+@dataclass(frozen=True)
+class _CalendarHashContext:
+    calendar_key: str
+    reference_key: str
+    timezone: str
+    overrides_sha256: str
+    sessions: dict[View, dict[str, Session]]
+    daily_anchor: str = 'close'
+    custom_eth: dict[str, tuple[Segment, ...]] | None = None
+
+
+def _compute_calendar_hash_from_context(
+    ctx: _CalendarHashContext, start: pd.Timestamp, end: pd.Timestamp,
+) -> str:
+    payload = {
+        'calendar': ctx.calendar_key,
+        'reference': ctx.reference_key,
+        'start': str(start),
+        'end': str(end),
+        'timezone': ctx.timezone,
+        'overrides_sha256': ctx.overrides_sha256,
+        'sessions': {
+            v: [(item.session_date, [(a.isoformat(), b.isoformat()) for a, b in item.segments])
+                for item in days.values()]
+            for v, days in ctx.sessions.items()
+        },
+    }
+    if ctx.daily_anchor != 'close':
+        payload['daily_anchor'] = ctx.daily_anchor
+    if ctx.custom_eth is not None:
+        payload['custom_sessions'] = [
+            (day, [(a.isoformat(), b.isoformat()) for a, b in segments])
+            for day, segments in ctx.custom_eth.items()
+        ]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _slice_hash_context(
+    ctx: _CalendarHashContext, start: pd.Timestamp, end: pd.Timestamp,
+) -> _CalendarHashContext:
+    sub_sessions = {
+        v: {day: item for day, item in days.items() if start <= pd.Timestamp(day) <= end}
+        for v, days in ctx.sessions.items()
+    }
+    sub_custom_eth = (
+        {
+            day: segments
+            for day, segments in ctx.custom_eth.items()
+            if start - pd.Timedelta(days=7) <= pd.Timestamp(day) <= end + pd.Timedelta(days=7)
+        }
+        if ctx.custom_eth is not None
+        else None
+    )
+    return _CalendarHashContext(
+        calendar_key=ctx.calendar_key,
+        reference_key=ctx.reference_key,
+        timezone=ctx.timezone,
+        overrides_sha256=ctx.overrides_sha256,
+        sessions=sub_sessions,
+        daily_anchor=ctx.daily_anchor,
+        custom_eth=sub_custom_eth,
+    )
+
+
 def _compute_calendar_hash(
     calendar_key: str,
     reference_key: str,
@@ -580,27 +635,16 @@ def _compute_calendar_hash(
     daily_anchor: str = 'close',
     custom_eth: dict[str, tuple[Segment, ...]] | None = None,
 ) -> str:
-    payload = {
-        'calendar': calendar_key,
-        'reference': reference_key,
-        'start': str(start),
-        'end': str(end),
-        'timezone': timezone,
-        'overrides_sha256': hashlib.sha256(overrides_raw).hexdigest(),
-        'sessions': {
-            v: [(item.session_date, [(a.isoformat(), b.isoformat()) for a, b in item.segments])
-                for item in days.values()]
-            for v, days in sessions.items()
-        },
-    }
-    if daily_anchor != 'close':
-        payload['daily_anchor'] = daily_anchor
-    if custom_eth is not None:
-        payload['custom_sessions'] = [
-            (day, [(a.isoformat(), b.isoformat()) for a, b in segments])
-            for day, segments in custom_eth.items()
-        ]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    ctx = _CalendarHashContext(
+        calendar_key=calendar_key,
+        reference_key=reference_key,
+        timezone=timezone,
+        overrides_sha256=hashlib.sha256(overrides_raw).hexdigest(),
+        sessions=sessions,
+        daily_anchor=daily_anchor,
+        custom_eth=custom_eth,
+    )
+    return _compute_calendar_hash_from_context(ctx, start, end)
 
 
 class SessionCalendar:
@@ -662,17 +706,16 @@ class SessionCalendar:
                 )
         else:
             self._annual_sessions_basis = _pmc_annual_sessions_basis(calendar, self._padded_sessions['ETH'])
-        self._calendar_hash = _compute_calendar_hash(
-            self.calendar_id,
-            self.rth_reference_calendar,
-            self.start,
-            self.end,
-            self.timezone,
-            raw,
-            self._sessions,
+        self._hash_context = _CalendarHashContext(
+            calendar_key=self.calendar_id,
+            reference_key=self.rth_reference_calendar,
+            timezone=self.timezone,
+            overrides_sha256=hashlib.sha256(raw).hexdigest(),
+            sessions=self._sessions,
             daily_anchor=daily_anchor,
             custom_eth=eth if effective_custom is not None else None,
         )
+        self._calendar_hash = _compute_calendar_hash_from_context(self._hash_context, self.start, self.end)
 
     def _set_schedule(self, eth: dict[str, tuple[Segment, ...]], reference: dict[str, tuple[Segment, ...]],
                       daily_anchor: str) -> None:
@@ -805,9 +848,14 @@ class SessionCalendar:
             pmc.get_calendar(template_calendar), calendar._padded_sessions['ETH'],
         )
         hash_calendar = template_calendar if calendar_id in (VERIFIED_XSHG, template_calendar) else calendar_id
-        calendar._calendar_hash = _compute_calendar_hash(
-            hash_calendar, hash_calendar, start_day, end_day, tz_name, raw, calendar._sessions,
+        calendar._hash_context = _CalendarHashContext(
+            calendar_key=hash_calendar,
+            reference_key=hash_calendar,
+            timezone=tz_name,
+            overrides_sha256=hashlib.sha256(raw).hexdigest(),
+            sessions=calendar._sessions,
         )
+        calendar._calendar_hash = _compute_calendar_hash_from_context(calendar._hash_context, start_day, end_day)
         return calendar
 
     def _require_clock(self) -> None:
@@ -918,6 +966,7 @@ class SessionCalendar:
                 f'{self._calendar_hash} != {pmc_calendar.calendar_hash}'
             )
         self._calendar_hash = pmc_calendar.calendar_hash
+        self._hash_context = pmc_calendar._hash_context
         return pmc_calendar
 
     def _view(self, view: View) -> None:
@@ -1082,8 +1131,9 @@ class TradingCalendar(SessionCalendar):
         end: str | pd.Timestamp | None = None,
     ) -> TradingCalendar:
         """Convert or slice a SessionCalendar into a TradingCalendar, preserving annual basis and hash."""
-        sub_start = calendar.start if start is None else _day(start)
-        sub_end = calendar.end if end is None else _day(end)
+        parent_start, parent_end = _day(calendar.start), _day(calendar.end)
+        sub_start = parent_start if start is None else _day(start)
+        sub_end = parent_end if end is None else _day(end)
         converted = cls(
             calendar.sessions(sub_start, sub_end),
             sub_start,
@@ -1091,11 +1141,23 @@ class TradingCalendar(SessionCalendar):
             calendar_id=calendar.calendar_id,
             annual_sessions_basis=_calendar_base_annual_sessions(calendar),
         )
-        if (sub_start, sub_end) == (calendar.start, calendar.end):
-            if hasattr(calendar, '_calendar_hash'):
-                converted._calendar_hash = calendar._calendar_hash
-            elif hasattr(calendar, '_intervals'):
-                converted._calendar_hash = calendar.calendar_hash
+        parent_hash = (
+            calendar._calendar_hash
+            if hasattr(calendar, '_calendar_hash')
+            else (calendar.calendar_hash if hasattr(calendar, '_intervals') else None)
+        )
+        ctx = getattr(calendar, '_hash_context', None)
+        if parent_hash is not None:
+            converted._source_calendar_hash = parent_hash
+        if (sub_start, sub_end) == (parent_start, parent_end):
+            if parent_hash is not None:
+                converted._calendar_hash = parent_hash
+            if ctx is not None:
+                converted._hash_context = ctx
+        elif isinstance(ctx, _CalendarHashContext):
+            sub_ctx = _slice_hash_context(ctx, sub_start, sub_end)
+            converted._hash_context = sub_ctx
+            converted._calendar_hash = _compute_calendar_hash_from_context(sub_ctx, sub_start, sub_end)
         return converted
 
     def __setstate__(self, state: dict) -> None:

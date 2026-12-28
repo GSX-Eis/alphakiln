@@ -650,6 +650,13 @@ def test_calendar_annual_periods_fail_closed_and_i1_static_nere3476():
         ),
         # Other standard 5-day and 7-day calendars keep declarative basis even over sparse windows
         ('NYSE', ['2024-09-30', '2024-10-08', '2024-10-09'], '2024-09-29', '2024-10-12', 252.0),
+        (
+            'CME',
+            ['2024-09-30', '2024-10-08', '2024-10-09', '2024-10-10', '2024-10-11'],
+            '2024-09-29',
+            '2024-10-12',
+            252.0,
+        ),
         ('CMEGlobex_Equity', ['2024-09-30', '2024-10-08', '2024-10-09'], '2024-09-29', '2024-10-12', 252.0),
         ('SHFE', ['2024-09-30', '2024-10-08', '2024-10-09'], '2024-09-29', '2024-10-12', 252.0),
         ('UTC_24X7', ['2024-09-30', '2024-10-08', '2024-10-09'], '2024-09-29', '2024-10-12', 365.0),
@@ -688,55 +695,82 @@ def test_standard_calendar_id_declarative_basis_across_holidays_nere3525(
 
 
 @pytest.mark.parametrize(
-    ('sessions', 'start', 'end_13', 'end_14', 'expected_13', 'expected_14'),
+    ('sessions', 'start_a', 'end_a', 'start_b', 'end_b', 'expected_a', 'expected_b', 'max_ratio'),
     [
         # SF-D3: weekly sparse anonymous dates must not cliff from 252.0 (13d) -> 52.14 (14d)
-        (['2024-01-01', '2024-01-08'], '2024-01-01', '2024-01-13', '2024-01-14', 365.0 / 7.0, 365.0 / 7.0),
+        (
+            ['2024-01-01', '2024-01-08'],
+            '2024-01-01', '2024-01-13',
+            '2024-01-01', '2024-01-14',
+            365.0 * 2.0 / 13.0, 365.0 * 2.0 / 14.0, 14.0 / 13.0,
+        ),
+        # R1 P1-1: 7 sessions across 5 weekdays extending 13d -> 14d stays smooth (no 252 -> 182.5 jump)
+        (
+            ['2024-01-02', '2024-01-03', '2024-01-04', '2024-01-05', '2024-01-08', '2024-01-09', '2024-01-10'],
+            '2024-01-02', '2024-01-14',
+            '2024-01-02', '2024-01-15',
+            365.0 * 7.0 / 13.0, 365.0 * 7.0 / 14.0, 14.0 / 13.0,
+        ),
+        # R1 P1-1: shifting start earlier by 1 day (13d -> 14d) is equally smooth
+        (
+            ['2024-01-02', '2024-01-03', '2024-01-04', '2024-01-05', '2024-01-08', '2024-01-09', '2024-01-10'],
+            '2024-01-02', '2024-01-14',
+            '2024-01-01', '2024-01-14',
+            365.0 * 7.0 / 13.0, 365.0 * 7.0 / 14.0, 14.0 / 13.0,
+        ),
+        # R1 P1-1: 4 Mon-Thu sessions extending end from Thu (4d) -> Fri (5d) stay at 252.0
+        (
+            ['2024-01-01', '2024-01-02', '2024-01-03', '2024-01-04'],
+            '2024-01-01', '2024-01-04',
+            '2024-01-01', '2024-01-05',
+            252.0, 252.0, 1.0,
+        ),
         # 2-weekday sparse schedule (Mon + Thu) stays continuous across 13 -> 14
         (
             ['2024-01-01', '2024-01-04', '2024-01-08', '2024-01-11'],
-            '2024-01-01',
-            '2024-01-13',
-            '2024-01-14',
-            365.0 * 2.0 / 7.0,
-            365.0 * 2.0 / 7.0,
+            '2024-01-01', '2024-01-13',
+            '2024-01-01', '2024-01-14',
+            365.0 * 4.0 / 13.0, 365.0 * 4.0 / 14.0, 14.0 / 13.0,
         ),
         # Irregular non-weekday-aligned sparse schedule transitions smoothly (14/13 ratio, no cliff)
-        (['2024-01-01', '2024-01-10'], '2024-01-01', '2024-01-13', '2024-01-14', 365.0 * 2.0 / 13.0, 365.0 * 2.0 / 14.0),
+        (
+            ['2024-01-01', '2024-01-10'],
+            '2024-01-01', '2024-01-13',
+            '2024-01-01', '2024-01-14',
+            365.0 * 2.0 / 13.0, 365.0 * 2.0 / 14.0, 14.0 / 13.0,
+        ),
         # 6-day schedule stays continuous across 13 -> 14
         (
             [d.strftime('%Y-%m-%d') for d in pd.date_range('2026-03-02', '2026-03-14') if d.weekday() != 6],
-            '2026-03-02',
-            '2026-03-14',
-            '2026-03-15',
-            365.0 * 6.0 / 7.0,
-            365.0 * 6.0 / 7.0,
+            '2026-03-02', '2026-03-14',
+            '2026-03-02', '2026-03-15',
+            365.0 * 6.0 / 7.0, 365.0 * 6.0 / 7.0, 1.0,
         ),
     ],
 )
 def test_anonymous_sparse_dates_no_span_13_14_cliff_nere3525(
-    sessions, start, end_13, end_14, expected_13, expected_14,
+    sessions, start_a, end_a, start_b, end_b, expected_a, expected_b, max_ratio,
 ):
-    """NERE-3525 SF-D3: anonymous sparse explicit date calendars have no 13->14 day threshold cliff."""
+    """NERE-3525 SF-D3 + R1 P1-1: explicit date calendars stay continuous across coverage boundary shifts."""
     from utils.session_calendar import calendar_annual_sessions
 
     for ctor in (SessionCalendar.from_sessions, TradingCalendar):
-        cal_13 = ctor(sessions, start, end_13)
-        cal_14 = ctor(sessions, start, end_14)
-        val_13 = calendar_annual_sessions(cal_13)
-        val_14 = calendar_annual_sessions(cal_14)
-        assert val_13 == pytest.approx(expected_13)
-        assert val_14 == pytest.approx(expected_14)
-        assert max(val_13 / val_14, val_14 / val_13) <= 14.0 / 13.0 + 1e-9
+        cal_a = ctor(sessions, start_a, end_a)
+        cal_b = ctor(sessions, start_b, end_b)
+        val_a = calendar_annual_sessions(cal_a)
+        val_b = calendar_annual_sessions(cal_b)
+        assert val_a == pytest.approx(expected_a)
+        assert val_b == pytest.approx(expected_b)
+        assert max(val_a, val_b) / min(val_a, val_b) <= max_ratio + 1e-9
 
     # Explicit annual_sessions_basis override and fail-closed validation
-    custom = TradingCalendar(sessions, start, end_13, annual_sessions_basis=120.0)
+    custom = TradingCalendar(sessions, start_a, end_a, annual_sessions_basis=120.0)
     assert calendar_annual_sessions(custom) == pytest.approx(120.0)
-    custom_sess = SessionCalendar.from_sessions(sessions, start, end_13, annual_sessions_basis=120.0)
+    custom_sess = SessionCalendar.from_sessions(sessions, start_a, end_a, annual_sessions_basis=120.0)
     assert calendar_annual_sessions(custom_sess) == pytest.approx(120.0)
     for bad in (0, -10.0, float('nan'), float('inf'), True, '252'):
         with pytest.raises(ValueError, match='annual_sessions_basis'):
-            TradingCalendar(sessions, start, end_13, annual_sessions_basis=bad)  # type: ignore[arg-type]
+            TradingCalendar(sessions, start_a, end_a, annual_sessions_basis=bad)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -847,11 +881,36 @@ def test_downstream_trading_calendar_conversions_preserve_basis_and_hash_nere352
     assert (cal_sliced.start, cal_sliced.end) == (sub_start, sub_end)
     assert cal_sliced._annual_sessions_basis == pytest.approx(expected_basis)
     assert calendar_annual_sessions(cal_sliced) == pytest.approx(expected_basis)
-    # Full-range from_calendar preserves both basis and hash; truncated slice preserves basis without stale hash.
+    # R1 P1-2: cropped sub-window exposes a valid semantic calendar_hash bound to its actual coverage
+    # and preserves parent provenance (_source_calendar_hash).
+    assert cal_sliced.calendar_hash != expected_hash
+    assert cal_sliced._source_calendar_hash == expected_hash
+    if src_cal.calendar_id == 'XSHG':
+        expected_sub = TradingCalendar.from_pmc(str(sub_start.date()), str(sub_end.date()))
+        assert cal_sliced.calendar_hash == expected_sub.calendar_hash
+        assert cal_sliced.verify_pmc_consistency().calendar_hash == expected_sub.calendar_hash
+    elif src_cal.calendar_id == 'UTC_24X7':
+        expected_sub = SessionCalendar('UTC_24X7', sub_start, sub_end)
+        assert cal_sliced.calendar_hash == expected_sub.calendar_hash
+    else:
+        expected_sub = SessionCalendar('W_MON_CUSTOM', sub_start, sub_end, custom_sessions={
+            'timezone': 'UTC', 'weekdays': [0], 'segments': [{'open': '09:00', 'close': '16:00'}],
+        })
+        assert cal_sliced.calendar_hash == expected_sub.calendar_hash
+
+    # R1 P1-2 exact PMC crop parity (including nested crop and verified National Day window)
+    pmc_parent = TradingCalendar.from_pmc('2024-09-29', '2024-10-12')
+    pmc_expected = TradingCalendar.from_pmc('2024-10-08', '2024-10-10')
+    pmc_cropped = TradingCalendar.from_calendar(pmc_parent, start='2024-10-08', end='2024-10-10')
+    assert pmc_cropped.sessions().equals(pmc_expected.sessions())
+    assert calendar_annual_sessions(pmc_cropped) == calendar_annual_sessions(pmc_parent)
+    assert pmc_cropped.calendar_hash == pmc_expected.calendar_hash
+    assert pmc_cropped._source_calendar_hash == pmc_parent.calendar_hash
+
+    # Full-range from_calendar preserves both basis and hash verbatim.
     cal_full = TradingCalendar.from_calendar(src_cal, start=src_cal.start, end=src_cal.end)
     assert cal_full._annual_sessions_basis == pytest.approx(expected_basis)
     assert cal_full.calendar_hash == expected_hash
-    assert not hasattr(cal_sliced, '_calendar_hash')
 
     # Explicit custom annual_sessions_basis survives sub-window slicing verbatim (I1 truncation invariance).
     custom_parent = TradingCalendar(sessions, src_cal.start, src_cal.end, 'CUSTOM_ANON', annual_sessions_basis=123.5)
