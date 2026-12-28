@@ -508,6 +508,67 @@ class TestPartialRebalance:
             weights = runner._blend_partial_rebalance(target, weights)
         assert weights.get("B", 0.0) > 0.999
 
+    @pytest.mark.parametrize(
+        "target,prev",
+        [
+            ({"A": float("nan"), "B": -0.5}, {"A": 0.5, "B": -0.5}),
+            ({"A": 0.5, "B": float("inf")}, {"A": 0.5, "B": -0.5}),
+            ({"A": 0.5, "B": -0.5}, {"A": float("-inf"), "B": 0.5}),
+        ],
+    )
+    def test_nere3546_ce5_rejects_non_finite_weights(self, target, prev):
+        runner = _runner(
+            {"partial_rebalance": {"enabled": True, "trade_rate": 0.5, "min_weight": 0.0}}
+        )
+        with pytest.raises(ValueError, match="non-finite"):
+            runner._blend_partial_rebalance(target, prev)
+
+    def test_nere3546_ce5a_long_short_rotation_preserves_shorts(self):
+        """CE-5a: Long-short rotation keeps shorts, net=0, gross=1."""
+        runner = _runner(
+            {"partial_rebalance": {"enabled": True, "trade_rate": 0.5, "min_weight": 0.02}}
+        )
+        blended = runner._blend_partial_rebalance(
+            {"C": 0.5, "D": -0.5}, {"A": 0.5, "B": -0.5}
+        )
+        assert blended == pytest.approx(
+            {"A": 0.25, "B": -0.25, "C": 0.25, "D": -0.25}, abs=1e-12
+        )
+        assert sum(blended.values()) == pytest.approx(0.0, abs=1e-12)
+        assert sum(abs(v) for v in blended.values()) == pytest.approx(1.0, abs=1e-12)
+
+    def test_nere3546_ce5b_long_short_full_reversal_has_no_fixed_point_trap(self):
+        """CE-5b: Full sign reversal converges geometrically without L1 re-amplification trap."""
+        runner = _runner(
+            {"partial_rebalance": {"enabled": True, "trade_rate": 0.3, "min_weight": 0.0}}
+        )
+        target = {"A": -0.5, "B": 0.5}
+        w1 = runner._blend_partial_rebalance(target, {"A": 0.5, "B": -0.5})
+        assert w1 == pytest.approx({"A": 0.2, "B": -0.2}, abs=1e-12)
+        w2 = runner._blend_partial_rebalance(target, w1)
+        assert w2 == pytest.approx({"A": -0.01, "B": 0.01}, abs=1e-12)
+
+        w = w2
+        for _ in range(18):
+            w = runner._blend_partial_rebalance(target, w)
+        assert w == pytest.approx(target, abs=1e-3)
+
+        # Over-gross prev scales down to target_gross, never up
+        scaled_down = runner._blend_partial_rebalance(
+            {"C": 0.5, "D": -0.5}, {"A": 1.0, "B": -1.0}
+        )
+        assert scaled_down == pytest.approx(
+            {"A": 0.35, "B": -0.35, "C": 0.15, "D": -0.15}, abs=1e-12
+        )
+
+    def test_nere3546_ce5c_pure_short_partial_rebalance(self):
+        """CE-5c (unit): Pure short book preserves negative weights during rotation."""
+        runner = _runner(
+            {"partial_rebalance": {"enabled": True, "trade_rate": 0.5, "min_weight": 0.02}}
+        )
+        blended = runner._blend_partial_rebalance({"S2": -1.0}, {"S1": -1.0})
+        assert blended == pytest.approx({"S1": -0.5, "S2": -0.5}, abs=1e-12)
+
 
 class TestCrisisGuard:
     def _runner_cg(self, **cg_kwargs) -> VectorBTBacktestRunner:
@@ -571,6 +632,205 @@ class TestCrisisGuard:
         rets = pd.Series(0.0, index=dates)
         exposure = runner._compute_exposure_by_date(rets, list(dates[2:]), price, list(price.columns))
         assert all(v == 0.0 for v in exposure.values())
+
+    @pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+    def test_nere3546_ce3a_breadth_excludes_nan_denominator_and_is_scale_invariant(
+        self, scale_k: float
+    ):
+        """CE-3a & I7: 6 NaN + 4 active names down -8% yields breadth 1.0 and triggers derisk."""
+        dates = pd.bdate_range("2024-01-02", periods=5)
+        cols = [f"S{i}" for i in range(10)]
+        prices = pd.DataFrame(np.nan, index=dates, columns=cols)
+        for col in cols[:4]:
+            prices[col] = np.array([100.0, 100.0, 92.0, 92.0, 92.0]) * scale_k
+
+        runner = _runner(
+            {
+                "risk_overlay": {
+                    "breadth_filter": {
+                        "enabled": True,
+                        "loss_threshold": -0.05,
+                        "breadth_threshold": 0.5,
+                        "derisk_exposure": 0.5,
+                    },
+                    "crisis_guard": {
+                        "enabled": True,
+                        "min_triggers": 1,
+                        "hard_exit_triggers": 9,
+                        "derisk_exposure": 0.4,
+                        "cooldown_days": 0,
+                        "signals": {
+                            "limit_down": {"enabled": False},
+                            "turnover_collapse": {"enabled": False},
+                            "spread": {"enabled": False},
+                            "breadth": {
+                                "enabled": True,
+                                "loss_threshold": -0.05,
+                                "breadth_threshold": 0.5,
+                            },
+                        },
+                    },
+                }
+            }
+        )
+        votes = runner._crisis_guard_vote_series(
+            runner.overlay["risk_overlay"]["crisis_guard"], cols, prices
+        )
+        assert len(votes) == 1
+        assert bool(votes[0].loc[dates[2]]) is True
+        assert bool(votes[0].loc[dates[3]]) is False
+
+        rets = pd.Series(0.0, index=dates)
+        exposure = runner._compute_exposure_by_date(rets, [dates[3]], prices, cols)
+        # Both breadth_filter (0.5) and crisis_guard (0.4) fire on dates[2] -> 0.20 at dates[3]
+        assert exposure[dates[3]] == pytest.approx(0.20, abs=1e-12)
+
+    def test_nere3546_ce3b_all_nan_roll_day_does_not_trigger_or_fallback_to_prior_crash(self):
+        """CE-3b (I3): All-NaN roll day after crash yields NaN breadth -> False, exposure=1.0."""
+        dates = pd.bdate_range("2024-01-02", periods=5)
+        cols = ["S0", "S1", "S2", "S3"]
+        rets_panel = pd.DataFrame(
+            [
+                [0.0, 0.0, 0.0, 0.0],
+                [-0.10, -0.10, -0.10, -0.10],
+                [np.nan, np.nan, np.nan, np.nan],
+                [0.01, 0.01, 0.01, 0.01],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+            index=dates,
+            columns=cols,
+        )
+        price_stub = pd.DataFrame(100.0, index=dates, columns=cols)
+        price_stub.attrs["continuous_returns"] = rets_panel
+
+        runner = _runner(
+            {
+                "risk_overlay": {
+                    "breadth_filter": {
+                        "enabled": True,
+                        "loss_threshold": -0.05,
+                        "breadth_threshold": 0.5,
+                        "derisk_exposure": 0.5,
+                    },
+                    "crisis_guard": {
+                        "enabled": True,
+                        "min_triggers": 1,
+                        "hard_exit_triggers": 9,
+                        "derisk_exposure": 0.4,
+                        "cooldown_days": 0,
+                        "signals": {
+                            "limit_down": {"enabled": False},
+                            "turnover_collapse": {"enabled": False},
+                            "spread": {"enabled": False},
+                            "breadth": {
+                                "enabled": True,
+                                "loss_threshold": -0.05,
+                                "breadth_threshold": 0.5,
+                            },
+                        },
+                    },
+                }
+            }
+        )
+        from factor_synthesis.vectorbt_adapter.equity_runner.risk_overlay import (
+            _loss_breadth_series,
+        )
+
+        breadth = _loss_breadth_series(rets_panel, -0.05)
+        assert float(breadth.loc[dates[1]]) == pytest.approx(1.0, abs=1e-12)
+        assert pd.isna(breadth.loc[dates[2]])
+
+        votes = runner._crisis_guard_vote_series(
+            runner.overlay["risk_overlay"]["crisis_guard"], cols, price_stub
+        )
+        assert len(votes) == 1
+        assert bool(votes[0].loc[dates[1]]) is True
+        assert bool(votes[0].loc[dates[2]]) is False
+
+        exposure = runner._compute_exposure_by_date(
+            pd.Series(0.0, index=dates), [dates[2], dates[3]], price_stub, cols
+        )
+        # dates[2] reacts to dates[1] crash; dates[3] reacts to dates[2] all-NaN roll -> 1.0
+        assert exposure[dates[2]] == pytest.approx(0.20, abs=1e-12)
+        assert exposure[dates[3]] == pytest.approx(1.0, abs=1e-12)
+
+    def test_nere3546_ce3c_strict_returns_and_limit_down_reject_gaps_and_nonpositive(self):
+        """CE-3c (I1): Suspended/<=0 prices produce NaN returns and are excluded from limit-down."""
+        from factor_synthesis.vectorbt_adapter.slot_provider import (
+            SlotDataProvider,
+            risk_breadth_returns,
+            strict_returns_from_prices,
+        )
+
+        dates = pd.bdate_range("2024-01-02", periods=6)
+        prices = pd.DataFrame(
+            {
+                "GAP": [100.0, np.nan, np.nan, 80.0, np.nan, 75.0],
+                "NONPOS": [100.0, 0.0, 100.0, -5.0, 100.0, np.inf],
+            },
+            index=dates,
+        )
+        r_strict = strict_returns_from_prices(prices)
+        assert r_strict.isna().all().all()
+        r_breadth = risk_breadth_returns(
+            prices, ["GAP", "NONPOS"], attr_rets=None, concrete_df=None
+        )
+        assert r_breadth is not None and r_breadth.isna().all().all()
+        assert trailing_volatility(["GAP", "NONPOS"], prices, dates[-1], 6) == {
+            "GAP": None,
+            "NONPOS": None,
+        }
+
+        provider = SlotDataProvider(frequency="1d")
+        spread_frame = pd.DataFrame(
+            {
+                "date": list(dates[:4]) * 2,
+                "index_code": ["MICRO"] * 4 + ["BENCH"] * 4,
+                "close": [100.0, np.nan, np.nan, 80.0, 100.0, 101.0, 102.0, 103.0],
+            }
+        )
+        z = provider._compute_spread_z(
+            spread_frame,
+            "MICRO",
+            "BENCH",
+            {"spread_window_days": 1, "zscore_window_days": 20},
+            ("k",),
+        )
+        assert z is not None and z.empty
+
+        # pool_limit_down_fraction excludes close=NaN and close<=0 from denominator
+        d0 = pd.Timestamp("2024-01-02", tz="UTC")
+        d1 = pd.Timestamp("2024-01-03", tz="UTC")
+        bars_mixed = pd.DataFrame(
+            {
+                "timestamp_utc": [d0, d0, d0, d1, d1],
+                "close": [9.0, np.nan, 0.0, np.nan, -1.0],
+                "low_limit": [9.0, 9.0, 9.0, 9.0, 9.0],
+                "paused": [0, 0, 0, 0, 0],
+            }
+        )
+        fake_slot = SimpleNamespace(
+            bar_feed=SimpleNamespace(read_execution_bars=lambda *a, **k: bars_mixed)
+        )
+        provider._resolve_slot_and_conn = lambda *a, **k: (fake_slot, None, None)
+        provider._window_utc_bounds = lambda *a, **k: (d0, d1)
+        frac = provider.pool_limit_down_fraction(["S0", "S1", "S2"], None, None)
+        assert frac is not None
+        assert list(frac.index) == [d0]
+        assert float(frac.loc[d0]) == pytest.approx(1.0, abs=1e-12)
+
+        bars_all_bad = pd.DataFrame(
+            {
+                "timestamp_utc": [d0, d0],
+                "close": [np.nan, -2.0],
+                "low_limit": [9.0, 9.0],
+            }
+        )
+        fake_slot_bad = SimpleNamespace(
+            bar_feed=SimpleNamespace(read_execution_bars=lambda *a, **k: bars_all_bad)
+        )
+        provider._resolve_slot_and_conn = lambda *a, **k: (fake_slot_bad, None, None)
+        assert provider.pool_limit_down_fraction(["S0", "S1"], None, None) is None
 
 
 class TestEquityRunnerInvariantsAndAnnualization:
@@ -1184,3 +1444,94 @@ class TestEquityRunnerInvariantsAndAnnualization:
         weights_by_bar = pf.asset_value(group_by=False).div(pf.value(), axis=0)
         assert float(weights_by_bar.max().max()) <= 0.40 + 1e-9
         assert float(pf.cash().loc[dates[3]]) == pytest.approx(20_000.0, abs=1e-6)
+
+    def test_nere3546_ce5c_long_short_partial_rebalance_e2e_max_weight_and_i6(
+        self, monkeypatch
+    ) -> None:
+        """CE-5c (I6): E2E allow_short + partial_rebalance + max_weight keeps shorts, |w_i|<=0.35, and I6."""
+        dates = pd.bdate_range("2024-02-01", periods=6)
+        cols = ["A", "B", "C", "D"]
+        monkeypatch.setattr(
+            "utils.trading_calendar.load_trading_calendar",
+            lambda *a, **k: TradingCalendar(dates, dates[0], dates[-1]),
+        )
+        # Days 0..2: A highest (+), D lowest (-); Days 3..5: B highest (+), C lowest (-)
+        scores = pd.DataFrame(
+            [
+                [4.0, 3.0, 2.0, 1.0],
+                [4.0, 3.0, 2.0, 1.0],
+                [4.0, 3.0, 2.0, 1.0],
+                [2.0, 4.0, 1.0, 3.0],
+                [2.0, 4.0, 1.0, 3.0],
+                [2.0, 4.0, 1.0, 3.0],
+            ],
+            index=dates,
+            columns=cols,
+        )
+        prices = pd.DataFrame(100.0, index=dates, columns=cols)
+        runner = VectorBTBacktestRunner(
+            {
+                "top_k_strategy": {
+                    "top_k": 1,
+                    "allow_short": True,
+                    "cost_rate": 0.0,
+                    "slippage": 0.0,
+                    "init_cash": 100_000.0,
+                    "score_source": "input_factor",
+                    "enable_tday_filter": False,
+                    "portfolio_audit_enabled": False,
+                    "weighting": {"max_weight": 0.35},
+                    "partial_rebalance": {
+                        "enabled": True,
+                        "trade_rate": 0.5,
+                        "min_weight": 0.01,
+                    },
+                }
+            }
+        )
+        res = runner.run_backtest(
+            scores,
+            prices,
+            open_df=prices,
+            rebalance_dates=[
+                dates[1].to_pydatetime(),
+                dates[2].to_pydatetime(),
+                dates[4].to_pydatetime(),
+            ],
+        )
+        assert "error" not in res, res
+        pf = res["portfolio"]
+        asset_vals = pf.asset_value(group_by=False)
+        nav = pf.value()
+        cash = pf.cash()
+        assets = pf.assets()
+        weights_by_bar = asset_vals.div(nav, axis=0)
+
+        # Day 1 opens {A: +0.35, D: -0.35}; Day 2 unchanged signal must NOT wipe out short D
+        assert float(weights_by_bar.loc[dates[1], "A"]) == pytest.approx(0.35, abs=1e-6)
+        assert float(weights_by_bar.loc[dates[1], "D"]) == pytest.approx(-0.35, abs=1e-6)
+        assert float(weights_by_bar.loc[dates[2], "A"]) == pytest.approx(0.35, abs=1e-6)
+        assert float(weights_by_bar.loc[dates[2], "D"]) == pytest.approx(-0.35, abs=1e-6)
+        # Day 4 partially rotates toward {B: +0.5, C: -0.5} while preserving residual shorts
+        assert float(weights_by_bar.loc[dates[4], "D"]) < 0.0
+        assert float(weights_by_bar.loc[dates[4], "C"]) < 0.0
+        assert float(weights_by_bar.loc[dates[4], "B"]) > 0.0
+        assert float(weights_by_bar.abs().max().max()) <= 0.35 + 1e-9
+
+        # I6 accounting & position continuity: pos_t == pos_{t-1} + fills_t
+        np.testing.assert_allclose(
+            (cash + asset_vals.sum(axis=1)).to_numpy(float),
+            nav.to_numpy(float),
+            rtol=0.0,
+            atol=1e-9,
+        )
+        orders = pf.orders.records_readable
+        for i, dt in enumerate(dates):
+            for col in cols:
+                prev_pos = 0.0 if i == 0 else float(assets.iloc[i - 1][col])
+                bar_orders = orders[(orders["Timestamp"] == dt) & (orders["Column"] == col)]
+                fills = sum(
+                    float(row["Size"]) if row["Side"] == "Buy" else -float(row["Size"])
+                    for _, row in bar_orders.iterrows()
+                )
+                assert float(assets.iloc[i][col]) == pytest.approx(prev_pos + fills, abs=1e-9)

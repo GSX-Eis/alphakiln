@@ -9,9 +9,12 @@ import numpy as np
 import pandas as pd
 
 from ..slot_provider import (
+    apply_magnitude_caps,
     extract_risk_attrs,
     same_contract_returns_from_prices,
     slice_causal_history,
+    strict_returns_from_prices,
+    validate_max_weight,
 )
 
 
@@ -83,7 +86,7 @@ def shrunk_covariance(
         rets = (
             same_contract_returns_from_prices(window, concrete_df).iloc[1:]
             if concrete_df is not None
-            else window.pct_change().iloc[1:]
+            else strict_returns_from_prices(window).iloc[1:]
         ).dropna(how="all")
     if len(rets) < min_obs:
         return None
@@ -203,8 +206,15 @@ def mvo_weights(
     failure); the caller falls back to signal weighting.
     """
     log = logger or logging.getLogger(__name__)
+    cap = validate_max_weight(max_weight)
     n = len(selected)
     if n < 2:
+        return None
+    if cap is not None and cap * n < 1.0 - 1e-9:
+        log.warning(
+            f"[Overlay] MVO max_weight={cap} infeasible for full investment across "
+            f"{n} names ({cap * n:.2f} < 1.0); falling back"
+        )
         return None
     try:
         from scipy.optimize import minimize
@@ -259,9 +269,7 @@ def mvo_weights(
     )
     w_eq = np.full(n, 1.0 / n)
 
-    upper = 1.0
-    if max_weight is not None and float(max_weight) * n >= 1.0 - 1e-9:
-        upper = float(max_weight)
+    upper = min(1.0, cap) if cap is not None else 1.0
     bounds = [(0.0, upper)] * n
     constraints: List[Dict[str, Any]] = [
         {
@@ -318,9 +326,15 @@ def mvo_weights(
             f"[Overlay] MVO solver failed at {as_of_date}: {result.message}"
         )
         return None
-    weights = np.clip(result.x, 0.0, None)
+    weights = np.clip(result.x, 0.0, upper)
+    weights[weights < 1e-12] = 0.0
     total = float(weights.sum())
-    if total <= 0:
+    if total <= 0.0:
         return None
     weights = weights / total
-    return {stock: float(w) for stock, w in zip(selected, weights)}
+    weight_map = {stock: float(w) for stock, w in zip(selected, weights)}
+    if cap is not None and any(w > cap + 1e-12 for w in weight_map.values()):
+        weight_map = apply_magnitude_caps(
+            weight_map, {stock: cap for stock in selected}
+        )
+    return weight_map
