@@ -760,8 +760,8 @@ def test_wide_integer_external_factor_prefix(kw):
 
 
 @pytest.mark.parametrize('hole, expected, ret', [
-    (2, [1, 1, 0, 1], 5.04),
-    (3, [1, 1, 1, 0], 22.68),
+    (2, [1, 1, 0, 1], 10.08),
+    (3, [1, 1, 1, 0], 30.24),
 ])
 def test_embedded_int64_sparse_bar_parity(hole, expected, ret):
     t = pd.date_range('2026-01-02T14:30Z', periods=4, freq='1min')

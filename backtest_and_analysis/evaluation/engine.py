@@ -19,7 +19,7 @@ from .quantiles import QuantileFit, QuantileScheme, Standardization
 from .split import SplitConfig, SplitEvaluation, evaluate_splits
 from .time_series import evaluate_time_series
 from .types import (
-    CrossSectionResult, HACInterval, ReturnMode, ReturnUnit, TimeSeriesInstrument, TimeSeriesResult,
+    CrossSectionResult, HACInterval, ICMethod, ReturnMode, ReturnUnit, TimeSeriesInstrument, TimeSeriesResult,
 )
 
 AnalysisMode = Literal["cross_sectional", "time_series"]
@@ -76,9 +76,10 @@ class _TimeSeriesReference:
 def _matching_time_series_points(
     sample: DescriptiveSample, valid: npt.NDArray[np.bool_], horizon: int,
     source: EvaluationPanel, reference: _TimeSeriesReference | None,
+    ic_method: ICMethod = "spearman",
 ) -> tuple[dict[Hashable, TimeSeriesInstrument], set[Hashable]]:
     points, phase_zero = {}, set()
-    if (reference is None or reference.statistics.ic_method != "spearman"
+    if (reference is None or reference.statistics.ic_method != ic_method
             or horizon not in reference.statistics.horizons):
         return points, phase_zero
 
@@ -109,6 +110,7 @@ def _matching_time_series_points(
 def _observed_section_statistics(
     sample: DescriptiveSample, valid: npt.NDArray[np.bool_], horizon: int, source: EvaluationPanel,
     splits: Mapping[str, SplitEvaluation], min_samples: int, calibration_scenario: str | None,
+    ic_method: ICMethod = "spearman", alpha: float = 0.05,
 ) -> tuple[CorrelationResult | None, HACInterval | None]:
     if sample.inference_times is None:
         return None, None
@@ -120,7 +122,7 @@ def _observed_section_statistics(
     reasons = np.empty(len(pending), dtype=object)
     for evaluation in splits.values():
         reference = evaluation.statistics
-        if (not isinstance(reference, CrossSectionResult) or reference.ic_method != "spearman"
+        if (not isinstance(reference, CrossSectionResult) or reference.ic_method != ic_method
                 or reference.min_samples != min_samples or horizon not in reference.horizons
                 or not panel.assets.equals(reference.assets)):
             continue
@@ -136,7 +138,7 @@ def _observed_section_statistics(
         ic, hac = result.ic, result.hac
         if (rows.size == len(pending) and reference.datetimes.equals(sample.inference_times)
                 and hac.bandwidth_method == "fixed" and hac.method_version is None
-                and hac.lag == horizon - 1 and hac.alpha == 0.05 and calibration_scenario is None):
+                and hac.lag == horizon - 1 and hac.alpha == alpha and calibration_scenario is None):
             return ic, hac
         matched = positions[rows]
         values[rows], counts[rows], reasons[rows] = ic.values[matched], ic.counts[matched], ic.reasons[matched]
@@ -144,7 +146,8 @@ def _observed_section_statistics(
     if pending.all():
         return None, None
     if pending.any():
-        values[pending], counts[pending], reasons[pending] = kernels.spearman(
+        correlate = kernels.spearman if ic_method == "spearman" else kernels.pearson
+        values[pending], counts[pending], reasons[pending] = correlate(
             panel.factor[pending], panel.returns[horizon][pending], valid=valid[pending], min_samples=min_samples,
         )
     return CorrelationResult(values, counts, reasons), None
@@ -321,6 +324,10 @@ class EvaluationEngine:
             descriptive = self._describe(
                 descriptive_samples, n_quantiles, statistics_options.get("min_samples", 3), panel,
                 {} if statistics_options.get("_legacy_ic_rounding") else splits, calibration_scenario, None,
+                ic_method=statistics_options.get("ic_method", "spearman"),
+                return_mode=return_mode,
+                direction=direction,
+                alpha=statistics_options.get("alpha", 0.05),
             )
             return EngineResult(self.analysis_mode, self.frequency, return_mode, splits, descriptive)
 
@@ -353,13 +360,19 @@ class EvaluationEngine:
         descriptive = self._describe(
             descriptive_samples, n_quantiles, statistics_options.get("min_samples", 3), panel,
             {} if statistics_options.get("_legacy_ic_rounding") else splits, calibration_scenario, reference,
+            ic_method=statistics_options.get("ic_method", "spearman"),
+            return_mode=return_mode,
+            direction=direction,
+            alpha=statistics_options.get("alpha", 0.05),
         )
         return EngineResult(self.analysis_mode, self.frequency, return_mode, splits, descriptive)
 
     def _describe(
         self, samples: Mapping[int, DescriptiveSample] | None, n_quantiles: int, min_samples: int,
         source: EvaluationPanel, splits: Mapping[str, SplitEvaluation], calibration_scenario: str | None,
-        reference: _TimeSeriesReference | None,
+        reference: _TimeSeriesReference | None, *,
+        ic_method: ICMethod = "spearman", return_mode: ReturnMode = "raw",
+        direction: int = 1, alpha: float = 0.05,
     ) -> dict[int, TimeSeriesResult | CrossSectionResult]:
         results = {}
         for horizon, sample in (samples or {}).items():
@@ -368,9 +381,11 @@ class EvaluationEngine:
             valid = (panel.valid[horizon] & _eligible_signals(panel, None, observed)
                      & np.isfinite(panel.returns[horizon]))
             if self.analysis_mode == "time_series":
-                points, phase_zero = _matching_time_series_points(sample, valid, horizon, source, reference)
+                points, phase_zero = _matching_time_series_points(
+                    sample, valid, horizon, source, reference, ic_method=ic_method,
+                )
                 results[horizon] = evaluate_time_series(
-                    panel, None, block_length=horizon,
+                    panel, None, block_length=horizon, ic_method=ic_method, direction=direction, alpha=alpha,
                     signal_valid=panel.valid[horizon], expected_grid=sample.observed, min_samples=min_samples,
                     n_quantiles=n_quantiles, all_non_overlapping_phases=False, return_diagnostics=False,
                     portfolio_diagnostics=False, _point_estimates=points, _reuse_phase_zero=phase_zero,
@@ -378,9 +393,11 @@ class EvaluationEngine:
             else:
                 point, hac = _observed_section_statistics(
                     sample, valid, horizon, source, splits, min_samples, calibration_scenario,
+                    ic_method=ic_method, alpha=alpha,
                 )
                 results[horizon] = evaluate_cross_section(
-                    panel, frequency="bar", hac_lag=horizon - 1, alpha=0.05,
+                    panel, frequency="bar", hac_lag=horizon - 1, ic_method=ic_method,
+                    return_mode=return_mode, direction=direction, alpha=alpha,
                     signal_valid=panel.valid[horizon], min_samples=min_samples,
                     n_quantiles=n_quantiles, signal_diagnostics=False, return_diagnostics=False,
                     portfolio_diagnostics=False, _point_ic=point, _point_hac=hac,

@@ -278,9 +278,26 @@ def compute_cross_section_portfolio_metrics(
         r1_dec = panel.returns[h1] / 100.0 if return_unit == "percent" else panel.returns[h1]
         paired = panel.valid[h1] & eligible & np.isfinite(r1_dec)
         nonzero_w = w != 0.0
-        if (has_paired_nz := (nonzero_w & paired).any(axis=1)).any():
-            bar_pnl[has_paired_nz] = np.where(paired, w * r1_dec, 0.0)[has_paired_nz].sum(axis=1)
-        bar_pnl[(~nonzero_w.any(axis=1)) & paired.any(axis=1)] = 0.0
+        has_nz = nonzero_w.any(axis=1)
+        full_row = has_nz & (~nonzero_w | paired).all(axis=1)
+        if full_row.any():
+            r_full = np.where(paired[full_row], r1_dec[full_row], 0.0)
+            bar_pnl[full_row] = np.where(paired[full_row], w[full_row] * r_full, 0.0).sum(axis=1)
+        partial_idx = np.flatnonzero(has_nz & ~full_row)
+        if partial_idx.size:
+            w_p, p_p = w[partial_idx], paired[partial_idx]
+            r_p = np.where(p_p, r1_dec[partial_idx], 0.0)
+            pos_m, neg_m = (w_p > 0.0) & p_p, (w_p < 0.0) & p_p
+            long_sum = np.where(pos_m, w_p, 0.0).sum(axis=1)
+            short_sum = np.where(neg_m, -w_p, 0.0).sum(axis=1)
+            both_legs = (long_sum > 0.0) & (short_sum > 0.0)
+            if both_legs.any():
+                long_pnl = np.where(pos_m[both_legs], w_p[both_legs] * r_p[both_legs], 0.0).sum(axis=1)
+                short_pnl = np.where(neg_m[both_legs], w_p[both_legs] * r_p[both_legs], 0.0).sum(axis=1)
+                bar_pnl[partial_idx[both_legs]] = (
+                    0.5 * long_pnl / long_sum[both_legs] + 0.5 * short_pnl / short_sum[both_legs]
+                )
+        bar_pnl[(~has_nz) & paired.any(axis=1)] = 0.0
 
     return _build_portfolio_metrics_from_bars(
         scope="cross_sectional", instrument_id=None, book=1.0, capital_base=0.5,

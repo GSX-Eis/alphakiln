@@ -630,6 +630,10 @@ def _select_out_of_pool_isolation_sessions(
         masked = masked_by_sess.get(sess, set())
         return any(last_s > sess and inst not in masked for inst, last_s in last_in_sess.items())
 
+    def _is_reentry_lag_capable(sess: str) -> bool:
+        masked = masked_by_sess.get(sess, set())
+        return len(masked) >= 2 and any(last_s > sess and inst in masked for inst, last_s in last_in_sess.items())
+
     chosen = ordered_candidates[:max_sessions]
     lag_in_chosen = [s for s in chosen if _is_lag_capable(s)]
     if lag_in_chosen:
@@ -637,6 +641,10 @@ def _select_out_of_pool_isolation_sessions(
     for s in ordered_candidates[max_sessions:]:
         if _is_lag_capable(s):
             return [*chosen, s]
+    if not any(_is_reentry_lag_capable(s) for s in chosen):
+        for s in ordered_candidates[max_sessions:]:
+            if _is_reentry_lag_capable(s):
+                return [*chosen, s]
     return chosen
 
 
@@ -695,6 +703,86 @@ def _without_future_pool_members(
         factor.stock_pools_by_period = orig_pools
 
 
+def _clone_instrument_metadata_attrs(
+    attrs: Mapping[str, Any] | None,
+    source_id: Any,
+    clone_ids: Sequence[Any],
+) -> dict[str, Any]:
+    """Copy attrs and append cloned instrument_metadata records for synthetic probe instruments."""
+    if not attrs:
+        return {}
+    out = dict(attrs)
+    meta = out.get("instrument_metadata")
+    if not clone_ids or not isinstance(meta, (list, tuple)):
+        return out
+    entries = list(meta)
+    known = {e.get("instrument_id") for e in entries if isinstance(e, Mapping)}
+    base = next(
+        (e for e in entries if isinstance(e, Mapping) and str(e.get("instrument_id")) == str(source_id)),
+        next((e for e in entries if isinstance(e, Mapping)), None),
+    )
+    if base is None:
+        return out
+    for cid in clone_ids:
+        if cid not in known:
+            entries.append({**base, "instrument_id": cid})
+            known.add(cid)
+    out["instrument_metadata"] = entries
+    return out
+
+
+def _sync_probe_bar_context(
+    bars: pd.DataFrame | None,
+    grid: pd.DataFrame,
+    calendars: Any,
+) -> tuple[pd.DataFrame | None, Any]:
+    """Align bars.attrs['instrument_metadata'] and calendars with synthetic probe instruments in grid."""
+    if grid.empty or "instrument_id" not in grid.columns:
+        return bars, calendars
+    grid_ids = list(dict.fromkeys(grid["instrument_id"].tolist()))
+    cals_out = calendars
+    if isinstance(calendars, Mapping) and calendars:
+        missing_cals = [cid for cid in grid_ids if cid not in calendars]
+        if missing_cals:
+            cals_out = dict(calendars)
+            fallback_cal = next(iter(calendars.values()))
+            unique_cals = {id(c) for c in calendars.values()}
+            if len(unique_cals) == 1 or "timestamp_utc" not in grid.columns:
+                for cid in missing_cals:
+                    cals_out[cid] = fallback_cal
+            else:
+                by_inst_ts = {
+                    inst: tuple(grp["timestamp_utc"].tolist())
+                    for inst, grp in grid.loc[grid["instrument_id"].isin(calendars)].groupby("instrument_id", sort=False)
+                }
+                for cid in missing_cals:
+                    cid_ts = tuple(grid.loc[grid["instrument_id"].eq(cid), "timestamp_utc"].tolist())
+                    matched = next((inst for inst, ts in by_inst_ts.items() if ts == cid_ts), None)
+                    cals_out[cid] = calendars[matched] if matched is not None else fallback_cal
+
+    bars_out = bars
+    if isinstance(bars, pd.DataFrame) and isinstance(bars.attrs.get("instrument_metadata"), (list, tuple)):
+        entries = list(bars.attrs["instrument_metadata"])
+        known = {e.get("instrument_id") for e in entries if isinstance(e, Mapping)}
+        missing_meta = [cid for cid in grid_ids if cid not in known]
+        if missing_meta:
+            grid_meta = grid.attrs.get("instrument_metadata")
+            grid_by_id = (
+                {e.get("instrument_id"): e for e in grid_meta if isinstance(e, Mapping)}
+                if isinstance(grid_meta, (list, tuple))
+                else {}
+            )
+            fallback_meta = next((e for e in entries if isinstance(e, Mapping)), None)
+            for cid in missing_meta:
+                if cid in grid_by_id:
+                    entries.append(dict(grid_by_id[cid]))
+                elif fallback_meta is not None:
+                    entries.append({**fallback_meta, "instrument_id": cid})
+            bars_out = bars.copy(deep=False)
+            bars_out.attrs = {**dict(bars.attrs), "instrument_metadata": entries}
+    return bars_out, cals_out
+
+
 def _augment_counterfactual_refs(
     grid: pd.DataFrame,
     future_keys: pd.DataFrame,
@@ -747,7 +835,7 @@ def _augment_counterfactual_refs(
         ref_ids.append(ref_id)
     aug = pd.concat(parts, ignore_index=True)
     if grid.attrs:
-        aug.attrs = dict(grid.attrs)
+        aug.attrs = _clone_instrument_metadata_attrs(grid.attrs, base_inst, ref_ids)
     return aug, tuple(ref_ids)
 
 
@@ -787,6 +875,35 @@ def _run_dynamic_pool_union_truncation(
         del union_full_df
 
 
+def _append_ghost_out_of_pool_instrument(grid: pd.DataFrame) -> pd.DataFrame:
+    """Append one never-in-pool ghost instrument cloning a full calendar grid with all rows masked."""
+    if grid.empty or "instrument_id" not in grid.columns:
+        return grid
+    base_inst = grid.groupby("instrument_id", sort=True, observed=True).size().idxmax()
+    base_rows = grid.loc[grid["instrument_id"].eq(base_inst)].copy()
+    if base_rows.empty:
+        return grid
+    existing = set(grid["instrument_id"].astype(str).unique())
+    ghost_id = "__causal_probe_oop_0"
+    while ghost_id in existing:
+        ghost_id = f"_{ghost_id}"
+    base_rows.attrs = {}
+    inst_dtype = grid["instrument_id"].dtype
+    ghost_dtype = object if isinstance(inst_dtype, pd.CategoricalDtype) else inst_dtype
+    base_rows["instrument_id"] = pd.Series(ghost_id, index=base_rows.index, dtype=ghost_dtype)
+    ghost = bar_bridge.mask_bar_grid_out_of_pool(base_rows, np.zeros(len(base_rows), dtype=bool))
+    ghost.attrs = {}
+    grid_clean = grid.copy(deep=False)
+    grid_clean.attrs = {}
+    for col in grid_clean.columns:
+        if grid_clean[col].dtype != ghost[col].dtype:
+            grid_clean[col] = grid_clean[col].astype(ghost[col].dtype)
+    aug = pd.concat([grid_clean, ghost], ignore_index=True)
+    if grid.attrs:
+        aug.attrs = _clone_instrument_metadata_attrs(grid.attrs, base_inst, (ghost_id,))
+    return aug
+
+
 def _run_dynamic_pool_isolation_probe(
     factor: Any,
     grid: pd.DataFrame,
@@ -800,18 +917,110 @@ def _run_dynamic_pool_isolation_probe(
     rtol: float,
     atol: float,
 ) -> None:
-    """Reject default factor-mode factors whose in-pool values change when out-of-pool rows are masked."""
+    """Reject dynamic-pool factors leaking out-of-pool values, row counts, or lagged reentry sections."""
+    if grid.empty or "session_id" not in grid.columns:
+        return
+    pool_mask = bar_bridge._pool_mask(factor, grid)
+    mode = getattr(factor, "dynamic_pool_mode", "factor")
+    if mode != "factor":
+        if not pool_mask.any():
+            return
+        checks.append("dynamic_pool_out_of_pool_isolation")
+        ghost_grid = _append_ghost_out_of_pool_instrument(grid)
+        ghost_df = eval_masked_fn(ghost_grid)
+        in_keys = grid.loc[pool_mask, _BAR_KEYS]
+        in_keys.attrs = {}
+        cutoff_sess = str(grid.loc[pool_mask, "session_id"].iloc[0])
+        _record_compare(
+            state,
+            in_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
+            in_keys.merge(ghost_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
+            keys=_BAR_KEYS, cutoff=pd.Timestamp(cutoff_sess),
+            check_type="dynamic_pool_out_of_pool_isolation", reason="out_of_pool_section_contamination",
+            rtol=rtol, atol=atol,
+        )
+        del ghost_grid, ghost_df
+        return
+
     iso_sessions = _select_out_of_pool_isolation_sessions(factor, grid, times, priority_cutoffs)
     if not iso_sessions:
         return
     checks.append("dynamic_pool_out_of_pool_isolation")
-    pool_mask = bar_bridge._pool_mask(factor, grid)
     sess_series = grid["session_id"].astype(str)
-    for iso_sess in iso_sessions:
+
+    def _check_lagged_isolation_subset(
+        iso_sess: str,
+        sess_hit: np.ndarray,
+        future_sess: np.ndarray,
+        mask_ids: set[Any],
+        target_mask: np.ndarray,
+        *,
+        precomputed_iso_df: pd.DataFrame | None = None,
+    ) -> None:
+        if state["reason"] is not None or not mask_ids or not target_mask.any():
+            return
+        future_keys = grid.loc[target_mask, _BAR_KEYS]
+        future_keys.attrs = {}
+        inst_masked = grid["instrument_id"].isin(mask_ids).to_numpy()
+        local_iso_df = precomputed_iso_df
+        if local_iso_df is None:
+            sub_grid = bar_bridge.mask_bar_grid_out_of_pool(grid, ~(sess_hit & inst_masked))
+            local_iso_df = eval_masked_fn(sub_grid)
+            del sub_grid
+        future_full = future_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+        future_iso = future_keys.merge(local_iso_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+        passed, diff, nan_cnt, samples = _compare_long_values(
+            future_full, future_iso, keys=_BAR_KEYS,
+            cutoff_label=_format_ts(pd.Timestamp(iso_sess)),
+            check_type="dynamic_pool_out_of_pool_isolation", rtol=rtol, atol=atol,
+        )
+        if passed:
+            state["diff"] = _merge_max_diff(state["diff"], diff)
+            state["nan"] += nan_cnt
+            return
+        # If masked instruments reenter strictly after iso_sess, confirm via counterfactual pool
+        # excluding mask_ids on session_id > iso_sess so compliant I4 reentry + in-pool
+        # cross-section normalization is distinguished from true lagged out-of-pool leaks.
+        if (future_sess & pool_mask & inst_masked).any():
+            aug_grid, ref_ids = _augment_counterfactual_refs(
+                grid, future_keys, future_sess, pool_mask, inst_masked,
+            )
+            with _without_future_pool_members(
+                factor, sess_series, iso_sess, mask_ids, extra_future_ids=ref_ids,
+            ) as applied:
+                if applied:
+                    aug_mask = (
+                        aug_grid["session_id"].astype(str).eq(iso_sess).to_numpy()
+                        & aug_grid["instrument_id"].isin(mask_ids).to_numpy()
+                    )
+                    cf_full_df = eval_masked_fn(aug_grid.copy())
+                    cf_iso_df = eval_masked_fn(
+                        bar_bridge.mask_bar_grid_out_of_pool(aug_grid, ~aug_mask)
+                    )
+                    _record_compare(
+                        state,
+                        future_keys.merge(cf_full_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
+                        future_keys.merge(cf_iso_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
+                        keys=_BAR_KEYS, cutoff=pd.Timestamp(iso_sess),
+                        check_type="dynamic_pool_out_of_pool_isolation",
+                        reason="out_of_pool_section_contamination",
+                        rtol=rtol, atol=atol,
+                    )
+                    del cf_full_df, cf_iso_df, aug_grid
+                    return
+        state["diff"] = _merge_max_diff(state["diff"], diff)
+        state["nan"] += nan_cnt
+        if state["reason"] is None:
+            state["reason"] = "out_of_pool_section_contamination"
+        state["samples"].extend(samples[: max(0, 5 - len(state["samples"]))])
+
+    for idx, iso_sess in enumerate(iso_sessions):
         if state["reason"] is not None:
             break
         sess_hit = sess_series.eq(iso_sess).to_numpy()
         masked_grid = bar_bridge.mask_bar_grid_out_of_pool(grid, ~(sess_hit & ~pool_mask))
+        if idx == 0:
+            masked_grid = _append_ghost_out_of_pool_instrument(masked_grid)
         iso_df = eval_masked_fn(masked_grid)
         in_keys = grid.loc[sess_hit & pool_mask, _BAR_KEYS]
         in_keys.attrs = {}
@@ -824,63 +1033,38 @@ def _run_dynamic_pool_isolation_probe(
             rtol=rtol, atol=atol,
         )
         if state["reason"] is not None:
+            del masked_grid, iso_df
             break
-        # Check subsequent in-pool rows for lagged cross-sectional contamination, excluding instruments
-        # masked on iso_sess so legitimate I4 reentry rolling factors are not penalized.
         masked_ids = set(grid.loc[sess_hit & ~pool_mask, "instrument_id"])
         future_sess = sess_series.gt(iso_sess).to_numpy()
         inst_masked = grid["instrument_id"].isin(masked_ids).to_numpy()
-        future_mask = future_sess & pool_mask & ~inst_masked
-        future_keys = grid.loc[future_mask, _BAR_KEYS]
-        future_keys.attrs = {}
-        if not future_keys.empty:
-            future_full = future_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
-            future_iso = future_keys.merge(iso_df, on=_BAR_KEYS, how="left", validate="one_to_one")
-            passed, diff, nan_cnt, samples = _compare_long_values(
-                future_full, future_iso, keys=_BAR_KEYS,
-                cutoff_label=_format_ts(pd.Timestamp(iso_sess)),
-                check_type="dynamic_pool_out_of_pool_isolation", rtol=rtol, atol=atol,
-            )
-            if passed:
-                state["diff"] = _merge_max_diff(state["diff"], diff)
-                state["nan"] += nan_cnt
-                continue
-            # If masked instruments reenter strictly after iso_sess, confirm via counterfactual pool
-            # excluding masked_ids on session_id > iso_sess so compliant I4 reentry + in-pool
-            # cross-section normalization is distinguished from true lagged out-of-pool leaks.
-            if (future_sess & pool_mask & inst_masked).any():
-                aug_grid, ref_ids = _augment_counterfactual_refs(
-                    grid, future_keys, future_sess, pool_mask, inst_masked,
-                )
-                with _without_future_pool_members(
-                    factor, sess_series, iso_sess, masked_ids, extra_future_ids=ref_ids,
-                ) as applied:
-                    if applied:
-                        aug_mask = (
-                            aug_grid["session_id"].astype(str).eq(iso_sess).to_numpy()
-                            & aug_grid["instrument_id"].isin(masked_ids).to_numpy()
-                        )
-                        cf_full_df = eval_masked_fn(aug_grid.copy())
-                        cf_iso_df = eval_masked_fn(
-                            bar_bridge.mask_bar_grid_out_of_pool(aug_grid, ~aug_mask)
-                        )
-                        _record_compare(
-                            state,
-                            future_keys.merge(cf_full_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
-                            future_keys.merge(cf_iso_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
-                            keys=_BAR_KEYS, cutoff=pd.Timestamp(iso_sess),
-                            check_type="dynamic_pool_out_of_pool_isolation",
-                            reason="out_of_pool_section_contamination",
-                            rtol=rtol, atol=atol,
-                        )
-                        del cf_full_df, cf_iso_df, aug_grid, masked_grid, iso_df
-                        continue
-            state["diff"] = _merge_max_diff(state["diff"], diff)
-            state["nan"] += nan_cnt
-            if state["reason"] is None:
-                state["reason"] = "out_of_pool_section_contamination"
-            state["samples"].extend(samples[: max(0, 5 - len(state["samples"]))])
+        _check_lagged_isolation_subset(
+            iso_sess, sess_hit, future_sess, masked_ids, future_sess & pool_mask & ~inst_masked,
+            precomputed_iso_df=iso_df,
+        )
         del masked_grid, iso_df
+        if state["reason"] is not None:
+            break
+        if len(masked_ids) >= 2:
+            reentering = sorted(
+                set(grid.loc[future_sess & pool_mask & inst_masked, "instrument_id"]),
+                key=str,
+            )
+            if reentering:
+                non_reentering = masked_ids - set(reentering)
+                r_even, r_odd = reentering[0::2], reentering[1::2]
+                if r_odd:
+                    _check_lagged_isolation_subset(
+                        iso_sess, sess_hit, future_sess,
+                        set(r_even) | non_reentering,
+                        future_sess & pool_mask & grid["instrument_id"].isin(r_odd).to_numpy(),
+                    )
+                if state["reason"] is None and r_even:
+                    _check_lagged_isolation_subset(
+                        iso_sess, sess_hit, future_sess,
+                        set(r_odd) | non_reentering,
+                        future_sess & pool_mask & grid["instrument_id"].isin(r_even).to_numpy(),
+                    )
 
 
 def _find_dynamic_pool_boundary_cutoffs(
@@ -3003,7 +3187,6 @@ def _verify_slot_factor(
         state["reason"] is None
         and bar_grid
         and _is_dynamic_pool_active(factor)
-        and getattr(factor, "dynamic_pool_mode", "factor") == "factor"
         and isinstance(full_grid, pd.DataFrame)
         and not full_grid.empty
     ):
@@ -3016,7 +3199,7 @@ def _verify_slot_factor(
                 extra = mg.loc[~mg["instrument_id"].isin(known), _BAR_KEYS]
                 if not extra.empty:
                     extra.attrs = {}
-                    ts_meta = clock.drop_duplicates(subset=["timestamp_utc"]).drop(columns=["instrument_id"])
+                    ts_meta = full_clock.drop_duplicates(subset=["timestamp_utc"]).drop(columns=["instrument_id"])
                     ts_meta.attrs = {}
                     extra_clk = extra.merge(ts_meta, on="timestamp_utc", how="left", validate="many_to_one")[clock.columns]
                     extra_clk.attrs = {}
@@ -3025,9 +3208,10 @@ def _verify_slot_factor(
                     eval_clk = pd.concat([clk_clean, extra_clk], ignore_index=True)
                     if clock.attrs:
                         eval_clk.attrs = dict(clock.attrs)
+            iso_bars, iso_cals = _sync_probe_bar_context(bars_iso, mg, cals_iso)
             return _build_slot_runner(
                 factor, candidate_mode=candidate_mode, bar_grid=True,
-                read_slot_bars=lambda *a, _b=bars_iso, _g=mg, _c=cals_iso, **kw: (_b, _g, _c),
+                read_slot_bars=lambda *a, _b=iso_bars, _g=mg, _c=iso_cals, **kw: (_b, _g, _c),
                 pit_read_slot_bars=None, single_anchor_reader=None,
             )(eval_clk, clock)
 
@@ -3912,7 +4096,6 @@ def _verify_dynamic_bar_grid_factor(
     if (
         state["reason"] is None
         and _is_dynamic_pool_active(factor)
-        and getattr(factor, "dynamic_pool_mode", "factor") == "factor"
     ):
         iso_src = fixed_full_in if pit_enabled else bar_ctx["raw_work"]
         iso_times = fixed_times if pit_enabled else bar_ctx["raw_times"]
@@ -3920,9 +4103,15 @@ def _verify_dynamic_bar_grid_factor(
 
         def _eval_iso_masked(masked_src: pd.DataFrame) -> pd.DataFrame:
             if pit_enabled:
-                _bind_bar_context(factor, fixed_full_bars, masked_src, calendars)
+                iso_bars, iso_cals = _sync_probe_bar_context(fixed_full_bars, masked_src, calendars)
+                _bind_bar_context(factor, iso_bars, masked_src, iso_cals)
                 return _eval_bar_grid_factor_frame(factor, masked_src, bar_factor_frame=bar_factor_frame)
-            return _eval_bar_win(masked_src, None)
+            iso_bars, iso_cals = _sync_probe_bar_context(bars, masked_src, calendars)
+            win_in = _prepare_bar_window_input(
+                factor, iso_bars, masked_src, iso_cals, pit_enabled=False, pit_factor_col=pit_factor_col,
+                pit_as_of=None,
+            )
+            return _eval_bar_grid_factor_frame(factor, win_in, bar_factor_frame=bar_factor_frame)
 
         _run_dynamic_pool_isolation_probe(
             factor, iso_src, iso_times, pool_bar_cutoffs, full_df,
