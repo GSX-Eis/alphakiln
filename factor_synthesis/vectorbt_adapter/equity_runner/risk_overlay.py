@@ -17,6 +17,7 @@ from ..slot_provider import (
     risk_breadth_returns,
     same_contract_returns_from_prices,
     slice_causal_history,
+    strict_returns_from_prices,
     validate_max_weight,
 )
 from .optimizer import parse_mvo_config
@@ -371,16 +372,31 @@ def trailing_volatility(
     rets_df = (
         same_contract_returns_from_prices(window[present], concrete_df).iloc[1:]
         if concrete_df is not None
-        else None
+        else strict_returns_from_prices(window[present]).iloc[1:]
     )
     for stock in present:
-        rets = (
-            rets_df[stock].dropna()
-            if rets_df is not None
-            else window[stock].pct_change().dropna()
-        )
+        rets = rets_df[stock].dropna()
         result[stock] = float(rets.std()) if len(rets) >= 2 else None
     return result
+
+
+def _loss_breadth_series(
+    daily_rets: pd.DataFrame,
+    loss_threshold: float,
+) -> pd.Series:
+    """Compute per-bar fraction of finite returns strictly below ``loss_threshold``.
+
+    Rows with zero valid finite observations return ``NaN`` while preserving index
+    alignment so downstream ``breadth >= threshold`` evaluates to ``False`` without
+    falling back to an earlier session.
+    """
+    if daily_rets.empty or len(daily_rets.columns) == 0:
+        return pd.Series(np.nan, index=daily_rets.index, dtype=float)
+    numeric = daily_rets.apply(pd.to_numeric, errors="coerce").astype(float)
+    valid = numeric.notna() & np.isfinite(numeric)
+    valid_count = valid.sum(axis=1).astype(float)
+    loss_count = (valid & (numeric < loss_threshold)).sum(axis=1).astype(float)
+    return loss_count.div(valid_count.where(valid_count > 0.0, np.nan))
 
 
 def load_external_regime_signal(
@@ -504,7 +520,7 @@ def crisis_guard_vote_series(
             price_df, pool_stocks, attr_rets=attr_rets, concrete_df=concrete_df
         )
         if daily_rets is not None:
-            breadth = (daily_rets < br["loss_threshold"]).mean(axis=1)
+            breadth = _loss_breadth_series(daily_rets, br["loss_threshold"])
             votes.append(breadth >= br["breadth_threshold"])
     if sigs["spread"]["enabled"]:
         sp = dict(sigs["spread"])
@@ -598,7 +614,7 @@ def compute_exposure_by_date(
             price_df, pool_stocks, attr_rets=attr_rets, concrete_df=concrete_df
         )
         if daily_rets is not None:
-            breadth_series = (daily_rets < bf["loss_threshold"]).mean(axis=1)
+            breadth_series = _loss_breadth_series(daily_rets, bf["loss_threshold"])
             breadth_idx = pd.DatetimeIndex(
                 [
                     provider.norm_bar_ts(ts, daily_naive=is_daily_naive)

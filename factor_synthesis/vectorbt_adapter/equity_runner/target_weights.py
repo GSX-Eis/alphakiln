@@ -187,20 +187,47 @@ def blend_partial_rebalance(
     """Garleanu-Pedersen style partial adjustment toward the target book."""
     rate = float(partial_rebalance_cfg["trade_rate"])
     min_weight = float(partial_rebalance_cfg["min_weight"])
-    prev_total = sum(w for w in prev_weight_map.values() if w > 0)
-    if prev_total <= 1e-12:
-        return dict(target_map)
-    prev_norm = {s: w / prev_total for s, w in prev_weight_map.items() if w > 0}
-    names = sorted(set(prev_norm) | set(target_map))
+    target_vals = {s: float(w) for s, w in target_map.items()}
+    prev_vals = {s: float(w) for s, w in prev_weight_map.items()}
+    if any(not math.isfinite(w) for w in target_vals.values()) or any(
+        not math.isfinite(w) for w in prev_vals.values()
+    ):
+        raise ValueError("blend_partial_rebalance received non-finite weights")
+
+    if all(w >= 0.0 for w in target_vals.values()) and all(
+        w >= 0.0 for w in prev_vals.values()
+    ):
+        prev_total = sum(w for w in prev_vals.values() if w > 0.0)
+        if prev_total <= 1e-12:
+            return dict(target_vals)
+        prev_norm = {s: w / prev_total for s, w in prev_vals.items() if w > 0.0}
+        names = sorted(set(prev_norm) | set(target_vals))
+        blended = {
+            s: (1.0 - rate) * prev_norm.get(s, 0.0) + rate * target_vals.get(s, 0.0)
+            for s in names
+        }
+        blended = {s: w for s, w in blended.items() if w >= max(min_weight, 1e-9)}
+        total = sum(blended.values())
+        if total <= 1e-12:
+            return dict(target_vals)
+        return {s: w / total for s, w in blended.items()}
+
+    prev_gross = sum(abs(w) for w in prev_vals.values())
+    if prev_gross <= 1e-12:
+        return dict(target_vals)
+    target_gross = sum(abs(w) for w in target_vals.values())
+    if target_gross > 1e-12 and prev_gross > target_gross:
+        scale = target_gross / prev_gross
+        prev_eff = {s: w * scale for s, w in prev_vals.items()}
+    else:
+        prev_eff = prev_vals
+    names = sorted(set(prev_eff) | set(target_vals))
+    cutoff = max(min_weight, 1e-9)
     blended = {
-        s: (1.0 - rate) * prev_norm.get(s, 0.0) + rate * target_map.get(s, 0.0)
+        s: (1.0 - rate) * prev_eff.get(s, 0.0) + rate * target_vals.get(s, 0.0)
         for s in names
     }
-    blended = {s: w for s, w in blended.items() if w >= max(min_weight, 1e-9)}
-    total = sum(blended.values())
-    if total <= 1e-12:
-        return dict(target_map)
-    return {s: w / total for s, w in blended.items()}
+    return {s: w for s, w in blended.items() if abs(w) >= cutoff}
 
 
 def compute_overlay_weights(

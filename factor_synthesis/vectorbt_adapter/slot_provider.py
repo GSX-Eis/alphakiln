@@ -2361,8 +2361,8 @@ class SlotDataProvider:
             return None
         window = int(rf["spread_window_days"])
         z_window = int(rf["zscore_window_days"])
-        micro_ret = wide[micro_idx].pct_change(window)
-        bench_ret = wide[bench_idx].pct_change(window)
+        micro_ret = strict_returns_from_prices(wide[micro_idx], periods=window)
+        bench_ret = strict_returns_from_prices(wide[bench_idx], periods=window)
         spread = (micro_ret - bench_ret).dropna()
         rolling_mean = spread.rolling(z_window, min_periods=max(20, z_window // 5)).mean()
         rolling_std = spread.rolling(z_window, min_periods=max(20, z_window // 5)).std()
@@ -2394,16 +2394,21 @@ class SlotDataProvider:
             )
             if bars.empty or "low_limit" not in bars.columns or "close" not in bars.columns:
                 return None
+            close_num = pd.to_numeric(bars["close"], errors="coerce").astype(float)
+            low_limit_num = pd.to_numeric(bars["low_limit"], errors="coerce").astype(float)
+            valid = (
+                np.isfinite(close_num)
+                & (close_num > 0.0)
+                & np.isfinite(low_limit_num)
+                & (low_limit_num > 0.0)
+            )
             if "paused" in bars.columns:
-                bars = bars.loc[bars["paused"].isna() | (bars["paused"] == 0)]
-            bars = bars.loc[bars["low_limit"].notna() & (bars["low_limit"] > 0)]
-            if bars.empty:
+                valid = valid & (bars["paused"].isna() | (bars["paused"] == 0))
+            if not bool(valid.any()):
                 return None
-            hit = (
-                pd.to_numeric(bars["close"], errors="coerce")
-                <= pd.to_numeric(bars["low_limit"], errors="coerce") * 1.0001
-            ).astype(float)
-            grouped = hit.groupby(_session_or_bar_index(bars)).mean()
+            bar_idx = _session_or_bar_index(bars)
+            hit = (close_num <= low_limit_num * 1.0001).astype(float).where(valid, np.nan)
+            grouped = hit.groupby(bar_idx).mean()
             return grouped.sort_index()
         except Exception as exc:
             self.logger.warning(f"[Overlay] crisis_guard limit_down query failed ({exc}); skipping")
@@ -3112,17 +3117,38 @@ def extract_risk_attrs(
     return resolved_returns, concrete_df
 
 
+def strict_returns_from_prices(
+    prices: Union[pd.DataFrame, pd.Series],
+    periods: int = 1,
+) -> Union[pd.DataFrame, pd.Series]:
+    """Compute simple returns without forward-filling gaps or accepting non-positive prices."""
+    if isinstance(periods, bool):
+        raise ValueError(f"periods must be a positive integer, got {periods!r}")
+    step = int(periods)
+    if step <= 0:
+        raise ValueError(f"periods must be positive, got {periods!r}")
+    if isinstance(prices, pd.Series):
+        if prices.empty:
+            return pd.Series(index=prices.index, dtype=float, name=prices.name)
+        numeric = pd.to_numeric(prices, errors="coerce").astype(float)
+    else:
+        if prices.empty or len(prices.columns) == 0:
+            return pd.DataFrame(index=prices.index, columns=prices.columns, dtype=float)
+        numeric = prices.apply(pd.to_numeric, errors="coerce").astype(float)
+    prev = numeric.shift(step)
+    valid_px = np.isfinite(numeric) & (numeric > 0.0) & np.isfinite(prev) & (prev > 0.0)
+    raw_rets = numeric.div(prev).sub(1.0)
+    return raw_rets.where(valid_px & np.isfinite(raw_rets), np.nan)
+
+
 def same_contract_returns_from_prices(
     prices: pd.DataFrame,
     concrete_df: pd.DataFrame,
 ) -> pd.DataFrame:
     """Compute returns from spliced prices while masking cross-contract rolls to NaN."""
-    if prices.empty or len(prices.columns) == 0:
-        return pd.DataFrame(index=prices.index, columns=prices.columns, dtype=float)
-    numeric = prices.apply(pd.to_numeric, errors="coerce")
-    prev = numeric.shift(1)
-    valid_px = np.isfinite(numeric) & (numeric > 0.0) & np.isfinite(prev) & (prev > 0.0)
-    raw_rets = numeric.div(prev).sub(1.0).where(valid_px, np.nan)
+    raw_rets = strict_returns_from_prices(prices, periods=1)
+    if raw_rets.empty or len(raw_rets.columns) == 0:
+        return raw_rets
     c_sub = concrete_df.reindex(index=prices.index, columns=prices.columns)
     same_contract = c_sub.notna() & c_sub.shift(1).notna() & c_sub.eq(c_sub.shift(1))
     return raw_rets.where(same_contract, np.nan)
@@ -3202,4 +3228,4 @@ def risk_breadth_returns(
     sub_prices = price_df[pool_cols]
     if concrete_df is not None:
         return same_contract_returns_from_prices(sub_prices, concrete_df)
-    return sub_prices.pct_change()
+    return strict_returns_from_prices(sub_prices)

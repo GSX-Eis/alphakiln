@@ -263,3 +263,91 @@ def test_p2_09_causal_slicing_timezone_fail_closed_and_prefix_invariance(
         assert vols_full == {"S0": None, "S1": None} and vols_tamp == {"S0": None, "S1": None}
         assert mvo_runner._compute_overlay_weights(stocks, scores, tampered_df, as_of, {}) == {"S0": pytest.approx(2.0 / 3.0), "S1": pytest.approx(1.0 / 3.0)}
         assert vol_runner._compute_overlay_weights(stocks, scores, tampered_df, as_of, {}) == {"S0": pytest.approx(0.5), "S1": pytest.approx(0.5)}
+
+
+@pytest.mark.parametrize("bad_cap", [0.0, -0.1, float("nan"), float("inf"), True])
+@pytest.mark.parametrize("n_stocks", [1, 2])
+def test_nere3546_ce2a_mvo_weights_rejects_invalid_max_weight(
+    bad_cap: object, n_stocks: int
+) -> None:
+    """CE-2a: mvo_weights fails fast on invalid max_weight even when n < 2."""
+    from factor_synthesis.vectorbt_adapter.equity_runner import mvo_weights
+
+    stocks = [f"S{i}" for i in range(n_stocks)]
+    price_df = _price_df([0.02] * n_stocks, n_days=60, seed=17)
+    scores = pd.Series({s: float(i + 1) for i, s in enumerate(stocks)})
+    cfg = _runner().overlay["weighting"]["mvo"]
+    with pytest.raises(ValueError, match="max_weight"):
+        mvo_weights(stocks, scores, price_df, price_df.index[-1], {}, cfg, max_weight=bad_cap)  # type: ignore[arg-type]
+
+
+def test_nere3546_ce2b_mvo_infeasible_cap_returns_none_and_falls_back_with_cash(caplog) -> None:
+    """CE-2b: n=2, max_weight=0.4 returns None from mvo_weights and leaves 20% cash via fallback."""
+    runner = _runner(max_weight=0.4)
+    price_df = _price_df([0.02, 0.02], n_days=80, seed=19)
+    scores = pd.Series({"S0": 3.0, "S1": 1.0})
+
+    with caplog.at_level("WARNING"):
+        direct = runner._mvo_weights(["S0", "S1"], scores, price_df, price_df.index[-1], {})
+    assert direct is None
+    assert any("infeasible" in rec.message for rec in caplog.records)
+
+    weights = runner._compute_overlay_weights(
+        ["S0", "S1"], scores, price_df, price_df.index[-1], {}
+    )
+    assert runner._mvo_diagnostics[-1]["state"] == "fallback_signal"
+    assert weights == pytest.approx({"S0": 0.4, "S1": 0.4}, abs=1e-12)
+    assert sum(weights.values()) == pytest.approx(0.8, abs=1e-12)
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_nere3546_ce2c_mvo_clears_slsqp_dust_and_keeps_i7_scale_invariance(
+    monkeypatch, scale_k: float
+) -> None:
+    """CE-2c & I7: mvo_weights zeros SLSQP dust (<1e-12), caps overshoot, and is scale-invariant."""
+    from types import SimpleNamespace
+    import scipy.optimize
+    from factor_synthesis.vectorbt_adapter.equity_runner import apply_max_weight_cap, mvo_weights
+    from factor_synthesis.vectorbt_adapter.slot_provider import apply_magnitude_caps
+
+    price_df = _price_df([0.02, 0.02, 0.02], n_days=100, seed=23)
+    scaled_df = price_df * scale_k
+    stocks = ["S0", "S1", "S2"]
+    scores = pd.Series({"S0": 100.0, "S1": 100.0, "S2": -1000.0})
+    cfg = _runner({"risk_aversion": 0.5, "turnover_penalty": 0.0}).overlay["weighting"]["mvo"]
+
+    w_base = mvo_weights(stocks, scores, price_df, price_df.index[-1], {}, cfg, max_weight=0.5)
+    w_scaled = mvo_weights(stocks, scores, scaled_df, scaled_df.index[-1], {}, cfg, max_weight=0.5)
+    assert w_base is not None and w_scaled is not None
+    assert w_base["S2"] == 0.0
+    assert w_scaled["S2"] == 0.0
+    assert w_base == pytest.approx(w_scaled, abs=1e-12)
+    assert all(v <= 0.5 + 1e-12 for v in w_base.values())
+    assert apply_max_weight_cap(w_base, 0.5)["S2"] == 0.0
+    assert apply_magnitude_caps(w_base, {s: 0.5 for s in stocks})["S2"] == 0.0
+
+    # Deterministic SLSQP dust + post-normalization cap overshoot path
+    monkeypatch.setattr(
+        scipy.optimize,
+        "minimize",
+        lambda *a, **k: SimpleNamespace(
+            success=True,
+            x=np.array([0.5, 0.5 - 5e-11, 5e-13], dtype=float),
+            message="ok",
+        ),
+    )
+    w_dust = mvo_weights(stocks, scores, price_df, price_df.index[-1], {}, cfg, max_weight=0.5)
+    assert w_dust is not None
+    assert w_dust["S2"] == 0.0
+    assert w_dust["S0"] <= 0.5 + 1e-12 and w_dust["S1"] <= 0.5 + 1e-12
+    assert apply_max_weight_cap(w_dust, 0.5)["S2"] == 0.0
+
+
+def test_nere3546_ce3c_shrunk_covariance_rejects_suspended_ffill_and_nonpositive() -> None:
+    """CE-3c (I1): shrunk_covariance never fabricates 0.0 or cross-gap returns on NaN/<=0 prices."""
+    dates = pd.bdate_range("2024-01-02", periods=30)
+    # Alternating NaNs/<=0 mean zero valid adjacent positive price pairs -> must return None
+    raw = [100.0, np.nan, np.nan, 80.0, 0.0, -10.0] * 5
+    price_df = pd.DataFrame({"S0": raw, "S1": raw}, index=dates)
+    cfg = _runner({"cov_lookback_days": 25, "cov_min_obs": 10}).overlay["weighting"]["mvo"]
+    assert _runner()._shrunk_covariance(["S0", "S1"], price_df, dates[-1], cfg) is None
