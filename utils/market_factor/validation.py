@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -15,13 +16,33 @@ from utils.slots.contracts import implements_slot_protocol
 from utils.time_axis import Frequency
 
 from .schema import (
+    NAN_CANONICAL_BITS,
     TABLE_COLUMNS,
     VALID_VIEWS,
+    _require_nonempty_str,
     _validate_session_date_str,
     canonical_float_bits,
     validate_factor_id,
     validate_sha256_hex,
 )
+
+_COMPACT_VALUE_COLUMNS: tuple[str, ...] = ("instrument_id", "timestamp_utc", "session_id", "factor_value")
+
+
+@dataclass(slots=True)
+class _PreparedBatch:
+    instrument_id: np.ndarray; timestamp_utc: pd.arrays.DatetimeArray; session_id: np.ndarray; factor_value: np.ndarray
+    factor_id: str; factor_identity_hash: str; frequency: str; session_view: str
+    code_version: str | np.ndarray; batch_id: str; created_at: pd.Timestamp | pd.arrays.DatetimeArray
+    calendar_hash: str | dict[str, str] | np.ndarray; source_build_id: str | dict[Any, str] | np.ndarray
+    strictly_sorted: bool; sid_codes: np.ndarray; sid_uniques: np.ndarray; inst_uniques: np.ndarray
+
+    @property
+    def empty(self) -> bool:
+        return len(self.instrument_id) == 0
+
+    def __len__(self) -> int:
+        return len(self.instrument_id)
 
 
 def _validate_utc_series(series: pd.Series, name: str) -> pd.Series:
@@ -173,12 +194,34 @@ def _replay_legacy_calendar_validation(
                 raise ValueError(f"calendar_hash does not match the supplied calendar for {inst!r}")
 
 
+def _unique_ts_session_pairs(
+    ts_arr: pd.arrays.DatetimeArray, sid_arr: np.ndarray,
+    sid_codes: np.ndarray | None = None, sid_uniques: np.ndarray | None = None,
+) -> pd.DataFrame:
+    if len(ts_arr) == 0:
+        return pd.DataFrame({"timestamp_utc": pd.DatetimeIndex([], tz="UTC").as_unit("ns"), "session_id": pd.Series([], dtype=object)})
+    if sid_codes is None or sid_uniques is None:
+        sid_codes, sid_uniques = pd.factorize(sid_arr, sort=False)
+    ts_codes, ts_uniques = pd.factorize(ts_arr.asi8, sort=False)
+    first_sid = np.full(len(ts_uniques), -1, dtype=np.int64)
+    first_sid[ts_codes] = sid_codes
+    if bool((first_sid[ts_codes] == sid_codes).all()):
+        return pd.DataFrame({"timestamp_utc": pd.DatetimeIndex(ts_uniques, tz="UTC").as_unit("ns"), "session_id": sid_uniques[first_sid]})
+    return pd.DataFrame({"timestamp_utc": ts_arr, "session_id": sid_arr}, copy=False).drop_duplicates()
+
+
 def _validate_calendar_group(
     group_df: pd.DataFrame, cal: CalendarSlot, session_view: str, frequency: Frequency | None,
+    *, calendar_hash: str | dict[str, str] | np.ndarray | None = None,
+    sid_codes: np.ndarray | None = None, sid_uniques: np.ndarray | None = None,
+    group_insts: list[str] | np.ndarray | None = None,
 ) -> bool:
     if group_df.empty:
         return True
-    pairs = group_df[["timestamp_utc", "session_id"]].drop_duplicates()
+    pairs = _unique_ts_session_pairs(
+        group_df["timestamp_utc"].array, group_df["session_id"].to_numpy(dtype=object, copy=False),
+        sid_codes, sid_uniques,
+    )
     base_cal = _unwrap_session_calendar(cal)
     if base_cal is not None:
         bad_pairs = _validate_session_calendar_pairs(base_cal, pairs, session_view, frequency)
@@ -192,130 +235,245 @@ def _validate_calendar_group(
                 return False
             if owner is None or owner.session_date != sid:
                 return False
-    return not bool((group_df["calendar_hash"] != cal.calendar_hash).any())
+    if calendar_hash is None:
+        return not bool((group_df["calendar_hash"] != cal.calendar_hash).any())
+    if isinstance(calendar_hash, str):
+        return calendar_hash == cal.calendar_hash
+    if isinstance(calendar_hash, dict):
+        return all(calendar_hash.get(i) == cal.calendar_hash for i in (calendar_hash.keys() if group_insts is None else group_insts))
+    return not bool((calendar_hash != cal.calendar_hash).any())
 
 
 def _validate_calendars_for_batch(
-    df: pd.DataFrame, session_view: str, calendar: CalendarSlot | Mapping[str, CalendarSlot], frequency: Frequency | None = None,
+    df: pd.DataFrame, session_view: str, calendar: CalendarSlot | Mapping[str, CalendarSlot],
+    frequency: Frequency | None = None, *,
+    calendar_hash: str | dict[str, str] | np.ndarray | None = None,
+    sid_codes: np.ndarray | None = None, sid_uniques: np.ndarray | None = None,
+    inst_uniques: np.ndarray | None = None,
 ) -> None:
     """Verify intraday ownership and exact daily/weekly anchors."""
+    def _replay_df() -> pd.DataFrame:
+        if "calendar_hash" in df.columns:
+            return df
+        inst_a = df["instrument_id"].to_numpy(dtype=object, copy=False)
+        ch = (
+            calendar_hash if isinstance(calendar_hash, np.ndarray)
+            else np.full(len(df), calendar_hash, dtype=object) if isinstance(calendar_hash, str)
+            else np.fromiter((calendar_hash[i] for i in inst_a), dtype=object, count=len(df))  # type: ignore[index]
+        )
+        return pd.DataFrame({
+            "instrument_id": inst_a, "timestamp_utc": df["timestamp_utc"].array,
+            "session_id": df["session_id"].to_numpy(dtype=object, copy=False), "calendar_hash": ch,
+        }, copy=False)
+
     if implements_slot_protocol(calendar, CalendarSlot):
-        if not _validate_calendar_group(df, calendar, session_view, frequency):
-            _replay_legacy_calendar_validation(df, session_view, calendar, frequency)
+        if not _validate_calendar_group(df, calendar, session_view, frequency, calendar_hash=calendar_hash,
+                                        sid_codes=sid_codes, sid_uniques=sid_uniques, group_insts=inst_uniques):
+            _replay_legacy_calendar_validation(_replay_df(), session_view, calendar, frequency)
         return
     if not isinstance(calendar, Mapping):
         raise TypeError("calendar must be a CalendarSlot or instrument_id -> CalendarSlot mapping")
 
-    inst_to_cal: dict[str, CalendarSlot] = {}
-    cal_groups: dict[int, CalendarSlot] = {}
-    for inst in df["instrument_id"].unique():
+    cal_groups: dict[int, tuple[CalendarSlot, list[str]]] = {}
+    for inst in (df["instrument_id"].unique() if inst_uniques is None else inst_uniques):
         cal = calendar.get(inst)
         if not implements_slot_protocol(cal, CalendarSlot):
-            _replay_legacy_calendar_validation(df, session_view, calendar, frequency)
+            _replay_legacy_calendar_validation(_replay_df(), session_view, calendar, frequency)
             raise ValueError(f"Missing CalendarSlot for instrument_id={inst!r}")
-        inst_to_cal[inst] = cal
-        cal_groups.setdefault(id(cal), cal)
+        cal_groups.setdefault(id(cal), (cal, []))[1].append(inst)
 
     if len(cal_groups) == 1:
-        if not _validate_calendar_group(df, next(iter(cal_groups.values())), session_view, frequency):
-            _replay_legacy_calendar_validation(df, session_view, calendar, frequency)
+        cal, g_insts = next(iter(cal_groups.values()))
+        if not _validate_calendar_group(df, cal, session_view, frequency, calendar_hash=calendar_hash,
+                                        sid_codes=sid_codes, sid_uniques=sid_uniques, group_insts=g_insts):
+            _replay_legacy_calendar_validation(_replay_df(), session_view, calendar, frequency)
         return
-    group_codes = df["instrument_id"].map({inst: id(cal) for inst, cal in inst_to_cal.items()})
-    for cal_id, group_df in df.groupby(group_codes, sort=False):
-        if not _validate_calendar_group(group_df, cal_groups[cal_id], session_view, frequency):
-            _replay_legacy_calendar_validation(df, session_view, calendar, frequency)
+    inst_arr = df["instrument_id"].to_numpy(dtype=object, copy=False)
+    for cal, g_insts in cal_groups.values():
+        mask = np.isin(inst_arr, g_insts)
+        ch_sub = calendar_hash[mask] if isinstance(calendar_hash, np.ndarray) else calendar_hash
+        if not _validate_calendar_group(df.iloc[np.flatnonzero(mask)], cal, session_view, frequency,
+                                        calendar_hash=ch_sub, group_insts=g_insts):
+            _replay_legacy_calendar_validation(_replay_df(), session_view, calendar, frequency)
             return
+
+
+def _is_strictly_sorted_inst_ts_arrays(inst_arr: np.ndarray, ts_ns: np.ndarray) -> bool:
+    """Return True when parallel arrays are strictly sorted by (instrument_id, timestamp_utc)."""
+    if len(inst_arr) <= 1:
+        return True
+    if inst_arr.dtype != object or not bool((inst_arr[1:] >= inst_arr[:-1]).all()):
+        return False
+    same_inst = inst_arr[1:] == inst_arr[:-1]
+    return bool(((~same_inst) | (ts_ns[1:] > ts_ns[:-1])).all())
 
 
 def _is_strictly_sorted_inst_ts(df: pd.DataFrame) -> bool:
     """Return True when rows are sorted by (instrument_id, timestamp_utc) with unique keys."""
     if len(df) <= 1:
         return True
-    inst_arr = df["instrument_id"].to_numpy(copy=False)
-    if inst_arr.dtype != object:
-        return False
-    if not bool((inst_arr[1:] >= inst_arr[:-1]).all()):
-        return False
-    same_inst = inst_arr[1:] == inst_arr[:-1]
-    ts_ns = df["timestamp_utc"].array.asi8
-    return bool(((~same_inst) | (ts_ns[1:] > ts_ns[:-1])).all())
+    return _is_strictly_sorted_inst_ts_arrays(df["instrument_id"].to_numpy(copy=False), df["timestamp_utc"].array.asi8)
 
 
-def _validate_and_prepare_batch(
-    df: pd.DataFrame,
-    *,
-    calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
-) -> pd.DataFrame:
-    if not isinstance(df, pd.DataFrame):
-        raise TypeError("batch input must be a pandas DataFrame")
-    if not df.columns.is_unique:
-        raise ValueError("batch columns must be unique")
-    missing = set(TABLE_COLUMNS) - set(df.columns)
-    if missing:
-        raise ValueError(f"Missing required columns: {sorted(missing)}")
-
-    clean = df.loc[:, list(TABLE_COLUMNS)].copy()
-    clean["timestamp_utc"] = _validate_utc_series(clean["timestamp_utc"], "timestamp_utc")
-    clean["created_at"] = _validate_utc_series(clean["created_at"], "created_at")
-
-    val_series = clean["factor_value"]
-    if is_bool_dtype(val_series.dtype) or is_complex_dtype(val_series.dtype):
+def _validate_factor_value_array(raw: Any, *, copy_float: bool = True) -> np.ndarray:
+    series = raw if isinstance(raw, pd.Series) else pd.Series(raw, copy=False)
+    if is_bool_dtype(series.dtype) or is_complex_dtype(series.dtype):
         raise ValueError("factor_value must be real numbers (NaN allowed), not bool or complex")
-    if not is_numeric_dtype(val_series.dtype):
-        # Allow object columns containing floats/ints/None/NaN, reject bools/strings.
-        bits_check = canonical_float_bits(val_series.to_numpy(copy=False))
-        del bits_check
-        clean["factor_value"] = pd.to_numeric(val_series, errors="raise").astype(np.float64)
+    if not is_numeric_dtype(series.dtype):
+        canonical_float_bits(series.to_numpy(copy=False))
+        vals = pd.to_numeric(series, errors="raise").to_numpy(dtype=np.float64, copy=True)
+    elif not copy_float and isinstance(raw, np.ndarray) and raw.dtype == np.float64 and raw.flags.writeable:
+        vals = raw
     else:
-        clean["factor_value"] = val_series.to_numpy(dtype=np.float64, copy=True)
-
-    vals = clean["factor_value"].to_numpy(dtype=np.float64, copy=False)
+        vals = series.to_numpy(dtype=np.float64, copy=True)
     if np.isinf(vals).any():
         raise ValueError("factor_value must not contain +-inf (NaN is allowed)")
-    clean["factor_value"] = canonical_float_bits(vals).view(np.float64)
+    nan_mask = np.isnan(vals)
+    vals[vals == 0.0] = 0.0
+    vals.view(np.uint64)[nan_mask] = NAN_CANONICAL_BITS
+    return vals
 
-    if clean.empty:
-        return clean
 
+def _factorize_validated_text(arr: np.ndarray, name: str) -> tuple[np.ndarray, np.ndarray]:
+    codes, uniques = pd.factorize(arr, sort=False)
+    if (codes < 0).any():
+        raise ValueError(f"{name} must not contain null/NA values")
+    for val in uniques:
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{name} must contain non-empty strings, got {val!r}")
+    return codes.astype(np.int32, copy=False), np.asarray(uniques, dtype=object)
+
+
+def _prepare_batch(
+    data: pd.DataFrame | dict[str, Any], *,
+    calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
+    compact_meta: Mapping[str, Any] | None = None, values_owned: bool = False,
+) -> _PreparedBatch:
+    """Validate 13-col DataFrame or 4-col compact payload without deep-copying unchanged columns."""
+    if compact_meta is None:
+        if not isinstance(data, pd.DataFrame):
+            raise TypeError("batch input must be a pandas DataFrame")
+        if not data.columns.is_unique:
+            raise ValueError("batch columns must be unique")
+        if missing := set(TABLE_COLUMNS) - set(data.columns):
+            raise ValueError(f"Missing required columns: {sorted(missing)}")
+        ts_s, ca_s = _validate_utc_series(data["timestamp_utc"], "timestamp_utc"), _validate_utc_series(data["created_at"], "created_at")
+        vals = _validate_factor_value_array(data["factor_value"], copy_float=True)
+    else:
+        if isinstance(data, pd.DataFrame):
+            if not data.columns.is_unique:
+                raise ValueError("batch columns must be unique")
+            keys = set(data.columns)
+        elif isinstance(data, dict):
+            keys = set(data.keys())
+        else:
+            raise TypeError("compact batch values must be a pandas DataFrame or column dict")
+        if missing := set(_COMPACT_VALUE_COLUMNS) - keys:
+            raise ValueError(f"Missing required columns: {sorted(missing)}")
+        raw_ts = data["timestamp_utc"]
+        ts_s = _validate_utc_series(raw_ts if isinstance(raw_ts, pd.Series) else pd.Series(raw_ts, copy=False), "timestamp_utc")
+        ca_ts = pd.Timestamp(compact_meta["created_at"])
+        if pd.isna(ca_ts) or ca_ts.tzinfo is None or str(ca_ts.tz) not in ("UTC", "Etc/UTC"):
+            raise ValueError("created_at must be a non-null timezone-aware UTC timestamp")
+        ca_scalar = ca_ts.tz_convert("UTC").as_unit("ns")
+        vals = _validate_factor_value_array(data["factor_value"], copy_float=not values_owned)
+
+    if len(vals) == 0:
+        empty_o = np.empty(0, dtype=object)
+        return _PreparedBatch(empty_o, ts_s.array, empty_o, vals, "", "", "", "", "", "",
+                              ca_scalar if compact_meta is not None else ca_s.array, "", "",
+                              True, np.empty(0, dtype=np.int32), empty_o, empty_o)
     if calendar is None:
         raise ValueError("calendar (CalendarSlot or instrument->CalendarSlot mapping) is required on every write")
 
-    for col in ("factor_id", "factor_identity_hash", "frequency", "session_view"):
-        if not _validate_text_series(clean[col], col):
-            raise ValueError(f"Single batch must share exactly one {col}, got {clean[col].unique().tolist()}")
+    raw_inst, raw_sid = data["instrument_id"], data["session_id"]
+    inst_arr = raw_inst.to_numpy(dtype=object, copy=False) if isinstance(raw_inst, pd.Series) else np.asarray(raw_inst, dtype=object)
+    sid_arr = raw_sid.to_numpy(dtype=object, copy=False) if isinstance(raw_sid, pd.Series) else np.asarray(raw_sid, dtype=object)
+    if not (len(inst_arr) == len(ts_s) == len(sid_arr) == len(vals)):
+        raise ValueError("compact batch columns must have equal length")
+    _, inst_uniques = _factorize_validated_text(inst_arr, "instrument_id")
+    sid_codes, sid_uniques = _factorize_validated_text(sid_arr, "session_id")
+    for sid in sid_uniques:
+        _validate_session_date_str(sid, "session_id")
 
-    fid = validate_factor_id(str(clean["factor_id"].iloc[0]))
-    fhash = validate_sha256_hex(str(clean["factor_identity_hash"].iloc[0]), "factor_identity_hash")
-    freq_raw = str(clean["frequency"].iloc[0])
+    if compact_meta is None:
+        assert isinstance(data, pd.DataFrame)
+        for col in ("factor_id", "factor_identity_hash", "frequency", "session_view"):
+            if not _validate_text_series(data[col], col):
+                raise ValueError(f"Single batch must share exactly one {col}, got {data[col].unique().tolist()}")
+        fid = validate_factor_id(str(data["factor_id"].iloc[0]))
+        fhash = validate_sha256_hex(str(data["factor_identity_hash"].iloc[0]), "factor_identity_hash")
+        freq_raw, view, bid = str(data["frequency"].iloc[0]), str(data["session_view"].iloc[0]), str(data["batch_id"].iloc[0])
+        src_c, cal_c, cv_c = (_validate_text_series(data[c], c) for c in ("source_build_id", "calendar_hash", "code_version"))
+        _validate_text_series(data["batch_id"], "batch_id")
+        src_norm: str | dict[Any, str] | np.ndarray = str(data["source_build_id"].iloc[0]) if src_c else data["source_build_id"].to_numpy(dtype=object, copy=False)
+        if cal_c:
+            cal_norm: str | dict[str, str] | np.ndarray = validate_sha256_hex(str(data["calendar_hash"].iloc[0]), "calendar_hash")
+        else:
+            for ch in data["calendar_hash"].unique():
+                validate_sha256_hex(ch, "calendar_hash")
+            cal_norm = data["calendar_hash"].to_numpy(dtype=object, copy=False)
+        cv_norm: str | np.ndarray = str(data["code_version"].iloc[0]) if cv_c else data["code_version"].to_numpy(dtype=object, copy=False)
+        ca_ns = ca_s.array.asi8
+        ca_norm: pd.Timestamp | pd.arrays.DatetimeArray = pd.Timestamp(int(ca_ns[0]), unit="ns", tz="UTC") if bool((ca_ns == ca_ns[0]).all()) else ca_s.array
+    else:
+        fid, fhash = validate_factor_id(compact_meta["factor_id"]), validate_sha256_hex(compact_meta["factor_identity_hash"], "factor_identity_hash")
+        freq_raw, view = str(compact_meta["frequency"]), _require_nonempty_str(compact_meta["session_view"], "session_view")
+        cv_norm, bid, ca_norm = _require_nonempty_str(compact_meta["code_version"], "code_version"), _require_nonempty_str(compact_meta["batch_id"], "batch_id"), ca_scalar
+        raw_cal, raw_src = compact_meta["calendar_hash"], compact_meta["source_build_id"]
+        if isinstance(raw_cal, str):
+            cal_norm = validate_sha256_hex(raw_cal, "calendar_hash")
+        elif isinstance(raw_cal, Mapping):
+            cm = {str(i): validate_sha256_hex(raw_cal[i], "calendar_hash") if i in raw_cal else _require_nonempty_str(None, "calendar_hash") for i in inst_uniques}
+            cal_norm = next(iter(set(cm.values()))) if len(set(cm.values())) == 1 else cm
+        else:
+            raise ValueError(f"calendar_hash must be a SHA256 string or mapping, got {type(raw_cal).__name__}")
+        if isinstance(raw_src, str):
+            src_norm = _require_nonempty_str(raw_src, "source_build_id")
+        elif isinstance(raw_src, Mapping):
+            if isinstance(next(iter(raw_src), None), tuple):
+                m = {(str(k[0]), str(k[1])): _require_nonempty_str(v, "source_build_id") for k, v in raw_src.items()}
+                req_pairs = set(zip(inst_arr.tolist(), sid_arr.tolist()))
+                if not req_pairs.issubset(m):
+                    raise ValueError("source_build_id must not contain null/NA values")
+            else:
+                m = {str(i): _require_nonempty_str(raw_src.get(i), "source_build_id") for i in inst_uniques}
+            src_norm = next(iter(set(m.values()))) if len(set(m.values())) == 1 else m
+        else:
+            src_s = raw_src if isinstance(raw_src, pd.Series) else pd.Series(raw_src, copy=False)
+            src_norm = str(src_s.iloc[0]) if _validate_text_series(src_s, "source_build_id") else src_s.to_numpy(dtype=object, copy=False)
+
     parsed_freq = Frequency.parse(freq_raw)
     if not parsed_freq.is_valid:
         raise ValueError(f"Invalid frequency: {freq_raw!r}")
-    clean["frequency"] = parsed_freq.canonical
-    clean["factor_id"] = fid
-    clean["factor_identity_hash"] = fhash
-
-    view = str(clean["session_view"].iloc[0])
     if view not in VALID_VIEWS:
         raise ValueError(f"Invalid session_view: {view!r}; expected one of {VALID_VIEWS}")
 
-    const_cols: dict[str, bool] = {}
-    for col in ("instrument_id", "session_id", "source_build_id", "calendar_hash", "code_version", "batch_id"):
-        const_cols[col] = _validate_text_series(clean[col], col)
-
-    if const_cols["calendar_hash"]:
-        validate_sha256_hex(clean["calendar_hash"].iloc[0], "calendar_hash")
-    else:
-        for cal_hex in clean["calendar_hash"].unique():
-            validate_sha256_hex(cal_hex, "calendar_hash")
-    for sid in clean["session_id"].unique():
-        _validate_session_date_str(sid, "session_id")
-
-    if not _is_strictly_sorted_inst_ts(clean):
-        dup_mask = clean.duplicated(subset=["instrument_id", "timestamp_utc"], keep=False)
+    ts_arr = ts_s.array
+    strictly_sorted = _is_strictly_sorted_inst_ts_arrays(inst_arr, ts_arr.asi8)
+    if not strictly_sorted:
+        keys_df = pd.DataFrame({"instrument_id": inst_arr, "timestamp_utc": ts_arr}, copy=False)
+        dup_mask = keys_df.duplicated(keep=False)
         if dup_mask.any():
-            examples = clean.loc[dup_mask, ["instrument_id", "timestamp_utc"]].drop_duplicates().head(5).to_dict("records")
-            raise DuplicateKeyError(f"Duplicate primary keys in batch: {examples}")
+            raise DuplicateKeyError(f"Duplicate primary keys in batch: {keys_df.loc[dup_mask].drop_duplicates().head(5).to_dict('records')}")
 
-    _validate_calendars_for_batch(clean, view, calendar, parsed_freq)
+    _validate_calendars_for_batch(
+        pd.DataFrame({"instrument_id": inst_arr, "timestamp_utc": ts_arr, "session_id": sid_arr}, copy=False),
+        view, calendar, parsed_freq, calendar_hash=cal_norm, sid_codes=sid_codes, sid_uniques=sid_uniques, inst_uniques=inst_uniques,
+    )
+    return _PreparedBatch(inst_arr, ts_arr, sid_arr, vals, fid, fhash, parsed_freq.canonical, view,
+                          cv_norm, bid, ca_norm, cal_norm, src_norm, strictly_sorted, sid_codes, sid_uniques, inst_uniques)
 
-    return clean
+
+def _validate_and_prepare_batch(
+    df: pd.DataFrame, *, calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
+) -> pd.DataFrame:
+    """Validate batch without deep-copying unchanged text columns or mutating caller's df."""
+    batch = _prepare_batch(df, calendar=calendar)
+    cols: dict[str, Any] = {col: df[col] for col in TABLE_COLUMNS}
+    cols["timestamp_utc"], cols["factor_value"] = batch.timestamp_utc, batch.factor_value
+    if not (isinstance(df["created_at"].dtype, pd.DatetimeTZDtype) and str(df["created_at"].dt.tz) == "UTC" and df["created_at"].dtype.unit == "ns"):
+        cols["created_at"] = pd.to_datetime(df["created_at"], utc=True).dt.as_unit("ns")
+    if not batch.empty and str(df["frequency"].iloc[0]) != batch.frequency:
+        cols["frequency"] = np.full(len(batch), batch.frequency, dtype=object)
+    return pd.DataFrame(cols, copy=False)

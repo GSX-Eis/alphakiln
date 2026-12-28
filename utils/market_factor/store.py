@@ -75,6 +75,22 @@ class MarketFactorValueStore:
             revision_id=revision_id,
         )
 
+    def _append_compact_factor_values(
+        self, values: pd.DataFrame | dict[str, Any], *, meta: Mapping[str, Any],
+        identity_record: Mapping[str, Any] | None = None,
+        calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
+        strict_source_build_id: bool = False, write_owner: str | None = None,
+        revision_id: str | None = None, values_owned: bool = False,
+    ) -> FactorWriteReceipt:
+        return writer.append_compact_factor_values(
+            values, meta=meta, root=self.root, parquet_root=self.parquet_root,
+            identities_path=self.identities_path, batches_path=self.batches_path,
+            write_lock=self._write_lock, load_committed_state=self._load_committed_state,
+            identity_record=identity_record, calendar=calendar, strict_source_build_id=strict_source_build_id,
+            write_owner=(write_owner if write_owner is not None else self.write_owner),
+            revision_id=revision_id, values_owned=values_owned,
+        )
+
     def bind_batch_revision(
         self, *, factor_id: str, batch_id: str, factor_identity_hash: str, revision_id: str,
     ) -> dict[str, Any]:
@@ -233,3 +249,6 @@ class MarketFactorValueStore:
             self.root, self.parquet_root, self.identities_path, self.batches_path,
             factor_id=factor_id, frequency=frequency, slot_id=slot_id, factor_identity_hash=factor_identity_hash,
         )
+
+
+_DEFAULT_APPEND_FACTOR_VALUES = MarketFactorValueStore.append_factor_values

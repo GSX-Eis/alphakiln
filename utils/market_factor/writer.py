@@ -29,7 +29,6 @@ from .ledger import (
 from .schema import (
     DEFAULT_ROW_GROUP_SIZE,
     LEAF_ARROW_SCHEMA,
-    LEAF_COLUMNS,
     _EPOCH_NS_COLUMNS,
     _require_nonempty_str,
     _shard_ownership_fields,
@@ -41,16 +40,85 @@ from .schema import (
     validate_sha256_hex,
 )
 from .validation import (
-    _is_strictly_sorted_inst_ts,
-    _validate_and_prepare_batch,
+    _PreparedBatch,
+    _is_strictly_sorted_inst_ts as _is_strictly_sorted_inst_ts,
+    _prepare_batch,
+    _validate_and_prepare_batch as _validate_and_prepare_batch,
     _validate_calendars_for_batch as _validate_calendars_for_batch,
     _validate_session_calendar_pairs as _validate_session_calendar_pairs,
     _validate_text_series as _validate_text_series,
 )
 
 
+def _resolve_mapped(val: str | dict[Any, str] | np.ndarray, inst_s: np.ndarray, sid_s: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    if isinstance(val, str):
+        return np.full(len(idx), val, dtype=object)
+    if isinstance(val, dict):
+        if isinstance(next(iter(val), None), tuple):
+            return np.fromiter((val[(i, s)] for i, s in zip(inst_s, sid_s)), dtype=object, count=len(idx))
+        return np.fromiter((val[i] for i in inst_s), dtype=object, count=len(idx))
+    return val[idx]
+
+
+def _reindex_batch(b: _PreparedBatch, idx: np.ndarray, *, strictly_sorted: bool) -> _PreparedBatch:
+    return _PreparedBatch(
+        b.instrument_id[idx], b.timestamp_utc[idx], b.session_id[idx], b.factor_value[idx],
+        b.factor_id, b.factor_identity_hash, b.frequency, b.session_view,
+        b.code_version[idx] if isinstance(b.code_version, np.ndarray) else b.code_version,
+        b.batch_id, b.created_at if isinstance(b.created_at, pd.Timestamp) else b.created_at[idx],
+        b.calendar_hash[idx] if isinstance(b.calendar_hash, np.ndarray) else b.calendar_hash,
+        b.source_build_id[idx] if isinstance(b.source_build_id, np.ndarray) else b.source_build_id,
+        strictly_sorted, b.sid_codes[idx], b.sid_uniques, b.inst_uniques,
+    )
+
+
+def _build_month_table(b: _PreparedBatch, row_idx: np.ndarray, *, use_arrow_repeat: bool) -> pa.Table:
+    n, inst_s, sid_s = len(row_idx), b.instrument_id[row_idx], b.session_id[row_idx]
+    if use_arrow_repeat:
+        def _col(val: str | dict[Any, str] | np.ndarray) -> pa.Array:
+            return pa.repeat(pa.scalar(val, type=pa.string()), n) if isinstance(val, str) else pa.array(_resolve_mapped(val, inst_s, sid_s, row_idx), type=pa.string())
+        ca_arr = (pa.repeat(pa.scalar(b.created_at.value, type=pa.timestamp("ns", tz="UTC")), n)
+                  if isinstance(b.created_at, pd.Timestamp) else pa.array(b.created_at.asi8[row_idx], type=pa.timestamp("ns", tz="UTC")))
+        table = pa.Table.from_pydict({
+            "factor_identity_hash": pa.repeat(pa.scalar(b.factor_identity_hash, type=pa.string()), n),
+            "session_view": pa.repeat(pa.scalar(b.session_view, type=pa.string()), n),
+            "instrument_id": pa.array(inst_s, type=pa.string()),
+            "timestamp_utc": pa.array(b.timestamp_utc.asi8[row_idx], type=pa.timestamp("ns", tz="UTC")),
+            "session_id": pa.array(sid_s, type=pa.string()),
+            "factor_value": pa.array(b.factor_value[row_idx], type=pa.float64(), from_pandas=True),
+            "source_build_id": _col(b.source_build_id), "calendar_hash": _col(b.calendar_hash),
+            "code_version": _col(b.code_version), "created_at": ca_arr,
+            "batch_id": pa.repeat(pa.scalar(b.batch_id, type=pa.string()), n),
+        }, schema=LEAF_ARROW_SCHEMA)
+    else:
+        ca_col: Any = (pd.DatetimeIndex(np.full(n, b.created_at.value, dtype=np.int64), tz="UTC").as_unit("ns")
+                       if isinstance(b.created_at, pd.Timestamp) else b.created_at[row_idx])
+        month_df = pd.DataFrame({
+            "factor_identity_hash": np.full(n, b.factor_identity_hash, dtype=object),
+            "session_view": np.full(n, b.session_view, dtype=object),
+            "instrument_id": inst_s, "timestamp_utc": b.timestamp_utc[row_idx],
+            "session_id": sid_s, "factor_value": b.factor_value[row_idx],
+            "source_build_id": _resolve_mapped(b.source_build_id, inst_s, sid_s, row_idx),
+            "calendar_hash": _resolve_mapped(b.calendar_hash, inst_s, sid_s, row_idx),
+            "code_version": _resolve_mapped(b.code_version, inst_s, sid_s, row_idx),
+            "created_at": ca_col, "batch_id": np.full(n, b.batch_id, dtype=object),
+        }, copy=False)
+        table = pa.Table.from_pandas(month_df, schema=LEAF_ARROW_SCHEMA, preserve_index=False)
+        del month_df
+    for name, epoch_col in _EPOCH_NS_COLUMNS.items():
+        table = table.append_column(epoch_col, table[name].cast(pa.int64()))
+    return table
+
+
+def append_compact_factor_values(
+    values: pd.DataFrame | dict[str, Any], *, meta: Mapping[str, Any], values_owned: bool = False, **kwargs: Any,
+) -> FactorWriteReceipt:
+    """Validate and stream-write 4 varying columns + compact metadata without 13-col expansion."""
+    return append_factor_values(values, _compact_meta=meta, _values_owned=values_owned, **kwargs)
+
+
 def append_factor_values(
-    df: pd.DataFrame,
+    df: pd.DataFrame | dict[str, Any],
     *,
     root: Path,
     parquet_root: Path,
@@ -63,10 +131,14 @@ def append_factor_values(
     strict_source_build_id: bool = False,
     write_owner: str | None = None,
     revision_id: str | None = None,
+    _compact_meta: Mapping[str, Any] | None = None,
+    _values_owned: bool = False,
 ) -> FactorWriteReceipt:
     """Validate and idempotently append a single-identity batch; never updates or deletes."""
     validated_rev = _require_nonempty_str(revision_id, "revision_id") if revision_id is not None else None
-    clean = _validate_and_prepare_batch(df, calendar=calendar)
+    clean = _prepare_batch(df, calendar=calendar, compact_meta=_compact_meta, values_owned=_values_owned)
+    if isinstance(df, dict):
+        df.clear()
     if clean.empty:
         if identity_record is None:
             raise ValueError("Empty batch requires identity_record or at least one row")
@@ -84,13 +156,10 @@ def append_factor_values(
             created_at=now_iso,
         )
 
-    fid = str(clean["factor_id"].iloc[0])
-    fhash = str(clean["factor_identity_hash"].iloc[0])
-    freq = str(clean["frequency"].iloc[0])
-    view = str(clean["session_view"].iloc[0])
-    batch_id = str(clean["batch_id"].iloc[0])
-    clean["year_month"] = clean["session_id"].str.slice(0, 7)
-    incoming_sessions = set(clean["session_id"].unique().tolist())
+    fid, fhash, freq, view, batch_id = (
+        clean.factor_id, clean.factor_identity_hash, clean.frequency, clean.session_view, clean.batch_id,
+    )
+    incoming_sessions = set(clean.sid_uniques.tolist())
 
     validated_id_rec: dict[str, Any] | None = None
     if identity_record is not None:
@@ -103,7 +172,7 @@ def append_factor_values(
             for_write=True,
         )
 
-    inc_ts_ns_arr = clean["timestamp_utc"].array.asi8
+    inc_ts_ns_arr = clean.timestamp_utc.asi8
     inc_min_ns = int(inc_ts_ns_arr.min())
     inc_max_ns = int(inc_ts_ns_arr.max())
 
@@ -126,11 +195,18 @@ def append_factor_values(
         assert registered is not None
         payload = json.loads(registered["identity_payload_json"])
         expected_calendars = payload["calendar_hash"]
-        for inst, cal_hash in clean[["instrument_id", "calendar_hash"]].drop_duplicates().itertuples(index=False):
-            expected = expected_calendars.get(inst) if isinstance(expected_calendars, dict) else expected_calendars
-            if cal_hash != expected:
-                raise ValueError(f"calendar_hash for {inst!r} does not match the factor identity")
-        if not clean["code_version"].eq(registered["code_version"]).all():
+        ch = clean.calendar_hash
+        if isinstance(ch, (str, dict)):
+            for inst in clean.inst_uniques:
+                expected = expected_calendars.get(inst) if isinstance(expected_calendars, dict) else expected_calendars
+                if (ch if isinstance(ch, str) else ch[inst]) != expected:
+                    raise ValueError(f"calendar_hash for {inst!r} does not match the factor identity")
+        else:
+            for inst, cal_hash in pd.DataFrame({"instrument_id": clean.instrument_id, "calendar_hash": ch}, copy=False).drop_duplicates().itertuples(index=False):
+                expected = expected_calendars.get(inst) if isinstance(expected_calendars, dict) else expected_calendars
+                if cal_hash != expected:
+                    raise ValueError(f"calendar_hash for {inst!r} does not match the factor identity")
+        if (clean.code_version != registered["code_version"]) if isinstance(clean.code_version, str) else not bool((clean.code_version == registered["code_version"]).all()):
             raise ValueError("code_version does not match the factor identity")
 
         candidate_shards: list[tuple[Path, str | None]] = []
@@ -174,15 +250,17 @@ def append_factor_values(
             if not existing_df.empty:
                 existing_df["timestamp_utc"] = pd.to_datetime(existing_df["timestamp_utc"], utc=True).dt.as_unit("ns")
                 if strict_source_build_id:
-                    sess_merge = (
-                        clean[["instrument_id", "session_id", "source_build_id"]]
-                        .drop_duplicates()
-                        .merge(
-                            existing_df[["instrument_id", "session_id", "source_build_id"]].drop_duplicates(),
-                            on=["instrument_id", "session_id"],
-                            how="inner",
-                            suffixes=("_inc", "_ext"),
+                    src = clean.source_build_id
+                    inc_sess = (
+                        pd.DataFrame({"instrument_id": clean.instrument_id, "session_id": clean.session_id, "source_build_id": src}, copy=False).drop_duplicates()
+                        if isinstance(src, np.ndarray)
+                        else pd.DataFrame({"instrument_id": clean.instrument_id, "session_id": clean.session_id}, copy=False).drop_duplicates().assign(
+                            source_build_id=lambda f: _resolve_mapped(src, f["instrument_id"].to_numpy(dtype=object, copy=False), f["session_id"].to_numpy(dtype=object, copy=False), np.arange(len(f)))
                         )
+                    )
+                    sess_merge = inc_sess.merge(
+                        existing_df[["instrument_id", "session_id", "source_build_id"]].drop_duplicates(),
+                        on=["instrument_id", "session_id"], how="inner", suffixes=("_inc", "_ext"),
                     )
                     build_diff = sess_merge["source_build_id_inc"] != sess_merge["source_build_id_ext"]
                     if build_diff.any():
@@ -194,7 +272,10 @@ def append_factor_values(
                             f"{bad_sess.source_build_id_inc!r}; mint a new factor_identity_hash"
                         )
 
-                merged = clean[["instrument_id", "timestamp_utc", "factor_value"]].merge(
+                inc_keys = pd.DataFrame(
+                    {"instrument_id": clean.instrument_id, "timestamp_utc": clean.timestamp_utc, "factor_value": clean.factor_value}, copy=False,
+                )
+                merged = inc_keys.merge(
                     existing_df[["instrument_id", "timestamp_utc", "factor_value"]],
                     on=["instrument_id", "timestamp_utc"],
                     how="inner",
@@ -218,10 +299,10 @@ def append_factor_values(
                         raise FactorValueConflictError(fid, fhash, int(diff_mask.sum()), examples)
 
                     dup_keys = merged[["instrument_id", "timestamp_utc"]].assign(_dup=True)
-                    tagged = clean.merge(dup_keys, on=["instrument_id", "timestamp_utc"], how="left")
+                    tagged = inc_keys[["instrument_id", "timestamp_utc"]].merge(dup_keys, on=["instrument_id", "timestamp_utc"], how="left")
                     keep_mask = tagged["_dup"].isna().to_numpy()
                     skipped = int((~keep_mask).sum())
-                    to_write = clean.loc[keep_mask].copy()
+                    to_write = _reindex_batch(clean, np.flatnonzero(keep_mask), strictly_sorted=clean.strictly_sorted)
 
         now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
         if to_write.empty:
@@ -238,11 +319,10 @@ def append_factor_values(
             )
 
         del clean
-        if not _is_strictly_sorted_inst_ts(to_write):
-            to_write = to_write.sort_values(
-                ["factor_identity_hash", "instrument_id", "timestamp_utc"], kind="mergesort"
-            ).reset_index(drop=True)
-        to_write["batch_id"] = batch_id
+        if not to_write.strictly_sorted:
+            sort_idx = np.lexsort((to_write.timestamp_utc.asi8, to_write.instrument_id))
+            to_write = _reindex_batch(to_write, sort_idx, strictly_sorted=True)
+            del sort_idx
 
         staging_dir = root / f".staging-{batch_id}-{uuid.uuid4().hex[:8]}"
         staging_dir.mkdir(parents=True, exist_ok=True)
@@ -256,13 +336,21 @@ def append_factor_values(
         committed = False
         total_rows = int(len(to_write))
         try:
-            leaf_arrays = {col: to_write[col].array for col in LEAF_COLUMNS}
-            to_write_ts_ns = to_write["timestamp_utc"].array.asi8
-            to_write_sids = to_write["session_id"].to_numpy(copy=False)
-            ym_groups = to_write.groupby("year_month", sort=True).indices
-            del to_write
-            for ym in list(ym_groups):
-                row_idx = ym_groups.pop(ym)
+            sid_ym = [str(s)[:7] for s in to_write.sid_uniques]
+            unique_yms = sorted(set(sid_ym))
+            ym_to_id = {ym: idx for idx, ym in enumerate(unique_yms)}
+            row_ym_id = np.array([ym_to_id[ym] for ym in sid_ym], dtype=np.int32)[to_write.sid_codes]
+            counts = np.bincount(row_ym_id, minlength=len(unique_yms))
+            order = np.argsort(row_ym_id, kind="stable")
+            del row_ym_id
+            to_write_ts_ns, to_write_sids = to_write.timestamp_utc.asi8, to_write.session_id
+            cursor = 0
+            for ym_idx, ym in enumerate(unique_yms):
+                cnt = int(counts[ym_idx])
+                if cnt == 0:
+                    continue
+                row_idx = order[cursor : cursor + cnt]
+                cursor += cnt
                 part_dir_rel = Path(f"factor_id={fid}") / f"frequency={freq}" / f"year_month={ym}"
                 part_name = f"part-{fhash[:12]}-{batch_id}-{uuid.uuid4().hex[:6]}.parquet"
                 staged_file = staging_dir / f"{ym}_{part_name}"
@@ -272,20 +360,9 @@ def append_factor_values(
                 if dest_file.exists():
                     raise FileExistsError(f"Refusing to overwrite existing Parquet shard: {dest_file}")
 
-                month_df: pd.DataFrame | None = None
                 table: pa.Table | None = None
                 try:
-                    month_df = pd.DataFrame(
-                        {col: arr[row_idx] for col, arr in leaf_arrays.items()},
-                        copy=False,
-                    )
-                    table = pa.Table.from_pandas(
-                        month_df, schema=LEAF_ARROW_SCHEMA, preserve_index=False,
-                    )
-                    month_df = None
-                    # DuckDB 1.x reads UTC-adjusted Parquet timestamps at microsecond precision.
-                    for name, epoch_col in _EPOCH_NS_COLUMNS.items():
-                        table = table.append_column(epoch_col, table[name].cast(pa.int64()))
+                    table = _build_month_table(to_write, row_idx, use_arrow_repeat=_compact_meta is not None)
                     pq.write_table(
                         table,
                         str(staged_file),
@@ -293,7 +370,6 @@ def append_factor_values(
                         row_group_size=DEFAULT_ROW_GROUP_SIZE,
                     )
                 finally:
-                    month_df = None
                     table = None
                     pa.default_memory_pool().release_unused()
 

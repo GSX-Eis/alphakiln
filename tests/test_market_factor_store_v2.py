@@ -2027,3 +2027,227 @@ def test_remove_published_factor_strips_last_known_good_tm2_cb5(tmp_path: Path, 
             assert read_approved_values(path, factor_id="factor_b", connection=conn).empty
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "idempotent_repeat",
+        "value_conflict",
+        "strict_build_id_change",
+        "offgrid_non_nan",
+        "bar_grid_dup_in_panel",
+        "bar_grid_dup_out_panel",
+        "invalid_inf",
+        "invalid_bool",
+        "invalid_session_id",
+        "out_of_coverage_calendar",
+        "no_caller_mutation",
+    ],
+)
+def test_compact_and_public_write_conflicts_idempotency_and_immutability_w_par_2(
+    tmp_path: Path, calendar: SessionCalendar, case: str,
+) -> None:
+    """W-par-2 (NERE-3559): compact & public paths preserve conflict, idempotency, exceptions, and caller immutability."""
+    from utils.market_factor import save_factor_values
+
+    grid = calendar.bar_grid("1d", view="ETH").iloc[:3]
+    bar_grid = pd.concat(
+        [grid.assign(instrument_id="A", is_complete=True), grid.assign(instrument_id="B", is_complete=True)],
+        ignore_index=True,
+    )
+    panel = pd.DataFrame(
+        {"A": [1.0, -0.0, 3.0], "B": [4.0, np.nan, 6.0]},
+        index=pd.DatetimeIndex(grid["timestamp_utc"], tz="UTC").as_unit("ns"),
+    )
+    slot = SimpleNamespace(
+        slot_id="wpar2_slot", calendar=calendar,
+        bar_feed=SimpleNamespace(provider_kind="synthetic", uses_factor_adjusted_pricing=False),
+        universe=None, aux_features=None,
+        microstructure=SimpleNamespace(execution_profile=ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session")),
+        slot_config_hash="b" * 64, adjustment_policy="none", slot_data_fingerprint={"rev": "v1"},
+    )
+    factor = _CE3BridgeFactor(slot, "1d", "ETH")
+    factor._frequency_route = SimpleNamespace(bar_grid=True)
+    store = MarketFactorValueStore(tmp_path / f"wpar2_{case}")
+
+    if case == "idempotent_repeat":
+        r1 = save_factor_values(factor, store, factor_values=panel, bar_grid=bar_grid, factor_params={"k": 1}, source_build_ids="b1")
+        r2 = save_factor_values(factor, store, factor_values=panel, bar_grid=bar_grid, factor_params={"k": 1}, source_build_ids="b1")
+        assert r1.inserted == 6 and r2.inserted == 0 and r2.skipped == 6
+        assert store.verify_store()["ok"] is True
+        return
+
+    if case == "value_conflict":
+        save_factor_values(factor, store, factor_values=panel, bar_grid=bar_grid, factor_params={"k": 1}, source_build_ids="b1", identity_scope="incremental")
+        mut = panel.copy()
+        mut.iloc[0, 0] = 99.0
+        with pytest.raises(FactorValueConflictError):
+            save_factor_values(factor, store, factor_values=mut, bar_grid=bar_grid, factor_params={"k": 1}, source_build_ids="b1", identity_scope="incremental")
+        assert store.verify_store()["ok"] is True
+        assert store.verify_store()["committed_shard_count"] == 1
+        return
+
+    if case == "strict_build_id_change":
+        save_factor_values(factor, store, factor_values=panel, bar_grid=bar_grid, factor_params={"k": 1}, source_build_ids="b1", identity_scope="incremental")
+        with pytest.raises(ValueError, match="Upstream source_build_id changed"):
+            save_factor_values(factor, store, factor_values=panel, bar_grid=bar_grid, factor_params={"k": 1}, source_build_ids="b2", identity_scope="incremental")
+        assert store.verify_store()["ok"] is True
+        return
+
+    if case == "offgrid_non_nan":
+        extra_ts = pd.Timestamp("2026-01-10T07:00:00Z")
+        bad_panel = pd.concat([panel, pd.DataFrame({"A": [1.0], "B": [np.nan]}, index=pd.DatetimeIndex([extra_ts]))])
+        with pytest.raises(ValueError, match="outside the Slot output grid"):
+            save_factor_values(factor, store, factor_values=bad_panel, bar_grid=bar_grid, factor_params={"k": 1})
+        assert not (store.parquet_root.exists() and list(store.parquet_root.rglob("*.parquet")))
+        return
+
+    if case in ("bar_grid_dup_in_panel", "bar_grid_dup_out_panel"):
+        dup_row = bar_grid.iloc[[0]] if case == "bar_grid_dup_in_panel" else bar_grid.iloc[[0]].assign(instrument_id="Z_OUT")
+        dup_grid = pd.concat([bar_grid, dup_row, dup_row], ignore_index=True) if case == "bar_grid_dup_out_panel" else pd.concat([bar_grid, dup_row], ignore_index=True)
+        with pytest.raises(ValueError, match="duplicate"):
+            save_factor_values(factor, store, factor_values=panel, bar_grid=dup_grid, factor_params={"k": 1})
+        return
+
+    if case == "invalid_inf":
+        bad_panel = panel.copy()
+        bad_panel.iloc[0, 0] = np.inf
+        with pytest.raises(ValueError, match="inf"):
+            save_factor_values(factor, store, factor_values=bad_panel, bar_grid=bar_grid, factor_params={"k": 1})
+        return
+
+    if case == "invalid_bool":
+        bad_panel = pd.DataFrame({"A": [True, False, True], "B": [False, True, False]}, index=panel.index)
+        with pytest.raises(ValueError, match="bool"):
+            save_factor_values(factor, store, factor_values=bad_panel, bar_grid=bar_grid, factor_params={"k": 1})
+        return
+
+    if case == "invalid_session_id":
+        bad_grid = bar_grid.copy()
+        bad_grid.loc[0, "session_id"] = "2026-99-99"
+        with pytest.raises(ValueError, match="session_id"):
+            save_factor_values(factor, store, factor_values=panel, bar_grid=bad_grid, factor_params={"k": 1})
+        return
+
+    if case == "out_of_coverage_calendar":
+        frame, rec = _batch(calendar, "1d")
+        oob_ts = pd.Timestamp("2026-02-02T07:00:00Z")
+        oob_vals = frame[["instrument_id", "timestamp_utc", "session_id", "factor_value"]].copy()
+        oob_vals.loc[oob_vals.index[-1], "timestamp_utc"] = oob_ts
+        with pytest.raises(CalendarCoverageError, match="Calendar covers"):
+            store._append_compact_factor_values(
+                oob_vals,
+                meta={
+                    "factor_id": rec["factor_id"], "factor_identity_hash": rec["factor_identity_hash"],
+                    "frequency": "1d", "session_view": "ETH", "source_build_id": "test-build",
+                    "calendar_hash": calendar.calendar_hash, "code_version": "test-code",
+                    "created_at": pd.Timestamp("2026-02-01", tz="UTC"), "batch_id": "oob",
+                },
+                identity_record=rec, calendar=calendar,
+            )
+        return
+
+    # no_caller_mutation: verify neither compact save_factor_values nor public append_factor_values mutates caller inputs.
+    panel_before = panel.copy(deep=True)
+    grid_before = bar_grid.copy(deep=True)
+    neg_zero_bit_before = int(np.asarray([panel.iloc[1, 0]], dtype=np.float64).view(np.uint64)[0])
+    save_factor_values(factor, store, factor_values=panel, bar_grid=bar_grid, factor_params={"k": 1})
+    pd.testing.assert_frame_equal(panel, panel_before, check_exact=True)
+    pd.testing.assert_frame_equal(bar_grid, grid_before, check_exact=True)
+    assert int(np.asarray([panel.iloc[1, 0]], dtype=np.float64).view(np.uint64)[0]) == neg_zero_bit_before
+
+    frame, rec = _batch(calendar, "1d")
+    frame.loc[0, "factor_value"] = -0.0
+    frame_cols_before = list(frame.columns)
+    frame_bit_before = int(np.asarray([frame.loc[0, "factor_value"]], dtype=np.float64).view(np.uint64)[0])
+    store_pub = MarketFactorValueStore(tmp_path / "wpar2_pub_immut")
+    store_pub.append_factor_values(frame, identity_record=rec, calendar=calendar)
+    assert list(frame.columns) == frame_cols_before
+    assert int(np.asarray([frame.loc[0, "factor_value"]], dtype=np.float64).view(np.uint64)[0]) == frame_bit_before
+
+
+@pytest.mark.parametrize("case", ["tz_alias", "string_dtype", "distinct_objects"])
+def test_w_par_1_preserves_legacy_realized_digest(calendar: SessionCalendar, case: str) -> None:
+    """Gate 1 R1 P0-1 (NERE-3559): preserve legacy _frame_digest key representation for realized_panel_sha256."""
+    import hashlib
+    from utils.market_factor.bridge import _realized_panel_digest, _wide_values
+    from utils.market_factor.schema import _frame_digest, canonical_float_bits
+
+    keys = ["instrument_id", "timestamp_utc", "session_id"]
+    grid = calendar.bar_grid("1d", view="ETH").iloc[:2].assign(instrument_id="asset-a")[keys]
+    grid["timestamp_utc"] = grid["timestamp_utc"].dt.as_unit("ns")
+    panel = pd.DataFrame({"asset-a": [np.nan, 2.5]}, index=pd.DatetimeIndex(grid.timestamp_utc))
+    if case == "tz_alias":
+        grid["timestamp_utc"] = grid.timestamp_utc.dt.tz_convert("Etc/UTC")
+    elif case == "string_dtype":
+        grid["session_id"] = grid.session_id.astype("string")
+    else:
+        grid["instrument_id"] = [i.encode().decode() for i in grid.instrument_id]
+    left = panel.rename_axis("date").reset_index().melt("date", var_name="instrument_id", value_name="factor_value")
+    reference = left.merge(grid.assign(date=grid.timestamp_utc), on=["date", "instrument_id"], validate="one_to_one")
+    reference = reference.sort_values(keys[:2], ignore_index=True)
+    bits = canonical_float_bits(reference.factor_value).astype("<u8").tobytes()
+    expected = hashlib.sha256(_frame_digest(reference[keys]).encode() + bits).hexdigest()
+    factor = _CE3BridgeFactor(SimpleNamespace(calendar=calendar), "1d", "ETH")
+    actual, _ = _wide_values(factor, panel, Frequency.parse("1d"), "session", grid)
+    assert _realized_panel_digest(actual) == expected
+
+
+def test_compact_nan_remains_sql_null(tmp_path: Path, calendar: SessionCalendar) -> None:
+    """Gate 1 R1 P1-1 (NERE-3559): compact path preserves Arrow NULL validity mask for IEEE NaN in DuckDB."""
+    frame, record = _batch(calendar, "1d")
+    frame.loc[frame.index[0], "factor_value"] = np.nan
+    cols = ["instrument_id", "timestamp_utc", "session_id", "factor_value"]
+    meta = frame.drop(columns=cols).iloc[0].to_dict()
+    store = MarketFactorValueStore(tmp_path / "compact")
+    store._append_compact_factor_values(frame[cols], meta=meta, identity_record=record, calendar=calendar)
+    with duckdb.connect(config={"threads": "1"}) as conn:
+        store.create_view(conn)
+        counts = conn.execute("SELECT count(*), count(factor_value) FROM market_factor_values").fetchone()
+    assert counts == (len(frame), len(frame) - 1)
+
+
+@pytest.mark.parametrize("bool_dtype", ["boolean", "bool"])
+def test_calendar_path_rejects_nullable_bool_mixed_with_float(
+    tmp_path: Path, calendar: SessionCalendar, bool_dtype: str,
+) -> None:
+    """Gate 1 R1 P1-2 (NERE-3559): calendar branch rejects bool/nullable boolean mixed with float."""
+    from utils.market_factor import save_factor_values
+
+    dates = pd.DatetimeIndex(calendar.bar_grid("1d", view="ETH").session_id.iloc[:2])
+    panel = pd.DataFrame({"A": [True, False], "B": [2.5, 3.5]}, index=dates).astype({"A": bool_dtype})
+    slot = SimpleNamespace(
+        slot_id="review_slot", calendar=calendar, slot_config_hash="b" * 64,
+        adjustment_policy="none", slot_data_fingerprint={"rev": "v1"},
+        bar_feed=SimpleNamespace(provider_kind="synthetic", uses_factor_adjusted_pricing=False),
+        universe=None, aux_features=None,
+    )
+    store = MarketFactorValueStore(tmp_path / f"store_{bool_dtype}")
+    with pytest.raises(TypeError, match="real numbers"):
+        save_factor_values(_CE3BridgeFactor(slot, "1d", "ETH"), store, factor_values=panel, factor_params={"k": 1})
+    assert not list(store.parquet_root.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize(("unit", "same_identity"), [("ns", False), ("us", True)])
+def test_explicit_grid_timezone_normalization_preserves_identity(
+    tmp_path: Path, calendar: SessionCalendar, unit: str, same_identity: bool,
+) -> None:
+    """Gate 1 R2 P0-1 (NERE-3559): non-ns explicit bar_grid normalizes Etc/UTC to UTC while ns preserves Etc/UTC."""
+    from utils.market_factor import save_factor_values
+
+    grid = calendar.bar_grid("1d", view="ETH").iloc[:2].assign(instrument_id="asset-a")
+    grid["timestamp_utc"] = grid.timestamp_utc.dt.as_unit("ns")
+    panel = pd.DataFrame({"asset-a": [np.nan, 2.5]}, index=pd.DatetimeIndex(grid.timestamp_utc))
+    slot = SimpleNamespace(
+        slot_id="review_slot", calendar=calendar, slot_config_hash="b" * 64,
+        adjustment_policy="none", slot_data_fingerprint={"rev": "v1"},
+        bar_feed=SimpleNamespace(provider_kind="synthetic", uses_factor_adjusted_pricing=False),
+        universe=None, aux_features=None,
+    )
+    factor = _CE3BridgeFactor(slot, "1d", "ETH")
+    factor._frequency_route = SimpleNamespace(bar_grid=True)
+    alias_grid = grid.assign(timestamp_utc=grid.timestamp_utc.dt.tz_convert("Etc/UTC").dt.as_unit(unit))
+    utc = save_factor_values(factor, MarketFactorValueStore(tmp_path / "utc"), factor_values=panel, bar_grid=grid)
+    alias = save_factor_values(factor, MarketFactorValueStore(tmp_path / "alias"), factor_values=panel, bar_grid=alias_grid)
+    assert (utc.factor_identity_hash == alias.factor_identity_hash) is same_identity
+
+
