@@ -18,6 +18,8 @@ import unicodedata
 import duckdb
 import pandas as pd
 
+from utils.data_store import open_readonly_duckdb
+
 from .panel import table_columns
 
 _SPACE_RE = re.compile(r"\s+")
@@ -647,45 +649,28 @@ def dividend_timeline(
         )
         zeroed_cancel = f"{zeroed_cancel_expr} ASC,\n                     "
 
-    where = ""
-    base_params: list[Any] = []
+    present_clocks = [c for c in _STAGE_FIELDS if c in columns]
+    filters: list[str] = []
+    snapshot_params: list[Any] = []
     if stocks is not None:
-        where = "WHERE stock_code IN (SELECT unnest(?))"
-        base_params.append(stocks)
-
-    if has_bonus_type:
-        distinct_rows = connection.execute(
-            f"SELECT DISTINCT CAST(bonus_type AS VARCHAR) FROM {source} {where}",
-            base_params,
-        ).fetchall()
-        distinct_raw = list(dict.fromkeys(r[0] for r in distinct_rows if r[0] is not None))
-        canon_vals = [canonical_bonus_type(v) for v in distinct_raw]
-        params: list[Any] = [*base_params, distinct_raw, canon_vals, end_date]
-        raw_cte = f"""
-        WITH _filtered AS (
-            SELECT * FROM {source} {where}
-        ), _canon_map AS (
-            SELECT unnest(?::VARCHAR[]) AS _raw_bt,
-                   unnest(?::VARCHAR[]) AS _canon_bt
-        ), raw AS (
-            SELECT _filtered.*{extra},
-                   row_number() OVER () AS _snapshot_row,
-                   _canon_map._canon_bt AS _canon_bonus_type,
-                   {explicit_id_expr} AS _explicit_event_id
-            FROM _filtered
-            LEFT JOIN _canon_map
-                   ON CAST(_filtered.bonus_type AS VARCHAR) = _canon_map._raw_bt
-        )"""
+        filters.append("stock_code IN (SELECT unnest(?))")
+        snapshot_params.append(stocks)
+    if present_clocks:
+        clock_expr = (
+            f"least({', '.join(present_clocks)})"
+            if len(present_clocks) > 1
+            else present_clocks[0]
+        )
+        filters.append(f"{clock_expr} < ?::DATE")
+        snapshot_params.append(end_date)
     else:
-        params = [*base_params, end_date]
-        raw_cte = f"""
-        WITH raw AS (
-            SELECT *{extra},
-                   row_number() OVER () AS _snapshot_row,
-                   NULL::VARCHAR AS _canon_bonus_type,
-                   {explicit_id_expr} AS _explicit_event_id
-            FROM {source} {where}
-        )"""
+        filters.append("false")
+    snapshot_where = f"WHERE {' AND '.join(filters)}"
+    # Capture one atomic MVCC snapshot from caller connection (safe for read_only and active transactions).
+    raw_arrow = connection.execute(
+        f"SELECT *{extra} FROM {source} {snapshot_where}",
+        snapshot_params,
+    ).to_arrow_table()
     # Resolve repeated clocks per bucket and visible proposal anchors before causal slot matching.
     # Enforce acyclic 4-tier priority C0 (standalone uncancelled) > C1 (combined uncancelled)
     # > C2 (standalone future-cancel) > C3 (combined future-cancel) across QUALIFY, ORDER BY, and _tie_key.
@@ -745,7 +730,39 @@ def dividend_timeline(
                      version_key DESC
         ) = 1
     """
-    staged = connection.execute(f"""{raw_cte}, stages AS (
+    with open_readonly_duckdb(":memory:") as local:
+        local.register("_raw_snapshot", raw_arrow)
+        if has_bonus_type:
+            distinct_rows = local.execute(
+                "SELECT DISTINCT CAST(bonus_type AS VARCHAR) FROM _raw_snapshot"
+            ).fetchall()
+            distinct_raw = list(dict.fromkeys(r[0] for r in distinct_rows if r[0] is not None))
+            canon_vals = [canonical_bonus_type(v) for v in distinct_raw]
+            local_params: list[Any] = [distinct_raw, canon_vals, end_date]
+            raw_cte = f"""
+        WITH _canon_map AS (
+            SELECT unnest(?::VARCHAR[]) AS _raw_bt,
+                   unnest(?::VARCHAR[]) AS _canon_bt
+        ), raw AS (
+            SELECT _raw_snapshot.*,
+                   row_number() OVER () AS _snapshot_row,
+                   _canon_map._canon_bt AS _canon_bonus_type,
+                   {explicit_id_expr} AS _explicit_event_id
+            FROM _raw_snapshot
+            LEFT JOIN _canon_map
+                   ON CAST(_raw_snapshot.bonus_type AS VARCHAR) = _canon_map._raw_bt
+        )"""
+        else:
+            local_params = [end_date]
+            raw_cte = f"""
+        WITH raw AS (
+            SELECT _raw_snapshot.*,
+                   row_number() OVER () AS _snapshot_row,
+                   NULL::VARCHAR AS _canon_bonus_type,
+                   {explicit_id_expr} AS _explicit_event_id
+            FROM _raw_snapshot
+        )"""
+        staged = local.execute(f"""{raw_cte}, stages AS (
             SELECT *,
                    coalesce(_canon_bonus_type, '__UNSPECIFIED__') AS _event_bucket,
                    greatest({clocks}) AS last_pub, unnest([{clocks}]) AS effective_pub_date,
@@ -782,7 +799,7 @@ def dividend_timeline(
         SELECT * EXCLUDE (visible_ex, last_pub, _stage_last_pub, _canon_bonus_type)
                REPLACE ({", ".join(mask)})
         FROM visible
-    """, params).fetchdf()
+    """, local_params).fetchdf()
 
     public_cols = [c for c in staged.columns if c not in _INTERNAL_COLS]
     if staged.empty:

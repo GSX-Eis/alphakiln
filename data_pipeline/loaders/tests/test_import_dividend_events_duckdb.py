@@ -1890,3 +1890,57 @@ def test_nere3547_ex_dated_cancel_spares_other_open_plan(db, conn, cancel_type):
         )
         with duckdb.connect(str(amb_db), read_only=True) as acon:
             assert read(acon, date(2024, 5, 10)).history_coverage == "ambiguous_event_link"
+
+
+@pytest.mark.parametrize(
+    "trigger_marker",
+    ["stages AS (", "FROM dividend_events_history"],
+    ids=["reviewer-stages-hook", "snapshot-select-hook"],
+)
+def test_nere3547_bonus_type_bucketing_uses_one_snapshot_and_active_tx(db, conn, trigger_marker):
+    """Gate 1 R3 P0 & Leader ruling: single atomic MVCC snapshot survives concurrent import and active caller tx."""
+    base = dict(
+        EVENT, report_date="2023-12-31",
+        board_plan_pub_date=date(2024, 3, 1),
+        implementation_pub_date=None, a_ex_dividend_date=None,
+    )
+    load(db, dict(base, bonus_type=None, bonus_amount_rmb=100.0, source_record_id=101))
+
+    class Observer:
+        appended = False
+
+        def execute(self, sql, *params):
+            if trigger_marker in sql and not self.appended:
+                self.appended = True
+                load(db, dict(base, bonus_type="中期分红", bonus_amount_rmb=50.0, source_record_id=102))
+            return conn.execute(sql, *params)
+
+    result = read(Observer(), date(2024, 3, 10))
+    assert result.history_coverage == "recorded_versions"
+    assert sorted(result.frame.bonus_amount_rmb) in ([100.0], [50.0, 100.0])
+    if trigger_marker == "FROM dividend_events_history":
+        assert sorted(result.frame.bonus_amount_rmb) == [50.0, 100.0]
+
+    # Active caller transaction compatibility: uncommitted inserts are visible and transaction commits cleanly.
+    if trigger_marker == "stages AS (":
+        tx_db = db.with_name("active_caller_tx.duckdb")
+        load(tx_db, dict(base, bonus_type=None, bonus_amount_rmb=100.0, source_record_id=201))
+        with duckdb.connect(str(tx_db)) as tx_conn:
+            tx_conn.execute("BEGIN TRANSACTION")
+            tx_conn.execute(
+                """
+                INSERT INTO dividend_events_history (
+                    stock_code, report_date, board_plan_pub_date, bonus_type,
+                    bonus_amount_rmb, source_record_id, version_key
+                ) VALUES
+                    ('S00', DATE '2023-12-31', DATE '2024-03-01', '㍻', 30.0, 202, 'tx_vk_1'),
+                    ('S00', DATE '2023-12-31', DATE '2024-03-01', '中期分红', 50.0, 203, 'tx_vk_2')
+                """
+            )
+            tx_res = read(tx_conn, date(2024, 3, 10))
+            assert tx_res.history_coverage == "recorded_versions"
+            assert sorted(tx_res.frame.bonus_amount_rmb.tolist()) == [30.0, 50.0, 100.0]
+            assert sorted(v for v in tx_res.resolved_bonus_types.tolist() if v is not None) == ["中期分红", "平成"]
+            tx_conn.execute("COMMIT")
+            post_commit = read(tx_conn, date(2024, 3, 10))
+            assert sorted(post_commit.frame.bonus_amount_rmb.tolist()) == [30.0, 50.0, 100.0]
