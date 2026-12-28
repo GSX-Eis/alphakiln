@@ -114,7 +114,12 @@ class CnEquityBarFeed:
         halt = self.connection.execute(f'SELECT l.instrument_id, CAST(l.trade_date AS DATE) AS _jd, {opt("pre_close")}, {opt("high_limit")}, {opt("low_limit")}, CAST(l.paused AS DOUBLE) AS paused FROM main.equity_daily_limits_and_halt l WHERE l.instrument_id IN (SELECT unnest(?)) AND CAST(l.trade_date AS DATE) BETWEEN ? AND ?', [ids, join_lo, join_hi]).fetchdf()
         adj['_jd'], halt['_jd'] = pd.to_datetime(adj['_jd']).dt.date, pd.to_datetime(halt['_jd']).dt.date
         result = raw.merge(adj, on=['instrument_id', '_jd'], how='left', validate='many_to_one').merge(halt, on=['instrument_id', '_jd'], how='left', validate='many_to_one')[[*BAR_KEYS, *_OUTPUT_FIELDS]].reset_index(drop=True)
-        validate_observed_factors(result, allow_halted_placeholders=frequency.canonical == '5min')
+        allow_halted = frequency.canonical == '5min'
+        validate_observed_factors(result, allow_halted_placeholders=allow_halted)
+        if allow_halted:
+            placeholder = halted_placeholder_mask(result)
+            if placeholder.any():
+                result = result.loc[~placeholder].reset_index(drop=True)
         result.attrs.update(sources=[table, 'equity_adjustment_factors_1d', 'equity_daily_limits_and_halt'], calendar_id=self.calendar.calendar_id, calendar_hash=self.calendar.calendar_hash)
         return result
 
