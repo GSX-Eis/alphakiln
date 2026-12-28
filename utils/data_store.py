@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import threading
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -48,9 +49,58 @@ def _check_hash_engine():
         )
 
 
+_OPEN_CONN_LOCK = threading.RLock()
+_OPEN_CONN_RAW_PATHS: weakref.WeakKeyDictionary[Any, Path] = weakref.WeakKeyDictionary()
+_OPEN_CONN_INITIAL_STATS: weakref.WeakKeyDictionary[Any, tuple[Path, tuple[int, int, int, int, int]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def _open_duckdb(*args, **kwargs):
     """Single internal DuckDB connection helper to satisfy DUCKDB_CONNECT_RATCHET."""
-    return duckdb.connect(*args, **kwargs)
+    raw_db = args[0] if args else kwargs.get("database")
+    raw_path_obj: Path | None = None
+    initial_stat: tuple[Path, tuple[int, int, int, int, int]] | None = None
+    if isinstance(raw_db, (str, Path)):
+        text = str(raw_db).strip()
+        if text and text != ":memory:":
+            raw_path_obj = Path(text)
+            try:
+                res = raw_path_obj.resolve(strict=True)
+                st = res.stat()
+                initial_stat = (res, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            except OSError:
+                initial_stat = None
+    conn = duckdb.connect(*args, **kwargs)
+    if raw_path_obj is not None:
+        with _OPEN_CONN_LOCK:
+            try:
+                _OPEN_CONN_RAW_PATHS[conn] = raw_path_obj
+                if initial_stat is not None:
+                    _OPEN_CONN_INITIAL_STATS[conn] = initial_stat
+            except TypeError:
+                pass
+    return conn
+
+
+def get_opened_duckdb_path(conn: Any) -> Path | None:
+    """Return the raw path passed to _open_duckdb for conn, if tracked."""
+    raw = unwrap_guarded_connection(conn)
+    with _OPEN_CONN_LOCK:
+        try:
+            return _OPEN_CONN_RAW_PATHS.get(raw)
+        except TypeError:
+            return None
+
+
+def get_opened_duckdb_initial_stat(conn: Any) -> tuple[Path, tuple[int, int, int, int, int]] | None:
+    """Return the resolved path and stat tuple recorded when _open_duckdb opened conn."""
+    raw = unwrap_guarded_connection(conn)
+    with _OPEN_CONN_LOCK:
+        try:
+            return _OPEN_CONN_INITIAL_STATS.get(raw)
+        except TypeError:
+            return None
 
 
 @contextmanager

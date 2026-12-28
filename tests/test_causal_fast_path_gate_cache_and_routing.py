@@ -2425,6 +2425,7 @@ def test_nere3551_f1a_readonly_profile_unlocks_one_pass_and_gate_cache(
         g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
         assert g2.ok and g2.cache_hit is True and cold_runs[0] == 1
         assert f2._causal_gate_scope == build_causal_gate_scope(f2)
+        assert f2._causal_gate_unfiltered_union_verified is True
         c2 = [0]
         orig2 = f2.calculate_factor
         f2.calculate_factor = lambda d: (c2.__setitem__(0, c2[0] + 1) or orig2(d))
@@ -2432,6 +2433,10 @@ def test_nere3551_f1a_readonly_profile_unlocks_one_pass_and_gate_cache(
         assert c2[0] == 1 and f2.last_slot_execution_mode == "vectorized"
         assert f2.last_performance_metrics["pit_execution_mode"] == "one_pass"
         pd.testing.assert_frame_equal(vals_warm, vals_ref, check_exact=False, atol=1e-9, rtol=1e-7)
+        c2[0] = 0
+        f2.get_factor_values_unfiltered(force_recalculate=True)
+        assert c2[0] == 1 and f2.last_slot_execution_mode == "vectorized"
+        assert f2.last_performance_metrics["pit_execution_mode"] == "one_pass"
 
 
 def test_nere3551_f1b_readonly_profile_invalidates_on_data_mutation(
@@ -2583,3 +2588,68 @@ def test_nere3551_f1c_readonly_profile_negative_matrix_fail_closed(
             assert fac.last_performance_metrics["pit_execution_mode"] == "pit_replay"
         finally:
             fac.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX open-file replacement")
+@pytest.mark.parametrize("check_before_replace", [True, False])
+def test_nere3551_revision_tracks_open_snapshot(_nere3551_f1_ro_env_mod, tmp_path, check_before_replace: bool):
+    """NERE-3551 Gate 1 R1 P0-1 (I1): revision token binds to the open connection snapshot under atomic replace."""
+    import shutil
+    from types import SimpleNamespace
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+
+    src, *_ = _nere3551_f1_ro_env_mod
+    live, staged = tmp_path / "live.duckdb", tmp_path / "staged.duckdb"
+    shutil.copyfile(src, live)
+    shutil.copyfile(src, staged)
+    with duckdb.connect(str(staged)) as conn:
+        conn.execute("UPDATE main.market_bars_1d SET close = close * 2")
+    sql = "SELECT sum(close) FROM main.market_bars_1d"
+    with duckdb.connect(str(live), read_only=True) as old:
+        factor = SimpleNamespace(db_connection=old)
+        if check_before_replace:
+            assert resolve_reliable_data_revision(factor, None) is not None
+        staged.replace(live)
+        old_value = old.execute(sql).fetchone()[0]
+        old_rev = resolve_reliable_data_revision(factor, None)
+    with duckdb.connect(str(live), read_only=True) as new:
+        assert new.execute(sql).fetchone()[0] != old_value
+        new_rev = resolve_reliable_data_revision(SimpleNamespace(db_connection=new), None)
+    assert new_rev is not None
+    assert old_rev is None or old_rev != new_rev
+    if check_before_replace:
+        assert old_rev is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink fixture")
+@pytest.mark.parametrize("mode", ["same_dir_external", "cross_dir_controlled"])
+def test_nere3551_external_connection_alias_wal(_nere3551_f1_ro_env_mod, tmp_path, mode: str):
+    """NERE-3551 Gate 1 R1 P1-1 (I1): symlink alias WAL fails closed for external and controlled openers."""
+    import shutil
+    from types import SimpleNamespace
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_store import open_readonly_duckdb
+    from utils.factor_core.slot_execution_mode import resolve_reliable_data_revision
+
+    src, *_ = _nere3551_f1_ro_env_mod
+    live = tmp_path / "live.duckdb"
+    shutil.copyfile(src, live)
+    if mode == "same_dir_external":
+        alias = tmp_path / "alias.duckdb"
+        alias.symlink_to(live)
+        ctx = duckdb.connect(str(alias), read_only=True)
+    else:
+        alias_dir = tmp_path / "aliases"
+        alias_dir.mkdir()
+        alias = alias_dir / "alias.duckdb"
+        alias.symlink_to(live)
+        ctx = open_readonly_duckdb(alias)
+    with ctx as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        Path(f"{alias}.wal").touch()
+        missing = []
+        rev = resolve_reliable_data_revision(
+            SimpleNamespace(), slot, on_missing_revision=lambda *_a, **_kw: missing.append(True),
+        )
+    assert rev is None
+    assert missing

@@ -3242,3 +3242,65 @@ def test_nere3551_f2b_unfiltered_scope_fail_closed_and_exception_cleanup(
             assert fac.last_slot_execution_mode == "pit_replay"
             assert "causal_gate_scope_mismatch:stock_pools_hash" in fac.last_performance_metrics["slot_execution_reason"]
 
+
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_nere3551_unfiltered_scale_at_reentry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_cache: bool) -> None:
+    """NERE-3551 Gate 1 R1 P0-2 (I4/I7): out-of-pool T-1 scale-dependent factor falls back to pit_replay on cold & cached unfiltered paths."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from fixtures.native_cn_equity_mini import INSTRUMENTS
+
+    if use_cache:
+        monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    fmod = tmp_path / "out_of_pool_price.py"
+    fmod.write_text(
+        "import pandas as pd\n"
+        "from utils.factor_base import FactorBase\n"
+        "class OutOfPoolPrice(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        f"    _TARGET_INST = {INSTRUMENTS[0]!r}\n"
+        f"    _TARGET_DAY = {str(OPEN_DAYS[3])!r}\n"
+        "    def _get_cache_inputs(self): return {'case': 'out_of_pool_price'}\n"
+        "    def calculate_factor(self, data):\n"
+        "        day = pd.to_datetime(data['timestamp_utc'], utc=True).dt.strftime('%Y-%m-%d')\n"
+        "        target = data['instrument_id'].eq(self._TARGET_INST) & day.eq(self._TARGET_DAY)\n"
+        "        return data[['instrument_id', 'timestamp_utc']].assign(factor_value=data['close'].where(target, 1.0))\n",
+        encoding="utf-8",
+    )
+    out_of_pool_cls = FactorLoader.load_factor_class_from_file(str(fmod))[0]
+    db = build_native_cn_equity_mini_db(tmp_path / "pool.duckdb", include_5m=False)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("UPDATE main.market_bars_1d SET close = close * 2")
+    days, stocks = list(map(str, OPEN_DAYS)), list(INSTRUMENTS[:3])
+    cdir = tmp_path / "gate_cache"
+    with _open_ro(db) as conn:
+        kw = dict(
+            slot=build_cn_equity_bars(conn, frequency="1d"), stock_pool=stocks,
+            data_frequency="1d", analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period={days[0]: stocks, days[1]: stocks[1:], days[4]: stocks},
+            dynamic_pool_mode="factor",
+        )
+        fast = out_of_pool_cls(None, "probe", days[0], days[-1], **kw)
+        ref = out_of_pool_cls(None, "ref", days[0], days[-1], **kw, slot_execution_mode="pit_replay")
+        g1 = verify_factor_causality(
+            fast, n_truncations=2, n_pit_samples=2, cache_dir=cdir, use_cache=use_cache, on_failure="fallback",
+        )
+        actual, expected = fast.get_factor_values_unfiltered(True), ref.get_factor_values_unfiltered(True)
+        assert np.isfinite(expected[stocks[0]].iloc[3])
+        pd.testing.assert_frame_equal(actual, expected, check_exact=False, atol=1e-9, rtol=1e-7)
+        assert g1.ok and fast._causal_gate_unfiltered_union_verified is False
+        assert fast.last_slot_execution_mode == "pit_replay"
+        assert "unfiltered_union_pit_i7_unverified" in fast.last_performance_metrics["slot_execution_reason"]
+
+        if use_cache:
+            # Warm cache hit must restore unfiltered_union_verified=False and still fall back to pit_replay.
+            fast2 = out_of_pool_cls(None, "probe", days[0], days[-1], **kw)
+            g2 = verify_factor_causality(
+                fast2, n_truncations=2, n_pit_samples=2, cache_dir=cdir, use_cache=True, on_failure="fallback",
+            )
+            assert g2.ok and g2.cache_hit is True and fast2._causal_gate_unfiltered_union_verified is False
+            actual2 = fast2.get_factor_values_unfiltered(True)
+            assert fast2.last_slot_execution_mode == "pit_replay"
+            pd.testing.assert_frame_equal(actual2, expected, check_exact=False, atol=1e-9, rtol=1e-7)
+
