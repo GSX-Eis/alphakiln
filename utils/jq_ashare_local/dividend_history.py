@@ -248,7 +248,8 @@ def _match_closed_identity(
             cand.ex_date is not None
             and vis_ex is None
             and vis_cancel is not None
-            and cand.bonus_type != row_type
+            and cand.bonus_type is None
+            and row_type is not None
         ):
             return None, True
         return cand, False
@@ -307,6 +308,8 @@ def _resolve_closing_slot(
             return None, True, []
         if closed_id is not None and row_type is not None and closed_id.bonus_type == row_type:
             return closed_id, False, []
+        if closed_id is not None and (open_target is not None or open_ambig):
+            return None, True, []
 
     if open_target is not None or open_ambig:
         return open_target, open_ambig, open_cands

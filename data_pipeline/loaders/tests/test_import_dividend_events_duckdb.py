@@ -1944,3 +1944,157 @@ def test_nere3547_bonus_type_bucketing_uses_one_snapshot_and_active_tx(db, conn,
             tx_conn.execute("COMMIT")
             post_commit = read(tx_conn, date(2024, 3, 10))
             assert sorted(post_commit.frame.bonus_amount_rmb.tolist()) == [30.0, 50.0, 100.0]
+
+
+def test_generic_cancel_links_unique_implemented_annual(tmp_path):
+    """CB-6 (Opus B2): undated generic cancel links unique strong-anchor implemented annual dividend."""
+    db = tmp_path / "dividend.duckdb"
+    board = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=date(2024, 3, 1),
+        shareholders_plan_pub_date=None, implementation_pub_date=None,
+        bonus_cancel_pub_date=None, a_ex_dividend_date=None, bonus_type="年度分红",
+        bonus_amount_rmb=100.0, source_record_id=1,
+    )
+    implemented = dict(
+        board, bonus_type="年度权益分派", implementation_pub_date=date(2024, 4, 1),
+        a_ex_dividend_date="2024-04-20", source_record_id=2,
+    )
+    cancel = dict(
+        board, bonus_type="现金分红", bonus_cancel_pub_date=date(2024, 5, 1),
+        bonus_amount_rmb=0.0, source_record_id=3,
+    )
+    load(db, board, implemented, cancel)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        result = read(conn, date(2024, 5, 10))
+    assert result.history_coverage == "recorded_versions"
+    assert result.frame.bonus_cancel_pub_date.notna().tolist() == [True]
+
+
+@pytest.mark.parametrize(
+    "anchor_kind",
+    ["board", "shareholders"],
+    ids=["board-anchor", "shareholders-anchor"],
+)
+def test_nere3556_generic_cancel_unique_implemented_i1_and_aux_features(db, conn, anchor_kind):
+    """CB-6 (I1, I4): undated generic cancel preserves prefixes and removes annual dividend from aux_features."""
+    from utils.jq_ashare_local.aux_features import (
+        AShareAuxFeatures,
+        _disclosed_dividends,
+        _read_dividend_quality_history,
+    )
+
+    anchor = (
+        dict(board_plan_pub_date=date(2024, 3, 1), shareholders_plan_pub_date=None)
+        if anchor_kind == "board"
+        else dict(board_plan_pub_date=None, shareholders_plan_pub_date=date(2024, 3, 1))
+    )
+    proposal = dict(
+        EVENT, report_date="2023-12-31", **anchor,
+        implementation_pub_date=None, bonus_cancel_pub_date=None, a_ex_dividend_date=None,
+        bonus_type="年度分红", bonus_amount_rmb=100.0, bonus_ratio_rmb=1.0, source_record_id=1,
+    )
+    implemented = dict(
+        proposal, bonus_type="年度权益分派", implementation_pub_date=date(2024, 4, 1),
+        a_ex_dividend_date="2024-04-20", source_record_id=2,
+    )
+    unrelated_open = dict(
+        EVENT, report_date="2023-12-31",
+        board_plan_pub_date=date(2024, 3, 10), shareholders_plan_pub_date=None,
+        implementation_pub_date=None, bonus_cancel_pub_date=None, a_ex_dividend_date=None,
+        bonus_type="中期分红", bonus_amount_rmb=40.0, bonus_ratio_rmb=0.4, source_record_id=9,
+    )
+    cancel = dict(
+        proposal, bonus_type="现金分红", bonus_cancel_pub_date=date(2024, 5, 1),
+        bonus_amount_rmb=0.0, bonus_ratio_rmb=0.0, source_record_id=3,
+    )
+
+    load(db, proposal, unrelated_open)
+    pre_plan = read(conn, date(2024, 3, 20))
+    load(db, implemented)
+    pd.testing.assert_frame_equal(pre_plan.frame, read(conn, date(2024, 3, 20)).frame, check_exact=True)
+    pre_impl = read(conn, date(2024, 4, 25))
+    assert pre_impl.history_coverage == "recorded_versions"
+
+    load(db, cancel)
+    pd.testing.assert_frame_equal(pre_plan.frame, read(conn, date(2024, 3, 20)).frame, check_exact=True)
+    pd.testing.assert_frame_equal(pre_impl.frame, read(conn, date(2024, 4, 25)).frame, check_exact=True)
+
+    after_cancel = read(conn, date(2024, 5, 10))
+    assert after_cancel.history_coverage == "recorded_versions"
+    active = after_cancel.frame.bonus_cancel_pub_date.isna()
+    assert after_cancel.frame.loc[active, "bonus_amount_rmb"].tolist() == [40.0]
+    assert after_cancel.frame.loc[~active, "bonus_cancel_pub_date"].dt.date.tolist() == [date(2024, 5, 1)]
+    assert after_cancel.resolved_bonus_types.loc[~active].tolist() == ["年度分红"]
+
+    _create_empty_quality_aux_tables(conn)
+    hist = _read_dividend_quality_history(conn, ["S00"], date(2024, 3, 1), date(2024, 5, 15))
+    divs = hist["dividends"]
+    assert _disclosed_dividends(divs, pd.Timestamp("2024-04-25")).bonus_amount_rmb.tolist() == [100.0]
+    assert _disclosed_dividends(divs, pd.Timestamp("2024-05-10")).empty
+
+    grid = pd.DataFrame({
+        "instrument_id": ["S00", "S00"],
+        "session_id": ["2024-04-25", "2024-05-10"],
+        "timestamp_utc": pd.to_datetime(["2024-04-25", "2024-05-10"], utc=True),
+    })
+    aux_df = AShareAuxFeatures(conn, None).read_aux_features(grid, features=["dividend_events.bonus_ratio_rmb"])
+    assert aux_df.loc[aux_df["session_id"] == "2024-04-25", "dividend_events.bonus_ratio_rmb"].tolist() == [1.0]
+    assert aux_df.loc[aux_df["session_id"] == "2024-05-10", "dividend_events.bonus_ratio_rmb"].isna().all()
+
+
+@pytest.mark.parametrize(
+    "control_case",
+    ["dual_named_closed", "closed_plus_competing_open", "ce11d_null_closed_named_cancel"],
+)
+def test_nere3556_ambiguous_and_null_slot_controls(db, conn, control_case):
+    """CB-6 controls (I1): competing same-anchor slots and #11-D NULL implemented slots stay fail-visible."""
+    base = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=date(2024, 3, 1),
+        shareholders_plan_pub_date=None, implementation_pub_date=None,
+        bonus_cancel_pub_date=None, a_ex_dividend_date=None,
+    )
+    if control_case == "dual_named_closed":
+        initial = [
+            dict(base, bonus_type="年度分红", bonus_amount_rmb=100.0, source_record_id=1),
+            dict(base, bonus_type="年度权益分派", implementation_pub_date=date(2024, 4, 1),
+                 a_ex_dividend_date="2024-04-20", bonus_amount_rmb=100.0, source_record_id=2),
+            dict(base, bonus_type="中期分红", bonus_amount_rmb=50.0, source_record_id=3),
+            dict(base, bonus_type="中期分红", implementation_pub_date=date(2024, 4, 2),
+                 a_ex_dividend_date="2024-04-25", bonus_amount_rmb=50.0, source_record_id=4),
+        ]
+        cancel = dict(base, bonus_type="现金分红", bonus_cancel_pub_date=date(2024, 5, 1),
+                      bonus_amount_rmb=0.0, source_record_id=5)
+        expected_active = [50.0, 100.0]
+    elif control_case == "closed_plus_competing_open":
+        initial = [
+            dict(base, bonus_type="年度分红", bonus_amount_rmb=100.0, source_record_id=1),
+            dict(base, bonus_type="年度权益分派", implementation_pub_date=date(2024, 4, 1),
+                 a_ex_dividend_date="2024-04-20", bonus_amount_rmb=100.0, source_record_id=2),
+            dict(base, bonus_type="中期分红", bonus_amount_rmb=50.0, source_record_id=3),
+        ]
+        cancel = dict(base, bonus_type="现金分红", bonus_cancel_pub_date=date(2024, 5, 1),
+                      bonus_amount_rmb=0.0, source_record_id=4)
+        expected_active = [50.0, 100.0]
+    else:
+        initial = [
+            dict(base, bonus_type=None, bonus_amount_rmb=100.0, source_record_id=1),
+            dict(base, bonus_type=None, implementation_pub_date=date(2024, 4, 5),
+                 a_ex_dividend_date="2024-04-20", bonus_amount_rmb=100.0, source_record_id=2),
+        ]
+        cancel = dict(base, bonus_type="年度分红", bonus_cancel_pub_date=date(2024, 5, 1),
+                      bonus_amount_rmb=0.0, source_record_id=3)
+        expected_active = [100.0]
+
+    load(db, *initial)
+    before = read(conn, date(2024, 4, 25))
+    assert before.history_coverage == "recorded_versions"
+
+    load(db, cancel)
+    after_prefix = read(conn, date(2024, 4, 25))
+    assert after_prefix.history_coverage == "recorded_versions"
+    pd.testing.assert_frame_equal(before.frame, after_prefix.frame, check_exact=True)
+
+    after_cancel = read(conn, date(2024, 5, 10))
+    assert after_cancel.history_coverage == "ambiguous_event_link"
+    active = after_cancel.frame.loc[after_cancel.frame.bonus_cancel_pub_date.isna()]
+    assert sorted(active.bonus_amount_rmb.tolist()) == expected_active
