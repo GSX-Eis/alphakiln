@@ -612,58 +612,71 @@ def _select_item(item: str) -> tuple[str, str | None]:
 
 
 @dataclass(frozen=True)
-class _Projection:
-    """Positional output columns; ``None`` marks an unnamed expr and ``frozenset`` marks an unordered star."""
+class _UnorderedSpan:
+    """``width`` output columns in unknown order drawn from ``candidates``."""
 
-    slots: tuple[str | None | frozenset[str], ...]
+    width: int
+    candidates: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _Projection:
+    """Positional output columns; each slot is a named col, ``None`` (unnamed), or an unordered span."""
+
+    slots: tuple[str | None | _UnorderedSpan, ...]
 
     @property
     def width(self) -> int:
-        return sum(len(s) if isinstance(s, frozenset) else 1 for s in self.slots)
+        return sum(s.width if isinstance(s, _UnorderedSpan) else 1 for s in self.slots)
 
-    def to_schema(self, *, allow_unnamed: bool = False) -> list[str] | frozenset[str] | None:
-        if not allow_unnamed and any(s is None for s in self.slots):
-            return None
-        if any(isinstance(s, frozenset) for s in self.slots):
-            cols: set[str] = set()
-            for s in self.slots:
-                if isinstance(s, frozenset):
-                    cols.update(s)
-                elif s is not None:
-                    cols.add(s)
-            return frozenset(cols)
-        return [s for s in self.slots if s is not None]
+    @property
+    def has_unnamed(self) -> bool:
+        return any(s is None for s in self.slots)
 
-    def apply_aliases(self, aliases: list[str]) -> tuple[list[str] | frozenset[str], bool]:
+    def known_columns(self) -> frozenset[str]:
+        cols: set[str] = set()
+        for s in self.slots:
+            if isinstance(s, _UnorderedSpan):
+                cols.update(s.candidates)
+            elif s is not None:
+                cols.add(s)
+        return frozenset(cols)
+
+    def apply_aliases(self, aliases: list[str]) -> tuple[_Projection, bool]:
         if len(aliases) > self.width:
-            return list(aliases), True
+            return _Projection(tuple(aliases)), True
         if len(aliases) == self.width:
-            return list(aliases), False
-        out_slots: list[str | None | frozenset[str]] = list(aliases)
+            return _Projection(tuple(aliases)), False
+        out_slots: list[str | None | _UnorderedSpan] = list(aliases)
         skip = len(aliases)
         for slot in self.slots:
-            if isinstance(slot, frozenset):
-                if skip >= len(slot):
-                    skip -= len(slot)
-                else:
-                    # Partial alias into an unordered star cannot know which source columns were renamed.
-                    out_slots.append(slot)
+            if isinstance(slot, _UnorderedSpan):
+                if skip >= slot.width:
+                    skip -= slot.width
+                elif skip > 0:
+                    # Partial alias into an unordered span reduces its remaining width while keeping candidates.
+                    out_slots.append(_UnorderedSpan(slot.width - skip, slot.candidates))
                     skip = 0
+                else:
+                    out_slots.append(slot)
             elif skip > 0:
                 skip -= 1
             else:
                 out_slots.append(slot)
-        schema = _Projection(tuple(out_slots)).to_schema(allow_unnamed=True)
-        return (schema if schema is not None else list(aliases)), False
+        return _Projection(tuple(out_slots)), False
+
+
+def _source_fields(src: _Projection | list[str] | set[str] | frozenset[str]) -> frozenset[str]:
+    return src.known_columns() if isinstance(src, _Projection) else frozenset(src)
 
 
 def _cte_output_columns(
-    query: str, sources: dict[str, list[str] | set[str] | frozenset[str]], aliases: dict[str, str],
+    query: str, sources: dict[str, _Projection | frozenset[str]], aliases: dict[str, str],
 ) -> _Projection | None:
     projection = _CTE_PROJECTION_RE.search(query)
     if not projection:
         return None
-    slots: list[str | None | frozenset[str]] = []
+    slots: list[str | None | _UnorderedSpan] = []
     items = re.sub(r"^DISTINCT\s+", "", projection[1], flags=re.I)
     split_items = _split_top_level_commas(items)
     if split_items is None:
@@ -680,18 +693,18 @@ def _cte_output_columns(
             if source not in sources:
                 return None
             cols = sources[source]
-            if isinstance(cols, list):
-                slots.extend(c.lower() for c in cols)
-            else:
-                slots.append(frozenset(c.lower() for c in cols))
+            if isinstance(cols, _Projection):
+                slots.extend(cols.slots)
+            elif lowered := frozenset(c.lower() for c in cols):
+                slots.append(_UnorderedSpan(len(lowered), lowered))
         elif expr == "*":
             if len(sources) != 1:
                 return None
             cols = next(iter(sources.values()))
-            if isinstance(cols, list):
-                slots.extend(c.lower() for c in cols)
-            else:
-                slots.append(frozenset(c.lower() for c in cols))
+            if isinstance(cols, _Projection):
+                slots.extend(cols.slots)
+            elif lowered := frozenset(c.lower() for c in cols):
+                slots.append(_UnorderedSpan(len(lowered), lowered))
         elif expr.endswith(".*") or re.match(r'^(?:"?[A-Za-z_]\w*"?\.)*\*\s', expr):
             return None
         elif _QUAL_COL_CHAIN_RE.fullmatch(expr) or (
@@ -707,6 +720,7 @@ def _parse_static_sql(
     cleaned: str, ctes: set[str],
 ) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str], list[tuple[int, int]]]:
     tables, table_refs, alias_map, schema_pairs, functions = [], [], {}, set(), []
+    table_by_lower: dict[str, str] = {}
     natural_pairs: list[tuple[int, int]] = []
     prev_end, prev_ref_idx = 0, -1
     for match in _TABLE_REF_RE.finditer(cleaned):
@@ -734,6 +748,7 @@ def _parse_static_sql(
         table_refs.append(qt)
         if qt not in tables:
             tables.append(qt)
+        table_by_lower.setdefault(qt.lower(), qt)
         alias_map[rel.lower()] = qt
         if alias and alias.upper() not in _SQL_KW:
             alias_map[alias.lower()] = qt
@@ -755,16 +770,16 @@ def _parse_static_sql(
                 ext_cols.append((p0.lower(), p1))
         else:
             p2 = parts[2]
-            qt = qualify_table_name(f"{p0}.{p1}")
-            if (p0.lower(), p1.lower()) in schema_pairs and qt in tables:
-                if p2 not in cols[qt]:
-                    cols[qt].append(p2)
+            resolved_qt = table_by_lower.get(qualify_table_name(f"{p0}.{p1}").lower())
+            if (p0.lower(), p1.lower()) in schema_pairs and resolved_qt is not None:
+                if p2 not in cols[resolved_qt]:
+                    cols[resolved_qt].append(p2)
             elif (tgt := alias_map.get(p0.lower())) is not None:
                 if p1 not in cols[tgt]:
                     cols[tgt].append(p1)
-            elif qt in tables:
-                if p2 not in cols[qt]:
-                    cols[qt].append(p2)
+            elif resolved_qt is not None:
+                if p2 not in cols[resolved_qt]:
+                    cols[resolved_qt].append(p2)
             elif (p0.lower(), p1) not in ext_cols:
                 ext_cols.append((p0.lower(), p1))
     bare_cols, sel_aliases = [], set()
@@ -1093,11 +1108,11 @@ class _FactorFileAuditor:
         self._add(line, "missing_impl", _UNSUPPORTED_READ_SQL_TABLE_NOTE)
 
     def _check_source_col(
-        self, tgt: str, col: str, tgt_fields: list[str] | set[str] | frozenset[str], tgt_origin: str | None, line: int,
+        self, tgt: str, col: str, tgt_fields: _Projection | list[str] | set[str] | frozenset[str], tgt_origin: str | None, line: int,
     ) -> None:
         if tgt in self.cap.tables:
             self._check_table(tgt, col, line)
-        elif col.lower() not in tgt_fields:
+        elif col.lower() not in _source_fields(tgt_fields):
             if tgt_origin is not None and not self.cap.has_field(tgt_origin, col):
                 self._check_table(tgt_origin, col, line)
             else:
@@ -1119,7 +1134,7 @@ class _FactorFileAuditor:
 
     def _validate_set_op_tail(
         self, set_tail: str, first_outputs: _Projection | None, line: int,
-        ctes: dict[str, list[str] | frozenset[str]], origins: dict[str, str], subq_counter: list[int],
+        ctes: dict[str, _Projection], origins: dict[str, str], subq_counter: list[int],
         outer_bindings: dict[str, Any], outer_scopes: tuple[tuple[list[set[str]], dict[str, int]], ...],
     ) -> bool:
         extracted = _extract_inline_subqueries(set_tail)
@@ -1137,8 +1152,7 @@ class _FactorFileAuditor:
         items = _split_top_level_commas(stripped_order[0])
         if not items or any(not it for it in items):
             return False
-        first_schema = first_outputs.to_schema(allow_unnamed=True) if first_outputs is not None else None
-        first_lower = {c.lower() for c in first_schema} if first_schema is not None else None
+        first_lower = set(first_outputs.known_columns()) if first_outputs is not None else None
         for item in items:
             expr = _SQL_ORDER_DIR_RE.sub("", item).strip()
             if not expr:
@@ -1154,7 +1168,7 @@ class _FactorFileAuditor:
 
     def _audit_values_block(
         self, main_query: str, line: int,
-        ctes: dict[str, list[str] | frozenset[str]], origins: dict[str, str], subq_counter: list[int],
+        ctes: dict[str, _Projection], origins: dict[str, str], subq_counter: list[int],
         outer_bindings: dict[str, Any], outer_scopes: tuple[tuple[list[set[str]], dict[str, int]], ...],
         *, need_outputs: bool,
     ) -> tuple[_Projection | None, str | None, bool]:
@@ -1188,10 +1202,10 @@ class _FactorFileAuditor:
         self,
         query: str,
         line: int,
-        parent_ctes: dict[str, list[str] | frozenset[str]],
+        parent_ctes: dict[str, _Projection],
         parent_origins: dict[str, str],
         subq_counter: list[int],
-        outer_bindings: dict[str, tuple[str, list[str] | set[str] | frozenset[str] | None, str | None]] | None = None,
+        outer_bindings: dict[str, tuple[str, _Projection | frozenset[str] | None, str | None]] | None = None,
         outer_scopes: tuple[tuple[list[set[str]], dict[str, int]], ...] = (),
         *,
         need_outputs: bool = False,
@@ -1220,17 +1234,18 @@ class _FactorFileAuditor:
                 return None, None, False
             if explicit_cols is not None:
                 if cte_out is not None:
-                    schema, too_many = cte_out.apply_aliases(explicit_cols)
+                    proj, too_many = cte_out.apply_aliases(explicit_cols)
                     if too_many:
                         self._dyn(line, f"too many CTE column aliases for {cte_name!r}")
-                    ctes[cte_name] = schema
+                    ctes[cte_name] = proj
                 else:
-                    ctes[cte_name] = list(explicit_cols)
+                    ctes[cte_name] = _Projection(tuple(explicit_cols))
             else:
-                schema = cte_out.to_schema() if cte_out is not None else None
-                if schema is None:
+                if cte_out is None or cte_out.has_unnamed:
                     self._dyn(line, f"unresolved CTE projection {cte_name}")
-                ctes[cte_name] = schema if schema is not None else []
+                    ctes[cte_name] = _Projection(())
+                else:
+                    ctes[cte_name] = cte_out
             if cte_origin is not None and explicit_cols is None:
                 origins[cte_name] = cte_origin
             else:
@@ -1331,20 +1346,21 @@ class _FactorFileAuditor:
                             if explicit_derived is not None:
                                 alias_name, raw_cols, next_pos = explicit_derived
                                 if sub_out is not None:
-                                    schema, too_many = sub_out.apply_aliases(raw_cols)
+                                    proj, too_many = sub_out.apply_aliases(raw_cols)
                                     if too_many:
                                         self._dyn(line, f"too many derived table column aliases for {alias_name!r}")
-                                    ctes[synth] = schema
+                                    ctes[synth] = proj
                                 else:
-                                    ctes[synth] = list(raw_cols)
+                                    ctes[synth] = _Projection(tuple(raw_cols))
                                 origins.pop(synth, None)
                                 parts.append(f" {synth} AS {alias_name} ")
                                 pos = next_pos
                             else:
-                                schema = sub_out.to_schema() if sub_out is not None else None
-                                if schema is None:
+                                if sub_out is None or sub_out.has_unnamed:
                                     self._dyn(line, "unresolved SQL derived table projection")
-                                ctes[synth] = schema if schema is not None else []
+                                    ctes[synth] = _Projection(())
+                                else:
+                                    ctes[synth] = sub_out
                                 if sub_origin is not None:
                                     origins[synth] = sub_origin
                                 parts.append(f" {synth} ")
@@ -1391,7 +1407,7 @@ class _FactorFileAuditor:
             return 0
 
         join_merges = _extract_using_merges(flat_query)
-        sources: dict[str, list[str] | set[str] | frozenset[str]] = {}
+        sources: dict[str, _Projection | frozenset[str]] = {}
         for table in tables:
             if table in ctes:
                 sources[table] = ctes[table]
@@ -1406,9 +1422,9 @@ class _FactorFileAuditor:
         for left_idx, right_idx in natural_pairs:
             left_tbl, right_tbl = table_refs[left_idx], table_refs[right_idx]
             if left_tbl in sources and right_tbl in sources:
-                for shared_col in {f.lower() for f in sources[left_tbl]} & {f.lower() for f in sources[right_tbl]}:
+                for shared_col in {f.lower() for f in _source_fields(sources[left_tbl])} & {f.lower() for f in _source_fields(sources[right_tbl])}:
                     join_merges[shared_col] = join_merges.get(shared_col, 0) + 1
-        known_scope_cols = {f.lower() for fields in sources.values() for f in fields} | {
+        known_scope_cols = {f.lower() for src in sources.values() for f in _source_fields(src)} | {
             f for scope_schemas, _ in outer_scopes for fields in scope_schemas for f in fields
         }
         for pfx, col in ext_cols:
@@ -1419,7 +1435,7 @@ class _FactorFileAuditor:
                 self._dyn(line, f"unknown SQL qualifier {pfx!r} in {pfx}.{col}")
         if len(table_refs) == 1 and tables[0] in sources:
             tgt = tables[0]
-            tgt_fields_lower = {field.lower() for field in sources[tgt]}
+            tgt_fields_lower = {field.lower() for field in _source_fields(sources[tgt])}
             for col in bare:
                 if col.lower() in tgt_fields_lower:
                     continue
@@ -1429,7 +1445,7 @@ class _FactorFileAuditor:
                 elif outer_hit == 0:
                     self._check_source_col(tgt, col, sources[tgt], origins.get(tgt), line)
         elif len(table_refs) > 1 and len(sources) == len(tables):
-            schemas = [{field.lower() for field in sources[t]} for t in table_refs]
+            schemas = [{field.lower() for field in _source_fields(sources[t])} for t in table_refs]
             for col in bare:
                 col_lower = col.lower()
                 raw_hits = sum(col_lower in fields for fields in schemas)
@@ -1443,7 +1459,7 @@ class _FactorFileAuditor:
                 for alias_name, tgt in aliases.items()
             }
             child_bindings = {**outer_bindings, **current_bindings}
-            current_scope = [{field.lower() for field in sources[t]} for t in table_refs if t in sources]
+            current_scope = [{field.lower() for field in _source_fields(sources[t])} for t in table_refs if t in sources]
             child_scopes = ((current_scope, dict(join_merges)), *outer_scopes) if current_scope else outer_scopes
             for sub_sql in deferred_subqueries:
                 _, _, ok = self._audit_sql_block(

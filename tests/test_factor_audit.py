@@ -1888,6 +1888,16 @@ def test_nere3523_read_sql_and_callable_alias_governance(
             "[missing_data]", [], {"main.market_bars_1d": ["bad_col"]}, "binder_err",
             id="nere3533_cb2_three_part_unqualified_from_missing_col_blocked",
         ),
+        pytest.param(
+            "SELECT MAIN.MARKET_BARS_1D.close FROM main.market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3533_r1_p1_1_three_part_upper_case_qualifier_native",
+        ),
+        pytest.param(
+            "SELECT MAIN.MARKET_BARS_1D.bad_col FROM main.market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["bad_col"]}, "binder_err",
+            id="nere3533_r1_p1_1_three_part_upper_case_missing_col_blocked",
+        ),
         # NERE-3533 CB-4: derived table partial column aliases with unordered SELECT * & unnamed exprs
         pytest.param(
             "SELECT t.close FROM (SELECT * FROM market_bars_1d) AS t(a)",
@@ -2001,3 +2011,129 @@ def test_nere3523_set_op_branch_order_parity(tmp_path: Path, op: str, order_col:
         assert rec["missing_fields"] == {"main.market_bars_1d": ["missing_col"]}
     else:
         assert rec["verdict"] == "native", rec
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_prefix", "expected_rows"),
+    [
+        pytest.param(
+            "SELECT u.z FROM (SELECT * FROM (SELECT * FROM market_bars_1d) AS t(a)) AS u(x,y,z)",
+            "[dynamic_unresolved]", None,
+            id="nere3533_r1_p1_2_nested_star_partial_alias_preserves_width",
+        ),
+        pytest.param(
+            "SELECT u.marker FROM (SELECT * FROM (SELECT 1 AS marker, * FROM market_bars_1d) AS s) AS u(a)",
+            "[missing_data]", None,
+            id="nere3533_r1_p1_2_nested_star_preserves_leading_position",
+        ),
+        pytest.param(
+            "SELECT u.a FROM (SELECT * FROM (SELECT * FROM market_bars_1d) AS t(a)) AS u(x)",
+            "[missing_data]", None,
+            id="nere3533_r1_p1_2_nested_star_renames_prior_alias_position",
+        ),
+        pytest.param(
+            "SELECT u.a, u.close FROM (SELECT * FROM (SELECT 1 AS marker, * FROM market_bars_1d) AS s) AS u(a)",
+            "", [(1, 10.0)],
+            id="nere3533_r1_p1_2_nested_star_renamed_leading_keeps_star_cols_native",
+        ),
+    ],
+)
+def test_nere3533_nested_star_projection_shape_parity(
+    tmp_path: Path, sql: str, expected_prefix: str, expected_rows: list[tuple[object, ...]] | None,
+) -> None:
+    """NERE-3533 R1 P1-2: nested SELECT * preserves exact width, known positions, and candidate columns."""
+    from dataclasses import replace
+    import duckdb
+
+    cap = replace(load_capability(), tables={"main.market_bars_1d": frozenset({"instrument_id", "close"})})
+    with duckdb.connect(":memory:") as db:
+        db.execute("CREATE TABLE market_bars_1d AS SELECT 'sample' AS instrument_id, 10.0 AS close")
+        if expected_rows is None:
+            with pytest.raises(duckdb.BinderException):
+                db.execute(sql)
+        else:
+            assert db.execute(sql).fetchall() == expected_rows
+
+    factor = tmp_path / "nested_star_factor.py"
+    factor.write_text(
+        f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(factor, cap, root_dir=tmp_path)
+    assert rec is not None
+    assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
+    assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_rows", "expected_prefix"),
+    [
+        pytest.param(
+            "from other_pkg import helper\nclass F(FactorBase):\n    def load(self):\n"
+            "        bag = [self.conn]\n        return helper('SELECT * FROM secret', bag[0])\n",
+            [(42,)], "[dynamic_unresolved]",
+            id="nere3533_cb3_parity_bag_helper",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        bag = [self.conn]\n        return funcs[0]('SELECT * FROM secret', bag[0])\n",
+            [(42,)], "[dynamic_unresolved]",
+            id="nere3533_cb3_parity_bag_funcs",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        c, _ = self.conn, 1\n        return c.table('secret').fetchall()\n",
+            [(42,)], "[dynamic_unresolved]",
+            id="nere3533_cb3_parity_tuple_unpack",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        d = {'c': self.conn}\n        return d['c'].table('secret').fetchall()\n",
+            [(42,)], "[dynamic_unresolved]",
+            id="nere3533_cb3_parity_dict_container",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self, flag=True):\n"
+            "        c = self.conn if flag else None\n        return c.table('secret').fetchall()\n",
+            [(42,)], "[dynamic_unresolved]",
+            id="nere3533_cb3_parity_ifexp",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        c = self.conn\n        return c.execute('SELECT close FROM market_bars_1d').fetchall()\n",
+            [(10.0,)], "",
+            id="nere3533_cb3_parity_direct_alias_native",
+        ),
+    ],
+)
+def test_nere3533_cb3_connection_tracking_duckdb_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    expected_rows: list[tuple[object, ...]],
+    expected_prefix: str,
+) -> None:
+    """NERE-3533 R1 P1-3: CB-3 bypass paths and direct alias control verified against real DuckDB :memory:."""
+    import types
+    import duckdb
+
+    def _run_sql(sql: str, con: duckdb.DuckDBPyConnection) -> list[tuple[object, ...]]:
+        return con.execute(sql).fetchall()
+
+    monkeypatch.setitem(sys.modules, "other_pkg", types.SimpleNamespace(helper=_run_sql))
+    factor = tmp_path / "cb3_parity_factor.py"
+    factor.write_text(source, encoding="utf-8")
+
+    ns: dict[str, object] = {"FactorBase": object, "funcs": [_run_sql]}
+    exec(source, ns)
+    instance = ns["F"]()  # type: ignore[operator]
+    with duckdb.connect(":memory:") as db:
+        db.execute("CREATE TABLE market_bars_1d AS SELECT 10.0 AS close")
+        db.execute("CREATE TABLE secret AS SELECT 42 AS val")
+        instance.conn = db
+        assert instance.load() == expected_rows
+
+    rec, _ = scan_file(factor, root_dir=tmp_path)
+    assert rec is not None
+    assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
+    assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
