@@ -799,6 +799,67 @@ def test_anonymous_sparse_dates_no_span_13_14_cliff_nere3525(
             TradingCalendar(sessions, start_a, end_a, annual_sessions_basis=bad)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize('ctor', [SessionCalendar.from_sessions, TradingCalendar], ids=['from_sessions', 'trading'])
+def test_anonymous_explicit_dates_smooth_6_to_13_transition_nere3534(ctor):
+    """NERE-3534 CB-7 (I2): linear blend across span_days=7..12 eliminates 6->7d cliff while preserving bounds."""
+    from utils.session_calendar import calendar_annual_sessions
+
+    # Opus [B2] case: 3 sessions extending right or left boundary from 6d -> 7d stays within [0.9, 1.1]
+    three_sessions = ['2024-01-03', '2024-01-04', '2024-01-06']
+    six = calendar_annual_sessions(ctor(three_sessions, '2024-01-03', '2024-01-08'))
+    seven_right = calendar_annual_sessions(ctor(three_sessions, '2024-01-03', '2024-01-09'))
+    seven_left = calendar_annual_sessions(ctor(three_sessions, '2024-01-02', '2024-01-08'))
+    assert six == 252.0
+    assert seven_right == pytest.approx(252.0 + (1.0 / 7.0) * (365.0 * 3.0 / 7.0 - 252.0))
+    assert seven_left == pytest.approx(seven_right)
+    assert 0.9 <= seven_right / six <= 1.1
+    assert 0.9 <= seven_left / six <= 1.1
+
+    # Single-session calendar transitions smoothly and monotonically across span=6..14 (no 4.83x cliff)
+    single_vals = [
+        calendar_annual_sessions(
+            ctor(
+                ['2024-01-03'],
+                '2024-01-03',
+                (pd.Timestamp('2024-01-03') + pd.Timedelta(days=span - 1)).strftime('%Y-%m-%d'),
+            )
+        )
+        for span in range(6, 15)
+    ]
+    assert single_vals[0] == 252.0
+    assert single_vals[1] == pytest.approx(252.0 + (1.0 / 7.0) * (365.0 / 7.0 - 252.0))
+    assert single_vals[7] == pytest.approx(365.0 / 13.0)
+    assert single_vals[8] == pytest.approx(365.0 / 14.0)
+    assert all(a >= b for a, b in zip(single_vals, single_vals[1:]))
+    assert max(a - b for a, b in zip(single_vals, single_vals[1:])) < 40.0
+
+    # Full-coverage 5d / 6d / 7d calendars in the 7..12d transition band stay bit-exact constant
+    days_5d = pd.bdate_range('2026-03-02', '2026-03-13')  # span=12
+    assert calendar_annual_sessions(ctor(days_5d, '2026-03-02', '2026-03-13')) == 252.0
+    days_6d = [d for d in pd.date_range('2026-03-02', '2026-03-11') if d.weekday() != 6]  # span=10
+    assert calendar_annual_sessions(ctor(days_6d, '2026-03-02', '2026-03-11')) == 365.0 * 6.0 / 7.0
+    days_7d = pd.date_range('2026-03-01', '2026-03-10')  # span=10
+    assert calendar_annual_sessions(ctor(days_7d, '2026-03-01', '2026-03-10')) == 365.0
+
+
+def test_custom_sessions_explicit_dates_smooth_6_to_13_transition_nere3534():
+    """NERE-3534 CB-7 (I2): dates-only custom_sessions (use_intervals=True) blends smoothly across 7..12d."""
+    from utils.session_calendar import calendar_annual_sessions
+
+    seg = [{'open': '09:00', 'close': '15:00'}]
+    cal_6d = SessionCalendar('Custom6', '2024-01-03', '2024-01-08', custom_sessions={
+        'timezone': 'UTC', 'dates': ['2024-01-03', '2024-01-04', '2024-01-08'], 'segments': seg,
+    })
+    cal_7d = SessionCalendar('Custom7', '2024-01-03', '2024-01-09', custom_sessions={
+        'timezone': 'UTC', 'dates': ['2024-01-03', '2024-01-04', '2024-01-09'], 'segments': seg,
+    })
+    val_6d = calendar_annual_sessions(cal_6d)
+    val_7d = calendar_annual_sessions(cal_7d)
+    assert val_6d == 252.0
+    assert val_7d == pytest.approx(252.0 + (1.0 / 7.0) * (365.0 * 2.0 / 6.0 - 252.0))
+    assert 0.9 <= val_7d / val_6d <= 1.1
+
+
 @pytest.mark.parametrize(
     ('cal_factory', 'expected_basis'),
     [
