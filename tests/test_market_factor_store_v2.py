@@ -1941,3 +1941,89 @@ def test_first_failed_publish_is_invisible(
             future.result(timeout=3)
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["strip_and_rollback", "clears_identical_lkg", "clears_emptied_lkg", "preserves_prior_revision_lkg"],
+)
+def test_remove_published_factor_strips_last_known_good_tm2_cb5(tmp_path: Path, case: str) -> None:
+    """Gate 2 TM2-CB-5 (NERE-3510): remove_published_factor strips removed factor from LKG so rollback never resurrects it."""
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store_a = MarketFactorValueStore(tmp_path / "staging" / "factor_a")
+    store_b = MarketFactorValueStore(tmp_path / "staging" / "factor_b")
+    store_c = MarketFactorValueStore(tmp_path / "staging" / "factor_c")
+    df_a1, rec_a, _ = _commit_month_batch(
+        store_a, cal, factor_id="factor_a", batch_id="a_v1",
+        start_session="2026-01-05", end_session="2026-01-27", value_offset=10.0, revision_id="rev-a1",
+    )
+    _commit_month_batch(
+        store_a, cal, factor_id="factor_a", batch_id="a_v2",
+        start_session="2026-02-05", end_session="2026-02-27", value_offset=110.0, revision_id="rev-a2",
+    )
+    df_b, rec_b, _ = _commit_month_batch(
+        store_b, cal, factor_id="factor_b", batch_id="b_v1",
+        start_session="2026-01-05", end_session="2026-01-27", value_offset=20.0, revision_id="rev-b1",
+    )
+    _, rec_c, _ = _commit_month_batch(
+        store_c, cal, factor_id="factor_c", batch_id="c_v1",
+        start_session="2026-01-05", end_session="2026-01-27", value_offset=30.0, revision_id="rev-c1",
+    )
+    e_a1 = _published_entry(store_a, "factor_a", ("a_v1",), rec_a["factor_identity_hash"], "rev-a1", "a")
+    e_a2 = _published_entry(store_a, "factor_a", ("a_v2",), rec_a["factor_identity_hash"], "rev-a2", "d")
+    e_b = _published_entry(store_b, "factor_b", ("b_v1",), rec_b["factor_identity_hash"], "rev-b1", "b")
+    e_c = _published_entry(store_c, "factor_c", ("c_v1",), rec_c["factor_identity_hash"], "rev-c1", "c")
+    path = tmp_path / "publish.json"
+
+    with duckdb.connect() as conn:
+        apply_approved_publish(path, [e_a1], duckdb_conn=conn, view_name="v_cb5")
+        apply_approved_publish(path, [e_b], duckdb_conn=conn, view_name="v_cb5")
+
+        if case == "strip_and_rollback":
+            apply_approved_publish(path, [e_c], duckdb_conn=conn, view_name="v_cb5")
+            rem = remove_published_factor(path, "factor_b", duckdb_conn=conn, view_name="v_cb5")
+            assert set(rem["approved_batches_by_id"]) == {"factor_a", "factor_c"}
+            assert set(rem["last_known_good_approved_set"]) == {"factor_a"}
+            rb = rollback_to_last_known_good(path, duckdb_conn=conn, view_name="v_cb5")
+            assert rb["verification"]["ok"] is True
+            assert rb["restored_factor_ids"] == ["factor_a"]
+            assert rb["removed_factor_ids"] == ["factor_c"]
+            assert rb["last_known_good_approved_set"] is None
+            assert conn.execute("SELECT COUNT(*) FROM v_cb5 WHERE factor_id IN ('factor_b', 'factor_c')").fetchone() == (0,)
+            assert conn.execute("SELECT factor_id, factor_value FROM v_cb5 ORDER BY timestamp_utc").fetchall() == [
+                ("factor_a", v) for v in df_a1["factor_value"].tolist()
+            ]
+            read_after = read_approved_values(path, connection=conn)
+            assert read_after["factor_id"].tolist() == ["factor_a"] * len(df_a1)
+            assert read_approved_values(path, factor_id="factor_b", connection=conn).empty
+            assert read_approved_values(path, factor_id="factor_c", connection=conn).empty
+        elif case == "clears_identical_lkg":
+            rem = remove_published_factor(path, "factor_b", duckdb_conn=conn, view_name="v_cb5")
+            assert rem["last_known_good_approved_set"] is None
+            assert load_publish_manifest(path).last_known_good_approved_set is None
+            with pytest.raises(ValueError, match="No last_known_good_approved_set"):
+                rollback_to_last_known_good(path, duckdb_conn=conn, view_name="v_cb5")
+            assert conn.execute("SELECT DISTINCT factor_id FROM v_cb5").fetchall() == [("factor_a",)]
+            assert read_approved_values(path, factor_id="factor_b", connection=conn).empty
+        elif case == "clears_emptied_lkg":
+            rem = remove_published_factor(path, "factor_a", duckdb_conn=conn, view_name="v_cb5")
+            assert rem["last_known_good_approved_set"] is None
+            assert load_publish_manifest(path).last_known_good_approved_set is None
+            with pytest.raises(ValueError, match="No last_known_good_approved_set"):
+                rollback_to_last_known_good(path, duckdb_conn=conn, view_name="v_cb5")
+            assert conn.execute("SELECT factor_id, factor_value FROM v_cb5 ORDER BY timestamp_utc").fetchall() == [
+                ("factor_b", v) for v in df_b["factor_value"].tolist()
+            ]
+            assert read_approved_values(path, factor_id="factor_a", connection=conn).empty
+        else:
+            apply_approved_publish(path, [e_a2], duckdb_conn=conn, view_name="v_cb5")
+            rem = remove_published_factor(path, "factor_b", duckdb_conn=conn, view_name="v_cb5")
+            assert set(rem["approved_batches_by_id"]) == {"factor_a"}
+            assert rem["last_known_good_approved_set"]["factor_a"]["approved_batch_ids"] == ["a_v1"]
+            rb = rollback_to_last_known_good(path, duckdb_conn=conn, view_name="v_cb5")
+            assert rb["verification"]["ok"] is True
+            assert conn.execute("SELECT DISTINCT factor_id, batch_id FROM v_cb5").fetchall() == [("factor_a", "a_v1")]
+            assert conn.execute("SELECT COUNT(*) FROM v_cb5 WHERE factor_id = 'factor_b'").fetchone() == (0,)
+            read_after = read_approved_values(path, connection=conn)
+            assert read_after["batch_id"].tolist() == ["a_v1"] * len(df_a1)
+            assert read_approved_values(path, factor_id="factor_b", connection=conn).empty
+
+
