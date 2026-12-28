@@ -432,3 +432,34 @@ def test_explicit_null_analysis_config_is_rejected(parse_name: str, payload: dic
         parse(payload)
 
 
+@pytest.mark.parametrize("bad_uid", ["", "   ", 123, True, []])
+def test_dynamic_pool_universe_id_passthrough_and_validation(bad_uid: object) -> None:
+    """NERE-3519: universe_id is trimmed/preserved across JSON and runner pool parsers, and invalid values fail closed."""
+    from backtest_and_analysis.analysis_runner.batch_workers import parse_dynamic_pool_config
+    from utils.config import ConfigError, create_pool_configs_from_json
+
+    cfg = {
+        "dynamic_pools": {
+            "csi300_constituents": {"enabled": True, "universe_id": "  000300.XSHG  ", "filters": []},
+            "default_pool": {"enabled": True, "filters": []},
+        }
+    }
+    parsed_json = create_pool_configs_from_json(cfg)
+    assert parsed_json["csi300_constituents"]["universe_id"] == "000300.XSHG"
+    assert parsed_json["default_pool"]["universe_id"] is None
+
+    parsed_runner = {item["name"]: item for item in parse_dynamic_pool_config(cfg)}
+    assert parsed_runner["csi300_constituents"]["universe_id"] == "000300.XSHG"
+    assert parsed_runner["default_pool"]["universe_id"] is None
+    # Idempotent when runner parses output already normalized by create_pool_configs_from_json.
+    parsed_again = {item["name"]: item for item in parse_dynamic_pool_config({"dynamic_pools": parsed_json})}
+    assert parsed_again["csi300_constituents"]["universe_id"] == "000300.XSHG"
+    assert parsed_again["default_pool"]["universe_id"] is None
+
+    bad_cfg = {"dynamic_pools": {"p": {"enabled": True, "universe_id": bad_uid, "filters": []}}}
+    with pytest.raises(ConfigError, match="universe_id"):
+        create_pool_configs_from_json(bad_cfg)
+    with pytest.raises(ValueError, match="universe_id"):
+        parse_dynamic_pool_config(bad_cfg)
+
+

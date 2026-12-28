@@ -768,9 +768,16 @@ def _persist_materialized_factor_values(
     writer: ResultWriter,
     start_date: str,
     end_date: str,
+    factor_id: Optional[str] = None,
     evidence: dict | None = None,
 ) -> bool:
     """Append the requested factor snapshot without running analysis."""
+    if factor_id is not None:
+        from utils.market_factor.schema import validate_factor_id
+
+        persisted_factor_id = validate_factor_id(factor_id)
+    else:
+        persisted_factor_id = factor_name
     store = getattr(writer, "factor_values_store", None)
     if evidence is not None and store is not None:
         evidence["store_was_empty"] = not store.root.exists() or not any(store.root.iterdir())
@@ -781,12 +788,12 @@ def _persist_materialized_factor_values(
 
             if source_digest := factor_source_sha256(type(factor)):
                 evidence["factor_source_sha256"] = source_digest
-        receipt = writer.write_market_factor_values(factor, factor_df, factor_name)
+        receipt = writer.write_market_factor_values(factor, factor_df, persisted_factor_id)
     finally:
         facade_attr("_close_factor_duckdb_handles", _close_factor_duckdb_handles)(factor, factor_name)
     active_logger().info(
-        "Materialized factor values: factor=%s start_date=%s end_date=%s identity=%s inserted=%d skipped=%d",
-        factor_name, start_date, end_date, receipt.factor_identity_hash, receipt.inserted, receipt.skipped,
+        "Materialized factor values: factor=%s factor_id=%s start_date=%s end_date=%s identity=%s inserted=%d skipped=%d",
+        factor_name, persisted_factor_id, start_date, end_date, receipt.factor_identity_hash, receipt.inserted, receipt.skipped,
     )
     if evidence is not None:
         if store is not None:

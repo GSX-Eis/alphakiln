@@ -10,6 +10,7 @@ import pandas as pd
 from backtest_and_analysis.alphalens_runner import AlphalensRunner
 from utils.batch_shared_data import BatchSharedDataContext
 from utils.config import load_pit_config
+from utils.config.analysis import resolve_optional_factor_id
 
 try:
     from utils.dynamic_stock_pool import StockFilter
@@ -236,6 +237,7 @@ def _parse_dynamic_factor_setup(
     sort_by = pool_config.get('sort_by', None)
     ascending = pool_config.get('ascending', False)
     factor_name = f"{factor_class.__name__}_{pool_name}"
+    configured_factor_id = resolve_optional_factor_id(config)
     analysis_started = facade_attr("time", time).perf_counter()
     active_logger().info(f"开始分析因子: {factor_name}")
     # PIT 动态复权配置：因子计算时启用动态复权，IC/IR 分析时由 PriceFetcher 应用 factor 复权价格
@@ -248,6 +250,7 @@ def _parse_dynamic_factor_setup(
         'sort_by': sort_by,
         'ascending': ascending,
         'factor_name': factor_name,
+        'factor_id': configured_factor_id,
         'analysis_started': analysis_started,
         'pit_enabled': pit_config.get('enabled', True),
         'pit_factor_column': pit_config.get('factor_column', 'factor'),
@@ -754,6 +757,7 @@ def analyze_factor_dynamic(
                 evidence["effective_cache_paths"] = materialization_cache_paths(
                     factor_class, config, performance["factor_value_cache_hit"],
                 )
+            persist_factor_id = setup.get('factor_id')
             return facade_attr("_persist_materialized_factor_values", _persist_materialized_factor_values)(
                 factor=factor,
                 factor_name=factor_name,
@@ -761,6 +765,7 @@ def analyze_factor_dynamic(
                 writer=writer,
                 start_date=materialize_range[0],
                 end_date=materialize_range[1],
+                **({"factor_id": persist_factor_id} if persist_factor_id is not None else {}),
                 **({"evidence": evidence} if evidence is not None else {}),
             )
 

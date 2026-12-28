@@ -638,6 +638,9 @@ def resolve_effective_analysis_config(
         else:
             raw_config = json.loads(cfg_file.read_text(encoding="utf-8"))
     if raw_config is not None:
+        from utils.config.analysis import resolve_optional_factor_id
+
+        configured_factor_id = resolve_optional_factor_id(raw_config)
         configured_pools = raw_config.get("dynamic_pools")
         has_dynamic = (
             dynamic_pool_available
@@ -734,6 +737,8 @@ def resolve_effective_analysis_config(
                 effective["data_config_path"] = str(
                     (Path(config_path).resolve().parent / Path(str(effective["data_config_path"])).expanduser()).resolve()
                 )
+        if configured_factor_id is not None:
+            effective["factor_id"] = configured_factor_id
     if (
         not explicit_results_db
         and default_results_db is not None
@@ -766,6 +771,10 @@ def resolve_effective_analysis_config(
             raise ValueError(
                 "Dynamic stock pools require an explicit non-empty database.fundamental_table"
             )
+    if "factor_id" in resolved:
+        from utils.market_factor.schema import validate_factor_id
+
+        resolved["factor_id"] = validate_factor_id(resolved["factor_id"])
     return resolved
 
 

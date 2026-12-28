@@ -1161,3 +1161,316 @@ def test_dynamic_two_period_pool_end_to_end_binding(
     assert record["period_pools_map_gate"] == expected_canonical
     assert record["common"]["period_pools_sha256"] == mat_payload["metrics"]["effective_inputs"]["period_pools_sha256"]
     assert binding.verify_acceptance_binding_record(record, **binding_args) is True
+
+
+def test_sf3_sampled_database_snapshot_contract(tmp_path, monkeypatch):
+    """NERE-3519 SF-3: threshold full-vs-sampled snapshot, cross-conn stability, tamper sensitivity, and short-read/EOF safety."""
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        pytest.skip("Physical snapshot support required")
+
+    db = tmp_path / "sample.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE t AS SELECT i AS id, repeat('a', 64) AS payload FROM range(200) r(i)")
+    full_sha = hashlib.sha256(db.read_bytes()).hexdigest()
+    file_size = db.stat().st_size
+    assert file_size > 1024
+
+    # 1. File <= _FULL_HASH_MAX_BYTES remains byte-identical full SHA-256.
+    with duckdb.connect(str(db), read_only=True) as conn:
+        full_snap = binding.database_snapshot(conn)
+    assert full_snap["db_snapshot_sha256"] == full_sha
+    assert full_snap["db_size"] == file_size
+
+    # 2. Monkeypatch threshold to enter sampled branch: cross-connection deterministic + exact 5-key contract.
+    monkeypatch.setattr(binding, "_FULL_HASH_MAX_BYTES", 1024)
+    with duckdb.connect(str(db), read_only=True) as c1:
+        s1 = binding.database_snapshot(c1)
+    with duckdb.connect(str(db), read_only=True) as c2:
+        s2 = binding.database_snapshot(c2)
+    assert s1 == s2
+    assert set(s1) == {"db_snapshot_sha256", "db_size", "db_mtime_ns", "db_device", "db_inode"}
+    assert len(s1["db_snapshot_sha256"]) == 64 and s1["db_snapshot_sha256"] != full_sha
+    assert s1["db_size"] == file_size
+
+    # 3. UPDATE changes sampled digest.
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("UPDATE t SET payload = repeat('b', 64) WHERE id = 1")
+    with duckdb.connect(str(db), read_only=True) as c3:
+        s3 = binding.database_snapshot(c3)
+    assert s3["db_snapshot_sha256"] != s1["db_snapshot_sha256"]
+
+    # 4. Raw byte modification in head / middle / tail (preserving mtime and holding metadata fixed) changes sampled digest.
+    regions = binding._sampled_regions(db.stat().st_size)
+    assert len(regions) == 3
+
+    def _snap_bytes_only(path: Path, *, fixed_mtime: int, fixed_ctime: int) -> str:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            st = os.fstat(fd)
+            h = hashlib.sha256(binding._SAMPLED_SNAPSHOT_PREFIX)
+            h.update(binding.struct.pack("<QQQ", st.st_size, fixed_mtime, fixed_ctime))
+            for roff, rlen in binding._sampled_regions(st.st_size):
+                blk = binding._pread_exact(fd, rlen, roff)
+                h.update(binding.struct.pack("<QQ", roff, len(blk)))
+                h.update(blk)
+            return h.hexdigest()
+        finally:
+            os.close(fd)
+
+    for region_idx, (off, length) in enumerate(regions):
+        clone = tmp_path / f"tamper_{region_idx}.bin"
+        raw = bytearray(db.read_bytes())
+        clone.write_bytes(raw)
+        orig_stat = clone.stat()
+        before_h = _snap_bytes_only(clone, fixed_mtime=orig_stat.st_mtime_ns, fixed_ctime=orig_stat.st_ctime_ns)
+        raw[off + length // 2] ^= 0xFF
+        clone.write_bytes(raw)
+        os.utime(clone, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        assert _snap_bytes_only(clone, fixed_mtime=orig_stat.st_mtime_ns, fixed_ctime=orig_stat.st_ctime_ns) != before_h
+
+    # 5. Large-file region geometry (86.4 GB) & _pread_exact short-read loop + premature EOF rejection.
+    large_size = 86_416_044_032
+    large_regions = binding._sampled_regions(large_size)
+    assert len(large_regions) == 16
+    assert large_regions[0] == (0, 1024 * 1024)
+    assert large_regions[-1] == (large_size - 1024 * 1024, 1024 * 1024)
+    mid = large_regions[1:-1]
+    assert len(mid) == 14 and all(length == 256 * 1024 for _, length in mid)
+    assert all(1024 * 1024 <= off and off + length <= large_size - 1024 * 1024 for off, length in mid)
+    assert all(mid[i][0] + mid[i][1] < mid[i + 1][0] for i in range(13))
+
+    real_pread = os.pread
+    monkeypatch.setattr(os, "pread", lambda fd, n, off: real_pread(fd, min(n, 7), off))
+    probe_file = tmp_path / "chunked.bin"
+    probe_file.write_bytes(b"0123456789abcdef" * 4)
+    fd = os.open(str(probe_file), os.O_RDONLY)
+    try:
+        assert binding._pread_exact(fd, 25, 3) == probe_file.read_bytes()[3:28]
+        with pytest.raises(ValueError, match="snapshot changed"):
+            binding._pread_exact(fd, 100, 3)
+    finally:
+        os.close(fd)
+
+
+@pytest.fixture(scope="module")
+def sf4_no_master_context(tmp_path_factory, full_window_db, native_factor, warm_market_calendars):
+    """Module-scoped dropped-ref_security_master DB and dual cold materializations for SF-4 (<2s per test)."""
+    import io
+    from contextlib import redirect_stdout
+    import run_analysis_main
+    from slots import build_slot_from_config
+    from tools.agent_harness import runner
+    from tools.agent_harness.cli import main
+    from utils.code_version import resolve_code_version
+
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        return None
+    source, slot_file = native_factor
+    root = tmp_path_factory.mktemp("sf4_no_master")
+    db = root / "no_master.duckdb"
+    shutil.copyfile(full_window_db, db)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("DROP TABLE main.ref_security_master")
+    start, end = "2026-01-05", "2026-01-16"
+    with pytest.MonkeyPatch.context() as mp, duckdb.connect(str(db), read_only=True) as conn:
+        mp.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+        slot = build_slot_from_config(slot_file, connection=conn)
+        ts_grid = slot.calendar.bar_grid("1d", start, end)[["timestamp_utc"]].copy()
+        observed = binding.capture_inputs(
+            conn, commit_sha=resolve_code_version()[0], closure={"ratio": source},
+            execution={"analysis_mode": "cross_sectional"},
+        )
+    grid = ts_grid.merge(pd.DataFrame({"instrument_id": ["000001.XSHE", "600000.XSHG"]}), how="cross")
+
+    def _run_cold(name: str):
+        run_root = root / name
+        env_out = run_root / "env_outputs"
+        env_out.mkdir(parents=True)
+        store_root = run_root / "store"
+        out_root = run_root / "output"
+        cfg = {
+            "slot_db": str(db),
+            "analysis_period": {"start_date": start, "end_date": end},
+            "analysis_settings": {"factor_id": "amihud_illiquidity_factor"},
+            "dynamic_pools": {
+                "csi300_idx": {
+                    "enabled": True,
+                    "universe_id": "000300.XSHG",
+                    "filters": [],
+                    "rebalance_schedule": "monthly",
+                }
+            },
+            "results_database": {
+                "duckdb_path": str(run_root / "out.duckdb"),
+                "factor_values_store": str(store_root),
+            },
+        }
+        cfg_path = run_root / "analysis.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        def run_worker(*, command, success_metrics_builder, json_out, timeout_sec, **common):
+            run_analysis_main.cli_main(command[2:])
+            metrics = success_metrics_builder("", "")
+            assert not metrics.pop("_execution_failed")
+            common["artifacts"].extend(metrics.pop("_artifacts"))
+            return runner._complete_result(
+                runner._success_result(**common, command=command, mode="subprocess", metrics=metrics),
+                json_out=json_out,
+            )
+
+        buf = io.StringIO()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("ALPHAKILN_ROOT", str(env_out))
+            mp.setenv("ALPHAKILN_OUTPUTS_DIR", str(env_out))
+            mp.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+            mp.setattr(runner, "_run_subprocess", run_worker)
+            with redirect_stdout(buf):
+                rc = main([
+                    "single-factor-analysis", "--config", str(cfg_path), "--materialize-only",
+                    "--slot", str(slot_file), "--factor", str(source), "--analysis-mode", "cross_sectional",
+                    "--output-root", str(out_root), "--run-id", f"sf4-{name}",
+                ])
+        assert rc == 0, buf.getvalue()
+        payload = json.loads(buf.getvalue())
+        item = payload["metrics"]["analysis_items"][0]
+        store = MarketFactorValueStore(store_root)
+        exec_art = Path(next(a["path"] for a in payload["artifacts"] if a["artifact_type"] == "execution_result"))
+        exec_doc = json.loads(exec_art.read_text(encoding="utf-8"))
+        ev_cold = dict(
+            item,
+            config_sha256=exec_doc["config_sha256"],
+            execution_id=exec_doc["execution_id"],
+            dependency_closure_sha256=observed["dependency_closure_sha256"],
+            closure_hashes=observed["closure_hashes"],
+            commit_sha=observed["commit_sha"],
+            execution=observed["execution"],
+            output_root=str(out_root),
+        )
+        return dict(
+            payload=payload, store=store, evidence=ev_cold, raw_item=item, expected_grid=grid,
+            config_bytes=cfg_path.read_bytes(), execution_result_bytes=exec_art.read_bytes(),
+        )
+
+    return dict(
+        db=db, source=source, slot_file=slot_file, start=start, end=end,
+        observed=observed, grid=grid, cold_runs=[_run_cold("cold1"), _run_cold("cold2")],
+    )
+
+
+def test_sf4_materialize_only_canonical_factor_id_and_dual_cold_start(sf4_no_master_context):
+    """NERE-3519 SF-4a: canonical factor_id + universe_id without ref_security_master + dual cold start."""
+    if sf4_no_master_context is None:
+        pytest.skip("Physical snapshot support required")
+    c0, c1 = sf4_no_master_context["cold_runs"]
+    for run in (c0, c1):
+        assert run["payload"]["ok"] is True
+        assert run["raw_item"]["factor_name"] == "Ratio"
+        assert run["raw_item"]["receipt"]["factor_id"] == "amihud_illiquidity_factor"
+        assert json.loads(run["store"].identities_path.read_text(encoding="utf-8").splitlines()[0])["factor_id"] == "amihud_illiquidity_factor"
+        assert json.loads(run["store"].batches_path.read_text(encoding="utf-8").splitlines()[0])["factor_id"] == "amihud_illiquidity_factor"
+    assert len(binding.verify_dual_cold_start(c0, c1)) == 64
+
+
+def test_sf4_materialize_only_acceptance_binding_with_canonical_factor_id(
+    tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys,
+):
+    """NERE-3519 SF-4b: end-to-end build_acceptance_binding_record + verify_acceptance_binding_record."""
+    if sf4_no_master_context is None:
+        pytest.skip("Physical snapshot support required")
+    ctx = sf4_no_master_context
+    c0 = ctx["cold_runs"][0]
+    monkeypatch.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+    rc_gate = run_wrapper([
+        "verify-factor-causality", "--factor", str(ctx["source"]), "--slot", str(ctx["slot_file"]),
+        "--slot-db", str(ctx["db"]), "--instruments", "000001.XSHE,600000.XSHG",
+        "--start-date", ctx["start"], "--end-date", ctx["end"], "--no-cache",
+        "--analysis-mode", "cross_sectional", "--n-truncations", "5", "--n-pit-samples", "3",
+        "--on-failure", "reject", "--seed", "12",
+        "--output-root", str(tmp_path / "gate_out"), "--run-id", "sf4-gate",
+    ])
+    gate_out = capsys.readouterr()
+    assert rc_gate == 0, gate_out.out + gate_out.err
+    binding_args = dict(
+        materialization=dict(store=c0["store"], evidence=c0["raw_item"], expected_grid=ctx["grid"]),
+        mat_inputs=ctx["observed"],
+        gate_inputs=json.loads(json.dumps(ctx["observed"])),
+        resolved_pools=c0["raw_item"]["period_pools_map_mat"],
+        config_bytes=c0["config_bytes"],
+        execution_result_bytes=c0["execution_result_bytes"],
+        step1_report_bytes=b'{"passed":true}',
+        causal_report_bytes=gate_out.out.encode(),
+        gate_parameters=dict(
+            seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3,
+            use_cache=False, analysis_mode="cross_sectional",
+        ),
+    )
+    record = binding.build_acceptance_binding_record(**binding_args)
+    assert record["common"]["factor_id"] == "amihud_illiquidity_factor"
+    assert binding.verify_acceptance_binding_record(record, **binding_args) is True
+
+
+def _sf4_run_config(tmp_path, ctx, run_wrapper, monkeypatch, capsys, name: str, *, settings: dict | None = None):
+    run_root = tmp_path / name
+    env_out = run_root / "env_outputs"
+    env_out.mkdir(parents=True)
+    store_root = run_root / "store"
+    cfg = {
+        "slot_db": str(ctx["db"]),
+        "analysis_period": {"start_date": ctx["start"], "end_date": ctx["end"]},
+        "dynamic_pools": {
+            "csi300_idx": {
+                "enabled": True,
+                "universe_id": "000300.XSHG",
+                "filters": [],
+                "rebalance_schedule": "monthly",
+            }
+        },
+        "results_database": {
+            "duckdb_path": str(run_root / "out.duckdb"),
+            "factor_values_store": str(store_root),
+        },
+    }
+    if settings is not None:
+        cfg["analysis_settings"] = settings
+    cfg_path = run_root / "analysis.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setenv("ALPHAKILN_ROOT", str(env_out))
+    monkeypatch.setenv("ALPHAKILN_OUTPUTS_DIR", str(env_out))
+    monkeypatch.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+    rc = run_wrapper([
+        "single-factor-analysis", "--config", str(cfg_path), "--materialize-only",
+        "--slot", str(ctx["slot_file"]), "--factor", str(ctx["source"]), "--analysis-mode", "cross_sectional",
+        "--output-root", str(run_root / "output"), "--run-id", f"sf4-{name}",
+    ])
+    return rc, capsys.readouterr().out, store_root
+
+
+def test_sf4_materialize_only_default_factor_id(
+    tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys,
+):
+    """NERE-3519 SF-4c: omitted factor_id preserves legacy default '{ClassName}_{pool_name}'."""
+    if sf4_no_master_context is None:
+        pytest.skip("Physical snapshot support required")
+    rc_def, out_def, store_def = _sf4_run_config(tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys, "default_id")
+    assert rc_def == 0, out_def
+    item_def = json.loads(out_def)["metrics"]["analysis_items"][0]
+    assert item_def["receipt"]["factor_id"] == "Ratio_csi300_idx"
+    assert json.loads(MarketFactorValueStore(store_def).identities_path.read_text(encoding="utf-8").splitlines()[0])["factor_id"] == "Ratio_csi300_idx"
+
+
+@pytest.mark.parametrize("bad_id", ["", "bad id", 123, None])
+def test_sf4_materialize_only_invalid_factor_id_fails_closed(
+    tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys, bad_id,
+):
+    """NERE-3519 SF-4d: illegal factor_id fails closed at preflight (rc=2) and runner setup."""
+    from backtest_and_analysis.analysis_runner.factor_execution import _parse_dynamic_factor_setup
+
+    if sf4_no_master_context is None:
+        pytest.skip("Physical snapshot support required")
+    rc_bad, out_bad, _ = _sf4_run_config(
+        tmp_path, sf4_no_master_context, run_wrapper, monkeypatch, capsys, "bad", settings={"factor_id": bad_id},
+    )
+    assert rc_bad == 2
+    assert json.loads(out_bad)["ok"] is False
+    with pytest.raises(ValueError, match="factor_id"):
+        _parse_dynamic_factor_setup(object, {"name": "csi300_idx"}, {"factor_id": bad_id})

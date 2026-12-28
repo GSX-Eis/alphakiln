@@ -277,6 +277,49 @@ def try_database_snapshot(connection) -> dict[str, Any] | None:
     return database_snapshot(connection) if path and readonly else None
 
 
+_FULL_HASH_MAX_BYTES = 64 * 1024 * 1024
+_SAMPLED_SNAPSHOT_PREFIX = b"alphakiln.db_snapshot.sampled.v1\0"
+_SAMPLE_EDGE_BYTES = 1024 * 1024
+_SAMPLE_MID_BYTES = 256 * 1024
+_SAMPLE_MID_COUNT = 14
+
+
+def _pread_exact(fd: int, length: int, offset: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = length
+    pos = offset
+    while remaining > 0:
+        block = os.pread(fd, remaining, pos)
+        if not block:
+            raise ValueError("Invalid acceptance evidence: snapshot changed")
+        chunks.append(block)
+        n = len(block)
+        pos += n
+        remaining -= n
+    return b"".join(chunks)
+
+
+def _sampled_regions(size: int) -> list[tuple[int, int]]:
+    if size <= 2 * _SAMPLE_EDGE_BYTES:
+        edge = size // 3
+        if edge == 0:
+            return [(0, size)]
+        return [(0, edge), (edge, size - 2 * edge), (size - edge, edge)]
+    head_end = _SAMPLE_EDGE_BYTES
+    tail_start = size - _SAMPLE_EDGE_BYTES
+    interior = tail_start - head_end
+    regions: list[tuple[int, int]] = [(0, _SAMPLE_EDGE_BYTES)]
+    if interior >= _SAMPLE_MID_BYTES:
+        span = interior - _SAMPLE_MID_BYTES
+        for i in range(_SAMPLE_MID_COUNT):
+            off = head_end + (span * i) // (_SAMPLE_MID_COUNT - 1)
+            regions.append((off, _SAMPLE_MID_BYTES))
+    elif interior > 0:
+        regions.append((head_end, interior))
+    regions.append((tail_start, _SAMPLE_EDGE_BYTES))
+    return regions
+
+
 def database_snapshot(connection):
     """Hash the open read-only DuckDB descriptor without reopening or moving its offset."""
     path, readonly = _current_database(connection)
@@ -301,15 +344,25 @@ def database_snapshot(connection):
     _require(len(matches) == 1, "ambiguous or replaced database descriptor")
     fd, = matches
     digest = hashlib.sha256()
-    offset = 0
-    while block := os.pread(fd, 1024 * 1024, offset):
-        digest.update(block)
-        offset += len(block)
+    if before.st_size <= max(0, _FULL_HASH_MAX_BYTES):
+        offset = 0
+        while block := os.pread(fd, 1024 * 1024, offset):
+            digest.update(block)
+            offset += len(block)
+        expected_size = offset
+    else:
+        digest.update(_SAMPLED_SNAPSHOT_PREFIX)
+        digest.update(struct.pack("<QQQ", before.st_size, before.st_mtime_ns, before.st_ctime_ns))
+        for off, length in _sampled_regions(before.st_size):
+            block = _pread_exact(fd, length, off)
+            digest.update(struct.pack("<QQ", off, len(block)))
+            digest.update(block)
+        expected_size = before.st_size
     for after in (os.fstat(fd), database.stat()):
-        _require(os.path.samestat(before, after) and offset == before.st_size == after.st_size
+        _require(os.path.samestat(before, after) and expected_size == before.st_size == after.st_size
                  and before.st_mtime_ns == after.st_mtime_ns and before.st_ctime_ns == after.st_ctime_ns,
                  "snapshot changed")
-    return dict(db_snapshot_sha256=digest.hexdigest(), db_size=offset, db_mtime_ns=before.st_mtime_ns,
+    return dict(db_snapshot_sha256=digest.hexdigest(), db_size=before.st_size, db_mtime_ns=before.st_mtime_ns,
                 db_device=before.st_dev, db_inode=before.st_ino)
 
 
