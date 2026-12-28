@@ -144,6 +144,10 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
         "from utils.jq_ashare_local import aux_features as aux\n"
         "assert Path(aux.__file__).resolve().is_relative_to(pub) and aux._REGISTRY.fallback_used is True\n"
         "assert aux._source('valuation_daily', 'pe_ratio').clock == 'session_close'\n"
+        "import pandas as pd\n"
+        "from utils.slots import pit_manifest\n"
+        "assert 'utils.slots.datasets' not in sys.modules\n"
+        "assert pit_manifest.compute_pit_available_at_utc(pd.Series(['2024-03-20']), clock_kind='published', timezone='Asia/Shanghai').iloc[0] == pd.Timestamp('2024-03-20T16:00:00Z')\n"
         "try:\n"
         "    aux._source('security_master', 'end_date')\n"
         "except ValueError:\n"
@@ -154,6 +158,15 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | _THREAD_LIMIT_ENV
     proc = subprocess.run([sys.executable, "-c", script, str(tmp_path / "public_write.duckdb"), str(public_repo)], cwd=public_repo, env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
+    if _module_exists_on_disk("utils.slots.datasets"):
+        from utils.slots.datasets import load_dataset_manifest
+        from utils.slots.pit_manifest import validate_manifest_aux_schema
+
+        bars_manifest = REPO_ROOT / "config" / "markets" / "cn_equity_bars_v1" / "slots" / "datasets.yaml"
+        if bars_manifest.is_file():
+            assert validate_manifest_aux_schema(load_dataset_manifest(bars_manifest), expected_slot_id="cn_equity_bars")
+        with pytest.raises(ValueError, match="DatasetManifest"):
+            validate_manifest_aux_schema(object())  # type: ignore[arg-type]
 
 
 def test_import_succeeds_without_fcntl_or_msvcrt_and_flock_diagnoses_cleanly() -> None:

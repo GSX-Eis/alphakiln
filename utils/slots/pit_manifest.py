@@ -4,11 +4,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 import re
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
 from utils.bars.catalog import identifier
-from utils.slots.datasets import DatasetManifest, DatasetSpec
+
+if TYPE_CHECKING:
+    from utils.slots.datasets import DatasetManifest, DatasetSpec
 
 _IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 _GRID_KEYS: tuple[str, ...] = ('instrument_id', 'timestamp_utc', 'session_id')
@@ -33,6 +36,8 @@ def validate_qualified_table(table: str, *, default_schema: str = 'main') -> tup
 
 def validate_manifest_aux_schema(manifest: DatasetManifest, *, expected_slot_id: str | None = None) -> dict[str, DatasetSpec]:
     """Validate an aux-read DatasetManifest and return ``table -> DatasetSpec`` mapping."""
+    from utils.slots.datasets import DatasetManifest
+
     if not isinstance(manifest, DatasetManifest) or manifest.schema_version != 1:
         raise ValueError('DatasetManifest with schema_version=1 is required')
     if expected_slot_id is not None and manifest.slot_id != expected_slot_id:
