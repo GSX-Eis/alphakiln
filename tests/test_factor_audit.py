@@ -1638,6 +1638,65 @@ def test_pandas_read_sql_table_runtime_parity_on_native_duckdb() -> None:
             '    def load(self): return getattr(self.connection, "description", None)\n',
             "", [], id="r1_p0_getattr_conn_description_safe",
         ),
+        # NERE-3533 CB-3: container / unpacked / conditional self.conn tracking + valid direct alias
+        pytest.param(
+            'from other_pkg import helper\nclass F(FactorBase):\n'
+            '    def load(self):\n'
+            '        bag = [self.conn]\n'
+            '        return helper("SELECT * FROM secret", bag[0])\n',
+            "[dynamic_unresolved]", [], id="nere3533_cb3_list_container_imported_helper",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self):\n'
+            '        bag = [self.conn]\n'
+            '        return funcs[0]("SELECT * FROM secret", bag[0])\n',
+            "[dynamic_unresolved]", [], id="nere3533_cb3_list_container_subscript_callable",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self):\n'
+            '        c, _ = self.conn, 1\n'
+            '        return c.table("secret")\n',
+            "[dynamic_unresolved]", [], id="nere3533_cb3_tuple_unpack_conn_method",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self):\n'
+            '        d = {"c": self.conn}\n'
+            '        return d["c"].table("secret")\n',
+            "[dynamic_unresolved]", [], id="nere3533_cb3_dict_container_conn_method",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self, flag=True):\n'
+            '        c = self.conn if flag else None\n'
+            '        return c.table("secret")\n',
+            "[dynamic_unresolved]", [], id="nere3533_cb3_ifexp_conn_method",
+        ),
+        pytest.param(
+            'from other_pkg import helper\nclass F(FactorBase):\n'
+            '    def load(self):\n'
+            '        bag = [self.conn]\n'
+            '        kw = {"con": bag[0]}\n'
+            '        return helper("SELECT * FROM secret", **kw)\n',
+            "[dynamic_unresolved]", [], id="nere3533_cb3_imported_helper_unpacked_kwargs_container_conn",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self):\n'
+            '        d = {}\n'
+            '        d["c"] = self.conn\n'
+            '        return d["c"].table("secret")\n',
+            "[dynamic_unresolved]", [], id="nere3533_cb3_mutated_dict_subscript_conn",
+        ),
+        pytest.param(
+            'class F(FactorBase):\n'
+            '    def load(self):\n'
+            '        c = self.conn\n'
+            '        return c.execute("SELECT close FROM market_bars_1d")\n',
+            "", [], id="nere3533_cb3_direct_conn_alias_execute_native",
+        ),
     ],
 )
 def test_nere3523_read_sql_and_callable_alias_governance(
@@ -1807,6 +1866,58 @@ def test_nere3523_read_sql_and_callable_alias_governance(
             "SELECT close FROM market_bars_1d a CROSS JOIN market_bars_1d b",
             "[dynamic_unresolved]", [], {}, "binder_err",
             id="sf_b8_cross_join_ambiguous_blocked",
+        ),
+        # NERE-3533 CB-2: 3-part & 4-part schema.table.col qualified chains
+        pytest.param(
+            "SELECT main.market_bars_1d.bad_col FROM main.market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["bad_col"]}, "binder_err",
+            id="nere3533_cb2_three_part_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT main.market_bars_1d.close FROM main.market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3533_cb2_three_part_valid_col_native",
+        ),
+        pytest.param(
+            "SELECT main.market_bars_1d.bad_struct.field FROM main.market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["bad_struct"]}, "binder_err",
+            id="nere3533_cb2_four_part_missing_struct_col_blocked",
+        ),
+        pytest.param(
+            "SELECT main.market_bars_1d.bad_col FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["bad_col"]}, "binder_err",
+            id="nere3533_cb2_three_part_unqualified_from_missing_col_blocked",
+        ),
+        # NERE-3533 CB-4: derived table partial column aliases with unordered SELECT * & unnamed exprs
+        pytest.param(
+            "SELECT t.close FROM (SELECT * FROM market_bars_1d) AS t(a)",
+            "", [], {}, "ok_nonempty",
+            id="nere3533_cb4_partial_alias_unordered_star_keeps_close_native",
+        ),
+        pytest.param(
+            "SELECT t.a, t.close FROM (SELECT 1, close FROM market_bars_1d) AS t(a)",
+            "", [], {}, "ok_nonempty",
+            id="nere3533_cb4_partial_alias_unnamed_first_expr_keeps_close_native",
+        ),
+        pytest.param(
+            "SELECT t.a, t.bad_col FROM (SELECT 1, close FROM market_bars_1d) AS t(a)",
+            "[missing_data]", [], {"__subq_0": ["bad_col"]}, "binder_err",
+            id="nere3533_cb4_partial_alias_unnamed_first_expr_blocks_bad_col",
+        ),
+        pytest.param(
+            "SELECT t.a, t.b, t.c FROM (SELECT 1, close FROM market_bars_1d) AS t(a, b, c)",
+            "[dynamic_unresolved]", [], {}, "binder_err",
+            id="nere3533_cb4_unnamed_expr_too_many_aliases_blocked",
+        ),
+        pytest.param(
+            "SELECT t.close FROM (SELECT close, open FROM market_bars_1d) AS t(a)",
+            "[missing_data]", [], {"__subq_0": ["close"]}, "binder_err",
+            id="nere3533_cb4_ordered_partial_alias_still_blocks_renamed_first_col",
+        ),
+        pytest.param(
+            "SELECT close + 1 FROM market_bars_1d UNION ALL SELECT open FROM market_bars_1d ORDER BY 99",
+            "[dynamic_unresolved]", [], {}, "binder_err",
+            id="nere3533_cb4_set_op_unnamed_order_by_oob_position_blocked",
         ),
     ],
 )
