@@ -2768,6 +2768,37 @@ def test_nested_function_reads_computed_panel_column(tmp_path: Path) -> None:
             "",
             id="nere3557_cb2_pos_nonlocal_valid_sql_native",
         ),
+        # Gate 1 R1 P1-1: nonlocal static tuple unpacking preserves direct connection type
+        pytest.param(
+            'c = None\n'
+            '        def load():\n'
+            '            nonlocal c\n'
+            '            c, marker = (self.db_connection, 1)\n'
+            '        load()\n'
+            '        c.execute("SELECT close FROM market_bars_1d")',
+            "",
+            id="nere3557_r1_p1_1_nonlocal_unpacked_conn_valid_sql_native",
+        ),
+        pytest.param(
+            'c = None\n'
+            '        def load():\n'
+            '            nonlocal c\n'
+            '            c, marker = (self.db_connection, 1)\n'
+            '        load()\n'
+            '        c.table("secret_table")',
+            "[dynamic_unresolved]",
+            id="nere3557_r1_p1_1_nonlocal_unpacked_conn_table_blocked",
+        ),
+        pytest.param(
+            'c = None\n'
+            '        def load():\n'
+            '            nonlocal c\n'
+            '            c, marker = (self.db_connection, 1)\n'
+            '        load()\n'
+            '        c.execute("SELECT * FROM secret_table")',
+            "[missing_data]",
+            id="nere3557_r1_p1_1_nonlocal_unpacked_conn_missing_table_blocked",
+        ),
     ],
 )
 def test_nere3557_cb2_closure_taint_and_late_binding(
@@ -2896,6 +2927,32 @@ def test_nere3557_cb2_closure_taint_and_late_binding(
             "JOIN market_bars_1d u ON t.instrument_id = u.instrument_id) s",
             "[dynamic_unresolved]", [], {"__subq_0": ["volume"]}, False,
             id="nere3557_cb4_self_join_exclude_both_replace_volume_rejected",
+        ),
+        # Gate 1 R1 P1-2: supported table-function alias qualified star stays native while unknown qualifiers stay rejected
+        pytest.param(
+            "SELECT r.* FROM range(2) AS r",
+            "", [], {}, True,
+            id="nere3557_r1_p1_2_range_alias_star_native",
+        ),
+        pytest.param(
+            "SELECT u.* FROM unnest([1, 2]) AS u",
+            "", [], {}, True,
+            id="nere3557_r1_p1_2_unnest_alias_star_native",
+        ),
+        pytest.param(
+            "SELECT range.* FROM range(2)",
+            "", [], {}, True,
+            id="nere3557_r1_p1_2_range_unaliased_star_native",
+        ),
+        pytest.param(
+            "SELECT ghost.* FROM range(2) AS r",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_r1_p1_2_range_unknown_alias_star_rejected",
+        ),
+        pytest.param(
+            "SELECT r.* FROM secret_catalog.main.range(2) AS r",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_r1_p1_2_unknown_catalog_table_func_star_rejected",
         ),
     ],
 )

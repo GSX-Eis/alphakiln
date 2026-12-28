@@ -14,6 +14,7 @@ from .capability import CapabilityManifest, load_capability, normalize_frequency
 MANIFEST_SCHEMA_VERSION, ANALYZER_VERSION, _MAX_REASON_LEN = "factor_audit_manifest.v1", "1.0.0", 200
 _CATEGORY_PRIORITY: tuple[str, ...] = ("dynamic_unresolved", "missing_data", "pool_dependency", "missing_impl")
 _DEFAULT_CATALOGS = frozenset({"memory", "temp"})
+_SUPPORTED_TABLE_FUNCS = frozenset({"range", "generate_series", "unnest"})
 _SQL_CALLS = frozenset({"execute", "sql", "read_sql", "read_sql_query"})
 _SAFE_CONN_ATTRS = frozenset({"description"})
 _PANDAS_SQL_DISPATCH: dict[str, str] = {
@@ -969,10 +970,13 @@ def _cte_output_columns(
     return _Projection(tuple(slots))
 
 
+_TABLE_FUNC_ALIAS_RE = re.compile(r'\s*(?:AS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?', re.I)
+
+
 def _parse_static_sql(
     cleaned: str, ctes: set[str], allowed_catalogs: frozenset[str] = _DEFAULT_CATALOGS,
-) -> tuple[list[str], list[str], list[tuple[str, str, bool]], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str], dict[str, str], list[tuple[int, int]], list[tuple[str | None, tuple[tuple[str | None, str], ...], tuple[tuple[str, str], ...], bool]], bool]:
-    tables, table_refs, table_instances, alias_map, schema_pairs, catalog_triples, functions = [], [], [], {}, set(), set(), []
+) -> tuple[list[str], list[str], list[tuple[str, str, bool]], set[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str], dict[str, str], list[tuple[int, int]], list[tuple[str | None, tuple[tuple[str | None, str], ...], tuple[tuple[str, str], ...], bool]], bool]:
+    tables, table_refs, table_instances, table_func_aliases, alias_map, schema_pairs, catalog_triples, functions = [], [], [], set(), {}, set(), set(), []
     table_by_lower: dict[str, str] = {}
     natural_pairs: list[tuple[int, int]] = []
     prev_end, prev_ref_idx = 0, -1
@@ -983,7 +987,17 @@ def _parse_static_sql(
                 catalog_triples.add((catalog.lower(), schema.lower(), rel.lower()))
             elif schema:
                 schema_pairs.add((schema.lower(), rel.lower()))
-            functions.append(rel.lower())
+            fn_name = rel.lower()
+            if catalog and catalog.lower() not in allowed_catalogs:
+                functions.append(f"{catalog}.{schema}.{rel}".lower())
+            else:
+                functions.append(fn_name)
+                if fn_name in _SUPPORTED_TABLE_FUNCS and (close_idx := _find_matching_paren(cleaned, match.end() - 1)) is not None:
+                    m_fa = _TABLE_FUNC_ALIAS_RE.match(cleaned, close_idx + 1)
+                    if m_fa and m_fa[1].upper() not in _SQL_KW:
+                        table_func_aliases.add(m_fa[1].lower())
+                    else:
+                        table_func_aliases.add(fn_name)
             prev_end, prev_ref_idx = match.end(), -1
             continue
         if rel.upper() in _SQL_KW and rel.lower() not in ctes:
@@ -1062,7 +1076,7 @@ def _parse_static_sql(
     clauses = _split_select_clauses(cleaned)
     windows, win_ok = _parse_window_clauses(clauses.get("WINDOW", []))
     if not win_ok:
-        return tables, table_refs, table_instances, dict(cols), ext_cols, [], functions, alias_map, table_by_lower, natural_pairs, [], False
+        return tables, table_refs, table_instances, table_func_aliases, dict(cols), ext_cols, [], functions, alias_map, table_by_lower, natural_pairs, [], False
     window_names, bare_cols, sel_aliases, star_items = frozenset(windows), [], set(), []
 
     def _collect_bare(text: str, excluded_names: set[str], *, allow_bare_date: bool = False) -> None:
@@ -1078,7 +1092,7 @@ def _parse_static_sql(
 
     for sel_clause in clauses.get("SELECT", []):
         if (stripped_distinct := _strip_distinct_prefix(sel_clause)) is None:
-            return tables, table_refs, table_instances, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
+            return tables, table_refs, table_instances, table_func_aliases, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
         clause_aliases: set[str] = set()
         if stripped_distinct[0]:
             _collect_bare(stripped_distinct[0], clause_aliases)
@@ -1086,7 +1100,7 @@ def _parse_static_sql(
             if (star := _parse_star_modifiers(item)) is not None:
                 star_items.append(star)
                 if not star[3]:
-                    return tables, table_refs, table_instances, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
+                    return tables, table_refs, table_instances, table_func_aliases, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
                 for rep_expr, _ in star[2]:
                     _collect_bare(rep_expr, clause_aliases)
                 continue
@@ -1100,7 +1114,7 @@ def _parse_static_sql(
             _collect_bare(tail, sel_aliases)
     for win_body in windows.values():
         _collect_bare(win_body, sel_aliases)
-    return tables, table_refs, table_instances, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, True
+    return tables, table_refs, table_instances, table_func_aliases, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, True
 
 
 _METHOD = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -1837,7 +1851,7 @@ class _FactorFileAuditor:
             return None, None, False
         flat_query = _strip_duckdb_lambdas(flat_query)
 
-        tables, table_refs, table_instances, cols, ext_cols, bare, functions, aliases, table_by_lower, natural_pairs, star_items, parse_ok = _parse_static_sql(
+        tables, table_refs, table_instances, table_func_aliases, cols, ext_cols, bare, functions, aliases, table_by_lower, natural_pairs, star_items, parse_ok = _parse_static_sql(
             flat_query, set(ctes), self.allowed_catalogs,
         )
         if not parse_ok:
@@ -1845,7 +1859,7 @@ class _FactorFileAuditor:
         for fn in functions:
             if fn in _FILE_FUNCTIONS:
                 self._dyn(line, f"external_file_io: {fn}()")
-            elif fn not in {"range", "generate_series", "unnest"}:
+            elif fn not in _SUPPORTED_TABLE_FUNCS:
                 self._dyn(line, f"unresolved SQL table function {fn}()")
 
         def _resolve_in_outer(col_lower: str) -> int:
@@ -1893,7 +1907,10 @@ class _FactorFileAuditor:
                     else:
                         self._check_source_col(tgt, rc, sources[tgt], origins.get(tgt), line)
             elif qual is not None:
-                if inst is None or inst[1] not in tables:
+                if not (
+                    (inst is not None and inst[1] in tables)
+                    or (not (excluded or replacements) and "." not in qual and qual.strip('"').lower() in table_func_aliases)
+                ):
                     self._dyn(line, f"unknown star qualifier {qual!r}")
             elif len(table_instances) > 1 and len(sources) == len(tables):
                 all_fields = {f.lower() for src in sources.values() for f in _source_fields(src)}
@@ -2263,6 +2280,30 @@ class _FactorFileAuditor:
                     _taint_target(target)
                 return
             if not isinstance(target, ast.Name):
+                if (
+                    isinstance(target, (ast.Tuple, ast.List))
+                    and isinstance(value, (ast.Tuple, ast.List))
+                    and len(target.elts) == len(value.elts)
+                    and not any(isinstance(x, ast.Starred) for x in (*target.elts, *value.elts))
+                ):
+                    evaluated = [(st, _is_conn(sv), _has_conn(sv), sv) for st, sv in zip(target.elts, value.elts)]
+                    for sub_t, sub_is_conn, sub_has_conn, sub_v in evaluated:
+                        if isinstance(sub_t, ast.Name):
+                            n = sub_t.id
+                            instances.pop(n, None); callables.pop(n, None); named_closures.pop(n, None)
+                            if sub_is_conn:
+                                connections.add(n); conn_derived.discard(n); _mark_outer_conn(n)
+                            else:
+                                connections.discard(n); _set_conn_derived(n, sub_has_conn)
+                                if sub_has_conn:
+                                    _mark_outer_der(n)
+                        elif isinstance(sub_t, (ast.Tuple, ast.List)):
+                            _track_binding(sub_t, sub_v)
+                        elif isinstance(sub_t, ast.Attribute) and isinstance(sub_t.value, ast.Name) and sub_t.value.id == "self":
+                            _track_binding(sub_t, sub_v)
+                        elif sub_has_conn:
+                            _taint_target(sub_t)
+                    return
                 has_conn = _has_conn(value)
                 for n in _iter_assigned_names(target):
                     connections.discard(n); instances.pop(n, None); callables.pop(n, None); named_closures.pop(n, None)
