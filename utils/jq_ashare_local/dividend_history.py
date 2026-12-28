@@ -385,8 +385,9 @@ def dividend_timeline(
             FROM raw
         ), visible AS (
             SELECT *,
-                   IF(coalesce(implementation_pub_date <= effective_pub_date, false)
-                      OR last_pub = effective_pub_date, a_ex_dividend_date, NULL) AS visible_ex,
+                   IF(coalesce(implementation_pub_date > effective_pub_date, false)
+                      OR coalesce(shareholders_plan_pub_date > effective_pub_date, false),
+                      NULL, a_ex_dividend_date) AS visible_ex,
                    IF(board_plan_pub_date <= effective_pub_date, board_plan_pub_date, NULL) AS _vis_board,
                    IF(shareholders_plan_pub_date <= effective_pub_date, shareholders_plan_pub_date, NULL) AS _vis_sh,
                    coalesce(bonus_cancel_pub_date <= effective_pub_date, false) AS _is_cancelled,

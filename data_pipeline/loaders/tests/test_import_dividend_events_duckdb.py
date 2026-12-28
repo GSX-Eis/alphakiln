@@ -926,3 +926,19 @@ def test_nere3501_later_cancellation_does_not_hide_same_day_implementation(db, c
         after_cancel = read(full, cancel_day + timedelta(days=1)).frame
         assert after_cancel.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
         assert after_cancel.bonus_cancel_pub_date.notna().tolist() == [cancel_both, True]
+
+
+def test_nere3501_cancel_clock_preserves_previously_disclosed_proposal_ex_date(db, conn):
+    """Gate 1 R3 P0 (I1): future cancel clock must not mask an ex-date already disclosed on an impl-less proposal."""
+    proposal = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=None)
+    load(db, proposal)
+    before = read(conn, T1).frame.a_ex_dividend_date.dt.date.tolist()
+    assert before == [date(2026, 2, 1)]
+    full_db = db.with_name("same_proposal_with_later_cancel.duckdb")
+    load(full_db, dict(proposal, bonus_cancel_pub_date=T2))
+    with duckdb.connect(str(full_db), read_only=True) as full:
+        after = read(full, T1).frame.a_ex_dividend_date.dt.date.tolist()
+        assert after == before
+        cancelled = read(full, T2 + timedelta(days=1)).frame
+        assert cancelled.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1)]
+        assert cancelled.bonus_cancel_pub_date.dt.date.tolist() == [T2]
