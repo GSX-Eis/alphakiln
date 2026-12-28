@@ -2616,3 +2616,381 @@ def test_nested_function_reads_computed_panel_column(tmp_path: Path) -> None:
     )
     rec, _ = scan_file(path, root_dir=tmp_path)
     assert rec is not None and rec["verdict"] == "native", rec
+
+
+# ---------------------------------------------------------------------------
+# NERE-3557: Gate 2 CB-2 (closure write-back & late binding), CB-3 (catalog), CB-4 (self-join EXCLUDE)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("body", "expected_prefix"),
+    [
+        # CB-2 bypasses: outer mutable container, nonlocal, late-bound def/lambda, multi-hop
+        pytest.param(
+            'box = {}\n'
+            '        def stash():\n'
+            '            box["c"] = self.db_connection\n'
+            '        stash()\n'
+            '        box["c"].table("secret_table")',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_nested_def_outer_container_write",
+        ),
+        pytest.param(
+            'c = None\n'
+            '        def stash():\n'
+            '            nonlocal c\n'
+            '            c = self.db_connection\n'
+            '        stash()\n'
+            '        c.table("secret_table")',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_nested_def_nonlocal_write",
+        ),
+        pytest.param(
+            'def helper():\n'
+            '            return c.table("secret_table")\n'
+            '        c = self.db_connection\n'
+            '        helper()',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_late_bound_def_closure",
+        ),
+        pytest.param(
+            'fn = lambda: c.table("secret_table")\n'
+            '        c = self.db_connection\n'
+            '        fn()',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_late_bound_lambda_closure",
+        ),
+        pytest.param(
+            'def get_c():\n'
+            '            return c\n'
+            '        c = self.db_connection\n'
+            '        get_c().table("secret_table")',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_late_bound_def_returns_conn",
+        ),
+        pytest.param(
+            'fn = lambda: c\n'
+            '        c = self.db_connection\n'
+            '        fn().table("secret_table")',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_late_bound_lambda_returns_conn",
+        ),
+        pytest.param(
+            'def stash():\n'
+            '            box["c"] = self.db_connection\n'
+            '        box = {}\n'
+            '        stash()\n'
+            '        box["c"].table("secret_table")',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_outer_box_reset_before_stash_call",
+        ),
+        pytest.param(
+            'box = {}\n'
+            '        def use_box():\n'
+            '            return box["c"].table("secret_table")\n'
+            '        def stash():\n'
+            '            box["c"] = c\n'
+            '        c = self.db_connection\n'
+            '        stash()\n'
+            '        use_box()',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_two_hop_late_bound_closures",
+        ),
+        pytest.param(
+            'c = None\n'
+            '        def mid():\n'
+            '            def inner():\n'
+            '                nonlocal c\n'
+            '                c = self.db_connection\n'
+            '            inner()\n'
+            '        mid()\n'
+            '        c.table("secret_table")',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_two_level_nested_nonlocal",
+        ),
+        pytest.param(
+            'def helper():\n'
+            '            return self._c.table("secret_table")\n'
+            '        self._c = self.db_connection\n'
+            '        helper()',
+            "[dynamic_unresolved]",
+            id="nere3557_cb2_late_bound_self_attr",
+        ),
+        # CB-2 positive controls: legitimate closures & lexical shadowing stay native
+        pytest.param(
+            'def helper():\n'
+            '            return c.execute("SELECT close FROM market_bars_1d")\n'
+            '        c = self.db_connection\n'
+            '        helper()',
+            "",
+            id="nere3557_cb2_pos_late_bound_def_valid_sql_native",
+        ),
+        pytest.param(
+            'fn = lambda: c.execute("SELECT close FROM market_bars_1d")\n'
+            '        c = self.db_connection\n'
+            '        fn()',
+            "",
+            id="nere3557_cb2_pos_late_bound_lambda_valid_sql_native",
+        ),
+        pytest.param(
+            'def benign():\n'
+            '            return x + 1\n'
+            '        x = 2\n'
+            '        benign()',
+            "",
+            id="nere3557_cb2_pos_benign_late_bound_var_native",
+        ),
+        pytest.param(
+            'def benign():\n'
+            '            return getattr(self, "window", 20)\n'
+            '        c = self.db_connection\n'
+            '        benign()',
+            "",
+            id="nere3557_cb2_pos_benign_self_window_native",
+        ),
+        pytest.param(
+            'box = {"k": 1}\n'
+            '        def inner():\n'
+            '            box = {}\n'
+            '            box["c"] = self.db_connection\n'
+            '            return 1\n'
+            '        inner()\n'
+            '        _ = len(box)',
+            "",
+            id="nere3557_cb2_pos_local_shadow_container_no_leak_native",
+        ),
+        pytest.param(
+            'c = None\n'
+            '        def init():\n'
+            '            nonlocal c\n'
+            '            c = self.db_connection\n'
+            '        init()\n'
+            '        c.execute("SELECT close FROM market_bars_1d")',
+            "",
+            id="nere3557_cb2_pos_nonlocal_valid_sql_native",
+        ),
+        # Gate 1 R1 P1-1: nonlocal static tuple unpacking preserves direct connection type
+        pytest.param(
+            'c = None\n'
+            '        def load():\n'
+            '            nonlocal c\n'
+            '            c, marker = (self.db_connection, 1)\n'
+            '        load()\n'
+            '        c.execute("SELECT close FROM market_bars_1d")',
+            "",
+            id="nere3557_r1_p1_1_nonlocal_unpacked_conn_valid_sql_native",
+        ),
+        pytest.param(
+            'c = None\n'
+            '        def load():\n'
+            '            nonlocal c\n'
+            '            c, marker = (self.db_connection, 1)\n'
+            '        load()\n'
+            '        c.table("secret_table")',
+            "[dynamic_unresolved]",
+            id="nere3557_r1_p1_1_nonlocal_unpacked_conn_table_blocked",
+        ),
+        pytest.param(
+            'c = None\n'
+            '        def load():\n'
+            '            nonlocal c\n'
+            '            c, marker = (self.db_connection, 1)\n'
+            '        load()\n'
+            '        c.execute("SELECT * FROM secret_table")',
+            "[missing_data]",
+            id="nere3557_r1_p1_1_nonlocal_unpacked_conn_missing_table_blocked",
+        ),
+    ],
+)
+def test_nere3557_cb2_closure_taint_and_late_binding(
+    tmp_path: Path, body: str, expected_prefix: str,
+) -> None:
+    """NERE-3557 CB-2: nested closure outer/nonlocal writes and late binding fail closed without false positives."""
+    p = tmp_path / "closure_factor.py"
+    p.write_text(
+        "from factors.base_factor import FactorBase\n"
+        "class F(FactorBase):\n"
+        f"    def calculate_factor(self, data):\n        {body}\n"
+        "        return data['close']\n",
+        encoding="utf-8",
+    )
+    rec, skip = scan_file(p, load_capability(), root_dir=tmp_path)
+    assert skip is None and rec is not None
+    assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
+    assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_prefix", "expected_tables", "expected_fields", "duckdb_ok"),
+    [
+        # CB-3: unknown/external catalog rejected fail-closed; memory/temp allowed
+        pytest.param(
+            "SELECT close FROM secret_catalog.main.market_bars_1d",
+            "[missing_data]", ["secret_catalog.main.market_bars_1d"], {}, False,
+            id="nere3557_cb3_from_secret_catalog_rejected",
+        ),
+        pytest.param(
+            "TABLE secret_catalog.main.market_bars_1d",
+            "[missing_data]", ["secret_catalog.main.market_bars_1d"], {}, False,
+            id="nere3557_cb3_table_stmt_secret_catalog_rejected",
+        ),
+        pytest.param(
+            "SELECT close FROM private_ext.main.market_bars_1d",
+            "[missing_data]", ["private_ext.main.market_bars_1d"], {}, False,
+            id="nere3557_cb3_from_private_ext_catalog_rejected",
+        ),
+        pytest.param(
+            "SELECT secret_catalog.main.market_bars_1d.close FROM market_bars_1d",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_cb3_four_part_unknown_catalog_col_rejected",
+        ),
+        pytest.param(
+            "SELECT secret_catalog.main.market_bars_1d.* FROM market_bars_1d",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_cb3_star_unknown_catalog_qualifier_rejected",
+        ),
+        pytest.param(
+            "SELECT * EXCLUDE (secret_catalog.main.market_bars_1d.volume) FROM market_bars_1d",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_cb3_exclude_unknown_catalog_qualifier_rejected",
+        ),
+        pytest.param(
+            "SELECT close FROM memory.main.market_bars_1d",
+            "", [], {}, True,
+            id="nere3557_cb3_from_memory_catalog_native",
+        ),
+        pytest.param(
+            "SELECT close FROM MEMORY.main.market_bars_1d",
+            "", [], {}, True,
+            id="nere3557_cb3_from_memory_catalog_uppercase_native",
+        ),
+        pytest.param(
+            "TABLE memory.main.market_bars_1d",
+            "", [], {}, True,
+            id="nere3557_cb3_table_stmt_memory_catalog_native",
+        ),
+        pytest.param(
+            "SELECT market_bars_1d.* FROM memory.main.market_bars_1d",
+            "", [], {}, True,
+            id="nere3557_cb3_star_from_memory_catalog_native",
+        ),
+        pytest.param(
+            "SELECT close FROM temp.main.market_bars_1d",
+            "", [], {}, True,
+            id="nere3557_cb3_from_temp_catalog_native",
+        ),
+        # CB-4: self-join qualified EXCLUDE preserves other alias columns
+        pytest.param(
+            "SELECT volume FROM (SELECT * EXCLUDE (t.volume) FROM market_bars_1d t "
+            "JOIN market_bars_1d u ON t.instrument_id = u.instrument_id "
+            "AND t.timestamp_utc = u.timestamp_utc) s",
+            "", [], {}, True,
+            id="nere3557_cb4_self_join_exclude_t_volume_keeps_u_volume_native",
+        ),
+        pytest.param(
+            "SELECT volume FROM (SELECT * EXCLUDE (t.volume, u.volume) FROM market_bars_1d t "
+            "JOIN market_bars_1d u ON t.instrument_id = u.instrument_id) s",
+            "[missing_data]", [], {"__subq_0": ["volume"]}, False,
+            id="nere3557_cb4_self_join_exclude_both_volumes_missing_data",
+        ),
+        pytest.param(
+            "SELECT volume FROM (SELECT t.* EXCLUDE (t.volume) FROM market_bars_1d t "
+            "JOIN market_bars_1d u ON t.instrument_id = u.instrument_id) s",
+            "[missing_data]", [], {"__subq_0": ["volume"]}, False,
+            id="nere3557_cb4_self_join_t_star_exclude_t_volume_missing_data",
+        ),
+        pytest.param(
+            "SELECT t.volume FROM (SELECT * EXCLUDE (t.volume) FROM market_bars_1d t "
+            "JOIN market_bars_1d u ON t.instrument_id = u.instrument_id) s",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_cb4_self_join_outer_select_t_volume_blocked",
+        ),
+        pytest.param(
+            "SELECT volume FROM (SELECT * EXCLUDE (volume) FROM market_bars_1d t "
+            "JOIN market_bars_1d u ON t.instrument_id = u.instrument_id) s",
+            "[missing_data]", [], {"__subq_0": ["volume"]}, False,
+            id="nere3557_cb4_self_join_unqualified_exclude_drops_both",
+        ),
+        pytest.param(
+            "SELECT volume FROM (SELECT t.* EXCLUDE (u.volume) FROM market_bars_1d t "
+            "JOIN market_bars_1d u ON t.instrument_id = u.instrument_id) s",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_cb4_self_join_t_star_exclude_other_alias_rejected",
+        ),
+        pytest.param(
+            "SELECT volume FROM (SELECT * EXCLUDE (t.volume) REPLACE (1 AS volume) FROM market_bars_1d t "
+            "JOIN market_bars_1d u ON t.instrument_id = u.instrument_id) s",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_cb4_self_join_exclude_t_replace_same_col_rejected",
+        ),
+        pytest.param(
+            "SELECT volume FROM (SELECT * EXCLUDE (t.volume, u.volume) REPLACE (1 AS volume) FROM market_bars_1d t "
+            "JOIN market_bars_1d u ON t.instrument_id = u.instrument_id) s",
+            "[dynamic_unresolved]", [], {"__subq_0": ["volume"]}, False,
+            id="nere3557_cb4_self_join_exclude_both_replace_volume_rejected",
+        ),
+        # Gate 1 R1 P1-2: supported table-function alias qualified star stays native while unknown qualifiers stay rejected
+        pytest.param(
+            "SELECT r.* FROM range(2) AS r",
+            "", [], {}, True,
+            id="nere3557_r1_p1_2_range_alias_star_native",
+        ),
+        pytest.param(
+            "SELECT u.* FROM unnest([1, 2]) AS u",
+            "", [], {}, True,
+            id="nere3557_r1_p1_2_unnest_alias_star_native",
+        ),
+        pytest.param(
+            "SELECT range.* FROM range(2)",
+            "", [], {}, True,
+            id="nere3557_r1_p1_2_range_unaliased_star_native",
+        ),
+        pytest.param(
+            "SELECT ghost.* FROM range(2) AS r",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_r1_p1_2_range_unknown_alias_star_rejected",
+        ),
+        pytest.param(
+            "SELECT r.* FROM secret_catalog.main.range(2) AS r",
+            "[dynamic_unresolved]", [], {}, False,
+            id="nere3557_r1_p1_2_unknown_catalog_table_func_star_rejected",
+        ),
+    ],
+)
+def test_nere3557_cb3_cb4_catalog_and_self_join_exclude_duckdb_parity(
+    tmp_path: Path,
+    sql: str,
+    expected_prefix: str,
+    expected_tables: list[str],
+    expected_fields: dict[str, list[str]],
+    duckdb_ok: bool,
+) -> None:
+    """NERE-3557 CB-3 & CB-4: catalog guard and self-join qualified EXCLUDE match DuckDB :memory:."""
+    import duckdb
+
+    with duckdb.connect(":memory:") as db:
+        db.execute(
+            "CREATE TABLE market_bars_1d AS "
+            "SELECT '000001.XSHE' AS instrument_id, TIMESTAMP '2026-01-05 00:00:00' AS timestamp_utc, "
+            "10.0 AS close, 9.0 AS open, 100.0 AS volume"
+        )
+        db.execute("CREATE TEMP TABLE market_bars_1d AS SELECT * FROM memory.main.market_bars_1d")
+        if duckdb_ok:
+            assert db.execute(sql).fetchall()
+        else:
+            with pytest.raises(duckdb.Error):
+                db.execute(sql).fetchall()
+
+    p = tmp_path / "catalog_exclude_factor.py"
+    p.write_text(
+        "from factors.base_factor import FactorBase\n"
+        "class F(FactorBase):\n"
+        f"    def calculate_factor(self, data):\n        self.db_connection.execute({sql!r})\n"
+        "        return data['close']\n",
+        encoding="utf-8",
+    )
+    rec, skip = scan_file(p, load_capability(), root_dir=tmp_path)
+    assert skip is None and rec is not None
+    assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
+    assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
+    assert rec["missing_tables"] == expected_tables
+    assert rec["missing_fields"] == expected_fields
