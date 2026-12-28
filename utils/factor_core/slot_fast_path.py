@@ -588,14 +588,19 @@ def dispatch_causal_slot_values(
     pre_key = None if skip_panel_cache else cache_mod.build_slot_pre_read_cache_key(
         self, factor_base_cls, stock_filter_cls, apply_pit_adjustment,
         clock, targets, mode, remember=remember, incremental_spec=inc_spec,
+        pit_execution_mode=planned_pit_mode,
     )
     if not force_recalculate and pre_key is not None:
         cached = cache_mod.load_slot_pre_read_cache(self, pre_key, targets, remember=remember)
         if cached is not None:
+            cached_fp = cached.attrs.get("factor_input_fingerprint")
+            cached_pit = cached_fp.get("pit_execution_mode") if isinstance(cached_fp, dict) else None
+            if planned_pit_mode is not None and cached_pit != planned_pit_mode:
+                cached = None
+        if cached is not None:
             metrics["slot_cache_hit"] = True
             if planned_pit_mode is not None:
-                cached_fp = cached.attrs.get("factor_input_fingerprint")
-                metrics["pit_execution_mode"] = (cached_fp.get("pit_execution_mode") if isinstance(cached_fp, dict) else None) or planned_pit_mode
+                metrics["pit_execution_mode"] = planned_pit_mode
             self.last_performance_metrics = metrics
             return cached
 
@@ -629,6 +634,6 @@ def dispatch_causal_slot_values(
         if isinstance(result.attrs.get("factor_input_fingerprint"), dict):
             result.attrs["factor_input_fingerprint"]["pit_execution_mode"] = actual_pit_mode
     self.last_performance_metrics = metrics
-    if pre_key is not None:
+    if pre_key is not None and (planned_pit_mode is None or actual_pit_mode == planned_pit_mode):
         cache_mod.save_slot_pre_read_cache(self, pre_key, result, remember=remember)
     return result

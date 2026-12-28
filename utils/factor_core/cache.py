@@ -300,6 +300,7 @@ def build_slot_pre_read_cache_key(
     *,
     remember: bool,
     incremental_spec: Any = None,
+    pit_execution_mode: str | None = None,
 ) -> str | None:
     """Build deterministic cache key before any _read_slot_bars() IO occurs."""
     if not self.cache_dir:
@@ -354,6 +355,7 @@ def build_slot_pre_read_cache_key(
                 "slot_adjustment_policy": getattr(slot, "adjustment_policy", None) if slot is not None else None,
                 "slot_data_fingerprint": slot_fp,
                 "slot_execution_mode": execution_mode,
+                **({"bar_pit_execution_mode": pit_execution_mode} if pit_execution_mode is not None else {}),
                 "incremental_spec": inc_identity,
                 "remember": bool(remember),
                 "bar_grid": bool(getattr(getattr(self, "_frequency_route", None), "bar_grid", False)),

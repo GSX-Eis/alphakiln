@@ -15,8 +15,8 @@ import pandas as pd
 
 from utils import pit_replay
 from utils.contracts.factor_contract import effective_factor_contract
-from utils.data_revision import capture_factor_inputs, connection_revision, normalize_factor_inputs
-from utils.data_store import SideChannelDbReadError, forbidden_factor_db_read, trusted_framework_db_read
+from utils.data_revision import capture_factor_inputs, normalize_factor_inputs
+from utils.data_store import SideChannelDbReadError, forbidden_factor_db_read
 from utils.dynamic_stock_pool import StockFilter
 from utils.factor_base import FactorBase
 from utils.factor_core import slot_execution_mode
@@ -663,53 +663,13 @@ def _warn_missing_cache_revision(
 
 
 def _resolve_reliable_data_revision(factor: Any, slot: Any) -> tuple[Any, Any, Any] | None:
-    def _vrev(rev: Any, *, pq: bool = False) -> tuple[tuple[Any, ...], ...] | None:
-        if pq and rev == (("memory", None, None),):
-            return rev
-        ok = isinstance(rev, tuple) and rev and all(
-            isinstance(e, (tuple, list)) and len(e) == 3 and isinstance(e[2], str) and e[2].strip() for e in rev
-        )
-        return tuple(tuple(e) for e in rev) if ok else None
-
-    bf = getattr(slot, "bar_feed", None)
-    adapter = getattr(factor, "_duckdb_adapter", None) or getattr(bf, "adapter", None)
-    conn = getattr(factor, "db_connection", None) or getattr(bf, "connection", None)
-    conn_rev: Any = None
-    if adapter is not None:
-        raw = adapter.cache_revision()
-        if raw is None:
-            return None
-        if getattr(adapter, "parquet_dir", None):
-            if not isinstance(raw, tuple) or len(raw) != 2:
-                return None
-            vc = _vrev(raw[0], pq=not getattr(adapter, "duckdb_path", None))
-            if vc is None:
-                _warn_missing_cache_revision(raw[0], adapter=adapter, factor=factor, conn=conn)
-            conn_rev = (vc, raw[1]) if (vc is not None and raw[1] is not None) else None
-        else:
-            conn_rev = _vrev(raw)
-            if conn_rev is None:
-                _warn_missing_cache_revision(raw, adapter=adapter, factor=factor, conn=conn)
-        if conn_rev is None:
-            return None
-    elif getattr(factor, "parquet_dir", None) or getattr(bf, "parquet_dir", None):
-        return None
-    elif conn is not None:
-        with trusted_framework_db_read():
-            raw_conn_rev = connection_revision(conn)
-        conn_rev = _vrev(raw_conn_rev)
-        if conn_rev is None:
-            _warn_missing_cache_revision(raw_conn_rev, adapter=adapter, factor=factor, conn=conn)
-            return None
-    exp = getattr(factor, "source_revision", None)
-    has_exp = isinstance(exp, str) and bool(exp.strip())
-    raw_fp = getattr(slot, "slot_data_fingerprint", None) if slot is not None else None
-    sfp = json.loads(_json_dumps(dict(raw_fp))) if isinstance(raw_fp, Mapping) else raw_fp
-    sid = slot_market_db_identity(slot) if slot is not None else {}
-    has_fp = sfp is not None and (not isinstance(sfp, str) or bool(sfp.strip())) and sfp not in (sid, {})
-    if conn_rev is None and not has_exp and not has_fp:
-        return None
-    return conn_rev, (exp if has_exp else None), (sfp if has_fp else None)
+    return slot_execution_mode.resolve_reliable_data_revision(
+        factor,
+        slot,
+        on_missing_revision=lambda raw, *, adapter, conn: _warn_missing_cache_revision(
+            raw, adapter=adapter, factor=factor, conn=conn
+        ),
+    )
 
 
 def _canonical_json_value(val: Any, *, allow_df: bool = False) -> Any:

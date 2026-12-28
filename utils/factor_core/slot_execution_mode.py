@@ -409,7 +409,9 @@ def _resolve_scope_calendar_hash(factor: Any, slot: Any) -> str | None:
     return slot_ch if (isinstance(slot_ch, str) and sess_ch is None and attr_ch is None) else _canonical_json_sha256({"slot": slot_ch, "session": sess_ch, "attr": attr_ch})
 
 
-def resolve_reliable_data_revision(factor: Any, slot: Any) -> tuple[Any, Any, Any] | None:
+def resolve_reliable_data_revision(
+    factor: Any, slot: Any, *, on_missing_revision: Any = None,
+) -> tuple[Any, Any, Any] | None:
     """Resolve deterministic data revision components; return None (fail-closed) when unreliable."""
     from utils.data_revision import connection_revision
     from utils.data_store import trusted_framework_db_read
@@ -420,27 +422,52 @@ def resolve_reliable_data_revision(factor: Any, slot: Any) -> tuple[Any, Any, An
         ok = isinstance(rev, tuple) and bool(rev) and all(isinstance(e, (tuple, list)) and len(e) == 3 and isinstance(e[2], str) and e[2].strip() for e in rev)
         return tuple(tuple(e) for e in rev) if ok else None
 
-    bf = getattr(slot, "bar_feed", None)
-    adapter = getattr(factor, "_duckdb_adapter", None) or getattr(bf, "adapter", None)
-    conn = getattr(factor, "db_connection", None) or getattr(bf, "connection", None)
-    conn_rev: Any = None
-    if adapter is not None:
-        raw = adapter.cache_revision()
+    def _adapter_rev(adp: Any, conn_hint: Any) -> Any:
+        raw = adp.cache_revision()
         if raw is None: return None
-        if getattr(adapter, "parquet_dir", None):
-            vc = _vrev(raw[0], pq=not getattr(adapter, "duckdb_path", None)) if isinstance(raw, tuple) and len(raw) == 2 else None
-            conn_rev = (vc, raw[1]) if (vc is not None and raw[1] is not None) else None
-        else:
-            conn_rev = _vrev(raw)
-        if conn_rev is None: return None
-    elif getattr(factor, "parquet_dir", None) or getattr(bf, "parquet_dir", None):
-        return None
-    elif conn is not None:
-        try:
-            with trusted_framework_db_read(): raw_conn_rev = connection_revision(conn)
-        except (TypeError, ValueError, RuntimeError, OSError): return None
-        if (conn_rev := _vrev(raw_conn_rev)) is None: return None
+        if getattr(adp, "parquet_dir", None):
+            vc = _vrev(raw[0], pq=not getattr(adp, "duckdb_path", None)) if isinstance(raw, tuple) and len(raw) == 2 else None
+            if vc is None and callable(on_missing_revision) and isinstance(raw, tuple) and len(raw) == 2:
+                on_missing_revision(raw[0], adapter=adp, conn=conn_hint)
+            return (vc, raw[1]) if (vc is not None and raw[1] is not None) else None
+        vc = _vrev(raw)
+        if vc is None and callable(on_missing_revision):
+            on_missing_revision(raw, adapter=adp, conn=conn_hint)
+        return vc
 
+    def _conn_rev_of(conn_obj: Any, adp_hint: Any) -> Any:
+        try:
+            with trusted_framework_db_read(): raw_conn_rev = connection_revision(conn_obj)
+        except (TypeError, ValueError, RuntimeError, OSError): return None
+        vc = _vrev(raw_conn_rev)
+        if vc is None and callable(on_missing_revision):
+            on_missing_revision(raw_conn_rev, adapter=adp_hint, conn=conn_obj)
+        return vc
+
+    bf = getattr(slot, "bar_feed", None)
+    feed_adapter, factor_adapter = getattr(bf, "adapter", None), getattr(factor, "_duckdb_adapter", None)
+    feed_conn, factor_conn = getattr(bf, "connection", None), getattr(factor, "db_connection", None)
+    source_revs: list[Any] = []
+    # Bind the actual BarFeed source first, then any distinct factor-level adapter/connection.
+    if feed_adapter is not None:
+        if (r := _adapter_rev(feed_adapter, feed_conn)) is None: return None
+        source_revs.append(r)
+    elif getattr(bf, "parquet_dir", None):
+        return None
+    elif feed_conn is not None:
+        if (r := _conn_rev_of(feed_conn, None)) is None: return None
+        source_revs.append(r)
+
+    if factor_adapter is not None and factor_adapter is not feed_adapter:
+        if (r := _adapter_rev(factor_adapter, factor_conn)) is None: return None
+        source_revs.append(r)
+    elif factor_adapter is None and getattr(factor, "parquet_dir", None):
+        return None
+    elif factor_adapter is None and factor_conn is not None and factor_conn is not feed_conn:
+        if (r := _conn_rev_of(factor_conn, None)) is None: return None
+        source_revs.append(r)
+
+    conn_rev: Any = None if not source_revs else (source_revs[0] if len(source_revs) == 1 else tuple(source_revs))
     exp = getattr(factor, "source_revision", None)
     has_exp = isinstance(exp, str) and bool(exp.strip())
     raw_fp = getattr(slot, "slot_data_fingerprint", None) if slot is not None else None
@@ -491,7 +518,7 @@ def causal_gate_scope_matches(factor: Any, *, stored_scope: Mapping[str, Any] | 
 
 def _dynamic_bar_grid_revision_only(factor: Any) -> tuple[bool, str]:
     """Return True iff historical revision comes exclusively from dynamic_pit price adjustment."""
-    from utils.contracts.factor_contract import explicit_pit_window
+    from utils.contracts.factor_contract import effective_pit_window, explicit_pit_window
     from utils.slots.contracts import bar_feed_supports_raw_plus_dynamic_pit, component_revision_flag
 
     slot = getattr(factor, "slot", None)
@@ -510,6 +537,7 @@ def _dynamic_bar_grid_revision_only(factor: Any) -> tuple[bool, str]:
     if aux is not None and component_revision_flag(aux) is not False: return False, "unverified_aux_features"
     if getattr(factor, "AUX_FEATURES", None) or getattr(factor, "PIT_FINANCIAL_TABLES", None): return False, "aux_or_pit_financial_revision"
     if explicit_pit_window(factor) is not None: return False, "explicit_pit_window"
+    if effective_pit_window(factor) is not None: return False, "effective_pit_window"
     return True, "dynamic_pit_only"
 
 
