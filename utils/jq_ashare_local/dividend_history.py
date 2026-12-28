@@ -34,7 +34,6 @@ class _EventSlot:
     impl_pub: Any
     last_pub_date: Any
     cancel_pub: Any = None
-    pending_raw_ex: Any = None
     ambiguous_closed_at: Any = None
 
     def update(
@@ -43,7 +42,6 @@ class _EventSlot:
     ) -> None:
         if vis_ex is not None:
             self.ex_date = vis_ex
-            self.pending_raw_ex = None
         if vis_board is not None and self.board_pub is None:
             self.board_pub = vis_board
         if vis_sh is not None and self.shareholders_pub is None:
@@ -65,7 +63,7 @@ _STAGE_FIELDS = {
 }
 
 _INTERNAL_COLS = frozenset({
-    "_snapshot_row", "_raw_ex", "_event_bucket", "_explicit_event_id",
+    "_snapshot_row", "_event_bucket", "_explicit_event_id",
     "_vis_board", "_vis_sh",
     "_is_cancelled", "_is_last_pub", "_tie_source_record_id", "_tie_version_key",
     "_stage_id", "_combined_stage",
@@ -93,11 +91,6 @@ def _anchors_compatible(slot: _EventSlot, vis_board: Any, vis_sh: Any) -> bool:
         (vis_board is None or slot.board_pub is None or slot.board_pub == vis_board)
         and (vis_sh is None or slot.shareholders_pub is None or slot.shareholders_pub == vis_sh)
     )
-
-
-def _ex_compatible(slot: _EventSlot, raw_ex: Any) -> bool:
-    slot_ex = slot.ex_date if slot.ex_date is not None else slot.pending_raw_ex
-    return raw_ex is None or slot_ex is None or slot_ex == raw_ex
 
 
 def _match_open_anchor(
@@ -200,14 +193,11 @@ def _assign_bucket_slots(rows: list[dict[str, Any]], source: str) -> tuple[list[
 
     rows.sort(key=lambda r: (
         r["effective_pub_date"],
+        int(r["_stage_id"]),
         0 if _clean(r["a_ex_dividend_date"]) is not None else 1,
-        0 if (_clean(r["implementation_pub_date"]) is not None
-              or _clean(r["bonus_cancel_pub_date"]) is not None) else 1,
         0 if not r["_combined_stage"] else 1,
-        0 if (r["_combined_stage"] and _clean(r["_raw_ex"]) is not None) else 1,
         -(int(_clean(r["board_plan_pub_date"]) is not None)
           + int(_clean(r["shareholders_plan_pub_date"]) is not None)),
-        int(r["_stage_id"]),
         str(_clean(r["_tie_version_key"]) or ""),
     ))
 
@@ -217,18 +207,17 @@ def _assign_bucket_slots(rows: list[dict[str, Any]], source: str) -> tuple[list[
 
     def _new_slot(
         state: str, ex_date: Any, board_pub: Any, sh_pub: Any, impl_pub: Any, eff: Any,
-        *, cancel_pub: Any = None, pending_raw_ex: Any = None,
+        *, cancel_pub: Any = None,
     ) -> _EventSlot:
         slot = _EventSlot(
-            len(slots), state, ex_date, board_pub, sh_pub, impl_pub, eff,
-            cancel_pub=cancel_pub, pending_raw_ex=pending_raw_ex,
+            len(slots), state, ex_date, board_pub, sh_pub, impl_pub, eff, cancel_pub=cancel_pub,
         )
         slots.append(slot)
         return slot
 
     for row in rows:
         eff = row["effective_pub_date"]
-        vis_ex, raw_ex = _clean(row["a_ex_dividend_date"]), _clean(row["_raw_ex"])
+        vis_ex = _clean(row["a_ex_dividend_date"])
         vis_board, vis_sh = _clean(row["board_plan_pub_date"]), _clean(row["shareholders_plan_pub_date"])
         vis_impl, vis_cancel = _clean(row["implementation_pub_date"]), _clean(row["bonus_cancel_pub_date"])
         closes_event = (vis_ex is not None) or (vis_impl is not None) or (vis_cancel is not None)
@@ -240,32 +229,20 @@ def _assign_bucket_slots(rows: list[dict[str, Any]], source: str) -> tuple[list[
 
         if closes_event:
             # 1. Open slot sharing an explicit visible board/shareholders anchor.
-            open_anchor_cands = [s for s in open_slots if _ex_compatible(s, vis_ex)]
-            target, is_ambig, ambig_cands = _match_open_anchor(open_anchor_cands, vis_board, vis_sh)
-            # 2. Open combined-stage slot whose deferred raw_ex is now visibly disclosed.
-            if target is None and not is_ambig and vis_ex is not None:
-                open_ex = [
-                    s for s in open_slots
-                    if s.pending_raw_ex == vis_ex and _anchors_compatible(s, vis_board, vis_sh)
-                ]
-                if len(open_ex) == 1:
-                    target = open_ex[0]
-                elif len(open_ex) > 1:
-                    is_ambig, ambig_cands = True, open_ex
-            # 3. Closed slot with exact visible ex-dividend date and compatible anchors.
+            target, is_ambig, ambig_cands = _match_open_anchor(open_slots, vis_board, vis_sh)
+            # 2. Closed slot with exact visible ex-dividend date and compatible anchors.
             if target is None and not is_ambig:
                 target, is_ambig = _match_closed_ex(slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel)
-            # 4. Closed slot sharing explicit identity (supplemental ex-date or anchor cancellation).
+            # 3. Closed slot sharing explicit identity (supplemental ex-date or anchor cancellation).
             if target is None and not is_ambig:
                 target = _match_closed_identity(slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel)
-            # 5. Unique open undated slot in bucket; >1 compatible open slots is ambiguous.
-            open_undated = [s for s in open_slots if s.ex_date is None and s.pending_raw_ex is None]
-            if target is None and not is_ambig and open_undated:
-                if len(open_undated) == 1:
-                    if _anchors_compatible(open_undated[0], vis_board, vis_sh):
-                        target = open_undated[0]
-                elif any(_anchors_compatible(s, vis_board, vis_sh) for s in open_undated):
-                    is_ambig, ambig_cands = True, open_undated
+            # 4. Unique open slot in bucket; >1 compatible open slots is ambiguous.
+            if target is None and not is_ambig and open_slots:
+                if len(open_slots) == 1:
+                    if _anchors_compatible(open_slots[0], vis_board, vis_sh):
+                        target = open_slots[0]
+                elif any(_anchors_compatible(s, vis_board, vis_sh) for s in open_slots):
+                    is_ambig, ambig_cands = True, open_slots
 
             if target is not None:
                 target.update(vis_board, vis_sh, vis_impl, eff, vis_ex=vis_ex, vis_cancel=vis_cancel, close=True)
@@ -277,8 +254,7 @@ def _assign_bucket_slots(rows: list[dict[str, Any]], source: str) -> tuple[list[
                         cand.state = "closed"
                         cand.ambiguous_closed_at = eff
                 target = _new_slot(
-                    "closed", vis_ex, vis_board, vis_sh, vis_impl, eff,
-                    cancel_pub=vis_cancel, pending_raw_ex=None if vis_ex is not None else raw_ex,
+                    "closed", vis_ex, vis_board, vis_sh, vis_impl, eff, cancel_pub=vis_cancel,
                 )
         else:
             # Proposal stage (board or shareholders, vis_ex=None): match only by visible anchors.
@@ -286,7 +262,6 @@ def _assign_bucket_slots(rows: list[dict[str, Any]], source: str) -> tuple[list[
                 s for s in slots
                 if s.last_pub_date == eff
                 and _anchors_compatible(s, vis_board, vis_sh)
-                and _ex_compatible(s, raw_ex)
                 and (
                     (vis_board is not None and s.board_pub == vis_board)
                     or (vis_sh is not None and s.shareholders_pub == vis_sh)
@@ -295,8 +270,7 @@ def _assign_bucket_slots(rows: list[dict[str, Any]], source: str) -> tuple[list[
             if len(same_day) == 1:
                 target = same_day[0]
             else:
-                open_compat = [s for s in open_slots if _ex_compatible(s, raw_ex)]
-                target, is_ambig, ambig_cands = _match_open_anchor(open_compat, vis_board, vis_sh)
+                target, is_ambig, ambig_cands = _match_open_anchor(open_slots, vis_board, vis_sh)
                 if target is None and not is_ambig and vis_sh is not None and vis_board is None:
                     board_only = [s for s in open_slots if s.shareholders_pub is None]
                     if len(board_only) == 1:
@@ -311,7 +285,7 @@ def _assign_bucket_slots(rows: list[dict[str, Any]], source: str) -> tuple[list[
                     for cand in ambig_cands:
                         cand.state = "closed"
                         cand.ambiguous_closed_at = eff
-                target = _new_slot("open", None, vis_board, vis_sh, None, eff, pending_raw_ex=raw_ex)
+                target = _new_slot("open", None, vis_board, vis_sh, None, eff)
 
         key = (target.slot_id, eff)
         if key not in winners_by_slot or _tie_key(row) > _tie_key(winners_by_slot[key]):
@@ -379,12 +353,13 @@ def dividend_timeline(
     # Prefer a standalone disclosure, then the earliest version of each later stage.
     freeze = "" if source == "dividend_events" else """
         QUALIFY (last_pub = effective_pub_date OR NOT bool_or(
-            last_pub = effective_pub_date AND a_ex_dividend_date IS NULL
+            last_pub = effective_pub_date
         ) OVER (PARTITION BY stock_code, report_date, _event_bucket, _explicit_event_id,
                              _vis_board, _vis_sh, _stage_id, effective_pub_date))
         AND row_number() OVER (
             PARTITION BY stock_code, report_date, _event_bucket, _explicit_event_id,
-                         a_ex_dividend_date, _vis_board, _vis_sh, _stage_id, effective_pub_date
+                         IF(last_pub = effective_pub_date, visible_ex, NULL),
+                         _vis_board, _vis_sh, _stage_id, effective_pub_date
             ORDER BY (last_pub = effective_pub_date) DESC,
                      IF(shareholders_plan_pub_date > effective_pub_date,
                         shareholders_plan_pub_date, NULL) ASC NULLS FIRST,
@@ -408,7 +383,6 @@ def dividend_timeline(
         ), visible AS (
             SELECT *,
                    IF(implementation_pub_date > effective_pub_date, NULL, a_ex_dividend_date) AS visible_ex,
-                   a_ex_dividend_date AS _raw_ex,
                    IF(board_plan_pub_date <= effective_pub_date, board_plan_pub_date, NULL) AS _vis_board,
                    IF(shareholders_plan_pub_date <= effective_pub_date, shareholders_plan_pub_date, NULL) AS _vis_sh,
                    coalesce(bonus_cancel_pub_date <= effective_pub_date, false) AS _is_cancelled,
