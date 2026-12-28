@@ -10,6 +10,7 @@ from utils.contracts.factor_bridge import mask_bar_grid_out_of_pool
 from utils.market_db.identity import slot_market_db_identity
 from utils.data_revision import capture_factor_inputs, carry_factor_inputs, frame_digest, window_factor_input_fingerprint
 from utils.data_store import trusted_framework_db_read
+from utils.factor_core.batch_shared_bar_context import get_active_batch_shared_bar_context
 from utils.price_adjustment import PRICE_ADJUSTED_ATTR, adjust_execution_grid_prices
 from utils.session_calendar import calendar_timezone, pin_overrides_cache
 
@@ -119,10 +120,18 @@ def _read_slot_bars_uncached(self, *, execution: bool = False, expected=None, as
 
 
 def _read_slot_bars(self, *, execution: bool = False, expected=None, as_of=None, adjust_signal: bool = True):
-    """Read the requested slot, reusing an active PIT prefix slicer when bound."""
+    """Read the requested slot, reusing an active PIT prefix slicer or batch shared context."""
+    shared_ctx = get_active_batch_shared_bar_context()
     reader = getattr(self, '_prefetched_slot_bar_reader', None)
     if reader is not None and not execution:
+        if shared_ctx is not None:
+            shared_ctx.record_bypass()
         return reader(self, execution=False, expected=expected, as_of=as_of)
+    if shared_ctx is not None:
+        return shared_ctx.read_or_load(
+            self, loader=_read_slot_bars_uncached, execution=execution,
+            expected=expected, as_of=as_of, adjust_signal=adjust_signal,
+        )
     return _read_slot_bars_uncached(self, execution=execution, expected=expected, as_of=as_of, adjust_signal=adjust_signal)
 
 
