@@ -715,7 +715,7 @@ def _naive_cs_portfolio_oracle(
             else:
                 pos, neg = (w[t] > 0) & paired, (w[t] < 0) & paired
                 l_sum, s_sum = float(w[t, pos].sum()), float((-w[t, neg]).sum())
-                if l_sum > 0 and s_sum > 0:
+                if l_sum > 1e-12 and s_sum > 1e-12:
                     bp[t] = float(
                         0.5 * np.sum(w[t, pos] * returns_dec[t, pos]) / l_sum
                         + 0.5 * np.sum(w[t, neg] * returns_dec[t, neg]) / s_sum
@@ -1091,3 +1091,37 @@ def test_portfolio_missing_returns_preserves_weights_and_turnover_i1(monkeypatch
     assert np.isnan(bars_miss["bar_pnl"][1]) and bars_miss["bar_pnl"][2] == pytest.approx(0.0, **TOL)
     oracle = _naive_cs_portfolio_oracle(factor, ret_missing, [d.strftime("%Y-%m-%d") for d in dates])
     assert pm_miss.n_days == oracle["n_days"] == 3 and pm_miss.returns == pytest.approx(oracle["returns"], **TOL)
+
+
+@pytest.mark.parametrize("r", [[np.nan, 0.01, 0.04], [0.04, 0.01, np.nan]], ids=["missing_short_leg", "missing_long_leg"])
+def test_portfolio_partial_missing_returns_ignores_ulp_center_dust_i7(r: list[float]) -> None:
+    """NERE-3558 (CB-5 · I7): partial missing-return leg check ignores IEEE-754 center-tie ULP dust across scales."""
+    for direction in (1, -1):
+        for k in (1.0, 0.01, 3.7, 100.0):
+            pm = evaluate_cross_section(
+                _panel(np.array([[1.0, 2.0, 3.0]]) * k, [r]), hac_lag=0, direction=direction,
+            ).portfolio_metrics
+            assert pm is not None
+            assert (pm.status, pm.n_days, pm.returns) == ("no_valid_returns", 0, None)
+
+
+@pytest.mark.parametrize(
+    "factor_row, ret_row",
+    [
+        ([1.0, 2.0, 2.01, 4.0], [np.nan, 0.01, 0.02, 0.04]),
+        ([1.0, 2.0 - 1e-6, 2.0 + 1e-6, 3.0], [np.nan, 0.01, 0.02, 0.04]),
+    ],
+    ids=["four_stock_small_short_leg", "micro_real_short_leg_above_tol"],
+)
+def test_portfolio_partial_missing_returns_preserves_small_real_leg_i7(
+    factor_row: list[float], ret_row: list[float],
+) -> None:
+    """NERE-3558 (CB-5 · I7): legitimate non-zero surviving legs above tolerance still use B2 leg renormalization."""
+    oracle = _naive_cs_portfolio_oracle(np.array([factor_row]), np.array([ret_row]), ["2025-01-02"])
+    assert oracle["n_days"] == 1 and oracle["returns"] is not None
+    for k in (1.0, 0.01, 3.7, 100.0):
+        pm = evaluate_cross_section(
+            _panel(np.array([factor_row]) * k, [ret_row]), hac_lag=0,
+        ).portfolio_metrics
+        assert pm is not None and pm.status == "ok" and pm.n_days == 1
+        assert pm.returns == pytest.approx(oracle["returns"], **TOL)

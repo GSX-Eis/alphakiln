@@ -25,6 +25,7 @@ from .types import (
 )
 
 _COUNT_SERIES_THRESHOLD = 5000
+_PARTIAL_LEG_WEIGHT_TOL = 1e-12
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -290,7 +291,7 @@ def compute_cross_section_portfolio_metrics(
             pos_m, neg_m = (w_p > 0.0) & p_p, (w_p < 0.0) & p_p
             long_sum = np.where(pos_m, w_p, 0.0).sum(axis=1)
             short_sum = np.where(neg_m, -w_p, 0.0).sum(axis=1)
-            both_legs = (long_sum > 0.0) & (short_sum > 0.0)
+            both_legs = (long_sum > _PARTIAL_LEG_WEIGHT_TOL) & (short_sum > _PARTIAL_LEG_WEIGHT_TOL)
             if both_legs.any():
                 long_pnl = np.where(pos_m[both_legs], w_p[both_legs] * r_p[both_legs], 0.0).sum(axis=1)
                 short_pnl = np.where(neg_m[both_legs], w_p[both_legs] * r_p[both_legs], 0.0).sum(axis=1)

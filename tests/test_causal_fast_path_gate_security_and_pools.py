@@ -2854,3 +2854,79 @@ def test_ce13a_non_numeric_pre_mask_and_contamination(
             )
         else:
             assert gate.ok and gate.causal_passed and gate.failure_reason is None
+
+
+@pytest.mark.parametrize("case", ["peer_000002", "peer_600000", "industry_mean_ad", "roll2", "rollsec"])
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_dynamic_pool_three_stock_reentry_binary_bit_isolation_cb1(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], case: str, slot_kind: str,
+) -> None:
+    """NERE-3558 (CB-1 · I4): binary-bit bidirectional grouping isolates >=3 co-reentering peers while allowing compliant I4 factors."""
+    from contextlib import closing
+
+    db, pit, raw = _native_bar_pool_mini_db
+    a, b, c, d = "000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"
+    pools = (
+        {"2026-01-05": [a, b, c, d], "2026-01-08": [b], "2026-01-09": [a, b, c, d]}
+        if case == "industry_mean_ad"
+        else {"2026-01-05": [a, b, c, d], "2026-01-08": [d], "2026-01-09": [a, b, c, d]}
+    )
+
+    if case in ("peer_000002", "peer_600000"):
+        peer = "000002.XSHE" if case == "peer_000002" else "600000.XSHG"
+
+        class FactorCls(FactorBase):
+            DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+            CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                peer_d2 = data.loc[data["session_id"].eq("2026-01-08") & data["instrument_id"].eq(peer), "close"]
+                leak_val = float(peer_d2.iloc[0]) if not peer_d2.empty and pd.notna(peer_d2.iloc[0]) else 0.0
+                vals = (data["close"] / data["open"]).copy()
+                target = data["session_id"].eq("2026-01-09") & data["instrument_id"].eq(a)
+                vals.loc[target] = vals.loc[target] + 0.01 * leak_val
+                return data[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)
+    elif case == "industry_mean_ad":
+        class FactorCls(FactorBase):
+            DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+            CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                p = data.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index()
+                p[a] = p[a] + p[[a, d]].mean(axis=1).shift(1)
+                return p
+    elif case == "roll2":
+        class FactorCls(FactorBase):
+            DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+            CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                ma2 = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+                return data[["timestamp_utc", "instrument_id"]].assign(factor_value=ma2)
+    else:
+        class FactorCls(FactorBase):
+            DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+            CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+                keep = [i in self.get_stock_pool_for_date(s) for i, s in zip(data["instrument_id"], data["session_id"])]
+                x = (data["close"] / ma).where(keep)
+                return data[["timestamp_utc", "instrument_id"]].assign(
+                    factor_value=x / x.groupby(data["session_id"]).transform("sum"),
+                )
+
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        with closing(FactorCls(
+            None, f"cb1_{case}_{slot_kind}", "2026-01-05", "2026-01-09", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=pools, analysis_mode="cross_sectional",
+        )) as factor:
+            gate = verify_factor_causality(factor, n_truncations=2, n_pit_samples=1, use_cache=False)
+            assert "dynamic_pool_out_of_pool_isolation" in gate.checks_performed
+            if case in ("peer_000002", "peer_600000", "industry_mean_ad"):
+                assert (gate.ok, gate.causal_passed, gate.failure_reason) == (
+                    False, False, "out_of_pool_section_contamination",
+                )
+            else:
+                assert gate.ok and gate.causal_passed and gate.failure_reason is None, (case, gate)

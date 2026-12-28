@@ -1052,19 +1052,32 @@ def _run_dynamic_pool_isolation_probe(
             )
             if reentering:
                 non_reentering = masked_ids - set(reentering)
-                r_even, r_odd = reentering[0::2], reentering[1::2]
-                if r_odd:
+                future_pool = future_sess & pool_mask
+                if len(reentering) == 1:
                     _check_lagged_isolation_subset(
                         iso_sess, sess_hit, future_sess,
-                        set(r_even) | non_reentering,
-                        future_sess & pool_mask & grid["instrument_id"].isin(r_odd).to_numpy(),
+                        non_reentering,
+                        future_pool & grid["instrument_id"].isin(reentering).to_numpy(),
                     )
-                if state["reason"] is None and r_even:
-                    _check_lagged_isolation_subset(
-                        iso_sess, sess_hit, future_sess,
-                        set(r_odd) | non_reentering,
-                        future_sess & pool_mask & grid["instrument_id"].isin(r_even).to_numpy(),
-                    )
+                else:
+                    n_bits = (len(reentering) - 1).bit_length()
+                    for bit in range(n_bits):
+                        g0 = [r for i, r in enumerate(reentering) if not ((i >> bit) & 1)]
+                        g1 = [r for i, r in enumerate(reentering) if ((i >> bit) & 1)]
+                        _check_lagged_isolation_subset(
+                            iso_sess, sess_hit, future_sess,
+                            set(g0) | non_reentering,
+                            future_pool & grid["instrument_id"].isin(g1).to_numpy(),
+                        )
+                        if state["reason"] is not None:
+                            break
+                        _check_lagged_isolation_subset(
+                            iso_sess, sess_hit, future_sess,
+                            set(g1) | non_reentering,
+                            future_pool & grid["instrument_id"].isin(g0).to_numpy(),
+                        )
+                        if state["reason"] is not None:
+                            break
 
 
 def _find_dynamic_pool_boundary_cutoffs(
