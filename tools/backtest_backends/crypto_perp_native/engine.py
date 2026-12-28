@@ -35,7 +35,7 @@ from utils.contracts.execution_rules import ExecutionRuleSet, funding_settlement
 from utils.local_outputs import write_json
 from utils.session_calendar import calendar_annual_sessions
 from utils.slots.contracts import (
-    UNSUPPORTED_INSTRUMENT_KINDS, UNSUPPORTED_PNL_MODELS, quantize_order_qty, quantize_qty_to_step, to_decimal,
+    InstrumentSpec, UNSUPPORTED_INSTRUMENT_KINDS, UNSUPPORTED_PNL_MODELS, quantize_order_qty, quantize_qty_to_step, to_decimal,
 )
 
 ENGINE_VERSION = "0.1.0"
@@ -381,7 +381,8 @@ class _CryptoPerpSimulation:
             if not spec_v:
                 missing_venue.append(cid)
             r = rules.resolve(cid, slot=slot, instrument_kind="linear_perp", product_root=getattr(sp, "product_root", None)) if rules is not None else None
-            raw_ls, raw_qs = getattr(sp, "lot_size", None), getattr(sp, "qty_step", None)
+            raw_ls = None if isinstance(sp, InstrumentSpec) else getattr(sp, "lot_size", None)
+            raw_qs = getattr(sp, "qty_step", None)
             if raw_ls is not None and (isinstance(raw_ls, bool) or not isinstance(raw_ls, Integral) or int(raw_ls) < 1):
                 raise BacktestBackendError(f"{cid}.lot_size: invalid lot_size {raw_ls!r}")
             if raw_qs is not None:

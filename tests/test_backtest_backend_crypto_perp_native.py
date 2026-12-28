@@ -4298,3 +4298,24 @@ def test_nere3549_init_instruments_rejects_zero_and_invalid_spec_values(
             snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
         )
 
+
+@pytest.mark.parametrize("via_slot", [False, True])
+def test_nere3549_fractional_instrument_spec(tmp_path: Path, via_slot: bool) -> None:
+    """NERE-3549 R1 P1-1: fractional-step InstrumentSpec succeeds via explicit contract_specs and slot fallback."""
+    env = _build_crypto_env(
+        tmp_path / "inputs", bars_rows=_bars_4h(_C, [_S0], 100.0),
+        signal_rows=[_signal(_S0, 0, 0.1)], specs={_C: {"qty_step": 0.1}},
+        mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100.0,) * 3)),
+        start=_S0, end=_S0,
+    )
+    spec = env["slot"].universe.instrument_spec(_C)
+    result = run_crypto_perp_backtest(
+        record_dir=tmp_path / "record", snapshot_dir=env["snap"],
+        signal_pack=env["signal_dir"], slot=env["slot"],
+        contract_specs={} if via_slot else {_C: spec}, rules=_perp_rules(fee_rate=0.0),
+        config=CryptoPerpConfig(initial_capital=10_000.0),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+    )
+    assert read_execution_record(result.record_dir) is not None
+
