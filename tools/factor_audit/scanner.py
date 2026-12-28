@@ -13,6 +13,7 @@ from .capability import CapabilityManifest, load_capability, normalize_frequency
 
 MANIFEST_SCHEMA_VERSION, ANALYZER_VERSION, _MAX_REASON_LEN = "factor_audit_manifest.v1", "1.0.0", 200
 _CATEGORY_PRIORITY: tuple[str, ...] = ("dynamic_unresolved", "missing_data", "pool_dependency", "missing_impl")
+_DEFAULT_CATALOGS = frozenset({"memory", "temp"})
 _SQL_CALLS = frozenset({"execute", "sql", "read_sql", "read_sql_query"})
 _SAFE_CONN_ATTRS = frozenset({"description"})
 _PANDAS_SQL_DISPATCH: dict[str, str] = {
@@ -781,25 +782,44 @@ def _parse_star_modifiers(item: str) -> tuple[str | None, tuple[tuple[str | None
     return (qual, tuple(excluded), tuple(replacements), True) if pos == n and (excluded or replacements) else (qual, (), (), False)
 
 
-def _resolve_star_source(qual: str | None, sources: dict[str, _Projection | frozenset[str]], aliases: dict[str, str], table_by_lower: dict[str, str]) -> str | None:
-    if qual is None:
-        return next(iter(sources)) if len(sources) == 1 else None
+def _qualify_catalog_table(catalog: str, schema: str, rel: str, allowed_catalogs: frozenset[str]) -> str:
+    return qualify_table_name(f"{schema}.{rel}") if catalog.lower() in allowed_catalogs else f"{catalog}.{schema}.{rel}"
+
+
+def _match_table_instance(qual: str, inst: tuple[str, str, bool], allowed_catalogs: frozenset[str]) -> bool:
+    inst_key, inst_tbl, has_alias = inst
     parts = [p.strip('"').lower() for p in qual.split(".")]
-    tgt = aliases.get(parts[0]) if len(parts) == 1 else (table_by_lower.get(qualify_table_name(f"{parts[-2]}.{parts[-1]}").lower()) if len(parts) in (2, 3) else None)
-    return tgt if tgt in sources else None
+    if len(parts) == 1:
+        return parts[0] == inst_key
+    if has_alias:
+        return False
+    if len(parts) == 2:
+        return qualify_table_name(f"{parts[0]}.{parts[1]}").lower() == inst_tbl.lower()
+    if len(parts) == 3:
+        return _qualify_catalog_table(parts[0], parts[1], parts[2], allowed_catalogs).lower() == inst_tbl.lower()
+    return False
+
+
+def _resolve_star_instance(
+    qual: str | None, table_instances: list[tuple[str, str, bool]], allowed_catalogs: frozenset[str],
+) -> tuple[str, str, bool] | None:
+    if qual is None:
+        return table_instances[0] if len(table_instances) == 1 else None
+    matches = [inst for inst in table_instances if _match_table_instance(qual, inst, allowed_catalogs)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _project_star(
     qual: str | None,
     excluded: tuple[tuple[str | None, str], ...],
     sources: dict[str, _Projection | frozenset[str]],
-    aliases: dict[str, str],
-    table_by_lower: dict[str, str],
-    table_refs: list[str] | None = None,
+    table_instances: list[tuple[str, str, bool]],
+    allowed_catalogs: frozenset[str],
     join_merges: dict[str, int] | None = None,
 ) -> list[str | None | _UnorderedSpan] | None:
-    def _proj_one(src_name: str) -> list[str | None | _UnorderedSpan]:
-        ex = {ec.lower() for eq, ec in excluded if eq is None or _resolve_star_source(eq, sources, aliases, table_by_lower) == src_name}
+    def _proj_one(inst: tuple[str, str, bool]) -> list[str | None | _UnorderedSpan]:
+        src_name = inst[1]
+        ex = {ec.lower() for eq, ec in excluded if eq is None or _match_table_instance(eq, inst, allowed_catalogs)}
         cols = sources[src_name]
         if not isinstance(cols, _Projection):
             lowered = frozenset(c.lower() for c in cols) - ex
@@ -814,13 +834,13 @@ def _project_star(
         return out
 
     if qual is not None:
-        return None if (source := _resolve_star_source(qual, sources, aliases, table_by_lower)) is None else _proj_one(source)
-    refs = table_refs if table_refs is not None else list(sources)
-    if not refs or any(t not in sources for t in refs):
+        inst = _resolve_star_instance(qual, table_instances, allowed_catalogs)
+        return None if inst is None or inst[1] not in sources else _proj_one(inst)
+    if not table_instances or any(inst[1] not in sources for inst in table_instances):
         return None
-    if len(refs) == 1:
-        return _proj_one(refs[0])
-    per_tbl = [_proj_one(t) for t in refs]
+    if len(table_instances) == 1:
+        return _proj_one(table_instances[0])
+    per_tbl = [_proj_one(inst) for inst in table_instances]
     all_slots = [s for slots in per_tbl for s in slots]
     unnamed = [None for s in all_slots if s is None]
     total_w = sum(s.width if isinstance(s, _UnorderedSpan) else 1 for s in all_slots if s is not None)
@@ -916,8 +936,9 @@ def _strip_duckdb_lambdas(sql: str) -> str:
 
 
 def _cte_output_columns(
-    query: str, sources: dict[str, _Projection | frozenset[str]], aliases: dict[str, str], table_by_lower: dict[str, str],
-    table_refs: list[str] | None = None, join_merges: dict[str, int] | None = None,
+    query: str, sources: dict[str, _Projection | frozenset[str]],
+    table_instances: list[tuple[str, str, bool]], allowed_catalogs: frozenset[str],
+    join_merges: dict[str, int] | None = None,
 ) -> _Projection | None:
     select_clauses = _split_select_clauses(query).get("SELECT")
     if not select_clauses or (stripped := _strip_distinct_prefix(select_clauses[0])) is None:
@@ -930,7 +951,7 @@ def _cte_output_columns(
         if not item.strip():
             return None
         if (star := _parse_star_modifiers(item)) is not None:
-            if not star[3] or (projected := _project_star(star[0], star[1], sources, aliases, table_by_lower, table_refs, join_merges)) is None:
+            if not star[3] or (projected := _project_star(star[0], star[1], sources, table_instances, allowed_catalogs, join_merges)) is None:
                 return None
             slots.extend(projected)
             continue
@@ -949,9 +970,9 @@ def _cte_output_columns(
 
 
 def _parse_static_sql(
-    cleaned: str, ctes: set[str],
-) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str], dict[str, str], list[tuple[int, int]], list[tuple[str | None, tuple[str, ...], tuple[tuple[str, str], ...], bool]], bool]:
-    tables, table_refs, alias_map, schema_pairs, catalog_triples, functions = [], [], {}, set(), set(), []
+    cleaned: str, ctes: set[str], allowed_catalogs: frozenset[str] = _DEFAULT_CATALOGS,
+) -> tuple[list[str], list[str], list[tuple[str, str, bool]], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str], dict[str, str], list[tuple[int, int]], list[tuple[str | None, tuple[tuple[str | None, str], ...], tuple[tuple[str, str], ...], bool]], bool]:
+    tables, table_refs, table_instances, alias_map, schema_pairs, catalog_triples, functions = [], [], [], {}, set(), set(), []
     table_by_lower: dict[str, str] = {}
     natural_pairs: list[tuple[int, int]] = []
     prev_end, prev_ref_idx = 0, -1
@@ -968,13 +989,18 @@ def _parse_static_sql(
         if rel.upper() in _SQL_KW and rel.lower() not in ctes:
             prev_end, prev_ref_idx = match.end(), -1
             continue
-        # CTE names stay unqualified so main.t and a shadowing t cannot collide.
-        qt = rel.lower() if not catalog and not schema and rel.lower() in ctes else qualify_table_name(f"{schema}.{rel}" if schema else rel)
+        # CTE names stay unqualified so main.t and a shadowing t cannot collide;
+        # unknown/external catalogs stay fully qualified to fail closed.
         if catalog and schema:
+            qt = _qualify_catalog_table(catalog, schema, rel, allowed_catalogs)
             catalog_triples.add((catalog.lower(), schema.lower(), rel.lower()))
             schema_pairs.add((schema.lower(), rel.lower()))
-        elif schema:
-            schema_pairs.add((schema.lower(), rel.lower()))
+        elif not schema and rel.lower() in ctes:
+            qt = rel.lower()
+        else:
+            qt = qualify_table_name(f"{schema}.{rel}" if schema else rel)
+            if schema:
+                schema_pairs.add((schema.lower(), rel.lower()))
         curr_idx = len(table_refs)
         if (
             prev_ref_idx >= 0
@@ -982,12 +1008,14 @@ def _parse_static_sql(
             and _NATURAL_JOIN_PREFIX_RE.search(cleaned[prev_end:match.start()])
         ):
             natural_pairs.append((prev_ref_idx, curr_idx))
+        has_alias = bool(alias and alias.upper() not in _SQL_KW)
         table_refs.append(qt)
+        table_instances.append((alias.lower() if has_alias else rel.lower(), qt, has_alias))
         if qt not in tables:
             tables.append(qt)
         table_by_lower.setdefault(qt.lower(), qt)
         alias_map[rel.lower()] = qt
-        if alias and alias.upper() not in _SQL_KW:
+        if has_alias:
             alias_map[alias.lower()] = qt
         prev_end, prev_ref_idx = match.end(), curr_idx
     cols: dict[str, list[str]] = defaultdict(list)
@@ -1010,7 +1038,11 @@ def _parse_static_sql(
             if len(parts) == 3 and (p0.lower(), p1.lower(), p2.lower()) in catalog_triples:
                 continue
             sch_qt = table_by_lower.get(qualify_table_name(f"{p0}.{p1}").lower())
-            cat_qt = table_by_lower.get(qualify_table_name(f"{p1}.{p2}").lower()) if len(parts) >= 4 else None
+            cat_qt = (
+                table_by_lower.get(_qualify_catalog_table(p0, p1, p2, allowed_catalogs).lower())
+                if len(parts) >= 4
+                else None
+            )
             if len(parts) >= 4 and (p0.lower(), p1.lower(), p2.lower()) in catalog_triples and cat_qt is not None:
                 tgt, col_name = cat_qt, parts[3]
             elif (p0.lower(), p1.lower()) in schema_pairs and sch_qt is not None:
@@ -1030,7 +1062,7 @@ def _parse_static_sql(
     clauses = _split_select_clauses(cleaned)
     windows, win_ok = _parse_window_clauses(clauses.get("WINDOW", []))
     if not win_ok:
-        return tables, table_refs, dict(cols), ext_cols, [], functions, alias_map, table_by_lower, natural_pairs, [], False
+        return tables, table_refs, table_instances, dict(cols), ext_cols, [], functions, alias_map, table_by_lower, natural_pairs, [], False
     window_names, bare_cols, sel_aliases, star_items = frozenset(windows), [], set(), []
 
     def _collect_bare(text: str, excluded_names: set[str], *, allow_bare_date: bool = False) -> None:
@@ -1046,7 +1078,7 @@ def _parse_static_sql(
 
     for sel_clause in clauses.get("SELECT", []):
         if (stripped_distinct := _strip_distinct_prefix(sel_clause)) is None:
-            return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
+            return tables, table_refs, table_instances, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
         clause_aliases: set[str] = set()
         if stripped_distinct[0]:
             _collect_bare(stripped_distinct[0], clause_aliases)
@@ -1054,7 +1086,7 @@ def _parse_static_sql(
             if (star := _parse_star_modifiers(item)) is not None:
                 star_items.append(star)
                 if not star[3]:
-                    return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
+                    return tables, table_refs, table_instances, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
                 for rep_expr, _ in star[2]:
                     _collect_bare(rep_expr, clause_aliases)
                 continue
@@ -1068,7 +1100,7 @@ def _parse_static_sql(
             _collect_bare(tail, sel_aliases)
     for win_body in windows.values():
         _collect_bare(win_body, sel_aliases)
-    return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, True
+    return tables, table_refs, table_instances, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, True
 
 
 _METHOD = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -1192,6 +1224,99 @@ class _CallableBinding:
     method_attr: str | None = None
 
 
+@dataclass
+class _LocalClosure:
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
+    name: str | None
+    free_vars: frozenset[str]
+    dflt_conn: frozenset[str]
+    dflt_der: frozenset[str]
+    last_sig: tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]
+    outer_conn: set[str]
+    outer_der: set[str]
+    returns_conn: bool = False
+
+
+def _fn_params(args: ast.arguments) -> set[str]:
+    return {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if a}
+
+
+def _collect_scope_info(body: list[ast.stmt], params: set[str]) -> tuple[set[str], set[str], frozenset[str]]:
+    """Return ``(local_bound, nonlocals, free_vars)`` for a function body."""
+    nonlocals, globals_, stores, loads = set(), set(), set(), set()
+
+    def _walk_expr(node: ast.AST | None, shadowed: frozenset[str]) -> None:
+        if node is None:
+            return
+        if isinstance(node, ast.Name):
+            (stores.add(node.id) if isinstance(node.ctx, (ast.Store, ast.Del)) else (loads.add(node.id) if node.id not in shadowed else None))
+            return
+        if isinstance(node, ast.Lambda):
+            for d in (*node.args.defaults, *node.args.kw_defaults):
+                _walk_expr(d, shadowed)
+            _walk_expr(node.body, shadowed | _fn_params(node.args))
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            sh = shadowed
+            for idx, g in enumerate(node.generators):
+                _walk_expr(g.iter, shadowed if idx == 0 else sh)
+                sh = sh | frozenset(_iter_assigned_names(g.target))
+                for cond in g.ifs:
+                    _walk_expr(cond, sh)
+            for sub in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)):
+                _walk_expr(sub, sh)
+            return
+        if isinstance(node, ast.NamedExpr):
+            _walk_expr(node.value, shadowed); stores.add(node.target.id)
+            return
+        for child in ast.iter_child_nodes(node):
+            _walk_expr(child, shadowed)
+
+    def _walk_stmts(stmts: list[ast.stmt]) -> None:
+        for st in stmts:
+            if isinstance(st, ast.Nonlocal):
+                nonlocals.update(st.names)
+            elif isinstance(st, ast.Global):
+                globals_.update(st.names)
+            elif isinstance(st, (ast.Import, ast.ImportFrom)):
+                stores.update(a.asname or a.name.split(".")[0] for a in st.names)
+            elif isinstance(st, _METHOD):
+                stores.add(st.name)
+                for expr in (*st.decorator_list, *st.args.defaults, *st.args.kw_defaults):
+                    _walk_expr(expr, frozenset())
+                loads.update(_collect_scope_info(st.body, _fn_params(st.args))[2])
+            elif isinstance(st, ast.ClassDef):
+                stores.add(st.name)
+                for expr in (*st.decorator_list, *st.bases, *(k.value for k in st.keywords)):
+                    _walk_expr(expr, frozenset())
+                loads.update(_collect_scope_info(st.body, set())[2])
+            elif isinstance(st, ast.ExceptHandler):
+                _walk_expr(st.type, frozenset())
+                if st.name:
+                    stores.add(st.name)
+                _walk_stmts(st.body)
+            elif hasattr(ast, "Match") and isinstance(st, ast.Match):
+                _walk_expr(st.subject, frozenset())
+                for c in st.cases:
+                    stores.update(_iter_match_names(c.pattern)); _walk_expr(c.guard, frozenset()); _walk_stmts(c.body)
+            elif isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)) or (hasattr(ast, "TryStar") and isinstance(st, ast.TryStar)):
+                for fname, val in ast.iter_fields(st):
+                    if fname in ("body", "orelse", "finalbody", "handlers") and isinstance(val, list):
+                        _walk_stmts(val)
+                    elif isinstance(val, list):
+                        for item in val:
+                            if isinstance(item, ast.AST):
+                                _walk_expr(item, frozenset())
+                    elif isinstance(val, ast.AST):
+                        _walk_expr(val, frozenset())
+            else:
+                _walk_expr(st, frozenset())
+
+    _walk_stmts(body)
+    local_bound = (params | stores) - nonlocals - globals_
+    return local_bound, nonlocals, frozenset((loads - local_bound - globals_) | nonlocals)
+
+
 _CONN_ATTRS = frozenset({"connection", "db_connection", "db", "conn"})
 
 
@@ -1273,6 +1398,9 @@ class _FactorFileAuditor:
 
     def __init__(self, rel_path: str, capability: CapabilityManifest) -> None:
         self.rel_path, self.cap, self.class_has_out_freq, self.data_freq = rel_path, capability, False, "1d"
+        self.allowed_catalogs: frozenset[str] = _DEFAULT_CATALOGS | frozenset(
+            c.strip().lower() for c in getattr(capability, "catalogs", ()) if isinstance(c, str) and c.strip()
+        )
         self.missing_tables: set[str] = set()
         self.missing_fields: dict[str, set[str]] = defaultdict(set)
         self.evidence: list[EvidenceItem] = []
@@ -1709,7 +1837,9 @@ class _FactorFileAuditor:
             return None, None, False
         flat_query = _strip_duckdb_lambdas(flat_query)
 
-        tables, table_refs, cols, ext_cols, bare, functions, aliases, table_by_lower, natural_pairs, star_items, parse_ok = _parse_static_sql(flat_query, set(ctes))
+        tables, table_refs, table_instances, cols, ext_cols, bare, functions, aliases, table_by_lower, natural_pairs, star_items, parse_ok = _parse_static_sql(
+            flat_query, set(ctes), self.allowed_catalogs,
+        )
         if not parse_ok:
             return None, None, False
         for fn in functions:
@@ -1741,43 +1871,47 @@ class _FactorFileAuditor:
         for qual, excluded, replacements, star_ok in star_items:
             if not star_ok:
                 return None, None, False
-            if not (excluded or replacements):
+            if qual is None and not (excluded or replacements):
                 continue
-            tgt = _resolve_star_source(qual, sources, aliases, table_by_lower) if qual is not None else (tables[0] if len(table_refs) == 1 and tables[0] in sources else None)
-            if tgt is not None:
+            inst = _resolve_star_instance(qual, table_instances, self.allowed_catalogs) if qual is not None else (table_instances[0] if len(table_instances) == 1 else None)
+            if inst is not None and inst[1] in sources:
+                tgt = inst[1]
+                if not (excluded or replacements):
+                    continue
                 ex_lower: set[str] = set()
                 for eq, ex_col in excluded:
-                    ex_tgt = _resolve_star_source(eq, sources, aliases, table_by_lower) if eq is not None else tgt
-                    if ex_tgt is None:
-                        self._dyn(line, f"unknown EXCLUDE qualifier {eq!r}")
-                    else:
-                        self._check_source_col(ex_tgt, ex_col, sources[ex_tgt], origins.get(ex_tgt), line)
-                        if ex_tgt == tgt:
-                            ex_lower.add(ex_col.lower())
+                    if eq is not None:
+                        ex_inst = _resolve_star_instance(eq, table_instances, self.allowed_catalogs)
+                        if ex_inst is None or ex_inst != inst:
+                            self._dyn(line, f"unknown EXCLUDE qualifier {eq!r}")
+                            continue
+                    self._check_source_col(tgt, ex_col, sources[tgt], origins.get(tgt), line)
+                    ex_lower.add(ex_col.lower())
                 for _, rc in replacements:
                     if rc.lower() in ex_lower:
                         self.missing_fields[tgt].add(rc); self._add(line, "missing_data", f"replaced column {tgt}.{rc} was excluded")
                     else:
                         self._check_source_col(tgt, rc, sources[tgt], origins.get(tgt), line)
             elif qual is not None:
-                qp = [p.strip('"').lower() for p in qual.split(".")]
-                if not ((len(qp) == 1 and aliases.get(qp[0]) in tables) or (len(qp) >= 2 and table_by_lower.get(qualify_table_name(f"{qp[-2]}.{qp[-1]}").lower()) in tables)):
+                if inst is None or inst[1] not in tables:
                     self._dyn(line, f"unknown star qualifier {qual!r}")
-            elif len(table_refs) > 1 and len(sources) == len(tables):
+            elif len(table_instances) > 1 and len(sources) == len(tables):
                 all_fields = {f.lower() for src in sources.values() for f in _source_fields(src)}
-                ex_unqual = {ec.lower() for eq, ec in excluded if eq is None}
                 for eq, col in excluded:
                     if eq is not None:
-                        if (ex_tgt := _resolve_star_source(eq, sources, aliases, table_by_lower)) is None:
+                        ex_inst = _resolve_star_instance(eq, table_instances, self.allowed_catalogs)
+                        if ex_inst is None or ex_inst[1] not in sources:
                             self._dyn(line, f"unknown EXCLUDE qualifier {eq!r}")
                         else:
-                            self._check_source_col(ex_tgt, col, sources[ex_tgt], origins.get(ex_tgt), line)
+                            self._check_source_col(ex_inst[1], col, sources[ex_inst[1]], origins.get(ex_inst[1]), line)
                     elif col.lower() not in all_fields:
                         self._dyn(line, f"unknown column {col!r} in EXCLUDE")
-                for _, col in replacements:
-                    if col.lower() not in all_fields or col.lower() in ex_unqual:
-                        self._dyn(line, f"unknown column {col!r} in REPLACE")
-            elif not table_refs:
+                if replacements:
+                    ex_names = {ec.lower() for _, ec in excluded}
+                    for _, col in replacements:
+                        if col.lower() not in all_fields or col.lower() in ex_names:
+                            self._dyn(line, f"unknown column {col!r} in REPLACE")
+            elif not table_instances:
                 return None, None, False
         for left_idx, right_idx in natural_pairs:
             left_tbl, right_tbl = table_refs[left_idx], table_refs[right_idx]
@@ -1829,7 +1963,7 @@ class _FactorFileAuditor:
                 if not ok:
                     return None, None, False
 
-        outputs = _cte_output_columns(flat_query, sources, aliases, table_by_lower, table_refs, join_merges) if need_outputs else None
+        outputs = _cte_output_columns(flat_query, sources, table_instances, self.allowed_catalogs, join_merges) if need_outputs else None
         origin = tables[0] if len(table_refs) == 1 and tables[0] in self.cap.tables else None
         return outputs, origin, True
 
@@ -1970,9 +2104,16 @@ class _FactorFileAuditor:
         self, fn: ast.FunctionDef | ast.AsyncFunctionDef, base_c: dict[str, Any], base_d: set[str], base_m: set[str], data_aliases: set[str],
         *, init_state: tuple[set[str], dict[str, str], dict[str, _CallableBinding], set[str], set[str], set[str]] | None = None,
         init_assigned: set[str] | frozenset[str] = frozenset(),
-    ) -> tuple[bool, set[str], set[str]]:
+    ) -> tuple[bool, set[str], set[str], set[str], set[str]]:
         consts, params, pos = dict(base_c), {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}, [*fn.args.posonlyargs, *fn.args.args]
         passthrough = frozenset(a.arg for a in (fn.args.vararg, fn.args.kwarg) if a is not None)
+        local_bound, nonlocals, _ = _collect_scope_info(fn.body, params | set(passthrough))
+        outer_conn_writes: set[str] = set()
+        outer_der_writes: set[str] = set()
+        local_closures: list[_LocalClosure] = []
+        closure_by_node: dict[int, _LocalClosure] = {}
+        named_closures: dict[str, _LocalClosure] = {}
+        in_converge = False
         for arg, dflt in (*zip(pos[len(pos) - len(fn.args.defaults) :], fn.args.defaults), *zip(fn.args.kwonlyargs, fn.args.kw_defaults)):
             if dflt is not None and (val := _const_str(dflt, consts)) is not None:
                 consts[arg.arg] = val
@@ -2062,6 +2203,32 @@ class _FactorFileAuditor:
         def _set_conn_derived(name: str, flag: bool) -> None:
             conn_derived.add(name) if flag else conn_derived.discard(name)
 
+        def _mark_outer_conn(name: str) -> None:
+            if name in nonlocals:
+                outer_conn_writes.add(name)
+
+        def _mark_outer_der(name: str) -> None:
+            if name != "self" and (name in nonlocals or name not in local_bound):
+                outer_der_writes.add(name)
+
+        def _apply_outer_writes(child_oc: set[str], child_od: set[str]) -> None:
+            for n in child_oc:
+                connections.add(n); callables.pop(n, None)
+                if n in nonlocals or n not in local_bound:
+                    outer_conn_writes.add(n)
+            for n in child_od:
+                conn_derived.add(n); callables.pop(n, None)
+                if n in nonlocals or n not in local_bound:
+                    outer_der_writes.add(n)
+
+        def _closure_sig(free_vars: frozenset[str]) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+            return (
+                frozenset(connections & free_vars),
+                frozenset(conn_derived & free_vars),
+                frozenset(self_conn_attrs) if "self" in free_vars else frozenset(),
+                frozenset(self_conn_derived) if "self" in free_vars else frozenset(),
+            )
+
         def _taint_target(target: ast.AST) -> None:
             if isinstance(target, (ast.Tuple, ast.List, ast.Starred)):
                 for elt in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else (target.value,)):
@@ -2078,7 +2245,7 @@ class _FactorFileAuditor:
                 else:
                     cur = cur.value
             if isinstance(cur, ast.Name) and cur.id != "self":
-                conn_derived.add(cur.id); callables.pop(cur.id, None)
+                conn_derived.add(cur.id); callables.pop(cur.id, None); _mark_outer_der(cur.id)
 
         def _track_binding(target: ast.AST, value: ast.AST) -> None:
             if isinstance(target, ast.Subscript):
@@ -2098,29 +2265,40 @@ class _FactorFileAuditor:
             if not isinstance(target, ast.Name):
                 has_conn = _has_conn(value)
                 for n in _iter_assigned_names(target):
-                    connections.discard(n); instances.pop(n, None); callables.pop(n, None)
+                    connections.discard(n); instances.pop(n, None); callables.pop(n, None); named_closures.pop(n, None)
                     _set_conn_derived(n, has_conn)
+                    if has_conn:
+                        _mark_outer_der(n)
                 if has_conn:
                     _taint_target(target)
                 return
             name = target.id
+            if isinstance(value, ast.Lambda) and (lam_cl := closure_by_node.get(id(value))) is not None:
+                lam_cl.name = name
+                named_closures[name] = lam_cl
+            elif isinstance(value, ast.Name) and (ref_cl := named_closures.get(value.id)) is not None:
+                named_closures[name] = ref_cl
+            else:
+                named_closures.pop(name, None)
             is_conn = _is_conn(value)
             connections.add(name) if is_conn else connections.discard(name)
             instances.pop(name, None)
             if isinstance(value, ast.Call) and isinstance(value.func, (ast.Name, ast.Attribute)):
                 instances[name] = ast.unparse(value.func)
             if is_conn:
-                callables.pop(name, None); conn_derived.discard(name)
+                callables.pop(name, None); conn_derived.discard(name); _mark_outer_conn(name)
                 return
             if name in mutated:
                 callables.pop(name, None)
                 if _has_conn(value):
-                    conn_derived.add(name)
+                    conn_derived.add(name); _mark_outer_der(name)
                 return
             if isinstance(value, ast.Attribute) and _is_conn(value.value):
-                callables[name] = _CallableBinding(conn_attr=value.attr); conn_derived.add(name)
+                callables[name] = _CallableBinding(conn_attr=value.attr); conn_derived.add(name); _mark_outer_der(name)
             elif isinstance(value, ast.Name) and value.id in callables:
                 callables[name] = callables[value.id]; _set_conn_derived(name, value.id in conn_derived)
+                if value.id in conn_derived:
+                    _mark_outer_der(name)
             elif isinstance(value, ast.Name) and value.id not in connections and value.id not in aliases and value.id not in conn_derived:
                 callables[name] = _CallableBinding(target=value.id); conn_derived.discard(name)
             elif isinstance(value, ast.Attribute) and isinstance(value.value, (ast.Name, ast.Attribute)) and not _has_conn(value.value):
@@ -2128,7 +2306,11 @@ class _FactorFileAuditor:
                 callables[name] = _CallableBinding(target=f"{instances.get(key, key)}.{value.attr}", method_attr=value.attr if value.attr in _DATA_METHODS else None)
                 conn_derived.discard(name)
             else:
-                callables.pop(name, None); _set_conn_derived(name, _has_conn(value))
+                callables.pop(name, None)
+                has_c = _has_conn(value)
+                _set_conn_derived(name, has_c)
+                if has_c:
+                    _mark_outer_der(name)
 
         def _call_has_conn(call_node: ast.Call) -> bool:
             pos_a, kw_a, _ = _resolve_call_args(call_node, consts)
@@ -2141,6 +2323,75 @@ class _FactorFileAuditor:
                 _set_conn_derived(n, in_d)
                 instances.__setitem__(n, inst) if inst is not None else instances.pop(n, None)
                 callables.__setitem__(n, cb) if cb is not None else callables.pop(n, None)
+
+        def _default_conn_sets(args: ast.arguments) -> tuple[frozenset[str], frozenset[str]]:
+            apos = [*args.posonlyargs, *args.args]
+            d_conn, d_der = set(), set()
+            for arg, dflt in (*zip(apos[len(apos) - len(args.defaults) :], args.defaults), *zip(args.kwonlyargs, args.kw_defaults)):
+                if dflt is not None:
+                    if _is_conn(dflt):
+                        d_conn.add(arg.arg)
+                    elif _has_conn(dflt):
+                        d_der.add(arg.arg)
+            return frozenset(d_conn), frozenset(d_der)
+
+        def _audit_lambda_body(node: ast.Lambda, dflt_conn: frozenset[str], dflt_der: frozenset[str]) -> bool:
+            lparams = _fn_params(node.args)
+            saved = {n: (n in connections, n in conn_derived, instances.get(n), callables.get(n)) for n in lparams}
+            saved_nc = {n: named_closures.get(n) for n in lparams}
+            for n in lparams:
+                connections.discard(n); conn_derived.discard(n); instances.pop(n, None); callables.pop(n, None); named_closures.pop(n, None)
+            connections.update(dflt_conn); conn_derived.update(dflt_der)
+            _audit_expr(node.body)
+            ret = _has_conn(node.body)
+            _restore_names(saved)
+            for n, prev_cl in saved_nc.items():
+                named_closures.__setitem__(n, prev_cl) if prev_cl is not None else named_closures.pop(n, None)
+            return ret
+
+        def _audit_def_closure(cl: _LocalClosure) -> None:
+            stmt = cl.node
+            assert isinstance(stmt, _METHOD)
+            iparams = _fn_params(stmt.args)
+            child_ret, child_sa, child_sd, child_oc, child_od = self._audit_body(
+                stmt, consts, dyn, masks, aliases - iparams,
+                init_state=(
+                    (connections - iparams) | cl.dflt_conn,
+                    {k: v for k, v in instances.items() if k not in iparams},
+                    {k: v for k, v in callables.items() if k not in iparams},
+                    (conn_derived - iparams) | cl.dflt_der, set(self_conn_attrs), set(self_conn_derived),
+                ),
+                init_assigned=set(assigned_cols),
+            )
+            self_conn_attrs.update(child_sa); self_conn_derived.update(child_sd)
+            cl.outer_conn.update(child_oc); cl.outer_der.update(child_od)
+            cl.returns_conn = cl.returns_conn or child_ret
+            _apply_outer_writes(child_oc, child_od)
+            if cl.name is not None and named_closures.get(cl.name) is cl and cl.returns_conn:
+                conn_derived.add(cl.name); callables.pop(cl.name, None); _mark_outer_der(cl.name)
+
+        def _converge_closures() -> None:
+            nonlocal in_converge
+            if in_converge or not local_closures:
+                return
+            in_converge = True
+            try:
+                for _ in range(len(local_closures) + 2):
+                    changed = False
+                    for cl in list(local_closures):
+                        if (sig := _closure_sig(cl.free_vars)) == cl.last_sig:
+                            continue
+                        cl.last_sig, changed = sig, True
+                        if isinstance(cl.node, ast.Lambda):
+                            cl.returns_conn = cl.returns_conn or _audit_lambda_body(cl.node, cl.dflt_conn, cl.dflt_der)
+                            if cl.name is not None and named_closures.get(cl.name) is cl and cl.returns_conn:
+                                conn_derived.add(cl.name); callables.pop(cl.name, None); _mark_outer_der(cl.name)
+                        else:
+                            _audit_def_closure(cl)
+                    if not changed:
+                        break
+            finally:
+                in_converge = False
 
         def _audit_expr(root: ast.AST) -> None:
             def _walk(node: ast.AST, *, conditional: bool = False) -> None:
@@ -2177,16 +2428,14 @@ class _FactorFileAuditor:
                 if isinstance(node, ast.Lambda):
                     for d in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
                         _walk(d, conditional=conditional)
-                    lpos = [*node.args.posonlyargs, *node.args.args]
-                    lparams = [a.arg for a in (*lpos, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg) if a]
-                    saved = {n: (n in connections, n in conn_derived, instances.get(n), callables.get(n)) for n in lparams}
-                    for n in lparams:
-                        connections.discard(n); conn_derived.discard(n); instances.pop(n, None); callables.pop(n, None)
-                    for arg, dflt in (*zip(lpos[len(lpos) - len(node.args.defaults) :], node.args.defaults), *zip(node.args.kwonlyargs, node.args.kw_defaults)):
-                        if dflt is not None and _has_conn(dflt):
-                            _track_binding(ast.Name(id=arg.arg, ctx=ast.Store()), dflt)
-                    _walk(node.body, conditional=True)
-                    _restore_names(saved)
+                    d_conn, d_der = _default_conn_sets(node.args)
+                    free_v = _collect_scope_info([ast.Return(value=node.body)], _fn_params(node.args))[2]
+                    sig, ret = _closure_sig(free_v), _audit_lambda_body(node, d_conn, d_der)
+                    if (existing := closure_by_node.get(id(node))) is None:
+                        cl = _LocalClosure(node, None, free_v, d_conn, d_der, sig, set(), set(), ret)
+                        closure_by_node[id(node)] = cl; local_closures.append(cl)
+                    else:
+                        existing.last_sig, existing.returns_conn = sig, existing.returns_conn or ret
                     return
                 if isinstance(node, ast.Subscript):
                     _walk(node.value, conditional=conditional); _walk(node.slice, conditional=conditional)
@@ -2200,6 +2449,11 @@ class _FactorFileAuditor:
                     func = node.func
                     while isinstance(func, ast.NamedExpr):
                         func = func.value
+                    if isinstance(func, ast.Name) and (called_cl := named_closures.get(func.id)) is not None:
+                        _converge_closures()
+                        _apply_outer_writes(called_cl.outer_conn, called_cl.outer_der)
+                        if called_cl.returns_conn:
+                            conn_derived.add(func.id); callables.pop(func.id, None)
                     if isinstance(func, ast.Attribute) and func.attr == "get" and isinstance(func.value, ast.Name) and func.value.id in aliases and node.args:
                         self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {func.value.id}.get(...)")
                     handled, skip_call, eff_name, b_attr, target = False, False, None, None, None
@@ -2318,7 +2572,10 @@ class _FactorFileAuditor:
                             _track_binding(ast.Name(id=c.pattern.name, ctx=ast.Store()), stmt.subject)
                         else:
                             for mn in _iter_match_names(c.pattern):
-                                connections.discard(mn); instances.pop(mn, None); callables.pop(mn, None); _set_conn_derived(mn, subj_has_conn)
+                                connections.discard(mn); instances.pop(mn, None); callables.pop(mn, None); named_closures.pop(mn, None)
+                                _set_conn_derived(mn, subj_has_conn)
+                                if subj_has_conn:
+                                    _mark_outer_der(mn)
                         if c.guard is not None:
                             _audit_expr(c.guard)
                         _audit_stmts(c.body)
@@ -2327,20 +2584,12 @@ class _FactorFileAuditor:
                 elif isinstance(stmt, _METHOD):
                     for expr in (*stmt.decorator_list, *stmt.args.defaults, *(d for d in stmt.args.kw_defaults if d is not None)):
                         _audit_expr(expr)
-                    ipos = [*stmt.args.posonlyargs, *stmt.args.args]
-                    iparams = {a.arg for a in (*ipos, *stmt.args.kwonlyargs)} | {a.arg for a in (stmt.args.vararg, stmt.args.kwarg) if a}
-                    c_conn, c_der = connections - iparams, conn_derived - iparams
-                    for arg, dflt in (*zip(ipos[len(ipos) - len(stmt.args.defaults) :], stmt.args.defaults), *zip(stmt.args.kwonlyargs, stmt.args.kw_defaults)):
-                        if dflt is not None:
-                            (c_conn if _is_conn(dflt) else c_der).add(arg.arg) if (_is_conn(dflt) or _has_conn(dflt)) else None
-                    child_ret, child_sa, child_sd = self._audit_body(
-                        stmt, consts, dyn, masks, aliases - iparams,
-                        init_state=(c_conn, {k: v for k, v in instances.items() if k not in iparams}, {k: v for k, v in callables.items() if k not in iparams}, c_der, set(self_conn_attrs), set(self_conn_derived)),
-                        init_assigned=set(assigned_cols),
-                    )
-                    self_conn_attrs.update(child_sa); self_conn_derived.update(child_sd)
-                    connections.discard(stmt.name); instances.pop(stmt.name, None); callables.pop(stmt.name, None)
-                    _set_conn_derived(stmt.name, child_ret)
+                    d_conn, d_der = _default_conn_sets(stmt.args)
+                    free_v = _collect_scope_info(stmt.body, _fn_params(stmt.args))[2]
+                    connections.discard(stmt.name); instances.pop(stmt.name, None); callables.pop(stmt.name, None); conn_derived.discard(stmt.name)
+                    cl = _LocalClosure(stmt, stmt.name, free_v, d_conn, d_der, _closure_sig(free_v), set(), set())
+                    closure_by_node[id(stmt)] = cl; local_closures.append(cl); named_closures[stmt.name] = cl
+                    _audit_def_closure(cl)
                 elif isinstance(stmt, ast.Return):
                     if stmt.value is not None:
                         _audit_expr(stmt.value)
@@ -2349,7 +2598,8 @@ class _FactorFileAuditor:
                     _audit_expr(stmt)
 
         _audit_stmts(fn.body)
-        return returns_conn, self_conn_attrs, self_conn_derived
+        _converge_closures()
+        return returns_conn, self_conn_attrs, self_conn_derived, outer_conn_writes, outer_der_writes
 
     def audit_tree(self, tree: ast.Module, path: Path, root: Path) -> bool:
         self.modules = _LocalModules(tree, path, root)
