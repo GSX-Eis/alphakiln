@@ -414,7 +414,13 @@ def remove_published_factor(
             raise ValueError(f"factor_id {fid!r} is not present in publish manifest {path}")
         removed_entry = current.approved_batches_by_id[fid]
         remaining = {k: v for k, v in current.approved_batches_by_id.items() if k != fid}
-        candidate = PublishManifest(remaining, current.last_known_good_approved_set)
+        lkg = current.last_known_good_approved_set
+        if lkg is None:
+            next_lkg = None
+        else:
+            stripped = {k: v for k, v in lkg.items() if k != fid}
+            next_lkg = None if (not stripped or stripped == remaining) else stripped
+        candidate = PublishManifest(remaining, next_lkg)
         return _commit_change(
             path, candidate, target_view=target_view, deprecated=_collect_deprecated({fid: removed_entry}, remaining),
             removed_fids=(fid,), duckdb_conn=duckdb_conn,
