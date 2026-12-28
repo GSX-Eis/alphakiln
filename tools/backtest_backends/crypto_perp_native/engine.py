@@ -381,16 +381,39 @@ class _CryptoPerpSimulation:
             if not spec_v:
                 missing_venue.append(cid)
             r = rules.resolve(cid, slot=slot, instrument_kind="linear_perp", product_root=getattr(sp, "product_root", None)) if rules is not None else None
-            qs = _fin(getattr(sp, "qty_step", None) or (r.qty_step if r else 1.0), f"{cid}.qty_step", pos=True)
+            raw_ls, raw_qs = getattr(sp, "lot_size", None), getattr(sp, "qty_step", None)
+            if raw_ls is not None and (isinstance(raw_ls, bool) or not isinstance(raw_ls, Integral) or int(raw_ls) < 1):
+                raise BacktestBackendError(f"{cid}.lot_size: invalid lot_size {raw_ls!r}")
+            if raw_qs is not None:
+                qs = _fin(raw_qs, f"{cid}.qty_step", pos=True)
+                if raw_ls is not None and to_decimal(qs) != Decimal(int(raw_ls)):
+                    raise BacktestBackendError(f"{cid}: conflicting qty_step ({qs}) and lot_size ({int(raw_ls)})")
+            elif raw_ls is not None:
+                qs = float(int(raw_ls))
+            else:
+                raw_r_qs = r.qty_step if r is not None else None
+                qs = _fin(1.0 if raw_r_qs is None else raw_r_qs, f"{cid}.qty_step", pos=True)
             imr = _fin(r.margin_rate if r is not None else cfg.default_margin_rate, f"{cid}.imr", pos=True)
             mmr = _fin((r.maintenance_margin_rate if r.maintenance_margin_rate is not None else r.margin_rate) if r is not None else cfg.default_maintenance_margin_rate, f"{cid}.mmr", pos=True)
             if mmr > imr or imr > 1.0:
                 raise BacktestBackendError(f"{cid}: invalid margin rates imr={imr}, mmr={mmr}")
+            raw_mult = getattr(sp, "multiplier", None)
+            if raw_mult is None:
+                raw_mult = getattr(sp, "contract_multiplier", None)
+            if raw_mult is None and r is not None:
+                raw_mult = r.point_value
+            raw_mq = getattr(sp, "min_qty", None)
+            if raw_mq is None and r is not None:
+                raw_mq = r.min_qty
+            raw_mn = getattr(sp, "min_notional", None)
+            if raw_mn is None and r is not None:
+                raw_mn = r.min_notional
             meta[cid] = {
                 "venue": spec_v or id_v,
-                "mult": _fin(getattr(sp, "multiplier", None) or getattr(sp, "contract_multiplier", None) or (r.point_value if r and r.point_value else 1.0), f"{cid}.mult", pos=True),
-                "qty_step": qs, "min_qty": _fin(getattr(sp, "min_qty", None) or (r.min_qty if r else qs), f"{cid}.min_qty", pos=True),
-                "min_notional": _fin(getattr(sp, "min_notional", 0.0) if sp is not None else (r.min_notional if r else 0.0), f"{cid}.min_notional", nonneg=True),
+                "mult": _fin(1.0 if raw_mult is None else raw_mult, f"{cid}.mult", pos=True),
+                "qty_step": qs,
+                "min_qty": _fin(qs if raw_mq is None else raw_mq, f"{cid}.min_qty", pos=True),
+                "min_notional": _fin(0.0 if raw_mn is None else raw_mn, f"{cid}.min_notional", nonneg=True),
                 "imr": imr, "mmr": mmr, "rule": r,
             }
         active_venues = sorted({m["venue"] for m in meta.values()})

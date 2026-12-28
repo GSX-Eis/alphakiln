@@ -21,6 +21,7 @@ import pandas as pd
 import numpy as np
 
 from .stability_analyzer import (
+    _selected_factor_index,
     compute_jaccard_stability,
     compute_weight_variability,
     identify_unstable_factors,
@@ -113,7 +114,7 @@ def run_multicollinearity_diagnostics(
         result['jaccard_mean'] = jaccard_mean
         result['jaccard_series'] = jaccard_series
         
-        if jaccard_mean < jaccard_threshold:
+        if not np.isfinite(jaccard_mean) or jaccard_mean < jaccard_threshold:
             issue = f"特征选择不稳定: 平均Jaccard={jaccard_mean:.3f} < {jaccard_threshold}"
             result['issues_found'].append(issue)
             result['diagnostics_passed'] = False
@@ -148,9 +149,9 @@ def run_multicollinearity_diagnostics(
         # ===================================================================
         logger.info("\n[3/4] 计算方差膨胀因子（VIF）...")
         
-        # 提取最后一个窗口的非零权重因子
+        # Extract finite non-zero weighted factors from the last window
         last_weights = lasso_weight_rows[-1]
-        selected_factors = last_weights[last_weights != 0].index.tolist()
+        selected_factors = _selected_factor_index(last_weights).tolist()
         
         if len(selected_factors) < 2:
             logger.info("选中因子少于2个，跳过VIF计算")
@@ -225,8 +226,8 @@ def _generate_recommendations(result: Dict[str, Any], config: dict) -> List[str]
     """根据诊断结果生成改进建议"""
     recommendations = []
     
-    # Jaccard低 -> 特征选择不稳定
-    if result['jaccard_mean'] < config.get('jaccard_threshold', 0.5):
+    # Low or non-finite Jaccard -> unstable feature selection
+    if not np.isfinite(result['jaccard_mean']) or result['jaccard_mean'] < config.get('jaccard_threshold', 0.5):
         recommendations.append(
             "使用Stability Selection或Randomized Lasso提升特征选择稳定性"
         )
@@ -281,12 +282,13 @@ def _save_diagnostic_report(result: Dict[str, Any], config: dict, logger: loggin
         rows = []
         
         # 1. Jaccard相似度
+        jaccard_threshold = config.get('multicollinearity_diagnostics', {}).get('jaccard_threshold', 0.5)
         rows.append({
             'metric_type': 'jaccard_stability',
             'metric_name': 'mean_jaccard',
             'value': result['jaccard_mean'],
-            'threshold': config.get('multicollinearity_diagnostics', {}).get('jaccard_threshold', 0.5),
-            'passed': result['jaccard_mean'] >= config.get('multicollinearity_diagnostics', {}).get('jaccard_threshold', 0.5)
+            'threshold': jaccard_threshold,
+            'passed': bool(np.isfinite(result['jaccard_mean']) and result['jaccard_mean'] >= jaccard_threshold)
         })
         
         # 2. VIF

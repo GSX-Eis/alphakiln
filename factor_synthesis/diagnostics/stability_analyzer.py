@@ -21,6 +21,12 @@ import numpy as np
 STABILITY_SWITCH_VERSION = "window_count_v2"
 
 
+def _selected_factor_index(weights: pd.Series) -> pd.Index:
+    """Return index labels whose numeric weights are finite and non-zero."""
+    vals = pd.to_numeric(weights, errors="coerce").to_numpy(dtype=float, copy=False)
+    return weights.index[np.isfinite(vals) & (vals != 0.0)]
+
+
 def compute_jaccard_stability(
     weight_rows: List[pd.Series],
     logger: logging.Logger
@@ -54,7 +60,7 @@ def compute_jaccard_stability(
     
     # 提取每个窗口的选中因子集合
     for i, weights in enumerate(weight_rows):
-        selected = set(weights[weights != 0].index)
+        selected = set(_selected_factor_index(weights))
         selected_sets.append(selected)
         logger.debug(f"窗口{i}: 选中{len(selected)}个因子")
     

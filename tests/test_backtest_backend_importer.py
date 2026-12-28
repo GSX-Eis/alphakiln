@@ -1346,6 +1346,41 @@ def test_importer_keeps_thresholds_and_rejects_conflicting_steps():
         _validate_contract_specs(["SYN"], {"SYN": spec})
 
 
+@pytest.mark.parametrize("bad_qs", [0.0, -1.0, float("nan"), float("inf"), False])
+def test_nere3549_contract_spec_invalid_qty_step_clears_lot_size_sentinel(bad_qs):
+    """NERE-3549 (#9): invalid qty_step leaves lot_size as None instead of leaking _SPEC_UNSET."""
+    from tools.backtest_backends._contract_specs import _SPEC_UNSET, ContractSpecRecord
+
+    rec = ContractSpecRecord("BTCUSDT.BINANCE", multiplier=1.0, qty_step=bad_qs)
+    assert rec.lot_size is None and rec.lot_size is not _SPEC_UNSET
+
+
+@pytest.mark.parametrize("bad_mult", [0.0, -5.0, float("inf"), float("-inf"), float("nan")])
+def test_nere3549_load_contract_specs_rejects_invalid_db_point_value(bad_mult):
+    """NERE-3549 (#9): load_contract_specs fails closed on non-positive or non-finite DB point_value."""
+    from tools.backtest_backends.importer import ContractSpecConflictError, load_contract_specs
+
+    with duckdb.connect(":memory:") as conn:
+        conn.execute("CREATE TABLE instrument_metadata (instrument_id VARCHAR, point_value DOUBLE)")
+        conn.execute("INSERT INTO instrument_metadata VALUES ('BTCUSDT.BINANCE', ?)", [bad_mult])
+        with pytest.raises(ContractSpecConflictError) as exc_info:
+            load_contract_specs(["BTCUSDT.BINANCE"], conn=conn)
+        assert exc_info.value.kind == "multiplier"
+
+
+@pytest.mark.parametrize("bad_mult", [0.0, -5.0, False, True, float("inf"), float("nan")])
+def test_nere3549_load_contract_specs_rejects_invalid_slot_multiplier(bad_mult):
+    """NERE-3549 (#9): load_contract_specs fails closed on non-positive/non-finite/bool slot contract_multiplier."""
+    from tools.backtest_backends.importer import ContractSpecConflictError, load_contract_specs
+
+    slot = SimpleNamespace(
+        universe=SimpleNamespace(instrument_spec=lambda _cid: SimpleNamespace(contract_multiplier=bad_mult))
+    )
+    with pytest.raises(ContractSpecConflictError) as exc_info:
+        load_contract_specs(["BTCUSDT.BINANCE"], slot=slot)
+    assert exc_info.value.kind == "multiplier"
+
+
 def _build_utc247_env(tmp_path: Path, *, init_cap: float = 1_000.0) -> dict[str, Any]:
     """Synthetic 24/7 UTC_24X7 1h environment across 2026-01-01 and 2026-01-02."""
     tmp_path.mkdir(parents=True, exist_ok=True)
