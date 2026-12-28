@@ -70,7 +70,9 @@ def market_db_sidecar_path(db_path: str | Path) -> Path:
     return path.with_name(f"{path.name}.market_profile.json")
 
 
-def _connect_existing(path: Path, *, read_only: bool = True) -> duckdb.DuckDBPyConnection:
+def _connect_existing(
+    path: Path, *, read_only: bool = True, alias_path: Path | None = None,
+) -> duckdb.DuckDBPyConnection:
     if not path.is_file():
         raise MarketDbProfileError(
             MARKET_DB_PROFILE_MISSING,
@@ -79,7 +81,7 @@ def _connect_existing(path: Path, *, read_only: bool = True) -> duckdb.DuckDBPyC
     try:
         check_side_channel_db_guard()
         _reject_sqlite_file(path)
-        return _open_duckdb(str(path), read_only=read_only)
+        return _open_duckdb(str(path), read_only=read_only, _alias_path=alias_path)
     except (duckdb.Error, ValueError) as exc:
         raise MarketDbProfileError(MARKET_DB_PROFILE_INVALID, f"Cannot open market database {path}: {exc}") from exc
 

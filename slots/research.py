@@ -47,7 +47,7 @@ def open_research_slot(
 
     with ExitStack() as stack:
         if connection is None:
-            connection, profile, _ = stack.enter_context(open_market_db(path))
+            connection, profile, _ = stack.enter_context(open_market_db(db_id))
         else:
             catalog_path = connection.execute(
                 "SELECT path FROM duckdb_databases() WHERE database_name = current_database()"

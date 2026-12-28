@@ -15,9 +15,7 @@ from numbers import Integral, Real
 import os
 from pathlib import Path
 import stat
-import threading
 from typing import Any, Protocol, runtime_checkable
-import weakref
 import numpy as np
 import pandas as pd
 
@@ -38,11 +36,6 @@ _ACTIVE_ASHARE_PROBE_IDS = _ACTIVE_CAUSAL_PROBE_IDS
 _UNFILTERED_FACTOR_POOL_SCOPE_IDS: ContextVar[frozenset[int]] = ContextVar(
     "_unfiltered_factor_pool_scope_ids", default=frozenset(),
 )
-_BOUND_RO_LOCK = threading.RLock()
-_BOUND_RO_CATALOG_STATS: weakref.WeakKeyDictionary[
-    Any, dict[str, tuple[Path, tuple[int, int, int, int, int]]]
-] = weakref.WeakKeyDictionary()
-_BOUND_RO_STORAGE_DIGESTS: weakref.WeakKeyDictionary[Any, dict[str, str]] = weakref.WeakKeyDictionary()
 
 
 @runtime_checkable
@@ -422,52 +415,24 @@ def _resolve_scope_calendar_hash(factor: Any, slot: Any) -> str | None:
     return slot_ch if (isinstance(slot_ch, str) and sess_ch is None and attr_ch is None) else _canonical_json_sha256({"slot": slot_ch, "session": sess_ch, "attr": attr_ch})
 
 
-def _catalog_storage_digest(conn_obj: Any, catalog_name: str) -> str | None:
-    """Compute a deterministic in-connection storage metadata digest for a read-only catalog."""
-    import duckdb
-    from utils.data_store import quote, trusted_framework_db_read, unwrap_guarded_connection
-    from utils.file_lock import fetcher_lock
-
-    raw_conn = unwrap_guarded_connection(conn_obj)
-    with _BOUND_RO_LOCK:
+def _symlink_chain_has_wal(start_path: Path, *, max_hops: int = 40) -> bool:
+    """Return True if any hop along start_path's symlink chain has a sibling .wal or cannot be traversed."""
+    cur = start_path
+    seen: set[Path] = set()
+    for _ in range(max_hops):
+        if os.path.lexists(f"{cur}.wal"):
+            return True
+        if cur in seen:
+            return True
+        seen.add(cur)
         try:
-            cached = _BOUND_RO_STORAGE_DIGESTS.get(raw_conn, {}).get(catalog_name)
-        except TypeError:
-            cached = None
-    if cached is not None:
-        return cached
-    try:
-        with trusted_framework_db_read(), fetcher_lock(conn_obj):
-            tables = conn_obj.execute(
-                "SELECT schema_name, table_name, estimated_size, sql "
-                "FROM duckdb_tables() WHERE database_name = ? AND NOT internal "
-                "ORDER BY schema_name, table_name",
-                [catalog_name],
-            ).fetchall()
-            entries: list[list[Any]] = []
-            for sch, tbl, est_size, ddl in tables:
-                fq = f"{quote(catalog_name)}.{quote(str(sch))}.{quote(str(tbl))}"
-                st_row = conn_obj.execute(
-                    "SELECT count(*), coalesce(sum(block_id), 0), coalesce(sum(block_offset), 0), "
-                    "coalesce(sum(count), 0), "
-                    "coalesce(bit_xor(hash(row_group_id, column_id, segment_id, block_id, block_offset, count, stats)), 0) "
-                    "FROM pragma_storage_info(?)",
-                    [fq],
-                ).fetchone()
-                if st_row is None or len(st_row) != 5:
-                    return None
-                entries.append([
-                    str(sch), str(tbl), int(est_size or 0), str(ddl or ""), [int(v) for v in st_row],
-                ])
-    except (duckdb.Error, TypeError, ValueError, RuntimeError, OSError):
-        return None
-    digest = _canonical_json_sha256(entries)
-    with _BOUND_RO_LOCK:
-        try:
-            _BOUND_RO_STORAGE_DIGESTS.setdefault(raw_conn, {})[catalog_name] = digest
-        except TypeError:
-            pass
-    return digest
+            if not cur.is_symlink():
+                return False
+            target = Path(os.readlink(cur))
+        except OSError:
+            return True
+        cur = target if target.is_absolute() else (cur.parent / target)
+    return True
 
 
 def _readonly_profile_catalog_token(
@@ -475,20 +440,18 @@ def _readonly_profile_catalog_token(
     catalog_name: str,
     db_path: Any,
     readonly: Any,
-    *,
-    path_hints: tuple[Any, ...] = (),
 ) -> str | None:
-    """Derive a fail-closed revision token for a read-only disk catalog with embedded market_db_profile."""
+    """Derive a fail-closed revision token for a controlled read-only catalog with embedded market_db_profile."""
     import duckdb
-    from utils.data_store import (
-        get_opened_duckdb_initial_stat,
-        get_opened_duckdb_path,
-        trusted_framework_db_read,
-        unwrap_guarded_connection,
-    )
+    from utils.data_store import get_opened_duckdb_pin, trusted_framework_db_read
     from utils.file_lock import fetcher_lock
     from utils.market_db.errors import MarketDbProfileError
     from utils.market_db.storage import _profile_table
+
+    pin = get_opened_duckdb_pin(conn_obj)
+    if pin is None:
+        return None
+    pin_raw_path, pin_resolved_path, pin_sig = pin
 
     if readonly is not True or not isinstance(db_path, str):
         return None
@@ -498,39 +461,17 @@ def _readonly_profile_catalog_token(
     orig_path = Path(raw_path_str)
     try:
         resolved_path = orig_path.resolve(strict=True)
+        if resolved_path != pin_resolved_path or pin_raw_path.resolve(strict=True) != resolved_path:
+            return None
     except OSError:
         return None
-
-    opened_raw = get_opened_duckdb_path(conn_obj)
-    all_hints = (opened_raw, *path_hints) if opened_raw is not None else path_hints
 
     def _has_wal() -> bool:
         if os.path.lexists(f"{resolved_path}.wal"):
             return True
         if str(orig_path) != str(resolved_path) and os.path.lexists(f"{orig_path}.wal"):
             return True
-        for hint in all_hints:
-            if isinstance(hint, (str, Path)) and str(hint).strip():
-                hp = Path(hint)
-                try:
-                    if hp.resolve(strict=True) == resolved_path and os.path.lexists(f"{hp}.wal"):
-                        return True
-                except OSError:
-                    continue
-        try:
-            with os.scandir(resolved_path.parent) as it:
-                for entry in it:
-                    if not entry.name.endswith(".wal"):
-                        continue
-                    cand = Path(entry.path[:-4])
-                    try:
-                        if cand.resolve(strict=True) == resolved_path:
-                            return True
-                    except OSError:
-                        continue
-        except OSError:
-            return True
-        return False
+        return _symlink_chain_has_wal(pin_raw_path)
 
     if _has_wal():
         return None
@@ -554,42 +495,21 @@ def _readonly_profile_catalog_token(
         with resolved_path.open("rb") as handle:
             fd = handle.fileno()
             before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode) or before.st_size <= 0:
+            if not stat.S_ISREG(before.st_mode) or before.st_size <= 0 or _stat_sig(before) != pin_sig:
                 return None
             head_sha256 = hashlib.sha256(handle.read(65536)).hexdigest()
             handle.seek(max(0, before.st_size - 65536))
             tail_sha256 = hashlib.sha256(handle.read(65536)).hexdigest()
-            before_sig = _stat_sig(before)
-            if before_sig != _stat_sig(os.fstat(fd)) or before_sig != _stat_sig(resolved_path.stat()):
+            if _stat_sig(os.fstat(fd)) != pin_sig or _stat_sig(resolved_path.stat()) != pin_sig:
                 return None
-            if orig_path.resolve(strict=True) != resolved_path or _has_wal():
+            if (
+                pin_raw_path.resolve(strict=True) != resolved_path
+                or orig_path.resolve(strict=True) != resolved_path
+                or _has_wal()
+            ):
                 return None
     except OSError:
         return None
-
-    init_pin = get_opened_duckdb_initial_stat(conn_obj)
-    if init_pin is not None and init_pin[0] == resolved_path and init_pin[1] != before_sig:
-        return None
-
-    raw_conn = unwrap_guarded_connection(conn_obj)
-    with _BOUND_RO_LOCK:
-        try:
-            bound = _BOUND_RO_CATALOG_STATS.get(raw_conn, {}).get(catalog_name)
-        except TypeError:
-            bound = None
-    if bound is not None and (bound[0] != resolved_path or bound[1] != before_sig):
-        return None
-
-    storage_sha256 = _catalog_storage_digest(conn_obj, catalog_name)
-    if storage_sha256 is None:
-        return None
-
-    if bound is None:
-        with _BOUND_RO_LOCK:
-            try:
-                _BOUND_RO_CATALOG_STATS.setdefault(raw_conn, {})[catalog_name] = (resolved_path, before_sig)
-            except TypeError:
-                pass
 
     payload = {
         "db_id": profile.db_id,
@@ -602,13 +522,12 @@ def _readonly_profile_catalog_token(
         "st_ctime_ns": before.st_ctime_ns,
         "head_sha256": head_sha256,
         "tail_sha256": tail_sha256,
-        "catalog_storage_sha256": storage_sha256,
     }
     return f"readonly_profile_v1:{_canonical_json_sha256(payload)}"
 
 
 def _resolve_catalog_revisions(
-    rev: Any, *, pq: bool = False, conn_obj: Any = None, path_hints: tuple[Any, ...] = (),
+    rev: Any, *, pq: bool = False, conn_obj: Any = None,
 ) -> tuple[tuple[Any, ...], ...] | None:
     """Validate connection_revision entries; fall back to readonly_profile_v1 only when all checks pass."""
     if pq and rev == (("memory", None, None),):
@@ -649,7 +568,7 @@ def _resolve_catalog_revisions(
         if isinstance(entry_path, str) and entry_path.strip() == ":memory:":
             return None
         db_path, readonly = db_info[name]
-        token = _readonly_profile_catalog_token(conn_obj, name, db_path, readonly, path_hints=path_hints)
+        token = _readonly_profile_catalog_token(conn_obj, name, db_path, readonly)
         if token is None:
             return None
         resolved.append((name, entry_path, token))
@@ -664,31 +583,20 @@ def resolve_reliable_data_revision(
     from utils.data_store import trusted_framework_db_read
     from utils.market_db.identity import slot_market_db_identity
 
-    path_hints = tuple(
-        p for p in (
-            getattr(factor, "duckdb_path", None),
-            getattr(getattr(slot, "bar_feed", None), "duckdb_path", None),
-        )
-        if p is not None
-    )
-
     def _adapter_rev(adp: Any, conn_hint: Any) -> Any:
         raw = adp.cache_revision()
         if raw is None: return None
         adp_conn = conn_hint if conn_hint is not None else getattr(adp, "_conn", None)
-        hints = (*path_hints, getattr(adp, "duckdb_path", None))
         if getattr(adp, "parquet_dir", None):
             vc = (
-                _resolve_catalog_revisions(
-                    raw[0], pq=not getattr(adp, "duckdb_path", None), conn_obj=adp_conn, path_hints=hints,
-                )
+                _resolve_catalog_revisions(raw[0], pq=not getattr(adp, "duckdb_path", None), conn_obj=adp_conn)
                 if isinstance(raw, tuple) and len(raw) == 2
                 else None
             )
             if vc is None and callable(on_missing_revision) and isinstance(raw, tuple) and len(raw) == 2:
                 on_missing_revision(raw[0], adapter=adp, conn=adp_conn)
             return (vc, raw[1]) if (vc is not None and raw[1] is not None) else None
-        vc = _resolve_catalog_revisions(raw, conn_obj=adp_conn, path_hints=hints)
+        vc = _resolve_catalog_revisions(raw, conn_obj=adp_conn)
         if vc is None and callable(on_missing_revision):
             on_missing_revision(raw, adapter=adp, conn=adp_conn)
         return vc
@@ -697,7 +605,7 @@ def resolve_reliable_data_revision(
         try:
             with trusted_framework_db_read(): raw_conn_rev = connection_revision(conn_obj)
         except (TypeError, ValueError, RuntimeError, OSError): return None
-        vc = _resolve_catalog_revisions(raw_conn_rev, conn_obj=conn_obj, path_hints=path_hints)
+        vc = _resolve_catalog_revisions(raw_conn_rev, conn_obj=conn_obj)
         if vc is None and callable(on_missing_revision):
             on_missing_revision(raw_conn_rev, adapter=adp_hint, conn=conn_obj)
         return vc

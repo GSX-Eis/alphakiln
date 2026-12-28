@@ -3250,6 +3250,7 @@ def test_nere3551_unfiltered_scale_at_reentry(tmp_path: Path, monkeypatch: pytes
     from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
     from backtest_and_analysis.factor_loader import FactorLoader
     from fixtures.native_cn_equity_mini import INSTRUMENTS
+    from utils.market_db.bindings import open_market_db
 
     if use_cache:
         monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
@@ -3274,7 +3275,7 @@ def test_nere3551_unfiltered_scale_at_reentry(tmp_path: Path, monkeypatch: pytes
         conn.execute("UPDATE main.market_bars_1d SET close = close * 2")
     days, stocks = list(map(str, OPEN_DAYS)), list(INSTRUMENTS[:3])
     cdir = tmp_path / "gate_cache"
-    with _open_ro(db) as conn:
+    with open_market_db(db) as (conn, _, _):
         kw = dict(
             slot=build_cn_equity_bars(conn, frequency="1d"), stock_pool=stocks,
             data_frequency="1d", analysis_mode="cross_sectional", use_dynamic_pool=True,

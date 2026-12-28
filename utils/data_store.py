@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import threading
 import weakref
 from collections.abc import Iterator
@@ -50,55 +51,58 @@ def _check_hash_engine():
 
 
 _OPEN_CONN_LOCK = threading.RLock()
-_OPEN_CONN_RAW_PATHS: weakref.WeakKeyDictionary[Any, Path] = weakref.WeakKeyDictionary()
-_OPEN_CONN_INITIAL_STATS: weakref.WeakKeyDictionary[Any, tuple[Path, tuple[int, int, int, int, int]]] = (
-    weakref.WeakKeyDictionary()
-)
+_OPEN_CONN_PINS: weakref.WeakKeyDictionary[
+    Any, tuple[Path, Path, tuple[int, int, int, int, int]]
+] = weakref.WeakKeyDictionary()
+
+
+def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def _open_duckdb(*args, **kwargs):
     """Single internal DuckDB connection helper to satisfy DUCKDB_CONNECT_RATCHET."""
+    alias_path = kwargs.pop("_alias_path", None)
     raw_db = args[0] if args else kwargs.get("database")
-    raw_path_obj: Path | None = None
-    initial_stat: tuple[Path, tuple[int, int, int, int, int]] | None = None
-    if isinstance(raw_db, (str, Path)):
+    pre_pin: tuple[Path, Path, tuple[int, int, int, int, int]] | None = None
+    open_target: Path | None = None
+    if bool(kwargs.get("read_only", False)) is True and isinstance(raw_db, (str, Path)):
         text = str(raw_db).strip()
         if text and text != ":memory:":
-            raw_path_obj = Path(text)
+            raw_path = Path(alias_path).expanduser() if alias_path is not None else Path(text).expanduser()
+            open_target = Path(text).expanduser()
             try:
-                res = raw_path_obj.resolve(strict=True)
-                st = res.stat()
-                initial_stat = (res, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+                before_res = raw_path.resolve(strict=True)
+                if open_target.resolve(strict=True) == before_res:
+                    st = before_res.stat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        pre_pin = (raw_path, before_res, _stat_sig(st))
             except OSError:
-                initial_stat = None
+                pre_pin = None
     conn = duckdb.connect(*args, **kwargs)
-    if raw_path_obj is not None:
-        with _OPEN_CONN_LOCK:
-            try:
-                _OPEN_CONN_RAW_PATHS[conn] = raw_path_obj
-                if initial_stat is not None:
-                    _OPEN_CONN_INITIAL_STATS[conn] = initial_stat
-            except TypeError:
-                pass
+    if pre_pin is not None and open_target is not None:
+        raw_path, before_res, before_sig = pre_pin
+        try:
+            after_res = raw_path.resolve(strict=True)
+            if after_res == before_res and open_target.resolve(strict=True) == after_res:
+                after_st = after_res.stat()
+                if stat.S_ISREG(after_st.st_mode) and after_st.st_size > 0 and _stat_sig(after_st) == before_sig:
+                    with _OPEN_CONN_LOCK:
+                        try:
+                            _OPEN_CONN_PINS[conn] = pre_pin
+                        except TypeError:
+                            pass
+        except OSError:
+            pass
     return conn
 
 
-def get_opened_duckdb_path(conn: Any) -> Path | None:
-    """Return the raw path passed to _open_duckdb for conn, if tracked."""
+def get_opened_duckdb_pin(conn: Any) -> tuple[Path, Path, tuple[int, int, int, int, int]] | None:
+    """Return (raw_path, resolved_path, stat_sig) atomically pinned when _open_duckdb opened conn read-only."""
     raw = unwrap_guarded_connection(conn)
     with _OPEN_CONN_LOCK:
         try:
-            return _OPEN_CONN_RAW_PATHS.get(raw)
-        except TypeError:
-            return None
-
-
-def get_opened_duckdb_initial_stat(conn: Any) -> tuple[Path, tuple[int, int, int, int, int]] | None:
-    """Return the resolved path and stat tuple recorded when _open_duckdb opened conn."""
-    raw = unwrap_guarded_connection(conn)
-    with _OPEN_CONN_LOCK:
-        try:
-            return _OPEN_CONN_INITIAL_STATS.get(raw)
+            return _OPEN_CONN_PINS.get(raw)
         except TypeError:
             return None
 
