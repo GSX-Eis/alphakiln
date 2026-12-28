@@ -2204,7 +2204,21 @@ def _nere3541_g3_env_mod(tmp_path_factory: pytest.TempPathFactory):
         g_trim = verify_factor_causality(f_trim, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir_trim, use_cache=True)
         assert g_trim.ok and g_trim.cache_hit is False
         cf_trim, = (cdir_trim / "causal_gate_v2").glob("*.json")
-    return db_path, days, insts, cls, base_pools, cf_full, cf_trim
+
+    import shutil
+    rev_db = root / "g3_revision.duckdb"
+    cdir_rev = root / "cache_rev"
+    shutil.copy2(db_path, rev_db)
+    with duckdb.connect(str(rev_db), read_only=True) as conn_rev:
+        f_rev = cls(
+            None, "g3_base", days[0], days[-2], stock_pool=insts,
+            slot=build_cn_equity_bars(conn_rev, frequency="1d"), data_frequency="1d",
+            analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period=base_pools, dynamic_pool_mode="factor",
+        )
+        g_rev = verify_factor_causality(f_rev, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir_rev, use_cache=True)
+        assert g_rev.ok and g_rev.cache_hit is False
+    return db_path, days, insts, cls, base_pools, cf_full, cf_trim, rev_db, cdir_rev
 
 
 def test_nere3541_g3_scope_cache_hit_restores_scope_and_unlocks_one_pass(
@@ -2215,7 +2229,7 @@ def test_nere3541_g3_scope_cache_hit_restores_scope_and_unlocks_one_pass(
     from slots.cn_equity_bars import build_cn_equity_bars
     from utils.factor_core.slot_execution_mode import build_causal_gate_scope
 
-    db_path, days, insts, cls, pools, cf_full, _ = _nere3541_g3_env_mod
+    db_path, days, insts, cls, pools, cf_full, _, _, _ = _nere3541_g3_env_mod
     cdir = tmp_path / "gate_cache"
     (cdir / "causal_gate_v2").mkdir(parents=True)
     shutil.copy2(cf_full, cdir / "causal_gate_v2" / cf_full.name)
@@ -2257,7 +2271,7 @@ def test_nere3541_g3_scope_cache_hit_restores_scope_and_unlocks_one_pass(
     [
         "start_date", "end_date", "calendar_hash", "data_revision", "dynamic_pool_mode", "stock_pools_hash",
         "tamper_missing_scope_field", "tamper_null_scope", "tamper_missing_one_scope_key",
-        "tamper_extra_scope_key", "tamper_mutated_scope_value",
+        "tamper_extra_scope_key", "tamper_mutated_scope_value", "tamper_duplicate_scope_key",
     ],
 )
 def test_nere3541_g3_scope_key_drift_and_payload_tamper_fail_closed(
@@ -2269,34 +2283,58 @@ def test_nere3541_g3_scope_key_drift_and_payload_tamper_fail_closed(
     from utils.data_revision import advance_revision
     from utils.factor_core.slot_execution_mode import build_causal_gate_scope
 
-    base_db, days, insts, cls, base_pools, _, cf_trim = _nere3541_g3_env_mod
+    base_db, days, insts, cls, base_pools, _, cf_trim, rev_db, cdir_rev = _nere3541_g3_env_mod
+    cold_runs = _track_cold_gates(monkeypatch)
+
+    if perturbation == "data_revision":
+        # Same DB path: verify warm hit first, then bump generation only and confirm only data_revision drifts.
+        def _verify_same_db():
+            with duckdb.connect(str(rev_db), read_only=True) as conn_r:
+                fac = cls(
+                    None, "g3_base", days[0], days[-2], stock_pool=insts,
+                    slot=build_cn_equity_bars(conn_r, frequency="1d"), data_frequency="1d",
+                    analysis_mode="cross_sectional", use_dynamic_pool=True,
+                    stock_pools_by_period=base_pools, dynamic_pool_mode="factor",
+                )
+                res = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir_rev, use_cache=True)
+                return res, dict(fac._causal_gate_scope), build_causal_gate_scope(fac)
+
+        warm, before_scope, _ = _verify_same_db()
+        assert warm.ok and warm.cache_hit is True and cold_runs[0] == 0
+        with duckdb.connect(str(rev_db)) as rw_conn:
+            advance_revision(rw_conn)
+        cold, after_scope, expected_after = _verify_same_db()
+        assert cold.ok and cold.cache_hit is False and cold_runs[0] == 1
+        assert after_scope == expected_after
+        assert {k for k in before_scope if before_scope[k] != after_scope[k]} == {"data_revision"}
+        return
+
     cdir = tmp_path / "gate_cache"
     (cdir / "causal_gate_v2").mkdir(parents=True)
     cache_file = cdir / "causal_gate_v2" / cf_trim.name
     shutil.copy2(cf_trim, cache_file)
-    cold_runs = _track_cold_gates(monkeypatch)
 
-    db_path = base_db
     if perturbation.startswith("tamper_"):
         pl = json.loads(cache_file.read_text(encoding="utf-8"))
-        if perturbation == "tamper_missing_scope_field":
-            del pl["causal_gate_scope"]
-        elif perturbation == "tamper_null_scope":
-            pl["causal_gate_scope"] = None
-        elif perturbation == "tamper_missing_one_scope_key":
-            del pl["causal_gate_scope"]["data_revision"]
-        elif perturbation == "tamper_extra_scope_key":
-            pl["causal_gate_scope"]["rogue"] = "1"
-        elif perturbation == "tamper_mutated_scope_value":
-            pl["causal_gate_scope"]["end_date"] = days[-1]
-        cache_file.write_text(json.dumps(pl), encoding="utf-8")
-    elif perturbation == "data_revision":
-        db_path = tmp_path / "g3_rev.duckdb"
-        shutil.copy2(base_db, db_path)
-        with duckdb.connect(str(db_path)) as rw_conn:
-            advance_revision(rw_conn)
+        if perturbation == "tamper_duplicate_scope_key":
+            raw = json.dumps(pl)
+            duplicate = raw.replace('"causal_gate_scope": {', '"causal_gate_scope": {"data_revision": "stale", ', 1)
+            assert duplicate != raw and json.loads(duplicate) == pl
+            cache_file.write_text(duplicate, encoding="utf-8")
+        else:
+            if perturbation == "tamper_missing_scope_field":
+                del pl["causal_gate_scope"]
+            elif perturbation == "tamper_null_scope":
+                pl["causal_gate_scope"] = None
+            elif perturbation == "tamper_missing_one_scope_key":
+                del pl["causal_gate_scope"]["data_revision"]
+            elif perturbation == "tamper_extra_scope_key":
+                pl["causal_gate_scope"]["rogue"] = "1"
+            elif perturbation == "tamper_mutated_scope_value":
+                pl["causal_gate_scope"]["end_date"] = days[-1]
+            cache_file.write_text(json.dumps(pl), encoding="utf-8")
 
-    with duckdb.connect(str(db_path), read_only=True) as conn:
+    with duckdb.connect(str(base_db), read_only=True) as conn:
         slot2 = build_cn_equity_bars(conn, frequency="1d")
         start_s = days[1] if perturbation == "start_date" else days[0]
         end_s = days[-1] if perturbation == "end_date" else days[-2]

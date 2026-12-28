@@ -909,6 +909,15 @@ def _validate_cached_scope(
     return dict(stored_scope)
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key in causal gate cache: {key!r}")
+        obj[key] = val
+    return obj
+
+
 def load_causal_gate_cache(
     cache_dir: str | Path, cache_key: str, *, validate_evidence_fn: Callable[[Mapping[str, Any]], None],
     result_cls: type, started: float, require_prepared_chunks: bool = False,
@@ -918,7 +927,7 @@ def load_causal_gate_cache(
     if not (target := Path(cache_dir) / _CACHE_SUBDIR / f"{cache_key}.json").is_file():
         return None
     try:
-        pl = json.loads(target.read_text(encoding="utf-8"))
+        pl = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
         fields = set(result_cls.__dataclass_fields__)
         g = pl.get("gate_result") if isinstance(pl, dict) else None
         if (not isinstance(pl, dict) or set(pl.keys()) != _PAYLOAD_KEYS or pl.get("cache_schema") != _CACHE_SCHEMA

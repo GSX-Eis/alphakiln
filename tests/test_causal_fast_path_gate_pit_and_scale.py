@@ -2869,11 +2869,23 @@ def test_nere3541_g2_seven_probes_zero_degradation_parity(
         cls = type(f"_G2_{scenario}", (FactorBase,), {"CAUSAL_VECTORIZED": True, "calculate_factor": _calc})
         return cls(None, f"g2_{scenario}", days[0], days[-1], **kw)
 
-    with duckdb.connect(str(db_path), read_only=True) as conn:
-        fast_res = verify_factor_causality(_build_factor(conn), n_truncations=2, n_pit_samples=2, seed=11, use_cache=False)
-        monkeypatch.setattr(cg, "_keys_equal_aligned", lambda a, b, k: (False, None, None))
-        ref_res = verify_factor_causality(_build_factor(conn), n_truncations=2, n_pit_samples=2, seed=11, use_cache=False)
+    compared: list[tuple[str, str]] = []
+    compare_orig = cg._compare_long_values
 
+    def _trace_compare(*args, **kwargs):
+        compared.append((kwargs["check_type"], kwargs["cutoff_label"]))
+        return compare_orig(*args, **kwargs)
+
+    monkeypatch.setattr(cg, "_compare_long_values", _trace_compare)
+    run_kw = dict(n_truncations=2, n_pit_samples=2, seed=11, use_cache=False)
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        fast_res = verify_factor_causality(_build_factor(conn), **run_kw)
+        fast_compared = compared.copy()
+        compared.clear()
+        monkeypatch.setattr(cg, "_keys_equal_aligned", lambda a, b, k: (False, None, None))
+        ref_res = verify_factor_causality(_build_factor(conn), **run_kw)
+
+    assert fast_compared == compared
     assert fast_res.semantic_summary() == ref_res.semantic_summary()
     assert fast_res.checks_performed == ref_res.checks_performed
     assert fast_res.max_abs_diff == ref_res.max_abs_diff
@@ -2887,5 +2899,12 @@ def test_nere3541_g2_seven_probes_zero_degradation_parity(
         assert fast_res.ok and fast_res.price_scale_invariant is False
     elif scenario == "monthly_yyyy_mm_pool":
         assert fast_res.ok and fast_res.price_scale_invariant is True
+        assert {kind for kind, _ in fast_compared} == {
+            "random_time_truncation", "dynamic_pool_union_truncation",
+            "dynamic_pool_out_of_pool_isolation", "future_factor_probe",
+            "global_factor_scale_probe", "bfill_nan_probe", "price_scale_invariant_probe",
+        }
+    elif scenario == "bfill_leak":
+        assert not fast_res.ok and fast_res.failure_reason == "lookahead_bfill_nan_probe_mismatch"
     else:
         assert not fast_res.ok and fast_res.failure_reason is not None
