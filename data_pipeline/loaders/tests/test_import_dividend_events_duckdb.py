@@ -376,15 +376,35 @@ def test_dated_proposals_remain_separate_before_implementation(db, conn, second_
     second = dict(first, a_ex_dividend_date="2026-02-15", implementation_pub_date=second_implementation,
                   bonus_amount_rmb=15, source_record_id=101)
     load(db, first, second)
-    visible = read(conn, T1).frame
+    # Without distinct bonus_type or event_id, undisclosed future ex-dates cannot split same-day proposals (I1).
+    visible_res = read(conn, T1)
+    assert visible_res.history_coverage == "combined_stage_gap"
+    visible = visible_res.frame
     assert visible.a_ex_dividend_date.isna().all()
-    assert sorted(visible.bonus_amount_rmb) == [10, 15]
+    assert visible.bonus_amount_rmb.tolist() == ([15] if second_implementation == T2 else [10])
     pd.testing.assert_frame_equal(read(conn, T2).frame, visible, check_exact=True)
-    after = read(conn, T2 + timedelta(days=1)).frame
-    assert sorted(after.bonus_amount_rmb) == [10, 15]
-    assert after.a_ex_dividend_date.count() == (2 if second_implementation == T2 else 1)
     final = read(conn, second_implementation + timedelta(days=1)).frame
+    assert sorted(final.bonus_amount_rmb) == [10, 15]
     assert final.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+
+    # Explicit bonus_type separates same-board combined proposals causally before implementation.
+    typed_db = db.with_name(f"typed_{second_implementation.isoformat()}.duckdb")
+    load(typed_db, dict(first, bonus_type="中期分红"), dict(second, bonus_type="年度分红"))
+    with duckdb.connect(str(typed_db), read_only=True) as tcon:
+        tvis = read(tcon, T1).frame
+        assert tvis.a_ex_dividend_date.isna().all()
+        assert sorted(tvis.bonus_amount_rmb) == [10, 15]
+        tafter = read(tcon, T2 + timedelta(days=1)).frame
+        assert sorted(tafter.bonus_amount_rmb) == [10, 15]
+        assert tafter.a_ex_dividend_date.count() == (2 if second_implementation == T2 else 1)
+
+    # Explicit event_id also separates same-board combined proposals causally before implementation.
+    conn.execute("ALTER TABLE dividend_events_history ADD COLUMN event_id VARCHAR")
+    conn.execute("UPDATE dividend_events_history SET event_id = 'E1' WHERE source_record_id = 100")
+    conn.execute("UPDATE dividend_events_history SET event_id = 'E2' WHERE source_record_id = 101")
+    evis = read(conn, T1).frame
+    assert evis.a_ex_dividend_date.isna().all()
+    assert sorted(evis.bonus_amount_rmb) == [10, 15]
 
 
 @pytest.mark.parametrize("ex_date,amount", [("2026-02-15", 10), ("2026-01-20", 1e6)])
@@ -691,3 +711,234 @@ def test_nere3478_missing_anchor_is_not_a_match_with_multiple_open_plans(db, con
     )
     load(db, a, b, impl)
     assert read(conn, T2 + timedelta(days=1)).history_coverage == "ambiguous_event_link"
+
+
+def test_nere3501_standalone_board_plus_combined_impl_and_cancel_no_double_count(db, conn):
+    """CB-1 (Codex B1 / Gemini B1, I1): standalone board plan + combined impl/cancel stay in one slot."""
+    p = dict(
+        stock_code="000002.XSHE", report_date="2023-12-31", bonus_type="年度分红",
+        board_plan_pub_date="2024-03-20", bonus_ratio_rmb=1.0, bonus_amount_rmb=1.0,
+    )
+    i = dict(
+        p, shareholders_plan_pub_date="2024-04-10", implementation_pub_date="2024-05-15",
+        a_ex_dividend_date="2024-05-22", bonus_cancel_pub_date=None,
+        bonus_ratio_rmb=3.0, bonus_amount_rmb=3.0,
+    )
+    c = dict(i, bonus_cancel_pub_date="2024-05-25", bonus_ratio_rmb=0.0, bonus_amount_rmb=0.0)
+
+    load(db, p)
+    prefix_before_sh = read(conn, date(2024, 4, 10)).frame
+    assert prefix_before_sh.bonus_amount_rmb.tolist() == [1.0]
+
+    load(db, i, c)
+    # I1 prefix invariance before 2024-04-10 shareholders disclosure becomes visible.
+    pd.testing.assert_frame_equal(read(conn, date(2024, 4, 10)).frame, prefix_before_sh, check_exact=True)
+    # After 2024-04-10 combined shareholders stage, still 1 row (no orphan slot / 2x count).
+    mid = read(conn, date(2024, 4, 15)).frame
+    assert len(mid) == 1 and mid.bonus_amount_rmb.tolist() == [3.0]
+    assert read(conn, date(2024, 5, 16)).frame.bonus_amount_rmb.tolist() == [3.0]
+    assert read(conn, date(2024, 5, 26)).frame.bonus_amount_rmb.tolist() == [0.0]
+
+    # Gemini B1 equal-amount variant: prefix and full DB agree on 1 row / 3.0 at 2024-04-15 & 2024-05-16.
+    db2 = db.with_name("cb1_equal.duckdb")
+    p_eq = dict(p, bonus_ratio_rmb=3.0, bonus_amount_rmb=30000.0)
+    i_eq = dict(i, bonus_ratio_rmb=3.0, bonus_amount_rmb=30000.0)
+    load(db2, p_eq)
+    with duckdb.connect(str(db2)) as con2:
+        pref_mid = read(con2, date(2024, 4, 15)).frame
+        assert len(pref_mid) == 1 and float(pref_mid.bonus_ratio_rmb.sum()) == 3.0
+        load(db2, i_eq)
+        for asof in (date(2024, 4, 15), date(2024, 5, 16)):
+            df = read(con2, asof).frame
+            assert len(df) == 1 and float(df.bonus_ratio_rmb.sum()) == 3.0
+            assert float(df.bonus_amount_rmb.sum()) == 30000.0
+
+
+@pytest.mark.parametrize(
+    "plans,impls,asof,expected",
+    [
+        pytest.param(
+            [("2024-03-20", 1.0, 1), ("2024-03-21", 2.0, 2)],
+            [("2024-03-20", "2024-05-15", "2024-05-22", 3.0, 3),
+             ("2024-03-21", "2024-05-15", "2024-05-22", 4.0, 4)],
+            date(2024, 5, 17),
+            [3.0, 4.0],
+            id="codex-b2-same-impl-and-ex",
+        ),
+        pytest.param(
+            [("2024-03-01", 1.0, 1), ("2024-04-01", 3.0, 2)],
+            [("2024-03-01", "2024-05-01", "2024-06-03", 1.0, 3),
+             ("2024-04-01", "2024-05-02", "2024-06-03", 3.0, 4)],
+            date(2024, 5, 3),
+            [1.0, 3.0],
+            id="opus-b1-sequential-impl-same-ex",
+        ),
+    ],
+)
+def test_nere3501_same_ex_date_respects_distinct_board_anchors(db, conn, plans, impls, asof, expected):
+    """CB-2 (Codex B2 / Opus B1): same ex-date implementations match their own board anchor without overwriting."""
+    base = dict(
+        stock_code="SYNTH.XSHE", report_date="2023-12-31", bonus_type="年度分红",
+        implementation_pub_date=None, a_ex_dividend_date=None,
+    )
+    rows = [
+        dict(base, board_plan_pub_date=b, bonus_amount_rmb=amt, source_record_id=sid)
+        for b, amt, sid in plans
+    ] + [
+        dict(base, board_plan_pub_date=b, implementation_pub_date=imp,
+             a_ex_dividend_date=ex, bonus_amount_rmb=amt, source_record_id=sid)
+        for b, imp, ex, amt, sid in impls
+    ]
+    load(db, *rows)
+    res = read(conn, asof)
+    assert res.history_coverage == "recorded_versions"
+    assert res.frame.sort_values("board_plan_pub_date").bonus_amount_rmb.tolist() == expected
+
+
+def test_nere3501_future_undisclosed_ex_date_cannot_merge_visible_plans(db):
+    """CB-3 (Opus B2, I1): mutating an undisclosed future ex-date must not alter past proposal slots."""
+    frames = []
+    for day in (3, 4):
+        case_db = db.with_name(f"cb3_d{day}.duckdb")
+        rows = [
+            dict(
+                stock_code="SYNTH.XSHE", report_date="2023-12-31",
+                board_plan_pub_date="2024-03-01", implementation_pub_date="2024-05-01",
+                a_ex_dividend_date="2024-06-03", bonus_amount_rmb=1.0,
+            ),
+            dict(
+                stock_code="SYNTH.XSHE", report_date="2023-12-31",
+                board_plan_pub_date="2024-04-01", implementation_pub_date="2024-05-02",
+                a_ex_dividend_date=f"2024-06-0{day}", bonus_amount_rmb=3.0,
+            ),
+        ]
+        load(case_db, *rows)
+        with duckdb.connect(str(case_db), read_only=True) as con:
+            res = read(con, date(2024, 4, 2))
+            assert sorted(res.frame.bonus_amount_rmb.tolist()) == [1.0, 3.0]
+            frames.append(res.frame)
+    pd.testing.assert_frame_equal(frames[0], frames[1], check_exact=True)
+
+
+@pytest.mark.parametrize("case", ["sh_only_standalone", "sh_only_combined"])
+def test_nere3501_proposal_branch_flags_multi_open_ambiguity(db, conn, case):
+    """Gemini NB-1: undated proposal branch must propagate multi-open-plan ambiguity fail-visibly."""
+    base = dict(
+        EVENT, board_plan_pub_date=None, shareholders_plan_pub_date=None,
+        implementation_pub_date=None, a_ex_dividend_date=None, bonus_type=None,
+    )
+    r1 = dict(base, board_plan_pub_date=date(2024, 3, 10), bonus_amount_rmb=1.0, source_record_id=701)
+    r2 = dict(base, board_plan_pub_date=date(2024, 3, 20), bonus_amount_rmb=2.0, source_record_id=702)
+    if case == "sh_only_standalone":
+        r3 = dict(base, shareholders_plan_pub_date=date(2024, 4, 10), bonus_amount_rmb=2.0, source_record_id=703)
+    else:
+        r3 = dict(
+            base, shareholders_plan_pub_date=date(2024, 4, 10), implementation_pub_date=date(2024, 5, 15),
+            a_ex_dividend_date="2024-05-22", bonus_amount_rmb=2.0, source_record_id=713,
+        )
+    before_asof, after_asof = date(2024, 3, 21), date(2024, 4, 11)
+
+    load(db, r1, r2)
+    before = read(conn, before_asof)
+    assert before.history_coverage == "recorded_versions"
+    load(db, r3)
+    pd.testing.assert_frame_equal(read(conn, before_asof).frame, before.frame, check_exact=True)
+    after = read(conn, after_asof)
+    assert after.history_coverage == "ambiguous_event_link"
+
+
+def test_nere3501_same_board_future_ex_does_not_change_history(db):
+    """Gate 1 R1 P0 #1 (Option A / I1): same-board combined rows stay invariant to undisclosed future ex-date."""
+    p = dict(
+        EVENT, report_date="2023-12-31", bonus_type="年度分红",
+        board_plan_pub_date="2024-03-01", implementation_pub_date="2024-05-01",
+        a_ex_dividend_date="2024-06-03", bonus_amount_rmb=1.0,
+    )
+    frames = []
+    for day in (3, 4):
+        case_db = db.with_name(f"future_ex_{day}.duckdb")
+        q = dict(
+            p, implementation_pub_date="2024-05-02", source_record_id=101,
+            a_ex_dividend_date=f"2024-06-0{day}", bonus_amount_rmb=3.0,
+        )
+        load(case_db, p, q)
+        with duckdb.connect(str(case_db), read_only=True) as conn:
+            res = read(conn, date(2024, 4, 2))
+            assert res.frame.bonus_amount_rmb.tolist() == [1.0]
+            frames.append(res.frame)
+    pd.testing.assert_frame_equal(frames[0], frames[1], check_exact=True)
+
+
+@pytest.mark.parametrize("impl_ex", [None, "2024-05-22"], ids=["undated-impl", "dated-impl"])
+def test_nere3501_same_day_implementation_closes_proposal(db, conn, impl_ex):
+    """Gate 1 R1 P0 #2: same-day shareholders proposal is closed by same-day unanchored implementation."""
+    p = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=None,
+        shareholders_plan_pub_date="2024-04-10", implementation_pub_date=None,
+        a_ex_dividend_date=None, bonus_amount_rmb=1.0,
+    )
+    i = dict(
+        p, shareholders_plan_pub_date=None, implementation_pub_date="2024-04-10",
+        a_ex_dividend_date=impl_ex, bonus_amount_rmb=3.0, source_record_id=101,
+    )
+    load(db, p, i)
+    assert read(conn, date(2024, 4, 11)).frame.bonus_amount_rmb.tolist() == [3.0]
+
+
+def test_nere3501_shareholder_stage_matches_prefix_at_april_15(db, conn):
+    """Gate 1 R1 P1 #1 (I1): board+shareholders prefix at 04-15 is frame-equal after future impl/cancel."""
+    p = dict(
+        EVENT, report_date="2023-12-31", bonus_type="年度分红",
+        board_plan_pub_date="2024-03-20", shareholders_plan_pub_date=None,
+        implementation_pub_date=None, a_ex_dividend_date=None,
+    )
+    sh = dict(p, shareholders_plan_pub_date="2024-04-10", bonus_amount_rmb=3.0, source_record_id=101)
+    impl = dict(sh, implementation_pub_date="2024-05-15", a_ex_dividend_date="2024-05-22", source_record_id=102)
+    cancel = dict(impl, bonus_cancel_pub_date="2024-05-25", bonus_amount_rmb=0.0, source_record_id=103)
+    load(db, p, sh)
+    cutoff = date(2024, 4, 15)
+    before = read(conn, cutoff)
+    assert before.frame.bonus_amount_rmb.tolist() == [3.0]
+    load(db, impl, cancel)
+    after = read(conn, cutoff)
+    pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
+    assert before.history_coverage == after.history_coverage
+
+
+@pytest.mark.parametrize("cancel_both", [False, True], ids=["second-cancelled", "both-cancelled"])
+def test_nere3501_later_cancellation_does_not_hide_same_day_implementation(db, conn, cancel_both):
+    """Gate 1 R2 P0 (I1): future cancellation must not drop a same-day visible ex-date implementation."""
+    first = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=T2, bonus_amount_rmb=10)
+    second = dict(first, a_ex_dividend_date="2026-02-15", bonus_amount_rmb=15, source_record_id=101)
+    load(db, first, second)
+    cutoff = T2 + timedelta(days=1)
+    assert sorted(read(conn, cutoff).frame.bonus_amount_rmb) == [10, 15]
+
+    cancel_day = T2 + timedelta(days=2)
+    full_db = db.with_name(f"with_later_cancellation_{cancel_both}.duckdb")
+    row1 = dict(first, bonus_cancel_pub_date=cancel_day) if cancel_both else first
+    row2 = dict(second, bonus_cancel_pub_date=cancel_day)
+    load(full_db, row1, row2)
+    with duckdb.connect(str(full_db), read_only=True) as full:
+        visible = read(full, cutoff).frame
+        assert sorted(visible.bonus_amount_rmb) == [10, 15]
+        assert visible.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+        after_cancel = read(full, cancel_day + timedelta(days=1)).frame
+        assert after_cancel.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+        assert after_cancel.bonus_cancel_pub_date.notna().tolist() == [cancel_both, True]
+
+
+def test_nere3501_cancel_clock_preserves_previously_disclosed_proposal_ex_date(db, conn):
+    """Gate 1 R3 P0 (I1): future cancel clock must not mask an ex-date already disclosed on an impl-less proposal."""
+    proposal = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=None)
+    load(db, proposal)
+    before = read(conn, T1).frame.a_ex_dividend_date.dt.date.tolist()
+    assert before == [date(2026, 2, 1)]
+    full_db = db.with_name("same_proposal_with_later_cancel.duckdb")
+    load(full_db, dict(proposal, bonus_cancel_pub_date=T2))
+    with duckdb.connect(str(full_db), read_only=True) as full:
+        after = read(full, T1).frame.a_ex_dividend_date.dt.date.tolist()
+        assert after == before
+        cancelled = read(full, T2 + timedelta(days=1)).frame
+        assert cancelled.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1)]
+        assert cancelled.bonus_cancel_pub_date.dt.date.tolist() == [T2]
