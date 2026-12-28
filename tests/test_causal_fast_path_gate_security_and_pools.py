@@ -2533,3 +2533,231 @@ def test_counterfactual_refs_preserve_array_metadata() -> None:
     assert len(refs) == 2
     np.testing.assert_array_equal(augmented.attrs["instrument_metadata"][0]["custom"], [1, 2])
     np.testing.assert_array_equal(grid.attrs["instrument_metadata"][0]["custom"], [1, 2])
+
+
+def test_mask_bar_grid_out_of_pool_masks_all_non_meta_dtypes() -> None:
+    """NERE-3545 (#13a): mask_bar_grid_out_of_pool masks numeric, bool, datetime, categorical, and string columns."""
+    from utils.contracts.factor_bridge import mask_bar_grid_out_of_pool
+
+    grid = pd.DataFrame({
+        "timestamp_utc": pd.to_datetime(["2026-01-05T07:00:00Z", "2026-01-05T07:00:00Z"]),
+        "instrument_id": ["A", "B"],
+        "session_id": ["2026-01-05", "2026-01-05"],
+        "observed": [True, True],
+        "frequency": ["1d", "1d"],
+        "is_complete": [True, True],
+        "close": [10.0, 20.0],
+        "volume": [100, 200],
+        "paused": [False, True],
+        "source": ["synthetic", "synthetic"],
+        "data_version": pd.Series(["v1", "v1"], dtype="string"),
+        "cat_col": pd.Categorical(["x", "y"]),
+        "event_ts": pd.to_datetime(["2026-01-05T01:00:00Z", "2026-01-05T02:00:00Z"]),
+    })
+    grid.attrs["tag"] = "preserved"
+    out = mask_bar_grid_out_of_pool(grid, np.array([True, False]))
+    assert out.attrs == {"tag": "preserved"}
+    assert out.loc[0, "observed"] and not out.loc[1, "observed"]
+    assert out.loc[0, "is_complete"] and not out.loc[1, "is_complete"]
+    assert out.loc[0, "close"] == 10.0 and pd.isna(out.loc[1, "close"])
+    assert out.loc[0, "volume"] == 100.0 and pd.isna(out.loc[1, "volume"])
+    assert out.loc[0, "paused"] is np.bool_(False) or out.loc[0, "paused"] == False  # noqa: E712
+    assert pd.isna(out.loc[1, "paused"]) and int(out["paused"].sum()) == 0
+    assert out.loc[0, "source"] == "synthetic" and pd.isna(out.loc[1, "source"]) and int(out["source"].count()) == 1
+    assert out.loc[0, "data_version"] == "v1" and pd.isna(out.loc[1, "data_version"])
+    assert out.loc[0, "cat_col"] == "x" and pd.isna(out.loc[1, "cat_col"])
+    assert pd.notna(out.loc[0, "event_ts"]) and pd.isna(out.loc[1, "event_ts"])
+    assert out.loc[1, "instrument_id"] == "B" and out.loc[1, "session_id"] == "2026-01-05"
+
+
+@pytest.mark.parametrize("pool_mode, case", [
+    ("factor", "size_leak"),
+    ("raw", "size_leak"),
+    ("both", "size_leak"),
+    ("factor", "source_leak"),
+    ("factor", "pivot_clean"),
+    ("raw", "pivot_clean"),
+    ("both", "pivot_clean"),
+])
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_dynamic_pool_ghost_probe_rejects_size_and_non_numeric_leaks_ce13a(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], pool_mode: str, case: str, slot_kind: str,
+) -> None:
+    """NERE-3545 (#13a CE-13a · I1): reject .size() in factor/raw/both and source.count(), allow pivot().ffill()."""
+    from contextlib import closing
+
+    class SizeLeak(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            cnt = data.groupby("session_id")["instrument_id"].transform("size").astype(float)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=cnt)
+
+    class SourceCountLeak(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            cnt = data.groupby("session_id")["source"].transform("count").astype(float)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=cnt)
+
+    class PivotFfillClean(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            wide = data.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index().ffill()
+            return wide / wide.shift(1) - 1.0
+
+    cls = {"size_leak": SizeLeak, "source_leak": SourceCountLeak, "pivot_clean": PivotFfillClean}[case]
+    db, pit, raw = _native_bar_pool_mini_db
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+    pools = {"2026-01-05": [a, b, c], "2026-01-08": [c], "2026-01-09": [a, b, c]}
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        with closing(cls(
+            None, f"ce13a_{case}_{pool_mode}_{slot_kind}", "2026-01-05", "2026-01-13", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode=pool_mode,
+            analysis_mode="cross_sectional",
+        )) as factor:
+            gate = verify_factor_causality(factor, n_truncations=2, n_pit_samples=1, use_cache=False)
+            assert "dynamic_pool_out_of_pool_isolation" in gate.checks_performed
+            if case == "pivot_clean":
+                assert gate.ok and gate.causal_passed and gate.failure_reason is None
+            else:
+                assert (gate.ok, gate.causal_passed, gate.failure_reason) == (
+                    False, False, "out_of_pool_section_contamination",
+                )
+
+
+def test_dynamic_pool_isolation_rejects_paused_sum_leak_ce13a(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3545 (#13a CE-13a · I1): bar-grid factor leaking out-of-pool boolean paused.sum() is rejected."""
+    from contextlib import closing
+    from utils.factor_core import bar_bridge
+
+    db, _, raw = _native_bar_pool_mini_db
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+    pools = {"2026-01-05": [a, b, c], "2026-01-08": [c], "2026-01-09": [a, b, c]}
+    orig_read = bar_bridge._read_slot_bars_uncached
+
+    def _read_with_paused(f, **kw):
+        bars, grid, cals = orig_read(f, **kw)
+        grid = grid.copy()
+        grid["paused"] = (grid["session_id"].astype(str).eq("2026-01-08") & grid["instrument_id"].eq(a)).to_numpy(dtype=bool)
+        return bars, grid, cals
+
+    monkeypatch.setattr(bar_bridge, "_read_slot_bars_uncached", _read_with_paused)
+
+    class PausedSumLeak(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            p_sum = data.groupby("session_id")["paused"].transform("sum").astype(float)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=p_sum)
+
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw, connection=conn)
+        with closing(PausedSumLeak(
+            None, "paused_sum_leak", "2026-01-05", "2026-01-13", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+            analysis_mode="cross_sectional",
+        )) as factor:
+            gate = verify_factor_causality(factor, n_truncations=2, n_pit_samples=1, use_cache=False)
+            assert (gate.ok, gate.causal_passed, gate.failure_reason) == (
+                False, False, "out_of_pool_section_contamination",
+            )
+
+
+@pytest.mark.parametrize("case", ["peer_leak", "roll2", "rollsec", "pivot"])
+@pytest.mark.parametrize("d3_pool_kind", ["swap_ab", "full_abc"])
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_dynamic_pool_reentry_cross_section_isolation_ce13b(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], case: str, d3_pool_kind: str, slot_kind: str,
+) -> None:
+    """NERE-3545 (#13b CE-13b · I1/I4): reject reentering stock reading out-of-pool peer on d2 while allowing compliant I4 factors."""
+    from contextlib import closing
+    from backtest_and_analysis.evaluation.causal_gate import _select_out_of_pool_isolation_sessions
+
+    db, pit, raw = _native_bar_pool_mini_db
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+    pools = {
+        "2026-01-05": [a, b, c],
+        "2026-01-08": [c],
+        "2026-01-09": [a, b] if d3_pool_kind == "swap_ab" else [a, b, c],
+    }
+
+    class ReentryPeerLeak(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            b_d2 = data.loc[data["session_id"].eq("2026-01-08") & data["instrument_id"].eq(b), "close"]
+            leak_val = float(b_d2.iloc[0]) if not b_d2.empty and pd.notna(b_d2.iloc[0]) else 0.0
+            vals = (data["close"] / data["open"]).copy()
+            target = data["session_id"].eq("2026-01-09") & data["instrument_id"].eq(a)
+            vals.loc[target] = vals.loc[target] + 0.01 * leak_val
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)
+
+    class ReentryRoll2(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma2 = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=ma2)
+
+    class RollingSection(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            keep = [i in self.get_stock_pool_for_date(s) for i, s in zip(data["instrument_id"], data["session_id"])]
+            x = (data["close"] / ma).where(keep)
+            return data[["timestamp_utc", "instrument_id"]].assign(
+                factor_value=x / x.groupby(data["session_id"]).transform("sum"),
+            )
+
+    class PivotFfill(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            wide = data.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index().ffill()
+            return wide / wide.shift(1) - 1.0
+
+    cls = {"peer_leak": ReentryPeerLeak, "roll2": ReentryRoll2, "rollsec": RollingSection, "pivot": PivotFfill}[case]
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        with closing(cls(
+            None, f"reentry_{case}_{d3_pool_kind}_{slot_kind}", "2026-01-05", "2026-01-09", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=pools, analysis_mode="cross_sectional",
+        )) as factor:
+            gate = verify_factor_causality(factor, n_truncations=2, n_pit_samples=1, use_cache=False)
+            assert "dynamic_pool_out_of_pool_isolation" in gate.checks_performed
+            if case == "peer_leak":
+                assert (gate.ok, gate.causal_passed, gate.failure_reason) == (
+                    False, False, "out_of_pool_section_contamination",
+                )
+            else:
+                assert gate.ok and gate.causal_passed and gate.failure_reason is None, (case, gate)
+
+    if case == "peer_leak" and d3_pool_kind == "swap_ab" and slot_kind == "raw":
+        sessions = ["2026-01-05", "2026-01-08", "2026-01-09"]
+        s_grid = pd.DataFrame([
+            {"timestamp_utc": pd.Timestamp(f"{s}T07:00:00Z"), "instrument_id": i, "session_id": s, "observed": True}
+            for s in sessions for i in (a, b, c)
+        ])
+
+        class _SwapStub:
+            def get_stock_pool_for_date(self, day: str) -> list[str]:
+                return pools[str(day)]
+
+        # Pure full-roster swap has no _is_lag_capable session -> fallback appends 01-08 (|M|=2 with reentry).
+        assert _select_out_of_pool_isolation_sessions(
+            _SwapStub(), s_grid, s_grid["timestamp_utc"], [pd.Timestamp("2026-01-09T07:00:00Z")], max_sessions=1,
+        ) == ["2026-01-09", "2026-01-08"]

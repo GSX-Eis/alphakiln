@@ -708,9 +708,19 @@ def _naive_cs_portfolio_oracle(
         if t >= 1:
             bt[t] = float(np.abs(w[t] - w[t - 1]).sum())
         paired = elig[t] & np.isfinite(returns_dec[t])
-        if (nz := w[t] != 0).any() and (nz & paired).any():
-            bp[t] = float(np.sum(w[t, paired] * returns_dec[t, paired]))
-        elif not nz.any() and paired.any():
+        nz = w[t] != 0
+        if nz.any():
+            if (~nz | paired).all():
+                bp[t] = float(np.sum(w[t, paired] * returns_dec[t, paired]))
+            else:
+                pos, neg = (w[t] > 0) & paired, (w[t] < 0) & paired
+                l_sum, s_sum = float(w[t, pos].sum()), float((-w[t, neg]).sum())
+                if l_sum > 0 and s_sum > 0:
+                    bp[t] = float(
+                        0.5 * np.sum(w[t, pos] * returns_dec[t, pos]) / l_sum
+                        + 0.5 * np.sum(w[t, neg] * returns_dec[t, neg]) / s_sum
+                    )
+        elif paired.any():
             bp[t] = 0.0
     dp, dt = {}, {}
     for t, d in enumerate(session_dates):
@@ -838,8 +848,8 @@ def test_portfolio_prefix_actual_bars(mode: str, monkeypatch: pytest.MonkeyPatch
 @pytest.mark.parametrize(
     "values, returns, scales, expected_ls, expected_ret, sign",
     [
-        ([0.0, 1.0 - 20 * np.spacing(1.0), 2.0], [np.nan, 0.03, np.nan], (1.0, 0.01, 100.0), (1, 2), None, -1),
-        ([0.0, float(2**50 + 3), float(2**51)], [np.nan, 0.03, np.nan], (1.0, 0.01, 100.0), (2, 1), None, 1),
+        ([0.0, 1.0 - 20 * np.spacing(1.0), 2.0], [0.0, 0.03, 0.0], (1.0, 0.01, 100.0), (1, 2), None, -1),
+        ([0.0, float(2**50 + 3), float(2**51)], [0.0, 0.03, 0.0], (1.0, 0.01, 100.0), (2, 1), None, 1),
         ([-1.0, 0.0, 1.0], [0.01, 0.02, 0.03], (1.0, 0.01, 100.0), (1, 1), 5.04, None),
         ([1.0, 2.0, 3.0], [0.01, 0.02, 0.03], (2**-7, 1.0, 2**7), (1, 1), 5.04, None),
         ([1e16, 1e16 + 2.0, 1e16 + 4.0], [0.01, 0.02, 0.03], (2**-7, 1.0, 2**7), (1, 1), 5.04, None),
@@ -1012,3 +1022,65 @@ def test_cross_section_portfolio_annual_sessions(days):
     assert pm.annual_trading_days == days
     assert pm.returns == pytest.approx(.02 * days)
     assert pm.sharpe == pytest.approx(2 * np.sqrt(days))
+
+
+@pytest.mark.parametrize(
+    "factor_row, ret_row, expected_status, expected_pnl",
+    [
+        ([1., 2., 3., 4.], [np.nan, np.nan, 0.05, 0.05], "no_valid_returns", None),
+        ([1., 2., 3., 4.], [0.05, 0.05, np.nan, np.nan], "no_valid_returns", None),
+        ([1., 2., 3., 4.], [np.nan, 0.01, 0.01, 0.01], "ok", 0.0),
+        ([1., 2., 3., 4.], [np.nan, 0.01, 0.02, 0.04], "ok", 0.0125),
+        ([2., 2., 2., 2.], [np.nan, 0.01, np.nan, np.nan], "ok", 0.0),
+    ],
+    ids=["ce1a_missing_short_leg", "ce1a_missing_long_leg", "ce1b_dollar_neutral", "ce1b_leg_renorm", "zero_weight_partial"],
+)
+def test_portfolio_missing_forward_returns_dollar_neutral_and_i7(
+    factor_row: list[float], ret_row: list[float], expected_status: str, expected_pnl: float | None,
+) -> None:
+    """NERE-3545 (#1 CE-1a/CE-1b · I7): leg-wise renormalization preserves dollar neutrality and fails closed on missing leg."""
+    for scale in (1.0, 0.01, 3.7, 100.0):
+        pm = evaluate_cross_section(_panel([np.asarray(factor_row) * scale], [ret_row]), hac_lag=0).portfolio_metrics
+        assert pm is not None and pm.status == expected_status
+        if expected_pnl is None:
+            assert pm.n_days == 0 and pm.returns is None
+        else:
+            assert pm.n_days == 1 and pm.returns == pytest.approx(expected_pnl * 252.0 / 0.5, **TOL)
+
+
+def test_portfolio_missing_returns_preserves_weights_and_turnover_i1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3545 (#1 CE-1c · I1): missing future returns never alter weights, turnover, or long/short counts."""
+    from backtest_and_analysis.evaluation import portfolio_metrics as pm_mod
+
+    factor = np.array([[1., 2., 3., 4.], [4., 1., 3., 2.], [2., 4., 1., 3.], [3., 2., 4., 1.]])
+    ret_full = np.array([[0.01, 0.02, 0.03, 0.04], [0.02, -0.01, 0.01, 0.03], [0.01, 0.01, 0.01, 0.01], [0.03, 0.02, 0.01, 0.00]])
+    ret_missing = ret_full.copy()
+    ret_missing[0, 0] = np.nan
+    ret_missing[1, [1, 3]] = np.nan
+    ret_missing[2, 0] = np.nan
+
+    real, seen = pm_mod._build_portfolio_metrics_from_bars, []
+
+    def capture(**kw):
+        seen.append({k: np.asarray(kw[k]).copy() for k in ("bar_pnl", "bar_turnover", "long_count", "short_count")})
+        return real(**kw)
+
+    monkeypatch.setattr(pm_mod, "_build_portfolio_metrics_from_bars", capture)
+    dates = pd.date_range("2025-01-02", periods=len(factor))
+    idx = pd.MultiIndex.from_product([dates, list("ABCD")], names=["date", "asset"])
+
+    def _run(r: np.ndarray):
+        seen.clear()
+        p = EvaluationPanel.from_long(pd.DataFrame({"factor": factor.ravel(), 1: r.ravel()}, index=idx))
+        res = evaluate_cross_section(p, hac_lag=0).portfolio_metrics
+        return res, seen[0]
+
+    pm_full, bars_full = _run(ret_full)
+    pm_miss, bars_miss = _run(ret_missing)
+    assert pm_full is not None and pm_miss is not None
+    for key in ("bar_turnover", "long_count", "short_count"):
+        np.testing.assert_array_equal(bars_miss[key], bars_full[key])
+    assert pm_miss.turnover == pm_full.turnover and pm_miss.long_short_count == pm_full.long_short_count
+    assert np.isnan(bars_miss["bar_pnl"][1]) and bars_miss["bar_pnl"][2] == pytest.approx(0.0, **TOL)
+    oracle = _naive_cs_portfolio_oracle(factor, ret_missing, [d.strftime("%Y-%m-%d") for d in dates])
+    assert pm_miss.n_days == oracle["n_days"] == 3 and pm_miss.returns == pytest.approx(oracle["returns"], **TOL)

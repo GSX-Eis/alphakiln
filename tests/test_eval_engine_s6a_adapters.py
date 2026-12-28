@@ -167,7 +167,7 @@ def _daily_panel() -> EvaluationPanel:
     }, index=index))
 
 
-@pytest.mark.parametrize("change", ["pairs", "alpha"])
+@pytest.mark.parametrize("change", ["pairs", "alpha", "hac_lag", "calibration_scenario", "reuse_fixed_alpha"])
 def test_descriptive_hac_recomputes_on_the_same_grid_if_inputs_differ(monkeypatch, change) -> None:
     from backtest_and_analysis.evaluation import cross_section
 
@@ -185,18 +185,101 @@ def test_descriptive_hac_recomputes_on_the_same_grid_if_inputs_differ(monkeypatc
         return original(values, **options)
 
     monkeypatch.setattr(cross_section, "bartlett_hac", record)
-    result = EvaluationEngine("cross_sectional", "bar").evaluate(
-        panel, signal_valid=signal_valid, alpha=0.10 if change == "alpha" else 0.05,
-        descriptive_samples={1: DescriptiveSample(panel, observed, panel.datetimes)},
-    )
-    assert len(calls) == 2
+    eval_kwargs: dict[str, object] = {
+        "signal_valid": signal_valid,
+        "alpha": 0.10 if change in ("alpha", "reuse_fixed_alpha") else 0.05,
+        "descriptive_samples": {1: DescriptiveSample(panel, observed, panel.datetimes)},
+    }
+    if change == "hac_lag":
+        eval_kwargs["hac_lag"] = 1
+    elif change == "calibration_scenario":
+        eval_kwargs["hac_lag"] = 0
+        eval_kwargs["calibration_scenario"] = "cs_h1_fixed"
+    elif change == "reuse_fixed_alpha":
+        eval_kwargs["hac_lag"] = 0
+    result = EvaluationEngine("cross_sectional", "bar").evaluate(panel, **eval_kwargs)
     inference = result.splits["full"].statistics.horizons[1]
     descriptive = result.descriptive[1].horizons[1]
-    if change == "pairs":
-        assert inference.ic.counts[0] == 3
-        assert descriptive.ic.counts[0] == 4
+    if change == "reuse_fixed_alpha":
+        assert len(calls) == 1
+        assert (inference.hac.alpha, descriptive.hac.alpha) == (0.10, 0.10)
     else:
-        assert (inference.hac.alpha, descriptive.hac.alpha) == (0.10, 0.05)
+        assert len(calls) == 2
+        if change == "pairs":
+            assert inference.ic.counts[0] == 3
+            assert descriptive.ic.counts[0] == 4
+        elif change == "alpha":
+            assert (inference.hac.alpha, descriptive.hac.alpha) == (0.10, 0.10)
+        elif change == "hac_lag":
+            assert (inference.hac.lag, descriptive.hac.lag) == (1, 0)
+        else:
+            assert inference.hac.calibration_scenario is None
+            assert descriptive.hac.alpha == 0.05
+
+
+def test_descriptive_forwards_cs_and_ts_evaluation_options_ce4(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3545 (#4 CE-4a/CE-4b): _describe forwards ic_method, return_mode, direction, and alpha on CS/TS Bar paths."""
+    from backtest_and_analysis.evaluation import kernels
+    from backtest_and_analysis.evaluation.split import SplitConfig
+
+    # CE-4a: Cross-sectional Bar with non-linear factor so Pearson != Spearman, plus split embargo forcing pending.any().
+    dates = pd.date_range("2024-01-02", periods=6, tz="UTC")
+    idx = pd.MultiIndex.from_product([dates, ["A", "B", "C", "D"]], names=["date", "asset"])
+    f_vals = np.tile([1.0, 2.0, 3.0, 100.0], 6)
+    r_vals = np.array([
+        0.01, 0.02, 0.03, 0.04,
+        0.01, 0.03, 0.02, 0.06,
+        0.02, 0.01, 0.04, 0.03,
+        0.01, 0.04, 0.02, 0.05,
+        0.03, 0.01, 0.05, 0.02,
+        0.02, 0.03, 0.01, 0.06,
+    ])
+    cs_panel = EvaluationPanel.from_long(pd.DataFrame({"factor": f_vals, 1: r_vals}, index=idx))
+    observed = np.ones(cs_panel.factor.shape, dtype=bool)
+    exits = np.repeat((dates + pd.Timedelta(hours=1)).tz_localize(None).to_numpy()[:, None], 4, axis=1)
+    split = SplitConfig(train_end=dates[1], oos_start=dates[4])
+
+    cs_res = EvaluationEngine("cross_sectional", "bar").evaluate(
+        cs_panel, split=split, signal_available_at=dates, exit_timestamps={1: exits},
+        ic_method="pearson", return_mode="cross_section_excess", direction=-1, alpha=0.10,
+        n_quantiles=2, descriptive_samples={1: DescriptiveSample(cs_panel, observed, dates)},
+    )
+    cs_desc = cs_res.descriptive[1]
+    assert (cs_desc.ic_method, cs_desc.return_mode, cs_desc.direction) == ("pearson", "cross_section_excess", -1)
+    expected_pearson = kernels.pearson(cs_panel.factor, cs_panel.returns[1], valid=observed, min_samples=3).values
+    expected_spearman = kernels.spearman(cs_panel.factor, cs_panel.returns[1], valid=observed, min_samples=3).values
+    assert not np.allclose(expected_pearson, expected_spearman)
+    np.testing.assert_allclose(cs_desc.horizons[1].ic.values, expected_pearson, atol=1e-12, rtol=0)
+    assert cs_desc.horizons[1].hac.alpha == pytest.approx(0.10)
+    np.testing.assert_allclose(cs_desc.horizons[1].bucket_returns.mean(axis=1), 0.0, atol=1e-12)
+
+    # CE-4b: Time-series Bar with Pearson, direction=-1, alpha=0.10, reusing _point_estimates when pairs match.
+    ts_frame = labels([1., 2., 3., 4., 100.], [0.01, 0.02, 0.03, 0.04, 0.05], instrument="A").set_index(
+        ["signal_timestamp", "instrument_id"],
+    )
+    ts_panel = EvaluationPanel.from_long(ts_frame[["factor_value", "return_pct"]].set_axis(["factor", 1], axis=1))
+    ts_obs = np.ones(ts_panel.factor.shape, dtype=bool)
+    pearson_calls = 0
+    orig_pearson = kernels.pearson
+
+    def count_pearson(*args, **kwargs):
+        nonlocal pearson_calls
+        pearson_calls += 1
+        return orig_pearson(*args, **kwargs)
+
+    monkeypatch.setattr(kernels, "pearson", count_pearson)
+    ts_res = EvaluationEngine("time_series", "bar").evaluate(
+        ts_panel, ic_method="pearson", direction=-1, alpha=0.10, n_quantiles=2,
+        descriptive_samples={1: DescriptiveSample(ts_panel, ts_obs)},
+    )
+    ts_desc = ts_res.descriptive[1]
+    inf_inst = ts_res.splits["full"].statistics.horizons[1].instruments["A"]
+    desc_inst = ts_desc.horizons[1].instruments["A"]
+    assert (ts_desc.ic_method, ts_desc.direction) == ("pearson", -1)
+    assert desc_inst.bootstrap.alpha == pytest.approx(0.10)
+    assert desc_inst.ic is inf_inst.ic
+    assert pearson_calls == 1
+    assert desc_inst.ic.values[0] != pytest.approx(desc_inst.spearman_ic.values[0])
 
 
 def test_engine_daily_full_sample_metrics_and_single_icir() -> None:

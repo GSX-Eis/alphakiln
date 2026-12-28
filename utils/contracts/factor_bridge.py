@@ -84,7 +84,7 @@ _POOL_MASK_META_COLS = frozenset({
 
 
 def mask_bar_grid_out_of_pool(grid: pd.DataFrame, pool_mask: np.ndarray) -> pd.DataFrame:
-    """Keep all calendar slots while masking out-of-pool feature columns to NaN and observed to False."""
+    """Keep all calendar slots while masking out-of-pool non-meta columns and observed to False."""
     out_of_pool = ~np.asarray(pool_mask, dtype=bool)
     if grid.empty or not out_of_pool.any():
         return grid
@@ -92,14 +92,38 @@ def mask_bar_grid_out_of_pool(grid: pd.DataFrame, pool_mask: np.ndarray) -> pd.D
     for col in masked.columns:
         if col in _POOL_MASK_META_COLS:
             continue
-        if pd.api.types.is_bool_dtype(masked[col].dtype):
-            if col == 'is_complete':
-                masked.loc[out_of_pool, col] = False
+        dtype = masked[col].dtype
+        if col == 'is_complete':
+            if not pd.api.types.is_bool_dtype(dtype):
+                masked[col] = masked[col].eq(True).fillna(False).astype(bool)
+            masked.loc[out_of_pool, col] = False
             continue
-        if pd.api.types.is_numeric_dtype(masked[col].dtype):
-            if not pd.api.types.is_float_dtype(masked[col].dtype):
+        if pd.api.types.is_bool_dtype(dtype):
+            if not isinstance(dtype, pd.BooleanDtype):
+                masked[col] = masked[col].astype('boolean')
+            masked.loc[out_of_pool, col] = pd.NA
+            continue
+        if pd.api.types.is_numeric_dtype(dtype):
+            if not pd.api.types.is_float_dtype(dtype):
                 masked[col] = masked[col].astype(float)
             masked.loc[out_of_pool, col] = np.nan
+            continue
+        if (
+            pd.api.types.is_datetime64_any_dtype(dtype)
+            or pd.api.types.is_timedelta64_dtype(dtype)
+            or isinstance(dtype, pd.PeriodDtype)
+        ):
+            masked.loc[out_of_pool, col] = pd.NaT
+            continue
+        if isinstance(dtype, pd.CategoricalDtype):
+            masked.loc[out_of_pool, col] = np.nan
+            continue
+        if isinstance(dtype, pd.api.extensions.ExtensionDtype):
+            masked.loc[out_of_pool, col] = pd.NA
+            continue
+        if dtype != object:
+            masked[col] = masked[col].astype(object)
+        masked.loc[out_of_pool, col] = np.nan
     if 'observed' in masked.columns:
         masked.loc[out_of_pool, 'observed'] = False
     if grid.attrs:
