@@ -6,6 +6,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from utils.contracts.factor_bridge import mask_bar_grid_out_of_pool
 from utils.market_db.identity import slot_market_db_identity
 from utils.data_revision import capture_factor_inputs, carry_factor_inputs, frame_digest, window_factor_input_fingerprint
 from utils.data_store import trusted_framework_db_read
@@ -187,39 +188,9 @@ def read_slot_panel(self, fields, table_name: str, price: bool) -> pd.DataFrame:
     return out
 
 
-_POOL_MASK_META_COLS = frozenset({
-    'timestamp_utc', 'instrument_id', 'session_id', 'observed', 'frequency',
-    'signal_available_at', 'date', 'code', 'stock_code',
-})
-
-
 def _pool_mask(self, frame: pd.DataFrame) -> np.ndarray:
     members = {day: set(self.get_stock_pool_for_date(day)) for day in frame.session_id.unique()}
     return np.array([inst in members[day] for inst, day in zip(frame.instrument_id, frame.session_id)], dtype=bool)
-
-
-def mask_bar_grid_out_of_pool(grid: pd.DataFrame, pool_mask: np.ndarray) -> pd.DataFrame:
-    """Keep all calendar slots while masking out-of-pool feature columns to NaN and observed to False."""
-    out_of_pool = ~np.asarray(pool_mask, dtype=bool)
-    if grid.empty or not out_of_pool.any():
-        return grid
-    masked = grid.copy()
-    for col in masked.columns:
-        if col in _POOL_MASK_META_COLS:
-            continue
-        if pd.api.types.is_bool_dtype(masked[col].dtype):
-            if col == 'is_complete':
-                masked.loc[out_of_pool, col] = False
-            continue
-        if pd.api.types.is_numeric_dtype(masked[col].dtype):
-            if not pd.api.types.is_float_dtype(masked[col].dtype):
-                masked[col] = masked[col].astype(float)
-            masked.loc[out_of_pool, col] = np.nan
-    if 'observed' in masked.columns:
-        masked.loc[out_of_pool, 'observed'] = False
-    if grid.attrs:
-        masked.attrs = dict(grid.attrs)
-    return masked
 
 
 def session_rolling(self, data: pd.DataFrame, column: str, window: int, **kwargs) -> pd.Series:

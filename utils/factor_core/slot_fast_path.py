@@ -60,8 +60,7 @@ def run_vectorized_bar_slot(
     remember_market_bars: Callable, pool_mask_fn: Callable, remember: bool,
 ) -> pd.DataFrame:
     """Single-read causal vectorized fast path for immutable Bar slots."""
-    from utils.contracts.factor_bridge import bar_factor_frame
-    from utils.factor_core.bar_bridge import mask_bar_grid_out_of_pool
+    from utils.contracts.factor_bridge import bar_factor_frame, mask_bar_grid_out_of_pool
 
     if targets.empty:
         if remember:
@@ -123,7 +122,7 @@ def run_incremental_bar_slot(
     input_sha256 = frame_digest(full_grid) if getattr(self.slot, "slot_data_fingerprint", None) in (None, slot_market_db_identity(self.slot)) else None
     remember_market_bars(self, full_bars, full_grid, calendars)
 
-    from utils.factor_core.bar_bridge import mask_bar_grid_out_of_pool
+    from utils.contracts.factor_bridge import mask_bar_grid_out_of_pool
 
     pool_mask = pool_mask_fn(self, full_grid) if self.use_dynamic_pool else None
     mask_input = pool_mask is not None and self.dynamic_pool_mode != "factor"
