@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from functools import lru_cache
 from itertools import groupby
 import re
 from typing import Any
@@ -32,8 +33,40 @@ _BONUS_TYPE_BUCKETS: tuple[tuple[str, str], ...] = (
     (r"^(?:分红|现金分红|派息|现金派息|权益分派|利润分配|分红派息|现金分配|红利分配)$", ""),
 )
 _COMPILED_BONUS_TYPE_BUCKETS = tuple((re.compile(pat), canon) for pat, canon in _BONUS_TYPE_BUCKETS)
-_SQL_FW_SRC = "\u3000\u00a0" + "".join(chr(c) for c in range(0xFF01, 0xFF5F))
-_SQL_FW_DST = "  " + "".join(chr(c) for c in range(0x21, 0x7F))
+_NFKC_TARGET_CHARS = frozenset(chr(c) for c in range(0x20, 0x7F)) | frozenset(
+    "年度报全中期半一第季三特别分红权益派利润配息现金"
+)
+_ASCII_SPACE_CHARS = frozenset("\t\n\x0b\x0c\r ")
+
+
+@lru_cache(maxsize=1)
+def _sql_nfkc_translation() -> tuple[str, str]:
+    """Build DuckDB translate() tables matching Python NFKC + Unicode whitespace on read."""
+    src_chars: list[str] = []
+    dst_chars: list[str] = []
+    for cp_range in (
+        range(0x0000, 0xD800),
+        range(0xE000, 0x10000),
+        range(0x1D400, 0x1D800),
+        range(0x1F100, 0x1F200),
+        range(0x2F800, 0x2FA20),
+    ):
+        for cp in cp_range:
+            ch = chr(cp)
+            if _SPACE_RE.match(ch):
+                if ch not in _ASCII_SPACE_CHARS:
+                    src_chars.append(ch)
+                    dst_chars.append(" ")
+                continue
+            norm = unicodedata.normalize("NFKC", ch)
+            if norm != ch and len(norm) == 1:
+                if _SPACE_RE.match(norm):
+                    src_chars.append(ch)
+                    dst_chars.append(" ")
+                elif norm in _NFKC_TARGET_CHARS:
+                    src_chars.append(ch)
+                    dst_chars.append(norm)
+    return "".join(src_chars).replace("'", "''"), "".join(dst_chars).replace("'", "''")
 
 
 def canonical_bonus_type(value: Any) -> str | None:
@@ -53,8 +86,7 @@ def canonical_bonus_type(value: Any) -> str | None:
 
 
 def _sql_canonical_bonus_type_expr() -> str:
-    src = _SQL_FW_SRC.replace("'", "''")
-    dst = _SQL_FW_DST.replace("'", "''")
+    src, dst = _sql_nfkc_translation()
     expr = (
         f"trim(regexp_replace(translate(CAST(bonus_type AS VARCHAR), '{src}', '{dst}'), "
         "'[[:space:]]+', ' ', 'g'))"
@@ -286,6 +318,60 @@ def _hijacked_null_slot_exists(
     )
 
 
+def _resolve_closing_slot(
+    slots: list[_EventSlot], open_slots: list[_EventSlot],
+    vis_ex: Any, vis_board: Any, vis_sh: Any, vis_impl: Any, vis_cancel: Any,
+    row_type: str | None,
+) -> tuple[_EventSlot | None, bool, list[_EventSlot]]:
+    """Resolve a closing row prioritizing strong closed-event identity over open-slot wildcard matching."""
+    closed_ex, ex_ambig = _match_closed_ex(
+        slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
+    )
+    if ex_ambig:
+        return None, True, []
+    if closed_ex is not None and (
+        vis_cancel is not None
+        or (vis_board is not None and closed_ex.board_pub == vis_board)
+        or (vis_sh is not None and closed_ex.shareholders_pub == vis_sh)
+        or (vis_impl is not None and closed_ex.impl_pub == vis_impl)
+    ):
+        return closed_ex, False, []
+
+    closed_id, id_ambig = _match_closed_identity(
+        slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
+    )
+    if closed_id is not None and vis_impl is not None and closed_id.impl_pub == vis_impl:
+        return closed_id, False, []
+
+    open_target, open_ambig, open_cands = _match_open_anchor(open_slots, vis_board, vis_sh, row_type)
+    if open_target is not None and row_type is not None and open_target.bonus_type == row_type:
+        return open_target, False, []
+
+    if vis_cancel is not None:
+        if id_ambig:
+            return None, True, []
+        if closed_id is not None and row_type is not None and closed_id.bonus_type == row_type:
+            return closed_id, False, []
+
+    if open_target is not None or open_ambig:
+        return open_target, open_ambig, open_cands
+    if closed_ex is not None:
+        return closed_ex, False, []
+    if closed_id is not None or id_ambig:
+        return closed_id, id_ambig, []
+    if open_slots:
+        type_open = [s for s in open_slots if _bonus_types_compatible(s.bonus_type, row_type)]
+        if len(type_open) == 1:
+            if _anchors_compatible(type_open[0], vis_board, vis_sh):
+                return type_open[0], False, []
+        elif len(type_open) > 1 and any(_anchors_compatible(s, vis_board, vis_sh) for s in type_open):
+            exact = [s for s in type_open if s.bonus_type == row_type] if row_type is not None else []
+            if len(exact) == 1 and _anchors_compatible(exact[0], vis_board, vis_sh):
+                return exact[0], False, []
+            return None, True, type_open
+    return None, False, []
+
+
 def _claimed_open_slot(
     slots: list[_EventSlot], open_slots: list[_EventSlot], row: dict[str, Any], row_type: str, eff: Any,
 ) -> _EventSlot | None:
@@ -295,25 +381,16 @@ def _claimed_open_slot(
     vis_impl, vis_cancel = _clean(row["implementation_pub_date"]), _clean(row["bonus_cancel_pub_date"])
     closes_event = (vis_ex is not None) or (vis_impl is not None) or (vis_cancel is not None)
 
-    anchor_pool = open_slots if closes_event else [s for s in open_slots if s.last_pub_date < eff]
-    target, is_ambig, _ = _match_open_anchor(anchor_pool, vis_board, vis_sh, row_type)
+    if closes_event:
+        target, _, _ = _resolve_closing_slot(
+            slots, open_slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
+        )
+        return target if target is not None and target.state == "open" else None
+
+    prior_open = [s for s in open_slots if s.last_pub_date < eff]
+    target, is_ambig, _ = _match_open_anchor(prior_open, vis_board, vis_sh, row_type)
     if target is not None or is_ambig:
         return target
-    if closes_event:
-        closed_ex, ex_ambig = _match_closed_ex(slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type)
-        if closed_ex is not None or ex_ambig:
-            return None
-        closed_id, id_ambig = _match_closed_identity(slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type)
-        if closed_id is not None or id_ambig:
-            return None
-        type_open = [s for s in open_slots if _bonus_types_compatible(s.bonus_type, row_type)]
-        if len(type_open) == 1 and _anchors_compatible(type_open[0], vis_board, vis_sh):
-            return type_open[0]
-        if len(type_open) > 1:
-            exact = [s for s in type_open if s.bonus_type == row_type]
-            if len(exact) == 1 and _anchors_compatible(exact[0], vis_board, vis_sh):
-                return exact[0]
-        return None
     if vis_sh is not None and vis_board is None:
         board_only = [
             s for s in open_slots
@@ -460,30 +537,9 @@ def _assign_bucket_slots(
             open_slots = [s for s in slots if s.state == "open"]
 
             if closes_event:
-                # 1. Open slot sharing an explicit visible board/shareholders anchor.
-                target, is_ambig, ambig_cands = _match_open_anchor(open_slots, vis_board, vis_sh, row_type)
-                # 2. Closed slot with exact visible ex-dividend date and compatible anchors/bonus_type.
-                if target is None and not is_ambig:
-                    target, is_ambig = _match_closed_ex(
-                        slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
-                    )
-                # 3. Closed slot sharing explicit identity (supplemental ex-date or anchor cancellation).
-                if target is None and not is_ambig:
-                    target, is_ambig = _match_closed_identity(
-                        slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
-                    )
-                # 4. Unique type-compatible open slot in bucket; >1 compatible open slots prefers unique exact type.
-                if target is None and not is_ambig and open_slots:
-                    type_open = [s for s in open_slots if _bonus_types_compatible(s.bonus_type, row_type)]
-                    if len(type_open) == 1:
-                        if _anchors_compatible(type_open[0], vis_board, vis_sh):
-                            target = type_open[0]
-                    elif len(type_open) > 1 and any(_anchors_compatible(s, vis_board, vis_sh) for s in type_open):
-                        exact = [s for s in type_open if s.bonus_type == row_type] if row_type is not None else []
-                        if len(exact) == 1 and _anchors_compatible(exact[0], vis_board, vis_sh):
-                            target = exact[0]
-                        else:
-                            is_ambig, ambig_cands = True, type_open
+                target, is_ambig, ambig_cands = _resolve_closing_slot(
+                    slots, open_slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
+                )
 
                 if target is not None:
                     key = (target.slot_id, eff)

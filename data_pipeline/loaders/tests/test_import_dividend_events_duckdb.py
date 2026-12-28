@@ -1510,6 +1510,18 @@ def test_nere3547_canonical_bonus_type_python_duckdb_parity(conn):
         ("1季度派息", "一季度分红"),
         ("2024年Q1现金分红", "一季度分红"),
         ("Ｑ１分红", "一季度分红"),
+        ("Q①分红", "一季度分红"),
+        ("Ｑ¹分红", "一季度分红"),
+        ("Ⓠ①分红", "一季度分红"),
+        ("⼀季度分红", "一季度分红"),
+        ("\u20282023年年度分红", "年度分红"),
+        ("\u20292023年年度分红", "年度分红"),
+        ("年度权益分派", "年度分红"),
+        ("²⁰²³年年度分红", "年度分红"),
+        ("𝟐𝟎𝟐𝟑年年度分红", "年度分红"),
+        ("Q③分红", "三季度分红"),
+        ("\u2003\u202f现金分红\u205f", None),
+        ("＇cash＇", "'cash'"),
         ("三季度分红", "三季度分红"),
         ("第三季度权益分派", "三季度分红"),
         ("三季报分配", "三季度分红"),
@@ -1764,3 +1776,52 @@ def test_nere3547_cross_day_null_hijack_and_ex_dated_null_impl_protection(db, co
         at_impl = read(con_c, date(2024, 4, 5))
         assert at_impl.history_coverage == "combined_stage_gap"
         assert at_impl.frame.bonus_amount_rmb.tolist() == [100.0]
+
+
+@pytest.mark.parametrize("cancel_type", ["年度分红", "现金分红"])
+def test_nere3547_ex_dated_cancel_spares_other_open_plan(db, conn, cancel_type):
+    """Gate 1 R1 P0 (#10/#11): ex-dated cancel matches implemented closed slot instead of wildcard open plan."""
+    from utils.jq_ashare_local.aux_features import _disclosed_dividends, _read_dividend_quality_history
+
+    base = dict(
+        EVENT, report_date="2023-12-31",
+        board_plan_pub_date=date(2024, 3, 1),
+        implementation_pub_date=None, a_ex_dividend_date=None,
+    )
+    annual = dict(base, bonus_type="年度分红", bonus_amount_rmb=50.0, bonus_ratio_rmb=0.5, source_record_id=101)
+    impl = dict(
+        annual, bonus_type="年度权益分派", source_record_id=102,
+        implementation_pub_date=date(2024, 4, 1), a_ex_dividend_date="2024-04-20",
+    )
+    load(db, dict(base, bonus_type=None, bonus_amount_rmb=100.0, bonus_ratio_rmb=1.0), annual, impl)
+    before = read(conn, date(2024, 4, 25))
+    assert sorted(before.frame.bonus_amount_rmb) == [50.0, 100.0]
+
+    load(db, dict(
+        impl, bonus_type=cancel_type, bonus_amount_rmb=0.0, bonus_ratio_rmb=0.0,
+        bonus_cancel_pub_date=date(2024, 5, 1), source_record_id=103,
+    ))
+    pd.testing.assert_frame_equal(before.frame, read(conn, date(2024, 4, 25)).frame, check_exact=True)
+    result = read(conn, date(2024, 5, 10))
+    assert result.history_coverage == "recorded_versions"
+    active = result.frame.bonus_cancel_pub_date.isna()
+    assert result.frame.loc[active, "bonus_amount_rmb"].tolist() == [100.0]
+    assert result.resolved_bonus_types.loc[~active].tolist() == ["年度分红"]
+
+    _create_empty_quality_aux_tables(conn)
+    hist = _read_dividend_quality_history(conn, ["S00"], date(2024, 3, 1), date(2024, 5, 15))
+    assert _disclosed_dividends(hist["dividends"], pd.Timestamp("2024-04-25")).bonus_amount_rmb.tolist() == [50.0]
+    assert _disclosed_dividends(hist["dividends"], pd.Timestamp("2024-05-10")).empty
+
+    # Undated generic cancel on the same board anchor remains ambiguous instead of silently cancelling open NULL plan.
+    if cancel_type == "现金分红":
+        amb_db = db.with_name("undated_generic_cancel_ambig.duckdb")
+        load(
+            amb_db,
+            dict(base, bonus_type=None, bonus_amount_rmb=100.0),
+            annual,
+            impl,
+            dict(base, bonus_type="现金分红", bonus_amount_rmb=0.0, bonus_cancel_pub_date=date(2024, 5, 1), source_record_id=104),
+        )
+        with duckdb.connect(str(amb_db), read_only=True) as acon:
+            assert read(acon, date(2024, 5, 10)).history_coverage == "ambiguous_event_link"
