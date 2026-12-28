@@ -1403,7 +1403,7 @@ _HARNESS_MCP_MAPPINGS: tuple[tuple[str, str, dict[str, str], frozenset[str], dic
     (
         "verify_factor_causality", "verify-factor-causality",
         {"factor_file": "factor"},
-        frozenset({"json_out", "fake_result"}),
+        frozenset({"json_out", "fake_result", "db_snapshot_mode"}),
         {"factor_file": "f.py", "factor_class": "MyFactor", "slot": "s.yaml", "slot_id": "s1", "slot_db": "s.duckdb",
          "market_db": "mdb", "start_date": "2024-01-01", "end_date": "2024-01-10", "frequency": "60min",
          "analysis_mode": "time_series", "view": "RTH", "instruments": "A,B",

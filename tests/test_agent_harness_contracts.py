@@ -247,6 +247,19 @@ def test_p2_valid_argv_and_handler_parity(
                     "n_truncations": 2, "n_pit_samples": 4, "seed": 7},
     }
 
+    # NERE-3520 SF-5: explicit --db-snapshot-mode frozen_readonly_profile is planned in dry-run argv & metrics.
+    rc_f = cli.main(["verify-factor-causality", "--dry-run", "--factor", "factors/demo.py", "--slot", "slot.yaml",
+                     "--db-snapshot-mode", "frozen_readonly_profile", "--output-root", str(out), "--run-id", "cg-p2-frozen"])
+    cg_f = json.loads(capsys.readouterr().out)
+    assert rc_f == 0 and cg_f["ok"] is True
+    assert cg_f["command"]["argv"] == [
+        "verify-factor-causality", "--factor", "factors/demo.py", "--slot", "slot.yaml",
+        "--db-snapshot-mode", "frozen_readonly_profile",
+    ]
+    assert cg_f["metrics"]["planned_db_snapshot_mode"] == "frozen_readonly_profile"
+    with pytest.raises(ValidationError):
+        contracts.VerifyFactorCausalityInput.model_validate({"db_snapshot_mode": "sampled"})
+
 
 def test_gate_evaluate_p2_matches_baseline(tmp_path: Path) -> None:
     request = _write_gate_v1_request(tmp_path)

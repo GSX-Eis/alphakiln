@@ -337,6 +337,12 @@ def build_parser(
     verify_causal.add_argument("--n-pit-samples", type=int, default=5)
     verify_causal.add_argument("--seed", type=int, default=42)
     verify_causal.add_argument("--on-failure", choices=("reject", "fallback"), default="reject")
+    verify_causal.add_argument(
+        "--db-snapshot-mode",
+        choices=("full_sha256", "frozen_readonly_profile"),
+        default="full_sha256",
+        help="Read-only database snapshot verification mode (default: full_sha256)",
+    )
     for subparser in (bar_analysis, analyze):
         subparser.add_argument("--slot", "--slot-config", dest="slot", help="SlotConfig YAML/JSON path or jq_ashare_local")
         subparser.add_argument("--market-db", help="Database ID in QUANT_DATA_BINDINGS.market_dbs")

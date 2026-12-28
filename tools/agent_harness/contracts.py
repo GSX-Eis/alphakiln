@@ -236,6 +236,7 @@ class VerifyFactorCausalityInput(_HarnessContract):
     no_cache: bool = False
     seed: int = 42
     on_failure: Literal["reject", "fallback"] = "reject"
+    db_snapshot_mode: Literal["full_sha256", "frozen_readonly_profile"] = "full_sha256"
 
     @model_validator(mode="after")
     def _validate_pool_selection(self) -> VerifyFactorCausalityInput:

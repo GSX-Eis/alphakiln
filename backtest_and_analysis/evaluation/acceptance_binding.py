@@ -8,15 +8,57 @@ import os
 import re
 import struct
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import numpy as np
 import pandas as pd
 
+from utils.data_store import quote
+from utils.market_db.errors import MarketDbProfileError
+from utils.market_db.storage import read_market_db_profile
 from utils.market_factor.schema import TABLE_COLUMNS, canonical_float_bits
 from utils.time_axis.frequency import Frequency
+
+SNAPSHOT_MODE_FULL = "full_sha256"
+SNAPSHOT_MODE_FROZEN_READONLY = "frozen_readonly_profile"
+VALID_SNAPSHOT_MODES = (SNAPSHOT_MODE_FULL, SNAPSHOT_MODE_FROZEN_READONLY)
+
+_FULL_HASH_CHUNK_BYTES = _SAMPLED_HEAD_BYTES = _SAMPLED_TAIL_BYTES = 1024 * 1024
+_SAMPLED_INTERIOR_COUNT = 14
+_SAMPLED_INTERIOR_BLOCK_BYTES = 256 * 1024
+_SAMPLED_BLOCKS_DOMAIN_PREFIX = b"alphakiln.db_sampled_blocks.v1\0"
+_FULL_VERIFICATION_SCOPE = "full_file_byte_digest"
+_FROZEN_VERIFICATION_SCOPE = "readonly_fd_metadata_profile_table_summaries_and_sampled_blocks"
+_TABLE_SUMMARY_DATE_COLUMNS = ("trade_date", "timestamp_utc", "session_date", "report_date", "pub_date", "date")
+_PROFILE_META_TABLES = frozenset({"market_db_profile", "market_db_profile_history"})
+_META_DATASET_COLUMNS = ("dataset_id", "target_table", "physical_table", "version", "source", "follow_head", "source_table")
+_STAT_FIELDS = ("db_size", "db_mtime_ns", "db_device", "db_inode")
+_FROZEN_ONLY_FIELDS = (
+    "db_id", "db_profile_hash", "db_data_version", "db_sampled_blocks_sha256", "db_sampled_bytes",
+    "db_table_summaries", "db_table_summaries_sha256", "db_snapshot_fingerprint_sha256", "db_snapshot_attestation",
+)
+_FROZEN_SNAPSHOT_FIELDS = ("db_snapshot_mode", *_STAT_FIELDS, *_FROZEN_ONLY_FIELDS)
+_FROZEN_FINGERPRINT_KEYS = (
+    "db_snapshot_mode", "db_id", "db_profile_hash", "db_data_version", *_STAT_FIELDS,
+    "db_sampled_blocks_sha256", "db_sampled_bytes", "db_table_summaries_sha256",
+)
+_SHA256_RE = re.compile("[0-9a-f]{64}")
+
+
+def normalize_snapshot_mode(value: str | None) -> str:
+    """Validate an explicit database snapshot mode, defaulting None to full_sha256."""
+    if value is None:
+        return SNAPSHOT_MODE_FULL
+    if isinstance(value, str) and value in VALID_SNAPSHOT_MODES:
+        return value
+    raise ValueError("Invalid acceptance evidence: db_snapshot_mode")
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
 
 
 def _require(condition, field):
@@ -200,13 +242,16 @@ def verify_dual_cold_start(cold_run_1, cold_run_2):
     execution settings, launch ID and output_root when supplied.
     """
     a, b = cold_run_1["evidence"], cold_run_2["evidence"]
+    modes = []
     for evidence in (a, b):
-        _check_snapshot_digest(evidence)
+        modes.append(_validate_snapshot_evidence(evidence))
         for field in ("factor_source_sha256", "dependency_closure_sha256", "config_sha256"):
             digest = evidence.get(field)
-            _require(_text(digest) and re.fullmatch("[0-9a-f]{64}", digest), field)
+            _require(_text(digest) and _is_sha256_hex(digest), field)
         _require(isinstance(evidence.get("execution"), dict) and evidence["execution"], "execution")
         _require(_text(evidence.get("execution_id")), "execution_id")
+    mode_a, mode_b = modes
+    _require(mode_a == mode_b, "db_snapshot_mode")
     _require(a["execution_id"] != b["execution_id"], "independent execution_id")
     _require((a.get("output_root") is None) == (b.get("output_root") is None), "output_root")
     first, second = _launch_paths(cold_run_1), _launch_paths(cold_run_2)
@@ -215,11 +260,21 @@ def verify_dual_cold_start(cold_run_1, cold_run_2):
     _require(a["receipt"] != b["receipt"] and
              a["raw_sha256"].get("batches.jsonl") != b["raw_sha256"].get("batches.jsonl"),
              "independent write receipts")
-    for field in ("factor_source_sha256", "dependency_closure_sha256", "db_snapshot_sha256",
+    for field in ("factor_source_sha256", "dependency_closure_sha256",
                   "provider", "slot_id", "slot_config_hash", "calendar_id", "calendar_hash", "profile_hash",
                   "adjustment_policy", "frequency", "output_frequency", "start_date", "end_date", "execution"):
         _require(a.get(field) is not None and _json(a[field]) == _json(b.get(field)), field)
-    for field in ("commit_sha", "closure_hashes", "db_size", "db_mtime_ns", "db_device", "db_inode", "analysis_mode"):
+    if mode_a == SNAPSHOT_MODE_FULL:
+        _require(a.get("db_snapshot_sha256") is not None and a["db_snapshot_sha256"] == b.get("db_snapshot_sha256"),
+                 "db_snapshot_sha256")
+        for field in ("db_size", "db_mtime_ns", "db_device", "db_inode"):
+            _require(_json(a.get(field)) == _json(b.get(field)), field)
+    else:
+        for field in _FROZEN_SNAPSHOT_FIELDS:
+            _require(a.get(field) is not None and _json(a[field]) == _json(b.get(field)), field)
+        _require(a["db_profile_hash"] == a["profile_hash"] and b["db_profile_hash"] == b["profile_hash"],
+                 "db_profile_hash")
+    for field in ("commit_sha", "closure_hashes", "analysis_mode"):
         _require(_json(a.get(field)) == _json(b.get(field)), field)
     _require(_pool_map(a.get("period_pools_map_mat")) == _pool_map(b.get("period_pools_map_mat")), "period pools")
     _require(_cold_config(cold_run_1) == _cold_config(cold_run_2), "frozen config")
@@ -250,39 +305,41 @@ def factor_source_sha256(factor_cls) -> str | None:
     return digest
 
 
-def capture_inputs(connection, *, commit_sha, closure, execution):
+def capture_inputs(connection, *, commit_sha, closure, execution, snapshot_mode: str = SNAPSHOT_MODE_FULL):
     """Sample the active DuckDB file and the independently resolved dependency closure.
 
     Call in each stage with the opened connection, observed revision, a mapping
     of stable dependency names to files and resolved common execution settings.
     """
+    mode = normalize_snapshot_mode(snapshot_mode)
     _require(closure and execution, "closure and execution")
     _require(re.fullmatch("[0-9a-f]{40}", commit_sha), "commit_sha")
     hashes = {name: _file(Path(file)) for name, file in closure.items()}
     return dict(commit_sha=commit_sha, closure_hashes=hashes, dependency_closure_sha256=_sha(_json(hashes)),
-                execution=json.loads(_json(execution))) | database_snapshot(connection)
+                execution=json.loads(_json(execution))) | database_snapshot(connection, snapshot_mode=mode)
 
 
 def _current_database(connection):
     return connection.execute(
-        "SELECT path, readonly FROM duckdb_databases() WHERE database_name=current_database()"
+        "SELECT database_name, path, readonly FROM duckdb_databases() WHERE database_name=current_database()"
     ).fetchone()
 
 
-def try_database_snapshot(connection) -> dict[str, Any] | None:
+def try_database_snapshot(connection, *, snapshot_mode: str = SNAPSHOT_MODE_FULL) -> dict[str, Any] | None:
     """Ordinary execution may proceed without a verifiable physical snapshot."""
+    mode = normalize_snapshot_mode(snapshot_mode)
     if connection is None or not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
         return None
-    path, readonly = _current_database(connection)
-    return database_snapshot(connection) if path and readonly else None
+    _, path, readonly = _current_database(connection)
+    return database_snapshot(connection, snapshot_mode=mode) if path and readonly else None
 
 
-def database_snapshot(connection):
-    """Hash the open read-only DuckDB descriptor without reopening or moving its offset."""
-    path, readonly = _current_database(connection)
+def _open_readonly_database_fd(connection) -> tuple[str, Path, os.stat_result, int]:
+    catalog, path, readonly = _current_database(connection)
     _require(path and readonly, "opened read-only database")
     database = Path(path).resolve(strict=True)
     before = database.stat()
+    _require(before.st_size > 0 and before.st_mtime_ns > 0 and before.st_ctime_ns >= 0, "snapshot")
     directory = Path("/dev/fd")
     _require(directory.is_dir() and hasattr(os, "pread"), "open database descriptor unavailable")
     matches = []
@@ -300,23 +357,200 @@ def database_snapshot(connection):
             _require(os.readlink(entry) != f"{database} (deleted)", "replaced database")
     _require(len(matches) == 1, "ambiguous or replaced database descriptor")
     fd, = matches
-    digest = hashlib.sha256()
-    offset = 0
-    while block := os.pread(fd, 1024 * 1024, offset):
-        digest.update(block)
-        offset += len(block)
+    return catalog, database, before, fd
+
+
+def _verify_unchanged_database_fd(
+    fd: int, database: Path, before: os.stat_result, *, expected_size: int | None = None
+) -> None:
+    size = before.st_size if expected_size is None else expected_size
     for after in (os.fstat(fd), database.stat()):
-        _require(os.path.samestat(before, after) and offset == before.st_size == after.st_size
-                 and before.st_mtime_ns == after.st_mtime_ns and before.st_ctime_ns == after.st_ctime_ns,
-                 "snapshot changed")
-    return dict(db_snapshot_sha256=digest.hexdigest(), db_size=offset, db_mtime_ns=before.st_mtime_ns,
-                db_device=before.st_dev, db_inode=before.st_ino)
+        _require(
+            os.path.samestat(before, after)
+            and size == before.st_size == after.st_size
+            and before.st_mtime_ns == after.st_mtime_ns
+            and before.st_ctime_ns == after.st_ctime_ns,
+            "snapshot changed",
+        )
+
+
+def _pread_exact(fd: int, length: int, offset: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < length:
+        block = os.pread(fd, length - len(buf), offset + len(buf))
+        _require(bool(block), "snapshot changed")
+        buf.extend(block)
+    _require(len(buf) == length, "snapshot changed")
+    return bytes(buf)
+
+
+def _sampled_block_ranges(size: int) -> list[tuple[int, int]]:
+    head, tail = _SAMPLED_HEAD_BYTES, _SAMPLED_TAIL_BYTES
+    count, block_len = _SAMPLED_INTERIOR_COUNT, _SAMPLED_INTERIOR_BLOCK_BYTES
+    _require(size > 0 and head > 0 and tail > 0 and count > 0 and block_len > 0, "snapshot sampling bounds")
+    if size <= head + tail:
+        return [(off, min(_FULL_HASH_CHUNK_BYTES, size - off)) for off in range(0, size, _FULL_HASH_CHUNK_BYTES)]
+    span = size - head - tail
+    if span <= count * block_len:
+        mid = [(off, min(block_len, size - tail - off)) for off in range(head, size - tail, block_len)]
+    elif count == 1:
+        mid = [(head + (span - block_len) // 2, block_len)]
+    else:
+        mid = [(head + (i * (span - block_len)) // (count - 1), block_len) for i in range(count)]
+    return [(0, head), *mid, (size - tail, tail)]
+
+
+def _sampled_blocks_digest(fd: int, before: os.stat_result) -> tuple[str, int]:
+    digest = hashlib.sha256(_SAMPLED_BLOCKS_DOMAIN_PREFIX)
+    digest.update(struct.pack("<QQQ", before.st_size, before.st_mtime_ns, before.st_ctime_ns))
+    sampled_bytes = 0
+    for offset, length in _sampled_block_ranges(before.st_size):
+        block = _pread_exact(fd, length, offset)
+        digest.update(struct.pack("<QQ", offset, len(block)) + block)
+        sampled_bytes += len(block)
+    return digest.hexdigest(), sampled_bytes
+
+
+def _scalar_value(value: Any, *, preserve_scalar: bool = False) -> Any:
+    if value is None or (preserve_scalar and isinstance(value, (bool, int))):
+        return value
+    if isinstance(value, datetime):
+        return (value.astimezone(timezone.utc) if value.tzinfo is not None else value).isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip()
+    return text if preserve_scalar else (text or None)
+
+
+def _frozen_attestation(*, sampled_bytes: int, total_bytes: int, table_count: int) -> dict[str, Any]:
+    return {
+        "snapshot_mode": SNAPSHOT_MODE_FROZEN_READONLY,
+        "verification_scope": _FROZEN_VERIFICATION_SCOPE,
+        "covers_full_file_bytes": False,
+        "sampled_bytes": sampled_bytes,
+        "total_bytes": total_bytes,
+        "table_count_verified": table_count,
+    }
+
+
+def _frozen_snapshot_fingerprint(mapping: dict[str, Any]) -> str:
+    return _sha(_json({key: mapping[key] for key in _FROZEN_FINGERPRINT_KEYS}))
+
+
+def _collect_frozen_metadata(connection, catalog: str, profile: Any) -> tuple[str, dict[str, dict[str, Any]], str]:
+    try:
+        rows = connection.execute(
+            "SELECT c.table_schema, c.table_name, c.column_name "
+            "FROM information_schema.columns c JOIN information_schema.tables t "
+            "ON c.table_catalog=t.table_catalog AND c.table_schema=t.table_schema AND c.table_name=t.table_name "
+            "WHERE c.table_catalog=? AND c.table_schema IN ('main','meta') AND t.table_type='BASE TABLE' "
+            "ORDER BY c.table_schema, c.table_name, c.ordinal_position",
+            [catalog],
+        ).fetchall()
+    except duckdb.Error as exc:
+        raise ValueError(f"Invalid acceptance evidence: snapshot metadata ({exc})") from exc
+
+    main_tables: dict[str, list[str]] = {}
+    meta_tables: dict[str, dict[str, str]] = {}
+    for schema, table, col in rows:
+        if schema == "main":
+            if table.lower() not in _PROFILE_META_TABLES:
+                main_tables.setdefault(table, []).append(col)
+        else:
+            meta_tables.setdefault(table.lower(), {})[col.lower()] = col
+    _require(bool(main_tables), "frozen_readonly_profile base tables")
+
+    cat_sql = quote(catalog)
+    table_summaries: dict[str, dict[str, Any]] = {}
+    version_payload: dict[str, Any] = {
+        "db_id": profile.db_id, "profile_hash": profile.profile_hash,
+        "calendar_coverage": profile.calendar_coverage, "created_at_utc": profile.created_at_utc,
+    }
+    try:
+        for table in sorted(main_tables):
+            col_map = {c.lower(): c for c in main_tables[table]}
+            date_col = next((col_map[c] for c in _TABLE_SUMMARY_DATE_COLUMNS if c in col_map), None)
+            if date_col is not None:
+                c_val, lo, hi = connection.execute(
+                    f"SELECT COUNT(*), MIN({quote(date_col)}), MAX({quote(date_col)}) "
+                    f"FROM {cat_sql}.main.{quote(table)}"
+                ).fetchone()
+                table_summaries[table] = dict(row_count=int(c_val), date_column=date_col,
+                                              min_date=_scalar_value(lo), max_date=_scalar_value(hi))
+            else:
+                (c_val,) = connection.execute(f"SELECT COUNT(*) FROM {cat_sql}.main.{quote(table)}").fetchone()
+                table_summaries[table] = dict(row_count=int(c_val), date_column=None, min_date=None, max_date=None)
+
+        for meta_name, req_cols, all_required in (
+            ("cache_revision", ("generation",), True),
+            ("input_heads", ("target_table", "version"), True),
+            ("datasets", _META_DATASET_COLUMNS, False),
+        ):
+            col_map = meta_tables.get(meta_name)
+            if not col_map:
+                continue
+            picked = [col_map[c] for c in req_cols if c in col_map]
+            if (all_required and len(picked) != len(req_cols)) or not picked:
+                continue
+            cols_sql = ", ".join(quote(c) for c in picked)
+            m_rows = connection.execute(
+                f"SELECT {cols_sql} FROM {cat_sql}.meta.{quote(meta_name)} ORDER BY {cols_sql}"
+            ).fetchall()
+            version_payload[meta_name] = [
+                _scalar_value(r[0], preserve_scalar=True) if len(picked) == 1
+                else [_scalar_value(v, preserve_scalar=True) for v in r]
+                for r in m_rows
+            ]
+    except duckdb.Error as exc:
+        raise ValueError(f"Invalid acceptance evidence: snapshot metadata ({exc})") from exc
+
+    data_version = f"profile:{profile.db_id}:{profile.calendar_coverage}:{_sha(_json(version_payload))[:16]}"
+    return data_version, table_summaries, _sha(_json(table_summaries))
+
+
+def database_snapshot(connection, *, snapshot_mode: str = SNAPSHOT_MODE_FULL):
+    """Capture a verifiable read-only DuckDB snapshot in full_sha256 or frozen_readonly_profile mode."""
+    mode = normalize_snapshot_mode(snapshot_mode)
+    catalog, database, before, fd = _open_readonly_database_fd(connection)
+    if mode == SNAPSHOT_MODE_FULL:
+        digest = hashlib.sha256()
+        offset = 0
+        while block := os.pread(fd, _FULL_HASH_CHUNK_BYTES, offset):
+            digest.update(block)
+            offset += len(block)
+        _verify_unchanged_database_fd(fd, database, before, expected_size=offset)
+        return dict(db_snapshot_sha256=digest.hexdigest(), db_size=offset, db_mtime_ns=before.st_mtime_ns,
+                    db_device=before.st_dev, db_inode=before.st_ino)
+
+    try:
+        profile, _ = read_market_db_profile(connection, write=False)
+    except (MarketDbProfileError, duckdb.Error) as exc:
+        raise ValueError(f"Invalid acceptance evidence: market_db_profile ({exc})") from exc
+    data_version, table_summaries, table_summaries_sha256 = _collect_frozen_metadata(connection, catalog, profile)
+    sampled_blocks_sha256, sampled_bytes = _sampled_blocks_digest(fd, before)
+    _verify_unchanged_database_fd(fd, database, before)
+    snapshot: dict[str, Any] = dict(
+        db_snapshot_mode=SNAPSHOT_MODE_FROZEN_READONLY, db_id=profile.db_id, db_profile_hash=profile.profile_hash,
+        db_data_version=data_version, db_size=before.st_size, db_mtime_ns=before.st_mtime_ns,
+        db_device=before.st_dev, db_inode=before.st_ino, db_sampled_blocks_sha256=sampled_blocks_sha256,
+        db_sampled_bytes=sampled_bytes, db_table_summaries=table_summaries,
+        db_table_summaries_sha256=table_summaries_sha256,
+        db_snapshot_attestation=_frozen_attestation(
+            sampled_bytes=sampled_bytes, total_bytes=before.st_size, table_count=len(table_summaries),
+        ),
+    )
+    snapshot["db_snapshot_fingerprint_sha256"] = _frozen_snapshot_fingerprint(snapshot)
+    return snapshot
 
 
 def effective_input_metrics(run_id, snapshot, pools, start_date, end_date) -> dict[str, Any]:
     """Bind wrapper metrics to observed inputs without changing the dated acceptance evidence."""
-    digest = (snapshot or {}).get("db_snapshot_sha256")
-    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+    if not isinstance(snapshot, dict):
+        return {}
+    if "db_snapshot_mode" in snapshot and snapshot["db_snapshot_mode"] != SNAPSHOT_MODE_FULL:
+        return {}
+    digest = snapshot.get("db_snapshot_sha256")
+    if not _is_sha256_hex(digest):
         return {}
     if not isinstance(pools, dict) or not pools or not all(map(_text, pools)):
         return {}
@@ -335,12 +569,62 @@ def effective_input_metrics(run_id, snapshot, pools, start_date, end_date) -> di
     )}
 
 
-def _check_snapshot_digest(evidence):
-    digest = evidence.get("db_snapshot_sha256")
-    _require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "db_snapshot_sha256")
+def _validate_snapshot_evidence(mapping) -> str:
+    _require(isinstance(mapping, dict), "gate snapshot")
+    if "db_snapshot_mode" in mapping:
+        raw_mode = mapping["db_snapshot_mode"]
+        _require(isinstance(raw_mode, str) and raw_mode in VALID_SNAPSHOT_MODES, "db_snapshot_mode")
+        mode = raw_mode
+    else:
+        mode = SNAPSHOT_MODE_FULL
+    if mode == SNAPSHOT_MODE_FULL:
+        _require(_is_sha256_hex(mapping.get("db_snapshot_sha256")), "db_snapshot_sha256")
+        _require(not any(key in mapping for key in _FROZEN_ONLY_FIELDS), "mixed snapshot fields")
+        return mode
+
+    _require("db_snapshot_sha256" not in mapping, "db_snapshot_sha256 forbidden in frozen_readonly_profile")
+    _require(_text(mapping.get("db_id")), "db_id")
+    _require(_is_sha256_hex(mapping.get("db_profile_hash")), "db_profile_hash")
+    _require(_text(mapping.get("db_data_version")), "db_data_version")
+    for field in ("db_sampled_blocks_sha256", "db_table_summaries_sha256", "db_snapshot_fingerprint_sha256"):
+        _require(_is_sha256_hex(mapping.get(field)), field)
+    for field in ("db_size", "db_mtime_ns", "db_device", "db_inode", "db_sampled_bytes"):
+        _require(type(mapping.get(field)) is int and mapping[field] >= 0, field)
+    _require(mapping["db_size"] > 0 and mapping["db_mtime_ns"] > 0, "snapshot")
+    _require(0 < mapping["db_sampled_bytes"] <= mapping["db_size"], "db_sampled_bytes")
+
+    summaries = mapping.get("db_table_summaries")
+    _require(isinstance(summaries, dict) and bool(summaries), "db_table_summaries")
+    for table, summary in summaries.items():
+        _require(
+            _text(table)
+            and table.lower() not in _PROFILE_META_TABLES
+            and isinstance(summary, dict)
+            and set(summary.keys()) == {"row_count", "date_column", "min_date", "max_date"}
+            and type(summary["row_count"]) is int
+            and summary["row_count"] >= 0
+            and (summary["date_column"] is None or _text(summary["date_column"]))
+            and (summary["min_date"] is None or _text(summary["min_date"]))
+            and (summary["max_date"] is None or _text(summary["max_date"]))
+            and (summary["min_date"] is None) == (summary["max_date"] is None),
+            "db_table_summaries",
+        )
+        if summary["date_column"] is None or summary["row_count"] == 0:
+            _require(summary["min_date"] is None and summary["max_date"] is None, "db_table_summaries")
+    _require(_sha(_json(summaries)) == mapping["db_table_summaries_sha256"], "db_table_summaries_sha256")
+
+    attestation = mapping.get("db_snapshot_attestation")
+    expected_attestation = _frozen_attestation(
+        sampled_bytes=mapping["db_sampled_bytes"], total_bytes=mapping["db_size"], table_count=len(summaries),
+    )
+    _require(isinstance(attestation, dict) and attestation.get("covers_full_file_bytes") is False
+             and _json(attestation) == _json(expected_attestation), "db_snapshot_attestation")
+    _require(_frozen_snapshot_fingerprint(mapping) == mapping["db_snapshot_fingerprint_sha256"],
+             "db_snapshot_fingerprint_sha256")
+    return mode
 
 
-def _check_gate_provenance(metrics, expected, mat, mat_inputs):
+def _check_gate_provenance(metrics, expected, mat, mat_inputs, gate_inputs) -> str:
     params = metrics.get("gate_parameters")
     report = metrics["causal_gate"]
     fields = {"seed", "n_truncations", "n_pit_samples", "analysis_mode", "on_failure", "use_cache"}
@@ -351,15 +635,29 @@ def _check_gate_provenance(metrics, expected, mat, mat_inputs):
              and type(params["n_truncations"]) is int and params["n_truncations"] >= 5
              and type(params["n_pit_samples"]) is int and params["n_pit_samples"] >= 3, "gate parameters")
     snapshot = metrics.get("db_snapshot")
-    _require(isinstance(snapshot, dict), "gate snapshot")
-    _check_snapshot_digest(snapshot)
-    for field in ("db_size", "db_mtime_ns", "db_device", "db_inode"):
-        _require(type(snapshot.get(field)) is int and snapshot[field] >= 0, field)
-    _require(snapshot["db_size"] > 0 and snapshot["db_mtime_ns"] > 0, "snapshot")
-    for source in (mat, mat_inputs):
-        _check_snapshot_digest(source)
-        for key in ("db_snapshot_sha256", "db_size", "db_mtime_ns", "db_device", "db_inode"):
-            _require(type(source.get(key)) is type(snapshot[key]) and source[key] == snapshot[key], "stage inputs " + key)
+    mode = _validate_snapshot_evidence(snapshot)
+    for source in (mat, mat_inputs, gate_inputs):
+        _require(_validate_snapshot_evidence(source) == mode, "stage inputs db_snapshot_mode")
+    if mode == SNAPSHOT_MODE_FULL:
+        for field in ("db_size", "db_mtime_ns", "db_device", "db_inode"):
+            _require(type(snapshot.get(field)) is int and snapshot[field] >= 0, field)
+        _require(snapshot["db_size"] > 0 and snapshot["db_mtime_ns"] > 0, "snapshot")
+        for source in (mat, mat_inputs, gate_inputs):
+            for key in ("db_snapshot_sha256", "db_size", "db_mtime_ns", "db_device", "db_inode"):
+                _require(type(source.get(key)) is type(snapshot[key]) and source[key] == snapshot[key],
+                         "stage inputs " + key)
+        return mode
+
+    for source in (mat, mat_inputs, gate_inputs):
+        for key in _FROZEN_SNAPSHOT_FIELDS:
+            _require(_json(source.get(key)) == _json(snapshot[key]), "stage inputs " + key)
+    _require(
+        snapshot["db_profile_hash"] == mat.get("profile_hash") == metrics.get("profile_hash"),
+        "db_profile_hash",
+    )
+    if metrics.get("db_id") is not None:
+        _require(snapshot["db_id"] == metrics["db_id"], "db_id")
+    return mode
 
 
 def _execution_artifact(raw, config_bytes, evidence):
@@ -488,7 +786,7 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_inputs,
                                     raw_invariants=None):
     """Bind observed stage inputs to a single-factor Harness JSON and verified store."""
     mat = materialization["evidence"]
-    _check_snapshot_digest(mat)
+    _validate_snapshot_evidence(mat)
     payload = json.loads(causal_report_bytes)
     _require(payload["ok"] is True and payload["exit_code"] == 0
              and payload["command"]["name"] == "verify-factor-causality"
@@ -496,7 +794,7 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_inputs,
     metrics = payload["metrics"]
     report = metrics["causal_gate"]
     _require(metrics["causal_gates"] == [report], "single gate")
-    _check_gate_provenance(metrics, gate_parameters, mat, mat_inputs)
+    snapshot_mode = _check_gate_provenance(metrics, gate_parameters, mat, mat_inputs, gate_inputs)
     canonical = _materialized(**materialization)
     identity = materialization["store"].list_identities().iloc[0]
     _require(metrics.get("code_version") == identity.code_version == mat_inputs.get("commit_sha")
@@ -524,7 +822,8 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_inputs,
     effective_inputs = metrics.get("effective_inputs")
     if effective_inputs is not None:
         _require(
-            isinstance(effective_inputs, dict)
+            snapshot_mode == SNAPSHOT_MODE_FULL
+            and isinstance(effective_inputs, dict)
             and effective_inputs.get("snapshot_sha256") == metrics["db_snapshot"]["db_snapshot_sha256"]
             and effective_inputs.get("period_pools_sha256") == period_pools_digest
             and effective_inputs.get("instruments_sha256") == _sha(_json(_members(metrics["instruments"]))),
@@ -538,6 +837,12 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_inputs,
           raw_invariants)
     config = json.loads(config_bytes)
     _require(all(config["analysis_period"][k] == mat[k] for k in ("start_date", "end_date")), "config window")
+    if "db_snapshot_mode" in config or (
+        isinstance(config.get("analysis_settings"), dict) and "db_snapshot_mode" in config["analysis_settings"]
+    ):
+        from utils.config.analysis import resolve_optional_db_snapshot_mode
+
+        _require(resolve_optional_db_snapshot_mode(config) == snapshot_mode, "config db_snapshot_mode")
     _require(step1_report_bytes and Path(config["results_database"]["factor_values_store"]).resolve()
              == materialization["store"].root, "config store")
     _execution_artifact(execution_result_bytes, config_bytes, mat)
@@ -549,8 +854,18 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_inputs,
     common = _checked_inputs(mat_inputs, resolved)
     _require(_json(common) == _json(_checked_inputs(gate_inputs, resolved)), "stage inputs")
     common.update(observed)
+    snapshot_attestation = (
+        {
+            "snapshot_mode": SNAPSHOT_MODE_FULL,
+            "verification_scope": _FULL_VERIFICATION_SCOPE,
+            "covers_full_file_bytes": True,
+        }
+        if snapshot_mode == SNAPSHOT_MODE_FULL
+        else metrics["db_snapshot"]["db_snapshot_attestation"]
+    )
     return json.loads(_json(dict(
-        common=common, materialization=mat, execution_result_sha256=_sha(execution_result_bytes),
+        common=common, materialization=mat, snapshot_attestation=snapshot_attestation,
+        execution_result_sha256=_sha(execution_result_bytes),
         config_sha256=_sha(config_bytes),
         step1_report_sha256=_sha(step1_report_bytes), gate=report, gate_parameters=gate_parameters,
         period_pools_map_gate=gate_pools, causal_report_sha256=_sha(causal_report_bytes),
