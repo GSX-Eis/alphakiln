@@ -1511,20 +1511,102 @@ def _native_bar_pool_mini_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[
     db = build_native_cn_equity_mini_db(root / "mini.duckdb", include_5m=False)
     slot_pit = (REPO_ROOT / "config/markets/cn_equity_bars_v1/slots/01_daily.yaml").resolve()
     slot_raw = root / "slot_raw.yaml"
-    slot_raw.write_text(
-        slot_pit.read_text(encoding="utf-8").replace("adjustment_policy: dynamic_pit", "adjustment_policy: none"),
+    raw_yaml = slot_pit.read_text(encoding="utf-8")
+    assert "adjustment: dynamic_pit" in raw_yaml
+    slot_raw.write_text(raw_yaml.replace("adjustment: dynamic_pit", "adjustment: none", 1), encoding="utf-8")
+    return db, slot_pit, slot_raw
+
+
+def test_native_pool_fixture_covers_both_adjustment_routes(_native_bar_pool_mini_db: tuple[Path, Path, Path]) -> None:
+    """P1-4 (NERE-3481 R1): verify fixture covers both dynamic_pit and none adjustment routes."""
+    _, pit_slot, raw_slot = _native_bar_pool_mini_db
+    assert load_slot_config(pit_slot).bar_feed.options["adjustment"] == "dynamic_pit"
+    assert load_slot_config(raw_slot).bar_feed.options["adjustment"] == "none"
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_causal_gate_checks_value_used_on_reentry(
+    tmp_path: Path,
+    _native_bar_pool_mini_db: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    slot_kind: str,
+) -> None:
+    """P0-1 (NERE-3481 R1 · I1): dynamic gate must reject lookahead on T-1 exit bar persisted for reentry."""
+    db, pit_slot, raw_slot = _native_bar_pool_mini_db
+    slot = raw_slot if slot_kind == "raw" else pit_slot
+    source = tmp_path / f"exit_lead_{slot_kind}.py"
+    source.write_text(
+        "from utils.factor_base import FactorBase\n"
+        "class ExitLead(FactorBase):\n"
+        "    DATA_FREQUENCY = OUTPUT_FREQUENCY = '1d'\n"
+        "    CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0\n"
+        "    def calculate_factor(self, data):\n"
+        "        exit_row = data.instrument_id.eq('000001.XSHE') & data.session_id.eq('2026-01-08')\n"
+        "        lead = data.groupby('instrument_id').close.shift(-1) / data.close\n"
+        "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=(data.close / data.open).where(~exit_row, lead))\n",
         encoding="utf-8",
     )
-    return db, slot_pit, slot_raw
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2026-01-05": [a, b], "2026-01-08": [b], "2026-01-09": [a, b]}
+    proc = _run_cli_inprocess(
+        capsys, monkeypatch, "verify-factor-causality",
+        "--factor", str(source), "--slot", str(slot), "--slot-db", str(db),
+        "--analysis-mode", "cross_sectional", "--period-pools-json", json.dumps(pools),
+        "--start-date", "2026-01-05", "--end-date", "2026-01-13", "--no-cache",
+        "--n-truncations", "5", "--n-pit-samples", "3", "--seed", "12",
+        "--output-root", str(tmp_path / "out"),
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout)["metrics"]["causal_gate"]["failure_reason"] == "lookahead_truncation_mismatch"
+
+
+@pytest.mark.parametrize("mode", ["factor", "both"])
+def test_pool_exit_preserves_section_and_calendar(mode: str) -> None:
+    """P1-1 (NERE-3481 R1 · I4): out-of-pool exit isolates cross-section without stitching rolling calendar slots."""
+    from types import SimpleNamespace
+    from backtest_and_analysis.evaluation.causal_gate import _eval_bar_grid_factor_frame
+    from utils.contracts.factor_bridge import bar_factor_frame, session_rolling
+
+    days = pd.date_range("2026-01-05", periods=4, tz="UTC")
+    grid = pd.DataFrame(dict(
+        timestamp_utc=days.repeat(2),
+        session_id=days.strftime("%Y-%m-%d").repeat(2),
+        instrument_id=["A", "B"] * 4,
+        close=[10, 1, 20, 1, 90, 1, 40, 1],
+        observed=True,
+    ))
+
+    def calculate(data: pd.DataFrame) -> pd.DataFrame:
+        if mode == "factor":
+            denominator = data.groupby("session_id").close.transform("mean")
+        else:
+            denominator = session_rolling(data, "close", 3, min_periods=3, within_session=False)
+        return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / denominator)
+
+    factor = SimpleNamespace(
+        use_dynamic_pool=True,
+        dynamic_pool_mode=mode,
+        stock_pools_by_period={"2026-01-05": ["A", "B"], "2026-01-07": ["B"], "2026-01-08": ["A", "B"]},
+        get_stock_pool_for_date=lambda day: ["B"] if day == "2026-01-07" else ["A", "B"],
+        calculate_factor=calculate,
+    )
+    values = _eval_bar_grid_factor_frame(factor, grid, bar_factor_frame=bar_factor_frame)
+    result = values.set_index(["timestamp_utc", "instrument_id"]).factor_value
+    if mode == "factor":
+        assert result.loc[days[2], "B"] == pytest.approx(1.0)
+    else:
+        assert pd.isna(result.loc[days[3], "A"]) or result.loc[days[3], "A"] == pytest.approx(40 / 50)
 
 
 @pytest.mark.parametrize("case", [
     "reentry_rolling_pit",
     "reentry_rolling_raw",
+    "cs_in_pool_factor_pass",
     "cs_in_pool_both_pass",
-    "cs_future_entrant_leak_reject",
     "future_rebalance_shift_leak_reject",
     "cli_inline_and_conflict",
+    "cli_empty_period_and_post_window",
 ])
 def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
     tmp_path: Path,
@@ -1601,7 +1683,7 @@ def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
                 fac.close()
         return
 
-    if case in ("cs_in_pool_both_pass", "cs_future_entrant_leak_reject"):
+    if case in ("cs_in_pool_factor_pass", "cs_in_pool_both_pass"):
         mode_line = "        kwargs['dynamic_pool_mode'] = 'both'\n" if case == "cs_in_pool_both_pass" else ""
         f_py = tmp_path / f"{case}.py"
         f_py.write_text(
@@ -1628,13 +1710,9 @@ def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
             "--output-root", str(tmp_path / "out"),
         )
         payload = json.loads(proc.stdout)
-        if case == "cs_in_pool_both_pass":
-            assert proc.returncode == 0, proc.stdout + proc.stderr
-            assert payload["metrics"]["causal_gate"]["causal_passed"] is True
-            assert payload["metrics"]["period_pools_map_gate"] == rotate_pools
-        else:
-            assert proc.returncode == 4 and payload["ok"] is False
-            assert payload["metrics"]["causal_gate"]["failure_reason"] == "lookahead_truncation_mismatch"
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert payload["metrics"]["causal_gate"]["causal_passed"] is True
+        assert payload["metrics"]["period_pools_map_gate"] == rotate_pools
         return
 
     if case == "future_rebalance_shift_leak_reject":
@@ -1665,7 +1743,7 @@ def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
         assert payload["metrics"]["causal_gate"]["failure_reason"] == "lookahead_truncation_mismatch"
         return
 
-    # cli_inline_and_conflict: inline JSON matches file JSON; conflicting flags and invalid JSON fail with exit 2.
+    # cli_inline_and_conflict / cli_empty_period_and_post_window
     f_py = tmp_path / "ratio_cli.py"
     f_py.write_text(
         "from utils.factor_base import FactorBase\n"
@@ -1677,6 +1755,32 @@ def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
         "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=data['close'] / data['open'])\n",
         encoding="utf-8",
     )
+    if case == "cli_empty_period_and_post_window":
+        # P1-2: legal empty period passes CLI and stays in period_pools_map_gate.
+        empty_mid = {"2026-01-05": ["000001.XSHE", "000002.XSHE"], "2026-01-08": [], "2026-01-09": ["000001.XSHE", "000002.XSHE"]}
+        p_empty_mid = _run_cli_inprocess(
+            capsys, monkeypatch,
+            "verify-factor-causality", "--factor", str(f_py), "--slot", str(slot_pit),
+            "--slot-db", str(db), "--period-pools-json", json.dumps(empty_mid),
+            "--start-date", "2026-01-05", "--end-date", "2026-01-13",
+            "--analysis-mode", "cross_sectional", "--no-cache",
+            "--n-truncations", "2", "--n-pit-samples", "1", "--output-root", str(tmp_path / "out_empty_mid"),
+        )
+        assert p_empty_mid.returncode == 0, p_empty_mid.stdout + p_empty_mid.stderr
+        assert json.loads(p_empty_mid.stdout)["metrics"]["period_pools_map_gate"] == empty_mid
+
+        # P1-3: post-window period key is rejected by CLI precondition (exit 2).
+        post_win = {"2026-01-05": ["000001.XSHE"], "2026-01-09": ["000002.XSHE"], "2026-02-01": ["600000.XSHG"]}
+        p_post = _run_cli_inprocess(
+            capsys, monkeypatch,
+            "verify-factor-causality", "--factor", str(f_py), "--slot", str(slot_pit),
+            "--slot-db", str(db), "--period-pools-json", json.dumps(post_win),
+            "--start-date", "2026-01-05", "--end-date", "2026-01-13",
+            "--analysis-mode", "cross_sectional", "--no-cache", "--output-root", str(tmp_path / "out_post"),
+        )
+        assert p_post.returncode == 2 and json.loads(p_post.stdout)["ok"] is False
+        return
+
     unsorted_pools = {
         "2026-01-12": ["600000.XSHG", "000002.XSHE", "000002.XSHE"],
         "2026-01-05": ["000002.XSHE", "000001.XSHE"],

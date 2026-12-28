@@ -148,7 +148,12 @@ def _members(ids):
 
 def _pool_map(pools):
     _require(isinstance(pools, dict) and pools and all(map(_text, pools)), "period pools")
-    return {key: _members(ids) for key, ids in pools.items()}
+    normalized = {}
+    for key, ids in pools.items():
+        _require(isinstance(ids, list) and all(map(_text, ids)), "period pools")
+        normalized[key] = sorted(set(ids))
+    _require(any(normalized.values()), "period pools")
+    return normalized
 
 
 def _launch_paths(run):
@@ -450,7 +455,9 @@ def _gate_pools(metrics, materialized, resolved):
         from utils.factor_core.legacy_storage import _parse_stock_pool_intervals
 
         gate = _pool_map(metrics["period_pools_map_gate"])
-        _parse_stock_pool_intervals(gate)
+        intervals = _parse_stock_pool_intervals(gate)
+        end_ts = pd.Timestamp(_day(end))
+        _require(all(start_ts <= end_ts for start_ts, _, _ in intervals), "period pools")
         gate_union = sorted({code for ids in gate.values() for code in ids})
         _require(_members(metrics.get("instruments")) == gate_union, "period pools")
         _require(gate == pools, "period pools")

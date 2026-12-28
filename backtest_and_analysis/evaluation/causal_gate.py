@@ -427,21 +427,33 @@ def _scoped_dynamic_pool_prefix(factor: Any, max_session_date: pd.Timestamp | No
 def _eval_bar_grid_factor_frame(
     factor: Any, win_in: pd.DataFrame, *, bar_factor_frame: Any,
 ) -> pd.DataFrame:
-    """Evaluate a bar-grid factor with dynamic pool input filtering and output masking."""
+    """Evaluate a bar-grid factor with calendar-preserving out-of-pool NaN masking."""
     if not _is_dynamic_pool_active(factor) or win_in.empty or "session_id" not in win_in.columns:
         return bar_factor_frame(factor.calculate_factor(win_in))
     pool_mask = bar_bridge._pool_mask(factor, win_in)
     mode = getattr(factor, "dynamic_pool_mode", "factor")
-    calc_in = win_in if mode == "factor" else win_in.loc[pool_mask]
+    calc_in = win_in.copy()
+    out_of_pool = ~pool_mask
+    if out_of_pool.any():
+        for col in _numeric_feature_columns(calc_in):
+            if pd.api.types.is_bool_dtype(calc_in[col].dtype):
+                if col == "is_complete":
+                    calc_in.loc[out_of_pool, col] = False
+                continue
+            if not pd.api.types.is_float_dtype(calc_in[col].dtype):
+                calc_in[col] = calc_in[col].astype(float)
+            calc_in.loc[out_of_pool, col] = np.nan
+        if "observed" in calc_in.columns:
+            calc_in.loc[out_of_pool, "observed"] = False
     expected = win_in[_BAR_KEYS].reset_index(drop=True)
     expected.attrs = {}
-    if calc_in.empty:
+    if not pool_mask.any():
         return expected.assign(factor_value=np.nan)
     raw_out = bar_factor_frame(factor.calculate_factor(calc_in))
     raw_out.attrs = {}
     values = expected.merge(raw_out, on=_BAR_KEYS, how="left", validate="one_to_one")
     if mode in ("factor", "both"):
-        values.loc[~pool_mask, "factor_value"] = np.nan
+        values.loc[out_of_pool, "factor_value"] = np.nan
     return values
 
 
@@ -2407,12 +2419,13 @@ def _verify_slot_factor(
         p_cutoffs = _find_period_boundary_cutoffs(obs_interior, obs_cutoffs)
         priority = list(dict.fromkeys([*pool_b_cutoffs, *b_cutoffs[:1], *p_cutoffs[:1], *b_cutoffs[1:]]))
         selected = _select_cutoffs(obs_interior, n_truncations, rng, priority=priority)
-        return obs_cutoffs, obs_interior, b_cutoffs, p_cutoffs, priority, selected
+        return obs_cutoffs, obs_interior, b_cutoffs, pool_b_cutoffs, p_cutoffs, priority, selected
 
     pre_grid = pristine_full_grid if bar_grid else prefetch["raw_unadjusted_grid"]
     cutoffs: list[pd.Timestamp] = []
     interior: list[pd.Timestamp] = []
     boundary_cutoffs: list[pd.Timestamp] = []
+    pool_boundary_cutoffs: list[pd.Timestamp] = []
     period_cutoffs: list[pd.Timestamp] = []
     trunc_priority: list[pd.Timestamp] = []
     pre_trunc_cutoffs: list[pd.Timestamp] | None = None
@@ -2422,7 +2435,7 @@ def _verify_slot_factor(
         resolved = _resolve_slot_cutoffs(pre_grid)
         if resolved is None:
             return _insufficient_observed_rejection()
-        cutoffs, interior, boundary_cutoffs, period_cutoffs, trunc_priority, pre_trunc_cutoffs = resolved
+        cutoffs, interior, boundary_cutoffs, pool_boundary_cutoffs, period_cutoffs, trunc_priority, pre_trunc_cutoffs = resolved
         if pre_trunc_cutoffs:
             sub_clock_0 = clock.loc[clock[_AVAILABLE].le(pre_trunc_cutoffs[0])].copy()
             trunc_0_df = _eval_slot_trunc_clock(factor, runner_fn, sub_clock_0, bar_grid=bar_grid)
@@ -2434,7 +2447,7 @@ def _verify_slot_factor(
         resolved = _resolve_slot_cutoffs(full_grid)
         if resolved is None:
             return _insufficient_observed_rejection()
-        cutoffs, interior, boundary_cutoffs, period_cutoffs, trunc_priority, trunc_cutoffs = resolved
+        cutoffs, interior, boundary_cutoffs, pool_boundary_cutoffs, period_cutoffs, trunc_priority, trunc_cutoffs = resolved
     else:
         trunc_cutoffs = pre_trunc_cutoffs
     pre_tau_0 = pre_trunc_cutoffs[0] if pre_trunc_cutoffs else None
@@ -2462,6 +2475,30 @@ def _verify_slot_factor(
         factor, clock, runner_fn, full_df, trunc_cutoffs, trunc_0_df,
         bar_grid=bar_grid, pre_tau_0=pre_tau_0, state=state, rtol=rtol, atol=atol,
     )
+    if state["reason"] is None and bar_grid and _is_dynamic_pool_active(factor):
+        # Verify unfiltered union values persisted for T-1 pre-entry/pre-reentry materialization.
+        union_cutoffs = sorted(dict.fromkeys([*trunc_cutoffs, *pool_boundary_cutoffs]))
+        with _unfiltered_pool_state(factor):
+            union_full_df = runner_fn(clock, clock)
+            for tau in union_cutoffs:
+                if state["reason"] is not None:
+                    break
+                sub_clock = clock.loc[clock[_AVAILABLE].le(tau)].copy()
+                union_trunc_df = runner_fn(sub_clock, sub_clock)
+                union_full_slice = sub_clock[_BAR_KEYS].merge(
+                    union_full_df, on=_BAR_KEYS, how="left", validate="one_to_one",
+                )
+                _record_compare(
+                    state,
+                    union_full_slice,
+                    union_trunc_df,
+                    keys=_BAR_KEYS,
+                    cutoff=tau,
+                    check_type="dynamic_pool_union_truncation",
+                    reason="lookahead_truncation_mismatch",
+                    rtol=rtol,
+                    atol=atol,
+                )
     if (
         state["reason"] is None and bar_grid
         and getattr(factor.slot, "provider_kind", None) == "cn_equity_bars"
@@ -3274,6 +3311,43 @@ def _verify_dynamic_bar_grid_factor(
         eval_bar_win=_eval_bar_win, bar_factor_frame=bar_factor_frame,
         state=state, rtol=rtol, atol=atol,
     )
+    if state["reason"] is None and _is_dynamic_pool_active(factor):
+        # Verify unfiltered union values persisted for T-1 pre-entry/pre-reentry materialization.
+        union_cutoffs = sorted(dict.fromkeys([*trunc_cutoffs, *pool_bar_cutoffs]))
+        with _unfiltered_pool_state(factor):
+            if pit_enabled:
+                assert fixed_full_in is not None and fixed_times is not None
+                _bind_bar_context(factor, fixed_full_bars, fixed_full_in, calendars)
+                union_full_df = bar_factor_frame(factor.calculate_factor(fixed_full_in.copy()))
+            else:
+                union_full_df = _eval_bar_win(bar_ctx["raw_work"].copy(), None)
+            for tau in union_cutoffs:
+                if state["reason"] is not None:
+                    break
+                sub_raw = bar_ctx["raw_work"].loc[bar_ctx["raw_times"].le(tau)].copy()
+                if pit_enabled:
+                    assert fixed_full_in is not None and fixed_times is not None
+                    union_sub_df = _eval_bar_win(
+                        sub_raw, tau,
+                        pre_adj=fixed_full_in.loc[fixed_times.le(tau)],
+                        pre_bars=fixed_full_bars,
+                    )
+                else:
+                    union_sub_df = _eval_bar_win(sub_raw, None)
+                union_full_slice = sub_raw[_BAR_KEYS].merge(
+                    union_full_df, on=_BAR_KEYS, how="left", validate="one_to_one",
+                )
+                _record_compare(
+                    state,
+                    union_full_slice,
+                    union_sub_df,
+                    keys=_BAR_KEYS,
+                    cutoff=tau,
+                    check_type="dynamic_pool_union_truncation",
+                    reason="lookahead_truncation_mismatch",
+                    rtol=rtol,
+                    atol=atol,
+                )
     bar_pit_cache: dict[pd.Timestamp, pd.DataFrame] = {}
     active_bar_probe_tau, pit_cutoffs, pit_candidates, split_bar_cutoffs = _run_dynamic_bar_future_and_scale_probes(
         factor, bar_ctx, full_df, fixed_full_in, fixed_full_bars, fixed_times,

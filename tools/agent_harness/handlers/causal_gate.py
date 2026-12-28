@@ -107,9 +107,11 @@ def _load_period_pools_json(raw: str) -> dict[str, list[str]]:
     for key, ids in payload.items():
         if not isinstance(key, str) or not key.strip():
             raise ValueError("--period-pools-json keys must be non-empty strings")
-        if not isinstance(ids, list) or not ids or not all(isinstance(x, str) and x.strip() for x in ids):
-            raise ValueError(f"--period-pools-json[{key!r}] must be a non-empty list of non-empty instrument IDs")
+        if not isinstance(ids, list) or not all(isinstance(x, str) and x.strip() for x in ids):
+            raise ValueError(f"--period-pools-json[{key!r}] must be a list of non-empty instrument IDs")
         normalized[key] = sorted({x.strip() for x in ids})
+    if not any(normalized.values()):
+        raise ValueError("--period-pools-json must contain at least one instrument across periods")
     FactorBase._parse_stock_pool_intervals(normalized)
     return dict(sorted(normalized.items()))
 
@@ -363,6 +365,17 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                 if params.period_pools_json is not None
                 else None
             )
+            if period_pools is not None:
+                import pandas as pd
+                from utils.factor_base import FactorBase
+
+                end_ts = pd.Timestamp(end_date).normalize()
+                for period_key, ids in period_pools.items():
+                    (period_start, _, _), = FactorBase._parse_stock_pool_intervals({period_key: ids})
+                    if period_start > end_ts:
+                        raise ValueError(
+                            f"--period-pools-json period key {period_key!r} starts after end_date {end_date!r}"
+                        )
             requested = None if period_pools is not None else _default_instruments_for_slot(slot, params.instruments)
             consumed_pools: list[list[str]] = []
             consumed_period_maps: list[dict[str, list[str]] | None] = []

@@ -948,23 +948,45 @@ def test_dry_run_rejects_changed_snapshot(tmp_path, native_inputs, monkeypatch, 
 
 
 @pytest.mark.parametrize("case", [
-    "exact_match", "swapped_periods", "extra_period_key", "wrong_instruments_union",
-    "empty_gate_pools", "tampered_effective_inputs", "non_canonical_period_key",
+    "exact_match", "empty_period_match", "swapped_periods", "extra_period_key", "wrong_instruments_union",
+    "empty_gate_pools", "all_periods_empty", "post_window_period", "tampered_effective_inputs", "non_canonical_period_key",
 ])
 def test_dynamic_period_pools_binding_contract(tmp_path, calendar, case):
-    """P1/P2 (NERE-3481): per-period exact equality for dynamic pools and strict rejection of swaps/tampering."""
+    """P1/P2 (NERE-3481): per-period exact equality for dynamic pools, legal empty periods, and strict rejection of swaps/post-window/tampering."""
+    from tools.agent_harness.handlers.causal_gate import _load_period_pools_json
+
     args = setup_binding(tmp_path, calendar)
-    mat_pools = {"2026-01-05": ["A", "B"], "2026-01-12": ["B", "C"]}
+    if case == "empty_period_match":
+        mat_pools = {"2026-01-05": ["A", "B"], "2026-01-08": [], "2026-01-09": ["A", "B"]}
+        assert _load_period_pools_json(json.dumps(mat_pools)) == mat_pools
+        resolved_pools = {"2026-01-05": ["B", "A"], "2026-01-08": [], "2026-01-09": ["B", "A"]}
+        gate_pools = dict(mat_pools)
+        instruments = ["A", "B"]
+    elif case == "post_window_period":
+        mat_pools = {"2026-01-05": ["A"], "2026-01-09": ["B"], "2026-02-01": ["C"]}
+        resolved_pools = dict(mat_pools)
+        gate_pools = dict(mat_pools)
+        instruments = ["A", "B", "C"]
+    elif case == "all_periods_empty":
+        mat_pools = {"2026-01-05": [], "2026-01-12": []}
+        resolved_pools = dict(mat_pools)
+        gate_pools = dict(mat_pools)
+        instruments = ["A"]
+    else:
+        mat_pools = {"2026-01-05": ["A", "B"], "2026-01-12": ["B", "C"]}
+        resolved_pools = {"2026-01-05": ["B", "A"], "2026-01-12": ["C", "B"]}
+        gate_pools = dict(mat_pools)
+        instruments = ["A", "B", "C"]
     mat = args["materialization"]["evidence"]
     mat["period_pools_map_mat"] = mat_pools
-    args["resolved_pools"] = {"2026-01-05": ["B", "A"], "2026-01-12": ["C", "B"]}
+    args["resolved_pools"] = resolved_pools
     result = json.loads(args["execution_result_bytes"])
     result["metrics"]["analysis_items"] = [mat]
     args["execution_result_bytes"] = json.dumps(result).encode()
 
     metrics = json.loads(args["causal_report_bytes"])["metrics"]
-    metrics["instruments"] = ["A", "B", "C"]
-    metrics["period_pools_map_gate"] = {"2026-01-05": ["A", "B"], "2026-01-12": ["B", "C"]}
+    metrics["instruments"] = instruments
+    metrics["period_pools_map_gate"] = gate_pools
     metrics.update(binding.effective_input_metrics(
         "gate-dyn", metrics["db_snapshot"], metrics["period_pools_map_gate"],
         metrics["start_date"], metrics["end_date"],
@@ -983,7 +1005,7 @@ def test_dynamic_period_pools_binding_contract(tmp_path, calendar, case):
         metrics["period_pools_map_gate"] = {"2026-01-05..2026-01-16": ["A", "B", "C"]}
     args["causal_report_bytes"] = harness(metrics)
 
-    if case == "exact_match":
+    if case in ("exact_match", "empty_period_match"):
         record = binding.build_acceptance_binding_record(**args)
         assert record["period_pools_map_gate"] == mat_pools
         assert record["common"]["period_pools_sha256"] == metrics["effective_inputs"]["period_pools_sha256"]
@@ -1028,36 +1050,70 @@ def two_period_context(tmp_path_factory, full_window_db, native_factor):
     return db, source, slot_file, ts_grid, observed
 
 
-def test_dynamic_two_period_pool_end_to_end_binding(
-    tmp_path, two_period_context, run_wrapper, monkeypatch, capsys,
-):
-    """P1 (NERE-3481): real single-factor-analysis --materialize-only + verify-factor-causality --period-pools-json binding."""
+@pytest.fixture(scope="module")
+def two_period_materialization(tmp_path_factory, two_period_context, warm_market_calendars):
+    """Run real single-factor-analysis --materialize-only once at module scope to stay <2s per test."""
+    import io
+    from contextlib import redirect_stdout
+    import run_analysis_main
+    from tools.agent_harness import runner
+    from tools.agent_harness.cli import main
+
     db, source, slot_file, ts_grid, observed = two_period_context
     if observed is None:
-        pytest.skip("Physical snapshot support required")
-
-    cache = tmp_path / "cache"
+        return None
+    root = tmp_path_factory.mktemp("two_period_mat")
+    cache = root / "cache"
     cache.mkdir()
-    monkeypatch.setenv("QUANT_CACHE_DIR", str(cache))
-    monkeypatch.setenv("QUANTATION_CODE_VERSION", "1" * 40)
-    store_root = tmp_path / "store"
-    config_path = tmp_path / "analysis.json"
+    store_root = root / "store"
+    config_path = root / "analysis.json"
     start, end = "2026-01-05", "2026-01-16"
     config_path.write_text(json.dumps(dict(
         slot_db=str(db),
         analysis_period=dict(start_date=start, end_date=end),
         dynamic_pools=dict(all_a=dict(rebalance_schedule="weekly", max_stocks=2, sort_by="market_cap", ascending=False)),
-        results_database=dict(duckdb_path=str(tmp_path / "out.duckdb"), factor_values_store=str(store_root)),
+        results_database=dict(duckdb_path=str(root / "out.duckdb"), factor_values_store=str(store_root)),
     )), encoding="utf-8")
 
-    rc_mat = run_wrapper([
-        "single-factor-analysis", "--config", str(config_path), "--materialize-only",
-        "--slot", str(slot_file), "--factor", str(source), "--analysis-mode", "cross_sectional",
-        "--output-root", str(tmp_path / "mat_out"), "--run-id", "dyn-mat",
-    ])
-    mat_out = capsys.readouterr()
-    assert rc_mat == 0, mat_out.out + mat_out.err
-    mat_payload = json.loads(mat_out.out)
+    def run_worker(*, command, success_metrics_builder, json_out, timeout_sec, **common):
+        run_analysis_main.cli_main(command[2:])
+        metrics = success_metrics_builder("", "")
+        assert not metrics.pop("_execution_failed")
+        common["artifacts"].extend(metrics.pop("_artifacts"))
+        return runner._complete_result(
+            runner._success_result(**common, command=command, mode="subprocess", metrics=metrics),
+            json_out=json_out,
+        )
+
+    buf = io.StringIO()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("QUANT_CACHE_DIR", str(cache))
+        mp.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+        mp.setattr(runner, "_run_subprocess", run_worker)
+        with redirect_stdout(buf):
+            rc_mat = main([
+                "single-factor-analysis", "--config", str(config_path), "--materialize-only",
+                "--slot", str(slot_file), "--factor", str(source), "--analysis-mode", "cross_sectional",
+                "--output-root", str(root / "mat_out"), "--run-id", "dyn-mat",
+            ])
+    assert rc_mat == 0, buf.getvalue()
+    mat_payload = json.loads(buf.getvalue())
+    return dict(
+        db=db, source=source, slot_file=slot_file, ts_grid=ts_grid, observed=observed,
+        store_root=store_root, config_path=config_path, mat_payload=mat_payload, start=start, end=end,
+    )
+
+
+def test_dynamic_two_period_pool_end_to_end_binding(
+    tmp_path, two_period_materialization, run_wrapper, monkeypatch, capsys,
+):
+    """P1 (NERE-3481): real single-factor-analysis --materialize-only + verify-factor-causality --period-pools-json binding."""
+    if two_period_materialization is None:
+        pytest.skip("Physical snapshot support required")
+
+    m = two_period_materialization
+    monkeypatch.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+    mat_payload = m["mat_payload"]
     mat_item = mat_payload["metrics"]["analysis_items"][0]
     period_pools = mat_item["period_pools_map_mat"]
     assert len(period_pools) >= 2 and len({tuple(sorted(v)) for v in period_pools.values()}) >= 2
@@ -1065,9 +1121,9 @@ def test_dynamic_two_period_pool_end_to_end_binding(
     pools_json = tmp_path / "period_pools.json"
     pools_json.write_text(json.dumps(period_pools, sort_keys=True), encoding="utf-8")
     rc_gate = run_wrapper([
-        "verify-factor-causality", "--factor", str(source), "--slot", str(slot_file),
-        "--slot-db", str(db), "--period-pools-json", str(pools_json),
-        "--start-date", start, "--end-date", end, "--no-cache",
+        "verify-factor-causality", "--factor", str(m["source"]), "--slot", str(m["slot_file"]),
+        "--slot-db", str(m["db"]), "--period-pools-json", str(pools_json),
+        "--start-date", m["start"], "--end-date", m["end"], "--no-cache",
         "--analysis-mode", "cross_sectional", "--n-truncations", "5", "--n-pit-samples", "3",
         "--on-failure", "reject", "--seed", "12",
         "--output-root", str(tmp_path / "gate_out"), "--run-id", "dyn-gate",
@@ -1083,13 +1139,13 @@ def test_dynamic_two_period_pool_end_to_end_binding(
 
     exec_art = next(a["path"] for a in mat_payload["artifacts"] if a["artifact_type"] == "execution_result")
     union_stocks = sorted({s for ids in expected_canonical.values() for s in ids})
-    grid = ts_grid.merge(pd.DataFrame({"instrument_id": union_stocks}), how="cross")
+    grid = m["ts_grid"].merge(pd.DataFrame({"instrument_id": union_stocks}), how="cross")
     binding_args = dict(
-        materialization=dict(store=MarketFactorValueStore(store_root), evidence=mat_item, expected_grid=grid),
-        mat_inputs=observed,
-        gate_inputs=json.loads(json.dumps(observed)),
+        materialization=dict(store=MarketFactorValueStore(m["store_root"]), evidence=mat_item, expected_grid=grid),
+        mat_inputs=m["observed"],
+        gate_inputs=json.loads(json.dumps(m["observed"])),
         resolved_pools=expected_canonical,
-        config_bytes=config_path.read_bytes(),
+        config_bytes=m["config_path"].read_bytes(),
         execution_result_bytes=Path(exec_art).read_bytes(),
         step1_report_bytes=b'{"passed":true}',
         causal_report_bytes=gate_out.out.encode(),
