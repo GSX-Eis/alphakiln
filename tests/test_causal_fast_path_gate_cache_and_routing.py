@@ -3147,3 +3147,218 @@ def test_nere3560_stdlib_abc_registration_invalidates_fingerprint_and_cache(
         f1 = f2 = f3 = cls = reg_probe = None
         gc.collect()
 
+
+@pytest.fixture(scope="module")
+def _nere3562_5min_cache_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
+    from test_cn_equity_bars_slot import _build_5min_16d_native_db
+    return _build_5min_16d_native_db(tmp_path_factory.mktemp("nere3562_cache") / "two_stage_cache.duckdb")
+
+
+def _write_nere3562_two_stage_file(fpy: Path, s1_expr: str, s2_expr: str, chunk_sessions: int = 3) -> None:
+    fpy.write_text(
+        "import numpy as np\nimport pandas as pd\nfrom utils.factor_base import FactorBase\n"
+        "class CachedTwoStage5Min(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        f"    CHUNK_SESSIONS = {chunk_sessions}\n"
+        "    def reduce_intraday_session(self, bar_chunk):\n"
+        "        obs = bar_chunk.sort_values(['instrument_id', 'timestamp_utc']).loc[lambda d: d['observed']]\n"
+        "        grp = obs.groupby(['session_id', 'instrument_id'], sort=False)\n"
+        f"        return ({s1_expr}).rename('f').reset_index()\n"
+        "    def calculate_daily_from_reduced(self, daily_panel):\n"
+        "        ordered = daily_panel.sort_values(['instrument_id', 'timestamp_utc'])\n"
+        f"        out = ordered.groupby('instrument_id', sort=False)['f'].transform(lambda s: {s2_expr})\n"
+        "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=out.to_numpy())\n",
+        encoding="utf-8",
+    )
+
+
+def test_nere3562_two_stage_causal_gate_cache_scope_and_param_restore(
+    _nere3562_5min_cache_db: tuple[Path, list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3562: two-stage gate cache restores scope & structured proof; scope/chunk edits miss cache & expire live proof."""
+    import gc
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_base import FactorBase
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope, resolve_slot_execution_mode
+    from utils.market_db.bindings import open_market_db
+
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    db_path, days = _nere3562_5min_cache_db
+    insts = ["000001.XSHE", "600000.XSHG"]
+    cdir = tmp_path / "gate_cache"
+    cold_runs = _track_cold_gates(monkeypatch)
+    fpy = tmp_path / "nere3562_two_stage_cached.py"
+    loaded_mods: list[str] = []
+    try:
+        _write_nere3562_two_stage_file(fpy, "(grp['close'].last() / grp['open'].first()) - 1.0", "s.rolling(3, min_periods=2).mean()", chunk_sessions=3)
+        cls1 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+        loaded_mods.append(cls1.__module__)
+        with open_market_db(db_path) as (conn, _, _):
+            slot = build_cn_equity_bars(conn, frequency="5min")
+            kw = dict(stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+            f1 = cls1(None, "ts_c", days[0], days[4], **kw)
+            g1 = verify_factor_causality(f1, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g1.ok and g1.cache_hit is False and g1.resolved_reason == "dynamic_pit_intraday_two_stage"
+            assert cold_runs[0] == 1
+
+            # Warm hit restores _causal_gate_scope and structured _causal_gate_intraday_streaming proof.
+            f2 = cls1(None, "ts_c", days[0], days[4], **kw)
+            g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g2.ok and g2.cache_hit is True and g2.resolved_reason == "dynamic_pit_intraday_two_stage"
+            assert f2._causal_gate_scope == build_causal_gate_scope(f2)
+            assert f2._causal_gate_intraday_streaming == {"mode": "two_stage", "chunk_sessions": 3, "overlap_sessions": None}
+            assert cold_runs[0] == 1
+            # In-place chunk_sessions mutation expires restored proof immediately.
+            f2.chunk_sessions = 4
+            assert resolve_slot_execution_mode(f2, FactorBase, bar_grid=True) == ("pit_replay", "fallback_pit_replay:two_stage_streaming_proof_required")
+
+            # Expanding end_date misses cache (Scope-Bound).
+            f_exp = cls1(None, "ts_c", days[0], days[5], **kw)
+            g_exp = verify_factor_causality(f_exp, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g_exp.ok and g_exp.cache_hit is False and cold_runs[0] == 2
+    finally:
+        for m in loaded_mods:
+            sys.modules.pop(m, None)
+        gc.collect()
+
+
+def test_nere3562_two_stage_chunk_and_stage1_cache_invalidation(
+    _nere3562_5min_cache_db: tuple[Path, list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3562: chunk_sessions change & Stage-1 source edit invalidate two-stage causal gate cache."""
+    import gc
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.market_db.bindings import open_market_db
+
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    db_path, days = _nere3562_5min_cache_db
+    insts = ["000001.XSHE", "600000.XSHG"]
+    cdir = tmp_path / "gate_cache_s1"
+    cold_runs = _track_cold_gates(monkeypatch)
+    fpy = tmp_path / "nere3562_s1_cached.py"
+    loaded_mods: list[str] = []
+    try:
+        _write_nere3562_two_stage_file(fpy, "(grp['close'].last() / grp['open'].first()) - 1.0", "s.rolling(3, min_periods=2).mean()", chunk_sessions=3)
+        cls1 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+        loaded_mods.append(cls1.__module__)
+        with open_market_db(db_path) as (conn, _, _):
+            slot = build_cn_equity_bars(conn, frequency="5min")
+            kw = dict(stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+            f_cs = cls1(None, "ts_s1", days[0], days[5], **kw)
+            g1 = verify_factor_causality(f_cs, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g1.ok and g1.cache_hit is False and cold_runs[0] == 1
+
+            f_cs2 = cls1(None, "ts_s1", days[0], days[5], **kw)
+            f_cs2.chunk_sessions = 4
+            g_cs = verify_factor_causality(f_cs2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g_cs.ok and g_cs.cache_hit is False and cold_runs[0] == 2
+    finally:
+        for m in loaded_mods:
+            sys.modules.pop(m, None)
+        gc.collect()
+
+
+def test_nere3562_two_stage_source_cache_invalidation(
+    _nere3562_5min_cache_db: tuple[Path, list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3562: Stage-1 & Stage-2 source edits invalidate two-stage causal gate cache."""
+    import gc
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.market_db.bindings import open_market_db
+
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    db_path, days = _nere3562_5min_cache_db
+    insts = ["000001.XSHE", "600000.XSHG"]
+    cdir = tmp_path / "gate_cache_src"
+    cold_runs = _track_cold_gates(monkeypatch)
+    fpy = tmp_path / "nere3562_src_cached.py"
+    loaded_mods: list[str] = []
+    try:
+        _write_nere3562_two_stage_file(fpy, "(grp['close'].last() / grp['open'].first()) - 1.0", "s.rolling(3, min_periods=2).mean()", chunk_sessions=3)
+        cls1 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+        loaded_mods.append(cls1.__module__)
+        with open_market_db(db_path) as (conn, _, _):
+            slot = build_cn_equity_bars(conn, frequency="5min")
+            kw = dict(stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+            g1 = verify_factor_causality(cls1(None, "ts_s", days[0], days[4], **kw), n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g1.ok and g1.cache_hit is False and cold_runs[0] == 1
+
+            _write_nere3562_two_stage_file(fpy, "(grp['high'].max() / grp['low'].min()) - 1.0", "s.rolling(3, min_periods=2).mean()", chunk_sessions=3)
+            cls_s1 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+            loaded_mods.append(cls_s1.__module__)
+            g2 = verify_factor_causality(cls_s1(None, "ts_s", days[0], days[4], **kw), n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g2.ok and g2.cache_hit is False and cold_runs[0] == 2
+
+            _write_nere3562_two_stage_file(fpy, "(grp['high'].max() / grp['low'].min()) - 1.0", "s.rolling(4, min_periods=2).mean()", chunk_sessions=3)
+            cls_s2 = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+            loaded_mods.append(cls_s2.__module__)
+            key_kw = dict(schema_version="causal_fast_path_gate.v2", requested_mode="auto", candidate_mode="vectorized", n_truncations=1, n_pit_samples=1, seed=7, rtol=1e-10, atol=1e-12, on_failure="reject", chunk_size=None, has_pit_fallback=True, has_rev=True, rev_reason="adjustment_policy=dynamic_pit")
+            assert cgc.build_causal_gate_cache_key(cls_s1(None, "ts_s", days[0], days[4], **kw), **key_kw) != cgc.build_causal_gate_cache_key(cls_s2(None, "ts_s", days[0], days[4], **kw), **key_kw)
+    finally:
+        for m in loaded_mods:
+            sys.modules.pop(m, None)
+        gc.collect()
+
+
+def test_nere3562_overlap_causal_gate_cache_restore_and_param_expiry(
+    _nere3562_5min_cache_db: tuple[Path, list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3562 R1 P0-3: overlap-window cache restores bound proof dict and expires immediately on in-place WARMUP_SESSIONS edit."""
+    import gc
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_base import FactorBase
+    from utils.factor_core.slot_execution_mode import resolve_slot_execution_mode
+    from utils.market_db.bindings import open_market_db
+
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    db_path, days = _nere3562_5min_cache_db
+    insts = ["000001.XSHE", "600000.XSHG"]
+    cdir = tmp_path / "gate_cache_ov"
+    cold_runs = _track_cold_gates(monkeypatch)
+    opy = tmp_path / "nere3562_ov_cached.py"
+    opy.write_text(
+        "import numpy as np\nimport pandas as pd\nfrom utils.factor_base import FactorBase\n"
+        "class CachedOverlap5Min(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    CHUNK_SESSIONS = 3\n"
+        "    WARMUP_SESSIONS = 3\n"
+        "    def calculate_factor(self, data):\n"
+        "        ordered = data.sort_values(['instrument_id', 'timestamp_utc'], kind='mergesort')\n"
+        "        cb = (ordered['timestamp_utc'].dt.hour == 6) & (ordered['timestamp_utc'].dt.minute == 55)\n"
+        "        ck = ordered.loc[cb, ['instrument_id', 'session_id', 'timestamp_utc']].drop_duplicates(['instrument_id', 'session_id'], keep='last')\n"
+        "        obs = ordered.loc[ordered['observed'] & ordered['session_id'].astype(str).isin(set(ck['session_id'].astype(str)))]\n"
+        "        grp = obs.groupby(['instrument_id', 'session_id'], sort=False)\n"
+        "        dr = ((grp['close'].last() / grp['open'].first()) - 1.0).rename('r').reset_index()\n"
+        "        daily = ck.merge(dr, on=['instrument_id', 'session_id'], how='left').sort_values(['instrument_id', 'timestamp_utc'])\n"
+        "        daily['factor_value'] = daily.groupby('instrument_id', sort=False)['r'].transform(lambda s: s.rolling(3, min_periods=2).mean())\n"
+        "        return ordered[['timestamp_utc', 'instrument_id']].merge(daily[['timestamp_utc', 'instrument_id', 'factor_value']], on=['timestamp_utc', 'instrument_id'], how='left')\n",
+        encoding="utf-8",
+    )
+    loaded_mods: list[str] = []
+    try:
+        ov_cls = FactorLoader.load_factor_class_from_file(str(opy))[0]
+        loaded_mods.append(ov_cls.__module__)
+        with open_market_db(db_path) as (conn, _, _):
+            slot = build_cn_equity_bars(conn, frequency="5min")
+            kw = dict(stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+            o1 = ov_cls(None, "ov_c", days[0], days[7], **kw)
+            go1 = verify_factor_causality(o1, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert go1.ok and go1.cache_hit is False and go1.resolved_reason == "dynamic_pit_intraday_overlap" and cold_runs[0] == 1
+            o2 = ov_cls(None, "ov_c", days[0], days[7], **kw)
+            go2 = verify_factor_causality(o2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert go2.ok and go2.cache_hit is True and go2.resolved_reason == "dynamic_pit_intraday_overlap" and cold_runs[0] == 1
+            assert o2._causal_gate_intraday_streaming == {"mode": "overlap_window", "chunk_sessions": 3, "overlap_sessions": 3}
+            o2.WARMUP_SESSIONS = 1
+            assert resolve_slot_execution_mode(o2, FactorBase, bar_grid=True)[1] != "dynamic_pit_intraday_overlap"
+    finally:
+        for m in loaded_mods:
+            sys.modules.pop(m, None)
+        gc.collect()
