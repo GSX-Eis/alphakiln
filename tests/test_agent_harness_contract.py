@@ -921,26 +921,25 @@ def test_nere3289_daily_colab_preserves_remote_disable_and_valid_cross_sectional
     assert payload_ok["metrics"]["remote_command"] == "single-factor-analysis"
 
 
-@pytest.mark.parametrize("gamma,weight,inactive", [
-    (0.5, 0.5, 0.0), (0.5, -0.5, -0.0), (0.0, 0.5, 0.0), (0.5, 0.5, float("nan")),
-])
-def test_nere3419_capacity_excludes_inactive_weights(tmp_path, gamma, weight, inactive):
+def _build_d9_audit_fixture(tmp_path: Path, *, gamma: float, weights: dict, selection_extra: dict | None = None):
     import hashlib
-    from tools.agent_harness.d9_capacity_audit import build_capacity_audit
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     models, windows = [], []
     for day in range(1, 13):
         train = {"train_start": f"2024-12-{day:02}", "train_end": "2024-12-31"}
         date = f"2025-01-{day:02}"
-        selection = {**train, "validation_start": date, "validation_end": date,
-                     "selected_residual_gamma": gamma}
-        weights = {"f_pos": weight, "f_zero": inactive}
-        if inactive != 0:
-            selection["residual_sleeve_coefficients"] = {"f_pos": weight}
-        models.append({"selection": selection, "weights": weights})
+        selection = {
+            **train,
+            "validation_start": date,
+            "validation_end": date,
+            "selected_residual_gamma": gamma,
+            **(selection_extra or {}),
+        }
+        models.append({"selection": selection, "weights": dict(weights)})
         windows.append({**train, "configured_factor_count": 2, "surviving_factor_count": 2})
 
-    def write(name, payload):
+    def write(name: str, payload: dict) -> str:
         path = tmp_path / name
         path.write_text(json.dumps(payload), encoding="utf-8")
         return str(path)
@@ -949,15 +948,35 @@ def test_nere3419_capacity_excludes_inactive_weights(tmp_path, gamma, weight, in
     context = {
         "model_bundle_path": write("models.json", {"index": {"models": models}}),
         "training_audit_path": write("training.json", {"windows": windows}),
-        "expected_factor_count": 2, "max_allowed_date": end, "synthesis_name": "test",
-        "group_name": "pair", "protocol_path": "protocol.json", "snapshot_path": "snapshot.json",
+        "expected_factor_count": 2,
+        "max_allowed_date": end,
+        "synthesis_name": "test",
+        "group_name": "pair",
+        "protocol_path": "protocol.json",
+        "snapshot_path": "snapshot.json",
     }
     returns = tmp_path / "returns.csv"
     returns.write_bytes(b"date,return\n2025-01-12,0.0\n")
     metadata = {"end_date": end, "sha256": hashlib.sha256(returns.read_bytes()).hexdigest()}
-    artifact = {"artifact_type": "algorithm_return_series", "format": "csv", "path": str(returns),
-                "metadata_path": write("metadata.json", metadata)}
-    audit = build_capacity_audit(context, {}, {"backtest_summary": {"return_series_artifact": artifact}})
+    artifact = {
+        "artifact_type": "algorithm_return_series",
+        "format": "csv",
+        "path": str(returns),
+        "metadata_path": write("metadata.json", metadata),
+    }
+    return context, {"backtest_summary": {"return_series_artifact": artifact}}
+
+
+@pytest.mark.parametrize("gamma,weight,inactive", [
+    (0.5, 0.5, 0.0), (0.5, -0.5, -0.0), (0.0, 0.5, 0.0),
+])
+def test_nere3419_capacity_excludes_inactive_weights(tmp_path, gamma, weight, inactive):
+    from tools.agent_harness.d9_capacity_audit import build_capacity_audit
+
+    context, metrics = _build_d9_audit_fixture(
+        tmp_path, gamma=gamma, weights={"f_pos": weight, "f_zero": inactive}
+    )
+    audit = build_capacity_audit(context, {}, metrics)
     active = {"f_pos": weight} if gamma else {}
     for window in audit["windows"]:
         assert window["active_residual_nonzero_count"] == len(active)
@@ -965,3 +984,52 @@ def test_nere3419_capacity_excludes_inactive_weights(tmp_path, gamma, weight, in
         assert window["active_coefficients"] == active
     for key in ("factor_selection_frequency", "coefficient_sign_stability"):
         assert audit["aggregate"][key] == ({"f_pos": 1.0} if gamma else {})
+
+
+@pytest.mark.parametrize("gamma", [0.5, 0.0])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True, False, "0.5"])
+@pytest.mark.parametrize("target_field", ["weights", "residual_sleeve_coefficients"])
+def test_nere3477_capacity_rejects_invalid_numeric_mappings(tmp_path, gamma, bad_value, target_field):
+    from tools.agent_harness.d9_capacity_audit import D9CapacityAuditError, build_capacity_audit
+
+    if target_field == "weights":
+        weights = {"f_ok": 0.5, "f_bad": bad_value}
+        extra = {"residual_sleeve_coefficients": {"f_ok": 0.5}}
+    else:
+        weights = {"f_ok": 0.5}
+        extra = {"residual_sleeve_coefficients": {"f_ok": 0.5, "f_bad": bad_value}}
+
+    context, metrics = _build_d9_audit_fixture(
+        tmp_path, gamma=gamma, weights=weights, selection_extra=extra
+    )
+    with pytest.raises(D9CapacityAuditError) as exc_info:
+        build_capacity_audit(context, {}, metrics)
+    assert exc_info.value.code == "d9_audit_artifact_contract_failed"
+    assert exc_info.value.details["ordinal"] == 1
+    assert exc_info.value.details["field"] == target_field
+    assert exc_info.value.details["factor"] == "f_bad"
+
+
+def test_nere3477_capacity_empty_residual_coefficients_no_fallback(tmp_path):
+    from tools.agent_harness.d9_capacity_audit import D9CapacityAuditError, build_capacity_audit
+
+    context, metrics = _build_d9_audit_fixture(
+        tmp_path,
+        gamma=0.5,
+        weights={"f_pos": 0.5, "f_zero": 0.0},
+        selection_extra={"residual_sleeve_coefficients": {}},
+    )
+    audit = build_capacity_audit(context, {}, metrics)
+    assert all(w["fitted_residual_nonzero_count"] == 0 for w in audit["windows"])
+    assert all(w["active_residual_nonzero_count"] == 1 for w in audit["windows"])
+
+    bad_ctx, bad_metrics = _build_d9_audit_fixture(
+        tmp_path / "bad",
+        gamma=0.0,
+        weights={"f_bad": float("nan")},
+        selection_extra={"residual_sleeve_coefficients": {}},
+    )
+    with pytest.raises(D9CapacityAuditError) as exc_info:
+        build_capacity_audit(bad_ctx, {}, bad_metrics)
+    assert exc_info.value.details["field"] == "weights"
+    assert exc_info.value.details["factor"] == "f_bad"

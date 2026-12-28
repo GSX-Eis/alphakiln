@@ -411,6 +411,33 @@ def _artifact_error(message: str, **details: Any) -> D9CapacityAuditError:
     return D9CapacityAuditError("d9_audit_artifact_contract_failed", message, details)
 
 
+def _validate_numeric_mapping(
+    mapping: Any,
+    *,
+    ordinal: int,
+    field: str,
+) -> Mapping[str, int | float]:
+    if not isinstance(mapping, Mapping):
+        raise _artifact_error(
+            f"{field} must be a mapping",
+            ordinal=ordinal,
+            field=field,
+        )
+    for factor, value in mapping.items():
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise _artifact_error(
+                f"non-finite or non-numeric coefficient in {field}",
+                ordinal=ordinal,
+                field=field,
+                factor=factor,
+            )
+    return mapping
+
+
 def build_capacity_audit(
     context: Mapping[str, Any],
     preflight: Mapping[str, Any],
@@ -529,24 +556,28 @@ def build_capacity_audit(
             raise _artifact_error(
                 "invalid residual gamma", ordinal=ordinal, gamma=gamma
             )
-        fitted_coefficients = selection.get("residual_sleeve_coefficients") or weights
-        if not isinstance(fitted_coefficients, Mapping):
-            raise _artifact_error("fitted coefficients missing", ordinal=ordinal)
-        for factor, coefficient in fitted_coefficients.items():
-            if (
-                isinstance(coefficient, bool)
-                or not isinstance(coefficient, (int, float))
-                or not math.isfinite(coefficient)
-            ):
-                raise _artifact_error(
-                    "non-finite coefficient", ordinal=ordinal, factor=factor
-                )
+        weights = _validate_numeric_mapping(
+            weights,
+            ordinal=ordinal,
+            field="weights",
+        )
+        if (
+            "residual_sleeve_coefficients" in selection
+            and selection["residual_sleeve_coefficients"] is not None
+        ):
+            fitted_coefficients = _validate_numeric_mapping(
+                selection["residual_sleeve_coefficients"],
+                ordinal=ordinal,
+                field="residual_sleeve_coefficients",
+            )
+        else:
+            fitted_coefficients = weights
         active = {}
         if gamma > 0:
             active = {
                 factor: value
                 for factor, value in weights.items()
-                if type(value) in (int, float) and math.isfinite(value) and value != 0
+                if value != 0
             }
             positive_counts.append(len(active))
             for factor, coefficient in active.items():
@@ -557,7 +588,7 @@ def build_capacity_audit(
         fallback = selection.get("cv_fallback_reason")
         fallbacks[str(fallback) if fallback else "none"] += 1
         fitted_count = selection.get("residual_sleeve_n_selected")
-        if not isinstance(fitted_count, int):
+        if isinstance(fitted_count, bool) or not isinstance(fitted_count, int):
             fitted_count = sum(value != 0 for value in fitted_coefficients.values())
         windows.append(
             {

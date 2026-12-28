@@ -194,3 +194,91 @@ def test_nere3419_trade_context_fallback_and_reset(tmp_path):
     }
     assert parsed["2025-01-09"]["rebalance"]["top3"] == []
     assert parsed["2025-01-09"]["trades"]["sell"] == ["000003.XSHE"]
+
+
+@pytest.mark.parametrize(
+    "lines,expected_buys,expected_sells",
+    [
+        (
+            [
+                "POOL_DUMP|2025-01-08|1|000001.XSHE",
+                "买入[000001.XSHE]",
+                "REBALANCE|2025-01-08|target_count=1|top3=000001.XSHE",
+                "POOL_DUMP|2025-01-10|1|000002.XSHE",
+                "买入[000002.XSHE]",
+                "REBALANCE|2025-01-10|target_count=1|top3=000002.XSHE",
+            ],
+            {"2025-01-08": ["000001.XSHE"], "2025-01-10": ["000002.XSHE"]},
+            {"2025-01-08": [], "2025-01-10": []},
+        ),
+        (
+            [
+                "2025-01-10 09:30:00 - INFO - 买入[000002.XSHE]",
+                "POOL_DUMP|2025-01-08|1|000001.XSHE",
+                "REBALANCE|2025-01-08|target_count=1|top3=000001.XSHE",
+                "2025-01-10 09:31:00 - INFO - 卖出[000003.XSHE]",
+                "买入[000001.XSHE]",
+                "POOL_DUMP|2025-01-12|1|000004.XSHE",
+                "2025-01-10 09:32:00 - INFO - 买入[000005.XSHE]",
+                "买入[000004.XSHE]",
+                "REBALANCE|2025-01-12|target_count=1|top3=000004.XSHE",
+            ],
+            {
+                "2025-01-08": ["000001.XSHE"],
+                "2025-01-10": ["000002.XSHE", "000005.XSHE"],
+                "2025-01-12": ["000004.XSHE"],
+            },
+            {"2025-01-08": [], "2025-01-10": ["000003.XSHE"], "2025-01-12": []},
+        ),
+        (
+            [
+                "POOL_DUMP|2025-01-08|1|000001.XSHE",
+                "REBALANCE|2025-01-08|target_count=1|top3=000001.XSHE",
+                "POOL_DUMP|2025-01-10|1|000002.XSHE",
+                "卖出[000001.XSHE]",
+                "POOL_DUMP|2025-01-12|1|000003.XSHE",
+                "买入[000003.XSHE]",
+                "REBALANCE|2025-01-12|target_count=1|top3=000003.XSHE",
+            ],
+            {"2025-01-08": [], "2025-01-10": [], "2025-01-12": ["000003.XSHE"]},
+            {"2025-01-08": ["000001.XSHE"], "2025-01-10": [], "2025-01-12": []},
+        ),
+        (
+            [
+                "POOL_DUMP|2025-01-08|1|000001.XSHE",
+                "REBALANCE|2025-01-08|target_count=1|top3=000001.XSHE",
+                "POOL_DUMP|2025-01-10|1|000002.XSHE",
+                "买入[000001.XSHE]",
+                "REBALANCE|2025-01-12|target_count=1|top3=000003.XSHE",
+                "买入[000003.XSHE]",
+            ],
+            {"2025-01-08": ["000001.XSHE"], "2025-01-10": [], "2025-01-12": ["000003.XSHE"]},
+            {"2025-01-08": [], "2025-01-10": [], "2025-01-12": []},
+        ),
+        (
+            [
+                "POOL_DUMP|2025-01-08|1|000001.XSHE",
+                "买入[000001.XSHE]",
+            ],
+            {"2025-01-08": ["000001.XSHE"]},
+            {"2025-01-08": []},
+        ),
+    ],
+    ids=[
+        "period2_pre_rebalance_trades",
+        "date_prefix_overrides_interleaved_context",
+        "pending_flushes_to_current_on_next_pool",
+        "pending_flushes_to_current_on_mismatched_rebalance",
+        "first_period_pool_fallback_at_eof",
+    ],
+)
+def test_nere3477_jq_log_two_layer_trade_date_binding(
+    tmp_path, lines, expected_buys, expected_sells
+):
+    from tools.alignment.parse_jq_backtest_log import parse_jq_log
+
+    log = tmp_path / "jq_nere3477.log"
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    parsed = parse_jq_log(str(log))
+    assert {d: e["trades"]["buy"] for d, e in parsed.items()} == expected_buys
+    assert {d: e["trades"]["sell"] for d, e in parsed.items()} == expected_sells

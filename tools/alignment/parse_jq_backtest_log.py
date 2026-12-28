@@ -47,15 +47,28 @@ def parse_jq_log(log_path: str) -> dict[str, Any]:
         }
     )
 
-    rebalance_date = None
-    pool_date = None
+    current_rebalance_date: Optional[str] = None
+    pending_pool_date: Optional[str] = None
+    pending_trades: list[tuple[str, str]] = []
     trade_keys = {"买入": "buy", "卖出": "sell", "已持有": "hold"}
+    log_date_prefix_re = re.compile(
+        r"^\s*(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)?(?:\s*-\s*|\s+)"
+    )
+
+    def _flush_pending_trades(target_date: Optional[str]) -> None:
+        if target_date is not None:
+            for trade_key, stock_code in pending_trades:
+                dates[target_date]["trades"][trade_key].append(stock_code)
+        pending_trades.clear()
+
     for line in lines:
         # POOL_DUMP|2025-01-08|127|000001.XSHE,...
         m = re.search(r"POOL_DUMP\|(\d{4}-\d{2}-\d{2})\|(\d+)\|(.+)", line)
         if m:
             date, size, stocks_str = m.group(1), int(m.group(2)), m.group(3)
-            pool_date = date
+            if pending_trades and date != pending_pool_date:
+                _flush_pending_trades(current_rebalance_date or pending_pool_date)
+            pending_pool_date = date if date != current_rebalance_date else None
             dates[date]["pool"]["size"] = size
             dates[date]["pool"]["stocks"] = stocks_str.split(",")
             continue
@@ -130,7 +143,16 @@ def parse_jq_log(log_path: str) -> dict[str, Any]:
         )
         if m:
             date, count, top3_str = m.group(1), int(m.group(2)), m.group(3)
-            rebalance_date = date
+            if pending_trades:
+                if date == pending_pool_date:
+                    target_date = date
+                elif current_rebalance_date is None:
+                    target_date = pending_pool_date
+                else:
+                    target_date = current_rebalance_date
+                _flush_pending_trades(target_date)
+            pending_pool_date = None
+            current_rebalance_date = date
             dates[date]["rebalance"]["target_count"] = count
             dates[date]["rebalance"]["top3"] = top3_str.split(",") if top3_str else []
             continue
@@ -155,12 +177,21 @@ def parse_jq_log(log_path: str) -> dict[str, Any]:
             dates[date]["zscore_pool_size"] = n_valid
             continue
 
-        # Before the first rebalance, only a pool date provides trade context.
+        # Layer 1: explicit line-leading JQ log date prefix wins unconditionally.
+        # Layer 2: buffer unprefixed trades after a new POOL_DUMP until REBALANCE/EOF.
         m = re.search(r"(买入|卖出|已持有)\[(\d+\.\w+)\]", line)
         if m:
-            trade_date = rebalance_date or pool_date
-            if trade_date is not None:
-                dates[trade_date]["trades"][trade_keys[m.group(1)]].append(m.group(2))
+            trade_key, stock_code = trade_keys[m.group(1)], m.group(2)
+            prefix_match = log_date_prefix_re.match(line)
+            if prefix_match:
+                dates[prefix_match.group(1)]["trades"][trade_key].append(stock_code)
+            elif pending_pool_date is not None:
+                pending_trades.append((trade_key, stock_code))
+            elif current_rebalance_date is not None:
+                dates[current_rebalance_date]["trades"][trade_key].append(stock_code)
+
+    if pending_trades:
+        _flush_pending_trades(current_rebalance_date or pending_pool_date)
 
     # --- Merge T-1 factor entries into T rebalance entries ---
     # JQ strategy uses context.current_dt for POOL_DUMP/REBALANCE (T date)
