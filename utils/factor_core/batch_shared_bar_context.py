@@ -10,6 +10,7 @@ import hashlib
 import struct
 from types import SimpleNamespace
 from typing import Any
+import weakref
 
 import numpy as np
 import pandas as pd
@@ -370,14 +371,40 @@ def _batch_group_key(factor: Any, index: int) -> tuple[Any, ...]:
     )
 
 
-def _release_factor_batch_frames(factors: Sequence[Any]) -> None:
-    """Drop per-factor cached bar frames at batch exit so shared backing arrays are freed."""
+def _snapshot_factor_batch_frames(factors: Sequence[Any]) -> list[tuple[Any, dict[str, tuple[bool, Any]]]]:
+    """Capture pre-batch frame identities (via weakref when supported) without pinning replaced objects."""
+    snapshots: list[tuple[Any, dict[str, tuple[bool, Any]]]] = []
     for factor in factors:
         fdict = getattr(factor, "__dict__", None)
+        saved: dict[str, tuple[bool, Any]] = {}
         if isinstance(fdict, dict):
             for attr in _BATCH_RELEASE_ATTRS:
-                if attr in fdict:
-                    fdict[attr] = None
+                val = fdict.get(attr)
+                if val is not None:
+                    try:
+                        saved[attr] = (True, weakref.ref(val))
+                    except TypeError:
+                        saved[attr] = (False, val)
+        snapshots.append((factor, saved))
+    return snapshots
+
+
+def _release_factor_batch_frames(snapshots: Sequence[tuple[Any, dict[str, tuple[bool, Any]]]]) -> None:
+    """Release only panel references newly written during this batch, preserving pre-existing state."""
+    for factor, saved in snapshots:
+        fdict = getattr(factor, "__dict__", None)
+        if not isinstance(fdict, dict):
+            continue
+        for attr in _BATCH_RELEASE_ATTRS:
+            current = fdict.get(attr)
+            if current is None:
+                continue
+            prev = saved.get(attr)
+            if prev is not None:
+                is_weak, ref = prev
+                if (ref() if is_weak else ref) is current:
+                    continue
+            fdict[attr] = None
 
 
 def batch_materialize_bar_factors(
@@ -406,12 +433,13 @@ def batch_materialize_bar_factors(
     for bucket in groups.values():
         for offset in range(0, len(bucket), k):
             chunk = bucket[offset : offset + k]
+            snapshots = _snapshot_factor_batch_frames([factor for _, factor in chunk])
             try:
                 with BatchSharedBarContext(batch_size=k, max_entries=cap) as ctx:
                     for orig_idx, factor in chunk:
                         results[orig_idx] = runner(factor)
             finally:
-                _release_factor_batch_frames([factor for _, factor in chunk])
+                _release_factor_batch_frames(snapshots)
             for stat_key, stat_val in ctx.stats().items():
                 totals[stat_key] += stat_val
             totals["batches"] += 1

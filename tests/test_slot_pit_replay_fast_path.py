@@ -1619,3 +1619,36 @@ def test_nere3561_p1_4_batch_i1_prefix_invariance_under_future_shock(
         for trunc_df, full_df in zip(base_trunc.results, shock_full.results, strict=True):
             prefix_df = full_df.loc[full_df.index <= trunc_df.index.max()]
             pd.testing.assert_frame_equal(prefix_df, trunc_df, check_exact=True)
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_nere3561_p1_5_batch_preserves_existing_grid(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+    abort: bool,
+) -> None:
+    """P1-5: Batch-end cleanup releases only frames created by this batch, preserving pre-existing grids."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    path, days = _cn_eq_batch_shared_db
+    with duckdb.connect(str(path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        first, second = [
+            _unlock_one_pass_for_test(_SharedBarRatioFactor(
+                None, name, days[0], days[-1], stock_pool=["000001.XSHE"],
+                slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+            ))
+            for name in ("first", "second")
+        ]
+        values = second.get_factor_values()
+        original_grid = second.market_bar_grid
+        assert original_grid is not None
+        if abort:
+            def fail(factor: FactorBase) -> pd.DataFrame:
+                assert factor is first
+                raise RuntimeError("abort")
+            with pytest.raises(RuntimeError, match="abort"):
+                batch_materialize_bar_factors([first, second], batch_size=2, materialize_fn=fail)
+        else:
+            batch_materialize_bar_factors([second], materialize_fn=lambda _: values)
+        assert second.market_bar_grid is original_grid
