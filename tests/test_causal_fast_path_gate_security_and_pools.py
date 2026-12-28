@@ -2303,3 +2303,58 @@ def test_isolation_reentry_rolling_section_and_lag2_cb6(
                 )
         finally:
             factor.close()
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_reentry_normalized_lag_leak(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str,
+) -> None:
+    """NERE-3535 R1 P1-1 (I1/I4): counterfactual pool normalization never masks real lagged cross-section leaks."""
+    from contextlib import closing
+
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2026-01-05": [a, b], "2026-01-08": [b], "2026-01-09": [a, b]}
+
+    class LaggedNormalized(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            day, inst = data["session_id"], data["instrument_id"]
+            ret = data.groupby(inst)["close"].pct_change(fill_method=None) * (1 + inst.eq(a))
+            lag = ret.groupby(day).mean().sort_index().shift(1)
+            keep = [i in self.get_stock_pool_for_date(s) for i, s in zip(inst, day)]
+            x = (1 + day.map(lag).where(day.eq("2026-01-09") & inst.eq(b), 0)).where(keep)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=x / x.groupby(day).transform("sum"))
+
+    db, pit, raw = _native_bar_pool_mini_db
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        with closing(LaggedNormalized(
+            None, f"lagged_normalized_{slot_kind}", "2026-01-05", "2026-01-13", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=pools, analysis_mode="cross_sectional",
+        )) as factor:
+            gate = verify_factor_causality(factor, n_truncations=3, n_pit_samples=2, use_cache=False)
+            assert (gate.ok, gate.failure_reason) == (False, "out_of_pool_section_contamination")
+
+
+def test_counterfactual_preserves_pre_window_membership() -> None:
+    """NERE-3535 R1 P1-2 (I4): monthly pool counterfactual preserves pre-window membership and month expiration."""
+    from contextlib import closing
+    from backtest_and_analysis.evaluation.causal_gate import _without_future_pool_members
+
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2026-01": [b], "2026-02": [a, b]}
+    sessions = pd.Series(["2026-01-29", "2026-01-30", "2026-02-02"])
+    with closing(FactorBase(
+        None, "pool_history", "2026-01-29", "2026-02-02",
+        use_dynamic_pool=True, stock_pools_by_period=pools, data_bindings={},
+    )) as factor:
+        assert factor.get_stock_pool_for_date("2026-01-28") == [b]
+        assert factor.get_stock_pool_for_date("2026-03-02") == []
+        with _without_future_pool_members(factor, sessions, "2026-01-30", {a}) as applied:
+            assert applied
+            assert factor.get_stock_pool_for_date("2026-02-02") == [b]
+            assert factor.get_stock_pool_for_date("2026-01-28") == [b]
+            assert factor.get_stock_pool_for_date("2026-03-02") == []
+        assert factor.stock_pools_by_period == pools

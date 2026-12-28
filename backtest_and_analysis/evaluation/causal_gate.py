@@ -515,32 +515,98 @@ def _without_future_pool_members(
     sess_series: pd.Series,
     iso_sess: str,
     excluded_ids: set[Any],
+    *,
+    extra_future_ids: tuple[str, ...] = (),
 ):
-    """Temporarily exclude masked instruments from dynamic pools strictly after iso_sess."""
+    """Temporarily exclude masked instruments from dynamic pools strictly after iso_sess.
+
+    Preserves all effective intervals and month-key expiration semantics on or before iso_sess,
+    including pre-window dates queried via FactorBase.get_stock_pool_for_date.
+    """
     orig_pools = getattr(factor, "stock_pools_by_period", None)
     if not _is_dynamic_pool_active(factor) or not orig_pools or not excluded_ids:
         yield False
         return
-    sessions = sorted(sess_series.unique())
-    if not sessions:
+    if sess_series is None or sess_series.empty:
         yield False
         return
-    iso_key = pd.Timestamp(iso_sess).strftime("%Y-%m-%d")
-    first_key = pd.Timestamp(sessions[0]).strftime("%Y-%m-%d")
+    intervals = FactorBase._parse_stock_pool_intervals(orig_pools)
+    after_ts = pd.Timestamp(iso_sess).normalize() + pd.Timedelta(days=1)
     cf_pools: dict[str, list[str]] = {}
-    if all(isinstance(k, str) and len(k) == 10 for k in orig_pools):
-        for key, stocks in orig_pools.items():
-            if key < first_key:
-                cf_pools[key] = list(stocks)
-    for sess in sessions:
-        sess_key = pd.Timestamp(sess).strftime("%Y-%m-%d")
-        members = list(factor.get_stock_pool_for_date(sess))
-        cf_pools[sess_key] = members if sess_key <= iso_key else [s for s in members if s not in excluded_ids]
+
+    def _future_members(members: list[str]) -> list[str]:
+        kept = [s for s in members if s not in excluded_ids]
+        if kept and extra_future_ids:
+            kept = [*kept, *(r for r in extra_future_ids if r not in kept)]
+        return kept
+
+    for idx, (start_ts, end_ts, raw_stocks) in enumerate(intervals):
+        members = list(raw_stocks)
+        if start_ts < after_ts:
+            cf_pools[start_ts.strftime("%Y-%m-%d")] = members
+        if end_ts is None or end_ts > after_ts:
+            fut_start = max(start_ts, after_ts)
+            cf_pools[fut_start.strftime("%Y-%m-%d")] = _future_members(members)
+        if end_ts is not None:
+            next_start = intervals[idx + 1][0] if idx + 1 < len(intervals) else None
+            if next_start is None or end_ts < next_start:
+                cf_pools[end_ts.strftime("%Y-%m-%d")] = []
     factor.stock_pools_by_period = cf_pools
     try:
         yield True
     finally:
         factor.stock_pools_by_period = orig_pools
+
+
+def _augment_counterfactual_refs(
+    grid: pd.DataFrame,
+    future_keys: pd.DataFrame,
+    future_sess: np.ndarray,
+    pool_mask: np.ndarray,
+    inst_masked: np.ndarray,
+) -> tuple[pd.DataFrame, tuple[str, ...]]:
+    """Add synthetic unmasked reference rows when counterfactual future pools would collapse below 3 members."""
+    if future_keys.empty:
+        return grid, ()
+    future_unmasked = grid.loc[future_sess & pool_mask & ~inst_masked]
+    min_members = int(future_unmasked.groupby("session_id", sort=False)["instrument_id"].nunique().min())
+    need = max(0, 3 - min_members)
+    if need == 0:
+        return grid, ()
+    base_inst = str(future_keys["instrument_id"].iloc[0])
+    base_rows = grid.loc[grid["instrument_id"].eq(base_inst)].copy()
+    if base_rows.empty:
+        return grid, ()
+    num_cols = [
+        col for col in _numeric_feature_columns(base_rows)
+        if not pd.api.types.is_bool_dtype(base_rows[col].dtype)
+    ]
+    existing = set(grid["instrument_id"].astype(str).unique())
+    idx = np.arange(len(base_rows), dtype=float)
+    curves = (
+        1.0 + 0.07 * np.sin(0.9 * idx + 0.5),
+        1.0 + 0.13 * np.cos(0.7 * idx + 0.3),
+    )
+    parts = [grid]
+    ref_ids: list[str] = []
+    for k in range(need):
+        ref_id = f"__causal_probe_ref_{k}_{base_inst}"
+        while ref_id in existing:
+            ref_id = f"_{ref_id}"
+        existing.add(ref_id)
+        ref = base_rows.copy()
+        ref["instrument_id"] = pd.Series(ref_id, index=ref.index, dtype=object)
+        mult = curves[k]
+        for col in num_cols:
+            if not pd.api.types.is_float_dtype(ref[col].dtype):
+                ref[col] = ref[col].astype(float)
+            ref[col] = ref[col].to_numpy(dtype=float) * mult
+        parts.append(ref)
+        ref_ids.append(ref_id)
+    aug = pd.concat(parts, ignore_index=True)
+    if grid.attrs:
+        aug.attrs = dict(grid.attrs)
+    return aug, tuple(ref_ids)
 
 
 def _run_dynamic_pool_union_truncation(
@@ -637,11 +703,20 @@ def _run_dynamic_pool_isolation_probe(
             # excluding masked_ids on session_id > iso_sess so compliant I4 reentry + in-pool
             # cross-section normalization is distinguished from true lagged out-of-pool leaks.
             if (future_sess & pool_mask & inst_masked).any():
-                with _without_future_pool_members(factor, sess_series, iso_sess, masked_ids) as applied:
+                aug_grid, ref_ids = _augment_counterfactual_refs(
+                    grid, future_keys, future_sess, pool_mask, inst_masked,
+                )
+                with _without_future_pool_members(
+                    factor, sess_series, iso_sess, masked_ids, extra_future_ids=ref_ids,
+                ) as applied:
                     if applied:
-                        cf_full_df = eval_masked_fn(grid.copy())
+                        aug_mask = (
+                            aug_grid["session_id"].astype(str).eq(iso_sess).to_numpy()
+                            & aug_grid["instrument_id"].isin(masked_ids).to_numpy()
+                        )
+                        cf_full_df = eval_masked_fn(aug_grid.copy())
                         cf_iso_df = eval_masked_fn(
-                            bar_bridge.mask_bar_grid_out_of_pool(grid, ~(sess_hit & ~pool_mask))
+                            bar_bridge.mask_bar_grid_out_of_pool(aug_grid, ~aug_mask)
                         )
                         _record_compare(
                             state,
@@ -2696,14 +2771,26 @@ def _verify_slot_factor(
         and not full_grid.empty
     ):
         bars_iso, grid_iso, cals_iso = prefetch["read_slot_bars"](factor, expected=full_clock, as_of=max_cutoff)
-        _run_dynamic_pool_isolation_probe(
-            factor, grid_iso, _map_bar_available_at(grid_iso, _clock_avail_map(clock)),
-            pool_boundary_cutoffs, full_df,
-            eval_masked_fn=lambda mg: _build_slot_runner(
+
+        def _eval_iso_slot(mg: pd.DataFrame) -> pd.DataFrame:
+            eval_clk = clock
+            if len(mg) > len(grid_iso):
+                known = set(clock["instrument_id"])
+                extra = mg.loc[~mg["instrument_id"].isin(known), _BAR_KEYS]
+                if not extra.empty:
+                    ts_meta = clock.drop_duplicates(subset=["timestamp_utc"]).drop(columns=["instrument_id"])
+                    extra_clk = extra.merge(ts_meta, on="timestamp_utc", how="left", validate="many_to_one")[clock.columns]
+                    eval_clk = pd.concat([clock, extra_clk], ignore_index=True)
+            return _build_slot_runner(
                 factor, candidate_mode=candidate_mode, bar_grid=True,
                 read_slot_bars=lambda *a, _b=bars_iso, _g=mg, _c=cals_iso, **kw: (_b, _g, _c),
                 pit_read_slot_bars=None, single_anchor_reader=None,
-            )(clock, clock),
+            )(eval_clk, clock)
+
+        _run_dynamic_pool_isolation_probe(
+            factor, grid_iso, _map_bar_available_at(grid_iso, _clock_avail_map(clock)),
+            pool_boundary_cutoffs, full_df,
+            eval_masked_fn=_eval_iso_slot,
             state=state, checks=checks, rtol=rtol, atol=atol,
         )
     if (
