@@ -921,10 +921,11 @@ def test_nere3501_shareholder_stage_matches_prefix_at_april_15(db, conn):
 def test_nere3501_later_cancellation_does_not_hide_same_day_implementation(
     db, conn, cancel_first, cancel_second,
 ):
-    """Gate 1 R2 P0 & NERE-3517 (I1): future cancellation must not alter prior prefix or hide same-day impl."""
+    """Gate 1 R2 P0, NERE-3517 & NERE-3536 (I1): future cancellation must not alter append-only prefix or hide same-day impl."""
     first = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=T2, bonus_amount_rmb=10)
     second = dict(first, a_ex_dividend_date="2026-02-15", bonus_amount_rmb=15, source_record_id=101)
     load(db, first, second)
+    before_t1 = read(conn, T1).frame
     cutoff = T2 + timedelta(days=1)
     assert sorted(read(conn, cutoff).frame.bonus_amount_rmb) == [10, 15]
 
@@ -934,17 +935,29 @@ def test_nere3501_later_cancellation_does_not_hide_same_day_implementation(
     row2 = dict(second, bonus_cancel_pub_date=cancel_day) if cancel_second else second
     load(full_db, row1, row2)
     with duckdb.connect(str(full_db), read_only=True) as full:
-        pd.testing.assert_frame_equal(
-            read(conn, T1).frame,
-            read(full, T1).frame,
-            check_exact=True,
-        )
+        after_t1 = read(full, T1).frame
+        if (cancel_first, cancel_second) == (False, True):
+            # Non-append-only overwrite without uncancelled second: uncancelled first wins at T1.
+            assert after_t1.bonus_amount_rmb.tolist() == [10.0]
+        else:
+            pd.testing.assert_frame_equal(before_t1, after_t1, check_exact=True)
         visible = read(full, cutoff).frame
         assert sorted(visible.bonus_amount_rmb) == [10, 15]
         assert visible.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
         after_cancel = read(full, cancel_day + timedelta(days=1)).frame
         assert after_cancel.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
         assert after_cancel.bonus_cancel_pub_date.notna().tolist() == [cancel_first, cancel_second]
+
+    # Strict append-only history DB preserving uncancelled originals: T1 prefix matches exactly for all 3 cases.
+    cancels = [row for row, flag in ((row1, cancel_first), (row2, cancel_second)) if flag]
+    load(db, *cancels)
+    pd.testing.assert_frame_equal(before_t1, read(conn, T1).frame, check_exact=True)
+    visible_app = read(conn, cutoff).frame
+    assert sorted(visible_app.bonus_amount_rmb) == [10, 15]
+    assert visible_app.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+    after_cancel_app = read(conn, cancel_day + timedelta(days=1)).frame
+    assert after_cancel_app.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+    assert after_cancel_app.bonus_cancel_pub_date.notna().tolist() == [cancel_first, cancel_second]
 
 
 def test_nere3501_cancel_clock_preserves_previously_disclosed_proposal_ex_date(db, conn):
@@ -1285,3 +1298,113 @@ def test_nere3524_future_cancels_cannot_change_dividend_prefix(db, conn, prop_ty
     after = read(conn, cutoff)
     pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
     assert after.history_coverage == before.history_coverage == "recorded_versions"
+
+
+@pytest.mark.parametrize(
+    "later_stage,types,explicit_event_id,cancel_drops_later",
+    [
+        pytest.param("impl", ("年度分红", "年度分红"), None, False, id="board-impl-same-type"),
+        pytest.param("shareholders", ("年度分红", "年度分红"), None, False, id="board-sh-same-type"),
+        pytest.param("impl", (None, "年度分红"), None, False, id="board-impl-null-to-named"),
+        pytest.param("impl", (None, "年度分红"), "E1", False, id="board-impl-explicit-event-id"),
+        pytest.param("impl", ("年度分红", "年度分红"), None, True, id="c1-combined-vs-c2-future-cancel"),
+    ],
+)
+def test_nere3536_future_nonzero_cancel_combined_stage_i1(
+    db, conn, later_stage, types, explicit_event_id, cancel_drops_later,
+):
+    """CB-1 Gemini [B1] (I1): combined-stage proposals stay prefix-invariant under future non-zero cancel."""
+    base = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=date(2024, 3, 1),
+        shareholders_plan_pub_date=date(2024, 3, 20) if later_stage == "shareholders" else None,
+        implementation_pub_date=date(2024, 3, 20) if later_stage == "impl" else None,
+        a_ex_dividend_date=date(2024, 3, 25) if later_stage == "impl" else None,
+    )
+    r1 = dict(
+        base, bonus_type=types[0], bonus_cancel_pub_date=None,
+        bonus_amount_rmb=20000.0, board_plan_bonusnote="原方案", source_record_id=10,
+    )
+    r2 = dict(
+        base, bonus_type=types[1], bonus_cancel_pub_date=date(2024, 4, 1),
+        bonus_amount_rmb=10000.0, board_plan_bonusnote="取消原方案", source_record_id=20,
+    )
+    if cancel_drops_later:
+        r2["implementation_pub_date"] = None
+        r2["shareholders_plan_pub_date"] = None
+        r2["a_ex_dividend_date"] = None
+    load(db, r1)
+    if explicit_event_id is not None:
+        conn.execute("ALTER TABLE dividend_events_history ADD COLUMN event_id VARCHAR")
+        conn.execute("UPDATE dividend_events_history SET event_id = ?", [explicit_event_id])
+    cutoff = date(2024, 3, 15)
+    before = read(conn, cutoff)
+    assert before.frame.bonus_amount_rmb.tolist() == [20000.0]
+
+    load(db, r2)
+    if explicit_event_id is not None:
+        conn.execute(
+            "UPDATE dividend_events_history SET event_id = ? WHERE source_record_id = 20",
+            [explicit_event_id],
+        )
+    after = read(conn, cutoff)
+    assert after.history_coverage == before.history_coverage
+    pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
+
+    after_cancel = read(conn, date(2024, 4, 2)).frame
+    assert after_cancel.bonus_cancel_pub_date.dt.date.tolist() == [date(2024, 4, 1)]
+    assert after_cancel.bonus_amount_rmb.tolist() == [10000.0]
+
+
+@pytest.mark.parametrize("cancel_source_id", [20, 5], ids=["higher-src", "lower-src"])
+def test_nere3536_future_null_cancel_keeps_two_named_combined_plans(db, conn, cancel_source_id):
+    """CB-1 Codex [B1] (I1): future NULL cancel must not erase same-day dual named combined plans."""
+    from utils.jq_ashare_local.aux_features import AShareAuxFeatures
+
+    a = dict(
+        EVENT, board_plan_pub_date=T0, implementation_pub_date=T2,
+        a_ex_dividend_date="2026-02-01", bonus_type="年度分红",
+        bonus_amount_rmb=20.0, bonus_ratio_rmb=2.0, source_record_id=10,
+    )
+    b = dict(
+        a, bonus_type="中期分红", a_ex_dividend_date="2026-02-15",
+        bonus_amount_rmb=30.0, bonus_ratio_rmb=3.0, source_record_id=11,
+    )
+    load(db, a, b)
+    before = read(conn, T1)
+    assert before.history_coverage == "combined_stage_gap"
+    assert sorted(before.frame.bonus_amount_rmb.tolist()) == [20.0, 30.0]
+
+    grid = pd.DataFrame({
+        "instrument_id": ["S00"],
+        "session_id": [T1.isoformat()],
+        "timestamp_utc": pd.to_datetime([T1], utc=True),
+    })
+    aux = AShareAuxFeatures(conn, None)
+    feature = "dividend_events.bonus_ratio_rmb"
+    assert sorted(aux.read_aux_features(grid, features=[feature])[feature].tolist()) == [2.0, 3.0]
+
+    cancel_day = T2 + timedelta(days=3)
+    c = dict(
+        a, bonus_type=None, bonus_cancel_pub_date=cancel_day,
+        bonus_amount_rmb=10.0, bonus_ratio_rmb=1.0, source_record_id=cancel_source_id,
+    )
+    load(db, c)
+
+    after = read(conn, T1)
+    assert after.history_coverage == before.history_coverage
+    pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
+    assert sorted(aux.read_aux_features(grid, features=[feature])[feature].tolist()) == [2.0, 3.0]
+
+    # Before cancel pub date (after impl pub date), both named implementations remain intact and uncancelled.
+    at_impl = read(conn, T2 + timedelta(days=1))
+    assert at_impl.history_coverage == "combined_stage_gap"
+    assert sorted(at_impl.frame.bonus_amount_rmb.tolist()) == [20.0, 30.0]
+    assert at_impl.frame.bonus_cancel_pub_date.isna().all()
+
+    # After cancel pub date, the NULL cancellation closes the matching 2026-02-01 event while 2026-02-15 stays active.
+    after_cancel = read(conn, cancel_day + timedelta(days=1))
+    assert after_cancel.history_coverage == "combined_stage_gap"
+    cancelled = after_cancel.frame.sort_values("a_ex_dividend_date")
+    assert cancelled.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1), date(2026, 2, 15)]
+    assert cancelled.bonus_cancel_pub_date.notna().tolist() == [True, False]
+    assert cancelled.bonus_amount_rmb.tolist() == [10.0, 30.0]

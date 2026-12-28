@@ -112,7 +112,8 @@ _STAGE_FIELDS = {
 _INTERNAL_COLS = frozenset({
     "_snapshot_row", "_event_bucket", "_explicit_event_id",
     "_vis_board", "_vis_sh",
-    "_is_cancelled", "_is_last_pub", "_tie_source_record_id", "_tie_version_key",
+    "_is_cancelled", "_has_future_cancel", "_is_last_pub",
+    "_tie_source_record_id", "_tie_version_key",
     "_stage_id", "_combined_stage",
 })
 
@@ -121,11 +122,12 @@ def _clean(value: Any) -> Any:
     return None if pd.isna(value) else value
 
 
-def _tie_key(row: dict[str, Any]) -> tuple[int, int, int, int, Any, str]:
+def _tie_key(row: dict[str, Any]) -> tuple[int, int, int, int, int, Any, str]:
     src = _clean(row["_tie_source_record_id"])
     ver = _clean(row["_tie_version_key"])
     return (
         int(bool(row["_is_cancelled"])),
+        int(not bool(row["_has_future_cancel"])),
         int(bool(row["_is_last_pub"])),
         int(not bool(row["_combined_stage"])),
         int(src is not None),
@@ -509,7 +511,9 @@ def dividend_timeline(
         where = "WHERE stock_code IN (SELECT unnest(?))"
         params.insert(0, stocks)
     # Resolve repeated clocks per bucket and visible proposal anchors before causal slot matching.
-    # Suppress combined or future-cancel duplicates only when a compatible standalone disclosure exists.
+    # Enforce acyclic 4-tier priority C0 (standalone uncancelled) > C1 (combined uncancelled)
+    # > C2 (standalone future-cancel) > C3 (combined future-cancel) across QUALIFY, ORDER BY, and _tie_key.
+    future_cancel = "coalesce(bonus_cancel_pub_date > effective_pub_date, false)"
     stage_part = "stock_code, report_date, _explicit_event_id, _vis_board, _vis_sh, _stage_id, effective_pub_date"
     cancel_part = "stock_code, report_date, _explicit_event_id, visible_ex, _vis_board, _vis_sh, _stage_id, effective_pub_date"
     freeze = "" if source == "dividend_events" else f"""
@@ -518,21 +522,32 @@ def dividend_timeline(
                 visible_ex IS NULL
                 AND _stage_last_pub > effective_pub_date
                 AND (
-                    {_compat_exists_sql("_stage_last_pub = effective_pub_date", stage_part)}
+                    (
+                        NOT {future_cancel}
+                        AND (
+                            {_compat_exists_sql("last_pub = effective_pub_date", stage_part)}
+                        )
+                    )
+                    OR (
+                        {future_cancel}
+                        AND (
+                            {_compat_exists_sql("_stage_last_pub = effective_pub_date", stage_part)}
+                        )
+                    )
                 )
             )
             OR (
-                _stage_last_pub = effective_pub_date
-                AND last_pub > effective_pub_date
+                {future_cancel}
                 AND (
-                    {_compat_exists_sql("last_pub = effective_pub_date", cancel_part)}
+                    {_compat_exists_sql(f"NOT {future_cancel}", cancel_part)}
                 )
             )
         )
         AND row_number() OVER (
             PARTITION BY stock_code, report_date, _event_bucket, _explicit_event_id,
                          visible_ex, _vis_board, _vis_sh, _stage_id, effective_pub_date
-            ORDER BY (_stage_last_pub = effective_pub_date) DESC,
+            ORDER BY {future_cancel} ASC,
+                     (_stage_last_pub = effective_pub_date) DESC,
                      IF(shareholders_plan_pub_date > effective_pub_date,
                         shareholders_plan_pub_date, NULL) ASC NULLS FIRST,
                      IF(implementation_pub_date > effective_pub_date,
@@ -540,6 +555,8 @@ def dividend_timeline(
                      IF(bonus_cancel_pub_date <= effective_pub_date,
                         bonus_cancel_pub_date, NULL) DESC NULLS LAST,
                      {zeroed_cancel}(last_pub = effective_pub_date) DESC,
+                     IF(bonus_cancel_pub_date > effective_pub_date,
+                        bonus_cancel_pub_date, NULL) ASC NULLS FIRST,
                      source_record_id DESC NULLS LAST,
                      version_key DESC
         ) = 1
@@ -569,6 +586,7 @@ def dividend_timeline(
                    IF(board_plan_pub_date <= effective_pub_date, board_plan_pub_date, NULL) AS _vis_board,
                    IF(shareholders_plan_pub_date <= effective_pub_date, shareholders_plan_pub_date, NULL) AS _vis_sh,
                    coalesce(bonus_cancel_pub_date <= effective_pub_date, false) AS _is_cancelled,
+                   {future_cancel} AS _has_future_cancel,
                    (_stage_last_pub = effective_pub_date) AS _is_last_pub,
                    source_record_id AS _tie_source_record_id,
                    version_key AS _tie_version_key,
