@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -81,22 +82,113 @@ def pin_overrides_cache() -> Iterator[None]:
         _OVERRIDES_CACHE.reset(ovr_token)
 
 
+_WEEKMASK_WEEKDAYS: Mapping[str, int] = MappingProxyType({
+    'Mon': 0, 'Tue': 1, 'Wed': 2, 'Thu': 3, 'Fri': 4, 'Sat': 5, 'Sun': 6,
+})
+
+
 def _annual_sessions_from_weekdays(active_weekdays: set[int]) -> float:
-    if {5, 6} <= active_weekdays and len(active_weekdays) == 7:
+    n = len(active_weekdays)
+    if n == 7:
         return 365.0
-    if len(active_weekdays) > 5:
-        return 365.0 * len(active_weekdays) / 7.0
-    return 252.0
+    if n == 5 or n == 0:
+        return 252.0
+    return 365.0 * n / 7.0
 
 
-def calendar_annual_sessions(cal: object | None) -> float:
-    """Derive annualized session count from a calendar's active weekdays.
+def _pmc_annual_sessions_basis(calendar: object, padded_eth: Mapping[str, Session]) -> float:
+    raw = getattr(calendar, 'weekmask', None)
+    if isinstance(raw, str):
+        days = {_WEEKMASK_WEEKDAYS[tok] for tok in raw.split() if tok in _WEEKMASK_WEEKDAYS}
+        if days:
+            return _annual_sessions_from_weekdays(days)
+    active_days = pd.DatetimeIndex([day for day, sess in padded_eth.items() if sess.segments])
+    return _annual_sessions_from_weekdays(set(active_days.weekday.tolist()))
 
-    7-day calendars (e.g. 24/7 crypto) return 365.0; <=5-day calendars return
-    252.0; 6-day calendars scale proportionally (365.0 * 6 / 7).
-    """
+
+def _annual_sessions_from_explicit_dates(
+    session_dates: pd.DatetimeIndex,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    *,
+    use_intervals: bool = False,
+) -> float:
+    """Freeze static session basis for explicit dates-only calendars from full declared span."""
+    if len(session_dates) == 0:
+        return 252.0
+    active_weekdays = set(session_dates.weekday.tolist())
+    span_days = int((end - start).days) + 1
+    if span_days < 14:
+        # Short (<2 week) date fixtures cannot distinguish 5-day markets from sparse schedules.
+        if len(active_weekdays) == 7:
+            return 365.0
+        if len(active_weekdays) == 6:
+            return 365.0 * 6.0 / 7.0
+        return 252.0
+    density = len(session_dates) / float(span_days)
+    if len(active_weekdays) == 7 and density >= 0.90:
+        return 365.0
+    if len(active_weekdays) == 5 and 0.55 <= density <= 0.80:
+        return 252.0
+    if use_intervals and len(session_dates) >= 2 and (interval_days := int((end - start).days)) > 0:
+        return 365.0 * (len(session_dates) - 1) / float(interval_days)
+    return 365.0 * density
+
+
+def _declared_custom_dates(spec: Mapping[str, object]) -> pd.DatetimeIndex:
+    dates = {_date(day) for day in spec.get('dates', ())}
+    for day_str, val in (spec.get('overrides') or {}).items():
+        day = _date(day_str)
+        if val is None:
+            dates.discard(day)
+        else:
+            dates.add(day)
+    return pd.DatetimeIndex(sorted(dates), dtype='datetime64[ns]')
+
+
+def _segment_anchored_bar_count(durations_ns: Iterable[int], width_ns: int) -> int:
+    total = 0
+    for seg_ns in durations_ns:
+        if seg_ns > 0:
+            total += 1 if width_ns >= seg_ns else (seg_ns + width_ns - 1) // width_ns
+    return total
+
+
+def _regular_bars_per_session(cal: object, parsed: Frequency) -> int:
+    """Derive regular-session intraday bar count from declared template or padded schedule."""
+    BarSchedule(cal, parsed, view='ETH')  # Enforce schedule/domestic-futures preconditions fail-closed.
+    width_ns = int(parsed.duration.value)
+    template = getattr(cal, '_regular_session_template', None)
+    if template:
+        durations = (
+            (right - left) * 86_400_000_000_000
+            + ((closing.hour * 3600 + closing.minute * 60 + closing.second)
+               - (opening.hour * 3600 + opening.minute * 60 + opening.second)) * 1_000_000_000
+            for opening, closing, left, right in template
+        )
+        bars = _segment_anchored_bar_count(durations, width_ns)
+        if bars > 0:
+            return bars
+    padded = getattr(cal, '_padded_sessions', None)
+    eth_sessions = list(padded['ETH'].values()) if isinstance(padded, dict) and 'ETH' in padded else []
+    counts = [
+        n for sess in eth_sessions
+        if getattr(sess, 'segments', ())
+        and (n := _segment_anchored_bar_count((int((b - a).value) for a, b in sess.segments), width_ns)) > 0
+    ]
+    if not counts:
+        raise ValueError(f'Cannot determine bars per session for {parsed.canonical!r} from calendar')
+    return max(Counter(counts).items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
+def _calendar_base_annual_sessions(cal: object | None) -> float:
     if cal is None:
         return 252.0
+    basis = getattr(cal, '_annual_sessions_basis', None)
+    if isinstance(basis, (int, float, np.integer, np.floating)) and not isinstance(basis, (bool, np.bool_)):
+        val = float(basis)
+        if np.isfinite(val) and val > 0.0:
+            return val
     padded = getattr(cal, '_padded_sessions', None)
     if isinstance(padded, dict) and 'ETH' in padded and padded['ETH']:
         active_days = pd.DatetimeIndex(
@@ -111,8 +203,50 @@ def calendar_annual_sessions(cal: object | None) -> float:
             return 252.0
         if len(sess) == 0:
             return 252.0
-        return _annual_sessions_from_weekdays(set(pd.DatetimeIndex(sess).weekday.tolist()))
+        idx = pd.DatetimeIndex(sess)
+        start = getattr(cal, 'start', idx.min())
+        end = getattr(cal, 'end', idx.max())
+        return _annual_sessions_from_explicit_dates(idx, pd.Timestamp(start), pd.Timestamp(end))
     return 252.0
+
+
+def calendar_annual_periods(
+    cal: object | None,
+    frequency: str | Frequency = '1d',
+    *,
+    series_unit: Literal['session', 'period'] = 'session',
+) -> float:
+    """Derive static annualized period count from a declared calendar and frequency.
+
+    Strictly static (invariant to evaluation slice length / I1):
+    - ``1w`` (week): always ``52.0``.
+    - ``1d`` or intraday with ``series_unit='session'``: ``365.0`` (7-day),
+      ``252.0`` (5-day), ``365.0 * len(weekdays) / 7.0`` (1-4 or 6 weekdays),
+      or frozen full-coverage density for explicit dates-only calendars.
+    - intraday with ``series_unit='period'``: sessions/year * regular bars/session.
+    - unsupported frequencies (e.g. ``1M``) fail closed with ``ValueError``.
+    """
+    if series_unit not in ('session', 'period'):
+        raise ValueError(f"series_unit must be 'session' or 'period', got {series_unit!r}")
+    parsed = frequency if isinstance(frequency, Frequency) else Frequency.parse(frequency)
+    if not parsed.is_valid:
+        raise ValueError(f'Invalid frequency: {frequency!r}')
+    if parsed.kind == 'week':
+        return 52.0
+    sessions_per_year = _calendar_base_annual_sessions(cal)
+    if parsed.kind == 'session' or series_unit == 'session':
+        return sessions_per_year
+    if cal is None or not hasattr(cal, '_intervals'):
+        raise ValueError(
+            f'Intraday period annualization for {parsed.canonical!r} requires a SessionCalendar with a clock'
+        )
+    regular_bars = _regular_bars_per_session(cal, parsed)
+    return float(sessions_per_year * regular_bars)
+
+
+def calendar_annual_sessions(cal: object | None) -> float:
+    """Derive annualized session count from a calendar's declared schedule."""
+    return calendar_annual_periods(cal, '1d')
 
 
 def calendar_timezone(calendar) -> str:
@@ -467,6 +601,22 @@ class SessionCalendar:
             else:
                 reference, _ = _schedule(self.rth_reference_calendar, left, right, overrides)
         self._set_schedule(eth, reference, daily_anchor)
+        if effective_custom is not None:
+            self._regular_session_template = _session_template(effective_custom['segments'])
+            declared_weekdays = set(effective_custom.get('weekdays', ()))
+            if declared_weekdays:
+                self._annual_sessions_basis = _annual_sessions_from_weekdays(declared_weekdays)
+            else:
+                declared_dates = _declared_custom_dates(effective_custom)
+                self._annual_sessions_basis = (
+                    _annual_sessions_from_explicit_dates(
+                        declared_dates, declared_dates[0], declared_dates[-1], use_intervals=True,
+                    )
+                    if len(declared_dates)
+                    else 252.0
+                )
+        else:
+            self._annual_sessions_basis = _pmc_annual_sessions_basis(calendar, self._padded_sessions['ETH'])
         self._calendar_hash = _compute_calendar_hash(
             self.calendar_id,
             self.rth_reference_calendar,
@@ -519,6 +669,8 @@ class SessionCalendar:
             raise ValueError('Sessions extend outside declared coverage')
         self._session_dates = days
         self.calendar_id = calendar_id
+        if not hasattr(self, '_annual_sessions_basis'):
+            self._annual_sessions_basis = _annual_sessions_from_explicit_dates(days, self.start, self.end)
         self.fingerprint = hashlib.sha256(json.dumps([
             calendar_id, str(self.start), str(self.end), days.strftime('%Y-%m-%d').tolist()
         ]).encode()).hexdigest()
@@ -595,6 +747,9 @@ class SessionCalendar:
         calendar.start, calendar.end = start_day, end_day
         calendar._set_schedule(eth, eth, 'close')
         calendar._set_dates(verified_days, start_day, end_day, calendar_id)
+        calendar._annual_sessions_basis = _pmc_annual_sessions_basis(
+            pmc.get_calendar(template_calendar), calendar._padded_sessions['ETH'],
+        )
         hash_calendar = template_calendar if calendar_id in (VERIFIED_XSHG, template_calendar) else calendar_id
         calendar._calendar_hash = _compute_calendar_hash(
             hash_calendar, hash_calendar, start_day, end_day, tz_name, raw, calendar._sessions,
@@ -877,6 +1032,7 @@ class TradingCalendar(SessionCalendar):
         core = SessionCalendar.from_pmc(start, end, calendar_id=calendar_id, overrides_path=overrides_path)
         calendar = cls(core.sessions(), start, end, calendar_id)
         calendar._calendar_hash = core._calendar_hash
+        calendar._annual_sessions_basis = core._annual_sessions_basis
         return calendar
 
 

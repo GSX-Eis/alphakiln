@@ -514,7 +514,7 @@ def _insert_pm_rows(conn: duckdb.DuckDBPyConnection, rows: list[dict[str, object
     placeholders = ", ".join(["?"] * len(_PORTFOLIO_TABLE_COLUMNS))
     conn.executemany(
         f"INSERT INTO {_PORTFOLIO_TABLE} ({', '.join(_PORTFOLIO_TABLE_COLUMNS)}) VALUES ({placeholders})",
-        [tuple(r[col] for col in _PORTFOLIO_TABLE_COLUMNS) for r in rows],
+        [tuple(r.get(col) for col in _PORTFOLIO_TABLE_COLUMNS) for r in rows],
     )
 
 

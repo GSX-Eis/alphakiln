@@ -413,9 +413,25 @@ def _scheduled_group_slices(
         cal = calendars.get(asset, calendars.get(None)) if calendars else None
         axis, owners = sig_times, None
         if cal is not None and not sig_times.empty:
+            from utils.time_axis import Frequency
+
             first, last = sig_times.min(), sig_times.max()
+            grid_end = last
+            if Frequency.parse(group.frequency).kind == 'week':
+                try:
+                    owner_sess = cal.session_at(last, view)
+                except ValueError:
+                    owner_sess = None
+                owner_day = (
+                    owner_sess.session_date
+                    if owner_sess is not None
+                    else last.tz_convert(cal.timezone).strftime('%Y-%m-%d')
+                )
+                week = cal._week_on(owner_day, view)
+                if week and week[-1].segments:
+                    grid_end = max(last, week[-1].segments[-1][0])
             try:
-                g_starts, g_ends, g_owners = _grid(cal, group.frequency, first, last, view, bucket_strategy)
+                g_starts, g_ends, g_owners = _grid(cal, group.frequency, first, grid_end, view, bucket_strategy)
                 keep = (g_starts >= first) & (g_starts <= last)
                 g_starts, g_ends, g_owners = g_starts[keep], g_ends[keep], g_owners[keep]
                 pos = g_starts.get_indexer(sig_times)
@@ -437,13 +453,20 @@ def _scheduled_group_slices(
 
 
 def _portfolio_annual_trading_days(
-    calendars: Mapping[str | None, object], assets: Iterable[str],
+    calendars: Mapping[str | None, object],
+    assets: Iterable[str],
+    frequency: str = '1d',
 ) -> float | None:
-    from utils.session_calendar import calendar_annual_sessions
+    from utils.session_calendar import calendar_annual_periods
+    from utils.time_axis import Frequency
 
+    parsed = Frequency.parse(frequency)
+    eff_freq: str | Frequency = parsed if parsed.is_valid else '1d'
+    if not parsed.is_valid and Frequency.contract_duration(frequency) >= pd.Timedelta(days=1):
+        raise ValueError(f'Unsupported frequency for portfolio annualization: {frequency!r}')
     if None in calendars:
-        return calendar_annual_sessions(calendars[None])
-    bases = {calendar_annual_sessions(calendars.get(asset)) for asset in assets}
+        return calendar_annual_periods(calendars[None], eff_freq)
+    bases = {calendar_annual_periods(calendars.get(asset), eff_freq) for asset in assets}
     # Keep the portfolio default for mixed bases, independently of session-date conflicts.
     return next(iter(bases)) if len(bases) == 1 else None
 
@@ -484,7 +507,7 @@ def _scheduled_cs_portfolio(
     return compute_cross_section_portfolio_metrics(
         panel, eligible=elig_mat, direction=1, return_unit='percent',
         session_dates=session_dates, session_calendar_conflict=session_calendar_conflict,
-        annual_trading_days=_portfolio_annual_trading_days(calendars, assets),
+        annual_trading_days=_portfolio_annual_trading_days(calendars, assets, frequency=group.frequency),
     )
 
 
@@ -507,7 +530,7 @@ def _scheduled_ts_portfolio_rows(
         ts_a = compute_time_series_portfolio_metrics(
             panel_a, eligible=elig[:, None], directional_signal=panel_a.factor, direction=1,
             expected_grid=np.ones((len(axis), 1), dtype=bool), return_unit='percent', session_dates=owners,
-            annual_trading_days=_portfolio_annual_trading_days(calendars, (asset,)),
+            annual_trading_days=_portfolio_annual_trading_days(calendars, (asset,), frequency=group.frequency),
         )
         inst_pm = ts_a.instruments[asset]
         dates_arr = owners if owners is not None else axis.strftime('%Y-%m-%d').to_numpy(dtype=object)
@@ -1151,9 +1174,17 @@ def _evaluate_bar_groups(
                 for group, table in observed
             }
             if split is not None and not time_series and None not in calendars:
-                annualization = dict(annual_trading_days_resolver=partial(_portfolio_annual_trading_days, calendars))
+                annualization = dict(
+                    annual_trading_days_resolver=partial(
+                        _portfolio_annual_trading_days, calendars, frequency=frequency,
+                    )
+                )
             else:
-                annualization = dict(annual_trading_days=_portfolio_annual_trading_days(calendars, panel.assets))
+                annualization = dict(
+                    annual_trading_days=_portfolio_annual_trading_days(
+                        calendars, panel.assets, frequency=frequency,
+                    )
+                )
             evaluation = engine.evaluate(
                 panel, split=split, expected_grid=expected, signal_valid=signal_valid,
                 signal_available_at=clock, entry_timestamps=entries, exit_timestamps=exits,

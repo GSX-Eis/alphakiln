@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,6 +43,7 @@ SUPPORTED_RESULT_SCHEMA_VERSIONS: tuple[str, ...] = (RESULT_SCHEMA_VERSION,)
 VALID_ANALYSIS_MODES: tuple[str, ...] = ("time_series", "cross_sectional")
 VALID_NEUTRALIZATION_MODES: tuple[str, ...] = ("raw", "industry", "market_cap", "both")
 _RUN_COMPAT_OPTIONAL_COLUMNS = frozenset({"neutralization_mode"})
+_PORTFOLIO_COMPAT_OPTIONAL_COLUMNS = frozenset({"annual_trading_days"})
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -123,8 +125,16 @@ _PORTFOLIO_COLUMN_TYPES = {
     "short_count_min": "BIGINT",
     "yearly_json": "VARCHAR NOT NULL",
     "count_series_json": "VARCHAR",
+    "annual_trading_days": "DOUBLE",
 }
 _PORTFOLIO_TABLE_COLUMNS = tuple(_PORTFOLIO_COLUMN_TYPES)
+
+
+def _portfolio_select_sql(table_columns: Mapping[str, str]) -> str:
+    return ", ".join(
+        col if col not in _PORTFOLIO_COMPAT_OPTIONAL_COLUMNS or col in table_columns else f"NULL AS {col}"
+        for col in _PORTFOLIO_TABLE_COLUMNS
+    )
 _PORTFOLIO_INT_COLUMNS = frozenset(k for k, t in _PORTFOLIO_COLUMN_TYPES.items() if t.startswith("BIGINT"))
 _PORTFOLIO_FLOAT_COLUMNS = frozenset(k for k, t in _PORTFOLIO_COLUMN_TYPES.items() if t == "DOUBLE")
 _PORTFOLIO_BOOL_COLUMNS = frozenset()
@@ -402,7 +412,9 @@ def _require_write_schema(
         required[_SPLIT_TABLE] = {col: kind.removesuffix(" NOT NULL") for col, kind in _SPLIT_COLUMN_TYPES.items()}
         if require_portfolio or _PORTFOLIO_TABLE in catalog:
             required[_PORTFOLIO_TABLE] = {
-                col: kind.removesuffix(" NOT NULL") for col, kind in _PORTFOLIO_COLUMN_TYPES.items()
+                col: kind.removesuffix(" NOT NULL")
+                for col, kind in _PORTFOLIO_COLUMN_TYPES.items()
+                if col not in _PORTFOLIO_COMPAT_OPTIONAL_COLUMNS or col in catalog.get(_PORTFOLIO_TABLE, {})
             }
     primary_keys = dict(conn.execute("""
         SELECT table_name, constraint_column_names FROM duckdb_constraints()

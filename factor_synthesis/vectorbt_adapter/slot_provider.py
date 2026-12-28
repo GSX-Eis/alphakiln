@@ -32,7 +32,7 @@ from utils.market_db.validation import market_db_calendar_bounds, validate_marke
 from utils.market_factor import MarketFactorValueStore
 from utils.market_db.identity import slot_market_db_identity
 from utils.pit import PRICE_ADJUSTED_ATTR
-from utils.session_calendar import calendar_annual_sessions
+from utils.session_calendar import calendar_annual_periods
 from utils.slots.contracts import ExecutionProfile, MarketSlot
 from utils.time_axis import BarSchedule, Frequency
 
@@ -626,13 +626,16 @@ class SlotDataProvider:
             except Exception:
                 cal = None
 
-        sessions_per_year = calendar_annual_sessions(cal)
-
-        if self._freq_obj.kind == "session":
-            bars_per_year = float(round(sessions_per_year))
-            return vbt_freq, f"{int(bars_per_year)}D", bars_per_year
         if self._freq_obj.kind == "week":
-            return vbt_freq, "52W", 52.0
+            bars_per_year = calendar_annual_periods(cal, self._freq_obj)
+            return vbt_freq, f"{int(round(bars_per_year))}W", bars_per_year
+
+        sessions_per_year = calendar_annual_periods(cal, self._freq_obj, series_unit="session")
+        if self._freq_obj.kind == "session":
+            bars_per_year = float(sessions_per_year)
+            if bars_per_year.is_integer():
+                return vbt_freq, f"{int(bars_per_year)}D", bars_per_year
+            return vbt_freq, pd.Timedelta(days=bars_per_year), bars_per_year
 
         bars_per_session = self.bars_per_session(
             price_db_conn, price_db_path, calendar=cal

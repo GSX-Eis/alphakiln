@@ -24,6 +24,8 @@ from .schema import (
     _IC_JSON_COLUMNS,
     _IC_TABLE_COLUMNS,
     _PORTFOLIO_BOOL_COLUMNS,
+    _PORTFOLIO_COLUMN_TYPES,
+    _PORTFOLIO_COMPAT_OPTIONAL_COLUMNS,
     _PORTFOLIO_FLOAT_COLUMNS,
     _PORTFOLIO_INT_COLUMNS,
     _PORTFOLIO_JSON_COLUMNS,
@@ -77,6 +79,7 @@ def _compare_table_rows(
     float_cols: frozenset[str],
     bool_cols: frozenset[str],
     json_cols: frozenset[str],
+    legacy_null_compatible_cols: frozenset[str] = frozenset(),
 ) -> None:
     if len(existing_rows) != len(incoming_rows):
         raise BarEvaluationConflictError(
@@ -87,6 +90,8 @@ def _compare_table_rows(
     kinds = [_column_kind(col, int_cols, float_cols, bool_cols, json_cols) for col in columns]
     for row_idx, (old_row, new_row) in enumerate(zip(existing_rows, incoming_rows)):
         for col_idx, (col, kind) in enumerate(zip(columns, kinds)):
+            if col in legacy_null_compatible_cols and old_row[col_idx] is None and new_row[col_idx] is not None:
+                continue
             if _canonical_compare_token(old_row[col_idx], kind=kind) != _canonical_compare_token(new_row[col_idx], kind=kind):
                 raise BarEvaluationConflictError(
                     identity_hash,
@@ -103,6 +108,8 @@ def _verify_existing_run_matches(
     cs_tuples: list[tuple[Any, ...]],
     split_tuples: list[tuple[Any, ...]],
     portfolio_tuples: list[tuple[Any, ...]],
+    *,
+    portfolio_columns: tuple[str, ...] = _PORTFOLIO_TABLE_COLUMNS,
 ) -> None:
     identity_hash = run_record["identity_hash"]
     run_cols_sql = ", ".join(_RUN_SEMANTIC_COLUMNS)
@@ -181,23 +188,36 @@ def _verify_existing_run_matches(
         int_cols=_SPLIT_INT_COLUMNS, float_cols=_SPLIT_FLOAT_COLUMNS,
         bool_cols=_SPLIT_BOOL_COLUMNS, json_cols=_SPLIT_JSON_COLUMNS,
     )
-    existing_portfolio = conn.execute(
-        f"SELECT {', '.join(_PORTFOLIO_TABLE_COLUMNS)} FROM {_PORTFOLIO_TABLE} "
-        "WHERE identity_hash=? ORDER BY row_index",
-        [identity_hash],
-    ).fetchall()
-    _compare_table_rows(
-        identity_hash, _PORTFOLIO_TABLE, _PORTFOLIO_TABLE_COLUMNS, existing_portfolio, portfolio_tuples,
-        int_cols=_PORTFOLIO_INT_COLUMNS, float_cols=_PORTFOLIO_FLOAT_COLUMNS,
-        bool_cols=_PORTFOLIO_BOOL_COLUMNS, json_cols=_PORTFOLIO_JSON_COLUMNS,
-    )
-
     hash_cols_sql = ", ".join(_RUN_ARTIFACT_HASH_COLUMNS)
     existing_hashes = conn.execute(
         f"SELECT {hash_cols_sql} FROM bar_evaluation_runs WHERE identity_hash=?",
         [identity_hash],
     ).fetchone()
     assert existing_hashes is not None
+    artifact_hashes_match = all(
+        _canonical_compare_token(existing_hashes[idx], kind="str")
+        == _canonical_compare_token(run_record[col], kind="str")
+        for idx, col in enumerate(_RUN_ARTIFACT_HASH_COLUMNS)
+    )
+
+    col_indices = tuple(_PORTFOLIO_TABLE_COLUMNS.index(col) for col in portfolio_columns)
+    projected_portfolio = (
+        portfolio_tuples
+        if portfolio_columns == _PORTFOLIO_TABLE_COLUMNS
+        else [tuple(row[idx] for idx in col_indices) for row in portfolio_tuples]
+    )
+    existing_portfolio = conn.execute(
+        f"SELECT {', '.join(portfolio_columns)} FROM {_PORTFOLIO_TABLE} "
+        "WHERE identity_hash=? ORDER BY row_index",
+        [identity_hash],
+    ).fetchall()
+    _compare_table_rows(
+        identity_hash, _PORTFOLIO_TABLE, portfolio_columns, existing_portfolio, projected_portfolio,
+        int_cols=_PORTFOLIO_INT_COLUMNS, float_cols=_PORTFOLIO_FLOAT_COLUMNS,
+        bool_cols=_PORTFOLIO_BOOL_COLUMNS, json_cols=_PORTFOLIO_JSON_COLUMNS,
+        legacy_null_compatible_cols=_PORTFOLIO_COMPAT_OPTIONAL_COLUMNS if artifact_hashes_match else frozenset(),
+    )
+
     for idx, col in enumerate(_RUN_ARTIFACT_HASH_COLUMNS):
         if _canonical_compare_token(existing_hashes[idx], kind="str") != _canonical_compare_token(run_record[col], kind="str"):
             raise BarEvaluationConflictError(
@@ -255,12 +275,19 @@ def _insert_split_rows(conn: duckdb.DuckDBPyConnection, rows: list[tuple[Any, ..
         )
 
 
-def _insert_portfolio_rows(conn: duckdb.DuckDBPyConnection, rows: list[tuple[Any, ...]]) -> None:
+def _insert_portfolio_rows(
+    conn: duckdb.DuckDBPyConnection,
+    rows: list[tuple[Any, ...]],
+    *,
+    columns: tuple[str, ...] = _PORTFOLIO_TABLE_COLUMNS,
+) -> None:
     if rows:
-        placeholders = ", ".join("?" for _ in _PORTFOLIO_TABLE_COLUMNS)
+        col_indices = tuple(_PORTFOLIO_TABLE_COLUMNS.index(col) for col in columns)
+        projected = rows if columns == _PORTFOLIO_TABLE_COLUMNS else [tuple(r[i] for i in col_indices) for r in rows]
+        placeholders = ", ".join("?" for _ in columns)
         conn.executemany(
-            f"INSERT INTO {_PORTFOLIO_TABLE} ({', '.join(_PORTFOLIO_TABLE_COLUMNS)}) VALUES ({placeholders})",
-            rows,
+            f"INSERT INTO {_PORTFOLIO_TABLE} ({', '.join(columns)}) VALUES ({placeholders})",
+            projected,
         )
 
 
@@ -339,6 +366,10 @@ def migrate_bar_evaluation_db(db_path: str | Path) -> None:
                              [mode, identity_hash])
         _create_split_table(conn)
         _create_portfolio_table(conn)
+        for column in _PORTFOLIO_COMPAT_OPTIONAL_COLUMNS:
+            conn.execute(
+                f"ALTER TABLE {_PORTFOLIO_TABLE} ADD COLUMN IF NOT EXISTS {column} {_PORTFOLIO_COLUMN_TYPES[column]}"
+            )
         _require_write_schema(conn, _catalog_columns(conn))
 
 
@@ -399,9 +430,26 @@ def ingest_evaluation(
             "SELECT ingested_at_utc FROM bar_evaluation_runs WHERE identity_hash=?",
             [identity_hash],
         ).fetchone()
+        pm_cols_present = catalog[_PORTFOLIO_TABLE]
+        missing_pm_opt = [col for col in _PORTFOLIO_COMPAT_OPTIONAL_COLUMNS if col not in pm_cols_present]
+        if existing is None and missing_pm_opt:
+            needs_opt = any(
+                row[_PORTFOLIO_TABLE_COLUMNS.index(col)] is not None
+                for col in missing_pm_opt
+                for row in portfolio_tuples
+            )
+            if needs_opt:
+                for col in missing_pm_opt:
+                    conn.execute(
+                        f"ALTER TABLE {_PORTFOLIO_TABLE} ADD COLUMN IF NOT EXISTS {col} {_PORTFOLIO_COLUMN_TYPES[col]}"
+                    )
+                catalog = _catalog_columns(conn)
+                pm_cols_present = catalog[_PORTFOLIO_TABLE]
+        active_pm_cols = tuple(col for col in _PORTFOLIO_TABLE_COLUMNS if col in pm_cols_present)
         if existing is not None:
             _verify_existing_run_matches(
                 conn, run_record, ic_tuples, q_tuples, cs_tuples, split_tuples, portfolio_tuples,
+                portfolio_columns=active_pm_cols,
             )
             status, ingested_at = "noop", existing[0]
         else:
@@ -410,7 +458,7 @@ def ingest_evaluation(
             _insert_quantile_rows(conn, q_tuples)
             _insert_cross_section_rows(conn, cs_tuples)
             _insert_split_rows(conn, split_tuples)
-            _insert_portfolio_rows(conn, portfolio_tuples)
+            _insert_portfolio_rows(conn, portfolio_tuples, columns=active_pm_cols)
             status, ingested_at = "inserted", run_record["ingested_at_utc"]
 
     return BarEvaluationIngestReceipt(

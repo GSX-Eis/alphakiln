@@ -969,3 +969,236 @@ def test_cs_split_annualization_uses_only_scheduled_assets(mixed_split, weekday_
     assert before[clean_split] == after[clean_split]
     assert after[clean_split]["annual_trading_days"] == 365.0
     assert after[mixed_split]["annual_trading_days"] == 252.0
+
+
+def _weekly_bars_from_calendar(
+    cal: SessionCalendar, *, n_valid: int, assets: list[tuple[str, float, float]],
+) -> pd.DataFrame:
+    """Build synthetic 1w bars on BarSchedule start_utc with alternating +1%/+2% H1 returns."""
+    from utils.time_axis import BarSchedule
+
+    slots = BarSchedule(cal, '1w').session_slots()
+    ts = pd.DatetimeIndex(slots['start_utc'][: n_valid + 1])
+    cov_end = slots['end_utc'].iloc[n_valid] - pd.Timedelta(seconds=1)
+    frames = []
+    for inst, factor_val, ret_scale in assets:
+        opens = [100.0] * (n_valid + 1)
+        closes = [100.0] + [100.0 * (1.0 + ret_scale * (0.01 if i % 2 == 0 else 0.02)) for i in range(n_valid)]
+        frames.append(pd.DataFrame({
+            'timestamp_utc': ts, 'instrument_id': inst, 'frequency': '1w',
+            'open': opens, 'high': np.maximum(opens, closes), 'low': np.minimum(opens, closes),
+            'close': closes, 'volume': 1.0, 'source': 'SYNTHETIC', 'data_version': 'v1',
+            'factor_value': factor_val,
+        }))
+    out = pd.concat(frames, ignore_index=True)
+    out.attrs['raw_coverage_by_key'] = {(inst, '1w'): (ts[0], cov_end) for inst, _, _ in assets}
+    return out
+
+
+@pytest.fixture(scope='module')
+def _weekly_cals_nere3476():
+    return (
+        SessionCalendar('UTC_24X7', '2024-12-23', '2026-02-01'),
+        SessionCalendar('XSHG', '2024-12-23', '2026-02-15'),
+    )
+
+
+@pytest.mark.parametrize('cal_key', ['UTC_24X7', 'XSHG'])
+@pytest.mark.parametrize('mode', ['time_series', 'cross_sectional'])
+def test_weekly_1w_annualization_utc_and_xshg_nere3476(cal_key, mode, _weekly_cals_nere3476):
+    """NERE-3476 Spec-First #1 (I2): 1w UTC_24X7 (52w) and XSHG (51w) annualize on 52.0 in TS & CS."""
+    utc, xshg = _weekly_cals_nere3476
+    cal, n_valid = (utc, 52) if cal_key == 'UTC_24X7' else (xshg, 51)
+    assets = [('A', 1.0, 1.0), ('B', -1.0, -1.0)]
+    bars = _weekly_bars_from_calendar(cal, n_valid=n_valid, assets=assets)
+    res = evaluate_bars(
+        bars,
+        labeler=BarReturnLabeler(cal, horizons=[1], boundary_policy='cross_session', continuous_source='unadjusted_spot'),
+        analysis_mode=mode, min_cross_section_size=2,
+    )
+    assert all(row['annual_trading_days'] == 52.0 for row in res.portfolio_metrics)
+    pm = next(
+        r for r in res.portfolio_metrics
+        if r['scope'] == ('cross_sectional' if mode == 'cross_sectional' else 'per_instrument')
+    )
+    rets = [0.01 if i % 2 == 0 else 0.02 for i in range(n_valid)]
+    expected_sharpe = float(np.mean(rets)) / float(np.std(rets, ddof=1)) * float(np.sqrt(52.0))
+    # CS capital_base=0.5 doubles return vs book=1.0 when both legs gain +1%/+2% (w_A=+0.5, w_B=-0.5 -> +3.0%/wk)
+    expected_ret = float(np.mean(rets)) * 52.0 * (2.0 if mode == 'cross_sectional' else 1.0)
+    assert pm['n_days'] == n_valid
+    assert pm['returns'] == pytest.approx(expected_ret, rel=0, abs=1e-10)
+    assert pm['sharpe'] == pytest.approx(expected_sharpe, rel=0, abs=1e-9)
+
+
+def _build_weekly_test_slot(cal: SessionCalendar, bars_df: pd.DataFrame, *, slot_id: str):
+    from types import SimpleNamespace
+    from utils.slots.contracts import ExecutionProfile, InstrumentSpec, MarketSlot
+
+    profile = ExecutionProfile(
+        entry_price_field='close', exit_price_field='close', min_entry_offset_bars=0,
+        exit_adjustment=0, return_unit='decimal', gap_rule='endpoints_only',
+        boundary_policy='cross_session',
+    )
+
+    def _read_bars(instruments, frequency, *, start_utc, end_utc):
+        return bars_df[
+            bars_df['instrument_id'].isin(instruments)
+            & (bars_df['timestamp_utc'] >= start_utc)
+            & (bars_df['timestamp_utc'] <= end_utc)
+        ].copy()
+
+    return MarketSlot(
+        slot_id=slot_id,
+        calendar=cal,
+        bar_feed=SimpleNamespace(
+            view='ETH', bucket_strategy=None, frequency='1w',
+            read_signal_bars=_read_bars, read_execution_bars=_read_bars,
+        ),
+        universe=SimpleNamespace(
+            instrument_spec=lambda i: InstrumentSpec(i, 'equity', 'CNY', 100),
+            resolve_universe=lambda i, **kw: list(i),
+            resolve_active_contract=lambda i, **kw: i,
+        ),
+        aux_features=SimpleNamespace(read_aux_features=lambda g, **kw: g.assign(available_at_utc=g.timestamp_utc)),
+        microstructure=SimpleNamespace(execution_profile=profile, tradability_mask=lambda *a, **kw: None),
+        slot_config_hash='f' * 64,
+    )
+
+
+def test_weekly_1w_native_evaluate_slot_ts_and_cs_nere3476():
+    """NERE-3476 Spec-First #1b (I2): native evaluate_slot 2-week XSHG uses 52.0 in TS and CS."""
+    from backtest_and_analysis.time_series import evaluate_slot
+
+    xshg = SessionCalendar('XSHG', '2026-01-01', '2026-02-06')
+    grid = xshg.bar_grid('1w', '2026-01-05', '2026-01-23')
+    ts = pd.DatetimeIndex(grid['timestamp_utc'][:3])
+    sids = [str(s) for s in grid['session_id'][:3]]
+    bars_df = pd.DataFrame([
+        dict(timestamp_utc=t_utc, session_id=sid, instrument_id=inst, frequency='1w', open=c, high=c, low=c, close=c, volume=100.0)
+        for inst, closes in (('A', [100.0, 50.0, 50.0]), ('B', [100.0, 101.0, 101.0]))
+        for t_utc, sid, c in zip(ts, sids, closes)
+    ])
+    slot = _build_weekly_test_slot(xshg, bars_df, slot_id='synth_xshg_1w')
+    factors = pd.DataFrame([
+        dict(timestamp_utc=t_utc, instrument_id=inst, factor_value=fv)
+        for t_utc in ts[:2]
+        for inst, fv in (('A', 1.0), ('B', -1.0))
+    ])
+
+    ts_res = evaluate_slot(
+        slot, factors, frequency='1w', start_date='2026-01-05', end_date='2026-01-16',
+        instruments=['A', 'B'], horizons=[1], entry_offset_bars=0, analysis_mode='time_series',
+        min_ic_samples=2, n_quantiles=2,
+    )
+    cs_res = evaluate_slot(
+        slot, factors, frequency='1w', start_date='2026-01-05', end_date='2026-01-16',
+        instruments=['A', 'B'], horizons=[1], entry_offset_bars=0, analysis_mode='cross_sectional',
+        min_cross_section_size=2, n_quantiles=2,
+    )
+    ts_by = {(r['scope'], r['instrument_id']): r for r in ts_res.portfolio_metrics}
+    assert ts_by['per_instrument', 'A']['annual_trading_days'] == 52.0
+    assert ts_by['per_instrument', 'B']['annual_trading_days'] == 52.0
+    assert ts_by['multi_instrument_summary', None]['annual_trading_days'] == 52.0
+    # 1 valid H1 week: A=-0.50 (*52=-26.0 vs old -126.0), B=-0.01 (*52=-0.52 vs old -2.52)
+    assert ts_by['per_instrument', 'A']['returns'] == pytest.approx(-26.0, abs=1e-10)
+    assert ts_by['per_instrument', 'B']['returns'] == pytest.approx(-0.52, abs=1e-10)
+    cs_pm = cs_res.portfolio_metrics[0]
+    assert cs_pm['annual_trading_days'] == 52.0
+    # CS: (0.5*(-0.50) + (-0.5)*(+0.01)) / 0.5 * 52 = -26.52 (vs old -128.52)
+    assert cs_pm['returns'] == pytest.approx(-26.52, abs=1e-10)
+
+    # NERE-3476 R1 P1-3: RTH weekly cross-sectional evaluation resolves view-native week owner (UTC_24X7 + NYSE RTH)
+    from utils.time_axis import BarSchedule
+
+    rth_cal = SessionCalendar('UTC_24X7', '2025-01-01', '2025-03-01', rth_reference_calendar='NYSE')
+    rth_slots = BarSchedule(rth_cal, '1w', view='RTH').session_slots().iloc[:5]
+    rth_bars = pd.concat([pd.DataFrame({
+        'timestamp_utc': rth_slots.start_utc, 'instrument_id': asset, 'frequency': '1w',
+        'open': 100.0, 'high': 103.0, 'low': 97.0, 'volume': 1.0,
+        'close': [100.0, 100.0 + sign, 100.0 + 2 * sign, 100.0 + sign, 100.0 + 2 * sign],
+        'factor_value': float(sign), 'source': 'SYNTHETIC', 'data_version': 'v1',
+    }) for asset, sign in (('A', 1), ('B', -1))], ignore_index=True)
+    rth_bounds = (rth_slots.start_utc.iloc[0], rth_slots.end_utc.iloc[-1] - pd.Timedelta(seconds=1))
+    rth_bars.attrs['raw_coverage_by_key'] = {(a, '1w'): rth_bounds for a in ('A', 'B')}
+    rth_labeler = BarReturnLabeler(
+        rth_cal, horizons=[1], view='RTH', boundary_policy='cross_session', continuous_source='unadjusted_spot',
+    )
+    rth_row = evaluate_bars(
+        rth_bars, labeler=rth_labeler, analysis_mode='cross_sectional', min_cross_section_size=2, n_quantiles=2,
+    ).portfolio_metrics[0]
+    assert (rth_row['status'], rth_row['n_days'], rth_row['annual_trading_days']) == ('ok', 4, 52.0)
+
+
+def test_sparse_w_mon_and_prefix_invariance_i1_i2_nere3476():
+    """NERE-3476 Spec-First #2/#3/#4 (I1/I2): W-MON sparse calendar, intraday zero-drift, and 2y->1y prefix invariance."""
+    from backtest_and_analysis.time_series import evaluate_slot
+
+    w_mon = SessionCalendar('W_MON', '2025-01-01', '2025-02-15', custom_sessions={
+        'timezone': 'UTC', 'weekdays': [0],
+        'segments': [{'open': '09:00', 'close': '13:00', 'open_day_offset': 0, 'close_day_offset': 0}],
+    })
+    # W-MON intraday 1h -> session-aggregated annualization is 365/7 (never 252 and never multiplied by 4 bars/session)
+    w_days = w_mon.sessions('2025-01-06', '2025-01-27')
+    bars_1h = pd.concat([
+        pd.DataFrame({
+            'timestamp_utc': pd.date_range(f'{d.strftime("%Y-%m-%d")}T09:00Z', periods=4, freq='1h'),
+            'instrument_id': 'M', 'frequency': '1h',
+            'open': 100.0, 'high': 102.0, 'low': 99.0, 'close': [101.0, 102.0, 101.5, 102.5],
+            'volume': 1.0, 'source': 'SYNTHETIC', 'data_version': 'v1', 'factor_value': 1.0,
+        })
+        for d in w_days
+    ], ignore_index=True)
+    res_1h = evaluate_bars(bars_1h, labeler=BarReturnLabeler(w_mon, horizons=[1]), analysis_mode='time_series')
+    assert all(r['annual_trading_days'] == pytest.approx(365.0 / 7.0) for r in res_1h.portfolio_metrics)
+
+    # I1 Prefix Invariance via native evaluate_slot: multi-period 1w panel truncated to prefix vs future-mutated suffix
+    utc_win = SessionCalendar('UTC_24X7', '2024-12-23', '2025-07-13')
+    grid_win = utc_win.bar_grid('1w', '2025-01-05', '2025-07-06')
+    ts_win = pd.DatetimeIndex(grid_win['timestamp_utc'][:25])
+    sids_win = [str(s) for s in grid_win['session_id'][:25]]
+    rows_win = []
+    for inst, sign in (('A', 1.0), ('B', -1.0)):
+        px = 100.0
+        for i, (t_utc, sid) in enumerate(zip(ts_win, sids_win)):
+            rows_win.append(dict(
+                timestamp_utc=t_utc, session_id=sid, instrument_id=inst, frequency='1w',
+                open=px, high=px, low=px, close=px, volume=100.0,
+            ))
+            px *= 1.0 + sign * (0.01 if i % 2 == 0 else 0.02)
+    bars_win = pd.DataFrame(rows_win)
+    factors_win = pd.DataFrame([
+        dict(timestamp_utc=t_utc, instrument_id=inst, factor_value=fv)
+        for t_utc in ts_win[:24]
+        for inst, fv in (('A', 1.0), ('B', -1.0))
+    ])
+    split_mid = {'train_end': ts_win[11].isoformat(), 'oos_start': ts_win[12].isoformat()}
+    slot_win = _build_weekly_test_slot(utc_win, bars_win, slot_id='utc_1w_i1')
+    full_split = {
+        r['split']: r for r in evaluate_slot(
+            slot_win, factors_win, frequency='1w', start_date='2025-01-05', end_date=sids_win[23],
+            instruments=['A', 'B'], horizons=[1], entry_offset_bars=0,
+            analysis_mode='cross_sectional', split=split_mid, min_cross_section_size=2, n_quantiles=2, hac_lag=0,
+        ).portfolio_metrics
+    }
+    mut_bars = bars_win.copy()
+    # Mutate strictly past train_end + H1 exit (ts_win[13:]) to verify I1 prefix invariance
+    mut_bars.loc[mut_bars['timestamp_utc'] >= ts_win[13], 'close'] *= 5.0
+    slot_mut = _build_weekly_test_slot(utc_win, mut_bars, slot_id='utc_1w_i1')
+    mut_split = {
+        r['split']: r for r in evaluate_slot(
+            slot_mut, factors_win, frequency='1w', start_date='2025-01-05', end_date=sids_win[23],
+            instruments=['A', 'B'], horizons=[1], entry_offset_bars=0,
+            analysis_mode='cross_sectional', split=split_mid, min_cross_section_size=2, n_quantiles=2, hac_lag=0,
+        ).portfolio_metrics
+    }
+    factors_prefix = factors_win[factors_win['timestamp_utc'] <= ts_win[11]].copy()
+    trunc_full = evaluate_slot(
+        slot_win, factors_prefix, frequency='1w', start_date='2025-01-05', end_date=sids_win[11],
+        instruments=['A', 'B'], horizons=[1], entry_offset_bars=0,
+        analysis_mode='cross_sectional', min_cross_section_size=2, n_quantiles=2, hac_lag=0,
+    ).portfolio_metrics[0]
+    assert full_split['train']['annual_trading_days'] == 52.0
+    assert mut_split['train']['annual_trading_days'] == 52.0
+    assert trunc_full['annual_trading_days'] == 52.0
+    assert full_split['train']['returns'] == pytest.approx(mut_split['train']['returns'], abs=1e-12)
+    assert full_split['train']['sharpe'] == pytest.approx(mut_split['train']['sharpe'], abs=1e-12)

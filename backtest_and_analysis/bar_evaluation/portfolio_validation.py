@@ -97,6 +97,9 @@ def prepare_portfolio_metrics(
         n_days, n_periods = _count(rec["n_days"], f"{f}.n_days", minimum=0), _count(rec["n_periods"], f"{f}.n_periods", minimum=0)
         lsc = _object(rec["long_short_count"], f"{f}.long_short_count", "long_mean", "long_median", "long_min", "short_mean", "short_median", "short_min", "n_periods")
         _require(_count(lsc["n_periods"], f"{f}.long_short_count.n_periods", minimum=0) == n_periods, f"{f}.long_short_count.n_periods", "matching n_periods")
+        ann_days = _metric(rec.get("annual_trading_days"), f"{f}.annual_trading_days")
+        if ann_days is not None:
+            _require(ann_days > 0.0, f"{f}.annual_trading_days", "a positive finite number or null")
         row_map = {
             "identity_hash": identity_hash, "row_index": row_index, "split": split, "frequency": frequency, "scope": scope, "instrument_id": inst,
             "horizon_bars": horizon_bars, "book": book, "capital_base": cap, "status": rec["status"],
@@ -108,6 +111,7 @@ def prepare_portfolio_metrics(
             "short_count_mean": _nonneg(lsc["short_mean"], f"{f}.long_short_count.short_mean"), "short_count_median": _nonneg(lsc["short_median"], f"{f}.long_short_count.short_median"),
             "short_count_min": None if lsc["short_min"] is None else _count(lsc["short_min"], f"{f}.long_short_count.short_min", minimum=0),
             "yearly_json": _validate_yearly(rec["yearly"], f"{f}.yearly"), "count_series_json": _validate_count_series(rec.get("count_series"), f"{f}.count_series"),
+            "annual_trading_days": ann_days,
         }
         tuples.append(tuple(row_map[col] for col in _PORTFOLIO_TABLE_COLUMNS))
     return tuples
