@@ -157,17 +157,14 @@ def _annual_sessions_from_explicit_dates(
         return 252.0
     active_weekdays = set(session_dates.weekday.tolist())
     span_days = int((end - start).days) + 1
+    if span_days < 7:
+        # Sub-week explicit windows cannot distinguish holidays/weekends from true sparse schedules.
+        return 365.0 * 6.0 / 7.0 if len(active_weekdays) == 6 else 252.0
     if use_intervals and len(session_dates) >= 2 and (interval_days := int((end - start).days)) > 0:
         raw = 365.0 * (len(session_dates) - 1) / float(interval_days)
     else:
         raw = 365.0 * len(session_dates) / float(span_days)
-    if span_days >= 7:
-        cap = _annual_sessions_from_weekdays(active_weekdays)
-    elif len(active_weekdays) == 6:
-        cap = 365.0 * 6.0 / 7.0
-    else:
-        cap = 252.0
-    return min(cap, raw)
+    return min(_annual_sessions_from_weekdays(active_weekdays), raw)
 
 
 def _declared_custom_dates(spec: Mapping[str, object]) -> pd.DatetimeIndex:

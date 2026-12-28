@@ -430,9 +430,28 @@ def test_utc_24x7_midnight_half_open_boundary_uniqueness_nere3166(cal_id):
         'timezone': 'UTC', 'weekdays': [6, 0, 1, 2, 3],
         'segments': [{'open': '07:00', 'close': '15:00'}],
     }), 252.0),
+    # NERE-3527 (I2): sub-week (<7d) explicit date calendars across weekends/holidays keep 252.0 (or 365*6/7 for 6d)
+    (lambda: SessionCalendar('Weekday', '2026-12-04', '2026-12-09', custom_sessions={
+        'timezone': 'UTC', 'dates': ['2026-12-04', '2026-12-07', '2026-12-08', '2026-12-09'],
+        'segments': [{'open': '14:30', 'close': '14:50', 'open_day_offset': 0, 'close_day_offset': 0}],
+    }), 252.0),
+    (lambda: SessionCalendar('S3Ov', '2025-12-30', '2026-01-05', custom_sessions={
+        'timezone': 'UTC', 'dates': ['2025-12-31', '2026-01-01', '2026-01-03'],
+        'segments': [{'open': '23:50', 'close': '00:10', 'open_day_offset': -1, 'close_day_offset': 0}],
+    }), 252.0),
+    (lambda: SessionCalendar.from_sessions(
+        ['2026-12-04', '2026-12-07', '2026-12-08', '2026-12-09'], '2026-12-04', '2026-12-09',
+    ), 252.0),
+    (lambda: SessionCalendar('Short6D', '2026-03-02', '2026-03-07', custom_sessions={
+        'timezone': 'UTC',
+        'dates': ['2026-03-02', '2026-03-03', '2026-03-04', '2026-03-05', '2026-03-06', '2026-03-07'],
+        'segments': [{'open': '09:00', 'close': '15:00'}],
+    }), 365.0 * 6 / 7),
 ], ids=[
     'none', 'utc-24x7-1d', 'binance-utc', 'pmc-24x7', 'xshg', 'nyse', 'cme', 'shfe-rb',
     'custom-6d', 'date-only-7d', 'date-only-5d', 'date-only-sun-thu-5d', 'custom-sun-thu-5d',
+    'nere3527-short-6d-cross-weekend-custom', 'nere3527-short-4d-holiday-overnight-custom',
+    'nere3527-short-6d-cross-weekend-from-sessions', 'nere3527-short-6d-six-weekdays-custom',
 ])
 def test_calendar_annual_sessions_single_source_of_truth_nere3166(cal_factory, expected_annual):
     """C2 (I2): calendar_annual_sessions derives 365.0 for 7-day, 252.0 for <=5-day, scaled for 6-day."""
@@ -723,6 +742,13 @@ def test_standard_calendar_id_declarative_basis_across_holidays_nere3525(
             ['2024-01-01', '2024-01-02', '2024-01-03', '2024-01-04'],
             '2024-01-01', '2024-01-04',
             '2024-01-01', '2024-01-05',
+            252.0, 252.0, 1.0,
+        ),
+        # NERE-3527 (I2): <7d single-holiday dates keep 252.0 across 4d -> 6d coverage windows
+        (
+            ['2025-12-31', '2026-01-01', '2026-01-03'],
+            '2025-12-31', '2026-01-03',
+            '2025-12-31', '2026-01-05',
             252.0, 252.0, 1.0,
         ),
         # 2-weekday sparse schedule (Mon + Thu) stays exact 365*2/7 across 13 -> 14
