@@ -47,15 +47,29 @@ def parse_jq_log(log_path: str) -> dict[str, Any]:
         }
     )
 
-    rebalance_date = None
-    pool_date = None
+    current_rebalance_date: Optional[str] = None
+    pending_pool_date: Optional[str] = None
+    pending_trades: list[tuple[str, str]] = []
+    rebalance_dates: set[str] = set()
     trade_keys = {"买入": "buy", "卖出": "sell", "已持有": "hold"}
+    log_date_prefix_re = re.compile(
+        r"^\s*(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)?(?:\s*-\s*|\s+)"
+    )
+
+    def _flush_pending_trades(target_date: Optional[str]) -> None:
+        if target_date is not None:
+            for trade_key, stock_code in pending_trades:
+                dates[target_date]["trades"][trade_key].append(stock_code)
+        pending_trades.clear()
+
     for line in lines:
         # POOL_DUMP|2025-01-08|127|000001.XSHE,...
         m = re.search(r"POOL_DUMP\|(\d{4}-\d{2}-\d{2})\|(\d+)\|(.+)", line)
         if m:
             date, size, stocks_str = m.group(1), int(m.group(2)), m.group(3)
-            pool_date = date
+            if pending_trades:
+                _flush_pending_trades(current_rebalance_date or pending_pool_date)
+            pending_pool_date = date if date != current_rebalance_date else None
             dates[date]["pool"]["size"] = size
             dates[date]["pool"]["stocks"] = stocks_str.split(",")
             continue
@@ -130,7 +144,17 @@ def parse_jq_log(log_path: str) -> dict[str, Any]:
         )
         if m:
             date, count, top3_str = m.group(1), int(m.group(2)), m.group(3)
-            rebalance_date = date
+            if pending_trades:
+                if date == pending_pool_date:
+                    target_date = date
+                elif current_rebalance_date is None:
+                    target_date = pending_pool_date
+                else:
+                    target_date = current_rebalance_date
+                _flush_pending_trades(target_date)
+            pending_pool_date = None
+            current_rebalance_date = date
+            rebalance_dates.add(date)
             dates[date]["rebalance"]["target_count"] = count
             dates[date]["rebalance"]["top3"] = top3_str.split(",") if top3_str else []
             continue
@@ -155,24 +179,35 @@ def parse_jq_log(log_path: str) -> dict[str, Any]:
             dates[date]["zscore_pool_size"] = n_valid
             continue
 
-        # Before the first rebalance, only a pool date provides trade context.
+        # Layer 1: explicit line-leading JQ log date prefix wins unconditionally.
+        # Layer 2: buffer unprefixed trades after a new POOL_DUMP until REBALANCE/EOF.
         m = re.search(r"(买入|卖出|已持有)\[(\d+\.\w+)\]", line)
         if m:
-            trade_date = rebalance_date or pool_date
-            if trade_date is not None:
-                dates[trade_date]["trades"][trade_keys[m.group(1)]].append(m.group(2))
+            trade_key, stock_code = trade_keys[m.group(1)], m.group(2)
+            prefix_match = log_date_prefix_re.match(line)
+            if prefix_match:
+                dates[prefix_match.group(1)]["trades"][trade_key].append(stock_code)
+            elif pending_pool_date is not None:
+                pending_trades.append((trade_key, stock_code))
+            elif current_rebalance_date is not None:
+                dates[current_rebalance_date]["trades"][trade_key].append(stock_code)
+
+    if pending_trades:
+        _flush_pending_trades(current_rebalance_date or pending_pool_date)
 
     # --- Merge T-1 factor entries into T rebalance entries ---
     # JQ strategy uses context.current_dt for POOL_DUMP/REBALANCE (T date)
     # but context.previous_date for ALIGN_STAGE/WEIGHT/TOP10_FINAL (T-1 date).
     # Identify "factor-only" dates (have stage data but no pool) and merge them
     # into the next "pool" date.
-    merged = _merge_factor_dates_into_pool_dates(dict(dates))
+    merged = _merge_factor_dates_into_pool_dates(dict(dates), rebalance_dates=rebalance_dates)
     return merged
 
 
 def _merge_factor_dates_into_pool_dates(
     dates: dict[str, dict[str, Any]],
+    *,
+    rebalance_dates: Optional[set[str]] = None,
 ) -> dict[str, dict[str, Any]]:
     """Merge T-1 factor-only entries into their corresponding T pool entries.
 
@@ -243,11 +278,30 @@ def _merge_factor_dates_into_pool_dates(
         # Store the factor_date for reference
         dst["factor_date"] = factor_date
 
-    # Remove factor-only dates that were merged
+    # Remove factor-only dates that were merged unless they carry trades or rebalance records.
     for factor_date in factor_only_dates:
         # Only remove if it was actually merged (has a pool date after it)
         has_target = any(pd_ > factor_date for pd_ in pool_dates)
-        if has_target:
+        if not has_target:
+            continue
+        src = dates[factor_date]
+        trades = src.get("trades") or {}
+        rebalance = src.get("rebalance") or {}
+        has_trades = any(trades.get(k) for k in ("buy", "sell", "hold"))
+        has_rebalance = (
+            (rebalance_dates is not None and factor_date in rebalance_dates)
+            or bool(rebalance.get("target_count"))
+            or bool(rebalance.get("top3"))
+        )
+        if has_trades or has_rebalance:
+            src["stage2_raw"] = {}
+            src["stage3_zscore"] = {}
+            src["stage4_composite"] = {}
+            src["weights"] = {}
+            src["top10_final"] = []
+            src["align_summary"] = {}
+            src.pop("zscore_pool_size", None)
+        else:
             del dates[factor_date]
 
     return dates

@@ -1959,6 +1959,70 @@ def test_published_varchar_fractional_seconds_with_hour_offset(base_calendar, pu
     assert actual[feature].tolist() == [7.0]
 
 
+@pytest.mark.parametrize("column_type", [None, "VARCHAR", "TEXT", "STRING"])
+def test_nere3477_pit_clock_representation_invariance(column_type):
+    from datetime import datetime as _dt
+    from utils.slots.pit_manifest import compute_pit_available_at_utc
+
+    exp_intraday = pd.Timestamp("2024-04-20T01:30:00Z")
+    exp_midnight = pd.Timestamp("2024-04-20T16:00:00Z")
+    exp_aware = pd.Timestamp("2024-04-20T01:30:00Z")
+
+    for intraday_series in (
+        pd.Series(["2024-04-20 09:30:00"]),
+        pd.Series([pd.Timestamp("2024-04-20 09:30:00")]),
+        pd.Series([_dt(2024, 4, 20, 9, 30)]),
+    ):
+        out = compute_pit_available_at_utc(intraday_series, clock_kind="published", column_type=column_type)
+        assert out.iloc[0] == exp_intraday
+
+    for midnight_series in (
+        pd.Series(["2024-04-20"]),
+        pd.Series(["2024-04-20 00:00:00"]),
+        pd.Series([pd.Timestamp("2024-04-20 00:00:00")]),
+        pd.Series([date(2024, 4, 20)]),
+    ):
+        out = compute_pit_available_at_utc(midnight_series, clock_kind="published", column_type=column_type)
+        assert out.iloc[0] == exp_midnight
+
+    # Mixed aware + naive + date + str object series and I1 prefix invariance under future shock.
+    mixed = pd.Series(
+        [
+            "2024-04-20 09:30:00",
+            pd.Timestamp("2024-04-20 00:00:00"),
+            pd.Timestamp("2024-04-20 09:30:00+08:00"),
+            pd.Timestamp("2024-04-20 09:30:00"),
+        ],
+        index=[10, 20, 30, 40],
+    )
+    mixed_out = compute_pit_available_at_utc(mixed, clock_kind="published", column_type=column_type)
+    assert mixed_out.index.tolist() == [10, 20, 30, 40]
+    assert mixed_out.tolist() == [exp_intraday, exp_midnight, exp_aware, exp_intraday]
+    shocked = pd.concat([mixed, pd.Series(["2099-12-31 00:00:00", pd.NaT], index=[50, 60])])
+    shocked_out = compute_pit_available_at_utc(shocked, clock_kind="published", column_type=column_type)
+    pd.testing.assert_series_equal(shocked_out.iloc[:4], mixed_out)
+
+
+@pytest.mark.parametrize(
+    "column_type,series_values,expected",
+    [
+        ("DATE", ["2024-04-20 09:30:00"], "2024-04-20T16:00:00Z"),
+        ("DATE", [pd.Timestamp("2024-04-20 09:30:00")], "2024-04-20T16:00:00Z"),
+        ("DATE", [date(2024, 4, 20)], "2024-04-20T16:00:00Z"),
+        ("TIMESTAMP", ["2024-04-20 00:00:00"], "2024-04-19T16:00:00Z"),
+        ("TIMESTAMP", [pd.Timestamp("2024-04-20 00:00:00")], "2024-04-19T16:00:00Z"),
+        ("TIMESTAMPTZ", [pd.Timestamp("2024-04-20 00:00:00+08:00")], "2024-04-19T16:00:00Z"),
+    ],
+)
+def test_nere3477_pit_clock_explicit_sql_column_types(column_type, series_values, expected):
+    from utils.slots.pit_manifest import compute_pit_available_at_utc
+
+    out = compute_pit_available_at_utc(
+        pd.Series(series_values), clock_kind="published", column_type=column_type
+    )
+    assert out.iloc[0] == pd.Timestamp(expected)
+
+
 @pytest.mark.parametrize("policy", ["none", "dynamic_pit"])
 def test_native_gate_pit_evidence(base_mini_db, tmp_path, capsys, policy):
     import json

@@ -411,6 +411,33 @@ def _artifact_error(message: str, **details: Any) -> D9CapacityAuditError:
     return D9CapacityAuditError("d9_audit_artifact_contract_failed", message, details)
 
 
+def _validate_numeric_mapping(
+    mapping: Any,
+    *,
+    ordinal: int,
+    field: str,
+) -> Mapping[str, int | float]:
+    if not isinstance(mapping, Mapping):
+        raise _artifact_error(
+            f"{field} must be a mapping",
+            ordinal=ordinal,
+            field=field,
+        )
+    for factor, value in mapping.items():
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise _artifact_error(
+                f"non-finite or non-numeric coefficient in {field}",
+                ordinal=ordinal,
+                field=field,
+                factor=factor,
+            )
+    return mapping
+
+
 def build_capacity_audit(
     context: Mapping[str, Any],
     preflight: Mapping[str, Any],
@@ -529,24 +556,43 @@ def build_capacity_audit(
             raise _artifact_error(
                 "invalid residual gamma", ordinal=ordinal, gamma=gamma
             )
-        fitted_coefficients = selection.get("residual_sleeve_coefficients") or weights
-        if not isinstance(fitted_coefficients, Mapping):
-            raise _artifact_error("fitted coefficients missing", ordinal=ordinal)
-        for factor, coefficient in fitted_coefficients.items():
-            if (
-                isinstance(coefficient, bool)
-                or not isinstance(coefficient, (int, float))
-                or not math.isfinite(coefficient)
-            ):
-                raise _artifact_error(
-                    "non-finite coefficient", ordinal=ordinal, factor=factor
-                )
+        weights = _validate_numeric_mapping(
+            weights,
+            ordinal=ordinal,
+            field="weights",
+        )
+        raw_fitted_count = selection.get("residual_sleeve_n_selected")
+        if isinstance(raw_fitted_count, bool):
+            raise _artifact_error(
+                "invalid residual_sleeve_n_selected",
+                ordinal=ordinal,
+                field="residual_sleeve_n_selected",
+            )
+        raw_residual_coeffs = selection.get("residual_sleeve_coefficients")
+        if raw_residual_coeffs is not None:
+            validated_residual_coeffs = _validate_numeric_mapping(
+                raw_residual_coeffs,
+                ordinal=ordinal,
+                field="residual_sleeve_coefficients",
+            )
+            # Legacy positive-gamma bundles defaulted missing sleeve coefficients to `{}`
+            # with `residual_sleeve_n_selected=None`; treat that exact shape as omitted.
+            is_legacy_empty = (
+                len(validated_residual_coeffs) == 0
+                and raw_fitted_count is None
+                and gamma > 0
+            )
+            fitted_coefficients = (
+                weights if is_legacy_empty else validated_residual_coeffs
+            )
+        else:
+            fitted_coefficients = weights
         active = {}
         if gamma > 0:
             active = {
                 factor: value
                 for factor, value in weights.items()
-                if type(value) in (int, float) and math.isfinite(value) and value != 0
+                if value != 0
             }
             positive_counts.append(len(active))
             for factor, coefficient in active.items():
@@ -556,7 +602,7 @@ def build_capacity_audit(
                 ] += 1
         fallback = selection.get("cv_fallback_reason")
         fallbacks[str(fallback) if fallback else "none"] += 1
-        fitted_count = selection.get("residual_sleeve_n_selected")
+        fitted_count = raw_fitted_count
         if not isinstance(fitted_count, int):
             fitted_count = sum(value != 0 for value in fitted_coefficients.values())
         windows.append(

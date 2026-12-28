@@ -50,32 +50,78 @@ def validate_manifest_aux_schema(manifest: DatasetManifest, *, expected_slot_id:
     return specs
 
 
+_AWARE_OFFSET_RE = re.compile(r'(?:[Zz]|UTC|GMT|[+-]\d{2}:?\d{2}|:\d{2}(?:[.,]\d+)?[+-]\d{2})$')
+
+
+def _apply_publish_delay(ts: pd.Series, delay_mode: str) -> pd.Series:
+    if delay_mode == 'always':
+        return ts.dt.normalize() + pd.Timedelta(days=1)
+    if delay_mode == 'date_only':
+        date_only = ts.eq(ts.dt.normalize())
+        return ts.where(~date_only, ts + pd.Timedelta(days=1))
+    return ts
+
+
+def _coerce_mixed_pit_timestamps(values: pd.Series, *, zone: str, delay_mode: str) -> pd.Series:
+    out: list[pd.Timestamp] = []
+    for val in values:
+        if pd.isna(val):
+            out.append(pd.NaT)
+            continue
+        if isinstance(val, str):
+            text = val.strip()
+            if _AWARE_OFFSET_RE.search(text):
+                out.append(pd.to_datetime(text, utc=True, errors='coerce'))
+                continue
+            ts = pd.to_datetime(text, errors='coerce')
+        else:
+            ts = pd.to_datetime(val, errors='coerce')
+        if pd.isna(ts):
+            out.append(pd.NaT)
+        elif ts.tzinfo is not None:
+            out.append(ts.tz_convert('UTC'))
+        else:
+            if delay_mode == 'always':
+                ts = ts.normalize() + pd.Timedelta(days=1)
+            elif delay_mode == 'date_only' and ts == ts.normalize():
+                ts = ts + pd.Timedelta(days=1)
+            out.append(ts.tz_localize(zone).tz_convert('UTC'))
+    return pd.Series(out, index=values.index, dtype='datetime64[ns, UTC]')
+
+
 def compute_pit_available_at_utc(values: pd.Series, *, clock_kind: str, timezone: str = 'Asia/Shanghai', precise_utc: pd.Series | None = None, column_type: str | None = None) -> pd.Series:
     """Compute conservative UTC visibility lower-bound (date-precision published -> next-day 00:00 local)."""
     if clock_kind not in ('published', 'utc', 'effective', 'local'):
         raise ValueError(f'Unsupported PIT clock_kind: {clock_kind!r}')
-    delay_dates = clock_kind == 'published' and 'TIMESTAMP' not in (column_type or '').upper()
+    col_upper = (column_type or '').strip().upper()
+    is_text_col = any(tok in col_upper for tok in ('VARCHAR', 'TEXT', 'STRING'))
+    explicit_date_col = bool(col_upper) and 'TIMESTAMP' not in col_upper and not is_text_col
+    delay_mode = 'none'
+    if clock_kind == 'published' and 'TIMESTAMP' not in col_upper:
+        delay_mode = 'always' if explicit_date_col else 'date_only'
     zone = 'UTC' if clock_kind == 'utc' else timezone
-    if pd.api.types.infer_dtype(values, skipna=True) == 'string':
+    inferred = pd.api.types.infer_dtype(values, skipna=True)
+    if inferred == 'string':
         # Parse offsets separately so naive clocks stay local even in mixed columns.
         text = values.astype('string').str.strip()
-        aware = text.str.contains(r'(?:[Zz]|UTC|GMT|[+-]\d{2}:?\d{2}|:\d{2}(?:[.,]\d+)?[+-]\d{2})$', na=False)
-        local = pd.to_datetime(text.mask(aware), format='mixed', errors='coerce')
-        if delay_dates:
-            # A date serialized with a naive midnight is still only day-precise.
-            date_only = local.eq(local.dt.normalize())
-            local = local.where(~date_only, local + pd.Timedelta(days=1))
+        aware = text.str.contains(_AWARE_OFFSET_RE.pattern, na=False)
+        local = _apply_publish_delay(pd.to_datetime(text.mask(aware), format='mixed', errors='coerce'), delay_mode)
         avail = local.dt.tz_localize(zone).dt.tz_convert('UTC')
         if aware.any():
             offsets = pd.to_datetime(text.where(aware), format='mixed', utc=True, errors='coerce')
             avail = avail.mask(aware, offsets)
-    else:
+    elif pd.api.types.is_datetime64_any_dtype(values.dtype):
+        if values.dt.tz is None:
+            avail = _apply_publish_delay(values, delay_mode).dt.tz_localize(zone).dt.tz_convert('UTC')
+        else:
+            avail = values.dt.tz_convert('UTC')
+    elif inferred in ('date', 'empty') or (
+        inferred == 'datetime' and not any(getattr(v, 'tzinfo', None) is not None for v in values)
+    ):
         raw = pd.to_datetime(values, errors='coerce')
-        if raw.dt.tz is None:
-            if delay_dates:
-                raw = raw + pd.Timedelta(days=1)
-            raw = raw.dt.tz_localize(zone)
-        avail = raw.dt.tz_convert('UTC')
+        avail = _apply_publish_delay(raw, delay_mode).dt.tz_localize(zone).dt.tz_convert('UTC')
+    else:
+        avail = _coerce_mixed_pit_timestamps(values, zone=zone, delay_mode=delay_mode)
     avail = avail.astype('datetime64[ns, UTC]')
     if precise_utc is not None:
         exact = pd.to_datetime(precise_utc, format='mixed', utc=True, errors='coerce').astype('datetime64[ns, UTC]')
