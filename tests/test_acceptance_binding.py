@@ -1832,3 +1832,123 @@ def test_sf4_anti_spoofing_and_cross_mode_isolation(
     )
     with pytest.raises(ValueError, match="Invalid acceptance evidence"):
         binding.build_acceptance_binding_record(**binding_args)
+
+
+def test_frozen_summary_clean_and_after_delete_cache(tmp_path):
+    """NERE-3520 R2 P1-1: clean table uses 0 SEQ_SCAN on first capture; deleted table uses 0 table SQL on repeat & invalidates on change."""
+    from utils.market_db import init_market_db, load_market_db_profile_yaml
+
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        pytest.skip("Physical snapshot support required")
+
+    profile = load_market_db_profile_yaml(Path("config/markets/cn_equity/database.yaml"))
+    db = tmp_path / "summary.duckdb"
+    init_market_db(db, profile)
+
+    class _SpyConn:
+        def __init__(self, inner, *, forbid_seq_scan: bool = False, forbid_table_sql: bool = False):
+            self._inner = inner
+            self._forbid_seq_scan = forbid_seq_scan
+            self._forbid_table_sql = forbid_table_sql
+            self.table_queries: list[str] = []
+
+        def execute(self, sql, *args):
+            if '"daily"' in sql:
+                self.table_queries.append(sql)
+                if self._forbid_table_sql:
+                    raise AssertionError(f"Unexpected repeated table scan SQL: {sql}")
+                if self._forbid_seq_scan:
+                    plan = self._inner.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql).fetchone()[1]
+                    assert '"operator_name": "SEQ_SCAN"' not in plan
+            return self._inner.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    # 1. Clean table (no committed deletes): 0 SEQ_SCAN even on first capture.
+    with duckdb.connect(str(db), config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE daily AS SELECT DATE '2020-01-01' + (i % 3)::INT AS trade_date FROM range(300000) t(i)"
+        )
+        conn.execute("CHECKPOINT")
+    with duckdb.connect(str(db), read_only=True, config={"threads": 1}) as conn:
+        spy_clean = _SpyConn(conn, forbid_seq_scan=True)
+        snap_clean = binding.database_snapshot(spy_clean, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+    assert len(spy_clean.table_queries) == 1
+    assert snap_clean["db_table_summaries"]["daily"] == {
+        "row_count": 300000, "date_column": "trade_date",
+        "min_date": "2020-01-01", "max_date": "2020-01-03",
+    }
+
+    # 2. Committed DELETE + CHECKPOINT: 1st capture exact; 2nd capture (new read-only conn) does 0 table SQL;
+    #    mutating returned summary dict does not poison the cache.
+    with duckdb.connect(str(db), config={"threads": 1}) as conn:
+        conn.execute("DELETE FROM daily WHERE trade_date = DATE '2020-01-01'")
+        conn.execute("CHECKPOINT")
+    with duckdb.connect(str(db), read_only=True, config={"threads": 1}) as conn:
+        snap_del_1 = binding.database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+    expected_del = {
+        "row_count": 200000, "date_column": "trade_date",
+        "min_date": "2020-01-02", "max_date": "2020-01-03",
+    }
+    assert snap_del_1["db_table_summaries"]["daily"] == expected_del
+    snap_del_1["db_table_summaries"]["daily"]["row_count"] = -1  # verify deep-copy isolation
+
+    with duckdb.connect(str(db), read_only=True, config={"threads": 1}) as conn:
+        spy_repeat = _SpyConn(conn, forbid_table_sql=True)
+        snap_del_2 = binding.database_snapshot(spy_repeat, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+    assert spy_repeat.table_queries == []
+    assert snap_del_2["db_table_summaries"]["daily"] == expected_del
+
+    # 3. Subsequent mutation + CHECKPOINT invalidates the cache and returns updated exact stats.
+    with duckdb.connect(str(db), config={"threads": 1}) as conn:
+        conn.execute("INSERT INTO daily VALUES (DATE '2020-01-04')")
+        conn.execute("CHECKPOINT")
+    with duckdb.connect(str(db), read_only=True, config={"threads": 1}) as conn:
+        snap_after = binding.database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+    assert snap_after["db_table_summaries"]["daily"] == {
+        "row_count": 200001, "date_column": "trade_date",
+        "min_date": "2020-01-02", "max_date": "2020-01-04",
+    }
+    assert snap_after["db_snapshot_fingerprint_sha256"] != snap_del_2["db_snapshot_fingerprint_sha256"]
+
+
+@pytest.mark.parametrize("kind", ["memory", "writable_file", "none", "no_pread"])
+def test_explicit_frozen_snapshot_requires_readonly_file(tmp_path, full_window_db, monkeypatch, kind):
+    """NERE-3520 R2 P1-2: frozen_readonly_profile fails closed without a verifiable read-only file handle."""
+    if kind == "none":
+        assert binding.try_database_snapshot(None) is None
+        with pytest.raises(ValueError, match="opened read-only database"):
+            binding.try_database_snapshot(None, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+        return
+    if kind == "no_pread":
+        monkeypatch.delattr(os, "pread", raising=False)
+        with duckdb.connect(str(full_window_db), read_only=True) as conn:
+            assert binding.try_database_snapshot(conn) is None
+            with pytest.raises(ValueError, match="descriptor unavailable"):
+                binding.try_database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+        return
+    db = ":memory:" if kind == "memory" else str(tmp_path / "writable.duckdb")
+    with duckdb.connect(db) as conn:
+        assert binding.try_database_snapshot(conn) is None
+        with pytest.raises(ValueError, match="opened read-only database"):
+            binding.try_database_snapshot(
+                conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY,
+            )
+
+
+def test_frozen_snapshot_requires_embedded_profile(tmp_path):
+    """NERE-3520 R2 P1-3: frozen_readonly_profile rejects sidecar-only databases."""
+    from utils.market_db import adopt_market_db_sidecar, load_market_db_profile_yaml
+
+    if not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
+        pytest.skip("Physical snapshot support required")
+    profile = load_market_db_profile_yaml(Path("config/markets/cn_equity/database.yaml"))
+    db = tmp_path / "sidecar_only.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE daily AS SELECT DATE '2020-01-01' AS trade_date")
+    adopt_market_db_sidecar(db, profile)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert binding.read_market_db_profile(conn)[1] == "sidecar"
+        with pytest.raises(ValueError, match="market_db_profile"):
+            binding.database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)

@@ -1,6 +1,7 @@
 """Read-only acceptance checks for isolated native bar materializations."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
@@ -8,6 +9,8 @@ import os
 import re
 import struct
 import sys
+import threading
+from collections import OrderedDict
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,6 +49,12 @@ _FROZEN_FINGERPRINT_KEYS = (
     "db_sampled_blocks_sha256", "db_sampled_bytes", "db_table_summaries_sha256",
 )
 _SHA256_RE = re.compile("[0-9a-f]{64}")
+_FROZEN_METADATA_CACHE_MAXSIZE = 32
+_FROZEN_METADATA_CACHE_LOCK = threading.Lock()
+_FROZEN_METADATA_CACHE: OrderedDict[
+    tuple[int, int, int, int, int, str, str, int],
+    tuple[str, dict[str, dict[str, Any]], str],
+] = OrderedDict()
 
 
 def normalize_snapshot_mode(value: str | None) -> str:
@@ -326,8 +335,11 @@ def _current_database(connection):
 
 
 def try_database_snapshot(connection, *, snapshot_mode: str = SNAPSHOT_MODE_FULL) -> dict[str, Any] | None:
-    """Ordinary execution may proceed without a verifiable physical snapshot."""
+    """Ordinary execution may proceed without a verifiable physical snapshot in default full_sha256 mode."""
     mode = normalize_snapshot_mode(snapshot_mode)
+    if mode == SNAPSHOT_MODE_FROZEN_READONLY:
+        _require(connection is not None, "opened read-only database")
+        return database_snapshot(connection, snapshot_mode=mode)
     if connection is None or not hasattr(os, "pread") or not Path("/dev/fd").is_dir():
         return None
     _, path, readonly = _current_database(connection)
@@ -523,12 +535,34 @@ def database_snapshot(connection, *, snapshot_mode: str = SNAPSHOT_MODE_FULL):
                     db_device=before.st_dev, db_inode=before.st_ino)
 
     try:
-        profile, _ = read_market_db_profile(connection, write=False)
+        profile, source = read_market_db_profile(connection, write=False)
     except (MarketDbProfileError, duckdb.Error) as exc:
         raise ValueError(f"Invalid acceptance evidence: market_db_profile ({exc})") from exc
-    data_version, table_summaries, table_summaries_sha256 = _collect_frozen_metadata(connection, catalog, profile)
+    _require(source == "table", "embedded market_db_profile")
     sampled_blocks_sha256, sampled_bytes = _sampled_blocks_digest(fd, before)
-    _verify_unchanged_database_fd(fd, database, before)
+    cache_key = (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+        before.st_ctime_ns, profile.profile_hash, sampled_blocks_sha256, sampled_bytes,
+    )
+    cached = None
+    with _FROZEN_METADATA_CACHE_LOCK:
+        entry = _FROZEN_METADATA_CACHE.get(cache_key)
+        if entry is not None:
+            _FROZEN_METADATA_CACHE.move_to_end(cache_key)
+            cached = (entry[0], copy.deepcopy(entry[1]), entry[2])
+    if cached is not None:
+        _verify_unchanged_database_fd(fd, database, before)
+        data_version, table_summaries, table_summaries_sha256 = cached
+    else:
+        data_version, table_summaries, table_summaries_sha256 = _collect_frozen_metadata(connection, catalog, profile)
+        _verify_unchanged_database_fd(fd, database, before)
+        with _FROZEN_METADATA_CACHE_LOCK:
+            _FROZEN_METADATA_CACHE[cache_key] = (
+                data_version, copy.deepcopy(table_summaries), table_summaries_sha256,
+            )
+            _FROZEN_METADATA_CACHE.move_to_end(cache_key)
+            while len(_FROZEN_METADATA_CACHE) > _FROZEN_METADATA_CACHE_MAXSIZE:
+                _FROZEN_METADATA_CACHE.popitem(last=False)
     snapshot: dict[str, Any] = dict(
         db_snapshot_mode=SNAPSHOT_MODE_FROZEN_READONLY, db_id=profile.db_id, db_profile_hash=profile.profile_hash,
         db_data_version=data_version, db_size=before.st_size, db_mtime_ns=before.st_mtime_ns,
