@@ -1514,3 +1514,15 @@ def test_nere3476_execution_record_weekly_and_sparse_calendar_annualization() ->
         candidate_capital_base=100.0, benchmark_capital_base=100.0,
     )
     assert w_dsr.annual_trading_days == pytest.approx(365.0 / 7.0)
+
+    # NERE-3476 R1 P1-6: weekly delta-Sharpe derives week-end axis on date-only TradingCalendar
+    from utils.session_calendar import TradingCalendar
+
+    b_dates = pd.date_range("2025-01-06", "2025-01-17", freq="B")
+    date_only_cal = TradingCalendar(b_dates, "2025-01-06", "2025-01-17", "SYNTH")
+    cand_s = pd.Series([0.01, 0.02], index=b_dates[[4, 9]])
+    bench_s = pd.Series([0.005, 0.015], index=b_dates[[4, 9]])
+    dsr_date_only = compute_delta_sharpe(cand_s, bench_s, session_calendar=date_only_cal, bar_frequency="1w")
+    assert (dsr_date_only.status, dsr_date_only.n_calendar_sessions, dsr_date_only.annual_trading_days) == (
+        "ok", 2, 52.0
+    )

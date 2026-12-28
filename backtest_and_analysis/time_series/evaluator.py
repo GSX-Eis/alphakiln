@@ -418,13 +418,18 @@ def _scheduled_group_slices(
             first, last = sig_times.min(), sig_times.max()
             grid_end = last
             if Frequency.parse(group.frequency).kind == 'week':
-                last_day = last.tz_convert(cal.timezone).tz_localize(None).normalize()
-                week_end_day = min(cal.end, last_day + pd.Timedelta(days=6))
-                week_sess = cal.sessions(last_day, week_end_day)
-                if len(week_sess):
-                    sess_obj = cal.session_on(week_sess[-1].strftime('%Y-%m-%d'), view)
-                    if sess_obj is not None and sess_obj.segments:
-                        grid_end = max(last, sess_obj.segments[-1][0])
+                try:
+                    owner_sess = cal.session_at(last, view)
+                except ValueError:
+                    owner_sess = None
+                owner_day = (
+                    owner_sess.session_date
+                    if owner_sess is not None
+                    else last.tz_convert(cal.timezone).strftime('%Y-%m-%d')
+                )
+                week = cal._week_on(owner_day, view)
+                if week and week[-1].segments:
+                    grid_end = max(last, week[-1].segments[-1][0])
             try:
                 g_starts, g_ends, g_owners = _grid(cal, group.frequency, first, grid_end, view, bucket_strategy)
                 keep = (g_starts >= first) & (g_starts <= last)

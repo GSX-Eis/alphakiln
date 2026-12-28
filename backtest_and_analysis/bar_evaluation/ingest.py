@@ -79,6 +79,7 @@ def _compare_table_rows(
     float_cols: frozenset[str],
     bool_cols: frozenset[str],
     json_cols: frozenset[str],
+    legacy_null_compatible_cols: frozenset[str] = frozenset(),
 ) -> None:
     if len(existing_rows) != len(incoming_rows):
         raise BarEvaluationConflictError(
@@ -89,6 +90,8 @@ def _compare_table_rows(
     kinds = [_column_kind(col, int_cols, float_cols, bool_cols, json_cols) for col in columns]
     for row_idx, (old_row, new_row) in enumerate(zip(existing_rows, incoming_rows)):
         for col_idx, (col, kind) in enumerate(zip(columns, kinds)):
+            if col in legacy_null_compatible_cols and old_row[col_idx] is None and new_row[col_idx] is not None:
+                continue
             if _canonical_compare_token(old_row[col_idx], kind=kind) != _canonical_compare_token(new_row[col_idx], kind=kind):
                 raise BarEvaluationConflictError(
                     identity_hash,
@@ -185,6 +188,18 @@ def _verify_existing_run_matches(
         int_cols=_SPLIT_INT_COLUMNS, float_cols=_SPLIT_FLOAT_COLUMNS,
         bool_cols=_SPLIT_BOOL_COLUMNS, json_cols=_SPLIT_JSON_COLUMNS,
     )
+    hash_cols_sql = ", ".join(_RUN_ARTIFACT_HASH_COLUMNS)
+    existing_hashes = conn.execute(
+        f"SELECT {hash_cols_sql} FROM bar_evaluation_runs WHERE identity_hash=?",
+        [identity_hash],
+    ).fetchone()
+    assert existing_hashes is not None
+    artifact_hashes_match = all(
+        _canonical_compare_token(existing_hashes[idx], kind="str")
+        == _canonical_compare_token(run_record[col], kind="str")
+        for idx, col in enumerate(_RUN_ARTIFACT_HASH_COLUMNS)
+    )
+
     col_indices = tuple(_PORTFOLIO_TABLE_COLUMNS.index(col) for col in portfolio_columns)
     projected_portfolio = (
         portfolio_tuples
@@ -200,14 +215,9 @@ def _verify_existing_run_matches(
         identity_hash, _PORTFOLIO_TABLE, portfolio_columns, existing_portfolio, projected_portfolio,
         int_cols=_PORTFOLIO_INT_COLUMNS, float_cols=_PORTFOLIO_FLOAT_COLUMNS,
         bool_cols=_PORTFOLIO_BOOL_COLUMNS, json_cols=_PORTFOLIO_JSON_COLUMNS,
+        legacy_null_compatible_cols=_PORTFOLIO_COMPAT_OPTIONAL_COLUMNS if artifact_hashes_match else frozenset(),
     )
 
-    hash_cols_sql = ", ".join(_RUN_ARTIFACT_HASH_COLUMNS)
-    existing_hashes = conn.execute(
-        f"SELECT {hash_cols_sql} FROM bar_evaluation_runs WHERE identity_hash=?",
-        [identity_hash],
-    ).fetchone()
-    assert existing_hashes is not None
     for idx, col in enumerate(_RUN_ARTIFACT_HASH_COLUMNS):
         if _canonical_compare_token(existing_hashes[idx], kind="str") != _canonical_compare_token(run_record[col], kind="str"):
             raise BarEvaluationConflictError(

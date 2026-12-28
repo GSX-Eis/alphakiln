@@ -1244,7 +1244,9 @@ def test_annualization_invariant_across_weekday_and_weekend_subwindows_of_24x7_s
         custom_sessions={"timezone": "UTC", "weekdays": [0, 1, 2, 3, 4, 5],
                          "segments": [{"open": "09:00", "close": "15:00", "open_day_offset": 0, "close_day_offset": 0}]},
     )
-    assert ashare_runner._slot_provider.annualization_spec(calendar=cal_6d) == ("1D", "313D", 313.0)
+    f_6d, y_6d, b_6d = ashare_runner._slot_provider.annualization_spec(calendar=cal_6d)
+    assert f_6d == "1D" and b_6d == pytest.approx(365.0 * 6.0 / 7.0)
+    assert pd.Timedelta(y_6d) / pd.Timedelta(f_6d) == pytest.approx(365.0 * 6.0 / 7.0)
 
     scores_wd = pd.DataFrame({"A": 2.0, "B": 1.0}, index=weekday_close.index)
     res_wd = runner.run_backtest(
@@ -3387,7 +3389,10 @@ def test_nere3476_slot_provider_and_record_artifacts_sparse_and_weekly_annualiza
     runner_1h = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}}, frequency="1h")
     runner_1w = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}}, frequency="1w")
     try:
-        assert runner_1d._slot_provider.annualization_spec(calendar=w_mon) == ("1D", "52D", 52.0)
+        # NERE-3476 R1 P1-4: preserve exact fractional daily basis via Timedelta without rounding drift
+        wf_1d, wy_1d, bars_1d = runner_1d._slot_provider.annualization_spec(calendar=w_mon)
+        assert wf_1d == "1D" and bars_1d == pytest.approx(365.0 / 7.0)
+        assert pd.Timedelta(wy_1d) / pd.Timedelta(wf_1d) == pytest.approx(365.0 / 7.0)
         wf_1h, _, bars_1h = runner_1h._slot_provider.annualization_spec(calendar=w_mon)
         assert pd.Timedelta(wf_1h) == pd.Timedelta("1h") and bars_1h == pytest.approx((365.0 / 7.0) * 4.0)
         assert runner_1w._slot_provider.annualization_spec(calendar=w_mon) == ("1W", "52W", 52.0)

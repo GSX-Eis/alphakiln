@@ -632,8 +632,10 @@ class SlotDataProvider:
 
         sessions_per_year = calendar_annual_periods(cal, self._freq_obj, series_unit="session")
         if self._freq_obj.kind == "session":
-            bars_per_year = float(round(sessions_per_year))
-            return vbt_freq, f"{int(bars_per_year)}D", bars_per_year
+            bars_per_year = float(sessions_per_year)
+            if bars_per_year.is_integer():
+                return vbt_freq, f"{int(bars_per_year)}D", bars_per_year
+            return vbt_freq, pd.Timedelta(days=bars_per_year), bars_per_year
 
         bars_per_session = self.bars_per_session(
             price_db_conn, price_db_path, calendar=cal

@@ -2999,3 +2999,18 @@ def test_nere3476_portfolio_annual_trading_days_persistence_and_legacy_compat(tm
     assert all(r["annual_trading_days"] is None for r in query_bar_evaluation_detail(legacy_db, legacy_hid)["portfolio_metrics"])
     assert all(r["annual_trading_days"] == 52.0 for r in query_bar_evaluation_detail(legacy_db, receipt.identity_hash)["portfolio_metrics"])
     store.migrate_bar_evaluation_db(legacy_db)
+
+    # NERE-3476 R1 P1-5: re-ingesting identical published artifact stays noop after migrating a pre-column DB,
+    # while tampered summary_sha256 still fails with BarEvaluationConflictError.
+    old_db = tmp_path / "old_portfolio_with_published_basis.duckdb"
+    assert ingest_evaluation(old_db, eval_dir, expected_hashes=hashes).status == "inserted"
+    with duckdb.connect(str(old_db)) as conn:
+        conn.execute("ALTER TABLE bar_evaluation_portfolio_metrics DROP COLUMN annual_trading_days")
+    assert ingest_evaluation(old_db, eval_dir, expected_hashes=hashes).status == "noop"
+    store.migrate_bar_evaluation_db(old_db)
+    assert ingest_evaluation(old_db, eval_dir, expected_hashes=hashes).status == "noop"
+    t_sum["portfolio_metrics"][0]["annual_trading_days"] = 252.0
+    (tampered_dir / "summary.json").write_text(json.dumps(t_sum), encoding="utf-8")
+    t_hashes = {**hashes, "summary": store.sha256_file(tampered_dir / "summary.json")}
+    with pytest.raises(BarEvaluationConflictError, match="annual_trading_days"):
+        ingest_evaluation(old_db, tampered_dir, expected_hashes=t_hashes)

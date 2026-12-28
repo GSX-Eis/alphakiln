@@ -546,17 +546,17 @@ def test_calendar_hash_ignores_dependency_version(monkeypatch, package):
         # Intraday period-unit multiplies by regular bars/session
         (lambda: SessionCalendar('UTC_24X7', '2025-01-01', '2025-01-31'), '1h', 'period', 365.0 * 24.0),
         (lambda: SessionCalendar('UTC_24X7', '2025-01-01', '2025-01-31'), '4h', 'period', 365.0 * 6.0),
-        # Explicit dates-only full-year sparse calendar freezes static basis from declared span
+        # Explicit dates-only full-year sparse calendar freezes static basis from declared dates (fencepost-free)
         (lambda: SessionCalendar('DATES_52_MON', '2025-01-01', '2025-12-31', custom_sessions={
             'timezone': 'UTC',
             'dates': [d.strftime('%Y-%m-%d') for d in pd.date_range('2025-01-01', '2025-12-31', freq='W-MON')],
             'segments': [{'open': '09:00', 'close': '16:00'}],
-        }), '1d', 'session', 52.0),
+        }), '1d', 'session', 365.0 / 7.0),
         (lambda: SessionCalendar('DATES_12_MONTHLY', '2025-01-01', '2025-12-31', custom_sessions={
             'timezone': 'UTC',
             'dates': [f'2025-{m:02d}-01' for m in range(1, 13)],
             'segments': [{'open': '09:00', 'close': '16:00'}],
-        }), '1d', 'session', 12.0),
+        }), '1d', 'session', 365.0 * 11.0 / 334.0),
     ],
 )
 def test_calendar_annual_periods_contract_nere3476(cal_factory, frequency, series_unit, expected):
@@ -583,6 +583,24 @@ def test_calendar_annual_periods_fail_closed_and_i1_static_nere3476():
     })
     assert calendar_annual_periods(w_mon_2y, '1d') == pytest.approx(365.0 / 7.0)
     assert calendar_annual_periods(w_mon_1y, '1d') == pytest.approx(365.0 / 7.0)
+
+    # NERE-3476 R1 P1-1: dates-only custom_sessions freezes basis from full declared dates across query windows
+    d_start, d_end = '2024-01-01', '2025-12-31'
+    mon_dates = pd.date_range(d_start, d_end, freq='W-MON')
+    mon_spec = {'timezone': 'UTC', 'dates': mon_dates.strftime('%Y-%m-%d').tolist(),
+                'segments': [{'open': '09:00', 'close': '16:00'}]}
+    for stop in (d_end, '2024-12-31', '2024-01-13'):
+        cal_win = SessionCalendar('DATE_MON', d_start, stop, custom_sessions=mon_spec)
+        assert calendar_annual_periods(cal_win) == pytest.approx(365.0 / 7.0)
+
+    # NERE-3476 R1 P1-2: series_unit='period' uses declared regular session despite leading half-day overrides
+    short_day = [{'open': '09:00', 'close': '10:00'}]
+    h_spec = {'timezone': 'UTC', 'weekdays': [0], 'segments': [{'open': '09:00', 'close': '13:00'}],
+              'overrides': {'2025-01-06': short_day, '2025-01-13': short_day}}
+    for stop in ('2025-01-19', '2025-03-31'):
+        cal_h = SessionCalendar('H_MON', '2025-01-01', stop, custom_sessions=h_spec)
+        assert calendar_annual_periods(cal_h, '1h', series_unit='period') == pytest.approx(365.0 / 7.0 * 4.0)
+
     with pytest.raises(ValueError, match='Invalid frequency'):
         calendar_annual_periods(w_mon_2y, '1M')
     with pytest.raises(ValueError, match='series_unit'):

@@ -653,13 +653,24 @@ def compute_delta_sharpe(
     ann_days = _resolve_annual_trading_days(
         session_calendar=session_calendar, bar_frequency=bar_frequency,
     )
-    if (
-        bar_frequency is not None
-        and Frequency.parse(bar_frequency).kind == "week"
-        and hasattr(session_calendar, "_intervals")
-    ):
-        grid = session_calendar.bar_grid(bar_frequency, s_date, e_date)
-        expected_dates = [str(d) for d in grid["session_id"].tolist()]
+    if bar_frequency is not None and Frequency.parse(bar_frequency).kind == "week":
+        if hasattr(session_calendar, "_intervals"):
+            grid = session_calendar.bar_grid(bar_frequency, s_date, e_date)
+            expected_dates = [str(d) for d in grid["session_id"].tolist()]
+        else:
+            win_start, win_end = session_calendar.validate_coverage(
+                session_calendar.start if s_date is None else s_date,
+                session_calendar.end if e_date is None else e_date,
+            )
+            by_week: dict[pd.Timestamp, list[pd.Timestamp]] = {}
+            for ts in session_calendar.sessions():
+                monday = ts - pd.Timedelta(days=int(ts.weekday()))
+                by_week.setdefault(monday, []).append(ts)
+            expected_dates = [
+                week[-1].strftime("%Y-%m-%d")
+                for _, week in sorted(by_week.items())
+                if week[0] >= win_start and week[-1] <= win_end
+            ]
     else:
         expected_dates = [ts.strftime("%Y-%m-%d") for ts in session_calendar.sessions(s_date, e_date)]
     cand_arr = _align_returns(

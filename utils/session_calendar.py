@@ -107,7 +107,11 @@ def _pmc_annual_sessions_basis(calendar: object, padded_eth: Mapping[str, Sessio
 
 
 def _annual_sessions_from_explicit_dates(
-    session_dates: pd.DatetimeIndex, start: pd.Timestamp, end: pd.Timestamp,
+    session_dates: pd.DatetimeIndex,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    *,
+    use_intervals: bool = False,
 ) -> float:
     """Freeze static session basis for explicit dates-only calendars from full declared span."""
     if len(session_dates) == 0:
@@ -126,7 +130,55 @@ def _annual_sessions_from_explicit_dates(
         return 365.0
     if len(active_weekdays) == 5 and 0.55 <= density <= 0.80:
         return 252.0
+    if use_intervals and len(session_dates) >= 2 and (interval_days := int((end - start).days)) > 0:
+        return 365.0 * (len(session_dates) - 1) / float(interval_days)
     return 365.0 * density
+
+
+def _declared_custom_dates(spec: Mapping[str, object]) -> pd.DatetimeIndex:
+    dates = {_date(day) for day in spec.get('dates', ())}
+    for day_str, val in (spec.get('overrides') or {}).items():
+        day = _date(day_str)
+        if val is None:
+            dates.discard(day)
+        else:
+            dates.add(day)
+    return pd.DatetimeIndex(sorted(dates), dtype='datetime64[ns]')
+
+
+def _segment_anchored_bar_count(durations_ns: Iterable[int], width_ns: int) -> int:
+    total = 0
+    for seg_ns in durations_ns:
+        if seg_ns > 0:
+            total += 1 if width_ns >= seg_ns else (seg_ns + width_ns - 1) // width_ns
+    return total
+
+
+def _regular_bars_per_session(cal: object, parsed: Frequency) -> int:
+    """Derive regular-session intraday bar count from declared template or padded schedule."""
+    BarSchedule(cal, parsed, view='ETH')  # Enforce schedule/domestic-futures preconditions fail-closed.
+    width_ns = int(parsed.duration.value)
+    template = getattr(cal, '_regular_session_template', None)
+    if template:
+        durations = (
+            (right - left) * 86_400_000_000_000
+            + ((closing.hour * 3600 + closing.minute * 60 + closing.second)
+               - (opening.hour * 3600 + opening.minute * 60 + opening.second)) * 1_000_000_000
+            for opening, closing, left, right in template
+        )
+        bars = _segment_anchored_bar_count(durations, width_ns)
+        if bars > 0:
+            return bars
+    padded = getattr(cal, '_padded_sessions', None)
+    eth_sessions = list(padded['ETH'].values()) if isinstance(padded, dict) and 'ETH' in padded else []
+    counts = [
+        n for sess in eth_sessions
+        if getattr(sess, 'segments', ())
+        and (n := _segment_anchored_bar_count((int((b - a).value) for a, b in sess.segments), width_ns)) > 0
+    ]
+    if not counts:
+        raise ValueError(f'Cannot determine bars per session for {parsed.canonical!r} from calendar')
+    return max(Counter(counts).items(), key=lambda kv: (kv[1], kv[0]))[0]
 
 
 def _calendar_base_annual_sessions(cal: object | None) -> float:
@@ -188,15 +240,7 @@ def calendar_annual_periods(
         raise ValueError(
             f'Intraday period annualization for {parsed.canonical!r} requires a SessionCalendar with a clock'
         )
-    schedule = BarSchedule(cal, parsed, view='ETH')
-    sess_idx = cal.sessions()
-    counts = [
-        n for sid in sess_idx[:min(10, len(sess_idx))]
-        if (n := len(schedule.for_session(sid.strftime('%Y-%m-%d')))) > 0
-    ]
-    if not counts:
-        raise ValueError(f'Cannot determine bars per session for {parsed.canonical!r} from calendar')
-    regular_bars = max(Counter(counts).items(), key=lambda kv: (kv[1], kv[0]))[0]
+    regular_bars = _regular_bars_per_session(cal, parsed)
     return float(sessions_per_year * regular_bars)
 
 
@@ -558,12 +602,18 @@ class SessionCalendar:
                 reference, _ = _schedule(self.rth_reference_calendar, left, right, overrides)
         self._set_schedule(eth, reference, daily_anchor)
         if effective_custom is not None:
+            self._regular_session_template = _session_template(effective_custom['segments'])
             declared_weekdays = set(effective_custom.get('weekdays', ()))
             if declared_weekdays:
                 self._annual_sessions_basis = _annual_sessions_from_weekdays(declared_weekdays)
             else:
-                self._annual_sessions_basis = _annual_sessions_from_explicit_dates(
-                    self._session_dates, self.start, self.end
+                declared_dates = _declared_custom_dates(effective_custom)
+                self._annual_sessions_basis = (
+                    _annual_sessions_from_explicit_dates(
+                        declared_dates, declared_dates[0], declared_dates[-1], use_intervals=True,
+                    )
+                    if len(declared_dates)
+                    else 252.0
                 )
         else:
             self._annual_sessions_basis = _pmc_annual_sessions_basis(calendar, self._padded_sessions['ETH'])

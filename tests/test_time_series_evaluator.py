@@ -1107,6 +1107,27 @@ def test_weekly_1w_native_evaluate_slot_ts_and_cs_nere3476():
     # CS: (0.5*(-0.50) + (-0.5)*(+0.01)) / 0.5 * 52 = -26.52 (vs old -128.52)
     assert cs_pm['returns'] == pytest.approx(-26.52, abs=1e-10)
 
+    # NERE-3476 R1 P1-3: RTH weekly cross-sectional evaluation resolves view-native week owner (UTC_24X7 + NYSE RTH)
+    from utils.time_axis import BarSchedule
+
+    rth_cal = SessionCalendar('UTC_24X7', '2025-01-01', '2025-03-01', rth_reference_calendar='NYSE')
+    rth_slots = BarSchedule(rth_cal, '1w', view='RTH').session_slots().iloc[:5]
+    rth_bars = pd.concat([pd.DataFrame({
+        'timestamp_utc': rth_slots.start_utc, 'instrument_id': asset, 'frequency': '1w',
+        'open': 100.0, 'high': 103.0, 'low': 97.0, 'volume': 1.0,
+        'close': [100.0, 100.0 + sign, 100.0 + 2 * sign, 100.0 + sign, 100.0 + 2 * sign],
+        'factor_value': float(sign), 'source': 'SYNTHETIC', 'data_version': 'v1',
+    }) for asset, sign in (('A', 1), ('B', -1))], ignore_index=True)
+    rth_bounds = (rth_slots.start_utc.iloc[0], rth_slots.end_utc.iloc[-1] - pd.Timedelta(seconds=1))
+    rth_bars.attrs['raw_coverage_by_key'] = {(a, '1w'): rth_bounds for a in ('A', 'B')}
+    rth_labeler = BarReturnLabeler(
+        rth_cal, horizons=[1], view='RTH', boundary_policy='cross_session', continuous_source='unadjusted_spot',
+    )
+    rth_row = evaluate_bars(
+        rth_bars, labeler=rth_labeler, analysis_mode='cross_sectional', min_cross_section_size=2, n_quantiles=2,
+    ).portfolio_metrics[0]
+    assert (rth_row['status'], rth_row['n_days'], rth_row['annual_trading_days']) == ('ok', 4, 52.0)
+
 
 def test_sparse_w_mon_and_prefix_invariance_i1_i2_nere3476():
     """NERE-3476 Spec-First #2/#3/#4 (I1/I2): W-MON sparse calendar, intraday zero-drift, and 2y->1y prefix invariance."""
