@@ -2137,3 +2137,482 @@ def test_nere3533_cb3_connection_tracking_duckdb_parity(
     assert rec is not None
     assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
     assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
+
+
+# ---------------------------------------------------------------------------
+# NERE-3548: #12 AST connection-tracking bypass closure & #15 DuckDB SQL fidelity
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("source", "expected_prefix", "expected_tables"),
+    [
+        # #12 bypasses: BoolOp, NamedExpr, short-circuit taint preservation, comps, BinOp/AugAssign, attrs, Match, closures, getattr
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        c = None or self.conn\n        return c.table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_boolop_alias",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        return (None or self.conn).table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_boolop_inline_call",
+        ),
+        pytest.param(
+            "from other_pkg import helper\nclass F(FactorBase):\n    def load(self, flag=True):\n"
+            "        return helper('SELECT * FROM secret', flag and self.conn)\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_boolop_helper_arg",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        if (c := self.conn):\n            return c.table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_walrus_if_table",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        return (c := self.conn).table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_walrus_inline_table",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        with (c := self.conn):\n            c.table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_walrus_with_table",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        c = self.conn\n        _ = False and (c := 1)\n        return c.table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_shortcircuit_walrus_preserves_taint",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        return [c.table('secret') for c in [self.conn]]\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_listcomp_iter_taint",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        _ = [w := c for c in [self.conn]]\n        return w.table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_listcomp_pep572_walrus_leak",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        bag = [None] + [self.conn]\n        return bag[1].table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_binop_list_concat",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        bag = []\n        bag += [self.conn]\n        return bag[0].table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_augassign_list",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        d = {}\n        d |= {'c': self.conn}\n        return d['c'].table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_augassign_dict_union",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        self._c = self.conn\n        return self._c.table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_self_attr_alias",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self, obj):\n"
+            "        obj.c = self.conn\n        return obj.c.table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_obj_attr_alias",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        match self.conn:\n            case c:\n                return c.table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_match_as_capture",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        match [self.conn]:\n            case [*rest]:\n                return rest[0].table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_match_star_capture",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        match {'c': self.conn}:\n            case {**rest}:\n                return rest['c'].table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_match_mapping_rest",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        def inner():\n            c2 = self.conn\n            return c2.table('secret')\n"
+            "        return inner()\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_nested_closure",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        fn = lambda c=self.conn: c.table('secret')\n        return fn()\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_lambda_default_conn",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        return getattr(self, 'conn').table('secret')\n",
+            "[dynamic_unresolved]", [], id="nere3548_12_getattr_self_conn_table",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        if (c := self.conn):\n            return c.execute('SELECT * FROM secret')\n",
+            "[missing_data]", ["main.secret"], id="nere3548_12_walrus_if_execute_missing_data",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        return (c := self.conn).execute('SELECT * FROM secret')\n",
+            "[missing_data]", ["main.secret"], id="nere3548_12_walrus_inline_execute_missing_data",
+        ),
+        # #12 positive controls: must remain native
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        if (c := self.conn):\n            return c.execute('SELECT close FROM market_bars_1d')\n",
+            "", [], id="nere3548_12_pos_walrus_if_native",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        return (c := self.conn).execute('SELECT close FROM market_bars_1d')\n",
+            "", [], id="nere3548_12_pos_walrus_inline_native",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        res = self.conn.execute('SELECT close FROM market_bars_1d')\n        return res.fetchdf()\n",
+            "", [], id="nere3548_12_pos_execute_result_fetchdf_native",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        flag = self.conn is not None\n        return helper(flag)\n",
+            "", [], id="nere3548_12_pos_compare_is_not_none_native",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        self._c = self.conn\n        return getattr(self, 'window', 20)\n",
+            "", [], id="nere3548_12_pos_getattr_window_and_self_attr_isolation_native",
+        ),
+        # Gate 1 R1 P1-2: lexical shadowing in lambda parameters and comprehension targets
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        c = self.conn\n        fn = lambda c: c + 1\n        return fn(1)\n",
+            "", [], id="lambda_parameter_shadows_outer_name",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n    def load(self):\n"
+            "        c = self.conn\n        values = [c + 1 for c in [1]]\n"
+            "        return sum(values)\n",
+            "", [], id="comprehension_target_shadows_outer_name",
+        ),
+    ],
+)
+def test_nere3548_ast_connection_tracking_hardening(
+    tmp_path: Path, source: str, expected_prefix: str, expected_tables: list[str],
+) -> None:
+    """NERE-3548 #12: AST connection-tracking bypasses fail closed while safe native patterns stay native."""
+    p = tmp_path / "conn_track_factor.py"
+    p.write_text(source, encoding="utf-8")
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None
+    assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
+    assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
+    assert rec["missing_tables"] == expected_tables
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_prefix", "expected_tables", "expected_fields", "duckdb_mode"),
+    [
+        # #15a: Depth-0 clause splitting, QUALIFY, and SELECT DISTINCT ON (...)
+        pytest.param(
+            "SELECT close FROM market_bars_1d QUALIFY row_number() OVER (ORDER BY close) = 1 AND missing_x > 0",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_x"]}, "binder_err",
+            id="nere3548_15a_qualify_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT close, row_number() OVER (ORDER BY close) AS rn FROM market_bars_1d QUALIFY rn = 1",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15a_qualify_select_alias_native",
+        ),
+        pytest.param(
+            "SELECT DISTINCT ON (instrument_id) instrument_id, close FROM market_bars_1d ORDER BY instrument_id, close DESC",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15a_select_distinct_on_native",
+        ),
+        pytest.param(
+            "SELECT DISTINCT ON (missing_key) instrument_id, close FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_key"]}, "binder_err",
+            id="nere3548_15a_select_distinct_on_missing_col_blocked",
+        ),
+        # #15b: 3-part catalog.schema.table & 4-part catalog.schema.table.col
+        pytest.param(
+            "SELECT close FROM memory.main.market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15b_three_part_from_native",
+        ),
+        pytest.param(
+            "SELECT memory.main.market_bars_1d.close FROM memory.main.market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15b_four_part_col_native",
+        ),
+        pytest.param(
+            "TABLE memory.main.market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15b_table_stmt_three_part_native",
+        ),
+        pytest.param(
+            "SELECT memory.main.market_bars_1d.missing_x FROM memory.main.market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_x"]}, "binder_err",
+            id="nere3548_15b_four_part_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT close FROM memory.main.secret_table",
+            "[missing_data]", ["main.secret_table"], {}, "ok_nonempty",
+            id="nere3548_15b_three_part_secret_table_blocked",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT market_bars_1d.* FROM memory.main.market_bars_1d) SELECT close FROM c",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15b_qual_star_from_three_part_cte_native",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d GROUP BY missing_grp",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_grp"]}, "binder_err",
+            id="nere3548_15a_group_by_missing_col_blocked",
+        ),
+        # #15c: SELECT * EXCLUDE (...) / REPLACE (...)
+        pytest.param(
+            "SELECT * EXCLUDE volume FROM market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15c_star_exclude_bare_native",
+        ),
+        pytest.param(
+            "SELECT * EXCLUDE (volume, open) REPLACE (close * 2 AS close) FROM market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15c_star_exclude_replace_native",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT * EXCLUDE (volume) FROM market_bars_1d) SELECT close FROM c",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15c_cte_star_exclude_keeps_close_native",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT * EXCLUDE (volume) FROM market_bars_1d) SELECT volume FROM c",
+            "[missing_data]", [], {"c": ["volume"]}, "binder_err",
+            id="nere3548_15c_cte_star_exclude_drops_volume_blocked",
+        ),
+        pytest.param(
+            "SELECT * EXCLUDE (missing_x) FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_x"]}, "binder_err",
+            id="nere3548_15c_star_exclude_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT * REPLACE (missing_x * 2 AS close) FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_x"]}, "binder_err",
+            id="nere3548_15c_star_replace_expr_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT * REPLACE (close * 2 AS missing_x) FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_x"]}, "binder_err",
+            id="nere3548_15c_star_replace_target_missing_col_blocked",
+        ),
+        pytest.param(
+            "SELECT * EXCLUDE (close) REPLACE (1 AS close) FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["close"]}, "err",
+            id="nere3548_15c_star_replace_excluded_col_blocked",
+        ),
+        pytest.param(
+            "SELECT * REPLACE (close * 2 AS close) EXCLUDE (volume) FROM market_bars_1d",
+            "[dynamic_unresolved]", [], {}, "err",
+            id="nere3548_15c_star_replace_before_exclude_fail_closed",
+        ),
+        # #15d: Named WINDOW w AS (...) + inheritance + window frame keywords
+        pytest.param(
+            "SELECT sum(close) OVER w FROM market_bars_1d WINDOW w AS (PARTITION BY instrument_id ORDER BY close)",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15d_named_window_native",
+        ),
+        pytest.param(
+            "SELECT sum(close) OVER w2 FROM market_bars_1d "
+            "WINDOW w1 AS (PARTITION BY instrument_id), w2 AS (w1 ORDER BY close ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES)",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15d_named_window_inherit_and_frame_kw_native",
+        ),
+        pytest.param(
+            "SELECT sum(close) OVER w FROM market_bars_1d WINDOW w AS (PARTITION BY missing_part)",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_part"]}, "binder_err",
+            id="nere3548_15d_named_window_missing_part_blocked",
+        ),
+        pytest.param(
+            "SELECT sum(close) OVER w_missing FROM market_bars_1d WINDOW w AS (PARTITION BY instrument_id)",
+            "[missing_data]", [], {"main.market_bars_1d": ["w_missing"]}, "err",
+            id="nere3548_15d_undeclared_over_window_blocked",
+        ),
+        pytest.param(
+            "SELECT w + sum(close) OVER w FROM market_bars_1d WINDOW w AS (PARTITION BY instrument_id)",
+            "[missing_data]", [], {"main.market_bars_1d": ["w"]}, "binder_err",
+            id="nere3548_15d_bare_window_name_as_col_blocked",
+        ),
+        pytest.param(
+            "SELECT sum(close) OVER w FROM market_bars_1d WINDOW w (PARTITION BY instrument_id)",
+            "[dynamic_unresolved]", [], {}, "err",
+            id="nere3548_15d_malformed_window_fail_closed",
+        ),
+        # #15e: DuckDB list lambdas (arrow & LAMBDA keyword) vs JSON ->
+        pytest.param(
+            "SELECT list_transform([1, 2], x -> x + close) FROM market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15e_lambda_single_param_native",
+        ),
+        pytest.param(
+            "SELECT list_transform([1, 2], (x, i) -> x + i + close) FROM market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15e_lambda_multi_param_native",
+        ),
+        pytest.param(
+            "SELECT list_transform([[1, 2]], xs -> list_transform(xs, x -> x + close)) FROM market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15e_lambda_nested_native",
+        ),
+        pytest.param(
+            "SELECT close FROM market_bars_1d WHERE list_bool_or(list_transform([1, 2], x -> x > close))",
+            "", [], {}, "ok",
+            id="nere3548_15e_lambda_in_where_native",
+        ),
+        pytest.param(
+            "SELECT list_transform([1, 2], lambda x: x + close) FROM market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15e_lambda_keyword_syntax_native",
+        ),
+        pytest.param(
+            "SELECT list_transform([{'a': 1}], x -> x.a + close) FROM market_bars_1d",
+            "", [], {}, "ok_nonempty",
+            id="nere3548_15e_lambda_struct_param_field_native",
+        ),
+        pytest.param(
+            "SELECT list_transform([1, 2], x -> x + missing_y) FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_y"]}, "binder_err",
+            id="nere3548_15e_lambda_missing_free_var_blocked",
+        ),
+        pytest.param(
+            "SELECT list_transform([1, 2], x -> x + close) + x FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["x"]}, "binder_err",
+            id="nere3548_15e_lambda_param_out_of_scope_blocked",
+        ),
+        pytest.param(
+            "SELECT list_transform([1, 2], x -> b.x + x) FROM market_bars_1d b",
+            "[missing_data]", [], {"main.market_bars_1d": ["x"]}, "binder_err",
+            id="nere3548_15e_lambda_qualified_table_col_not_shadowed_blocked",
+        ),
+        pytest.param(
+            "SELECT length(missing_col -> 'a') FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]}, "binder_err",
+            id="nere3548_15e_non_lambda_json_arrow_checked_blocked",
+        ),
+        pytest.param(
+            "SELECT list_transform(missing_col -> 'a', x -> x + close) FROM market_bars_1d",
+            "[missing_data]", [], {"main.market_bars_1d": ["missing_col"]}, "binder_err",
+            id="nere3548_15e_lambda_first_arg_json_arrow_not_erased_blocked",
+        ),
+        # Gate 1 R1 P1-3, P1-4, P1-5: qualified/quoted EXCLUDE, JOIN CTE star projection, quoted WINDOW/lambda params, dotted ws
+        pytest.param(
+            "SELECT * EXCLUDE (a.volume) FROM market_bars_1d a",
+            "", [], {}, "ok_nonempty", id="exclude_qualified_column",
+        ),
+        pytest.param(
+            'WITH c AS (SELECT close, volume AS "date" FROM market_bars_1d) '
+            'SELECT * EXCLUDE ("date") FROM c',
+            "", [], {}, "ok_nonempty", id="exclude_quoted_column",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT * EXCLUDE (volume) FROM market_bars_1d "
+            "JOIN (SELECT 10 AS close, 2 AS measure) r USING (close)) "
+            "SELECT close, measure FROM c",
+            "", [], {}, "ok_nonempty", id="cte_exclude_after_using_join",
+        ),
+        pytest.param(
+            'SELECT sum(close) OVER "order" FROM market_bars_1d '
+            'WINDOW "order" AS (ORDER BY close)',
+            "", [], {}, "ok_nonempty", id="named_window_quoted_identifier",
+        ),
+        pytest.param(
+            'SELECT list_transform([1, 2], lambda "order": "order" + close) '
+            'FROM market_bars_1d',
+            "", [], {}, "ok_nonempty", id="lambda_quoted_parameter",
+        ),
+        pytest.param(
+            "SELECT list_transform([{'a': 1}], x -> x . a + close) FROM market_bars_1d",
+            "", [], {}, "ok_nonempty", id="lambda_field_with_dot_whitespace",
+        ),
+    ],
+)
+def test_nere3548_duckdb_sql_fidelity_and_parity(
+    tmp_path: Path,
+    sql: str,
+    expected_prefix: str,
+    expected_tables: list[str],
+    expected_fields: dict[str, list[str]],
+    duckdb_mode: str,
+) -> None:
+    """NERE-3548 #15: QUALIFY, 3-part tables, * EXCLUDE/REPLACE, WINDOW w, and list lambdas with DuckDB parity."""
+    import duckdb
+
+    with duckdb.connect(":memory:") as db:
+        db.execute(
+            "CREATE TABLE market_bars_1d AS "
+            "SELECT '000001.XSHE' AS instrument_id, 10.0 AS close, 9.0 AS open, 100.0 AS volume"
+        )
+        db.execute("CREATE TABLE secret_table AS SELECT 1 AS close")
+        if duckdb_mode == "ok_nonempty":
+            assert db.execute(sql).fetchall()
+        elif duckdb_mode == "ok":
+            assert db.execute(sql).fetchall() is not None
+        elif duckdb_mode == "binder_err":
+            with pytest.raises(duckdb.BinderException):
+                db.execute(sql).fetchall()
+        else:
+            with pytest.raises(duckdb.Error):
+                db.execute(sql).fetchall()
+
+    p = tmp_path / "sql_fidelity_factor.py"
+    p.write_text(
+        f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(p, root_dir=tmp_path)
+    assert rec is not None
+    assert rec["verdict"] == ("blocked" if expected_prefix else "native"), rec
+    assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
+    assert rec["missing_tables"] == expected_tables
+    assert rec["missing_fields"] == expected_fields
+
+
+def test_nere3548_star_exclude_derived_alias_width_parity(tmp_path: Path) -> None:
+    """NERE-3548 #15c: SELECT * EXCLUDE accurately narrows derived-table projection width for AS t(a, b)."""
+    from dataclasses import replace
+    import duckdb
+
+    cap = replace(load_capability(), tables={"main.market_bars_1d": frozenset({"instrument_id", "close", "volume"})})
+    ok_sql = "SELECT a, b FROM (SELECT * EXCLUDE (volume) FROM market_bars_1d) AS t(a, b)"
+    oob_sql = "SELECT a, b, c FROM (SELECT * EXCLUDE (volume) FROM market_bars_1d) AS t(a, b, c)"
+    with duckdb.connect(":memory:") as db:
+        db.execute("CREATE TABLE market_bars_1d AS SELECT '000001.XSHE' AS instrument_id, 10.0 AS close, 100.0 AS volume")
+        assert db.execute(ok_sql).fetchall() == [("000001.XSHE", 10.0)]
+        with pytest.raises(duckdb.BinderException):
+            db.execute(oob_sql).fetchall()
+
+    for name, sql, expect_blocked in (("ok.py", ok_sql, False), ("oob.py", oob_sql, True)):
+        p = tmp_path / name
+        p.write_text(f"class F(FactorBase):\n    def load(self): return self.conn.execute({sql!r})\n", encoding="utf-8")
+        rec, _ = scan_file(p, cap, root_dir=tmp_path)
+        assert rec is not None
+        if expect_blocked:
+            assert rec["verdict"] == "blocked" and rec["reason"].startswith("[dynamic_unresolved]"), rec
+        else:
+            assert rec["verdict"] == "native", rec
+
+
+def test_nested_function_reads_computed_panel_column(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-1: nested closure inherits visible outer assigned panel columns while keeping inner writes isolated."""
+    path = tmp_path / "factor.py"
+    path.write_text(
+        'class F(FactorBase):\n'
+        '    def calculate_factor(self, data):\n'
+        '        data["signal"] = data["close"] * 2\n'
+        '        def extract():\n'
+        '            return data["signal"]\n'
+        '        return extract()\n',
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(path, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == "native", rec

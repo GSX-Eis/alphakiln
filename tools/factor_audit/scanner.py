@@ -28,7 +28,7 @@ _UNIMPORTED_PD_SQL: dict[str, str] = {
 _UNSUPPORTED_READ_SQL_TABLE_NOTE = (
     "unsupported_api: pandas.read_sql_table requires SQLAlchemy and is unsupported on native DuckDB connections"
 )
-_BARE_TABLE_NAME_RE = re.compile(r'^\s*(?:"?([A-Za-z_][A-Za-z0-9_]*)"?\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?\s*$')
+_BARE_TABLE_NAME_RE = re.compile(r'^\s*(?:(?:"?([A-Za-z_][A-Za-z0-9_]*)"?\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?\s*$')
 _POOL_CTORS = frozenset({"StockFilter", "UniverseFilter"})
 _LEGACY_PANEL_HELPERS = frozenset({"build_factor_daily_wide_panel", "calculate_observed_panel"})
 _INDEXER_ATTRS = frozenset({"loc", "iloc", "at", "iat"})
@@ -38,7 +38,7 @@ _QUOTE_CHARS = "\"'"
 _SQL_COMMENT_OR_STR_RE = re.compile(r"'(?:''|[^'])*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
 _SQL_HINT_RE = re.compile(r"\b(?:SELECT|JOIN)\b.*\bFROM\b|\bFROM\b.*\b(?:SELECT|JOIN)\b", re.IGNORECASE | re.DOTALL)
 _TABLE_REF_RE = re.compile(
-    r'\b(?:FROM|JOIN)\s+(?:"?([A-Za-z_]\w*)"?\.)?"?([A-Za-z_]\w*)"?'
+    r'\b(?:FROM|JOIN)\s+(?:(?:"?([A-Za-z_]\w*)"?\.)?"?([A-Za-z_]\w*)"?\.)?"?([A-Za-z_]\w*)"?'
     r'(?:(\s*\()|(?=\s+(?:AS\s+)?"?([A-Za-z_]\w*)"?))?', re.I,
 )
 _FILE_FUNCTIONS = frozenset({
@@ -52,20 +52,19 @@ _QUAL_COL_CHAIN_RE = re.compile(
     r'(?<![A-Za-z0-9_"])"?[A-Za-z_][A-Za-z0-9_]*"?(?:\."?[A-Za-z_][A-Za-z0-9_]*"?)+(?![A-Za-z0-9_"])'
 )
 _OPEN_PAREN_RE = re.compile(r"\s*\(")
-_QUAL_STAR_RE = re.compile(r'"?[A-Za-z_][A-Za-z0-9_]*"?\.\*')
-_SELECT_SLICE_RE = re.compile(r"\bSELECT\s+(.*?)\bFROM\b", re.IGNORECASE | re.DOTALL)
+_QUAL_STAR_RE = re.compile(r'(?:"?[A-Za-z_][A-Za-z0-9_]*"?\.){1,3}\*')
 _EXPLICIT_ALIAS_RE = re.compile(r"\s+AS\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*$", re.IGNORECASE)
 _IMPLICIT_ALIAS_RE = re.compile(r"^(.+?)\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*$")
-_NON_ALIAS_END_RE = re.compile(r"(?:[+\-*/=<>!,(]|\|\||\b(?:DISTINCT|ALL|CASE|WHEN|THEN|ELSE|AND|OR|NOT|IS|IN|LIKE|ILIKE|BETWEEN|AS))$", re.IGNORECASE)
-_CLAUSE_TAIL_RE = re.compile(r"\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY)\b(.*?)(?:\b(?:LIMIT|OFFSET|UNION|EXCEPT|INTERSECT)\b|$)", re.IGNORECASE | re.DOTALL)
+_NON_ALIAS_END_RE = re.compile(r"(?:[+\-*/=<>!,(]|\|\||\b(?:DISTINCT|ALL|CASE|WHEN|THEN|ELSE|AND|OR|NOT|IS|IN|LIKE|ILIKE|BETWEEN|AS|OVER))$", re.IGNORECASE)
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()")
 _SQL_KW = frozenset(
     "SELECT FROM WHERE JOIN LEFT RIGHT INNER OUTER FULL CROSS ON USING GROUP ORDER BY HAVING LIMIT OFFSET UNION ALL "
     "DISTINCT AS AND OR NOT IN IS NULL TRUE FALSE CASE WHEN THEN ELSE END BETWEEN LIKE ILIKE ASC DESC NULLS FIRST "
-    "LAST OVER PARTITION ROWS RANGE UNBOUNDED PRECEDING FOLLOWING CURRENT ROW FILTER SET VALUES INTO WITH RECURSIVE "
-    "CAST COALESCE NULLIF COUNT SUM AVG MIN MAX ABS ROUND LOG LN EXP SQRT POWER LAG LEAD UNNEST TIMEZONE DATE DOUBLE "
-    "FLOAT INT INTEGER BIGINT VARCHAR TEXT BOOLEAN TIMESTAMP TIMESTAMPTZ DECIMAL NUMERIC INTERVAL AT TIME ZONE QUALIFY "
-    "WINDOW EXCEPT INTERSECT FETCH NEXT ONLY EXISTS ANY SOME LATERAL NATURAL SEMI ANTI MATERIALIZED".split()
+    "LAST OVER PARTITION ROWS RANGE GROUPS TIES NO OTHERS EXCLUDE RESPECT IGNORE UNBOUNDED PRECEDING FOLLOWING CURRENT "
+    "ROW FILTER SET VALUES INTO WITH RECURSIVE CAST COALESCE NULLIF COUNT SUM AVG MIN MAX ABS ROUND LOG LN EXP SQRT "
+    "POWER LAG LEAD UNNEST TIMEZONE DATE DOUBLE FLOAT INT INTEGER BIGINT VARCHAR TEXT BOOLEAN TIMESTAMP TIMESTAMPTZ "
+    "DECIMAL NUMERIC INTERVAL AT TIME ZONE QUALIFY WINDOW EXCEPT INTERSECT FETCH NEXT ONLY EXISTS ANY SOME LATERAL "
+    "NATURAL SEMI ANTI MATERIALIZED".split()
 )
 
 
@@ -362,7 +361,7 @@ _SQL_CTE_NAME_RE = re.compile(r'\s*"?([A-Za-z_][A-Za-z0-9_]*)"?')
 _SQL_CTE_AS_RE = re.compile(r"\s*AS\b(?:\s+(?:NOT\s+)?MATERIALIZED\b)?\s*", re.I)
 _SQL_SUBQUERY_START_RE = re.compile(r"\s*(?:SELECT|WITH|TABLE|VALUES)\b", re.I)
 _SQL_TABLE_STMT_RE = re.compile(
-    r'^\s*TABLE\s+(?:"?([A-Za-z_][A-Za-z0-9_]*)"?\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?(?:\s+(.*))?$',
+    r'^\s*TABLE\s+(?:(?:"?([A-Za-z_][A-Za-z0-9_]*)"?\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?(?:\s+(.*))?$',
     re.I | re.S,
 )
 _SQL_TABLE_TAIL_RE = re.compile(r"^(?:ORDER\s+BY|LIMIT|OFFSET|FETCH)\b", re.I)
@@ -383,10 +382,25 @@ _SQL_SCOPE_TOKEN = re.compile(
     r'"(?:""|[^"])*"|[(),]|\b(?:SELECT|FROM|JOIN|ON|USING|WHERE|GROUP|HAVING|ORDER|LIMIT|OFFSET|'
     r'QUALIFY|WINDOW|UNION|EXCEPT|INTERSECT|FETCH)\b', re.I,
 )
-_CTE_PROJECTION_RE = re.compile(
-    r"\bSELECT\s+(.*?)(?:\b(?:FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|"
-    r"QUALIFY|WINDOW|UNION|EXCEPT|INTERSECT|FETCH)\b|$)",
-    re.I | re.S,
+_BY_PREFIX_RE = re.compile(r"\s*BY\b", re.I)
+_OVER_WIN_RE = re.compile(r'\bOVER\s+(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))(?!\s*\()', re.I)
+_OVER_WIN_INHERIT_RE = re.compile(r'\bOVER\s*\(\s*(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))(?=\s|\))', re.I)
+_STAR_HEAD_RE = re.compile(r'^(?:((?:"?[A-Za-z_][A-Za-z0-9_]*"?\.){1,3}))?\*(?:\s+(.*))?$', re.S)
+_EXCLUDE_COL_RE = re.compile(r'(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)){0,3}')
+_EXPLICIT_ALIAS_Q_RE = re.compile(r'\s+AS\s+(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))\s*$', re.I)
+_WINDOW_DEF_RE = re.compile(r'^(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))\s+AS\s*\(', re.I)
+_WINDOW_BASE_RE = re.compile(r'^(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))(?=\s|$)')
+_LAMBDA_FUNCTIONS = frozenset({
+    "apply", "array_apply", "array_filter", "array_reduce", "array_transform",
+    "filter", "list_apply", "list_filter", "list_reduce", "list_transform", "reduce",
+})
+_CALL_OPEN_RE = re.compile(r'"(?:""|[^"])*"|\b([A-Za-z_][A-Za-z0-9_]*)\s*\(')
+_SQL_ARROW_TOKEN = re.compile(r'"(?:""|[^"])*"|[()]|->>?')
+_LAMBDA_KW_RE = re.compile(r"^LAMBDA\s+([^:]+?)\s*:(?!:)(.+)$", re.I | re.S)
+_LAMBDA_CHAIN_RE = re.compile(
+    r'(?<![A-Za-z0-9_"])(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))'
+    r'(?:\s*\.\s*(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*))*'
+    r'(?![A-Za-z0-9_"])(?!\s*(?:\(|\.))'
 )
 _CTE_NON_IDENT_KW = _SQL_KW - {"DATE"}
 
@@ -434,7 +448,7 @@ _SQL_COMMA_TOKEN = re.compile(r'"(?:""|[^"])*"|[(),]')
 
 def _is_bare_table_name(sql: str) -> bool:
     m = _BARE_TABLE_NAME_RE.fullmatch(sql)
-    return bool(m) and (m[1] is not None or m[2].upper() not in _SQL_KW)
+    return bool(m) and (m[1] is not None or m[2] is not None or m[3].upper() not in _SQL_KW)
 
 
 def _split_top_level_commas(text: str) -> list[str] | None:
@@ -670,41 +684,259 @@ def _source_fields(src: _Projection | list[str] | set[str] | frozenset[str]) -> 
     return src.known_columns() if isinstance(src, _Projection) else frozenset(src)
 
 
-def _cte_output_columns(
-    query: str, sources: dict[str, _Projection | frozenset[str]], aliases: dict[str, str],
-) -> _Projection | None:
-    projection = _CTE_PROJECTION_RE.search(query)
-    if not projection:
+def _split_select_clauses(flat_query: str) -> dict[str, list[str]]:
+    clauses: dict[str, list[str]] = defaultdict(list)
+    depth, cur_key, cur_start = 0, None, 0
+    for match in _SQL_SCOPE_TOKEN.finditer(flat_query):
+        tok = match[0]
+        if tok in "()":
+            depth += 1 if tok == "(" else -1
+        elif depth == 0 and tok != "," and not tok.startswith('"'):
+            upper = tok.upper()
+            if upper in ("ON", "USING"):
+                continue
+            if upper in ("LIMIT", "OFFSET", "FETCH", "UNION", "EXCEPT", "INTERSECT"):
+                if cur_key is not None:
+                    clauses[cur_key].append(flat_query[cur_start:match.start()].strip()); cur_key = None
+                break
+            by_m = _BY_PREFIX_RE.match(flat_query, match.end()) if upper in ("GROUP", "ORDER") else None
+            if upper in ("GROUP", "ORDER") and not by_m:
+                continue
+            if cur_key is not None:
+                clauses[cur_key].append(flat_query[cur_start:match.start()].strip())
+            cur_key, cur_start = upper, (by_m.end() if by_m else match.end())
+    if cur_key is not None:
+        clauses[cur_key].append(flat_query[cur_start:].strip())
+    return clauses
+
+
+def _strip_distinct_prefix(select_clause: str) -> tuple[str, str] | None:
+    s = select_clause.strip()
+    if not (m := re.match(r"^(?:ALL|DISTINCT)\b\s*", s, re.I)):
+        return "", s
+    rest = s[m.end():]
+    if m[0].strip().upper() == "DISTINCT" and (m_on := re.match(r"^ON\s*\(", rest, re.I)):
+        return None if (end := _find_matching_paren(rest, m_on.end() - 1)) is None else (rest[m_on.end():end].strip(), rest[end + 1:].strip())
+    return "", rest
+
+
+def _parse_exclude_col(raw: str) -> tuple[str | None, str] | None:
+    parts = [p.strip() for p in raw.strip().split(".")]
+    if not 1 <= len(parts) <= 4:
         return None
-    slots: list[str | None | _UnorderedSpan] = []
-    items = re.sub(r"^DISTINCT\s+", "", projection[1], flags=re.I)
-    split_items = _split_top_level_commas(items)
+    idents: list[str] = []
+    for p in parts:
+        quoted = len(p) >= 2 and p[0] == '"' and p[-1] == '"'
+        ident = p[1:-1] if quoted else p
+        if not _IDENT_RE.fullmatch(ident) or (not quoted and ident.upper() in _CTE_NON_IDENT_KW):
+            return None
+        idents.append(ident)
+    return (".".join(idents[:-1]) if len(idents) > 1 else None), idents[-1]
+
+
+def _parse_star_modifiers(item: str) -> tuple[str | None, tuple[tuple[str | None, str], ...], tuple[tuple[str, str], ...], bool] | None:
+    if not (m := _STAR_HEAD_RE.match(item.strip())):
+        return None
+    qual, tail = (m[1][:-1] if m[1] else None), (m[2] or "").strip()
+    if not tail:
+        return qual, (), (), True
+    pos, n, excluded, replacements = 0, len(tail), [], []
+    if m_ex := re.match(r"EXCLUDE\b\s*", tail, re.I):
+        pos = m_ex.end()
+        if pos < n and tail[pos] == "(":
+            if (end := _find_matching_paren(tail, pos)) is None or not (raw := _split_top_level_commas(tail[pos + 1 : end])) or any(not c for c in raw):
+                return qual, (), (), False
+            raw_cols, pos = raw, end + 1
+        elif m_col := _EXCLUDE_COL_RE.match(tail, pos):
+            raw_cols, pos = [m_col[0]], m_col.end()
+        else:
+            return qual, (), (), False
+        for rc in raw_cols:
+            if (parsed := _parse_exclude_col(rc)) is None:
+                return qual, (), (), False
+            excluded.append(parsed)
+        if len({(q.lower() if q else None, c.lower()) for q, c in excluded}) != len(excluded):
+            return qual, (), (), False
+        pos = n - len(tail[pos:].lstrip())
+    if m_rep := re.match(r"REPLACE\b\s*", tail[pos:], re.I):
+        pos += m_rep.end()
+        if pos < n and tail[pos] == "(":
+            if (end := _find_matching_paren(tail, pos)) is None:
+                return qual, (), (), False
+            entries, pos = _split_top_level_commas(tail[pos + 1 : end]), end + 1
+        else:
+            entries, pos = [tail[pos:].strip()], n
+        if not entries or any(not e for e in entries):
+            return qual, (), (), False
+        for entry in entries:
+            if not (m_as := _EXPLICIT_ALIAS_Q_RE.search(entry)) or not (ep := entry[:m_as.start()].strip()):
+                return qual, (), (), False
+            target_col = m_as[1] or m_as[2]
+            if m_as[1] is None and target_col.upper() in _CTE_NON_IDENT_KW:
+                return qual, (), (), False
+            replacements.append((ep, target_col))
+        if len({c.lower() for _, c in replacements}) != len(replacements):
+            return qual, (), (), False
+        pos = n - len(tail[pos:].lstrip())
+    return (qual, tuple(excluded), tuple(replacements), True) if pos == n and (excluded or replacements) else (qual, (), (), False)
+
+
+def _resolve_star_source(qual: str | None, sources: dict[str, _Projection | frozenset[str]], aliases: dict[str, str], table_by_lower: dict[str, str]) -> str | None:
+    if qual is None:
+        return next(iter(sources)) if len(sources) == 1 else None
+    parts = [p.strip('"').lower() for p in qual.split(".")]
+    tgt = aliases.get(parts[0]) if len(parts) == 1 else (table_by_lower.get(qualify_table_name(f"{parts[-2]}.{parts[-1]}").lower()) if len(parts) in (2, 3) else None)
+    return tgt if tgt in sources else None
+
+
+def _project_star(
+    qual: str | None,
+    excluded: tuple[tuple[str | None, str], ...],
+    sources: dict[str, _Projection | frozenset[str]],
+    aliases: dict[str, str],
+    table_by_lower: dict[str, str],
+    table_refs: list[str] | None = None,
+    join_merges: dict[str, int] | None = None,
+) -> list[str | None | _UnorderedSpan] | None:
+    def _proj_one(src_name: str) -> list[str | None | _UnorderedSpan]:
+        ex = {ec.lower() for eq, ec in excluded if eq is None or _resolve_star_source(eq, sources, aliases, table_by_lower) == src_name}
+        cols = sources[src_name]
+        if not isinstance(cols, _Projection):
+            lowered = frozenset(c.lower() for c in cols) - ex
+            return [_UnorderedSpan(len(lowered), lowered)] if lowered else []
+        out: list[str | None | _UnorderedSpan] = []
+        for s in cols.slots:
+            if isinstance(s, _UnorderedSpan):
+                if (w := s.width - len(s.candidates & ex)) > 0:
+                    out.append(_UnorderedSpan(w, s.candidates - ex))
+            elif s is None or s.lower() not in ex:
+                out.append(s)
+        return out
+
+    if qual is not None:
+        return None if (source := _resolve_star_source(qual, sources, aliases, table_by_lower)) is None else _proj_one(source)
+    refs = table_refs if table_refs is not None else list(sources)
+    if not refs or any(t not in sources for t in refs):
+        return None
+    if len(refs) == 1:
+        return _proj_one(refs[0])
+    per_tbl = [_proj_one(t) for t in refs]
+    all_slots = [s for slots in per_tbl for s in slots]
+    unnamed = [None for s in all_slots if s is None]
+    total_w = sum(s.width if isinstance(s, _UnorderedSpan) else 1 for s in all_slots if s is not None)
+    for mcol, mcnt in (join_merges or {}).items():
+        occ = sum(any(mcol in (s.candidates if isinstance(s, _UnorderedSpan) else ((s.lower(),) if s is not None else ())) for s in slots) for slots in per_tbl)
+        if occ > 1:
+            total_w -= min(mcnt, occ - 1)
+    cands = frozenset(c for s in all_slots for c in (s.candidates if isinstance(s, _UnorderedSpan) else ((s.lower(),) if s is not None else ())))
+    return [*unnamed, *([_UnorderedSpan(total_w, cands)] if total_w > 0 else [])]
+
+
+def _parse_window_clauses(window_slices: list[str]) -> tuple[dict[str, str], bool]:
+    raw_defs, seen, windows, bases = [], set(), {}, {}
+    for w_slice in window_slices:
+        if not (defs := _split_top_level_commas(w_slice)) or any(not d for d in defs):
+            return {}, False
+        for d in defs:
+            if not (m := _WINDOW_DEF_RE.match(d)):
+                return {}, False
+            wn = (m[1] or m[2]).lower()
+            if (m[1] is None and wn.upper() in _SQL_KW) or wn in seen or (end := _find_matching_paren(d, m.end() - 1)) is None or d[end + 1:].strip():
+                return {}, False
+            seen.add(wn); raw_defs.append((wn, d[m.end():end].strip()))
+    for wn, body in raw_defs:
+        if (mb := _WINDOW_BASE_RE.match(body)) and (mb[1] is not None or mb[2].upper() not in _SQL_KW):
+            if (base := (mb[1] or mb[2]).lower()) not in seen or base == wn:
+                return {}, False
+            bases[wn], windows[wn] = base, body[mb.end():].strip()
+        else:
+            windows[wn] = body
+    for wn in bases:
+        cur, vis = wn, {wn}
+        while (cur := bases.get(cur, "")) != "":
+            if cur in vis:
+                return {}, False
+            vis.add(cur)
+    return windows, True
+
+
+def _strip_duckdb_lambdas(sql: str) -> str:
+    if "->" not in sql and "lambda" not in sql.lower():
+        return sql
+
+    def _parse_params(raw: str) -> tuple[str, ...] | None:
+        s = raw.strip()
+        s = s[1:-1].strip() if s.startswith("(") and s.endswith(")") and _find_matching_paren(s, 0) == len(s) - 1 else s
+        out: list[str] = []
+        for raw_p in s.split(","):
+            p = raw_p.strip()
+            quoted = len(p) >= 2 and p[0] == '"' and p[-1] == '"'
+            ident = p[1:-1] if quoted else p
+            if not _IDENT_RE.fullmatch(ident) or (not quoted and ident.upper() in _SQL_KW):
+                return None
+            out.append(ident)
+        return tuple(out) if out else None
+
+    def _replace(body: str, params: tuple[str, ...]) -> str:
+        pset = {p.lower() for p in params}
+        return _LAMBDA_CHAIN_RE.sub(
+            lambda m: "NULL" if (tok := (m[1] or m[2]).lower()) in pset and (m[1] is not None or tok.upper() not in _SQL_KW) else m[0],
+            body,
+        )
+
+    def _strip_arg(arg: str, *, allow_arrow: bool) -> str:
+        if not (s := _unwrap_sql_parens(arg)):
+            return arg
+        if (m := _LAMBDA_KW_RE.match(s)) and (params := _parse_params(m[1])):
+            return f"({_replace(_strip_duckdb_lambdas(m[2].strip()), params)})"
+        if allow_arrow:
+            depth = 0
+            for tm in _SQL_ARROW_TOKEN.finditer(s):
+                if tm[0] in "()":
+                    depth += 1 if tm[0] == "(" else -1
+                elif tm[0] == "->" and depth == 0:
+                    return f"({_replace(_strip_duckdb_lambdas(rhs), params)})" if (params := _parse_params(s[:tm.start()])) and (rhs := s[tm.end():].strip()) else _strip_duckdb_lambdas(arg)
+        return _strip_duckdb_lambdas(arg)
+
+    parts, pos, n = [], 0, len(sql)
+    while pos < n:
+        if (m := _CALL_OPEN_RE.search(sql, pos)) is None:
+            parts.append(sql[pos:]); break
+        parts.append(sql[pos:m.start()])
+        if m[1] is None:
+            parts.append(m[0]); pos = m.end(); continue
+        open_idx = m.end() - 1
+        if (close_idx := _find_matching_paren(sql, open_idx)) is None:
+            parts.append(sql[m.start():]); break
+        args = _split_top_level_commas(sql[open_idx + 1 : close_idx])
+        is_lam = m[1].lower() in _LAMBDA_FUNCTIONS
+        parts.append(sql[m.start() : close_idx + 1] if args is None else f"{sql[m.start() : open_idx + 1]}{', '.join(_strip_arg(a, allow_arrow=(is_lam and idx >= 1)) for idx, a in enumerate(args))})")
+        pos = close_idx + 1
+    return "".join(parts)
+
+
+def _cte_output_columns(
+    query: str, sources: dict[str, _Projection | frozenset[str]], aliases: dict[str, str], table_by_lower: dict[str, str],
+    table_refs: list[str] | None = None, join_merges: dict[str, int] | None = None,
+) -> _Projection | None:
+    select_clauses = _split_select_clauses(query).get("SELECT")
+    if not select_clauses or (stripped := _strip_distinct_prefix(select_clauses[0])) is None:
+        return None
+    split_items = _split_top_level_commas(stripped[1])
     if split_items is None:
         return None
+    slots: list[str | None | _UnorderedSpan] = []
     for item in split_items:
         if not item.strip():
             return None
+        if (star := _parse_star_modifiers(item)) is not None:
+            if not star[3] or (projected := _project_star(star[0], star[1], sources, aliases, table_by_lower, table_refs, join_merges)) is None:
+                return None
+            slots.extend(projected)
+            continue
         expr, alias = _select_item(item)
         if alias:
             slots.append(alias)
-        elif _QUAL_STAR_RE.fullmatch(expr):
-            qualifier = expr[:-2].strip('"').lower()
-            source = aliases.get(qualifier)
-            if source not in sources:
-                return None
-            cols = sources[source]
-            if isinstance(cols, _Projection):
-                slots.extend(cols.slots)
-            elif lowered := frozenset(c.lower() for c in cols):
-                slots.append(_UnorderedSpan(len(lowered), lowered))
-        elif expr == "*":
-            if len(sources) != 1:
-                return None
-            cols = next(iter(sources.values()))
-            if isinstance(cols, _Projection):
-                slots.extend(cols.slots)
-            elif lowered := frozenset(c.lower() for c in cols):
-                slots.append(_UnorderedSpan(len(lowered), lowered))
         elif expr.endswith(".*") or re.match(r'^(?:"?[A-Za-z_]\w*"?\.)*\*\s', expr):
             return None
         elif _QUAL_COL_CHAIN_RE.fullmatch(expr) or (
@@ -718,15 +950,17 @@ def _cte_output_columns(
 
 def _parse_static_sql(
     cleaned: str, ctes: set[str],
-) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str], list[tuple[int, int]]]:
-    tables, table_refs, alias_map, schema_pairs, functions = [], [], {}, set(), []
+) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, str]], list[str], list[str], dict[str, str], dict[str, str], list[tuple[int, int]], list[tuple[str | None, tuple[str, ...], tuple[tuple[str, str], ...], bool]], bool]:
+    tables, table_refs, alias_map, schema_pairs, catalog_triples, functions = [], [], {}, set(), set(), []
     table_by_lower: dict[str, str] = {}
     natural_pairs: list[tuple[int, int]] = []
     prev_end, prev_ref_idx = 0, -1
     for match in _TABLE_REF_RE.finditer(cleaned):
-        schema, rel, paren, alias = match.groups()
+        catalog, schema, rel, paren, alias = match.groups()
         if paren:
-            if schema:
+            if catalog and schema:
+                catalog_triples.add((catalog.lower(), schema.lower(), rel.lower()))
+            elif schema:
                 schema_pairs.add((schema.lower(), rel.lower()))
             functions.append(rel.lower())
             prev_end, prev_ref_idx = match.end(), -1
@@ -735,8 +969,11 @@ def _parse_static_sql(
             prev_end, prev_ref_idx = match.end(), -1
             continue
         # CTE names stay unqualified so main.t and a shadowing t cannot collide.
-        qt = rel.lower() if not schema and rel.lower() in ctes else qualify_table_name(f"{schema}.{rel}" if schema else rel)
-        if schema:
+        qt = rel.lower() if not catalog and not schema and rel.lower() in ctes else qualify_table_name(f"{schema}.{rel}" if schema else rel)
+        if catalog and schema:
+            catalog_triples.add((catalog.lower(), schema.lower(), rel.lower()))
+            schema_pairs.add((schema.lower(), rel.lower()))
+        elif schema:
             schema_pairs.add((schema.lower(), rel.lower()))
         curr_idx = len(table_refs)
         if (
@@ -756,7 +993,7 @@ def _parse_static_sql(
     cols: dict[str, list[str]] = defaultdict(list)
     ext_cols: list[tuple[str, str]] = []
     for match in _QUAL_COL_CHAIN_RE.finditer(cleaned):
-        if _OPEN_PAREN_RE.match(cleaned, match.end()):
+        if _OPEN_PAREN_RE.match(cleaned, match.end()) or cleaned.startswith(".*", match.end()):
             continue
         parts = [p.strip('"') for p in match[0].split(".")]
         p0, p1 = parts[0], parts[1]
@@ -770,38 +1007,68 @@ def _parse_static_sql(
                 ext_cols.append((p0.lower(), p1))
         else:
             p2 = parts[2]
-            resolved_qt = table_by_lower.get(qualify_table_name(f"{p0}.{p1}").lower())
-            if (p0.lower(), p1.lower()) in schema_pairs and resolved_qt is not None:
-                if p2 not in cols[resolved_qt]:
-                    cols[resolved_qt].append(p2)
-            elif (tgt := alias_map.get(p0.lower())) is not None:
-                if p1 not in cols[tgt]:
-                    cols[tgt].append(p1)
-            elif resolved_qt is not None:
-                if p2 not in cols[resolved_qt]:
-                    cols[resolved_qt].append(p2)
-            elif (p0.lower(), p1) not in ext_cols:
-                ext_cols.append((p0.lower(), p1))
-    bare_cols, sel_aliases = [], set()
-    for clause in _SELECT_SLICE_RE.findall(cleaned):
+            if len(parts) == 3 and (p0.lower(), p1.lower(), p2.lower()) in catalog_triples:
+                continue
+            sch_qt = table_by_lower.get(qualify_table_name(f"{p0}.{p1}").lower())
+            cat_qt = table_by_lower.get(qualify_table_name(f"{p1}.{p2}").lower()) if len(parts) >= 4 else None
+            if len(parts) >= 4 and (p0.lower(), p1.lower(), p2.lower()) in catalog_triples and cat_qt is not None:
+                tgt, col_name = cat_qt, parts[3]
+            elif (p0.lower(), p1.lower()) in schema_pairs and sch_qt is not None:
+                tgt, col_name = sch_qt, p2
+            elif (tgt_a := alias_map.get(p0.lower())) is not None:
+                tgt, col_name = tgt_a, p1
+            elif sch_qt is not None:
+                tgt, col_name = sch_qt, p2
+            elif cat_qt is not None:
+                tgt, col_name = cat_qt, parts[3]
+            else:
+                if (p0.lower(), p1) not in ext_cols:
+                    ext_cols.append((p0.lower(), p1))
+                continue
+            if col_name not in cols[tgt]:
+                cols[tgt].append(col_name)
+    clauses = _split_select_clauses(cleaned)
+    windows, win_ok = _parse_window_clauses(clauses.get("WINDOW", []))
+    if not win_ok:
+        return tables, table_refs, dict(cols), ext_cols, [], functions, alias_map, table_by_lower, natural_pairs, [], False
+    window_names, bare_cols, sel_aliases, star_items = frozenset(windows), [], set(), []
+
+    def _collect_bare(text: str, excluded_names: set[str], *, allow_bare_date: bool = False) -> None:
+        if window_names:
+            text = _OVER_WIN_INHERIT_RE.sub(lambda m: "OVER (" if (m[1] or m[2]).lower() in window_names else m[0], _OVER_WIN_RE.sub(lambda m: "OVER " if (m[1] or m[2]).lower() in window_names else m[0], text))
+        stripped = _QUAL_COL_CHAIN_RE.sub(" ", _QUAL_STAR_RE.sub(" ", text)).strip()
+        if stripped and stripped != "*":
+            bare_cols.extend(
+                t for t in _IDENT_RE.findall(stripped)
+                if (t.upper() not in _SQL_KW or (allow_bare_date and stripped.strip('"').upper() == "DATE"))
+                and t.lower() not in excluded_names and t.lower() not in alias_map and t not in bare_cols
+            )
+
+    for sel_clause in clauses.get("SELECT", []):
+        if (stripped_distinct := _strip_distinct_prefix(sel_clause)) is None:
+            return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
         clause_aliases: set[str] = set()
-        for item in (_split_top_level_commas(clause) or []):
+        if stripped_distinct[0]:
+            _collect_bare(stripped_distinct[0], clause_aliases)
+        for item in (_split_top_level_commas(stripped_distinct[1]) or []):
+            if (star := _parse_star_modifiers(item)) is not None:
+                star_items.append(star)
+                if not star[3]:
+                    return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, False
+                for rep_expr, _ in star[2]:
+                    _collect_bare(rep_expr, clause_aliases)
+                continue
             expr, item_alias = _select_item(item)
-            stripped = _QUAL_COL_CHAIN_RE.sub(" ", _QUAL_STAR_RE.sub(" ", expr)).strip()
-            if stripped and stripped != "*":
-                bare_cols.extend(
-                    t for t in _IDENT_RE.findall(stripped)
-                    if (t.upper() not in _SQL_KW or stripped.strip('"').upper() == "DATE")
-                    and t.lower() not in clause_aliases
-                    and t.lower() not in alias_map
-                    and t not in bare_cols
-                )
+            _collect_bare(expr, clause_aliases, allow_bare_date=True)
             if item_alias is not None:
                 clause_aliases.add(item_alias)
         sel_aliases.update(clause_aliases)
-    for tail in _CLAUSE_TAIL_RE.findall(cleaned):
-        bare_cols.extend(t for t in _IDENT_RE.findall(_QUAL_COL_CHAIN_RE.sub(" ", tail)) if t.upper() not in _SQL_KW and t.lower() not in sel_aliases and t.lower() not in alias_map and t not in bare_cols)
-    return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map, natural_pairs
+    for key in ("WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER"):
+        for tail in clauses.get(key, []):
+            _collect_bare(tail, sel_aliases)
+    for win_body in windows.values():
+        _collect_bare(win_body, sel_aliases)
+    return tables, table_refs, dict(cols), ext_cols, bare_cols, functions, alias_map, table_by_lower, natural_pairs, star_items, True
 
 
 _METHOD = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -925,26 +1192,62 @@ class _CallableBinding:
     method_attr: str | None = None
 
 
-def _is_connection(expr: ast.AST, aliases: set[str]) -> bool:
+_CONN_ATTRS = frozenset({"connection", "db_connection", "db", "conn"})
+
+
+def _is_connection(
+    expr: ast.AST, aliases: set[str], self_conn_attrs: set[str] | frozenset[str] = frozenset(), consts: dict[str, Any] | None = None,
+) -> bool:
+    while isinstance(expr, ast.NamedExpr):
+        expr = expr.value
     if isinstance(expr, ast.Name):
         return expr.id in aliases
-    return (isinstance(expr, ast.Attribute) and expr.attr in {"connection", "db_connection", "db", "conn"}
-            and isinstance(expr.value, ast.Name) and expr.value.id == "self")
+    allowed = _CONN_ATTRS | self_conn_attrs
+    if isinstance(expr, ast.Attribute):
+        return expr.attr in allowed and isinstance(expr.value, ast.Name) and expr.value.id == "self"
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "getattr" and len(expr.args) >= 2 and isinstance(expr.args[0], ast.Name) and expr.args[0].id == "self":
+        return (attr := _const_str(expr.args[1], consts or {})) is not None and attr in allowed
+    return False
 
 
-def _contains_connection(expr: ast.AST, connections: set[str], conn_derived: set[str]) -> bool:
-    if _is_connection(expr, connections) or (isinstance(expr, ast.Name) and expr.id in conn_derived):
-        return True
-    if isinstance(expr, (ast.Attribute, ast.Subscript, ast.Starred)):
-        return _contains_connection(expr.value, connections, conn_derived)
-    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-        return any(_contains_connection(e, connections, conn_derived) for e in expr.elts)
-    if isinstance(expr, ast.Dict):
-        return any(_contains_connection(v, connections, conn_derived) for v in expr.values)
-    return isinstance(expr, ast.IfExp) and (
-        _contains_connection(expr.body, connections, conn_derived)
-        or _contains_connection(expr.orelse, connections, conn_derived)
-    )
+def _contains_connection(
+    expr: ast.AST, connections: set[str], conn_derived: set[str],
+    self_conn_attrs: set[str] | frozenset[str] = frozenset(), self_conn_derived: set[str] | frozenset[str] = frozenset(),
+    consts: dict[str, Any] | None = None,
+) -> bool:
+    def rec(node: ast.AST | None, shadowed: frozenset[str] = frozenset()) -> bool:
+        if node is None:
+            return False
+        if isinstance(node, ast.Name):
+            return node.id not in shadowed and (node.id in connections or node.id in conn_derived)
+        if ("self" not in shadowed and _is_connection(node, connections - shadowed, self_conn_attrs, consts)) or (
+            "self" not in shadowed and isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self" and node.attr in self_conn_derived
+        ):
+            return True
+        if isinstance(node, (ast.Attribute, ast.Subscript, ast.Starred, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+            return rec(node.value, shadowed)
+        if isinstance(node, (ast.BoolOp, ast.List, ast.Tuple, ast.Set)):
+            return any(rec(x, shadowed) for x in (node.values if isinstance(node, ast.BoolOp) else node.elts))
+        if isinstance(node, (ast.IfExp, ast.BinOp)):
+            return rec(node.body if isinstance(node, ast.IfExp) else node.left, shadowed) or rec(node.orelse if isinstance(node, ast.IfExp) else node.right, shadowed)
+        if isinstance(node, ast.Dict):
+            return any(rec(x, shadowed) for x in (*node.values, *node.keys))
+        if isinstance(node, (ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            cur_sh = shadowed
+            for g in node.generators:
+                if rec(g.iter, cur_sh):
+                    return True
+                cur_sh = cur_sh | frozenset(_iter_assigned_names(g.target))
+            roots = (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)
+            return any(rec(x, cur_sh) for x in roots)
+        if isinstance(node, ast.Lambda):
+            if any(rec(d, shadowed) for d in (*node.args.defaults, *node.args.kw_defaults)):
+                return True
+            lparams = frozenset(a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg) if a)
+            return rec(node.body, shadowed | lparams)
+        return False
+
+    return rec(expr)
 
 
 def _iter_assigned_names(target: ast.AST) -> list[str]:
@@ -953,6 +1256,16 @@ def _iter_assigned_names(target: ast.AST) -> list[str]:
     if isinstance(target, (ast.Tuple, ast.List)):
         return [n for elt in target.elts for n in _iter_assigned_names(elt)]
     return _iter_assigned_names(target.value) if isinstance(target, ast.Starred) else []
+
+
+def _iter_match_names(pattern: ast.AST) -> list[str]:
+    names = [n for attr in ("name", "rest") if isinstance(n := getattr(pattern, attr, None), str)]
+    if (sub := getattr(pattern, "pattern", None)) is not None:
+        names.extend(_iter_match_names(sub))
+    for attr in ("patterns", "kwd_patterns"):
+        for sub in getattr(pattern, attr, ()):
+            names.extend(_iter_match_names(sub))
+    return names
 
 
 class _FactorFileAuditor:
@@ -1284,12 +1597,12 @@ class _FactorFileAuditor:
             m_tbl = _SQL_TABLE_STMT_RE.match(main_query)
             if not m_tbl:
                 return None, None, False
-            schema, rel, rest = m_tbl[1], m_tbl[2], (m_tbl[3] or "").strip()
-            if schema is None and rel.upper() in _SQL_KW and rel.lower() not in ctes:
+            catalog, schema, rel, rest = m_tbl[1], m_tbl[2], m_tbl[3], (m_tbl[4] or "").strip()
+            if catalog is None and schema is None and rel.upper() in _SQL_KW and rel.lower() not in ctes:
                 return None, None, False
             if rest and not _SQL_TABLE_TAIL_RE.match(rest):
                 return None, None, False
-            table_ref = f"{schema}.{rel}" if schema else rel
+            table_ref = ".".join(p for p in (catalog, schema, rel) if p)
             main_query = f"SELECT * FROM {table_ref}" + (f" {rest}" if rest else "")
         elif _SQL_VALUES_HEAD_RE.match(main_query):
             return self._audit_values_block(
@@ -1384,15 +1697,21 @@ class _FactorFileAuditor:
                 else:
                     if not tok.startswith('"'):
                         upper = tok.upper()
-                        clause = "FROM" if upper in ("FROM", "JOIN") else upper
+                        if upper in ("FROM", "JOIN"):
+                            clause = "FROM"
+                        elif not (upper == "ON" and clause == "SELECT"):
+                            clause = upper
                     parts.append(tok)
             return "".join(parts)
 
         flat_query = _rewrite_body(main_query, allow_from_subq=True)
         if flat_query is None:
             return None, None, False
+        flat_query = _strip_duckdb_lambdas(flat_query)
 
-        tables, table_refs, cols, ext_cols, bare, functions, aliases, natural_pairs = _parse_static_sql(flat_query, set(ctes))
+        tables, table_refs, cols, ext_cols, bare, functions, aliases, table_by_lower, natural_pairs, star_items, parse_ok = _parse_static_sql(flat_query, set(ctes))
+        if not parse_ok:
+            return None, None, False
         for fn in functions:
             if fn in _FILE_FUNCTIONS:
                 self._dyn(line, f"external_file_io: {fn}()")
@@ -1419,6 +1738,47 @@ class _FactorFileAuditor:
                     self._check_table(table, col, line)
             else:
                 self._check_table(table, None, line)
+        for qual, excluded, replacements, star_ok in star_items:
+            if not star_ok:
+                return None, None, False
+            if not (excluded or replacements):
+                continue
+            tgt = _resolve_star_source(qual, sources, aliases, table_by_lower) if qual is not None else (tables[0] if len(table_refs) == 1 and tables[0] in sources else None)
+            if tgt is not None:
+                ex_lower: set[str] = set()
+                for eq, ex_col in excluded:
+                    ex_tgt = _resolve_star_source(eq, sources, aliases, table_by_lower) if eq is not None else tgt
+                    if ex_tgt is None:
+                        self._dyn(line, f"unknown EXCLUDE qualifier {eq!r}")
+                    else:
+                        self._check_source_col(ex_tgt, ex_col, sources[ex_tgt], origins.get(ex_tgt), line)
+                        if ex_tgt == tgt:
+                            ex_lower.add(ex_col.lower())
+                for _, rc in replacements:
+                    if rc.lower() in ex_lower:
+                        self.missing_fields[tgt].add(rc); self._add(line, "missing_data", f"replaced column {tgt}.{rc} was excluded")
+                    else:
+                        self._check_source_col(tgt, rc, sources[tgt], origins.get(tgt), line)
+            elif qual is not None:
+                qp = [p.strip('"').lower() for p in qual.split(".")]
+                if not ((len(qp) == 1 and aliases.get(qp[0]) in tables) or (len(qp) >= 2 and table_by_lower.get(qualify_table_name(f"{qp[-2]}.{qp[-1]}").lower()) in tables)):
+                    self._dyn(line, f"unknown star qualifier {qual!r}")
+            elif len(table_refs) > 1 and len(sources) == len(tables):
+                all_fields = {f.lower() for src in sources.values() for f in _source_fields(src)}
+                ex_unqual = {ec.lower() for eq, ec in excluded if eq is None}
+                for eq, col in excluded:
+                    if eq is not None:
+                        if (ex_tgt := _resolve_star_source(eq, sources, aliases, table_by_lower)) is None:
+                            self._dyn(line, f"unknown EXCLUDE qualifier {eq!r}")
+                        else:
+                            self._check_source_col(ex_tgt, col, sources[ex_tgt], origins.get(ex_tgt), line)
+                    elif col.lower() not in all_fields:
+                        self._dyn(line, f"unknown column {col!r} in EXCLUDE")
+                for _, col in replacements:
+                    if col.lower() not in all_fields or col.lower() in ex_unqual:
+                        self._dyn(line, f"unknown column {col!r} in REPLACE")
+            elif not table_refs:
+                return None, None, False
         for left_idx, right_idx in natural_pairs:
             left_tbl, right_tbl = table_refs[left_idx], table_refs[right_idx]
             if left_tbl in sources and right_tbl in sources:
@@ -1469,7 +1829,7 @@ class _FactorFileAuditor:
                 if not ok:
                     return None, None, False
 
-        outputs = _cte_output_columns(flat_query, sources, aliases) if need_outputs else None
+        outputs = _cte_output_columns(flat_query, sources, aliases, table_by_lower, table_refs, join_merges) if need_outputs else None
         origin = tables[0] if len(table_refs) == 1 and tables[0] in self.cap.tables else None
         return outputs, origin, True
 
@@ -1606,7 +1966,11 @@ class _FactorFileAuditor:
         else:
             self._dyn(line, f"dynamic column reference on .{attr}[..., ...]")
 
-    def _audit_body(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, base_c: dict[str, Any], base_d: set[str], base_m: set[str], data_aliases: set[str]) -> None:
+    def _audit_body(
+        self, fn: ast.FunctionDef | ast.AsyncFunctionDef, base_c: dict[str, Any], base_d: set[str], base_m: set[str], data_aliases: set[str],
+        *, init_state: tuple[set[str], dict[str, str], dict[str, _CallableBinding], set[str], set[str], set[str]] | None = None,
+        init_assigned: set[str] | frozenset[str] = frozenset(),
+    ) -> tuple[bool, set[str], set[str]]:
         consts, params, pos = dict(base_c), {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}, [*fn.args.posonlyargs, *fn.args.args]
         passthrough = frozenset(a.arg for a in (fn.args.vararg, fn.args.kwarg) if a is not None)
         for arg, dflt in (*zip(pos[len(pos) - len(fn.args.defaults) :], fn.args.defaults), *zip(fn.args.kwonlyargs, fn.args.kw_defaults)):
@@ -1615,7 +1979,7 @@ class _FactorFileAuditor:
         mutated = _find_mutated_names(fn.body)
         consts, dyn, masks = self._collect_bindings(fn.body, consts, base_d, base_m)
         tuple_bindings, dyn_tuples = _collect_tuple_bindings(fn.body, mutated)
-        aliases, assigned_cols, assigns = set(data_aliases), set(), [n for n in ast.walk(fn) if isinstance(n, ast.Assign)]
+        aliases, assigned_cols, assigns = set(data_aliases), set(init_assigned), [n for n in ast.walk(fn) if isinstance(n, ast.Assign)]
         while True:
             prev = len(aliases)
             for node in assigns:
@@ -1655,51 +2019,92 @@ class _FactorFileAuditor:
                     elif (seq := _str_seq(cs, consts)) is not None:
                         assigned_cols.update(seq)
 
-        connections = {"conn", "connection", "db", "db_connection"}
-        instances = {"self": self.owner.name, "cls": self.owner.name} if self.owner else {}
-        callables: dict[str, _CallableBinding] = {}
-        conn_derived: set[str] = set()
-        local = self.modules.bindings(self.path, fn.body)
+        connections, instances, callables, conn_derived, self_conn_attrs, self_conn_derived = (
+            (set(init_state[0]), dict(init_state[1]), dict(init_state[2]), set(init_state[3]), set(init_state[4]), set(init_state[5]))
+            if init_state is not None
+            else ({"conn", "connection", "db", "db_connection"}, ({"self": self.owner.name, "cls": self.owner.name} if self.owner else {}), {}, set(), set(), set())
+        )
+        returns_conn, local = False, self.modules.bindings(self.path, fn.body)
+        _sets = (connections, conn_derived, self_conn_attrs, self_conn_derived)
+
+        def _snap():
+            return (*(set(s) for s in _sets), dict(instances), dict(callables))
+
+        def _restore(st):
+            for dst, src in zip(_sets, st[:4]):
+                dst.clear(); dst.update(src)
+            instances.clear(); instances.update(st[4]); callables.clear(); callables.update(st[5])
+
+        def _merge(states):
+            for i, dst in enumerate(_sets):
+                dst.clear(); dst.update(*(s[i] for s in states))
+            instances.clear(); instances.update({k: v for k, v in states[0][4].items() if all(s[4].get(k) == v for s in states[1:])})
+            callables.clear(); callables.update({k: v for k, v in states[0][5].items() if all(s[5].get(k) == v for s in states[1:])})
 
         def _run_branches(blocks: list[list[ast.stmt]], *, include_pre: bool = False, isolate_assigned: bool = False) -> None:
             nonlocal assigned_cols
-            snap = (set(connections), dict(instances), dict(callables), set(conn_derived))
-            before_assigned = set(assigned_cols)
-            merged_assigned = set(before_assigned)
-            states = [snap] if include_pre else []
+            snap, before_assigned = _snap(), set(assigned_cols)
+            merged_assigned, states = set(before_assigned), ([snap] if include_pre else [])
             for blk in blocks:
                 if isolate_assigned:
                     assigned_cols = set(before_assigned)
-                connections.clear(); connections.update(snap[0])
-                instances.clear(); instances.update(snap[1])
-                callables.clear(); callables.update(snap[2])
-                conn_derived.clear(); conn_derived.update(snap[3])
-                _audit_stmts(blk)
-                merged_assigned.update(assigned_cols)
-                states.append((set(connections), dict(instances), dict(callables), set(conn_derived)))
+                _restore(snap); _audit_stmts(blk); merged_assigned.update(assigned_cols); states.append(_snap())
             if isolate_assigned:
                 assigned_cols = merged_assigned
-            connections.clear(); connections.update(*(s[0] for s in states))
-            conn_derived.clear(); conn_derived.update(*(s[3] for s in states))
-            instances.clear(); instances.update({k: v for k, v in states[0][1].items() if all(s[1].get(k) == v for s in states[1:])})
-            callables.clear(); callables.update({k: v for k, v in states[0][2].items() if all(s[2].get(k) == v for s in states[1:])})
+            _merge(states)
+
+        def _is_conn(expr: ast.AST) -> bool:
+            return _is_connection(expr, connections, self_conn_attrs, consts)
+
+        def _has_conn(expr: ast.AST) -> bool:
+            return _contains_connection(expr, connections, conn_derived, self_conn_attrs, self_conn_derived, consts)
 
         def _set_conn_derived(name: str, flag: bool) -> None:
             conn_derived.add(name) if flag else conn_derived.discard(name)
 
+        def _taint_target(target: ast.AST) -> None:
+            if isinstance(target, (ast.Tuple, ast.List, ast.Starred)):
+                for elt in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else (target.value,)):
+                    _taint_target(elt)
+                return
+            cur = target
+            while isinstance(cur, (ast.Subscript, ast.Attribute, ast.Call)):
+                if isinstance(cur, ast.Attribute) and isinstance(cur.value, ast.Name) and cur.value.id == "self":
+                    self_conn_derived.add(cur.attr); return
+                if isinstance(cur, ast.Call):
+                    if not (isinstance(cur.func, ast.Attribute) and cur.func.attr in ("get", "setdefault")):
+                        return
+                    cur = cur.func.value
+                else:
+                    cur = cur.value
+            if isinstance(cur, ast.Name) and cur.id != "self":
+                conn_derived.add(cur.id); callables.pop(cur.id, None)
+
         def _track_binding(target: ast.AST, value: ast.AST) -> None:
             if isinstance(target, ast.Subscript):
-                if _contains_connection(value, connections, conn_derived) and (root := _root_name(target.value)) is not None:
-                    conn_derived.add(root)
+                if _has_conn(value):
+                    _taint_target(target)
+                return
+            if isinstance(target, ast.Attribute):
+                if isinstance(target.value, ast.Name) and target.value.id == "self":
+                    if _is_conn(value):
+                        self_conn_attrs.add(target.attr); self_conn_derived.discard(target.attr)
+                    else:
+                        self_conn_attrs.discard(target.attr)
+                        self_conn_derived.add(target.attr) if _has_conn(value) else self_conn_derived.discard(target.attr)
+                elif _has_conn(value):
+                    _taint_target(target)
                 return
             if not isinstance(target, ast.Name):
-                has_conn = _contains_connection(value, connections, conn_derived)
+                has_conn = _has_conn(value)
                 for n in _iter_assigned_names(target):
                     connections.discard(n); instances.pop(n, None); callables.pop(n, None)
                     _set_conn_derived(n, has_conn)
+                if has_conn:
+                    _taint_target(target)
                 return
             name = target.id
-            is_conn = _is_connection(value, connections)
+            is_conn = _is_conn(value)
             connections.add(name) if is_conn else connections.discard(name)
             instances.pop(name, None)
             if isinstance(value, ast.Call) and isinstance(value.func, (ast.Name, ast.Attribute)):
@@ -1709,41 +2114,98 @@ class _FactorFileAuditor:
                 return
             if name in mutated:
                 callables.pop(name, None)
-                if _contains_connection(value, connections, conn_derived):
+                if _has_conn(value):
                     conn_derived.add(name)
                 return
-            if isinstance(value, ast.Attribute) and _is_connection(value.value, connections):
+            if isinstance(value, ast.Attribute) and _is_conn(value.value):
                 callables[name] = _CallableBinding(conn_attr=value.attr); conn_derived.add(name)
             elif isinstance(value, ast.Name) and value.id in callables:
                 callables[name] = callables[value.id]; _set_conn_derived(name, value.id in conn_derived)
             elif isinstance(value, ast.Name) and value.id not in connections and value.id not in aliases and value.id not in conn_derived:
                 callables[name] = _CallableBinding(target=value.id); conn_derived.discard(name)
-            elif isinstance(value, ast.Attribute) and isinstance(value.value, (ast.Name, ast.Attribute)) and not _contains_connection(value.value, connections, conn_derived):
+            elif isinstance(value, ast.Attribute) and isinstance(value.value, (ast.Name, ast.Attribute)) and not _has_conn(value.value):
                 key = ast.unparse(value.value)
                 callables[name] = _CallableBinding(target=f"{instances.get(key, key)}.{value.attr}", method_attr=value.attr if value.attr in _DATA_METHODS else None)
                 conn_derived.discard(name)
             else:
-                callables.pop(name, None); _set_conn_derived(name, _contains_connection(value, connections, conn_derived))
+                callables.pop(name, None); _set_conn_derived(name, _has_conn(value))
 
         def _call_has_conn(call_node: ast.Call) -> bool:
             pos_a, kw_a, _ = _resolve_call_args(call_node, consts)
             all_args = (*call_node.args, *(k.value for k in call_node.keywords), *pos_a, *kw_a.values())
-            return any(_contains_connection(a, connections, conn_derived) for a in all_args)
+            return any(_has_conn(a) for a in all_args)
+
+        def _restore_names(saved: dict[str, tuple[bool, bool, str | None, _CallableBinding | None]]) -> None:
+            for n, (in_c, in_d, inst, cb) in saved.items():
+                connections.add(n) if in_c else connections.discard(n)
+                _set_conn_derived(n, in_d)
+                instances.__setitem__(n, inst) if inst is not None else instances.pop(n, None)
+                callables.__setitem__(n, cb) if cb is not None else callables.pop(n, None)
 
         def _audit_expr(root: ast.AST) -> None:
-            for node in ast.walk(root):
+            def _walk(node: ast.AST, *, conditional: bool = False) -> None:
                 if (frags := _dyn_str_frags(node)) is not None and _SQL_HINT_RE.search(frags):
                     self._dyn(getattr(node, "lineno", 1), "dynamic SQL string construction")
-                if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-                    _audit_subscript_read(node)
+                if isinstance(node, ast.NamedExpr):
+                    _walk(node.value, conditional=conditional)
+                    if conditional:
+                        snap = _snap(); _track_binding(node.target, node.value); _merge([snap, _snap()])
+                    else:
+                        _track_binding(node.target, node.value)
+                    return
+                if isinstance(node, ast.BoolOp):
+                    for idx, val in enumerate(node.values):
+                        _walk(val, conditional=conditional or idx > 0)
+                    return
+                if isinstance(node, ast.IfExp):
+                    _walk(node.test, conditional=conditional)
+                    snap = _snap(); _walk(node.body, conditional=conditional); s_body = _snap()
+                    _restore(snap); _walk(node.orelse, conditional=conditional); s_else = _snap()
+                    _merge([snap, s_body, s_else] if conditional else [s_body, s_else])
+                    return
+                if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                    saved = {n: (n in connections, n in conn_derived, instances.get(n), callables.get(n)) for g in node.generators for n in _iter_assigned_names(g.target)}
+                    for idx, g in enumerate(node.generators):
+                        _walk(g.iter, conditional=conditional or idx > 0)
+                        _walk(g.target, conditional=True); _track_binding(g.target, g.iter)
+                        for cond in g.ifs:
+                            _walk(cond, conditional=True)
+                    for sub in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)):
+                        _walk(sub, conditional=True)
+                    _restore_names(saved)
+                    return
+                if isinstance(node, ast.Lambda):
+                    for d in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                        _walk(d, conditional=conditional)
+                    lpos = [*node.args.posonlyargs, *node.args.args]
+                    lparams = [a.arg for a in (*lpos, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg) if a]
+                    saved = {n: (n in connections, n in conn_derived, instances.get(n), callables.get(n)) for n in lparams}
+                    for n in lparams:
+                        connections.discard(n); conn_derived.discard(n); instances.pop(n, None); callables.pop(n, None)
+                    for arg, dflt in (*zip(lpos[len(lpos) - len(node.args.defaults) :], node.args.defaults), *zip(node.args.kwonlyargs, node.args.kw_defaults)):
+                        if dflt is not None and _has_conn(dflt):
+                            _track_binding(ast.Name(id=arg.arg, ctx=ast.Store()), dflt)
+                    _walk(node.body, conditional=True)
+                    _restore_names(saved)
+                    return
+                if isinstance(node, ast.Subscript):
+                    _walk(node.value, conditional=conditional); _walk(node.slice, conditional=conditional)
+                    if isinstance(node.ctx, ast.Load):
+                        _audit_subscript_read(node)
+                    return
                 if isinstance(node, ast.Call):
-                    if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and isinstance(node.func.value, ast.Name) and node.func.value.id in aliases and node.args:
-                        self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {node.func.value.id}.get(...)")
+                    _walk(node.func, conditional=conditional)
+                    for a in (*node.args, *(k.value for k in node.keywords)):
+                        _walk(a, conditional=conditional)
                     func = node.func
+                    while isinstance(func, ast.NamedExpr):
+                        func = func.value
+                    if isinstance(func, ast.Attribute) and func.attr == "get" and isinstance(func.value, ast.Name) and func.value.id in aliases and node.args:
+                        self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {func.value.id}.get(...)")
                     handled, skip_call, eff_name, b_attr, target = False, False, None, None, None
-                    if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2 and _is_connection(node.args[0], connections):
+                    if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2 and _is_conn(node.args[0]):
                         handled = _const_str(node.args[1], consts) in _SAFE_CONN_ATTRS
-                    elif isinstance(func, ast.Attribute) and _is_connection(func.value, connections):
+                    elif isinstance(func, ast.Attribute) and _is_conn(func.value):
                         if func.attr in _SQL_CALLS:
                             eff_name, handled = func.attr, True
                     elif isinstance(func, ast.Name) and func.id in callables:
@@ -1791,13 +2253,19 @@ class _FactorFileAuditor:
                             handled = True
 
                     if not handled:
-                        if _call_has_conn(node) or _contains_connection(func, connections, conn_derived):
+                        if _call_has_conn(node) or _has_conn(func):
                             self._dyn(node.lineno, f"unresolved callable with connection access: {target or ast.unparse(func)}")
                             skip_call = True
                     if not skip_call:
                         self._audit_call(node, consts, dyn, params, assigned_cols, passthrough, name_override=eff_name)
+                    return
+                for child in ast.iter_child_nodes(node):
+                    _walk(child, conditional=conditional)
+
+            _walk(root, conditional=False)
 
         def _audit_stmts(stmts: list[ast.stmt]) -> None:
+            nonlocal returns_conn
             for stmt in stmts:
                 if isinstance(stmt, ast.Assign):
                     _audit_expr(stmt.value)
@@ -1817,6 +2285,8 @@ class _FactorFileAuditor:
                     _audit_expr(stmt.target)
                     if isinstance(stmt.target, ast.Subscript):
                         _audit_subscript_read(stmt.target)
+                    if _has_conn(stmt.value):
+                        _taint_target(stmt.target)
                 elif isinstance(stmt, ast.If):
                     _audit_expr(stmt.test)
                     _run_branches([stmt.body, stmt.orelse], isolate_assigned=True)
@@ -1840,14 +2310,46 @@ class _FactorFileAuditor:
                     _audit_stmts(stmt.finalbody)
                 elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                     _audit_expr(stmt.subject)
+                    snap, subj_is_conn, subj_has_conn = _snap(), _is_conn(stmt.subject), _has_conn(stmt.subject)
+                    states = [snap]
                     for c in stmt.cases:
+                        _restore(snap)
+                        if hasattr(ast, "MatchAs") and isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None and c.pattern.name is not None and subj_is_conn:
+                            _track_binding(ast.Name(id=c.pattern.name, ctx=ast.Store()), stmt.subject)
+                        else:
+                            for mn in _iter_match_names(c.pattern):
+                                connections.discard(mn); instances.pop(mn, None); callables.pop(mn, None); _set_conn_derived(mn, subj_has_conn)
                         if c.guard is not None:
                             _audit_expr(c.guard)
-                    _run_branches([c.body for c in stmt.cases], include_pre=True)
+                        _audit_stmts(c.body)
+                        states.append(_snap())
+                    _merge(states)
+                elif isinstance(stmt, _METHOD):
+                    for expr in (*stmt.decorator_list, *stmt.args.defaults, *(d for d in stmt.args.kw_defaults if d is not None)):
+                        _audit_expr(expr)
+                    ipos = [*stmt.args.posonlyargs, *stmt.args.args]
+                    iparams = {a.arg for a in (*ipos, *stmt.args.kwonlyargs)} | {a.arg for a in (stmt.args.vararg, stmt.args.kwarg) if a}
+                    c_conn, c_der = connections - iparams, conn_derived - iparams
+                    for arg, dflt in (*zip(ipos[len(ipos) - len(stmt.args.defaults) :], stmt.args.defaults), *zip(stmt.args.kwonlyargs, stmt.args.kw_defaults)):
+                        if dflt is not None:
+                            (c_conn if _is_conn(dflt) else c_der).add(arg.arg) if (_is_conn(dflt) or _has_conn(dflt)) else None
+                    child_ret, child_sa, child_sd = self._audit_body(
+                        stmt, consts, dyn, masks, aliases - iparams,
+                        init_state=(c_conn, {k: v for k, v in instances.items() if k not in iparams}, {k: v for k, v in callables.items() if k not in iparams}, c_der, set(self_conn_attrs), set(self_conn_derived)),
+                        init_assigned=set(assigned_cols),
+                    )
+                    self_conn_attrs.update(child_sa); self_conn_derived.update(child_sd)
+                    connections.discard(stmt.name); instances.pop(stmt.name, None); callables.pop(stmt.name, None)
+                    _set_conn_derived(stmt.name, child_ret)
+                elif isinstance(stmt, ast.Return):
+                    if stmt.value is not None:
+                        _audit_expr(stmt.value)
+                        returns_conn = returns_conn or _has_conn(stmt.value)
                 else:
                     _audit_expr(stmt)
 
         _audit_stmts(fn.body)
+        return returns_conn, self_conn_attrs, self_conn_derived
 
     def audit_tree(self, tree: ast.Module, path: Path, root: Path) -> bool:
         self.modules = _LocalModules(tree, path, root)
