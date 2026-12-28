@@ -170,11 +170,14 @@ def _annual_sessions_from_explicit_dates(
     else:
         raw = 365.0 * len(session_dates) / float(span_days)
     empirical = min(_annual_sessions_from_weekdays(active_weekdays), raw)
-    if span_days >= 13:
+    if span_days >= 13 or len(session_dates) > len(active_weekdays):
+        # Confirmed multi-week cadence (repeated weekday) or >=13d span uses empirical rate directly.
         return empirical
-    # Blend linearly across 7..12 days so 6->7d and 12->13d remain continuous without step cliffs.
+    if empirical == short_fallback:
+        return short_fallback
+    # Blend log-linearly across 7..12 days so relative step ratios stay smooth at both 6->7d and 12->13d.
     t = (span_days - 6) / 7.0
-    return short_fallback + t * (empirical - short_fallback)
+    return short_fallback * ((empirical / short_fallback) ** t)
 
 
 def _declared_custom_dates(spec: Mapping[str, object]) -> pd.DatetimeIndex:
