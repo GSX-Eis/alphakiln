@@ -150,16 +150,11 @@ def _store_paths(store_root: str) -> tuple[Path, Path, Path, Path]:
     return root, root / "parquet_data", root / "identities.jsonl", root / "batches.jsonl"
 
 
-def _resolve_qualified_view(connection: duckdb.DuckDBPyConnection, view_name: str) -> tuple[str, str | None]:
+def _resolve_qualified_view(connection: duckdb.DuckDBPyConnection, view_name: str) -> str:
     reader._validate_view_name(view_name)
     q = lambda ident: '"' + str(ident).replace('"', '""') + '"'
     catalog, schema = connection.execute("SELECT current_catalog(), current_schema()").fetchone()
-    qualified = f"{q(catalog)}.{q(schema)}.{q(view_name)}"
-    row = connection.execute(
-        "SELECT sql FROM duckdb_views() WHERE database_name = ? AND schema_name = ? AND view_name = ?",
-        [str(catalog), str(schema), view_name],
-    ).fetchone()
-    return qualified, (str(row[0]) if row is not None and row[0] is not None else None)
+    return f"{q(catalog)}.{q(schema)}.{q(view_name)}"
 
 
 def _build_approved_view_sql(
@@ -286,38 +281,29 @@ def _verify_dual_paths(
 
 def _commit_change(
     path: Path, candidate: PublishManifest, *, target_view: str, deprecated: Sequence[Mapping[str, str]],
-    removed_fids: Sequence[str] = (), duckdb_conn: duckdb.DuckDBPyConnection | None = None,
-    previous: PublishManifest | None = None, **extra: Any,
+    removed_fids: Sequence[str] = (), duckdb_conn: duckdb.DuckDBPyConnection | None = None, **extra: Any,
 ) -> dict[str, Any]:
     verification = _verify_dual_paths(candidate, view_name=target_view, deprecated_batches=deprecated, removed_factor_ids=removed_fids)
     if duckdb_conn is None:
         sha = _atomic_write_manifest(path, candidate)
     else:
-        qualified_view, existing_view_sql = _resolve_qualified_view(duckdb_conn, target_view)
+        qualified_view = _resolve_qualified_view(duckdb_conn, target_view)
         qualified_ddl, _ = _build_approved_view_sql(candidate, target_view, target_sql=qualified_view)
-        restore_ddl = (
-            _build_approved_view_sql(previous, target_view, target_sql=qualified_view)[0]
-            if existing_view_sql is not None and previous is not None else None
-        )
-        view_mutated, committed = False, False
+        duckdb_conn.execute("SET TimeZone = 'UTC'")
+        duckdb_conn.begin()
+        committed = False
         try:
-            duckdb_conn.execute("SET TimeZone = 'UTC'")
             duckdb_conn.execute(qualified_ddl)
-            view_mutated = True
             verification = _verify_dual_paths(
                 candidate, view_name=target_view, deprecated_batches=deprecated, removed_factor_ids=removed_fids,
                 connection=duckdb_conn, target_sql=qualified_view, execute_ddl=False,
             )
             sha = _atomic_write_manifest(path, candidate)
+            duckdb_conn.commit()
             committed = True
         finally:
-            if view_mutated and not committed:
-                if restore_ddl is not None:
-                    duckdb_conn.execute(restore_ddl)
-                else:
-                    duckdb_conn.execute(f"DROP VIEW IF EXISTS {qualified_view}")
-                    if existing_view_sql is not None:
-                        duckdb_conn.execute(existing_view_sql)
+            if not committed:
+                duckdb_conn.rollback()
     payload = candidate.to_dict()
     return {
         "manifest_path": str(path), "manifest_sha256": sha, "deprecated_batches": list(deprecated),
@@ -364,7 +350,7 @@ def apply_approved_publish(
         candidate = PublishManifest(nxt, next_lkg)
         return _commit_change(
             path, candidate, target_view=target_view, deprecated=_collect_deprecated(prev, nxt),
-            duckdb_conn=duckdb_conn, previous=current, changed=changed,
+            duckdb_conn=duckdb_conn, changed=changed,
         )
 
 
@@ -383,7 +369,7 @@ def rollback_to_last_known_good(
         candidate = PublishManifest(restored, None)
         return _commit_change(
             path, candidate, target_view=target_view, deprecated=_collect_deprecated(current.approved_batches_by_id, restored),
-            removed_fids=removed_fids, duckdb_conn=duckdb_conn, previous=current,
+            removed_fids=removed_fids, duckdb_conn=duckdb_conn,
             restored_factor_ids=sorted(restored), removed_factor_ids=removed_fids,
         )
 
@@ -404,6 +390,6 @@ def remove_published_factor(
         candidate = PublishManifest(remaining, current.last_known_good_approved_set)
         return _commit_change(
             path, candidate, target_view=target_view, deprecated=_collect_deprecated({fid: removed_entry}, remaining),
-            removed_fids=(fid,), duckdb_conn=duckdb_conn, previous=current,
+            removed_fids=(fid,), duckdb_conn=duckdb_conn,
             removed_factor_id=fid, removed_entry=removed_entry.to_dict(),
         )

@@ -1613,3 +1613,51 @@ def test_post_ddl_failure_restores_or_cleans_view(
             assert path.read_bytes() == before
             assert set(orig_read(path, connection=con)["factor_id"]) == {"alpha", "beta"}
             assert {r[0] for r in con.execute("SELECT DISTINCT factor_id FROM memory.main.published").fetchall()} == {"alpha", "beta"}
+
+
+def test_rollback_write_failure_preserves_case_variant_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3 P0-1 (NERE-3483): DuckDB native transaction rollback preserves case-variant official view on write error."""
+    from utils.market_factor import publish_manifest as pm
+
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "store")
+    path = tmp_path / "publish.json"
+    with duckdb.connect() as con:
+        for rev, month in (("v1", "01"), ("v2", "02")):
+            _, rec, _ = _commit_month_batch(
+                store, cal, factor_id="alpha", batch_id=rev, revision_id=rev,
+                start_session=f"2026-{month}-05", end_session=f"2026-{month}-27",
+            )
+            entry = _manifest_entry(store, "alpha", (rev,), rec["factor_identity_hash"], rev)
+            apply_approved_publish(path, [entry], duckdb_conn=con, view_name="Published")
+        before = path.read_bytes()
+
+        def fail_write(*args: object) -> str:
+            raise OSError("write failed")
+
+        monkeypatch.setattr(pm, "_atomic_write_manifest", fail_write)
+        with pytest.raises(OSError, match="write failed"):
+            rollback_to_last_known_good(path, duckdb_conn=con, view_name="published")
+        assert path.read_bytes() == before
+        assert set(read_approved_values(path, connection=con).batch_id) == {"v2"}
+        assert con.execute('SELECT DISTINCT batch_id FROM memory.main."published"').fetchall() == [("v2",)]
+
+
+def test_rollback_to_good_batch_when_current_shard_is_missing(tmp_path: Path) -> None:
+    """R3 P0-2 (NERE-3483): S4 rollback succeeds to healthy v1 even when current v2 shard is missing on disk."""
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "store")
+    path = tmp_path / "publish.json"
+    with duckdb.connect() as con:
+        for rev, month in (("v1", "01"), ("v2", "02")):
+            _, rec, receipt = _commit_month_batch(
+                store, cal, factor_id="alpha", batch_id=rev, revision_id=rev,
+                start_session=f"2026-{month}-05", end_session=f"2026-{month}-27",
+            )
+            entry = _manifest_entry(store, "alpha", (rev,), rec["factor_identity_hash"], rev)
+            apply_approved_publish(path, [entry], duckdb_conn=con, view_name="published")
+        (store.parquet_root / receipt.shards_written[0]).unlink()
+        report = rollback_to_last_known_good(path, duckdb_conn=con, view_name="published")
+        assert report["verification"]["ok"]
+        assert set(read_approved_values(path, connection=con).batch_id) == {"v1"}
+        assert con.execute("SELECT DISTINCT batch_id FROM memory.main.published").fetchall() == [("v1",)]
