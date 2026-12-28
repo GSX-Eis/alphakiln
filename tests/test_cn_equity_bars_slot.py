@@ -2272,3 +2272,49 @@ def test_h4_i4_i7_5min_active_halt_resumed_continuity_and_scale_invariance(
         b_scaled.loc[b_scaled['session_id'].isin(active_days), 'money'].to_numpy(),
         rtol=1e-12, atol=1e-12,
     )
+
+
+@pytest.mark.parametrize('freq', ['1w', '1d'])
+def test_halt_placeholder_exemption_keeps_weekly_fail_closed(
+    base_mini_db: Path, base_calendar, tmp_path: Path, freq: str,
+) -> None:
+    inst = '000001.XSHE'
+    db = _clone_db(base_mini_db, tmp_path / f'weekly_halt_{freq}.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        for col in ('open', 'high', 'low', 'close', 'volume'):
+            conn.execute(f'ALTER TABLE market_bars_1d ALTER COLUMN {col} DROP NOT NULL')
+        conn.execute(
+            "UPDATE equity_adjustment_factors_1d SET factor=1 WHERE instrument_id=? "
+            "AND trade_date BETWEEN '2026-01-12' AND '2026-01-13'",
+            [inst],
+        )
+        conn.execute(
+            "UPDATE equity_adjustment_factors_1d SET factor=NULL WHERE instrument_id=? "
+            "AND trade_date='2026-01-14'",
+            [inst],
+        )
+        conn.execute(
+            "UPDATE equity_daily_limits_and_halt SET paused=TRUE, pre_close=10.5 "
+            "WHERE instrument_id=? AND trade_date='2026-01-14'",
+            [inst],
+        )
+        conn.execute(
+            "UPDATE market_bars_1d SET open=NULL, high=NULL, low=NULL, close=NULL, "
+            "volume=NULL, money=NULL, is_complete=FALSE WHERE instrument_id=? "
+            "AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE)='2026-01-14'",
+            [inst],
+        )
+    start, end = _utc_dt(date(2026, 1, 12), 0), _utc_dt(date(2026, 1, 16), 7)
+    with _open_ro(db) as conn:
+        feed = build_cn_equity_bars(conn, calendar=base_calendar).bar_feed
+        with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
+            feed.read_signal_bars([inst], freq, start_utc=start, end_utc=end, as_of_utc=end)
+        if freq == '1d':
+            raw_1d_halt = pd.DataFrame({
+                'instrument_id': [inst], 'timestamp_utc': [pd.Timestamp('2026-01-14T07:00:00Z')],
+                'frequency': ['1d'], 'open': [np.nan], 'high': [np.nan], 'low': [np.nan],
+                'close': [np.nan], 'volume': [np.nan], 'money': [np.nan], 'factor': [np.nan],
+                'pre_close': [10.5], 'high_limit': [11.55], 'low_limit': [9.45], 'paused': [1.0],
+            })
+            with pytest.raises(ValueError, match='pit_factor_missing_or_invalid'):
+                feed.adjust_signal_bars(raw_1d_halt, as_of_utc=end)

@@ -114,7 +114,7 @@ class CnEquityBarFeed:
         halt = self.connection.execute(f'SELECT l.instrument_id, CAST(l.trade_date AS DATE) AS _jd, {opt("pre_close")}, {opt("high_limit")}, {opt("low_limit")}, CAST(l.paused AS DOUBLE) AS paused FROM main.equity_daily_limits_and_halt l WHERE l.instrument_id IN (SELECT unnest(?)) AND CAST(l.trade_date AS DATE) BETWEEN ? AND ?', [ids, join_lo, join_hi]).fetchdf()
         adj['_jd'], halt['_jd'] = pd.to_datetime(adj['_jd']).dt.date, pd.to_datetime(halt['_jd']).dt.date
         result = raw.merge(adj, on=['instrument_id', '_jd'], how='left', validate='many_to_one').merge(halt, on=['instrument_id', '_jd'], how='left', validate='many_to_one')[[*BAR_KEYS, *_OUTPUT_FIELDS]].reset_index(drop=True)
-        validate_observed_factors(result)
+        validate_observed_factors(result, allow_halted_placeholders=frequency.canonical == '5min')
         result.attrs.update(sources=[table, 'equity_adjustment_factors_1d', 'equity_daily_limits_and_halt'], calendar_id=self.calendar.calendar_id, calendar_hash=self.calendar.calendar_hash)
         return result
 
@@ -185,10 +185,10 @@ class CnEquityBarFeed:
         return raw
 
     @staticmethod
-    def _adjust_pit_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    def _adjust_pit_frame(frame: pd.DataFrame, *, allow_halted_placeholders: bool = False) -> pd.DataFrame:
         work = frame.copy()
         work.attrs = {}
-        if 'factor' in work.columns:
+        if allow_halted_placeholders and 'factor' in work.columns:
             mask = halted_placeholder_mask(work) & invalid_factor_mask(work['factor'])
             if mask.any():
                 limit_cols = [c for c in ('pre_close', 'high_limit', 'low_limit') if c in work.columns]
@@ -197,6 +197,14 @@ class CnEquityBarFeed:
         return apply_pit_adjustment(
             work.rename(columns={'instrument_id': 'code', 'timestamp_utc': 'date'})
         ).rename(columns={'code': 'instrument_id', 'date': 'timestamp_utc'})
+
+    def _is_5min_bars(self, bars: pd.DataFrame, saved_attrs: dict[str, object]) -> bool:
+        if 'frequency' in bars.columns:
+            return bool(bars['frequency'].eq('5min').all())
+        sources = saved_attrs.get('sources')
+        if isinstance(sources, (list, tuple)) and sources:
+            return sources[0] == BAR_TABLES['5min']
+        return self.frequency is not None and self.frequency.canonical == '5min'
 
     def adjust_signal_bars(self, bars: pd.DataFrame, *, as_of_utc: datetime | pd.Timestamp | None = None, instruments: Sequence[str] | None = None) -> pd.DataFrame:
         scale = PriceScale.RAW if self.adjustment == 'none' else PriceScale.BACKWARD_PIT
@@ -209,7 +217,7 @@ class CnEquityBarFeed:
                 ids = _instrument_ids(instruments) if instruments else sorted(work['instrument_id'].astype(str).unique().tolist())
                 latest = pd.Timestamp(as_of_utc).tz_convert('UTC') if as_of_utc is not None else pd.to_datetime(work['timestamp_utc'], utc=True).max()
                 work = self._reaggregate_split_weeks(work, ids, latest)
-            out = self._adjust_pit_frame(work)
+            out = self._adjust_pit_frame(work, allow_halted_placeholders=self._is_5min_bars(work, saved))
         out.attrs = {**saved, **({'pit_as_of': as_of_utc} if as_of_utc is not None else {})}
         tag_price_scale(out, scale)
         return out
@@ -227,7 +235,7 @@ class CnEquityBarFeed:
         else:
             if parsed.kind == 'week':
                 raw = self._reaggregate_split_weeks(raw, ids, latest)
-            adjusted = self._adjust_pit_frame(raw)
+            adjusted = self._adjust_pit_frame(raw, allow_halted_placeholders=parsed.canonical == '5min')
             result = adjusted.loc[adjusted['timestamp_utc'].le(end)].reset_index(drop=True)
         result.attrs.update(sources=raw.attrs.get('sources', []), calendar_id=self.calendar.calendar_id, calendar_hash=self.calendar.calendar_hash)
         tag_price_scale(result, scale)

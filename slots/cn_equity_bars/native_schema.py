@@ -111,7 +111,7 @@ def halted_placeholder_mask(frame: pd.DataFrame) -> pd.Series:
     return is_halted & ~_core_observed_mask(frame)
 
 
-def validate_observed_factors(frame: pd.DataFrame) -> None:
+def validate_observed_factors(frame: pd.DataFrame, *, allow_halted_placeholders: bool = False) -> None:
     if frame.empty:
         return
     if 'factor' not in frame.columns:
@@ -122,7 +122,10 @@ def validate_observed_factors(frame: pd.DataFrame) -> None:
     else:
         observed = _core_observed_mask(frame)
         if 'pre_close' in frame.columns:
-            observed = observed | (frame['pre_close'].notna() & ~halted_placeholder_mask(frame))
+            pre_close_obs = frame['pre_close'].notna()
+            if allow_halted_placeholders:
+                pre_close_obs = pre_close_obs & ~halted_placeholder_mask(frame)
+            observed = observed | pre_close_obs
     if observed.any() and invalid_factor_mask(frame.loc[observed, 'factor']).any():
         raise NativeSchemaError(NATIVE_FACTOR_INVALID, 'Observed bars contain NULL/non-finite/non-positive factor')
 
