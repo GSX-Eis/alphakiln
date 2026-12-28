@@ -627,3 +627,67 @@ def test_nere3478_csv_optional_columns_validation_bonus_type_key_and_impl_only(d
         assert sorted(query(mcon, "SELECT bonus_type, bonus_amount_rmb FROM dividend_events_history")) == [
             ("cash", 1.0), ("特别分红", 9.0),
         ]
+
+
+@pytest.mark.parametrize("future_ex", ["2026-02-01", "2026-02-15"])
+def test_nere3478_future_ex_cannot_rewrite_paid_event(db, conn, future_ex):
+    """Gate 1 R1 P0-1: unmasked future a_ex_dividend_date must not overwrite a prior closed payout."""
+    paid = dict(EVENT, board_plan_pub_date=None)
+    future = dict(
+        paid, board_plan_pub_date=T1, implementation_pub_date=T2,
+        a_ex_dividend_date=future_ex, bonus_amount_rmb=3, source_record_id=101,
+    )
+    load(db, paid, future)
+    frame = read(conn, T1 + timedelta(days=1)).frame
+    assert sorted(frame.bonus_amount_rmb.tolist()) == [1.0, 3.0]
+
+
+def test_nere3478_same_day_implementations_keep_distinct_anchors(db, conn):
+    """Gate 1 R1 P0-2: same-day undated implementations with distinct board anchors stay separate."""
+    a = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=None, a_ex_dividend_date=None)
+    b = dict(a, board_plan_pub_date=T1, bonus_amount_rmb=2, source_record_id=101)
+    load(
+        db, a, b,
+        dict(a, implementation_pub_date=T2, bonus_amount_rmb=10, source_record_id=102),
+        dict(b, implementation_pub_date=T2, bonus_amount_rmb=20, source_record_id=103),
+    )
+    frame = read(conn, T2 + timedelta(days=1)).frame
+    assert sorted(frame.bonus_amount_rmb.tolist()) == [10.0, 20.0]
+
+
+def test_nere3478_closed_event_supplemental_ex_date_and_anchor_cancellation(db, conn):
+    """Gate 1 R1 P0-3: closed event absorbs supplemental ex-date without double-counting and anchor-only cancellation."""
+    row = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=T1, a_ex_dividend_date=None)
+    load(db, row, dict(row, a_ex_dividend_date="2026-02-01", source_record_id=101))
+    assert read(conn, T2).frame.bonus_amount_rmb.tolist() == [1.0]
+
+    db2 = db.with_name("cancel_anchor.duckdb")
+    paid = dict(EVENT, board_plan_pub_date=T0)
+    plan = dict(
+        paid, board_plan_pub_date=T1, implementation_pub_date=None,
+        a_ex_dividend_date=None, bonus_amount_rmb=3, source_record_id=101,
+    )
+    cancel = dict(
+        paid, implementation_pub_date=None, a_ex_dividend_date=None,
+        bonus_cancel_pub_date=T2, bonus_amount_rmb=0, source_record_id=102,
+    )
+    load(db2, paid, plan, cancel)
+    with duckdb.connect(str(db2), read_only=True) as con2:
+        frame = read(con2, T2 + timedelta(days=1)).frame
+        assert frame.loc[frame.bonus_cancel_pub_date.isna(), "bonus_amount_rmb"].tolist() == [3.0]
+
+
+def test_nere3478_missing_anchor_is_not_a_match_with_multiple_open_plans(db, conn):
+    """Gate 1 R1 P0-4: multiple open plans with no shared anchor flag ambiguous_event_link."""
+    base = dict(
+        EVENT, board_plan_pub_date=None, shareholders_plan_pub_date=None,
+        implementation_pub_date=None, a_ex_dividend_date=None,
+    )
+    a = dict(base, shareholders_plan_pub_date=T0)
+    b = dict(base, board_plan_pub_date=T1, bonus_amount_rmb=2, source_record_id=101)
+    impl = dict(
+        base, board_plan_pub_date=T2, implementation_pub_date=T2,
+        a_ex_dividend_date="2026-02-01", bonus_amount_rmb=3, source_record_id=102,
+    )
+    load(db, a, b, impl)
+    assert read(conn, T2 + timedelta(days=1)).history_coverage == "ambiguous_event_link"

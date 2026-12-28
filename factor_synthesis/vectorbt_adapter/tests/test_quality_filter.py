@@ -296,3 +296,10 @@ def test_nere3478_dividend_yield_3y_average_and_pool_reentry_invariance(tmp_path
         assert selected["2024-05-10"] == ["000002.XSHE"]
         assert selected["2024-05-15"] == ["000002.XSHE"]
         assert selected["2024-05-20"] == ["000002.XSHE"]
+
+        # Gate 1 R1 P1-1: observable in-pool -> exit -> re-entry inclusion trajectory for 000001.XSHE.
+        selected_reentry, _ = plugin.filter_universe(
+            pools, config={"enabled": True, "min_score_percentile": 0.5, "min_qualified_count": 1},
+        )
+        stock = "000001.XSHE"
+        assert [stock in selected_reentry[day] for day in pools] == [True, False, True]
