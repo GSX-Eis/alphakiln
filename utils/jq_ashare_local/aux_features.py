@@ -18,7 +18,7 @@ from utils.market_db.validation import calendar_key, market_db_calendar_bounds
 from utils.session_calendar import SessionCalendar
 from utils.slots.pit_manifest import compute_pit_available_at_utc
 
-from .dividend_history import dividend_timeline
+from .dividend_history import canonical_bonus_type, dividend_timeline
 from .panel import BAR_KEYS, TIMEZONE, local_day, table_columns
 
 if TYPE_CHECKING:
@@ -422,9 +422,15 @@ def _read_dividend_quality_history(
     ).df()
     timeline = dividend_timeline(connection, end_date, stock_list)
     versions = timeline.frame
+    bonus_types = (
+        timeline.resolved_bonus_types
+        if timeline.resolved_bonus_types is not None
+        else versions.bonus_type.map(canonical_bonus_type)
+    )
     # Compute intervals before filtering. A cancellation closes the previous payout.
     dividends = versions.loc[
-        versions.bonus_type.eq('年度分红') & versions.bonus_amount_rmb.gt(0)
+        bonus_types.eq('年度分红')
+        & versions.bonus_amount_rmb.gt(0)
         & versions.bonus_cancel_pub_date.isna()
     ].rename(columns={'effective_pub_date': 'announcement_date'})
     dividends.attrs['history_coverage'] = timeline.history_coverage
