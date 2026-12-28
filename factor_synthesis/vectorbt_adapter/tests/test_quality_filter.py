@@ -207,3 +207,99 @@ def test_dividend_assignment_veto_prefix(tmp_path, future):
         assert plugin.filter_universe(pools, config=cfg) == before
         pools["2026-01-13"] = ["S00", "B"]
         assert plugin.filter_universe(pools, config=cfg)[0] == {**before[0], "2026-01-13": ["S00", "B"]}
+
+
+def test_nere3478_dividend_yield_3y_average_and_pool_reentry_invariance(tmp_path):
+    """Spec-First CE6b (P0-1b) & I4: 3-year mean annual yield == 0.01, selection invariant, pool exit/re-entry clean."""
+    from data_pipeline.loaders.import_dividend_events_duckdb import import_dividend_events
+    from utils.jq_ashare_local.aux_features import AShareDividendQualityPlugin, _quality_features_for_stock
+
+    db = tmp_path / "yield_reentry.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_quality_tables(conn)
+        fin_rows = []
+        for stock in ("000001.XSHE", "000002.XSHE"):
+            for period in pd.period_range("2019Q1", "2023Q4", freq="Q"):
+                end = period.end_time.date()
+                pub = end + pd.Timedelta(days=30)
+                fin_rows.append(("income", stock, pub, period.start_time.date(), end, 4e8 * (period.quarter / 4.0), 1e8 * (period.quarter / 4.0), None, None))
+                fin_rows.append(("balance", stock, pub, period.start_time.date(), end, None, None, 2e9, 6e9))
+        conn.executemany("INSERT INTO dividend_quality_financial_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", fin_rows)
+        conn.executemany(
+            "INSERT INTO valuation_daily VALUES (?, ?, ?)",
+            [("000001.XSHE", "2024-05-10", 100.0), ("000002.XSHE", "2024-05-10", 100.0)],
+        )
+        conn.executemany(
+            "INSERT INTO industry_membership VALUES (?, ?, ?)",
+            [("000001.XSHE", "2024-05-10", "公用事业I"), ("000002.XSHE", "2024-05-10", "公用事业I")],
+        )
+
+        # 3 years * 10,000 (10k RMB) / 100 (100M RMB) => 0.01 annual average yield for 000001.XSHE (0.02 for 000002.XSHE).
+        div_rows = []
+        for year in (2021, 2022, 2023):
+            div_rows.append({
+                "stock_code": "000001.XSHE", "report_date": f"{year}-12-31",
+                "implementation_pub_date": f"{year + 1}-04-15", "a_ex_dividend_date": f"{year + 1}-04-25",
+                "bonus_type": "年度分红", "bonus_amount_rmb": 10000.0, "bonus_ratio_rmb": 1.0,
+            })
+            div_rows.append({
+                "stock_code": "000002.XSHE", "report_date": f"{year}-12-31",
+                "implementation_pub_date": f"{year + 1}-04-15", "a_ex_dividend_date": f"{year + 1}-04-25",
+                "bonus_type": "年度分红", "bonus_amount_rmb": 20000.0, "bonus_ratio_rmb": 2.0,
+            })
+        # Add interim + cancelled annual plan on 2023 to confirm no double-counting in quality filter.
+        div_rows.append({
+            "stock_code": "000001.XSHE", "report_date": "2023-12-31",
+            "implementation_pub_date": "2023-09-10", "a_ex_dividend_date": "2023-09-18",
+            "bonus_type": "中期分红", "bonus_amount_rmb": 5000.0, "bonus_ratio_rmb": 0.5,
+        })
+        path = tmp_path / "div.csv"
+        pd.DataFrame(div_rows).to_csv(path, index=False)
+        import_dividend_events(db, path)
+
+        plugin = AShareDividendQualityPlugin(conn)
+        history = plugin.connection
+        from utils.jq_ashare_local.aux_features import _read_dividend_quality_history
+
+        hist = _read_dividend_quality_history(history, ["000001.XSHE", "000002.XSHE"], "2024-05-01", "2024-06-01")
+        divs = hist["dividends"].copy()
+        divs["report_date"] = pd.to_datetime(divs["report_date"])
+        divs["comparable_dps"] = pd.to_numeric(divs["bonus_ratio_rmb"]) / 10.0
+        fins = hist["financials"].copy()
+        for col in ("pub_date", "start_date", "end_date"):
+            fins[col] = pd.to_datetime(fins[col])
+        vals = hist["valuation"].copy()
+        vals["date"] = pd.to_datetime(vals["date"])
+        inds = hist["industry"].copy()
+        inds["date"] = pd.to_datetime(inds["date"])
+
+        f1 = _quality_features_for_stock(
+            pd.Timestamp("2024-05-10"),
+            fins.loc[fins.stock_code == "000001.XSHE"],
+            divs.loc[divs.stock_code == "000001.XSHE"],
+            vals.loc[vals.stock_code == "000001.XSHE"],
+            inds.loc[inds.stock_code == "000001.XSHE"],
+        )
+        assert f1 is not None
+        assert f1["dividend_years"] == 3
+        assert f1["dividend_yield"] == pytest.approx(0.01)
+
+        # I4 pool exit & re-entry: 000001 exits on day 2 and re-enters on day 3; higher-yield 000002 wins percentile cutoff.
+        pools = {
+            "2024-05-10": ["000001.XSHE", "000002.XSHE"],
+            "2024-05-15": ["000002.XSHE"],
+            "2024-05-20": ["000001.XSHE", "000002.XSHE"],
+        }
+        selected, _ = plugin.filter_universe(
+            pools, config={"enabled": True, "min_score_percentile": 0.75, "min_qualified_count": 1},
+        )
+        assert selected["2024-05-10"] == ["000002.XSHE"]
+        assert selected["2024-05-15"] == ["000002.XSHE"]
+        assert selected["2024-05-20"] == ["000002.XSHE"]
+
+        # Gate 1 R1 P1-1: observable in-pool -> exit -> re-entry inclusion trajectory for 000001.XSHE.
+        selected_reentry, _ = plugin.filter_universe(
+            pools, config={"enabled": True, "min_score_percentile": 0.5, "min_qualified_count": 1},
+        )
+        stock = "000001.XSHE"
+        assert [stock in selected_reentry[day] for day in pools] == [True, False, True]

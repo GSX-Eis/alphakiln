@@ -96,14 +96,16 @@ def test_nullable_versions_and_invalid_event_keys(db, conn):
         dict(EVENT, implementation_pub_date=None),
         dict(EVENT, source_record_id=None),
         dict(EVENT, stock_code="B", implementation_pub_date=None, source_record_id=None),
-        *(dict(EVENT, **{key: None}) for key in ("stock_code", "report_date", "a_ex_dividend_date")),
+        dict(EVENT, stock_code=None),
+        dict(EVENT, report_date=None),
+        dict(EVENT, a_ex_dividend_date=None, implementation_pub_date=None),
     ]
     for _ in range(2):
         load(db, *rows)
         assert query(conn, "SELECT stock_code, implementation_pub_date, source_record_id "
                          "FROM dividend_events_history ORDER BY 1, 2 NULLS LAST") == [
             ("B", None, None), ("S00", T0, None), ("S00", None, 100)]
-    key = hashlib.sha256(b'["S00","2025-12-31","2026-02-01",null,null]').hexdigest()
+    key = hashlib.sha256(b'["S00","2025-12-31","2026-02-01",null,null,"cash"]').hexdigest()
     assert query(conn, "SELECT version_key FROM dividend_events_history WHERE source_record_id=100") == [(key,)]
     assert read(conn, T1).frame.stock_code.tolist() == ["S00"]
 
@@ -242,7 +244,7 @@ def test_import_preserves_legacy_csv_date_format(db, conn, report, ex_date, impl
     columns = "report_date, a_ex_dividend_date, implementation_pub_date"
     assert query(conn, f"SELECT {columns} FROM dividend_events") == expected
     assert query(conn, f"SELECT {columns} FROM dividend_events_history") == expected
-    key = hashlib.sha256(b'["S00","2025-12-31","2026-02-15","2026-01-15",null]').hexdigest()
+    key = hashlib.sha256(b'["S00","2025-12-31","2026-02-15","2026-01-15",null,"cash"]').hexdigest()
     assert query(conn, "SELECT version_key FROM dividend_events_history") == [(key,)]
 
 
@@ -449,3 +451,243 @@ def test_combined_batch_preserves_board_prefix(db, conn, shareholder, order):
     amount = [read(conn, day).frame.bonus_amount_rmb.tolist() for day in days]
     feature = AShareAuxFeatures(conn, None).read_aux_features(grid, features=[key])[key].tolist()
     assert (amount, feature) == ([[10], [10], [30]], [10, 10, 30])
+
+
+@pytest.mark.parametrize("bonus_types", [
+    pytest.param(("中期分红", "年度分红"), id="typed-interim-annual"),
+    pytest.param((None, None), id="null-bonus-type"),
+])
+@pytest.mark.parametrize("carry_board_anchor", [True, False], ids=["anchored-impl", "unanchored-impl"])
+def test_nere3478_same_report_multi_dividend_and_prefix_invariance(db, conn, bonus_types, carry_board_anchor):
+    """Spec-First CE1-CE3 (I1): interim + annual payouts on one report_date stay isolated without double-counting."""
+    interim_type, annual_type = bonus_types
+    base = dict(
+        EVENT, stock_code="000002.XSHE", report_date="2023-12-31",
+        board_plan_pub_date=None, shareholders_plan_pub_date=None,
+        implementation_pub_date=None, bonus_cancel_pub_date=None,
+        a_ex_dividend_date=None, bonus_amount_rmb=1.0,
+    )
+    interim = dict(
+        base, bonus_type=interim_type, implementation_pub_date=date(2023, 9, 10),
+        a_ex_dividend_date="2023-09-18", bonus_ratio_rmb=1.0, bonus_amount_rmb=1.0, source_record_id=201,
+    )
+    annual_plan = dict(
+        base, bonus_type=annual_type, board_plan_pub_date=date(2024, 3, 20),
+        bonus_ratio_rmb=3.0, bonus_amount_rmb=3.0, source_record_id=202,
+    )
+    annual_impl = dict(
+        base, bonus_type=annual_type,
+        board_plan_pub_date=date(2024, 3, 20) if carry_board_anchor else None,
+        implementation_pub_date=date(2024, 5, 15), a_ex_dividend_date="2024-05-22",
+        bonus_ratio_rmb=3.0, bonus_amount_rmb=3.0, source_record_id=203,
+    )
+
+    load(db, interim, annual_plan)
+    asof_plan = date(2024, 3, 21)
+    before_plan = read(conn, asof_plan)
+    assert before_plan.history_coverage == "recorded_versions"
+    assert sorted(before_plan.frame.bonus_ratio_rmb.tolist()) == [1.0, 3.0]
+    assert before_plan.frame.bonus_ratio_rmb.sum() == pytest.approx(4.0)
+
+    # I1 prefix invariance: appending future implementation does not alter 2024-03-21 view.
+    load(db, annual_impl)
+    pd.testing.assert_frame_equal(read(conn, asof_plan).frame, before_plan.frame, check_exact=True)
+    after_impl = read(conn, date(2024, 5, 16))
+    assert after_impl.history_coverage == "recorded_versions"
+    assert sorted(after_impl.frame.bonus_ratio_rmb.tolist()) == [1.0, 3.0]
+    assert after_impl.frame.bonus_ratio_rmb.sum() == pytest.approx(4.0)
+
+    # I1 prefix invariance under future value mutation (1e6).
+    future_mut = dict(
+        base, bonus_type=annual_type, implementation_pub_date=date(2024, 6, 1),
+        a_ex_dividend_date="2024-05-22", bonus_ratio_rmb=1e6, bonus_amount_rmb=1e6, source_record_id=204,
+    )
+    load(db, future_mut)
+    pd.testing.assert_frame_equal(read(conn, asof_plan).frame, before_plan.frame, check_exact=True)
+    pd.testing.assert_frame_equal(read(conn, date(2024, 5, 16)).frame, after_impl.frame, check_exact=True)
+
+
+@pytest.mark.parametrize("bonus_types", [
+    pytest.param(("中期分红", "年度分红"), id="typed"),
+    pytest.param((None, None), id="null-type"),
+])
+def test_nere3478_single_event_cancellation_isolates_prior_implemented_dividend(db, conn, bonus_types):
+    """Spec-First CE4: cancelling annual plan closes only annual event while interim remains visible."""
+    interim_type, annual_type = bonus_types
+    base = dict(
+        EVENT, stock_code="000002.XSHE", report_date="2023-12-31",
+        board_plan_pub_date=None, shareholders_plan_pub_date=None,
+        implementation_pub_date=None, bonus_cancel_pub_date=None, a_ex_dividend_date=None,
+    )
+    interim = dict(
+        base, bonus_type=interim_type, implementation_pub_date=date(2023, 9, 10),
+        a_ex_dividend_date="2023-09-18", bonus_ratio_rmb=1.0, bonus_amount_rmb=1.0, source_record_id=301,
+    )
+    annual_plan = dict(
+        base, bonus_type=annual_type, board_plan_pub_date=date(2024, 3, 20),
+        bonus_ratio_rmb=3.0, bonus_amount_rmb=3.0, source_record_id=302,
+    )
+    annual_cancel = dict(
+        base, bonus_type=annual_type, board_plan_pub_date=date(2024, 3, 20),
+        bonus_cancel_pub_date=date(2024, 4, 10), bonus_ratio_rmb=0.0, bonus_amount_rmb=0.0, source_record_id=303,
+    )
+    load(db, interim, annual_plan, annual_cancel)
+    after_cancel = read(conn, date(2024, 4, 11)).frame
+    active = after_cancel.loc[after_cancel.bonus_cancel_pub_date.isna()]
+    cancelled = after_cancel.loc[after_cancel.bonus_cancel_pub_date.notna()]
+    assert active.bonus_ratio_rmb.tolist() == [1.0]
+    assert len(cancelled) == 1
+    assert cancelled.bonus_cancel_pub_date.dt.date.tolist() == [date(2024, 4, 10)]
+
+
+def test_nere3478_ambiguous_concurrent_proposals_and_explicit_event_id(db, conn):
+    """Spec-First CE5: two concurrent unanchored open proposals + unanchored impl flag ambiguous_event_link without double-counting."""
+    base = dict(
+        EVENT, stock_code="000002.XSHE", report_date="2023-12-31", bonus_type=None,
+        board_plan_pub_date=None, shareholders_plan_pub_date=None,
+        implementation_pub_date=None, bonus_cancel_pub_date=None, a_ex_dividend_date=None,
+    )
+    prop_a = dict(base, board_plan_pub_date=date(2024, 3, 10), bonus_ratio_rmb=1.0, bonus_amount_rmb=1.0, source_record_id=401)
+    prop_b = dict(base, board_plan_pub_date=date(2024, 3, 20), bonus_ratio_rmb=2.0, bonus_amount_rmb=2.0, source_record_id=402)
+    impl_c = dict(
+        base, implementation_pub_date=date(2024, 5, 15), a_ex_dividend_date="2024-05-22",
+        bonus_ratio_rmb=2.0, bonus_amount_rmb=2.0, source_record_id=403,
+    )
+    load(db, prop_a, prop_b)
+    before = read(conn, date(2024, 3, 21))
+    assert before.history_coverage == "recorded_versions"
+    assert sorted(before.frame.bonus_ratio_rmb.tolist()) == [1.0, 2.0]
+
+    load(db, impl_c)
+    pd.testing.assert_frame_equal(read(conn, date(2024, 3, 21)).frame, before.frame, check_exact=True)
+    after = read(conn, date(2024, 5, 16))
+    assert after.history_coverage == "ambiguous_event_link"
+    assert after.frame.bonus_ratio_rmb.tolist() == [2.0]
+
+    # Explicit event_id resolves Layer-1 identity deterministically with zero ambiguity.
+    conn.execute("ALTER TABLE dividend_events_history ADD COLUMN event_id VARCHAR")
+    conn.execute("UPDATE dividend_events_history SET event_id = 'E1' WHERE source_record_id = 401")
+    conn.execute("UPDATE dividend_events_history SET event_id = 'E2' WHERE source_record_id IN (402, 403)")
+    resolved = read(conn, date(2024, 5, 16))
+    assert resolved.history_coverage == "recorded_versions"
+    assert sorted(resolved.frame.bonus_ratio_rmb.tolist()) == [1.0, 2.0]
+
+
+def test_nere3478_csv_optional_columns_validation_bonus_type_key_and_impl_only(db, conn):
+    """Spec-First CE6: single-source CSV column completion, required/clock validation, bonus_type version_key, impl-only row."""
+    # 1. CSV omitting optional columns (company_name, a_registration_date, bonus_type, etc.) succeeds.
+    minimal_rows = [
+        {"stock_code": "000002.XSHE", "report_date": "2023-12-31", "implementation_pub_date": "2024-05-15", "bonus_ratio_rmb": 3.0},
+    ]
+    load(db, *minimal_rows)
+    res = read(conn, date(2024, 5, 16))
+    assert res.frame.stock_code.tolist() == ["000002.XSHE"]
+    assert res.frame.bonus_ratio_rmb.tolist() == [3.0]
+    assert res.frame.company_name.isna().all()
+
+    # 2. Missing required identity columns or all clock columns raises explicit ValueError.
+    for bad_row, match in [
+        ({"report_date": "2023-12-31", "implementation_pub_date": "2024-05-15"}, "stock_code"),
+        ({"stock_code": "000002.XSHE", "implementation_pub_date": "2024-05-15"}, "report_date"),
+        ({"stock_code": "000002.XSHE", "report_date": "2023-12-31", "bonus_ratio_rmb": 1.0}, "clock"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            load(db, bad_row)
+
+    # 3. Same ex-date and implementation_pub_date with distinct bonus_type never collides and replays idempotently.
+    same_day_a = dict(
+        EVENT, stock_code="000001.XSHE", report_date="2023-12-31",
+        a_ex_dividend_date="2024-05-22", implementation_pub_date=date(2024, 5, 15),
+        bonus_type="中期分红", bonus_amount_rmb=1.0, source_record_id=501,
+    )
+    same_day_b = dict(
+        same_day_a, bonus_type="特别分红", bonus_amount_rmb=2.0, source_record_id=502,
+    )
+    load(db, same_day_a, same_day_b)
+    count_once = query(conn, "SELECT count(*) FROM dividend_events_history WHERE stock_code = '000001.XSHE'")[0][0]
+    load(db, same_day_a, same_day_b)
+    count_twice = query(conn, "SELECT count(*) FROM dividend_events_history WHERE stock_code = '000001.XSHE'")[0][0]
+    assert count_once == count_twice == 2
+    assert sorted(read(conn, date(2024, 5, 16)).frame.query("stock_code == '000001.XSHE'").bonus_amount_rmb.tolist()) == [1.0, 2.0]
+
+    # 4. Existing DB with progress_key=true smoothly migrates to event_type_key=true without losing rows.
+    mig_db = db.with_name("mig_progress.duckdb")
+    with duckdb.connect(str(mig_db)) as mcon:
+        seed_snapshot(mcon)
+        mcon.execute(get_table_ddl("dividend_events_history"))
+        legacy_k = hashlib.sha256(b'["S00","2025-12-31","2026-02-01","2026-01-05",null]').hexdigest()
+        mcon.execute("INSERT INTO dividend_events_history SELECT *, NULL, ? FROM dividend_events", [legacy_k])
+        mcon.execute("CREATE SCHEMA IF NOT EXISTS meta")
+        mcon.execute("CREATE TABLE meta.dividend_snapshot_backfill (version_key VARCHAR PRIMARY KEY)")
+        mcon.execute("INSERT INTO meta.dividend_snapshot_backfill VALUES (?)", [legacy_k])
+        mcon.execute("CREATE TABLE meta.dividend_plan_migration AS SELECT false AS legacy_history_gap, true AS progress_key")
+    load(mig_db, dict(EVENT, bonus_type="特别分红", bonus_amount_rmb=9.0, source_record_id=601))
+    with duckdb.connect(str(mig_db), read_only=True) as mcon:
+        assert query(mcon, "SELECT event_type_key FROM meta.dividend_plan_migration") == [(True,)]
+        assert sorted(query(mcon, "SELECT bonus_type, bonus_amount_rmb FROM dividend_events_history")) == [
+            ("cash", 1.0), ("特别分红", 9.0),
+        ]
+
+
+@pytest.mark.parametrize("future_ex", ["2026-02-01", "2026-02-15"])
+def test_nere3478_future_ex_cannot_rewrite_paid_event(db, conn, future_ex):
+    """Gate 1 R1 P0-1: unmasked future a_ex_dividend_date must not overwrite a prior closed payout."""
+    paid = dict(EVENT, board_plan_pub_date=None)
+    future = dict(
+        paid, board_plan_pub_date=T1, implementation_pub_date=T2,
+        a_ex_dividend_date=future_ex, bonus_amount_rmb=3, source_record_id=101,
+    )
+    load(db, paid, future)
+    frame = read(conn, T1 + timedelta(days=1)).frame
+    assert sorted(frame.bonus_amount_rmb.tolist()) == [1.0, 3.0]
+
+
+def test_nere3478_same_day_implementations_keep_distinct_anchors(db, conn):
+    """Gate 1 R1 P0-2: same-day undated implementations with distinct board anchors stay separate."""
+    a = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=None, a_ex_dividend_date=None)
+    b = dict(a, board_plan_pub_date=T1, bonus_amount_rmb=2, source_record_id=101)
+    load(
+        db, a, b,
+        dict(a, implementation_pub_date=T2, bonus_amount_rmb=10, source_record_id=102),
+        dict(b, implementation_pub_date=T2, bonus_amount_rmb=20, source_record_id=103),
+    )
+    frame = read(conn, T2 + timedelta(days=1)).frame
+    assert sorted(frame.bonus_amount_rmb.tolist()) == [10.0, 20.0]
+
+
+def test_nere3478_closed_event_supplemental_ex_date_and_anchor_cancellation(db, conn):
+    """Gate 1 R1 P0-3: closed event absorbs supplemental ex-date without double-counting and anchor-only cancellation."""
+    row = dict(EVENT, board_plan_pub_date=T0, implementation_pub_date=T1, a_ex_dividend_date=None)
+    load(db, row, dict(row, a_ex_dividend_date="2026-02-01", source_record_id=101))
+    assert read(conn, T2).frame.bonus_amount_rmb.tolist() == [1.0]
+
+    db2 = db.with_name("cancel_anchor.duckdb")
+    paid = dict(EVENT, board_plan_pub_date=T0)
+    plan = dict(
+        paid, board_plan_pub_date=T1, implementation_pub_date=None,
+        a_ex_dividend_date=None, bonus_amount_rmb=3, source_record_id=101,
+    )
+    cancel = dict(
+        paid, implementation_pub_date=None, a_ex_dividend_date=None,
+        bonus_cancel_pub_date=T2, bonus_amount_rmb=0, source_record_id=102,
+    )
+    load(db2, paid, plan, cancel)
+    with duckdb.connect(str(db2), read_only=True) as con2:
+        frame = read(con2, T2 + timedelta(days=1)).frame
+        assert frame.loc[frame.bonus_cancel_pub_date.isna(), "bonus_amount_rmb"].tolist() == [3.0]
+
+
+def test_nere3478_missing_anchor_is_not_a_match_with_multiple_open_plans(db, conn):
+    """Gate 1 R1 P0-4: multiple open plans with no shared anchor flag ambiguous_event_link."""
+    base = dict(
+        EVENT, board_plan_pub_date=None, shareholders_plan_pub_date=None,
+        implementation_pub_date=None, a_ex_dividend_date=None,
+    )
+    a = dict(base, shareholders_plan_pub_date=T0)
+    b = dict(base, board_plan_pub_date=T1, bonus_amount_rmb=2, source_record_id=101)
+    impl = dict(
+        base, board_plan_pub_date=T2, implementation_pub_date=T2,
+        a_ex_dividend_date="2026-02-01", bonus_amount_rmb=3, source_record_id=102,
+    )
+    load(db, a, b, impl)
+    assert read(conn, T2 + timedelta(days=1)).history_coverage == "ambiguous_event_link"
