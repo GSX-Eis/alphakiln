@@ -1,6 +1,7 @@
 """Single-read vectorized and sequential incremental Slot fast paths."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -80,12 +81,14 @@ def run_vectorized_bar_slot(
     calculation_grid = mask_bar_grid_out_of_pool(full_grid, pool_mask) if mask_input else full_grid
     self.last_raw_data = calculation_grid
     declared = capture_factor_inputs(self)
-    expected = full_grid[_BAR_KEYS]
+    expected = full_grid[_BAR_KEYS].reset_index(drop=True)
+    expected.attrs = {}
     raw_values = (
         expected.iloc[:0].assign(factor_value=pd.Series(dtype=float))
         if (calculation_grid.empty or (mask_input and not pool_mask.any()))
         else bar_factor_frame(self.calculate_factor(calculation_grid))
     )
+    raw_values.attrs = {}
     checked = raw_values.merge(expected, on=_BAR_KEYS, how="left", indicator=True)
     if (checked._merge.eq("left_only") & checked.factor_value.notna()).any():
         raise ValueError("factor output contains keys outside the Session grid")
@@ -96,7 +99,10 @@ def run_vectorized_bar_slot(
     if remember and len(effective_clock) < len(clock):
         remember_market_bars(self, *read_slot_bars(self, expected=clock))
 
-    result = targets[_BAR_KEYS].merge(values, on=_BAR_KEYS, how="left", validate="one_to_one")
+    target_keys = targets[_BAR_KEYS].reset_index(drop=True)
+    target_keys.attrs = {}
+    values.attrs = {}
+    result = target_keys.merge(values, on=_BAR_KEYS, how="left", validate="one_to_one")
     provenance: dict[str, Any] = {"declared_params": declared}
     if input_sha256 is not None:
         provenance["factor_input_sha256"] = input_sha256
@@ -403,6 +409,116 @@ def _align_validated_bar_values_body(raw: pd.DataFrame, raw_attrs: dict, raw_out
     return out
 
 
+def _bar_factor_change_break_cutoffs(factor: Any, full_window: pd.DataFrame, full_grid: pd.DataFrame) -> tuple[list[int], bool]:
+    """Return sorted UTC-ns cutoffs where any observed adjusted instrument changes its factor."""
+    from utils.factor_core import bar_bridge
+    from utils.pit import ADJUSTABLE_PRICE_FIELDS, _coerce_positive_factors
+    from utils.price_adjustment import _no_adjustment_instruments
+
+    if full_grid.empty: return [], True
+    factor_col = bar_bridge._slot_factor_column(factor)
+    if factor_col not in full_grid.columns:
+        return [], (not any(c in full_grid.columns for c in (*ADJUSTABLE_PRICE_FIELDS, "volume")))
+    observed, no_adj = full_grid["observed"].to_numpy(dtype=bool), _no_adjustment_instruments(full_grid)
+    adj_obs = observed & (~full_grid["instrument_id"].isin(no_adj).to_numpy(dtype=bool) if no_adj else True)
+    numeric_f, invalid_f = _coerce_positive_factors(full_grid[factor_col])
+    if (invalid_f & adj_obs).any(): return [], False
+    valid = adj_obs & ~invalid_f
+    if not valid.any(): return [], True
+    f_df = pd.DataFrame({
+        "instrument_id": full_grid.loc[valid, "instrument_id"].to_numpy(),
+        "timestamp_utc": full_grid.loc[valid, "timestamp_utc"].to_numpy(),
+        "_f": numeric_f.loc[valid].to_numpy(dtype=float),
+    }).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+    prev_f = f_df.groupby("instrument_id", sort=False, observed=True)["_f"].shift(1)
+    changed = f_df.loc[prev_f.notna() & (f_df["_f"] != prev_f), _BAR_KEYS]
+    if changed.empty: return [], True
+    matched = changed.merge(full_window[[*_BAR_KEYS, _AVAILABLE]].drop_duplicates(subset=_BAR_KEYS), on=_BAR_KEYS, how="left", validate="one_to_one")
+    return ([], False) if matched[_AVAILABLE].isna().any() else (sorted({int(v) for v in _utc_ns(matched[_AVAILABLE])}), True)
+
+
+def run_same_anchor_bar_slot(
+    self, clock: pd.DataFrame, targets: pd.DataFrame, *,
+    remember_market_bars: Callable, pit_replay_fn: Callable, force_recalculate: bool = False, remember: bool = False,
+) -> tuple[str, pd.DataFrame]:
+    """Fold consecutive dynamic_pit bar_grid cutoffs between adjustment-factor change dates."""
+    from utils.data_revision import window_factor_input_fingerprint
+    from utils.factor_core import bar_bridge
+    from utils.slots.contracts import ReplayPrefetchMode
+
+    fallback = lambda: ("pit_replay", pit_replay_fn(self, clock, targets, force_recalculate=force_recalculate, remember=remember, calculate=True))
+    if targets.empty: return fallback()
+    replay_mod = self._slot_replay_module()
+    max_cutoff = targets[_AVAILABLE].max()
+    full_window = clock.loc[clock[_AVAILABLE].le(max_cutoff)]
+    prefetched, full_grid = replay_mod.build_prefetched_bar_reader(
+        self, full_window, max_cutoff, read_uncached_fn=bar_bridge._read_slot_bars_uncached,
+        metadata_for_fn=bar_bridge._metadata_for, raw_coverage_attrs_fn=bar_bridge._raw_coverage_attrs,
+        eager=True, prefetch_mode=ReplayPrefetchMode.RAW_PLUS_DYNAMIC_PIT,
+    )
+    if prefetched is None or full_grid is None: return fallback()
+    sorted_breaks, ok = _bar_factor_change_break_cutoffs(self, full_window, full_grid)
+    if not ok: return fallback()
+    target_groups = {cutoff: grp for cutoff, grp in targets.groupby(_AVAILABLE, sort=True)}
+    segments, prev_ns = [], None
+    for cutoff in target_groups:
+        c_ns = int((cutoff.tz_convert("UTC") if cutoff.tzinfo is not None else cutoff.tz_localize("UTC")).value)
+        if not segments or (prev_ns is not None and bisect_right(sorted_breaks, prev_ns) != bisect_right(sorted_breaks, c_ns)):
+            segments.append([cutoff])
+        else:
+            segments[-1].append(cutoff)
+        prev_ns = c_ns
+    if all(len(seg) == 1 for seg in segments): return fallback()
+
+    values, diagonals, coverage, window_bars = [], [], {}, None
+    has_input_fp = self.slot.slot_data_fingerprint in (None, slot_market_db_identity(self.slot))
+    input_hash = hashlib.sha256() if has_input_fp else None
+    clock_avail_ns = replay_mod.utc_ns(clock[_AVAILABLE]) if not clock.empty else np.empty(0, dtype=np.int64)
+    expand_session = (
+        bar_bridge._session_rollup(self) and len(targets) < len(clock)
+        and "session_id" in targets.columns and "session_id" in clock.columns
+        and not targets.duplicated(["instrument_id", "session_id"]).any()
+    )
+    for seg in segments:
+        anchor = seg[-1]
+        a_ns = int((anchor.tz_convert("UTC") if anchor.tzinfo is not None else anchor.tz_localize("UTC")).value)
+        window = clock.iloc[np.flatnonzero(clock_avail_ns <= a_ns)]
+        seg_targets = target_groups[seg[0]] if len(seg) == 1 else pd.concat([target_groups[c] for c in seg], ignore_index=True)
+        take = pd.DataFrame({col: seg_targets[col].to_numpy() for col in _BAR_KEYS})
+        self._slot_input_window = (window, anchor)
+        try:
+            window_bars, raw, calendars = prefetched(self)
+            if remember:
+                ra = raw.attrs
+                raw.attrs = {}
+                try: raw_no = raw.copy(deep=False)
+                finally: raw.attrs = ra
+                rem_keys = (clock.merge(seg_targets[["instrument_id", "session_id"]].drop_duplicates(), on=["instrument_id", "session_id"], how="inner")[_BAR_KEYS] if expand_session else take)
+                d_row = rem_keys.merge(raw_no, on=_BAR_KEYS, validate="one_to_one")
+                d_row.attrs = {}
+                diagonals.append(d_row)
+                bar_bridge._merge_raw_coverage(coverage, window_bars.attrs)
+            if input_hash is not None: input_hash.update(bytes.fromhex(replay_input_digest(raw)))
+            remember_market_bars(self, window_bars, raw, calendars)
+            values.append(bar_bridge._bar_window_values(self, raw, force_recalculate, targets=take))
+        finally:
+            del self._slot_input_window
+    if remember:
+        if diagonals:
+            grid = pd.concat(diagonals, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"])
+            bars = grid.loc[grid.observed].drop(columns="observed").reset_index(drop=True)
+            bars.attrs = {**window_bars.attrs, **bar_bridge._raw_coverage_attrs(coverage)}
+            grid.attrs = bars.attrs.copy()
+        else:
+            bars, grid, calendars = prefetched(self, expected=clock)
+        remember_market_bars(self, bars, grid.reset_index(drop=True), calendars)
+    result = pd.concat(values, ignore_index=True) if values else targets.iloc[:0][_BAR_KEYS].assign(factor_value=pd.Series(dtype=float))
+    provenance = window_factor_input_fingerprint(values)
+    if input_hash is not None: provenance["factor_input_sha256"] = input_hash.hexdigest()
+    result.attrs["factor_input_fingerprint"] = provenance
+    return "same_anchor_pit_replay", result
+
+
 def dispatch_causal_slot_values(
     self,
     clock: pd.DataFrame | None,
@@ -460,20 +576,35 @@ def dispatch_causal_slot_values(
     self.last_slot_execution_mode = mode
     metrics = dict(getattr(self, "last_performance_metrics", {}) or {})
     metrics.update({"slot_execution_mode": mode, "slot_execution_reason": reason, "slot_cache_hit": False})
+    is_dyn_bar = bar and mode_mod.uses_factor_adjusted_pricing(self)
+    planned_pit_mode = (
+        "one_pass" if (is_dyn_bar and reason == "dynamic_pit_one_pass")
+        else ("same_anchor_pit_replay" if (is_dyn_bar and reason == "dynamic_pit_same_anchor_pit_replay")
+              else ("pit_replay" if is_dyn_bar else None))
+    )
 
     inc_spec = mode_mod.get_incremental_spec(self)
     skip_panel_cache = not bar and getattr(self, "_panel_cache_disabled", False)
     pre_key = None if skip_panel_cache else cache_mod.build_slot_pre_read_cache_key(
         self, factor_base_cls, stock_filter_cls, apply_pit_adjustment,
         clock, targets, mode, remember=remember, incremental_spec=inc_spec,
+        pit_execution_mode=planned_pit_mode,
     )
     if not force_recalculate and pre_key is not None:
         cached = cache_mod.load_slot_pre_read_cache(self, pre_key, targets, remember=remember)
         if cached is not None:
+            cached_fp = cached.attrs.get("factor_input_fingerprint")
+            cached_pit = cached_fp.get("pit_execution_mode") if isinstance(cached_fp, dict) else None
+            if planned_pit_mode is not None and cached_pit != planned_pit_mode:
+                cached = None
+        if cached is not None:
             metrics["slot_cache_hit"] = True
+            if planned_pit_mode is not None:
+                metrics["pit_execution_mode"] = planned_pit_mode
             self.last_performance_metrics = metrics
             return cached
 
+    actual_pit_mode = planned_pit_mode
     if mode == "vectorized":
         if bar:
             result = run_vectorized_bar_slot(
@@ -488,12 +619,21 @@ def dispatch_causal_slot_values(
             remember_market_bars=remember_market_bars, pool_mask_fn=pool_mask_fn,
             get_incremental_spec_fn=mode_mod.get_incremental_spec, remember=remember,
         )
+    elif bar and reason == "dynamic_pit_same_anchor_pit_replay":
+        actual_pit_mode, result = run_same_anchor_bar_slot(
+            self, clock, targets, remember_market_bars=remember_market_bars,
+            pit_replay_fn=pit_replay_fn, force_recalculate=force_recalculate, remember=remember,
+        )
     else:
         result = pit_replay_fn(
             self, clock, targets, force_recalculate=force_recalculate, remember=remember, calculate=True,
         )
 
+    if actual_pit_mode is not None:
+        metrics["pit_execution_mode"] = actual_pit_mode
+        if isinstance(result.attrs.get("factor_input_fingerprint"), dict):
+            result.attrs["factor_input_fingerprint"]["pit_execution_mode"] = actual_pit_mode
     self.last_performance_metrics = metrics
-    if pre_key is not None:
+    if pre_key is not None and (planned_pit_mode is None or actual_pit_mode == planned_pit_mode):
         cache_mod.save_slot_pre_read_cache(self, pre_key, result, remember=remember)
     return result

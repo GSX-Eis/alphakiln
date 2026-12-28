@@ -4833,12 +4833,14 @@ def _apply_causal_gate_to_factor(
     apply_to_factor: bool,
     on_failure: str,
     has_pit_fallback: bool,
+    gate_scope: Mapping[str, Any] | None = None,
 ) -> CausalGateResult:
     if apply_to_factor:
         if gate_passed is None:
             for attr in (
                 "_causal_gate_passed",
                 "_causal_gate_price_scale_invariant",
+                "_causal_gate_scope",
                 "_verified_prepared_chunk_sizes",
             ):
                 getattr(factor, "__dict__", {}).pop(attr, None)
@@ -4847,6 +4849,16 @@ def _apply_causal_gate_to_factor(
         else:
             factor._causal_gate_passed = gate_passed
             factor._causal_gate_price_scale_invariant = result.price_scale_invariant
+            if gate_passed is True:
+                scope = dict(gate_scope) if gate_scope is not None else slot_execution_mode.build_causal_gate_scope(factor)
+                if scope is not None:
+                    factor._causal_gate_scope = scope
+                else:
+                    getattr(factor, "__dict__", {}).pop("_causal_gate_scope", None)
+            else:
+                getattr(factor, "__dict__", {}).pop("_causal_gate_scope", None)
+                if getattr(factor, "_causal_gate_scope", None) is not None:
+                    setattr(factor, "_causal_gate_scope", None)
         factor._causal_gate_report = result.to_dict()
         if gate_passed is False and on_failure == "fallback" and has_pit_fallback and result.resolved_mode != "rejected":
             factor.slot_execution_mode = "pit_replay"
@@ -5128,6 +5140,8 @@ def _resolve_causal_gate_outcome(
     bar_grid: bool,
     on_failure: str,
     failure_reason: str | None,
+    price_scale_invariant: bool | None = None,
+    causal_scope: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str, str, str, bool]:
     if causal_passed:
         if has_pit_fallback:
@@ -5138,6 +5152,8 @@ def _resolve_causal_gate_outcome(
                 bar_grid=bar_grid,
                 causal_verified=True,
                 require_causal_verification=True,
+                price_scale_invariant=price_scale_invariant,
+                causal_scope=causal_scope,
             )
             fast_allowed = resolved_mode in ("vectorized", "incremental")
         else:
@@ -5325,9 +5341,11 @@ def verify_factor_causality(
         else:
             getattr(factor, "__dict__", {}).pop("_verified_prepared_chunk_sizes", None)
 
+    gate_scope = slot_execution_mode.build_causal_gate_scope(factor) if causal_passed else None
     ok, status, resolved_mode, resolved_reason, fast_allowed = _resolve_causal_gate_outcome(
         factor, causal_passed=causal_passed, has_pit_fallback=has_pit_fallback, requested=requested,
         candidate_mode=candidate_mode, bar_grid=bar_grid, on_failure=on_failure, failure_reason=failure_reason,
+        price_scale_invariant=price_scale_invariant, causal_scope=gate_scope,
     )
 
     # Raw slots still run the generic replay check, but it supplies no adjustment evidence.
@@ -5370,6 +5388,7 @@ def verify_factor_causality(
         apply_to_factor=apply_to_factor,
         on_failure=on_failure,
         has_pit_fallback=has_pit_fallback,
+        gate_scope=gate_scope,
     )
     if (
         not cache_guard_tripped

@@ -2513,3 +2513,578 @@ def test_configured_index_pool_reentry() -> None:
         )
         cfg = {"_slot": slot, "start_date": start, "end_date": end}
         assert _precalculate_dynamic_pools(cfg, pools) == {"alias": expected}
+
+
+# ---------------------------------------------------------------------------
+# NERE-3539: Scope-Bound bar_grid one_pass / same_anchor_pit_replay & R1
+# ---------------------------------------------------------------------------
+def _build_16d_native_db(
+    db_path: Path,
+    *,
+    scale_k: float = 1.0,
+    future_shock_after_idx: int | None = None,
+    with_revision: bool = True,
+) -> tuple[Path, list[str]]:
+    """Build a compact 4-stock x 16-session native cn_equity_bars DuckDB for NERE-3539 tests."""
+    from utils.bars.catalog import create_bar_table
+    from utils.data_revision import advance_revision
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis import BarSchedule
+
+    open_days = [d.date() for d in pd.bdate_range("2026-01-05", periods=16)]
+    all_days = [d.date() for d in pd.date_range(open_days[0], open_days[-1])]
+    open_set = set(open_days)
+    cal = SessionCalendar.from_verified_sessions(
+        [pd.Timestamp(d) for d in open_days], open_days[0].isoformat(), open_days[-1].isoformat(),
+        calendar_id="XSHG", template_calendar="XSHG",
+    )
+    sched_1d = BarSchedule(cal, "1d")
+    d_starts = {d: sched_1d.for_session(d.isoformat())["start_utc"].iloc[0].to_pydatetime() for d in open_days}
+    insts = ("000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG")
+    base_px = {"000001.XSHE": 20.0, "000002.XSHE": 12.0, "600000.XSHG": 30.0, "600001.XSHG": 15.0}
+
+    with duckdb.connect(str(db_path)) as conn:
+        for freq in ("1d", "1w"):
+            create_bar_table(conn, freq)
+        conn.execute("""
+            CREATE TABLE main.equity_adjustment_factors_1d (
+                instrument_id VARCHAR, trade_date DATE, factor DOUBLE, ref_date DATE,
+                source VARCHAR DEFAULT 'synthetic', data_version VARCHAR DEFAULT 'v1'
+            );
+            CREATE TABLE main.equity_daily_limits_and_halt (
+                instrument_id VARCHAR, trade_date DATE, paused BOOLEAN,
+                high_limit DOUBLE, low_limit DOUBLE, pre_close DOUBLE,
+                source VARCHAR DEFAULT 'synthetic', data_version VARCHAR DEFAULT 'v1'
+            );
+            CREATE TABLE main.ref_trading_calendar (
+                calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN,
+                prev_trade_date DATE, next_trade_date DATE, source VARCHAR DEFAULT 'synthetic'
+            );
+            CREATE TABLE main.ref_security_master (
+                instrument_id VARCHAR, display_name VARCHAR, short_name VARCHAR,
+                list_date DATE, delist_date DATE, exchange VARCHAR, board VARCHAR, security_type VARCHAR,
+                source VARCHAR DEFAULT 'synthetic', data_version VARCHAR DEFAULT 'v1'
+            );
+        """)
+        cal_rows = [
+            ("XSHG", d, d in open_set,
+             next((x for x in reversed(open_days) if x < d), None),
+             next((x for x in open_days if x > d), None))
+            for d in all_days
+        ]
+        conn.executemany("INSERT INTO main.ref_trading_calendar VALUES (?,?,?,?,?,'synthetic')", cal_rows)
+        sec_rows = [
+            (inst, inst, inst, date(2020, 1, 2), None, "XSHE" if inst.endswith("XSHE") else "XSHG", "main", "stock")
+            for inst in insts
+        ]
+        conn.executemany("INSERT INTO main.ref_security_master VALUES (?,?,?,?,?,?,?,?,'synthetic','v1')", sec_rows)
+
+        bars_1d, adj_rows, halt_rows = [], [], []
+        for idx, d in enumerate(open_days):
+            for j, inst in enumerate(insts):
+                is_halted = inst == "000002.XSHE" and idx == 7
+                fac = 2.0 if (inst == "000001.XSHE" and idx >= 8) else (1.5 if (inst == "600000.XSHG" and idx >= 12) else 1.0)
+                split_mult = 1.0 / fac
+                trend = 1.0 + 0.03 * idx + 0.015 * np.sin(idx + j)
+                shock_px = 1e6 if (future_shock_after_idx is not None and idx > future_shock_after_idx) else 1.0
+                shock_vol = 0.0 if (future_shock_after_idx is not None and idx > future_shock_after_idx and j == 0) else 1.0
+                raw_c = base_px[inst] * trend * split_mult * scale_k * shock_px
+                raw_v = ((1000.0 + 25.0 * idx) * fac / scale_k) * shock_vol
+                adj_rows.append((inst, d, fac, open_days[-1]))
+                halt_rows.append((inst, d, is_halted, raw_c * 1.1, raw_c * 0.9, raw_c / 1.01))
+                if not is_halted:
+                    bars_1d.append((
+                        inst, d_starts[d], "1d", raw_c * 0.99, raw_c * 1.02, raw_c * 0.98, raw_c, raw_v,
+                        "synthetic", "v1", raw_c * raw_v, None, 48, 48, True,
+                    ))
+        bars_1w = []
+        sched_1w = BarSchedule(cal, "1w")
+        d_by_inst_day = {(r[0], d): r for d, rows_d in [(open_days[i], [b for b in bars_1d if b[1] == d_starts[open_days[i]]]) for i in range(len(open_days))] for r in rows_d}
+        for sid in cal.bar_grid("1w")["session_id"]:
+            w_start = sched_1w.for_session(sid)["start_utc"].iloc[0].to_pydatetime()
+            wk_days = [s.session_date for s in cal._week_on(sid, "ETH")]
+            for inst in ("000001.XSHE", "600000.XSHG"):
+                sub = [d_by_inst_day[(inst, date.fromisoformat(wd))] for wd in wk_days if (inst, date.fromisoformat(wd)) in d_by_inst_day]
+                bars_1w.append((
+                    inst, w_start, "1w",
+                    sub[0][3], max(r[4] for r in sub), min(r[5] for r in sub), sub[-1][6],
+                    sum(r[7] for r in sub), "synthetic", "v1", sum(r[10] for r in sub), None, len(sub), len(sub), True,
+                ))
+        bar_col_sql = "instrument_id, timestamp_utc, frequency, open, high, low, close, volume, source, data_version, money, factor, n_source_bars, n_expected_bars, is_complete"
+        conn.executemany(f"INSERT INTO main.market_bars_1d({bar_col_sql}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", bars_1d)
+        conn.executemany(f"INSERT INTO main.market_bars_1w({bar_col_sql}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", bars_1w)
+        conn.executemany("INSERT INTO main.equity_adjustment_factors_1d VALUES (?,?,?,?,'synthetic','v1')", adj_rows)
+        conn.executemany("INSERT INTO main.equity_daily_limits_and_halt VALUES (?,?,?,?,?,?,'synthetic','v1')", halt_rows)
+        if with_revision:
+            advance_revision(conn)
+
+    embed_market_db_profile(
+        db_path,
+        make_cn_equity_bars_profile(coverage_start=open_days[0].isoformat(), coverage_end=open_days[-1].isoformat()),
+    )
+    return db_path, [d.isoformat() for d in open_days]
+
+
+@pytest.fixture(scope="module")
+def native_16d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
+    return _build_16d_native_db(tmp_path_factory.mktemp("cn_eq_16d") / "native_16d.duckdb")
+
+
+def _make_native_ratio_factor(calls: list[int], *, contract=None, aux_features=None, causal_flag=True):
+    from utils.factor_base import FactorBase
+
+    class _NativeRatioBarFactor(FactorBase):
+        CAUSAL_VECTORIZED = causal_flag
+        FACTOR_CONTRACT = contract
+        AUX_FEATURES = aux_features
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            calls.append(len(data))
+            ordered = data.sort_values(["instrument_id", "timestamp_utc"])
+            ma3 = ordered.groupby("instrument_id", sort=False)["close"].transform(lambda s: s.rolling(3, min_periods=2).mean())
+            val = (ordered["close"] / ma3) - 1.0 + 1e-6 * (ordered["close"] * ordered["volume"])
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=val.reindex(data.index))
+
+        def _get_cache_inputs(self) -> dict:
+            return {"kind": "native_ratio_ma3"}
+
+    return _NativeRatioBarFactor
+
+
+def _make_native_nominal_factor(calls: list[int]):
+    from utils.factor_base import FactorBase
+
+    class _NativeNominalBarFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            calls.append(len(data))
+            ordered = data.sort_values(["instrument_id", "timestamp_utc"])
+            diff = ordered.groupby("instrument_id", sort=False)["close"].transform(lambda s: s - s.shift(1))
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=diff.reindex(data.index))
+
+        def _get_cache_inputs(self) -> dict:
+            return {"kind": "native_nominal_diff"}
+
+    return _NativeNominalBarFactor
+
+
+def test_nere3539_c1a_one_pass_prefix_invariance_under_future_shock(
+    native_16d_db: tuple[Path, list[str]], tmp_path: Path,
+) -> None:
+    """NERE-3539 C1-a (I1): Scope-Bound bar_grid one_pass preserves historical prefix under extreme future shock."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    base_db, days = native_16d_db
+    cut_idx = 10
+    shock_db = _clone_db(
+        base_db, tmp_path / "shock_16d.duckdb",
+        ("UPDATE main.market_bars_1d SET open=open*1e6, high=high*1e6, low=low*1e6, close=close*1e6 "
+         "WHERE CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE) > ?", [date.fromisoformat(days[cut_idx])]),
+        ("UPDATE main.market_bars_1d SET volume=0.0, money=0.0 "
+         "WHERE instrument_id='000001.XSHE' AND CAST(timezone('Asia/Shanghai', timestamp_utc) AS DATE) > ?", [date.fromisoformat(days[cut_idx])]),
+    )
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    base_pools = {days[0]: insts, days[6]: ["000001.XSHE", "600000.XSHG", "600001.XSHG"], days[11]: insts}
+    shock_pools = {days[0]: insts, days[6]: ["000001.XSHE", "600000.XSHG", "600001.XSHG"], days[11]: ["000001.XSHE"]}
+
+    c_base, c_shock = [], []
+    with _open_ro(base_db) as conn_b, _open_ro(shock_db) as conn_s:
+        slot_b = build_cn_equity_bars(conn_b, frequency="1d")
+        slot_s = build_cn_equity_bars(conn_s, calendar=slot_b.calendar, frequency="1d")
+        f_base = _make_native_ratio_factor(c_base)(
+            None, "c1a_base", days[0], days[-1], stock_pool=insts, slot=slot_b,
+            data_frequency="1d", analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period=base_pools, dynamic_pool_mode="factor",
+        )
+        f_shock = _make_native_ratio_factor(c_shock)(
+            None, "c1a_shock", days[0], days[-1], stock_pool=insts, slot=slot_s,
+            data_frequency="1d", analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period=shock_pools, dynamic_pool_mode="factor",
+        )
+        g_base = verify_factor_causality(f_base, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        g_shock = verify_factor_causality(f_shock, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        assert g_base.ok and g_base.causal_passed and g_base.resolved_mode == "vectorized" and g_base.resolved_reason == "dynamic_pit_one_pass"
+        assert g_shock.ok and g_shock.causal_passed and g_shock.resolved_mode == "vectorized"
+        c_base.clear(); c_shock.clear()
+
+        out_base = f_base.get_factor_values(force_recalculate=True)
+        out_shock = f_shock.get_factor_values(force_recalculate=True)
+
+    assert len(c_base) == 1 and len(c_shock) == 1
+    assert f_base.last_slot_execution_mode == "vectorized"
+    assert f_base.last_performance_metrics["pit_execution_mode"] == "one_pass"
+    assert out_base.attrs["factor_input_fingerprint"]["pit_execution_mode"] == "one_pass"
+
+    prefix_b = out_base.loc[out_base.index.tz_convert("Asia/Shanghai").normalize() <= pd.Timestamp(days[cut_idx], tz="Asia/Shanghai")]
+    prefix_s = out_shock.loc[out_shock.index.tz_convert("Asia/Shanghai").normalize() <= pd.Timestamp(days[cut_idx], tz="Asia/Shanghai")]
+    pd.testing.assert_frame_equal(prefix_b, prefix_s, check_exact=False, rtol=1e-7, atol=1e-9)
+    np.testing.assert_array_equal(prefix_b.isna(), prefix_s.isna())
+
+
+def test_nere3539_c1a_one_pass_matches_pit_replay(native_16d_db: tuple[Path, list[str]]) -> None:
+    """NERE-3539 C1-a / R1 P1-3 (I1): Scope-Bound bar_grid one_pass matches full reference pit_replay within <2s."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    base_db, days = native_16d_db
+    stocks = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    pools = {days[0]: stocks, days[6]: [stocks[0], *stocks[2:]], days[11]: stocks}
+    c_fast, c_ref = [], []
+    with _open_ro(base_db) as conn:
+        cfg = dict(
+            stock_pool=stocks, slot=build_cn_equity_bars(conn, frequency="1d"),
+            data_frequency="1d", analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        fast = _make_native_ratio_factor(c_fast)(None, "c1a_fast", days[0], days[-1], **cfg)
+        ref = _make_native_ratio_factor(c_ref)(None, "c1a_ref", days[0], days[-1], **cfg, slot_execution_mode="pit_replay")
+        gate = verify_factor_causality(fast, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        assert gate.resolved_reason == "dynamic_pit_one_pass"
+        c_fast.clear(); c_ref.clear()
+        actual = fast.get_factor_values(force_recalculate=True)
+        expected = ref.get_factor_values(force_recalculate=True)
+    assert len(c_fast) == 1 and len(c_ref) == len(days)
+    pd.testing.assert_frame_equal(actual, expected, check_exact=False, atol=1e-9, rtol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["end_date", "start_date", "calendar_hash", "data_revision", "feed_revision", "dynamic_pool_mode", "stock_pools_hash", "missing_revision"],
+)
+def test_nere3539_c1b_scope_bound_rejects_cross_window_and_scope_drift(
+    native_16d_db: tuple[Path, list[str]], tmp_path: Path, mutation: str,
+) -> None:
+    """NERE-3539 C1-b (I1): Scope-Bound admission rejects one_pass when any of the 6 scope keys drifts, feed switches DB, or revision is missing."""
+    from dataclasses import replace
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.data_revision import advance_revision
+    from utils.factor_base import FactorBase
+    from utils.factor_core.slot_execution_mode import resolve_slot_execution_mode
+
+    base_db, days = native_16d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    pools = {days[0]: insts, days[5]: ["000001.XSHE", "600000.XSHG"]}
+
+    if mutation == "feed_revision":
+        # Gate 1 R1 P0-1: retaining factor.db_connection while swapping slot.bar_feed to a revised DB must fail closed.
+        stock = "000001.XSHE"
+        revised = _clone_db(base_db, tmp_path / "revised_feed.duckdb", (
+            "UPDATE main.market_bars_1d SET volume = 0 WHERE instrument_id = ?", [stock],
+        ))
+        with duckdb.connect(str(revised)) as writer:
+            advance_revision(writer)
+        with _open_ro(base_db) as original, _open_ro(revised) as changed:
+            slot = build_cn_equity_bars(original, frequency="1d")
+            calls_p0: list[int] = []
+            factor = _make_native_ratio_factor(calls_p0)(
+                original, "revision", days[0], days[-1],
+                stock_pool=[stock, "600000.XSHG"], slot=slot,
+                data_frequency="1d", analysis_mode="cross_sectional",
+            )
+            from backtest_and_analysis.evaluation.causal_gate_cache import _resolve_reliable_data_revision
+            rev_before = _resolve_reliable_data_revision(factor, factor.slot)
+            report = verify_factor_causality(factor, use_cache=False, n_truncations=1, n_pit_samples=1)
+            assert report.causal_passed is True and report.price_scale_invariant is True
+            factor.slot = build_cn_equity_bars(changed, calendar=slot.calendar, frequency="1d")
+            assert _resolve_reliable_data_revision(factor, factor.slot) != rev_before
+            calls_p0.clear()
+            factor.get_factor_values(force_recalculate=True)
+            assert factor.last_performance_metrics["pit_execution_mode"] == "pit_replay"
+            assert len(calls_p0) == len(days)
+        return
+
+    if mutation == "missing_revision":
+        no_rev_db = _clone_db(base_db, tmp_path / "no_rev.duckdb", ("DROP TABLE meta.cache_revision", []))
+        with _open_ro(no_rev_db) as conn:
+            slot = build_cn_equity_bars(conn, frequency="1d")
+            calls: list[int] = []
+            fac = _make_native_ratio_factor(calls)(
+                None, "c1b_norev", days[0], days[9], stock_pool=insts, slot=slot,
+                data_frequency="1d", analysis_mode="cross_sectional",
+            )
+            gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+            assert gate.ok and gate.causal_passed and gate.resolved_mode == "pit_replay"
+            assert getattr(fac, "_causal_gate_scope", None) is None
+            calls.clear()
+            fac.get_factor_values(force_recalculate=True)
+            assert fac.last_slot_execution_mode == "pit_replay" and len(calls) == 10
+        return
+
+    db_use = _clone_db(base_db, tmp_path / "rev_bump.duckdb") if mutation == "data_revision" else base_db
+    with _open_ro(db_use) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        calls = []
+        fac = _make_native_ratio_factor(calls)(
+            None, f"c1b_{mutation}", days[1], days[9], stock_pool=insts, slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        )
+        gate = verify_factor_causality(fac, n_truncations=2, n_pit_samples=1, seed=7, use_cache=False)
+        assert gate.ok and gate.resolved_mode == "vectorized" and isinstance(fac._causal_gate_scope, dict)
+
+        if mutation == "end_date":
+            fac.end_date = days[-1]
+        elif mutation == "start_date":
+            fac.start_date = days[0]
+        elif mutation == "calendar_hash":
+            fac.calendar_hash = "0" * 64
+        elif mutation == "data_revision":
+            fac.source_revision = "rev_mutated_v2"
+        elif mutation == "dynamic_pool_mode":
+            fac.dynamic_pool_mode = "raw"
+        elif mutation == "stock_pools_hash":
+            fac.stock_pools_by_period = {days[0]: insts, days[5]: ["000001.XSHE"]}
+
+        mode, reason = resolve_slot_execution_mode(fac, FactorBase, bar_grid=True)
+        assert mode == "pit_replay" and f"causal_gate_scope_mismatch:{mutation}" in reason
+        calls.clear()
+        fac.get_factor_values(force_recalculate=True)
+        assert fac.last_slot_execution_mode == "pit_replay"
+        assert fac.last_performance_metrics["pit_execution_mode"] == "pit_replay"
+        assert len(calls) > 1
+
+    if mutation == "data_revision":
+        with duckdb.connect(str(db_use)) as wconn:
+            advance_revision(wconn)
+        with _open_ro(db_use) as rconn:
+            fac.slot = replace(slot, bar_feed=build_cn_equity_bars(rconn, frequency="1d").bar_feed)
+            fac.source_revision = None
+            mode2, reason2 = resolve_slot_execution_mode(fac, FactorBase, bar_grid=True)
+            assert mode2 == "pit_replay" and "causal_gate_scope_mismatch:data_revision" in reason2
+
+
+@pytest.mark.parametrize("pool_mode", ["factor", "raw", "both"])
+def test_nere3539_c3_dynamic_pool_reentry_one_pass_matches_pit_replay(
+    native_16d_db: tuple[Path, list[str]], pool_mode: str,
+) -> None:
+    """NERE-3539 C3 (I4): [0..4] in-pool, [5..9] out-of-pool, [10..15] re-entry matches pit_replay with 0 drift across A/B pool modes."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    base_db, days = native_16d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    reentry_pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"],
+        days[5]: ["000002.XSHE", "600000.XSHG", "600001.XSHG"],
+        days[10]: ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"],
+    }
+    c_fast, c_ref = [], []
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        common = dict(
+            stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=reentry_pools, dynamic_pool_mode=pool_mode,
+        )
+        f_fast = _make_native_ratio_factor(c_fast)(None, f"c3_fast_{pool_mode}", days[0], days[-1], **common)
+        f_ref = _make_native_ratio_factor(c_ref)(None, f"c3_ref_{pool_mode}", days[0], days[-1], **common, slot_execution_mode="pit_replay")
+        gate = verify_factor_causality(f_fast, n_truncations=2, n_pit_samples=2, seed=11, use_cache=False)
+        assert gate.ok and gate.resolved_mode == "vectorized"
+        c_fast.clear(); c_ref.clear()
+        out_fast = f_fast.get_factor_values(force_recalculate=True)
+        out_ref = f_ref.get_factor_values(force_recalculate=True)
+
+    assert len(c_fast) == 1 and len(c_ref) == len(days)
+    pd.testing.assert_frame_equal(out_fast, out_ref, check_exact=False, rtol=1e-7, atol=1e-9)
+    np.testing.assert_array_equal(out_fast.isna(), out_ref.isna())
+    # Out-of-pool [5..9] must be NaN for 000001.XSHE in all modes.
+    assert out_fast["000001.XSHE"].iloc[5:10].isna().all()
+    # Re-entry day 10: Class A ('factor') preserves out-of-pool history -> finite on day 10; Class B ('raw'/'both') masks input -> NaN on day 10, finite on day 11.
+    if pool_mode == "factor":
+        assert np.isfinite(out_fast["000001.XSHE"].iloc[10])
+    else:
+        assert pd.isna(out_fast["000001.XSHE"].iloc[10])
+        assert np.isfinite(out_fast["000001.XSHE"].iloc[11])
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_nere3539_c4_i7_scale_invariance_under_one_pass(
+    native_16d_db: tuple[Path, list[str]], tmp_path: Path, scale_k: float,
+) -> None:
+    """NERE-3539 C4-1 (I7): OHLC * k and volume / k leaves one_pass output invariant within tolerance."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    base_db, days = native_16d_db
+    scaled_db = _clone_db(
+        base_db, tmp_path / f"scale_{scale_k}.duckdb",
+        ("UPDATE main.market_bars_1d SET open=open*?, high=high*?, low=low*?, close=close*?, volume=volume/?",
+         [scale_k, scale_k, scale_k, scale_k, scale_k]),
+    )
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    c0, c1 = [], []
+    with _open_ro(base_db) as conn0, _open_ro(scaled_db) as conn1:
+        s0 = build_cn_equity_bars(conn0, frequency="1d")
+        s1 = build_cn_equity_bars(conn1, calendar=s0.calendar, frequency="1d")
+        f0 = _make_native_ratio_factor(c0)(
+            None, "c4_base", days[0], days[-1], stock_pool=insts, slot=s0,
+            data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        f1 = _make_native_ratio_factor(c1)(
+            None, f"c4_k_{scale_k}", days[0], days[-1], stock_pool=insts, slot=s1,
+            data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        assert verify_factor_causality(f0, n_truncations=1, n_pit_samples=1, seed=5, use_cache=False).resolved_mode == "vectorized"
+        assert verify_factor_causality(f1, n_truncations=1, n_pit_samples=1, seed=5, use_cache=False).resolved_mode == "vectorized"
+        c0.clear(); c1.clear()
+        out0 = f0.get_factor_values(force_recalculate=True)
+        out1 = f1.get_factor_values(force_recalculate=True)
+    assert len(c0) == 1 and len(c1) == 1
+    pd.testing.assert_frame_equal(out0, out1, check_exact=False, rtol=1e-7, atol=1e-9)
+
+
+@pytest.mark.parametrize("reject_case", ["psi_false", "contract_psi_false", "aux_revision", "weekly_1w", "explicit_pit_window", "contract_lookback"])
+def test_nere3539_c4_fail_closed_rejection_and_same_anchor_parity(
+    native_16d_db: tuple[Path, list[str]], reject_case: str,
+) -> None:
+    """NERE-3539 C4-2 / R1 P0-2 (I7): non-admissible conditions mechanically reject one_pass/folding; same_anchor_pit_replay matches pit_replay."""
+    from dataclasses import replace
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.contracts.factor_contract import FactorContract
+    from utils.factor_base import FactorBase
+    from utils.factor_core.slot_execution_mode import resolve_slot_execution_mode
+
+    base_db, days = native_16d_db
+    insts = ["000001.XSHE", "600000.XSHG"]
+    with _open_ro(base_db) as conn:
+        freq = "1w" if reject_case == "weekly_1w" else "1d"
+        slot = build_cn_equity_bars(conn, frequency=freq)
+        if reject_case == "contract_lookback":
+            class _CumulativeBars(FactorBase):
+                CAUSAL_VECTORIZED = True
+                FACTOR_CONTRACT = FactorContract(lookback_sessions=3)
+                def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                    counts = data.groupby("instrument_id").cumcount().astype(float)
+                    return data[["timestamp_utc", "instrument_id"]].assign(factor_value=counts)
+
+            cfg = dict(stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional")
+            fac = _CumulativeBars(None, "lookback", days[0], days[-1], **cfg)
+            ref = _CumulativeBars(None, "ref", days[0], days[-1], **cfg, slot_execution_mode="pit_replay")
+            assert verify_factor_causality(fac, use_cache=False, n_truncations=1, n_pit_samples=1).causal_passed
+            expected = ref.get_factor_values(force_recalculate=True)
+            actual = fac.get_factor_values(force_recalculate=True)
+            assert expected[insts[0]].iloc[3] == 2.0
+            assert fac.last_performance_metrics["pit_execution_mode"] == "pit_replay"
+            pd.testing.assert_frame_equal(actual, expected)
+            return
+        if reject_case == "aux_revision":
+            class _RevisingAux:
+                has_historical_revision = True
+                def read_aux_features(self, grid, *, features):
+                    return grid[["instrument_id", "timestamp_utc", "session_id"]].assign(available_at_utc=grid["timestamp_utc"])
+            slot = replace(slot, aux_features=_RevisingAux())
+
+        calls, ref_calls = [], []
+        if reject_case == "psi_false":
+            cls, ref_cls = _make_native_nominal_factor(calls), _make_native_nominal_factor(ref_calls)
+            kw: dict = {}
+        elif reject_case == "contract_psi_false":
+            contract = FactorContract(price_scale_invariant=False)
+            cls = _make_native_ratio_factor(calls, contract=contract)
+            ref_cls = _make_native_ratio_factor(ref_calls, contract=contract)
+            kw = {}
+        elif reject_case == "explicit_pit_window":
+            cls, ref_cls = _make_native_ratio_factor(calls), _make_native_ratio_factor(ref_calls)
+            kw = {"pit_window": 4}
+        else:
+            cls, ref_cls = _make_native_ratio_factor(calls), _make_native_ratio_factor(ref_calls)
+            kw = {}
+
+        fac = cls(None, f"c4_{reject_case}", days[0], days[-1], stock_pool=insts, slot=slot, data_frequency=freq, analysis_mode="cross_sectional", **kw)
+        ref = ref_cls(None, f"c4_ref_{reject_case}", days[0], days[-1], stock_pool=insts, slot=slot, data_frequency=freq, analysis_mode="cross_sectional", slot_execution_mode="pit_replay", **kw)
+
+        if reject_case == "weekly_1w":
+            from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+            fac._causal_gate_passed = True
+            fac._causal_gate_price_scale_invariant = True
+            fac._causal_gate_scope = build_causal_gate_scope(fac)
+            mode, reason = resolve_slot_execution_mode(fac, FactorBase, bar_grid=True)
+            assert mode == "pit_replay" and "weekly_intraweek_split_revision" in reason
+        else:
+            gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+            assert gate.ok and gate.resolved_mode == "pit_replay" and gate.fast_path_allowed is False
+            mode, _ = resolve_slot_execution_mode(fac, FactorBase, bar_grid=True)
+            assert mode == "pit_replay"
+
+        calls.clear(); ref_calls.clear()
+        out = fac.get_factor_values(force_recalculate=True)
+        out_ref = ref.get_factor_values(force_recalculate=True)
+        assert fac.last_slot_execution_mode == "pit_replay"
+        pd.testing.assert_frame_equal(out, out_ref, check_exact=False, rtol=1e-7, atol=1e-9)
+        if reject_case in ("psi_false", "contract_psi_false"):
+            assert fac.last_performance_metrics["pit_execution_mode"] == "same_anchor_pit_replay"
+            # 16 days with 2 split boundaries (day 8 & day 12) folds into 3 anchor segments instead of 16.
+            assert len(calls) == 3 and len(ref_calls) == len(days)
+        else:
+            assert fac.last_performance_metrics["pit_execution_mode"] == "pit_replay"
+
+
+def test_nere3539_r1_slot_replay_no_attrs_deepcopy_and_bool_is_complete(
+    native_16d_db: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3539 R1: _apply_dynamic_pit_slice avoids copy.deepcopy on attrs, preserves bool is_complete, and feed interns strings."""
+    import copy as copy_mod
+    from utils.factor_core import bar_bridge, slot_replay
+
+    base_db, days = native_16d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        fac = _make_native_ratio_factor([])(
+            None, "r1_probe", days[0], days[-1], stock_pool=insts, slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional",
+        )
+        bars, aligned, _ = bar_bridge._read_slot_bars_uncached(fac, adjust_signal=False)
+        assert aligned["is_complete"].dtype == np.dtype("bool")
+        assert (~aligned.loc[~aligned["observed"], "is_complete"]).all()
+        assert aligned.attrs is not bars.attrs and aligned.attrs["calendar_hash"] is not bars.attrs["calendar_hash"]
+        # Interned string keys share identity across repeated rows.
+        a_insts = [v for v in bars["instrument_id"].tolist() if v == "000001.XSHE"]
+        assert len(a_insts) > 1 and all(v is a_insts[0] for v in a_insts)
+
+        deepcopy_calls = [0]
+        orig_deepcopy = copy_mod.deepcopy
+
+        def _counting_deepcopy(obj, *a, **kw):
+            deepcopy_calls[0] += 1
+            return orig_deepcopy(obj, *a, **kw)
+
+        monkeypatch.setattr(copy_mod, "deepcopy", _counting_deepcopy)
+        cutoff = aligned["timestamp_utc"].max()
+        key = "000001.XSHE"
+        before = aligned.attrs["calendar_hash"][key]
+        got_bars, got_raw = slot_replay._apply_dynamic_pit_slice(
+            fac, slot, bars, aligned, cutoff, set(insts), set(insts),
+        )
+        assert deepcopy_calls[0] == 0
+        assert got_raw.attrs is not aligned.attrs and got_raw.attrs is not got_bars.attrs
+        assert got_raw.attrs["calendar_hash"] is not aligned.attrs["calendar_hash"]
+        got_raw.attrs["calendar_hash"][key] = "mutated"
+        assert aligned.attrs["calendar_hash"][key] == before
+        assert got_raw["is_complete"].dtype == np.dtype("bool")
+
+
+def test_nere3539_explicit_pit_does_not_reuse_folded_slot_cache(
+    native_16d_db: tuple[Path, list[str]], tmp_path: Path,
+) -> None:
+    """NERE-3539 R1 P1-1: explicit pit_replay must not hit pre-read cache written by same_anchor_pit_replay."""
+    from dataclasses import replace
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    db, days = native_16d_db
+    calls: list[int] = []
+    with _open_ro(db) as conn:
+        slot = replace(build_cn_equity_bars(conn, frequency="1d"), slot_data_fingerprint="synth-revision-v1")
+        factor = _make_native_nominal_factor(calls)(
+            None, "cache", days[0], days[-1],
+            stock_pool=["000001.XSHE", "600000.XSHG"], slot=slot, data_frequency="1d",
+            analysis_mode="cross_sectional", slot_config_hash="native-v1", cache_dir=str(tmp_path),
+        )
+        assert verify_factor_causality(factor, use_cache=False, n_truncations=1, n_pit_samples=1, seed=7).causal_passed
+        factor.get_factor_values(force_recalculate=True)
+        assert factor.last_performance_metrics["pit_execution_mode"] == "same_anchor_pit_replay"
+        factor.slot_execution_mode = "pit_replay"
+        calls.clear()
+        values = factor.get_factor_values()
+        assert len(calls) == len(days)
+        assert factor.last_performance_metrics["slot_cache_hit"] is False
+        assert factor.last_performance_metrics["pit_execution_mode"] == "pit_replay"
+        assert values.attrs["factor_input_fingerprint"]["pit_execution_mode"] == "pit_replay"
+
