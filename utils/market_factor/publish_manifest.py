@@ -150,10 +150,28 @@ def _store_paths(store_root: str) -> tuple[Path, Path, Path, Path]:
     return root, root / "parquet_data", root / "identities.jsonl", root / "batches.jsonl"
 
 
-def _build_approved_view_sql(manifest: PublishManifest, view_name: str) -> tuple[str, dict[tuple[str, str, str], int]]:
+def _resolve_qualified_view(connection: duckdb.DuckDBPyConnection, view_name: str) -> tuple[str, str | None]:
     reader._validate_view_name(view_name)
+    q = lambda ident: '"' + str(ident).replace('"', '""') + '"'
+    catalog, schema = connection.execute("SELECT current_catalog(), current_schema()").fetchone()
+    qualified = f"{q(catalog)}.{q(schema)}.{q(view_name)}"
+    row = connection.execute(
+        "SELECT sql FROM duckdb_views() WHERE database_name = ? AND schema_name = ? AND view_name = ?",
+        [str(catalog), str(schema), view_name],
+    ).fetchone()
+    return qualified, (str(row[0]) if row is not None and row[0] is not None else None)
+
+
+def _build_approved_view_sql(
+    manifest: PublishManifest, view_name: str, *, target_sql: str | None = None,
+) -> tuple[str, dict[tuple[str, str, str], int]]:
+    reader._validate_view_name(view_name)
+    view_ref = target_sql if target_sql is not None else f'"{view_name}"'
     if not manifest.approved_batches_by_id:
-        return reader.view_sql(Path("."), lambda: [], view_name), {}
+        empty_ddl = reader.view_sql(Path("."), lambda: [], view_name)
+        if target_sql is not None:
+            empty_ddl = empty_ddl.replace(f'CREATE OR REPLACE VIEW "{view_name}" AS ', f"CREATE OR REPLACE VIEW {view_ref} AS ", 1)
+        return empty_ddl, {}
     branches, expected = [], {}
     for fid, entry in sorted(manifest.approved_batches_by_id.items()):
         root, parquet_root, id_path, b_path = _store_paths(entry.store_root)
@@ -163,7 +181,7 @@ def _build_approved_view_sql(manifest: PublishManifest, view_name: str) -> tuple
         for shard in shards:
             key = (shard["factor_id"], shard["factor_identity_hash"], str(shard["batch_id"]))
             expected[key] = expected.get(key, 0) + int(shard["row_count"])
-    return f'CREATE OR REPLACE VIEW "{view_name}" AS ' + " UNION ALL ".join(branches), expected
+    return f"CREATE OR REPLACE VIEW {view_ref} AS " + " UNION ALL ".join(branches), expected
 
 
 def approved_view_sql(
@@ -240,9 +258,10 @@ def _verify_dual_paths(
     manifest: PublishManifest, *, view_name: str,
     deprecated_batches: Sequence[Mapping[str, str]] = (), removed_factor_ids: Sequence[str] = (),
     connection: duckdb.DuckDBPyConnection | None = None,
+    target_sql: str | None = None, execute_ddl: bool = True,
 ) -> dict[str, Any]:
-    view_ddl, expected = _build_approved_view_sql(manifest, view_name)
-    view_sum = reader._query_view_summary(view_ddl, view_name, connection=connection)
+    view_ddl, expected = _build_approved_view_sql(manifest, view_name, target_sql=target_sql)
+    view_sum = reader._query_view_summary(view_ddl, view_name, connection=connection, target_sql=target_sql, execute_ddl=execute_ddl)
     read_df = read_approved_values(manifest, connection=connection)
     read_by_factor: dict[str, int] = {}
     read_by_triple: dict[tuple[str, str, str], int] = {}
@@ -271,17 +290,34 @@ def _commit_change(
     previous: PublishManifest | None = None, **extra: Any,
 ) -> dict[str, Any]:
     verification = _verify_dual_paths(candidate, view_name=target_view, deprecated_batches=deprecated, removed_factor_ids=removed_fids)
-    if duckdb_conn is not None:
-        verification = _verify_dual_paths(candidate, view_name=target_view, deprecated_batches=deprecated, removed_factor_ids=removed_fids, connection=duckdb_conn)
-    try:
+    if duckdb_conn is None:
         sha = _atomic_write_manifest(path, candidate)
-    except OSError:
-        if duckdb_conn is not None:
-            if previous is not None:
-                create_approved_view(duckdb_conn, previous, view_name=target_view)
-            else:
-                duckdb_conn.execute(f'DROP VIEW IF EXISTS "{target_view}"')
-        raise
+    else:
+        qualified_view, existing_view_sql = _resolve_qualified_view(duckdb_conn, target_view)
+        qualified_ddl, _ = _build_approved_view_sql(candidate, target_view, target_sql=qualified_view)
+        restore_ddl = (
+            _build_approved_view_sql(previous, target_view, target_sql=qualified_view)[0]
+            if existing_view_sql is not None and previous is not None else None
+        )
+        view_mutated, committed = False, False
+        try:
+            duckdb_conn.execute("SET TimeZone = 'UTC'")
+            duckdb_conn.execute(qualified_ddl)
+            view_mutated = True
+            verification = _verify_dual_paths(
+                candidate, view_name=target_view, deprecated_batches=deprecated, removed_factor_ids=removed_fids,
+                connection=duckdb_conn, target_sql=qualified_view, execute_ddl=False,
+            )
+            sha = _atomic_write_manifest(path, candidate)
+            committed = True
+        finally:
+            if view_mutated and not committed:
+                if restore_ddl is not None:
+                    duckdb_conn.execute(restore_ddl)
+                else:
+                    duckdb_conn.execute(f"DROP VIEW IF EXISTS {qualified_view}")
+                    if existing_view_sql is not None:
+                        duckdb_conn.execute(existing_view_sql)
     payload = candidate.to_dict()
     return {
         "manifest_path": str(path), "manifest_sha256": sha, "deprecated_batches": list(deprecated),

@@ -1520,3 +1520,96 @@ def test_publish_rejects_mismatched_entry_key(tmp_path: Path, calendar: SessionC
     with pytest.raises(ValueError, match="factor_id"):
         apply_approved_publish(path, {"beta": value})
     assert not path.exists()
+
+
+def test_rollback_post_ddl_verification_failure_preserves_view(tmp_path: Path) -> None:
+    """R2 P0-1 (NERE-3483): TEMP table shadowing does not split official view and manifest on rollback."""
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "store")
+    path = tmp_path / "publish.json"
+    with duckdb.connect() as con:
+        for rev, month in (("v1", "01"), ("v2", "02")):
+            _, rec, _ = _commit_month_batch(
+                store, cal, factor_id="alpha", batch_id=rev, revision_id=rev,
+                start_session=f"2026-{month}-05", end_session=f"2026-{month}-27",
+            )
+            entry = _manifest_entry(store, "alpha", (rev,), rec["factor_identity_hash"], rev)
+            apply_approved_publish(path, [entry], duckdb_conn=con, view_name="published")
+        before = path.read_bytes()
+        con.execute("CREATE TEMP TABLE published AS SELECT * FROM memory.main.published LIMIT 0")
+        try:
+            rollback_to_last_known_good(path, duckdb_conn=con, view_name="published")
+        except (ValueError, duckdb.Error):
+            assert path.read_bytes() == before
+            expected = {"v2"}
+        else:
+            expected = {"v1"}
+        assert set(read_approved_values(path, connection=con).batch_id) == expected
+        assert {r[0] for r in con.execute("SELECT DISTINCT batch_id FROM memory.main.published").fetchall()} == expected
+
+
+@pytest.mark.parametrize("case", ["apply_initial_verify_fail", "rollback_verify_fail", "remove_disk_fail"])
+def test_post_ddl_failure_restores_or_cleans_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """R3 P0-1 (NERE-3483): post-DDL verify or disk failure atomically restores/drops official view across apply/rollback/remove."""
+    from utils.market_factor import publish_manifest as pm
+
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-02-27", rth_reference_calendar="XSHG")
+    store = MarketFactorValueStore(tmp_path / "store")
+    _, rec_a, _ = _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="v1", revision_id="v1",
+        start_session="2026-01-05", end_session="2026-01-27",
+    )
+    _commit_month_batch(
+        store, cal, factor_id="alpha", batch_id="v2", revision_id="v2",
+        start_session="2026-02-05", end_session="2026-02-27",
+    )
+    _, rec_b, _ = _commit_month_batch(
+        store, cal, factor_id="beta", batch_id="b1", revision_id="rb1",
+        start_session="2026-01-05", end_session="2026-01-27",
+    )
+    e_v1 = _manifest_entry(store, "alpha", ("v1",), rec_a["factor_identity_hash"], "v1", "1")
+    e_v2 = _manifest_entry(store, "alpha", ("v2",), rec_a["factor_identity_hash"], "v2", "2")
+    e_b = _manifest_entry(store, "beta", ("b1",), rec_b["factor_identity_hash"], "rb1", "3")
+    path = tmp_path / "publish.json"
+    orig_read = pm.read_approved_values
+
+    with duckdb.connect() as con:
+        if case == "apply_initial_verify_fail":
+            monkeypatch.setattr(
+                pm, "read_approved_values",
+                lambda m, connection=None, **kw: (_ for _ in ()).throw(ValueError("injected verify failure"))
+                if connection is con else orig_read(m, connection=connection, **kw),
+            )
+            with pytest.raises(ValueError, match="injected verify failure"):
+                apply_approved_publish(path, [e_v1], duckdb_conn=con, view_name="published")
+            assert not path.exists()
+            views = con.execute(
+                "SELECT view_name FROM duckdb_views() WHERE database_name = 'memory' AND schema_name = 'main' AND view_name = 'published'"
+            ).fetchall()
+            assert views == []
+        elif case == "rollback_verify_fail":
+            apply_approved_publish(path, [e_v1], duckdb_conn=con, view_name="published")
+            apply_approved_publish(path, [e_v2], duckdb_conn=con, view_name="published")
+            before = path.read_bytes()
+            monkeypatch.setattr(
+                pm, "read_approved_values",
+                lambda m, connection=None, **kw: (_ for _ in ()).throw(ValueError("injected post-ddl verify failure"))
+                if connection is con else orig_read(m, connection=connection, **kw),
+            )
+            with pytest.raises(ValueError, match="injected post-ddl verify failure"):
+                rollback_to_last_known_good(path, duckdb_conn=con, view_name="published")
+            assert path.read_bytes() == before
+            assert load_publish_manifest(path).last_known_good_approved_set["alpha"].approved_batch_ids == ("v1",)
+            assert orig_read(path, connection=con)["batch_id"].unique().tolist() == ["v2"]
+            assert con.execute("SELECT DISTINCT batch_id FROM memory.main.published").fetchall() == [("v2",)]
+        else:
+            apply_approved_publish(path, [e_v1, e_b], duckdb_conn=con, view_name="published")
+            before = path.read_bytes()
+            monkeypatch.setattr(pm, "_atomic_write_manifest", lambda p, m: (_ for _ in ()).throw(OSError("injected disk failure")))
+            with pytest.raises(OSError, match="injected disk failure"):
+                remove_published_factor(path, "beta", duckdb_conn=con, view_name="published")
+            assert path.read_bytes() == before
+            assert set(orig_read(path, connection=con)["factor_id"]) == {"alpha", "beta"}
+            assert {r[0] for r in con.execute("SELECT DISTINCT factor_id FROM memory.main.published").fetchall()} == {"alpha", "beta"}

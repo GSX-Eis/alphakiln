@@ -576,11 +576,16 @@ def _duckdb_session(connection: duckdb.DuckDBPyConnection | None) -> Iterator[du
             yield own_con
 
 
-def _query_view_summary(view_ddl: str, view_name: str, *, connection: duckdb.DuckDBPyConnection | None = None) -> dict[str, Any]:
+def _query_view_summary(
+    view_ddl: str, view_name: str, *, connection: duckdb.DuckDBPyConnection | None = None,
+    target_sql: str | None = None, execute_ddl: bool = True,
+) -> dict[str, Any]:
     _validate_view_name(view_name)
+    view_ref = target_sql if target_sql is not None else f'"{view_name}"'
     with _duckdb_session(connection) as con:
-        con.execute(view_ddl)
-        rows = con.execute(f'SELECT factor_id, factor_identity_hash, batch_id, COUNT(*) FROM "{view_name}" GROUP BY 1, 2, 3 ORDER BY 1, 2, 3').fetchall()
+        if execute_ddl:
+            con.execute(view_ddl)
+        rows = con.execute(f"SELECT factor_id, factor_identity_hash, batch_id, COUNT(*) FROM {view_ref} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3").fetchall()
     by_factor: dict[str, int] = {}
     by_triple: dict[tuple[str, str, str], int] = {}
     for fid, fhash, bid, count in rows:
