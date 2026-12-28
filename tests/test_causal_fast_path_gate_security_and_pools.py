@@ -2761,3 +2761,96 @@ def test_dynamic_pool_reentry_cross_section_isolation_ce13b(
         assert _select_out_of_pool_isolation_sessions(
             _SwapStub(), s_grid, s_grid["timestamp_utc"], [pd.Timestamp("2026-01-09T07:00:00Z")], max_sessions=1,
         ) == ["2026-01-09", "2026-01-08"]
+
+
+@pytest.mark.parametrize("mode", ["factor", "raw", "both"])
+def test_ghost_preserves_instrument_metadata_and_calendars(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], mode: str,
+) -> None:
+    """NERE-3545 R1 P1-1: ghost probe keeps instrument_metadata and market_calendars aligned across all pool modes."""
+    from contextlib import closing
+
+    class PointValueNormalized(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            meta = self.instrument_metadata.set_index("instrument_id")
+            point_value = meta.loc[data.instrument_id, "point_value"].to_numpy(dtype=float)
+            assert set(data["instrument_id"].unique()) <= set(self.market_calendars)
+            return data[["timestamp_utc", "instrument_id"]].assign(
+                factor_value=(data.close / data.open).to_numpy() * point_value,
+            )
+
+    db, _, raw = _native_bar_pool_mini_db
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+    pools = {"2026-01-05": [a, b, c], "2026-01-08": [c], "2026-01-09": [a, b, c]}
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw, connection=conn)
+        with closing(PointValueNormalized(
+            None, f"point_value_{mode}", "2026-01-05", "2026-01-13", slot=slot,
+            analysis_mode="cross_sectional", use_dynamic_pool=True,
+            stock_pools_by_period=pools, dynamic_pool_mode=mode,
+        )) as factor:
+            gate = verify_factor_causality(factor, n_truncations=2, n_pit_samples=1, use_cache=False)
+            assert gate.ok and gate.causal_passed and gate.failure_reason is None
+            assert "dynamic_pool_out_of_pool_isolation" in gate.checks_performed
+
+
+@pytest.mark.parametrize("mode", ["raw", "both"])
+@pytest.mark.parametrize("column, agg, leaky", [
+    ("source", "count", False),
+    ("paused", "sum", False),
+    ("source", "count", True),
+    ("paused", "sum", True),
+])
+def test_ce13a_non_numeric_pre_mask_and_contamination(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    column: str,
+    agg: str,
+    leaky: bool,
+) -> None:
+    """NERE-3545 R1 P1-3: raw/both pre-masks out-of-pool source/paused to zero contribution while rejecting actual contamination."""
+    from contextlib import closing
+    from utils.factor_core import bar_bridge
+
+    db, _, raw = _native_bar_pool_mini_db
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+    pools = {"2026-01-05": [a, b, c], "2026-01-08": [c], "2026-01-09": [a, b, c]}
+    read = bar_bridge._read_slot_bars_uncached
+
+    def read_with_values(factor, **kwargs):
+        bars, grid, calendars = read(factor, **kwargs)
+        outside = grid.session_id.eq("2026-01-08") & grid.instrument_id.eq(a)
+        return bars, grid.assign(source=np.where(outside, "synthetic", None), paused=outside), calendars
+
+    monkeypatch.setattr(bar_bridge, "_read_slot_bars_uncached", read_with_values)
+
+    class Section(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            col_s = data[column]
+            if leaky:
+                col_s = col_s.fillna("filled" if column == "source" else True)
+            values = col_s.groupby(data["session_id"]).transform(agg).astype(float)
+            if not leaky and self.use_dynamic_pool:
+                assert values[data.session_id.eq("2026-01-08")].eq(0.0).all()
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=values)
+
+    with duckdb.connect(str(db), read_only=True) as conn, closing(Section(
+        None, f"ce13a_premask_{mode}_{column}_{leaky}", "2026-01-05", "2026-01-13",
+        slot=build_slot_from_config(raw, connection=conn), analysis_mode="cross_sectional",
+        use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode=mode,
+    )) as factor:
+        gate = verify_factor_causality(factor, n_truncations=2, n_pit_samples=1, use_cache=False)
+        assert "dynamic_pool_out_of_pool_isolation" in gate.checks_performed
+        if leaky:
+            assert (gate.ok, gate.causal_passed, gate.failure_reason) == (
+                False, False, "out_of_pool_section_contamination",
+            )
+        else:
+            assert gate.ok and gate.causal_passed and gate.failure_reason is None

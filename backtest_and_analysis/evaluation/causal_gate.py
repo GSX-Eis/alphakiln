@@ -703,6 +703,86 @@ def _without_future_pool_members(
         factor.stock_pools_by_period = orig_pools
 
 
+def _clone_instrument_metadata_attrs(
+    attrs: Mapping[str, Any] | None,
+    source_id: Any,
+    clone_ids: Sequence[Any],
+) -> dict[str, Any]:
+    """Copy attrs and append cloned instrument_metadata records for synthetic probe instruments."""
+    if not attrs:
+        return {}
+    out = dict(attrs)
+    meta = out.get("instrument_metadata")
+    if not clone_ids or not isinstance(meta, (list, tuple)):
+        return out
+    entries = list(meta)
+    known = {e.get("instrument_id") for e in entries if isinstance(e, Mapping)}
+    base = next(
+        (e for e in entries if isinstance(e, Mapping) and str(e.get("instrument_id")) == str(source_id)),
+        next((e for e in entries if isinstance(e, Mapping)), None),
+    )
+    if base is None:
+        return out
+    for cid in clone_ids:
+        if cid not in known:
+            entries.append({**base, "instrument_id": cid})
+            known.add(cid)
+    out["instrument_metadata"] = entries
+    return out
+
+
+def _sync_probe_bar_context(
+    bars: pd.DataFrame | None,
+    grid: pd.DataFrame,
+    calendars: Any,
+) -> tuple[pd.DataFrame | None, Any]:
+    """Align bars.attrs['instrument_metadata'] and calendars with synthetic probe instruments in grid."""
+    if grid.empty or "instrument_id" not in grid.columns:
+        return bars, calendars
+    grid_ids = list(dict.fromkeys(grid["instrument_id"].tolist()))
+    cals_out = calendars
+    if isinstance(calendars, Mapping) and calendars:
+        missing_cals = [cid for cid in grid_ids if cid not in calendars]
+        if missing_cals:
+            cals_out = dict(calendars)
+            fallback_cal = next(iter(calendars.values()))
+            unique_cals = {id(c) for c in calendars.values()}
+            if len(unique_cals) == 1 or "timestamp_utc" not in grid.columns:
+                for cid in missing_cals:
+                    cals_out[cid] = fallback_cal
+            else:
+                by_inst_ts = {
+                    inst: tuple(grp["timestamp_utc"].tolist())
+                    for inst, grp in grid.loc[grid["instrument_id"].isin(calendars)].groupby("instrument_id", sort=False)
+                }
+                for cid in missing_cals:
+                    cid_ts = tuple(grid.loc[grid["instrument_id"].eq(cid), "timestamp_utc"].tolist())
+                    matched = next((inst for inst, ts in by_inst_ts.items() if ts == cid_ts), None)
+                    cals_out[cid] = calendars[matched] if matched is not None else fallback_cal
+
+    bars_out = bars
+    if isinstance(bars, pd.DataFrame) and isinstance(bars.attrs.get("instrument_metadata"), (list, tuple)):
+        entries = list(bars.attrs["instrument_metadata"])
+        known = {e.get("instrument_id") for e in entries if isinstance(e, Mapping)}
+        missing_meta = [cid for cid in grid_ids if cid not in known]
+        if missing_meta:
+            grid_meta = grid.attrs.get("instrument_metadata")
+            grid_by_id = (
+                {e.get("instrument_id"): e for e in grid_meta if isinstance(e, Mapping)}
+                if isinstance(grid_meta, (list, tuple))
+                else {}
+            )
+            fallback_meta = next((e for e in entries if isinstance(e, Mapping)), None)
+            for cid in missing_meta:
+                if cid in grid_by_id:
+                    entries.append(dict(grid_by_id[cid]))
+                elif fallback_meta is not None:
+                    entries.append({**fallback_meta, "instrument_id": cid})
+            bars_out = bars.copy(deep=False)
+            bars_out.attrs = {**dict(bars.attrs), "instrument_metadata": entries}
+    return bars_out, cals_out
+
+
 def _augment_counterfactual_refs(
     grid: pd.DataFrame,
     future_keys: pd.DataFrame,
@@ -755,7 +835,7 @@ def _augment_counterfactual_refs(
         ref_ids.append(ref_id)
     aug = pd.concat(parts, ignore_index=True)
     if grid.attrs:
-        aug.attrs = dict(grid.attrs)
+        aug.attrs = _clone_instrument_metadata_attrs(grid.attrs, base_inst, ref_ids)
     return aug, tuple(ref_ids)
 
 
@@ -820,7 +900,7 @@ def _append_ghost_out_of_pool_instrument(grid: pd.DataFrame) -> pd.DataFrame:
             grid_clean[col] = grid_clean[col].astype(ghost[col].dtype)
     aug = pd.concat([grid_clean, ghost], ignore_index=True)
     if grid.attrs:
-        aug.attrs = dict(grid.attrs)
+        aug.attrs = _clone_instrument_metadata_attrs(grid.attrs, base_inst, (ghost_id,))
     return aug
 
 
@@ -3128,9 +3208,10 @@ def _verify_slot_factor(
                     eval_clk = pd.concat([clk_clean, extra_clk], ignore_index=True)
                     if clock.attrs:
                         eval_clk.attrs = dict(clock.attrs)
+            iso_bars, iso_cals = _sync_probe_bar_context(bars_iso, mg, cals_iso)
             return _build_slot_runner(
                 factor, candidate_mode=candidate_mode, bar_grid=True,
-                read_slot_bars=lambda *a, _b=bars_iso, _g=mg, _c=cals_iso, **kw: (_b, _g, _c),
+                read_slot_bars=lambda *a, _b=iso_bars, _g=mg, _c=iso_cals, **kw: (_b, _g, _c),
                 pit_read_slot_bars=None, single_anchor_reader=None,
             )(eval_clk, clock)
 
@@ -4022,9 +4103,15 @@ def _verify_dynamic_bar_grid_factor(
 
         def _eval_iso_masked(masked_src: pd.DataFrame) -> pd.DataFrame:
             if pit_enabled:
-                _bind_bar_context(factor, fixed_full_bars, masked_src, calendars)
+                iso_bars, iso_cals = _sync_probe_bar_context(fixed_full_bars, masked_src, calendars)
+                _bind_bar_context(factor, iso_bars, masked_src, iso_cals)
                 return _eval_bar_grid_factor_frame(factor, masked_src, bar_factor_frame=bar_factor_frame)
-            return _eval_bar_win(masked_src, None)
+            iso_bars, iso_cals = _sync_probe_bar_context(bars, masked_src, calendars)
+            win_in = _prepare_bar_window_input(
+                factor, iso_bars, masked_src, iso_cals, pit_enabled=False, pit_factor_col=pit_factor_col,
+                pit_as_of=None,
+            )
+            return _eval_bar_grid_factor_frame(factor, win_in, bar_factor_frame=bar_factor_frame)
 
         _run_dynamic_pool_isolation_probe(
             factor, iso_src, iso_times, pool_bar_cutoffs, full_df,

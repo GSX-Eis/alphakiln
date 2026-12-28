@@ -1059,25 +1059,32 @@ def test_portfolio_missing_returns_preserves_weights_and_turnover_i1(monkeypatch
     ret_missing[1, [1, 3]] = np.nan
     ret_missing[2, 0] = np.nan
 
-    real, seen = pm_mod._build_portfolio_metrics_from_bars, []
+    real, real_to, seen, seen_w = pm_mod._build_portfolio_metrics_from_bars, pm_mod._bar_turnover, [], []
 
     def capture(**kw):
         seen.append({k: np.asarray(kw[k]).copy() for k in ("bar_pnl", "bar_turnover", "long_count", "short_count")})
         return real(**kw)
 
+    def capture_weights(weights: np.ndarray) -> np.ndarray:
+        seen_w.append(weights.copy())
+        return real_to(weights)
+
     monkeypatch.setattr(pm_mod, "_build_portfolio_metrics_from_bars", capture)
+    monkeypatch.setattr(pm_mod, "_bar_turnover", capture_weights)
     dates = pd.date_range("2025-01-02", periods=len(factor))
     idx = pd.MultiIndex.from_product([dates, list("ABCD")], names=["date", "asset"])
 
     def _run(r: np.ndarray):
         seen.clear()
+        seen_w.clear()
         p = EvaluationPanel.from_long(pd.DataFrame({"factor": factor.ravel(), 1: r.ravel()}, index=idx))
         res = evaluate_cross_section(p, hac_lag=0).portfolio_metrics
-        return res, seen[0]
+        return res, seen[0], seen_w[0]
 
-    pm_full, bars_full = _run(ret_full)
-    pm_miss, bars_miss = _run(ret_missing)
+    pm_full, bars_full, w_full = _run(ret_full)
+    pm_miss, bars_miss, w_miss = _run(ret_missing)
     assert pm_full is not None and pm_miss is not None
+    np.testing.assert_array_equal(w_miss, w_full)
     for key in ("bar_turnover", "long_count", "short_count"):
         np.testing.assert_array_equal(bars_miss[key], bars_full[key])
     assert pm_miss.turnover == pm_full.turnover and pm_miss.long_short_count == pm_full.long_short_count
