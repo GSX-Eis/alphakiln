@@ -2103,12 +2103,15 @@ def test_select_out_of_pool_isolation_sessions_prefers_non_terminal_lag_capable(
         "2026-01-09": ["A", "C"],
     })
     prio_tail = [pd.Timestamp("2026-01-08T07:00:00Z")]
-    assert _select_out_of_pool_isolation_sessions(fac_swap, grid, times, prio_tail, max_sessions=1) == ["2026-01-05"]
+    assert _select_out_of_pool_isolation_sessions(fac_swap, grid, times, prio_tail, max_sessions=1) == [
+        "2026-01-08", "2026-01-05",
+    ]
     assert _select_out_of_pool_isolation_sessions(fac_swap, grid, times, prio_tail, max_sessions=2) == [
-        "2026-01-05", "2026-01-08",
+        "2026-01-08", "2026-01-09", "2026-01-05",
     ]
 
-    # Preserve priority terminal switch session (01-09) while putting a lag-capable session (01-05) first.
+    # Preserve priority terminal switch session (01-09) while appending a supplemental lag-capable session (01-05)
+    # when max_sessions=1, and placing lag-capable first when already inside max_sessions=2.
     fac_two_lag = _StubFactor({
         "2026-01-05": ["A", "B"],
         "2026-01-06": ["A", "B"],
@@ -2116,7 +2119,7 @@ def test_select_out_of_pool_isolation_sessions_prefers_non_terminal_lag_capable(
         "2026-01-09": ["B", "C"],
     })
     assert _select_out_of_pool_isolation_sessions(fac_two_lag, grid, times, prio_tail, max_sessions=1) == [
-        "2026-01-05",
+        "2026-01-09", "2026-01-05",
     ]
     assert _select_out_of_pool_isolation_sessions(fac_two_lag, grid, times, prio_tail, max_sessions=2) == [
         "2026-01-05", "2026-01-09",
@@ -2215,4 +2218,166 @@ def test_isolation_preserves_same_day_check_at_terminal_pool_switch(
             factor.close()
 
 
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_isolation_preserves_middle_disjoint_pool_boundary_cb5(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str,
+) -> None:
+    """NERE-3535 (CB-5 · I1): supplemental lag probe never evicts priority pool-switch same-day boundary."""
+    db, pit, raw = _native_bar_pool_mini_db
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
 
+    class BoundarySection(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ab_mean = data.loc[data["instrument_id"].isin([a, b])].groupby("session_id")["close"].mean()
+            values = data["close"].where(data["session_id"].ne("2026-01-09"), data["session_id"].map(ab_mean))
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=values)
+
+    pools = {"2026-01-05": [a], "2026-01-09": [b], "2026-01-12": [c]}
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        factor = BoundarySection(
+            None, f"boundary_section_{slot_kind}", "2026-01-05", "2026-01-13",
+            slot=slot, use_dynamic_pool=True, stock_pools_by_period=pools,
+            analysis_mode="cross_sectional",
+        )
+        try:
+            gate = verify_factor_causality(factor, n_truncations=3, n_pit_samples=2, use_cache=False)
+            assert (gate.ok, gate.failure_reason) == (False, "out_of_pool_section_contamination")
+            assert "dynamic_pool_out_of_pool_isolation" in gate.checks_performed
+        finally:
+            factor.close()
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+@pytest.mark.parametrize("case", ["rolling_section", "lag2_leak"])
+def test_isolation_reentry_rolling_section_and_lag2_cb6(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str, case: str,
+) -> None:
+    """NERE-3535 (CB-6 · I1/I4): allow compliant I4 reentry rolling + in-pool section while blocking lag-2 leaks."""
+    class RollingSection(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            keep = [i in self.get_stock_pool_for_date(s) for i, s in zip(data["instrument_id"], data["session_id"])]
+            x = (data["close"] / ma).where(keep)
+            return data[["timestamp_utc", "instrument_id"]].assign(
+                factor_value=x / x.groupby(data["session_id"]).transform("sum")
+            )
+
+    class Lag2CsLeak(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            lag_mean = data.groupby("session_id")["close"].mean().sort_index().shift(2)
+            return data[["timestamp_utc", "instrument_id"]].assign(
+                factor_value=data["session_id"].map(lag_mean)
+            )
+
+    db, pit, raw = _native_bar_pool_mini_db
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2026-01-05": [a, b], "2026-01-08": [b], "2026-01-09": [a, b]}
+    cls = RollingSection if case == "rolling_section" else Lag2CsLeak
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        factor = cls(
+            None, f"cb6_{case}_{slot_kind}", "2026-01-05", "2026-01-13",
+            slot=slot, use_dynamic_pool=True, stock_pools_by_period=pools,
+            analysis_mode="cross_sectional",
+        )
+        orig_pools = {k: list(v) for k, v in factor.stock_pools_by_period.items()}
+        try:
+            gate = verify_factor_causality(factor, n_truncations=3, n_pit_samples=2, use_cache=False)
+            assert factor.stock_pools_by_period == orig_pools
+            assert "dynamic_pool_out_of_pool_isolation" in gate.checks_performed
+            if case == "rolling_section":
+                assert gate.ok and gate.causal_passed and gate.failure_reason is None
+            else:
+                assert (gate.ok, gate.causal_passed, gate.failure_reason) == (
+                    False, False, "out_of_pool_section_contamination",
+                )
+        finally:
+            factor.close()
+
+
+@pytest.mark.parametrize("slot_kind", ["raw", "pit"])
+def test_reentry_normalized_lag_leak(
+    _native_bar_pool_mini_db: tuple[Path, Path, Path], slot_kind: str,
+) -> None:
+    """NERE-3535 R1 P1-1 (I1/I4): counterfactual pool normalization never masks real lagged cross-section leaks."""
+    from contextlib import closing
+
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2026-01-05": [a, b], "2026-01-08": [b], "2026-01-09": [a, b]}
+
+    class LaggedNormalized(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 0
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            day, inst = data["session_id"], data["instrument_id"]
+            ret = data.groupby(inst)["close"].pct_change(fill_method=None) * (1 + inst.eq(a))
+            lag = ret.groupby(day).mean().sort_index().shift(1)
+            keep = [i in self.get_stock_pool_for_date(s) for i, s in zip(inst, day)]
+            x = (1 + day.map(lag).where(day.eq("2026-01-09") & inst.eq(b), 0)).where(keep)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=x / x.groupby(day).transform("sum"))
+
+    db, pit, raw = _native_bar_pool_mini_db
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(raw if slot_kind == "raw" else pit, connection=conn)
+        with closing(LaggedNormalized(
+            None, f"lagged_normalized_{slot_kind}", "2026-01-05", "2026-01-13", slot=slot,
+            use_dynamic_pool=True, stock_pools_by_period=pools, analysis_mode="cross_sectional",
+        )) as factor:
+            gate = verify_factor_causality(factor, n_truncations=3, n_pit_samples=2, use_cache=False)
+            assert (gate.ok, gate.failure_reason) == (False, "out_of_pool_section_contamination")
+
+
+def test_counterfactual_preserves_pre_window_membership() -> None:
+    """NERE-3535 R1 P1-2 (I4): monthly pool counterfactual preserves pre-window membership and month expiration."""
+    from contextlib import closing
+    from backtest_and_analysis.evaluation.causal_gate import _without_future_pool_members
+
+    a, b = "000001.XSHE", "000002.XSHE"
+    pools = {"2026-01": [b], "2026-02": [a, b]}
+    sessions = pd.Series(["2026-01-29", "2026-01-30", "2026-02-02"])
+    with closing(FactorBase(
+        None, "pool_history", "2026-01-29", "2026-02-02",
+        use_dynamic_pool=True, stock_pools_by_period=pools, data_bindings={},
+    )) as factor:
+        assert factor.get_stock_pool_for_date("2026-01-28") == [b]
+        assert factor.get_stock_pool_for_date("2026-03-02") == []
+        with _without_future_pool_members(factor, sessions, "2026-01-30", {a}) as applied:
+            assert applied
+            assert factor.get_stock_pool_for_date("2026-02-02") == [b]
+            assert factor.get_stock_pool_for_date("2026-01-28") == [b]
+            assert factor.get_stock_pool_for_date("2026-03-02") == []
+        assert factor.stock_pools_by_period == pools
+
+
+def test_counterfactual_refs_preserve_array_metadata() -> None:
+    """NERE-3535 R2 P1: stripping attrs before concat preserves ndarray instrument_metadata on input and output."""
+    from backtest_and_analysis.evaluation.causal_gate import _augment_counterfactual_refs
+
+    a, b = "000001.XSHE", "000002.XSHE"
+    days = np.repeat(["2026-01-05", "2026-01-08", "2026-01-09"], 2)
+    grid = pd.DataFrame({
+        "session_id": days,
+        "timestamp_utc": pd.to_datetime(days, utc=True),
+        "instrument_id": [a, b] * 3,
+        "close": np.arange(1.0, 7.0),
+    })
+    grid.attrs["instrument_metadata"] = [{"instrument_id": a, "custom": np.array([1, 2])}]
+    future = days > "2026-01-08"
+    pool = np.array([True, True, False, True, True, True])
+    masked = grid["instrument_id"].eq(a).to_numpy()
+    keys = grid.loc[future & pool & ~masked, ["timestamp_utc", "instrument_id"]]
+    augmented, refs = _augment_counterfactual_refs(grid, keys, future, pool, masked)
+    assert len(refs) == 2
+    np.testing.assert_array_equal(augmented.attrs["instrument_metadata"][0]["custom"], [1, 2])
+    np.testing.assert_array_equal(grid.attrs["instrument_metadata"][0]["custom"], [1, 2])
