@@ -1,4 +1,5 @@
 """Output normalization and calculation paths for FactorBase."""
+from contextlib import nullcontext
 import gc
 import time
 from typing import Any, Callable
@@ -129,17 +130,28 @@ def get_factor_values_unfiltered(self, factor_base_cls: type, force_recalculate:
     original_dynamic_pool_mode = getattr(self, 'dynamic_pool_mode', 'factor')
     had_cache_flag = hasattr(self, '_panel_cache_disabled')
     prev_cache_flag = getattr(self, '_panel_cache_disabled', False)
+    preserve_factor_pool_scope = (
+        bool(original_use_dynamic_pool) is True
+        and original_dynamic_pool_mode == 'factor'
+        and bool(getattr(self, 'stock_pools_by_period', None))
+    )
+    scope_ctx = (
+        factor_base_cls._slot_execution_bindings()[4]._unfiltered_factor_mode_scope_context(self)
+        if preserve_factor_pool_scope
+        else nullcontext()
+    )
 
     try:
         self.use_dynamic_pool = False
         self.dynamic_pool_mode = 'factor'  # 不在原始数据阶段过滤
         self._panel_cache_disabled = True
-        if callable(getattr(self, '_get_market_factor_values', None)):
-            return self._get_market_factor_values(force_recalculate)
-        return factor_base_cls._slot_execution_bindings()[5].run_prefetched_panel_slot(
-            self, factor_base_cls, force_recalculate=force_recalculate, use_cache=False,
-            metrics=self.last_performance_metrics,
-        )
+        with scope_ctx:
+            if callable(getattr(self, '_get_market_factor_values', None)):
+                return self._get_market_factor_values(force_recalculate)
+            return factor_base_cls._slot_execution_bindings()[5].run_prefetched_panel_slot(
+                self, factor_base_cls, force_recalculate=force_recalculate, use_cache=False,
+                metrics=self.last_performance_metrics,
+            )
     finally:
         if has_all_stocks:
             self.all_stocks = original_all_stocks

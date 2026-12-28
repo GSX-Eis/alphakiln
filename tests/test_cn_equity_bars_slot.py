@@ -2795,7 +2795,7 @@ def test_nere3539_c1b_scope_bound_rejects_cross_window_and_scope_drift(
 
     if mutation == "missing_revision":
         no_rev_db = _clone_db(base_db, tmp_path / "no_rev.duckdb", ("DROP TABLE meta.cache_revision", []))
-        with _open_ro(no_rev_db) as conn:
+        with duckdb.connect(str(no_rev_db)) as conn:
             slot = build_cn_equity_bars(conn, frequency="1d")
             calls: list[int] = []
             fac = _make_native_ratio_factor(calls)(
@@ -3087,4 +3087,158 @@ def test_nere3539_explicit_pit_does_not_reuse_folded_slot_cache(
         assert factor.last_performance_metrics["slot_cache_hit"] is False
         assert factor.last_performance_metrics["pit_execution_mode"] == "pit_replay"
         assert values.attrs["factor_input_fingerprint"]["pit_execution_mode"] == "pit_replay"
+
+
+# ---------------------------------------------------------------------------
+# NERE-3551 (F2): get_factor_values_unfiltered dynamic_pool_mode='factor' scope
+# ---------------------------------------------------------------------------
+def test_nere3551_f2a_unfiltered_dynamic_factor_mode_unlocks_one_pass(
+    native_16d_db: tuple[Path, list[str]],
+) -> None:
+    """NERE-3551 F2-a (I1/I4): unfiltered & chunked(0) unlock one_pass in factor mode and match pit_replay."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    base_db, days = native_16d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    reentry_pools = {
+        days[0]: list(insts),
+        days[5]: ["000002.XSHE", "600000.XSHG", "600001.XSHG"],
+        days[10]: list(insts),
+    }
+    c_fast, c_ref = [], []
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        common = dict(
+            stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=reentry_pools, dynamic_pool_mode="factor",
+        )
+        f_fast = _make_native_ratio_factor(c_fast)(None, "f2a_fast", days[0], days[-1], **common)
+        f_ref = _make_native_ratio_factor(c_ref)(
+            None, "f2a_ref", days[0], days[-1], **common, slot_execution_mode="pit_replay",
+        )
+        gate = verify_factor_causality(f_fast, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        assert gate.ok and gate.resolved_mode == "vectorized" and gate.resolved_reason == "dynamic_pit_one_pass"
+
+        c_fast.clear()
+        out_unfiltered = f_fast.get_factor_values_unfiltered()
+        assert len(c_fast) == 1
+        assert f_fast.last_slot_execution_mode == "vectorized"
+        assert f_fast.last_performance_metrics["pit_execution_mode"] == "one_pass"
+
+        c_fast.clear()
+        out_chunked0 = f_fast.get_factor_values_unfiltered_chunked(0)
+        assert len(c_fast) == 1
+        assert f_fast.last_slot_execution_mode == "vectorized"
+        assert f_fast.last_performance_metrics["pit_execution_mode"] == "one_pass"
+
+        c_ref.clear()
+        ref_unfiltered = f_ref.get_factor_values_unfiltered()
+        assert len(c_ref) == len(days)
+
+        # Out-of-pool T-1 cell (day 9 before day-10 re-entry) is finite in unfiltered union output.
+        assert np.isfinite(out_unfiltered["000001.XSHE"].iloc[9])
+        for actual in (out_unfiltered, out_chunked0):
+            np.testing.assert_array_equal(actual.isna(), ref_unfiltered.isna())
+            pd.testing.assert_frame_equal(actual, ref_unfiltered, check_exact=False, atol=1e-9, rtol=1e-7)
+
+        # Subsequent filtered get_factor_values() restores pool masking and still uses one_pass.
+        c_fast.clear()
+        out_filtered = f_fast.get_factor_values(force_recalculate=True)
+        ref_filtered = f_ref.get_factor_values(force_recalculate=True)
+        assert len(c_fast) == 1
+        assert f_fast.last_slot_execution_mode == "vectorized"
+        assert f_fast.last_performance_metrics["pit_execution_mode"] == "one_pass"
+        assert out_filtered["000001.XSHE"].iloc[5:10].isna().all()
+        assert np.isfinite(out_filtered["000001.XSHE"].iloc[10])
+        np.testing.assert_array_equal(out_filtered.isna(), ref_filtered.isna())
+        pd.testing.assert_frame_equal(out_filtered, ref_filtered, check_exact=False, atol=1e-9, rtol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["raw_unfiltered", "both_unfiltered", "manual_disable_pool", "chunked_subset", "exception_cleanup"],
+)
+def test_nere3551_f2b_unfiltered_scope_fail_closed_and_exception_cleanup(
+    native_16d_db: tuple[Path, list[str]], case: str,
+) -> None:
+    """NERE-3551 F2-b (I1/I4): raw/both unfiltered, manual pool toggle, chunk slice fail closed; errors restore ContextVar."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.factor_core.slot_execution_mode import _UNFILTERED_FACTOR_POOL_SCOPE_IDS
+
+    base_db, days = native_16d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600001.XSHG"]
+    pools = {
+        days[0]: list(insts),
+        days[5]: ["000002.XSHE", "600000.XSHG", "600001.XSHG"],
+        days[10]: list(insts),
+    }
+    pool_mode = "raw" if case == "raw_unfiltered" else ("both" if case == "both_unfiltered" else "factor")
+    calls: list[int] = []
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        cls = _make_native_ratio_factor(calls)
+        if case == "chunked_subset":
+            class _ChunkableNativeFactor(cls):
+                STOCK_CHUNK_INDEPENDENT = True
+            cls = _ChunkableNativeFactor
+        fac = cls(
+            None, f"f2b_{case}", days[0], days[-1], stock_pool=insts, slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode=pool_mode,
+        )
+        gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        assert gate.ok and gate.resolved_mode == "vectorized" and gate.resolved_reason == "dynamic_pit_one_pass"
+        calls.clear()
+
+        if case in ("raw_unfiltered", "both_unfiltered"):
+            fac.get_factor_values_unfiltered()
+            assert fac.last_slot_execution_mode == "pit_replay"
+            assert fac.last_performance_metrics["pit_execution_mode"] == "pit_replay"
+            assert "causal_gate_scope_mismatch:" in fac.last_performance_metrics["slot_execution_reason"]
+            assert len(calls) == len(days)
+        elif case == "manual_disable_pool":
+            fac.use_dynamic_pool = False
+            fac.get_factor_values(force_recalculate=True)
+            assert fac.last_slot_execution_mode == "pit_replay"
+            assert fac.last_performance_metrics["pit_execution_mode"] == "pit_replay"
+            assert "causal_gate_scope_mismatch:stock_pools_hash" in fac.last_performance_metrics["slot_execution_reason"]
+            assert len(calls) == len(days)
+        elif case == "chunked_subset":
+            observed_modes: list[tuple[int, str, str]] = []
+            orig_unfiltered = fac.get_factor_values_unfiltered
+
+            def _wrapped_unfiltered(*a, **kw):
+                res = orig_unfiltered(*a, **kw)
+                observed_modes.append((
+                    len(fac.all_stocks),
+                    fac.last_slot_execution_mode,
+                    str(fac.last_performance_metrics.get("slot_execution_reason", "")),
+                ))
+                return res
+
+            original_all_stocks = list(fac.all_stocks)
+            fac.get_factor_values_unfiltered = _wrapped_unfiltered
+            fac.get_factor_values_unfiltered_chunked(2)
+            subset_runs = [row for row in observed_modes if row[0] < len(insts)]
+            assert subset_runs
+            assert all(mode == "pit_replay" and "causal_gate_scope_mismatch:stock_pools_hash" in reason for _, mode, reason in subset_runs)
+            assert fac.all_stocks == original_all_stocks and sorted(fac.all_stocks) == sorted(insts)
+            assert id(fac) not in _UNFILTERED_FACTOR_POOL_SCOPE_IDS.get()
+        else:
+            def _boom(_data: pd.DataFrame) -> pd.DataFrame:
+                assert id(fac) in _UNFILTERED_FACTOR_POOL_SCOPE_IDS.get()
+                raise RuntimeError("injected_unfiltered_failure")
+
+            fac.calculate_factor = _boom
+            with pytest.raises(RuntimeError, match="injected_unfiltered_failure"):
+                fac.get_factor_values_unfiltered()
+            assert id(fac) not in _UNFILTERED_FACTOR_POOL_SCOPE_IDS.get()
+            assert fac.use_dynamic_pool is True and fac.dynamic_pool_mode == "factor"
+            # Confirm no lingering ContextVar leak allows manual use_dynamic_pool=False bypass.
+            del fac.calculate_factor
+            fac.use_dynamic_pool = False
+            calls.clear()
+            fac.get_factor_values(force_recalculate=True)
+            assert fac.last_slot_execution_mode == "pit_replay"
+            assert "causal_gate_scope_mismatch:stock_pools_hash" in fac.last_performance_metrics["slot_execution_reason"]
 
