@@ -1971,11 +1971,14 @@ def test_generic_cancel_links_unique_implemented_annual(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "anchor_kind",
-    ["board", "shareholders"],
-    ids=["board-anchor", "shareholders-anchor"],
+    "anchor_kind,carry_impl_date",
+    [
+        pytest.param("board", False, id="board-anchor"),
+        pytest.param("board", True, id="board-anchor-with-impl-date"),
+        pytest.param("shareholders", False, id="shareholders-anchor"),
+    ],
 )
-def test_nere3556_generic_cancel_unique_implemented_i1_and_aux_features(db, conn, anchor_kind):
+def test_nere3556_generic_cancel_unique_implemented_i1_and_aux_features(db, conn, anchor_kind, carry_impl_date):
     """CB-6 (I1, I4): undated generic cancel preserves prefixes and removes annual dividend from aux_features."""
     from utils.jq_ashare_local.aux_features import (
         AShareAuxFeatures,
@@ -2004,7 +2007,9 @@ def test_nere3556_generic_cancel_unique_implemented_i1_and_aux_features(db, conn
         bonus_type="中期分红", bonus_amount_rmb=40.0, bonus_ratio_rmb=0.4, source_record_id=9,
     )
     cancel = dict(
-        proposal, bonus_type="现金分红", bonus_cancel_pub_date=date(2024, 5, 1),
+        proposal,
+        implementation_pub_date=implemented["implementation_pub_date"] if carry_impl_date else None,
+        bonus_type="现金分红", bonus_cancel_pub_date=date(2024, 5, 1),
         bonus_amount_rmb=0.0, bonus_ratio_rmb=0.0, source_record_id=3,
     )
 
@@ -2044,10 +2049,15 @@ def test_nere3556_generic_cancel_unique_implemented_i1_and_aux_features(db, conn
 
 @pytest.mark.parametrize(
     "control_case",
-    ["dual_named_closed", "closed_plus_competing_open", "ce11d_null_closed_named_cancel"],
+    [
+        "dual_named_closed",
+        "closed_plus_competing_open",
+        "closed_plus_competing_open_with_impl_date",
+        "ce11d_null_closed_named_cancel",
+    ],
 )
 def test_nere3556_ambiguous_and_null_slot_controls(db, conn, control_case):
-    """CB-6 controls (I1): competing same-anchor slots and #11-D NULL implemented slots stay fail-visible."""
+    """CB-6 controls & Gate 1 R1 P1 (I1): competing same-anchor slots and #11-D NULL slots stay fail-visible."""
     base = dict(
         EVENT, report_date="2023-12-31", board_plan_pub_date=date(2024, 3, 1),
         shareholders_plan_pub_date=None, implementation_pub_date=None,
@@ -2065,15 +2075,21 @@ def test_nere3556_ambiguous_and_null_slot_controls(db, conn, control_case):
         cancel = dict(base, bonus_type="现金分红", bonus_cancel_pub_date=date(2024, 5, 1),
                       bonus_amount_rmb=0.0, source_record_id=5)
         expected_active = [50.0, 100.0]
-    elif control_case == "closed_plus_competing_open":
+    elif control_case in ("closed_plus_competing_open", "closed_plus_competing_open_with_impl_date"):
         initial = [
             dict(base, bonus_type="年度分红", bonus_amount_rmb=100.0, source_record_id=1),
             dict(base, bonus_type="年度权益分派", implementation_pub_date=date(2024, 4, 1),
                  a_ex_dividend_date="2024-04-20", bonus_amount_rmb=100.0, source_record_id=2),
             dict(base, bonus_type="中期分红", bonus_amount_rmb=50.0, source_record_id=3),
         ]
-        cancel = dict(base, bonus_type="现金分红", bonus_cancel_pub_date=date(2024, 5, 1),
-                      bonus_amount_rmb=0.0, source_record_id=4)
+        cancel = dict(
+            base,
+            implementation_pub_date=(
+                date(2024, 4, 1) if control_case == "closed_plus_competing_open_with_impl_date" else None
+            ),
+            bonus_type="现金分红", bonus_cancel_pub_date=date(2024, 5, 1),
+            bonus_amount_rmb=0.0, source_record_id=5,
+        )
         expected_active = [50.0, 100.0]
     else:
         initial = [

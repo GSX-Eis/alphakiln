@@ -296,7 +296,12 @@ def _resolve_closing_slot(
     closed_id, id_ambig = _match_closed_identity(
         slots, vis_ex, vis_board, vis_sh, vis_impl, vis_cancel, row_type,
     )
-    if closed_id is not None and vis_impl is not None and closed_id.impl_pub == vis_impl:
+    if (
+        closed_id is not None
+        and vis_impl is not None
+        and closed_id.impl_pub == vis_impl
+        and not (vis_cancel is not None and vis_ex is None and row_type is None)
+    ):
         return closed_id, False, []
 
     open_target, open_ambig, open_cands = _match_open_anchor(open_slots, vis_board, vis_sh, row_type)
