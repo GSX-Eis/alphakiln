@@ -961,3 +961,49 @@ def test_nere3501_cancel_clock_preserves_previously_disclosed_proposal_ex_date(d
         cancelled = read(full, T2 + timedelta(days=1)).frame
         assert cancelled.a_ex_dividend_date.dt.date.tolist() == [date(2026, 2, 1)]
         assert cancelled.bonus_cancel_pub_date.dt.date.tolist() == [T2]
+
+
+def test_nere3517_future_cancel_keeps_standalone_board_winner(db, conn):
+    """Gate 1 R1 P0 #1 (I1): future cancel must not alter standalone board winner via last_pub."""
+    first = dict(
+        EVENT, board_plan_pub_date=T0, implementation_pub_date=None,
+        a_ex_dividend_date=None, bonus_amount_rmb=10.0,
+    )
+    second = dict(first, source_record_id=101, bonus_amount_rmb=15.0)
+    load(db, first, second)
+    before = read(conn, T1).frame
+    assert before.bonus_amount_rmb.tolist() == [15.0]
+
+    # Separate DB replacing standalone second with combined cancel row: all PIT disclosure columns match.
+    full_db = db.with_name("later_cancel.duckdb")
+    load(full_db, first, dict(second, bonus_cancel_pub_date=T2))
+    with duckdb.connect(str(full_db), read_only=True) as full:
+        after = read(full, T1).frame
+        assert after.bonus_amount_rmb.tolist() == [15.0]
+        provenance = ["source_record_id", "version_key"]
+        pd.testing.assert_frame_equal(
+            before.drop(columns=provenance),
+            after.drop(columns=provenance),
+            check_exact=True,
+        )
+        cancelled = read(full, T2 + timedelta(days=1)).frame
+        assert cancelled.bonus_cancel_pub_date.dt.date.tolist() == [T2]
+
+    # Append-only history DB preserving standalone second: full frame (incl. provenance) matches exactly.
+    load(db, dict(second, bonus_cancel_pub_date=T2))
+    pd.testing.assert_frame_equal(before, read(conn, T1).frame, check_exact=True)
+
+
+def test_nere3517_future_cancel_keeps_disclosed_zero_payout(db, conn):
+    """Gate 1 R1 P0 #2 (I1): disclosed zero-payout board proposal stays visible before future cancel."""
+    proposal = dict(
+        EVENT, board_plan_pub_date=T0, implementation_pub_date=T2,
+        bonus_amount_rmb=0.0,
+    )
+    load(db, proposal)
+    before = read(conn, T1).frame
+    assert before.bonus_amount_rmb.tolist() == [0.0]
+    full_db = db.with_name("later_cancel_zero.duckdb")
+    load(full_db, dict(proposal, bonus_cancel_pub_date=T2))
+    with duckdb.connect(str(full_db), read_only=True) as full:
+        pd.testing.assert_frame_equal(before, read(full, T1).frame, check_exact=True)

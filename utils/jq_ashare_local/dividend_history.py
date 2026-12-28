@@ -339,12 +339,18 @@ def dividend_timeline(
 
     # A cancellation carrying only a zeroed payout is not evidence of a prior payment.
     zeroed = ""
+    zeroed_cancel = ""
     if "bonus_amount_rmb" in columns:
+        zeroed = """AND NOT coalesce(bonus_cancel_pub_date > effective_pub_date
+                                    AND bonus_amount_rmb = 0 AND board_plan_pub_date IS NULL
+                                    AND shareholders_plan_pub_date IS NULL, false)"""
         ratio_zero = " AND coalesce(bonus_ratio_rmb, 0) = 0" if "bonus_ratio_rmb" in columns else ""
-        zeroed = f"""AND NOT coalesce(bonus_cancel_pub_date > effective_pub_date
-                                    AND bonus_amount_rmb = 0{ratio_zero}
-                                    AND coalesce(dividend_ratio, 0) = 0
-                                    AND coalesce(transfer_ratio, 0) = 0, false)"""
+        zeroed_cancel = (
+            "coalesce(bonus_cancel_pub_date > effective_pub_date"
+            f" AND bonus_amount_rmb = 0{ratio_zero}"
+            " AND coalesce(dividend_ratio, 0) = 0"
+            " AND coalesce(transfer_ratio, 0) = 0, false) ASC,\n                     "
+        )
 
     params: list[Any] = [end_date]
     where = ""
@@ -353,11 +359,11 @@ def dividend_timeline(
         params.insert(0, stocks)
     # Resolve repeated clocks per bucket and visible proposal anchors before causal slot matching.
     # Prefer a standalone disclosure, then the earliest version of each later stage.
-    freeze = "" if source == "dividend_events" else """
+    freeze = "" if source == "dividend_events" else f"""
         QUALIFY NOT (
             visible_ex IS NULL
-            AND last_pub > effective_pub_date
-            AND bool_or(last_pub = effective_pub_date) OVER (
+            AND _stage_last_pub > effective_pub_date
+            AND bool_or(_stage_last_pub = effective_pub_date) OVER (
                 PARTITION BY stock_code, report_date, _event_bucket, _explicit_event_id,
                              _vis_board, _vis_sh, _stage_id, effective_pub_date
             )
@@ -365,14 +371,16 @@ def dividend_timeline(
         AND row_number() OVER (
             PARTITION BY stock_code, report_date, _event_bucket, _explicit_event_id,
                          visible_ex, _vis_board, _vis_sh, _stage_id, effective_pub_date
-            ORDER BY (last_pub = effective_pub_date) DESC,
+            ORDER BY (_stage_last_pub = effective_pub_date) DESC,
                      IF(shareholders_plan_pub_date > effective_pub_date,
                         shareholders_plan_pub_date, NULL) ASC NULLS FIRST,
                      IF(implementation_pub_date > effective_pub_date,
                         implementation_pub_date, NULL) ASC NULLS FIRST,
                      IF(bonus_cancel_pub_date <= effective_pub_date,
                         bonus_cancel_pub_date, NULL) DESC NULLS LAST,
-                     source_record_id DESC NULLS LAST, version_key DESC
+                     {zeroed_cancel}source_record_id DESC NULLS LAST,
+                     (last_pub = effective_pub_date) DESC,
+                     version_key DESC
         ) = 1
     """
     staged = connection.execute(f"""
@@ -388,13 +396,17 @@ def dividend_timeline(
             FROM raw
         ), visible AS (
             SELECT *,
+                   greatest(
+                       board_plan_pub_date, shareholders_plan_pub_date, implementation_pub_date,
+                       IF(bonus_cancel_pub_date <= effective_pub_date, bonus_cancel_pub_date, NULL)
+                   ) AS _stage_last_pub,
                    IF(coalesce(implementation_pub_date > effective_pub_date, false)
                       OR coalesce(shareholders_plan_pub_date > effective_pub_date, false),
                       NULL, a_ex_dividend_date) AS visible_ex,
                    IF(board_plan_pub_date <= effective_pub_date, board_plan_pub_date, NULL) AS _vis_board,
                    IF(shareholders_plan_pub_date <= effective_pub_date, shareholders_plan_pub_date, NULL) AS _vis_sh,
                    coalesce(bonus_cancel_pub_date <= effective_pub_date, false) AS _is_cancelled,
-                   (last_pub = effective_pub_date) AS _is_last_pub,
+                   (_stage_last_pub = effective_pub_date) AS _is_last_pub,
                    source_record_id AS _tie_source_record_id,
                    version_key AS _tie_version_key,
                    (last_pub > effective_pub_date) AS _combined_stage
@@ -402,7 +414,7 @@ def dividend_timeline(
             WHERE effective_pub_date < ?::DATE {zeroed}
             {freeze}
         )
-        SELECT * EXCLUDE (visible_ex, last_pub)
+        SELECT * EXCLUDE (visible_ex, last_pub, _stage_last_pub)
                REPLACE ({", ".join(mask)})
         FROM visible
     """, params).fetchdf()
