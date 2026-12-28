@@ -51,11 +51,20 @@ def _bonus_types_compatible(slot_type: str | None, row_type: str | None) -> bool
     return slot_type is None or row_type is None or slot_type == row_type
 
 
+def _compat_exists_sql(cond: str, part_cols: str) -> str:
+    return (
+        f"bool_or({cond} AND _canon_bonus_type IS NULL) OVER (PARTITION BY {part_cols})\n"
+        f"                OR (_canon_bonus_type IS NULL AND bool_or({cond}) OVER (PARTITION BY {part_cols}))\n"
+        f"                OR (_canon_bonus_type IS NOT NULL AND bool_or({cond}) OVER (PARTITION BY {part_cols}, _canon_bonus_type))"
+    )
+
+
 @dataclass(frozen=True)
 class DividendHistoryResult:
     frame: pd.DataFrame
     source_table: str
     history_coverage: str
+    resolved_bonus_types: pd.Series | None = None
 
 
 @dataclass
@@ -273,21 +282,27 @@ def _close_contested_open_slots(
 def _emit_slot_rows(
     winners_by_slot: dict[tuple[int, Any], dict[str, Any]],
     closed_at: dict[int, Any] | None = None,
-) -> list[tuple[int, Any, dict[str, Any]]]:
+) -> list[tuple[int, Any, str | None, dict[str, Any]]]:
     by_slot: dict[int, list[dict[str, Any]]] = {}
     for (slot_id, _), row in winners_by_slot.items():
         by_slot.setdefault(slot_id, []).append(row)
-    out: list[tuple[int, Any, dict[str, Any]]] = []
+    out: list[tuple[int, Any, str | None, dict[str, Any]]] = []
     for slot_id in sorted(by_slot):
         slot_rows = sorted(by_slot[slot_id], key=lambda r: r["effective_pub_date"])
         term = closed_at.get(slot_id) if closed_at else None
+        known_type: str | None = None
         for idx, row in enumerate(slot_rows):
+            row_type = canonical_bonus_type(row.get("bonus_type"))
+            if row_type is not None:
+                known_type = row_type
             nxt = slot_rows[idx + 1]["effective_pub_date"] if idx + 1 < len(slot_rows) else (term if term is not None else pd.NaT)
-            out.append((slot_id, nxt, row))
+            out.append((slot_id, nxt, known_type, row))
     return out
 
 
-def _assign_bucket_slots(rows: list[dict[str, Any]], source: str) -> tuple[list[tuple[int, Any, dict[str, Any]]], bool]:
+def _assign_bucket_slots(
+    rows: list[dict[str, Any]], source: str,
+) -> tuple[list[tuple[int, Any, str | None, dict[str, Any]]], bool]:
     """Run causal event-slot assignment and per-slot deduplication inside one Layer-1 bucket."""
     if source == "dividend_events":
         winners: dict[tuple[int, Any], dict[str, Any]] = {}
@@ -494,32 +509,23 @@ def dividend_timeline(
         where = "WHERE stock_code IN (SELECT unnest(?))"
         params.insert(0, stocks)
     # Resolve repeated clocks per bucket and visible proposal anchors before causal slot matching.
-    # Suppress combined rows only when a standalone proposal with compatible bonus_type exists.
+    # Suppress combined or future-cancel duplicates only when a compatible standalone disclosure exists.
+    stage_part = "stock_code, report_date, _explicit_event_id, _vis_board, _vis_sh, _stage_id, effective_pub_date"
+    cancel_part = "stock_code, report_date, _explicit_event_id, visible_ex, _vis_board, _vis_sh, _stage_id, effective_pub_date"
     freeze = "" if source == "dividend_events" else f"""
         QUALIFY NOT (
-            visible_ex IS NULL
-            AND _stage_last_pub > effective_pub_date
-            AND (
-                bool_or(
-                    _stage_last_pub = effective_pub_date
-                    AND _canon_bonus_type IS NULL
-                ) OVER (
-                    PARTITION BY stock_code, report_date, _explicit_event_id,
-                                 _vis_board, _vis_sh, _stage_id, effective_pub_date
+            (
+                visible_ex IS NULL
+                AND _stage_last_pub > effective_pub_date
+                AND (
+                    {_compat_exists_sql("_stage_last_pub = effective_pub_date", stage_part)}
                 )
-                OR (
-                    _canon_bonus_type IS NULL
-                    AND bool_or(_stage_last_pub = effective_pub_date) OVER (
-                        PARTITION BY stock_code, report_date, _explicit_event_id,
-                                     _vis_board, _vis_sh, _stage_id, effective_pub_date
-                    )
-                )
-                OR (
-                    _canon_bonus_type IS NOT NULL
-                    AND bool_or(_stage_last_pub = effective_pub_date) OVER (
-                        PARTITION BY stock_code, report_date, _canon_bonus_type, _explicit_event_id,
-                                     _vis_board, _vis_sh, _stage_id, effective_pub_date
-                    )
+            )
+            OR (
+                _stage_last_pub = effective_pub_date
+                AND last_pub > effective_pub_date
+                AND (
+                    {_compat_exists_sql("last_pub = effective_pub_date", cancel_part)}
                 )
             )
         )
@@ -580,7 +586,7 @@ def dividend_timeline(
     if staged.empty:
         empty = staged[public_cols].copy()
         empty["next_pub_date"] = pd.Series(dtype="datetime64[ns]")
-        return DividendHistoryResult(empty, source, coverage)
+        return DividendHistoryResult(empty, source, coverage, resolved_bonus_types=pd.Series(dtype=object))
 
     buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for record in staged.to_dict("records"):
@@ -610,23 +616,29 @@ def dividend_timeline(
                 if prev is None or _tie_key(row) > _tie_key(prev):
                     winners[eff] = row
             ordered = [winners[eff] for eff in sorted(winners)]
+            known_type: str | None = None
             for idx, row in enumerate(ordered):
+                row_type = canonical_bonus_type(row.get("bonus_type"))
+                if row_type is not None:
+                    known_type = row_type
                 nxt = ordered[idx + 1]["effective_pub_date"] if idx + 1 < len(ordered) else pd.NaT
                 combined_any = combined_any or bool(row["_combined_stage"])
                 assembled.append({
                     **{c: row[c] for c in public_cols},
                     "next_pub_date": nxt,
+                    "_resolved_bonus_type": known_type,
                     "_sort_bucket": str(bkey),
                     "_slot_order": 0,
                 })
             continue
         assigned, is_ambig = _assign_bucket_slots(group_rows, source)
         ambiguous_any = ambiguous_any or is_ambig
-        for slot_id, nxt, row in assigned:
+        for slot_id, nxt, resolved_type, row in assigned:
             combined_any = combined_any or bool(row["_combined_stage"])
             assembled.append({
                 **{c: row[c] for c in public_cols},
                 "next_pub_date": nxt,
+                "_resolved_bonus_type": resolved_type,
                 "_sort_bucket": str(bkey),
                 "_slot_order": slot_id,
             })
@@ -651,12 +663,13 @@ def dividend_timeline(
         kind="mergesort",
         na_position="last",
     ).drop(columns=["_sort_bucket", "_slot_order"]).reset_index(drop=True)
+    resolved_bonus_types = frame.pop("_resolved_bonus_type")
 
     if ambiguous_any:
         coverage = "ambiguous_event_link"
     elif combined_any and coverage == "recorded_versions":
         coverage = "combined_stage_gap"
-    return DividendHistoryResult(frame, source, coverage)
+    return DividendHistoryResult(frame, source, coverage, resolved_bonus_types=resolved_bonus_types)
 
 
 def read_dividend_events_asof(

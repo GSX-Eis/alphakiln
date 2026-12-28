@@ -1072,6 +1072,25 @@ def test_nere3524_bidirectional_bonus_type_wildcard_and_quality_history(
         after_impl = read(conn, date(2024, 6, 1))
         assert after_impl.history_coverage == "recorded_versions"
         assert after_impl.frame.bonus_amount_rmb.tolist() == [10000.0]
+        _create_empty_quality_aux_tables(conn)
+        hist = _read_dividend_quality_history(conn, ["S00"], date(2024, 3, 1), date(2024, 6, 2))
+        divs = hist["dividends"]
+        if direction == "named_to_null":
+            assert _disclosed_dividends(divs, pd.Timestamp("2024-03-20")).bonus_amount_rmb.tolist() == [10000.0]
+            assert _disclosed_dividends(divs, pd.Timestamp("2024-06-01")).bonus_amount_rmb.tolist() == [10000.0]
+            # Later untyped cancellation still closes the inherited annual dividend in quality history.
+            load(db, dict(
+                followup, bonus_cancel_pub_date=date(2024, 6, 10),
+                bonus_amount_rmb=0.0, bonus_ratio_rmb=0.0, source_record_id=102,
+            ))
+            hist_cancelled = _read_dividend_quality_history(conn, ["S00"], date(2024, 3, 1), date(2024, 6, 20))
+            divs_c = hist_cancelled["dividends"]
+            assert _disclosed_dividends(divs_c, pd.Timestamp("2024-06-01")).bonus_amount_rmb.tolist() == [10000.0]
+            assert _disclosed_dividends(divs_c, pd.Timestamp("2024-06-15")).empty
+        else:
+            # I1: future named impl must not retroactively classify the earlier untyped proposal.
+            assert _disclosed_dividends(divs, pd.Timestamp("2024-03-20")).empty
+            assert _disclosed_dividends(divs, pd.Timestamp("2024-06-01")).bonus_amount_rmb.tolist() == [10000.0]
     else:
         after_cancel = read(conn, date(2024, 4, 15))
         assert after_cancel.history_coverage == "recorded_versions"
@@ -1239,3 +1258,30 @@ def test_nere3524_future_nonzero_cancel_prefix_invariance(db, conn, types):
     after_cancel = read(conn, date(2024, 4, 2)).frame
     assert after_cancel.bonus_cancel_pub_date.dt.date.tolist() == [date(2024, 4, 1)]
     assert after_cancel.source_record_id.tolist() == [20]
+
+
+@pytest.mark.parametrize("prop_types,cancel_types", [
+    pytest.param((None,), ("年度分红", "中期分红"), id="null-prop-two-named-cancels"),
+    pytest.param(("年度分红", "中期分红"), (None,), id="two-named-props-null-cancel"),
+])
+def test_nere3524_future_cancels_cannot_change_dividend_prefix(db, conn, prop_types, cancel_types):
+    """Gate 1 R1 P0 #1 (I1): future cancel rows carrying old proposal dates must not trigger early ambiguity."""
+    plan = dict(
+        EVENT, report_date="2023-12-31", board_plan_pub_date=date(2024, 3, 10),
+        implementation_pub_date=None, a_ex_dividend_date=None,
+        bonus_ratio_rmb=2.0, bonus_amount_rmb=20000.0,
+    )
+    load(db, *(dict(plan, bonus_type=t, source_record_id=10 + i) for i, t in enumerate(prop_types)))
+    cutoff = date(2024, 3, 15)
+    before = read(conn, cutoff)
+    load(db, *(
+        dict(
+            plan, bonus_type=t, source_record_id=20 + i,
+            bonus_cancel_pub_date=date(2024, 4, 1 + i),
+            bonus_ratio_rmb=1.0, bonus_amount_rmb=10000.0,
+        )
+        for i, t in enumerate(cancel_types)
+    ))
+    after = read(conn, cutoff)
+    pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
+    assert after.history_coverage == before.history_coverage == "recorded_versions"
