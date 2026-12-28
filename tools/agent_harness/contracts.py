@@ -323,8 +323,19 @@ def normalize_period_pools_option(raw: Any, *, config_dir: Path | None = None) -
             return stripped
         if config_dir is not None:
             from tools.agent_harness.handlers.time_series import _resolve_config_path_value
-            return _resolve_config_path_value(stripped, config_dir=config_dir, field_name="period_pools_json")
-        return stripped
+            resolved = _resolve_config_path_value(stripped, config_dir=config_dir, field_name="period_pools_json")
+            candidate = Path(resolved)
+        else:
+            resolved = stripped
+            candidate = Path(stripped).expanduser()
+        if candidate.is_dir():
+            raise ValueError(f"--period-pools-json path is a directory: {candidate}")
+        if candidate.is_file():
+            try:
+                _validate_period_pools_mapping(json.loads(candidate.read_text(encoding="utf-8")))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Invalid --period-pools-json file {candidate}: {exc}") from exc
+        return resolved
     raise ValueError("--period-pools-json must be a non-empty JSON object or path string")
 
 
@@ -357,21 +368,28 @@ def merge_causality_config(
         raise ValueError("Pass either instruments or period_pools_json, not both.")
     if exp_pools is not None:
         merged["period_pools_json"] = normalize_period_pools_option(exp_pools)
-    cfg_inst, cfg_pools = cfg.get("instruments"), cfg.get("period_pools_json")
-    if cfg_inst is not None and cfg_pools is not None:
+    has_cfg_inst, has_cfg_pools = "instruments" in cfg, "period_pools_json" in cfg
+    if has_cfg_inst and has_cfg_pools:
         raise ValueError("Config must specify either instruments or period_pools_json, not both.")
-    resolved_cfg_pools = normalize_period_pools_option(cfg_pools, config_dir=cfg_dir) if cfg_pools is not None else None
+    resolved_cfg_pools = (
+        normalize_period_pools_option(cfg["period_pools_json"], config_dir=cfg_dir)
+        if has_cfg_pools
+        else None
+    )
+    resolved_cfg_inst: str | None = None
+    if has_cfg_inst:
+        cfg_inst = cfg["instruments"]
+        if isinstance(cfg_inst, list):
+            resolved_cfg_inst = ",".join(str(x) for x in cfg_inst) if cfg_inst else None
+        elif isinstance(cfg_inst, str) and cfg_inst.strip():
+            resolved_cfg_inst = cfg_inst.strip()
+        else:
+            raise ValueError("Config instruments must be a list or non-empty string.")
     if exp_inst is None and exp_pools is None:
         if resolved_cfg_pools is not None:
             merged["period_pools_json"] = resolved_cfg_pools
-        elif cfg_inst is not None:
-            if isinstance(cfg_inst, list):
-                if cfg_inst:
-                    merged["instruments"] = ",".join(str(x) for x in cfg_inst)
-            elif isinstance(cfg_inst, str) and cfg_inst.strip():
-                merged["instruments"] = cfg_inst.strip()
-            else:
-                raise ValueError("Config instruments must be a list or non-empty string.")
+        elif resolved_cfg_inst is not None:
+            merged["instruments"] = resolved_cfg_inst
     return merged
 
 

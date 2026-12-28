@@ -1735,6 +1735,10 @@ def test_mcp_invalid_wait_types_without_worker(wait, monkeypatch):
         {}, id="cb4_1_cfg_both_nested",
     ),
     pytest.param({"instruments": ["A", "B"], "period_pools_json": {}}, {}, id="cb4_2_cfg_empty_dict_with_instruments"),
+    pytest.param({"instruments": ["A"], "period_pools_json": None}, {}, id="r1_p1_2_cfg_null_pool_with_instruments"),
+    pytest.param({"period_pools_json": None}, {}, id="r1_p1_2_cfg_null_pool_only"),
+    pytest.param({"instruments": None, "period_pools_json": {"2026-01-05": ["A"]}}, {}, id="r1_p1_2_cfg_null_instruments_with_pool"),
+    pytest.param({"instruments": None}, {}, id="r1_p1_2_cfg_null_instruments_only"),
     pytest.param({"instruments": ["A", "B"], "period_pools_json": 123}, {}, id="cb4_2_cfg_bad_type_with_instruments"),
     pytest.param({"instruments": ["A", "B"], "period_pools_json": ""}, {}, id="cb4_2_cfg_empty_str_with_instruments"),
     pytest.param({"period_pools_json": {}}, {}, id="cb4_2_cfg_empty_dict"),
@@ -1817,3 +1821,47 @@ def test_verify_causality_explicit_pool_arg_overrides_config(
     argv = captured_argv[0]
     assert any(a == expected_opt or a.startswith(f"{expected_opt}=") for a in argv), argv
     assert not any(a == forbidden_opt or a.startswith(f"{forbidden_opt}=") for a in argv), argv
+
+
+@pytest.mark.parametrize("source", ["config", "config_overridden", "arg", "valid_file_config", "valid_file_overridden"])
+def test_verify_causality_pool_file_validation_and_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
+    """NERE-3505 R1 P1-1: reject empty/invalid pool files before dry-run/override; keep valid relative files working."""
+    from tools import _mcp_worker as worker
+
+    pools = tmp_path / "pools.json"
+    cfg = tmp_path / "cfg.json"
+    kwargs: dict[str, object] = {}
+    is_valid = source.startswith("valid_")
+    pools.write_text('{"2026-01-05":["A"]}' if is_valid else "{}", encoding="utf-8")
+    if source == "arg":
+        cfg.write_text("{}", encoding="utf-8")
+        kwargs["period_pools_json"] = str(pools)
+    else:
+        cfg.write_text(json.dumps({"period_pools_json": pools.name}), encoding="utf-8")
+        if source in ("config_overridden", "valid_file_overridden"):
+            kwargs["instruments"] = "A"
+    if not is_valid:
+        monkeypatch.setattr(mcp_server._WORKER, "call", lambda *_a, **_kw: pytest.fail("empty pool file started worker"))
+        res = mcp_server.verify_factor_causality(
+            config_path=str(cfg), dry_run=True, output_root=str(tmp_path / "out"), **kwargs,  # type: ignore[arg-type]
+        )
+        assert (res["exit_code"], res["ok"]) == (2, False)
+        return
+    captured_argv: list[list[str]] = []
+    monkeypatch.setattr(
+        mcp_server._WORKER, "call",
+        lambda entrypoint, argv=(): (
+            captured_argv.append(list(argv)),
+            worker._handle_request({"entrypoint": entrypoint, "argv": list(argv), "cwd": os.getcwd(), "env": dict(os.environ)}),
+        )[1],
+    )
+    res = mcp_server.verify_factor_causality(
+        config_path=str(cfg), dry_run=True, output_root=str(tmp_path / "out"), **kwargs,  # type: ignore[arg-type]
+    )
+    assert (res["exit_code"], res["ok"]) == (0, True), res
+    if source == "valid_file_config":
+        assert f"--period-pools-json={pools.resolve()}" in captured_argv[0]
+    else:
+        assert "--instruments=A" in captured_argv[0] and not any(a.startswith("--period-pools-json") for a in captured_argv[0])
