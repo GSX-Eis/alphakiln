@@ -459,7 +459,7 @@ def _select_out_of_pool_isolation_sessions(
     *,
     max_sessions: int = 2,
 ) -> list[str]:
-    """Select up to max_sessions sessions containing both observed in-pool and out-of-pool rows."""
+    """Select priority isolation sessions (up to max_sessions), appending 1 lag-capable session if needed."""
     if max_sessions <= 0 or grid is None or grid.empty or "session_id" not in grid.columns:
         return []
     pool_mask = bar_bridge._pool_mask(factor, grid)
@@ -505,8 +505,42 @@ def _select_out_of_pool_isolation_sessions(
         return [*lag_in_chosen, *(s for s in chosen if s not in lag_in_chosen)]
     for s in ordered_candidates[max_sessions:]:
         if _is_lag_capable(s):
-            return [s, *chosen[:-1]]
+            return [*chosen, s]
     return chosen
+
+
+@contextmanager
+def _without_future_pool_members(
+    factor: Any,
+    sess_series: pd.Series,
+    iso_sess: str,
+    excluded_ids: set[Any],
+):
+    """Temporarily exclude masked instruments from dynamic pools strictly after iso_sess."""
+    orig_pools = getattr(factor, "stock_pools_by_period", None)
+    if not _is_dynamic_pool_active(factor) or not orig_pools or not excluded_ids:
+        yield False
+        return
+    sessions = sorted(sess_series.unique())
+    if not sessions:
+        yield False
+        return
+    iso_key = pd.Timestamp(iso_sess).strftime("%Y-%m-%d")
+    first_key = pd.Timestamp(sessions[0]).strftime("%Y-%m-%d")
+    cf_pools: dict[str, list[str]] = {}
+    if all(isinstance(k, str) and len(k) == 10 for k in orig_pools):
+        for key, stocks in orig_pools.items():
+            if key < first_key:
+                cf_pools[key] = list(stocks)
+    for sess in sessions:
+        sess_key = pd.Timestamp(sess).strftime("%Y-%m-%d")
+        members = list(factor.get_stock_pool_for_date(sess))
+        cf_pools[sess_key] = members if sess_key <= iso_key else [s for s in members if s not in excluded_ids]
+    factor.stock_pools_by_period = cf_pools
+    try:
+        yield True
+    finally:
+        factor.stock_pools_by_period = orig_pools
 
 
 def _run_dynamic_pool_union_truncation(
@@ -583,21 +617,47 @@ def _run_dynamic_pool_isolation_probe(
         # Check subsequent in-pool rows for lagged cross-sectional contamination, excluding instruments
         # masked on iso_sess so legitimate I4 reentry rolling factors are not penalized.
         masked_ids = set(grid.loc[sess_hit & ~pool_mask, "instrument_id"])
-        future_mask = (
-            sess_series.gt(iso_sess).to_numpy()
-            & pool_mask
-            & ~grid["instrument_id"].isin(masked_ids).to_numpy()
-        )
+        future_sess = sess_series.gt(iso_sess).to_numpy()
+        inst_masked = grid["instrument_id"].isin(masked_ids).to_numpy()
+        future_mask = future_sess & pool_mask & ~inst_masked
         future_keys = grid.loc[future_mask, _BAR_KEYS]
         if not future_keys.empty:
-            _record_compare(
-                state,
-                future_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
-                future_keys.merge(iso_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
-                keys=_BAR_KEYS, cutoff=pd.Timestamp(iso_sess),
-                check_type="dynamic_pool_out_of_pool_isolation", reason="out_of_pool_section_contamination",
-                rtol=rtol, atol=atol,
+            future_full = future_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+            future_iso = future_keys.merge(iso_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+            passed, diff, nan_cnt, samples = _compare_long_values(
+                future_full, future_iso, keys=_BAR_KEYS,
+                cutoff_label=_format_ts(pd.Timestamp(iso_sess)),
+                check_type="dynamic_pool_out_of_pool_isolation", rtol=rtol, atol=atol,
             )
+            if passed:
+                state["diff"] = _merge_max_diff(state["diff"], diff)
+                state["nan"] += nan_cnt
+                continue
+            # If masked instruments reenter strictly after iso_sess, confirm via counterfactual pool
+            # excluding masked_ids on session_id > iso_sess so compliant I4 reentry + in-pool
+            # cross-section normalization is distinguished from true lagged out-of-pool leaks.
+            if (future_sess & pool_mask & inst_masked).any():
+                with _without_future_pool_members(factor, sess_series, iso_sess, masked_ids) as applied:
+                    if applied:
+                        cf_full_df = eval_masked_fn(grid.copy())
+                        cf_iso_df = eval_masked_fn(
+                            bar_bridge.mask_bar_grid_out_of_pool(grid, ~(sess_hit & ~pool_mask))
+                        )
+                        _record_compare(
+                            state,
+                            future_keys.merge(cf_full_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
+                            future_keys.merge(cf_iso_df, on=_BAR_KEYS, how="left", validate="one_to_one"),
+                            keys=_BAR_KEYS, cutoff=pd.Timestamp(iso_sess),
+                            check_type="dynamic_pool_out_of_pool_isolation",
+                            reason="out_of_pool_section_contamination",
+                            rtol=rtol, atol=atol,
+                        )
+                        continue
+            state["diff"] = _merge_max_diff(state["diff"], diff)
+            state["nan"] += nan_cnt
+            if state["reason"] is None:
+                state["reason"] = "out_of_pool_section_contamination"
+            state["samples"].extend(samples[: max(0, 5 - len(state["samples"]))])
 
 
 def _find_dynamic_pool_boundary_cutoffs(
