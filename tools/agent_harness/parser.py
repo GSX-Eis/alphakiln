@@ -324,7 +324,13 @@ def build_parser(
     verify_causal.add_argument("--frequency", default=None, help="Slot frequency (e.g. 60min, 1d)")
     verify_causal.add_argument("--analysis-mode", choices=("time_series", "cross_sectional"), default=None)
     verify_causal.add_argument("--view", choices=("ETH", "RTH"), default="ETH")
-    verify_causal.add_argument("--instruments", default=None, help="Comma-separated instrument IDs")
+    verify_pool = verify_causal.add_mutually_exclusive_group()
+    verify_pool.add_argument("--instruments", default=None, help="Comma-separated instrument IDs")
+    verify_pool.add_argument(
+        "--period-pools-json",
+        default=None,
+        help="Dynamic period pools JSON path or object mapping period_key to instrument IDs",
+    )
     verify_causal.add_argument("--slot-execution-mode", choices=("auto", "vectorized", "incremental", "pit_replay"), default=None)
     verify_causal.add_argument("--n-truncations", type=int, default=3)
     verify_causal.add_argument("--no-cache", action="store_true", help="Bypass causal gate and factor caches.")

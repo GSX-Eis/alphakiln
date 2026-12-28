@@ -1501,3 +1501,222 @@ def test_rebalance_pool_probe_requires_observed_prefix() -> None:
     assert (g_multi.ok, g_multi.causal_passed, g_multi.failure_reason) == (
         False, False, "lookahead_truncation_mismatch"
     )
+
+
+@pytest.fixture(scope="module")
+def _native_bar_pool_mini_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
+    from fixtures.native_cn_equity_mini import build_native_cn_equity_mini_db
+
+    root = tmp_path_factory.mktemp("native_bar_pools")
+    db = build_native_cn_equity_mini_db(root / "mini.duckdb", include_5m=False)
+    slot_pit = (REPO_ROOT / "config/markets/cn_equity_bars_v1/slots/01_daily.yaml").resolve()
+    slot_raw = root / "slot_raw.yaml"
+    slot_raw.write_text(
+        slot_pit.read_text(encoding="utf-8").replace("adjustment_policy: dynamic_pit", "adjustment_policy: none"),
+        encoding="utf-8",
+    )
+    return db, slot_pit, slot_raw
+
+
+@pytest.mark.parametrize("case", [
+    "reentry_rolling_pit",
+    "reentry_rolling_raw",
+    "cs_in_pool_both_pass",
+    "cs_future_entrant_leak_reject",
+    "future_rebalance_shift_leak_reject",
+    "cli_inline_and_conflict",
+])
+def test_native_bar_dynamic_period_pools_cli_and_i1_i4_i7(
+    tmp_path: Path,
+    _native_bar_pool_mini_db: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """P3 (NERE-3481 · I1/I4/I7): native Bar dynamic period pools exit/reentry, cross-section isolation, and CLI validation."""
+    db, slot_pit, slot_raw = _native_bar_pool_mini_db
+    # 6-session subset across 2026-01-05..2026-01-13 (open days: 05, 06, 08, 09, 12, 13):
+    # A is in / in / OUT (08) / in (09) / in (12) / in (13).
+    reentry_pools = {
+        "2026-01-05": ["000001.XSHE", "000002.XSHE"],
+        "2026-01-08": ["000002.XSHE"],
+        "2026-01-09": ["000001.XSHE", "000002.XSHE"],
+    }
+    rotate_pools = {
+        "2026-01-05": ["000001.XSHE", "000002.XSHE"],
+        "2026-01-12": ["000002.XSHE", "600000.XSHG"],
+    }
+
+    if case in ("reentry_rolling_pit", "reentry_rolling_raw"):
+        f_py = tmp_path / "reentry_roll.py"
+        f_py.write_text(
+            "from utils.factor_base import FactorBase\n"
+            "class ReentryRoll(FactorBase):\n"
+            "    DATA_FREQUENCY = OUTPUT_FREQUENCY = '1d'\n"
+            "    CAUSAL_VECTORIZED = True\n"
+            "    WARMUP_SESSIONS = 0\n"
+            "    def calculate_factor(self, data):\n"
+            "        ma3 = self.session_rolling(data, 'close', 3, min_periods=3, within_session=False)\n"
+            "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=data['close'] / ma3)\n",
+            encoding="utf-8",
+        )
+        slot_use = slot_pit if case == "reentry_rolling_pit" else slot_raw
+        pools_file = tmp_path / "reentry_pools.json"
+        pools_file.write_text(json.dumps(reentry_pools), encoding="utf-8")
+        proc = _run_cli_inprocess(
+            capsys, monkeypatch,
+            "verify-factor-causality", "--factor", str(f_py), "--slot", str(slot_use),
+            "--slot-db", str(db), "--period-pools-json", str(pools_file),
+            "--start-date", "2026-01-05", "--end-date", "2026-01-13",
+            "--analysis-mode", "cross_sectional", "--no-cache",
+            "--n-truncations", "3", "--n-pit-samples", "2", "--seed", "12",
+            "--output-root", str(tmp_path / "out"),
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["metrics"]["period_pools_map_gate"] == reentry_pools
+        assert payload["metrics"]["causal_gate"]["causal_passed"] is True
+        if case == "reentry_rolling_pit":
+            assert payload["metrics"]["causal_gate"]["price_scale_invariant"] is True
+        # Verify I4 output directly: 2026-01-08 for 000001.XSHE is masked NaN, and 2026-01-09 reentry keeps 3-session calendar window [06, 08, 09].
+        from backtest_and_analysis.factor_loader import FactorLoader
+
+        cls, = FactorLoader.load_factor_class_from_file(str(f_py))
+        with duckdb.connect(str(db), read_only=True) as conn:
+            slot_obj = build_slot_from_config(slot_use, connection=conn)
+            fac = cls(
+                None, "reentry_chk", "2026-01-05", "2026-01-13",
+                use_dynamic_pool=True, stock_pools_by_period=reentry_pools,
+                slot=slot_obj, data_frequency="1d", output_frequency="1d", analysis_mode="cross_sectional",
+            )
+            try:
+                assert verify_factor_causality(fac, n_truncations=3, n_pit_samples=2, use_cache=False).ok
+                wide = fac.get_factor_values(force_recalculate=True)
+                day_str = wide.index.tz_convert("Asia/Shanghai").strftime("%Y-%m-%d")
+                assert pd.isna(wide.loc[day_str == "2026-01-08", "000001.XSHE"]).all()
+                # Exact 3-session calendar mean on 2026-01-09 uses trends [1.02, 1.04, 1.06] (not stitched [1.00, 1.02, 1.06]).
+                expected_reentry = 1.06 / ((1.02 + 1.04 + 1.06) / 3.0)
+                assert wide.loc[day_str == "2026-01-09", "000001.XSHE"].iloc[0] == pytest.approx(expected_reentry, rel=1e-12)
+            finally:
+                fac.close()
+        return
+
+    if case in ("cs_in_pool_both_pass", "cs_future_entrant_leak_reject"):
+        mode_line = "        kwargs['dynamic_pool_mode'] = 'both'\n" if case == "cs_in_pool_both_pass" else ""
+        f_py = tmp_path / f"{case}.py"
+        f_py.write_text(
+            "from utils.factor_base import FactorBase\n"
+            "class CsPoolFactor(FactorBase):\n"
+            "    DATA_FREQUENCY = OUTPUT_FREQUENCY = '1d'\n"
+            "    CAUSAL_VECTORIZED = True\n"
+            "    WARMUP_SESSIONS = 0\n"
+            "    def __init__(self, *args, **kwargs):\n"
+            f"{mode_line}"
+            "        super().__init__(*args, **kwargs)\n"
+            "    def calculate_factor(self, data):\n"
+            "        cs_mean = data['close'].groupby(data['timestamp_utc']).transform('mean')\n"
+            "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=data['close'] / cs_mean)\n",
+            encoding="utf-8",
+        )
+        proc = _run_cli_inprocess(
+            capsys, monkeypatch,
+            "verify-factor-causality", "--factor", str(f_py), "--slot", str(slot_pit),
+            "--slot-db", str(db), "--period-pools-json", json.dumps(rotate_pools),
+            "--start-date", "2026-01-05", "--end-date", "2026-01-16",
+            "--analysis-mode", "cross_sectional", "--no-cache",
+            "--n-truncations", "3", "--n-pit-samples", "2", "--seed", "12",
+            "--output-root", str(tmp_path / "out"),
+        )
+        payload = json.loads(proc.stdout)
+        if case == "cs_in_pool_both_pass":
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert payload["metrics"]["causal_gate"]["causal_passed"] is True
+            assert payload["metrics"]["period_pools_map_gate"] == rotate_pools
+        else:
+            assert proc.returncode == 4 and payload["ok"] is False
+            assert payload["metrics"]["causal_gate"]["failure_reason"] == "lookahead_truncation_mismatch"
+        return
+
+    if case == "future_rebalance_shift_leak_reject":
+        f_py = tmp_path / "future_rebal_leak.py"
+        f_py.write_text(
+            "from utils.factor_base import FactorBase\n"
+            "class FutureRebalLeak(FactorBase):\n"
+            "    DATA_FREQUENCY = OUTPUT_FREQUENCY = '1d'\n"
+            "    CAUSAL_VECTORIZED = True\n"
+            "    WARMUP_SESSIONS = 0\n"
+            "    def calculate_factor(self, data):\n"
+            "        n_periods = len(self.stock_pools_by_period or {})\n"
+            "        val = (data['close'] / data['open']) + float(n_periods)\n"
+            "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=val)\n",
+            encoding="utf-8",
+        )
+        proc = _run_cli_inprocess(
+            capsys, monkeypatch,
+            "verify-factor-causality", "--factor", str(f_py), "--slot", str(slot_pit),
+            "--slot-db", str(db), "--period-pools-json", json.dumps(rotate_pools),
+            "--start-date", "2026-01-05", "--end-date", "2026-01-16",
+            "--analysis-mode", "cross_sectional", "--no-cache",
+            "--n-truncations", "3", "--n-pit-samples", "2", "--seed", "12",
+            "--output-root", str(tmp_path / "out"),
+        )
+        payload = json.loads(proc.stdout)
+        assert proc.returncode == 4 and payload["ok"] is False
+        assert payload["metrics"]["causal_gate"]["failure_reason"] == "lookahead_truncation_mismatch"
+        return
+
+    # cli_inline_and_conflict: inline JSON matches file JSON; conflicting flags and invalid JSON fail with exit 2.
+    f_py = tmp_path / "ratio_cli.py"
+    f_py.write_text(
+        "from utils.factor_base import FactorBase\n"
+        "class RatioCli(FactorBase):\n"
+        "    DATA_FREQUENCY = OUTPUT_FREQUENCY = '1d'\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    WARMUP_SESSIONS = 0\n"
+        "    def calculate_factor(self, data):\n"
+        "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=data['close'] / data['open'])\n",
+        encoding="utf-8",
+    )
+    unsorted_pools = {
+        "2026-01-12": ["600000.XSHG", "000002.XSHE", "000002.XSHE"],
+        "2026-01-05": ["000002.XSHE", "000001.XSHE"],
+    }
+    pools_file = tmp_path / "pools.json"
+    pools_file.write_text(json.dumps(unsorted_pools), encoding="utf-8")
+    p_file = _run_cli_inprocess(
+        capsys, monkeypatch,
+        "verify-factor-causality", "--factor", str(f_py), "--slot", str(slot_pit),
+        "--slot-db", str(db), "--period-pools-json", str(pools_file),
+        "--start-date", "2026-01-05", "--end-date", "2026-01-16",
+        "--analysis-mode", "cross_sectional", "--no-cache",
+        "--n-truncations", "2", "--n-pit-samples", "1", "--output-root", str(tmp_path / "out_f"),
+    )
+    p_inline = _run_cli_inprocess(
+        capsys, monkeypatch,
+        "verify-factor-causality", "--factor", str(f_py), "--slot", str(slot_pit),
+        "--slot-db", str(db), "--period-pools-json", json.dumps(unsorted_pools),
+        "--start-date", "2026-01-05", "--end-date", "2026-01-16",
+        "--analysis-mode", "cross_sectional", "--no-cache",
+        "--n-truncations", "2", "--n-pit-samples", "1", "--output-root", str(tmp_path / "out_i"),
+    )
+    assert p_file.returncode == 0 and p_inline.returncode == 0
+    m_file, m_inline = json.loads(p_file.stdout)["metrics"], json.loads(p_inline.stdout)["metrics"]
+    assert m_file["period_pools_map_gate"] == m_inline["period_pools_map_gate"] == rotate_pools
+    if "effective_inputs" in m_file:
+        assert m_file["effective_inputs"]["period_pools_sha256"] == m_inline["effective_inputs"]["period_pools_sha256"]
+        assert m_file["effective_inputs"]["instruments_sha256"] == m_inline["effective_inputs"]["instruments_sha256"]
+
+    with pytest.raises(SystemExit) as exc_conflict:
+        harness_cli.build_parser().parse_args([
+            "verify-factor-causality", "--instruments", "000001.XSHE", "--period-pools-json", str(pools_file),
+        ])
+    assert exc_conflict.value.code == 2
+
+    p_bad = _run_cli_inprocess(
+        capsys, monkeypatch,
+        "verify-factor-causality", "--factor", str(f_py), "--slot", str(slot_pit),
+        "--slot-db", str(db), "--period-pools-json", '{"bad-date": ["000001.XSHE"]}',
+        "--start-date", "2026-01-05", "--end-date", "2026-01-16",
+        "--analysis-mode", "cross_sectional", "--no-cache", "--output-root", str(tmp_path / "out_bad"),
+    )
+    assert p_bad.returncode == 2 and json.loads(p_bad.stdout)["ok"] is False

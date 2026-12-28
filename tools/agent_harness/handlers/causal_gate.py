@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 import sys
@@ -86,6 +87,33 @@ def _resolve_slot_and_defaults(
     return slot, frozen
 
 
+def _load_period_pools_json(raw: str) -> dict[str, list[str]]:
+    """Load, validate, and canonicalize a {period_key: [instrument_ids...]} mapping."""
+    from utils.factor_base import FactorBase
+
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        raise ValueError("--period-pools-json must not be empty")
+    if text.startswith("{"):
+        payload = json.loads(text)
+    else:
+        path = runner._resolve_repo_relative_path(text)
+        if not path.is_file():
+            raise FileNotFoundError(f"Period pools JSON file not found: {path}")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("--period-pools-json must be a non-empty JSON object mapping period_key to instrument lists")
+    normalized: dict[str, list[str]] = {}
+    for key, ids in payload.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("--period-pools-json keys must be non-empty strings")
+        if not isinstance(ids, list) or not ids or not all(isinstance(x, str) and x.strip() for x in ids):
+            raise ValueError(f"--period-pools-json[{key!r}] must be a non-empty list of non-empty instrument IDs")
+        normalized[key] = sorted({x.strip() for x in ids})
+    FactorBase._parse_stock_pool_intervals(normalized)
+    return dict(sorted(normalized.items()))
+
+
 def _default_instruments_for_slot(slot: Any, explicit: str | None) -> list[str]:
     if explicit:
         items = [item.strip() for item in explicit.split(",") if item.strip()]
@@ -141,10 +169,11 @@ def _instantiate_gate_factor(
     *,
     start_date: str,
     end_date: str,
-    instruments: list[str],
+    instruments: list[str] | None,
     slot: Any,
     frequency: str,
     args: argparse.Namespace,
+    period_pools: dict[str, list[str]] | None = None,
     output_frequency: str | None = None,
     duckdb_path: str | None = None,
     data_bindings: dict[str, Any] | None = None,
@@ -154,12 +183,16 @@ def _instantiate_gate_factor(
     from utils.time_axis.frequency import Frequency
 
     kwargs: dict[str, Any] = dict(
-        stock_pool=instruments,
         slot=slot,
         data_frequency=frequency,
         session_view=args.view,
         slot_execution_mode=args.slot_execution_mode,
     )
+    if period_pools is not None:
+        kwargs["use_dynamic_pool"] = True
+        kwargs["stock_pools_by_period"] = {k: list(v) for k, v in period_pools.items()}
+    else:
+        kwargs["stock_pool"] = instruments
     if duckdb_path is not None:
         kwargs["duckdb_path"] = duckdb_path
     if data_bindings is not None:
@@ -226,24 +259,29 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
 
     if params.no_cache:
         command.append("--no-cache")
+    if params.period_pools_json is not None:
+        command.extend(["--period-pools-json", str(params.period_pools_json)])
     if params.fake_result:
         common.pop("artifacts")  # The fake runner builds its own summary artifact.
         return runner._fake_result(**common, fake_result=params.fake_result, json_out=params.json_out)
 
     if params.dry_run:
+        dry_metrics: dict[str, Any] = {
+            "planned_factor": params.factor,
+            "planned_slot": params.slot or "",
+            "on_failure": params.on_failure,
+            "n_truncations": params.n_truncations,
+            "n_pit_samples": params.n_pit_samples,
+            "seed": params.seed,
+        }
+        if params.period_pools_json is not None:
+            dry_metrics["planned_period_pools_json"] = params.period_pools_json
         return runner._complete_result(
             runner._success_result(
                 **common,
                 mode="dry_run",
                 reason="dry_run",
-                metrics={
-                    "planned_factor": params.factor,
-                    "planned_slot": params.slot or "",
-                    "on_failure": params.on_failure,
-                    "n_truncations": params.n_truncations,
-                    "n_pit_samples": params.n_pit_samples,
-                    "seed": params.seed,
-                },
+                metrics=dry_metrics,
             ),
             json_out=params.json_out,
         )
@@ -320,8 +358,14 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                 legacy_panel = params.analysis_mode is None and _prefers_legacy_panel_route(cls, slot, params.frequency)
                 factor_freq = params.frequency if (params.frequency is not None and legacy_panel) else canonical_freq
                 resolved_specs.append((cls, factor_freq, canonical_freq, canonical_out_freq, legacy_panel))
-            requested = _default_instruments_for_slot(slot, params.instruments)
+            period_pools = (
+                _load_period_pools_json(params.period_pools_json)
+                if params.period_pools_json is not None
+                else None
+            )
+            requested = None if period_pools is not None else _default_instruments_for_slot(slot, params.instruments)
             consumed_pools: list[list[str]] = []
+            consumed_period_maps: list[dict[str, list[str]] | None] = []
             static_pool = True
 
             connection = getattr(slot.bar_feed, "connection", None)
@@ -337,7 +381,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                     cls,
                     start_date=start_date,
                     end_date=end_date,
-                    instruments=requested.copy(),
+                    instruments=requested.copy() if requested is not None else None,
+                    period_pools=period_pools,
                     slot=slot,
                     frequency=factor_freq,
                     output_frequency=canonical_out_freq,
@@ -356,9 +401,21 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                     verified_freqs.append((actual_in, actual_out))
                     modes.add(factor.analysis_mode)
                     gate = verify_factor_causality(factor, **gate_parameters, apply_to_factor=True)
-                    # The Slot clock and Bar reader both consume all_stocks.
-                    consumed_pools.append(list(dict.fromkeys(factor.all_stocks)))
-                    static_pool = static_pool and not factor.use_dynamic_pool
+                    if factor.use_dynamic_pool:
+                        raw_consumed = getattr(factor, "stock_pools_by_period", None)
+                        if not isinstance(raw_consumed, dict) or not raw_consumed:
+                            raise ValueError("Dynamic-pool causal gate did not retain stock_pools_by_period")
+                        norm_consumed = {
+                            str(k): sorted({str(x).strip() for x in ids})
+                            for k, ids in sorted(raw_consumed.items())
+                        }
+                        consumed_period_maps.append(norm_consumed)
+                        consumed_pools.append(sorted(set(factor.all_stocks)))
+                        static_pool = False
+                    else:
+                        consumed_period_maps.append(None)
+                        # The Slot clock and Bar reader both consume all_stocks.
+                        consumed_pools.append(list(dict.fromkeys(factor.all_stocks)))
                 finally:
                     factor.close()
                 report = gate.to_dict()
@@ -376,6 +433,15 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             raise ValueError("Factor source changed during causal verification")
         primary = reports[0]
         instruments = consumed_pools[0]
+        primary_period_pools = (
+            consumed_period_maps[0]
+            if (
+                not static_pool
+                and consumed_period_maps[0] is not None
+                and all(m == consumed_period_maps[0] for m in consumed_period_maps[1:])
+            )
+            else None
+        )
         all_ok = all(item["ok"] for item in reports)
         metrics: dict[str, Any] = {
             "gate_parameters": {**gate_parameters, "analysis_mode": next(iter(modes)) if len(modes) == 1 else None},
@@ -390,6 +456,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             "start_date": start_date,
             "end_date": end_date,
             "instruments": instruments,
+            **({"period_pools_map_gate": primary_period_pools} if primary_period_pools is not None else {}),
         }
         if not all_ok:
             failed = next(item for item in reports if not item["ok"])
@@ -412,13 +479,18 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             }
             return runner._complete_result(result, json_out=params.json_out)
 
-        if (modes == {"cross_sectional"} and metrics["provider"] == "cn_equity_bars"
-                and static_pool and all(set(pool) == set(instruments) for pool in consumed_pools[1:])):
-            # The attempt directory is nested under <run_id>/attempts/.
-            effective_run_id = params.run_id or output_dir.parents[1].name
-            metrics.update(effective_input_metrics(
-                effective_run_id, snapshot, {f"{start_date}..{end_date}": instruments}, start_date, end_date,
-            ))
+        if modes == {"cross_sectional"} and metrics["provider"] == "cn_equity_bars":
+            effective_pools: dict[str, list[str]] | None = None
+            if static_pool and all(set(pool) == set(instruments) for pool in consumed_pools[1:]):
+                effective_pools = {f"{start_date}..{end_date}": instruments}
+            elif primary_period_pools is not None:
+                effective_pools = primary_period_pools
+            if effective_pools is not None:
+                # The attempt directory is nested under <run_id>/attempts/.
+                effective_run_id = params.run_id or output_dir.parents[1].name
+                metrics.update(effective_input_metrics(
+                    effective_run_id, snapshot, effective_pools, start_date, end_date,
+                ))
         return runner._complete_result(
             runner._success_result(
                 **common,

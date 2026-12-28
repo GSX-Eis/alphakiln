@@ -229,12 +229,21 @@ class VerifyFactorCausalityInput(_HarnessContract):
     analysis_mode: Literal["time_series", "cross_sectional"] | None = None
     view: Literal["ETH", "RTH"] = "ETH"
     instruments: str | None = None
+    period_pools_json: str | None = None
     slot_execution_mode: Literal["auto", "vectorized", "incremental", "pit_replay"] | None = None
     n_truncations: int = 3
     n_pit_samples: int = 5
     no_cache: bool = False
     seed: int = 42
     on_failure: Literal["reject", "fallback"] = "reject"
+
+    @model_validator(mode="after")
+    def _validate_pool_selection(self) -> VerifyFactorCausalityInput:
+        if self.instruments is not None and self.period_pools_json is not None:
+            raise ValueError("Pass either --instruments or --period-pools-json, not both")
+        if self.period_pools_json is not None and not self.period_pools_json.strip():
+            raise ValueError("--period-pools-json must not be empty")
+        return self
 
 
 class GateEvaluateInput(_HarnessContract):
@@ -308,8 +317,19 @@ def merge_causality_config(
                     else _resolve_config_path_value(raw, config_dir=cfg_dir, field_name=dst) if is_path
                     else raw
                 )
-    if merged.get("instruments") is None and isinstance(cfg.get("instruments"), list) and cfg["instruments"]:
-        merged["instruments"] = ",".join(str(x) for x in cfg["instruments"])
+    if merged.get("instruments") is None and merged.get("period_pools_json") is None:
+        raw_pools = cfg.get("period_pools_json")
+        if isinstance(raw_pools, str) and raw_pools.strip():
+            stripped = raw_pools.strip()
+            merged["period_pools_json"] = (
+                stripped
+                if stripped.startswith("{")
+                else _resolve_config_path_value(stripped, config_dir=cfg_dir, field_name="period_pools_json")
+            )
+        elif isinstance(raw_pools, dict) and raw_pools:
+            merged["period_pools_json"] = json.dumps(raw_pools, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        elif isinstance(cfg.get("instruments"), list) and cfg["instruments"]:
+            merged["instruments"] = ",".join(str(x) for x in cfg["instruments"])
     return merged
 
 

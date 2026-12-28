@@ -318,12 +318,16 @@ def test_reject(tmp_path, calendar, fault):
 @pytest.mark.parametrize("pools", [
     {"2026-01-12": ["X"]},
     {"2026-01-05": ["X"], "2026-01-12": ["Y"], "2026-01-15": ["X"]},
+    {"2026-01-05": ["X", "Y"], "2026-01-12": ["Y", "Z"]},
     {"2026-01-05..2026-01-15": ["X"]},
 ])
 def test_gate_coverage(tmp_path, calendar, pools):
     args = setup_binding(tmp_path, calendar)
     mat = args["materialization"]["evidence"]
     mat["period_pools_map_mat"] = args["resolved_pools"] = pools
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    metrics["instruments"] = sorted({code for ids in pools.values() for code in ids})
+    args["causal_report_bytes"] = harness(metrics)
     result = json.loads(args["execution_result_bytes"])
     result["metrics"]["analysis_items"] = [mat]
     args["execution_result_bytes"] = json.dumps(result).encode()
@@ -941,3 +945,160 @@ def test_dry_run_rejects_changed_snapshot(tmp_path, native_inputs, monkeypatch, 
     assert rc == result["exit_code"] == 2 and not result["ok"]
     assert "snapshot changed" in result["error"]["message"]
     assert "effective_inputs" not in result["metrics"]
+
+
+@pytest.mark.parametrize("case", [
+    "exact_match", "swapped_periods", "extra_period_key", "wrong_instruments_union",
+    "empty_gate_pools", "tampered_effective_inputs", "non_canonical_period_key",
+])
+def test_dynamic_period_pools_binding_contract(tmp_path, calendar, case):
+    """P1/P2 (NERE-3481): per-period exact equality for dynamic pools and strict rejection of swaps/tampering."""
+    args = setup_binding(tmp_path, calendar)
+    mat_pools = {"2026-01-05": ["A", "B"], "2026-01-12": ["B", "C"]}
+    mat = args["materialization"]["evidence"]
+    mat["period_pools_map_mat"] = mat_pools
+    args["resolved_pools"] = {"2026-01-05": ["B", "A"], "2026-01-12": ["C", "B"]}
+    result = json.loads(args["execution_result_bytes"])
+    result["metrics"]["analysis_items"] = [mat]
+    args["execution_result_bytes"] = json.dumps(result).encode()
+
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    metrics["instruments"] = ["A", "B", "C"]
+    metrics["period_pools_map_gate"] = {"2026-01-05": ["A", "B"], "2026-01-12": ["B", "C"]}
+    metrics.update(binding.effective_input_metrics(
+        "gate-dyn", metrics["db_snapshot"], metrics["period_pools_map_gate"],
+        metrics["start_date"], metrics["end_date"],
+    ))
+    if case == "swapped_periods":
+        metrics["period_pools_map_gate"] = {"2026-01-05": ["B", "C"], "2026-01-12": ["A", "B"]}
+    elif case == "extra_period_key":
+        metrics["period_pools_map_gate"] = {"2026-01-05": ["A", "B"], "2026-01-08": ["A", "B"], "2026-01-12": ["B", "C"]}
+    elif case == "wrong_instruments_union":
+        metrics["instruments"] = ["A", "B"]
+    elif case == "empty_gate_pools":
+        metrics["period_pools_map_gate"] = {}
+    elif case == "tampered_effective_inputs":
+        metrics["effective_inputs"]["period_pools_sha256"] = "0" * 64
+    elif case == "non_canonical_period_key":
+        metrics["period_pools_map_gate"] = {"2026-01-05..2026-01-16": ["A", "B", "C"]}
+    args["causal_report_bytes"] = harness(metrics)
+
+    if case == "exact_match":
+        record = binding.build_acceptance_binding_record(**args)
+        assert record["period_pools_map_gate"] == mat_pools
+        assert record["common"]["period_pools_sha256"] == metrics["effective_inputs"]["period_pools_sha256"]
+        assert binding.verify_acceptance_binding_record(record, **args) is True
+    else:
+        with pytest.raises(ValueError, match="period pools|Invalid stock pool key"):
+            binding.build_acceptance_binding_record(**args)
+
+
+@pytest.fixture(scope="module")
+def two_period_context(tmp_path_factory, full_window_db, native_factor):
+    from slots import build_slot_from_config
+
+    source, slot_file = native_factor
+    db = tmp_path_factory.mktemp("two_period") / "dyn_two_period.duckdb"
+    shutil.copyfile(full_window_db, db)
+    with duckdb.connect(str(db)) as conn:
+        # Week 1 (<=2026-01-09): top-2 market_cap are 000001.XSHE & 000002.XSHE.
+        # Week 2 (>=2026-01-12): top-2 market_cap rotate to 000002.XSHE & 600000.XSHG.
+        conn.execute("""
+            UPDATE equity_valuation_1d
+            SET market_cap = CASE
+                WHEN trade_date < DATE '2026-01-12' AND instrument_id = '000001.XSHE' THEN 300.0
+                WHEN trade_date < DATE '2026-01-12' AND instrument_id = '000002.XSHE' THEN 200.0
+                WHEN trade_date < DATE '2026-01-12' THEN 10.0
+                WHEN trade_date >= DATE '2026-01-12' AND instrument_id = '000002.XSHE' THEN 300.0
+                WHEN trade_date >= DATE '2026-01-12' AND instrument_id = '600000.XSHG' THEN 250.0
+                ELSE 10.0
+            END
+        """)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_slot_from_config(slot_file, connection=conn)
+        ts_grid = slot.calendar.bar_grid("1d", "2026-01-05", "2026-01-16")[["timestamp_utc"]].copy()
+        observed = (
+            binding.capture_inputs(
+                conn, commit_sha="1" * 40, closure={"ratio": source},
+                execution={"analysis_mode": "cross_sectional"},
+            )
+            if hasattr(os, "pread") and Path("/dev/fd").is_dir()
+            else None
+        )
+    return db, source, slot_file, ts_grid, observed
+
+
+def test_dynamic_two_period_pool_end_to_end_binding(
+    tmp_path, two_period_context, run_wrapper, monkeypatch, capsys,
+):
+    """P1 (NERE-3481): real single-factor-analysis --materialize-only + verify-factor-causality --period-pools-json binding."""
+    db, source, slot_file, ts_grid, observed = two_period_context
+    if observed is None:
+        pytest.skip("Physical snapshot support required")
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("QUANT_CACHE_DIR", str(cache))
+    monkeypatch.setenv("QUANTATION_CODE_VERSION", "1" * 40)
+    store_root = tmp_path / "store"
+    config_path = tmp_path / "analysis.json"
+    start, end = "2026-01-05", "2026-01-16"
+    config_path.write_text(json.dumps(dict(
+        slot_db=str(db),
+        analysis_period=dict(start_date=start, end_date=end),
+        dynamic_pools=dict(all_a=dict(rebalance_schedule="weekly", max_stocks=2, sort_by="market_cap", ascending=False)),
+        results_database=dict(duckdb_path=str(tmp_path / "out.duckdb"), factor_values_store=str(store_root)),
+    )), encoding="utf-8")
+
+    rc_mat = run_wrapper([
+        "single-factor-analysis", "--config", str(config_path), "--materialize-only",
+        "--slot", str(slot_file), "--factor", str(source), "--analysis-mode", "cross_sectional",
+        "--output-root", str(tmp_path / "mat_out"), "--run-id", "dyn-mat",
+    ])
+    mat_out = capsys.readouterr()
+    assert rc_mat == 0, mat_out.out + mat_out.err
+    mat_payload = json.loads(mat_out.out)
+    mat_item = mat_payload["metrics"]["analysis_items"][0]
+    period_pools = mat_item["period_pools_map_mat"]
+    assert len(period_pools) >= 2 and len({tuple(sorted(v)) for v in period_pools.values()}) >= 2
+
+    pools_json = tmp_path / "period_pools.json"
+    pools_json.write_text(json.dumps(period_pools, sort_keys=True), encoding="utf-8")
+    rc_gate = run_wrapper([
+        "verify-factor-causality", "--factor", str(source), "--slot", str(slot_file),
+        "--slot-db", str(db), "--period-pools-json", str(pools_json),
+        "--start-date", start, "--end-date", end, "--no-cache",
+        "--analysis-mode", "cross_sectional", "--n-truncations", "5", "--n-pit-samples", "3",
+        "--on-failure", "reject", "--seed", "12",
+        "--output-root", str(tmp_path / "gate_out"), "--run-id", "dyn-gate",
+    ])
+    gate_out = capsys.readouterr()
+    assert rc_gate == 0, gate_out.out + gate_out.err
+    gate_payload = json.loads(gate_out.out)
+    gate_metrics = gate_payload["metrics"]
+    expected_canonical = {k: sorted(set(v)) for k, v in sorted(period_pools.items())}
+    assert gate_metrics["period_pools_map_gate"] == expected_canonical
+    assert gate_metrics["effective_inputs"]["period_pools_sha256"] == mat_payload["metrics"]["effective_inputs"]["period_pools_sha256"]
+    assert gate_metrics["effective_inputs"]["instruments_sha256"] == mat_payload["metrics"]["effective_inputs"]["instruments_sha256"]
+
+    exec_art = next(a["path"] for a in mat_payload["artifacts"] if a["artifact_type"] == "execution_result")
+    union_stocks = sorted({s for ids in expected_canonical.values() for s in ids})
+    grid = ts_grid.merge(pd.DataFrame({"instrument_id": union_stocks}), how="cross")
+    binding_args = dict(
+        materialization=dict(store=MarketFactorValueStore(store_root), evidence=mat_item, expected_grid=grid),
+        mat_inputs=observed,
+        gate_inputs=json.loads(json.dumps(observed)),
+        resolved_pools=expected_canonical,
+        config_bytes=config_path.read_bytes(),
+        execution_result_bytes=Path(exec_art).read_bytes(),
+        step1_report_bytes=b'{"passed":true}',
+        causal_report_bytes=gate_out.out.encode(),
+        gate_parameters=dict(
+            seed=12, on_failure="reject", n_truncations=5, n_pit_samples=3,
+            use_cache=False, analysis_mode="cross_sectional",
+        ),
+    )
+    record = binding.build_acceptance_binding_record(**binding_args)
+    assert record["period_pools_map_gate"] == expected_canonical
+    assert record["common"]["period_pools_sha256"] == mat_payload["metrics"]["effective_inputs"]["period_pools_sha256"]
+    assert binding.verify_acceptance_binding_record(record, **binding_args) is True

@@ -441,12 +441,23 @@ def _pool_coverage(pools, start_date, end_date):
     return pools
 
 
-def _static_pools(metrics, materialized, resolved):
+def _gate_pools(metrics, materialized, resolved):
+    """Verify period pools against gate evidence (per-period exact for dynamic, full-window for static)."""
     start, end = metrics["start_date"], metrics["end_date"]
-    gate = _pool_coverage({f"{start}..{end}": _members(metrics["instruments"])}, start, end)
     pools = _pool_map(materialized)
-    _require(pools == _pool_map(resolved) and _pool_coverage(pools, start, end) == gate, "period pools")
-    return gate
+    _require(pools == _pool_map(resolved), "period pools")
+    if "period_pools_map_gate" in metrics:
+        from utils.factor_core.legacy_storage import _parse_stock_pool_intervals
+
+        gate = _pool_map(metrics["period_pools_map_gate"])
+        _parse_stock_pool_intervals(gate)
+        gate_union = sorted({code for ids in gate.values() for code in ids})
+        _require(_members(metrics.get("instruments")) == gate_union, "period pools")
+        _require(gate == pools, "period pools")
+        return gate, _pool_coverage(gate, start, end)
+    gate = _pool_coverage({f"{start}..{end}": _members(metrics["instruments"])}, start, end)
+    _require(_pool_coverage(pools, start, end) == gate, "period pools")
+    return gate, gate
 
 
 def _checked_inputs(inputs, observed):
@@ -501,7 +512,17 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_inputs,
     _require(hashes == {mat["calendar_hash"]}, "calendar_hash")
     _require(mat["provider"] == "cn_equity_bars" and identity.analysis_mode == "cross_sectional"
              and identity.factor_class == report["factor_class"], "factor")
-    gate_pools = _static_pools(metrics, mat["period_pools_map_mat"], resolved_pools)
+    gate_pools, coverage_pools = _gate_pools(metrics, mat["period_pools_map_mat"], resolved_pools)
+    period_pools_digest = _sha(_json(coverage_pools))
+    effective_inputs = metrics.get("effective_inputs")
+    if effective_inputs is not None:
+        _require(
+            isinstance(effective_inputs, dict)
+            and effective_inputs.get("snapshot_sha256") == metrics["db_snapshot"]["db_snapshot_sha256"]
+            and effective_inputs.get("period_pools_sha256") == period_pools_digest
+            and effective_inputs.get("instruments_sha256") == _sha(_json(_members(metrics["instruments"]))),
+            "period pools",
+        )
     if raw_invariants is None:
         raw_invariants = report.get("invariants")
     elif "invariants" in report:
@@ -515,7 +536,7 @@ def build_acceptance_binding_record(*, materialization, mat_inputs, gate_inputs,
     _execution_artifact(execution_result_bytes, config_bytes, mat)
     observed = {field: mat[field] for field in fields} | dict(
         factor_id=identity.factor_id, factor_class=identity.factor_class, adjustment_policy=identity.adjustment_policy,
-        period_pools_sha256=_sha(_json(gate_pools)),
+        period_pools_sha256=period_pools_digest,
     )
     resolved = observed | gate_parameters
     common = _checked_inputs(mat_inputs, resolved)
