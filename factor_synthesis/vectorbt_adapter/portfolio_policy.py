@@ -750,7 +750,15 @@ class SharedPortfolioPolicy:
             )
             max_weight_cfg = validate_max_weight(runner.overlay["weighting"]["max_weight"])
             if runner.overlay["partial_rebalance"]["enabled"]:
-                weight_map = runner._blend_partial_rebalance(weight_map, prev_weight_map)
+                has_signed = any(float(w) < 0.0 for w in weight_map.values()) or any(
+                    float(w) < 0.0 for w in prev_weight_map.values()
+                )
+                blend_prev = (
+                    {s: float(w) / exposure for s, w in prev_weight_map.items()}
+                    if has_signed and exposure > 1e-12
+                    else prev_weight_map
+                )
+                weight_map = runner._blend_partial_rebalance(weight_map, blend_prev)
                 if max_weight_cfg is not None and weight_map:
                     if all(float(w) >= 0.0 for w in weight_map.values()):
                         weight_map = runner._apply_max_weight_cap(

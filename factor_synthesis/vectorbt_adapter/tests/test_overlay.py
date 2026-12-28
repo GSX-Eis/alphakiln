@@ -816,8 +816,9 @@ class TestCrisisGuard:
         provider._window_utc_bounds = lambda *a, **k: (d0, d1)
         frac = provider.pool_limit_down_fraction(["S0", "S1", "S2"], None, None)
         assert frac is not None
-        assert list(frac.index) == [d0]
+        assert list(frac.index) == [d0, d1]
         assert float(frac.loc[d0]) == pytest.approx(1.0, abs=1e-12)
+        assert pd.isna(frac.loc[d1])
 
         bars_all_bad = pd.DataFrame(
             {
@@ -831,6 +832,75 @@ class TestCrisisGuard:
         )
         provider._resolve_slot_and_conn = lambda *a, **k: (fake_slot_bad, None, None)
         assert provider.pool_limit_down_fraction(["S0", "S1"], None, None) is None
+
+    def test_nere3546_p1_1_empty_limit_down_session_does_not_reuse_prior_vote(self):
+        """P1-1 (#3): All-invalid limit-down session preserves date slot as NaN -> False vote."""
+        from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+        dates = pd.bdate_range("2024-01-02", periods=4)
+        bars = pd.DataFrame(
+            {
+                "session_id": dates[:2],
+                "timestamp_utc": dates[:2].tz_localize("UTC"),
+                "close": [9.0, np.nan],
+                "low_limit": [9.0, 9.0],
+            }
+        )
+        provider = SlotDataProvider(frequency="1d")
+        feed = SimpleNamespace(read_execution_bars=lambda *a, **k: bars)
+        provider._resolve_slot_and_conn = lambda *a, **k: (SimpleNamespace(bar_feed=feed), None, None)
+        provider._window_utc_bounds = lambda *a, **k: (dates[0], dates[-1])
+        cg = {
+            "enabled": True,
+            "min_triggers": 1,
+            "hard_exit_triggers": 2,
+            "derisk_exposure": 0.5,
+            "cooldown_days": 0,
+            "signals": {
+                "limit_down": {"enabled": True, "fraction_threshold": 0.5},
+                "breadth": {"enabled": False},
+                "turnover_collapse": {"enabled": False},
+                "spread": {"enabled": False},
+            },
+        }
+        risk = parse_overlay_config({"risk_overlay": {"crisis_guard": cg}})["risk_overlay"]
+        exposure = compute_exposure_by_date(
+            pd.Series(0.0, index=dates),
+            list(dates[1:3]),
+            pd.DataFrame({"A": 10.0}, index=dates),
+            ["A"],
+            risk,
+            slot_provider=provider,
+        )
+        assert exposure == {dates[1]: 0.5, dates[2]: 1.0}
+
+    def test_nere3546_p1_2_spread_z_excludes_missing_and_nonpositive_endpoints(self):
+        """P1-2 (CE-3c): Warm-history spread z-score keeps valid dates and masks gap/<=0 endpoints."""
+        from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+        dates = pd.bdate_range("2024-01-02", periods=35)
+        t = np.arange(len(dates), dtype=float)
+        micro = 100.0 + 0.1 * t**2
+        micro[26:28] = np.nan
+        micro[32] = 0.0
+        frame = pd.DataFrame(
+            {
+                "date": list(dates) * 2,
+                "index_code": ["M"] * 35 + ["B"] * 35,
+                "close": np.r_[micro, 100.0 + t],
+            }
+        )
+        z = SlotDataProvider(frequency="1d")._compute_spread_z(
+            frame,
+            "M",
+            "B",
+            {"spread_window_days": 2, "zscore_window_days": 20},
+            ("spread",),
+        )
+        assert z is not None
+        z = z.reindex(dates)
+        assert z.iloc[[25, 30, 31, 33]].notna().all()
+        assert z.iloc[[26, 27, 28, 29, 32, 34]].isna().all()
 
 
 class TestEquityRunnerInvariantsAndAnnualization:
@@ -1535,3 +1605,50 @@ class TestEquityRunnerInvariantsAndAnnualization:
                     for _, row in bar_orders.iterrows()
                 )
                 assert float(assets.iloc[i][col]) == pytest.approx(prev_pos + fills, abs=1e-9)
+
+    def test_nere3546_p0_1_signed_partial_rebalance_keeps_stable_derisked_book(
+        self, monkeypatch
+    ) -> None:
+        """P0-1 (#5 / I6): Signed partial rebalance rescales prev NAV weights by exposure without double-discounting."""
+        dates = pd.bdate_range("2024-02-01", periods=5)
+        scores = pd.DataFrame([[4.0, 3.0, 2.0, 1.0]] * 5, index=dates, columns=list("ABCD"))
+        prices = pd.DataFrame(100.0, index=dates, columns=scores.columns)
+        prices[["B", "C"]] = np.tile((100.0 * 0.92 ** np.arange(5))[:, None], (1, 2))
+        monkeypatch.setattr(
+            "utils.trading_calendar.load_trading_calendar",
+            lambda *a, **k: TradingCalendar(dates, dates[0], dates[-1]),
+        )
+        runner = _runner(
+            {
+                "top_k": 1,
+                "allow_short": True,
+                "cost_rate": 0.0,
+                "slippage": 0.0,
+                "score_source": "input_factor",
+                "enable_tday_filter": False,
+                "portfolio_audit_enabled": False,
+                "weighting": {"max_weight": 0.35},
+                "partial_rebalance": {"enabled": True, "trade_rate": 0.5, "min_weight": 0.01},
+                "risk_overlay": {
+                    "breadth_filter": {
+                        "enabled": True,
+                        "loss_threshold": -0.05,
+                        "breadth_threshold": 0.5,
+                        "derisk_exposure": 0.5,
+                    }
+                },
+            }
+        )
+        res = runner.run_backtest(
+            scores, prices, open_df=prices, rebalance_dates=list(dates[2:4])
+        )
+        assert "error" not in res, res
+        assert runner._last_exposure_by_date == dict.fromkeys(dates[2:4], 0.5)
+        pf = res["portfolio"]
+        weights = pf.asset_value(group_by=False).div(pf.value(), axis=0)
+        np.testing.assert_allclose(
+            weights.loc[dates[2:4], ["A", "D"]],
+            [[0.175, -0.175]] * 2,
+            rtol=0,
+            atol=1e-9,
+        )

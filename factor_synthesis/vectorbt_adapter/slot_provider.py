@@ -2394,10 +2394,6 @@ class SlotDataProvider:
             )
             if bars.empty or "low_limit" not in bars.columns or "close" not in bars.columns:
                 return None
-            if "paused" in bars.columns:
-                bars = bars.loc[bars["paused"].isna() | (bars["paused"] == 0)]
-            if bars.empty:
-                return None
             close_num = pd.to_numeric(bars["close"], errors="coerce").astype(float)
             low_limit_num = pd.to_numeric(bars["low_limit"], errors="coerce").astype(float)
             valid = (
@@ -2406,11 +2402,13 @@ class SlotDataProvider:
                 & np.isfinite(low_limit_num)
                 & (low_limit_num > 0.0)
             )
+            if "paused" in bars.columns:
+                valid = valid & (bars["paused"].isna() | (bars["paused"] == 0))
             if not bool(valid.any()):
                 return None
-            bars = bars.loc[valid]
-            hit = (close_num.loc[valid] <= low_limit_num.loc[valid] * 1.0001).astype(float)
-            grouped = hit.groupby(_session_or_bar_index(bars)).mean()
+            bar_idx = _session_or_bar_index(bars)
+            hit = (close_num <= low_limit_num * 1.0001).astype(float).where(valid, np.nan)
+            grouped = hit.groupby(bar_idx).mean()
             return grouped.sort_index()
         except Exception as exc:
             self.logger.warning(f"[Overlay] crisis_guard limit_down query failed ({exc}); skipping")
