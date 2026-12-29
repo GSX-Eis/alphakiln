@@ -321,13 +321,23 @@ def test_portfolio_metrics_time_series_golden_and_split(return_unit: str) -> Non
 
 
 def test_portfolio_nonconstant_small_variance() -> None:
-    """B2: Small positive variance daily PnL produces finite Sharpe/Fitness rather than None."""
-    y = np.array([.01, .010000000000001])
+    """B2 + H2: Retain real small-variance Sharpe/Fitness while degenerating fp-noise tail diffs to None."""
     t = pd.date_range("2024-01-02", periods=2, freq="D")
-    m = evaluate_time_series(_panel([1., 1.], {1: y}, times=t), None, block_length=1).portfolio_metrics.summary
-    expected = y.mean() / y.std(ddof=1) * np.sqrt(252)
-    assert m.sharpe == pytest.approx(expected, rel=1e-12)
-    assert m.fitness == pytest.approx(expected * np.sqrt(abs(m.returns) / .125))
+    for y in (np.array([1e-10, 2e-10]), np.array([0.01, 0.01 + 1e-9])):
+        m = evaluate_time_series(_panel([1., 1.], {1: y}, times=t), None, block_length=1).portfolio_metrics.summary
+        expected_sharpe = y.mean() / y.std(ddof=1) * np.sqrt(252)
+        expected_returns = y.mean() * 252
+        expected_fitness = expected_sharpe * np.sqrt(abs(expected_returns) / .125)
+        assert m.sharpe is not None and np.isfinite(m.sharpe)
+        assert m.fitness is not None and np.isfinite(m.fitness)
+        assert m.returns == pytest.approx(expected_returns, rel=1e-12)
+        assert m.sharpe == pytest.approx(expected_sharpe, rel=1e-12)
+        assert m.fitness == pytest.approx(expected_fitness, rel=1e-12)
+
+    y_noise = np.array([0.01, 0.010000000000001])
+    m_noise = evaluate_time_series(_panel([1., 1.], {1: y_noise}, times=t), None, block_length=1).portfolio_metrics.summary
+    assert m_noise.sharpe is None and m_noise.fitness is None
+    assert m_noise.returns == pytest.approx(y_noise.mean() * 252, rel=1e-12)
 
 
 def test_portfolio_metrics_time_series_prefix_i1_and_reentry_i4() -> None:
