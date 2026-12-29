@@ -890,15 +890,23 @@ def test_nere3612_c3_collinear_preserves_infinite_vif_and_fails_closed(
 @pytest.mark.parametrize(
     "rows",
     [
+        {"A": [np.inf, -np.inf], "B": [1.0, 2.0]},
         {"A": [np.inf, -np.inf, np.nan], "B": [1.0, 2.0, 3.0]},
         {"A": [1.0, 2.0], "B": [np.inf, -np.inf]},
+        {"A": [np.nan, np.nan], "B": [1.0, 2.0]},
     ],
-    ids=["C3-empty-after-inf-A", "C3-empty-after-inf-B"],
+    ids=[
+        "C3-empty-after-inf-A-pair",
+        "C3-empty-after-inf-A-mixed",
+        "C3-empty-after-inf-B",
+        "C3-empty-after-nan-A",
+    ],
 )
 def test_nere3612_c3_all_nonfinite_rows_preserve_insufficient_sample_contract(
     rows: dict[str, list[float]]
 ) -> None:
-    """NERE-3612 C3-3 (#22): when all rows are dropped as non-finite, empty/NaN fallback matches NaN-only behavior."""
+    """NERE-3612 C3-3 / R1 P1-1 (#22): zero finite rows fail diagnostics closed while keeping low-level contracts."""
+    from factor_synthesis.diagnostics import run_multicollinearity_diagnostics
     from factor_synthesis.diagnostics.multicollinearity_checker import (
         compute_factor_correlation_matrix,
         compute_vif_metrics,
@@ -910,4 +918,18 @@ def test_nere3612_c3_all_nonfinite_rows_preserve_insufficient_sample_contract(
     assert compute_vif_metrics(factor_df, ["A", "B"], 100, logger) == {}
     assert np.isnan(compute_condition_number(factor_df, ["A", "B"], 100, logger))
     assert compute_factor_correlation_matrix(factor_df, ["A", "B"], logger).empty
+
+    weights = [pd.Series({"A": 0.5, "B": 0.4}) for _ in range(2)]
+    config = {"multicollinearity_diagnostics": {"enabled": True, "save_detailed_report": False}}
+    result = run_multicollinearity_diagnostics(weights, ["A", "B"], factor_df, config, logger)
+    assert result["diagnostics_passed"] is False
+    assert result["vif_metrics"] == {}
+    assert np.isnan(result["condition_number"])
+    assert any("样本不足" in issue for issue in result["issues_found"])
+
+    # Fewer than two selected factors skip VIF/condition checks and do not fail on sample filtering.
+    single_weights = [pd.Series({"A": 0.5, "B": 0.0}) for _ in range(2)]
+    single_res = run_multicollinearity_diagnostics(single_weights, ["A", "B"], factor_df, config, logger)
+    assert single_res["diagnostics_passed"] is True
+    assert single_res["issues_found"] == []
 
