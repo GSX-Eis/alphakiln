@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from datetime import date
+import ast
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 import duckdb
@@ -219,6 +221,60 @@ def test_ce2_i1_null_and_sentinel_pub_date_quarantined_never_backfilled() -> Non
     assert d["instrument_id"] == ["000001.XSHE"]
     assert d["pub_date"] == [date(2008, 4, 15)]
     assert date(2008, 3, 31) not in d["pub_date"]
+
+
+def test_ce2_default_query_counts_missing_pub_date_and_cross_window_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate 1 R1 P1-1: default ORM query quarantines pub_date IS NULL via end_date deterministically once across windows."""
+    rows = pd.DataFrame({
+        "id": [1, 2, 3],
+        "code": ["600001.XSHG"] * 3,
+        "pub_date": ["2008-04-15", None, None],
+        "end_date": ["2008-03-31", "2008-03-31", "2009-03-31"],
+    })
+
+    class Id:
+        def __gt__(self, value: int):
+            return rows.id > value
+        def asc(self) -> str:
+            return "id"
+
+    class Query:
+        def filter(self, *masks):
+            self.selection = rows.loc[pd.concat(masks, axis=1).all(axis=1)]
+            return self
+        def order_by(self, _):
+            return self
+        def limit(self, size: int):
+            return self.selection.iloc[:size]
+
+    class DateColumn(pd.Series):
+        def is_(self, value):
+            return self.isna() if value is None else self.eq(value)
+
+    model = SimpleNamespace(id=Id(), pub_date=DateColumn(rows.pub_date), end_date=rows.end_date)
+    finance = SimpleNamespace(STK_HOLDER_NUM=model, run_query=lambda q: q)
+    monkeypatch.setitem(sys.modules, "jqdata", SimpleNamespace(finance=finance, query=lambda _: Query()))
+
+    t_2007, s_2007 = extract_chunk_rows(
+        {"dataset": "corp.shareholder_count_events", "start_date": "2007-01-01", "end_date": "2007-12-31"}
+    )
+    t_2008, s_2008 = extract_chunk_rows(
+        {"dataset": "corp.shareholder_count_events", "start_date": "2008-01-01", "end_date": "2008-12-31"}
+    )
+    t_2009, s_2009 = extract_chunk_rows(
+        {"dataset": "corp.shareholder_count_events", "start_date": "2009-01-01", "end_date": "2009-12-31", "page_size": 1}
+    )
+
+    assert t_2007.num_rows == 0 and s_2007["quarantined_rows"] == 0
+    assert t_2008["source_record_id"].to_pylist() == [1]
+    assert t_2008["pub_date"].to_pylist() == [date(2008, 4, 15)]
+    assert s_2008["quarantined_rows"] == 1
+    assert s_2008["quarantine_reasons"]["missing_pub_date"] == 1
+    assert t_2009.num_rows == 0
+    assert s_2009["quarantined_rows"] == 1
+    assert s_2009["quarantine_reasons"]["missing_pub_date"] == 1
+    # Sum across all contiguous windows counts each NULL pub_date row strictly once (ids 2 and 3).
+    assert s_2007["quarantined_rows"] + s_2008["quarantined_rows"] + s_2009["quarantined_rows"] == 2
 
 
 def test_i1_prefix_invariance_under_future_truncation_and_perturbation() -> None:
@@ -457,6 +513,7 @@ class _Col:
     def __ge__(self, v): return ("ge", self.name, v)
     def __le__(self, v): return ("le", self.name, v)
     def __gt__(self, v): return ("gt", self.name, v)
+    def is_(self, v): return ("is", self.name, v)
     def asc(self): return ("asc", self.name)
 
 class _Model:
@@ -483,13 +540,18 @@ class _Finance:
     _ROWS = [
         {"id": 101, "code": "000001.OF", "symbol": "600519", "period_end": "2024-06-30", "pub_date": "2024-07-20", "report_type_id": 403002, "rank": 1, "shares": 100.0},
         {"id": 102, "code": "000001.OF", "symbol": "00700", "period_end": "2024-06-30", "pub_date": "2024-07-20", "report_type_id": 403002, "rank": 2, "shares": 200.0},
+        {"id": 103, "code": "000001.OF", "symbol": "000001", "period_end": "2024-07-31", "pub_date": None, "report_type_id": 403002, "rank": 3, "shares": 50.0},
     ]
     def run_query(self, q):
-        last_id = 0
-        for op, col, val in q.preds:
-            if op == "gt" and col == "id":
-                last_id = int(val)
-        matched = [r for r in self._ROWS if r["id"] > last_id]
+        def _ok(r):
+            for op, col, val in q.preds:
+                rv = r.get(col)
+                if op == "gt" and not (rv is not None and int(rv) > int(val)): return False
+                if op == "ge" and not (rv is not None and str(rv) >= str(val)): return False
+                if op == "le" and not (rv is not None and str(rv) <= str(val)): return False
+                if op == "is" and ((val is None and rv is not None) or (val is not None and rv != val)): return False
+            return True
+        matched = [r for r in self._ROWS if _ok(r)]
         return pd.DataFrame(matched[:q.lim])
 
 finance = _Finance()
@@ -513,7 +575,8 @@ finance = _Finance()
     )
     assert proc.returncode == 0, f"isolated remote run failed: {proc.stderr}"
     payload = json.loads(proc.stdout)
-    assert payload["rows"] == 2 and payload["quarantined_rows"] == 0
+    assert payload["rows"] == 2 and payload["quarantined_rows"] == 1
+    assert payload["quarantine_reasons"] == {"missing_pub_date": 1}
 
     pq_path = iso_dir / f"ak_t3_fund_hld_{chunk.chunk_id}.parquet"
     res_path = iso_dir / f"ak_t3_fund_hld_{chunk.chunk_id}.result.json"
@@ -524,6 +587,30 @@ finance = _Finance()
         ("600519", "600519.XSHG", True),
         ("00700", "00700", False),
     }
+
+
+def test_ce6_standalone_cli_python38_runtime_safety(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-2: standalone CLI must not evaluate PEP 585 collections.abc subscripts at module import (Py3.8)."""
+    source = EXTRACTOR_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(EXTRACTOR_PATH))
+    # Ensure collections.abc is not imported and subscripted at runtime (PEP 585 fails on Python 3.8).
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "collections.abc":
+            raise AssertionError("Use typing.* instead of collections.abc.* for Python 3.8 runtime alias compatibility")
+        if isinstance(node, ast.Attribute) and node.attr in {"removesuffix", "removeprefix", "file_digest"}:
+            raise AssertionError(f"Avoid Python 3.9+/3.11+ attribute {node.attr!r} in standalone remote extractor")
+
+    script = tmp_path / EXTRACTOR_PATH.name
+    shutil.copyfile(EXTRACTOR_PATH, script)
+    py_exe = shutil.which("python3.8") or sys.executable
+    completed = subprocess.run(
+        [py_exe, "-I", str(script), "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--config" in completed.stdout
 
 
 # ---------------------------------------------------------------------------

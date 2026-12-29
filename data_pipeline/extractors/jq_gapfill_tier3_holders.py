@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 import hashlib, json, math, re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import pandas as pd
 import pyarrow as pa
@@ -26,12 +25,14 @@ _ARROW_TYPES: dict[str, pa.DataType] = {
     "INTEGER": pa.int32(), "DOUBLE": pa.float64(), "BOOLEAN": pa.bool_(),
 }
 FetchPageFn = Callable[[str, str, str, str, int, int], pd.DataFrame]
+FetchNullPitPageFn = Callable[[str, str, str, str, str, int, int], pd.DataFrame]
 
 
 def _def(
     table: str, cols: str, pk: tuple[str, ...], sort: tuple[str, ...], start: date, unit: str, prefix: str,
     aliases: dict[str, tuple[str, ...]], *, jq_table: str | None = None, jq_scope_tables: dict[str, str] | None = None,
-    pit_col: str = "pub_date", jq_date_col: str = "pub_date", extra_not_null: tuple[str, ...] = (),
+    pit_col: str = "pub_date", jq_date_col: str = "pub_date", null_pit_window_col: str | None = None,
+    extra_not_null: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     return {
         "schema": "corp", "table": table,
@@ -39,7 +40,8 @@ def _def(
         "primary_key": pk, "sort_keys": sort, "pit_clock_column": pit_col,
         "not_null_columns": (*extra_not_null, "source", "data_version"), "default_start": start,
         "chunk_unit": unit, "jq_table": jq_table, "jq_scope_tables": jq_scope_tables,
-        "jq_date_col": jq_date_col, "task_prefix": prefix, "aliases": aliases,
+        "jq_date_col": jq_date_col, "null_pit_window_col": null_pit_window_col,
+        "task_prefix": prefix, "aliases": aliases,
     }
 
 
@@ -49,7 +51,8 @@ _DATASET_DEFS: dict[str, dict[str, Any]] = {
         "instrument_id:VARCHAR,source_record_id:BIGINT,pub_date:DATE,end_date:DATE,share_holders:DOUBLE,a_share_holders:DOUBLE,b_share_holders:DOUBLE,h_share_holders:DOUBLE,source:VARCHAR,data_version:VARCHAR",
         ("instrument_id", "source_record_id", "pub_date"), ("pub_date", "instrument_id"),
         date(2005, 1, 1), "2y", "ak_t3_sh_cnt_",
-        {"instrument_id": ("code", "instrument_id"), "source_record_id": ("id", "source_record_id")}, jq_table="STK_HOLDER_NUM",
+        {"instrument_id": ("code", "instrument_id"), "source_record_id": ("id", "source_record_id")},
+        jq_table="STK_HOLDER_NUM", null_pit_window_col="end_date",
     ),
     "corp.shareholder_top10_events": _def(
         "shareholder_top10_events",
@@ -58,6 +61,7 @@ _DATASET_DEFS: dict[str, dict[str, Any]] = {
         date(2005, 1, 1), "1y_scope", "ak_t3_sh_top10_",
         {"instrument_id": ("code", "instrument_id"), "source_record_id": ("id", "source_record_id"), "holder_rank": ("shareholder_rank", "holder_rank")},
         jq_scope_tables={"total": "STK_SHAREHOLDER_TOP10", "floating": "STK_SHAREHOLDER_FLOATING_TOP10"},
+        null_pit_window_col="end_date",
     ),
     "corp.shareholder_change_events": _def(
         "shareholder_change_events",
@@ -65,7 +69,7 @@ _DATASET_DEFS: dict[str, dict[str, Any]] = {
         ("instrument_id", "source_record_id", "pub_date"), ("pub_date", "instrument_id"),
         date(2009, 1, 1), "2y", "ak_t3_sh_chg_",
         {"instrument_id": ("code", "instrument_id"), "source_record_id": ("id", "source_record_id"), "change_type": ("type", "change_type")},
-        jq_table="STK_SHAREHOLDERS_SHARE_CHANGE",
+        jq_table="STK_SHAREHOLDERS_SHARE_CHANGE", null_pit_window_col="end_date",
     ),
     "corp.fund_holding_events": _def(
         "fund_holding_events",
@@ -73,7 +77,7 @@ _DATASET_DEFS: dict[str, dict[str, Any]] = {
         ("fund_code", "instrument_id", "report_end_date", "pub_date", "report_type_id", "source_record_id"), ("pub_date", "instrument_id", "fund_code"),
         date(2005, 1, 1), "1q", "ak_t3_fund_hld_",
         {"fund_code": ("code", "fund_code"), "source_record_id": ("id", "source_record_id"), "report_end_date": ("period_end", "report_end_date")},
-        jq_table="FUND_PORTFOLIO_STOCK", extra_not_null=("raw_symbol", "is_a_share"),
+        jq_table="FUND_PORTFOLIO_STOCK", null_pit_window_col="period_end", extra_not_null=("raw_symbol", "is_a_share"),
     ),
     "corp.fund_share_1d": _def(
         "fund_share_1d",
@@ -283,6 +287,20 @@ def _default_jq_fetch_page(table_name: str, date_col: str, start_date: str, end_
     return res if isinstance(res, pd.DataFrame) else pd.DataFrame()
 
 
+def _default_jq_fetch_null_pit_page(
+    table_name: str, date_col: str, window_col: str, start_date: str, end_date: str, last_id: int, page_size: int
+) -> pd.DataFrame:
+    """Query rows with NULL pub_date attributed deterministically to the unique window containing window_col."""
+    from jqdata import finance, query  # type: ignore[import-not-found]
+    model = getattr(finance, table_name)
+    date_attr, win_attr = getattr(model, date_col), getattr(model, window_col)
+    res = finance.run_query(
+        query(model).filter(date_attr.is_(None), win_attr >= start_date, win_attr <= end_date, model.id > last_id)
+        .order_by(model.id.asc()).limit(page_size)
+    )
+    return res if isinstance(res, pd.DataFrame) else pd.DataFrame()
+
+
 def _paginate_window(fetch_page: FetchPageFn, *, table_name: str, date_col: str, start_date: str, end_date: str, page_size: int) -> tuple[list[dict[str, Any]], int, int]:
     """Paginate strictly within one time window starting at local last_id = 0."""
     last_id, api_calls, api_raw_rows, records = 0, 0, 0, []
@@ -347,7 +365,10 @@ def _normalize_record(
     return out
 
 
-def extract_chunk_rows(config: Mapping[str, Any], *, fetch_page: FetchPageFn | None = None) -> tuple[pa.Table, dict[str, Any]]:
+def extract_chunk_rows(
+    config: Mapping[str, Any], *, fetch_page: FetchPageFn | None = None,
+    fetch_null_pit_page: FetchNullPitPageFn | None = None,
+) -> tuple[pa.Table, dict[str, Any]]:
     """Extract and normalize one Tier 3B chunk strictly using window-local id cursor pagination."""
     dataset = str(config["dataset"]).strip()
     meta = _get_meta(dataset)
@@ -356,6 +377,8 @@ def extract_chunk_rows(config: Mapping[str, Any], *, fetch_page: FetchPageFn | N
         raise ValueError(f"Invalid window bounds: start_date={config.get('start_date')!r}, end_date={config.get('end_date')!r}")
     page_size = _validate_page_size(config.get("page_size", DEFAULT_PAGE_SIZE))
     data_version, fetcher = str(config.get("data_version") or "v1"), (fetch_page or _default_jq_fetch_page)
+    null_win_col: str | None = meta["null_pit_window_col"]
+    null_fetcher = fetch_null_pit_page if fetch_null_pit_page is not None else (_default_jq_fetch_null_pit_page if fetch_page is None and null_win_col is not None else None)
     master_index = _build_master_lookup(config["security_master_codes"]) if config.get("security_master_codes") is not None else None
     if meta["jq_scope_tables"] is not None:
         scopes: tuple[str, ...] = (
@@ -369,14 +392,35 @@ def extract_chunk_rows(config: Mapping[str, Any], *, fetch_page: FetchPageFn | N
     else:
         targets = [(meta["jq_table"], None)]
     out_rows, quarantine_reasons, total_calls, total_raw = [], {}, 0, 0
+    pit_col, pit_aliases = meta["pit_clock_column"], meta["aliases"].get(meta["pit_clock_column"], (meta["pit_clock_column"],))
     for table_name, scope in targets:
         source = str(config.get("source") or f"joinquant:finance.{table_name}")
         raw_rows, calls, raw_count = _paginate_window(fetcher, table_name=table_name, date_col=meta["jq_date_col"], start_date=start_dt.isoformat(), end_date=end_dt.isoformat(), page_size=page_size)
         total_calls, total_raw = total_calls + calls, total_raw + raw_count
+        seen_null_ids: set[int] = set()
         for row in raw_rows:
             norm = _normalize_record(dataset, meta, row, source=source, data_version=data_version, holder_scope=scope, master_index=master_index, reasons=quarantine_reasons)
             if norm is not None:
                 out_rows.append(norm)
+            elif _parse_date(_pick(row, *pit_aliases)) is None:
+                rid = _parse_int(row.get("id") if "id" in row else row.get("source_record_id"))
+                if rid is not None:
+                    seen_null_ids.add(rid)
+        if null_fetcher is not None and null_win_col is not None:
+            q_rows, q_calls, q_raw = _paginate_window(
+                lambda tbl, _dc, s, e, lid, ps: null_fetcher(tbl, meta["jq_date_col"], null_win_col, s, e, lid, ps),
+                table_name=table_name, date_col=null_win_col, start_date=start_dt.isoformat(), end_date=end_dt.isoformat(), page_size=page_size,
+            )
+            total_calls, total_raw = total_calls + q_calls, total_raw + q_raw
+            for row in q_rows:
+                if _parse_date(_pick(row, *pit_aliases)) is not None:
+                    raise RuntimeError(f"Non-null {pit_col} returned by NULL-PIT quarantine query for {table_name}")
+                rid = _parse_int(row.get("id") if "id" in row else row.get("source_record_id"))
+                if rid is not None and rid in seen_null_ids:
+                    continue
+                if rid is not None:
+                    seen_null_ids.add(rid)
+                quarantine_reasons[f"missing_{pit_col}"] = quarantine_reasons.get(f"missing_{pit_col}", 0) + 1
     sort_order = tuple(dict.fromkeys((*meta["sort_keys"], *meta["primary_key"])))
     if out_rows:
         out_rows.sort(key=lambda r: tuple((r[k] is None, r[k]) for k in sort_order))
