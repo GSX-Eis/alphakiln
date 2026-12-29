@@ -1,0 +1,671 @@
+"""Unit tests for the 25-table CN equity gap-fill read-only overlap reconciler (NERE-3669)."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pytest
+
+from data_pipeline.loaders import cn_equity_gapfill_reconcile as rec
+
+
+# ---- 1. CE4: Pre-join 1-to-1 primary key uniqueness fail-closed ----
+
+
+@pytest.mark.parametrize("dup_side", ["target", "legacy", "both"])
+def test_ce4_duplicate_join_keys_fail_closed(dup_side: str) -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE TABLE main.t_events (source_table VARCHAR, source_record_id BIGINT, "
+            "indicator_id VARCHAR, pub_date DATE, value DOUBLE)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.l_events (source_table VARCHAR, source_record_id BIGINT, "
+            "indicator_id VARCHAR, availability_date DATE, value DOUBLE)"
+        )
+        t_rows = [("SERIES_A", 1, "m1", "2024-02-09", 101.2)]
+        l_rows = [("SERIES_A", 1, "m1", "2024-02-09", 101.2)]
+        if dup_side in ("target", "both"):
+            t_rows.append(("SERIES_A", 1, "m1", "2024-02-09", 101.2))
+        if dup_side in ("legacy", "both"):
+            l_rows.append(("SERIES_A", 1, "m1", "2024-02-09", 101.2))
+        t_conn.executemany("INSERT INTO main.t_events VALUES (?,?,?,?,?)", t_rows)
+        l_conn.executemany("INSERT INTO main.l_events VALUES (?,?,?,?,?)", l_rows)
+        spec = rec.ReconcileSpec(
+            "main.t_events",
+            "main.l_events",
+            "2024-01-01",
+            "2024-12-31",
+            ("source_table", "source_record_id", "indicator_id", ("pub_date", "availability_date")),
+            value_columns=("value",),
+            require_unique_keys=True,
+        )
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is False
+    assert "duplicate_join_keys" in report.reasons
+    assert (report.special_metrics["target_duplicate_rows"] > 0) == (dup_side in ("target", "both"))
+    assert (report.special_metrics["legacy_duplicate_rows"] > 0) == (dup_side in ("legacy", "both"))
+
+
+# ---- 2. P1-2: SQL uniqueness and pandas merge use identical ASCII whitespace normalization ----
+
+
+@pytest.mark.parametrize("suffix", [" ", "\t", "\n", "\r", "\x0b", "\x0c"])
+def test_p1_2_uniqueness_checks_same_normalized_keys_as_join(suffix: str) -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t (k VARCHAR)")
+        t_conn.executemany("INSERT INTO main.t VALUES (?)", [("A",), ("A" + suffix,)])
+        l_conn.execute("CREATE TABLE main.l (k VARCHAR); INSERT INTO main.l VALUES ('A')")
+        spec = rec.ReconcileSpec("main.t", "main.l", None, None, ("k",))
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is False
+    assert "duplicate_join_keys" in report.reasons
+    assert report.special_metrics["target_duplicate_rows"] == 1
+
+
+def test_p1_2_non_ascii_whitespace_never_diverges_between_sql_and_merge() -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t (k VARCHAR)")
+        t_conn.executemany("INSERT INTO main.t VALUES (?)", [("A",), ("A\u00a0",)])
+        l_conn.execute("CREATE TABLE main.l (k VARCHAR); INSERT INTO main.l VALUES ('A')")
+        spec = rec.ReconcileSpec("main.t", "main.l", None, None, ("k",))
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is True
+    assert report.target_distinct_keys == 2
+    assert report.matched_keys == 1
+    assert report.key_recall == pytest.approx(1.0)
+
+
+# ---- 3. P0-6: Dividend I1 independent pub_date window scan & dual legacy merge ----
+
+
+@pytest.mark.parametrize(
+    "stage,report_date,leak_col,leak_val,expect_reason",
+    [
+        ("board_plan", None, "ex_dividend_date", "2025-06-10", "dividend_board_plan_future_field_leak"),
+        ("board_plan", "2024-12-31", "ex_dividend_date", "2025-06-10", "dividend_board_plan_future_field_leak"),
+        ("shareholders_plan", None, "registration_date", "2025-06-05", "dividend_shareholders_plan_future_field_leak"),
+        ("cancel", None, "ex_dividend_date", "2025-06-10", "dividend_cancel_execution_field_leak"),
+    ],
+)
+def test_p0_6_dividend_i1_scans_by_pub_date_even_with_null_report_date(
+    stage: str,
+    report_date: str | None,
+    leak_col: str,
+    leak_val: str,
+    expect_reason: str,
+) -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_dividend_events("
+            "instrument_id VARCHAR, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE, "
+            "cash_dividend_per_10 DOUBLE, bonus_share_per_10 DOUBLE, transfer_share_per_10 DOUBLE, "
+            "ex_dividend_date DATE, shareholders_plan_pub_date DATE, implementation_pub_date DATE, "
+            "bonus_cancel_pub_date DATE, registration_date DATE, bonus_date DATE, bonus_amount_rmb DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO corp.corporate_dividend_events(instrument_id, report_date, lifecycle_stage, pub_date, "
+            "cash_dividend_per_10, bonus_share_per_10, transfer_share_per_10, ex_dividend_date) VALUES "
+            "('000001.XSHE', '2024-12-31', 'implementation', '2025-06-01', 1.0, 0.0, 0.0, '2025-06-10')"
+        )
+        t_conn.execute(
+            f"INSERT INTO corp.corporate_dividend_events(instrument_id, report_date, lifecycle_stage, pub_date, {leak_col}) "
+            "VALUES (?, ?, ?, '2024-03-20', ?)",
+            ["000001.XSHE", report_date, stage, leak_val],
+        )
+        l_conn.execute(
+            "CREATE TABLE main.dividend_events(stock_code VARCHAR, report_date DATE, "
+            "bonus_ratio_rmb DOUBLE, dividend_ratio DOUBLE, transfer_ratio DOUBLE, a_ex_dividend_date DATE)"
+        )
+        l_conn.execute("INSERT INTO main.dividend_events VALUES ('000001.XSHE', '2024-12-31', 1.0, 0.0, 0.0, '2025-06-10')")
+        l_conn.execute("CREATE TABLE main.dividend_plan_lifecycle_events AS SELECT * FROM main.dividend_events")
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_dividend_events"])[0])
+    assert report.passed is False
+    assert expect_reason in report.reasons
+
+
+def test_p0_6_dividend_dual_legacy_normalizes_missing_optional_columns() -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_dividend_events("
+            "instrument_id VARCHAR, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE, "
+            "cash_dividend_per_10 DOUBLE, bonus_share_per_10 DOUBLE, transfer_share_per_10 DOUBLE, "
+            "ex_dividend_date DATE, shareholders_plan_pub_date DATE, implementation_pub_date DATE, "
+            "bonus_cancel_pub_date DATE, registration_date DATE, bonus_date DATE, bonus_amount_rmb DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO corp.corporate_dividend_events(instrument_id, report_date, lifecycle_stage, pub_date, "
+            "cash_dividend_per_10, bonus_share_per_10, transfer_share_per_10, ex_dividend_date) VALUES "
+            "('000001.XSHE', '2024-12-31', 'implementation', '2025-06-01', 1.0, 0.0, 0.0, '2025-06-10'),"
+            "('000002.XSHE', '2024-12-31', 'implementation', '2025-06-02', 2.0, 0.5, 0.0, '2025-06-12'),"
+            "('000001.XSHE', NULL, 'board_plan', '2024-03-20', 1.0, 0.0, 0.0, NULL)"
+        )
+        # Primary lacks lifecycle_stage; secondary has lifecycle_stage (including board_plan) but lacks a_ex_dividend_date.
+        l_conn.execute(
+            "CREATE TABLE main.dividend_events(stock_code VARCHAR, report_date DATE, "
+            "bonus_ratio_rmb DOUBLE, dividend_ratio DOUBLE, transfer_ratio DOUBLE, a_ex_dividend_date DATE)"
+        )
+        l_conn.execute("INSERT INTO main.dividend_events VALUES ('000001.XSHE', '2024-12-31', 1.0, 0.0, 0.0, '2025-06-10')")
+        l_conn.execute(
+            "CREATE TABLE main.dividend_plan_lifecycle_events(stock_code VARCHAR, report_date DATE, "
+            "lifecycle_stage VARCHAR, bonus_ratio_rmb DOUBLE, dividend_ratio DOUBLE, transfer_ratio DOUBLE)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.dividend_plan_lifecycle_events VALUES "
+            "('000002.XSHE', '2024-12-31', 'implementation', 2.0, 0.5, 0.0),"
+            "('000002.XSHE', '2024-12-31', 'board_plan', 2.0, 0.5, 0.0)"
+        )
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_dividend_events"])[0])
+    assert report.passed is True
+    assert report.legacy_distinct_keys == 2
+    assert report.matched_keys == 2
+    assert report.exact_metrics["ex_dividend_date"]["match_ratio"] == pytest.approx(1.0)
+
+
+# ---- 4. P1-1: Option metadata enrichment, dedup, source_table & exchange filtering ----
+
+
+def test_p1_1_option_metadata_enriches_daily_quotes_even_with_contract_id() -> None:
+    cols = (
+        "1.0::DOUBLE AS open, 1.0::DOUBLE AS high, 1.0::DOUBLE AS low, 1.0::DOUBLE AS \"close\", "
+        "1.0::DOUBLE AS settle_price, 1.0::DOUBLE AS volume, 1.0::DOUBLE AS open_interest"
+    )
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        l_conn.execute(
+            f"CREATE TABLE main.regime_factor1_derivatives_daily AS "
+            f"SELECT 'O1' contract_id, 'LEG1' code, 'XSHG' exchange_code, DATE '2024-01-02' event_date, {cols}"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_option_contract_events AS "
+            "SELECT 'LEG1' code, 'O1' trading_code, 2.5::DOUBLE exercise_price"
+        )
+        t_conn.execute(
+            f"CREATE SCHEMA alt; CREATE TABLE alt.derivatives_option_daily_1d AS "
+            f"SELECT 'O1' contract_id, 'XSHG' exchange_code, DATE '2024-01-02' trade_date, "
+            f"2.5::DOUBLE exercise_price, {cols}"
+        )
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["alt.derivatives_option_daily_1d"])[0])
+    assert report.passed is True
+    assert report.value_metrics["exercise_price"]["within_tol_ratio"] == pytest.approx(1.0)
+
+
+def test_p1_1_option_enrichment_dedups_meta_filters_source_and_exchange() -> None:
+    cols = (
+        "1.0::DOUBLE AS open, 1.2::DOUBLE AS high, 0.9::DOUBLE AS low, 1.1::DOUBLE AS \"close\", "
+        "1.1::DOUBLE AS settle_price, 100.0::DOUBLE AS volume, 500.0::DOUBLE AS open_interest"
+    )
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        # Primary lacks contract_id, exchange_code, exercise_price; mixes option + future rows and commodity option.
+        l_conn.execute(
+            f"CREATE TABLE main.regime_factor1_derivatives_daily AS "
+            f"SELECT 'jy.Opt_DailyQuote' source_table, 'LEG1' code, DATE '2024-01-02' event_date, {cols} "
+            f"UNION ALL SELECT 'jy.Opt_DailyQuote', 'COMM1', DATE '2024-01-02', {cols} "
+            f"UNION ALL SELECT 'jy.SIF_FinancefutureQuote', 'IF2406', DATE '2024-01-02', {cols}"
+        )
+        # Secondary has 2 rows for LEG1 (must deduplicate to avoid 1-to-N fan-out) + commodity XSGE row.
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_option_contract_events AS "
+            "SELECT 'LEG1' code, '10006001.XSHG' trading_code, 'XSHG' exchange_code, 2.5::DOUBLE exercise_price "
+            "UNION ALL SELECT 'LEG1', '10006001.XSHG', 'XSHG', 2.5::DOUBLE "
+            "UNION ALL SELECT 'COMM1', 'CU2406C', 'XSGE', 70000.0::DOUBLE"
+        )
+        t_conn.execute(
+            f"CREATE SCHEMA alt; CREATE TABLE alt.derivatives_option_daily_1d AS "
+            f"SELECT '10006001.XSHG' contract_id, 'XSHG' exchange_code, DATE '2024-01-02' trade_date, "
+            f"2.5::DOUBLE exercise_price, {cols}"
+        )
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["alt.derivatives_option_daily_1d"])[0])
+    assert report.passed is True
+    assert report.legacy_rows == 1
+    assert report.legacy_distinct_keys == 1
+    assert report.value_metrics["exercise_price"]["within_tol_ratio"] == pytest.approx(1.0)
+
+
+def test_p1_1_option_enrichment_falls_back_to_contract_id_trading_code_join() -> None:
+    cols = (
+        "1.0::DOUBLE AS open, 1.0::DOUBLE AS high, 1.0::DOUBLE AS low, 1.0::DOUBLE AS \"close\", "
+        "1.0::DOUBLE AS settle_price, 10.0::DOUBLE AS volume, 20.0::DOUBLE AS open_interest"
+    )
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        l_conn.execute(
+            f"CREATE TABLE main.regime_factor1_derivatives_daily AS "
+            f"SELECT 'IO2406-C-3500' contract_id, 'CCFX' exchange_code, DATE '2024-01-02' event_date, {cols}"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_option_contract_events AS "
+            "SELECT 'IO2406-C-3500' trading_code, 3500.0::DOUBLE exercise_price"
+        )
+        t_conn.execute(
+            f"CREATE SCHEMA alt; CREATE TABLE alt.derivatives_option_daily_1d AS "
+            f"SELECT 'IO2406-C-3500' contract_id, 'CCFX' exchange_code, DATE '2024-01-02' trade_date, "
+            f"3500.0::DOUBLE exercise_price, {cols}"
+        )
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["alt.derivatives_option_daily_1d"])[0])
+    assert report.passed is True
+    assert report.value_metrics["exercise_price"]["within_tol_ratio"] == pytest.approx(1.0)
+
+
+# ---- 5. P1-1: Index futures dual legacy + per-col rtol, top10 dual legacy, fund A-share, security master ----
+
+
+def test_p1_1_index_futures_dual_legacy_column_subset_and_per_col_rtol() -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.derivatives_index_futures_1d ("
+            "contract_id VARCHAR, trade_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, "
+            "close DOUBLE, volume DOUBLE, money DOUBLE, open_interest DOUBLE)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_index_futures_daily ("
+            "contract_id VARCHAR, event_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, "
+            "close DOUBLE, volume DOUBLE, money DOUBLE, open_interest DOUBLE)"
+        )
+        # Secondary omits optional `money`, includes mixed source_table + non-CFFEX-index contract T2406.
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_derivatives_daily ("
+            "source_table VARCHAR, contract_id VARCHAR, event_date DATE, open DOUBLE, high DOUBLE, "
+            "low DOUBLE, close DOUBLE, volume DOUBLE, open_interest DOUBLE)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.regime_factor1_index_futures_daily VALUES "
+            "('IF2406', '2024-01-02', 3500.0, 3510.0, 3490.0, 3500.0, 1000.0, 1e8, 5000.0)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.regime_factor1_derivatives_daily VALUES "
+            "('jy.SIF_FinancefutureQuote', 'IC2406', '2024-01-02', 5000.0, 5020.0, 4980.0, 5010.0, 800.0, 4000.0),"
+            "('jy.SIF_FinancefutureQuote', 'T2406', '2024-01-02', 102.0, 103.0, 101.0, 102.5, 500.0, 3000.0),"
+            "('jy.Opt_DailyQuote', 'IF2406_OPT', '2024-01-02', 10.0, 11.0, 9.0, 10.5, 10.0, 20.0)"
+        )
+        # Target: close drifts by 2/3500 (> 1e-4), while volume drifts by 0.5/1000 (<= 1e-3).
+        t_conn.execute(
+            "INSERT INTO alt.derivatives_index_futures_1d VALUES "
+            "('IF2406', '2024-01-02', 3500.0, 3510.0, 3490.0, 3502.0, 1000.5, 1e8, 5000.0),"
+            "('IC2406', '2024-01-02', 5000.0, 5020.0, 4980.0, 5010.0, 800.4, 2e8, 4000.0)"
+        )
+        spec = rec.select_specs(["alt.derivatives_index_futures_1d"])[0]
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.legacy_distinct_keys == 2
+    assert report.matched_keys == 2
+    assert report.passed is False
+    assert "value_drift:close" in report.reasons
+    assert report.value_metrics["volume"]["within_tol_ratio"] == pytest.approx(1.0)
+    assert report.value_metrics["money"]["compared"] == 1
+
+
+def test_p1_1_shareholder_top10_dual_legacy_normalizes_missing_optional_columns() -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.shareholder_top10_events ("
+            "instrument_id VARCHAR, pub_date DATE, end_date DATE, holder_scope VARCHAR, "
+            "holder_rank INTEGER, shareholder_name VARCHAR, share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO corp.shareholder_top10_events VALUES "
+            "('000001.XSHE', '2024-04-20', '2024-03-31', 'total', 1, 'HolderA', 1000.0, 10.0),"
+            "('000001.XSHE', '2024-04-20', '2024-03-31', 'floating', 1, 'HolderB', 800.0, 8.0)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.shareholder_top10_events ("
+            "stock_code VARCHAR, pub_date DATE, end_date DATE, holder_scope VARCHAR, "
+            "holder_rank INTEGER, shareholder_name VARCHAR, share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.shareholder_top10_events VALUES "
+            "('000001.XSHE', '2024-04-20', '2024-03-31', 'total', 1, 'HolderA', 1000.0, 10.0)"
+        )
+        # Secondary revision table omits optional shareholder_name.
+        l_conn.execute(
+            "CREATE TABLE main.shareholder_provider_revisions ("
+            "stock_code VARCHAR, pub_date DATE, end_date DATE, holder_scope VARCHAR, "
+            "holder_rank INTEGER, share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.shareholder_provider_revisions VALUES "
+            "('000001.XSHE', '2024-04-20', '2024-03-31', 'floating', 1, 800.0, 8.0)"
+        )
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.shareholder_top10_events"])[0])
+    assert report.passed is True
+    assert report.legacy_distinct_keys == 2
+    assert report.matched_keys == 2
+
+
+def test_p1_1_fund_holding_a_share_denominator_and_security_master_sentinel() -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.fund_holding_events AS "
+            "SELECT 'F1' fund_code, '000001.XSHE' instrument_id, DATE '2024-03-31' report_end_date, "
+            "DATE '2024-04-20' pub_date, 1 report_type_id, 1 rank, 100.0 shares, 1000.0 market_cap, "
+            "5.0 proportion, true is_a_share"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.fund_portfolio_stock_events AS "
+            "SELECT 'F1' fund_code, unnest(['000001.XSHE', '00700.HK']) stock_code, "
+            "DATE '2024-03-31' report_end_date, DATE '2024-04-20' pub_date, 1 report_type_id, "
+            "1 rank, 100.0 shares, 1000.0 market_cap, 5.0 proportion, unnest([true, false]) is_a_share"
+        )
+        fund_rep = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.fund_holding_events"])[0])
+        assert fund_rep.passed is True
+        assert fund_rep.legacy_distinct_keys == 1
+        assert fund_rep.key_recall == pytest.approx(1.0)
+
+        t_conn.execute(
+            "CREATE TABLE main.ref_security_master ("
+            "instrument_id VARCHAR, list_date DATE, delist_date DATE, display_name VARCHAR)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.security_master ("
+            "stock_code VARCHAR, start_date DATE, end_date DATE, display_name VARCHAR)"
+        )
+        t_conn.execute(
+            "INSERT INTO main.ref_security_master VALUES "
+            "('000001.XSHE', '1991-04-03', NULL, 'PingAnNew'),"
+            "('609999.XSHG', '2026-10-15', NULL, 'PostCutoffIPO')"
+        )
+        l_conn.execute(
+            "INSERT INTO main.security_master VALUES "
+            "('000001.XSHE', '1991-04-03', '2200-01-01', 'PingAnOld')"
+        )
+        sec_rep = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["main.ref_security_master"])[0])
+        assert sec_rep.passed is True
+        assert sec_rep.exact_metrics["list_date"]["match_ratio"] == pytest.approx(1.0)
+        assert sec_rep.exact_metrics["delist_date"]["match_ratio"] == pytest.approx(1.0)
+        assert sec_rep.exact_metrics["display_name"]["compared"] == 1
+        assert sec_rep.exact_metrics["display_name"]["match_ratio"] == pytest.approx(0.0)
+
+        # Any list_date mismatch must fail (min_ratio == 1.0).
+        t_conn.execute("UPDATE main.ref_security_master SET list_date = '1991-04-04' WHERE instrument_id = '000001.XSHE'")
+        bad_sec = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["main.ref_security_master"])[0])
+        assert bad_sec.passed is False and "exact_mismatch:list_date" in bad_sec.reasons
+
+
+# ---- 6. CE5/CE6/P0-8/P1-3/P1-4/P1-5 + Preset Inventory + Read-Only CLI ----
+
+
+@pytest.mark.parametrize(
+    "scenario,expect_pass,expect_reason",
+    [
+        ("full_match", True, None),
+        ("missing_5pct", False, "recall_below_threshold"),
+        ("empty_target", False, "recall_below_threshold"),
+        ("value_drift", False, "value_drift:val"),
+        ("empty_overlap", False, "empty_overlap"),
+    ],
+)
+def test_ce5_reconcile_tolerance_recall_and_empty_overlap(
+    scenario: str, expect_pass: bool, expect_reason: str | None
+) -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t_tbl (instrument_id VARCHAR, trade_date DATE, val DOUBLE, flag BOOLEAN)")
+        l_conn.execute("CREATE TABLE main.l_tbl (stock_code VARCHAR, date DATE, val DOUBLE, flag VARCHAR)")
+        if scenario != "empty_overlap":
+            for i in range(20):
+                code, l_val = f"{i:06d}.XSHE", 100.0 + i
+                l_conn.execute("INSERT INTO main.l_tbl VALUES (?,?,?,?)", [code, "2025-01-02", l_val, "true" if i % 2 == 0 else "false"])
+                if scenario == "empty_target" or (scenario == "missing_5pct" and i == 0):
+                    continue
+                t_val = l_val + 5.0 if (scenario == "value_drift" and i == 0) else l_val + 1e-6
+                t_conn.execute("INSERT INTO main.t_tbl VALUES (?,?,?,?)", [code, "2025-01-02", t_val, i % 2 == 0])
+        spec = rec.ReconcileSpec(
+            "main.t_tbl", "main.l_tbl", "2025-01-01", "2025-01-31",
+            (("instrument_id", "stock_code"), ("trade_date", "date")),
+            value_columns=("val",), bool_columns=("flag",),
+            min_recall=0.99, rtol=1e-4, atol=1e-5, min_within_tol_ratio=0.99,
+        )
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is expect_pass
+    if expect_reason is not None:
+        assert expect_reason in report.reasons
+    else:
+        assert report.key_recall == pytest.approx(1.0)
+        assert report.value_metrics["val"]["within_tol_ratio"] == pytest.approx(1.0)
+        assert report.bool_metrics["flag"]["match_ratio"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "extra_row,expect_pass,expect_reason",
+    [
+        (None, True, None),
+        (("000001.XSHE", "2024-09-15", "2024-10-14", 1000.0, 0.01, "quarterly"), False, "northbound_non_quarter_end_after_20240817"),
+        (("000001.XSHE", "2024-09-30", "2024-09-30", 1000.0, 0.01, "quarterly"), False, "northbound_quarterly_pub_date_not_after_trade_date"),
+        (("000001.XSHE", "2024-09-30", "2024-09-29", 1000.0, 0.01, "quarterly"), False, "northbound_quarterly_pub_date_not_after_trade_date"),
+    ],
+)
+def test_ce6_northbound_quarterly_invariants(
+    extra_row: tuple[Any, ...] | None, expect_pass: bool, expect_reason: str | None
+) -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA flow; CREATE TABLE flow.equity_northbound_holding_1d ("
+            "instrument_id VARCHAR, trade_date DATE, pub_date DATE, share_number DOUBLE, "
+            "share_ratio DOUBLE, disclosure_freq VARCHAR)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.northbound_holding_daily ("
+            "stock_code VARCHAR, date DATE, share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES ('000001.XSHE','2024-08-16','2024-08-16',1000.0,0.01,'daily')")
+        l_conn.execute("INSERT INTO main.northbound_holding_daily VALUES ('000001.XSHE','2024-08-16',1000.0,0.01)")
+        if extra_row is None:
+            t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES ('000001.XSHE','2024-09-30','2024-10-14',1200.0,0.012,'quarterly')")
+            l_conn.execute("INSERT INTO main.northbound_holding_daily VALUES ('000001.XSHE','2024-09-30',1200.0,0.012)")
+        else:
+            t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES (?,?,?,?,?,?)", list(extra_row))
+            l_conn.execute("INSERT INTO main.northbound_holding_daily VALUES (?,?,?,?)", [extra_row[0], extra_row[1], extra_row[3], extra_row[4]])
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["flow.equity_northbound_holding_1d"])[0])
+    assert report.passed is expect_pass
+    if expect_reason is not None:
+        assert expect_reason in report.reasons
+
+
+@pytest.mark.parametrize("extra,expect_reason", [(False, "bool_mismatch:is_open"), (True, "extra_target_keys")])
+def test_p1_3_calendar_zero_difference_rejects_unpaired_values_and_extra_dates(
+    extra: bool, expect_reason: str
+) -> None:
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE TABLE main.ref_trading_calendar(calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN); "
+            "INSERT INTO main.ref_trading_calendar VALUES ('XSHG','2024-01-02',true),('XSHG','2024-01-03',true)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.trading_calendar(calendar_id VARCHAR, date DATE, is_open BOOLEAN); "
+            "INSERT INTO main.trading_calendar VALUES ('XSHG','2024-01-02',true)"
+        )
+        if not extra:
+            l_conn.execute("INSERT INTO main.trading_calendar VALUES ('XSHG','2024-01-03',NULL)")
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["main.ref_trading_calendar"])[0])
+    assert report.passed is False
+    assert expect_reason in report.reasons
+
+
+def test_p1_4_factor_value_sampling_preserves_full_window_recall_denominator() -> None:
+    cols = ", ".join(f'"{c}"' for c in rec.JQ_FACTOR_56_COLUMNS)
+    values = ", ".join(f"1.0::DOUBLE {col}" for col in cols.split(", "))
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        l_conn.execute(
+            f"CREATE TABLE main.factor_data AS SELECT 'A' || i AS stock_code, "
+            f"DATE '2024-01-01' + j::INTEGER AS date, {values} FROM range(100) a(i), range(11) b(j)"
+        )
+        t_conn.execute(
+            f"CREATE SCHEMA alt; CREATE TABLE alt.equity_jq_factor_data_1d AS SELECT 'A' || i AS instrument_id, "
+            f"DATE '2024-01-01' + j::INTEGER AS trade_date, {values} "
+            "FROM range(100) a(i), range(11) b(j) WHERE i <> 99 OR j <> 9"
+        )
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["alt.equity_jq_factor_data_1d"])[0])
+    assert report.passed is True
+    assert report.legacy_distinct_keys == 1100
+    assert report.matched_keys == 1099
+    assert report.key_recall == pytest.approx(1099 / 1100)
+    assert len(report.value_metrics) == 56
+
+
+def test_presets_inventory_industry_split_p1_5_and_p0_8_readonly_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Exact 25 finalized native tables -> 26 preset specs; macro deferred to NERE-3668.
+    target_tables = {s.target_table for s in rec.DEFAULT_RECONCILE_SPECS}
+    assert len(rec.DEFAULT_RECONCILE_SPECS) == 26
+    assert len(target_tables) == 25
+    assert "alt.macro_indicator_events" not in target_tables
+    assert len(rec.JQ_FACTOR_56_COLUMNS) == 56 and len(set(rec.JQ_FACTOR_56_COLUMNS)) == 56
+
+    # P1-5: unknown or blank table alongside valid preset raises KeyError.
+    with pytest.raises(KeyError):
+        rec.select_specs(["main.ref_trading_calendar", "main.ref_trading_calender"])
+    with pytest.raises(KeyError):
+        rec.select_specs(["main.ref_trading_calendar", "   "])
+
+    # Industry 2021-12-13 pre/post split.
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.equity_industry_membership_1d (instrument_id VARCHAR, trade_date DATE, sw_l1_code VARCHAR, sw_l2_code VARCHAR, zjw_code VARCHAR)")
+        l_conn.execute("CREATE TABLE main.industry_membership (stock_code VARCHAR, date DATE, sw_l1_code VARCHAR, sw_l2_code VARCHAR, zjw_code VARCHAR)")
+        t_conn.execute("INSERT INTO main.equity_industry_membership_1d VALUES ('601088.XSHG','2021-12-10','801020','801021','B06'),('601088.XSHG','2021-12-13','801950','801951','B06')")
+        l_conn.execute("INSERT INTO main.industry_membership VALUES ('601088.XSHG','2021-12-10','801020','801021','B06'),('601088.XSHG','2021-12-13','801020','801021','B06')")
+        pre_spec, post_spec = rec.select_specs(["main.equity_industry_membership_1d"])
+        assert rec.reconcile_table(t_conn, l_conn, pre_spec).passed is True
+        assert rec.reconcile_table(t_conn, l_conn, post_spec).passed is True
+
+    # CLI read-only + P0-8 (--output-json colliding with input DB or symlink) + P1-5 exit code 2.
+    t_db, l_db = tmp_path / "target.duckdb", tmp_path / "legacy.duckdb"
+    with duckdb.connect(str(t_db)) as conn:
+        conn.execute("CREATE TABLE main.ref_trading_calendar (calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN); INSERT INTO main.ref_trading_calendar VALUES ('XSHG','2024-01-02',true),('XSHG','2024-01-03',false)")
+    with duckdb.connect(str(l_db)) as conn:
+        conn.execute("CREATE TABLE main.trading_calendar (calendar_id VARCHAR, date DATE, is_open BOOLEAN); INSERT INTO main.trading_calendar VALUES ('XSHG','2024-01-02',true),('XSHG','2024-01-03',false)")
+    orig_bytes = t_db.read_bytes()
+    link_to_legacy = tmp_path / "legacy_link.duckdb"
+    link_to_legacy.symlink_to(l_db)
+
+    for bad_out in (t_db, link_to_legacy):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = rec.main(["--target-db", str(t_db), "--legacy-db", str(l_db), "--table", "main.ref_trading_calendar", "--output-json", str(bad_out)])
+        assert rc == 2 and json.loads(buf.getvalue())["passed"] is False
+    assert t_db.read_bytes() == orig_bytes
+
+    buf_typo = io.StringIO()
+    with redirect_stdout(buf_typo):
+        rc_typo = rec.main(["--target-db", str(t_db), "--legacy-db", str(l_db), "--table", "main.ref_trading_calendar", "--table", "main.nonexistent"])
+    assert rc_typo == 2 and json.loads(buf_typo.getvalue())["passed"] is False
+
+    seen_paths: list[Path] = []
+    real_ro = rec.connect_read_only
+    monkeypatch.setattr(rec, "connect_read_only", lambda p, **kw: (seen_paths.append(Path(p)) or real_ro(p, **kw)))
+    out_json = tmp_path / "report.json"
+    buf_ok = io.StringIO()
+    with redirect_stdout(buf_ok):
+        rc_ok = rec.main(["--target-db", str(t_db), "--legacy-db", str(l_db), "--table", "main.ref_trading_calendar", "--output-json", str(out_json)])
+    assert rc_ok == 0
+    assert seen_paths == [t_db, l_db]
+    assert json.loads(out_json.read_text(encoding="utf-8"))["passed"] is True
+
+
+# ---- 7. Gate 1 R1 Regressions (P0-1, P0-2, P1-1, P1-2) ----
+
+
+@pytest.mark.parametrize("stage", ["shareholders_plan", "cancel"])
+def test_final_dividend_amount_is_implementation_only(stage: str) -> None:
+    with duckdb.connect(":memory:") as t, duckdb.connect(":memory:") as l:
+        t.execute(
+            """CREATE SCHEMA corp;
+            CREATE TABLE corp.corporate_dividend_events (
+                instrument_id VARCHAR, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE,
+                cash_dividend_per_10 DOUBLE, bonus_share_per_10 DOUBLE, transfer_share_per_10 DOUBLE,
+                ex_dividend_date DATE, bonus_amount_rmb DOUBLE
+            );
+            INSERT INTO corp.corporate_dividend_events VALUES
+                ('A','2023-12-31','implementation','2024-05-01',1,0,0,'2024-05-03',100),
+                ('A',NULL,?,'2024-03-20',NULL,NULL,NULL,NULL,100)""",
+            [stage],
+        )
+        l.execute(
+            """CREATE TABLE main.dividend_events AS SELECT 'A' stock_code,
+            DATE '2023-12-31' report_date, 1.0 bonus_ratio_rmb, 0.0 dividend_ratio,
+            0.0 transfer_ratio, DATE '2024-05-03' a_ex_dividend_date"""
+        )
+        report = rec.reconcile_table(t, l, rec.select_specs(["corp.corporate_dividend_events"])[0])
+    assert report.passed is False
+    assert report.special_metrics[f"{stage}_future_leaks"] == 1
+
+
+def test_dual_legacy_union_cannot_hide_duplicate_source_keys() -> None:
+    values = '1.0 AS open, 1.0 AS high, 1.0 AS low, 1.0 AS "close", 1.0 volume, 1.0 money, 1.0 open_interest'
+    with duckdb.connect(":memory:") as t, duckdb.connect(":memory:") as l:
+        t.execute(
+            f"""CREATE SCHEMA alt; CREATE TABLE alt.derivatives_index_futures_1d AS
+            SELECT 'IF2406.CCFX' contract_id, DATE '2024-01-02' trade_date, {values}"""
+        )
+        l.execute(
+            f"""CREATE TABLE main.regime_factor1_index_futures_daily AS
+            SELECT 'IF2406.CCFX' contract_id, DATE '2024-01-02' event_date, {values}"""
+        )
+        l.execute(
+            """CREATE TABLE main.regime_factor1_derivatives_daily AS
+            SELECT * FROM main.regime_factor1_index_futures_daily WHERE FALSE"""
+        )
+        l.execute(
+            """INSERT INTO main.regime_factor1_index_futures_daily
+            SELECT * FROM main.regime_factor1_index_futures_daily"""
+        )
+        spec = rec.select_specs(["alt.derivatives_index_futures_1d"])[0]
+        report = rec.reconcile_table(t, l, spec)
+    assert report.passed is False
+    assert "duplicate_join_keys" in report.reasons
+    assert report.special_metrics["legacy_duplicate_rows"] >= 1
+
+
+def test_nullable_capital_change_key_cannot_match() -> None:
+    fields = "10.0 share_total, 0.0 share_non_trade, 0.0 share_limited"
+    with duckdb.connect(":memory:") as t, duckdb.connect(":memory:") as l:
+        t.execute(
+            f"""CREATE SCHEMA corp; CREATE TABLE corp.corporate_capital_change_events AS
+            SELECT 'A' instrument_id, DATE '2024-01-02' pub_date, NULL::DATE change_date,
+            {fields}, 10.0 share_trade"""
+        )
+        l.execute(
+            f"""CREATE TABLE main.capital_change_events AS
+            SELECT 'A' stock_code, DATE '2024-01-02' pub_date, NULL::DATE change_date,
+            {fields}, 10.0 share_trade_total"""
+        )
+        spec = rec.select_specs(["corp.corporate_capital_change_events"])[0]
+        report = rec.reconcile_table(t, l, spec)
+    assert report.passed is False
+    assert report.matched_keys == 0
+    assert report.value_metrics["share_total"]["compared"] == 0
+
+
+@pytest.mark.parametrize(
+    "code,quote_id,exchange",
+    [
+        ("'C1'", "'O1'", "''"),
+        ("NULL::VARCHAR", "'O1'", "NULL::VARCHAR"),
+        ("'C1'", "''", "'XSHG'"),
+    ],
+)
+def test_option_meta_fallback_uses_nonempty_row_values(code: str, quote_id: str, exchange: str) -> None:
+    values = (
+        '1.0 AS open, 1.0 AS high, 1.0 AS low, 1.0 AS "close", '
+        "1.0 AS settle_price, 1.0 volume, 1.0 open_interest"
+    )
+    with duckdb.connect(":memory:") as t, duckdb.connect(":memory:") as l:
+        t.execute(
+            f"""CREATE SCHEMA alt; CREATE TABLE alt.derivatives_option_daily_1d AS
+            SELECT 'O1' contract_id, 'XSHG' exchange_code, DATE '2024-01-02' trade_date,
+            2.5 exercise_price, {values}"""
+        )
+        l.execute(
+            f"""CREATE TABLE main.regime_factor1_derivatives_daily AS
+            SELECT {code} code, {quote_id} contract_id, {exchange} exchange_code,
+            DATE '2024-01-02' event_date, {values}"""
+        )
+        l.execute(
+            """CREATE TABLE main.regime_factor1_option_contract_events AS
+            SELECT 'C1' code, 'O1' trading_code, 'XSHG' exchange_code, 2.5 exercise_price"""
+        )
+        report = rec.reconcile_table(t, l, rec.select_specs(["alt.derivatives_option_daily_1d"])[0])
+    assert report.passed is True
+    assert report.legacy_distinct_keys == report.matched_keys == 1
+    assert report.value_metrics["exercise_price"]["compared"] == 1
+    assert report.value_metrics["exercise_price"]["within_tol_ratio"] == 1.0
