@@ -92,11 +92,11 @@ def _is_numpy_numeric_frame(frame: pd.DataFrame) -> bool:
     return all(isinstance(dt, np.dtype) and dt.kind in ("f", "i", "u", "b") for dt in frame.dtypes)
 
 
-def _session_or_bar_index(frame: pd.DataFrame) -> pd.DatetimeIndex:
-    if "session_id" in frame.columns and frame["session_id"].notna().all():
-        # Preserve daily date alignment when bars are uniquely identified by session.
-        if not frame["session_id"].duplicated().any():
-            return pd.DatetimeIndex(pd.to_datetime(frame["session_id"]))
+def _session_or_bar_index(
+    frame: pd.DataFrame, *, daily_session: bool = True
+) -> pd.DatetimeIndex:
+    if daily_session and "session_id" in frame.columns and frame["session_id"].notna().all():
+        return pd.DatetimeIndex(pd.to_datetime(frame["session_id"])).normalize()
     return pd.DatetimeIndex(pd.to_datetime(frame["timestamp_utc"], utc=True))
 
 
@@ -2341,7 +2341,15 @@ class SlotDataProvider:
                 "index_price_daily.close": "close",
             }
         )[["date", "index_code", "close"]]
-        return self._compute_spread_z(frame, str(micro_idx), str(bench_idx), rf, cache_key)
+        cal_sessions = pd.DatetimeIndex(pd.to_datetime(cal_grid["session_id"])).normalize().unique().sort_values()
+        return self._compute_spread_z(frame, str(micro_idx), str(bench_idx), rf, cache_key, session_index=cal_sessions)
+
+    @staticmethod
+    def _reindex_interior_sessions(obj: Any, sessions: Optional[pd.DatetimeIndex]) -> Any:
+        if sessions is None or len(sessions) == 0 or obj.empty:
+            return obj
+        in_range = sessions[(sessions >= obj.index.min()) & (sessions <= obj.index.max())]
+        return obj.reindex(in_range) if len(in_range) > 0 and obj.index.isin(in_range).all() else obj
 
     def _compute_spread_z(
         self,
@@ -2350,23 +2358,28 @@ class SlotDataProvider:
         bench_idx: str,
         rf: Mapping[str, Any],
         cache_key: tuple[Any, ...],
+        *,
+        session_index: Optional[pd.DatetimeIndex] = None,
     ) -> Optional[pd.Series]:
         if frame.empty:
             self._regime_z_cache = (cache_key, None)
             return None
         wide = frame.pivot(index="date", columns="index_code", values="close").sort_index()
         wide.index = pd.to_datetime(wide.index)
+        wide = self._reindex_interior_sessions(wide, session_index)
         if micro_idx not in wide.columns or bench_idx not in wide.columns:
             self._regime_z_cache = (cache_key, None)
             return None
         window = int(rf["spread_window_days"])
         z_window = int(rf["zscore_window_days"])
-        micro_ret = strict_returns_from_prices(wide[micro_idx], periods=window)
-        bench_ret = strict_returns_from_prices(wide[bench_idx], periods=window)
-        spread = (micro_ret - bench_ret).dropna()
-        rolling_mean = spread.rolling(z_window, min_periods=max(20, z_window // 5)).mean()
-        rolling_std = spread.rolling(z_window, min_periods=max(20, z_window // 5)).std()
-        z = ((spread - rolling_mean) / rolling_std).replace([np.inf, -np.inf], np.nan).dropna()
+        min_periods = max(20, z_window // 5)
+        spread = (
+            strict_returns_from_prices(wide[micro_idx], periods=window)
+            - strict_returns_from_prices(wide[bench_idx], periods=window)
+        )
+        rolling_mean = spread.rolling(z_window, min_periods=min_periods).mean()
+        rolling_std = spread.rolling(z_window, min_periods=min_periods).std()
+        z = ((spread - rolling_mean) / rolling_std).replace([np.inf, -np.inf], np.nan)
         self._regime_z_cache = (cache_key, z)
         return z
 
@@ -2406,7 +2419,9 @@ class SlotDataProvider:
                 valid = valid & (bars["paused"].isna() | (bars["paused"] == 0))
             if not bool(valid.any()):
                 return None
-            bar_idx = _session_or_bar_index(bars)
+            bar_idx = _session_or_bar_index(
+                bars, daily_session=(self._freq_obj.kind == "session")
+            )
             hit = (close_num <= low_limit_num * 1.0001).astype(float).where(valid, np.nan)
             grouped = hit.groupby(bar_idx).mean()
             return grouped.sort_index()
@@ -2440,22 +2455,47 @@ class SlotDataProvider:
             )
             if bars.empty:
                 return None
-            if "paused" in bars.columns:
-                bars = bars.loc[bars["paused"].isna() | (bars["paused"] == 0)]
-            if bars.empty:
+            bars = bars.reset_index(drop=True)
+            bar_idx = _session_or_bar_index(
+                bars, daily_session=(self._freq_obj.kind == "session")
+            )
+            unpaused_mask = (
+                bars["paused"].isna() | (bars["paused"] == 0)
+                if "paused" in bars.columns
+                else pd.Series(True, index=bars.index, dtype=bool)
+            )
+            active_bars = bars.loc[unpaused_mask]
+            if active_bars.empty:
                 return None
-            traded = self._resolve_traded_value_series(slot, bars)
-            if traded.empty:
+            traded_active = self._resolve_traded_value_series(slot, active_bars)
+            if traded_active.empty:
                 return None
-            valid_mask = traded.notna() & np.isfinite(traded) & (traded >= 0)
-            if not bool(valid_mask.any()):
-                return None
-            bars = bars.loc[valid_mask]
-            traded = traded.loc[valid_mask]
-            money = traded.groupby(_session_or_bar_index(bars)).sum().sort_index()
+            valid_active = traded_active.notna() & np.isfinite(traded_active) & (traded_active >= 0)
+            traded_full = pd.Series(np.nan, index=bars.index, dtype=float)
+            if bool(valid_active.any()):
+                traded_full.loc[traded_active.index[valid_active]] = traded_active.loc[valid_active].to_numpy(dtype=float)
+            # min_count=1 keeps real 0.0 turnover days as 0.0 and all-missing/all-paused days as NaN.
+            money = traded_full.groupby(bar_idx).sum(min_count=1).sort_index()
+            cal = getattr(slot, "calendar", None)
+            if cal is not None and self._freq_obj.kind == "session" and not money.empty:
+                if self.is_daily_naive_index(money.index) and hasattr(cal, "sessions"):
+                    cal_sessions = pd.DatetimeIndex(pd.to_datetime(cal.sessions())).normalize().unique().sort_values()
+                    money = self._reindex_interior_sessions(money, cal_sessions)
+                elif money.index.tz is not None:
+                    grid_utc = None
+                    if hasattr(cal, "sessions") and money.index.equals(money.index.normalize()):
+                        grid_utc = pd.DatetimeIndex(pd.to_datetime(cal.sessions())).normalize().tz_localize("UTC").unique().sort_values()
+                    elif hasattr(cal, "bar_grid"):
+                        try:
+                            cal_grid = cal.bar_grid("1d")
+                            if not cal_grid.empty:
+                                grid_utc = pd.DatetimeIndex(pd.to_datetime(cal_grid["timestamp_utc"], utc=True)).unique().sort_values()
+                        except (ValueError, NotImplementedError, LookupError):
+                            grid_utc = None
+                    money = self._reindex_interior_sessions(money, grid_utc)
             short_ma = money.rolling(short_window, min_periods=short_window).mean()
             long_ma = money.rolling(long_window, min_periods=long_window).mean()
-            return (short_ma / long_ma).replace([np.inf, -np.inf], np.nan).dropna()
+            return short_ma.div(long_ma.where(long_ma > 0.0, np.nan)).replace([np.inf, -np.inf], np.nan)
         except Exception as exc:
             self.logger.warning(f"[Overlay] crisis_guard turnover query failed ({exc}); skipping")
             return None

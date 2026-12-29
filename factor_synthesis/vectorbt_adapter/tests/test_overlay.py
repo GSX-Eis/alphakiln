@@ -857,7 +857,7 @@ class TestCrisisGuard:
             {"spread_window_days": 1, "zscore_window_days": 20},
             ("k",),
         )
-        assert z is not None and z.empty
+        assert z is not None and list(z.index) == list(dates[:4]) and z.isna().all()
 
         # pool_limit_down_fraction excludes close=NaN and close<=0 from denominator
         d0 = pd.Timestamp("2024-01-02", tz="UTC")
@@ -936,10 +936,10 @@ class TestCrisisGuard:
         assert exposure == {dates[1]: 0.5, dates[2]: 1.0}
 
     def test_nere3546_p1_2_spread_z_excludes_missing_and_nonpositive_endpoints(self):
-        """P1-2 (CE-3c): Warm-history spread z-score keeps valid dates and masks gap/<=0 endpoints."""
+        """P1-2 (CE-3c) & H3: Warm-history spread z-score masks gap/<=0 without compressing rolling windows."""
         from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
 
-        dates = pd.bdate_range("2024-01-02", periods=35)
+        dates = pd.bdate_range("2024-01-02", periods=60)
         t = np.arange(len(dates), dtype=float)
         micro = 100.0 + 0.1 * t**2
         micro[26:28] = np.nan
@@ -947,7 +947,7 @@ class TestCrisisGuard:
         frame = pd.DataFrame(
             {
                 "date": list(dates) * 2,
-                "index_code": ["M"] * 35 + ["B"] * 35,
+                "index_code": ["M"] * 60 + ["B"] * 60,
                 "close": np.r_[micro, 100.0 + t],
             }
         )
@@ -958,10 +958,9 @@ class TestCrisisGuard:
             {"spread_window_days": 2, "zscore_window_days": 20},
             ("spread",),
         )
-        assert z is not None
-        z = z.reindex(dates)
-        assert z.iloc[[25, 30, 31, 33]].notna().all()
-        assert z.iloc[[26, 27, 28, 29, 32, 34]].isna().all()
+        assert z is not None and z.index.equals(dates)
+        assert z.iloc[[25, 54, 59]].notna().all()
+        assert z.iloc[26:54].isna().all()
 
 
 class TestEquityRunnerInvariantsAndAnnualization:
