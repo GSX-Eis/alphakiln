@@ -3148,13 +3148,20 @@ def test_nere3560_stdlib_abc_registration_invalidates_fingerprint_and_cache(
         gc.collect()
 
 
-@pytest.mark.parametrize("case", ["bound_external_c_abc_cache", "unbound_external_spoof_rejected"])
+@pytest.mark.parametrize("case", [
+    "bound_external_c_abc_cache",
+    "unbound_external_spoof_rejected",
+    "dynamic_non_disk_external_rejected",
+    "registered_external_python_class_live_fingerprint",
+])
 def test_nere3565_external_abc_registered_c_type_and_spoof_guard(
     _nere3551_f1_ro_env_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    """NERE-3565 C-CI-1/C-CI-2 (I1): bound external C/PyO3 ABC virtual subclasses cache cleanly without site-packages hashes; spoofs fail closed."""
+    """NERE-3565 C-CI-1/C-CI-2 & R1 P0-1/P1-1 (I1): bound native C/PyO3 ABC targets cache cleanly without site-packages hashes; dynamic non-disk code fails closed; mutable external Python classes retain live fingerprints."""
+    from abc import ABC
     import collections.abc
     import gc
+    from logging import Filter
     from backtest_and_analysis.evaluation import causal_gate_cache as cgc
     from backtest_and_analysis.factor_loader import FactorLoader
     from slots.cn_equity_bars import build_cn_equity_bars
@@ -3169,6 +3176,35 @@ def test_nere3565_external_abc_registered_c_type_and_spoof_guard(
         import collections as ext_mod  # type: ignore[no-redef]
         real_ext_c = None
 
+    if case == "registered_external_python_class_live_fingerprint":
+        class Registry(ABC):
+            pass
+
+        Registry.register(Filter)
+        helpers_py: dict[str, str] = {}
+        before = cgc._LiveFingerprinter(None, helpers_py)._abc_registration_state(Registry)
+        assert not any("site-packages" in p or "dist-packages" in p for p in helpers_py)
+        monkeypatch.setattr(Filter.__init__, "__defaults__", ("review.namespace",))
+        assert Filter().name == "review.namespace"
+        assert cgc._LiveFingerprinter(None, {})._abc_registration_state(Registry) != before
+        return
+
+    if case == "dynamic_non_disk_external_rejected":
+        ns: dict[str, object] = {}
+        exec("def dyn_fn(self): return 42", ns)
+        dyn_ext = type("_Nere3565DynExt", (), {"__module__": ext_mod.__name__, "dyn_fn": ns["dyn_fn"]})
+        monkeypatch.setattr(ext_mod, "_Nere3565DynExt", dyn_ext, raising=False)
+        with pytest.raises(TypeError, match="Dynamic non-disk code object cannot be cached"):
+            cgc._LiveFingerprinter(None, {}).fingerprint(dyn_ext)
+        try:
+            collections.abc.Mapping.register(dyn_ext)
+            with pytest.raises(TypeError, match="Dynamic non-disk code object cannot be cached"):
+                cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Mapping)
+        finally:
+            del dyn_ext
+            gc.collect()
+        return
+
     if case == "unbound_external_spoof_rejected":
         spoof_ext = type("UnboundExtC", (), {"__module__": ext_mod.__name__, "get": dict.get})
         helpers: dict[str, str] = {}
@@ -3177,7 +3213,7 @@ def test_nere3565_external_abc_registered_c_type_and_spoof_guard(
         assert not any("site-packages" in p or "dist-packages" in p for p in helpers)
         try:
             collections.abc.Mapping.register(spoof_ext)
-            with pytest.raises(TypeError, match="Dynamic ABC virtual subclass cannot be cached"):
+            with pytest.raises(TypeError, match="Unsupported live object.*method_descriptor"):
                 cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Mapping)
         finally:
             del spoof_ext
@@ -3190,8 +3226,10 @@ def test_nere3565_external_abc_registered_c_type_and_spoof_guard(
         monkeypatch.setattr(ext_mod, "GraftedLocal", grafted, raising=False)
         try:
             collections.abc.Mapping.register(grafted)
-            with pytest.raises(TypeError, match="Dynamic ABC virtual subclass cannot be cached"):
-                cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Mapping)
+            fp_before = cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Mapping)
+            monkeypatch.setattr(_local_method, "__code__", _local_method.__code__.replace(co_consts=(None, 2)))
+            fp_after = cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Mapping)
+            assert fp_before != fp_after
         finally:
             del grafted
             gc.collect()

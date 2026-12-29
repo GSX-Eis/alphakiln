@@ -312,11 +312,34 @@ def _is_bound_external_type(cls: type, csrc: Path) -> bool:
         for fn in fns:
             if isinstance(fn, types.FunctionType):
                 cf = fn.__code__.co_filename
-                if cf and not cf.startswith("<"):
-                    cf_path = Path(cf).resolve()
-                    if _is_repo_infra_file(cf_path) or _classify_py_path(cf_path) != (True, None):
-                        return False
+                if not cf or cf.startswith("<"):
+                    return False
+                cf_path = Path(cf).resolve()
+                if _is_repo_infra_file(cf_path) or _classify_py_path(cf_path) != (True, None):
+                    return False
     return True
+
+
+def _is_bound_external_native_type(cls: type, csrc: Path) -> bool:
+    """Return True iff cls is a bound external native/extension type with no Python methods."""
+    if not _is_bound_external_type(cls, csrc):
+        return False
+    if bool(getattr(cls, "__flags__", 0) & (1 << 8)):
+        return True
+    return (
+        not any(
+            isinstance(v, (types.FunctionType, staticmethod, classmethod, property))
+            for v in cls.__dict__.values()
+        )
+        and any(
+            isinstance(
+                v,
+                (types.MethodDescriptorType, types.ClassMethodDescriptorType,
+                 types.GetSetDescriptorType, types.MemberDescriptorType),
+            )
+            for k, v in cls.__dict__.items() if k not in _CLASS_META_KEYS
+        )
+    )
 
 
 def _check_mro_not_orphan(cls: type, src: Path) -> bool:
@@ -417,20 +440,17 @@ class _LiveFingerprinter:
                 if target is None:
                     continue
                 tsrc = _disk_source_path(target)
-                if tsrc is not None:
-                    if _is_bound_external_type(target, tsrc):
-                        reg_fps.add(_sha256(self._pinned_ref("type", target.__module__, target.__qualname__, None)))
-                        continue
-                    if not _is_repo_infra_file(tsrc) and _classify_py_path(tsrc) == (True, None):
-                        raise TypeError(f"Dynamic ABC virtual subclass cannot be cached: {target.__qualname__}")
-                elif (bool(getattr(target, "__flags__", 0) & (1 << 9))
+                if tsrc is not None and _is_bound_external_native_type(target, tsrc):
+                    reg_fps.add(_sha256(self._pinned_ref("type", target.__module__, target.__qualname__, None)))
+                    continue
+                if (tsrc is None and bool(getattr(target, "__flags__", 0) & (1 << 9))
                         and _resolve_module_attr(
                             sys.modules.get(getattr(target, "__module__", "")),
                             getattr(target, "__qualname__", None),
                         ) is not target):
                     raise TypeError(f"Dynamic ABC virtual subclass cannot be cached: {target.__qualname__}")
                 reg_fps.add(_sha256(self.fingerprint(target)))
-            if cls is not root and "__subclasshook__" in cls.__dict__:
+            if cls is not root and "__subclasshook__" in cls.__dict__ and cls not in _STDLIB_ABC_HOOKS:
                 csrc = _disk_source_path(cls)
                 if csrc is None or not _is_bound_external_type(cls, csrc):
                     hook_fps.add(_sha256(self.fingerprint(cls)))
@@ -585,19 +605,7 @@ class _LiveFingerprinter:
                         return ref
                     return ["stdlib_abc", ref, self._abc_registration_state(val)]
                 is_imm_ext_c = bool(getattr(val, "__flags__", 0) & (1 << 8)) and _classify_py_path(csrc)[1] is None
-                is_bound_ext_c = (
-                    _is_bound_external_type(val, csrc)
-                    and not any(isinstance(v, (types.FunctionType, staticmethod, classmethod, property)) for v in val.__dict__.values())
-                    and any(
-                        isinstance(
-                            v,
-                            (types.MethodDescriptorType, types.ClassMethodDescriptorType,
-                             types.GetSetDescriptorType, types.MemberDescriptorType),
-                        )
-                        for k, v in val.__dict__.items() if k not in _CLASS_META_KEYS
-                    )
-                )
-                if not (is_imm_ext_c or is_bound_ext_c):
+                if not (is_imm_ext_c or _is_bound_external_native_type(val, csrc)):
                     if (local_path := _classify_py_path(csrc)[1]) is not None:
                         self.helper_hashes[str(local_path)] = _sha256(local_path)
                     if ma and self._on_local_module is not None:
