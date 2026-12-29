@@ -2,11 +2,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 import hashlib
+from http.server import BaseHTTPRequestHandler
 import json
+import os
 from pathlib import Path
+import socket
+import socketserver
 import subprocess
-from typing import Any
+import tempfile
+import threading
+import time
+from typing import Any, Iterator
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -955,3 +963,195 @@ def test_nere3667_resume_pair_at_4_file_cap_without_config_does_not_false_reject
     assert res.completed_chunks == ["c1"]
     assert not any(op in ("upload", "run") for op, _ in transport.calls)
     assert sorted(transport.files) == [notebook]
+
+
+# ---- NERE-3676 C4/C5: Real AF_UNIX Clash controller support & missing AF_UNIX fail-closed ----
+
+
+@contextmanager
+def _unix_clash_stub(
+    routes: dict[str, tuple[int, Any] | str],
+    *,
+    delay_s: float = 0.0,
+) -> Iterator[tuple[Path, list[tuple[str, str | None]]]]:
+    """Run a temporary AF_UNIX HTTP stub mimicking Clash external-controller endpoints."""
+    recorded: list[tuple[str, str | None]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def address_string(self) -> str:
+            return "unix"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            recorded.append((self.path, self.headers.get("Authorization")))
+            if delay_s > 0:
+                time.sleep(delay_s)
+            action = routes.get(self.path)
+            if action == "disconnect":
+                self.close_connection = True
+                return
+            if action == "malformed_http":
+                self.wfile.write(b"NOT_HTTP_GARBAGE\r\n")
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            if action == "bad_json":
+                body = b"{not-valid-json"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            status, payload = action if isinstance(action, tuple) else (404, {"error": "not_found"})
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    base_dir = next(
+        (d for d in (tempfile.gettempdir(), "/tmp", "/var/tmp") if d and len(os.fsencode(d)) <= 72 and os.path.isdir(d) and os.access(d, os.W_OK)),
+        None,
+    )
+    with tempfile.TemporaryDirectory(prefix="ak_", dir=base_dir) as td:
+        sock_path = Path(td) / "s"
+        server = socketserver.UnixStreamServer(str(sock_path), _Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield sock_path, recorded
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not supported on this platform")
+def test_nere3676_c4_unix_clash_controller_direct_global_env_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """NERE-3676 C4: unix:// controller hits /configs,/connections,/rules with Bearer auth, env var, and CLI."""
+    direct_routes: dict[str, tuple[int, Any] | str] = {
+        "/configs": (200, {"mode": "rule"}),
+        "/connections": (200, {"connections": []}),
+        "/rules": (200, {"rules": [{"type": "DOMAIN-SUFFIX", "payload": "joinquant.com", "proxy": "DIRECT"}]}),
+    }
+    with _unix_clash_stub(direct_routes) as (sock_path, recorded):
+        res = make_clash_direct_egress_check(f"unix://{sock_path}", secret="tok")()
+        assert res.ok is True and res.rule == "DIRECT"
+        assert [p for p, _ in recorded] == ["/configs", "/connections", "/rules"]
+        assert all(auth == "Bearer tok" for _, auth in recorded)
+
+        # Environment variable fallback works without explicit controller_url/secret arguments.
+        recorded.clear()
+        monkeypatch.setenv("ALPHAKILN_CLASH_CONTROLLER_URL", f"unix://{sock_path}")
+        monkeypatch.setenv("ALPHAKILN_CLASH_SECRET", "envtok")
+        res_env = make_clash_direct_egress_check()()
+        assert res_env.ok is True
+        assert all(auth == "Bearer envtok" for _, auth in recorded)
+
+        # CLI --check-clash-direct --clash-controller-url unix://... works end-to-end.
+        cfg = _make_config(tmp_path, ("c1",))
+        manifest = tmp_path / "manifest.json"
+        manifest.write_text(
+            json.dumps({
+                "dataset": cfg.dataset, "task_prefix": cfg.task_prefix, "remote_extractor": cfg.remote_extractor,
+                "expected_columns": list(cfg.expected_columns),
+                "chunks": [{"chunk_id": "c1", "config": cfg.chunks[0].config}],
+            }),
+            encoding="utf-8",
+        )
+        rc = main(
+            ["run-window", "--manifest", str(manifest), "--work-dir", str(tmp_path), "--check-clash-direct", "--clash-controller-url", f"unix://{sock_path}", "--clash-secret", "tok"],
+            transport=FakeRemoteTransport(),
+        )
+        assert rc == 0 and json.loads(capsys.readouterr().out)["ok"] is True
+
+    # Global mode exercises multi-segment /proxies/GLOBAL endpoint over unix://.
+    global_routes: dict[str, tuple[int, Any] | str] = {
+        "/configs": (200, {"mode": "global"}),
+        "/connections": (200, {"connections": []}),
+        "/proxies/GLOBAL": (200, {"now": "DIRECT"}),
+    }
+    with _unix_clash_stub(global_routes) as (sock_path, recorded):
+        res_g = make_clash_direct_egress_check(f"unix://{sock_path}/", secret="gtok")()
+        assert res_g.ok is True and [p for p, _ in recorded] == ["/configs", "/connections", "/proxies/GLOBAL"]
+
+    # External fetch_json injection stays fully compatible even with unix:// URL.
+    seen_urls: list[str] = []
+    def _custom_fetch(url: str, _h: dict[str, str], _t: float) -> Any:
+        seen_urls.append(url)
+        return {"mode": "direct"} if url.endswith("/configs") else {"connections": []}
+
+    assert make_clash_direct_egress_check("unix:///ignored.sock", fetch_json=_custom_fetch)().ok is True
+    assert seen_urls == ["unix:///ignored.sock/configs", "unix:///ignored.sock/connections"]
+
+    # Invalid/missing/empty unix socket URLs fail closed.
+    for bad_url in ("unix://", "unix:///", f"unix://{tmp_path / 'missing.sock'}"):
+        bad_res = make_clash_direct_egress_check(bad_url, secret="tok", timeout_s=0.5)()
+        assert bad_res.ok is False, bad_url
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not supported on this platform")
+@pytest.mark.parametrize(
+    ("case_id", "routes", "delay_s", "timeout_s"),
+    [
+        ("proxy_rule", {"/configs": (200, {"mode": "rule"}), "/connections": (200, {"connections": []}), "/rules": (200, {"rules": [{"type": "DOMAIN-SUFFIX", "payload": "joinquant.com", "proxy": "Proxy"}]})}, 0.0, 2.0),
+        ("http_401", {"/configs": (401, {"message": "Unauthorized"})}, 0.0, 2.0),
+        ("http_503", {"/configs": (200, {"mode": "rule"}), "/connections": (200, {"connections": []}), "/rules": (503, {"error": "down"})}, 0.0, 2.0),
+        ("invalid_json", {"/configs": "bad_json"}, 0.0, 2.0),
+        ("disconnect", {"/configs": "disconnect"}, 0.0, 2.0),
+        ("malformed_http", {"/configs": "malformed_http"}, 0.0, 2.0),
+        ("timeout", {"/configs": (200, {"mode": "direct"})}, 0.25, 0.05),
+    ],
+)
+def test_nere3676_c4_unix_clash_controller_fail_closed_cases(
+    case_id: str, routes: dict[str, tuple[int, Any] | str], delay_s: float, timeout_s: float
+) -> None:
+    """NERE-3676 C4: Proxy rule, non-200, invalid JSON, disconnect, and timeout all fail closed."""
+    with _unix_clash_stub(routes, delay_s=delay_s) as (sock_path, _recorded):
+        res = make_clash_direct_egress_check(f"unix://{sock_path}", secret="tok", timeout_s=timeout_s)()
+        assert res.ok is False, f"{case_id}: expected ok=False, got {res}"
+
+
+def test_nere3676_c5_missing_af_unix_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3676 C5: missing socket.AF_UNIX returns EgressCheckResult(ok=False) instead of AttributeError."""
+    monkeypatch.delattr(socket, "AF_UNIX", raising=False)
+    res = make_clash_direct_egress_check("unix:///nonexistent/clash.sock", secret="tok")()
+    assert isinstance(res, EgressCheckResult)
+    assert res.ok is False
+    assert "AF_UNIX" in res.detail
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not supported on this platform")
+@pytest.mark.parametrize("bad_const", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "neg_inf"])
+def test_nere3676_r1_p1_1_unix_clash_rejects_nonstandard_json_constant(bad_const: float) -> None:
+    """NERE-3676 Gate 1 R1 P1-1: Unix controller rejects non-standard JSON constants (NaN/Infinity/-Infinity) fail-closed."""
+    routes: dict[str, tuple[int, Any] | str] = {
+        "/configs": (200, {"mode": "rule"}),
+        "/connections": (200, {"connections": [], "downloadTotal": bad_const}),
+        "/rules": (200, {"rules": [{"type": "DOMAIN-SUFFIX", "payload": "joinquant.com", "proxy": "DIRECT"}]}),
+    }
+    with _unix_clash_stub(routes) as (sock_path, recorded):
+        result = make_clash_direct_egress_check(f"unix://{sock_path}")()
+    assert result.ok is False
+    assert [path for path, _ in recorded] == ["/configs", "/connections"]
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not supported on this platform")
+def test_nere3676_r1_p1_2_unix_clash_stub_with_long_temp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3676 Gate 1 R1 P1-2: AF_UNIX stub succeeds and cleans up even under a >104-byte tempfile.tempdir."""
+    long_root = tmp_path / ("x" * 110)
+    long_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(long_root))
+    routes: dict[str, tuple[int, Any] | str] = {
+        "/configs": (200, {"mode": "direct"}),
+        "/connections": (200, {"connections": []}),
+    }
+    with _unix_clash_stub(routes) as (sock_path, _):
+        assert make_clash_direct_egress_check(f"unix://{sock_path}")().ok is True
+        created_dir = sock_path.parent
+    assert not created_dir.exists()

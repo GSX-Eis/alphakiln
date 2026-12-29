@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import http.client
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,7 @@ from typing import Any, Protocol, runtime_checkable
 import urllib.error
 import urllib.request
 
-_EGRESS_ERRORS = (urllib.error.URLError, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError)
+_EGRESS_ERRORS = (http.client.HTTPException, urllib.error.URLError, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError)
 _EVALUABLE_RULE_TYPES = frozenset({"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "MATCH"})
 
 
@@ -46,9 +48,55 @@ class RemoteTransport(Protocol):
     def delete_remote(self, remote_name: str) -> None: ...
 
 
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 connection over a local AF_UNIX stream socket."""
+
+    def __init__(self, socket_path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            raise OSError("Unix domain sockets (socket.AF_UNIX) are not supported on this platform")
+        sock = socket.socket(af_unix, socket.SOCK_STREAM)
+        connected = False
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self._socket_path)
+            connected = True
+        finally:
+            if not connected:
+                sock.close()
+        self.sock = sock
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _loads_strict_json(raw: bytes) -> Any:
+    return json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+
+
 def _fetch_json(url: str, headers: dict[str, str], timeout_s: float) -> Any:
     with urllib.request.urlopen(urllib.request.Request(url, headers=headers, method="GET"), timeout=timeout_s) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return _loads_strict_json(resp.read())
+
+
+def _fetch_json_unix(socket_path: str, path: str, headers: dict[str, str], timeout_s: float) -> Any:
+    if not socket_path:
+        raise ValueError("Empty unix socket path")
+    conn = _UnixHTTPConnection(socket_path, timeout=timeout_s)
+    try:
+        conn.request("GET", path, headers={"Connection": "close", **headers})
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            raise OSError(f"HTTP {resp.status} from Clash unix controller for {path}")
+        return _loads_strict_json(body)
+    finally:
+        conn.close()
 
 
 def make_clash_direct_egress_check(
@@ -56,11 +104,23 @@ def make_clash_direct_egress_check(
     timeout_s: float = 5.0, fetch_json: Callable[[str, dict[str, str], float], Any] | None = None,
 ) -> Callable[[], EgressCheckResult]:
     """Build a fail-closed preflight hook confirming JoinQuant routes via Clash DIRECT."""
-    base_url = (controller_url or os.environ.get("ALPHAKILN_CLASH_CONTROLLER_URL") or "http://127.0.0.1:9090").rstrip("/")
+    raw_url = (controller_url or os.environ.get("ALPHAKILN_CLASH_CONTROLLER_URL") or "http://127.0.0.1:9090").strip()
+    is_unix = raw_url.lower().startswith("unix://")
+    base_url = raw_url.rstrip("/")
     token = secret if secret is not None else os.environ.get("ALPHAKILN_CLASH_SECRET")
     target = target_host.strip().lower().rstrip(".")
     base_domain = ".".join(target.split(".")[-2:])
-    fetcher = fetch_json or _fetch_json
+    if fetch_json is not None:
+        fetcher = fetch_json
+    elif is_unix:
+        sock_path = os.path.expanduser(raw_url[7:].rstrip("/"))
+
+        def _unix_fetcher(url: str, hdrs: dict[str, str], t: float) -> Any:
+            return _fetch_json_unix(sock_path, url[len(base_url) :] or "/", hdrs, t)
+
+        fetcher = _unix_fetcher
+    else:
+        fetcher = _fetch_json
 
     def _check() -> EgressCheckResult:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
