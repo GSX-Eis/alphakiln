@@ -1,7 +1,7 @@
 """Multi-schema idempotent DuckDB ingestion kernel and calendar upgrader for CN equity gapfill."""
 from __future__ import annotations
 
-import argparse, hashlib, json, re
+import argparse, hashlib, json, re, uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
@@ -21,7 +21,6 @@ from utils.duckdb_lock import acquire_exclusive_write_conn
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CALENDAR_QUALIFIED = "main.ref_trading_calendar"
-_CALENDAR_STAGE = "_ref_trading_calendar_upgrade_tmp"
 
 
 @dataclass(frozen=True)
@@ -110,6 +109,43 @@ def _lookup_chunk_sha(conn: duckdb.DuckDBPyConnection, dataset: str, chunk_id: s
     return None if row is None else str(row[0]).strip().lower()
 
 
+def _assert_dataset_target_binding(conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec) -> None:
+    meta_cols = set(_table_columns(conn, "meta", "dataset_meta"))
+    if {"dataset", "schema_name", "table_name"} <= meta_cols:
+        row = conn.execute(
+            "SELECT schema_name, table_name FROM meta.dataset_meta WHERE dataset = ?", [spec.dataset]
+        ).fetchone()
+        if row is not None:
+            recorded = f"{str(row[0]).strip().lower()}.{str(row[1]).strip().lower()}"
+            if recorded != spec.qualified_name:
+                raise ValueError(
+                    f"Dataset target drift for {spec.dataset!r}: recorded={recorded!r}, requested={spec.qualified_name!r}"
+                )
+    elif {"key", "value"} <= meta_cols:
+        row = conn.execute(
+            "SELECT value FROM meta.dataset_meta WHERE key = ?", [f"gapfill:{spec.dataset}"]
+        ).fetchone()
+        if row is not None and row[0] is not None:
+            try:
+                parsed = json.loads(str(row[0]))
+            except (json.JSONDecodeError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict) and isinstance(parsed.get("table"), str):
+                recorded = parsed["table"].strip().lower()
+                if recorded != spec.qualified_name:
+                    raise ValueError(
+                        f"Dataset target drift for {spec.dataset!r}: recorded={recorded!r}, requested={spec.qualified_name!r}"
+                    )
+
+
+def _assert_skip_target_exists(conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk_id: str) -> None:
+    if not _table_columns(conn, spec.schema, spec.table):
+        raise ValueError(
+            f"Dataset {spec.dataset!r} has recorded chunk {chunk_id!r}, "
+            f"but target table {spec.qualified_name!r} does not exist"
+        )
+
+
 def _record_chunk_and_meta(
     conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput, row_count: int, imported_cols: set[str]
 ) -> int:
@@ -153,7 +189,9 @@ def _open_neighbors(dates: list[date], opens: list[bool]) -> tuple[list[date | N
     return prev_exp, next_exp
 
 
-def _validate_calendar_rows(rows: list[tuple[str, date, bool, date | None, date | None, str]], *, label: str) -> None:
+def _validate_calendar_rows(
+    rows: list[tuple[str, date, bool, date | None, date | None, str]], *, label: str, require_open: bool = True
+) -> None:
     if not rows:
         raise ValueError(f"I2 calendar violation ({label}): calendar is empty")
     by_cal: dict[str, list[tuple[date, bool, date | None, date | None]]] = {}
@@ -171,7 +209,7 @@ def _validate_calendar_rows(rows: list[tuple[str, date, bool, date | None, date 
             missing = next(lo + timedelta(days=i) for i in range(expected) if (lo + timedelta(days=i)) not in present)
             raise ValueError(f"I2 calendar gap ({label}) for {cal_id!r}: missing {missing} in {lo}..{hi}")
         opens = [x[1] for x in items]
-        if not any(opens):
+        if require_open and not any(opens):
             raise ValueError(f"I2 calendar violation ({label}) for {cal_id!r}: no open trading days")
         prev_exp, next_exp = _open_neighbors(dates, opens)
         for (td, _, prev_td, next_td), ep, en in zip(items, prev_exp, next_exp, strict=True):
@@ -181,7 +219,7 @@ def _validate_calendar_rows(rows: list[tuple[str, date, bool, date | None, date 
                 raise ValueError(f"I2 calendar neighbor mismatch ({label}) on {td}: got ({prev_td}, {next_td}), expected ({ep}, {en})")
 
 
-def _stage_and_insert_calendar(conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput) -> int:
+def _stage_and_insert_calendar(conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput) -> tuple[int, int]:
     raw_in = conn.execute(
         'SELECT CAST("calendar_id" AS VARCHAR), CAST("trade_date" AS DATE), CAST("is_open" AS BOOLEAN), '
         'CAST("prev_trade_date" AS DATE), CAST("next_trade_date" AS DATE), CAST("source" AS VARCHAR) FROM read_parquet(?)',
@@ -194,19 +232,19 @@ def _stage_and_insert_calendar(conn: duckdb.DuckDBPyConnection, spec: DatasetTab
         if cal_id is None or td is None or is_open is None or src is None:
             raise ValueError(f"NULL values in non-null column for {spec.qualified_name}")
         in_rows.append((str(cal_id), _to_date(td), bool(is_open), _to_date(prev_td), _to_date(next_td), str(src)))  # type: ignore[arg-type]
-    _validate_calendar_rows(in_rows, label="incoming")
+    _validate_calendar_rows(in_rows, label="incoming", require_open=False)
 
     merged: dict[tuple[str, date], tuple[bool, date | None, date | None, str]] = {
         (c, td): (opn, p, n, s) for c, td, opn, p, n, s in in_rows
     }
     existing_cols = _table_columns(conn, spec.schema, spec.table)
+    seen_existing: set[tuple[str, date]] = set()
     if existing_cols:
         if missing_base := {"calendar_id", "trade_date", "is_open"} - set(existing_cols):
             raise ValueError(f"Existing {spec.qualified_name} missing base columns: {sorted(missing_base)}")
         prev_e = 'CAST("prev_trade_date" AS DATE)' if "prev_trade_date" in existing_cols else "CAST(NULL AS DATE)"
         next_e = 'CAST("next_trade_date" AS DATE)' if "next_trade_date" in existing_cols else "CAST(NULL AS DATE)"
         src_e = 'CAST("source" AS VARCHAR)' if "source" in existing_cols else "'legacy'"
-        seen_existing: set[tuple[str, date]] = set()
         for cal_id, td_raw, is_open, prev_td, next_td, src in conn.execute(
             f'SELECT CAST("calendar_id" AS VARCHAR), CAST("trade_date" AS DATE), CAST("is_open" AS BOOLEAN), {prev_e}, {next_e}, {src_e} FROM {spec.sql_table}'
         ).fetchall():
@@ -232,11 +270,13 @@ def _stage_and_insert_calendar(conn: duckdb.DuckDBPyConnection, spec: DatasetTab
         prev_exp, next_exp = _open_neighbors([x[0] for x in items], [x[1] for x in items])
         for (td, opn, p, n, s), ep, en in zip(items, prev_exp, next_exp, strict=True):
             rebuilt.append((cal_id, td, opn, ep if ep is not None else p, en if en is not None else n, s))
-    _validate_calendar_rows(rebuilt, label="merged")
+    _validate_calendar_rows(rebuilt, label="merged", require_open=True)
 
-    stage_sql = f"{identifier(spec.schema)}.{identifier(_CALENDAR_STAGE)}"
-    conn.execute(f"DROP TABLE IF EXISTS {stage_sql}")
-    conn.execute(spec.create_table_sql(table_override=_CALENDAR_STAGE))
+    stage_name = f"_ref_trading_calendar_stage_{uuid.uuid4().hex}"
+    while _table_columns(conn, spec.schema, stage_name):
+        stage_name = f"_ref_trading_calendar_stage_{uuid.uuid4().hex}"
+    stage_sql = f"{identifier(spec.schema)}.{identifier(stage_name)}"
+    conn.execute(spec.create_table_sql(table_override=stage_name))
     merged_df = pd.DataFrame(rebuilt, columns=[c for c, _ in spec.columns])
     conn.register("_gapfill_cal_df", merged_df)
     try:
@@ -251,12 +291,13 @@ def _stage_and_insert_calendar(conn: duckdb.DuckDBPyConnection, spec: DatasetTab
     if existing_cols:
         conn.execute(f"DROP TABLE {spec.sql_table}")
     conn.execute(f"ALTER TABLE {stage_sql} RENAME TO {identifier(spec.table)}")
-    return len(in_rows)
+    new_rows = len(merged) - len(seen_existing)
+    return new_rows, len(in_rows)
 
 
 def _stage_and_insert_standard(
     conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput, parquet_cols: set[str]
-) -> int:
+) -> tuple[int, int]:
     select_exprs = [
         f"CAST({identifier(c)} AS {t}) AS {identifier(c)}" if c in parquet_cols else f"CAST(NULL AS {t}) AS {identifier(c)}"
         for c, t in spec.columns
@@ -281,7 +322,7 @@ def _stage_and_insert_standard(
     col_list = ", ".join(identifier(c) for c, _ in spec.columns)
     order_by = ", ".join(identifier(c) for c in spec.sort_keys)
     conn.execute(f"{cte_sql} INSERT INTO {spec.sql_table} ({col_list}) SELECT {col_list} FROM staged ORDER BY {order_by}", path_arg)
-    return row_count
+    return row_count, row_count
 
 
 def load_chunks(
@@ -290,6 +331,7 @@ def load_chunks(
     """Atomically and idempotently ingest verified Parquet chunks into Option-A DuckDB tables."""
     spec = get_table_spec(spec_or_dataset) if isinstance(spec_or_dataset, str) else spec_or_dataset
     assert_writable_target(spec.schema, spec.table)
+    _assert_dataset_target_binding(conn, spec)
 
     inserted_rows = loaded_chunks = skipped_chunks = 0
     total_rows = int(conn.execute(f"SELECT count(*) FROM {spec.sql_table}").fetchone()[0]) if _table_columns(conn, spec.schema, spec.table) else 0
@@ -299,6 +341,7 @@ def load_chunks(
             raise ValueError(f"Parquet SHA-256 mismatch for {chunk.chunk_id!r}: manifest={chunk.sha256}, actual={actual_sha}")
         if (existing_sha := _lookup_chunk_sha(conn, spec.dataset, chunk.chunk_id)) is not None:
             if existing_sha == actual_sha:
+                _assert_skip_target_exists(conn, spec, chunk.chunk_id)
                 skipped_chunks += 1
                 continue
             raise ValueError(f"Chunk SHA-256 drift for ({spec.dataset!r}, {chunk.chunk_id!r})")
@@ -307,14 +350,20 @@ def load_chunks(
             raise ValueError(f"Missing required columns for {spec.qualified_name}: {missing}")
         with import_transaction(conn):
             imported_cols = _ensure_meta_tables(conn)
+            _assert_dataset_target_binding(conn, spec)
             if (txn_sha := _lookup_chunk_sha(conn, spec.dataset, chunk.chunk_id)) is not None:
                 if txn_sha == actual_sha:
+                    _assert_skip_target_exists(conn, spec, chunk.chunk_id)
                     skipped_chunks += 1
-                    total_rows = int(conn.execute(f"SELECT count(*) FROM {spec.sql_table}").fetchone()[0]) if _table_columns(conn, spec.schema, spec.table) else 0
+                    total_rows = int(conn.execute(f"SELECT count(*) FROM {spec.sql_table}").fetchone()[0])
                     continue
                 raise ValueError(f"Chunk SHA-256 drift for ({spec.dataset!r}, {chunk.chunk_id!r})")
-            added = _stage_and_insert_calendar(conn, spec, chunk) if spec.qualified_name == _CALENDAR_QUALIFIED else _stage_and_insert_standard(conn, spec, chunk, parquet_cols)
-            total_rows = _record_chunk_and_meta(conn, spec, chunk, added, imported_cols)
+            added, chunk_rows = (
+                _stage_and_insert_calendar(conn, spec, chunk)
+                if spec.qualified_name == _CALENDAR_QUALIFIED
+                else _stage_and_insert_standard(conn, spec, chunk, parquet_cols)
+            )
+            total_rows = _record_chunk_and_meta(conn, spec, chunk, chunk_rows, imported_cols)
         inserted_rows += added
         loaded_chunks += 1
     return LoadReport(spec.dataset, spec.qualified_name, inserted_rows, loaded_chunks, skipped_chunks, total_rows)

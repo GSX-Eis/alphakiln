@@ -389,9 +389,14 @@ def test_ce6_i2_calendar_lossless_upgrade_and_guards(tmp_path: Path) -> None:
         ]
         assert conn.execute("SELECT count(*) FROM main.ref_trading_calendar").fetchone()[0] == len(old_df)
 
-        # Valid wider 6-col upgrade succeeds losslessly and integrates with native calendar loader.
+        # Valid wider 6-col upgrade succeeds losslessly (only net-new dates counted in inserted_rows).
         rep = upgrade_trading_calendar(conn, full_chunk)
-        assert (rep.inserted_rows, rep.loaded_chunks, rep.skipped_chunks, rep.total_rows) == (len(full_df), 1, 0, len(full_df))
+        assert (rep.inserted_rows, rep.loaded_chunks, rep.skipped_chunks, rep.total_rows) == (
+            len(full_df) - len(old_df), 1, 0, len(full_df)
+        )
+        assert conn.execute(
+            "SELECT row_count FROM meta.imported_chunks WHERE dataset='ref_trading_calendar' AND chunk_id='cal_2025_2026'"
+        ).fetchone() == (len(full_df),)
         assert [r[0] for r in conn.execute("DESCRIBE main.ref_trading_calendar").fetchall()] == [
             "calendar_id", "trade_date", "is_open", "prev_trade_date", "next_trade_date", "source"
         ]
@@ -525,3 +530,73 @@ def test_cli_and_managed_write_lock_manifest_and_single_parquet(tmp_path: Path, 
     # Also verify load_gapfill_duckdb rejects protected core tables via managed path.
     with pytest.raises(ValueError, match="protected core table"):
         load_gapfill_duckdb(db_path, "main.market_bars_1d", [chunk])
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P0/P1 regression tests (NERE-3651)
+# ---------------------------------------------------------------------------
+def test_calendar_upgrade_preserves_existing_staging_name(tmp_path: Path) -> None:
+    """Gate 1 R1 P0-1: calendar upgrade uses transaction-unique staging table and preserves pre-existing names."""
+    start, end = date(2026, 1, 5), date(2026, 1, 6)
+    chunk = _write_chunk(tmp_path / "cal.parquet", _calendar_df(start, end, set()), chunk_id="cal")
+    with duckdb.connect() as conn:
+        conn.execute("CREATE TABLE main._ref_trading_calendar_upgrade_tmp AS SELECT 123 AS marker")
+        assert upgrade_trading_calendar(conn, chunk).total_rows == 2
+        assert conn.execute("SELECT marker FROM main._ref_trading_calendar_upgrade_tmp").fetchall() == [(123,)]
+
+
+def test_calendar_overlap_counts_only_new_dates(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-1: calendar upgrade reports net-new dates in inserted_rows and chunk rows in meta."""
+    start, end = date(2026, 1, 5), date(2026, 1, 6)
+    chunk = _write_chunk(tmp_path / "cal.parquet", _calendar_df(start, end, set()), chunk_id="cal")
+    with duckdb.connect() as conn:
+        conn.execute(
+            "CREATE TABLE main.ref_trading_calendar AS SELECT "
+            "'XSHG' AS calendar_id, DATE '2026-01-05' AS trade_date, true AS is_open"
+        )
+        report = upgrade_trading_calendar(conn, chunk)
+        assert (report.inserted_rows, report.total_rows) == (1, 2)
+        assert conn.execute("SELECT row_count FROM meta.imported_chunks WHERE chunk_id='cal'").fetchone() == (2,)
+
+
+def test_calendar_import_accepts_all_closed_extension(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-2: contiguous all-closed holiday/weekend extension is accepted when merged calendar has open days."""
+    d5, d6, d7, d8, d9 = (date(2026, 1, day) for day in range(5, 10))
+    base = _write_chunk(tmp_path / "base.parquet", _calendar_df(d5, d6, set()), chunk_id="base")
+    closed = _calendar_df(d7, d8, {d7, d8})
+    closed["prev_trade_date"], closed["next_trade_date"] = d6, d9
+    chunk = _write_chunk(tmp_path / "closed.parquet", closed, chunk_id="closed")
+    with duckdb.connect() as conn:
+        upgrade_trading_calendar(conn, base)
+        rep = upgrade_trading_calendar(conn, chunk)
+        assert (rep.inserted_rows, rep.total_rows) == (2, 4)
+        assert conn.execute(
+            "SELECT is_open FROM main.ref_trading_calendar WHERE trade_date >= DATE '2026-01-07' ORDER BY trade_date"
+        ).fetchall() == [(False,), (False,)]
+
+    # Standalone all-closed calendar with no open days anywhere still fails closed on merged check.
+    with duckdb.connect() as empty_conn, pytest.raises(ValueError, match="no open trading days"):
+        upgrade_trading_calendar(empty_conn, chunk)
+
+
+@pytest.mark.parametrize("mode", ["registered_overwrite", "direct_spec", "kv_dataset_meta", "missing_target_no_dataset_meta"])
+def test_registered_dataset_retarget_cannot_skip_missing_table(tmp_path: Path, mode: str) -> None:
+    """Gate 1 R1 P1-3: retargeting an already-imported dataset fails closed instead of skipping missing target."""
+    from dataclasses import replace
+
+    base = get_table_spec("equity_st_status_1d")
+    original = register_table_spec(replace(base, dataset="review_st", schema="flow", table="original"))
+    chunk = _write_chunk(tmp_path / "st.parquet", _st_df([("TEST", date(2026, 1, 5), True)]), chunk_id="one")
+    with duckdb.connect() as conn:
+        if mode == "kv_dataset_meta":
+            conn.execute("CREATE SCHEMA meta")
+            conn.execute("CREATE TABLE meta.dataset_meta (key VARCHAR PRIMARY KEY, value VARCHAR)")
+        assert load_chunks(conn, original.dataset, [chunk]).inserted_rows == 1
+        if mode == "missing_target_no_dataset_meta":
+            conn.execute("DELETE FROM meta.dataset_meta")
+        with pytest.raises(ValueError, match="target drift|does not exist"):
+            if mode == "direct_spec":
+                load_chunks(conn, replace(original, table="renamed"), [chunk])
+            else:
+                target = register_table_spec(replace(original, table="renamed"), overwrite=True)
+                load_chunks(conn, target.dataset, [chunk])
