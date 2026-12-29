@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from ._corr_guard import filter_informative_columns, sanitize_abs_correlation
 from .base import PreSelectionStrategy
 from .registry import register_strategy
 
@@ -313,11 +314,27 @@ class VolatilityBucketConsensusPreSelectionStrategy(PreSelectionStrategy):
         return len(set(signs)) == 1
 
     def _filter_by_correlation(self, X: pd.DataFrame, sorted_factors: List[str], threshold: float) -> List[str]:
-        valid_cols = [col for col in sorted_factors if col in X.columns]
+        valid_cols, dropped_degenerate = filter_informative_columns(X, sorted_factors)
+        if dropped_degenerate:
+            self.logger.warning(
+                "Volatility correlation filter dropped %d degenerate column(s): %s",
+                len(dropped_degenerate),
+                dropped_degenerate[:5],
+            )
         if len(valid_cols) < 2:
             return valid_cols
         try:
-            corr_matrix = X[valid_cols].corr(method="spearman").abs().fillna(0.0).values
+            sanitized = sanitize_abs_correlation(
+                X, valid_cols, method="spearman", unknown_pair_value=1.0
+            )
+            if sanitized.undefined_pair_count > 0:
+                self.logger.warning(
+                    "Volatility correlation filter detected %d non-finite pair(s) "
+                    "(undefined_pair_count=%d); treating conservatively as |corr|=1.0",
+                    sanitized.undefined_pair_count,
+                    sanitized.undefined_pair_count,
+                )
+            corr_matrix = sanitized.matrix
             kept_indices: List[int] = []
             for idx in range(len(valid_cols)):
                 if not kept_indices:
@@ -336,14 +353,23 @@ class VolatilityBucketConsensusPreSelectionStrategy(PreSelectionStrategy):
     def _fallback_selection(self, perf_df: pd.DataFrame, X: pd.DataFrame, reason: str) -> List[str]:
         fallback_n = int(self.params["fallback_top_n"])
         if not perf_df.empty and "score" in perf_df.columns:
-            selected = (
+            ranked_candidates = (
                 perf_df.sort_values(["score", "factor_name"], ascending=[False, True])
                 ["factor_name"]
-                .head(fallback_n)
                 .tolist()
             )
+            informative_candidates, dropped_degenerate = filter_informative_columns(X, ranked_candidates)
+            selected = informative_candidates[:fallback_n]
         else:
-            selected = list(X.columns)
+            informative_candidates, dropped_degenerate = filter_informative_columns(X, list(X.columns))
+            selected = informative_candidates
+
+        if dropped_degenerate:
+            self.logger.warning(
+                "Volatility fallback path dropped %d degenerate column(s): %s",
+                len(dropped_degenerate),
+                dropped_degenerate[:5],
+            )
 
         candidate_count = len(selected)
         max_corr = self.params.get("max_correlation")

@@ -81,6 +81,11 @@ from collections import defaultdict
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import squareform
 
+from ._corr_guard import (
+    UndefinedCorrelationPairError,
+    filter_informative_columns,
+    sanitize_abs_correlation,
+)
 from .base import PreSelectionStrategy, get_global_cache
 from .dcor_cv_strategy import _require_dcor
 from .registry import register_strategy, get_preselection_strategy
@@ -410,7 +415,7 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
             
             return selected_factors
             
-        except (LabelIsolationError, ImportError):
+        except (LabelIsolationError, ImportError, UndefinedCorrelationPairError):
             raise
         except Exception as e:
             if self.strict_no_fallback:
@@ -492,56 +497,84 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
         self, 
         X: pd.DataFrame
     ) -> Tuple[np.ndarray, List[str]]:
-        """计算因子间距离矩阵（确定性版本）
-        
-        距离定义: distance = 1 - |correlation|
-        
-        使用稳定列序确保相关性计算的可重复性；不修改全局随机状态。
-        
-        Args:
-            X: 因子数据
-            
-        Returns:
-            (distance_matrix, factor_names): 距离矩阵和对应的因子名列表
+        """Compute deterministic correlation distance matrix (distance = 1 - |corr|).
+
+        Drops missing/non-finite/zero-variance columns before correlation computation.
+        Non-finite off-diagonal correlation pairs raise UndefinedCorrelationPairError
+        in strict mode, and are set to neutral max distance 1.0 with an explicit
+        warning in normal mode.
         """
-        # [FIX] 按列名排序确保列顺序稳定
         factor_names = sorted(X.columns.tolist())
-        X_sorted = X[factor_names].copy()
-        
+        valid_factors, dropped_degenerate = filter_informative_columns(X, factor_names)
+        if self._performance_report is not None:
+            self._performance_report.attrs['dropped_degenerate_columns'] = list(dropped_degenerate)
+        if dropped_degenerate:
+            self.logger.warning(
+                "Correlation distance matrix dropped %d degenerate column(s): %s",
+                len(dropped_degenerate),
+                dropped_degenerate[:5],
+            )
+        if not valid_factors:
+            raise ValueError("Correlation matrix failed: no informative non-constant factors remain")
+
+        X_sorted = X[valid_factors].replace([np.inf, -np.inf], np.nan)
+
         if self.bypass_global_cache:
-            cached_factors = factor_names
-            corr_matrix = X_sorted.corr(method=self.correlation_method).abs().values
+            cached_factors = valid_factors
+            sanitized = sanitize_abs_correlation(
+                X_sorted,
+                cached_factors,
+                method=self.correlation_method,
+                unknown_pair_value=0.0,
+            )
         else:
             cache = get_global_cache()
-            corr_matrix, cached_factors = cache.get_correlation_matrix(
-                X_sorted, cols=factor_names, method=self.correlation_method
+            raw_corr, cached_factors = cache.get_correlation_matrix(
+                X_sorted, cols=valid_factors, method=self.correlation_method
             )
-        
-        if corr_matrix.size == 0:
-            raise ValueError("相关性矩阵计算失败")
-        
-        # [FIX] 四舍五入到较低精度（消除浮点数误差累积）
-        corr_matrix = np.round(corr_matrix, decimals=8)
-        
-        # 转换为距离: 1 - |corr|
-        # 绝对值确保负相关也被视为相似(都是强信号)
+            if raw_corr.size == 0:
+                raise ValueError("相关性矩阵计算失败")
+            sanitized = sanitize_abs_correlation(
+                X_sorted,
+                cached_factors,
+                method=self.correlation_method,
+                unknown_pair_value=0.0,
+                precomputed_abs_corr=raw_corr,
+            )
+
+        if self._performance_report is not None:
+            self._performance_report.attrs['undefined_pair_count'] = sanitized.undefined_pair_count
+
+        if sanitized.undefined_pair_count > 0:
+            if self.strict_no_fallback:
+                sample_pairs = ", ".join(
+                    f"({left}, {right})" for left, right in sanitized.undefined_pairs[:3]
+                )
+                raise UndefinedCorrelationPairError(
+                    f"strict nested clustering forbids fallback: "
+                    f"undefined_pair_count={sanitized.undefined_pair_count} "
+                    f"non-finite correlation pair(s) detected [{sample_pairs}]"
+                )
+            self.logger.warning(
+                "Correlation distance matrix detected %d non-finite pair(s) "
+                "(undefined_pair_count=%d); setting unknown pair distance to neutral max 1.0",
+                sanitized.undefined_pair_count,
+                sanitized.undefined_pair_count,
+            )
+
+        corr_matrix = np.round(sanitized.matrix, decimals=8)
         distance_matrix = 1.0 - np.abs(corr_matrix)
-        
-        # 确保对角线为0(自己与自己距离为0)
         np.fill_diagonal(distance_matrix, 0.0)
-        
-        # 确保距离非负且对称
         distance_matrix = np.clip(distance_matrix, 0.0, 1.0)
         distance_matrix = (distance_matrix + distance_matrix.T) / 2.0
-        
-        # [FIX] 最终四舍五入确保稳定性
+        np.fill_diagonal(distance_matrix, 0.0)
         distance_matrix = np.round(distance_matrix, decimals=8)
-        
+
         self.logger.debug(
             f"[距离矩阵-稳定版] 形状={distance_matrix.shape}, "
             f"范围=[{distance_matrix.min():.3f}, {distance_matrix.max():.3f}]"
         )
-        
+
         return distance_matrix, cached_factors
     
     def _perform_clustering(
@@ -558,6 +591,11 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
         Returns:
             簇映射字典 {cluster_id: [factor_names]}
         """
+        if not factor_names:
+            return {}
+        if len(factor_names) == 1:
+            return {1: [factor_names[0]]}
+
         # 转换为压缩距离向量(scipy要求的格式)
         condensed_distance = squareform(distance_matrix, checks=False)
         
@@ -1128,7 +1166,7 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
             )
             return []
             
-        except (LabelIsolationError, ImportError):
+        except (LabelIsolationError, ImportError, UndefinedCorrelationPairError):
             raise
         except Exception as e:
             if self.strict_no_fallback:

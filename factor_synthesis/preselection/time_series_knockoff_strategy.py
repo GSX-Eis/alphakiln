@@ -78,15 +78,16 @@ class TimeSeriesKnockoffPreSelectionStrategy(PreSelectionStrategy):
             )
 
         e_values /= group_count
-        ordered = np.sort(e_values.to_numpy())[::-1]
-        ranks = np.arange(1, len(columns) + 1)
-        qualifying = ordered >= len(columns) / (target_fdr * ranks)
-        selected = []
+        selected: List[str] = []
         cutoff = float("inf")
-        if qualifying.any():
-            selected_rank = int(np.flatnonzero(qualifying)[-1] + 1)
-            cutoff = len(columns) / (target_fdr * selected_rank)
-            selected = e_values[e_values >= cutoff].index.tolist()
+        if target_fdr > 0.0:
+            ordered = np.sort(e_values.to_numpy())[::-1]
+            ranks = np.arange(1, len(columns) + 1)
+            qualifying = ordered >= len(columns) / (target_fdr * ranks)
+            if qualifying.any():
+                selected_rank = int(np.flatnonzero(qualifying)[-1] + 1)
+                cutoff = len(columns) / (target_fdr * selected_rank)
+                selected = e_values[e_values >= cutoff].index.tolist()
 
         self._performance_report = pd.DataFrame(
             {
