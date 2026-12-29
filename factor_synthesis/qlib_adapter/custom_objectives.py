@@ -195,18 +195,22 @@ class QlibCustomObjectives:
                 raise ValueError(
                     "weights must be a finite nonnegative vector with positive total weight"
                 )
-            weights = weights.astype(float, copy=False)
+            weights = weights.astype(np.float64, copy=False)
         if n < 2:
             if weights is not None:
                 return np.zeros(n, dtype=float), np.where(weights > 0, 1.0, 0.0)
             return np.zeros(n, dtype=float), np.ones(n, dtype=float)
-        
-        p = preds
-        y = labels
-        
+
+        p = np.asarray(preds, dtype=np.float64)
+        y = np.asarray(labels, dtype=np.float64)
+
         if weights is not None:
             # Weighted Pearson Correlation
-            w_sum = np.sum(weights)
+            pos = weights > 0
+            p_pos = p[pos]
+            y_pos = y[pos]
+            if np.all(p_pos == p_pos[0]) or np.all(y_pos == y_pos[0]):
+                return np.zeros(n, dtype=float), np.where(pos, 1.0, 0.0)
             p_mean = np.average(p, weights=weights)
             y_mean = np.average(y, weights=weights)
             
@@ -222,7 +226,7 @@ class QlibCustomObjectives:
             
             # Avoid division by zero
             if std_p < 1e-8 or std_y < 1e-8:
-                return np.zeros(n, dtype=float), np.where(weights > 0, 1.0, 0.0)
+                return np.zeros(n, dtype=float), np.where(pos, 1.0, 0.0)
             
             rho = cov / (std_p * std_y)
             
@@ -233,6 +237,8 @@ class QlibCustomObjectives:
             hess = weights / (var_p + 1e-8)
             
         else:
+            if np.all(p == p[0]) or np.all(y == y[0]):
+                return np.zeros(n, dtype=float), np.ones(n, dtype=float)
             p_mean = np.mean(p)
             y_mean = np.mean(y)
             
@@ -246,7 +252,7 @@ class QlibCustomObjectives:
             std_y = np.sqrt(var_y)
             
             if std_p < 1e-8 or std_y < 1e-8:
-                return np.zeros(n), np.ones(n)
+                return np.zeros(n, dtype=float), np.ones(n, dtype=float)
             
             cov = np.sum(p_centered * y_centered)
             rho = cov / (std_p * std_y)
@@ -282,8 +288,8 @@ class QlibCustomObjectives:
                 or (groups != np.floor(groups)).any()
                 or sum(int(size) for size in groups) != len(preds)):
             raise ValueError("groups must be positive integer sizes summing to sample count")
-        grad = np.zeros_like(preds)
-        hess = np.zeros_like(preds)
+        grad = np.zeros(len(preds), dtype=np.float64)
+        hess = np.zeros(len(preds), dtype=np.float64)
         
         current_idx = 0
         for g_size in groups:
@@ -451,7 +457,10 @@ class QlibCustomObjectives:
             if weights is not None:
                 return np.zeros(n, dtype=float), np.asarray(weights, dtype=float).copy()
             return np.zeros(n, dtype=float), np.ones(n, dtype=float)
-        
+
+        preds = np.asarray(preds, dtype=np.float64)
+        labels = np.asarray(labels, dtype=np.float64)
+
         config = QlibCustomObjectives.SHARPE_CONFIG
         temperature = config.get("temperature", 1.0)
         if not np.isfinite(temperature) or temperature <= 0:
