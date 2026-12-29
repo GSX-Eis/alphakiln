@@ -324,6 +324,7 @@ def _parse_open_link_days(calendar_df: pd.DataFrame) -> Tuple[Dict[int, List[dat
 def normalize_northbound_holdings(
     raw_df: pd.DataFrame, calendar_df: Optional[pd.DataFrame], *, source: str = DEFAULT_SOURCE,
     data_version: str = DEFAULT_DATA_VERSION, start_date: Optional[date] = None, end_date: Optional[date] = None,
+    a_share_open_days: Optional[Sequence[Any]] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Apply I1 northbound filter (310001/310002), 5th-open-day quarterly pub_date, and fail-closed quarantine."""
     cols = [c for c, _ in _TABLE_DEF_BY_DATASET[NORTHBOUND_DATASET].columns]
@@ -331,6 +332,11 @@ def normalize_northbound_holdings(
     if raw_df is None or len(raw_df) == 0:
         return pd.DataFrame(columns=cols), meta
     by_link, shared_days = _parse_open_link_days(calendar_df) if calendar_df is not None else ({}, None)
+    if a_share_open_days is not None:
+        a_share_set: Set[date] = {d for d in (_parse_date(v) for v in a_share_open_days) if d is not None}
+        if shared_days is not None:
+            shared_days = [d for d in shared_days if d in a_share_set]
+        by_link = {lid: [d for d in days if d in a_share_set] for lid, days in by_link.items()}
     work = raw_df.sort_values("id", kind="mergesort") if "id" in raw_df.columns else raw_df
     deduped: Dict[Tuple[str, date], Dict[str, Any]] = {}
     for row in work.to_dict("records"):
@@ -464,6 +470,7 @@ def extract_tier2_chunk(config: Dict[str, Any], *, jq_api: Any = None) -> Tuple[
             page_size=page_size, stats=stats,
         )
         cal_df: Optional[pd.DataFrame] = None
+        a_share_open_days: Optional[List[date]] = None
         if end_d > NORTHBOUND_QUARTERLY_CUTOFF:
             cal_tbl = jq_api.finance.STK_EXCHANGE_LINK_CALENDAR
             raw_la = config.get("link_calendar_lookahead_days")
@@ -475,7 +482,19 @@ def extract_tier2_chunk(config: Dict[str, Any], *, jq_api: Any = None) -> Tuple[
                 jq_api, cal_tbl, (cal_tbl.day >= cal_start.isoformat(), cal_tbl.day <= (end_d + timedelta(days=lookahead)).isoformat(), cal_tbl.link_id.in_(list(NORTHBOUND_LINK_IDS))),
                 page_size=page_size, stats=stats,
             )
-        out_df, meta = normalize_northbound_holdings(raw_df, cal_df, source=source, data_version=data_version, start_date=start_d, end_date=end_d)
+            stats["api_calls"] += 1
+            raw_trade_days = jq_api.get_all_trade_days()
+            if raw_trade_days is None:
+                a_share_open_days = []
+            else:
+                raw_trade_list = list(raw_trade_days)
+                if raw_trade_list:
+                    stats["api_raw_rows"] += len(raw_trade_list)
+                a_share_open_days = [d for d in (_parse_date(v) for v in raw_trade_list) if d is not None]
+        out_df, meta = normalize_northbound_holdings(
+            raw_df, cal_df, source=source, data_version=data_version, start_date=start_d, end_date=end_d,
+            a_share_open_days=a_share_open_days,
+        )
         return out_df, {**stats, **meta}
 
     if dataset == BILLBOARD_DATASET:

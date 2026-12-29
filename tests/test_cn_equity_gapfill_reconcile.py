@@ -815,3 +815,181 @@ def test_nere3680_c3_legacy_without_security_master_stays_unfiltered(spec_name: 
     assert report.passed is True
     assert report.special_metrics["legacy_lifecycle_filtered"] is False
     assert report.special_metrics["legacy_excluded_out_of_lifecycle_rows"] == 0
+
+
+# ---- 9. NERE-3695 C4–C6: Billboard NULL/full-width space & Northbound I1 Calendar Guard ----
+
+
+def test_nere3695_c4_billboard_coalesce_empty_key_and_fullwidth_space_reconcile() -> None:
+    """NERE-3695 C4: billboard NULL->'' opt-in, \\u3000 trim, duplicate fail-closed, and non-opt-in strict NULL."""
+    bb_spec = rec.select_specs(["flow.event_billboard_daily"])[0]
+
+    # Invalid coalesce_empty_key_columns must fail closed in ReconcileSpec.__post_init__.
+    with pytest.raises(ValueError, match="coalesce_empty_key_columns"):
+        rec.ReconcileSpec("main.t", "main.l", None, None, ("k",), coalesce_empty_key_columns=("other",))
+
+    # 1) Legacy direction='ALL', rank=0, sales_depart_name IS NULL matches target '';
+    #    legacy BUY/SELL sales_depart_name with trailing \u3000 matches trimmed target.
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA flow; CREATE TABLE flow.event_billboard_daily ("
+            "trade_date DATE, instrument_id VARCHAR, abnormal_code VARCHAR, direction VARCHAR, "
+            "rank INTEGER, sales_depart_name VARCHAR, buy_value DOUBLE, sell_value DOUBLE, "
+            "total_value DOUBLE, net_value DOUBLE, amount DOUBLE)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.billboard_events ("
+            "date DATE, stock_code VARCHAR, abnormal_code VARCHAR, direction VARCHAR, "
+            "rank INTEGER, sales_depart_name VARCHAR, buy_value DOUBLE, sell_value DOUBLE, "
+            "total_value DOUBLE, net_value DOUBLE, amount DOUBLE)"
+        )
+        t_conn.executemany(
+            "INSERT INTO flow.event_billboard_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("2024-08-16", "000001.XSHE", "106001", "ALL", 0, "", 100.0, 50.0, 150.0, 50.0, 1000.0),
+                ("2024-08-16", "000001.XSHE", "106001", "BUY", 1, "机构专用", 80.0, 10.0, 90.0, 70.0, 1000.0),
+            ],
+        )
+        l_conn.executemany(
+            "INSERT INTO main.billboard_events VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("2024-08-16", "000001.XSHE", "106001", "ALL", 0, None, 100.0, 50.0, 150.0, 50.0, 1000.0),
+                ("2024-08-16", "000001.XSHE", "106001", "BUY", 1, "机构专用\u3000", 80.0, 10.0, 90.0, 70.0, 1000.0),
+            ],
+        )
+        rep = rec.reconcile_table(t_conn, l_conn, bb_spec)
+    assert rep.passed is True
+    assert rep.key_recall == pytest.approx(1.0)
+    assert rep.matched_keys == 2
+    assert all(m["max_abs_diff"] == pytest.approx(0.0) for m in rep.value_metrics.values())
+
+    # 2) Same-side NULL + '' duplicate and plain + trailing \u3000 duplicate both trigger duplicate_join_keys.
+    for dup_pair in ((None, ""), ("机构专用", "机构专用\u3000")):
+        with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+            t_conn.execute(
+                "CREATE SCHEMA flow; CREATE TABLE flow.event_billboard_daily ("
+                "trade_date DATE, instrument_id VARCHAR, abnormal_code VARCHAR, direction VARCHAR, "
+                "rank INTEGER, sales_depart_name VARCHAR, buy_value DOUBLE, sell_value DOUBLE, "
+                "total_value DOUBLE, net_value DOUBLE, amount DOUBLE)"
+            )
+            l_conn.execute(
+                "CREATE TABLE main.billboard_events ("
+                "date DATE, stock_code VARCHAR, abnormal_code VARCHAR, direction VARCHAR, "
+                "rank INTEGER, sales_depart_name VARCHAR, buy_value DOUBLE, sell_value DOUBLE, "
+                "total_value DOUBLE, net_value DOUBLE, amount DOUBLE)"
+            )
+            t_conn.execute(
+                "INSERT INTO flow.event_billboard_daily VALUES ('2024-08-16','000001.XSHE','106001','ALL',0,?,1,1,2,0,10)",
+                [dup_pair[1].strip("\u3000")],
+            )
+            l_conn.executemany(
+                "INSERT INTO main.billboard_events VALUES ('2024-08-16','000001.XSHE','106001','ALL',0,?,1,1,2,0,10)",
+                [(dup_pair[0],), (dup_pair[1],)],
+            )
+            dup_rep = rec.reconcile_table(t_conn, l_conn, bb_spec)
+        assert dup_rep.passed is False
+        assert "duplicate_join_keys" in dup_rep.reasons
+
+    # 3) Key column NOT in coalesce_empty_key_columns must keep strict NULL semantics (NULL != '').
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t (k VARCHAR, v DOUBLE); INSERT INTO main.t VALUES ('', 1.0)")
+        l_conn.execute("CREATE TABLE main.l (k VARCHAR, v DOUBLE); INSERT INTO main.l VALUES (NULL, 1.0)")
+        strict_spec = rec.ReconcileSpec("main.t", "main.l", None, None, ("k",), value_columns=("v",))
+        strict_rep = rec.reconcile_table(t_conn, l_conn, strict_spec)
+    assert strict_rep.passed is False
+    assert strict_rep.matched_keys == 0
+
+
+@pytest.mark.parametrize(
+    ("rows", "expect_pass", "expect_reasons", "expect_not_open", "expect_lt5"),
+    [
+        (
+            [("000001.XSHE", "2024-09-30", "2024-10-07", "quarterly")],
+            False,
+            {"northbound_quarterly_pub_date_not_a_share_open_day", "northbound_quarterly_pub_date_fewer_than_5_open_days"},
+            1,
+            1,
+        ),
+        (
+            [("000001.XSHE", "2024-09-30", "2024-10-11", "quarterly")],
+            False,
+            {"northbound_quarterly_pub_date_fewer_than_5_open_days"},
+            0,
+            1,
+        ),
+        (
+            [
+                ("000001.XSHE", "2024-09-30", "2024-10-14", "quarterly"),
+                ("000001.XSHE", "2025-06-30", "2025-07-08", "quarterly"),
+            ],
+            True,
+            set(),
+            0,
+            0,
+        ),
+    ],
+    ids=["oct07_closed_0_open_days", "oct11_open_only_4_days", "valid_5_and_6_open_days"],
+)
+def test_nere3695_c5_northbound_invariants_with_ref_trading_calendar(
+    rows: list[tuple[str, str, str, str]],
+    expect_pass: bool,
+    expect_reasons: set[str],
+    expect_not_open: int,
+    expect_lt5: int,
+) -> None:
+    """NERE-3695 C5: check_northbound_quarterly_invariants enforces A-share open day and >= 5 open days."""
+    with duckdb.connect(":memory:") as t_conn:
+        t_conn.execute("CREATE TABLE main.ref_trading_calendar (calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN)")
+        cal_rows = [
+            ("XSHG", "2024-09-30", True),
+            *[("XSHG", f"2024-10-0{d}", False) for d in range(1, 8)],
+            ("XSHG", "2024-10-08", True),
+            ("XSHG", "2024-10-09", True),
+            ("XSHG", "2024-10-10", True),
+            ("XSHG", "2024-10-11", True),
+            ("XSHG", "2024-10-12", False),
+            ("XSHG", "2024-10-13", False),
+            ("XSHG", "2024-10-14", True),
+            ("XSHG", "2025-06-30", True),
+            ("XSHG", "2025-07-01", True),
+            ("XSHG", "2025-07-02", True),
+            ("XSHG", "2025-07-03", True),
+            ("XSHG", "2025-07-04", True),
+            ("XSHG", "2025-07-05", False),
+            ("XSHG", "2025-07-06", False),
+            ("XSHG", "2025-07-07", True),
+            ("XSHG", "2025-07-08", True),
+        ]
+        t_conn.executemany("INSERT INTO main.ref_trading_calendar VALUES (?,?,?)", cal_rows)
+        t_conn.execute(
+            "CREATE SCHEMA flow; CREATE TABLE flow.equity_northbound_holding_1d ("
+            "instrument_id VARCHAR, trade_date DATE, pub_date DATE, disclosure_freq VARCHAR)"
+        )
+        t_conn.executemany("INSERT INTO flow.equity_northbound_holding_1d VALUES (?,?,?,?)", rows)
+
+        reasons, metrics = rec.check_northbound_quarterly_invariants(t_conn)
+    assert (not reasons) is expect_pass
+    assert set(reasons) == expect_reasons
+    assert metrics["calendar_checked"] is True
+    assert metrics["quarterly_pub_date_not_a_share_open_day"] == expect_not_open
+    assert metrics["quarterly_pub_date_fewer_than_5_open_days"] == expect_lt5
+
+
+def test_nere3695_c6_northbound_reconcile_without_ref_trading_calendar() -> None:
+    """NERE-3695 C6: single-table synthetic northbound reconcile without main.ref_trading_calendar passes cleanly."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA flow; CREATE TABLE flow.equity_northbound_holding_1d ("
+            "instrument_id VARCHAR, trade_date DATE, pub_date DATE, share_number DOUBLE, "
+            "share_ratio DOUBLE, disclosure_freq VARCHAR)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.northbound_holding_daily ("
+            "stock_code VARCHAR, date DATE, share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES ('000001.XSHE','2024-09-30','2024-10-14',1200.0,0.012,'quarterly')")
+        l_conn.execute("INSERT INTO main.northbound_holding_daily VALUES ('000001.XSHE','2024-09-30',1200.0,0.012)")
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["flow.equity_northbound_holding_1d"])[0])
+    assert report.passed is True
+    assert report.special_metrics["calendar_checked"] is False
+
