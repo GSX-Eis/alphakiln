@@ -901,10 +901,19 @@ def test_nere3695_c4_billboard_coalesce_empty_key_and_fullwidth_space_reconcile(
 
 
 @pytest.mark.parametrize(
-    ("rows", "expect_pass", "expect_reasons", "expect_not_open", "expect_lt5"),
+    ("rows", "extra_cal_rows", "expect_pass", "expect_reasons", "expect_not_open", "expect_lt5"),
     [
         (
             [("000001.XSHE", "2024-09-30", "2024-10-07", "quarterly")],
+            [],
+            False,
+            {"northbound_quarterly_pub_date_not_a_share_open_day", "northbound_quarterly_pub_date_fewer_than_5_open_days"},
+            1,
+            1,
+        ),
+        (
+            [("000001.XSHE", "2024-09-30", "2024-10-07", "quarterly")],
+            [("OTHER", f"2024-10-0{d}", True) for d in range(1, 8)],
             False,
             {"northbound_quarterly_pub_date_not_a_share_open_day", "northbound_quarterly_pub_date_fewer_than_5_open_days"},
             1,
@@ -912,6 +921,7 @@ def test_nere3695_c4_billboard_coalesce_empty_key_and_fullwidth_space_reconcile(
         ),
         (
             [("000001.XSHE", "2024-09-30", "2024-10-11", "quarterly")],
+            [("OTHER", "2024-10-07", True)],
             False,
             {"northbound_quarterly_pub_date_fewer_than_5_open_days"},
             0,
@@ -922,24 +932,34 @@ def test_nere3695_c4_billboard_coalesce_empty_key_and_fullwidth_space_reconcile(
                 ("000001.XSHE", "2024-09-30", "2024-10-14", "quarterly"),
                 ("000001.XSHE", "2025-06-30", "2025-07-08", "quarterly"),
             ],
+            [("OTHER", f"2024-10-0{d}", True) for d in range(1, 8)],
             True,
             set(),
             0,
             0,
         ),
     ],
-    ids=["oct07_closed_0_open_days", "oct11_open_only_4_days", "valid_5_and_6_open_days"],
+    ids=[
+        "oct07_closed_0_open_days",
+        "oct07_closed_with_other_calendar_open",
+        "oct11_open_only_4_days",
+        "valid_5_and_6_open_days",
+    ],
 )
 def test_nere3695_c5_northbound_invariants_with_ref_trading_calendar(
     rows: list[tuple[str, str, str, str]],
+    extra_cal_rows: list[tuple[str, str, bool]],
     expect_pass: bool,
     expect_reasons: set[str],
     expect_not_open: int,
     expect_lt5: int,
 ) -> None:
-    """NERE-3695 C5: check_northbound_quarterly_invariants enforces A-share open day and >= 5 open days."""
-    with duckdb.connect(":memory:") as t_conn:
-        t_conn.execute("CREATE TABLE main.ref_trading_calendar (calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN)")
+    """NERE-3695 C5 + R1 P1: northbound calendar guard scopes to XSHG and enforces open day + >= 5 open days."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE TABLE main.ref_trading_calendar ("
+            "calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN, PRIMARY KEY (calendar_id, trade_date))"
+        )
         cal_rows = [
             ("XSHG", "2024-09-30", True),
             *[("XSHG", f"2024-10-0{d}", False) for d in range(1, 8)],
@@ -959,20 +979,37 @@ def test_nere3695_c5_northbound_invariants_with_ref_trading_calendar(
             ("XSHG", "2025-07-06", False),
             ("XSHG", "2025-07-07", True),
             ("XSHG", "2025-07-08", True),
+            *extra_cal_rows,
         ]
         t_conn.executemany("INSERT INTO main.ref_trading_calendar VALUES (?,?,?)", cal_rows)
         t_conn.execute(
             "CREATE SCHEMA flow; CREATE TABLE flow.equity_northbound_holding_1d ("
-            "instrument_id VARCHAR, trade_date DATE, pub_date DATE, disclosure_freq VARCHAR)"
+            "instrument_id VARCHAR, trade_date DATE, pub_date DATE, disclosure_freq VARCHAR, "
+            "share_number DOUBLE, share_ratio DOUBLE)"
         )
-        t_conn.executemany("INSERT INTO flow.equity_northbound_holding_1d VALUES (?,?,?,?)", rows)
+        l_conn.execute(
+            "CREATE TABLE main.northbound_holding_daily ("
+            "stock_code VARCHAR, date DATE, share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        t_conn.executemany(
+            "INSERT INTO flow.equity_northbound_holding_1d VALUES (?,?,?,?,2.0,0.01)",
+            rows,
+        )
+        l_conn.executemany(
+            "INSERT INTO main.northbound_holding_daily VALUES (?,?,2.0,0.01)",
+            [(inst, td) for inst, td, _, _ in rows],
+        )
 
         reasons, metrics = rec.check_northbound_quarterly_invariants(t_conn)
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["flow.equity_northbound_holding_1d"])[0])
     assert (not reasons) is expect_pass
     assert set(reasons) == expect_reasons
     assert metrics["calendar_checked"] is True
     assert metrics["quarterly_pub_date_not_a_share_open_day"] == expect_not_open
     assert metrics["quarterly_pub_date_fewer_than_5_open_days"] == expect_lt5
+    assert report.passed is expect_pass
+    assert set(report.reasons) == expect_reasons
+    assert report.special_metrics["calendar_checked"] is True
 
 
 def test_nere3695_c6_northbound_reconcile_without_ref_trading_calendar() -> None:

@@ -390,10 +390,11 @@ def check_northbound_quarterly_invariants(
     }
     cal_cols = _table_col_types(target_conn, "main.ref_trading_calendar")
     if {"trade_date", "is_open"} <= set(cal_cols):
+        cal_id_pred = ' AND "calendar_id" = \'XSHG\'' if "calendar_id" in cal_cols else ""
         row = target_conn.execute(
             f'WITH _open_days AS ('
             f' SELECT DISTINCT CAST("trade_date" AS DATE) AS d FROM "main"."ref_trading_calendar"'
-            f' WHERE "is_open" = TRUE AND "trade_date" IS NOT NULL'
+            f' WHERE "is_open" = TRUE AND "trade_date" IS NOT NULL{cal_id_pred}'
             f'), _q_pairs AS ('
             f' SELECT {d} AS td, CAST("pub_date" AS DATE) AS pd, COUNT(*) AS n FROM {q_tbl}'
             f' WHERE {freq_pred} AND "pub_date" IS NOT NULL AND CAST("pub_date" AS DATE) > {d} GROUP BY 1, 2'
