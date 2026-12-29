@@ -402,6 +402,45 @@ def test_nere3419_small_top10_report(capsys):
             [],
             [],
         ),
+        (
+            "r1_p0_1_sparse_constant_vs_varying_fails",
+            {
+                "good": dict(zip("ABCDE", range(1, 6))),
+                "probe": dict.fromkeys("ABCDE", 1.0),
+            },
+            {
+                "good": dict(zip("ABCDE", range(1, 6))),
+                "probe": {"A": 1.0, "B": 2.0},
+            },
+            "FAIL",
+            [],
+            [],
+            ["probe"],
+        ),
+        (
+            "r1_p0_1_sparse_equal_constant_passes",
+            {
+                "good": dict(zip("ABCDE", range(1, 6))),
+                "probe": dict.fromkeys("ABCDE", 1.0),
+            },
+            {
+                "good": dict(zip("ABCDE", range(1, 6))),
+                "probe": {"A": 1.0, "B": 1.0},
+            },
+            "PASS",
+            [],
+            [],
+            [],
+        ),
+        (
+            "r1_p1_1_disjoint_finite_evidence_is_no_data",
+            {"f": {"A": 1.0, "B": 2.0}},
+            {"f": {"A": float("nan"), "C": 3.0}},
+            "NO_DATA",
+            [],
+            [],
+            [],
+        ),
     ],
 )
 def test_nere3607_l2_l3_evidence_states_and_unilateral_factors(
@@ -415,10 +454,13 @@ def test_nere3607_l2_l3_evidence_states_and_unilateral_factors(
     expected_local_only,
     expected_degen,
 ):
-    """NERE-3607 C1/C2 (I5): L2/L3 fail on unilateral/degenerate factors while preserving equal constants and NO_DATA."""
-    from tools.alignment.compare_backtest_alignment import compare_date
+    """NERE-3607 C1/C2 + R1 P0-1/P1-1 (I5): L2/L3 fail on unilateral/degenerate factors while preserving equal constants and NO_DATA."""
+    from tools.alignment.compare_backtest_alignment import compare_all
 
-    res = compare_date({stage: jq_stage}, {stage: local_stage}, "2024-01-03")["levels"][level]
+    day = "2024-01-03"
+    report = compare_all({day: {stage: jq_stage}}, {day: {stage: local_stage}})
+    res = report["per_date"][day]["levels"][level]
+    assert report["aggregate"][level]["overall"] == expected_status, case_id
     assert res["status"] == expected_status, case_id
     assert res["jq_only_factors"] == expected_jq_only
     assert res["local_only_factors"] == expected_local_only
@@ -430,6 +472,9 @@ def test_nere3607_l2_l3_evidence_states_and_unilateral_factors(
         assert res["per_factor"]["eq_const"]["spearman"] == 1.0
         assert res["per_factor"]["eq_const"]["degenerate_mismatch"] is False
         assert res["avg_spearman"] == 1.0
+    elif case_id == "r1_p0_1_sparse_equal_constant_passes":
+        assert res["per_factor"]["probe"]["spearman"] == 1.0
+        assert res["per_factor"]["probe"]["degenerate_mismatch"] is False
 
 
 @pytest.mark.parametrize(
@@ -474,6 +519,30 @@ def test_nere3607_l2_l3_evidence_states_and_unilateral_factors(
             0,
             0,
         ),
+        (
+            "r1_p1_2_one_sided_nan_day_diagnosed",
+            [
+                *[(f"2024-01-02", f"S{i}", float(i)) for i in range(1, 6)],
+                *[(f"2024-01-03", f"S{i}", float(i)) for i in range(1, 6)],
+            ],
+            [
+                *[(f"2024-01-02", f"S{i}", float(i)) for i in range(1, 6)],
+                *[(f"2024-01-03", f"S{i}", float("nan")) for i in range(1, 6)],
+            ],
+            "FAIL",
+            "2024-01-03",
+            1,
+            1,
+        ),
+        (
+            "r1_p1_2_only_one_sided_nan_day_diagnosed",
+            [(f"2024-01-03", f"S{i}", float(i)) for i in range(1, 6)],
+            [(f"2024-01-03", f"S{i}", float("nan")) for i in range(1, 6)],
+            "FAIL",
+            "2024-01-03",
+            1,
+            1,
+        ),
     ],
 )
 def test_nere3607_compare_factors_degenerate_diagnosis_and_summary(
@@ -510,7 +579,7 @@ def test_nere3607_compare_factors_degenerate_diagnosis_and_summary(
 
 
 @pytest.mark.parametrize(
-    "case_id,cloud_rows,local_rows,expected_status,expected_cov,expected_in_cloud_extra,expected_extra_dates,expected_reason",
+    "case_id,cloud_rows,local_rows,expected_status,expected_cov,expected_in_cloud_extra,expected_extra_dates,expected_reason,expected_code",
     [
         (
             "c4_same_date_extra_local_row_fails",
@@ -521,6 +590,7 @@ def test_nere3607_compare_factors_degenerate_diagnosis_and_summary(
             1,
             0,
             "extra_local_row",
+            "S6",
         ),
         (
             "c4_same_date_extra_local_nan_row_fails",
@@ -534,6 +604,7 @@ def test_nere3607_compare_factors_degenerate_diagnosis_and_summary(
             1,
             0,
             "extra_local_row",
+            "S6",
         ),
         (
             "c4_longer_local_history_preserved",
@@ -547,6 +618,7 @@ def test_nere3607_compare_factors_degenerate_diagnosis_and_summary(
             0,
             5,
             None,
+            None,
         ),
         (
             "c4_missing_local_row_reports_missing_row",
@@ -557,6 +629,18 @@ def test_nere3607_compare_factors_degenerate_diagnosis_and_summary(
             0,
             0,
             "missing_row",
+            "S6",
+        ),
+        (
+            "r1_p1_3_same_day_extra_row_beats_missing_row",
+            [("2024-01-03", f"S{i}", float(i)) for i in range(1, 7)],
+            [("2024-01-03", f"S{i}", float(i)) for i in range(2, 8)],
+            "FAIL",
+            False,
+            1,
+            0,
+            "extra_local_row",
+            "S7",
         ),
     ],
 )
@@ -569,8 +653,9 @@ def test_nere3607_compare_factors_bidirectional_coverage(
     expected_in_cloud_extra,
     expected_extra_dates,
     expected_reason,
+    expected_code,
 ):
-    """NERE-3607 C4 (I5): outer-join checks extra local rows within cloud dates while tolerating longer history."""
+    """NERE-3607 C4 + R1 P1-3 (I5): outer-join checks extra local rows within cloud dates while tolerating longer history."""
     from tools.alignment.compare_factors import compare_single_factor
 
     cloud_df = pd.DataFrame(cloud_rows, columns=["date", "code", "value"])
@@ -585,6 +670,7 @@ def test_nere3607_compare_factors_bidirectional_coverage(
         assert "first_difference" not in res
     else:
         assert res["first_difference"]["reason"] == expected_reason
+        assert res["first_difference"]["code"] == expected_code
 
 
 @pytest.mark.parametrize(

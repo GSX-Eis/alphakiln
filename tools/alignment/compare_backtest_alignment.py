@@ -125,31 +125,32 @@ def _evaluate_factor_cross_section(
     x_dict: dict[str, float], y_dict: dict[str, float]
 ) -> tuple[Optional[float], bool]:
     """Evaluate one factor cross-section: aligned, no-data, or degenerate mismatch."""
+    x_has_finite = any(_finite_float(v) is not None for v in x_dict.values())
+    y_has_finite = any(_finite_float(v) is not None for v in y_dict.values())
+    if not x_has_finite and not y_has_finite:
+        return None, False
+    if x_has_finite != y_has_finite:
+        return None, True
+
     common_keys = sorted(set(x_dict.keys()) & set(y_dict.keys()))
     pairs: list[tuple[float, float]] = []
-    x_finite_common = 0
-    y_finite_common = 0
     for k in common_keys:
         xf = _finite_float(x_dict[k])
         yf = _finite_float(y_dict[k])
-        if xf is not None:
-            x_finite_common += 1
-        if yf is not None:
-            y_finite_common += 1
         if xf is not None and yf is not None:
             pairs.append((xf, yf))
 
-    if (x_finite_common == 0) != (y_finite_common == 0):
-        return None, True
-    if x_finite_common == 0 and y_finite_common == 0:
-        x_has_finite = any(_finite_float(v) is not None for v in x_dict.values())
-        y_has_finite = any(_finite_float(v) is not None for v in y_dict.values())
-        return None, (x_has_finite != y_has_finite)
-    if len(pairs) < 3:
+    if len(pairs) < 2:
         return None, False
 
     x_vals = np.array([p[0] for p in pairs], dtype=float)
     y_vals = np.array([p[1] for p in pairs], dtype=float)
+    if len(pairs) < 3:
+        if bool(np.all(np.abs(x_vals - y_vals) < 1e-6)):
+            return 1.0, False
+        if bool(np.ptp(x_vals) == 0.0 or np.ptp(y_vals) == 0.0):
+            return None, True
+        return None, False
     return evaluate_paired_spearman(x_vals, y_vals, atol=1e-6, round_decimals=None)
 
 
