@@ -4574,3 +4574,59 @@ def test_nere3597_c6_midnight_boundary_and_i1_prefix_invariance(tmp_path: Path) 
             df_o = df_o.loc[df_o["session_date"].isin([_S0, _S1])].reset_index(drop=True)
             pd.testing.assert_frame_equal(df_t, df_o, rtol=0.0, atol=1e-12)
 
+
+@pytest.mark.parametrize(("px", "expect_ins"), [(89.99999999995, False), (89.9999999998, True)])
+def test_nere3597_r1_p0_1_isolated_cap_small_shortfall_round_trip(tmp_path: Path, px: float, expect_ins: bool) -> None:
+    """NERE-3597 R1 P0-1 (I6): engine and default importer agree across the 1e-9 shortfall threshold."""
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (px if h >= 4 else 100.0,) * 3))
+    env, res, rec = _replay(
+        tmp_path, [_signal(_S0, 0, 1.0)], days=(_S0,), marks=marks,
+        cfg=CryptoPerpConfig(initial_capital=1000.0, margin_mode="isolated", liquidation_fee_rate=0.0),
+    )
+    ins_rows = [r for r in rec.cashflows.to_pylist() if r["kind"] == "insurance_fund"]
+    assert bool(ins_rows) is expect_ins
+    assert rec.equity["equity"].to_pylist() == pytest.approx([900.0], abs=1e-9, rel=0.0)
+    out = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=1000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+            liquidation_fee_rate=0.0,
+        ),
+    )
+    assert out.ok, out.error
+
+
+@pytest.mark.parametrize("liq_acct", ["isolated_insurance_cap_v1", None])
+def test_nere3597_r1_p0_2_isolated_cap_rejects_subrelative_amount_change(tmp_path: Path, liq_acct: str | None) -> None:
+    """NERE-3597 R1 P0-2 (I6): balanced +1e-7 insurance_fund tamper fails closed under absolute balance_tol for both v1 and legacy."""
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (50.0 if h >= 4 else 100.0,) * 3))
+    env, _, rec = _replay(
+        tmp_path / "source", [_signal(_S0, 0, 1.0)], days=(_S0,), marks=marks,
+        cfg=CryptoPerpConfig(initial_capital=1000.0, margin_mode="isolated", liquidation_fee_rate=0.005),
+    )
+    rows, eq = rec.cashflows.to_pylist(), rec.equity.to_pylist()
+    next(r for r in rows if r["kind"] == "insurance_fund")["amount"] += 1e-7
+    eq[-1]["equity"] += 1e-7
+    eq[-1]["pnl"] += 1e-7
+    path = write_execution_record(
+        tmp_path / "changed", fills=rec.fills, daily_positions=rec.daily_positions, costs=rec.costs,
+        equity=pa.Table.from_pylist(eq, schema=TABLE_SCHEMAS["equity"]),
+        cashflows=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+        liquidation_accounting=liq_acct,
+    )
+    opts = ImportVerificationOptions(
+        initial_capital=1000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        liquidation_fee_rate=0.005,
+    )
+    out = import_execution_record(
+        path, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"], options=opts,
+    )
+    assert not out.ok and out.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value, (liq_acct, out.error)
+

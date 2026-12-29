@@ -713,27 +713,20 @@ def _check_mark_liquidations(
                                 ins_cf is not None, E,
                                 f"Missing required insurance_fund cashflow for isolated liquidation ({inst}) on {s} at {ts_ns}: expected={expected_ins:.12g}",
                             )
-                            assert ins_cf is not None
-                            act_ins = float(ins_cf["base_amount"])
-                            _req(
-                                math.isclose(act_ins, expected_ins, rel_tol=1e-9, abs_tol=max(equity_atol, 4.0 * math.ulp(expected_ins))),
-                                E,
-                                f"Insurance fund cashflow {ins_cf['cashflow_id']!r} ({inst}) amount={act_ins:.12g} != expected={expected_ins:.12g}",
-                            )
-                            verified_ins_keys.add((inst, ts_ns, s))
                         elif ins_cf is not None:
                             raise _CheckFailed(
                                 E,
                                 f"Unexpected insurance_fund cashflow {ins_cf['cashflow_id']!r} for non-bankrupt isolated liquidation ({inst}) on {s} at {ts_ns}: expected={expected_ins:.12g}",
                             )
-                    elif ins_cf is not None:
+                    if ins_cf is not None:
                         _req(
                             expected_ins > equity_atol, E,
                             f"Unbacked insurance_fund cashflow {ins_cf['cashflow_id']!r} for non-bankrupt isolated liquidation ({inst}) on {s} at {ts_ns}: expected={expected_ins:.12g}",
                         )
                         act_ins = float(ins_cf["base_amount"])
+                        ins_tol = _balance_tol(act_ins, expected_ins, equity_atol=equity_atol)
                         _req(
-                            math.isclose(act_ins, expected_ins, rel_tol=1e-9, abs_tol=max(equity_atol, 4.0 * math.ulp(expected_ins))),
+                            abs(act_ins - expected_ins) <= ins_tol,
                             E,
                             f"Insurance fund cashflow {ins_cf['cashflow_id']!r} ({inst}) amount={act_ins:.12g} != expected={expected_ins:.12g}",
                         )

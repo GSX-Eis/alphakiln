@@ -42,7 +42,8 @@ from utils.slots.contracts import (
 
 ENGINE_VERSION = "0.1.0"
 _QTY_EPS = Decimal("1e-12")
-_INSURANCE_EPS = 1e-12
+_BANKRUPT_EPS = 1e-12
+_INSURANCE_EPS = 1e-9  # Aligns with ImportVerificationOptions.equity_atol default (1e-9).
 _MARK_OHLC = frozenset({"open", "high", "low", "mark_open", "mark_high", "mark_low"})
 
 
@@ -619,9 +620,8 @@ class _CryptoPerpSimulation:
                 "amount": -lf, "currency": self._base_ccy, "fx_rate_to_base": 1.0,
             })
             if iso:
-                post_liq_iso_eq = math.fsum((pre_iso_margin, realized, -fv, -lf))
-                if post_liq_iso_eq < -_INSURANCE_EPS:
-                    shortfall = -post_liq_iso_eq
+                shortfall = -math.fsum((pre_iso_margin, realized, -fv, -lf))
+                if shortfall > _INSURANCE_EPS:
                     self._wallet[v] += shortfall
                     self._cf_seq += 1
                     self._cf_rows.append({
@@ -992,7 +992,7 @@ class _CryptoPerpSimulation:
                     self._liquidate_instrument(cid, close, cur_s, ts_ns, liq_now, liq_evs)
                     liq_venues.add(m["venue"])
             for v in sorted(liq_venues):
-                if self._wallet[v] <= _INSURANCE_EPS and not any(self._pos[c].qty != 0 for c in self._cids if self._meta[c]["venue"] == v):
+                if self._wallet[v] <= _BANKRUPT_EPS and not any(self._pos[c].qty != 0 for c in self._cids if self._meta[c]["venue"] == v):
                     self._bankrupted.add(v)
         else:
             for v in self._venues:
