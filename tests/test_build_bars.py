@@ -13,7 +13,7 @@ import pytest
 from utils.jq_ashare_local.panel import ASharePanelReader
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from utils import session_calendar
-from utils.bars.builder import build_bars
+from utils.bars.builder import _aggregate, build_bars
 from utils.bars.source import BarSource
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule
@@ -251,3 +251,198 @@ def test_bucket_completeness_and_turnover(tmp_path, _bar_build_templates, flag, 
                    reader=InputBars(conn))
         assert conn.execute('SELECT volume, money, is_complete FROM market_bars_15min').fetchall() == [
             (600., total, complete)]
+
+
+@pytest.mark.parametrize(
+    ('volumes', 'moneys', 'expected_vol', 'expected_money', 'expected_complete'),
+    [
+        # C4 (NERE-3613 #16): non-finite or NULL volume must propagate NULL and mark incomplete
+        ([10.0, float('nan')], [20.0, float('nan')], None, None, False),
+        ([10.0, None], [20.0, 30.0], None, 50.0, False),
+        ([None, None], [20.0, 30.0], None, 50.0, False),
+        ([10.0, float('inf')], [20.0, 30.0], None, 50.0, False),
+        ([10.0, float('-inf')], [20.0, 30.0], None, 50.0, False),
+        # Normal all-finite volumes remain unchanged
+        ([10.0, 20.0], [20.0, 40.0], 30.0, 60.0, True),
+        ([0.0, 0.0], [0.0, 0.0], 0.0, 0.0, True),
+        ([10, 20], [20.0, 40.0], 30.0, 60.0, True),
+    ],
+    ids=[
+        'c4_nan_volume_and_money',
+        'c4_null_volume_finite_money',
+        'c4_all_null_volume',
+        'c4_pos_inf_volume',
+        'c4_neg_inf_volume',
+        'finite_float_volume',
+        'finite_zero_volume',
+        'finite_int_volume',
+    ],
+)
+def test_aggregate_propagates_nonfinite_volume(
+    volumes, moneys, expected_vol, expected_money, expected_complete,
+):
+    times = pd.to_datetime(['2026-01-06 01:30:00Z', '2026-01-06 01:35:00Z'])
+    raw = pd.DataFrame({
+        'timestamp_utc': times,
+        'open': [100.0, 102.0],
+        'high': [103.0, 105.0],
+        'low': [99.0, 101.0],
+        'close': [102.0, 104.0],
+        'volume': volumes,
+        'money': moneys,
+        'factor': [1.0, 1.0],
+        'is_complete': [True, True],
+    })
+    mapping = pd.DataFrame({
+        'source_start': times,
+        'target_start': [times[0], times[0]],
+        'n_expected_bars': [2, 2],
+    })
+    with duckdb.connect() as conn:
+        result = _aggregate(conn, raw, mapping, '000001.XSHG', '10min', 'b1', 1)
+    assert len(result) == 1
+    row = result.iloc[0]
+    if expected_vol is None:
+        assert pd.isna(row['volume'])
+    else:
+        assert row['volume'] == pytest.approx(expected_vol)
+    if expected_money is None:
+        assert pd.isna(row['money'])
+    else:
+        assert row['money'] == pytest.approx(expected_money)
+    assert bool(row['is_complete']) is expected_complete
+
+
+@pytest.mark.parametrize('scale', [0.01, 3.7, 100.0])
+def test_aggregate_i7_adjustment_scale_invariance(scale):
+    # I7 (NERE-3613): (P' = k * P, V' = V / k, money' = money) preserves OHLC/k, volume*k, money, and completeness.
+    times = pd.to_datetime(['2026-01-06 01:30:00Z', '2026-01-06 01:35:00Z'])
+    mapping = pd.DataFrame({
+        'source_start': times,
+        'target_start': [times[0], times[0]],
+        'n_expected_bars': [2, 2],
+    })
+    base_raw = pd.DataFrame({
+        'timestamp_utc': times,
+        'open': [100.0, 102.0],
+        'high': [103.0, 106.0],
+        'low': [98.0, 101.0],
+        'close': [102.0, 105.0],
+        'volume': [10.0, 25.0],
+        'money': [1010.0, 2575.0],
+        'factor': [1.0, 1.0],
+        'is_complete': [True, True],
+    })
+    scaled_raw = base_raw.assign(
+        open=base_raw['open'] * scale,
+        high=base_raw['high'] * scale,
+        low=base_raw['low'] * scale,
+        close=base_raw['close'] * scale,
+        volume=base_raw['volume'] / scale,
+    )
+    bad_scaled_raw = scaled_raw.assign(volume=[10.0 / scale, float('nan')])
+
+    with duckdb.connect() as conn:
+        base_out = _aggregate(conn, base_raw, mapping, '000001.XSHG', '10min', 'b1', 1).iloc[0]
+        scaled_out = _aggregate(conn, scaled_raw, mapping, '000001.XSHG', '10min', 'b1', 1).iloc[0]
+        bad_out = _aggregate(conn, bad_scaled_raw, mapping, '000001.XSHG', '10min', 'b1', 1).iloc[0]
+
+    for col in ('open', 'high', 'low', 'close'):
+        assert scaled_out[col] / scale == pytest.approx(base_out[col], rel=1e-12)
+    assert scaled_out['volume'] * scale == pytest.approx(base_out['volume'], rel=1e-12)
+    assert scaled_out['money'] == pytest.approx(base_out['money'], rel=1e-12)
+    assert bool(scaled_out['is_complete']) is True
+    assert pd.isna(bad_out['volume']) and bool(bad_out['is_complete']) is False
+
+
+@pytest.mark.parametrize(
+    ('raw_volumes', 'expect_valid_bucket', 'expected_status', 'expected_actual', 'expected_incomplete'),
+    [
+        # Gate 1 R1 P1 (NERE-3613): missing/non-finite volume in one bucket leaves a grid gap
+        # while persisting valid buckets under the NOT NULL volume table contract.
+        ([2., None, 2., 2., 2., 2.], True, 'partial', 1, 15),
+        ([2., float('nan'), 2., 2., 2., 2.], True, 'partial', 1, 15),
+        ([2., float('inf'), 2., 2., 2., 2.], True, 'partial', 1, 15),
+        ([2., None, 2.], False, 'missing_session', 0, 0),
+    ],
+    ids=[
+        'r1_null_volume_keeps_valid_bucket',
+        'r1_nan_volume_keeps_valid_bucket',
+        'r1_inf_volume_keeps_valid_bucket',
+        'r1_all_corrupt_records_missing_session',
+    ],
+)
+def test_build_bars_keeps_valid_bucket_when_raw_volume_is_missing(
+    raw_volumes, expect_valid_bucket, expected_status, expected_actual, expected_incomplete,
+):
+    from utils.bars.quality import BarDataQualityWarning
+
+    day = '2026-01-06'
+    bars, meta, _ = sample(days=(day,))
+    incoming = bars.iloc[:len(raw_volumes)].assign(volume=raw_volumes)
+
+    class RawReader(BarSource):
+        def read_catalog_bars(self, *args, **kwargs):
+            return incoming.copy()
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        declare_equity_bars(conn)
+        import_market_bars(conn, bars, meta)
+        built = build_bars(conn, source='5min', targets=['15min'],
+                           instruments=meta.instrument_id.tolist(), start=day, end=day,
+                           reader=RawReader(conn))
+        assert built['rebuilt_sessions'] == 1
+        complete = conn.execute('SELECT timestamp_utc, volume FROM market_bars_15min '
+                                'WHERE is_complete').fetchall()
+        expected_rows = [(bars.timestamp_utc.iloc[3], 6.0)] if expect_valid_bucket else []
+        assert complete == expected_rows
+        assert conn.execute('SELECT count(*) FROM market_bars_15min').fetchone()[0] == len(expected_rows)
+        quality_summary = conn.execute(
+            "SELECT n_expected_bars, n_actual_bars, status, incomplete_buckets "
+            "FROM bar_quality WHERE frequency='15min' AND session_id=?", [day],
+        ).fetchone()
+        assert quality_summary == (16, expected_actual, expected_status, expected_incomplete)
+        if expect_valid_bucket:
+            with pytest.warns(BarDataQualityWarning):
+                read_back = BarSource(conn).read(meta.instrument_id.tolist(), '15min', day, day, 'ETH')
+            assert len(read_back) == 1 and read_back.volume.iloc[0] == pytest.approx(6.0)
+
+
+@pytest.mark.parametrize(
+    ('corrupt_value', 'expected_vol_diff'),
+    [
+        (None, None),
+        (float('nan'), None),
+        (float('inf'), None),
+        (2.0, 6.0),
+    ],
+    ids=['null_volume', 'nan_volume', 'inf_volume', 'finite_control'],
+)
+def test_build_bars_check_only_does_not_mask_nonfinite_volume(corrupt_value, expected_vol_diff):
+    day = '2026-01-06'
+    bars, meta, _ = sample(days=(day,))
+    incoming = bars.iloc[:6].assign(volume=[2., corrupt_value, 2., 2., 2., 2.])
+    native_15m = pd.DataFrame(dict(
+        instrument_id=['000001.XSHG'], timestamp_utc=[bars.timestamp_utc.iloc[3]], frequency=['15min'],
+        open=[103.], high=[107.], low=[102.], close=[106.], volume=[6.], money=[60.], factor=[1.],
+        source=['synthetic'], data_version=['v1'],
+    ))
+
+    class RawReader(BarSource):
+        def read_catalog_bars(self, entry, *args, **kwargs):
+            if entry.frequency == '5min':
+                return incoming.copy()
+            return super().read_catalog_bars(entry, *args, **kwargs)
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        declare_equity_bars(conn)
+        import_market_bars(conn, bars, meta)
+        import_market_bars(conn, native_15m, meta)
+        report = build_bars(conn, source='5min', targets=['15min'],
+                            instruments=['000001.XSHG'], start=day, end=day,
+                            check_only=True, reader=RawReader(conn))
+        actual_diff = report['comparisons'][0]['volume_difference']
+        if expected_vol_diff is None:
+            assert actual_diff is None
+        else:
+            assert actual_diff == pytest.approx(expected_vol_diff)

@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 import uuid
@@ -70,11 +71,13 @@ def _aggregate(connection: duckdb.DuckDBPyConnection, raw: pd.DataFrame,
             ? AS frequency, coalesce(first(s.open ORDER BY s.timestamp_utc), 'NaN'::DOUBLE) AS open,
             coalesce(max(s.high), 'NaN'::DOUBLE) AS high, coalesce(min(s.low), 'NaN'::DOUBLE) AS low,
             coalesce(last(s.close ORDER BY s.timestamp_utc), 'NaN'::DOUBLE) AS close,
-            sum(s.volume) AS volume, 'offline_build' AS source, ? AS data_version,
+            CASE WHEN bool_or(s.volume IS NULL OR NOT isfinite(CAST(s.volume AS DOUBLE))) THEN NULL
+                 ELSE sum(CAST(s.volume AS DOUBLE)) END AS volume, 'offline_build' AS source, ? AS data_version,
             CASE WHEN bool_or(s.money IS NULL OR isnan(s.money)) THEN NULL
                  ELSE sum(s.money) END AS money, CAST(? AS DOUBLE) AS factor,
             count(*) AS n_source_bars, first(m.n_expected_bars) AS n_expected_bars,
-            count(*)=first(m.n_expected_bars) AND bool_and(coalesce(s.is_complete, false)) AS is_complete,
+            count(*)=first(m.n_expected_bars) AND bool_and(coalesce(s.is_complete, false))
+                AND bool_and(s.volume IS NOT NULL AND isfinite(CAST(s.volume AS DOUBLE))) AS is_complete,
             last(s.open_interest ORDER BY s.timestamp_utc) AS open_interest
             FROM _bar_source_input s JOIN _bar_slot_map m ON s.timestamp_utc=m.source_start
             GROUP BY m.target_start ORDER BY m.target_start''',
@@ -186,14 +189,22 @@ def build_bars(connection: duckdb.DuckDBPyConnection, *, source: str,
                             end_utc=dst_slots.end_utc.max()-pd.Timedelta(nanoseconds=1))
                     else:
                         native = pd.DataFrame()
+                    volume_difference = None
+                    if not native.empty and not aggregated.empty:
+                        agg_volume = float(aggregated.volume.sum(skipna=False))
+                        native_volume = float(native.volume.sum(skipna=False))
+                        if math.isfinite(agg_volume) and math.isfinite(native_volume):
+                            volume_difference = agg_volume - native_volume
                     comparisons.append(dict(instrument_id=instrument, frequency=target.canonical,
                         session_id=session_id, missing_days=[session_id] if native.empty or aggregated.empty else [],
                         close_difference=(None if native.empty or aggregated.empty else
                                           float(aggregated.close.iloc[-1]-native.close.iloc[-1])),
-                        volume_difference=(None if native.empty or aggregated.empty else
-                                           float(aggregated.volume.sum()-native.volume.sum()))))
+                        volume_difference=volume_difference))
                 else:
-                    jobs.append((meta, entry, dst_schedule, dst_slots, aggregated, digest, version, build_id))
+                    # Drop buckets whose volume became NULL/non-finite so valid buckets persist
+                    # under the NOT NULL volume table contract while leaving a recorded grid gap.
+                    persisted = aggregated.loc[aggregated['volume'].notna()].copy()
+                    jobs.append((meta, entry, dst_schedule, dst_slots, persisted, digest, version, build_id))
     if check_only or not jobs:
         return dict(rebuilt_sessions=0, comparisons=comparisons, check_only=check_only)
     with nullcontext() if _transaction_open else import_transaction(connection):
@@ -213,7 +224,8 @@ def build_bars(connection: duckdb.DuckDBPyConnection, *, source: str,
             connection.execute(f'DELETE FROM {identifier(name)} WHERE instrument_id=? '
                 'AND timestamp_utc>=? AND timestamp_utc<?',
                 [instrument, slots.start_utc.min(), slots.end_utc.max()])
-            connection.from_df(frame).insert_into(name)
+            if not frame.empty:
+                connection.from_df(frame).insert_into(name)
             connection.execute('INSERT OR REPLACE INTO bar_build_log VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 [frequency, instrument, session_id, digest, version, build_id, source_frequency.canonical,
                  digest, schedule.bucket_strategy, schedule.calendar.calendar_hash, revision,

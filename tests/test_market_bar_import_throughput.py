@@ -232,3 +232,104 @@ def test_quality_batch_preserves_pre_epoch_submicrosecond_bounds(tmp_path):
             quality.quality_row('1d', 'AAA.XNYS', day, schedule.for_session(day), bars),
         ])
         assert batch.execute(query).fetchall() == expected
+
+
+@pytest.mark.parametrize(
+    ('obs_offsets', 'flags', 'expected_actual', 'expected_status', 'expected_incomplete'),
+    [
+        # C1 (NERE-3613 #6): duplicate timestamp must not mask missing grid slot
+        ([0, 0], [True, True], 1, 'partial', 1),
+        ([0, 0], None, 1, 'partial', 1),
+        # C2 (NERE-3613 #6): duplicate timestamp preserves any False / NaN / None incomplete flag
+        ([0, 0, 1], [True, False, True], 2, 'partial', 1),
+        ([0, 0, 1], [False, True, True], 2, 'partial', 1),
+        ([0, 0, 1], [True, None, True], 2, 'partial', 1),
+        ([0, 0, 1], [True, float('nan'), True], 2, 'partial', 1),
+        # Duplicate incomplete bar + missing bar never double-counts or exceeds n_expected_bars
+        ([0, 0], [False, False], 1, 'partial', 2),
+        # C3 (NERE-3613 I2): empty observations report missing_session with 0 incomplete_buckets
+        ([], None, 0, 'missing_session', 0),
+        # Clean full coverage remains complete
+        ([0, 1], [True, True], 2, 'complete', 0),
+    ],
+    ids=[
+        'c1_dup_masks_gap_complete',
+        'c1_dup_masks_gap_no_flag_col',
+        'c2_dup_true_then_false',
+        'c2_dup_false_then_true',
+        'c2_dup_true_then_none',
+        'c2_dup_true_then_nan',
+        'c2_dup_both_false_and_gap',
+        'c3_empty_missing_session',
+        'clean_complete',
+    ],
+)
+def test_quality_deduplicates_timestamps_across_scalar_and_batch(
+    obs_offsets, flags, expected_actual, expected_status, expected_incomplete,
+):
+    template = dict(timezone='UTC', weekdays=list(range(7)), segments=[
+        dict(open='10:00', close='12:00'),
+    ])
+    calendar = SessionCalendar('two_slot', '2026-03-05', '2026-03-05', custom_sessions=template)
+    schedule = BarSchedule(calendar, '60min')
+    slots = schedule.for_session('2026-03-05')
+    assert len(slots) == 2
+    slot_times = slots.start_utc.tolist()
+    if obs_offsets:
+        bars = pd.DataFrame({'timestamp_utc': [slot_times[i] for i in obs_offsets]})
+        # Exercise non-unique DataFrame index alongside duplicate timestamps.
+        bars.index = [0] * len(bars)
+        if flags is not None:
+            bars['is_complete'] = flags
+    else:
+        bars = pd.DataFrame(columns=['timestamp_utc'])
+
+    row = quality.quality_row('60min', 'AAA.SYN', '2026-03-05', slots, bars)
+    assert row[3:7] == (2, expected_actual, expected_status, expected_incomplete)
+
+    with duckdb.connect() as batch, duckdb.connect() as scalar:
+        assert quality.scan_quality(batch, 'AAA.SYN', schedule, bars) == 1
+        assert _reference_scan(scalar, 'AAA.SYN', schedule, bars) == 1
+        query = 'SELECT * FROM bar_quality ORDER BY session_id'
+        batch_rows = batch.execute(query).fetchall()
+        scalar_rows = scalar.execute(query).fetchall()
+        assert batch_rows == scalar_rows
+        assert batch_rows[0][3:7] == (2, expected_actual, expected_status, expected_incomplete)
+
+
+def test_quality_overnight_cross_day_sessions_deduplicate_parity():
+    # C3 (NERE-3613 I2): overnight sessions spanning calendar dates with duplicates, incomplete rows, and gaps.
+    template = dict(timezone='UTC', weekdays=list(range(7)), segments=[
+        dict(open='20:00', close='00:00', open_day_offset=-1, close_day_offset=0),
+        dict(open='01:00', close='03:00'),
+    ])
+    calendar = SessionCalendar('overnight_q', '2026-01-03', '2026-01-05', custom_sessions=template)
+    schedule = BarSchedule(calendar, '60min')
+    s1 = schedule.for_session('2026-01-03').start_utc.tolist()  # 6 slots: 4 overnight + 2 daytime
+    s2 = schedule.for_session('2026-01-04').start_utc.tolist()
+    assert len(s1) == 6 and len(s2) == 6
+
+    # Session 1: 6 rows total but s1[0] duplicated -> only 5 unique slots covered (gap=1).
+    # Session 2: all 6 unique slots present, with s2[4] duplicated (True + False) -> incomplete=1.
+    # Session 3 (2026-01-05): completely missing.
+    bars = pd.DataFrame({
+        'timestamp_utc': [s1[0], s1[0], s1[1], s1[2], s1[3], s1[4], *s2, s2[4]],
+        'is_complete': pd.array(
+            [True, True, True, True, True, True, True, True, True, True, True, True, False],
+            dtype='boolean',
+        ),
+    })
+
+    with duckdb.connect() as batch, duckdb.connect() as scalar:
+        assert quality.scan_quality(batch, 'FUT.SYN', schedule, bars) == 3
+        assert _reference_scan(scalar, 'FUT.SYN', schedule, bars) == 3
+        query = 'SELECT * FROM bar_quality ORDER BY session_id'
+        batch_rows = batch.execute(query).fetchall()
+        scalar_rows = scalar.execute(query).fetchall()
+        assert batch_rows == scalar_rows
+        summary = {r[2]: r[3:7] for r in batch_rows}
+        assert summary == {
+            '2026-01-03': (6, 5, 'partial', 1),
+            '2026-01-04': (6, 6, 'partial', 1),
+            '2026-01-05': (6, 0, 'missing_session', 0),
+        }
