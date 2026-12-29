@@ -118,6 +118,9 @@ class _FakeFinance:
         return df.head(cap).reset_index(drop=True)
 
 
+_UNSET: Any = object()
+
+
 def _make_jq_api(
     *,
     hold_df: pd.DataFrame | None = None,
@@ -126,11 +129,25 @@ def _make_jq_api(
     mtss_fn: Any = None,
     billboard_fn: Any = None,
     securities_df: pd.DataFrame | None = None,
+    trade_days: Any = _UNSET,
 ) -> SimpleNamespace:
     fin = _FakeFinance(
         hold_df if hold_df is not None else pd.DataFrame(columns=["id", "day", "link_id", "code", "share_number", "share_ratio"]),
         cal_df if cal_df is not None else pd.DataFrame(columns=["id", "day", "link_id", "type_id"]),
     )
+    if trade_days is _UNSET:
+        if cal_df is not None and len(cal_df) > 0 and "day" in cal_df.columns:
+            if "type_id" in cal_df.columns:
+                derived = sorted({d for d in cal_df.loc[cal_df["type_id"].isin(tier2.LINK_CALENDAR_OPEN_TYPE_IDS), "day"].tolist()})
+            else:
+                derived = sorted(set(cal_df["day"].tolist()))
+            get_trade_days_fn = lambda: derived
+        else:
+            get_trade_days_fn = lambda: []
+    elif callable(trade_days):
+        get_trade_days_fn = trade_days
+    else:
+        get_trade_days_fn = lambda: trade_days
     return SimpleNamespace(
         finance=fin,
         query=lambda tbl: _FakeQuery(tbl),
@@ -140,6 +157,7 @@ def _make_jq_api(
         get_all_securities=lambda types=None, date=None: (
             securities_df if securities_df is not None else pd.DataFrame(columns=["start_date", "end_date"])
         ),
+        get_all_trade_days=get_trade_days_fn,
     )
 
 
@@ -739,6 +757,124 @@ def test_jqdata_namespace_missing_attr_fails_closed_tier2(
     proxy = tier2._load_live_jq_api()
     with pytest.raises(AttributeError, match="nonexistent_api"):
         getattr(proxy, "nonexistent_api")
+
+
+# ---------------------------------------------------------------------------
+# NERE-3695 C1–C2: I1 Northbound link calendar intersected with A-share trade days
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("chunk_id", "start_s", "end_s", "snap_day", "link_closed", "a_share_days", "expected_pub"),
+    [
+        (
+            "2024Q3",
+            "2024-07-01",
+            "2024-09-30",
+            "2024-09-30",
+            set(),  # Upstream bug: Oct 1-7 erroneously marked 312001 (open), Oct 11 also open
+            [
+                date(2024, 10, 8), date(2024, 10, 9), date(2024, 10, 10), date(2024, 10, 11),
+                date(2024, 10, 14), date(2024, 10, 15), date(2024, 10, 16), date(2024, 10, 17), date(2024, 10, 18),
+            ],
+            date(2024, 10, 14),
+        ),
+        (
+            "2024Q3",
+            "2024-07-01",
+            "2024-09-30",
+            "2024-09-30",
+            {date(2024, 10, 11)},  # Upstream bug: Oct 1-7 erroneously open, Oct 11 closed (Chung Yeung)
+            [
+                date(2024, 10, 8), date(2024, 10, 9), date(2024, 10, 10), date(2024, 10, 11),
+                date(2024, 10, 14), date(2024, 10, 15), date(2024, 10, 16), date(2024, 10, 17), date(2024, 10, 18),
+            ],
+            date(2024, 10, 15),
+        ),
+        (
+            "2025Q2",
+            "2025-04-01",
+            "2025-06-30",
+            "2025-06-30",
+            {date(2025, 7, 1)},  # HK-only holiday: A-share open on Jul 1, link calendar closed
+            [
+                date(2025, 7, 1), date(2025, 7, 2), date(2025, 7, 3), date(2025, 7, 4),
+                date(2025, 7, 7), date(2025, 7, 8), date(2025, 7, 9),
+            ],
+            date(2025, 7, 8),
+        ),
+    ],
+    ids=["2024q3_oct11_open", "2024q3_oct11_closed", "2025q2_hk_only_holiday"],
+)
+def test_nere3695_c1_northbound_intersects_a_share_trade_days(
+    chunk_id: str,
+    start_s: str,
+    end_s: str,
+    snap_day: str,
+    link_closed: set[date],
+    a_share_days: list[date],
+    expected_pub: date,
+) -> None:
+    """NERE-3695 C1: polluted link calendar (Oct 1-7 marked open) is intersected with A-share trade days."""
+    import numpy as np
+
+    snap_d = date.fromisoformat(snap_day)
+    cal_df = _synthetic_link_calendar(snap_d, snap_d + timedelta(days=25), closed=link_closed)
+    hold_df = pd.DataFrame([
+        {"id": 1, "day": snap_day, "link_id": 310001, "code": "600519.XSHG", "share_number": 120.0, "share_ratio": 1.3},
+        {"id": 2, "day": snap_day, "link_id": 310002, "code": "000001.XSHE", "share_number": 220.0, "share_ratio": 2.3},
+    ])
+    jq_api = _make_jq_api(hold_df=hold_df, cal_df=cal_df, trade_days=np.array(a_share_days, dtype=object))
+    cfg = {"dataset": NORTHBOUND_DATASET, "chunk_id": chunk_id, "start_date": start_s, "end_date": end_s}
+
+    out_df, meta = extract_tier2_chunk(cfg, jq_api=jq_api)
+    assert len(out_df) == 2
+    assert meta["quarantined_rows"] == 0
+    assert meta["api_calls"] == 3  # hold + link_calendar + get_all_trade_days
+    assert set(out_df["pub_date"].tolist()) == {expected_pub}
+    assert date(2024, 10, 7) not in set(out_df["pub_date"].tolist())
+
+    # Also confirm pure daily window (end_d <= 2024-08-17) does NOT call get_all_trade_days().
+    def _forbid_trade_days() -> Any:
+        raise AssertionError("get_all_trade_days must not be called for pure daily windows")
+
+    daily_hold = pd.DataFrame([
+        {"id": 1, "day": "2024-08-16", "link_id": 310001, "code": "600519.XSHG", "share_number": 100.0, "share_ratio": 1.0},
+    ])
+    daily_api = _make_jq_api(hold_df=daily_hold, trade_days=_forbid_trade_days)
+    daily_out, daily_meta = extract_tier2_chunk(
+        {"dataset": NORTHBOUND_DATASET, "chunk_id": "2024Q3_daily", "start_date": "2024-07-01", "end_date": "2024-08-17"},
+        jq_api=daily_api,
+    )
+    assert len(daily_out) == 1 and daily_meta["api_calls"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad_trade_days",
+    [
+        [],
+        None,
+        [date(2024, 10, 8), date(2024, 10, 9), date(2024, 10, 10)],
+    ],
+    ids=["empty_list", "none_return", "truncated_fewer_than_5"],
+)
+def test_nere3695_c2_northbound_missing_or_short_a_share_calendar_fails_closed(bad_trade_days: Any) -> None:
+    """NERE-3695 C2: empty/None/truncated get_all_trade_days quarantines quarterly rows while keeping daily rows."""
+    # Polluted link calendar has >= 10 open days after 2024-09-30; must NOT silently fall back to it.
+    cal_df = _synthetic_link_calendar(date(2024, 8, 18), date(2024, 10, 25), closed=set())
+    hold_df = pd.DataFrame([
+        {"id": 1, "day": "2024-08-16", "link_id": 310001, "code": "600519.XSHG", "share_number": 100.0, "share_ratio": 1.0},
+        {"id": 2, "day": "2024-09-30", "link_id": 310001, "code": "600519.XSHG", "share_number": 120.0, "share_ratio": 1.2},
+        {"id": 3, "day": "2024-09-30", "link_id": 310002, "code": "000001.XSHE", "share_number": 220.0, "share_ratio": 2.2},
+    ])
+    jq_api = _make_jq_api(hold_df=hold_df, cal_df=cal_df, trade_days=bad_trade_days)
+    cfg = {"dataset": NORTHBOUND_DATASET, "chunk_id": "2024Q3", "start_date": "2024-07-01", "end_date": "2024-09-30"}
+
+    out_df, meta = extract_tier2_chunk(cfg, jq_api=jq_api)
+    assert len(out_df) == 1
+    assert out_df["trade_date"].iloc[0] == date(2024, 8, 16)
+    assert out_df["pub_date"].iloc[0] == date(2024, 8, 16)
+    assert meta["quarantined_rows"] == 2
+    assert meta["quarantine_reasons"] == {"unverifiable_northbound_pub_date": 2}
+
 
 
 

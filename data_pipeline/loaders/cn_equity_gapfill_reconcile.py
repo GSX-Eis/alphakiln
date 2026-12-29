@@ -22,6 +22,8 @@ ColMapping = str | tuple[str, str]
 NORTHBOUND_QUARTERLY_CUTOFF = "2024-08-17"
 _ASCII_WS = " \t\n\r\x0b\x0c"
 _ASCII_WS_SQL = "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)"
+_TRIM_WS = _ASCII_WS + "\u3000"
+_TRIM_WS_SQL = _ASCII_WS_SQL + " || chr(12288)"
 _OPTION_SOURCE_FILTER = "LOWER(CAST(\"source_table\" AS VARCHAR)) LIKE '%opt%' AND LOWER(CAST(\"source_table\" AS VARCHAR)) NOT LIKE '%future%'"
 _FUTURES_SOURCE_FILTER = "LOWER(CAST(\"source_table\" AS VARCHAR)) LIKE '%sif_financefuturequote%'"
 _DIVIDEND_I1_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -72,18 +74,19 @@ def _table_col_types(conn: duckdb.DuckDBPyConnection, ref: str) -> dict[str, str
 
 
 def _norm_str_sql(expr: str) -> str:
-    return f"CASE WHEN {expr} IS NULL THEN NULL ELSE TRIM(CAST({expr} AS VARCHAR), {_ASCII_WS_SQL}) END"
+    return f"CASE WHEN {expr} IS NULL THEN NULL ELSE TRIM(CAST({expr} AS VARCHAR), {_TRIM_WS_SQL}) END"
 
 
 def _nonempty_str_sql(expr: str) -> str:
     return f"NULLIF({_norm_str_sql(expr)}, '')"
 
 
-def _key_sql(col: str, date_col: str | None, col_types: Mapping[str, str]) -> str:
+def _key_sql(col: str, date_col: str | None, col_types: Mapping[str, str], *, coalesce_empty: bool = False) -> str:
     quoted = identifier(col)
     if col == date_col or col_types.get(col.lower(), "").startswith(("DATE", "TIMESTAMP")):
         return f"CAST({quoted} AS DATE)"
-    return _norm_str_sql(quoted)
+    expr = _norm_str_sql(quoted)
+    return f"COALESCE({expr}, '')" if coalesce_empty else expr
 
 
 def _norm_key(val: Any) -> Any:
@@ -108,7 +111,7 @@ def _norm_val(val: Any, *, sentinel_date_null: bool = False) -> Any:
     if isinstance(val, (float, np.floating)):
         return str(int(val)) if float(val).is_integer() else float(val)
     if isinstance(val, str):
-        text = val.strip(_ASCII_WS)
+        text = val.strip(_TRIM_WS)
         return None if (sentinel_date_null and len(text) >= 10 and text[:4].isdigit() and int(text[:4]) >= 2100) else text
     return val
 
@@ -118,7 +121,7 @@ def _parse_bool(val: Any) -> bool | None:
         return bool(val)
     if isinstance(val, (int, np.integer)) and val in (0, 1):
         return bool(val)
-    if isinstance(val, str) and (low := val.strip(_ASCII_WS).lower()) in ("true", "1", "t", "yes", "false", "0", "f", "no"):
+    if isinstance(val, str) and (low := val.strip(_TRIM_WS).lower()) in ("true", "1", "t", "yes", "false", "0", "f", "no"):
         return low in ("true", "1", "t", "yes")
     return None
 
@@ -152,6 +155,7 @@ class ReconcileSpec:
     strict_null_parity: bool = False
     column_rtols: tuple[tuple[str, float], ...] = ()
     column_min_ratios: tuple[tuple[str, float], ...] = ()
+    coalesce_empty_key_columns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         normalize_table_ref(self.target_table)
@@ -163,6 +167,10 @@ class ReconcileSpec:
         for group in (self.join_keys, self.value_columns, self.bool_columns, self.exact_columns):
             for item in group:
                 _col_pair(item)
+        target_join_keys = {_col_pair(item)[0] for item in self.join_keys}
+        for col in self.coalesce_empty_key_columns:
+            if not isinstance(col, str) or col not in target_join_keys:
+                raise ValueError(f"Invalid coalesce_empty_key_columns entry {col!r}: not in target join_keys")
         if self.date_column is not None:
             _col_pair(self.date_column)
         ratios = (self.min_recall, self.min_within_tol_ratio, self.min_bool_match_ratio, self.min_exact_match_ratio)
@@ -338,9 +346,9 @@ def _build_legacy_from(
 
 def _count_total_and_distinct(
     conn: duckdb.DuckDBPyConnection, from_sql: str, key_cols: Sequence[str], date_col: str | None,
-    col_types: Mapping[str, str], where_sql: str, params: list[Any],
+    col_types: Mapping[str, str], where_sql: str, params: list[Any], *, coalesce_cols: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[int, int]:
-    exprs = ", ".join(_key_sql(col, date_col, col_types) for col in key_cols)
+    exprs = ", ".join(_key_sql(col, date_col, col_types, coalesce_empty=(col in coalesce_cols)) for col in key_cols)
     row = conn.execute(
         f"SELECT (SELECT COUNT(*) FROM {from_sql}{where_sql}), (SELECT COUNT(*) FROM (SELECT DISTINCT {exprs} FROM {from_sql}{where_sql}) AS _d)",
         [*params, *params],
@@ -350,16 +358,16 @@ def _count_total_and_distinct(
 
 def _fetch_frame(
     conn: duckdb.DuckDBPyConnection, from_sql: str, col_aliases: Sequence[tuple[str, str]], key_set: set[str],
-    date_col: str | None, col_types: Mapping[str, str], where_sql: str, params: list[Any],
+    date_col: str | None, col_types: Mapping[str, str], where_sql: str, params: list[Any], *, coalesce_cols: set[str] | frozenset[str] = frozenset(),
 ) -> pd.DataFrame:
-    selects = [f"{(_key_sql(src, date_col, col_types) if src in key_set else identifier(src))} AS {identifier(alias)}" for alias, src in col_aliases]
+    selects = [f"{(_key_sql(src, date_col, col_types, coalesce_empty=(src in coalesce_cols)) if src in key_set else identifier(src))} AS {identifier(alias)}" for alias, src in col_aliases]
     return conn.execute(f"SELECT {', '.join(selects)} FROM {from_sql}{where_sql}", params).fetchdf()
 
 
 def check_northbound_quarterly_invariants(
     target_conn: duckdb.DuckDBPyConnection, target_table: str = "flow.equity_northbound_holding_1d",
 ) -> tuple[list[str], dict[str, Any]]:
-    """Enforce Section 7 northbound post-2024-08-17 quarter-end and ``pub_date > trade_date`` invariants."""
+    """Enforce Section 7 northbound post-2024-08-17 quarter-end, ``pub_date > trade_date``, and A-share calendar invariants."""
     q_tbl, cols, d = _sql_ref(target_table), _table_col_types(target_conn, target_table), 'CAST("trade_date" AS DATE)'
     if "pub_date" not in cols:
         return ["northbound_missing_pub_date_column"], {"missing_pub_date_column": True}
@@ -370,8 +378,44 @@ def check_northbound_quarterly_invariants(
     freq_pred = f"({d} > DATE '{NORTHBOUND_QUARTERLY_CUTOFF}' OR \"disclosure_freq\" = 'quarterly')" if "disclosure_freq" in cols else f"({d} > DATE '{NORTHBOUND_QUARTERLY_CUTOFF}')"
     bad_pub = int(target_conn.execute(f"SELECT COUNT(*) FROM {q_tbl} WHERE {freq_pred} AND (\"pub_date\" IS NULL OR CAST(\"pub_date\" AS DATE) <= {d})").fetchone()[0])
     bad_freq = int(target_conn.execute(f"SELECT COUNT(*) FROM {q_tbl} WHERE {d} > DATE '{NORTHBOUND_QUARTERLY_CUTOFF}' AND (\"disclosure_freq\" IS NULL OR \"disclosure_freq\" != 'quarterly')").fetchone()[0]) if "disclosure_freq" in cols else 0
-    checks = (("northbound_non_quarter_end_after_20240817", non_qe), ("northbound_quarterly_pub_date_not_after_trade_date", bad_pub), ("northbound_post_cutoff_non_quarterly_freq", bad_freq))
-    return [c for c, n in checks if n > 0], {"non_quarter_end_after_20240817": non_qe, "quarterly_pub_date_le_trade_date": bad_pub, "post_cutoff_non_quarterly_freq": bad_freq}
+    checks: list[tuple[str, int]] = [
+        ("northbound_non_quarter_end_after_20240817", non_qe),
+        ("northbound_quarterly_pub_date_not_after_trade_date", bad_pub),
+        ("northbound_post_cutoff_non_quarterly_freq", bad_freq),
+    ]
+    metrics: dict[str, Any] = {
+        "non_quarter_end_after_20240817": non_qe,
+        "quarterly_pub_date_le_trade_date": bad_pub,
+        "post_cutoff_non_quarterly_freq": bad_freq,
+    }
+    cal_cols = _table_col_types(target_conn, "main.ref_trading_calendar")
+    if {"trade_date", "is_open"} <= set(cal_cols):
+        cal_id_pred = ' AND "calendar_id" = \'XSHG\'' if "calendar_id" in cal_cols else ""
+        row = target_conn.execute(
+            f'WITH _open_days AS ('
+            f' SELECT DISTINCT CAST("trade_date" AS DATE) AS d FROM "main"."ref_trading_calendar"'
+            f' WHERE "is_open" = TRUE AND "trade_date" IS NOT NULL{cal_id_pred}'
+            f'), _q_pairs AS ('
+            f' SELECT {d} AS td, CAST("pub_date" AS DATE) AS pd, COUNT(*) AS n FROM {q_tbl}'
+            f' WHERE {freq_pred} AND "pub_date" IS NOT NULL AND CAST("pub_date" AS DATE) > {d} GROUP BY 1, 2'
+            f') SELECT'
+            f' COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM _open_days o WHERE o.d = q.pd) THEN q.n ELSE 0 END), 0),'
+            f' COALESCE(SUM(CASE WHEN (SELECT COUNT(*) FROM _open_days o WHERE o.d > q.td AND o.d <= q.pd) < 5 THEN q.n ELSE 0 END), 0)'
+            f' FROM _q_pairs q'
+        ).fetchone()
+        bad_not_open, bad_lt5 = int(row[0]), int(row[1])
+        checks.extend((
+            ("northbound_quarterly_pub_date_not_a_share_open_day", bad_not_open),
+            ("northbound_quarterly_pub_date_fewer_than_5_open_days", bad_lt5),
+        ))
+        metrics.update({
+            "calendar_checked": True,
+            "quarterly_pub_date_not_a_share_open_day": bad_not_open,
+            "quarterly_pub_date_fewer_than_5_open_days": bad_lt5,
+        })
+    else:
+        metrics["calendar_checked"] = False
+    return [c for c, n in checks if n > 0], metrics
 
 
 def _check_dividend_i1(target_conn: duckdb.DuckDBPyConnection, target_table: str, overlap_start: str | None, overlap_end: str | None) -> tuple[list[str], dict[str, Any]]:
@@ -398,8 +442,9 @@ def _sample_factor_where(
     t_where: str, t_params: list[Any], l_where: str, l_params: list[Any],
 ) -> tuple[str, list[Any], str, list[Any]]:
     (d_t, d_l), (i_t, i_l) = date_pair, inst_pair
+    coalesce_inst = i_t in spec.coalesce_empty_key_columns
     all_dates = [r[0] for r in legacy_conn.execute(f"SELECT DISTINCT CAST({identifier(d_l)} AS DATE) AS d FROM {l_from}{l_where} ORDER BY d", l_params).fetchall() if r[0] is not None]
-    all_insts = [str(r[0]) for r in legacy_conn.execute(f"SELECT DISTINCT {_key_sql(i_l, None, l_types)} AS s FROM {l_from}{l_where} ORDER BY s", l_params).fetchall() if r[0] is not None]
+    all_insts = [str(r[0]) for r in legacy_conn.execute(f"SELECT DISTINCT {_key_sql(i_l, None, l_types, coalesce_empty=coalesce_inst)} AS s FROM {l_from}{l_where} ORDER BY s", l_params).fetchall() if r[0] is not None]
     n_d, n_i = min(spec.sample_dates or len(all_dates), len(all_dates)), min(spec.sample_instruments or len(all_insts), len(all_insts))
     picked_dates = list(dict.fromkeys(all_dates[int(idx)] for idx in np.linspace(0, len(all_dates) - 1, n_d))) if n_d else []
     picked_insts = all_insts[:n_i]
@@ -412,7 +457,7 @@ def _sample_factor_where(
             parts.append(f"CAST({identifier(d_col)} AS DATE) IN ({','.join('CAST(? AS DATE)' for _ in picked_dates)})")
             ps.extend(x.isoformat() if hasattr(x, "isoformat") else str(x) for x in picked_dates)
         if picked_insts:
-            parts.append(f"{_key_sql(i_col, None, types)} IN ({','.join('?' for _ in picked_insts)})")
+            parts.append(f"{_key_sql(i_col, None, types, coalesce_empty=coalesce_inst)} IN ({','.join('?' for _ in picked_insts)})")
             ps.extend(picked_insts)
         extra = f"({' OR '.join(parts)})"
         return (f"{base_w} AND {extra}" if base_w else f" WHERE {extra}"), [*base_p, *ps]
@@ -455,15 +500,17 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
             lifecycle_metrics["legacy_lifecycle_filtered"] = True
         else:
             lifecycle_metrics = {"legacy_lifecycle_filtered": False, "legacy_excluded_out_of_lifecycle_rows": 0}
+    coalesce_t = set(spec.coalesce_empty_key_columns)
+    coalesce_l = {p[1] for p in key_pairs if p[0] in coalesce_t}
     t_where, t_params = _where_sql(t_date, spec.overlap_start, spec.overlap_end, _domain_extras(spec.special_check, t_types, include_dividend_stage=True))
     l_where, l_params = _where_sql(l_date, spec.overlap_start, spec.overlap_end, l_extras)
-    t_total, t_distinct = _count_total_and_distinct(target_conn, t_from, [p[0] for p in key_pairs], t_date, t_types, t_where, t_params)
-    l_total, l_distinct = _count_total_and_distinct(legacy_conn, l_from, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params)
+    t_total, t_distinct = _count_total_and_distinct(target_conn, t_from, [p[0] for p in key_pairs], t_date, t_types, t_where, t_params, coalesce_cols=coalesce_t)
+    l_total, l_distinct = _count_total_and_distinct(legacy_conn, l_from, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params, coalesce_cols=coalesce_l)
     if l_unfiltered_total is not None:
         lifecycle_metrics["legacy_excluded_out_of_lifecycle_rows"] = l_unfiltered_total - l_total
     src_dups = sum(
         s_tot - s_dist
-        for s_tot, s_dist in (_count_total_and_distinct(legacy_conn, sf, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params) for sf in per_src_froms)
+        for s_tot, s_dist in (_count_total_and_distinct(legacy_conn, sf, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params, coalesce_cols=coalesce_l) for sf in per_src_froms)
     ) if spec.require_unique_keys and per_src_froms else 0
 
     run_nb = spec.special_check == "northbound_quarterly" or (spec.special_check is None and normalize_table_ref(spec.target_table)[1] == "equity_northbound_holding_1d")
@@ -486,8 +533,8 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
     key_names, t_key_set, l_key_set = [p[0] for p in key_pairs], {p[0] for p in key_pairs}, {p[1] for p in key_pairs}
 
     def _load_merge(pairs: Sequence[tuple[str, str]], tw: str, tp: list[Any], lw: str, lp: list[Any]) -> pd.DataFrame:
-        td = _fetch_frame(target_conn, t_from, [(p[0], p[0]) for p in pairs], t_key_set, t_date, t_types, tw, tp)
-        ld = _fetch_frame(legacy_conn, l_from, [(p[0], p[1]) for p in pairs], l_key_set, l_date, l_types, lw, lp)
+        td = _fetch_frame(target_conn, t_from, [(p[0], p[0]) for p in pairs], t_key_set, t_date, t_types, tw, tp, coalesce_cols=coalesce_t)
+        ld = _fetch_frame(legacy_conn, l_from, [(p[0], p[1]) for p in pairs], l_key_set, l_date, l_types, lw, lp, coalesce_cols=coalesce_l)
         for k in key_names:
             td[k], ld[k] = td[k].astype(object).map(_norm_key), ld[k].astype(object).map(_norm_key)
         td, ld = td.dropna(subset=key_names), ld.dropna(subset=key_names)
@@ -547,7 +594,7 @@ DEFAULT_RECONCILE_SPECS: tuple[ReconcileSpec, ...] = (
     ReconcileSpec("flow.equity_money_flow_1d", "main.money_flow_daily", "2016-01-04", "2026-09-30", _IK, value_columns=("change_pct", "net_amount_main", "net_pct_main", "net_amount_xl", "net_pct_xl", "net_amount_l", "net_pct_l", "net_amount_m", "net_pct_m", "net_amount_s", "net_pct_s"), min_recall=0.999, rtol=1e-5, atol=1e-4, min_within_tol_ratio=0.999),
     ReconcileSpec("flow.equity_margin_trading_1d", "main.margin_trading_daily", "2016-01-04", "2026-09-29", _IK, value_columns=("fin_value", "fin_buy_value", "fin_refund_value", "sec_value", "sec_sell_value", "sec_refund_value", "fin_sec_value"), min_recall=0.999, rtol=1e-5, atol=1e-2, min_within_tol_ratio=0.999),
     ReconcileSpec("flow.equity_northbound_holding_1d", "main.northbound_holding_daily", "2019-01-02", "2026-06-30", _IK, value_columns=("share_number", "share_ratio"), min_recall=0.995, rtol=1e-5, atol=1e-4, special_check="northbound_quarterly"),
-    ReconcileSpec("flow.event_billboard_daily", "main.billboard_events", "2016-01-04", "2026-09-30", (("trade_date", "date"), ("instrument_id", "stock_code"), "abnormal_code", "direction", "rank", "sales_depart_name"), value_columns=("buy_value", "sell_value", "total_value", "net_value", "amount"), min_recall=0.995, rtol=1e-5, atol=1e-2),
+    ReconcileSpec("flow.event_billboard_daily", "main.billboard_events", "2016-01-04", "2026-09-30", (("trade_date", "date"), ("instrument_id", "stock_code"), "abnormal_code", "direction", "rank", "sales_depart_name"), value_columns=("buy_value", "sell_value", "total_value", "net_value", "amount"), min_recall=0.995, rtol=1e-5, atol=1e-2, coalesce_empty_key_columns=("sales_depart_name",)),
     ReconcileSpec("corp.corporate_dividend_events", "main.dividend_events", "2016-01-01", "2026-06-30", (("instrument_id", "stock_code"), "report_date", "lifecycle_stage"), value_columns=(("cash_dividend_per_10", "bonus_ratio_rmb"), ("bonus_share_per_10", "dividend_ratio"), ("transfer_share_per_10", "transfer_ratio")), exact_columns=(("ex_dividend_date", "a_ex_dividend_date"),), min_recall=0.99, rtol=1e-4, atol=1e-6, special_check="dividend_i1", secondary_legacy_table="main.dividend_plan_lifecycle_events"),
     ReconcileSpec("corp.corporate_capital_change_events", "main.capital_change_events", "2016-01-01", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "change_date"), value_columns=("share_total", "share_non_trade", "share_limited", ("share_trade", "share_trade_total")), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
     ReconcileSpec("corp.corporate_unlock_events", "main.limited_share_unlock_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "shareholder_name", ("expected_unlock_date", "expected_unlimited_date")), value_columns=(("expected_num", "expected_unlimited_number"), ("actual_num", "actual_unlimited_number"), ("actual_ratio", "actual_unlimited_ratio")), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
