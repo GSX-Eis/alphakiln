@@ -504,6 +504,28 @@ def test_nere3572_c3_turnover_and_breadth_missing_sessions_vs_holidays():
     assert ratio_multi.iloc[8:12].isna().all()
 
 
+@pytest.fixture(scope="module")
+def _nere3572_c4_runner():
+    """Module-scoped lightweight runner for NERE-3572 C4 drawdown target-weight checks."""
+    from calendar_test_support import synthetic_calendar
+
+    cal = synthetic_calendar("2024-01-01", "2024-01-31")
+    runner = _runner(
+        {
+            "top_k": 1,
+            "score_source": "input_factor",
+            "cost_rate": 0.0,
+            "init_cash": 100_000.0,
+            "risk_overlay": {"drawdown_control": {"enabled": True}},
+        }
+    )
+    runner._trading_calendar = lambda: cal
+    try:
+        yield runner
+    finally:
+        runner.close()
+
+
 @pytest.mark.parametrize(
     ("day0_ret", "expected_exposures"),
     [
@@ -513,6 +535,7 @@ def test_nere3572_c3_turnover_and_breadth_missing_sessions_vs_holidays():
     ],
 )
 def test_nere3572_c4_drawdown_control_detects_day0_drop_and_preserves_i1_i6(
+    _nere3572_c4_runner,
     day0_ret: float,
     expected_exposures: list[float],
 ):
@@ -538,31 +561,16 @@ def test_nere3572_c4_drawdown_control_detects_day0_drop_and_preserves_i1_i6(
     assert [exp_mut[dates[0]], exp_mut[dates[1]]] == pytest.approx(expected_exposures[:2])
 
     # I6 exposure landing: _compute_target_weights lands scaled exposure cleanly on rebalance bars.
-    from calendar_test_support import synthetic_calendar
-
     dates4 = pd.bdate_range("2024-01-01", periods=4)
     exp4 = {dates4[1]: expected_exposures[0], dates4[2]: expected_exposures[1], dates4[3]: expected_exposures[2]}
-    runner = _runner(
-        {
-            "top_k": 1,
-            "score_source": "input_factor",
-            "cost_rate": 0.0,
-            "init_cash": 100_000.0,
-            "risk_overlay": {"drawdown_control": {"enabled": True}},
-        }
+    factors = pd.DataFrame({"A": [1.0, 1.0, 1.0, 1.0]}, index=dates4)
+    prices = pd.DataFrame({"A": [100.0, 100.0, 100.0, 100.0]}, index=dates4)
+    target_vals = _nere3572_c4_runner._compute_target_weights(
+        factors, prices, {}, list(dates4[1:]), exposure_by_date=exp4
     )
-    runner._trading_calendar = lambda: synthetic_calendar("2024-01-01", "2024-01-31")
-    try:
-        factors = pd.DataFrame({"A": [1.0, 1.0, 1.0, 1.0]}, index=dates4)
-        prices = pd.DataFrame({"A": [100.0, 100.0, 100.0, 100.0]}, index=dates4)
-        target_vals = runner._compute_target_weights(
-            factors, prices, {}, list(dates4[1:]), exposure_by_date=exp4
-        )
-        assert list(target_vals.loc[dates4[1:], "A"]) == pytest.approx(
-            [100_000.0 * e for e in expected_exposures]
-        )
-    finally:
-        runner.close()
+    assert list(target_vals.loc[dates4[1:], "A"]) == pytest.approx(
+        [100_000.0 * e for e in expected_exposures]
+    )
 
 
 @pytest.mark.parametrize(
@@ -766,6 +774,7 @@ def test_nere3572_p1_2_turnover_preserves_rows_when_all_unpaused_money_is_missin
     assert len(votes) == 1 and votes[0].index.equals(cal.sessions()) and not bool(votes[0].any())
 
 
+@pytest.mark.slow
 def test_nere3572_p1_3_drawdown_overlay_exit_lands_in_fills_and_holdings():
     """NERE-3572 R1 P1-3 (M3/I6): Real two-pass backtest lands drawdown exit in fills, holdings, and cash."""
     from calendar_test_support import synthetic_calendar
@@ -800,3 +809,119 @@ def test_nere3572_p1_3_drawdown_overlay_exit_lands_in_fills_and_holdings():
         assert pf.cash().iloc[-1] == pytest.approx(75_000.0)
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("case", ["codex_multiday_gap", "opus_cny_holiday_gap"])
+def test_nere3582_b1_intraday_turnover_omitted_rows_match_nan(case: str):
+    """NERE-3582 B1 (H3/I2/I4): Intraday pool_turnover_ratio pads missing calendar bars identically to NaN."""
+    from types import SimpleNamespace
+    from utils.session_calendar import SessionCalendar
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from factor_synthesis.vectorbt_adapter.equity_runner import risk_overlay as ro
+
+    if case == "codex_multiday_gap":
+        cal = SessionCalendar("XSHG", "2024-02-01", "2024-02-06")
+        grid = cal.bar_grid("5m")
+        bars = grid.assign(instrument_id="A", paused=0, close=10.0, money=100.0)
+        bars.loc[bars.index[48:143], "money"] = np.nan
+        bars.loc[bars.index[143], "money"] = 1.0
+        reb = pd.DatetimeIndex(grid["timestamp_utc"])[-1]
+    else:
+        cal = SessionCalendar("XSHG", "2024-02-01", "2024-02-19")
+        grid = cal.bar_grid("5m")
+        first = grid.groupby("session_id", sort=True).head(1).iloc[:7]
+        bars = first.iloc[:6].assign(
+            instrument_id="A",
+            paused=0,
+            close=10.0,
+            money=[100.0, 100.0, 100.0, 100.0, np.nan, 1.0],
+        )
+        reb = pd.Timestamp(first["timestamp_utc"].iloc[-1])
+
+    prices = pd.DataFrame({"A": 100.0}, index=pd.DatetimeIndex(grid["timestamp_utc"]))
+    signals = {k: {"enabled": False} for k in ("limit_down", "breadth", "spread")}
+    signals["turnover_collapse"] = {"enabled": True, "short_window": 1, "long_window": 5}
+    risk = ro.parse_overlay_config(
+        {
+            "risk_overlay": {
+                "crisis_guard": {
+                    "enabled": True,
+                    "min_triggers": 1,
+                    "hard_exit_triggers": 1,
+                    "cooldown_days": 0,
+                    "signals": signals,
+                }
+            }
+        }
+    )["risk_overlay"]
+
+    omitted = bars.dropna(subset=["money"]).reset_index(drop=True)
+    ratios = []
+    exposures = []
+    for rows in (omitted, bars):
+        feed = SimpleNamespace(read_execution_bars=lambda *a, _r=rows, **k: _r)
+        slot = SimpleNamespace(calendar=cal, bar_feed=feed, market_db_profile=None)
+        provider = SlotDataProvider(slot=slot, frequency="5m")
+        ratios.append(provider.pool_turnover_ratio(["A"], 1, 5, None, None))
+        exposures.append(
+            ro.compute_exposure_by_date(
+                pd.Series(0.0, index=prices.index),
+                [reb],
+                prices,
+                ["A"],
+                risk,
+                slot_provider=provider,
+            )
+        )
+
+    assert ratios[0] is not None and ratios[1] is not None
+    pd.testing.assert_series_equal(ratios[0], ratios[1], check_exact=False, rtol=1e-12, atol=1e-12)
+    assert exposures[0] == exposures[1] == {reb: 1.0}
+
+
+def test_nere3582_b1_intraday_turnover_holiday_continuity_zero_and_i1_prefix():
+    """NERE-3582 B1 (H3/I1/I2/I4): Holidays stay unpadded, real 0.0 stays valid, and prefixes stay invariant."""
+    from types import SimpleNamespace
+    from utils.session_calendar import SessionCalendar
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    # I2 holiday non-padding: 2024-02-09..2024-02-18 CNY holiday must not inject NaN bars between 02-08 and 02-19.
+    cal = SessionCalendar("XSHG", "2024-02-08", "2024-02-19")
+    grid = cal.bar_grid("5m")
+    bars = grid.assign(instrument_id="A", paused=0, close=10.0, money=100.0)
+    reopen_pos = int((bars["session_id"] == "2024-02-19").to_numpy().argmax())
+    bars.loc[bars.index[reopen_pos], "money"] = 1.0
+    reopen_ts = pd.Timestamp(bars.loc[bars.index[reopen_pos], "timestamp_utc"])
+
+    def _ratio_for(rows: pd.DataFrame) -> pd.Series:
+        feed = SimpleNamespace(read_execution_bars=lambda *a, **k: rows)
+        slot = SimpleNamespace(calendar=cal, bar_feed=feed, market_db_profile=None)
+        out = SlotDataProvider(slot=slot, frequency="5m").pool_turnover_ratio(["A"], 1, 5, None, None)
+        assert out is not None
+        return out
+
+    ratio_full = _ratio_for(bars)
+    expected_reopen = 1.0 / ((4.0 * 100.0 + 1.0) / 5.0)
+    assert float(ratio_full.loc[reopen_ts]) == pytest.approx(expected_reopen, rel=1e-12)
+
+    # Real 0.0 unpaused turnover remains finite 0.0, unlike omitted/missing bars which produce NaN.
+    day0_bars = bars.iloc[:6].copy()
+    day0_zero = day0_bars.copy()
+    day0_zero.loc[day0_zero.index[4], "money"] = 0.0
+    ratio_zero = _ratio_for(day0_zero)
+    ts4 = pd.Timestamp(day0_zero.loc[day0_zero.index[4], "timestamp_utc"])
+    assert float(ratio_zero.loc[ts4]) == pytest.approx(0.0, abs=1e-15)
+
+    day0_missing = day0_bars.drop(index=day0_bars.index[4]).reset_index(drop=True)
+    ratio_missing = _ratio_for(day0_missing)
+    assert pd.isna(ratio_missing.loc[ts4])
+
+    # I1 prefix invariance: truncating or mutating bars after T1 never changes ratio at t <= T1.
+    t1_idx = reopen_pos
+    t1_ts = reopen_ts
+    ratio_trunc = _ratio_for(bars.iloc[: t1_idx + 1].copy())
+    bars_mut = bars.copy()
+    bars_mut.loc[bars_mut.index[t1_idx + 1 :], "money"] = 1e9
+    ratio_mut = _ratio_for(bars_mut)
+    pd.testing.assert_series_equal(ratio_full.loc[:t1_ts], ratio_trunc.loc[:t1_ts], check_exact=False, rtol=1e-12, atol=1e-12)
+    pd.testing.assert_series_equal(ratio_full.loc[:t1_ts], ratio_mut.loc[:t1_ts], check_exact=False, rtol=1e-12, atol=1e-12)
