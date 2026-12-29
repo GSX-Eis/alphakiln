@@ -172,3 +172,210 @@ def test_qlib_lgb_wrapper_emits_no_deprecation_warning_and_matches_oracle(monkey
     assert bool(ref_dep) is expects_eval_xy
     assert info["best_iteration"] == (getattr(ref_model, "best_iteration_", 0) or ref_model.n_estimators)
     np.testing.assert_allclose(preds, ref_model.predict(X_va.values), atol=1e-10)
+
+
+@pytest.mark.parametrize("scale", [0.25, 3.7, 10.0])
+@pytest.mark.parametrize(
+    "entry_mode",
+    ["direct_global", "lgb_sharpe_ungrouped", "lgb_topk_grouped"],
+)
+def test_sharpe_surrogate_weight_scale_invariance(scale: float, entry_mode: str) -> None:
+    """NERE-3571 (C1/C2): positive weight scaling scales grad & hess equally so Newton step is invariant."""
+    if entry_mode == "lgb_topk_grouped":
+        preds = np.array([-0.2, 0.4, 0.1, 0.8, -0.5, 0.3, -0.1, 0.6, 0.2, -0.4], dtype=float)
+        labels = np.array([0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.5, -0.4, 0.3, 0.0], dtype=float)
+        groups = np.array([5, 5])
+    else:
+        preds = np.array([-0.2, 0.4, 0.1, 0.8], dtype=float)
+        labels = np.array([0.2, -0.1, 0.4, -0.3], dtype=float)
+        groups = None
+
+    n = len(preds)
+    w1 = np.ones(n, dtype=float)
+    ws = np.full(n, scale, dtype=float)
+    x = np.arange(n * 2, dtype=float).reshape(n, 2)
+    ds_params = {"verbose": -1, "min_data_in_bin": 1}
+
+    if entry_mode == "direct_global":
+        g1, h1 = QlibCustomObjectives._global_sharpe_loss(preds, labels, w1)
+        g2, h2 = QlibCustomObjectives._global_sharpe_loss(preds, labels, ws)
+        effective_scale = scale
+    elif entry_mode == "lgb_sharpe_ungrouped":
+        obj = QlibCustomObjectives.get_lgb_objective("sharpe_surrogate")
+        ds1 = lgb.Dataset(x, label=labels, weight=w1, params=ds_params).construct()
+        ds2 = lgb.Dataset(x, label=labels, weight=ws, params=ds_params).construct()
+        g1, h1 = obj(preds, ds1)
+        g2, h2 = obj(preds, ds2)
+        effective_scale = float(ds2.get_weight()[0])
+    else:
+        obj = QlibCustomObjectives.get_lgb_objective("topk_sharpe")
+        ds1 = lgb.Dataset(x, label=labels, weight=w1, group=groups, params=ds_params).construct()
+        ds2 = lgb.Dataset(x, label=labels, weight=ws, group=groups, params=ds_params).construct()
+        g1, h1 = obj(preds, ds1)
+        g2, h2 = obj(preds, ds2)
+        effective_scale = float(ds2.get_weight()[0])
+
+    assert np.isfinite(g1).all() and np.isfinite(h1).all() and (h1 > 0).all()
+    assert np.isfinite(g2).all() and np.isfinite(h2).all() and (h2 > 0).all()
+    np.testing.assert_allclose(g2, g1 * effective_scale, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(h2, h1 * effective_scale, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(-g1 / h1, -g2 / h2, rtol=1e-12, atol=0.0)
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test_topk_sharpe_mixed_group_weight_scale(constant: bool) -> None:
+    """NERE-3571 (P1 #1): mixed Sharpe + Pearson fallback groups preserve weight-scale invariance."""
+    p = np.array([-0.2, 0.4, 0.1, 0.8, -0.5, 0.3, -0.1, 0.6, 0.2])
+    if constant:
+        p = np.zeros_like(p)
+    y = np.array([0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.5, -0.4, 0.3])
+    w = np.array([1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 4.0])
+    x = np.arange(18.0).reshape(9, 2)
+    obj = QlibCustomObjectives.get_lgb_objective("topk_sharpe")
+
+    def call(weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ds = lgb.Dataset(
+            x,
+            label=y,
+            weight=weight,
+            group=[5, 4],
+            params={"verbosity": -1, "num_threads": 1, "min_data_in_bin": 1},
+        ).construct()
+        return obj(p, ds)
+
+    g1, h1 = call(w)
+    g10, h10 = call(10.0 * w)
+    np.testing.assert_allclose(-g10.sum() / h10.sum(), -g1.sum() / h1.sum(), rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(g10, 10.0 * g1, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(h10, 10.0 * h1, rtol=1e-12, atol=0.0)
+    np.testing.assert_array_equal(g1[w == 0.0], 0.0)
+    np.testing.assert_array_equal(h1[w == 0.0], 0.0)
+    np.testing.assert_array_equal(g10[w == 0.0], 0.0)
+    np.testing.assert_array_equal(h10[w == 0.0], 0.0)
+
+
+@pytest.mark.parametrize(
+    "case_id,preds,labels,weights,groups",
+    [
+        (
+            "C3_global_zero_weight",
+            np.array([-0.2, 0.4, 0.1, 0.8]),
+            np.array([0.2, -0.1, 0.4, -0.3]),
+            np.array([0.0, 1.0, 1.0, 1.0]),
+            None,
+        ),
+        (
+            "C3_single_sample_zero_weight",
+            np.array([0.5]),
+            np.array([0.1]),
+            np.array([0.0]),
+            None,
+        ),
+        (
+            "C4_global_all_zero",
+            np.array([-0.2, 0.4, 0.1, 0.8]),
+            np.array([0.2, -0.1, 0.4, -0.3]),
+            np.zeros(4),
+            None,
+        ),
+        (
+            "C3_grouped_mixed_sharpe_and_degenerate_pearson",
+            np.array([-0.2, 0.4, 0.1, 0.8, -0.5, 0.5, 0.5, 0.5, 0.5]),
+            np.array([0.2, -0.1, 0.4, -0.3, 0.1, 0.1, -0.2, 0.3, 0.0]),
+            np.array([0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]),
+            np.array([5, 4]),
+        ),
+        (
+            "C4_grouped_all_zero_with_small_fallback",
+            np.array([-0.2, 0.4, 0.1, 0.8, -0.5, 0.1, 0.2, 0.3]),
+            np.array([0.2, -0.1, 0.4, -0.3, 0.1, 0.3, -0.1, 0.2]),
+            np.zeros(8),
+            np.array([5, 3]),
+        ),
+    ],
+)
+def test_sharpe_surrogate_zero_weight_contracts(
+    case_id: str,
+    preds: np.ndarray,
+    labels: np.ndarray,
+    weights: np.ndarray,
+    groups: np.ndarray | None,
+) -> None:
+    """NERE-3571 (C3/C4): zero-weight samples emit zero grad & hess across global, n=1, and grouped paths."""
+    x = np.arange(len(preds) * 2, dtype=float).reshape(len(preds), 2)
+    ds = lgb.Dataset(
+        x, label=labels, weight=weights, group=groups,
+        params={"verbose": -1, "min_data_in_bin": 1},
+    ).construct()
+    g, h = QlibCustomObjectives.sharpe_surrogate_loss(preds, ds)
+
+    assert np.isfinite(g).all() and np.isfinite(h).all(), case_id
+    zero_mask = weights == 0.0
+    pos_mask = weights > 0.0
+    if zero_mask.any():
+        np.testing.assert_array_equal(g[zero_mask], 0.0)
+        np.testing.assert_array_equal(h[zero_mask], 0.0)
+    if pos_mask.any():
+        assert (h[pos_mask] > 0.0).all(), case_id
+
+
+@pytest.mark.parametrize(
+    "case_id,preds,labels,groups",
+    [
+        ("C5_global_n4", np.array([-0.2, 0.4, 0.1, 0.8]), np.array([0.2, -0.1, 0.4, -0.3]), None),
+        ("C5_global_n1", np.array([0.3]), np.array([-0.1]), None),
+        (
+            "C5_grouped_sharpe_and_pearson",
+            np.array([-0.2, 0.4, 0.1, 0.8, -0.5, 0.3, -0.1, 0.6, 0.2]),
+            np.array([0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.5, -0.4, 0.3]),
+            np.array([5, 4]),
+        ),
+        (
+            "C5_grouped_constant_pearson",
+            np.zeros(9),
+            np.array([0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.5, -0.4, 0.3]),
+            np.array([5, 4]),
+        ),
+    ],
+)
+def test_sharpe_surrogate_none_vs_unit_weights_parity(
+    case_id: str,
+    preds: np.ndarray,
+    labels: np.ndarray,
+    groups: np.ndarray | None,
+) -> None:
+    """NERE-3571 (C5): direct kernel weights=None and weights=np.ones(n) match pointwise."""
+    weights = np.ones(len(preds), dtype=float)
+    if groups is None:
+        loss = QlibCustomObjectives._global_sharpe_loss
+        args = (preds, labels)
+    else:
+        loss = QlibCustomObjectives._cross_sectional_sharpe_loss
+        args = (preds, labels, groups)
+    for unweighted, unit_weighted in zip(loss(*args, None), loss(*args, weights)):
+        np.testing.assert_array_equal(unweighted, unit_weighted, err_msg=case_id)
+
+
+def test_sharpe_and_pearson_weight_validation_and_degenerate_fallback() -> None:
+    """NERE-3571: n=1 positive weight unit, invalid weight rejection, and degenerate Pearson zero-weight hess."""
+    # n=1 positive weight preserves weight unit and rejects negative weight
+    g1, h1 = QlibCustomObjectives._global_sharpe_loss(np.array([0.2]), np.array([0.1]), np.array([1.0]))
+    g10, h10 = QlibCustomObjectives._global_sharpe_loss(np.array([0.2]), np.array([0.1]), np.array([10.0]))
+    np.testing.assert_array_equal(g1, np.array([0.0]))
+    np.testing.assert_array_equal(h1, np.array([1.0]))
+    np.testing.assert_array_equal(g10, np.array([0.0]))
+    np.testing.assert_array_equal(h10, np.array([10.0]))
+    with pytest.raises(ValueError, match="weights must be a finite nonnegative vector"):
+        QlibCustomObjectives._global_sharpe_loss(np.array([0.2]), np.array([0.1]), np.array([-1.0]))
+
+    # Degenerate constant preds in _global_pearson_loss zero out zero-weight hess without breaking contracts
+    p_const = np.full(4, 0.5)
+    y = np.array([0.1, -0.2, 0.3, 0.0])
+    gp, hp = QlibCustomObjectives._global_pearson_loss(p_const, y, np.array([0.0, 1.0, 1.0, 1.0]))
+    np.testing.assert_array_equal(gp, np.zeros(4))
+    np.testing.assert_array_equal(hp, np.array([0.0, 1.0, 1.0, 1.0]))
+
+    with pytest.raises(ValueError, match="positive total weight"):
+        QlibCustomObjectives._global_pearson_loss(p_const, y, np.zeros(4))
+    with pytest.raises(ValueError, match="positive total weight"):
+        QlibCustomObjectives._global_pearson_loss(p_const, y, np.array([-1.0, 1.0, 1.0, 1.0]))
