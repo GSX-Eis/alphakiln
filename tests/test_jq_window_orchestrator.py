@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler
 import json
+import os
 from pathlib import Path
 import socket
 import socketserver
@@ -1011,8 +1012,12 @@ def _unix_clash_stub(
             self.end_headers()
             self.wfile.write(body)
 
-    with tempfile.TemporaryDirectory(prefix="ak_ux_") as td:
-        sock_path = Path(td) / "c.sock"
+    base_dir = next(
+        (d for d in (tempfile.gettempdir(), "/tmp", "/var/tmp") if d and len(os.fsencode(d)) <= 72 and os.path.isdir(d) and os.access(d, os.W_OK)),
+        None,
+    )
+    with tempfile.TemporaryDirectory(prefix="ak_", dir=base_dir) as td:
+        sock_path = Path(td) / "s"
         server = socketserver.UnixStreamServer(str(sock_path), _Handler)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
@@ -1119,3 +1124,34 @@ def test_nere3676_c5_missing_af_unix_fails_closed(monkeypatch: pytest.MonkeyPatc
     assert isinstance(res, EgressCheckResult)
     assert res.ok is False
     assert "AF_UNIX" in res.detail
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not supported on this platform")
+@pytest.mark.parametrize("bad_const", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "neg_inf"])
+def test_nere3676_r1_p1_1_unix_clash_rejects_nonstandard_json_constant(bad_const: float) -> None:
+    """NERE-3676 Gate 1 R1 P1-1: Unix controller rejects non-standard JSON constants (NaN/Infinity/-Infinity) fail-closed."""
+    routes: dict[str, tuple[int, Any] | str] = {
+        "/configs": (200, {"mode": "rule"}),
+        "/connections": (200, {"connections": [], "downloadTotal": bad_const}),
+        "/rules": (200, {"rules": [{"type": "DOMAIN-SUFFIX", "payload": "joinquant.com", "proxy": "DIRECT"}]}),
+    }
+    with _unix_clash_stub(routes) as (sock_path, recorded):
+        result = make_clash_direct_egress_check(f"unix://{sock_path}")()
+    assert result.ok is False
+    assert [path for path, _ in recorded] == ["/configs", "/connections"]
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not supported on this platform")
+def test_nere3676_r1_p1_2_unix_clash_stub_with_long_temp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3676 Gate 1 R1 P1-2: AF_UNIX stub succeeds and cleans up even under a >104-byte tempfile.tempdir."""
+    long_root = tmp_path / ("x" * 110)
+    long_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(long_root))
+    routes: dict[str, tuple[int, Any] | str] = {
+        "/configs": (200, {"mode": "direct"}),
+        "/connections": (200, {"connections": []}),
+    }
+    with _unix_clash_stub(routes) as (sock_path, _):
+        assert make_clash_direct_egress_check(f"unix://{sock_path}")().ok is True
+        created_dir = sock_path.parent
+    assert not created_dir.exists()

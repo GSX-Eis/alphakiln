@@ -71,9 +71,17 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _loads_strict_json(raw: bytes) -> Any:
+    return json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+
+
 def _fetch_json(url: str, headers: dict[str, str], timeout_s: float) -> Any:
     with urllib.request.urlopen(urllib.request.Request(url, headers=headers, method="GET"), timeout=timeout_s) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return _loads_strict_json(resp.read())
 
 
 def _fetch_json_unix(socket_path: str, path: str, headers: dict[str, str], timeout_s: float) -> Any:
@@ -86,7 +94,7 @@ def _fetch_json_unix(socket_path: str, path: str, headers: dict[str, str], timeo
         body = resp.read()
         if resp.status != 200:
             raise OSError(f"HTTP {resp.status} from Clash unix controller for {path}")
-        return json.loads(body.decode("utf-8"))
+        return _loads_strict_json(body)
     finally:
         conn.close()
 
