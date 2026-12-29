@@ -24,6 +24,7 @@ from utils.contracts.execution_record import (
 )
 from utils.contracts.execution_rules import funding_settlement_hour_matches
 from utils.session_calendar import CalendarCoverageError, SessionCalendar
+from utils.slots.contracts import to_decimal
 
 def _build_mark_bar_index(by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]], snap_dir: Path, *, cal: SessionCalendar, view: str) -> tuple[dict[tuple[str, str], _BarRow], dict[str, list[_BarRow]]]:
     if not (entries := by_role.get(SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, ())):
@@ -521,7 +522,7 @@ def _check_mark_liquidations(
         v_key = _venue_of(inst)
         if v_key in wallet:
             wallet[v_key] += realized - fv
-        nq = batch_check.position_after(inst, old_q, dq) if batch_check is not None else old_q + dq
+        nq = batch_check.position_after(inst, old_q, dq) if batch_check is not None else float(to_decimal(old_q) + to_decimal(dq))
         imr = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True) if (margin_mode == "isolated" and isinstance(margin_rates, Mapping) and inst in margin_rates) else 0.0
         if abs(nq) <= qty_eps:
             qty.pop(inst, None); avg_e.pop(inst, None); iso_m.pop(inst, None); exposure.pop(inst, None)
@@ -537,7 +538,7 @@ def _check_mark_liquidations(
                 iso_m[inst] = iso_m.get(inst, 0.0) + abs(dq) * px * mult * imr
         else:
             if margin_mode == "isolated":
-                iso_m[inst] = iso_m.get(inst, 0.0) * (abs(nq) / abs(old_q))
+                iso_m[inst] = iso_m.get(inst, 0.0) * abs(nq) / abs(old_q)
             qty[inst] = nq
 
     def _risk_close(inst: str) -> float | None:

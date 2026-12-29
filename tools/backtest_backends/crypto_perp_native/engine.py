@@ -578,6 +578,7 @@ class _CryptoPerpSimulation:
     ) -> tuple[str, float, float]:
         p, m, iso = self._pos[cid], self._meta[cid], self._cfg.margin_mode == "isolated"
         v, mult, old_q, new_q = m["venue"], m["mult"], p.qty, p.qty + delta
+        wallet_before = self._wallet[v]
         pre_iso_margin = p.iso_margin
         cq = Decimal("0") if (old_q == 0 or old_q * delta > 0) else min(abs(old_q), abs(delta))
         realized = (1.0 if old_q > 0 else -1.0) * float(cq) * (px - p.avg_entry) * mult if cq > 0 else 0.0
@@ -611,7 +612,6 @@ class _CryptoPerpSimulation:
         lf = 0.0
         if liq:
             lf = abs(float(delta)) * px * mult * self._cfg.liquidation_fee_rate
-            self._wallet[v] -= lf
             self._cf_seq += 1
             self._diag["liquidation_count"] += 1
             self._cf_rows.append({
@@ -619,16 +619,17 @@ class _CryptoPerpSimulation:
                 "session_date": s_str, "instrument_id": cid, "venue": v, "kind": "liquidation",
                 "amount": -lf, "currency": self._base_ccy, "fx_rate_to_base": 1.0,
             })
-            if iso:
-                shortfall = -math.fsum((pre_iso_margin, realized, -fv, -lf))
-                if shortfall > ISOLATED_INSURANCE_SHORTFALL_EPS:
-                    self._wallet[v] += shortfall
-                    self._cf_seq += 1
-                    self._cf_rows.append({
-                        "cashflow_id": f"cf-ins-{self._cf_seq:06d}", "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"),
-                        "session_date": s_str, "instrument_id": cid, "venue": v, "kind": "insurance_fund",
-                        "amount": shortfall, "currency": self._base_ccy, "fx_rate_to_base": 1.0,
-                    })
+            shortfall = -math.fsum((pre_iso_margin, realized, -fv, -lf)) if iso else 0.0
+            if iso and shortfall > ISOLATED_INSURANCE_SHORTFALL_EPS:
+                self._wallet[v] = math.fsum((wallet_before, realized, -fv, -lf, shortfall))
+                self._cf_seq += 1
+                self._cf_rows.append({
+                    "cashflow_id": f"cf-ins-{self._cf_seq:06d}", "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"),
+                    "session_date": s_str, "instrument_id": cid, "venue": v, "kind": "insurance_fund",
+                    "amount": shortfall, "currency": self._base_ccy, "fx_rate_to_base": 1.0,
+                })
+            else:
+                self._wallet[v] = math.fsum((wallet_before, realized, -fv, -lf))
         return fid, fv, lf
 
     def _eval_open_margin(
@@ -979,7 +980,7 @@ class _CryptoPerpSimulation:
     def _run_liquidations(self, cur_s: str, ts_ns: int, active: set[str], f_cids: set[str], f_venues: set[str]) -> tuple[set[str], list[LiquidationEvent]]:
         liq_now, liq_evs = set(), []
         if self._cfg.margin_mode == "isolated":
-            liq_venues: set[str] = set()
+            liq_scale: dict[str, float] = {}
             for cid in self._cids:
                 p, m = self._pos[cid], self._meta[cid]
                 if p.qty == 0 or (cid not in active and cid not in f_cids):
@@ -989,10 +990,14 @@ class _CryptoPerpSimulation:
                     continue
                 adv, close = prices
                 if p.iso_margin + float(p.qty) * (adv - p.avg_entry) * m["mult"] < abs(float(p.qty)) * adv * m["mult"] * m["mmr"]:
+                    v = m["venue"]
+                    cf_start, w_pre = len(self._cf_rows), abs(self._wallet[v])
                     self._liquidate_instrument(cid, close, cur_s, ts_ns, liq_now, liq_evs)
-                    liq_venues.add(m["venue"])
-            for v in sorted(liq_venues):
-                if self._wallet[v] <= _BANKRUPT_EPS and not any(self._pos[c].qty != 0 for c in self._cids if self._meta[c]["venue"] == v):
+                    cf_max = max((abs(float(r["amount"])) for r in self._cf_rows[cf_start:]), default=0.0)
+                    liq_scale[v] = max(liq_scale.get(v, 0.0), abs(self._init_venue_caps[v]), w_pre, cf_max, 1.0)
+            for v in sorted(liq_scale):
+                bankrupt_tol = max(_BANKRUPT_EPS, 4.0 * math.ulp(liq_scale[v]))
+                if self._wallet[v] <= bankrupt_tol and not any(self._pos[c].qty != 0 for c in self._cids if self._meta[c]["venue"] == v):
                     self._bankrupted.add(v)
         else:
             for v in self._venues:
