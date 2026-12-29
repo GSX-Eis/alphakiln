@@ -353,3 +353,96 @@ def test_aggregate_i7_adjustment_scale_invariance(scale):
     assert scaled_out['money'] == pytest.approx(base_out['money'], rel=1e-12)
     assert bool(scaled_out['is_complete']) is True
     assert pd.isna(bad_out['volume']) and bool(bad_out['is_complete']) is False
+
+
+@pytest.mark.parametrize(
+    ('raw_volumes', 'expect_valid_bucket', 'expected_status', 'expected_actual', 'expected_incomplete'),
+    [
+        # Gate 1 R1 P1 (NERE-3613): missing/non-finite volume in one bucket leaves a grid gap
+        # while persisting valid buckets under the NOT NULL volume table contract.
+        ([2., None, 2., 2., 2., 2.], True, 'partial', 1, 15),
+        ([2., float('nan'), 2., 2., 2., 2.], True, 'partial', 1, 15),
+        ([2., float('inf'), 2., 2., 2., 2.], True, 'partial', 1, 15),
+        ([2., None, 2.], False, 'missing_session', 0, 0),
+    ],
+    ids=[
+        'r1_null_volume_keeps_valid_bucket',
+        'r1_nan_volume_keeps_valid_bucket',
+        'r1_inf_volume_keeps_valid_bucket',
+        'r1_all_corrupt_records_missing_session',
+    ],
+)
+def test_build_bars_keeps_valid_bucket_when_raw_volume_is_missing(
+    raw_volumes, expect_valid_bucket, expected_status, expected_actual, expected_incomplete,
+):
+    from utils.bars.quality import BarDataQualityWarning
+
+    day = '2026-01-06'
+    bars, meta, _ = sample(days=(day,))
+    incoming = bars.iloc[:len(raw_volumes)].assign(volume=raw_volumes)
+
+    class RawReader(BarSource):
+        def read_catalog_bars(self, *args, **kwargs):
+            return incoming.copy()
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        declare_equity_bars(conn)
+        import_market_bars(conn, bars, meta)
+        built = build_bars(conn, source='5min', targets=['15min'],
+                           instruments=meta.instrument_id.tolist(), start=day, end=day,
+                           reader=RawReader(conn))
+        assert built['rebuilt_sessions'] == 1
+        complete = conn.execute('SELECT timestamp_utc, volume FROM market_bars_15min '
+                                'WHERE is_complete').fetchall()
+        expected_rows = [(bars.timestamp_utc.iloc[3], 6.0)] if expect_valid_bucket else []
+        assert complete == expected_rows
+        assert conn.execute('SELECT count(*) FROM market_bars_15min').fetchone()[0] == len(expected_rows)
+        quality_summary = conn.execute(
+            "SELECT n_expected_bars, n_actual_bars, status, incomplete_buckets "
+            "FROM bar_quality WHERE frequency='15min' AND session_id=?", [day],
+        ).fetchone()
+        assert quality_summary == (16, expected_actual, expected_status, expected_incomplete)
+        if expect_valid_bucket:
+            with pytest.warns(BarDataQualityWarning):
+                read_back = BarSource(conn).read(meta.instrument_id.tolist(), '15min', day, day, 'ETH')
+            assert len(read_back) == 1 and read_back.volume.iloc[0] == pytest.approx(6.0)
+
+
+@pytest.mark.parametrize(
+    ('corrupt_value', 'expected_vol_diff'),
+    [
+        (None, None),
+        (float('nan'), None),
+        (float('inf'), None),
+        (2.0, 6.0),
+    ],
+    ids=['null_volume', 'nan_volume', 'inf_volume', 'finite_control'],
+)
+def test_build_bars_check_only_does_not_mask_nonfinite_volume(corrupt_value, expected_vol_diff):
+    day = '2026-01-06'
+    bars, meta, _ = sample(days=(day,))
+    incoming = bars.iloc[:6].assign(volume=[2., corrupt_value, 2., 2., 2., 2.])
+    native_15m = pd.DataFrame(dict(
+        instrument_id=['000001.XSHG'], timestamp_utc=[bars.timestamp_utc.iloc[3]], frequency=['15min'],
+        open=[103.], high=[107.], low=[102.], close=[106.], volume=[6.], money=[60.], factor=[1.],
+        source=['synthetic'], data_version=['v1'],
+    ))
+
+    class RawReader(BarSource):
+        def read_catalog_bars(self, entry, *args, **kwargs):
+            if entry.frequency == '5min':
+                return incoming.copy()
+            return super().read_catalog_bars(entry, *args, **kwargs)
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        declare_equity_bars(conn)
+        import_market_bars(conn, bars, meta)
+        import_market_bars(conn, native_15m, meta)
+        report = build_bars(conn, source='5min', targets=['15min'],
+                            instruments=['000001.XSHG'], start=day, end=day,
+                            check_only=True, reader=RawReader(conn))
+        actual_diff = report['comparisons'][0]['volume_difference']
+        if expected_vol_diff is None:
+            assert actual_diff is None
+        else:
+            assert actual_diff == pytest.approx(expected_vol_diff)
