@@ -1,0 +1,444 @@
+"""Declarative specs, chunk planner, and standalone JoinQuant extractor for Tier 3A corp tables."""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Mapping, Sequence
+from datetime import date, datetime
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+try:
+    from data_pipeline.extractors.jq_window_orchestrator import ChunkSpec
+    from data_pipeline.loaders.cn_equity_gapfill_specs import DatasetTableSpec, register_table_spec
+except ImportError:  # Standalone remote execution without repository on PYTHONPATH
+    ChunkSpec = None  # type: ignore[assignment,misc]
+    DatasetTableSpec = None  # type: ignore[assignment,misc]
+    register_table_spec = None  # type: ignore[assignment]
+
+DEFAULT_PAGE_SIZE = 5000
+DEFAULT_SOURCE = "jq_finance"
+DEFAULT_DATA_VERSION = "v1"
+DEFAULT_END_DATE = "2026-12-14"
+MIN_VALID_PUB_DATE = date(1990, 1, 1)
+
+DIVIDEND_STAGES: tuple[tuple[str, str, str], ...] = (
+    ("board_plan", "board_plan_pub_date", "board_plan"),
+    ("shareholders_plan", "shareholders_plan_pub_date", "shareholders_approved"),
+    ("implementation", "implementation_pub_date", "implemented"),
+    ("cancel", "bonus_cancel_pub_date", "cancelled"),
+)
+_DIVIDEND_EXTRA_KEYS: dict[str, tuple[str, ...]] = {
+    "board_plan": ("board_plan_bonusnote",),
+    "shareholders_plan": ("board_plan_bonusnote", "shareholders_plan_bonusnote"),
+    "implementation": ("board_plan_bonusnote", "shareholders_plan_bonusnote", "implementation_bonusnote", "plan_progress"),
+    "cancel": ("board_plan_bonusnote", "shareholders_plan_bonusnote", "bonus_cancel_bonusnote"),
+}
+_PA_TYPES: dict[str, pa.DataType] = {"VARCHAR": pa.string(), "BIGINT": pa.int64(), "DATE": pa.date32(), "DOUBLE": pa.float64()}
+_ID_STR_COLS: frozenset[str] = frozenset({"change_reason_id", "limited_reason_id", "is_buy_back"})
+_COL_ALIASES: dict[str, tuple[str, ...]] = {
+    "share_trade": ("share_trade_total", "share_trade"),
+    "expected_unlock_date": ("expected_unlimited_date", "expected_unlock_date"),
+    "expected_num": ("expected_unlimited_number", "expected_num"),
+    "expected_ratio": ("expected_unlimited_ratio", "expected_ratio"),
+    "actual_unlock_date": ("actual_unlimited_date", "day", "actual_unlock_date"),
+    "actual_num": ("actual_unlimited_number", "actual_num"),
+    "actual_ratio": ("actual_unlimited_ratio", "actual_ratio"),
+    "actual_trade_num": ("actual_trade_number", "actual_trade_num"),
+}
+_STANDARD_SOURCES: dict[str, tuple[tuple[str, str | None], ...]] = {
+    "corp.corporate_capital_change_events": (("STK_CAPITAL_CHANGE", None),),
+    "corp.corporate_unlock_events": (("STK_LIMITED_SHARES_LIST", "list"), ("STK_LIMITED_SHARES_UNLIMIT", "unlimit")),
+    "corp.corporate_pledge_events": (("STK_SHARES_PLEDGE", None),),
+    "corp.corporate_freeze_events": (("STK_SHARES_FROZEN", None),),
+}
+_LINEAGE: tuple[tuple[str, str], ...] = (("source", "VARCHAR"), ("data_version", "VARCHAR"))
+_PREFIX: tuple[tuple[str, str], ...] = (("instrument_id", "VARCHAR"), ("source_record_id", "BIGINT"), ("pub_date", "DATE"))
+
+# Contract SSOT aligned with docs/CN_EQUITY_20Y_GAPFILL_CONTRACT.md §4.3 & §6.2.
+_TABLE_DEFS: dict[str, dict[str, Any]] = {
+    "corp.corporate_dividend_events": {
+        "table": "corporate_dividend_events", "default_start": "2005-01-01", "window_years": 2,
+        "primary_key": ("instrument_id", "source_record_id", "lifecycle_stage"),
+        "not_null_columns": ("stage_progress", "source", "data_version"),
+        "columns": (
+            ("instrument_id", "VARCHAR"), ("source_record_id", "BIGINT"), ("lifecycle_stage", "VARCHAR"),
+            ("pub_date", "DATE"), ("report_date", "DATE"), ("bonus_type", "VARCHAR"), ("stage_progress", "VARCHAR"),
+            ("cash_dividend_per_10", "DOUBLE"), ("bonus_share_per_10", "DOUBLE"), ("transfer_share_per_10", "DOUBLE"),
+            ("bonus_amount_rmb", "DOUBLE"), ("board_plan_pub_date", "DATE"), ("shareholders_plan_pub_date", "DATE"),
+            ("implementation_pub_date", "DATE"), ("bonus_cancel_pub_date", "DATE"), ("registration_date", "DATE"),
+            ("ex_dividend_date", "DATE"), ("bonus_date", "DATE"), ("extra_json", "VARCHAR"), *_LINEAGE,
+        ),
+    },
+    "corp.corporate_capital_change_events": {
+        "table": "corporate_capital_change_events", "default_start": "2005-01-01", "window_years": 2,
+        "primary_key": ("instrument_id", "source_record_id", "pub_date"), "not_null_columns": ("source", "data_version"),
+        "columns": (
+            *_PREFIX, ("change_date", "DATE"), ("change_reason_id", "VARCHAR"), ("change_reason", "VARCHAR"),
+            ("share_total", "DOUBLE"), ("share_non_trade", "DOUBLE"), ("share_limited", "DOUBLE"),
+            ("share_trade", "DOUBLE"), ("share_rmb", "DOUBLE"), ("share_b", "DOUBLE"),
+            ("share_h", "DOUBLE"), ("share_management", "DOUBLE"), *_LINEAGE,
+        ),
+    },
+    "corp.corporate_unlock_events": {
+        "table": "corporate_unlock_events", "default_start": "2007-01-01", "window_years": 2,
+        "primary_key": ("instrument_id", "source_record_id", "pub_date", "record_kind"), "not_null_columns": ("source", "data_version"),
+        "columns": (
+            *_PREFIX, ("record_kind", "VARCHAR"), ("shareholder_name", "VARCHAR"), ("expected_unlock_date", "DATE"),
+            ("expected_num", "DOUBLE"), ("expected_ratio", "DOUBLE"), ("actual_unlock_date", "DATE"),
+            ("actual_num", "DOUBLE"), ("actual_ratio", "DOUBLE"), ("actual_trade_num", "DOUBLE"),
+            ("limited_reason_id", "VARCHAR"), ("limited_reason", "VARCHAR"), ("trade_condition", "VARCHAR"), *_LINEAGE,
+        ),
+    },
+    "corp.corporate_pledge_events": {
+        "table": "corporate_pledge_events", "default_start": "2005-01-01", "window_years": 2,
+        "primary_key": ("instrument_id", "source_record_id", "pub_date"), "not_null_columns": ("source", "data_version"),
+        "columns": (
+            *_PREFIX, ("pledgor", "VARCHAR"), ("pledgee", "VARCHAR"), ("pledge_item", "VARCHAR"),
+            ("pledge_nature", "VARCHAR"), ("pledge_number", "DOUBLE"), ("pledge_total_ratio", "DOUBLE"),
+            ("start_date", "DATE"), ("end_date", "DATE"), ("unpledged_date", "DATE"),
+            ("unpledged_number", "DOUBLE"), ("is_buy_back", "VARCHAR"), *_LINEAGE,
+        ),
+    },
+    "corp.corporate_freeze_events": {
+        "table": "corporate_freeze_events", "default_start": "2005-01-01", "window_years": 5,
+        "primary_key": ("instrument_id", "source_record_id", "pub_date"), "not_null_columns": ("source", "data_version"),
+        "columns": (
+            *_PREFIX, ("frozen_person", "VARCHAR"), ("frozen_reason", "VARCHAR"), ("frozen_share_nature", "VARCHAR"),
+            ("frozen_number", "DOUBLE"), ("frozen_total_ratio", "DOUBLE"), ("freeze_applicant", "VARCHAR"),
+            ("freeze_executor", "VARCHAR"), ("start_date", "DATE"), ("end_date", "DATE"),
+            ("unfrozen_date", "DATE"), ("unfrozen_number", "DOUBLE"), *_LINEAGE,
+        ),
+    },
+}
+
+TIER3_CORP_DATASETS: tuple[str, ...] = tuple(_TABLE_DEFS)
+TIER3_CORP_TABLE_SPECS: tuple[Any, ...] = (
+    tuple(
+        DatasetTableSpec(
+            dataset=ds, schema="corp", table=cfg["table"], columns=cfg["columns"],
+            primary_key=cfg["primary_key"], sort_keys=("pub_date", "instrument_id"),
+            pit_clock_column="pub_date", not_null_columns=cfg["not_null_columns"],
+        )
+        for ds, cfg in _TABLE_DEFS.items()
+    )
+    if DatasetTableSpec is not None
+    else ()
+)
+QueryPageFn = Callable[[str, str, str, str, int, int], pd.DataFrame]
+
+
+def register_tier3_corp_specs(*, overwrite: bool = False) -> tuple[Any, ...]:
+    """Register all 5 Tier 3A corp ``DatasetTableSpec`` definitions via ``register_table_spec``."""
+    if register_table_spec is None or not TIER3_CORP_TABLE_SPECS:
+        raise RuntimeError("register_tier3_corp_specs requires the repository data_pipeline package")
+    return tuple(register_table_spec(spec, overwrite=overwrite) for spec in TIER3_CORP_TABLE_SPECS)
+
+
+def _is_null(val: Any) -> bool:
+    if val is None or val is pd.NaT:
+        return True
+    if isinstance(val, float):
+        return math.isnan(val)
+    if isinstance(val, (str, bytes, date, datetime, int, bool)):
+        return False
+    try:
+        res = pd.isna(val)
+        return bool(res) if isinstance(res, bool) or hasattr(res, "item") else False
+    except (TypeError, ValueError):
+        return False
+
+
+def _parse_date(val: Any) -> date | None:
+    if _is_null(val) or isinstance(val, bool):
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    text = str(val).strip()
+    if not text or text.lower() in {"nan", "nat", "none", "null"}:
+        return None
+    if len(text) == 10 or (len(text) > 10 and text[10] in (" ", "T")):
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            pass
+    try:
+        ts = pd.Timestamp(text)
+        return None if pd.isna(ts) else ts.date()
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_pub_date(val: Any) -> tuple[date | None, str | None]:
+    parsed = _parse_date(val)
+    if parsed is None:
+        return None, "missing_pub_date"
+    return (None, "sentinel_pub_date") if parsed < MIN_VALID_PUB_DATE else (parsed, None)
+
+
+def _parse_int(val: Any) -> int | None:
+    if _is_null(val) or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            val = text
+    try:
+        num = float(val)
+        return int(num) if math.isfinite(num) and num.is_integer() else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_float(val: Any) -> float | None:
+    if _is_null(val) or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_str(val: Any, *, id_str: bool = False) -> str | None:
+    if _is_null(val) or (id_str and isinstance(val, bool)):
+        return None
+    if id_str and isinstance(val, (int, float)):
+        return str(int(val)) if isinstance(val, int) or (math.isfinite(val) and val.is_integer()) else None
+    return str(val).strip() or None
+
+
+def _resolve_dataset(dataset: Any) -> str:
+    key = dataset.strip() if isinstance(dataset, str) else ""
+    if key in _TABLE_DEFS:
+        return key
+    if f"corp.{key}" in _TABLE_DEFS:
+        return f"corp.{key}"
+    raise ValueError(f"Unsupported Tier 3A corp dataset: {dataset!r}")
+
+
+def plan_tier3_corp_chunks(
+    dataset: str, *, start_date: str | date | None = None, end_date: str | date = DEFAULT_END_DATE,
+    window_years: int | None = None, page_size: int = DEFAULT_PAGE_SIZE,
+    source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
+) -> tuple[Any, ...]:
+    """Plan contiguous, PK-disjoint calendar-year extraction chunks for one Tier 3A corp table."""
+    if ChunkSpec is None:
+        raise RuntimeError("plan_tier3_corp_chunks requires the repository data_pipeline package")
+    ds = _resolve_dataset(dataset)
+    meta = _TABLE_DEFS[ds]
+    raw_step = meta["window_years"] if window_years is None else window_years
+    if isinstance(raw_step, bool) or isinstance(page_size, bool) or int(raw_step) < 1 or int(page_size) < 1:
+        raise ValueError(f"window_years ({raw_step!r}) and page_size ({page_size!r}) must be positive integers")
+    start_d, end_d = _parse_date(meta["default_start"] if start_date is None else start_date), _parse_date(end_date)
+    if start_d is None or end_d is None or start_d > end_d:
+        raise ValueError(f"Invalid date range: start={start_date!r}, end={end_date!r}")
+    step, expected_cols, chunks, cur = int(raw_step), tuple(c for c, _ in meta["columns"]), [], start_d
+    while cur <= end_d:
+        win_end = min(end_d, date(cur.year + step - 1, 12, 31))
+        chunk_id = f"{cur:%Y%m%d}_{win_end:%Y%m%d}"
+        cfg = {"dataset": ds, "chunk_id": chunk_id, "start_date": cur.isoformat(), "end_date": win_end.isoformat(), "page_size": int(page_size), "source": source, "data_version": data_version}
+        chunks.append(ChunkSpec(chunk_id=chunk_id, config=cfg, expected_columns=expected_cols))
+        cur = date(win_end.year + 1, 1, 1)
+    return tuple(chunks)
+
+
+def _default_jq_query_page(table_name: str, date_col: str, start_date: str, end_date: str, last_id: int, page_size: int) -> pd.DataFrame:
+    from jqdata import finance, query as jq_query  # Imported lazily for offline unit testing
+
+    model = getattr(finance, table_name)
+    col = getattr(model, date_col)
+    q = jq_query(model).filter(col >= start_date, col <= end_date, model.id > last_id).order_by(model.id.asc()).limit(page_size)
+    df = finance.run_query(q)
+    return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+
+
+def _paginate_orm(query_page: QueryPageFn, table_name: str, date_col: str, start_s: str, end_s: str, page_size: int) -> tuple[list[dict[str, Any]], int, int]:
+    if isinstance(page_size, bool) or page_size < 1:
+        raise ValueError(f"page_size must be an integer >= 1, got {page_size!r}")
+    rows: list[dict[str, Any]] = []
+    last_id, api_calls, api_raw_rows = -1, 0, 0
+    while True:
+        page = query_page(table_name, date_col, start_s, end_s, last_id, page_size)
+        api_calls += 1
+        if page is None or page.empty:
+            break
+        records = page.to_dict(orient="records")
+        api_raw_rows += len(records)
+        ids = [rid for rec in records if (rid := _parse_int(rec.get("id"))) is not None]
+        if not ids or (max_id := max(ids)) <= last_id:
+            raise ValueError(f"Invalid or non-advancing ORM id cursor in {table_name} (last_id={last_id})")
+        rows.extend(records)
+        last_id = max_id
+        if len(records) < page_size:
+            break
+    return rows, api_calls, api_raw_rows
+
+
+def _project_dividend_row(
+    raw: Mapping[str, Any], *, stage: str, stage_progress: str, pub_date: date,
+    inst: str, rec_id: int, source: str, data_version: str,
+) -> dict[str, Any]:
+    bp_raw, sp_raw = _parse_date(raw.get("board_plan_pub_date")), _parse_date(raw.get("shareholders_plan_pub_date"))
+    bp_ok = bp_raw if (bp_raw is not None and MIN_VALID_PUB_DATE <= bp_raw <= pub_date) else None
+    sp_ok = sp_raw if (sp_raw is not None and MIN_VALID_PUB_DATE <= sp_raw <= pub_date) else None
+    is_impl = stage == "implementation"
+    extra = {k: v for k in _DIVIDEND_EXTRA_KEYS[stage] if (v := _parse_str(raw.get(k))) is not None}
+    return {
+        "instrument_id": inst, "source_record_id": rec_id, "lifecycle_stage": stage, "pub_date": pub_date,
+        "report_date": _parse_date(raw.get("report_date")), "bonus_type": _parse_str(raw.get("bonus_type")),
+        "stage_progress": stage_progress, "cash_dividend_per_10": _parse_float(raw.get("bonus_ratio_rmb")),
+        "bonus_share_per_10": _parse_float(raw.get("dividend_ratio")), "transfer_share_per_10": _parse_float(raw.get("transfer_ratio")),
+        "bonus_amount_rmb": _parse_float(raw.get("bonus_amount_rmb")) if is_impl else None,
+        "board_plan_pub_date": pub_date if stage == "board_plan" else bp_ok,
+        "shareholders_plan_pub_date": None if stage == "board_plan" else (pub_date if stage == "shareholders_plan" else sp_ok),
+        "implementation_pub_date": pub_date if is_impl else None,
+        "bonus_cancel_pub_date": pub_date if stage == "cancel" else None,
+        "registration_date": _parse_date(raw.get("a_registration_date")) if is_impl else None,
+        "ex_dividend_date": _parse_date(raw.get("a_xr_date")) if is_impl else None,
+        "bonus_date": _parse_date(raw.get("a_bonus_date")) if is_impl else None,
+        "extra_json": json.dumps(extra, ensure_ascii=False, sort_keys=True) if extra else None,
+        "source": source, "data_version": data_version,
+    }
+
+
+def _map_standard_row(
+    dataset: str, raw: Mapping[str, Any], *, inst: str, rec_id: int, pub_date: date,
+    source: str, data_version: str, record_kind: str | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"instrument_id": inst, "source_record_id": rec_id, "pub_date": pub_date, "source": source, "data_version": data_version}
+    if record_kind is not None:
+        out["record_kind"] = record_kind
+    for col, dtype in _TABLE_DEFS[dataset]["columns"]:
+        if col in out:
+            continue
+        val = next((raw[k] for k in _COL_ALIASES.get(col, (col,)) if k in raw and not _is_null(raw[k])), None)
+        out[col] = _parse_date(val) if dtype == "DATE" else _parse_float(val) if dtype == "DOUBLE" else _parse_int(val) if dtype == "BIGINT" else _parse_str(val, id_str=col in _ID_STR_COLS)
+    return out
+
+
+def extract_tier3_corp_table(config: Mapping[str, Any], *, query_page: QueryPageFn | None = None) -> tuple[pa.Table, dict[str, Any]]:
+    """Extract, stage-project, quarantine invalid PIT rows, and build a typed Arrow table."""
+    ds = _resolve_dataset(config.get("dataset"))
+    start_d, end_d = _parse_date(config.get("start_date")), _parse_date(config.get("end_date"))
+    if start_d is None or end_d is None or start_d > end_d:
+        raise ValueError(f"Invalid chunk date range in config: {config.get('start_date')!r}..{config.get('end_date')!r}")
+    raw_ps = config.get("page_size", DEFAULT_PAGE_SIZE)
+    if isinstance(raw_ps, bool) or int(raw_ps) < 1:
+        raise ValueError(f"page_size must be an integer >= 1, got {raw_ps!r}")
+    start_s, end_s, page_size = start_d.isoformat(), end_d.isoformat(), int(raw_ps)
+    source, data_version = str(config.get("source") or DEFAULT_SOURCE), str(config.get("data_version") or DEFAULT_DATA_VERSION)
+    fetcher, meta = query_page or _default_jq_query_page, _TABLE_DEFS[ds]
+    pk_cols: tuple[str, ...] = meta["primary_key"]
+    dedup: dict[tuple[Any, ...], dict[str, Any]] = {}
+    api_calls = api_raw_rows = quarantined = 0
+    quarantine_reasons: dict[str, int] = {}
+
+    def _ingest(raw_rows: Sequence[Mapping[str, Any]], date_col: str, *, div_stage: tuple[str, str] | None = None, record_kind: str | None = None) -> None:
+        nonlocal quarantined
+        for raw in raw_rows:
+            pub_d, q_reason = _parse_pub_date(raw.get(date_col))
+            if pub_d is None:
+                quarantined += 1
+                key = q_reason or "invalid_pub_date"
+                quarantine_reasons[key] = quarantine_reasons.get(key, 0) + 1
+                continue
+            if not (start_d <= pub_d <= end_d):
+                continue
+            raw_code = _parse_str(raw.get("code"))
+            inst, rec_id = (raw_code.upper() if raw_code else None), _parse_int(raw.get("id"))
+            if inst is None or rec_id is None:
+                quarantined += 1
+                quarantine_reasons["invalid_key"] = quarantine_reasons.get("invalid_key", 0) + 1
+                continue
+            mapped = (
+                _project_dividend_row(raw, stage=div_stage[0], stage_progress=div_stage[1], pub_date=pub_d, inst=inst, rec_id=rec_id, source=source, data_version=data_version)
+                if div_stage is not None
+                else _map_standard_row(ds, raw, inst=inst, rec_id=rec_id, pub_date=pub_d, source=source, data_version=data_version, record_kind=record_kind)
+            )
+            dedup[tuple(mapped[c] for c in pk_cols)] = mapped
+
+    if ds == "corp.corporate_dividend_events":
+        for stage, date_col, progress in DIVIDEND_STAGES:
+            raw_rows, calls, n_raw = _paginate_orm(fetcher, "STK_XR_XD", date_col, start_s, end_s, page_size)
+            api_calls, api_raw_rows = api_calls + calls, api_raw_rows + n_raw
+            _ingest(raw_rows, date_col, div_stage=(stage, progress))
+    else:
+        for jq_table, kind in _STANDARD_SOURCES[ds]:
+            raw_rows, calls, n_raw = _paginate_orm(fetcher, jq_table, "pub_date", start_s, end_s, page_size)
+            api_calls, api_raw_rows = api_calls + calls, api_raw_rows + n_raw
+            _ingest(raw_rows, "pub_date", record_kind=kind)
+
+    columns: tuple[tuple[str, str], ...] = meta["columns"]
+    sort_cols = tuple(dict.fromkeys(("pub_date", "instrument_id", *pk_cols)))
+    ordered = sorted(dedup.values(), key=lambda r: tuple(r[c] for c in sort_cols))
+    schema = pa.schema([pa.field(c, _PA_TYPES[t]) for c, t in columns])
+    table = pa.Table.from_arrays([pa.array([row[c] for row in ordered], type=_PA_TYPES[t]) for c, t in columns], schema=schema)
+    return table, {"dataset": ds, "rows": int(table.num_rows), "api_calls": api_calls, "api_raw_rows": api_raw_rows, "quarantined_rows": quarantined, "quarantine_reasons": quarantine_reasons}
+
+
+def extract_chunk_to_files(
+    config_path: Path | str, *, output_parquet: Path | str | None = None,
+    output_result: Path | str | None = None, query_page: QueryPageFn | None = None,
+) -> dict[str, Any]:
+    """Run one config-driven Tier 3A corp chunk and write Parquet + ``.result.json`` sidecar."""
+    cfg_path = Path(config_path)
+    config = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or not isinstance(config.get("chunk_id"), str) or not config["chunk_id"].strip():
+        raise ValueError(f"Chunk config must be a JSON object with non-empty string 'chunk_id': {cfg_path}")
+    chunk_id = config["chunk_id"].strip()
+    stem = cfg_path.name[: -len(".config.json")] if cfg_path.name.endswith(".config.json") else f"{config.get('task_prefix') or ''}{chunk_id}"
+    pq_path = Path(output_parquet) if output_parquet is not None else cfg_path.parent / f"{stem}.parquet"
+    res_path = Path(output_result) if output_result is not None else cfg_path.parent / f"{stem}.result.json"
+    table, stats = extract_tier3_corp_table(config, query_page=query_page)
+    pq_path.parent.mkdir(parents=True, exist_ok=True)
+    res_path.parent.mkdir(parents=True, exist_ok=True)
+    pq_tmp, res_tmp = pq_path.with_suffix(pq_path.suffix + ".tmp"), res_path.with_suffix(res_path.suffix + ".tmp")
+    pq_committed = res_committed = False
+    try:
+        pq.write_table(table, pq_tmp)
+        os.replace(pq_tmp, pq_path)
+        pq_committed = True
+        with pq_path.open("rb") as handle:
+            pq_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+        cfg_sha256 = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+        sidecar: dict[str, Any] = {"chunk_id": chunk_id, "config_sha256": cfg_sha256, "sha256": pq_sha256, **stats}
+        res_tmp.write_text(json.dumps(sidecar, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        os.replace(res_tmp, res_path)
+        res_committed = True
+        return sidecar
+    finally:
+        if not pq_committed and pq_tmp.exists():
+            pq_tmp.unlink()
+        if not res_committed and res_tmp.exists():
+            res_tmp.unlink()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Standalone remote CLI entry point for JoinQuant Research single-kernel extraction."""
+    parser = argparse.ArgumentParser(description="Standalone JoinQuant Tier 3A corp action chunk extractor.")
+    parser.add_argument("--config", required=True, type=Path, help="Path to chunk .config.json file.")
+    parser.add_argument("--output-parquet", type=Path, default=None, help="Optional output Parquet path.")
+    parser.add_argument("--output-result", type=Path, default=None, help="Optional output .result.json path.")
+    args = parser.parse_args(argv)
+    print(json.dumps(extract_chunk_to_files(args.config, output_parquet=args.output_parquet, output_result=args.output_result), ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
