@@ -1499,6 +1499,51 @@ def test_nere3615_importer_fails_closed_on_legacy_conflicting_expiry(tmp_path: P
     assert "Conflicting expiry for RB2510.SHFE" in (res.error or "")
 
 
+@pytest.mark.parametrize(
+    ("gap", "case"),
+    [
+        pytest.param(0, "clean", id="zero_gap_clean"),
+        pytest.param(200, "clean", id="nonzero_gap_clean"),
+        pytest.param(200, "gap_in_pnl", id="nonzero_gap_pnl_leak_rejected"),
+        pytest.param(200, "missing_fill", id="nonzero_gap_missing_fill_rejected"),
+    ],
+)
+def test_nere3615_legacy_expiry_preserves_roll_invariants(tmp_path: Path, gap: int, case: str) -> None:
+    """NERE-3615 Gate1-R1 P1-1 (I3/I6): compatible legacy expiry rows enter full roll-gap and position-continuity checks."""
+    env = _build_env(tmp_path, roll_gap=gap)
+    with duckdb.connect(str(env["db_path"])) as conn:
+        conn.execute("CREATE TABLE instrument_metadata(instrument_id VARCHAR, expiry_date VARCHAR, point_value DOUBLE)")
+        conn.executemany(
+            "INSERT INTO instrument_metadata VALUES (?, ?, 10)",
+            [
+                ("RB2505.SHFE", _S1),
+                ("RB2510.SHFE", "2026-10-15"),
+                ("RB2510.SHFE", None),
+                ("RB2510.SHFE", "2026-10-15T00:00:00Z"),
+            ],
+        )
+    rec = _write_record(
+        tmp_path / "rec",
+        env,
+        roll_eq_bump=gap * 20 if case == "gap_in_pnl" else 0,
+        drop_fill=1 if case == "missing_fill" else None,
+    )
+    result = _imp(rec, env)
+    if case == "clean":
+        assert result.ok, result.error
+        assert result.daily_net_pnl == {_S0: 0, _S1: 400, _S2: 400}
+        assert result.record is not None
+        assert result.record.daily_positions["qty"].to_pylist() == [2, 0, 2, 2]
+    elif case == "gap_in_pnl":
+        assert not result.ok
+        assert result.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
+        assert "I3 MTM mismatch" in (result.error or "")
+    else:
+        assert not result.ok
+        assert result.failed_check_id == ImportCheckId.POSITION_CONTINUITY.value
+        assert "I6 mismatch" in (result.error or "")
+
+
 def _build_utc247_env(tmp_path: Path, *, init_cap: float = 1_000.0) -> dict[str, Any]:
     """Synthetic 24/7 UTC_24X7 1h environment across 2026-01-01 and 2026-01-02."""
     tmp_path.mkdir(parents=True, exist_ok=True)
