@@ -276,19 +276,81 @@ def _collect_repo_infra_closure(seed_paths: Iterable[Path]) -> dict[str, str]:
     return closure
 
 
+def _resolve_module_attr(mod: types.ModuleType | None, qualname: Any) -> Any:
+    """Resolve a dotted non-local qualname on a loaded module, returning _MISSING on failure."""
+    if not isinstance(mod, types.ModuleType) or not isinstance(qualname, str) or not qualname or "<locals>" in qualname:
+        return _MISSING
+    obj: Any = mod
+    for part in qualname.split("."):
+        if (obj := getattr(obj, part, _MISSING)) is _MISSING:
+            return _MISSING
+    return obj
+
+
+def _is_bound_external_type(cls: type, csrc: Path) -> bool:
+    """Return True iff cls is genuinely bound to an installed stdlib/site-packages module."""
+    if _is_repo_infra_file(csrc) or _classify_py_path(csrc) != (True, None):
+        return False
+    ma = getattr(cls, "__module__", None)
+    if not isinstance(ma, str) or not ma:
+        return False
+    mod = sys.modules.get(ma)
+    mfile = getattr(mod, "__file__", None) if isinstance(mod, types.ModuleType) else None
+    if not mfile or str(mfile).startswith("<"):
+        return False
+    mpath = Path(mfile).resolve()
+    if _is_repo_infra_file(mpath) or _classify_py_path(mpath) != (True, None) or _resolve_module_file(ma, mod) != (True, None):
+        return False
+    if _resolve_module_attr(mod, getattr(cls, "__qualname__", None)) is not cls:
+        return False
+    for raw_attr in cls.__dict__.values():
+        fns = (
+            (raw_attr.__func__,) if isinstance(raw_attr, (staticmethod, classmethod))
+            else (raw_attr.fget, raw_attr.fset, raw_attr.fdel) if isinstance(raw_attr, property)
+            else (raw_attr,)
+        )
+        for fn in fns:
+            if isinstance(fn, types.FunctionType):
+                cf = fn.__code__.co_filename
+                if not cf or cf.startswith("<"):
+                    return False
+                cf_path = Path(cf).resolve()
+                if _is_repo_infra_file(cf_path) or _classify_py_path(cf_path) != (True, None):
+                    return False
+    return True
+
+
+def _is_bound_external_native_type(cls: type, csrc: Path) -> bool:
+    """Return True iff cls is a bound external native/extension type with no Python methods."""
+    if not _is_bound_external_type(cls, csrc):
+        return False
+    if bool(getattr(cls, "__flags__", 0) & (1 << 8)):
+        return True
+    return (
+        not any(
+            isinstance(v, (types.FunctionType, staticmethod, classmethod, property))
+            for v in cls.__dict__.values()
+        )
+        and any(
+            isinstance(
+                v,
+                (types.MethodDescriptorType, types.ClassMethodDescriptorType,
+                 types.GetSetDescriptorType, types.MemberDescriptorType),
+            )
+            for k, v in cls.__dict__.items() if k not in _CLASS_META_KEYS
+        )
+    )
+
+
 def _check_mro_not_orphan(cls: type, src: Path) -> bool:
     """Reject local factor MRO classes detached from their sys.modules binding."""
     if _is_repo_infra_file(src):
         return True
     mod = sys.modules.get(cls.__module__)
     mfile = getattr(mod, "__file__", None) if mod is not None else None
-    if "<locals>" in cls.__qualname__ or not mfile or str(mfile).startswith("<") or Path(mfile).resolve() != src:
+    if not mfile or str(mfile).startswith("<") or Path(mfile).resolve() != src:
         return False
-    obj: Any = mod
-    for part in cls.__qualname__.split("."):
-        if (obj := getattr(obj, part, _MISSING)) is _MISSING:
-            return False
-    return obj is cls
+    return _resolve_module_attr(mod, cls.__qualname__) is cls
 
 
 _SCALAR_ENCODERS: tuple[tuple[Any, Callable[[Any], Any]], ...] = (
@@ -377,13 +439,20 @@ class _LiveFingerprinter:
                 target = entry() if callable(entry) else entry
                 if target is None:
                     continue
-                if (_disk_source_path(target) is None and bool(getattr(target, "__flags__", 0) & (1 << 9))
-                        and getattr(sys.modules.get(getattr(target, "__module__", "")), target.__name__, None) is not target):
+                tsrc = _disk_source_path(target)
+                if tsrc is not None and _is_bound_external_native_type(target, tsrc):
+                    reg_fps.add(_sha256(self._pinned_ref("type", target.__module__, target.__qualname__, None)))
+                    continue
+                if (tsrc is None and bool(getattr(target, "__flags__", 0) & (1 << 9))
+                        and _resolve_module_attr(
+                            sys.modules.get(getattr(target, "__module__", "")),
+                            getattr(target, "__qualname__", None),
+                        ) is not target):
                     raise TypeError(f"Dynamic ABC virtual subclass cannot be cached: {target.__qualname__}")
                 reg_fps.add(_sha256(self.fingerprint(target)))
-            if cls is not root and "__subclasshook__" in cls.__dict__:
+            if cls is not root and "__subclasshook__" in cls.__dict__ and cls not in _STDLIB_ABC_HOOKS:
                 csrc = _disk_source_path(cls)
-                if csrc is None or _classify_py_path(csrc) != (True, None):
+                if csrc is None or not _is_bound_external_type(cls, csrc):
                     hook_fps.add(_sha256(self.fingerprint(cls)))
             stack.extend(cls.__subclasses__())
         return [sorted(reg_fps), sorted(hook_fps)]
@@ -536,8 +605,9 @@ class _LiveFingerprinter:
                         return ref
                     return ["stdlib_abc", ref, self._abc_registration_state(val)]
                 is_imm_ext_c = bool(getattr(val, "__flags__", 0) & (1 << 8)) and _classify_py_path(csrc)[1] is None
-                if not is_imm_ext_c:
-                    self.helper_hashes[str(csrc)] = _sha256(csrc)
+                if not (is_imm_ext_c or _is_bound_external_native_type(val, csrc)):
+                    if (local_path := _classify_py_path(csrc)[1]) is not None:
+                        self.helper_hashes[str(local_path)] = _sha256(local_path)
                     if ma and self._on_local_module is not None:
                         self._on_local_module(ma)
                     return ["local_type", self.fingerprint_class(val)]

@@ -3148,6 +3148,148 @@ def test_nere3560_stdlib_abc_registration_invalidates_fingerprint_and_cache(
         gc.collect()
 
 
+@pytest.mark.parametrize("case", [
+    "bound_external_c_abc_cache",
+    "unbound_external_spoof_rejected",
+    "dynamic_non_disk_external_rejected",
+    "registered_external_python_class_live_fingerprint",
+])
+def test_nere3565_external_abc_registered_c_type_and_spoof_guard(
+    _nere3551_f1_ro_env_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """NERE-3565 C-CI-1/C-CI-2 & R1 P0-1/P1-1 (I1): bound native C/PyO3 ABC targets cache cleanly without site-packages hashes; dynamic non-disk code fails closed; mutable external Python classes retain live fingerprints."""
+    from abc import ABC
+    import collections.abc
+    import gc
+    from logging import Filter
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.market_db.bindings import open_market_db
+
+    try:
+        import referencing  # noqa: F401 - triggers rpds.HashTrieMap registration on Mapping when installed
+        import rpds
+        ext_mod = rpds
+        real_ext_c = rpds.HashTrieMap
+    except ImportError:
+        import collections as ext_mod  # type: ignore[no-redef]
+        real_ext_c = None
+
+    if case == "registered_external_python_class_live_fingerprint":
+        class Registry(ABC):
+            pass
+
+        Registry.register(Filter)
+        helpers_py: dict[str, str] = {}
+        before = cgc._LiveFingerprinter(None, helpers_py)._abc_registration_state(Registry)
+        assert not any("site-packages" in p or "dist-packages" in p for p in helpers_py)
+        monkeypatch.setattr(Filter.__init__, "__defaults__", ("review.namespace",))
+        assert Filter().name == "review.namespace"
+        assert cgc._LiveFingerprinter(None, {})._abc_registration_state(Registry) != before
+        return
+
+    if case == "dynamic_non_disk_external_rejected":
+        ns: dict[str, object] = {}
+        exec("def dyn_fn(self): return 42", ns)
+        dyn_ext = type("_Nere3565DynExt", (), {"__module__": ext_mod.__name__, "dyn_fn": ns["dyn_fn"]})
+        monkeypatch.setattr(ext_mod, "_Nere3565DynExt", dyn_ext, raising=False)
+        with pytest.raises(TypeError, match="Dynamic non-disk code object cannot be cached"):
+            cgc._LiveFingerprinter(None, {}).fingerprint(dyn_ext)
+        try:
+            collections.abc.Mapping.register(dyn_ext)
+            with pytest.raises(TypeError, match="Dynamic non-disk code object cannot be cached"):
+                cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Mapping)
+        finally:
+            del dyn_ext
+            gc.collect()
+        return
+
+    if case == "unbound_external_spoof_rejected":
+        spoof_ext = type("UnboundExtC", (), {"__module__": ext_mod.__name__, "get": dict.get})
+        helpers: dict[str, str] = {}
+        with pytest.raises(TypeError, match="Unsupported live object.*method_descriptor"):
+            cgc._LiveFingerprinter(None, helpers).fingerprint(spoof_ext)
+        assert not any("site-packages" in p or "dist-packages" in p for p in helpers)
+        try:
+            collections.abc.Mapping.register(spoof_ext)
+            with pytest.raises(TypeError, match="Unsupported live object.*method_descriptor"):
+                cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Mapping)
+        finally:
+            del spoof_ext
+            gc.collect()
+
+        def _local_method(self):
+            return 1
+
+        grafted = type("GraftedLocal", (), {"__module__": ext_mod.__name__, "fn": _local_method})
+        monkeypatch.setattr(ext_mod, "GraftedLocal", grafted, raising=False)
+        try:
+            collections.abc.Mapping.register(grafted)
+            fp_before = cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Mapping)
+            monkeypatch.setattr(_local_method, "__code__", _local_method.__code__.replace(co_consts=(None, 2)))
+            fp_after = cgc._LiveFingerprinter(None, {}).fingerprint(collections.abc.Mapping)
+            assert fp_before != fp_after
+        finally:
+            del grafted
+            gc.collect()
+        return
+
+    sim_ext_c = type("_Nere3565SimExtC", (), {"__module__": ext_mod.__name__, "get": dict.get})
+    monkeypatch.setattr(ext_mod, "_Nere3565SimExtC", sim_ext_c, raising=False)
+    db_path, days, insts, _, pools, _ = _nere3551_f1_ro_env_mod
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    cdir = tmp_path / "gate_cache"
+    cold_runs = _track_cold_gates(monkeypatch)
+    fpy = tmp_path / "nere3565_ext_abc_factor.py"
+    fpy.write_text(
+        "from collections.abc import Mapping\n"
+        "from utils.factor_base import FactorBase\n"
+        "class ExtAbcFactor(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    def calculate_factor(self, data):\n"
+        "        _ = Mapping\n"
+        "        ordered = data.sort_values(['instrument_id', 'timestamp_utc'])\n"
+        "        vals = ordered.groupby('instrument_id', sort=False)['close'].pct_change(fill_method=None)\n"
+        "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=vals).reindex(data.index)\n",
+        encoding="utf-8",
+    )
+    cls = FactorLoader.load_factor_class_from_file(str(fpy))[0]
+    mod_name = cls.__module__
+    try:
+        collections.abc.Mapping.register(sim_ext_c)
+        helpers = {}
+        fp = cgc._LiveFingerprinter(None, helpers)
+        map_fp = fp.fingerprint(collections.abc.Mapping)
+        assert map_fp[:2] == ["stdlib_abc", ["ext_type", "collections.abc.Mapping"]]
+        assert fp.fingerprint(sim_ext_c) == ["ext_type", f"{ext_mod.__name__}._Nere3565SimExtC"]
+        if real_ext_c is not None:
+            assert fp.fingerprint(real_ext_c) == ["ext_type", "rpds.HashTrieMap"]
+        assert not any("site-packages" in p or "dist-packages" in p for p in helpers)
+
+        with open_market_db(db_path) as (conn, _, _):
+            slot = build_cn_equity_bars(conn, frequency="1d")
+            kw = dict(
+                stock_pool=insts, slot=slot, data_frequency="1d", analysis_mode="cross_sectional",
+                use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+            )
+            f1 = cls(None, "extabc", days[0], days[-1], **kw)
+            sources, _ = cgc._collect_factor_sources(f1)
+            assert not any("site-packages" in p or "dist-packages" in p for p in sources["helpers"])
+            g1 = verify_factor_causality(f1, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g1.ok and g1.cache_hit is False and cold_runs[0] == 1
+            cache_files = list((cdir / "causal_gate_v2").glob("*.json"))
+            assert len(cache_files) == 1
+
+            f2 = cls(None, "extabc", days[0], days[-1], **kw)
+            g2 = verify_factor_causality(f2, n_truncations=1, n_pit_samples=1, seed=7, cache_dir=cdir, use_cache=True)
+            assert g2.ok and g2.cache_hit is True and cold_runs[0] == 1
+    finally:
+        sys.modules.pop(mod_name, None)
+        del sim_ext_c
+        gc.collect()
+
+
 @pytest.fixture(scope="module")
 def _nere3562_5min_cache_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
     from test_cn_equity_bars_slot import _build_5min_16d_native_db
