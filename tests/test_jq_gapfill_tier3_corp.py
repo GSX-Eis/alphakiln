@@ -214,13 +214,13 @@ def test_ce1_dividend_four_stage_pit_projection_and_prefix_invariance() -> None:
     assert stats["quarantined_rows"] == 0
     rows_by_pk = {(r["source_record_id"], r["lifecycle_stage"]): r for r in table.to_pylist()}
 
-    # board_plan: all downstream dates, mutable ratios, bonus_amount_rmb, and future notes strictly NULL.
+    # board_plan: retains disclosed board-note ratio; all downstream dates, unmentioned ratios, and bonus_amount_rmb NULL.
     bp = rows_by_pk[(1001, "board_plan")]
     assert bp["pub_date"] == date(2024, 3, 30)
     assert bp["stage_progress"] == "board_plan"
     assert bp["board_plan_pub_date"] == date(2024, 3, 30)
+    assert bp["cash_dividend_per_10"] == pytest.approx(7.19)
     for col in (
-        "cash_dividend_per_10",
         "bonus_share_per_10",
         "transfer_share_per_10",
         "shareholders_plan_pub_date",
@@ -234,14 +234,14 @@ def test_ce1_dividend_four_stage_pit_projection_and_prefix_invariance() -> None:
         assert bp[col] is None, f"board_plan leaked future column {col}={bp[col]!r}"
     assert json.loads(bp["extra_json"]) == {"board_plan_bonusnote": "10派7.19元(预案)"}
 
-    # shareholders_plan: execution dates, cancel date, mutable ratios, and bonus_amount_rmb strictly NULL.
+    # shareholders_plan: retains disclosed shareholders-note ratio; execution dates, cancel date, bonus_amount_rmb NULL.
     sp = rows_by_pk[(1001, "shareholders_plan")]
     assert sp["pub_date"] == date(2024, 5, 15)
     assert sp["stage_progress"] == "shareholders_approved"
     assert sp["board_plan_pub_date"] == date(2024, 3, 30)
     assert sp["shareholders_plan_pub_date"] == date(2024, 5, 15)
+    assert sp["cash_dividend_per_10"] == pytest.approx(7.19)
     for col in (
-        "cash_dividend_per_10",
         "bonus_share_per_10",
         "transfer_share_per_10",
         "implementation_pub_date",
@@ -329,16 +329,16 @@ def test_ce1_dividend_four_stage_pit_projection_and_prefix_invariance() -> None:
     assert var_sp == sp
 
 
-# Gate 1 R1 P0-1 regression: point-in-time ratio & progress invariance across later updates/cancellation.
+# Gate 1 R1 P0-1 + R2 P1-3 regression: point-in-time ratio & progress invariance with disclosed stage values.
 @pytest.mark.parametrize(
-    "stage,cutoff",
+    "stage,cutoff,expected_cash",
     [
-        ("board_plan", "2024-05-01"),
-        ("shareholders_plan", "2024-05-01"),
-        ("implementation", "2024-08-01"),
+        ("board_plan", "2024-05-01", 1.0),
+        ("shareholders_plan", "2024-05-01", 2.0),
+        ("implementation", "2024-08-01", 9.0),
     ],
 )
-def test_dividend_ratios_and_progress_are_point_in_time(stage: str, cutoff: str) -> None:
+def test_dividend_ratios_and_progress_are_point_in_time(stage: str, cutoff: str, expected_cash: float) -> None:
     cfg = dict(dataset="corp.corporate_dividend_events", start_date="2024-01-01")
     approved = dict(
         id=1, code="000001.XSHE", board_plan_pub_date="2024-03-01",
@@ -359,7 +359,43 @@ def test_dividend_ratios_and_progress_are_point_in_time(stage: str, cutoff: str)
         return next(row for row in table.to_pylist() if row["lifecycle_stage"] == stage)
 
     before = implemented if stage == "implementation" else approved
-    assert stage_row(before, cutoff) == stage_row(cancelled, "2024-12-31")
+    early = stage_row(before, cutoff)
+    late = stage_row(cancelled, "2024-12-31")
+    assert early == late
+    assert early["cash_dividend_per_10"] == pytest.approx(expected_cash)
+
+
+# Gate 1 R2 P1-3 regression: stage-disclosed cash/bonus/transfer ratios preserved and unverifiable notes stay NULL.
+def test_dividend_keeps_the_cash_ratio_disclosed_at_each_stage() -> None:
+    cfg = dict(dataset="corp.corporate_dividend_events", start_date="2024-01-01", end_date="2024-12-31")
+    row = dict(
+        id=1, code="000001.XSHE", board_plan_pub_date="2024-03-01",
+        shareholders_plan_pub_date="2024-04-01", board_plan_bonusnote="10派1元",
+        shareholders_plan_bonusnote="10派2元", implementation_pub_date="2024-06-01",
+        bonus_ratio_rmb=9, dividend_ratio=2, transfer_ratio=3,
+    )
+    fetch = _make_orm_fetcher({"STK_XR_XD": [row]})
+    table, _ = mod.extract_tier3_corp_table(cfg, query_page=fetch)
+    actual = {r["lifecycle_stage"]: r["cash_dividend_per_10"] for r in table.to_pylist()}
+    assert actual == {"board_plan": 1.0, "shareholders_plan": 2.0, "implementation": 9.0}
+
+
+@pytest.mark.parametrize(
+    ("note", "expected"),
+    [
+        ("10派1元", (1.0, None, None)),
+        ("每10股派发现金红利人民币1.25元(税后1.125元)", (1.25, None, None)),
+        ("10送2转3.5派1.5元(含税)", (1.5, 2.0, 3.5)),
+        ("不分配不转增", (0.0, 0.0, 0.0)),
+        ("10派0.5美元", (None, None, None)),
+        ("2024年10月拟每股派0.5元", (None, None, None)),
+        (None, (None, None, None)),
+    ],
+)
+def test_bonusnote_stage_ratio_parser_fail_closed_boundaries(
+    note: str | None, expected: tuple[float | None, float | None, float | None],
+) -> None:
+    assert mod._parse_bonusnote_ratios(note) == expected
 
 
 # ---------------------------------------------------------------------------

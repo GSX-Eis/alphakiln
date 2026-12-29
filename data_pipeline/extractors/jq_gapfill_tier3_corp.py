@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 import pandas as pd
@@ -44,6 +45,10 @@ _DIVIDEND_EXTRA_KEYS: dict[str, tuple[str, ...]] = {
     "cancel": ("board_plan_bonusnote", "shareholders_plan_bonusnote", "bonus_cancel_bonusnote"),
 }
 _PA_TYPES: dict[str, pa.DataType] = {"VARCHAR": pa.string(), "BIGINT": pa.int64(), "DATE": pa.date32(), "DOUBLE": pa.float64()}
+_PER10_RE = re.compile(r"(?:(?<![0-9])每\s*10\s*股|(?<![0-9])10\s*(?:股|(?=[派送转])))")
+_CASH_RMB_RE = re.compile(r"派(?:发|息|现)?(?:现金(?:红利|股利)?)?(?:人民币)?\s*(\d+(?:\.\d+)?)\s*(?:元|人民币)")
+_BONUS_SHARE_RE = re.compile(r"送(?:红股|股)?\s*(\d+(?:\.\d+)?)(?:\s*股)?")
+_TRANSFER_SHARE_RE = re.compile(r"转(?:增)?(?:股)?\s*(\d+(?:\.\d+)?)(?:\s*股)?")
 _ID_STR_COLS: frozenset[str] = frozenset({"change_reason_id", "limited_reason_id", "is_buy_back"})
 _COL_ALIASES: dict[str, tuple[str, ...]] = {
     "share_trade": ("share_trade_total", "share_trade"),
@@ -308,6 +313,22 @@ def _paginate_orm(query_page: QueryPageFn, table_name: str, date_col: str, start
     return rows, api_calls, api_raw_rows
 
 
+def _parse_bonusnote_ratios(note: str | None) -> tuple[float | None, float | None, float | None]:
+    """Extract verifiable per-10-share (cash_rmb, bonus_share, transfer_share) from a stage bonus note."""
+    if not note:
+        return None, None, None
+    if "不分配" in note and "不转增" in note:
+        return 0.0, 0.0, 0.0
+    match = _PER10_RE.search(note)
+    if match is None:
+        return None, None, None
+    body = note[match.end() :]
+    cash = _parse_float(m.group(1)) if (m := _CASH_RMB_RE.search(body)) else None
+    bonus = _parse_float(m.group(1)) if (m := _BONUS_SHARE_RE.search(body)) else None
+    transfer = _parse_float(m.group(1)) if (m := _TRANSFER_SHARE_RE.search(body)) else None
+    return cash, bonus, transfer
+
+
 def _project_dividend_row(
     raw: Mapping[str, Any], *, stage: str, stage_progress: str, pub_date: date,
     inst: str, rec_id: int, source: str, data_version: str,
@@ -321,14 +342,19 @@ def _project_dividend_row(
         k: v for k in _DIVIDEND_EXTRA_KEYS[stage]
         if note_visible.get(k, True) and (v := _parse_str(raw.get(k))) is not None
     }
+    if is_impl:
+        cash, bonus, transfer = _parse_float(raw.get("bonus_ratio_rmb")), _parse_float(raw.get("dividend_ratio")), _parse_float(raw.get("transfer_ratio"))
+    elif stage == "board_plan":
+        cash, bonus, transfer = _parse_bonusnote_ratios(_parse_str(raw.get("board_plan_bonusnote")))
+    elif stage == "shareholders_plan":
+        cash, bonus, transfer = _parse_bonusnote_ratios(_parse_str(raw.get("shareholders_plan_bonusnote")))
+    else:
+        cash = bonus = transfer = None
     return {
         "instrument_id": inst, "source_record_id": rec_id, "lifecycle_stage": stage, "pub_date": pub_date,
         "report_date": _parse_date(raw.get("report_date")), "bonus_type": _parse_str(raw.get("bonus_type")),
         "stage_progress": stage_progress,
-        # STK_XR_XD ratio columns are overwritten in-place across stages; populate only at finalized implementation (I1).
-        "cash_dividend_per_10": _parse_float(raw.get("bonus_ratio_rmb")) if is_impl else None,
-        "bonus_share_per_10": _parse_float(raw.get("dividend_ratio")) if is_impl else None,
-        "transfer_share_per_10": _parse_float(raw.get("transfer_ratio")) if is_impl else None,
+        "cash_dividend_per_10": cash, "bonus_share_per_10": bonus, "transfer_share_per_10": transfer,
         "bonus_amount_rmb": _parse_float(raw.get("bonus_amount_rmb")) if is_impl else None,
         "board_plan_pub_date": pub_date if stage == "board_plan" else bp_ok,
         "shareholders_plan_pub_date": None if stage == "board_plan" else (pub_date if stage == "shareholders_plan" else sp_ok),
