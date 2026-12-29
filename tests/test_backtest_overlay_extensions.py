@@ -811,13 +811,58 @@ def test_nere3572_p1_3_drawdown_overlay_exit_lands_in_fills_and_holdings():
         runner.close()
 
 
-@pytest.mark.parametrize("case", ["codex_multiday_gap", "opus_cny_holiday_gap"])
+@pytest.mark.parametrize("case", ["codex_multiday_gap", "opus_cny_holiday_gap", "r1_p0_trailing_gap_i1_pit"])
 def test_nere3582_b1_intraday_turnover_omitted_rows_match_nan(case: str):
-    """NERE-3582 B1 (H3/I2/I4): Intraday pool_turnover_ratio pads missing calendar bars identically to NaN."""
+    """NERE-3582 B1 (H3/I1/I2/I4): Intraday pool_turnover_ratio pads interior and session-tail missing bars identically to NaN."""
     from types import SimpleNamespace
     from utils.session_calendar import SessionCalendar
     from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
     from factor_synthesis.vectorbt_adapter.equity_runner import risk_overlay as ro
+
+    signals = {k: {"enabled": False} for k in ("limit_down", "breadth", "spread")}
+    signals["turnover_collapse"] = {"enabled": True, "short_window": 1, "long_window": 5}
+    risk = ro.parse_overlay_config(
+        {
+            "risk_overlay": {
+                "crisis_guard": {
+                    "enabled": True,
+                    "min_triggers": 1,
+                    "hard_exit_triggers": 1,
+                    "cooldown_days": 0,
+                    "signals": signals,
+                }
+            }
+        }
+    )["risk_overlay"]
+
+    if case == "r1_p0_trailing_gap_i1_pit":
+        # Reviewer R1 P0 (I1/PIT): Trailing omitted bars in a completed session must match explicit NaN and future-appended bars.
+        cal = SessionCalendar("XSHG", "2024-02-01", "2024-02-05")
+        grid = cal.bar_grid("5m")
+        bars = grid.assign(instrument_id="A", paused=0, close=10.0, money=100.0)
+        bars.loc[4, "money"] = 1.0
+        reb = pd.Timestamp(grid.loc[48, "timestamp_utc"])
+
+        def _exposure(rows: pd.DataFrame, through: int) -> float:
+            def _read(*args, start_utc, end_utc, **kwargs):
+                return rows.loc[rows.timestamp_utc.between(start_utc, end_utc)]
+
+            slot = SimpleNamespace(calendar=cal, bar_feed=SimpleNamespace(read_execution_bars=_read), market_db_profile=None)
+            provider = SlotDataProvider(slot=slot, frequency="5m")
+            idx = pd.DatetimeIndex(grid.loc[:through, "timestamp_utc"])
+            return ro.compute_exposure_by_date(
+                pd.Series(0.0, index=idx), [reb], pd.DataFrame({"A": 100.0}, index=idx), ["A"], risk, slot_provider=provider
+            )[reb]
+
+        explicit = bars.iloc[:48].copy()
+        explicit.loc[5:, "money"] = np.nan
+        assert _exposure(bars.iloc[:5], 48) == _exposure(explicit, 48) == _exposure(bars.iloc[[0, 1, 2, 3, 4, 96]], 96) == 1.0
+        # Countercheck: a genuine closing-bar collapse on a complete session still triggers hard exit (0.0).
+        closing_drop = bars.iloc[:48].copy()
+        closing_drop.loc[4, "money"] = 100.0
+        closing_drop.loc[47, "money"] = 1.0
+        assert _exposure(closing_drop, 48) == 0.0
+        return
 
     if case == "codex_multiday_gap":
         cal = SessionCalendar("XSHG", "2024-02-01", "2024-02-06")
@@ -839,22 +884,6 @@ def test_nere3582_b1_intraday_turnover_omitted_rows_match_nan(case: str):
         reb = pd.Timestamp(first["timestamp_utc"].iloc[-1])
 
     prices = pd.DataFrame({"A": 100.0}, index=pd.DatetimeIndex(grid["timestamp_utc"]))
-    signals = {k: {"enabled": False} for k in ("limit_down", "breadth", "spread")}
-    signals["turnover_collapse"] = {"enabled": True, "short_window": 1, "long_window": 5}
-    risk = ro.parse_overlay_config(
-        {
-            "risk_overlay": {
-                "crisis_guard": {
-                    "enabled": True,
-                    "min_triggers": 1,
-                    "hard_exit_triggers": 1,
-                    "cooldown_days": 0,
-                    "signals": signals,
-                }
-            }
-        }
-    )["risk_overlay"]
-
     omitted = bars.dropna(subset=["money"]).reset_index(drop=True)
     ratios = []
     exposures = []

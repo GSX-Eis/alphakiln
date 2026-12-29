@@ -2345,10 +2345,16 @@ class SlotDataProvider:
         return self._compute_spread_z(frame, str(micro_idx), str(bench_idx), rf, cache_key, session_index=cal_sessions)
 
     @staticmethod
-    def _reindex_interior_grid(obj: Any, grid: Optional[pd.DatetimeIndex]) -> Any:
+    def _reindex_interior_grid(
+        obj: Any,
+        grid: Optional[pd.DatetimeIndex],
+        *,
+        upper_bound: Optional[pd.Timestamp] = None,
+    ) -> Any:
         if grid is None or len(grid) == 0 or obj.empty:
             return obj
-        in_range = grid[(grid >= obj.index.min()) & (grid <= obj.index.max())]
+        hi = obj.index.max() if upper_bound is None else max(obj.index.max(), upper_bound)
+        in_range = grid[(grid >= obj.index.min()) & (grid <= hi)]
         return obj.reindex(in_range) if len(in_range) > 0 and obj.index.isin(in_range).all() else obj
 
     def _calendar_bar_grid_index(
@@ -2527,9 +2533,16 @@ class SlotDataProvider:
             money = traded_full.groupby(bar_idx).sum(min_count=1).sort_index()
             cal = getattr(slot, "calendar", None)
             if cal is not None and not money.empty:
-                money = self._reindex_interior_grid(
-                    money, self._calendar_bar_grid_index(slot, cal, money.index)
-                )
+                cal_grid_idx = self._calendar_bar_grid_index(slot, cal, money.index)
+                upper_bound = None
+                if cal_grid_idx is not None and len(cal_grid_idx) > 0 and self._freq_obj.kind == "intraday":
+                    upper_bound = cal_grid_idx.max()
+                    if bounds is not None and len(bounds) == 2 and bounds[1] is not None:
+                        bound_hi = pd.Timestamp(bounds[1])
+                        bound_hi = bound_hi.tz_localize("UTC") if bound_hi.tzinfo is None else bound_hi.tz_convert("UTC")
+                        bound_hi = bound_hi.tz_convert(money.index.tz) if money.index.tz is not None else bound_hi.tz_localize(None)
+                        upper_bound = min(upper_bound, bound_hi)
+                money = self._reindex_interior_grid(money, cal_grid_idx, upper_bound=upper_bound)
             short_ma = money.rolling(short_window, min_periods=short_window).mean()
             long_ma = money.rolling(long_window, min_periods=long_window).mean()
             return short_ma.div(long_ma.where(long_ma > 0.0, np.nan)).replace([np.inf, -np.inf], np.nan)
