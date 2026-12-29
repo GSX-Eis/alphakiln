@@ -279,9 +279,9 @@ def build_intraday_session_schedule(factor: Any, bucket_strategy_fn: Callable) -
     return IntradaySessionSchedule(
         frequency=frequency, view=view, start_date=factor.start_date, end_date=factor.end_date,
         sessions=sessions, daily_targets=_expand_group_arrays(active_daily),
-        session_available_at={s: pd.Timestamp(sess_max_ns[s], unit="ns", tz="UTC") for s in sessions if sess_max_ns[s] != _NAT_NS},
+        session_available_at={s: (pd.NaT if sess_max_ns[s] == _NAT_NS else pd.Timestamp(sess_max_ns[s], unit="ns", tz="UTC")) for s in sessions},
         signature=signature, groups=tuple(groups),
-        session_min_available_at={s: pd.Timestamp(sess_min_ns[s], unit="ns", tz="UTC") for s in sessions if sess_min_ns[s] != _NAT_NS},
+        session_min_available_at={s: (pd.NaT if sess_min_ns[s] == _NAT_NS else pd.Timestamp(sess_min_ns[s], unit="ns", tz="UTC")) for s in sessions},
         has_nat_available_at=any_nat,
     )
 

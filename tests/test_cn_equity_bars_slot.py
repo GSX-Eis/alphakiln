@@ -4680,3 +4680,34 @@ def test_nere3564_r2_lazy_gate_rejects_out_of_pool_rows(
     assert gate.causal_passed is False
     assert gate.resolved_reason == "fallback_pit_replay:out_of_pool_section_contamination"
 
+
+def test_nere3564_r3_lazy_gate_handles_session_without_availability(
+    native_5min_16d_db: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3564 R3 P1: lazy two-stage gate tolerates a session whose signal_available_at is all NaT."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    db, days = native_5min_16d_db
+    missing_day = days[3]
+    insts = ["000001.XSHE", "000002.XSHE"]
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min", adjustment="none")
+        original = slot.calendar.bar_grid
+
+        def missing_grid(*args, **kwargs):
+            grid = original(*args, **kwargs)
+            available = grid.timestamp_utc + pd.Timedelta("5min")
+            return grid.assign(signal_available_at=available.mask(grid.session_id.eq(missing_day)))
+
+        monkeypatch.setattr(slot.calendar, "bar_grid", missing_grid)
+        cls = _make_two_stage_5min_factor(chunk_sessions=3, window_days=2, with_calculate_factor=False)
+        fac = cls(
+            None, "missing_release", days[0], days[7], stock_pool=insts, slot=slot,
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, dynamic_pool_mode="factor",
+            stock_pools_by_period={days[0]: insts, missing_day: insts[1:], days[6]: insts},
+        )
+        gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False, on_failure="fallback")
+    assert gate.causal_passed is True
+    assert gate.resolved_reason == "intraday_two_stage"
+

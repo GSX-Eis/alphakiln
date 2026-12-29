@@ -4216,14 +4216,16 @@ def _verify_overlap_window_invariance(factor: Any, *, full_grid: pd.DataFrame, f
 
 def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any], n_truncations: int, n_pit_samples: int, rng: np.random.Generator, pit_enabled: bool, pit_factor_col: str, rtol: float, atol: float, bar_factor_frame: Any, price_adjusted_attr: str) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
     """Scope-Bound two-stage causal gate: single-pass chunk Stage-1 isolation/I7/parity + full-history Stage-2 matrix gate."""
+    from dataclasses import replace
     from utils.slots.intraday_clock import build_intraday_session_schedule
 
     if type(factor)._fetch_market_bars is not FactorBase._fetch_market_bars:
         return False, ["unverifiable_custom_fetch_market_bars"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
     chunk_sessions = intraday_streaming.resolve_intraday_chunk_sessions(factor)
     schedule = build_intraday_session_schedule(factor, bar_bridge._bucket_strategy)
-    all_sessions = list(schedule.sessions)
+    all_sessions = [s for s in schedule.sessions if pd.notna(schedule.session_min_available_at.get(s))]
     if len(all_sessions) < _MIN_OBSERVED_CUTOFFS: return _insufficient_observed_rejection()
+    chunk_schedule = schedule if len(all_sessions) == len(schedule.sessions) else replace(schedule, sessions=tuple(all_sessions))
     dyn_active, daily_parts, split_sessions, pool_sessions = _is_dynamic_pool_active(factor), [], [], []
     pfn, declared_psi = (bar_bridge._pool_mask if dyn_active else None), _declared_price_scale_invariant(factor)
     sess_avail = schedule.session_available_at
@@ -4245,7 +4247,11 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
     sample_cap, probed_s, checked_unobs, checked_shock = max(3, min(len(all_sessions), n_truncations + 2)), set(), False, False
     stage1_psi, stage1_scale_obs, stage1_pit_cutoffs, prev_fac, prev_pool, prev_c_in = None, False, [], {}, None, None
 
-    for c_idx, (c_sessions, chunk_clock) in enumerate(intraday_streaming.iter_session_chunks(schedule, chunk_sessions)):
+    for c_idx, (c_sessions, chunk_clock) in enumerate(intraday_streaming.iter_session_chunks(chunk_schedule, chunk_sessions)):
+        if schedule.has_nat_available_at:
+            chunk_clock = chunk_clock.loc[chunk_clock[_AVAILABLE].notna()]
+            if chunk_clock.empty:
+                continue
         cc = chunk_clock[_AVAILABLE].max()
         c_bars, c_raw, c_cals = bar_bridge._read_slot_bars(factor, execution=False, expected=chunk_clock, as_of=cc, adjust_signal=False)
         if getattr(c_bars, "attrs", {}).get(price_adjusted_attr) or getattr(c_raw, "attrs", {}).get(price_adjusted_attr):
@@ -4293,7 +4299,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
         if f_cols and state["reason"] is None and pit_enabled and len(probed_s) < sample_cap:
             cands = list(dict.fromkeys([*c_splits[:1], *c_pools[:1], *([c_sessions[0]] if c_idx == 0 else []), *([c_sessions[-1]] if c_idx in (n_chunks // 2, n_chunks - 1) else [])]))
             for s in cands:
-                if state["reason"] is not None or len(probed_s) >= sample_cap or s in probed_s: continue
+                if state["reason"] is not None or len(probed_s) >= sample_cap or s in probed_s or pd.isna(sess_avail.get(s)): continue
                 single_in = c_in.loc[c_in["session_id"].astype(str).eq(s)].copy()
                 if not single_in["observed"].any(): continue
                 probed_s.add(s); s_label = _format_ts(sess_avail[s])
@@ -4350,7 +4356,9 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
     obs_cutoffs = sorted(pd.DatetimeIndex(daily_times.loc[obs_mask].dropna().drop_duplicates()))
     interior, trunc_cutoffs, price_scale_invariant = obs_cutoffs[:-1], [], (False if stage1_psi is False else None)
     if state["reason"] is None:
-        split_cutoffs, pool_cutoffs = [sess_avail[s] for s in split_sessions if sess_avail[s] in set(interior)], [sess_avail[s] for s in pool_sessions if sess_avail[s] in set(interior)]
+        interior_set = set(interior)
+        split_cutoffs = [ts for s in split_sessions if pd.notna(ts := sess_avail.get(s)) and ts in interior_set]
+        pool_cutoffs = [ts for s in pool_sessions if pd.notna(ts := sess_avail.get(s)) and ts in interior_set]
         period_cutoffs = _find_period_boundary_cutoffs(interior, obs_cutoffs)
         trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=list(dict.fromkeys([*pool_cutoffs, *split_cutoffs[:2], *period_cutoffs[:1]])))
         full_out, full_union_out = (_eval_stage2_frame(factor, full_daily, return_unfiltered=True) if (dyn_active and getattr(factor, "dynamic_pool_mode", "factor") == "factor") else (_eval_stage2_frame(factor, full_daily), None))
