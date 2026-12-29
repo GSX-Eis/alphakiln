@@ -570,3 +570,52 @@ def test_nere3170_invalid_annual_trading_days_rejected(bad_days: object) -> None
         summarize_yearly(np.array([1.0]), np.array(["2024-01-02"], dtype=object), np.array([0.0]), np.array(["2024-01-02"], dtype=object), book=100.0, capital_base=100.0, annual_trading_days=bad_days)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="annual_trading_days"):
         compute_record_metrics(empty_rec, book=100.0, capital_base=100.0, annual_trading_days=bad_days)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(("case_id", "pnl"), [
+    ("c1_float_noise", np.array([0.1 + 0.2, 0.3, 0.3, 0.3], dtype=np.float64)),
+    ("c2_large_offset_noise", np.array([100.0, 100.0 + 1e-12, 100.0, 100.0], dtype=np.float64)),
+    ("negative_offset_noise", np.array([-100.0, -100.0 - 1e-12, -100.0, -100.0], dtype=np.float64)),
+])
+def test_nere3570_h2_summarize_window_and_yearly_near_constant(case_id: str, pnl: np.ndarray) -> None:
+    """NERE-3570 C1/C2 (H2, I1): near-constant float-noise PnL returns None Sharpe & Fitness."""
+    turnover = np.ones(len(pnl), dtype=np.float64)
+    sharpe, returns, _, to, _, fitness = summarize_window(
+        pnl, turnover, book=100.0, capital_base=100.0, annual_trading_days=252.0,
+    )
+    assert sharpe is None and fitness is None, case_id
+    assert returns is not None and to is not None
+
+    active_2024 = np.array([0.1, 0.3, 0.2, 0.4], dtype=np.float64)
+    dates = np.array(
+        [f"2023-12-{25 + i:02d}" for i in range(len(pnl))]
+        + [f"2024-01-{2 + i:02d}" for i in range(len(active_2024))],
+        dtype=object,
+    )
+    yearly = summarize_yearly(
+        np.concatenate([pnl, active_2024]), dates, np.ones(len(dates), dtype=np.float64), dates,
+        book=100.0, capital_base=100.0, annual_trading_days=252.0,
+    )
+    by_year = {item.year: item for item in yearly}
+    assert by_year[2023].sharpe is None
+    assert by_year[2024].sharpe is not None and np.isfinite(by_year[2024].sharpe)
+
+
+@pytest.mark.parametrize("scale", [1e-4, 0.01, 1.0, 100.0])
+def test_nere3570_h2_summarize_window_scale_invariance_and_low_vol(scale: float) -> None:
+    """NERE-3570 C3/C4 (H2): positive scale invariance and genuine low-vol offset preservation."""
+    base = np.array([0.0001, 0.0002, 0.0001, 0.0003], dtype=np.float64)
+    turnover = np.ones(4, dtype=np.float64)
+    ref_sharpe = summarize_window(base, turnover, book=100.0, capital_base=100.0, annual_trading_days=252.0)[0]
+    scaled_sharpe = summarize_window(
+        scale * base, turnover, book=100.0, capital_base=100.0, annual_trading_days=252.0,
+    )[0]
+    assert ref_sharpe is not None and scaled_sharpe is not None
+    assert np.isfinite(scaled_sharpe) and np.isclose(scaled_sharpe, ref_sharpe, rtol=1e-9, atol=0.0)
+
+    low_vol = 1.0 + 1e-6 * np.array([0.0, 1.0, -1.0, 2.0], dtype=np.float64)
+    lv_sharpe, _, _, _, _, lv_fitness = summarize_window(
+        low_vol, turnover, book=100.0, capital_base=100.0, annual_trading_days=252.0,
+    )
+    assert lv_sharpe is not None and np.isfinite(lv_sharpe)
+    assert lv_fitness is not None and np.isfinite(lv_fitness)

@@ -1575,3 +1575,86 @@ def test_nere3502_date_only_weekly_excludes_incomplete_calendar_week(
         )
         assert (result.status, result.n_calendar_sessions, result.annual_trading_days) == ("ok", 2, 52.0)
         assert list(result.aligned_returns.index) == expected_dates
+
+
+@pytest.mark.parametrize(("case_id", "series"), [
+    ("c1_float_noise", np.array([0.1 + 0.2, 0.3, 0.3, 0.3], dtype=np.float64)),
+    ("c2_large_offset_noise", np.array([100.0, 100.0 + 1e-12, 100.0, 100.0], dtype=np.float64)),
+])
+def test_nere3570_h2_portfolio_sharpe_near_constant_and_delta_sharpe(case_id: str, series: np.ndarray) -> None:
+    """NERE-3570 C1/C2 (H2, I1): near-constant returns yield None Sharpe in _sharpe, delta-Sharpe, and drop-Top-k."""
+    from backtest_and_analysis.execution_record.portfolio_analysis import _sharpe
+
+    assert _sharpe(series, 252.0) is None, case_id
+
+    cal = SessionCalendar("XSHG", "2024-01-02", "2024-01-10")
+    days = [ts.strftime("%Y-%m-%d") for ts in cal.sessions()[:6]]
+    cand = pd.Series(series, index=days[:4])
+    bench = pd.Series([0.01, -0.02, 0.015, 0.005], index=days[:4])
+    res_trunc = compute_delta_sharpe(cand, bench, session_calendar=cal, start_date=days[0], end_date=days[3])
+    assert res_trunc.candidate_sharpe is None and res_trunc.blended_sharpe is None and res_trunc.delta_sharpe is None
+    assert res_trunc.status == "insufficient_variance"
+
+    # I1 prefix invariance (buy_and_hold slicing): future sessions beyond end_date do not alter degeneracy outcome.
+    res_bah_trunc = compute_delta_sharpe(
+        cand, bench, session_calendar=cal, start_date=days[0], end_date=days[3], rebalance="buy_and_hold",
+    )
+    assert res_bah_trunc.candidate_sharpe is None and res_bah_trunc.delta_sharpe is None
+    assert res_bah_trunc.status == "insufficient_variance"
+    cand_ext = pd.concat([cand, pd.Series([0.5, -0.5], index=days[4:6])])
+    bench_ext = pd.concat([bench, pd.Series([0.2, -0.2], index=days[4:6])])
+    res_bah_ext = compute_delta_sharpe(
+        cand_ext, bench_ext, session_calendar=cal, start_date=days[0], end_date=days[3], rebalance="buy_and_hold",
+    )
+    assert (res_bah_ext.status, res_bah_ext.candidate_sharpe, res_bah_ext.delta_sharpe) == (
+        res_bah_trunc.status, res_bah_trunc.candidate_sharpe, res_bah_trunc.delta_sharpe,
+    )
+
+    # analyze_drop_top_k: dropping the single profitable event leaves near-constant daily PnL -> sharpe/fitness None.
+    eq_dates = days[:4]
+    ts = [datetime.fromisoformat(f"{d}T15:00:00+00:00") for d in eq_dates]
+    base_pnls = series.copy()
+    base_pnls[0] += 10.0
+    eq = pa.table({
+        "timestamp_utc": pa.array(ts, type=pa.timestamp("ns", tz="UTC")),
+        "session_date": pa.array(eq_dates, type=pa.string()),
+        "equity": pa.array(1000.0 + np.cumsum(base_pnls), type=pa.float64()),
+        "pnl": pa.array(base_pnls, type=pa.float64()),
+    }, schema=TABLE_SCHEMAS["equity"])
+    fills = pa.table({
+        "fill_id": ["f_open", "f_close"],
+        "timestamp_utc": pa.array([
+            datetime.fromisoformat(f"{eq_dates[0]}T02:00:00+00:00"),
+            datetime.fromisoformat(f"{eq_dates[0]}T06:00:00+00:00"),
+        ], type=pa.timestamp("ns", tz="UTC")),
+        "instrument_id": ["A", "A"],
+        "side": ["BUY", "SELL"],
+        "qty": [1.0, 1.0],
+        "price": [100.0, 110.0],
+        "multiplier": [1.0, 1.0],
+        "fee": [0.0, 0.0],
+        "leg_id": [None, None],
+        "spread_group_id": ["ev1", "ev1"],
+        "fill_kind": ["regular", "regular"],
+    }, schema=TABLE_SCHEMAS["fills"])
+    drop_res = analyze_drop_top_k(
+        _make_record(fills=fills, equity=eq, calendar_id="XSHG"),
+        k=1, book=100.0, capital_base=100.0, session_calendar=cal,
+    )
+    assert drop_res.adjusted_metrics.sharpe is None and drop_res.adjusted_metrics.fitness is None
+
+
+@pytest.mark.parametrize("scale", [1e-4, 0.01, 1.0, 100.0])
+def test_nere3570_h2_portfolio_sharpe_scale_invariance_and_low_vol(scale: float) -> None:
+    """NERE-3570 C3/C4 (H2): positive scale invariance and genuine low-vol offset preservation in _sharpe."""
+    from backtest_and_analysis.execution_record.portfolio_analysis import _sharpe
+
+    base = np.array([0.0001, 0.0002, 0.0001, 0.0003], dtype=np.float64)
+    ref = _sharpe(base, 252.0)
+    scaled = _sharpe(scale * base, 252.0)
+    assert ref is not None and scaled is not None
+    assert np.isfinite(scaled) and np.isclose(scaled, ref, rtol=1e-9, atol=0.0)
+
+    low_vol = 1.0 + 1e-6 * np.array([0.0, 1.0, -1.0, 2.0], dtype=np.float64)
+    lv = _sharpe(low_vol, 252.0)
+    assert lv is not None and np.isfinite(lv)

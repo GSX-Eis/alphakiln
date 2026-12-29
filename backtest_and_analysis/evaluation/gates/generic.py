@@ -1275,10 +1275,13 @@ def _extract_split_ic_metric(
         return True, (float(resolved_dir) * v if v is not None else None), (
             None if v is not None else f"{metric}_missing"
         ), {}
-    if metric == "positive_ic_ratio" and resolved_dir == 1:
-        if (p := _finite(ic_o.get("positive_fraction"))) is not None:
+    if metric == "positive_ic_ratio" and resolved_dir in (1, -1):
+        field = "positive_fraction" if resolved_dir == 1 else "negative_fraction"
+        if (p := _finite(ic_o.get(field))) is not None and 0.0 <= p <= 1.0:
             return True, p, None, {}
-        return True, None, "positive_ic_ratio_missing", {}
+        if resolved_dir == 1:
+            return True, None, "positive_ic_ratio_missing", {}
+        return False, None, None, {}
     return False, None, None, {}
 
 

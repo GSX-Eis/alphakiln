@@ -1626,3 +1626,115 @@ def test_cb8_unavailable_config_with_other_direction(tmp_path: Path) -> None:
         con.execute("UPDATE bar_evaluation_runs SET data_identity=?, summary_sha256=?", [json.dumps({"direction": 1}), "0"])
     v = evaluate_gate_v2(_req("duckdb_bar_evaluation", db, direction=1, ref_extra={"identity_hash": "id_1"}), profiles_dir=tmp_path)
     assert v.status == "indeterminate" and v.checks["sh"].reason == "portfolio_direction_mismatch" and v.checks["sh"].statistic is None
+
+
+@pytest.mark.parametrize("direction", [-1, "auto_from_is_mean_ic"])
+def test_nere3570_h4_reverse_positive_ic_ratio_uses_purged_negative_fraction(
+    tmp_path: Path, direction: int | str,
+) -> None:
+    """NERE-3570 C5 (H4, I1/I2): direction=-1/auto consumes split negative_fraction (not 1 - positive_fraction)."""
+    _prof(tmp_path, "rev_ic", [_chk("pos", "positive_ic_ratio", ">", 0.5)])
+    s = _bar_summary(_IS_DAYS, oos_rows=_OOS_DAYS, split_purged=2)
+    train_ic = s["splits"]["train"]["horizons"][0]["ic"]
+    train_ic.update(mean=-0.05, positive_fraction=0.0, negative_fraction=0.75)
+    p = tmp_path / "reverse.json"
+    p.write_text(json.dumps(s), encoding="utf-8")
+    v = evaluate_gate_v2(_req("bar_evaluation_summary", p, "rev_ic", direction=direction), profiles_dir=tmp_path)
+    assert v.status == "passed" and v.checks["pos"].statistic == pytest.approx(0.75)
+
+
+@pytest.mark.parametrize(("case_id", "split_purged", "with_cs", "neg_val", "exp_reason"), [
+    ("c6_legacy_missing_purged", 2, True, "__omit__", "purged_train_series_unavailable"),
+    ("c6_none_purged", 2, True, None, "purged_train_series_unavailable"),
+    ("c6_nan_purged", 2, True, float("nan"), "purged_train_series_unavailable"),
+    ("c6_below_zero_purged", 2, True, -0.1, "purged_train_series_unavailable"),
+    ("c6_above_one_purged", 2, True, 1.5, "purged_train_series_unavailable"),
+    ("c6_bool_purged", 2, True, True, "purged_train_series_unavailable"),
+    ("c6_legacy_unpurged_no_cs", 0, False, "__omit__", "positive_ic_ratio_missing"),
+])
+def test_nere3570_h4_reverse_positive_ic_ratio_missing_or_invalid_fails_closed(
+    tmp_path: Path, case_id: str, split_purged: int, with_cs: bool, neg_val: Any, exp_reason: str,
+) -> None:
+    """NERE-3570 C6 (H4, I1): missing/invalid negative_fraction never falls back to unpurged cross_sections."""
+    _prof(tmp_path, "rev_ic", [_chk("pos", "positive_ic_ratio", ">", 0.5)])
+    s = _bar_summary(_IS_DAYS, oos_rows=_OOS_DAYS, split_purged=split_purged)
+    train_ic = s["splits"]["train"]["horizons"][0]["ic"]
+    train_ic.update(mean=-0.05, positive_fraction=0.0)
+    if neg_val != "__omit__":
+        train_ic["negative_fraction"] = neg_val
+    if not with_cs:
+        s["cross_sections"] = []
+    p = tmp_path / f"{case_id}.json"
+    p.write_text(json.dumps(s, allow_nan=True), encoding="utf-8")
+    v = evaluate_gate_v2(_req("bar_evaluation_summary", p, "rev_ic", direction=-1), profiles_dir=tmp_path)
+    assert v.status == "indeterminate" and v.checks["pos"].reason == exp_reason and v.checks["pos"].statistic is None
+
+
+def test_nere3570_h4_ic_summary_and_build_bar_splits_emit_negative_fraction(tmp_path: Path) -> None:
+    """NERE-3570 C7 (H4): _ic_summary and build_bar_splits emit strict negative_fraction with zeros in denominator."""
+    import numpy as np
+    import pandas as pd
+    from backtest_and_analysis.evaluation.cross_section import _ic_summary, evaluate_cross_section
+    from backtest_and_analysis.evaluation.panel import EvaluationPanel
+    from backtest_and_analysis.evaluation.split import SplitConfig, SplitEvaluation
+    from backtest_and_analysis.time_series.inference import build_bar_splits
+
+    s_mix = _ic_summary(np.array([-0.1, -0.2, 0.0, 0.05], dtype=np.float64))
+    assert s_mix.positive_fraction == pytest.approx(0.25)
+    assert s_mix.negative_fraction == pytest.approx(0.50)
+
+    s_empty = _ic_summary(np.array([], dtype=np.float64))
+    assert math.isnan(s_empty.positive_fraction) and s_empty.negative_fraction is not None and math.isnan(s_empty.negative_fraction)
+
+    s_single = _ic_summary(np.array([-0.1], dtype=np.float64))
+    assert s_single.positive_fraction == 0.0 and s_single.negative_fraction == 1.0
+
+    s_zero_std = _ic_summary(np.array([-0.2, -0.2], dtype=np.float64))
+    assert s_zero_std.positive_fraction == 0.0 and s_zero_std.negative_fraction == 1.0
+
+    # End-to-end build_bar_splits -> summary JSON -> evaluate_gate_v2(direction=-1) with split_purged=2.
+    # 4 cross-sections with Spearman ICs: -1.0, -1.0, 0.0 (anti-symmetric ties -> 0), +1.0 -> neg=0.5, pos=0.25.
+    dts = pd.DatetimeIndex(["2020-01-02", "2020-01-03", "2020-01-06", "2020-01-07"], tz="UTC")
+    assets = pd.Index(["A", "B", "C", "D"])
+    factor = np.array([[1., 2., 3., 4.], [1., 2., 3., 4.], [1., 2., 3., 4.], [1., 2., 3., 4.]])
+    ret = np.array([[4., 3., 2., 1.], [4., 3., 2., 1.], [2., 4., 1., 3.], [1., 2., 3., 4.]])
+    # Verify exact IC row values: row 2 has rank(factor)=[1,2,3,4], rank(ret)=[2,4,1,3], cov = 0 -> IC = 0.0.
+    idx = pd.MultiIndex.from_product([dts, assets], names=["datetime", "asset"])
+    panel = EvaluationPanel.from_long(pd.DataFrame({"factor": factor.ravel(), 1: ret.ravel()}, index=idx))
+    cs_res = evaluate_cross_section(panel, hac_lag=0, frequency="bar", min_samples=3, n_quantiles=2)
+    assert cs_res.horizons[1].ic_summary.positive_fraction == pytest.approx(0.25)
+    assert cs_res.horizons[1].ic_summary.negative_fraction == pytest.approx(0.50)
+
+    split_cfg = SplitConfig(train_end=pd.Timestamp("2020-01-07", tz="UTC"), oos_start=pd.Timestamp("2020-01-08", tz="UTC"))
+    valid_map = {1: np.ones_like(ret, dtype=bool)}
+    splits = build_bar_splits(
+        [("1d", None, {
+            "train": SplitEvaluation(cs_res, valid_map, {1: 2}, None, None),
+            "oos": SplitEvaluation(cs_res, valid_map, {1: 0}, None, None),
+        })],
+        horizons=(1,), mode="cross_sectional", split=split_cfg,
+    )
+    train_ic = splits["train"]["horizons"][0]["ic"]
+    assert train_ic["positive_fraction"] == pytest.approx(0.25)
+    assert train_ic["negative_fraction"] == pytest.approx(0.50)
+
+    # Round-trip serialized split payload through evaluate_gate_v2(direction=-1).
+    _prof(tmp_path, "rev_e2e", [_chk("pos", "positive_ic_ratio", ">=", 0.5)])
+    s = _bar_summary(
+        [(d.strftime("%Y-%m-%d"), 0.5) for d in dts],
+        oos_rows=[("2020-01-08", -0.5)],
+        split_purged=2,
+    )
+    for sp_name in ("train", "oos"):
+        s["splits"][sp_name]["train_end"] = "2020-01-07"
+        s["splits"][sp_name]["oos_start"] = "2020-01-08"
+    s["splits"]["train"]["horizons"][0]["ic"] = train_ic
+    s["splits"]["train"]["horizons"][0]["grid_start_utc"] = dts[0].isoformat()
+    s["splits"]["train"]["horizons"][0]["grid_end_utc"] = dts[-1].isoformat()
+    p = tmp_path / "e2e_splits.json"
+    p.write_text(json.dumps(s, default=str), encoding="utf-8")
+    v = evaluate_gate_v2(
+        _req("bar_evaluation_summary", p, "rev_e2e", direction=-1, start="2020-01-02", end="2020-01-07"),
+        profiles_dir=tmp_path,
+    )
+    assert v.status == "passed" and v.checks["pos"].statistic == pytest.approx(0.50)

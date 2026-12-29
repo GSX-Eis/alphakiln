@@ -578,3 +578,29 @@ def test_cb2_subnormal_and_asymmetric_scales_fail_closed_without_warnings(
     assert res.reason == "degenerate_hac_variance", case_id
     assert res.calibration_status == "uncalibrated"
     _assert_all_stats_nan(res)
+
+
+@pytest.mark.parametrize(("case_id", "values"), [
+    ("c1_float_noise", np.array([0.1 + 0.2, 0.3, 0.3, 0.3], dtype=np.float64)),
+    ("c2_large_offset_noise", np.array([100.0, 100.0 + 1e-12, 100.0, 100.0], dtype=np.float64)),
+])
+def test_nere3570_h2_spanning_sharpe_near_constant_is_nan(case_id: str, values: np.ndarray) -> None:
+    """NERE-3570 C1/C2 (H2): near-constant float-noise series returns NaN in spanning._sharpe."""
+    from backtest_and_analysis.evaluation.spanning import _sharpe
+
+    assert np.isnan(_sharpe(values, math.sqrt(252.0))), case_id
+
+
+@pytest.mark.parametrize("scale", [1e-4, 0.01, 1.0, 100.0])
+def test_nere3570_h2_spanning_sharpe_scale_invariance_and_low_vol(scale: float) -> None:
+    """NERE-3570 C3/C4 (H2): positive scale invariance and genuine low-vol offset preservation in spanning._sharpe."""
+    from backtest_and_analysis.evaluation.spanning import _sharpe
+
+    base = np.array([0.0001, 0.0002, 0.0001, 0.0003], dtype=np.float64)
+    ann_sqrt = math.sqrt(252.0)
+    ref = _sharpe(base, ann_sqrt)
+    scaled = _sharpe(scale * base, ann_sqrt)
+    assert np.isfinite(ref) and np.isfinite(scaled) and np.isclose(scaled, ref, rtol=1e-9, atol=0.0)
+
+    low_vol = 1.0 + 1e-6 * np.array([0.0, 1.0, -1.0, 2.0], dtype=np.float64)
+    assert np.isfinite(_sharpe(low_vol, ann_sqrt))
