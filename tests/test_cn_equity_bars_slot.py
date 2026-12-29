@@ -5241,3 +5241,110 @@ def test_nere3619_r1_p1_4_stage1_hoist_matches_independent_daily_normalization()
         expected.sort_values(keys).reset_index(drop=True),
     )
 
+
+def test_two_stage_pit_prioritizes_split_across_chunks(_native_5min_20d_db):
+    """NERE-3647 (CB-5): later-chunk split day preempts earlier-chunk random sample under n_pit_samples=1."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    db, days = _native_5min_20d_db
+    seed = next(
+        i for i in range(64)
+        if 1 <= np.random.default_rng(i).choice(len(days), size=1, replace=False)[0] < 8
+    )
+    cls = _make_two_stage_5min_factor(
+        chunk_sessions=2, window_days=2, with_calculate_factor=False
+    )
+    with _open_ro(db) as conn:
+        factor = cls(
+            None, "split_across_chunks", days[0], days[-1], stock_pool=["000001.XSHE"],
+            slot=build_cn_equity_bars(conn, frequency="5min"), data_frequency="5min",
+            output_frequency="1d", analysis_mode="cross_sectional",
+        )
+        gate = verify_factor_causality(
+            factor, seed=seed, n_truncations=1, n_pit_samples=1, use_cache=False,
+        )
+    assert len(gate.pit_sample_cutoffs) == len(gate.effective_pit_comparisons) == 1
+    assert gate.pit_sample_cutoffs[0].startswith(days[8])
+    assert gate.effective_pit_comparisons[0]["valid_finite_count"] > 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["uncomparable_split_keeps_random", "split_evicts_pool_change_budget2", "split_i7_failure_fail_closed"],
+)
+def test_nere3647_cb5_two_stage_pit_cross_chunk_priority_boundaries(
+    _native_5min_20d_db: tuple[Path, list[str]], case: str,
+) -> None:
+    """NERE-3647 (CB-5 / I7): cross-chunk split eviction keeps valid random on NaN split, preserves priority order, and fails closed on I7 leak."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.contracts.factor_contract import FactorContract
+
+    db, days = _native_5min_20d_db
+    seed = next(
+        i for i in range(64)
+        if 1 <= np.random.default_rng(i).choice(len(days), size=1, replace=False)[0] < 8
+    )
+    split_day = days[8]
+    base = _make_two_stage_5min_factor(
+        chunk_sessions=2,
+        window_days=2,
+        with_calculate_factor=False,
+        contract=FactorContract(price_scale_invariant=True) if case == "split_i7_failure_fail_closed" else None,
+    )
+    if case == "uncomparable_split_keeps_random":
+        class _Fac(base):
+            def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                out = super().reduce_intraday_session(bar_chunk)
+                out.loc[out["session_id"].astype(str).eq(split_day), "intra_stat"] = np.nan
+                return out
+    elif case == "split_i7_failure_fail_closed":
+        class _Fac(base):
+            def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                out = super().reduce_intraday_session(bar_chunk)
+                if split_day in set(bar_chunk["session_id"].astype(str)):
+                    nom = bar_chunk.loc[bar_chunk["observed"]].groupby(["session_id", "instrument_id"], sort=False)["close"].mean().reset_index()
+                    out = out.merge(nom, on=["session_id", "instrument_id"], how="left")
+                    mask = out["session_id"].astype(str).eq(split_day)
+                    out.loc[mask, "intra_stat"] = out.loc[mask, "close"]
+                    out = out.drop(columns=["close"])
+                return out
+    else:
+        _Fac = base
+
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        if case == "split_evicts_pool_change_budget2":
+            insts = ["000001.XSHE", "000002.XSHE"]
+            pools = {days[0]: insts, days[3]: ["000001.XSHE"], days[5]: insts}
+            fac = _Fac(
+                None, f"nere3647_{case}", days[0], days[-1], stock_pool=insts, slot=slot,
+                data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+                use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools,
+            )
+            gate = verify_factor_causality(fac, seed=seed, n_truncations=1, n_pit_samples=2, use_cache=False)
+            assert gate.causal_passed is True
+            assert len(gate.pit_sample_cutoffs) == len(gate.effective_pit_comparisons) == 2
+            assert list(gate.pit_sample_cutoffs) == sorted(gate.pit_sample_cutoffs)
+            assert [c["cutoff"] for c in gate.effective_pit_comparisons] == list(gate.pit_sample_cutoffs)
+            assert any(c.startswith(split_day) for c in gate.pit_sample_cutoffs)
+            assert any(c[:10] in (days[3], days[5]) for c in gate.pit_sample_cutoffs)
+            assert all(c["valid_finite_count"] > 0 for c in gate.effective_pit_comparisons)
+        else:
+            fac = _Fac(
+                None, f"nere3647_{case}", days[0], days[-1], stock_pool=["000001.XSHE"], slot=slot,
+                data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+            )
+            gate = verify_factor_causality(
+                fac, seed=seed, n_truncations=1, n_pit_samples=1, use_cache=False, on_failure="fallback",
+            )
+            if case == "uncomparable_split_keeps_random":
+                assert gate.causal_passed is True
+                assert len(gate.pit_sample_cutoffs) == len(gate.effective_pit_comparisons) == 1
+                assert not gate.pit_sample_cutoffs[0].startswith(split_day)
+                assert gate.pit_sample_cutoffs[0][:10] in days[1:8]
+                assert gate.effective_pit_comparisons[0]["valid_finite_count"] > 0
+            else:
+                assert gate.causal_passed is False
+                assert gate.fast_path_allowed is False
+                assert gate.failure_reason == "lookahead_price_scale_invariant_contract_mismatch"
+
