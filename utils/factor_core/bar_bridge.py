@@ -10,9 +10,13 @@ from utils.contracts.factor_bridge import mask_bar_grid_out_of_pool
 from utils.market_db.identity import slot_market_db_identity
 from utils.data_revision import capture_factor_inputs, carry_factor_inputs, frame_digest, window_factor_input_fingerprint
 from utils.data_store import trusted_framework_db_read
-from utils.factor_core.batch_shared_bar_context import get_active_batch_shared_bar_context
 from utils.price_adjustment import PRICE_ADJUSTED_ATTR, adjust_execution_grid_prices
 from utils.session_calendar import calendar_timezone, pin_overrides_cache
+from utils.slots.batch_bar_context import get_active_batch_shared_bar_context
+from utils.slots.frame_helpers import (
+    _bucket_strategy, _merge_raw_coverage, _metadata_for, _raw_coverage_attrs,
+    _session_rollup, _slot_factor_column, _uses_factor_adjusted_pricing,
+)
 
 
 def initialize_frequency_route(
@@ -49,70 +53,12 @@ def initialize_frequency_route(
             raise ValueError('Bar output_frequency must match data_frequency or be daily/1d')
 
 
-def _session_rollup(self) -> bool:
-    freq = getattr(getattr(self, '_frequency_route', None), 'frequency', None)
-    return freq is not None and freq.kind == 'intraday' and getattr(self, 'output_frequency', None) in ('daily', '1d')
-
-
-def _bucket_strategy(feed, frequency, instrument, *, allow_missing: bool = False):
-    strategy = getattr(feed, 'bucket_strategy', None)
-    # Native futures publish the bucket choice in the physical catalog.
-    if getattr(getattr(feed, 'calendar', None), 'is_domestic_futures', False) and strategy is None:
-        if (catalog := getattr(feed, 'catalog', None)) is not None:
-            contracts = list(feed.specs) if instrument == feed.root else [instrument]
-            strategies = set()
-            for contract in contracts:
-                try: strategies.add(catalog.resolve(frequency.canonical, contract, asset_class='futures').bucket_strategy)
-                except LookupError: continue
-            if not strategies and allow_missing: return None
-            if len(strategies) != 1:
-                raise ValueError(f'Expected one bucket strategy for {instrument} at {frequency.canonical}')
-            strategy = strategies.pop()
-    return strategy
-
-
-def _metadata_for(slot, instrument, calendar, as_of) -> dict:
-    from dataclasses import asdict
-    from datetime import date as _date
-
-    try:
-        spec = slot.universe.instrument_spec(instrument)
-    except (KeyError, ValueError):
-        contract = slot.universe.resolve_active_contract(instrument, as_of_utc=as_of)
-        spec = slot.universe.instrument_spec(contract)
-    spec_dict = {k: v.isoformat() if isinstance(v, _date) else v for k, v in asdict(spec).items()}
-    meta = {**spec_dict, 'instrument_id': instrument, 'point_value': spec.contract_multiplier,
-            'contract_expiry': spec_dict.get('expiry_date'), 'timezone': getattr(calendar, 'timezone', None),
-            'calendar_id': getattr(calendar, 'calendar_id', None),
-            'rth_reference_calendar': getattr(calendar, 'rth_reference_calendar', None)}
-    feed_meta = getattr(getattr(slot, 'bar_feed', None), 'metadata', None)
-    if isinstance(feed_meta, pd.DataFrame) and {'instrument_id', 'price_adjustment'} <= set(feed_meta):
-        matched = feed_meta.loc[feed_meta['instrument_id'].eq(instrument), 'price_adjustment']
-        if not matched.empty:
-            meta['price_adjustment'] = matched.iloc[0]
-    return meta
-
-
 _BAR_KEYS = ['timestamp_utc', 'instrument_id']
 _AVAILABLE = 'signal_available_at'
 _INTRADAY_STREAMING_REASONS = frozenset({
     'dynamic_pit_intraday_two_stage', 'intraday_two_stage',
     'dynamic_pit_intraday_overlap', 'intraday_overlap',
 })
-
-
-def _raw_coverage_attrs(coverage: dict) -> dict:
-    bounds = [pair for axis in coverage.values() for pair in axis.values()]
-    return dict(coverage, raw_coverage_start_utc=min((a for a, _ in bounds if pd.notna(a)), default=pd.NaT),
-                raw_coverage_end_utc=max((b for _, b in bounds if pd.notna(b)), default=pd.NaT))
-
-
-def _merge_raw_coverage(coverage: dict, attrs: dict) -> None:
-    for name in ('raw_coverage_by_instrument', 'raw_coverage_by_key'):
-        axis = coverage.setdefault(name, {})
-        for key, (start, end) in attrs[name].items():
-            ps, pe = axis.get(key, (pd.NaT, pd.NaT))
-            axis[key] = (min((a for a in (ps, start) if pd.notna(a)), default=pd.NaT), max((b for b in (pe, end) if pd.notna(b)), default=pd.NaT))
 
 
 @trusted_framework_db_read()
@@ -458,17 +404,6 @@ def get_bar_factor_frame(self, force_recalculate: bool = False) -> pd.DataFrame:
     values = bar_factor_frame(panel)
     aligned = self.market_bar_grid[_BAR_KEYS].merge(values, on=_BAR_KEYS, how='left', validate='one_to_one')
     return mask_incomplete_bars(aligned, panel.attrs['incomplete_bar_keys']).sort_values(_BAR_KEYS).reset_index(drop=True)
-
-
-def _uses_factor_adjusted_pricing(self) -> bool:
-    slot = getattr(self, 'slot', None)
-    return bool(getattr(slot, 'adjustment_policy', None) == 'dynamic_pit' or getattr(slot, 'uses_factor_adjusted_pricing', False))
-
-
-def _slot_factor_column(self) -> str:
-    """Resolve factor column via Slot/feed contract; preserve custom overrides when feed allows."""
-    feed = getattr(getattr(self, 'slot', None), 'bar_feed', None)
-    return self.pit_factor_column if getattr(feed, 'allows_custom_pit_factor_column', False) else 'factor'
 
 
 def _prepared_execution_grid(self, price_type: str, *, adjusted: bool = True) -> tuple[pd.DataFrame, dict]:
