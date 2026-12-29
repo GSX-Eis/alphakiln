@@ -4243,10 +4243,13 @@ def _run_stage1_dynamic_pool_isolation_probe(
             f_cols, _format_ts(sess_avail[s]), ctype, "out_of_pool_section_contamination",
         )
 
+    c_pool_set = set(c_pools)
     if dyn_mode != "factor":
         for s in prio_sessions:
-            if state["reason"] is not None or budget["raw"] >= 2 or pd.isna(sess_avail.get(s)):
-                break
+            is_pb = s in c_pool_set
+            key, cap = ("raw_pool", 2) if is_pb else ("raw", 1)
+            if state["reason"] is not None or budget[key] >= cap or pd.isna(sess_avail.get(s)):
+                continue
             s_ref = ref_red.loc[ref_sess.eq(s)].reset_index(drop=True)
             pm_ref = bar_bridge._pool_mask(factor, s_ref) if not s_ref.empty else np.zeros(0, dtype=bool)
             if not pm_ref.any():
@@ -4255,14 +4258,16 @@ def _run_stage1_dynamic_pool_isolation_probe(
             if not (s_in["observed"].astype(bool).to_numpy() & bar_bridge._pool_mask(factor, s_in)).any():
                 continue
             _cmp_subset(_append_ghost_out_of_pool_instrument(s_in), s_ref, set(s_ref.loc[pm_ref, "instrument_id"]), s, "stage1_dynamic_pool_out_of_pool_isolation")
-            budget["raw"] += 1
-            if not c_pools:
+            budget[key] += 1
+            if not is_pb:
                 break
         return
 
     for s in prio_sessions:
-        if state["reason"] is not None or budget["future"] >= 2 or pd.isna(sess_avail.get(s)):
-            break
+        is_pb = s in c_pool_set
+        key, cap = ("future_pool", 2) if is_pb else ("future", 1)
+        if state["reason"] is not None or budget[key] >= cap or pd.isna(sess_avail.get(s)):
+            continue
         s_in = c_in.loc[in_sess.eq(s)]
         s_insts = set(s_in["instrument_id"].unique())
         with _scoped_dynamic_pool_prefix(factor, pd.Timestamp(s).normalize()) as allowed_prefix:
@@ -4275,19 +4280,21 @@ def _run_stage1_dynamic_pool_isolation_probe(
             if not s_prefix["observed"].astype(bool).any():
                 continue
             _cmp_subset(s_prefix, s_ref, allowed_prefix, s, "stage1_dynamic_pool_future_member_isolation")
-        budget["future"] += 1
-        if not c_pools:
+        budget[key] += 1
+        if not is_pb:
             break
 
     for s in prio_sessions:
-        if state["reason"] is not None or (budget["oop"] >= 2 and budget["ghost_only"] > 0) or pd.isna(sess_avail.get(s)):
-            break
+        is_pb = s in c_pool_set
+        if state["reason"] is not None or pd.isna(sess_avail.get(s)):
+            continue
         s_in = c_in.loc[in_sess.eq(s)].copy()
         pm_s, obs_s = bar_bridge._pool_mask(factor, s_in), s_in["observed"].astype(bool).to_numpy()
         if not (obs_s & pm_s).any():
             continue
         has_oop = bool((obs_s & ~pm_s).any())
-        if (has_oop and budget["oop"] >= 2) or (not has_oop and budget["ghost_only"] > 0):
+        key, cap = (("oop_pool", 2) if is_pb else ("oop", 1)) if has_oop else ("ghost_only", 1)
+        if budget[key] >= cap:
             continue
         s_ref = ref_red.loc[ref_sess.eq(s)].reset_index(drop=True)
         pm_ref = bar_bridge._pool_mask(factor, s_ref)
@@ -4298,8 +4305,8 @@ def _run_stage1_dynamic_pool_isolation_probe(
         _cmp_subset(s_mg, s_ref, in_ids, s, "stage1_dynamic_pool_out_of_pool_isolation")
         if state["reason"] is None and has_oop:
             _cmp_subset(_shock_bar_rows(s_in, pd.Series(~pm_s, index=s_in.index), pit_factor_col=pit_factor_col), s_ref, in_ids, s, "stage1_dynamic_pool_out_of_pool_isolation")
-        budget["oop" if has_oop else "ghost_only"] += 1
-        if not c_pools:
+        budget[key] += 1
+        if not is_pb:
             break
 
 
@@ -4364,16 +4371,64 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
 
     # CB-2: bounded cross-chunk warmup window for calculate_factor parity & future-bar probe.
     has_calc = type(factor).calculate_factor is not FactorBase.calculate_factor
-    par_done = par_verified_finite = par_future_bar_done = not has_calc
+    par_done = par_verified_finite = par_future_bar_done = par_future_bar_verified_finite = not has_calc
     par_min_chunks = 2 if n_chunks >= 2 else 1
     declared_wb = max(pit_replay.resolve_warmup_sessions(factor), intraday_streaming.resolve_overlap_sessions(factor) or 0)
     par_max_sessions = min(len(all_sessions), min(260, max(85, 2 * chunk_sessions, declared_wb + chunk_sessions + 2)))
     par_raw_parts, par_bars_parts, par_red_parts, par_cals = [], [], [], {}
     par_last_raw_attrs, par_last_bars_attrs, par_sessions_count, par_has_split = {}, {}, 0, False
 
-    s1_dyn_budget = {"raw": 0, "future": 0, "oop": 0, "ghost_only": 0}
+    s1_dyn_budget = {"raw": 0, "raw_pool": 0, "future": 0, "future_pool": 0, "oop": 0, "oop_pool": 0, "ghost_only": 0}
     checked_unobs, checked_shock = False, False
     stage1_psi, stage1_scale_obs, stage1_pit_cutoffs, prev_fac, prev_c_in = None, False, [], {}, None
+
+    def _probe_one_pit_session(s: str, src_bars: pd.DataFrame, src_raw: pd.DataFrame, src_in: pd.DataFrame, src_cals: Any, src_red: pd.DataFrame, f_cols_s: list[str]) -> None:
+        nonlocal stage1_psi, stage1_scale_obs, pit_shortfall
+        probed_s.add(s)
+        single_in = src_in.loc[src_in["session_id"].astype(str).eq(s)].copy()
+        if not single_in["observed"].any():
+            pit_skip_reasons.add("no_observed_rows")
+            if s in planned_pit_set: pit_shortfall += 1
+            return
+        s_label = _format_ts(sess_avail[s])
+        single_red = src_red.loc[src_red["session_id"].astype(str).eq(s)].reset_index(drop=True)
+        s_raw = src_raw.loc[src_raw["session_id"].astype(str).eq(s)].copy()
+        if "session_id" in src_bars.columns:
+            saved_cb_attrs = src_bars.attrs; src_bars.attrs = {}
+            try: s_bars = src_bars.loc[src_bars["session_id"].astype(str).eq(s)].copy(deep=False)
+            finally: src_bars.attrs = saved_cb_attrs
+            if saved_cb_attrs: s_bars.attrs = _clone_slot_attrs(saved_cb_attrs)
+        else:
+            s_bars = src_bars
+        mut_f, f_ok = _mutate_global_factor_scale(s_raw, pit_factor_col, rng)
+        s_own_red = _run_s1(_prepare_bar_window_input(factor, s_bars, s_raw, src_cals, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=sess_avail[s]), True)
+        if f_ok and mut_f is not None:
+            _rec_s1(_run_s1(_prepare_bar_window_input(factor, s_bars, mut_f, src_cals, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=sess_avail[s]), True), s_own_red, f_cols_s, s_label, "global_factor_scale_probe", "lookahead_global_factor_scale_mismatch")
+        if state["reason"] is None and stage1_psi is not False:
+            scale_rounds, covered = _build_i7_scale_rounds(single_in)
+            if covered and scale_rounds:
+                fin_s = 0
+                for s_map in scale_rounds:
+                    sc_in, did_sc = _apply_i7_price_volume_scale(single_in, s_map)
+                    if not did_sc: continue
+                    ok_i7, d_i7, n_i7, smp_i7, f_cnt = _compare_stage1_frames(_run_s1(sc_in, True), single_red, feature_cols=f_cols_s, cutoff_label=s_label, check_type="price_scale_invariant_probe", rtol=rtol, atol=atol)
+                    fin_s = max(fin_s, f_cnt)
+                    if not ok_i7:
+                        stage1_psi = False
+                        if declared_psi is True:
+                            state["diff"], state["nan"], state["reason"] = _merge_max_diff(state["diff"], d_i7), state["nan"] + n_i7, "lookahead_price_scale_invariant_contract_mismatch"
+                            state["samples"].extend(smp_i7[: max(0, 5 - len(state["samples"]))])
+                        break
+                if stage1_psi is not False and fin_s > 0:
+                    stage1_scale_obs = True; stage1_pit_cutoffs.append(sess_avail[s]); state["pit"][s_label] = fin_s
+                    if s not in planned_pit_set and pit_shortfall > 0: pit_shortfall -= 1
+                    _rec_s1(single_red, s_own_red, f_cols_s, s_label, "stage1_chunk_anchor_parity", "lookahead_stage1_cross_day_leak")
+                elif stage1_psi is not False:
+                    pit_skip_reasons.add("no_finite_values")
+                    if s in planned_pit_set: pit_shortfall += 1
+            else:
+                pit_skip_reasons.add("no_price_or_volume_columns")
+                if s in planned_pit_set: pit_shortfall += 1
 
     for c_idx, (c_sessions, chunk_clock) in enumerate(intraday_streaming.iter_session_chunks(chunk_schedule, chunk_sessions)):
         if schedule.has_nat_available_at:
@@ -4442,11 +4497,11 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                     _rec_s1(cand_s.loc[cand_s["session_id"].astype(str).eq(t_s)].reset_index(drop=True), ref_red.loc[ref_red["session_id"].astype(str).eq(t_s)].reset_index(drop=True), f_cols, _format_ts(sess_avail[t_s]), "stage1_single_day_isolation", "lookahead_stage1_cross_day_leak")
                     checked_shock = True
 
-        seen_or_cur = seen_sessions | set(c_sessions)
         if f_cols and state["reason"] is None and pit_enabled and pit_budget > 0 and len(stage1_pit_cutoffs) < pit_budget:
+            c_splits_set = set(c_splits)
             for sp in c_splits:
                 if sp not in planned_pit_set and sp not in probed_s and sp in avail_pit_set:
-                    if (drop_s := next((x for x in reversed(planned_pit_extra) if x not in probed_s and x not in seen_or_cur), None)) is not None:
+                    if (drop_s := next((x for x in reversed(planned_pit_extra) if x not in probed_s and x not in seen_sessions and x not in c_splits_set), None)) is not None:
                         planned_pit_extra.remove(drop_s); planned_pit_set.discard(drop_s); planned_pit_set.add(sp)
             chunk_planned = list(dict.fromkeys([
                 *[s for s in c_splits if s in planned_pit_set and s not in probed_s],
@@ -4463,51 +4518,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                     continue
                 if s in probed_s or pd.isna(sess_avail.get(s)): continue
                 if in_plan: planned_rem -= 1
-                probed_s.add(s)
-                single_in = c_in.loc[c_in["session_id"].astype(str).eq(s)].copy()
-                if not single_in["observed"].any():
-                    pit_skip_reasons.add("no_observed_rows")
-                    if s in planned_pit_set: pit_shortfall += 1
-                    continue
-                s_label = _format_ts(sess_avail[s])
-                single_red = ref_red.loc[ref_red["session_id"].astype(str).eq(s)].reset_index(drop=True)
-                s_raw = c_raw.loc[c_raw["session_id"].astype(str).eq(s)].copy()
-                if "session_id" in c_bars.columns:
-                    saved_cb_attrs = c_bars.attrs; c_bars.attrs = {}
-                    try: s_bars = c_bars.loc[c_bars["session_id"].astype(str).eq(s)].copy(deep=False)
-                    finally: c_bars.attrs = saved_cb_attrs
-                    if saved_cb_attrs: s_bars.attrs = _clone_slot_attrs(saved_cb_attrs)
-                else:
-                    s_bars = c_bars
-                mut_f, f_ok = _mutate_global_factor_scale(s_raw, pit_factor_col, rng)
-                s_own_red = _run_s1(_prepare_bar_window_input(factor, s_bars, s_raw, c_cals, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=sess_avail[s]), True)
-                if f_ok and mut_f is not None:
-                    _rec_s1(_run_s1(_prepare_bar_window_input(factor, s_bars, mut_f, c_cals, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=sess_avail[s]), True), s_own_red, f_cols, s_label, "global_factor_scale_probe", "lookahead_global_factor_scale_mismatch")
-                if state["reason"] is None and stage1_psi is not False:
-                    scale_rounds, covered = _build_i7_scale_rounds(single_in)
-                    if covered and scale_rounds:
-                        fin_s = 0
-                        for s_map in scale_rounds:
-                            sc_in, did_sc = _apply_i7_price_volume_scale(single_in, s_map)
-                            if not did_sc: continue
-                            ok_i7, d_i7, n_i7, smp_i7, f_cnt = _compare_stage1_frames(_run_s1(sc_in, True), single_red, feature_cols=f_cols, cutoff_label=s_label, check_type="price_scale_invariant_probe", rtol=rtol, atol=atol)
-                            fin_s = max(fin_s, f_cnt)
-                            if not ok_i7:
-                                stage1_psi = False
-                                if declared_psi is True:
-                                    state["diff"], state["nan"], state["reason"] = _merge_max_diff(state["diff"], d_i7), state["nan"] + n_i7, "lookahead_price_scale_invariant_contract_mismatch"
-                                    state["samples"].extend(smp_i7[: max(0, 5 - len(state["samples"]))])
-                                break
-                        if stage1_psi is not False and fin_s > 0:
-                            stage1_scale_obs = True; stage1_pit_cutoffs.append(sess_avail[s]); state["pit"][s_label] = fin_s
-                            if s not in planned_pit_set and pit_shortfall > 0: pit_shortfall -= 1
-                            _rec_s1(single_red, s_own_red, f_cols, s_label, "stage1_chunk_anchor_parity", "lookahead_stage1_cross_day_leak")
-                        elif stage1_psi is not False:
-                            pit_skip_reasons.add("no_finite_values")
-                            if s in planned_pit_set: pit_shortfall += 1
-                    else:
-                        pit_skip_reasons.add("no_price_or_volume_columns")
-                        if s in planned_pit_set: pit_shortfall += 1
+                _probe_one_pit_session(s, c_bars, c_raw, c_in, c_cals, ref_red, f_cols)
         seen_sessions.update(c_sessions)
 
         if state["reason"] is None and not par_done:
@@ -4543,19 +4554,33 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                     if state["reason"] is None and not par_future_bar_done:
                         fin_ts = sorted(lhs_p.loc[np.isfinite(_series_to_float_array(lhs_p["factor_value"])), "timestamp_utc"].dropna().unique())
                         earlier_fin = [t for t in fin_ts if par_in["timestamp_utc"].gt(t).any()]
+                        probe_tau_fb, probe_keys_fb = None, None
                         if earlier_fin:
-                            tau_mid = pd.Timestamp(earlier_fin[len(earlier_fin) // 2])
-                            checks.append("stage1_intraday_future_bar_probe")
-                            _cmp_keys(obs_red.loc[obs_red["timestamp_utc"].le(tau_mid)], ref_out, _eval_bar_grid_factor_frame(factor, _shock_bar_rows(par_in, par_in["timestamp_utc"].gt(tau_mid)), bar_factor_frame=bar_factor_frame), tau_mid, "stage1_intraday_future_bar_probe", "lookahead_intraday_future_bar_leak")
-                            par_future_bar_done = True
+                            probe_tau_fb = pd.Timestamp(earlier_fin[len(earlier_fin) // 2])
+                            probe_keys_fb = obs_red.loc[obs_red["timestamp_utc"].le(probe_tau_fb)]
                         elif is_last_par:
                             obs_ts = sorted(par_in.loc[par_in["observed"], "timestamp_utc"].dropna().unique())
-                            if len(obs_ts) >= 2 and (fut_m := par_in["timestamp_utc"].gt(tau_mid := pd.Timestamp(obs_ts[len(obs_ts) // 2]))).any():
-                                checks.append("stage1_intraday_future_bar_probe")
-                                _cmp_keys(par_in.loc[~fut_m & par_in["observed"].astype(bool)], ref_out, _eval_bar_grid_factor_frame(factor, _shock_bar_rows(par_in, fut_m), bar_factor_frame=bar_factor_frame), tau_mid, "stage1_intraday_future_bar_probe", "lookahead_intraday_future_bar_leak")
+                            if len(obs_ts) >= 2 and par_in["timestamp_utc"].gt(cand_tau := pd.Timestamp(obs_ts[len(obs_ts) // 2])).any():
+                                probe_tau_fb = cand_tau
+                                probe_keys_fb = par_in.loc[par_in["timestamp_utc"].le(probe_tau_fb) & par_in["observed"].astype(bool)]
+                            else:
+                                par_future_bar_done = True
+                        if probe_tau_fb is not None and probe_keys_fb is not None:
+                            checks.append("stage1_intraday_future_bar_probe")
+                            fb_k = probe_keys_fb[_BAR_KEYS].reset_index(drop=True); fb_k.attrs = {}
+                            fb_shock = _eval_bar_grid_factor_frame(factor, _shock_bar_rows(par_in, par_in["timestamp_utc"].gt(probe_tau_fb)), bar_factor_frame=bar_factor_frame)
+                            fb_counts: dict[str, int] = {}
+                            fb_lbl = _format_ts(probe_tau_fb)
+                            ok_fb, diff_fb, nan_fb, smp_fb = _compare_long_values(fb_k.merge(ref_out, on=_BAR_KEYS, how="left", validate="one_to_one"), fb_k.merge(fb_shock, on=_BAR_KEYS, how="left", validate="one_to_one"), keys=_BAR_KEYS, cutoff_label=fb_lbl, check_type="stage1_intraday_future_bar_probe", rtol=rtol, atol=atol, counts=fb_counts)
+                            state["diff"], state["nan"] = _merge_max_diff(state["diff"], diff_fb), state["nan"] + nan_fb
+                            if not ok_fb:
+                                state["reason"] = state["reason"] or "lookahead_intraday_future_bar_leak"
+                                state["samples"].extend(smp_fb[: max(0, 5 - len(state["samples"]))])
+                            elif int(fb_counts.get(fb_lbl, 0)) > 0:
+                                par_future_bar_verified_finite = True
                             par_future_bar_done = True
                     del par_raw, par_bars, par_in, ref_out, lhs_p, rhs_p
-                    if (par_verified_finite and par_future_bar_done) or is_last_par:
+                    if (par_verified_finite and par_future_bar_verified_finite) or is_last_par:
                         par_done = True
                         par_raw_parts.clear(); par_bars_parts.clear(); par_red_parts.clear(); par_cals.clear()
                 del par_red, s2_probe
@@ -4564,6 +4589,33 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
         if state["reason"] is not None:
             par_raw_parts.clear(); par_bars_parts.clear(); par_red_parts.clear(); par_cals.clear()
             return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
+
+    if pit_enabled and pit_budget > 0 and state["reason"] is None and stage1_psi is not False and len(stage1_pit_cutoffs) < pit_target:
+        rem_unprobed = [s for s in avail_pit_sessions if s not in probed_s]
+        rem_set = set(rem_unprobed)
+        rem_prio = list(dict.fromkeys([*[s for s in split_sessions if s in rem_set], *[s for s in pool_change_sessions if s in rem_set]]))
+        rem_rest = [s for s in rem_unprobed if s not in set(rem_prio)]
+        if rem_rest:
+            rem_rest = [rem_rest[int(i)] for i in rng.permutation(len(rem_rest))]
+        for s in [*rem_prio, *rem_rest]:
+            if state["reason"] is not None or stage1_psi is False or len(stage1_pit_cutoffs) >= pit_target:
+                break
+            for _, s_clk in intraday_streaming.iter_session_chunks(replace(chunk_schedule, sessions=(s,)), 1):
+                if schedule.has_nat_available_at:
+                    s_clk = s_clk.loc[s_clk[_AVAILABLE].notna()]
+                if s_clk.empty:
+                    probed_s.add(s); pit_skip_reasons.add("no_observed_rows"); continue
+                s_cc = s_clk[_AVAILABLE].max()
+                sb, sr, sc = bar_bridge._read_slot_bars(factor, execution=False, expected=s_clk, as_of=s_cc, adjust_signal=False)
+                si = _prepare_bar_window_input(factor, sb, sr, sc, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=s_cc)
+                s_red_bf = _run_s1(si, True)
+                bf_cols = [c for c in s_red_bf.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
+                if bf_cols:
+                    _probe_one_pit_session(s, sb, sr, si, sc, s_red_bf, bf_cols)
+                del sb, sr, si, s_red_bf, s_clk
+        if state["reason"] is not None:
+            return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
+        stage1_pit_cutoffs.sort()
 
     if pit_enabled:
         if stage1_psi is None and stage1_scale_obs: stage1_psi = True
@@ -4644,12 +4696,16 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
             state["unfiltered_union_verified"] = bool(state["reason"] is None and (not pit_enabled or (price_scale_invariant is True and union_i7["ok"] and (not stage2_needs_scale or (union_i7["rounds"] > 0 and union_i7["has_obs"])))) and _has_finite_obs(full_union_out, wide=False))
         if state["reason"] is None and has_calc and not par_verified_finite:
             checks.append("stage1_calculate_factor_parity_insufficient_finite")
+            state["reason"] = "unverifiable_two_stage_calculate_factor_parity_insufficient_finite"
+        if state["reason"] is None and has_calc and not par_future_bar_verified_finite:
+            checks.append("stage1_intraday_future_bar_probe_insufficient_finite")
+            state["reason"] = "unverifiable_two_stage_future_bar_probe_insufficient_finite"
         lb_ok = True
         if state["reason"] is None and (eff_lb := effective_pit_window(factor)) is not None and len(all_sessions) > eff_lb:
             lb_out = _eval_stage2_frame(factor, full_daily.loc[full_daily["session_id"].astype(str).isin(set(all_sessions[-eff_lb:]))].copy())
             lk = full_daily.loc[full_daily["session_id"].astype(str).eq(all_sessions[-1]), _BAR_KEYS].reset_index(drop=True); lk.attrs = {}
             lb_ok = _compare_long_values(lk.merge(full_out, on=_BAR_KEYS, how="left", validate="one_to_one"), lk.merge(lb_out, on=_BAR_KEYS, how="left", validate="one_to_one"), keys=_BAR_KEYS, cutoff_label=_format_ts(obs_cutoffs[-1]), check_type="stage2_lookback_parity", rtol=rtol, atol=atol)[0]
-        if state["reason"] is None and lb_ok and has_fin and par_verified_finite and explicit_pit_window(factor) is None:
+        if state["reason"] is None and lb_ok and has_fin and par_verified_finite and par_future_bar_verified_finite and explicit_pit_window(factor) is None:
             state["intraday_streaming_verified"] = intraday_streaming.build_intraday_streaming_proof(factor, "two_stage")
     return (state["reason"] is None, checks, [_format_ts(ts) for ts in trunc_cutoffs], [_format_ts(ts) for ts in stage1_pit_cutoffs], state["diff"], state["nan"], state["reason"], state["samples"], price_scale_invariant)
 
