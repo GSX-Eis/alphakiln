@@ -935,3 +935,88 @@ def test_c5_pandas023_missing_na_shim_and_tier1_parquet_schema(
     assert sec_tbl["short_name"].to_pylist() == [None, "DL"]
     assert sec_tbl["delist_date"].to_pylist() == [None, date(2022, 5, 19)]
     assert sec_sc["sha256"] == compute_file_sha256(sec_pq)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3678 C1–C3: jqdata / jqdata.apis split & flat namespace compatibility
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("layout", ["split", "both_prefer_jqdata", "flat"])
+@pytest.mark.parametrize(
+    "dataset",
+    ["ref_security_master", "ref_trading_calendar", "equity_st_status_1d", "equity_industry_membership_1d"],
+)
+def test_jqdata_namespace_fallback_live_tier1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, dataset: str
+) -> None:
+    """NERE-3678 C1/C2 + R1 P1-1: Tier-1 live path locks jqdata -> jqdata.apis priority and flat fallback."""
+    import types
+
+    day = date(2025, 1, 3)
+    sec_df = pd.DataFrame(
+        {"display_name": ["BankA"], "name": ["BA"], "start_date": [date(2010, 1, 4)], "end_date": [date(2200, 1, 1)]},
+        index=["000001.XSHE"],
+    )
+    stub = _FakeJqApi(
+        securities=sec_df,
+        trade_days=[day],
+        st_matrix=pd.DataFrame({"000001.XSHE": [False]}, index=[day]),
+        industry_by_day={day.isoformat(): {"000001.XSHE": {"sw_l1": {"industry_code": "801780", "industry_name": "银行"}}}},
+    )
+
+    def _poison_apis(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("jqdata.apis must not shadow an API already exported by jqdata")
+
+    jq_mod = types.ModuleType("jqdata")
+    jq_mod.get_all_trade_days = stub.get_all_trade_days  # type: ignore[attr-defined]
+    if layout == "split":
+        apis_mod = types.ModuleType("jqdata.apis")
+        apis_mod.get_all_securities = stub.get_all_securities  # type: ignore[attr-defined]
+        apis_mod.get_extras = stub.get_extras  # type: ignore[attr-defined]
+        apis_mod.get_industry = stub.get_industry  # type: ignore[attr-defined]
+        apis_mod.get_all_trade_days = _poison_apis  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+    elif layout == "both_prefer_jqdata":
+        jq_mod.get_all_securities = stub.get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_extras = stub.get_extras  # type: ignore[attr-defined]
+        jq_mod.get_industry = stub.get_industry  # type: ignore[attr-defined]
+        apis_mod = types.ModuleType("jqdata.apis")
+        for attr in ("get_all_securities", "get_all_trade_days", "get_extras", "get_industry"):
+            setattr(apis_mod, attr, _poison_apis)
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+    else:
+        jq_mod.get_all_securities = stub.get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_extras = stub.get_extras  # type: ignore[attr-defined]
+        jq_mod.get_industry = stub.get_industry  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.delitem(sys.modules, "jqdata.apis", raising=False)
+
+    cfg: dict[str, Any] = {"dataset": dataset, "chunk_id": f"{layout}_{dataset}"}
+    if dataset != "ref_security_master":
+        cfg.update({"start_date": day.isoformat(), "end_date": day.isoformat()})
+    cfg_path = tmp_path / f"{layout}_{dataset}.config.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    sidecar = run_remote_chunk(cfg_path, jq_api=None)
+    assert sidecar["row_count"] == 1
+
+
+@pytest.mark.parametrize("layout", ["split", "flat"])
+def test_jqdata_namespace_missing_attr_fails_closed_tier1(
+    monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """NERE-3678 C3: missing attribute across jqdata and jqdata.apis raises AttributeError (never None)."""
+    import types
+    from data_pipeline.extractors.jq_gapfill_tier1 import _load_live_jq_api
+
+    monkeypatch.setitem(sys.modules, "jqdata", types.ModuleType("jqdata"))
+    if layout == "split":
+        monkeypatch.setitem(sys.modules, "jqdata.apis", types.ModuleType("jqdata.apis"))
+    else:
+        monkeypatch.delitem(sys.modules, "jqdata.apis", raising=False)
+
+    proxy = _load_live_jq_api()
+    with pytest.raises(AttributeError, match="nonexistent_api"):
+        getattr(proxy, "nonexistent_api")
+

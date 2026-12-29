@@ -1,6 +1,6 @@
 """Tier 4 native (alt schema, 6 non-macro tables) gapfill specs, chunk planner, and standalone JoinQuant extractor."""
 
-import argparse, calendar, hashlib, json, re
+import argparse, calendar, hashlib, importlib, json, re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
@@ -96,6 +96,23 @@ class JqTier4Backend(Protocol):
     def get_price(self, security: Sequence[str], *, start_date: str, end_date: str, frequency: str, fields: Sequence[str], fq: Optional[str] = None, panel: bool = False) -> pd.DataFrame: ...
 
 
+def _resolve_jq_attr(name: str) -> Any:
+    loaded = False
+    for mod_name in ("jqdata", "jqdata.apis"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        loaded = True
+        try:
+            return getattr(mod, name)
+        except AttributeError:
+            pass
+    if not loaded:
+        raise ImportError(f"Unable to import 'jqdata' or 'jqdata.apis' for {name!r}")
+    raise AttributeError(f"module 'jqdata' (and 'jqdata.apis') has no attribute {name!r}")
+
+
 class _LiveJqBackend:
     """Lazy JoinQuant Research runtime adapter (imported only during live remote execution)."""
 
@@ -114,12 +131,10 @@ class _LiveJqBackend:
         return ns.run_query(q.filter(model.id > last_id).order_by(model.id.asc()).limit(page_size))
 
     def get_all_securities(self, types: Sequence[str], date: Optional[str] = None) -> pd.DataFrame:
-        import jqdata  # type: ignore[import-not-found]
-        return jqdata.get_all_securities(types=list(types), date=date)
+        return _resolve_jq_attr("get_all_securities")(types=list(types), date=date)
 
     def get_price(self, security: Sequence[str], *, start_date: str, end_date: str, frequency: str, fields: Sequence[str], fq: Optional[str] = None, panel: bool = False) -> pd.DataFrame:
-        import jqdata  # type: ignore[import-not-found]
-        return jqdata.get_price(list(security), start_date=start_date, end_date=end_date, frequency=frequency, fields=list(fields), fq=fq, panel=panel)
+        return _resolve_jq_attr("get_price")(list(security), start_date=start_date, end_date=end_date, frequency=frequency, fields=list(fields), fq=fq, panel=panel)
 
 
 class _Stats:

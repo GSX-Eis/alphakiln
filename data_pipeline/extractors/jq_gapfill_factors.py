@@ -1,6 +1,6 @@
 """56-factor JoinQuant precomputed factor_data spec, chunk planner, and standalone extractor."""
 
-import argparse, hashlib, json, re
+import argparse, hashlib, importlib, json, re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Type, Union
@@ -392,23 +392,34 @@ def write_factor_chunk_artifacts(
                     partial.unlink()
 
 
+def _resolve_jq_attr(name: str, *, modules: Sequence[str] = ("jqdata", "jqdata.apis")) -> Any:
+    loaded = False
+    for mod_name in modules:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        loaded = True
+        try:
+            return getattr(mod, name)
+        except AttributeError:
+            pass
+    if not loaded:
+        raise ImportError(f"Unable to import any module from {tuple(modules)!r} for {name!r}")
+    raise AttributeError(f"Modules {tuple(modules)!r} have no attribute {name!r}")
+
+
 def _resolve_jq_defaults() -> Tuple[
     Callable[..., Mapping[str, pd.DataFrame]],
     Callable[[str, str], Sequence[date]],
     Callable[[str, str], Tuple[List[str], Dict[str, Tuple[date, Optional[date]]]]],
 ]:
     def _gfv(**kw: Any) -> Mapping[str, pd.DataFrame]:
-        try:
-            from jqfactor import get_factor_values  # type: ignore[import-not-found]
-        except ImportError:
-            from jqdata import get_factor_values  # type: ignore[import-not-found]
-        return get_factor_values(**kw)
+        return _resolve_jq_attr("get_factor_values", modules=("jqfactor", "jqdata", "jqdata.apis"))(**kw)
     def _days(s: str, e: str) -> Sequence[date]:
-        from jqdata import get_trade_days  # type: ignore[import-not-found]
-        return list(get_trade_days(start_date=s, end_date=e))
+        return list(_resolve_jq_attr("get_trade_days")(start_date=s, end_date=e))
     def _stocks_with_bounds(s: str, e: str) -> Tuple[List[str], Dict[str, Tuple[date, Optional[date]]]]:
-        from jqdata import get_all_securities  # type: ignore[import-not-found]
-        sec = get_all_securities(types=["stock"], date=None)
+        sec = _resolve_jq_attr("get_all_securities")(types=["stock"], date=None)
         s_d, e_d = _parse_trade_date(s), _parse_trade_date(e)
         starts, ends = pd.to_datetime(sec["start_date"]).dt.date, pd.to_datetime(sec["end_date"], errors="coerce").dt.date
         bounds: Dict[str, Tuple[date, Optional[date]]] = {}

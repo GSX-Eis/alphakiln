@@ -1,5 +1,5 @@
 """Tier 2 (`flow` schema) declarative specs, window planner, and standalone JoinQuant extractor."""
-import argparse, hashlib, json, os
+import argparse, hashlib, importlib, json, os
 from bisect import bisect_right
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -414,10 +414,35 @@ def _finalize_frame(
     return pd.DataFrame(sorted(deduped.values(), key=lambda r: tuple(r[k] for k in sort_cols)), columns=cols), meta
 
 
+class _JqApiProxy:
+    """Resolve JoinQuant APIs across ``jqdata`` with fallback to ``jqdata.apis``."""
+
+    def __init__(self, primary: Any, fallback: Any = None) -> None:
+        self._primary, self._fallback = primary, fallback
+
+    def __getattr__(self, name: str) -> Any:
+        for mod in (self._primary, self._fallback):
+            if mod is not None:
+                try:
+                    return getattr(mod, name)
+                except AttributeError:
+                    pass
+        raise AttributeError(f"module 'jqdata' (and 'jqdata.apis') has no attribute {name!r}")
+
+
+def _load_live_jq_api() -> Any:
+    import jqdata  # type: ignore[import-not-found]
+    try:
+        jq_apis: Any = importlib.import_module("jqdata.apis")
+    except ImportError:
+        jq_apis = None
+    return _JqApiProxy(jqdata, jq_apis)
+
+
 def extract_tier2_chunk(config: Dict[str, Any], *, jq_api: Any = None) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Extract, normalize, and validate one Tier 2 chunk using an injected or live `jqdata` API."""
     if jq_api is None:
-        import jqdata as jq_api  # type: ignore[no-redef]
+        jq_api = _load_live_jq_api()
     dataset = str(config["dataset"])
     if dataset not in _TABLE_DEF_BY_DATASET:
         raise ValueError(f"Unsupported Tier 2 dataset: {dataset!r}")

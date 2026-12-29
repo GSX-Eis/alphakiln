@@ -8,6 +8,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Mapping as _MappingABC
 from datetime import date, datetime, timedelta
 import hashlib
+import importlib
 import json
 from pathlib import Path
 import re
@@ -410,6 +411,31 @@ def _write_chunk_artifacts(
     return sidecar
 
 
+class _JqApiProxy:
+    """Resolve JoinQuant APIs across ``jqdata`` with fallback to ``jqdata.apis``."""
+
+    def __init__(self, primary: Any, fallback: Any = None) -> None:
+        self._primary, self._fallback = primary, fallback
+
+    def __getattr__(self, name: str) -> Any:
+        for mod in (self._primary, self._fallback):
+            if mod is not None:
+                try:
+                    return getattr(mod, name)
+                except AttributeError:
+                    pass
+        raise AttributeError(f"module 'jqdata' (and 'jqdata.apis') has no attribute {name!r}")
+
+
+def _load_live_jq_api() -> Any:
+    import jqdata  # type: ignore[import-not-found]
+    try:
+        jq_apis: Any = importlib.import_module("jqdata.apis")
+    except ImportError:
+        jq_apis = None
+    return _JqApiProxy(jqdata, jq_apis)
+
+
 def run_remote_chunk(config_path: Union[str, Path], *, jq_api: Any = None, output_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     """Execute one Tier-1 chunk config on JoinQuant Research and emit ``.parquet`` + ``.result.json``."""
     cfg_path = Path(config_path)
@@ -422,11 +448,7 @@ def run_remote_chunk(config_path: Union[str, Path], *, jq_api: Any = None, outpu
     chunk_id = str(cfg.get("chunk_id") or stem).strip()
     out_dir = Path(output_dir) if output_dir is not None else cfg_path.parent
     source, data_version = str(cfg.get("source") or DEFAULT_SOURCE), str(cfg.get("data_version") or DEFAULT_DATA_VERSION)
-    if jq_api is None:
-        import jqdata  # type: ignore[import-not-found]
-        api: Any = jqdata
-    else:
-        api = jq_api
+    api: Any = _load_live_jq_api() if jq_api is None else jq_api
 
     if dataset == "ref_security_master":
         raw_df = api.get_all_securities(["stock"], date=None)

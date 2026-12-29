@@ -974,5 +974,110 @@ def test_c2_rejects_abc_module_alias(tmp_path: Path, statement: str) -> None:
         test_c2_ast_forbids_py37plus_syntax_imports_and_annotations(script)
 
 
+# ---------------------------------------------------------------------------
+# NERE-3678 C1–C3: jqdata / jqdata.apis / jqfactor namespace compatibility
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("layout", ["split_jqfactor", "both_prefer_jqdata", "split_apis_only", "flat"])
+def test_jqdata_namespace_fallback_live_factors(
+    monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """NERE-3678 C1/C2 + R1 P1-1: _resolve_jq_defaults locks jqfactor -> jqdata -> jqdata.apis precedence."""
+    import types
+
+    day = date(2025, 3, 3)
+    stocks = ["000001.XSHE", "600000.XSHG"]
+    sec_df = pd.DataFrame(
+        {"start_date": ["2010-01-04", "2010-01-04"], "end_date": ["2200-01-01", "2200-01-01"]},
+        index=stocks,
+    )
+    panel = _build_synthetic_panel(stocks, [day], seed=3678)
+
+    def _get_all_securities(types: list[str], date: Any = None) -> pd.DataFrame:
+        assert types == ["stock"] and date is None
+        return sec_df.copy()
+
+    def _get_trade_days(start_date: str, end_date: str) -> list[date]:
+        return [day]
+
+    def _get_factor_values(**kw: Any) -> dict[str, pd.DataFrame]:
+        return _slice_panel(panel, **kw)
+
+    def _poison(expected_winner: str) -> Any:
+        def _fail(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError(f"Lower-priority namespace called; expected {expected_winner}")
+        return _fail
+
+    jq_mod = types.ModuleType("jqdata")
+    if layout == "split_jqfactor":
+        jq_mod.get_trade_days = _get_trade_days  # type: ignore[attr-defined]
+        jq_mod.get_factor_values = _poison("jqfactor")  # type: ignore[attr-defined]
+        apis_mod = types.ModuleType("jqdata.apis")
+        apis_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
+        apis_mod.get_trade_days = _poison("jqdata")  # type: ignore[attr-defined]
+        apis_mod.get_factor_values = _poison("jqfactor")  # type: ignore[attr-defined]
+        jqf_mod = types.ModuleType("jqfactor")
+        jqf_mod.get_factor_values = _get_factor_values  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+        monkeypatch.setitem(sys.modules, "jqfactor", jqf_mod)
+    elif layout == "both_prefer_jqdata":
+        jq_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_trade_days = _get_trade_days  # type: ignore[attr-defined]
+        jq_mod.get_factor_values = _get_factor_values  # type: ignore[attr-defined]
+        apis_mod = types.ModuleType("jqdata.apis")
+        apis_mod.get_all_securities = _poison("jqdata")  # type: ignore[attr-defined]
+        apis_mod.get_trade_days = _poison("jqdata")  # type: ignore[attr-defined]
+        apis_mod.get_factor_values = _poison("jqdata")  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+        monkeypatch.setitem(sys.modules, "jqfactor", None)  # type: ignore[arg-type]
+    elif layout == "split_apis_only":
+        apis_mod = types.ModuleType("jqdata.apis")
+        apis_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
+        apis_mod.get_trade_days = _get_trade_days  # type: ignore[attr-defined]
+        apis_mod.get_factor_values = _get_factor_values  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+        monkeypatch.delitem(sys.modules, "jqfactor", raising=False)
+    else:
+        jq_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_trade_days = _get_trade_days  # type: ignore[attr-defined]
+        jq_mod.get_factor_values = _get_factor_values  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.delitem(sys.modules, "jqdata.apis", raising=False)
+        monkeypatch.delitem(sys.modules, "jqfactor", raising=False)
+
+    gfv, get_days, get_stocks = fac_mod._resolve_jq_defaults()
+    assert list(get_days("2025-03-03", "2025-03-03")) == [day]
+    resolved_stocks, bounds = get_stocks("2025-03-03", "2025-03-03")
+    assert resolved_stocks == stocks and set(bounds) == set(stocks)
+    res_panel = gfv(securities=stocks, factors=list(JQ_FACTOR_COLUMNS_56), start_date="2025-03-03", end_date="2025-03-03")
+    assert set(res_panel) == set(JQ_FACTOR_COLUMNS_56)
+
+
+@pytest.mark.parametrize("layout", ["split", "flat"])
+def test_jqdata_namespace_missing_attr_fails_closed_factors(
+    monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """NERE-3678 C3: missing attribute across jqfactor/jqdata/jqdata.apis raises AttributeError (never None)."""
+    import types
+
+    monkeypatch.setitem(sys.modules, "jqdata", types.ModuleType("jqdata"))
+    monkeypatch.delitem(sys.modules, "jqfactor", raising=False)
+    if layout == "split":
+        monkeypatch.setitem(sys.modules, "jqdata.apis", types.ModuleType("jqdata.apis"))
+    else:
+        monkeypatch.delitem(sys.modules, "jqdata.apis", raising=False)
+
+    gfv, get_days, get_stocks = fac_mod._resolve_jq_defaults()
+    with pytest.raises(AttributeError, match="get_all_securities"):
+        get_stocks("2025-03-03", "2025-03-03")
+    with pytest.raises(AttributeError, match="get_trade_days"):
+        get_days("2025-03-03", "2025-03-03")
+    with pytest.raises(AttributeError, match="get_factor_values"):
+        gfv(securities=["000001.XSHE"], factors=list(JQ_FACTOR_COLUMNS_56), start_date="2025-03-03", end_date="2025-03-03")
+
+
+
 
 
