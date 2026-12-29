@@ -186,20 +186,25 @@ class QlibCustomObjectives:
             d²L/dp_i² ≈ 1/var_p (scale-adaptive approximation)
         """
         n = len(preds)
+        if weights is not None:
+            weights = np.asarray(weights)
+            if (weights.ndim != 1 or weights.shape != preds.shape
+                    or weights.dtype.kind not in 'biuf'
+                    or not np.isfinite(weights).all() or (weights < 0).any()
+                    or (n >= 2 and not (weights > 0).any())):
+                raise ValueError(
+                    "weights must be a finite nonnegative vector with positive total weight"
+                )
+            weights = weights.astype(float, copy=False)
         if n < 2:
-            return np.zeros(n), np.ones(n)
+            if weights is not None:
+                return np.zeros(n, dtype=float), np.where(weights > 0, 1.0, 0.0)
+            return np.zeros(n, dtype=float), np.ones(n, dtype=float)
         
         p = preds
         y = labels
         
         if weights is not None:
-            if (weights.ndim != 1 or weights.shape != preds.shape
-                    or weights.dtype.kind not in 'biuf'
-                    or not np.isfinite(weights).all() or (weights < 0).any()
-                    or not (weights > 0).any()):
-                raise ValueError(
-                    "weights must be a finite nonnegative vector with positive total weight"
-                )
             # Weighted Pearson Correlation
             w_sum = np.sum(weights)
             p_mean = np.average(p, weights=weights)
@@ -217,7 +222,7 @@ class QlibCustomObjectives:
             
             # Avoid division by zero
             if std_p < 1e-8 or std_y < 1e-8:
-                return np.zeros(n), np.ones(n)
+                return np.zeros(n, dtype=float), np.where(weights > 0, 1.0, 0.0)
             
             rho = cov / (std_p * std_y)
             
@@ -432,20 +437,25 @@ class QlibCustomObjectives:
         Args:
             preds: Model predictions
             labels: True returns
-            weights: Optional sample weights (not used for portfolio, used for gradient scaling)
+            weights: Optional nonnegative sample weights (not used for portfolio
+                softmax weights; applied identically to both gradient and diagonal
+                surrogate curvature so unregularized Newton steps are scale-invariant
+                and zero-weight samples contribute zero gradient and curvature)
             
         Returns:
             Tuple of (gradient, hessian) arrays
         """
         n = len(preds)
+        QlibCustomObjectives._validate_metadata(n, weights)
         if n < 2:
-            return np.zeros(n), np.ones(n)
+            if weights is not None:
+                return np.zeros(n, dtype=float), np.asarray(weights, dtype=float).copy()
+            return np.zeros(n, dtype=float), np.ones(n, dtype=float)
         
         config = QlibCustomObjectives.SHARPE_CONFIG
         temperature = config.get("temperature", 1.0)
         if not np.isfinite(temperature) or temperature <= 0:
             raise ValueError("temperature must be finite and positive")
-        QlibCustomObjectives._validate_metadata(n, weights)
         eps = 1e-8
         
         # Compute softmax weights from predictions
@@ -480,13 +490,15 @@ class QlibCustomObjectives:
         missing_mass = eps / (np.sum(exp_p) + eps)
         grad += max_mask * (missing_mass * weighted_d_sharpe / (temperature * np.count_nonzero(max_mask)))
         
-        # Apply sample weights if provided
-        if weights is not None:
-            grad = grad * weights
-        
         # Hessian approximation (diagonal, for numerical stability)
         # Use a simple approximation based on softmax variance
         hess = np.abs(softmax_weights * (1 - softmax_weights)) / (temperature ** 2) + eps
+
+        # Apply sample weights identically to gradient and diagonal curvature
+        if weights is not None:
+            w = np.asarray(weights, dtype=float)
+            grad = grad * w
+            hess = hess * w
         
         return grad, hess
     
@@ -514,8 +526,8 @@ class QlibCustomObjectives:
             Tuple of (gradient, hessian) arrays
         """
         QlibCustomObjectives._validate_metadata(len(preds), weights, groups)
-        grad = np.zeros_like(preds)
-        hess = np.zeros_like(preds)
+        grad = np.zeros(len(preds), dtype=float)
+        hess = np.zeros(len(preds), dtype=float)
         
         config = QlibCustomObjectives.SHARPE_CONFIG
         min_group_size = config.get("min_group_size", 5)
@@ -533,6 +545,9 @@ class QlibCustomObjectives:
                 g_grad, g_hess = QlibCustomObjectives._global_sharpe_loss(
                     g_preds, g_labels, g_weights
                 )
+            elif g_weights is not None and not np.any(g_weights):
+                g_grad = np.zeros(g_size, dtype=float)
+                g_hess = np.zeros(g_size, dtype=float)
             else:
                 # For small groups, use IC loss as fallback
                 g_grad, g_hess = QlibCustomObjectives._global_pearson_loss(
