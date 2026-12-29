@@ -221,23 +221,30 @@ def compare_single_factor(
     daily_stats = []
     for date, group in merged.groupby("date"):
         group = group.dropna(subset=["value_cloud", "value_local"])
-        if len(group) < 5:
-            continue
-
         cv = group["value_cloud"].to_numpy(dtype=float)
         lv = group["value_local"].to_numpy(dtype=float)
-        abs_diff = np.abs(cv - lv)
+
+        if len(group) < 5:
+            finite_mask = np.isfinite(cv) & np.isfinite(lv)
+            cv = cv[finite_mask]
+            lv = lv[finite_mask]
+            if len(cv) < 2:
+                continue
 
         # Rank on the stated 1e-6 alignment precision while keeping abs_diff
         # unrounded as a diagnostic indicator.
         spearman, degenerate_mismatch = evaluate_paired_spearman(
             cv, lv, atol=1e-6, round_decimals=6
         )
+        if len(group) < 5 and not degenerate_mismatch:
+            continue
+
+        abs_diff = np.abs(cv - lv)
 
         daily_stats.append(
             {
                 "date": date,
-                "n_stocks": len(group),
+                "n_stocks": len(cv),
                 "spearman": round(spearman, 6) if spearman is not None else float("nan"),
                 "degenerate_mismatch": degenerate_mismatch,
                 "mean_abs_diff": round(float(np.mean(abs_diff)), 8),
@@ -271,6 +278,11 @@ def compare_single_factor(
     worst_date = str(worst["date"])
     worst_rows = merged[merged["date"].astype(str) == worst_date].copy()
     if not worst_rows.empty:
+        if len(worst_rows) < 5:
+            worst_rows = worst_rows[
+                np.isfinite(worst_rows["value_cloud"])
+                & np.isfinite(worst_rows["value_local"])
+            ].copy()
         worst_rows["abs_diff"] = np.abs(
             worst_rows["value_cloud"] - worst_rows["value_local"]
         )
