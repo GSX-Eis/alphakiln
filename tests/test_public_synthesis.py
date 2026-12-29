@@ -694,8 +694,169 @@ def test_nere3614_preselection_i1_prefix_and_i4_reentry_invariants(tmp_path, str
             "fallback_top_n": 10,
             "bypass_global_cache": False,
         }
-        # Run full mutated window first to prove global cache never leaks future info into prefix.
+        # Record cold-cache prefix baseline first, warm cache on perturbed future window,
+        # then verify prefix selection matches cold baseline identically.
+        reset_global_cache()
+        cold_prefix = HierarchicalClusteringStrategy(cfg).select(X_hc_full.loc[:cutoff], y_pref)
+        reset_global_cache()
         _ = HierarchicalClusteringStrategy(cfg).select(X_hc_mut, y_mut)
-        out_a = HierarchicalClusteringStrategy(cfg).select(X_hc_full.loc[:cutoff], y_pref)
-        out_b = HierarchicalClusteringStrategy(cfg).select(X_hc_mut.loc[:cutoff], y_mut_pref)
-        assert out_a == out_b and len(out_a) == 2 and "z_const" not in out_a
+        warm_prefix = HierarchicalClusteringStrategy(cfg).select(X_hc_full.loc[:cutoff], y_pref)
+        assert warm_prefix == cold_prefix and len(cold_prefix) == 2 and "z_const" not in cold_prefix
+
+
+@pytest.mark.parametrize("path", ["cross", "supplement", "volatility"])
+def test_nere3614_unknown_pair_is_rejected_at_unit_cap(tmp_path, path: str):
+    """NERE-3614 R1 P1-1: undefined correlation pairs are rejected even when max_correlation == 1.0."""
+    from factor_synthesis.preselection.barra_grouped_strategy import BarraGroupedPreSelector
+    from factor_synthesis.preselection.volatility_regime_strategy import (
+        VolatilityBucketConsensusPreSelectionStrategy,
+    )
+
+    X = pd.DataFrame(
+        {"left": [1.0, 2.0, np.nan, np.nan], "right": [np.nan, np.nan, 1.0, 2.0]}
+    )
+    cols = list(X)
+    if path == "volatility":
+        got = VolatilityBucketConsensusPreSelectionStrategy({})._filter_by_correlation(X, cols, 1.0)
+    else:
+        cfg = tmp_path / "groups.json"
+        cfg.write_text('{"groups": {}}', encoding="utf-8")
+        sel = BarraGroupedPreSelector(
+            str(cfg), cross_group_config={"enabled": True, "max_correlation": 1.0}
+        )
+        sel._group_reports = {"g": pd.DataFrame({"factor_name": ["right"], "abs_ic": [0.9]})}
+        got = (
+            sel._filter_cross_group_correlation(X, cols, 1.0)
+            if path == "cross"
+            else sel._supplement_factors(X, X["left"], ["left"], 2)
+        )
+    assert len(got) == 1
+
+    # Known finite pair with |corr| == 1.0 still obeys <= 1.0 cap.
+    X_known = pd.DataFrame({"left": [1.0, 2.0, 3.0], "right": [2.0, 4.0, 6.0]})
+    if path == "volatility":
+        assert VolatilityBucketConsensusPreSelectionStrategy({})._filter_by_correlation(X_known, cols, 1.0) == cols
+    else:
+        got_known = (
+            sel._filter_cross_group_correlation(X_known, cols, 1.0)
+            if path == "cross"
+            else sel._supplement_factors(X_known, X_known["left"], ["left"], 2)
+        )
+        assert len(got_known) == 2
+
+
+@pytest.mark.parametrize("order", [("g1", "g2"), ("g2", "g1")])
+def test_nere3614_barra_supplement_ranks_across_groups(tmp_path, order):
+    """NERE-3614 R1 P1-2: Barra supplement ranks across all groups with D2 percentile rank and NaN bottoming."""
+    from factor_synthesis.preselection.barra_grouped_strategy import BarraGroupedPreSelector
+
+    cfg = tmp_path / "groups.json"
+    cfg.write_text('{"groups": {}}', encoding="utf-8")
+    selector = BarraGroupedPreSelector(str(cfg))
+    X = pd.DataFrame({"left": [1.0, 2.0, 3.0], "right": [3.0, 1.0, 2.0]})
+    reports = {
+        "g1": pd.DataFrame({"factor_name": ["left"], "abs_ic": [np.nan]}),
+        "g2": pd.DataFrame({"factor_name": ["right"], "selection_probability": [0.9]}),
+    }
+    selector._group_reports = {key: reports[key] for key in order}
+    assert selector._supplement_factors(X, X["right"], [], 1) == ["right"]
+
+
+def test_nere3614_barra_disabled_corr_ignores_null_threshold(tmp_path):
+    """NERE-3614 R1 P1-3: disabled cross-group correlation filter ignores max_correlation=None."""
+    from factor_synthesis.preselection.barra_grouped_strategy import BarraGroupedPreSelector
+
+    cfg = tmp_path / "groups.json"
+    cfg.write_text('{"groups": {}}', encoding="utf-8")
+    selector = BarraGroupedPreSelector(
+        str(cfg), cross_group_config={"enabled": False, "max_correlation": None}
+    )
+    X = pd.DataFrame({"a": [1.0, 2.0]})
+    assert selector.select(X, X["a"]) == []
+
+
+@pytest.mark.parametrize("future_scale", [1e6, -1e6])
+def test_nere3614_i1_hierarchical_prefix_cache_and_nested_cutoff(future_scale: float):
+    """NERE-3614 R1 P1-4 (I1): cold vs future-warmed cache prefix invariance and real nested-fold cutoff isolation."""
+    from factor_synthesis.preselection.base import reset_global_cache
+    from factor_synthesis.preselection.hierarchical_clustering_strategy import (
+        HierarchicalClusteringStrategy,
+        select_nested_fold_representatives,
+    )
+
+    # Part 1: Cache path — cold prefix baseline vs full window changed by future vs warm prefix.
+    reset_global_cache()
+    prefix = pd.DataFrame({"a": [1.0, 2.0, np.nan, np.nan], "b": [np.nan, np.nan, 3.0, 4.0]})
+    future = pd.DataFrame({"a": [future_scale, 2.0 * future_scale], "b": [future_scale, 2.0 * future_scale]})
+    cfg = {"correlation_method": "spearman", "bypass_global_cache": False}
+
+    def distance(frame: pd.DataFrame) -> np.ndarray:
+        return HierarchicalClusteringStrategy(cfg)._compute_correlation_distance(frame)[0]
+
+    cold = distance(prefix)
+    assert cold[0, 1] == pytest.approx(1.0)
+    reset_global_cache()
+    assert distance(pd.concat([prefix, future], ignore_index=True))[0, 1] == pytest.approx(0.0)
+    np.testing.assert_array_equal(distance(prefix), cold)
+
+    # Part 2: Real training-cutoff entrypoint receiving full panels with perturbed future validation rows.
+    dates = pd.date_range("2024-01-01", periods=6, freq="B")
+    stocks = [f"S{i:02d}" for i in range(12)]
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+    rng = np.random.default_rng(23)
+    ramp = np.tile(np.arange(12, dtype=float), 6)
+    y_full = pd.Series(ramp + rng.normal(0.0, 0.05, len(idx)), index=idx)
+    X_full = pd.DataFrame(
+        {
+            f"f{i}": (ramp if i < 5 else -ramp) + rng.normal(0.0, 0.1 * (i + 1), len(idx))
+            for i in range(10)
+        },
+        index=idx,
+    )
+    train_mask = idx.get_level_values("date") <= dates[3]
+    train_idx = np.flatnonzero(train_mask)
+    valid_idx = np.flatnonzero(~train_mask)
+
+    X_mut = X_full.copy()
+    y_mut = y_full.copy()
+    # Perturb future rows so full-window correlation flips sharply while training prefix is untouched.
+    X_mut.iloc[valid_idx] = future_scale * np.arange(1, len(valid_idx) + 1)[:, None]
+    y_mut.iloc[valid_idx] = -future_scale
+
+    nested_cfg = {
+        "enabled": True,
+        "linkage_method": "ward",
+        "correlation_method": "spearman",
+        "selection_metric": "ic",
+        "min_metric_threshold": 0.3,
+        "nested_distance_thresholds": [0.2, 0.5, 0.8],
+    }
+    full_dist_base = distance(X_full)
+    full_dist_mut = distance(X_mut)
+    assert not np.allclose(full_dist_base, full_dist_mut)
+
+    res_base = select_nested_fold_representatives(X_full, y_full, [(train_idx, valid_idx)], nested_cfg)
+    res_mut = select_nested_fold_representatives(X_mut, y_mut, [(train_idx, valid_idx)], nested_cfg)
+    assert res_base == res_mut
+
+
+@pytest.mark.parametrize("off_pool_value", [-1e6, 1e6])
+def test_nere3614_i4_volatility_pool_reentry_does_not_count_off_pool_rows(off_pool_value: float):
+    """NERE-3614 R1 P1-5 (I4): single asset exiting and re-entering pool matches physically removed reference."""
+    from factor_synthesis.preselection.volatility_regime_strategy import (
+        VolatilityBucketConsensusPreSelectionStrategy as Strategy,
+    )
+
+    dates = pd.date_range("2024-01-01", periods=6)
+    idx = pd.MultiIndex.from_product([dates, list("ABCD")], names=["date", "stock_code"])
+    y = pd.Series(np.tile([1.0, 2.0, 3.0, 4.0], 6) * np.repeat([1, 1, 1, 5, 5, 5], 4), index=idx)
+    X = y.to_frame("good")
+    off = idx.get_level_values("date").isin(dates[1:3]) & (idx.get_level_values(1) == "D")
+    X.loc[off, "good"] = off_pool_value
+
+    cfg = {"regime_quantiles": [0.5], "min_bucket_dates": 3, "min_bucket_samples": 9}
+    actual, reference = Strategy(cfg), Strategy(cfg)
+    assert actual.select(X, y.mask(off)) == reference.select(X.loc[~off], y.loc[~off]) == ["good"]
+    counts = ["regime_0_low_n_obs", "regime_1_high_n_obs"]
+    assert actual.get_performance_report().loc[0, counts].tolist() == [10, 12]
+    pd.testing.assert_frame_equal(actual.get_performance_report(), reference.get_performance_report())

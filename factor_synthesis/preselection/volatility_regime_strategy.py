@@ -330,19 +330,26 @@ class VolatilityBucketConsensusPreSelectionStrategy(PreSelectionStrategy):
             if sanitized.undefined_pair_count > 0:
                 self.logger.warning(
                     "Volatility correlation filter detected %d non-finite pair(s) "
-                    "(undefined_pair_count=%d); treating conservatively as |corr|=1.0",
+                    "(undefined_pair_count=%d); rejecting undefined pairs",
                     sanitized.undefined_pair_count,
                     sanitized.undefined_pair_count,
                 )
             corr_matrix = sanitized.matrix
+            undefined_set = {
+                pair
+                for left, right in sanitized.undefined_pairs
+                for pair in ((left, right), (right, left))
+            }
             kept_indices: List[int] = []
             for idx in range(len(valid_cols)):
-                if not kept_indices:
-                    kept_indices.append(idx)
+                col_name = valid_cols[idx]
+                if any(
+                    (col_name, valid_cols[kept_idx]) in undefined_set
+                    or corr_matrix[idx, kept_idx] > threshold
+                    for kept_idx in kept_indices
+                ):
                     continue
-                max_corr = corr_matrix[idx, np.array(kept_indices)].max()
-                if max_corr <= threshold:
-                    kept_indices.append(idx)
+                kept_indices.append(idx)
             return [valid_cols[idx] for idx in kept_indices]
         except LabelIsolationError:
             raise
