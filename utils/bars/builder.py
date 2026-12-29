@@ -70,11 +70,13 @@ def _aggregate(connection: duckdb.DuckDBPyConnection, raw: pd.DataFrame,
             ? AS frequency, coalesce(first(s.open ORDER BY s.timestamp_utc), 'NaN'::DOUBLE) AS open,
             coalesce(max(s.high), 'NaN'::DOUBLE) AS high, coalesce(min(s.low), 'NaN'::DOUBLE) AS low,
             coalesce(last(s.close ORDER BY s.timestamp_utc), 'NaN'::DOUBLE) AS close,
-            sum(s.volume) AS volume, 'offline_build' AS source, ? AS data_version,
+            CASE WHEN bool_or(s.volume IS NULL OR NOT isfinite(CAST(s.volume AS DOUBLE))) THEN NULL
+                 ELSE sum(CAST(s.volume AS DOUBLE)) END AS volume, 'offline_build' AS source, ? AS data_version,
             CASE WHEN bool_or(s.money IS NULL OR isnan(s.money)) THEN NULL
                  ELSE sum(s.money) END AS money, CAST(? AS DOUBLE) AS factor,
             count(*) AS n_source_bars, first(m.n_expected_bars) AS n_expected_bars,
-            count(*)=first(m.n_expected_bars) AND bool_and(coalesce(s.is_complete, false)) AS is_complete,
+            count(*)=first(m.n_expected_bars) AND bool_and(coalesce(s.is_complete, false))
+                AND bool_and(s.volume IS NOT NULL AND isfinite(CAST(s.volume AS DOUBLE))) AS is_complete,
             last(s.open_interest ORDER BY s.timestamp_utc) AS open_interest
             FROM _bar_source_input s JOIN _bar_slot_map m ON s.timestamp_utc=m.source_start
             GROUP BY m.target_start ORDER BY m.target_start''',
