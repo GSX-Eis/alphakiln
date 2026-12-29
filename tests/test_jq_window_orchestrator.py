@@ -313,15 +313,16 @@ def test_ce6_consecutive_failures_recheck_gate_and_record_unknown_cost(tmp_path:
 def test_ce7_resume_after_local_commit_before_remote_delete_cleans_without_rerunning(tmp_path: Path) -> None:
     """Spec-First #7: chunk k committed locally before remote delete -> rerun deletes leftovers without running extractor, then runs k+1."""
     cfg = _make_config(tmp_path, ("c1", "c2", "c3"))
-    cfg.dataset_dir.mkdir(parents=True, exist_ok=True)
     # c1: fully done (local verified, no remote files).
     pq1, res1 = _valid_chunk_artifacts(cfg.chunks[0])
     p1_pq, p1_res = cfg.local_paths_for("c1")
+    p1_pq.parent.mkdir(parents=True, exist_ok=True)
     p1_pq.write_bytes(pq1)
     p1_res.write_bytes(res1)
     # c2: locally verified, but remote files remain (interrupted before delete).
     pq2, res2 = _valid_chunk_artifacts(cfg.chunks[1])
     p2_pq, p2_res = cfg.local_paths_for("c2")
+    p2_pq.parent.mkdir(parents=True, exist_ok=True)
     p2_pq.write_bytes(pq2)
     p2_res.write_bytes(res2)
     initial_remote = {
@@ -424,9 +425,9 @@ def test_gate_errors_unexpected_residuals_and_retry_recovery(tmp_path: Path) -> 
 def test_dry_run_egress_hook_and_cli_run_window(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """--dry-run makes 0 remote calls; failing egress_check aborts pre-window; CLI run-window returns exact exit codes."""
     cfg = _make_config(tmp_path, ("c1", "c2"))
-    cfg.dataset_dir.mkdir(parents=True, exist_ok=True)
     pq1, res1 = _valid_chunk_artifacts(cfg.chunks[0])
     p1_pq, p1_res = cfg.local_paths_for("c1")
+    p1_pq.parent.mkdir(parents=True, exist_ok=True)
     p1_pq.write_bytes(pq1)
     p1_res.write_bytes(res1)
 
@@ -555,10 +556,10 @@ def test_clash_direct_egress_check_and_subprocess_transport_offline(tmp_path: Pa
 def test_r1_p0_1_resume_preserves_different_remote_result(tmp_path: Path) -> None:
     """NERE-3650 Gate 1 R1 P0-1: resume cleanup verifies remote identity and preserves mismatched remote artifacts."""
     cfg = _make_config(tmp_path, ("c1",))
-    cfg.dataset_dir.mkdir(parents=True)
     chunk = cfg.chunks[0]
     local = _valid_chunk_artifacts(chunk)
     for path, data in zip(cfg.local_paths_for("c1"), local):
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     other = _valid_chunk_artifacts(chunk, rows=[{"instrument_id": "X", "trade_date": "2024-01-02"}])
     files = dict(zip(cfg.remote_names_for("c1"), (*other, chunk.canonical_config_bytes())))
@@ -584,31 +585,46 @@ def test_r1_p0_2_gate_checks_peak_before_upload_and_caps_max_remote_files(tmp_pa
 
 
 def test_r1_p0_3_chunk_publication_never_exposes_half_a_pair_and_recovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """NERE-3650 Gate 1 R1 P0-3: publish failure rolls back half-pair and rerun recovers without re-extracting."""
+    """NERE-3650 Gate 1 R1/R2 P0-3: single atomic dir commit never exposes half a pair, never re-runs remote on publish error, and recovers."""
     import os
 
-    cfg = _make_config(tmp_path, ("c1",), max_consecutive_failures=1)
+    cfg = _make_config(tmp_path, ("c1",))  # default max_consecutive_failures=2
+    chunk_dir = cfg.local_chunk_dir("c1")
     parquet, sidecar = cfg.local_paths_for("c1")
     replace = os.replace
+    visible: list[tuple[bool, bool]] = []
+    destinations: list[Path] = []
 
-    def fail_sidecar(source: Path, destination: Path) -> None:
-        if destination == sidecar:
+    def fail_chunk_dir(source: Path, destination: Path) -> None:
+        destinations.append(Path(destination))
+        visible.append((parquet.is_file(), sidecar.is_file()))
+        if Path(destination) == chunk_dir:
             raise OSError("synthetic publish failure")
         replace(source, destination)
 
-    monkeypatch.setattr(os, "replace", fail_sidecar)
+    monkeypatch.setattr(os, "replace", fail_chunk_dir)
     transport = FakeRemoteTransport()
     result = run_window(cfg, transport)
-    assert parquet.exists() == sidecar.exists()
-    assert not result.ok and transport.delete_calls == 0
+    assert all(p == s for p, s in visible), visible
+    assert parquet not in destinations and sidecar not in destinations
+    assert parquet.is_file() is False and sidecar.is_file() is False
+    assert result.ok is False
+    assert (result.stop_reason or "").startswith("local_publish_failed:")
+    assert transport.delete_calls == 0
+    assert sum(1 for op, _ in transport.calls if op == "upload") == 1
+    assert transport.run_calls == 1
+    assert cfg.verified_bundle_dir("c1").is_dir()
 
-    # Recovery run reuses the verified local bundle without calling run_extractor again.
+    # Recovery run publishes the verified bundle atomically with 0 new upload/run and cleans remote.
     monkeypatch.setattr(os, "replace", replace)
-    tr2 = FakeRemoteTransport(initial_files=dict(transport.files))
-    res2 = run_window(cfg, tr2)
+    res2 = run_window(cfg, transport)
     assert res2.ok is True
     assert parquet.is_file() and sidecar.is_file()
-    assert tr2.run_calls == 0 and tr2.files == {}
+    assert sum(1 for op, _ in transport.calls if op == "upload") == 1
+    assert transport.run_calls == 1
+    assert res2.resume_cleaned_chunks == ["c1"]
+    assert transport.files == {}
+    assert not cfg.verified_bundle_dir("c1").exists()
 
 
 def test_r1_p0_4_quota_in_runner_stderr_stops_on_first_attempt(tmp_path: Path) -> None:
@@ -655,8 +671,8 @@ def test_r1_p1_2_invalid_utf8_sidecar_aborts_with_validation_reason(tmp_path: Pa
 
     # Local pre-check also tolerates a corrupted non-UTF-8 local sidecar without crashing.
     cfg_local = _make_config(tmp_path / "local_bad", ("c1",))
-    cfg_local.dataset_dir.mkdir(parents=True)
     lpq, lres = cfg_local.local_paths_for("c1")
+    lpq.parent.mkdir(parents=True, exist_ok=True)
     lpq.write_bytes(b"corrupt")
     lres.write_bytes(bytes([255]))
     assert run_window(cfg_local, FakeRemoteTransport()).ok is True
