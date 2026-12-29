@@ -4716,7 +4716,7 @@ def test_nere3564_r3_lazy_gate_handles_session_without_availability(
 def test_nere3578_c_perf_1_whole_chunk_stage1_call_count_and_exact_parity(
     native_5min_16d_db: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """NERE-3578 C-PERF-1 (I1/I2/I4/C5): verified two_stage runs Stage-1 once per chunk (solo & batch) with exact per_session=True parity."""
+    """NERE-3578 / NERE-3619 CB-4 (I1/I2/I4/C5): hoisted chunk normalization + structural per-session Stage-1 isolation (solo & batch)."""
     from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
     from utils.factor_core import intraday_streaming
     from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
@@ -4729,10 +4729,12 @@ def test_nere3578_c_perf_1_whole_chunk_stage1_call_count_and_exact_parity(
     class _CountingTwoStage(base_cls):
         def __init__(self, *args, **kwargs):
             self.s1_calls = 0
+            self.max_sessions_seen = 0
             super().__init__(*args, **kwargs)
 
         def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
             self.s1_calls += 1
+            self.max_sessions_seen = max(self.max_sessions_seen, int(bar_chunk["session_id"].nunique()))
             return super().reduce_intraday_session(bar_chunk)
 
     with _open_ro(base_db) as conn:
@@ -4755,27 +4757,36 @@ def test_nere3578_c_perf_1_whole_chunk_stage1_call_count_and_exact_parity(
             fac._causal_gate_intraday_streaming = dict(f_solo._causal_gate_intraday_streaming)
             fac._causal_gate_unfiltered_union_verified = f_solo._causal_gate_unfiltered_union_verified
         f_solo.s1_calls = 0
+        f_solo.max_sessions_seen = 0
 
-        # Solo materialization: strictly n_chunks=3 Stage-1 calls, single daily_keys pass.
+        # Solo materialization: structural per-session Stage-1 (10 calls, 1 session/call) with chunk-hoisted daily_keys & normalize (3 calls each).
         orig_dk = intraday_streaming.daily_keys_from_bar_grid
-        dk_calls = [0]
+        orig_norm = intraday_streaming.normalize_stage1_reduced_frame
+        dk_calls, norm_calls = [0], [0]
 
         def _count_dk(cg: pd.DataFrame) -> pd.DataFrame:
             dk_calls[0] += 1
             return orig_dk(cg)
 
+        def _count_norm(*args, **kwargs) -> pd.DataFrame:
+            norm_calls[0] += 1
+            return orig_norm(*args, **kwargs)
+
         monkeypatch.setattr(intraday_streaming, "daily_keys_from_bar_grid", _count_dk)
+        monkeypatch.setattr(intraday_streaming, "normalize_stage1_reduced_frame", _count_norm)
         solo_out = f_solo.get_factor_values(force_recalculate=True)
         monkeypatch.setattr(intraday_streaming, "daily_keys_from_bar_grid", orig_dk)
-        assert f_solo.s1_calls == 3
-        assert dk_calls[0] == 3
+        monkeypatch.setattr(intraday_streaming, "normalize_stage1_reduced_frame", orig_norm)
+        assert f_solo.s1_calls == 10 and f_solo.max_sessions_seen == 1
+        assert dk_calls[0] == 3 and norm_calls[0] == 3
 
-        # Batch materialization: 3 calls per factor, hits=3, misses=3, evictions=0.
+        # Batch materialization: structural per-session (10 calls, 1 session/call) with 3 shared chunks (hits=3, misses=3, evictions=0).
         batch_res = batch_materialize_bar_factors([f_b1, f_b2], batch_size=10)
-        assert f_b1.s1_calls == 3 and f_b2.s1_calls == 3
+        assert f_b1.s1_calls == 10 and f_b2.s1_calls == 10
+        assert f_b1.max_sessions_seen == 1 and f_b2.max_sessions_seen == 1
         assert batch_res.stats["hits"] == 3 and batch_res.stats["misses"] == 3 and batch_res.stats["evictions"] == 0
 
-        # Reference per_session=True run: exact bit-for-bit parity (0 mask diff, max_abs_diff == 0.0) & zero deepcopy on slot attrs.
+        # Reference run: exact bit-for-bit parity (0 mask diff, max_abs_diff == 0.0) & zero deepcopy on slot attrs.
         import copy as _copy_mod
         orig_reduce = intraday_streaming.reduce_stage1_bar_grid
         attrs_restored = []
@@ -4813,7 +4824,7 @@ def test_nere3578_c_perf_1_whole_chunk_stage1_call_count_and_exact_parity(
             pm_calls[0] += 1
             raise AssertionError("pool_mask_fn must not be called when dynamic_pool_mode=='factor'")
 
-        orig_reduce(f_solo, sample_grid, pool_mask_fn=_forbid_pm, per_session=False)
+        orig_reduce(f_solo, sample_grid, pool_mask_fn=_forbid_pm, per_session=True)
         assert pm_calls[0] == 0
 
     for actual in (solo_out, batch_res.results[0], batch_res.results[1]):
@@ -4903,10 +4914,9 @@ def test_nere3578_c_perf_3_long_window_cold_gate_sampling_and_leak_block(
         )
         gate = verify_factor_causality(fac, n_truncations=2, n_pit_samples=1, seed=7, use_cache=False, on_failure="fallback")
         if case == "honest":
-            iso_cap = max(5, 2 + 2)
             assert gate.ok and gate.causal_passed is True and gate.resolved_reason == "dynamic_pit_intraday_two_stage"
-            assert 5 <= per_session_true_calls <= iso_cap + 2
-            assert per_session_true_calls < 10
+            # CB-4: daily_parts always built via hoisted per_session=True; n_chunks=10 <= 12 checks multi-day parity on all 10 chunks.
+            assert per_session_true_calls >= 10
             assert per_session_false_calls >= 10
             assert days in seen_daily_sessions
         else:
@@ -4968,4 +4978,195 @@ def test_nere3578_r1_p0_2_and_p1_1_stage2_parity_and_pit_metadata(
         )
         out = factor.get_factor_values(force_recalculate=True)
         assert len(out) == 3 and int(out.notna().sum().sum()) == 4
+
+
+@pytest.mark.parametrize("case", ["cb1a_future_member", "cb1b_factor_oop_xsec", "cb1b_raw_row_count"])
+def test_nere3619_cb1_stage1_dynamic_pool_isolation(
+    native_5min_16d_db: tuple[Path, list[str]], case: str,
+) -> None:
+    """NERE-3619 CB-1 (I1/I4): Stage-1 future-member, out-of-pool xsec, and raw row-count leaks are rejected."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    db, d = native_5min_16d_db
+    ab = ["000001.XSHE", "000002.XSHE"]
+    pools = {d[0]: ab, d[6]: ab + ["600000.XSHG"]}
+    base = _make_two_stage_5min_factor(chunk_sessions=3, window_days=3, with_calculate_factor=False)
+
+    if case == "cb1a_future_member":
+        class _Fac(base):
+            def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                z = super().reduce_intraday_session(bar_chunk)
+                z["intra_stat"] = z.groupby("session_id")["intra_stat"].transform("mean")
+                return z
+        dyn_mode = "factor"
+    elif case == "cb1b_factor_oop_xsec":
+        class _Fac(base):
+            def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                ret = (bar_chunk["close"] / bar_chunk["open"] - 1.0).where(bar_chunk["observed"])
+                feat = ret - ret.groupby(bar_chunk["timestamp_utc"]).transform("mean")
+                return bar_chunk.assign(intra_stat=feat).groupby(["session_id", "instrument_id"], as_index=False)["intra_stat"].mean()
+        dyn_mode = "factor"
+    else:
+        class _Fac(base):
+            def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                z = super().reduce_intraday_session(bar_chunk)
+                cnt = bar_chunk.groupby("session_id").size().rename("_cnt").reset_index()
+                z = z.merge(cnt, on="session_id", how="left")
+                z["intra_stat"] = z["intra_stat"] + z["_cnt"].astype(float)
+                return z[["session_id", "instrument_id", "intra_stat"]]
+        dyn_mode = "raw"
+
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        fac = _Fac(
+            None, f"nere3619_{case}", d[0], d[9], slot=slot, stock_pool=ab,
+            use_dynamic_pool=True, dynamic_pool_mode=dyn_mode, stock_pools_by_period=pools,
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        )
+        gate = verify_factor_causality(fac, seed=7, n_truncations=2, n_pit_samples=1, use_cache=False, on_failure="fallback")
+    assert gate.causal_passed is False
+    assert not gate.fast_path_allowed
+    assert gate.failure_reason == "out_of_pool_section_contamination"
+
+
+@pytest.mark.parametrize("case", ["cb2a_window_mismatch", "cb2b_bias_beyond_chunk0", "cb2c_vacuous_zero_finite"])
+def test_nere3619_cb2_cross_chunk_calculate_factor_parity(
+    native_5min_16d_db: tuple[Path, list[str]], case: str,
+) -> None:
+    """NERE-3619 CB-2 (I5/Fail-Closed): cross-chunk warmup parity blocks divergent or vacuous calculate_factor."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    db, d = native_5min_16d_db
+    insts = ["000001.XSHE", "000002.XSHE"]
+    if case == "cb2a_window_mismatch":
+        class _Dual(_make_two_stage_5min_factor(chunk_sessions=2, window_days=4)):
+            calculate_daily_from_reduced = _make_two_stage_5min_factor(window_days=3).calculate_daily_from_reduced
+    elif case == "cb2b_bias_beyond_chunk0":
+        class _Dual(_make_two_stage_5min_factor(chunk_sessions=3, window_days=5)):
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                out = super().calculate_factor(data)
+                return out.assign(factor_value=out["factor_value"] + 100.0)
+    else:
+        class _Dual(_make_two_stage_5min_factor(chunk_sessions=3, window_days=25)):
+            def calculate_daily_from_reduced(self, daily_panel: pd.DataFrame) -> pd.DataFrame:
+                ordered = daily_panel.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+                rolled = ordered.groupby("instrument_id", sort=False)["intra_stat"].transform(
+                    lambda s: s.rolling(25, min_periods=25).mean()
+                )
+                return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=rolled.to_numpy())
+
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                from utils.factor_core.intraday_streaming import normalize_stage1_reduced_frame
+                daily = normalize_stage1_reduced_frame(self.reduce_intraday_session(data), data)
+                vals = self.calculate_daily_from_reduced(daily)
+                return data[["timestamp_utc", "instrument_id"]].merge(vals, on=["timestamp_utc", "instrument_id"], how="left")
+
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        fac = _Dual(
+            None, f"nere3619_{case}", d[0], d[9], slot=slot, stock_pool=insts,
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        )
+        gate = verify_factor_causality(fac, seed=7, n_truncations=2, n_pit_samples=1, use_cache=False, on_failure="fallback")
+    assert not gate.fast_path_allowed
+    assert gate.resolved_mode == "pit_replay"
+    if case in ("cb2a_window_mismatch", "cb2b_bias_beyond_chunk0"):
+        assert gate.causal_passed is False
+        assert gate.failure_reason == "lookahead_two_stage_calculate_factor_parity_mismatch"
+    else:
+        assert "stage1_calculate_factor_parity_insufficient_finite" in gate.checks_performed
+
+
+@pytest.mark.parametrize("case", ["forward_shift_days2", "stateful_reverse_leak"])
+def test_nere3619_cb4_interior_forward_shift_and_structural_isolation(
+    _native_5min_20d_db: tuple[Path, list[str]], case: str,
+) -> None:
+    """NERE-3619 CB-4 (I1): blocks interior ForwardShift and stateful leaks; structural per-session execution guarantees 0 prefix diff."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.factor_core import intraday_streaming
+
+    db, days = _native_5min_20d_db
+    insts = ["000001.XSHE", "000002.XSHE"]
+    base = _make_two_stage_5min_factor(chunk_sessions=2, window_days=2, with_calculate_factor=False)
+
+    if case == "forward_shift_days2":
+        class _Probe(base):
+            def reduce_intraday_session(self, chunk: pd.DataFrame) -> pd.DataFrame:
+                red = super().reduce_intraday_session(chunk).sort_values(["instrument_id", "session_id"])
+                lead = red.groupby("instrument_id")["intra_stat"].shift(-1).fillna(0.0)
+                red["intra_stat"] = red["intra_stat"] + lead.where(red["session_id"].eq(days[2]), 0.0)
+                return red
+    else:
+        class _Probe(base):
+            def __init__(self, *args, **kwargs):
+                self._prev_val: float = 0.0
+                super().__init__(*args, **kwargs)
+
+            def reduce_intraday_session(self, chunk: pd.DataFrame) -> pd.DataFrame:
+                red = super().reduce_intraday_session(chunk)
+                cur = float(red["intra_stat"].mean())
+                red["intra_stat"] = red["intra_stat"] + 0.1 * self._prev_val
+                self._prev_val = cur
+                return red
+
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        fac = _Probe(
+            None, f"nere3619_cb4_{case}", days[0], days[-1], slot=slot, stock_pool=insts,
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        )
+        out = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False, on_failure="fallback")
+        assert out.causal_passed is False and out.resolved_mode == "pit_replay"
+        assert out.failure_reason == "lookahead_stage1_cross_day_leak"
+
+        if case == "forward_shift_days2":
+            # Structural single-day execution guarantees 0.0 prefix diff even if invoked directly across chunks.
+            full_s = fac._slot_clock()
+            trunc_s = full_s.loc[full_s["session_id"].astype(str).le(days[2])]
+            bb = fac._bar_bridge_module()
+            full_res, _ = intraday_streaming.run_intraday_two_stage_bar_slot(
+                fac, full_s, full_s.groupby(["instrument_id", "session_id"], as_index=False).last(),
+                read_slot_bars=bb._read_slot_bars, remember_market_bars=bb._remember_market_bars,
+                pool_mask_fn=bb._pool_mask, remember=False,
+            )
+            trunc_res, _ = intraday_streaming.run_intraday_two_stage_bar_slot(
+                fac, trunc_s, trunc_s.groupby(["instrument_id", "session_id"], as_index=False).last(),
+                read_slot_bars=bb._read_slot_bars, remember_market_bars=bb._remember_market_bars,
+                pool_mask_fn=bb._pool_mask, remember=False,
+            )
+            merged = trunc_res.merge(full_res, on=["timestamp_utc", "instrument_id"], suffixes=("_t", "_f"))
+            valid = merged["factor_value_t"].notna() & merged["factor_value_f"].notna()
+            assert valid.any()
+            assert float((merged.loc[valid, "factor_value_t"] - merged.loc[valid, "factor_value_f"]).abs().max()) == 0.0
+
+
+def test_nere3619_cb5_two_stage_n_pit_samples_budget(_native_5min_20d_db: tuple[Path, list[str]]) -> None:
+    """NERE-3619 CB-5: two-stage PIT/I7 sampling honors public n_pit_samples budget and reports matching effective_pit_comparisons."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    db, days = _native_5min_20d_db
+    base = _make_two_stage_5min_factor(chunk_sessions=10, window_days=2, with_calculate_factor=False)
+
+    class _FastBudgetFactor(base):
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            obs = bar_chunk.loc[bar_chunk["observed"], ["session_id", "instrument_id", "open", "close"]]
+            grp = obs.groupby(["session_id", "instrument_id"], sort=False)
+            return ((grp["close"].last() / grp["open"].first()) - 1.0).rename("intra_stat").reset_index()
+
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        counts = []
+        for n in (1, 12):
+            f = _FastBudgetFactor(
+                None, f"nere3619_budget_{n}", days[0], days[-1], slot=slot,
+                stock_pool=["000001.XSHE"], data_frequency="5min",
+                output_frequency="1d", analysis_mode="cross_sectional",
+            )
+            out = verify_factor_causality(f, n_truncations=1, n_pit_samples=n, seed=7, use_cache=False)
+            assert out.causal_passed is True and out.resolved_reason == "dynamic_pit_intraday_two_stage"
+            assert len(out.pit_sample_cutoffs) == n
+            assert [c["cutoff"] for c in out.effective_pit_comparisons] == list(out.pit_sample_cutoffs)
+            assert all(c["completed"] and c["valid_finite_count"] > 0 for c in out.effective_pit_comparisons)
+            counts.append(len(out.pit_sample_cutoffs))
+        assert counts[1] > counts[0]
 
