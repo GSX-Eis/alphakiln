@@ -983,7 +983,7 @@ def _check_equity_mtm(
     cum_pnls: list[float] = []
     marks: dict[str, _CausalBarIndex] = {}
     for s in sessions:
-        s_fills, gross_pnl = fills_by_sess.get(s, []), 0.0
+        s_fills = fills_by_sess.get(s, [])
         end_pos = pos_by_sess.get(s, {})
         fallback_px = {f["instrument_id"]: f["price"] for f in s_fills if f.get("roll_close_fallback")}
 
@@ -1015,7 +1015,6 @@ def _check_equity_mtm(
         for f in s_fills:
             mark = _mark_or_fallback(f["instrument_id"], "filled")
             gross_terms.append(f["signed_qty"] * (mark - f["price"]) * f["multiplier"])
-        gross_pnl = math.fsum(gross_terms)
         fill_fees = math.fsum(f["fee"] for f in s_fills)
         commission = float(costs[s].commission) if s in costs else 0.0
         _req(
@@ -1028,11 +1027,10 @@ def _check_equity_mtm(
             not (abs(other_cost) > 0.0 and bool(s_cfs)), E,
             f"costs.other ({other_cost}) and cashflows are mutually exclusive on session {s}",
         )
-        cf_base_sum = math.fsum(c["base_amount"] for c in s_cfs)
-        net_pnl = math.fsum((gross_pnl, -fill_fees, -other_cost, cf_base_sum))
+        net_pnl = math.fsum([*gross_terms, *(-f["fee"] for f in s_fills), -other_cost, *(c["base_amount"] for c in s_cfs)])
         opening_eq = recomputed_eq
         cum_pnls.append(net_pnl)
-        recomputed_eq = init_cap_f + math.fsum(cum_pnls)
+        recomputed_eq = math.fsum((init_cap_f, *cum_pnls))
         bal_tol = _balance_tol(opening_eq, recomputed_eq, equity_atol=equity_atol)
         recomputed_eod[s], daily_net_pnl[s] = recomputed_eq, net_pnl
         actual_eq = eod_eq[s]

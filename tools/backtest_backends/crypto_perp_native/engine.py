@@ -964,23 +964,29 @@ class _CryptoPerpSimulation:
             - math.fsum(abs(float(self._pos[c].qty)) * vm[c] * self._meta[c]["mult"] * self._meta[c]["imr"] for c in ov)
         )
 
-    def _liquidate_instrument(self, cid: str, lpx: float, cur_s: str, ts_ns: int, liq_now: set[str], liq_evs: list[LiquidationEvent]) -> None:
-        l_side, l_qty = ("SELL" if self._pos[cid].qty > 0 else "BUY"), float(abs(self._pos[cid].qty))
+    def _liquidate_instrument(self, cid: str, lpx: float, cur_s: str, ts_ns: int, liq_now: set[str], liq_evs: list[LiquidationEvent]) -> float:
+        p, m = self._pos[cid], self._meta[cid]
+        sign = 1.0 if p.qty > 0 else -1.0
+        l_side, l_qty = ("SELL" if p.qty > 0 else "BUY"), float(abs(p.qty))
+        pre_iso, avg_entry, mult = p.iso_margin, p.avg_entry, m["mult"]
         cleared = tuple(sorted(g for g, q in self._group_pos[cid].items() if g is not None and abs(q) > _QTY_EPS))
         if self._use_l2:
             assert self._l2 is not None
             fq, lpx, _ = self._l2.sweep(cid, l_side, l_qty, commit=True, allow_partial=False)
             if fq + 1e-12 < l_qty:
                 raise BacktestBackendError(f"Insufficient L2 depth to liquidate {cid}")
-        fid, fv, lf = self._apply_fill(cid, -self._pos[cid].qty, lpx, lpx, ts_ns, cur_s, liq=True)
+        cf_start = len(self._cf_rows)
+        fid, fv, lf = self._apply_fill(cid, -p.qty, lpx, lpx, ts_ns, cur_s, liq=True)
         self._group_pos[cid].clear()
         liq_now.add(cid)
-        liq_evs.append(LiquidationEvent(ts_ns, cur_s, cid, self._meta[cid]["venue"], l_side, l_qty, lpx, fv, lf, fid, cleared))
+        liq_evs.append(LiquidationEvent(ts_ns, cur_s, cid, m["venue"], l_side, l_qty, lpx, fv, lf, fid, cleared))
+        capped = any(r["kind"] == "insurance_fund" for r in self._cf_rows[cf_start:])
+        return 0.0 if capped else math.fsum((pre_iso, sign * l_qty * (lpx - avg_entry) * mult, -fv, -lf))
 
     def _run_liquidations(self, cur_s: str, ts_ns: int, active: set[str], f_cids: set[str], f_venues: set[str]) -> tuple[set[str], list[LiquidationEvent]]:
         liq_now, liq_evs = set(), []
         if self._cfg.margin_mode == "isolated":
-            liq_scale: dict[str, float] = {}
+            free_terms: dict[str, list[float]] = {}
             for cid in self._cids:
                 p, m = self._pos[cid], self._meta[cid]
                 if p.qty == 0 or (cid not in active and cid not in f_cids):
@@ -991,13 +997,11 @@ class _CryptoPerpSimulation:
                 adv, close = prices
                 if p.iso_margin + float(p.qty) * (adv - p.avg_entry) * m["mult"] < abs(float(p.qty)) * adv * m["mult"] * m["mmr"]:
                     v = m["venue"]
-                    cf_start, w_pre = len(self._cf_rows), abs(self._wallet[v])
-                    self._liquidate_instrument(cid, close, cur_s, ts_ns, liq_now, liq_evs)
-                    cf_max = max((abs(float(r["amount"])) for r in self._cf_rows[cf_start:]), default=0.0)
-                    liq_scale[v] = max(liq_scale.get(v, 0.0), abs(self._init_venue_caps[v]), w_pre, cf_max, 1.0)
-            for v in sorted(liq_scale):
-                bankrupt_tol = max(_BANKRUPT_EPS, 4.0 * math.ulp(liq_scale[v]))
-                if self._wallet[v] <= bankrupt_tol and not any(self._pos[c].qty != 0 for c in self._cids if self._meta[c]["venue"] == v):
+                    if v not in free_terms:
+                        free_terms[v] = [self._wallet[v], *(-self._pos[c].iso_margin for c in self._cids if self._meta[c]["venue"] == v)]
+                    free_terms[v].append(self._liquidate_instrument(cid, close, cur_s, ts_ns, liq_now, liq_evs))
+            for v in sorted(free_terms):
+                if math.fsum(free_terms[v]) <= _BANKRUPT_EPS and not any(self._pos[c].qty != 0 for c in self._cids if self._meta[c]["venue"] == v):
                     self._bankrupted.add(v)
         else:
             for v in self._venues:
