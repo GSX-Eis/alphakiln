@@ -608,6 +608,11 @@ _PCA_FLOAT_TRAP_MATRIX = np.array(
     [[2.0, -2.0, -3.0], [5.0, -4.0, -2.0], [2.0, 3.0, 2.0], [4.0, -5.0, -1.0], [1.0, -1.0, -1.0]],
     dtype=float,
 )
+_PCA_IEEE754_SUM_UNDER_ONE_MATRIX = np.vstack([np.diag([3.0, 2.0, 1.0]), -np.diag([3.0, 2.0, 1.0])])
+_PCA_WEAK_VARIANCE_MATRIX = np.array(
+    [[-1.0, 1e-9], [-1.0, -1e-9], [1.0, 1e-9], [1.0, -1e-9]],
+    dtype=float,
+)
 
 
 @pytest.mark.parametrize(
@@ -616,7 +621,10 @@ _PCA_FLOAT_TRAP_MATRIX = np.array(
         (0.5, None, "robust", _PCA_FLOAT_TRAP_MATRIX, 1),
         (0.95, None, "robust", _PCA_FLOAT_TRAP_MATRIX, 2),
         (1.0, None, "robust", _PCA_FLOAT_TRAP_MATRIX, 3),
-        (1.0, None, "none", np.vstack([np.diag([3.0, 2.0, 1.0]), -np.diag([3.0, 2.0, 1.0])]), 3),
+        (1.0, None, "none", _PCA_IEEE754_SUM_UNDER_ONE_MATRIX, 3),
+        (1.0, None, "none", _PCA_WEAK_VARIANCE_MATRIX, 2),
+        (0.95, None, "none", _PCA_WEAK_VARIANCE_MATRIX, 1),
+        (1.0, 1, "none", _PCA_WEAK_VARIANCE_MATRIX, 1),
         (0.5, 2, "robust", _PCA_FLOAT_TRAP_MATRIX, 2),
         (1.0, 2, "robust", _PCA_FLOAT_TRAP_MATRIX, 2),
     ],
@@ -625,6 +633,9 @@ _PCA_FLOAT_TRAP_MATRIX = np.array(
         "NERE-3609-C2-thresh-0.95",
         "NERE-3609-C1-full-thresh-1.0-robust",
         "NERE-3609-C1-full-thresh-1.0-ieee754",
+        "NERE-3646-C1-full-thresh-1.0-weak-variance",
+        "NERE-3646-C2-thresh-0.95-weak-variance",
+        "NERE-3646-C2-explicit-n1-weak-variance",
         "NERE-3609-C2-explicit-n2-over-0.5",
         "NERE-3609-C2-explicit-n2-over-1.0",
     ],
@@ -632,12 +643,17 @@ _PCA_FLOAT_TRAP_MATRIX = np.array(
 def test_pca_variance_threshold_selection_and_explicit_precedence(
     threshold, explicit_n, scaler_type, matrix, expected_n
 ):
-    """(NERE-3609 C1/C2): full threshold keeps full spectrum despite float cumsum < 1.0 and preserves explicit n."""
+    """(NERE-3609 C1/C2, NERE-3646 C1/C2): full threshold keeps full spectrum despite float rounding and preserves explicit n."""
     from sklearn.decomposition import PCA
 
-    if scaler_type == "none":
+    if matrix is _PCA_IEEE754_SUM_UNDER_ONE_MATRIX:
         # Exact orthogonal variance ratios [9/14, 4/14, 1/14] sum to 0.9999999999999999 < 1.0 in IEEE-754.
         assert float(np.cumsum(PCA(random_state=42).fit(matrix).explained_variance_ratio_)[-1]) < 1.0
+    elif matrix is _PCA_WEAK_VARIANCE_MATRIX:
+        # Dominant variance ratio rounds cumvar[0] to 1.0 in float64 while PC2 still has strictly positive variance.
+        full_pca = PCA(random_state=42).fit(matrix)
+        assert float(np.cumsum(full_pca.explained_variance_ratio_)[0]) >= 1.0
+        assert float(full_pca.explained_variance_[-1]) > 0.0
 
     dates = pd.bdate_range("2024-03-01", periods=len(matrix))
     composer = FactorComposer(
@@ -656,12 +672,13 @@ def test_pca_variance_threshold_selection_and_explicit_precedence(
     assert fitted.n_components_ == expected_n
     if explicit_n is None:
         cumvar = np.cumsum(fitted.explained_variance_ratio_)
-        if expected_n > 1:
-            assert cumvar[expected_n - 2] < threshold
         if threshold < 1.0:
+            if expected_n > 1:
+                assert cumvar[expected_n - 2] < threshold
             assert cumvar[expected_n - 1] >= threshold
         else:
             assert np.isclose(cumvar[-1], 1.0)
+            assert float(fitted.explained_variance_[-1]) > 0.0
 
 
 @pytest.mark.parametrize(
@@ -792,14 +809,31 @@ def test_pca_zero_variance_window_fails_atomically_and_keeps_prior_pair(explicit
         assert not out.empty and np.isfinite(out.to_numpy()).all()
 
 
-@pytest.mark.parametrize("cutoff_idx", [5, 7], ids=["NERE-3609-C4-I1-cutoff-5", "NERE-3609-C4-I1-cutoff-7"])
-def test_pca_full_threshold_rolling_prefix_invariance(cutoff_idx):
-    """(NERE-3609 C4 / I1): full-threshold rolling PCA preserves bit-identical prefix under truncation and +1e6 future perturbation."""
+@pytest.mark.parametrize(
+    "cutoff_idx,scaler_type,base_matrix,expected_n",
+    [
+        (5, "robust", _PCA_FLOAT_TRAP_MATRIX, 3),
+        (7, "robust", _PCA_FLOAT_TRAP_MATRIX, 3),
+        (5, "none", _PCA_WEAK_VARIANCE_MATRIX, 2),
+    ],
+    ids=[
+        "NERE-3609-C4-I1-cutoff-5",
+        "NERE-3609-C4-I1-cutoff-7",
+        "NERE-3646-C1-I1-weak-var-cutoff-5",
+    ],
+)
+def test_pca_full_threshold_rolling_prefix_invariance(cutoff_idx, scaler_type, base_matrix, expected_n):
+    """(NERE-3609 C4 / NERE-3646 C1 / I1): full-threshold rolling PCA preserves bit-identical prefix under truncation and +1e6 future perturbation."""
     dates = pd.bdate_range("2024-04-01", periods=11)
     stocks = ["S1", "S2", "S3"]
-    base = np.vstack([_PCA_FLOAT_TRAP_MATRIX + 0.15 * k for k in range(7)])[: len(dates) * len(stocks)]
+    cols = [f"f{k + 1}" for k in range(base_matrix.shape[1])]
+    n_rows = len(dates) * len(stocks)
+    if scaler_type == "none":
+        base = np.tile(base_matrix, (int(np.ceil(n_rows / len(base_matrix))), 1))[:n_rows]
+    else:
+        base = np.vstack([base_matrix + 0.15 * k for k in range(7)])[:n_rows]
     idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
-    panel = pd.DataFrame(base, index=idx, columns=["f1", "f2", "f3"])
+    panel = pd.DataFrame(base, index=idx, columns=cols)
     panels = {col: panel[col].unstack("stock_code") for col in panel.columns}
     y = pd.DataFrame(0.0, index=dates, columns=stocks)
     avail = pd.DataFrame({s: dates for s in stocks}, index=dates)
@@ -809,7 +843,7 @@ def test_pca_full_threshold_rolling_prefix_invariance(cutoff_idx):
         update_frequency=2,
         min_observations=6,
         min_training_dates=4,
-        scaler_type="robust",
+        scaler_type=scaler_type,
         pca_n_components=None,
         pca_variance_threshold=1.0,
     )
@@ -820,26 +854,24 @@ def test_pca_full_threshold_rolling_prefix_invariance(cutoff_idx):
             SimpleNamespace(get_factor_values=lambda factor_name, **kw: src_panels[factor_name].iloc[:n_days]),
         )
         out = comp.synthesize_factors(
-            ["f1", "f2", "f3"], y.iloc[:n_days], str(dates[0].date()), str(dates[n_days - 1].date()),
+            cols, y.iloc[:n_days], str(dates[0].date()), str(dates[n_days - 1].date()),
             composite_factor_name="pca_full", target_available_at=avail.iloc[:n_days], trading_calendar=dates[:n_days],
         )
         return comp, out
 
     comp_full, out_full = _run_panel(panels, len(dates))
-    assert comp_full.get_explained_variance("pca_full")["n_components"] == 3
+    assert comp_full.get_explained_variance("pca_full")["n_components"] == expected_n
 
     cutoff = dates[cutoff_idx]
     comp_trunc, out_trunc = _run_panel(panels, cutoff_idx + 1)
-    assert comp_trunc.get_explained_variance("pca_full")["n_components"] == 3
+    assert comp_trunc.get_explained_variance("pca_full")["n_components"] == expected_n
     assert_frame_equal(out_full.loc[:cutoff], out_trunc, check_exact=True)
 
     perturbed = {k: df.copy() for k, df in panels.items()}
-    for col_i, col in enumerate(("f1", "f2", "f3")):
+    for col_i, col in enumerate(cols):
         perturbed[col].loc[dates[cutoff_idx + 1 :], "S1"] = 1e6 * (col_i + 1)
         perturbed[col].loc[dates[cutoff_idx + 1 :], "S2"] = -1e6 * (col_i + 1)
         perturbed[col].loc[dates[cutoff_idx + 1 :], "S3"] = 0.5e6 * (col_i + 1)
     _, out_perturbed = _run_panel(perturbed, len(dates))
     assert_frame_equal(out_full.loc[:cutoff], out_perturbed.loc[:cutoff], check_exact=True)
     assert not np.allclose(out_full.loc[dates[cutoff_idx + 1 :]], out_perturbed.loc[dates[cutoff_idx + 1 :]])
-
-

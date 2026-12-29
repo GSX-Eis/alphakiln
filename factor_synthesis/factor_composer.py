@@ -641,9 +641,12 @@ class FactorComposer:
                 if self.config.pca_n_components is None:
                     full_model = PCA(random_state=42).fit(X)
                     ratios = _validate_pca_variance(full_model)
-                    cumvar = np.cumsum(ratios)
-                    hits = np.flatnonzero(cumvar >= pca_threshold)
-                    n = int(hits[0]) + 1 if hits.size else len(cumvar)
+                    if pca_threshold >= 1.0:
+                        n = len(ratios)
+                    else:
+                        cumvar = np.cumsum(ratios)
+                        hits = np.flatnonzero(cumvar >= pca_threshold)
+                        n = int(hits[0]) + 1 if hits.size else len(cumvar)
                     model = PCA(n_components=n, random_state=42)
                 model.fit(X)
                 _validate_pca_variance(model)
