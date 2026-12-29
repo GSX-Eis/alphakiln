@@ -590,14 +590,12 @@ def test_nere3614_c3_volatility_regime_constant_and_disjoint_guard(
 
 @pytest.mark.parametrize("strategy_kind", ["barra", "hierarchical", "volatility"])
 def test_nere3614_preselection_i1_prefix_and_i4_reentry_invariants(tmp_path, strategy_kind: str):
-    """NERE-3614 I1/I4: prefix selection is invariant to future perturbations and handles pool exit/re-entry."""
-    from factor_synthesis.preselection.barra_grouped_strategy import BarraGroupedPreSelector
+    """NERE-3614/NERE-3645 I1/I4: real-pipeline prefix invariance under future perturbations and pool exit/re-entry."""
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from factor_synthesis.pipeline import run_pca_synthesis
     from factor_synthesis.preselection.base import reset_global_cache
     from factor_synthesis.preselection.hierarchical_clustering_strategy import (
         HierarchicalClusteringStrategy,
-    )
-    from factor_synthesis.preselection.volatility_regime_strategy import (
-        VolatilityBucketConsensusPreSelectionStrategy,
     )
 
     reset_global_cache()
@@ -609,7 +607,11 @@ def test_nere3614_preselection_i1_prefix_and_i4_reentry_invariants(tmp_path, str
     date_pos = np.repeat(np.arange(len(dates)), len(stocks))
     scales = np.where((date_pos % 2) == 0, 1.0, 4.0)
     stock_ramp = np.tile(np.linspace(-1.0, 1.0, len(stocks)), len(dates))
-    y_full = pd.Series(stock_ramp * scales + rng.normal(0.0, 0.05, len(idx)), index=idx)
+    stock_even = np.tile(np.cos(np.linspace(0.0, 2.0 * np.pi, len(stocks))), len(dates))
+    y_full = pd.Series(
+        (stock_ramp + 0.6 * stock_even) * scales + rng.normal(0.0, 0.05, len(idx)),
+        index=idx,
+    )
 
     # I4 lifecycle: f_reentry active in [0..3] & [8..15], NaN in [4..7]; f_mid active only in [4..7] (disjoint).
     reentry_mask = (date_pos < 4) | (date_pos >= 8)
@@ -618,6 +620,7 @@ def test_nere3614_preselection_i1_prefix_and_i4_reentry_invariants(tmp_path, str
         {
             "f_reentry": np.where(reentry_mask, stock_ramp + rng.normal(0.0, 0.02, len(idx)), np.nan),
             "f_mid": np.where(mid_mask, stock_ramp + rng.normal(0.0, 0.02, len(idx)), np.nan),
+            "f_orth": stock_even + rng.normal(0.0, 0.02, len(idx)),
             "f_const": np.full(len(idx), 3.14),
             "f_alt": rng.normal(0.0, 1.0, len(idx)),
         },
@@ -625,54 +628,115 @@ def test_nere3614_preselection_i1_prefix_and_i4_reentry_invariants(tmp_path, str
     )
 
     cutoff = dates[9]
+    predict_start = dates[10]
     future_mask = X_full.index.get_level_values("date") > cutoff
+    future_sign = np.where(stock_ramp[future_mask] >= 0.0, 1.0, -1.0)
     X_mut = X_full.copy()
     y_mut = y_full.copy()
     X_mut.loc[future_mask, :] = 1e6
-    y_mut.loc[future_mask] = -1e6
+    X_mut.loc[future_mask, "f_const"] = 1e6 * future_sign
+    X_mut.loc[future_mask, "f_alt"] = -1e6 * future_sign
+    y_mut.loc[future_mask] = -1e6 * future_sign
 
-    X_pref = X_full.loc[:cutoff]
-    y_pref = y_full.loc[:cutoff]
-    X_mut_pref = X_mut.loc[:cutoff]
-    y_mut_pref = y_mut.loc[:cutoff]
+    X_trunc = X_full.loc[:predict_start].copy()
+    y_trunc = y_full.loc[:cutoff].copy()
+    assert X_mut.index.get_level_values("date").max() > X_trunc.index.get_level_values("date").max()
 
-    if strategy_kind == "barra":
-        cfg_path = tmp_path / "barra_i1.json"
-        cfg_path.write_text(
-            json.dumps(
-                {
-                    "groups": {
-                        "g1": {"enabled": True, "factors": ["f_reentry", "f_mid", "f_const"]},
-                    }
-                }
-            ),
-            encoding="utf-8",
+    next_after_last = dates[-1] + pd.offsets.BDay(1)
+    label_exits_full = {
+        str(dates[i].date()): str((dates[i + 1] if i + 1 < len(dates) else next_after_last).date())
+        for i in range(len(dates))
+    }
+    label_exits_trunc = {str(d.date()): label_exits_full[str(d.date())] for d in dates[:10]}
+    y_trunc.attrs["label_exit_dates"] = label_exits_trunc
+    y_mut.attrs["label_exit_dates"] = label_exits_full
+
+    if strategy_kind in ("barra", "volatility"):
+        context = SimpleNamespace(
+            logger=logging.getLogger(__name__),
+            config={"rolling_window": {"predict_window_days": 10, "min_train_samples": 10}},
+            _apply_feature_preprocessing=apply_feature_preprocessing,
         )
-        sel_a = BarraGroupedPreSelector(config_path=str(cfg_path))
-        sel_a._group_reports = {
-            "g1": pd.DataFrame(
-                {"factor_name": ["f_reentry", "f_mid", "f_const"], "abs_ic": [0.9, 0.8, 0.99]}
+        if strategy_kind == "barra":
+            cfg_path = tmp_path / "barra_i1.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "default_strategy": {
+                            "method": "ic_ir",
+                            "min_abs_ic": 0.4,
+                            "min_abs_ir": 0.0,
+                            "max_correlation": 0.7,
+                            "top_n_per_group": 2,
+                        },
+                        "groups": {
+                            "g1": {"enabled": True, "factors": ["f_reentry", "f_const"]},
+                            "g2": {"enabled": True, "factors": ["f_mid", "f_orth", "f_alt"]},
+                        },
+                        "cross_group_settings": {
+                            "final_correlation_filter": {"enabled": True, "max_correlation": 0.7}
+                        },
+                    }
+                ),
+                encoding="utf-8",
             )
-        }
-        sel_b = BarraGroupedPreSelector(config_path=str(cfg_path))
-        sel_b._group_reports = {k: v.copy() for k, v in sel_a._group_reports.items()}
+            pre_sel_cfg = {
+                "enabled": True,
+                "strategy": "barra_grouped",
+                "config_path": str(cfg_path),
+                "cross_group_correlation_filter": {"enabled": True, "max_correlation": 0.7},
+            }
+        else:
+            pre_sel_cfg = {
+                "enabled": True,
+                "strategy": "volatility_bucket_consensus",
+                "metrics": {"min_abs_ic": 0.4, "min_regimes": 2, "max_correlation": 0.7},
+                "min_bucket_dates": 2,
+                "min_bucket_samples": 12,
+                "regime_quantiles": [0.5],
+            }
 
-        out_a = sel_a._filter_cross_group_correlation(X_pref, ["f_reentry", "f_mid", "f_const"], 0.7)
-        out_b = sel_b._filter_cross_group_correlation(X_mut_pref, ["f_reentry", "f_mid", "f_const"], 0.7)
-        assert out_a == out_b == ["f_reentry"]
-    elif strategy_kind == "volatility":
-        cfg = {
-            "enabled": True,
-            "metrics": {"min_abs_ic": 0.5, "min_regimes": 2, "max_correlation": 0.7},
-            "min_bucket_dates": 2,
-            "min_bucket_samples": 12,
-            "regime_quantiles": [0.5],
+        train_start = str(dates[0].date())
+        train_end = str(cutoff.date())
+        base_cfg = {
+            "method": "pca",
+            "n_components": 2,
+            "standardize": True,
+            "pre_selection": pre_sel_cfg,
         }
-        out_a = VolatilityBucketConsensusPreSelectionStrategy(cfg).select(X_pref, y_pref)
-        out_b = VolatilityBucketConsensusPreSelectionStrategy(cfg).select(X_mut_pref, y_mut_pref)
-        assert out_a == out_b
-        assert "f_const" not in out_a
-        assert not ({"f_reentry", "f_mid"} <= set(out_a))
+
+        from factor_synthesis.preselection import get_preselection_strategy
+
+        reset_global_cache()
+        _, cold = run_pca_synthesis(
+            context,
+            X_trunc,
+            y_trunc,
+            train_start,
+            train_end,
+            {**base_cfg, "_label_exit_dates": label_exits_trunc},
+        )
+        # Prove future perturbations materially alter un-truncated selection and warm global cache.
+        full_mut_selected = get_preselection_strategy(
+            pre_sel_cfg["strategy"], pre_sel_cfg, context.logger
+        ).select(X_mut, y_mut)
+        assert full_mut_selected != cold["feature_names"]
+        _, warm = run_pca_synthesis(
+            context,
+            X_mut,
+            y_mut,
+            train_start,
+            train_end,
+            {**base_cfg, "_label_exit_dates": label_exits_full},
+        )
+
+        assert cold["feature_names"] == warm["feature_names"]
+        assert len(cold["feature_names"]) >= 2
+        assert "f_const" not in cold["feature_names"]
+        assert "f_orth" in cold["feature_names"]
+        assert not ({"f_reentry", "f_mid"} <= set(cold["feature_names"]))
+        assert cold["n_train_samples"] == warm["n_train_samples"]
+        np.testing.assert_allclose(cold["components"], warm["components"], rtol=0.0, atol=1e-12)
     else:
         # Build 10-column panel for hierarchical clustering with reentry/mid disjoint batches + constant.
         hc_cols = {}
@@ -697,10 +761,10 @@ def test_nere3614_preselection_i1_prefix_and_i4_reentry_invariants(tmp_path, str
         # Record cold-cache prefix baseline first, warm cache on perturbed future window,
         # then verify prefix selection matches cold baseline identically.
         reset_global_cache()
-        cold_prefix = HierarchicalClusteringStrategy(cfg).select(X_hc_full.loc[:cutoff], y_pref)
+        cold_prefix = HierarchicalClusteringStrategy(cfg).select(X_hc_full.loc[:cutoff], y_trunc)
         reset_global_cache()
         _ = HierarchicalClusteringStrategy(cfg).select(X_hc_mut, y_mut)
-        warm_prefix = HierarchicalClusteringStrategy(cfg).select(X_hc_full.loc[:cutoff], y_pref)
+        warm_prefix = HierarchicalClusteringStrategy(cfg).select(X_hc_full.loc[:cutoff], y_trunc)
         assert warm_prefix == cold_prefix and len(cold_prefix) == 2 and "z_const" not in cold_prefix
 
 
@@ -860,3 +924,96 @@ def test_nere3614_i4_volatility_pool_reentry_does_not_count_off_pool_rows(off_po
     counts = ["regime_0_low_n_obs", "regime_1_high_n_obs"]
     assert actual.get_performance_report().loc[0, counts].tolist() == [10, 12]
     pd.testing.assert_frame_equal(actual.get_performance_report(), reference.get_performance_report())
+
+
+@pytest.mark.parametrize(
+    "case_id, strict_no_fallback",
+    [
+        ("all_degenerate_lt10", False),
+        ("all_degenerate_lt10", True),
+        ("mixed_lt10_ranked", False),
+        ("mixed_lt10_empty_metrics", False),
+        ("mixed_lt10_strict", True),
+        ("ten_total_lt10_valid", False),
+        ("ten_total_lt10_valid", True),
+    ],
+)
+def test_nere3645_cb3_hierarchical_entry_and_fallback_drop_degenerate_columns(
+    case_id: str, strict_no_fallback: bool
+):
+    """NERE-3645 CB-3 (C1/C2): hierarchical entry and fallback paths enforce D1 column filtering and strict mode."""
+    from factor_synthesis.preselection.hierarchical_clustering_strategy import (
+        HierarchicalClusteringStrategy,
+    )
+
+    dates = pd.date_range("2024-01-01", periods=2, freq="B")
+    stocks = [f"S{i:02d}" for i in range(12)]
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+    ramp = np.tile(np.arange(12, dtype=float), 2)
+    y = pd.Series(ramp, index=idx)
+
+    if case_id == "all_degenerate_lt10":
+        X = pd.DataFrame({"constant": 1.0, "empty": np.nan}, index=idx)
+    elif case_id == "mixed_lt10_empty_metrics":
+        # Fewer than 10 stocks per date forces _calculate_metrics_for_factors to return empty metrics_df.
+        small_idx = pd.MultiIndex.from_product([dates, stocks[:4]], names=["date", "stock_code"])
+        X = pd.DataFrame(
+            {
+                "constant": 1.0,
+                "empty": np.nan,
+                "valid_a": np.arange(len(small_idx), dtype=float),
+                "valid_b": np.arange(len(small_idx), dtype=float) * 2.0,
+            },
+            index=small_idx,
+        )
+        y = pd.Series(np.arange(len(small_idx), dtype=float), index=small_idx)
+    elif case_id == "ten_total_lt10_valid":
+        cols = {
+            "strong": ramp,
+            "weak": np.tile(np.cos(np.linspace(0.0, 2.0 * np.pi, 12)), 2),
+        }
+        for i in range(4):
+            cols[f"const_{i}"] = 1.0
+            cols[f"empty_{i}"] = np.nan
+        X = pd.DataFrame(cols, index=idx)
+    else:
+        X = pd.DataFrame(
+            {
+                "constant": 1.0,
+                "empty": np.nan,
+                "weak": np.tile(np.cos(np.linspace(0.0, 2.0 * np.pi, 12)), 2),
+                "strong": ramp,
+            },
+            index=idx,
+        )
+
+    strategy = HierarchicalClusteringStrategy(
+        {
+            "enabled": True,
+            "n_clusters": 2,
+            "selection_metric": "ic",
+            "fallback_top_n": 10,
+            "strict_no_fallback": strict_no_fallback,
+        }
+    )
+
+    if strict_no_fallback:
+        expected_msg = (
+            "no informative non-constant factors remain"
+            if case_id == "all_degenerate_lt10"
+            else "fewer than 10 factors"
+        )
+        with pytest.raises(ValueError, match=f"strict nested clustering forbids fallback: {expected_msg}"):
+            strategy.select(X, y)
+    elif case_id == "all_degenerate_lt10":
+        assert strategy.select(X, y) == []
+        assert strategy.get_performance_report().attrs["dropped_degenerate_columns"] == ["constant", "empty"]
+        assert strategy._fallback_simple_selection(X, y) == []
+    elif case_id == "mixed_lt10_empty_metrics":
+        assert strategy.select(X, y) == ["valid_a", "valid_b"]
+        assert strategy._fallback_simple_selection(X, y) == ["valid_a", "valid_b"]
+    else:
+        selected = strategy.select(X, y)
+        assert selected == ["strong", "weak"]
+        assert strategy._fallback_simple_selection(X, y) == ["strong", "weak"]
+        assert not any(col.startswith(("const", "empty")) for col in selected)

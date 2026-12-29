@@ -289,7 +289,23 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
         if self.selection_metric == 'dcor':
             _require_dcor()
 
-        n_factors = len(X.columns)
+        valid_factors, dropped_degenerate = filter_informative_columns(X, list(X.columns))
+        self._performance_report.attrs['dropped_degenerate_columns'] = list(dropped_degenerate)
+        if dropped_degenerate:
+            self.logger.warning(
+                "Hierarchical clustering dropped %d degenerate column(s) at entry: %s",
+                len(dropped_degenerate),
+                dropped_degenerate[:5],
+            )
+        if not valid_factors:
+            self._reject_fallback_if_strict("no informative non-constant factors remain")
+            self.logger.warning(
+                "Hierarchical clustering has no informative non-constant factors; returning empty list"
+            )
+            return []
+        X = X[valid_factors]
+
+        n_factors = len(valid_factors)
         self.logger.info(
             f"[层次聚类] 开始执行 - 输入因子数={n_factors}, "
             f"{'距离阈值=' + str(self.distance_threshold) if self.distance_threshold is not None else '目标簇数=' + str(self.n_clusters)}, "
@@ -507,7 +523,12 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
         factor_names = sorted(X.columns.tolist())
         valid_factors, dropped_degenerate = filter_informative_columns(X, factor_names)
         if self._performance_report is not None:
-            self._performance_report.attrs['dropped_degenerate_columns'] = list(dropped_degenerate)
+            existing_dropped = list(
+                self._performance_report.attrs.get('dropped_degenerate_columns', [])
+            )
+            self._performance_report.attrs['dropped_degenerate_columns'] = list(
+                dict.fromkeys(existing_dropped + list(dropped_degenerate))
+            )
         if dropped_degenerate:
             self.logger.warning(
                 "Correlation distance matrix dropped %d degenerate column(s): %s",
@@ -977,14 +998,32 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
         """
         limit = (self.fallback_top_n if self.distance_threshold is not None
                  else min(self.fallback_top_n, self.max_factors))
+        valid_factors, dropped_degenerate = filter_informative_columns(X, list(X.columns))
+        if dropped_degenerate:
+            if self._performance_report is not None:
+                existing_dropped = list(
+                    self._performance_report.attrs.get('dropped_degenerate_columns', [])
+                )
+                self._performance_report.attrs['dropped_degenerate_columns'] = list(
+                    dict.fromkeys(existing_dropped + list(dropped_degenerate))
+                )
+            self.logger.warning(
+                "Fallback selection dropped %d degenerate column(s): %s",
+                len(dropped_degenerate),
+                dropped_degenerate[:5],
+            )
+        if not valid_factors:
+            self.logger.warning(
+                "Fallback selection has no informative non-constant factors; returning empty list"
+            )
+            return []
         try:
-            all_factors = list(X.columns)
-            metrics_df = self._calculate_metrics_for_factors(X, y, all_factors)
+            metrics_df = self._calculate_metrics_for_factors(X, y, valid_factors)
             
             if metrics_df.empty:
-                # 完全失败,返回前N个因子
-                self.logger.warning("[降级] 指标计算失败,返回前N个因子")
-                return all_factors[:limit]
+                # 完全失败,返回前N个有效因子
+                self.logger.warning("[降级] 指标计算失败,返回前N个有效因子")
+                return valid_factors[:limit]
             
             # [FIX] 按指标排序，使用因子名作为二级排序键确保稳定性
             metric_col = self._get_metric_column(metrics_df)
@@ -1006,8 +1045,8 @@ class HierarchicalClusteringStrategy(PreSelectionStrategy):
             raise
         except Exception as e:
             self.logger.error(f"[降级] 简单筛选失败: {e}")
-            # 最终保底: 返回前N个因子
-            return list(X.columns)[:limit]
+            # 最终保底: 返回前N个有效因子
+            return valid_factors[:limit]
     
     def _get_pre_filter_config(self) -> Tuple[bool, Optional[str], Dict[str, Any]]:
         """解析预筛选配置
