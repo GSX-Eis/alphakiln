@@ -953,3 +953,151 @@ def test_nere3502_sparse_custom_intraday_periods_per_year(
     else:
         assert kpis["sharpe"] is None and kpis["annual_return"] is None
         assert kpis["annualization_basis"] == "frequency_mismatch:explicit_periods_per_year_daily_on_intraday"
+
+
+@pytest.mark.parametrize(("case_id", "csv_text", "expected_eq", "expected_bm", "expected_basis_sub"), [
+    (
+        "c1_leading_nan_return_mode",
+        "date,net_return,benchmark_return\n2026-01-01,0.02,\n2026-01-02,0.01,0.10\n2026-01-03,0.03,0.20\n",
+        [1.02, 1.0302, 1.061106],
+        [None, 1.0302, 1.0302 * 1.20],
+        "late_benchmark_aligned_at_first_observation",
+    ),
+    (
+        "c1_leading_nan_nav_mode",
+        "date,nav,benchmark_return\n2026-01-01,100,\n2026-01-02,110,0.10\n2026-01-03,121,0.20\n",
+        [1.0, 1.1, 1.21],
+        [None, 1.1, 1.1 * 1.20],
+        "late_benchmark_aligned_at_first_observation",
+    ),
+    (
+        "c2_leading_nan_and_internal_gap",
+        "date,net_return,benchmark_return\n"
+        "2026-01-01,0.02,\n2026-01-02,0.01,0.05\n2026-01-03,0.03,0.10\n2026-01-04,-0.01,\n2026-01-05,0.02,0.02\n",
+        [1.02, 1.0302, 1.061106, 1.05049494, 1.0715048388],
+        [None, 1.0302, 1.0302 * 1.10, None, None],
+        "late_benchmark_aligned_at_first_observation",
+    ),
+    (
+        "c2_multi_leading_nan_single_valid_before_gap",
+        "date,net_return,benchmark_return\n"
+        "2026-01-01,0.05,\n2026-01-02,0.10,NaN\n2026-01-03,0.02,0.04\n2026-01-04,0.01,inf\n2026-01-05,0.03,0.08\n",
+        [1.05, 1.155, 1.1781, 1.189881, 1.22557743],
+        [None, None, 1.1781, None, None],
+        "late_benchmark_aligned_at_first_observation",
+    ),
+    (
+        "c4_anchor_zero_return_mode",
+        "date,net_return,benchmark_return\n2026-01-01,0.02,0.10\n2026-01-02,0.01,0.20\n",
+        [1.02, 1.0302],
+        [1.10, 1.32],
+        "unit_initial_capital; strategy and benchmark returns compounded from pre-bar capital = 1",
+    ),
+    (
+        "c4_anchor_zero_nav_mode",
+        "date,nav,benchmark_return\n2026-01-01,100,0.10\n2026-01-02,110,0.20\n",
+        [1.0, 1.1],
+        [1.0, 1.2],
+        "observed_common_anchor; strategy NAV and benchmark returns aligned to 1 at first common observation",
+    ),
+])
+def test_nere3610_benchmark_return_late_anchor_and_gap(
+    tmp_path: Path,
+    case_id: str,
+    csv_text: str,
+    expected_eq: list[float],
+    expected_bm: list[float | None],
+    expected_basis_sub: str,
+) -> None:
+    """NERE-3610 C1/C2/C4: late benchmark_return anchors at first finite bar, preserves prefix and internal gap truncation."""
+    run_dir = tmp_path / case_id
+    run_dir.mkdir()
+    (run_dir / "returns.csv").write_text(csv_text, encoding="utf-8")
+    detail = pa.build_backtest_detail_payload(tmp_path, case_id)
+    summary = pa.build_backtest_runs_payload(tmp_path)["runs"][0]
+
+    assert detail["has_benchmark"] is True and summary["has_benchmark"] is True
+    assert detail["series"]["equity"] == pytest.approx(expected_eq, rel=1e-12, abs=1e-12)
+    bm = detail["series"]["benchmark"]
+    assert bm is not None and len(bm) == len(expected_bm)
+    for got, exp in zip(bm, expected_bm, strict=True):
+        if exp is None:
+            assert got is None
+        else:
+            assert got == pytest.approx(exp, rel=1e-12, abs=1e-12)
+    assert expected_basis_sub in detail["normalization_basis"]
+    assert detail["normalization_basis"] == summary["normalization_basis"]
+
+
+@pytest.mark.parametrize(("case_id", "csv_text", "expected_reason"), [
+    (
+        "c3_zero_strategy_equity_at_anchor",
+        "date,net_return,benchmark_return\n2026-01-01,0.10,\n2026-01-02,-1.0,0.05\n2026-01-03,0.10,0.02\n",
+        "strategy equity at first valid benchmark bar is non-positive",
+    ),
+    (
+        "c3_negative_strategy_equity_at_anchor",
+        "date,net_return,benchmark_return\n2026-01-01,0.10,\n2026-01-02,-1.5,0.05\n2026-01-03,0.10,0.02\n",
+        "strategy equity at first valid benchmark bar is non-positive",
+    ),
+    (
+        "c3_zero_benchmark_anchor_return",
+        "date,net_return,benchmark_return\n2026-01-01,0.02,\n2026-01-02,0.01,-1.0\n2026-01-03,0.03,0.20\n",
+        "benchmark return anchor is non-positive",
+    ),
+    (
+        "c3_negative_benchmark_anchor_return",
+        "date,net_return,benchmark_return\n2026-01-01,0.02,\n2026-01-02,0.01,-1.5\n2026-01-03,0.03,0.20\n",
+        "benchmark return anchor is non-positive",
+    ),
+])
+def test_nere3610_c3_late_benchmark_return_non_positive_anchor_guards(
+    tmp_path: Path,
+    case_id: str,
+    csv_text: str,
+    expected_reason: str,
+) -> None:
+    """NERE-3610 C3: omit benchmark safely without inf/NaN when strategy equity or benchmark anchor is non-positive."""
+    run_dir = tmp_path / case_id
+    run_dir.mkdir()
+    (run_dir / "returns.csv").write_text(csv_text, encoding="utf-8")
+    detail = pa.build_backtest_detail_payload(tmp_path, case_id)
+    assert detail["has_benchmark"] is False
+    assert detail["series"]["benchmark"] is None
+    assert "benchmark omitted" in detail["normalization_basis"]
+    assert expected_reason in detail["normalization_basis"]
+    json.dumps(detail, allow_nan=False)
+
+
+def test_nere3610_i2_unsorted_holiday_calendar_and_prefix_invariance(tmp_path: Path) -> None:
+    """NERE-3610 I2: late benchmark_return aligns to sorted non-contiguous trading dates without ghost bars or history rebase."""
+    run_dir = tmp_path / "calendar_late_bm"
+    run_dir.mkdir()
+    f = run_dir / "returns.csv"
+    # Non-contiguous trading dates skipping 2026-01-01 holiday and 2026-01-03..04 weekend, given unsorted.
+    prefix_rows = [
+        "2026-01-02,0.02,",
+        "2025-12-31,0.01,",
+    ]
+    f.write_text("date,net_return,benchmark_return\n" + "\n".join(prefix_rows) + "\n", encoding="utf-8")
+    base = pa.build_backtest_detail_payload(tmp_path, "calendar_late_bm", brush_end="2026-01-02")
+
+    for fut_ret, fut_bm in (("0.05", "0.20"), ("-0.40", "-0.15")):
+        unsorted_full = [
+            "date,net_return,benchmark_return",
+            f"2026-01-06,{fut_ret},{fut_bm}",
+            "2026-01-02,0.02,",
+            "2026-01-05,0.03,0.10",
+            "2025-12-31,0.01,",
+        ]
+        f.write_text("\n".join(unsorted_full) + "\n", encoding="utf-8")
+        full = pa.build_backtest_detail_payload(tmp_path, "calendar_late_bm", brush_end="2026-01-02")
+        s = full["series"]
+        assert s["timestamps"] == ["2025-12-31", "2026-01-02", "2026-01-05", "2026-01-06"]
+        assert s["equity"][:2] == pytest.approx(base["series"]["equity"], rel=1e-12, abs=1e-12)
+        assert full["brush_summary"] == base["brush_summary"]
+        assert s["benchmark"][:2] == [None, None]
+        assert s["benchmark"][2] == pytest.approx(s["equity"][2], rel=1e-12, abs=1e-12)
+        assert s["benchmark"][3] == pytest.approx(s["equity"][2] * (1.0 + float(fut_bm)), rel=1e-12, abs=1e-12)
+        assert full["has_benchmark"] is True
+        assert "late_benchmark_aligned_at_first_observation" in full["normalization_basis"]
