@@ -588,11 +588,24 @@ def _iter_annotation_exprs(tree: ast.AST) -> list[ast.AST]:
     return exprs
 
 
+def _dotted_name(node: ast.AST) -> str | None:
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return None
+
+
 def _scan_py36_syntax_and_imports(src: str) -> list[str]:
     tree = ast.parse(src)
     violations: list[str] = []
     abc_names: set[str] = set()
     abc_modules: set[str] = set()
+    typing_names: set[str] = set()
     typing_modules: set[str] = set()
 
     for node in ast.walk(tree):
@@ -610,6 +623,7 @@ def _scan_py36_syntax_and_imports(src: str) -> list[str]:
                         abc_modules.add(a.asname or "abc")
             elif mod == "typing":
                 for a in node.names:
+                    typing_names.add(a.asname or a.name)
                     if a.name in _FORBIDDEN_TYPING_NAMES:
                         violations.append(f"L{node.lineno}: forbidden `typing.{a.name}`")
         elif isinstance(node, ast.Import):
@@ -617,9 +631,11 @@ def _scan_py36_syntax_and_imports(src: str) -> list[str]:
                 if a.name == "dataclasses" or a.name.startswith("dataclasses."):
                     violations.append(f"L{node.lineno}: forbidden `import {a.name}`")
                 elif a.name == "collections.abc":
-                    abc_modules.add(a.asname or a.name)
+                    abc_modules.add(a.asname or "collections.abc")
+                elif a.name == "collections":
+                    abc_modules.add(f"{a.asname or 'collections'}.abc")
                 elif a.name == "typing":
-                    typing_modules.add(a.asname or a.name)
+                    typing_modules.add(a.asname or "typing")
         elif isinstance(node, ast.NamedExpr):
             violations.append(f"L{node.lineno}: forbidden walrus operator `:=`")
         elif (
@@ -633,27 +649,51 @@ def _scan_py36_syntax_and_imports(src: str) -> list[str]:
     def _is_abc_ref(val: ast.AST) -> bool:
         if isinstance(val, ast.Name) and val.id in abc_names:
             return True
-        if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name) and val.value.id in abc_modules:
-            return True
+        if isinstance(val, ast.Attribute):
+            return _dotted_name(val.value) in abc_modules
         return False
 
-    for ann in _iter_annotation_exprs(tree):
-        for sub in ast.walk(ann):
+    def _is_typing_ref(val: ast.AST) -> bool:
+        if isinstance(val, ast.Name) and val.id in typing_names:
+            return True
+        if isinstance(val, ast.Attribute):
+            return _dotted_name(val.value) in typing_modules
+        return False
+
+    def _is_runtime_type_alias_rhs(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Subscript):
+            if _is_typing_ref(expr.value) or _is_abc_ref(expr.value):
+                return True
+            if isinstance(expr.value, ast.Name) and expr.value.id in _PEP585_BUILTINS:
+                return True
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return any(
+                (isinstance(n, ast.Constant) and n.value is None)
+                or (isinstance(n, ast.Name) and n.id in (_PEP585_BUILTINS | typing_names | {"int", "str", "float", "bool", "bytes", "object"}))
+                or (isinstance(n, ast.Subscript) and (_is_typing_ref(n.value) or _is_abc_ref(n.value)))
+                for n in ast.walk(expr)
+            )
+        return False
+
+    type_exprs: list[ast.AST] = _iter_annotation_exprs(tree)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and _is_runtime_type_alias_rhs(stmt.value):
+            type_exprs.append(stmt.value)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and (_is_typing_ref(node.value) or _is_abc_ref(node.value)):
+            type_exprs.append(node)
+
+    for expr in type_exprs:
+        for sub in ast.walk(expr):
             if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
-                violations.append(f"L{sub.lineno}: forbidden PEP 604 union `|` in annotation")
+                violations.append(f"L{sub.lineno}: forbidden PEP 604 union `|` in annotation/type alias")
             elif isinstance(sub, ast.Subscript):
                 if isinstance(sub.value, ast.Name) and sub.value.id in _PEP585_BUILTINS:
-                    violations.append(f"L{sub.lineno}: forbidden PEP 585 `{sub.value.id}[...]` in annotation")
+                    violations.append(f"L{sub.lineno}: forbidden PEP 585 `{sub.value.id}[...]` in annotation/type alias")
                 elif _is_abc_ref(sub.value):
-                    violations.append(f"L{sub.lineno}: forbidden `collections.abc` subscript in annotation")
+                    violations.append(f"L{sub.lineno}: forbidden `collections.abc` subscript in annotation/type alias")
 
-    # Also catch runtime subscripting of collections.abc aliases in top-level type aliases.
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Subscript) and _is_abc_ref(node.value):
-            msg = f"L{node.lineno}: forbidden `collections.abc` subscript"
-            if not any(v.startswith(f"L{node.lineno}: forbidden `collections.abc` subscript") for v in violations):
-                violations.append(msg)
-    return violations
+    return list(dict.fromkeys(violations))
 
 
 def _scan_py36_forbidden_apis(src: str) -> list[str]:
@@ -737,6 +777,39 @@ def test_c2_c3_ast_scanners_reject_synthetic_violations() -> None:
 
 
 @pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "import collections.abc\n"
+            "def f(row: collections.abc.Mapping[str, int]): pass\n",
+            "collections.abc",
+        ),
+        (
+            "from typing import Callable\n"
+            "QueryPageFn = Callable[[str | None], str]\n",
+            "PEP 604",
+        ),
+        (
+            "from typing import Callable\n"
+            "QueryPageFn = Callable[[list[str]], str]\n",
+            "PEP 585",
+        ),
+        (
+            "Alias = list[str]\n",
+            "PEP 585",
+        ),
+        (
+            "Alias = str | None\n",
+            "PEP 604",
+        ),
+    ],
+)
+def test_c2_rejects_qualified_abc_and_runtime_type_aliases(source: str, expected: str) -> None:
+    """Gate 1 R1 P1-2 (NERE-3675): catch qualified collections.abc subscripts and module-level runtime type aliases."""
+    assert any(expected in item for item in _scan_py36_syntax_and_imports(source))
+
+
+@pytest.mark.parametrize(
     ("rel_path", "expected_symbol"),
     [
         ("data_pipeline/extractors/jq_gapfill_tier1.py", "run_remote_chunk"),
@@ -747,7 +820,7 @@ def test_c2_c3_ast_scanners_reject_synthetic_violations() -> None:
 def test_c4_remote_extractors_exec_standalone_without_data_pipeline(
     monkeypatch: pytest.MonkeyPatch, rel_path: str, expected_symbol: str,
 ) -> None:
-    """NERE-3675 C4: all 3 files exec cleanly when `data_pipeline` imports are blocked (no alphakiln package)."""
+    """NERE-3675 C4: all 3 files exec cleanly with eager annotation evaluation when `data_pipeline` is blocked."""
     class _BlockDataPipeline:
         def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
             if fullname == "data_pipeline" or fullname.startswith("data_pipeline."):
@@ -761,9 +834,10 @@ def test_c4_remote_extractors_exec_standalone_without_data_pipeline(
     path = ROOT / rel_path
     src = path.read_text(encoding="utf-8")
     namespace: dict[str, Any] = {"__name__": f"_standalone_{path.stem}", "__file__": str(path)}
-    exec(compile(src, str(path), "exec"), namespace)
+    exec(compile(src, str(path), "exec", dont_inherit=True), namespace)
     assert callable(namespace.get(expected_symbol))
     assert callable(namespace.get("main"))
+    assert namespace["main"].__annotations__["return"] is int
     assert "data_pipeline" not in sys.modules
 
 
