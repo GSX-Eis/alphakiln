@@ -1652,3 +1652,121 @@ def test_nere3561_p1_5_batch_preserves_existing_grid(
         else:
             batch_materialize_bar_factors([second], materialize_fn=lambda _: values)
         assert second.market_bar_grid is original_grid
+
+
+def test_nere3568_leaf_slim_boundaries_and_reexport_parity() -> None:
+    """NERE-3568: slimmed factor_core leaves stay <=475L, zero factor_core/factor_base imports, 100% re-exports."""
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from utils.factor_core import execution, slot_execution_mode, slot_replay
+    from utils.slots import causal_scope, frame_helpers, intraday_protocol
+
+    root = Path(__file__).resolve().parents[1]
+    limits = {
+        "utils/factor_core/slot_execution_mode.py": 475,
+        "utils/factor_core/slot_replay.py": 465,
+        "utils/factor_core/execution.py": 475,
+    }
+    for rel, max_lines in limits.items():
+        source = (root / rel).read_text(encoding="utf-8")
+        assert len(source.splitlines()) <= max_lines, rel
+        for node in ast.walk(ast.parse(source, filename=rel)):
+            if isinstance(node, ast.ImportFrom):
+                assert node.level == 0, rel
+                imports = [node.module or "", *(f"{node.module}.{a.name}" for a in node.names)]
+            elif isinstance(node, ast.Import):
+                imports = [a.name for a in node.names]
+            else:
+                continue
+            assert not any(m.startswith(("utils.factor_base", "utils.factor_core")) for m in imports), (rel, imports)
+
+    for name in (
+        "CAUSAL_GATE_SCOPE_KEYS", "_ACTIVE_CAUSAL_PROBE_IDS", "_ACTIVE_ASHARE_PROBE_IDS",
+        "_UNFILTERED_FACTOR_POOL_SCOPE_IDS", "_causal_probe_context", "_ashare_causal_probe_context",
+        "_unfiltered_factor_mode_scope_context", "build_causal_gate_scope", "causal_gate_scope_matches",
+        "resolve_reliable_data_revision", "_readonly_profile_catalog_token",
+        "slot_has_historical_revision", "uses_factor_adjusted_pricing",
+    ):
+        assert getattr(slot_execution_mode, name) is getattr(causal_scope, name), name
+
+    for name in (
+        "utc_ns", "_FLAT_ATOMS", "_HANDLED_ATTRS", "_copy_flat_dict", "_clone_slot_attrs",
+        "_slice_slot_attrs", "_coverage_attrs_match_rows", "slice_clock_pit_window",
+    ):
+        assert getattr(slot_replay, name) is getattr(frame_helpers, name), name
+
+    for name in (
+        "_REBALANCE_POOL_INT_MIN", "_REBALANCE_POOL_BOOL_KEYS", "_REBALANCE_POOL_ALLOWED_KEYS",
+        "REBALANCE_POOL_SPEC_HOOK_ERRORS", "validate_rebalance_pool_spec",
+    ):
+        assert getattr(execution, name) is getattr(frame_helpers, name), name
+
+    class _Incomplete(FactorBase):
+        pass
+
+    class _TwoStageOnly(FactorBase):
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            return bar_chunk
+
+        def calculate_daily_from_reduced(self, daily_panel: pd.DataFrame) -> pd.DataFrame:
+            return daily_panel
+
+    class _Normal(FactorBase):
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data
+
+    route_5m = SimpleNamespace(bar_grid=True, frequency=SimpleNamespace(kind="intraday", canonical="5min"))
+    inc_obj = _Incomplete.__new__(_Incomplete)
+    inc_obj._frequency_route = route_5m
+    inc_obj.output_frequency = "1d"
+    assert slot_execution_mode.supports_pit_replay_fallback(inc_obj) is False
+    assert slot_execution_mode.supports_pit_replay_fallback(inc_obj, factor_base_cls=FactorBase) is False
+
+    ts_obj = _TwoStageOnly.__new__(_TwoStageOnly)
+    ts_obj._frequency_route = route_5m
+    ts_obj.output_frequency = "1d"
+    assert slot_execution_mode.supports_pit_replay_fallback(ts_obj) is True
+    assert intraday_protocol.is_protocol_only_two_stage_intraday(ts_obj, FactorBase) is True
+    proof = intraday_protocol.build_intraday_streaming_proof(ts_obj, "two_stage")
+    assert intraday_protocol.intraday_streaming_proof_matches(ts_obj, proof) == "two_stage"
+
+    norm_obj = _Normal.__new__(_Normal)
+    norm_obj._frequency_route = route_5m
+    assert slot_execution_mode.supports_pit_replay_fallback(norm_obj) is True
+    assert slot_execution_mode.supports_pit_replay_fallback(SimpleNamespace(_frequency_route=route_5m)) is True
+
+
+@pytest.mark.parametrize("binding_kind", ["instance", "classmethod", "staticmethod"])
+def test_daily_gate_accepts_instance_slot_execution_bindings(binding_kind: str) -> None:
+    """NERE-3568 R1 P1-1: supports_pit_replay_fallback works with instance/class/static _slot_execution_bindings."""
+    from types import SimpleNamespace
+    from backtest_and_analysis.analysis_runner.daily_evaluation import _run_causal_gate_for_factor
+
+    if binding_kind == "instance":
+        class BoundFactor(FactorBase):
+            def _slot_execution_bindings(self):
+                return super()._slot_execution_bindings()
+            def calculate_factor(self, data):
+                return data
+    elif binding_kind == "classmethod":
+        class BoundFactor(FactorBase):
+            @classmethod
+            def _slot_execution_bindings(cls):
+                return super()._slot_execution_bindings()
+            def calculate_factor(self, data):
+                return data
+    else:
+        class BoundFactor(FactorBase):
+            @staticmethod
+            def _slot_execution_bindings():
+                return FactorBase._slot_execution_bindings()
+            def calculate_factor(self, data):
+                return data
+
+    factor = BoundFactor.__new__(BoundFactor)
+    factor._frequency_route = SimpleNamespace(bar_grid=True)
+    factor.slot_execution_mode = "pit_replay"
+    assert factor._slot_execution_bindings()[0] is FactorBase
+    assert _run_causal_gate_for_factor(factor, {}) is None
+

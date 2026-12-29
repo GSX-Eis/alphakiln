@@ -1,6 +1,5 @@
 """Replay explicit Slot factors over session-effective pool memberships."""
 import copy
-import enum
 import sys
 from typing import Callable
 
@@ -10,17 +9,15 @@ import pandas as pd
 from utils.data_store import trusted_framework_db_read
 from utils.session_calendar import calendar_timezone, pin_overrides_cache, resolve_calendar_identity
 from utils.slots.contracts import ReplayPrefetchMode, resolve_replay_prefetch_mode
+from utils.slots.frame_helpers import (
+    _FLAT_ATOMS, _HANDLED_ATTRS, _clone_slot_attrs, _copy_flat_dict,
+    _coverage_attrs_match_rows, _slice_slot_attrs, slice_clock_pit_window, utc_ns,
+)
 from utils.slots.pit_manifest import attach_slot_aux_and_pit_events, slice_pit_financial_events
 
 
 _BAR_KEYS = ['timestamp_utc', 'instrument_id']
 _AVAILABLE = 'signal_available_at'
-
-
-def utc_ns(series: pd.Series) -> np.ndarray:
-    """Convert a datetime-like Series to int64 UTC nanoseconds."""
-    utc = series.astype('datetime64[ns, UTC]') if isinstance(series.dtype, pd.DatetimeTZDtype) else pd.to_datetime(series, utc=True).dt.as_unit('ns')
-    return utc.astype('int64').to_numpy()
 
 
 @pin_overrides_cache()
@@ -265,83 +262,9 @@ def read_slot_bars_batched(
     return bars, aligned, calendars
 
 
-_FLAT_ATOMS = (str, bytes, bool, int, float, enum.Enum, pd.Timestamp, np.number, np.bool_, np.str_, np.bytes_, np.datetime64, np.timedelta64)
-_HANDLED_ATTRS = {'raw_coverage_by_instrument', 'raw_coverage_by_key', 'raw_coverage_start_utc', 'raw_coverage_end_utc', 'session_view', 'calendar_hash', 'instrument_metadata', 'pit_as_of'}
-
-def _copy_flat_dict(item: dict) -> dict:
-    return dict(item) if isinstance(item, dict) and all(v is None or v is pd.NaT or isinstance(v, _FLAT_ATOMS) for v in item.values()) else copy.deepcopy(item)
-
-
-def _clone_slot_attrs(attrs: dict) -> dict:
-    return {k: (dict(v) if k in ('raw_coverage_by_instrument', 'raw_coverage_by_key') and isinstance(v, dict)
-                else _copy_flat_dict(v) if k == 'calendar_hash' and isinstance(v, dict)
-                else [_copy_flat_dict(x) for x in v] if k == 'instrument_metadata' and isinstance(v, list)
-                else list(v) if isinstance(v, list) and all(x is None or x is pd.NaT or isinstance(x, _FLAT_ATOMS) for x in v)
-                else v if v is None or v is pd.NaT or isinstance(v, _FLAT_ATOMS) else copy.deepcopy(v))
-            for k, v in attrs.items()}
-
-
-def _slice_slot_attrs(
-    full_attrs: dict, window_bars: pd.DataFrame | None, window_instruments: set[str],
-    frequency_canonical: str, raw_coverage_attrs_fn: Callable | None = None,
-) -> dict:
-    """Build an isolated, cutoff-scoped copy of slot DataFrame attrs."""
-    sliced: dict = {}
-    if window_bars is not None and raw_coverage_attrs_fn is not None:
-        cov: dict = {'raw_coverage_by_instrument': {}, 'raw_coverage_by_key': {}}
-        if not window_bars.empty:
-            insts, times = window_bars['instrument_id'].to_numpy(), window_bars['timestamp_utc']
-            ts_ns = utc_ns(times)
-            is_sorted = (ts_ns != pd.NaT.value).all() and (
-                len(insts) <= 1 or ((insts[1:] > insts[:-1]) | ((insts[1:] == insts[:-1]) & (ts_ns[1:] >= ts_ns[:-1]))).all())
-            if is_sorted:
-                splits = np.flatnonzero(insts[1:] != insts[:-1])
-                pairs = ((insts[s], (times.iloc[s], times.iloc[e])) for s, e in zip(np.concatenate(([0], splits + 1)), np.concatenate((splits, [len(insts) - 1]))))
-            else:
-                pairs = ((i, (s, e)) for i, s, e in window_bars.groupby('instrument_id', sort=False)['timestamp_utc'].agg(['min', 'max']).itertuples(name=None))
-            for inst, pair in pairs:
-                cov['raw_coverage_by_instrument'][inst] = cov['raw_coverage_by_key'][(inst, frequency_canonical)] = pair
-        sliced.update(raw_coverage_attrs_fn(cov))
-    if 'session_view' in full_attrs: sliced['session_view'] = full_attrs['session_view']
-    if 'calendar_hash' in full_attrs: sliced['calendar_hash'] = {k: v for k, v in full_attrs['calendar_hash'].items() if k in window_instruments}
-    if 'instrument_metadata' in full_attrs:
-        sliced['instrument_metadata'] = [_copy_flat_dict(x) for x in full_attrs['instrument_metadata'] if x.get('instrument_id') in window_instruments]
-    for k, v in full_attrs.items():
-        if k not in _HANDLED_ATTRS: sliced[k] = copy.deepcopy(v)
-    return sliced
-
-
 def supports_prefix_pit_slice(factor, *, has_revision: bool) -> bool:
     """Return whether single-read in-memory prefix slicing preserves feed PIT semantics."""
     return resolve_replay_prefetch_mode(factor, has_revision=has_revision) is ReplayPrefetchMode.IMMUTABLE_SLICE
-
-
-def _coverage_attrs_match_rows(frame: pd.DataFrame, frequency_canonical: str, *, require_all: bool = True) -> bool:
-    """Return whether frame.attrs raw_coverage bounds match row extrema."""
-    by_inst = ({i: (s, e) for i, s, e in frame.groupby('instrument_id', sort=False)['timestamp_utc'].agg(['min', 'max']).itertuples(name=None)} if not frame.empty else {})
-    by_key, attrs = {(i, frequency_canonical): bounds for i, bounds in by_inst.items()}, frame.attrs
-    if require_all: return attrs.get('raw_coverage_by_instrument', {}) == by_inst and attrs.get('raw_coverage_by_key', {}) == by_key
-    for key, exp in (('raw_coverage_by_instrument', by_inst), ('raw_coverage_by_key', by_key)):
-        if key in attrs and attrs[key] != exp: return False
-    bounds = list(by_inst.values())
-    exp_start, exp_end = min((a for a, _ in bounds if pd.notna(a)), default=pd.NaT), max((b for _, b in bounds if pd.notna(b)), default=pd.NaT)
-    return all((key not in attrs) or (pd.isna(attrs[key]) and pd.isna(exp)) or attrs[key] == exp
-               for key, exp in (('raw_coverage_start_utc', exp_start), ('raw_coverage_end_utc', exp_end)))
-
-
-def slice_clock_pit_window(factor, window: pd.DataFrame) -> pd.DataFrame:
-    """Clip a causal clock slice to the effective lookback window when PIT is enabled."""
-    if not getattr(factor, 'pit_enabled', False): return window
-    from utils.contracts.factor_contract import effective_pit_window
-    pit_win = effective_pit_window(factor)
-    if pit_win is None: return window
-    slot = getattr(factor, 'slot', None)
-    uses_adj = bool(getattr(slot, 'adjustment_policy', None) == 'dynamic_pit'
-                    or getattr(slot, 'uses_factor_adjusted_pricing', False))
-    if not uses_adj or window.empty or 'session_id' not in window.columns:
-        return window
-    sessions = sorted(window['session_id'].unique())
-    return window if len(sessions) <= pit_win else window.loc[window['session_id'].isin(set(sessions[-pit_win:]))]
 
 
 @trusted_framework_db_read()

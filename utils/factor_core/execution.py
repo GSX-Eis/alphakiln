@@ -12,6 +12,10 @@ from utils.data_revision import capture_factor_inputs, frame_digest, window_fact
 from utils.data_store import SideChannelDbReadError
 from utils.local_outputs import managed_output
 from utils import pit_replay
+from utils.slots.frame_helpers import (
+    REBALANCE_POOL_SPEC_HOOK_ERRORS, _REBALANCE_POOL_ALLOWED_KEYS,
+    _REBALANCE_POOL_BOOL_KEYS, _REBALANCE_POOL_INT_MIN, validate_rebalance_pool_spec,
+)
 
 
 def _normalize_factor_dataframe(values: pd.DataFrame, raw_data: pd.DataFrame) -> pd.DataFrame:
@@ -61,48 +65,6 @@ def get_factor_values(self, factor_base_cls: type, force_recalculate: bool = Fal
     return factor_base_cls._slot_execution_bindings()[5].run_prefetched_panel_slot(
         self, factor_base_cls, force_recalculate=force_recalculate, use_cache=True
     )
-
-
-_REBALANCE_POOL_INT_MIN = {"window_bars": 1, "warmup_calendar_days": 0}
-_REBALANCE_POOL_BOOL_KEYS = frozenset({"use_last_available", "combine_duplicate_dates", "rebalance_only"})
-_REBALANCE_POOL_ALLOWED_KEYS = frozenset(_REBALANCE_POOL_INT_MIN) | _REBALANCE_POOL_BOOL_KEYS
-REBALANCE_POOL_SPEC_HOOK_ERRORS = (
-    TypeError, ValueError, AttributeError, LookupError, ArithmeticError, RuntimeError, ImportError, OSError, AssertionError,
-)
-
-
-def validate_rebalance_pool_spec(spec: Any) -> dict[str, Any]:
-    """Validate declarative rebalance-pool replay spec and preserve only declared keys."""
-    if not isinstance(spec, dict):
-        raise ValueError(f"_get_rebalance_pool_spec must return dict or None, got {type(spec).__name__}")
-    if any(not isinstance(k, str) for k in spec):
-        raise ValueError("_get_rebalance_pool_spec keys must be strings")
-    unknown = set(spec) - _REBALANCE_POOL_ALLOWED_KEYS
-    if unknown:
-        raise ValueError(f"_get_rebalance_pool_spec contains unsupported keys: {sorted(unknown)}")
-    if "window_bars" not in spec:
-        raise ValueError("_get_rebalance_pool_spec requires 'window_bars'")
-
-    validated: dict[str, Any] = {}
-    for key, value in spec.items():
-        if callable(value):
-            raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be a scalar, not callable")
-        if key in _REBALANCE_POOL_INT_MIN:
-            min_val = _REBALANCE_POOL_INT_MIN[key]
-            if isinstance(value, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(value, (int, np.integer)):
-                raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be an integer >= {min_val}, got {value!r}")
-            try:
-                int_val = int(value)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be an integer >= {min_val}, got {value!r}") from exc
-            if int_val < min_val:
-                raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be an integer >= {min_val}, got {value!r}")
-            validated[key] = int_val
-        else:
-            if not isinstance(value, (bool, np.bool_)):
-                raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be a bool, got {value!r}")
-            validated[key] = bool(value)
-    return validated
 
 
 def get_factor_values_unfiltered(self, factor_base_cls: type, force_recalculate: bool = False) -> pd.DataFrame:
