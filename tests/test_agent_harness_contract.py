@@ -462,9 +462,10 @@ def test_site_packages_install_writes_only_to_cwd_and_keeps_package_assets(tmp_p
     site_dir = (tmp_path / "venv" / "lib" / "python3.12" / "site-packages").resolve()
     site_dir.mkdir(parents=True)
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
-    for d in ("tools", "utils", "slots", "backtest_and_analysis", "data_pipeline", "factor_synthesis", "scripts", "config"):
+    for d in ("tools", "utils", "slots", "backtest_and_analysis", "data_pipeline", "factor_synthesis", "factors/_shared", "scripts", "config"):
         if (REPO_ROOT / d).is_dir():
             shutil.copytree(REPO_ROOT / d, site_dir / d, ignore=ignore)
+    assert [p.name for p in (site_dir / "factors").iterdir()] == ["_shared"]
     for f in ("run_analysis_main.py", "run_factor_synthesis.py", "run_symbolic_factor_mining.py"):
         if (REPO_ROOT / f).is_file():
             shutil.copy2(REPO_ROOT / f, site_dir / f)
