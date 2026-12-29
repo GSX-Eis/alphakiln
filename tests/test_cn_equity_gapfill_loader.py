@@ -101,6 +101,12 @@ def test_tier1_specs_align_with_native_capability_and_protected_core_tables() ->
         assert [c for c, _ in spec.columns] == cap["tables"][spec.qualified_name]
         assert get_table_spec(spec.dataset) == spec
         assert get_table_spec(spec.qualified_name) == spec
+    assert {"list_date", "exchange", "board", "security_type", "source", "data_version"} <= set(
+        get_table_spec("ref_security_master").effective_not_null_columns
+    )
+    assert {"sw_version", "source", "data_version"} <= set(
+        get_table_spec("equity_industry_membership_1d").effective_not_null_columns
+    )
     assert set(list_table_specs()) == {s.dataset for s in TIER1_TABLE_SPECS}
 
 

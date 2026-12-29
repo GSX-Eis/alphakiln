@@ -105,7 +105,7 @@ class DatasetTableSpec:
 TIER1_TABLE_SPECS: tuple[DatasetTableSpec, ...] = (
     DatasetTableSpec("ref_security_master", "main", "ref_security_master",
         (("instrument_id", "VARCHAR"), ("display_name", "VARCHAR"), ("short_name", "VARCHAR"), ("list_date", "DATE"), ("delist_date", "DATE"), ("exchange", "VARCHAR"), ("board", "VARCHAR"), ("security_type", "VARCHAR"), ("source", "VARCHAR"), ("data_version", "VARCHAR")),
-        ("instrument_id",), ("instrument_id",), not_null_columns=("source", "data_version")),
+        ("instrument_id",), ("instrument_id",), not_null_columns=("list_date", "exchange", "board", "security_type", "source", "data_version")),
     DatasetTableSpec("ref_trading_calendar", "main", "ref_trading_calendar",
         (("calendar_id", "VARCHAR"), ("trade_date", "DATE"), ("is_open", "BOOLEAN"), ("prev_trade_date", "DATE"), ("next_trade_date", "DATE"), ("source", "VARCHAR")),
         ("calendar_id", "trade_date"), ("calendar_id", "trade_date"), not_null_columns=("is_open", "source")),
@@ -114,7 +114,7 @@ TIER1_TABLE_SPECS: tuple[DatasetTableSpec, ...] = (
         ("instrument_id", "trade_date"), ("trade_date", "instrument_id"), not_null_columns=("is_st", "source", "data_version")),
     DatasetTableSpec("equity_industry_membership_1d", "main", "equity_industry_membership_1d",
         (("instrument_id", "VARCHAR"), ("trade_date", "DATE"), ("sw_l1_code", "VARCHAR"), ("sw_l1_name", "VARCHAR"), ("sw_l2_code", "VARCHAR"), ("sw_l2_name", "VARCHAR"), ("zjw_code", "VARCHAR"), ("zjw_name", "VARCHAR"), ("sw_version", "VARCHAR"), ("source", "VARCHAR"), ("data_version", "VARCHAR")),
-        ("instrument_id", "trade_date"), ("trade_date", "instrument_id"), not_null_columns=("source", "data_version")),
+        ("instrument_id", "trade_date"), ("trade_date", "instrument_id"), not_null_columns=("sw_version", "source", "data_version")),
 )
 _REGISTRY: dict[str, DatasetTableSpec] = {spec.dataset: spec for spec in TIER1_TABLE_SPECS}
 
