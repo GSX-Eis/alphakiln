@@ -657,7 +657,7 @@ def test_tier2_default_uploaded_extractor_is_cleaned(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # NERE-3678 C1–C3: jqdata / jqdata.apis split & flat namespace compatibility
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("layout", ["split", "flat"])
+@pytest.mark.parametrize("layout", ["split", "both_prefer_jqdata", "flat"])
 @pytest.mark.parametrize(
     "dataset",
     [MONEY_FLOW_DATASET, MARGIN_TRADING_DATASET, NORTHBOUND_DATASET, BILLBOARD_DATASET],
@@ -665,7 +665,7 @@ def test_tier2_default_uploaded_extractor_is_cleaned(tmp_path: Path) -> None:
 def test_jqdata_namespace_fallback_live_tier2(
     monkeypatch: pytest.MonkeyPatch, layout: str, dataset: str
 ) -> None:
-    """NERE-3678 C1/C2: Tier-2 default live path resolves split jqdata/jqdata.apis and flat jqdata."""
+    """NERE-3678 C1/C2 + R1 P1-1: Tier-2 live path locks jqdata -> jqdata.apis priority and flat fallback."""
     import types
 
     stub = _make_jq_api(
@@ -687,6 +687,9 @@ def test_jqdata_namespace_fallback_live_tier2(
         ]),
     )
 
+    def _poison_apis(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("jqdata.apis must not shadow an API already exported by jqdata")
+
     jq_mod = types.ModuleType("jqdata")
     jq_mod.finance = stub.finance  # type: ignore[attr-defined]
     jq_mod.query = stub.query  # type: ignore[attr-defined]
@@ -696,9 +699,17 @@ def test_jqdata_namespace_fallback_live_tier2(
         apis_mod = types.ModuleType("jqdata.apis")
         apis_mod.get_all_securities = stub.get_all_securities  # type: ignore[attr-defined]
         apis_mod.get_billboard_list = stub.get_billboard_list  # type: ignore[attr-defined]
-        apis_mod.get_money_flow = stub.get_money_flow  # type: ignore[attr-defined]
-        apis_mod.get_mtss = stub.get_mtss  # type: ignore[attr-defined]
-        apis_mod.query = stub.query  # type: ignore[attr-defined]
+        apis_mod.get_money_flow = _poison_apis  # type: ignore[attr-defined]
+        apis_mod.get_mtss = _poison_apis  # type: ignore[attr-defined]
+        apis_mod.query = _poison_apis  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+    elif layout == "both_prefer_jqdata":
+        jq_mod.get_all_securities = stub.get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_billboard_list = stub.get_billboard_list  # type: ignore[attr-defined]
+        apis_mod = types.ModuleType("jqdata.apis")
+        for attr in ("get_all_securities", "get_billboard_list", "get_money_flow", "get_mtss", "query"):
+            setattr(apis_mod, attr, _poison_apis)
         monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
         monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
     else:

@@ -977,11 +977,11 @@ def test_c2_rejects_abc_module_alias(tmp_path: Path, statement: str) -> None:
 # ---------------------------------------------------------------------------
 # NERE-3678 C1–C3: jqdata / jqdata.apis / jqfactor namespace compatibility
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("layout", ["split_jqfactor", "split_apis_only", "flat"])
+@pytest.mark.parametrize("layout", ["split_jqfactor", "both_prefer_jqdata", "split_apis_only", "flat"])
 def test_jqdata_namespace_fallback_live_factors(
     monkeypatch: pytest.MonkeyPatch, layout: str
 ) -> None:
-    """NERE-3678 C1/C2: _resolve_jq_defaults resolves get_all_securities, get_trade_days, get_factor_values."""
+    """NERE-3678 C1/C2 + R1 P1-1: _resolve_jq_defaults locks jqfactor -> jqdata -> jqdata.apis precedence."""
     import types
 
     day = date(2025, 3, 3)
@@ -1002,17 +1002,35 @@ def test_jqdata_namespace_fallback_live_factors(
     def _get_factor_values(**kw: Any) -> dict[str, pd.DataFrame]:
         return _slice_panel(panel, **kw)
 
+    def _poison(expected_winner: str) -> Any:
+        def _fail(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError(f"Lower-priority namespace called; expected {expected_winner}")
+        return _fail
+
     jq_mod = types.ModuleType("jqdata")
     if layout == "split_jqfactor":
         jq_mod.get_trade_days = _get_trade_days  # type: ignore[attr-defined]
+        jq_mod.get_factor_values = _poison("jqfactor")  # type: ignore[attr-defined]
         apis_mod = types.ModuleType("jqdata.apis")
         apis_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
-        apis_mod.get_trade_days = _get_trade_days  # type: ignore[attr-defined]
+        apis_mod.get_trade_days = _poison("jqdata")  # type: ignore[attr-defined]
+        apis_mod.get_factor_values = _poison("jqfactor")  # type: ignore[attr-defined]
         jqf_mod = types.ModuleType("jqfactor")
         jqf_mod.get_factor_values = _get_factor_values  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
         monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
         monkeypatch.setitem(sys.modules, "jqfactor", jqf_mod)
+    elif layout == "both_prefer_jqdata":
+        jq_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_trade_days = _get_trade_days  # type: ignore[attr-defined]
+        jq_mod.get_factor_values = _get_factor_values  # type: ignore[attr-defined]
+        apis_mod = types.ModuleType("jqdata.apis")
+        apis_mod.get_all_securities = _poison("jqdata")  # type: ignore[attr-defined]
+        apis_mod.get_trade_days = _poison("jqdata")  # type: ignore[attr-defined]
+        apis_mod.get_factor_values = _poison("jqdata")  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+        monkeypatch.setitem(sys.modules, "jqfactor", None)  # type: ignore[arg-type]
     elif layout == "split_apis_only":
         apis_mod = types.ModuleType("jqdata.apis")
         apis_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]

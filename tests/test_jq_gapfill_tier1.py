@@ -940,7 +940,7 @@ def test_c5_pandas023_missing_na_shim_and_tier1_parquet_schema(
 # ---------------------------------------------------------------------------
 # NERE-3678 C1–C3: jqdata / jqdata.apis split & flat namespace compatibility
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("layout", ["split", "flat"])
+@pytest.mark.parametrize("layout", ["split", "both_prefer_jqdata", "flat"])
 @pytest.mark.parametrize(
     "dataset",
     ["ref_security_master", "ref_trading_calendar", "equity_st_status_1d", "equity_industry_membership_1d"],
@@ -948,7 +948,7 @@ def test_c5_pandas023_missing_na_shim_and_tier1_parquet_schema(
 def test_jqdata_namespace_fallback_live_tier1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, dataset: str
 ) -> None:
-    """NERE-3678 C1/C2: Tier-1 default live path resolves split jqdata/jqdata.apis and flat jqdata."""
+    """NERE-3678 C1/C2 + R1 P1-1: Tier-1 live path locks jqdata -> jqdata.apis priority and flat fallback."""
     import types
 
     day = date(2025, 1, 3)
@@ -963,6 +963,9 @@ def test_jqdata_namespace_fallback_live_tier1(
         industry_by_day={day.isoformat(): {"000001.XSHE": {"sw_l1": {"industry_code": "801780", "industry_name": "银行"}}}},
     )
 
+    def _poison_apis(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("jqdata.apis must not shadow an API already exported by jqdata")
+
     jq_mod = types.ModuleType("jqdata")
     jq_mod.get_all_trade_days = stub.get_all_trade_days  # type: ignore[attr-defined]
     if layout == "split":
@@ -970,7 +973,16 @@ def test_jqdata_namespace_fallback_live_tier1(
         apis_mod.get_all_securities = stub.get_all_securities  # type: ignore[attr-defined]
         apis_mod.get_extras = stub.get_extras  # type: ignore[attr-defined]
         apis_mod.get_industry = stub.get_industry  # type: ignore[attr-defined]
-        apis_mod.get_all_trade_days = stub.get_all_trade_days  # type: ignore[attr-defined]
+        apis_mod.get_all_trade_days = _poison_apis  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+    elif layout == "both_prefer_jqdata":
+        jq_mod.get_all_securities = stub.get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_extras = stub.get_extras  # type: ignore[attr-defined]
+        jq_mod.get_industry = stub.get_industry  # type: ignore[attr-defined]
+        apis_mod = types.ModuleType("jqdata.apis")
+        for attr in ("get_all_securities", "get_all_trade_days", "get_extras", "get_industry"):
+            setattr(apis_mod, attr, _poison_apis)
         monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
         monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
     else:

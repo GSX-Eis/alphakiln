@@ -456,11 +456,11 @@ def test_run_remote_chunk_passes_str_path_to_pyarrow_write_table(
 # ---------------------------------------------------------------------------
 # NERE-3678 C1–C3: jqdata / jqdata.apis split & flat namespace compatibility
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("layout", ["split", "flat"])
+@pytest.mark.parametrize("layout", ["split", "both_prefer_jqdata", "flat"])
 def test_jqdata_namespace_fallback_live_tier4(
     monkeypatch: pytest.MonkeyPatch, layout: str
 ) -> None:
-    """NERE-3678 C1/C2: _LiveJqBackend resolves get_all_securities/get_price from jqdata.apis or flat jqdata."""
+    """NERE-3678 C1/C2 + R1 P1-1: _LiveJqBackend locks jqdata -> jqdata.apis priority and flat fallback."""
     import types
 
     sec_df = pd.DataFrame(
@@ -481,11 +481,22 @@ def test_jqdata_namespace_fallback_live_tier4(
         assert security == ["IF2406.CCFX"]
         return px_df.copy()
 
+    def _poison_apis(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("jqdata.apis must not shadow an API already exported by jqdata")
+
     jq_mod = types.ModuleType("jqdata")
     if layout == "split":
         apis_mod = types.ModuleType("jqdata.apis")
         apis_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
         apis_mod.get_price = _get_price  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+    elif layout == "both_prefer_jqdata":
+        jq_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_price = _get_price  # type: ignore[attr-defined]
+        apis_mod = types.ModuleType("jqdata.apis")
+        apis_mod.get_all_securities = _poison_apis  # type: ignore[attr-defined]
+        apis_mod.get_price = _poison_apis  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
         monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
     else:
