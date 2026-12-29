@@ -4216,15 +4216,17 @@ def _verify_overlap_window_invariance(factor: Any, *, full_grid: pd.DataFrame, f
 
 def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any], n_truncations: int, n_pit_samples: int, rng: np.random.Generator, pit_enabled: bool, pit_factor_col: str, rtol: float, atol: float, bar_factor_frame: Any, price_adjusted_attr: str) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
     """Scope-Bound two-stage causal gate: single-pass chunk Stage-1 isolation/I7/parity + full-history Stage-2 matrix gate."""
+    from utils.slots.intraday_clock import build_intraday_session_schedule
+
     if type(factor)._fetch_market_bars is not FactorBase._fetch_market_bars:
         return False, ["unverifiable_custom_fetch_market_bars"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
-    chunk_sessions, clock = intraday_streaming.resolve_intraday_chunk_sessions(factor), factor._slot_clock()
-    if clock is None or clock.empty or "session_id" not in clock.columns: return _insufficient_observed_rejection()
-    all_sessions = sorted(clock["session_id"].astype(str).unique())
+    chunk_sessions = intraday_streaming.resolve_intraday_chunk_sessions(factor)
+    schedule = build_intraday_session_schedule(factor, bar_bridge._bucket_strategy)
+    all_sessions = list(schedule.sessions)
     if len(all_sessions) < _MIN_OBSERVED_CUTOFFS: return _insufficient_observed_rejection()
     dyn_active, daily_parts, split_sessions, pool_sessions = _is_dynamic_pool_active(factor), [], [], []
     pfn, declared_psi = (bar_bridge._pool_mask if dyn_active else None), _declared_price_scale_invariant(factor)
-    sess_avail = {str(s): pd.Timestamp(ts) for s, ts in clock.groupby("session_id", sort=False)[_AVAILABLE].max().items()}
+    sess_avail = schedule.session_available_at
     checks = ["stage1_single_day_isolation", "random_time_truncation"]
     _run_s1 = lambda win_in, per_session=False: intraday_streaming.reduce_stage1_bar_grid(factor, win_in, pool_mask_fn=pfn, per_session=per_session)
 
@@ -4243,7 +4245,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
     sample_cap, probed_s, checked_unobs, checked_shock = max(3, min(len(all_sessions), n_truncations + 2)), set(), False, False
     stage1_psi, stage1_scale_obs, stage1_pit_cutoffs, prev_fac, prev_pool, prev_c_in = None, False, [], {}, None, None
 
-    for c_idx, (c_sessions, chunk_clock) in enumerate(intraday_streaming.iter_session_chunks(clock, chunk_sessions)):
+    for c_idx, (c_sessions, chunk_clock) in enumerate(intraday_streaming.iter_session_chunks(schedule, chunk_sessions)):
         cc = chunk_clock[_AVAILABLE].max()
         c_bars, c_raw, c_cals = bar_bridge._read_slot_bars(factor, execution=False, expected=chunk_clock, as_of=cc, adjust_signal=False)
         if getattr(c_bars, "attrs", {}).get(price_adjusted_attr) or getattr(c_raw, "attrs", {}).get(price_adjusted_attr):

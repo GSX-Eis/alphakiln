@@ -17,6 +17,7 @@ from utils import pit_replay
 from utils.contracts.bar_contracts import ContractValidationError, _mask_unavailable_factor_values, _validate_aligned_factor_frame
 from utils.data_revision import capture_factor_inputs, factor_input_fingerprint, frame_digest
 from utils.market_db.identity import slot_market_db_identity
+from utils.slots.intraday_clock import IntradaySessionSchedule
 
 
 _BAR_KEYS = ["timestamp_utc", "instrument_id"]
@@ -521,7 +522,7 @@ def run_same_anchor_bar_slot(
 
 def dispatch_causal_slot_values(
     self,
-    clock: pd.DataFrame | None,
+    clock: pd.DataFrame | IntradaySessionSchedule | None,
     targets: pd.DataFrame | None = None,
     *,
     bindings: tuple,
@@ -555,9 +556,13 @@ def dispatch_causal_slot_values(
         )
 
     assert clock is not None
-    targets = clock if targets is None else targets
+    is_lazy_schedule = isinstance(clock, IntradaySessionSchedule)
+    targets = (clock.daily_targets if is_lazy_schedule else clock) if targets is None else targets
 
     if not calculate:
+        if is_lazy_schedule:
+            clock = self._slot_clock()
+            is_lazy_schedule = False
         has_revision, _ = mode_mod.slot_has_historical_revision(self)
         if bar and not has_revision:
             as_of = clock[_AVAILABLE].max() if not clock.empty else None
@@ -577,8 +582,16 @@ def dispatch_causal_slot_values(
     metrics = {**(getattr(self, "last_performance_metrics", {}) or {}), "slot_execution_mode": mode, "slot_execution_reason": reason, "slot_cache_hit": False}
     streaming_mode = ("two_stage" if (bar and reason in ("dynamic_pit_intraday_two_stage", "intraday_two_stage"))
                       else "overlap_window" if (bar and reason in ("dynamic_pit_intraday_overlap", "intraday_overlap")) else None)
+    if is_lazy_schedule and not (mode == "vectorized" and streaming_mode is not None):
+        clock = self._slot_clock()
+        is_lazy_schedule = False
     exp_cs = intraday_streaming.resolve_intraday_chunk_sessions(self) if streaming_mode is not None else None
     exp_ov = intraday_streaming.resolve_overlap_sessions(self) if streaming_mode == "overlap_window" else None
+    streaming_cfg = (
+        {"mode": streaming_mode, "chunk_sessions": exp_cs, "overlap_sessions": exp_ov}
+        if streaming_mode is not None
+        else None
+    )
     is_dyn_bar = bar and mode_mod.uses_factor_adjusted_pricing(self)
     proto_only = bar and intraday_streaming.is_protocol_only_two_stage_intraday(self, factor_base_cls)
     planned_pit_mode = ("one_pass" if (is_dyn_bar and reason in ("dynamic_pit_one_pass", "dynamic_pit_intraday_two_stage", "dynamic_pit_intraday_overlap"))
@@ -590,6 +603,7 @@ def dispatch_causal_slot_values(
     pre_key = None if skip_panel_cache else cache_mod.build_slot_pre_read_cache_key(
         self, factor_base_cls, stock_filter_cls, apply_pit_adjustment, clock, targets, mode,
         remember=remember, incremental_spec=inc_spec, pit_execution_mode=planned_pit_mode,
+        intraday_streaming_config=streaming_cfg,
     )
     if not force_recalculate and pre_key is not None:
         cached = cache_mod.load_slot_pre_read_cache(self, pre_key, targets, remember=remember)

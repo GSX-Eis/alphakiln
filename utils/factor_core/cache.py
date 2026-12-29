@@ -37,6 +37,7 @@ READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "jq_ashare_local/panel.py",
     "pit_replay.py",
     "slots/datasets.py",
+    "slots/intraday_clock.py",
     "slots/pit_manifest.py",
     "time_axis/frequency.py",
     "time_axis/schedule.py",
@@ -294,13 +295,15 @@ def build_slot_pre_read_cache_key(
     factor_base_cls: type,
     stock_filter_cls: type,
     apply_pit_adjustment: Callable,
-    clock: pd.DataFrame,
+    clock: Any,
     targets: pd.DataFrame,
     execution_mode: str,
     *,
     remember: bool,
     incremental_spec: Any = None,
     pit_execution_mode: str | None = None,
+    clock_signature: str | None = None,
+    intraday_streaming_config: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Build deterministic cache key before any _read_slot_bars() IO occurs."""
     if not self.cache_dir:
@@ -341,9 +344,32 @@ def build_slot_pre_read_cache_key(
                 from utils.data_revision import connection_revision
 
                 source_revision = connection_revision(slot_conn)
+        from utils.slots.intraday_clock import IntradaySessionSchedule
+
         key_cols = ["timestamp_utc", _PRE_CACHE_AVAILABLE, "session_id", "instrument_id"]
-        clock_sig = frame_digest(clock[key_cols].reset_index(drop=True))
-        targets_sig = "same_as_clock" if targets is clock else frame_digest(targets[key_cols].reset_index(drop=True))
+        is_lazy_clock = isinstance(clock, IntradaySessionSchedule)
+        if is_lazy_clock:
+            clock_sig = f"lazy_intraday_v1:{clock.signature}"
+            targets_sig = (
+                "daily_targets_of_schedule"
+                if targets is clock.daily_targets
+                else frame_digest(targets[key_cols].reset_index(drop=True))
+            )
+        elif clock is None and isinstance(clock_signature, str) and clock_signature.strip():
+            clock_sig = f"lazy_intraday_v1:{clock_signature.strip()}"
+            targets_sig = frame_digest(targets[key_cols].reset_index(drop=True))
+        elif clock is None:
+            return None
+        else:
+            clock_sig = frame_digest(clock[key_cols].reset_index(drop=True))
+            targets_sig = "same_as_clock" if targets is clock else frame_digest(targets[key_cols].reset_index(drop=True))
+        streaming_params: dict[str, Any] = {}
+        if intraday_streaming_config is not None:
+            streaming_params["intraday_streaming"] = dict(intraday_streaming_config)
+        elif is_lazy_clock or (clock is None and isinstance(clock_signature, str) and clock_signature.strip()):
+            from utils.factor_core.intraday_streaming import resolve_intraday_chunk_sessions
+
+            streaming_params["intraday_chunk_sessions"] = resolve_intraday_chunk_sessions(self)
         if incremental_spec is not None and hasattr(incremental_spec, "__dataclass_fields__"):
             inc_identity: Any = {"type": type(incremental_spec).__qualname__, **asdict(incremental_spec)}
         elif incremental_spec is not None:
@@ -356,6 +382,7 @@ def build_slot_pre_read_cache_key(
                 "slot_data_fingerprint": slot_fp,
                 "slot_execution_mode": execution_mode,
                 **({"bar_pit_execution_mode": pit_execution_mode} if pit_execution_mode is not None else {}),
+                **streaming_params,
                 "incremental_spec": inc_identity,
                 "remember": bool(remember),
                 "bar_grid": bool(getattr(getattr(self, "_frequency_route", None), "bar_grid", False)),
