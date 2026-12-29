@@ -269,7 +269,7 @@ def _validate_and_flatten_batch(raw: Any, req_stocks: Tuple[str, ...], req_days:
             aligned = aligned.apply(pd.to_numeric, errors="raise")
             if any(pd.api.types.is_bool_dtype(dt) for dt in aligned.dtypes):
                 raise FactorAxisIntegrityError(f"Boolean values not allowed in factor {fname!r}")
-        data[fname] = np.asarray(aligned.values, dtype=np.float64).reshape(-1)
+        data[fname] = np.asarray(aligned.astype(np.float64, copy=False).values, dtype=np.float64).reshape(-1)
     return pd.DataFrame(data)
 
 

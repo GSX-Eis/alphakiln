@@ -741,6 +741,8 @@ def test_c2_ast_forbids_py37plus_syntax_imports_and_annotations(extractor_path: 
     violations: list[str] = []
 
     abc_names: set[str] = set()
+    abc_module_aliases: set[str] = set()
+    collections_aliases: set[str] = set()
     for stmt in tree.body:
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
@@ -757,12 +759,25 @@ def test_c2_ast_forbids_py37plus_syntax_imports_and_annotations(extractor_path: 
                         violations.append(f"L{stmt.lineno}: bare top-level typing.{a.name}")
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "collections.abc":
+                    if a.asname:
+                        abc_module_aliases.add(a.asname)
+                    else:
+                        collections_aliases.add("collections")
+                elif a.name == "collections":
+                    collections_aliases.add(a.asname or "collections")
+        elif isinstance(node, ast.ImportFrom):
             if node.module == "__future__" and any(a.name == "annotations" for a in node.names):
                 violations.append(f"L{node.lineno}: from __future__ import annotations")
             if node.module == "collections.abc":
                 for a in node.names:
                     abc_names.add(a.asname or a.name)
+            elif node.module == "collections":
+                for a in node.names:
+                    if a.name == "abc":
+                        abc_module_aliases.add(a.asname or "abc")
         elif isinstance(node, ast.NamedExpr):
             violations.append(f"L{node.lineno}: walrus operator ':='")
 
@@ -776,8 +791,17 @@ def test_c2_ast_forbids_py37plus_syntax_imports_and_annotations(extractor_path: 
                         violations.append(f"L{sub.lineno}: PEP 585 builtin subscript {sub.value.id}[...]")
                     if sub.value.id in abc_names:
                         violations.append(f"L{sub.lineno}: collections.abc subscript {sub.value.id}[...] in annotation")
-                elif isinstance(sub.value, ast.Attribute) and isinstance(sub.value.value, ast.Attribute):
-                    if sub.value.value.attr == "abc":
+                elif isinstance(sub.value, ast.Attribute):
+                    if isinstance(sub.value.value, ast.Name) and sub.value.value.id in abc_module_aliases:
+                        violations.append(
+                            f"L{sub.lineno}: collections.abc alias subscript {sub.value.value.id}.{sub.value.attr}[...] in annotation"
+                        )
+                    elif (
+                        isinstance(sub.value.value, ast.Attribute)
+                        and sub.value.value.attr == "abc"
+                        and isinstance(sub.value.value.value, ast.Name)
+                        and sub.value.value.value.id in collections_aliases
+                    ):
                         violations.append(f"L{sub.lineno}: collections.abc.{sub.value.attr}[...] in annotation")
 
     assert not violations, f"{extractor_path.name} C2 violations:\n" + "\n".join(sorted(set(violations)))
@@ -824,7 +848,7 @@ def test_c4_standalone_exec_without_alphakiln_or_dataclasses(
 
     monkeypatch.setattr(builtins, "__import__", _blocked_import)
     namespace: dict[str, Any] = {"__name__": f"_standalone_{extractor_path.stem}", "__file__": str(extractor_path)}
-    exec(compile(src, str(extractor_path), "exec"), namespace)
+    exec(compile(src, str(extractor_path), "exec", dont_inherit=True), namespace)
     assert callable(namespace.get("main"))
 
 
@@ -900,6 +924,55 @@ def test_c5_factors_nan_none_flatten_sort_and_parquet_null_pyarrow2_compat(
             bad_df, tmp_path / "bad.parquet", tmp_path / "bad.result.json",
             chunk_id="bad", config_sha256="b" * 64, api_calls=1, api_raw_rows=9,
         )
+
+
+@pytest.mark.parametrize("dtype", ["Float64", "Int64"])
+def test_nullable_factor_values_preserve_missing(dtype: str) -> None:
+    """Gate 1 R1 P1-1 (NERE-3677): nullable pandas numeric dtypes preserve values and convert pd.NA to NaN."""
+    day = date(2025, 1, 2)
+    stocks = ["SYN_A", "SYN_B"]
+    panel = pd.DataFrame(
+        {
+            stocks[0]: pd.array([11], dtype=dtype),
+            stocks[1]: pd.array([None], dtype=dtype),
+        },
+        index=[day],
+    )
+
+    def get_values(securities: list[str], factors: list[str], **kwargs: Any) -> dict[str, pd.DataFrame]:
+        return {name: panel for name in factors}
+
+    result = fetch_factor_values_guarded(get_values, stocks=stocks, trade_days=[day])
+    np.testing.assert_allclose(result.dataframe["ACCA"], [11.0, np.nan])
+
+
+def test_c4_evaluates_runtime_annotations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate 1 R1 P1-2 (NERE-3677): C4 compiles with dont_inherit=True so runtime annotation NameErrors surface."""
+    script = tmp_path / "extractor.py"
+    script.write_text(
+        "def main(arg: MissingRemoteType):\n    return 0\n", encoding="utf-8"
+    )
+    with pytest.raises(NameError, match="MissingRemoteType"):
+        test_c4_standalone_exec_without_alphakiln_or_dataclasses(script, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import collections.abc as cabc",
+        "from collections import abc as cabc",
+    ],
+)
+def test_c2_rejects_abc_module_alias(tmp_path: Path, statement: str) -> None:
+    """Gate 1 R1 P1-3 (NERE-3677): C2 tracks collections.abc module aliases and rejects subscripting them in annotations."""
+    script = tmp_path / "extractor.py"
+    script.write_text(
+        f"{statement}\ndef main(x: cabc.Mapping[str, int]):\n    return x\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match=r"collections\.abc"):
+        test_c2_ast_forbids_py37plus_syntax_imports_and_annotations(script)
+
 
 
 
