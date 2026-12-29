@@ -4226,16 +4226,17 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
     all_sessions = [s for s in schedule.sessions if pd.notna(schedule.session_min_available_at.get(s))]
     if len(all_sessions) < _MIN_OBSERVED_CUTOFFS: return _insufficient_observed_rejection()
     chunk_schedule = schedule if len(all_sessions) == len(schedule.sessions) else replace(schedule, sessions=tuple(all_sessions))
-    dyn_active, daily_parts, split_sessions, pool_sessions = _is_dynamic_pool_active(factor), [], [], []
+    dyn_active, daily_parts, chunk_daily_parts, split_sessions, pool_sessions = _is_dynamic_pool_active(factor), [], [], [], []
     pfn, declared_psi = (bar_bridge._pool_mask if dyn_active else None), _declared_price_scale_invariant(factor)
     sess_avail = schedule.session_available_at
     checks = ["stage1_single_day_isolation", "random_time_truncation"]
     _run_s1 = lambda win_in, per_session=False: intraday_streaming.reduce_stage1_bar_grid(factor, win_in, pool_mask_fn=pfn, per_session=per_session)
 
-    def _rec_s1(act: pd.DataFrame, exp: pd.DataFrame, f_cols: list[str], label: str, ctype: str, reason: str) -> None:
+    def _rec_s1(act: pd.DataFrame, exp: pd.DataFrame, f_cols: list[str], label: str, ctype: str, reason: str) -> bool:
         ok_v, diff_v, nan_v, smps, _ = _compare_stage1_frames(act, exp, feature_cols=f_cols, cutoff_label=label, check_type=ctype, rtol=rtol, atol=atol)
         state["diff"], state["nan"] = _merge_max_diff(state["diff"], diff_v), state["nan"] + nan_v
         if not ok_v: state["reason"] = state["reason"] or reason; state["samples"].extend(smps[: max(0, 5 - len(state["samples"]))])
+        return bool(ok_v and nan_v == 0 and (diff_v is None or diff_v == 0.0))
 
     def _cmp_keys(keys_df: pd.DataFrame, lhs: pd.DataFrame, rhs: pd.DataFrame, cutoff: pd.Timestamp, ctype: str, reason: str) -> None:
         k = keys_df[_BAR_KEYS].reset_index(drop=True); k.attrs = {}
@@ -4250,7 +4251,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
         rem = [i for i in range(n_chunks) if i not in iso_chunks]
         if (need := iso_cap - len(iso_chunks)) > 0 and rem:
             iso_chunks.update(int(i) for i in rng.choice(rem, size=min(need, len(rem)), replace=False))
-    checked_split_iso, checked_pool_iso = False, False
+    checked_split_iso, checked_pool_iso, stage1_exact_parity = False, False, True
     has_calc = type(factor).calculate_factor is not FactorBase.calculate_factor
     par_done = not has_calc
     sample_cap, probed_s, checked_unobs, checked_shock = max(3, min(len(all_sessions), n_truncations + 2)), set(), False, False
@@ -4296,11 +4297,13 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                 if set(f_cols) != set(c_f_cols):
                     state["reason"] = "lookahead_stage1_cross_day_leak"
                 else:
-                    _rec_s1(c_red, s_red, f_cols, _format_ts(cc), "stage1_single_day_isolation", "lookahead_stage1_cross_day_leak")
+                    if not _rec_s1(c_red, s_red, f_cols, _format_ts(cc), "stage1_single_day_isolation", "lookahead_stage1_cross_day_leak"):
+                        stage1_exact_parity = False
             ref_red = s_red
         else:
             f_cols, ref_red = c_f_cols, c_red
         daily_parts.append(ref_red)
+        chunk_daily_parts.append(c_red)
         if state["reason"] is not None:
             return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
 
@@ -4385,6 +4388,16 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
         period_cutoffs = _find_period_boundary_cutoffs(interior, obs_cutoffs)
         trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=list(dict.fromkeys([*pool_cutoffs, *split_cutoffs[:2], *period_cutoffs[:1]])))
         full_out, full_union_out = (_eval_stage2_frame(factor, full_daily, return_unfiltered=True) if (dyn_active and getattr(factor, "dynamic_pool_mode", "factor") == "factor") else (_eval_stage2_frame(factor, full_daily), None))
+        if state["reason"] is None and not stage1_exact_parity:
+            full_daily_chunk = pd.concat(chunk_daily_parts, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True)
+            full_daily_chunk.attrs = {}
+            if full_union_out is not None:
+                chunk_out, chunk_union_out = _eval_stage2_frame(factor, full_daily_chunk, return_unfiltered=True)
+                _cmp_keys(full_daily, full_union_out, chunk_union_out, obs_cutoffs[-1], "stage1_whole_chunk_stage2_parity", "lookahead_stage1_cross_day_leak")
+            else:
+                chunk_out = _eval_stage2_frame(factor, full_daily_chunk)
+            if state["reason"] is None:
+                _cmp_keys(full_daily, full_out, chunk_out, obs_cutoffs[-1], "stage1_whole_chunk_stage2_parity", "lookahead_stage1_cross_day_leak")
         active = _active_interior(full_out.assign(_av=daily_times.to_numpy()), "_av", interior)
         trunc_cutoffs = _supplement_active_cutoffs(trunc_cutoffs, active, [], period_cutoffs, len(trunc_cutoffs), rng)
         def _eval_prefix(df: pd.DataFrame) -> pd.DataFrame:

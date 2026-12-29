@@ -15,6 +15,7 @@ from utils.contracts.factor_contract import effective_factor_contract, explicit_
 from utils.data_revision import capture_factor_inputs, frame_digest
 from utils.market_db.identity import slot_market_db_identity
 from utils.pit_replay import resolve_warmup_sessions
+from utils.slots.frame_helpers import _clone_slot_attrs
 from utils.slots.intraday_clock import IntradaySessionSchedule, iter_lazy_intraday_session_chunks
 from utils.slots.intraday_protocol import (
     DEFAULT_INTRADAY_CHUNK_SESSIONS, INTRADAY_STREAMING_MODES, _PROOF_KEYS,
@@ -113,19 +114,20 @@ def iter_session_chunks(effective_clock: pd.DataFrame | IntradaySessionSchedule,
 def reduce_stage1_bar_grid(factor: Any, bar_grid: pd.DataFrame, *, pool_mask_fn: Callable | None = None, per_session: bool = True) -> pd.DataFrame:
     if bar_grid.empty: return daily_keys_from_bar_grid(bar_grid)
     mask_in = pool_mask_fn is not None and getattr(factor, "dynamic_pool_mode", "factor") != "factor"
-    def _one(sub: pd.DataFrame) -> pd.DataFrame:
+    def _one(sub: pd.DataFrame, *, attrs: dict[str, Any] | None = None) -> pd.DataFrame:
         pm = pool_mask_fn(factor, sub) if mask_in else None
         calc, dk = (mask_bar_grid_out_of_pool(sub, pm) if (mask_in and pm is not None) else sub), daily_keys_from_bar_grid(sub)
         dp = pool_mask_fn(factor, dk) if (mask_in and not dk.empty) else None
         if calc.empty or (mask_in and pm is not None and not pm.any()):
             if dp is not None and not dk.empty: dk = dk.copy(); dk.loc[~np.asarray(dp, dtype=bool), "observed"] = False
             return dk
+        if attrs: calc.attrs = _clone_slot_attrs(attrs)
         return normalize_stage1_reduced_frame(factor.reduce_intraday_session(calc), sub, daily_pool_mask=dp, daily_keys=dk)
     if not per_session: return _one(bar_grid)
     saved_attrs = bar_grid.attrs
     bar_grid.attrs = {}
     try:
-        return pd.concat([_one(bar_grid.iloc[pos]) for _, pos in bar_grid.groupby("session_id", sort=False).indices.items()], ignore_index=True)
+        return pd.concat([_one(bar_grid.iloc[pos], attrs=saved_attrs) for _, pos in bar_grid.groupby("session_id", sort=False).indices.items()], ignore_index=True)
     finally:
         bar_grid.attrs = saved_attrs
 

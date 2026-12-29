@@ -4775,25 +4775,33 @@ def test_nere3578_c_perf_1_whole_chunk_stage1_call_count_and_exact_parity(
         assert f_b1.s1_calls == 3 and f_b2.s1_calls == 3
         assert batch_res.stats["hits"] == 3 and batch_res.stats["misses"] == 3 and batch_res.stats["evictions"] == 0
 
-        # Reference per_session=True run: exact bit-for-bit parity (0 mask diff, max_abs_diff == 0.0) & zero attrs deepcopy.
+        # Reference per_session=True run: exact bit-for-bit parity (0 mask diff, max_abs_diff == 0.0) & zero deepcopy on slot attrs.
+        import copy as _copy_mod
         orig_reduce = intraday_streaming.reduce_stage1_bar_grid
         attrs_restored = []
-
-        class _NoDeepCopyMarker:
-            def __deepcopy__(self, _memo):
-                raise AssertionError("bar_grid.attrs must not be deepcopied in per_session=True slicing")
+        deepcopy_calls = [0]
 
         def _force_per_session(factor, bar_grid, *, pool_mask_fn=None, per_session=True):
-            marker = _NoDeepCopyMarker()
-            bar_grid.attrs = {"marker": marker}
-            res = orig_reduce(factor, bar_grid, pool_mask_fn=pool_mask_fn, per_session=True)
-            attrs_restored.append(bar_grid.attrs.get("marker") is marker)
+            cal_before = dict(bar_grid.attrs.get("calendar_hash", {}))
+            orig_dc = _copy_mod.deepcopy
+
+            def _count_dc(x, memo=None):
+                deepcopy_calls[0] += 1
+                return orig_dc(x, memo)
+
+            monkeypatch.setattr(_copy_mod, "deepcopy", _count_dc)
+            try:
+                res = orig_reduce(factor, bar_grid, pool_mask_fn=pool_mask_fn, per_session=True)
+            finally:
+                monkeypatch.setattr(_copy_mod, "deepcopy", orig_dc)
+            attrs_restored.append(dict(bar_grid.attrs.get("calendar_hash", {})) == cal_before and bool(cal_before))
             return res
 
         monkeypatch.setattr(intraday_streaming, "reduce_stage1_bar_grid", _force_per_session)
         ref_out = f_ref.get_factor_values(force_recalculate=True)
         monkeypatch.setattr(intraday_streaming, "reduce_stage1_bar_grid", orig_reduce)
         assert f_ref.s1_calls == 10
+        assert deepcopy_calls[0] == 0
         assert attrs_restored == [True, True, True]
 
         # Dynamic pool mode "factor" must skip pool_mask_fn inside reduce_stage1_bar_grid.
@@ -4904,4 +4912,60 @@ def test_nere3578_c_perf_3_long_window_cold_gate_sampling_and_leak_block(
         else:
             assert gate.causal_passed is False
             assert gate.failure_reason == "lookahead_stage1_cross_day_leak"
+
+
+@pytest.mark.parametrize("case", ["stage2_threshold_parity", "pit_replay_calendar_hash"])
+def test_nere3578_r1_p0_2_and_p1_1_stage2_parity_and_pit_metadata(
+    _native_5min_20d_db: tuple[Path, list[str]], case: str,
+) -> None:
+    """NERE-3578 R1 P0-2 & P1-1: sub-tolerance Stage-1 drift flipping Stage-2 threshold falls back; per-session PIT preserves calendar_hash attrs."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    db, days = _native_5min_20d_db
+    insts = ["000001.XSHE", "000002.XSHE"]
+    base = _make_two_stage_5min_factor(chunk_sessions=2, window_days=3, with_calculate_factor=False)
+    pools = {days[0]: insts, days[11]: insts[:1], days[14]: insts}
+
+    if case == "stage2_threshold_parity":
+        class Threshold(base):
+            def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                red = super().reduce_intraday_session(bar_chunk)
+                red["intra_stat"] = 1.0 + (5e-12 if bar_chunk["session_id"].nunique() > 1 else 0.0)
+                return red
+
+            def calculate_daily_from_reduced(self, panel: pd.DataFrame) -> pd.DataFrame:
+                return panel[["timestamp_utc", "instrument_id"]].assign(
+                    factor_value=panel["intra_stat"].gt(1.0).astype(float)
+                )
+
+        with _open_ro(db) as conn:
+            factor = Threshold(
+                None, "review_threshold", days[0], days[3], stock_pool=insts,
+                slot=build_cn_equity_bars(conn, frequency="5min"), data_frequency="5min",
+                output_frequency="1d", analysis_mode="cross_sectional", use_dynamic_pool=True,
+                dynamic_pool_mode="factor", stock_pools_by_period=pools,
+            )
+            gate = verify_factor_causality(
+                factor, n_truncations=2, n_pit_samples=1, seed=7, use_cache=False, on_failure="fallback",
+            )
+            assert gate.causal_passed is False
+            values = factor.get_factor_values(force_recalculate=True).stack()
+            assert len(values) > 0 and values.eq(0.0).all()
+        return
+
+    class Metadata(base):
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            assert bar_chunk.attrs["calendar_hash"]
+            return super().reduce_intraday_session(bar_chunk)
+
+    with _open_ro(db) as conn:
+        factor = Metadata(
+            None, "review_metadata", days[0], days[2], stock_pool=insts,
+            slot=build_cn_equity_bars(conn, frequency="5min"), data_frequency="5min",
+            output_frequency="1d", analysis_mode="cross_sectional", use_dynamic_pool=True,
+            dynamic_pool_mode="factor", stock_pools_by_period=pools,
+            slot_execution_mode="pit_replay",
+        )
+        out = factor.get_factor_values(force_recalculate=True)
+        assert len(out) == 3 and int(out.notna().sum().sum()) == 4
 
