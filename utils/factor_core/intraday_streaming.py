@@ -111,25 +111,68 @@ def iter_session_chunks(effective_clock: pd.DataFrame | IntradaySessionSchedule,
         idx = np.concatenate([pos_by_sess[s] for s in read_list])
         yield sessions[start:end], effective_clock.iloc[idx].sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
 
-def reduce_stage1_bar_grid(factor: Any, bar_grid: pd.DataFrame, *, pool_mask_fn: Callable | None = None, per_session: bool = True) -> pd.DataFrame:
-    if bar_grid.empty: return daily_keys_from_bar_grid(bar_grid)
+def _validate_stage1_session_part(part: Any, sid: str) -> pd.DataFrame:
+    if not isinstance(part, pd.DataFrame):
+        raise TypeError(f"reduce_intraday_session must return a DataFrame, got {type(part).__name__}")
+    if not part.empty and "session_id" in part.columns:
+        foreign = part["session_id"].astype(str).ne(sid)
+        if foreign.any():
+            f_cols = [c for c in part.columns if c not in _STAGE1_META_COLS]
+            if not f_cols or part.loc[foreign, f_cols].notna().any().any():
+                raise ValueError("reduce_intraday_session emitted keys outside the Session grid")
+            part = part.loc[~foreign]
+    return part
+
+
+def reduce_stage1_bar_grid(
+    factor: Any,
+    bar_grid: pd.DataFrame,
+    *,
+    pool_mask_fn: Callable | None = None,
+    per_session: bool = True,
+    prepare_slice: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
+) -> pd.DataFrame:
+    if bar_grid.empty:
+        return daily_keys_from_bar_grid(bar_grid)
     mask_in = pool_mask_fn is not None and getattr(factor, "dynamic_pool_mode", "factor") != "factor"
-    def _one(sub: pd.DataFrame, *, attrs: dict[str, Any] | None = None) -> pd.DataFrame:
-        pm = pool_mask_fn(factor, sub) if mask_in else None
-        calc, dk = (mask_bar_grid_out_of_pool(sub, pm) if (mask_in and pm is not None) else sub), daily_keys_from_bar_grid(sub)
-        dp = pool_mask_fn(factor, dk) if (mask_in and not dk.empty) else None
-        if calc.empty or (mask_in and pm is not None and not pm.any()):
-            if dp is not None and not dk.empty: dk = dk.copy(); dk.loc[~np.asarray(dp, dtype=bool), "observed"] = False
-            return dk
-        if attrs: calc.attrs = _clone_slot_attrs(attrs)
-        return normalize_stage1_reduced_frame(factor.reduce_intraday_session(calc), sub, daily_pool_mask=dp, daily_keys=dk)
-    if not per_session: return _one(bar_grid)
+    pm = pool_mask_fn(factor, bar_grid) if mask_in else None
+    dk = daily_keys_from_bar_grid(bar_grid)
+    dp = pool_mask_fn(factor, dk) if (mask_in and not dk.empty) else None
+    if mask_in and pm is not None and not pm.any():
+        if dp is not None and not dk.empty:
+            dk = dk.copy()
+            dk.loc[~np.asarray(dp, dtype=bool), "observed"] = False
+        return dk
+    calc = mask_bar_grid_out_of_pool(bar_grid, pm) if (mask_in and pm is not None) else bar_grid
     saved_attrs = bar_grid.attrs
-    bar_grid.attrs = {}
+    if not per_session:
+        sub = calc.copy(deep=False)
+        if saved_attrs:
+            sub.attrs = _clone_slot_attrs(saved_attrs)
+        if prepare_slice is not None:
+            sub = prepare_slice(sub)
+        return normalize_stage1_reduced_frame(factor.reduce_intraday_session(sub), bar_grid, daily_pool_mask=dp, daily_keys=dk)
+    calc_saved_attrs = calc.attrs
+    calc.attrs = {}
     try:
-        return pd.concat([_one(bar_grid.iloc[pos], attrs=saved_attrs) for _, pos in bar_grid.groupby("session_id", sort=False).indices.items()], ignore_index=True)
+        pos_map = calc.groupby("session_id", sort=False).indices
+        single_sess = len(pos_map) == 1
+        parts: list[pd.DataFrame] = []
+        for sid, pos in pos_map.items():
+            if mask_in and pm is not None and not pm[pos].any():
+                continue
+            sub = calc.copy(deep=False) if single_sess else calc.iloc[pos]
+            if saved_attrs:
+                sub.attrs = _clone_slot_attrs(saved_attrs)
+            if prepare_slice is not None:
+                sub = prepare_slice(sub)
+            parts.append(_validate_stage1_session_part(factor.reduce_intraday_session(sub), str(sid)))
     finally:
+        calc.attrs = calc_saved_attrs
         bar_grid.attrs = saved_attrs
+    non_empty = [p for p in parts if not p.empty]
+    reduced = non_empty[0] if len(non_empty) == 1 else (pd.concat(non_empty, ignore_index=True) if non_empty else parts[0])
+    return normalize_stage1_reduced_frame(reduced, bar_grid, daily_pool_mask=dp, daily_keys=dk)
 
 def eval_stage2_daily_panel(factor: Any, daily_in: pd.DataFrame, *, pool_mask_fn: Callable | None = None, return_unfiltered: bool = False) -> Any:
     if daily_in.empty:
@@ -247,7 +290,7 @@ def run_intraday_two_stage_bar_slot(self, clock: pd.DataFrame | IntradaySessionS
     base_meta = {"intraday_streaming_mode": "two_stage", "chunk_sessions": chunk_sessions}
     if targets.empty: return _finalize_stream(self, targets, None, declared=declared, meta=base_meta, remember=remember, remember_market_bars=remember_market_bars)
     daily_parts: list[pd.DataFrame] = []
-    _, sha, n_chunks = _run_window_stream(self, _chunk_windows(clock, targets, chunk_sessions, 0), read_slot_bars=read_slot_bars, remember_market_bars=remember_market_bars, remember=remember, on_window=lambda cg, _ct: daily_parts.append(reduce_stage1_bar_grid(self, cg, pool_mask_fn=pfn, per_session=False)))
+    _, sha, n_chunks = _run_window_stream(self, _chunk_windows(clock, targets, chunk_sessions, 0), read_slot_bars=read_slot_bars, remember_market_bars=remember_market_bars, remember=remember, on_window=lambda cg, _ct: daily_parts.append(reduce_stage1_bar_grid(self, cg, pool_mask_fn=pfn, per_session=True)))
     daily_panel = pd.concat(daily_parts, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True) if daily_parts else daily_keys_from_bar_grid(pd.DataFrame())
     daily_panel.attrs = {}; self.last_raw_data = daily_panel
     return _finalize_stream(self, targets, eval_stage2_daily_panel(self, daily_panel, pool_mask_fn=pfn), declared=declared, meta={**base_meta, "chunk_count": n_chunks}, input_sha256=sha)

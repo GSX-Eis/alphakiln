@@ -204,29 +204,13 @@ def _commit_deferred_cache_hits(deferred_hits: Sequence[_DeferredCacheHit], resu
 def _reduce_frozen_chunk(
     factor: Any, chunk_grid: pd.DataFrame, pool_mask_fn: Callable[..., Any] | None, intraday_streaming: Any,
 ) -> pd.DataFrame:
-    """Run Stage-1 reducer on a read-only chunk frame, preserving writeable=False after pool masking."""
-    if chunk_grid.empty:
-        return intraday_streaming.daily_keys_from_bar_grid(chunk_grid)
-    mask_in = pool_mask_fn is not None and getattr(factor, "dynamic_pool_mode", "factor") != "factor"
-    if not mask_in:
-        return intraday_streaming.reduce_stage1_bar_grid(factor, chunk_grid, pool_mask_fn=pool_mask_fn, per_session=False)
-    from utils.contracts.factor_bridge import mask_bar_grid_out_of_pool
-
-    pm = pool_mask_fn(factor, chunk_grid)
-    dk = intraday_streaming.daily_keys_from_bar_grid(chunk_grid)
-    dp = pool_mask_fn(factor, dk) if (pm is not None and not dk.empty) else None
-    if pm is not None and not pm.any():
-        if dp is not None and not dk.empty:
-            dk = dk.copy()
-            dk.loc[~np.asarray(dp, dtype=bool), "observed"] = False
-        return dk
-    if pm is not None:
-        masked = mask_bar_grid_out_of_pool(chunk_grid, pm)
-        calc = _FrozenFrame.from_dataframe(masked).checkout() if masked is not chunk_grid else chunk_grid
-    else:
-        calc = chunk_grid
-    return intraday_streaming.normalize_stage1_reduced_frame(
-        factor.reduce_intraday_session(calc), chunk_grid, daily_pool_mask=dp, daily_keys=dk,
+    """Run structurally per-session Stage-1 reducer on a read-only chunk, preserving writeable=False."""
+    return intraday_streaming.reduce_stage1_bar_grid(
+        factor,
+        chunk_grid,
+        pool_mask_fn=pool_mask_fn,
+        per_session=True,
+        prepare_slice=lambda sub: _FrozenFrame.from_dataframe(sub).checkout(),
     )
 
 
