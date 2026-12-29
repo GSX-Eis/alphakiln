@@ -221,18 +221,21 @@ def compare_single_factor(
     daily_stats = []
     for date, group in merged.groupby("date"):
         group = group.dropna(subset=["value_cloud", "value_local"])
-        if len(group) < 5:
+        if len(group) < 2:
             continue
 
         cv = group["value_cloud"].to_numpy(dtype=float)
         lv = group["value_local"].to_numpy(dtype=float)
-        abs_diff = np.abs(cv - lv)
 
         # Rank on the stated 1e-6 alignment precision while keeping abs_diff
         # unrounded as a diagnostic indicator.
         spearman, degenerate_mismatch = evaluate_paired_spearman(
             cv, lv, atol=1e-6, round_decimals=6
         )
+        if len(group) < 5 and not degenerate_mismatch:
+            continue
+
+        abs_diff = np.abs(cv - lv)
 
         daily_stats.append(
             {

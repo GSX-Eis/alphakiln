@@ -473,7 +473,9 @@ def test_nere3607_l2_l3_evidence_states_and_unilateral_factors(
         assert res["per_factor"]["eq_const"]["degenerate_mismatch"] is False
         assert res["avg_spearman"] == 1.0
     elif case_id == "r1_p0_1_sparse_equal_constant_passes":
-        assert res["per_factor"]["probe"]["spearman"] == 1.0
+        # NERE-3644 CB-2: partial 2-of-5 coverage stays NO_DATA (non-degenerate), not spearman=1.0.
+        assert res["per_factor"]["probe"]["spearman"] is None
+        assert res["per_factor"]["probe"]["status"] == "NO_DATA"
         assert res["per_factor"]["probe"]["degenerate_mismatch"] is False
 
 
@@ -720,3 +722,251 @@ def test_nere3607_alignment_scripts_direct_import_without_pythonpath(script_name
         timeout=15,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize(
+    "case_id,cloud_rows,local_rows,expected_status,expected_ok,expected_worst_date,expected_degen_count,expected_n_dates",
+    [
+        *[
+            (
+                f"c1_sparse_rel_tol_degenerate_n{n}",
+                [
+                    *[("2026-01-05", f"S{i}", float(i)) for i in range(1, 6)],
+                    *[
+                        ("2026-01-06", f"S{i}", 100.0 if i <= n else float("nan"))
+                        for i in range(1, 6)
+                    ],
+                ],
+                [
+                    *[("2026-01-05", f"S{i}", float(i)) for i in range(1, 6)],
+                    *[
+                        (
+                            "2026-01-06",
+                            f"S{i}",
+                            (100.00005 if i == 1 else 100.0) if i <= n else float("nan"),
+                        )
+                        for i in range(1, 6)
+                    ],
+                ],
+                "FAIL",
+                False,
+                "2026-01-06",
+                1,
+                2,
+            )
+            for n in (2, 4, 5)
+        ],
+        (
+            "c2_sparse_3_stock_const_vs_varying",
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(1, 6)],
+                *[("2026-01-06", f"S{i}", 1.0) for i in range(1, 4)],
+            ],
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(1, 6)],
+                *[("2026-01-06", f"S{i}", float(i)) for i in range(1, 4)],
+            ],
+            "FAIL",
+            False,
+            "2026-01-06",
+            1,
+            2,
+        ),
+        (
+            "cb1_sparse_2_stock_distinct_constants",
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(1, 6)],
+                ("2026-01-06", "S1", 1.0),
+                ("2026-01-06", "S2", 1.0),
+            ],
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(1, 6)],
+                ("2026-01-06", "S1", 2.0),
+                ("2026-01-06", "S2", 2.0),
+            ],
+            "FAIL",
+            False,
+            "2026-01-06",
+            1,
+            2,
+        ),
+        (
+            "cb1_sparse_4_stock_non_degenerate_still_skipped",
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(1, 6)],
+                *[("2026-01-06", f"S{i}", float(i)) for i in range(1, 5)],
+            ],
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(1, 6)],
+                *[("2026-01-06", f"S{i}", float(i)) for i in range(1, 5)],
+            ],
+            "PASS",
+            True,
+            "2026-01-05",
+            0,
+            1,
+        ),
+        (
+            "cb1_sole_sparse_2_stock_non_degenerate_insufficient",
+            [("2026-01-06", "S1", 1.0), ("2026-01-06", "S2", 2.0)],
+            [("2026-01-06", "S1", 1.0), ("2026-01-06", "S2", 2.0)],
+            "INSUFFICIENT_DATA",
+            False,
+            None,
+            0,
+            0,
+        ),
+    ],
+)
+def test_nere3644_cb1_sparse_degenerate_days_diagnosed_and_fail(
+    tmp_path,
+    case_id,
+    cloud_rows,
+    local_rows,
+    expected_status,
+    expected_ok,
+    expected_worst_date,
+    expected_degen_count,
+    expected_n_dates,
+):
+    """NERE-3644 CB-1 (I5): 2-4 pair degenerate mismatch days fail and enter diagnosis; non-degenerate <5 days stay skipped."""
+    from tools.alignment.alignment_cycle import _apply_comparison_verdict
+    from tools.alignment.compare_factors import compare_single_factor, generate_report
+
+    cloud_df = pd.DataFrame(cloud_rows, columns=["date", "code", "value"])
+    local_df = pd.DataFrame(local_rows, columns=["date", "code", "value"])
+    res = compare_single_factor(cloud_df, local_df, "F_cb1")
+
+    assert res["status"] == expected_status, case_id
+    assert len(res["daily_stats"]) == expected_n_dates, case_id
+
+    report_dir = tmp_path / case_id
+    report_path = Path(generate_report([res], str(report_dir)))
+    stage: dict = {}
+    _apply_comparison_verdict(stage, report_dir)
+    assert stage["ok"] is expected_ok, case_id
+
+    if expected_worst_date is None:
+        assert "worst_date_diagnosis" not in res
+        return
+
+    assert res["summary"]["n_dates_degenerate_mismatch"] == expected_degen_count
+    assert res["worst_date_diagnosis"]["date"] == expected_worst_date
+    assert res["worst_date_diagnosis"]["degenerate_mismatch"] is (expected_degen_count > 0)
+    assert stage["worst_date_diagnosis"]["date"] == expected_worst_date
+    assert expected_worst_date in report_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("stage,level", [
+    ("stage2_raw", "L2_raw_factors"),
+    ("stage3_zscore", "L3_preprocessed"),
+])
+@pytest.mark.parametrize(
+    "case_id,jq_vals,local_vals,expected_status,expected_spearman,expected_degen",
+    [
+        (
+            "c3_partial_2_of_5_varying_no_data",
+            dict(zip("ABCDE", [1.0, 2.0, 3.0, 4.0, 5.0])),
+            {"A": 1.0, "B": 2.0},
+            "NO_DATA",
+            None,
+            False,
+        ),
+        (
+            "c3_partial_2_of_5_reverse_no_data",
+            {"A": 1.0, "B": 2.0},
+            dict(zip("ABCDE", [1.0, 2.0, 3.0, 4.0, 5.0])),
+            "NO_DATA",
+            None,
+            False,
+        ),
+        (
+            "c3_partial_2_of_5_constant_no_data",
+            dict.fromkeys("ABCDE", 1.0),
+            {"A": 1.0, "B": 1.0},
+            "NO_DATA",
+            None,
+            False,
+        ),
+        (
+            "c3_one_sided_nan_incomplete_2_of_3_no_data",
+            {"A": 1.0, "B": 2.0, "C": 3.0},
+            {"A": 1.0, "B": 2.0, "C": float("nan")},
+            "NO_DATA",
+            None,
+            False,
+        ),
+        (
+            "c4_full_2_equal_constant_passes",
+            {"A": 1.0, "B": 1.0},
+            {"A": 1.0, "B": 1.0},
+            "PASS",
+            1.0,
+            False,
+        ),
+        (
+            "c4_full_2_equal_varying_passes",
+            {"A": 1.0, "B": 2.0},
+            {"A": 1.0, "B": 2.0},
+            "PASS",
+            1.0,
+            False,
+        ),
+        (
+            "c4_full_2_equal_with_shared_nan_passes",
+            {"A": 1.0, "B": 1.0, "C": float("nan")},
+            {"A": 1.0, "B": 1.0, "C": float("nan")},
+            "PASS",
+            1.0,
+            False,
+        ),
+        (
+            "cb2_partial_2_const_vs_varying_fails",
+            dict.fromkeys("ABCDE", 1.0),
+            {"A": 1.0, "B": 2.0},
+            "FAIL",
+            None,
+            True,
+        ),
+        (
+            "cb2_full_2_distinct_constants_fails",
+            {"A": 1.0, "B": 1.0},
+            {"A": 2.0, "B": 2.0},
+            "FAIL",
+            None,
+            True,
+        ),
+        (
+            "cb2_full_2_varying_mismatch_no_data",
+            {"A": 1.0, "B": 2.0},
+            {"A": 2.0, "B": 1.0},
+            "NO_DATA",
+            None,
+            False,
+        ),
+    ],
+)
+def test_nere3644_cb2_l2_l3_two_pair_coverage_contract(
+    stage,
+    level,
+    case_id,
+    jq_vals,
+    local_vals,
+    expected_status,
+    expected_spearman,
+    expected_degen,
+):
+    """NERE-3644 CB-2 (I5): 2-pair cross-sections PASS only when finite stock sets match and values align within 1e-6."""
+    from tools.alignment.compare_backtest_alignment import compare_all
+
+    day = "2026-01-05"
+    report = compare_all(
+        {day: {stage: {"f": jq_vals}}},
+        {day: {stage: {"f": local_vals}}},
+    )
+    res = report["per_date"][day]["levels"][level]
+    assert report["aggregate"][level]["overall"] == expected_status, case_id
+    assert res["status"] == expected_status, case_id
+    assert res["per_factor"]["f"]["spearman"] == expected_spearman, case_id
+    assert res["per_factor"]["f"]["degenerate_mismatch"] is expected_degen, case_id
+    assert res["degenerate_factors"] == (["f"] if expected_degen else []), case_id
