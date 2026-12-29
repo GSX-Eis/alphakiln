@@ -31,6 +31,7 @@ from data_pipeline.extractors.jq_transport import (
 from data_pipeline.extractors.jq_window_orchestrator import (
     ChunkSpec,
     WindowConfig,
+    is_rate_limited,
     main,
     run_window,
 )
@@ -1155,3 +1156,86 @@ def test_nere3676_r1_p1_2_unix_clash_stub_with_long_temp_root(tmp_path: Path, mo
         assert make_clash_direct_egress_check(f"unix://{sock_path}")().ok is True
         created_dir = sock_path.parent
     assert not created_dir.exists()
+
+
+# ---- NERE-3680 C4/C5: Avoid false-positive "429" substring rate-limit triggers ----
+
+
+@pytest.mark.parametrize(
+    "output_text",
+    [
+        '{"sha256":"a429b"}',
+        '{"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef01234567e42945f0","rows":42912}',
+        '{"rows":429,"status":"ok"}',
+        "http_status=4290",
+    ],
+)
+def test_nere3680_c4_is_rate_limited_ignores_benign_429_substrings(output_text: str) -> None:
+    """NERE-3680 C4: hex SHA-256 or ordinary counts containing '429' never trigger is_rate_limited."""
+    assert is_rate_limited(200, output_text, None) is False
+
+
+@pytest.mark.parametrize(
+    "ok_output",
+    [
+        '{"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef01234567e42945f0","rows":42912}',
+        '{"note":"quota_summary_ok","rows":429}',
+    ],
+)
+def test_nere3680_c4_run_window_ok_200_output_never_misclassified_as_rate_limited(
+    tmp_path: Path, ok_output: str
+) -> None:
+    """NERE-3680 C4: run_res.ok=True and http_status=200 completes chunk without false rate_limited stop."""
+    cfg = _make_config(tmp_path, ("c1",))
+
+    def _ok_run(tr: FakeRemoteTransport, _ext: str, remote_cfg: str, _n: int) -> RemoteRunResult:
+        cid = remote_cfg.removeprefix(cfg.task_prefix).removesuffix(".config.json")
+        pq_b, res_b = _valid_chunk_artifacts(cfg.chunks[0])
+        tr.files[f"{cfg.task_prefix}{cid}.parquet"] = pq_b
+        tr.files[f"{cfg.task_prefix}{cid}.result.json"] = res_b
+        return RemoteRunResult(ok=True, http_status=200, output=ok_output)
+
+    transport = FakeRemoteTransport(run_hook=_ok_run)
+    res = run_window(cfg, transport)
+    assert res.ok is True
+    assert res.stop_reason is None
+    assert res.completed_chunks == ["c1"]
+    assert transport.files == {}
+
+
+@pytest.mark.parametrize(
+    ("case_id", "ok_flag", "http_status", "output", "error"),
+    [
+        ("http_status_429", False, 429, "Too Many Requests", None),
+        ("ok_true_http_429", True, 429, "OK", None),
+        ("http_429_too_many", False, 500, "HTTP 429 Too Many Requests", None),
+        ("http_status_eq_429", False, 500, None, "http_status=429"),
+        ("status_colon_429", False, 500, "status: 429", None),
+        ("client_error_429", False, 500, "429 Client Error: throttled", None),
+        ("http200_rate_limit", False, 200, "API Error: rate limit exceeded", None),
+        ("daily_quota", False, 200, "daily quota exhausted", None),
+        ("cn_xianliu", False, 200, "触发限流保护", None),
+        ("cn_chaoxian", False, 200, "请求超限", None),
+    ],
+)
+def test_nere3680_c5_true_rate_limit_signals_still_stop_with_zero_retries(
+    tmp_path: Path,
+    case_id: str,
+    ok_flag: bool,
+    http_status: int | None,
+    output: str | None,
+    error: str | None,
+) -> None:
+    """NERE-3680 C5: genuine HTTP 429 and rate-limit keyword failures still abort with 0 retries."""
+    assert is_rate_limited(http_status, output, error) is True
+    cfg = _make_config(tmp_path / case_id, ("c1", "c2"))
+
+    def _rl_run(_tr: FakeRemoteTransport, _ext: str, _cfg: str, _n: int) -> RemoteRunResult:
+        return RemoteRunResult(ok=ok_flag, http_status=http_status, output=output or "", error=error)
+
+    transport = FakeRemoteTransport(run_hook=_rl_run)
+    res = run_window(cfg, transport)
+    assert res.ok is False
+    assert res.stop_reason == "rate_limited"
+    assert transport.run_calls == 1
+    assert transport.ops_for_chunk("c2") == []

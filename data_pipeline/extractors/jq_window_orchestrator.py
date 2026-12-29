@@ -22,7 +22,13 @@ from data_pipeline.extractors.jq_transport import (
     EgressCheckFn, EgressCheckResult, RemoteTransport, SubprocessJqTransport, TransportError, make_clash_direct_egress_check,
 )
 
-RATE_LIMIT_KEYWORDS: tuple[str, ...] = ("rate limit", "ratelimit", "too many requests", "quota", "429", "频繁", "上限", "限流", "超限")
+RATE_LIMIT_KEYWORDS: tuple[str, ...] = ("rate limit", "ratelimit", "too many requests", "quota", "频繁", "上限", "限流", "超限")
+_HTTP_429_RE = re.compile(
+    r"(?:\b(?:http(?:/\d(?:\.\d)?)?(?:[_\s]?status)?|status(?:[_\s]?code)?)[\"']?\s*[:=\s]\s*429\b"
+    r"|\b429\s+(?:too many requests|client error)\b"
+    r"|\btoo many requests\b[^\n]{0,40}\b429\b)",
+    re.IGNORECASE,
+)
 DEFAULT_MAX_REMOTE_FILES = 4
 DEFAULT_MAX_CONSECUTIVE_FAILURES = 2
 _SAFE_TOKEN_RE, _HEX64_RE = re.compile(r"^[A-Za-z0-9._-]+$"), re.compile(r"^[0-9a-f]{64}$")
@@ -101,7 +107,8 @@ def _sha256_file(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 def is_rate_limited(http_status: int | None, output: str | None, error: str | None = None) -> bool:
-    return http_status == 429 or any(k in f"{output or ''}\n{error or ''}".lower() for k in RATE_LIMIT_KEYWORDS)
+    combined = f"{output or ''}\n{error or ''}"
+    return http_status == 429 or bool(_HTTP_429_RE.search(combined)) or any(k in combined.lower() for k in RATE_LIMIT_KEYWORDS)
 
 def verify_local_chunk(parquet_path: Path, result_path: Path, chunk: ChunkSpec, *, default_expected_columns: tuple[str, ...] = ()) -> tuple[dict[str, Any], int]:
     """Validate local Parquet and ``.result.json`` integrity before atomic commit or remote delete."""
@@ -347,7 +354,7 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
                     if not resuming_remote:
                         transport.upload_bytes(cfg_remote, chunk.canonical_config_bytes())
                         run_res = transport.run_extractor(config.remote_extractor, cfg_remote, notebook_name=config.rolling_notebook)
-                        if is_rate_limited(run_res.http_status, run_res.output, run_res.error) or not run_res.ok:
+                        if not run_res.ok or run_res.http_status == 429:
                             raise TransportError(run_res.error or run_res.output or "remote extractor failed", http_status=run_res.http_status, output=run_res.output)
                     transport.download_file(pq_remote, staged_pq)
                     transport.download_file(res_remote, staged_res)
