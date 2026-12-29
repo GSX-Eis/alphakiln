@@ -572,9 +572,9 @@ def test_persisted_bar_identity_tracks_extracted_rolling_source(tmp_path: Path) 
     _build_derived_factor_db(database, with_build=False)
     root = Path(__file__).resolve().parents[1]
     export = tmp_path / "export"
+    for pkg in ("utils", "config", "slots", "data_pipeline", "factors"):
+        shutil.copytree(root / pkg, export / pkg, ignore=shutil.ignore_patterns("__pycache__"))
     utils = export / "utils"
-    shutil.copytree(root / "utils", utils, ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(root / "config", export / "config")
 
     command = """
 import json
@@ -625,6 +625,88 @@ print(json.dumps([receipt.factor_identity_hash, written["factor_value"].dropna()
     assert original_value == pytest.approx(101.5)
     assert edited_value == pytest.approx(original_value * 2)
     assert original_hash != edited_hash
+
+
+def test_market_factor_source_hashes_cover_extracted_slot_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3618 (CB-3): persisted identity source hashes cover all extracted utils/slots helpers."""
+    import hashlib
+    import inspect
+
+    from utils.factor_core.cache import READER_SOURCE_DEPENDENCIES
+    from utils.market_factor.bridge import _factor_source_hashes
+
+    extracted_helpers = (
+        "slots/batch_bar_context.py",
+        "slots/causal_scope.py",
+        "slots/frame_helpers.py",
+        "slots/intraday_clock.py",
+        "slots/intraday_protocol.py",
+    )
+    utils_root = Path(__file__).resolve().parents[1] / "utils"
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-01-06", rth_reference_calendar="XSHG")
+    factor = _MinuteMeanFactor(
+        None, "minute_mean", "2026-01-05", "2026-01-05",
+        stock_pool=["000001.XSHE"], data_frequency="5min", analysis_mode="time_series",
+        session_calendar=cal,
+    )
+
+    real_hashes = _factor_source_hashes(factor)
+    for rel_path in extracted_helpers:
+        expected_sha = hashlib.sha256((utils_root / rel_path).read_bytes()).hexdigest()
+        assert expected_sha in real_hashes, f"Missing source hash for utils/{rel_path}"
+
+    core_files = [
+        p.relative_to(utils_root).as_posix()
+        for p in sorted((utils_root / "factor_core").glob("*.py"))
+    ]
+    copied_utils = tmp_path / "utils"
+    for name in ("factor_base.py", *core_files, *READER_SOURCE_DEPENDENCIES):
+        target = copied_utils / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((utils_root / name).read_bytes())
+    copied_facade = copied_utils / "factor_base.py"
+
+    original_getsourcefile = inspect.getsourcefile
+    monkeypatch.setattr(
+        inspect,
+        "getsourcefile",
+        lambda obj: str(copied_facade) if obj is FactorBase else original_getsourcefile(obj),
+    )
+
+    def _identity_for_current_sources() -> tuple[list[str], str]:
+        src_hashes = _factor_source_hashes(factor)
+        fhash, _ = compute_factor_identity_hash(
+            factor_id="slot_closure_probe",
+            factor_class="tests._MinuteMeanFactor",
+            source_sha256=src_hashes,
+            params={"window": 3},
+            frequency="5min",
+            session_view="ETH",
+            analysis_mode="time_series",
+            bucket_strategy="segment_anchored",
+            calendar_hash=cal.calendar_hash,
+            source_build_id="build-cb3",
+            code_version="cv-cb3",
+        )
+        return src_hashes, fhash
+
+    base_hashes, base_identity = _identity_for_current_sources()
+    for rel_path in extracted_helpers:
+        target = copied_utils / rel_path
+        original_bytes = target.read_bytes()
+        assert hashlib.sha256(original_bytes).hexdigest() in base_hashes
+        target.write_bytes(original_bytes + b"\n# NERE-3618 closure mutation\n")
+        try:
+            mutated_hashes, mutated_identity = _identity_for_current_sources()
+            assert mutated_hashes != base_hashes, f"Source hash list unchanged after mutating {rel_path}"
+            assert mutated_identity != base_identity, f"Identity hash unchanged after mutating {rel_path}"
+        finally:
+            target.write_bytes(original_bytes)
+        restored_hashes, restored_identity = _identity_for_current_sources()
+        assert restored_hashes == base_hashes
+        assert restored_identity == base_identity
 
 
 def test_multiprocess_concurrent_write_lock_and_immediate_read(tmp_path: Path) -> None:

@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 def _factor_source_hashes(factor: FactorBase) -> list[str]:
     from utils.contracts.factor_bridge import session_grid
     from utils.factor_base import FactorBase
-    from utils.factor_core.cache import factor_core_source_hashes
+    from utils.factor_core.cache import factor_core_source_hashes, reader_source_hashes
 
     implementations = [cls for cls in type(factor).__mro__ if cls is not object]
     implementations.append(session_grid)
@@ -54,6 +54,7 @@ def _factor_source_hashes(factor: FactorBase) -> list[str]:
         hashes.append(hashlib.sha256(path.read_bytes()).hexdigest())
         if impl is FactorBase:
             hashes.extend(factor_core_source_hashes(path))
+            hashes.extend(reader_source_hashes(path))
     try:
         cls_source = inspect.getsource(type(factor))
         hashes.append(hashlib.sha256(cls_source.encode("utf-8")).hexdigest())
