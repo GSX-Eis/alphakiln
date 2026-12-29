@@ -1875,7 +1875,7 @@ def test_nere3566_c5_stream_2_readonly_isolation_and_dynamic_pool_modes(
         res = batch_materialize_bar_factors([attacker, victim], batch_size=10)
 
         assert res.stats["misses"] == 4 and res.stats["hits"] == 4 and res.stats["evictions"] == 0
-        assert len(victim.seen_poison) == 7
+        assert len(victim.seen_poison) == 4
         assert not any(victim.seen_poison)
         assert not any(victim.seen_injected)
         assert victim.seen_close_sums == ref.seen_close_sums
@@ -1891,6 +1891,17 @@ def test_nere3566_c5_stream_2_readonly_isolation_and_dynamic_pool_modes(
     }
     dp_common = dict(**common, use_dynamic_pool=True, stock_pools_by_period=pools)
     dp_common["window_days"] = 3
+
+    writeable_by_mode: dict[str, list[bool]] = {"factor": [], "raw": []}
+
+    class _WriteableProbeFactor(_SharedTwoStage5MinFactor):
+        def _get_cache_inputs(self) -> dict[str, object]:
+            return super()._get_cache_inputs()
+
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            writeable_by_mode[self.dynamic_pool_mode].append(bool(bar_chunk["close"].to_numpy(copy=False).flags.writeable))
+            return super().reduce_intraday_session(bar_chunk)
+
     solo_factor = _unlock_intraday_streaming_for_test(
         _SharedTwoStage5MinFactor(None, "solo_dp_factor", win_start, win_end, dynamic_pool_mode="factor", **dp_common)
     )
@@ -1904,13 +1915,15 @@ def test_nere3566_c5_stream_2_readonly_isolation_and_dynamic_pool_modes(
     assert not np.isclose(exp_factor.loc[reentry_idx[0], "000002.XSHE"], exp_raw.loc[reentry_idx[0], "000002.XSHE"], equal_nan=True)
 
     batch_factor = _unlock_intraday_streaming_for_test(
-        _SharedTwoStage5MinFactor(None, "batch_dp_factor", win_start, win_end, dynamic_pool_mode="factor", **dp_common)
+        _WriteableProbeFactor(None, "batch_dp_factor", win_start, win_end, dynamic_pool_mode="factor", **dp_common)
     )
     batch_raw = _unlock_intraday_streaming_for_test(
-        _SharedTwoStage5MinFactor(None, "batch_dp_raw", win_start, win_end, dynamic_pool_mode="raw", **dp_common)
+        _WriteableProbeFactor(None, "batch_dp_raw", win_start, win_end, dynamic_pool_mode="raw", **dp_common)
     )
     res = batch_materialize_bar_factors([batch_factor, batch_raw], batch_size=10)
     assert res.stats["misses"] == 4 and res.stats["hits"] == 4 and res.stats["evictions"] == 0 and res.stats["bypasses"] == 0
+    assert writeable_by_mode["factor"] == [False, False, False, False]
+    assert writeable_by_mode["raw"] == [False, False, False, False]
     _assert_panels_and_fingerprint_equal(res.results[0], exp_factor)
     _assert_panels_and_fingerprint_equal(res.results[1], exp_raw)
 
@@ -2151,7 +2164,7 @@ def test_nere3566_r1_p1_2_two_stage_releases_intraday_buffers(_cn_eq_batch_share
         for cls in (Lifetime, _SharedTwoStage5MinFactor)
     ]
     batch_materialize_bar_factors(factors)
-    assert len(refs) == 7 and all(ref() is None for ref in refs)
+    assert len(refs) == 4 and all(ref() is None for ref in refs)
 
 
 def test_nere3566_r1_p1_3_hourly_two_stage_keeps_solo_dispatch(tmp_path: Path) -> None:

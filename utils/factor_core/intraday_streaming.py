@@ -38,13 +38,18 @@ class TwoStageIntradayFactor(Protocol):
 def daily_keys_from_bar_grid(chunk_grid: pd.DataFrame) -> pd.DataFrame:
     if chunk_grid.empty:
         return pd.DataFrame({"timestamp_utc": pd.DatetimeIndex([], tz="UTC"), "instrument_id": pd.Series(dtype=object), "session_id": pd.Series(dtype=object), "observed": pd.Series(dtype=bool)})
-    daily = chunk_grid[["timestamp_utc", "instrument_id", "session_id", "observed"]].sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").groupby(["instrument_id", "session_id"], sort=False, as_index=False).last().sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True)
+    saved = chunk_grid.attrs
+    chunk_grid.attrs = {}
+    try:
+        daily = chunk_grid[["timestamp_utc", "instrument_id", "session_id", "observed"]].sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").groupby(["instrument_id", "session_id"], sort=False, as_index=False).last().sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True)
+    finally:
+        chunk_grid.attrs = saved
     daily["observed"], daily.attrs = daily["observed"].astype(bool), {}
     return daily
 
-def normalize_stage1_reduced_frame(reduced: Any, chunk_grid: pd.DataFrame, *, daily_pool_mask: np.ndarray | None = None) -> pd.DataFrame:
+def normalize_stage1_reduced_frame(reduced: Any, chunk_grid: pd.DataFrame, *, daily_pool_mask: np.ndarray | None = None, daily_keys: pd.DataFrame | None = None) -> pd.DataFrame:
     if not isinstance(reduced, pd.DataFrame): raise TypeError(f"reduce_intraday_session must return a DataFrame, got {type(reduced).__name__}")
-    daily_keys = daily_keys_from_bar_grid(chunk_grid)
+    daily_keys = daily_keys_from_bar_grid(chunk_grid) if daily_keys is None else daily_keys
     if daily_keys.empty: return daily_keys
     if not set(_SESSION_KEYS).issubset(reduced.columns): raise ValueError("reduce_intraday_session output must contain 'session_id' and 'instrument_id' columns")
     work = reduced.copy(deep=False); work.attrs = {}; work["session_id"] = work["session_id"].astype(str)
@@ -109,15 +114,20 @@ def reduce_stage1_bar_grid(factor: Any, bar_grid: pd.DataFrame, *, pool_mask_fn:
     if bar_grid.empty: return daily_keys_from_bar_grid(bar_grid)
     mask_in = pool_mask_fn is not None and getattr(factor, "dynamic_pool_mode", "factor") != "factor"
     def _one(sub: pd.DataFrame) -> pd.DataFrame:
-        pm = pool_mask_fn(factor, sub) if pool_mask_fn is not None else None
+        pm = pool_mask_fn(factor, sub) if mask_in else None
         calc, dk = (mask_bar_grid_out_of_pool(sub, pm) if (mask_in and pm is not None) else sub), daily_keys_from_bar_grid(sub)
         dp = pool_mask_fn(factor, dk) if (mask_in and not dk.empty) else None
         if calc.empty or (mask_in and pm is not None and not pm.any()):
             if dp is not None and not dk.empty: dk = dk.copy(); dk.loc[~np.asarray(dp, dtype=bool), "observed"] = False
             return dk
-        return normalize_stage1_reduced_frame(factor.reduce_intraday_session(calc), sub, daily_pool_mask=dp)
+        return normalize_stage1_reduced_frame(factor.reduce_intraday_session(calc), sub, daily_pool_mask=dp, daily_keys=dk)
     if not per_session: return _one(bar_grid)
-    return pd.concat([_one(bar_grid.iloc[pos]) for _, pos in bar_grid.groupby("session_id", sort=False).indices.items()], ignore_index=True)
+    saved_attrs = bar_grid.attrs
+    bar_grid.attrs = {}
+    try:
+        return pd.concat([_one(bar_grid.iloc[pos]) for _, pos in bar_grid.groupby("session_id", sort=False).indices.items()], ignore_index=True)
+    finally:
+        bar_grid.attrs = saved_attrs
 
 def eval_stage2_daily_panel(factor: Any, daily_in: pd.DataFrame, *, pool_mask_fn: Callable | None = None, return_unfiltered: bool = False) -> Any:
     if daily_in.empty:
@@ -235,7 +245,7 @@ def run_intraday_two_stage_bar_slot(self, clock: pd.DataFrame | IntradaySessionS
     base_meta = {"intraday_streaming_mode": "two_stage", "chunk_sessions": chunk_sessions}
     if targets.empty: return _finalize_stream(self, targets, None, declared=declared, meta=base_meta, remember=remember, remember_market_bars=remember_market_bars)
     daily_parts: list[pd.DataFrame] = []
-    _, sha, n_chunks = _run_window_stream(self, _chunk_windows(clock, targets, chunk_sessions, 0), read_slot_bars=read_slot_bars, remember_market_bars=remember_market_bars, remember=remember, on_window=lambda cg, _ct: daily_parts.append(reduce_stage1_bar_grid(self, cg, pool_mask_fn=pfn, per_session=True)))
+    _, sha, n_chunks = _run_window_stream(self, _chunk_windows(clock, targets, chunk_sessions, 0), read_slot_bars=read_slot_bars, remember_market_bars=remember_market_bars, remember=remember, on_window=lambda cg, _ct: daily_parts.append(reduce_stage1_bar_grid(self, cg, pool_mask_fn=pfn, per_session=False)))
     daily_panel = pd.concat(daily_parts, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True) if daily_parts else daily_keys_from_bar_grid(pd.DataFrame())
     daily_panel.attrs = {}; self.last_raw_data = daily_panel
     return _finalize_stream(self, targets, eval_stage2_daily_panel(self, daily_panel, pool_mask_fn=pfn), declared=declared, meta={**base_meta, "chunk_count": n_chunks}, input_sha256=sha)

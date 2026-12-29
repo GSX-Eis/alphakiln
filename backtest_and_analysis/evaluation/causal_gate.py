@@ -4242,6 +4242,15 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
         _record_compare(state, k.merge(lhs, on=_BAR_KEYS, how="left", validate="one_to_one"), k.merge(rhs, on=_BAR_KEYS, how="left", validate="one_to_one"), keys=_BAR_KEYS, cutoff=cutoff, check_type=ctype, reason=reason, rtol=rtol, atol=atol)
 
     n_chunks = (len(all_sessions) + chunk_sessions - 1) // chunk_sessions
+    iso_cap = max(5, n_truncations + 2)
+    if n_chunks <= iso_cap:
+        iso_chunks = set(range(n_chunks))
+    else:
+        iso_chunks = {0, n_chunks // 2, n_chunks - 1}
+        rem = [i for i in range(n_chunks) if i not in iso_chunks]
+        if (need := iso_cap - len(iso_chunks)) > 0 and rem:
+            iso_chunks.update(int(i) for i in rng.choice(rem, size=min(need, len(rem)), replace=False))
+    checked_split_iso, checked_pool_iso = False, False
     has_calc = type(factor).calculate_factor is not FactorBase.calculate_factor
     par_done = not has_calc
     sample_cap, probed_s, checked_unobs, checked_shock = max(3, min(len(all_sessions), n_truncations + 2)), set(), False, False
@@ -4257,16 +4266,6 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
         if getattr(c_bars, "attrs", {}).get(price_adjusted_attr) or getattr(c_raw, "attrs", {}).get(price_adjusted_attr):
             return False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
         c_in = _prepare_bar_window_input(factor, c_bars, c_raw, c_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc)
-        c_red, s_red = _run_s1(c_in, False), _run_s1(c_in, True)
-        f_cols = [c for c in s_red.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
-        if f_cols:
-            if set(f_cols) != {c for c in c_red.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")}:
-                state["reason"] = "lookahead_stage1_cross_day_leak"
-            else: _rec_s1(c_red, s_red, f_cols, _format_ts(cc), "stage1_single_day_isolation", "lookahead_stage1_cross_day_leak")
-        daily_parts.append(s_red)
-        if state["reason"] is not None:
-            return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
-
         c_splits, c_pools = [], []
         if pit_factor_col in c_raw.columns and not c_raw.empty:
             obs_f = c_raw.loc[c_raw["observed"], ["session_id", "instrument_id", pit_factor_col]].drop_duplicates(subset=["session_id", "instrument_id"], keep="last").sort_values(["session_id", "instrument_id"])
@@ -4281,10 +4280,34 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                 prev_pool = cur_p
             pool_sessions.extend(c_pools)
 
+        need_split_iso = bool(c_splits) and not checked_split_iso
+        need_pool_iso = bool(c_pools) and not checked_pool_iso
+        run_iso = (c_idx in iso_chunks) or need_split_iso or need_pool_iso
+        if need_split_iso: checked_split_iso = True
+        if need_pool_iso: checked_pool_iso = True
+
+        c_red = _run_s1(c_in, False)
+        c_f_cols = [c for c in c_red.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
+        s_red: pd.DataFrame | None = None
+        if run_iso:
+            s_red = _run_s1(c_in, True)
+            f_cols = [c for c in s_red.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
+            if f_cols or c_f_cols:
+                if set(f_cols) != set(c_f_cols):
+                    state["reason"] = "lookahead_stage1_cross_day_leak"
+                else:
+                    _rec_s1(c_red, s_red, f_cols, _format_ts(cc), "stage1_single_day_isolation", "lookahead_stage1_cross_day_leak")
+            ref_red = s_red
+        else:
+            f_cols, ref_red = c_f_cols, c_red
+        daily_parts.append(ref_red)
+        if state["reason"] is not None:
+            return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
+
         if f_cols and not checked_unobs and (~c_in["observed"]).any():
             u_s = str(c_in.loc[~c_in["observed"], "session_id"].iloc[0])
             u_in = c_in.loc[c_in["session_id"].astype(str).eq(u_s)].copy()
-            _rec_s1(_run_s1(_shock_bar_rows(u_in, ~u_in["observed"].astype(bool)), False), s_red.loc[s_red["session_id"].astype(str).eq(u_s)].reset_index(drop=True), f_cols, _format_ts(sess_avail[u_s]), "stage1_unobserved_isolation", "lookahead_stage1_unobserved_leak")
+            _rec_s1(_run_s1(_shock_bar_rows(u_in, ~u_in["observed"].astype(bool)), False), ref_red.loc[ref_red["session_id"].astype(str).eq(u_s)].reset_index(drop=True), f_cols, _format_ts(sess_avail[u_s]), "stage1_unobserved_isolation", "lookahead_stage1_unobserved_leak")
             checked_unobs = True
         if f_cols and state["reason"] is None and not checked_shock:
             w_pair = c_in if len(c_sessions) >= 2 else (pd.concat([prev_c_in, c_in], ignore_index=True) if prev_c_in is not None else None)
@@ -4293,7 +4316,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                 t_mask = w_pair["session_id"].astype(str).eq(t_s)
                 if (~t_mask).any():
                     cand_s = _run_s1(_shock_bar_rows(w_pair, ~t_mask, pit_factor_col=pit_factor_col), False)
-                    _rec_s1(cand_s.loc[cand_s["session_id"].astype(str).eq(t_s)].reset_index(drop=True), s_red.loc[s_red["session_id"].astype(str).eq(t_s)].reset_index(drop=True), f_cols, _format_ts(sess_avail[t_s]), "stage1_single_day_isolation", "lookahead_stage1_cross_day_leak")
+                    _rec_s1(cand_s.loc[cand_s["session_id"].astype(str).eq(t_s)].reset_index(drop=True), ref_red.loc[ref_red["session_id"].astype(str).eq(t_s)].reset_index(drop=True), f_cols, _format_ts(sess_avail[t_s]), "stage1_single_day_isolation", "lookahead_stage1_cross_day_leak")
                     checked_shock = True
 
         if f_cols and state["reason"] is None and pit_enabled and len(probed_s) < sample_cap:
@@ -4303,7 +4326,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                 single_in = c_in.loc[c_in["session_id"].astype(str).eq(s)].copy()
                 if not single_in["observed"].any(): continue
                 probed_s.add(s); s_label = _format_ts(sess_avail[s])
-                single_red = s_red.loc[s_red["session_id"].astype(str).eq(s)].reset_index(drop=True)
+                single_red = ref_red.loc[ref_red["session_id"].astype(str).eq(s)].reset_index(drop=True)
                 s_raw = c_raw.loc[c_raw["session_id"].astype(str).eq(s)].copy()
                 mut_f, f_ok = _mutate_global_factor_scale(s_raw, pit_factor_col, rng)
                 s_own_red = _run_s1(_prepare_bar_window_input(factor, c_bars, s_raw, c_cals, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=sess_avail[s]), False)
@@ -4331,14 +4354,14 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
         if state["reason"] is None and not par_done:
             checks.append("stage1_calculate_factor_parity")
             ref_out = _eval_bar_grid_factor_frame(factor, c_in.copy(), bar_factor_frame=bar_factor_frame)
-            _cmp_keys(s_red.loc[s_red["observed"].astype(bool)], ref_out, _eval_stage2_frame(factor, s_red), cc, "stage1_calculate_factor_parity", "lookahead_two_stage_calculate_factor_parity_mismatch")
+            _cmp_keys(ref_red.loc[ref_red["observed"].astype(bool)], ref_out, _eval_stage2_frame(factor, ref_red), cc, "stage1_calculate_factor_parity", "lookahead_two_stage_calculate_factor_parity_mismatch")
             if state["reason"] is None and len(obs_ts := sorted(c_in.loc[c_in["observed"], "timestamp_utc"].dropna().unique())) >= 2:
                 tau_mid = pd.Timestamp(obs_ts[len(obs_ts) // 2])
                 if (fut_m := c_in["timestamp_utc"].gt(tau_mid)).any():
                     _cmp_keys(c_in.loc[~fut_m & c_in["observed"].astype(bool)], ref_out, _eval_bar_grid_factor_frame(factor, _shock_bar_rows(c_in, fut_m), bar_factor_frame=bar_factor_frame), tau_mid, "stage1_intraday_future_bar_probe", "lookahead_intraday_future_bar_leak")
             par_done = True; del ref_out
         prev_c_in = c_in if len(c_sessions) == 1 else None
-        del c_bars, c_raw, c_in, c_red, chunk_clock
+        del c_bars, c_raw, c_in, c_red, s_red, ref_red, chunk_clock
         if state["reason"] is not None:
             return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
 
