@@ -739,19 +739,41 @@ def _parse_backtest_series(root: Path, run_dir: Path) -> tuple[list[str], pd.Dat
         raise ValueError(f"Missing returns/equity columns in {src.name}")
     bm: list[float | None] | None = None
     if brc is not None and np.any(np.isfinite(bm_r := pd.to_numeric(df[brc], errors="coerce").to_numpy(dtype=np.float64))):
-        if (gap := next((i for i, v in enumerate(bm_r) if not np.isfinite(v)), len(bm_r))) > 0:
-            bm_cum = np.cumprod(1.0 + bm_r[:gap])
-            if rc is None:
-                bm_anchor = float(bm_cum[0])
-                if math.isfinite(bm_anchor) and bm_anchor > 1e-12:
-                    scaled = [float(v / bm_anchor) if math.isfinite(float(v / bm_anchor)) else None for v in bm_cum]
-                    bm = scaled + [None] * (len(bm_r) - gap)
-                    norm_basis = "observed_common_anchor; strategy NAV and benchmark returns aligned to 1 at first common observation (pre-anchor benchmark return excluded from display)"
+        anchor = next((i for i, v in enumerate(bm_r) if np.isfinite(v)), None)
+        if anchor is not None:
+            rel_gap = next((i for i, v in enumerate(bm_r[anchor:]) if not np.isfinite(v)), len(bm_r) - anchor)
+            bm_cum = np.cumprod(1.0 + bm_r[anchor : anchor + rel_gap])
+            tail_none: list[float | None] = [None] * (len(bm_r) - anchor - rel_gap)
+            if anchor == 0:
+                if rc is None:
+                    bm_anchor = float(bm_cum[0])
+                    if math.isfinite(bm_anchor) and bm_anchor > 1e-12:
+                        scaled = [float(v / bm_anchor) if math.isfinite(float(v / bm_anchor)) else None for v in bm_cum]
+                        bm = scaled + tail_none
+                        norm_basis = "observed_common_anchor; strategy NAV and benchmark returns aligned to 1 at first common observation (pre-anchor benchmark return excluded from display)"
+                    else:
+                        norm_basis = f"{norm_basis}; benchmark omitted because benchmark return anchor is non-positive"
                 else:
-                    norm_basis = f"{norm_basis}; benchmark omitted because benchmark return anchor is non-positive"
+                    bm = [float(v) for v in bm_cum] + tail_none
+                    norm_basis = "unit_initial_capital; strategy and benchmark returns compounded from pre-bar capital = 1"
             else:
-                bm = [float(v) for v in bm_cum] + [None] * (len(bm_r) - gap)
-                norm_basis = "unit_initial_capital; strategy and benchmark returns compounded from pre-bar capital = 1"
+                anchor_eq = float(eq[anchor])
+                if not (math.isfinite(anchor_eq) and anchor_eq > 1e-12):
+                    norm_basis = f"{norm_basis}; benchmark omitted because strategy equity at first valid benchmark bar is non-positive"
+                else:
+                    bm_anchor = float(bm_cum[0])
+                    if math.isfinite(bm_anchor) and bm_anchor > 1e-12:
+                        scaled = [
+                            val if math.isfinite(val := float(anchor_eq * (v / bm_anchor))) else None
+                            for v in bm_cum
+                        ]
+                        bm = ([None] * anchor + scaled + tail_none) if any(v is not None for v in scaled) else None
+                        norm_basis = (
+                            "late_benchmark_aligned_at_first_observation; historical strategy equity prefix preserved and "
+                            "benchmark returns aligned to strategy equity at first valid benchmark bar (pre-anchor benchmark return excluded from display)"
+                        )
+                    else:
+                        norm_basis = f"{norm_basis}; benchmark omitted because benchmark return anchor is non-positive"
     elif bec is not None and np.any(np.isfinite(bm_eq := pd.to_numeric(df[bec], errors="coerce").to_numpy(dtype=np.float64))):
         anchor = next((i for i, v in enumerate(bm_eq) if np.isfinite(v) and v > 0.0), None)
         if anchor is not None:
