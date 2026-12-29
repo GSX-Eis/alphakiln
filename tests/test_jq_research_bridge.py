@@ -277,6 +277,57 @@ def test_run_drains_iopub_until_done_even_after_early_error() -> None:
     assert fake.poll_replies == [] and reply["kernel_cleaned"] is True
 
 
+def test_run_preserves_observed_429_at_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: clock[0])
+    fake = FakeAgentBrowser(run_reply={
+        "done": False, "ok": False, "http_status": None,
+        "output": "HTTPError: 429 Too Many Requests\n",
+        "error": "RuntimeError: boom",
+    })
+    reply = bridge.op_run(
+        bridge.BrowserClient(command_runner=fake), "ext.py", "cfg.json",
+        run_timeout_s=10.0, poll_interval_s=8.0,
+        sleep_fn=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+    )
+    assert reply["ok"] is False and reply["http_status"] == 429
+    assert "429 Too Many Requests" in reply["output"]
+    assert reply["kernel_cleaned"] is True
+
+
+def test_run_preserves_observed_429_on_subsequent_poll_timeout_and_error_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    class TimeoutAfter429(FakeAgentBrowser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._polls = 0
+
+        def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if "win.__akBridgeRuns&&win.__akBridgeRuns[" in cmd[-1]:
+                self._polls += 1
+                if self._polls == 1:
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        json.dumps({"done": False, "ok": False, "http_status": None, "output": "HTTPError: 429 Too Many Requests\n", "error": None}),
+                        "",
+                    )
+                raise subprocess.TimeoutExpired(cmd, 10)
+            return super().__call__(cmd, **kwargs)
+
+    rc, reply = _run_bridge_cli(["--op", "run", "--remote-extractor", "ext.py", "--remote-config", "cfg.json"], TimeoutAfter429())
+    assert rc == 1 and reply["ok"] is False and reply["http_status"] == 429
+    assert "429 Too Many Requests" in reply["output"] and reply["kernel_cleaned"] is True
+
+    clock = [0.0]
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: clock[0])
+    fake_err_only = FakeAgentBrowser(run_reply={"done": False, "ok": False, "http_status": None, "output": "", "error": "HTTPError: 429 Too Many Requests"})
+    reply_err = bridge.op_run(
+        bridge.BrowserClient(command_runner=fake_err_only), "ext.py", "cfg.json",
+        run_timeout_s=10.0, poll_interval_s=8.0,
+        sleep_fn=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+    )
+    assert reply_err["ok"] is False and reply_err["http_status"] == 429 and reply_err["kernel_cleaned"] is True
+
+
 # ---- R1 P0-1, P0-2, P0-3 & R2 P0-3: SystemExit(0), Base64 wrapping, unified timeout + cleanup reserve ----
 
 

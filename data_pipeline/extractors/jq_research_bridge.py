@@ -269,6 +269,8 @@ def op_run(client: BrowserClient, remote_extractor: str, remote_config: str, *, 
     uploaded_nb = False
     kernel_cleaned = notebook_cleaned = None
     cleanup_errors: list[str] = []
+    last_output: str = ""
+    observed_429: bool = False
 
     try:
         url_ok, current_url = client.get_url(timeout_s=_budget())
@@ -327,18 +329,22 @@ def op_run(client: BrowserClient, remote_extractor: str, remote_config: str, *, 
                 f"const m=win.__akBridgeRuns&&win.__akBridgeRuns[{json.dumps(run_id)}];if(!m)return JSON.stringify({{done:true,ok:false,http_status:null,output:'',error:'run_state_missing'}});"
                 f"const out={{done:Boolean(m.done),ok:Boolean(m.ok),http_status:m.http_status??null,output:(m.output||[]).join(''),error:m.error||null}};if(m.done)delete win.__akBridgeRuns[{json.dumps(run_id)}];return JSON.stringify(out);"
             ), timeout_s=_budget())
+            if poll_res.get("output"):
+                last_output = str(poll_res["output"])
+            if poll_res.get("http_status") == 429 or _HTTP_429_RE.search(f"{last_output}\n{poll_res.get('error') or ''}"):
+                observed_429 = True
             primary = poll_res
             if poll_res.get("done") or "done" not in poll_res or poll_res.get("http_status") == 429:
                 break
             sleep_s = min(float(poll_interval_s), max(0.0, exec_deadline - time.monotonic()))
             if sleep_s <= 0.0:
-                primary = _err("run_timeout", output=str(poll_res.get("output") or ""))
+                primary = _err("run_timeout", output=last_output)
                 break
             sleep_fn(sleep_s)
     except _RunAbort as aborted:
-        primary = aborted.payload
+        primary = {**aborted.payload, "output": aborted.payload.get("output") or last_output}
     except _BRIDGE_ERRORS as exc:
-        primary = _err(str(exc))
+        primary = _err(str(exc), output=last_output)
     finally:
         def _run_cleanup(fn: Callable[[float], dict[str, Any]], label: str) -> bool:
             try:
@@ -355,9 +361,9 @@ def op_run(client: BrowserClient, remote_extractor: str, remote_config: str, *, 
         if base_url is not None and uploaded_nb and nb_name:
             notebook_cleaned = _run_cleanup(lambda t: _delete_content(client, base_url, nb_name, allow_404=True, timeout_s=t), "notebook_cleanup")
 
-    output_txt, error_txt, http_status = str(primary.get("output") or ""), str(primary.get("error") or "").strip() or None, primary.get("http_status")
-    ok = bool(primary.get("ok")) and error_txt is None and http_status != 429
-    if http_status == 429 or _HTTP_429_RE.search(f"{output_txt}\n{error_txt or ''}"):
+    output_txt, error_txt, http_status = str(primary.get("output") or last_output), str(primary.get("error") or "").strip() or None, primary.get("http_status")
+    ok = bool(primary.get("ok")) and error_txt is None and http_status != 429 and not observed_429
+    if observed_429 or http_status == 429 or _HTTP_429_RE.search(f"{output_txt}\n{error_txt or ''}"):
         http_status, ok, error_txt = 429, False, (error_txt or "http_429_rate_limited")
     if ok and cleanup_errors:
         ok, error_txt = False, cleanup_errors[0]
