@@ -92,11 +92,11 @@ def _is_numpy_numeric_frame(frame: pd.DataFrame) -> bool:
     return all(isinstance(dt, np.dtype) and dt.kind in ("f", "i", "u", "b") for dt in frame.dtypes)
 
 
-def _session_or_bar_index(frame: pd.DataFrame) -> pd.DatetimeIndex:
-    if "session_id" in frame.columns and frame["session_id"].notna().all():
-        # Preserve daily date alignment when bars are uniquely identified by session.
-        if not frame["session_id"].duplicated().any():
-            return pd.DatetimeIndex(pd.to_datetime(frame["session_id"]))
+def _session_or_bar_index(
+    frame: pd.DataFrame, *, daily_session: bool = True
+) -> pd.DatetimeIndex:
+    if daily_session and "session_id" in frame.columns and frame["session_id"].notna().all():
+        return pd.DatetimeIndex(pd.to_datetime(frame["session_id"])).normalize()
     return pd.DatetimeIndex(pd.to_datetime(frame["timestamp_utc"], utc=True))
 
 
@@ -2419,7 +2419,9 @@ class SlotDataProvider:
                 valid = valid & (bars["paused"].isna() | (bars["paused"] == 0))
             if not bool(valid.any()):
                 return None
-            bar_idx = _session_or_bar_index(bars)
+            bar_idx = _session_or_bar_index(
+                bars, daily_session=(self._freq_obj.kind == "session")
+            )
             hit = (close_num <= low_limit_num * 1.0001).astype(float).where(valid, np.nan)
             grouped = hit.groupby(bar_idx).mean()
             return grouped.sort_index()
@@ -2454,7 +2456,9 @@ class SlotDataProvider:
             if bars.empty:
                 return None
             bars = bars.reset_index(drop=True)
-            bar_idx = _session_or_bar_index(bars)
+            bar_idx = _session_or_bar_index(
+                bars, daily_session=(self._freq_obj.kind == "session")
+            )
             unpaused_mask = (
                 bars["paused"].isna() | (bars["paused"] == 0)
                 if "paused" in bars.columns
@@ -2467,10 +2471,9 @@ class SlotDataProvider:
             if traded_active.empty:
                 return None
             valid_active = traded_active.notna() & np.isfinite(traded_active) & (traded_active >= 0)
-            if not bool(valid_active.any()):
-                return None
             traded_full = pd.Series(np.nan, index=bars.index, dtype=float)
-            traded_full.loc[traded_active.index[valid_active]] = traded_active.loc[valid_active].to_numpy(dtype=float)
+            if bool(valid_active.any()):
+                traded_full.loc[traded_active.index[valid_active]] = traded_active.loc[valid_active].to_numpy(dtype=float)
             # min_count=1 keeps real 0.0 turnover days as 0.0 and all-missing/all-paused days as NaN.
             money = traded_full.groupby(bar_idx).sum(min_count=1).sort_index()
             cal = getattr(slot, "calendar", None)

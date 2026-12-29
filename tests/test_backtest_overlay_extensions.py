@@ -613,3 +613,190 @@ def test_nere3572_c5_c6_crisis_guard_hard_exit_priority_and_conventional(
         crisis_votes_fn=lambda *a, **k: votes,
     )
     assert list(exposure.values()) == pytest.approx(expected_exposures)
+
+
+def test_nere3572_p0_1_intraday_crisis_vote_is_prior_session_and_prefix_invariant():
+    """NERE-3572 R1 P0-1 (H3/I1/I2): Appending future intraday bars must not alter prior-session votes."""
+    from types import SimpleNamespace
+    from utils.session_calendar import SessionCalendar
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from factor_synthesis.vectorbt_adapter.equity_runner import risk_overlay as ro
+
+    cal = SessionCalendar("XSHG", "2024-02-01", "2024-02-02")
+    grid = cal.bar_grid("5m")
+    times = pd.DatetimeIndex(grid.timestamp_utc)
+    bars = grid[["session_id", "timestamp_utc"]].assign(
+        instrument_id="A", close=9.0, low_limit=9.0
+    )
+    signals = {
+        k: {"enabled": k == "limit_down"}
+        for k in ("limit_down", "turnover_collapse", "breadth", "spread")
+    }
+    risk = ro.parse_overlay_config(
+        {
+            "risk_overlay": {
+                "crisis_guard": {
+                    "enabled": True,
+                    "min_triggers": 1,
+                    "hard_exit_triggers": 1,
+                    "cooldown_days": 0,
+                    "signals": signals,
+                }
+            }
+        }
+    )["risk_overlay"]
+    prices = pd.DataFrame({"A": 10.0}, index=times)
+    exposures = []
+    for rows, px in [(bars.iloc[[0]], prices.iloc[:2]), (bars.iloc[[0, 2]], prices)]:
+        feed = SimpleNamespace(read_execution_bars=lambda *a, **k: rows)
+        slot = SimpleNamespace(calendar=cal, market_db_profile=None, bar_feed=feed)
+        provider = SlotDataProvider(slot=slot, frequency="5m")
+        exposures.append(
+            ro.compute_exposure_by_date(
+                pd.Series(0.0, index=px.index),
+                [times[1]],
+                px,
+                ["A"],
+                risk,
+                slot_provider=provider,
+            )
+        )
+    assert exposures[0] == exposures[1] == {times[1]: 1.0}
+
+
+@pytest.mark.parametrize(
+    ("overlay_cfg", "first_exposure"),
+    [
+        (
+            {
+                "breadth_filter": {
+                    "enabled": True,
+                    "loss_threshold": -0.05,
+                    "breadth_threshold": 0.5,
+                    "derisk_exposure": 0.5,
+                }
+            },
+            0.5,
+        ),
+        (
+            {
+                "crisis_guard": {
+                    "enabled": True,
+                    "hard_exit_triggers": 1,
+                    "cooldown_days": 0,
+                    "signals": {
+                        "limit_down": {"enabled": False},
+                        "turnover_collapse": {"enabled": False},
+                        "spread": {"enabled": False},
+                        "breadth": {
+                            "enabled": True,
+                            "loss_threshold": -0.05,
+                            "breadth_threshold": 0.5,
+                        },
+                    },
+                }
+            },
+            0.0,
+        ),
+    ],
+)
+def test_nere3572_p1_1_breadth_reentry_does_not_count_return_across_missing_session(
+    overlay_cfg: dict,
+    first_exposure: float,
+):
+    """NERE-3572 R1 P1-1 (H3/I2/I4): Sparse missing sessions match explicit NaN rows for breadth returns."""
+    from utils.trading_calendar import TradingCalendar
+    from factor_synthesis.vectorbt_adapter.equity_runner import risk_overlay as ro
+
+    days = pd.bdate_range("2024-02-01", periods=5)
+    cal = TradingCalendar(days, days[0], days[-1], "synthetic")
+    sparse = pd.DataFrame({"A": [100.0, 90.0, 75.0, 75.0]}, index=days[[0, 1, 3, 4]])
+    risk = ro.parse_overlay_config({"risk_overlay": overlay_cfg})["risk_overlay"]
+    expected = dict(zip(days[2:], [first_exposure, 1.0, 1.0]))
+    for prices in (sparse, sparse.reindex(days)):
+        result = ro.compute_exposure_by_date(
+            pd.Series(0.0, index=days),
+            list(days[2:]),
+            prices,
+            ["A"],
+            risk,
+            market_cal=cal,
+        )
+        assert result == expected
+
+
+def test_nere3572_p1_2_turnover_preserves_rows_when_all_unpaused_money_is_missing():
+    """NERE-3572 R1 P1-2 (H3/C3): Unpaused bars with all-NaN money keep aligned NaN ratio and False votes."""
+    from types import SimpleNamespace
+    from utils.session_calendar import SessionCalendar
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from factor_synthesis.vectorbt_adapter.equity_runner import risk_overlay as ro
+
+    cal = SessionCalendar("XSHG", "2024-02-01", "2024-02-07")
+    bars = cal.bar_grid("1d").assign(instrument_id="A", paused=0, money=np.nan)
+    feed = SimpleNamespace(read_execution_bars=lambda *a, **k: bars)
+    provider = SlotDataProvider(slot=SimpleNamespace(calendar=cal, bar_feed=feed))
+    ratio = provider.pool_turnover_ratio(["A"], 1, 2, None, None)
+    assert ratio is not None and ratio.index.equals(cal.sessions())
+    assert ratio.isna().all()
+
+    cg = ro.parse_overlay_config(
+        {
+            "risk_overlay": {
+                "crisis_guard": {
+                    "enabled": True,
+                    "signals": {
+                        "limit_down": {"enabled": False},
+                        "breadth": {"enabled": False},
+                        "spread": {"enabled": False},
+                        "turnover_collapse": {
+                            "enabled": True,
+                            "short_window": 1,
+                            "long_window": 2,
+                            "ratio_threshold": 0.6,
+                        },
+                    },
+                }
+            }
+        }
+    )["risk_overlay"]["crisis_guard"]
+    votes = ro.crisis_guard_vote_series(
+        cg, ["A"], pd.DataFrame({"A": 10.0}, index=cal.sessions()), slot_provider=provider
+    )
+    assert len(votes) == 1 and votes[0].index.equals(cal.sessions()) and not bool(votes[0].any())
+
+
+def test_nere3572_p1_3_drawdown_overlay_exit_lands_in_fills_and_holdings():
+    """NERE-3572 R1 P1-3 (M3/I6): Real two-pass backtest lands drawdown exit in fills, holdings, and cash."""
+    from calendar_test_support import synthetic_calendar
+
+    days = pd.bdate_range("2024-02-01", periods=5)
+    prices = pd.DataFrame({"A": [100.0, 100.0, 75.0, 75.0, 75.0]}, index=days)
+    scores = pd.DataFrame({"A": 1.0}, index=days)
+    runner = _runner(
+        {
+            "top_k": 1,
+            "score_source": "input_factor",
+            "init_cash": 100_000.0,
+            "cost_rate": 0.0,
+            "enable_tday_filter": False,
+            "portfolio_audit_enabled": False,
+            "risk_overlay": {"drawdown_control": {"enabled": True}},
+        }
+    )
+    runner._trading_calendar = lambda: synthetic_calendar("2024-02-01", "2024-02-29")
+    try:
+        result = runner.run_backtest(
+            scores, prices, open_df=prices, rebalance_dates=list(days[1:])
+        )
+        assert "error" not in result, result
+        pf = result["portfolio"]
+        orders = pf.orders.records_readable
+        signed = orders["Size"].where(orders["Side"].eq("Buy"), -orders["Size"])
+        ledger = signed.groupby(orders["Timestamp"]).sum().reindex(days, fill_value=0).cumsum()
+        np.testing.assert_allclose(list(runner._last_exposure_by_date.values()), [1.0, 1.0, 0.0, 0.0])
+        np.testing.assert_allclose(pf.assets()["A"], [0.0, 1000.0, 1000.0, 0.0, 0.0])
+        np.testing.assert_allclose(pf.assets()["A"], ledger)
+        assert pf.cash().iloc[-1] == pytest.approx(75_000.0)
+    finally:
+        runner.close()
