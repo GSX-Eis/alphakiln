@@ -319,6 +319,13 @@ def load_contract_specs(
                 raise ContractSpecConflictError(kind, f"Conflicting {kind} for {cid}")
             target[cid] = sv
 
+    def _merge_expiry(cid: str, norm_exp: str | None) -> None:
+        if norm_exp is None:
+            return
+        if cid in db_expiries and db_expiries[cid] != norm_exp:
+            raise ContractSpecConflictError("expiry", f"Conflicting expiry for {cid}")
+        db_expiries[cid] = norm_exp
+
     def _read_db(db_conn: Any) -> None:
         q_tbls = "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
         if "instrument_metadata" not in {r[0] for r in db_conn.execute(q_tbls).fetchall()}:
@@ -336,8 +343,7 @@ def load_contract_specs(
             if not (isinstance(inst_id, str) and inst_id.strip()):
                 continue
             cid = inst_id.strip()
-            if (norm_exp := _norm_date_value(raw_exp, f"instrument_metadata.{cid}")) is not None:
-                db_expiries[cid] = norm_exp
+            _merge_expiry(cid, _norm_date_value(raw_exp, f"instrument_metadata.{cid}"))
             _merge_mult(cid, raw_m)
             _merge_float("qty_step", cid, raw_qs)
             _merge_float("qty_step", cid, raw_ls)
@@ -362,9 +368,7 @@ def load_contract_specs(
             _merge_mult(cid, getattr(spec, "contract_multiplier", None))
             for attr in _EXPIRY_COLS:
                 if (se := _norm_date_value(getattr(spec, attr, None), f"slot.universe.{cid}")) is not None:
-                    if cid in db_expiries and db_expiries[cid] != se:
-                        raise ContractSpecConflictError("expiry", f"Conflicting expiry for {cid}")
-                    db_expiries[cid] = se
+                    _merge_expiry(cid, se)
                     break
             if isinstance(spec, InstrumentSpec) or hasattr(spec, "qty_step"):
                 _merge_float("qty_step", cid, spec.qty_step)

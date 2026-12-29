@@ -1381,6 +1381,124 @@ def test_nere3549_load_contract_specs_rejects_invalid_slot_multiplier(bad_mult):
     assert exc_info.value.kind == "multiplier"
 
 
+@pytest.mark.parametrize(
+    ("col_name", "rows", "query_cids"),
+    [
+        pytest.param(
+            "expiry_date",
+            [("IF2603.CFFEX", "2026-03-31"), ("IF2603.CFFEX", "2026-04-30")],
+            ["IF2603.CFFEX"],
+            id="c1_legacy_conflict_expiry_date",
+        ),
+        pytest.param(
+            "contract_expiry",
+            [("IF2603.CFFEX", "2026-03-31"), ("IF2603.CFFEX", None), ("IF2603.CFFEX", "2026-04-30")],
+            ["IF2603.CFFEX"],
+            id="c1_legacy_conflict_with_null_between",
+        ),
+        pytest.param(
+            "last_trading_date",
+            [("IF2603.CFFEX", "2026-03"), ("IF2603.CFFEX", "2026-04-30")],
+            ["IF2603.CFFEX"],
+            id="c1_legacy_conflict_month_vs_date",
+        ),
+        pytest.param(
+            "expiry_date",
+            [("IF2603.CFFEX", "2026-03-31"), ("IF2603.CFFEX", "2026-04-30")],
+            [],
+            id="c1_legacy_conflict_unfiltered_scan",
+        ),
+    ],
+)
+def test_nere3615_load_contract_specs_rejects_conflicting_db_expiry(col_name, rows, query_cids):
+    """NERE-3615 (C1 · I3/I6): duplicate legacy instrument_metadata rows with conflicting expiry raise ContractSpecConflictError."""
+    from tools.backtest_backends.importer import ContractSpecConflictError, load_contract_specs
+
+    with duckdb.connect(":memory:") as conn:
+        conn.execute(f"CREATE TABLE instrument_metadata (instrument_id VARCHAR, {col_name} VARCHAR)")
+        conn.executemany("INSERT INTO instrument_metadata VALUES (?, ?)", rows)
+        with pytest.raises(ContractSpecConflictError, match="Conflicting expiry for IF2603.CFFEX") as exc_info:
+            load_contract_specs(query_cids, conn=conn)
+        assert exc_info.value.kind == "expiry"
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected_expiry"),
+    [
+        pytest.param([("IF2603.CFFEX", "2026-03-31"), ("IF2603.CFFEX", None)], "2026-03-31", id="c2_value_then_null"),
+        pytest.param([("IF2603.CFFEX", None), ("IF2603.CFFEX", "2026-03-31")], "2026-03-31", id="c2_null_then_value"),
+        pytest.param([("IF2603.CFFEX", "2026-03-31"), ("IF2603.CFFEX", "   ")], "2026-03-31", id="c2_value_then_blank"),
+        pytest.param(
+            [("IF2603.CFFEX", "2026-03-31"), ("IF2603.CFFEX", "2026-03-31T00:00:00Z")],
+            "2026-03-31",
+            id="c2_iso_date_and_utc_timestamp",
+        ),
+        pytest.param(
+            [("IF2603.CFFEX", "2026-03"), ("IF2603.CFFEX", "2026-03-31T15:00:00Z")],
+            "2026-03-31",
+            id="c2_month_end_and_timestamp",
+        ),
+        pytest.param([("IF2603.CFFEX", "2026-03-31"), ("IF2603.CFFEX", "2026-03-31")], "2026-03-31", id="c2_exact_duplicate"),
+    ],
+)
+def test_nere3615_load_contract_specs_merges_compatible_db_expiry(rows, expected_expiry):
+    """NERE-3615 (C2 · I3/I6): identical normalized expiry aliases and NULL rows merge without false conflict."""
+    from tools.backtest_backends.importer import load_contract_specs
+
+    with duckdb.connect(":memory:") as conn:
+        conn.execute("CREATE TABLE instrument_metadata (instrument_id VARCHAR, expiry_date VARCHAR)")
+        conn.executemany("INSERT INTO instrument_metadata VALUES (?, ?)", rows)
+        specs = load_contract_specs(["IF2603.CFFEX"], conn=conn)
+        assert specs["IF2603.CFFEX"].expiry_date == expected_expiry
+
+
+@pytest.mark.parametrize(
+    ("db_expiry", "slot_expiry", "expect_conflict"),
+    [
+        pytest.param("2026-03-31", "2026-04-30", True, id="c3_db_slot_conflict"),
+        pytest.param("2026-03-31", "2026-03-31T00:00:00Z", False, id="c3_db_slot_alias_match"),
+        pytest.param("2026-03-31", None, False, id="c3_db_only"),
+        pytest.param(None, "2026-03-31", False, id="c3_slot_only"),
+    ],
+)
+def test_nere3615_load_contract_specs_cross_source_expiry(db_expiry, slot_expiry, expect_conflict):
+    """NERE-3615 (C3 · I3/I6): DB vs slot.universe expiry uses shared _merge_expiry conflict semantics."""
+    from tools.backtest_backends.importer import ContractSpecConflictError, load_contract_specs
+
+    slot = SimpleNamespace(
+        universe=SimpleNamespace(instrument_spec=lambda _cid: SimpleNamespace(expiry_date=slot_expiry))
+    )
+    with duckdb.connect(":memory:") as conn:
+        conn.execute("CREATE TABLE instrument_metadata (instrument_id VARCHAR, expiry_date VARCHAR)")
+        conn.execute("INSERT INTO instrument_metadata VALUES ('IF2603.CFFEX', ?)", [db_expiry])
+        if expect_conflict:
+            with pytest.raises(ContractSpecConflictError, match="Conflicting expiry for IF2603.CFFEX") as exc_info:
+                load_contract_specs(["IF2603.CFFEX"], conn=conn, slot=slot)
+            assert exc_info.value.kind == "expiry"
+        else:
+            specs = load_contract_specs(["IF2603.CFFEX"], conn=conn, slot=slot)
+            assert specs["IF2603.CFFEX"].expiry_date == "2026-03-31"
+
+
+def test_nere3615_importer_fails_closed_on_legacy_conflicting_expiry(tmp_path: Path) -> None:
+    """NERE-3615 (I3/I6): importer rejects record with POSITION_CONTINUITY when legacy DB has conflicting expiry rows."""
+    env = _build_env(tmp_path)
+    with duckdb.connect(str(env["db_path"])) as conn:
+        conn.execute("CREATE TABLE instrument_metadata(instrument_id VARCHAR, expiry_date VARCHAR, point_value DOUBLE)")
+        conn.execute(
+            "INSERT INTO instrument_metadata VALUES "
+            "('RB2505.SHFE', '2026-05-15', 10), "
+            "('RB2510.SHFE', ?, 10), "
+            "('RB2510.SHFE', '2026-10-15', 10)",
+            [_S1],
+        )
+    res = _imp(_write_record(tmp_path / "rec_conflict_expiry", env), env)
+    assert not res.ok
+    assert res.failure_reason is FailureReason.RECORD_REJECTED
+    assert res.failed_check_id == ImportCheckId.POSITION_CONTINUITY.value
+    assert "Conflicting expiry for RB2510.SHFE" in (res.error or "")
+
+
 def _build_utc247_env(tmp_path: Path, *, init_cap: float = 1_000.0) -> dict[str, Any]:
     """Synthetic 24/7 UTC_24X7 1h environment across 2026-01-01 and 2026-01-02."""
     tmp_path.mkdir(parents=True, exist_ok=True)
