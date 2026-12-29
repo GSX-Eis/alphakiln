@@ -603,3 +603,243 @@ def test_lgb_composer_no_deprecation_warning_and_deterministic_parity(monkeypatc
     assert fitted.get_params()["n_estimators"] == ref_val.best_iteration_
     np.testing.assert_allclose(fitted.predict(X_full), ref_final.predict(X_full), atol=1e-10)
 
+
+_PCA_FLOAT_TRAP_MATRIX = np.array(
+    [[2.0, -2.0, -3.0], [5.0, -4.0, -2.0], [2.0, 3.0, 2.0], [4.0, -5.0, -1.0], [1.0, -1.0, -1.0]],
+    dtype=float,
+)
+
+
+@pytest.mark.parametrize(
+    "threshold,explicit_n,scaler_type,matrix,expected_n",
+    [
+        (0.5, None, "robust", _PCA_FLOAT_TRAP_MATRIX, 1),
+        (0.95, None, "robust", _PCA_FLOAT_TRAP_MATRIX, 2),
+        (1.0, None, "robust", _PCA_FLOAT_TRAP_MATRIX, 3),
+        (1.0, None, "none", np.vstack([np.diag([3.0, 2.0, 1.0]), -np.diag([3.0, 2.0, 1.0])]), 3),
+        (0.5, 2, "robust", _PCA_FLOAT_TRAP_MATRIX, 2),
+        (1.0, 2, "robust", _PCA_FLOAT_TRAP_MATRIX, 2),
+    ],
+    ids=[
+        "NERE-3609-C2-thresh-0.5",
+        "NERE-3609-C2-thresh-0.95",
+        "NERE-3609-C1-full-thresh-1.0-robust",
+        "NERE-3609-C1-full-thresh-1.0-ieee754",
+        "NERE-3609-C2-explicit-n2-over-0.5",
+        "NERE-3609-C2-explicit-n2-over-1.0",
+    ],
+)
+def test_pca_variance_threshold_selection_and_explicit_precedence(
+    threshold, explicit_n, scaler_type, matrix, expected_n
+):
+    """(NERE-3609 C1/C2): full threshold keeps full spectrum despite float cumsum < 1.0 and preserves explicit n."""
+    from sklearn.decomposition import PCA
+
+    if scaler_type == "none":
+        # Exact orthogonal variance ratios [9/14, 4/14, 1/14] sum to 0.9999999999999999 < 1.0 in IEEE-754.
+        assert float(np.cumsum(PCA(random_state=42).fit(matrix).explained_variance_ratio_)[-1]) < 1.0
+
+    dates = pd.bdate_range("2024-03-01", periods=len(matrix))
+    composer = FactorComposer(
+        SynthesisConfig(
+            method="pca",
+            scaler_type=scaler_type,
+            pca_n_components=explicit_n,
+            pca_variance_threshold=threshold,
+        ),
+        factor_reader=None,
+    )
+    fitted = composer._train_model_window(
+        matrix, np.zeros(len(matrix)), dates=dates, available_at=dates
+    )
+    assert fitted is not None
+    assert fitted.n_components_ == expected_n
+    if explicit_n is None:
+        cumvar = np.cumsum(fitted.explained_variance_ratio_)
+        if expected_n > 1:
+            assert cumvar[expected_n - 2] < threshold
+        if threshold < 1.0:
+            assert cumvar[expected_n - 1] >= threshold
+        else:
+            assert np.isclose(cumvar[-1], 1.0)
+
+
+@pytest.mark.parametrize(
+    "bad_threshold",
+    [0.0, -0.1, 1.01, 10**309, -(10**309), float("nan"), float("inf"), float("-inf"), True, False],
+    ids=[
+        "zero",
+        "negative",
+        "above-one",
+        "huge-pos-int",
+        "huge-neg-int",
+        "nan",
+        "pos-inf",
+        "neg-inf",
+        "bool-true",
+        "bool-false",
+    ],
+)
+def test_pca_invalid_variance_threshold_rejected(bad_threshold):
+    """(NERE-3609 C3): invalid pca_variance_threshold raises ValueError at config and entry points."""
+    with pytest.raises(ValueError, match="pca_variance_threshold"):
+        SynthesisConfig(method="pca", pca_variance_threshold=bad_threshold)
+
+    dates = pd.bdate_range("2024-03-01", periods=len(_PCA_FLOAT_TRAP_MATRIX))
+    reads = []
+    composer = FactorComposer(
+        SynthesisConfig(method="pca", scaler_type="robust", pca_variance_threshold=0.95),
+        SimpleNamespace(get_factor_values=lambda **kw: reads.append(kw)),
+    )
+    prior_pair = (composer.model, composer.scaler)
+    composer.config.pca_variance_threshold = bad_threshold
+    with pytest.raises(ValueError, match="pca_variance_threshold"):
+        composer._train_model_window(
+            _PCA_FLOAT_TRAP_MATRIX, np.zeros(len(_PCA_FLOAT_TRAP_MATRIX)), dates=dates, available_at=dates
+        )
+    assert (composer.model, composer.scaler) == prior_pair
+    y = pd.DataFrame({"A": np.zeros(len(dates))}, index=dates)
+    avail = pd.DataFrame({"A": dates}, index=dates)
+    with pytest.raises(ValueError, match="pca_variance_threshold"):
+        composer.synthesize_factors(
+            ["f1"], y, str(dates[0].date()), str(dates[-1].date()),
+            target_available_at=avail, trading_calendar=dates,
+        )
+    assert reads == []
+
+
+@pytest.mark.parametrize(
+    "explicit_n,scaler_type,const_row",
+    [
+        (None, "robust", [4.0, 4.0, 4.0]),
+        (2, "robust", [4.0, 4.0, 4.0]),
+        (None, "none", [0.1, 0.2, 0.3]),
+        (2, "none", [0.1, 0.2, 0.3]),
+        (None, "standard", [0.1, 0.2, 0.3]),
+    ],
+    ids=[
+        "NERE-3609-C3-auto-zero-var-robust",
+        "NERE-3609-C3-explicit-zero-var-robust",
+        "NERE-3609-C3-auto-const-decimal-none",
+        "NERE-3609-C3-explicit-const-decimal-none",
+        "NERE-3609-C3-auto-const-decimal-standard",
+    ],
+)
+def test_pca_zero_variance_window_fails_atomically_and_keeps_prior_pair(explicit_n, scaler_type, const_row):
+    """(NERE-3609 C3): constant/zero-variance PCA window fails without mutating prior model or scaler."""
+    axes = np.diag([3.0, 2.0, 1.0])
+    valid_x = _PCA_FLOAT_TRAP_MATRIX if scaler_type == "robust" else np.vstack([axes, -axes])
+    dates = pd.bdate_range("2024-03-01", periods=len(valid_x))
+    composer = FactorComposer(
+        SynthesisConfig(
+            method="pca",
+            scaler_type=scaler_type,
+            pca_n_components=explicit_n,
+            pca_variance_threshold=1.0,
+        ),
+        factor_reader=None,
+    )
+    first = composer._train_model_window(
+        valid_x, np.zeros(len(valid_x)), dates=dates, available_at=dates
+    )
+    assert first is not None
+    prior_model, prior_scaler = composer.model, composer.scaler
+    prior_components = prior_model.components_.copy()
+    prior_center = None if prior_scaler is None else getattr(prior_scaler, "center_", getattr(prior_scaler, "mean_", None)).copy()
+
+    constant_x = np.tile(np.asarray(const_row, dtype=float), (len(valid_x), 1))
+    assert composer._train_model_window(constant_x, np.zeros(len(dates)), dates=dates, available_at=dates) is None
+    assert composer.model is prior_model and composer.scaler is prior_scaler
+    assert np.array_equal(composer.model.components_, prior_components)
+    if prior_scaler is not None:
+        curr_center = getattr(composer.scaler, "center_", getattr(composer.scaler, "mean_", None))
+        assert np.array_equal(curr_center, prior_center)
+
+    if explicit_n is None and scaler_type in ("robust", "none"):
+        roll_dates = pd.bdate_range("2024-03-01", periods=10)
+        stocks = ["S1", "S2", "S3"]
+        rows = np.vstack([
+            np.tile(valid_x, (2, 1))[:9],                       # days 0..2 valid (9 rows)
+            np.tile(np.asarray(const_row, dtype=float), (12, 1)),  # days 3..6 constant (12 rows)
+            np.tile(valid_x * 1.5, (2, 1))[:9],                 # days 7..9 valid (9 rows)
+        ])
+        idx = pd.MultiIndex.from_product([roll_dates, stocks], names=["date", "stock_code"])
+        panel = pd.DataFrame(rows, index=idx, columns=["f1", "f2", "f3"])
+        panels = {col: panel[col].unstack("stock_code") for col in panel.columns}
+        y = pd.DataFrame(0.0, index=roll_dates, columns=stocks)
+        avail = pd.DataFrame({s: roll_dates for s in stocks}, index=roll_dates)
+        roll_composer = FactorComposer(
+            SynthesisConfig(
+                method="pca",
+                training_window=3,
+                update_frequency=3,
+                min_observations=6,
+                min_training_dates=3,
+                scaler_type=scaler_type,
+                pca_n_components=None,
+                pca_variance_threshold=1.0,
+            ),
+            SimpleNamespace(get_factor_values=lambda factor_name, **kw: panels[factor_name]),
+        )
+        out = roll_composer.synthesize_factors(
+            ["f1", "f2", "f3"], y, str(roll_dates[0].date()), str(roll_dates[-1].date()),
+            composite_factor_name="roll_zero_var", target_available_at=avail, trading_calendar=roll_dates,
+        )
+        history = roll_composer.synthesis_results["roll_zero_var"]["training_history"]
+        assert history[3]["attempted"] and history[3]["retrained"]
+        assert history[6]["attempted"] and not history[6]["retrained"] and history[6]["carried_days"] == 3
+        assert history[9]["attempted"] and history[9]["retrained"]
+        assert not out.empty and np.isfinite(out.to_numpy()).all()
+
+
+@pytest.mark.parametrize("cutoff_idx", [5, 7], ids=["NERE-3609-C4-I1-cutoff-5", "NERE-3609-C4-I1-cutoff-7"])
+def test_pca_full_threshold_rolling_prefix_invariance(cutoff_idx):
+    """(NERE-3609 C4 / I1): full-threshold rolling PCA preserves bit-identical prefix under truncation and +1e6 future perturbation."""
+    dates = pd.bdate_range("2024-04-01", periods=11)
+    stocks = ["S1", "S2", "S3"]
+    base = np.vstack([_PCA_FLOAT_TRAP_MATRIX + 0.15 * k for k in range(7)])[: len(dates) * len(stocks)]
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+    panel = pd.DataFrame(base, index=idx, columns=["f1", "f2", "f3"])
+    panels = {col: panel[col].unstack("stock_code") for col in panel.columns}
+    y = pd.DataFrame(0.0, index=dates, columns=stocks)
+    avail = pd.DataFrame({s: dates for s in stocks}, index=dates)
+    cfg = SynthesisConfig(
+        method="pca",
+        training_window=4,
+        update_frequency=2,
+        min_observations=6,
+        min_training_dates=4,
+        scaler_type="robust",
+        pca_n_components=None,
+        pca_variance_threshold=1.0,
+    )
+
+    def _run_panel(src_panels, n_days):
+        comp = FactorComposer(
+            cfg,
+            SimpleNamespace(get_factor_values=lambda factor_name, **kw: src_panels[factor_name].iloc[:n_days]),
+        )
+        out = comp.synthesize_factors(
+            ["f1", "f2", "f3"], y.iloc[:n_days], str(dates[0].date()), str(dates[n_days - 1].date()),
+            composite_factor_name="pca_full", target_available_at=avail.iloc[:n_days], trading_calendar=dates[:n_days],
+        )
+        return comp, out
+
+    comp_full, out_full = _run_panel(panels, len(dates))
+    assert comp_full.get_explained_variance("pca_full")["n_components"] == 3
+
+    cutoff = dates[cutoff_idx]
+    comp_trunc, out_trunc = _run_panel(panels, cutoff_idx + 1)
+    assert comp_trunc.get_explained_variance("pca_full")["n_components"] == 3
+    assert_frame_equal(out_full.loc[:cutoff], out_trunc, check_exact=True)
+
+    perturbed = {k: df.copy() for k, df in panels.items()}
+    for col_i, col in enumerate(("f1", "f2", "f3")):
+        perturbed[col].loc[dates[cutoff_idx + 1 :], "S1"] = 1e6 * (col_i + 1)
+        perturbed[col].loc[dates[cutoff_idx + 1 :], "S2"] = -1e6 * (col_i + 1)
+        perturbed[col].loc[dates[cutoff_idx + 1 :], "S3"] = 0.5e6 * (col_i + 1)
+    _, out_perturbed = _run_panel(perturbed, len(dates))
+    assert_frame_equal(out_full.loc[:cutoff], out_perturbed.loc[:cutoff], check_exact=True)
+    assert not np.allclose(out_full.loc[dates[cutoff_idx + 1 :]], out_perturbed.loc[dates[cutoff_idx + 1 :]])
+
+
