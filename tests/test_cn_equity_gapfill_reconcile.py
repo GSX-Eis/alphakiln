@@ -450,7 +450,7 @@ def test_ce6_northbound_quarterly_invariants(
         t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES ('000001.XSHE','2024-08-16','2024-08-16',1000.0,0.01,'daily')")
         l_conn.execute("INSERT INTO main.northbound_holding_daily VALUES ('000001.XSHE','2024-08-16',1000.0,0.01)")
         if extra_row is None:
-            t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES ('000001.XSHE','2024-09-30','2024-10-14',1200.0,0.012,'quarterly')")
+            t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES ('000001.XSHE','2024-09-30','2024-10-15',1200.0,0.012,'quarterly')")
             l_conn.execute("INSERT INTO main.northbound_holding_daily VALUES ('000001.XSHE','2024-09-30',1200.0,0.012)")
         else:
             t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES (?,?,?,?,?,?)", list(extra_row))
@@ -907,7 +907,11 @@ def test_nere3695_c4_billboard_coalesce_empty_key_and_fullwidth_space_reconcile(
             [("000001.XSHE", "2024-09-30", "2024-10-07", "quarterly")],
             [],
             False,
-            {"northbound_quarterly_pub_date_not_a_share_open_day", "northbound_quarterly_pub_date_fewer_than_5_open_days"},
+            {
+                "northbound_quarterly_pub_date_not_a_share_open_day",
+                "northbound_quarterly_pub_date_fewer_than_5_open_days",
+                "northbound_quarterly_pub_date_mismatch_verified_calendar",
+            },
             1,
             1,
         ),
@@ -915,7 +919,11 @@ def test_nere3695_c4_billboard_coalesce_empty_key_and_fullwidth_space_reconcile(
             [("000001.XSHE", "2024-09-30", "2024-10-07", "quarterly")],
             [("OTHER", f"2024-10-0{d}", True) for d in range(1, 8)],
             False,
-            {"northbound_quarterly_pub_date_not_a_share_open_day", "northbound_quarterly_pub_date_fewer_than_5_open_days"},
+            {
+                "northbound_quarterly_pub_date_not_a_share_open_day",
+                "northbound_quarterly_pub_date_fewer_than_5_open_days",
+                "northbound_quarterly_pub_date_mismatch_verified_calendar",
+            },
             1,
             1,
         ),
@@ -923,13 +931,16 @@ def test_nere3695_c4_billboard_coalesce_empty_key_and_fullwidth_space_reconcile(
             [("000001.XSHE", "2024-09-30", "2024-10-11", "quarterly")],
             [("OTHER", "2024-10-07", True)],
             False,
-            {"northbound_quarterly_pub_date_fewer_than_5_open_days"},
+            {
+                "northbound_quarterly_pub_date_fewer_than_5_open_days",
+                "northbound_quarterly_pub_date_mismatch_verified_calendar",
+            },
             0,
             1,
         ),
         (
             [
-                ("000001.XSHE", "2024-09-30", "2024-10-14", "quarterly"),
+                ("000001.XSHE", "2024-09-30", "2024-10-15", "quarterly"),
                 ("000001.XSHE", "2025-06-30", "2025-07-08", "quarterly"),
             ],
             [("OTHER", f"2024-10-0{d}", True) for d in range(1, 8)],
@@ -943,7 +954,7 @@ def test_nere3695_c4_billboard_coalesce_empty_key_and_fullwidth_space_reconcile(
         "oct07_closed_0_open_days",
         "oct07_closed_with_other_calendar_open",
         "oct11_open_only_4_days",
-        "valid_5_and_6_open_days",
+        "valid_verified_q3_2024_and_q2_2025",
     ],
 )
 def test_nere3695_c5_northbound_invariants_with_ref_trading_calendar(
@@ -954,7 +965,7 @@ def test_nere3695_c5_northbound_invariants_with_ref_trading_calendar(
     expect_not_open: int,
     expect_lt5: int,
 ) -> None:
-    """NERE-3695 C5 + R1 P1: northbound calendar guard scopes to XSHG and enforces open day + >= 5 open days."""
+    """NERE-3695 C5 + R1 P1 + NERE-3696: XSHG calendar guard + verified quarterly pub_date guard."""
     with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
         t_conn.execute(
             "CREATE TABLE main.ref_trading_calendar ("
@@ -970,6 +981,7 @@ def test_nere3695_c5_northbound_invariants_with_ref_trading_calendar(
             ("XSHG", "2024-10-12", False),
             ("XSHG", "2024-10-13", False),
             ("XSHG", "2024-10-14", True),
+            ("XSHG", "2024-10-15", True),
             ("XSHG", "2025-06-30", True),
             ("XSHG", "2025-07-01", True),
             ("XSHG", "2025-07-02", True),
@@ -1024,9 +1036,129 @@ def test_nere3695_c6_northbound_reconcile_without_ref_trading_calendar() -> None
             "CREATE TABLE main.northbound_holding_daily ("
             "stock_code VARCHAR, date DATE, share_number DOUBLE, share_ratio DOUBLE)"
         )
-        t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES ('000001.XSHE','2024-09-30','2024-10-14',1200.0,0.012,'quarterly')")
+        t_conn.execute("INSERT INTO flow.equity_northbound_holding_1d VALUES ('000001.XSHE','2024-09-30','2024-10-15',1200.0,0.012,'quarterly')")
         l_conn.execute("INSERT INTO main.northbound_holding_daily VALUES ('000001.XSHE','2024-09-30',1200.0,0.012)")
         report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["flow.equity_northbound_holding_1d"])[0])
     assert report.passed is True
     assert report.special_metrics["calendar_checked"] is False
+    assert report.special_metrics["quarterly_pub_date_mismatch_verified_calendar"] == 0
+
+
+# ---- 10. NERE-3696 C4–C5: Verified 9-Quarter Northbound Official Pub Date Guard ----
+
+
+@pytest.mark.parametrize("with_calendar", [True, False], ids=["with_ref_calendar", "without_ref_calendar"])
+def test_nere3696_c4_northbound_2024q3_oct14_rejected_by_verified_calendar(with_calendar: bool) -> None:
+    """NERE-3696 C4: 2024-09-30 -> 2024-10-14 fails verified calendar guard with or without ref_trading_calendar."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        if with_calendar:
+            t_conn.execute(
+                "CREATE TABLE main.ref_trading_calendar ("
+                "calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN)"
+            )
+            t_conn.executemany(
+                "INSERT INTO main.ref_trading_calendar VALUES ('XSHG', ?, ?)",
+                [
+                    ("2024-09-30", True),
+                    *[(f"2024-10-0{d}", False) for d in range(1, 8)],
+                    ("2024-10-08", True),
+                    ("2024-10-09", True),
+                    ("2024-10-10", True),
+                    ("2024-10-11", True),
+                    ("2024-10-14", True),
+                    ("2024-10-15", True),
+                ],
+            )
+        t_conn.execute(
+            "CREATE SCHEMA flow; CREATE TABLE flow.equity_northbound_holding_1d ("
+            "instrument_id VARCHAR, trade_date DATE, pub_date DATE, disclosure_freq VARCHAR, "
+            "share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.northbound_holding_daily ("
+            "stock_code VARCHAR, date DATE, share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO flow.equity_northbound_holding_1d VALUES "
+            "('000001.XSHE', '2024-09-30', '2024-10-14', 'quarterly', 1200.0, 0.012)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.northbound_holding_daily VALUES ('000001.XSHE', '2024-09-30', 1200.0, 0.012)"
+        )
+
+        reasons, metrics = rec.check_northbound_quarterly_invariants(t_conn)
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["flow.equity_northbound_holding_1d"])[0])
+    assert "northbound_quarterly_pub_date_mismatch_verified_calendar" in reasons
+    assert metrics["quarterly_pub_date_mismatch_verified_calendar"] == 1
+    assert metrics["calendar_checked"] is with_calendar
+    assert report.passed is False
+    assert "northbound_quarterly_pub_date_mismatch_verified_calendar" in report.reasons
+    assert report.special_metrics["quarterly_pub_date_mismatch_verified_calendar"] == 1
+
+
+@pytest.mark.parametrize(
+    ("future_pub_date", "expect_pass", "expect_reasons"),
+    [
+        ("2027-01-08", True, set()),
+        ("2027-01-07", False, {"northbound_quarterly_pub_date_fewer_than_5_open_days"}),
+        ("2027-01-09", False, {"northbound_quarterly_pub_date_not_a_share_open_day"}),
+    ],
+    ids=["future_valid_5th_open_day", "future_lt5_open_days", "future_non_open_day"],
+)
+def test_nere3696_c5_all_9_verified_quarters_and_future_quarter_calendar_fallback(
+    future_pub_date: str,
+    expect_pass: bool,
+    expect_reasons: set[str],
+) -> None:
+    """NERE-3696 C5: all 9 official quarterly pub_dates pass; unlisted future quarters still use XSHG calendar."""
+    expected_9 = {
+        "2024-09-30": "2024-10-15",
+        "2024-12-31": "2025-01-08",
+        "2025-03-31": "2025-04-08",
+        "2025-06-30": "2025-07-08",
+        "2025-09-30": "2025-10-15",
+        "2025-12-31": "2026-01-09",
+        "2026-03-31": "2026-04-10",
+        "2026-06-30": "2026-07-08",
+        "2026-09-30": "2026-10-14",
+    }
+    assert dict(rec.NORTHBOUND_VERIFIED_QUARTERLY_PUB_DATES) == expected_9
+    with duckdb.connect(":memory:") as t_conn:
+        t_conn.execute(
+            "CREATE TABLE main.ref_trading_calendar ("
+            "calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN)"
+        )
+        # Provide >= 5 XSHG open days after each of the 9 verified quarters + future 2026-12-31.
+        cal_open_days = [
+            "2024-10-08", "2024-10-09", "2024-10-10", "2024-10-11", "2024-10-14", "2024-10-15",
+            "2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08",
+            "2025-04-01", "2025-04-02", "2025-04-03", "2025-04-07", "2025-04-08",
+            "2025-07-01", "2025-07-02", "2025-07-03", "2025-07-04", "2025-07-07", "2025-07-08",
+            "2025-10-09", "2025-10-10", "2025-10-13", "2025-10-14", "2025-10-15",
+            "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09",
+            "2026-04-01", "2026-04-02", "2026-04-03", "2026-04-07", "2026-04-08", "2026-04-09", "2026-04-10",
+            "2026-07-01", "2026-07-02", "2026-07-03", "2026-07-06", "2026-07-07", "2026-07-08",
+            "2026-10-08", "2026-10-09", "2026-10-12", "2026-10-13", "2026-10-14",
+            "2027-01-04", "2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08",
+        ]
+        t_conn.executemany(
+            "INSERT INTO main.ref_trading_calendar VALUES ('XSHG', ?, TRUE)",
+            [(d,) for d in cal_open_days],
+        )
+        t_conn.execute("INSERT INTO main.ref_trading_calendar VALUES ('XSHG', '2027-01-09', FALSE)")
+        t_conn.execute(
+            "CREATE SCHEMA flow; CREATE TABLE flow.equity_northbound_holding_1d ("
+            "instrument_id VARCHAR, trade_date DATE, pub_date DATE, disclosure_freq VARCHAR)"
+        )
+        nb_rows = [
+            ("000001.XSHE", td, pd_, "quarterly") for td, pd_ in expected_9.items()
+        ]
+        nb_rows.append(("000001.XSHE", "2026-12-31", future_pub_date, "quarterly"))
+        t_conn.executemany("INSERT INTO flow.equity_northbound_holding_1d VALUES (?,?,?,?)", nb_rows)
+
+        reasons, metrics = rec.check_northbound_quarterly_invariants(t_conn)
+    assert (not reasons) is expect_pass
+    assert set(reasons) == expect_reasons
+    assert metrics["quarterly_pub_date_mismatch_verified_calendar"] == 0
+    assert metrics["calendar_checked"] is True
 

@@ -8,6 +8,7 @@ from datetime import date, datetime
 import json
 import os
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import duckdb
@@ -20,6 +21,17 @@ from utils.data_store import connect_read_only
 
 ColMapping = str | tuple[str, str]
 NORTHBOUND_QUARTERLY_CUTOFF = "2024-08-17"
+NORTHBOUND_VERIFIED_QUARTERLY_PUB_DATES: Mapping[str, str] = MappingProxyType({
+    "2024-09-30": "2024-10-15",
+    "2024-12-31": "2025-01-08",
+    "2025-03-31": "2025-04-08",
+    "2025-06-30": "2025-07-08",
+    "2025-09-30": "2025-10-15",
+    "2025-12-31": "2026-01-09",
+    "2026-03-31": "2026-04-10",
+    "2026-06-30": "2026-07-08",
+    "2026-09-30": "2026-10-14",
+})
 _ASCII_WS = " \t\n\r\x0b\x0c"
 _ASCII_WS_SQL = "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)"
 _TRIM_WS = _ASCII_WS + "\u3000"
@@ -378,15 +390,28 @@ def check_northbound_quarterly_invariants(
     freq_pred = f"({d} > DATE '{NORTHBOUND_QUARTERLY_CUTOFF}' OR \"disclosure_freq\" = 'quarterly')" if "disclosure_freq" in cols else f"({d} > DATE '{NORTHBOUND_QUARTERLY_CUTOFF}')"
     bad_pub = int(target_conn.execute(f"SELECT COUNT(*) FROM {q_tbl} WHERE {freq_pred} AND (\"pub_date\" IS NULL OR CAST(\"pub_date\" AS DATE) <= {d})").fetchone()[0])
     bad_freq = int(target_conn.execute(f"SELECT COUNT(*) FROM {q_tbl} WHERE {d} > DATE '{NORTHBOUND_QUARTERLY_CUTOFF}' AND (\"disclosure_freq\" IS NULL OR \"disclosure_freq\" != 'quarterly')").fetchone()[0]) if "disclosure_freq" in cols else 0
+    if NORTHBOUND_VERIFIED_QUARTERLY_PUB_DATES:
+        verified_placeholders = ", ".join("(CAST(? AS DATE), CAST(? AS DATE))" for _ in NORTHBOUND_VERIFIED_QUARTERLY_PUB_DATES)
+        verified_params = [val for pair in NORTHBOUND_VERIFIED_QUARTERLY_PUB_DATES.items() for val in pair]
+        bad_verified = int(target_conn.execute(
+            f"WITH _verified(td, expected_pub) AS (VALUES {verified_placeholders}) "
+            f"SELECT COUNT(*) FROM {q_tbl} JOIN _verified ON {d} = _verified.td "
+            f"WHERE {freq_pred} AND (\"pub_date\" IS NULL OR CAST(\"pub_date\" AS DATE) != _verified.expected_pub)",
+            verified_params,
+        ).fetchone()[0])
+    else:
+        bad_verified = 0
     checks: list[tuple[str, int]] = [
         ("northbound_non_quarter_end_after_20240817", non_qe),
         ("northbound_quarterly_pub_date_not_after_trade_date", bad_pub),
         ("northbound_post_cutoff_non_quarterly_freq", bad_freq),
+        ("northbound_quarterly_pub_date_mismatch_verified_calendar", bad_verified),
     ]
     metrics: dict[str, Any] = {
         "non_quarter_end_after_20240817": non_qe,
         "quarterly_pub_date_le_trade_date": bad_pub,
         "post_cutoff_non_quarterly_freq": bad_freq,
+        "quarterly_pub_date_mismatch_verified_calendar": bad_verified,
     }
     cal_cols = _table_col_types(target_conn, "main.ref_trading_calendar")
     if {"trade_date", "is_open"} <= set(cal_cols):

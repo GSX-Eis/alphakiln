@@ -770,12 +770,12 @@ def test_jqdata_namespace_missing_attr_fails_closed_tier2(
             "2024-07-01",
             "2024-09-30",
             "2024-09-30",
-            set(),  # Upstream bug: Oct 1-7 erroneously marked 312001 (open), Oct 11 also open
+            set(),  # Upstream bug: Oct 1-7 and Oct 11 erroneously marked 312001 (open)
             [
                 date(2024, 10, 8), date(2024, 10, 9), date(2024, 10, 10), date(2024, 10, 11),
                 date(2024, 10, 14), date(2024, 10, 15), date(2024, 10, 16), date(2024, 10, 17), date(2024, 10, 18),
             ],
-            date(2024, 10, 14),
+            date(2024, 10, 15),
         ),
         (
             "2024Q3",
@@ -874,6 +874,81 @@ def test_nere3695_c2_northbound_missing_or_short_a_share_calendar_fails_closed(b
     assert out_df["pub_date"].iloc[0] == date(2024, 8, 16)
     assert meta["quarantined_rows"] == 2
     assert meta["quarantine_reasons"] == {"unverifiable_northbound_pub_date": 2}
+
+
+# ---------------------------------------------------------------------------
+# NERE-3696 C1–C2: I1 Northbound 2024Q3 HK Chung Yeung (2024-10-11) exclusion
+# ---------------------------------------------------------------------------
+def test_northbound_q3_2024_excludes_chung_yeung() -> None:
+    """NERE-3696 C1: verbatim Reviewer regression excluding 2024-10-11 HK Chung Yeung closure."""
+    days = [date(2024, 10, day) for day in (8, 9, 10, 11, 14, 15)]
+    holdings = pd.DataFrame([{
+        "day": "2024-09-30", "link_id": 310001, "code": "600000.XSHG",
+    }])
+    upstream = pd.DataFrame({"day": days, "link_id": 310001, "type_id": 312001})
+    actual, _ = normalize_northbound_holdings(holdings, upstream, a_share_open_days=days)
+    assert actual["pub_date"].tolist() == [date(2024, 10, 15)]
+
+
+@pytest.mark.parametrize(
+    ("days", "with_link_id", "pass_a_share", "expected_pub", "expected_quarantine"),
+    [
+        (
+            [date(2024, 10, d) for d in (8, 9, 10, 11, 14)],
+            True,
+            True,
+            [],
+            {"unverifiable_northbound_pub_date": 1},
+        ),
+        (
+            [date(2024, 10, d) for d in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14)],
+            True,
+            False,
+            [],
+            {"unverifiable_northbound_pub_date": 1},
+        ),
+        (
+            [date(2024, 10, d) for d in (8, 9, 10, 11, 14)],
+            False,
+            True,
+            [],
+            {"unverifiable_northbound_pub_date": 1},
+        ),
+        (
+            [date(2024, 10, d) for d in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15)],
+            False,
+            False,
+            [date(2024, 10, 15)],
+            {},
+        ),
+    ],
+    ids=[
+        "c2_4_real_open_days_by_link",
+        "c2_polluted_oct1_7_and_11_without_a_share_arg",
+        "c2_4_real_open_days_shared_calendar",
+        "c1_shared_calendar_excludes_known_closed_dates",
+    ],
+)
+def test_nere3696_c2_northbound_known_closed_dates_fail_closed(
+    days: list[date],
+    with_link_id: bool,
+    pass_a_share: bool,
+    expected_pub: list[date],
+    expected_quarantine: dict[str, int],
+) -> None:
+    """NERE-3696 C2: fewer than 5 real open days after excluding known closed dates quarantines fail-closed."""
+    holdings = pd.DataFrame([{"day": "2024-09-30", "link_id": 310001, "code": "600000.XSHG"}])
+    upstream_data: dict[str, Any] = {"day": days, "type_id": 312001}
+    if with_link_id:
+        upstream_data["link_id"] = 310001
+    upstream = pd.DataFrame(upstream_data)
+    actual, meta = normalize_northbound_holdings(
+        holdings,
+        upstream,
+        a_share_open_days=days if pass_a_share else None,
+    )
+    assert actual["pub_date"].tolist() == expected_pub
+    assert meta["quarantine_reasons"] == expected_quarantine
 
 
 
