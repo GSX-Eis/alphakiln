@@ -816,6 +816,44 @@ def test_nere3607_alignment_scripts_direct_import_without_pythonpath(script_name
             0,
             0,
         ),
+        (
+            "r1_p1_1_sparse_one_finite_pair_with_inf_skipped",
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(5)],
+                ("2026-01-06", "S0", 1.0),
+                ("2026-01-06", "S1", float("inf")),
+            ],
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(5)],
+                ("2026-01-06", "S0", 1.0),
+                ("2026-01-06", "S1", float("inf")),
+            ],
+            "PASS",
+            True,
+            "2026-01-05",
+            0,
+            1,
+        ),
+        (
+            "r1_p1_1_sparse_two_finite_pairs_with_inf_degenerate",
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(5)],
+                ("2026-01-06", "S0", 100.0),
+                ("2026-01-06", "S1", 100.0),
+                ("2026-01-06", "S2", float("inf")),
+            ],
+            [
+                *[("2026-01-05", f"S{i}", float(i)) for i in range(5)],
+                ("2026-01-06", "S0", 100.00005),
+                ("2026-01-06", "S1", 100.0),
+                ("2026-01-06", "S2", float("inf")),
+            ],
+            "FAIL",
+            False,
+            "2026-01-06",
+            1,
+            2,
+        ),
     ],
 )
 def test_nere3644_cb1_sparse_degenerate_days_diagnosed_and_fail(
