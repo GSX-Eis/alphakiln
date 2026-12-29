@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from utils import pit_replay
-from utils.contracts.bar_contracts import _mask_unavailable_factor_values
+from utils.contracts.bar_contracts import ContractValidationError, _mask_unavailable_factor_values, _validate_aligned_factor_frame
 from utils.data_revision import capture_factor_inputs, factor_input_fingerprint, frame_digest
 from utils.market_db.identity import slot_market_db_identity
 from utils.slots.frame_helpers import (

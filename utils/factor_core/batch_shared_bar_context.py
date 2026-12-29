@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from utils.data_revision import frame_digest
 from utils.market_db.identity import slot_market_db_identity
 from utils.slots.batch_bar_context import (
     BatchMaterializationResult, BatchSharedBarContext, DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES,
@@ -19,7 +20,8 @@ from utils.slots.batch_bar_context import (
     _opt_str, _release_factor_batch_frames, _resolve_bar_feed_revision, _snapshot_factor_batch_frames,
     _validate_non_bool_int, get_active_batch_shared_bar_context,
 )
-from utils.slots.causal_scope import _ACTIVE_CAUSAL_PROBE_IDS
+from utils.slots.causal_scope import (_ACTIVE_CAUSAL_PROBE_IDS, _canonical_json_sha256, _normalize_scope_date, _resolve_scope_calendar_hash, resolve_reliable_data_revision)
+from utils.slots.frame_helpers import _clone_slot_attrs, utc_ns
 
 _TWO_STAGE_REASONS = frozenset({"dynamic_pit_intraday_two_stage", "intraday_two_stage"})
 

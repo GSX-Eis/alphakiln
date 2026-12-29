@@ -11,8 +11,10 @@ import pandas as pd
 
 from utils.contracts.bar_contracts import _mask_unavailable_factor_values
 from utils.contracts.factor_bridge import bar_factor_frame, mask_bar_grid_out_of_pool
+from utils.contracts.factor_contract import effective_factor_contract, explicit_pit_window, validate_positive_sessions
 from utils.data_revision import capture_factor_inputs, frame_digest
 from utils.market_db.identity import slot_market_db_identity
+from utils.pit_replay import resolve_warmup_sessions
 from utils.slots.intraday_clock import IntradaySessionSchedule, iter_lazy_intraday_session_chunks
 from utils.slots.intraday_protocol import (
     DEFAULT_INTRADAY_CHUNK_SESSIONS, INTRADAY_STREAMING_MODES, _PROOF_KEYS,

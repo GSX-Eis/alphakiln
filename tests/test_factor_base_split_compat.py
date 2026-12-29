@@ -159,3 +159,57 @@ def test_extracted_slot_helper_in_reader_and_causal_gate_closures(
     assert expected_key in closure
     import hashlib
     assert closure[expected_key] == hashlib.sha256((UTILS / rel_path).read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ('leaf', 'source', 'names'),
+    [
+        (
+            'batch_shared_bar_context', 'utils.slots.causal_scope',
+            '_canonical_json_sha256 _normalize_scope_date _resolve_scope_calendar_hash resolve_reliable_data_revision',
+        ),
+        ('batch_shared_bar_context', 'utils.slots.frame_helpers', '_clone_slot_attrs utc_ns'),
+        ('batch_shared_bar_context', 'utils.data_revision', 'frame_digest'),
+        (
+            'intraday_streaming', 'utils.contracts.factor_contract',
+            'effective_factor_contract explicit_pit_window validate_positive_sessions',
+        ),
+        ('intraday_streaming', 'utils.pit_replay', 'resolve_warmup_sessions'),
+        (
+            'slot_fast_path', 'utils.contracts.bar_contracts',
+            'ContractValidationError _validate_aligned_factor_frame',
+        ),
+    ],
+)
+def test_legacy_factor_core_imports(leaf: str, source: str, names: str) -> None:
+    """NERE-3567 Gate 1 R1 P1-1: preserve legacy in-repo symbol re-exports on slimmed leaves."""
+    from importlib import import_module
+
+    old_path = import_module(f'utils.factor_core.{leaf}')
+    definition = import_module(source)
+    for name in names.split():
+        assert getattr(old_path, name) is getattr(definition, name)
+
+
+def test_legacy_same_anchor_prefetch_miss_falls_back() -> None:
+    """NERE-3567 Gate 1 R1 P1-2: run_same_anchor_bar_slot keeps default reader & pit_replay fallback for legacy stubs."""
+    from types import SimpleNamespace
+    from utils.factor_core.slot_fast_path import run_same_anchor_bar_slot
+
+    seen_readers: list[object] = []
+
+    def _prefetch(*args, **kwargs):
+        seen_readers.append(kwargs.get('read_uncached_fn'))
+        return (None, None)
+
+    replay = SimpleNamespace(build_prefetched_bar_reader=_prefetch)
+    factor = SimpleNamespace(_slot_replay_module=lambda: replay)
+    clock = pd.DataFrame({'signal_available_at': pd.to_datetime(['2026-01-05'], utc=True)})
+    expected = pd.DataFrame({'factor_value': [1.0]})
+    mode, result = run_same_anchor_bar_slot(
+        factor, clock, clock,
+        remember_market_bars=lambda *args: None,
+        pit_replay_fn=lambda *args, **kwargs: expected,
+    )
+    assert mode == 'pit_replay' and result is expected
+    assert len(seen_readers) == 1 and callable(seen_readers[0])

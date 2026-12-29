@@ -333,18 +333,20 @@ def _bar_factor_change_break_cutoffs(factor: Any, full_window: pd.DataFrame, ful
     return ([], False) if matched[_AVAILABLE].isna().any() else (sorted({int(v) for v in utc_ns(matched[_AVAILABLE])}), True)
 
 
-def _resolve_bound_module(factor: Any, attr: str, fallback_cls: type | None = None) -> Any:
-    fn = getattr(factor, attr, None)
-    if callable(fn):
-        return fn()
-    if fallback_cls is None:
-        bindings_fn = getattr(factor, "_slot_execution_bindings", None)
-        if callable(bindings_fn):
-            fallback_cls = bindings_fn()[0]
-    cls_fn = getattr(fallback_cls, attr, None) if fallback_cls is not None else None
-    if callable(cls_fn):
-        return cls_fn()
+def _resolve_bound_module(factor: Any, attr: str, fallback_cls: type | None = None, *, required: bool = True) -> Any:
+    if callable(fn := getattr(factor, attr, None)): return fn()
+    if fallback_cls is None and callable(bfn := getattr(factor, "_slot_execution_bindings", None)): fallback_cls = bfn()[0]
+    if callable(cls_fn := getattr(fallback_cls, attr, None) if fallback_cls is not None else None): return cls_fn()
+    if not required: return None
     raise RuntimeError(f"Factor does not expose {attr}")
+
+
+def _default_read_slot_bars_uncached(factor: Any, *, execution: bool = False, expected=None, as_of=None, adjust_signal: bool = True):
+    from utils.data_store import trusted_framework_db_read
+    with trusted_framework_db_read():
+        return factor._slot_replay_module().read_slot_bars_batched(
+            factor, execution=execution, expected=expected, as_of=as_of, adjust_signal=adjust_signal,
+            bucket_strategy_fn=_bucket_strategy, metadata_for_fn=_metadata_for, raw_coverage_attrs_fn=_raw_coverage_attrs)
 
 
 def run_same_anchor_bar_slot(
@@ -357,12 +359,13 @@ def run_same_anchor_bar_slot(
 
     fallback = lambda: ("pit_replay", pit_replay_fn(self, clock, targets, force_recalculate=force_recalculate, remember=remember, calculate=True))
     if targets.empty: return fallback()
-    bar_bridge = bar_bridge_mod if bar_bridge_mod is not None else _resolve_bound_module(self, "_bar_bridge_module")
+    bar_bridge = bar_bridge_mod if bar_bridge_mod is not None else _resolve_bound_module(self, "_bar_bridge_module", required=False)
     replay_mod = self._slot_replay_module()
+    read_uncached = bar_bridge._read_slot_bars_uncached if bar_bridge is not None else _default_read_slot_bars_uncached
     max_cutoff = targets[_AVAILABLE].max()
     full_window = clock.loc[clock[_AVAILABLE].le(max_cutoff)]
     prefetched, full_grid = replay_mod.build_prefetched_bar_reader(
-        self, full_window, max_cutoff, read_uncached_fn=bar_bridge._read_slot_bars_uncached,
+        self, full_window, max_cutoff, read_uncached_fn=read_uncached,
         metadata_for_fn=_metadata_for, raw_coverage_attrs_fn=_raw_coverage_attrs,
         eager=True, prefetch_mode=ReplayPrefetchMode.RAW_PLUS_DYNAMIC_PIT,
     )
@@ -378,7 +381,7 @@ def run_same_anchor_bar_slot(
         else:
             segments[-1].append(cutoff)
         prev_ns = c_ns
-    if all(len(seg) == 1 for seg in segments): return fallback()
+    if all(len(seg) == 1 for seg in segments) or bar_bridge is None: return fallback()
 
     values, diagonals, coverage, window_bars = [], [], {}, None
     has_input_fp = self.slot.slot_data_fingerprint in (None, slot_market_db_identity(self.slot))
