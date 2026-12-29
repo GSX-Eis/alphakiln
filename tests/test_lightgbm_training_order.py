@@ -382,39 +382,52 @@ def test_sharpe_and_pearson_weight_validation_and_degenerate_fallback() -> None:
 
 
 @pytest.mark.parametrize(
-    "case_id,small_labels,scale,expect_small_zero_grad,zero_idx",
+    "case_id,preds,labels,scale,expect_small_zero_grad,zero_idx",
     [
         (
             "codex_b2_constant_float32_labels",
-            [0.45, 0.45, 0.45],
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, 0.45, 0.45, 0.45],
             2.0,
             True,
             None,
         ),
         (
             "opus_b2_near_tied_float32_labels",
-            [0.29999998, 0.3, 0.30000004],
+            [-0.7, 0.3, 1.2, 0.8, -0.1, 0.4, 0.1, -0.6],
+            [0.8, -0.2, 0.3, 0.1, -0.4, 0.29999998, 0.3, 0.30000004],
+            10.0,
+            False,
+            None,
+        ),
+        (
+            "collinear_near_tied_float32_labels",
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, 0.29999998, 0.3, 0.30000004],
             10.0,
             False,
             None,
         ),
         (
             "regular_nonconstant_mixed_group",
-            [-0.2, 0.5, -0.4],
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.5, -0.4],
             10.0,
             False,
             None,
         ),
         (
             "regular_mixed_group_with_zero_weight",
-            [-0.2, 0.5, -0.4],
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.5, -0.4],
             10.0,
             False,
             5,
         ),
         (
             "constant_active_labels_with_zero_weight_outlier",
-            [9.9, 0.45, 0.45],
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, 9.9, 0.45, 0.45],
             10.0,
             True,
             5,
@@ -423,15 +436,15 @@ def test_sharpe_and_pearson_weight_validation_and_degenerate_fallback() -> None:
 )
 def test_topk_sharpe_real_lgb_dataset_small_group_float64_scale_invariance(
     case_id: str,
-    small_labels: list[float],
+    preds: list[float],
+    labels: list[float],
     scale: float,
     expect_small_zero_grad: bool,
     zero_idx: int | None,
 ) -> None:
     """NERE-3581 (B2): real lgb.Dataset weight=1 folds to None with float32 labels; scaling preserves step & grad."""
     x = np.arange(16.0).reshape(8, 2)
-    p = np.array([-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2])
-    y = [0.2, -0.1, 0.4, -0.3, 0.1, *small_labels]
+    p = np.array(preds, dtype=float)
     base_w = np.ones(8, dtype=float)
     if zero_idx is not None:
         base_w[zero_idx] = 0.0
@@ -440,7 +453,7 @@ def test_topk_sharpe_real_lgb_dataset_small_group_float64_scale_invariance(
     def call(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         ds = lgb.Dataset(
             x,
-            label=y,
+            label=labels,
             group=[5, 3],
             weight=w,
             params={"verbosity": -1, "num_threads": 1, "min_data_in_bin": 1},

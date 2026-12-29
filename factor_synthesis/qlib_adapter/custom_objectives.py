@@ -258,7 +258,7 @@ class QlibCustomObjectives:
             rho = cov / (std_p * std_y)
             
             # Gradient of (-rho)
-            grad = -y_centered / (std_p * std_y) + rho * p_centered / var_p
+            grad = -(y_centered / (std_p * std_y)) + rho * (p_centered / var_p)
             
             # Hessian
             hess = np.ones(n) / (var_p + 1e-8)
