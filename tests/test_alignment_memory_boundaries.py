@@ -543,6 +543,15 @@ def test_nere3607_l2_l3_evidence_states_and_unilateral_factors(
             1,
             1,
         ),
+        (
+            "r2_p1_cloud_nan_day_keeps_cycle_diagnosis",
+            [(f"2024-01-03", f"S{i}", float("nan")) for i in range(1, 6)],
+            [(f"2024-01-03", f"S{i}", float(i)) for i in range(1, 6)],
+            "FAIL",
+            "2024-01-03",
+            1,
+            1,
+        ),
     ],
 )
 def test_nere3607_compare_factors_degenerate_diagnosis_and_summary(
@@ -555,7 +564,8 @@ def test_nere3607_compare_factors_degenerate_diagnosis_and_summary(
     expected_degen_count,
     expected_lt095_min,
 ):
-    """NERE-3607 C3 (I5): degenerate mismatch days enter worst_date_diagnosis, summary counts, and report."""
+    """NERE-3607 C3 + R1 P1-2 + R2 P1 (I5): degenerate mismatch days enter diagnosis, summary, report, and cycle verdict."""
+    from tools.alignment.alignment_cycle import _apply_comparison_verdict
     from tools.alignment.compare_factors import compare_single_factor, generate_report
 
     cloud_df = pd.DataFrame(cloud_rows, columns=["date", "code", "value"])
@@ -574,8 +584,18 @@ def test_nere3607_compare_factors_degenerate_diagnosis_and_summary(
         assert res["worst_date_diagnosis"]["degenerate_mismatch"] is False
         assert res["summary"]["min_spearman"] == 1.0
 
-    report_path = Path(generate_report([res], str(tmp_path / case_id)))
+    report_dir = tmp_path / case_id
+    report_path = Path(generate_report([res], str(report_dir)))
     assert expected_worst_date in report_path.read_text(encoding="utf-8")
+
+    stage = {}
+    _apply_comparison_verdict(stage, report_dir)
+    assert stage["ok"] is (expected_status == "PASS")
+    assert stage["worst_date_diagnosis"]["date"] == expected_worst_date
+    assert (report_dir / "worst_date_diagnosis.json").is_file()
+    if case_id == "r2_p1_cloud_nan_day_keeps_cycle_diagnosis":
+        assert res["stock_pool_overlap"] == 0.0
+        assert stage["reason"] == "missing_value"
 
 
 @pytest.mark.parametrize(

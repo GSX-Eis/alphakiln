@@ -209,7 +209,9 @@ def compare_single_factor(
         result["local_date_min"] = None
         result["local_date_max"] = None
     _civ = result["cloud_rows_in_local_range"]
-    result["stock_pool_overlap"] = (len(merged) / _civ) if _civ else None
+    result["stock_pool_overlap"] = (
+        (len(merged) / _civ) if _civ else (0.0 if one_sided_nan_dates else None)
+    )
 
     if merged.empty and not one_sided_nan_dates:
         result["status"] = "NO_OVERLAP"
