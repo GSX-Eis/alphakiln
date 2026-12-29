@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from factor_synthesis.core.top10_utility import (
+    filter_common_top10_context,
     prepare_top10_context,
     top10_net_utility,
 )
@@ -258,8 +259,16 @@ class PortfolioBoundaryReplacementStrategy(PreSelectionStrategy):
         context = prepare_top10_context(
             returns.to_numpy(), returns.index, top_k=self.top_k
         )
+        candidate_values = candidate.to_numpy()
+        baseline_values = baseline.to_numpy()
+        if context is not None:
+            context = filter_common_top10_context(
+                context, candidate_values, baseline_values
+            )
+            if len(context["rebalance_dates"]) < 2:
+                return None
         _, candidate_gross, candidate_turnover = top10_net_utility(
-            candidate.to_numpy(),
+            candidate_values,
             returns.to_numpy(),
             returns.index,
             top_k=self.top_k,
@@ -268,7 +277,7 @@ class PortfolioBoundaryReplacementStrategy(PreSelectionStrategy):
             prepared_context=context,
         )
         _, baseline_gross, baseline_turnover = top10_net_utility(
-            baseline.to_numpy(),
+            baseline_values,
             returns.to_numpy(),
             returns.index,
             top_k=self.top_k,

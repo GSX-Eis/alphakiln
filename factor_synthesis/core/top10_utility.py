@@ -45,6 +45,36 @@ def prepare_top10_context(
     }
 
 
+def filter_common_top10_context(
+    context: Mapping[str, Any],
+    *predictions: np.ndarray,
+) -> dict[str, Any]:
+    """Restrict a prepared context to weeks where all predictions have >= top_k finite scores."""
+    row_count = int(context["row_count"])
+    arrays = [np.asarray(prediction, dtype=float) for prediction in predictions]
+    for array in arrays:
+        if len(array) != row_count:
+            raise ValueError("prediction and prepared context lengths differ")
+
+    top_k = int(context["top_k"])
+    rebalance_dates = np.asarray(context["rebalance_dates"], dtype="datetime64[ns]")
+    row_positions = context["row_positions"]
+    keep_indices = [
+        idx
+        for idx, positions in enumerate(row_positions)
+        if all(
+            int(np.count_nonzero(np.isfinite(array[positions]))) >= top_k
+            for array in arrays
+        )
+    ]
+    keep = np.asarray(keep_indices, dtype=np.intp)
+    return {
+        **context,
+        "rebalance_dates": rebalance_dates[keep],
+        "row_positions": tuple(row_positions[idx] for idx in keep_indices),
+    }
+
+
 def _topk_exact(scores: np.ndarray, stock_ids: np.ndarray, top_k: int) -> np.ndarray:
     """Argpartition TopK with the exact ``(-score, stock_code)`` cutoff rule."""
     if len(scores) < top_k:
@@ -128,6 +158,7 @@ def top10_net_utility(
 
 __all__ = [
     "TOP10_UTILITY_VERSION",
+    "filter_common_top10_context",
     "prepare_top10_context",
     "top10_net_utility",
 ]
