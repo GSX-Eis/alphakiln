@@ -1026,6 +1026,59 @@ def test_nere3254_r1_p0_1_solo_liquidation_owner_takes_precedence(maps: dict[str
     assert events["C"].cashflow_count == 0
 
 
+@pytest.mark.parametrize("case", ["solo_paired_with_reopen", "two_grouped_same_ts_no_crosstalk", "multigroup_ungrouped_ins_rejected"])
+def test_nere3597_insurance_fund_attribution_and_multigroup_guard(case: str) -> None:
+    """NERE-3597 (I6): insurance_fund attributes cleanly alongside liquidation without index cross-talk and keeps multi-group fail-closed."""
+    d, inst = "2026-03-10", "BTCUSDT.BINANCE"
+    cal = SessionCalendar("UTC_24X7", d, "2026-03-11")
+    if case == "solo_paired_with_reopen":
+        fills = pa.Table.from_pylist([
+            dict(fill_id="f-000001", timestamp_utc=_utc(d, 0), instrument_id=inst, side="BUY", qty=10., price=100., multiplier=1., fee=0., spread_group_id="A"),
+            dict(fill_id="liq-close-000002", timestamp_utc=_utc(d, 4), instrument_id=inst, side="SELL", qty=10., price=50., multiplier=1., fee=0., spread_group_id=None, fill_kind="liquidation_close"),
+            dict(fill_id="f-000003", timestamp_utc=_utc(d, 4), instrument_id=inst, side="BUY", qty=1., price=50., multiplier=1., fee=0., spread_group_id="C"),
+        ], schema=TABLE_SCHEMAS["fills"])
+        cfs = pa.Table.from_pylist([
+            dict(cashflow_id="cf-liq-000001", timestamp_utc=_utc(d, 4), session_date=d, instrument_id=inst, kind="liquidation", amount=-2.5, currency="USDT", fx_rate_to_base=1.),
+            dict(cashflow_id="cf-ins-000002", timestamp_utc=_utc(d, 4), session_date=d, instrument_id=inst, kind="insurance_fund", amount=402.5, currency="USDT", fx_rate_to_base=1.),
+        ], schema=TABLE_SCHEMAS["cashflows"])
+        eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11"), session_date=d, equity=900., pnl=-100.)], schema=TABLE_SCHEMAS["equity"])
+        out = analyze_drop_top_k(_make_record(fills=fills, equity=eq, cashflows=cfs), k=1, book=1000., capital_base=1000., session_calendar=cal)
+        events = {e.event_id: e for e in out.ranked_events}
+        assert events["A"].is_closed and events["A"].cashflow_count == 2
+        assert events["A"].cashflow_pnl == pytest.approx(400.0) and events["A"].event_pnl == pytest.approx(-100.0)
+        assert events["C"].cashflow_count == 0 and events["C"].event_pnl == pytest.approx(0.0)
+        return
+    if case == "two_grouped_same_ts_no_crosstalk":
+        fills = pa.Table.from_pylist([
+            dict(fill_id="f-000001", timestamp_utc=_utc(d, 0), instrument_id=inst, side="BUY", qty=10., price=100., multiplier=1., fee=0., spread_group_id="A"),
+            dict(fill_id="f-000002", timestamp_utc=_utc(d, 0), instrument_id=inst, side="BUY", qty=5., price=100., multiplier=1., fee=0., spread_group_id="B"),
+            dict(fill_id="liq-close-000003", timestamp_utc=_utc(d, 4), instrument_id=inst, side="SELL", qty=10., price=50., multiplier=1., fee=0., spread_group_id="A", fill_kind="liquidation_close"),
+            dict(fill_id="liq-close-000004", timestamp_utc=_utc(d, 4), instrument_id=inst, side="SELL", qty=5., price=50., multiplier=1., fee=0., spread_group_id="B", fill_kind="liquidation_close"),
+        ], schema=TABLE_SCHEMAS["fills"])
+        cfs = pa.Table.from_pylist([
+            dict(cashflow_id="cf-liq-000001", timestamp_utc=_utc(d, 4), session_date=d, instrument_id=inst, kind="liquidation", amount=-2.5, currency="USDT", fx_rate_to_base=1.),
+            dict(cashflow_id="cf-ins-000002", timestamp_utc=_utc(d, 4), session_date=d, instrument_id=inst, kind="insurance_fund", amount=402.5, currency="USDT", fx_rate_to_base=1.),
+            dict(cashflow_id="cf-liq-000003", timestamp_utc=_utc(d, 4), session_date=d, instrument_id=inst, kind="liquidation", amount=-1.25, currency="USDT", fx_rate_to_base=1.),
+            dict(cashflow_id="cf-ins-000004", timestamp_utc=_utc(d, 4), session_date=d, instrument_id=inst, kind="insurance_fund", amount=201.25, currency="USDT", fx_rate_to_base=1.),
+        ], schema=TABLE_SCHEMAS["cashflows"])
+        eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11"), session_date=d, equity=850., pnl=-150.)], schema=TABLE_SCHEMAS["equity"])
+        out = analyze_drop_top_k(_make_record(fills=fills, equity=eq, cashflows=cfs), k=1, book=1000., capital_base=1000., session_calendar=cal)
+        events = {e.event_id: e for e in out.ranked_events}
+        assert events["A"].cashflow_pnl == pytest.approx(400.0) and events["A"].event_pnl == pytest.approx(-100.0)
+        assert events["B"].cashflow_pnl == pytest.approx(200.0) and events["B"].event_pnl == pytest.approx(-50.0)
+        return
+    fills = pa.Table.from_pylist([
+        dict(fill_id="f-000001", timestamp_utc=_utc(d, 0), instrument_id=inst, side="BUY", qty=1., price=100., multiplier=1., fee=0., spread_group_id="A"),
+        dict(fill_id="f-000002", timestamp_utc=_utc(d, 0), instrument_id=inst, side="BUY", qty=1., price=100., multiplier=1., fee=0., spread_group_id="B"),
+    ], schema=TABLE_SCHEMAS["fills"])
+    cfs = pa.Table.from_pylist([
+        dict(cashflow_id="cf-ins-000001", timestamp_utc=_utc(d, 4), session_date=d, instrument_id=inst, kind="insurance_fund", amount=10.0, currency="USDT", fx_rate_to_base=1.),
+    ], schema=TABLE_SCHEMAS["cashflows"])
+    eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11"), session_date=d, equity=1010., pnl=10.)], schema=TABLE_SCHEMAS["equity"])
+    with pytest.raises(ValueError, match="shared multi-group position"):
+        analyze_drop_top_k(_make_record(fills=fills, equity=eq, cashflows=cfs), k=1, book=1000., capital_base=1000., session_calendar=cal, cashflow_event_map={"cf-ins-000001": "A"})
+
+
 @pytest.mark.parametrize("n", [3, 5])
 def test_nere3254_r1_p0_2_fractional_liquidation_flattens_group(n: int) -> None:
     """NERE-3254 R1 P0-2 (I6): full-matched fractional liquidation flattens group state, timeline, and deltas without float residue."""

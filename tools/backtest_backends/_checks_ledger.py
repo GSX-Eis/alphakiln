@@ -19,7 +19,9 @@ from tools.backtest_backends._contract_specs import (
     _latest_causal_bar, _norm_date, _req, _req_finite_float,
 )
 from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_FUNDING_RATES, SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, _complete_bars
-from utils.contracts.execution_record import ExecutionRecord
+from utils.contracts.execution_record import (
+    ExecutionRecord, ISOLATED_LIQUIDATION_ACCOUNTING_V1, LIQUIDATION_ACCOUNTING_MODES,
+)
 from utils.contracts.execution_rules import funding_settlement_hour_matches
 from utils.session_calendar import CalendarCoverageError, SessionCalendar
 
@@ -160,7 +162,7 @@ def _check_cashflows(
             raise _CheckFailed(E, f"cashflow {cf_id!r}: timestamp {ts_utc} outside calendar coverage ({exc})") from exc
         if owner is not None:
             segs = sess_segs.get(s_date)
-            liq_close_end = str(row.kind) == "liquidation" and segs is not None and ts_ns == segs[-1][1]
+            liq_close_end = str(row.kind) in ("liquidation", "insurance_fund") and segs is not None and ts_ns == segs[-1][1]
             _req(
                 owner.session_date == s_date or liq_close_end,
                 E,
@@ -391,12 +393,36 @@ def _check_mark_liquidations(
     verification_policy: VerificationPolicy | None = None,
     batch_check: _SignalBatchCheck | None = None,
     price_eps: float = 1e-9,
+    liquidation_accounting: str | None = None,
 ) -> None:
     """Verify reported liquidations AND independently detect omitted mandatory MMR liquidations causally."""
     E = ImportCheckId.EQUITY_MISMATCH
     policy = verification_policy or VerificationPolicy()
     _req(margin_mode in ("cross", "isolated"), E, f"Unsupported margin_mode {margin_mode!r}")
-    _, liq_events = _check_liquidation_fee_cashflows(matched_fills, cashflows_by_sess, liquidation_fee_rate=liquidation_fee_rate, equity_atol=equity_atol)
+    _req(
+        liquidation_accounting is None or liquidation_accounting in LIQUIDATION_ACCOUNTING_MODES,
+        E,
+        f"Unsupported liquidation_accounting {liquidation_accounting!r}",
+    )
+    liq_fills, liq_events = _check_liquidation_fee_cashflows(matched_fills, cashflows_by_sess, liquidation_fee_rate=liquidation_fee_rate, equity_atol=equity_atol)
+    ins_cfs_by_key: dict[tuple[str, int], tuple[str, Mapping[str, Any]]] = {}
+    for s_d, rows in cashflows_by_sess.items():
+        for cf in rows:
+            if cf["kind"] != "insurance_fund":
+                continue
+            _req(margin_mode == "isolated", E, f"Insurance fund cashflow {cf['cashflow_id']!r} is forbidden in margin_mode={margin_mode!r}")
+            _req(bool(cf.get("instrument_id")), E, f"Insurance fund cashflow {cf['cashflow_id']!r} requires non-empty instrument_id")
+            amt = float(cf["base_amount"])
+            _req(math.isfinite(amt) and amt > equity_atol, E, f"Insurance fund cashflow {cf['cashflow_id']!r} must have amount > {equity_atol}, got {amt!r}")
+            ikey = (str(cf["instrument_id"]), int(cf["ts_ns"]))
+            _req(ikey not in ins_cfs_by_key, E, f"Duplicate insurance_fund cashflow for {ikey}: {cf['cashflow_id']!r}")
+            lf = liq_fills.get(ikey)
+            _req(
+                lf is not None and lf.get("fill_kind") == "liquidation_close" and str(lf["session_date"]) == s_d,
+                E,
+                f"Insurance fund cashflow {cf['cashflow_id']!r} at {(ikey[0], ikey[1], s_d)} has no matching isolated liquidation_close fill",
+            )
+            ins_cfs_by_key[ikey] = (s_d, cf)
     has_mmr = isinstance(maintenance_margin_rates, Mapping) and bool(maintenance_margin_rates)
     if liq_events:
         _req(has_mmr, E, "Mark-price liquidation requires trusted non-empty maintenance_margin_rates")
@@ -481,6 +507,7 @@ def _check_mark_liquidations(
     exposure: dict[str, tuple[int, str]] = {}
     last_mark: dict[str, _BarRow] = {}
     verified_events: set[tuple[str, int, str]] = set()
+    verified_ins_keys: set[tuple[str, int, str]] = set()
 
     def _apply_fill(f: Mapping[str, Any]) -> None:
         inst, dq, px = str(f["instrument_id"]), float(f["signed_qty"]), float(f["price"])
@@ -549,9 +576,13 @@ def _check_mark_liquidations(
             funded_cids: set[str] = set()
             funded_venues: set[str] = set()
             liq_cfs_here: list[Mapping[str, Any]] = []
+            ins_cfs_here: list[Mapping[str, Any]] = []
             for c in cfs_here:
                 if c["kind"] == "liquidation":
                     liq_cfs_here.append(c)
+                    continue
+                if c["kind"] == "insurance_fund":
+                    ins_cfs_here.append(c)
                     continue
                 cid_c = c.get("instrument_id")
                 amt = float(c["base_amount"])
@@ -664,12 +695,56 @@ def _check_mark_liquidations(
                                 has_later_same_sess = (not strict_clock) and any(lc == c and lt >= ts_ns for lc, lt in liq_fills_by_s.get(s, ()))
                                 _req(c in fully_liq_cids or has_later_same_sess, E, f"Missing required cross liquidation for {c} (venue={v_k}) on {s} at {ts_ns}: equity={adverse_eq:.6f} < maint_req={maint_req:.6f}")
 
-            # 4. Apply liquidation fills & fees, then regular fills at (s, ts_ns)
+            # 4. Apply liquidation fills, fees, & isolated insurance fund compensation, then regular fills at (s, ts_ns)
+            liq_cf_by_inst = {str(c["instrument_id"]): float(c["base_amount"]) for c in liq_cfs_here if c.get("instrument_id")}
+            ins_cf_by_inst = {str(c["instrument_id"]): c for c in ins_cfs_here if c.get("instrument_id")}
             for lf in liq_fills_here:
+                if margin_mode == "isolated" and lf.get("fill_kind") == "liquidation_close":
+                    inst = str(lf["instrument_id"])
+                    dq, px, mult, fv = float(lf["signed_qty"]), float(lf["price"]), float(lf["multiplier"]), float(lf["fee"])
+                    old_q, old_avg = qty.get(inst, 0.0), avg_e.get(inst, 0.0)
+                    cq = 0.0 if (abs(old_q) <= qty_eps or old_q * dq > 0.0) else min(abs(old_q), abs(dq))
+                    realized = ((1.0 if old_q > 0.0 else -1.0) * cq * (px - old_avg) * mult) if cq > 0.0 else 0.0
+                    expected_ins = max(0.0, -math.fsum((iso_m.get(inst, 0.0), realized, -fv, liq_cf_by_inst.get(inst, 0.0))))
+                    ins_cf = ins_cf_by_inst.get(inst)
+                    if liquidation_accounting == ISOLATED_LIQUIDATION_ACCOUNTING_V1:
+                        if expected_ins > equity_atol:
+                            _req(
+                                ins_cf is not None, E,
+                                f"Missing required insurance_fund cashflow for isolated liquidation ({inst}) on {s} at {ts_ns}: expected={expected_ins:.12g}",
+                            )
+                            assert ins_cf is not None
+                            act_ins = float(ins_cf["base_amount"])
+                            _req(
+                                math.isclose(act_ins, expected_ins, rel_tol=1e-9, abs_tol=max(equity_atol, 4.0 * math.ulp(expected_ins))),
+                                E,
+                                f"Insurance fund cashflow {ins_cf['cashflow_id']!r} ({inst}) amount={act_ins:.12g} != expected={expected_ins:.12g}",
+                            )
+                            verified_ins_keys.add((inst, ts_ns, s))
+                        elif ins_cf is not None:
+                            raise _CheckFailed(
+                                E,
+                                f"Unexpected insurance_fund cashflow {ins_cf['cashflow_id']!r} for non-bankrupt isolated liquidation ({inst}) on {s} at {ts_ns}: expected={expected_ins:.12g}",
+                            )
+                    elif ins_cf is not None:
+                        _req(
+                            expected_ins > equity_atol, E,
+                            f"Unbacked insurance_fund cashflow {ins_cf['cashflow_id']!r} for non-bankrupt isolated liquidation ({inst}) on {s} at {ts_ns}: expected={expected_ins:.12g}",
+                        )
+                        act_ins = float(ins_cf["base_amount"])
+                        _req(
+                            math.isclose(act_ins, expected_ins, rel_tol=1e-9, abs_tol=max(equity_atol, 4.0 * math.ulp(expected_ins))),
+                            E,
+                            f"Insurance fund cashflow {ins_cf['cashflow_id']!r} ({inst}) amount={act_ins:.12g} != expected={expected_ins:.12g}",
+                        )
+                        verified_ins_keys.add((inst, ts_ns, s))
                 _apply_fill(lf)
             for lc in liq_cfs_here:
                 v_c = _cf_venue(lc)
                 wallet[v_c] += float(lc["base_amount"])
+            for ic in ins_cfs_here:
+                v_c = _cf_venue(ic)
+                wallet[v_c] += float(ic["base_amount"])
             if batch_check is not None:
                 batch_check.verify(reg_fills_here, qty, avg_e, wallet, _venue_of, last_mark)
             for rf in reg_fills_here:
@@ -679,6 +754,8 @@ def _check_mark_liquidations(
 
     for inst, ts_ns, s_date, label in liq_events:
         _req((inst, ts_ns, s_date) in verified_events, E, f"Unverified liquidation {label} ({inst}) on {s_date}")
+    for (inst, ts_ns), (s_date, ic) in ins_cfs_by_key.items():
+        _req((inst, ts_ns, s_date) in verified_ins_keys, E, f"Unverified insurance_fund cashflow {ic['cashflow_id']!r} ({inst}) on {s_date}")
 
 
 def _check_bar_close_liquidations(
@@ -694,6 +771,12 @@ def _check_bar_close_liquidations(
 ) -> None:
     """Independently verify bar_close liquidation_close and deferred liquidation_open fills against MMR breaches."""
     E = ImportCheckId.EQUITY_MISMATCH
+    for s_cf, rows in cashflows_by_sess.items():
+        for c in rows:
+            _req(
+                str(c.get("kind", "")) != "insurance_fund", E,
+                f"Bar-close liquidation verification rejects 'insurance_fund' cashflow {c.get('cashflow_id')!r} on {s_cf}",
+            )
     has_liq = any(_is_liq_fill(f) for f in matched_fills)
     if not has_liq and batch_check is None:
         return

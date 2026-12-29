@@ -268,8 +268,12 @@ def import_execution_record(
             cf_pdf = record.cashflows.to_pandas()
             cf_ts_arr = record.cashflows["timestamp_utc"].cast(pa.int64()).to_numpy(zero_copy_only=False)
             for c_i, c_row in enumerate(cf_pdf.itertuples(index=False)):
-                if str(c_row.kind) == "liquidation" and c_row.instrument_id is not None and pd.notna(c_row.instrument_id):
-                    liq_cf_sessions[(str(c_row.instrument_id).strip(), int(cf_ts_arr[c_i]))] = str(c_row.session_date).strip()
+                if c_row.instrument_id is not None and pd.notna(c_row.instrument_id):
+                    c_kind = str(c_row.kind)
+                    if c_kind == "liquidation":
+                        liq_cf_sessions[(str(c_row.instrument_id).strip(), int(cf_ts_arr[c_i]))] = str(c_row.session_date).strip()
+                    elif c_kind == "insurance_fund":
+                        liq_cf_sessions.setdefault((str(c_row.instrument_id).strip(), int(cf_ts_arr[c_i])), str(c_row.session_date).strip())
         raw_dp_by_sess: dict[str, dict[str, float]] = {}
         for dp_row in record.daily_positions.to_pandas().itertuples(index=False):
             raw_dp_by_sess.setdefault(str(dp_row.session_date), {})[str(dp_row.instrument_id)] = float(dp_row.qty)
@@ -360,6 +364,7 @@ def import_execution_record(
                 liquidation_fee_rate=opts.liquidation_fee_rate,
                 sess_segs=sess_segs, costs_other=costs_other,
                 funding_schedule=funding_schedule, verification_policy=policy, price_eps=opts.price_eps,
+                liquidation_accounting=record.metadata.liquidation_accounting,
             )
         else:
             funding_verified = opts.carry_model_kind != "none" and (

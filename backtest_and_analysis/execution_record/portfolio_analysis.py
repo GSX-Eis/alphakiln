@@ -258,18 +258,19 @@ def _build_events(
     if cfs.num_rows > 0:
         cf_ts = cfs["timestamp_utc"].cast(_TS_UTC).cast(pa.int64()).to_numpy(zero_copy_only=False)
         bounds = {eid: (min(a["sessions"]), max(a["sessions"])) for eid, a in accs.items()}
-        liq_cf_idx: dict[tuple[str, int, str], int] = {}
+        liq_cf_idx: dict[tuple[str, int, str, str], int] = {}
         for cid, ts_j, sess_j, inst_j, kind_j, amt_j, fx_j in zip(
             cfs["cashflow_id"].to_pylist(), cf_ts, cfs["session_date"].to_pylist(),
             cfs["instrument_id"].to_pylist(), cfs["kind"].to_pylist(),
             cfs["amount"].to_pylist(), cfs["fx_rate_to_base"].to_pylist(),
         ):
             pnl_j, targets, kind_l = float(amt_j) * float(fx_j), [], kind_j.strip().lower()
-            if kind_l == "liquidation" and inst_j is not None and inst_j in timeline:
+            if kind_l in ("liquidation", "insurance_fund") and inst_j is not None and inst_j in timeline:
                 liq_key = (inst_j, int(ts_j), sess_j)
                 if matched_groups := liq_fill_groups.get(liq_key):
-                    idx = liq_cf_idx.get(liq_key, 0)
-                    liq_cf_idx[liq_key] = idx + 1
+                    idx_key = (*liq_key, kind_l)
+                    idx = liq_cf_idx.get(idx_key, 0)
+                    liq_cf_idx[idx_key] = idx + 1
                     owner, verified_owner = matched_groups[min(idx, len(matched_groups) - 1)]
                     targets = [(owner, 1.0)] if verified_owner else ([(cf_map[cid], 1.0)] if cid in cf_map else [(owner, 1.0)])
                 else:

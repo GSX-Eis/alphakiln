@@ -848,11 +848,24 @@ def test_isolated_bankruptcy_preserves_healthy_leg(tmp_path: Path) -> None:
         _mark_4h(_C, days, lambda s, h: (100.0,) * 3)
         + _mark_4h(alt, days, lambda s, h: (30.0,) * 3 if s == _S1 or h >= 4 else (10.0,) * 3)
     )
-    _, _, rec = _replay(
+    env, res, rec = _replay(
         tmp_path, [_signal(_S0, 0, -1.0, alt), _signal(_S0, 0, 0.5), _signal(_S1, 0, 0.5)],
         bars=bars, marks=marks, specs={cid: {"qty_step": 1.0} for cid in (_C, alt)},
     )
-    assert [r["qty"] for r in rec.daily_positions.to_pylist() if r["session_date"] == _S1 and r["instrument_id"] == _C] == [50.0]
+    # ALT loss (-20,000 - 150) is capped at its 1,000 iso_margin (+19,150 insurance_fund), leaving wallet=9,000 -> S1 target 0.5*9000/100=45.
+    ins = [r for r in rec.cashflows.to_pylist() if r["kind"] == "insurance_fund"]
+    assert len(ins) == 1 and ins[0]["amount"] == pytest.approx(19_150.0)
+    assert [r["qty"] for r in rec.daily_positions.to_pylist() if r["session_date"] == _S1 and r["instrument_id"] == _C] == [45.0]
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1, alt: 0.1},
+            maintenance_margin_rates={_C: 0.05, alt: 0.05}, liquidation_fee_rate=0.005,
+        ),
+    )
+    assert imp.ok, imp.error
 
 
 def test_future_venue_does_not_resize_earlier_fill(tmp_path: Path) -> None:
@@ -2988,10 +3001,11 @@ def test_nere3254_cb1_engine_liquidation_group_attribution(tmp_path: Path, case:
         res = analyze_drop_top_k(rec, **args)
         by_id = {e.event_id: e for e in res.ranked_events}
         assert sorted(by_id) == ["A", "C"]
-        assert by_id["A"].is_closed is True and by_id["A"].event_pnl == pytest.approx(-20.9)
+        # Isolated insurance-fund cap bounds A's loss at iso_margin=20.0 (realized -20.0, liq -0.9, ins +0.9).
+        assert by_id["A"].is_closed is True and by_id["A"].event_pnl == pytest.approx(-20.0)
         assert by_id["C"].is_closed is False and by_id["C"].cashflow_count == 0 and by_id["C"].event_pnl == pytest.approx(0.0)
     else:
-        expected = -20.9 if case == "solo_20_9" else -30.35
+        expected = -20.0 if case == "solo_20_9" else -10.0
         res = analyze_drop_top_k(rec, **args)
         assert [(e.event_id, e.is_closed, e.event_pnl) for e in res.ranked_events] == [
             ("A", True, pytest.approx(expected)),
@@ -3743,7 +3757,7 @@ def test_i5_midnight_recovery_prefix_uses_previous_session_mark(
     ("late_pre_open", "cross", 8, [(8, 1.)], [("BUY", 80.)], 1000.),
     ("late_pre_add_range", "isolated", 1, [(0, .083), (8, .99)], [("BUY", 1.), ("BUY", 9.)], 1020.),
     ("overlap_safe", "isolated", 1, [(8, 1.)], [("BUY", 10.)], 1000.),
-    ("overlap_breach", "isolated", 1, [(8, 1.)], [("BUY", 10.), ("SELL", 10.)], 796.),
+    ("overlap_breach", "isolated", 1, [(8, 1.)], [("BUY", 10.), ("SELL", 10.)], 900.),
     ("funding", "isolated", 1, [(8, 1.)], [("BUY", 10.), ("SELL", 10.)], 935.),
     ("funding", "cross", 8, [(8, 1.)], [("BUY", 80.), ("SELL", 80.)], 320.),
 ])
@@ -3856,7 +3870,7 @@ def test_delayed_mark_cross_prefix(tmp_path, future):
     assert result.ok, result.error
 
 
-@pytest.mark.parametrize("point,rate,equity", [(99., .06, 9925.65), (90., None, 9895.50)])
+@pytest.mark.parametrize("point,rate,equity", [(99., .06, 9925.65), (90., None, 9900.0)])
 def test_midnight_point_mark_liquidates_after_bar_close_entry(tmp_path, point, rate, equity):
     t = _ts(f"{_S1}T00:00:00Z")
     marks = pd.DataFrame(_mark_4h(_C, [_S0, _S1], lambda *_: (100.,) * 3))
@@ -3868,10 +3882,12 @@ def test_midnight_point_mark_liquidates_after_bar_close_entry(tmp_path, point, r
         rules=_perp_rules(fill_kind="bar_close", fee_rate=0, settlement_hours=[8]),
         cfg=CryptoPerpConfig(initial_capital=10000, margin_mode="isolated"),
     )
+    assert rec.metadata.liquidation_accounting == "isolated_insurance_cap_v1"
     assert rec.fills["timestamp_utc"].to_pylist() == [t, t]
     assert rec.fills["price"].to_pylist() == [100., point]
     assert rec.equity["equity"].to_pylist() == pytest.approx([10000., equity])
-    assert rec.cashflows["amount"].to_pylist() == pytest.approx([-4.5] if rate is None else [-59.4, -4.95])
+    assert rec.cashflows["amount"].to_pylist() == pytest.approx([-4.5, 4.5] if rate is None else [-59.4, -4.95])
+    assert rec.cashflows["kind"].to_pylist() == (["liquidation", "insurance_fund"] if rate is None else ["funding", "liquidation"])
     kwargs = dict(
         signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
@@ -4318,4 +4334,243 @@ def test_nere3549_fractional_instrument_spec(tmp_path: Path, via_slot: bool) -> 
         snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
     )
     assert read_execution_record(result.record_dir) is not None
+
+
+@pytest.mark.parametrize("case", ["c1_free_margin_intact", "c2_full_cap_bankrupt", "c3_healthy_leg_survives"])
+def test_nere3597_c1_c2_c3_isolated_insurance_cap_and_bankruptcy_boundary(tmp_path: Path, case: str) -> None:
+    """NERE-3597 C1/C2/C3 (I6): isolated cap protects free margin, marks full-cap wipeout bankrupted, and preserves healthy legs."""
+    alt = "ALTUSDT.BINANCE"
+    days = [_S0, _S1]
+    if case == "c3_healthy_leg_survives":
+        # init_cap=150, margin_basis: Leg A (_C) takes 100 iso_margin (10@100), Leg B (alt) takes 50 iso_margin (50@10) -> free_margin=0.
+        bars = _bars_4h(_C, days, 100.0) + _bars_4h(alt, days, 10.0)
+        marks = pd.DataFrame(
+            _mark_4h(_C, days, lambda s, h: (50.0,) * 3 if (s == _S0 and h >= 4) or s == _S1 else (100.0,) * 3)
+            + _mark_4h(alt, days, lambda *_: (10.0,) * 3)
+        )
+        sigs = [_signal(_S0, 0, 10.0 / 1.5, _C), _signal(_S0, 0, 5.0 / 1.5, alt), _signal(_S1, 0, 5.0, alt), _signal(_S1, 4, 7.0, alt)]
+        cfg = CryptoPerpConfig(initial_capital=150.0, margin_mode="isolated", liquidation_fee_rate=0.005)
+        env, res, rec = _replay(tmp_path, sigs, bars=bars, marks=marks, cfg=cfg, specs={_C: {"qty_step": 1.0}, alt: {"qty_step": 1.0}})
+        cfs = [(r["kind"], r["instrument_id"], r["amount"]) for r in rec.cashflows.to_pylist()]
+        assert cfs == [("liquidation", _C, pytest.approx(-2.5)), ("insurance_fund", _C, pytest.approx(402.5))]
+        assert rec.equity["equity"].to_pylist() == pytest.approx([50.0, 50.0])
+        assert res.venue_equities["BINANCE"] == pytest.approx(50.0)
+        dp = {(r["session_date"], r["instrument_id"]): r["qty"] for r in rec.daily_positions.to_pylist()}
+        assert dp[(_S0, _C)] == 0.0 and dp[(_S0, alt)] == 50.0
+        # Venue is NOT bankrupted: S1 reduces Leg B 50 -> 25 at 00:00 then adds back 25 -> 35 at 04:00.
+        assert dp[(_S1, alt)] == 35.0
+        imp = import_execution_record(
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+            market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+            options=ImportVerificationOptions(
+                initial_capital=150.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+                require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1, alt: 0.1},
+                maintenance_margin_rates={_C: 0.05, alt: 0.05}, liquidation_fee_rate=0.005,
+            ),
+        )
+        assert imp.ok, imp.error
+        return
+
+    init_cap = 1000.0 if case == "c1_free_margin_intact" else 100.0
+    tw_open = 1.0 if case == "c1_free_margin_intact" else 10.0
+    bars = _bars_4h(_C, days, 100.0)
+    marks = pd.DataFrame(_mark_4h(_C, days, lambda s, h: (50.0,) * 3 if s == _S0 and h >= 4 else (100.0,) * 3))
+    sigs = [_signal(_S0, 0, tw_open), _signal(_S1, 0, 0.5)]
+    cfg = CryptoPerpConfig(initial_capital=init_cap, margin_mode="isolated", liquidation_fee_rate=0.005)
+    env, res, rec = _replay(tmp_path, sigs, bars=bars, marks=marks, cfg=cfg, specs={_C: {"qty_step": 1.0}})
+    fills = rec.fills.to_pylist()
+    assert fills[0]["price"] == 100.0 and fills[1]["price"] == 50.0 and fills[1]["fill_kind"] == "liquidation_close"
+    assert fills[1]["fee"] == 0.0
+    cfs = [(r["kind"], r["amount"]) for r in rec.cashflows.to_pylist()]
+    assert cfs == [("liquidation", pytest.approx(-2.5)), ("insurance_fund", pytest.approx(402.5))]
+    assert rec.metadata.liquidation_accounting == "isolated_insurance_cap_v1"
+    if case == "c1_free_margin_intact":
+        assert rec.equity["equity"].to_pylist()[0] == pytest.approx(900.0)
+        # Not bankrupted -> S1 signal opens new position cleanly (0.5 * 900 / 100 = 4.0).
+        assert len(fills) == 3 and fills[2]["qty"] == 4.0
+    else:
+        assert rec.equity["equity"].to_pylist() == pytest.approx([0.0, 0.0])
+        # Bankrupted -> S1 signal cannot open any new position.
+        assert len(fills) == 2
+        # Event-driven L2 path also rejects post-bankruptcy open with 'venue_bankrupted'.
+        l2_rows = [
+            dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T00:00:00Z"), sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T08:00:00Z"), sequence=2, bid_prices=[50.0], bid_sizes=[100.0], ask_prices=[50.0], ask_sizes=[100.0]),
+            dict(instrument_id=_C, timestamp_utc=_ts(f"{_S1}T00:00:00Z"), sequence=3, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+        ]
+        rejects: list[str | None] = []
+
+        class _ProbeStrat(CryptoPerpStrategy):
+            def on_step(self, ctx: PerpContext) -> None:
+                if ctx.ts_ns == _ts(f"{_S0}T00:00:00Z").value:
+                    ctx.submit_order(_C, "BUY", 10.0)
+                elif ctx.ts_ns == _ts(f"{_S1}T00:00:00Z").value:
+                    rejects.append(ctx.submit_order(_C, "BUY", 1.0).reject_reason)
+
+        env_l2 = _build_crypto_env(
+            tmp_path / "l2_bankrupt", bars_rows=bars, signal_rows=[_signal(_S0, 0, 0.0)],
+            specs={_C: {"qty_step": 1.0}}, mark_df=marks, l2_df=pd.DataFrame(l2_rows), start=_S0, end=_S1,
+        )
+        run_crypto_perp_backtest(
+            record_dir=tmp_path / "l2_rec", snapshot_dir=env_l2["snap"], signal_pack=env_l2["signal_dir"],
+            slot=env_l2["slot"], contract_specs=env_l2["specs"], rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.0),
+            config=cfg, bundle_hash=env_l2["bundle"].bundle_hash, signal_file_sha256=env_l2["signal_sha"],
+            snapshot_manifest_sha256=env_l2["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+            strategy=_ProbeStrat(),
+        )
+        assert rejects == ["venue_bankrupted"]
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=init_cap, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        ),
+    )
+    assert imp.ok, imp.error
+
+
+@pytest.mark.parametrize("fill_kind", ["bar_open", "l2_orderbook"])
+def test_nere3597_c4_trigger_vs_exec_price_and_regular_fee(tmp_path: Path, fill_kind: str) -> None:
+    """NERE-3597 C4 (I6): mark low triggers MMR while close/L2 VWAP executes with fee_rate>0; whole deficit capped, 0 free-margin erosion."""
+    # Entry 10 @ 100 -> open_fee = 10*100*0.01 = 10, iso_margin = 100, free_margin = 1000 - 10 - 100 = 890.
+    # Mark bar 04:00-08:00: low=80 (triggers MMR), close=88. Bar mode executes at 88; L2 mode sweeps 5@86 + 5@82 -> VWAP=84.
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (80.0, 100.0, 88.0) if h == 4 else (100.0,) * 3))
+    l2_df = None
+    if fill_kind == "l2_orderbook":
+        l2_df = pd.DataFrame([
+            dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T00:00:00Z"), sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T08:00:00Z"), sequence=2, bid_prices=[86.0, 82.0], bid_sizes=[5.0, 10.0], ask_prices=[88.0], ask_sizes=[10.0]),
+        ])
+    env, res, rec = _replay(
+        tmp_path, [_signal(_S0, 0, 1.0)], days=(_S0,), marks=marks, l2=l2_df,
+        rules=_perp_rules(fill_kind=fill_kind, fee_rate=0.01),
+        cfg=CryptoPerpConfig(initial_capital=1000.0, margin_mode="isolated", fee_rate=0.01, liquidation_fee_rate=0.005),
+    )
+    exp_px = 84.0 if fill_kind == "l2_orderbook" else 88.0
+    exp_fv = 10.0 * exp_px * 0.01
+    exp_lf = 10.0 * exp_px * 0.005
+    exp_realized = 10.0 * (exp_px - 100.0)
+    exp_ins = -(100.0 + exp_realized - exp_fv - exp_lf)
+    liq_fill = rec.fills.to_pylist()[1]
+    assert liq_fill["fill_kind"] == "liquidation_close"
+    assert liq_fill["price"] == pytest.approx(exp_px)
+    assert liq_fill["fee"] == pytest.approx(exp_fv)
+    cfs = {r["kind"]: r["amount"] for r in rec.cashflows.to_pylist()}
+    assert cfs["liquidation"] == pytest.approx(-exp_lf)
+    assert cfs["insurance_fund"] == pytest.approx(exp_ins)
+    # Free margin after opening fee (1000 - 10 - 100 = 890) suffers 0 erosion.
+    assert rec.equity["equity"].to_pylist() == pytest.approx([890.0])
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=1000.0, fill_model=fill_kind, valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        ),
+    )
+    assert imp.ok, imp.error
+
+
+@pytest.mark.parametrize("subcase", ["neg_funding_no_cap", "neg_funding_pierces_iso", "pos_funding_thickens_then_crash"])
+def test_nere3597_c5_funding_plus_liquidation_three_substates(tmp_path: Path, subcase: str) -> None:
+    """NERE-3597 C5 (I6): funding + liquidation across non-bankrupt, negative-funding blowout, and positive-funding absorption."""
+    if subcase == "neg_funding_no_cap":
+        t = _ts(f"{_S1}T00:00:00Z")
+        marks = pd.DataFrame(_mark_4h(_C, [_S0, _S1], lambda *_: (100.0,) * 3))
+        marks.loc[marks["timestamp_utc"] == t, "mark_close"] = 99.0
+        marks = marks[["instrument_id", "timestamp_utc", "mark_close"]]
+        funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, funding_rate=0.06)])
+        env, res, rec = _replay(
+            tmp_path, [_signal(_S0, 20, 0.1)], marks=marks, funding=funding,
+            rules=_perp_rules(fill_kind="bar_close", fee_rate=0.0, settlement_hours=[8]),
+            cfg=CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated", liquidation_fee_rate=0.005),
+        )
+        assert [r["kind"] for r in rec.cashflows.to_pylist()] == ["funding", "liquidation"]
+        assert rec.equity["equity"].to_pylist()[-1] == pytest.approx(9925.65)
+        fill_m, hours = "bar_close", [8]
+    elif subcase == "neg_funding_pierces_iso":
+        # Long 100 @ 100 -> iso_margin=1000, free_margin=9000; funding=-1500 -> iso_margin=-500, lf=50 -> insurance_fund=+550, equity=9000.
+        when = _ts(f"{_S0}T08:00:00Z")
+        marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100.0,) * 3))
+        funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=when, funding_rate=0.15)])
+        env, res, rec = _replay(
+            tmp_path, [_signal(_S0, 0, 1.0)], days=(_S0,), marks=marks, funding=funding,
+            rules=_perp_rules(fill_kind="bar_open", fee_rate=0.0, settlement_hours=[8]),
+            cfg=CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated", liquidation_fee_rate=0.005),
+        )
+        cfs = [(r["kind"], r["amount"]) for r in rec.cashflows.to_pylist()]
+        assert cfs == [("funding", pytest.approx(-1500.0)), ("liquidation", pytest.approx(-50.0)), ("insurance_fund", pytest.approx(550.0))]
+        assert rec.equity["equity"].to_pylist() == pytest.approx([9000.0])
+        fill_m, hours = "bar_open", [8]
+    else:
+        # Positive funding (+200 at 08:00Z) thickens iso_margin 1000 -> 1200; crash to 85 at 12:00Z -> realized=-1500, lf=42.5 -> ins=+342.5, eq=9000.
+        marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (85.0,) * 3 if h >= 8 else (100.0,) * 3))
+        funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T08:00:00Z"), funding_rate=-0.02)])
+        env, res, rec = _replay(
+            tmp_path, [_signal(_S0, 0, 1.0)], days=(_S0,), marks=marks, funding=funding,
+            rules=_perp_rules(fill_kind="bar_open", fee_rate=0.0, settlement_hours=[8]),
+            cfg=CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated", liquidation_fee_rate=0.005),
+        )
+        cfs = [(r["kind"], r["amount"]) for r in rec.cashflows.to_pylist()]
+        assert cfs == [("funding", pytest.approx(200.0)), ("liquidation", pytest.approx(-42.5)), ("insurance_fund", pytest.approx(342.5))]
+        assert rec.equity["equity"].to_pylist() == pytest.approx([9000.0])
+        fill_m, hours = "bar_open", [8]
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model=fill_m, valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+            carry_model_kind="funding_rate", funding_settlement_hours=hours,
+        ),
+    )
+    assert imp.ok, imp.error
+
+
+def test_nere3597_c6_midnight_boundary_and_i1_prefix_invariance(tmp_path: Path) -> None:
+    """NERE-3597 C6 (I1/I2/I6): midnight insurance_fund keeps exact prefix under future truncation and extreme perturbation."""
+    s2 = "2026-03-12"
+    t_mid = _ts(f"{_S1}T00:00:00Z")
+
+    def _run_case(label: str, days: list[str], *, mutate_future: bool = False):
+        marks = pd.DataFrame(_mark_4h(_C, days, lambda s, _: (999.0,) * 3 if mutate_future and s == s2 else (100.0,) * 3))
+        marks.loc[marks["timestamp_utc"] == t_mid, "mark_close"] = 90.0
+        marks = marks[["instrument_id", "timestamp_utc", "mark_close"]]
+        funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=_ts(f"{s2}T08:00:00Z"), funding_rate=0.5)]) if mutate_future else None
+        bars = _bars_4h(_C, days, 100.0)
+        env, res, rec = _replay(
+            tmp_path / label, [_signal(_S0, 20, 0.1)], days=tuple(days), bars=bars, marks=marks, funding=funding,
+            rules=_perp_rules(fill_kind="bar_close", fee_rate=0.0, settlement_hours=[8]),
+            cfg=CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated", liquidation_fee_rate=0.005),
+        )
+        imp = import_execution_record(
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+            market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+            options=ImportVerificationOptions(
+                initial_capital=10_000.0, fill_model="bar_close", valuation_price_source="mark_price",
+                allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
+                maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+                carry_model_kind="funding_rate" if mutate_future else "none",
+                funding_settlement_hours=[8] if mutate_future else None,
+            ),
+        )
+        assert imp.ok, f"{label}: {imp.error}"
+        return rec
+
+    rec_trunc = _run_case("trunc", [_S0, _S1])
+    rec_ext = _run_case("ext", [_S0, _S1, s2])
+    rec_mut = _run_case("mut", [_S0, _S1, s2], mutate_future=True)
+    assert rec_trunc.equity["equity"].to_pylist() == pytest.approx([10_000.0, 9900.0])
+    assert [(r["kind"], r["amount"]) for r in rec_trunc.cashflows.to_pylist()] == [("liquidation", -4.5), ("insurance_fund", 4.5)]
+    for other in (rec_ext, rec_mut):
+        pd.testing.assert_frame_equal(rec_trunc.fills.to_pandas(), other.fills.to_pandas(), rtol=0.0, atol=1e-12)
+        for tbl in ("daily_positions", "equity", "costs", "cashflows"):
+            df_t = getattr(rec_trunc, tbl).to_pandas()
+            df_o = getattr(other, tbl).to_pandas()
+            df_o = df_o.loc[df_o["session_date"].isin([_S0, _S1])].reset_index(drop=True)
+            pd.testing.assert_frame_equal(df_t, df_o, rtol=0.0, atol=1e-12)
 

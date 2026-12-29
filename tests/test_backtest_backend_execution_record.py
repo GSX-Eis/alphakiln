@@ -381,10 +381,15 @@ def test_nere3171_incomplete_record_provides_upgrade_hint(tmp_path: Path, drop_d
 
 def test_nere3171_v2_five_tables_cashflows_and_optional_metadata(tmp_path: Path) -> None:
     """NERE-3171: v2 writes mandatory 5 tables (0-row or populated cashflows) + optional metadata."""
-    from utils.contracts.execution_record import CASHFLOW_KINDS, TABLE_NAMES
+    from utils.contracts.execution_record import (
+        CASHFLOW_KINDS, ISOLATED_LIQUIDATION_ACCOUNTING_V1, LIQUIDATION_ACCOUNTING_MODES, TABLE_NAMES,
+    )
 
     assert TABLE_NAMES == ("fills", "daily_positions", "equity", "costs", "cashflows")
-    assert CASHFLOW_KINDS == frozenset({"funding", "dividend", "borrow_fee", "gas", "liquidation", "interest", "other"})
+    assert CASHFLOW_KINDS == frozenset({
+        "funding", "dividend", "borrow_fee", "gas", "liquidation", "insurance_fund", "interest", "other",
+    })
+    assert LIQUIDATION_ACCOUNTING_MODES == frozenset({ISOLATED_LIQUIDATION_ACCOUNTING_V1})
 
     # 1. Default 0-row cashflows is still written on disk and registered with SHA-256.
     zero_dir = write_execution_record(
@@ -401,6 +406,25 @@ def test_nere3171_v2_five_tables_cashflows_and_optional_metadata(tmp_path: Path)
     loaded_zero = read_execution_record(zero_dir)
     assert loaded_zero.cashflows.num_rows == 0
     assert loaded_zero.metadata.periods_per_year == 365.0 and loaded_zero.metadata.calendar_id == "UTC_24X7"
+    assert loaded_zero.metadata.liquidation_accounting is None
+    assert "liquidation_accounting" not in raw_meta
+
+    cap_dir = write_execution_record(
+        tmp_path / "cap_meta", **_sample_tables(),
+        bundle_hash=_SHA_A, signal_file_sha256=_SHA_B, snapshot_manifest_sha256=_SHA_C,
+        backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0", backend_config_sha256=_SHA_D,
+        liquidation_accounting=ISOLATED_LIQUIDATION_ACCOUNTING_V1,
+    )
+    assert json.loads((cap_dir / "record.json").read_text(encoding="utf-8"))["liquidation_accounting"] == ISOLATED_LIQUIDATION_ACCOUNTING_V1
+    assert read_execution_record(cap_dir).metadata.liquidation_accounting == ISOLATED_LIQUIDATION_ACCOUNTING_V1
+    for bad_mode in ("", "   ", "unknown_v99", 123):
+        with pytest.raises(ExecutionRecordError, match="liquidation_accounting"):
+            write_execution_record(
+                tmp_path / f"bad_mode_{bad_mode!r}", **_sample_tables(),
+                bundle_hash=_SHA_A, signal_file_sha256=_SHA_B, snapshot_manifest_sha256=_SHA_C,
+                backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0", backend_config_sha256=_SHA_D,
+                liquidation_accounting=bad_mode,  # type: ignore[arg-type]
+            )
 
     # 2. Populated cashflows covering all kinds and nullable instrument_id/venue round-trips cleanly.
     cf_rows = [
