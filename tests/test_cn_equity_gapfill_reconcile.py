@@ -669,3 +669,149 @@ def test_option_meta_fallback_uses_nonempty_row_values(code: str, quote_id: str,
     assert report.legacy_distinct_keys == report.matched_keys == 1
     assert report.value_metrics["exercise_price"]["compared"] == 1
     assert report.value_metrics["exercise_price"]["within_tol_ratio"] == 1.0
+
+
+# ---- 8. NERE-3680 Tier 1 Preset Fixes (C1–C3) ----
+
+
+@pytest.mark.parametrize("dup_side", [None, "target", "legacy"])
+def test_nere3680_c1_calendar_reconciles_across_calendar_id_and_rejects_dup_dates(
+    dup_side: str | None,
+) -> None:
+    """NERE-3680 C1: calendar reconciles on trade_date=date across calendar_id, and still rejects duplicate dates."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE TABLE main.ref_trading_calendar(calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN); "
+            "INSERT INTO main.ref_trading_calendar VALUES ('XSHG','2024-01-02',true),('XSHG','2024-01-03',false)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.trading_calendar(calendar_id VARCHAR, date DATE, is_open BOOLEAN); "
+            "INSERT INTO main.trading_calendar VALUES "
+            "('LOCAL_A_SHARE_XSHG_CROSSCHECKED','2024-01-02',true),"
+            "('LOCAL_A_SHARE_XSHG_CROSSCHECKED','2024-01-03',false)"
+        )
+        if dup_side == "target":
+            t_conn.execute("INSERT INTO main.ref_trading_calendar VALUES ('XSHE','2024-01-02',true)")
+        elif dup_side == "legacy":
+            l_conn.execute("INSERT INTO main.trading_calendar VALUES ('ALT_CAL','2024-01-02',true)")
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["main.ref_trading_calendar"])[0])
+    if dup_side is None:
+        assert report.passed is True
+        assert report.key_recall == pytest.approx(1.0)
+        assert report.bool_metrics["is_open"]["match_ratio"] == pytest.approx(1.0)
+    else:
+        assert report.passed is False
+        assert "duplicate_join_keys" in report.reasons
+
+
+@pytest.mark.parametrize(
+    "spec_name,active_date,pre_ipo_date,post_delist_date",
+    [
+        ("main.equity_st_status_1d", "2020-03-02", "2020-01-02", "2020-06-02"),
+        ("main.equity_industry_membership_1d:pre_20211213", "2020-03-02", "2020-01-02", "2020-06-02"),
+        ("main.equity_industry_membership_1d:post_20211213", "2022-03-02", "2022-01-04", "2022-06-02"),
+    ],
+)
+def test_nere3680_c2_tier1_legacy_lifecycle_filter_excludes_ghosts_and_catches_real_gaps(
+    spec_name: str, active_date: str, pre_ipo_date: str, post_delist_date: str
+) -> None:
+    """NERE-3680 C2: filter pre-IPO/post-delist legacy ghost rows, keep 2200-01-01 sentinel, and still catch real gaps."""
+    is_st = spec_name == "main.equity_st_status_1d"
+    spec = rec.select_specs([spec_name])[0]
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        l_conn.execute(
+            "CREATE TABLE main.security_master(stock_code VARCHAR, start_date DATE, end_date DATE); "
+            "INSERT INTO main.security_master VALUES "
+            "(?, ?, '2200-01-01'), (?, '2010-01-04', ?), (?, '2010-01-04', NULL)",
+            ["000001.XSHE", active_date, "000002.XSHE", active_date, "000003.XSHE"],
+        )
+        if is_st:
+            t_conn.execute("CREATE TABLE main.equity_st_status_1d(instrument_id VARCHAR, trade_date DATE, is_st BOOLEAN)")
+            l_conn.execute("CREATE TABLE main.historical_st_daily(stock_code VARCHAR, date DATE, is_st BOOLEAN)")
+            t_rows = [("000001.XSHE", active_date, False), ("000002.XSHE", active_date, True), ("000003.XSHE", active_date, False)]
+            l_rows = [
+                *t_rows,
+                ("000001.XSHE", pre_ipo_date, False),   # pre-IPO ghost
+                ("000002.XSHE", post_delist_date, True),  # post-delist ghost
+            ]
+            t_conn.executemany("INSERT INTO main.equity_st_status_1d VALUES (?,?,?)", t_rows)
+            l_conn.executemany("INSERT INTO main.historical_st_daily VALUES (?,?,?)", l_rows)
+        else:
+            t_conn.execute(
+                "CREATE TABLE main.equity_industry_membership_1d("
+                "instrument_id VARCHAR, trade_date DATE, sw_l1_code VARCHAR, sw_l2_code VARCHAR, zjw_code VARCHAR)"
+            )
+            l_conn.execute(
+                "CREATE TABLE main.industry_membership("
+                "stock_code VARCHAR, date DATE, sw_l1_code VARCHAR, sw_l2_code VARCHAR, zjw_code VARCHAR)"
+            )
+            t_rows_ind = [
+                ("000001.XSHE", active_date, "801010", "801011", "A01"),
+                ("000002.XSHE", active_date, "801020", "801021", "B06"),
+                ("000003.XSHE", active_date, "801030", "801031", "C39"),
+            ]
+            l_rows_ind = [
+                *t_rows_ind,
+                ("000001.XSHE", pre_ipo_date, "801010", "801011", "A01"),
+                ("000002.XSHE", post_delist_date, "801020", "801021", "B06"),
+            ]
+            t_conn.executemany("INSERT INTO main.equity_industry_membership_1d VALUES (?,?,?,?,?)", t_rows_ind)
+            l_conn.executemany("INSERT INTO main.industry_membership VALUES (?,?,?,?,?)", l_rows_ind)
+
+        ok_rep = rec.reconcile_table(t_conn, l_conn, spec)
+        assert ok_rep.passed is True
+        assert ok_rep.legacy_distinct_keys == 3
+        assert ok_rep.matched_keys == 3
+        assert ok_rep.key_recall == pytest.approx(1.0)
+        assert ok_rep.special_metrics["legacy_lifecycle_filtered"] is True
+        assert ok_rep.special_metrics["legacy_excluded_out_of_lifecycle_rows"] == 2
+
+        # Removing a genuine in-lifecycle row must still fail recall_below_threshold.
+        t_tbl = "main.equity_st_status_1d" if is_st else "main.equity_industry_membership_1d"
+        t_conn.execute(f"DELETE FROM {t_tbl} WHERE instrument_id = '000001.XSHE'")
+        gap_rep = rec.reconcile_table(t_conn, l_conn, spec)
+        assert gap_rep.passed is False
+        assert "recall_below_threshold" in gap_rep.reasons
+        assert gap_rep.special_metrics["legacy_lifecycle_filtered"] is True
+        assert gap_rep.special_metrics["legacy_excluded_out_of_lifecycle_rows"] == 2
+
+
+@pytest.mark.parametrize(
+    "spec_name,trade_date",
+    [
+        ("main.equity_st_status_1d", "2020-03-02"),
+        ("main.equity_industry_membership_1d:pre_20211213", "2020-03-02"),
+        ("main.equity_industry_membership_1d:post_20211213", "2022-03-02"),
+    ],
+)
+def test_nere3680_c3_legacy_without_security_master_stays_unfiltered(spec_name: str, trade_date: str) -> None:
+    """NERE-3680 C3: single-table synthetic legacy DB without main.security_master passes unfiltered."""
+    is_st = spec_name == "main.equity_st_status_1d"
+    spec = rec.select_specs([spec_name])[0]
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        if is_st:
+            t_conn.execute("CREATE TABLE main.equity_st_status_1d(instrument_id VARCHAR, trade_date DATE, is_st BOOLEAN)")
+            l_conn.execute("CREATE TABLE main.historical_st_daily(stock_code VARCHAR, date DATE, is_st BOOLEAN)")
+            t_conn.execute("INSERT INTO main.equity_st_status_1d VALUES ('000001.XSHE', ?, false)", [trade_date])
+            l_conn.execute("INSERT INTO main.historical_st_daily VALUES ('000001.XSHE', ?, false)", [trade_date])
+        else:
+            t_conn.execute(
+                "CREATE TABLE main.equity_industry_membership_1d("
+                "instrument_id VARCHAR, trade_date DATE, sw_l1_code VARCHAR, sw_l2_code VARCHAR, zjw_code VARCHAR)"
+            )
+            l_conn.execute(
+                "CREATE TABLE main.industry_membership("
+                "stock_code VARCHAR, date DATE, sw_l1_code VARCHAR, sw_l2_code VARCHAR, zjw_code VARCHAR)"
+            )
+            t_conn.execute(
+                "INSERT INTO main.equity_industry_membership_1d VALUES ('000001.XSHE', ?, '801010', '801011', 'A01')",
+                [trade_date],
+            )
+            l_conn.execute(
+                "INSERT INTO main.industry_membership VALUES ('000001.XSHE', ?, '801010', '801011', 'A01')",
+                [trade_date],
+            )
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is True
+    assert report.special_metrics["legacy_lifecycle_filtered"] is False
+    assert report.special_metrics["legacy_excluded_out_of_lifecycle_rows"] == 0

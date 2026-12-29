@@ -229,6 +229,31 @@ def _domain_extras(special: str | None, cols: Mapping[str, str], *, include_divi
     return [expr for active, expr in rules if active]
 
 
+def _date_col_sql(expr: str, dtype: str) -> str:
+    return f"CAST({expr} AS DATE)" if dtype.startswith(("DATE", "TIMESTAMP")) else f"CAST({_nonempty_str_sql(expr)} AS DATE)"
+
+
+def _legacy_lifecycle_clause(
+    legacy_conn: duckdb.DuckDBPyConnection, l_types: Mapping[str, str], l_inst_col: str | None, l_date_col: str | None,
+) -> str | None:
+    if l_inst_col is None or l_date_col is None or l_inst_col.lower() not in l_types or l_date_col.lower() not in l_types:
+        return None
+    sm_types = _table_col_types(legacy_conn, "main.security_master")
+    if not {"stock_code", "start_date", "end_date"} <= set(sm_types):
+        return None
+    sm_code = _norm_str_sql('_sm."stock_code"')
+    l_code = _norm_str_sql(f"_l.{identifier(l_inst_col)}")
+    l_dt = _date_col_sql(f"_l.{identifier(l_date_col)}", l_types[l_date_col.lower()])
+    sm_start = _date_col_sql('_sm."start_date"', sm_types["start_date"])
+    sm_end = _date_col_sql('_sm."end_date"', sm_types["end_date"])
+    return (
+        'EXISTS (SELECT 1 FROM "main"."security_master" AS _sm '
+        f"WHERE {sm_code} = {l_code} "
+        f"AND {l_dt} >= {sm_start} "
+        f"AND ({sm_end} IS NULL OR {sm_end} >= DATE '2100-01-01' OR {l_dt} <= {sm_end}))"
+    )
+
+
 def _project_branch(
     table_sql: str, src_types: Mapping[str, str], other_types: Mapping[str, str], proj_cols: Sequence[str],
     val_cols: set[str], bool_cols: set[str], *, synth_dividend_stage: bool, where_clause: str = "",
@@ -417,10 +442,25 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
     all_pairs = list(dict.fromkeys((*key_pairs, *val_pairs, *bool_pairs, *exact_pairs)))
     t_from = _sql_ref(spec.target_table)
     l_from, l_extras, l_types, per_src_froms = _build_legacy_from(legacy_conn, spec, list(dict.fromkeys(p[1] for p in all_pairs)), {p[1] for p in key_pairs} | ({l_date} if l_date else set()), {p[1] for p in val_pairs}, {p[1] for p in bool_pairs})
+    lifecycle_metrics: dict[str, Any] = {}
+    l_unfiltered_total: int | None = None
+    if spec.special_check == "legacy_active_lifecycle":
+        l_inst = next((p[1] for p in key_pairs if p[1] != l_date), None)
+        lc_clause = _legacy_lifecycle_clause(legacy_conn, l_types, l_inst, l_date)
+        if lc_clause is not None:
+            l_from = f"(SELECT * FROM {l_from}) AS _l" if " AS " in l_from else f"{l_from} AS _l"
+            base_where, base_params = _where_sql(l_date, spec.overlap_start, spec.overlap_end, l_extras)
+            l_unfiltered_total = int(legacy_conn.execute(f"SELECT COUNT(*) FROM {l_from}{base_where}", base_params).fetchone()[0])
+            l_extras = [*l_extras, lc_clause]
+            lifecycle_metrics["legacy_lifecycle_filtered"] = True
+        else:
+            lifecycle_metrics = {"legacy_lifecycle_filtered": False, "legacy_excluded_out_of_lifecycle_rows": 0}
     t_where, t_params = _where_sql(t_date, spec.overlap_start, spec.overlap_end, _domain_extras(spec.special_check, t_types, include_dividend_stage=True))
     l_where, l_params = _where_sql(l_date, spec.overlap_start, spec.overlap_end, l_extras)
     t_total, t_distinct = _count_total_and_distinct(target_conn, t_from, [p[0] for p in key_pairs], t_date, t_types, t_where, t_params)
     l_total, l_distinct = _count_total_and_distinct(legacy_conn, l_from, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params)
+    if l_unfiltered_total is not None:
+        lifecycle_metrics["legacy_excluded_out_of_lifecycle_rows"] = l_unfiltered_total - l_total
     src_dups = sum(
         s_tot - s_dist
         for s_tot, s_dist in (_count_total_and_distinct(legacy_conn, sf, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params) for sf in per_src_froms)
@@ -428,6 +468,8 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
 
     run_nb = spec.special_check == "northbound_quarterly" or (spec.special_check is None and normalize_table_ref(spec.target_table)[1] == "equity_northbound_holding_1d")
     reasons, special_metrics = check_northbound_quarterly_invariants(target_conn, spec.target_table) if run_nb else ([], {})
+    if lifecycle_metrics:
+        special_metrics.update(lifecycle_metrics)
     if spec.special_check == "dividend_i1":
         d_reasons, d_metrics = _check_dividend_i1(target_conn, spec.target_table, spec.overlap_start, spec.overlap_end)
         reasons.extend(d_reasons)
@@ -498,10 +540,10 @@ _IK = (("instrument_id", "stock_code"), ("trade_date", "date"))
 # 25 finalized native tables -> 26 presets (industry split pre/post 2021-12-13); macro deferred to NERE-3668.
 DEFAULT_RECONCILE_SPECS: tuple[ReconcileSpec, ...] = (
     ReconcileSpec("main.ref_security_master", "main.security_master", None, "2026-09-30", (("instrument_id", "stock_code"),), exact_columns=(("list_date", "start_date"), ("delist_date", "end_date"), "display_name"), date_column=("list_date", "start_date"), min_recall=1.0, min_exact_match_ratio=0.995, column_min_ratios=(("list_date", 1.0), ("display_name", 0.0))),
-    ReconcileSpec("main.ref_trading_calendar", "main.trading_calendar", "2016-01-04", "2026-09-30", ("calendar_id", ("trade_date", "date")), bool_columns=("is_open",), min_recall=1.0, min_bool_match_ratio=1.0, require_exact_key_set=True, strict_null_parity=True),
-    ReconcileSpec("main.equity_st_status_1d", "main.historical_st_daily", "2016-01-04", "2026-09-30", _IK, bool_columns=("is_st",), min_recall=0.999, min_bool_match_ratio=0.9999),
-    ReconcileSpec("main.equity_industry_membership_1d", "main.industry_membership", "2016-01-04", "2021-12-10", _IK, exact_columns=("sw_l1_code", "sw_l2_code", "zjw_code"), min_recall=0.995, min_exact_match_ratio=0.995, name="main.equity_industry_membership_1d:pre_20211213"),
-    ReconcileSpec("main.equity_industry_membership_1d", "main.industry_membership", "2021-12-13", "2026-09-30", _IK, exact_columns=("zjw_code",), min_recall=0.995, min_exact_match_ratio=0.995, name="main.equity_industry_membership_1d:post_20211213"),
+    ReconcileSpec("main.ref_trading_calendar", "main.trading_calendar", "2016-01-04", "2026-09-30", (("trade_date", "date"),), bool_columns=("is_open",), min_recall=1.0, min_bool_match_ratio=1.0, require_exact_key_set=True, strict_null_parity=True),
+    ReconcileSpec("main.equity_st_status_1d", "main.historical_st_daily", "2016-01-04", "2026-09-30", _IK, bool_columns=("is_st",), min_recall=0.999, min_bool_match_ratio=0.9999, special_check="legacy_active_lifecycle"),
+    ReconcileSpec("main.equity_industry_membership_1d", "main.industry_membership", "2016-01-04", "2021-12-10", _IK, exact_columns=("sw_l1_code", "sw_l2_code", "zjw_code"), min_recall=0.995, min_exact_match_ratio=0.995, special_check="legacy_active_lifecycle", name="main.equity_industry_membership_1d:pre_20211213"),
+    ReconcileSpec("main.equity_industry_membership_1d", "main.industry_membership", "2021-12-13", "2026-09-30", _IK, exact_columns=("zjw_code",), min_recall=0.995, min_exact_match_ratio=0.995, special_check="legacy_active_lifecycle", name="main.equity_industry_membership_1d:post_20211213"),
     ReconcileSpec("flow.equity_money_flow_1d", "main.money_flow_daily", "2016-01-04", "2026-09-30", _IK, value_columns=("change_pct", "net_amount_main", "net_pct_main", "net_amount_xl", "net_pct_xl", "net_amount_l", "net_pct_l", "net_amount_m", "net_pct_m", "net_amount_s", "net_pct_s"), min_recall=0.999, rtol=1e-5, atol=1e-4, min_within_tol_ratio=0.999),
     ReconcileSpec("flow.equity_margin_trading_1d", "main.margin_trading_daily", "2016-01-04", "2026-09-29", _IK, value_columns=("fin_value", "fin_buy_value", "fin_refund_value", "sec_value", "sec_sell_value", "sec_refund_value", "fin_sec_value"), min_recall=0.999, rtol=1e-5, atol=1e-2, min_within_tol_ratio=0.999),
     ReconcileSpec("flow.equity_northbound_holding_1d", "main.northbound_holding_daily", "2019-01-02", "2026-06-30", _IK, value_columns=("share_number", "share_ratio"), min_recall=0.995, rtol=1e-5, atol=1e-4, special_check="northbound_quarterly"),
