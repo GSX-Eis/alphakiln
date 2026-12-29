@@ -431,3 +431,23 @@ def test_ce6_standalone_isolated_pythonpath_passes_verify_local_chunk(tmp_path: 
     sidecar, row_count = verify_local_chunk(pq_path, res_path, ChunkSpec("2024_2025", cfg, exp_cols))
     assert row_count == 1 and sidecar["quarantined_rows"] == 1
     assert pq.read_table(pq_path).to_pylist()[0]["employee"] == pytest.approx(4200.0)
+
+
+def test_run_remote_chunk_passes_str_path_to_pyarrow_write_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NERE-3677: pyarrow 2.0.0 compatibility requires str path in pq.write_table."""
+    seen_targets: list[Any] = []
+    orig_write_table = pq.write_table
+
+    def _spy_write_table(table: Any, where: Any, *args: Any, **kwargs: Any) -> Any:
+        seen_targets.append(where)
+        return orig_write_table(table, where, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "write_table", _spy_write_table)
+    cfg = {"dataset": "alt.event_employee_info", "chunk_id": "str_check", "start_date": "2024-01-01", "end_date": "2024-12-31"}
+    cfg_path = tmp_path / "str_check.config.json"
+    cfg_path.write_text(json.dumps(cfg, sort_keys=True), encoding="utf-8")
+    backend = FakeTier4Backend(orm_tables={("finance", "STK_EMPLOYEE_INFO"): pd.DataFrame([{"id": 1, "code": "000001.XSHE", "pub_date": "2024-04-20", "employee": 100.0}])})
+    t4.run_remote_chunk(cfg_path, backend=backend)
+    assert seen_targets and all(isinstance(target, str) for target in seen_targets)

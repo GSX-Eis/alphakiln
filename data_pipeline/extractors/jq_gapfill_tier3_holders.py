@@ -1,11 +1,10 @@
 """Tier 3B (corp schema) shareholder & mutual fund specs, chunk planning, and self-contained JQ extractor."""
-from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, timedelta
 import hashlib, json, math, re
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import pandas as pd
 import pyarrow as pa
@@ -19,8 +18,9 @@ except ImportError:
 
 DEFAULT_PAGE_SIZE, DEFAULT_END_DATE, MIN_VALID_DATE = 5000, date(2026, 12, 14), date(1990, 1, 1)
 _VALID_A_SHARE_SUFFIX_RE, _SIX_DIGIT_RE = re.compile(r"^(\d{6})\.(XSHG|XSHE|XBEJ)$"), re.compile(r"^\d{6}$")
+_ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _INT_STR_COLS = frozenset({"change_reason_id"})
-_ARROW_TYPES: dict[str, pa.DataType] = {
+_ARROW_TYPES: Dict[str, pa.DataType] = {
     "VARCHAR": pa.string(), "DATE": pa.date32(), "BIGINT": pa.int64(),
     "INTEGER": pa.int32(), "DOUBLE": pa.float64(), "BOOLEAN": pa.bool_(),
 }
@@ -29,11 +29,11 @@ FetchNullPitPageFn = Callable[[str, str, str, str, str, int, int], pd.DataFrame]
 
 
 def _def(
-    table: str, cols: str, pk: tuple[str, ...], sort: tuple[str, ...], start: date, unit: str, prefix: str,
-    aliases: dict[str, tuple[str, ...]], *, jq_table: str | None = None, jq_scope_tables: dict[str, str] | None = None,
-    pit_col: str = "pub_date", jq_date_col: str = "pub_date", null_pit_window_col: str | None = None,
-    extra_not_null: tuple[str, ...] = (),
-) -> dict[str, Any]:
+    table: str, cols: str, pk: Tuple[str, ...], sort: Tuple[str, ...], start: date, unit: str, prefix: str,
+    aliases: Dict[str, Tuple[str, ...]], *, jq_table: Optional[str] = None, jq_scope_tables: Optional[Dict[str, str]] = None,
+    pit_col: str = "pub_date", jq_date_col: str = "pub_date", null_pit_window_col: Optional[str] = None,
+    extra_not_null: Tuple[str, ...] = (),
+) -> Dict[str, Any]:
     return {
         "schema": "corp", "table": table,
         "columns": tuple((c.strip(), t.strip()) for c, t in (p.split(":") for p in cols.split(","))),
@@ -45,7 +45,7 @@ def _def(
     }
 
 
-_DATASET_DEFS: dict[str, dict[str, Any]] = {
+_DATASET_DEFS: Dict[str, Dict[str, Any]] = {
     "corp.shareholder_count_events": _def(
         "shareholder_count_events",
         "instrument_id:VARCHAR,source_record_id:BIGINT,pub_date:DATE,end_date:DATE,share_holders:DOUBLE,a_share_holders:DOUBLE,b_share_holders:DOUBLE,h_share_holders:DOUBLE,source:VARCHAR,data_version:VARCHAR",
@@ -88,7 +88,7 @@ _DATASET_DEFS: dict[str, dict[str, Any]] = {
     ),
 }
 
-TIER3_HOLDERS_TABLE_SPECS: tuple[Any, ...] = (
+TIER3_HOLDERS_TABLE_SPECS: Tuple[Any, ...] = (
     tuple(
         DatasetTableSpec(
             dataset=ds, schema=m["schema"], table=m["table"], columns=m["columns"], primary_key=m["primary_key"],
@@ -100,7 +100,7 @@ TIER3_HOLDERS_TABLE_SPECS: tuple[Any, ...] = (
 )
 
 
-def register_tier3_holders_specs(*, overwrite: bool = False) -> tuple[Any, ...]:
+def register_tier3_holders_specs(*, overwrite: bool = False) -> Tuple[Any, ...]:
     """Register all 5 Tier 3B corp shareholder/fund DatasetTableSpec entries idempotently."""
     if register_table_spec is None:
         raise RuntimeError("data_pipeline.loaders.cn_equity_gapfill_specs is unavailable in standalone mode")
@@ -116,7 +116,13 @@ def _is_missing(val: Any) -> bool:
         return False
 
 
-def _parse_date(val: Any) -> date | None:
+def _parse_iso_date(text: str) -> date:
+    if _ISO_DATE_RE.fullmatch(text) is None:
+        raise ValueError(f"Invalid ISO date string: {text!r}")
+    return date(int(text[:4]), int(text[5:7]), int(text[8:10]))
+
+
+def _parse_date(val: Any) -> Optional[date]:
     if _is_missing(val) or isinstance(val, (bool, int, float)):
         return None
     if isinstance(val, (datetime, date)):
@@ -125,12 +131,12 @@ def _parse_date(val: Any) -> date | None:
     if not text or text.lower() in {"nat", "none", "nan"}:
         return None
     try:
-        return date.fromisoformat(text[:10]) if len(text) >= 10 and text[4] == "-" and text[7] == "-" else pd.Timestamp(text).date()
+        return _parse_iso_date(text[:10]) if len(text) >= 10 and text[4] == "-" and text[7] == "-" else pd.Timestamp(text).date()
     except (ValueError, TypeError):
         return None
 
 
-def _parse_float(val: Any) -> float | None:
+def _parse_float(val: Any) -> Optional[float]:
     if _is_missing(val) or isinstance(val, bool):
         return None
     try:
@@ -140,7 +146,7 @@ def _parse_float(val: Any) -> float | None:
         return None
 
 
-def _parse_int(val: Any) -> int | None:
+def _parse_int(val: Any) -> Optional[int]:
     if _is_missing(val) or isinstance(val, bool):
         return None
     if isinstance(val, int):
@@ -154,7 +160,7 @@ def _parse_int(val: Any) -> int | None:
     return int(fval) if fval is not None and fval.is_integer() else None
 
 
-def _parse_str(val: Any, *, clean_int_float: bool = False) -> str | None:
+def _parse_str(val: Any, *, clean_int_float: bool = False) -> Optional[str]:
     if _is_missing(val):
         return None
     if clean_int_float and isinstance(val, float) and math.isfinite(val) and val.is_integer():
@@ -162,7 +168,7 @@ def _parse_str(val: Any, *, clean_int_float: bool = False) -> str | None:
     return str(val).strip() or None
 
 
-def _build_master_lookup(codes: Iterable[str]) -> tuple[dict[str, str], dict[str, str]]:
+def _build_master_lookup(codes: Iterable[str]) -> Tuple[Dict[str, str], Dict[str, str]]:
     exact, bare_hits = {}, {}
     for raw in codes:
         text = _parse_str(raw)
@@ -176,7 +182,7 @@ def _build_master_lookup(codes: Iterable[str]) -> tuple[dict[str, str], dict[str
     return exact, {k: next(iter(v)) for k, v in bare_hits.items() if len(v) == 1}
 
 
-def _normalize_symbol_with_index(raw_symbol: Any, master_index: tuple[dict[str, str], dict[str, str]] | None) -> tuple[str, str, bool]:
+def _normalize_symbol_with_index(raw_symbol: Any, master_index: Optional[Tuple[Dict[str, str], Dict[str, str]]]) -> Tuple[str, str, bool]:
     raw = _parse_str(raw_symbol, clean_int_float=True)
     if raw is None:
         raise ValueError("raw_symbol must be a non-empty string")
@@ -194,12 +200,12 @@ def _normalize_symbol_with_index(raw_symbol: Any, master_index: tuple[dict[str, 
     return raw, raw, False
 
 
-def normalize_fund_holding_symbol(raw_symbol: Any, security_master_codes: Iterable[str] | None = None) -> tuple[str, str, bool]:
+def normalize_fund_holding_symbol(raw_symbol: Any, security_master_codes: Optional[Iterable[str]] = None) -> Tuple[str, str, bool]:
     """Normalize FUND_PORTFOLIO_STOCK symbol into ``(instrument_id, raw_symbol, is_a_share)``."""
     return _normalize_symbol_with_index(raw_symbol, _build_master_lookup(security_master_codes) if security_master_codes is not None else None)
 
 
-def _plan_date_windows(start: date, end: date, unit: str) -> list[tuple[date, date]]:
+def _plan_date_windows(start: date, end: date, unit: str) -> List[Tuple[date, date]]:
     if start > end:
         raise ValueError(f"start_date ({start}) must be <= end_date ({end})")
     windows, cur = [], start
@@ -218,7 +224,7 @@ def _plan_date_windows(start: date, end: date, unit: str) -> list[tuple[date, da
     return windows
 
 
-def _get_meta(dataset: str) -> dict[str, Any]:
+def _get_meta(dataset: str) -> Dict[str, Any]:
     if dataset not in _DATASET_DEFS:
         raise KeyError(f"Unsupported Tier 3B dataset: {dataset!r}; expected {sorted(_DATASET_DEFS)}")
     return _DATASET_DEFS[dataset]
@@ -231,10 +237,10 @@ def _validate_page_size(raw: Any) -> int:
 
 
 def plan_tier3_holders_chunks(
-    dataset: str, *, start_date: date | str | None = None, end_date: date | str | None = None,
+    dataset: str, *, start_date: Optional[Union[date, str]] = None, end_date: Optional[Union[date, str]] = None,
     data_version: str = "v1", page_size: int = DEFAULT_PAGE_SIZE,
-    holder_scopes: Sequence[str] = ("total", "floating"), security_master_codes: Iterable[str] | None = None,
-) -> tuple[Any, ...]:
+    holder_scopes: Sequence[str] = ("total", "floating"), security_master_codes: Optional[Iterable[str]] = None,
+) -> Tuple[Any, ...]:
     """Plan deterministic, PK-disjoint ChunkSpec entries for one Tier 3B corp dataset."""
     if ChunkSpec is None:
         raise RuntimeError("data_pipeline.extractors.jq_window_orchestrator is unavailable in standalone mode")
@@ -253,7 +259,7 @@ def plan_tier3_holders_chunks(
         base_id = f"{ws.strftime('%Y%m%d')}_{we.strftime('%Y%m%d')}"
         for scope in scopes:
             cid = f"{base_id}_{scope}" if scope else base_id
-            cfg: dict[str, Any] = {"chunk_id": cid, "dataset": dataset, "start_date": ws.isoformat(), "end_date": we.isoformat(), "data_version": data_version, "page_size": ps}
+            cfg: Dict[str, Any] = {"chunk_id": cid, "dataset": dataset, "start_date": ws.isoformat(), "end_date": we.isoformat(), "data_version": data_version, "page_size": ps}
             if scope is not None:
                 cfg["holder_scope"] = scope
             if dataset == "corp.fund_holding_events" and master_list is not None:
@@ -263,9 +269,9 @@ def plan_tier3_holders_chunks(
 
 
 def build_tier3_holders_window_config(
-    dataset: str, *, work_dir: Path | str, task_prefix: str | None = None,
-    remote_extractor: str = "jq_gapfill_tier3_holders.py", rolling_notebook: str | None = None,
-    protected_remote_names: frozenset[str] = frozenset(), **plan_kwargs: Any,
+    dataset: str, *, work_dir: Union[Path, str], task_prefix: Optional[str] = None,
+    remote_extractor: str = "jq_gapfill_tier3_holders.py", rolling_notebook: Optional[str] = None,
+    protected_remote_names: FrozenSet[str] = frozenset(), **plan_kwargs: Any,
 ) -> Any:
     """Build a WindowConfig wired for jq_window_orchestrator.run_window."""
     if WindowConfig is None:
@@ -301,7 +307,7 @@ def _default_jq_fetch_null_pit_page(
     return res if isinstance(res, pd.DataFrame) else pd.DataFrame()
 
 
-def _paginate_window(fetch_page: FetchPageFn, *, table_name: str, date_col: str, start_date: str, end_date: str, page_size: int) -> tuple[list[dict[str, Any]], int, int]:
+def _paginate_window(fetch_page: FetchPageFn, *, table_name: str, date_col: str, start_date: str, end_date: str, page_size: int) -> Tuple[List[Dict[str, Any]], int, int]:
     """Paginate strictly within one time window starting at local last_id = 0."""
     last_id, api_calls, api_raw_rows, records = 0, 0, 0, []
     while True:
@@ -334,15 +340,15 @@ def _pick(row: Mapping[str, Any], *keys: str) -> Any:
 
 def _normalize_record(
     dataset: str, meta: Mapping[str, Any], row: Mapping[str, Any], *, source: str, data_version: str,
-    holder_scope: str | None, master_index: tuple[dict[str, str], dict[str, str]] | None, reasons: dict[str, int],
-) -> dict[str, Any] | None:
+    holder_scope: Optional[str], master_index: Optional[Tuple[Dict[str, str], Dict[str, str]]], reasons: Dict[str, int],
+) -> Optional[Dict[str, Any]]:
     aliases, pit_col = meta["aliases"], meta["pit_clock_column"]
     pit_dt = _parse_date(_pick(row, *aliases.get(pit_col, (pit_col,))))
     if pit_dt is None or pit_dt < MIN_VALID_DATE:
         reason = f"missing_{pit_col}" if pit_dt is None else f"sentinel_{pit_col}"
         reasons[reason] = reasons.get(reason, 0) + 1
         return None
-    out: dict[str, Any] = {pit_col: pit_dt, "source": source, "data_version": data_version}
+    out: Dict[str, Any] = {pit_col: pit_dt, "source": source, "data_version": data_version}
     if holder_scope is not None:
         out["holder_scope"] = holder_scope
     if dataset == "corp.fund_holding_events":
@@ -366,9 +372,9 @@ def _normalize_record(
 
 
 def extract_chunk_rows(
-    config: Mapping[str, Any], *, fetch_page: FetchPageFn | None = None,
-    fetch_null_pit_page: FetchNullPitPageFn | None = None,
-) -> tuple[pa.Table, dict[str, Any]]:
+    config: Mapping[str, Any], *, fetch_page: Optional[FetchPageFn] = None,
+    fetch_null_pit_page: Optional[FetchNullPitPageFn] = None,
+) -> Tuple[pa.Table, Dict[str, Any]]:
     """Extract and normalize one Tier 3B chunk strictly using window-local id cursor pagination."""
     dataset = str(config["dataset"]).strip()
     meta = _get_meta(dataset)
@@ -377,11 +383,11 @@ def extract_chunk_rows(
         raise ValueError(f"Invalid window bounds: start_date={config.get('start_date')!r}, end_date={config.get('end_date')!r}")
     page_size = _validate_page_size(config.get("page_size", DEFAULT_PAGE_SIZE))
     data_version, fetcher = str(config.get("data_version") or "v1"), (fetch_page or _default_jq_fetch_page)
-    null_win_col: str | None = meta["null_pit_window_col"]
+    null_win_col: Optional[str] = meta["null_pit_window_col"]
     null_fetcher = fetch_null_pit_page if fetch_null_pit_page is not None else (_default_jq_fetch_null_pit_page if fetch_page is None and null_win_col is not None else None)
     master_index = _build_master_lookup(config["security_master_codes"]) if config.get("security_master_codes") is not None else None
     if meta["jq_scope_tables"] is not None:
-        scopes: tuple[str, ...] = (
+        scopes: Tuple[str, ...] = (
             (str(config["holder_scope"]),) if config.get("holder_scope") is not None
             else tuple(str(s) for s in config["holder_scopes"]) if "holder_scopes" in config and config["holder_scopes"] is not None
             else ("total", "floating")
@@ -397,7 +403,7 @@ def extract_chunk_rows(
         source = str(config.get("source") or f"joinquant:finance.{table_name}")
         raw_rows, calls, raw_count = _paginate_window(fetcher, table_name=table_name, date_col=meta["jq_date_col"], start_date=start_dt.isoformat(), end_date=end_dt.isoformat(), page_size=page_size)
         total_calls, total_raw = total_calls + calls, total_raw + raw_count
-        seen_null_ids: set[int] = set()
+        seen_null_ids: Set[int] = set()
         for row in raw_rows:
             norm = _normalize_record(dataset, meta, row, source=source, data_version=data_version, holder_scope=scope, master_index=master_index, reasons=quarantine_reasons)
             if norm is not None:
@@ -428,7 +434,7 @@ def extract_chunk_rows(
     return table, {"rows": int(table.num_rows), "api_calls": total_calls, "api_raw_rows": total_raw, "quarantined_rows": int(sum(quarantine_reasons.values())), "quarantine_reasons": dict(sorted(quarantine_reasons.items()))}
 
 
-def run_remote_extraction(config_path: Path | str, *, parquet_path: Path | str | None = None, result_path: Path | str | None = None, fetch_page: FetchPageFn | None = None) -> dict[str, Any]:
+def run_remote_extraction(config_path: Union[Path, str], *, parquet_path: Optional[Union[Path, str]] = None, result_path: Optional[Union[Path, str]] = None, fetch_page: Optional[FetchPageFn] = None) -> Dict[str, Any]:
     """Self-contained remote chunk extraction entrypoint producing Parquet and .result.json."""
     cfg_path = Path(config_path)
     config = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -439,7 +445,7 @@ def run_remote_extraction(config_path: Path | str, *, parquet_path: Path | str |
     res_path = Path(result_path) if result_path is not None else cfg_path.with_name(f"{stem}.result.json")
     table, stats = extract_chunk_rows(config, fetch_page=fetch_page)
     pq_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, pq_path)
+    pq.write_table(table, str(pq_path))
     h = hashlib.sha256()
     with pq_path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
@@ -457,7 +463,7 @@ def run_remote_extraction(config_path: Path | str, *, parquet_path: Path | str |
     return sidecar
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI entrypoint for isolated JoinQuant Research execution."""
     parser = argparse.ArgumentParser(description="Self-contained Tier 3B (corp holders/funds) JoinQuant extractor.")
     parser.add_argument("--config", required=True)
