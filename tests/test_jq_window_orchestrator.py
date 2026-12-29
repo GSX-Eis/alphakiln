@@ -337,7 +337,10 @@ def test_ce7_resume_after_local_commit_before_remote_delete_cleans_without_rerun
     assert res.resume_cleaned_chunks == ["c2"]
     assert res.completed_chunks == ["c3"]
     assert transport.ops_for_chunk("c1") == []
-    assert [op for op, _ in transport.ops_for_chunk("c2")] == ["delete", "delete", "delete"]
+    c2_ops = [op for op, _ in transport.ops_for_chunk("c2")]
+    assert "upload" not in c2_ops and "run" not in c2_ops
+    assert c2_ops.count("delete") == 3
+    assert max(i for i, op in enumerate(c2_ops) if op == "download") < min(i for i, op in enumerate(c2_ops) if op == "delete")
     assert [op for op, _ in transport.ops_for_chunk("c3")].count("run") == 1
     assert transport.files == {}
     assert _read_audit(cfg.resolved_audit_log)[-1]["event"] == "window_complete"
@@ -475,27 +478,43 @@ def test_dry_run_egress_hook_and_cli_run_window(tmp_path: Path, capsys: pytest.C
 
 
 def test_clash_direct_egress_check_and_subprocess_transport_offline(tmp_path: Path) -> None:
-    """Clash DIRECT check and SubprocessJqTransport work fully offline via injected fetcher/runner."""
-    check_active_direct = make_clash_direct_egress_check(
+    """Clash DIRECT check (mode + active chain + rule priority) and SubprocessJqTransport work offline."""
+    def _mock_fetch(mode: str, connections: list[dict[str, Any]], rules: list[dict[str, Any]] | None = None, global_now: str = "Proxy") -> Callable[[str, dict[str, str], float], Any]:
+        def _fetch(url: str, _h: dict[str, str], _t: float) -> Any:
+            if url.endswith("/configs"):
+                return {"mode": mode}
+            if url.endswith("/connections"):
+                return {"connections": connections}
+            if url.endswith("/proxies/GLOBAL"):
+                return {"now": global_now}
+            return {"rules": rules or []}
+        return _fetch
+
+    assert make_clash_direct_egress_check(
         "http://127.0.0.1:9090",
-        fetch_json=lambda url, _h, _t: {"connections": [{"metadata": {"host": "www.joinquant.com"}, "chains": ["DIRECT"]}]},
-    )
-    assert check_active_direct().ok is True
+        fetch_json=_mock_fetch("rule", [{"metadata": {"host": "www.joinquant.com"}, "chains": ["DIRECT"]}]),
+    )().ok is True
 
-    check_active_proxy = make_clash_direct_egress_check(
+    res_proxy = make_clash_direct_egress_check(
         "http://127.0.0.1:9090",
-        fetch_json=lambda url, _h, _t: {"connections": [{"metadata": {"host": "data.joinquant.com"}, "chains": ["HK-Node", "Proxy"]}]},
-    )
-    res_proxy = check_active_proxy()
-    assert res_proxy.ok is False
-    assert "Non-DIRECT" in res_proxy.detail
+        fetch_json=_mock_fetch("rule", [{"metadata": {"host": "data.joinquant.com"}, "chains": ["HK-Node", "Proxy"]}]),
+    )()
+    assert res_proxy.ok is False and "Non-DIRECT" in res_proxy.detail
 
-    def _rules_only_fetch(url: str, _h: dict[str, str], _t: float) -> dict[str, Any]:
-        if url.endswith("/connections"):
-            return {"connections": []}
-        return {"rules": [{"type": "DOMAIN-SUFFIX", "payload": "joinquant.com", "proxy": "DIRECT"}]}
+    # Rule mode with clean DIRECT rule passes; global mode with Proxy fails closed even if /rules has DIRECT.
+    direct_rules = [{"type": "DOMAIN-SUFFIX", "payload": "joinquant.com", "proxy": "DIRECT"}]
+    assert make_clash_direct_egress_check("http://127.0.0.1:9090", fetch_json=_mock_fetch("rule", [], direct_rules))().ok is True
+    assert make_clash_direct_egress_check("http://127.0.0.1:9090", fetch_json=_mock_fetch("global", [], direct_rules, global_now="Proxy"))().ok is False
+    assert make_clash_direct_egress_check("http://127.0.0.1:9090", fetch_json=_mock_fetch("global", [], direct_rules, global_now="DIRECT"))().ok is True
+    assert make_clash_direct_egress_check("http://127.0.0.1:9090", fetch_json=_mock_fetch("direct", []))().ok is True
 
-    assert make_clash_direct_egress_check("http://127.0.0.1:9090", fetch_json=_rules_only_fetch)().ok is True
+    # Earlier unevaluable non-DIRECT rule (e.g. RULE-SET / GEOSITE) must fail closed rather than skipping to DIRECT.
+    ambiguous_rules = [
+        {"type": "RULE-SET", "payload": "proxy_set", "proxy": "HK-Proxy"},
+        {"type": "DOMAIN-SUFFIX", "payload": "joinquant.com", "proxy": "DIRECT"},
+    ]
+    res_amb = make_clash_direct_egress_check("http://127.0.0.1:9090", fetch_json=_mock_fetch("rule", [], ambiguous_rules))()
+    assert res_amb.ok is False and "unevaluable" in res_amb.detail
 
     # Fail-closed when runner_script does not exist.
     missing_tr = SubprocessJqTransport(tmp_path / "missing_runner.py")
@@ -531,3 +550,144 @@ def test_clash_direct_egress_check_and_subprocess_transport_offline(tmp_path: Pa
     assert dl_dest.read_bytes() == b"payload"
     sub_tr.delete_remote("ak_st_c1.config.json")
     assert all("--cdp" in c and "9222" in c for c in seen_cmds)
+
+
+def test_r1_p0_1_resume_preserves_different_remote_result(tmp_path: Path) -> None:
+    """NERE-3650 Gate 1 R1 P0-1: resume cleanup verifies remote identity and preserves mismatched remote artifacts."""
+    cfg = _make_config(tmp_path, ("c1",))
+    cfg.dataset_dir.mkdir(parents=True)
+    chunk = cfg.chunks[0]
+    local = _valid_chunk_artifacts(chunk)
+    for path, data in zip(cfg.local_paths_for("c1"), local):
+        path.write_bytes(data)
+    other = _valid_chunk_artifacts(chunk, rows=[{"instrument_id": "X", "trade_date": "2024-01-02"}])
+    files = dict(zip(cfg.remote_names_for("c1"), (*other, chunk.canonical_config_bytes())))
+    transport = FakeRemoteTransport(initial_files=files)
+    assert not run_window(cfg, transport).ok
+    assert transport.delete_calls == 0
+    assert transport.files == files
+
+
+def test_r1_p0_2_gate_checks_peak_before_upload_and_caps_max_remote_files(tmp_path: Path) -> None:
+    """NERE-3650 Gate 1 R1 P0-2: pre-chunk gate counts peak files incl. protected task notebook & rejects max_remote_files > 4."""
+    with pytest.raises(ValueError, match="bounds"):
+        _make_config(tmp_path, ("c1",), max_remote_files=5)
+    extractor, notebook = "ak_st_extract.py", "ak_st_roll.ipynb"
+    cfg = _make_config(
+        tmp_path, ("c1",), remote_extractor=extractor, rolling_notebook=notebook,
+        protected_remote_names=frozenset({notebook}),
+    )
+    transport = FakeRemoteTransport(initial_files={extractor: b"py", notebook: b"nb"})
+    result = run_window(cfg, transport)
+    assert result.stop_reason == "remote_file_limit_exceeded"
+    assert not any(op in ("upload", "run") for op, _ in transport.calls)
+
+
+def test_r1_p0_3_chunk_publication_never_exposes_half_a_pair_and_recovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3650 Gate 1 R1 P0-3: publish failure rolls back half-pair and rerun recovers without re-extracting."""
+    import os
+
+    cfg = _make_config(tmp_path, ("c1",), max_consecutive_failures=1)
+    parquet, sidecar = cfg.local_paths_for("c1")
+    replace = os.replace
+
+    def fail_sidecar(source: Path, destination: Path) -> None:
+        if destination == sidecar:
+            raise OSError("synthetic publish failure")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_sidecar)
+    transport = FakeRemoteTransport()
+    result = run_window(cfg, transport)
+    assert parquet.exists() == sidecar.exists()
+    assert not result.ok and transport.delete_calls == 0
+
+    # Recovery run reuses the verified local bundle without calling run_extractor again.
+    monkeypatch.setattr(os, "replace", replace)
+    tr2 = FakeRemoteTransport(initial_files=dict(transport.files))
+    res2 = run_window(cfg, tr2)
+    assert res2.ok is True
+    assert parquet.is_file() and sidecar.is_file()
+    assert tr2.run_calls == 0 and tr2.files == {}
+
+
+def test_r1_p0_4_quota_in_runner_stderr_stops_on_first_attempt(tmp_path: Path) -> None:
+    """NERE-3650 Gate 1 R1 P0-4: stderr rate-limit signal is not masked by JSON output/error fields."""
+    cfg = _make_config(tmp_path, ("c1", "c2"))
+    script = tmp_path / "runner.py"
+    script.touch()
+
+    def command(cmd: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        output = json.dumps({"output": "kernel output", "error": "kernel failed"})
+        return subprocess.CompletedProcess(cmd, 1, output, "rate limit")
+
+    adapter = SubprocessJqTransport(script, command_runner=command)
+    transport = FakeRemoteTransport(run_hook=lambda _, extractor, config, n: adapter.run_extractor(extractor, config))
+    assert run_window(cfg, transport).stop_reason == "rate_limited"
+    assert transport.run_calls == 1
+    assert transport.ops_for_chunk("c2") == []
+
+
+def test_r1_p1_1_window_finishes_with_own_extractor(tmp_path: Path) -> None:
+    """NERE-3650 Gate 1 R1 P1-1: task-prefixed own extractor is cleaned on successful completion."""
+    extractor = "ak_st_extract.py"
+    cfg = _make_config(tmp_path, ("c1",), remote_extractor=extractor)
+    transport = FakeRemoteTransport(initial_files={extractor: b"py"})
+    assert run_window(cfg, transport).ok
+    assert transport.files == {}
+
+
+def test_r1_p1_2_invalid_utf8_sidecar_aborts_with_validation_reason(tmp_path: Path) -> None:
+    """NERE-3650 Gate 1 R1 P1-2: non-UTF-8 remote and local sidecars enter standard validation failure path."""
+    cfg = _make_config(tmp_path / "remote_bad", ("c1",))
+
+    def bad_result(transport: FakeRemoteTransport, *_: Any) -> RemoteRunResult:
+        parquet, _ = _valid_chunk_artifacts(cfg.chunks[0])
+        names = cfg.remote_names_for("c1")
+        transport.files.update({names[0]: parquet, names[1]: bytes([255])})
+        return RemoteRunResult(ok=True)
+
+    transport = FakeRemoteTransport(run_hook=bad_result)
+    result = run_window(cfg, transport)
+    assert not result.ok and (result.stop_reason or "").startswith("validation_failed:")
+    assert transport.delete_calls == 0
+    assert _read_audit(cfg.resolved_audit_log)[-1]["stop_reason"] == result.stop_reason
+
+    # Local pre-check also tolerates a corrupted non-UTF-8 local sidecar without crashing.
+    cfg_local = _make_config(tmp_path / "local_bad", ("c1",))
+    cfg_local.dataset_dir.mkdir(parents=True)
+    lpq, lres = cfg_local.local_paths_for("c1")
+    lpq.write_bytes(b"corrupt")
+    lres.write_bytes(bytes([255]))
+    assert run_window(cfg_local, FakeRemoteTransport()).ok is True
+
+
+def test_r1_p1_3_staging_setup_failure_is_audited_as_abort(tmp_path: Path) -> None:
+    """NERE-3650 Gate 1 R1 P1-3: local staging setup failure is audited as window_aborted, never window_complete."""
+    cfg = _make_config(tmp_path, ("c1",))
+    (tmp_path / "_staging").write_text("not a directory", encoding="utf-8")
+    try:
+        run_window(cfg, FakeRemoteTransport())
+    except OSError:
+        pass
+    record = _read_audit(cfg.resolved_audit_log)[-1]
+    assert record["event"] == "window_aborted"
+    assert record["ok"] is False and record["stop_reason"]
+
+
+def test_r1_p1_4_manifest_cannot_publish_empty_chunk(tmp_path: Path) -> None:
+    """NERE-3650 Gate 1 R1 P1-4: manifest allow_empty=True cannot bypass mandatory non-empty validation."""
+    manifest = tmp_path / "window.json"
+    manifest.write_text(json.dumps({
+        "dataset": "demo", "task_prefix": "ak_st_", "remote_extractor": "x.py",
+        "chunks": [{"chunk_id": "c1", "config": {}, "allow_empty": True}],
+    }), encoding="utf-8")
+
+    def empty_result(transport: FakeRemoteTransport, *_: Any) -> RemoteRunResult:
+        parquet, sidecar = _valid_chunk_artifacts(ChunkSpec("c1", {}), rows=[])
+        transport.files.update({"ak_st_c1.parquet": parquet, "ak_st_c1.result.json": sidecar})
+        return RemoteRunResult(ok=True)
+
+    transport = FakeRemoteTransport(run_hook=empty_result)
+    rc = main(["run-window", "--manifest", str(manifest), "--work-dir", str(tmp_path)], transport=transport)
+    assert rc != 0 and transport.delete_calls == 0

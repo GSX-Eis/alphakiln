@@ -14,13 +14,13 @@ import urllib.error
 import urllib.request
 
 _EGRESS_ERRORS = (urllib.error.URLError, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError)
+_EVALUABLE_RULE_TYPES = frozenset({"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "MATCH"})
 
 
 class TransportError(RuntimeError):
     def __init__(self, message: str, *, http_status: int | None = None, output: str = "") -> None:
         super().__init__(message)
         self.http_status, self.output = http_status, output
-
 
 @dataclass(frozen=True)
 class RemoteRunResult:
@@ -29,16 +29,13 @@ class RemoteRunResult:
     output: str = ""
     error: str | None = None
 
-
 @dataclass(frozen=True)
 class EgressCheckResult:
     ok: bool
     detail: str = ""
     rule: str | None = None
 
-
 EgressCheckFn = Callable[[], EgressCheckResult | bool]
-
 
 @runtime_checkable
 class RemoteTransport(Protocol):
@@ -55,12 +52,8 @@ def _fetch_json(url: str, headers: dict[str, str], timeout_s: float) -> Any:
 
 
 def make_clash_direct_egress_check(
-    controller_url: str | None = None,
-    *,
-    target_host: str = "www.joinquant.com",
-    secret: str | None = None,
-    timeout_s: float = 5.0,
-    fetch_json: Callable[[str, dict[str, str], float], Any] | None = None,
+    controller_url: str | None = None, *, target_host: str = "www.joinquant.com", secret: str | None = None,
+    timeout_s: float = 5.0, fetch_json: Callable[[str, dict[str, str], float], Any] | None = None,
 ) -> Callable[[], EgressCheckResult]:
     """Build a fail-closed preflight hook confirming JoinQuant routes via Clash DIRECT."""
     base_url = (controller_url or os.environ.get("ALPHAKILN_CLASH_CONTROLLER_URL") or "http://127.0.0.1:9090").rstrip("/")
@@ -72,6 +65,10 @@ def make_clash_direct_egress_check(
     def _check() -> EgressCheckResult:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
+            cfg_doc = fetcher(f"{base_url}/configs", headers, timeout_s)
+            mode = str(cfg_doc.get("mode") or "").strip().lower() if isinstance(cfg_doc, dict) else ""
+            if mode not in {"rule", "direct", "global"}:
+                return EgressCheckResult(ok=False, detail=f"Unsupported or unknown Clash mode: {mode!r}")
             conns = fetcher(f"{base_url}/connections", headers, timeout_s)
             if not isinstance(conns, dict):
                 return EgressCheckResult(ok=False, detail="Invalid Clash /connections response")
@@ -85,16 +82,26 @@ def make_clash_direct_egress_check(
                 bad = next((ch for ch in matched if not ch or any(c.upper() != "DIRECT" for c in ch)), None)
                 if bad is not None:
                     return EgressCheckResult(ok=False, rule=",".join(bad) or "UNKNOWN", detail=f"Non-DIRECT chain for {target}: {bad}")
-                return EgressCheckResult(ok=True, rule="DIRECT", detail=f"Active Clash connection for {target} is DIRECT")
+                if mode != "global":
+                    return EgressCheckResult(ok=True, rule="DIRECT", detail=f"Active Clash connection for {target} is DIRECT (mode={mode})")
+            if mode == "direct":
+                return EgressCheckResult(ok=True, rule="DIRECT", detail="Clash operation mode is direct")
+            if mode == "global":
+                gdoc = fetcher(f"{base_url}/proxies/GLOBAL", headers, timeout_s)
+                now = str(gdoc.get("now") or "").strip() if isinstance(gdoc, dict) else ""
+                return EgressCheckResult(ok=now.upper() == "DIRECT", rule=now or "GLOBAL", detail=f"Clash mode=global now={now!r}")
             rules = fetcher(f"{base_url}/rules", headers, timeout_s)
             if not isinstance(rules, dict):
                 return EgressCheckResult(ok=False, detail="Invalid Clash /rules response")
             for item in rules.get("rules") or ():
                 if not isinstance(item, dict):
                     continue
-                kind, val = str(item.get("type") or "").strip().upper(), str(item.get("payload") or "").strip().lower().rstrip(".")
+                kind, val, proxy = str(item.get("type") or "").strip().upper(), str(item.get("payload") or "").strip().lower().rstrip("."), str(item.get("proxy") or "").strip()
+                if kind not in _EVALUABLE_RULE_TYPES:
+                    if proxy.upper() != "DIRECT":
+                        return EgressCheckResult(ok=False, rule=proxy or "UNKNOWN", detail=f"Earlier unevaluable non-DIRECT rule ({kind},{val}->{proxy}) blocks proof")
+                    continue
                 if kind == "MATCH" or (val and ((kind == "DOMAIN" and target == val) or (kind == "DOMAIN-SUFFIX" and (target == val or target.endswith(f".{val}"))) or (kind == "DOMAIN-KEYWORD" and val in target))):
-                    proxy = str(item.get("proxy") or "").strip()
                     return EgressCheckResult(ok=proxy.upper() == "DIRECT", rule=proxy or "UNKNOWN", detail=f"Clash rule -> {proxy} for {target}")
             return EgressCheckResult(ok=False, detail=f"No matching Clash DIRECT rule found for {target}")
         except _EGRESS_ERRORS as exc:
@@ -107,13 +114,8 @@ class SubprocessJqTransport:
     """Thin adapter delegating JoinQuant Research operations to an externally configured runner script."""
 
     def __init__(
-        self,
-        runner_script: Path | str | None = None,
-        *,
-        session: str | None = None,
-        cdp_port: str | None = None,
-        python_executable: str = sys.executable,
-        timeout_s: float = 600.0,
+        self, runner_script: Path | str | None = None, *, session: str | None = None, cdp_port: str | None = None,
+        python_executable: str = sys.executable, timeout_s: float = 600.0,
         command_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ) -> None:
         raw = runner_script or os.environ.get("ALPHAKILN_JQ_RUNNER_SCRIPT")
@@ -125,9 +127,7 @@ class SubprocessJqTransport:
     def _call(self, op: str, *extra: str, check: bool = True) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
         if self.runner_script is None or not self.runner_script.is_file():
             raise TransportError("JoinQuant runner script is not configured or does not exist")
-        cmd = [self.python_executable, str(self.runner_script), "--op", op, "--session", self.session]
-        if self.cdp_port:
-            cmd.extend(["--cdp", str(self.cdp_port)])
+        cmd = [self.python_executable, str(self.runner_script), "--op", op, "--session", self.session] + (["--cdp", str(self.cdp_port)] if self.cdp_port else [])
         try:
             proc = self._run([*cmd, *extra], capture_output=True, text=True, timeout=self.timeout_s, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -139,7 +139,7 @@ class SubprocessJqTransport:
             parsed = {}
         payload = parsed if isinstance(parsed, dict) else {}
         if check and (proc.returncode != 0 or payload.get("ok") is False):
-            raise TransportError(f"{op} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}", http_status=payload.get("http_status"), output=(proc.stdout or "") + (proc.stderr or ""))
+            raise TransportError(f"{op} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}", http_status=payload.get("http_status"), output=(proc.stdout or "") + "\n" + (proc.stderr or ""))
         return proc, payload
 
     def list_remote(self) -> list[str]:
@@ -157,9 +157,10 @@ class SubprocessJqTransport:
     def run_extractor(self, remote_extractor: str, remote_config: str, *, notebook_name: str | None = None) -> RemoteRunResult:
         extra = ("--remote-extractor", remote_extractor, "--remote-config", remote_config) + (("--notebook-name", notebook_name) if notebook_name else ())
         proc, payload = self._call("run", *extra, check=False)
-        output = str(payload.get("output") or (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        stderr_txt = (proc.stderr or "").strip()
+        output = "\n".join(p for p in (str(payload.get("output") or proc.stdout or "").strip(), stderr_txt) if p)
         ok = proc.returncode == 0 and payload.get("ok", True) is not False
-        return RemoteRunResult(ok=ok, http_status=payload.get("http_status"), output=output, error=None if ok else str(payload.get("error") or proc.stderr or f"rc={proc.returncode}").strip())
+        return RemoteRunResult(ok=ok, http_status=payload.get("http_status"), output=output, error=None if ok else str(payload.get("error") or stderr_txt or f"rc={proc.returncode}").strip())
 
     def download_file(self, remote_name: str, dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
