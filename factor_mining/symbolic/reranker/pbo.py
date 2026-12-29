@@ -128,10 +128,13 @@ def _estimate_pbo(
                 continue
             rows = block_positions[j]
             if embargo_rows and rows.size:
-                if (j - 1) in is_set:
-                    rows = rows[embargo_rows:]
-                if (j + 1) in is_set and rows.size:
-                    rows = rows[: rows.size - embargo_rows]
+                start = embargo_rows if (j - 1) in is_set else 0
+                stop = (
+                    max(start, rows.size - embargo_rows)
+                    if (j + 1) in is_set
+                    else rows.size
+                )
+                rows = rows[start:stop]
             if rows.size:
                 oos_rows_parts.append(rows)
         if not oos_rows_parts:
