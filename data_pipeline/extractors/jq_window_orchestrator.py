@@ -75,7 +75,7 @@ class WindowConfig:
     def remote_names_for(self, chunk_id: str) -> tuple[str, str, str]: return f"{self.task_prefix}{chunk_id}.parquet", f"{self.task_prefix}{chunk_id}.result.json", f"{self.task_prefix}{chunk_id}.config.json"
     def local_chunk_dir(self, chunk_id: str) -> Path: return self.dataset_dir / chunk_id
     def local_paths_for(self, chunk_id: str) -> tuple[Path, Path]: return self.local_chunk_dir(chunk_id) / f"{chunk_id}.parquet", self.local_chunk_dir(chunk_id) / f"{chunk_id}.result.json"
-    def verified_bundle_dir(self, chunk_id: str) -> Path: return Path(self.work_dir) / "_verified" / self.dataset / chunk_id
+    def staging_chunk_dir(self, chunk_id: str) -> Path: return Path(self.work_dir) / "_staging" / self.dataset / chunk_id
 
 
 @dataclass
@@ -221,9 +221,9 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
             verified_shas[chunk.chunk_id] = sha
             result.skipped_chunks.append(chunk.chunk_id)
         else:
-            vdir = config.verified_bundle_dir(chunk.chunk_id)
-            if (vsha := _try_verify_sha(vdir / f"{chunk.chunk_id}.parquet", vdir / f"{chunk.chunk_id}.result.json", chunk, config.expected_columns)) is not None:
-                recoverable[chunk.chunk_id] = (vdir, vsha)
+            sdir = config.staging_chunk_dir(chunk.chunk_id)
+            if (ssha := _try_verify_sha(sdir / f"{chunk.chunk_id}.parquet", sdir / f"{chunk.chunk_id}.result.json", chunk, config.expected_columns)) is not None:
+                recoverable[chunk.chunk_id] = (sdir, ssha)
                 result.skipped_chunks.append(chunk.chunk_id)
             else:
                 result.planned_chunks.append(chunk.chunk_id)
@@ -284,10 +284,10 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
         _log_event(audit_path, "window_complete" if result.ok else "window_aborted", config.dataset, window_start, window_t0, ok=result.ok, stop_reason=stop_reason, finalize_error=finalize_error, completed_chunks=list(result.completed_chunks), skipped_chunks=list(result.skipped_chunks), resume_cleaned_chunks=list(result.resume_cleaned_chunks), failed_chunks=list(result.failed_chunks), remote_residuals=residuals)
 
     try:
-        for cid, (vdir, vsha) in recoverable.items():
+        for cid, (sdir, ssha) in recoverable.items():
             try:
-                _publish_verified_dir(vdir, config.local_chunk_dir(cid))
-                verified_shas[cid] = vsha
+                _publish_verified_dir(sdir, config.local_chunk_dir(cid))
+                verified_shas[cid] = ssha
             except OSError as exc:
                 return _abort("chunk_failed", f"local_publish_failed:{exc}", window_start, window_t0, chunk_id=cid, status="publish_failed", error=str(exc), api_calls="unknown", api_raw_rows="unknown")
 
@@ -326,7 +326,7 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
                 _, gate_err, gate_detail = _check_remote_gate(config, transport, persistent | verified_remote | set(chunk_remote), projected_files=chunk_remote)
                 if gate_err is not None:
                     return _abort("gate_failed", gate_err, c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status=gate_err, error=gate_detail, api_calls="unknown", api_raw_rows="unknown")
-                staging_dir = Path(config.work_dir) / "_staging" / config.dataset / chunk.chunk_id
+                staging_dir = config.staging_chunk_dir(chunk.chunk_id)
                 try:
                     shutil.rmtree(staging_dir, ignore_errors=True)
                     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -363,11 +363,8 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
                 consecutive_failures = 0
                 api_calls, api_raw_rows = _extract_cost(sidecar)
                 try:
-                    vdir = config.verified_bundle_dir(chunk.chunk_id)
-                    _publish_verified_dir(staging_dir, vdir)
-                    _publish_verified_dir(vdir, config.local_chunk_dir(chunk.chunk_id))
+                    _publish_verified_dir(staging_dir, config.local_chunk_dir(chunk.chunk_id))
                 except OSError as exc:
-                    shutil.rmtree(staging_dir, ignore_errors=True)
                     return _abort("chunk_failed", f"local_publish_failed:{exc}", c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="publish_failed", rows=row_count, error=str(exc), api_calls=api_calls, api_raw_rows=api_raw_rows)
 
                 del_err, remaining, del_detail = _delete_remote_files(config, transport, chunk_remote)

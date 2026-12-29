@@ -585,11 +585,12 @@ def test_r1_p0_2_gate_checks_peak_before_upload_and_caps_max_remote_files(tmp_pa
 
 
 def test_r1_p0_3_chunk_publication_never_exposes_half_a_pair_and_recovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """NERE-3650 Gate 1 R1/R2 P0-3: single atomic dir commit never exposes half a pair, never re-runs remote on publish error, and recovers."""
+    """NERE-3650 Gate 1 R1/R2/R3 P0-3: single-hop staging->local atomic commit preserves staging on error and recovers with 0 re-runs."""
     import os
 
     cfg = _make_config(tmp_path, ("c1",))  # default max_consecutive_failures=2
     chunk_dir = cfg.local_chunk_dir("c1")
+    staging_dir = cfg.staging_chunk_dir("c1")
     parquet, sidecar = cfg.local_paths_for("c1")
     replace = os.replace
     visible: list[tuple[bool, bool]] = []
@@ -606,25 +607,28 @@ def test_r1_p0_3_chunk_publication_never_exposes_half_a_pair_and_recovers(tmp_pa
     transport = FakeRemoteTransport()
     result = run_window(cfg, transport)
     assert all(p == s for p, s in visible), visible
+    assert destinations == [chunk_dir]
     assert parquet not in destinations and sidecar not in destinations
+    assert not (tmp_path / "_verified").exists()
     assert parquet.is_file() is False and sidecar.is_file() is False
+    assert staging_dir.is_dir()
     assert result.ok is False
     assert (result.stop_reason or "").startswith("local_publish_failed:")
     assert transport.delete_calls == 0
     assert sum(1 for op, _ in transport.calls if op == "upload") == 1
     assert transport.run_calls == 1
-    assert cfg.verified_bundle_dir("c1").is_dir()
 
-    # Recovery run publishes the verified bundle atomically with 0 new upload/run and cleans remote.
+    # Recovery run publishes directly from staging_dir with 0 new upload/run and cleans remote.
     monkeypatch.setattr(os, "replace", replace)
     res2 = run_window(cfg, transport)
     assert res2.ok is True
     assert parquet.is_file() and sidecar.is_file()
+    assert not staging_dir.exists()
+    assert not (tmp_path / "_verified").exists()
     assert sum(1 for op, _ in transport.calls if op == "upload") == 1
     assert transport.run_calls == 1
     assert res2.resume_cleaned_chunks == ["c1"]
     assert transport.files == {}
-    assert not cfg.verified_bundle_dir("c1").exists()
 
 
 def test_r1_p0_4_quota_in_runner_stderr_stops_on_first_attempt(tmp_path: Path) -> None:
