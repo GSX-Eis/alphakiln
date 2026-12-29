@@ -227,10 +227,10 @@ class QlibCustomObjectives:
             rho = cov / (std_p * std_y)
             
             # Gradient
-            grad = -(weights * y_centered / (std_p * std_y)) + rho * (weights * p_centered / (std_p**2))
+            grad = -(weights * y_centered / (std_p * std_y)) + rho * (weights * p_centered / var_p)
             
             # Hessian approximation
-            hess = weights / (std_p**2 + 1e-8)
+            hess = weights / (var_p + 1e-8)
             
         else:
             p_mean = np.mean(p)
@@ -548,10 +548,21 @@ class QlibCustomObjectives:
             elif g_weights is not None and not np.any(g_weights):
                 g_grad = np.zeros(g_size, dtype=float)
                 g_hess = np.zeros(g_size, dtype=float)
+            elif g_weights is not None:
+                # Normalize small-group weights to unit positive mean before Pearson
+                # fallback, then rescale (grad, hess) by that mean to preserve Sharpe's
+                # sample-weight unit across mixed groups.
+                w_arr = np.asarray(g_weights, dtype=float)
+                w_scale = float(np.mean(w_arr[w_arr > 0]))
+                g_grad, g_hess = QlibCustomObjectives._global_pearson_loss(
+                    g_preds, g_labels, w_arr / w_scale
+                )
+                g_grad = g_grad * w_scale
+                g_hess = g_hess * w_scale
             else:
                 # For small groups, use IC loss as fallback
                 g_grad, g_hess = QlibCustomObjectives._global_pearson_loss(
-                    g_preds, g_labels, g_weights
+                    g_preds, g_labels, None
                 )
             
             grad[slc] = g_grad
