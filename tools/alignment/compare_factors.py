@@ -17,7 +17,33 @@ from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-from scipy import stats
+
+if __package__:
+    from ._evidence import evaluate_paired_spearman
+else:
+    try:
+        from tools.alignment._evidence import evaluate_paired_spearman
+    except ImportError:
+        from _evidence import evaluate_paired_spearman
+
+
+def _worst_date_sort_key(item: Dict) -> tuple[int, float, float, str]:
+    """Order worst dates with degenerate mismatches first, then lowest Spearman, then largest abs diff."""
+    rho = item.get("spearman", float("nan"))
+    rho_finite = isinstance(rho, (int, float)) and bool(np.isfinite(rho))
+    is_degenerate = bool(item.get("degenerate_mismatch")) or not rho_finite
+    mad = item.get("max_abs_diff", 0.0)
+    mad_sort = (
+        -float(mad)
+        if isinstance(mad, (int, float)) and bool(np.isfinite(mad))
+        else float("-inf")
+    )
+    return (
+        0 if is_degenerate else 1,
+        float("-inf") if is_degenerate else float(rho),
+        mad_sort,
+        str(item.get("date", "")),
+    )
 
 
 def load_cloud_data(csv_path: str, factor_name: str) -> pd.DataFrame:
@@ -88,38 +114,69 @@ def compare_single_factor(
         if frame.duplicated(["date", "code"]).any():
             result["status"] = "INVALID_DATA"
             return result
-    paired = cloud_df[["date", "code", "value"]].merge(
+    cloud_dates_set = set(cloud_df["date"].unique())
+    paired_outer = cloud_df[["date", "code", "value"]].merge(
         local_df[["date", "code", "value"]],
         on=["date", "code"],
-        how="left",
+        how="outer",
         indicator=True,
         suffixes=("_cloud", "_local"),
+    )
+    in_cloud_dates = paired_outer["date"].isin(cloud_dates_set)
+    result["local_extra_dates_rows"] = int((~in_cloud_dates).sum())
+    paired = paired_outer.loc[in_cloud_dates]
+    result["local_extra_rows_in_cloud_dates"] = int(
+        paired["_merge"].eq("right_only").sum()
     )
     coverage = paired["_merge"].eq("both")
     missingness = paired.value_cloud.isna() == paired.value_local.isna()
     numerical = np.isclose(
-        paired.value_cloud, paired.value_local, rtol=1e-6, atol=1e-6, equal_nan=True
+        paired.value_cloud.to_numpy(dtype=float),
+        paired.value_local.to_numpy(dtype=float),
+        rtol=1e-6,
+        atol=1e-6,
+        equal_nan=True,
     )
     result["coverage_match"] = bool(len(paired) and coverage.all())
     result["missingness_match"] = bool(
         len(paired) and coverage.all() and missingness.all()
     )
     result["numerical_match"] = bool(len(paired) and coverage.all() and numerical.all())
+    extra_local_rows = paired.loc[paired["_merge"].eq("right_only")].sort_values(
+        ["date", "code"], kind="mergesort"
+    )
     differences = paired.loc[~(coverage & missingness & numerical)].sort_values(
         ["date", "code"], kind="mergesort"
     )
-    if not differences.empty:
-        first = differences.iloc[0]
+    if not extra_local_rows.empty:
+        first = extra_local_rows.iloc[0]
         result["first_difference"] = {
             "date": str(first.date),
             "code": str(first.code),
             "stage": "factor",
-            "reason": "missing_row"
-            if first["_merge"] != "both"
-            else "missing_value"
-            if pd.isna(first.value_cloud) != pd.isna(first.value_local)
-            else "numerical_mismatch",
+            "reason": "extra_local_row",
         }
+    elif not differences.empty:
+        first = differences.iloc[0]
+        if first["_merge"] == "left_only":
+            reason = "missing_row"
+        elif pd.isna(first.value_cloud) != pd.isna(first.value_local):
+            reason = "missing_value"
+        else:
+            reason = "numerical_mismatch"
+        result["first_difference"] = {
+            "date": str(first.date),
+            "code": str(first.code),
+            "stage": "factor",
+            "reason": reason,
+        }
+    both_paired = paired.loc[paired["_merge"].eq("both")]
+    one_sided_nan_dates: dict[str, pd.DataFrame] = {}
+    for date, pgroup in both_paired.groupby("date"):
+        n_cloud_valid = int(pgroup["value_cloud"].notna().sum())
+        n_local_valid = int(pgroup["value_local"].notna().sum())
+        if (n_cloud_valid == 0) != (n_local_valid == 0):
+            one_sided_nan_dates[str(date)] = pgroup
     result["tolerance"] = {"rtol": 1e-6, "atol": 1e-6}
     valid_cloud = cloud_df.dropna(subset=["value"])
     valid_local = local_df.dropna(subset=["value"])
@@ -152,9 +209,11 @@ def compare_single_factor(
         result["local_date_min"] = None
         result["local_date_max"] = None
     _civ = result["cloud_rows_in_local_range"]
-    result["stock_pool_overlap"] = (len(merged) / _civ) if _civ else None
+    result["stock_pool_overlap"] = (
+        (len(merged) / _civ) if _civ else (0.0 if one_sided_nan_dates else None)
+    )
 
-    if merged.empty:
+    if merged.empty and not one_sided_nan_dates:
         result["status"] = "NO_OVERLAP"
         return result
 
@@ -165,33 +224,22 @@ def compare_single_factor(
         if len(group) < 5:
             continue
 
-        cv = group["value_cloud"].values
-        lv = group["value_local"].values
+        cv = group["value_cloud"].to_numpy(dtype=float)
+        lv = group["value_local"].to_numpy(dtype=float)
         abs_diff = np.abs(cv - lv)
 
-        # [ALIGNMENT-FIX] Rank on the stated 1e-6 alignment precision.  The
-        # factor is frequently exactly zero, and sub-1e-6 float noise would
-        # otherwise split tied ranks despite every value being an exact match
-        # under the validation tolerance.  Keep abs_diff above unrounded as a
-        # diagnostic indicator.
-        rounded_cv = np.round(cv, 6)
-        rounded_lv = np.round(lv, 6)
-        if np.all(abs_diff < 1e-6):
-            spearman = 1.0
-        elif np.array_equal(rounded_cv, rounded_lv) and (
-            np.ptp(rounded_cv) == 0 or np.ptp(rounded_lv) == 0
-        ):
-            # [ALIGNMENT-FIX] Identical constant cross-sections are aligned;
-            # scipy returns NaN because rank correlation is formally undefined.
-            spearman = 1.0
-        else:
-            spearman, p_val = stats.spearmanr(rounded_cv, rounded_lv)
+        # Rank on the stated 1e-6 alignment precision while keeping abs_diff
+        # unrounded as a diagnostic indicator.
+        spearman, degenerate_mismatch = evaluate_paired_spearman(
+            cv, lv, atol=1e-6, round_decimals=6
+        )
 
         daily_stats.append(
             {
                 "date": date,
                 "n_stocks": len(group),
-                "spearman": round(spearman, 6),
+                "spearman": round(spearman, 6) if spearman is not None else float("nan"),
+                "degenerate_mismatch": degenerate_mismatch,
                 "mean_abs_diff": round(float(np.mean(abs_diff)), 8),
                 "max_abs_diff": round(float(np.max(abs_diff)), 8),
                 "exact_match_1e6": round(float((abs_diff < 1e-6).mean()), 4),
@@ -199,65 +247,111 @@ def compare_single_factor(
             }
         )
 
+    for date, pgroup in sorted(one_sided_nan_dates.items()):
+        daily_stats.append(
+            {
+                "date": date,
+                "n_stocks": int(len(pgroup)),
+                "spearman": float("nan"),
+                "degenerate_mismatch": True,
+                "mean_abs_diff": float("nan"),
+                "max_abs_diff": float("nan"),
+                "exact_match_1e6": 0.0,
+                "exact_match_1e4": 0.0,
+            }
+        )
+    daily_stats.sort(key=lambda item: str(item["date"]))
     result["daily_stats"] = daily_stats
 
     if not daily_stats:
         result["status"] = "INSUFFICIENT_DATA"
         return result
 
-    valid_daily_stats = [
-        item for item in daily_stats if np.isfinite(item.get("spearman", np.nan))
-    ]
-    if valid_daily_stats:
-        worst = min(
-            valid_daily_stats,
-            key=lambda item: (item["spearman"], -item["max_abs_diff"]),
-        )
-        worst_date = str(worst["date"])
-        worst_rows = merged[merged["date"].astype(str) == worst_date].copy()
+    worst = min(daily_stats, key=_worst_date_sort_key)
+    worst_date = str(worst["date"])
+    worst_rows = merged[merged["date"].astype(str) == worst_date].copy()
+    if not worst_rows.empty:
         worst_rows["abs_diff"] = np.abs(
             worst_rows["value_cloud"] - worst_rows["value_local"]
         )
         largest = worst_rows.nlargest(10, "abs_diff")
-        result["worst_date_diagnosis"] = {
-            **worst,
-            "date": worst_date,
-            "largest_stock_differences": [
-                {
-                    "code": str(row.code),
-                    "cloud": float(row.value_cloud),
-                    "local": float(row.value_local),
-                    "abs_diff": float(row.abs_diff),
-                }
-                for row in largest.itertuples()
-            ],
-        }
+        largest_diffs = [
+            {
+                "code": str(row.code),
+                "cloud": float(row.value_cloud),
+                "local": float(row.value_local),
+                "abs_diff": float(row.abs_diff),
+            }
+            for row in largest.itertuples()
+        ]
+    else:
+        fallback = (
+            both_paired[both_paired["date"].astype(str) == worst_date]
+            .sort_values("code", kind="mergesort")
+            .head(10)
+        )
+        largest_diffs = [
+            {
+                "code": str(row.code),
+                "cloud": float(row.value_cloud) if pd.notna(row.value_cloud) else None,
+                "local": float(row.value_local) if pd.notna(row.value_local) else None,
+                "abs_diff": None,
+            }
+            for row in fallback.itertuples()
+        ]
+    result["worst_date_diagnosis"] = {
+        **worst,
+        "date": worst_date,
+        "largest_stock_differences": largest_diffs,
+    }
 
     # Summary
     df_stats = pd.DataFrame(daily_stats)
-    avg_spearman = df_stats["spearman"].mean()
-    min_spearman = df_stats["spearman"].min()
+    degenerate_mask = df_stats["degenerate_mismatch"].astype(bool)
+    n_degenerate = int(degenerate_mask.sum())
+    if n_degenerate > 0:
+        avg_spearman = float("nan")
+        min_spearman = float("nan")
+        median_spearman = float("nan")
+    else:
+        avg_spearman = float(df_stats["spearman"].mean())
+        min_spearman = float(df_stats["spearman"].min())
+        median_spearman = float(df_stats["spearman"].median())
+    avg_mad = float(df_stats["mean_abs_diff"].mean())
+    max_mad = float(df_stats["max_abs_diff"].max())
     result["summary"] = {
-        "avg_spearman": round(avg_spearman, 6),
-        "min_spearman": round(min_spearman, 6),
-        "median_spearman": round(float(df_stats["spearman"].median()), 6),
-        "avg_mean_abs_diff": round(float(df_stats["mean_abs_diff"].mean()), 8),
-        "max_max_abs_diff": round(float(df_stats["max_abs_diff"].max()), 8),
+        "avg_spearman": round(avg_spearman, 6) if np.isfinite(avg_spearman) else float("nan"),
+        "min_spearman": round(min_spearman, 6) if np.isfinite(min_spearman) else float("nan"),
+        "median_spearman": round(median_spearman, 6) if np.isfinite(median_spearman) else float("nan"),
+        "avg_mean_abs_diff": round(avg_mad, 8) if np.isfinite(avg_mad) else float("nan"),
+        "max_max_abs_diff": round(max_mad, 8) if np.isfinite(max_mad) else float("nan"),
         "n_dates": len(daily_stats),
-        "n_dates_spearman_lt_099": int((df_stats["spearman"] < 0.99).sum()),
-        "n_dates_spearman_lt_095": int((df_stats["spearman"] < 0.95).sum()),
+        "n_dates_degenerate_mismatch": n_degenerate,
+        "n_dates_spearman_lt_099": int(
+            (degenerate_mask | (df_stats["spearman"] < 0.99)).sum()
+        ),
+        "n_dates_spearman_lt_095": int(
+            (degenerate_mask | (df_stats["spearman"] < 0.95)).sum()
+        ),
     }
 
     # Determine status
     if (
-        avg_spearman > 0.99
+        n_degenerate == 0
+        and np.isfinite(avg_spearman)
+        and np.isfinite(min_spearman)
+        and avg_spearman > 0.99
         and min_spearman > 0.95
+        and result["coverage_match"]
         and result["numerical_match"]
         and result["missingness_match"]
     ):
         result["status"] = "PASS"
     elif (
-        result["numerical_match"]
+        n_degenerate == 0
+        and np.isfinite(min_spearman)
+        and result["coverage_match"]
+        and result["numerical_match"]
         and result["missingness_match"]
         and min_spearman >= 0.90
     ):
@@ -311,9 +405,8 @@ def generate_report(results: List[Dict], output_dir: str) -> str:
             ]
         )
 
-        # Worst dates
-        df_daily = pd.DataFrame(r["daily_stats"])
-        worst = df_daily.nsmallest(10, "spearman")
+        # Worst dates (degenerate mismatches first, then lowest Spearman)
+        worst = sorted(r["daily_stats"], key=_worst_date_sort_key)[:10]
 
         lines.extend(
             [
@@ -323,10 +416,28 @@ def generate_report(results: List[Dict], output_dir: str) -> str:
                 "|------|--------|----------|-----------|----------|",
             ]
         )
-        for _, row in worst.iterrows():
+        for row in worst:
+            rho = row["spearman"]
+            rho_str = (
+                f"{rho:.4f}"
+                if isinstance(rho, (int, float)) and np.isfinite(rho)
+                else "NaN (degenerate)"
+            )
+            mean_diff = row["mean_abs_diff"]
+            max_diff = row["max_abs_diff"]
+            mean_str = (
+                f"{mean_diff:.2e}"
+                if isinstance(mean_diff, (int, float)) and np.isfinite(mean_diff)
+                else "NaN"
+            )
+            max_str = (
+                f"{max_diff:.2e}"
+                if isinstance(max_diff, (int, float)) and np.isfinite(max_diff)
+                else "NaN"
+            )
             lines.append(
-                f"| {row['date']} | {row['n_stocks']} | {row['spearman']:.4f} | "
-                f"{row['mean_abs_diff']:.2e} | {row['max_abs_diff']:.2e} |"
+                f"| {row['date']} | {row['n_stocks']} | {rho_str} | "
+                f"{mean_str} | {max_str} |"
             )
 
     # Decision tree
