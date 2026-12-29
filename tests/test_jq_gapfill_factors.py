@@ -513,3 +513,141 @@ def test_axis_mismatch_recovers_above_min_granularity_and_empty_config_fails_clo
             api_raw_rows=0,
         )
 
+
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P0/P1 regressions (incorporated from Reviewer minimal samples)
+# ---------------------------------------------------------------------------
+def test_r1_p0_1_inclusive_api_range_never_exceeds_cell_limit() -> None:
+    """Gate 1 R1 P0-1: cell ceiling and max_cells_observed account for inclusive [start_date, end_date] span."""
+    actual_days = pd.bdate_range("2025-03-03", "2025-03-31")
+    stocks = _make_stocks(171)
+    calls: list[int] = []
+
+    def fetch(securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        days = actual_days[(actual_days >= start_date) & (actual_days <= end_date)]
+        cells = len(days) * len(securities) * len(factors)
+        calls.append(cells)
+        if cells > HARD_MAX_CELLS:
+            raise RuntimeError("请求的数据量过大")
+        return dict.fromkeys(factors, pd.DataFrame(1.0, index=days, columns=securities))
+
+    result = fetch_factor_values_guarded(fetch, stocks, list(actual_days[[0, -1]].date))
+    assert max(calls) <= HARD_MAX_CELLS
+    assert result.max_cells_observed == max(calls)
+    assert len(result.dataframe) == 342
+
+    # Planner also respects inclusive trading-day span across sparse dates.
+    planned = plan_factor_data_chunks(list(actual_days[[0, -1]].date), {"2025-03": stocks}, stock_batch_size=171)
+    assert len(planned) == 2
+    assert all(len(c.config["stocks"]) * len(actual_days) * 56 <= HARD_MAX_CELLS for c in planned)
+
+
+def test_r1_p0_2_remote_universe_does_not_emit_pre_listing_or_post_delist_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 1 R1 P0-2: auto universe preserves I1 prefix invariance by excluding pre-listing/post-delist rows."""
+    from types import SimpleNamespace
+    import pyarrow.parquet as pq
+
+    a, b, c = _make_stocks(3)
+    universe = pd.DataFrame(
+        {"start_date": ["2025-03-01", "2025-03-04", "2025-03-01"], "end_date": ["2200-01-01", "2200-01-01", "2025-03-03"]},
+        index=[a, b, c],
+    )
+    monkeypatch.setitem(sys.modules, "jqdata", SimpleNamespace(get_all_securities=lambda **_: universe))
+    days = pd.bdate_range("2025-03-03", "2025-03-04")
+    panel = _build_synthetic_panel([a, b, c], list(days.date), warmup_nan_factors=("roic_ttm",))
+    for frame in panel.values():
+        frame.loc[days[0], b] = np.nan
+        frame.loc[days[1], c] = np.nan
+
+    for n, end in enumerate(days, 1):
+        cfg = tmp_path / f"chunk{n}.config.json"
+        cfg.write_text(
+            json.dumps({"start_date": "2025-03-03", "end_date": str(end.date()), "trade_days": [str(d.date()) for d in days[:n]]}),
+            encoding="utf-8",
+        )
+        run_remote_extraction(cfg, get_factor_values_fn=lambda **kw: _slice_panel(panel, **kw))
+        result = pq.read_table(tmp_path / f"chunk{n}.parquet").to_pandas()
+        assert result.loc[result.trade_date == days[0].date(), "instrument_id"].tolist() == [a, c]
+        if n == 2:
+            assert result.loc[result.trade_date == days[1].date(), "instrument_id"].tolist() == [a, b]
+            # Valid warmup NaN during listed period is preserved.
+            assert result.loc[result.trade_date == days[1].date(), "roic_ttm"].isna().all()
+
+
+def test_r1_p0_3_resume_write_stays_within_4_remote_files_and_no_hidden_temps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 1 R1 P0-3: crash-resume overwrite never exceeds 4 task-prefixed remote files and creates 0 hidden temps."""
+    task_prefix = "ak_fac_"
+    stocks = _make_stocks(3)
+    days = [date(2025, 3, 3)]
+    chunk = plan_factor_data_chunks(days, {"2025-03": stocks})[0]
+    (tmp_path / f"{task_prefix}extractor.py").write_text("# extractor\n", encoding="utf-8")
+    cfg_path = tmp_path / f"{task_prefix}{chunk.chunk_id}.config.json"
+    cfg_path.write_bytes(chunk.canonical_config_bytes())
+    pq_path = tmp_path / f"{task_prefix}{chunk.chunk_id}.parquet"
+    res_path = tmp_path / f"{task_prefix}{chunk.chunk_id}.result.json"
+    # Pre-populate stale unverified remote artifacts (4/4 slots occupied at start of resume).
+    pq_path.write_bytes(b"stale_parquet")
+    res_path.write_text('{"stale": true}\n', encoding="utf-8")
+
+    observed_counts: list[int] = []
+    observed_names: set[str] = set()
+    orig_write_bytes = Path.write_bytes
+    orig_write_text = Path.write_text
+
+    def _snapshot() -> None:
+        names = [p.name for p in tmp_path.iterdir()]
+        observed_counts.append(len(names))
+        observed_names.update(names)
+
+    def _tracked_write_bytes(self: Path, data: bytes) -> int:
+        _snapshot()
+        rc = orig_write_bytes(self, data)
+        _snapshot()
+        return rc
+
+    def _tracked_write_text(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        _snapshot()
+        rc = orig_write_text(self, data, *args, **kwargs)
+        _snapshot()
+        return rc
+
+    panel = _build_synthetic_panel(stocks, days, seed=55)
+    monkeypatch.setattr(Path, "write_bytes", _tracked_write_bytes)
+    monkeypatch.setattr(Path, "write_text", _tracked_write_text)
+    run_remote_extraction(cfg_path, get_factor_values_fn=lambda **kw: _slice_panel(panel, **kw))
+
+    assert max(observed_counts) <= 4, f"Exceeded 4-file remote budget: {observed_counts}"
+    assert all(name.startswith(task_prefix) and not name.startswith(".") for name in observed_names)
+    verify_local_chunk(pq_path, res_path, chunk, default_expected_columns=FACTOR_DATA_ALL_COLUMNS)
+
+
+@pytest.mark.parametrize("fault", ["size", "axis"])
+def test_r1_p1_1_recoverable_upstream_failures_bisect(fault: str) -> None:
+    """Gate 1 R1 P1-1: oversize message containing '上限' and MultiIndex date axis bisect instead of aborting."""
+    stocks, days = _make_stocks(60), [date(2025, 3, 3)]
+    panel = _build_synthetic_panel(stocks, days)
+
+    def fetch(securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        response = _slice_panel(panel, securities, factors, start_date, end_date)
+        if len(securities) > 50:
+            if fault == "size":
+                raise RuntimeError("请求的数据量过大，超过单次请求上限")
+            response["ACCA"].index = pd.MultiIndex.from_tuples([(start_date, "extra")])
+        return response
+
+    result = fetch_factor_values_guarded(fetch, stocks, days)
+    assert result.api_calls == 3
+    pd.testing.assert_frame_equal(result.dataframe, _panel_to_reference_df(panel, stocks, days), check_exact=False, rtol=1e-12, atol=1e-12)
+
+
+def test_r1_p1_2_plan_rejects_missing_monthly_universe() -> None:
+    """Gate 1 R1 P1-2: missing month key in active_stocks_by_month raises ValueError instead of silently skipping."""
+    days = [date(2025, 3, 3), date(2025, 4, 1)]
+    with pytest.raises(ValueError, match="2025-04"):
+        plan_factor_data_chunks(days, {"2025-03": _make_stocks(1)})
+
+
