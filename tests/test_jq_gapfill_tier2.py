@@ -567,3 +567,90 @@ def test_extra_boundaries_per_link_quarantine_calendar_conflict_and_cursor_guard
             jq_api=_make_jq_api(),
         )
 
+
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P0/P1 Regressions (NERE-3663)
+# ---------------------------------------------------------------------------
+def test_northbound_partial_quarter_plan_only_emits_snapshot_windows(tmp_path: Path) -> None:
+    """Gate 1 R1 P0-1: skip post-cutoff partial quarters lacking a quarter-end snapshot date."""
+    plan = build_tier2_window_configs(
+        work_dir=tmp_path, start_date="2026-07-01", end_date="2026-12-14",
+        datasets=[NORTHBOUND_DATASET],
+    )[NORTHBOUND_DATASET]
+    last = plan.chunks[-1]
+    holdings = pd.DataFrame([{"id": 1, "link_id": 310001, "day": "2026-09-30", "code": "000001.XSHE"}])
+    calendar = _synthetic_link_calendar(date(2026, 9, 30), date(2026, 10, 20), closed=set())
+    config = tmp_path / "chunk.json"
+    config.write_bytes(last.canonical_config_bytes())
+    run_remote_chunk(config, jq_api=_make_jq_api(hold_df=holdings, cal_df=calendar))
+    parquet, sidecar, _ = plan.remote_names_for(last.chunk_id)
+    _, n = verify_local_chunk(tmp_path / parquet, tmp_path / sidecar, last)
+    assert [chunk.chunk_id for chunk in plan.chunks] == ["2026Q3"]
+    assert n == 1
+
+
+def test_northbound_non_quarter_end_does_not_enter_parquet(tmp_path: Path) -> None:
+    """Gate 1 R1 P0-2: post-2024-08-17 non-quarter-end rows are quarantined and excluded from Parquet."""
+    plan = build_tier2_window_configs(
+        work_dir=tmp_path, start_date="2024-09-01", end_date="2024-09-30",
+        datasets=[NORTHBOUND_DATASET],
+    )[NORTHBOUND_DATASET]
+    holds = pd.DataFrame([
+        {"id": i, "day": day, "link_id": 310001, "code": "000001.XSHE"}
+        for i, day in enumerate(("2024-09-27", "2024-09-30"), 1)
+    ])
+    holiday = {date(2024, 10, 1) + timedelta(days=i) for i in range(7)}
+    cal = _synthetic_link_calendar(date(2024, 9, 27), date(2024, 10, 20), closed=holiday)
+    cfg = tmp_path / "chunk.json"
+    cfg.write_bytes(plan.chunks[0].canonical_config_bytes())
+    meta = run_remote_chunk(cfg, jq_api=_make_jq_api(hold_df=holds, cal_df=cal))
+    assert meta["rows"] == 1
+    assert meta["quarantined_rows"] == 1
+    assert meta["quarantine_reasons"] == {"non_quarter_end_northbound_snapshot": 1}
+    parquet, _, _ = plan.remote_names_for(plan.chunks[0].chunk_id)
+    assert pq.read_table(tmp_path / parquet)["trade_date"].to_pylist() == [date(2024, 9, 30)]
+
+
+def test_northbound_page_size_override_respects_server_cap(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-1: orm_page_size > 5,000 clamps to JQ server cap and paginates losslessly."""
+    plan = build_tier2_window_configs(
+        work_dir=tmp_path, start_date="2024-01-02", end_date="2024-01-02",
+        datasets=[NORTHBOUND_DATASET], orm_page_size=6000,
+    )[NORTHBOUND_DATASET]
+    holds = pd.DataFrame([
+        {"id": i, "day": "2024-01-02", "link_id": 310001, "code": f"{i:06d}.XSHE"}
+        for i in range(1, 5002)
+    ])
+    frame, _ = extract_tier2_chunk(plan.chunks[0].config, jq_api=_make_jq_api(hold_df=holds))
+    assert len(frame) == 5001
+
+
+def test_tier2_default_uploaded_extractor_is_cleaned(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-2: default remote_extractor carries dataset task_prefix and is cleaned on window close."""
+    from data_pipeline.extractors.jq_transport import RemoteRunResult
+    from data_pipeline.extractors.jq_window_orchestrator import run_window
+    from tests.test_jq_window_orchestrator import FakeRemoteTransport
+
+    plan = build_tier2_window_configs(
+        work_dir=tmp_path, start_date="2024-01-02", end_date="2024-01-02",
+        datasets=[BILLBOARD_DATASET],
+    )[BILLBOARD_DATASET]
+    assert plan.remote_extractor.startswith(plan.task_prefix)
+    jq = _make_jq_api(billboard_fn=lambda *args, **kw: pd.DataFrame([{
+        "day": "2024-01-02", "code": "000001.XSHE", "abnormal_code": "1",
+        "direction": "ALL", "rank": 0,
+    }]))
+
+    def run(transport: Any, _extractor: str, config: str, _count: int) -> RemoteRunResult:
+        path = tmp_path / config
+        path.write_bytes(transport.files[config])
+        run_remote_chunk(path, jq_api=jq)
+        for name in plan.remote_names_for(plan.chunks[0].chunk_id)[:2]:
+            transport.files[name] = (tmp_path / name).read_bytes()
+        return RemoteRunResult(ok=True)
+
+    remote = FakeRemoteTransport(task_prefix=plan.task_prefix, initial_files={plan.remote_extractor: b"py"}, run_hook=run)
+    assert run_window(plan, remote).ok
+    assert remote.list_remote() == []
+
+

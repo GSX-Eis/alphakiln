@@ -139,6 +139,10 @@ def _quarantine(meta: dict[str, Any], reason: str) -> None:
     meta["quarantine_reasons"][reason] = meta["quarantine_reasons"].get(reason, 0) + 1
 
 
+def _is_quarter_end(d: date) -> bool:
+    return (d.month, d.day) in ((3, 31), (6, 30), (9, 30), (12, 31))
+
+
 def _iter_quarters(start: date, end: date) -> list[tuple[str, date, date]]:
     out: list[tuple[str, date, date]] = []
     if start > end:
@@ -158,7 +162,7 @@ def _iter_quarters(start: date, end: date) -> list[tuple[str, date, date]]:
 def build_tier2_window_configs(
     *, work_dir: Path | str, start_date: date | str = date(2005, 1, 4), end_date: date | str = date(2026, 12, 14),
     securities: Sequence[str] | None = None, datasets: Sequence[str] | None = None,
-    remote_extractor: str = DEFAULT_REMOTE_EXTRACTOR, rolling_notebook: str | None = None,
+    remote_extractor: str | None = None, rolling_notebook: str | None = None,
     protected_remote_names: frozenset[str] = frozenset(), source: str = DEFAULT_SOURCE,
     data_version: str = DEFAULT_DATA_VERSION, orm_page_size: int = DEFAULT_ORM_PAGE_SIZE,
 ) -> dict[str, Any]:
@@ -168,6 +172,7 @@ def build_tier2_window_configs(
     req_start, req_end = _parse_date(start_date), _parse_date(end_date)
     if req_start is None or req_end is None or req_start > req_end or isinstance(orm_page_size, bool) or orm_page_size < 1:
         raise ValueError(f"Invalid planner inputs: {start_date!r}..{end_date!r}, orm_page_size={orm_page_size!r}")
+    effective_page_size = min(orm_page_size, DEFAULT_ORM_PAGE_SIZE)
     selected = tuple(datasets) if datasets is not None else tuple(_TABLE_DEF_BY_DATASET)
     if unknown := [ds for ds in selected if ds not in _TABLE_DEF_BY_DATASET]:
         raise ValueError(f"Unknown Tier 2 datasets: {unknown}")
@@ -177,8 +182,11 @@ def build_tier2_window_configs(
     for ds in selected:
         tdef = _TABLE_DEF_BY_DATASET[ds]
         exp_cols = tuple(c for c, _ in tdef.columns)
+        resolved_extractor = f"{tdef.task_prefix}{DEFAULT_REMOTE_EXTRACTOR}" if remote_extractor is None else remote_extractor
         chunks: list[Any] = []
         for q_label, q_start, q_end in _iter_quarters(max(req_start, tdef.earliest_date), req_end):
+            if ds == NORTHBOUND_DATASET and q_start > NORTHBOUND_QUARTERLY_CUTOFF and not _is_quarter_end(q_end):
+                continue
             base = {"dataset": ds, "start_date": q_start.isoformat(), "end_date": q_end.isoformat(),
                     "output_prefix": tdef.task_prefix, "source": source, "data_version": data_version}
             if tdef.stock_batch_size is not None and norm_stocks is not None:
@@ -190,10 +198,10 @@ def build_tier2_window_configs(
                 if tdef.stock_batch_size is not None:
                     cfg["stock_batch_size"] = tdef.stock_batch_size
                 if ds == NORTHBOUND_DATASET:
-                    cfg.update({"page_size": int(orm_page_size), "link_calendar_lookahead_days": DEFAULT_LINK_CALENDAR_LOOKAHEAD_DAYS})
+                    cfg.update({"page_size": effective_page_size, "link_calendar_lookahead_days": DEFAULT_LINK_CALENDAR_LOOKAHEAD_DAYS})
                 chunks.append(ChunkSpec(q_label, cfg, exp_cols))
         plans[ds] = WindowConfig(
-            dataset=ds, task_prefix=tdef.task_prefix, remote_extractor=remote_extractor, work_dir=Path(work_dir),
+            dataset=ds, task_prefix=tdef.task_prefix, remote_extractor=resolved_extractor, work_dir=Path(work_dir),
             chunks=tuple(chunks), rolling_notebook=rolling_notebook,
             protected_remote_names=protected_remote_names, expected_columns=exp_cols,
         )
@@ -241,6 +249,7 @@ def paginate_orm_by_id(
     """Losslessly paginate a JoinQuant ORM table using `id > last_id ORDER BY id ASC LIMIT page_size`."""
     if isinstance(page_size, bool) or page_size < 1:
         raise ValueError(f"page_size must be >= 1: {page_size!r}")
+    effective_page_size = min(page_size, DEFAULT_ORM_PAGE_SIZE)
     frames: list[pd.DataFrame] = []
     last_id: int | None = None
     seen_ids: set[int] = set()
@@ -248,7 +257,7 @@ def paginate_orm_by_id(
         filters = [*base_filters, *((table.id > last_id,) if last_id is not None else ())]
         if stats is not None:
             stats["api_calls"] += 1
-        page = jq_api.finance.run_query(jq_api.query(table).filter(*filters).order_by(table.id.asc()).limit(page_size))
+        page = jq_api.finance.run_query(jq_api.query(table).filter(*filters).order_by(table.id.asc()).limit(effective_page_size))
         if page is None or len(page) == 0:
             break
         if "id" not in page.columns:
@@ -261,7 +270,7 @@ def paginate_orm_by_id(
         seen_ids.update(ids)
         frames.append(page)
         last_id = max(ids)
-        if len(page) < page_size:
+        if len(page) < effective_page_size:
             break
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
@@ -335,6 +344,9 @@ def normalize_northbound_holdings(
         if td <= NORTHBOUND_QUARTERLY_CUTOFF:
             pub_date, pub_source, freq = td, "daily_eod", "daily"
         else:
+            if not _is_quarter_end(td):
+                _quarantine(meta, "non_quarter_end_northbound_snapshot")
+                continue
             open_days = shared_days if shared_days is not None else by_link.get(link_id, [])
             if (target_idx := bisect_right(open_days, td) + NORTHBOUND_DISCLOSURE_OPEN_DAY_OFFSET - 1) >= len(open_days):
                 _quarantine(meta, "unverifiable_northbound_pub_date")
@@ -408,6 +420,7 @@ def extract_tier2_chunk(config: dict[str, Any], *, jq_api: Any | None = None) ->
         page_size = DEFAULT_ORM_PAGE_SIZE if raw_ps is None else raw_ps
         if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
             raise ValueError(f"Invalid page_size: {raw_ps!r}")
+        page_size = min(page_size, DEFAULT_ORM_PAGE_SIZE)
         hold_tbl = jq_api.finance.STK_HK_HOLD_INFO
         raw_df = paginate_orm_by_id(
             jq_api, hold_tbl, (hold_tbl.day >= start_d.isoformat(), hold_tbl.day <= end_d.isoformat(), hold_tbl.link_id.in_(list(NORTHBOUND_LINK_IDS))),
