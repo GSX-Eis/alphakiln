@@ -103,6 +103,7 @@ class ICSummary:
     sample_std: float
     icir: float
     reason: str | None
+    negative_fraction: float | None = None
 
 
 @dataclass(frozen=True)

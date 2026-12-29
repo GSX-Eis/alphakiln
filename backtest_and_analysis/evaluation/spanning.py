@@ -12,6 +12,8 @@ import numpy.typing as npt
 import pandas as pd
 from scipy.stats import t as student_t
 
+from backtest_and_analysis._sharpe import compute_sharpe_ratio
+
 from . import kernels
 from .types import CalibrationStatus
 
@@ -243,12 +245,8 @@ def _nw94_auto_lag(u_scaled: np.ndarray) -> int:
 
 
 def _sharpe(values: np.ndarray, ann_sqrt: float) -> float:
-    max_abs = float(np.max(np.abs(values)))
-    if not np.isfinite(max_abs) or max_abs <= 0.0:
-        return np.nan
-    scaled = values / max_abs
-    std = float(np.std(scaled, ddof=1))
-    return np.nan if (not np.isfinite(std) or std <= 0.0) else float((np.mean(scaled) / std) * ann_sqrt)
+    val = compute_sharpe_ratio(values, ann_sqrt)
+    return np.nan if val is None else val
 
 
 def evaluate_spanning_regression(

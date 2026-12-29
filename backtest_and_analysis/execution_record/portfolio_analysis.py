@@ -9,6 +9,7 @@ import math, re
 from typing import Any, Literal
 
 import numpy as np, pandas as pd, pyarrow as pa
+from backtest_and_analysis._sharpe import compute_sharpe_ratio
 from backtest_and_analysis.evaluation.types import PortfolioMetrics
 from backtest_and_analysis.execution_record.metrics import (
     _group_session_dates, _resolve_annual_trading_days, _resolve_fill_session_positions, compute_record_metrics,
@@ -41,11 +42,7 @@ def _check_date(value: str, name: str) -> str:
     return value
 
 def _sharpe(returns: np.ndarray, ann_days: float) -> float | None:
-    if len(returns) < 2 or bool(np.all(returns == returns[0])):
-        return None
-    mean, std = float(np.mean(returns)), float((returns - returns[0]).std(ddof=1))
-    val = mean / std * math.sqrt(ann_days) if (math.isfinite(mean) and math.isfinite(std) and std > 0.0) else float("nan")
-    return float(val) if math.isfinite(val) else None
+    return compute_sharpe_ratio(returns, math.sqrt(ann_days))
 
 
 @dataclass(frozen=True)

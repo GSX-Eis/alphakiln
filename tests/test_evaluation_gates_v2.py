@@ -1626,3 +1626,106 @@ def test_cb8_unavailable_config_with_other_direction(tmp_path: Path) -> None:
         con.execute("UPDATE bar_evaluation_runs SET data_identity=?, summary_sha256=?", [json.dumps({"direction": 1}), "0"])
     v = evaluate_gate_v2(_req("duckdb_bar_evaluation", db, direction=1, ref_extra={"identity_hash": "id_1"}), profiles_dir=tmp_path)
     assert v.status == "indeterminate" and v.checks["sh"].reason == "portfolio_direction_mismatch" and v.checks["sh"].statistic is None
+
+
+@pytest.mark.parametrize("direction", [-1, "auto_from_is_mean_ic"])
+def test_nere3570_h4_reverse_positive_ic_ratio_uses_purged_negative_fraction(
+    tmp_path: Path, direction: int | str,
+) -> None:
+    """NERE-3570 C5 (H4, I1/I2): direction=-1/auto consumes split negative_fraction (not 1 - positive_fraction)."""
+    _prof(tmp_path, "rev_ic", [_chk("pos", "positive_ic_ratio", ">", 0.5)])
+    s = _bar_summary(_IS_DAYS, oos_rows=_OOS_DAYS, split_purged=2)
+    train_ic = s["splits"]["train"]["horizons"][0]["ic"]
+    train_ic.update(mean=-0.05, positive_fraction=0.0, negative_fraction=0.75)
+    p = tmp_path / "reverse.json"
+    p.write_text(json.dumps(s), encoding="utf-8")
+    v = evaluate_gate_v2(_req("bar_evaluation_summary", p, "rev_ic", direction=direction), profiles_dir=tmp_path)
+    assert v.status == "passed" and v.checks["pos"].statistic == pytest.approx(0.75)
+
+
+@pytest.mark.parametrize(("case_id", "split_purged", "with_cs", "neg_val", "exp_reason"), [
+    ("c6_legacy_missing_purged", 2, True, "__omit__", "purged_train_series_unavailable"),
+    ("c6_none_purged", 2, True, None, "purged_train_series_unavailable"),
+    ("c6_nan_purged", 2, True, float("nan"), "purged_train_series_unavailable"),
+    ("c6_below_zero_purged", 2, True, -0.1, "purged_train_series_unavailable"),
+    ("c6_above_one_purged", 2, True, 1.5, "purged_train_series_unavailable"),
+    ("c6_bool_purged", 2, True, True, "purged_train_series_unavailable"),
+    ("c6_legacy_unpurged_no_cs", 0, False, "__omit__", "positive_ic_ratio_missing"),
+])
+def test_nere3570_h4_reverse_positive_ic_ratio_missing_or_invalid_fails_closed(
+    tmp_path: Path, case_id: str, split_purged: int, with_cs: bool, neg_val: Any, exp_reason: str,
+) -> None:
+    """NERE-3570 C6 (H4, I1): missing/invalid negative_fraction never falls back to unpurged cross_sections."""
+    _prof(tmp_path, "rev_ic", [_chk("pos", "positive_ic_ratio", ">", 0.5)])
+    s = _bar_summary(_IS_DAYS, oos_rows=_OOS_DAYS, split_purged=split_purged)
+    train_ic = s["splits"]["train"]["horizons"][0]["ic"]
+    train_ic.update(mean=-0.05, positive_fraction=0.0)
+    if neg_val != "__omit__":
+        train_ic["negative_fraction"] = neg_val
+    if not with_cs:
+        s["cross_sections"] = []
+    p = tmp_path / f"{case_id}.json"
+    p.write_text(json.dumps(s, allow_nan=True), encoding="utf-8")
+    v = evaluate_gate_v2(_req("bar_evaluation_summary", p, "rev_ic", direction=-1), profiles_dir=tmp_path)
+    assert v.status == "indeterminate" and v.checks["pos"].reason == exp_reason and v.checks["pos"].statistic is None
+
+
+def test_nere3570_h4_ic_summary_negative_fraction() -> None:
+    """NERE-3570 C7 (H4): _ic_summary computes strict negative_fraction with zeros in denominator."""
+    import numpy as np
+    from backtest_and_analysis.evaluation.cross_section import _ic_summary
+
+    s_mix = _ic_summary(np.array([-0.1, -0.2, 0.0, 0.05], dtype=np.float64))
+    assert s_mix.positive_fraction == pytest.approx(0.25)
+    assert s_mix.negative_fraction == pytest.approx(0.50)
+
+    s_empty = _ic_summary(np.array([], dtype=np.float64))
+    assert math.isnan(s_empty.positive_fraction) and s_empty.negative_fraction is not None and math.isnan(s_empty.negative_fraction)
+
+    s_single = _ic_summary(np.array([-0.1], dtype=np.float64))
+    assert s_single.positive_fraction == 0.0 and s_single.negative_fraction == 1.0
+
+    s_zero_std = _ic_summary(np.array([-0.2, -0.2], dtype=np.float64))
+    assert s_zero_std.positive_fraction == 0.0 and s_zero_std.negative_fraction == 1.0
+
+
+@pytest.mark.parametrize(("future_ic", "future"), [(-1, [4, 3, 2, 1]), (1, [1, 2, 3, 4])])
+def test_nere3570_h4_reverse_ic_uses_actual_purge(tmp_path: Path, future_ic: int, future: list[int]) -> None:
+    """NERE-3570 C7 / R1 P1 (H4, I1/I2): real evaluate_splits -> build_bar_splits -> evaluate_gate_v2 purge closure."""
+    import numpy as np
+    import pandas as pd
+    from backtest_and_analysis.evaluation.panel import EvaluationPanel
+    from backtest_and_analysis.evaluation.split import SplitConfig, evaluate_splits
+    from backtest_and_analysis.time_series.inference import build_bar_splits
+
+    dates = pd.bdate_range("2020-01-02 14:30", periods=6, tz="UTC")
+    index = pd.MultiIndex.from_product([dates, list("ABCD")], names=["datetime", "asset"])
+    returns = [[4, 3, 2, 1], [4, 3, 2, 1], [2, 4, 1, 3], [1, 2, 3, 4], future, future]
+    panel = EvaluationPanel.from_long(
+        pd.DataFrame({"factor": np.tile([1.0, 2.0, 3.0, 4.0], 6), 1: np.ravel(returns)}, index=index)
+    )
+    exits = np.repeat(dates[[1, 2, 3, 5, 5, 5]].tz_localize(None).to_numpy(dtype="datetime64[ns]")[:, None], 4, axis=1)
+    exits[4, :2] = (dates[5] + pd.Timedelta(days=1)).tz_localize(None).to_datetime64()
+    split = SplitConfig(dates[4], dates[5])
+    results = evaluate_splits(
+        panel, split, mode="cross_section", signal_available_at=dates,
+        exit_timestamps={1: exits}, min_samples=3, n_quantiles=2, hac_lag=0, frequency="bar",
+    )
+    reports = build_bar_splits([("1d", None, results)], horizons=(1,), mode="cross_sectional", split=split)
+    assert reports["train"]["split_purged_count"] == {1: 2}
+    train_ic = reports["train"]["horizons"][0]["ic"]
+    assert train_ic["n_valid"] == 4
+    assert train_ic["positive_fraction"] == pytest.approx(0.25)
+    assert train_ic["negative_fraction"] == pytest.approx(0.50)
+
+    days = dates.strftime("%Y-%m-%d")
+    s = _bar_summary(list(zip(days[:5], [-1, -1, 0, 1, future_ic])), oos_rows=[(days[5], future_ic)])
+    s["splits"] = reports
+    _prof(tmp_path, "reverse", [_chk("pos", "positive_ic_ratio", ">=", 0.5)])
+    p = tmp_path / "reverse_summary.json"
+    p.write_text(json.dumps(s, default=str), encoding="utf-8")
+    v = evaluate_gate_v2(
+        _req("bar_evaluation_summary", p, "reverse", direction=-1, start=days[0], end=days[4]),
+        profiles_dir=tmp_path,
+    )
+    assert (v.status, v.checks["pos"].statistic) == ("passed", 0.5)

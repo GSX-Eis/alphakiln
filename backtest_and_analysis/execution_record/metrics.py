@@ -10,6 +10,7 @@ import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 
+from backtest_and_analysis._sharpe import compute_sharpe_ratio
 from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError
 from utils.session_calendar import CalendarCoverageError, SessionCalendar, calendar_annual_periods
 
@@ -64,11 +65,7 @@ def summarize_window(
 ) -> tuple[float | None, float | None, float | None, float | None, float | None, float | None]:
     """Compute (sharpe, returns, drawdown, turnover, margin_bps, fitness) for one window."""
     ann_days = _resolve_annual_trading_days(annual_trading_days)
-    sharpe: float | None = None
-    if len(daily_pnl) >= 2 and not np.all(daily_pnl == daily_pnl[0]):
-        mean, std = float(np.mean(daily_pnl)), float((daily_pnl - daily_pnl[0]).std(ddof=1))
-        if isfinite(mean) and isfinite(std) and std > 0.0:
-            sharpe = _finite(mean / std * sqrt(ann_days))
+    sharpe = compute_sharpe_ratio(daily_pnl, sqrt(ann_days))
     returns = _finite(float(np.mean(daily_pnl)) * ann_days / capital_base) if len(daily_pnl) else None
     _, dd_series = compute_equity_and_drawdown(daily_pnl, capital_base=capital_base)
     drawdown = _finite(float(np.max(dd_series))) if len(dd_series) else None

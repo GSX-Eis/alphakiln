@@ -121,18 +121,19 @@ def _adaptive_usability_inputs(
 def _ic_summary(values: FloatArray) -> ICSummary:
     n = values.size
     if not n:
-        return ICSummary(0, np.nan, np.nan, np.nan, np.nan, np.nan, "no_valid_cross_sections")
+        return ICSummary(0, np.nan, np.nan, np.nan, np.nan, np.nan, "no_valid_cross_sections", np.nan)
 
     mean = float(values.mean())
     median = float(np.median(values))
     positive = float(np.count_nonzero(values > 0) / n)
+    negative = float(np.count_nonzero(values < 0) / n)
     if n == 1:
-        return ICSummary(n, mean, median, positive, np.nan, np.nan, "insufficient_valid_cross_sections")
+        return ICSummary(n, mean, median, positive, np.nan, np.nan, "insufficient_valid_cross_sections", negative)
 
     std = float((values - values[0]).std(ddof=1))
     if std == 0:
-        return ICSummary(n, mean, median, positive, std, np.nan, "zero_ic_std")
-    return ICSummary(n, mean, median, positive, std, mean / std, None)
+        return ICSummary(n, mean, median, positive, std, np.nan, "zero_ic_std", negative)
+    return ICSummary(n, mean, median, positive, std, mean / std, None, negative)
 
 
 def bartlett_hac(
