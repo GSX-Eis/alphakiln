@@ -379,3 +379,162 @@ def test_sharpe_and_pearson_weight_validation_and_degenerate_fallback() -> None:
         QlibCustomObjectives._global_pearson_loss(p_const, y, np.zeros(4))
     with pytest.raises(ValueError, match="positive total weight"):
         QlibCustomObjectives._global_pearson_loss(p_const, y, np.array([-1.0, 1.0, 1.0, 1.0]))
+
+
+@pytest.mark.parametrize(
+    "case_id,preds,labels,scale,small_mode,zero_idx",
+    [
+        (
+            "codex_b2_constant_float32_labels",
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, 0.45, 0.45, 0.45],
+            2.0,
+            "degenerate",
+            None,
+        ),
+        (
+            "opus_b2_near_tied_float32_labels",
+            [-0.7, 0.3, 1.2, 0.8, -0.1, 0.4, 0.1, -0.6],
+            [0.8, -0.2, 0.3, 0.1, -0.4, 0.29999998, 0.3, 0.30000004],
+            10.0,
+            "nondegenerate",
+            None,
+        ),
+        (
+            "collinear_near_tied_float32_labels",
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, 0.29999998, 0.3, 0.30000004],
+            10.0,
+            "affine",
+            None,
+        ),
+        (
+            "affine_exact_power2_near_tied_float32_labels",
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.125, 0.25],
+            [0.2, -0.1, 0.4, -0.3, 0.1, 0.29999998, 0.3, 0.30000004],
+            10.0,
+            "affine",
+            None,
+        ),
+        (
+            "regular_nonconstant_mixed_group",
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.5, -0.4],
+            10.0,
+            "nondegenerate",
+            None,
+        ),
+        (
+            "regular_mixed_group_with_zero_weight",
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.5, -0.4],
+            10.0,
+            "affine",
+            5,
+        ),
+        (
+            "constant_active_labels_with_zero_weight_outlier",
+            [-0.2, 0.4, 0.1, 0.8, -0.5, 0.0, 0.1, 0.2],
+            [0.2, -0.1, 0.4, -0.3, 0.1, 9.9, 0.45, 0.45],
+            10.0,
+            "degenerate",
+            5,
+        ),
+    ],
+)
+def test_topk_sharpe_real_lgb_dataset_small_group_float64_scale_invariance(
+    case_id: str,
+    preds: list[float],
+    labels: list[float],
+    scale: float,
+    small_mode: str,
+    zero_idx: int | None,
+) -> None:
+    """NERE-3581 (B2): real lgb.Dataset weight=1 folds to None with float32 labels; scaling preserves step & grad."""
+    x = np.arange(16.0).reshape(8, 2)
+    p = np.array(preds, dtype=float)
+    base_w = np.ones(8, dtype=float)
+    if zero_idx is not None:
+        base_w[zero_idx] = 0.0
+    obj = QlibCustomObjectives.get_lgb_objective("topk_sharpe")
+
+    def call(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ds = lgb.Dataset(
+            x,
+            label=labels,
+            group=[5, 3],
+            weight=w,
+            params={"verbosity": -1, "num_threads": 1, "min_data_in_bin": 1},
+        ).construct()
+        return obj(p, ds)
+
+    g1, h1 = call(base_w)
+    gs, hs = call(scale * base_w)
+
+    assert np.isfinite(g1).all() and np.isfinite(h1).all(), case_id
+    assert np.isfinite(gs).all() and np.isfinite(hs).all(), case_id
+    np.testing.assert_allclose(gs, scale * g1, rtol=1e-12, atol=1e-12, err_msg=case_id)
+    np.testing.assert_allclose(hs, scale * h1, rtol=1e-12, atol=1e-12, err_msg=case_id)
+
+    pos_small = base_w[5:] > 0.0
+    if small_mode == "degenerate":
+        np.testing.assert_array_equal(g1[5:], 0.0)
+        np.testing.assert_array_equal(gs[5:], 0.0)
+        np.testing.assert_allclose(h1[5:], base_w[5:], rtol=0.0, atol=0.0, err_msg=case_id)
+        np.testing.assert_allclose(hs[5:], scale * base_w[5:], rtol=1e-12, atol=0.0, err_msg=case_id)
+    elif small_mode == "affine":
+        np.testing.assert_allclose(g1[5:], 0.0, rtol=0.0, atol=1e-12, err_msg=case_id)
+        np.testing.assert_allclose(gs[5:], 0.0, rtol=0.0, atol=1e-12, err_msg=case_id)
+        w_small = base_w[5:]
+        p_small = p[5:]
+        w_norm = w_small / np.mean(w_small[pos_small])
+        p_mean = np.average(p_small, weights=w_norm)
+        var_p = float(np.sum(w_norm * (p_small - p_mean) ** 2))
+        expected_h1 = w_small / (var_p + 1e-8)
+        np.testing.assert_allclose(
+            h1[5:][pos_small], expected_h1[pos_small], rtol=1e-12, atol=0.0, err_msg=case_id
+        )
+        np.testing.assert_allclose(
+            hs[5:][pos_small], scale * expected_h1[pos_small], rtol=1e-12, atol=0.0, err_msg=case_id
+        )
+    else:
+        assert np.max(np.abs(g1[5:][pos_small])) > 1e-3, case_id
+        np.testing.assert_allclose(
+            -gs[5:][pos_small] / hs[5:][pos_small],
+            -g1[5:][pos_small] / h1[5:][pos_small],
+            rtol=1e-12,
+            atol=0.0,
+            err_msg=case_id,
+        )
+
+    if zero_idx is not None:
+        assert g1[zero_idx] == 0.0 and h1[zero_idx] == 0.0
+        assert gs[zero_idx] == 0.0 and hs[zero_idx] == 0.0
+
+
+def test_global_sharpe_loss_float32_inputs_match_float64_and_scale() -> None:
+    """NERE-3581: _global_sharpe_loss promotes float32 preds/labels to float64 identically across weights."""
+    p32 = np.array([-0.2, 0.4, 0.1, 0.8, -0.5], dtype=np.float32)
+    y32 = np.array([0.2, -0.1, 0.4, -0.3, 0.1], dtype=np.float32)
+    p64 = p32.astype(np.float64)
+    y64 = y32.astype(np.float64)
+    loss = QlibCustomObjectives._global_sharpe_loss
+
+    g_none, h_none = loss(p32, y32, None)
+    g_one, h_one = loss(p32, y32, np.ones(5, dtype=np.float64))
+    g_ten, h_ten = loss(p32, y32, np.full(5, 10.0, dtype=np.float64))
+
+    assert g_none.dtype == np.float64 and h_none.dtype == np.float64
+    np.testing.assert_array_equal(g_none, g_one)
+    np.testing.assert_array_equal(h_none, h_one)
+    np.testing.assert_allclose(g_ten, 10.0 * g_none, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(h_ten, 10.0 * h_none, rtol=1e-12, atol=0.0)
+
+    for weights, actual in (
+        (None, (g_none, h_none)),
+        (np.ones(5, dtype=np.float64), (g_one, h_one)),
+        (np.full(5, 10.0, dtype=np.float64), (g_ten, h_ten)),
+    ):
+        expected = loss(p64, y64, weights)
+        for observed, reference in zip(actual, expected):
+            np.testing.assert_allclose(observed, reference, rtol=1e-12, atol=0.0)
