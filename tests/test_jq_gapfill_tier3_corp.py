@@ -33,12 +33,14 @@ def _isolated_spec_registry(monkeypatch: pytest.MonkeyPatch) -> None:
 def _make_orm_fetcher(
     tables: dict[str, list[dict[str, Any]]],
     *,
-    calls_log: list[tuple[str, str, str, str, int, int]] | None = None,
+    calls_log: list[tuple[str, str, str | None, str | None, int, int]] | None = None,
     bypass_date_filter: bool = False,
 ):
-    """Build an in-memory JoinQuant ORM page fetcher implementing BETWEEN + id > last_id ORDER BY id ASC LIMIT."""
+    """Build an in-memory JoinQuant ORM page fetcher implementing BETWEEN / IS NULL / <= sentinel + id cursor."""
 
-    def _fetch(table_name: str, date_col: str, start_s: str, end_s: str, last_id: int, page_size: int) -> pd.DataFrame:
+    def _fetch(
+        table_name: str, date_col: str, start_s: str | None, end_s: str | None, last_id: int, page_size: int
+    ) -> pd.DataFrame:
         if calls_log is not None:
             calls_log.append((table_name, date_col, start_s, end_s, last_id, page_size))
         matched: list[dict[str, Any]] = []
@@ -48,11 +50,21 @@ def _make_orm_fetcher(
                 continue
             if not bypass_date_filter:
                 raw_d = row.get(date_col)
-                if raw_d is None:
-                    continue
-                d_str = raw_d.isoformat() if isinstance(raw_d, date) else str(raw_d)[:10]
-                if not (start_s <= d_str <= end_s):
-                    continue
+                if start_s is None and end_s is None:
+                    if raw_d is not None:
+                        continue
+                elif start_s is None:
+                    if raw_d is None:
+                        continue
+                    d_str = raw_d.isoformat() if isinstance(raw_d, date) else str(raw_d)[:10]
+                    if not (end_s is not None and d_str <= end_s):
+                        continue
+                else:
+                    if raw_d is None:
+                        continue
+                    d_str = raw_d.isoformat() if isinstance(raw_d, date) else str(raw_d)[:10]
+                    if not (end_s is not None and start_s <= d_str <= end_s):
+                        continue
             matched.append(dict(row))
         matched.sort(key=lambda r: int(r["id"]))
         return pd.DataFrame(matched[:page_size])
@@ -182,7 +194,7 @@ def test_ce1_dividend_four_stage_pit_projection_and_prefix_invariance() -> None:
         "bonus_cancel_bonusnote": "取消分红",
     }
 
-    calls: list[tuple[str, str, str, str, int, int]] = []
+    calls: list[tuple[str, str, str | None, str | None, int, int]] = []
     cfg = {
         "dataset": "corp.corporate_dividend_events",
         "chunk_id": "20240101_20241231",
@@ -193,7 +205,7 @@ def test_ce1_dividend_four_stage_pit_projection_and_prefix_invariance() -> None:
     table, stats = mod.extract_tier3_corp_table(
         cfg, query_page=_make_orm_fetcher({"STK_XR_XD": [full_record, cancelled_record]}, calls_log=calls),
     )
-    assert [c[1] for c in calls] == [
+    assert [c[1] for c in calls if c[2] is not None] == [
         "board_plan_pub_date",
         "shareholders_plan_pub_date",
         "implementation_pub_date",
@@ -202,12 +214,15 @@ def test_ce1_dividend_four_stage_pit_projection_and_prefix_invariance() -> None:
     assert stats["quarantined_rows"] == 0
     rows_by_pk = {(r["source_record_id"], r["lifecycle_stage"]): r for r in table.to_pylist()}
 
-    # board_plan: all downstream dates, bonus_amount_rmb, and future notes strictly NULL.
+    # board_plan: all downstream dates, mutable ratios, bonus_amount_rmb, and future notes strictly NULL.
     bp = rows_by_pk[(1001, "board_plan")]
     assert bp["pub_date"] == date(2024, 3, 30)
     assert bp["stage_progress"] == "board_plan"
     assert bp["board_plan_pub_date"] == date(2024, 3, 30)
     for col in (
+        "cash_dividend_per_10",
+        "bonus_share_per_10",
+        "transfer_share_per_10",
         "shareholders_plan_pub_date",
         "implementation_pub_date",
         "bonus_cancel_pub_date",
@@ -219,13 +234,16 @@ def test_ce1_dividend_four_stage_pit_projection_and_prefix_invariance() -> None:
         assert bp[col] is None, f"board_plan leaked future column {col}={bp[col]!r}"
     assert json.loads(bp["extra_json"]) == {"board_plan_bonusnote": "10派7.19元(预案)"}
 
-    # shareholders_plan: execution dates, cancel date, and bonus_amount_rmb strictly NULL.
+    # shareholders_plan: execution dates, cancel date, mutable ratios, and bonus_amount_rmb strictly NULL.
     sp = rows_by_pk[(1001, "shareholders_plan")]
     assert sp["pub_date"] == date(2024, 5, 15)
     assert sp["stage_progress"] == "shareholders_approved"
     assert sp["board_plan_pub_date"] == date(2024, 3, 30)
     assert sp["shareholders_plan_pub_date"] == date(2024, 5, 15)
     for col in (
+        "cash_dividend_per_10",
+        "bonus_share_per_10",
+        "transfer_share_per_10",
         "implementation_pub_date",
         "bonus_cancel_pub_date",
         "registration_date",
@@ -236,22 +254,33 @@ def test_ce1_dividend_four_stage_pit_projection_and_prefix_invariance() -> None:
         assert sp[col] is None, f"shareholders_plan leaked future column {col}={sp[col]!r}"
     assert set(json.loads(sp["extra_json"])) == {"board_plan_bonusnote", "shareholders_plan_bonusnote"}
 
-    # implementation: full execution dates and bonus_amount_rmb visible; cancel date NULL.
+    # implementation: full execution dates, final ratios, and bonus_amount_rmb visible; mutable plan_progress excluded.
     imp = rows_by_pk[(1001, "implementation")]
     assert imp["pub_date"] == date(2024, 6, 10)
     assert imp["stage_progress"] == "implemented"
+    assert imp["cash_dividend_per_10"] == pytest.approx(7.19)
     assert imp["registration_date"] == date(2024, 6, 18)
     assert imp["ex_dividend_date"] == date(2024, 6, 19)
     assert imp["bonus_date"] == date(2024, 6, 19)
     assert imp["bonus_amount_rmb"] == pytest.approx(13952000000.0)
     assert imp["bonus_cancel_pub_date"] is None
+    assert "plan_progress" not in json.loads(imp["extra_json"])
 
-    # cancel: execution dates & bonus_amount_rmb strictly NULL.
+    # cancel: execution dates, mutable ratios & bonus_amount_rmb strictly NULL.
     cn = rows_by_pk[(1002, "cancel")]
     assert cn["pub_date"] == date(2024, 5, 20)
     assert cn["stage_progress"] == "cancelled"
     assert cn["bonus_cancel_pub_date"] == date(2024, 5, 20)
-    for col in ("implementation_pub_date", "registration_date", "ex_dividend_date", "bonus_date", "bonus_amount_rmb"):
+    for col in (
+        "cash_dividend_per_10",
+        "bonus_share_per_10",
+        "transfer_share_per_10",
+        "implementation_pub_date",
+        "registration_date",
+        "ex_dividend_date",
+        "bonus_date",
+        "bonus_amount_rmb",
+    ):
         assert cn[col] is None
 
     # True I1 Prefix Invariance: mutating OR truncating all future fields leaves earlier stages byte-identical.
@@ -298,6 +327,39 @@ def test_ce1_dividend_four_stage_pit_projection_and_prefix_invariance() -> None:
     t_sh, _ = mod.extract_tier3_corp_table(cfg, query_page=_make_orm_fetcher({"STK_XR_XD": [sh_mutated]}))
     var_sp = next(r for r in t_sh.to_pylist() if r["lifecycle_stage"] == "shareholders_plan")
     assert var_sp == sp
+
+
+# Gate 1 R1 P0-1 regression: point-in-time ratio & progress invariance across later updates/cancellation.
+@pytest.mark.parametrize(
+    "stage,cutoff",
+    [
+        ("board_plan", "2024-05-01"),
+        ("shareholders_plan", "2024-05-01"),
+        ("implementation", "2024-08-01"),
+    ],
+)
+def test_dividend_ratios_and_progress_are_point_in_time(stage: str, cutoff: str) -> None:
+    cfg = dict(dataset="corp.corporate_dividend_events", start_date="2024-01-01")
+    approved = dict(
+        id=1, code="000001.XSHE", board_plan_pub_date="2024-03-01",
+        shareholders_plan_pub_date="2024-04-01", bonus_ratio_rmb=2,
+        dividend_ratio=0, transfer_ratio=0, board_plan_bonusnote="10派1元",
+        shareholders_plan_bonusnote="10派2元",
+    )
+    implemented = dict(
+        approved, implementation_pub_date="2024-06-01",
+        bonus_ratio_rmb=9, dividend_ratio=2, transfer_ratio=3,
+        plan_progress="已实施",
+    )
+    cancelled = dict(implemented, bonus_cancel_pub_date="2024-10-01", plan_progress="已取消")
+
+    def stage_row(raw: dict[str, Any], end: str) -> dict[str, Any]:
+        fetch = _make_orm_fetcher({"STK_XR_XD": [raw]})
+        table, _ = mod.extract_tier3_corp_table({**cfg, "end_date": end}, query_page=fetch)
+        return next(row for row in table.to_pylist() if row["lifecycle_stage"] == stage)
+
+    before = implemented if stage == "implementation" else approved
+    assert stage_row(before, cutoff) == stage_row(cancelled, "2024-12-31")
 
 
 # ---------------------------------------------------------------------------
@@ -493,7 +555,7 @@ def test_ce5_cursor_pagination_and_idempotent_duckdb_load(tmp_path: Path, n_rows
         }
         for idx in range(n_rows)
     ]
-    calls: list[tuple[str, str, str, str, int, int]] = []
+    calls: list[tuple[str, str, str | None, str | None, int, int]] = []
     chunk = mod.plan_tier3_corp_chunks(
         "corp.corporate_capital_change_events",
         start_date="2024-01-01",
@@ -504,11 +566,13 @@ def test_ce5_cursor_pagination_and_idempotent_duckdb_load(tmp_path: Path, n_rows
     pq_path, res_path, sidecar = _write_cfg_and_extract(
         tmp_path, chunk, query_page=_make_orm_fetcher({"STK_CAPITAL_CHANGE": raw_rows}, calls_log=calls),
     )
-    expected_pages = (n_rows // 3) + 1  # 6 -> 3 calls (3,3,0); 7 -> 3 calls (3,3,1)
-    assert sidecar["api_calls"] == expected_pages
+    expected_window_pages = (n_rows // 3) + 1  # 6 -> 3 calls (3,3,0); 7 -> 3 calls (3,3,1)
+    window_calls = [c for c in calls if c[2] is not None]
+    assert len(window_calls) == expected_window_pages
+    assert sidecar["api_calls"] == expected_window_pages + 2  # +2 empty missing/sentinel audit calls on chunk 0
     assert sidecar["api_raw_rows"] == n_rows
     assert sidecar["rows"] == n_rows
-    assert [c[4] for c in calls] == [-1, 114, 135]
+    assert [c[4] for c in window_calls] == [-1, 114, 135]
     verify_local_chunk(pq_path, res_path, chunk)
 
     with duckdb.connect(str(tmp_path / "paged.duckdb")) as conn:
@@ -547,6 +611,60 @@ def test_pagination_guard_and_64bit_bigint_precision() -> None:
         mod.extract_tier3_corp_table({**cfg, "page_size": True}, query_page=_stuck_page)
 
 
+# Gate 1 R1 P1-1 regression: page_size > 5000 must fail closed (never silently truncate at provider cap).
+def test_page_size_above_provider_cap_cannot_drop_rows() -> None:
+    cfg = dict(
+        dataset="corp.corporate_capital_change_events",
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+        page_size=5001,
+    )
+    rows = [dict(id=i, code="000001.XSHE", pub_date="2024-02-01") for i in range(1, 5002)]
+    fetch = _make_orm_fetcher({"STK_CAPITAL_CHANGE": rows})
+
+    def capped(table: str, col: str, start: str | None, end: str | None, last_id: int, page_size: int) -> pd.DataFrame:
+        return fetch(table, col, start, end, last_id, min(page_size, 5000))
+
+    with pytest.raises(ValueError, match="page_size"):
+        mod.plan_tier3_corp_chunks("corp.corporate_capital_change_events", page_size=5001)
+    try:
+        table, _ = mod.extract_tier3_corp_table(cfg, query_page=capped)
+    except ValueError as exc:
+        assert "page_size" in str(exc)
+    else:
+        assert sorted(table["source_record_id"].to_pylist()) == list(range(1, 5002))
+
+    # At the exact 5,000 provider cap, all 5,001 rows are paginated cleanly across 2 pages.
+    table_ok, _ = mod.extract_tier3_corp_table({**cfg, "page_size": 5000}, query_page=capped)
+    assert table_ok.num_rows == 5001
+
+
+# Gate 1 R1 P1-2 regression: missing & sentinel pub_date counted under ORM date predicates without cross-window dupes.
+def test_missing_and_sentinel_are_counted_with_source_date_filter() -> None:
+    cfg = dict(dataset="corp.corporate_capital_change_events", start_date="2024-01-01", end_date="2024-12-31")
+    rows = [
+        dict(id=i, code="000001.XSHE", pub_date=day)
+        for i, day in enumerate(("2024-02-01", None, "1900-01-01"), start=1)
+    ]
+    fetch = _make_orm_fetcher({"STK_CAPITAL_CHANGE": rows})
+    table, stats = mod.extract_tier3_corp_table(cfg, query_page=fetch)
+    assert table["source_record_id"].to_pylist() == [1]
+    assert stats["quarantined_rows"] == 2
+    assert stats["quarantine_reasons"] == {"missing_pub_date": 1, "sentinel_pub_date": 1}
+
+    # Multi-chunk plan audits invalid pub_date ONLY on chunk 0 (zero cross-window double counting).
+    c2023, c2024 = mod.plan_tier3_corp_chunks(
+        "corp.corporate_capital_change_events", start_date="2023-01-01", end_date="2024-12-31", window_years=1,
+    )
+    assert c2023.config["audit_invalid_pub_date"] is True
+    assert c2024.config["audit_invalid_pub_date"] is False
+    _, st0 = mod.extract_tier3_corp_table(c2023.config, query_page=fetch)
+    t1, st1 = mod.extract_tier3_corp_table(c2024.config, query_page=fetch)
+    assert st0["quarantined_rows"] == 2
+    assert st1["quarantined_rows"] == 0
+    assert t1["source_record_id"].to_pylist() == [1]
+
+
 # ---------------------------------------------------------------------------
 # Spec-First #6: Isolated PYTHONPATH standalone remote execution + verify_local_chunk
 # ---------------------------------------------------------------------------
@@ -562,6 +680,7 @@ class _Col:
     def __ge__(self, v): return ("ge", self.name, v)
     def __le__(self, v): return ("le", self.name, v)
     def __gt__(self, v): return ("gt", self.name, v)
+    def is_(self, v): return ("is", self.name, v)
     def asc(self): return ("asc", self.name)
 
 class _Model:
@@ -587,31 +706,42 @@ def query(model):
 
 class _Finance:
     STK_XR_XD = _Model("STK_XR_XD")
-    _DATA = [
-        {
-            "id": 501,
-            "code": "000001.XSHE",
-            "report_date": "2023-12-31",
-            "bonus_type": "annual",
-            "board_plan_pub_date": "2024-03-20",
-            "shareholders_plan_pub_date": "2024-05-10",
-            "implementation_pub_date": "2024-06-05",
-            "bonus_cancel_pub_date": None,
-            "a_registration_date": "2024-06-12",
-            "a_xr_date": "2024-06-13",
-            "a_bonus_date": "2024-06-13",
-            "bonus_ratio_rmb": 3.5,
-            "dividend_ratio": 0.0,
-            "transfer_ratio": 0.0,
-            "bonus_amount_rmb": 5000000.0,
-        },
-    ]
+    STK_CAPITAL_CHANGE = _Model("STK_CAPITAL_CHANGE")
+    _DATA = {
+        "STK_XR_XD": [
+            {
+                "id": 501,
+                "code": "000001.XSHE",
+                "report_date": "2023-12-31",
+                "bonus_type": "annual",
+                "board_plan_pub_date": "2024-03-20",
+                "shareholders_plan_pub_date": "2024-05-10",
+                "implementation_pub_date": "2024-06-05",
+                "bonus_cancel_pub_date": None,
+                "a_registration_date": "2024-06-12",
+                "a_xr_date": "2024-06-13",
+                "a_bonus_date": "2024-06-13",
+                "bonus_ratio_rmb": 3.5,
+                "dividend_ratio": 0.0,
+                "transfer_ratio": 0.0,
+                "bonus_amount_rmb": 5000000.0,
+            },
+        ],
+        "STK_CAPITAL_CHANGE": [
+            {"id": 1, "code": "000001.XSHE", "pub_date": "2024-02-01"},
+            {"id": 2, "code": "000001.XSHE", "pub_date": None},
+            {"id": 3, "code": "000001.XSHE", "pub_date": "1900-01-01"},
+        ],
+    }
     def run_query(self, q):
         out = []
-        for row in self._DATA:
+        for row in self._DATA.get(q.model._table, []):
             ok = True
             for op, col, val in q.filters:
                 rv = row.get(col)
+                if op == "is":
+                    if rv is not val: ok = False; break
+                    continue
                 if rv is None:
                     ok = False; break
                 if op == "ge" and str(rv) < str(val): ok = False; break
@@ -650,7 +780,7 @@ finance = _Finance()
     assert proc.returncode == 0, f"Standalone run failed: stdout={proc.stdout}\nstderr={proc.stderr}"
     payload = json.loads(proc.stdout)
     assert payload["rows"] == 3
-    assert payload["api_calls"] == 4
+    assert payload["api_calls"] == 9  # 4 window stage calls + 4 sentinel audits + 1 all-stage-NULL audit
     pq_path = remote_work / f"ak_div_{chunk.chunk_id}.parquet"
     res_path = remote_work / f"ak_div_{chunk.chunk_id}.result.json"
     sidecar, row_count = verify_local_chunk(pq_path, res_path, chunk)
@@ -658,7 +788,29 @@ finance = _Finance()
     assert sidecar["chunk_id"] == chunk.chunk_id
     # No leftover temporary files.
     assert not list(remote_work.glob("*.tmp"))
-    # Confirm board_plan row from standalone run has NULL ex_dividend_date.
+    # Confirm board_plan row from standalone run has NULL ex_dividend_date and NULL mutable ratios.
     rows = {r["lifecycle_stage"]: r for r in pq.read_table(pq_path).to_pylist()}
     assert rows["board_plan"]["ex_dividend_date"] is None
+    assert rows["board_plan"]["cash_dividend_per_10"] is None
     assert rows["implementation"]["ex_dividend_date"] == date(2024, 6, 13)
+    assert rows["implementation"]["cash_dividend_per_10"] == pytest.approx(3.5)
+
+    # Also verify real _default_jq_query_page ORM predicates count missing + sentinel pub_date in standalone mode.
+    cap_chunk = mod.plan_tier3_corp_chunks(
+        "corp.corporate_capital_change_events", start_date="2024-01-01", end_date="2024-12-31", window_years=1,
+    )[0]
+    cap_cfg = remote_work / f"ak_cap_{cap_chunk.chunk_id}.config.json"
+    cap_cfg.write_bytes(cap_chunk.canonical_config_bytes())
+    cap_proc = subprocess.run(
+        [sys.executable, str(standalone_script), "--config", str(cap_cfg)],
+        cwd=str(remote_work),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cap_proc.returncode == 0, f"Standalone cap run failed: {cap_proc.stderr}"
+    cap_payload = json.loads(cap_proc.stdout)
+    assert cap_payload["rows"] == 1
+    assert cap_payload["quarantined_rows"] == 2
+    assert cap_payload["quarantine_reasons"] == {"missing_pub_date": 1, "sentinel_pub_date": 1}

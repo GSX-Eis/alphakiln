@@ -24,10 +24,12 @@ except ImportError:  # Standalone remote execution without repository on PYTHONP
     register_table_spec = None  # type: ignore[assignment]
 
 DEFAULT_PAGE_SIZE = 5000
+MAX_PAGE_SIZE = DEFAULT_PAGE_SIZE
 DEFAULT_SOURCE = "jq_finance"
 DEFAULT_DATA_VERSION = "v1"
 DEFAULT_END_DATE = "2026-12-14"
 MIN_VALID_PUB_DATE = date(1990, 1, 1)
+SENTINEL_MAX_DATE = "1989-12-31"
 
 DIVIDEND_STAGES: tuple[tuple[str, str, str], ...] = (
     ("board_plan", "board_plan_pub_date", "board_plan"),
@@ -38,7 +40,7 @@ DIVIDEND_STAGES: tuple[tuple[str, str, str], ...] = (
 _DIVIDEND_EXTRA_KEYS: dict[str, tuple[str, ...]] = {
     "board_plan": ("board_plan_bonusnote",),
     "shareholders_plan": ("board_plan_bonusnote", "shareholders_plan_bonusnote"),
-    "implementation": ("board_plan_bonusnote", "shareholders_plan_bonusnote", "implementation_bonusnote", "plan_progress"),
+    "implementation": ("board_plan_bonusnote", "shareholders_plan_bonusnote", "implementation_bonusnote"),
     "cancel": ("board_plan_bonusnote", "shareholders_plan_bonusnote", "bonus_cancel_bonusnote"),
 }
 _PA_TYPES: dict[str, pa.DataType] = {"VARCHAR": pa.string(), "BIGINT": pa.int64(), "DATE": pa.date32(), "DOUBLE": pa.float64()}
@@ -132,7 +134,7 @@ TIER3_CORP_TABLE_SPECS: tuple[Any, ...] = (
     if DatasetTableSpec is not None
     else ()
 )
-QueryPageFn = Callable[[str, str, str, str, int, int], pd.DataFrame]
+QueryPageFn = Callable[[str, str, str | None, str | None, int, int], pd.DataFrame]
 
 
 def register_tier3_corp_specs(*, overwrite: bool = False) -> tuple[Any, ...]:
@@ -223,6 +225,12 @@ def _parse_str(val: Any, *, id_str: bool = False) -> str | None:
     return str(val).strip() or None
 
 
+def _validate_page_size(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or not (1 <= raw <= MAX_PAGE_SIZE):
+        raise ValueError(f"page_size must be an integer in [1, {MAX_PAGE_SIZE}], got {raw!r}")
+    return raw
+
+
 def _resolve_dataset(dataset: Any) -> str:
     key = dataset.strip() if isinstance(dataset, str) else ""
     if key in _TABLE_DEFS:
@@ -243,38 +251,48 @@ def plan_tier3_corp_chunks(
     ds = _resolve_dataset(dataset)
     meta = _TABLE_DEFS[ds]
     raw_step = meta["window_years"] if window_years is None else window_years
-    if isinstance(raw_step, bool) or isinstance(page_size, bool) or int(raw_step) < 1 or int(page_size) < 1:
-        raise ValueError(f"window_years ({raw_step!r}) and page_size ({page_size!r}) must be positive integers")
+    if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 1:
+        raise ValueError(f"window_years must be a positive integer, got {raw_step!r}")
+    valid_ps = _validate_page_size(page_size)
     start_d, end_d = _parse_date(meta["default_start"] if start_date is None else start_date), _parse_date(end_date)
     if start_d is None or end_d is None or start_d > end_d:
         raise ValueError(f"Invalid date range: start={start_date!r}, end={end_date!r}")
-    step, expected_cols, chunks, cur = int(raw_step), tuple(c for c, _ in meta["columns"]), [], start_d
+    step, expected_cols, chunks, cur = raw_step, tuple(c for c, _ in meta["columns"]), [], start_d
     while cur <= end_d:
         win_end = min(end_d, date(cur.year + step - 1, 12, 31))
         chunk_id = f"{cur:%Y%m%d}_{win_end:%Y%m%d}"
-        cfg = {"dataset": ds, "chunk_id": chunk_id, "start_date": cur.isoformat(), "end_date": win_end.isoformat(), "page_size": int(page_size), "source": source, "data_version": data_version}
+        cfg = {
+            "dataset": ds, "chunk_id": chunk_id, "start_date": cur.isoformat(), "end_date": win_end.isoformat(),
+            "page_size": valid_ps, "source": source, "data_version": data_version,
+            "audit_invalid_pub_date": len(chunks) == 0,
+        }
         chunks.append(ChunkSpec(chunk_id=chunk_id, config=cfg, expected_columns=expected_cols))
         cur = date(win_end.year + 1, 1, 1)
     return tuple(chunks)
 
 
-def _default_jq_query_page(table_name: str, date_col: str, start_date: str, end_date: str, last_id: int, page_size: int) -> pd.DataFrame:
+def _default_jq_query_page(table_name: str, date_col: str, start_date: str | None, end_date: str | None, last_id: int, page_size: int) -> pd.DataFrame:
     from jqdata import finance, query as jq_query  # Imported lazily for offline unit testing
 
+    valid_ps = _validate_page_size(page_size)
     model = getattr(finance, table_name)
     col = getattr(model, date_col)
-    q = jq_query(model).filter(col >= start_date, col <= end_date, model.id > last_id).order_by(model.id.asc()).limit(page_size)
-    df = finance.run_query(q)
+    if start_date is None and end_date is None:
+        q = jq_query(model).filter(col.is_(None), model.id > last_id)
+    elif start_date is None:
+        q = jq_query(model).filter(col <= end_date, model.id > last_id)
+    else:
+        q = jq_query(model).filter(col >= start_date, col <= end_date, model.id > last_id)
+    df = finance.run_query(q.order_by(model.id.asc()).limit(valid_ps))
     return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
 
 
-def _paginate_orm(query_page: QueryPageFn, table_name: str, date_col: str, start_s: str, end_s: str, page_size: int) -> tuple[list[dict[str, Any]], int, int]:
-    if isinstance(page_size, bool) or page_size < 1:
-        raise ValueError(f"page_size must be an integer >= 1, got {page_size!r}")
+def _paginate_orm(query_page: QueryPageFn, table_name: str, date_col: str, start_s: str | None, end_s: str | None, page_size: int) -> tuple[list[dict[str, Any]], int, int]:
+    valid_ps = _validate_page_size(page_size)
     rows: list[dict[str, Any]] = []
     last_id, api_calls, api_raw_rows = -1, 0, 0
     while True:
-        page = query_page(table_name, date_col, start_s, end_s, last_id, page_size)
+        page = query_page(table_name, date_col, start_s, end_s, last_id, valid_ps)
         api_calls += 1
         if page is None or page.empty:
             break
@@ -285,7 +303,7 @@ def _paginate_orm(query_page: QueryPageFn, table_name: str, date_col: str, start
             raise ValueError(f"Invalid or non-advancing ORM id cursor in {table_name} (last_id={last_id})")
         rows.extend(records)
         last_id = max_id
-        if len(records) < page_size:
+        if len(records) < valid_ps:
             break
     return rows, api_calls, api_raw_rows
 
@@ -298,12 +316,19 @@ def _project_dividend_row(
     bp_ok = bp_raw if (bp_raw is not None and MIN_VALID_PUB_DATE <= bp_raw <= pub_date) else None
     sp_ok = sp_raw if (sp_raw is not None and MIN_VALID_PUB_DATE <= sp_raw <= pub_date) else None
     is_impl = stage == "implementation"
-    extra = {k: v for k in _DIVIDEND_EXTRA_KEYS[stage] if (v := _parse_str(raw.get(k))) is not None}
+    note_visible = {"board_plan_bonusnote": stage == "board_plan" or bp_ok is not None, "shareholders_plan_bonusnote": stage == "shareholders_plan" or sp_ok is not None}
+    extra = {
+        k: v for k in _DIVIDEND_EXTRA_KEYS[stage]
+        if note_visible.get(k, True) and (v := _parse_str(raw.get(k))) is not None
+    }
     return {
         "instrument_id": inst, "source_record_id": rec_id, "lifecycle_stage": stage, "pub_date": pub_date,
         "report_date": _parse_date(raw.get("report_date")), "bonus_type": _parse_str(raw.get("bonus_type")),
-        "stage_progress": stage_progress, "cash_dividend_per_10": _parse_float(raw.get("bonus_ratio_rmb")),
-        "bonus_share_per_10": _parse_float(raw.get("dividend_ratio")), "transfer_share_per_10": _parse_float(raw.get("transfer_ratio")),
+        "stage_progress": stage_progress,
+        # STK_XR_XD ratio columns are overwritten in-place across stages; populate only at finalized implementation (I1).
+        "cash_dividend_per_10": _parse_float(raw.get("bonus_ratio_rmb")) if is_impl else None,
+        "bonus_share_per_10": _parse_float(raw.get("dividend_ratio")) if is_impl else None,
+        "transfer_share_per_10": _parse_float(raw.get("transfer_ratio")) if is_impl else None,
         "bonus_amount_rmb": _parse_float(raw.get("bonus_amount_rmb")) if is_impl else None,
         "board_plan_pub_date": pub_date if stage == "board_plan" else bp_ok,
         "shareholders_plan_pub_date": None if stage == "board_plan" else (pub_date if stage == "shareholders_plan" else sp_ok),
@@ -338,33 +363,43 @@ def extract_tier3_corp_table(config: Mapping[str, Any], *, query_page: QueryPage
     start_d, end_d = _parse_date(config.get("start_date")), _parse_date(config.get("end_date"))
     if start_d is None or end_d is None or start_d > end_d:
         raise ValueError(f"Invalid chunk date range in config: {config.get('start_date')!r}..{config.get('end_date')!r}")
-    raw_ps = config.get("page_size", DEFAULT_PAGE_SIZE)
-    if isinstance(raw_ps, bool) or int(raw_ps) < 1:
-        raise ValueError(f"page_size must be an integer >= 1, got {raw_ps!r}")
-    start_s, end_s, page_size = start_d.isoformat(), end_d.isoformat(), int(raw_ps)
+    page_size = _validate_page_size(config.get("page_size", DEFAULT_PAGE_SIZE))
+    start_s, end_s = start_d.isoformat(), end_d.isoformat()
+    audit_invalid = bool(config.get("audit_invalid_pub_date", True))
     source, data_version = str(config.get("source") or DEFAULT_SOURCE), str(config.get("data_version") or DEFAULT_DATA_VERSION)
     fetcher, meta = query_page or _default_jq_query_page, _TABLE_DEFS[ds]
     pk_cols: tuple[str, ...] = meta["primary_key"]
     dedup: dict[tuple[Any, ...], dict[str, Any]] = {}
     api_calls = api_raw_rows = quarantined = 0
     quarantine_reasons: dict[str, int] = {}
+    quarantined_seen: set[tuple[str, str, int]] = set()
 
-    def _ingest(raw_rows: Sequence[Mapping[str, Any]], date_col: str, *, div_stage: tuple[str, str] | None = None, record_kind: str | None = None) -> None:
+    def _record_quarantine(jq_table: str, date_col: str, rec_id: int | None, reason: str) -> None:
         nonlocal quarantined
+        if rec_id is not None:
+            q_key = (jq_table, date_col, rec_id)
+            if q_key in quarantined_seen:
+                return
+            quarantined_seen.add(q_key)
+        quarantined += 1
+        quarantine_reasons[reason] = quarantine_reasons.get(reason, 0) + 1
+
+    def _ingest(
+        jq_table: str, raw_rows: Sequence[Mapping[str, Any]], date_col: str,
+        *, div_stage: tuple[str, str] | None = None, record_kind: str | None = None, audit_only: bool = False,
+    ) -> None:
         for raw in raw_rows:
+            rec_id = _parse_int(raw.get("id"))
             pub_d, q_reason = _parse_pub_date(raw.get(date_col))
             if pub_d is None:
-                quarantined += 1
-                key = q_reason or "invalid_pub_date"
-                quarantine_reasons[key] = quarantine_reasons.get(key, 0) + 1
+                _record_quarantine(jq_table, date_col, rec_id, q_reason or "invalid_pub_date")
                 continue
-            if not (start_d <= pub_d <= end_d):
+            if audit_only or not (start_d <= pub_d <= end_d):
                 continue
             raw_code = _parse_str(raw.get("code"))
-            inst, rec_id = (raw_code.upper() if raw_code else None), _parse_int(raw.get("id"))
+            inst = raw_code.upper() if raw_code else None
             if inst is None or rec_id is None:
-                quarantined += 1
-                quarantine_reasons["invalid_key"] = quarantine_reasons.get("invalid_key", 0) + 1
+                _record_quarantine(jq_table, date_col, rec_id, "invalid_key")
                 continue
             mapped = (
                 _project_dividend_row(raw, stage=div_stage[0], stage_progress=div_stage[1], pub_date=pub_d, inst=inst, rec_id=rec_id, source=source, data_version=data_version)
@@ -377,12 +412,27 @@ def extract_tier3_corp_table(config: Mapping[str, Any], *, query_page: QueryPage
         for stage, date_col, progress in DIVIDEND_STAGES:
             raw_rows, calls, n_raw = _paginate_orm(fetcher, "STK_XR_XD", date_col, start_s, end_s, page_size)
             api_calls, api_raw_rows = api_calls + calls, api_raw_rows + n_raw
-            _ingest(raw_rows, date_col, div_stage=(stage, progress))
+            _ingest("STK_XR_XD", raw_rows, date_col, div_stage=(stage, progress))
+            if audit_invalid:
+                sent_rows, s_calls, s_raw = _paginate_orm(fetcher, "STK_XR_XD", date_col, None, SENTINEL_MAX_DATE, page_size)
+                api_calls, api_raw_rows = api_calls + s_calls, api_raw_rows + s_raw
+                _ingest("STK_XR_XD", sent_rows, date_col, audit_only=True)
+        if audit_invalid:
+            null_rows, n_calls, n_raw = _paginate_orm(fetcher, "STK_XR_XD", "board_plan_pub_date", None, None, page_size)
+            api_calls, api_raw_rows = api_calls + n_calls, api_raw_rows + n_raw
+            for raw in null_rows:
+                if all(_parse_date(raw.get(col)) is None for _, col, _ in DIVIDEND_STAGES):
+                    _record_quarantine("STK_XR_XD", "all_stage_pub_dates", _parse_int(raw.get("id")), "missing_pub_date")
     else:
         for jq_table, kind in _STANDARD_SOURCES[ds]:
             raw_rows, calls, n_raw = _paginate_orm(fetcher, jq_table, "pub_date", start_s, end_s, page_size)
             api_calls, api_raw_rows = api_calls + calls, api_raw_rows + n_raw
-            _ingest(raw_rows, "pub_date", record_kind=kind)
+            _ingest(jq_table, raw_rows, "pub_date", record_kind=kind)
+            if audit_invalid:
+                for a_start, a_end in ((None, None), (None, SENTINEL_MAX_DATE)):
+                    bad_rows, a_calls, a_raw = _paginate_orm(fetcher, jq_table, "pub_date", a_start, a_end, page_size)
+                    api_calls, api_raw_rows = api_calls + a_calls, api_raw_rows + a_raw
+                    _ingest(jq_table, bad_rows, "pub_date", audit_only=True)
 
     columns: tuple[tuple[str, str], ...] = meta["columns"]
     sort_cols = tuple(dict.fromkeys(("pub_date", "instrument_id", *pk_cols)))
