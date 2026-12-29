@@ -4575,9 +4575,16 @@ def test_nere3597_c6_midnight_boundary_and_i1_prefix_invariance(tmp_path: Path) 
             pd.testing.assert_frame_equal(df_t, df_o, rtol=0.0, atol=1e-12)
 
 
-@pytest.mark.parametrize(("px", "expect_ins"), [(89.99999999995, False), (89.9999999998, True)])
+@pytest.mark.parametrize(
+    ("px", "expect_ins"),
+    [
+        (89.99999999995, True),
+        (90.0 - 4.0 * math.ulp(90.0), False),
+    ],
+    ids=["small_shortfall_above_1e-12", "ulp_dust_below_1e-12"],
+)
 def test_nere3597_r1_p0_1_isolated_cap_small_shortfall_round_trip(tmp_path: Path, px: float, expect_ins: bool) -> None:
-    """NERE-3597 R1 P0-1 (I6): engine and default importer agree across the 1e-9 shortfall threshold."""
+    """NERE-3597 R1/R2 (I6): shared ISOLATED_INSURANCE_SHORTFALL_EPS (1e-12) keeps round-trip invariant across equity_atol tiers."""
     marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (px if h >= 4 else 100.0,) * 3))
     env, res, rec = _replay(
         tmp_path, [_signal(_S0, 0, 1.0)], days=(_S0,), marks=marks,
@@ -4585,17 +4592,22 @@ def test_nere3597_r1_p0_1_isolated_cap_small_shortfall_round_trip(tmp_path: Path
     )
     ins_rows = [r for r in rec.cashflows.to_pylist() if r["kind"] == "insurance_fund"]
     assert bool(ins_rows) is expect_ins
-    assert rec.equity["equity"].to_pylist() == pytest.approx([900.0], abs=1e-9, rel=0.0)
-    out = import_execution_record(
-        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
-        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        options=ImportVerificationOptions(
-            initial_capital=1000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
-            margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
-            liquidation_fee_rate=0.0,
-        ),
-    )
-    assert out.ok, out.error
+    if expect_ins:
+        assert rec.equity["equity"].to_pylist() == pytest.approx([900.0], abs=0.0, rel=0.0)
+    else:
+        assert rec.equity["equity"].to_pylist() == pytest.approx([900.0], abs=1e-12, rel=0.0)
+    for eq_atol in (1e-10, 1e-9, 1e-6):
+        out = import_execution_record(
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+            market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+            execution_dir=tmp_path / f"imp_{eq_atol:g}",
+            options=ImportVerificationOptions(
+                initial_capital=1000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+                margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+                liquidation_fee_rate=0.0, equity_atol=eq_atol,
+            ),
+        )
+        assert out.ok, (eq_atol, out.error)
 
 
 @pytest.mark.parametrize("liq_acct", ["isolated_insurance_cap_v1", None])

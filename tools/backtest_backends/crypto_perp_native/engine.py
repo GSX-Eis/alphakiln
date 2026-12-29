@@ -31,7 +31,8 @@ from tools.backtest_backends.snapshot import (
     _complete_bars, read_backtest_snapshot_manifest, resolve_backtest_snapshot_tables,
 )
 from utils.contracts.execution_record import (
-    BackendId, ISOLATED_LIQUIDATION_ACCOUNTING_V1, TABLE_SCHEMAS, write_execution_record,
+    BackendId, ISOLATED_INSURANCE_SHORTFALL_EPS, ISOLATED_LIQUIDATION_ACCOUNTING_V1, TABLE_SCHEMAS,
+    write_execution_record,
 )
 from utils.contracts.execution_rules import ExecutionRuleSet, funding_settlement_hour_matches
 from utils.local_outputs import write_json
@@ -43,7 +44,6 @@ from utils.slots.contracts import (
 ENGINE_VERSION = "0.1.0"
 _QTY_EPS = Decimal("1e-12")
 _BANKRUPT_EPS = 1e-12
-_INSURANCE_EPS = 1e-9  # Aligns with ImportVerificationOptions.equity_atol default (1e-9).
 _MARK_OHLC = frozenset({"open", "high", "low", "mark_open", "mark_high", "mark_low"})
 
 
@@ -621,7 +621,7 @@ class _CryptoPerpSimulation:
             })
             if iso:
                 shortfall = -math.fsum((pre_iso_margin, realized, -fv, -lf))
-                if shortfall > _INSURANCE_EPS:
+                if shortfall > ISOLATED_INSURANCE_SHORTFALL_EPS:
                     self._wallet[v] += shortfall
                     self._cf_seq += 1
                     self._cf_rows.append({

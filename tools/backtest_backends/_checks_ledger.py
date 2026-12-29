@@ -20,7 +20,7 @@ from tools.backtest_backends._contract_specs import (
 )
 from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_FUNDING_RATES, SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, _complete_bars
 from utils.contracts.execution_record import (
-    ExecutionRecord, ISOLATED_LIQUIDATION_ACCOUNTING_V1, LIQUIDATION_ACCOUNTING_MODES,
+    ExecutionRecord, ISOLATED_INSURANCE_SHORTFALL_EPS, ISOLATED_LIQUIDATION_ACCOUNTING_V1, LIQUIDATION_ACCOUNTING_MODES,
 )
 from utils.contracts.execution_rules import funding_settlement_hour_matches
 from utils.session_calendar import CalendarCoverageError, SessionCalendar
@@ -413,7 +413,10 @@ def _check_mark_liquidations(
             _req(margin_mode == "isolated", E, f"Insurance fund cashflow {cf['cashflow_id']!r} is forbidden in margin_mode={margin_mode!r}")
             _req(bool(cf.get("instrument_id")), E, f"Insurance fund cashflow {cf['cashflow_id']!r} requires non-empty instrument_id")
             amt = float(cf["base_amount"])
-            _req(math.isfinite(amt) and amt > equity_atol, E, f"Insurance fund cashflow {cf['cashflow_id']!r} must have amount > {equity_atol}, got {amt!r}")
+            _req(
+                math.isfinite(amt) and amt > ISOLATED_INSURANCE_SHORTFALL_EPS, E,
+                f"Insurance fund cashflow {cf['cashflow_id']!r} must have amount > {ISOLATED_INSURANCE_SHORTFALL_EPS}, got {amt!r}",
+            )
             ikey = (str(cf["instrument_id"]), int(cf["ts_ns"]))
             _req(ikey not in ins_cfs_by_key, E, f"Duplicate insurance_fund cashflow for {ikey}: {cf['cashflow_id']!r}")
             lf = liq_fills.get(ikey)
@@ -708,7 +711,7 @@ def _check_mark_liquidations(
                     expected_ins = max(0.0, -math.fsum((iso_m.get(inst, 0.0), realized, -fv, liq_cf_by_inst.get(inst, 0.0))))
                     ins_cf = ins_cf_by_inst.get(inst)
                     if liquidation_accounting == ISOLATED_LIQUIDATION_ACCOUNTING_V1:
-                        if expected_ins > equity_atol:
+                        if expected_ins > ISOLATED_INSURANCE_SHORTFALL_EPS:
                             _req(
                                 ins_cf is not None, E,
                                 f"Missing required insurance_fund cashflow for isolated liquidation ({inst}) on {s} at {ts_ns}: expected={expected_ins:.12g}",
@@ -720,7 +723,7 @@ def _check_mark_liquidations(
                             )
                     if ins_cf is not None:
                         _req(
-                            expected_ins > equity_atol, E,
+                            expected_ins > ISOLATED_INSURANCE_SHORTFALL_EPS, E,
                             f"Unbacked insurance_fund cashflow {ins_cf['cashflow_id']!r} for non-bankrupt isolated liquidation ({inst}) on {s} at {ts_ns}: expected={expected_ins:.12g}",
                         )
                         act_ins = float(ins_cf["base_amount"])

@@ -50,6 +50,7 @@ CASHFLOW_KINDS: frozenset[str] = frozenset({
     "funding", "dividend", "borrow_fee", "gas", "liquidation", "insurance_fund", "interest", "other",
 })
 ISOLATED_LIQUIDATION_ACCOUNTING_V1 = "isolated_insurance_cap_v1"
+ISOLATED_INSURANCE_SHORTFALL_EPS: float = 1e-12
 LIQUIDATION_ACCOUNTING_MODES: frozenset[str] = frozenset({
     ISOLATED_LIQUIDATION_ACCOUNTING_V1,
 })
