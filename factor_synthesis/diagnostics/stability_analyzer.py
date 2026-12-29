@@ -21,10 +21,16 @@ import numpy as np
 STABILITY_SWITCH_VERSION = "window_count_v2"
 
 
+def _finite_nonzero_mask(weights: pd.Series) -> Tuple[np.ndarray, np.ndarray]:
+    """Coerce weights to float and return (values, finite & non-zero mask)."""
+    vals = pd.to_numeric(weights, errors="coerce").to_numpy(dtype=float, copy=False)
+    return vals, np.isfinite(vals) & (vals != 0.0)
+
+
 def _selected_factor_index(weights: pd.Series) -> pd.Index:
     """Return index labels whose numeric weights are finite and non-zero."""
-    vals = pd.to_numeric(weights, errors="coerce").to_numpy(dtype=float, copy=False)
-    return weights.index[np.isfinite(vals) & (vals != 0.0)]
+    _, is_nonzero = _finite_nonzero_mask(weights)
+    return weights.index[is_nonzero]
 
 
 def compute_jaccard_stability(
@@ -139,15 +145,14 @@ def compute_weight_variability(
     switches = {}
     
     for factor in factor_names:
-        weights = weight_matrix[factor].values
+        weights, is_nonzero = _finite_nonzero_mask(weight_matrix[factor])
         
         # 计算零/非零切换次数
-        is_nonzero = (weights != 0).astype(int)
-        switch_count = int(np.sum(np.abs(np.diff(is_nonzero))))
+        switch_count = int(np.sum(np.abs(np.diff(is_nonzero.astype(int)))))
         switches[factor] = switch_count
         
         # 提取非零权重
-        nonzero_weights = weights[weights != 0]
+        nonzero_weights = weights[is_nonzero]
         
         if len(nonzero_weights) == 0:
             # 该因子从未被选中

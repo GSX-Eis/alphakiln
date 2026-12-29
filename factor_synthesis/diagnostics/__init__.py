@@ -161,16 +161,22 @@ def run_multicollinearity_diagnostics(
             )
             result['vif_metrics'] = vif_metrics
             
-            high_vif = {f: v for f, v in vif_metrics.items() if v > vif_threshold}
-            if high_vif:
-                issue = f"检测到{len(high_vif)}个高VIF因子（>{vif_threshold}）"
+            if not vif_metrics:
+                issue = "VIF计算失败: 清洗后有效样本不足"
                 result['issues_found'].append(issue)
                 result['diagnostics_passed'] = False
                 logger.warning(f"⚠️  {issue}")
-                for f, v in list(high_vif.items())[:5]:
-                    logger.warning(f"     {f}: VIF={v:.2f}")
             else:
-                logger.info(f"✅ 所有因子VIF < {vif_threshold}")
+                high_vif = {f: v for f, v in vif_metrics.items() if v > vif_threshold}
+                if high_vif:
+                    issue = f"检测到{len(high_vif)}个高VIF因子（>{vif_threshold}）"
+                    result['issues_found'].append(issue)
+                    result['diagnostics_passed'] = False
+                    logger.warning(f"⚠️  {issue}")
+                    for f, v in list(high_vif.items())[:5]:
+                        logger.warning(f"     {f}: VIF={v:.2f}")
+                else:
+                    logger.info(f"✅ 所有因子VIF < {vif_threshold}")
         
         # ===================================================================
         # 4. 多重共线性检测 - 条件数
@@ -183,7 +189,12 @@ def run_multicollinearity_diagnostics(
             )
             result['condition_number'] = cond_number
             
-            if cond_number > cond_threshold:
+            if np.isnan(cond_number):
+                issue = "条件数计算失败: 清洗后有效样本不足"
+                result['issues_found'].append(issue)
+                result['diagnostics_passed'] = False
+                logger.warning(f"⚠️  {issue}")
+            elif cond_number > cond_threshold:
                 issue = f"协方差矩阵病态: 条件数={cond_number:.1f} > {cond_threshold}"
                 result['issues_found'].append(issue)
                 result['diagnostics_passed'] = False
