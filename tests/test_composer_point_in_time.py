@@ -666,8 +666,19 @@ def test_pca_variance_threshold_selection_and_explicit_precedence(
 
 @pytest.mark.parametrize(
     "bad_threshold",
-    [0.0, -0.1, 1.01, float("nan"), float("inf"), float("-inf"), True, False],
-    ids=["zero", "negative", "above-one", "nan", "pos-inf", "neg-inf", "bool-true", "bool-false"],
+    [0.0, -0.1, 1.01, 10**309, -(10**309), float("nan"), float("inf"), float("-inf"), True, False],
+    ids=[
+        "zero",
+        "negative",
+        "above-one",
+        "huge-pos-int",
+        "huge-neg-int",
+        "nan",
+        "pos-inf",
+        "neg-inf",
+        "bool-true",
+        "bool-false",
+    ],
 )
 def test_pca_invalid_variance_threshold_rejected(bad_threshold):
     """(NERE-3609 C3): invalid pca_variance_threshold raises ValueError at config and entry points."""
@@ -697,40 +708,60 @@ def test_pca_invalid_variance_threshold_rejected(bad_threshold):
     assert reads == []
 
 
-@pytest.mark.parametrize("explicit_n", [None, 2], ids=["NERE-3609-C3-auto-zero-var", "NERE-3609-C3-explicit-zero-var"])
-def test_pca_zero_variance_window_fails_atomically_and_keeps_prior_pair(explicit_n):
+@pytest.mark.parametrize(
+    "explicit_n,scaler_type,const_row",
+    [
+        (None, "robust", [4.0, 4.0, 4.0]),
+        (2, "robust", [4.0, 4.0, 4.0]),
+        (None, "none", [0.1, 0.2, 0.3]),
+        (2, "none", [0.1, 0.2, 0.3]),
+        (None, "standard", [0.1, 0.2, 0.3]),
+    ],
+    ids=[
+        "NERE-3609-C3-auto-zero-var-robust",
+        "NERE-3609-C3-explicit-zero-var-robust",
+        "NERE-3609-C3-auto-const-decimal-none",
+        "NERE-3609-C3-explicit-const-decimal-none",
+        "NERE-3609-C3-auto-const-decimal-standard",
+    ],
+)
+def test_pca_zero_variance_window_fails_atomically_and_keeps_prior_pair(explicit_n, scaler_type, const_row):
     """(NERE-3609 C3): constant/zero-variance PCA window fails without mutating prior model or scaler."""
-    dates = pd.bdate_range("2024-03-01", periods=len(_PCA_FLOAT_TRAP_MATRIX))
+    axes = np.diag([3.0, 2.0, 1.0])
+    valid_x = _PCA_FLOAT_TRAP_MATRIX if scaler_type == "robust" else np.vstack([axes, -axes])
+    dates = pd.bdate_range("2024-03-01", periods=len(valid_x))
     composer = FactorComposer(
         SynthesisConfig(
             method="pca",
-            scaler_type="robust",
+            scaler_type=scaler_type,
             pca_n_components=explicit_n,
             pca_variance_threshold=1.0,
         ),
         factor_reader=None,
     )
     first = composer._train_model_window(
-        _PCA_FLOAT_TRAP_MATRIX, np.zeros(len(_PCA_FLOAT_TRAP_MATRIX)), dates=dates, available_at=dates
+        valid_x, np.zeros(len(valid_x)), dates=dates, available_at=dates
     )
     assert first is not None
     prior_model, prior_scaler = composer.model, composer.scaler
     prior_components = prior_model.components_.copy()
-    prior_center = prior_scaler.center_.copy()
+    prior_center = None if prior_scaler is None else getattr(prior_scaler, "center_", getattr(prior_scaler, "mean_", None)).copy()
 
-    constant_x = np.full_like(_PCA_FLOAT_TRAP_MATRIX, 4.0)
+    constant_x = np.tile(np.asarray(const_row, dtype=float), (len(valid_x), 1))
     assert composer._train_model_window(constant_x, np.zeros(len(dates)), dates=dates, available_at=dates) is None
     assert composer.model is prior_model and composer.scaler is prior_scaler
     assert np.array_equal(composer.model.components_, prior_components)
-    assert np.array_equal(composer.scaler.center_, prior_center)
+    if prior_scaler is not None:
+        curr_center = getattr(composer.scaler, "center_", getattr(composer.scaler, "mean_", None))
+        assert np.array_equal(curr_center, prior_center)
 
-    if explicit_n is None:
+    if explicit_n is None and scaler_type in ("robust", "none"):
         roll_dates = pd.bdate_range("2024-03-01", periods=10)
         stocks = ["S1", "S2", "S3"]
         rows = np.vstack([
-            np.tile(_PCA_FLOAT_TRAP_MATRIX, (2, 1))[:9],     # days 0..2 valid (9 rows)
-            np.full((12, 3), 7.0),                           # days 3..6 constant (12 rows)
-            np.tile(_PCA_FLOAT_TRAP_MATRIX * 1.5, (2, 1))[:9],  # days 7..9 valid (9 rows)
+            np.tile(valid_x, (2, 1))[:9],                       # days 0..2 valid (9 rows)
+            np.tile(np.asarray(const_row, dtype=float), (12, 1)),  # days 3..6 constant (12 rows)
+            np.tile(valid_x * 1.5, (2, 1))[:9],                 # days 7..9 valid (9 rows)
         ])
         idx = pd.MultiIndex.from_product([roll_dates, stocks], names=["date", "stock_code"])
         panel = pd.DataFrame(rows, index=idx, columns=["f1", "f2", "f3"])
@@ -744,7 +775,7 @@ def test_pca_zero_variance_window_fails_atomically_and_keeps_prior_pair(explicit
                 update_frequency=3,
                 min_observations=6,
                 min_training_dates=3,
-                scaler_type="robust",
+                scaler_type=scaler_type,
                 pca_n_components=None,
                 pca_variance_threshold=1.0,
             ),
