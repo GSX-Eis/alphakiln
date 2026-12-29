@@ -16,8 +16,8 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_complex_dtype, is_float_dtype, is_numeric_dtype
 
-from utils.contracts.bar_contracts import ContractValidationError, _validate_aligned_factor_frame
-from utils.data_revision import frame_digest, window_factor_input_fingerprint
+from utils.contracts.bar_contracts import ContractValidationError, _mask_unavailable_factor_values, _validate_aligned_factor_frame
+from utils.data_revision import capture_factor_inputs, carry_factor_inputs, frame_digest, window_factor_input_fingerprint
 from utils.market_db.identity import slot_market_db_identity
 
 _BAR_KEYS = ["timestamp_utc", "instrument_id"]
@@ -212,6 +212,57 @@ def _slot_factor_column(factor: Any) -> str:
     return factor.pit_factor_column if getattr(feed, 'allows_custom_pit_factor_column', False) else 'factor'
 
 
+def _pool_mask(self, frame: pd.DataFrame) -> np.ndarray:
+    members = {day: set(self.get_stock_pool_for_date(day)) for day in frame.session_id.unique()}
+    return np.array([inst in members[day] for inst, day in zip(frame.instrument_id, frame.session_id)], dtype=bool)
+
+
+def _window_cache_key(self, raw: pd.DataFrame, targets: pd.DataFrame | None, declared: dict | None) -> str | None:
+    if not self.cache_dir: return None
+    identity = raw.copy(deep=False)
+    if targets is not None: identity.attrs['signal_keys'] = list(targets.itertuples(index=False, name=None))
+    return self._get_cache_key(identity, captured_inputs={'declared_params': declared})
+
+
+def _wide_bar_values(values):
+    wide = values.pivot(index='timestamp_utc', columns='instrument_id', values='factor_value')
+    return wide.rename_axis(index='date')
+
+
+def _bar_window_values(self, raw, force_recalculate, targets=None):
+    from utils.contracts.factor_bridge import bar_factor_frame, mask_bar_grid_out_of_pool
+
+    pool_mask = _pool_mask(self, raw) if self.use_dynamic_pool else None
+    mask_input = pool_mask is not None and self.dynamic_pool_mode != 'factor'
+    calculation_grid = mask_bar_grid_out_of_pool(raw, pool_mask) if mask_input else raw
+    self.last_raw_data = calculation_grid
+    declared = capture_factor_inputs(self)
+    skip_panel_cache = getattr(self, '_panel_cache_disabled', False) and not self._frequency_route.bar_grid
+    key = None if skip_panel_cache else _window_cache_key(self, raw, targets, declared)
+    if key and not force_recalculate and (cached := self._load_from_cache(key)) is not None:
+        values = bar_factor_frame(cached)
+        if targets is not None: values = targets.merge(values, on=_BAR_KEYS, validate='one_to_one')
+        return carry_factor_inputs(values, declared)
+    raw_out = None if (calculation_grid.empty or (mask_input and not pool_mask.any())) else self.calculate_factor(calculation_grid)
+    bfn = getattr(self, '_slot_execution_bindings', None)
+    align_fn = b5.align_validated_bar_values if (callable(bfn) and (b5 := bfn()[5]) is not None) else align_validated_bar_values
+    if raw_out is not None and key is None and (aligned := align_fn(
+            raw, raw_out, pool_mask, self.dynamic_pool_mode, targets)) is not None:
+        return carry_factor_inputs(aligned, declared)
+    expected = raw[_BAR_KEYS].reset_index(drop=True); expected.attrs = {}
+    values = expected.iloc[:0].assign(factor_value=pd.Series(dtype=float)) if raw_out is None else bar_factor_frame(raw_out)
+    values.attrs = {}
+    checked = values.merge(expected, on=_BAR_KEYS, how='left', indicator=True)
+    if (checked._merge.eq('left_only') & checked.factor_value.notna()).any(): raise ValueError('factor output contains keys outside the Session grid')
+    values = expected.merge(values, on=_BAR_KEYS, how='left', validate='one_to_one')
+    unavail = ~raw.observed.to_numpy() | (~pool_mask if pool_mask is not None else False)
+    values['factor_value'] = _mask_unavailable_factor_values(values['factor_value'], unavail)
+    if targets is not None: values = targets[_BAR_KEYS].reset_index(drop=True).merge(values, on=_BAR_KEYS, validate='one_to_one')
+    if key: self._save_to_cache(_wide_bar_values(values), key)
+    if raw.attrs and targets is None: values.attrs.update(raw.attrs)
+    return carry_factor_inputs(values, declared)
+
+
 def _replay_value_hash(val: Any) -> bytes:
     h, pack = hashlib.sha256(), lambda tag, d: hashlib.sha256(tag + struct.pack("!Q", len(d)) + d).digest()
     if val is None: return hashlib.sha256(b"N").digest()
@@ -381,8 +432,9 @@ def run_same_anchor_bar_slot(
         else:
             segments[-1].append(cutoff)
         prev_ns = c_ns
-    if all(len(seg) == 1 for seg in segments) or bar_bridge is None: return fallback()
+    if all(len(seg) == 1 for seg in segments): return fallback()
 
+    bar_window_values = bar_bridge._bar_window_values if bar_bridge is not None else _bar_window_values
     values, diagonals, coverage, window_bars = [], [], {}, None
     has_input_fp = self.slot.slot_data_fingerprint in (None, slot_market_db_identity(self.slot))
     input_hash = hashlib.sha256() if has_input_fp else None
@@ -413,7 +465,7 @@ def run_same_anchor_bar_slot(
                 _merge_raw_coverage(coverage, window_bars.attrs)
             if input_hash is not None: input_hash.update(bytes.fromhex(replay_input_digest(raw)))
             remember_market_bars(self, window_bars, raw, calendars)
-            values.append(bar_bridge._bar_window_values(self, raw, force_recalculate, targets=take))
+            values.append(bar_window_values(self, raw, force_recalculate, targets=take))
         finally:
             del self._slot_input_window
     if remember:

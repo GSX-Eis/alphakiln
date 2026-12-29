@@ -176,6 +176,10 @@ def test_extracted_slot_helper_in_reader_and_causal_gate_closures(
         ),
         ('intraday_streaming', 'utils.pit_replay', 'resolve_warmup_sessions'),
         (
+            'bar_bridge', 'utils.slots.frame_helpers',
+            '_pool_mask _window_cache_key _bar_window_values _wide_bar_values',
+        ),
+        (
             'slot_fast_path', 'utils.contracts.bar_contracts',
             'ContractValidationError _validate_aligned_factor_frame',
         ),
@@ -213,3 +217,30 @@ def test_legacy_same_anchor_prefetch_miss_falls_back() -> None:
     )
     assert mode == 'pit_replay' and result is expected
     assert len(seen_readers) == 1 and callable(seen_readers[0])
+
+
+def test_legacy_same_anchor_prefetch_hit_keeps_fold() -> None:
+    """NERE-3567 Gate 1 R2 P1-2: legacy replay stub keeps same_anchor_pit_replay fold on prefetch hit."""
+    from types import SimpleNamespace
+    from utils.factor_core import slot_fast_path
+    from utils.factor_core.slot_replay import utc_ns
+
+    dates = pd.date_range('2026-01-05', periods=2, tz='UTC')
+    clock = pd.DataFrame({'timestamp_utc': dates, 'signal_available_at': dates, 'instrument_id': 'A'})
+    raw = clock.assign(observed=True, factor=1.0)
+    replay = SimpleNamespace(
+        utc_ns=utc_ns,
+        build_prefetched_bar_reader=lambda *a, **kw: (lambda f: (raw, raw, {}), raw),
+    )
+    factor = SimpleNamespace(
+        _slot_replay_module=lambda: replay,
+        _slot_execution_bindings=lambda: (None, None, None, None, None, slot_fast_path),
+        slot=SimpleNamespace(slot_data_fingerprint='synthetic'),
+        use_dynamic_pool=False, dynamic_pool_mode='raw', cache_dir=None,
+        calculate_factor=lambda frame: frame[['timestamp_utc', 'instrument_id']].assign(factor_value=1.0),
+    )
+    mode, values = slot_fast_path.run_same_anchor_bar_slot(
+        factor, clock, clock, remember_market_bars=lambda *a: None,
+        pit_replay_fn=lambda *a, **kw: raw.assign(factor_value=1.0),
+    )
+    assert mode == 'same_anchor_pit_replay' and values.factor_value.tolist() == [1.0, 1.0]

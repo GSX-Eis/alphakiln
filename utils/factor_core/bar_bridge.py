@@ -14,8 +14,9 @@ from utils.price_adjustment import PRICE_ADJUSTED_ATTR, adjust_execution_grid_pr
 from utils.session_calendar import calendar_timezone, pin_overrides_cache
 from utils.slots.batch_bar_context import get_active_batch_shared_bar_context
 from utils.slots.frame_helpers import (
-    _bucket_strategy, _merge_raw_coverage, _metadata_for, _raw_coverage_attrs,
-    _session_rollup, _slot_factor_column, _uses_factor_adjusted_pricing,
+    _bar_window_values, _bucket_strategy, _merge_raw_coverage, _metadata_for, _pool_mask,
+    _raw_coverage_attrs, _session_rollup, _slot_factor_column, _uses_factor_adjusted_pricing,
+    _wide_bar_values, _window_cache_key,
 )
 
 
@@ -147,60 +148,10 @@ def read_slot_panel(self, fields, table_name: str, price: bool) -> pd.DataFrame:
     return out
 
 
-def _pool_mask(self, frame: pd.DataFrame) -> np.ndarray:
-    members = {day: set(self.get_stock_pool_for_date(day)) for day in frame.session_id.unique()}
-    return np.array([inst in members[day] for inst, day in zip(frame.instrument_id, frame.session_id)], dtype=bool)
-
-
 def session_rolling(self, data: pd.DataFrame, column: str, window: int, **kwargs) -> pd.Series:
     """Roll the expected grid returned by _fetch_market_bars, preserving gaps."""
     from utils.contracts.factor_bridge import session_rolling
     return session_rolling(data, column, window, **kwargs)
-
-
-def _window_cache_key(self, raw: pd.DataFrame, targets: pd.DataFrame | None, declared: dict | None) -> str | None:
-    if not self.cache_dir: return None
-    identity = raw.copy(deep=False)
-    if targets is not None: identity.attrs['signal_keys'] = list(targets.itertuples(index=False, name=None))
-    return self._get_cache_key(identity, captured_inputs={'declared_params': declared})
-
-
-def _bar_window_values(self, raw, force_recalculate, targets=None):
-    from utils.contracts.bar_contracts import _mask_unavailable_factor_values
-    from utils.contracts.factor_bridge import bar_factor_frame
-
-    pool_mask = _pool_mask(self, raw) if self.use_dynamic_pool else None
-    mask_input = pool_mask is not None and self.dynamic_pool_mode != 'factor'
-    calculation_grid = mask_bar_grid_out_of_pool(raw, pool_mask) if mask_input else raw
-    self.last_raw_data = calculation_grid
-    declared = capture_factor_inputs(self)
-    skip_panel_cache = getattr(self, '_panel_cache_disabled', False) and not self._frequency_route.bar_grid
-    key = None if skip_panel_cache else _window_cache_key(self, raw, targets, declared)
-    if key and not force_recalculate and (cached := self._load_from_cache(key)) is not None:
-        values = bar_factor_frame(cached)
-        if targets is not None: values = targets.merge(values, on=_BAR_KEYS, validate='one_to_one')
-        return carry_factor_inputs(values, declared)
-    raw_out = None if (calculation_grid.empty or (mask_input and not pool_mask.any())) else self.calculate_factor(calculation_grid)
-    if raw_out is not None and key is None and (aligned := self._slot_execution_bindings()[5].align_validated_bar_values(
-            raw, raw_out, pool_mask, self.dynamic_pool_mode, targets)) is not None:
-        return carry_factor_inputs(aligned, declared)
-    expected = raw[_BAR_KEYS].reset_index(drop=True); expected.attrs = {}
-    values = expected.iloc[:0].assign(factor_value=pd.Series(dtype=float)) if raw_out is None else bar_factor_frame(raw_out)
-    values.attrs = {}
-    checked = values.merge(expected, on=_BAR_KEYS, how='left', indicator=True)
-    if (checked._merge.eq('left_only') & checked.factor_value.notna()).any(): raise ValueError('factor output contains keys outside the Session grid')
-    values = expected.merge(values, on=_BAR_KEYS, how='left', validate='one_to_one')
-    unavail = ~raw.observed.to_numpy() | (~pool_mask if pool_mask is not None else False)
-    values['factor_value'] = _mask_unavailable_factor_values(values['factor_value'], unavail)
-    if targets is not None: values = targets[_BAR_KEYS].reset_index(drop=True).merge(values, on=_BAR_KEYS, validate='one_to_one')
-    if key: self._save_to_cache(_wide_bar_values(values), key)
-    if raw.attrs and targets is None: values.attrs.update(raw.attrs)
-    return carry_factor_inputs(values, declared)
-
-
-def _wide_bar_values(values):
-    wide = values.pivot(index='timestamp_utc', columns='instrument_id', values='factor_value')
-    return wide.rename_axis(index='date')
 
 
 def _calculate_panel_from_raw(self, raw: pd.DataFrame, targets: pd.DataFrame, force_recalculate, input_hash) -> pd.DataFrame:
