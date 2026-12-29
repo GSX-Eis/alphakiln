@@ -325,11 +325,14 @@ def test_portfolio_nonconstant_small_variance() -> None:
     t = pd.date_range("2024-01-02", periods=2, freq="D")
     for y in (np.array([1e-10, 2e-10]), np.array([0.01, 0.01 + 1e-9])):
         m = evaluate_time_series(_panel([1., 1.], {1: y}, times=t), None, block_length=1).portfolio_metrics.summary
-        expected = y.mean() / y.std(ddof=1) * np.sqrt(252)
+        expected_sharpe = y.mean() / y.std(ddof=1) * np.sqrt(252)
+        expected_returns = y.mean() * 252
+        expected_fitness = expected_sharpe * np.sqrt(abs(expected_returns) / .125)
         assert m.sharpe is not None and np.isfinite(m.sharpe)
         assert m.fitness is not None and np.isfinite(m.fitness)
-        assert m.sharpe == pytest.approx(expected, rel=1e-12)
-        assert m.fitness == pytest.approx(expected * np.sqrt(abs(m.returns) / .125), rel=1e-12)
+        assert m.returns == pytest.approx(expected_returns, rel=1e-12)
+        assert m.sharpe == pytest.approx(expected_sharpe, rel=1e-12)
+        assert m.fitness == pytest.approx(expected_fitness, rel=1e-12)
 
     y_noise = np.array([0.01, 0.010000000000001])
     m_noise = evaluate_time_series(_panel([1., 1.], {1: y_noise}, times=t), None, block_length=1).portfolio_metrics.summary
