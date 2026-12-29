@@ -187,6 +187,7 @@ def test_residual_gamma_scores_the_deployed_parent_blend(
         "case_id",
         "periods",
         "stocks",
+        "top_k",
         "candidate_values",
         "baseline_values",
         "residual_gamma",
@@ -198,6 +199,7 @@ def test_residual_gamma_scores_the_deployed_parent_blend(
             "nere_3606_c1_single_stock_week_missing_candidate",
             3,
             ["A", "B"],
+            1,
             [3.0, 1.0] * 3,
             [1.0, 0.0, np.nan, 1.0, 1.0, 0.0],
             1.0,
@@ -209,6 +211,7 @@ def test_residual_gamma_scores_the_deployed_parent_blend(
             "nere_3606_c2_state_chain_continuity_i4_i6_residual",
             4,
             ["A", "B", "C"],
+            1,
             [3.0, 2.0, 1.0] * 4,
             [
                 3.0, 2.0, 1.0,
@@ -225,6 +228,7 @@ def test_residual_gamma_scores_the_deployed_parent_blend(
             "nere_3606_c2_state_chain_continuity_i6_nonfinite_week",
             4,
             ["A", "B", "C"],
+            1,
             [
                 3.0, 2.0, 1.0,
                 np.inf, np.inf, np.inf,
@@ -242,12 +246,29 @@ def test_residual_gamma_scores_the_deployed_parent_blend(
             1.0 / 6.0,
             id="C2-state-chain-continuity-nonfinite-week-i6",
         ),
+        pytest.param(
+            "nere_3606_r1_partial_top_k_coverage_i4_i6",
+            3,
+            ["A", "B", "C"],
+            3,
+            [3.0, 2.0, 1.0] * 3,
+            [
+                3.0, 2.0, 1.0,
+                np.inf, 2.0, 1.0,
+                3.0, 2.0, 1.0,
+            ],
+            None,
+            2,
+            0.25,
+            id="C2-partial-top-k-coverage-i4-i6",
+        ),
     ],
 )
 def test_common_rebalance_state_chain_prevents_spurious_turnover_gain(
     case_id: str,
     periods: int,
     stocks: list[str],
+    top_k: int,
     candidate_values: list[float],
     baseline_values: list[float],
     residual_gamma: float | None,
@@ -262,7 +283,7 @@ def test_common_rebalance_state_chain_prevents_spurious_turnover_gain(
     selector = PortfolioBoundaryReplacementStrategy(
         {
             "baseline_factor": "B",
-            "top_k": 1,
+            "top_k": top_k,
             "min_fold_observations": 2,
             "residual_gamma": residual_gamma,
             "turnover_cost_rate": 0.03,
