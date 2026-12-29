@@ -201,30 +201,33 @@ def _commit_deferred_cache_hits(deferred_hits: Sequence[_DeferredCacheHit], resu
         results[hit.member.orig_idx] = hit.panel
 
 
-def _reduce_frozen_session(
-    factor: Any, sess: _FrozenFrame, pool_mask_fn: Callable[..., Any] | None, intraday_streaming: Any,
+def _reduce_frozen_chunk(
+    factor: Any, chunk_grid: pd.DataFrame, pool_mask_fn: Callable[..., Any] | None, intraday_streaming: Any,
 ) -> pd.DataFrame:
-    """Run Stage-1 reducer on a read-only session frame, preserving writeable=False after pool masking."""
-    sub = sess.checkout()
+    """Run Stage-1 reducer on a read-only chunk frame, preserving writeable=False after pool masking."""
+    if chunk_grid.empty:
+        return intraday_streaming.daily_keys_from_bar_grid(chunk_grid)
     mask_in = pool_mask_fn is not None and getattr(factor, "dynamic_pool_mode", "factor") != "factor"
     if not mask_in:
-        return intraday_streaming.reduce_stage1_bar_grid(factor, sub, pool_mask_fn=pool_mask_fn, per_session=False)
+        return intraday_streaming.reduce_stage1_bar_grid(factor, chunk_grid, pool_mask_fn=pool_mask_fn, per_session=False)
     from utils.contracts.factor_bridge import mask_bar_grid_out_of_pool
 
-    pm = pool_mask_fn(factor, sub)
-    dk = intraday_streaming.daily_keys_from_bar_grid(sub)
+    pm = pool_mask_fn(factor, chunk_grid)
+    dk = intraday_streaming.daily_keys_from_bar_grid(chunk_grid)
     dp = pool_mask_fn(factor, dk) if (pm is not None and not dk.empty) else None
-    if sub.empty or (pm is not None and not pm.any()):
+    if pm is not None and not pm.any():
         if dp is not None and not dk.empty:
             dk = dk.copy()
             dk.loc[~np.asarray(dp, dtype=bool), "observed"] = False
         return dk
     if pm is not None:
-        masked = mask_bar_grid_out_of_pool(sub, pm)
-        calc = _FrozenFrame.from_dataframe(masked).checkout() if masked is not sub else sub
+        masked = mask_bar_grid_out_of_pool(chunk_grid, pm)
+        calc = _FrozenFrame.from_dataframe(masked).checkout() if masked is not chunk_grid else chunk_grid
     else:
-        calc = sub
-    return intraday_streaming.normalize_stage1_reduced_frame(factor.reduce_intraday_session(calc), sub, daily_pool_mask=dp)
+        calc = chunk_grid
+    return intraday_streaming.normalize_stage1_reduced_frame(
+        factor.reduce_intraday_session(calc), chunk_grid, daily_pool_mask=dp, daily_keys=dk,
+    )
 
 
 def _process_shared_two_stage_chunk(
@@ -239,7 +242,6 @@ def _process_shared_two_stage_chunk(
     compact_cols: Sequence[str],
 ) -> None:
     """Process one 5min chunk across all active two-stage factors and release all 5min buffers on return."""
-    chunk_session_slices: dict[str, tuple[_FrozenFrame, ...]] = {}
     try:
         for st in states:
             st.n_chunks += 1
@@ -264,28 +266,12 @@ def _process_shared_two_stage_chunk(
                     st.compact_parts.append(cr)
                 st.merged_cals.update(c_cals)
                 st.last_attrs = dict(c_bars.attrs)
-
-                if c_grid.empty:
-                    st.daily_parts.append(intraday_streaming.daily_keys_from_bar_grid(c_grid))
-                else:
-                    cache_key = read_meta[0] if read_meta is not None else None
-                    sess_frames = chunk_session_slices.get(cache_key) if cache_key is not None else None
-                    if sess_frames is None:
-                        sess_frames = tuple(
-                            _FrozenFrame.from_dataframe(c_grid.iloc[pos])
-                            for _, pos in c_grid.groupby("session_id", sort=False).indices.items()
-                        )
-                        if cache_key is not None:
-                            chunk_session_slices[cache_key] = sess_frames
-                    reduced_parts = [
-                        _reduce_frozen_session(st.member.factor, sess, st.pool_mask_fn, intraday_streaming)
-                        for sess in sess_frames
-                    ]
-                    st.daily_parts.append(pd.concat(reduced_parts, ignore_index=True))
+                if read_meta is None and not c_grid.empty:
+                    c_grid = _FrozenFrame.from_dataframe(c_grid).checkout()
+                st.daily_parts.append(_reduce_frozen_chunk(st.member.factor, c_grid, st.pool_mask_fn, intraday_streaming))
             finally:
                 del c_bars, c_grid
     finally:
-        chunk_session_slices.clear()
         ctx.clear()
 
 
