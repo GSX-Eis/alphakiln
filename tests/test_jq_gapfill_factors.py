@@ -493,7 +493,15 @@ def test_axis_mismatch_recovers_above_min_granularity_and_empty_config_fails_clo
     res = fetch_factor_values_guarded(_corrupt_above_50, stocks, days)
     assert res.bisections == 1
     assert res.api_calls == 3
+    # Gate 1 R2 P1-1: max_cells_observed reflects requested inclusive cells (80 * 2 * 56 = 8960), not truncated response keys.
+    assert res.max_cells_observed == 8960
     pd.testing.assert_frame_equal(res.dataframe, expected, check_exact=False, rtol=1e-12, atol=1e-12)
+
+    ok_cfg = tmp_path / "ak_fac_r2p1.config.json"
+    ok_cfg.write_text(json.dumps({"chunk_id": "r2p1", "stocks": stocks, "trade_days": [d.isoformat() for d in days]}), encoding="utf-8")
+    sidecar = run_remote_extraction(ok_cfg, get_factor_values_fn=_corrupt_above_50)
+    assert sidecar["max_cells_observed"] == 8960
+    assert json.loads((tmp_path / "ak_fac_r2p1.result.json").read_text(encoding="utf-8"))["max_cells_observed"] == 8960
 
     # Explicit empty stocks list in config must fail closed rather than silently falling back.
     bad_cfg = tmp_path / "empty_stocks.config.json"
@@ -576,51 +584,82 @@ def test_r1_p0_2_remote_universe_does_not_emit_pre_listing_or_post_delist_rows(
             assert result.loc[result.trade_date == days[1].date(), "roic_ttm"].isna().all()
 
 
-def test_r1_p0_3_resume_write_stays_within_4_remote_files_and_no_hidden_temps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("existing_kind", ["parquet_only", "result_only", "both", "dangling_symlink"])
+def test_r1_p0_3_existing_targets_fail_closed_and_clean_write_stays_within_4_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_kind: str
 ) -> None:
-    """Gate 1 R1 P0-3: crash-resume overwrite never exceeds 4 task-prefixed remote files and creates 0 hidden temps."""
+    """Gate 1 R1 P0-3 / R3 Leader ruling: fail-closed FileExistsError on pre-existing targets; clean write <= 4 files."""
     task_prefix = "ak_fac_"
     stocks = _make_stocks(3)
     days = [date(2025, 3, 3)]
     chunk = plan_factor_data_chunks(days, {"2025-03": stocks})[0]
-    (tmp_path / f"{task_prefix}extractor.py").write_text("# extractor\n", encoding="utf-8")
-    cfg_path = tmp_path / f"{task_prefix}{chunk.chunk_id}.config.json"
+    panel = _build_synthetic_panel(stocks, days, seed=55)
+    ref_df = _panel_to_reference_df(panel, stocks, days)
+
+    # Part A: pre-existing target artifact fails closed with FileExistsError (0 API calls, bytes untouched).
+    pre_dir = tmp_path / f"pre_{existing_kind}"
+    pre_dir.mkdir()
+    cfg_pre = pre_dir / f"{task_prefix}{chunk.chunk_id}.config.json"
+    cfg_pre.write_bytes(chunk.canonical_config_bytes())
+    pq_pre = pre_dir / f"{task_prefix}{chunk.chunk_id}.parquet"
+    res_pre = pre_dir / f"{task_prefix}{chunk.chunk_id}.result.json"
+    if existing_kind in ("parquet_only", "both"):
+        pq_pre.write_bytes(b"preexisting_parquet_bytes")
+    if existing_kind in ("result_only", "both"):
+        res_pre.write_text('{"preexisting": true}\n', encoding="utf-8")
+    if existing_kind == "dangling_symlink":
+        pq_pre.symlink_to(pre_dir / "nonexistent_target.parquet")
+
+    api_calls = 0
+
+    def _counting_fetch(**kw: Any) -> dict[str, pd.DataFrame]:
+        nonlocal api_calls
+        api_calls += 1
+        return _slice_panel(panel, **kw)
+
+    with pytest.raises(FileExistsError):
+        run_remote_extraction(cfg_pre, get_factor_values_fn=_counting_fetch)
+    assert api_calls == 0
+
+    with pytest.raises(FileExistsError):
+        fac_mod.write_factor_chunk_artifacts(
+            ref_df, pq_pre, res_pre, chunk_id=chunk.chunk_id,
+            config_sha256=chunk.config_sha256(), api_calls=1, api_raw_rows=len(ref_df),
+        )
+    if existing_kind in ("parquet_only", "both"):
+        assert pq_pre.read_bytes() == b"preexisting_parquet_bytes"
+    if existing_kind in ("result_only", "both"):
+        assert res_pre.read_text(encoding="utf-8") == '{"preexisting": true}\n'
+    if existing_kind == "dangling_symlink":
+        assert pq_pre.is_symlink()
+
+    # Part B: clean path write stays <= 4 task-prefixed files with 0 dot-prefixed hidden temps.
+    if existing_kind != "both":
+        return
+    clean_dir = tmp_path / "clean_write"
+    clean_dir.mkdir()
+    (clean_dir / f"{task_prefix}extractor.py").write_text("# extractor\n", encoding="utf-8")
+    cfg_path = clean_dir / f"{task_prefix}{chunk.chunk_id}.config.json"
     cfg_path.write_bytes(chunk.canonical_config_bytes())
-    pq_path = tmp_path / f"{task_prefix}{chunk.chunk_id}.parquet"
-    res_path = tmp_path / f"{task_prefix}{chunk.chunk_id}.result.json"
-    # Pre-populate stale unverified remote artifacts (4/4 slots occupied at start of resume).
-    pq_path.write_bytes(b"stale_parquet")
-    res_path.write_text('{"stale": true}\n', encoding="utf-8")
+    pq_path = clean_dir / f"{task_prefix}{chunk.chunk_id}.parquet"
+    res_path = clean_dir / f"{task_prefix}{chunk.chunk_id}.result.json"
 
     observed_counts: list[int] = []
     observed_names: set[str] = set()
-    orig_write_bytes = Path.write_bytes
-    orig_write_text = Path.write_text
+    orig_open = Path.open
 
-    def _snapshot() -> None:
-        names = [p.name for p in tmp_path.iterdir()]
-        observed_counts.append(len(names))
-        observed_names.update(names)
+    def _tracked_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = orig_open(self, mode, *args, **kwargs)
+        if self.parent == clean_dir and "x" in mode:
+            names = [p.name for p in clean_dir.iterdir()]
+            observed_counts.append(len(names))
+            observed_names.update(names)
+        return handle
 
-    def _tracked_write_bytes(self: Path, data: bytes) -> int:
-        _snapshot()
-        rc = orig_write_bytes(self, data)
-        _snapshot()
-        return rc
-
-    def _tracked_write_text(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
-        _snapshot()
-        rc = orig_write_text(self, data, *args, **kwargs)
-        _snapshot()
-        return rc
-
-    panel = _build_synthetic_panel(stocks, days, seed=55)
-    monkeypatch.setattr(Path, "write_bytes", _tracked_write_bytes)
-    monkeypatch.setattr(Path, "write_text", _tracked_write_text)
+    monkeypatch.setattr(Path, "open", _tracked_open)
     run_remote_extraction(cfg_path, get_factor_values_fn=lambda **kw: _slice_panel(panel, **kw))
 
-    assert max(observed_counts) <= 4, f"Exceeded 4-file remote budget: {observed_counts}"
+    assert observed_counts and max(observed_counts) <= 4, f"Exceeded 4-file remote budget: {observed_counts}"
     assert all(name.startswith(task_prefix) and not name.startswith(".") for name in observed_names)
     verify_local_chunk(pq_path, res_path, chunk, default_expected_columns=FACTOR_DATA_ALL_COLUMNS)
 

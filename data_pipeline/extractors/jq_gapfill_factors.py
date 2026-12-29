@@ -133,11 +133,11 @@ def _inclusive_span_days(days: tuple[date, ...]) -> int:
         return max(len(days), int(np.busday_count(days[0].isoformat(), (days[-1] + timedelta(days=1)).isoformat())))
     return max(len(days), (days[-1] - days[0]).days + 1)
 
-def _observed_response_cells(raw: Any, fallback_cells: int) -> int:
-    if not isinstance(raw, Mapping) or not raw:
-        return fallback_cells
-    sizes = [int(v.shape[0]) * int(v.shape[1]) for v in raw.values() if isinstance(v, pd.DataFrame)]
-    return max(sizes) * len(raw) if sizes else fallback_cells
+def _assert_targets_absent(*paths: Path) -> None:
+    """Fail closed if any target output artifact already exists (never delete/overwrite pre-existing files)."""
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Refusing to overwrite existing output artifact: {path}")
 
 def _normalize_listing_bounds(
     bounds: Mapping[str, Sequence[Any]],
@@ -303,14 +303,11 @@ def fetch_factor_values_guarded(
             _split(req_stocks, req_days, by_stocks=by_stocks)
             return
         api_calls += 1
-        raw: Any = None
+        max_cells_observed = max(max_cells_observed, est_cells)
         try:
             raw = get_factor_values_fn(securities=list(req_stocks), factors=list(factor_tuple), start_date=req_days[0].isoformat(), end_date=req_days[-1].isoformat())
-            max_cells_observed = max(max_cells_observed, _observed_response_cells(raw, est_cells))
             leaf_df = _validate_and_flatten_batch(raw, req_stocks, req_days, factor_tuple)
         except retriable_errors as exc:
-            if raw is None:
-                max_cells_observed = max(max_cells_observed, est_cells)
             if is_rate_limit_error(exc) or not is_bisectable_error(exc):
                 raise
             if len(req_stocks) > min_stock_batch or len(req_days) > min_trade_days:
@@ -344,10 +341,11 @@ def write_factor_chunk_artifacts(
     df: pd.DataFrame, parquet_path: Path, result_path: Path, *,
     chunk_id: str, config_sha256: str, api_calls: int, api_raw_rows: int, bisections: int = 0, max_cells_observed: int = 0,
 ) -> dict[str, Any]:
-    """Write locked-schema Parquet (NaN->NULL) and sidecar JSON within the 4-file remote budget."""
+    """Write locked-schema Parquet (NaN->NULL) and sidecar JSON fail-closed within the 4-file remote budget."""
     if df.empty:
         raise ValueError("Cannot write empty factor_data chunk")
     parquet_path, result_path = Path(parquet_path), Path(result_path)
+    _assert_targets_absent(parquet_path, result_path)
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
     result_path.parent.mkdir(parents=True, exist_ok=True)
     schema = pa.schema([
@@ -365,20 +363,20 @@ def write_factor_chunk_artifacts(
         "api_raw_rows": int(api_raw_rows), "bisections": int(bisections), "max_cells_observed": int(max_cells_observed),
     }
     sidecar_text = json.dumps(sidecar, sort_keys=True, ensure_ascii=False) + "\n"
-    # Release stale unverified remote artifacts (sidecar first) before writing so peak remote
-    # task files stay <= 4 on resume and every written file remains auditable by task_prefix.
-    for stale in (result_path, parquet_path):
-        if stale.exists():
-            stale.unlink()
+    created: list[Path] = []
     committed = False
     try:
-        parquet_path.write_bytes(pq_bytes)
-        result_path.write_text(sidecar_text, encoding="utf-8")
+        with parquet_path.open("xb") as pq_handle:
+            created.append(parquet_path)
+            pq_handle.write(pq_bytes)
+        with result_path.open("x", encoding="utf-8") as res_handle:
+            created.append(result_path)
+            res_handle.write(sidecar_text)
         committed = True
         return sidecar
     finally:
         if not committed:
-            for partial in (result_path, parquet_path):
+            for partial in reversed(created):
                 if partial.exists():
                     partial.unlink()
 
@@ -425,6 +423,9 @@ def run_remote_extraction(
     if not isinstance(cfg, dict):
         raise ValueError("Extractor config must be a JSON object")
     stem = cfg_path.name[: -len(".config.json")] if cfg_path.name.endswith(".config.json") else cfg_path.stem
+    pq_path = Path(output_parquet) if output_parquet is not None else cfg_path.with_name(f"{stem}.parquet")
+    res_path = Path(output_result) if output_result is not None else cfg_path.with_name(f"{stem}.result.json")
+    _assert_targets_absent(pq_path, res_path)
     chunk_id = str(cfg.get("chunk_id") or "").strip() or stem
     def_gfv, def_days, def_stocks_bounds = _resolve_jq_defaults()
     factors = _validate_factors_56(cfg["factors"] if "factors" in cfg and cfg["factors"] is not None else JQ_FACTOR_COLUMNS_56)
@@ -445,8 +446,6 @@ def run_remote_extraction(
         source=str(cfg.get("source", DEFAULT_SOURCE)), data_version=str(cfg.get("data_version", DEFAULT_DATA_VERSION)),
         stock_listing_bounds=stock_bounds,
     )
-    pq_path = Path(output_parquet) if output_parquet is not None else cfg_path.with_name(f"{stem}.parquet")
-    res_path = Path(output_result) if output_result is not None else cfg_path.with_name(f"{stem}.result.json")
     return write_factor_chunk_artifacts(
         fetched.dataframe, pq_path, res_path, chunk_id=chunk_id, config_sha256=_canonical_config_sha256(cfg),
         api_calls=fetched.api_calls, api_raw_rows=fetched.api_raw_rows, bisections=fetched.bisections, max_cells_observed=fetched.max_cells_observed,
