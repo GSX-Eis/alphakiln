@@ -431,7 +431,7 @@ def supports_pit_replay_fallback(factor: Any, factor_base_cls: type | None = Non
     route = getattr(factor, "_frequency_route", None)
     bar_grid = bool(route.bar_grid) if route is not None else False
     if bar_grid:
-        bindings_fn = getattr(type(factor), "_slot_execution_bindings", None)
+        bindings_fn = getattr(factor, "_slot_execution_bindings", None)
         bindings = bindings_fn() if (factor_base_cls is None and callable(bindings_fn)) else ()
         base_cls = factor_base_cls or (bindings[0] if isinstance(bindings, tuple) and bindings and isinstance(bindings[0], type) else None)
         base_calc, base_vals = (getattr(base_cls, "calculate_factor", None), getattr(base_cls, "get_factor_values", None)) if base_cls is not None else (None, None)

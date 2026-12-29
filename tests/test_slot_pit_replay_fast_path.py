@@ -1736,3 +1736,37 @@ def test_nere3568_leaf_slim_boundaries_and_reexport_parity() -> None:
     assert slot_execution_mode.supports_pit_replay_fallback(norm_obj) is True
     assert slot_execution_mode.supports_pit_replay_fallback(SimpleNamespace(_frequency_route=route_5m)) is True
 
+
+@pytest.mark.parametrize("binding_kind", ["instance", "classmethod", "staticmethod"])
+def test_daily_gate_accepts_instance_slot_execution_bindings(binding_kind: str) -> None:
+    """NERE-3568 R1 P1-1: supports_pit_replay_fallback works with instance/class/static _slot_execution_bindings."""
+    from types import SimpleNamespace
+    from backtest_and_analysis.analysis_runner.daily_evaluation import _run_causal_gate_for_factor
+
+    if binding_kind == "instance":
+        class BoundFactor(FactorBase):
+            def _slot_execution_bindings(self):
+                return super()._slot_execution_bindings()
+            def calculate_factor(self, data):
+                return data
+    elif binding_kind == "classmethod":
+        class BoundFactor(FactorBase):
+            @classmethod
+            def _slot_execution_bindings(cls):
+                return super()._slot_execution_bindings()
+            def calculate_factor(self, data):
+                return data
+    else:
+        class BoundFactor(FactorBase):
+            @staticmethod
+            def _slot_execution_bindings():
+                return FactorBase._slot_execution_bindings()
+            def calculate_factor(self, data):
+                return data
+
+    factor = BoundFactor.__new__(BoundFactor)
+    factor._frequency_route = SimpleNamespace(bar_grid=True)
+    factor.slot_execution_mode = "pit_replay"
+    assert factor._slot_execution_bindings()[0] is FactorBase
+    assert _run_causal_gate_for_factor(factor, {}) is None
+
