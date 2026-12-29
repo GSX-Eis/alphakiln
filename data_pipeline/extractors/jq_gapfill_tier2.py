@@ -23,6 +23,11 @@ BILLBOARD_DATASET = "flow.event_billboard_daily"
 NORTHBOUND_LINK_IDS: Tuple[int, ...] = (310001, 310002)
 NORTHBOUND_QUARTERLY_CUTOFF = date(2024, 8, 17)
 NORTHBOUND_DISCLOSURE_OPEN_DAY_OFFSET = 5
+# Official SSE/SZSE/HKEX northbound closures erroneously marked open (312001) in upstream Oct 2024 calendar.
+NORTHBOUND_KNOWN_CLOSED_DATES: FrozenSet[date] = frozenset({
+    date(2024, 10, 1), date(2024, 10, 2), date(2024, 10, 3), date(2024, 10, 4),
+    date(2024, 10, 5), date(2024, 10, 6), date(2024, 10, 7), date(2024, 10, 11),
+})
 LINK_CALENDAR_OPEN_TYPE_IDS: FrozenSet[int] = frozenset({312001, 312004, 312005})
 LINK_CALENDAR_CLOSED_TYPE_IDS: FrozenSet[int] = frozenset({312002, 312003})
 DEFAULT_ORM_PAGE_SIZE = 5000
@@ -332,11 +337,22 @@ def normalize_northbound_holdings(
     if raw_df is None or len(raw_df) == 0:
         return pd.DataFrame(columns=cols), meta
     by_link, shared_days = _parse_open_link_days(calendar_df) if calendar_df is not None else ({}, None)
-    if a_share_open_days is not None:
-        a_share_set: Set[date] = {d for d in (_parse_date(v) for v in a_share_open_days) if d is not None}
-        if shared_days is not None:
-            shared_days = [d for d in shared_days if d in a_share_set]
-        by_link = {lid: [d for d in days if d in a_share_set] for lid, days in by_link.items()}
+    a_share_set: Optional[Set[date]] = (
+        {d for d in (_parse_date(v) for v in a_share_open_days) if d is not None}
+        if a_share_open_days is not None else None
+    )
+    if shared_days is not None:
+        shared_days = [
+            d for d in shared_days
+            if d not in NORTHBOUND_KNOWN_CLOSED_DATES and (a_share_set is None or d in a_share_set)
+        ]
+    by_link = {
+        lid: [
+            d for d in days
+            if d not in NORTHBOUND_KNOWN_CLOSED_DATES and (a_share_set is None or d in a_share_set)
+        ]
+        for lid, days in by_link.items()
+    }
     work = raw_df.sort_values("id", kind="mergesort") if "id" in raw_df.columns else raw_df
     deduped: Dict[Tuple[str, date], Dict[str, Any]] = {}
     for row in work.to_dict("records"):
