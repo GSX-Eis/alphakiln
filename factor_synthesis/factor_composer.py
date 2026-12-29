@@ -53,6 +53,30 @@ def _labels_available(available_at, cutoff):
     return values.notna() & (values <= cutoff)
 
 
+def _validate_pca_variance_threshold(value: Any) -> float:
+    """Validate that pca_variance_threshold is a finite scalar in (0, 1]."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError("pca_variance_threshold must be a finite number in (0, 1]")
+    threshold = float(value)
+    if not np.isfinite(threshold) or not (0.0 < threshold <= 1.0):
+        raise ValueError("pca_variance_threshold must be a finite number in (0, 1]")
+    return threshold
+
+
+def _validate_pca_variance(pca_model: PCA) -> np.ndarray:
+    """Ensure fitted PCA has finite explained variance ratios and positive total variance."""
+    ratios = np.asarray(pca_model.explained_variance_ratio_, dtype=float)
+    variances = np.asarray(pca_model.explained_variance_, dtype=float)
+    if (
+        ratios.size == 0
+        or not np.isfinite(ratios).all()
+        or not np.isfinite(variances).all()
+        or float(np.sum(variances)) <= 0.0
+    ):
+        raise ValueError("PCA input has zero or non-finite variance")
+    return ratios
+
+
 @dataclass
 class SynthesisConfig:
     """Configuration class for factor synthesis parameters"""
@@ -108,6 +132,7 @@ class SynthesisConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        self.pca_variance_threshold = _validate_pca_variance_threshold(self.pca_variance_threshold)
         if self.performance_metrics is None:
             self.performance_metrics = ["mse", "r2", "ic", "ir"]
 
@@ -214,6 +239,7 @@ class FactorComposer:
             self.model = Ridge(alpha=alphas[0])
         
         elif self.config.method == "pca":
+            _validate_pca_variance_threshold(self.config.pca_variance_threshold)
             if self.config.pca_n_components is None:
                 # Auto-determine components based on variance threshold
                 self.model = PCA(random_state=42)
@@ -286,6 +312,8 @@ class FactorComposer:
         reserved = {"date", "stock", "target_return"}.intersection(input_factor_names)
         if reserved:
             raise ValueError(f"reserved factor names: {sorted(reserved)}")
+        if self.config.method == "pca":
+            _validate_pca_variance_threshold(self.config.pca_variance_threshold)
 
         if composite_factor_name is None:
             method_suffix = self.config.method.upper()
@@ -585,16 +613,25 @@ class FactorComposer:
         prev_feature_names=None,
     ):
         """Fit candidates; install the model/scaler pair only after full success."""
+        pca_threshold = (
+            _validate_pca_variance_threshold(self.config.pca_variance_threshold)
+            if self.config.method == "pca"
+            else None
+        )
         try:
             model = clone(self.model)
             scaler = clone(self.scaler) if self.scaler is not None else None
             if self.config.method == "pca":
                 X = scaler.fit_transform(X_train) if scaler is not None else X_train
                 if self.config.pca_n_components is None:
-                    model = PCA(random_state=42).fit(X)
-                    n = int(np.argmax(np.cumsum(model.explained_variance_ratio_) >= self.config.pca_variance_threshold)) + 1
+                    full_model = PCA(random_state=42).fit(X)
+                    ratios = _validate_pca_variance(full_model)
+                    cumvar = np.cumsum(ratios)
+                    hits = np.flatnonzero(cumvar >= pca_threshold)
+                    n = int(hits[0]) + 1 if hits.size else len(cumvar)
                     model = PCA(n_components=n, random_state=42)
                 model.fit(X)
+                _validate_pca_variance(model)
                 prior_components = (
                     getattr(self.model, "components_", None)
                     if prev_components is _UNSET
