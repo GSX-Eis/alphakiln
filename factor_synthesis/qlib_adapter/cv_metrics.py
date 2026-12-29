@@ -194,21 +194,29 @@ class CVMetricEvaluator:
             df: DataFrame with columns ["y_pred", "y_true", "date"]
             
         Returns:
-            float: Mean daily top-K return
+            float: Mean daily top-K return, or -inf when no valid trading days exist
         """
         if self.weight_mode == "score_weighted":
             # Score weighting: weight proportional to excess score over threshold
-            threshold = df.groupby("date")["y_pred"].transform(
+            threshold = df.groupby("date", observed=True)["y_pred"].transform(
                 lambda x: x.quantile(1 - self.top_pct)
             )
             excess = (df["y_pred"] - threshold).clip(lower=0)
-            total_excess = excess.groupby(df["date"]).transform("sum")
-            
-            # Avoid division by zero
-            weights = np.where(total_excess > 1e-8, excess / total_excess, 0.0)
-            
-            # Weighted return per day
-            daily_means = (df["y_true"] * weights).groupby(df["date"]).sum()
+            total_excess = excess.groupby(df["date"], observed=True).transform("sum")
+            valid_mask = total_excess > 1e-8
+
+            if not bool(valid_mask.any()):
+                return float("-inf")
+
+            valid_df = df[valid_mask]
+            weights = excess[valid_mask] / total_excess[valid_mask]
+
+            # Weighted return per valid day (skip constant/zero-weight prediction days)
+            daily_means = (
+                (valid_df["y_true"] * weights)
+                .groupby(valid_df["date"], observed=True)
+                .sum()
+            )
         else:
             # Fixed top-K (equal weight)
             rank_mask = df.groupby("date")["y_pred"].rank(
@@ -253,21 +261,30 @@ class CVMetricEvaluator:
     def _compute_long_short_daily_diff(self, df: pd.DataFrame) -> Optional[pd.Series]:
         """
         Compute daily long-short returns based on top-K and bottom-K ranking.
+
+        When a trading day has fewer than ``2 * top_k`` valid assets, shrinks
+        the effective leg width to ``min(top_k, n // 2)`` so long and short legs
+        never overlap. Days with fewer than 2 valid assets (or ``top_k < 1``)
+        are skipped.
         """
-        pred_ranks = df.groupby("date")["y_pred"].rank(method="first", ascending=False)
-        counts = df.groupby("date")["y_pred"].transform("count")
-        
-        long_mask = pred_ranks <= self.top_k
-        short_mask = pred_ranks > (counts - self.top_k)
-        
-        long_rets = df[long_mask].groupby("date")["y_true"].mean()
-        short_rets = df[short_mask].groupby("date")["y_true"].mean()
-        
+        pred_ranks = df.groupby("date", observed=True)["y_pred"].rank(
+            method="first", ascending=False
+        )
+        counts = df.groupby("date", observed=True)["y_pred"].transform("count")
+        k_eff = np.minimum(self.top_k, counts // 2)
+        valid_day = k_eff >= 1
+
+        long_mask = valid_day & (pred_ranks <= k_eff)
+        short_mask = valid_day & (pred_ranks > (counts - k_eff))
+
+        long_rets = df[long_mask].groupby("date", observed=True)["y_true"].mean()
+        short_rets = df[short_mask].groupby("date", observed=True)["y_true"].mean()
+
         combined = pd.concat([long_rets, short_rets], axis=1, keys=["long", "short"])
         combined = combined.dropna()
         if combined.empty:
             return None
-        
+
         return combined["long"] - combined["short"]
     
     def _compute_sharpe(self, df: pd.DataFrame) -> float:
