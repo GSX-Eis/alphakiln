@@ -28,6 +28,7 @@ from utils.trading_calendar import TradingCalendar, load_trading_calendar
 
 SCHEMA_VERSION = "algorithm_parent_factor_screen.v1"
 EVIDENCE_VERSION = "algorithm_parent_factor_screen_evidence.v1"
+_COLLINEARITY_TOL = 1e-12
 
 
 class ParentFactorScreenError(RuntimeError):
@@ -58,6 +59,14 @@ def _newey_west_tstat(values: Sequence[float], *, lag: int) -> float:
 def _partial_rank_ic(frame: pd.DataFrame, *, min_stocks: int) -> pd.DataFrame:
     """Daily partial Spearman(candidate, return | exact-parent score)."""
     keys = ["factor_id", "date"]
+    output_columns = [
+        "factor_id",
+        "date",
+        "stock_count",
+        "raw_rank_ic",
+        "residual_rank_ic",
+        "is_spanned",
+    ]
     required = {
         "factor_id",
         "date",
@@ -67,9 +76,7 @@ def _partial_rank_ic(frame: pd.DataFrame, *, min_stocks: int) -> pd.DataFrame:
         "forward_return",
     }
     if not required.issubset(frame.columns):
-        return pd.DataFrame(
-            columns=["factor_id", "date", "stock_count", "raw_rank_ic", "residual_rank_ic"]
-        )
+        return pd.DataFrame(columns=output_columns)
     work = frame.dropna(
         subset=["factor_value", "parent_score", "forward_return"]
     ).copy()
@@ -77,9 +84,7 @@ def _partial_rank_ic(frame: pd.DataFrame, *, min_stocks: int) -> pd.DataFrame:
         work.groupby(keys)["stock_code"].transform("size") >= max(3, min_stocks)
     ]
     if work.empty:
-        return pd.DataFrame(
-            columns=["factor_id", "date", "stock_count", "raw_rank_ic", "residual_rank_ic"]
-        )
+        return pd.DataFrame(columns=output_columns)
 
     grouped = work.groupby(keys, sort=True)
     centered: dict[str, pd.Series] = {}
@@ -98,20 +103,50 @@ def _partial_rank_ic(frame: pd.DataFrame, *, min_stocks: int) -> pd.DataFrame:
     products["py"] = p * y
     products["stock_count"] = 1
     sums = products.groupby(keys, sort=True).sum().reset_index()
-    sums["raw_rank_ic"] = sums["xy"] / np.sqrt(sums["xx"] * sums["yy"])
-    r_xp = sums["xp"] / np.sqrt(sums["xx"] * sums["pp"])
-    r_py = sums["py"] / np.sqrt(sums["pp"] * sums["yy"])
-    denominator = np.sqrt((1.0 - r_xp**2).clip(lower=0.0) * (1.0 - r_py**2).clip(lower=0.0))
-    numerator = sums["raw_rank_ic"] - r_xp * r_py
-    sums["residual_rank_ic"] = np.divide(
-        numerator,
-        denominator,
-        out=np.zeros(len(sums), dtype=float),
-        where=denominator > 1e-12,
+
+    xx = sums["xx"].to_numpy(dtype=float)
+    pp = sums["pp"].to_numpy(dtype=float)
+    yy = sums["yy"].to_numpy(dtype=float)
+    xy = sums["xy"].to_numpy(dtype=float)
+    xp = sums["xp"].to_numpy(dtype=float)
+    py = sums["py"].to_numpy(dtype=float)
+
+    n = len(sums)
+    raw_denom = np.sqrt(xx * yy)
+    raw_rank_ic = np.divide(xy, raw_denom, out=np.full(n, np.nan, dtype=float), where=raw_denom > 0.0)
+    xp_denom = np.sqrt(xx * pp)
+    r_xp = np.divide(xp, xp_denom, out=np.full(n, np.nan, dtype=float), where=xp_denom > 0.0)
+    py_denom = np.sqrt(pp * yy)
+    r_py = np.divide(py, py_denom, out=np.full(n, np.nan, dtype=float), where=py_denom > 0.0)
+
+    valid_var = (xx > 0.0) & (pp > 0.0) & (yy > 0.0)
+    one_minus_rxp2 = np.clip(1.0 - r_xp**2, 0.0, None)
+    one_minus_rpy2 = np.clip(1.0 - r_py**2, 0.0, None)
+    denominator = np.sqrt(one_minus_rxp2 * one_minus_rpy2)
+    numerator = raw_rank_ic - r_xp * r_py
+
+    # Distinguish exact candidate-parent spanning (residual IC == 0.0) from
+    # mathematically undefined cross-sections (constant inputs or |r_py| == 1).
+    normal_mask = (
+        valid_var
+        & (one_minus_rxp2 > _COLLINEARITY_TOL)
+        & (one_minus_rpy2 > _COLLINEARITY_TOL)
+        & (denominator > _COLLINEARITY_TOL)
     )
-    return sums[["factor_id", "date", "stock_count", "raw_rank_ic", "residual_rank_ic"]].replace(
-        [np.inf, -np.inf], np.nan
+    spanned_mask = (
+        valid_var
+        & (one_minus_rpy2 > _COLLINEARITY_TOL)
+        & (one_minus_rxp2 <= _COLLINEARITY_TOL)
     )
+
+    residual_rank_ic = np.full(n, np.nan, dtype=float)
+    np.divide(numerator, denominator, out=residual_rank_ic, where=normal_mask)
+    residual_rank_ic = np.where(spanned_mask, 0.0, residual_rank_ic)
+
+    sums["raw_rank_ic"] = np.where(np.isfinite(raw_rank_ic), raw_rank_ic, np.nan)
+    sums["residual_rank_ic"] = np.where(np.isfinite(residual_rank_ic), residual_rank_ic, np.nan)
+    sums["is_spanned"] = spanned_mask
+    return sums[output_columns]
 
 
 def summarize_screen_frame(
@@ -185,6 +220,7 @@ def summarize_screen_frame(
                 ),
                 "positive_year_ratio": float(positive_year_ratio),
                 "valid_dates": int(len(sample)),
+                "spanned_dates": int(sample["is_spanned"].sum()),
                 "valid_years": int(len(annual)),
                 "mean_stock_count": float(sample["stock_count"].mean()),
                 "annual": annual,
