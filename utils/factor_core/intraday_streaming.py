@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import replace
 import hashlib
-from numbers import Integral
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -15,8 +15,13 @@ from utils.contracts.factor_contract import effective_factor_contract, explicit_
 from utils.data_revision import capture_factor_inputs, frame_digest
 from utils.market_db.identity import slot_market_db_identity
 from utils.pit_replay import resolve_warmup_sessions
+from utils.slots.intraday_clock import (
+    DEFAULT_INTRADAY_CHUNK_SESSIONS,
+    IntradaySessionSchedule,
+    iter_lazy_intraday_session_chunks,
+    resolve_intraday_chunk_sessions,
+)
 
-DEFAULT_INTRADAY_CHUNK_SESSIONS = 20
 INTRADAY_STREAMING_MODES: tuple[str, ...] = ("two_stage", "overlap_window")
 _PROOF_KEYS = frozenset({"mode", "chunk_sessions", "overlap_sessions"})
 _BAR_KEYS, _SESSION_KEYS, _AVAILABLE = ["timestamp_utc", "instrument_id"], ["session_id", "instrument_id"], "signal_available_at"
@@ -39,13 +44,6 @@ def factor_supports_two_stage_intraday(factor: Any) -> bool:
 
 def is_protocol_only_two_stage_intraday(factor: Any, factor_base_cls: type) -> bool:
     return is_intraday_to_daily_bar_slot(factor) and factor_supports_two_stage_intraday(factor) and isinstance(factor, factor_base_cls) and type(factor).calculate_factor is factor_base_cls.calculate_factor
-
-def resolve_intraday_chunk_sessions(factor: Any) -> int:
-    raw = next((v for a in ("intraday_chunk_sessions", "chunk_sessions", "CHUNK_SESSIONS") if (v := getattr(factor, a, None)) is not None), None)
-    if raw is None: return DEFAULT_INTRADAY_CHUNK_SESSIONS
-    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, Integral) or int(raw) <= 0:
-        raise ValueError(f"chunk_sessions must be an integer >= 1, got {raw!r}")
-    return int(raw)
 
 def resolve_overlap_sessions(factor: Any) -> int | None:
     if explicit_pit_window(factor) is not None: return None
@@ -133,13 +131,19 @@ def normalize_stage2_daily_output(raw_out: Any, daily_keys: pd.DataFrame) -> pd.
     else: raise ValueError("calculate_daily_from_reduced must return bar long, session long, or wide DatetimeIndex DataFrame")
     return _align_bar_values(values, expected)
 
-def iter_session_chunks(effective_clock: pd.DataFrame, chunk_sessions: int, *, overlap_sessions: int = 0) -> Iterator[tuple[list[str], pd.DataFrame]]:
+def iter_session_chunks(effective_clock: pd.DataFrame | IntradaySessionSchedule, chunk_sessions: int, *, overlap_sessions: int = 0) -> Iterator[tuple[list[str], pd.DataFrame]]:
+    if isinstance(effective_clock, IntradaySessionSchedule):
+        yield from iter_lazy_intraday_session_chunks(None, effective_clock, chunk_sessions, overlap_sessions=overlap_sessions)
+        return
     if effective_clock.empty: return
-    sessions, sess_series = sorted(effective_clock["session_id"].astype(str).unique()), effective_clock["session_id"].astype(str)
+    sess_series = effective_clock["session_id"].astype(str)
+    pos_by_sess = effective_clock.groupby(sess_series, sort=False).indices
+    sessions = sorted(pos_by_sess)
     for start in range(0, len(sessions), chunk_sessions):
         end = min(len(sessions), start + chunk_sessions)
-        read_set = set(sessions[max(0, start - overlap_sessions) if overlap_sessions > 0 else start : end])
-        yield sessions[start:end], effective_clock.loc[sess_series.isin(read_set)].sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+        read_list = sessions[max(0, start - overlap_sessions) if overlap_sessions > 0 else start : end]
+        idx = np.concatenate([pos_by_sess[s] for s in read_list])
+        yield sessions[start:end], effective_clock.iloc[idx].sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
 
 def reduce_stage1_bar_grid(factor: Any, bar_grid: pd.DataFrame, *, pool_mask_fn: Callable | None = None, per_session: bool = True) -> pd.DataFrame:
     if bar_grid.empty: return daily_keys_from_bar_grid(bar_grid)
@@ -213,13 +217,48 @@ def _run_window_stream(self, windows: Iterable[tuple[pd.DataFrame, pd.Timestamp,
     if remember: remember_market_bars(self, c_bars_all, c_grid_all, merged_cals)
     return c_grid_all, (input_hash.hexdigest() if input_hash is not None else None), count
 
-def _chunk_windows(clock: pd.DataFrame, targets: pd.DataFrame, chunk_sessions: int, overlap_sessions: int) -> Iterator[tuple[pd.DataFrame, pd.Timestamp, pd.DataFrame, set[str] | None]]:
-    eff = clock.loc[clock[_AVAILABLE].le(targets[_AVAILABLE].max())].sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
-    t_sess = targets["session_id"].astype(str) if "session_id" in targets.columns else None
+def _slice_chunk_targets(targets: pd.DataFrame, t_pos_by_sess: Mapping[str, np.ndarray] | None, t_sessions: list[str], c_clk: pd.DataFrame) -> pd.DataFrame:
+    if t_pos_by_sess is not None:
+        idx_parts = [t_pos_by_sess[s] for s in t_sessions if s in t_pos_by_sess]
+        if not idx_parts:
+            return targets.iloc[:0]
+        idx = idx_parts[0] if len(idx_parts) == 1 else np.sort(np.concatenate(idx_parts))
+        return targets.iloc[idx]
+    t_set = set(t_sessions)
+    return targets.merge(c_clk.loc[c_clk["session_id"].astype(str).isin(t_set), _BAR_KEYS], on=_BAR_KEYS, how="inner")
+
+
+def _chunk_windows(clock: pd.DataFrame | IntradaySessionSchedule, targets: pd.DataFrame, chunk_sessions: int, overlap_sessions: int) -> Iterator[tuple[pd.DataFrame, pd.Timestamp, pd.DataFrame, set[str] | None]]:
+    if targets.empty:
+        return
+    max_cutoff = pd.Timestamp(targets[_AVAILABLE].max())
+    t_pos_by_sess = targets.groupby(targets["session_id"].astype(str), sort=False).indices if "session_id" in targets.columns else None
+    if isinstance(clock, IntradaySessionSchedule):
+        if not clock.sessions or pd.isna(max_cutoff):
+            return
+        eff_sessions = [
+            s for s in clock.sessions
+            if (m_av := clock.session_min_available_at.get(s)) is not None and pd.notna(m_av) and m_av <= max_cutoff
+        ]
+        if not eff_sessions:
+            return
+        needs_row_filter = clock.has_nat_available_at or any(
+            (av := clock.session_available_at.get(s)) is None or pd.isna(av) or av > max_cutoff
+            for s in eff_sessions
+        )
+        chunk_src = clock if len(eff_sessions) == len(clock.sessions) else replace(clock, sessions=tuple(eff_sessions))
+        for t_sessions, c_clk in iter_session_chunks(chunk_src, chunk_sessions, overlap_sessions=overlap_sessions):
+            if needs_row_filter:
+                c_clk = c_clk.loc[c_clk[_AVAILABLE].le(max_cutoff)]
+            if c_clk.empty:
+                continue
+            c_targets = _slice_chunk_targets(targets, t_pos_by_sess, t_sessions, c_clk)
+            yield c_clk, c_clk[_AVAILABLE].max(), c_targets, (set(t_sessions) if overlap_sessions > 0 else None)
+        return
+    eff = clock.loc[clock[_AVAILABLE].le(max_cutoff)].sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
     for t_sessions, c_clk in iter_session_chunks(eff, chunk_sessions, overlap_sessions=overlap_sessions):
-        t_set = set(t_sessions)
-        c_targets = targets.loc[t_sess.isin(t_set)] if t_sess is not None else targets.merge(c_clk.loc[c_clk["session_id"].astype(str).isin(t_set), _BAR_KEYS], on=_BAR_KEYS, how="inner")
-        yield c_clk, c_clk[_AVAILABLE].max(), c_targets, (t_set if overlap_sessions > 0 else None)
+        c_targets = _slice_chunk_targets(targets, t_pos_by_sess, t_sessions, c_clk)
+        yield c_clk, c_clk[_AVAILABLE].max(), c_targets, (set(t_sessions) if overlap_sessions > 0 else None)
 
 def _finalize_stream(self, targets: pd.DataFrame, values: pd.DataFrame | None, *, declared: Any, meta: dict[str, Any], input_sha256: str | None = None, remember: bool = False, remember_market_bars: Callable | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
     if values is None:
@@ -231,17 +270,17 @@ def _finalize_stream(self, targets: pd.DataFrame, values: pd.DataFrame | None, *
     res.attrs["factor_input_fingerprint"] = {"declared_params": declared, **meta, **({"factor_input_sha256": input_sha256} if input_sha256 is not None else {})}
     return res, meta
 
-def run_intraday_two_stage_bar_slot(self, clock: pd.DataFrame, targets: pd.DataFrame, *, read_slot_bars: Callable, remember_market_bars: Callable, pool_mask_fn: Callable, remember: bool) -> tuple[pd.DataFrame, dict[str, Any]]:
+def run_intraday_two_stage_bar_slot(self, clock: pd.DataFrame | IntradaySessionSchedule, targets: pd.DataFrame, *, read_slot_bars: Callable, remember_market_bars: Callable, pool_mask_fn: Callable, remember: bool) -> tuple[pd.DataFrame, dict[str, Any]]:
     chunk_sessions, declared, pfn = resolve_intraday_chunk_sessions(self), capture_factor_inputs(self), (pool_mask_fn if self.use_dynamic_pool else None)
     base_meta = {"intraday_streaming_mode": "two_stage", "chunk_sessions": chunk_sessions}
     if targets.empty: return _finalize_stream(self, targets, None, declared=declared, meta=base_meta, remember=remember, remember_market_bars=remember_market_bars)
     daily_parts: list[pd.DataFrame] = []
     _, sha, n_chunks = _run_window_stream(self, _chunk_windows(clock, targets, chunk_sessions, 0), read_slot_bars=read_slot_bars, remember_market_bars=remember_market_bars, remember=remember, on_window=lambda cg, _ct: daily_parts.append(reduce_stage1_bar_grid(self, cg, pool_mask_fn=pfn, per_session=True)))
-    daily_panel = pd.concat(daily_parts, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True) if daily_parts else daily_keys_from_bar_grid(clock.iloc[:0].assign(observed=pd.Series(dtype=bool)))
+    daily_panel = pd.concat(daily_parts, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True) if daily_parts else daily_keys_from_bar_grid(pd.DataFrame())
     daily_panel.attrs = {}; self.last_raw_data = daily_panel
     return _finalize_stream(self, targets, eval_stage2_daily_panel(self, daily_panel, pool_mask_fn=pfn), declared=declared, meta={**base_meta, "chunk_count": n_chunks}, input_sha256=sha)
 
-def run_intraday_overlap_bar_slot(self, clock: pd.DataFrame, targets: pd.DataFrame, *, read_slot_bars: Callable, remember_market_bars: Callable, pool_mask_fn: Callable, remember: bool) -> tuple[pd.DataFrame, dict[str, Any]]:
+def run_intraday_overlap_bar_slot(self, clock: pd.DataFrame | IntradaySessionSchedule, targets: pd.DataFrame, *, read_slot_bars: Callable, remember_market_bars: Callable, pool_mask_fn: Callable, remember: bool) -> tuple[pd.DataFrame, dict[str, Any]]:
     chunk_sessions, overlap_sessions, declared = resolve_intraday_chunk_sessions(self), resolve_overlap_sessions(self), capture_factor_inputs(self)
     if overlap_sessions is None: raise ValueError("overlap_window streaming requires declared finite warmup_sessions or lookback_sessions")
     base_meta = {"intraday_streaming_mode": "overlap_window", "chunk_sessions": chunk_sessions, "overlap_sessions": overlap_sessions}

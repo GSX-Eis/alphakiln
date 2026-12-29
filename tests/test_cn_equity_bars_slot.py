@@ -4158,3 +4158,556 @@ def test_nere3562_r1_stage2_empty_result_matches_halted_daily_grid(native_5min_1
         })
         aligned = normalize_stage2_daily_output(pd.DataFrame(), daily_keys)
         assert len(aligned) == 2 and aligned["factor_value"].isna().all()
+
+
+@pytest.mark.parametrize("streaming_mode", ["two_stage", "overlap_window"])
+def test_nere3564_c1_zero_eager_slot_clock_and_bounded_chunk_rows(
+    native_5min_16d_db: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch, streaming_mode: str,
+) -> None:
+    """NERE-3564 C1: lazy intraday schedule never calls _slot_clock and bounds chunk_clock rows."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.factor_core import bar_bridge
+
+    base_db, days = native_5min_16d_db
+    win_days, insts = days[:9], ["000001.XSHE", "000002.XSHE"]
+    chunk_sessions = 3
+    overlap_sessions = 0 if streaming_mode == "two_stage" else 2
+    cls = (
+        _make_two_stage_5min_factor(chunk_sessions=chunk_sessions, window_days=2)
+        if streaming_mode == "two_stage"
+        else _make_overlap_5min_factor(chunk_sessions=chunk_sessions, window_days=2, warmup_sessions=overlap_sessions)
+    )
+
+    def _forbid_eager_clock(*_a, **_kw):
+        raise AssertionError("eager slot_clock must not be called")
+
+    seen_chunk_rows: list[int] = []
+    orig_read = bar_bridge._read_slot_bars
+
+    def _track_read(self_obj, **kwargs):
+        exp = kwargs.get("expected")
+        if exp is not None:
+            seen_chunk_rows.append(len(exp))
+        return orig_read(self_obj, **kwargs)
+
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        fac = cls(
+            None, f"c1_lazy_{streaming_mode}", win_days[0], win_days[-1],
+            stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        )
+        if streaming_mode == "two_stage":
+            monkeypatch.setattr(fac, "_slot_clock", _forbid_eager_clock)
+        gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        assert gate.ok and gate.causal_passed is True
+        if streaming_mode == "overlap_window":
+            monkeypatch.setattr(fac, "_slot_clock", _forbid_eager_clock)
+        monkeypatch.setattr(bar_bridge, "_read_slot_bars", _track_read)
+        out = fac.get_factor_values(force_recalculate=True)
+
+    max_allowed_rows = (chunk_sessions + overlap_sessions) * len(insts) * 48
+    assert seen_chunk_rows and max(seen_chunk_rows) <= max_allowed_rows
+    assert len(fac.market_bar_grid) == len(insts) * len(win_days)
+    assert fac.last_performance_metrics["intraday_streaming_mode"] == streaming_mode
+    assert fac.last_performance_metrics["chunk_sessions"] == chunk_sessions
+    assert fac.last_performance_metrics["chunk_count"] == 3
+    fp = out.attrs["factor_input_fingerprint"]
+    assert fp["intraday_streaming_mode"] == streaming_mode
+    assert isinstance(fp.get("factor_input_sha256"), str) and len(fp["factor_input_sha256"]) == 64
+
+
+def test_nere3564_c2a_lazy_clock_equivalence_heterogeneous_and_rth() -> None:
+    """NERE-3564 C2-a (I2): lazy chunk clock matches slot_clock() 100% across heterogeneous/RTH/custom calendars."""
+    from types import SimpleNamespace
+    from utils.factor_core import slot_replay
+    from utils.session_calendar import SessionCalendar
+    from utils.slots.intraday_clock import build_intraday_session_schedule, iter_lazy_intraday_session_chunks
+    from utils.time_axis.frequency import Frequency
+
+    cal_a = SessionCalendar(
+        "custom_a", "2026-01-05", "2026-01-09",
+        custom_sessions={
+            "timezone": "Asia/Shanghai",
+            "dates": ["2026-01-05", "2026-01-06", "2026-01-08", "2026-01-09"],
+            "segments": [{"open": "09:30", "close": "11:30"}, {"open": "13:00", "close": "15:00"}],
+        },
+    )
+    cal_b_base = SessionCalendar(
+        "custom_b", "2026-01-05", "2026-01-09",
+        custom_sessions={
+            "timezone": "Asia/Shanghai",
+            "dates": ["2026-01-05", "2026-01-07", "2026-01-08"],
+            "segments": [{"open": "09:30", "close": "10:15"}],
+        },
+    )
+
+    class _CustomAvailCal:
+        def __init__(self, base: SessionCalendar) -> None:
+            self._base = base
+
+        @property
+        def calendar_hash(self) -> str:
+            return f"{self._base.calendar_hash}_shift"
+
+        def sessions(self, start=None, end=None):
+            return self._base.sessions(start, end)
+
+        def session_at(self, ts_utc, view="ETH", *, frequency=None):
+            return self._base.session_at(ts_utc, view, frequency=frequency)
+
+        def bar_grid(self, frequency, start=None, end=None, *, view="ETH", bucket_strategy=None):
+            g = self._base.bar_grid(frequency, start, end, view=view, bucket_strategy=bucket_strategy)
+            return g.assign(signal_available_at=g["timestamp_utc"] + pd.Timedelta(minutes=10))
+
+    cal_b = _CustomAvailCal(cal_b_base)
+
+    class _HeteroCal:
+        calendar_hash = cal_a.calendar_hash
+
+        def for_instrument(self, rec: dict):
+            return cal_b if rec["instrument_id"] == "INST_B" else cal_a
+
+    class _MetaUniverse:
+        def instrument_metadata(self, stocks):
+            return pd.DataFrame([{"instrument_id": s} for s in stocks])
+
+    freq_5m = Frequency.parse("5min")
+    fake_factor = SimpleNamespace(
+        slot=SimpleNamespace(calendar=_HeteroCal(), universe=_MetaUniverse(), bar_feed=SimpleNamespace(bucket_strategy=None)),
+        _frequency_route=SimpleNamespace(frequency=freq_5m, bar_grid=True),
+        session_view="ETH",
+        start_date="2026-01-05",
+        end_date="2026-01-09",
+        all_stocks=["INST_B", "INST_A"],
+    )
+    strat_fn = lambda _f, _freq, inst: "session_clock" if inst == "INST_B" else "segment_anchored"
+    eager_clock = slot_replay.slot_clock(fake_factor, strat_fn).reset_index(drop=True)
+    sched = build_intraday_session_schedule(fake_factor, strat_fn)
+    chunks = [c for _, c in iter_lazy_intraday_session_chunks(fake_factor, sched, chunk_sessions=2)]
+    assembled = pd.concat(chunks, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"]).reset_index(drop=True)
+    cols = ["timestamp_utc", "session_id", "signal_available_at", "instrument_id"]
+    pd.testing.assert_frame_equal(assembled[cols], eager_clock[cols])
+
+    eager_daily = (
+        eager_clock.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+        .groupby(["instrument_id", "session_id"], sort=False, as_index=False)
+        .last()
+        .sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+        .reset_index(drop=True)
+    )
+    pd.testing.assert_frame_equal(sched.daily_targets[cols], eager_daily[cols])
+
+    rth_cal = SessionCalendar("CME Globex Equity", "2026-01-16", "2026-01-20", rth_reference_calendar="NYSE")
+    rth_factor = SimpleNamespace(
+        slot=SimpleNamespace(calendar=rth_cal, universe=SimpleNamespace(), bar_feed=SimpleNamespace(bucket_strategy="segment_anchored")),
+        _frequency_route=SimpleNamespace(frequency=Frequency.parse("1h"), bar_grid=True),
+        session_view="RTH",
+        start_date="2026-01-16",
+        end_date="2026-01-20",
+        all_stocks=["ES"],
+    )
+    rth_eager = slot_replay.slot_clock(rth_factor, lambda *_: "segment_anchored").reset_index(drop=True)
+    rth_sched = build_intraday_session_schedule(rth_factor, lambda *_: "segment_anchored")
+    rth_assembled = pd.concat(
+        [c for _, c in iter_lazy_intraday_session_chunks(rth_factor, rth_sched, chunk_sessions=1)],
+        ignore_index=True,
+    ).sort_values(["instrument_id", "timestamp_utc"]).reset_index(drop=True)
+    pd.testing.assert_frame_equal(rth_assembled[cols], rth_eager[cols])
+    assert "2026-01-19" not in set(rth_sched.sessions)
+
+
+@pytest.mark.parametrize("streaming_mode", ["two_stage", "overlap_window"])
+def test_nere3564_c2b_lazy_vs_eager_streaming_zero_diff(
+    native_5min_16d_db: tuple[Path, list[str]], streaming_mode: str,
+) -> None:
+    """NERE-3564 C2-b (I2): lazy schedule streaming matches eager slot_clock streaming with 0 mask diff and max_abs_diff == 0.0."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.contracts.factor_bridge import incomplete_bar_keys, mask_incomplete_bars, session_daily_frame
+    from utils.factor_core import bar_bridge, intraday_streaming
+
+    base_db, days = native_5min_16d_db
+    win_days, insts = days[:9], ["000001.XSHE", "000002.XSHE"]
+    cls, runner = (
+        (_make_two_stage_5min_factor(chunk_sessions=3, window_days=3), intraday_streaming.run_intraday_two_stage_bar_slot)
+        if streaming_mode == "two_stage"
+        else (_make_overlap_5min_factor(chunk_sessions=3, window_days=3, warmup_sessions=3), intraday_streaming.run_intraday_overlap_bar_slot)
+    )
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        fac = cls(None, f"c2_eq_{streaming_mode}", win_days[0], win_days[-1], stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+        assert verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False).ok
+        lazy_panel = fac.get_factor_values(force_recalculate=True)
+        lazy_sha = lazy_panel.attrs["factor_input_fingerprint"]["factor_input_sha256"]
+
+        eager_clk = fac._slot_clock()
+        eager_tgt = eager_clk.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").groupby(["instrument_id", "session_id"], sort=False, as_index=False).last()
+        eager_vals, _ = runner(
+            fac, eager_clk, eager_tgt,
+            read_slot_bars=bar_bridge._read_slot_bars,
+            remember_market_bars=bar_bridge._remember_market_bars,
+            pool_mask_fn=bar_bridge._pool_mask,
+            remember=True,
+        )
+        eager_panel = session_daily_frame(mask_incomplete_bars(eager_vals, incomplete_bar_keys(fac.market_bar_grid)), fac.market_bar_grid)
+        np.testing.assert_array_equal(lazy_panel.isna(), eager_panel.isna())
+        valid = lazy_panel.notna()
+        assert float((lazy_panel[valid] - eager_panel[valid]).abs().max().max()) == 0.0
+        assert lazy_sha == eager_vals.attrs["factor_input_fingerprint"]["factor_input_sha256"]
+
+
+@pytest.mark.parametrize("case", ["nominal_i7", "stage1_leak", "dyn_pool_factor", "dyn_pool_raw"])
+def test_nere3564_c3a_lazy_gate_no_degradation(
+    native_5min_16d_db: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """NERE-3564 C3-a (I1/I4/I7): lazy two-stage gate keeps full leak/I7/dynamic-pool enforcement without calling _slot_clock."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    assert "slots/intraday_clock.py" in READER_SOURCE_DEPENDENCIES
+    base_db, days = native_5min_16d_db
+    win_days, insts = days[:8], ["000001.XSHE", "000002.XSHE"]
+
+    def _forbid_eager_clock(*_a, **_kw):
+        raise AssertionError("eager slot_clock must not be called")
+
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        if case == "nominal_i7":
+            cls = _make_two_stage_5min_factor(chunk_sessions=4, window_days=2, nominal_stage1=True)
+            fac = cls(None, "c3_nom", win_days[0], win_days[-1], stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+            monkeypatch.setattr(fac, "_slot_clock", _forbid_eager_clock)
+            gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+            assert gate.price_scale_invariant is False and gate.resolved_mode == "pit_replay"
+        elif case == "stage1_leak":
+            base_ts = _make_two_stage_5min_factor(chunk_sessions=4, window_days=2, with_calculate_factor=False)
+
+            class _LeakyS1(base_ts):
+                def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                    red = super().reduce_intraday_session(bar_chunk).sort_values(["instrument_id", "session_id"])
+                    red["intra_stat"] = red["intra_stat"] + red.groupby("instrument_id")["intra_stat"].shift(-1).fillna(0.0)
+                    return red
+
+            fac = _LeakyS1(None, "c3_leak", win_days[0], win_days[-1], stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+            monkeypatch.setattr(fac, "_slot_clock", _forbid_eager_clock)
+            assert verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False, on_failure="fallback").causal_passed is False
+        else:
+            dp_mode = "factor" if case == "dyn_pool_factor" else "raw"
+            pools = {win_days[0]: ["000001.XSHE", "000002.XSHE"], win_days[3]: ["000002.XSHE"], win_days[6]: ["000001.XSHE", "000002.XSHE"]}
+            cls = _make_two_stage_5min_factor(chunk_sessions=4, window_days=2)
+            fac = cls(
+                None, f"c3_dp_{dp_mode}", win_days[0], win_days[-1], stock_pool=insts, slot=slot,
+                data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+                use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode=dp_mode,
+            )
+            monkeypatch.setattr(fac, "_slot_clock", _forbid_eager_clock)
+            gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+            assert gate.ok and gate.resolved_reason == "dynamic_pit_intraday_two_stage"
+
+
+def test_nere3564_c3b_pre_read_cache_key_invalidation_and_hit(
+    native_5min_16d_db: tuple[Path, list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3564 C3-b: pre-read cache key uses lazy schedule signature and invalidates on scope/chunk_sessions edits."""
+    from dataclasses import replace
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.factor_base import FactorBase, StockFilter
+    from utils.factor_core import bar_bridge, cache as cache_mod
+    from utils.pit import apply_pit_adjustment
+    from utils.slots.intraday_clock import build_intraday_session_schedule
+
+    base_db, days = native_5min_16d_db
+    win_days, insts = days[:8], ["000001.XSHE", "000002.XSHE"]
+
+    def _forbid_eager_clock(*_a, **_kw):
+        raise AssertionError("eager slot_clock must not be called")
+
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        fp_slot = replace(slot, slot_data_fingerprint={"content": "v1"}, slot_config_hash=slot.slot_config_hash or "c3_cfg_hash")
+        cls = _make_two_stage_5min_factor(chunk_sessions=4, window_days=2)
+        cache_dir = str(tmp_path / "pre_cache")
+
+        def _make_cached(s_date=win_days[0], e_date=win_days[-1], pool=insts, cs=4, sl=fp_slot):
+            f = cls(None, "c3_cache", s_date, e_date, stock_pool=list(pool), slot=sl, cache_dir=cache_dir, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+            f.chunk_sessions = cs
+            monkeypatch.setattr(f, "_slot_clock", _forbid_eager_clock)
+            return f
+
+        f0 = _make_cached()
+        sched0 = build_intraday_session_schedule(f0, bar_bridge._bucket_strategy)
+        k0 = cache_mod.build_slot_pre_read_cache_key(
+            f0, FactorBase, StockFilter, apply_pit_adjustment, sched0, sched0.daily_targets, "vectorized",
+            remember=True, pit_execution_mode="one_pass",
+            intraday_streaming_config={"mode": "two_stage", "chunk_sessions": 4, "overlap_sessions": None},
+        )
+        k0_sig = cache_mod.build_slot_pre_read_cache_key(
+            f0, FactorBase, StockFilter, apply_pit_adjustment, None, sched0.daily_targets, "vectorized",
+            remember=True, pit_execution_mode="one_pass", clock_signature=sched0.signature,
+        )
+        assert isinstance(k0, str) and k0.startswith("slot-pre-v2-")
+        assert isinstance(k0_sig, str) and k0_sig.startswith("slot-pre-v2-")
+
+        f_start = _make_cached(s_date=win_days[1])
+        s_start = build_intraday_session_schedule(f_start, bar_bridge._bucket_strategy)
+        k_start = cache_mod.build_slot_pre_read_cache_key(f_start, FactorBase, StockFilter, apply_pit_adjustment, s_start, s_start.daily_targets, "vectorized", remember=True, pit_execution_mode="one_pass", intraday_streaming_config={"mode": "two_stage", "chunk_sessions": 4, "overlap_sessions": None})
+
+        f_end = _make_cached(e_date=win_days[-2])
+        s_end = build_intraday_session_schedule(f_end, bar_bridge._bucket_strategy)
+        k_end = cache_mod.build_slot_pre_read_cache_key(f_end, FactorBase, StockFilter, apply_pit_adjustment, s_end, s_end.daily_targets, "vectorized", remember=True, pit_execution_mode="one_pass", intraday_streaming_config={"mode": "two_stage", "chunk_sessions": 4, "overlap_sessions": None})
+
+        f_stocks = _make_cached(pool=["000001.XSHE"])
+        s_stocks = build_intraday_session_schedule(f_stocks, bar_bridge._bucket_strategy)
+        k_stocks = cache_mod.build_slot_pre_read_cache_key(f_stocks, FactorBase, StockFilter, apply_pit_adjustment, s_stocks, s_stocks.daily_targets, "vectorized", remember=True, pit_execution_mode="one_pass", intraday_streaming_config={"mode": "two_stage", "chunk_sessions": 4, "overlap_sessions": None})
+
+        class _AlteredHashCal:
+            def __init__(self, inner):
+                self._inner = inner
+
+            @property
+            def calendar_hash(self) -> str:
+                return "a" * 64
+
+            def sessions(self, start=None, end=None):
+                return self._inner.sessions(start, end)
+
+            def session_at(self, ts_utc, view="ETH", *, frequency=None):
+                return self._inner.session_at(ts_utc, view, frequency=frequency)
+
+            def bar_grid(self, frequency, start=None, end=None, *, view="ETH", bucket_strategy=None):
+                return self._inner.bar_grid(frequency, start, end, view=view, bucket_strategy=bucket_strategy)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        cal_slot = replace(fp_slot, calendar=_AlteredHashCal(fp_slot.calendar))
+        f_cal = _make_cached(sl=cal_slot)
+        s_cal = build_intraday_session_schedule(f_cal, bar_bridge._bucket_strategy)
+        k_cal = cache_mod.build_slot_pre_read_cache_key(f_cal, FactorBase, StockFilter, apply_pit_adjustment, s_cal, s_cal.daily_targets, "vectorized", remember=True, pit_execution_mode="one_pass", intraday_streaming_config={"mode": "two_stage", "chunk_sessions": 4, "overlap_sessions": None})
+
+        f_cs = _make_cached(cs=2)
+        s_cs = build_intraday_session_schedule(f_cs, bar_bridge._bucket_strategy)
+        k_cs = cache_mod.build_slot_pre_read_cache_key(f_cs, FactorBase, StockFilter, apply_pit_adjustment, s_cs, s_cs.daily_targets, "vectorized", remember=True, pit_execution_mode="one_pass", intraday_streaming_config={"mode": "two_stage", "chunk_sessions": 2, "overlap_sessions": None})
+        k_cs_direct = cache_mod.build_slot_pre_read_cache_key(f_cs, FactorBase, StockFilter, apply_pit_adjustment, s_cs, s_cs.daily_targets, "vectorized", remember=True, pit_execution_mode="one_pass")
+        k0_direct = cache_mod.build_slot_pre_read_cache_key(f0, FactorBase, StockFilter, apply_pit_adjustment, sched0, sched0.daily_targets, "vectorized", remember=True, pit_execution_mode="one_pass")
+
+        assert len({k0, k_start, k_end, k_stocks, k_cal, k_cs}) == 6
+        assert k0_direct != k_cs_direct
+
+        # End-to-end pre-read cache hit with _slot_clock forbidden
+        assert verify_factor_causality(f0, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False).ok
+        out1 = f0.get_factor_values(force_recalculate=False)
+        assert f0.last_performance_metrics["slot_cache_hit"] is False
+        orig_read = bar_bridge._read_slot_bars
+        monkeypatch.setattr(bar_bridge, "_read_slot_bars", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("cache hit must not read bars")))
+        out2 = f0.get_factor_values(force_recalculate=False)
+        monkeypatch.setattr(bar_bridge, "_read_slot_bars", orig_read)
+        assert f0.last_performance_metrics["slot_cache_hit"] is True
+        pd.testing.assert_frame_equal(out1, out2)
+
+
+@pytest.fixture(scope="module")
+def _nere3564_c4_pit_ref(native_5min_16d_db: tuple[Path, list[str]]) -> pd.DataFrame:
+    base_db, days = native_5min_16d_db
+    win_days, insts = days[:5], ["000001.XSHE", "000002.XSHE"]
+    cls = _make_two_stage_5min_factor(chunk_sessions=2, window_days=2)
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        return cls(
+            None, "c4_ref", win_days[0], win_days[-1],
+            stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d",
+            analysis_mode="cross_sectional", slot_execution_mode="pit_replay",
+        ).get_factor_values(force_recalculate=True)
+
+
+@pytest.mark.parametrize("fallback_case", ["unverified", "revoked_dual", "revoked_proto", "explicit_pit_replay"])
+def test_nere3564_c4_fail_closed_fallback_to_pit_replay(
+    native_5min_16d_db: tuple[Path, list[str]], _nere3564_c4_pit_ref: pd.DataFrame, fallback_case: str,
+) -> None:
+    """NERE-3564 C4: unverified, proof-revoked, or explicit pit_replay 5min->1d factors fall back safely with exact parity."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.factor_core import bar_bridge
+    from utils.slots.intraday_clock import build_intraday_session_schedule
+
+    base_db, days = native_5min_16d_db
+    win_days, insts = days[:5], ["000001.XSHE", "000002.XSHE"]
+
+    with _open_ro(base_db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min")
+        kw = dict(stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+        if fallback_case == "unverified":
+            fac = _make_two_stage_5min_factor(chunk_sessions=2, window_days=2)(None, "c4_unv", win_days[0], win_days[-1], **kw)
+            out = fac.get_factor_values(force_recalculate=True)
+            assert fac.last_slot_execution_mode == "pit_replay"
+            pd.testing.assert_frame_equal(out, _nere3564_c4_pit_ref, check_exact=False, atol=1e-9, rtol=1e-7)
+        elif fallback_case == "revoked_dual":
+            fac = _make_two_stage_5min_factor(chunk_sessions=2, window_days=2)(None, "c4_rev_dual", win_days[0], win_days[-1], **kw)
+            assert verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False).ok
+            fac._causal_gate_intraday_streaming = None
+            out = fac.get_factor_values(force_recalculate=True)
+            assert fac.last_performance_metrics["slot_execution_reason"] == "dynamic_pit_one_pass"
+            assert "intraday_streaming_mode" not in fac.last_performance_metrics
+            pd.testing.assert_frame_equal(out, _nere3564_c4_pit_ref, check_exact=False, atol=1e-9, rtol=1e-7)
+        elif fallback_case == "revoked_proto":
+            fac = _make_two_stage_5min_factor(chunk_sessions=2, window_days=2, with_calculate_factor=False)(None, "c4_rev_proto", win_days[0], win_days[-1], **kw)
+            assert verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False).ok
+            fac._causal_gate_intraday_streaming = None
+            out = fac.get_factor_values(force_recalculate=True)
+            assert fac.last_slot_execution_mode == "pit_replay"
+            pd.testing.assert_frame_equal(out, _nere3564_c4_pit_ref, check_exact=False, atol=1e-9, rtol=1e-7)
+        else:
+            fac = _make_two_stage_5min_factor(chunk_sessions=2, window_days=2, with_calculate_factor=False)(None, "c4_exp_pit", win_days[0], win_days[-1], **kw)
+            sched = build_intraday_session_schedule(fac, bar_bridge._bucket_strategy)
+            vals = bar_bridge.causal_slot_values(fac, sched, execution_mode="pit_replay", remember=True)
+            assert fac.last_slot_execution_mode == "pit_replay"
+            assert len(vals) == len(sched.daily_targets)
+            clock = fac._slot_clock()
+            targets = clock.groupby(["instrument_id", "session_id"], sort=False, as_index=False).last()
+            reference = bar_bridge.causal_slot_values(fac, clock, targets=targets, execution_mode="pit_replay", remember=True)
+            pd.testing.assert_frame_equal(vals, reference, check_exact=True)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_nere3564_r2_lazy_clock_honors_instance_grid(wrapped: bool) -> None:
+    """NERE-3564 R2 P1-1 (I2): lazy schedule honors instance-level bar_grid overrides and adapter namespaces."""
+    from types import SimpleNamespace as NS
+    from utils.factor_core.slot_replay import slot_clock
+    from utils.session_calendar import SessionCalendar
+    from utils.slots.intraday_clock import build_intraday_session_schedule
+    from utils.time_axis.frequency import Frequency
+
+    start, end = "2026-01-05", "2026-01-09"
+    base = SessionCalendar("XSHG", start, end)
+    original_grid = base.bar_grid
+
+    def shifted_grid(*args, **kwargs):
+        grid = original_grid(*args, **kwargs)
+        return grid.assign(signal_available_at=grid.timestamp_utc + pd.Timedelta("15min"))
+
+    cal = NS(default=base, sessions=base.sessions, session_at=base.session_at, calendar_hash=base.calendar_hash) if wrapped else base
+    cal.bar_grid = shifted_grid
+    factor = NS(
+        slot=NS(calendar=cal, universe=NS(), bar_feed=None),
+        _frequency_route=NS(frequency=Frequency.parse("5min")),
+        session_view="ETH",
+        start_date=start,
+        end_date=end,
+        all_stocks=["A"],
+    )
+    strategy = lambda *_: "segment_anchored"
+    eager = slot_clock(factor, strategy)
+    lazy = build_intraday_session_schedule(factor, strategy)
+    assert lazy.daily_targets.signal_available_at.iloc[-1] == eager.signal_available_at.iloc[-1]
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_nere3564_r2_lazy_windows_match_after_availability_cutoff(partial: bool) -> None:
+    """NERE-3564 R2 P1-2 (I2): lazy _chunk_windows preserves availability-filtered sessions, warmup, as_of, and NaT filtering."""
+    from types import SimpleNamespace as NS
+    from utils.factor_core import intraday_streaming, slot_replay
+    from utils.session_calendar import SessionCalendar
+    from utils.slots.intraday_clock import build_intraday_session_schedule
+    from utils.time_axis.frequency import Frequency
+
+    base = SessionCalendar("XSHG", "2026-01-05", "2026-01-09")
+
+    class Calendar:
+        calendar_hash, sessions, session_at = "a" * 64, base.sessions, base.session_at
+
+        def bar_grid(self, *args, **kwargs):
+            grid = base.bar_grid(*args, **kwargs)
+            delay = pd.to_timedelta(grid.session_id.eq("2026-01-06").astype(int) * 7, unit="D")
+            release = grid.timestamp_utc + pd.Timedelta("5min") + delay
+            return grid.assign(signal_available_at=release if partial else release.mask(grid.timestamp_utc.dt.minute.eq(30)))
+
+    f = NS(
+        slot=NS(calendar=Calendar(), universe=NS(), bar_feed=None),
+        _frequency_route=NS(frequency=Frequency.parse("5min")),
+        session_view="ETH",
+        start_date=base.start,
+        end_date=base.end,
+        all_stocks=["A"],
+    )
+    eager = slot_replay.slot_clock(f, lambda *_: "segment_anchored")
+    lazy = build_intraday_session_schedule(f, lambda *_: "segment_anchored")
+    targets = lazy.daily_targets.query('session_id != "2026-01-06"') if partial else lazy.daily_targets
+
+    def windows(clock):
+        stream = intraday_streaming._chunk_windows(clock, targets, 2, 1)
+        return [(tuple(c.timestamp_utc), asof, tuple(t.session_id), warm) for c, asof, t, warm in stream]
+
+    assert windows(lazy) == windows(eager)
+
+
+def test_nere3564_r2_cache_leaf_contract() -> None:
+    """NERE-3564 R2 P1-3: utils/factor_core/cache.py stays <= 500 lines with zero factor_core/factor_base imports."""
+    import ast
+
+    cache_path = Path(__file__).resolve().parents[1] / "utils" / "factor_core" / "cache.py"
+    source = cache_path.read_text(encoding="utf-8")
+    imports = [node.module or "" for node in ast.walk(ast.parse(source)) if isinstance(node, ast.ImportFrom)]
+    assert len(source.splitlines()) <= 500
+    assert not any(name.startswith(("utils.factor_core", "utils.factor_base")) for name in imports)
+
+
+@pytest.mark.parametrize("mode", ["raw", "factor"])
+def test_nere3564_r2_lazy_gate_rejects_out_of_pool_rows(
+    native_5min_16d_db: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """NERE-3564 R2 P1-4 (I4): lazy two-stage gate rejects out-of-pool cross-sectional contamination under raw and factor modes."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    db, days = native_5min_16d_db
+    inst = ["000001.XSHE", "000002.XSHE"]
+    base = _make_two_stage_5min_factor(chunk_sessions=3, with_calculate_factor=False, window_days=2)
+
+    class Leaky(base):
+        def calculate_daily_from_reduced(self, panel):
+            sizes = panel.groupby("session_id")["instrument_id"].transform("size").astype(float)
+            return panel[["timestamp_utc", "instrument_id"]].assign(factor_value=sizes)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("eager slot_clock must not be called")
+
+    with _open_ro(db) as conn:
+        fac = Leaky(
+            None, "pool_ghost", days[0], days[7], stock_pool=inst,
+            slot=build_cn_equity_bars(conn, frequency="5min"),
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, dynamic_pool_mode=mode,
+            stock_pools_by_period={days[0]: inst, days[3]: inst[1:], days[6]: inst},
+        )
+        monkeypatch.setattr(fac, "_slot_clock", forbid)
+        gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False, on_failure="fallback")
+    assert gate.causal_passed is False
+    assert gate.resolved_reason == "fallback_pit_replay:out_of_pool_section_contamination"
+
+
+def test_nere3564_r3_lazy_gate_handles_session_without_availability(
+    native_5min_16d_db: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3564 R3 P1: lazy two-stage gate tolerates a session whose signal_available_at is all NaT."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    db, days = native_5min_16d_db
+    missing_day = days[3]
+    insts = ["000001.XSHE", "000002.XSHE"]
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min", adjustment="none")
+        original = slot.calendar.bar_grid
+
+        def missing_grid(*args, **kwargs):
+            grid = original(*args, **kwargs)
+            available = grid.timestamp_utc + pd.Timedelta("5min")
+            return grid.assign(signal_available_at=available.mask(grid.session_id.eq(missing_day)))
+
+        monkeypatch.setattr(slot.calendar, "bar_grid", missing_grid)
+        cls = _make_two_stage_5min_factor(chunk_sessions=3, window_days=2, with_calculate_factor=False)
+        fac = cls(
+            None, "missing_release", days[0], days[7], stock_pool=insts, slot=slot,
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, dynamic_pool_mode="factor",
+            stock_pools_by_period={days[0]: insts, missing_day: insts[1:], days[6]: insts},
+        )
+        gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False, on_failure="fallback")
+    assert gate.causal_passed is True
+    assert gate.resolved_reason == "intraday_two_stage"
+

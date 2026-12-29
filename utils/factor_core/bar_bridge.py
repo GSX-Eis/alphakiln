@@ -95,6 +95,10 @@ def _metadata_for(slot, instrument, calendar, as_of) -> dict:
 
 _BAR_KEYS = ['timestamp_utc', 'instrument_id']
 _AVAILABLE = 'signal_available_at'
+_INTRADAY_STREAMING_REASONS = frozenset({
+    'dynamic_pit_intraday_two_stage', 'intraday_two_stage',
+    'dynamic_pit_intraday_overlap', 'intraday_overlap',
+})
 
 
 def _raw_coverage_attrs(coverage: dict) -> dict:
@@ -371,13 +375,33 @@ def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, re
 def causal_slot_values(self, clock, *, targets=None, force_recalculate=False, remember=False,
                        calculate=True, execution_mode: str | None = None, bindings: tuple | None = None) -> pd.DataFrame:
     """Compute causal Slot factor values using pre-read cache and tiered execution modes."""
+    from utils.slots.intraday_clock import IntradaySessionSchedule
+
     resolved = bindings if bindings is not None else self._slot_execution_bindings()
-    resolved_targets = None if clock is None else (clock if targets is None else targets)
+    if clock is None:
+        resolved_targets = None
+    elif targets is not None:
+        resolved_targets = targets
+    elif isinstance(clock, IntradaySessionSchedule):
+        resolved_targets = clock.daily_targets
+    else:
+        resolved_targets = clock
     return resolved[5].dispatch_causal_slot_values(
         self, clock, resolved_targets, bindings=resolved, read_slot_bars=_read_slot_bars,
         remember_market_bars=_remember_market_bars, pool_mask_fn=_pool_mask, panel_dates_fn=_panel_dates,
         pit_replay_fn=_pit_replay_slot_values, force_recalculate=force_recalculate, remember=remember,
         calculate=calculate, execution_mode=execution_mode)
+
+
+def _should_use_lazy_intraday_schedule(self, bindings: tuple) -> bool:
+    if (
+        getattr(self, '_causal_gate_passed', None) is not True
+        or getattr(self, '_causal_gate_intraday_streaming', None) is None
+        or getattr(self, 'slot_execution_mode', 'auto') in ('pit_replay', 'incremental')
+    ):
+        return False
+    mode, reason = bindings[4].resolve_slot_execution_mode(self, bindings[0], bar_grid=True)
+    return mode == 'vectorized' and reason in _INTRADAY_STREAMING_REASONS
 
 
 def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
@@ -387,12 +411,23 @@ def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataF
     bar, feed = (bool(route.bar_grid) if route is not None else False), getattr(getattr(self, 'slot', None), 'bar_feed', None)
     if not bar and (feed is None or callable(getattr(feed, 'read_factor_panel', None))):
         return causal_slot_values(self, None, force_recalculate=force_recalculate, remember=False)
-    target_clock = self._slot_clock()
-    history_clock = target_clock if bar else build_slot_history_clock(self, target_clock)
-    if bar and _session_rollup(self) and not target_clock.empty and 'session_id' in target_clock.columns:
-        target_clock = target_clock.sort_values(['instrument_id', 'timestamp_utc'], kind='mergesort').groupby(['instrument_id', 'session_id'], sort=False, as_index=False).last()
-    values = causal_slot_values(self, history_clock, targets=target_clock, force_recalculate=force_recalculate, remember=bar)
-    if bar and _session_rollup(self):
+    rollup = bar and _session_rollup(self)
+    bindings = self._slot_execution_bindings() if rollup else None
+    if rollup and bindings is not None and _should_use_lazy_intraday_schedule(self, bindings):
+        from utils.slots.intraday_clock import build_intraday_session_schedule
+
+        schedule = build_intraday_session_schedule(self, _bucket_strategy)
+        values = causal_slot_values(
+            self, schedule, targets=schedule.daily_targets,
+            force_recalculate=force_recalculate, remember=True, bindings=bindings,
+        )
+    else:
+        target_clock = self._slot_clock()
+        history_clock = target_clock if bar else build_slot_history_clock(self, target_clock)
+        if rollup and not target_clock.empty and 'session_id' in target_clock.columns:
+            target_clock = target_clock.sort_values(['instrument_id', 'timestamp_utc'], kind='mergesort').groupby(['instrument_id', 'session_id'], sort=False, as_index=False).last()
+        values = causal_slot_values(self, history_clock, targets=target_clock, force_recalculate=force_recalculate, remember=bar, bindings=bindings)
+    if rollup:
         panel = session_daily_frame(mask_incomplete_bars(values, incomplete_bar_keys(self.market_bar_grid)), self.market_bar_grid)
     elif bar:
         panel = _wide_bar_values(values)
