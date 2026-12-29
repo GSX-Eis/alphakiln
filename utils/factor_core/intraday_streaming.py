@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import replace
 import hashlib
-from numbers import Integral
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -15,9 +15,13 @@ from utils.contracts.factor_contract import effective_factor_contract, explicit_
 from utils.data_revision import capture_factor_inputs, frame_digest
 from utils.market_db.identity import slot_market_db_identity
 from utils.pit_replay import resolve_warmup_sessions
-from utils.slots.intraday_clock import IntradaySessionSchedule, iter_lazy_intraday_session_chunks
+from utils.slots.intraday_clock import (
+    DEFAULT_INTRADAY_CHUNK_SESSIONS,
+    IntradaySessionSchedule,
+    iter_lazy_intraday_session_chunks,
+    resolve_intraday_chunk_sessions,
+)
 
-DEFAULT_INTRADAY_CHUNK_SESSIONS = 20
 INTRADAY_STREAMING_MODES: tuple[str, ...] = ("two_stage", "overlap_window")
 _PROOF_KEYS = frozenset({"mode", "chunk_sessions", "overlap_sessions"})
 _BAR_KEYS, _SESSION_KEYS, _AVAILABLE = ["timestamp_utc", "instrument_id"], ["session_id", "instrument_id"], "signal_available_at"
@@ -40,13 +44,6 @@ def factor_supports_two_stage_intraday(factor: Any) -> bool:
 
 def is_protocol_only_two_stage_intraday(factor: Any, factor_base_cls: type) -> bool:
     return is_intraday_to_daily_bar_slot(factor) and factor_supports_two_stage_intraday(factor) and isinstance(factor, factor_base_cls) and type(factor).calculate_factor is factor_base_cls.calculate_factor
-
-def resolve_intraday_chunk_sessions(factor: Any) -> int:
-    raw = next((v for a in ("intraday_chunk_sessions", "chunk_sessions", "CHUNK_SESSIONS") if (v := getattr(factor, a, None)) is not None), None)
-    if raw is None: return DEFAULT_INTRADAY_CHUNK_SESSIONS
-    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, Integral) or int(raw) <= 0:
-        raise ValueError(f"chunk_sessions must be an integer >= 1, got {raw!r}")
-    return int(raw)
 
 def resolve_overlap_sessions(factor: Any) -> int | None:
     if explicit_pit_window(factor) is not None: return None
@@ -237,19 +234,23 @@ def _chunk_windows(clock: pd.DataFrame | IntradaySessionSchedule, targets: pd.Da
     max_cutoff = pd.Timestamp(targets[_AVAILABLE].max())
     t_pos_by_sess = targets.groupby(targets["session_id"].astype(str), sort=False).indices if "session_id" in targets.columns else None
     if isinstance(clock, IntradaySessionSchedule):
-        if not clock.sessions:
+        if not clock.sessions or pd.isna(max_cutoff):
             return
-        needs_clip = max(clock.session_available_at.values()) > max_cutoff
-        for t_sessions, c_clk in iter_session_chunks(clock, chunk_sessions, overlap_sessions=overlap_sessions):
-            if needs_clip:
+        eff_sessions = [
+            s for s in clock.sessions
+            if (m_av := clock.session_min_available_at.get(s)) is not None and pd.notna(m_av) and m_av <= max_cutoff
+        ]
+        if not eff_sessions:
+            return
+        needs_row_filter = clock.has_nat_available_at or any(
+            (av := clock.session_available_at.get(s)) is None or pd.isna(av) or av > max_cutoff
+            for s in eff_sessions
+        )
+        chunk_src = clock if len(eff_sessions) == len(clock.sessions) else replace(clock, sessions=tuple(eff_sessions))
+        for t_sessions, c_clk in iter_session_chunks(chunk_src, chunk_sessions, overlap_sessions=overlap_sessions):
+            if needs_row_filter:
                 c_clk = c_clk.loc[c_clk[_AVAILABLE].le(max_cutoff)]
-                if c_clk.empty:
-                    continue
-                avail_s = set(c_clk["session_id"].astype(str).unique())
-                t_sessions = [s for s in t_sessions if s in avail_s]
-                if not t_sessions:
-                    continue
-            elif c_clk.empty:
+            if c_clk.empty:
                 continue
             c_targets = _slice_chunk_targets(targets, t_pos_by_sess, t_sessions, c_clk)
             yield c_clk, c_clk[_AVAILABLE].max(), c_targets, (set(t_sessions) if overlap_sessions > 0 else None)
