@@ -1,13 +1,9 @@
 """Tier 2 (`flow` schema) declarative specs, window planner, and standalone JoinQuant extractor."""
-from __future__ import annotations
-
 import argparse, hashlib, json, os
 from bisect import bisect_right
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import pandas as pd
 import pyarrow as pa
@@ -24,41 +20,40 @@ MARGIN_TRADING_DATASET = "flow.equity_margin_trading_1d"
 NORTHBOUND_DATASET = "flow.equity_northbound_holding_1d"
 BILLBOARD_DATASET = "flow.event_billboard_daily"
 
-NORTHBOUND_LINK_IDS: tuple[int, ...] = (310001, 310002)
+NORTHBOUND_LINK_IDS: Tuple[int, ...] = (310001, 310002)
 NORTHBOUND_QUARTERLY_CUTOFF = date(2024, 8, 17)
 NORTHBOUND_DISCLOSURE_OPEN_DAY_OFFSET = 5
-LINK_CALENDAR_OPEN_TYPE_IDS: frozenset[int] = frozenset({312001, 312004, 312005})
-LINK_CALENDAR_CLOSED_TYPE_IDS: frozenset[int] = frozenset({312002, 312003})
+LINK_CALENDAR_OPEN_TYPE_IDS: FrozenSet[int] = frozenset({312001, 312004, 312005})
+LINK_CALENDAR_CLOSED_TYPE_IDS: FrozenSet[int] = frozenset({312002, 312003})
 DEFAULT_ORM_PAGE_SIZE = 5000
 DEFAULT_LINK_CALENDAR_LOOKAHEAD_DAYS = 45
 DEFAULT_REMOTE_EXTRACTOR, DEFAULT_SOURCE, DEFAULT_DATA_VERSION = "jq_gapfill_tier2.py", "joinquant", "v1"
 
 _RATE_LIMIT_KEYWORDS = ("rate limit", "ratelimit", "too many requests", "quota", "429", "频繁", "上限", "限流", "超限")
 _BISECT_ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError, LookupError, TimeoutError, ConnectionError)
-_SUSPECT_ROW_CAPS: frozenset[int] = frozenset({5000, 10000})
-_LINEAGE_COLS: tuple[tuple[str, str], ...] = (("source", "VARCHAR"), ("data_version", "VARCHAR"))
-_ARROW_TYPES: dict[str, pa.DataType] = {"VARCHAR": pa.string(), "DATE": pa.date32(), "INTEGER": pa.int32(), "DOUBLE": pa.float64()}
+_SUSPECT_ROW_CAPS: FrozenSet[int] = frozenset({5000, 10000})
+_LINEAGE_COLS: Tuple[Tuple[str, str], ...] = (("source", "VARCHAR"), ("data_version", "VARCHAR"))
+_ARROW_TYPES: Dict[str, pa.DataType] = {"VARCHAR": pa.string(), "DATE": pa.date32(), "INTEGER": pa.int32(), "DOUBLE": pa.float64()}
 
 
-@dataclass(frozen=True)
-class _TableDef:
+class _TableDef(NamedTuple):
     dataset: str
     table: str
     task_prefix: str
     earliest_date: date
-    stock_batch_size: int | None
-    columns: tuple[tuple[str, str], ...]
-    primary_key: tuple[str, ...]
-    sort_keys: tuple[str, ...]
+    stock_batch_size: Optional[int]
+    columns: Tuple[Tuple[str, str], ...]
+    primary_key: Tuple[str, ...]
+    sort_keys: Tuple[str, ...]
     pit_clock_column: str
-    not_null_columns: tuple[str, ...]
+    not_null_columns: Tuple[str, ...]
 
 
-def _dbl(*names: str) -> tuple[tuple[str, str], ...]:
+def _dbl(*names: str) -> Tuple[Tuple[str, str], ...]:
     return tuple((n, "DOUBLE") for n in names)
 
 
-_TABLE_DEFS: tuple[_TableDef, ...] = (
+_TABLE_DEFS: Tuple[_TableDef, ...] = (
     _TableDef(
         MONEY_FLOW_DATASET, "equity_money_flow_1d", "ak_t2_mf_", date(2010, 1, 4), 500,
         (("instrument_id", "VARCHAR"), ("trade_date", "DATE"),
@@ -94,9 +89,9 @@ _TABLE_DEFS: tuple[_TableDef, ...] = (
         ("trade_date", "instrument_id"), "trade_date", ("source", "data_version"),
     ),
 )
-_TABLE_DEF_BY_DATASET: dict[str, _TableDef] = {d.dataset: d for d in _TABLE_DEFS}
+_TABLE_DEF_BY_DATASET: Dict[str, _TableDef] = {d.dataset: d for d in _TABLE_DEFS}
 
-TIER2_TABLE_SPECS: tuple[Any, ...] = (
+TIER2_TABLE_SPECS: Tuple[Any, ...] = (
     tuple(
         DatasetTableSpec(d.dataset, "flow", d.table, d.columns, d.primary_key, d.sort_keys,
                          pit_clock_column=d.pit_clock_column, not_null_columns=d.not_null_columns)
@@ -105,15 +100,20 @@ TIER2_TABLE_SPECS: tuple[Any, ...] = (
 )
 
 
-def register_tier2_specs(*, overwrite: bool = False) -> tuple[Any, ...]:
+def register_tier2_specs(*, overwrite: bool = False) -> Tuple[Any, ...]:
     """Register all 4 Tier 2 (`flow.*`) specs in the shared gapfill spec registry."""
     if register_table_spec is None:
         raise RuntimeError("cn_equity_gapfill_specs is unavailable in standalone remote mode")
     return tuple(register_table_spec(spec, overwrite=overwrite) for spec in TIER2_TABLE_SPECS)
 
 
-def _parse_date(val: Any) -> date | None:
-    if val is None or val is pd.NA or val is pd.NaT or (isinstance(val, float) and pd.isna(val)):
+def _parse_date(val: Any) -> Optional[date]:
+    if val is None or val is pd.NaT:
+        return None
+    pd_na = getattr(pd, "NA", None)
+    if pd_na is not None and val is pd_na:
+        return None
+    if isinstance(val, float) and pd.isna(val):
         return None
     if isinstance(val, datetime):
         return val.date()
@@ -130,11 +130,11 @@ def _clean_str(val: Any) -> str:
     return "" if (val is None or pd.isna(val)) else str(val).strip()
 
 
-def _opt_float(val: Any) -> float | None:
+def _opt_float(val: Any) -> Optional[float]:
     return None if (val is None or pd.isna(val)) else float(val)
 
 
-def _quarantine(meta: dict[str, Any], reason: str) -> None:
+def _quarantine(meta: Dict[str, Any], reason: str) -> None:
     meta["quarantined_rows"] += 1
     meta["quarantine_reasons"][reason] = meta["quarantine_reasons"].get(reason, 0) + 1
 
@@ -143,8 +143,8 @@ def _is_quarter_end(d: date) -> bool:
     return (d.month, d.day) in ((3, 31), (6, 30), (9, 30), (12, 31))
 
 
-def _iter_quarters(start: date, end: date) -> list[tuple[str, date, date]]:
-    out: list[tuple[str, date, date]] = []
+def _iter_quarters(start: date, end: date) -> List[Tuple[str, date, date]]:
+    out: List[Tuple[str, date, date]] = []
     if start > end:
         return out
     y, q = start.year, (start.month - 1) // 3 + 1
@@ -160,12 +160,12 @@ def _iter_quarters(start: date, end: date) -> list[tuple[str, date, date]]:
 
 
 def build_tier2_window_configs(
-    *, work_dir: Path | str, start_date: date | str = date(2005, 1, 4), end_date: date | str = date(2026, 12, 14),
-    securities: Sequence[str] | None = None, datasets: Sequence[str] | None = None,
-    remote_extractor: str | None = None, rolling_notebook: str | None = None,
-    protected_remote_names: frozenset[str] = frozenset(), source: str = DEFAULT_SOURCE,
+    *, work_dir: Union[Path, str], start_date: Union[date, str] = date(2005, 1, 4), end_date: Union[date, str] = date(2026, 12, 14),
+    securities: Optional[Sequence[str]] = None, datasets: Optional[Sequence[str]] = None,
+    remote_extractor: Optional[str] = None, rolling_notebook: Optional[str] = None,
+    protected_remote_names: FrozenSet[str] = frozenset(), source: str = DEFAULT_SOURCE,
     data_version: str = DEFAULT_DATA_VERSION, orm_page_size: int = DEFAULT_ORM_PAGE_SIZE,
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     """Build deterministic quarterly `WindowConfig` plans for Tier 2 (`flow.*`) datasets."""
     if WindowConfig is None or ChunkSpec is None:
         raise RuntimeError("jq_window_orchestrator is unavailable in standalone remote mode")
@@ -174,16 +174,17 @@ def build_tier2_window_configs(
         raise ValueError(f"Invalid planner inputs: {start_date!r}..{end_date!r}, orm_page_size={orm_page_size!r}")
     effective_page_size = min(orm_page_size, DEFAULT_ORM_PAGE_SIZE)
     selected = tuple(datasets) if datasets is not None else tuple(_TABLE_DEF_BY_DATASET)
-    if unknown := [ds for ds in selected if ds not in _TABLE_DEF_BY_DATASET]:
+    unknown = [ds for ds in selected if ds not in _TABLE_DEF_BY_DATASET]
+    if unknown:
         raise ValueError(f"Unknown Tier 2 datasets: {unknown}")
     norm_stocks = tuple(dict.fromkeys(str(s).strip() for s in securities if str(s).strip())) if securities is not None else None
 
-    plans: dict[str, Any] = {}
+    plans: Dict[str, Any] = {}
     for ds in selected:
         tdef = _TABLE_DEF_BY_DATASET[ds]
         exp_cols = tuple(c for c, _ in tdef.columns)
         resolved_extractor = f"{tdef.task_prefix}{DEFAULT_REMOTE_EXTRACTOR}" if remote_extractor is None else remote_extractor
-        chunks: list[Any] = []
+        chunks: List[Any] = []
         for q_label, q_start, q_end in _iter_quarters(max(req_start, tdef.earliest_date), req_end):
             if ds == NORTHBOUND_DATASET and q_start > NORTHBOUND_QUARTERLY_CUTOFF and not _is_quarter_end(q_end):
                 continue
@@ -213,14 +214,14 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
 
 
 def _bisect_fetch(
-    fetch_fn: Callable[[date, date, tuple[str, ...] | None], pd.DataFrame | None],
-    start: date, end: date, stocks: tuple[str, ...] | None, *, stats: dict[str, int],
-    suspect_row_caps: frozenset[int] = _SUSPECT_ROW_CAPS,
-) -> list[pd.DataFrame]:
+    fetch_fn: Callable[[date, date, Optional[Tuple[str, ...]]], Optional[pd.DataFrame]],
+    start: date, end: date, stocks: Optional[Tuple[str, ...]], *, stats: Dict[str, int],
+    suspect_row_caps: FrozenSet[int] = _SUSPECT_ROW_CAPS,
+) -> List[pd.DataFrame]:
     """Call a JoinQuant function API and recursively bisect dates or stocks on error/cap anomaly."""
     can_d, can_s = start < end, stocks is not None and len(stocks) > 1
 
-    def _split() -> list[pd.DataFrame]:
+    def _split() -> List[pd.DataFrame]:
         if can_d and (not can_s or (end - start).days >= len(stocks or ())):
             mid = start + timedelta(days=(end - start).days // 2)
             return _bisect_fetch(fetch_fn, start, mid, stocks, stats=stats, suspect_row_caps=suspect_row_caps) + _bisect_fetch(
@@ -244,15 +245,15 @@ def _bisect_fetch(
 
 
 def paginate_orm_by_id(
-    jq_api: Any, table: Any, base_filters: Sequence[Any], *, page_size: int = DEFAULT_ORM_PAGE_SIZE, stats: dict[str, int] | None = None
+    jq_api: Any, table: Any, base_filters: Sequence[Any], *, page_size: int = DEFAULT_ORM_PAGE_SIZE, stats: Optional[Dict[str, int]] = None
 ) -> pd.DataFrame:
     """Losslessly paginate a JoinQuant ORM table using `id > last_id ORDER BY id ASC LIMIT page_size`."""
     if isinstance(page_size, bool) or page_size < 1:
         raise ValueError(f"page_size must be >= 1: {page_size!r}")
     effective_page_size = min(page_size, DEFAULT_ORM_PAGE_SIZE)
-    frames: list[pd.DataFrame] = []
-    last_id: int | None = None
-    seen_ids: set[int] = set()
+    frames: List[pd.DataFrame] = []
+    last_id: Optional[int] = None
+    seen_ids: Set[int] = set()
     while True:
         filters = [*base_filters, *((table.id > last_id,) if last_id is not None else ())]
         if stats is not None:
@@ -275,7 +276,7 @@ def paginate_orm_by_id(
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
-def _parse_open_link_days(calendar_df: pd.DataFrame) -> tuple[dict[int, list[date]], list[date] | None]:
+def _parse_open_link_days(calendar_df: pd.DataFrame) -> Tuple[Dict[int, List[date]], Optional[List[date]]]:
     """Extract sorted northbound open trading days per link_id (310001/310002), fail-closed on conflicts."""
     if calendar_df is None or len(calendar_df) == 0:
         return {}, None
@@ -284,13 +285,18 @@ def _parse_open_link_days(calendar_df: pd.DataFrame) -> tuple[dict[int, list[dat
     day_col = "day" if "day" in calendar_df.columns else ("trade_date" if "trade_date" in calendar_df.columns else None)
     if day_col is None:
         raise ValueError("STK_EXCHANGE_LINK_CALENDAR missing 'day'/'trade_date' column")
-    state: dict[tuple[int | None, date], bool] = {}
+    state: Dict[Tuple[Optional[int], date], bool] = {}
     for row in calendar_df.to_dict("records"):
-        link_key = None
+        link_key: Optional[int] = None
         if has_link:
-            if row.get("link_id") is None or pd.isna(row.get("link_id")) or (link_key := int(row["link_id"])) not in NORTHBOUND_LINK_IDS:
+            raw_link = row.get("link_id")
+            if raw_link is None or pd.isna(raw_link):
                 continue
-        if (d := _parse_date(row.get(day_col))) is None:
+            link_key = int(raw_link)
+            if link_key not in NORTHBOUND_LINK_IDS:
+                continue
+        d = _parse_date(row.get(day_col))
+        if d is None:
             continue
         if has_open:
             is_open = False if (row.get("is_open") is None or pd.isna(row.get("is_open"))) else bool(row["is_open"])
@@ -302,12 +308,13 @@ def _parse_open_link_days(calendar_df: pd.DataFrame) -> tuple[dict[int, list[dat
             is_open = any(t in txt for t in ("正常交易日", "上午休市", "下午休市")) and "全天休市" not in txt and "周末" not in txt
         else:
             is_open = True
-        if (key := (link_key, d)) in state and state[key] != is_open:
+        key = (link_key, d)
+        if key in state and state[key] != is_open:
             raise ValueError(f"Conflicting link calendar open status for {key}")
         state[key] = is_open
     if not has_link:
         return {}, sorted(d for (_, d), opn in state.items() if opn)
-    by_link: dict[int, list[date]] = {lid: [] for lid in NORTHBOUND_LINK_IDS}
+    by_link: Dict[int, List[date]] = {lid: [] for lid in NORTHBOUND_LINK_IDS}
     for (lid, d), opn in state.items():
         if opn and lid in by_link:
             by_link[lid].append(d)
@@ -315,22 +322,23 @@ def _parse_open_link_days(calendar_df: pd.DataFrame) -> tuple[dict[int, list[dat
 
 
 def normalize_northbound_holdings(
-    raw_df: pd.DataFrame, calendar_df: pd.DataFrame | None, *, source: str = DEFAULT_SOURCE,
-    data_version: str = DEFAULT_DATA_VERSION, start_date: date | None = None, end_date: date | None = None,
-) -> tuple[pd.DataFrame, dict[str, Any]]:
+    raw_df: pd.DataFrame, calendar_df: Optional[pd.DataFrame], *, source: str = DEFAULT_SOURCE,
+    data_version: str = DEFAULT_DATA_VERSION, start_date: Optional[date] = None, end_date: Optional[date] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Apply I1 northbound filter (310001/310002), 5th-open-day quarterly pub_date, and fail-closed quarantine."""
     cols = [c for c, _ in _TABLE_DEF_BY_DATASET[NORTHBOUND_DATASET].columns]
-    meta: dict[str, Any] = {"quarantined_rows": 0, "quarantine_reasons": {}, "filtered_rows": 0}
+    meta: Dict[str, Any] = {"quarantined_rows": 0, "quarantine_reasons": {}, "filtered_rows": 0}
     if raw_df is None or len(raw_df) == 0:
         return pd.DataFrame(columns=cols), meta
     by_link, shared_days = _parse_open_link_days(calendar_df) if calendar_df is not None else ({}, None)
     work = raw_df.sort_values("id", kind="mergesort") if "id" in raw_df.columns else raw_df
-    deduped: dict[tuple[str, date], dict[str, Any]] = {}
+    deduped: Dict[Tuple[str, date], Dict[str, Any]] = {}
     for row in work.to_dict("records"):
         if row.get("link_id") is None or pd.isna(row.get("link_id")):
             _quarantine(meta, "missing_link_id")
             continue
-        if (link_id := int(row["link_id"])) not in NORTHBOUND_LINK_IDS:
+        link_id = int(row["link_id"])
+        if link_id not in NORTHBOUND_LINK_IDS:
             meta["filtered_rows"] += 1
             continue
         inst = _clean_str(row.get("code") if "code" in row else row.get("instrument_id"))
@@ -348,7 +356,8 @@ def normalize_northbound_holdings(
                 _quarantine(meta, "non_quarter_end_northbound_snapshot")
                 continue
             open_days = shared_days if shared_days is not None else by_link.get(link_id, [])
-            if (target_idx := bisect_right(open_days, td) + NORTHBOUND_DISCLOSURE_OPEN_DAY_OFFSET - 1) >= len(open_days):
+            target_idx = bisect_right(open_days, td) + NORTHBOUND_DISCLOSURE_OPEN_DAY_OFFSET - 1
+            if target_idx >= len(open_days):
                 _quarantine(meta, "unverifiable_northbound_pub_date")
                 continue
             pub_date, pub_source, freq = open_days[target_idx], "exchange_link_5th_open_day", "quarterly"
@@ -361,12 +370,15 @@ def normalize_northbound_holdings(
 
 
 def _finalize_frame(
-    dataset: str, raw_frames: list[pd.DataFrame], *, start_date: date, end_date: date, source: str, data_version: str
-) -> tuple[pd.DataFrame, dict[str, Any]]:
+    dataset: str, raw_frames: List[pd.DataFrame], *, start_date: date, end_date: date, source: str, data_version: str
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     tdef = _TABLE_DEF_BY_DATASET[dataset]
     cols = [c for c, _ in tdef.columns]
-    meta: dict[str, Any] = {"quarantined_rows": 0, "quarantine_reasons": {}, "filtered_rows": 0}
-    if not raw_frames or (df := pd.concat(raw_frames, ignore_index=True)).empty:
+    meta: Dict[str, Any] = {"quarantined_rows": 0, "quarantine_reasons": {}, "filtered_rows": 0}
+    if not raw_frames:
+        return pd.DataFrame(columns=cols), meta
+    df = pd.concat(raw_frames, ignore_index=True)
+    if df.empty:
         return pd.DataFrame(columns=cols), meta
     inst_col = next((c for c in ("sec_code", "code", "instrument_id") if c in df.columns), None)
     date_col = next((c for c in ("date", "day", "trade_date") if c in df.columns), None)
@@ -374,7 +386,7 @@ def _finalize_frame(
         raise ValueError(f"{dataset} upstream frame missing code/date columns: {list(df.columns)}")
     numeric_cols = [c for c, dt in tdef.columns if dt == "DOUBLE"]
     sort_cols = list(dict.fromkeys((*tdef.sort_keys, *tdef.primary_key)))
-    deduped: dict[tuple[Any, ...], dict[str, Any]] = {}
+    deduped: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     for row in df.to_dict("records"):
         inst, td = _clean_str(row.get(inst_col)), _parse_date(row.get(date_col))
         if not inst or td is None:
@@ -383,7 +395,7 @@ def _finalize_frame(
         if td < start_date or td > end_date:
             meta["filtered_rows"] += 1
             continue
-        rec: dict[str, Any] = {"instrument_id": inst, "trade_date": td, "source": source, "data_version": data_version}
+        rec: Dict[str, Any] = {"instrument_id": inst, "trade_date": td, "source": source, "data_version": data_version}
         if dataset == BILLBOARD_DATASET:
             raw_ab = row.get("abnormal_code")
             ab_code = "" if (raw_ab is None or pd.isna(raw_ab)) else (str(int(raw_ab)) if (isinstance(raw_ab, float) and raw_ab.is_integer()) else str(raw_ab).strip())
@@ -402,7 +414,7 @@ def _finalize_frame(
     return pd.DataFrame(sorted(deduped.values(), key=lambda r: tuple(r[k] for k in sort_cols)), columns=cols), meta
 
 
-def extract_tier2_chunk(config: dict[str, Any], *, jq_api: Any | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+def extract_tier2_chunk(config: Dict[str, Any], *, jq_api: Any = None) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Extract, normalize, and validate one Tier 2 chunk using an injected or live `jqdata` API."""
     if jq_api is None:
         import jqdata as jq_api  # type: ignore[no-redef]
@@ -413,7 +425,7 @@ def extract_tier2_chunk(config: dict[str, Any], *, jq_api: Any | None = None) ->
     if start_d is None or end_d is None or start_d > end_d:
         raise ValueError(f"Invalid chunk date range: {config.get('start_date')!r}..{config.get('end_date')!r}")
     source, data_version = str(config.get("source") or DEFAULT_SOURCE), str(config.get("data_version") or DEFAULT_DATA_VERSION)
-    stats: dict[str, int] = {"api_calls": 0, "api_raw_rows": 0}
+    stats: Dict[str, int] = {"api_calls": 0, "api_raw_rows": 0}
 
     if dataset == NORTHBOUND_DATASET:
         raw_ps = config.get("page_size")
@@ -426,7 +438,7 @@ def extract_tier2_chunk(config: dict[str, Any], *, jq_api: Any | None = None) ->
             jq_api, hold_tbl, (hold_tbl.day >= start_d.isoformat(), hold_tbl.day <= end_d.isoformat(), hold_tbl.link_id.in_(list(NORTHBOUND_LINK_IDS))),
             page_size=page_size, stats=stats,
         )
-        cal_df: pd.DataFrame | None = None
+        cal_df: Optional[pd.DataFrame] = None
         if end_d > NORTHBOUND_QUARTERLY_CUTOFF:
             cal_tbl = jq_api.finance.STK_EXCHANGE_LINK_CALENDAR
             raw_la = config.get("link_calendar_lookahead_days")
@@ -446,16 +458,21 @@ def extract_tier2_chunk(config: dict[str, Any], *, jq_api: Any | None = None) ->
         out_df, meta = _finalize_frame(dataset, frames, start_date=start_d, end_date=end_d, source=source, data_version=data_version)
         return out_df, {**stats, **meta}
 
-    if (raw_secs := config.get("securities")) is not None:
+    raw_secs = config.get("securities")
+    if raw_secs is not None:
         sec_batches = [tuple(str(s).strip() for s in raw_secs if str(s).strip())]
     else:
         stats["api_calls"] += 1
         sec_df = jq_api.get_all_securities(types=["stock"], date=None)
         stats["api_raw_rows"] += 0 if sec_df is None else int(len(sec_df))
-        all_secs = () if (sec_df is None or len(sec_df) == 0) else tuple(sorted({
-            str(code).strip() for code, row in sec_df.iterrows()
-            if ((s := _parse_date(row.get("start_date"))) is None or s <= end_d) and ((e := _parse_date(row.get("end_date"))) is None or e >= start_d)
-        }))
+        all_secs_set: Set[str] = set()
+        if sec_df is not None and len(sec_df) > 0:
+            for code, row in sec_df.iterrows():
+                s_dt = _parse_date(row.get("start_date"))
+                e_dt = _parse_date(row.get("end_date"))
+                if (s_dt is None or s_dt <= end_d) and (e_dt is None or e_dt >= start_d):
+                    all_secs_set.add(str(code).strip())
+        all_secs = tuple(sorted(all_secs_set))
         raw_bs = config.get("stock_batch_size")
         bsize = _TABLE_DEF_BY_DATASET[dataset].stock_batch_size if raw_bs is None else raw_bs
         if isinstance(bsize, bool) or not isinstance(bsize, int) or bsize < 1:
@@ -470,7 +487,7 @@ def extract_tier2_chunk(config: dict[str, Any], *, jq_api: Any | None = None) ->
     return out_df, {**stats, **meta}
 
 
-def run_remote_chunk(config_path: Path | str, *, output_dir: Path | str | None = None, jq_api: Any | None = None) -> dict[str, Any]:
+def run_remote_chunk(config_path: Union[Path, str], *, output_dir: Optional[Union[Path, str]] = None, jq_api: Any = None) -> Dict[str, Any]:
     """Execute one Tier 2 chunk config and atomically emit `<prefix><chunk_id>.parquet` + `.result.json`."""
     cfg_file = Path(config_path)
     cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
@@ -489,10 +506,13 @@ def run_remote_chunk(config_path: Path | str, *, output_dir: Path | str | None =
     )
     pq_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_pq = pq_path.with_name(f".{pq_path.name}.tmp")
-    pq.write_table(table, tmp_pq)
-    os.replace(tmp_pq, pq_path)
+    pq.write_table(table, str(tmp_pq))
+    os.replace(str(tmp_pq), str(pq_path))
+    hasher = hashlib.sha256()
     with pq_path.open("rb") as handle:
-        pq_sha = hashlib.file_digest(handle, "sha256").hexdigest()
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            hasher.update(block)
+    pq_sha = hasher.hexdigest()
 
     sidecar = {
         "chunk_id": chunk_id, "dataset": dataset, "config_sha256": config_sha, "sha256": pq_sha, "rows": int(table.num_rows),
@@ -502,11 +522,11 @@ def run_remote_chunk(config_path: Path | str, *, output_dir: Path | str | None =
     }
     tmp_res = res_path.with_name(f".{res_path.name}.tmp")
     tmp_res.write_text(json.dumps(sidecar, sort_keys=True, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_res, res_path)
+    os.replace(str(tmp_res), str(res_path))
     return sidecar
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Standalone Tier 2 (flow.*) JoinQuant chunk extractor.")
     parser.add_argument("--config", required=True, type=Path, help="Path to chunk config JSON.")
     parser.add_argument("--output-dir", type=Path, default=None, help="Output directory (defaults to config parent).")

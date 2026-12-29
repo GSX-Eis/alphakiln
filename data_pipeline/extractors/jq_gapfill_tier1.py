@@ -3,17 +3,15 @@
 Importable locally by tests/orchestrator (``build_tier1_window_configs`` + pure normalizers)
 and uploadable verbatim as a self-contained script to JoinQuant Research (stdlib + pandas/numpy/pyarrow/jqdata).
 """
-from __future__ import annotations
-
 import argparse
 from bisect import bisect_left, bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping as _MappingABC
 from datetime import date, datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Type, Union
 
 import numpy as np
 import pandas as pd
@@ -31,10 +29,10 @@ SW_2008_LAST_DATE, SW_2021_FIRST_DATE = date(2014, 2, 20), date(2021, 12, 13)
 _RATE_LIMIT_KEYWORDS = ("rate limit", "ratelimit", "too many requests", "quota", "429", "频繁", "上限", "限流", "超限")
 _RETRIABLE_API_ERRORS = (RuntimeError, ValueError, TypeError, KeyError, LookupError, OSError, TimeoutError)
 _INSTRUMENT_RE = re.compile(r"^(\d{6})\.(XSHG|XSHE|XBEJ|BJSE)$")
-_ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:[ T]00:00:00(?:\.0+)?)?$")
+_ISO_DATE_RE = re.compile(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[ T]00:00:00(?:\.0+)?)?$")
 
-_PA_TYPES: dict[str, pa.DataType] = {"s": pa.string(), "d": pa.date32(), "b": pa.bool_()}
-_SCHEMA_SPEC: dict[str, tuple[tuple[str, str], ...]] = {
+_PA_TYPES: Dict[str, pa.DataType] = {"s": pa.string(), "d": pa.date32(), "b": pa.bool_()}
+_SCHEMA_SPEC: Dict[str, Tuple[Tuple[str, str], ...]] = {
     "ref_security_master": (
         ("instrument_id", "s"), ("display_name", "s"), ("short_name", "s"), ("list_date", "d"), ("delist_date", "d"),
         ("exchange", "s"), ("board", "s"), ("security_type", "s"), ("source", "s"), ("data_version", "s"),
@@ -52,15 +50,15 @@ _SCHEMA_SPEC: dict[str, tuple[tuple[str, str], ...]] = {
         ("sw_version", "s"), ("source", "s"), ("data_version", "s"),
     ),
 }
-_ARROW_SCHEMAS: dict[str, pa.Schema] = {ds: pa.schema([(c, _PA_TYPES[t]) for c, t in cols]) for ds, cols in _SCHEMA_SPEC.items()}
-TIER1_COLUMNS: dict[str, tuple[str, ...]] = {ds: tuple(c for c, _ in cols) for ds, cols in _SCHEMA_SPEC.items()}
-_TASK_PREFIXES: dict[str, str] = {
+_ARROW_SCHEMAS: Dict[str, pa.Schema] = {ds: pa.schema([(c, _PA_TYPES[t]) for c, t in cols]) for ds, cols in _SCHEMA_SPEC.items()}
+TIER1_COLUMNS: Dict[str, Tuple[str, ...]] = {ds: tuple(c for c, _ in cols) for ds, cols in _SCHEMA_SPEC.items()}
+_TASK_PREFIXES: Dict[str, str] = {
     "ref_security_master": "ak_t1_master_", "ref_trading_calendar": "ak_t1_cal_",
     "equity_st_status_1d": "ak_t1_st_", "equity_industry_membership_1d": "ak_t1_ind_",
 }
 
 
-def _parse_optional_date(value: Any) -> date | None:
+def _parse_optional_date(value: Any) -> Optional[date]:
     if value is None or value is pd.NaT:
         return None
     if isinstance(value, pd.Timestamp):
@@ -74,19 +72,21 @@ def _parse_optional_date(value: Any) -> date | None:
     text = str(value).strip()
     if not text or text.lower() in {"nat", "none", "null", "nan"}:
         return None
-    if (iso := _ISO_DATE_RE.fullmatch(text)) is not None:
-        return date.fromisoformat(iso.group(1))
+    iso = _ISO_DATE_RE.fullmatch(text)
+    if iso is not None:
+        return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
     ts = pd.Timestamp(text)
     return None if pd.isna(ts) else ts.date()
 
 
 def _parse_required_date(value: Any, *, field: str) -> date:
-    if (parsed := _parse_optional_date(value)) is None:
+    parsed = _parse_optional_date(value)
+    if parsed is None:
         raise ValueError(f"Missing or invalid {field}: {value!r}")
     return parsed
 
 
-def _clean_str(value: Any) -> str | None:
+def _clean_str(value: Any) -> Optional[str]:
     if value is None or (not isinstance(value, str) and pd.isna(value)):
         return None
     return str(value).strip() or None
@@ -99,8 +99,10 @@ def _strict_bool(value: Any, *, field: str) -> bool:
         return bool(int(value))
     if isinstance(value, (float, np.floating)) and not np.isnan(value) and float(value) in (0.0, 1.0):
         return bool(int(value))
-    if isinstance(value, str) and (low := value.strip().lower()) in {"true", "1", "false", "0"}:
-        return low in {"true", "1"}
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "1", "false", "0"}:
+            return low in {"true", "1"}
     raise ValueError(f"Invalid boolean value for {field}: {value!r}")
 
 
@@ -137,13 +139,13 @@ def infer_board(instrument_id: str) -> str:
     raise ValueError(f"Cannot infer A-share board for {instrument_id!r}")
 
 
-def resolve_sw_version(trade_date: date | str | datetime) -> str:
+def resolve_sw_version(trade_date: Union[date, str, datetime]) -> str:
     """Resolve Shenwan industry taxonomy version per contract §2.2."""
     td = _parse_required_date(trade_date, field="trade_date")
     return "sw_2008" if td <= SW_2008_LAST_DATE else ("sw_2014" if td < SW_2021_FIRST_DATE else "sw_2021")
 
 
-def _extract_raw_codes(raw_df: pd.DataFrame) -> list[Any]:
+def _extract_raw_codes(raw_df: pd.DataFrame) -> List[Any]:
     if "instrument_id" in raw_df.columns:
         return raw_df["instrument_id"].tolist()
     if "code" in raw_df.columns:
@@ -151,8 +153,8 @@ def _extract_raw_codes(raw_df: pd.DataFrame) -> list[Any]:
     return raw_df.index.tolist()
 
 
-def _retriable_st_errors() -> tuple[type[BaseException], ...]:
-    errors: list[type[BaseException]] = list(_RETRIABLE_API_ERRORS)
+def _retriable_st_errors() -> Tuple[Type[BaseException], ...]:
+    errors: List[Type[BaseException]] = list(_RETRIABLE_API_ERRORS)
     try:
         import jqdata.exceptions as jq_exc  # type: ignore[import-not-found]
     except ImportError:
@@ -203,8 +205,8 @@ def normalize_security_master(
 
 
 def normalize_trading_calendar(
-    trade_days: Sequence[Any], *, start_date: date | str = date(2005, 1, 1),
-    end_date: date | str | None = None, calendar_id: str = DEFAULT_CALENDAR_ID, source: str = DEFAULT_SOURCE,
+    trade_days: Sequence[Any], *, start_date: Union[date, str] = date(2005, 1, 1),
+    end_date: Optional[Union[date, str]] = None, calendar_id: str = DEFAULT_CALENDAR_ID, source: str = DEFAULT_SOURCE,
 ) -> pd.DataFrame:
     """Build contiguous natural-day ``main.ref_trading_calendar`` with exact open-day neighbors (I2)."""
     all_open = sorted({_parse_required_date(d, field="trade_day") for d in trade_days})
@@ -232,10 +234,10 @@ def normalize_trading_calendar(
 
 def active_stocks_in_range(
     master_df: pd.DataFrame, start_date: date, end_date: date
-) -> tuple[list[str], dict[str, tuple[date, date | None]]]:
+) -> Tuple[List[str], Dict[str, Tuple[date, Optional[date]]]]:
     """Return sorted active stocks (incl. delisted) overlapping ``[start_date, end_date]`` and lifecycle map."""
-    lifecycles: dict[str, tuple[date, date | None]] = {}
-    active: list[str] = []
+    lifecycles: Dict[str, Tuple[date, Optional[date]]] = {}
+    active: List[str] = []
     for row in master_df.itertuples(index=False):
         inst_id = normalize_instrument_id(row.instrument_id)
         list_d = _parse_required_date(row.list_date, field=f"list_date[{inst_id}]")
@@ -248,9 +250,9 @@ def active_stocks_in_range(
 
 def _validate_and_normalize_st_frame(
     raw_df: pd.DataFrame, *, requested_stocks: Sequence[str], start_date: date, end_date: date,
-    expected_trade_days: Sequence[date] | None, stock_lifecycles: Mapping[str, tuple[date, date | None]] | None,
+    expected_trade_days: Optional[Sequence[date]], stock_lifecycles: Optional[Mapping[str, Tuple[date, Optional[date]]]],
     source: str, data_version: str,
-) -> tuple[pd.DataFrame, int]:
+) -> Tuple[pd.DataFrame, int]:
     if not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
         raise ValueError(f"is_st returned empty or invalid frame for {start_date}..{end_date}")
     norm_cols = [normalize_instrument_id(c) for c in raw_df.columns]
@@ -264,7 +266,7 @@ def _validate_and_normalize_st_frame(
             raise ValueError(f"is_st date axis mismatch for {start_date}..{end_date}")
     elif any(d < start_date or d > end_date for d in norm_dates):
         raise ValueError(f"is_st dates out of range {start_date}..{end_date}")
-    rows, values = [], raw_df.to_numpy()
+    rows, values = [], raw_df.values
     for r_idx, td in enumerate(norm_dates):
         for c_idx, inst_id in enumerate(norm_cols):
             if stock_lifecycles is not None:
@@ -277,11 +279,11 @@ def _validate_and_normalize_st_frame(
 
 
 def extract_st_status(
-    jq_api: Any, *, stocks: Sequence[str], start_date: date | str, end_date: date | str,
-    trade_days: Sequence[date] | None = None, stock_lifecycles: Mapping[str, tuple[date, date | None]] | None = None,
-    source_codes: Mapping[str, str] | None = None, min_bisect_days: int = DEFAULT_MIN_BISECT_DAYS,
+    jq_api: Any, *, stocks: Sequence[str], start_date: Union[date, str], end_date: Union[date, str],
+    trade_days: Optional[Sequence[date]] = None, stock_lifecycles: Optional[Mapping[str, Tuple[date, Optional[date]]]] = None,
+    source_codes: Optional[Mapping[str, str]] = None, min_bisect_days: int = DEFAULT_MIN_BISECT_DAYS,
     source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
-) -> tuple[pd.DataFrame, int, int]:
+) -> Tuple[pd.DataFrame, int, int]:
     """Fetch ``equity_st_status_1d`` via ``get_extras('is_st', ...)`` with fail-closed recursive date bisection."""
     start_d, end_d = _parse_required_date(start_date, field="start_date"), _parse_required_date(end_date, field="end_date")
     if start_d > end_d:
@@ -299,7 +301,7 @@ def extract_st_status(
     retriable_errors = _retriable_st_errors()
     api_calls, api_raw_rows = 0, 0
 
-    def _fetch(lo: date, hi: date, sub_days: list[date] | None) -> list[pd.DataFrame]:
+    def _fetch(lo: date, hi: date, sub_days: Optional[List[date]]) -> List[pd.DataFrame]:
         nonlocal api_calls, api_raw_rows
         api_calls += 1
         try:
@@ -336,11 +338,11 @@ def extract_st_status(
 
 
 def normalize_industry_day(
-    raw_map: Mapping[str, Any], trade_date: date | str, *, allowed_stocks: set[str] | None = None,
+    raw_map: Mapping[str, Any], trade_date: Union[date, str], *, allowed_stocks: Optional[Set[str]] = None,
     source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
 ) -> pd.DataFrame:
     """Normalize one trading day's ``get_industry(stocks, date=d)`` dict with exact ``sw_version``."""
-    if not isinstance(raw_map, Mapping):
+    if not isinstance(raw_map, _MappingABC):
         raise ValueError(f"get_industry returned non-mapping on {trade_date!r}")
     td = _parse_required_date(trade_date, field="trade_date")
     sw_ver, rows, seen = resolve_sw_version(td), [], set()
@@ -349,8 +351,8 @@ def normalize_industry_day(
         if (allowed_stocks is not None and inst_id not in allowed_stocks) or inst_id in seen:
             raise ValueError(f"Unexpected or duplicate stock {inst_id!r} in get_industry on {td}")
         seen.add(inst_id)
-        entry = payload if isinstance(payload, Mapping) else {}
-        sw1, sw2, zjw = (entry.get(k) if isinstance(entry.get(k), Mapping) else {} for k in ("sw_l1", "sw_l2", "zjw"))
+        entry = payload if isinstance(payload, _MappingABC) else {}
+        sw1, sw2, zjw = (entry.get(k) if isinstance(entry.get(k), _MappingABC) else {} for k in ("sw_l1", "sw_l2", "zjw"))
         rows.append((
             inst_id, td, _clean_str(sw1.get("industry_code")), _clean_str(sw1.get("industry_name")),
             _clean_str(sw2.get("industry_code")), _clean_str(sw2.get("industry_name")),
@@ -361,9 +363,9 @@ def normalize_industry_day(
 
 
 def extract_industry_membership(
-    jq_api: Any, *, trade_days: Sequence[date], stock_lifecycles: Mapping[str, tuple[date, date | None]],
-    source_codes: Mapping[str, str] | None = None, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
-) -> tuple[pd.DataFrame, int, int]:
+    jq_api: Any, *, trade_days: Sequence[date], stock_lifecycles: Mapping[str, Tuple[date, Optional[date]]],
+    source_codes: Optional[Mapping[str, str]] = None, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
+) -> Tuple[pd.DataFrame, int, int]:
     """Fetch ``equity_industry_membership_1d`` day-by-day over active stocks for one quarter chunk."""
     days = sorted({_parse_required_date(d, field="trade_date") for d in trade_days})
     if not days:
@@ -376,7 +378,7 @@ def extract_industry_membership(
         api_calls += 1
         api_active = [source_codes.get(i, i) if source_codes else i for i in active]
         raw_map = jq_api.get_industry(api_active, date=td.isoformat())
-        if not isinstance(raw_map, Mapping) or not raw_map:
+        if not isinstance(raw_map, _MappingABC) or not raw_map:
             raise ValueError(f"get_industry returned empty or invalid payload on {td}")
         api_raw_rows += len(raw_map)
         frames.append(normalize_industry_day(raw_map, td, allowed_stocks=set(active), source=source, data_version=data_version))
@@ -388,14 +390,17 @@ def extract_industry_membership(
 def _write_chunk_artifacts(
     dataset: str, df: pd.DataFrame, *, chunk_id: str, config_sha256: str, parquet_path: Path,
     result_path: Path, api_calls: int, api_raw_rows: int, quarantined_rows: int = 0,
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     if df.empty:
         raise ValueError(f"Refusing to emit empty chunk {chunk_id!r} for {dataset!r}")
-    table = pa.Table.from_pandas(df.loc[:, list(TIER1_COLUMNS[dataset])], schema=_ARROW_SCHEMAS[dataset], preserve_index=False)
+    table = pa.Table.from_arrays(
+        [pa.array(df[col].tolist(), type=_PA_TYPES[typ], from_pandas=True) for col, typ in _SCHEMA_SPEC[dataset]],
+        schema=_ARROW_SCHEMAS[dataset],
+    )
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, parquet_path)
+    pq.write_table(table, str(parquet_path))
     row_count = int(table.num_rows)
-    sidecar: dict[str, Any] = {
+    sidecar: Dict[str, Any] = {
         "dataset": dataset, "chunk_id": chunk_id, "config_sha256": config_sha256,
         "sha256": hashlib.sha256(parquet_path.read_bytes()).hexdigest(), "rows": row_count,
         "row_count": row_count, "api_calls": int(api_calls), "api_raw_rows": int(api_raw_rows),
@@ -405,12 +410,13 @@ def _write_chunk_artifacts(
     return sidecar
 
 
-def run_remote_chunk(config_path: str | Path, *, jq_api: Any | None = None, output_dir: str | Path | None = None) -> dict[str, Any]:
+def run_remote_chunk(config_path: Union[str, Path], *, jq_api: Any = None, output_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     """Execute one Tier-1 chunk config on JoinQuant Research and emit ``.parquet`` + ``.result.json``."""
     cfg_path = Path(config_path)
     cfg_bytes = cfg_path.read_bytes()
     config_sha256, cfg = hashlib.sha256(cfg_bytes).hexdigest(), json.loads(cfg_bytes.decode("utf-8"))
-    if not isinstance(cfg, dict) or (dataset := str(cfg.get("dataset") or "").strip()) not in TIER1_COLUMNS:
+    dataset = str(cfg.get("dataset") or "").strip() if isinstance(cfg, dict) else ""
+    if not isinstance(cfg, dict) or dataset not in TIER1_COLUMNS:
         raise ValueError(f"Invalid config or unsupported Tier-1 dataset: {cfg!r}")
     stem = cfg_path.name[:-len(".config.json")] if cfg_path.name.endswith(".config.json") else cfg_path.stem
     chunk_id = str(cfg.get("chunk_id") or stem).strip()
@@ -460,11 +466,11 @@ def run_remote_chunk(config_path: str | Path, *, jq_api: Any | None = None, outp
 
 
 def build_tier1_window_configs(
-    work_dir: str | Path, *, start_date: str | date = "2007-01-04", end_date: str | date = "2026-12-14",
-    calendar_start: str | date = "2005-01-01", calendar_end: str | date = "2026-12-31",
-    remote_extractor: str = DEFAULT_REMOTE_EXTRACTOR, rolling_notebook: str | None = None,
-    protected_remote_names: frozenset[str] = frozenset(), source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
-) -> dict[str, WindowConfig]:
+    work_dir: Union[str, Path], *, start_date: Union[str, date] = "2007-01-04", end_date: Union[str, date] = "2026-12-14",
+    calendar_start: Union[str, date] = "2005-01-01", calendar_end: Union[str, date] = "2026-12-31",
+    remote_extractor: str = DEFAULT_REMOTE_EXTRACTOR, rolling_notebook: Optional[str] = None,
+    protected_remote_names: FrozenSet[str] = frozenset(), source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
+) -> Dict[str, "WindowConfig"]:
     """Build local ``WindowConfig`` plans for all four Tier-1 ``main`` tables."""
     from data_pipeline.extractors.jq_window_orchestrator import ChunkSpec, WindowConfig
 
@@ -472,19 +478,20 @@ def build_tier1_window_configs(
     cal_s, cal_e = _parse_required_date(calendar_start, field="calendar_start"), _parse_required_date(calendar_end, field="calendar_end")
     if start_d > end_d or cal_s > cal_e:
         raise ValueError("Window start_date must not follow end_date")
-    common: dict[str, Any] = {
+    common: Dict[str, Any] = {
         "remote_extractor": remote_extractor, "work_dir": Path(work_dir),
         "rolling_notebook": rolling_notebook, "protected_remote_names": protected_remote_names,
     }
     q_bounds = ((1, 1, 3, 31), (4, 1, 6, 30), (7, 1, 9, 30), (10, 1, 12, 31))
     yearly = [(f"{yr}", max(start_d, date(yr, 1, 1)), min(end_d, date(yr, 12, 31))) for yr in range(start_d.year, end_d.year + 1)]
-    quarterly = [
-        (f"{yr}Q{qi}", lo, hi) for yr in range(start_d.year, end_d.year + 1)
-        for qi, (sm, sd, em, ed) in enumerate(q_bounds, start=1)
-        if (lo := max(start_d, date(yr, sm, sd))) <= (hi := min(end_d, date(yr, em, ed)))
-    ]
+    quarterly: List[Tuple[str, date, date]] = []
+    for yr in range(start_d.year, end_d.year + 1):
+        for qi, (sm, sd, em, ed) in enumerate(q_bounds, start=1):
+            lo, hi = max(start_d, date(yr, sm, sd)), min(end_d, date(yr, em, ed))
+            if lo <= hi:
+                quarterly.append((f"{yr}Q{qi}", lo, hi))
 
-    def _mk(ds: str, specs: Sequence[tuple[str, dict[str, Any]]]) -> WindowConfig:
+    def _mk(ds: str, specs: Sequence[Tuple[str, Dict[str, Any]]]) -> "WindowConfig":
         chunks = tuple(ChunkSpec(cid, {"dataset": ds, "chunk_id": cid, "source": source, **extra}) for cid, extra in specs)
         return WindowConfig(dataset=ds, task_prefix=_TASK_PREFIXES[ds], expected_columns=TIER1_COLUMNS[ds], chunks=chunks, **common)
 
@@ -500,14 +507,15 @@ def build_tier1_window_configs(
     }
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     """Remote JoinQuant CLI entry point accepting ``--config <chunk.config.json>``."""
     parser = argparse.ArgumentParser(prog="jq_gapfill_tier1")
     parser.add_argument("config_pos", nargs="?", default=None, help="Path to chunk .config.json")
     parser.add_argument("--config", dest="config_opt", default=None, help="Path to chunk .config.json")
     parser.add_argument("--output-dir", default=None, help="Optional output directory override")
     args = parser.parse_args(argv)
-    if not (cfg_arg := args.config_opt or args.config_pos):
+    cfg_arg = args.config_opt or args.config_pos
+    if not cfg_arg:
         parser.error("config path is required via --config or positional argument")
     print(json.dumps(run_remote_chunk(cfg_arg, output_dir=args.output_dir), sort_keys=True, ensure_ascii=False))
     return 0
