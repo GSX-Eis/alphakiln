@@ -15,15 +15,15 @@ from utils.contracts.factor_contract import effective_factor_contract, explicit_
 from utils.data_revision import capture_factor_inputs, frame_digest
 from utils.market_db.identity import slot_market_db_identity
 from utils.pit_replay import resolve_warmup_sessions
-from utils.slots.intraday_clock import (
-    DEFAULT_INTRADAY_CHUNK_SESSIONS,
-    IntradaySessionSchedule,
-    iter_lazy_intraday_session_chunks,
-    resolve_intraday_chunk_sessions,
+from utils.slots.intraday_clock import IntradaySessionSchedule, iter_lazy_intraday_session_chunks
+from utils.slots.intraday_protocol import (
+    DEFAULT_INTRADAY_CHUNK_SESSIONS, INTRADAY_STREAMING_MODES, _PROOF_KEYS,
+    build_intraday_streaming_proof, factor_supports_two_stage_intraday,
+    intraday_streaming_proof_matches, is_intraday_to_daily_bar_slot,
+    is_protocol_only_two_stage_intraday, resolve_intraday_chunk_sessions,
+    resolve_overlap_sessions, validate_intraday_streaming_proof,
 )
 
-INTRADAY_STREAMING_MODES: tuple[str, ...] = ("two_stage", "overlap_window")
-_PROOF_KEYS = frozenset({"mode", "chunk_sessions", "overlap_sessions"})
 _BAR_KEYS, _SESSION_KEYS, _AVAILABLE = ["timestamp_utc", "instrument_id"], ["session_id", "instrument_id"], "signal_available_at"
 _COMPACT_GRID_COLS = ("timestamp_utc", "instrument_id", "session_id", "observed", "frequency", "is_complete")
 _STAGE1_META_COLS = frozenset({"session_id", "instrument_id", "timestamp_utc", "observed"})
@@ -34,46 +34,6 @@ class TwoStageIntradayFactor(Protocol):
     def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame: ...
     def calculate_daily_from_reduced(self, daily_panel: pd.DataFrame) -> pd.DataFrame: ...
 
-
-def is_intraday_to_daily_bar_slot(factor: Any) -> bool:
-    route = getattr(factor, "_frequency_route", None)
-    return bool(route is not None and route.bar_grid and getattr(route.frequency, "kind", None) == "intraday" and getattr(factor, "output_frequency", None) in ("1d", "daily"))
-
-def factor_supports_two_stage_intraday(factor: Any) -> bool:
-    return callable(getattr(factor, "reduce_intraday_session", None)) and callable(getattr(factor, "calculate_daily_from_reduced", None))
-
-def is_protocol_only_two_stage_intraday(factor: Any, factor_base_cls: type) -> bool:
-    return is_intraday_to_daily_bar_slot(factor) and factor_supports_two_stage_intraday(factor) and isinstance(factor, factor_base_cls) and type(factor).calculate_factor is factor_base_cls.calculate_factor
-
-def resolve_overlap_sessions(factor: Any) -> int | None:
-    if explicit_pit_window(factor) is not None: return None
-    cands = [w] if (w := resolve_warmup_sessions(factor)) > 0 else []
-    if (lb := effective_factor_contract(factor).lookback_sessions) is not None: cands.append(lb)
-    for attr in ("lookback_sessions", "LOOKBACK_SESSIONS"):
-        if (val := getattr(factor, attr, None)) is not None and (p := validate_positive_sessions(val, field_name=attr)) is not None: cands.append(p)
-    return max(cands) if cands else None
-
-def build_intraday_streaming_proof(factor: Any, mode: str) -> dict[str, Any]:
-    if mode not in INTRADAY_STREAMING_MODES: raise ValueError(f"Unsupported intraday streaming mode: {mode!r}")
-    cs, ov = resolve_intraday_chunk_sessions(factor), (resolve_overlap_sessions(factor) if mode == "overlap_window" else None)
-    if mode == "overlap_window" and ov is None: raise ValueError("overlap_window proof requires finite overlap_sessions")
-    return {"mode": mode, "chunk_sessions": cs, "overlap_sessions": ov}
-
-def validate_intraday_streaming_proof(proof: Any) -> dict[str, Any] | None:
-    if not isinstance(proof, Mapping) or set(proof.keys()) != _PROOF_KEYS: return None
-    mode, cs, ov = proof["mode"], proof["chunk_sessions"], proof["overlap_sessions"]
-    if mode not in INTRADAY_STREAMING_MODES or type(cs) is not int or cs < 1: return None
-    if (mode == "two_stage" and ov is not None) or (mode == "overlap_window" and (type(ov) is not int or ov < 1)): return None
-    return {"mode": mode, "chunk_sessions": cs, "overlap_sessions": ov}
-
-def intraday_streaming_proof_matches(factor: Any, proof: Any) -> str | None:
-    p = validate_intraday_streaming_proof(proof)
-    if p is None or not is_intraday_to_daily_bar_slot(factor): return None
-    try:
-        if resolve_intraday_chunk_sessions(factor) != p["chunk_sessions"]: return None
-        if p["mode"] == "two_stage": return "two_stage" if factor_supports_two_stage_intraday(factor) else None
-        return "overlap_window" if (not factor_supports_two_stage_intraday(factor) and resolve_overlap_sessions(factor) == p["overlap_sessions"]) else None
-    except (TypeError, ValueError): return None
 
 def daily_keys_from_bar_grid(chunk_grid: pd.DataFrame) -> pd.DataFrame:
     if chunk_grid.empty:

@@ -11,7 +11,7 @@ import time as time
 import gc as gc
 
 from utils.factor_core import (bar_bridge as _bar_bridge, cache as _cache, execution as _execution,
-    legacy_storage as _legacy_storage, slot_binding as _slot_binding,
+    intraday_streaming as _intraday_streaming, legacy_storage as _legacy_storage, slot_binding as _slot_binding,
     slot_execution_mode as _slot_execution_mode, slot_fast_path as _slot_fast_path, slot_replay as _slot_replay)
 
 try:
@@ -308,6 +308,8 @@ class FactorBase:
     @staticmethod
     def _slot_execution_bindings() -> tuple: return (FactorBase, StockFilter, apply_pit_adjustment, _cache, _slot_execution_mode, _slot_fast_path)
     _slot_replay_module = staticmethod(lambda: _slot_replay)
+    _bar_bridge_module = staticmethod(lambda: _bar_bridge)
+    _intraday_streaming_module = staticmethod(lambda: _intraday_streaming)
 
     def get_incremental_engine(self):
         """Return an optional built-in incremental engine spec for Slot execution."""
