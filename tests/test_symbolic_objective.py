@@ -870,44 +870,45 @@ def test_estimate_pbo_dual_sided_embargo_matches_oracle(
 
 @pytest.mark.parametrize("perturbation", [1e6, -1e6])
 def test_estimate_pbo_i1_embargoed_zone_perturbation_invariance(
+    monkeypatch: pytest.MonkeyPatch,
     perturbation: float,
 ) -> None:
-    """NERE-3608 C4 (I1): extreme +/-1e6 edits in embargoed OOS rows have zero effect on PBO."""
-    dates = pd.bdate_range("2024-01-02", periods=8)
-    # 2 blocks of 4 rows: block 0 = [0,1,2,3], block 1 = [4,5,6,7], embargo = 2.
-    # Kept OOS rows are [0, 1] (when IS={1}) and [6, 7] (when IS={0});
-    # Embargoed OOS rows are [2, 3] and [4, 5].
-    if perturbation > 0:
-        # Candidate 1 always wins IS (mean 5.5 vs 1.0) and always loses un-embargoed OOS (1.0 < 2.0).
-        base_c1 = np.array([1.0, 1.0, 10.0, 10.0, 10.0, 10.0, 1.0, 1.0])
-        base_c2 = np.array([2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0])
-        pert_c1 = base_c1.copy()
-        pert_c1[2:6] = perturbation
-        pert_c2 = base_c2.copy()
-    else:
-        # Candidate 1 always wins IS (mean 0.5 vs -4.0) and always loses un-embargoed OOS (1.0 < 2.0).
-        base_c1 = np.array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0])
-        base_c2 = np.array([2.0, 2.0, -10.0, -10.0, -10.0, -10.0, 2.0, 2.0])
-        pert_c1 = base_c1.copy()
-        pert_c2 = base_c2.copy()
-        pert_c2[2:6] = perturbation
-
-    base_res = reranker_mod._estimate_pbo(
-        {1: pd.Series(base_c1, index=dates), 2: pd.Series(base_c2, index=dates)},
-        n_blocks=2,
-        embargo=2,
-        min_candidates=2,
-        sign_by_candidate={1: 1.0, 2: 1.0},
+    """NERE-3608 C4 (I1): +/-1e6 edits in embargoed rows preserve per-fold oos_perf and PBO."""
+    dates = pd.bdate_range("2025-01-02", periods=8)
+    values = np.array(
+        [
+            [1.0, 4.0],
+            [2.0, 5.0],
+            [12.0, 0.0],
+            [12.0, 0.0],
+            [12.0, 0.0],
+            [12.0, 0.0],
+            [3.0, 6.0],
+            [4.0, 7.0],
+        ],
+        dtype=float,
     )
-    pert_res = reranker_mod._estimate_pbo(
-        {1: pd.Series(pert_c1, index=dates), 2: pd.Series(pert_c2, index=dates)},
-        n_blocks=2,
-        embargo=2,
-        min_candidates=2,
-        sign_by_candidate={1: 1.0, 2: 1.0},
-    )
+    perturbed = values.copy()
+    perturbed[2:6, int(perturbation < 0)] = perturbation
 
-    assert base_res["available"] is True and pert_res["available"] is True
-    assert base_res["n_combos"] == 2 and pert_res["n_combos"] == 2
-    assert base_res["value"] == pytest.approx(1.0, abs=1e-12)
-    assert pert_res["value"] == pytest.approx(base_res["value"], abs=1e-12)
+    seen: list[np.ndarray] = []
+    orig_rank = pd.Series.rank
+
+    def capture_oos(series: pd.Series, *args: object, **kwargs: object) -> pd.Series:
+        seen.append(series.to_numpy(copy=True))
+        return orig_rank(series, *args, **kwargs)
+
+    monkeypatch.setattr(pd.Series, "rank", capture_oos)
+    for rows in (values, perturbed):
+        seen.clear()
+        result = reranker_mod._estimate_pbo(
+            {i + 1: pd.Series(rows[:, i], index=dates) for i in range(2)},
+            n_blocks=2,
+            embargo=2,
+            min_candidates=2,
+            sign_by_candidate={1: 1.0, 2: 1.0},
+        )
+        np.testing.assert_array_equal(seen, [[3.5, 6.5], [1.5, 4.5]])
+        assert result["available"] is True
+        assert result["n_combos"] == 2
+        assert result["value"] == pytest.approx(1.0, abs=1e-12)
