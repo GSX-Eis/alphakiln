@@ -696,3 +696,218 @@ def test_proxy_monotonicity_empty_inner_bucket() -> None:
     d = pd.Series(pd.to_datetime(["2024-01-02"] * 10))
     _, mono = obj.top_excess_return_by_date(p, y, d, quantiles=5)
     assert mono.iloc[0] == pytest.approx(1.0, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# CSCV PBO neighbor-aware embargo clamping (NERE-3608)
+# ---------------------------------------------------------------------------
+
+
+def _pbo_reference_oracle(
+    values: np.ndarray,
+    *,
+    n_blocks: int,
+    embargo: int,
+) -> tuple[bool, float | None, int]:
+    """Explicit index-membership oracle for CSCV PBO embargo exclusion."""
+    from itertools import combinations
+    import math
+
+    s_blocks = n_blocks - (n_blocks % 2)
+    n_dates, n_candidates = values.shape
+    blocks = [
+        np.asarray(part, dtype=np.int64)
+        for part in np.array_split(np.arange(n_dates), s_blocks)
+    ]
+    embargo_rows = max(0, int(embargo))
+    logits: list[float] = []
+    for is_blocks in combinations(range(s_blocks), s_blocks // 2):
+        is_set = set(is_blocks)
+        is_rows = np.concatenate([blocks[i] for i in is_set])
+        oos_rows_list: list[int] = []
+        for j, block in enumerate(blocks):
+            if j in is_set:
+                continue
+            block_len = int(block.size)
+            for local_idx, row_idx in enumerate(block.tolist()):
+                if (j - 1) in is_set and local_idx < embargo_rows:
+                    continue
+                if (j + 1) in is_set and local_idx >= block_len - embargo_rows:
+                    continue
+                oos_rows_list.append(row_idx)
+        if not oos_rows_list:
+            continue
+        oos_rows = np.asarray(oos_rows_list, dtype=np.int64)
+        is_perf = np.nanmean(values[is_rows, :], axis=0)
+        oos_perf = np.nanmean(values[oos_rows, :], axis=0)
+        if not np.any(np.isfinite(is_perf)) or not np.any(np.isfinite(oos_perf)):
+            continue
+        best = int(np.nanargmax(is_perf))
+        ranks = pd.Series(oos_perf).rank(method="average").to_numpy()
+        rel = min(max(float(ranks[best] / (n_candidates + 1)), 1e-6), 1.0 - 1e-6)
+        logits.append(math.log(rel / (1.0 - rel)))
+    if not logits:
+        return False, None, 0
+    arr = np.asarray(logits, dtype=float)
+    return True, float(np.mean(arr <= 0.0)), int(arr.size)
+
+
+@pytest.mark.parametrize(
+    ("embargo", "expected_available", "expected_reason", "expected_combos"),
+    [
+        (0, True, "ok", 2),
+        (1, True, "ok", 2),
+        (2, False, "no_valid_splits", 0),
+        (3, False, "no_valid_splits", 0),
+        (4, False, "no_valid_splits", 0),
+    ],
+)
+def test_estimate_pbo_embargo_clamps_right_and_critical_lengths(
+    embargo: int,
+    expected_available: bool,
+    expected_reason: str,
+    expected_combos: int,
+) -> None:
+    """NERE-3608 C1/C2: right-edge embargo >= block_len must never wrap via negative stop."""
+    dates = pd.bdate_range("2024-01-02", periods=4)
+    ic_by_candidate = {
+        1: pd.Series([0.9, 0.8, 0.7, 0.6], index=dates),
+        2: pd.Series([0.1, 0.2, 0.3, 0.4], index=dates),
+    }
+    res = reranker_mod._estimate_pbo(
+        ic_by_candidate,
+        n_blocks=2,
+        embargo=embargo,
+        min_candidates=2,
+        sign_by_candidate={1: 1.0, 2: 1.0},
+    )
+
+    assert res["available"] is expected_available
+    assert res["reason"] == expected_reason
+    assert res["n_combos"] == expected_combos
+    assert res["embargo"] == embargo
+    assert res["sign_source"] == "pre_window"
+    assert res["sign_fallback_count"] == 0
+    if expected_available:
+        assert res["blocks_used"] == 2
+        assert res["n_dates"] == 4
+        assert res["value"] == pytest.approx(0.0, abs=1e-12)
+    else:
+        assert res["value"] is None
+
+
+@pytest.mark.parametrize(
+    ("n_dates", "n_blocks", "embargo"),
+    [
+        (12, 4, 1),  # C3: 4 blocks x 3 rows, dual-sided keeps only middle row
+        (12, 4, 2),  # C3: 4 blocks x 3 rows, dual-sided start=2 > 3-2=1 -> empty
+        (12, 4, 3),  # C3: embargo == block_len on 4-block layout
+        (12, 4, 4),  # C3: embargo > block_len on 4-block layout
+        (20, 4, 3),  # C3: dual-sided e < L < 2e (old code leaked rows[3:][:-1])
+        (10, 4, 2),  # uneven array_split [3, 3, 2, 2] with dual-sided embargo
+        (10, 4, 3),  # uneven array_split [3, 3, 2, 2] with embargo > shorter blocks
+    ],
+)
+def test_estimate_pbo_dual_sided_embargo_matches_oracle(
+    n_dates: int, n_blocks: int, embargo: int
+) -> None:
+    """NERE-3608 C3: dual-sided and uneven-block embargo matches exact index-exclusion oracle."""
+    dates = pd.bdate_range("2024-01-02", periods=n_dates)
+    c1 = np.full(n_dates, 1.0, dtype=float)
+    c2 = np.full(n_dates, 2.0, dtype=float)
+    # Plant extreme spikes inside dual-sided embargo interiors (e.g. block 1 & 2)
+    # so any leaked row flips OOS ranking against the reference oracle.
+    if n_dates == 12:
+        # Block 1 = [3, 4, 5], Block 2 = [6, 7, 8]; middle rows are 4 & 7, edges 3,5,6,8.
+        # Under embargo=1, dual-sided OOS blocks keep ONLY rows 4 & 7 (-100 vs +100 -> PBO=2/6);
+        # leaking edges (+1e6) or dropping rows 4 & 7 flips PBO to 0.0.
+        # Under embargo=2, dual-sided OOS blocks are empty -> PBO=0.0.
+        c1[:] = 10.0
+        c2[:] = 0.0
+        c1[[3, 5, 6, 8]] = 1e6
+        c2[[3, 5, 6, 8]] = 0.0
+        c1[[4, 7]] = -100.0
+        c2[[4, 7]] = 100.0
+    elif n_dates == 20:
+        # Block 1 = [5..9], Block 2 = [10..14]; row 8 & 13 leaked under old rows[3:][:2-3].
+        c1[[8, 13]] = 1e6
+        c2[[8, 13]] = 0.0
+    else:
+        rng = np.random.default_rng(3608 + n_dates * 10 + embargo)
+        c1 = rng.normal(0.1, 0.5, size=n_dates)
+        c2 = rng.normal(0.05, 0.5, size=n_dates)
+
+    ic_by_candidate = {
+        1: pd.Series(c1, index=dates),
+        2: pd.Series(c2, index=dates),
+    }
+    res = reranker_mod._estimate_pbo(
+        ic_by_candidate,
+        n_blocks=n_blocks,
+        embargo=embargo,
+        min_candidates=2,
+        sign_by_candidate={1: 1.0, 2: 1.0},
+    )
+    expected_avail, expected_val, expected_combos = _pbo_reference_oracle(
+        np.column_stack([c1, c2]),
+        n_blocks=n_blocks,
+        embargo=embargo,
+    )
+
+    assert res["available"] is expected_avail
+    assert res["n_combos"] == expected_combos
+    if expected_avail:
+        assert res["reason"] == "ok"
+        assert res["value"] == pytest.approx(expected_val, abs=1e-12)
+        if (n_dates, n_blocks, embargo) == (12, 4, 1):
+            assert res["value"] == pytest.approx(2.0 / 6.0, abs=1e-12)
+        elif (n_dates, n_blocks, embargo) == (12, 4, 2):
+            assert res["value"] == pytest.approx(0.0, abs=1e-12)
+    else:
+        assert res["reason"] == "no_valid_splits"
+        assert res["value"] is None
+
+
+@pytest.mark.parametrize("perturbation", [1e6, -1e6])
+def test_estimate_pbo_i1_embargoed_zone_perturbation_invariance(
+    perturbation: float,
+) -> None:
+    """NERE-3608 C4 (I1): extreme +/-1e6 edits in embargoed OOS rows have zero effect on PBO."""
+    dates = pd.bdate_range("2024-01-02", periods=8)
+    # 2 blocks of 4 rows: block 0 = [0,1,2,3], block 1 = [4,5,6,7], embargo = 2.
+    # Kept OOS rows are [0, 1] (when IS={1}) and [6, 7] (when IS={0});
+    # Embargoed OOS rows are [2, 3] and [4, 5].
+    if perturbation > 0:
+        # Candidate 1 always wins IS (mean 5.5 vs 1.0) and always loses un-embargoed OOS (1.0 < 2.0).
+        base_c1 = np.array([1.0, 1.0, 10.0, 10.0, 10.0, 10.0, 1.0, 1.0])
+        base_c2 = np.array([2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0])
+        pert_c1 = base_c1.copy()
+        pert_c1[2:6] = perturbation
+        pert_c2 = base_c2.copy()
+    else:
+        # Candidate 1 always wins IS (mean 0.5 vs -4.0) and always loses un-embargoed OOS (1.0 < 2.0).
+        base_c1 = np.array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0])
+        base_c2 = np.array([2.0, 2.0, -10.0, -10.0, -10.0, -10.0, 2.0, 2.0])
+        pert_c1 = base_c1.copy()
+        pert_c2 = base_c2.copy()
+        pert_c2[2:6] = perturbation
+
+    base_res = reranker_mod._estimate_pbo(
+        {1: pd.Series(base_c1, index=dates), 2: pd.Series(base_c2, index=dates)},
+        n_blocks=2,
+        embargo=2,
+        min_candidates=2,
+        sign_by_candidate={1: 1.0, 2: 1.0},
+    )
+    pert_res = reranker_mod._estimate_pbo(
+        {1: pd.Series(pert_c1, index=dates), 2: pd.Series(pert_c2, index=dates)},
+        n_blocks=2,
+        embargo=2,
+        min_candidates=2,
+        sign_by_candidate={1: 1.0, 2: 1.0},
+    )
+
+    assert base_res["available"] is True and pert_res["available"] is True
+    assert base_res["n_combos"] == 2 and pert_res["n_combos"] == 2
+    assert base_res["value"] == pytest.approx(1.0, abs=1e-12)
+    assert pert_res["value"] == pytest.approx(base_res["value"], abs=1e-12)
