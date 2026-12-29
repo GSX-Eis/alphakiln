@@ -1,6 +1,7 @@
 """Spec-First, I1/I2 invariant, and standalone remote tests for Tier-1 JQ extractor (NERE-3660)."""
 from __future__ import annotations
 
+import ast
 from datetime import date, timedelta
 import json
 import os
@@ -551,3 +552,386 @@ def test_st_never_retries_below_one_month() -> None:
             trade_days=[date(2025, 1, 3), date(2025, 2, 7)],
         )
     assert spans == [45]
+
+
+# ---------------------------------------------------------------------------
+# NERE-3675 Spec-First C1–C5: Py3.6.15 / pandas 0.23.4 / pyarrow 2.0.0 guards
+# ---------------------------------------------------------------------------
+_PY36_REMOTE_EXTRACTORS: tuple[str, ...] = (
+    "data_pipeline/extractors/jq_gapfill_tier1.py",
+    "data_pipeline/extractors/jq_gapfill_tier2.py",
+    "data_pipeline/extractors/jq_gapfill_tier3_corp.py",
+)
+_PEP585_BUILTINS = frozenset({"list", "dict", "tuple", "set", "frozenset", "type"})
+_FORBIDDEN_TYPING_NAMES = frozenset({"Protocol", "Literal", "Final", "TypedDict"})
+_FORBIDDEN_ATTR_APIS = frozenset({"fromisoformat", "file_digest", "to_numpy"})
+
+
+def _iter_annotation_exprs(tree: ast.AST) -> list[ast.AST]:
+    exprs: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.returns is not None:
+                exprs.append(node.returns)
+            all_args = [
+                *getattr(node.args, "posonlyargs", ()),
+                *node.args.args,
+                *node.args.kwonlyargs,
+            ]
+            if node.args.vararg is not None:
+                all_args.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                all_args.append(node.args.kwarg)
+            exprs.extend(a.annotation for a in all_args if a.annotation is not None)
+        elif isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            exprs.append(node.annotation)
+    return exprs
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _scan_py36_syntax_and_imports(src: str) -> list[str]:
+    tree = ast.parse(src)
+    violations: list[str] = []
+    abc_names: set[str] = set()
+    abc_modules: set[str] = set()
+    typing_names: set[str] = set()
+    typing_modules: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "__future__" and any(a.name == "annotations" for a in node.names):
+                violations.append(f"L{node.lineno}: forbidden `from __future__ import annotations`")
+            elif mod == "dataclasses" or mod.startswith("dataclasses."):
+                violations.append(f"L{node.lineno}: forbidden import from `{mod}`")
+            elif mod == "collections.abc":
+                abc_names.update(a.asname or a.name for a in node.names)
+            elif mod == "collections":
+                for a in node.names:
+                    if a.name == "abc":
+                        abc_modules.add(a.asname or "abc")
+            elif mod == "typing":
+                for a in node.names:
+                    typing_names.add(a.asname or a.name)
+                    if a.name in _FORBIDDEN_TYPING_NAMES:
+                        violations.append(f"L{node.lineno}: forbidden `typing.{a.name}`")
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "dataclasses" or a.name.startswith("dataclasses."):
+                    violations.append(f"L{node.lineno}: forbidden `import {a.name}`")
+                elif a.name == "collections.abc":
+                    abc_modules.add(a.asname or "collections.abc")
+                elif a.name == "collections":
+                    abc_modules.add(f"{a.asname or 'collections'}.abc")
+                elif a.name == "typing":
+                    typing_modules.add(a.asname or "typing")
+        elif isinstance(node, ast.NamedExpr):
+            violations.append(f"L{node.lineno}: forbidden walrus operator `:=`")
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in typing_modules
+            and node.attr in _FORBIDDEN_TYPING_NAMES
+        ):
+            violations.append(f"L{node.lineno}: forbidden `{node.value.id}.{node.attr}`")
+
+    def _is_abc_ref(val: ast.AST) -> bool:
+        if isinstance(val, ast.Name) and val.id in abc_names:
+            return True
+        if isinstance(val, ast.Attribute):
+            return _dotted_name(val.value) in abc_modules
+        return False
+
+    def _is_typing_ref(val: ast.AST) -> bool:
+        if isinstance(val, ast.Name) and val.id in typing_names:
+            return True
+        if isinstance(val, ast.Attribute):
+            return _dotted_name(val.value) in typing_modules
+        return False
+
+    def _is_runtime_type_alias_rhs(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Subscript):
+            if _is_typing_ref(expr.value) or _is_abc_ref(expr.value):
+                return True
+            if isinstance(expr.value, ast.Name) and expr.value.id in _PEP585_BUILTINS:
+                return True
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return any(
+                (isinstance(n, ast.Constant) and n.value is None)
+                or (isinstance(n, ast.Name) and n.id in (_PEP585_BUILTINS | typing_names | {"int", "str", "float", "bool", "bytes", "object"}))
+                or (isinstance(n, ast.Subscript) and (_is_typing_ref(n.value) or _is_abc_ref(n.value)))
+                for n in ast.walk(expr)
+            )
+        return False
+
+    type_exprs: list[ast.AST] = _iter_annotation_exprs(tree)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and _is_runtime_type_alias_rhs(stmt.value):
+            type_exprs.append(stmt.value)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and (_is_typing_ref(node.value) or _is_abc_ref(node.value)):
+            type_exprs.append(node)
+
+    for expr in type_exprs:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                violations.append(f"L{sub.lineno}: forbidden PEP 604 union `|` in annotation/type alias")
+            elif isinstance(sub, ast.Subscript):
+                if isinstance(sub.value, ast.Name) and sub.value.id in _PEP585_BUILTINS:
+                    violations.append(f"L{sub.lineno}: forbidden PEP 585 `{sub.value.id}[...]` in annotation/type alias")
+                elif _is_abc_ref(sub.value):
+                    violations.append(f"L{sub.lineno}: forbidden `collections.abc` subscript in annotation/type alias")
+
+    return list(dict.fromkeys(violations))
+
+
+def _scan_py36_forbidden_apis(src: str) -> list[str]:
+    tree = ast.parse(src)
+    violations: list[str] = []
+    pd_aliases: set[str] = {"pd", "pandas"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "pandas":
+                    pd_aliases.add(a.asname or "pandas")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_ATTR_APIS:
+                violations.append(f"L{node.lineno}: forbidden `.{node.attr}`")
+            elif node.attr == "NA" and isinstance(node.value, ast.Name) and node.value.id in pd_aliases:
+                violations.append(f"L{node.lineno}: forbidden `{node.value.id}.NA`")
+        elif isinstance(node, ast.ImportFrom) and node.module == "pandas" and any(a.name == "NA" for a in node.names):
+            violations.append(f"L{node.lineno}: forbidden `from pandas import NA`")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+            if node.func.attr in {"sort_values", "drop_duplicates"} and "ignore_index" in kw_names:
+                violations.append(f"L{node.lineno}: forbidden `{node.func.attr}(..., ignore_index=...)`")
+            elif node.func.attr == "unlink" and "missing_ok" in kw_names:
+                violations.append(f"L{node.lineno}: forbidden `unlink(..., missing_ok=...)`")
+    return violations
+
+
+@pytest.mark.parametrize("rel_path", _PY36_REMOTE_EXTRACTORS)
+def test_c1_remote_extractors_parse_under_python36_grammar(rel_path: str) -> None:
+    """NERE-3675 C1: all 3 remote extractors parse cleanly with Python 3.6 grammar."""
+    src = (ROOT / rel_path).read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=rel_path, feature_version=(3, 6))
+    assert isinstance(tree, ast.Module)
+
+
+@pytest.mark.parametrize("rel_path", _PY36_REMOTE_EXTRACTORS)
+def test_c2_remote_extractors_forbid_py37plus_syntax_and_imports(rel_path: str) -> None:
+    """NERE-3675 C2: forbid __future__ annotations, dataclasses, collections.abc subscripts, typing 3.8+, :=, PEP 604/585."""
+    src = (ROOT / rel_path).read_text(encoding="utf-8")
+    assert _scan_py36_syntax_and_imports(src) == []
+
+
+@pytest.mark.parametrize("rel_path", _PY36_REMOTE_EXTRACTORS)
+def test_c3_remote_extractors_forbid_high_version_apis(rel_path: str) -> None:
+    """NERE-3675 C3: forbid .fromisoformat, .file_digest, .to_numpy, pd.NA, ignore_index=, unlink(missing_ok=)."""
+    src = (ROOT / rel_path).read_text(encoding="utf-8")
+    assert _scan_py36_forbidden_apis(src) == []
+
+
+def test_c2_c3_ast_scanners_reject_synthetic_violations() -> None:
+    """Verify the C2/C3 static scanners are fail-closed and catch every forbidden construct."""
+    bad_syntax_src = (
+        "from __future__ import annotations\n"
+        "from collections.abc import Sequence\n"
+        "from dataclasses import dataclass\n"
+        "from typing import Literal\n"
+        "def f(x: list[int] | None, y: Sequence[str]) -> dict[str, int]:\n"
+        "    if (n := len(y)) > 0:\n"
+        "        return {'n': n}\n"
+        "    return {}\n"
+    )
+    found_c2 = "\n".join(_scan_py36_syntax_and_imports(bad_syntax_src))
+    for needle in ("annotations", "dataclasses", "typing.Literal", ":=", "PEP 604", "PEP 585", "collections.abc"):
+        assert needle in found_c2, f"C2 scanner missed {needle!r} in:\n{found_c2}"
+
+    bad_api_src = (
+        "import pandas as pd\n"
+        "def g(df, p, h):\n"
+        "    _ = pd.NA\n"
+        "    _ = d.fromisoformat('2024-01-01')\n"
+        "    _ = h.file_digest(p, 'sha256')\n"
+        "    _ = df.to_numpy()\n"
+        "    _ = df.sort_values('a', ignore_index=True)\n"
+        "    _ = df.drop_duplicates(ignore_index=True)\n"
+        "    p.unlink(missing_ok=True)\n"
+    )
+    found_c3 = "\n".join(_scan_py36_forbidden_apis(bad_api_src))
+    for needle in ("pd.NA", ".fromisoformat", ".file_digest", ".to_numpy", "sort_values", "drop_duplicates", "unlink"):
+        assert needle in found_c3, f"C3 scanner missed {needle!r} in:\n{found_c3}"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "import collections.abc\n"
+            "def f(row: collections.abc.Mapping[str, int]): pass\n",
+            "collections.abc",
+        ),
+        (
+            "from typing import Callable\n"
+            "QueryPageFn = Callable[[str | None], str]\n",
+            "PEP 604",
+        ),
+        (
+            "from typing import Callable\n"
+            "QueryPageFn = Callable[[list[str]], str]\n",
+            "PEP 585",
+        ),
+        (
+            "Alias = list[str]\n",
+            "PEP 585",
+        ),
+        (
+            "Alias = str | None\n",
+            "PEP 604",
+        ),
+    ],
+)
+def test_c2_rejects_qualified_abc_and_runtime_type_aliases(source: str, expected: str) -> None:
+    """Gate 1 R1 P1-2 (NERE-3675): catch qualified collections.abc subscripts and module-level runtime type aliases."""
+    assert any(expected in item for item in _scan_py36_syntax_and_imports(source))
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected_symbol"),
+    [
+        ("data_pipeline/extractors/jq_gapfill_tier1.py", "run_remote_chunk"),
+        ("data_pipeline/extractors/jq_gapfill_tier2.py", "run_remote_chunk"),
+        ("data_pipeline/extractors/jq_gapfill_tier3_corp.py", "extract_chunk_to_files"),
+    ],
+)
+def test_c4_remote_extractors_exec_standalone_without_data_pipeline(
+    monkeypatch: pytest.MonkeyPatch, rel_path: str, expected_symbol: str,
+) -> None:
+    """NERE-3675 C4: all 3 files exec cleanly with eager annotation evaluation when `data_pipeline` is blocked."""
+    class _BlockDataPipeline:
+        def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+            if fullname == "data_pipeline" or fullname.startswith("data_pipeline."):
+                raise ImportError(f"Blocked package import in standalone test: {fullname}")
+            return None
+
+    for mod_name in [m for m in sys.modules if m == "data_pipeline" or m.startswith("data_pipeline.")]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_BlockDataPipeline(), *sys.meta_path])
+
+    path = ROOT / rel_path
+    src = path.read_text(encoding="utf-8")
+    namespace: dict[str, Any] = {"__name__": f"_standalone_{path.stem}", "__file__": str(path)}
+    exec(compile(src, str(path), "exec", dont_inherit=True), namespace)
+    assert callable(namespace.get(expected_symbol))
+    assert callable(namespace.get("main"))
+    assert namespace["main"].__annotations__["return"] is int
+    assert "data_pipeline" not in sys.modules
+
+
+def test_c5_pandas023_missing_na_shim_and_tier1_parquet_schema(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """NERE-3675 C5: tier2 null cleaning works without pd.NA; tier1 explicit Parquet write preserves schema & SHA-256."""
+    from data_pipeline.extractors import jq_gapfill_tier1 as tier1
+    from data_pipeline.extractors import jq_gapfill_tier2 as tier2
+
+    class _Pandas023Shim:
+        def __getattr__(self, name: str) -> Any:
+            if name == "NA":
+                raise AttributeError("module 'pandas' has no attribute 'NA'")
+            return getattr(pd, name)
+
+    shim = _Pandas023Shim()
+    assert not hasattr(shim, "NA")
+    monkeypatch.setattr(tier2, "pd", shim)
+
+    assert tier2._parse_date(None) is None
+    assert tier2._parse_date(pd.NaT) is None
+    assert tier2._parse_date(float("nan")) is None
+    assert tier2._parse_date("2024-09-30") == date(2024, 9, 30)
+    assert tier2._parse_date(date(2024, 9, 30)) == date(2024, 9, 30)
+    assert tier2._clean_str(None) == ""
+    assert tier2._clean_str(float("nan")) == ""
+    assert tier2._clean_str(" 000001.XSHE ") == "000001.XSHE"
+    assert tier2._opt_float(None) is None
+    assert tier2._opt_float(float("nan")) is None
+    assert tier2._opt_float("3.25") == pytest.approx(3.25)
+
+    hold_df = pd.DataFrame([
+        {"id": 1, "day": "2024-08-16", "link_id": 310001, "code": "600519.XSHG", "share_number": 10.0, "share_ratio": float("nan")},
+        {"id": 2, "day": None, "link_id": 310001, "code": "600519.XSHG", "share_number": None, "share_ratio": None},
+    ])
+    out_nb, meta_nb = tier2.normalize_northbound_holdings(hold_df, None)
+    assert len(out_nb) == 1 and meta_nb["quarantined_rows"] == 1
+    assert out_nb["trade_date"].iloc[0] == date(2024, 8, 16)
+
+    # Tier 1 explicit Arrow construction with None, empty string, date, and bool columns.
+    cal_df = pd.DataFrame(
+        [
+            ("XSHG", date(2025, 1, 1), False, None, date(2025, 1, 2), ""),
+            ("XSHG", date(2025, 1, 2), True, date(2024, 12, 31), None, "jqdata"),
+        ],
+        columns=list(TIER1_COLUMNS["ref_trading_calendar"]),
+    )
+    pq_path = tmp_path / "cal_c5.parquet"
+    res_path = tmp_path / "cal_c5.result.json"
+    sidecar = tier1._write_chunk_artifacts(
+        "ref_trading_calendar",
+        cal_df,
+        chunk_id="c5",
+        config_sha256="0" * 64,
+        parquet_path=pq_path,
+        result_path=res_path,
+        api_calls=1,
+        api_raw_rows=2,
+    )
+    tbl = pq.read_table(str(pq_path))
+    assert tbl.schema.equals(tier1._ARROW_SCHEMAS["ref_trading_calendar"])
+    assert tbl.schema.field("calendar_id").type == pa.string()
+    assert tbl.schema.field("trade_date").type == pa.date32()
+    assert tbl.schema.field("is_open").type == pa.bool_()
+    assert tbl["prev_trade_date"].to_pylist() == [None, date(2024, 12, 31)]
+    assert tbl["next_trade_date"].to_pylist() == [date(2025, 1, 2), None]
+    assert tbl["source"].to_pylist() == ["", "jqdata"]
+    assert tbl["is_open"].to_pylist() == [False, True]
+    assert sidecar["sha256"] == compute_file_sha256(pq_path)
+
+    # Also verify ref_security_master with None string/date + empty string preserves exact Arrow schema.
+    sec_df = pd.DataFrame(
+        [
+            ("000001.XSHE", "", None, date(1991, 4, 3), None, "XSHE", "main", "stock", "jqdata", "v1"),
+            ("600000.XSHG", "Delisted", "DL", date(1999, 11, 10), date(2022, 5, 19), "XSHG", "main", "stock", "jqdata", "v1"),
+        ],
+        columns=list(TIER1_COLUMNS["ref_security_master"]),
+    )
+    sec_pq = tmp_path / "sec_c5.parquet"
+    sec_res = tmp_path / "sec_c5.result.json"
+    sec_sc = tier1._write_chunk_artifacts(
+        "ref_security_master",
+        sec_df,
+        chunk_id="sec_c5",
+        config_sha256="1" * 64,
+        parquet_path=sec_pq,
+        result_path=sec_res,
+        api_calls=1,
+        api_raw_rows=2,
+    )
+    sec_tbl = pq.read_table(str(sec_pq))
+    assert sec_tbl.schema.equals(tier1._ARROW_SCHEMAS["ref_security_master"])
+    assert sec_tbl["display_name"].to_pylist() == ["", "Delisted"]
+    assert sec_tbl["short_name"].to_pylist() == [None, "DL"]
+    assert sec_tbl["delist_date"].to_pylist() == [None, date(2022, 5, 19)]
+    assert sec_sc["sha256"] == compute_file_sha256(sec_pq)
