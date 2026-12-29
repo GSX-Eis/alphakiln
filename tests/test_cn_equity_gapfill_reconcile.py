@@ -560,3 +560,112 @@ def test_presets_inventory_industry_split_p1_5_and_p0_8_readonly_cli(
     assert rc_ok == 0
     assert seen_paths == [t_db, l_db]
     assert json.loads(out_json.read_text(encoding="utf-8"))["passed"] is True
+
+
+# ---- 7. Gate 1 R1 Regressions (P0-1, P0-2, P1-1, P1-2) ----
+
+
+@pytest.mark.parametrize("stage", ["shareholders_plan", "cancel"])
+def test_final_dividend_amount_is_implementation_only(stage: str) -> None:
+    with duckdb.connect(":memory:") as t, duckdb.connect(":memory:") as l:
+        t.execute(
+            """CREATE SCHEMA corp;
+            CREATE TABLE corp.corporate_dividend_events (
+                instrument_id VARCHAR, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE,
+                cash_dividend_per_10 DOUBLE, bonus_share_per_10 DOUBLE, transfer_share_per_10 DOUBLE,
+                ex_dividend_date DATE, bonus_amount_rmb DOUBLE
+            );
+            INSERT INTO corp.corporate_dividend_events VALUES
+                ('A','2023-12-31','implementation','2024-05-01',1,0,0,'2024-05-03',100),
+                ('A',NULL,?,'2024-03-20',NULL,NULL,NULL,NULL,100)""",
+            [stage],
+        )
+        l.execute(
+            """CREATE TABLE main.dividend_events AS SELECT 'A' stock_code,
+            DATE '2023-12-31' report_date, 1.0 bonus_ratio_rmb, 0.0 dividend_ratio,
+            0.0 transfer_ratio, DATE '2024-05-03' a_ex_dividend_date"""
+        )
+        report = rec.reconcile_table(t, l, rec.select_specs(["corp.corporate_dividend_events"])[0])
+    assert report.passed is False
+    assert report.special_metrics[f"{stage}_future_leaks"] == 1
+
+
+def test_dual_legacy_union_cannot_hide_duplicate_source_keys() -> None:
+    values = '1.0 AS open, 1.0 AS high, 1.0 AS low, 1.0 AS "close", 1.0 volume, 1.0 money, 1.0 open_interest'
+    with duckdb.connect(":memory:") as t, duckdb.connect(":memory:") as l:
+        t.execute(
+            f"""CREATE SCHEMA alt; CREATE TABLE alt.derivatives_index_futures_1d AS
+            SELECT 'IF2406.CCFX' contract_id, DATE '2024-01-02' trade_date, {values}"""
+        )
+        l.execute(
+            f"""CREATE TABLE main.regime_factor1_index_futures_daily AS
+            SELECT 'IF2406.CCFX' contract_id, DATE '2024-01-02' event_date, {values}"""
+        )
+        l.execute(
+            """CREATE TABLE main.regime_factor1_derivatives_daily AS
+            SELECT * FROM main.regime_factor1_index_futures_daily WHERE FALSE"""
+        )
+        l.execute(
+            """INSERT INTO main.regime_factor1_index_futures_daily
+            SELECT * FROM main.regime_factor1_index_futures_daily"""
+        )
+        spec = rec.select_specs(["alt.derivatives_index_futures_1d"])[0]
+        report = rec.reconcile_table(t, l, spec)
+    assert report.passed is False
+    assert "duplicate_join_keys" in report.reasons
+    assert report.special_metrics["legacy_duplicate_rows"] >= 1
+
+
+def test_nullable_capital_change_key_cannot_match() -> None:
+    fields = "10.0 share_total, 0.0 share_non_trade, 0.0 share_limited"
+    with duckdb.connect(":memory:") as t, duckdb.connect(":memory:") as l:
+        t.execute(
+            f"""CREATE SCHEMA corp; CREATE TABLE corp.corporate_capital_change_events AS
+            SELECT 'A' instrument_id, DATE '2024-01-02' pub_date, NULL::DATE change_date,
+            {fields}, 10.0 share_trade"""
+        )
+        l.execute(
+            f"""CREATE TABLE main.capital_change_events AS
+            SELECT 'A' stock_code, DATE '2024-01-02' pub_date, NULL::DATE change_date,
+            {fields}, 10.0 share_trade_total"""
+        )
+        spec = rec.select_specs(["corp.corporate_capital_change_events"])[0]
+        report = rec.reconcile_table(t, l, spec)
+    assert report.passed is False
+    assert report.matched_keys == 0
+    assert report.value_metrics["share_total"]["compared"] == 0
+
+
+@pytest.mark.parametrize(
+    "code,quote_id,exchange",
+    [
+        ("'C1'", "'O1'", "''"),
+        ("NULL::VARCHAR", "'O1'", "NULL::VARCHAR"),
+        ("'C1'", "''", "'XSHG'"),
+    ],
+)
+def test_option_meta_fallback_uses_nonempty_row_values(code: str, quote_id: str, exchange: str) -> None:
+    values = (
+        '1.0 AS open, 1.0 AS high, 1.0 AS low, 1.0 AS "close", '
+        "1.0 AS settle_price, 1.0 volume, 1.0 open_interest"
+    )
+    with duckdb.connect(":memory:") as t, duckdb.connect(":memory:") as l:
+        t.execute(
+            f"""CREATE SCHEMA alt; CREATE TABLE alt.derivatives_option_daily_1d AS
+            SELECT 'O1' contract_id, 'XSHG' exchange_code, DATE '2024-01-02' trade_date,
+            2.5 exercise_price, {values}"""
+        )
+        l.execute(
+            f"""CREATE TABLE main.regime_factor1_derivatives_daily AS
+            SELECT {code} code, {quote_id} contract_id, {exchange} exchange_code,
+            DATE '2024-01-02' event_date, {values}"""
+        )
+        l.execute(
+            """CREATE TABLE main.regime_factor1_option_contract_events AS
+            SELECT 'C1' code, 'O1' trading_code, 'XSHG' exchange_code, 2.5 exercise_price"""
+        )
+        report = rec.reconcile_table(t, l, rec.select_specs(["alt.derivatives_option_daily_1d"])[0])
+    assert report.passed is True
+    assert report.legacy_distinct_keys == report.matched_keys == 1
+    assert report.value_metrics["exercise_price"]["compared"] == 1
+    assert report.value_metrics["exercise_price"]["within_tol_ratio"] == 1.0

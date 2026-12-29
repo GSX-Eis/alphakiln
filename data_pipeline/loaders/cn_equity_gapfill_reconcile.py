@@ -28,9 +28,9 @@ _DIVIDEND_I1_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("board_plan", "dividend_board_plan_future_field_leak",
      ("shareholders_plan_pub_date", "implementation_pub_date", "bonus_cancel_pub_date", "registration_date", "ex_dividend_date", "bonus_date", "bonus_amount_rmb")),
     ("shareholders_plan", "dividend_shareholders_plan_future_field_leak",
-     ("implementation_pub_date", "bonus_cancel_pub_date", "registration_date", "ex_dividend_date", "bonus_date")),
+     ("implementation_pub_date", "bonus_cancel_pub_date", "registration_date", "ex_dividend_date", "bonus_date", "bonus_amount_rmb")),
     ("cancel", "dividend_cancel_execution_field_leak",
-     ("implementation_pub_date", "registration_date", "ex_dividend_date", "bonus_date")),
+     ("implementation_pub_date", "registration_date", "ex_dividend_date", "bonus_date", "bonus_amount_rmb")),
 )
 JQ_FACTOR_56_COLUMNS: tuple[str, ...] = tuple(
     "ACCA DEGM DSRI GMI LVGI MAC120 OperatingCycle PEG SGI VOL10 book_to_price_ratio cash_earnings_to_price_ratio "
@@ -73,6 +73,10 @@ def _table_col_types(conn: duckdb.DuckDBPyConnection, ref: str) -> dict[str, str
 
 def _norm_str_sql(expr: str) -> str:
     return f"CASE WHEN {expr} IS NULL THEN NULL ELSE TRIM(CAST({expr} AS VARCHAR), {_ASCII_WS_SQL}) END"
+
+
+def _nonempty_str_sql(expr: str) -> str:
+    return f"NULLIF({_norm_str_sql(expr)}, '')"
 
 
 def _key_sql(col: str, date_col: str | None, col_types: Mapping[str, str]) -> str:
@@ -241,48 +245,56 @@ def _project_branch(
     return f"SELECT {', '.join(exprs)} FROM {table_sql}" + (f" WHERE {where_clause}" if where_clause else "")
 
 
+def _is_str_col(col: str, types: Mapping[str, str]) -> bool:
+    cl = col.lower()
+    return cl in ("trading_code", "contract_id", "exchange_code") or "CHAR" in types.get(cl, "") or "TEXT" in types.get(cl, "")
+
+
 def _build_option_legacy_from(
     prim: str, p_types: dict[str, str], sec: str | None, s_types: dict[str, str], l_cols: Sequence[str],
 ) -> tuple[str, dict[str, str]]:
     p_sub = f"(SELECT * FROM {prim} WHERE {_OPTION_SOURCE_FILTER})" if "source_table" in p_types else prim
     p_standalone = f"{p_sub} AS _pbase" if "source_table" in p_types else prim
-    join_pairs = (("code", "code"), ("contract_id", "trading_code"), ("contract_id", "contract_id"))
-    matched_pair = next(((pk, mk) for pk, mk in join_pairs if pk in p_types and mk in s_types), None)
-    if sec is None or not s_types or matched_pair is None:
-        return p_standalone, dict(p_types)
-    p_key, m_key = matched_pair
+    use_code = "code" in p_types and "code" in s_types
+    cid_m_key = "trading_code" if "trading_code" in s_types else ("contract_id" if "contract_id" in s_types else None)
+    use_cid = "contract_id" in p_types and cid_m_key is not None
     out_cols = list(dict.fromkeys((*l_cols, *(("exchange_code",) if "exchange_code" in (p_types | s_types) else ()))))
     meta_cols = [c for c in dict.fromkeys((*out_cols, "trading_code", "exchange_code")) if c.lower() in s_types]
-    if not meta_cols:
+    if sec is None or not s_types or not (use_code or use_cid) or not meta_cols:
         return p_standalone, dict(p_types)
-    meta_aggs = ", ".join(f"ANY_VALUE({identifier(c)}) AS {identifier(c)}" for c in meta_cols)
-    dedup_meta = f"(SELECT {_norm_str_sql(identifier(m_key))} AS \"_m_key\", {meta_aggs} FROM {sec} WHERE {identifier(m_key)} IS NOT NULL GROUP BY 1)"
+    meta_aggs = ", ".join(f"ANY_VALUE({_nonempty_str_sql(identifier(c)) if _is_str_col(c, s_types) else identifier(c)}) AS {identifier(c)}" for c in meta_cols)
+    joins, aliases = [], []
+    if use_code:
+        k = _nonempty_str_sql('"code"')
+        joins.append(f"LEFT JOIN (SELECT {k} AS \"_m_key\", {meta_aggs} FROM {sec} WHERE {k} IS NOT NULL GROUP BY 1) mc ON {_nonempty_str_sql('p.\"code\"')} = mc.\"_m_key\"")
+        aliases.append("mc")
+    if use_cid and cid_m_key is not None:
+        k, guard = _nonempty_str_sql(identifier(cid_m_key)), (' AND mc."_m_key" IS NULL' if use_code else "")
+        joins.append(f"LEFT JOIN (SELECT {k} AS \"_m_key\", {meta_aggs} FROM {sec} WHERE {k} IS NOT NULL GROUP BY 1) mt ON {_nonempty_str_sql('p.\"contract_id\"')} = mt.\"_m_key\"{guard}")
+        aliases.append("mt")
     select_exprs: list[str] = []
     for col in out_cols:
         cl = col.lower()
         if cl == "contract_id":
-            cands = [e for ok, e in (("contract_id" in p_types, 'p."contract_id"'), ("trading_code" in s_types, 'm."trading_code"'), ("contract_id" in s_types, 'm."contract_id"'), ("code" in p_types, 'p."code"')) if ok]
-            select_exprs.append((f"COALESCE({', '.join(cands)})" if len(cands) > 1 else cands[0]) + ' AS "contract_id"')
-        elif cl in p_types and cl in s_types:
-            select_exprs.append(f"COALESCE(p.{identifier(col)}, m.{identifier(col)}) AS {identifier(col)}")
-        elif cl in p_types:
-            select_exprs.append(f"p.{identifier(col)} AS {identifier(col)}")
-        elif cl in s_types:
-            select_exprs.append(f"m.{identifier(col)} AS {identifier(col)}")
-    joined = f"(SELECT {', '.join(select_exprs)} FROM {p_sub} p LEFT JOIN {dedup_meta} m ON {_norm_str_sql(f'p.{identifier(p_key)}')} = m.\"_m_key\") AS _lsrc"
-    return joined, {**s_types, **p_types, "contract_id": "VARCHAR"}
+            cands = [*((_nonempty_str_sql('p."contract_id"'),) if "contract_id" in p_types else ()), *(f'{a}."trading_code"' for a in aliases if "trading_code" in s_types), *(f'{a}."contract_id"' for a in aliases if "contract_id" in s_types), *((_nonempty_str_sql('p."code"'),) if "code" in p_types else ())]
+        else:
+            p_expr = [_nonempty_str_sql(f"p.{identifier(col)}") if _is_str_col(col, p_types) else f"p.{identifier(col)}"] if cl in p_types else []
+            cands = [*p_expr, *([f"{a}.{identifier(col)}" for a in aliases] if cl in s_types else [])]
+        if cands:
+            select_exprs.append((f"COALESCE({', '.join(cands)})" if len(cands) > 1 else cands[0]) + f" AS {identifier(col)}")
+    return f"(SELECT {', '.join(select_exprs)} FROM {p_sub} p {' '.join(joins)}) AS _lsrc", {**s_types, **p_types, "contract_id": "VARCHAR"}
 
 
 def _build_legacy_from(
     legacy_conn: duckdb.DuckDBPyConnection, spec: ReconcileSpec, l_cols: Sequence[str],
     required_keys: set[str], val_cols: set[str], bool_cols: set[str],
-) -> tuple[str, list[str], dict[str, str]]:
+) -> tuple[str, list[str], dict[str, str], tuple[str, ...]]:
     prim, p_types = _sql_ref(spec.legacy_table), _table_col_types(legacy_conn, spec.legacy_table)
     sec = _sql_ref(spec.secondary_legacy_table) if spec.secondary_legacy_table else None
     s_types = _table_col_types(legacy_conn, spec.secondary_legacy_table) if spec.secondary_legacy_table else {}
     if spec.special_check == "option_daily":
         from_sql, eff_types = _build_option_legacy_from(prim, p_types, sec, s_types, l_cols)
-        return from_sql, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types
+        return from_sql, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, ()
     is_div = spec.special_check == "dividend_i1"
     req_check = {c.lower() for c in required_keys} - ({"lifecycle_stage"} if is_div else set())
     if sec is not None and s_types and req_check <= set(p_types) and req_check <= set(s_types):
@@ -290,12 +302,13 @@ def _build_legacy_from(
         sec_where = _FUTURES_SOURCE_FILTER if (spec.special_check == "index_futures" and "source_table" in s_types) else ""
         s_sql = _project_branch(sec, s_types, p_types, l_cols, val_cols, bool_cols, synth_dividend_stage=is_div, where_clause=sec_where)
         eff_types = {**s_types, **p_types, **({"lifecycle_stage": "VARCHAR"} if is_div else {})}
-        return f"({p_sql} UNION {s_sql}) AS _lsrc", _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types
+        per_src = (f"({p_sql}) AS _lp", f"({s_sql}) AS _ls")
+        return f"({p_sql} UNION {s_sql}) AS _lsrc", _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, per_src
     eff_types = dict(p_types)
     if is_div and "lifecycle_stage" not in eff_types:
         prim = f"(SELECT *, 'implementation'::VARCHAR AS \"lifecycle_stage\" FROM {prim}) AS _dp"
         eff_types["lifecycle_stage"] = "VARCHAR"
-    return prim, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types
+    return prim, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, ()
 
 
 def _count_total_and_distinct(
@@ -403,11 +416,15 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
     t_date, l_date = date_pair if date_pair else (None, None)
     all_pairs = list(dict.fromkeys((*key_pairs, *val_pairs, *bool_pairs, *exact_pairs)))
     t_from = _sql_ref(spec.target_table)
-    l_from, l_extras, l_types = _build_legacy_from(legacy_conn, spec, list(dict.fromkeys(p[1] for p in all_pairs)), {p[1] for p in key_pairs} | ({l_date} if l_date else set()), {p[1] for p in val_pairs}, {p[1] for p in bool_pairs})
+    l_from, l_extras, l_types, per_src_froms = _build_legacy_from(legacy_conn, spec, list(dict.fromkeys(p[1] for p in all_pairs)), {p[1] for p in key_pairs} | ({l_date} if l_date else set()), {p[1] for p in val_pairs}, {p[1] for p in bool_pairs})
     t_where, t_params = _where_sql(t_date, spec.overlap_start, spec.overlap_end, _domain_extras(spec.special_check, t_types, include_dividend_stage=True))
     l_where, l_params = _where_sql(l_date, spec.overlap_start, spec.overlap_end, l_extras)
     t_total, t_distinct = _count_total_and_distinct(target_conn, t_from, [p[0] for p in key_pairs], t_date, t_types, t_where, t_params)
     l_total, l_distinct = _count_total_and_distinct(legacy_conn, l_from, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params)
+    src_dups = sum(
+        s_tot - s_dist
+        for s_tot, s_dist in (_count_total_and_distinct(legacy_conn, sf, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params) for sf in per_src_froms)
+    ) if spec.require_unique_keys and per_src_froms else 0
 
     run_nb = spec.special_check == "northbound_quarterly" or (spec.special_check is None and normalize_table_ref(spec.target_table)[1] == "equity_northbound_holding_1d")
     reasons, special_metrics = check_northbound_quarterly_invariants(target_conn, spec.target_table) if run_nb else ([], {})
@@ -415,10 +432,11 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
         d_reasons, d_metrics = _check_dividend_i1(target_conn, spec.target_table, spec.overlap_start, spec.overlap_end)
         reasons.extend(d_reasons)
         special_metrics.update(d_metrics)
-    if spec.require_unique_keys and (t_total != t_distinct or l_total != l_distinct):
+    t_dups, l_dups = t_total - t_distinct, (l_total - l_distinct) + src_dups
+    if spec.require_unique_keys and (t_dups > 0 or l_dups > 0):
         reasons.append("duplicate_join_keys")
-        special_metrics.update({"target_duplicate_rows": t_total - t_distinct, "legacy_duplicate_rows": l_total - l_distinct})
-        return ReconcileReport(spec.label, spec.target_table, spec.legacy_table, False, reasons, t_total, l_total, t_distinct, l_distinct, special_metrics=special_metrics)
+        special_metrics.update({"target_duplicate_rows": t_dups, "legacy_duplicate_rows": l_dups})
+        return ReconcileReport(spec.label, spec.target_table, spec.legacy_table, False, reasons, t_total, l_total + src_dups, t_distinct, l_distinct, special_metrics=special_metrics)
     if l_distinct == 0:
         reasons.append("empty_overlap")
         return ReconcileReport(spec.label, spec.target_table, spec.legacy_table, False, reasons, t_total, l_total, t_distinct, l_distinct, special_metrics=special_metrics)
@@ -430,6 +448,7 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
         ld = _fetch_frame(legacy_conn, l_from, [(p[0], p[1]) for p in pairs], l_key_set, l_date, l_types, lw, lp)
         for k in key_names:
             td[k], ld[k] = td[k].astype(object).map(_norm_key), ld[k].astype(object).map(_norm_key)
+        td, ld = td.dropna(subset=key_names), ld.dropna(subset=key_names)
         if not spec.require_unique_keys:
             td, ld = td.drop_duplicates(subset=key_names, keep="last"), ld.drop_duplicates(subset=key_names, keep="last")
         return pd.merge(td, ld, on=key_names, how="inner", suffixes=("_t", "_l"))
