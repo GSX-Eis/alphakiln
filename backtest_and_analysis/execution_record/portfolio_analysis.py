@@ -268,11 +268,21 @@ def _build_events(
             if kind_l in ("liquidation", "insurance_fund") and inst_j is not None and inst_j in timeline:
                 liq_key = (inst_j, int(ts_j), sess_j)
                 if matched_groups := liq_fill_groups.get(liq_key):
-                    idx_key = (*liq_key, kind_l)
-                    idx = liq_cf_idx.get(idx_key, 0)
-                    liq_cf_idx[idx_key] = idx + 1
-                    owner, verified_owner = matched_groups[min(idx, len(matched_groups) - 1)]
-                    targets = [(owner, 1.0)] if verified_owner else ([(cf_map[cid], 1.0)] if cid in cf_map else [(owner, 1.0)])
+                    distinct_owners = sorted({owner for owner, _ in matched_groups})
+                    if kind_l == "insurance_fund" and len(distinct_owners) >= 2:
+                        if cid in cf_map:
+                            targets = [(cf_map[cid], 1.0)]
+                        else:
+                            raise ValueError(
+                                f"Cannot attribute unmapped insurance_fund cashflow {cid!r} on {inst_j!r} "
+                                f"({sess_j}) across multiple liquidated groups {distinct_owners}; provide cashflow_event_map"
+                            )
+                    else:
+                        idx_key = (*liq_key, kind_l)
+                        idx = liq_cf_idx.get(idx_key, 0)
+                        liq_cf_idx[idx_key] = idx + 1
+                        owner, verified_owner = matched_groups[min(idx, len(matched_groups) - 1)]
+                        targets = [(owner, 1.0)] if verified_owner else ([(cf_map[cid], 1.0)] if cid in cf_map else [(owner, 1.0)])
                 else:
                     cmap = timeline[inst_j]
                     # Evaluate pre-liquidation positions first so same-ns reopens never absorb old liquidation fees.

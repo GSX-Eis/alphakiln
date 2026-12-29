@@ -24,6 +24,7 @@ from utils.contracts.execution_record import (
 )
 from utils.contracts.execution_rules import funding_settlement_hour_matches
 from utils.session_calendar import CalendarCoverageError, SessionCalendar
+from utils.slots.contracts import to_decimal
 
 def _build_mark_bar_index(by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]], snap_dir: Path, *, cal: SessionCalendar, view: str) -> tuple[dict[tuple[str, str], _BarRow], dict[str, list[_BarRow]]]:
     if not (entries := by_role.get(SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, ())):
@@ -521,7 +522,7 @@ def _check_mark_liquidations(
         v_key = _venue_of(inst)
         if v_key in wallet:
             wallet[v_key] += realized - fv
-        nq = batch_check.position_after(inst, old_q, dq) if batch_check is not None else old_q + dq
+        nq = batch_check.position_after(inst, old_q, dq) if batch_check is not None else float(to_decimal(old_q) + to_decimal(dq))
         imr = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True) if (margin_mode == "isolated" and isinstance(margin_rates, Mapping) and inst in margin_rates) else 0.0
         if abs(nq) <= qty_eps:
             qty.pop(inst, None); avg_e.pop(inst, None); iso_m.pop(inst, None); exposure.pop(inst, None)
@@ -537,7 +538,7 @@ def _check_mark_liquidations(
                 iso_m[inst] = iso_m.get(inst, 0.0) + abs(dq) * px * mult * imr
         else:
             if margin_mode == "isolated":
-                iso_m[inst] = iso_m.get(inst, 0.0) * (abs(nq) / abs(old_q))
+                iso_m[inst] = iso_m.get(inst, 0.0) * abs(nq) / abs(old_q)
             qty[inst] = nq
 
     def _risk_close(inst: str) -> float | None:
@@ -982,7 +983,7 @@ def _check_equity_mtm(
     cum_pnls: list[float] = []
     marks: dict[str, _CausalBarIndex] = {}
     for s in sessions:
-        s_fills, gross_pnl = fills_by_sess.get(s, []), 0.0
+        s_fills = fills_by_sess.get(s, [])
         end_pos = pos_by_sess.get(s, {})
         fallback_px = {f["instrument_id"]: f["price"] for f in s_fills if f.get("roll_close_fallback")}
 
@@ -1014,7 +1015,6 @@ def _check_equity_mtm(
         for f in s_fills:
             mark = _mark_or_fallback(f["instrument_id"], "filled")
             gross_terms.append(f["signed_qty"] * (mark - f["price"]) * f["multiplier"])
-        gross_pnl = math.fsum(gross_terms)
         fill_fees = math.fsum(f["fee"] for f in s_fills)
         commission = float(costs[s].commission) if s in costs else 0.0
         _req(
@@ -1027,11 +1027,10 @@ def _check_equity_mtm(
             not (abs(other_cost) > 0.0 and bool(s_cfs)), E,
             f"costs.other ({other_cost}) and cashflows are mutually exclusive on session {s}",
         )
-        cf_base_sum = math.fsum(c["base_amount"] for c in s_cfs)
-        net_pnl = math.fsum((gross_pnl, -fill_fees, -other_cost, cf_base_sum))
+        net_pnl = math.fsum([*gross_terms, *(-f["fee"] for f in s_fills), -other_cost, *(c["base_amount"] for c in s_cfs)])
         opening_eq = recomputed_eq
         cum_pnls.append(net_pnl)
-        recomputed_eq = init_cap_f + math.fsum(cum_pnls)
+        recomputed_eq = math.fsum((init_cap_f, *cum_pnls))
         bal_tol = _balance_tol(opening_eq, recomputed_eq, equity_atol=equity_atol)
         recomputed_eod[s], daily_net_pnl[s] = recomputed_eq, net_pnl
         actual_eq = eod_eq[s]

@@ -4642,3 +4642,147 @@ def test_nere3597_r1_p0_2_isolated_cap_rejects_subrelative_amount_change(tmp_pat
     )
     assert not out.ok and out.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value, (liq_acct, out.error)
 
+
+@pytest.mark.parametrize(
+    ("price", "init_cap", "w0", "w1", "qty_step", "expected_qtys", "crash", "expect_ins"),
+    [
+        (100.0, 100_000.0, 2.0, 1.001, 1.0, [2000.0, 999.0, 1001.0], 90.0, False),
+        (100.0, 1_000_000.0, 1.0, 0.283, 1.0, [10000.0, 7170.0, 2830.0], 90.0, False),
+        (1_000_000.0, 1_000_000.0, 0.3, 0.2, 0.1, [0.3, 0.1, 0.2], 900_000.0, False),
+        (100.0, 100_000.0, 2.0, 1.001, 1.0, [2000.0, 999.0, 1001.0], 89.0, True),
+    ],
+    ids=[
+        "codex_2000_to_1001_exact_cap",
+        "opus_10000_to_2830_exact_cap",
+        "fractional_step_0p3_to_0p2_exact_cap",
+        "codex_2000_to_1001_blowout_control",
+    ],
+)
+def test_nere3628_b1_partial_reduce_isolated_margin_round_trip(
+    tmp_path: Path, price: float, init_cap: float, w0: float, w1: float, qty_step: float,
+    expected_qtys: list[float], crash: float, expect_ins: bool,
+) -> None:
+    """NERE-3628 B1 (I6): engine and ledger agree on partial-reduce isolated margin order and Decimal step precision."""
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (crash if h >= 8 else price,) * 3))
+    cfg = CryptoPerpConfig(initial_capital=init_cap, margin_mode="isolated", liquidation_fee_rate=0.0)
+    env, res, rec = _replay(
+        tmp_path, [_signal(_S0, 0, w0), _signal(_S0, 4, w1)],
+        days=(_S0,), bars=_bars_4h(_C, [_S0], price), marks=marks, cfg=cfg, specs={_C: {"qty_step": qty_step}},
+    )
+    assert rec.fills["qty"].to_pylist() == pytest.approx(expected_qtys, abs=1e-12, rel=0.0)
+    ins_rows = [r for r in rec.cashflows.to_pylist() if r["kind"] == "insurance_fund"]
+    assert bool(ins_rows) is expect_ins
+    if expect_ins:
+        assert ins_rows[0]["amount"] == pytest.approx(expected_qtys[-1] * (price * 0.9 - crash))
+    for req_exact in (False, True):
+        out = import_execution_record(
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+            market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+            execution_dir=tmp_path / f"imp_{int(req_exact)}",
+            options=ImportVerificationOptions(
+                initial_capital=init_cap, valuation_price_source="mark_price", allow_close_liquidation=True,
+                require_exact_open=req_exact, margin_mode="isolated", margin_rates={_C: 0.1},
+                maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.0,
+            ),
+        )
+        assert out.ok, (req_exact, out.error)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "full_capital_opus_repro",
+        "tiny_free_margin_not_bankrupted",
+        "tiny_free_margin_1e9_not_bankrupted",
+        "short_blowout_free_margin_1_mtm_round_trip",
+        "healthy_second_leg_not_bankrupted",
+    ],
+)
+def test_nere3628_b2_large_full_capital_isolated_bankruptcy_and_guards(tmp_path: Path, case: str) -> None:
+    """NERE-3628 B2 (I6): large full-capital isolated blowout marks venue_bankrupted while free margin or healthy leg stays solvent."""
+    entry, qty = 101.39, 87688
+    side = "SELL" if case == "short_blowout_free_margin_1_mtm_round_trip" else "BUY"
+    crash = 1000.01 if side == "SELL" else 55.51
+    alt = "ETHUSDT.BINANCE"
+    seen: list[tuple[float, str | None]] = []
+    free_after: list[float] = []
+    alt_after: list[float] = []
+
+    class _Probe(CryptoPerpStrategy):
+        def on_step(self, ctx: PerpContext) -> None:
+            if ctx.ts_ns == _ts(f"{_S0}T00:00:00Z").value:
+                assert ctx.submit_order(_C, side, qty).filled_qty == qty
+                if case in ("tiny_free_margin_not_bankrupted", "tiny_free_margin_1e9_not_bankrupted", "short_blowout_free_margin_1_mtm_round_trip"):
+                    assert ctx.free_margin() > 1e-12
+                if case == "healthy_second_leg_not_bankrupted":
+                    assert ctx.submit_order(alt, "BUY", 10).filled_qty == 10.0
+
+        def on_liquidation(self, ctx: PerpContext, event: LiquidationEvent) -> None:
+            seen.append((ctx.position(_C).qty, ctx.submit_order(_C, "BUY", 1).reject_reason))
+            free_after.append(ctx.free_margin())
+            if case == "healthy_second_leg_not_bankrupted":
+                alt_after.append(ctx.position(alt).qty)
+
+    bars = _bars_4h(_C, [_S0], entry)
+    marks_rows = _mark_4h(_C, [_S0], lambda _, h: (crash if h >= 4 else entry,) * 3)
+    book_rows = [
+        dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T{h:02}:00:00Z"), sequence=i,
+             bid_prices=[px], ask_prices=[px], bid_sizes=[2 * qty], ask_sizes=[2 * qty])
+        for i, h, px in [(1, 0, entry), (2, 8, crash)]
+    ]
+    specs: dict[str, dict[str, Any]] = {_C: {"qty_step": 1.0}}
+    margin_rates, mmr_rates = {_C: 0.1}, {_C: 0.05}
+    if case == "healthy_second_leg_not_bankrupted":
+        bars = bars + _bars_4h(alt, [_S0], 100.0)
+        marks_rows = marks_rows + _mark_4h(alt, [_S0], lambda *_: (100.0,) * 3)
+        book_rows = book_rows + [
+            dict(instrument_id=alt, timestamp_utc=_ts(f"{_S0}T{h:02}:00:00Z"), sequence=i,
+                 bid_prices=[100.0], ask_prices=[100.0], bid_sizes=[100.0], ask_sizes=[100.0])
+            for i, h in [(3, 0), (4, 8)]
+        ]
+        specs[alt] = {"qty_step": 1.0}
+        margin_rates[alt], mmr_rates[alt] = 0.1, 0.05
+
+    extra_by_case = {
+        "full_capital_opus_repro": 0.0,
+        "tiny_free_margin_not_bankrupted": 1.0,
+        "tiny_free_margin_1e9_not_bankrupted": 1e-9,
+        "short_blowout_free_margin_1_mtm_round_trip": 1.0,
+        "healthy_second_leg_not_bankrupted": 100.0,
+    }
+    init_cap = qty * entry * 0.1 + extra_by_case[case]
+    sig_rows = [_signal(_S0, 0, 0.0), _signal(_S0, 0, 0.0, alt)] if case == "healthy_second_leg_not_bankrupted" else [_signal(_S0, 0, 0.0)]
+    env = _build_crypto_env(
+        tmp_path, bars_rows=bars, signal_rows=sig_rows,
+        specs=specs, mark_df=pd.DataFrame(marks_rows), l2_df=pd.DataFrame(book_rows), start=_S0, end=_S0,
+    )
+    cfg = CryptoPerpConfig(initial_capital=init_cap, margin_mode="isolated", liquidation_fee_rate=0.005)
+    res = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.0),
+        config=cfg, bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=_Probe(),
+    )
+    if case == "full_capital_opus_repro":
+        assert seen == [(0.0, "venue_bankrupted")]
+    elif case in ("tiny_free_margin_not_bankrupted", "short_blowout_free_margin_1_mtm_round_trip"):
+        assert seen == [(0.0, "insufficient_margin")]
+        assert free_after == [pytest.approx(1.0, abs=1e-7)]
+    elif case == "tiny_free_margin_1e9_not_bankrupted":
+        assert seen == [(0.0, "insufficient_margin")]
+        assert len(free_after) == 1 and free_after[0] > 1e-12
+    else:
+        assert seen == [(0.0, "insufficient_margin")]
+        assert alt_after == [10.0]
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=init_cap, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates=margin_rates, maintenance_margin_rates=mmr_rates, liquidation_fee_rate=0.005,
+        ),
+    )
+    assert imp.ok, imp.error
+
+

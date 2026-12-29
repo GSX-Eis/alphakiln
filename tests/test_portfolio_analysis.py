@@ -1026,9 +1026,12 @@ def test_nere3254_r1_p0_1_solo_liquidation_owner_takes_precedence(maps: dict[str
     assert events["C"].cashflow_count == 0
 
 
-@pytest.mark.parametrize("case", ["solo_paired_with_reopen", "two_grouped_same_ts_no_crosstalk", "multigroup_ungrouped_ins_rejected"])
+@pytest.mark.parametrize(
+    "case",
+    ["solo_paired_with_reopen", "two_grouped_same_ts_no_crosstalk", "sparse_multigroup_insurance_fund", "multigroup_ungrouped_ins_rejected"],
+)
 def test_nere3597_insurance_fund_attribution_and_multigroup_guard(case: str) -> None:
-    """NERE-3597 (I6): insurance_fund attributes cleanly alongside liquidation without index cross-talk and keeps multi-group fail-closed."""
+    """NERE-3597 / NERE-3628 B3 (I6): solo insurance_fund attributes cleanly while multi-group same-key insurance_fund requires explicit mapping."""
     d, inst = "2026-03-10", "BTCUSDT.BINANCE"
     cal = SessionCalendar("UTC_24X7", d, "2026-03-11")
     if case == "solo_paired_with_reopen":
@@ -1062,10 +1065,44 @@ def test_nere3597_insurance_fund_attribution_and_multigroup_guard(case: str) -> 
             dict(cashflow_id="cf-ins-000004", timestamp_utc=_utc(d, 4), session_date=d, instrument_id=inst, kind="insurance_fund", amount=201.25, currency="USDT", fx_rate_to_base=1.),
         ], schema=TABLE_SCHEMAS["cashflows"])
         eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11"), session_date=d, equity=850., pnl=-150.)], schema=TABLE_SCHEMAS["equity"])
-        out = analyze_drop_top_k(_make_record(fills=fills, equity=eq, cashflows=cfs), k=1, book=1000., capital_base=1000., session_calendar=cal)
+        rec = _make_record(fills=fills, equity=eq, cashflows=cfs)
+        with pytest.raises(ValueError, match="insurance_fund"):
+            analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal)
+        out = analyze_drop_top_k(
+            rec, k=1, book=1000., capital_base=1000., session_calendar=cal,
+            cashflow_event_map={"cf-ins-000002": "A", "cf-ins-000004": "B"},
+        )
         events = {e.event_id: e for e in out.ranked_events}
         assert events["A"].cashflow_pnl == pytest.approx(400.0) and events["A"].event_pnl == pytest.approx(-100.0)
         assert events["B"].cashflow_pnl == pytest.approx(200.0) and events["B"].event_pnl == pytest.approx(-50.0)
+        return
+    if case == "sparse_multigroup_insurance_fund":
+        fills = pa.Table.from_pylist(
+            [
+                dict(fill_id=f"f-{g}", timestamp_utc=_utc(d), instrument_id=inst, side="BUY",
+                     qty=q, price=p, multiplier=1., fee=0., spread_group_id=g, fill_kind="regular")
+                for g, q, p in [("A", 10., 54.), ("B", 5., 100.)]
+            ] + [
+                dict(fill_id=f"liq-close-{g}", timestamp_utc=_utc(d, 4), instrument_id=inst, side="SELL",
+                     qty=q, price=50., multiplier=1., fee=0., spread_group_id=g, fill_kind="liquidation_close")
+                for g, q in [("A", 10.), ("B", 5.)]
+            ],
+            schema=TABLE_SCHEMAS["fills"],
+        )
+        cfs = pa.Table.from_pylist(
+            [
+                dict(cashflow_id=str(i), timestamp_utc=_utc(d, 4), session_date=d, instrument_id=inst,
+                     kind=k, amount=a, currency="USDT", fx_rate_to_base=1.)
+                for i, (k, a) in enumerate([("liquidation", -2.5), ("liquidation", -1.25), ("insurance_fund", 201.25)])
+            ],
+            schema=TABLE_SCHEMAS["cashflows"],
+        )
+        eq = pa.Table.from_pylist([dict(timestamp_utc=_utc("2026-03-11"), session_date=d, equity=907.5, pnl=-92.5)], schema=TABLE_SCHEMAS["equity"])
+        rec = _make_record(fills=fills, equity=eq, cashflows=cfs)
+        mapped = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal, cashflow_event_map={"2": "B"})
+        assert {e.event_id: e.event_pnl for e in mapped.ranked_events} == pytest.approx({"A": -42.5, "B": -50.0})
+        with pytest.raises(ValueError, match="insurance_fund"):
+            analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal)
         return
     fills = pa.Table.from_pylist([
         dict(fill_id="f-000001", timestamp_utc=_utc(d, 0), instrument_id=inst, side="BUY", qty=1., price=100., multiplier=1., fee=0., spread_group_id="A"),
