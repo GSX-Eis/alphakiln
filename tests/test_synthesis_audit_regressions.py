@@ -664,3 +664,250 @@ def test_nere3549_multicollinearity_diagnostics_excludes_nonfinite_and_fails_clo
         j_row = pd.read_csv(reports[0]).loc[lambda df: df["metric_type"] == "jaccard_stability"].iloc[0]
         assert bool(j_row["passed"]) is False
 
+
+@pytest.mark.parametrize(
+    "unselected_c",
+    [
+        [0.0, np.nan, 0.0],
+        [0.0, np.inf, 0.0],
+        [0.0, -np.inf, 0.0],
+        [0.0, None, 0.0],
+        [0.0, "bad", 0.0],
+    ],
+    ids=["C1-nan", "C1-pos-inf", "C1-neg-inf", "C1-none", "C1-nonnumeric"],
+)
+def test_nere3612_c1_nonfinite_weight_matches_zero_and_passes_diagnostics(
+    unselected_c: list[object], tmp_path
+) -> None:
+    """NERE-3612 C1 (#23): explicit NaN/±inf/non-numeric weights never trigger fake switches or fail diagnostics."""
+    import factor_synthesis.diagnostics as diag_mod
+    from factor_synthesis.diagnostics.stability_analyzer import (
+        compute_weight_variability,
+        identify_unstable_factors,
+    )
+
+    logger = logging.getLogger(__name__)
+    factor_names = ["A", "B", "C"]
+    rows_test = [pd.Series({"A": 0.5, "B": 0.4, "C": c}) for c in unselected_c]
+    rows_ctrl = [pd.Series({"A": 0.5, "B": 0.4, "C": 0.0}) for _ in unselected_c]
+
+    cv_test, sw_test = compute_weight_variability(rows_test, factor_names, logger)
+    cv_ctrl, sw_ctrl = compute_weight_variability(rows_ctrl, factor_names, logger)
+
+    assert sw_test == sw_ctrl == {"A": 0, "B": 0, "C": 0}
+    assert cv_test["A"] == pytest.approx(0.0)
+    assert cv_test["B"] == pytest.approx(0.0)
+    assert np.isnan(cv_test["C"]) and np.isnan(cv_ctrl["C"])
+    assert identify_unstable_factors(cv_test, sw_test, 2.0, logger, n_windows=len(rows_test)) == []
+
+    rng = np.random.default_rng(3612)
+    factor_df = pd.DataFrame(
+        {"A": rng.normal(size=40), "B": rng.normal(size=40), "C": rng.normal(size=40)}
+    )
+    cfg = {
+        "multicollinearity_diagnostics": {
+            "enabled": True,
+            "jaccard_threshold": 0.5,
+            "vif_threshold": 10.0,
+            "condition_number_threshold": 30.0,
+            "weight_cv_threshold": 2.0,
+            "save_detailed_report": False,
+        },
+        "output_settings": {"weights_output_dir": str(tmp_path)},
+        "synthesis_methods": {"lasso": {}},
+    }
+    res_test = diag_mod.run_multicollinearity_diagnostics(rows_test, factor_names, factor_df, cfg, logger)
+    res_ctrl = diag_mod.run_multicollinearity_diagnostics(rows_ctrl, factor_names, factor_df, cfg, logger)
+    assert res_test["diagnostics_passed"] is True
+    assert res_ctrl["diagnostics_passed"] is True
+    assert res_test["jaccard_mean"] == pytest.approx(1.0)
+    assert res_test["zero_nonzero_switches"] == res_ctrl["zero_nonzero_switches"] == {"A": 0, "B": 0, "C": 0}
+    assert np.isnan(res_test["weight_cv"]["C"])
+
+
+@pytest.mark.parametrize(
+    ("raw_series", "ctrl_series", "expected_cv", "expected_switches"),
+    [
+        ([0.5, np.nan, 0.5], [0.5, 0.0, 0.5], 0.0, 2),
+        ([0.5, np.inf, 0.5], [0.5, 0.0, 0.5], 0.0, 2),
+        ([0.5, -np.inf, 0.5], [0.5, 0.0, 0.5], 0.0, 2),
+        ([0.5, np.nan, 1.5], [0.5, 0.0, 1.5], 0.5, 2),
+        ([0.5, np.nan, 0.0], [0.5, 0.0, 0.0], 0.0, 1),
+        ([0.5, "bad", 0.5], [0.5, 0.0, 0.5], 0.0, 2),
+    ],
+    ids=[
+        "C2-mixed-nan-const",
+        "C2-mixed-pos-inf",
+        "C2-mixed-neg-inf",
+        "C2-mixed-nan-varying",
+        "C2-single-finite-nonzero",
+        "C2-mixed-nonnumeric",
+    ],
+)
+def test_nere3612_c2_mixed_finite_and_nonfinite_weights_match_zero_control(
+    raw_series: list[object],
+    ctrl_series: list[float],
+    expected_cv: float,
+    expected_switches: int,
+) -> None:
+    """NERE-3612 C2 (#23): nonzero_weights excludes NaN/±inf so CV and switches match 0-substituted control."""
+    from factor_synthesis.diagnostics.stability_analyzer import (
+        _selected_factor_index,
+        compute_weight_variability,
+    )
+
+    logger = logging.getLogger(__name__)
+    rows_raw = [pd.Series({"F": v}) for v in raw_series]
+    rows_ctrl = [pd.Series({"F": v}) for v in ctrl_series]
+
+    cv_raw, sw_raw = compute_weight_variability(rows_raw, ["F"], logger)
+    cv_ctrl, sw_ctrl = compute_weight_variability(rows_ctrl, ["F"], logger)
+
+    assert cv_raw["F"] == pytest.approx(expected_cv)
+    assert cv_raw["F"] == pytest.approx(cv_ctrl["F"])
+    assert sw_raw["F"] == sw_ctrl["F"] == expected_switches
+    # Selection switches agree strictly with Jaccard's finite non-zero membership.
+    selected_flags = [int("F" in _selected_factor_index(row)) for row in rows_raw]
+    assert sw_raw["F"] == int(np.sum(np.abs(np.diff(selected_flags))))
+
+
+@pytest.mark.parametrize(
+    ("bad_val", "use_multiindex"),
+    [
+        (np.inf, False),
+        (-np.inf, False),
+        (np.inf, True),
+        (-np.inf, True),
+    ],
+    ids=["C3-pos-inf-flat", "C3-neg-inf-flat", "C3-pos-inf-multiindex", "C3-neg-inf-multiindex"],
+)
+def test_nere3612_c3_vif_and_condition_filter_nonfinite_rows(
+    bad_val: float, use_multiindex: bool, tmp_path
+) -> None:
+    """NERE-3612 C3-1 (#22): ±inf rows are dropped consistently across VIF, condition number, and correlation."""
+    import factor_synthesis.diagnostics as diag_mod
+    from factor_synthesis.diagnostics.multicollinearity_checker import (
+        compute_factor_correlation_matrix,
+        compute_vif_metrics,
+    )
+
+    logger = logging.getLogger(__name__)
+    rng = np.random.default_rng(22)
+    n = 30
+    a_vals = rng.normal(size=n)
+    b_vals = rng.normal(size=n)
+    if use_multiindex:
+        idx = pd.MultiIndex.from_product(
+            [pd.date_range("2025-01-01", periods=6, freq="B"), [f"S{i}" for i in range(5)]],
+            names=["date", "stock_code"],
+        )
+    else:
+        idx = pd.RangeIndex(n)
+    base_df = pd.DataFrame({"A": a_vals, "B": b_vals}, index=idx)
+    dirty_df = base_df.copy()
+    dirty_df.iloc[0, 0] = bad_val
+    dirty_df.iloc[1, 1] = -bad_val
+    clean_expected = base_df.iloc[2:]
+
+    vif_dirty = compute_vif_metrics(dirty_df, ["A", "B"], 100, logger)
+    vif_clean = compute_vif_metrics(clean_expected, ["A", "B"], 100, logger)
+    cond_dirty = compute_condition_number(dirty_df, ["A", "B"], 100, logger)
+    cond_clean = compute_condition_number(clean_expected, ["A", "B"], 100, logger)
+    corr_dirty = compute_factor_correlation_matrix(dirty_df, ["A", "B"], logger)
+    corr_clean = compute_factor_correlation_matrix(clean_expected, ["A", "B"], logger)
+
+    assert set(vif_dirty) == {"A", "B"}
+    assert all(np.isfinite(v) for v in vif_dirty.values())
+    assert vif_dirty["A"] == pytest.approx(vif_clean["A"])
+    assert vif_dirty["B"] == pytest.approx(vif_clean["B"])
+    assert np.isfinite(cond_dirty) and cond_dirty == pytest.approx(cond_clean)
+    pd.testing.assert_frame_equal(corr_dirty, corr_clean)
+
+    cfg = {
+        "multicollinearity_diagnostics": {
+            "enabled": True,
+            "jaccard_threshold": 0.5,
+            "vif_threshold": 10.0,
+            "condition_number_threshold": 30.0,
+            "weight_cv_threshold": 2.0,
+            "save_detailed_report": False,
+        },
+        "output_settings": {"weights_output_dir": str(tmp_path)},
+        "synthesis_methods": {"lasso": {}},
+    }
+    w_rows = [pd.Series({"A": 0.5, "B": 0.4}), pd.Series({"A": 0.5, "B": 0.4})]
+    res = diag_mod.run_multicollinearity_diagnostics(w_rows, ["A", "B"], dirty_df, cfg, logger)
+    assert res["diagnostics_passed"] is True
+    assert res["vif_metrics"]["A"] == pytest.approx(vif_clean["A"])
+    assert res["condition_number"] == pytest.approx(cond_clean)
+
+
+@pytest.mark.parametrize(
+    "inject_nonfinite",
+    [False, True],
+    ids=["C3-collinear-pure", "C3-collinear-with-inf-row"],
+)
+def test_nere3612_c3_collinear_preserves_infinite_vif_and_fails_closed(
+    inject_nonfinite: bool, tmp_path
+) -> None:
+    """NERE-3612 C3-2 (#22): exact linear collinearity still yields VIF=inf and cond=inf and fails diagnostics."""
+    import factor_synthesis.diagnostics as diag_mod
+    from factor_synthesis.diagnostics.multicollinearity_checker import compute_vif_metrics
+
+    logger = logging.getLogger(__name__)
+    a = np.linspace(-2.0, 2.0, 20)
+    b = 2.5 * a - 1.0
+    if inject_nonfinite:
+        a = np.concatenate([[np.inf, -np.inf], a])
+        b = np.concatenate([[1.0, 2.0], b])
+    factor_df = pd.DataFrame({"A": a, "B": b})
+
+    vif = compute_vif_metrics(factor_df, ["A", "B"], 100, logger)
+    cond = compute_condition_number(factor_df, ["A", "B"], 100, logger)
+
+    assert np.isinf(vif["A"]) and np.isinf(vif["B"])
+    assert np.isinf(cond)
+
+    cfg = {
+        "multicollinearity_diagnostics": {
+            "enabled": True,
+            "jaccard_threshold": 0.5,
+            "vif_threshold": 10.0,
+            "condition_number_threshold": 30.0,
+            "weight_cv_threshold": 2.0,
+            "save_detailed_report": False,
+        },
+        "output_settings": {"weights_output_dir": str(tmp_path)},
+        "synthesis_methods": {"lasso": {}},
+    }
+    w_rows = [pd.Series({"A": 0.5, "B": 0.4}), pd.Series({"A": 0.5, "B": 0.4})]
+    res = diag_mod.run_multicollinearity_diagnostics(w_rows, ["A", "B"], factor_df, cfg, logger)
+    assert res["diagnostics_passed"] is False
+    assert any("VIF" in issue for issue in res["issues_found"])
+    assert any("条件数" in issue for issue in res["issues_found"])
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        {"A": [np.inf, -np.inf, np.nan], "B": [1.0, 2.0, 3.0]},
+        {"A": [1.0, 2.0], "B": [np.inf, -np.inf]},
+    ],
+    ids=["C3-empty-after-inf-A", "C3-empty-after-inf-B"],
+)
+def test_nere3612_c3_all_nonfinite_rows_preserve_insufficient_sample_contract(
+    rows: dict[str, list[float]]
+) -> None:
+    """NERE-3612 C3-3 (#22): when all rows are dropped as non-finite, empty/NaN fallback matches NaN-only behavior."""
+    from factor_synthesis.diagnostics.multicollinearity_checker import (
+        compute_factor_correlation_matrix,
+        compute_vif_metrics,
+    )
+
+    logger = logging.getLogger(__name__)
+    factor_df = pd.DataFrame(rows)
+
+    assert compute_vif_metrics(factor_df, ["A", "B"], 100, logger) == {}
+    assert np.isnan(compute_condition_number(factor_df, ["A", "B"], 100, logger))
+    assert compute_factor_correlation_matrix(factor_df, ["A", "B"], logger).empty
+

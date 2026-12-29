@@ -19,6 +19,15 @@ import numpy as np
 from sklearn.linear_model import LinearRegression
 
 
+def _extract_finite_samples(
+    factor_df: pd.DataFrame,
+    selected_factors: List[str],
+) -> pd.DataFrame:
+    """Extract selected factor columns, normalize ±inf to NaN, and drop incomplete rows."""
+    X = factor_df[selected_factors].apply(pd.to_numeric, errors="coerce").astype(float)
+    return X.replace([np.inf, -np.inf], np.nan).dropna()
+
+
 def compute_vif_metrics(
     factor_df: pd.DataFrame,
     selected_factors: List[str],
@@ -51,15 +60,13 @@ def compute_vif_metrics(
         logger.warning("选中因子少于2个，无法计算VIF")
         return {}
     
-    # 提取选中因子数据
+    # Extract selected factors and drop non-finite rows (NaN / ±inf)
     try:
-        X = factor_df[selected_factors].copy()
+        X_clean = _extract_finite_samples(factor_df, selected_factors)
     except KeyError as e:
         logger.exception(f"因子数据缺少列: {e}")
         raise
     
-    # 删除缺失值
-    X_clean = X.dropna()
     n_samples = len(X_clean)
     
     if n_samples == 0:
@@ -162,15 +169,13 @@ def compute_condition_number(
         logger.warning("选中因子少于2个，无法计算条件数")
         return np.nan
     
-    # 提取选中因子数据
+    # Extract selected factors and drop non-finite rows (NaN / ±inf)
     try:
-        X = factor_df[selected_factors].copy()
+        X_clean = _extract_finite_samples(factor_df, selected_factors)
     except KeyError as e:
         logger.exception(f"因子数据缺少列: {e}")
         raise
     
-    # 删除缺失值
-    X_clean = X.dropna()
     n_samples = len(X_clean)
     
     if n_samples == 0:
@@ -255,8 +260,7 @@ def compute_factor_correlation_matrix(
         return pd.DataFrame()
     
     try:
-        X = factor_df[selected_factors].copy()
-        X_clean = X.dropna()
+        X_clean = _extract_finite_samples(factor_df, selected_factors)
         
         if len(X_clean) == 0:
             logger.warning("删除缺失值后无有效样本")
