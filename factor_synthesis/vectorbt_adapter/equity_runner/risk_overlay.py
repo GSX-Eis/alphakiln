@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -500,7 +500,7 @@ def crisis_guard_vote_series(
             end_date=end_str,
         )
         if frac is not None:
-            votes.append(frac >= sigs["limit_down"]["fraction_threshold"])
+            votes.append((frac.notna() & np.isfinite(frac) & (frac >= sigs["limit_down"]["fraction_threshold"])).astype(bool))
     if sigs["turnover_collapse"]["enabled"] and slot_provider is not None:
         tc = sigs["turnover_collapse"]
         ratio = slot_provider.pool_turnover_ratio(
@@ -513,7 +513,7 @@ def crisis_guard_vote_series(
             end_date=end_str,
         )
         if ratio is not None:
-            votes.append(ratio <= tc["ratio_threshold"])
+            votes.append((ratio.notna() & np.isfinite(ratio) & (ratio <= tc["ratio_threshold"])).astype(bool))
     if sigs["breadth"]["enabled"]:
         br = sigs["breadth"]
         daily_rets = risk_breadth_returns(
@@ -521,7 +521,7 @@ def crisis_guard_vote_series(
         )
         if daily_rets is not None:
             breadth = _loss_breadth_series(daily_rets, br["loss_threshold"])
-            votes.append(breadth >= br["breadth_threshold"])
+            votes.append((breadth.notna() & np.isfinite(breadth) & (breadth >= br["breadth_threshold"])).astype(bool))
     if sigs["spread"]["enabled"]:
         sp = dict(sigs["spread"])
         z = (
@@ -534,13 +534,78 @@ def crisis_guard_vote_series(
             )
         )
         if z is not None:
-            votes.append(z <= sp["z_threshold"])
+            votes.append((z.notna() & np.isfinite(z) & (z <= sp["z_threshold"])).astype(bool))
     log.info(
         f"[Overlay] crisis_guard active with {len(votes)} signal series "
         f"(min_triggers={cg['min_triggers']}, derisk={cg['derisk_exposure']}, "
         f"hard_exit={cg['hard_exit_triggers']}, cooldown={cg['cooldown_days']}d)"
     )
     return votes
+
+
+def _previous_in_sorted_index(
+    grid: pd.DatetimeIndex,
+    target: pd.Timestamp,
+) -> Optional[pd.Timestamp]:
+    """Return the greatest timestamp strictly less than ``target`` in sorted ``grid``."""
+    if len(grid) == 0:
+        return None
+    pos = int(grid.searchsorted(target, side="left"))
+    return grid[pos - 1] if pos > 0 else None
+
+
+def _build_signal_lookup(
+    series: pd.Series,
+    *,
+    provider: SlotDataProvider,
+    cal: Any,
+    session_mode: bool,
+) -> Dict[pd.Timestamp, Tuple[Optional[pd.Timestamp], Any]]:
+    """Map each session date (or UTC bar timestamp) to ``(utc_ts_or_none, last_value)``."""
+    lookup: Dict[pd.Timestamp, Tuple[Optional[pd.Timestamp], Any]] = {}
+    if series.empty:
+        return lookup
+    ordered = series if series.index.is_monotonic_increasing else series.sort_index()
+    idx = pd.DatetimeIndex(ordered.index)
+    if session_mode:
+        if idx.tz is None:
+            for day, val in zip(idx.normalize(), ordered.to_numpy()):
+                if not pd.isna(day):
+                    lookup[day] = (None, val)
+        else:
+            utc_idx = idx.tz_convert("UTC").as_unit("ns")
+            for ts_utc, val in zip(utc_idx, ordered.to_numpy()):
+                if pd.isna(ts_utc):
+                    continue
+                day = provider.session_date_for_bar(ts_utc, daily_naive=False, cal=cal)
+                prev = lookup.get(day)
+                if prev is None or prev[0] is None or ts_utc >= prev[0]:
+                    lookup[day] = (ts_utc, val)
+    else:
+        utc_idx = (
+            idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+        ).as_unit("ns")
+        for ts_utc, val in zip(utc_idx, ordered.to_numpy()):
+            if not pd.isna(ts_utc):
+                lookup[ts_utc] = (ts_utc, val)
+    return lookup
+
+
+def _lookup_strict_prior(
+    lookup: Dict[pd.Timestamp, Tuple[Optional[pd.Timestamp], Any]],
+    key: Optional[pd.Timestamp],
+    reb_cmp: pd.Timestamp,
+) -> Any:
+    """Return the signal value at ``key`` if present, causal (``< reb_cmp``), and non-NA."""
+    if key is None:
+        return None
+    entry = lookup.get(key)
+    if entry is None:
+        return None
+    ts_utc, raw_val = entry
+    if (ts_utc is not None and ts_utc >= reb_cmp) or pd.isna(raw_val):
+        return None
+    return raw_val
 
 
 def compute_exposure_by_date(
@@ -584,13 +649,16 @@ def compute_exposure_by_date(
             cal = trading_calendar_fn()
         except Exception:
             cal = None
+    if cal is None and provider.slot is not None:
+        cal = getattr(provider.slot, "calendar", None)
 
     norm_ret_idx = pd.DatetimeIndex(
         [provider.norm_bar_ts(ts, daily_naive=is_daily_naive) for ts in ret_idx]
     )
     returns = returns.set_axis(norm_ret_idx).fillna(0.0)
     equity = (1.0 + returns).cumprod()
-    running_max = equity.cummax()
+    # Anchor running peak at initial equity 1.0 so day-0 drawdowns are detected.
+    running_max = equity.cummax().clip(lower=1.0)
     drawdown = equity / running_max - 1.0
 
     vt = risk["vol_targeting"]
@@ -656,21 +724,67 @@ def compute_exposure_by_date(
             )
 
     rebalance_norm = sorted(
-        {
-            provider.norm_bar_ts(d, daily_naive=is_daily_naive)
-            for d in rebalance_dates
-        }
+        {provider.norm_bar_ts(d, daily_naive=is_daily_naive) for d in rebalance_dates}
     )
+    cal_sessions: Optional[pd.DatetimeIndex] = None
+    if cal is not None and hasattr(cal, "sessions"):
+        raw_sessions = cal.sessions()
+        if len(raw_sessions) > 0:
+            cal_sessions = pd.DatetimeIndex(pd.to_datetime(raw_sessions)).normalize().unique().sort_values()
+    ref_idx = (
+        equity.index
+        if not equity.empty
+        else pd.DatetimeIndex(
+            [provider.norm_bar_ts(ts, daily_naive=is_daily_naive) for ts in ref_df.index]
+        )
+    )
+    if ref_idx.empty:
+        ref_sessions, ref_bars_utc = pd.DatetimeIndex([]), pd.DatetimeIndex([])
+    else:
+        ref_sessions = (
+            ref_idx.normalize().unique().sort_values()
+            if is_daily_naive
+            else pd.DatetimeIndex(
+                [provider.session_date_for_bar(ts, daily_naive=False, cal=cal) for ts in ref_idx]
+            ).unique().sort_values()
+        )
+        ref_bars_utc = (
+            (ref_idx.tz_localize("UTC") if ref_idx.tz is None else ref_idx.tz_convert("UTC"))
+            .as_unit("ns").unique().sort_values()
+        )
+
+    is_session_freq = provider._freq_obj.kind == "session"
+    breadth_session_mode = is_session_freq or (breadth_series is not None and breadth_series.index.tz is None)
+    breadth_lookup = (
+        _build_signal_lookup(breadth_series, provider=provider, cal=cal, session_mode=breadth_session_mode)
+        if breadth_series is not None else None
+    )
+    regime_z_lookup = (
+        _build_signal_lookup(regime_z, provider=provider, cal=cal, session_mode=True)
+        if regime_z is not None else None
+    )
+    crisis_vote_lookups = [
+        (
+            is_session_freq or sig.index.tz is None,
+            _build_signal_lookup(sig, provider=provider, cal=cal, session_mode=(is_session_freq or sig.index.tz is None)),
+        )
+        for sig in crisis_votes
+    ]
+
     exposure_by_date: Dict[Any, float] = {}
-    _, _, bars_per_year = provider.annualization_spec(
-        price_db_conn, price_db_path
-    )
+    _, _, bars_per_year = provider.annualization_spec(price_db_conn, price_db_path)
     derisk_state = False  # drawdown_control latch
     crisis_cooldown = 0  # crisis_guard cooldown counter (rebalance steps)
     for reb_date in rebalance_norm:
-        reb_session_day = provider.session_date_for_bar(
-            reb_date, daily_naive=is_daily_naive, cal=cal
+        reb_session_day = provider.session_date_for_bar(reb_date, daily_naive=is_daily_naive, cal=cal)
+        reb_cmp = reb_date if reb_date.tzinfo is not None else provider.norm_bar_ts(reb_date, daily_naive=False)
+        session_grid = (
+            cal_sessions
+            if cal_sessions is not None and cal_sessions[0] <= reb_session_day <= cal_sessions[-1]
+            else ref_sessions
         )
+        prev_session = _previous_in_sorted_index(session_grid, reb_session_day)
+        prev_bar_utc = None if is_session_freq else _previous_in_sorted_index(ref_bars_utc, reb_cmp)
         # Use data strictly before this rebalance bar.
         prior = equity.index[equity.index < reb_date]
         exposure = 1.0
@@ -694,27 +808,15 @@ def compute_exposure_by_date(
                 if cur_dd <= dd["exit_dd"] or cur_dd <= dd["derisk_dd"]:
                     derisk_state = True
             if derisk_state:
-                exposure *= (
-                    0.0 if cur_dd <= dd["exit_dd"] else dd["derisk_exposure"]
-                )
-        if bf["enabled"] and breadth_series is not None:
-            prior_b = breadth_series.index[breadth_series.index < reb_date]
-            if len(prior_b) > 0:
-                cur_breadth = float(breadth_series.loc[prior_b].iloc[-1])
-                if cur_breadth >= bf["breadth_threshold"]:
-                    exposure *= bf["derisk_exposure"]
-        if rf["enabled"] and regime_z is not None:
-            if regime_z.index.tz is not None:
-                reb_cmp = (
-                    reb_date
-                    if reb_date.tzinfo is not None
-                    else provider.norm_bar_ts(reb_date, daily_naive=False)
-                )
-                prior_z = regime_z.index[regime_z.index.tz_convert("UTC") < reb_cmp]
-            else:
-                prior_z = regime_z.index[regime_z.index < reb_session_day]
-            if len(prior_z) > 0:
-                cur_z = float(regime_z.loc[prior_z].iloc[-1])
+                exposure *= 0.0 if cur_dd <= dd["exit_dd"] else dd["derisk_exposure"]
+        if bf["enabled"] and breadth_lookup is not None:
+            raw_b = _lookup_strict_prior(breadth_lookup, prev_session if breadth_session_mode else prev_bar_utc, reb_cmp)
+            if raw_b is not None and np.isfinite(float(raw_b)) and float(raw_b) >= bf["breadth_threshold"]:
+                exposure *= bf["derisk_exposure"]
+        if rf["enabled"] and regime_z_lookup is not None:
+            raw_z = _lookup_strict_prior(regime_z_lookup, prev_session, reb_cmp)
+            if raw_z is not None and np.isfinite(float(raw_z)):
+                cur_z = float(raw_z)
                 if cur_z <= rf["exit_z"]:
                     exposure = 0.0
                 elif cur_z <= rf["derisk_z"]:
@@ -729,31 +831,20 @@ def compute_exposure_by_date(
                 latest = eligible.iloc[-1]
                 # Do not fall back to an older vintage if the latest expired.
                 if "valid_until" not in eligible or latest["valid_until"] >= reb_session_day:
-                    regime_exposure = position_plugin(
-                        float(latest["score"]), external_regime
-                    )
+                    regime_exposure = position_plugin(float(latest["score"]), external_regime)
             exposure *= regime_exposure
-        if cg["enabled"] and crisis_votes:
-            votes = 0
-            for sig in crisis_votes:
-                if sig.index.tz is not None:
-                    reb_cmp = (
-                        reb_date
-                        if reb_date.tzinfo is not None
-                        else provider.norm_bar_ts(reb_date, daily_naive=False)
-                    )
-                    prior_s = sig.index[sig.index.tz_convert("UTC") < reb_cmp]
-                else:
-                    prior_s = sig.index[sig.index < reb_session_day]
-                if len(prior_s) > 0 and bool(sig.loc[prior_s].iloc[-1]):
-                    votes += 1
-            if votes >= cg["min_triggers"]:
+        if cg["enabled"] and crisis_vote_lookups:
+            votes = sum(
+                1
+                for sig_session_mode, sig_lookup in crisis_vote_lookups
+                if bool(_lookup_strict_prior(sig_lookup, prev_session if sig_session_mode else prev_bar_utc, reb_cmp))
+            )
+            if votes >= cg["hard_exit_triggers"]:
                 crisis_cooldown = cg["cooldown_days"]
-                exposure = (
-                    0.0
-                    if votes >= cg["hard_exit_triggers"]
-                    else exposure * cg["derisk_exposure"]
-                )
+                exposure = 0.0
+            elif votes >= cg["min_triggers"]:
+                crisis_cooldown = cg["cooldown_days"]
+                exposure *= cg["derisk_exposure"]
             elif crisis_cooldown > 0:
                 crisis_cooldown -= 1
                 exposure *= cg["derisk_exposure"]

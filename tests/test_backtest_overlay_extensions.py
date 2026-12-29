@@ -221,3 +221,395 @@ def test_regime_filter_skips_gracefully_without_connection():
     runner = _runner({"risk_overlay": {"regime_filter": {"enabled": True}}})
     runner.price_db_conn = None
     assert runner._regime_spread_zscore(runner.overlay["risk_overlay"]["regime_filter"]) is None
+
+
+@pytest.mark.parametrize("tail_mode", ["nan_rows", "omitted_rows"])
+def test_nere3572_c1_regime_spread_missing_tail_does_not_reuse_expired_trigger(tail_mode: str):
+    """NERE-3572 C1 (H3/I1): Tail NaN or missing sessions do not carry over expired spread triggers."""
+    from factor_synthesis.vectorbt_adapter.equity_runner.risk_overlay import (
+        compute_exposure_by_date,
+        parse_overlay_config,
+    )
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    dates = pd.bdate_range("2024-01-01", periods=30)
+    micro = np.r_[100.0 * np.cumprod(1.0 + np.array([0.001, -0.002, 0.003, -0.001] * 6)), 65.0, [np.nan] * 5]
+    frame = pd.DataFrame(
+        {
+            "date": np.tile(dates, 2),
+            "index_code": np.repeat(["A", "B"], 30),
+            "close": np.r_[micro, np.full(30, 100.0)],
+        }
+    )
+    if tail_mode == "omitted_rows":
+        frame = frame.loc[frame["date"] < dates[25]].reset_index(drop=True)
+    provider = SlotDataProvider(frequency="1d")
+    risk = parse_overlay_config(
+        {
+            "risk_overlay": {
+                "regime_filter": {
+                    "enabled": True,
+                    "spread_window_days": 2,
+                    "zscore_window_days": 20,
+                    "exit_z": -2.5,
+                }
+            }
+        }
+    )["risk_overlay"]
+    z = provider._compute_spread_z(frame, "A", "B", risk["regime_filter"], ())
+    assert z is not None
+    if tail_mode == "nan_rows":
+        assert z.index.equals(dates)
+        assert z.iloc[-5:].isna().all()
+    exposure = compute_exposure_by_date(
+        pd.Series(0.0, index=dates),
+        list(dates[-5:]),
+        pd.DataFrame({"A": 1.0}, index=dates),
+        ["A"],
+        risk,
+        regime_spread_fn=lambda _: z,
+    )
+    assert list(exposure.values()) == [0.0, 1.0, 1.0, 1.0, 1.0]
+
+    # Cooldown still decays after a valid trigger while missing days add zero new votes.
+    cg_risk = parse_overlay_config(
+        {
+            "risk_overlay": {
+                "crisis_guard": {
+                    "enabled": True,
+                    "min_triggers": 1,
+                    "hard_exit_triggers": 1,
+                    "derisk_exposure": 0.3,
+                    "cooldown_days": 2,
+                    "signals": {
+                        "limit_down": {"enabled": False},
+                        "turnover_collapse": {"enabled": False},
+                        "breadth": {"enabled": False},
+                        "spread": {
+                            "enabled": True,
+                            "spread_window_days": 2,
+                            "zscore_window_days": 20,
+                            "z_threshold": -2.5,
+                        },
+                    },
+                }
+            }
+        }
+    )["risk_overlay"]
+    cg_exp = compute_exposure_by_date(
+        pd.Series(0.0, index=dates),
+        list(dates[-5:]),
+        pd.DataFrame({"A": 1.0}, index=dates),
+        ["A"],
+        cg_risk,
+        regime_spread_fn=lambda _: z,
+    )
+    assert list(cg_exp.values()) == pytest.approx([0.0, 0.3, 0.3, 1.0, 1.0])
+
+
+def test_nere3572_c2_spread_z_does_not_compress_window_across_nan_gap():
+    """NERE-3572 C2 (H3/I4): Middle NaN gap is preserved and requires a full valid window to recover."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    dates = pd.bdate_range("2024-01-01", periods=60)
+    rng = np.random.default_rng(11)
+    micro = 100.0 * np.cumprod(1.0 + rng.normal(0.001, 0.01, len(dates)))
+    bench = 100.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.005, len(dates)))
+    micro[26:29] = np.nan
+    frame = pd.DataFrame(
+        {
+            "date": np.tile(dates, 2),
+            "index_code": np.repeat(["M", "B"], len(dates)),
+            "close": np.r_[micro, bench],
+        }
+    )
+    rf = {"spread_window_days": 2, "zscore_window_days": 20}
+    provider = SlotDataProvider(frequency="1d")
+    z = provider._compute_spread_z(frame, "M", "B", rf, ("c2",))
+    assert z is not None and z.index.equals(dates)
+    assert np.isfinite(z.iloc[25])
+    # Indices 26..30 have NaN spread; 31..49 have <20 valid points in their 20-day rolling window.
+    assert z.iloc[26:50].isna().all()
+    assert np.isfinite(z.iloc[50])
+
+    # Post-gap recovery at index 50+ matches an isolated clean re-entry slice (I4).
+    clean_frame = frame.loc[frame["date"] >= dates[29]].reset_index(drop=True)
+    z_clean = SlotDataProvider(frequency="1d")._compute_spread_z(clean_frame, "M", "B", rf, ("c2_clean",))
+    assert z_clean is not None
+    pd.testing.assert_series_equal(
+        z.iloc[50:], z_clean.loc[dates[50:]], rtol=1e-12, atol=1e-12, check_names=False
+    )
+
+
+def test_nere3572_c3_turnover_and_breadth_missing_sessions_vs_holidays():
+    """NERE-3572 C3 (H3/I2): Genuine 0.0 turnover triggers; zero-denom/NaN/paused/no-bar do not; holidays bridge."""
+    from types import SimpleNamespace
+    from factor_synthesis.vectorbt_adapter.equity_runner.risk_overlay import (
+        compute_exposure_by_date,
+        crisis_guard_vote_series,
+        parse_overlay_config,
+    )
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from utils.trading_calendar import TradingCalendar
+
+    # 14 trading sessions with a declared holiday on 2024-01-09 (between session 5 and session 6).
+    all_bdays = pd.bdate_range("2024-01-01", periods=15)
+    holiday = pd.Timestamp("2024-01-09")
+    sessions = all_bdays[all_bdays != holiday]
+    cal = TradingCalendar(sessions, sessions[0], sessions[-1], "SYNTHETIC_HOLIDAY_TEST")
+
+    # Session 11 is completely omitted (whole-day no bar); session 9 is NaN money; session 10 is paused.
+    present_idx = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13]
+    money_by_pos = {
+        0: 100.0, 1: 100.0, 2: 100.0, 3: 5.0,
+        4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
+        9: np.nan, 10: 100.0, 12: 100.0, 13: 100.0,
+    }
+    bars = pd.DataFrame(
+        {
+            "session_id": [sessions[i].strftime("%Y-%m-%d") for i in present_idx],
+            "timestamp_utc": [sessions[i].tz_localize("UTC") for i in present_idx],
+            "instrument_id": ["A"] * len(present_idx),
+            "close": [9.0 if i == 4 else np.nan for i in present_idx],
+            "low_limit": [9.0] * len(present_idx),
+            "money": [money_by_pos[i] for i in present_idx],
+            "paused": [1 if i == 10 else 0 for i in present_idx],
+        }
+    )
+    fake_slot = SimpleNamespace(
+        calendar=cal,
+        bar_feed=SimpleNamespace(read_execution_bars=lambda *a, **k: bars),
+    )
+    provider = SlotDataProvider(frequency="1d")
+    provider._resolve_slot_and_conn = lambda *a, **k: (fake_slot, None, None)
+    provider._window_utc_bounds = lambda *a, **k: (
+        sessions[0].tz_localize("UTC"),
+        sessions[-1].tz_localize("UTC"),
+    )
+
+    ratio = provider.pool_turnover_ratio(["A"], 1, 5, None, None)
+    assert ratio is not None and ratio.index.equals(sessions)
+    # Sessions 4..7 have real 0.0 turnover over positive long_ma -> ratio == 0.0.
+    assert list(ratio.iloc[4:8]) == [0.0, 0.0, 0.0, 0.0]
+    # Session 8 has long_ma == 0.0; session 9 NaN; session 10 paused; session 11 no-bar -> all NaN.
+    assert ratio.iloc[8:12].isna().all()
+
+    risk = parse_overlay_config(
+        {
+            "risk_overlay": {
+                "crisis_guard": {
+                    "enabled": True,
+                    "min_triggers": 1,
+                    "hard_exit_triggers": 1,
+                    "cooldown_days": 0,
+                    "signals": {
+                        "limit_down": {"enabled": False},
+                        "breadth": {"enabled": False},
+                        "spread": {"enabled": False},
+                        "turnover_collapse": {
+                            "enabled": True,
+                            "short_window": 1,
+                            "long_window": 5,
+                            "ratio_threshold": 0.6,
+                        },
+                    },
+                }
+            }
+        }
+    )["risk_overlay"]
+    exposure = compute_exposure_by_date(
+        pd.Series(0.0, index=sessions),
+        list(sessions[5:13]),
+        pd.DataFrame({"A": 1.0}, index=sessions),
+        ["A"],
+        risk,
+        slot_provider=provider,
+        market_cal=cal,
+    )
+    # Session 6 (first session after holiday 2024-01-09) legitimately consumes session 5's ratio=0.0 (I2).
+    # Sessions 9, 10, 11, 12 follow NaN/paused/no-bar sessions -> 1.0 (no expired trigger carryover).
+    assert list(exposure.values()) == [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+
+    # Whole-day no-bar gap in price_df does not carry over breadth_filter trigger across missing session.
+    bf_risk = parse_overlay_config(
+        {
+            "risk_overlay": {
+                "breadth_filter": {
+                    "enabled": True,
+                    "loss_threshold": -0.05,
+                    "breadth_threshold": 0.5,
+                    "derisk_exposure": 0.5,
+                }
+            }
+        }
+    )["risk_overlay"]
+    prices_gap = pd.DataFrame({"A": [100.0, 90.0, 90.0]}, index=sessions[[0, 1, 3]])
+    bf_exp = compute_exposure_by_date(
+        pd.Series(0.0, index=sessions[:4]),
+        list(sessions[2:4]),
+        prices_gap,
+        ["A"],
+        bf_risk,
+        market_cal=cal,
+    )
+    assert bf_exp == {sessions[2]: 0.5, sessions[3]: 1.0}
+
+    # All four crisis_guard_vote_series channels preserve index and evaluate NaN rows to False.
+    cg_all = parse_overlay_config(
+        {
+            "risk_overlay": {
+                "crisis_guard": {
+                    "enabled": True,
+                    "signals": {
+                        "limit_down": {"enabled": True, "fraction_threshold": 0.5},
+                        "turnover_collapse": {
+                            "enabled": True,
+                            "short_window": 1,
+                            "long_window": 5,
+                            "ratio_threshold": 0.6,
+                        },
+                        "breadth": {"enabled": True, "loss_threshold": -0.05, "breadth_threshold": 0.5},
+                        "spread": {"enabled": True, "z_threshold": -1.5},
+                    },
+                }
+            }
+        }
+    )["risk_overlay"]["crisis_guard"]
+    z_nan = pd.Series([np.nan, -2.0, np.nan], index=sessions[:3])
+    votes = crisis_guard_vote_series(
+        cg_all,
+        ["A"],
+        pd.DataFrame({"A": [100.0, np.nan, 100.0]}, index=sessions[:3]),
+        slot_provider=provider,
+        regime_spread_fn=lambda _: z_nan,
+    )
+    assert len(votes) == 4
+    assert all(v.dtype == bool for v in votes)
+    assert bool(votes[0].loc[sessions[4]]) is True and bool(votes[0].loc[sessions[5]]) is False
+    assert bool(votes[1].loc[sessions[4]]) is True and bool(votes[1].loc[sessions[8]]) is False
+    assert bool(votes[2].loc[sessions[1]]) is False
+    assert bool(votes[3].loc[sessions[1]]) is True and bool(votes[3].loc[sessions[2]]) is False
+
+    # Multi-stock UTC-indexed pool_turnover_ratio also preserves interior missing-bar sessions as NaN.
+    bars_multi = pd.concat([bars, bars.assign(instrument_id="B")], ignore_index=True)
+    provider_multi = SlotDataProvider(frequency="1d")
+    provider_multi._resolve_slot_and_conn = lambda *a, **k: (
+        SimpleNamespace(calendar=cal, bar_feed=SimpleNamespace(read_execution_bars=lambda *a, **k: bars_multi)),
+        None,
+        None,
+    )
+    provider_multi._window_utc_bounds = provider._window_utc_bounds
+    ratio_multi = provider_multi.pool_turnover_ratio(["A", "B"], 1, 5, None, None)
+    assert ratio_multi is not None and len(ratio_multi) == len(sessions)
+    assert ratio_multi.iloc[8:12].isna().all()
+
+
+@pytest.mark.parametrize(
+    ("day0_ret", "expected_exposures"),
+    [
+        (-0.25, [1.0, 0.0, 0.0]),
+        (-0.15, [1.0, 0.5, 0.5]),
+        (-0.05, [1.0, 1.0, 1.0]),
+    ],
+)
+def test_nere3572_c4_drawdown_control_detects_day0_drop_and_preserves_i1_i6(
+    day0_ret: float,
+    expected_exposures: list[float],
+):
+    """NERE-3572 C4 (M3/I1/I6): Initial equity 1.0 peak catches day-0 loss causally and scales target weights."""
+    from factor_synthesis.vectorbt_adapter.equity_runner.risk_overlay import (
+        compute_exposure_by_date,
+        parse_overlay_config,
+    )
+
+    dates = pd.bdate_range("2024-01-01", periods=3)
+    returns = pd.Series([day0_ret, 0.0, 0.0], index=dates)
+    risk = parse_overlay_config(
+        {"risk_overlay": {"drawdown_control": {"enabled": True}}}
+    )["risk_overlay"]
+    price_df = pd.DataFrame({"A": 1.0}, index=dates)
+    exposure = compute_exposure_by_date(returns, list(dates), price_df, ["A"], risk)
+    assert list(exposure.values()) == pytest.approx(expected_exposures)
+
+    # I1 prefix invariance: mutating future day-2 return never alters day-0 or day-1 exposure.
+    mutated = returns.copy()
+    mutated.iloc[2] = 0.80
+    exp_mut = compute_exposure_by_date(mutated, list(dates), price_df, ["A"], risk)
+    assert [exp_mut[dates[0]], exp_mut[dates[1]]] == pytest.approx(expected_exposures[:2])
+
+    # I6 exposure landing: _compute_target_weights lands scaled exposure cleanly on rebalance bars.
+    from calendar_test_support import synthetic_calendar
+
+    dates4 = pd.bdate_range("2024-01-01", periods=4)
+    exp4 = {dates4[1]: expected_exposures[0], dates4[2]: expected_exposures[1], dates4[3]: expected_exposures[2]}
+    runner = _runner(
+        {
+            "top_k": 1,
+            "score_source": "input_factor",
+            "cost_rate": 0.0,
+            "init_cash": 100_000.0,
+            "risk_overlay": {"drawdown_control": {"enabled": True}},
+        }
+    )
+    runner._trading_calendar = lambda: synthetic_calendar("2024-01-01", "2024-01-31")
+    try:
+        factors = pd.DataFrame({"A": [1.0, 1.0, 1.0, 1.0]}, index=dates4)
+        prices = pd.DataFrame({"A": [100.0, 100.0, 100.0, 100.0]}, index=dates4)
+        target_vals = runner._compute_target_weights(
+            factors, prices, {}, list(dates4[1:]), exposure_by_date=exp4
+        )
+        assert list(target_vals.loc[dates4[1:], "A"]) == pytest.approx(
+            [100_000.0 * e for e in expected_exposures]
+        )
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize(
+    ("min_triggers", "hard_exit_triggers", "active_votes", "expected_exposures"),
+    [
+        # C5: hard_exit_triggers < min_triggers still triggers hard exit + cooldown decay
+        (3, 2, 2, [1.0, 0.0, 0.3, 0.3, 1.0, 1.0]),
+        (3, 2, 1, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+        # C6: conventional min_triggers <= hard_exit_triggers unchanged
+        (2, 3, 2, [1.0, 0.3, 0.3, 0.3, 1.0, 1.0]),
+        (2, 3, 3, [1.0, 0.0, 0.3, 0.3, 1.0, 1.0]),
+    ],
+)
+def test_nere3572_c5_c6_crisis_guard_hard_exit_priority_and_conventional(
+    min_triggers: int,
+    hard_exit_triggers: int,
+    active_votes: int,
+    expected_exposures: list[float],
+):
+    """NERE-3572 C5 & C6 (M4): Hard-exit threshold takes independent priority while keeping config compatibility."""
+    from factor_synthesis.vectorbt_adapter.equity_runner.risk_overlay import (
+        compute_exposure_by_date,
+        parse_crisis_guard_config,
+        parse_overlay_config,
+    )
+
+    cfg_in = {
+        "enabled": True,
+        "min_triggers": min_triggers,
+        "hard_exit_triggers": hard_exit_triggers,
+        "derisk_exposure": 0.3,
+        "cooldown_days": 2,
+    }
+    parsed = parse_crisis_guard_config(cfg_in)
+    assert parsed["min_triggers"] == min_triggers
+    assert parsed["hard_exit_triggers"] == hard_exit_triggers
+
+    dates = pd.bdate_range("2024-01-01", periods=6)
+    risk = parse_overlay_config({"risk_overlay": {"crisis_guard": cfg_in}})["risk_overlay"]
+    fire_once = pd.Series([True, False, False, False, False, False], index=dates)
+    votes = [fire_once] * active_votes
+    exposure = compute_exposure_by_date(
+        pd.Series(0.0, index=dates),
+        list(dates),
+        pd.DataFrame({"A": 1.0}, index=dates),
+        ["A"],
+        risk,
+        crisis_votes_fn=lambda *a, **k: votes,
+    )
+    assert list(exposure.values()) == pytest.approx(expected_exposures)
