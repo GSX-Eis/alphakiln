@@ -4380,9 +4380,9 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
 
     s1_dyn_budget = {"raw": 0, "raw_pool": 0, "future": 0, "future_pool": 0, "oop": 0, "oop_pool": 0, "ghost_only": 0}
     checked_unobs, checked_shock = False, False
-    stage1_psi, stage1_scale_obs, stage1_pit_cutoffs, prev_fac, prev_c_in = None, False, [], {}, None
+    stage1_psi, stage1_scale_obs, stage1_pit_cutoffs, stage1_pit_prios, prev_fac, prev_c_in = None, False, [], [], {}, None
 
-    def _probe_one_pit_session(s: str, src_bars: pd.DataFrame, src_raw: pd.DataFrame, src_in: pd.DataFrame, src_cals: Any, src_red: pd.DataFrame, f_cols_s: list[str]) -> None:
+    def _probe_one_pit_session(s: str, src_bars: pd.DataFrame, src_raw: pd.DataFrame, src_in: pd.DataFrame, src_cals: Any, src_red: pd.DataFrame, f_cols_s: list[str], *, prio: int = 0) -> None:
         nonlocal stage1_psi, stage1_scale_obs, pit_shortfall
         probed_s.add(s)
         single_in = src_in.loc[src_in["session_id"].astype(str).eq(s)].copy()
@@ -4420,8 +4420,15 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                             state["samples"].extend(smp_i7[: max(0, 5 - len(state["samples"]))])
                         break
                 if stage1_psi is not False and fin_s > 0:
-                    stage1_scale_obs = True; stage1_pit_cutoffs.append(sess_avail[s]); state["pit"][s_label] = fin_s
-                    if s not in planned_pit_set and pit_shortfall > 0: pit_shortfall -= 1
+                    stage1_scale_obs = True
+                    if len(stage1_pit_cutoffs) < pit_budget:
+                        stage1_pit_cutoffs.append(sess_avail[s]); stage1_pit_prios.append(prio); state["pit"][s_label] = fin_s
+                        if s not in planned_pit_set and pit_shortfall > 0: pit_shortfall -= 1
+                    elif stage1_pit_prios and (min_p := min(stage1_pit_prios)) < prio:
+                        evict_i = max(i for i, p in enumerate(stage1_pit_prios) if p == min_p)
+                        evict_ts = stage1_pit_cutoffs.pop(evict_i); stage1_pit_prios.pop(evict_i)
+                        state["pit"].pop(_format_ts(evict_ts), None)
+                        stage1_pit_cutoffs.append(sess_avail[s]); stage1_pit_prios.append(prio); state["pit"][s_label] = fin_s
                     _rec_s1(single_red, s_own_red, f_cols_s, s_label, "stage1_chunk_anchor_parity", "lookahead_stage1_cross_day_leak")
                 elif stage1_psi is not False:
                     pit_skip_reasons.add("no_finite_values")
@@ -4497,28 +4504,44 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                     _rec_s1(cand_s.loc[cand_s["session_id"].astype(str).eq(t_s)].reset_index(drop=True), ref_red.loc[ref_red["session_id"].astype(str).eq(t_s)].reset_index(drop=True), f_cols, _format_ts(sess_avail[t_s]), "stage1_single_day_isolation", "lookahead_stage1_cross_day_leak")
                     checked_shock = True
 
-        if f_cols and state["reason"] is None and pit_enabled and pit_budget > 0 and len(stage1_pit_cutoffs) < pit_budget:
+        if f_cols and state["reason"] is None and pit_enabled and pit_budget > 0:
             c_splits_set = set(c_splits)
-            for sp in c_splits:
-                if sp not in planned_pit_set and sp not in probed_s and sp in avail_pit_set:
-                    if (drop_s := next((x for x in reversed(planned_pit_extra) if x not in probed_s and x not in seen_sessions and x not in c_splits_set), None)) is not None:
-                        planned_pit_extra.remove(drop_s); planned_pit_set.discard(drop_s); planned_pit_set.add(sp)
-            chunk_planned = list(dict.fromkeys([
-                *[s for s in c_splits if s in planned_pit_set and s not in probed_s],
-                *[s for s in c_sessions if s in planned_pit_set and s not in probed_s],
-            ]))
-            chunk_backfill = [s for s in c_sessions if s not in probed_s and s in avail_pit_set and s not in set(chunk_planned)]
-            cands = [*chunk_planned, *chunk_backfill]
-            planned_rem = len(chunk_planned)
-            for s in cands:
-                if state["reason"] is not None or len(stage1_pit_cutoffs) >= pit_budget: break
-                in_plan = s in planned_pit_set
-                if not in_plan and pit_shortfall <= 0:
-                    if planned_rem <= 0: break
-                    continue
-                if s in probed_s or pd.isna(sess_avail.get(s)): continue
-                if in_plan: planned_rem -= 1
-                _probe_one_pit_session(s, c_bars, c_raw, c_in, c_cals, ref_red, f_cols)
+            if len(stage1_pit_cutoffs) < pit_budget:
+                for sp in c_splits:
+                    if sp not in planned_pit_set and sp not in probed_s and sp in avail_pit_set:
+                        if (drop_s := next((x for x in reversed(planned_pit_extra) if x not in probed_s and x not in seen_sessions and x not in c_splits_set), None)) is not None:
+                            planned_pit_extra.remove(drop_s); planned_pit_set.discard(drop_s); planned_pit_set.add(sp)
+                chunk_planned = list(dict.fromkeys([
+                    *[s for s in c_splits if s in planned_pit_set and s not in probed_s],
+                    *[s for s in c_sessions if s in planned_pit_set and s not in probed_s],
+                ]))
+                chunk_planned_set = set(chunk_planned)
+                chunk_backfill = list(dict.fromkeys([
+                    *[s for s in c_splits if s not in probed_s and s in avail_pit_set and s not in chunk_planned_set],
+                    *[s for s in c_pools if s not in probed_s and s in avail_pit_set and s not in chunk_planned_set],
+                    *[s for s in c_sessions if s not in probed_s and s in avail_pit_set and s not in chunk_planned_set],
+                ]))
+                cands = [*chunk_planned, *chunk_backfill]
+                planned_rem = len(chunk_planned)
+                for s in cands:
+                    if state["reason"] is not None or len(stage1_pit_cutoffs) >= pit_budget: break
+                    in_plan = s in planned_pit_set
+                    if not in_plan and pit_shortfall <= 0:
+                        if planned_rem <= 0: break
+                        continue
+                    if s in probed_s or pd.isna(sess_avail.get(s)): continue
+                    if in_plan: planned_rem -= 1
+                    s_prio = 2 if s in c_splits_set else (1 if s in pool_change_set else 0)
+                    _probe_one_pit_session(s, c_bars, c_raw, c_in, c_cals, ref_red, f_cols, prio=s_prio)
+            if state["reason"] is None and stage1_psi is not False:
+                for s_cand, p_cand in [*((sp, 2) for sp in c_splits), *((pp, 1) for pp in c_pools)]:
+                    if state["reason"] is not None or stage1_psi is False: break
+                    if s_cand in probed_s or s_cand not in avail_pit_set: continue
+                    if len(stage1_pit_cutoffs) < pit_budget:
+                        if p_cand < 2: continue
+                    elif not stage1_pit_prios or min(stage1_pit_prios) >= p_cand:
+                        break
+                    _probe_one_pit_session(s_cand, c_bars, c_raw, c_in, c_cals, ref_red, f_cols, prio=p_cand)
         seen_sessions.update(c_sessions)
 
         if state["reason"] is None and not par_done:
@@ -4597,6 +4620,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
         rem_rest = [s for s in rem_unprobed if s not in set(rem_prio)]
         if rem_rest:
             rem_rest = [rem_rest[int(i)] for i in rng.permutation(len(rem_rest))]
+        split_set = set(split_sessions)
         for s in [*rem_prio, *rem_rest]:
             if state["reason"] is not None or stage1_psi is False or len(stage1_pit_cutoffs) >= pit_target:
                 break
@@ -4611,11 +4635,12 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                 s_red_bf = _run_s1(si, True)
                 bf_cols = [c for c in s_red_bf.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
                 if bf_cols:
-                    _probe_one_pit_session(s, sb, sr, si, sc, s_red_bf, bf_cols)
+                    bf_prio = 2 if s in split_set else (1 if s in pool_change_set else 0)
+                    _probe_one_pit_session(s, sb, sr, si, sc, s_red_bf, bf_cols, prio=bf_prio)
                 del sb, sr, si, s_red_bf, s_clk
         if state["reason"] is not None:
             return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
-        stage1_pit_cutoffs.sort()
+    stage1_pit_cutoffs.sort()
 
     if pit_enabled:
         if stage1_psi is None and stage1_scale_obs: stage1_psi = True
