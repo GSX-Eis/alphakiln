@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timezone
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -70,13 +70,10 @@ class FakeTier4Backend:
             df = df.loc[col_s.isna() | (col_s.str.slice(0, 10) < invalid_pub_date_lt)]
         elif date_col and start_date and end_date and date_col in df.columns:
             col_s = df[date_col].astype("string")
-            if date_col == "stat_month":
-                mask = (col_s.str.slice(0, 7) >= start_date[:7]) & (col_s.str.slice(0, 7) <= end_date[:7])
-            else:
-                d_str = col_s.str.slice(0, 10)
-                mask = (d_str >= start_date) & (d_str <= end_date)
-                if self.pass_through_invalid_pub_dates:
-                    mask = col_s.isna() | (d_str < "1990-01-01") | mask
+            d_str = col_s.str.slice(0, 10)
+            mask = (d_str >= start_date) & (d_str <= end_date)
+            if self.pass_through_invalid_pub_dates:
+                mask = col_s.isna() | (d_str < "1990-01-01") | mask
             df = df.loc[mask.fillna(False)]
         if in_filters and not self.ignore_in_filters:
             for field, allowed in in_filters.items():
@@ -101,201 +98,8 @@ class FakeTier4Backend:
         return df
 
 
-def _sample_macro_tables() -> dict[tuple[str, str], pd.DataFrame]:
-    return {
-        ("macro", "MAC_LEND_RATE"): pd.DataFrame([
-            {"id": 1, "day": "2022-10-24", "area_code": "CN", "term_id": "1D", "currency_id": "CNY", "interest_rate": 1.85},
-        ]),
-        ("macro", "MAC_STATS_REPORT_CALENDAR"): pd.DataFrame([
-            {
-                "id": 10, "report_date": "2022-10-24 09:30:00+08:00", "title": "2022年1-9月份全国固定资产投资",
-                "source_table": "MAC_FIXED_INVESTMENT", "stat_month": "2022-09",
-                "published_values": {"fixed_assets_investment": 421412.0, "real_estate": 103559.0},
-            },
-            {
-                "id": 11, "report_date": "2022-10-14 09:30:00", "title": "2022年9月份居民消费价格指数CPI",
-                "indicator_id": "cpi_month", "published_value": 102.8,
-            },
-            {
-                "id": 12, "report_date": "2022-10-11 16:00:00+08:00", "title": "2022年9月金融统计数据报告",
-                "indicators": ["m0", "m1", "m2", "social_finance_scale", "rmb_loan", "trust_loan", "corporate_bond_scale", "local_government_special_bonds"],
-                "release_version": "2022-09-initial",
-            },
-            {
-                "id": 13, "report_date": "2022-10-24 09:30:00", "title": "2022年1-9月份全国房地产开发投资",
-                "published_values": {"invest": 103559.0, "land_purchase": 6449.0},
-            },
-        ]),
-        ("macro", "MAC_CPI_MONTH"): pd.DataFrame([
-            {"id": 20, "stat_month": "2022-09", "area_code": "CN", "cpi": 102.8, "cpi_yoy": 2.8, "cpi_mom": 0.3},
-        ]),
-        ("macro", "MAC_MONEY_SUPPLY_MONTH"): pd.DataFrame([
-            {"id": 30, "stat_month": "2022-09", "release_version": "2022-09-initial", "m0": 9.87, "m0_yoy": 13.6, "m1": 66.45, "m1_yoy": 6.4, "m2": 262.66, "m2_yoy": 12.1},
-        ]),
-        ("macro", "MAC_FIXED_INVESTMENT"): pd.DataFrame([
-            {"id": 40, "stat_month": "2022-09", "fixed_assets_investment": 421412.0, "fixed_assets_investment_yoy": 5.9, "real_estate": 103559.0, "real_estate_yoy": -8.0},
-            {"id": 41, "stat_month": "2022-10", "fixed_assets_investment": 471459.0, "fixed_assets_investment_yoy": 5.8, "real_estate": 113945.0, "real_estate_yoy": -8.8},
-        ]),
-        ("macro", "MAC_INDUSTRY_ESTATE_INVEST_MONTH"): pd.DataFrame([
-            {"id": 50, "stat_month": "2022-09", "invest": 103559.0, "invest_yoy": -8.0, "land_purchase": 6449.0, "land_purchase_yoy": -53.0},
-        ]),
-        ("macro", "MAC_SOCIAL_SCALE_FINANCE_MONTH"): pd.DataFrame([
-            {
-                "id": 60, "stat_month": "2022-09", "release_version": "2022-09-initial",
-                "social_finance_scale": 35300.0, "rmb_loan": 25700.0, "trust_loan": -191.0,
-                "corporate_bond_scale": 876.0, "local_government_special_bonds": 5525.0,
-            },
-        ]),
-    }
-
-
 # ---------------------------------------------------------------------------
-# Spec-First #1 & R1 P0 #1: I1 macro official timestamp, zero guessing & version proof
-# ---------------------------------------------------------------------------
-def test_ce1_i1_macro_official_timestamp_quarantine_and_all_15_indicators() -> None:
-    backend = FakeTier4Backend(orm_tables=_sample_macro_tables())
-    table, meta = t4.extract_chunk(
-        {"dataset": "alt.macro_indicator_events", "chunk_id": "mac_2022", "start_date": "2022-01-01", "end_date": "2022-12-31"},
-        backend=backend,
-    )
-    rows = table.to_pylist()
-    assert meta["quarantined_rows"] == 1  # MAC_FIXED_INVESTMENT 2022-10 has no calendar match.
-
-    fixed_rows = [r for r in rows if r["source_table"] == "MAC_FIXED_INVESTMENT"]
-    assert {r["indicator_id"] for r in fixed_rows} == {"fixed_assets_investment", "real_estate"}
-    assert all(r["source_record_id"] == 40 for r in fixed_rows)  # id=41 strictly excluded (zero +20d guess).
-    for r in fixed_rows:
-        assert r["pub_date"] == date(2022, 10, 24)
-        assert r["pub_date_source"] == "official_calendar"
-        assert r["announced_at_utc"] == datetime(2022, 10, 24, 1, 30, tzinfo=timezone.utc)
-        assert r["event_date"] == date(2022, 9, 30)
-
-    lend_rows = [r for r in rows if r["source_table"] == "MAC_LEND_RATE"]
-    assert len(lend_rows) == 1
-    assert lend_rows[0]["pub_date"] == date(2022, 10, 24)
-    assert lend_rows[0]["announced_at_utc"] is None
-    assert lend_rows[0]["pub_date_source"] == "native_day"
-
-    expected_indicators = {
-        "interest_rate", "report_calendar", "cpi_month", "m0", "m1", "m2",
-        "fixed_assets_investment", "real_estate", "invest", "land_purchase",
-        "social_finance_scale", "rmb_loan", "trust_loan", "corporate_bond_scale", "local_government_special_bonds",
-    }
-    assert {r["indicator_id"] for r in rows} == expected_indicators
-    pks = [(r["source_table"], r["source_record_id"], r["indicator_id"], r["pub_date"]) for r in rows]
-    assert len(pks) == len(set(pks))
-
-
-@pytest.mark.parametrize("month,values", [(None, [100.0]), ("2022-09", [100.0, 999.0])])
-def test_macro_quarantines_unverified_period_or_value_version(month: str | None, values: list[float]) -> None:
-    """R1 P0 #1 regression: unverified stat_month or unversioned snapshot value must be quarantined."""
-    source = "MAC_FIXED_INVESTMENT"
-    cfg = {"dataset": "alt.macro_indicator_events", "source_table": source, "start_date": "2022-01-01", "end_date": "2022-12-31"}
-    calendar = pd.DataFrame([{"id": 10, "source_table": source, "stat_month": month, "report_date": "2022-10-24 09:30:00+08:00"}])
-    for value in values:
-        monthly = pd.DataFrame([{"id": 40, "stat_month": "2022-09", "fixed_assets_investment": value}])
-        backend = FakeTier4Backend(orm_tables={("macro", "MAC_STATS_REPORT_CALENDAR"): calendar, ("macro", source): monthly})
-        table, meta = t4.extract_chunk(cfg, backend=backend)
-        assert (table.num_rows, meta["quarantined_rows"]) == (0, 1)
-
-
-@pytest.mark.parametrize(
-    ("value", "expected_rows", "expected_quarantined"),
-    [(100.0, 1, 0), (999.0, 0, 1)],
-)
-def test_macro_detects_posthoc_value_revision_against_published_snapshot(value: float, expected_rows: int, expected_quarantined: int) -> None:
-    source = "MAC_FIXED_INVESTMENT"
-    calendar = pd.DataFrame([{
-        "id": 10, "source_table": source, "stat_month": "2022-09",
-        "report_date": "2022-10-24 09:30:00+08:00", "published_values": {"fixed_assets_investment": 100.0},
-    }])
-    monthly = pd.DataFrame([{"id": 40, "stat_month": "2022-09", "fixed_assets_investment": value}])
-    table, meta = t4.extract_chunk(
-        {"dataset": "alt.macro_indicator_events", "source_table": source, "start_date": "2022-01-01", "end_date": "2022-12-31"},
-        backend=FakeTier4Backend(orm_tables={("macro", "MAC_STATS_REPORT_CALENDAR"): calendar, ("macro", source): monthly}),
-    )
-    assert (table.num_rows, meta["quarantined_rows"]) == (expected_rows, expected_quarantined)
-
-
-@pytest.mark.parametrize(
-    ("bad_row", "match"),
-    [
-        ({"pub_date": date(2022, 10, 24), "pub_date_source": "official_calendar", "announced_at_utc": None}, "official_calendar requires announced_at_utc"),
-        ({"pub_date": date(2022, 10, 24), "pub_date_source": "official_calendar", "announced_at_utc": datetime(2022, 10, 24, 9, 30)}, "timezone-aware"),
-        ({"pub_date": date(2022, 10, 24), "pub_date_source": "native_day", "announced_at_utc": datetime(2022, 10, 24, 1, 30, tzinfo=timezone.utc)}, "native_day must have announced_at_utc=None"),
-        ({"pub_date": date(2022, 10, 24), "pub_date_source": "heuristic_lag", "announced_at_utc": None}, "unsupported pub_date_source"),
-        ({"pub_date": date(1900, 1, 1), "pub_date_source": "native_day", "announced_at_utc": None}, "invalid pub_date"),
-    ],
-)
-def test_ce1_i1_validate_macro_pit_rows_fail_closed(bad_row: dict[str, Any], match: str) -> None:
-    with pytest.raises(ValueError, match=match):
-        t4.validate_macro_pit_rows([bad_row])
-
-
-def test_loader_rejects_official_calendar_without_timestamp(tmp_path: Path) -> None:
-    """R1 P0 #2 regression: DuckDB DDL CHECK rejects official_calendar with NULL announced_at_utc."""
-    dataset = "alt.macro_indicator_events"
-    t4.register_tier4_specs()
-    empty, _ = t4.extract_chunk({"dataset": dataset, "start_date": "2022-01-01", "end_date": "2022-12-31"}, backend=FakeTier4Backend())
-    day = date(2022, 10, 24)
-    path = tmp_path / "invalid.parquet"
-    pq.write_table(pa.Table.from_pylist([{
-        "indicator_id": "report_calendar", "source_table": "MAC_STATS_REPORT_CALENDAR",
-        "source_record_id": 1, "event_date": day, "pub_date": day,
-        "pub_date_source": "official_calendar", "announced_at_utc": None,
-        "source": "synthetic", "data_version": "v1",
-    }], schema=empty.schema), path)
-    chunk = ChunkInput("invalid", path, compute_file_sha256(path), expected_rows=1)
-    with duckdb.connect(":memory:") as conn:
-        with pytest.raises((ValueError, duckdb.ConstraintException)):
-            load_chunks(conn, dataset, [chunk])
-
-
-def test_ce1_i1_macro_prefix_invariance_and_ambiguous_or_timeless_calendar_quarantine() -> None:
-    base_tables = _sample_macro_tables()
-    mutated_tables = {k: v.copy() for k, v in base_tables.items()}
-    mutated_tables[("macro", "MAC_STATS_REPORT_CALENDAR")] = pd.concat([
-        mutated_tables[("macro", "MAC_STATS_REPORT_CALENDAR")],
-        pd.DataFrame([
-            {"id": 99, "report_date": "2022-11-15 10:00:00+08:00", "title": "2022年1-10月份全国固定资产投资", "published_values": {"fixed_assets_investment": 471459.0}},
-            {"id": 100, "report_date": "2022-11-20", "title": "2022年10月份居民消费价格指数CPI", "indicator_id": "cpi_month", "published_value": 102.1},
-        ]),
-    ], ignore_index=True)
-    mutated_tables[("macro", "MAC_FIXED_INVESTMENT")] = pd.concat([
-        mutated_tables[("macro", "MAC_FIXED_INVESTMENT")],
-        pd.DataFrame([{"id": 999, "stat_month": "2022-11", "fixed_assets_investment": 1e9, "real_estate": -1e9}]),
-    ], ignore_index=True)
-
-    t_base, _ = t4.extract_chunk(
-        {"dataset": "alt.macro_indicator_events", "chunk_id": "m_base", "start_date": "2022-01-01", "end_date": "2022-10-31", "source_table": "MAC_FIXED_INVESTMENT"},
-        backend=FakeTier4Backend(orm_tables=base_tables),
-    )
-    t_mut, _ = t4.extract_chunk(
-        {"dataset": "alt.macro_indicator_events", "chunk_id": "m_mut", "start_date": "2022-01-01", "end_date": "2022-12-31", "source_table": "MAC_FIXED_INVESTMENT"},
-        backend=FakeTier4Backend(orm_tables=mutated_tables),
-    )
-    cutoff = date(2022, 10, 31)
-    assert [r for r in t_base.to_pylist() if r["pub_date"] <= cutoff] == [r for r in t_mut.to_pylist() if r["pub_date"] <= cutoff]
-
-    conflict_cal = pd.DataFrame([
-        {"id": 1, "report_date": "2022-10-24 09:30:00+08:00", "source_table": "MAC_FIXED_INVESTMENT", "stat_month": "2022-09", "published_values": {"fixed_assets_investment": 100.0}},
-        {"id": 2, "report_date": "2022-10-25 09:30:00+08:00", "source_table": "MAC_FIXED_INVESTMENT", "stat_month": "2022-09", "published_values": {"fixed_assets_investment": 100.0}},
-    ])
-    idx = t4.build_macro_calendar_index(conflict_cal)
-    assert idx[("MAC_FIXED_INVESTMENT", "2022-09", "fixed_assets_investment")] is None
-
-    early_cal = pd.DataFrame([{"id": 7, "report_date": "2022-10-24 01:30:00+08:00", "title": "Early release"}])
-    t_early, _ = t4.extract_chunk(
-        {"dataset": "alt.macro_indicator_events", "chunk_id": "early", "start_date": "2022-10-01", "end_date": "2022-10-31", "source_table": "MAC_STATS_REPORT_CALENDAR"},
-        backend=FakeTier4Backend(orm_tables={("macro", "MAC_STATS_REPORT_CALENDAR"): early_cal}),
-    )
-    r_early = t_early.to_pylist()[0]
-    assert r_early["pub_date"] == date(2022, 10, 24)
-    assert r_early["announced_at_utc"] == datetime(2022, 10, 23, 17, 30, tzinfo=timezone.utc)
-
-
-# ---------------------------------------------------------------------------
-# Spec-First #2 & R1 P1 #1: I1 sentinel/NULL pub_date quarantine under strict remote date filter
+# Spec-First #2 & R1 P1 #1: I1 sentinel/NULL pub_date quarantine & DDL CHECK
 # ---------------------------------------------------------------------------
 def test_employee_quarantine_survives_remote_date_filter(tmp_path: Path) -> None:
     """R1 P1 #1 regression: employee sentinel/NULL pub_dates are audited under strict date filter and counted once per plan."""
@@ -331,6 +135,22 @@ def test_employee_quarantine_survives_remote_date_filter(tmp_path: Path) -> None
     ])})
     total_q = sum(t4.extract_chunk(c.config, backend=plan_backend)[1]["quarantined_rows"] for c in plan.chunks)
     assert total_q == 2
+
+
+def test_loader_rejects_employee_sentinel_pub_date_via_ddl_check(tmp_path: Path) -> None:
+    """DDL CHECK (pub_date >= DATE '1990-01-01') rejects forged sentinel pub_date on load_chunks."""
+    dataset = "alt.event_employee_info"
+    t4.register_tier4_specs()
+    empty, _ = t4.extract_chunk({"dataset": dataset, "start_date": "2024-01-01", "end_date": "2024-12-31"}, backend=FakeTier4Backend())
+    path = tmp_path / "sentinel.parquet"
+    pq.write_table(pa.Table.from_pylist([{
+        "instrument_id": "000001.XSHE", "source_record_id": 1, "pub_date": date(1900, 1, 1),
+        "end_date": date(2023, 12, 31), "employee": 100.0, "source": "synthetic", "data_version": "v1",
+    }], schema=empty.schema), path)
+    chunk = ChunkInput("sentinel", path, compute_file_sha256(path), expected_rows=1)
+    with duckdb.connect(":memory:") as conn:
+        with pytest.raises((ValueError, duckdb.ConstraintException)):
+            load_chunks(conn, dataset, [chunk])
 
 
 @pytest.mark.parametrize(
@@ -504,21 +324,20 @@ def test_ce4_index_futures_and_non_monotonic_cross_window_pagination() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Spec-First #5: Multi-schema alt.* registration, planning & idempotent load
+# Spec-First #5: Multi-schema alt.* registration, planning & idempotent load (6 tables)
 # ---------------------------------------------------------------------------
-def test_ce5_all_7_alt_tables_idempotent_duckdb_load(tmp_path: Path) -> None:
+def test_ce5_all_6_alt_tables_idempotent_duckdb_load(tmp_path: Path) -> None:
     registered = t4.register_tier4_specs()
-    assert len(registered) == 7
+    assert len(registered) == 6
     assert {s.qualified_name for s in registered} == {
         "alt.event_earnings_forecast", "alt.event_audit_opinion", "alt.event_management_appointment",
-        "alt.event_employee_info", "alt.macro_indicator_events", "alt.derivatives_index_futures_1d",
-        "alt.derivatives_option_daily_1d",
+        "alt.event_employee_info", "alt.derivatives_index_futures_1d", "alt.derivatives_option_daily_1d",
     }
     plans = t4.build_tier4_window_configs(tmp_path / "work")
     assert set(plans) == {s.dataset for s in registered}
     assert all(len(w.chunks) > 0 for w in plans.values())
 
-    orm_tables = _sample_macro_tables() | {
+    orm_tables = {
         ("finance", "STK_FIN_FORCAST"): pd.DataFrame([{"id": 1, "code": "000001.XSHE", "pub_date": "2024-01-20", "end_date": "2023-12-31", "type_id": 1, "type": "pre_increase", "profit_min": 1e8, "profit_max": 1.2e8, "profit_last": 8e7, "profit_ratio_min": 25.0, "profit_ratio_max": 50.0}]),
         ("finance", "STK_AUDIT_OPINION"): pd.DataFrame([{"id": 2, "code": "000001.XSHE", "pub_date": "2024-04-20", "end_date": "2023-12-31", "report_type": 0, "opinion_type_id": 1, "opinion_type": "standard", "accounting_firm": "FirmA", "accountant": "CPA1"}]),
         ("finance", "STK_MANAGEMENT_INFO"): pd.DataFrame([{"id": 3, "code": "000001.XSHE", "pub_date": "2024-03-01", "person_id": "P1", "name": "Alice", "title": "CEO", "on_job": "1"}]),
@@ -530,11 +349,9 @@ def test_ce5_all_7_alt_tables_idempotent_duckdb_load(tmp_path: Path) -> None:
     px_df = pd.DataFrame([{"time": "2024-06-03", "code": "IF2406.CCFX", "open": 3575.0, "high": 3605.0, "low": 3568.0, "close": 3598.0, "volume": 65000.0, "money": 7.0e10, "open_interest": 95000.0}])
     backend = FakeTier4Backend(orm_tables=orm_tables, futures_securities=sec_df, futures_prices=px_df)
 
-    conn = duckdb.connect(":memory:")
-    try:
+    with duckdb.connect(":memory:") as conn:
         for spec in registered:
-            start_s, end_s = ("2022-01-01", "2022-12-31") if spec.dataset == "alt.macro_indicator_events" else ("2024-01-01", "2024-12-31")
-            cfg = {"dataset": spec.dataset, "chunk_id": "c1", "task_prefix": f"{spec.table}_", "start_date": start_s, "end_date": end_s}
+            cfg = {"dataset": spec.dataset, "chunk_id": "c1", "task_prefix": f"{spec.table}_", "start_date": "2024-01-01", "end_date": "2024-12-31"}
             cfg_path = tmp_path / f"{spec.table}_c1.config.json"
             cfg_path.write_text(json.dumps(cfg, sort_keys=True), encoding="utf-8")
             sidecar = t4.run_remote_chunk(cfg_path, backend=backend)
@@ -545,24 +362,6 @@ def test_ce5_all_7_alt_tables_idempotent_duckdb_load(tmp_path: Path) -> None:
             r2 = load_chunks(conn, get_table_spec(spec.dataset), [chunk])
             assert r1.inserted_rows == sidecar["rows"] > 0 and r1.loaded_chunks == 1
             assert r2.inserted_rows == 0 and r2.skipped_chunks == 1 and r2.total_rows == r1.total_rows
-
-        ann_val = conn.execute(
-            "SELECT announced_at_utc AT TIME ZONE 'UTC' FROM alt.macro_indicator_events "
-            "WHERE source_table = 'MAC_FIXED_INVESTMENT' AND indicator_id = 'fixed_assets_investment'"
-        ).fetchone()[0]
-        assert ann_val == datetime(2022, 10, 24, 1, 30, 0)
-
-        # Verify all-NULL announced_at_utc (MAC_LEND_RATE-only chunk) loads cleanly into TIMESTAMPTZ.
-        lend_cfg = {"dataset": "alt.macro_indicator_events", "chunk_id": "lend_only", "task_prefix": "lend_", "source_table": "MAC_LEND_RATE", "start_date": "2023-01-01", "end_date": "2023-12-31"}
-        lend_cfg_path = tmp_path / "lend_only.config.json"
-        lend_cfg_path.write_text(json.dumps(lend_cfg, sort_keys=True), encoding="utf-8")
-        lend_backend = FakeTier4Backend(orm_tables={("macro", "MAC_LEND_RATE"): pd.DataFrame([{"id": 999, "day": "2023-06-01", "term_id": "7D", "currency_id": "CNY", "interest_rate": 2.05}])})
-        lend_sc = t4.run_remote_chunk(lend_cfg_path, backend=lend_backend)
-        lend_pq = tmp_path / lend_sc["parquet_file"]
-        r_lend = load_chunks(conn, get_table_spec("alt.macro_indicator_events"), [ChunkInput("lend_only", lend_pq, compute_file_sha256(lend_pq), expected_rows=1)])
-        assert r_lend.inserted_rows == 1
-    finally:
-        conn.close()
 
 
 # ---------------------------------------------------------------------------
