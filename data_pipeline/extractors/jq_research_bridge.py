@@ -18,7 +18,11 @@ _JS_PRE = (
     "const doc=(iframe&&iframe.contentDocument)?iframe.contentDocument:document;"
     "const win=(iframe&&iframe.contentWindow)?iframe.contentWindow:window;"
     "const xsrf=((doc.cookie||'').match(/_xsrf=([^;]+)/)||[])[1]||'';"
-    "const req=(m,u,b)=>{const x=new win.XMLHttpRequest();x.open(m,u,false);"
+    "const req=(m,u,b)=>{let url=u;"
+    "if(m==='GET'){const seq=(win.__akReqSeq=(win.__akReqSeq||0)+1);"
+    "url+=(u.indexOf('?')>=0?'&':'?')+'_='+Date.now()+'_'+seq+'_'+Math.random().toString(36).slice(2,10);}"
+    "const x=new win.XMLHttpRequest();x.open(m,url,false);"
+    "if(m==='GET'){x.setRequestHeader('Cache-Control','no-cache');x.setRequestHeader('Pragma','no-cache');}"
     "if(b!==undefined)x.setRequestHeader('Content-Type','application/json');"
     "if(xsrf&&m!=='GET')x.setRequestHeader('X-XSRFToken',xsrf);x.send(b);return x;};"
 )

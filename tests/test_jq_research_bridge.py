@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from contextlib import redirect_stdout
 import io
 import json
@@ -518,3 +519,146 @@ def test_bridge_list_chunked_upload_and_non_empty_download(tmp_path: Path) -> No
     rc_e, err = _run_bridge_cli(["--op", "download", "--session", "tmpalign", "--remote-name", "empty.bin", "--dest", str(empty_dest)], fake)
     assert rc_e == 1 and err["ok"] is False and not empty_dest.exists()
     assert not any(c[-2:] == ["session", "list"] or "open" in c for c in fake.commands)
+
+
+# ---- NERE-3676 C1/C2/C3: Real JS execution of _JS_PRE GET cache-busting and non-GET preservation ----
+
+
+def _exec_js_snippets_in_node(
+    snippets: list[str],
+    *,
+    cookie: str = "_xsrf=xsrf_tok_123",
+    fixed_now: int | None = None,
+    fixed_random: float | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Execute generated bridge JS snippets in one Node VM sharing ``window`` and record all XHR calls."""
+    harness = r"""
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+if (payload.fixed_now !== null) Date.now = () => payload.fixed_now;
+if (payload.fixed_random !== null) Math.random = () => payload.fixed_random;
+const calls = [];
+class XHR {
+  constructor() { this.headers = {}; this.status = 200; this.responseText = '{}'; }
+  open(method, url, asyncFlag) { this.method = method; this.url = url; this.asyncFlag = asyncFlag; }
+  setRequestHeader(k, v) { this.headers[k] = v; }
+  send(body) {
+    calls.push({ method: this.method, url: this.url, headers: { ...this.headers }, has_body: body !== undefined });
+    const path = String(this.url || '').split('?')[0];
+    if (this.method === 'GET' && path.endsWith('/api/contents')) {
+      this.status = 200; this.responseText = JSON.stringify({ content: [{ name: 'a.parquet' }] });
+    } else if (this.method === 'GET' && path.includes('/api/contents/') && String(this.url).includes('content=0')) {
+      this.status = 404; this.responseText = '';
+    } else if (this.method === 'GET' && path.includes('/api/contents/')) {
+      this.status = 200; this.responseText = JSON.stringify({ content: 'ZGF0YQ==', format: 'base64' });
+    } else if (this.method === 'GET' && (path.endsWith('/api/kernels') || path.endsWith('/api/sessions'))) {
+      this.status = 200; this.responseText = '[]';
+    } else if (this.method === 'PUT' || this.method === 'POST') {
+      this.status = 201; this.responseText = JSON.stringify({ id: 'k1', kernel: { id: 'k1' } });
+    } else if (this.method === 'DELETE') {
+      this.status = 204; this.responseText = '';
+    }
+  }
+}
+const document = { querySelector: () => null, cookie: payload.cookie, body: { getAttribute: () => '/demo/' } };
+const window = { XMLHttpRequest: XHR, location: { href: 'https://www.joinquant.com/user/demo/tree', protocol: 'https:', host: 'www.joinquant.com' } };
+const results = payload.snippets.map((src) => JSON.parse(eval(src)));
+console.log(JSON.stringify({ calls, results }));
+"""
+    raw = subprocess.check_output(
+        ["node", "-e", harness],
+        input=json.dumps({"snippets": snippets, "cookie": cookie, "fixed_now": fixed_now, "fixed_random": fixed_random}),
+        text=True,
+    )
+    parsed = json.loads(raw)
+    return parsed["calls"], parsed["results"]
+
+
+def _capture_bridge_js(action: Callable[[bridge.BrowserClient], Any], *, current_url: str = "https://www.joinquant.com/user/demo/tree") -> list[str]:
+    """Capture generated JS snippets emitted by a bridge operation while driving it via FakeAgentBrowser."""
+    captured: list[str] = []
+    fake = FakeAgentBrowser(current_url=current_url, remote_files={"chunk.bin": b"data"})
+
+    def _recording_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "eval" in cmd:
+            captured.append(cmd[cmd.index("eval") + 1])
+        return fake(cmd, **kwargs)
+
+    action(bridge.BrowserClient(session="tmpalign", command_runner=_recording_runner))
+    return captured
+
+
+@pytest.mark.parametrize(
+    ("op_name", "expected_prefix", "expected_sep"),
+    [
+        ("op_list", "/user/demo/api/contents?content=1", "&"),
+        ("op_download", "/user/demo/api/contents/chunk.bin?content=1&type=file", "&"),
+        ("_check_content_absent", "/user/demo/api/contents/nb.ipynb?content=0", "&"),
+        ("_snapshot_runtime", "/user/demo/api/kernels", "?"),
+        ("_shutdown_kernel", "/user/demo/api/kernels", "?"),
+    ],
+)
+def test_nere3676_c1_all_get_paths_append_cache_buster_and_headers(
+    tmp_path: Path, op_name: str, expected_prefix: str, expected_sep: str
+) -> None:
+    """NERE-3676 C1: every GET path appends ?_= or &_= cache buster and sets Cache-Control/Pragma: no-cache."""
+    if op_name == "op_list":
+        snippets = _capture_bridge_js(bridge.op_list)
+        target_js = [s for s in snippets if "api/contents?content=1" in s]
+    elif op_name == "op_download":
+        snippets = _capture_bridge_js(lambda c: bridge.op_download(c, "chunk.bin", tmp_path / "dl.bin"))
+        target_js = [s for s in snippets if "win.__akBridgeDownload={" in s]
+    elif op_name == "_check_content_absent":
+        snippets = _capture_bridge_js(lambda c: bridge._check_content_absent(c, "/user/demo/", "nb.ipynb"))
+        target_js = snippets
+    elif op_name == "_snapshot_runtime":
+        snippets = _capture_bridge_js(lambda c: bridge._snapshot_runtime(c, "/user/demo/"))
+        target_js = snippets
+    else:
+        snippets = _capture_bridge_js(lambda c: bridge._shutdown_kernel(c, "/user/demo/", session_id="s1", kernel_id="k1"))
+        target_js = snippets
+
+    assert len(target_js) == 1
+    calls, _ = _exec_js_snippets_in_node(target_js)
+    get_calls = [c for c in calls if c["method"] == "GET"]
+    assert get_calls, f"expected GET call for {op_name}"
+    assert any(c["url"].startswith(f"{expected_prefix}{expected_sep}_=") for c in get_calls), get_calls
+    for call in get_calls:
+        assert call["url"].count("?") == 1, call["url"]
+        assert "_=" in call["url"] and len(call["url"].split("_=", 1)[1]) >= 10
+        assert call["headers"].get("Cache-Control") == "no-cache"
+        assert call["headers"].get("Pragma") == "no-cache"
+        assert "X-XSRFToken" not in call["headers"]
+
+
+def test_nere3676_c2_non_get_paths_omit_cache_buster_and_keep_xsrf(tmp_path: Path) -> None:
+    """NERE-3676 C2: PUT/DELETE/POST requests never append _= and preserve X-XSRFToken & Content-Type."""
+    src = tmp_path / "payload.bin"
+    src.write_bytes(b"hello")
+    put_snippets = [s for s in _capture_bridge_js(lambda c: bridge.op_upload(c, src, "payload.bin")) if "req('PUT'," in s]
+    del_snippets = [s for s in _capture_bridge_js(lambda c: bridge.op_delete(c, "chunk.bin")) if "req('DELETE'," in s]
+    run_snippets = [s for s in _capture_bridge_js(lambda c: bridge.op_run(c, "ext.py", "cfg.json")) if "req('POST'," in s]
+    assert len(put_snippets) == 1 and len(del_snippets) == 1 and len(run_snippets) == 1
+
+    calls, _ = _exec_js_snippets_in_node(put_snippets + del_snippets + run_snippets, cookie="_xsrf=tok_abc")
+    assert [c["method"] for c in calls] == ["PUT", "DELETE", "POST"]
+    for call in calls:
+        assert "_=" not in call["url"] and "?" not in call["url"], call
+        assert call["headers"].get("X-XSRFToken") == "tok_abc"
+        assert "Cache-Control" not in call["headers"]
+        assert "Pragma" not in call["headers"]
+    assert calls[0]["headers"].get("Content-Type") == "application/json"
+    assert calls[2]["headers"].get("Content-Type") == "application/json"
+
+
+def test_nere3676_c3_same_millisecond_consecutive_gets_produce_distinct_urls() -> None:
+    """NERE-3676 C3: two GETs in the same millisecond (even with fixed Math.random) get strictly different URLs."""
+    list_js = [s for s in _capture_bridge_js(bridge.op_list) if "api/contents?content=1" in s][0]
+    calls_same_win, _ = _exec_js_snippets_in_node([list_js, list_js], fixed_now=1700000000000, fixed_random=0.5)
+    assert len(calls_same_win) == 2
+    assert calls_same_win[0]["url"] != calls_same_win[1]["url"]
+
+    # Two independent window instances in the same millisecond still diverge via random suffix.
+    c1, _ = _exec_js_snippets_in_node([list_js], fixed_now=1700000000000)
+    c2, _ = _exec_js_snippets_in_node([list_js], fixed_now=1700000000000)
+    assert c1[0]["url"] != c2[0]["url"]
