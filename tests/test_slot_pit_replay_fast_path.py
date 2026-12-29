@@ -1652,3 +1652,428 @@ def test_nere3561_p1_5_batch_preserves_existing_grid(
         else:
             batch_materialize_bar_factors([second], materialize_fn=lambda _: values)
         assert second.market_bar_grid is original_grid
+
+
+# ---------------------------------------------------------------------------
+# NERE-3566: BatchSharedBarContext 5min->1d two-stage chunk-outer sharing
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def _cn_eq_batch_shared_slot_5m(_cn_eq_batch_shared_db: tuple[Path, list[str]]):
+    """Module-scoped read-only 5min cn_equity_bars Slot to avoid repeated DB/calendar setup."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db_path, days = _cn_eq_batch_shared_db
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        yield build_cn_equity_bars(conn, frequency="5min"), days
+
+
+def _unlock_intraday_streaming_for_test(factor: FactorBase, mode: str = "two_stage") -> FactorBase:
+    """Attach verified scope-bound intraday streaming credentials for fast batch tests."""
+    from utils.factor_core.intraday_streaming import build_intraday_streaming_proof
+
+    _unlock_one_pass_for_test(factor)
+    factor._causal_gate_intraday_streaming = build_intraday_streaming_proof(factor, mode)
+    return factor
+
+
+class _SharedTwoStage5MinFactor(FactorBase):
+    """Scale-invariant 5min->1d two-stage factor for NERE-3566 C5-stream tests."""
+
+    CAUSAL_VECTORIZED = True
+
+    def __init__(
+        self,
+        *args,
+        chunk_sessions: int = 2,
+        window_days: int = 2,
+        weight: float = 1.0,
+        **kwargs,
+    ):
+        self.chunk_sessions = chunk_sessions
+        self.window_days = window_days
+        self.weight = weight
+        super().__init__(*args, **kwargs)
+
+    def _get_cache_inputs(self) -> dict[str, object]:
+        return {"chunk_sessions": self.chunk_sessions, "window_days": self.window_days, "weight": self.weight}
+
+    def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+        obs = bar_chunk.loc[bar_chunk["observed"]]
+        if obs.empty:
+            return pd.DataFrame({
+                "session_id": pd.Series(dtype=str),
+                "instrument_id": pd.Series(dtype=str),
+                "intra_ret": pd.Series(dtype=float),
+            })
+        grp = obs.groupby(["session_id", "instrument_id"], sort=False)
+        stat = (grp["close"].last() / grp["open"].first() - 1.0).rename("intra_ret").reset_index()
+        return stat
+
+    def calculate_daily_from_reduced(self, daily_panel: pd.DataFrame) -> pd.DataFrame:
+        ordered = daily_panel.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+        rolled = ordered.groupby("instrument_id", sort=False)["intra_ret"].transform(
+            lambda s: s.rolling(self.window_days, min_periods=1).sum()
+        )
+        return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=rolled.to_numpy() * self.weight)
+
+
+class _SharedOverlap5MinFactor(FactorBase):
+    """Overlap-window 5min->1d factor without two-stage protocol for C5-stream-3 fallback tests."""
+
+    CAUSAL_VECTORIZED = True
+    WARMUP_SESSIONS = 2
+
+    def __init__(self, *args, chunk_sessions: int = 2, **kwargs):
+        self.chunk_sessions = chunk_sessions
+        super().__init__(*args, **kwargs)
+
+    def _get_cache_inputs(self) -> dict[str, object]:
+        return {"chunk_sessions": self.chunk_sessions, "kind": "overlap"}
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        ordered = data.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+        ret = ordered.groupby("instrument_id", sort=False)["close"].transform(lambda s: s / s.rolling(6, min_periods=1).mean() - 1.0)
+        return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=ret.to_numpy())
+
+
+def _assert_panels_and_fingerprint_equal(actual: pd.DataFrame, expected: pd.DataFrame) -> None:
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    np.testing.assert_array_equal(actual.isna().to_numpy(), expected.isna().to_numpy())
+    valid = actual.notna()
+    if valid.any().any():
+        assert float((actual[valid] - expected[valid]).abs().max().max()) == 0.0
+    assert actual.attrs.get("factor_input_fingerprint") == expected.attrs.get("factor_input_fingerprint")
+
+
+def test_nere3566_c5_stream_1_multi_chunk_high_hit_zero_eviction_and_parity(
+    _cn_eq_batch_shared_slot_5m,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C5-stream-1 (I1/I5/C5): 7 sessions / chunk_sessions=2 (4 chunks > max_entries=2) hits (K-1)*4 with 0 evictions."""
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    win_start, win_end = days[0], days[6]  # 7 trading sessions -> 4 chunks of 2 sessions
+    insts = ["000001.XSHE", "000002.XSHE"]
+    specs = [(2, 1.0), (3, -0.5), (4, 2.0)]
+
+    def _forbid_eager_clock(*_a, **_kw):
+        raise AssertionError("eager _slot_clock must not be called in two-stage batch outer loop")
+
+    def _make_batch(prefix: str) -> list[FactorBase]:
+        out = []
+        for idx, (win, wt) in enumerate(specs):
+            f = _SharedTwoStage5MinFactor(
+                None, f"{prefix}_{idx}", win_start, win_end,
+                stock_pool=insts, slot=slot,
+                data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+                chunk_sessions=2, window_days=win, weight=wt,
+            )
+            _unlock_intraday_streaming_for_test(f, "two_stage")
+            monkeypatch.setattr(f, "_slot_clock", _forbid_eager_clock)
+            out.append(f)
+        return out
+
+    solo_factors = _make_batch("solo_ts")
+    solo_outputs = [f.get_factor_values() for f in solo_factors]
+
+    feed_calls = 0
+    orig_read = slot.bar_feed.read_signal_bars
+
+    def _counting_read(*args, **kwargs):
+        nonlocal feed_calls
+        feed_calls += 1
+        return orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(slot.bar_feed, "read_signal_bars", _counting_read)
+    batch_factors = _make_batch("batch_ts")
+    res = batch_materialize_bar_factors(batch_factors, batch_size=10)
+
+    assert res.batches == 1
+    assert feed_calls == 4
+    assert res.stats["misses"] == 4
+    assert res.stats["hits"] == 8
+    assert res.stats["evictions"] == 0
+    assert res.stats["bypasses"] == 0
+    assert res.stats["entries"] == 0
+    for idx, (fac, got, exp) in enumerate(zip(batch_factors, res.results, solo_outputs, strict=True)):
+        assert fac.last_slot_execution_mode == "vectorized"
+        assert fac.last_performance_metrics["intraday_streaming_mode"] == "two_stage"
+        assert fac.last_performance_metrics["chunk_count"] == 4
+        assert fac.market_bar_grid is None
+        _assert_panels_and_fingerprint_equal(got, exp)
+        _assert_panels_and_fingerprint_equal(res.by_name[f"batch_ts_{idx}"], exp)
+
+
+@pytest.mark.parametrize("case", ["inplace_write_raises", "col_replace_and_attrs_poison", "mixed_dynamic_pool_modes"])
+def test_nere3566_c5_stream_2_readonly_isolation_and_dynamic_pool_modes(
+    _cn_eq_batch_shared_slot_5m,
+    case: str,
+) -> None:
+    """C5-stream-2 (I4/C5): chunk-outer sharing enforces read-only backing arrays, shallow-shell isolation, and per-factor pool modes."""
+    from utils.factor_core.batch_shared_bar_context import (
+        batch_materialize_bar_factors,
+        get_active_batch_shared_bar_context,
+    )
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    win_start, win_end = days[0], days[6]
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    common = dict(
+        stock_pool=insts, slot=slot,
+        data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        chunk_sessions=2, window_days=2,
+    )
+
+    if case == "inplace_write_raises":
+        class _InplaceWriter(_SharedTwoStage5MinFactor):
+            def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                bar_chunk["close"].to_numpy()[0] = 999.0
+                return super().reduce_intraday_session(bar_chunk)
+
+        bad = _unlock_intraday_streaming_for_test(_InplaceWriter(None, "bad_ro", win_start, win_end, **common))
+        peer = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, "peer_ro", win_start, win_end, **common))
+        with pytest.raises(ValueError, match="read-only"):
+            batch_materialize_bar_factors([bad, peer], batch_size=10)
+        assert get_active_batch_shared_bar_context() is None
+        assert getattr(bad, "market_bar_grid", None) is None
+        assert getattr(peer, "market_bar_grid", None) is None
+        return
+
+    if case == "col_replace_and_attrs_poison":
+        class _ShellMutator(_SharedTwoStage5MinFactor):
+            def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                out = super().reduce_intraday_session(bar_chunk)
+                bar_chunk["close"] = 99.0
+                bar_chunk["injected"] = 1.0
+                bar_chunk.attrs["poison"] = 1
+                if isinstance(bar_chunk.attrs.get("calendar_hash"), dict) and bar_chunk.attrs["calendar_hash"]:
+                    first_k = next(iter(bar_chunk.attrs["calendar_hash"]))
+                    bar_chunk.attrs["calendar_hash"][first_k] = "POISONED"
+                return out
+
+        class _ShellInspector(_SharedTwoStage5MinFactor):
+            def __init__(self, *args, **kwargs):
+                self.seen_poison: list[bool] = []
+                self.seen_injected: list[bool] = []
+                self.seen_close_sums: list[float] = []
+                self.seen_cal_hashes: list[dict[str, str]] = []
+                super().__init__(*args, **kwargs)
+
+            def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+                self.seen_poison.append("poison" in bar_chunk.attrs)
+                self.seen_injected.append("injected" in bar_chunk.columns)
+                self.seen_close_sums.append(float(bar_chunk["close"].sum(skipna=True)))
+                self.seen_cal_hashes.append(dict(bar_chunk.attrs.get("calendar_hash", {})))
+                return super().reduce_intraday_session(bar_chunk)
+
+        ref = _unlock_intraday_streaming_for_test(_ShellInspector(None, "ref_insp", win_start, win_end, **common))
+        ref_out = ref.get_factor_values()
+
+        attacker = _unlock_intraday_streaming_for_test(_ShellMutator(None, "attacker", win_start, win_end, **common))
+        victim = _unlock_intraday_streaming_for_test(_ShellInspector(None, "victim", win_start, win_end, **common))
+        res = batch_materialize_bar_factors([attacker, victim], batch_size=10)
+
+        assert res.stats["misses"] == 4 and res.stats["hits"] == 4 and res.stats["evictions"] == 0
+        assert len(victim.seen_poison) == 7
+        assert not any(victim.seen_poison)
+        assert not any(victim.seen_injected)
+        assert victim.seen_close_sums == ref.seen_close_sums
+        assert victim.seen_cal_hashes == ref.seen_cal_hashes
+        _assert_panels_and_fingerprint_equal(res.results[1], ref_out)
+        return
+
+    # case == "mixed_dynamic_pool_modes": exit at days[2..3], re-entry at days[4..6]
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[2]: ["000001.XSHE", "600000.XSHG"],
+        days[4]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+    }
+    dp_common = dict(**common, use_dynamic_pool=True, stock_pools_by_period=pools)
+    dp_common["window_days"] = 3
+    solo_factor = _unlock_intraday_streaming_for_test(
+        _SharedTwoStage5MinFactor(None, "solo_dp_factor", win_start, win_end, dynamic_pool_mode="factor", **dp_common)
+    )
+    solo_raw = _unlock_intraday_streaming_for_test(
+        _SharedTwoStage5MinFactor(None, "solo_dp_raw", win_start, win_end, dynamic_pool_mode="raw", **dp_common)
+    )
+    exp_factor = solo_factor.get_factor_values()
+    exp_raw = solo_raw.get_factor_values()
+    reentry_idx = exp_factor.index[exp_factor.index.strftime("%Y-%m-%d") == days[4]]
+    assert len(reentry_idx) == 1
+    assert not np.isclose(exp_factor.loc[reentry_idx[0], "000002.XSHE"], exp_raw.loc[reentry_idx[0], "000002.XSHE"], equal_nan=True)
+
+    batch_factor = _unlock_intraday_streaming_for_test(
+        _SharedTwoStage5MinFactor(None, "batch_dp_factor", win_start, win_end, dynamic_pool_mode="factor", **dp_common)
+    )
+    batch_raw = _unlock_intraday_streaming_for_test(
+        _SharedTwoStage5MinFactor(None, "batch_dp_raw", win_start, win_end, dynamic_pool_mode="raw", **dp_common)
+    )
+    res = batch_materialize_bar_factors([batch_factor, batch_raw], batch_size=10)
+    assert res.stats["misses"] == 4 and res.stats["hits"] == 4 and res.stats["evictions"] == 0 and res.stats["bypasses"] == 0
+    _assert_panels_and_fingerprint_equal(res.results[0], exp_factor)
+    _assert_panels_and_fingerprint_equal(res.results[1], exp_raw)
+
+
+def test_nere3566_c5_stream_3a_mixed_batch_fail_closed_fallback(
+    _cn_eq_batch_shared_slot_5m,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C5-stream-3 (I5/C5): mixed batch shares only homogeneous verified two_stage subgroup and falls back safely for others."""
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    win_start, win_end = days[0], days[2]  # 3 sessions -> 2 chunks at cs=2, 1 chunk at cs=4
+    insts = ["000001.XSHE"]
+
+    def _forbid_eager_clock(*_a, **_kw):
+        raise AssertionError("eligible two_stage factors must not call eager _slot_clock")
+
+    class _CustomFetchTwoStage(_SharedTwoStage5MinFactor):
+        def _fetch_market_bars(self) -> pd.DataFrame:
+            return super()._fetch_market_bars()
+
+    kw = dict(stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+
+    def _build_mixed(prefix: str) -> list[FactorBase]:
+        ts_a = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, f"{prefix}_ts_a", win_start, win_end, chunk_sessions=2, window_days=2, weight=1.0, **kw))
+        ov_1 = _unlock_intraday_streaming_for_test(_SharedOverlap5MinFactor(None, f"{prefix}_ov_1", win_start, win_end, chunk_sessions=2, **kw), "overlap_window")
+        pit_1 = _SharedTwoStage5MinFactor(None, f"{prefix}_pit_1", win_start, win_end, chunk_sessions=2, window_days=2, weight=0.5, **kw)  # unverified -> pit_replay
+        ts_cs4 = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, f"{prefix}_ts_cs4", win_start, win_end, chunk_sessions=4, window_days=2, weight=1.5, **kw))
+        custom_f = _unlock_intraday_streaming_for_test(_CustomFetchTwoStage(None, f"{prefix}_custom", win_start, win_end, chunk_sessions=2, window_days=2, weight=0.75, **kw))
+        ts_b = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, f"{prefix}_ts_b", win_start, win_end, chunk_sessions=2, window_days=3, weight=-1.0, **kw))
+        return [ts_a, ov_1, pit_1, ts_cs4, custom_f, ts_b]
+
+    solo = _build_mixed("solo")
+    solo_calls = 0
+    orig_read = slot.bar_feed.read_signal_bars
+
+    def _count_solo(*args, **kwargs):
+        nonlocal solo_calls
+        solo_calls += 1
+        return orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(slot.bar_feed, "read_signal_bars", _count_solo)
+    solo_outs = [f.get_factor_values() for f in solo]
+
+    batch = _build_mixed("batch")
+    monkeypatch.setattr(batch[0], "_slot_clock", _forbid_eager_clock)
+    monkeypatch.setattr(batch[5], "_slot_clock", _forbid_eager_clock)
+    batch_calls = 0
+
+    def _count_batch(*args, **kwargs):
+        nonlocal batch_calls
+        batch_calls += 1
+        return orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(slot.bar_feed, "read_signal_bars", _count_batch)
+    res = batch_materialize_bar_factors(batch, batch_size=10)
+
+    assert res.batches == 1
+    assert batch_calls <= solo_calls - 2
+    assert res.stats["hits"] >= 2
+    assert batch[0].last_performance_metrics["intraday_streaming_mode"] == "two_stage"
+    assert batch[5].last_performance_metrics["intraday_streaming_mode"] == "two_stage"
+    assert batch[1].last_performance_metrics["intraday_streaming_mode"] == "overlap_window"
+    assert batch[2].last_slot_execution_mode == "pit_replay"
+    assert batch[3].last_performance_metrics["chunk_sessions"] == 4
+    assert batch[4].last_performance_metrics["intraday_streaming_mode"] == "two_stage"
+    assert list(res.by_name.keys()) == [f.factor_name for f in batch]
+    for idx, (got, exp) in enumerate(zip(res.results, solo_outs, strict=True)):
+        if idx in (0, 5):
+            _assert_panels_and_fingerprint_equal(got, exp)
+        else:
+            pd.testing.assert_frame_equal(got, exp, check_exact=True)
+            np.testing.assert_array_equal(got.isna().to_numpy(), exp.isna().to_numpy())
+
+
+def test_nere3566_c5_stream_3b_pre_read_cache_mixed_hit_and_save(
+    _cn_eq_batch_shared_slot_5m,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C5-stream-3b: warm pre-read cache factor skips bar IO while remaining two_stage peers share chunk-outer reads."""
+    from dataclasses import replace
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    win_start, win_end = days[0], days[4]  # 5 sessions -> 3 chunks at cs=2
+    insts = ["000001.XSHE", "000002.XSHE"]
+    fp_slot = replace(slot, slot_data_fingerprint={"content": "nere3566-v1"}, slot_config_hash=slot.slot_config_hash or "cfg3566")
+    cache_dir = str(tmp_path / "pre_cache_3566")
+    cached_kw = dict(stock_pool=insts, slot=fp_slot, cache_dir=cache_dir, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional")
+    f_warm = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, "pc_warm", win_start, win_end, chunk_sessions=2, window_days=2, weight=1.0, **cached_kw))
+    f_cold1 = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, "pc_cold1", win_start, win_end, chunk_sessions=2, window_days=3, weight=2.0, **cached_kw))
+    f_cold2 = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, "pc_cold2", win_start, win_end, chunk_sessions=2, window_days=4, weight=-0.5, **cached_kw))
+    warm_ref = f_warm.get_factor_values(force_recalculate=False)
+    assert f_warm.last_performance_metrics["slot_cache_hit"] is False
+
+    feed_calls = 0
+    orig_read = fp_slot.bar_feed.read_signal_bars
+
+    def _count_pc(*args, **kwargs):
+        nonlocal feed_calls
+        feed_calls += 1
+        return orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(fp_slot.bar_feed, "read_signal_bars", _count_pc)
+    r1 = batch_materialize_bar_factors([f_warm, f_cold1, f_cold2], batch_size=10)
+    assert f_warm.last_performance_metrics["slot_cache_hit"] is True
+    assert f_cold1.last_performance_metrics["slot_cache_hit"] is False
+    assert f_cold2.last_performance_metrics["slot_cache_hit"] is False
+    assert feed_calls == 3 and r1.stats["misses"] == 3 and r1.stats["hits"] == 3 and r1.stats["evictions"] == 0
+    _assert_panels_and_fingerprint_equal(r1.results[0], warm_ref)
+
+    feed_calls = 0
+    r2 = batch_materialize_bar_factors([f_warm, f_cold1, f_cold2], batch_size=10)
+    assert feed_calls == 0 and r2.stats["misses"] == 0 and r2.stats["hits"] == 0 and r2.stats["evictions"] == 0
+    assert all(f.last_performance_metrics["slot_cache_hit"] is True for f in (f_warm, f_cold1, f_cold2))
+    for a, b in zip(r2.results, r1.results, strict=True):
+        _assert_panels_and_fingerprint_equal(a, b)
+
+
+def test_nere3566_i1_two_stage_batch_prefix_invariance_under_future_shock(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+    tmp_path: Path,
+) -> None:
+    """I1: 5min->1d two-stage chunk-outer batch preserves exact prefix values under future 5min bar shock."""
+    import shutil
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_revision import advance_revision
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    base_db, days = _cn_eq_batch_shared_db
+    shocked_db = tmp_path / "shocked_5m.duckdb"
+    shutil.copy2(base_db, shocked_db)
+    cutoff_day = days[3]
+    shock_cutoff_utc = pd.Timestamp(cutoff_day, tz="Asia/Shanghai").tz_convert("UTC") + pd.Timedelta(hours=16)
+    with duckdb.connect(str(shocked_db)) as wconn:
+        wconn.execute(
+            "UPDATE main.market_bars_5min SET open=open+1e5, high=high+1e5, low=low+1e5, close=close+1e5 WHERE timestamp_utc > ?",
+            [shock_cutoff_utc.to_pydatetime()],
+        )
+        advance_revision(wconn)
+
+    insts = ["000001.XSHE", "000002.XSHE"]
+    with duckdb.connect(str(base_db), read_only=True) as c_base, duckdb.connect(str(shocked_db), read_only=True) as c_shock:
+        s_base = build_cn_equity_bars(c_base, frequency="5min")
+        s_shock = build_cn_equity_bars(c_shock, frequency="5min")
+
+        def _run(slot, end_day: str):
+            facs = [
+                _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(
+                    None, f"i1_ts_{w}", days[0], end_day, stock_pool=insts,
+                    slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+                    chunk_sessions=2, window_days=w,
+                ))
+                for w in (2, 3)
+            ]
+            return batch_materialize_bar_factors(facs, batch_size=10)
+
+        trunc_res = _run(s_base, cutoff_day)
+        shock_res = _run(s_shock, days[6])
+        assert trunc_res.stats["misses"] == 2 and trunc_res.stats["hits"] == 2 and trunc_res.stats["evictions"] == 0
+        assert shock_res.stats["misses"] == 4 and shock_res.stats["hits"] == 4 and shock_res.stats["evictions"] == 0
+        for trunc_df, full_df in zip(trunc_res.results, shock_res.results, strict=True):
+            prefix_df = full_df.loc[full_df.index <= trunc_df.index.max()]
+            pd.testing.assert_frame_equal(prefix_df, trunc_df, check_exact=True)
