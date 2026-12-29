@@ -468,7 +468,12 @@ def _classify_two_stage_member(
         if getattr(type(factor), method_name, None) is not getattr(factor_base_cls, method_name, None) or method_name in fdict:
             return None
     route = getattr(factor, "_frequency_route", None)
-    if not getattr(route, "bar_grid", False) or not bar_bridge._session_rollup(factor):
+    freq = getattr(route, "frequency", None)
+    if (
+        not getattr(route, "bar_grid", False)
+        or getattr(freq, "canonical", None) != "5min"
+        or not bar_bridge._session_rollup(factor)
+    ):
         return None
     if (
         id(factor) in _ACTIVE_CAUSAL_PROBE_IDS.get()
@@ -531,9 +536,22 @@ def _apply_two_stage_metrics(
     factor.last_performance_metrics = metrics
 
 
-def _try_load_two_stage_pre_cache(
+@dataclass
+class _DeferredCacheHit:
+    member: _SharedTwoStageMember
+    cached: pd.DataFrame
+    extra_metrics: dict[str, Any]
+    panel: pd.DataFrame
+    instrument_metadata: Any
+    market_calendars: Any
+    calendar_hash: Any
+    rth_reference_calendar: Any
+
+
+def _probe_two_stage_pre_cache(
     member: _SharedTwoStageMember, schedule: Any, targets: pd.DataFrame, *, force_recalculate: bool,
-) -> pd.DataFrame | None:
+) -> _DeferredCacheHit | None:
+    """Check pre-read cache via an isolated proxy so factor state stays untouched until commit."""
     factor = member.factor
     factor_base_cls, stock_filter_cls, apply_pit_adjustment, cache_mod, mode_mod, _ = member.bindings
     is_dyn_bar = mode_mod.uses_factor_adjusted_pricing(factor)
@@ -550,7 +568,11 @@ def _try_load_two_stage_pre_cache(
     )
     if force_recalculate or member.pre_key is None:
         return None
-    cached = cache_mod.load_slot_pre_read_cache(factor, member.pre_key, targets, remember=True)
+    probe = SimpleNamespace(
+        cache_dir=factor.cache_dir, slot=factor.slot,
+        _load_from_cache=factor._load_from_cache, logger=factor.logger,
+    )
+    cached = cache_mod.load_slot_pre_read_cache(probe, member.pre_key, targets, remember=True)
     if cached is None:
         return None
     fp = cached.attrs.get("factor_input_fingerprint")
@@ -561,14 +583,118 @@ def _try_load_two_stage_pre_cache(
         {mk: fp[mk] for mk in ("intraday_streaming_mode", "chunk_sessions", "chunk_count", "overlap_sessions") if mk in fp}
         if isinstance(fp, dict) else {}
     )
-    _apply_two_stage_metrics(member, cached, cache_hit=True, extra_metrics=extra)
-    return _finalize_two_stage_panel(factor, cached)
+    panel = _finalize_two_stage_panel(probe, cached)
+    return _DeferredCacheHit(
+        member=member, cached=cached, extra_metrics=extra, panel=panel,
+        instrument_metadata=probe.instrument_metadata, market_calendars=probe.market_calendars,
+        calendar_hash=probe.calendar_hash, rth_reference_calendar=probe.rth_reference_calendar,
+    )
+
+
+def _commit_deferred_cache_hits(deferred_hits: Sequence[_DeferredCacheHit], results: list[Any]) -> None:
+    for hit in deferred_hits:
+        factor = hit.member.factor
+        factor.instrument_metadata = hit.instrument_metadata
+        factor.market_calendars = hit.market_calendars
+        factor.calendar_hash = hit.calendar_hash
+        factor.rth_reference_calendar = hit.rth_reference_calendar
+        _apply_two_stage_metrics(hit.member, hit.cached, cache_hit=True, extra_metrics=hit.extra_metrics)
+        results[hit.member.orig_idx] = hit.panel
+
+
+def _reduce_frozen_session(
+    factor: Any, sess: _FrozenFrame, pool_mask_fn: Callable[..., Any] | None, intraday_streaming: Any,
+) -> pd.DataFrame:
+    """Run Stage-1 reducer on a read-only session frame, preserving writeable=False after pool masking."""
+    sub = sess.checkout()
+    mask_in = pool_mask_fn is not None and getattr(factor, "dynamic_pool_mode", "factor") != "factor"
+    if not mask_in:
+        return intraday_streaming.reduce_stage1_bar_grid(factor, sub, pool_mask_fn=pool_mask_fn, per_session=False)
+    from utils.contracts.factor_bridge import mask_bar_grid_out_of_pool
+
+    pm = pool_mask_fn(factor, sub)
+    dk = intraday_streaming.daily_keys_from_bar_grid(sub)
+    dp = pool_mask_fn(factor, dk) if (pm is not None and not dk.empty) else None
+    if sub.empty or (pm is not None and not pm.any()):
+        if dp is not None and not dk.empty:
+            dk = dk.copy()
+            dk.loc[~np.asarray(dp, dtype=bool), "observed"] = False
+        return dk
+    if pm is not None:
+        masked = mask_bar_grid_out_of_pool(sub, pm)
+        calc = _FrozenFrame.from_dataframe(masked).checkout() if masked is not sub else sub
+    else:
+        calc = sub
+    return intraday_streaming.normalize_stage1_reduced_frame(factor.reduce_intraday_session(calc), sub, daily_pool_mask=dp)
+
+
+def _process_shared_two_stage_chunk(
+    ctx: BatchSharedBarContext,
+    states: Sequence[_TwoStageFactorState],
+    win_clock: pd.DataFrame,
+    as_of: Any,
+    win_targets: pd.DataFrame,
+    *,
+    bar_bridge: Any,
+    intraday_streaming: Any,
+    compact_cols: Sequence[str],
+) -> None:
+    """Process one 5min chunk across all active two-stage factors and release all 5min buffers on return."""
+    chunk_session_slices: dict[str, tuple[_FrozenFrame, ...]] = {}
+    try:
+        for st in states:
+            st.n_chunks += 1
+            ctx._last_read_meta = None
+            c_bars, c_grid, c_cals = bar_bridge._read_slot_bars(st.member.factor, expected=win_clock, as_of=as_of)
+            read_meta = ctx._last_read_meta
+            try:
+                if st.input_hash is not None:
+                    digest = read_meta[1] if (read_meta is not None and read_meta[1] is not None) else _frame_digest_no_attrs(c_grid)
+                    st.input_hash.update(bytes.fromhex(digest))
+                for name in ("raw_coverage_by_instrument", "raw_coverage_by_key"):
+                    for key, (s_ts, e_ts) in (c_bars.attrs.get(name) or {}).items():
+                        ps, pe = st.coverage[name].get(key, (pd.NaT, pd.NaT))
+                        st.coverage[name][key] = (
+                            min((a for a in (ps, s_ts) if pd.notna(a)), default=pd.NaT),
+                            max((b for b in (pe, e_ts) if pd.notna(b)), default=pd.NaT),
+                        )
+                if not win_targets.empty and not c_grid.empty:
+                    tk = win_targets[_BAR_KEYS].reset_index(drop=True); tk.attrs = {}
+                    gs = c_grid[[c for c in compact_cols if c in c_grid.columns]].copy(deep=False); gs.attrs = {}
+                    cr = tk.merge(gs, on=_BAR_KEYS, how="inner", validate="one_to_one"); cr.attrs = {}
+                    st.compact_parts.append(cr)
+                st.merged_cals.update(c_cals)
+                st.last_attrs = dict(c_bars.attrs)
+
+                if c_grid.empty:
+                    st.daily_parts.append(intraday_streaming.daily_keys_from_bar_grid(c_grid))
+                else:
+                    cache_key = read_meta[0] if read_meta is not None else None
+                    sess_frames = chunk_session_slices.get(cache_key) if cache_key is not None else None
+                    if sess_frames is None:
+                        sess_frames = tuple(
+                            _FrozenFrame.from_dataframe(c_grid.iloc[pos])
+                            for _, pos in c_grid.groupby("session_id", sort=False).indices.items()
+                        )
+                        if cache_key is not None:
+                            chunk_session_slices[cache_key] = sess_frames
+                    reduced_parts = [
+                        _reduce_frozen_session(st.member.factor, sess, st.pool_mask_fn, intraday_streaming)
+                        for sess in sess_frames
+                    ]
+                    st.daily_parts.append(pd.concat(reduced_parts, ignore_index=True))
+            finally:
+                del c_bars, c_grid
+    finally:
+        chunk_session_slices.clear()
+        ctx.clear()
 
 
 def _run_shared_two_stage_group(
     ctx: BatchSharedBarContext,
     members: list[_SharedTwoStageMember],
     results: list[Any],
+    deferred_hits: list[_DeferredCacheHit],
     *,
     force_recalculate: bool,
     bar_bridge: Any,
@@ -584,8 +710,8 @@ def _run_shared_two_stage_group(
 
     active: list[_SharedTwoStageMember] = []
     for member in members:
-        if (cached_panel := _try_load_two_stage_pre_cache(member, schedule, targets, force_recalculate=force_recalculate)) is not None:
-            results[member.orig_idx] = cached_panel
+        if (hit := _probe_two_stage_pre_cache(member, schedule, targets, force_recalculate=force_recalculate)) is not None:
+            deferred_hits.append(hit)
             continue
         member.declared = capture_factor_inputs(member.factor)
         active.append(member)
@@ -623,58 +749,13 @@ def _run_shared_two_stage_group(
     compact_cols = intraday_streaming._COMPACT_GRID_COLS
     prev_capture = ctx._capture_grid_digest
     ctx._capture_grid_digest = any(st.input_hash is not None for st in states)
-    chunk_session_slices: dict[str, tuple[_FrozenFrame, ...]] = {}
     try:
         for win_clock, as_of, win_targets, _ in intraday_streaming._chunk_windows(schedule, targets, chunk_sessions, 0):
-            try:
-                for st in states:
-                    st.n_chunks += 1
-                    ctx._last_read_meta = None
-                    c_bars, c_grid, c_cals = bar_bridge._read_slot_bars(st.member.factor, expected=win_clock, as_of=as_of)
-                    read_meta = ctx._last_read_meta
-                    try:
-                        if st.input_hash is not None:
-                            digest = read_meta[1] if (read_meta is not None and read_meta[1] is not None) else _frame_digest_no_attrs(c_grid)
-                            st.input_hash.update(bytes.fromhex(digest))
-                        for name in ("raw_coverage_by_instrument", "raw_coverage_by_key"):
-                            for key, (s_ts, e_ts) in (c_bars.attrs.get(name) or {}).items():
-                                ps, pe = st.coverage[name].get(key, (pd.NaT, pd.NaT))
-                                st.coverage[name][key] = (
-                                    min((a for a in (ps, s_ts) if pd.notna(a)), default=pd.NaT),
-                                    max((b for b in (pe, e_ts) if pd.notna(b)), default=pd.NaT),
-                                )
-                        if not win_targets.empty and not c_grid.empty:
-                            tk = win_targets[_BAR_KEYS].reset_index(drop=True); tk.attrs = {}
-                            gs = c_grid[[c for c in compact_cols if c in c_grid.columns]].copy(deep=False); gs.attrs = {}
-                            cr = tk.merge(gs, on=_BAR_KEYS, how="inner", validate="one_to_one"); cr.attrs = {}
-                            st.compact_parts.append(cr)
-                        st.merged_cals.update(c_cals)
-                        st.last_attrs = dict(c_bars.attrs)
-
-                        if c_grid.empty:
-                            st.daily_parts.append(intraday_streaming.daily_keys_from_bar_grid(c_grid))
-                        else:
-                            cache_key = read_meta[0] if read_meta is not None else None
-                            sess_frames = chunk_session_slices.get(cache_key) if cache_key is not None else None
-                            if sess_frames is None:
-                                sess_frames = tuple(
-                                    _FrozenFrame.from_dataframe(c_grid.iloc[pos])
-                                    for _, pos in c_grid.groupby("session_id", sort=False).indices.items()
-                                )
-                                if cache_key is not None:
-                                    chunk_session_slices[cache_key] = sess_frames
-                            reduced_parts = [
-                                intraday_streaming.reduce_stage1_bar_grid(
-                                    st.member.factor, sess.checkout(), pool_mask_fn=st.pool_mask_fn, per_session=False,
-                                )
-                                for sess in sess_frames
-                            ]
-                            st.daily_parts.append(pd.concat(reduced_parts, ignore_index=True))
-                    finally:
-                        del c_bars, c_grid
-            finally:
-                chunk_session_slices.clear()
-                ctx.clear()
+            _process_shared_two_stage_chunk(
+                ctx, states, win_clock, as_of, win_targets,
+                bar_bridge=bar_bridge, intraday_streaming=intraday_streaming, compact_cols=compact_cols,
+            )
+            del win_clock, win_targets
     finally:
         ctx._capture_grid_digest = prev_capture
         ctx._last_read_meta = None
@@ -743,6 +824,7 @@ def batch_materialize_bar_factors(
                     if materialize_fn is None and len(chunk) >= 2:
                         two_stage_groups: dict[tuple[Any, ...], list[_SharedTwoStageMember]] = {}
                         solo_items: list[tuple[int, Any]] = []
+                        deferred_hits: list[_DeferredCacheHit] = []
                         for orig_idx, factor in chunk:
                             classified = _classify_two_stage_member(orig_idx, factor, bar_bridge, intraday_streaming)
                             if classified is None:
@@ -752,13 +834,15 @@ def batch_materialize_bar_factors(
                         for members in two_stage_groups.values():
                             if len(members) >= 2:
                                 solo_items.extend(_run_shared_two_stage_group(
-                                    ctx, members, results, force_recalculate=force_recalculate,
+                                    ctx, members, results, deferred_hits,
+                                    force_recalculate=force_recalculate,
                                     bar_bridge=bar_bridge, intraday_streaming=intraday_streaming,
                                 ))
                             else:
                                 solo_items.append((members[0].orig_idx, members[0].factor))
                         for orig_idx, factor in solo_items:
                             results[orig_idx] = runner(factor)
+                        _commit_deferred_cache_hits(deferred_hits, results)
                     else:
                         for orig_idx, factor in chunk:
                             results[orig_idx] = runner(factor)

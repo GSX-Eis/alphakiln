@@ -2079,6 +2079,137 @@ def test_nere3566_i1_two_stage_batch_prefix_invariance_under_future_shock(
             pd.testing.assert_frame_equal(prefix_df, trunc_df, check_exact=True)
 
 
+@pytest.mark.parametrize("pool_mode", ["raw", "both"])
+def test_nere3566_r1_p1_1_masked_raw_reducer_input_is_read_only(
+    _cn_eq_batch_shared_slot_5m,
+    pool_mode: str,
+) -> None:
+    """NERE-3566 R1 P1-1: raw/both dynamic pool masking preserves Stage-1 read-only backing arrays."""
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    stocks = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+
+    class Writer(_SharedTwoStage5MinFactor):
+        def reduce_intraday_session(self, bars: pd.DataFrame) -> pd.DataFrame:
+            if str(bars["session_id"].iat[0]) in days[2:4]:
+                bars["close"].to_numpy(copy=False)[0] = 999.0
+            return super().reduce_intraday_session(bars)
+
+    common = dict(
+        slot=slot, stock_pool=stocks, chunk_sessions=2,
+        data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+    )
+    pools = {days[0]: stocks, days[2]: stocks[::2], days[4]: stocks}
+    bad = _unlock_intraday_streaming_for_test(Writer(
+        None, f"{pool_mode}_writer", days[0], days[6], use_dynamic_pool=True,
+        dynamic_pool_mode=pool_mode, stock_pools_by_period=pools, **common,
+    ))
+    peer = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(
+        None, "peer", days[0], days[6], **common,
+    ))
+    with pytest.raises(ValueError, match="read-only"):
+        batch_materialize_bar_factors([bad, peer])
+
+
+def test_nere3566_r1_p1_2_two_stage_releases_intraday_buffers(_cn_eq_batch_shared_slot_5m) -> None:
+    """NERE-3566 R1 P1-2: chunk-end cleanup drops all 5min session buffer references before next chunk and Stage-2."""
+    import weakref
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    refs: list[weakref.ReferenceType[np.ndarray]] = []
+    chunk_refs: dict[int, list[weakref.ReferenceType[np.ndarray]]] = {}
+    session_to_chunk = {day: idx // 2 for idx, day in enumerate(days[:7])}
+
+    class Lifetime(_SharedTwoStage5MinFactor):
+        def reduce_intraday_session(self, bars: pd.DataFrame) -> pd.DataFrame:
+            sid = str(bars["session_id"].iat[0])
+            cidx = session_to_chunk[sid]
+            for prev_cidx, prev_refs in chunk_refs.items():
+                if prev_cidx < cidx:
+                    assert all(ref() is None for ref in prev_refs)
+            owner = bars["close"].to_numpy(copy=False)
+            while owner.base is not None:
+                owner = owner.base
+            wref = weakref.ref(owner)
+            refs.append(wref)
+            chunk_refs.setdefault(cidx, []).append(wref)
+            return super().reduce_intraday_session(bars)
+
+        def calculate_daily_from_reduced(self, panel: pd.DataFrame) -> pd.DataFrame:
+            assert refs and all(ref() is None for ref in refs)
+            return super().calculate_daily_from_reduced(panel)
+
+    common = dict(
+        slot=slot, stock_pool=["000001.XSHE", "000002.XSHE"],
+        chunk_sessions=2, data_frequency="5min", output_frequency="1d",
+        analysis_mode="cross_sectional",
+    )
+    factors = [
+        _unlock_intraday_streaming_for_test(cls(None, cls.__name__, days[0], days[6], **common))
+        for cls in (Lifetime, _SharedTwoStage5MinFactor)
+    ]
+    batch_materialize_bar_factors(factors)
+    assert len(refs) == 7 and all(ref() is None for ref in refs)
+
+
+def test_nere3566_r1_p1_3_hourly_two_stage_keeps_solo_dispatch(tmp_path: Path) -> None:
+    """NERE-3566 R1 P1-3: non-5min intraday->1d factors (e.g., 60min->1d) fail closed out of shared two-stage loop."""
+    from utils.factor_core import bar_bridge, intraday_streaming
+    from utils.factor_core.batch_shared_bar_context import _classify_two_stage_member
+
+    slot = _build_minute_declarative_slot(
+        tmp_path, frequency="60min", with_gaps_and_nans=False,
+    )
+    factor = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(
+        None, "hourly", "2026-01-05", "2026-01-06",
+        stock_pool=["BTC-USD", "ETH-USD"], slot=slot, data_frequency="60min",
+        output_frequency="1d", analysis_mode="cross_sectional",
+    ))
+    assert _classify_two_stage_member(0, factor, bar_bridge, intraday_streaming) is None
+
+
+@pytest.mark.parametrize("with_peer", [True, False])
+def test_nere3566_r1_p1_4_stage1_abort_preserves_warm_peer_grid(
+    _cn_eq_batch_shared_slot_5m,
+    tmp_path: Path,
+    with_peer: bool,
+) -> None:
+    """NERE-3566 R1 P1-4: pre-cache probing does not clobber warm peer's pre-existing market_bar_grid on abort."""
+    from dataclasses import replace
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    class Bad(_SharedTwoStage5MinFactor):
+        def reduce_intraday_session(self, bars: pd.DataFrame) -> pd.DataFrame:
+            raise RuntimeError("abort stage 1")
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    slot = replace(
+        slot,
+        slot_config_hash=slot.slot_config_hash or "cfg3566",
+        slot_data_fingerprint={"content": "nere3566-abort"},
+    )
+
+    def make(cls, name: str, **kw):
+        return _unlock_intraday_streaming_for_test(cls(
+            None, name, days[0], days[3], slot=slot, chunk_sessions=2,
+            stock_pool=["000001.XSHE", "000002.XSHE"], data_frequency="5min",
+            output_frequency="1d", analysis_mode="cross_sectional", **kw,
+        ))
+
+    bad = make(Bad, "bad")
+    warm = make(_SharedTwoStage5MinFactor, "warm", cache_dir=str(tmp_path / f"cache_{with_peer}"))
+    warm.get_factor_values()
+    warm.get_factor_values()
+    assert warm.last_performance_metrics["slot_cache_hit"] is True
+    original = warm.market_bar_grid
+    batch_items = [bad, make(_SharedTwoStage5MinFactor, "peer"), warm] if with_peer else [bad, warm]
+    with pytest.raises(RuntimeError, match="abort stage 1"):
+        batch_materialize_bar_factors(batch_items)
+    assert original is not None and warm.market_bar_grid is original
+
+
 def test_nere3568_leaf_slim_boundaries_and_reexport_parity() -> None:
     """NERE-3568: slimmed factor_core leaves stay <=475L, zero factor_core/factor_base imports, 100% re-exports."""
     import ast
