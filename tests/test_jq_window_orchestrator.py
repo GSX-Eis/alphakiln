@@ -738,10 +738,20 @@ def test_nere3667_ce1_existing_valid_remote_pair_recovers_without_upload_or_run(
         initial["ak_st_c1.config.json"] = cfg.chunks[0].canonical_config_bytes()
         expected_cleaned.append("ak_st_c1.config.json")
 
-    transport = FakeRemoteTransport(initial_files=initial)
+    checked_before_delete: list[str] = []
+
+    def _assert_published_before_delete(_tr: FakeRemoteTransport, remote_name: str, _count: int) -> None:
+        if remote_name in expected_cleaned:
+            pq_path, res_path = cfg.local_paths_for("c1")
+            assert pq_path.read_bytes() == pq1
+            assert res_path.read_bytes() == res1
+            checked_before_delete.append(remote_name)
+
+    transport = FakeRemoteTransport(initial_files=initial, delete_hook=_assert_published_before_delete)
     res = run_window(cfg, transport)
 
     assert res.ok is True
+    assert checked_before_delete == expected_cleaned
     assert res.completed_chunks == ["c1", "c2"]
     assert res.remote_residuals == []
     assert transport.files == {}
