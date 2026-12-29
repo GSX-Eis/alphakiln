@@ -1,12 +1,9 @@
 """56-factor JoinQuant precomputed factor_data spec, chunk planner, and standalone extractor."""
-from __future__ import annotations
 
-import argparse, hashlib, json
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+import argparse, hashlib, json, re
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Type, Union
 
 import numpy as np
 import pandas as pd
@@ -22,9 +19,10 @@ except ImportError:  # Standalone JoinQuant Research execution under isolated PY
 FACTOR_DATA_DATASET, FACTOR_DATA_SCHEMA, FACTOR_DATA_TABLE = "alt.equity_jq_factor_data_1d", "alt", "equity_jq_factor_data_1d"
 HARD_MAX_CELLS, DEFAULT_STOCK_BATCH_SIZE, MIN_STOCK_BATCH_SIZE, MIN_TRADE_DAYS = 200_000, 150, 50, 1
 DEFAULT_SOURCE, DEFAULT_DATA_VERSION = "joinquant_jqfactor", "v1"
+_ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 # Frozen 56 canonical JoinQuant jqfactor columns (docs/CN_EQUITY_20Y_GAPFILL_CONTRACT.md §5.1).
-JQ_FACTOR_COLUMNS_56: tuple[str, ...] = (
+JQ_FACTOR_COLUMNS_56: Tuple[str, ...] = (
     "ACCA", "DEGM", "DSRI", "GMI", "LVGI", "MAC120", "OperatingCycle", "PEG", "SGI", "VOL10",
     "book_to_price_ratio", "cash_earnings_to_price_ratio", "cash_flow_to_price_ratio", "cash_rate_of_sales",
     "cfo_to_ev", "cube_of_size", "current_ratio", "debt_to_asset_ratio", "earnings_to_price_ratio",
@@ -39,19 +37,19 @@ JQ_FACTOR_COLUMNS_56: tuple[str, ...] = (
     "sharpe_ratio_60", "total_asset_growth_rate", "total_asset_turnover_rate", "total_profit_growth_rate",
     "natural_log_of_market_cap", "net_asset_growth_rate",
 )
-_JQ_FACTOR_SET_56: frozenset[str] = frozenset(JQ_FACTOR_COLUMNS_56)
-FACTOR_DATA_ALL_COLUMNS: tuple[str, ...] = ("instrument_id", "trade_date", *JQ_FACTOR_COLUMNS_56, "source", "data_version")
-STRICT_RATE_LIMIT_KEYWORDS: tuple[str, ...] = (
+_JQ_FACTOR_SET_56: FrozenSet[str] = frozenset(JQ_FACTOR_COLUMNS_56)
+FACTOR_DATA_ALL_COLUMNS: Tuple[str, ...] = ("instrument_id", "trade_date", *JQ_FACTOR_COLUMNS_56, "source", "data_version")
+STRICT_RATE_LIMIT_KEYWORDS: Tuple[str, ...] = (
     "429", "too many requests", "rate limit", "ratelimit", "quota",
     "频繁", "限流", "配额", "频率上限", "频率超限", "次数上限", "次数超限",
 )
-GENERIC_LIMIT_KEYWORDS: tuple[str, ...] = ("上限", "超限")
-RATE_LIMIT_KEYWORDS: tuple[str, ...] = STRICT_RATE_LIMIT_KEYWORDS + GENERIC_LIMIT_KEYWORDS
-BISECTABLE_ERROR_KEYWORDS: tuple[str, ...] = (
+GENERIC_LIMIT_KEYWORDS: Tuple[str, ...] = ("上限", "超限")
+RATE_LIMIT_KEYWORDS: Tuple[str, ...] = STRICT_RATE_LIMIT_KEYWORDS + GENERIC_LIMIT_KEYWORDS
+BISECTABLE_ERROR_KEYWORDS: Tuple[str, ...] = (
     "请求的数据量过大", "数据量过大", "单次请求上限", "数据量上限", "数据量超限",
     "too large", "timeout", "timed out", "超时",
 )
-FACTOR_DATA_TABLE_SPEC: DatasetTableSpec | None = (
+FACTOR_DATA_TABLE_SPEC: Optional["DatasetTableSpec"] = (
     DatasetTableSpec(
         dataset=FACTOR_DATA_DATASET, schema=FACTOR_DATA_SCHEMA, table=FACTOR_DATA_TABLE,
         columns=(("instrument_id", "VARCHAR"), ("trade_date", "DATE"), *((c, "DOUBLE") for c in JQ_FACTOR_COLUMNS_56), ("source", "VARCHAR"), ("data_version", "VARCHAR")),
@@ -64,8 +62,7 @@ class FactorAxisIntegrityError(ValueError):
     """Raised when get_factor_values returns missing/extra keys or mismatched axes."""
 
 
-@dataclass(frozen=True)
-class FactorFetchResult:
+class FactorFetchResult(NamedTuple):
     dataframe: pd.DataFrame
     api_calls: int
     api_raw_rows: int
@@ -73,15 +70,15 @@ class FactorFetchResult:
     max_cells_observed: int
 
 
-def register_factor_data_spec(*, overwrite: bool = False) -> DatasetTableSpec:
+def register_factor_data_spec(*, overwrite: bool = False) -> "DatasetTableSpec":
     """Register ``alt.equity_jq_factor_data_1d`` in the shared gapfill table spec registry."""
     if register_table_spec is None or FACTOR_DATA_TABLE_SPEC is None:
         raise RuntimeError("cn_equity_gapfill_specs is unavailable in standalone remote mode")
     return register_table_spec(FACTOR_DATA_TABLE_SPEC, overwrite=overwrite)
 
 
-def _retriable_error_types() -> tuple[type[BaseException], ...]:
-    types: list[type[BaseException]] = [FactorAxisIntegrityError, RuntimeError, ValueError, TimeoutError, OSError, LookupError]
+def _retriable_error_types() -> Tuple[Type[BaseException], ...]:
+    types: List[Type[BaseException]] = [FactorAxisIntegrityError, RuntimeError, ValueError, TimeoutError, OSError, LookupError]
     try:
         from jqdata.exceptions import ParamsError  # type: ignore[import-not-found]
         types.append(ParamsError)
@@ -106,10 +103,15 @@ def is_rate_limit_error(exc: BaseException) -> bool:
 def is_bisectable_error(exc: BaseException) -> bool:
     return isinstance(exc, (FactorAxisIntegrityError, TimeoutError)) or any(kw in str(exc).lower() for kw in BISECTABLE_ERROR_KEYWORDS)
 
-def _require_pos_int(val: Any, name: str, *, upper: int | None = None) -> int:
+def _require_pos_int(val: Any, name: str, *, upper: Optional[int] = None) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < 1 or (upper is not None and val > upper):
         raise ValueError(f"Invalid {name}: {val!r}")
     return val
+
+def _parse_iso_date(text: str) -> date:
+    if _ISO_DATE_RE.fullmatch(text) is None:
+        raise ValueError(f"Invalid ISO date string: {text!r}")
+    return date(int(text[:4]), int(text[5:7]), int(text[8:10]))
 
 def _parse_trade_date(val: Any) -> date:
     if isinstance(val, (tuple, list, dict, set, np.ndarray)):
@@ -121,11 +123,11 @@ def _parse_trade_date(val: Any) -> date:
             return val.date()
         if isinstance(val, date):
             return val
-        return date.fromisoformat(val.strip()) if isinstance(val, str) and len(val.strip()) == 10 else pd.Timestamp(val).date()
+        return _parse_iso_date(val.strip()) if isinstance(val, str) and len(val.strip()) == 10 else pd.Timestamp(val).date()
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Invalid trade_date value: {val!r}") from exc
 
-def _inclusive_span_days(days: tuple[date, ...]) -> int:
+def _inclusive_span_days(days: Tuple[date, ...]) -> int:
     """Upper-bound trading-day count across inclusive [days[0], days[-1]] range sent to get_factor_values."""
     if len(days) <= 1:
         return len(days)
@@ -141,8 +143,8 @@ def _assert_targets_absent(*paths: Path) -> None:
 
 def _normalize_listing_bounds(
     bounds: Mapping[str, Sequence[Any]],
-) -> dict[str, tuple[date, date | None]]:
-    out: dict[str, tuple[date, date | None]] = {}
+) -> Dict[str, Tuple[date, Optional[date]]]:
+    out: Dict[str, Tuple[date, Optional[date]]] = {}
     for code, pair in bounds.items():
         if len(pair) != 2:
             raise ValueError(f"Invalid listing bounds for {code!r}: {pair!r}")
@@ -154,7 +156,7 @@ def _normalize_listing_bounds(
         out[str(code).strip()] = (st, ed)
     return out
 
-def _validate_factors_56(factors: Sequence[str]) -> tuple[str, ...]:
+def _validate_factors_56(factors: Sequence[str]) -> Tuple[str, ...]:
     if isinstance(factors, (str, bytes)):
         raise TypeError("factors must be a sequence of factor names, not str/bytes")
     out = tuple(str(f).strip() for f in factors)
@@ -162,7 +164,7 @@ def _validate_factors_56(factors: Sequence[str]) -> tuple[str, ...]:
         raise ValueError(f"Factors must match JQ_FACTOR_COLUMNS_56 (missing={sorted(_JQ_FACTOR_SET_56 - set(out))}, extra={sorted(set(out) - _JQ_FACTOR_SET_56)})")
     return out
 
-def _normalize_stocks(stocks: Sequence[str]) -> tuple[str, ...]:
+def _normalize_stocks(stocks: Sequence[str]) -> Tuple[str, ...]:
     if isinstance(stocks, (str, bytes)):
         raise TypeError("stocks must be a sequence of instrument_ids, not str/bytes")
     cleaned = [str(s).strip() for s in stocks]
@@ -170,7 +172,7 @@ def _normalize_stocks(stocks: Sequence[str]) -> tuple[str, ...]:
         raise ValueError("stocks must be a non-empty sequence of unique non-empty instrument_ids")
     return tuple(cleaned)
 
-def _normalize_trade_days(trade_days: Sequence[date | str]) -> tuple[date, ...]:
+def _normalize_trade_days(trade_days: Sequence[Union[date, str]]) -> Tuple[date, ...]:
     if isinstance(trade_days, (str, bytes)):
         raise TypeError("trade_days must be a sequence of dates, not str/bytes")
     parsed = [_parse_trade_date(d) for d in trade_days]
@@ -183,11 +185,11 @@ def _canonical_config_sha256(cfg: Mapping[str, Any]) -> str:
 
 
 def plan_factor_data_chunks(
-    trade_days: Sequence[date | str],
-    active_stocks_by_month: Mapping[str, Sequence[str]] | Callable[[str, date, date], Sequence[str]] | Sequence[str],
+    trade_days: Sequence[Union[date, str]],
+    active_stocks_by_month: Union[Mapping[str, Sequence[str]], Callable[[str, date, date], Sequence[str]], Sequence[str]],
     *, stock_batch_size: int = DEFAULT_STOCK_BATCH_SIZE, max_cells: int = HARD_MAX_CELLS,
     factors: Sequence[str] = JQ_FACTOR_COLUMNS_56, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
-) -> tuple[Any, ...]:
+) -> Tuple[Any, ...]:
     """Plan monthly x stock-batch chunks strictly bounded by ``<= 200,000`` cells per call."""
     if isinstance(active_stocks_by_month, (str, bytes)):
         raise TypeError("active_stocks_by_month must not be str/bytes")
@@ -196,7 +198,7 @@ def plan_factor_data_chunks(
     max_cells = _require_pos_int(max_cells, "max_cells", upper=HARD_MAX_CELLS)
     if max_cells < len(factor_tuple):
         raise ValueError(f"max_cells ({max_cells}) must be >= {len(factor_tuple)}")
-    by_month: dict[str, list[date]] = {}
+    by_month: Dict[str, List[date]] = {}
     for d in days:
         by_month.setdefault(f"{d.year:04d}-{d.month:02d}", []).append(d)
     chunks, max_days_win = [], max_cells // len(factor_tuple)
@@ -212,8 +214,8 @@ def plan_factor_data_chunks(
         uniq_stocks = sorted({str(s).strip() for s in raw_stocks if str(s).strip()})
         if not uniq_stocks:
             continue
-        pending_windows: list[list[date]] = [mdays[i : i + max_days_win] for i in range(0, len(mdays), max_days_win)]
-        day_windows: list[list[date]] = []
+        pending_windows: List[List[date]] = [mdays[i : i + max_days_win] for i in range(0, len(mdays), max_days_win)]
+        day_windows: List[List[date]] = []
         while pending_windows:
             win = pending_windows.pop(0)
             if len(win) > 1 and _inclusive_span_days(tuple(win)) * len(factor_tuple) > max_cells:
@@ -237,17 +239,20 @@ def plan_factor_data_chunks(
     return tuple(chunks)
 
 
-def _validate_and_flatten_batch(raw: Any, req_stocks: tuple[str, ...], req_days: tuple[date, ...], factors: tuple[str, ...]) -> pd.DataFrame:
+def _validate_and_flatten_batch(raw: Any, req_stocks: Tuple[str, ...], req_days: Tuple[date, ...], factors: Tuple[str, ...]) -> pd.DataFrame:
     if not isinstance(raw, Mapping) or set(raw.keys()) != set(factors):
         raise FactorAxisIntegrityError(f"Invalid factor_values keys: expected 56 canonical factors, got {type(raw).__name__}")
     exp_stocks, exp_days = set(req_stocks), set(req_days)
-    data: dict[str, Any] = {
+    data: Dict[str, Any] = {
         "instrument_id": np.tile(np.asarray(req_stocks, dtype=object), len(req_days)),
         "trade_date": np.repeat(np.asarray(req_days, dtype=object), len(req_stocks)),
     }
     for fname in factors:
         df = raw[fname]
-        if not isinstance(df, pd.DataFrame) or isinstance(df.index, pd.MultiIndex) or df.columns.has_duplicates or set(col_strs := [str(c) for c in df.columns]) != exp_stocks:
+        if not isinstance(df, pd.DataFrame) or isinstance(df.index, pd.MultiIndex) or df.columns.has_duplicates:
+            raise FactorAxisIntegrityError(f"Invalid DataFrame or stock axis mismatch for {fname!r}")
+        col_strs = [str(c) for c in df.columns]
+        if set(col_strs) != exp_stocks:
             raise FactorAxisIntegrityError(f"Invalid DataFrame or stock axis mismatch for {fname!r}")
         try:
             idx_dates = [_parse_trade_date(idx) for idx in df.index]
@@ -264,15 +269,15 @@ def _validate_and_flatten_batch(raw: Any, req_stocks: tuple[str, ...], req_days:
             aligned = aligned.apply(pd.to_numeric, errors="raise")
             if any(pd.api.types.is_bool_dtype(dt) for dt in aligned.dtypes):
                 raise FactorAxisIntegrityError(f"Boolean values not allowed in factor {fname!r}")
-        data[fname] = aligned.to_numpy(dtype=np.float64, na_value=np.nan, copy=False).reshape(-1)
+        data[fname] = np.asarray(aligned.values, dtype=np.float64).reshape(-1)
     return pd.DataFrame(data)
 
 
 def fetch_factor_values_guarded(
-    get_factor_values_fn: Callable[..., Mapping[str, pd.DataFrame]], stocks: Sequence[str], trade_days: Sequence[date | str], *,
+    get_factor_values_fn: Callable[..., Mapping[str, pd.DataFrame]], stocks: Sequence[str], trade_days: Sequence[Union[date, str]], *,
     factors: Sequence[str] = JQ_FACTOR_COLUMNS_56, max_cells: int = HARD_MAX_CELLS, min_stock_batch: int = MIN_STOCK_BATCH_SIZE,
     min_trade_days: int = MIN_TRADE_DAYS, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
-    stock_listing_bounds: Mapping[str, Sequence[Any]] | None = None,
+    stock_listing_bounds: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> FactorFetchResult:
     """Fetch 56-factor panel with hard 200,000-cell pre-split, recursive bisection, and 429 pass-through."""
     factor_tuple, stock_tuple, day_tuple = _validate_factors_56(factors), _normalize_stocks(stocks), _normalize_trade_days(trade_days)
@@ -284,7 +289,7 @@ def fetch_factor_values_guarded(
     retriable_errors, frames = _retriable_error_types(), []
     api_calls = api_raw_rows = bisections = max_cells_observed = 0
 
-    def _split(req_stocks: tuple[str, ...], req_days: tuple[date, ...], *, by_stocks: bool) -> None:
+    def _split(req_stocks: Tuple[str, ...], req_days: Tuple[date, ...], *, by_stocks: bool) -> None:
         mid = (len(req_stocks) if by_stocks else len(req_days)) // 2
         if by_stocks:
             _run(req_stocks[:mid], req_days)
@@ -293,7 +298,7 @@ def fetch_factor_values_guarded(
             _run(req_stocks, req_days[:mid])
             _run(req_stocks, req_days[mid:])
 
-    def _run(req_stocks: tuple[str, ...], req_days: tuple[date, ...]) -> None:
+    def _run(req_stocks: Tuple[str, ...], req_days: Tuple[date, ...]) -> None:
         nonlocal api_calls, api_raw_rows, bisections, max_cells_observed
         est_days = _inclusive_span_days(req_days)
         est_cells = len(req_stocks) * est_days * len(factor_tuple)
@@ -323,14 +328,14 @@ def fetch_factor_values_guarded(
     _run(stock_tuple, day_tuple)
     combined = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
     combined["source"], combined["data_version"] = source, data_version
-    combined = combined.loc[:, list(FACTOR_DATA_ALL_COLUMNS)].sort_values(["trade_date", "instrument_id"], kind="mergesort", ignore_index=True)
+    combined = combined.loc[:, list(FACTOR_DATA_ALL_COLUMNS)].sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(drop=True)
     if len(combined) != len(stock_tuple) * len(day_tuple):
         raise FactorAxisIntegrityError(f"Row count mismatch after stitching: {len(combined)} != {len(stock_tuple) * len(day_tuple)}")
     if parsed_bounds is not None:
-        keep = [
-            (b := parsed_bounds.get(inst)) is not None and b[0] <= td and (b[1] is None or td <= b[1])
-            for inst, td in zip(combined["instrument_id"], combined["trade_date"])
-        ]
+        keep: List[bool] = []
+        for inst, td in zip(combined["instrument_id"], combined["trade_date"]):
+            b = parsed_bounds.get(inst)
+            keep.append(b is not None and b[0] <= td and (b[1] is None or td <= b[1]))
         combined = combined.loc[keep].reset_index(drop=True)
         if combined.empty:
             raise FactorAxisIntegrityError("No active stock-date rows remain after listing validity filter")
@@ -338,9 +343,9 @@ def fetch_factor_values_guarded(
 
 
 def write_factor_chunk_artifacts(
-    df: pd.DataFrame, parquet_path: Path, result_path: Path, *,
+    df: pd.DataFrame, parquet_path: Union[Path, str], result_path: Union[Path, str], *,
     chunk_id: str, config_sha256: str, api_calls: int, api_raw_rows: int, bisections: int = 0, max_cells_observed: int = 0,
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     """Write locked-schema Parquet (NaN->NULL) and sidecar JSON fail-closed within the 4-file remote budget."""
     if df.empty:
         raise ValueError("Cannot write empty factor_data chunk")
@@ -353,17 +358,23 @@ def write_factor_chunk_artifacts(
         *(pa.field(col, pa.float64(), nullable=True) for col in JQ_FACTOR_COLUMNS_56),
         pa.field("source", pa.string(), nullable=False), pa.field("data_version", pa.string(), nullable=False),
     ])
-    table = pa.Table.from_pandas(df.loc[:, list(FACTOR_DATA_ALL_COLUMNS)], schema=schema, preserve_index=False)
+    arrays: List[pa.Array] = []
+    for col, field in zip(FACTOR_DATA_ALL_COLUMNS, schema):
+        arr = pa.array(df[col].tolist(), type=field.type, from_pandas=True)
+        if not field.nullable and arr.null_count > 0:
+            raise ValueError(f"NULL values not allowed in non-nullable column {col!r}")
+        arrays.append(arr)
+    table = pa.Table.from_arrays(arrays, schema=schema)
     sink = pa.BufferOutputStream()
     pq.write_table(table, sink)
     pq_bytes = sink.getvalue().to_pybytes()
-    sidecar: dict[str, Any] = {
+    sidecar: Dict[str, Any] = {
         "chunk_id": chunk_id, "dataset": FACTOR_DATA_DATASET, "config_sha256": config_sha256,
         "sha256": hashlib.sha256(pq_bytes).hexdigest(), "rows": int(table.num_rows), "api_calls": int(api_calls),
         "api_raw_rows": int(api_raw_rows), "bisections": int(bisections), "max_cells_observed": int(max_cells_observed),
     }
     sidecar_text = json.dumps(sidecar, sort_keys=True, ensure_ascii=False) + "\n"
-    created: list[Path] = []
+    created: List[Path] = []
     committed = False
     try:
         with parquet_path.open("xb") as pq_handle:
@@ -381,10 +392,10 @@ def write_factor_chunk_artifacts(
                     partial.unlink()
 
 
-def _resolve_jq_defaults() -> tuple[
+def _resolve_jq_defaults() -> Tuple[
     Callable[..., Mapping[str, pd.DataFrame]],
     Callable[[str, str], Sequence[date]],
-    Callable[[str, str], tuple[list[str], dict[str, tuple[date, date | None]]]],
+    Callable[[str, str], Tuple[List[str], Dict[str, Tuple[date, Optional[date]]]]],
 ]:
     def _gfv(**kw: Any) -> Mapping[str, pd.DataFrame]:
         try:
@@ -395,12 +406,12 @@ def _resolve_jq_defaults() -> tuple[
     def _days(s: str, e: str) -> Sequence[date]:
         from jqdata import get_trade_days  # type: ignore[import-not-found]
         return list(get_trade_days(start_date=s, end_date=e))
-    def _stocks_with_bounds(s: str, e: str) -> tuple[list[str], dict[str, tuple[date, date | None]]]:
+    def _stocks_with_bounds(s: str, e: str) -> Tuple[List[str], Dict[str, Tuple[date, Optional[date]]]]:
         from jqdata import get_all_securities  # type: ignore[import-not-found]
         sec = get_all_securities(types=["stock"], date=None)
         s_d, e_d = _parse_trade_date(s), _parse_trade_date(e)
         starts, ends = pd.to_datetime(sec["start_date"]).dt.date, pd.to_datetime(sec["end_date"], errors="coerce").dt.date
-        bounds: dict[str, tuple[date, date | None]] = {}
+        bounds: Dict[str, Tuple[date, Optional[date]]] = {}
         for code, st, ed in zip(sec.index, starts, ends):
             if pd.isna(st):
                 continue
@@ -412,11 +423,11 @@ def _resolve_jq_defaults() -> tuple[
 
 
 def run_remote_extraction(
-    config_path: Path | str, *, output_parquet: Path | str | None = None, output_result: Path | str | None = None,
-    get_factor_values_fn: Callable[..., Mapping[str, pd.DataFrame]] | None = None,
-    trade_days_fn: Callable[[str, str], Sequence[date | str]] | None = None,
-    active_stocks_fn: Callable[[str, str], Sequence[str]] | None = None,
-) -> dict[str, Any]:
+    config_path: Union[Path, str], *, output_parquet: Optional[Union[Path, str]] = None, output_result: Optional[Union[Path, str]] = None,
+    get_factor_values_fn: Optional[Callable[..., Mapping[str, pd.DataFrame]]] = None,
+    trade_days_fn: Optional[Callable[[str, str], Sequence[Union[date, str]]]] = None,
+    active_stocks_fn: Optional[Callable[[str, str], Sequence[str]]] = None,
+) -> Dict[str, Any]:
     """Execute one standalone remote factor_data extraction chunk and write verified artifacts."""
     cfg_path = Path(config_path)
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -430,7 +441,7 @@ def run_remote_extraction(
     def_gfv, def_days, def_stocks_bounds = _resolve_jq_defaults()
     factors = _validate_factors_56(cfg["factors"] if "factors" in cfg and cfg["factors"] is not None else JQ_FACTOR_COLUMNS_56)
     trade_days = cfg["trade_days"] if "trade_days" in cfg and cfg["trade_days"] is not None else (trade_days_fn or def_days)(str(cfg["start_date"]), str(cfg["end_date"]))
-    stock_bounds: Mapping[str, Sequence[Any]] | None = cfg.get("stock_listing_bounds")
+    stock_bounds: Optional[Mapping[str, Sequence[Any]]] = cfg.get("stock_listing_bounds")
     if "stocks" in cfg and cfg["stocks"] is not None:
         stocks = cfg["stocks"]
     elif active_stocks_fn is not None:
@@ -452,7 +463,7 @@ def run_remote_extraction(
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     """Standalone CLI entry point for JoinQuant Research remote chunk execution."""
     parser = argparse.ArgumentParser(description="Standalone JoinQuant 56-factor gapfill extractor.")
     parser.add_argument("--config", required=True)

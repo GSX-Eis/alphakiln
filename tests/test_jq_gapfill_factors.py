@@ -1,6 +1,8 @@
 """Spec-First, boundary, and I1 invariant tests for 56-factor JQ gapfill extractor (NERE-3664)."""
 from __future__ import annotations
 
+import ast
+import builtins
 from datetime import date, timedelta
 import json
 import os
@@ -14,6 +16,8 @@ from typing import Any
 import duckdb
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from data_pipeline.extractors import jq_gapfill_factors as fac_mod
@@ -688,5 +692,214 @@ def test_r1_p1_2_plan_rejects_missing_monthly_universe() -> None:
     days = [date(2025, 3, 3), date(2025, 4, 1)]
     with pytest.raises(ValueError, match="2025-04"):
         plan_factor_data_chunks(days, {"2025-03": _make_stocks(1)})
+
+
+# ---------------------------------------------------------------------------
+# NERE-3677 C1-C5: Py3.6.15 / pandas 0.23.4 / pyarrow 2.0.0 compatibility guards
+# ---------------------------------------------------------------------------
+PY36_COMPAT_EXTRACTORS: tuple[Path, ...] = (
+    ROOT / "data_pipeline" / "extractors" / "jq_gapfill_tier3_holders.py",
+    ROOT / "data_pipeline" / "extractors" / "jq_gapfill_tier4.py",
+    ROOT / "data_pipeline" / "extractors" / "jq_gapfill_factors.py",
+)
+_PEP585_BUILTINS = frozenset({"list", "dict", "tuple", "set", "frozenset", "type"})
+_PY38_TYPING_SYMBOLS = frozenset({"Protocol", "Literal", "Final", "TypedDict"})
+
+
+def _iter_annotation_roots(tree: ast.AST) -> list[ast.AST]:
+    roots: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.returns is not None:
+                roots.append(node.returns)
+            all_args = [
+                *node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs,
+                *([node.args.vararg] if node.args.vararg else []),
+                *([node.args.kwarg] if node.args.kwarg else []),
+            ]
+            for arg in all_args:
+                if arg.annotation is not None:
+                    roots.append(arg.annotation)
+        elif isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            roots.append(node.annotation)
+    return roots
+
+
+@pytest.mark.parametrize("extractor_path", PY36_COMPAT_EXTRACTORS, ids=lambda p: p.name)
+def test_c1_py36_syntax_parse(extractor_path: Path) -> None:
+    """C1 (NERE-3677): standalone remote extractors parse cleanly under Python 3.6 grammar."""
+    src = extractor_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(extractor_path), feature_version=(3, 6))
+    assert isinstance(tree, ast.Module)
+
+
+@pytest.mark.parametrize("extractor_path", PY36_COMPAT_EXTRACTORS, ids=lambda p: p.name)
+def test_c2_ast_forbids_py37plus_syntax_imports_and_annotations(extractor_path: Path) -> None:
+    """C2 (NERE-3677): forbid future annotations, top-level dataclasses/Protocol, walrus, PEP 585/604, collections.abc subscripts."""
+    src = extractor_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(extractor_path))
+    violations: list[str] = []
+
+    abc_names: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "dataclasses" or alias.name.startswith("dataclasses."):
+                    violations.append(f"L{stmt.lineno}: top-level import {alias.name}")
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.module == "__future__" and any(a.name == "annotations" for a in stmt.names):
+                violations.append(f"L{stmt.lineno}: from __future__ import annotations")
+            if stmt.module == "dataclasses":
+                violations.append(f"L{stmt.lineno}: top-level from dataclasses import ...")
+            if stmt.module == "typing":
+                for a in stmt.names:
+                    if a.name in _PY38_TYPING_SYMBOLS:
+                        violations.append(f"L{stmt.lineno}: bare top-level typing.{a.name}")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.module == "__future__" and any(a.name == "annotations" for a in node.names):
+                violations.append(f"L{node.lineno}: from __future__ import annotations")
+            if node.module == "collections.abc":
+                for a in node.names:
+                    abc_names.add(a.asname or a.name)
+        elif isinstance(node, ast.NamedExpr):
+            violations.append(f"L{node.lineno}: walrus operator ':='")
+
+    for ann in _iter_annotation_roots(tree):
+        for sub in ast.walk(ann):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                violations.append(f"L{sub.lineno}: PEP 604 '|' in annotation")
+            elif isinstance(sub, ast.Subscript):
+                if isinstance(sub.value, ast.Name):
+                    if sub.value.id in _PEP585_BUILTINS:
+                        violations.append(f"L{sub.lineno}: PEP 585 builtin subscript {sub.value.id}[...]")
+                    if sub.value.id in abc_names:
+                        violations.append(f"L{sub.lineno}: collections.abc subscript {sub.value.id}[...] in annotation")
+                elif isinstance(sub.value, ast.Attribute) and isinstance(sub.value.value, ast.Attribute):
+                    if sub.value.value.attr == "abc":
+                        violations.append(f"L{sub.lineno}: collections.abc.{sub.value.attr}[...] in annotation")
+
+    assert not violations, f"{extractor_path.name} C2 violations:\n" + "\n".join(sorted(set(violations)))
+
+
+@pytest.mark.parametrize("extractor_path", PY36_COMPAT_EXTRACTORS, ids=lambda p: p.name)
+def test_c3_ast_forbids_newer_stdlib_and_pandas_apis(extractor_path: Path) -> None:
+    """C3 (NERE-3677): forbid Python 3.7+/pandas 0.24+/1.0+ APIs unavailable in JoinQuant Research."""
+    src = extractor_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(extractor_path))
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr in {"fromisoformat", "file_digest", "to_numpy"}:
+                violations.append(f"L{node.lineno}: forbidden attribute .{node.attr}")
+            elif node.attr == "NA" and isinstance(node.value, ast.Name) and node.value.id in {"pd", "pandas"}:
+                violations.append(f"L{node.lineno}: forbidden pd.NA")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+            if node.func.attr in {"sort_values", "drop_duplicates"} and "ignore_index" in kw_names:
+                violations.append(f"L{node.lineno}: {node.func.attr}(..., ignore_index=...)")
+            elif node.func.attr == "unlink" and "missing_ok" in kw_names:
+                violations.append(f"L{node.lineno}: unlink(..., missing_ok=...)")
+
+    assert not violations, f"{extractor_path.name} C3 violations:\n" + "\n".join(violations)
+
+
+@pytest.mark.parametrize("extractor_path", PY36_COMPAT_EXTRACTORS, ids=lambda p: p.name)
+def test_c4_standalone_exec_without_alphakiln_or_dataclasses(
+    extractor_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C4 (NERE-3677): exec standalone extractor with data_pipeline, dataclasses, and Py3.8+ typing blocked."""
+    src = extractor_path.read_text(encoding="utf-8")
+    real_import = builtins.__import__
+
+    def _blocked_import(name: str, globals_dict: Any = None, locals_dict: Any = None, fromlist: Any = (), level: int = 0) -> Any:
+        root_pkg = name.split(".", 1)[0]
+        if root_pkg in {"data_pipeline", "dataclasses"}:
+            raise ImportError(f"Blocked {name!r} in standalone Py3.6 simulation")
+        if name == "typing" and fromlist and any(sym in _PY38_TYPING_SYMBOLS for sym in fromlist):
+            raise ImportError(f"Blocked Py3.8+ typing symbol in {fromlist!r}")
+        return real_import(name, globals_dict, locals_dict, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _blocked_import)
+    namespace: dict[str, Any] = {"__name__": f"_standalone_{extractor_path.stem}", "__file__": str(extractor_path)}
+    exec(compile(src, str(extractor_path), "exec"), namespace)
+    assert callable(namespace.get("main"))
+
+
+def test_c5_factors_nan_none_flatten_sort_and_parquet_null_pyarrow2_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C5 (NERE-3677): 56-factor flatten/sort/write works without to_numpy or ignore_index and writes NaN/None as Arrow NULL."""
+    stocks = ["600519.XSHG", "000001.XSHE", "300750.XSHE"]
+    days = [date(2025, 1, 6), date(2025, 1, 2), date(2025, 1, 3)]
+    sorted_stocks = sorted(stocks)
+    sorted_days = sorted(days)
+    panel = _build_synthetic_panel(
+        sorted_stocks, sorted_days,
+        warmup_nan_factors=("roic_ttm",),
+        object_none_factors=("margin_stability",),
+        seed=3677,
+    )
+    # Mix numeric strings, ints, None, and float NaN in an object-typed factor column.
+    panel["ACCA"] = pd.DataFrame(
+        [[1, None, "2.5"], [float("nan"), 4.0, None], ["5.5", 6, 7.0]],
+        index=pd.to_datetime(sorted_days),
+        columns=sorted_stocks,
+        dtype=object,
+    )
+
+    orig_sort_values = pd.DataFrame.sort_values
+
+    def _pd023_sort_values(self: pd.DataFrame, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        if "ignore_index" in kwargs:
+            raise TypeError("sort_values() got an unexpected keyword argument 'ignore_index'")
+        return orig_sort_values(self, *args, **kwargs)
+
+    def _pd023_to_numpy(self: pd.DataFrame, *args: Any, **kwargs: Any) -> Any:
+        raise AttributeError("'DataFrame' object has no attribute 'to_numpy'")
+
+    monkeypatch.setattr(pd.DataFrame, "sort_values", _pd023_sort_values)
+    monkeypatch.setattr(pd.DataFrame, "to_numpy", _pd023_to_numpy)
+
+    fetched = fetch_factor_values_guarded(
+        lambda securities, factors, start_date, end_date: _slice_panel(panel, securities, factors, start_date, end_date),
+        stocks=stocks,
+        trade_days=days,
+    )
+    pq_path = tmp_path / "c5_nan_null.parquet"
+    res_path = tmp_path / "c5_nan_null.result.json"
+    sidecar = fac_mod.write_factor_chunk_artifacts(
+        fetched.dataframe, pq_path, res_path,
+        chunk_id="c5", config_sha256="a" * 64,
+        api_calls=fetched.api_calls, api_raw_rows=fetched.api_raw_rows,
+    )
+    assert sidecar["rows"] == 9
+
+    table = pq.read_table(str(pq_path))
+    assert table.schema.field("trade_date").type == pa.date32()
+    assert table.schema.field("trade_date").nullable is False
+    assert table.schema.field("instrument_id").nullable is False
+    assert table.column("roic_ttm").null_count == 9
+    assert table.column("margin_stability").null_count == 9
+    assert table.column("ACCA").null_count == 3
+    # Confirm non-null entries contain no unmasked IEEE NaN and missing entries are Arrow null (None).
+    acca_vals = table.column("ACCA").to_pylist()
+    assert acca_vals.count(None) == 3
+    assert all(v is None or not np.isnan(v) for v in acca_vals)
+    # Confirm strict ascending order by (trade_date, instrument_id).
+    keys = list(zip(table.column("trade_date").to_pylist(), table.column("instrument_id").to_pylist()))
+    assert keys == sorted(keys)
+
+    # Confirm non-nullable column violation fails closed even without from_pandas.
+    bad_df = fetched.dataframe.copy()
+    bad_df.loc[0, "instrument_id"] = None
+    with pytest.raises((ValueError, pa.ArrowInvalid)):
+        fac_mod.write_factor_chunk_artifacts(
+            bad_df, tmp_path / "bad.parquet", tmp_path / "bad.result.json",
+            chunk_id="bad", config_sha256="b" * 64, api_calls=1, api_raw_rows=9,
+        )
+
 
 

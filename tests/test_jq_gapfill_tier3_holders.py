@@ -670,3 +670,25 @@ def test_window_config_and_orchestrator_end_to_end(tmp_path: Path) -> None:
 def test_planner_rejects_invalid_inputs_fail_closed(kwargs: dict[str, Any], exc_type: type[Exception]) -> None:
     with pytest.raises(exc_type):
         plan_tier3_holders_chunks(**kwargs)
+
+
+def test_run_remote_extraction_passes_str_path_to_pyarrow_write_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NERE-3677: pyarrow 2.0.0 compatibility requires str path in pq.write_table."""
+    seen_targets: list[Any] = []
+    orig_write_table = pq.write_table
+
+    def _spy_write_table(table: Any, where: Any, *args: Any, **kwargs: Any) -> Any:
+        seen_targets.append(where)
+        return orig_write_table(table, where, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "write_table", _spy_write_table)
+    cfg_path = tmp_path / "str_check.config.json"
+    cfg_path.write_text(
+        json.dumps({"chunk_id": "str_check", "dataset": "corp.shareholder_count_events", "start_date": "2024-01-01", "end_date": "2024-12-31"}),
+        encoding="utf-8",
+    )
+    rows = [{"id": 1, "code": "000001.XSHE", "pub_date": "2024-04-10", "end_date": "2024-03-31", "share_holders": 100.0}]
+    run_remote_extraction(cfg_path, fetch_page=_in_memory_fetcher({"STK_HOLDER_NUM": rows}))
+    assert seen_targets and all(isinstance(target, str) for target in seen_targets)
