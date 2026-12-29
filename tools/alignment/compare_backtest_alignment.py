@@ -24,6 +24,14 @@ from typing import Any, Optional
 import numpy as np
 from scipy import stats
 
+if __package__:
+    from ._evidence import evaluate_paired_spearman
+else:
+    try:
+        from tools.alignment._evidence import evaluate_paired_spearman
+    except ImportError:
+        from _evidence import evaluate_paired_spearman
+
 
 def _jaccard(set_a: set, set_b: set) -> float:
     """Jaccard similarity between two sets."""
@@ -106,6 +114,96 @@ def _spearman_status(rho: Optional[float]) -> str:
     return "FAIL"
 
 
+def _finite_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    fv = float(val)
+    return fv if np.isfinite(fv) else None
+
+
+def _evaluate_factor_cross_section(
+    x_dict: dict[str, float], y_dict: dict[str, float]
+) -> tuple[Optional[float], bool]:
+    """Evaluate one factor cross-section: aligned, no-data, or degenerate mismatch."""
+    common_keys = sorted(set(x_dict.keys()) & set(y_dict.keys()))
+    pairs: list[tuple[float, float]] = []
+    x_finite_common = 0
+    y_finite_common = 0
+    for k in common_keys:
+        xf = _finite_float(x_dict[k])
+        yf = _finite_float(y_dict[k])
+        if xf is not None:
+            x_finite_common += 1
+        if yf is not None:
+            y_finite_common += 1
+        if xf is not None and yf is not None:
+            pairs.append((xf, yf))
+
+    if (x_finite_common == 0) != (y_finite_common == 0):
+        return None, True
+    if x_finite_common == 0 and y_finite_common == 0:
+        x_has_finite = any(_finite_float(v) is not None for v in x_dict.values())
+        y_has_finite = any(_finite_float(v) is not None for v in y_dict.values())
+        return None, (x_has_finite != y_has_finite)
+    if len(pairs) < 3:
+        return None, False
+
+    x_vals = np.array([p[0] for p in pairs], dtype=float)
+    y_vals = np.array([p[1] for p in pairs], dtype=float)
+    return evaluate_paired_spearman(x_vals, y_vals, atol=1e-6, round_decimals=None)
+
+
+def _compare_factor_stage(
+    jq_stage: dict[str, dict[str, float]],
+    local_stage: dict[str, dict[str, float]],
+) -> dict[str, Any]:
+    """Compare L2 raw or L3 preprocessed factor cross-sections symmetrically."""
+    jq_keys = set(jq_stage.keys())
+    local_keys = set(local_stage.keys())
+    common_factors = sorted(jq_keys & local_keys)
+    jq_only_factors = sorted(jq_keys - local_keys)
+    local_only_factors = sorted(local_keys - jq_keys)
+
+    per_factor: dict[str, dict[str, Any]] = {}
+    valid_rhos: list[float] = []
+    degenerate_factors: list[str] = []
+    for fname in common_factors:
+        rho, is_degenerate = _evaluate_factor_cross_section(
+            jq_stage[fname], local_stage[fname]
+        )
+        if is_degenerate:
+            degenerate_factors.append(fname)
+        elif rho is not None:
+            valid_rhos.append(rho)
+        mad = _max_abs_diff(jq_stage[fname], local_stage[fname])
+        n_common = len(set(jq_stage[fname].keys()) & set(local_stage[fname].keys()))
+        per_factor[fname] = {
+            "spearman": round(rho, 6) if rho is not None else None,
+            "max_abs_diff": round(mad, 8) if mad is not None else None,
+            "n_common_stocks": n_common,
+            "degenerate_mismatch": is_degenerate,
+            "status": "degenerate_mismatch" if is_degenerate else _spearman_status(rho),
+        }
+
+    avg_rho = float(np.mean(valid_rhos)) if valid_rhos else None
+    status = (
+        "FAIL"
+        if (jq_only_factors or local_only_factors or degenerate_factors)
+        else _spearman_status(avg_rho)
+    )
+    return {
+        "n_common_factors": len(common_factors),
+        "jq_factors": sorted(jq_keys),
+        "local_factors": sorted(local_keys),
+        "jq_only_factors": jq_only_factors,
+        "local_only_factors": local_only_factors,
+        "degenerate_factors": degenerate_factors,
+        "per_factor": per_factor,
+        "avg_spearman": round(avg_rho, 6) if avg_rho is not None else None,
+        "status": status,
+    }
+
+
 def _select_top_k(
     scores: dict[str, float], ranks: dict[str, Any], k: int = 10
 ) -> set[str]:
@@ -170,58 +268,16 @@ def compare_date(jq_data: dict, local_data: dict, date: str) -> dict[str, Any]:
     result["levels"]["L1_pool"] = pool_result
 
     # Level 2: Raw Factor Values (stage2_raw)
-    jq_raw = jq_data.get("stage2_raw", {})
-    local_raw = local_data.get("stage2_raw", {})
-    common_factors = sorted(set(jq_raw.keys()) & set(local_raw.keys()))
-    factor_correlations = {}
-    valid_rhos = []
-    for fname in common_factors:
-        rho = _spearman(jq_raw[fname], local_raw[fname])
-        if rho is not None:
-            valid_rhos.append(rho)
-        mad = _max_abs_diff(jq_raw[fname], local_raw[fname])
-        n_common = len(set(jq_raw[fname].keys()) & set(local_raw[fname].keys()))
-        factor_correlations[fname] = {
-            "spearman": round(rho, 6) if rho is not None else None,
-            "max_abs_diff": round(mad, 8) if mad is not None else None,
-            "n_common_stocks": n_common,
-        }
-    avg_rho = float(np.mean(valid_rhos)) if valid_rhos else None
-    raw_result = {
-        "n_common_factors": len(common_factors),
-        "jq_factors": sorted(jq_raw.keys()),
-        "local_factors": sorted(local_raw.keys()),
-        "per_factor": factor_correlations,
-        "avg_spearman": round(float(avg_rho), 6) if avg_rho is not None else None,
-    }
-    raw_result["status"] = _spearman_status(avg_rho)
-    result["levels"]["L2_raw_factors"] = raw_result
+    result["levels"]["L2_raw_factors"] = _compare_factor_stage(
+        jq_data.get("stage2_raw", {}),
+        local_data.get("stage2_raw", {}),
+    )
 
     # Level 3: Preprocessed Values (stage3_zscore)
-    jq_zs = jq_data.get("stage3_zscore", {})
-    local_zs = local_data.get("stage3_zscore", {})
-    common_zs_factors = sorted(set(jq_zs.keys()) & set(local_zs.keys()))
-    zs_correlations = {}
-    valid_zs_rhos = []
-    for fname in common_zs_factors:
-        rho = _spearman(jq_zs[fname], local_zs[fname])
-        if rho is not None:
-            valid_zs_rhos.append(rho)
-        mad = _max_abs_diff(jq_zs[fname], local_zs[fname])
-        n_common = len(set(jq_zs[fname].keys()) & set(local_zs[fname].keys()))
-        zs_correlations[fname] = {
-            "spearman": round(rho, 6) if rho is not None else None,
-            "max_abs_diff": round(mad, 8) if mad is not None else None,
-            "n_common_stocks": n_common,
-        }
-    avg_zs_rho = float(np.mean(valid_zs_rhos)) if valid_zs_rhos else None
-    zs_result = {
-        "n_common_factors": len(common_zs_factors),
-        "per_factor": zs_correlations,
-        "avg_spearman": round(float(avg_zs_rho), 6) if avg_zs_rho is not None else None,
-    }
-    zs_result["status"] = _spearman_status(avg_zs_rho)
-    result["levels"]["L3_preprocessed"] = zs_result
+    result["levels"]["L3_preprocessed"] = _compare_factor_stage(
+        jq_data.get("stage3_zscore", {}),
+        local_data.get("stage3_zscore", {}),
+    )
 
     # Level 4: Composite Scores (stage4_composite)
     jq_scores = {s: v["score"] for s, v in jq_data.get("stage4_composite", {}).items()}
@@ -537,6 +593,12 @@ def print_report(report: dict):
                     and level_data["holdings_overlap_pct"] is not None
                 ):
                     detail += f" Holdings={level_data['holdings_overlap']}/{level_data['jq_holdings']}"
+                if level_data.get("degenerate_factors"):
+                    detail += f" Degenerate={','.join(level_data['degenerate_factors'][:5])}"
+                if level_data.get("jq_only_factors"):
+                    detail += f" JQOnly={','.join(level_data['jq_only_factors'][:5])}"
+                if level_data.get("local_only_factors"):
+                    detail += f" LocalOnly={','.join(level_data['local_only_factors'][:5])}"
                 if (
                     "target_overlap_pct" in level_data
                     and level_data["target_overlap_pct"] is not None
