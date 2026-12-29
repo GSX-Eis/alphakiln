@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from factor_synthesis.preselection.gaussian_knockoff_strategy import (
     GaussianKnockoffPreSelectionStrategy,
@@ -101,3 +102,50 @@ def test_nere3265_gaussian_knockoff_real_lassocv_no_n_alphas_deprecation_and_pyp
     sk_req = synth_reqs["scikit-learn"]
     assert sk_req.specifier.contains("1.7.0") and sk_req.specifier.contains("1.9.0")
     assert not sk_req.specifier.contains("1.6.1")
+
+
+@pytest.mark.parametrize(
+    "n_dates, purge_dates, subsample_fdr",
+    [
+        (6, 5, None),
+        (6, 5, 0.2),
+        (24, 1, None),
+    ],
+)
+def test_nere3614_c4_time_series_knockoff_zero_fdr_no_divide_warning(
+    n_dates: int, purge_dates: int, subsample_fdr: float | None
+) -> None:
+    """NERE-3614 C4 (#14): fdr=0.0 short-circuits e-BH cleanly without divide-by-zero warning or error."""
+    import warnings
+
+    rng = np.random.default_rng(14)
+    dates = pd.date_range("2024-01-01", periods=n_dates, freq="B")
+    index = pd.MultiIndex.from_product([dates, ["A", "B"]], names=["date", "code"])
+    X = pd.DataFrame(
+        rng.normal(size=(len(index), 2)), index=index, columns=["f0", "f1"]
+    )
+    y = pd.Series(2.0 * X["f0"] + rng.normal(scale=0.1, size=len(index)), index=index)
+
+    cfg = {"fdr": 0.0, "subsampling_q": 1, "purge_dates": purge_dates, "random_seed": 7}
+    if subsample_fdr is not None:
+        cfg["subsample_fdr"] = subsample_fdr
+
+    selector = TimeSeriesKnockoffPreSelectionStrategy(cfg)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with np.errstate(divide="raise"):
+            selected = selector.select(X, y)
+
+    divide_warnings = [
+        str(w.message) for w in caught if "divide" in str(w.message).lower()
+    ]
+    assert divide_warnings == [], f"Unexpected divide warnings: {divide_warnings}"
+    assert selected == []
+    report = selector.get_performance_report()
+    assert list(report["factor_name"]) == ["f0", "f1"]
+    assert "e_value" in report.columns and "subsample_selected_count" in report.columns
+    assert report.attrs["fdr"] == 0.0
+    assert np.isinf(report.attrs["e_value_cutoff"])
+    assert report.attrs["selected_count"] == 0
+    assert report.attrs["failure_reason"] == "e_bh_empty"
+    assert len(report.attrs["groups"]) == 2

@@ -25,6 +25,7 @@ from joblib import Parallel, delayed
 
 from utils.config import resolve_yaml_dict
 
+from ._corr_guard import filter_informative_columns, sanitize_abs_correlation
 from .base import PreSelectionStrategy, reset_global_cache
 from .registry import register_strategy, get_preselection_strategy
 
@@ -465,7 +466,7 @@ class BarraGroupedPreSelector:
         
         # 跨组相关性过滤 (可选)
         cross_cfg = self.cross_group_config or self.config.get('cross_group_settings', {}).get('final_correlation_filter', {})
-        if cross_cfg.get('enabled', False) and len(all_selected) > 1:
+        if cross_cfg.get('enabled', False) and all_selected:
             max_corr = cross_cfg.get('max_correlation', 0.7)
             self.logger.info(f"执行跨组相关性过滤 (阈值: {max_corr})...")
             
@@ -565,6 +566,67 @@ class BarraGroupedPreSelector:
             # 筛选失败不能伪装为有效因子选择。
             raise
     
+    @staticmethod
+    def _resolve_report_metric_col(report: pd.DataFrame) -> Optional[str]:
+        """Select the priority metric column from a group performance report."""
+        if 'selection_probability' in report.columns:
+            return 'selection_probability'
+        if 'dcor_mean' in report.columns:
+            return 'dcor_mean'
+        if 'abs_ic' in report.columns:
+            return 'abs_ic'
+        return None
+
+    def _rank_factors_across_groups(self, valid_factors: List[str]) -> List[str]:
+        """Rank factors across groups using dimensionless within-group percentile ranks."""
+        valid_set = set(valid_factors)
+        factor_scores: Dict[str, Optional[float]] = {}
+        for _, report in self._group_reports.items():
+            if report.empty or 'factor_name' not in report.columns:
+                continue
+            metric_col = self._resolve_report_metric_col(report)
+            if metric_col is None:
+                continue
+
+            work = report[['factor_name', metric_col]].reset_index(drop=True)
+            raw_vals = pd.to_numeric(work[metric_col], errors='coerce').abs()
+            finite_mask = np.isfinite(raw_vals.to_numpy(dtype=float))
+            pct_ranks = pd.Series(np.nan, index=work.index, dtype=float)
+            if finite_mask.any():
+                pct_ranks.loc[finite_mask] = raw_vals.loc[finite_mask].rank(
+                    method='average', pct=True
+                )
+
+            for pos, fname in enumerate(work['factor_name'].tolist()):
+                if fname not in valid_set:
+                    continue
+                if finite_mask[pos]:
+                    rank_val = float(pct_ranks.iat[pos])
+                    prev = factor_scores.get(fname)
+                    if prev is None or rank_val > prev:
+                        factor_scores[fname] = rank_val
+                else:
+                    factor_scores.setdefault(fname, None)
+
+        finite_scores = [
+            score for score in factor_scores.values()
+            if score is not None and np.isfinite(score)
+        ]
+        fallback_score: Optional[float] = (
+            float(np.median(finite_scores)) if finite_scores else None
+        )
+        for fname in valid_factors:
+            if fname not in factor_scores:
+                factor_scores[fname] = fallback_score
+
+        def _priority_key(fname: str) -> Tuple[int, float, str]:
+            score = factor_scores.get(fname)
+            if score is not None and np.isfinite(score):
+                return (0, -float(score), fname)
+            return (1, 0.0, fname)
+
+        return sorted(valid_factors, key=_priority_key)
+
     def _filter_cross_group_correlation(
         self, 
         X: pd.DataFrame, 
@@ -572,64 +634,62 @@ class BarraGroupedPreSelector:
         threshold: float
     ) -> List[str]:
         """
-        跨组相关性过滤
-        
-        按各组报告中的指标值降序排列，然后贪婪筛选
+        Cross-group greedy correlation filter.
+
+        Normalizes finite within-group metrics into dimensionless percentile ranks
+        in (0, 1], places non-finite metrics strictly at the bottom with
+        lexicographical tie-breaking, drops degenerate zero-variance columns first,
+        and rejects undefined correlation pairs regardless of threshold.
         """
-        if not factors or len(factors) < 2:
-            return factors
+        if not factors:
+            return []
         
         try:
-            # 构建因子优先级 (从各组报告中汇总)
-            factor_scores = {}
-            for group_name, report in self._group_reports.items():
-                if report.empty:
+            valid_factors, dropped_degenerate = filter_informative_columns(X, factors)
+            if dropped_degenerate:
+                self.logger.warning(
+                    "Cross-group correlation filter dropped %d degenerate column(s): %s",
+                    len(dropped_degenerate),
+                    dropped_degenerate[:5],
+                )
+            if len(valid_factors) < 2:
+                return valid_factors
+
+            sorted_factors = self._rank_factors_across_groups(valid_factors)
+
+            sanitized = sanitize_abs_correlation(
+                X, sorted_factors, method='pearson', unknown_pair_value=1.0
+            )
+            if sanitized.undefined_pair_count > 0:
+                self.logger.warning(
+                    "Cross-group correlation filter detected %d non-finite pair(s) "
+                    "(undefined_pair_count=%d); rejecting undefined pairs",
+                    sanitized.undefined_pair_count,
+                    sanitized.undefined_pair_count,
+                )
+            corr_matrix = sanitized.matrix
+            undefined_set = {
+                pair
+                for left, right in sanitized.undefined_pairs
+                for pair in ((left, right), (right, left))
+            }
+
+            kept_indices: List[int] = []
+            for idx in range(len(sorted_factors)):
+                fname = sorted_factors[idx]
+                if any(
+                    (fname, sorted_factors[kept_idx]) in undefined_set
+                    or corr_matrix[idx, kept_idx] > threshold
+                    for kept_idx in kept_indices
+                ):
                     continue
-                
-                # 选择适当的指标列
-                if 'selection_probability' in report.columns:
-                    metric_col = 'selection_probability'
-                elif 'dcor_mean' in report.columns:
-                    metric_col = 'dcor_mean'
-                elif 'abs_ic' in report.columns:
-                    metric_col = 'abs_ic'
-                else:
-                    continue
-                
-                for _, row in report.iterrows():
-                    fname = row['factor_name']
-                    if fname in factors:
-                        # 使用绝对值
-                        factor_scores[fname] = abs(row[metric_col])
-            
-            # 未在报告中的因子给予中等分数
-            median_score = np.median(list(factor_scores.values())) if factor_scores else 0.05
-            for f in factors:
-                if f not in factor_scores:
-                    factor_scores[f] = median_score
-            
-            # 按分数降序排列
-            sorted_factors = sorted(factors, key=lambda f: factor_scores.get(f, 0), reverse=True)
-            
-            # 计算相关性矩阵
-            corr_matrix = X[sorted_factors].corr().abs()
-            
-            # 贪婪筛选
-            kept = []
-            for f in sorted_factors:
-                is_correlated = False
-                for kept_f in kept:
-                    if corr_matrix.loc[f, kept_f] > threshold:
-                        is_correlated = True
-                        break
-                
-                if not is_correlated:
-                    kept.append(f)
-            
+                kept_indices.append(idx)
+
+            kept = [sorted_factors[idx] for idx in kept_indices]
             dropped_count = len(sorted_factors) - len(kept)
             if dropped_count > 0:
                 self.logger.info(f"跨组相关性筛选剔除: {dropped_count} 个因子")
-            
+
             return kept
             
         except LabelIsolationError:
@@ -653,44 +713,57 @@ class BarraGroupedPreSelector:
         
         needed = min_count - len(current)
         current_set = set(current)
-        supplements = []
+        supplements: List[str] = []
+        informative_cols, _ = filter_informative_columns(X, list(X.columns))
+        informative_set = set(informative_cols)
+
         cross_cfg = self.cross_group_config or self.config.get('cross_group_settings', {}).get('final_correlation_filter', {})
-        corr = X.corr().abs() if cross_cfg.get('enabled', False) else None
-        
-        # 从各组报告中按指标值补充
-        for group_name, report in self._group_reports.items():
-            if report.empty or len(supplements) >= needed:
+        corr_enabled = bool(cross_cfg.get('enabled', False))
+        max_corr: Optional[float] = None
+        corr_matrix: Optional[np.ndarray] = None
+        undefined_set: set[Tuple[str, str]] = set()
+        col_to_idx: Dict[str, int] = {}
+        if corr_enabled:
+            raw_max_corr = cross_cfg.get('max_correlation', 0.7)
+            max_corr = float(0.7 if raw_max_corr is None else raw_max_corr)
+            corr_cols = list(dict.fromkeys([c for c in current if c in X.columns] + informative_cols))
+            sanitized = sanitize_abs_correlation(
+                X, corr_cols, method='pearson', unknown_pair_value=1.0
+            )
+            corr_matrix = sanitized.matrix
+            undefined_set = {
+                pair
+                for left, right in sanitized.undefined_pairs
+                for pair in ((left, right), (right, left))
+            }
+            col_to_idx = {col: idx for idx, col in enumerate(corr_cols)}
+
+        # Collect unselected informative candidates across all groups and rank globally via D2.
+        candidate_factors: List[str] = []
+        seen_candidates = set()
+        for _, report in self._group_reports.items():
+            if report.empty or 'factor_name' not in report.columns:
                 continue
-            
-            # 选择指标列
-            if 'selection_probability' in report.columns:
-                metric_col = 'selection_probability'
-            elif 'dcor_mean' in report.columns:
-                metric_col = 'dcor_mean'
-            elif 'abs_ic' in report.columns:
-                metric_col = 'abs_ic'
-            else:
+            if self._resolve_report_metric_col(report) is None:
                 continue
-            
-            # 获取未选中的因子并按指标排序
-            candidates = report[~report['factor_name'].isin(current_set)]
-            if candidates.empty:
+            for fname in report['factor_name'].tolist():
+                if fname in current_set or fname not in informative_set or fname in seen_candidates:
+                    continue
+                seen_candidates.add(fname)
+                candidate_factors.append(fname)
+
+        for fname in self._rank_factors_across_groups(candidate_factors):
+            if corr_matrix is not None and max_corr is not None and any(
+                (fname, kept) in undefined_set
+                or corr_matrix[col_to_idx[fname], col_to_idx[kept]] > max_corr
+                for kept in current + supplements
+                if kept in col_to_idx
+            ):
                 continue
-            
-            candidate_count = len(candidates) if corr is not None else needed - len(supplements)
-            top_candidates = candidates.nlargest(candidate_count, metric_col)['factor_name'].tolist()
-            
-            for f in top_candidates:
-                if f not in current_set:
-                    if corr is not None and any(
-                        corr.loc[f, kept] > cross_cfg.get('max_correlation', 0.7)
-                        for kept in current + supplements
-                    ):
-                        continue
-                    supplements.append(f)
-                    current_set.add(f)
-                    if len(supplements) >= needed:
-                        break
+            supplements.append(fname)
+            current_set.add(fname)
+            if len(supplements) >= needed:
+                break
         
         if supplements:
             self.logger.info(f"补充 {len(supplements)} 个因子: {supplements}")
