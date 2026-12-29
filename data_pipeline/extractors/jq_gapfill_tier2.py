@@ -1,0 +1,506 @@
+"""Tier 2 (`flow` schema) declarative specs, window planner, and standalone JoinQuant extractor."""
+from __future__ import annotations
+
+import argparse, hashlib, json, os
+from bisect import bisect_right
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+try:
+    from data_pipeline.extractors.jq_window_orchestrator import ChunkSpec, WindowConfig
+    from data_pipeline.loaders.cn_equity_gapfill_specs import DatasetTableSpec, register_table_spec
+except ImportError:  # Standalone remote execution inside JoinQuant Research without alphakiln installed.
+    ChunkSpec = WindowConfig = DatasetTableSpec = register_table_spec = None  # type: ignore[assignment]
+
+MONEY_FLOW_DATASET = "flow.equity_money_flow_1d"
+MARGIN_TRADING_DATASET = "flow.equity_margin_trading_1d"
+NORTHBOUND_DATASET = "flow.equity_northbound_holding_1d"
+BILLBOARD_DATASET = "flow.event_billboard_daily"
+
+NORTHBOUND_LINK_IDS: tuple[int, ...] = (310001, 310002)
+NORTHBOUND_QUARTERLY_CUTOFF = date(2024, 8, 17)
+NORTHBOUND_DISCLOSURE_OPEN_DAY_OFFSET = 5
+LINK_CALENDAR_OPEN_TYPE_IDS: frozenset[int] = frozenset({312001, 312004, 312005})
+LINK_CALENDAR_CLOSED_TYPE_IDS: frozenset[int] = frozenset({312002, 312003})
+DEFAULT_ORM_PAGE_SIZE = 5000
+DEFAULT_LINK_CALENDAR_LOOKAHEAD_DAYS = 45
+DEFAULT_REMOTE_EXTRACTOR, DEFAULT_SOURCE, DEFAULT_DATA_VERSION = "jq_gapfill_tier2.py", "joinquant", "v1"
+
+_RATE_LIMIT_KEYWORDS = ("rate limit", "ratelimit", "too many requests", "quota", "429", "频繁", "上限", "限流", "超限")
+_BISECT_ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError, LookupError, TimeoutError, ConnectionError)
+_SUSPECT_ROW_CAPS: frozenset[int] = frozenset({5000, 10000})
+_LINEAGE_COLS: tuple[tuple[str, str], ...] = (("source", "VARCHAR"), ("data_version", "VARCHAR"))
+_ARROW_TYPES: dict[str, pa.DataType] = {"VARCHAR": pa.string(), "DATE": pa.date32(), "INTEGER": pa.int32(), "DOUBLE": pa.float64()}
+
+
+@dataclass(frozen=True)
+class _TableDef:
+    dataset: str
+    table: str
+    task_prefix: str
+    earliest_date: date
+    stock_batch_size: int | None
+    columns: tuple[tuple[str, str], ...]
+    primary_key: tuple[str, ...]
+    sort_keys: tuple[str, ...]
+    pit_clock_column: str
+    not_null_columns: tuple[str, ...]
+
+
+def _dbl(*names: str) -> tuple[tuple[str, str], ...]:
+    return tuple((n, "DOUBLE") for n in names)
+
+
+_TABLE_DEFS: tuple[_TableDef, ...] = (
+    _TableDef(
+        MONEY_FLOW_DATASET, "equity_money_flow_1d", "ak_t2_mf_", date(2010, 1, 4), 500,
+        (("instrument_id", "VARCHAR"), ("trade_date", "DATE"),
+         *_dbl("change_pct", "net_amount_main", "net_pct_main", "net_amount_xl", "net_pct_xl",
+               "net_amount_l", "net_pct_l", "net_amount_m", "net_pct_m", "net_amount_s", "net_pct_s"),
+         *_LINEAGE_COLS),
+        ("instrument_id", "trade_date"), ("trade_date", "instrument_id"), "trade_date", ("source", "data_version"),
+    ),
+    _TableDef(
+        MARGIN_TRADING_DATASET, "equity_margin_trading_1d", "ak_t2_mtss_", date(2010, 3, 31), 1000,
+        (("instrument_id", "VARCHAR"), ("trade_date", "DATE"),
+         *_dbl("fin_value", "fin_buy_value", "fin_refund_value", "sec_value",
+               "sec_sell_value", "sec_refund_value", "fin_sec_value"),
+         *_LINEAGE_COLS),
+        ("instrument_id", "trade_date"), ("trade_date", "instrument_id"), "trade_date", ("source", "data_version"),
+    ),
+    _TableDef(
+        NORTHBOUND_DATASET, "equity_northbound_holding_1d", "ak_t2_nb_", date(2017, 3, 17), None,
+        (("instrument_id", "VARCHAR"), ("trade_date", "DATE"), ("pub_date", "DATE"),
+         ("pub_date_source", "VARCHAR"), ("link_id", "INTEGER"),
+         *_dbl("share_number", "share_ratio", "market_cap", "change_shares", "change_ratio"),
+         ("disclosure_freq", "VARCHAR"), *_LINEAGE_COLS),
+        ("instrument_id", "trade_date"), ("pub_date", "trade_date", "instrument_id"), "pub_date",
+        ("pub_date_source", "link_id", "disclosure_freq", "source", "data_version"),
+    ),
+    _TableDef(
+        BILLBOARD_DATASET, "event_billboard_daily", "ak_t2_bb_", date(2005, 1, 4), None,
+        (("trade_date", "DATE"), ("instrument_id", "VARCHAR"), ("abnormal_code", "VARCHAR"),
+         ("direction", "VARCHAR"), ("rank", "INTEGER"), ("sales_depart_name", "VARCHAR"), ("abnormal_name", "VARCHAR"),
+         *_dbl("buy_value", "buy_rate", "sell_value", "sell_rate", "total_value", "net_value", "amount"),
+         *_LINEAGE_COLS),
+        ("trade_date", "instrument_id", "abnormal_code", "direction", "rank", "sales_depart_name"),
+        ("trade_date", "instrument_id"), "trade_date", ("source", "data_version"),
+    ),
+)
+_TABLE_DEF_BY_DATASET: dict[str, _TableDef] = {d.dataset: d for d in _TABLE_DEFS}
+
+TIER2_TABLE_SPECS: tuple[Any, ...] = (
+    tuple(
+        DatasetTableSpec(d.dataset, "flow", d.table, d.columns, d.primary_key, d.sort_keys,
+                         pit_clock_column=d.pit_clock_column, not_null_columns=d.not_null_columns)
+        for d in _TABLE_DEFS
+    ) if DatasetTableSpec is not None else ()
+)
+
+
+def register_tier2_specs(*, overwrite: bool = False) -> tuple[Any, ...]:
+    """Register all 4 Tier 2 (`flow.*`) specs in the shared gapfill spec registry."""
+    if register_table_spec is None:
+        raise RuntimeError("cn_equity_gapfill_specs is unavailable in standalone remote mode")
+    return tuple(register_table_spec(spec, overwrite=overwrite) for spec in TIER2_TABLE_SPECS)
+
+
+def _parse_date(val: Any) -> date | None:
+    if val is None or val is pd.NA or val is pd.NaT or (isinstance(val, float) and pd.isna(val)):
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    try:
+        ts = pd.Timestamp(val)
+    except (ValueError, TypeError):
+        return None
+    return None if pd.isna(ts) else ts.date()
+
+
+def _clean_str(val: Any) -> str:
+    return "" if (val is None or pd.isna(val)) else str(val).strip()
+
+
+def _opt_float(val: Any) -> float | None:
+    return None if (val is None or pd.isna(val)) else float(val)
+
+
+def _quarantine(meta: dict[str, Any], reason: str) -> None:
+    meta["quarantined_rows"] += 1
+    meta["quarantine_reasons"][reason] = meta["quarantine_reasons"].get(reason, 0) + 1
+
+
+def _iter_quarters(start: date, end: date) -> list[tuple[str, date, date]]:
+    out: list[tuple[str, date, date]] = []
+    if start > end:
+        return out
+    y, q = start.year, (start.month - 1) // 3 + 1
+    while True:
+        q_start = date(y, (q - 1) * 3 + 1, 1)
+        ny, nq = (y + 1, 1) if q == 4 else (y, q + 1)
+        q_end = date(ny, (nq - 1) * 3 + 1, 1) - timedelta(days=1)
+        if max(start, q_start) <= min(end, q_end):
+            out.append((f"{y}Q{q}", max(start, q_start), min(end, q_end)))
+        if q_end >= end:
+            return out
+        y, q = ny, nq
+
+
+def build_tier2_window_configs(
+    *, work_dir: Path | str, start_date: date | str = date(2005, 1, 4), end_date: date | str = date(2026, 12, 14),
+    securities: Sequence[str] | None = None, datasets: Sequence[str] | None = None,
+    remote_extractor: str = DEFAULT_REMOTE_EXTRACTOR, rolling_notebook: str | None = None,
+    protected_remote_names: frozenset[str] = frozenset(), source: str = DEFAULT_SOURCE,
+    data_version: str = DEFAULT_DATA_VERSION, orm_page_size: int = DEFAULT_ORM_PAGE_SIZE,
+) -> dict[str, Any]:
+    """Build deterministic quarterly `WindowConfig` plans for Tier 2 (`flow.*`) datasets."""
+    if WindowConfig is None or ChunkSpec is None:
+        raise RuntimeError("jq_window_orchestrator is unavailable in standalone remote mode")
+    req_start, req_end = _parse_date(start_date), _parse_date(end_date)
+    if req_start is None or req_end is None or req_start > req_end or isinstance(orm_page_size, bool) or orm_page_size < 1:
+        raise ValueError(f"Invalid planner inputs: {start_date!r}..{end_date!r}, orm_page_size={orm_page_size!r}")
+    selected = tuple(datasets) if datasets is not None else tuple(_TABLE_DEF_BY_DATASET)
+    if unknown := [ds for ds in selected if ds not in _TABLE_DEF_BY_DATASET]:
+        raise ValueError(f"Unknown Tier 2 datasets: {unknown}")
+    norm_stocks = tuple(dict.fromkeys(str(s).strip() for s in securities if str(s).strip())) if securities is not None else None
+
+    plans: dict[str, Any] = {}
+    for ds in selected:
+        tdef = _TABLE_DEF_BY_DATASET[ds]
+        exp_cols = tuple(c for c, _ in tdef.columns)
+        chunks: list[Any] = []
+        for q_label, q_start, q_end in _iter_quarters(max(req_start, tdef.earliest_date), req_end):
+            base = {"dataset": ds, "start_date": q_start.isoformat(), "end_date": q_end.isoformat(),
+                    "output_prefix": tdef.task_prefix, "source": source, "data_version": data_version}
+            if tdef.stock_batch_size is not None and norm_stocks is not None:
+                for b_idx in range(0, len(norm_stocks), tdef.stock_batch_size):
+                    cid = f"{q_label}_b{b_idx // tdef.stock_batch_size:03d}"
+                    chunks.append(ChunkSpec(cid, {**base, "chunk_id": cid, "securities": list(norm_stocks[b_idx : b_idx + tdef.stock_batch_size])}, exp_cols))
+            else:
+                cfg = {**base, "chunk_id": q_label}
+                if tdef.stock_batch_size is not None:
+                    cfg["stock_batch_size"] = tdef.stock_batch_size
+                if ds == NORTHBOUND_DATASET:
+                    cfg.update({"page_size": int(orm_page_size), "link_calendar_lookahead_days": DEFAULT_LINK_CALENDAR_LOOKAHEAD_DAYS})
+                chunks.append(ChunkSpec(q_label, cfg, exp_cols))
+        plans[ds] = WindowConfig(
+            dataset=ds, task_prefix=tdef.task_prefix, remote_extractor=remote_extractor, work_dir=Path(work_dir),
+            chunks=tuple(chunks), rolling_notebook=rolling_notebook,
+            protected_remote_names=protected_remote_names, expected_columns=exp_cols,
+        )
+    return plans
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    return getattr(exc, "http_status", None) == 429 or any(k in str(exc).lower() for k in _RATE_LIMIT_KEYWORDS)
+
+
+def _bisect_fetch(
+    fetch_fn: Callable[[date, date, tuple[str, ...] | None], pd.DataFrame | None],
+    start: date, end: date, stocks: tuple[str, ...] | None, *, stats: dict[str, int],
+    suspect_row_caps: frozenset[int] = _SUSPECT_ROW_CAPS,
+) -> list[pd.DataFrame]:
+    """Call a JoinQuant function API and recursively bisect dates or stocks on error/cap anomaly."""
+    can_d, can_s = start < end, stocks is not None and len(stocks) > 1
+
+    def _split() -> list[pd.DataFrame]:
+        if can_d and (not can_s or (end - start).days >= len(stocks or ())):
+            mid = start + timedelta(days=(end - start).days // 2)
+            return _bisect_fetch(fetch_fn, start, mid, stocks, stats=stats, suspect_row_caps=suspect_row_caps) + _bisect_fetch(
+                fetch_fn, mid + timedelta(days=1), end, stocks, stats=stats, suspect_row_caps=suspect_row_caps)
+        assert stocks is not None
+        mid_i = len(stocks) // 2
+        return _bisect_fetch(fetch_fn, start, end, stocks[:mid_i], stats=stats, suspect_row_caps=suspect_row_caps) + _bisect_fetch(
+            fetch_fn, start, end, stocks[mid_i:], stats=stats, suspect_row_caps=suspect_row_caps)
+
+    stats["api_calls"] += 1
+    try:
+        df = fetch_fn(start, end, stocks)
+    except _BISECT_ERRORS as exc:
+        if _is_rate_limit_error(exc) or not (can_d or can_s):
+            raise
+        return _split()
+    if df is None or len(df) == 0:
+        return []
+    stats["api_raw_rows"] += int(len(df))
+    return _split() if (len(df) in suspect_row_caps and (can_d or can_s)) else [df]
+
+
+def paginate_orm_by_id(
+    jq_api: Any, table: Any, base_filters: Sequence[Any], *, page_size: int = DEFAULT_ORM_PAGE_SIZE, stats: dict[str, int] | None = None
+) -> pd.DataFrame:
+    """Losslessly paginate a JoinQuant ORM table using `id > last_id ORDER BY id ASC LIMIT page_size`."""
+    if isinstance(page_size, bool) or page_size < 1:
+        raise ValueError(f"page_size must be >= 1: {page_size!r}")
+    frames: list[pd.DataFrame] = []
+    last_id: int | None = None
+    seen_ids: set[int] = set()
+    while True:
+        filters = [*base_filters, *((table.id > last_id,) if last_id is not None else ())]
+        if stats is not None:
+            stats["api_calls"] += 1
+        page = jq_api.finance.run_query(jq_api.query(table).filter(*filters).order_by(table.id.asc()).limit(page_size))
+        if page is None or len(page) == 0:
+            break
+        if "id" not in page.columns:
+            raise ValueError("ORM pagination result missing required 'id' column")
+        if stats is not None:
+            stats["api_raw_rows"] += int(len(page))
+        ids = [int(v) for v in page["id"].tolist()]
+        if (last_id is not None and min(ids) <= last_id) or any(i in seen_ids for i in ids):
+            raise RuntimeError(f"Non-advancing or duplicate ORM cursor id (last_id={last_id})")
+        seen_ids.update(ids)
+        frames.append(page)
+        last_id = max(ids)
+        if len(page) < page_size:
+            break
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def _parse_open_link_days(calendar_df: pd.DataFrame) -> tuple[dict[int, list[date]], list[date] | None]:
+    """Extract sorted northbound open trading days per link_id (310001/310002), fail-closed on conflicts."""
+    if calendar_df is None or len(calendar_df) == 0:
+        return {}, None
+    has_link, has_open, has_tid, has_type = ("link_id" in calendar_df.columns, "is_open" in calendar_df.columns,
+                                             "type_id" in calendar_df.columns, "type" in calendar_df.columns)
+    day_col = "day" if "day" in calendar_df.columns else ("trade_date" if "trade_date" in calendar_df.columns else None)
+    if day_col is None:
+        raise ValueError("STK_EXCHANGE_LINK_CALENDAR missing 'day'/'trade_date' column")
+    state: dict[tuple[int | None, date], bool] = {}
+    for row in calendar_df.to_dict("records"):
+        link_key = None
+        if has_link:
+            if row.get("link_id") is None or pd.isna(row.get("link_id")) or (link_key := int(row["link_id"])) not in NORTHBOUND_LINK_IDS:
+                continue
+        if (d := _parse_date(row.get(day_col))) is None:
+            continue
+        if has_open:
+            is_open = False if (row.get("is_open") is None or pd.isna(row.get("is_open"))) else bool(row["is_open"])
+        elif has_tid:
+            tid = None if (row.get("type_id") is None or pd.isna(row.get("type_id"))) else int(row["type_id"])
+            is_open = tid in LINK_CALENDAR_OPEN_TYPE_IDS and tid not in LINK_CALENDAR_CLOSED_TYPE_IDS
+        elif has_type:
+            txt = _clean_str(row.get("type"))
+            is_open = any(t in txt for t in ("正常交易日", "上午休市", "下午休市")) and "全天休市" not in txt and "周末" not in txt
+        else:
+            is_open = True
+        if (key := (link_key, d)) in state and state[key] != is_open:
+            raise ValueError(f"Conflicting link calendar open status for {key}")
+        state[key] = is_open
+    if not has_link:
+        return {}, sorted(d for (_, d), opn in state.items() if opn)
+    by_link: dict[int, list[date]] = {lid: [] for lid in NORTHBOUND_LINK_IDS}
+    for (lid, d), opn in state.items():
+        if opn and lid in by_link:
+            by_link[lid].append(d)
+    return {lid: sorted(days) for lid, days in by_link.items()}, None
+
+
+def normalize_northbound_holdings(
+    raw_df: pd.DataFrame, calendar_df: pd.DataFrame | None, *, source: str = DEFAULT_SOURCE,
+    data_version: str = DEFAULT_DATA_VERSION, start_date: date | None = None, end_date: date | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Apply I1 northbound filter (310001/310002), 5th-open-day quarterly pub_date, and fail-closed quarantine."""
+    cols = [c for c, _ in _TABLE_DEF_BY_DATASET[NORTHBOUND_DATASET].columns]
+    meta: dict[str, Any] = {"quarantined_rows": 0, "quarantine_reasons": {}, "filtered_rows": 0}
+    if raw_df is None or len(raw_df) == 0:
+        return pd.DataFrame(columns=cols), meta
+    by_link, shared_days = _parse_open_link_days(calendar_df) if calendar_df is not None else ({}, None)
+    work = raw_df.sort_values("id", kind="mergesort") if "id" in raw_df.columns else raw_df
+    deduped: dict[tuple[str, date], dict[str, Any]] = {}
+    for row in work.to_dict("records"):
+        if row.get("link_id") is None or pd.isna(row.get("link_id")):
+            _quarantine(meta, "missing_link_id")
+            continue
+        if (link_id := int(row["link_id"])) not in NORTHBOUND_LINK_IDS:
+            meta["filtered_rows"] += 1
+            continue
+        inst = _clean_str(row.get("code") if "code" in row else row.get("instrument_id"))
+        td = _parse_date(row.get("day") if "day" in row else row.get("trade_date"))
+        if not inst or td is None:
+            _quarantine(meta, "missing_primary_key")
+            continue
+        if (start_date is not None and td < start_date) or (end_date is not None and td > end_date):
+            meta["filtered_rows"] += 1
+            continue
+        if td <= NORTHBOUND_QUARTERLY_CUTOFF:
+            pub_date, pub_source, freq = td, "daily_eod", "daily"
+        else:
+            open_days = shared_days if shared_days is not None else by_link.get(link_id, [])
+            if (target_idx := bisect_right(open_days, td) + NORTHBOUND_DISCLOSURE_OPEN_DAY_OFFSET - 1) >= len(open_days):
+                _quarantine(meta, "unverifiable_northbound_pub_date")
+                continue
+            pub_date, pub_source, freq = open_days[target_idx], "exchange_link_5th_open_day", "quarterly"
+        deduped[(inst, td)] = {
+            "instrument_id": inst, "trade_date": td, "pub_date": pub_date, "pub_date_source": pub_source,
+            "link_id": link_id, "disclosure_freq": freq, "source": source, "data_version": data_version,
+            **{k: _opt_float(row.get(k)) for k in ("share_number", "share_ratio", "market_cap", "change_shares", "change_ratio")},
+        }
+    return pd.DataFrame(sorted(deduped.values(), key=lambda r: (r["pub_date"], r["trade_date"], r["instrument_id"])), columns=cols), meta
+
+
+def _finalize_frame(
+    dataset: str, raw_frames: list[pd.DataFrame], *, start_date: date, end_date: date, source: str, data_version: str
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    tdef = _TABLE_DEF_BY_DATASET[dataset]
+    cols = [c for c, _ in tdef.columns]
+    meta: dict[str, Any] = {"quarantined_rows": 0, "quarantine_reasons": {}, "filtered_rows": 0}
+    if not raw_frames or (df := pd.concat(raw_frames, ignore_index=True)).empty:
+        return pd.DataFrame(columns=cols), meta
+    inst_col = next((c for c in ("sec_code", "code", "instrument_id") if c in df.columns), None)
+    date_col = next((c for c in ("date", "day", "trade_date") if c in df.columns), None)
+    if inst_col is None or date_col is None:
+        raise ValueError(f"{dataset} upstream frame missing code/date columns: {list(df.columns)}")
+    numeric_cols = [c for c, dt in tdef.columns if dt == "DOUBLE"]
+    sort_cols = list(dict.fromkeys((*tdef.sort_keys, *tdef.primary_key)))
+    deduped: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in df.to_dict("records"):
+        inst, td = _clean_str(row.get(inst_col)), _parse_date(row.get(date_col))
+        if not inst or td is None:
+            _quarantine(meta, "missing_primary_key")
+            continue
+        if td < start_date or td > end_date:
+            meta["filtered_rows"] += 1
+            continue
+        rec: dict[str, Any] = {"instrument_id": inst, "trade_date": td, "source": source, "data_version": data_version}
+        if dataset == BILLBOARD_DATASET:
+            raw_ab = row.get("abnormal_code")
+            ab_code = "" if (raw_ab is None or pd.isna(raw_ab)) else (str(int(raw_ab)) if (isinstance(raw_ab, float) and raw_ab.is_integer()) else str(raw_ab).strip())
+            direction, raw_rank = _clean_str(row.get("direction")).upper(), row.get("rank")
+            rank_val = (0 if direction == "ALL" else None) if (raw_rank is None or pd.isna(raw_rank)) else (None if (isinstance(raw_rank, float) and not raw_rank.is_integer()) else int(raw_rank))
+            if not ab_code or not direction or rank_val is None:
+                _quarantine(meta, "missing_billboard_pk")
+                continue
+            raw_dept, raw_abn = row.get("sales_depart_name"), row.get("abnormal_name")
+            rec.update({"abnormal_code": ab_code, "direction": direction, "rank": rank_val,
+                        "sales_depart_name": _clean_str(raw_dept),
+                        "abnormal_name": None if (raw_abn is None or pd.isna(raw_abn)) else str(raw_abn).strip()})
+        for col in numeric_cols:
+            rec[col] = _opt_float(row.get(col))
+        deduped[tuple(rec[k] for k in tdef.primary_key)] = rec
+    return pd.DataFrame(sorted(deduped.values(), key=lambda r: tuple(r[k] for k in sort_cols)), columns=cols), meta
+
+
+def extract_tier2_chunk(config: dict[str, Any], *, jq_api: Any | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Extract, normalize, and validate one Tier 2 chunk using an injected or live `jqdata` API."""
+    if jq_api is None:
+        import jqdata as jq_api  # type: ignore[no-redef]
+    dataset = str(config["dataset"])
+    if dataset not in _TABLE_DEF_BY_DATASET:
+        raise ValueError(f"Unsupported Tier 2 dataset: {dataset!r}")
+    start_d, end_d = _parse_date(config["start_date"]), _parse_date(config["end_date"])
+    if start_d is None or end_d is None or start_d > end_d:
+        raise ValueError(f"Invalid chunk date range: {config.get('start_date')!r}..{config.get('end_date')!r}")
+    source, data_version = str(config.get("source") or DEFAULT_SOURCE), str(config.get("data_version") or DEFAULT_DATA_VERSION)
+    stats: dict[str, int] = {"api_calls": 0, "api_raw_rows": 0}
+
+    if dataset == NORTHBOUND_DATASET:
+        raw_ps = config.get("page_size")
+        page_size = DEFAULT_ORM_PAGE_SIZE if raw_ps is None else raw_ps
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+            raise ValueError(f"Invalid page_size: {raw_ps!r}")
+        hold_tbl = jq_api.finance.STK_HK_HOLD_INFO
+        raw_df = paginate_orm_by_id(
+            jq_api, hold_tbl, (hold_tbl.day >= start_d.isoformat(), hold_tbl.day <= end_d.isoformat(), hold_tbl.link_id.in_(list(NORTHBOUND_LINK_IDS))),
+            page_size=page_size, stats=stats,
+        )
+        cal_df: pd.DataFrame | None = None
+        if end_d > NORTHBOUND_QUARTERLY_CUTOFF:
+            cal_tbl = jq_api.finance.STK_EXCHANGE_LINK_CALENDAR
+            raw_la = config.get("link_calendar_lookahead_days")
+            lookahead = DEFAULT_LINK_CALENDAR_LOOKAHEAD_DAYS if raw_la is None else raw_la
+            if isinstance(lookahead, bool) or not isinstance(lookahead, int) or lookahead < 0:
+                raise ValueError(f"Invalid link_calendar_lookahead_days: {raw_la!r}")
+            cal_start = max(start_d, NORTHBOUND_QUARTERLY_CUTOFF + timedelta(days=1))
+            cal_df = paginate_orm_by_id(
+                jq_api, cal_tbl, (cal_tbl.day >= cal_start.isoformat(), cal_tbl.day <= (end_d + timedelta(days=lookahead)).isoformat(), cal_tbl.link_id.in_(list(NORTHBOUND_LINK_IDS))),
+                page_size=page_size, stats=stats,
+            )
+        out_df, meta = normalize_northbound_holdings(raw_df, cal_df, source=source, data_version=data_version, start_date=start_d, end_date=end_d)
+        return out_df, {**stats, **meta}
+
+    if dataset == BILLBOARD_DATASET:
+        frames = _bisect_fetch(lambda s, e, _st: jq_api.get_billboard_list(None, start_date=s.isoformat(), end_date=e.isoformat()), start_d, end_d, None, stats=stats)
+        out_df, meta = _finalize_frame(dataset, frames, start_date=start_d, end_date=end_d, source=source, data_version=data_version)
+        return out_df, {**stats, **meta}
+
+    if (raw_secs := config.get("securities")) is not None:
+        sec_batches = [tuple(str(s).strip() for s in raw_secs if str(s).strip())]
+    else:
+        stats["api_calls"] += 1
+        sec_df = jq_api.get_all_securities(types=["stock"], date=None)
+        stats["api_raw_rows"] += 0 if sec_df is None else int(len(sec_df))
+        all_secs = () if (sec_df is None or len(sec_df) == 0) else tuple(sorted({
+            str(code).strip() for code, row in sec_df.iterrows()
+            if ((s := _parse_date(row.get("start_date"))) is None or s <= end_d) and ((e := _parse_date(row.get("end_date"))) is None or e >= start_d)
+        }))
+        raw_bs = config.get("stock_batch_size")
+        bsize = _TABLE_DEF_BY_DATASET[dataset].stock_batch_size if raw_bs is None else raw_bs
+        if isinstance(bsize, bool) or not isinstance(bsize, int) or bsize < 1:
+            raise ValueError(f"Invalid stock_batch_size: {raw_bs!r}")
+        sec_batches = [all_secs[i : i + bsize] for i in range(0, len(all_secs), bsize)]
+    api_fn = jq_api.get_money_flow if dataset == MONEY_FLOW_DATASET else jq_api.get_mtss
+    frames = [
+        f for batch in sec_batches if batch
+        for f in _bisect_fetch(lambda s, e, st: api_fn(list(st or ()), start_date=s.isoformat(), end_date=e.isoformat()), start_d, end_d, batch, stats=stats)
+    ]
+    out_df, meta = _finalize_frame(dataset, frames, start_date=start_d, end_date=end_d, source=source, data_version=data_version)
+    return out_df, {**stats, **meta}
+
+
+def run_remote_chunk(config_path: Path | str, *, output_dir: Path | str | None = None, jq_api: Any | None = None) -> dict[str, Any]:
+    """Execute one Tier 2 chunk config and atomically emit `<prefix><chunk_id>.parquet` + `.result.json`."""
+    cfg_file = Path(config_path)
+    cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Chunk config must be a JSON object: {cfg_file}")
+    config_sha = hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    chunk_id, dataset, prefix = str(cfg["chunk_id"]), str(cfg["dataset"]), str(cfg.get("output_prefix") or "")
+    out_root = Path(output_dir) if output_dir is not None else cfg_file.parent
+    pq_path, res_path = out_root / f"{prefix}{chunk_id}.parquet", out_root / f"{prefix}{chunk_id}.result.json"
+
+    df, meta = extract_tier2_chunk(cfg, jq_api=jq_api)
+    cols = _TABLE_DEF_BY_DATASET[dataset].columns
+    table = pa.Table.from_arrays(
+        [pa.array(df[c].tolist() if c in df.columns else [], type=_ARROW_TYPES[t], from_pandas=True) for c, t in cols],
+        schema=pa.schema([(c, _ARROW_TYPES[t]) for c, t in cols]),
+    )
+    pq_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pq = pq_path.with_name(f".{pq_path.name}.tmp")
+    pq.write_table(table, tmp_pq)
+    os.replace(tmp_pq, pq_path)
+    with pq_path.open("rb") as handle:
+        pq_sha = hashlib.file_digest(handle, "sha256").hexdigest()
+
+    sidecar = {
+        "chunk_id": chunk_id, "dataset": dataset, "config_sha256": config_sha, "sha256": pq_sha, "rows": int(table.num_rows),
+        "api_calls": int(meta["api_calls"]), "api_raw_rows": int(meta["api_raw_rows"]),
+        "quarantined_rows": int(meta["quarantined_rows"]), "quarantine_reasons": dict(meta["quarantine_reasons"]),
+        "filtered_rows": int(meta["filtered_rows"]),
+    }
+    tmp_res = res_path.with_name(f".{res_path.name}.tmp")
+    tmp_res.write_text(json.dumps(sidecar, sort_keys=True, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_res, res_path)
+    return sidecar
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Standalone Tier 2 (flow.*) JoinQuant chunk extractor.")
+    parser.add_argument("--config", required=True, type=Path, help="Path to chunk config JSON.")
+    parser.add_argument("--output-dir", type=Path, default=None, help="Output directory (defaults to config parent).")
+    args = parser.parse_args(argv)
+    print(json.dumps(run_remote_chunk(args.config, output_dir=args.output_dir), sort_keys=True, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
