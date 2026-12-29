@@ -47,7 +47,12 @@ FILL_KINDS: frozenset[str] = frozenset({
     "regular", "liquidation_close", "liquidation_open", "expiry_settlement",
 })
 CASHFLOW_KINDS: frozenset[str] = frozenset({
-    "funding", "dividend", "borrow_fee", "gas", "liquidation", "interest", "other",
+    "funding", "dividend", "borrow_fee", "gas", "liquidation", "insurance_fund", "interest", "other",
+})
+ISOLATED_LIQUIDATION_ACCOUNTING_V1 = "isolated_insurance_cap_v1"
+ISOLATED_INSURANCE_SHORTFALL_EPS: float = 1e-12
+LIQUIDATION_ACCOUNTING_MODES: frozenset[str] = frozenset({
+    ISOLATED_LIQUIDATION_ACCOUNTING_V1,
 })
 _TS_UTC = pa.timestamp("ns", tz="UTC")
 _REQ_SHAS = ("bundle_hash", "signal_file_sha256", "snapshot_manifest_sha256", "backend_config_sha256")
@@ -122,6 +127,7 @@ class ExecutionRecordMetadata:
     strategy_params_sha256: str | None = None
     periods_per_year: float | None = None
     calendar_id: str | None = None
+    liquidation_accounting: str | None = None
 
 
 @dataclass(frozen=True)
@@ -317,6 +323,15 @@ def _parse_metadata(raw: Any) -> ExecutionRecordMetadata:
     opt = {k: _check_sha256(raw.get(k), k, required=False) for k in _OPT_SHAS}
     ppy = _check_opt_pos_float(raw.get("periods_per_year"), "periods_per_year")
     cal_id = _check_str(raw["calendar_id"], "calendar_id") if raw.get("calendar_id") is not None else None
+    raw_liq_acct = raw.get("liquidation_accounting")
+    if raw_liq_acct is None:
+        liq_acct = None
+    else:
+        liq_acct = _check_str(raw_liq_acct, "liquidation_accounting")
+        if liq_acct not in LIQUIDATION_ACCOUNTING_MODES:
+            raise ExecutionRecordError(
+                f"liquidation_accounting: unsupported mode {liq_acct!r}; expected one of {sorted(LIQUIDATION_ACCOUNTING_MODES)}"
+            )
     try:
         backend_id = BackendId(raw.get("backend_id"))
     except ValueError as exc:
@@ -342,7 +357,7 @@ def _parse_metadata(raw: Any) -> ExecutionRecordMetadata:
         SCHEMA_VERSION, req["bundle_hash"] or "", req["signal_file_sha256"] or "",
         req["snapshot_manifest_sha256"] or "", backend_id, backend_version,
         req["backend_config_sha256"] or "", tables, opt["strategy_source_sha256"], opt["strategy_params_sha256"],
-        ppy, cal_id,
+        ppy, cal_id, liq_acct,
     )
 
 
@@ -394,6 +409,7 @@ def write_execution_record(
     backend_id: BackendId | str, backend_version: str, backend_config_sha256: str,
     strategy_source_sha256: str | None = None, strategy_params_sha256: str | None = None,
     periods_per_year: float | None = None, calendar_id: str | None = None,
+    liquidation_accounting: str | None = None,
 ) -> Path:
     """Validate and write an ``execution_record.v2`` directory (``record.json`` + 5 Parquet tables)."""
     cf_input = empty_cashflows_table() if cashflows is None else cashflows
@@ -416,6 +432,7 @@ def write_execution_record(
         ("strategy_params_sha256", strategy_params_sha256),
         ("periods_per_year", periods_per_year),
         ("calendar_id", calendar_id),
+        ("liquidation_accounting", liquidation_accounting),
     ):
         if v is not None:
             payload[k] = v

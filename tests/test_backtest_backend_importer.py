@@ -4223,3 +4223,125 @@ def test_delayed_mark_cannot_supply_trigger_or_fill(at, price):
     with pytest.raises(importer_mod._CheckFailed, match="(?i)liquidation"):
         check(close)
     check(dict(close, ts_ns=10, price=100.))
+
+
+def test_nere3597_c7_legacy_archived_record_backward_compat(tmp_path: Path) -> None:
+    """NERE-3597 C7 (I6): legacy execution_record.v2 without liquidation_accounting or insurance_fund still passes import."""
+    from test_backtest_backend_crypto_perp_native import _C, _S0, _S1, _mark_4h, _perp_rules, _replay, _signal, _ts
+    from tools.backtest_backends.crypto_perp_native.engine import CryptoPerpConfig
+
+    t = _ts(f"{_S1}T00:00:00Z")
+    marks = pd.DataFrame(_mark_4h(_C, [_S0, _S1], lambda *_: (100.0,) * 3))
+    marks.loc[marks["timestamp_utc"] == t, "mark_close"] = 90.0
+    marks = marks[["instrument_id", "timestamp_utc", "mark_close"]]
+    env, _, rec = _replay(
+        tmp_path / "src", [_signal(_S0, 20, 0.1)], marks=marks,
+        rules=_perp_rules(fill_kind="bar_close", fee_rate=0.0, settlement_hours=[8]),
+        cfg=CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated", liquidation_fee_rate=0.005),
+    )
+    legacy_cfs = [r for r in rec.cashflows.to_pylist() if r["kind"] != "insurance_fund"]
+    legacy_eq = rec.equity.to_pylist()
+    legacy_eq[-1] = {**legacy_eq[-1], "equity": 9895.50, "pnl": -104.50}
+    legacy_dir = write_execution_record(
+        tmp_path / "legacy", fills=rec.fills, daily_positions=rec.daily_positions,
+        equity=pa.Table.from_pylist(legacy_eq, schema=TABLE_SCHEMAS["equity"]),
+        costs=rec.costs, cashflows=pa.Table.from_pylist(legacy_cfs, schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA, liquidation_accounting=None,
+    )
+    loaded = read_execution_record(legacy_dir)
+    assert loaded.metadata.liquidation_accounting is None
+    res = import_execution_record(
+        legacy_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="bar_close", valuation_price_source="mark_price",
+            allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005, carry_model_kind="none",
+        ),
+    )
+    assert res.ok, res.error
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "missing_required",
+        "tampered_amount",
+        "forged_non_bankrupt",
+        "forged_cross",
+        "orphan_no_liq_fill",
+        "legacy_unbacked_ins",
+        "bar_close_non_isolated",
+    ],
+)
+def test_nere3597_c8_zero_trust_insurance_fund_tamper_rejection(tmp_path: Path, tamper: str) -> None:
+    """NERE-3597 C8 (I6): importer rejects missing, altered, unbacked, cross-mode, orphan, and bar_close insurance_fund."""
+    from test_backtest_backend_crypto_perp_native import _C, _S0, _S1, _bars_4h, _mark_4h, _perp_rules, _replay, _signal, _ts
+    from tools.backtest_backends.crypto_perp_native.engine import CryptoPerpConfig
+
+    if tamper == "bar_close_non_isolated":
+        from tools.backtest_backends._checks_ledger import _check_bar_close_liquidations
+        day = "2026-01-05"
+        ins_cf = {day: [dict(cashflow_id="cf-ins-1", ts_ns=30, session_date=day, instrument_id="A", venue=None, kind="insurance_fund", base_amount=10.0)]}
+        with pytest.raises(importer_mod._CheckFailed) as exc_info:
+            _check_bar_close_liquidations(
+                [], ins_cf, {}, expected_sessions=[day], initial_capital=100.0,
+                multipliers={"A": 1.0}, maintenance_margin_rates=None, equity_atol=1e-9, qty_eps=1e-9,
+            )
+        assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH
+        return
+
+    is_non_bankrupt = tamper in ("forged_non_bankrupt", "legacy_unbacked_ins")
+    is_cross = tamper == "forged_cross"
+    is_orphan = tamper == "orphan_no_liq_fill"
+    crash_px = 100.0 if is_orphan else (93.0 if is_non_bankrupt else 50.0)
+    init_cap = 100.0 if is_cross else 1000.0
+    tw = 10.0 if is_cross else 1.0
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (crash_px,) * 3 if h >= 4 else (100.0,) * 3))
+    env, _, rec = _replay(
+        tmp_path / f"src_{tamper}", [_signal(_S0, 0, tw)], days=(_S0,), bars=_bars_4h(_C, [_S0], 100.0), marks=marks,
+        rules=_perp_rules(fill_kind="bar_open", fee_rate=0.0),
+        cfg=CryptoPerpConfig(initial_capital=init_cap, margin_mode="cross" if is_cross else "isolated", liquidation_fee_rate=0.005),
+    )
+    cfs = rec.cashflows.to_pylist()
+    eq = rec.equity.to_pylist()
+    liq_acct = None if tamper in ("forged_cross", "legacy_unbacked_ins") else "isolated_insurance_cap_v1"
+    if tamper == "missing_required":
+        ins_amt = next(r["amount"] for r in cfs if r["kind"] == "insurance_fund")
+        cfs = [r for r in cfs if r["kind"] != "insurance_fund"]
+        eq[-1] = {**eq[-1], "equity": eq[-1]["equity"] - ins_amt, "pnl": eq[-1]["pnl"] - ins_amt}
+    elif tamper == "tampered_amount":
+        for r in cfs:
+            if r["kind"] == "insurance_fund":
+                r["amount"] += 1.0
+        eq[-1] = {**eq[-1], "equity": eq[-1]["equity"] + 1.0, "pnl": eq[-1]["pnl"] + 1.0}
+    else:
+        ins_ts = rec.fills.to_pylist()[-1]["timestamp_utc"] if not is_orphan else _ts(f"{_S0}T08:00:00Z")
+        cfs.append({
+            "cashflow_id": "cf-ins-forged", "timestamp_utc": ins_ts, "session_date": _S0,
+            "instrument_id": _C, "venue": "BINANCE", "kind": "insurance_fund",
+            "amount": 5.0, "currency": "USDT", "fx_rate_to_base": 1.0,
+        })
+        eq[-1] = {**eq[-1], "equity": eq[-1]["equity"] + 5.0, "pnl": eq[-1]["pnl"] + 5.0}
+    tampered_dir = write_execution_record(
+        tmp_path / f"bad_{tamper}", fills=rec.fills, daily_positions=rec.daily_positions,
+        equity=pa.Table.from_pylist(eq, schema=TABLE_SCHEMAS["equity"]),
+        costs=rec.costs, cashflows=pa.Table.from_pylist(cfs, schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA, liquidation_accounting=liq_acct,
+    )
+    res = import_execution_record(
+        tampered_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=init_cap, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="cross" if is_cross else "isolated",
+            margin_rates=None if is_cross else {_C: 0.1},
+            maintenance_margin_rates=None if is_orphan else {_C: 0.05},
+            liquidation_fee_rate=0.005,
+        ),
+    )
+    assert not res.ok and res.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value, (tamper, res.ok, res.failed_check_id, res.error)

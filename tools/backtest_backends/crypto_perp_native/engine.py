@@ -30,7 +30,10 @@ from tools.backtest_backends.snapshot import (
     SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2, SNAPSHOT_ROLE_PIT_EVENTS,
     _complete_bars, read_backtest_snapshot_manifest, resolve_backtest_snapshot_tables,
 )
-from utils.contracts.execution_record import BackendId, TABLE_SCHEMAS, write_execution_record
+from utils.contracts.execution_record import (
+    BackendId, ISOLATED_INSURANCE_SHORTFALL_EPS, ISOLATED_LIQUIDATION_ACCOUNTING_V1, TABLE_SCHEMAS,
+    write_execution_record,
+)
 from utils.contracts.execution_rules import ExecutionRuleSet, funding_settlement_hour_matches
 from utils.local_outputs import write_json
 from utils.session_calendar import calendar_annual_sessions
@@ -40,6 +43,7 @@ from utils.slots.contracts import (
 
 ENGINE_VERSION = "0.1.0"
 _QTY_EPS = Decimal("1e-12")
+_BANKRUPT_EPS = 1e-12
 _MARK_OHLC = frozenset({"open", "high", "low", "mark_open", "mark_high", "mark_low"})
 
 
@@ -574,9 +578,11 @@ class _CryptoPerpSimulation:
     ) -> tuple[str, float, float]:
         p, m, iso = self._pos[cid], self._meta[cid], self._cfg.margin_mode == "isolated"
         v, mult, old_q, new_q = m["venue"], m["mult"], p.qty, p.qty + delta
+        pre_iso_margin = p.iso_margin
         cq = Decimal("0") if (old_q == 0 or old_q * delta > 0) else min(abs(old_q), abs(delta))
+        realized = (1.0 if old_q > 0 else -1.0) * float(cq) * (px - p.avg_entry) * mult if cq > 0 else 0.0
         fv = (self._fee(cid, float(cq), px, True) if cq > 0 else 0.0) + (self._fee(cid, float(abs(delta) - cq), px, False) if abs(delta) > cq else 0.0)
-        self._wallet[v] += ((1.0 if old_q > 0 else -1.0) * float(cq) * (px - p.avg_entry) * mult if cq > 0 else 0.0) - fv
+        self._wallet[v] += realized - fv
         if new_q == 0:
             p.qty, p.avg_entry, p.iso_margin, p.opened_ns = Decimal("0"), 0.0, 0.0, -1
             p.exposure_ns, p.exposure_at_close = -1, False
@@ -613,6 +619,16 @@ class _CryptoPerpSimulation:
                 "session_date": s_str, "instrument_id": cid, "venue": v, "kind": "liquidation",
                 "amount": -lf, "currency": self._base_ccy, "fx_rate_to_base": 1.0,
             })
+            if iso:
+                shortfall = -math.fsum((pre_iso_margin, realized, -fv, -lf))
+                if shortfall > ISOLATED_INSURANCE_SHORTFALL_EPS:
+                    self._wallet[v] += shortfall
+                    self._cf_seq += 1
+                    self._cf_rows.append({
+                        "cashflow_id": f"cf-ins-{self._cf_seq:06d}", "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"),
+                        "session_date": s_str, "instrument_id": cid, "venue": v, "kind": "insurance_fund",
+                        "amount": shortfall, "currency": self._base_ccy, "fx_rate_to_base": 1.0,
+                    })
         return fid, fv, lf
 
     def _eval_open_margin(
@@ -963,6 +979,7 @@ class _CryptoPerpSimulation:
     def _run_liquidations(self, cur_s: str, ts_ns: int, active: set[str], f_cids: set[str], f_venues: set[str]) -> tuple[set[str], list[LiquidationEvent]]:
         liq_now, liq_evs = set(), []
         if self._cfg.margin_mode == "isolated":
+            liq_venues: set[str] = set()
             for cid in self._cids:
                 p, m = self._pos[cid], self._meta[cid]
                 if p.qty == 0 or (cid not in active and cid not in f_cids):
@@ -973,6 +990,10 @@ class _CryptoPerpSimulation:
                 adv, close = prices
                 if p.iso_margin + float(p.qty) * (adv - p.avg_entry) * m["mult"] < abs(float(p.qty)) * adv * m["mult"] * m["mmr"]:
                     self._liquidate_instrument(cid, close, cur_s, ts_ns, liq_now, liq_evs)
+                    liq_venues.add(m["venue"])
+            for v in sorted(liq_venues):
+                if self._wallet[v] <= _BANKRUPT_EPS and not any(self._pos[c].qty != 0 for c in self._cids if self._meta[c]["venue"] == v):
+                    self._bankrupted.add(v)
         else:
             for v in self._venues:
                 ov = [c for c in self._cids if self._meta[c]["venue"] == v and self._pos[c].qty != 0]
@@ -1024,7 +1045,9 @@ class _CryptoPerpSimulation:
             equity=_build_arrow_table(self._eq_rows, "equity"), costs=_build_arrow_table(self._cost_rows, "costs"),
             cashflows=_build_arrow_table(self._cf_rows, "cashflows"), backend_id=BackendId.CRYPTO_PERP_NATIVE,
             backend_version=ENGINE_VERSION, periods_per_year=float(calendar_annual_sessions(self._cal)),
-            calendar_id=self._cal.calendar_id, **self._record_meta,
+            calendar_id=self._cal.calendar_id,
+            liquidation_accounting=(ISOLATED_LIQUIDATION_ACCOUNTING_V1 if self._cfg.margin_mode == "isolated" else None),
+            **self._record_meta,
         )
         diag_path = Path(self._diagnostics_path) if self._diagnostics_path is not None else None
         if diag_path is not None:
