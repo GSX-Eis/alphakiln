@@ -143,6 +143,34 @@ def resolve_sw_version(trade_date: date | str | datetime) -> str:
     return "sw_2008" if td <= SW_2008_LAST_DATE else ("sw_2014" if td < SW_2021_FIRST_DATE else "sw_2021")
 
 
+def _extract_raw_codes(raw_df: pd.DataFrame) -> list[Any]:
+    if "instrument_id" in raw_df.columns:
+        return raw_df["instrument_id"].tolist()
+    if "code" in raw_df.columns:
+        return raw_df["code"].tolist()
+    return raw_df.index.tolist()
+
+
+def _retriable_st_errors() -> tuple[type[BaseException], ...]:
+    errors: list[type[BaseException]] = list(_RETRIABLE_API_ERRORS)
+    try:
+        import jqdata.exceptions as jq_exc  # type: ignore[import-not-found]
+    except ImportError:
+        jq_exc = None
+    if jq_exc is not None:
+        for name in ("ParamsError", "UserError", "JQDataError", "JQException"):
+            cls = getattr(jq_exc, name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException) and cls not in (Exception, BaseException):
+                errors.append(cls)
+    try:
+        from requests.exceptions import RequestException  # type: ignore[import-untyped]
+    except ImportError:
+        RequestException = None
+    if isinstance(RequestException, type) and issubclass(RequestException, BaseException):
+        errors.append(RequestException)
+    return tuple(dict.fromkeys(errors))
+
+
 def normalize_security_master(
     raw_df: pd.DataFrame, *, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION
 ) -> pd.DataFrame:
@@ -151,9 +179,7 @@ def normalize_security_master(
         raise ValueError("raw_df must be a pandas DataFrame")
     if raw_df.empty:
         return pd.DataFrame(columns=list(TIER1_COLUMNS["ref_security_master"]))
-    codes = raw_df["instrument_id"].tolist() if "instrument_id" in raw_df.columns else (
-        raw_df["code"].tolist() if "code" in raw_df.columns else raw_df.index.tolist()
-    )
+    codes = _extract_raw_codes(raw_df)
     disp_col = "display_name" if "display_name" in raw_df.columns else None
     short_col = next((c for c in ("short_name", "name") if c in raw_df.columns), None)
     list_col = next((c for c in ("list_date", "start_date") if c in raw_df.columns), None)
@@ -253,44 +279,54 @@ def _validate_and_normalize_st_frame(
 def extract_st_status(
     jq_api: Any, *, stocks: Sequence[str], start_date: date | str, end_date: date | str,
     trade_days: Sequence[date] | None = None, stock_lifecycles: Mapping[str, tuple[date, date | None]] | None = None,
-    min_bisect_days: int = DEFAULT_MIN_BISECT_DAYS, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
+    source_codes: Mapping[str, str] | None = None, min_bisect_days: int = DEFAULT_MIN_BISECT_DAYS,
+    source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
 ) -> tuple[pd.DataFrame, int, int]:
     """Fetch ``equity_st_status_1d`` via ``get_extras('is_st', ...)`` with fail-closed recursive date bisection."""
     start_d, end_d = _parse_required_date(start_date, field="start_date"), _parse_required_date(end_date, field="end_date")
     if start_d > end_d:
         raise ValueError(f"start_date {start_d} > end_date {end_d}")
+    if min_bisect_days < 1:
+        raise ValueError(f"min_bisect_days must be >= 1: {min_bisect_days!r}")
+    src_map = dict(source_codes) if source_codes is not None else {normalize_instrument_id(s): str(s).strip() for s in stocks}
     req_stocks = sorted({normalize_instrument_id(s) for s in stocks})
     if not req_stocks:
         raise ValueError("stocks must not be empty")
+    api_stocks = [src_map.get(s, s) for s in req_stocks]
     span_days = sorted(d for d in trade_days if start_d <= d <= end_d) if trade_days is not None else None
     if span_days is not None and not span_days:
         raise ValueError(f"No trading days in {start_d}..{end_d}")
+    retriable_errors = _retriable_st_errors()
     api_calls, api_raw_rows = 0, 0
 
     def _fetch(lo: date, hi: date, sub_days: list[date] | None) -> list[pd.DataFrame]:
         nonlocal api_calls, api_raw_rows
         api_calls += 1
         try:
-            raw_df = jq_api.get_extras("is_st", req_stocks, start_date=lo.isoformat(), end_date=hi.isoformat(), df=True)
+            raw_df = jq_api.get_extras("is_st", api_stocks, start_date=lo.isoformat(), end_date=hi.isoformat(), df=True)
             norm_df, raw_cells = _validate_and_normalize_st_frame(
                 raw_df, requested_stocks=req_stocks, start_date=lo, end_date=hi, expected_trade_days=sub_days,
                 stock_lifecycles=stock_lifecycles, source=source, data_version=data_version,
             )
             api_raw_rows += raw_cells
             return [norm_df]
-        except _RETRIABLE_API_ERRORS as exc:
-            if any(kw in str(exc).lower() for kw in _RATE_LIMIT_KEYWORDS) or hi <= lo or (hi - lo).days <= min_bisect_days:
+        except retriable_errors as exc:
+            if any(kw in str(exc).lower() for kw in _RATE_LIMIT_KEYWORDS) or hi <= lo:
                 raise
             mid = lo + timedelta(days=(hi - lo).days // 2)
             if sub_days is None:
-                return _fetch(lo, mid, None) + _fetch(mid + timedelta(days=1), hi, None)
-            if len(sub_days) < 2:
+                left_days, right_days = None, None
+            else:
+                if len(sub_days) < 2:
+                    raise
+                left_days, right_days = [d for d in sub_days if d <= mid], [d for d in sub_days if d > mid]
+                if not left_days or not right_days:
+                    split = len(sub_days) // 2
+                    left_days, right_days, mid = sub_days[:split], sub_days[split:], sub_days[split - 1]
+            right_lo = mid + timedelta(days=1)
+            if (mid - lo).days + 1 < min_bisect_days or (hi - right_lo).days + 1 < min_bisect_days:
                 raise
-            left_days, right_days = [d for d in sub_days if d <= mid], [d for d in sub_days if d > mid]
-            if not left_days or not right_days:
-                split = len(sub_days) // 2
-                left_days, right_days, mid = sub_days[:split], sub_days[split:], sub_days[split - 1]
-            return _fetch(lo, mid, left_days) + _fetch(mid + timedelta(days=1), hi, right_days)
+            return _fetch(lo, mid, left_days) + _fetch(right_lo, hi, right_days)
 
     parts = [p for p in _fetch(start_d, end_d, span_days) if not p.empty]
     out = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=list(TIER1_COLUMNS["equity_st_status_1d"]))
@@ -326,7 +362,7 @@ def normalize_industry_day(
 
 def extract_industry_membership(
     jq_api: Any, *, trade_days: Sequence[date], stock_lifecycles: Mapping[str, tuple[date, date | None]],
-    source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
+    source_codes: Mapping[str, str] | None = None, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
 ) -> tuple[pd.DataFrame, int, int]:
     """Fetch ``equity_industry_membership_1d`` day-by-day over active stocks for one quarter chunk."""
     days = sorted({_parse_required_date(d, field="trade_date") for d in trade_days})
@@ -338,7 +374,8 @@ def extract_industry_membership(
         if not active:
             continue
         api_calls += 1
-        raw_map = jq_api.get_industry(active, date=td.isoformat())
+        api_active = [source_codes.get(i, i) if source_codes else i for i in active]
+        raw_map = jq_api.get_industry(api_active, date=td.isoformat())
         if not isinstance(raw_map, Mapping) or not raw_map:
             raise ValueError(f"get_industry returned empty or invalid payload on {td}")
         api_raw_rows += len(raw_map)
@@ -397,18 +434,22 @@ def run_remote_chunk(config_path: str | Path, *, jq_api: Any | None = None, outp
         api_calls, api_raw_rows = 1, int(len(raw_days))
     else:
         start_d, end_d = _parse_required_date(cfg.get("start_date"), field="start_date"), _parse_required_date(cfg.get("end_date"), field="end_date")
-        master_df = normalize_security_master(api.get_all_securities(["stock"], date=None), source=source, data_version=data_version)
+        raw_sec = api.get_all_securities(["stock"], date=None)
+        master_df = normalize_security_master(raw_sec, source=source, data_version=data_version)
+        source_codes = {normalize_instrument_id(c): str(c).strip() for c in _extract_raw_codes(raw_sec)}
         active, lifecycles = active_stocks_in_range(master_df, start_d, end_d)
         chunk_days = [d for d in sorted({_parse_required_date(x, field="trade_day") for x in api.get_all_trade_days()}) if start_d <= d <= end_d]
         if dataset == "equity_st_status_1d":
             df, calls, api_raw_rows = extract_st_status(
                 api, stocks=active, start_date=start_d, end_date=end_d, trade_days=chunk_days,
-                stock_lifecycles=lifecycles, min_bisect_days=int(cfg.get("min_bisect_days", DEFAULT_MIN_BISECT_DAYS)),
+                stock_lifecycles=lifecycles, source_codes=source_codes,
+                min_bisect_days=int(cfg.get("min_bisect_days", DEFAULT_MIN_BISECT_DAYS)),
                 source=source, data_version=data_version,
             )
         else:
             df, calls, api_raw_rows = extract_industry_membership(
-                api, trade_days=chunk_days, stock_lifecycles=lifecycles, source=source, data_version=data_version,
+                api, trade_days=chunk_days, stock_lifecycles=lifecycles, source_codes=source_codes,
+                source=source, data_version=data_version,
             )
         api_calls = 2 + calls
     return _write_chunk_artifacts(

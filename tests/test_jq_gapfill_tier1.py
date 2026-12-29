@@ -457,3 +457,97 @@ def test_i1_prefix_invariance_and_multi_year_window_planning(tmp_path: Path) -> 
     df_trunc, _, _ = extract_st_status(_FakeJqApi(st_matrix=base_st), stocks=["000001.XSHE"], start_date=days[0], end_date=t1, trade_days=days[:2])
     df_shock, _, _ = extract_st_status(_FakeJqApi(st_matrix=shock_st), stocks=["000001.XSHE"], start_date=days[0], end_date=days[-1], trade_days=days)
     pd.testing.assert_frame_equal(df_trunc, df_shock.loc[df_shock["trade_date"] <= t1].reset_index(drop=True))
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P1-1 / P1-2 (Leader Option B) / P1-3 regression tests (NERE-3660)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("dataset", ["equity_st_status_1d", "equity_industry_membership_1d"])
+def test_bse_requests_use_source_code(tmp_path: Path, dataset: str) -> None:
+    """Gate 1 R1 P1-1: preserve raw .BJSE source code for upstream API calls and canonicalize to .XBEJ in output."""
+    raw_id, canonical_id = "920999.BJSE", "920999.XBEJ"
+    day = date(2025, 1, 3)
+
+    class Api:
+        def get_all_securities(self, types: list[str], date: Any = None) -> pd.DataFrame:
+            return pd.DataFrame({"start_date": ["2022-01-01"]}, index=[raw_id])
+
+        def get_all_trade_days(self) -> list[date]:
+            return [day]
+
+        def get_extras(self, field: str, stocks: list[str], **kwargs: Any) -> pd.DataFrame:
+            assert stocks == [raw_id]
+            return pd.DataFrame({raw_id: [True]}, index=[day])
+
+        def get_industry(self, stocks: list[str], *, date: str) -> dict[str, Any]:
+            assert stocks == [raw_id]
+            return {raw_id: {"sw_l1": {"industry_code": "101"}}}
+
+    cfg = tmp_path / "one.config.json"
+    cfg.write_text(json.dumps(dict(dataset=dataset, start_date=str(day), end_date=str(day))), encoding="utf-8")
+    assert run_remote_chunk(cfg, jq_api=Api())["row_count"] == 1
+    assert pq.read_table(tmp_path / "one.parquet")["instrument_id"].to_pylist() == [canonical_id]
+
+
+@pytest.mark.parametrize("error_kind", ["runtime_error", "timeout_error", "jqdata_params_error"])
+def test_st_bisects_specific_and_jqdata_api_errors(monkeypatch: pytest.MonkeyPatch, error_kind: str) -> None:
+    """Gate 1 R1 P1-2 (Leader Option B): bisect on concrete stdlib & jqdata.exceptions subclasses; stop on 429."""
+    import types
+
+    class FakeParamsError(Exception):
+        pass
+
+    jq_pkg = types.ModuleType("jqdata")
+    jq_exc_mod = types.ModuleType("jqdata.exceptions")
+    jq_exc_mod.ParamsError = FakeParamsError  # type: ignore[attr-defined]
+    jq_pkg.exceptions = jq_exc_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "jqdata", jq_pkg)
+    monkeypatch.setitem(sys.modules, "jqdata.exceptions", jq_exc_mod)
+
+    exc_cls = {"runtime_error": RuntimeError, "timeout_error": TimeoutError, "jqdata_params_error": FakeParamsError}[error_kind]
+    days = [date(2025, 1, 3), date(2025, 7, 3)]
+    stock = "000001.XSHE"
+
+    class Api:
+        def get_extras(self, field: str, stocks: list[str], *, start_date: str, end_date: str, df: bool) -> pd.DataFrame:
+            lo, hi = map(date.fromisoformat, (start_date, end_date))
+            if (hi - lo).days > 200:
+                raise exc_cls("upstream rejected the requested span")
+            return pd.DataFrame(True, index=[d for d in days if lo <= d <= hi], columns=stocks)
+
+    out, api_calls, _ = extract_st_status(
+        Api(), stocks=[stock], start_date="2025-01-01", end_date="2025-12-31", trade_days=days,
+    )
+    assert list(zip(out.trade_date, out.is_st, strict=True)) == [(d, True) for d in days]
+    assert api_calls == 3
+
+    # Rate-limit message on jqdata.exceptions subclass still aborts immediately without bisecting.
+    rl_calls = 0
+
+    class RateLimitApi:
+        def get_extras(self, field: str, stocks: list[str], *, start_date: str, end_date: str, df: bool) -> pd.DataFrame:
+            nonlocal rl_calls
+            rl_calls += 1
+            raise FakeParamsError("HTTP 429 rate limit exceeded")
+
+    with pytest.raises(FakeParamsError, match="429"):
+        extract_st_status(RateLimitApi(), stocks=[stock], start_date="2025-01-01", end_date="2025-12-31", trade_days=days)
+    assert rl_calls == 1
+
+
+def test_st_never_retries_below_one_month() -> None:
+    """Gate 1 R1 P1-3: validate candidate child spans before bisecting so no < 1 month request is ever issued."""
+    spans: list[int] = []
+
+    class Api:
+        def get_extras(self, field: str, stocks: list[str], *, start_date: str, end_date: str, df: bool) -> pd.DataFrame:
+            lo, hi = map(date.fromisoformat, (start_date, end_date))
+            spans.append((hi - lo).days + 1)
+            raise ValueError("upstream rejected the requested span")
+
+    with pytest.raises(ValueError, match="upstream rejected"):
+        extract_st_status(
+            Api(), stocks=["000001.XSHE"], start_date="2025-01-01", end_date="2025-02-14",
+            trade_days=[date(2025, 1, 3), date(2025, 2, 7)],
+        )
+    assert spans == [45]
