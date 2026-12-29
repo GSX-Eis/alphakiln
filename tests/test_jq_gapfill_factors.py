@@ -1,0 +1,515 @@
+"""Spec-First, boundary, and I1 invariant tests for 56-factor JQ gapfill extractor (NERE-3664)."""
+from __future__ import annotations
+
+from datetime import date, timedelta
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+import duckdb
+import numpy as np
+import pandas as pd
+import pytest
+
+from data_pipeline.extractors import jq_gapfill_factors as fac_mod
+from data_pipeline.extractors.jq_gapfill_factors import (
+    FACTOR_DATA_ALL_COLUMNS,
+    FACTOR_DATA_DATASET,
+    FACTOR_DATA_TABLE_SPEC,
+    HARD_MAX_CELLS,
+    JQ_FACTOR_COLUMNS_56,
+    FactorAxisIntegrityError,
+    fetch_factor_values_guarded,
+    plan_factor_data_chunks,
+    register_factor_data_spec,
+    run_remote_extraction,
+)
+from data_pipeline.extractors.jq_window_orchestrator import ChunkSpec, verify_local_chunk
+from data_pipeline.loaders import cn_equity_gapfill_specs as specs_mod
+from data_pipeline.loaders.cn_equity_gapfill_loader import ChunkInput, compute_file_sha256, load_chunks
+from data_pipeline.loaders.cn_equity_gapfill_specs import TIER1_TABLE_SPECS, get_table_spec
+
+ROOT = Path(__file__).resolve().parents[1]
+CONTRACT_DOC = ROOT / "docs" / "CN_EQUITY_20Y_GAPFILL_CONTRACT.md"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_spec_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep global spec registry isolated across tests."""
+    monkeypatch.setattr(specs_mod, "_REGISTRY", {spec.dataset: spec for spec in TIER1_TABLE_SPECS})
+
+
+def _make_trade_days(start: date, count: int) -> list[date]:
+    days: list[date] = []
+    cur = start
+    while len(days) < count:
+        if cur.weekday() < 5:
+            days.append(cur)
+        cur += timedelta(days=1)
+    return days
+
+
+def _make_stocks(n: int) -> list[str]:
+    return [f"{i:06d}.{'XSHE' if i % 2 else 'XSHG'}" for i in range(1, n + 1)]
+
+
+def _build_synthetic_panel(
+    stocks: list[str],
+    days: list[date],
+    *,
+    warmup_nan_factors: tuple[str, ...] = ("roic_ttm", "margin_stability"),
+    object_none_factors: tuple[str, ...] = (),
+    seed: int = 42,
+) -> dict[str, pd.DataFrame]:
+    """Build deterministic 56-factor panel matching JoinQuant get_factor_values shape."""
+    rng = np.random.default_rng(seed)
+    idx = pd.to_datetime(days)
+    panel: dict[str, pd.DataFrame] = {}
+    for f_idx, fname in enumerate(JQ_FACTOR_COLUMNS_56):
+        if fname in object_none_factors:
+            panel[fname] = pd.DataFrame(
+                [[None for _ in stocks] for _ in days], index=idx, columns=stocks, dtype=object
+            )
+            continue
+        if fname in warmup_nan_factors:
+            arr = np.full((len(days), len(stocks)), np.nan, dtype=np.float64)
+        else:
+            arr = rng.normal(loc=float(f_idx) * 0.1, scale=1.0, size=(len(days), len(stocks))).astype(np.float64)
+            if len(days) >= 2 and len(stocks) >= 3:
+                arr[(f_idx % len(days)), (f_idx % len(stocks))] = np.nan
+        panel[fname] = pd.DataFrame(arr, index=idx, columns=stocks)
+    return panel
+
+
+def _panel_to_reference_df(
+    panel: dict[str, pd.DataFrame],
+    stocks: list[str],
+    days: list[date],
+    *,
+    source: str = fac_mod.DEFAULT_SOURCE,
+    data_version: str = fac_mod.DEFAULT_DATA_VERSION,
+) -> pd.DataFrame:
+    sorted_days = sorted(days)
+    sorted_stocks = sorted(stocks)
+    data: dict[str, Any] = {
+        "instrument_id": np.tile(np.asarray(sorted_stocks, dtype=object), len(sorted_days)),
+        "trade_date": np.repeat(np.asarray(sorted_days, dtype=object), len(sorted_stocks)),
+    }
+    for fname in JQ_FACTOR_COLUMNS_56:
+        df = panel[fname].copy()
+        df.index = [ts.date() for ts in df.index]
+        sub = df.loc[sorted_days, sorted_stocks]
+        if any(not pd.api.types.is_numeric_dtype(dt) for dt in sub.dtypes):
+            sub = sub.apply(pd.to_numeric, errors="raise")
+        data[fname] = sub.to_numpy(dtype=np.float64, na_value=np.nan).reshape(-1)
+    data["source"] = source
+    data["data_version"] = data_version
+    return pd.DataFrame(data, columns=list(FACTOR_DATA_ALL_COLUMNS))
+
+
+def _slice_panel(
+    panel: dict[str, pd.DataFrame], securities: list[str], factors: list[str], start_date: str, end_date: str
+) -> dict[str, pd.DataFrame]:
+    s_ts, e_ts = pd.Timestamp(start_date), pd.Timestamp(end_date)
+    return {
+        fname: panel[fname].loc[(panel[fname].index >= s_ts) & (panel[fname].index <= e_ts), securities].copy()
+        for fname in factors
+    }
+
+
+def _parse_contract_56_factors() -> list[str]:
+    """Extract the 56 factor column names directly from Section 5.1 of the frozen contract doc."""
+    text = CONTRACT_DOC.read_text(encoding="utf-8")
+    m = re.search(r"### 5\.1 .*?\n(.*?)\n### 5\.2 ", text, flags=re.S)
+    assert m is not None, "Section 5.1 not found in contract doc"
+    indexed: dict[int, str] = {}
+    row_re = re.compile(r"^\|\s*(\d+)\s*\|\s*`([^`]+)`\s*\|[^|]*\|[^|]*\|[^|]*\|\s*(\d+)\s*\|\s*`([^`]+)`\s*\|")
+    for line in m.group(1).splitlines():
+        rm = row_re.match(line.strip())
+        if rm:
+            indexed[int(rm.group(1))] = rm.group(2)
+            indexed[int(rm.group(3))] = rm.group(4)
+    return [indexed[i] for i in sorted(indexed)]
+
+
+# ---------------------------------------------------------------------------
+# Spec-First #1: Exact 56-column freeze + DatasetTableSpec registration
+# ---------------------------------------------------------------------------
+def test_ce1_exact_56_columns_and_table_spec_registration() -> None:
+    contract_cols = _parse_contract_56_factors()
+    assert len(contract_cols) == 56
+    assert len(JQ_FACTOR_COLUMNS_56) == 56
+    assert len(set(JQ_FACTOR_COLUMNS_56)) == 56
+    assert list(JQ_FACTOR_COLUMNS_56) == contract_cols
+
+    # Verify excluded style_factor_exposure and 44 legacy derived/alias columns are absent.
+    excluded_style = {"size", "beta", "momentum", "residual_volatility", "non_linear_size", "book_to_price", "liquidity", "growth", "leverage"}
+    excluded_legacy_44 = {
+        "val_market_cap", "val_pb_ratio", "val_pcf_ratio", "val_pe_ratio", "val_ps_ratio", "val_turnover_ratio",
+        "balance_total_assets", "balance_total_current_assets", "balance_total_current_liability", "balance_total_liability",
+        "cashflow_net_invest_cash_flow", "cashflow_net_operate_cash_flow", "cashflow_cash_equivalent_increase",
+        "income_net_profit", "income_np_parent_company_owners", "income_operating_profit", "income_operating_revenue",
+        "income_total_profit", "income_net_profit_margin", "indicator_gross_profit_margin", "indicator_roa", "indicator_roe",
+        "valuation_total_assets", "valuation_roe", "valuation_cash_equivalent_increase",
+        "is_st", "is_new_stock", "code", "val_code.1", "valuation_code.1", "fin_code.1",
+    }
+    assert set(JQ_FACTOR_COLUMNS_56).isdisjoint(excluded_style)
+    assert set(JQ_FACTOR_COLUMNS_56).isdisjoint(excluded_legacy_44)
+
+    assert FACTOR_DATA_TABLE_SPEC is not None
+    assert FACTOR_DATA_TABLE_SPEC.dataset == FACTOR_DATA_DATASET == "alt.equity_jq_factor_data_1d"
+    assert FACTOR_DATA_TABLE_SPEC.qualified_name == "alt.equity_jq_factor_data_1d"
+    assert FACTOR_DATA_TABLE_SPEC.primary_key == ("instrument_id", "trade_date")
+    assert FACTOR_DATA_TABLE_SPEC.sort_keys == ("trade_date", "instrument_id")
+    assert FACTOR_DATA_TABLE_SPEC.effective_not_null_columns == ("instrument_id", "trade_date", "source", "data_version")
+    assert tuple(c for c, _ in FACTOR_DATA_TABLE_SPEC.columns) == FACTOR_DATA_ALL_COLUMNS
+    assert all(dtype == "DOUBLE" for col, dtype in FACTOR_DATA_TABLE_SPEC.columns if col in set(JQ_FACTOR_COLUMNS_56))
+
+    # Idempotent registration via register_factor_data_spec() without mutating core specs module.
+    spec1 = register_factor_data_spec()
+    spec2 = register_factor_data_spec()
+    assert spec1 == spec2 == FACTOR_DATA_TABLE_SPEC
+    assert get_table_spec("alt.equity_jq_factor_data_1d") == FACTOR_DATA_TABLE_SPEC
+
+    # Reject missing or extra factor columns fail-closed.
+    with pytest.raises(ValueError, match="JQ_FACTOR_COLUMNS_56"):
+        plan_factor_data_chunks([date(2025, 1, 2)], ["000001.XSHE"], factors=JQ_FACTOR_COLUMNS_56[:-1])
+    with pytest.raises(ValueError, match="JQ_FACTOR_COLUMNS_56"):
+        plan_factor_data_chunks([date(2025, 1, 2)], ["000001.XSHE"], factors=(*JQ_FACTOR_COLUMNS_56[:-1], "val_pe_ratio"))
+
+
+# ---------------------------------------------------------------------------
+# Spec-First #2: Hard 200,000-cell ceiling pre-split & recursive bisection
+# ---------------------------------------------------------------------------
+def test_ce2_hard_200k_cell_presplit_and_recursive_bisection() -> None:
+    # 23 trade days in Jan 2025-style synthetic month x 300 stocks x 56 factors = 386,400 cells (> 200,000).
+    days = _make_trade_days(date(2025, 1, 2), 23)
+    # Keep all 23 days inside one calendar month to verify 1-month chunking math.
+    jan_days = [date(2025, 1, d) for d in range(1, 24)]
+    stocks = _make_stocks(300)
+    panel = _build_synthetic_panel(stocks, jan_days)
+    expected_df = _panel_to_reference_df(panel, stocks, jan_days)
+
+    # Planner check: default 150 stocks/chunk and forced oversize stock_batch_size=300 both stay <= 200,000 cells.
+    planned_default = plan_factor_data_chunks(jan_days, {"2025-01": stocks})
+    assert len(planned_default) == 2
+    for chunk in planned_default:
+        assert isinstance(chunk, ChunkSpec)
+        assert len(chunk.config["stocks"]) == 150
+        assert len(chunk.config["stocks"]) * len(chunk.config["trade_days"]) * len(chunk.config["factors"]) == 193_200 <= HARD_MAX_CELLS
+
+    planned_clamped = plan_factor_data_chunks(jan_days, {"2025-01": stocks}, stock_batch_size=300)
+    assert len(planned_clamped) == 2
+    assert sum(len(c.config["stocks"]) for c in planned_clamped) == 300
+    assert all(len(c.config["stocks"]) * len(c.config["trade_days"]) * 56 <= HARD_MAX_CELLS for c in planned_clamped)
+
+    with pytest.raises(ValueError, match="max_cells"):
+        plan_factor_data_chunks(jan_days, stocks, max_cells=HARD_MAX_CELLS + 1)
+
+    # Direct guarded fetch on 300 x 23 x 56 = 386,400 cells where mock rejects > 100 stocks with oversize error.
+    call_cells: list[tuple[int, int, int]] = []
+
+    def _oversize_over_100(securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        s_d, e_d = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        n_days = sum(1 for d in jan_days if s_d <= d <= e_d)
+        cells = len(securities) * n_days * len(factors)
+        call_cells.append((len(securities), n_days, cells))
+        assert cells <= HARD_MAX_CELLS, f"Issued illegal >200k-cell call: {cells}"
+        if len(securities) > 100:
+            raise RuntimeError("请求的数据量过大")
+        sliced = _slice_panel(panel, securities, factors, start_date, end_date)
+        # Shuffle columns on one factor to confirm order-invariant alignment.
+        sliced["ACCA"] = sliced["ACCA"][list(reversed(securities))]
+        return sliced
+
+    res = fetch_factor_values_guarded(_oversize_over_100, stocks, jan_days)
+    assert all(cells <= HARD_MAX_CELLS for _, _, cells in call_cells)
+    assert res.max_cells_observed <= HARD_MAX_CELLS
+    assert res.bisections >= 2
+    assert res.api_raw_rows == len(stocks) * len(jan_days)
+    pd.testing.assert_frame_equal(res.dataframe, expected_df, check_exact=False, rtol=1e-12, atol=1e-12)
+    pd.testing.assert_frame_equal(res.dataframe.isna(), expected_df.isna())
+
+    # Also verify date bisection fallback when stock count <= min_stock_batch (50) and timeout occurs on > 6 days.
+    small_stocks = stocks[:40]
+    small_days = days[:10]
+    small_panel = _build_synthetic_panel(small_stocks, small_days, seed=7)
+    small_expected = _panel_to_reference_df(small_panel, small_stocks, small_days)
+
+    def _timeout_over_6_days(securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        s_d, e_d = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        n_days = sum(1 for d in small_days if s_d <= d <= e_d)
+        if n_days > 6:
+            raise TimeoutError("upstream read timed out")
+        return _slice_panel(small_panel, securities, factors, start_date, end_date)
+
+    res_days = fetch_factor_values_guarded(_timeout_over_6_days, small_stocks, small_days)
+    assert res_days.bisections == 1
+    assert res_days.api_calls == 3
+    pd.testing.assert_frame_equal(res_days.dataframe, small_expected, check_exact=False, rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Spec-First #3: Missing factor key / axis mismatch at min granularity -> Fail-Closed
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "defect_kind",
+    [
+        "missing_factor_key",
+        "extra_factor_key",
+        "extra_unknown_stock",
+        "missing_stock",
+        "duplicate_stock_col",
+        "missing_date",
+        "extra_date",
+        "bool_dtype",
+        "oversize_at_min_granularity",
+    ],
+)
+def test_ce3_min_granularity_axis_or_oversize_fail_closed_no_parquet(tmp_path: Path, defect_kind: str) -> None:
+    stocks = _make_stocks(50)  # Exactly MIN_STOCK_BATCH_SIZE (50)
+    days = [date(2025, 2, 5)]  # Exactly MIN_TRADE_DAYS (1)
+    panel = _build_synthetic_panel(stocks, days, seed=99)
+    cfg_path = tmp_path / "ak_fac_bad.config.json"
+    cfg_path.write_text(
+        json.dumps({"chunk_id": "bad", "stocks": stocks, "trade_days": ["2025-02-05"], "factors": list(JQ_FACTOR_COLUMNS_56)}),
+        encoding="utf-8",
+    )
+    calls = 0
+
+    def _broken_fetch(securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        nonlocal calls
+        calls += 1
+        if defect_kind == "oversize_at_min_granularity":
+            raise RuntimeError("请求的数据量过大")
+        out = _slice_panel(panel, securities, factors, start_date, end_date)
+        if defect_kind == "missing_factor_key":
+            out.pop("roic_ttm")
+        elif defect_kind == "extra_factor_key":
+            out["size"] = out["ACCA"].copy()
+        elif defect_kind == "extra_unknown_stock":
+            out["ACCA"]["999999.XSHG"] = 1.0
+        elif defect_kind == "missing_stock":
+            out["ACCA"] = out["ACCA"].drop(columns=[securities[0]])
+        elif defect_kind == "duplicate_stock_col":
+            df = out["ACCA"]
+            out["ACCA"] = pd.concat([df, df.iloc[:, :1]], axis=1)
+        elif defect_kind == "missing_date":
+            out["ACCA"] = out["ACCA"].iloc[:0]
+        elif defect_kind == "extra_date":
+            extra = out["ACCA"].copy()
+            extra.index = pd.to_datetime([date(2025, 2, 6)])
+            out["ACCA"] = pd.concat([out["ACCA"], extra])
+        elif defect_kind == "bool_dtype":
+            out["ACCA"] = out["ACCA"].notna()
+        return out
+
+    expected_exc = RuntimeError if defect_kind == "oversize_at_min_granularity" else FactorAxisIntegrityError
+    with pytest.raises(expected_exc):
+        run_remote_extraction(cfg_path, get_factor_values_fn=_broken_fetch)
+
+    assert calls == 1, f"{defect_kind}: must fail immediately at <=50x1 minimum granularity"
+    assert not (tmp_path / "ak_fac_bad.parquet").exists()
+    assert not (tmp_path / "ak_fac_bad.result.json").exists()
+    assert list(tmp_path.glob("*.tmp*")) == []
+
+
+# ---------------------------------------------------------------------------
+# Spec-First #4: Rate limit / 429 pass-through (zero bisection, api_calls == 1)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("err_msg", ["429 Too Many Requests", "rate limit exceeded", "quota exhausted", "触发调用频率限流"])
+def test_ce4_rate_limit_passthrough_without_bisection(tmp_path: Path, err_msg: str) -> None:
+    stocks = _make_stocks(120)  # Above MIN_STOCK_BATCH_SIZE so buggy code would try to bisect
+    days = _make_trade_days(date(2025, 3, 3), 5)
+    calls = 0
+
+    def _rate_limited(securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError(err_msg)
+
+    with pytest.raises(RuntimeError, match=re.escape(err_msg)):
+        fetch_factor_values_guarded(_rate_limited, stocks, days)
+    assert calls == 1
+
+    # Also verify non-bisectable errors do not trigger bisection.
+    calls = 0
+    def _bad_param(**_kw: Any) -> dict[str, pd.DataFrame]:
+        nonlocal calls
+        calls += 1
+        raise ValueError("unknown authentication failure")
+
+    with pytest.raises(ValueError, match="unknown authentication failure"):
+        fetch_factor_values_guarded(_bad_param, stocks, days)
+    assert calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Spec-First #5: Warmup NaN preserved as SQL NULL + alt schema idempotent load
+# ---------------------------------------------------------------------------
+def test_ce5_warmup_nan_preserved_as_null_and_alt_load_idempotent(tmp_path: Path) -> None:
+    stocks = ["600000.XSHG", "000001.XSHE", "000002.XSHE"]
+    days = [date(2007, 6, 4), date(2007, 6, 5)]
+    # Test both float64 all-NaN (roic_ttm) and object all-None (margin_stability).
+    panel = _build_synthetic_panel(
+        stocks, days, warmup_nan_factors=("roic_ttm",), object_none_factors=("margin_stability",), seed=123
+    )
+    chunk = plan_factor_data_chunks(days, {"2007-06": stocks})[0]
+    cfg_path = tmp_path / f"ak_fac_{chunk.chunk_id}.config.json"
+    cfg_path.write_bytes(chunk.canonical_config_bytes())
+
+    sidecar = run_remote_extraction(
+        cfg_path, get_factor_values_fn=lambda securities, factors, start_date, end_date: _slice_panel(panel, securities, factors, start_date, end_date)
+    )
+    pq_path = tmp_path / f"ak_fac_{chunk.chunk_id}.parquet"
+    res_path = tmp_path / f"ak_fac_{chunk.chunk_id}.result.json"
+    verify_local_chunk(pq_path, res_path, chunk, default_expected_columns=FACTOR_DATA_ALL_COLUMNS)
+    assert sidecar["rows"] == len(stocks) * len(days)
+
+    register_factor_data_spec()
+    chunk_in = ChunkInput(chunk.chunk_id, pq_path, compute_file_sha256(pq_path), expected_rows=sidecar["rows"])
+
+    with duckdb.connect(str(tmp_path / "gapfill_alt.duckdb")) as conn:
+        r1 = load_chunks(conn, FACTOR_DATA_DATASET, [chunk_in])
+        assert (r1.inserted_rows, r1.loaded_chunks, r1.skipped_chunks, r1.total_rows) == (6, 1, 0, 6)
+
+        r2 = load_chunks(conn, FACTOR_DATA_DATASET, [chunk_in])
+        assert (r2.inserted_rows, r2.loaded_chunks, r2.skipped_chunks, r2.total_rows) == (0, 0, 1, 6)
+
+        # Warmup columns MUST remain SQL NULL (never filled with 0.0).
+        null_stats = conn.execute(
+            "SELECT count(*), count(roic_ttm), count(margin_stability), "
+            "sum(CASE WHEN roic_ttm = 0 THEN 1 ELSE 0 END), sum(CASE WHEN margin_stability = 0 THEN 1 ELSE 0 END) "
+            "FROM alt.equity_jq_factor_data_1d"
+        ).fetchone()
+        assert null_stats == (6, 0, 0, 0, 0)
+
+        # Physical sort order matches Zone-Map key (trade_date, instrument_id).
+        keys = conn.execute("SELECT trade_date, instrument_id FROM alt.equity_jq_factor_data_1d").fetchall()
+        assert keys == sorted(keys)
+        assert conn.execute("SELECT dataset, chunk_id, row_count FROM meta.imported_chunks").fetchall() == [
+            (FACTOR_DATA_DATASET, chunk.chunk_id, 6)
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Spec-First #6: Standalone remote execution under isolated PYTHONPATH
+# ---------------------------------------------------------------------------
+def test_ce6_standalone_isolated_pythonpath_execution(tmp_path: Path) -> None:
+    isolated_dir = tmp_path / "isolated_remote"
+    isolated_dir.mkdir()
+    standalone_script = isolated_dir / "jq_gapfill_factors.py"
+    shutil.copy2(ROOT / "data_pipeline" / "extractors" / "jq_gapfill_factors.py", standalone_script)
+
+    # Stub jqfactor in the isolated directory (explicitly assert repo is NOT on sys.path).
+    (isolated_dir / "jqfactor.py").write_text(
+        "import importlib.util\n"
+        "import numpy as np\n"
+        "import pandas as pd\n"
+        "assert importlib.util.find_spec('data_pipeline') is None, 'repo must not be importable'\n"
+        "def get_factor_values(securities, factors, start_date=None, end_date=None):\n"
+        "    idx = pd.date_range(start_date, end_date, freq='B')\n"
+        "    out = {}\n"
+        "    for i, f in enumerate(factors):\n"
+        "        vals = np.full((len(idx), len(securities)), np.nan if f in ('roic_ttm', 'margin_stability') else float(i + 1), dtype=np.float64)\n"
+        "        out[f] = pd.DataFrame(vals, index=idx, columns=securities)\n"
+        "    return out\n",
+        encoding="utf-8",
+    )
+
+    days = _make_trade_days(date(2025, 4, 1), 3)
+    stocks = _make_stocks(4)
+    chunk = plan_factor_data_chunks(days, {"2025-04": stocks})[0]
+    cfg_path = isolated_dir / f"ak_fac_{chunk.chunk_id}.config.json"
+    cfg_path.write_bytes(chunk.canonical_config_bytes())
+
+    clean_env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(isolated_dir)}
+    proc = subprocess.run(
+        [sys.executable, str(standalone_script), "--config", str(cfg_path)],
+        cwd=str(isolated_dir),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Standalone execution failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+    parsed = json.loads(proc.stdout.strip())
+    assert parsed["chunk_id"] == chunk.chunk_id
+    assert parsed["rows"] == len(stocks) * len(days)
+
+    pq_path = isolated_dir / f"ak_fac_{chunk.chunk_id}.parquet"
+    res_path = isolated_dir / f"ak_fac_{chunk.chunk_id}.result.json"
+    sidecar, n_rows = verify_local_chunk(pq_path, res_path, chunk, default_expected_columns=FACTOR_DATA_ALL_COLUMNS)
+    assert n_rows == len(stocks) * len(days)
+    assert sidecar["dataset"] == FACTOR_DATA_DATASET
+
+
+# ---------------------------------------------------------------------------
+# I1 Prefix Invariance across truncation and future-period perturbation
+# ---------------------------------------------------------------------------
+def test_i1_prefix_invariance_across_truncation_and_future_perturbation() -> None:
+    stocks = _make_stocks(60)
+    days = _make_trade_days(date(2025, 5, 1), 10)
+    cutoff = days[4]
+    panel_base = _build_synthetic_panel(stocks, days, seed=2025)
+    panel_perturbed = {k: v.copy() for k, v in panel_base.items()}
+    future_mask = panel_base["ACCA"].index > pd.Timestamp(cutoff)
+    for fname in JQ_FACTOR_COLUMNS_56:
+        if fname not in ("roic_ttm", "margin_stability"):
+            panel_perturbed[fname].loc[future_mask] = 1e6
+
+    res_trunc = fetch_factor_values_guarded(
+        lambda securities, factors, start_date, end_date: _slice_panel(panel_base, securities, factors, start_date, end_date),
+        stocks, days[:5], max_cells=10_000,
+    )
+    res_full_perturbed = fetch_factor_values_guarded(
+        lambda securities, factors, start_date, end_date: _slice_panel(panel_perturbed, securities, factors, start_date, end_date),
+        stocks, days, max_cells=10_000,
+    )
+    prefix_from_perturbed = res_full_perturbed.dataframe.loc[
+        res_full_perturbed.dataframe["trade_date"] <= cutoff
+    ].reset_index(drop=True)
+    pd.testing.assert_frame_equal(res_trunc.dataframe, prefix_from_perturbed, check_exact=False, rtol=1e-12, atol=1e-12)
+    pd.testing.assert_frame_equal(res_trunc.dataframe.isna(), prefix_from_perturbed.isna())
+
+
+def test_axis_mismatch_recovers_above_min_granularity_and_empty_config_fails_closed(tmp_path: Path) -> None:
+    stocks = _make_stocks(80)
+    days = _make_trade_days(date(2025, 6, 2), 2)
+    panel = _build_synthetic_panel(stocks, days, seed=11)
+    expected = _panel_to_reference_df(panel, stocks, days)
+
+    def _corrupt_above_50(securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        out = _slice_panel(panel, securities, factors, start_date, end_date)
+        if len(securities) > 50:
+            out.pop("ACCA")
+        return out
+
+    res = fetch_factor_values_guarded(_corrupt_above_50, stocks, days)
+    assert res.bisections == 1
+    assert res.api_calls == 3
+    pd.testing.assert_frame_equal(res.dataframe, expected, check_exact=False, rtol=1e-12, atol=1e-12)
+
+    # Explicit empty stocks list in config must fail closed rather than silently falling back.
+    bad_cfg = tmp_path / "empty_stocks.config.json"
+    bad_cfg.write_text(json.dumps({"chunk_id": "empty", "start_date": "2025-06-02", "end_date": "2025-06-03", "stocks": [], "trade_days": ["2025-06-02"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="stocks"):
+        run_remote_extraction(bad_cfg, get_factor_values_fn=_corrupt_above_50, active_stocks_fn=lambda _s, _e: stocks)
+    with pytest.raises(TypeError, match="str/bytes"):
+        plan_factor_data_chunks([date(2025, 6, 2)], "000001.XSHE")
+    with pytest.raises(ValueError, match="empty"):
+        fac_mod.write_factor_chunk_artifacts(
+            pd.DataFrame(columns=list(FACTOR_DATA_ALL_COLUMNS)),
+            tmp_path / "empty.parquet",
+            tmp_path / "empty.result.json",
+            chunk_id="empty",
+            config_sha256="0" * 64,
+            api_calls=1,
+            api_raw_rows=0,
+        )
+
