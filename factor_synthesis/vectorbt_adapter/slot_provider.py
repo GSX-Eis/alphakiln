@@ -2345,11 +2345,66 @@ class SlotDataProvider:
         return self._compute_spread_z(frame, str(micro_idx), str(bench_idx), rf, cache_key, session_index=cal_sessions)
 
     @staticmethod
-    def _reindex_interior_sessions(obj: Any, sessions: Optional[pd.DatetimeIndex]) -> Any:
-        if sessions is None or len(sessions) == 0 or obj.empty:
+    def _reindex_interior_grid(
+        obj: Any,
+        grid: Optional[pd.DatetimeIndex],
+        *,
+        upper_bound: Optional[pd.Timestamp] = None,
+    ) -> Any:
+        if grid is None or len(grid) == 0 or obj.empty:
             return obj
-        in_range = sessions[(sessions >= obj.index.min()) & (sessions <= obj.index.max())]
+        hi = obj.index.max() if upper_bound is None else max(obj.index.max(), upper_bound)
+        in_range = grid[(grid >= obj.index.min()) & (grid <= hi)]
         return obj.reindex(in_range) if len(in_range) > 0 and obj.index.isin(in_range).all() else obj
+
+    def _calendar_bar_grid_index(
+        self,
+        slot: Any,
+        cal: Any,
+        index: pd.DatetimeIndex,
+    ) -> Optional[pd.DatetimeIndex]:
+        if self._freq_obj.kind == "session":
+            if self.is_daily_naive_index(index) and hasattr(cal, "sessions"):
+                return pd.DatetimeIndex(pd.to_datetime(cal.sessions())).normalize().unique().sort_values()
+            if index.tz is None:
+                return None
+            if hasattr(cal, "sessions") and index.equals(index.normalize()):
+                return pd.DatetimeIndex(pd.to_datetime(cal.sessions())).normalize().tz_localize("UTC").tz_convert(index.tz).unique().sort_values()
+        if not hasattr(cal, "bar_grid"):
+            return None
+        feed_view = getattr(getattr(slot, "bar_feed", None), "view", None)
+        start_day = end_day = None
+        if self._freq_obj.kind == "intraday" and hasattr(cal, "session_at"):
+            utc_bounds = [
+                ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                for ts in (pd.Timestamp(index.min()), pd.Timestamp(index.max()))
+            ]
+            try:
+                sess = [
+                    (cal.session_at(ts, feed_view, frequency=self._freq_obj.canonical) or cal.session_at(ts, feed_view))
+                    if feed_view is not None
+                    else (cal.session_at(ts, frequency=self._freq_obj.canonical) or cal.session_at(ts))
+                    for ts in utc_bounds
+                ]
+                start_day = sess[0].session_date if sess[0] is not None else getattr(cal, "start", None)
+                end_day = sess[1].session_date if sess[1] is not None else getattr(cal, "end", None)
+            except (ValueError, TypeError, NotImplementedError, LookupError):
+                start_day = end_day = None
+        try:
+            try:
+                cal_grid = call_bar_grid(cal, self._freq_obj.canonical, start_day, end_day, slot=slot, view=feed_view)
+            except TypeError:
+                cal_grid = cal.bar_grid(self._freq_obj.canonical)
+        except (ValueError, NotImplementedError, LookupError):
+            return None
+        if cal_grid is None or cal_grid.empty or "timestamp_utc" not in cal_grid.columns:
+            return None
+        grid = pd.DatetimeIndex(pd.to_datetime(cal_grid["timestamp_utc"], utc=True))
+        grid = grid.tz_convert(index.tz) if index.tz is not None else grid.tz_localize(None)
+        idx_unit = getattr(index, "unit", None)
+        if idx_unit is not None and getattr(grid, "unit", None) != idx_unit:
+            grid = grid.as_unit(idx_unit)
+        return grid.unique().sort_values()
 
     def _compute_spread_z(
         self,
@@ -2366,7 +2421,7 @@ class SlotDataProvider:
             return None
         wide = frame.pivot(index="date", columns="index_code", values="close").sort_index()
         wide.index = pd.to_datetime(wide.index)
-        wide = self._reindex_interior_sessions(wide, session_index)
+        wide = self._reindex_interior_grid(wide, session_index)
         if micro_idx not in wide.columns or bench_idx not in wide.columns:
             self._regime_z_cache = (cache_key, None)
             return None
@@ -2477,22 +2532,17 @@ class SlotDataProvider:
             # min_count=1 keeps real 0.0 turnover days as 0.0 and all-missing/all-paused days as NaN.
             money = traded_full.groupby(bar_idx).sum(min_count=1).sort_index()
             cal = getattr(slot, "calendar", None)
-            if cal is not None and self._freq_obj.kind == "session" and not money.empty:
-                if self.is_daily_naive_index(money.index) and hasattr(cal, "sessions"):
-                    cal_sessions = pd.DatetimeIndex(pd.to_datetime(cal.sessions())).normalize().unique().sort_values()
-                    money = self._reindex_interior_sessions(money, cal_sessions)
-                elif money.index.tz is not None:
-                    grid_utc = None
-                    if hasattr(cal, "sessions") and money.index.equals(money.index.normalize()):
-                        grid_utc = pd.DatetimeIndex(pd.to_datetime(cal.sessions())).normalize().tz_localize("UTC").unique().sort_values()
-                    elif hasattr(cal, "bar_grid"):
-                        try:
-                            cal_grid = cal.bar_grid("1d")
-                            if not cal_grid.empty:
-                                grid_utc = pd.DatetimeIndex(pd.to_datetime(cal_grid["timestamp_utc"], utc=True)).unique().sort_values()
-                        except (ValueError, NotImplementedError, LookupError):
-                            grid_utc = None
-                    money = self._reindex_interior_sessions(money, grid_utc)
+            if cal is not None and not money.empty:
+                cal_grid_idx = self._calendar_bar_grid_index(slot, cal, money.index)
+                upper_bound = None
+                if cal_grid_idx is not None and len(cal_grid_idx) > 0 and self._freq_obj.kind == "intraday":
+                    upper_bound = cal_grid_idx.max()
+                    if bounds is not None and len(bounds) == 2 and bounds[1] is not None:
+                        bound_hi = pd.Timestamp(bounds[1])
+                        bound_hi = bound_hi.tz_localize("UTC") if bound_hi.tzinfo is None else bound_hi.tz_convert("UTC")
+                        bound_hi = bound_hi.tz_convert(money.index.tz) if money.index.tz is not None else bound_hi.tz_localize(None)
+                        upper_bound = min(upper_bound, bound_hi)
+                money = self._reindex_interior_grid(money, cal_grid_idx, upper_bound=upper_bound)
             short_ma = money.rolling(short_window, min_periods=short_window).mean()
             long_ma = money.rolling(long_window, min_periods=long_window).mean()
             return short_ma.div(long_ma.where(long_ma > 0.0, np.nan)).replace([np.inf, -np.inf], np.nan)

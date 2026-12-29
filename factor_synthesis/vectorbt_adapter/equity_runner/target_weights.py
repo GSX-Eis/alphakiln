@@ -1688,6 +1688,9 @@ def _build_vbt_call_seq(
         or not (np.isinf(val_price) and val_price > 0)
     ):
         return None
+    n_dates, n_stocks = weights_arr.shape
+    if n_dates == 0 or n_stocks <= 1:
+        return np.zeros((n_dates, n_stocks), dtype=np.int64, order="F")
     call_seq = _compute_exact_vbt_call_seq_nb(
         weights_arr,
         exec_arr,
