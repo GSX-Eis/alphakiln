@@ -295,27 +295,25 @@ def _rolling_grouped_stat(a, codes, window, method):
 def _rolling_full_window_transform(a, codes, window, transform):
     w = _window(window)
     series = pd.to_numeric(pd.Series(a), errors="coerce").astype(float)
-    out = pd.Series(np.nan, index=series.index, dtype=float)
+    out_values = np.full(len(series), np.nan, dtype=float)
     if series.empty:
-        return out
+        return pd.Series(out_values, index=series.index, dtype=float)
 
-    for _, group in series.groupby(codes, sort=False):
-        values = group.to_numpy(dtype=float, copy=True)
-        if values.size < w:
+    all_values = series.to_numpy(dtype=float, copy=False)
+    for positions in series.groupby(codes, sort=False).indices.values():
+        pos = np.asarray(positions, dtype=np.intp)
+        if pos.size < w:
             continue
+        values = np.ascontiguousarray(all_values[pos], dtype=float)
         windows = np.lib.stride_tricks.as_strided(
             values,
             shape=(values.size - w + 1, w),
             strides=(values.strides[0], values.strides[0]),
         )
         valid = ~np.isnan(windows).any(axis=1)
-        rolling_values = np.full(windows.shape[0], np.nan, dtype=float)
         if valid.any():
-            rolling_values[valid] = np.asarray(transform(windows[valid]), dtype=float)
-        group_values = np.full(values.size, np.nan, dtype=float)
-        group_values[w - 1 :] = rolling_values
-        out.loc[group.index] = group_values
-    return out
+            out_values[pos[w - 1 :][valid]] = np.asarray(transform(windows[valid]), dtype=float)
+    return pd.Series(out_values, index=series.index, dtype=float)
 
 
 def delay(a, window, codes):
@@ -492,12 +490,73 @@ def ts_cv(a, window, codes):
     return ts_std(a, window, codes) / mean.abs()
 
 
+def _window_standardized_moments(windows, min_window):
+    w = windows.shape[1]
+    finite_rows = np.isfinite(windows).all(axis=1)
+    out = np.full(windows.shape[0], np.nan, dtype=float)
+    if not finite_rows.any() or w < min_window:
+        return out, None, None
+    win = windows[finite_rows]
+    w_min = win.min(axis=1)
+    w_max = win.max(axis=1)
+    max_abs = np.max(np.abs(win), axis=1)
+    u_max_abs, exp_w = np.frexp(np.where(max_abs > 0.0, max_abs, 1.0))
+    u = np.ldexp(win, -exp_w[:, None])
+    # Shift by window's first sample before centering to prevent large-offset cancellation.
+    shifted = u - u[:, :1]
+    diff = shifted - shifted.mean(axis=1, keepdims=True)
+    u_std = np.sqrt(np.sum(diff * diff, axis=1) / float(w - 1))
+    valid = (
+        (w_max > w_min)
+        & np.isfinite(u_std)
+        & (u_std > 0.0)
+        & (u_std > 1e-12 * u_max_abs)
+    )
+    if not valid.any():
+        return out, None, None
+    z = diff[valid] / u_std[valid, None]
+    valid_idx = np.flatnonzero(finite_rows)[valid]
+    return out, valid_idx, z
+
+
+def _window_skew(windows):
+    w = windows.shape[1]
+    out, valid_idx, z = _window_standardized_moments(windows, 3)
+    if valid_idx is None:
+        return out
+    scale = float(w) / float((w - 1) * (w - 2))
+    vals = scale * np.sum(z * z * z, axis=1)
+    out[valid_idx] = np.where(np.isfinite(vals), vals, np.nan)
+    return out
+
+
+def _window_kurt(windows):
+    w = windows.shape[1]
+    out, valid_idx, z = _window_standardized_moments(windows, 4)
+    if valid_idx is None:
+        return out
+    z2 = z * z
+    scale = float(w * (w + 1)) / float((w - 1) * (w - 2) * (w - 3))
+    correction = float(3 * (w - 1) * (w - 1)) / float((w - 2) * (w - 3))
+    vals = scale * np.sum(z2 * z2, axis=1) - correction
+    out[valid_idx] = np.where(np.isfinite(vals), vals, np.nan)
+    return out
+
+
 def ts_skew(a, window, codes):
-    return _rolling_grouped_stat(a, codes, window, "skew")
+    w = _window(window)
+    series, code_series = _series_for_codes(a, codes)
+    if w < 3 or series.empty:
+        return pd.Series(np.nan, index=series.index, dtype=float)
+    return _rolling_full_window_transform(series, code_series, w, _window_skew)
 
 
 def ts_kurt(a, window, codes):
-    return _rolling_unary(a, codes, window, lambda rolling: rolling.kurt())
+    w = _window(window)
+    series, code_series = _series_for_codes(a, codes)
+    if w < 4 or series.empty:
+        return pd.Series(np.nan, index=series.index, dtype=float)
+    return _rolling_full_window_transform(series, code_series, w, _window_kurt)
 
 
 def ts_autocorr(a, window, codes):

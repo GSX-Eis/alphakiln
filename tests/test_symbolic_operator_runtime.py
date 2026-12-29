@@ -1034,3 +1034,176 @@ def test_trend_compiled_replay_i5(tmp_path, legacy):
     assert cls.REQUIRED_HISTORY_WINDOW == 3
     factor = cls(None, "trend", "2024-01-02", "2024-01-09", ["A"], pit_enabled=False)
     np.testing.assert_allclose(factor.calculate_factor(raw)["A"], expected)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3573 (M1): ts_skew / ts_kurt independent centered per-window moments
+# (I1 prefix invariance, I4 NaN gap re-entry & index edge cases, I5 parity)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("op_name", ["ts_skew", "ts_kurt"])
+def test_nere3573_rolling_higher_moments_prefix_invariance_and_compiled_parity(op_name: str) -> None:
+    """NERE-3573 C1/C2 (I1/I5): future-row perturbations do not leak into history; compiled source matches runtime."""
+    from factor_mining.symbolic import _runtime_ops as ops
+
+    original = pd.Series(10.0 + np.random.default_rng(42).normal(0.0, 0.001, 40))
+    changed = original.copy()
+    changed.iloc[20:] += 990.0
+    codes = pd.Series("A", index=original.index)
+
+    source = runtime_source_for_operators({"ts_skew", "ts_kurt"})
+    assert "_window_standardized_moments" in source
+    assert "_rolling_full_window_transform" in source
+    generated: dict = {"np": np, "pd": pd}
+    exec(source, generated)
+
+    op = getattr(ops, op_name)
+    compiled_op = generated[op_name]
+    prefix = op(original.iloc[:20], 7, codes.iloc[:20])
+    orig_full = op(original, 7, codes)
+    changed_full = op(changed, 7, codes)
+
+    # C1 (I1): truncated prefix, full original prefix, and future-perturbed prefix match strictly.
+    np.testing.assert_allclose(prefix, orig_full.iloc[:20], atol=1e-12, rtol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(prefix, changed_full.iloc[:20], atol=1e-12, rtol=1e-12, equal_nan=True)
+    assert orig_full.iloc[6:20].notna().all()
+
+    # C2 (I5): compiled sandbox runtime matches _runtime_ops across full original & changed series.
+    np.testing.assert_allclose(orig_full, compiled_op(original, 7, codes), atol=1e-9, rtol=1e-7, equal_nan=True)
+    np.testing.assert_allclose(changed_full, compiled_op(changed, 7, codes), atol=1e-9, rtol=1e-7, equal_nan=True)
+
+
+@pytest.mark.parametrize("window", [3, 4, 7])
+def test_nere3573_rolling_higher_moments_match_scipy_oracle_and_large_offset(window: int) -> None:
+    """NERE-3573 C3: ts_skew/ts_kurt match unbiased Fisher definitions across skewed, heavy-tailed & 1e6-offset panels."""
+    from scipy import stats
+    from factor_mining.symbolic import _runtime_ops as ops
+
+    rng = np.random.default_rng(3573 + window)
+    n = 16
+    pos_skew = rng.exponential(scale=1.5, size=n)
+    neg_skew = -rng.exponential(scale=1.5, size=n)
+    heavy_tail = rng.standard_t(df=2.5, size=n)
+    large_offset = 1e6 + 0.01 * rng.normal(0.0, 1.0, size=n)
+
+    values = pd.Series(np.concatenate([pos_skew, neg_skew, heavy_tail, large_offset]), dtype=float)
+    codes = pd.Series(np.repeat(["POS", "NEG", "HEAVY", "OFFSET"], n))
+
+    actual_skew = ops.ts_skew(values, window, codes)
+    actual_kurt = ops.ts_kurt(values, window, codes)
+
+    expected_skew = np.full(len(values), np.nan, dtype=float)
+    expected_kurt = np.full(len(values), np.nan, dtype=float)
+    for g_idx, arr in enumerate((pos_skew, neg_skew, heavy_tail, large_offset)):
+        base = g_idx * n
+        for i in range(window - 1, n):
+            win = arr[i - window + 1 : i + 1]
+            shifted = win - win[0]
+            expected_skew[base + i] = float(stats.skew(shifted, bias=False))
+            if window >= 4:
+                expected_kurt[base + i] = float(stats.kurtosis(shifted, fisher=True, bias=False))
+
+    np.testing.assert_allclose(actual_skew.to_numpy(), expected_skew, atol=1e-10, rtol=1e-10, equal_nan=True)
+    np.testing.assert_allclose(actual_kurt.to_numpy(), expected_kurt, atol=1e-10, rtol=1e-10, equal_nan=True)
+    if window < 4:
+        assert actual_kurt.isna().all()
+
+
+@pytest.mark.parametrize(
+    ("op_name", "series_values", "window"),
+    [
+        ("ts_skew", [5.0] * 10, 4),
+        ("ts_kurt", [5.0] * 10, 4),
+        ("ts_skew", [0.0] * 10, 4),
+        ("ts_kurt", [0.0] * 10, 4),
+        ("ts_skew", [100.0, 100.0 + 1e-13, 100.0, 100.0 - 1e-13, 100.0 + 1e-13, 100.0], 4),
+        ("ts_kurt", [100.0, 100.0 + 1e-13, 100.0, 100.0 - 1e-13, 100.0 + 1e-13, 100.0], 4),
+        ("ts_skew", [0.1 + 0.2, 0.3, 0.3, 0.3, 0.3, 0.3], 4),
+        ("ts_kurt", [0.1 + 0.2, 0.3, 0.3, 0.3, 0.3, 0.3], 4),
+        ("ts_skew", [1.0, 2.0, 4.0, 8.0, 16.0], 2),
+        ("ts_kurt", [1.0, 2.0, 4.0, 8.0, 16.0], 3),
+    ],
+    ids=[
+        "skew_const", "kurt_const", "skew_zero", "kurt_zero",
+        "skew_near_const", "kurt_near_const", "skew_fp_noise", "kurt_fp_noise",
+        "skew_w2", "kurt_w3",
+    ],
+)
+def test_nere3573_rolling_higher_moments_degenerate_and_small_windows(
+    op_name: str, series_values: list[float], window: int
+) -> None:
+    """NERE-3573 C4: exact constant, near-constant fp-noise, and sub-minimum windows return all NaN."""
+    from factor_mining.symbolic import _runtime_ops as ops
+
+    s = pd.Series(series_values, dtype=float)
+    codes = pd.Series("A", index=s.index)
+    out = getattr(ops, op_name)(s, window, codes)
+    assert out.isna().all()
+    assert not np.isinf(out.to_numpy()).any()
+
+    # Scalar input returns all-NaN Series aligned to codes.index; +/-inf windows return NaN and recover.
+    scalar_out = getattr(ops, op_name)(7.0, max(window, 4), codes)
+    assert scalar_out.index.equals(codes.index) and scalar_out.isna().all()
+
+
+def test_nere3573_rolling_higher_moments_nan_reentry_and_index_edge_cases() -> None:
+    """NERE-3573 C5 (I4): NaN gaps require full mature window on re-entry; interleaved/reordered/non-unique indices stay isolated."""
+    from factor_mining.symbolic import _runtime_ops as ops
+
+    # 1. I4 NaN gap re-entry + multi-code isolation + inf window recovery
+    rng = np.random.default_rng(77)
+    a_vals = rng.exponential(1.0, size=14)
+    a_vals[5:7] = np.nan
+    b_vals = rng.exponential(1.0, size=14)
+    b_vals[3] = np.inf
+    s = pd.Series(np.concatenate([a_vals, b_vals]), dtype=float)
+    codes = pd.Series(["A"] * 14 + ["B"] * 14)
+
+    for op_name, w in (("ts_skew", 4), ("ts_kurt", 4)):
+        op = getattr(ops, op_name)
+        res = op(s, w, codes)
+        res_a = res.iloc[:14]
+        res_b = res.iloc[14:]
+        # A: warmup 0..2 NaN; 3..4 valid; gap at 5,6 poisons windows ending at 5,6,7,8,9 -> NaN; resumes at index 10.
+        assert res_a.iloc[:3].isna().all()
+        assert res_a.iloc[3:5].notna().all()
+        assert res_a.iloc[5:10].isna().all()
+        assert res_a.iloc[10:].notna().all()
+        # Changing pre-gap values in A cannot affect re-entry outputs at 10..13 or group B.
+        s_mod = s.copy()
+        s_mod.iloc[:5] += 1e5
+        res_mod = op(s_mod, w, codes)
+        np.testing.assert_allclose(res_mod.iloc[10:14], res_a.iloc[10:], atol=1e-12, rtol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(res_mod.iloc[14:], res_b, atol=1e-12, rtol=1e-12, equal_nan=True)
+        # B: inf at index 3 poisons windows ending at 3,4,5,6 -> NaN; recovers at index 7.
+        assert res_b.iloc[3:7].isna().all()
+        assert res_b.iloc[7:].notna().all()
+
+    # 2. Interleaved groups + reordered codes index + non-unique index labels
+    a_clean = np.array([1.0, 2.0, 4.0, 9.0, 15.0, 25.0])
+    b_clean = np.array([10.0, 9.0, 6.0, 5.0, 1.0, 0.5])
+    interleaved = np.empty(12, dtype=float)
+    interleaved[0::2] = a_clean
+    interleaved[1::2] = b_clean
+    base_codes = ["A", "B"] * 6
+
+    ref_skew = ops.ts_skew(pd.Series(interleaved), 4, pd.Series(base_codes))
+    ref_kurt = ops.ts_kurt(pd.Series(interleaved), 4, pd.Series(base_codes))
+
+    # Reordered codes Series index (label-aligned to data Series)
+    custom_idx = [100 + i * 10 for i in range(12)]
+    s_custom = pd.Series(interleaved, index=custom_idx)
+    c_reordered = pd.Series(base_codes[::-1], index=custom_idx[::-1])
+    np.testing.assert_allclose(ops.ts_skew(s_custom, 4, c_reordered), ref_skew, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(ops.ts_kurt(s_custom, 4, c_reordered), ref_kurt, atol=1e-12, equal_nan=True)
+
+    # Non-unique index labels (previously raised ValueError in _rolling_full_window_transform via out.loc[group.index])
+    dup_idx = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+    s_dup = pd.Series(interleaved, index=dup_idx)
+    c_dup = pd.Series(base_codes, index=dup_idx)
+    dup_skew = ops.ts_skew(s_dup, 4, c_dup)
+    dup_kurt = ops.ts_kurt(s_dup, 4, c_dup)
+    assert list(dup_skew.index) == dup_idx and list(dup_kurt.index) == dup_idx
+    np.testing.assert_allclose(dup_skew.to_numpy(), ref_skew.to_numpy(), atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(dup_kurt.to_numpy(), ref_kurt.to_numpy(), atol=1e-12, equal_nan=True)
