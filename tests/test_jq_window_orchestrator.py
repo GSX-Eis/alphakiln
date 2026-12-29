@@ -69,16 +69,19 @@ class FakeRemoteTransport:
         initial_files: dict[str, bytes] | None = None,
         run_hook: Callable[[FakeRemoteTransport, str, str, int], RemoteRunResult] | None = None,
         list_hook: Callable[[FakeRemoteTransport, int], list[str]] | None = None,
+        download_hook: Callable[[FakeRemoteTransport, str, Path, int], None] | None = None,
         delete_hook: Callable[[FakeRemoteTransport, str, int], None] | None = None,
     ) -> None:
         self.task_prefix = task_prefix
         self.files: dict[str, bytes] = dict(initial_files or {})
         self.run_hook = run_hook
         self.list_hook = list_hook
+        self.download_hook = download_hook
         self.delete_hook = delete_hook
         self.calls: list[tuple[str, Any]] = []
         self.list_calls = 0
         self.run_calls = 0
+        self.download_calls = 0
         self.delete_calls = 0
 
     def list_remote(self) -> list[str]:
@@ -106,7 +109,11 @@ class FakeRemoteTransport:
         return RemoteRunResult(ok=True, http_status=200, output=f"OK {chunk_id}")
 
     def download_file(self, remote_name: str, dest: Path) -> None:
+        self.download_calls += 1
         self.calls.append(("download", remote_name))
+        if self.download_hook is not None:
+            self.download_hook(self, remote_name, dest, self.download_calls)
+            return
         if remote_name not in self.files:
             raise TransportError(f"missing remote file: {remote_name}")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -711,3 +718,240 @@ def test_r1_p1_4_manifest_cannot_publish_empty_chunk(tmp_path: Path) -> None:
     transport = FakeRemoteTransport(run_hook=empty_result)
     rc = main(["run-window", "--manifest", str(manifest), "--work-dir", str(tmp_path)], transport=transport)
     assert rc != 0 and transport.delete_calls == 0
+
+
+@pytest.mark.parametrize("with_config", [False, True], ids=["without_config", "with_config"])
+def test_nere3667_ce1_existing_valid_remote_pair_recovers_without_upload_or_run(
+    tmp_path: Path, with_config: bool
+) -> None:
+    """NERE-3667 #1: valid paired remote artifacts recover via download+verify+publish before deleting exact existing subset."""
+    extractor = "ak_st_extract.py"
+    cfg = _make_config(tmp_path, ("c1", "c2"), remote_extractor=extractor)
+    pq1, res1 = _valid_chunk_artifacts(cfg.chunks[0], api_calls=5, api_raw_rows=250)
+    initial: dict[str, bytes] = {
+        extractor: b"# extractor",
+        "ak_st_c1.parquet": pq1,
+        "ak_st_c1.result.json": res1,
+    }
+    expected_cleaned = ["ak_st_c1.parquet", "ak_st_c1.result.json"]
+    if with_config:
+        initial["ak_st_c1.config.json"] = cfg.chunks[0].canonical_config_bytes()
+        expected_cleaned.append("ak_st_c1.config.json")
+
+    checked_before_delete: list[str] = []
+
+    def _assert_published_before_delete(_tr: FakeRemoteTransport, remote_name: str, _count: int) -> None:
+        if remote_name in expected_cleaned:
+            pq_path, res_path = cfg.local_paths_for("c1")
+            assert pq_path.read_bytes() == pq1
+            assert res_path.read_bytes() == res1
+            checked_before_delete.append(remote_name)
+
+    transport = FakeRemoteTransport(initial_files=initial, delete_hook=_assert_published_before_delete)
+    res = run_window(cfg, transport)
+
+    assert res.ok is True
+    assert checked_before_delete == expected_cleaned
+    assert res.completed_chunks == ["c1", "c2"]
+    assert res.remote_residuals == []
+    assert transport.files == {}
+    c1_ops = transport.ops_for_chunk("c1")
+    assert not any(op in ("upload", "run") for op, _ in c1_ops)
+    dl_idx = [i for i, (op, _) in enumerate(c1_ops) if op == "download"]
+    del_idx = [i for i, (op, _) in enumerate(c1_ops) if op == "delete"]
+    assert len(dl_idx) == 2 and len(del_idx) == len(expected_cleaned)
+    assert max(dl_idx) < min(del_idx)
+    assert [target for op, target in c1_ops if op == "delete"] == expected_cleaned
+    assert [op for op, _ in transport.ops_for_chunk("c2")].count("run") == 1
+    p1_pq, p1_res = cfg.local_paths_for("c1")
+    assert p1_pq.read_bytes() == pq1 and p1_res.read_bytes() == res1
+    events = _read_audit(cfg.resolved_audit_log)
+    rec_ev = next(e for e in events if e["event"] == "chunk_resume_recovered" and e["chunk_id"] == "c1")
+    assert rec_ev["rows"] == 1
+    assert rec_ev["api_calls"] == 5
+    assert rec_ev["api_raw_rows"] == 250
+    assert rec_ev["cleaned_remote_files"] == expected_cleaned
+    assert events[-1]["event"] == "window_complete"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "overrides", "expected_reason"),
+    [
+        ("sha256_mismatch", {"sha256": "0" * 64}, "parquet_sha256_mismatch"),
+        ("config_sha256_mismatch", {"config_sha256": "f" * 64}, "config_sha256_mismatch"),
+    ],
+)
+def test_nere3667_ce2_corrupt_or_mismatched_remote_pair_fails_closed_with_zero_deletes(
+    tmp_path: Path, case_id: str, overrides: dict[str, Any], expected_reason: str
+) -> None:
+    """NERE-3667 #2: corrupt/mismatched paired remote artifacts -> 0 upload, 0 run, 0 delete, remote preserved."""
+    cfg = _make_config(tmp_path / case_id, ("c1", "c2"))
+    pq1, res1 = _valid_chunk_artifacts(cfg.chunks[0], sidecar_overrides=overrides)
+    initial = {
+        "ak_st_c1.parquet": pq1,
+        "ak_st_c1.result.json": res1,
+    }
+    transport = FakeRemoteTransport(initial_files=initial)
+    res = run_window(cfg, transport)
+
+    assert res.ok is False
+    assert res.stop_reason == f"resume_validation_failed:{expected_reason}"
+    assert not any(op in ("upload", "run", "delete") for op, _ in transport.calls)
+    assert transport.files == initial
+    assert not cfg.dataset_dir.exists() or list(cfg.dataset_dir.iterdir()) == []
+    assert not cfg.staging_chunk_dir("c1").exists()
+    assert transport.ops_for_chunk("c2") == []
+    events = _read_audit(cfg.resolved_audit_log)
+    fail_ev = next(e for e in events if e["event"] == "chunk_failed" and e["chunk_id"] == "c1")
+    assert fail_ev["status"] == "resume_validation_failed"
+    assert fail_ev["remaining_remote_files"] == ["ak_st_c1.parquet", "ak_st_c1.result.json"]
+    assert events[-1]["event"] == "window_aborted"
+    assert events[-1]["stop_reason"] == f"resume_validation_failed:{expected_reason}"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "present_name"),
+    [
+        ("parquet_only", "ak_st_c1.parquet"),
+        ("result_only", "ak_st_c1.result.json"),
+    ],
+)
+def test_nere3667_ce3_partial_remote_artifact_fails_closed_with_zero_ops(
+    tmp_path: Path, case_id: str, present_name: str
+) -> None:
+    """NERE-3667 #3: half-pair remote artifact -> 0 upload, 0 run, 0 download, 0 delete, immediate fail-closed."""
+    cfg = _make_config(tmp_path / case_id, ("c1", "c2"))
+    pq1, res1 = _valid_chunk_artifacts(cfg.chunks[0])
+    payload = pq1 if present_name.endswith(".parquet") else res1
+    initial = {present_name: payload}
+    transport = FakeRemoteTransport(initial_files=initial)
+    res = run_window(cfg, transport)
+
+    assert res.ok is False
+    assert res.stop_reason == "resume_partial_remote_artifacts"
+    assert not any(op in ("upload", "run", "download", "delete") for op, _ in transport.calls)
+    assert transport.files == initial
+    assert not cfg.dataset_dir.exists() or list(cfg.dataset_dir.iterdir()) == []
+    events = _read_audit(cfg.resolved_audit_log)
+    fail_ev = next(e for e in events if e["event"] == "chunk_failed" and e["chunk_id"] == "c1")
+    assert fail_ev["status"] == "resume_partial_remote_artifacts"
+    assert fail_ev["remaining_remote_files"] == [present_name]
+    assert events[-1]["event"] == "window_aborted"
+    assert events[-1]["stop_reason"] == "resume_partial_remote_artifacts"
+
+
+def test_nere3667_ce4_retry_self_heals_when_first_attempt_wrote_valid_pair_before_timeout(
+    tmp_path: Path,
+) -> None:
+    """NERE-3667 #4: attempt 1 writes valid pair then returns HTTP 503 -> attempt 2 recovers with 0 repeat run."""
+    cfg = _make_config(tmp_path, ("c1", "c2"), max_consecutive_failures=2)
+
+    def _write_then_503(tr: FakeRemoteTransport, _ext: str, remote_cfg: str, _n: int) -> RemoteRunResult:
+        cid = remote_cfg.removeprefix(cfg.task_prefix).removesuffix(".config.json")
+        chunk = next(c for c in cfg.chunks if c.chunk_id == cid)
+        pq_b, res_b = _valid_chunk_artifacts(chunk)
+        tr.files[f"{cfg.task_prefix}{cid}.parquet"] = pq_b
+        tr.files[f"{cfg.task_prefix}{cid}.result.json"] = res_b
+        if cid == "c1":
+            return RemoteRunResult(ok=False, http_status=503, error="gateway timeout after write")
+        return RemoteRunResult(ok=True, http_status=200)
+
+    transport = FakeRemoteTransport(run_hook=_write_then_503)
+    res = run_window(cfg, transport)
+
+    assert res.ok is True
+    assert res.completed_chunks == ["c1", "c2"]
+    assert transport.files == {}
+    c1_ops = transport.ops_for_chunk("c1")
+    assert [op for op, _ in c1_ops].count("upload") == 1
+    assert [op for op, _ in c1_ops].count("run") == 1
+    assert [op for op, _ in c1_ops].count("delete") == 3
+    events = _read_audit(cfg.resolved_audit_log)
+    assert any(e["event"] == "chunk_resume_recovered" and e["chunk_id"] == "c1" and e["attempt"] == 2 for e in events)
+    assert events[-1]["event"] == "window_complete"
+
+
+def test_nere3667_ce5_config_only_remote_leftover_runs_normal_extraction(tmp_path: Path) -> None:
+    """NERE-3667 #5: remote config-only leftover (no parquet/result) executes normal upload + run + cleanup."""
+    cfg = _make_config(tmp_path, ("c1", "c2"))
+    transport = FakeRemoteTransport(initial_files={"ak_st_c1.config.json": b'{"stale":true}'})
+    res = run_window(cfg, transport)
+
+    assert res.ok is True
+    assert res.completed_chunks == ["c1", "c2"]
+    assert transport.files == {}
+    c1_ops = transport.ops_for_chunk("c1")
+    assert [op for op, _ in c1_ops].count("upload") == 1
+    assert [op for op, _ in c1_ops].count("run") == 1
+    assert [op for op, _ in c1_ops].count("delete") == 3
+    events = _read_audit(cfg.resolved_audit_log)
+    assert any(e["event"] == "chunk_complete" and e["chunk_id"] == "c1" for e in events)
+    assert events[-1]["event"] == "window_complete"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_ok", "expected_stop", "expected_downloads"),
+    [
+        ("rate_limit_429", False, "rate_limited", 1),
+        ("transient_then_ok", True, None, 3),
+        ("exhaust_retries", False, "max_consecutive_failures_reached", 2),
+    ],
+)
+def test_nere3667_resume_download_errors_never_delete_or_fallback_to_run(
+    tmp_path: Path, mode: str, expected_ok: bool, expected_stop: str | None, expected_downloads: int
+) -> None:
+    """Case A download transport/rate-limit errors never delete remote files and never bypass validation to run_extractor."""
+    cfg = _make_config(tmp_path / mode, ("c1",), max_consecutive_failures=2)
+    pq1, res1 = _valid_chunk_artifacts(cfg.chunks[0])
+    initial = {"ak_st_c1.parquet": pq1, "ak_st_c1.result.json": res1}
+
+    def _dl_hook(tr: FakeRemoteTransport, remote_name: str, dest: Path, count: int) -> None:
+        if mode == "rate_limit_429":
+            raise TransportError("HTTP 429 Too Many Requests", http_status=429)
+        if mode == "transient_then_ok" and count == 1:
+            raise TransportError("connection reset", http_status=503)
+        if mode == "exhaust_retries":
+            raise TransportError("socket timeout", http_status=503)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(tr.files[remote_name])
+
+    transport = FakeRemoteTransport(initial_files=initial, download_hook=_dl_hook)
+    res = run_window(cfg, transport)
+
+    assert res.ok is expected_ok
+    assert res.stop_reason == expected_stop
+    assert transport.download_calls == expected_downloads
+    assert not any(op in ("upload", "run") for op, _ in transport.calls)
+    if expected_ok:
+        assert transport.files == {}
+        assert res.completed_chunks == ["c1"]
+    else:
+        assert transport.delete_calls == 0
+        assert transport.files == initial
+        assert not cfg.staging_chunk_dir("c1").exists()
+
+
+def test_nere3667_resume_pair_at_4_file_cap_without_config_does_not_false_reject(tmp_path: Path) -> None:
+    """Case A with 4 existing task files (extractor + protected notebook + pq + res, no config) recovers cleanly."""
+    extractor, notebook = "ak_st_extract.py", "ak_st_roll.ipynb"
+    cfg = _make_config(
+        tmp_path,
+        ("c1",),
+        remote_extractor=extractor,
+        rolling_notebook=notebook,
+        protected_remote_names=frozenset({notebook}),
+    )
+    pq1, res1 = _valid_chunk_artifacts(cfg.chunks[0])
+    transport = FakeRemoteTransport(
+        initial_files={
+            extractor: b"py",
+            notebook: b"nb",
+            "ak_st_c1.parquet": pq1,
+            "ak_st_c1.result.json": res1,
+        }
+    )
+    res = run_window(cfg, transport)
+    assert res.ok is True
+    assert res.completed_chunks == ["c1"]
+    assert not any(op in ("upload", "run") for op, _ in transport.calls)
+    assert sorted(transport.files) == [notebook]

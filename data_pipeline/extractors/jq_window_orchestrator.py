@@ -188,15 +188,14 @@ def _verify_remote_matches_local(config: WindowConfig, transport: RemoteTranspor
         shutil.rmtree(check_dir, ignore_errors=True)
 
 
-def _check_remote_gate(config: WindowConfig, transport: RemoteTransport, allowed: set[str], *, projected_files: Sequence[str] = ()) -> tuple[list[str], str | None, str | None]:
+def _check_remote_gate(config: WindowConfig, transport: RemoteTransport, allowed: set[str]) -> tuple[list[str], str | None, str | None]:
     try:
         remote_files = transport.list_remote()
     except _OP_ERRORS as exc:
         return [], "remote_list_failed", str(exc)
     task_owned = {f for f in remote_files if f.startswith(config.task_prefix)}
-    peak = task_owned | {f for f in projected_files if f.startswith(config.task_prefix)}
-    if len(task_owned) > config.max_remote_files or len(peak) > config.max_remote_files:
-        return remote_files, "remote_file_limit_exceeded", f"task files {len(task_owned)} (peak {len(peak)}) > {config.max_remote_files}"
+    if len(task_owned) > config.max_remote_files:
+        return remote_files, "remote_file_limit_exceeded", f"task files {len(task_owned)} > {config.max_remote_files}"
     unexpected = sorted(f for f in remote_files if f not in config.protected_remote_names and ((f.startswith(config.task_prefix) and f not in allowed) or any(f.startswith(p) for p in config.unexpected_prefixes)))
     return (remote_files, "unexpected_remote_residuals", f"unexpected remote files: {unexpected}") if unexpected else (remote_files, None, None)
 
@@ -323,9 +322,20 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
             while True:
                 attempt += 1
                 c_start, c_t0 = _utc_now(), time.monotonic()
-                _, gate_err, gate_detail = _check_remote_gate(config, transport, persistent | verified_remote | set(chunk_remote), projected_files=chunk_remote)
+                remote_files, gate_err, gate_detail = _check_remote_gate(config, transport, persistent | verified_remote | set(chunk_remote))
                 if gate_err is not None:
                     return _abort("gate_failed", gate_err, c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status=gate_err, error=gate_detail, api_calls="unknown", api_raw_rows="unknown")
+                remote_set = set(remote_files)
+                has_pq, has_res = pq_remote in remote_set, res_remote in remote_set
+                existing_remote = [n for n in chunk_remote if n in remote_set]
+                if has_pq != has_res:
+                    return _abort("chunk_failed", "resume_partial_remote_artifacts", c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="resume_partial_remote_artifacts", error=f"partial remote artifacts for {chunk.chunk_id}: {existing_remote}", remaining_remote_files=existing_remote, api_calls="unknown", api_raw_rows="unknown")
+                resuming_remote = has_pq and has_res
+                if not resuming_remote:
+                    task_owned = {f for f in remote_files if f.startswith(config.task_prefix)}
+                    peak = task_owned | {f for f in chunk_remote if f.startswith(config.task_prefix)}
+                    if len(peak) > config.max_remote_files:
+                        return _abort("gate_failed", "remote_file_limit_exceeded", c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="remote_file_limit_exceeded", error=f"task files {len(task_owned)} (peak {len(peak)}) > {config.max_remote_files}", api_calls="unknown", api_raw_rows="unknown")
                 staging_dir = config.staging_chunk_dir(chunk.chunk_id)
                 try:
                     shutil.rmtree(staging_dir, ignore_errors=True)
@@ -334,16 +344,19 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
                     return _abort("chunk_failed", f"local_staging_failed:{exc}", c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="staging_failed", error=str(exc), api_calls="unknown", api_raw_rows="unknown")
                 staged_pq, staged_res = staging_dir / f"{chunk.chunk_id}.parquet", staging_dir / f"{chunk.chunk_id}.result.json"
                 try:
-                    transport.upload_bytes(cfg_remote, chunk.canonical_config_bytes())
-                    run_res = transport.run_extractor(config.remote_extractor, cfg_remote, notebook_name=config.rolling_notebook)
-                    if is_rate_limited(run_res.http_status, run_res.output, run_res.error) or not run_res.ok:
-                        raise TransportError(run_res.error or run_res.output or "remote extractor failed", http_status=run_res.http_status, output=run_res.output)
+                    if not resuming_remote:
+                        transport.upload_bytes(cfg_remote, chunk.canonical_config_bytes())
+                        run_res = transport.run_extractor(config.remote_extractor, cfg_remote, notebook_name=config.rolling_notebook)
+                        if is_rate_limited(run_res.http_status, run_res.output, run_res.error) or not run_res.ok:
+                            raise TransportError(run_res.error or run_res.output or "remote extractor failed", http_status=run_res.http_status, output=run_res.output)
                     transport.download_file(pq_remote, staged_pq)
                     transport.download_file(res_remote, staged_res)
                     sidecar, row_count = verify_local_chunk(staged_pq, staged_res, chunk, default_expected_columns=config.expected_columns)
                 except ChunkValidationError as exc:
                     api_calls, api_raw_rows = _extract_cost(_read_sidecar(staged_res))
                     shutil.rmtree(staging_dir, ignore_errors=True)
+                    if resuming_remote:
+                        return _abort("chunk_failed", f"resume_validation_failed:{exc}", c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="resume_validation_failed", error=str(exc), remaining_remote_files=existing_remote, api_calls=api_calls, api_raw_rows=api_raw_rows)
                     return _abort("chunk_failed", f"validation_failed:{exc}", c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="validation_failed", error=str(exc), api_calls=api_calls, api_raw_rows=api_raw_rows)
                 except _OP_ERRORS as exc:
                     http_status, output_txt = (exc.http_status, exc.output) if isinstance(exc, TransportError) else (None, "")
@@ -353,25 +366,30 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
                     consecutive_failures += 1
                     api_calls, api_raw_rows = _extract_cost(_read_sidecar(staged_res))
                     shutil.rmtree(staging_dir, ignore_errors=True)
-                    _log_event(audit_path, "chunk_failed", config.dataset, c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="run_failed", http_status=http_status, error=str(exc), consecutive_failures=consecutive_failures, api_calls=api_calls, api_raw_rows=api_raw_rows)
+                    _log_event(audit_path, "chunk_failed", config.dataset, c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="resume_download_failed" if resuming_remote else "run_failed", http_status=http_status, error=str(exc), consecutive_failures=consecutive_failures, api_calls=api_calls, api_raw_rows=api_raw_rows)
                     if consecutive_failures >= config.max_consecutive_failures:
                         result.failed_chunks.append(chunk.chunk_id)
                         _set_stop("max_consecutive_failures_reached")
                         return result
                     continue
 
-                consecutive_failures = 0
                 api_calls, api_raw_rows = _extract_cost(sidecar)
                 try:
                     _publish_verified_dir(staging_dir, config.local_chunk_dir(chunk.chunk_id))
                 except OSError as exc:
                     return _abort("chunk_failed", f"local_publish_failed:{exc}", c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="publish_failed", rows=row_count, error=str(exc), api_calls=api_calls, api_raw_rows=api_raw_rows)
 
-                del_err, remaining, del_detail = _delete_remote_files(config, transport, chunk_remote)
+                delete_targets = [n for n in existing_remote if n not in config.protected_remote_names] if resuming_remote else chunk_remote
+                del_err, remaining, del_detail = _delete_remote_files(config, transport, delete_targets)
                 if del_err is not None:
                     return _abort("chunk_delete_failed", del_err, c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="delete_failed", rows=row_count, error=del_detail, remaining_remote_files=remaining, api_calls=api_calls, api_raw_rows=api_raw_rows)
+                consecutive_failures = 0
+                verified_shas[chunk.chunk_id] = str(sidecar["sha256"]).lower()
                 result.completed_chunks.append(chunk.chunk_id)
-                _log_event(audit_path, "chunk_complete", config.dataset, c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="ok", rows=row_count, api_calls=api_calls, api_raw_rows=api_raw_rows)
+                if resuming_remote:
+                    _log_event(audit_path, "chunk_resume_recovered", config.dataset, c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="resume_recovered", rows=row_count, api_calls=api_calls, api_raw_rows=api_raw_rows, cleaned_remote_files=delete_targets)
+                else:
+                    _log_event(audit_path, "chunk_complete", config.dataset, c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="ok", rows=row_count, api_calls=api_calls, api_raw_rows=api_raw_rows)
                 break
         completed_normally = True
         return result
