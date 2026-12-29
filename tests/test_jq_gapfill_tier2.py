@@ -654,3 +654,80 @@ def test_tier2_default_uploaded_extractor_is_cleaned(tmp_path: Path) -> None:
     assert remote.list_remote() == []
 
 
+# ---------------------------------------------------------------------------
+# NERE-3678 C1–C3: jqdata / jqdata.apis split & flat namespace compatibility
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("layout", ["split", "flat"])
+@pytest.mark.parametrize(
+    "dataset",
+    [MONEY_FLOW_DATASET, MARGIN_TRADING_DATASET, NORTHBOUND_DATASET, BILLBOARD_DATASET],
+)
+def test_jqdata_namespace_fallback_live_tier2(
+    monkeypatch: pytest.MonkeyPatch, layout: str, dataset: str
+) -> None:
+    """NERE-3678 C1/C2: Tier-2 default live path resolves split jqdata/jqdata.apis and flat jqdata."""
+    import types
+
+    stub = _make_jq_api(
+        hold_df=pd.DataFrame([{"id": 1, "day": "2024-08-16", "link_id": 310001, "code": "600519.XSHG", "share_number": 100.0, "share_ratio": 1.1}]),
+        securities_df=pd.DataFrame({"start_date": ["2010-01-04"], "end_date": ["2200-01-01"]}, index=["600519.XSHG"]),
+        money_flow_fn=lambda secs, *, start_date, end_date: pd.DataFrame([
+            {"date": "2024-08-16", "sec_code": secs[0], "change_pct": 1.0, "net_amount_main": 10.0, "net_pct_main": 0.5,
+             "net_amount_xl": 5.0, "net_pct_xl": 0.2, "net_amount_l": 5.0, "net_pct_l": 0.3,
+             "net_amount_m": -4.0, "net_pct_m": -0.2, "net_amount_s": -6.0, "net_pct_s": -0.3},
+        ]),
+        mtss_fn=lambda secs, *, start_date, end_date: pd.DataFrame([
+            {"date": "2024-08-16", "sec_code": secs[0], "fin_value": 1000.0, "fin_buy_value": 100.0,
+             "fin_refund_value": 80.0, "sec_value": 50.0, "sec_sell_value": 10.0, "sec_refund_value": 5.0, "fin_sec_value": 1050.0},
+        ]),
+        billboard_fn=lambda _s, *, start_date, end_date: pd.DataFrame([
+            {"day": "2024-08-16", "code": "600519.XSHG", "abnormal_code": "106001", "abnormal_name": "涨幅偏离",
+             "direction": "ALL", "rank": 0, "sales_depart_name": None, "buy_value": 500.0, "buy_rate": 5.0,
+             "sell_value": 200.0, "sell_rate": 2.0, "total_value": 700.0, "net_value": 300.0, "amount": 10000.0},
+        ]),
+    )
+
+    jq_mod = types.ModuleType("jqdata")
+    jq_mod.finance = stub.finance  # type: ignore[attr-defined]
+    jq_mod.query = stub.query  # type: ignore[attr-defined]
+    jq_mod.get_money_flow = stub.get_money_flow  # type: ignore[attr-defined]
+    jq_mod.get_mtss = stub.get_mtss  # type: ignore[attr-defined]
+    if layout == "split":
+        apis_mod = types.ModuleType("jqdata.apis")
+        apis_mod.get_all_securities = stub.get_all_securities  # type: ignore[attr-defined]
+        apis_mod.get_billboard_list = stub.get_billboard_list  # type: ignore[attr-defined]
+        apis_mod.get_money_flow = stub.get_money_flow  # type: ignore[attr-defined]
+        apis_mod.get_mtss = stub.get_mtss  # type: ignore[attr-defined]
+        apis_mod.query = stub.query  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+    else:
+        jq_mod.get_all_securities = stub.get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_billboard_list = stub.get_billboard_list  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.delitem(sys.modules, "jqdata.apis", raising=False)
+
+    cfg = {"dataset": dataset, "chunk_id": "2024Q3", "start_date": "2024-08-16", "end_date": "2024-08-16"}
+    out_df, meta = extract_tier2_chunk(cfg, jq_api=None)
+    assert len(out_df) == 1 and meta["api_calls"] >= 1
+
+
+@pytest.mark.parametrize("layout", ["split", "flat"])
+def test_jqdata_namespace_missing_attr_fails_closed_tier2(
+    monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """NERE-3678 C3: missing attribute across jqdata and jqdata.apis raises AttributeError (never None)."""
+    import types
+
+    monkeypatch.setitem(sys.modules, "jqdata", types.ModuleType("jqdata"))
+    if layout == "split":
+        monkeypatch.setitem(sys.modules, "jqdata.apis", types.ModuleType("jqdata.apis"))
+    else:
+        monkeypatch.delitem(sys.modules, "jqdata.apis", raising=False)
+
+    proxy = tier2._load_live_jq_api()
+    with pytest.raises(AttributeError, match="nonexistent_api"):
+        getattr(proxy, "nonexistent_api")
+
+
+

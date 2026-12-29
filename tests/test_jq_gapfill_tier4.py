@@ -451,3 +451,73 @@ def test_run_remote_chunk_passes_str_path_to_pyarrow_write_table(
     backend = FakeTier4Backend(orm_tables={("finance", "STK_EMPLOYEE_INFO"): pd.DataFrame([{"id": 1, "code": "000001.XSHE", "pub_date": "2024-04-20", "employee": 100.0}])})
     t4.run_remote_chunk(cfg_path, backend=backend)
     assert seen_targets and all(isinstance(target, str) for target in seen_targets)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3678 C1–C3: jqdata / jqdata.apis split & flat namespace compatibility
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("layout", ["split", "flat"])
+def test_jqdata_namespace_fallback_live_tier4(
+    monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """NERE-3678 C1/C2: _LiveJqBackend resolves get_all_securities/get_price from jqdata.apis or flat jqdata."""
+    import types
+
+    sec_df = pd.DataFrame(
+        [{"start_date": "2024-01-02", "end_date": "2024-06-21"}],
+        index=pd.Index(["IF2406.CCFX"], name="code"),
+    )
+    px_df = pd.DataFrame([{
+        "time": "2024-06-03", "code": "IF2406.CCFX",
+        "open": 3575.0, "high": 3605.0, "low": 3568.0, "close": 3598.0,
+        "volume": 65000.0, "money": 7.0e10, "open_interest": 95000.0,
+    }])
+
+    def _get_all_securities(types: list[str], date: Any = None) -> pd.DataFrame:
+        assert types == ["futures"] and date is None
+        return sec_df.copy()
+
+    def _get_price(security: list[str], **kwargs: Any) -> pd.DataFrame:
+        assert security == ["IF2406.CCFX"]
+        return px_df.copy()
+
+    jq_mod = types.ModuleType("jqdata")
+    if layout == "split":
+        apis_mod = types.ModuleType("jqdata.apis")
+        apis_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
+        apis_mod.get_price = _get_price  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.setitem(sys.modules, "jqdata.apis", apis_mod)
+    else:
+        jq_mod.get_all_securities = _get_all_securities  # type: ignore[attr-defined]
+        jq_mod.get_price = _get_price  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jqdata", jq_mod)
+        monkeypatch.delitem(sys.modules, "jqdata.apis", raising=False)
+
+    table, meta = t4.extract_chunk(
+        {"dataset": "alt.derivatives_index_futures_1d", "chunk_id": "if_2024", "start_date": "2024-06-01", "end_date": "2024-06-30", "product_root": "IF"},
+        backend=None,
+    )
+    assert meta["rows"] == 1
+    assert table.to_pylist()[0]["contract_id"] == "IF2406.CCFX"
+
+
+@pytest.mark.parametrize("layout", ["split", "flat"])
+def test_jqdata_namespace_missing_attr_fails_closed_tier4(
+    monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """NERE-3678 C3: missing attribute across jqdata and jqdata.apis raises AttributeError (never None)."""
+    import types
+
+    monkeypatch.setitem(sys.modules, "jqdata", types.ModuleType("jqdata"))
+    if layout == "split":
+        monkeypatch.setitem(sys.modules, "jqdata.apis", types.ModuleType("jqdata.apis"))
+    else:
+        monkeypatch.delitem(sys.modules, "jqdata.apis", raising=False)
+
+    live = t4._LiveJqBackend()
+    with pytest.raises(AttributeError, match="get_all_securities"):
+        live.get_all_securities(["futures"])
+    with pytest.raises(AttributeError, match="get_price"):
+        live.get_price(["IF2406.CCFX"], start_date="2024-06-01", end_date="2024-06-03", frequency="daily", fields=["close"])
+
