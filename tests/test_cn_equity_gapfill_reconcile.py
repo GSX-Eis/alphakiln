@@ -102,27 +102,26 @@ def test_p0_6_dividend_i1_scans_by_pub_date_even_with_null_report_date(
     with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
         t_conn.execute(
             "CREATE SCHEMA corp; CREATE TABLE corp.corporate_dividend_events("
-            "instrument_id VARCHAR, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE, "
+            "instrument_id VARCHAR, source_record_id BIGINT, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE, "
             "cash_dividend_per_10 DOUBLE, bonus_share_per_10 DOUBLE, transfer_share_per_10 DOUBLE, "
             "ex_dividend_date DATE, shareholders_plan_pub_date DATE, implementation_pub_date DATE, "
             "bonus_cancel_pub_date DATE, registration_date DATE, bonus_date DATE, bonus_amount_rmb DOUBLE)"
         )
         t_conn.execute(
-            "INSERT INTO corp.corporate_dividend_events(instrument_id, report_date, lifecycle_stage, pub_date, "
+            "INSERT INTO corp.corporate_dividend_events(instrument_id, source_record_id, report_date, lifecycle_stage, pub_date, "
             "cash_dividend_per_10, bonus_share_per_10, transfer_share_per_10, ex_dividend_date) VALUES "
-            "('000001.XSHE', '2024-12-31', 'implementation', '2025-06-01', 1.0, 0.0, 0.0, '2025-06-10')"
+            "('000001.XSHE', 1, '2024-12-31', 'implementation', '2025-06-01', 1.0, 0.0, 0.0, '2025-06-10')"
         )
         t_conn.execute(
-            f"INSERT INTO corp.corporate_dividend_events(instrument_id, report_date, lifecycle_stage, pub_date, {leak_col}) "
-            "VALUES (?, ?, ?, '2024-03-20', ?)",
+            f"INSERT INTO corp.corporate_dividend_events(instrument_id, source_record_id, report_date, lifecycle_stage, pub_date, {leak_col}) "
+            "VALUES (?, 2, ?, ?, '2024-03-20', ?)",
             ["000001.XSHE", report_date, stage, leak_val],
         )
         l_conn.execute(
-            "CREATE TABLE main.dividend_events(stock_code VARCHAR, report_date DATE, "
-            "bonus_ratio_rmb DOUBLE, dividend_ratio DOUBLE, transfer_ratio DOUBLE, a_ex_dividend_date DATE)"
+            "CREATE TABLE main.dividend_plan_lifecycle_events(stock_code VARCHAR, source_id BIGINT, report_date DATE, "
+            "implementation_pub_date DATE, bonus_ratio_rmb DOUBLE, dividend_ratio DOUBLE, transfer_ratio DOUBLE, ex_dividend_date DATE)"
         )
-        l_conn.execute("INSERT INTO main.dividend_events VALUES ('000001.XSHE', '2024-12-31', 1.0, 0.0, 0.0, '2025-06-10')")
-        l_conn.execute("CREATE TABLE main.dividend_plan_lifecycle_events AS SELECT * FROM main.dividend_events")
+        l_conn.execute("INSERT INTO main.dividend_plan_lifecycle_events VALUES ('000001.XSHE', 1, '2024-12-31', '2025-06-01', 1.0, 0.0, 0.0, '2025-06-10')")
         report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_dividend_events"])[0])
     assert report.passed is False
     assert expect_reason in report.reasons
@@ -159,7 +158,14 @@ def test_p0_6_dividend_dual_legacy_normalizes_missing_optional_columns() -> None
             "('000002.XSHE', '2024-12-31', 'implementation', 2.0, 0.5, 0.0),"
             "('000002.XSHE', '2024-12-31', 'board_plan', 2.0, 0.5, 0.0)"
         )
-        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_dividend_events"])[0])
+        dual_spec = rec.ReconcileSpec(
+            "corp.corporate_dividend_events", "main.dividend_events", "2016-01-01", "2026-06-30",
+            (("instrument_id", "stock_code"), "report_date", "lifecycle_stage"),
+            value_columns=(("cash_dividend_per_10", "bonus_ratio_rmb"), ("bonus_share_per_10", "dividend_ratio"), ("transfer_share_per_10", "transfer_ratio")),
+            exact_columns=(("ex_dividend_date", "a_ex_dividend_date"),),
+            min_recall=0.99, special_check="dividend_i1", secondary_legacy_table="main.dividend_plan_lifecycle_events",
+        )
+        report = rec.reconcile_table(t_conn, l_conn, dual_spec)
     assert report.passed is True
     assert report.legacy_distinct_keys == 2
     assert report.matched_keys == 2
@@ -327,7 +333,13 @@ def test_p1_1_shareholder_top10_dual_legacy_normalizes_missing_optional_columns(
             "INSERT INTO main.shareholder_provider_revisions VALUES "
             "('000001.XSHE', '2024-04-20', '2024-03-31', 'floating', 1, 800.0, 8.0)"
         )
-        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.shareholder_top10_events"])[0])
+        dual_top10_spec = rec.ReconcileSpec(
+            "corp.shareholder_top10_events", "main.shareholder_top10_events", "2016-01-01", "2026-09-30",
+            (("instrument_id", "stock_code"), "pub_date", "end_date", "holder_scope", "holder_rank"),
+            value_columns=("share_number", "share_ratio"), exact_columns=("shareholder_name",),
+            min_recall=0.99, date_column="pub_date", secondary_legacy_table="main.shareholder_provider_revisions",
+        )
+        report = rec.reconcile_table(t_conn, l_conn, dual_top10_spec)
     assert report.passed is True
     assert report.legacy_distinct_keys == 2
     assert report.matched_keys == 2
@@ -338,14 +350,14 @@ def test_p1_1_fund_holding_a_share_denominator_and_security_master_sentinel() ->
         t_conn.execute(
             "CREATE SCHEMA corp; CREATE TABLE corp.fund_holding_events AS "
             "SELECT 'F1' fund_code, '000001.XSHE' instrument_id, DATE '2024-03-31' report_end_date, "
-            "DATE '2024-04-20' pub_date, 1 report_type_id, 1 rank, 100.0 shares, 1000.0 market_cap, "
+            "DATE '2024-04-20' pub_date, 1 report_type_id, 1001::BIGINT source_record_id, 1 rank, 100.0 shares, 1000.0 market_cap, "
             "5.0 proportion, true is_a_share"
         )
         l_conn.execute(
             "CREATE TABLE main.fund_portfolio_stock_events AS "
             "SELECT 'F1' fund_code, unnest(['000001.XSHE', '00700.HK']) stock_code, "
             "DATE '2024-03-31' report_end_date, DATE '2024-04-20' pub_date, 1 report_type_id, "
-            "1 rank, 100.0 shares, 1000.0 market_cap, 5.0 proportion, unnest([true, false]) is_a_share"
+            "unnest([1001::BIGINT, 1002::BIGINT]) source_record_id, 1 rank, 100.0 shares, 1000.0 market_cap, 5.0 proportion, unnest([true, false]) is_a_share"
         )
         fund_rep = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.fund_holding_events"])[0])
         assert fund_rep.passed is True
@@ -571,19 +583,19 @@ def test_final_dividend_amount_is_implementation_only(stage: str) -> None:
         t.execute(
             """CREATE SCHEMA corp;
             CREATE TABLE corp.corporate_dividend_events (
-                instrument_id VARCHAR, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE,
+                instrument_id VARCHAR, source_record_id BIGINT, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE,
                 cash_dividend_per_10 DOUBLE, bonus_share_per_10 DOUBLE, transfer_share_per_10 DOUBLE,
                 ex_dividend_date DATE, bonus_amount_rmb DOUBLE
             );
             INSERT INTO corp.corporate_dividend_events VALUES
-                ('A','2023-12-31','implementation','2024-05-01',1,0,0,'2024-05-03',100),
-                ('A',NULL,?,'2024-03-20',NULL,NULL,NULL,NULL,100)""",
+                ('A',1,'2023-12-31','implementation','2024-05-01',1,0,0,'2024-05-03',100),
+                ('A',2,NULL,?,'2024-03-20',NULL,NULL,NULL,NULL,100)""",
             [stage],
         )
         l.execute(
-            """CREATE TABLE main.dividend_events AS SELECT 'A' stock_code,
-            DATE '2023-12-31' report_date, 1.0 bonus_ratio_rmb, 0.0 dividend_ratio,
-            0.0 transfer_ratio, DATE '2024-05-03' a_ex_dividend_date"""
+            """CREATE TABLE main.dividend_plan_lifecycle_events AS SELECT 'A' stock_code, 1::BIGINT source_id,
+            DATE '2023-12-31' report_date, DATE '2024-05-01' implementation_pub_date, 1.0 bonus_ratio_rmb,
+            0.0 dividend_ratio, 0.0 transfer_ratio, DATE '2024-05-03' ex_dividend_date"""
         )
         report = rec.reconcile_table(t, l, rec.select_specs(["corp.corporate_dividend_events"])[0])
     assert report.passed is False
@@ -1161,4 +1173,327 @@ def test_nere3696_c5_all_9_verified_quarters_and_future_quarter_calendar_fallbac
     assert set(reasons) == expect_reasons
     assert metrics["quarterly_pub_date_mismatch_verified_calendar"] == 0
     assert metrics["calendar_checked"] is True
+
+
+# ---- 11. NERE-3697 C4–C6: Tier 3 Presets, Declarative Filters & Deterministic Dedup ----
+
+
+@pytest.mark.parametrize(
+    ("leak_stage", "leak_col", "leak_val", "expect_reason"),
+    [
+        (None, None, None, None),
+        ("board_plan", "ex_dividend_date", "2025-06-10", "dividend_board_plan_future_field_leak"),
+        ("shareholders_plan", "registration_date", "2025-06-05", "dividend_shareholders_plan_future_field_leak"),
+        ("cancel", "bonus_amount_rmb", 100.0, "dividend_cancel_execution_field_leak"),
+    ],
+    ids=["clean_dual_plan", "board_plan_leak", "shareholders_plan_leak", "cancel_leak"],
+)
+def test_nere3697_c4_dividend_dual_plan_source_id_legacy_impl_filter_and_i1(
+    leak_stage: str | None, leak_col: str | None, leak_val: Any, expect_reason: str | None
+) -> None:
+    """NERE-3697 C4: same (instrument_id, report_date) dual plans match by source_record_id, NULL impl excluded, I1 leaks blocked."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_dividend_events("
+            "instrument_id VARCHAR, source_record_id BIGINT, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE, "
+            "cash_dividend_per_10 DOUBLE, bonus_share_per_10 DOUBLE, transfer_share_per_10 DOUBLE, "
+            "ex_dividend_date DATE, shareholders_plan_pub_date DATE, implementation_pub_date DATE, "
+            "bonus_cancel_pub_date DATE, registration_date DATE, bonus_date DATE, bonus_amount_rmb DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO corp.corporate_dividend_events(instrument_id, source_record_id, report_date, lifecycle_stage, pub_date, "
+            "cash_dividend_per_10, bonus_share_per_10, transfer_share_per_10, ex_dividend_date) VALUES "
+            "('000001.XSHE', 101, '2024-12-31', 'implementation', '2025-05-10', 1.0, 0.0, 0.0, '2025-05-20'),"
+            "('000001.XSHE', 102, '2024-12-31', 'implementation', '2025-06-01', 2.0, 0.5, 0.0, '2025-06-10'),"
+            "('000001.XSHE', 103, '2024-12-31', 'board_plan', '2025-03-20', 1.0, 0.0, 0.0, NULL)"
+        )
+        if leak_stage is not None and leak_col is not None:
+            t_conn.execute(
+                f"INSERT INTO corp.corporate_dividend_events(instrument_id, source_record_id, report_date, lifecycle_stage, pub_date, {leak_col}) "
+                "VALUES ('000001.XSHE', 999, '2024-12-31', ?, '2025-03-25', ?)",
+                [leak_stage, leak_val],
+            )
+        l_conn.execute(
+            "CREATE TABLE main.dividend_plan_lifecycle_events("
+            "stock_code VARCHAR, source_id BIGINT, report_date DATE, implementation_pub_date DATE, "
+            "bonus_ratio_rmb DOUBLE, dividend_ratio DOUBLE, transfer_ratio DOUBLE, ex_dividend_date DATE)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.dividend_plan_lifecycle_events VALUES "
+            "('000001.XSHE', 101, '2024-12-31', '2025-05-10', 1.0, 0.0, 0.0, '2025-05-20'),"
+            "('000001.XSHE', 102, '2024-12-31', '2025-06-01', 2.0, 0.5, 0.0, '2025-06-10'),"
+            "('000001.XSHE', 103, '2024-12-31', NULL, 1.0, 0.0, 0.0, NULL)"
+        )
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_dividend_events"])[0])
+    assert report.legacy_distinct_keys == 2
+    assert report.matched_keys == 2
+    assert report.key_recall == pytest.approx(1.0)
+    if expect_reason is None:
+        assert report.passed is True
+        assert report.exact_metrics["ex_dividend_date"]["match_ratio"] == pytest.approx(1.0)
+    else:
+        assert report.passed is False
+        assert expect_reason in report.reasons
+
+
+def test_nere3697_c5_declarative_filters_and_fund_holding_6key() -> None:
+    """NERE-3697 C5: target_eq_filters, legacy_not_null_filters (unlock/pledge/top10), and fund_holding 6-key guard."""
+    # Invalid filter identifiers must fail closed.
+    with pytest.raises(ValueError):
+        rec.ReconcileSpec("main.t", "main.l", None, None, ("k",), target_eq_filters=(("bad col; --", "x"),))
+    with pytest.raises(ValueError):
+        rec.ReconcileSpec("main.t", "main.l", None, None, ("k",), legacy_not_null_filters=("bad col; --",))
+
+    # 1) corporate_unlock_events: target_eq_filters=(('record_kind', 'list'),) excludes 'unlimit' rows.
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_unlock_events("
+            "instrument_id VARCHAR, source_record_id BIGINT, pub_date DATE, record_kind VARCHAR, "
+            "expected_num DOUBLE, actual_num DOUBLE, actual_ratio DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO corp.corporate_unlock_events VALUES "
+            "('000001.XSHE', 1, '2024-03-01', 'list', 1000.0, 900.0, 0.05),"
+            "('000001.XSHE', 1, '2024-03-01', 'unlimit', 9999.0, 9999.0, 0.99)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.limited_share_unlock_events("
+            "stock_code VARCHAR, source_id BIGINT, pub_date DATE, "
+            "expected_unlimited_number DOUBLE, actual_unlimited_number DOUBLE, actual_unlimited_ratio DOUBLE)"
+        )
+        l_conn.execute("INSERT INTO main.limited_share_unlock_events VALUES ('000001.XSHE', 1, '2024-03-01', 1000.0, 900.0, 0.05)")
+        unlock_rep = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_unlock_events"])[0])
+    assert unlock_rep.passed is True
+    assert unlock_rep.target_rows == 1 and unlock_rep.matched_keys == 1
+
+    # 2) corporate_pledge_events: legacy_not_null_filters=('source_id',) excludes NULL source_id rows.
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_pledge_events("
+            "instrument_id VARCHAR, source_record_id BIGINT, pub_date DATE, "
+            "pledge_number DOUBLE, pledge_total_ratio DOUBLE, unpledged_number DOUBLE)"
+        )
+        t_conn.execute("INSERT INTO corp.corporate_pledge_events VALUES ('000001.XSHE', 77, '2024-04-01', 500.0, 1.2, 0.0)")
+        l_conn.execute(
+            "CREATE TABLE main.shares_pledge_events("
+            "stock_code VARCHAR, source_id BIGINT, pub_date DATE, "
+            "pledge_number DOUBLE, pledge_total_ratio DOUBLE, unpledged_number DOUBLE)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.shares_pledge_events VALUES "
+            "('000001.XSHE', 77, '2024-04-01', 500.0, 1.2, 0.0),"
+            "('000001.XSHE', NULL, '2024-04-01', 800.0, 2.0, 0.0)"
+        )
+        pledge_rep = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_pledge_events"])[0])
+    assert pledge_rep.passed is True
+    assert pledge_rep.legacy_distinct_keys == 1 and pledge_rep.key_recall == pytest.approx(1.0)
+
+    # 3) shareholder_top10_events: legacy holder_rank IS NULL excluded + tied-share rank swap matches via shareholder_name.
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.shareholder_top10_events("
+            "instrument_id VARCHAR, pub_date DATE, end_date DATE, holder_scope VARCHAR, "
+            "holder_rank INTEGER, shareholder_name VARCHAR, share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO corp.shareholder_top10_events VALUES "
+            "('000001.XSHE', '2024-04-20', '2024-03-31', 'total', 1, 'HolderA', 1000.0, 5.0),"
+            "('000001.XSHE', '2024-04-20', '2024-03-31', 'total', 2, 'HolderB', 1000.0, 5.0)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.shareholder_top10_events("
+            "stock_code VARCHAR, pub_date DATE, end_date DATE, holder_scope VARCHAR, "
+            "holder_rank INTEGER, shareholder_name VARCHAR, share_number DOUBLE, share_ratio DOUBLE)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.shareholder_top10_events VALUES "
+            "('000001.XSHE', '2024-04-20', '2024-03-31', 'total', 2, 'HolderA', 1000.0, 5.0),"
+            "('000001.XSHE', '2024-04-20', '2024-03-31', 'total', 1, 'HolderB', 1000.0, 5.0),"
+            "('000001.XSHE', '2024-04-20', '2024-03-31', 'total', NULL, 'IncompleteRow', 500.0, 2.5)"
+        )
+        top10_rep = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.shareholder_top10_events"])[0])
+    assert top10_rep.passed is True
+    assert top10_rep.legacy_distinct_keys == 2 and top10_rep.matched_keys == 2
+
+    # 4) fund_holding_events: 6-key match with distinct source_record_id passes; duplicate 6-key fails closed.
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.fund_holding_events("
+            "fund_code VARCHAR, instrument_id VARCHAR, report_end_date DATE, pub_date DATE, "
+            "report_type_id INTEGER, source_record_id BIGINT, rank INTEGER, shares DOUBLE, "
+            "market_cap DOUBLE, proportion DOUBLE, is_a_share BOOLEAN)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.fund_portfolio_stock_events("
+            "fund_code VARCHAR, stock_code VARCHAR, report_end_date DATE, pub_date DATE, "
+            "report_type_id INTEGER, source_record_id BIGINT, rank INTEGER, shares DOUBLE, "
+            "market_cap DOUBLE, proportion DOUBLE, is_a_share BOOLEAN)"
+        )
+        two_rows = [
+            ("F1", "000001.XSHE", "2024-03-31", "2024-04-20", 403001, 1001, 1, 100.0, 1000.0, 5.0, True),
+            ("F1", "000001.XSHE", "2024-03-31", "2024-04-20", 403001, 1002, 2, 200.0, 2000.0, 8.0, True),
+        ]
+        t_conn.executemany("INSERT INTO corp.fund_holding_events VALUES (?,?,?,?,?,?,?,?,?,?,?)", two_rows)
+        l_conn.executemany("INSERT INTO main.fund_portfolio_stock_events VALUES (?,?,?,?,?,?,?,?,?,?,?)", two_rows)
+        fh_spec = rec.select_specs(["corp.fund_holding_events"])[0]
+        fh_ok = rec.reconcile_table(t_conn, l_conn, fh_spec)
+        assert fh_ok.passed is True and fh_ok.matched_keys == 2
+        # Duplicate 6-key (same source_record_id) must still fail closed.
+        t_conn.execute("INSERT INTO corp.fund_holding_events VALUES ('F1','000001.XSHE','2024-03-31','2024-04-20',403001,1001,1,100.0,1000.0,5.0,true)")
+        fh_dup = rec.reconcile_table(t_conn, l_conn, fh_spec)
+        assert fh_dup.passed is False and "duplicate_join_keys" in fh_dup.reasons
+
+
+@pytest.mark.parametrize("reverse_target", [False, True], ids=["target_asc_legacy_desc", "target_desc_legacy_asc"])
+def test_nere3697_c6_non_unique_deterministic_dedup_order_and_type_invariant(reverse_target: bool) -> None:
+    """NERE-3697 C6: require_unique_keys=False dedup is invariant to opposite DuckDB scan orders and str/DOUBLE mixing."""
+    # 1) corporate_freeze_events (DOUBLE target vs VARCHAR numeric legacy, opposite insertion order)
+    freeze_rows = [
+        ("000001.XSHE", "2024-05-10", "HolderX", "2024-05-01", None, None, None),
+        ("000001.XSHE", "2024-05-10", "HolderX", "2024-05-01", 200.0, 0.2, 0.0),
+        ("000001.XSHE", "2024-05-10", "HolderX", "2024-05-01", 1000.0, 1.0, 50.0),
+    ]
+    t_freeze = list(reversed(freeze_rows)) if reverse_target else list(freeze_rows)
+    l_freeze = [
+        (r[0], r[1], r[2], r[3], None if r[4] is None else str(r[4]), None if r[5] is None else str(r[5]), None if r[6] is None else str(r[6]))
+        for r in (freeze_rows if reverse_target else reversed(freeze_rows))
+    ]
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_freeze_events("
+            "instrument_id VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number DOUBLE, frozen_total_ratio DOUBLE, unfrozen_number DOUBLE)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.shares_frozen_events("
+            "stock_code VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number VARCHAR, frozen_total_ratio VARCHAR, unfrozen_number VARCHAR)"
+        )
+        t_conn.executemany("INSERT INTO corp.corporate_freeze_events VALUES (?,?,?,?,?,?,?)", t_freeze)
+        l_conn.executemany("INSERT INTO main.shares_frozen_events VALUES (?,?,?,?,?,?,?)", l_freeze)
+        f_rep = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_freeze_events"])[0])
+    assert f_rep.passed is True
+    assert f_rep.key_recall == pytest.approx(1.0)
+    assert all(m["within_tol_ratio"] == pytest.approx(1.0) for m in f_rep.value_metrics.values())
+
+    # 2) shareholder_change_events (opposite insertion order + VARCHAR numeric & type mixing)
+    chg_rows = [
+        ("600519.XSHG", "2024-06-01", "2024-05-31", "HolderY", 150.0, 0.01, 10.0, 5.1, 0),
+        ("600519.XSHG", "2024-06-01", "2024-05-31", "HolderY", 900.0, 0.09, 12.5, 5.9, 1),
+    ]
+    t_chg = list(reversed(chg_rows)) if reverse_target else list(chg_rows)
+    l_chg = [
+        (r[0], r[1], r[2], r[3], str(r[4]), str(r[5]), str(r[6]), str(r[7]), str(r[8]))
+        for r in (chg_rows if reverse_target else reversed(chg_rows))
+    ]
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.shareholder_change_events("
+            "instrument_id VARCHAR, pub_date DATE, end_date DATE, shareholder_name VARCHAR, "
+            "change_number DOUBLE, change_ratio DOUBLE, price_ceiling DOUBLE, after_change_ratio DOUBLE, change_type INTEGER)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.shareholder_share_change_events("
+            "stock_code VARCHAR, pub_date DATE, end_date DATE, shareholder_name VARCHAR, "
+            "change_number VARCHAR, change_ratio VARCHAR, price_ceiling VARCHAR, after_change_ratio VARCHAR, type VARCHAR)"
+        )
+        t_conn.executemany("INSERT INTO corp.shareholder_change_events VALUES (?,?,?,?,?,?,?,?,?)", t_chg)
+        l_conn.executemany("INSERT INTO main.shareholder_share_change_events VALUES (?,?,?,?,?,?,?,?,?)", l_chg)
+        c_rep = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.shareholder_change_events"])[0])
+    assert c_rep.passed is True
+    assert c_rep.key_recall == pytest.approx(1.0)
+    assert all(m["within_tol_ratio"] == pytest.approx(1.0) for m in c_rep.value_metrics.values())
+    assert c_rep.exact_metrics["change_type"]["match_ratio"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    ("target_unfrozen", "legacy_pair", "expect_pass"),
+    [
+        (None, (None, "NaN"), True),
+        (None, (None, ""), True),
+        (None, ("NaN", ""), True),
+        (100.0, (None, "NaN"), False),
+    ],
+    ids=["target_null_null_vs_nan", "target_null_null_vs_empty", "target_null_nan_vs_empty", "target_finite_null_vs_nan"],
+)
+def test_nere3697_r1_p1_1_freeze_missing_value_tie_is_order_invariant(
+    target_unfrozen: float | None, legacy_pair: tuple[str | None, str | None], expect_pass: bool
+) -> None:
+    """Gate 1 R1 P1-1: mixed SQL NULL / VARCHAR 'NaN' / '' ties produce identical verdict and metrics in either scan order."""
+
+    def _compare(values: tuple[str | None, str | None]) -> tuple[bool, list[str], dict[str, dict[str, Any]]]:
+        with duckdb.connect(":memory:") as target, duckdb.connect(":memory:") as legacy:
+            target.execute(
+                "CREATE SCHEMA corp; CREATE TABLE corp.corporate_freeze_events("
+                "instrument_id VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+                "frozen_number DOUBLE, frozen_total_ratio DOUBLE, unfrozen_number DOUBLE)"
+            )
+            legacy.execute(
+                "CREATE TABLE main.shares_frozen_events("
+                "stock_code VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+                "frozen_number VARCHAR, frozen_total_ratio VARCHAR, unfrozen_number VARCHAR)"
+            )
+            key = ("000001.XSHE", "2024-05-10", "Holder", "2024-05-01")
+            target.execute("INSERT INTO corp.corporate_freeze_events VALUES (?,?,?,?,1000,1,?)", [*key, target_unfrozen])
+            legacy.executemany(
+                "INSERT INTO main.shares_frozen_events VALUES (?,?,?,?,'1000','1',?)",
+                [(*key, value) for value in values],
+            )
+            spec = rec.select_specs(["corp.corporate_freeze_events"])[0]
+            report = rec.reconcile_table(target, legacy, spec)
+            assert report.key_recall == pytest.approx(1.0)
+            return report.passed, report.reasons, report.value_metrics
+
+    fwd = _compare(legacy_pair)
+    rev = _compare((legacy_pair[1], legacy_pair[0]))
+    assert fwd == rev
+    assert fwd[0] is expect_pass
+    if expect_pass:
+        assert fwd[2]["unfrozen_number"]["within_tol_ratio"] == pytest.approx(1.0)
+    else:
+        assert "value_drift:unfrozen_number" in fwd[1]
+        assert fwd[2]["unfrozen_number"]["within_tol_ratio"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    ("require_unique_keys", "target_val", "legacy_val"),
+    [
+        (False, 100.0, "bad-number"),
+        (False, None, "bad-number"),
+        (True, 100.0, "bad-number"),
+    ],
+    ids=["non_unique_finite_vs_bad", "non_unique_null_vs_bad", "unique_finite_vs_bad"],
+)
+def test_nere3697_r2_p1_2_invalid_numeric_value_fails_closed(
+    require_unique_keys: bool, target_val: float | None, legacy_val: str
+) -> None:
+    """Gate 1 R2 P1-2: unparseable numeric strings fail closed instead of silently dropping out of compared denominator."""
+    with duckdb.connect(":memory:") as target, duckdb.connect(":memory:") as legacy:
+        target.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_freeze_events("
+            "instrument_id VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number DOUBLE, frozen_total_ratio DOUBLE, unfrozen_number DOUBLE)"
+        )
+        legacy.execute(
+            "CREATE TABLE main.shares_frozen_events("
+            "stock_code VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number VARCHAR, frozen_total_ratio VARCHAR, unfrozen_number VARCHAR)"
+        )
+        rows = [("A", 100.0, "100"), ("B", target_val, legacy_val)]
+        for holder, t_v, l_v in rows:
+            key = ("000001.XSHE", "2024-05-10", holder, "2024-05-01")
+            target.execute("INSERT INTO corp.corporate_freeze_events VALUES (?,?,?,?,1000,1,?)", [*key, t_v])
+            legacy.execute("INSERT INTO main.shares_frozen_events VALUES (?,?,?,?,'1000','1',?)", [*key, l_v])
+        base_spec = rec.select_specs(["corp.corporate_freeze_events"])[0]
+        spec = (
+            base_spec
+            if not require_unique_keys
+            else rec.ReconcileSpec(
+                base_spec.target_table, base_spec.legacy_table, base_spec.overlap_start, base_spec.overlap_end,
+                base_spec.join_keys, value_columns=base_spec.value_columns, require_unique_keys=True,
+                date_column=base_spec.date_column,
+            )
+        )
+        with pytest.raises(ValueError, match="bad-number"):
+            rec.reconcile_table(target, legacy, spec)
 
