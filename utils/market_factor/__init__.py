@@ -44,6 +44,9 @@ from utils.code_version import resolve_code_version
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule, Frequency
 
+from .attempt_publisher import (
+    AttemptPublishError, AttemptPublisher, assert_publish_retry_recovery, publish_isolated_attempts, write_isolated_attempt,
+)
 from .bridge import (
     save_bar_factor_values,
     save_factor_values,
@@ -94,6 +97,8 @@ from .store import (
 
 __all__ = [
     "Any",
+    "AttemptPublishError",
+    "AttemptPublisher",
     "BarCatalog",
     "BarSchedule",
     "DEFAULT_APPROVED_VIEW_NAME",
@@ -128,6 +133,7 @@ __all__ = [
     "apply_approved_publish",
     "approved_view_sql",
     "asdict",
+    "assert_publish_retry_recovery",
     "build_identity_record",
     "canonical_float_bits",
     "compute_factor_identity_hash",
@@ -150,6 +156,7 @@ __all__ = [
     "pd",
     "pickle",
     "pq",
+    "publish_isolated_attempts",
     "re",
     "read_approved_values",
     "remove_published_factor",
@@ -164,4 +171,5 @@ __all__ = [
     "validate_factor_id",
     "validate_identity_record",
     "validate_sha256_hex",
+    "write_isolated_attempt",
 ]

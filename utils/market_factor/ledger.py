@@ -256,14 +256,26 @@ def _read_jsonl_cached(path: Path) -> tuple[list[dict[str, Any]], list[dict[str,
         return _update_cache_from_parse(key, path, st, Path(key).read_bytes(), file_digest=None)
 
 
+_LOCK_STATE = threading.local()
+
+
 @contextmanager
 def _write_lock(root: Path, parquet_root: Path, lock_path: Path) -> Iterator[None]:
-    root.mkdir(parents=True, exist_ok=True)
-    parquet_root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True); parquet_root.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path.resolve())
+    held: dict[str, int] = getattr(_LOCK_STATE, "held", None) or {}
+    _LOCK_STATE.held = held
+    if depth := held.get(key, 0):
+        held[key] = depth + 1
+        try: yield
+        finally: held[key] = depth
+        return
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
     try:
         with file_lock.locked(fd, file_lock.LOCK_EX):
-            yield
+            held[key] = 1
+            try: yield
+            finally: held.pop(key, None)
     finally:
         os.close(fd)
 

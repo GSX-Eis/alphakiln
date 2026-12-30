@@ -151,7 +151,7 @@ def verify_store(
     staging_leftovers = sorted(
         str(p.relative_to(root))
         for p in root.iterdir()
-        if p.name.startswith(".staging")
+        if p.name.startswith((".staging", ".init-staging"))
     ) if not filters else []
 
     ok = not (

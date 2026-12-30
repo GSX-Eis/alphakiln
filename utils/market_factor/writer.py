@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import shutil
@@ -179,18 +180,21 @@ def append_factor_values(
             to_write = _reindex_batch(to_write, sort_idx, strictly_sorted=True)
             del sort_idx
 
+        owner_prefix = _owner_tag(write_owner) if isinstance(write_owner, str) and write_owner.strip() else "anon"
         staging_dir = root / f".staging-{batch_id}-{uuid.uuid4().hex[:8]}"
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        (staging_dir / ".writer_meta.json").write_text(
-            json.dumps({"batch_id": batch_id, "factor_id": fid, "write_owner": write_owner, "pid": os.getpid()}, sort_keys=True),
-            encoding="utf-8",
-        )
+        init_dir = root / f".init-staging-{owner_prefix}-{batch_id}-{uuid.uuid4().hex[:8]}"
         shards_meta: list[dict[str, Any]] = []
         shards_written: list[str] = []
         replaced_dest_files: list[Path] = []
         committed = False
         total_rows = int(len(to_write))
         try:
+            init_dir.mkdir(parents=True, exist_ok=True)
+            with (init_dir / ".writer_meta.json").open("w", encoding="utf-8") as mf:
+                mf.write(json.dumps({"batch_id": batch_id, "factor_id": fid, "write_owner": write_owner, "pid": os.getpid()}, sort_keys=True))
+                mf.flush()
+                os.fsync(mf.fileno())
+            os.rename(init_dir, staging_dir)
             sid_ym = [str(s)[:7] for s in to_write.sid_uniques]
             unique_yms = sorted(set(sid_ym))
             ym_to_id = {ym: idx for idx, ym in enumerate(unique_yms)}
@@ -278,8 +282,9 @@ def append_factor_values(
                             dest_file.unlink()
                     except OSError:
                         pass
-            if staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
+            for tmp_dir in (init_dir, staging_dir):
+                if tmp_dir.exists():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
 
         return FactorWriteReceipt(
             batch_id=batch_id,
@@ -294,12 +299,33 @@ def append_factor_values(
         )
 
 
+def _owner_tag(write_owner: str) -> str:
+    return hashlib.sha256(write_owner.encode("utf-8")).hexdigest()[:12]
+
+
 def _cleanup_uncommitted_owned_locked(root: Path, parquet_root: Path, committed_batches: list[dict[str, Any]], write_owner: str) -> int:
     """Under writer lock, remove only uncommitted shards and staging dirs explicitly owned by ``write_owner``."""
     committed_pairs = {(str(b.get("factor_id") or ""), str(b.get("batch_id") or "")) for b in committed_batches if b.get("status") == "committed" and b.get("batch_id")}
     committed_paths = {str(s["part_path"]) for b in committed_batches if b.get("status") == "committed" for s in (b.get("shards") or ())}
+    init_prefix = f".init-staging-{_owner_tag(write_owner)}-"
     removed = 0
     for entry in (root.iterdir() if root.is_dir() else ()):
+        if entry.is_dir() and entry.name.startswith(init_prefix):
+            if any(child.name != ".writer_meta.json" or not child.is_file() for child in entry.iterdir()):
+                continue
+            meta_path = entry / ".writer_meta.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    meta = None
+                if isinstance(meta, dict):
+                    owner_val = meta.get("write_owner")
+                    if isinstance(owner_val, str) and owner_val.strip() and owner_val != write_owner:
+                        continue
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+            continue
         if not (entry.is_dir() and entry.name.startswith(".staging-")):
             continue
         meta_path = entry / ".writer_meta.json"

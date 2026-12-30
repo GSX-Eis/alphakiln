@@ -30,6 +30,7 @@ class MarketFactorValueStore:
         self.identities_path = self.root / "identities.jsonl"
         self.batches_path = self.root / "batches.jsonl"
         self.revision_bindings_path = self.root / "revision_bindings.jsonl"
+        self.attempts_root = self.root / "attempts"
         self.lock_path = self.root / ".ledger.lock"
         self.write_owner = write_owner
         self._last_read_plan: FactorReadPlan | None = None
@@ -239,6 +240,11 @@ class MarketFactorValueStore:
             batches_path=self.batches_path, write_lock=self._write_lock, load_committed_state=self._load_committed_state,
             write_owner=owner,
         )
+
+    def publish_isolated_attempts(self, run_id: str, **kwargs: Any) -> Any:
+        """Pre-clean owned leftovers under writer lock and deterministically commit isolated attempts."""
+        from .attempt_publisher import publish_isolated_attempts as _publish
+        return _publish(self, run_id, **kwargs)
 
     def verify_store(
         self, *, factor_id: str | None = None, frequency: str | None = None,
