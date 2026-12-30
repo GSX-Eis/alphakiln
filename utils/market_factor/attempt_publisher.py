@@ -151,7 +151,13 @@ def stage_factor_values_attempt(factor: Any, live_store: MarketFactorValueStore,
     return proxy.artifact, proxy.captured_calendar
 
 
-def _load_validated_attempt(cand_dir: Path, *, expected_run_id: str, resolve_cal: Callable[[str], Any]) -> tuple[_ValidatedAttempt | None, str | None, str | None]:
+def _load_validated_attempt(
+    cand_dir: Path,
+    *,
+    expected_run_id: str,
+    resolve_cal: Callable[[str], Any],
+    expected_factor_ids: frozenset[str] | None = None,
+) -> tuple[_ValidatedAttempt | None, str | None, str | None]:
     manifest_path = cand_dir / MANIFEST_FILENAME
     if not manifest_path.is_file(): return None, "missing_manifest", None
     parsed_fid: str | None = None
@@ -163,6 +169,8 @@ def _load_validated_attempt(cand_dir: Path, *, expected_run_id: str, resolve_cal
             return None, "invalid_manifest_header", parsed_fid
         seq, worker_id = _pos_int(m.get("attempt_seq"), "attempt_seq"), _safe_seg(m.get("worker_id"), "worker_id")
         fid = parsed_fid = validate_factor_id(str(m.get("factor_id") or ""))
+        if expected_factor_ids is not None and fid not in expected_factor_ids:
+            return None, "unexpected_factor_id", None
         fhash = validate_sha256_hex(str(m.get("factor_identity_hash") or ""), "factor_identity_hash")
         row_count, expected_sha = _pos_int(m.get("row_count"), "row_count"), validate_sha256_hex(str(m.get("data_sha256") or ""), "data_sha256")
         id_rec = _validate_identity_record(m["identity_record"], expected_hash=fhash, expected_factor_id=fid, for_write=True) if m.get("identity_record") is not None else None
@@ -227,19 +235,27 @@ class AttemptPublisher:
     ) -> AttemptPublishResult:
         safe_run = _safe_seg(run_id, "run_id"); run_dir = self.attempts_root / safe_run
         if not run_dir.is_dir(): raise AttemptPublishError(f"Attempt run directory does not exist: {run_dir}")
+        expected_set = (
+            frozenset(validate_factor_id(f) for f in expected_factor_ids)
+            if expected_factor_ids is not None
+            else None
+        )
         _rcal = lambda fid: calendars_by_factor[fid] if (calendars_by_factor is not None and fid in calendars_by_factor) else calendar
         valid_by_factor: dict[str, list[_ValidatedAttempt]] = {}; skipped: list[dict[str, str]] = []; failed_factors: set[str] = set()
         for entry in sorted(run_dir.iterdir(), key=lambda p: p.name):
             if not entry.is_dir() or entry.name.startswith("."): continue
-            valid, reason, parsed_fid = _load_validated_attempt(entry, expected_run_id=safe_run, resolve_cal=_rcal)
+            valid, reason, parsed_fid = _load_validated_attempt(
+                entry,
+                expected_run_id=safe_run,
+                resolve_cal=_rcal,
+                expected_factor_ids=expected_set,
+            )
             if valid is not None: valid_by_factor.setdefault(valid.factor_id, []).append(valid)
             else:
                 skipped.append({"attempt_id": entry.name, "reason": reason or "invalid_attempt"})
                 if parsed_fid is not None: failed_factors.add(parsed_fid)
-        if expected_factor_ids is not None:
-            expected_set = {validate_factor_id(f) for f in expected_factor_ids}
+        if expected_set is not None:
             if missing := sorted(expected_set - set(valid_by_factor)): raise AttemptPublishError(f"Missing valid attempts for expected factors {missing}; skipped={skipped}")
-            valid_by_factor = {fid: cands for fid, cands in valid_by_factor.items() if fid in expected_set}
         elif orphaned := sorted(failed_factors - set(valid_by_factor)):
             raise AttemptPublishError(f"All attempts corrupt/incomplete for factor(s) {orphaned}; skipped={skipped}")
         if not valid_by_factor: raise AttemptPublishError(f"No valid complete attempts found under {run_dir}; skipped={skipped}")
