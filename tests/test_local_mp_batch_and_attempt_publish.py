@@ -1720,37 +1720,129 @@ def test_g2b_1_attempt_publisher_fail_closed_before_write_when_all_uncommittable
     assert rep["identity_count"] == 0
 
 
-def test_g2b_2_serial_worker_enforces_blas_threads_and_memory_limit_with_restore(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "prewarm_spec",
+    [
+        pytest.param(0, id="cold"),
+        pytest.param(
+            128,
+            id="warm_128mb_brk",
+            marks=pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux glibc brk RLIMIT_AS probe"),
+        ),
+        pytest.param(
+            "libc_1152mb",
+            id="retained_1152mb_heap",
+            marks=pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux glibc heap RLIMIT_AS probe"),
+        ),
+    ],
+)
+def test_g2b_2_serial_worker_enforces_blas_threads_and_memory_limit_with_restore(
+    tmp_path: Path, prewarm_spec: int | str,
+) -> None:
     """G2B-2 (CB-6): 1w enforces live BLAS threadpool=1 and Linux RLIMIT_AS 64MB cap, records MemoryError, and restores caller state."""
+    from contextlib import nullcontext
+    import ctypes
+    import errno
+    import gc
+    import mmap
+    from unittest import mock
+
     from threadpoolctl import threadpool_info, threadpool_limits
+    from backtest_and_analysis import _local_mp_worker as worker
 
     try:
         import resource as _res_mod
     except ImportError:
         _res_mod = None  # type: ignore[assignment]
 
-    seen: dict[str, Any] = {"allocated": False, "blas": [], "openmp": []}
+    has_linux_rlimit = sys.platform.startswith("linux") and _res_mod is not None and hasattr(_res_mod, "RLIMIT_AS")
+    real_read_vm_size = worker._read_linux_vm_size_bytes
+    vm_snapshots: list[int | None] = []
+
+    def _record_vm_size() -> int | None:
+        snap = real_read_vm_size()
+        vm_snapshots.append(snap)
+        return snap
+
+    seen: dict[str, Any] = {"allocated": False, "blas": [], "openmp": [], "rlimit_in": None}
 
     def build(task: FactorBatchTask, conn: Any) -> Any:
         pools = threadpool_info()
         seen["blas"] = [int(p["num_threads"]) for p in pools if p.get("user_api") == "blas"]
         seen["openmp"] = [int(p["num_threads"]) for p in pools if p.get("user_api") == "openmp"]
-        buf = np.full(72 * 1024**2, 1, dtype=np.uint8)
-        seen["allocated"] = bool(buf.nbytes > 64 * 1024**2)
+        if has_linux_rlimit and _res_mod is not None:
+            # Request a fresh anonymous kernel mapping strictly above live RLIMIT_AS headroom so glibc heap reuse
+            # or async thread-stack teardown in shared xdist workers cannot bypass RLIMIT_AS (NERE-3758).
+            rlimit_in = _res_mod.getrlimit(_res_mod.RLIMIT_AS)
+            seen["rlimit_in"] = rlimit_in
+            vm_now = real_read_vm_size()
+            over_budget = 72 * 1024**2
+            if vm_now is not None and rlimit_in[0] != _res_mod.RLIM_INFINITY:
+                over_budget = max(over_budget, max(0, rlimit_in[0] - vm_now) + 8 * 1024**2)
+            try:
+                mm = mmap.mmap(-1, over_budget)
+            except OSError as exc:
+                if exc.errno == errno.ENOMEM:
+                    raise MemoryError(f"Unable to allocate {over_budget} bytes under RLIMIT_AS") from exc
+                raise
+            try:
+                mm[0] = 1
+                seen["allocated"] = bool(len(mm) > 64 * 1024**2)
+            finally:
+                mm.close()
+        else:
+            buf = np.empty(72 * 1024**2, dtype=np.uint8)
+            buf[0] = 1
+            seen["allocated"] = bool(buf.nbytes > 64 * 1024**2)
         raise ValueError("probe complete")
 
+    brk_pin: bytearray | None = None
+    libc: Any = None
+    libc_blocks: list[Any] = []
+    libc_pin: Any = None
     orig_rlimit = _res_mod.getrlimit(_res_mod.RLIMIT_AS) if (_res_mod is not None and hasattr(_res_mod, "RLIMIT_AS")) else None
     store = MarketFactorValueStore(tmp_path / "store", write_owner="g2b2-1w")
     store.root.mkdir(parents=True, exist_ok=True)
-    with threadpool_limits(limits=2, user_api="blas"):
-        outer_blas_before = [int(p["num_threads"]) for p in threadpool_info() if p.get("user_api") == "blas"]
-        res = run_local_mp_batch(
-            [FactorBatchTask("synthetic", "1d", "pool")],
-            store=store, run_id="review_g2b2",
-            factor_factory=build,
-            config=LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=64),
-        )
-        outer_blas_after = [int(p["num_threads"]) for p in threadpool_info() if p.get("user_api") == "blas"]
+    try:
+        if has_linux_rlimit and isinstance(prewarm_spec, int) and prewarm_spec > 0:
+            blocks = [bytearray(64 * 1024) for _ in range(prewarm_spec * 16)]
+            brk_pin = bytearray(64 * 1024)
+            del blocks
+            gc.collect()
+        elif has_linux_rlimit and prewarm_spec == "libc_1152mb":
+            libc = ctypes.CDLL(None)
+            libc.malloc.argtypes = [ctypes.c_size_t]
+            libc.malloc.restype = ctypes.c_void_p
+            libc.free.argtypes = [ctypes.c_void_p]
+            libc.free.restype = None
+            libc_blocks = [libc.malloc(64 * 1024) for _ in range(1152 * 16)]
+            libc_pin = libc.malloc(64 * 1024)
+            assert libc_pin and all(libc_blocks)
+            for block in libc_blocks:
+                libc.free(block)
+            libc_blocks.clear()
+        vm_patch = mock.patch.object(worker, "_read_linux_vm_size_bytes", _record_vm_size) if has_linux_rlimit else nullcontext()
+        with vm_patch, threadpool_limits(limits=2, user_api="blas"):
+            outer_blas_before = [int(p["num_threads"]) for p in threadpool_info() if p.get("user_api") == "blas"]
+            res = run_local_mp_batch(
+                [FactorBatchTask("synthetic", "1d", "pool")],
+                store=store, run_id="review_g2b2",
+                factor_factory=build,
+                config=LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=64),
+            )
+            outer_blas_after = [int(p["num_threads"]) for p in threadpool_info() if p.get("user_api") == "blas"]
+    finally:
+        if libc is not None:
+            for block in libc_blocks:
+                if block:
+                    libc.free(block)
+            libc_blocks.clear()
+            if libc_pin:
+                libc.free(libc_pin)
+                libc_pin = None
+        if brk_pin is not None:
+            brk_pin = None
+            gc.collect()
 
     if outer_blas_before:
         assert seen["blas"] and max(seen["blas"]) == 1
@@ -1762,7 +1854,11 @@ def test_g2b_2_serial_worker_enforces_blas_threads_and_memory_limit_with_restore
     assert store.verify_store()["ok"] is True
     if orig_rlimit is not None:
         assert _res_mod.getrlimit(_res_mod.RLIMIT_AS) == orig_rlimit
-    if sys.platform.startswith("linux"):
+    if has_linux_rlimit and _res_mod is not None and orig_rlimit is not None:
+        assert len(vm_snapshots) == 1 and vm_snapshots[0] is not None
+        expected_limits = [vm_snapshots[0] + (64 << 20)]
+        expected_limits.extend(limit for limit in orig_rlimit if limit != _res_mod.RLIM_INFINITY)
+        assert seen["rlimit_in"] == (min(expected_limits), orig_rlimit[1])
         assert not seen["allocated"]
         assert any("allocate" in err["error"].lower() or "memory" in err["error"].lower() for err in res.errors)
 
