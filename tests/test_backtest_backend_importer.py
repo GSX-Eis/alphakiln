@@ -235,7 +235,8 @@ def test_ce4_i3_roll_gap_clean_vs_polluted_equity(tmp_path: Path, case: str, rea
         assert result.ok and all(check.passed for check in result.checks)
         if case == "pnl_roundoff":
             assert result.daily_net_pnl == dict.fromkeys((_S0, _S1, _S2), 0.0)
-            assert compute_record_metrics(result.record, book=_CAP, capital_base=_CAP).sharpe > 2
+            raw = compute_record_metrics(result.record, book=_CAP, capital_base=_CAP)
+            assert raw.sharpe is None and raw.returns is not None and raw.returns > 0.0
             verified = compute_record_metrics(
                 result.record, book=_CAP, capital_base=_CAP, verified_daily_pnl=result.daily_net_pnl,
             )
