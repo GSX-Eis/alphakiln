@@ -117,16 +117,114 @@ def _freeze_index(idx: pd.Index) -> None:
     _freeze_buffer(getattr(idx, "_data", None))
 
 
-def _freeze_column(series: pd.Series) -> tuple[Any, bool]:
-    """Copy a column into private read-only storage; flag mutable object containers."""
+def _is_ro_buffer_chain(arr: Any) -> bool:
+    """Return True iff ndarray and every object along its .base/memoryview chain are strictly read-only."""
+    if not isinstance(arr, np.ndarray):
+        return False
+    cur: Any = arr
+    while cur is not None:
+        if isinstance(cur, np.ndarray):
+            if cur.flags.writeable:
+                return False
+            cur = cur.base
+        elif isinstance(cur, memoryview):
+            if not cur.readonly:
+                return False
+            cur = cur.obj
+        elif isinstance(cur, bytes):
+            return True
+        else:
+            return False
+    return True
+
+
+def _same_ndarray_extent(a: np.ndarray, b: np.ndarray) -> bool:
+    return a is b or (a.size > 0 and a.dtype == b.dtype and a.shape == b.shape and a.strides == b.strides and a.ctypes.data == b.ctypes.data)
+
+
+def _unwrap_ro_view(arr: np.ndarray) -> np.ndarray:
+    while isinstance(arr.base, np.ndarray) and not arr.base.flags.writeable and _same_ndarray_extent(arr, arr.base):
+        arr = arr.base
+    return arr
+
+
+def _is_ro_extension_array(arr: Any) -> bool:
+    found = False
+    for attr in ("_ndarray", "_data", "_mask", "_codes"):
+        if isinstance(buf := getattr(arr, attr, None), np.ndarray):
+            if not _is_ro_buffer_chain(buf):
+                return False
+            found = True
+    return found
+
+
+def _lookup_verified_ro_ndarray(raw: np.ndarray, verified_ro: Mapping[int, tuple[Any, bool]]) -> np.ndarray | None:
+    if raw.flags.writeable:
+        return None
+    cur: Any = raw
+    while isinstance(cur, np.ndarray):
+        if cur.flags.writeable:
+            return None
+        if (entry := verified_ro.get(id(cur))) is not None:
+            pinned, has_mut = entry
+            if pinned is cur and not has_mut and raw.dtype == cur.dtype and _is_ro_buffer_chain(cur):
+                return cur if _same_ndarray_extent(raw, cur) else raw
+        cur = cur.base
+    return None
+
+
+def _lookup_verified_ro_extension(src: Any, verified_ro: Mapping[int, tuple[Any, bool]]) -> Any | None:
+    if (entry := verified_ro.get(id(src))) is not None:
+        pinned, has_mut = entry
+        if pinned is src and not has_mut and _is_ro_extension_array(src):
+            return pinned
+    if type(src) not in (pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray):
+        return None
+    inner = getattr(src, "_ndarray", None)
+    if not isinstance(inner, np.ndarray) or inner.flags.writeable:
+        return None
+    cur: Any = inner
+    while isinstance(cur, np.ndarray) and not cur.flags.writeable:
+        if (entry := verified_ro.get(id(cur))) is not None:
+            pinned, has_mut = entry
+            if not has_mut and _is_ro_buffer_chain(cur):
+                if type(pinned) is type(src) and pinned.dtype == src.dtype and getattr(pinned, "_ndarray", None) is cur:
+                    return pinned if _same_ndarray_extent(inner, cur) else src
+                if pinned is cur and inner.dtype == cur.dtype:
+                    reused = cur if _same_ndarray_extent(inner, cur) else inner
+                    return type(src)._simple_new(reused, dtype=src.dtype)
+        cur = cur.base
+    return None
+
+
+def _freeze_column(
+    series: pd.Series,
+    *,
+    verified_ro: Mapping[int, tuple[Any, bool]] | None = None,
+) -> tuple[Any, bool]:
+    """Copy a column into private read-only storage; reuse strictly read-only/verified columns zero-copy."""
     if not isinstance(series.dtype, pd.api.extensions.ExtensionDtype):
+        vals = series._values
+        if isinstance(vals, np.ndarray) and not vals.flags.writeable:
+            if verified_ro is not None and (hit := _lookup_verified_ro_ndarray(vals, verified_ro)) is not None:
+                return hit, False
+            if vals.dtype != object and not vals.dtype.hasobject and _is_ro_buffer_chain(vals):
+                return _unwrap_ro_view(vals), False
         raw = series.to_numpy(copy=True)
         has_mut = _has_mutable_objects(raw)
         if has_mut:
             raw = copy.deepcopy(raw)
         raw.setflags(write=False)
         return raw, has_mut
-    arr = series.array.copy()
+    src = series.array
+    if verified_ro is not None and (hit_ext := _lookup_verified_ro_extension(src, verified_ro)) is not None:
+        return hit_ext, False
+    if type(src) in (pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray):
+        inner = getattr(src, "_ndarray", None)
+        if isinstance(inner, np.ndarray) and not inner.flags.writeable and _is_ro_buffer_chain(inner):
+            unwrapped = _unwrap_ro_view(inner)
+            return (src if unwrapped is inner else type(src)._simple_new(unwrapped, dtype=src.dtype)), False
+    arr = src.copy()
     inner = getattr(arr, "_ndarray", None)
     has_mut = isinstance(inner, np.ndarray) and (inner.dtype == object or inner.dtype.hasobject) and _has_mutable_objects(inner)
     if has_mut:
@@ -145,8 +243,12 @@ class _SafeFrozenFrame:
     attrs: dict[str, Any]
 
     @classmethod
-    def from_dataframe(cls, frame: pd.DataFrame) -> _SafeFrozenFrame:
-        cols = tuple((col, *_freeze_column(frame.iloc[:, i])) for i, col in enumerate(frame.columns))
+    def from_dataframe(
+        cls,
+        frame: pd.DataFrame,
+        verified_ro: Mapping[int, tuple[Any, bool]] | None = None,
+    ) -> _SafeFrozenFrame:
+        cols = tuple((col, *_freeze_column(frame.iloc[:, i], verified_ro=verified_ro)) for i, col in enumerate(frame.columns))
         idx = frame.index.copy()
         idx_vals = getattr(idx, "_values", None)
         idx_mut = isinstance(idx_vals, np.ndarray) and (idx_vals.dtype == object or idx_vals.dtype.hasobject) and _has_mutable_objects(idx_vals)
@@ -244,6 +346,39 @@ def _hash_expected_grid(expected: pd.DataFrame) -> tuple[str, tuple[str, ...]] |
     return hasher.hexdigest(), tuple(str(x) for x in pd.unique(expected["instrument_id"]))
 
 
+def _ro_expected_grid_buffers(expected: Any) -> tuple[tuple[Any, Any], ...] | None:
+    if not isinstance(expected, pd.DataFrame) or not expected.columns.is_unique or not set(_GRID_KEY_COLUMNS) <= set(expected.columns):
+        return None
+    sigs: list[tuple[Any, Any]] = []
+    for col in _GRID_KEY_COLUMNS:
+        series = expected[col]
+        vals = series._values
+        buf = getattr(vals, "_ndarray", vals) if isinstance(series.dtype, pd.api.extensions.ExtensionDtype) else vals
+        if not _is_ro_buffer_chain(buf):
+            return None
+        sigs.append((_unwrap_ro_view(buf), series.dtype))
+    return tuple(sigs)
+
+
+def _hash_expected_grid_cached(
+    expected: Any,
+    cache: dict[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] | None,
+) -> tuple[str, tuple[str, ...]] | None:
+    if cache is not None and isinstance(expected, pd.DataFrame):
+        entry = cache.get(id(expected))
+        if (
+            entry is not None
+            and entry[0] is expected
+            and (sigs := _ro_expected_grid_buffers(expected)) is not None
+            and all(a[0] is b[0] and a[1] == b[1] for a, b in zip(sigs, entry[1]))
+        ):
+            return entry[2]
+    info = _hash_expected_grid(expected)
+    if info is not None and cache is not None and (sigs := _ro_expected_grid_buffers(expected)) is not None:
+        cache[id(expected)] = (expected, sigs, info)
+    return info
+
+
 def _opt_str(value: Any) -> Any:
     return None if value is None else (value if isinstance(value, str) else _INVALID)
 
@@ -253,7 +388,14 @@ def _resolve_bar_feed_revision(factor: Any, slot: Any) -> tuple[Any, Any, Any] |
     return resolve_reliable_data_revision(SimpleNamespace(source_revision=getattr(factor, "source_revision", None)), slot)
 
 
-def _build_shared_bar_key(factor: Any, *, expected: Any, as_of: Any, adjust_signal: bool) -> tuple[str, tuple[Any, ...]] | None:
+def _build_shared_bar_key(
+    factor: Any,
+    *,
+    expected: Any,
+    as_of: Any,
+    adjust_signal: bool,
+    expected_hash_cache: dict[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] | None = None,
+) -> tuple[str, tuple[Any, ...]] | None:
     """Construct a fail-closed cache key for _read_slot_bars; return None if unverifiable."""
     active_window = getattr(factor, "_slot_input_window", None)
     if expected is None and active_window is not None:
@@ -292,7 +434,7 @@ def _build_shared_bar_key(factor: Any, *, expected: Any, as_of: Any, adjust_sign
     universe, all_stocks = getattr(slot, "universe", None), getattr(factor, "all_stocks", None)
     meta_scope: list[str] | None = None
     if eff_expected is not None:
-        if (grid_info := _hash_expected_grid(eff_expected)) is None:
+        if (grid_info := _hash_expected_grid_cached(eff_expected, expected_hash_cache)) is None:
             return None
         grid_digest, expected_insts = grid_info
         if getattr(universe, "instrument_metadata", None) is not None:

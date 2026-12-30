@@ -2441,7 +2441,9 @@ def _prepare_bar_window_input(
     factor: Any, bars: pd.DataFrame | None, window_raw: pd.DataFrame, calendars: Any,
     *, pit_enabled: bool, pit_factor_col: str, pit_as_of: Any = None,
     pre_adjusted: pd.DataFrame | None = None, pre_adjusted_bars: pd.DataFrame | None = None,
+    readonly_output: bool = False,
 ) -> pd.DataFrame:
+    from utils.pit import ADJUSTABLE_PRICE_FIELDS
     from utils.price_adjustment import adjust_signal_grid_prices
 
     window_bars = (
@@ -2467,15 +2469,36 @@ def _prepare_bar_window_input(
     elif pit_enabled and callable(adjust_bars) and window_bars is not None:
         expected_insts = set(window_raw["instrument_id"].unique()) if "instrument_id" in window_raw.columns and not window_raw.empty else set()
         window_insts = set(window_bars["instrument_id"].unique()) if "instrument_id" in window_bars.columns and not window_bars.empty else set()
-        window_bars, window_input = slot_replay._apply_dynamic_pit_slice(
-            factor, slot, window_bars, window_raw.copy(deep=False), resolved_as_of, expected_insts, window_insts,
-        )
+        if readonly_output and window_raw.columns.is_unique and not window_raw.empty and set(_BAR_KEYS) <= set(window_raw.columns):
+            adj_cols = [c for c in (*ADJUSTABLE_PRICE_FIELDS, "volume", "factor", "money") if c in window_bars.columns and c in window_raw.columns and c not in _BAR_KEYS]
+            raw_sub = pd.DataFrame({c: window_raw[c]._values for c in (*_BAR_KEYS, *adj_cols)}, index=window_raw.index, copy=False)
+            raw_sub.attrs = dict(getattr(window_raw, "attrs", {}) or {})
+            orig_bars = window_bars
+            window_bars, adj_part = slot_replay._apply_dynamic_pit_slice(
+                factor, slot, orig_bars, raw_sub, resolved_as_of, expected_insts, window_insts,
+            )
+            if len(adj_part) == len(window_raw) and adj_part.index.equals(window_raw.index):
+                adj_set = set(adj_cols)
+                cols_map = {c: (adj_part[c]._values if c in adj_set and c in adj_part.columns else window_raw[c]._values) for c in window_raw.columns}
+                for c in adj_part.columns:
+                    if c not in cols_map:
+                        cols_map[c] = adj_part[c]._values
+                window_input = pd.DataFrame(cols_map, index=window_raw.index, copy=False)
+                window_input.attrs = dict(getattr(adj_part, "attrs", {}) or {})
+            else:
+                window_bars, window_input = slot_replay._apply_dynamic_pit_slice(
+                    factor, slot, orig_bars, window_raw.copy(deep=False), resolved_as_of, expected_insts, window_insts,
+                )
+        else:
+            window_bars, window_input = slot_replay._apply_dynamic_pit_slice(
+                factor, slot, window_bars, window_raw.copy(deep=False), resolved_as_of, expected_insts, window_insts,
+            )
     elif pit_enabled:
         window_input = adjust_signal_grid_prices(window_raw, factor_column=pit_factor_col, pit_as_of=resolved_as_of)
     else:
         raw_plain = window_raw.copy(deep=False)
         raw_plain.attrs = _strip_coverage_attrs(getattr(window_raw, "attrs", None))
-        window_input = raw_plain.copy()
+        window_input = raw_plain if readonly_output else raw_plain.copy()
     if hasattr(window_input, "attrs"):
         window_input.attrs = _strip_coverage_attrs(window_input.attrs)
         if window_bars is not None:
@@ -3932,7 +3955,7 @@ def _run_dynamic_bar_truncation_checks(
     if pit_enabled and gate_ctx is not None and bar_cache_key is not None:
         baseline_key = f"{bar_cache_key}|pit_baseline_v1|{pit_factor_col}|{_normalize_as_of_key(max_cutoff)}"
         def _build_pit_baseline() -> tuple[pd.DataFrame | None, pd.DataFrame]:
-            adj_in = _prepare_bar_window_input(factor, bars, raw_work.copy(), calendars, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=max_cutoff)
+            adj_in = _prepare_bar_window_input(factor, bars, raw_work, calendars, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=max_cutoff, readonly_output=True)
             return getattr(factor, "market_bars", None), adj_in
         fixed_full_bars, fixed_full_in = gate_ctx.get_or_build_baseline(baseline_key, _build_pit_baseline)
         _bind_bar_context(factor, fixed_full_bars, fixed_full_in, calendars)
@@ -4552,6 +4575,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
 def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, Any], n_truncations: int, n_pit_samples: int, rng: np.random.Generator, pit_enabled: bool, pit_factor_col: str, rtol: float, atol: float, bar_factor_frame: Any, price_adjusted_attr: str, _chunk_barrier: bool = False):
     """Scope-Bound two-stage causal gate: hoisted single-day Stage-1 isolation/I7/parity + full-history Stage-2 matrix gate."""
     from dataclasses import replace
+    from utils.slots import intraday_tensor_stage1 as tensor_stage1
     from utils.slots.frame_helpers import _clone_slot_attrs
     from utils.slots.intraday_clock import build_intraday_session_schedule
 
@@ -4566,7 +4590,27 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
     pfn, declared_psi = (bar_bridge._pool_mask if dyn_active else None), _declared_price_scale_invariant(factor)
     sess_avail = schedule.session_available_at
     checks = ["stage1_single_day_isolation", "random_time_truncation"]
-    _run_s1 = lambda win_in, per_session=True: intraday_streaming.reduce_stage1_bar_grid(factor, win_in, pool_mask_fn=pfn, per_session=per_session)
+    cur_tensor_scope: tuple[BatchSharedCausalGateContext, str, pd.DataFrame] | None = None
+
+    def _run_s1(win_in: pd.DataFrame, per_session: bool = True) -> pd.DataFrame:
+        cached_base = None
+        if (
+            not per_session
+            and cur_tensor_scope is not None
+            and win_in is cur_tensor_scope[2]
+            and not win_in.empty
+            and tensor_stage1.factor_supports_tensor_stage1(factor)
+        ):
+            t_ctx, t_bl_key, _ = cur_tensor_scope
+            t_fields = tensor_stage1.resolve_stage1_tensor_fields(factor)
+            cached_base = t_ctx.get_or_build_tensor_base(
+                t_bl_key,
+                t_fields,
+                lambda: tensor_stage1._build_tensor_base(win_in, pool_mask=None, fields=t_fields, attrs=None),
+            )
+        return intraday_streaming.reduce_stage1_bar_grid(
+            factor, win_in, pool_mask_fn=pfn, per_session=per_session, cached_tensor_base=cached_base,
+        )
 
     def _rec_s1(act: pd.DataFrame, exp: pd.DataFrame, f_cols: list[str], label: str, ctype: str, reason: str) -> bool:
         ok_v, diff_v, nan_v, smps, _ = _compare_stage1_frames(act, exp, feature_cols=f_cols, cutoff_label=label, check_type=ctype, rtol=rtol, atol=atol)
@@ -4676,16 +4720,35 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                 pit_skip_reasons.add("no_price_or_volume_columns")
                 if s in planned_pit_set: pit_shortfall += 1
 
-    for c_idx, (c_sessions, chunk_clock) in enumerate(intraday_streaming.iter_session_chunks(chunk_schedule, chunk_sessions)):
-        if schedule.has_nat_available_at:
-            chunk_clock = chunk_clock.loc[chunk_clock[_AVAILABLE].notna()]
-            if chunk_clock.empty:
-                seen_sessions.update(c_sessions)
-                continue
+    def _iter_gate_chunks():
+        if not _chunk_barrier:
+            for c_idx_s, (c_sess_s, c_clk_s) in enumerate(intraday_streaming.iter_session_chunks(chunk_schedule, chunk_sessions)):
+                if schedule.has_nat_available_at:
+                    c_clk_s = c_clk_s.loc[c_clk_s[_AVAILABLE].notna()]
+                yield c_idx_s, c_sess_s, c_clk_s
+            return
+        for c_idx_b, start in enumerate(range(0, len(chunk_schedule.sessions), chunk_sessions)):
+            yield c_idx_b, list(chunk_schedule.sessions[start : start + chunk_sessions]), None
+
+    for c_idx, c_sessions, chunk_clock in _iter_gate_chunks():
         if _chunk_barrier:
             yield ("chunk", c_idx)
+            gate_ctx = get_active_batch_causal_gate_context()
+            def _build_chunk_clock() -> pd.DataFrame:
+                part = next(intraday_streaming.iter_session_chunks(replace(chunk_schedule, sessions=tuple(c_sessions)), len(c_sessions)), None)
+                clk = part[1] if part is not None else pd.DataFrame()
+                return clk.loc[clk[_AVAILABLE].notna()] if (schedule.has_nat_available_at and not clk.empty) else clk
+            chunk_clock = (
+                gate_ctx.get_or_build_chunk_clock((chunk_schedule.signature, c_idx, tuple(c_sessions)), _build_chunk_clock)
+                if gate_ctx is not None
+                else _build_chunk_clock()
+            )
+        else:
+            gate_ctx = get_active_batch_causal_gate_context()
+        if chunk_clock.empty:
+            seen_sessions.update(c_sessions)
+            continue
         cc = chunk_clock[_AVAILABLE].max()
-        gate_ctx = get_active_batch_causal_gate_context()
         c_bars, c_raw, c_cals = _read_gate_slot_bars(factor, execution=False, expected=chunk_clock, as_of=cc, adjust_signal=False)
         if getattr(c_bars, "attrs", {}).get(price_adjusted_attr) or getattr(c_raw, "attrs", {}).get(price_adjusted_attr):
             return False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
@@ -4693,12 +4756,14 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
         if gate_ctx is not None and bar_key is not None:
             bl_key = f"{bar_key}|s1_chunk_v1|{pit_enabled}|{pit_factor_col}|{_normalize_as_of_key(cc)}"
             def _build_chunk_in() -> tuple[pd.DataFrame | None, pd.DataFrame]:
-                ci = _prepare_bar_window_input(factor, c_bars, c_raw, c_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc)
+                ci = _prepare_bar_window_input(factor, c_bars, c_raw, c_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc, readonly_output=True)
                 return getattr(factor, "market_bars", None), ci
             c_adj_bars, c_in = gate_ctx.get_or_build_baseline(bl_key, _build_chunk_in)
             _bind_bar_context(factor, c_adj_bars, c_in, c_cals)
+            cur_tensor_scope = (gate_ctx, bl_key, c_in)
         else:
             c_in = _prepare_bar_window_input(factor, c_bars, c_raw, c_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc)
+            cur_tensor_scope = None
         c_splits = []
         if pit_factor_col in c_raw.columns and not c_raw.empty:
             obs_f = c_raw.loc[c_raw["observed"], ["session_id", "instrument_id", pit_factor_col]].drop_duplicates(subset=["session_id", "instrument_id"], keep="last").sort_values(["session_id", "instrument_id"])
@@ -4858,6 +4923,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                         par_done = True
                         par_raw_parts.clear(); par_bars_parts.clear(); par_red_parts.clear(); par_cals.clear()
                 del par_red, s2_probe
+        cur_tensor_scope = None
         prev_c_in = c_in if len(c_sessions) == 1 else None
         del c_bars, c_raw, c_in, c_red, ref_red, chunk_clock
         if state["reason"] is not None:
@@ -4889,7 +4955,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                 if gate_ctx is not None and bar_key is not None:
                     bl_key = f"{bar_key}|s1_chunk_v1|True|{pit_factor_col}|{_normalize_as_of_key(s_cc)}"
                     def _build_bf_in() -> tuple[pd.DataFrame | None, pd.DataFrame]:
-                        ci = _prepare_bar_window_input(factor, sb, sr, sc, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=s_cc)
+                        ci = _prepare_bar_window_input(factor, sb, sr, sc, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=s_cc, readonly_output=True)
                         return getattr(factor, "market_bars", None), ci
                     s_adj_bars, si = gate_ctx.get_or_build_baseline(bl_key, _build_bf_in)
                     _bind_bar_context(factor, s_adj_bars, si, sc)
