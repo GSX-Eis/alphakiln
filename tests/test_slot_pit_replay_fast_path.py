@@ -2526,3 +2526,518 @@ def test_nere3705_r2_p0_2_frozen_frame_isolates_inputs(field: str) -> None:
         else:
             first["extra"].iat[0]["items"].append(2)
             assert getter()["extra"].iat[0]["items"] == [1]
+
+
+# --- NERE-3706: 5min sparse-safe 3D FP64 Stage-1 tensor reduction tests (S2-1..S2-5) ---
+
+def _make_synthetic_5min_grid(
+    sessions: list[str],
+    instruments: list[str],
+    *,
+    bars_by_session: dict[str, int] | None = None,
+    price_scales: dict[str, float] | None = None,
+    micro_amp: dict[str, float] | None = None,
+    seed: int = 3706,
+) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    rows: list[dict[str, object]] = []
+    for s_idx, sid in enumerate(sessions):
+        n_bars = (bars_by_session or {}).get(sid, 12)
+        base_ts = pd.Timestamp(f"{sid} 01:35:00+00:00")
+        times = [base_ts + pd.Timedelta(minutes=5 * b) for b in range(n_bars)]
+        for i_idx, inst in enumerate(instruments):
+            scale = (price_scales or {}).get(inst, 20.0 + 5.0 * i_idx)
+            amp = (micro_amp or {}).get(inst, 0.01 * scale)
+            drift = np.cumsum(rng.normal(0.0, amp, size=n_bars))
+            opens = scale + drift
+            closes = opens + rng.normal(0.0, 0.5 * amp, size=n_bars)
+            highs = np.maximum(opens, closes) + np.abs(rng.normal(0.0, 0.25 * amp, size=n_bars))
+            lows = np.minimum(opens, closes) - np.abs(rng.normal(0.0, 0.25 * amp, size=n_bars))
+            vols = np.abs(rng.normal(1_000.0, 250.0, size=n_bars)) + 50.0
+            amts = closes * vols
+            for b in range(n_bars):
+                rows.append({
+                    "timestamp_utc": times[b],
+                    "instrument_id": inst,
+                    "session_id": sid,
+                    "observed": True,
+                    "is_complete": True,
+                    "open": float(opens[b]),
+                    "high": float(highs[b]),
+                    "low": float(lows[b]),
+                    "close": float(closes[b]),
+                    "volume": float(vols[b]),
+                    "amount": float(amts[b]),
+                })
+    df = pd.DataFrame(rows).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True)
+    df.attrs = {"calendar_hash": {"XSHG": "synthetic"}, "meta": {"tags": ["orig"]}}
+    return df
+
+
+class _RichTensorTwoStageFactor:
+    """Dual-path (Pandas + 3D FP64 tensor) dimensionless 5min->1d factor for NERE-3706 parity tests."""
+
+    STAGE1_TENSOR_FIELDS = ("open", "close", "volume", "amount")
+
+    def __init__(self, *, enable_tensor: bool = True, dynamic_pool_mode: str = "both", window_days: int = 3) -> None:
+        self.ENABLE_STAGE1_TENSOR = enable_tensor
+        self.dynamic_pool_mode = dynamic_pool_mode
+        self.window_days = window_days
+        self.session_calls = 0
+        self.tensor_calls = 0
+        self.last_tensor_view = None
+
+    def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+        self.session_calls += 1
+        obs = bar_chunk.loc[bar_chunk["observed"]].sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+        if obs.empty:
+            return pd.DataFrame({
+                "session_id": pd.Series(dtype=str),
+                "instrument_id": pd.Series(dtype=str),
+                "intra_ret": pd.Series(dtype=float),
+                "close_std": pd.Series(dtype=float),
+                "vwap_rel": pd.Series(dtype=float),
+                "pv_corr": pd.Series(dtype=float),
+            })
+        records: list[dict[str, object]] = []
+        for (sid, inst), g in obs.groupby(["session_id", "instrument_id"], sort=False):
+            op = g["open"].dropna()
+            cl = g["close"].dropna()
+            vol = g["volume"].dropna()
+            amt = g["amount"].dropna()
+            intra_ret = float(cl.iloc[-1] / op.iloc[0] - 1.0) if (len(op) > 0 and len(cl) > 0 and op.iloc[0] != 0.0) else np.nan
+            c_std = float(cl.std(ddof=1)) if len(cl) >= 2 else np.nan
+            v_sum = float(vol.sum()) if len(vol) > 0 else np.nan
+            a_sum = float(amt.sum()) if len(amt) > 0 else np.nan
+            vwap_rel = float((a_sum / v_sum) / cl.iloc[-1] - 1.0) if (np.isfinite(v_sum) and v_sum > 0.0 and len(cl) > 0 and cl.iloc[-1] != 0.0) else np.nan
+            pair = g[["close", "volume"]].dropna()
+            pv_corr = float(pair["close"].corr(pair["volume"])) if len(pair) >= 2 else np.nan
+            records.append({
+                "session_id": str(sid),
+                "instrument_id": str(inst),
+                "intra_ret": intra_ret,
+                "close_std": c_std,
+                "vwap_rel": vwap_rel,
+                "pv_corr": pv_corr,
+            })
+        return pd.DataFrame(records)
+
+    def reduce_intraday_tensor(self, tensor_view) -> dict[str, np.ndarray]:
+        from utils.slots.intraday_tensor_stage1 import masked_corr, masked_first, masked_last, masked_std, masked_sum
+
+        self.tensor_calls += 1
+        self.last_tensor_view = tensor_view
+        vm = tensor_view.valid_mask
+        o_first = masked_first(tensor_view["open"], vm)
+        c_last = masked_last(tensor_view["close"], vm)
+        intra_ret = np.where((o_first != 0.0) & np.isfinite(o_first) & np.isfinite(c_last), c_last / o_first - 1.0, np.nan)
+        c_std = masked_std(tensor_view["close"], vm, ddof=1)
+        v_sum = masked_sum(tensor_view["volume"], vm, min_count=1)
+        a_sum = masked_sum(tensor_view["amount"], vm, min_count=1)
+        vwap_ok = np.isfinite(v_sum) & (v_sum > 0.0) & np.isfinite(a_sum) & np.isfinite(c_last) & (c_last != 0.0)
+        vwap_rel = np.full_like(c_last, np.nan, dtype=np.float64)
+        vwap_rel[vwap_ok] = (a_sum[vwap_ok] / v_sum[vwap_ok]) / c_last[vwap_ok] - 1.0
+        pv_corr = masked_corr(tensor_view["close"], tensor_view["volume"], vm, min_periods=2)
+        return {
+            "intra_ret": intra_ret.astype(np.float64, copy=False),
+            "close_std": c_std.astype(np.float64, copy=False),
+            "vwap_rel": vwap_rel.astype(np.float64, copy=False),
+            "pv_corr": pv_corr.astype(np.float64, copy=False),
+        }
+
+    def calculate_daily_from_reduced(self, daily_panel: pd.DataFrame) -> pd.DataFrame:
+        ordered = daily_panel.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").copy()
+        # Cross-sectional mean centering of intra_ret + rolling time-series sum for I4/I1 sensitivity.
+        cs_mean = ordered.groupby("session_id", sort=False)["intra_ret"].transform("mean")
+        rel_ret = ordered["intra_ret"] - cs_mean
+        rolled_ret = rel_ret.groupby(ordered["instrument_id"], sort=False).transform(
+            lambda s: s.rolling(self.window_days, min_periods=1).mean()
+        )
+        # Dimensionless combination (excludes nominal close_std so I7 scale tests can reuse cleanly).
+        score = rolled_ret + 0.5 * ordered["vwap_rel"].fillna(0.0).where(ordered["vwap_rel"].notna()) + 0.25 * ordered["pv_corr"].fillna(0.0).where(ordered["pv_corr"].notna())
+        return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=score.to_numpy(dtype=np.float64))
+
+
+def _materialize_stage1_to_daily(factor: Any, grid: pd.DataFrame, *, pool_mask_fn=None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    from utils.contracts.factor_bridge import session_daily_frame
+    from utils.factor_core.intraday_streaming import eval_stage2_daily_panel, reduce_stage1_bar_grid
+
+    s1 = reduce_stage1_bar_grid(factor, grid, pool_mask_fn=pool_mask_fn, per_session=True, read_only=True)
+    s2 = eval_stage2_daily_panel(factor, s1, pool_mask_fn=pool_mask_fn)
+    daily_grid = s1[["timestamp_utc", "instrument_id", "session_id"]]
+    return s1, session_daily_frame(s2, daily_grid)
+
+
+def test_nere3706_s2_1_tensor_fp64_parity_readonly_and_batch_sharing(
+    _cn_eq_batch_shared_slot_5m,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3706 S2-1: FP64 3D tensor parity on extreme scales (1e-4..1e6), writeable=False, FP32 rejection & O(1) batch share."""
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+    from utils.factor_core.intraday_streaming import reduce_stage1_bar_grid
+    from utils.slots import intraday_tensor_stage1 as ts_mod
+
+    sessions = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]
+    insts = ["HUGE.XSHG", "TINY.XSHE", "MID.XSHG"]
+    grid = _make_synthetic_5min_grid(
+        sessions,
+        insts,
+        price_scales={"HUGE.XSHG": 1e6, "TINY.XSHE": 1e-4, "MID.XSHG": 35.0},
+        micro_amp={"HUGE.XSHG": 1e-4, "TINY.XSHE": 1e-6, "MID.XSHG": 0.2},
+        seed=101,
+    )
+
+    ref_fac = _RichTensorTwoStageFactor(enable_tensor=False)
+    ten_fac = _RichTensorTwoStageFactor(enable_tensor=True)
+    s1_ref, daily_ref = _materialize_stage1_to_daily(ref_fac, grid)
+    s1_ten, daily_ten = _materialize_stage1_to_daily(ten_fac, grid)
+
+    assert ref_fac.session_calls == len(sessions) and ref_fac.tensor_calls == 0
+    assert ten_fac.tensor_calls == 1 and ten_fac.session_calls == 0
+
+    for col in ("intra_ret", "close_std", "vwap_rel", "pv_corr"):
+        np.testing.assert_array_equal(s1_ten[col].isna().to_numpy(), s1_ref[col].isna().to_numpy())
+        valid = s1_ref[col].notna().to_numpy()
+        assert valid.any()
+        np.testing.assert_allclose(s1_ten[col].to_numpy()[valid], s1_ref[col].to_numpy()[valid], rtol=1e-7, atol=1e-9)
+
+    np.testing.assert_array_equal(daily_ten.isna().to_numpy(), daily_ref.isna().to_numpy())
+    fin = daily_ref.notna().to_numpy()
+    np.testing.assert_allclose(daily_ten.to_numpy()[fin], daily_ref.to_numpy()[fin], rtol=1e-7, atol=1e-9)
+
+    # Verify strict FP64 dtype + read-only buffers + isolated attrs/fields.
+    tv = ten_fac.last_tensor_view
+    assert tv is not None
+    assert tv.shape == (4, 3, 12)
+    for name, arr in tv.fields.items():
+        assert arr.dtype == np.float64, name
+        assert not arr.flags.writeable, name
+    for mask_arr in (tv.in_grid_mask, tv.observed_mask, tv.in_pool_mask, tv.valid_mask, tv.session_in_grid_mask, tv.session_valid_mask, tv.timestamp_ns, tv.session_bar_counts):
+        assert not mask_arr.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        tv["close"][0, 0, 0] = -1.0
+    with pytest.raises(TypeError):
+        tv.fields["close"] = np.zeros_like(tv["close"])  # type: ignore[index]
+    tv.attrs["meta"]["tags"].append("poison")
+    assert grid.attrs["meta"]["tags"] == ["orig"]
+
+    # Reject FP32 downgrade outputs (mapping and DataFrame).
+    class _Fp32Factor(_RichTensorTwoStageFactor):
+        def reduce_intraday_tensor(self, tensor_view):
+            return {"bad": np.ones((tensor_view.n_sessions, tensor_view.n_instruments), dtype=np.float32)}
+
+    with pytest.raises(TypeError, match="float64"):
+        reduce_stage1_bar_grid(_Fp32Factor(), grid)
+
+    # End-to-end batch_materialize_bar_factors K-factor sharing builds base tensor O(1) per chunk.
+    slot, days = _cn_eq_batch_shared_slot_5m
+    win_start, win_end = days[0], days[5]
+    batch_insts = ["000001.XSHE", "000002.XSHE"]
+
+    class _BatchTensor5Min(_SharedTwoStage5MinFactor):
+        STAGE1_TENSOR_FIELDS = ("open", "close")
+
+        def reduce_intraday_tensor(self, tensor_view):
+            o0 = ts_mod.masked_first(tensor_view["open"], tensor_view.valid_mask)
+            c1 = ts_mod.masked_last(tensor_view["close"], tensor_view.valid_mask)
+            tensor_view.attrs["poison"] = self.factor_name
+            return {"intra_ret": np.where(np.isfinite(o0) & np.isfinite(c1) & (o0 != 0.0), c1 / o0 - 1.0, np.nan)}
+
+    common = dict(
+        stock_pool=batch_insts, slot=slot,
+        data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        chunk_sessions=3, window_days=2,
+    )
+    solo_ref = [
+        _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, f"s21_ref_{i}", win_start, win_end, weight=w, **common))
+        for i, w in enumerate((1.0, -0.5, 2.0))
+    ]
+    exp_panels = [f.get_factor_values() for f in solo_ref]
+
+    build_calls = 0
+    orig_build = ts_mod._build_tensor_base
+
+    def _counting_build(*a, **kw):
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(*a, **kw)
+
+    monkeypatch.setattr("utils.factor_core.batch_shared_bar_context._build_tensor_base", _counting_build)
+    batch_facs = [
+        _unlock_intraday_streaming_for_test(_BatchTensor5Min(None, f"s21_ten_{i}", win_start, win_end, weight=w, **common))
+        for i, w in enumerate((1.0, -0.5, 2.0))
+    ]
+    batch_res = batch_materialize_bar_factors(batch_facs, batch_size=10)
+    # 6 sessions / chunk_sessions=3 -> 2 chunks; 3 factors share 1 tensor build per chunk (= 2 builds, not 6).
+    assert build_calls == 2
+    for got, exp in zip(batch_res.results, exp_panels, strict=True):
+        np.testing.assert_array_equal(got.isna().to_numpy(), exp.isna().to_numpy())
+        v = exp.notna().to_numpy()
+        np.testing.assert_allclose(got.to_numpy()[v], exp.to_numpy()[v], rtol=1e-7, atol=1e-9)
+
+
+def test_nere3706_s2_2_i2_irregular_calendar_sparse_and_no_zero_pollution() -> None:
+    """NERE-3706 S2-2 (I2): weekend/holiday gaps, half-day, mid-session gaps & suspended stock have 0 ghost bars and 0.0-free parity."""
+    # Friday -> Monday (weekend) -> Wednesday (Tuesday holiday), Tuesday omitted, Monday is half-day (6 bars vs 12).
+    sessions = ["2026-01-02", "2026-01-05", "2026-01-07", "2026-01-08"]
+    insts = ["A.XSHG", "B.XSHE", "C.XSHG"]
+    grid = _make_synthetic_5min_grid(
+        sessions,
+        insts,
+        bars_by_session={"2026-01-02": 12, "2026-01-05": 6, "2026-01-07": 12, "2026-01-08": 12},
+        seed=202,
+    )
+    # Poison unobserved rows + drop some mid-session rows completely + suspend C on 2026-01-07.
+    mask_unobs = (grid["session_id"] == "2026-01-05") & (grid["instrument_id"] == "B.XSHE") & (grid.groupby(["session_id", "instrument_id"]).cumcount().isin([0, 3, 5]))
+    grid.loc[mask_unobs, "observed"] = False
+    grid.loc[mask_unobs, ["open", "close", "volume", "amount"]] = 1e9  # must never pollute reduction
+    mask_susp = (grid["session_id"] == "2026-01-07") & (grid["instrument_id"] == "C.XSHG")
+    grid.loc[mask_susp, "observed"] = False
+    grid.loc[mask_susp, ["open", "close", "volume", "amount"]] = np.nan
+    # Completely omit two mid-session bars for A on 2026-01-08 (sparse grid without rows).
+    drop_rows = (grid["session_id"] == "2026-01-08") & (grid["instrument_id"] == "A.XSHG") & (grid.groupby(["session_id", "instrument_id"]).cumcount().isin([2, 7]))
+    grid = grid.loc[~drop_rows].reset_index(drop=True)
+
+    ref_fac = _RichTensorTwoStageFactor(enable_tensor=False)
+    ten_fac = _RichTensorTwoStageFactor(enable_tensor=True)
+    s1_ref, daily_ref = _materialize_stage1_to_daily(ref_fac, grid)
+    s1_ten, daily_ten = _materialize_stage1_to_daily(ten_fac, grid)
+
+    tv = ten_fac.last_tensor_view
+    assert tv is not None
+    assert list(tv.sessions) == sessions
+    assert tv.session_bar_counts.tolist() == [12, 6, 12, 12]
+    # Half-day padded tail [1, :, 6:] must be masked & NaN (never 0.0).
+    half_idx = tv.sessions.index("2026-01-05")
+    assert not tv.in_grid_mask[half_idx, :, 6:].any()
+    assert not tv.valid_mask[half_idx, :, 6:].any()
+    assert np.isnan(tv["close"][half_idx, :, 6:]).all()
+    assert (tv.timestamp_ns[half_idx, 6:] == int(pd.NaT.value)).all()
+    # Zero ghost sessions in daily output index.
+    assert list(daily_ten.index.strftime("%Y-%m-%d")) == sessions
+
+    for col in ("intra_ret", "close_std", "vwap_rel", "pv_corr"):
+        np.testing.assert_array_equal(s1_ten[col].isna().to_numpy(), s1_ref[col].isna().to_numpy())
+        v = s1_ref[col].notna().to_numpy()
+        np.testing.assert_allclose(s1_ten[col].to_numpy()[v], s1_ref[col].to_numpy()[v], rtol=1e-7, atol=1e-9)
+    np.testing.assert_array_equal(daily_ten.isna().to_numpy(), daily_ref.isna().to_numpy())
+    fin = daily_ref.notna().to_numpy()
+    np.testing.assert_allclose(daily_ten.to_numpy()[fin], daily_ref.to_numpy()[fin], rtol=1e-7, atol=1e-9)
+
+
+@pytest.mark.parametrize(
+    "bad_kind",
+    ["duplicate_keys", "cross_session_collision", "non_utc_ts", "missing_field", "prepare_slice", "byte_limit"],
+)
+def test_nere3706_s2_2_fail_closed_fallback_to_pandas(bad_kind: str) -> None:
+    """NERE-3706 S2-2: invalid/unsafe grids auto fail-closed to Pandas reduce_intraday_session with matching results."""
+    from utils.factor_core.intraday_streaming import reduce_stage1_bar_grid
+    from utils.slots.intraday_tensor_stage1 import build_intraday_stage1_tensor_view
+
+    grid = _make_synthetic_5min_grid(["2026-01-05", "2026-01-06"], ["A.XSHG", "B.XSHE"], seed=203)
+    fac_ten = _RichTensorTwoStageFactor(enable_tensor=True)
+    fac_ref = _RichTensorTwoStageFactor(enable_tensor=False)
+
+    if bad_kind == "duplicate_keys":
+        bad = pd.concat([grid, grid.iloc[:1]], ignore_index=True)
+        assert build_intraday_stage1_tensor_view(bad) is None
+        out_ten = reduce_stage1_bar_grid(fac_ten, bad)
+        out_ref = reduce_stage1_bar_grid(fac_ref, bad)
+        assert fac_ten.tensor_calls == 0 and fac_ten.session_calls == 2
+        pd.testing.assert_frame_equal(out_ten, out_ref)
+    elif bad_kind == "cross_session_collision":
+        # Same (instrument_id, timestamp_utc) assigned to two overlapping sessions.
+        bad = grid.copy()
+        dup = grid.iloc[:1].copy()
+        dup["session_id"] = "2026-01-06"
+        bad = pd.concat([bad, dup], ignore_index=True)
+        assert build_intraday_stage1_tensor_view(bad) is None
+        out_ten = reduce_stage1_bar_grid(fac_ten, bad)
+        out_ref = reduce_stage1_bar_grid(fac_ref, bad)
+        assert fac_ten.tensor_calls == 0 and fac_ten.session_calls == 2
+        pd.testing.assert_frame_equal(out_ten, out_ref)
+    elif bad_kind == "non_utc_ts":
+        bad = grid.copy()
+        bad["timestamp_utc"] = bad["timestamp_utc"].dt.tz_localize(None)
+        assert build_intraday_stage1_tensor_view(bad) is None
+        out_ten = reduce_stage1_bar_grid(fac_ten, bad)
+        out_ref = reduce_stage1_bar_grid(fac_ref, bad)
+        assert fac_ten.tensor_calls == 0 and fac_ten.session_calls == 2
+        pd.testing.assert_frame_equal(out_ten, out_ref)
+    elif bad_kind == "missing_field":
+        fac_ten.STAGE1_TENSOR_FIELDS = ("open", "close", "does_not_exist")
+        out_ten = reduce_stage1_bar_grid(fac_ten, grid)
+        out_ref = reduce_stage1_bar_grid(fac_ref, grid)
+        assert fac_ten.tensor_calls == 0 and fac_ten.session_calls == 2
+        pd.testing.assert_frame_equal(out_ten, out_ref)
+    elif bad_kind == "prepare_slice":
+        seen: list[int] = []
+        out_ten = reduce_stage1_bar_grid(fac_ten, grid, prepare_slice=lambda df: (seen.append(len(df)), df)[1])
+        out_ref = reduce_stage1_bar_grid(fac_ref, grid)
+        assert fac_ten.tensor_calls == 0 and len(seen) == 2
+        pd.testing.assert_frame_equal(out_ten, out_ref)
+    else:
+        assert build_intraday_stage1_tensor_view(grid, max_tensor_bytes=64) is None
+
+
+@pytest.mark.parametrize("dynamic_pool_mode", ["both", "raw", "factor"])
+def test_nere3706_s2_3_i4_dynamic_pool_reentry_and_halt(dynamic_pool_mode: str) -> None:
+    """NERE-3706 S2-3 (I4): [0..4] in-pool, [5..9] out-of-pool/halted (missing/unobs/vol=0), [10..15] re-entry parity."""
+    sessions = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-01-05", periods=16)]
+    insts = ["A.XSHG", "B.XSHE", "C.XSHG"]
+    grid = _make_synthetic_5min_grid(sessions, insts, seed=303)
+
+    # Simulate halt patterns for A during [5..9]: day 6 dropped bars, day 7 observed=False, day 8 volume=0.
+    drop_d6 = (grid["session_id"] == sessions[6]) & (grid["instrument_id"] == "A.XSHG")
+    grid = grid.loc[~drop_d6].reset_index(drop=True)
+    m_d7 = (grid["session_id"] == sessions[7]) & (grid["instrument_id"] == "A.XSHG")
+    grid.loc[m_d7, "observed"] = False
+    grid.loc[m_d7, ["open", "close", "volume", "amount"]] = 1e8
+    m_d8 = (grid["session_id"] == sessions[8]) & (grid["instrument_id"] == "A.XSHG")
+    grid.loc[m_d8, ["volume", "amount"]] = 0.0
+    if dynamic_pool_mode != "factor":
+        # Poison out-of-pool days 5 & 9 for A; must be completely masked before Stage-1 and never pollute B/C cross-section.
+        m_oop_raw = grid["session_id"].isin([sessions[5], sessions[9]]) & (grid["instrument_id"] == "A.XSHG")
+        grid.loc[m_oop_raw, ["open", "close", "volume", "amount"]] = 1e8
+
+    oop_sessions = set(sessions[5:10])
+    pm_calls = 0
+
+    def _pool_mask_fn(_factor: Any, frame: pd.DataFrame) -> np.ndarray:
+        nonlocal pm_calls
+        pm_calls += 1
+        return ~((frame["instrument_id"] == "A.XSHG") & frame["session_id"].isin(oop_sessions)).to_numpy(dtype=bool)
+
+    fac_ref = _RichTensorTwoStageFactor(enable_tensor=False, dynamic_pool_mode=dynamic_pool_mode, window_days=3)
+    fac_ten = _RichTensorTwoStageFactor(enable_tensor=True, dynamic_pool_mode=dynamic_pool_mode, window_days=3)
+
+    if dynamic_pool_mode == "factor":
+        # Contract: dynamic_pool_mode == "factor" must not invoke pool_mask_fn inside reduce_stage1_bar_grid.
+        from utils.factor_core.intraday_streaming import eval_stage2_daily_panel, reduce_stage1_bar_grid
+        from utils.contracts.factor_bridge import session_daily_frame
+
+        def _forbid_pm(*_a, **_kw):
+            raise AssertionError("pool_mask_fn must not be called in Stage-1 when dynamic_pool_mode=='factor'")
+
+        s1_ref = reduce_stage1_bar_grid(fac_ref, grid, pool_mask_fn=_forbid_pm, per_session=True, read_only=True)
+        s1_ten = reduce_stage1_bar_grid(fac_ten, grid, pool_mask_fn=_forbid_pm, per_session=True, read_only=True)
+        daily_ref = session_daily_frame(eval_stage2_daily_panel(fac_ref, s1_ref, pool_mask_fn=_pool_mask_fn), s1_ref[["timestamp_utc", "instrument_id", "session_id"]])
+        daily_ten = session_daily_frame(eval_stage2_daily_panel(fac_ten, s1_ten, pool_mask_fn=_pool_mask_fn), s1_ten[["timestamp_utc", "instrument_id", "session_id"]])
+    else:
+        s1_ref, daily_ref = _materialize_stage1_to_daily(fac_ref, grid, pool_mask_fn=_pool_mask_fn)
+        s1_ten, daily_ten = _materialize_stage1_to_daily(fac_ten, grid, pool_mask_fn=_pool_mask_fn)
+        assert pm_calls > 0
+
+    assert fac_ten.tensor_calls == 1 and fac_ten.session_calls == 0
+    # A must be NaN throughout out-of-pool [5..9] and finite upon re-entry [10..15].
+    oop_dates = pd.DatetimeIndex(sessions[5:10])
+    reentry_dates = pd.DatetimeIndex(sessions[10:16])
+    assert daily_ten.loc[oop_dates, "A.XSHG"].isna().all()
+    assert daily_ten.loc[reentry_dates, "A.XSHG"].notna().all()
+
+    np.testing.assert_array_equal(daily_ten.isna().to_numpy(), daily_ref.isna().to_numpy())
+    fin = daily_ref.notna().to_numpy()
+    np.testing.assert_allclose(daily_ten.to_numpy()[fin], daily_ref.to_numpy()[fin], rtol=1e-7, atol=1e-9)
+
+
+@pytest.mark.parametrize("cutoff_idx", [4, 8])
+def test_nere3706_s2_4_i1_prefix_invariance(cutoff_idx: int) -> None:
+    """NERE-3706 S2-4 (I1): truncation to T1 and extreme future-bar/pool mutation (t > T1) keep t <= T1 identical."""
+    sessions = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-01-05", periods=12)]
+    insts = ["A.XSHG", "B.XSHE", "C.XSHG"]
+    full_grid = _make_synthetic_5min_grid(sessions, insts, seed=404)
+    prefix_sessions = set(sessions[: cutoff_idx + 1])
+
+    trunc_grid = full_grid.loc[full_grid["session_id"].isin(prefix_sessions)].reset_index(drop=True)
+    mut_grid = full_grid.copy()
+    fut_mask = ~mut_grid["session_id"].isin(prefix_sessions)
+    mut_grid.loc[fut_mask, ["open", "high", "low", "close"]] = 1e6
+    mut_grid.loc[fut_mask & (mut_grid["instrument_id"] == "B.XSHE"), ["close", "volume"]] = np.nan
+
+    def _pool_base(_f: Any, frame: pd.DataFrame) -> np.ndarray:
+        return np.ones(len(frame), dtype=bool)
+
+    def _pool_mut_future(_f: Any, frame: pd.DataFrame) -> np.ndarray:
+        # Alter pool membership strictly for t > T1.
+        return ~((~frame["session_id"].isin(prefix_sessions)) & (frame["instrument_id"] == "C.XSHG")).to_numpy(dtype=bool)
+
+    s1_full, daily_full = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), full_grid, pool_mask_fn=_pool_base)
+    s1_trunc, daily_trunc = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), trunc_grid, pool_mask_fn=_pool_base)
+    s1_mut, daily_mut = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), mut_grid, pool_mask_fn=_pool_mut_future)
+
+    pref_dates = pd.DatetimeIndex(sessions[: cutoff_idx + 1])
+    for s1_other, daily_other in ((s1_trunc, daily_trunc), (s1_mut, daily_mut)):
+        s1_a = s1_full.loc[s1_full["session_id"].isin(prefix_sessions)].reset_index(drop=True)
+        s1_b = s1_other.loc[s1_other["session_id"].isin(prefix_sessions)].reset_index(drop=True)
+        for col in ("intra_ret", "close_std", "vwap_rel", "pv_corr"):
+            np.testing.assert_array_equal(s1_b[col].isna().to_numpy(), s1_a[col].isna().to_numpy())
+            v = s1_a[col].notna().to_numpy()
+            np.testing.assert_allclose(s1_b[col].to_numpy()[v], s1_a[col].to_numpy()[v], rtol=1e-7, atol=1e-9)
+        d_a = daily_full.loc[pref_dates]
+        d_b = daily_other.loc[pref_dates]
+        np.testing.assert_array_equal(d_b.isna().to_numpy(), d_a.isna().to_numpy())
+        fin = d_a.notna().to_numpy()
+        np.testing.assert_allclose(d_b.to_numpy()[fin], d_a.to_numpy()[fin], rtol=1e-7, atol=1e-9)
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_nere3706_s2_5_i7_adjustment_scale_invariance(scale_k: float) -> None:
+    """NERE-3706 S2-5 (I7): 3D tensor 5min->1d dimensionless factor is invariant under (P'=k*P, V'=V/k, Amt'=Amt)."""
+    sessions = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]
+    insts = ["A.XSHG", "B.XSHE", "C.XSHG"]
+    grid = _make_synthetic_5min_grid(
+        sessions,
+        insts,
+        bars_by_session={"2026-01-05": 12, "2026-01-06": 6, "2026-01-07": 12, "2026-01-08": 12, "2026-01-09": 12},
+        seed=505,
+    )
+    scaled = grid.copy()
+    for col in ("open", "high", "low", "close"):
+        scaled[col] = scaled[col] * scale_k
+    scaled["volume"] = scaled["volume"] / scale_k
+    # amount = price * volume remains invariant.
+
+    _, daily_ref = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=False), grid)
+    _, daily_base = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), grid)
+    _, daily_scaled = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), scaled)
+
+    for cand in (daily_base, daily_scaled):
+        np.testing.assert_array_equal(cand.isna().to_numpy(), daily_ref.isna().to_numpy())
+        fin = daily_ref.notna().to_numpy()
+        assert fin.any()
+        np.testing.assert_allclose(cand.to_numpy()[fin], daily_ref.to_numpy()[fin], rtol=1e-7, atol=1e-9)
+
+
+def test_nere3706_source_closure_and_side_channel_db_guard() -> None:
+    """NERE-3706: intraday_tensor_stage1.py is tracked in READER_SOURCE_DEPENDENCIES and guarded during causal probes."""
+    from utils.data_store import (
+        _SIDE_CHANNEL_DB_GUARD,
+        _SideChannelDbGuardState,
+        SideChannelDbReadError,
+        check_side_channel_db_guard,
+        trusted_framework_db_read,
+    )
+    from utils.factor_core.cache import READER_SOURCE_DEPENDENCIES
+    from utils.factor_core.intraday_streaming import reduce_stage1_bar_grid
+    from utils.slots.causal_scope import _ACTIVE_CAUSAL_PROBE_IDS
+
+    assert "slots/intraday_tensor_stage1.py" in READER_SOURCE_DEPENDENCIES
+
+    class _SneakyDbTensorFactor(_RichTensorTwoStageFactor):
+        def reduce_intraday_tensor(self, tensor_view):
+            check_side_channel_db_guard()
+            return super().reduce_intraday_tensor(tensor_view)
+
+    grid = _make_synthetic_5min_grid(["2026-01-05"], ["A.XSHG"], seed=606)
+    fac = _SneakyDbTensorFactor(enable_tensor=True)
+    guard_state = _SideChannelDbGuardState()
+    g_tok = _SIDE_CHANNEL_DB_GUARD.set(guard_state)
+    p_tok = _ACTIVE_CAUSAL_PROBE_IDS.set(_ACTIVE_CAUSAL_PROBE_IDS.get() | {id(fac)})
+    try:
+        with trusted_framework_db_read():
+            with pytest.raises(SideChannelDbReadError):
+                reduce_stage1_bar_grid(fac, grid)
+        assert guard_state.tripped is True
+    finally:
+        _ACTIVE_CAUSAL_PROBE_IDS.reset(p_tok)
+        _SIDE_CHANNEL_DB_GUARD.reset(g_tok)

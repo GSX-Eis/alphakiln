@@ -13,9 +13,11 @@ from utils.contracts.bar_contracts import _mask_unavailable_factor_values
 from utils.contracts.factor_bridge import bar_factor_frame, mask_bar_grid_out_of_pool
 from utils.contracts.factor_contract import effective_factor_contract, explicit_pit_window, validate_positive_sessions
 from utils.data_revision import capture_factor_inputs, frame_digest
+from utils.data_store import forbidden_factor_db_read
 from utils.market_db.identity import slot_market_db_identity
 from utils.pit_replay import resolve_warmup_sessions
 from utils.slots.batch_bar_context import _SafeFrozenFrame
+from utils.slots.causal_scope import _ACTIVE_CAUSAL_PROBE_IDS
 from utils.slots.frame_helpers import _clone_slot_attrs
 from utils.slots.intraday_clock import IntradaySessionSchedule, iter_lazy_intraday_session_chunks
 from utils.slots.intraday_protocol import (
@@ -24,6 +26,11 @@ from utils.slots.intraday_protocol import (
     intraday_streaming_proof_matches, is_intraday_to_daily_bar_slot,
     is_protocol_only_two_stage_intraday, resolve_intraday_chunk_sessions,
     resolve_overlap_sessions, validate_intraday_streaming_proof,
+)
+from utils.slots.intraday_tensor_stage1 import (
+    IntradayStage1TensorView, TensorStage1IntradayFactor, _CachedTensorBase,
+    build_intraday_stage1_tensor_view, factor_supports_tensor_stage1,
+    resolve_stage1_tensor_fields, tensor_stage1_output_to_frame,
 )
 
 _BAR_KEYS, _SESSION_KEYS, _AVAILABLE = ["timestamp_utc", "instrument_id"], ["session_id", "instrument_id"], "signal_available_at"
@@ -125,6 +132,15 @@ def _validate_stage1_session_part(part: Any, sid: str) -> pd.DataFrame:
     return part
 
 
+def _invoke_stage1_tensor_reducer(factor: Any, tensor_view: IntradayStage1TensorView) -> pd.DataFrame:
+    if id(factor) in _ACTIVE_CAUSAL_PROBE_IDS.get():
+        with forbidden_factor_db_read(factor):
+            raw_out = factor.reduce_intraday_tensor(tensor_view)
+    else:
+        raw_out = factor.reduce_intraday_tensor(tensor_view)
+    return tensor_stage1_output_to_frame(raw_out, tensor_view)
+
+
 def reduce_stage1_bar_grid(
     factor: Any,
     bar_grid: pd.DataFrame,
@@ -133,6 +149,7 @@ def reduce_stage1_bar_grid(
     per_session: bool = True,
     prepare_slice: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
     read_only: bool = False,
+    cached_tensor_base: _CachedTensorBase | None = None,
 ) -> pd.DataFrame:
     if bar_grid.empty:
         return daily_keys_from_bar_grid(bar_grid)
@@ -145,8 +162,22 @@ def reduce_stage1_bar_grid(
             dk = dk.copy()
             dk.loc[~np.asarray(dp, dtype=bool), "observed"] = False
         return dk
-    calc = mask_bar_grid_out_of_pool(bar_grid, pm) if (mask_in and pm is not None) else bar_grid
     saved_attrs = bar_grid.attrs
+    if prepare_slice is None and factor_supports_tensor_stage1(factor):
+        tv = (
+            cached_tensor_base.for_factor(pool_mask=(pm if mask_in else None), attrs=saved_attrs)
+            if cached_tensor_base is not None
+            else build_intraday_stage1_tensor_view(
+                bar_grid,
+                pool_mask=(pm if mask_in else None),
+                fields=resolve_stage1_tensor_fields(factor),
+                attrs=saved_attrs,
+            )
+        )
+        if tv is not None:
+            reduced_t = _invoke_stage1_tensor_reducer(factor, tv)
+            return normalize_stage1_reduced_frame(reduced_t, bar_grid, daily_pool_mask=dp, daily_keys=dk)
+    calc = mask_bar_grid_out_of_pool(bar_grid, pm) if (mask_in and pm is not None) else bar_grid
     if not per_session:
         sub = _SafeFrozenFrame.from_dataframe(calc).checkout() if (read_only and calc.columns.is_unique) else calc.copy(deep=False)
         if saved_attrs:

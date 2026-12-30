@@ -22,6 +22,9 @@ from utils.slots.batch_bar_context import (
 )
 from utils.slots.causal_scope import (_ACTIVE_CAUSAL_PROBE_IDS, _canonical_json_sha256, _normalize_scope_date, _resolve_scope_calendar_hash, resolve_reliable_data_revision)
 from utils.slots.frame_helpers import _clone_slot_attrs, utc_ns
+from utils.slots.intraday_tensor_stage1 import (
+    _CachedTensorBase, _build_tensor_base, factor_supports_tensor_stage1, resolve_stage1_tensor_fields,
+)
 
 _TWO_STAGE_REASONS = frozenset({"dynamic_pit_intraday_two_stage", "intraday_two_stage"})
 
@@ -202,9 +205,29 @@ def _commit_deferred_cache_hits(deferred_hits: Sequence[_DeferredCacheHit], resu
 
 
 def _reduce_frozen_chunk(
-    factor: Any, chunk_grid: pd.DataFrame, pool_mask_fn: Callable[..., Any] | None, intraday_streaming: Any,
+    factor: Any,
+    chunk_grid: pd.DataFrame,
+    pool_mask_fn: Callable[..., Any] | None,
+    intraday_streaming: Any,
+    *,
+    chunk_tensors: dict[tuple[str, tuple[str, ...] | None], _CachedTensorBase | None] | None = None,
+    cache_key: str | None = None,
 ) -> pd.DataFrame:
     """Run structurally per-session Stage-1 reducer on a read-only chunk with chunk-level O(1) freezing."""
+    if chunk_tensors is not None and cache_key is not None and factor_supports_tensor_stage1(factor) and not chunk_grid.empty:
+        fields = resolve_stage1_tensor_fields(factor)
+        t_key = (cache_key, fields)
+        if t_key not in chunk_tensors:
+            chunk_tensors[t_key] = _build_tensor_base(chunk_grid, pool_mask=None, fields=fields, attrs=None)
+        if (cached_base := chunk_tensors[t_key]) is not None:
+            return intraday_streaming.reduce_stage1_bar_grid(
+                factor,
+                chunk_grid,
+                pool_mask_fn=pool_mask_fn,
+                per_session=True,
+                read_only=True,
+                cached_tensor_base=cached_base,
+            )
     return intraday_streaming.reduce_stage1_bar_grid(
         factor,
         chunk_grid,
@@ -226,6 +249,7 @@ def _process_shared_two_stage_chunk(
     compact_cols: Sequence[str],
 ) -> None:
     """Process one 5min chunk across all active two-stage factors and release all 5min buffers on return."""
+    chunk_tensors: dict[tuple[str, tuple[str, ...] | None], _CachedTensorBase | None] = {}
     try:
         for st in states:
             st.n_chunks += 1
@@ -252,10 +276,18 @@ def _process_shared_two_stage_chunk(
                 st.last_attrs = dict(c_bars.attrs)
                 if read_meta is None and not c_grid.empty:
                     c_grid = _SafeFrozenFrame.from_dataframe(c_grid).checkout()
-                st.daily_parts.append(_reduce_frozen_chunk(st.member.factor, c_grid, st.pool_mask_fn, intraday_streaming))
+                st.daily_parts.append(_reduce_frozen_chunk(
+                    st.member.factor,
+                    c_grid,
+                    st.pool_mask_fn,
+                    intraday_streaming,
+                    chunk_tensors=chunk_tensors,
+                    cache_key=(read_meta[0] if read_meta is not None else None),
+                ))
             finally:
                 del c_bars, c_grid
     finally:
+        chunk_tensors.clear()
         ctx.clear()
 
 
