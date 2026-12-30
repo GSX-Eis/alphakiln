@@ -42,7 +42,19 @@ def _check_date(value: str, name: str) -> str:
     return value
 
 def _sharpe(returns: np.ndarray, ann_days: float) -> float | None:
-    return compute_sharpe_ratio(returns, math.sqrt(ann_days))
+    return compute_sharpe_ratio(returns, math.sqrt(ann_days), scale_reference=1.0)
+
+
+def _check_monotonic_ts(table: pa.Table, table_name: str) -> np.ndarray:
+    if table.num_rows == 0:
+        return np.empty(0, dtype=np.int64)
+    col = table["timestamp_utc"]
+    if col.null_count > 0:
+        raise ExecutionRecordError(f"{table_name}.timestamp_utc: contains {col.null_count} null value(s)")
+    ts_ns = col.cast(_TS_UTC).cast(pa.int64()).to_numpy(zero_copy_only=False)
+    if len(ts_ns) > 1 and bool(np.any(ts_ns[:-1] > ts_ns[1:])):
+        raise ExecutionRecordError(f"{table_name}.timestamp_utc: non-monotonic order")
+    return ts_ns
 
 
 @dataclass(frozen=True)
@@ -94,6 +106,8 @@ def _slice_record(
     record: ExecutionRecord, *, session_calendar: SessionCalendar | None, bar_frequency: str | None,
     verified_fill_sessions: Mapping[str, str] | None, start: str | None, end: str | None,
 ) -> tuple[ExecutionRecord, list[str]]:
+    _check_monotonic_ts(record.fills, "fills")
+    _check_monotonic_ts(record.cashflows, "cashflows")
     eq_dates = np.array(record.equity["session_date"].to_pylist(), dtype=object)
     eq_ts_ns = record.equity["timestamp_utc"].cast(_TS_UTC).cast(pa.int64()).to_numpy(zero_copy_only=False)
     unique_dates, _ = _group_session_dates(eq_dates)
@@ -143,7 +157,7 @@ def _build_events(
 ) -> tuple[list[EventAttribution], list[list[tuple[str, float]]], set[str], set[str], dict[str, dict[str, Any]]]:
     f_map, cf_map = _validate_id_map(fill_event_map, "fill_event_map"), _validate_id_map(cashflow_event_map, "cashflow_event_map")
     fills = record.fills
-    fill_ts = fills["timestamp_utc"].cast(_TS_UTC).cast(pa.int64()).to_numpy(zero_copy_only=False)
+    fill_ts = _check_monotonic_ts(fills, "fills")
     rt_pos, rt_seq, fill_legs, sg_eids, mapped_eids = {}, {}, [], set(), set()
     accs: dict[str, dict[str, Any]] = {}
     inst_state: dict[tuple[str, str], list[float]] = {}
@@ -256,7 +270,7 @@ def _build_events(
     ev_open = {eid for (eid, _), (pos, _) in inst_state.items() if abs(pos) > _EPS}
     cfs = record.cashflows
     if cfs.num_rows > 0:
-        cf_ts = cfs["timestamp_utc"].cast(_TS_UTC).cast(pa.int64()).to_numpy(zero_copy_only=False)
+        cf_ts = _check_monotonic_ts(cfs, "cashflows")
         bounds = {eid: (min(a["sessions"]), max(a["sessions"])) for eid, a in accs.items()}
         liq_cf_idx: dict[tuple[str, int, str, str], int] = {}
         for cid, ts_j, sess_j, inst_j, kind_j, amt_j, fx_j in zip(

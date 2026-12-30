@@ -65,7 +65,7 @@ def summarize_window(
 ) -> tuple[float | None, float | None, float | None, float | None, float | None, float | None]:
     """Compute (sharpe, returns, drawdown, turnover, margin_bps, fitness) for one window."""
     ann_days = _resolve_annual_trading_days(annual_trading_days)
-    sharpe = compute_sharpe_ratio(daily_pnl, sqrt(ann_days))
+    sharpe = compute_sharpe_ratio(daily_pnl, sqrt(ann_days), scale_reference=capital_base)
     returns = _finite(float(np.mean(daily_pnl)) * ann_days / capital_base) if len(daily_pnl) else None
     _, dd_series = compute_equity_and_drawdown(daily_pnl, capital_base=capital_base)
     drawdown = _finite(float(np.max(dd_series))) if len(dd_series) else None

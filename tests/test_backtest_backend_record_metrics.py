@@ -619,3 +619,71 @@ def test_nere3570_h2_summarize_window_scale_invariance_and_low_vol(scale: float)
     )
     assert lv_sharpe is not None and np.isfinite(lv_sharpe)
     assert lv_fitness is not None and np.isfinite(lv_fitness)
+
+
+@pytest.mark.parametrize("k", [1e-12, 1.0, 3.7, 100.0])
+def test_nere3719_p0_2_sharpe_scale_noise_floor_and_i7(k: float) -> None:
+    """NERE-3719 P0-2 (I7): scale-covariant noise floor eliminates near-zero residual Sharpe and preserves low-vol signal."""
+    residual_pnl = k * np.array([-6.94e-18] * 9 + [0.0], dtype=np.float64)
+    turnover = np.full(len(residual_pnl), k, dtype=np.float64)
+    sharpe, returns, _, to, _, fitness = summarize_window(
+        residual_pnl, turnover, book=k, capital_base=k, annual_trading_days=252.0,
+    )
+    assert sharpe is None and fitness is None
+    assert returns is not None and to is not None
+
+    active_2024 = k * np.array([0.01, -0.005, 0.02, 0.015], dtype=np.float64)
+    dates = np.array(
+        [f"2023-12-{10 + i:02d}" for i in range(len(residual_pnl))]
+        + [f"2024-01-{2 + i:02d}" for i in range(len(active_2024))],
+        dtype=object,
+    )
+    yearly = {
+        item.year: item
+        for item in summarize_yearly(
+            np.concatenate([residual_pnl, active_2024]),
+            dates,
+            np.full(len(dates), k, dtype=np.float64),
+            dates,
+            book=k,
+            capital_base=k,
+            annual_trading_days=252.0,
+        )
+    }
+    assert yearly[2023].sharpe is None
+    assert yearly[2024].sharpe is not None and np.isfinite(yearly[2024].sharpe)
+
+    low_vol_base = np.array([1e-9, 1.01e-9, 0.99e-9], dtype=np.float64)
+    ref_sharpe = summarize_window(
+        low_vol_base, np.ones(3, dtype=np.float64), book=1.0, capital_base=1.0, annual_trading_days=252.0,
+    )[0]
+    scaled_sharpe, _, _, _, _, scaled_fitness = summarize_window(
+        k * low_vol_base, np.full(3, k, dtype=np.float64), book=k, capital_base=k, annual_trading_days=252.0,
+    )
+    assert ref_sharpe is not None and scaled_sharpe is not None and scaled_fitness is not None
+    assert ref_sharpe == pytest.approx(1587.4507866387544, rel=1e-9)
+    assert scaled_sharpe == pytest.approx(ref_sharpe, rel=1e-12, abs=0.0)
+
+
+@pytest.mark.parametrize("bad_ref", [0.0, -1.0, float("nan"), float("inf"), float("-inf"), False, True])
+def test_nere3719_p0_2_compute_sharpe_ratio_backward_compat_and_fail_closed(bad_ref: object) -> None:
+    """NERE-3719 P0-2: bare compute_sharpe_ratio keeps relative behavior; invalid scale_reference fails closed."""
+    from backtest_and_analysis._sharpe import SHARPE_SCALE_NOISE_TOL, compute_sharpe_ratio
+
+    assert SHARPE_SCALE_NOISE_TOL == 1e-12
+    residual = np.array([-6.94e-18] * 9 + [0.0], dtype=np.float64)
+    ann_sqrt = float(np.sqrt(252.0))
+    bare = compute_sharpe_ratio(residual, ann_sqrt)
+    assert bare is not None and bare == pytest.approx(-45.17964143284, rel=1e-6)
+    assert compute_sharpe_ratio(residual, ann_sqrt, scale_reference=1.0) is None
+    assert compute_sharpe_ratio(np.array([0.01, 0.02, 0.03]), ann_sqrt, scale_reference=bad_ref) is None  # type: ignore[arg-type]
+    assert compute_sharpe_ratio(np.array([0.01, 0.02, 0.03]), ann_sqrt, scale_reference=1.0, scale_tol=-1e-12) is None
+    assert compute_sharpe_ratio(np.array([0.01, 0.02, 0.03]), ann_sqrt, scale_reference=1.0, scale_tol=float("nan")) is None
+
+    # IEEE-754 extreme exponent safety without overflow/underflow.
+    base_sr = compute_sharpe_ratio(np.array([1.0, 2.0]), ann_sqrt, scale_reference=1.0)
+    assert base_sr is not None and np.isfinite(base_sr)
+    assert compute_sharpe_ratio(np.array([1e-300, 2e-300]), ann_sqrt, scale_reference=1e-280) is None
+    assert compute_sharpe_ratio(np.array([1e-300, 2e-300]), ann_sqrt, scale_reference=1e300) is None
+    extreme_hi = compute_sharpe_ratio(np.array([1e300, 2e300]), ann_sqrt, scale_reference=1e-300)
+    assert extreme_hi == pytest.approx(base_sr, rel=1e-12, abs=0.0)

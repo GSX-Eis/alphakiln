@@ -1748,3 +1748,102 @@ def test_nere3570_h2_portfolio_sharpe_scale_invariance_and_low_vol(scale: float)
     low_vol = 1.0 + 1e-6 * np.array([0.0, 1.0, -1.0, 2.0], dtype=np.float64)
     lv = _sharpe(low_vol, 252.0)
     assert lv is not None and np.isfinite(lv)
+
+
+def test_nere3719_p0_2_delta_sharpe_residual_returns_and_low_vol() -> None:
+    """NERE-3719 P0-2 (I7): _sharpe and compute_delta_sharpe reject residual return noise and keep genuine low-vol signal."""
+    from backtest_and_analysis.execution_record.portfolio_analysis import _sharpe
+
+    residual = np.array([-6.94e-18] * 9 + [0.0], dtype=np.float64)
+    assert _sharpe(residual, 252.0) is None
+
+    cal = SessionCalendar("UTC_24X7", "2026-01-01", "2026-01-10")
+    days = [ts.strftime("%Y-%m-%d") for ts in cal.sessions()]
+    cand = pd.Series(residual, index=days)
+    bench = pd.Series([0.01 * ((-1) ** i) + 0.002 * i for i in range(10)], index=days)
+    res = compute_delta_sharpe(cand, bench, session_calendar=cal)
+    assert res.candidate_sharpe is None and res.blended_sharpe is None and res.delta_sharpe is None
+    assert res.status == "insufficient_variance"
+
+    low_vol = np.array([1e-9, 1.01e-9, 0.99e-9], dtype=np.float64)
+    assert _sharpe(low_vol, 252.0) == pytest.approx(1587.4507866387544, rel=1e-9)
+
+
+@pytest.mark.parametrize("perm", [(1, 0, 2), (0, 2, 1), (2, 1, 0)])
+def test_nere3719_p1_3_in_memory_non_monotonic_fills_fail_closed(perm: tuple[int, int, int]) -> None:
+    """NERE-3719 P1-3 (I6): in-memory out-of-order fills fail closed; ordered and same-ns fills preserve row order."""
+    from backtest_and_analysis.execution_record.portfolio_analysis import _build_events
+
+    day = "2026-01-01"
+    cal = SessionCalendar("UTC_24X7", day, "2026-01-02")
+    ordered_rows = [
+        {"fill_id": "f0", "timestamp_utc": _utc(day, 1), "instrument_id": "SYN", "side": "BUY", "qty": 1.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "regular"},
+        {"fill_id": "f1", "timestamp_utc": _utc(day, 2), "instrument_id": "SYN", "side": "SELL", "qty": 2.0, "price": 110.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "regular"},
+        {"fill_id": "f2", "timestamp_utc": _utc(day, 3), "instrument_id": "SYN", "side": "BUY", "qty": 1.0, "price": 108.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "regular"},
+    ]
+    eq = pa.table(
+        {"timestamp_utc": [_utc(day, 23, 59)], "session_date": [day], "equity": [1012.0], "pnl": [12.0]},
+        schema=TABLE_SCHEMAS["equity"],
+    )
+
+    ordered_rec = _make_record(fills=pa.Table.from_pylist(ordered_rows, schema=TABLE_SCHEMAS["fills"]), equity=eq)
+    ordered_res = analyze_drop_top_k(ordered_rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal)
+    assert [e.event_pnl for e in ordered_res.ranked_events] == pytest.approx([10.0, 2.0])
+    assert ordered_res.dropped_pnl == pytest.approx(10.0)
+
+    bad_fills = pa.Table.from_pylist([ordered_rows[i] for i in perm], schema=TABLE_SCHEMAS["fills"])
+    bad_rec = _make_record(fills=bad_fills, equity=eq)
+    with pytest.raises(ExecutionRecordError, match=r"fills\.timestamp_utc: non-monotonic order"):
+        analyze_drop_top_k(bad_rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal)
+    with pytest.raises(ExecutionRecordError, match=r"fills\.timestamp_utc: non-monotonic order"):
+        _build_events(bad_rec, [day, day, day])
+
+
+def test_nere3719_p1_3_same_ns_order_preserved_and_cashflows_monotonic() -> None:
+    """NERE-3719 P1-3 (I6): same-ns fills keep original row order; out-of-order cashflows and counterfactual fills fail closed."""
+    day = "2026-01-01"
+    cal = SessionCalendar("UTC_24X7", day, "2026-01-02")
+    same_ts = _utc(day, 1)
+    same_ns_fills = pa.Table.from_pylist([
+        {"fill_id": "f0", "timestamp_utc": same_ts, "instrument_id": "SYN", "side": "BUY", "qty": 1.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "regular"},
+        {"fill_id": "f1", "timestamp_utc": same_ts, "instrument_id": "SYN", "side": "SELL", "qty": 2.0, "price": 110.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "regular"},
+        {"fill_id": "f2", "timestamp_utc": same_ts, "instrument_id": "SYN", "side": "BUY", "qty": 1.0, "price": 108.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None, "fill_kind": "regular"},
+    ], schema=TABLE_SCHEMAS["fills"])
+    eq = pa.table(
+        {"timestamp_utc": [_utc(day, 23, 59)], "session_date": [day], "equity": [1012.0], "pnl": [12.0]},
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    same_ns_res = analyze_drop_top_k(
+        _make_record(fills=same_ns_fills, equity=eq), k=1, book=1000.0, capital_base=1000.0, session_calendar=cal,
+    )
+    assert [e.event_pnl for e in same_ns_res.ranked_events] == pytest.approx([10.0, 2.0])
+    assert same_ns_res.dropped_pnl == pytest.approx(10.0)
+    # Adjusted turnover keeps the remaining 2nd round-trip (half of reversal f1 @ 110 + f2 @ 108 = 218 / 1000).
+    assert same_ns_res.adjusted_metrics.turnover == pytest.approx(218.0 / 1000.0, rel=1e-12)
+
+    bad_cfs = pa.Table.from_pylist([
+        {"cashflow_id": "c1", "timestamp_utc": _utc(day, 8), "session_date": day, "instrument_id": "SYN", "venue": "BINANCE", "kind": "funding", "amount": -1.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+        {"cashflow_id": "c0", "timestamp_utc": _utc(day, 4), "session_date": day, "instrument_id": "SYN", "venue": "BINANCE", "kind": "funding", "amount": -1.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+    ], schema=TABLE_SCHEMAS["cashflows"])
+    with pytest.raises(ExecutionRecordError, match=r"cashflows\.timestamp_utc: non-monotonic order"):
+        analyze_drop_top_k(
+            _make_record(fills=same_ns_fills, equity=eq, cashflows=bad_cfs),
+            k=1, book=1000.0, capital_base=1000.0, session_calendar=cal,
+        )
+
+    # Counterfactual rerun record with out-of-order fills must also fail closed.
+    named_fills = pa.Table.from_pylist([
+        {"fill_id": "g0", "timestamp_utc": _utc(day, 1), "instrument_id": "SYN", "side": "BUY", "qty": 1.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "ev_top", "fill_kind": "regular"},
+        {"fill_id": "g1", "timestamp_utc": _utc(day, 2), "instrument_id": "SYN", "side": "SELL", "qty": 1.0, "price": 110.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "ev_top", "fill_kind": "regular"},
+    ], schema=TABLE_SCHEMAS["fills"])
+    bad_cf_fills = pa.Table.from_pylist([
+        {"fill_id": "h1", "timestamp_utc": _utc(day, 3), "instrument_id": "SYN", "side": "SELL", "qty": 1.0, "price": 108.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "ev_other", "fill_kind": "regular"},
+        {"fill_id": "h0", "timestamp_utc": _utc(day, 2), "instrument_id": "SYN", "side": "BUY", "qty": 1.0, "price": 105.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "ev_other", "fill_kind": "regular"},
+    ], schema=TABLE_SCHEMAS["fills"])
+    with pytest.raises(ExecutionRecordError, match=r"fills\.timestamp_utc: non-monotonic order"):
+        analyze_drop_top_k(
+            _make_record(fills=named_fills, equity=eq),
+            k=1, book=1000.0, capital_base=1000.0, mode="counterfactual_rerun",
+            counterfactual_record=_make_record(fills=bad_cf_fills, equity=eq),
+            session_calendar=cal,
+        )

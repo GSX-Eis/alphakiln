@@ -8,6 +8,7 @@ import numpy as np
 import numpy.typing as npt
 
 SHARPE_REL_STD_TOL = 1e-12
+SHARPE_SCALE_NOISE_TOL = 1e-12
 
 
 def compute_sharpe_ratio(
@@ -15,6 +16,8 @@ def compute_sharpe_ratio(
     ann_sqrt: float,
     *,
     rel_tol: float = SHARPE_REL_STD_TOL,
+    scale_reference: float | None = None,
+    scale_tol: float = SHARPE_SCALE_NOISE_TOL,
 ) -> float | None:
     """Return annualized Sharpe ratio, or ``None`` if sample is degenerate or non-finite."""
     arr = np.asarray(values, dtype=np.float64).ravel()
@@ -22,6 +25,25 @@ def compute_sharpe_ratio(
         return None
     if not isfinite(ann_sqrt) or ann_sqrt <= 0.0:
         return None
+    scale_ref_f: float | None = None
+    scale_tol_f = 0.0
+    if scale_reference is not None:
+        if (
+            isinstance(scale_reference, (bool, np.bool_))
+            or not isinstance(scale_reference, (int, float, np.integer, np.floating))
+        ):
+            return None
+        scale_ref_f = float(scale_reference)
+        if not isfinite(scale_ref_f) or scale_ref_f <= 0.0:
+            return None
+        if (
+            isinstance(scale_tol, (bool, np.bool_))
+            or not isinstance(scale_tol, (int, float, np.integer, np.floating))
+        ):
+            return None
+        scale_tol_f = float(scale_tol)
+        if not isfinite(scale_tol_f) or scale_tol_f < 0.0:
+            return None
     max_abs = float(np.max(np.abs(arr)))
     if not isfinite(max_abs) or max_abs <= 0.0:
         return None
@@ -33,6 +55,10 @@ def compute_sharpe_ratio(
         std_scaled = float((scaled - scaled[0]).std(ddof=1))
         if not isfinite(max_abs_scaled) or max_abs_scaled <= 0.0 or not isfinite(std_scaled):
             return None
+        if scale_ref_f is not None and scale_tol_f > 0.0:
+            ref_scaled = float(np.ldexp(scale_ref_f, -exp))
+            if max_abs_scaled <= ref_scaled * scale_tol_f:
+                return None
         if (std_scaled / max_abs_scaled) <= rel_tol:
             return None
         mean_scaled = float(np.mean(scaled))
