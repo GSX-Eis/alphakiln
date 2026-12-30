@@ -2424,6 +2424,62 @@ def test_nere3734_c5_duckdb_boolean_as_value_column_raises_value_error(require_u
             rec.reconcile_table(t_conn, l_conn, spec)
 
 
+@pytest.mark.parametrize(
+    "branch",
+    ["legacy_union", "legacy_union_secondary", "macro_cast", "option_coalesce"],
+)
+def test_nere3734_c5_rejects_legacy_bool_before_projection(branch: str) -> None:
+    """NERE-3734 R1 P1: physical BOOLEAN value columns fail closed before UNION/TRY_CAST/COALESCE SQL widening."""
+    with duckdb.connect(":memory:") as target, duckdb.connect(":memory:") as legacy:
+        if branch == "macro_cast":
+            target.execute(
+                "CREATE SCHEMA alt; CREATE TABLE alt.macro_indicator_events AS "
+                "SELECT 'macro.MAC_LEND_RATE' source_table, 101::BIGINT source_record_id, "
+                "'interest_rate' indicator_id, DATE '2024-01-02' event_date, "
+                "DATE '2024-01-02' pub_date, NULL::TIMESTAMPTZ announced_at_utc, "
+                "'native_day' pub_date_source, 1.0::DOUBLE AS value"
+            )
+            legacy.execute(
+                "CREATE TABLE main.regime_factor1_macro_events AS SELECT 'MAC_LEND_RATE' source_table, "
+                "101::BIGINT source_record_id, DATE '2024-01-02' event_date, TRUE AS value"
+            )
+            spec = rec.select_specs(["alt.macro_indicator_events"])[0]
+        elif branch == "option_coalesce":
+            cols = (
+                "1.0::DOUBLE AS open, 1.0::DOUBLE AS high, 1.0::DOUBLE AS low, 1.0::DOUBLE AS \"close\", "
+                "1.0::DOUBLE AS settle_price, 1.0::DOUBLE AS volume, 1.0::DOUBLE AS open_interest"
+            )
+            legacy.execute(
+                f"CREATE TABLE main.regime_factor1_derivatives_daily AS "
+                f"SELECT 'O1' contract_id, 'LEG1' code, 'XSHG' exchange_code, DATE '2024-01-02' event_date, "
+                f"TRUE AS exercise_price, {cols}"
+            )
+            legacy.execute(
+                "CREATE TABLE main.regime_factor1_option_contract_events AS "
+                "SELECT 'LEG1' code, 'O1' trading_code, 1.0::DOUBLE exercise_price"
+            )
+            target.execute(
+                f"CREATE SCHEMA alt; CREATE TABLE alt.derivatives_option_daily_1d AS "
+                f"SELECT 'O1' contract_id, 'XSHG' exchange_code, DATE '2024-01-02' trade_date, "
+                f"1.0::DOUBLE exercise_price, {cols}"
+            )
+            spec = rec.select_specs(["alt.derivatives_option_daily_1d"])[0]
+        elif branch == "legacy_union_secondary":
+            target.execute("CREATE TABLE t AS SELECT 'A' k, 1.0::DOUBLE v UNION ALL SELECT 'B', 2.0")
+            legacy.execute("CREATE TABLE l AS SELECT 'A' k, 1.0::DOUBLE v; CREATE TABLE s AS SELECT 'B' k, TRUE v")
+            spec = rec.ReconcileSpec(
+                "main.t", "main.l", None, None, ("k",), value_columns=("v",), secondary_legacy_table="main.s"
+            )
+        else:
+            target.execute("CREATE TABLE t AS SELECT 'A' k, 1.0::DOUBLE v UNION ALL SELECT 'B', 2.0")
+            legacy.execute("CREATE TABLE l AS SELECT 'A' k, TRUE v; CREATE TABLE s AS SELECT 'B' k, 2.0::DOUBLE v")
+            spec = rec.ReconcileSpec(
+                "main.t", "main.l", None, None, ("k",), value_columns=("v",), secondary_legacy_table="main.s"
+            )
+        with pytest.raises(ValueError, match="Boolean"):
+            rec.reconcile_table(target, legacy, spec)
+
+
 
 
 

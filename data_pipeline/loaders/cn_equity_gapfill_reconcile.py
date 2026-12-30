@@ -472,6 +472,12 @@ def _build_index_futures_json_legacy_from(prim: str, p_types: Mapping[str, str])
     return sql, {"contract_id": "VARCHAR", "event_date": "DATE", **{c: "DOUBLE" for c in _INDEX_FUTURES_JSON_VALS}}
 
 
+def _reject_bool_value_cols(val_cols: set[str], *type_maps: Mapping[str, str]) -> None:
+    for col in sorted(val_cols):
+        if any(tm.get(col.lower()) == "BOOLEAN" for tm in type_maps):
+            raise ValueError(f"Boolean dtype not allowed in numeric column: {col!r}")
+
+
 def _build_legacy_from(
     legacy_conn: duckdb.DuckDBPyConnection, spec: ReconcileSpec, l_cols: Sequence[str],
     required_keys: set[str], val_cols: set[str], bool_cols: set[str],
@@ -480,9 +486,11 @@ def _build_legacy_from(
     sec = _sql_ref(spec.secondary_legacy_table) if spec.secondary_legacy_table else None
     s_types = _table_col_types(legacy_conn, spec.secondary_legacy_table) if spec.secondary_legacy_table else {}
     if spec.special_check == "macro_i1":
+        _reject_bool_value_cols(val_cols, p_types)
         from_sql, eff_types = _build_macro_legacy_from(prim, p_types)
         return from_sql, [], eff_types, (), frozenset()
     if spec.special_check == "option_daily":
+        _reject_bool_value_cols(val_cols, p_types, s_types)
         from_sql, eff_types = _build_option_legacy_from(prim, p_types, sec, s_types, l_cols)
         return from_sql, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, (), frozenset()
     if spec.special_check == "index_futures" and "details_json" in p_types and "contract_id" not in p_types:
@@ -491,6 +499,7 @@ def _build_legacy_from(
     is_div = spec.special_check == "dividend_i1"
     req_check = {c.lower() for c in required_keys} - ({"lifecycle_stage"} if is_div else set())
     if sec is not None and s_types and req_check <= set(p_types) and req_check <= set(s_types):
+        _reject_bool_value_cols(val_cols, p_types, s_types)
         p_sql = _project_branch(prim, p_types, s_types, l_cols, val_cols, bool_cols, synth_dividend_stage=is_div)
         sec_where = _FUTURES_SOURCE_FILTER if (spec.special_check == "index_futures" and "source_table" in s_types) else ""
         s_sql = _project_branch(sec, s_types, p_types, l_cols, val_cols, bool_cols, synth_dividend_stage=is_div, where_clause=sec_where)
