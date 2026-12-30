@@ -91,13 +91,27 @@ class FakeMacroBackend:
 
 
 # ---------------------------------------------------------------------------
-# C1: 5 unversioned monthly tables rejected fail-closed (with/without macro. prefix)
+# C1: 5 unversioned monthly tables rejected fail-closed (independent frozen list)
 # ---------------------------------------------------------------------------
+_FROZEN_QUARANTINED_MONTHLY_TABLES: tuple[str, ...] = (
+    "macro.MAC_CPI_MONTH",
+    "macro.MAC_MONEY_SUPPLY_MONTH",
+    "macro.MAC_FIXED_INVESTMENT",
+    "macro.MAC_INDUSTRY_ESTATE_INVEST_MONTH",
+    "macro.MAC_SOCIAL_SCALE_FINANCE_MONTH",
+)
+
+
+def test_c1_monthly_quarantine_inventory() -> None:
+    """Gate 1 R1 P1-3: independently lock all 5 quarantined unversioned monthly table names."""
+    assert set(mac.QUARANTINED_UNVERSIONED_MONTHLY_TABLES) == set(_FROZEN_QUARANTINED_MONTHLY_TABLES)
+
+
 @pytest.mark.parametrize(
     "raw_table",
     [
-        *[t for t in mac.QUARANTINED_UNVERSIONED_MONTHLY_TABLES],
-        *[t.split(".", 1)[1] for t in mac.QUARANTINED_UNVERSIONED_MONTHLY_TABLES],
+        *_FROZEN_QUARANTINED_MONTHLY_TABLES,
+        *(t.split(".", 1)[1] for t in _FROZEN_QUARANTINED_MONTHLY_TABLES),
     ],
 )
 def test_c1_unversioned_monthly_tables_rejected_fail_closed(tmp_path: Path, raw_table: str) -> None:
@@ -249,11 +263,12 @@ def test_c3_report_calendar_timezone_cross_day_timeless_quarantine_and_half_open
 # C4: 5,000-row cap pagination (id > last_id), unsorted IDs, non-advancing cursor, duplicate PK fail-closed
 # ---------------------------------------------------------------------------
 def test_c4_pagination_sorting_cap_and_duplicate_pk_fail_closed(tmp_path: Path) -> None:
+    # Larger IDs intentionally carry earlier days so paging order (id ASC) differs from output sort order (pub_date ASC).
     df = pd.DataFrame([
-        {"id": 50, "day": "2024-05-01", "market_id": 1, "term_id": "O/N", "currency_id": "CNY", "interest_rate": 1.5},
-        {"id": 10, "day": "2024-01-10", "market_id": 1, "term_id": "O/N", "currency_id": "CNY", "interest_rate": 1.1},
-        {"id": 40, "day": "2024-04-01", "market_id": 1, "term_id": "O/N", "currency_id": "CNY", "interest_rate": 1.4},
-        {"id": 20, "day": "2024-02-01", "market_id": 1, "term_id": "O/N", "currency_id": "CNY", "interest_rate": 1.2},
+        {"id": 50, "day": "2024-01-10", "market_id": 1, "term_id": "O/N", "currency_id": "CNY", "interest_rate": 1.5},
+        {"id": 10, "day": "2024-05-01", "market_id": 1, "term_id": "O/N", "currency_id": "CNY", "interest_rate": 1.1},
+        {"id": 40, "day": "2024-02-01", "market_id": 1, "term_id": "O/N", "currency_id": "CNY", "interest_rate": 1.4},
+        {"id": 20, "day": "2024-04-01", "market_id": 1, "term_id": "O/N", "currency_id": "CNY", "interest_rate": 1.2},
         {"id": 30, "day": "2024-03-01", "market_id": 1, "term_id": "O/N", "currency_id": "CNY", "interest_rate": 1.3},
     ])
     backend = FakeMacroBackend({"MAC_LEND_RATE": df})
@@ -270,7 +285,7 @@ def test_c4_pagination_sorting_cap_and_duplicate_pk_fail_closed(tmp_path: Path) 
     assert meta["rows"] == 5 and meta["api_calls"] == 3
     assert [c["last_id"] for c in backend.calls] == [0, 20, 40]
     rows = table.to_pylist()
-    assert [r["source_record_id"] for r in rows] == [10, 20, 30, 40, 50]
+    assert [r["source_record_id"] for r in rows] == [50, 40, 30, 20, 10]
     assert [(r["pub_date"], r["indicator_id"]) for r in rows] == sorted(
         (r["pub_date"], r["indicator_id"]) for r in rows
     )
@@ -332,6 +347,21 @@ def test_c4_pagination_sorting_cap_and_duplicate_pk_fail_closed(tmp_path: Path) 
             },
             backend=_StuckBackend(),
         )
+
+
+def test_c4_page_ids_and_output_dates_have_distinct_orders() -> None:
+    """Gate 1 R1 P1-3: id-cursor pagination order and (pub_date, indicator_id) output order are independently verified."""
+    raw = pd.DataFrame([
+        {"id": 2, "day": "2024-01-02", "interest_rate": 1.5},
+        {"id": 1, "day": "2024-01-03", "interest_rate": 2.0},
+    ])
+    backend = FakeMacroBackend({"MAC_LEND_RATE": raw})
+    table, _ = mac.extract_chunk(
+        {"source_table": "MAC_LEND_RATE", "page_size": 1, "start_date": "2024-01-01", "end_date": "2024-01-31"},
+        backend=backend,
+    )
+    assert [call["last_id"] for call in backend.calls] == [0, 1, 2]
+    assert [row["source_record_id"] for row in table.to_pylist()] == [2, 1]
 
 
 # ---------------------------------------------------------------------------
@@ -537,14 +567,28 @@ def test_c7_standalone_isolated_pythonpath_and_verify_local_chunk(tmp_path: Path
 
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     env["PYTHONPATH"] = str(iso_dir)
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
+    py36_bin = os.environ.get("JQ_PY36_PYTHON")
+    if py36_bin:
+        launcher = "\n".join([
+            "import sys, pandas, pyarrow",
+            "assert sys.version_info[:3] == (3, 6, 15), sys.version_info",
+            "assert pandas.__version__ == '0.23.4', pandas.__version__",
+            "assert pyarrow.__version__ == '2.0.0', pyarrow.__version__",
+            "import jq_gapfill_tier4_macro as m",
+            "code = m.main(['--config', sys.argv[1]])",
+            "assert 'data_pipeline' not in sys.modules",
+            "raise SystemExit(code)",
+        ])
+        cmd = [py36_bin, "-c", launcher, str(cfg_path)]
+    else:
+        launcher = (
             f"import sys; sys.path = [{str(iso_dir)!r}] + [p for p in sys.path if {str(ROOT)!r} not in p]; "
             f"import jq_gapfill_tier4_macro as m; assert 'data_pipeline' not in sys.modules; "
-            f"raise SystemExit(m.main(['--config', {str(cfg_path)!r}]))",
-        ],
+            f"raise SystemExit(m.main(['--config', sys.argv[1]]))"
+        )
+        cmd = [sys.executable, "-c", launcher, str(cfg_path)]
+    proc = subprocess.run(
+        cmd,
         cwd=iso_dir,
         env=env,
         capture_output=True,
