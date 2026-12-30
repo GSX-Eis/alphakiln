@@ -1,14 +1,20 @@
 """Lightweight spawn-worker runtime for local_mp_batch (avoids analysis_runner/__init__ eager imports)."""
 from __future__ import annotations
 
-import os, pickle
-from collections.abc import Mapping
-from contextlib import suppress
+import ctypes, os, pickle, shutil, sys, threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import pyarrow as pa
+from threadpoolctl import threadpool_limits as _threadpool_limits
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows
+    resource = None  # type: ignore[assignment]
 from utils.data_store import connect_read_only
 from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
 from utils.market_factor.attempt_publisher import stage_factor_values_attempt
@@ -18,7 +24,36 @@ from utils.market_factor.store import MarketFactorValueStore
 MIN_WORKER_MEMORY_LIMIT_MB = 64
 REQUIRED_THREAD_ENV_VARS: tuple[str, ...] = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 WORKER_THREAD_ENV_VARS: tuple[str, ...] = REQUIRED_THREAD_ENV_VARS + ("VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS", "NUMBA_NUM_THREADS", "QUANT_DATA_STORE_THREADS")
-_TASK_RUNTIME_ERRORS = (ValueError, TypeError, KeyError, RuntimeError, OSError, LookupError, ArithmeticError, duckdb.Error)
+_TASK_RUNTIME_ERRORS = (ValueError, TypeError, KeyError, RuntimeError, OSError, LookupError, ArithmeticError, MemoryError, duckdb.Error)
+_PROCESS_RESOURCE_GUARD_LOCK = threading.RLock()
+
+
+class _DarwinMallocStats(ctypes.Structure):
+    _fields_ = [
+        ("blocks_in_use", ctypes.c_uint32), ("size_in_use", ctypes.c_size_t),
+        ("max_size_in_use", ctypes.c_size_t), ("size_allocated", ctypes.c_size_t),
+    ]
+
+
+_DARWIN_MALLOC_STATS_FN: Any = None
+
+
+def _read_darwin_malloc_in_use_bytes() -> int | None:
+    global _DARWIN_MALLOC_STATS_FN
+    if sys.platform != "darwin":
+        return None
+    try:
+        if _DARWIN_MALLOC_STATS_FN is None:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            fn = libc.malloc_zone_statistics
+            fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DarwinMallocStats)]
+            fn.restype = None
+            _DARWIN_MALLOC_STATS_FN = fn
+        stats = _DarwinMallocStats()
+        _DARWIN_MALLOC_STATS_FN(None, ctypes.byref(stats))
+        return int(stats.size_in_use)
+    except (OSError, AttributeError, ValueError):
+        return None
 
 
 def validate_worker_memory_limit_mb(worker_memory_limit_mb: Any) -> int:
@@ -45,6 +80,98 @@ class ShardExecutionReport:
 def _apply_worker_env(memory_limit_mb: int) -> None:
     for var in WORKER_THREAD_ENV_VARS: os.environ[var] = "1"
     os.environ["QUANT_DATA_STORE_MEMORY_LIMIT"] = f"{memory_limit_mb}MB"
+
+
+@contextmanager
+def _worker_thread_limits() -> Iterator[None]:
+    """Clamp already-loaded BLAS/OpenMP and PyArrow thread pools to 1 thread, restoring on exit."""
+    with _PROCESS_RESOURCE_GUARD_LOCK:
+        prev_pa_cpu, prev_pa_io = pa.cpu_count(), pa.io_thread_count()
+        with ExitStack() as stack:
+            stack.enter_context(_threadpool_limits(limits=1))
+            with suppress(OSError, ValueError, RuntimeError):
+                pa.set_cpu_count(1)
+                pa.set_io_thread_count(1)
+            try:
+                yield
+            finally:
+                with suppress(OSError, ValueError, RuntimeError):
+                    pa.set_cpu_count(prev_pa_cpu)
+                    pa.set_io_thread_count(prev_pa_io)
+
+
+def _read_linux_vm_size_bytes() -> int | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmSize:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        unit = parts[2].lower() if len(parts) >= 3 else "kb"
+                        mult = 1024 if unit == "kb" else (1024 * 1024 if unit == "mb" else 1)
+                        return int(parts[1]) * mult
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+@contextmanager
+def _worker_memory_limit(memory_limit_mb: int) -> Iterator[Callable[[], None]]:
+    """Enforce incremental Linux RLIMIT_AS or macOS malloc-delta memory budget under process mutex, restoring on exit."""
+    limit_bytes = validate_worker_memory_limit_mb(memory_limit_mb) * 1024 * 1024
+    noop: Callable[[], None] = lambda: None
+    with _PROCESS_RESOURCE_GUARD_LOCK:
+        if sys.platform.startswith("linux") and resource is not None and hasattr(resource, "RLIMIT_AS"):
+            # Pre-warm PyArrow's allocator virtual arena before snapshotting VmSize so fresh spawn workers do not trip RLIMIT_AS on first tiny Parquet write.
+            with suppress(MemoryError, OSError, RuntimeError):
+                _warm = pa.allocate_buffer(64)
+                del _warm
+            vm_bytes = _read_linux_vm_size_bytes()
+            if vm_bytes is None:
+                yield noop
+                return
+            orig_soft, orig_hard = resource.getrlimit(resource.RLIMIT_AS)
+            target_soft = vm_bytes + limit_bytes
+            if orig_hard != resource.RLIM_INFINITY:
+                target_soft = min(target_soft, orig_hard)
+            if orig_soft != resource.RLIM_INFINITY:
+                target_soft = min(target_soft, orig_soft)
+            applied = False
+            if target_soft != orig_soft:
+                try:
+                    resource.setrlimit(resource.RLIMIT_AS, (target_soft, orig_hard))
+                    applied = True
+                except (ValueError, OSError):
+                    applied = False
+            try:
+                yield noop
+            finally:
+                if applied:
+                    with suppress(ValueError, OSError):
+                        resource.setrlimit(resource.RLIMIT_AS, (orig_soft, orig_hard))
+            return
+        if sys.platform == "darwin":
+            baseline = _read_darwin_malloc_in_use_bytes()
+
+            def _check_darwin_budget() -> None:
+                cur = _read_darwin_malloc_in_use_bytes()
+                if baseline is not None and cur is not None and (cur - baseline) > limit_bytes:
+                    raise MemoryError(
+                        f"Worker process memory delta {(cur - baseline) / (1024 * 1024):.1f} MiB "
+                        f"exceeded worker_memory_limit_mb={memory_limit_mb} MB"
+                    )
+
+            yield _check_darwin_budget
+            return
+        yield noop
+
+
+def _format_runtime_error(exc: BaseException) -> str:
+    return str(exc) or type(exc).__name__
+
+
 def configure_worker_duckdb_connection(conn: duckdb.DuckDBPyConnection, *, memory_limit_mb: int) -> None:
     limit_mb = validate_worker_memory_limit_mb(memory_limit_mb); conn.execute("SET threads=1"); conn.execute("SET memory_limit=?", [f"{limit_mb}MB"])
 def open_worker_readonly_duckdb(duckdb_path: str | Path, *, memory_limit_mb: int) -> duckdb.DuckDBPyConnection:
@@ -68,48 +195,67 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
     db_conn = open_worker_readonly_duckdb(job["duckdb_path"], memory_limit_mb=mem_mb) if job["duckdb_path"] else None
     factors, built, staged, failed, cals = [], [], {}, [], {}
     try:
-        for task_order, task in job["shard_items"]:
-            try: fac = job["factor_factory"](task, db_conn); factors.append(fac); built.append((task_order, task, fac))
-            except _TASK_RUNTIME_ERRORS as exc: failed.append({"factor_id": task.factor_id, "stage": "init", "error": str(exc)})
-        passed: list[tuple[int, FactorBatchTask, Any]] = []
-        if built and job["verify_causality"]:
-            vfn, gkw = job["verify_batch_fn"], dict(job["causal_gate_kwargs"])
-            if vfn is not None:
-                raw_gate = vfn([f for _, _, f in built], **gkw)
-                gate_res = list(raw_gate.results) if hasattr(raw_gate, "results") else list(raw_gate)
-                if len(gate_res) != len(built): raise ValueError(f"verify_batch_fn returned {len(gate_res)} results for {len(built)} factors")
-            else:
-                from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
-                gate_res = [verify_factor_causality(f, **gkw) for _, _, f in built]
-            for item, gres in zip(built, gate_res):
-                if getattr(gres, "ok", False) is True and getattr(gres, "causal_passed", True) is not False: passed.append(item)
-                else: failed.append({"factor_id": item[1].factor_id, "stage": "causal_gate", "error": str(getattr(gres, "failure_reason", None) or "causal_gate_rejected")})
-        else: passed = built
-        if passed:
-            attempts_root = Path(job["attempts_root"])
-            stage_failed: list[tuple[int, dict[str, Any]]] = []
-
-            def _stage_materialized(idx: int, fac: Any, panel: Any) -> None:
-                task_order, task, _ = passed[idx]
+        with _worker_thread_limits(), _worker_memory_limit(mem_mb) as check_memory_budget:
+            for task_order, task in job["shard_items"]:
+                fac = None
                 try:
-                    art, cal = stage_factor_values_attempt(
-                        fac, live_store, attempts_root=attempts_root, run_id=job["run_id"],
-                        attempt_seq=job["seq_offset"] + task_order, worker_id=job["worker_id"],
-                        factor_values=panel, factor_id=task.factor_id, revision_id=task.revision_id,
-                    )
-                    staged[task.factor_id] = art.attempt_id
-                    if job["capture_calendars"] and task.factor_id not in job["skip_cal_fids"] and (pcal := _picklable_calendar(cal)) is not None:
-                        cals[task.factor_id] = pcal
+                    fac = job["factor_factory"](task, db_conn)
+                    check_memory_budget()
+                    factors.append(fac)
+                    built.append((task_order, task, fac))
                 except _TASK_RUNTIME_ERRORS as exc:
-                    stage_failed.append((idx, {"factor_id": task.factor_id, "stage": "stage", "error": str(exc)}))
+                    if fac is not None and callable(close_fn := getattr(fac, "close", None)):
+                        with suppress(OSError, RuntimeError, ValueError, duckdb.Error): close_fn()
+                    fac = None
+                    failed.append({"factor_id": task.factor_id, "stage": "init", "error": _format_runtime_error(exc)})
+            passed: list[tuple[int, FactorBatchTask, Any]] = []
+            if built and job["verify_causality"]:
+                vfn, gkw = job["verify_batch_fn"], dict(job["causal_gate_kwargs"])
+                if vfn is not None:
+                    raw_gate = vfn([f for _, _, f in built], **gkw)
+                    gate_res = list(raw_gate.results) if hasattr(raw_gate, "results") else list(raw_gate)
+                    if len(gate_res) != len(built): raise ValueError(f"verify_batch_fn returned {len(gate_res)} results for {len(built)} factors")
+                else:
+                    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+                    gate_res = [verify_factor_causality(f, **gkw) for _, _, f in built]
+                check_memory_budget()
+                for item, gres in zip(built, gate_res):
+                    if getattr(gres, "ok", False) is True and getattr(gres, "causal_passed", True) is not False: passed.append(item)
+                    else: failed.append({"factor_id": item[1].factor_id, "stage": "causal_gate", "error": str(getattr(gres, "failure_reason", None) or "causal_gate_rejected")})
+            else: passed = built
+            if passed:
+                attempts_root = Path(job["attempts_root"])
+                stage_failed: list[tuple[int, dict[str, Any]]] = []
 
-            batch_materialize_bar_factors(
-                [f for _, _, f in passed],
-                batch_size=job["batch_size"],
-                force_recalculate=job["force_recalculate"],
-                on_factor_materialized=_stage_materialized,
-            )
-            failed.extend(err for _, err in sorted(stage_failed, key=lambda item: item[0]))
+                def _stage_materialized(idx: int, fac: Any, panel: Any) -> None:
+                    task_order, task, _ = passed[idx]
+                    art: Any = None
+                    try:
+                        check_memory_budget()
+                        art, cal = stage_factor_values_attempt(
+                            fac, live_store, attempts_root=attempts_root, run_id=job["run_id"],
+                            attempt_seq=job["seq_offset"] + task_order, worker_id=job["worker_id"],
+                            factor_values=panel, factor_id=task.factor_id, revision_id=task.revision_id,
+                        )
+                        check_memory_budget()
+                        staged[task.factor_id] = art.attempt_id
+                        if job["capture_calendars"] and task.factor_id not in job["skip_cal_fids"] and (pcal := _picklable_calendar(cal)) is not None:
+                            cals[task.factor_id] = pcal
+                    except _TASK_RUNTIME_ERRORS as exc:
+                        if art is not None:
+                            with suppress(OSError):
+                                art.manifest_path.unlink(missing_ok=True)
+                            shutil.rmtree(art.attempt_dir, ignore_errors=True)
+                        stage_failed.append((idx, {"factor_id": task.factor_id, "stage": "stage", "error": _format_runtime_error(exc)}))
+
+                batch_materialize_bar_factors(
+                    [f for _, _, f in passed],
+                    batch_size=job["batch_size"],
+                    force_recalculate=job["force_recalculate"],
+                    on_factor_materialized=_stage_materialized,
+                )
+                check_memory_budget()
+                failed.extend(err for _, err in sorted(stage_failed, key=lambda item: item[0]))
     finally:
         for obj in (*factors, *([db_conn] if db_conn is not None else ())):
             if callable(close_fn := getattr(obj, "close", None)):

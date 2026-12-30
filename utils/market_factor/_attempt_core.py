@@ -20,6 +20,12 @@ from .validation import _prepare_batch, _validate_text_series
 ATTEMPT_MANIFEST_SCHEMA_VERSION = "market_factor_attempt.v1"
 MANIFEST_FILENAME, ATTEMPT_DATA_FILENAME = "MANIFEST.json", "values.parquet"
 _SAFE_SEG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_YEAR_MONTH_RE = re.compile(r"\d{4}-\d{2}")
+_REQUIRED_MANIFEST_KEYS: frozenset[str] = frozenset({
+    "schema_version", "status", "run_id", "attempt_seq", "worker_id", "attempt_id", "sort_key",
+    "factor_id", "factor_identity_hash", "frequency", "session_view", "batch_id", "row_count",
+    "year_months", "data_file", "data_sha256", "strict_source_build_id", "created_at",
+})
 _ATTEMPT_ARROW_SCHEMA = pa.schema([(c, {f.name: f.type for f in LEAF_ARROW_SCHEMA}.get(c, pa.string())) for c in TABLE_COLUMNS])
 
 
@@ -34,7 +40,9 @@ class AttemptPublishResult:
     run_id: str; write_owner: str; cleaned_uncommitted: int
     receipts: dict[str, FactorWriteReceipt]; selected_attempts: dict[str, str]; skipped_attempts: tuple[dict[str, str], ...]
 class _ValidatedAttempt(NamedTuple):
-    attempt_id: str; sort_key: tuple[int, str, str]; factor_id: str; data_path: Path; batch_id: str
+    attempt_id: str; sort_key: tuple[int, str, str]; factor_id: str; factor_identity_hash: str
+    frequency: str; session_view: str; data_path: Path; batch_id: str
+    calendar_hashes: tuple[tuple[str, str], ...]; code_versions: frozenset[str]
     identity_record: dict[str, Any] | None; strict_source_build_id: bool; revision_id: str | None
 
 
@@ -101,7 +109,8 @@ def write_isolated_attempt(
     else:
         for col in ("factor_id", "factor_identity_hash", "frequency", "session_view"):
             if not _validate_text_series(df[col], col): raise ValueError(f"Single attempt must share one {col}")
-        _validate_text_series(df["batch_id"], "batch_id")
+    if not _validate_text_series(df["batch_id"], "batch_id"):
+        raise ValueError("Single attempt must share one batch_id")
     fid, fhash = validate_factor_id(str(df["factor_id"].iloc[0])), validate_sha256_hex(str(df["factor_identity_hash"].iloc[0]), "factor_identity_hash")
     parsed_freq, view = Frequency.parse(str(df["frequency"].iloc[0])), _require_nonempty_str(str(df["session_view"].iloc[0]), "session_view")
     if not parsed_freq.is_valid or view not in VALID_VIEWS: raise ValueError(f"Invalid frequency={df['frequency'].iloc[0]!r} or session_view={view!r}")
@@ -141,6 +150,54 @@ def _require_store_contract(store: Any) -> Any:
     return store
 
 
+def _extract_identity_signature(clean: Any) -> tuple[tuple[tuple[str, str], ...], frozenset[str]]:
+    ch = clean.calendar_hash
+    if isinstance(ch, str):
+        cal_hashes = tuple((str(inst), ch) for inst in clean.inst_uniques)
+    elif isinstance(ch, dict):
+        cal_hashes = tuple((str(inst), str(ch[inst])) for inst in clean.inst_uniques)
+    else:
+        cal_hashes = tuple(sorted({(str(i), str(c)) for i, c in zip(clean.instrument_id, ch)}))
+    cv = clean.code_version
+    code_versions = frozenset((cv,)) if isinstance(cv, str) else frozenset(str(v) for v in pd.unique(cv))
+    return cal_hashes, code_versions
+
+
+def _matches_identity_record(
+    calendar_hashes: tuple[tuple[str, str], ...],
+    code_versions: frozenset[str],
+    identity_record: Mapping[str, Any],
+) -> str | None:
+    exp_cals = json.loads(identity_record["identity_payload_json"])["calendar_hash"]
+    for inst, cal_hash in calendar_hashes:
+        expected = exp_cals.get(inst) if isinstance(exp_cals, dict) else exp_cals
+        if cal_hash != expected:
+            return "calendar_hash_mismatch"
+    if code_versions != frozenset((identity_record["code_version"],)):
+        return "code_version_mismatch"
+    return None
+
+
+def _check_committable_against_identities(
+    cand: _ValidatedAttempt, identities: Mapping[str, Mapping[str, Any]],
+) -> str | None:
+    existing_id_rec = identities.get(cand.factor_identity_hash)
+    if existing_id_rec is None:
+        return "missing_identity_record_for_unregistered_hash" if cand.identity_record is None else None
+    try:
+        registered = _validate_identity_record(
+            existing_id_rec,
+            expected_hash=cand.factor_identity_hash,
+            expected_factor_id=cand.factor_id,
+            expected_frequency=cand.frequency,
+            expected_session_view=cand.session_view,
+            for_write=True,
+        )
+    except (ValueError, TypeError, KeyError):
+        return "registered_identity_mismatch"
+    return _matches_identity_record(cand.calendar_hashes, cand.code_versions, registered)
+
+
 def _load_validated_attempt(
     cand_dir: Path,
     *,
@@ -155,15 +212,45 @@ def _load_validated_attempt(
         m = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_reject_dup_keys)
         if not isinstance(m, dict): return None, "non_object_manifest", None
         if isinstance(raw_fid := m.get("factor_id"), str) and raw_fid.strip(): parsed_fid = raw_fid
-        if m.get("schema_version") != ATTEMPT_MANIFEST_SCHEMA_VERSION or m.get("status") != "complete" or m.get("run_id") != expected_run_id or m.get("data_file") != ATTEMPT_DATA_FILENAME:
+        if not (_REQUIRED_MANIFEST_KEYS <= m.keys()):
+            return None, "missing_manifest_keys", parsed_fid
+        if m["schema_version"] != ATTEMPT_MANIFEST_SCHEMA_VERSION or m["status"] != "complete" or m["run_id"] != expected_run_id or m["data_file"] != ATTEMPT_DATA_FILENAME:
             return None, "invalid_manifest_header", parsed_fid
-        seq, worker_id = _pos_int(m.get("attempt_seq"), "attempt_seq"), _safe_seg(m.get("worker_id"), "worker_id")
-        fid = parsed_fid = validate_factor_id(str(m.get("factor_id") or ""))
+        seq, worker_id = _pos_int(m["attempt_seq"], "attempt_seq"), _safe_seg(m["worker_id"], "worker_id")
+        attempt_id = _safe_seg(m["attempt_id"], "attempt_id")
+        if attempt_id != f"attempt_{seq:02d}_{worker_id}" or attempt_id != cand_dir.name:
+            return None, "attempt_id_mismatch", parsed_fid
+        if not isinstance(m["factor_id"], str): return None, "invalid_factor_id", parsed_fid
+        fid = parsed_fid = validate_factor_id(m["factor_id"])
         if expected_factor_ids is not None and fid not in expected_factor_ids:
             return None, "unexpected_factor_id", None
-        fhash = validate_sha256_hex(str(m.get("factor_identity_hash") or ""), "factor_identity_hash")
-        row_count, expected_sha = _pos_int(m.get("row_count"), "row_count"), validate_sha256_hex(str(m.get("data_sha256") or ""), "data_sha256")
-        id_rec = _validate_identity_record(m["identity_record"], expected_hash=fhash, expected_factor_id=fid, for_write=True) if m.get("identity_record") is not None else None
+        if not isinstance(m["factor_identity_hash"], str) or not isinstance(m["data_sha256"], str):
+            return None, "invalid_manifest_hash", parsed_fid
+        fhash = validate_sha256_hex(m["factor_identity_hash"], "factor_identity_hash")
+        freq_raw = _require_nonempty_str(m["frequency"], "frequency")
+        parsed_freq = Frequency.parse(freq_raw)
+        if not parsed_freq.is_valid or parsed_freq.canonical != freq_raw:
+            return None, "invalid_frequency", parsed_fid
+        view = _require_nonempty_str(m["session_view"], "session_view")
+        if view not in VALID_VIEWS: return None, "invalid_session_view", parsed_fid
+        batch_id = _require_nonempty_str(m["batch_id"], "batch_id")
+        row_count, expected_sha = _pos_int(m["row_count"], "row_count"), validate_sha256_hex(m["data_sha256"], "data_sha256")
+        raw_yms = m["year_months"]
+        if not isinstance(raw_yms, list) or not raw_yms or any(not isinstance(ym, str) or _YEAR_MONTH_RE.fullmatch(ym) is None for ym in raw_yms):
+            return None, "invalid_year_months", parsed_fid
+        if not isinstance(m["strict_source_build_id"], bool):
+            return None, "invalid_strict_source_build_id", parsed_fid
+        dt.datetime.fromisoformat(_require_nonempty_str(m["created_at"], "created_at"))
+        sk = m["sort_key"]
+        if not isinstance(sk, list) or len(sk) != 5 or type(sk[2]) is not int or sk != [fid, fhash, seq, worker_id, attempt_id]:
+            return None, "invalid_sort_key", parsed_fid
+        id_rec = (
+            _validate_identity_record(
+                m["identity_record"], expected_hash=fhash, expected_factor_id=fid,
+                expected_frequency=parsed_freq.canonical, expected_session_view=view, for_write=True,
+            )
+            if m.get("identity_record") is not None else None
+        )
         rev = _require_nonempty_str(m["revision_id"], "revision_id") if m.get("revision_id") is not None else None
         data_path = cand_dir / ATTEMPT_DATA_FILENAME
         if not data_path.is_file() or not data_path.resolve().is_relative_to(cand_dir.resolve()): return None, "missing_data_file", parsed_fid
@@ -177,16 +264,20 @@ def _load_validated_attempt(
         df = pq.read_table(str(data_path)).to_pandas()
         if len(df) != row_count or any(c not in df.columns for c in TABLE_COLUMNS): return None, "corrupt_parquet_payload", parsed_fid
         if not bool((df["factor_id"] == fid).all()) or not bool((df["factor_identity_hash"] == fhash).all()): return None, "payload_identity_mismatch", parsed_fid
+        if not bool((df["batch_id"] == batch_id).all()): return None, "payload_batch_id_mismatch", parsed_fid
         clean = _prepare_batch(df, calendar=fcal)
-        if id_rec is not None:
-            exp_cals = json.loads(id_rec["identity_payload_json"])["calendar_hash"]
-            if isinstance(clean.calendar_hash, (str, dict)):
-                for inst in clean.inst_uniques:
-                    if (clean.calendar_hash if isinstance(clean.calendar_hash, str) else clean.calendar_hash[inst]) != (exp_cals.get(inst) if isinstance(exp_cals, dict) else exp_cals):
-                        return None, "calendar_hash_mismatch", parsed_fid
-            if (clean.code_version != id_rec["code_version"]) if isinstance(clean.code_version, str) else not bool((clean.code_version == id_rec["code_version"]).all()):
-                return None, "code_version_mismatch", parsed_fid
-        return _ValidatedAttempt(cand_dir.name, (seq, worker_id, cand_dir.name), fid, data_path, clean.batch_id, id_rec, bool(m.get("strict_source_build_id", False)), rev), None, parsed_fid
+        if clean.frequency != parsed_freq.canonical or clean.session_view != view or clean.batch_id != batch_id:
+            return None, "payload_manifest_mismatch", parsed_fid
+        actual_yms = tuple(sorted({str(s)[:7] for s in clean.sid_uniques.tolist()}))
+        if tuple(raw_yms) != actual_yms:
+            return None, "year_months_mismatch", parsed_fid
+        cal_hashes, code_versions = _extract_identity_signature(clean)
+        if id_rec is not None and (mismatch := _matches_identity_record(cal_hashes, code_versions, id_rec)) is not None:
+            return None, mismatch, parsed_fid
+        return _ValidatedAttempt(
+            cand_dir.name, (seq, worker_id, cand_dir.name), fid, fhash, parsed_freq.canonical, view,
+            data_path, clean.batch_id, cal_hashes, code_versions, id_rec, m["strict_source_build_id"], rev,
+        ), None, parsed_fid
     except (OSError, ValueError, TypeError, KeyError, pa.ArrowException, DuplicateKeyError) as exc:
         return None, f"validation_error:{type(exc).__name__}", parsed_fid
     finally:
@@ -249,12 +340,30 @@ class AttemptPublisher:
         elif orphaned := sorted(failed_factors - set(valid_by_factor)):
             raise AttemptPublishError(f"All attempts corrupt/incomplete for factor(s) {orphaned}; skipped={skipped}")
         if not valid_by_factor: raise AttemptPublishError(f"No valid complete attempts found under {run_dir}; skipped={skipped}")
-        winners = {fid: min(cands, key=lambda x: x.sort_key) for fid, cands in sorted(valid_by_factor.items())}
-        run_bids = {c.batch_id for cands in valid_by_factor.values() for c in cands}
         receipts, selected = {}, {}
         with self.store._write_lock():
-            ledger._trim_unterminated_trailing_line(self.store.identities_path); ledger._trim_unterminated_trailing_line(self.store.batches_path)
-            _, committed_batches = self.store._load_committed_state()
+            identities, committed_batches = self.store._load_committed_state()
+            committable_by_factor: dict[str, list[_ValidatedAttempt]] = {}
+            for fid, cands in sorted(valid_by_factor.items()):
+                for cand in cands:
+                    if (incompat := _check_committable_against_identities(cand, identities)) is None:
+                        committable_by_factor.setdefault(fid, []).append(cand)
+                    else:
+                        skipped.append({"attempt_id": cand.attempt_id, "reason": incompat})
+                        failed_factors.add(fid)
+            if expected_set is not None:
+                if missing := sorted(expected_set - set(committable_by_factor)):
+                    raise AttemptPublishError(f"Missing committable attempts for expected factors {missing}; skipped={skipped}")
+            elif orphaned := sorted(failed_factors - set(committable_by_factor)):
+                raise AttemptPublishError(f"All attempts uncommittable/corrupt for factor(s) {orphaned}; skipped={skipped}")
+            if not committable_by_factor:
+                raise AttemptPublishError(f"No committable complete attempts found under {run_dir}; skipped={skipped}")
+            ledger._trim_unterminated_trailing_line(self.store.identities_path)
+            ledger._trim_unterminated_trailing_line(self.store.batches_path)
+            if (rev_path := getattr(self.store, "revision_bindings_path", None)) is not None:
+                ledger._trim_unterminated_trailing_line(rev_path)
+            winners = {fid: min(cands, key=lambda x: x.sort_key) for fid, cands in sorted(committable_by_factor.items())}
+            run_bids = {c.batch_id for cands in committable_by_factor.values() for c in cands}
             cleaned = writer._cleanup_uncommitted_owned_locked(self.store.root, self.store.parquet_root, committed_batches, self.write_owner)
             cleaned += _cleanup_pre_marker_staging_locked(self.store.root, committed_batches, run_bids, self.write_owner)
             for fid, w in winners.items():
