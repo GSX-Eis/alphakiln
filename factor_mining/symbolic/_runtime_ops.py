@@ -663,7 +663,12 @@ def _series_for_codes(value, codes):
     ):
         if not series.index.isin(code_series.index).all() or not code_series.index.is_unique:
             raise ValueError("Misaligned Series indices between input and grouping codes")
-        code_series = code_series.reindex(series.index)
+        if code_series.index.isin(series.index).all():
+            code_series = code_series.reindex(series.index)
+        else:
+            if not series.index.is_unique:
+                raise ValueError("Misaligned Series indices between input and grouping codes")
+            series = series.reindex(code_series.index)
     return series, code_series
 
 
@@ -844,9 +849,14 @@ def logical_or(a, b):
     return np.logical_or(a, b)
 
 
-def _align_where_branch(branch, index):
+def _align_where_branch(branch, index, *, require_overlap=False):
     if isinstance(branch, pd.Series) and index is not None and not branch.index.equals(index):
-        if len(index) > 0 and not branch.empty and not index.isin(branch.index).any():
+        if (
+            require_overlap
+            and len(index) > 0
+            and not branch.empty
+            and not index.isin(branch.index).any()
+        ):
             raise ValueError(
                 "Misaligned Series indices in where: condition and branch indices do not overlap"
             )
@@ -855,7 +865,8 @@ def _align_where_branch(branch, index):
 
 
 def where(condition, when_true, when_false):
-    if isinstance(condition, pd.Series):
+    condition_is_series = isinstance(condition, pd.Series)
+    if condition_is_series:
         index = condition.index
         mask = _as_bool_series(condition)
     else:
@@ -869,8 +880,8 @@ def where(condition, when_true, when_false):
             mask = False if pd.isna(condition) else bool(condition)
         else:
             mask = _as_bool_series(condition, index=index)
-    true_val = _align_where_branch(when_true, index)
-    false_val = _align_where_branch(when_false, index)
+    true_val = _align_where_branch(when_true, index, require_overlap=condition_is_series)
+    false_val = _align_where_branch(when_false, index, require_overlap=condition_is_series)
     return pd.Series(np.where(mask, true_val, false_val), index=index)
 
 

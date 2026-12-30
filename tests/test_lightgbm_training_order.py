@@ -577,9 +577,18 @@ def test_prepare_lgb_data_binning_drops_constant_cross_sections_and_preserves_pr
         assert g_full is not None and int(g_full[0]) == 5
 
 
-@pytest.mark.parametrize("case", ["all_constant_pipeline", "constant_valid_fold_adapter", "partial_constant_pipeline"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "all_constant_pipeline",
+        "constant_valid_fold_pipeline",
+        "constant_train_fold_pipeline",
+        "constant_valid_fold_adapter",
+        "partial_constant_pipeline",
+    ],
+)
 def test_lightgbm_ranking_binning_constant_folds_graceful_empty_and_partial_fit(case: str) -> None:
-    """NERE-3721 P1-6: constant-return folds return empty gracefully without uncaught ValueError; partial constant days fit cleanly."""
+    """NERE-3721 P1-6: emptied original train/valid folds return empty without re-splitting; partial constant days fit cleanly."""
     import logging
     from types import SimpleNamespace
     from factor_synthesis.core.factor_ops import apply_feature_preprocessing
@@ -644,12 +653,18 @@ def test_lightgbm_ranking_binning_constant_folds_graceful_empty_and_partial_fit(
         return
 
     raw_returns = np.tile(np.array([0.0, 0.01, 0.02, 0.03, 0.04]), len(dates))
-    if case == "all_constant_pipeline":
-        raw_returns[:] = 0.01
-    else:
-        # First training date is constant; remaining 5 training dates vary cleanly.
-        raw_returns[:5] = 0.01
     labels = pd.Series(raw_returns, index=idx, name="fwd_ret")
+    if case == "all_constant_pipeline":
+        labels[:] = 0.01
+    elif case == "constant_valid_fold_pipeline":
+        # Outer purge leaves dates[0..4]; dates[4] is the sole validation day -> must not re-split onto dates[3].
+        labels.loc[dates[4]] = 0.01
+    elif case == "constant_train_fold_pipeline":
+        # Outer purge leaves dates[0..4]; inner purge leaves dates[0..2] as train -> emptying train returns empty.
+        labels.loc[dates[:3]] = 0.01
+    else:
+        # First training date is constant; remaining train + original valid fold stay non-empty.
+        labels.loc[dates[0]] = 0.01
     labels = labels.loc[labels.index.get_level_values("date") < dates[-1]].copy()
     labels.attrs["label_exit_dates"] = exit_map
 
@@ -661,7 +676,7 @@ def test_lightgbm_ranking_binning_constant_folds_graceful_empty_and_partial_fit(
         str(train_dates[-1].date()),
         base_cfg,
     )
-    if case == "all_constant_pipeline":
+    if case in {"all_constant_pipeline", "constant_valid_fold_pipeline", "constant_train_fold_pipeline"}:
         assert preds.empty and info == {}
     else:
         assert not preds.empty and np.isfinite(preds.to_numpy(dtype=float)).all()

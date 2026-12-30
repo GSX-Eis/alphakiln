@@ -153,7 +153,7 @@ def build_ensemble_expression(
         set(available_operators)
     ):
         return None
-    total = math.fsum(abs(m.ic) for m in usable)
+    total = float(sum(abs(m.ic) for m in usable))
     if not math.isfinite(total) or total <= 0.0:
         return None
 

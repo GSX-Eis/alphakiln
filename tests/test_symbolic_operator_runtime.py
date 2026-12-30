@@ -1262,6 +1262,24 @@ def test_nere3721_grouping_code_index_validation_and_reordered_alignment(
         compiled_op(a, *call_args, codes_disjoint)
 
 
+def test_nere3721_ts_corr_keeps_missing_bar_on_group_axis_and_rejects_misaligned() -> None:
+    """NERE-3721 R1 P1-2 (I4): binary rolling stats keep full codes axis placeholder so missing bars are not bridged."""
+    from factor_mining.symbolic import _runtime_ops as ops
+
+    codes = pd.Series(["A"] * 3, index=[10, 11, 12])
+    a = pd.Series([1.0, 3.0], index=[10, 12])
+    b = pd.Series([2.0, 6.0], index=[10, 12])
+    result = ops.ts_corr(a, b, 2, codes)
+    assert result.index.equals(codes.index)
+    assert result.isna().all()
+
+    # Misaligned right or left Series raises ValueError explicitly.
+    with pytest.raises(ValueError, match="Misaligned Series indices between input and grouping codes"):
+        ops.ts_corr(a, pd.Series([2.0, 6.0], index=[0, 1]), 2, codes)
+    with pytest.raises(ValueError, match="Misaligned Series indices between input and grouping codes"):
+        ops.ts_corr(pd.Series([1.0, 3.0], index=[0, 1]), b, 2, codes)
+
+
 def test_nere3721_where_sparse_overlap_preserved_and_disjoint_rejected() -> None:
     """NERE-3721 P1-9a (I4): where keeps partial-overlap alignment and rejects disjoint non-empty Series axes."""
     from factor_mining.symbolic import _runtime_ops as ops
@@ -1281,12 +1299,17 @@ def test_nere3721_where_sparse_overlap_preserved_and_disjoint_rejected() -> None
         rtol=0.0,
     )
 
-    # Completely disjoint non-empty Series branches raise ValueError.
+    # Completely disjoint non-empty Series branches raise ValueError when condition is a Series.
     disjoint = pd.Series([3.0, 4.0], index=[0, 1])
     with pytest.raises(ValueError, match="Misaligned Series indices in where"):
         ops.where(cond, disjoint, 0.0)
     with pytest.raises(ValueError, match="Misaligned Series indices in where"):
         ops.where(pd.Series([False, False], index=[10, 11]), 0.0, disjoint)
+
+    # NERE-3721 R1 P1-3: scalar condition keeps selected Series without raising on disjoint unselected branch.
+    selected = pd.Series([1.0, 3.0], index=[10, 12])
+    other = pd.Series([1.0], index=[80])
+    pd.testing.assert_series_equal(ops.where(True, selected, other), selected)
 
 
 def test_nere3721_ema_sma_existing_nan_semantics_regression() -> None:

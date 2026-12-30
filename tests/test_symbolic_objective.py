@@ -1021,3 +1021,24 @@ def test_build_ensemble_expression_renormalizes_weights_and_matches_compiled_i5(
         .sort_index()
     )
     pd.testing.assert_frame_equal(compiled_df, mined_df, atol=1e-12, rtol=0.0)
+
+
+def test_build_ensemble_expression_preserves_original_rounded_member_set() -> None:
+    """NERE-3721 R1 P1-4: Stage-1 member screening keeps original float(sum(...)) denominator."""
+    import math
+    from factor_mining.symbolic.ensemble import EnsembleMember, build_ensemble_expression
+    from factor_mining.symbolic.expression import iter_constants
+
+    ics = [0.2, 0.199975, 0.1, 0.000025]
+    members = [
+        EnsembleMember(i, _feat(f"f{i}"), ic, f"g{i}")
+        for i, ic in enumerate(ics)
+    ]
+    old_total = float(sum(abs(ic) for ic in ics))
+    kept = sum(round(abs(ic) / old_total, 4) > 0 for ic in ics)
+    tree = build_ensemble_expression(members)
+    assert tree is not None
+    weights = list(iter_constants(tree))
+    assert len(weights) == kept
+    assert math.isclose(math.fsum(weights), 1.0, rel_tol=0.0, abs_tol=1e-12)
+    assert (build_ensemble_expression(members, min_members=4) is None) == (kept < 4)

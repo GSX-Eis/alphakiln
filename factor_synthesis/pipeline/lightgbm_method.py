@@ -315,6 +315,7 @@ def _run_lightgbm_with_qlib_adapter(
     logger,
     sample_weight: Optional[np.ndarray] = None,
     y_raw: Optional[pd.Series] = None,
+    inner_folds: Optional[Tuple[pd.MultiIndex, pd.MultiIndex]] = None,
 ) -> Tuple[pd.Series, Dict]:
     """
     Run LightGBM training and prediction using Qlib adapter.
@@ -347,9 +348,12 @@ def _run_lightgbm_with_qlib_adapter(
             len(y_final),
         )
         return pd.Series(dtype=float), {}, None
-    train_keys, valid_keys = _resolve_inner_train_valid_indices(
-        X_final, config, logger, fraction_key="lgb_validation_fraction"
-    )
+    if inner_folds is not None:
+        train_keys, valid_keys = inner_folds
+    else:
+        train_keys, valid_keys = _resolve_inner_train_valid_indices(
+            X_final, config, logger, fraction_key="lgb_validation_fraction"
+        )
     train_y = y_final.reindex(train_keys).to_numpy(dtype=float, na_value=np.nan)
     valid_y = y_final.reindex(valid_keys).to_numpy(dtype=float, na_value=np.nan)
     if (
@@ -846,6 +850,7 @@ def run_lightgbm_synthesis(
     # [INTENTIONAL DIFF vs LASSO] _prepare_lgb_data: sorts data by date and
     # transforms labels for ranking objectives. LASSO skips this step.
     X_final, y_final, groups = _prepare_lgb_data(X, y, config)
+    inner_folds: Optional[Tuple[pd.MultiIndex, pd.MultiIndex]] = None
     dropped_ranking_rows = len(X) - len(X_final)
     if dropped_ranking_rows > 0:
         logger.warning(
@@ -861,37 +866,23 @@ def run_lightgbm_synthesis(
                 min_train_samples,
             )
             return pd.Series(dtype=float), {}
-        val_frac = config.get("lgb_validation_fraction", 0.2)
-        if np.isfinite(val_frac) and 0 < val_frac < 1:
-            valid_dates = X_final.index.get_level_values("date").unique().sort_values()
-            split_idx = int(len(valid_dates) * (1.0 - val_frac))
-            if not (0 < split_idx < len(valid_dates)):
-                logger.warning(
-                    "[RankingLabelClean] Insufficient dates for inner split after cleaning: dates=%d, dropped=%d",
-                    len(valid_dates),
-                    dropped_ranking_rows,
-                )
-                return pd.Series(dtype=float), {}
-            boundary = pd.Timestamp(valid_dates[split_idx])
-            if not pd.isna(boundary) and str(boundary.tz) in ("None", "UTC"):
-                from factor_synthesis.qlib_adapter.panel_purged_kfold import (
-                    resolve_label_exit_dates,
-                )
-                boundary_cmp = boundary.normalize() if boundary.tz is None else boundary
-                exits = resolve_label_exit_dates(
-                    X_final.index,
-                    config.get("_label_exit_dates"),
-                    trading_calendar=config.get("_label_trading_calendar"),
-                    label_period=config.get("_label_effective_period"),
-                    calendar_source=config.get("_label_calendar_source"),
-                )
-                if not (exits < boundary_cmp).to_numpy().any():
-                    logger.warning(
-                        "[RankingLabelClean] Empty inner training fold after cleaning: boundary=%s, dropped=%d",
-                        boundary_cmp,
-                        dropped_ranking_rows,
-                    )
-                    return pd.Series(dtype=float), {}
+        # Lock purged inner fold membership on pre-clean X so emptying an original
+        # fold never silently shifts the validation boundary onto earlier training dates.
+        orig_train_keys, orig_valid_keys = _resolve_inner_train_valid_indices(
+            X, config, logger, fraction_key="lgb_validation_fraction"
+        )
+        clean_train_keys = X_final.index[X_final.index.isin(orig_train_keys)]
+        clean_valid_keys = X_final.index[X_final.index.isin(orig_valid_keys)]
+        if clean_train_keys.empty or clean_valid_keys.empty:
+            logger.warning(
+                "[RankingLabelClean] Empty original inner fold after cleaning "
+                "(train_rows=%d, valid_rows=%d, dropped=%d); skipping training",
+                len(clean_train_keys),
+                len(clean_valid_keys),
+                dropped_ranking_rows,
+            )
+            return pd.Series(dtype=float), {}
+        inner_folds = (clean_train_keys, clean_valid_keys)
     # Keep raw continuous forward returns aligned to y_final.index so dynamic_blend
     # computes RankIC on continuous returns even when ranking objectives discretize y_final.
     dynamic_blend_returns = valid_returns.reindex(y_final.index)
@@ -1034,6 +1025,7 @@ def run_lightgbm_synthesis(
             logger=logger,
             sample_weight=sample_weight_full,
             y_raw=y_raw,
+            inner_folds=inner_folds,
         )
         if model is None and composite_series.empty and not model_info:
             return pd.Series(dtype=float), {}
