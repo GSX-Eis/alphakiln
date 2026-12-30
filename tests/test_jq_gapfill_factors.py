@@ -1405,6 +1405,51 @@ def test_nere3756_cb5_planned_default_path_applies_listing_bounds_and_preserves_
         run_remote_extraction(cfg_err, get_factor_values_fn=lambda **kw: _slice_panel(panel, **kw))
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected_calls", "expected_api_calls"),
+    [
+        ("default_plan_auto_bounds", ["stock_master", "factor_values"], 2),
+        ("explicit_bounds", ["factor_values"], 1),
+        ("skip_listing_bounds", ["factor_values"], 1),
+    ],
+)
+def test_nere3756_r1_p1_1_default_plan_counts_listing_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, expected_calls: list[str], expected_api_calls: int
+) -> None:
+    """NERE-3756 Gate 1 R1 P1-1: count actual get_all_securities lookup in sidecar api_calls while preserving explicit/skip counts."""
+    from types import SimpleNamespace
+
+    day, stock = date(2020, 1, 10), _make_stocks(1)[0]
+    calls: list[str] = []
+
+    def get_securities(**_: Any) -> pd.DataFrame:
+        calls.append("stock_master")
+        return pd.DataFrame(
+            {"start_date": ["2020-01-10"], "end_date": ["2200-01-01"]}, index=[stock]
+        )
+
+    def get_factors(*, securities: list[str], factors: list[str], **_: Any) -> dict[str, pd.DataFrame]:
+        calls.append("factor_values")
+        frame = pd.DataFrame([[1.0]], index=[day], columns=securities)
+        return dict.fromkeys(factors, frame)
+
+    monkeypatch.setitem(sys.modules, "jqdata", SimpleNamespace(get_all_securities=get_securities))
+    cfg = tmp_path / f"{mode}.config.json"
+    if mode == "explicit_bounds":
+        chunk = plan_factor_data_chunks([day], [stock], stock_listing_bounds={stock: ("2020-01-10", None)})[0]
+        cfg.write_bytes(chunk.canonical_config_bytes())
+    elif mode == "skip_listing_bounds":
+        chunk = plan_factor_data_chunks([day], [stock])[0]
+        cfg.write_text(json.dumps({**chunk.config, "skip_listing_bounds": True}), encoding="utf-8")
+    else:
+        cfg.write_bytes(plan_factor_data_chunks([day], [stock])[0].canonical_config_bytes())
+
+    sidecar = run_remote_extraction(cfg, get_factor_values_fn=get_factors)
+    assert calls == expected_calls
+    assert sidecar["api_calls"] == expected_api_calls
+    assert json.loads((tmp_path / f"{mode}.result.json").read_text(encoding="utf-8"))["api_calls"] == expected_api_calls
+
+
 
 
 

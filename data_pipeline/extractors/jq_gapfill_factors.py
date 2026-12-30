@@ -474,6 +474,7 @@ def run_remote_extraction(
     def_gfv, def_days, def_stocks_bounds = _resolve_jq_defaults()
     factors = _validate_factors_56(cfg["factors"] if "factors" in cfg and cfg["factors"] is not None else JQ_FACTOR_COLUMNS_56)
     trade_days = cfg["trade_days"] if "trade_days" in cfg and cfg["trade_days"] is not None else (trade_days_fn or def_days)(str(cfg["start_date"]), str(cfg["end_date"]))
+    extra_api_calls = 0
     stock_bounds: Optional[Mapping[str, Sequence[Any]]] = cfg.get("stock_listing_bounds")
     skip_listing_bounds = bool(cfg.get("skip_listing_bounds", False))
     if "stocks" in cfg and cfg["stocks"] is not None:
@@ -482,6 +483,7 @@ def run_remote_extraction(
         stocks = list(_normalize_stocks(active_stocks_fn(str(cfg["start_date"]), str(cfg["end_date"]))))
     else:
         stocks, auto_bounds = def_stocks_bounds(str(cfg["start_date"]), str(cfg["end_date"]))
+        extra_api_calls += 1
         if stock_bounds is None and not skip_listing_bounds:
             stock_bounds = auto_bounds
     if stock_bounds is None and not skip_listing_bounds:
@@ -495,6 +497,7 @@ def run_remote_extraction(
             bounds_start = str(cfg.get("start_date") or norm_days[0].isoformat())
             bounds_end = str(cfg.get("end_date") or norm_days[-1].isoformat())
             _, stock_bounds = def_stocks_bounds(bounds_start, bounds_end)
+            extra_api_calls += 1
     effective_max_cells = min(
         _require_pos_int(cfg.get("max_cells", PRODUCTION_MAX_CELLS), "max_cells", upper=HARD_MAX_CELLS),
         PRODUCTION_MAX_CELLS,
@@ -513,7 +516,7 @@ def run_remote_extraction(
     )
     return write_factor_chunk_artifacts(
         fetched.dataframe, pq_path, res_path, chunk_id=chunk_id, config_sha256=_canonical_config_sha256(cfg),
-        api_calls=fetched.api_calls, api_raw_rows=fetched.api_raw_rows, bisections=fetched.bisections, max_cells_observed=fetched.max_cells_observed,
+        api_calls=fetched.api_calls + extra_api_calls, api_raw_rows=fetched.api_raw_rows, bisections=fetched.bisections, max_cells_observed=fetched.max_cells_observed,
     )
 
 
