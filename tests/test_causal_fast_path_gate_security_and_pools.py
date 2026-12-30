@@ -3340,3 +3340,45 @@ def test_nere3705_r2_p1_1_uncached_non_pit_batch_preserves_checks(tmp_path: Path
         run = batch_verify_factor_causality([make()], **opts)
         assert run.stats["bypasses"] == 1
         assert run.results[0].semantic_summary() == ref.semantic_summary()
+
+
+@pytest.mark.parametrize("variant", ["causal", "tail_leak"])
+def test_nere3717_rebalance_tail_compares_same_decision(variant: str) -> None:
+    """NERE-3717 R1 P1-1: collapse weekend/same-T-1 rebalance decisions so causal factors pass and tail leaks fail."""
+    dates = pd.bdate_range("2024-01-02", "2024-01-30")
+    raw = pd.DataFrame(
+        [(d, s, 100.0 + i + j, 1.0) for i, d in enumerate(dates) for j, s in enumerate("ABC")],
+        columns=["date", "code", "close", "factor"],
+    )
+    schedule = [(4, "A"), (8, "B"), (10, "C"), (12, "A"),
+                (16, "B"), (20, "A"), (21, "B"), (22, "C")]
+
+    class _RebalFactor(FactorBase):
+        def _get_rebalance_pool_spec(self):
+            return {"window_bars": 2, "rebalance_only": True}
+
+        def _get_raw_data_for_factor(self):
+            return raw.loc[raw["code"].isin(self.all_stocks)].copy()
+
+        def calculate_factor(self, data):
+            piv = data.pivot(index="date", columns="code", values="close").sort_index()
+            if (
+                variant == "tail_leak"
+                and pd.Timestamp(self.end_date) >= pd.Timestamp("2024-01-22")
+                and pd.Timestamp("2024-01-15") in piv.index
+            ):
+                piv.loc[pd.Timestamp("2024-01-15")] += 999.0
+            return piv
+
+    factor = _RebalFactor(
+        None, f"rebal_{variant}", "2024-01-02", "2024-01-30",
+        data_bindings={}, pit_enabled=False, use_dynamic_pool=True,
+        stock_pools_by_period={f"2024-01-{d:02d}": [s] for d, s in schedule},
+    )
+    result = verify_factor_causality(factor, use_cache=False)
+    if variant == "causal":
+        assert result.ok, result.mismatched_samples
+    else:
+        assert (result.ok, result.status, result.failure_reason) == (
+            False, "failed_rejected", "lookahead_truncation_mismatch",
+        )

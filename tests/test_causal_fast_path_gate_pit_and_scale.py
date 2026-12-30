@@ -1729,7 +1729,8 @@ def test_causal_gate_hot_path_comparison_helpers_i1() -> None:
 def test_future_probe_keeps_independent_prefix_i1() -> None:
     """B1 (I1): future_factor_probe compares against an independent probe_tau prefix."""
     dates = pd.bdate_range("2024-01-02", periods=7)
-    raw = pd.DataFrame({"date": dates, "code": "000001.XSHE", "close": [10., 10., 11., 12., 13., 14., 15.], "factor": 1.})
+    # Match close[-2] == close[-1] so the single tail truncation cutoff passes and future_factor_probe is exercised.
+    raw = pd.DataFrame({"date": dates, "code": "000001.XSHE", "close": [10., 11., 12., 13., 14., 15., 15.], "factor": 1.})
 
     class _Lead(FactorBase):
         CAUSAL_VECTORIZED = True
@@ -2577,7 +2578,8 @@ class Rolling(FactorBase):
     pit = report["effective_pit_comparisons"]
     counts = (sum(row["completed"] for row in trunc), sum(row["completed"] for row in pit))
     assert counts == (5, 5 if policy == "dynamic_pit" else 0)
-    assert any(row["skipped_reason"] == "no_finite_pairs" and not row["completed"] for row in trunc)
+    assert len(trunc) == 5 and all(row["completed"] and row["skipped_reason"] is None for row in trunc)
+    assert all(pd.Timestamp(row["cutoff"]).date().isoformat() >= "2026-02-03" for row in trunc)
     if policy == "dynamic_pit":
         assert any(pd.Timestamp(row["cutoff"]).is_month_end for row in pit)
         assert all(pd.Timestamp(row["cutoff"]).date().isoformat() >= "2026-02-03" for row in pit)

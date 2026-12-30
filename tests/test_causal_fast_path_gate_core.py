@@ -2494,3 +2494,280 @@ def test_verify_causality_fake_result(tmp_path, capsys, monkeypatch, fake, code,
     assert payload["summary"]["status"] == status
     assert payload["summary"]["reason"] == reason
     assert payload["metrics"]["fake_result"] == fake
+
+
+@pytest.mark.parametrize("route", ["panel_60d", "slot_72h"])
+def test_nere3717_tail_boundary_cutoff_catches_last_step_lookahead(tmp_path: Path, route: str) -> None:
+    """NERE-3717 (I1/I2): default 3-slot truncation includes tail cutoff t-1 and catches t-1 -> t leak."""
+    if route == "panel_60d":
+        dates = pd.bdate_range("2024-01-02", periods=60)
+        stocks = ["000001.XSHE", "000002.XSHE", "000003.XSHE"]
+        raw = pd.DataFrame(
+            [(s, d, 100.0 + si * 10.0 + di, 1000.0, 1.0) for si, s in enumerate(stocks) for di, d in enumerate(dates)],
+            columns=["code", "date", "close", "volume", "factor"],
+        )
+
+        class _TailLeakPanel(FactorBase):
+            CAUSAL_VECTORIZED = True
+
+            def _get_raw_data_for_factor(self):
+                return raw.copy()
+
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                c = data.pivot(index="date", columns="code", values="close").sort_index()
+                out = c.copy()
+                if len(c) >= 60:
+                    out.iloc[58] = c.iloc[59]
+                return out
+
+        class _CausalPanel(FactorBase):
+            CAUSAL_VECTORIZED = True
+
+            def _get_raw_data_for_factor(self):
+                return raw.copy()
+
+            def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                return data.pivot(index="date", columns="code", values="close").sort_index()
+
+        kw = dict(stock_pool=stocks, data_bindings={}, pit_enabled=False)
+        f_leak = _TailLeakPanel(None, "tail_leak_60d", str(dates[0].date()), str(dates[-1].date()), **kw)
+        f_ok = _CausalPanel(None, "causal_60d", str(dates[0].date()), str(dates[-1].date()), **kw)
+        g_leak = verify_factor_causality(f_leak, use_cache=False)
+        g_ok = verify_factor_causality(f_ok, use_cache=False)
+        assert (g_leak.ok, g_leak.status, g_leak.failure_reason) == (
+            False, "failed_rejected", "lookahead_truncation_mismatch",
+        )
+        assert (g_ok.ok, g_ok.status, g_ok.failure_reason) == (True, "passed", None)
+        assert len(g_ok.truncation_cutoffs) == 3
+        assert dates[-2].isoformat() in g_ok.truncation_cutoffs
+        validate_causal_gate_evidence(g_leak.to_dict())
+        validate_causal_gate_evidence(g_ok.to_dict())
+
+        # I1 prefix invariance: future shock at t=59 must not alter causal values on t <= 58.
+        perturbed = raw.copy()
+        perturbed.loc[perturbed["date"] > dates[-2], "close"] = 99999.0
+        base_prefix = f_ok.calculate_factor(raw).loc[: dates[-2]]
+        pert_prefix = f_ok.calculate_factor(perturbed).loc[: dates[-2]]
+        trunc_prefix = f_ok.calculate_factor(raw.loc[raw["date"] <= dates[-2]]).loc[: dates[-2]]
+        pd.testing.assert_frame_equal(base_prefix, pert_prefix)
+        pd.testing.assert_frame_equal(base_prefix, trunc_prefix)
+        return
+
+    slot, _ = _build_dense_declarative_slot(tmp_path, days=("2026-01-05", "2026-01-07"), frequency="60min")
+
+    class _TailLeak72h(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ordered = data.sort_values(["instrument_id", "timestamp_utc"]).copy()
+            vals = ordered["close"].astype(float).copy()
+            for _, grp in ordered.groupby("instrument_id", sort=False):
+                if len(grp) >= 72:
+                    vals.loc[grp.index[70]] = float(grp["close"].iloc[71])
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)
+
+    class _Causal72h(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"].astype(float))
+
+    kw_72 = dict(
+        stock_pool=["BTC-USD", "ETH-USD"],
+        slot=slot,
+        data_frequency="60min",
+        analysis_mode="time_series",
+        pit_enabled=False,
+    )
+    f_leak = _TailLeak72h(None, "tail_leak_72h", "2026-01-05", "2026-01-07", **kw_72)
+    f_ok = _Causal72h(None, "causal_72h", "2026-01-05", "2026-01-07", **kw_72)
+    g_leak = verify_factor_causality(f_leak, use_cache=False)
+    g_ok = verify_factor_causality(f_ok, use_cache=False)
+    assert (g_leak.ok, g_leak.status, g_leak.failure_reason) == (
+        False, "failed_rejected", "lookahead_truncation_mismatch",
+    )
+    assert (g_ok.ok, g_ok.status, g_ok.failure_reason) == (True, "passed", None)
+    assert len(g_ok.truncation_cutoffs) == 3
+    avail_clock = set(pd.DatetimeIndex(f_ok._slot_clock()["signal_available_at"]).unique())
+    expected_tail = sorted(avail_clock)[-2]
+    assert expected_tail.isoformat() in g_ok.truncation_cutoffs
+    # I2 calendar/clock consistency: every selected cutoff is a declared slot availability timestamp.
+    assert {pd.Timestamp(ts) for ts in g_ok.truncation_cutoffs} <= avail_clock
+
+
+def test_nere3717_tail_probe_coexists_with_high_priority_cutoffs_within_budget(tmp_path: Path) -> None:
+    """NERE-3717 (I1/I2): tail cutoff shares the 3-slot budget with pool, boundary, and month-end probes."""
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    interior = list(pd.bdate_range("2024-01-02", periods=60)[:-1])
+    tail = interior[-1]
+    pool = [interior[10], interior[30]]
+    boundary = [interior[5], interior[25]]
+    period = cg._find_period_boundary_cutoffs(interior, [*interior, pd.Timestamp("2024-03-26")])
+    rng = np.random.default_rng(42)
+
+    sel_all = cg._select_cutoffs(
+        interior, 3, rng, priority=cg._build_truncation_priority(interior, primary=pool, secondary=boundary, period=period),
+    )
+    assert len(sel_all) == 3 and set(sel_all) == {pool[0], boundary[0], tail}
+
+    sel_nb = cg._select_cutoffs(
+        interior, 3, rng, priority=cg._build_truncation_priority(interior, primary=pool, period=period),
+    )
+    assert len(sel_nb) == 3 and set(sel_nb) == {pool[0], period[0], tail}
+
+    sel_np = cg._select_cutoffs(
+        interior, 3, rng, priority=cg._build_truncation_priority(interior, secondary=boundary, period=period),
+    )
+    assert len(sel_np) == 3 and set(sel_np) == {boundary[0], period[0], tail}
+
+    # Rebalancing active cutoffs stays within the 3-slot budget, keeps active output tail, and preserves structural probes.
+    output_active = interior[10:-3]
+    sup = cg._supplement_active_cutoffs([interior[0], interior[1], tail], interior[10:], output_active, period, 3, rng)
+    assert len(sup) <= 3 and output_active[-1] in sup
+    sup_struct = cg._supplement_active_cutoffs(
+        [period[0], interior[1], tail], interior[10:], interior[-10:-3], period, 3, rng,
+        preserve_priority=period[:1],
+    )
+    assert len(sup_struct) <= 3 and period[0] in sup_struct and interior[-4] in sup_struct
+    pinned_out = interior[2]
+    sup_pinned = cg._supplement_active_cutoffs(
+        [pinned_out, period[0], tail], interior[10:], output_active, period, 3, rng,
+        preserve_priority=period[:1],
+        pinned_cutoffs=(pinned_out,),
+    )
+    assert len(sup_pinned) <= 3 and pinned_out in sup_pinned and output_active[-1] in sup_pinned
+
+    # End-to-end dynamic pool + month-end + NaN gap boundary + tail leak within default 3-slot budget.
+    slot, _ = _build_dense_declarative_slot(tmp_path, days=("2026-01-30", "2026-02-02"), frequency="60min")
+    bars_csv = tmp_path / "slot_data" / "bars.csv"
+    bars_df = pd.read_csv(bars_csv)
+    bars_df.loc[bars_df.index[4], "close"] = np.nan
+    bars_df.to_csv(bars_csv, index=False)
+
+    pools_by_period = {
+        "2026-01-30": ["BTC-USD"],
+        "2026-02-01": ["BTC-USD", "ETH-USD"],
+    }
+
+    class _MultiProbeTailLeak(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ordered = data.sort_values(["instrument_id", "timestamp_utc"]).copy()
+            vals = ordered["close"].astype(float).copy()
+            for _, grp in ordered.groupby("instrument_id", sort=False):
+                if len(grp) >= 96:
+                    vals.loc[grp.index[-2]] = float(grp["close"].iloc[-1])
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)
+
+    class _MultiProbeCausal(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"].astype(float))
+
+    kw_multi = dict(
+        slot=slot,
+        data_frequency="60min",
+        analysis_mode="time_series",
+        pit_enabled=False,
+        use_dynamic_pool=True,
+        stock_pools_by_period=pools_by_period,
+    )
+    g_leak = verify_factor_causality(
+        _MultiProbeTailLeak(None, "mp_leak", "2026-01-30", "2026-02-02", **kw_multi),
+        use_cache=False,
+    )
+    g_ok = verify_factor_causality(
+        _MultiProbeCausal(None, "mp_ok", "2026-01-30", "2026-02-02", **kw_multi),
+        use_cache=False,
+    )
+    assert (g_leak.ok, g_leak.status, g_leak.failure_reason) == (
+        False, "failed_rejected", "lookahead_truncation_mismatch",
+    )
+    assert len(g_leak.truncation_cutoffs) <= 3
+    assert (g_ok.ok, g_ok.status, g_ok.failure_reason) == (True, "passed", None)
+    assert len(g_ok.truncation_cutoffs) == 3
+    assert pd.Timestamp("2026-02-02T23:00:00+00:00").isoformat() in g_ok.truncation_cutoffs
+
+    # Rebalance-only dynamic pool replay with 4 decision dates catches penultimate-cutoff tail leak.
+    rdates = pd.bdate_range("2024-01-02", periods=20)
+    rraw = pd.DataFrame(
+        [(s, d, 10.0 + si + di, 100.0, 1.0) for si, s in enumerate(["A", "B", "C"]) for di, d in enumerate(rdates)],
+        columns=["code", "date", "close", "volume", "factor"],
+    )
+    rpools = {
+        str(rdates[2].date()): ["A"],
+        str(rdates[6].date()): ["B"],
+        str(rdates[10].date()): ["C"],
+        str(rdates[14].date()): ["A", "B"],
+        str(rdates[18].date()): ["A", "C"],
+    }
+
+    class _RebalTailLeak(FactorBase):
+        def _get_rebalance_pool_spec(self):
+            return {"window_bars": 2, "rebalance_only": True}
+
+        def _get_raw_data_for_factor(self):
+            return rraw.loc[rraw["code"].isin(self.all_stocks)].copy()
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            piv = data.pivot(index="date", columns="code", values="close").sort_index()
+            if pd.Timestamp(self.end_date) >= rdates[18] and rdates[13] in piv.index:
+                piv.loc[rdates[13]] = piv.loc[rdates[13]] + 999.0
+            return piv
+
+    f_rleak = _RebalTailLeak(
+        None, "rebal_tail_leak", str(rdates[0].date()), str(rdates[-1].date()),
+        use_dynamic_pool=True, pit_enabled=False, data_bindings={}, stock_pools_by_period=rpools,
+    )
+    g_rleak = verify_factor_causality(f_rleak, use_cache=False)
+    assert (g_rleak.ok, g_rleak.status, g_rleak.failure_reason) == (
+        False, "failed_rejected", "lookahead_truncation_mismatch",
+    )
+
+
+@pytest.mark.parametrize("seed", [42, 0])
+def test_nere3717_sparse_warmup_keeps_effective_tail_within_default_budget(seed: int) -> None:
+    """NERE-3717 R1/R2 P1-2: warmup with trailing NaN days keeps effective tail and actual evals within 3-slot budget."""
+    from unittest.mock import patch
+
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    dates = pd.bdate_range("2024-01-02", periods=60)
+    raw = pd.DataFrame(dict(date=dates, code="000001.XSHE", close=100.0 + np.arange(60), factor=1.0))
+
+    class _CausalWarmup(FactorBase):
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 18
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            panel = data.pivot(index="date", columns="code", values="close")
+            panel.loc[panel.index >= dates[-2]] = np.nan
+            return panel
+
+    factor = _CausalWarmup(
+        None, f"warmup_{seed}", str(dates[18].date()), str(dates[-1].date()),
+        stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False,
+    )
+    original = cg._run_panel_truncation_checks
+    executed: list[pd.Timestamp] = []
+
+    def count_truncations(*args, **kwargs):
+        with patch.object(cg, "_eval_panel_trunc_at", wraps=cg._eval_panel_trunc_at) as calls:
+            output = original(*args, **kwargs)
+            executed.extend(call.args[3] for call in calls.call_args_list)
+        return output
+
+    with patch.object(cg, "_run_panel_truncation_checks", count_truncations):
+        result = verify_factor_causality(factor, seed=seed, use_cache=False)
+    assert result.ok
+    assert 0 < len(executed) <= 3, executed
+    assert len(executed) == len(result.truncation_cutoffs)
+    assert {ts.isoformat() for ts in executed} == set(result.truncation_cutoffs)
+    assert dates[-3].isoformat() in result.truncation_cutoffs
+    assert pd.Timestamp("2024-02-29").isoformat() in result.truncation_cutoffs
+    assert len(result.truncation_cutoffs) <= 3

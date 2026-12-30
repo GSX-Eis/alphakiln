@@ -30,6 +30,7 @@ from utils.market_db.identity import slot_market_db_identity
 
 logger = logging.getLogger(__name__)
 _CACHE_SUBDIR, _CACHE_SCHEMA, _REPO_ROOT = "causal_gate_v2", "causal_gate_v2", Path(__file__).resolve().parents[2]
+CUTOFF_SAMPLING_STRATEGY = "tail_boundary_v1"
 _CORE_FILES = tuple(_REPO_ROOT / r for r in (
     "backtest_and_analysis/evaluation/causal_gate.py", "backtest_and_analysis/evaluation/causal_gate_cache.py",
     "utils/contracts/factor_contract.py", "utils/contracts/execution_result.py",
@@ -992,7 +993,9 @@ def build_causal_gate_cache_key(
         gate_params = {
             "factor_name": str(getattr(factor, "factor_name", type(factor).__name__)), "factor_class": _qname(factor),
             "requested_mode": requested_mode, "candidate_mode": candidate_mode, "n_truncations": int(n_truncations),
-            "n_pit_samples": int(n_pit_samples), "seed": int(seed), "rtol": float(rtol), "atol": float(atol),
+            "n_pit_samples": int(n_pit_samples), "seed": int(seed),
+            "cutoff_sampling_strategy": CUTOFF_SAMPLING_STRATEGY,
+            "rtol": float(rtol), "atol": float(atol),
             "on_failure": on_failure, "chunk_size": int(chunk_size) if chunk_size is not None else None,
             **{k: getattr(factor, k, None) for k in ("CAUSAL_VECTORIZED", "OUTPUT_FREQUENCY")},
             "MIN_REQUIRED_ROWS": int(getattr(type(factor), "MIN_REQUIRED_ROWS", 0) or 0),
