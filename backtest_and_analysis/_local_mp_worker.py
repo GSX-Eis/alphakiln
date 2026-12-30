@@ -86,13 +86,30 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
                 else: failed.append({"factor_id": item[1].factor_id, "stage": "causal_gate", "error": str(getattr(gres, "failure_reason", None) or "causal_gate_rejected")})
         else: passed = built
         if passed:
-            mat = batch_materialize_bar_factors([f for _, _, f in passed], batch_size=job["batch_size"], force_recalculate=job["force_recalculate"])
-            for (task_order, task, fac), panel in zip(passed, mat.results):
+            attempts_root = Path(job["attempts_root"])
+            stage_failed: list[tuple[int, dict[str, Any]]] = []
+
+            def _stage_materialized(idx: int, fac: Any, panel: Any) -> None:
+                task_order, task, _ = passed[idx]
                 try:
-                    art, cal = stage_factor_values_attempt(fac, live_store, attempts_root=Path(job["attempts_root"]), run_id=job["run_id"], attempt_seq=job["seq_offset"] + task_order, worker_id=job["worker_id"], factor_values=panel, factor_id=task.factor_id, revision_id=task.revision_id)
+                    art, cal = stage_factor_values_attempt(
+                        fac, live_store, attempts_root=attempts_root, run_id=job["run_id"],
+                        attempt_seq=job["seq_offset"] + task_order, worker_id=job["worker_id"],
+                        factor_values=panel, factor_id=task.factor_id, revision_id=task.revision_id,
+                    )
                     staged[task.factor_id] = art.attempt_id
-                    if job["capture_calendars"] and task.factor_id not in job["skip_cal_fids"] and (pcal := _picklable_calendar(cal)) is not None: cals[task.factor_id] = pcal
-                except _TASK_RUNTIME_ERRORS as exc: failed.append({"factor_id": task.factor_id, "stage": "stage", "error": str(exc)})
+                    if job["capture_calendars"] and task.factor_id not in job["skip_cal_fids"] and (pcal := _picklable_calendar(cal)) is not None:
+                        cals[task.factor_id] = pcal
+                except _TASK_RUNTIME_ERRORS as exc:
+                    stage_failed.append((idx, {"factor_id": task.factor_id, "stage": "stage", "error": str(exc)}))
+
+            batch_materialize_bar_factors(
+                [f for _, _, f in passed],
+                batch_size=job["batch_size"],
+                force_recalculate=job["force_recalculate"],
+                on_factor_materialized=_stage_materialized,
+            )
+            failed.extend(err for _, err in sorted(stage_failed, key=lambda item: item[0]))
     finally:
         for obj in (*factors, *([db_conn] if db_conn is not None else ())):
             if callable(close_fn := getattr(obj, "close", None)):

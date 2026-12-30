@@ -1,7 +1,7 @@
 """Read-only shared Bar panel context and K-factor batch materialization scheduler."""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 from types import SimpleNamespace
@@ -27,6 +27,67 @@ from utils.slots.intraday_tensor_stage1 import (
 )
 
 _TWO_STAGE_REASONS = frozenset({"dynamic_pit_intraday_two_stage", "intraday_two_stage"})
+_AUX_RELEASE_ATTRS: tuple[str, ...] = ("market_bars", "last_raw_data")
+
+
+def _release_factor_aux_frames(snapshot: tuple[Any, dict[str, tuple[bool, Any]]]) -> None:
+    """Release newly written non-staging batch frames while preserving market_bar_grid and pre-existing state."""
+    factor, saved = snapshot
+    fdict = getattr(factor, "__dict__", None)
+    if not isinstance(fdict, dict):
+        return
+    for attr in _AUX_RELEASE_ATTRS:
+        current = fdict.get(attr)
+        if current is None:
+            continue
+        prev = saved.get(attr)
+        if prev is not None:
+            is_weak, ref = prev
+            if (ref() if is_weak else ref) is current:
+                continue
+        fdict[attr] = None
+
+
+def _should_isolate_solo_chunk(factor: Any) -> bool:
+    """Return True when a factor resolves to pit_replay and should stage in its own 1-factor chunk."""
+    if getattr(factor, "slot_execution_mode", "auto") == "pit_replay":
+        return True
+    get_bindings = getattr(factor, "_slot_execution_bindings", None)
+    route = getattr(factor, "_frequency_route", None)
+    if not callable(get_bindings) or not getattr(route, "bar_grid", False):
+        return False
+    try:
+        factor_base_cls, _, _, _, mode_mod, _ = get_bindings()
+        mode, _ = mode_mod.resolve_slot_execution_mode(factor, factor_base_cls, bar_grid=True)
+        return mode == "pit_replay"
+    except (RuntimeError, ValueError, TypeError):
+        return True
+
+
+def _grid_backing_array(grid: Any) -> np.ndarray | None:
+    """Return a representative non-object backing ndarray for a non-empty bar grid."""
+    if not isinstance(grid, pd.DataFrame) or grid.empty:
+        return None
+    ordered = [c for c in ("close", "open", "volume", "observed") if c in grid.columns]
+    ordered.extend(c for c in grid.columns if c not in ordered)
+    for col in ordered:
+        series = grid[col]
+        arr = getattr(series.array, "_ndarray", None) if isinstance(series.dtype, pd.api.extensions.ExtensionDtype) else series.to_numpy(copy=False)
+        if isinstance(arr, np.ndarray) and arr.size > 0 and arr.dtype != object and not arr.dtype.hasobject:
+            return arr
+    return None
+
+
+def _grid_shares_ctx_cache(arr: np.ndarray, ctx: BatchSharedBarContext) -> bool:
+    """Return True iff arr is read-only and shares backing memory with an active ctx cache grid."""
+    if arr.flags.writeable:
+        return False
+    for entry in ctx._cache.values():
+        for _, col_data, _ in entry.grid.columns:
+            backing = col_data if isinstance(col_data, np.ndarray) else getattr(col_data, "_ndarray", None)
+            if isinstance(backing, np.ndarray) and np.shares_memory(arr, backing):
+                return True
+    return False
 
 
 @dataclass
@@ -300,6 +361,7 @@ def _run_shared_two_stage_group(
     force_recalculate: bool,
     bar_bridge: Any,
     intraday_streaming: Any,
+    snap_by_idx: Mapping[int, tuple[Any, dict[str, tuple[bool, Any]]]] | None = None,
 ) -> list[tuple[int, Any]]:
     """Run chunk-outer, factor-inner shared two-stage execution; return any single fallback item."""
     from utils.data_revision import capture_factor_inputs
@@ -329,6 +391,9 @@ def _run_shared_two_stage_group(
             )
             _apply_two_stage_metrics(member, values, cache_hit=False, extra_metrics=stream_metrics)
             results[member.orig_idx] = _finalize_two_stage_panel(member.factor, values)
+            if snap_by_idx is not None:
+                _release_factor_batch_frames((snap_by_idx[member.orig_idx],))
+            del values
         return []
 
     states: list[_TwoStageFactorState] = []
@@ -384,18 +449,24 @@ def _run_shared_two_stage_group(
         if member.pre_key is not None:
             member.bindings[3].save_slot_pre_read_cache(factor, member.pre_key, values, remember=True)
         results[member.orig_idx] = _finalize_two_stage_panel(factor, values)
+        if snap_by_idx is not None:
+            _release_factor_batch_frames((snap_by_idx[member.orig_idx],))
+        del c_bars_all, c_grid_all, daily_panel, values
     return []
 
 
 def batch_materialize_bar_factors(
     factors: Sequence[Any], *, batch_size: int = DEFAULT_BATCH_SIZE, max_entries: int = DEFAULT_MAX_ENTRIES,
     materialize_fn: Callable[[Any], Any] | None = None, force_recalculate: bool = False,
+    on_factor_materialized: Callable[[int, Any, Any], None] | None = None,
 ) -> BatchMaterializationResult:
     """Materialize Bar factors in bounded same-frequency/same-pool batches (default K=10)."""
     k = _validate_non_bool_int("batch_size", batch_size, 1)
     cap = _validate_non_bool_int("max_entries", max_entries, 1)
     if materialize_fn is not None and not callable(materialize_fn):
         raise TypeError("materialize_fn must be callable or None")
+    if on_factor_materialized is not None and not callable(on_factor_materialized):
+        raise TypeError("on_factor_materialized must be callable or None")
     factor_list = list(factors)
     if not factor_list:
         empty_stats = {"hits": 0, "misses": 0, "bypasses": 0, "evictions": 0, "entries": 0, "batches": 0, "factors": 0}
@@ -405,8 +476,10 @@ def batch_materialize_bar_factors(
         materialize_fn if materialize_fn is not None else (lambda f: f.get_factor_values(force_recalculate=force_recalculate))
     )
     groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = {}
+    isolate_replay = on_factor_materialized is not None and materialize_fn is None
     for idx, factor in enumerate(factor_list):
-        groups.setdefault(_batch_group_key(factor, idx), []).append((idx, factor))
+        gkey = ("pit_replay_solo", idx) if (isolate_replay and _should_isolate_solo_chunk(factor)) else _batch_group_key(factor, idx)
+        groups.setdefault(gkey, []).append((idx, factor))
 
     results: list[Any] = [None] * len(factor_list)
     totals = {"hits": 0, "misses": 0, "bypasses": 0, "evictions": 0, "entries": 0, "batches": 0}
@@ -415,44 +488,87 @@ def batch_materialize_bar_factors(
         for offset in range(0, len(bucket), k):
             chunk = bucket[offset : offset + k]
             snapshots = _snapshot_factor_batch_frames([factor for _, factor in chunk])
-            try:
-                with BatchSharedBarContext(batch_size=k, max_entries=cap) as ctx:
-                    if materialize_fn is None and len(chunk) >= 2:
-                        two_stage_groups: dict[tuple[Any, ...], tuple[Any, Any, list[_SharedTwoStageMember]]] = {}
-                        solo_items: list[tuple[int, Any]] = []
-                        deferred_hits: list[_DeferredCacheHit] = []
-                        for orig_idx, factor in chunk:
-                            get_bb, get_is = getattr(factor, "_bar_bridge_module", None), getattr(factor, "_intraday_streaming_module", None)
-                            if not callable(get_bb) or not callable(get_is):
-                                solo_items.append((orig_idx, factor))
-                                continue
-                            f_bb, f_is = get_bb(), get_is()
-                            classified = _classify_two_stage_member(orig_idx, factor, f_bb, f_is)
-                            if classified is None:
-                                solo_items.append((orig_idx, factor))
-                            else:
-                                g_key = (classified[0], id(f_bb), id(f_is))
-                                two_stage_groups.setdefault(g_key, (f_bb, f_is, []))[2].append(classified[1])
-                        for g_bb, g_is, members in two_stage_groups.values():
-                            if len(members) >= 2:
-                                solo_items.extend(_run_shared_two_stage_group(
-                                    ctx, members, results, deferred_hits,
-                                    force_recalculate=force_recalculate,
-                                    bar_bridge=g_bb, intraday_streaming=g_is,
-                                ))
-                            else:
-                                solo_items.append((members[0].orig_idx, members[0].factor))
-                        for orig_idx, factor in solo_items:
-                            results[orig_idx] = runner(factor)
-                        _commit_deferred_cache_hits(deferred_hits, results)
+            snap_by_idx = {orig_idx: snap for (orig_idx, _), snap in zip(chunk, snapshots, strict=True)}
+            two_stage_groups: dict[tuple[Any, ...], tuple[Any, Any, list[_SharedTwoStageMember]]] = {}
+            solo_items: list[tuple[int, Any]] = []
+            if materialize_fn is None and len(chunk) >= 2:
+                for orig_idx, factor in chunk:
+                    get_bb, get_is = getattr(factor, "_bar_bridge_module", None), getattr(factor, "_intraday_streaming_module", None)
+                    if not callable(get_bb) or not callable(get_is):
+                        solo_items.append((orig_idx, factor))
+                        continue
+                    f_bb, f_is = get_bb(), get_is()
+                    classified = _classify_two_stage_member(orig_idx, factor, f_bb, f_is)
+                    if classified is None:
+                        solo_items.append((orig_idx, factor))
                     else:
-                        for orig_idx, factor in chunk:
-                            results[orig_idx] = runner(factor)
+                        g_key = (classified[0], id(f_bb), id(f_is))
+                        two_stage_groups.setdefault(g_key, (f_bb, f_is, []))[2].append(classified[1])
+            has_shared_two_stage = any(len(members) >= 2 for _, _, members in two_stage_groups.values())
+
+            try:
+                if isolate_replay and not has_shared_two_stage:
+                    pending = list(zip(chunk, snapshots, strict=True))
+                    while pending:
+                        batch_done: list[tuple[int, Any, tuple[Any, dict[str, tuple[bool, Any]]]]] = []
+                        shared_anchor: np.ndarray | None = None
+                        with BatchSharedBarContext(batch_size=k, max_entries=cap) as ctx:
+                            for (orig_idx, factor), snap in pending:
+                                results[orig_idx] = runner(factor)
+                                _release_factor_aux_frames(snap)
+                                batch_done.append((orig_idx, factor, snap))
+                                arr = _grid_backing_array(getattr(factor, "market_bar_grid", None))
+                                if arr is not None:
+                                    if _grid_shares_ctx_cache(arr, ctx) and (
+                                        shared_anchor is None or np.shares_memory(shared_anchor, arr)
+                                    ):
+                                        if shared_anchor is None:
+                                            shared_anchor = arr
+                                    else:
+                                        break
+                        for orig_idx, factor, snap in batch_done:
+                            try:
+                                on_factor_materialized(orig_idx, factor, results[orig_idx])  # type: ignore[misc]
+                            finally:
+                                _release_factor_batch_frames((snap,))
+                        for stat_key, stat_val in ctx.stats().items():
+                            totals[stat_key] += stat_val
+                        totals["batches"] += 1
+                        pending = pending[len(batch_done):]
+                else:
+                    with BatchSharedBarContext(batch_size=k, max_entries=cap) as ctx:
+                        if has_shared_two_stage:
+                            deferred_hits: list[_DeferredCacheHit] = []
+                            for g_bb, g_is, members in two_stage_groups.values():
+                                if len(members) >= 2:
+                                    solo_items.extend(_run_shared_two_stage_group(
+                                        ctx, members, results, deferred_hits,
+                                        force_recalculate=force_recalculate,
+                                        bar_bridge=g_bb, intraday_streaming=g_is,
+                                        snap_by_idx=snap_by_idx,
+                                    ))
+                                else:
+                                    solo_items.append((members[0].orig_idx, members[0].factor))
+                            for orig_idx, factor in solo_items:
+                                results[orig_idx] = runner(factor)
+                                _release_factor_aux_frames(snap_by_idx[orig_idx])
+                            _commit_deferred_cache_hits(deferred_hits, results)
+                        else:
+                            for orig_idx, factor in chunk:
+                                results[orig_idx] = runner(factor)
+                                if materialize_fn is None:
+                                    _release_factor_aux_frames(snap_by_idx[orig_idx])
+                    if on_factor_materialized is not None:
+                        for (orig_idx, factor), snapshot in zip(chunk, snapshots, strict=True):
+                            try:
+                                on_factor_materialized(orig_idx, factor, results[orig_idx])
+                            finally:
+                                _release_factor_batch_frames((snapshot,))
+                    for stat_key, stat_val in ctx.stats().items():
+                        totals[stat_key] += stat_val
+                    totals["batches"] += 1
             finally:
                 _release_factor_batch_frames(snapshots)
-            for stat_key, stat_val in ctx.stats().items():
-                totals[stat_key] += stat_val
-            totals["batches"] += 1
 
     by_name = {str(getattr(factor, "factor_name", f"factor_{idx}")): results[idx] for idx, factor in enumerate(factor_list)}
     return BatchMaterializationResult(

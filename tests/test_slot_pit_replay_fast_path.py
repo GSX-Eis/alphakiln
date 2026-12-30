@@ -1398,6 +1398,8 @@ def test_nere3561_lru_eviction_validation_exception_cleanup_and_mixed_batch_orde
             batch_materialize_bar_factors([], batch_size=bad_val)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         batch_materialize_bar_factors([], materialize_fn="not-callable")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="on_factor_materialized"):
+        batch_materialize_bar_factors([], on_factor_materialized="not-callable")  # type: ignore[arg-type]
 
     empty_res = batch_materialize_bar_factors([])
     assert empty_res.results == [] and empty_res.by_name == {} and empty_res.batches == 0
@@ -1652,6 +1654,194 @@ def test_nere3561_p1_5_batch_preserves_existing_grid(
         else:
             batch_materialize_bar_factors([second], materialize_fn=lambda _: values)
         assert second.market_bar_grid is original_grid
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_nere3727_f1_4_on_factor_materialized_preserves_preexisting_and_releases_per_factor(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+    abort: bool,
+) -> None:
+    """F1-4 (NERE-3727): on_factor_materialized sees live grid, releases new frames per factor, and preserves pre-existing grids."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    path, days = _cn_eq_batch_shared_db
+    with duckdb.connect(str(path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        fresh, pre_existing = [
+            _unlock_one_pass_for_test(_SharedBarRatioFactor(
+                None, name, days[0], days[-1], stock_pool=["000001.XSHE", "000002.XSHE"],
+                slot=slot, data_frequency="1d", analysis_mode="cross_sectional", window=w,
+            ))
+            for name, w in (("fresh", 2), ("pre_existing", 3))
+        ]
+        pre_values = pre_existing.get_factor_values()
+        original_grid = pre_existing.market_bar_grid
+        assert original_grid is not None and getattr(fresh, "market_bar_grid", None) is None
+
+        seen: list[tuple[int, bool, bool]] = []
+
+        def _materialize(factor: FactorBase) -> pd.DataFrame:
+            return pre_values if factor is pre_existing else factor.get_factor_values()
+
+        def _on_materialized(orig_idx: int, factor: FactorBase, panel: pd.DataFrame) -> None:
+            assert not panel.empty
+            if factor is fresh:
+                seen.append((orig_idx, factor.market_bar_grid is not None, pre_existing.market_bar_grid is original_grid))
+                if abort:
+                    raise RuntimeError("abort_in_callback")
+            else:
+                # Fresh sibling's newly created batch frames must already be released before next factor's callback.
+                seen.append((orig_idx, factor.market_bar_grid is original_grid, fresh.market_bar_grid is None))
+
+        if abort:
+            with pytest.raises(RuntimeError, match="abort_in_callback"):
+                batch_materialize_bar_factors(
+                    [fresh, pre_existing], batch_size=2,
+                    materialize_fn=_materialize, on_factor_materialized=_on_materialized,
+                )
+            assert seen == [(0, True, True)]
+        else:
+            batch_materialize_bar_factors(
+                [fresh, pre_existing], batch_size=2,
+                materialize_fn=_materialize, on_factor_materialized=_on_materialized,
+            )
+            assert seen == [(0, True, True), (1, True, True)]
+
+        assert fresh.market_bar_grid is None and fresh.market_bars is None
+        assert pre_existing.market_bar_grid is original_grid
+
+
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_stage_waits_for_successful_chunk_exit(monkeypatch: pytest.MonkeyPatch, fail_second: bool) -> None:
+    """R2 P1-6 (NERE-3727): on_factor_materialized runs only after BatchSharedBarContext exits cleanly in chunk order."""
+    from types import SimpleNamespace
+    from utils.factor_core import batch_shared_bar_context as batch
+
+    factors = [SimpleNamespace(factor_name=name) for name in ("a", "b")]
+    monkeypatch.setattr(batch, "_batch_group_key", lambda *_: ("same-chunk",))
+    observed: list[tuple[int, Any, bool]] = []
+
+    def materialize(factor: Any) -> str:
+        if fail_second and factor is factors[1]:
+            raise RuntimeError("materialization failed")
+        factor.market_bar_grid = object()
+        return factor.factor_name
+
+    def stage(idx: int, factor: Any, panel: Any) -> None:
+        observed.append((idx, batch.get_active_batch_shared_bar_context(), factor.market_bar_grid is not None))
+
+    options = dict(materialize_fn=materialize, on_factor_materialized=stage)
+    if fail_second:
+        with pytest.raises(RuntimeError, match="materialization failed"):
+            batch.batch_materialize_bar_factors(factors, **options)
+        assert observed == []
+    else:
+        batch.batch_materialize_bar_factors(factors, **options)
+        assert observed == [(0, None, True), (1, None, True)]
+    assert all(getattr(f, "market_bar_grid", None) is None for f in factors)
+
+
+def test_1d_replay_staging_retains_one_physical_grid(_cn_eq_batch_shared_db: tuple[Path, list[str]]) -> None:
+    """R3 P1-1 (NERE-3727): 1d pit_replay factors isolate to 1-factor chunks so staging holds only 1 physical grid."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core import batch_shared_bar_context as batch
+
+    db, days = _cn_eq_batch_shared_db
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        factors = [
+            _SharedBarRatioFactor(
+                None, name, days[0], days[4], window=w, slot=slot,
+                stock_pool=["000001.XSHE", "000002.XSHE"], data_frequency="1d",
+                analysis_mode="cross_sectional", slot_execution_mode="pit_replay",
+            )
+            for name, w in (("a", 2), ("b", 3))
+        ]
+        seen: list[tuple[int, bool]] = []
+
+        def stage(idx: int, factor: FactorBase, panel: pd.DataFrame) -> None:
+            assert factor.market_bar_grid is not None
+            assert batch.get_active_batch_shared_bar_context() is None
+            live = [
+                f.market_bar_grid["close"].to_numpy(copy=False)
+                for f in factors
+                if getattr(f, "market_bar_grid", None) is not None
+            ]
+            assert len(live) == 1
+            seen.append((idx, all(np.shares_memory(live[0], arr) for arr in live[1:])))
+
+        batch.batch_materialize_bar_factors(factors, force_recalculate=True, on_factor_materialized=stage)
+        assert seen == [(0, True), (1, True)]
+        assert all(f.market_bar_grid is None and f.market_bars is None for f in factors)
+
+
+def test_1d_pre_read_cache_hit_staging_flushes_independent_grids(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 P1-1 (NERE-3727): 1d warm pre-read cache hits flush per factor with len(live)==1, 0 _fetch_market_bars, and released grids."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core import bar_bridge, batch_shared_bar_context as batch
+    from utils.market_factor import MarketFactorValueStore
+    from utils.market_factor.bridge import save_factor_values
+
+    db, days = _cn_eq_batch_shared_db
+    cache_dir = str(tmp_path / "warm_cache")
+    with duckdb.connect(str(db), read_only=True) as conn:
+        base_slot = build_cn_equity_bars(conn, frequency="1d")
+        pinned_slot = replace(
+            base_slot,
+            slot_config_hash="r4-warm-cfg",
+            slot_data_fingerprint=bind_market_db_fingerprint({"snap": "r4_warm"}, slot_market_db_identity(base_slot)),
+        )
+        # Warm disk pre-read cache for both factors.
+        for name, w in (("warm_a", 2), ("warm_b", 3)):
+            warm_f = _unlock_one_pass_for_test(_SharedBarRatioFactor(
+                None, name, days[0], days[4], window=w, slot=pinned_slot,
+                stock_pool=["000001.XSHE", "000002.XSHE"], data_frequency="1d",
+                analysis_mode="cross_sectional", cache_dir=cache_dir,
+            ))
+            warm_f.get_factor_values()
+
+        factors = [
+            _unlock_one_pass_for_test(_SharedBarRatioFactor(
+                None, name, days[0], days[4], window=w, slot=pinned_slot,
+                stock_pool=["000001.XSHE", "000002.XSHE"], data_frequency="1d",
+                analysis_mode="cross_sectional", cache_dir=cache_dir,
+            ))
+            for name, w in (("warm_a", 2), ("warm_b", 3))
+        ]
+        fetch_calls = 0
+        orig_fetch = bar_bridge._fetch_market_bars
+
+        def _count_fetch(self: FactorBase) -> pd.DataFrame:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return orig_fetch(self)
+
+        monkeypatch.setattr(bar_bridge, "_fetch_market_bars", _count_fetch)
+        store = MarketFactorValueStore(tmp_path / "store", write_owner="r4-warm")
+        seen: list[tuple[int, int, bool]] = []
+
+        def stage(idx: int, factor: FactorBase, panel: pd.DataFrame) -> None:
+            assert factor.last_performance_metrics.get("slot_cache_hit") is True
+            assert factor.market_bar_grid is not None
+            assert batch.get_active_batch_shared_bar_context() is None
+            live = [
+                f.market_bar_grid["close"].to_numpy(copy=False)
+                for f in factors
+                if getattr(f, "market_bar_grid", None) is not None
+            ]
+            seen.append((idx, len(live), all(np.shares_memory(live[0], arr) for arr in live[1:])))
+            save_factor_values(factor, store, factor_values=panel, factor_id=factor.factor_name)
+
+        batch.batch_materialize_bar_factors(factors, force_recalculate=False, on_factor_materialized=stage)
+        assert seen == [(0, 1, True), (1, 1, True)]
+        assert fetch_calls == 0
+        assert store.verify_store()["ok"] is True
+        assert all(f.market_bar_grid is None and f.market_bars is None for f in factors)
 
 
 # ---------------------------------------------------------------------------
