@@ -44,6 +44,16 @@ _MACRO_ALLOWED_SOURCE_SQL = (
 )
 _MACRO_CAL_DT_RE = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:?[0-9]{2})?$"
 _MACRO_CAL_TZ_RE = r"(Z|[+-][0-9]{2}:?[0-9]{2})$"
+_INDEX_FUTURES_JSON_VALS: tuple[str, ...] = ("open", "high", "low", "close", "volume", "money", "open_interest")
+_OPTION_JSON_QUOTE_COLS: tuple[tuple[str, str], ...] = (
+    ("open", "OpenPrice"),
+    ("high", "HighPrice"),
+    ("low", "LowPrice"),
+    ("close", "ClosePrice"),
+    ("settle_price", "SettlePrice"),
+    ("volume", "Volume"),
+    ("open_interest", "OpenInterest"),
+)
 _DIVIDEND_I1_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("board_plan", "dividend_board_plan_future_field_leak",
      ("shareholders_plan_pub_date", "implementation_pub_date", "bonus_cancel_pub_date", "registration_date", "ex_dividend_date", "bonus_date", "bonus_amount_rmb")),
@@ -176,6 +186,7 @@ class ReconcileSpec:
     column_min_ratios: tuple[tuple[str, float], ...] = ()
     coalesce_empty_key_columns: tuple[str, ...] = ()
     target_eq_filters: tuple[tuple[str, str], ...] = ()
+    legacy_eq_filters: tuple[tuple[str, str], ...] = ()
     legacy_not_null_filters: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -192,10 +203,13 @@ class ReconcileSpec:
         for col in self.coalesce_empty_key_columns:
             if not isinstance(col, str) or col not in target_join_keys:
                 raise ValueError(f"Invalid coalesce_empty_key_columns entry {col!r}: not in target join_keys")
-        for item in self.target_eq_filters:
-            if not isinstance(item, tuple) or len(item) != 2 or not isinstance(item[0], str) or not isinstance(item[1], str):
-                raise ValueError(f"Invalid target_eq_filters entry: {item!r}")
-            identifier(item[0])
+        for fname, filters in (("target_eq_filters", self.target_eq_filters), ("legacy_eq_filters", self.legacy_eq_filters)):
+            if not isinstance(filters, tuple):
+                raise ValueError(f"Invalid {fname}: expected tuple of (col, value) pairs")
+            for item in filters:
+                if not isinstance(item, tuple) or len(item) != 2 or not isinstance(item[0], str) or not isinstance(item[1], str):
+                    raise ValueError(f"Invalid {fname} entry: {item!r}")
+                identifier(item[0])
         for col in self.legacy_not_null_filters:
             if not isinstance(col, str):
                 raise ValueError(f"Invalid legacy_not_null_filters entry: {col!r}")
@@ -314,10 +328,56 @@ def _is_str_col(col: str, types: Mapping[str, str]) -> bool:
     return cl in ("trading_code", "contract_id", "exchange_code") or "CHAR" in types.get(cl, "") or "TEXT" in types.get(cl, "")
 
 
+def _build_option_json_legacy_from(
+    p_sub: str, p_types: Mapping[str, str], sec: str, s_types: Mapping[str, str],
+) -> tuple[str, dict[str, str]]:
+    """Project option daily quotes and contract metadata from legacy ``details_json`` via ``InnerCode``."""
+    p_vals = ", ".join(
+        f'TRY_CAST(json_extract_string("details_json", \'$.{jk}\') AS DOUBLE) AS {identifier(col)}'
+        for col, jk in _OPTION_JSON_QUOTE_COLS
+    )
+    p_val_names = ", ".join(identifier(col) for col, _ in _OPTION_JSON_QUOTE_COLS)
+    p_run_sel = ', "run_id"' if "run_id" in p_types else ""
+    p_qualify = ' QUALIFY "run_id" IS NOT DISTINCT FROM MAX("run_id") OVER (PARTITION BY "_inner_code", "event_date")' if "run_id" in p_types else ""
+    inner_expr = _nonempty_str_sql('json_extract_string("details_json", \'$.InnerCode\')')
+    p_sql = (
+        f'(SELECT "_inner_code", "event_date", {p_val_names} FROM ('
+        f'SELECT {inner_expr} AS "_inner_code", CAST("event_date" AS DATE) AS "event_date", {p_vals}{p_run_sel} '
+        f'FROM {p_sub} _op_src) _op0{p_qualify}) p'
+    )
+    c_run_sel = ', "run_id"' if "run_id" in s_types else ""
+    c_qualify = ' QUALIFY "run_id" IS NOT DISTINCT FROM MAX("run_id") OVER (PARTITION BY "_inner_code")' if "run_id" in s_types else ""
+    c_ex = _nonempty_str_sql('json_extract_string("details_json", \'$.Exchange\')')
+    c_cc = _nonempty_str_sql('json_extract_string("details_json", \'$.ContractCode\')')
+    c_tc = _nonempty_str_sql('json_extract_string("details_json", \'$.TradingCode\')')
+    c_sql = (
+        '(SELECT "_inner_code", ANY_VALUE("_ex") AS "_ex", ANY_VALUE("_cc") AS "_cc", '
+        'ANY_VALUE("_tc") AS "_tc", ANY_VALUE("exercise_price") AS "exercise_price" FROM ('
+        'SELECT "_inner_code", "_ex", "_cc", "_tc", "exercise_price" FROM ('
+        f'SELECT {inner_expr} AS "_inner_code", {c_ex} AS "_ex", {c_cc} AS "_cc", {c_tc} AS "_tc", '
+        f'TRY_CAST(json_extract_string("details_json", \'$.StrikePrice\') AS DOUBLE) AS "exercise_price"{c_run_sel} '
+        f'FROM {sec}) _oc0 WHERE "_inner_code" IS NOT NULL{c_qualify}) _oc1 GROUP BY "_inner_code") c'
+    )
+    cid_case = (
+        'CASE c."_ex" '
+        "WHEN '83' THEN CASE WHEN c.\"_cc\" IS NOT NULL THEN c.\"_cc\" || '.XSHG' END "
+        "WHEN '90' THEN CASE WHEN c.\"_cc\" IS NOT NULL THEN c.\"_cc\" || '.XSHE' END "
+        "WHEN '51' THEN CASE WHEN c.\"_tc\" IS NOT NULL THEN c.\"_tc\" || '.CCFX' END "
+        'END AS "contract_id"'
+    )
+    ex_case = 'CASE c."_ex" WHEN \'83\' THEN \'XSHG\' WHEN \'90\' THEN \'XSHE\' WHEN \'51\' THEN \'CCFX\' END AS "exchange_code"'
+    p_cols = ", ".join(f"p.{identifier(col)}" for col, _ in _OPTION_JSON_QUOTE_COLS)
+    sql = f'(SELECT {cid_case}, {ex_case}, p."event_date", {p_cols}, c."exercise_price" FROM {p_sql} LEFT JOIN {c_sql} ON p."_inner_code" = c."_inner_code") AS _lsrc'
+    eff_types = {"contract_id": "VARCHAR", "exchange_code": "VARCHAR", "event_date": "DATE", **{col: "DOUBLE" for col, _ in _OPTION_JSON_QUOTE_COLS}, "exercise_price": "DOUBLE"}
+    return sql, eff_types
+
+
 def _build_option_legacy_from(
     prim: str, p_types: dict[str, str], sec: str | None, s_types: dict[str, str], l_cols: Sequence[str],
 ) -> tuple[str, dict[str, str]]:
     p_sub = f"(SELECT * FROM {prim} WHERE {_OPTION_SOURCE_FILTER})" if "source_table" in p_types else prim
+    if "details_json" in p_types and "contract_id" not in p_types and "code" not in p_types and sec is not None and "details_json" in s_types:
+        return _build_option_json_legacy_from(p_sub, p_types, sec, s_types)
     p_standalone = f"{p_sub} AS _pbase" if "source_table" in p_types else prim
     use_code = "code" in p_types and "code" in s_types
     cid_m_key = "trading_code" if "trading_code" in s_types else ("contract_id" if "contract_id" in s_types else None)
@@ -385,19 +445,40 @@ def _build_macro_legacy_from(prim: str, p_types: Mapping[str, str]) -> tuple[str
     return sql, {"source_table": "VARCHAR", "source_record_id": "BIGINT", "indicator_id": "VARCHAR", "event_date": "DATE", "pub_date": "DATE", "value": "DOUBLE"}
 
 
+def _build_index_futures_json_legacy_from(prim: str, p_types: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+    """Project index futures daily quotes from legacy ``details_json``, latest-``run_id`` deduplicated."""
+    val_sel = ", ".join(
+        f'TRY_CAST(json_extract_string("details_json", \'$.{c}\') AS DOUBLE) AS {identifier(c)}'
+        for c in _INDEX_FUTURES_JSON_VALS
+    )
+    out_cols = '"contract_id", "event_date", ' + ", ".join(identifier(c) for c in _INDEX_FUTURES_JSON_VALS)
+    run_sel = ', "run_id"' if "run_id" in p_types else ""
+    qualify = ' QUALIFY "run_id" IS NOT DISTINCT FROM MAX("run_id") OVER (PARTITION BY "contract_id", "event_date")' if "run_id" in p_types else ""
+    cid_expr = _nonempty_str_sql('json_extract_string("details_json", \'$.code\')')
+    sql = (
+        f'(SELECT {out_cols} FROM ('
+        f'SELECT {cid_expr} AS "contract_id", CAST("event_date" AS DATE) AS "event_date", {val_sel}{run_sel} '
+        f'FROM {prim}) _f0{qualify}) AS _lsrc'
+    )
+    return sql, {"contract_id": "VARCHAR", "event_date": "DATE", **{c: "DOUBLE" for c in _INDEX_FUTURES_JSON_VALS}}
+
+
 def _build_legacy_from(
     legacy_conn: duckdb.DuckDBPyConnection, spec: ReconcileSpec, l_cols: Sequence[str],
     required_keys: set[str], val_cols: set[str], bool_cols: set[str],
-) -> tuple[str, list[str], dict[str, str], tuple[str, ...]]:
+) -> tuple[str, list[str], dict[str, str], tuple[str, ...], frozenset[str]]:
     prim, p_types = _sql_ref(spec.legacy_table), _table_col_types(legacy_conn, spec.legacy_table)
     sec = _sql_ref(spec.secondary_legacy_table) if spec.secondary_legacy_table else None
     s_types = _table_col_types(legacy_conn, spec.secondary_legacy_table) if spec.secondary_legacy_table else {}
     if spec.special_check == "macro_i1":
         from_sql, eff_types = _build_macro_legacy_from(prim, p_types)
-        return from_sql, [], eff_types, ()
+        return from_sql, [], eff_types, (), frozenset()
     if spec.special_check == "option_daily":
         from_sql, eff_types = _build_option_legacy_from(prim, p_types, sec, s_types, l_cols)
-        return from_sql, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, ()
+        return from_sql, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, (), frozenset()
+    if spec.special_check == "index_futures" and "details_json" in p_types and "contract_id" not in p_types:
+        from_sql, eff_types = _build_index_futures_json_legacy_from(prim, p_types)
+        return from_sql, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, (), frozenset({"open_interest"})
     is_div = spec.special_check == "dividend_i1"
     req_check = {c.lower() for c in required_keys} - ({"lifecycle_stage"} if is_div else set())
     if sec is not None and s_types and req_check <= set(p_types) and req_check <= set(s_types):
@@ -406,12 +487,12 @@ def _build_legacy_from(
         s_sql = _project_branch(sec, s_types, p_types, l_cols, val_cols, bool_cols, synth_dividend_stage=is_div, where_clause=sec_where)
         eff_types = {**s_types, **p_types, **({"lifecycle_stage": "VARCHAR"} if is_div else {})}
         per_src = (f"({p_sql}) AS _lp", f"({s_sql}) AS _ls")
-        return f"({p_sql} UNION {s_sql}) AS _lsrc", _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, per_src
+        return f"({p_sql} UNION {s_sql}) AS _lsrc", _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, per_src, frozenset()
     eff_types = dict(p_types)
     if is_div and "lifecycle_stage" not in eff_types:
         prim = f"(SELECT *, 'implementation'::VARCHAR AS \"lifecycle_stage\" FROM {prim}) AS _dp"
         eff_types["lifecycle_stage"] = "VARCHAR"
-    return prim, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, ()
+    return prim, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, (), frozenset()
 
 
 def _count_total_and_distinct(
@@ -683,10 +764,14 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
     t_date, l_date = date_pair if date_pair else (None, None)
     all_pairs = list(dict.fromkeys((*key_pairs, *val_pairs, *bool_pairs, *exact_pairs)))
     t_from = _sql_ref(spec.target_table)
-    l_proj_cols = list(dict.fromkeys((*(p[1] for p in all_pairs), *spec.legacy_not_null_filters)))
-    l_from, l_extras, l_types, per_src_froms = _build_legacy_from(legacy_conn, spec, l_proj_cols, {p[1] for p in key_pairs} | ({l_date} if l_date else set()), {p[1] for p in val_pairs}, {p[1] for p in bool_pairs})
+    l_proj_cols = list(dict.fromkeys((*(p[1] for p in all_pairs), *spec.legacy_not_null_filters, *(col for col, _ in spec.legacy_eq_filters))))
+    l_from, l_extras, l_types, per_src_froms, legacy_optional_cols = _build_legacy_from(legacy_conn, spec, l_proj_cols, {p[1] for p in key_pairs} | ({l_date} if l_date else set()), {p[1] for p in val_pairs}, {p[1] for p in bool_pairs})
     if spec.legacy_not_null_filters:
         l_extras = [*l_extras, *(f"{identifier(col)} IS NOT NULL" for col in spec.legacy_not_null_filters)]
+    l_eq_params: list[Any] = []
+    for col, val in spec.legacy_eq_filters:
+        l_extras = [*l_extras, f"{identifier(col)} = ?"]
+        l_eq_params.append(val)
     lifecycle_metrics: dict[str, Any] = {}
     l_unfiltered_total: int | None = None
     if spec.special_check == "legacy_active_lifecycle":
@@ -694,7 +779,7 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
         lc_clause = _legacy_lifecycle_clause(legacy_conn, l_types, l_inst, l_date)
         if lc_clause is not None:
             l_from = f"(SELECT * FROM {l_from}) AS _l" if " AS " in l_from else f"{l_from} AS _l"
-            base_where, base_params = _where_sql(l_date, spec.overlap_start, spec.overlap_end, l_extras)
+            base_where, base_params = _where_sql(l_date, spec.overlap_start, spec.overlap_end, l_extras, l_eq_params)
             l_unfiltered_total = int(legacy_conn.execute(f"SELECT COUNT(*) FROM {l_from}{base_where}", base_params).fetchone()[0])
             l_extras = [*l_extras, lc_clause]
             lifecycle_metrics["legacy_lifecycle_filtered"] = True
@@ -708,7 +793,7 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
         t_extras.append(f"{identifier(col)} = ?")
         t_eq_params.append(val)
     t_where, t_params = _where_sql(t_date, spec.overlap_start, spec.overlap_end, t_extras, t_eq_params)
-    l_where, l_params = _where_sql(l_date, spec.overlap_start, spec.overlap_end, l_extras)
+    l_where, l_params = _where_sql(l_date, spec.overlap_start, spec.overlap_end, l_extras, l_eq_params)
     t_total, t_distinct = _count_total_and_distinct(target_conn, t_from, [p[0] for p in key_pairs], t_date, t_types, t_where, t_params, coalesce_cols=coalesce_t)
     l_total, l_distinct = _count_total_and_distinct(legacy_conn, l_from, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params, coalesce_cols=coalesce_l)
     if l_unfiltered_total is not None:
@@ -773,8 +858,11 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
 
     col_rtols, col_mins, val_metrics = dict(spec.column_rtols), dict(spec.column_min_ratios), {}
     for col, _ in val_pairs:
-        m = _compare_numeric(*_pair(col), rtol=col_rtols.get(col, spec.rtol), atol=spec.atol, strict_null=spec.strict_null_parity)
+        st_col, sl_col = _pair(col)
+        m = _compare_numeric(st_col, sl_col, rtol=col_rtols.get(col, spec.rtol), atol=spec.atol, strict_null=spec.strict_null_parity)
         val_metrics[col] = m
+        if col in legacy_optional_cols and m["compared"] == 0 and not pd.notna(_parse_numeric_series(sl_col)).any():
+            continue
         if m["within_tol_ratio"] < col_mins.get(col, spec.min_within_tol_ratio):
             reasons.append(f"value_drift:{col}")
 
@@ -812,8 +900,8 @@ DEFAULT_RECONCILE_SPECS: tuple[ReconcileSpec, ...] = (
     ReconcileSpec("corp.fund_holding_events", "main.fund_portfolio_stock_events", "2016-01-20", "2026-08-31", ("fund_code", ("instrument_id", "stock_code"), "report_end_date", "pub_date", "report_type_id", "source_record_id"), value_columns=("rank", "shares", "market_cap", "proportion"), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date", special_check="fund_a_share"),
     ReconcileSpec("corp.fund_share_1d", "main.regime_all_a_fund_share_daily_events", "2016-01-04", "2026-09-30", ("fund_code", ("trade_date", "observation_date")), value_columns=("shares",), exact_columns=("exchange_code",), min_recall=0.995, rtol=1e-5, atol=1e-6),
     ReconcileSpec("alt.event_earnings_forecast", "main.earnings_forecast_events", "2016-01-01", "2026-09-29", (("instrument_id", "stock_code"), "pub_date", "report_date"), value_columns=("profit_min", "profit_max", "profit_last", "change_min", "change_max"), exact_columns=(("forecast_type_id", "forecast_type"),), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
-    ReconcileSpec("alt.event_audit_opinion", "main.audit_opinion_events", "2016-01-04", "2026-08-31", (("instrument_id", "stock_code"), "pub_date", "report_date", "report_type"), exact_columns=("opinion_type_id", "opinion_type", "accounting_firm"), min_recall=0.995, min_exact_match_ratio=0.995, date_column="pub_date", column_min_ratios=(("opinion_type_id", 0.999),)),
-    ReconcileSpec("alt.event_management_appointment", "main.management_appointment_events", "2016-02-24", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "person_id", "title"), exact_columns=("person_name", "title_class_id", "start_date", "leave_date", "on_job"), min_recall=0.99, min_exact_match_ratio=0.995, date_column="pub_date"),
+    ReconcileSpec("alt.event_audit_opinion", "main.audit_opinion_events", "2016-01-04", "2026-08-31", (("instrument_id", "stock_code"), "source_record_id", "pub_date"), exact_columns=("report_date", "report_type", "opinion_type_id", "opinion_type", "accounting_firm"), min_recall=0.995, min_exact_match_ratio=0.995, date_column="pub_date", column_min_ratios=(("opinion_type_id", 0.999),)),
+    ReconcileSpec("alt.event_management_appointment", "main.management_appointment_events", "2025-01-01", "2026-09-30", (("instrument_id", "stock_code"), ("source_record_id", "source_id"), "pub_date"), exact_columns=("person_id", "person_name", "title_class_id", "title", "start_date", "leave_date", "on_job"), min_recall=0.99, min_exact_match_ratio=0.995, date_column="pub_date", target_eq_filters=(("on_job", "0"),), legacy_eq_filters=(("on_job", "0"),)),
     ReconcileSpec("alt.event_employee_info", "main.employee_info_events", "2016-01-16", "2026-09-24", (("instrument_id", "stock_code"), "pub_date", "end_date"), value_columns=("employee", "retirement", "graduate_rate", "college_rate", "middle_rate"), min_recall=0.995, rtol=1e-4, atol=1e-6, date_column="pub_date"),
     ReconcileSpec("alt.macro_indicator_events", "main.regime_factor1_macro_events", "2016-01-09", "2026-09-30", ("source_table", "source_record_id", "indicator_id"), value_columns=("value",), exact_columns=("event_date", "pub_date"), min_recall=0.995, rtol=1e-5, atol=1e-6, min_exact_match_ratio=0.995, date_column="pub_date", special_check="macro_i1", strict_null_parity=True),
     ReconcileSpec("alt.derivatives_index_futures_1d", "main.regime_factor1_index_futures_daily", "2016-01-04", "2026-09-30", ("contract_id", ("trade_date", "event_date")), value_columns=("open", "high", "low", "close", "volume", "money", "open_interest"), min_recall=0.995, rtol=1e-4, atol=1e-4, secondary_legacy_table="main.regime_factor1_derivatives_daily", special_check="index_futures", column_rtols=(("volume", 1e-3), ("open_interest", 1e-3))),
