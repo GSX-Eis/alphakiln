@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from _jq_gapfill_isolation import BLOCKED_REPO_PACKAGES, run_isolated_extractor
+from _jq_gapfill_isolation import run_isolated_extractor
 from data_pipeline.extractors import jq_gapfill_factors as fac_mod
 from data_pipeline.extractors.jq_gapfill_factors import (
     DEFAULT_STOCK_BATCH_SIZE,
@@ -453,13 +453,18 @@ def test_ce6_standalone_isolated_pythonpath_execution(tmp_path: Path) -> None:
 
 
 def test_ce6_isolation_blocker_blocks_repo_packages_and_editable_finders(tmp_path: Path) -> None:
-    """NERE-3749: isolation meta_path proxy blocks repo packages even in editable/wheel installs."""
+    """NERE-3749: isolation meta_path proxy blocks each required repo package even when resolvable on sys.path."""
+    expected = ("data_pipeline", "utils", "slots", "alphakiln")
+    fake_site = tmp_path / "fake_site"
+    fake_site.mkdir()
+    for name in expected:
+        (fake_site / f"{name}.py").touch()
     probe = tmp_path / "probe_isolation.py"
     probe.write_text(
-        "import importlib, importlib.util, json, sys\n"
+        "import importlib, importlib.util, json\n"
         "import pandas, pyarrow\n"
         "results = {}\n"
-        f"for pkg in {BLOCKED_REPO_PACKAGES!r}:\n"
+        f"for pkg in {expected!r}:\n"
         "    spec_none = importlib.util.find_spec(pkg) is None\n"
         "    try:\n"
         "        importlib.import_module(pkg)\n"
@@ -480,11 +485,11 @@ def test_ce6_isolation_blocker_blocks_repo_packages_and_editable_finders(tmp_pat
         [],
         cwd=tmp_path,
         repo_root=ROOT,
-        extra_sys_paths=[tmp_path],
+        extra_sys_paths=[fake_site, tmp_path],
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     payload = json.loads(proc.stdout.strip())
-    for pkg in BLOCKED_REPO_PACKAGES:
+    for pkg in expected:
         assert payload["pkgs"][pkg] == {"find_spec_is_none": True, "import_error": "ModuleNotFoundError"}
     assert payload["sub_err"] == "ModuleNotFoundError"
     assert payload["has_pandas"] is True and payload["has_pyarrow"] is True

@@ -89,6 +89,7 @@ def run_isolated_extractor(
     repo_root: Path,
     extra_sys_paths: Sequence[Path],
     python_executable: str = sys.executable,
+    extra_python_args: Sequence[str] = (),
     pre_exec_checks: Sequence[str] = (),
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -106,7 +107,7 @@ def run_isolated_extractor(
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     env["PYTHONPATH"] = os.pathsep.join(dedup_paths)
     return subprocess.run(
-        [python_executable, "-c", bootstrap, str(script_path), *script_args],
+        [python_executable, *extra_python_args, "-c", bootstrap, str(script_path), *script_args],
         cwd=str(cwd),
         env=env,
         capture_output=True,
