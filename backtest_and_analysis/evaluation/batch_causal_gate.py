@@ -10,7 +10,6 @@ from typing import Any
 import pandas as pd
 
 from utils.factor_base import FactorBase
-from utils.factor_core import intraday_streaming
 from utils.slots.batch_bar_context import (
     DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES, _FrozenBarEntry, _SafeFrozenFrame,
     _batch_group_key, _build_shared_bar_key, _validate_non_bool_int,
@@ -142,28 +141,6 @@ class BatchCausalGateResult:
     batches: int
 
 
-def _two_stage_subgroup_key(factor: Any, verify_kwargs: dict[str, Any]) -> tuple[Any, ...] | None:
-    """Group structurally compatible two-stage 5min->1d factors without invoking factor hooks."""
-    if (
-        not getattr(getattr(factor, "_frequency_route", None), "bar_grid", False)
-        or not intraday_streaming.is_intraday_to_daily_bar_slot(factor)
-        or not intraday_streaming.factor_supports_two_stage_intraday(factor)
-        or getattr(factor, "CAUSAL_VECTORIZED", None) is False
-        or (isinstance(factor, FactorBase) and type(factor)._fetch_market_bars is not FactorBase._fetch_market_bars)
-        or getattr(factor, "AUX_FEATURES", None) or getattr(factor, "PIT_FINANCIAL_TABLES", None)
-    ):
-        return None
-    req_raw = verify_kwargs.get("requested_mode")
-    req = str(req_raw if req_raw is not None else getattr(factor, "slot_execution_mode", "auto"))
-    if req not in ("auto", "vectorized"):
-        return None
-    try:
-        chunk_sessions = intraday_streaming.resolve_intraday_chunk_sessions(factor)
-    except (ValueError, TypeError):
-        return None
-    return (chunk_sessions, id(getattr(getattr(factor, "slot", None), "calendar", None)), req, bool(getattr(factor, "pit_enabled", False)))
-
-
 def _partition_distinct_waves(members: Sequence[tuple[int, Any]]) -> list[list[tuple[int, Any]]]:
     """Ensure identical factor instances (same id) never interleave in the same lockstep wave."""
     waves: list[list[tuple[int, Any]]] = []
@@ -198,19 +175,15 @@ def batch_verify_factor_causality(
         for offset in range(0, len(bucket), k):
             chunk = bucket[offset : offset + k]
             with BatchSharedCausalGateContext(max_entries=cap) as ctx:
-                ts_groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = {}
                 solo: list[tuple[int, Any]] = []
-                for orig_idx, factor in chunk:
-                    if len(chunk) >= 2 and (sk := _two_stage_subgroup_key(factor, verify_kwargs)) is not None:
-                        ts_groups.setdefault(sk, []).append((orig_idx, factor))
-                    else:
-                        solo.append((orig_idx, factor))
-                for members in ts_groups.values():
-                    for wave in _partition_distinct_waves(members):
+                if len(chunk) >= 2:
+                    for wave in _partition_distinct_waves(chunk):
                         if len(wave) >= 2:
                             solo.extend(_run_two_stage_lockstep_wave(ctx, wave, results, **verify_kwargs))
                         else:
                             solo.extend(wave)
+                else:
+                    solo.extend(chunk)
                 for orig_idx, factor in solo:
                     results[orig_idx] = verify_factor_causality(factor, **verify_kwargs)
             for sk, sv in ctx.stats().items():

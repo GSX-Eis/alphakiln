@@ -2781,3 +2781,69 @@ def test_nere3709_s1b_4_mixed_healthy_cheating_and_dynamic_reentry_parity(
         assert res.probe_comparisons == ref.probe_comparisons
     if idx == 3:
         _assert_existing_probe_parity(ref.probe_comparisons, res.probe_comparisons)
+
+
+@pytest.fixture(scope="module")
+def _nere3709_r1_p1_1_run(_cn_eq_batch_shared_slot_5m):
+    from backtest_and_analysis.evaluation import causal_gate as gate
+
+    class _SparseTwoStage(_SharedTwoStage5MinFactor):
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            return super().reduce_intraday_session(bar_chunk).assign(intra_ret=float("nan"))
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    specs = (("alpha", 1.0), ("beta", -0.5))
+
+    def make(name: str, weight: float) -> _SparseTwoStage:
+        return _SparseTwoStage(
+            None, name, days[0], days[6], slot=slot, chunk_sessions=2,
+            stock_pool=["000001.XSHE", "000002.XSHE"], data_frequency="5min",
+            output_frequency="1d", analysis_mode="cross_sectional", weight=weight,
+        )
+
+    opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=0)
+    run = gate.batch_verify_factor_causality([make(*s) for s in specs], batch_size=2, max_entries=2, **opts)
+    return run, specs, make, opts
+
+
+@pytest.mark.parametrize("idx", [0, 1], ids=["alpha", "beta"])
+def test_nere3709_r1_p1_1_lockstep_pit_backfill_zero_evictions(
+    _nere3709_r1_p1_1_run,
+    idx: int,
+) -> None:
+    """NERE-3709 R1 P1-1: PIT backfill reads stay lockstep-shared with zero evictions and exact solo parity."""
+    from backtest_and_analysis.evaluation import causal_gate as gate
+
+    run, specs, make, opts = _nere3709_r1_p1_1_run
+    assert run.stats["evictions"] == 0
+    assert run.stats["hits"] > 4 and run.stats["baseline_hits"] > 4
+    ref = gate.verify_factor_causality(make(*specs[idx]), **opts)
+    assert run.results[idx].semantic_summary() == ref.semantic_summary()
+    assert run.results[idx].probe_comparisons == ref.probe_comparisons
+
+
+def test_nere3709_r1_p1_2_lockstep_reject_disk_cache_parity(
+    _nere3709_s1b1_run,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3709 R1 P1-2: non-DB lockstep rejections persist and hit disk cache identically to solo verification."""
+    from backtest_and_analysis.evaluation import causal_gate as gate
+
+    _, make, opts = _nere3709_s1b1_run
+    original = gate._verify_two_stage_intraday_bar_factor_gen
+
+    def reject_first(factor, **kw):
+        if factor.factor_name == "f0":
+            raise gate._InputAttrsTamperedError("injected_rejection")
+        return (yield from original(factor, **kw))
+
+    monkeypatch.setattr(gate, "_verify_two_stage_intraday_bar_factor_gen", reject_first)
+    monkeypatch.setattr(gate, "_meta_cache_key", lambda f, meta, kw: f.factor_name)
+    cached_opts = {**opts, "use_cache": True}
+    for _ in range(2):
+        solo = gate.verify_factor_causality(make(0), cache_dir=tmp_path / "solo", **cached_opts)
+        batch = gate.batch_verify_factor_causality([make(0), make(1)], batch_size=2, cache_dir=tmp_path / "batch", **cached_opts)
+    assert solo.failure_reason == batch.results[0].failure_reason == "lookahead_input_attrs_tampered"
+    assert solo.cache_hit and batch.results[1].cache_hit
+    assert batch.results[0].cache_hit == solo.cache_hit
