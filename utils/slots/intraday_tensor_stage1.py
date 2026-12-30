@@ -53,6 +53,15 @@ def _ro_array(arr: np.ndarray) -> np.ndarray:
     return np.frombuffer(contiguous.tobytes(), dtype=contiguous.dtype).reshape(contiguous.shape)
 
 
+def _ro_view(arr: np.ndarray) -> np.ndarray:
+    """Return a distinct read-only zero-copy ndarray view isolating shape/strides metadata."""
+    if not arr.flags.writeable:
+        view = arr.view()
+        view.setflags(write=False)
+        return view
+    return _ro_array(arr)
+
+
 @dataclass(frozen=True)
 class IntradayStage1TensorView:
     """Read-only sparse-safe FP64 3D view of shape (n_sessions, n_instruments, n_bars_per_session)."""
@@ -72,19 +81,32 @@ class IntradayStage1TensorView:
     is_complete_mask: np.ndarray | None = None
 
     @property
-    def shape(self) -> tuple[int, int, int]: return self.valid_mask.shape
+    def shape(self) -> tuple[int, int, int]: return (self.n_sessions, self.n_instruments, self.n_bars_per_session)
     @property
-    def n_sessions(self) -> int: return self.valid_mask.shape[0]
+    def n_sessions(self) -> int: return len(self.sessions)
     @property
-    def n_instruments(self) -> int: return self.valid_mask.shape[1]
+    def n_instruments(self) -> int: return len(self.instruments)
     @property
-    def n_bars_per_session(self) -> int: return self.valid_mask.shape[2]
+    def n_bars_per_session(self) -> int: return int(self.timestamp_ns.size // len(self.sessions)) if self.sessions else 0
     def has_field(self, name: str) -> bool: return name in self.fields
     def __getitem__(self, name: str) -> np.ndarray: return self.fields[name]
 
     def checkout(self, *, attrs: Mapping[str, Any] | None = None) -> IntradayStage1TensorView:
         src = self.attrs if attrs is None else attrs
-        return replace(self, attrs=_clone_slot_attrs(dict(src)) if src else {})
+        return replace(
+            self,
+            session_bar_counts=_ro_view(self.session_bar_counts),
+            timestamp_ns=_ro_view(self.timestamp_ns),
+            in_grid_mask=_ro_view(self.in_grid_mask),
+            observed_mask=_ro_view(self.observed_mask),
+            in_pool_mask=_ro_view(self.in_pool_mask),
+            valid_mask=_ro_view(self.valid_mask),
+            session_in_grid_mask=_ro_view(self.session_in_grid_mask),
+            session_valid_mask=_ro_view(self.session_valid_mask),
+            fields=MappingProxyType({name: _ro_view(arr) for name, arr in self.fields.items()}),
+            attrs=_clone_slot_attrs(dict(src)) if src else {},
+            is_complete_mask=(_ro_view(self.is_complete_mask) if self.is_complete_mask is not None else None),
+        )
 
 
 @dataclass(frozen=True)
@@ -118,12 +140,21 @@ class _CachedTensorBase:
                 masked_fields[name] = _ro_array(buf)
             fields_map: Mapping[str, np.ndarray] = MappingProxyType(masked_fields)
         else:
-            fields_map = self.base_view.fields
+            fields_map = MappingProxyType({name: _ro_view(arr) for name, arr in self.base_view.fields.items()})
         is_comp = _ro_array(self.base_view.is_complete_mask & in_pool) if self.base_view.is_complete_mask is not None else None
         return replace(
-            self.base_view, observed_mask=obs_ro, in_pool_mask=in_pool, valid_mask=obs_ro,
-            session_valid_mask=_ro_array(obs_ro.any(axis=2)), fields=fields_map,
-            attrs=_clone_slot_attrs(dict(attrs)) if attrs else {}, is_complete_mask=is_comp,
+            self.base_view,
+            session_bar_counts=_ro_view(self.base_view.session_bar_counts),
+            timestamp_ns=_ro_view(self.base_view.timestamp_ns),
+            in_grid_mask=_ro_view(self.base_view.in_grid_mask),
+            observed_mask=obs_ro,
+            in_pool_mask=in_pool,
+            valid_mask=_ro_view(obs_ro),
+            session_in_grid_mask=_ro_view(self.base_view.session_in_grid_mask),
+            session_valid_mask=_ro_array(obs_ro.any(axis=2)),
+            fields=fields_map,
+            attrs=_clone_slot_attrs(dict(attrs)) if attrs else {},
+            is_complete_mask=is_comp,
         )
 
 
@@ -313,7 +344,10 @@ def tensor_stage1_output_to_frame(raw_out: Any, tensor_view: IntradayStage1Tenso
         if arr.dtype != np.float64:
             raise TypeError(f"reduce_intraday_tensor feature {name!r} must have dtype float64, got {arr.dtype}")
         validated[name] = arr
-    s_idx, i_idx = np.nonzero(tensor_view.session_in_grid_mask)
+    grid_mask = tensor_view.session_in_grid_mask
+    if grid_mask.shape != expected_shape:
+        grid_mask = grid_mask.reshape(expected_shape)
+    s_idx, i_idx = np.nonzero(grid_mask)
     cols: dict[str, Any] = {
         "session_id": np.asarray(tensor_view.sessions, dtype=object)[s_idx],
         "instrument_id": np.asarray(tensor_view.instruments, dtype=object)[i_idx],
@@ -337,10 +371,29 @@ def _is_constant_valid(vals: np.ndarray, eff: np.ndarray) -> np.ndarray:
     return eff.any(axis=2) & np.isfinite(lo) & (lo == hi)
 
 
+def _compensated_sum_axis2(vals: np.ndarray, eff: np.ndarray) -> np.ndarray:
+    """Vectorized Kahan compensated FP64 sum along axis=2 (matches Pandas groupby.sum/mean)."""
+    total = np.zeros(vals.shape[:2], dtype=np.float64)
+    comp = np.zeros(vals.shape[:2], dtype=np.float64)
+    with np.errstate(invalid="ignore", over="ignore"):
+        for bar_idx in range(vals.shape[2]):
+            active = eff[:, :, bar_idx]
+            x = np.where(active, vals[:, :, bar_idx], 0.0)
+            y = x - comp
+            nxt = total + y
+            # Match Pandas kahan_sum: only update compensation on active finite additions so true
+            # +/-inf inputs keep comp=0 ([+inf, 1, 2] -> +inf) while finite overflow sets comp=+/-inf
+            # ([1e308, 1e308, -1e308, ...] -> NaN).
+            upd = active & np.isfinite(total) & np.isfinite(x)
+            comp = np.where(upd, (nxt - total) - y, comp)
+            total = np.where(active, nxt, total)
+    return total
+
+
 def masked_sum(values: np.ndarray, valid_mask: np.ndarray, *, min_count: int = 1) -> np.ndarray:
     vals, mask = _require_fp64_3d(values, valid_mask)
     eff = mask & ~np.isnan(vals)
-    total = np.where(eff, vals, 0.0).sum(axis=2, dtype=np.float64)
+    total = _compensated_sum_axis2(vals, eff)
     return np.where(eff.sum(axis=2, dtype=np.int64) >= min_count, total, np.nan).astype(np.float64, copy=False)
 
 
@@ -350,7 +403,10 @@ def masked_mean(values: np.ndarray, valid_mask: np.ndarray, *, min_count: int = 
     count = eff.sum(axis=2, dtype=np.int64)
     out = np.full(count.shape, np.nan, dtype=np.float64)
     ok = count >= min_count
-    out[ok] = np.where(eff, vals, 0.0).sum(axis=2, dtype=np.float64)[ok] / count[ok]
+    if ok.any():
+        total = _compensated_sum_axis2(vals, eff)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[ok] = total[ok] / count[ok]
     return out
 
 
@@ -360,17 +416,18 @@ def masked_std(values: np.ndarray, valid_mask: np.ndarray, *, ddof: int = 1, min
     eff = mask & ~np.isnan(vals)
     count = eff.sum(axis=2, dtype=np.int64)
     all_fin = (~eff | np.isfinite(vals)).all(axis=2)
-    diff = np.where(eff, vals - masked_mean(vals, eff, min_count=1)[..., None], 0.0)
-    scale = np.where(eff, np.abs(diff), 0.0).max(axis=2)
-    out = np.full(count.shape, np.nan, dtype=np.float64)
-    ok = (count >= req) & all_fin
-    const = ok & _is_constant_valid(vals, eff)
-    out[const] = 0.0
-    nz = ok & ~const & np.isfinite(scale) & (scale > 0.0)
-    if nz.any():
-        safe_s = np.where(nz, scale, 1.0)[..., None]
-        scaled = np.where(eff, diff / safe_s, 0.0)
-        out[nz] = scale[nz] * np.sqrt((scaled * scaled).sum(axis=2, dtype=np.float64)[nz] / (count[nz] - ddof))
+    with np.errstate(invalid="ignore", over="ignore"):
+        diff = np.where(eff, vals - masked_mean(vals, eff, min_count=1)[..., None], 0.0)
+        scale = np.where(eff, np.abs(diff), 0.0).max(axis=2)
+        out = np.full(count.shape, np.nan, dtype=np.float64)
+        ok = (count >= req) & all_fin
+        const = ok & _is_constant_valid(vals, eff)
+        out[const] = 0.0
+        nz = ok & ~const & np.isfinite(scale) & (scale > 0.0)
+        if nz.any():
+            safe_s = np.where(nz, scale, 1.0)[..., None]
+            scaled = np.where(eff, diff / safe_s, 0.0)
+            out[nz] = scale[nz] * np.sqrt((scaled * scaled).sum(axis=2, dtype=np.float64)[nz] / (count[nz] - ddof))
     return out
 
 
@@ -395,22 +452,23 @@ def masked_corr(x: np.ndarray, y: np.ndarray, valid_mask: np.ndarray, *, min_per
     eff = mask & ~np.isnan(xv) & ~np.isnan(yv)
     count = eff.sum(axis=2, dtype=np.int64)
     all_fin = (~eff | (np.isfinite(xv) & np.isfinite(yv))).all(axis=2)
-    dx = np.where(eff, xv - masked_mean(xv, eff, min_count=1)[..., None], 0.0)
-    dy = np.where(eff, yv - masked_mean(yv, eff, min_count=1)[..., None], 0.0)
-    sx = np.where(eff, np.abs(dx), 0.0).max(axis=2)
-    sy = np.where(eff, np.abs(dy), 0.0).max(axis=2)
-    valid_pair = (
-        (count >= max(2, int(min_periods))) & all_fin
-        & np.isfinite(sx) & np.isfinite(sy) & (sx > 0.0) & (sy > 0.0)
-        & ~(_is_constant_valid(xv, eff) | _is_constant_valid(yv, eff))
-    )
-    out = np.full(count.shape, np.nan, dtype=np.float64)
-    if valid_pair.any():
-        ux = np.where(eff, dx / np.where(valid_pair, sx, 1.0)[..., None], 0.0)
-        uy = np.where(eff, dy / np.where(valid_pair, sy, 1.0)[..., None], 0.0)
-        denom = np.sqrt((ux * ux).sum(axis=2, dtype=np.float64)) * np.sqrt((uy * uy).sum(axis=2, dtype=np.float64))
-        ok = valid_pair & (denom > 0.0)
-        out[ok] = np.clip((ux * uy).sum(axis=2, dtype=np.float64)[ok] / denom[ok], -1.0, 1.0)
+    with np.errstate(invalid="ignore", over="ignore"):
+        dx = np.where(eff, xv - masked_mean(xv, eff, min_count=1)[..., None], 0.0)
+        dy = np.where(eff, yv - masked_mean(yv, eff, min_count=1)[..., None], 0.0)
+        sx = np.where(eff, np.abs(dx), 0.0).max(axis=2)
+        sy = np.where(eff, np.abs(dy), 0.0).max(axis=2)
+        valid_pair = (
+            (count >= max(2, int(min_periods))) & all_fin
+            & np.isfinite(sx) & np.isfinite(sy) & (sx > 0.0) & (sy > 0.0)
+            & ~(_is_constant_valid(xv, eff) | _is_constant_valid(yv, eff))
+        )
+        out = np.full(count.shape, np.nan, dtype=np.float64)
+        if valid_pair.any():
+            ux = np.where(eff, dx / np.where(valid_pair, sx, 1.0)[..., None], 0.0)
+            uy = np.where(eff, dy / np.where(valid_pair, sy, 1.0)[..., None], 0.0)
+            denom = np.sqrt((ux * ux).sum(axis=2, dtype=np.float64)) * np.sqrt((uy * uy).sum(axis=2, dtype=np.float64))
+            ok = valid_pair & (denom > 0.0)
+            out[ok] = np.clip((ux * uy).sum(axis=2, dtype=np.float64)[ok] / denom[ok], -1.0, 1.0)
     return out
 
 

@@ -2942,19 +2942,24 @@ def assert_existing_probe_parity(reference, candidate) -> None:
         assert candidate[probe] == reference[probe]
 
 
-@pytest.fixture(scope="module")
-def _nere3705_dyn_pool_18d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
-    """18-session cn_equity_bars DB with split factor jump, halt gap, and dynamic pool reentry."""
+def _build_nere3705_dyn_pool_db(
+    db_path: Path,
+    *,
+    db_id: str,
+    n_sessions: int,
+    split_idx: int,
+    halt_indices: tuple[int, ...],
+) -> tuple[Path, list[str]]:
+    """Build synthetic cn_equity_bars DB with split factor jump, halt gap, and dynamic pool reentry."""
     from datetime import date, datetime, timedelta, timezone
     from utils.data_revision import advance_revision
     from utils.market_db.storage import embed_market_db_profile
     from fixtures.native_cn_equity_mini import make_cn_equity_bars_profile
 
-    db_path = tmp_path_factory.mktemp("nere3705_dyn18") / "dyn18.duckdb"
     days: list[date] = []
     cal_rows: list[tuple[date, bool]] = []
     cur = date(2026, 1, 5)
-    while len(days) < 18:
+    while len(days) < n_sessions:
         is_open = cur.weekday() < 5
         cal_rows.append((cur, is_open))
         if is_open:
@@ -2977,8 +2982,8 @@ def _nere3705_dyn_pool_18d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple
             base = 10.0 + 3.0 * idx_i
             for t, d in enumerate(days):
                 ts = datetime(d.year, d.month, d.day, 7, 0, tzinfo=timezone.utc)
-                factor_val = 1.0 if t < 9 else (2.0 if idx_i % 2 == 0 else 1.5)
-                halted = inst == "000002.XSHE" and t in (6, 7)
+                factor_val = 1.0 if t < split_idx else (2.0 if idx_i % 2 == 0 else 1.5)
+                halted = inst == "000002.XSHE" and t in halt_indices
                 px = (base + 0.35 * t + 0.2 * ((t + idx_i) % 3)) / factor_val
                 adj_rows.append((inst, d, factor_val, days[-1]))
                 halt_rows.append((inst, d, px * 0.99, px * 1.1, px * 0.9, halted))
@@ -2992,7 +2997,7 @@ def _nere3705_dyn_pool_18d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple
     embed_market_db_profile(
         db_path,
         make_cn_equity_bars_profile(
-            db_id="nere3705_dyn18",
+            db_id=db_id,
             coverage_start=days[0].isoformat(),
             coverage_end=days[-1].isoformat(),
         ),
@@ -3000,8 +3005,32 @@ def _nere3705_dyn_pool_18d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple
     return db_path, [d.isoformat() for d in days]
 
 
+@pytest.fixture(scope="module")
+def _nere3705_dyn_pool_fast_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
+    """10-session cn_equity_bars DB for fast (<2s) default-suite A-1/I1/I4/I7 checks."""
+    return _build_nere3705_dyn_pool_db(
+        tmp_path_factory.mktemp("nere3705_dyn10") / "dyn10.duckdb",
+        db_id="nere3705_dyn10",
+        n_sessions=10,
+        split_idx=5,
+        halt_indices=(3,),
+    )
+
+
+@pytest.fixture(scope="module")
+def _nere3705_dyn_pool_18d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
+    """Original 18-session cn_equity_bars DB (16+ sessions, NERE-3705 S1-2 slow acceptance suite)."""
+    return _build_nere3705_dyn_pool_db(
+        tmp_path_factory.mktemp("nere3705_dyn18") / "dyn18.duckdb",
+        db_id="nere3705_dyn18",
+        n_sessions=18,
+        split_idx=9,
+        halt_indices=(6, 7),
+    )
+
+
 def test_nere3705_s1_1_batch_shared_causal_gate_isolation_and_hits(
-    _nere3705_dyn_pool_18d_db: tuple[Path, list[str]],
+    _nere3705_dyn_pool_fast_db: tuple[Path, list[str]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """NERE-3705 S1-1 (I1): BatchSharedCausalGateContext shares read-only loads, blocks in-place writes, and isolates mutable objects/attrs."""
@@ -3011,7 +3040,7 @@ def test_nere3705_s1_1_batch_shared_causal_gate_isolation_and_hits(
     )
     from slots.cn_equity_bars import build_cn_equity_bars
 
-    db_path, days = _nere3705_dyn_pool_18d_db
+    db_path, days = _nere3705_dyn_pool_fast_db
     insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
 
     class _CleanRetFactor(FactorBase):
@@ -3096,19 +3125,9 @@ def test_nere3705_s1_1_batch_shared_causal_gate_isolation_and_hits(
         assert res_b.effective_pit_comparisons == ref_b.effective_pit_comparisons
 
 
-@pytest.fixture(scope="module")
-def _nere3705_s1_2_clean_refs(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]]):
-    """Module-scoped solo reference gate results for S1-2 clean dynamic-pool factors."""
+def _build_nere3705_s1_2_clean_refs(db_path: Path, days: list[str], pools: dict[str, list[str]]):
     from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
     from slots.cn_equity_bars import build_cn_equity_bars
-
-    db_path, days = _nere3705_dyn_pool_18d_db
-    pools = {
-        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
-        days[5]: ["000001.XSHE", "600000.XSHG"],
-        days[10]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
-        days[14]: ["000001.XSHE", "000002.XSHE", "600036.XSHG"],
-    }
 
     class _CleanDynFactor(FactorBase):
         DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
@@ -3139,21 +3158,14 @@ def _nere3705_s1_2_clean_refs(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]])
     return _CleanDynFactor, pools, gate_kw, refs
 
 
-@pytest.mark.parametrize("suite", ["clean_batch_parity", "clean_shard_parity", "cheat_detection"])
-def test_nere3705_s1_2_a1_probe_parity_and_cheat_detection(
-    _nere3705_dyn_pool_18d_db: tuple[Path, list[str]],
-    _nere3705_s1_2_clean_refs,
-    suite: str,
-) -> None:
-    """NERE-3705 S1-2 / Hard Gate A-1 (I1/I4): assert_existing_probe_parity holds across reference, batch shared, and sharded paths, with zero cheat misses."""
+def _run_nere3705_s1_2_a1_suite(db_path: Path, days: list[str], clean_refs_bundle, suite: str) -> None:
     from backtest_and_analysis.evaluation.causal_gate import (
         batch_verify_factor_causality,
         verify_factor_causality,
     )
     from slots.cn_equity_bars import build_cn_equity_bars
 
-    db_path, days = _nere3705_dyn_pool_18d_db
-    clean_cls, pools, gate_kw, clean_refs = _nere3705_s1_2_clean_refs
+    clean_cls, pools, gate_kw, clean_refs = clean_refs_bundle
 
     class _LookaheadCheatFactor(FactorBase):
         DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
@@ -3210,6 +3222,56 @@ def test_nere3705_s1_2_a1_probe_parity_and_cheat_detection(
             assert (shd_r.ok, shd_r.causal_passed, shd_r.failure_reason) == (False, False, ref_r.failure_reason)
 
 
+@pytest.fixture(scope="module")
+def _nere3705_s1_2_clean_refs(_nere3705_dyn_pool_fast_db: tuple[Path, list[str]]):
+    """Module-scoped solo reference gate results for fast default-suite S1-2 checks (<2s)."""
+    db_path, days = _nere3705_dyn_pool_fast_db
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[3]: ["000001.XSHE", "600000.XSHG"],
+        days[6]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[8]: ["000001.XSHE", "000002.XSHE", "600036.XSHG"],
+    }
+    return _build_nere3705_s1_2_clean_refs(db_path, days, pools)
+
+
+@pytest.fixture(scope="module")
+def _nere3705_s1_2_clean_refs_18d(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]]):
+    """Module-scoped solo reference gate results for original 18-session NERE-3705 S1-2 slow suite."""
+    db_path, days = _nere3705_dyn_pool_18d_db
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[5]: ["000001.XSHE", "600000.XSHG"],
+        days[10]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[14]: ["000001.XSHE", "000002.XSHE", "600036.XSHG"],
+    }
+    return _build_nere3705_s1_2_clean_refs(db_path, days, pools)
+
+
+@pytest.mark.parametrize("suite", ["clean_batch_parity", "clean_shard_parity", "cheat_detection"])
+def test_nere3705_s1_2_a1_probe_parity_and_cheat_detection(
+    _nere3705_dyn_pool_fast_db: tuple[Path, list[str]],
+    _nere3705_s1_2_clean_refs,
+    suite: str,
+) -> None:
+    """NERE-3705 S1-2 / Hard Gate A-1 (I1/I4): fast default-suite probe parity and cheat detection (<2s)."""
+    db_path, days = _nere3705_dyn_pool_fast_db
+    _run_nere3705_s1_2_a1_suite(db_path, days, _nere3705_s1_2_clean_refs, suite)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("suite", ["clean_batch_parity", "clean_shard_parity", "cheat_detection"])
+def test_nere3705_s1_2_a1_probe_parity_and_cheat_detection_18d_slow(
+    _nere3705_dyn_pool_18d_db: tuple[Path, list[str]],
+    _nere3705_s1_2_clean_refs_18d,
+    suite: str,
+) -> None:
+    """NERE-3705 S1-2 / Hard Gate A-1 (slow, 16+ sessions): full 18-session probe parity and cheat rejection."""
+    db_path, days = _nere3705_dyn_pool_18d_db
+    assert len(days) >= 16
+    _run_nere3705_s1_2_a1_suite(db_path, days, _nere3705_s1_2_clean_refs_18d, suite)
+
+
 def assert_cold_gate_scale_parity(ref_frame: pd.DataFrame, scaled_frame: pd.DataFrame, ref_gate, scaled_gate) -> None:
     """NERE-3705 R2 P1-3: assert cross-scale finite values, NaN mask, and cold causal gate outcome parity."""
     cols = ["timestamp_utc", "instrument_id"]
@@ -3225,12 +3287,12 @@ def assert_cold_gate_scale_parity(ref_frame: pd.DataFrame, scaled_frame: pd.Data
 
 
 @pytest.fixture(scope="module")
-def _nere3705_s1_5_unscaled_ref(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]]):
+def _nere3705_s1_5_unscaled_ref(_nere3705_dyn_pool_fast_db: tuple[Path, list[str]]):
     """Module-scoped unscaled batch cold-gate baseline for P1-3 cross-scale numeric parity."""
     from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
     from slots.cn_equity_bars import build_cn_equity_bars
 
-    src_db, days = _nere3705_dyn_pool_18d_db
+    src_db, days = _nere3705_dyn_pool_fast_db
     insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
 
     class _DimlessFactor(FactorBase):
@@ -3268,7 +3330,7 @@ def _nere3705_s1_5_unscaled_ref(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]
 
 @pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
 def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
-    _nere3705_dyn_pool_18d_db: tuple[Path, list[str]],
+    _nere3705_dyn_pool_fast_db: tuple[Path, list[str]],
     _nere3705_s1_5_unscaled_ref,
     tmp_path: Path,
     scale_k: float,
@@ -3278,7 +3340,7 @@ def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
     from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
     from slots.cn_equity_bars import build_cn_equity_bars
 
-    src_db, days = _nere3705_dyn_pool_18d_db
+    src_db, days = _nere3705_dyn_pool_fast_db
     dim_cls, nom_cls, insts, gate_kw, ref_dim_frame, ref_dim_gate, ref_nom_gate = _nere3705_s1_5_unscaled_ref
 
     scaled_db = tmp_path / f"i7_gate_{scale_k}.duckdb"
@@ -3385,11 +3447,11 @@ def test_nere3717_rebalance_tail_compares_same_decision(variant: str) -> None:
 
 
 @pytest.fixture(scope="module")
-def _nere3726_f2_4_slot_1d(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]]):
+def _nere3726_f2_4_slot_1d(_nere3705_dyn_pool_fast_db: tuple[Path, list[str]]):
     """Module-scoped read-only 1d cn_equity_bars Slot to keep F2-4 call duration well under 2s."""
     from slots.cn_equity_bars import build_cn_equity_bars
 
-    db_path, days = _nere3705_dyn_pool_18d_db
+    db_path, days = _nere3705_dyn_pool_fast_db
     conn = duckdb.connect(str(db_path), read_only=True)
     try:
         yield build_cn_equity_bars(conn, frequency="1d"), days

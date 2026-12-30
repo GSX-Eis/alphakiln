@@ -150,6 +150,7 @@ def reduce_stage1_bar_grid(
     prepare_slice: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
     read_only: bool = False,
     cached_tensor_base: _CachedTensorBase | None = None,
+    allow_tensor: bool = True,
 ) -> pd.DataFrame:
     if bar_grid.empty:
         return daily_keys_from_bar_grid(bar_grid)
@@ -172,7 +173,7 @@ def reduce_stage1_bar_grid(
         and len(bar_grid) > 1
         and not bar_grid["session_id"].eq(bar_grid["session_id"].iloc[0]).all()
     )
-    if prepare_slice is None and not keep_per_session_ref and factor_supports_tensor_stage1(factor):
+    if allow_tensor and prepare_slice is None and not keep_per_session_ref and factor_supports_tensor_stage1(factor):
         tv = (
             cached_tensor_base.for_factor(pool_mask=(pm if mask_in else None), attrs=saved_attrs)
             if cached_tensor_base is not None

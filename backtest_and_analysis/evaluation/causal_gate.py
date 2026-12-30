@@ -4597,14 +4597,20 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
     checks = ["stage1_single_day_isolation", "random_time_truncation"]
     cur_tensor_scope: tuple[BatchSharedCausalGateContext, str, pd.DataFrame] | None = None
 
-    def _run_s1(win_in: pd.DataFrame, per_session: bool = True) -> pd.DataFrame:
+    def _run_s1(win_in: pd.DataFrame, per_session: bool = True, *, allow_tensor: bool = True) -> pd.DataFrame:
+        supports_tensor = tensor_stage1.factor_supports_tensor_stage1(factor)
+        if not allow_tensor and supports_tensor:
+            return intraday_streaming.reduce_stage1_bar_grid(
+                factor, win_in, pool_mask_fn=pfn, per_session=per_session, allow_tensor=False,
+            )
         cached_base = None
         if (
-            not per_session
+            allow_tensor
+            and not per_session
             and cur_tensor_scope is not None
             and win_in is cur_tensor_scope[2]
             and not win_in.empty
-            and tensor_stage1.factor_supports_tensor_stage1(factor)
+            and supports_tensor
         ):
             t_ctx, t_bl_key, _ = cur_tensor_scope
             t_fields = tensor_stage1.resolve_stage1_tensor_fields(factor)
@@ -4788,12 +4794,13 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
         if need_split_iso: checked_split_iso = True
         if need_pool_iso: checked_pool_iso = True
 
-        # CB-4: always build daily_parts via hoisted per_session=True (structurally matching production).
-        ref_red = _run_s1(c_in, True)
+        # CB-4 / CB-1: always build reference daily_parts via Pandas per_session=True (allow_tensor=False)
+        # so single-session chunks and tail chunks strictly cross-check reduce_intraday_tensor vs reduce_intraday_session.
+        ref_red = _run_s1(c_in, True, allow_tensor=False)
         f_cols = [c for c in ref_red.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
         c_red: pd.DataFrame | None = None
         if run_iso:
-            c_red = _run_s1(c_in, False)
+            c_red = _run_s1(c_in, False, allow_tensor=True)
             c_f_cols = [c for c in c_red.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
             if f_cols or c_f_cols:
                 if set(f_cols) != set(c_f_cols):
@@ -4970,7 +4977,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                     _bind_bar_context(factor, s_adj_bars, si, sc)
                 else:
                     si = _prepare_bar_window_input(factor, sb, sr, sc, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=s_cc)
-                s_red_bf = _run_s1(si, True)
+                s_red_bf = _run_s1(si, True, allow_tensor=False)
                 bf_cols = [c for c in s_red_bf.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
                 if bf_cols:
                     bf_prio = 2 if s in split_set else (1 if s in pool_change_set else 0)
