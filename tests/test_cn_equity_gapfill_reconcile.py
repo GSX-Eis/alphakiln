@@ -2586,3 +2586,136 @@ def test_nere3742_r4_option_projected_bool_still_rejected(case: str) -> None:
         with pytest.raises(ValueError, match="Boolean dtype not allowed in numeric column: 'exercise_price'"):
             rec.reconcile_table(t_conn, l_conn, spec)
 
+
+# ---- 13. NERE-3755 Gate 2 fixes: CB2 money-flow asymmetric target-NULL & CB8 full-table dividend_i1 ----
+
+
+@pytest.mark.parametrize(
+    ("scenario", "target_col_vals", "legacy_col_vals", "expect_pass", "expect_ratio", "expect_compared", "exp_l_nn_t_null", "exp_l_null_t_nn"),
+    [
+        ("half_legacy_non_null_target_null", [10.0, None], [10.0, 10.0], False, 0.5, 2, 1, 0),
+        ("all_legacy_non_null_target_null", [None, None], [10.0, 20.0], False, 0.0, 2, 2, 0),
+        ("half_legacy_null_target_non_null", [10.0, 20.0], [10.0, None], True, 1.0, 1, 0, 1),
+        ("all_legacy_null_target_non_null", [10.0, 20.0], [None, None], True, 1.0, 0, 0, 2),
+        ("both_null_neutral", [10.0, None], [10.0, None], True, 1.0, 1, 0, 0),
+    ],
+    ids=[
+        "half_legacy_non_null_target_null",
+        "all_legacy_non_null_target_null",
+        "half_legacy_null_target_non_null",
+        "all_legacy_null_target_non_null",
+        "both_null_neutral",
+    ],
+)
+def test_nere3755_cb2_money_flow_asymmetric_target_null_penalty(
+    scenario: str,
+    target_col_vals: list[float | None],
+    legacy_col_vals: list[float | None],
+    expect_pass: bool,
+    expect_ratio: float,
+    expect_compared: int,
+    exp_l_nn_t_null: int,
+    exp_l_null_t_nn: int,
+) -> None:
+    """NERE-3755 CB2: money_flow penalizes legacy!=NULL & target==NULL, allows legacy==NULL & target!=NULL with diagnostic counts."""
+    spec = rec.select_specs(["flow.equity_money_flow_1d"])[0]
+    assert spec.strict_null_parity is False
+    assert spec.penalize_target_null_when_legacy_non_null is True
+    other_cols = [c for c in spec.value_columns if c != "net_amount_main"]
+    other_expr = ", ".join(f"10.0::DOUBLE AS {c}" for c in other_cols)
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE SCHEMA flow")
+        t_conn.execute(
+            "CREATE TABLE flow.equity_money_flow_1d (instrument_id VARCHAR, trade_date DATE, net_amount_main DOUBLE, "
+            + ", ".join(f"{c} DOUBLE" for c in other_cols)
+            + ")"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.money_flow_daily (stock_code VARCHAR, date DATE, net_amount_main DOUBLE, "
+            + ", ".join(f"{c} DOUBLE" for c in other_cols)
+            + ")"
+        )
+        for idx, (tv, lv) in enumerate(zip(target_col_vals, legacy_col_vals, strict=True)):
+            code = f"{idx:06d}.XSHE"
+            t_conn.execute(
+                f"INSERT INTO flow.equity_money_flow_1d SELECT ?, DATE '2025-01-02', ?::DOUBLE, {other_expr}",
+                [code, tv],
+            )
+            l_conn.execute(
+                f"INSERT INTO main.money_flow_daily SELECT ?, DATE '2025-01-02', ?::DOUBLE, {other_expr}",
+                [code, lv],
+            )
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is expect_pass, (scenario, report.reasons)
+    m = report.value_metrics["net_amount_main"]
+    assert m["within_tol_ratio"] == pytest.approx(expect_ratio)
+    assert m["compared"] == expect_compared
+    assert m["legacy_non_null_target_null_count"] == exp_l_nn_t_null
+    assert m["legacy_null_target_non_null_count"] == exp_l_null_t_nn
+    if not expect_pass:
+        assert "value_drift:net_amount_main" in report.reasons
+    else:
+        assert report.reasons == []
+
+
+def test_nere3755_cb2_macro_retains_symmetric_strict_null_parity() -> None:
+    """NERE-3755 CB2: alt.macro_indicator_events keeps symmetric strict_null_parity=True."""
+    macro_spec = rec.select_specs(["alt.macro_indicator_events"])[0]
+    assert macro_spec.strict_null_parity is True
+    assert macro_spec.penalize_target_null_when_legacy_non_null is False
+
+
+@pytest.mark.parametrize(
+    ("stage", "pub_date", "leak_col", "leak_val", "expect_pass", "expect_reason"),
+    [
+        ("board_plan", "2010-03-01", "ex_dividend_date", "2010-06-01", False, "dividend_board_plan_future_field_leak"),
+        ("shareholders_plan", "2026-10-15", "registration_date", "2026-11-01", False, "dividend_shareholders_plan_future_field_leak"),
+        ("cancel", "2008-05-10", "bonus_amount_rmb", 50.0, False, "dividend_cancel_execution_field_leak"),
+        ("board_plan", "2010-03-01", "ex_dividend_date", None, True, None),
+    ],
+    ids=["pre_2016_board_plan_leak", "post_2026_shareholders_leak", "pre_2016_cancel_leak", "pre_2016_board_plan_clean"],
+)
+def test_nere3755_cb8_dividend_i1_scans_full_target_table_outside_overlap_window(
+    stage: str,
+    pub_date: str,
+    leak_col: str,
+    leak_val: Any,
+    expect_pass: bool,
+    expect_reason: str | None,
+) -> None:
+    """NERE-3755 CB8: dividend_i1 scans all corp.corporate_dividend_events rows, including pre-2016 and post-2026."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_dividend_events("
+            "instrument_id VARCHAR, source_record_id BIGINT, report_date DATE, lifecycle_stage VARCHAR, pub_date DATE, "
+            "cash_dividend_per_10 DOUBLE, bonus_share_per_10 DOUBLE, transfer_share_per_10 DOUBLE, "
+            "ex_dividend_date DATE, registration_date DATE, bonus_amount_rmb DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO corp.corporate_dividend_events(instrument_id, source_record_id, report_date, lifecycle_stage, pub_date, "
+            "cash_dividend_per_10, bonus_share_per_10, transfer_share_per_10, ex_dividend_date) VALUES "
+            "('000001.XSHE', 1, '2024-12-31', 'implementation', '2025-06-01', 1.0, 0.0, 0.0, '2025-06-10')"
+        )
+        t_conn.execute(
+            f"INSERT INTO corp.corporate_dividend_events(instrument_id, source_record_id, report_date, lifecycle_stage, pub_date, {leak_col}) "
+            "VALUES ('000001.XSHE', 2, '2009-12-31', ?, ?, ?)",
+            [stage, pub_date, leak_val],
+        )
+        l_conn.execute(
+            "CREATE TABLE main.dividend_plan_lifecycle_events("
+            "stock_code VARCHAR, source_id BIGINT, report_date DATE, implementation_pub_date DATE, "
+            "bonus_ratio_rmb DOUBLE, dividend_ratio DOUBLE, transfer_ratio DOUBLE, ex_dividend_date DATE)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.dividend_plan_lifecycle_events VALUES "
+            "('000001.XSHE', 1, '2024-12-31', '2025-06-01', 1.0, 0.0, 0.0, '2025-06-10')"
+        )
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_dividend_events"])[0])
+    assert report.passed is expect_pass
+    if expect_reason is None:
+        assert report.reasons == []
+        assert report.special_metrics[f"{stage}_future_leaks"] == 0
+    else:
+        assert expect_reason in report.reasons
+        assert report.special_metrics[f"{stage}_future_leaks"] == 1
+

@@ -214,7 +214,7 @@ def test_ce2_i2_calendar_extraction_and_lossless_upgrade(tmp_path: Path) -> None
         conn.execute("INSERT INTO main.ref_trading_calendar SELECT * FROM _legacy")
         conn.unregister("_legacy")
 
-        rep = upgrade_trading_calendar(conn, chunk_in)
+        rep = upgrade_trading_calendar(conn, chunk_in, expected_start_date=date(2025, 12, 29))
         assert (rep.inserted_rows, rep.total_rows, rep.loaded_chunks) == (21 - 12, 21, 1)
         assert [r[0] for r in conn.execute("DESCRIBE main.ref_trading_calendar").fetchall()] == list(TIER1_COLUMNS["ref_trading_calendar"])
 

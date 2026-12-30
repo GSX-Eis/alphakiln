@@ -117,6 +117,38 @@ TIER1_TABLE_SPECS: tuple[DatasetTableSpec, ...] = (
         ("instrument_id", "trade_date"), ("trade_date", "instrument_id"), not_null_columns=("sw_version", "source", "data_version")),
 )
 _REGISTRY: dict[str, DatasetTableSpec] = {spec.dataset: spec for spec in TIER1_TABLE_SPECS}
+_BUILTIN_SPECS_CACHE: tuple[DatasetTableSpec, ...] | None = None
+
+
+def _load_builtin_specs() -> tuple[DatasetTableSpec, ...]:
+    global _BUILTIN_SPECS_CACHE
+    if _BUILTIN_SPECS_CACHE is None:
+        from data_pipeline.extractors.jq_gapfill_factors import FACTOR_DATA_TABLE_SPEC
+        from data_pipeline.extractors.jq_gapfill_tier2 import TIER2_TABLE_SPECS
+        from data_pipeline.extractors.jq_gapfill_tier3_corp import TIER3_CORP_TABLE_SPECS
+        from data_pipeline.extractors.jq_gapfill_tier3_holders import TIER3_HOLDERS_TABLE_SPECS
+        from data_pipeline.extractors.jq_gapfill_tier4 import TIER4_TABLE_SPECS
+        from data_pipeline.extractors.jq_gapfill_tier4_macro import TIER4_MACRO_TABLE_SPEC
+
+        extras = (
+            *TIER2_TABLE_SPECS,
+            *TIER3_CORP_TABLE_SPECS,
+            *TIER3_HOLDERS_TABLE_SPECS,
+            *TIER4_TABLE_SPECS,
+            *(spec for spec in (TIER4_MACRO_TABLE_SPEC, FACTOR_DATA_TABLE_SPEC) if spec is not None),
+        )
+        _BUILTIN_SPECS_CACHE = (*TIER1_TABLE_SPECS, *extras)
+    return _BUILTIN_SPECS_CACHE
+
+
+def ensure_all_table_specs_registered() -> dict[str, DatasetTableSpec]:
+    """Idempotently load and register all built-in Tier 1-5 gapfill table specs."""
+    existing_qualified = {spec.qualified_name for spec in _REGISTRY.values()}
+    for spec in _load_builtin_specs():
+        if spec.dataset not in _REGISTRY and spec.qualified_name not in existing_qualified:
+            register_table_spec(spec)
+            existing_qualified.add(spec.qualified_name)
+    return dict(_REGISTRY)
 
 
 def register_table_spec(spec: DatasetTableSpec, *, overwrite: bool = False) -> DatasetTableSpec:
@@ -134,6 +166,16 @@ def register_table_spec(spec: DatasetTableSpec, *, overwrite: bool = False) -> D
     return spec
 
 
+def _lookup_registered_spec(key: str, qualified: str) -> DatasetTableSpec | None:
+    if key in _REGISTRY:
+        assert_writable_target(_REGISTRY[key].schema, _REGISTRY[key].table)
+        return _REGISTRY[key]
+    for spec in _REGISTRY.values():
+        if spec.qualified_name == qualified:
+            return spec
+    return None
+
+
 def get_table_spec(dataset_or_table: str) -> DatasetTableSpec:
     """Resolve a registered spec by dataset key or ``schema.table``; fail closed on core tables."""
     if not isinstance(dataset_or_table, str) or not dataset_or_table.strip():
@@ -143,12 +185,14 @@ def get_table_spec(dataset_or_table: str) -> DatasetTableSpec:
         assert_writable_target(_REGISTRY[key].schema, _REGISTRY[key].table)
         return _REGISTRY[key]
     qualified = ".".join(assert_not_protected_target(key))
-    for spec in _REGISTRY.values():
-        if spec.qualified_name == qualified:
-            return spec
+    if (spec := _lookup_registered_spec(key, qualified)) is not None:
+        return spec
+    ensure_all_table_specs_registered()
+    if (spec := _lookup_registered_spec(key, qualified)) is not None:
+        return spec
     raise KeyError(f"Unregistered gapfill dataset/table: {dataset_or_table!r}")
 
 
 def list_table_specs() -> dict[str, DatasetTableSpec]:
     """Return a shallow snapshot of all registered gapfill table specs."""
-    return dict(_REGISTRY)
+    return ensure_all_table_specs_registered()
