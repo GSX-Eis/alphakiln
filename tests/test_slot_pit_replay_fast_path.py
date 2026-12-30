@@ -4138,3 +4138,64 @@ def test_nere3726_f2_3_lockstep_tensor_base_sharing_clear_and_malicious_rejectio
     for got, ref in ((bat.results[0], solo_a), (bat.results[1], solo_b)):
         assert got.semantic_summary() == ref.semantic_summary()
         assert_existing_probe_parity(ref.probe_comparisons, got.probe_comparisons)
+
+
+@pytest.mark.parametrize("caller", ["causal_gate", "batch_shared_bar_context"])
+def test_nere3745_cached_tensor_base_omitted_when_none(
+    _cn_eq_batch_shared_slot_5m,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+) -> None:
+    """NERE-3745 T2F-3: omit cached_tensor_base kwarg when cached_base is None; forward it when non-None."""
+    from types import SimpleNamespace
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.factor_core import batch_shared_bar_context as bsbc
+    from utils.factor_core import intraday_streaming
+
+    if caller == "causal_gate":
+        slot, days = _cn_eq_batch_shared_slot_5m
+        orig_reduce = intraday_streaming.reduce_stage1_bar_grid
+        calls = 0
+
+        def _legacy_reduce(factor, bar_grid, *, pool_mask_fn=None, per_session=True):
+            nonlocal calls
+            calls += 1
+            return orig_reduce(factor, bar_grid, pool_mask_fn=pool_mask_fn, per_session=per_session)
+
+        monkeypatch.setattr(intraday_streaming, "reduce_stage1_bar_grid", _legacy_reduce)
+        fac = _SharedTwoStage5MinFactor(
+            None, "legacy_sig_probe", days[0], days[3],
+            stock_pool=["000001.XSHE", "000002.XSHE"], slot=slot,
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+            chunk_sessions=2, window_days=1,
+        )
+        verdict = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
+        assert verdict.ok is True and verdict.causal_passed is True
+        assert calls >= 2
+        return
+
+    grid = _make_synthetic_5min_grid(["2026-01-05"], ["A.XSHG"])
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _strict_no_kwarg(factor, bar_grid, *, pool_mask_fn=None, per_session=True, read_only=False):
+        seen_kwargs.append({"per_session": per_session, "read_only": read_only})
+        return pd.DataFrame()
+
+    stub_none = SimpleNamespace(reduce_stage1_bar_grid=_strict_no_kwarg)
+
+    class _TensorStub:
+        STAGE1_TENSOR_FIELDS = ("close",)
+        def reduce_intraday_tensor(self, view): return {}
+
+    monkeypatch.setattr(bsbc, "_build_tensor_base", lambda *a, **kw: None)
+    bsbc._reduce_frozen_chunk(_TensorStub(), grid, None, stub_none, chunk_tensors={}, cache_key="k_none")
+    assert len(seen_kwargs) == 1
+
+    sentinel = object()
+    got_cached: list[Any] = []
+    stub_hit = SimpleNamespace(
+        reduce_stage1_bar_grid=lambda factor, bar_grid, **kw: (got_cached.append(kw.get("cached_tensor_base")), pd.DataFrame())[1],
+    )
+    monkeypatch.setattr(bsbc, "_build_tensor_base", lambda *a, **kw: sentinel)
+    bsbc._reduce_frozen_chunk(_TensorStub(), grid, None, stub_hit, chunk_tensors={}, cache_key="k_hit")
+    assert got_cached == [sentinel]

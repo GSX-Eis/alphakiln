@@ -15,7 +15,6 @@ from utils.time_axis import Frequency
 from . import ledger, writer
 from .identity import _validate_identity_record
 from .schema import LEAF_ARROW_SCHEMA, TABLE_COLUMNS, VALID_VIEWS, FactorWriteReceipt, _canonical_json, _require_nonempty_str, validate_factor_id, validate_sha256_hex
-from .store import MarketFactorValueStore
 from .validation import _prepare_batch, _validate_text_series
 
 ATTEMPT_MANIFEST_SCHEMA_VERSION = "market_factor_attempt.v1"
@@ -130,25 +129,16 @@ def write_isolated_attempt(
     return AttemptArtifact(safe_run, seq, safe_worker, attempt_id, attempt_dir, manifest_path, data_path, fid, fhash, int(len(frame)), year_months, data_sha256)
 
 
-class _AttemptStagingStore(MarketFactorValueStore):
-    def __init__(self, live_store: MarketFactorValueStore, attempts_root: Path, meta: tuple[str, int, str, str | None]) -> None:
-        super().__init__(live_store.root, write_owner=live_store.write_owner)
-        self._live_store, self._attempts_root, self._meta = live_store, attempts_root, meta
-        self.artifact: AttemptArtifact | None = None; self.captured_calendar: Any = None
-    def _load_committed_state(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]: return self._live_store._load_committed_state()
-    def append_factor_values(self, df: pd.DataFrame, *, identity_record: Mapping[str, Any] | None = None, calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None, strict_source_build_id: bool = False, write_owner: str | None = None, revision_id: str | None = None) -> FactorWriteReceipt:
-        run_id, seq, worker_id, default_rev = self._meta; self.captured_calendar = calendar
-        art = write_isolated_attempt(self._attempts_root, run_id=run_id, attempt_seq=seq, worker_id=worker_id, df=df, identity_record=identity_record, calendar=calendar, strict_source_build_id=strict_source_build_id, revision_id=(revision_id if revision_id is not None else default_rev))
-        self.artifact = art
-        return FactorWriteReceipt(str(df["batch_id"].iloc[0]), art.factor_id, art.factor_identity_hash, str(df["frequency"].iloc[0]), str(df["session_view"].iloc[0]), art.row_count, 0, (), dt.datetime.now(dt.timezone.utc).isoformat())
+_REQUIRED_STORE_ATTRS = ("root", "parquet_root", "identities_path", "batches_path", "attempts_root", "write_owner")
+_REQUIRED_STORE_METHODS = ("_write_lock", "_load_committed_state", "append_factor_values", "verify_store")
 
 
-def stage_factor_values_attempt(factor: Any, live_store: MarketFactorValueStore, *, attempts_root: str | Path, run_id: str, attempt_seq: int, worker_id: str, revision_id: str | None = None, **save_kwargs: Any) -> tuple[AttemptArtifact, Any]:
-    from .bridge import save_factor_values
-    proxy = _AttemptStagingStore(live_store, Path(attempts_root).expanduser().resolve(), (run_id, attempt_seq, worker_id, revision_id))
-    save_factor_values(factor, proxy, **save_kwargs)
-    if proxy.artifact is None: raise AttemptPublishError(f"Staging produced no attempt artifact for factor_id={save_kwargs.get('factor_id')!r}")
-    return proxy.artifact, proxy.captured_calendar
+def _require_store_contract(store: Any) -> Any:
+    if not all(hasattr(store, attr) for attr in _REQUIRED_STORE_ATTRS) or not all(
+        callable(getattr(store, method, None)) for method in _REQUIRED_STORE_METHODS
+    ):
+        raise TypeError("store must be a MarketFactorValueStore")
+    return store
 
 
 def _load_validated_attempt(
@@ -221,8 +211,8 @@ def _cleanup_pre_marker_staging_locked(root: Path, committed_batches: list[dict[
 
 class AttemptPublisher:
     """Single locked publisher with owned orphan pre-cleanup and bounded deterministic winner commit."""
-    def __init__(self, store: MarketFactorValueStore, *, attempts_root: str | Path | None = None, write_owner: str | None = None) -> None:
-        if not isinstance(store, MarketFactorValueStore): raise TypeError("store must be a MarketFactorValueStore")
+    def __init__(self, store: Any, *, attempts_root: str | Path | None = None, write_owner: str | None = None) -> None:
+        _require_store_contract(store)
         owner = write_owner if write_owner is not None else store.write_owner
         if not isinstance(owner, str) or not owner.strip(): raise ValueError("AttemptPublisher requires a non-empty write_owner")
         self.store, self.write_owner = store, owner
@@ -275,10 +265,11 @@ class AttemptPublisher:
         return AttemptPublishResult(safe_run, self.write_owner, cleaned, receipts, selected, tuple(skipped))
 
 
-def publish_isolated_attempts(store: MarketFactorValueStore, run_id: str, **kwargs: Any) -> AttemptPublishResult:
+def publish_isolated_attempts(store: Any, run_id: str, **kwargs: Any) -> AttemptPublishResult:
     return AttemptPublisher(store, attempts_root=kwargs.pop("attempts_root", None), write_owner=kwargs.pop("write_owner", None)).publish_run(run_id, **kwargs)
-def assert_publish_retry_recovery(store: MarketFactorValueStore, expected_shards: int, *, expected_batches: int = 1, factor_id: str | None = None) -> dict[str, Any]:
+def assert_publish_retry_recovery(store: Any, expected_shards: int, *, expected_batches: int = 1, factor_id: str | None = None) -> dict[str, Any]:
     """Programmatically verify post-recovery store invariants after publish crash/retry."""
+    _require_store_contract(store)
     exp_s, exp_b = _pos_int(expected_shards, "expected_shards"), _pos_int(expected_batches, "expected_batches")
     full = store.verify_store()
     if full.get("ok") is not True or any(full.get(k) != [] for k in ("uncommitted_shards", "staging_leftovers", "missing_shards", "corrupt_ledger_lines")): raise AssertionError(f"Full store recovery invariant violated: {full!r}")

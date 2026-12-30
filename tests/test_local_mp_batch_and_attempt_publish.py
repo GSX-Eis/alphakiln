@@ -1605,3 +1605,16 @@ def test_f1_i7_1d_bar_local_mp_batch_adjustment_scale_invariance(
     finite = ~np.isnan(v_ref)
     assert finite.any()
     np.testing.assert_allclose(v_got[finite], v_ref[finite], rtol=1e-7, atol=1e-9)
+
+
+def test_nere3745_attempt_staging_and_publisher_store_contract(tmp_path: Path) -> None:
+    """NERE-3745 T2F-1: _AttemptStagingStore preserves MarketFactorValueStore subclassing and AttemptPublisher validates store contract."""
+    from utils.market_factor.attempt_staging import _AttemptStagingStore
+
+    store = MarketFactorValueStore(tmp_path / "live", write_owner="pub")
+    proxy = _AttemptStagingStore(store, tmp_path / "attempts", ("run1", 1, "w1", None))
+    assert isinstance(proxy, MarketFactorValueStore)
+    with pytest.raises(TypeError, match="MarketFactorValueStore"):
+        AttemptPublisher("not_a_store")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="MarketFactorValueStore"):
+        assert_publish_retry_recovery("not_a_store", 1)  # type: ignore[arg-type]

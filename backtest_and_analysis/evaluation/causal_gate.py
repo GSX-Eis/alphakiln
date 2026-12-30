@@ -4613,8 +4613,12 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                 t_fields,
                 lambda: tensor_stage1._build_tensor_base(win_in, pool_mask=None, fields=t_fields, attrs=None),
             )
+        if cached_base is not None:
+            return intraday_streaming.reduce_stage1_bar_grid(
+                factor, win_in, pool_mask_fn=pfn, per_session=per_session, cached_tensor_base=cached_base,
+            )
         return intraday_streaming.reduce_stage1_bar_grid(
-            factor, win_in, pool_mask_fn=pfn, per_session=per_session, cached_tensor_base=cached_base,
+            factor, win_in, pool_mask_fn=pfn, per_session=per_session,
         )
 
     def _rec_s1(act: pd.DataFrame, exp: pd.DataFrame, f_cols: list[str], label: str, ctype: str, reason: str) -> bool:

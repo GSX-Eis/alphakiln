@@ -53,10 +53,13 @@ LEGACY_EXPORTS = {
 # (kept disjoint from LEGACY_EXPORTS so exact export-surface drift is still caught).
 PUBLIC_EXPORT_ADDITIONS = {
     "market_factor": """
+        AttemptPublishError AttemptPublisher
         DEFAULT_APPROVED_VIEW_NAME PUBLISH_MANIFEST_SCHEMA_VERSION
         PublishManifest PublishedFactorEntry apply_approved_publish
-        approved_view_sql create_approved_view load_publish_manifest
+        approved_view_sql assert_publish_retry_recovery create_approved_view
+        load_publish_manifest publish_isolated_attempts
         read_approved_values remove_published_factor rollback_to_last_known_good
+        write_isolated_attempt
     """,
 }
 

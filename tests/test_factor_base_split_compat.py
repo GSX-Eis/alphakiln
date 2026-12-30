@@ -128,6 +128,7 @@ def test_factor_core_edit_changes_nonbaseline_cache_key(
     'rel_path',
     [
         'slots/batch_bar_context.py',
+        'slots/batch_two_stage_helpers.py',
         'slots/causal_scope.py',
         'slots/frame_helpers.py',
         'slots/intraday_protocol.py',

@@ -37,6 +37,7 @@ READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "jq_ashare_local/panel.py",
     "pit_replay.py",
     "slots/batch_bar_context.py",
+    "slots/batch_two_stage_helpers.py",
     "slots/causal_scope.py",
     "slots/datasets.py",
     "slots/frame_helpers.py",
