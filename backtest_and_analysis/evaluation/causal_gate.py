@@ -3350,24 +3350,27 @@ def _verify_slot_factor(
     else:
         trunc_cutoffs = pre_trunc_cutoffs
     extra_probe_tau: pd.Timestamp | None = None
-    if warmup_sessions > 0 and not full_df.empty and interior:
+    if not full_df.empty and interior:
         fv_num = pd.to_numeric(full_df["factor_value"], errors="coerce")
         finite_df = full_df.loc[fv_num.notna() & np.isfinite(fv_num), _BAR_KEYS]
         if not finite_df.empty:
             active_ts = set(pd.to_datetime(finite_df.merge(clock[[*_BAR_KEYS, _AVAILABLE]], on=_BAR_KEYS, how="left")[_AVAILABLE]).tolist())
             active_interior = [ts for ts in interior if ts in active_ts]
-            target_ts = target_avail_ts if target_avail_ts is not None else set(pd.to_datetime(target_clock[_AVAILABLE]).tolist())
-            output_active = [ts for ts in active_interior if ts in target_ts]
+            output_active: list[pd.Timestamp] = []
+            if warmup_sessions > 0:
+                target_ts = target_avail_ts if target_avail_ts is not None else set(pd.to_datetime(target_clock[_AVAILABLE]).tolist())
+                output_active = [ts for ts in active_interior if ts in target_ts]
             trunc_cutoffs = _supplement_active_cutoffs(
                 trunc_cutoffs, active_interior, output_active,
                 period_cutoffs, n_truncations, rng,
                 preserve_priority=[*pool_boundary_cutoffs[:1], *boundary_cutoffs[:1], *period_cutoffs[:1]],
                 pinned_cutoffs=((pre_tau_0,) if (pre_tau_0 is not None and trunc_0_df is not None) else ()),
             )
-            if output_active:
-                extra_probe_tau = output_active[len(output_active) // 2]
-            elif active_interior:
-                extra_probe_tau = active_interior[len(active_interior) // 2]
+            if warmup_sessions > 0:
+                if output_active:
+                    extra_probe_tau = output_active[len(output_active) // 2]
+                elif active_interior:
+                    extra_probe_tau = active_interior[len(active_interior) // 2]
     pit_cutoffs = _select_cutoffs(cutoffs, n_pit_samples, rng, priority=trunc_priority)
 
     checks: list[str] = ["random_time_truncation"]
@@ -4005,7 +4008,7 @@ def _run_dynamic_bar_truncation_checks(
     else:
         active = _active_interior(full_df, "timestamp_utc", bar_ctx["interior"])
     bar_ctx["active_interior"] = active
-    if bar_ctx["sample_active"]:
+    if active:
         trunc_cutoffs[:] = _supplement_active_cutoffs(
             trunc_cutoffs, active, [], period_bar_cutoffs, len(trunc_cutoffs), rng,
             preserve_priority=bar_ctx.get("trunc_preserve_priority", ()),
@@ -5364,7 +5367,7 @@ def _run_panel_truncation_checks(
                 priority=_build_truncation_priority(ctx["interior"], period=ctx["period_cutoffs"]),
             )
 
-    if warmup_sessions > 0 and not full_panel.empty and ctx["interior"]:
+    if not full_panel.empty and ctx["interior"]:
         arr = _panel_to_float_array(full_panel)
         finite_rows = np.isfinite(arr).any(axis=1)
         if finite_rows.any():
@@ -5372,7 +5375,7 @@ def _run_panel_truncation_checks(
             valid_ts = set(idx[finite_rows].tolist())
             active_interior = [ts for ts in ctx["interior"] if _ts_like_index(ts, idx) in valid_ts]
             output_active: list[pd.Timestamp] = []
-            if active_interior and out_start is not None and out_end is not None:
+            if warmup_sessions > 0 and active_interior and out_start is not None and out_end is not None:
                 ts_tz = getattr(active_interior[0], "tzinfo", None)
                 lo = pit_replay._tz_like(pd.Timestamp(out_start).normalize(), ts_tz)
                 hi = pit_replay._tz_like(pd.Timestamp(out_end).normalize(), ts_tz)
@@ -5386,7 +5389,7 @@ def _run_panel_truncation_checks(
                 ctx["trunc_cutoffs"], active_interior, output_active, ctx["period_cutoffs"], n_truncations, rng,
                 pinned_cutoffs=pinned,
             )
-            if output_active:
+            if warmup_sessions > 0 and output_active:
                 ctx["output_active_interior"] = output_active
 
     if multi_session_pending and pre_tau is not None and trunc_0 is not None:
