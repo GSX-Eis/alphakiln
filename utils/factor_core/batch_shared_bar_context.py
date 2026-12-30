@@ -390,12 +390,15 @@ def _run_shared_two_stage_group(
 def batch_materialize_bar_factors(
     factors: Sequence[Any], *, batch_size: int = DEFAULT_BATCH_SIZE, max_entries: int = DEFAULT_MAX_ENTRIES,
     materialize_fn: Callable[[Any], Any] | None = None, force_recalculate: bool = False,
+    on_factor_materialized: Callable[[int, Any, Any], None] | None = None,
 ) -> BatchMaterializationResult:
     """Materialize Bar factors in bounded same-frequency/same-pool batches (default K=10)."""
     k = _validate_non_bool_int("batch_size", batch_size, 1)
     cap = _validate_non_bool_int("max_entries", max_entries, 1)
     if materialize_fn is not None and not callable(materialize_fn):
         raise TypeError("materialize_fn must be callable or None")
+    if on_factor_materialized is not None and not callable(on_factor_materialized):
+        raise TypeError("on_factor_materialized must be callable or None")
     factor_list = list(factors)
     if not factor_list:
         empty_stats = {"hits": 0, "misses": 0, "bypasses": 0, "evictions": 0, "entries": 0, "batches": 0, "factors": 0}
@@ -448,6 +451,12 @@ def batch_materialize_bar_factors(
                     else:
                         for orig_idx, factor in chunk:
                             results[orig_idx] = runner(factor)
+                if on_factor_materialized is not None:
+                    for (orig_idx, factor), snapshot in zip(chunk, snapshots, strict=True):
+                        try:
+                            on_factor_materialized(orig_idx, factor, results[orig_idx])
+                        finally:
+                            _release_factor_batch_frames((snapshot,))
             finally:
                 _release_factor_batch_frames(snapshots)
             for stat_key, stat_val in ctx.stats().items():

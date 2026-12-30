@@ -1398,6 +1398,8 @@ def test_nere3561_lru_eviction_validation_exception_cleanup_and_mixed_batch_orde
             batch_materialize_bar_factors([], batch_size=bad_val)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         batch_materialize_bar_factors([], materialize_fn="not-callable")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="on_factor_materialized"):
+        batch_materialize_bar_factors([], on_factor_materialized="not-callable")  # type: ignore[arg-type]
 
     empty_res = batch_materialize_bar_factors([])
     assert empty_res.results == [] and empty_res.by_name == {} and empty_res.batches == 0
@@ -1652,6 +1654,62 @@ def test_nere3561_p1_5_batch_preserves_existing_grid(
         else:
             batch_materialize_bar_factors([second], materialize_fn=lambda _: values)
         assert second.market_bar_grid is original_grid
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_nere3727_f1_4_on_factor_materialized_preserves_preexisting_and_releases_per_factor(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+    abort: bool,
+) -> None:
+    """F1-4 (NERE-3727): on_factor_materialized sees live grid, releases new frames per factor, and preserves pre-existing grids."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    path, days = _cn_eq_batch_shared_db
+    with duckdb.connect(str(path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        fresh, pre_existing = [
+            _unlock_one_pass_for_test(_SharedBarRatioFactor(
+                None, name, days[0], days[-1], stock_pool=["000001.XSHE", "000002.XSHE"],
+                slot=slot, data_frequency="1d", analysis_mode="cross_sectional", window=w,
+            ))
+            for name, w in (("fresh", 2), ("pre_existing", 3))
+        ]
+        pre_values = pre_existing.get_factor_values()
+        original_grid = pre_existing.market_bar_grid
+        assert original_grid is not None and getattr(fresh, "market_bar_grid", None) is None
+
+        seen: list[tuple[int, bool, bool]] = []
+
+        def _materialize(factor: FactorBase) -> pd.DataFrame:
+            return pre_values if factor is pre_existing else factor.get_factor_values()
+
+        def _on_materialized(orig_idx: int, factor: FactorBase, panel: pd.DataFrame) -> None:
+            assert not panel.empty
+            if factor is fresh:
+                seen.append((orig_idx, factor.market_bar_grid is not None, pre_existing.market_bar_grid is original_grid))
+                if abort:
+                    raise RuntimeError("abort_in_callback")
+            else:
+                # Fresh sibling's newly created batch frames must already be released before next factor's callback.
+                seen.append((orig_idx, factor.market_bar_grid is original_grid, fresh.market_bar_grid is None))
+
+        if abort:
+            with pytest.raises(RuntimeError, match="abort_in_callback"):
+                batch_materialize_bar_factors(
+                    [fresh, pre_existing], batch_size=2,
+                    materialize_fn=_materialize, on_factor_materialized=_on_materialized,
+                )
+            assert seen == [(0, True, True)]
+        else:
+            batch_materialize_bar_factors(
+                [fresh, pre_existing], batch_size=2,
+                materialize_fn=_materialize, on_factor_materialized=_on_materialized,
+            )
+            assert seen == [(0, True, True), (1, True, True)]
+
+        assert fresh.market_bar_grid is None and fresh.market_bars is None
+        assert pre_existing.market_bar_grid is original_grid
 
 
 # ---------------------------------------------------------------------------

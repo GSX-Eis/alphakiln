@@ -22,8 +22,11 @@ import pyarrow.parquet as pq
 import pytest
 
 from _local_mp_batch_fixtures import (
+    SyntheticBar1dRatioFactor as _SyntheticBar1dRatioFactor,
     SyntheticScaleFactor as _SyntheticScaleFactor,
+    SyntheticTwoStage5MinFactor as _SyntheticTwoStage5MinFactor,
     abort_during_attempt_write as _abort_during_attempt_write,
+    bar_1d_dynamic_pit_factory as _bar_1d_dynamic_pit_factory,
     crash_once_factor_factory as _crash_once_factor_factory,
     injected_verify_batch as _injected_verify_batch,
     preverified_batch_fn as _preverified_batch_fn,
@@ -920,3 +923,417 @@ def test_retry_removes_worker_partial_temp(
     )
     assert result.ok and result.retried_shards == (0,)
     assert not list(store.attempts_root.rglob("*.tmp"))
+
+
+# ---------------------------------------------------------------------------
+# NERE-3727 (P0-1): F1-1..F1-3 zero-reread 1d staging, two-stage sharing, isolation
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def _native_cn_equity_bar_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
+    from fixtures.native_cn_equity_mini import OPEN_DAYS, build_native_cn_equity_mini_db
+    from utils.data_revision import advance_revision
+
+    db_path = build_native_cn_equity_mini_db(
+        tmp_path_factory.mktemp("f1_cn_eq") / "mini.duckdb", include_5m=True,
+    )
+    with duckdb.connect(str(db_path)) as conn:
+        advance_revision(conn)
+    return db_path, [d.isoformat() for d in OPEN_DAYS]
+
+
+@pytest.fixture(scope="module")
+def _f1_1_reference_values(
+    tmp_path_factory: pytest.TempPathFactory,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], pd.DataFrame]:
+    """Module-scoped reference save_factor_values output for F1-1 parity (<2s per test case)."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.market_factor.bridge import save_factor_values
+
+    db_path, all_days = _native_cn_equity_bar_db
+    days = all_days[:5]  # 5 sessions spanning holiday, weekend, split date, and pool exit/re-entry
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE"],
+        days[2]: ["000001.XSHE", "600000.XSHG"],
+        days[4]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+    }
+    specs = [("bar1d_w2", 2, 1.0), ("bar1d_w3", 3, -0.5)]
+    ref_root = tmp_path_factory.mktemp("f1_1_ref")
+    ref_store = MarketFactorValueStore(ref_root / "store", write_owner="f1-1-ref")
+    with open_worker_readonly_duckdb(db_path, memory_limit_mb=256) as conn:
+        ref_slot = build_cn_equity_bars(conn, frequency="1d")
+        for fid, w, wt in specs:
+            ref_fac = _SyntheticBar1dRatioFactor(
+                None, fid, days[0], days[-1], stock_pool=insts, slot=ref_slot,
+                data_frequency="1d", analysis_mode="cross_sectional",
+                cache_dir=str(ref_root / "cache"), window=w, weight=wt,
+                use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="both",
+            )
+            try:
+                panel = ref_fac.get_factor_values()
+                save_factor_values(ref_fac, ref_store, factor_values=panel, factor_id=fid)
+            finally:
+                ref_fac.close()
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+    ref_df = ref_store.read_factor_values().sort_values(keys).reset_index(drop=True)
+    return days, insts, pools, specs, ref_df
+
+
+@pytest.mark.parametrize("max_workers", [1, 2])
+def test_f1_1_1d_dynamic_pit_staging_zero_reread_and_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+    _f1_1_reference_values: tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], pd.DataFrame],
+    max_workers: int,
+) -> None:
+    """F1-1 (P0-1 / I4): 1d dynamic_pit Bar factor staging does 0 extra _fetch_market_bars, matches save_factor_values, and releases grid."""
+    import backtest_and_analysis._local_mp_worker as wmod
+    from backtest_and_analysis.evaluation.batch_causal_gate import batch_verify_factor_causality
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core import bar_bridge
+
+    db_path, _ = _native_cn_equity_bar_db
+    days, insts, pools, specs, ref_df = _f1_1_reference_values
+    trace_dir = tmp_path / f"trace_{max_workers}w"
+    trace_dir.mkdir(parents=True, exist_ok=True)
+
+    inproc_state: dict[str, Any] = {"active_fid": None, "records": {}, "factors": [], "slot": None}
+    if max_workers == 1:
+        orig_fetch = bar_bridge._fetch_market_bars
+        orig_stage = wmod.stage_factor_values_attempt
+
+        def _counted_fetch(self: Any) -> pd.DataFrame:
+            fid = inproc_state["active_fid"]
+            if fid is not None:
+                rec = inproc_state["records"].setdefault(fid, {"stage_fetch_calls": 0, "grid_alive_in_stage": False})
+                rec["stage_fetch_calls"] += 1
+            return orig_fetch(self)
+
+        def _traced_stage(fac: Any, *args: Any, **kwargs: Any) -> Any:
+            fid = str(kwargs.get("factor_id") or getattr(fac, "factor_name", ""))
+            rec = inproc_state["records"].setdefault(fid, {"stage_fetch_calls": 0, "grid_alive_in_stage": False})
+            rec["grid_alive_in_stage"] = getattr(fac, "market_bar_grid", None) is not None
+            prev = inproc_state["active_fid"]
+            inproc_state["active_fid"] = fid
+            try:
+                return orig_stage(fac, *args, **kwargs)
+            finally:
+                inproc_state["active_fid"] = prev
+
+        monkeypatch.setattr(bar_bridge, "_fetch_market_bars", _counted_fetch)
+        monkeypatch.setattr(wmod, "stage_factor_values_attempt", _traced_stage)
+
+        def _factory_1w(task: FactorBatchTask, conn: Any) -> FactorBase:
+            if inproc_state["slot"] is None:
+                inproc_state["slot"] = build_cn_equity_bars(conn, frequency="1d")
+            p = task.payload
+            fac = _SyntheticBar1dRatioFactor(
+                None, task.factor_id, p["start_date"], p["end_date"],
+                stock_pool=p["stocks"], slot=inproc_state["slot"],
+                data_frequency="1d", analysis_mode="cross_sectional",
+                cache_dir=p["cache_dir"], window=p["window"], weight=p["weight"],
+                use_dynamic_pool=True, stock_pools_by_period=p["stock_pools_by_period"], dynamic_pool_mode="both",
+            )
+            inproc_state["factors"].append(fac)
+            return fac
+
+        factory: Any = _factory_1w
+    else:
+        factory = _bar_1d_dynamic_pit_factory
+
+    tasks = [
+        FactorBatchTask(
+            fid, "1d", "cn_eq_dyn",
+            {
+                "start_date": days[0], "end_date": days[-1], "stocks": insts,
+                "stock_pools_by_period": pools, "dynamic_pool_mode": "both",
+                "cache_dir": str(tmp_path / f"cache_{max_workers}w"),
+                "window": w, "weight": wt, "trace_dir": str(trace_dir), "parent_pid": os.getpid(),
+            },
+        )
+        for fid, w, wt in specs
+    ]
+    store = MarketFactorValueStore(tmp_path / f"store_{max_workers}w", write_owner=f"f1-1-{max_workers}w")
+    cfg = LocalMpBatchConfig(
+        max_workers=max_workers, worker_memory_limit_mb=256, verify_causality=True,
+        causal_gate_kwargs={"n_truncations": 1, "n_pit_samples": 1, "seed": 42},
+    )
+    res = run_local_mp_batch(
+        tasks, store=store, run_id=f"f1_1_{max_workers}w", factor_factory=factory,
+        config=cfg, duckdb_path=db_path, verify_batch_fn=batch_verify_factor_causality,
+    )
+    assert res.ok is True, res.errors
+    assert store.verify_store()["ok"] is True
+
+    if max_workers == 1:
+        assert len(inproc_state["factors"]) == 2
+        for fid, _, _ in specs:
+            rec = inproc_state["records"][fid]
+            assert rec["grid_alive_in_stage"] is True
+            assert rec["stage_fetch_calls"] == 0
+        for fac in inproc_state["factors"]:
+            assert fac.market_bar_grid is None
+            assert fac.market_bars is None
+    else:
+        for fid, _, _ in specs:
+            tr = json.loads((trace_dir / f"{fid}.json").read_text(encoding="utf-8"))
+            assert tr["pid"] != os.getpid()
+            assert tr["grid_alive_in_stage"] is True
+            assert tr["stage_fetch_calls"] == 0
+            assert tr["grid_after_batch_is_none"] is True
+            assert tr["bars_after_batch_is_none"] is True
+
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+    got_df = store.read_factor_values().sort_values(keys).reset_index(drop=True)
+    assert got_df[keys].equals(ref_df[keys])
+    v_got, v_ref = got_df["factor_value"].to_numpy(), ref_df["factor_value"].to_numpy()
+    assert np.array_equal(np.isnan(v_got), np.isnan(v_ref))
+    finite = ~np.isnan(v_ref)
+    assert finite.any()
+    np.testing.assert_allclose(v_got[finite], v_ref[finite], rtol=1e-7, atol=1e-9)
+
+
+def test_f1_2_two_stage_5min_shared_fast_path_preserved_in_local_mp_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+) -> None:
+    """F1-2: 2x 5min->1d two-stage factors via run_local_mp_batch(1w) keep _run_shared_two_stage_group active (hits>0, 1 read pass)."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core import batch_shared_bar_context as bsbc
+    from utils.factor_core.intraday_streaming import build_intraday_streaming_proof
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+    from utils.market_factor.bridge import save_factor_values
+    import backtest_and_analysis._local_mp_worker as wmod
+
+    db_path, days = _native_cn_equity_bar_db
+    insts = ["000001.XSHE", "000002.XSHE"]
+    specs = [("ts5m_a", 2, 1.0), ("ts5m_b", 3, -0.5)]
+
+    def _unlock_two_stage(fac: FactorBase) -> FactorBase:
+        fac._causal_gate_passed = True
+        fac._causal_gate_price_scale_invariant = True
+        fac._causal_gate_scope = build_causal_gate_scope(fac)
+        fac._causal_gate_unfiltered_union_verified = True
+        fac._causal_gate_intraday_streaming = build_intraday_streaming_proof(fac, "two_stage")
+        return fac
+
+    # Reference solo run: measure 1-factor bar_feed read count & expected persisted values.
+    ref_store = MarketFactorValueStore(tmp_path / "ref_5m_store", write_owner="f1-2-ref")
+    solo_reads_first = 0
+    with open_worker_readonly_duckdb(db_path, memory_limit_mb=256) as conn:
+        ref_slot = build_cn_equity_bars(conn, frequency="5min")
+        orig_ref_read = ref_slot.bar_feed.read_signal_bars
+
+        def _count_solo(*args: Any, **kwargs: Any) -> Any:
+            nonlocal solo_reads_first
+            solo_reads_first += 1
+            return orig_ref_read(*args, **kwargs)
+
+        monkeypatch.setattr(ref_slot.bar_feed, "read_signal_bars", _count_solo)
+        for idx, (fid, wd, wt) in enumerate(specs):
+            fac = _unlock_two_stage(_SyntheticTwoStage5MinFactor(
+                None, fid, days[0], days[5], stock_pool=insts, slot=ref_slot,
+                data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+                chunk_sessions=3, window_days=wd, weight=wt,
+            ))
+            try:
+                if idx == 1:
+                    monkeypatch.setattr(ref_slot.bar_feed, "read_signal_bars", orig_ref_read)
+                panel = fac.get_factor_values()
+                save_factor_values(fac, ref_store, factor_values=panel, factor_id=fid)
+            finally:
+                fac.close()
+    assert solo_reads_first > 0
+
+    shared_group_calls = 0
+    orig_two_stage = bsbc._run_shared_two_stage_group
+
+    def _spy_two_stage(*args: Any, **kwargs: Any) -> Any:
+        nonlocal shared_group_calls
+        shared_group_calls += 1
+        return orig_two_stage(*args, **kwargs)
+
+    batch_stats_captured: list[dict[str, int]] = []
+    orig_batch_mat = wmod.batch_materialize_bar_factors
+
+    def _spy_batch_mat(*args: Any, **kwargs: Any) -> Any:
+        res = orig_batch_mat(*args, **kwargs)
+        batch_stats_captured.append(dict(res.stats))
+        return res
+
+    monkeypatch.setattr(bsbc, "_run_shared_two_stage_group", _spy_two_stage)
+    monkeypatch.setattr(wmod, "batch_materialize_bar_factors", _spy_batch_mat)
+
+    shared_state: dict[str, Any] = {"slot": None, "reads": 0}
+
+    def _factory_5m(task: FactorBatchTask, conn: Any) -> FactorBase:
+        if shared_state["slot"] is None:
+            slot = build_cn_equity_bars(conn, frequency="5min")
+            orig_read = slot.bar_feed.read_signal_bars
+
+            def _count_batch(*args: Any, **kwargs: Any) -> Any:
+                shared_state["reads"] += 1
+                return orig_read(*args, **kwargs)
+
+            slot.bar_feed.read_signal_bars = _count_batch  # type: ignore[method-assign]
+            shared_state["slot"] = slot
+        p = task.payload
+        return _unlock_two_stage(_SyntheticTwoStage5MinFactor(
+            None, task.factor_id, p["start_date"], p["end_date"],
+            stock_pool=p["stocks"], slot=shared_state["slot"],
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+            chunk_sessions=3, window_days=p["window_days"], weight=p["weight"],
+        ))
+
+    tasks = [
+        FactorBatchTask(fid, "5min", "cn_eq_5m", {"start_date": days[0], "end_date": days[5], "stocks": insts, "window_days": wd, "weight": wt})
+        for fid, wd, wt in specs
+    ]
+    store = MarketFactorValueStore(tmp_path / "batch_5m_store", write_owner="f1-2-batch")
+    cfg = LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=256, verify_causality=False)
+    res = run_local_mp_batch(tasks, store=store, run_id="f1_2_5m", factor_factory=_factory_5m, config=cfg, duckdb_path=db_path)
+
+    assert res.ok is True, res.errors
+    assert store.verify_store()["ok"] is True
+    assert shared_group_calls == 1
+    assert len(batch_stats_captured) == 1 and batch_stats_captured[0]["hits"] > 0
+    assert shared_state["reads"] == solo_reads_first
+
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+    got_df = store.read_factor_values().sort_values(keys).reset_index(drop=True)
+    ref_df = ref_store.read_factor_values().sort_values(keys).reset_index(drop=True)
+    assert got_df[keys].equals(ref_df[keys])
+    v_got, v_ref = got_df["factor_value"].to_numpy(), ref_df["factor_value"].to_numpy()
+    assert np.array_equal(np.isnan(v_got), np.isnan(v_ref))
+    finite = ~np.isnan(v_ref)
+    assert finite.any()
+    np.testing.assert_allclose(v_got[finite], v_ref[finite], rtol=1e-7, atol=1e-9)
+
+
+def test_f1_3_single_factor_stage_error_isolated_and_batch_frames_released(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+) -> None:
+    """F1-3: RuntimeError staging factor 1 isolates failure, publishes factor 2, and releases batch frames for both."""
+    import backtest_and_analysis._local_mp_worker as wmod
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+
+    db_path, days = _native_cn_equity_bar_db
+    insts = ["000001.XSHE", "000002.XSHE"]
+    orig_stage = wmod.stage_factor_values_attempt
+    created_factors: list[FactorBase] = []
+    shared_slot: list[Any] = []
+
+    def _flaky_stage(fac: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("factor_id") == "fail_first":
+            raise RuntimeError("injected stage failure")
+        return orig_stage(fac, *args, **kwargs)
+
+    monkeypatch.setattr(wmod, "stage_factor_values_attempt", _flaky_stage)
+
+    def _factory(task: FactorBatchTask, conn: Any) -> FactorBase:
+        if not shared_slot:
+            shared_slot.append(build_cn_equity_bars(conn, frequency="1d"))
+        fac = _SyntheticBar1dRatioFactor(
+            None, task.factor_id, days[0], days[-1], stock_pool=insts, slot=shared_slot[0],
+            data_frequency="1d", analysis_mode="cross_sectional",
+            cache_dir=str(tmp_path / "cache"), window=task.payload["window"],
+        )
+        fac._causal_gate_passed = True
+        fac._causal_gate_price_scale_invariant = True
+        fac._causal_gate_scope = build_causal_gate_scope(fac)
+        fac._causal_gate_unfiltered_union_verified = True
+        created_factors.append(fac)
+        return fac
+
+    tasks = [
+        FactorBatchTask("fail_first", "1d", "cn_eq", {"window": 2}),
+        FactorBatchTask("ok_second", "1d", "cn_eq", {"window": 3}),
+    ]
+    store = MarketFactorValueStore(tmp_path / "store_f1_3", write_owner="f1-3")
+    cfg = LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=256, verify_causality=False)
+    res = run_local_mp_batch(tasks, store=store, run_id="f1_3", factor_factory=_factory, config=cfg, duckdb_path=db_path)
+
+    assert res.ok is False
+    assert len(res.errors) == 1
+    assert res.errors[0]["factor_id"] == "fail_first"
+    assert res.errors[0]["stage"] == "stage"
+    assert "injected stage failure" in res.errors[0]["error"]
+    assert store.verify_store()["ok"] is True
+    assert set(store.read_factor_values()["factor_id"].unique()) == {"ok_second"}
+    assert len(created_factors) == 2
+    for fac in created_factors:
+        assert fac.market_bar_grid is None
+        assert fac.market_bars is None
+        assert fac.last_raw_data is None
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_f1_i7_1d_bar_local_mp_batch_adjustment_scale_invariance(
+    tmp_path: Path,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+    scale_k: float,
+) -> None:
+    """I7 (NERE-3727): 1d Bar local_mp_batch staging/publish is invariant under (P'=k*P, V'=V/k, Amt'=Amt)."""
+    import shutil
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_revision import advance_revision
+    from utils.factor_core.slot_execution_mode import build_causal_gate_scope
+
+    src_db, days = _native_cn_equity_bar_db
+    scaled_db = tmp_path / f"scaled_{scale_k}.duckdb"
+    shutil.copy2(src_db, scaled_db)
+    with duckdb.connect(str(scaled_db)) as conn:
+        conn.execute(
+            "UPDATE main.market_bars_1d SET open = open * ?, high = high * ?, low = low * ?, close = close * ?, volume = volume / ?",
+            [scale_k, scale_k, scale_k, scale_k, scale_k],
+        )
+        conn.execute(
+            "UPDATE main.equity_daily_limits_and_halt SET pre_close = pre_close * ?, high_limit = high_limit * ?, low_limit = low_limit * ?",
+            [scale_k, scale_k, scale_k],
+        )
+        advance_revision(conn)
+
+    insts = ["000001.XSHE", "000002.XSHE"]
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+
+    def _run_on(db: Path, tag: str) -> pd.DataFrame:
+        slot_box: list[Any] = []
+
+        def _factory(task: FactorBatchTask, conn: Any) -> FactorBase:
+            if not slot_box:
+                slot_box.append(build_cn_equity_bars(conn, frequency="1d"))
+            fac = _SyntheticBar1dRatioFactor(
+                None, task.factor_id, days[0], days[-1], stock_pool=insts, slot=slot_box[0],
+                data_frequency="1d", analysis_mode="cross_sectional",
+                cache_dir=str(tmp_path / f"c_{tag}"), window=2,
+            )
+            fac._causal_gate_passed = True
+            fac._causal_gate_price_scale_invariant = True
+            fac._causal_gate_scope = build_causal_gate_scope(fac)
+            fac._causal_gate_unfiltered_union_verified = True
+            return fac
+
+        store = MarketFactorValueStore(tmp_path / f"s_{tag}", write_owner=f"i7-{tag}")
+        res = run_local_mp_batch(
+            [FactorBatchTask("scale_1d", "1d", "cn_eq", {})], store=store, run_id=f"i7_{tag}",
+            factor_factory=_factory,
+            config=LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=256, verify_causality=False),
+            duckdb_path=db,
+        )
+        assert res.ok is True and store.verify_store()["ok"] is True
+        return store.read_factor_values().sort_values(keys).reset_index(drop=True)
+
+    ref_df = _run_on(src_db, "ref")
+    scaled_df = _run_on(scaled_db, "scaled")
+    assert scaled_df[keys].equals(ref_df[keys])
+    v_got, v_ref = scaled_df["factor_value"].to_numpy(), ref_df["factor_value"].to_numpy()
+    assert np.array_equal(np.isnan(v_got), np.isnan(v_ref))
+    finite = ~np.isnan(v_ref)
+    assert finite.any()
+    np.testing.assert_allclose(v_got[finite], v_ref[finite], rtol=1e-7, atol=1e-9)
