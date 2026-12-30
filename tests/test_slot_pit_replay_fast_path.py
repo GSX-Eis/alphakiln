@@ -3725,7 +3725,9 @@ def test_nere3726_f2_1_safe_frozen_frame_mutstr_list_dict_isolation() -> None:
 
 
 def test_nere3726_f2_2_verified_ro_zero_copy_and_writable_base_fail_closed() -> None:
-    """NERE-3726 F2-2: unchanged frozen columns reuse O(1) via verified_ro; writable-base RO views never reuse."""
+    """NERE-3726 F2-2 + R1 P1-1/P1-2: verified_ro & bytes-backed reuse; re-enabled external source & external expected grids fail closed."""
+    from types import SimpleNamespace as NS
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
     from utils.slots.batch_bar_context import _SafeFrozenFrame, _hash_expected_grid_cached
 
     df = pd.DataFrame({
@@ -3759,6 +3761,20 @@ def test_nere3726_f2_2_verified_ro_zero_copy_and_writable_base_fail_closed() -> 
     assert c2["close"] is not c1["close"]
     assert not c2["close"].flags.writeable
 
+    # Immutable bytes-backed numeric column can be reused zero-copy without verified_ro.
+    bytes_backed = np.frombuffer(np.array([5.0, 6.0], dtype=np.float64).tobytes(), dtype=np.float64)
+    fr_bytes = _SafeFrozenFrame.from_dataframe(pd.DataFrame({"close": bytes_backed}, copy=False))
+    assert fr_bytes.columns[0][1] is bytes_backed
+
+    # R1 P1-1: unverified external RO array with .base is None must NOT be reused (caller can re-enable writeable).
+    source = np.array([5.0, 6.0])
+    source.setflags(write=False)
+    frozen_src = _SafeFrozenFrame.from_dataframe(pd.DataFrame({"close": source}, copy=False))
+    source.setflags(write=True)
+    source[0] = 99.0
+    source.setflags(write=False)
+    assert frozen_src.checkout()["close"].tolist() == [5.0, 6.0]
+
     # External read-only view over a writable base must NEVER trigger zero-copy reuse.
     writable_base = np.array([1.0, 2.0, 3.0], dtype=np.float64)
     ro_view = writable_base.view()
@@ -3772,15 +3788,45 @@ def test_nere3726_f2_2_verified_ro_zero_copy_and_writable_base_fail_closed() -> 
         assert not np.shares_memory(fr_ext.columns[0][1], writable_base)
         assert fr_ext.checkout()["x"].to_numpy().tolist() == [1.0, 2.0, 3.0]
 
-    # expected_grid digest cache reuses pinned RO frame and invalidates if column replaced.
-    ro_grid = fr1.checkout()
-    cache: dict[int, Any] = {}
-    d1 = _hash_expected_grid_cached(ro_grid, cache)
-    assert d1 is not None and id(ro_grid) in cache
-    assert _hash_expected_grid_cached(ro_grid, cache) == d1
-    ro_grid["session_id"] = pd.Series(["2026-01-06"] * 3, dtype=object)
-    d2 = _hash_expected_grid_cached(ro_grid, cache)
-    assert d2 is not None and d2 != d1
+    # R1 P1-2: external expected grids are never cached/pinned; updating producer buffer misses bar cache,
+    # while context-owned frozen chunk_clock digests are bounded and evicted in lockstep with max_entries.
+    slot = NS(slot_id="synthetic", bar_feed=NS(), calendar=NS(calendar_hash="v1"))
+    factor = NS(slot=slot, session_view="RTH", source_revision="v1", _frequency_route=NS(frequency=NS(canonical="5min")))
+    producer = _SafeFrozenFrame.from_dataframe(pd.DataFrame({
+        "instrument_id": ["A", "B"], "session_id": ["2026-01-05"] * 2,
+        "timestamp_utc": pd.date_range("2026-01-05", periods=2, freq="5min", tz="UTC"),
+    }))
+    expected = producer.checkout()
+    ids = next(data for name, data, _ in producer.columns if name == "instrument_id")
+
+    def _load(_factor, *, expected, **_kwargs):
+        frame = expected.copy()
+        return frame, frame, {}
+
+    with BatchSharedCausalGateContext(max_entries=2) as ctx:
+        ctx.read_or_load(factor, loader=_load, expected=expected)
+        ids.setflags(write=True)
+        ids[0] = "C"
+        ids.setflags(write=False)
+        assert ctx.read_or_load(factor, loader=_load, expected=expected)[1].instrument_id.tolist() == ["C", "B"]
+        for k in range(4):
+            ext_k = _SafeFrozenFrame.from_dataframe(pd.DataFrame({
+                "instrument_id": [f"S{k}", "B"], "session_id": ["2026-01-05"] * 2,
+                "timestamp_utc": pd.date_range("2026-01-05", periods=2, freq="5min", tz="UTC"),
+            })).checkout()
+            ctx.read_or_load(factor, loader=_load, expected=ext_k)
+        assert len(ctx._expected_grid_cache) == 0
+
+        # Owned chunk_clock caches digest, rejects column replacement, and evicts alongside _chunk_clock_cache.
+        clk0 = ctx.get_or_build_chunk_clock(("k", 0), lambda: df[["instrument_id", "session_id", "timestamp_utc"]].copy())
+        assert len(ctx._expected_grid_cache) == 1 and id(clk0) in ctx._expected_grid_cache
+        d1 = _hash_expected_grid_cached(clk0, ctx._expected_grid_cache)
+        clk0_copy = clk0.copy(deep=False)
+        clk0_copy["session_id"] = pd.Series(["2026-01-06"] * 3, dtype=object)
+        assert _hash_expected_grid_cached(clk0_copy, ctx._expected_grid_cache) != d1
+        ctx.get_or_build_chunk_clock(("k", 1), lambda: df[["instrument_id", "session_id", "timestamp_utc"]].copy())
+        ctx.get_or_build_chunk_clock(("k", 2), lambda: df[["instrument_id", "session_id", "timestamp_utc"]].copy())
+        assert len(ctx._chunk_clock_cache) == 2 and len(ctx._expected_grid_cache) == 2 and id(clk0) not in ctx._expected_grid_cache
 
 
 @pytest.fixture(scope="module")
@@ -3847,27 +3893,23 @@ def test_nere3726_f2_3_lockstep_tensor_base_sharing_clear_and_malicious_rejectio
         return
 
     orig_build = ts_mod._build_tensor_base
-    orig_get_tb = BatchSharedCausalGateContext.get_or_build_tensor_base
+    orig_baseline = BatchSharedCausalGateContext.get_or_build_baseline
     orig_hash = bbc_mod._hash_expected_grid
     orig_clear = BatchSharedCausalGateContext.clear
-    tb_builds = 0
-    tb_cache_hits = 0
-    tb_cache_misses = 0
+    baseline_grids: list[tuple[str, pd.DataFrame]] = []
+    tensor_grids: list[pd.DataFrame] = []
     grid_hashes = 0
     post_clear_sizes: list[tuple[int, int, int]] = []
 
-    def _counting_build(*a, **kw):
-        nonlocal tb_builds
-        tb_builds += 1
-        return orig_build(*a, **kw)
+    def _track_baseline(self_ctx, key, builder):
+        bars, grid = orig_baseline(self_ctx, key, builder)
+        if "|s1_chunk_v1|" in key and grid["session_id"].nunique() == 2:
+            baseline_grids.append((key, grid))
+        return bars, grid
 
-    def _tracking_get_tb(self_ctx, cache_key, fields, builder):
-        nonlocal tb_cache_hits, tb_cache_misses
-        if (cache_key, fields) in self_ctx._tensor_base_cache:
-            tb_cache_hits += 1
-        else:
-            tb_cache_misses += 1
-        return orig_get_tb(self_ctx, cache_key, fields, builder)
+    def _track_build(grid, *a, **kw):
+        tensor_grids.append(grid)
+        return orig_build(grid, *a, **kw)
 
     def _counting_hash(*a, **kw):
         nonlocal grid_hashes
@@ -3882,8 +3924,8 @@ def test_nere3726_f2_3_lockstep_tensor_base_sharing_clear_and_malicious_rejectio
             len(self_ctx._expected_grid_cache),
         ))
 
-    monkeypatch.setattr(ts_mod, "_build_tensor_base", _counting_build)
-    monkeypatch.setattr(BatchSharedCausalGateContext, "get_or_build_tensor_base", _tracking_get_tb)
+    monkeypatch.setattr(BatchSharedCausalGateContext, "get_or_build_baseline", _track_baseline)
+    monkeypatch.setattr(ts_mod, "_build_tensor_base", _track_build)
     monkeypatch.setattr(bbc_mod, "_hash_expected_grid", _counting_hash)
     monkeypatch.setattr(BatchSharedCausalGateContext, "clear", _tracking_clear)
 
@@ -3894,8 +3936,12 @@ def test_nere3726_f2_3_lockstep_tensor_base_sharing_clear_and_malicious_rejectio
         ],
         batch_size=2, max_entries=2, **opts,
     )
-    # 4 iso_chunks (2 sessions each): 2 factors trigger 4 shared builds (1 per chunk) + 4 cache hits (halved).
-    assert tb_cache_misses == 4 and tb_cache_hits == 4 and tb_builds >= 4
+    # R1 P1-3: verify exact per-chunk 1x _build_tensor_base across all 4 two-session baseline chunks.
+    counts = {
+        key: sum(any(k == key and built is frame for k, frame in baseline_grids) for built in tensor_grids)
+        for key, _ in baseline_grids
+    }
+    assert len(counts) == 4 and set(counts.values()) == {1}
     assert grid_hashes == 4
     assert bat.stats["evictions"] == 0 and bat.stats["hits"] == 4 and bat.stats["baseline_hits"] == 4
     assert post_clear_sizes and all(sz == (0, 0, 0) for sz in post_clear_sizes)

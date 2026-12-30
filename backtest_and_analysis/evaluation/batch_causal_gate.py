@@ -11,9 +11,10 @@ import numpy as np
 import pandas as pd
 
 from utils.factor_base import FactorBase
+from utils.slots import batch_bar_context as _bbc_mod
 from utils.slots.batch_bar_context import (
     DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES, _FrozenBarEntry, _SafeFrozenFrame,
-    _batch_group_key, _build_shared_bar_key, _is_ro_buffer_chain, _validate_non_bool_int,
+    _batch_group_key, _build_shared_bar_key, _is_ro_buffer_chain, _ro_expected_grid_buffers, _validate_non_bool_int,
 )
 from utils.slots.intraday_tensor_stage1 import _CachedTensorBase
 
@@ -134,6 +135,8 @@ class BatchSharedCausalGateContext:
         frozen = _SafeFrozenFrame.from_dataframe(built).checkout()
         self._chunk_clock_cache[clock_key] = frozen
         self._chunk_clock_cache.move_to_end(clock_key)
+        if (sigs := _ro_expected_grid_buffers(frozen)) is not None and (info := _bbc_mod._hash_expected_grid(frozen)) is not None:
+            self._expected_grid_cache[id(frozen)] = (frozen, sigs, info)
         while len(self._chunk_clock_cache) > self._max_entries:
             _, evicted = self._chunk_clock_cache.popitem(last=False)
             self._expected_grid_cache.pop(id(evicted), None)

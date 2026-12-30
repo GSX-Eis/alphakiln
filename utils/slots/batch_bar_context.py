@@ -117,7 +117,7 @@ def _freeze_index(idx: pd.Index) -> None:
     _freeze_buffer(getattr(idx, "_data", None))
 
 
-def _is_ro_buffer_chain(arr: Any) -> bool:
+def _is_ro_buffer_chain(arr: Any, *, require_bytes: bool = False) -> bool:
     """Return True iff ndarray and every object along its .base/memoryview chain are strictly read-only."""
     if not isinstance(arr, np.ndarray):
         return False
@@ -135,7 +135,7 @@ def _is_ro_buffer_chain(arr: Any) -> bool:
             return True
         else:
             return False
-    return True
+    return not require_bytes
 
 
 def _same_ndarray_extent(a: np.ndarray, b: np.ndarray) -> bool:
@@ -208,7 +208,7 @@ def _freeze_column(
         if isinstance(vals, np.ndarray) and not vals.flags.writeable:
             if verified_ro is not None and (hit := _lookup_verified_ro_ndarray(vals, verified_ro)) is not None:
                 return hit, False
-            if vals.dtype != object and not vals.dtype.hasobject and _is_ro_buffer_chain(vals):
+            if vals.dtype != object and not vals.dtype.hasobject and _is_ro_buffer_chain(vals, require_bytes=True):
                 return _unwrap_ro_view(vals), False
         raw = series.to_numpy(copy=True)
         has_mut = _has_mutable_objects(raw)
@@ -221,7 +221,7 @@ def _freeze_column(
         return hit_ext, False
     if type(src) in (pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray):
         inner = getattr(src, "_ndarray", None)
-        if isinstance(inner, np.ndarray) and not inner.flags.writeable and _is_ro_buffer_chain(inner):
+        if isinstance(inner, np.ndarray) and not inner.flags.writeable and _is_ro_buffer_chain(inner, require_bytes=True):
             unwrapped = _unwrap_ro_view(inner)
             return (src if unwrapped is inner else type(src)._simple_new(unwrapped, dtype=src.dtype)), False
     arr = src.copy()
@@ -362,8 +362,9 @@ def _ro_expected_grid_buffers(expected: Any) -> tuple[tuple[Any, Any], ...] | No
 
 def _hash_expected_grid_cached(
     expected: Any,
-    cache: dict[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] | None,
+    cache: Mapping[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] | None,
 ) -> tuple[str, tuple[str, ...]] | None:
+    """Lookup precomputed digest for context-owned frozen chunk clocks; always hash external grids fresh."""
     if cache is not None and isinstance(expected, pd.DataFrame):
         entry = cache.get(id(expected))
         if (
@@ -373,10 +374,7 @@ def _hash_expected_grid_cached(
             and all(a[0] is b[0] and a[1] == b[1] for a, b in zip(sigs, entry[1]))
         ):
             return entry[2]
-    info = _hash_expected_grid(expected)
-    if info is not None and cache is not None and (sigs := _ro_expected_grid_buffers(expected)) is not None:
-        cache[id(expected)] = (expected, sigs, info)
-    return info
+    return _hash_expected_grid(expected)
 
 
 def _opt_str(value: Any) -> Any:
@@ -394,7 +392,7 @@ def _build_shared_bar_key(
     expected: Any,
     as_of: Any,
     adjust_signal: bool,
-    expected_hash_cache: dict[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] | None = None,
+    expected_hash_cache: Mapping[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] | None = None,
 ) -> tuple[str, tuple[Any, ...]] | None:
     """Construct a fail-closed cache key for _read_slot_bars; return None if unverifiable."""
     active_window = getattr(factor, "_slot_input_window", None)
