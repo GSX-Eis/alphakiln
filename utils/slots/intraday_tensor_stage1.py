@@ -42,13 +42,16 @@ def resolve_stage1_tensor_fields(factor: Any) -> tuple[str, ...] | None:
         return None
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         return ()
-    cols = tuple(dict.fromkeys(raw))
-    return cols if cols and all(isinstance(c, str) and c and c not in _TENSOR_NON_FIELD_COLS for c in cols) else ()
+    items = tuple(raw)
+    if not items or not all(isinstance(c, str) and c and c not in _TENSOR_NON_FIELD_COLS for c in items):
+        return ()
+    return tuple(dict.fromkeys(items))
 
 
 def _ro_array(arr: np.ndarray) -> np.ndarray:
-    arr.setflags(write=False)
-    return arr
+    owner = np.ascontiguousarray(arr)
+    owner.setflags(write=False)
+    return np.frombuffer(memoryview(owner).toreadonly(), dtype=owner.dtype).reshape(owner.shape)
 
 
 @dataclass(frozen=True)
@@ -135,10 +138,12 @@ def _column_to_float64(series: pd.Series) -> np.ndarray | None:
         return None
 
 
-def _rank_session_bars(
+def _plan_session_bars(
     s_of_uniq: np.ndarray, uniq_ts: np.ndarray, inv: np.ndarray, n_sessions: int, *, grouped_by_session: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Compute per-session counts and bar indices without allocating any dense (S, B) buffer."""
     sess_counts = np.bincount(s_of_uniq, minlength=n_sessions).astype(np.int64)
+    n_bars = int(sess_counts.max()) if len(sess_counts) else 0
     starts = np.zeros(n_sessions, dtype=np.int64)
     if n_sessions > 1:
         np.cumsum(sess_counts[:-1], out=starts[1:])
@@ -148,9 +153,7 @@ def _rank_session_bars(
     else:
         b_of_uniq = np.empty(len(uniq_ts), dtype=np.int64)
         b_of_uniq[np.argsort(s_of_uniq, kind="mergesort")] = ranks
-    ts_grid = np.full((n_sessions, int(sess_counts.max())), _NAT_NS, dtype=np.int64)
-    ts_grid[s_of_uniq, b_of_uniq] = uniq_ts
-    return b_of_uniq[inv], sess_counts, ts_grid
+    return b_of_uniq, b_of_uniq[inv], sess_counts, n_bars
 
 
 def _build_tensor_base(
@@ -211,7 +214,8 @@ def _build_tensor_base(
         uniq_ts, inv_ts = np.unique(ts_ns, return_inverse=True)
         s_of_uniq = np.empty(len(uniq_ts), dtype=np.int64)
         s_of_uniq[inv_ts] = s_codes
-        b_codes, sess_counts, ts_grid = _rank_session_bars(s_of_uniq, uniq_ts, inv_ts, n_sessions, grouped_by_session=False)
+        b_of_uniq, b_codes, sess_counts, n_bars = _plan_session_bars(s_of_uniq, uniq_ts, inv_ts, n_sessions, grouped_by_session=False)
+        ts_vals_uniq = uniq_ts
     else:
         it_pairs = np.empty(n_rows, dtype=[("i", np.int64), ("t", np.int64)])
         it_pairs["i"], it_pairs["t"] = i_codes, ts_ns
@@ -220,14 +224,17 @@ def _build_tensor_base(
         st_pairs = np.empty(n_rows, dtype=[("s", np.int64), ("t", np.int64)])
         st_pairs["s"], st_pairs["t"] = s_codes, ts_ns
         uniq_st, inv_st = np.unique(st_pairs, return_inverse=True)
-        b_codes, sess_counts, ts_grid = _rank_session_bars(uniq_st["s"], uniq_st["t"], inv_st, n_sessions, grouped_by_session=True)
+        s_of_uniq, ts_vals_uniq = uniq_st["s"], uniq_st["t"]
+        b_of_uniq, b_codes, sess_counts, n_bars = _plan_session_bars(s_of_uniq, ts_vals_uniq, inv_st, n_sessions, grouped_by_session=True)
 
-    n_bars = int(ts_grid.shape[1])
     total_cells = int(n_sessions * n_instruments * n_bars)
     if total_cells <= 0 or (total_cells > _DENSITY_CELL_THRESHOLD and n_rows < total_cells * min_density):
         return None
-    if total_cells * (len(selected_arrays) * 8 + 4) > max_tensor_bytes:
+    if total_cells * (len(selected_arrays) * 8 + 4) + int(n_sessions * n_bars * 8) > max_tensor_bytes:
         return None
+
+    ts_grid = np.full((n_sessions, n_bars), _NAT_NS, dtype=np.int64)
+    ts_grid[s_of_uniq, b_of_uniq] = ts_vals_uniq
 
     flat_idx = (s_codes.astype(np.int64, copy=False) * n_instruments + i_codes.astype(np.int64, copy=False)) * n_bars + b_codes
     in_grid_flat = np.zeros(total_cells, dtype=np.bool_)
@@ -286,8 +293,10 @@ def tensor_stage1_output_to_frame(raw_out: Any, tensor_view: IntradayStage1Tenso
     """Validate and convert reduce_intraday_tensor output (FP64 mapping or DataFrame) to Stage-1 frame."""
     if isinstance(raw_out, pd.DataFrame):
         for col in raw_out.columns:
+            if col in _STAGE1_META_COLS:
+                continue
             dt = raw_out[col].dtype
-            if col not in _STAGE1_META_COLS and getattr(dt, "numpy_dtype", dt) in (np.float16, np.float32):
+            if dt != np.float64 and not isinstance(dt, pd.Float64Dtype):
                 raise TypeError(f"reduce_intraday_tensor feature {col!r} must have dtype float64, got {dt}")
         return raw_out
     if not isinstance(raw_out, Mapping):
@@ -324,7 +333,9 @@ def _require_fp64_3d(values: np.ndarray, valid_mask: np.ndarray) -> tuple[np.nda
 
 
 def _is_constant_valid(vals: np.ndarray, eff: np.ndarray) -> np.ndarray:
-    return eff.any(axis=2) & (np.where(eff, vals, np.inf).min(axis=2) == np.where(eff, vals, -np.inf).max(axis=2))
+    lo = np.where(eff, vals, np.inf).min(axis=2)
+    hi = np.where(eff, vals, -np.inf).max(axis=2)
+    return eff.any(axis=2) & np.isfinite(lo) & (lo == hi)
 
 
 def masked_sum(values: np.ndarray, valid_mask: np.ndarray, *, min_count: int = 1) -> np.ndarray:
@@ -349,11 +360,18 @@ def masked_std(values: np.ndarray, valid_mask: np.ndarray, *, ddof: int = 1, min
     req = max(ddof + 1, 1) if min_count is None else max(int(min_count), ddof + 1)
     eff = mask & ~np.isnan(vals)
     count = eff.sum(axis=2, dtype=np.int64)
+    all_fin = (~eff | np.isfinite(vals)).all(axis=2)
     diff = np.where(eff, vals - masked_mean(vals, eff, min_count=1)[..., None], 0.0)
+    scale = np.where(eff, np.abs(diff), 0.0).max(axis=2)
     out = np.full(count.shape, np.nan, dtype=np.float64)
-    ok = count >= req
-    out[ok] = np.sqrt((diff * diff).sum(axis=2, dtype=np.float64)[ok] / (count[ok] - ddof))
-    out[ok & _is_constant_valid(vals, eff)] = 0.0
+    ok = (count >= req) & all_fin
+    const = ok & _is_constant_valid(vals, eff)
+    out[const] = 0.0
+    nz = ok & ~const & np.isfinite(scale) & (scale > 0.0)
+    if nz.any():
+        safe_s = np.where(nz, scale, 1.0)[..., None]
+        scaled = np.where(eff, diff / safe_s, 0.0)
+        out[nz] = scale[nz] * np.sqrt((scaled * scaled).sum(axis=2, dtype=np.float64)[nz] / (count[nz] - ddof))
     return out
 
 
@@ -377,12 +395,23 @@ def masked_corr(x: np.ndarray, y: np.ndarray, valid_mask: np.ndarray, *, min_per
     yv, _ = _require_fp64_3d(y, mask)
     eff = mask & ~np.isnan(xv) & ~np.isnan(yv)
     count = eff.sum(axis=2, dtype=np.int64)
+    all_fin = (~eff | (np.isfinite(xv) & np.isfinite(yv))).all(axis=2)
     dx = np.where(eff, xv - masked_mean(xv, eff, min_count=1)[..., None], 0.0)
     dy = np.where(eff, yv - masked_mean(yv, eff, min_count=1)[..., None], 0.0)
-    denom = np.sqrt((dx * dx).sum(axis=2, dtype=np.float64) * (dy * dy).sum(axis=2, dtype=np.float64))
-    ok = (count >= max(2, int(min_periods))) & (denom > 0.0) & ~(_is_constant_valid(xv, eff) | _is_constant_valid(yv, eff))
+    sx = np.where(eff, np.abs(dx), 0.0).max(axis=2)
+    sy = np.where(eff, np.abs(dy), 0.0).max(axis=2)
+    valid_pair = (
+        (count >= max(2, int(min_periods))) & all_fin
+        & np.isfinite(sx) & np.isfinite(sy) & (sx > 0.0) & (sy > 0.0)
+        & ~(_is_constant_valid(xv, eff) | _is_constant_valid(yv, eff))
+    )
     out = np.full(count.shape, np.nan, dtype=np.float64)
-    out[ok] = np.clip((dx * dy).sum(axis=2, dtype=np.float64)[ok] / denom[ok], -1.0, 1.0)
+    if valid_pair.any():
+        ux = np.where(eff, dx / np.where(valid_pair, sx, 1.0)[..., None], 0.0)
+        uy = np.where(eff, dy / np.where(valid_pair, sy, 1.0)[..., None], 0.0)
+        denom = np.sqrt((ux * ux).sum(axis=2, dtype=np.float64)) * np.sqrt((uy * uy).sum(axis=2, dtype=np.float64))
+        ok = valid_pair & (denom > 0.0)
+        out[ok] = np.clip((ux * uy).sum(axis=2, dtype=np.float64)[ok] / denom[ok], -1.0, 1.0)
     return out
 
 

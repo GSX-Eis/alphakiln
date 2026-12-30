@@ -2583,6 +2583,7 @@ class _RichTensorTwoStageFactor:
         self.ENABLE_STAGE1_TENSOR = enable_tensor
         self.dynamic_pool_mode = dynamic_pool_mode
         self.window_days = window_days
+        self._factor_pool_mask_fn = None
         self.session_calls = 0
         self.tensor_calls = 0
         self.last_tensor_view = None
@@ -2647,8 +2648,12 @@ class _RichTensorTwoStageFactor:
 
     def calculate_daily_from_reduced(self, daily_panel: pd.DataFrame) -> pd.DataFrame:
         ordered = daily_panel.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").copy()
-        # Cross-sectional mean centering of intra_ret + rolling time-series sum for I4/I1 sensitivity.
-        cs_mean = ordered.groupby("session_id", sort=False)["intra_ret"].transform("mean")
+        # In factor-managed dynamic_pool_mode, filter out-of-pool rows before cross-sectional aggregation.
+        intra_for_cs = ordered["intra_ret"]
+        if self.dynamic_pool_mode == "factor" and callable(self._factor_pool_mask_fn):
+            in_pool = np.asarray(self._factor_pool_mask_fn(self, ordered), dtype=bool)
+            intra_for_cs = intra_for_cs.where(in_pool)
+        cs_mean = intra_for_cs.groupby(ordered["session_id"], sort=False).transform("mean")
         rel_ret = ordered["intra_ret"] - cs_mean
         rolled_ret = rel_ret.groupby(ordered["instrument_id"], sort=False).transform(
             lambda s: s.rolling(self.window_days, min_periods=1).mean()
@@ -2662,6 +2667,8 @@ def _materialize_stage1_to_daily(factor: Any, grid: pd.DataFrame, *, pool_mask_f
     from utils.contracts.factor_bridge import session_daily_frame
     from utils.factor_core.intraday_streaming import eval_stage2_daily_panel, reduce_stage1_bar_grid
 
+    if getattr(factor, "dynamic_pool_mode", None) == "factor" and hasattr(factor, "_factor_pool_mask_fn"):
+        factor._factor_pool_mask_fn = pool_mask_fn
     s1 = reduce_stage1_bar_grid(factor, grid, pool_mask_fn=pool_mask_fn, per_session=True, read_only=True)
     s2 = eval_stage2_daily_panel(factor, s1, pool_mask_fn=pool_mask_fn)
     daily_grid = s1[["timestamp_utc", "instrument_id", "session_id"]]
@@ -2721,13 +2728,23 @@ def test_nere3706_s2_1_tensor_fp64_parity_readonly_and_batch_sharing(
     tv.attrs["meta"]["tags"].append("poison")
     assert grid.attrs["meta"]["tags"] == ["orig"]
 
-    # Reject FP32 downgrade outputs (mapping and DataFrame).
+    # Reject FP32 downgrade outputs (mapping, float32 DataFrame, and boxed object float32 DataFrame).
     class _Fp32Factor(_RichTensorTwoStageFactor):
         def reduce_intraday_tensor(self, tensor_view):
             return {"bad": np.ones((tensor_view.n_sessions, tensor_view.n_instruments), dtype=np.float32)}
 
+    class _BoxedFloat32Factor(_RichTensorTwoStageFactor):
+        def reduce_intraday_tensor(self, tensor_view):
+            return pd.DataFrame({
+                "session_id": [tensor_view.sessions[0]],
+                "instrument_id": [tensor_view.instruments[0]],
+                "v": pd.Series([np.float32(1.25)], dtype=object),
+            })
+
     with pytest.raises(TypeError, match="float64"):
         reduce_stage1_bar_grid(_Fp32Factor(), grid)
+    with pytest.raises(TypeError, match="float64"):
+        reduce_stage1_bar_grid(_BoxedFloat32Factor(), grid)
 
     # End-to-end batch_materialize_bar_factors K-factor sharing builds base tensor O(1) per chunk.
     slot, days = _cn_eq_batch_shared_slot_5m
@@ -2827,11 +2844,12 @@ def test_nere3706_s2_2_i2_irregular_calendar_sparse_and_no_zero_pollution() -> N
 
 @pytest.mark.parametrize(
     "bad_kind",
-    ["duplicate_keys", "cross_session_collision", "non_utc_ts", "missing_field", "prepare_slice", "byte_limit"],
+    ["duplicate_keys", "cross_session_collision", "non_utc_ts", "missing_field", "unhashable_field", "prepare_slice", "byte_limit"],
 )
-def test_nere3706_s2_2_fail_closed_fallback_to_pandas(bad_kind: str) -> None:
+def test_nere3706_s2_2_fail_closed_fallback_to_pandas(bad_kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """NERE-3706 S2-2: invalid/unsafe grids auto fail-closed to Pandas reduce_intraday_session with matching results."""
     from utils.factor_core.intraday_streaming import reduce_stage1_bar_grid
+    from utils.slots import intraday_tensor_stage1 as ts_mod
     from utils.slots.intraday_tensor_stage1 import build_intraday_stage1_tensor_view
 
     grid = _make_synthetic_5min_grid(["2026-01-05", "2026-01-06"], ["A.XSHG", "B.XSHE"], seed=203)
@@ -2870,6 +2888,12 @@ def test_nere3706_s2_2_fail_closed_fallback_to_pandas(bad_kind: str) -> None:
         out_ref = reduce_stage1_bar_grid(fac_ref, grid)
         assert fac_ten.tensor_calls == 0 and fac_ten.session_calls == 2
         pd.testing.assert_frame_equal(out_ten, out_ref)
+    elif bad_kind == "unhashable_field":
+        fac_ten.STAGE1_TENSOR_FIELDS = [["close"]]  # type: ignore[assignment]
+        out_ten = reduce_stage1_bar_grid(fac_ten, grid)
+        out_ref = reduce_stage1_bar_grid(fac_ref, grid)
+        assert fac_ten.tensor_calls == 0 and fac_ten.session_calls == 2
+        pd.testing.assert_frame_equal(out_ten, out_ref)
     elif bad_kind == "prepare_slice":
         seen: list[int] = []
         out_ten = reduce_stage1_bar_grid(fac_ten, grid, prepare_slice=lambda df: (seen.append(len(df)), df)[1])
@@ -2878,27 +2902,39 @@ def test_nere3706_s2_2_fail_closed_fallback_to_pandas(bad_kind: str) -> None:
         pd.testing.assert_frame_equal(out_ten, out_ref)
     else:
         assert build_intraday_stage1_tensor_view(grid, max_tensor_bytes=64) is None
+        orig_build = ts_mod.build_intraday_stage1_tensor_view
+        monkeypatch.setattr(
+            "utils.factor_core.intraday_streaming.build_intraday_stage1_tensor_view",
+            lambda *a, **kw: orig_build(*a, max_tensor_bytes=64, **kw),
+        )
+        out_ten = reduce_stage1_bar_grid(fac_ten, grid)
+        out_ref = reduce_stage1_bar_grid(fac_ref, grid)
+        assert fac_ten.tensor_calls == 0 and fac_ten.session_calls == 2
+        pd.testing.assert_frame_equal(out_ten, out_ref)
 
 
 @pytest.mark.parametrize("dynamic_pool_mode", ["both", "raw", "factor"])
 def test_nere3706_s2_3_i4_dynamic_pool_reentry_and_halt(dynamic_pool_mode: str) -> None:
-    """NERE-3706 S2-3 (I4): [0..4] in-pool, [5..9] out-of-pool/halted (missing/unobs/vol=0), [10..15] re-entry parity."""
+    """NERE-3706 S2-3 (I4): [0..4] in-pool, [5..9] out-of-pool/halted (missing/unobs/vol=0), [10..15] re-entry & poison isolation."""
     sessions = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-01-05", periods=16)]
     insts = ["A.XSHG", "B.XSHE", "C.XSHG"]
-    grid = _make_synthetic_5min_grid(sessions, insts, seed=303)
+    base_grid = _make_synthetic_5min_grid(sessions, insts, seed=303)
 
     # Simulate halt patterns for A during [5..9]: day 6 dropped bars, day 7 observed=False, day 8 volume=0.
-    drop_d6 = (grid["session_id"] == sessions[6]) & (grid["instrument_id"] == "A.XSHG")
-    grid = grid.loc[~drop_d6].reset_index(drop=True)
-    m_d7 = (grid["session_id"] == sessions[7]) & (grid["instrument_id"] == "A.XSHG")
-    grid.loc[m_d7, "observed"] = False
-    grid.loc[m_d7, ["open", "close", "volume", "amount"]] = 1e8
-    m_d8 = (grid["session_id"] == sessions[8]) & (grid["instrument_id"] == "A.XSHG")
-    grid.loc[m_d8, ["volume", "amount"]] = 0.0
+    drop_d6 = (base_grid["session_id"] == sessions[6]) & (base_grid["instrument_id"] == "A.XSHG")
+    base_grid = base_grid.loc[~drop_d6].reset_index(drop=True)
+    m_d7 = (base_grid["session_id"] == sessions[7]) & (base_grid["instrument_id"] == "A.XSHG")
+    base_grid.loc[m_d7, "observed"] = False
+    base_grid.loc[m_d7, ["open", "close", "volume", "amount"]] = 1e8
+    m_d8 = (base_grid["session_id"] == sessions[8]) & (base_grid["instrument_id"] == "A.XSHG")
+    base_grid.loc[m_d8, ["volume", "amount"]] = 0.0
+
+    # Poison out-of-pool days 5 & 9 for A in ALL modes (both/raw AND factor) to prove zero cross-sectional pollution of B/C.
+    poisoned_grid = base_grid.copy()
+    m_oop_raw = poisoned_grid["session_id"].isin([sessions[5], sessions[9]]) & (poisoned_grid["instrument_id"] == "A.XSHG")
+    poisoned_grid.loc[m_oop_raw, "close"] *= 2.0
     if dynamic_pool_mode != "factor":
-        # Poison out-of-pool days 5 & 9 for A; must be completely masked before Stage-1 and never pollute B/C cross-section.
-        m_oop_raw = grid["session_id"].isin([sessions[5], sessions[9]]) & (grid["instrument_id"] == "A.XSHG")
-        grid.loc[m_oop_raw, ["open", "close", "volume", "amount"]] = 1e8
+        poisoned_grid.loc[m_oop_raw, ["open", "close", "volume", "amount"]] = 1e8
 
     oop_sessions = set(sessions[5:10])
     pm_calls = 0
@@ -2908,33 +2944,38 @@ def test_nere3706_s2_3_i4_dynamic_pool_reentry_and_halt(dynamic_pool_mode: str) 
         pm_calls += 1
         return ~((frame["instrument_id"] == "A.XSHG") & frame["session_id"].isin(oop_sessions)).to_numpy(dtype=bool)
 
-    fac_ref = _RichTensorTwoStageFactor(enable_tensor=False, dynamic_pool_mode=dynamic_pool_mode, window_days=3)
-    fac_ten = _RichTensorTwoStageFactor(enable_tensor=True, dynamic_pool_mode=dynamic_pool_mode, window_days=3)
+    def _run(grid_in: pd.DataFrame, *, enable_tensor: bool) -> tuple[_RichTensorTwoStageFactor, pd.DataFrame]:
+        fac = _RichTensorTwoStageFactor(enable_tensor=enable_tensor, dynamic_pool_mode=dynamic_pool_mode, window_days=3)
+        if dynamic_pool_mode == "factor":
+            from utils.contracts.factor_bridge import session_daily_frame
+            from utils.factor_core.intraday_streaming import eval_stage2_daily_panel, reduce_stage1_bar_grid
 
-    if dynamic_pool_mode == "factor":
-        # Contract: dynamic_pool_mode == "factor" must not invoke pool_mask_fn inside reduce_stage1_bar_grid.
-        from utils.factor_core.intraday_streaming import eval_stage2_daily_panel, reduce_stage1_bar_grid
-        from utils.contracts.factor_bridge import session_daily_frame
+            def _forbid_pm(*_a, **_kw):
+                raise AssertionError("pool_mask_fn must not be called in Stage-1 when dynamic_pool_mode=='factor'")
 
-        def _forbid_pm(*_a, **_kw):
-            raise AssertionError("pool_mask_fn must not be called in Stage-1 when dynamic_pool_mode=='factor'")
+            fac._factor_pool_mask_fn = _pool_mask_fn
+            s1 = reduce_stage1_bar_grid(fac, grid_in, pool_mask_fn=_forbid_pm, per_session=True, read_only=True)
+            daily = session_daily_frame(eval_stage2_daily_panel(fac, s1, pool_mask_fn=_pool_mask_fn), s1[["timestamp_utc", "instrument_id", "session_id"]])
+            return fac, daily
+        _, daily = _materialize_stage1_to_daily(fac, grid_in, pool_mask_fn=_pool_mask_fn)
+        return fac, daily
 
-        s1_ref = reduce_stage1_bar_grid(fac_ref, grid, pool_mask_fn=_forbid_pm, per_session=True, read_only=True)
-        s1_ten = reduce_stage1_bar_grid(fac_ten, grid, pool_mask_fn=_forbid_pm, per_session=True, read_only=True)
-        daily_ref = session_daily_frame(eval_stage2_daily_panel(fac_ref, s1_ref, pool_mask_fn=_pool_mask_fn), s1_ref[["timestamp_utc", "instrument_id", "session_id"]])
-        daily_ten = session_daily_frame(eval_stage2_daily_panel(fac_ten, s1_ten, pool_mask_fn=_pool_mask_fn), s1_ten[["timestamp_utc", "instrument_id", "session_id"]])
-    else:
-        s1_ref, daily_ref = _materialize_stage1_to_daily(fac_ref, grid, pool_mask_fn=_pool_mask_fn)
-        s1_ten, daily_ten = _materialize_stage1_to_daily(fac_ten, grid, pool_mask_fn=_pool_mask_fn)
-        assert pm_calls > 0
+    fac_ref, daily_ref = _run(poisoned_grid, enable_tensor=False)
+    fac_ten, daily_ten = _run(poisoned_grid, enable_tensor=True)
+    fac_base, daily_base = _run(base_grid, enable_tensor=True)
 
     assert fac_ten.tensor_calls == 1 and fac_ten.session_calls == 0
+    assert fac_base.tensor_calls == 1 and fac_base.session_calls == 0
+    if dynamic_pool_mode != "factor":
+        assert pm_calls > 0
     # A must be NaN throughout out-of-pool [5..9] and finite upon re-entry [10..15].
     oop_dates = pd.DatetimeIndex(sessions[5:10])
     reentry_dates = pd.DatetimeIndex(sessions[10:16])
     assert daily_ten.loc[oop_dates, "A.XSHG"].isna().all()
     assert daily_ten.loc[reentry_dates, "A.XSHG"].notna().all()
-
+    # Poisoning out-of-pool A must not move in-pool members B/C in ANY dynamic_pool_mode.
+    pd.testing.assert_frame_equal(daily_ten[["B.XSHE", "C.XSHG"]], daily_base[["B.XSHE", "C.XSHG"]])
+    # Exact parity vs per-day Pandas reference across all sessions including re-entry recovery [10..15].
     np.testing.assert_array_equal(daily_ten.isna().to_numpy(), daily_ref.isna().to_numpy())
     fin = daily_ref.notna().to_numpy()
     np.testing.assert_allclose(daily_ten.to_numpy()[fin], daily_ref.to_numpy()[fin], rtol=1e-7, atol=1e-9)
@@ -2961,9 +3002,14 @@ def test_nere3706_s2_4_i1_prefix_invariance(cutoff_idx: int) -> None:
         # Alter pool membership strictly for t > T1.
         return ~((~frame["session_id"].isin(prefix_sessions)) & (frame["instrument_id"] == "C.XSHG")).to_numpy(dtype=bool)
 
-    s1_full, daily_full = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), full_grid, pool_mask_fn=_pool_base)
-    s1_trunc, daily_trunc = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), trunc_grid, pool_mask_fn=_pool_base)
-    s1_mut, daily_mut = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), mut_grid, pool_mask_fn=_pool_mut_future)
+    fac_full = _RichTensorTwoStageFactor(enable_tensor=True)
+    fac_trunc = _RichTensorTwoStageFactor(enable_tensor=True)
+    fac_mut = _RichTensorTwoStageFactor(enable_tensor=True)
+    s1_full, daily_full = _materialize_stage1_to_daily(fac_full, full_grid, pool_mask_fn=_pool_base)
+    s1_trunc, daily_trunc = _materialize_stage1_to_daily(fac_trunc, trunc_grid, pool_mask_fn=_pool_base)
+    s1_mut, daily_mut = _materialize_stage1_to_daily(fac_mut, mut_grid, pool_mask_fn=_pool_mut_future)
+    for fac in (fac_full, fac_trunc, fac_mut):
+        assert fac.tensor_calls == 1 and fac.session_calls == 0
 
     pref_dates = pd.DatetimeIndex(sessions[: cutoff_idx + 1])
     for s1_other, daily_other in ((s1_trunc, daily_trunc), (s1_mut, daily_mut)):
@@ -2997,9 +3043,15 @@ def test_nere3706_s2_5_i7_adjustment_scale_invariance(scale_k: float) -> None:
     scaled["volume"] = scaled["volume"] / scale_k
     # amount = price * volume remains invariant.
 
-    _, daily_ref = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=False), grid)
-    _, daily_base = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), grid)
-    _, daily_scaled = _materialize_stage1_to_daily(_RichTensorTwoStageFactor(enable_tensor=True), scaled)
+    fac_ref = _RichTensorTwoStageFactor(enable_tensor=False)
+    fac_base = _RichTensorTwoStageFactor(enable_tensor=True)
+    fac_scaled = _RichTensorTwoStageFactor(enable_tensor=True)
+    _, daily_ref = _materialize_stage1_to_daily(fac_ref, grid)
+    _, daily_base = _materialize_stage1_to_daily(fac_base, grid)
+    _, daily_scaled = _materialize_stage1_to_daily(fac_scaled, scaled)
+    assert fac_ref.tensor_calls == 0 and fac_ref.session_calls == len(sessions)
+    assert fac_base.tensor_calls == 1 and fac_base.session_calls == 0
+    assert fac_scaled.tensor_calls == 1 and fac_scaled.session_calls == 0
 
     for cand in (daily_base, daily_scaled):
         np.testing.assert_array_equal(cand.isna().to_numpy(), daily_ref.isna().to_numpy())
@@ -3041,3 +3093,115 @@ def test_nere3706_source_closure_and_side_channel_db_guard() -> None:
     finally:
         _ACTIVE_CAUSAL_PROBE_IDS.reset(p_tok)
         _SIDE_CHANNEL_DB_GUARD.reset(g_tok)
+
+
+def test_nere3706_r1_p0_1_tensor_gate_rejects_chunk_dependent_stage1(_cn_eq_batch_shared_db: tuple[Path, list[str]]) -> None:
+    """NERE-3706 R1 P0-1 (I1): cold causal gate rejects chunk-size-dependent reduce_intraday_tensor and passes matching tensor."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.slots.intraday_tensor_stage1 import masked_first, masked_last
+
+    class ChunkDependent(_SharedTwoStage5MinFactor):
+        STAGE1_TENSOR_FIELDS = ("close",)
+
+        def reduce_intraday_session(self, bars: pd.DataFrame) -> pd.DataFrame:
+            keys = bars.loc[bars.observed, ["session_id", "instrument_id"]].drop_duplicates()
+            return keys.assign(intra_ret=1.0)
+
+        def reduce_intraday_tensor(self, view):
+            return {"intra_ret": np.where(view.session_valid_mask, float(view.n_sessions), np.nan)}
+
+    class CleanTensor(_SharedTwoStage5MinFactor):
+        STAGE1_TENSOR_FIELDS = ("open", "close")
+
+        def reduce_intraday_tensor(self, view):
+            o0 = masked_first(view["open"], view.valid_mask)
+            c1 = masked_last(view["close"], view.valid_mask)
+            return {"intra_ret": np.where(np.isfinite(o0) & np.isfinite(c1) & (o0 != 0.0), c1 / o0 - 1.0, np.nan)}
+
+    path, days = _cn_eq_batch_shared_db
+    with duckdb.connect(str(path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="5min", adjustment="none")
+        bad = ChunkDependent(
+            None, "chunk_dependent", days[0], days[5],
+            stock_pool=["000001.XSHE", "000002.XSHE"], slot=slot, data_frequency="5min",
+            output_frequency="1d", analysis_mode="cross_sectional", chunk_sessions=2,
+            pit_enabled=False, window_days=1,
+        )
+        verdict_bad = verify_factor_causality(bad, n_pit_samples=1, use_cache=False)
+        clean = CleanTensor(
+            None, "clean_tensor", days[0], days[5],
+            stock_pool=["000001.XSHE", "000002.XSHE"], slot=slot, data_frequency="5min",
+            output_frequency="1d", analysis_mode="cross_sectional", chunk_sessions=2,
+            pit_enabled=False, window_days=1,
+        )
+        verdict_clean = verify_factor_causality(clean, n_pit_samples=1, use_cache=False)
+    assert verdict_bad.causal_passed is False
+    assert verdict_clean.causal_passed is True
+
+
+def test_nere3706_r1_p0_2_batch_tensor_backing_cannot_change_next_factor(_cn_eq_batch_shared_slot_5m) -> None:
+    """NERE-3706 R1 P0-2: shared tensor backing arrays cannot be re-enabled for write via setflags(write=True)."""
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+    from utils.slots.intraday_tensor_stage1 import masked_first
+
+    class Reader(_SharedTwoStage5MinFactor):
+        STAGE1_TENSOR_FIELDS = ("close",)
+
+        def reduce_intraday_tensor(self, view):
+            return {"intra_ret": masked_first(view["close"], view.valid_mask)}
+
+    class Normalizer(Reader):
+        def reduce_intraday_tensor(self, view):
+            close = view["close"]
+            with pytest.raises(ValueError):
+                close.setflags(write=True)
+            with pytest.raises(ValueError):
+                close[:1].setflags(write=True)
+            return super().reduce_intraday_tensor(view)
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    opts = dict(
+        stock_pool=["000001.XSHE", "000002.XSHE"], slot=slot, data_frequency="5min",
+        output_frequency="1d", analysis_mode="cross_sectional", chunk_sessions=2, window_days=1,
+    )
+    a, b = [
+        _unlock_intraday_streaming_for_test(cls(None, name, days[0], days[3], **opts))
+        for cls, name in [(Normalizer, "normalizer"), (Reader, "reader")]
+    ]
+    pd.testing.assert_frame_equal(batch_materialize_bar_factors([a, b]).results[1], b.get_factor_values())
+
+
+def test_nere3706_r1_p1_2_rejects_budget_before_dense_allocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3706 R1 P1-2: byte/density budget rejects before allocating any dense (S, B) timestamp grid."""
+    from utils.slots import intraday_tensor_stage1 as ts
+
+    days = ["2026-01-05", "2026-01-06"]
+    grid = _make_synthetic_5min_grid(days, ["A.XSHG"], bars_by_session={days[1]: 1})
+    original = ts.np.full
+
+    def checked_full(shape, *args, **kwargs):
+        assert not (isinstance(shape, tuple) and shape == (2, 12))
+        return original(shape, *args, **kwargs)
+
+    monkeypatch.setattr(ts.np, "full", checked_full)
+    assert ts.build_intraday_stage1_tensor_view(grid, max_tensor_bytes=64) is None
+
+
+def test_nere3706_r1_p1_4_masked_stats_match_pandas_at_fp64_boundaries() -> None:
+    """NERE-3706 R1 P1-4: scale-safe masked_corr/masked_std match Pandas on 1e84/1e200 and non-finite [inf, inf]."""
+    from utils.slots.intraday_tensor_stage1 import masked_corr, masked_std
+
+    x = np.array([[[1e84, 2e84, 3e84]]], dtype=np.float64)
+    y = 2.0 * x
+    x_big = np.array([[[1e200, 2e200, 3e200]]], dtype=np.float64)
+    inf = np.array([[[np.inf, np.inf]]], dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        got = masked_corr(x, y, np.ones_like(x, dtype=bool)).item()
+        got_big = masked_corr(x_big, 2.0 * x_big, np.ones_like(x_big, dtype=bool)).item()
+        std_big = masked_std(x_big, np.ones_like(x_big, dtype=bool)).item()
+        std_inf = masked_std(inf, np.ones_like(inf, dtype=bool)).item()
+    assert got == pytest.approx(pd.Series(x.ravel()).corr(pd.Series(y.ravel())))
+    assert got_big == pytest.approx(1.0)
+    assert std_big == pytest.approx(1e200)
+    assert np.isnan(std_inf)

@@ -163,7 +163,16 @@ def reduce_stage1_bar_grid(
             dk.loc[~np.asarray(dp, dtype=bool), "observed"] = False
         return dk
     saved_attrs = bar_grid.attrs
-    if prepare_slice is None and factor_supports_tensor_stage1(factor):
+    in_causal_probe = id(factor) in _ACTIVE_CAUSAL_PROBE_IDS.get()
+    # Keep multi-session per_session=True during causal probes on the independent per-day Pandas reference
+    # so whole-chunk tensor candidates (per_session=False) are cross-checked before issuing streaming proofs.
+    keep_per_session_ref = (
+        in_causal_probe
+        and per_session
+        and len(bar_grid) > 1
+        and not bar_grid["session_id"].eq(bar_grid["session_id"].iloc[0]).all()
+    )
+    if prepare_slice is None and not keep_per_session_ref and factor_supports_tensor_stage1(factor):
         tv = (
             cached_tensor_base.for_factor(pool_mask=(pm if mask_in else None), attrs=saved_attrs)
             if cached_tensor_base is not None
