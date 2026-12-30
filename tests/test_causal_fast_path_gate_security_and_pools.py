@@ -3210,18 +3210,24 @@ def test_nere3705_s1_2_a1_probe_parity_and_cheat_detection(
             assert (shd_r.ok, shd_r.causal_passed, shd_r.failure_reason) == (False, False, ref_r.failure_reason)
 
 
-@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
-def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
-    _nere3705_dyn_pool_18d_db: tuple[Path, list[str]],
-    tmp_path: Path,
-    scale_k: float,
-) -> None:
-    """NERE-3705 S1-5 (I7): batch shared cold causal gate preserves scale invariance under (P'=k*P, V'=V/k, Amt'=Amt)."""
-    import shutil
-    from backtest_and_analysis.evaluation.causal_gate import (
-        batch_verify_factor_causality,
-        verify_factor_causality,
+def assert_cold_gate_scale_parity(ref_frame: pd.DataFrame, scaled_frame: pd.DataFrame, ref_gate, scaled_gate) -> None:
+    """NERE-3705 R2 P1-3: assert cross-scale finite values, NaN mask, and cold causal gate outcome parity."""
+    cols = ["timestamp_utc", "instrument_id"]
+    ref = ref_frame.set_index(cols)["factor_value"].sort_index()
+    scaled = scaled_frame.set_index(cols)["factor_value"].sort_index()
+    assert ref.notna().any()
+    pd.testing.assert_index_equal(ref.index, scaled.index)
+    np.testing.assert_array_equal(ref.isna(), scaled.isna())
+    np.testing.assert_allclose(ref, scaled, rtol=1e-7, atol=1e-9, equal_nan=True)
+    assert (ref_gate.ok, ref_gate.causal_passed, ref_gate.price_scale_invariant) == (
+        scaled_gate.ok, scaled_gate.causal_passed, scaled_gate.price_scale_invariant,
     )
+
+
+@pytest.fixture(scope="module")
+def _nere3705_s1_5_unscaled_ref(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]]):
+    """Module-scoped unscaled batch cold-gate baseline for P1-3 cross-scale numeric parity."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
     from slots.cn_equity_bars import build_cn_equity_bars
 
     src_db, days = _nere3705_dyn_pool_18d_db
@@ -3231,9 +3237,16 @@ def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
         DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
         CAUSAL_VECTORIZED = True
 
+        def __init__(self, *args, **kwargs):
+            self.captured_full: pd.DataFrame | None = None
+            super().__init__(*args, **kwargs)
+
         def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
             ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
-            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / ma - 1.0)
+            out = data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / ma - 1.0)
+            if self.captured_full is None or len(out) > len(self.captured_full):
+                self.captured_full = out.copy()
+            return out
 
     class _NominalPriceFactor(FactorBase):
         DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
@@ -3241,6 +3254,32 @@ def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
 
         def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
             return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"])
+
+    gate_kw = dict(seed=42, n_truncations=1, n_pit_samples=1, use_cache=False)
+    with duckdb.connect(str(src_db), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        common = dict(stock_pool=insts, slot=slot, analysis_mode="cross_sectional")
+        dim_f = _DimlessFactor(None, "dim", days[0], days[-1], **common)
+        nom_f = _NominalPriceFactor(None, "nom", days[0], days[-1], **common)
+        bat = batch_verify_factor_causality([dim_f, nom_f], batch_size=4, **gate_kw)
+    assert dim_f.captured_full is not None
+    return _DimlessFactor, _NominalPriceFactor, insts, gate_kw, dim_f.captured_full, bat.results[0], bat.results[1]
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
+    _nere3705_dyn_pool_18d_db: tuple[Path, list[str]],
+    _nere3705_s1_5_unscaled_ref,
+    tmp_path: Path,
+    scale_k: float,
+) -> None:
+    """NERE-3705 S1-5 / P1-3 (I7): batch shared cold causal gate preserves cross-scale numeric values and gate parity."""
+    import shutil
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    src_db, days = _nere3705_dyn_pool_18d_db
+    dim_cls, nom_cls, insts, gate_kw, ref_dim_frame, ref_dim_gate, ref_nom_gate = _nere3705_s1_5_unscaled_ref
 
     scaled_db = tmp_path / f"i7_gate_{scale_k}.duckdb"
     shutil.copy2(src_db, scaled_db)
@@ -3254,18 +3293,47 @@ def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
             [scale_k, scale_k, scale_k],
         )
 
-    gate_kw = dict(seed=42, n_truncations=2, n_pit_samples=2, use_cache=False)
     with duckdb.connect(str(scaled_db), read_only=True) as conn:
         slot = build_cn_equity_bars(conn, frequency="1d")
         common = dict(stock_pool=insts, slot=slot, analysis_mode="cross_sectional")
-        ref_dim = verify_factor_causality(_DimlessFactor(None, "dim", days[0], days[-1], **common), **gate_kw)
-        ref_nom = verify_factor_causality(_NominalPriceFactor(None, "nom", days[0], days[-1], **common), **gate_kw)
-        bat = batch_verify_factor_causality([
-            _DimlessFactor(None, "dim", days[0], days[-1], **common),
-            _NominalPriceFactor(None, "nom", days[0], days[-1], **common),
-        ], batch_size=4, **gate_kw)
+        dim_f = dim_cls(None, "dim", days[0], days[-1], **common)
+        nom_f = nom_cls(None, "nom", days[0], days[-1], **common)
+        bat = batch_verify_factor_causality([dim_f, nom_f], batch_size=4, **gate_kw)
         assert bat.stats["hits"] == 1
-        assert bat.results[0].price_scale_invariant is True and ref_dim.price_scale_invariant is True
-        assert bat.results[1].price_scale_invariant is False and ref_nom.price_scale_invariant is False
-        assert bat.results[0].semantic_summary() == ref_dim.semantic_summary()
-        assert bat.results[1].semantic_summary() == ref_nom.semantic_summary()
+        assert dim_f.captured_full is not None
+        assert_cold_gate_scale_parity(ref_dim_frame, dim_f.captured_full, ref_dim_gate, bat.results[0])
+        assert bat.results[0].price_scale_invariant is True
+        assert bat.results[1].price_scale_invariant is False
+        assert bat.results[1].semantic_summary() == ref_nom_gate.semantic_summary()
+
+
+def test_nere3705_r2_p1_1_uncached_non_pit_batch_preserves_checks(tmp_path: Path) -> None:
+    """NERE-3705 R2 P1-1: cache-bypassed non-PIT factor in batch_verify_factor_causality matches reference checks."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+    from fixtures.native_cn_equity_mini import OPEN_DAYS, build_native_cn_equity_mini_db
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    class LocalTransform(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            close = data["close"].to_numpy()
+            close[:] *= 2
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=close / data["open"])
+
+    db = build_native_cn_equity_mini_db(tmp_path / "mini.duckdb", include_5m=False)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+
+        def make():
+            return LocalTransform(
+                None, "f", str(OPEN_DAYS[0]), str(OPEN_DAYS[-1]),
+                stock_pool=["000001.XSHE"], slot=slot, analysis_mode="cross_sectional", pit_enabled=False,
+            )
+
+        opts = dict(use_cache=False, n_truncations=2, n_pit_samples=1, seed=42)
+        ref = verify_factor_causality(make(), **opts)
+        run = batch_verify_factor_causality([make()], **opts)
+        assert run.stats["bypasses"] == 1
+        assert run.results[0].semantic_summary() == ref.semantic_summary()

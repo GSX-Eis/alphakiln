@@ -5375,33 +5375,34 @@ def test_nere3705_s1_4_range_aware_unique_join_keys_cache(tmp_path: Path) -> Non
     class _CountingConn:
         def __init__(self, inner: duckdb.DuckDBPyConnection) -> None:
             self._inner = inner
-            self.sql_count = 0
+            self.scan_sql_count = 0
 
-        def execute(self, *args, **kwargs):
-            self.sql_count += 1
-            return self._inner.execute(*args, **kwargs)
+        def execute(self, sql: str, *args, **kwargs):
+            if "equity_adjustment_factors_1d" in sql or "information_schema.columns" in sql:
+                self.scan_sql_count += 1
+            return self._inner.execute(sql, *args, **kwargs)
 
     with duckdb.connect(str(db_path), read_only=True) as ro:
         proxy = _CountingConn(ro)
         # 1. Cold validate [d1..d5] for [A, B] -> SQL runs and populates cache.
         assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B"], start_date=d1, end_date=d5)
-        after_first = proxy.sql_count
+        after_first = proxy.scan_sql_count
         assert after_first > 0
 
-        # 2. Strict subset [d2..d4] for [A] -> cache HIT, zero SQL executed.
+        # 2. Strict subset [d2..d4] for [A] -> cache HIT, zero table/schema scan SQL executed.
         assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A"], start_date=d2, end_date=d4)
-        assert proxy.sql_count == after_first
+        assert proxy.scan_sql_count == after_first
 
         # 3. Expanding window to [d1..d10] must miss and raise NATIVE_JOIN_KEY_DUPLICATE.
         with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
             assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B"], start_date=d1, end_date=d10)
-        assert proxy.sql_count > after_first
+        assert proxy.scan_sql_count > after_first
 
         # 4. Adding unverified instrument C must miss and raise NATIVE_JOIN_KEY_DUPLICATE.
-        before_c = proxy.sql_count
+        before_c = proxy.scan_sql_count
         with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
             assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B", "C"], start_date=d1, end_date=d5)
-        assert proxy.sql_count > before_c
+        assert proxy.scan_sql_count > before_c
 
         # 5. Unbounded instruments=None or dates=None must miss and raise NATIVE_JOIN_KEY_DUPLICATE.
         with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
@@ -5425,4 +5426,33 @@ def test_nere3705_s1_4_range_aware_unique_join_keys_cache(tmp_path: Path) -> Non
         mem.execute("INSERT INTO main.equity_adjustment_factors_1d VALUES ('A', ?, 1.0)", [d2])
         with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
             assert_unique_join_keys(mem, "equity_adjustment_factors_1d", instruments=["A"], start_date=d1, end_date=d2)
+
+
+@pytest.mark.parametrize("case", ["attach_use_catalog_switch", "date_max_boundary"])
+def test_nere3705_r2_join_key_cache_catalog_and_date_max(tmp_path: Path, case: str) -> None:
+    """NERE-3705 R2 (P0-1 / P1-2): join-key cache tracks resolved catalog via ATTACH/USE and handles date.max without overflow."""
+    from slots.cn_equity_bars.native_schema import assert_unique_join_keys
+
+    if case == "attach_use_catalog_switch":
+        original, other = (str(tmp_path / f"{name}.duckdb") for name in ("original", "other"))
+        for path, rows in ((original, 1), (other, 2)):
+            with duckdb.connect(path) as conn:
+                conn.execute(
+                    "CREATE TABLE keys AS SELECT 'A' AS instrument_id, "
+                    "DATE '2026-01-02' AS trade_date FROM range(?)", [rows],
+                )
+        with duckdb.connect(original, read_only=True) as conn:
+            assert_unique_join_keys(conn, "keys")
+            conn.execute(f"ATTACH '{other}' AS second_input (READ_ONLY)")
+            conn.execute("USE second_input")
+            with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+                assert_unique_join_keys(conn, "keys")
+        return
+
+    path = str(tmp_path / "limits.duckdb")
+    with duckdb.connect(path) as conn:
+        conn.execute("CREATE TABLE keys AS SELECT 'A' AS instrument_id, DATE '2026-01-02' AS trade_date")
+    with duckdb.connect(path, read_only=True) as conn:
+        for day in (date(9999, 12, 29), date.max):
+            assert_unique_join_keys(conn, "keys", start_date=day, end_date=day)
 

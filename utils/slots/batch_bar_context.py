@@ -83,15 +83,17 @@ _EXACT_IMMUTABLE_TYPES: frozenset[type] = frozenset({
 
 def _is_immutable_val(v: Any) -> bool:
     t = type(v)
-    if t in _EXACT_IMMUTABLE_TYPES or isinstance(v, np.generic):
+    if t in _EXACT_IMMUTABLE_TYPES:
         return True
+    if isinstance(v, np.generic):
+        return not isinstance(v, np.void) and not getattr(v.dtype, "hasobject", False)
     return t in (tuple, frozenset) and all(_is_immutable_val(x) for x in v)
 
 
 def _has_mutable_objects(arr: np.ndarray) -> bool:
-    if arr.dtype != object or arr.size == 0:
+    if (arr.dtype != object and not arr.dtype.hasobject) or arr.size == 0:
         return False
-    if {type(v) for v in arr.flat} <= _EXACT_IMMUTABLE_TYPES:
+    if arr.dtype == object and {type(v) for v in arr.flat} <= _EXACT_IMMUTABLE_TYPES:
         return False
     return any(not _is_immutable_val(v) for v in arr.flat)
 
@@ -99,10 +101,20 @@ def _has_mutable_objects(arr: np.ndarray) -> bool:
 def _freeze_buffer(buf: Any) -> None:
     if isinstance(buf, np.ndarray):
         buf.setflags(write=False)
-    else:
+    elif buf is not None:
         for attr in ("_ndarray", "_data", "_mask", "_codes"):
             if isinstance(inner := getattr(buf, attr, None), np.ndarray):
                 inner.setflags(write=False)
+
+
+def _freeze_index(idx: pd.Index) -> None:
+    if isinstance(idx, pd.MultiIndex):
+        for lvl in idx.levels:
+            _freeze_index(lvl)
+        for code in idx.codes:
+            _freeze_buffer(code)
+    _freeze_buffer(getattr(idx, "_values", None))
+    _freeze_buffer(getattr(idx, "_data", None))
 
 
 def _freeze_column(series: pd.Series) -> tuple[Any, bool]:
@@ -116,7 +128,7 @@ def _freeze_column(series: pd.Series) -> tuple[Any, bool]:
         return raw, has_mut
     arr = series.array.copy()
     inner = getattr(arr, "_ndarray", None)
-    has_mut = isinstance(inner, np.ndarray) and inner.dtype == object and _has_mutable_objects(inner)
+    has_mut = isinstance(inner, np.ndarray) and (inner.dtype == object or inner.dtype.hasobject) and _has_mutable_objects(inner)
     if has_mut:
         arr = copy.deepcopy(arr)
     _freeze_buffer(arr)
@@ -137,20 +149,17 @@ class _SafeFrozenFrame:
         cols = tuple((col, *_freeze_column(frame.iloc[:, i])) for i, col in enumerate(frame.columns))
         idx = frame.index.copy()
         idx_vals = getattr(idx, "_values", None)
-        idx_mut = isinstance(idx_vals, np.ndarray) and idx_vals.dtype == object and _has_mutable_objects(idx_vals)
+        idx_mut = isinstance(idx_vals, np.ndarray) and (idx_vals.dtype == object or idx_vals.dtype.hasobject) and _has_mutable_objects(idx_vals)
         if idx_mut:
             idx = copy.deepcopy(idx)
-            idx_vals = getattr(idx, "_values", None)
-        if isinstance(idx_vals, np.ndarray):
-            idx_vals.setflags(write=False)
+        _freeze_index(idx)
         return cls(columns=cols, index=idx, index_has_mutable=idx_mut, attrs=_clone_slot_attrs(dict(frame.attrs)))
 
     def _build_shell(self, start: int | None = None, stop: int | None = None, *, attrs: Mapping[str, Any] | None = None) -> pd.DataFrame:
         idx = self.index[start:stop] if start is not None else self.index.copy(deep=False)
         if self.index_has_mutable:
             idx = copy.deepcopy(idx)
-        if isinstance(idx_vals := getattr(idx, "_values", None), np.ndarray):
-            idx_vals.setflags(write=False)
+        _freeze_index(idx)
         col_map: dict[str, Any] = {}
         for name, data, has_mut in self.columns:
             part = data[start:stop] if start is not None else data

@@ -2501,3 +2501,53 @@ def test_nere3705_s1_5_i7_batch_5min_scale_invariance(
         np.testing.assert_array_equal(got.isna().to_numpy(), exp.isna().to_numpy())
         valid = got.notna()
         np.testing.assert_allclose(got.to_numpy()[valid], exp.to_numpy()[valid], rtol=1e-7, atol=1e-9)
+
+
+@pytest.mark.parametrize("field", ["index", "attrs", "object"])
+def test_nere3705_r2_p0_2_frozen_frame_isolates_inputs(field: str) -> None:
+    """NERE-3705 R2 P0-2: _SafeFrozenFrame isolates DatetimeIndex, coverage attrs lists, and np.void object fields."""
+    from utils.slots.batch_bar_context import _SafeFrozenFrame
+
+    rec = np.empty(1, dtype=[("items", object)])
+    rec["items"][0] = [1]
+    values = np.empty(1, dtype=object)
+    values[0] = rec[0]
+    frame = pd.DataFrame({"extra": values}, index=pd.date_range("2026-01-01", periods=1))
+    frame.attrs["raw_coverage_by_instrument"] = {"A": [1]}
+    frozen = _SafeFrozenFrame.from_dataframe(frame)
+    for getter in (frozen.checkout, lambda: frozen.slice_checkout(0, 1)):
+        first = getter()
+        if field == "index":
+            with pytest.raises(ValueError, match="read-only"):
+                first.index.to_numpy(copy=False)[0] = np.datetime64("2030-01-01")
+        elif field == "attrs":
+            first.attrs["raw_coverage_by_instrument"]["A"].append(2)
+            assert getter().attrs["raw_coverage_by_instrument"]["A"] == [1]
+        else:
+            first["extra"].iat[0]["items"].append(2)
+            assert getter()["extra"].iat[0]["items"] == [1]
+
+
+def test_nere3705_r2_p0_3_two_stage_cold_gate_shares_all_chunks(_cn_eq_batch_shared_slot_5m) -> None:
+    """NERE-3705 R2 P0-3: multi-chunk 5min->1d cold causal gate shares every chunk and baseline across K factors with O(1) memory."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    make = lambda prefix: [
+        _SharedTwoStage5MinFactor(
+            None, f"{prefix}{i}", days[0], days[6], stock_pool=["000001.XSHE", "000002.XSHE"],
+            slot=slot, data_frequency="5min", output_frequency="1d",
+            analysis_mode="cross_sectional", chunk_sessions=2, weight=weight,
+        )
+        for i, weight in enumerate((1.0, -0.5))
+    ]
+    opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+    run = batch_verify_factor_causality(make("f"), batch_size=2, **opts)
+    assert all(r.ok and r.causal_passed for r in run.results)
+    assert run.stats["hits"] > 0
+    assert run.stats["misses"] <= 4
+    assert run.stats["baseline_hits"] > 0
+    assert run.stats["evictions"] == 0
+    ref0 = verify_factor_causality(make("f")[0], **opts)
+    assert run.results[0].semantic_summary() == ref0.semantic_summary()
+    assert run.results[0].probe_comparisons == ref0.probe_comparisons
