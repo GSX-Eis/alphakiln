@@ -22,11 +22,13 @@ import pytest
 
 from data_pipeline.extractors import jq_gapfill_factors as fac_mod
 from data_pipeline.extractors.jq_gapfill_factors import (
+    DEFAULT_STOCK_BATCH_SIZE,
     FACTOR_DATA_ALL_COLUMNS,
     FACTOR_DATA_DATASET,
     FACTOR_DATA_TABLE_SPEC,
     HARD_MAX_CELLS,
     JQ_FACTOR_COLUMNS_56,
+    PRODUCTION_MAX_CELLS,
     FactorAxisIntegrityError,
     fetch_factor_values_guarded,
     plan_factor_data_chunks,
@@ -530,28 +532,31 @@ def test_axis_mismatch_recovers_above_min_granularity_and_empty_config_fails_clo
 # Gate 1 R1 P0/P1 regressions (incorporated from Reviewer minimal samples)
 # ---------------------------------------------------------------------------
 def test_r1_p0_1_inclusive_api_range_never_exceeds_cell_limit() -> None:
-    """Gate 1 R1 P0-1: cell ceiling and max_cells_observed account for inclusive [start_date, end_date] span."""
+    """Gate 1 R1 P0-1 / NERE-3728 CE-4: inclusive [start_date, end_date] span respects frozen production window."""
     actual_days = pd.bdate_range("2025-03-03", "2025-03-31")
     stocks = _make_stocks(171)
     calls: list[int] = []
+    stock_counts: list[int] = []
 
     def fetch(securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
         days = actual_days[(actual_days >= start_date) & (actual_days <= end_date)]
         cells = len(days) * len(securities) * len(factors)
         calls.append(cells)
+        stock_counts.append(len(securities))
         if cells > HARD_MAX_CELLS:
             raise RuntimeError("请求的数据量过大")
         return dict.fromkeys(factors, pd.DataFrame(1.0, index=days, columns=securities))
 
     result = fetch_factor_values_guarded(fetch, stocks, list(actual_days[[0, -1]].date))
-    assert max(calls) <= HARD_MAX_CELLS
+    assert max(calls) <= PRODUCTION_MAX_CELLS <= HARD_MAX_CELLS
+    assert max(stock_counts) <= DEFAULT_STOCK_BATCH_SIZE
     assert result.max_cells_observed == max(calls)
     assert len(result.dataframe) == 342
 
     # Planner also respects inclusive trading-day span across sparse dates.
     planned = plan_factor_data_chunks(list(actual_days[[0, -1]].date), {"2025-03": stocks}, stock_batch_size=171)
     assert len(planned) == 2
-    assert all(len(c.config["stocks"]) * len(actual_days) * 56 <= HARD_MAX_CELLS for c in planned)
+    assert all(len(c.config["stocks"]) * len(actual_days) * 56 <= PRODUCTION_MAX_CELLS for c in planned)
 
 
 def test_r1_p0_2_remote_universe_does_not_emit_pre_listing_or_post_delist_rows(
@@ -1077,6 +1082,163 @@ def test_jqdata_namespace_missing_attr_fails_closed_factors(
         get_days("2025-03-03", "2025-03-03")
     with pytest.raises(AttributeError, match="get_factor_values"):
         gfv(securities=["000001.XSHE"], factors=list(JQ_FACTOR_COLUMNS_56), start_date="2025-03-03", end_date="2025-03-03")
+
+
+# ---------------------------------------------------------------------------
+# NERE-3728 CE-1..CE-3: Frozen production window (<=150 stocks, <=193,200 cells)
+# ---------------------------------------------------------------------------
+def test_production_factor_request_window() -> None:
+    """NERE-3728 CE-1: Reviewer minimal counterexample (880 stocks x 4 consecutive days x 56 factors)."""
+    days = tuple(date(2011, 2, 21) + timedelta(days=i) for i in range(4))
+    stocks = [f"S{i:04d}" for i in range(880)]
+    calls: list[tuple[int, int]] = []
+
+    def get_values(*, securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        window = [d for d in days if start_date <= d.isoformat() <= end_date]
+        calls.append((len(securities), len(securities) * len(window) * len(factors)))
+        frame = pd.DataFrame(1.0, index=window, columns=securities)
+        return dict.fromkeys(factors, frame)
+
+    result = fetch_factor_values_guarded(get_values, stocks, days)
+    assert len(result.dataframe) == 3_520
+    assert all(n <= 150 and cells <= 193_200 for n, cells in calls)
+    assert len(calls) == 6
+    assert result.max_cells_observed <= PRODUCTION_MAX_CELLS
+
+
+def test_nere3728_ce2_run_remote_extraction_clamps_legacy_200k_plan_to_production_window(tmp_path: Path) -> None:
+    """NERE-3728 CE-2: existing tier5_factor_plan.json max_cells=200000 clamps cleanly to <=150 stocks / <=193,200 cells."""
+    days = _make_trade_days(date(2025, 7, 1), 23)  # 2025-07 has exactly 23 weekdays
+    stocks = _make_stocks(1_200)
+    cfg_path = tmp_path / "ak_fac_2025-07_g01.config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "chunk_id": "2025-07_g01",
+                "start_date": days[0].isoformat(),
+                "end_date": days[-1].isoformat(),
+                "trade_days": [d.isoformat() for d in days],
+                "stocks": stocks,
+                "factors": list(JQ_FACTOR_COLUMNS_56),
+                "max_cells": HARD_MAX_CELLS,
+                "max_stock_batch": 300,
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[tuple[int, int]] = []
+
+    def get_values(*, securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        window = [d for d in days if start_date <= d.isoformat() <= end_date]
+        calls.append((len(securities), len(securities) * len(window) * len(factors)))
+        frame = pd.DataFrame(1.0, index=window, columns=securities)
+        return dict.fromkeys(factors, frame)
+
+    sidecar = run_remote_extraction(cfg_path, get_factor_values_fn=get_values)
+    assert sidecar["rows"] == 1_200 * 23
+    assert sidecar["api_calls"] == 8
+    assert sidecar["max_cells_observed"] == PRODUCTION_MAX_CELLS
+    assert len(calls) == 8
+    assert all(n == 150 and cells == PRODUCTION_MAX_CELLS for n, cells in calls)
+
+    # Values above HARD_MAX_CELLS or non-positive max_stock_batch still fail closed.
+    bad_cells_cfg = tmp_path / "bad_cells.config.json"
+    bad_cells_cfg.write_text(
+        json.dumps({"chunk_id": "bad_cells", "stocks": stocks[:10], "trade_days": [days[0].isoformat()], "max_cells": HARD_MAX_CELLS + 1}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="max_cells"):
+        run_remote_extraction(bad_cells_cfg, get_factor_values_fn=get_values)
+
+    bad_batch_cfg = tmp_path / "bad_batch.config.json"
+    bad_batch_cfg.write_text(
+        json.dumps({"chunk_id": "bad_batch", "stocks": stocks[:10], "trade_days": [days[0].isoformat()], "max_stock_batch": 0}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="max_stock_batch"):
+        run_remote_extraction(bad_batch_cfg, get_factor_values_fn=get_values)
+
+
+def test_remote_legacy_cell_cap_independent_of_stock_cap(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-1 (NERE-3728): legacy max_cells=200_000 clamps to 193_200 even when stock count <= 150."""
+    days = [d.isoformat() for d in _make_trade_days(date(2025, 7, 1), 24)]
+    stocks = _make_stocks(144)
+    config = tmp_path / "cell_cap.config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "chunk_id": "cell_cap",
+                "stocks": stocks,
+                "trade_days": days,
+                "max_cells": 200_000,
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[int] = []
+
+    def fetch(*, securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        window = [d for d in days if start_date <= d <= end_date]
+        calls.append(len(securities) * len(window) * len(factors))
+        frame = pd.DataFrame(1.0, index=window, columns=securities)
+        return dict.fromkeys(factors, frame)
+
+    result = run_remote_extraction(config, get_factor_values_fn=fetch)
+    assert result["rows"] == 144 * 24
+    assert calls and max(calls) <= 193_200
+    assert len(calls) == 2
+    assert result["max_cells_observed"] == 96_768
+
+
+@pytest.mark.parametrize(
+    ("n_stocks", "start_day", "n_days", "seed"),
+    [
+        pytest.param(174, date(2014, 11, 3), 20, 201411, id="2014-11_g02_174x20"),
+        pytest.param(193, date(2017, 4, 3), 18, 201704, id="2017-04_g02_193x18"),
+    ],
+)
+def test_nere3728_ce3_non_divisible_full_month_batches_and_i1_prefix_invariance(
+    n_stocks: int, start_day: date, n_days: int, seed: int
+) -> None:
+    """NERE-3728 CE-3: non-divisible full-month stock groups stay <=150 stocks / <=193,200 cells and satisfy I1 prefix invariance."""
+    days = _make_trade_days(start_day, n_days)
+    stocks = _make_stocks(n_stocks)
+    panel = _build_synthetic_panel(stocks, days, seed=seed)
+    expected = _panel_to_reference_df(panel, stocks, days)
+    calls: list[tuple[int, int]] = []
+
+    def _recording_fetch(
+        panel_src: dict[str, pd.DataFrame], *, record: bool = True
+    ) -> Any:
+        def _fn(securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+            s_d, e_d = date.fromisoformat(start_date), date.fromisoformat(end_date)
+            sub_days = tuple(d for d in days if s_d <= d <= e_d)
+            span = fac_mod._inclusive_span_days(sub_days)
+            if record:
+                calls.append((len(securities), len(securities) * span * len(factors)))
+            return _slice_panel(panel_src, securities, factors, start_date, end_date)
+        return _fn
+
+    full_res = fetch_factor_values_guarded(_recording_fetch(panel), stocks, days)
+    assert len(calls) == 2
+    assert all(n <= DEFAULT_STOCK_BATCH_SIZE and cells <= PRODUCTION_MAX_CELLS for n, cells in calls)
+    assert full_res.max_cells_observed <= PRODUCTION_MAX_CELLS
+    pd.testing.assert_frame_equal(full_res.dataframe, expected, check_exact=True)
+    pd.testing.assert_frame_equal(full_res.dataframe.isna(), expected.isna())
+
+    # I1 prefix invariance: truncating at midpoint matches full panel with perturbed future values bit-for-bit.
+    cutoff = days[n_days // 2 - 1]
+    perturbed = {k: v.copy() for k, v in panel.items()}
+    future_mask = panel["ACCA"].index > pd.Timestamp(cutoff)
+    for fname in JQ_FACTOR_COLUMNS_56:
+        if fname not in ("roic_ttm", "margin_stability"):
+            perturbed[fname].loc[future_mask] = 1e6
+
+    trunc_res = fetch_factor_values_guarded(_recording_fetch(panel, record=False), stocks, days[: n_days // 2])
+    pert_res = fetch_factor_values_guarded(_recording_fetch(perturbed, record=False), stocks, days)
+    pert_prefix = pert_res.dataframe.loc[pert_res.dataframe["trade_date"] <= cutoff].reset_index(drop=True)
+    pd.testing.assert_frame_equal(trunc_res.dataframe, pert_prefix, check_exact=True)
+    pd.testing.assert_frame_equal(trunc_res.dataframe.isna(), pert_prefix.isna())
 
 
 
