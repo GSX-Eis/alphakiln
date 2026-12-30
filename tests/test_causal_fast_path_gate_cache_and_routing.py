@@ -3571,26 +3571,54 @@ def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_le
         mutated_key = cgc.build_causal_gate_cache_key(fac, **key_kwargs)
     assert mutated_key is not None and mutated_key != cur_key
 
-    stale_dir = cache_dir / cgc._CACHE_SUBDIR
-    stale_dir.mkdir(parents=True, exist_ok=True)
-    stale_pass_payload = {
-        "cache_schema": cgc._CACHE_SCHEMA,
-        "cache_key": legacy_key,
-        "verified_prepared_chunk_sizes": None,
-        "gate_result": {
-            "schema_version": CAUSAL_GATE_SCHEMA_VERSION, "ok": True, "causal_passed": True, "status": "passed",
-            "factor_name": "nere3717_tail_leak", "factor_class": f"{fac_cls.__module__}.{fac_cls.__qualname__}",
-            "fast_path_requested": True, "fast_path_allowed": True, "requested_mode": "auto",
-            "candidate_mode": "vectorized", "resolved_mode": "vectorized", "resolved_reason": "auto_causal_vectorized",
-            "historical_revision": False, "historical_revision_reason": "immutable_no_revision",
-            "checks_performed": ["random_time_truncation"], "seed": 42,
-            "truncation_cutoffs": [], "pit_sample_cutoffs": [], "max_abs_diff": 0.0, "nan_mismatch_count": 0,
-            "failure_reason": None, "mismatched_samples": [], "elapsed_sec": 0.01, "price_scale_invariant": None,
-        },
-    }
-    (stale_dir / f"{legacy_key}.json").write_text(json.dumps(stale_pass_payload), encoding="utf-8")
+    from backtest_and_analysis.evaluation import causal_gate as cg
 
-    gate = verify_factor_causality(fac, cache_dir=cache_dir, use_cache=True)
+    expected_scope = cg.slot_execution_mode.build_causal_gate_scope(fac)
+    legacy_pass_result = cg.CausalGateResult(
+        schema_version=CAUSAL_GATE_SCHEMA_VERSION, ok=True, causal_passed=True, status="passed",
+        factor_name="nere3717_tail_leak", factor_class=f"{fac_cls.__module__}.{fac_cls.__qualname__}",
+        fast_path_requested=True, fast_path_allowed=True, requested_mode="auto",
+        candidate_mode="vectorized", resolved_mode="vectorized", resolved_reason="auto_causal_vectorized",
+        historical_revision=False, historical_revision_reason="immutable_no_revision",
+        checks_performed=("random_time_truncation",), seed=42,
+        truncation_cutoffs=(), pit_sample_cutoffs=(), max_abs_diff=0.0, nan_mismatch_count=0,
+        failure_reason=None, mismatched_samples=(), elapsed_sec=0.01, price_scale_invariant=None,
+        effective_truncation_comparisons=(), effective_pit_comparisons=(), adjustment_policy="none",
+    )
+    cgc.save_causal_gate_cache(
+        cache_dir, legacy_key, legacy_pass_result,
+        causal_gate_scope=expected_scope,
+    )
+
+    # Positive control: legacy green cache is valid and hits both cache loader and public entry under legacy key.
+    legacy_hit = cgc.load_causal_gate_cache(
+        cache_dir, legacy_key, result_cls=cg.CausalGateResult, started=0.0,
+        validate_evidence_fn=cg.validate_causal_gate_evidence,
+        expected_scope=expected_scope,
+    )
+    assert legacy_hit is not None and legacy_hit[0].causal_passed is True
+
+    def _legacy_sha(val: object) -> str:
+        if isinstance(val, dict) and "gate_params" in val:
+            return orig_sha({
+                **val,
+                "gate_params": {k: v for k, v in val["gate_params"].items() if k != "cutoff_sampling_strategy"},
+            })
+        return orig_sha(val)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cgc, "_sha256", _legacy_sha)
+        legacy_gate = verify_factor_causality(fac, cache_dir=cache_dir, use_cache=True)
+    assert legacy_gate.cache_hit is True and legacy_gate.ok is True and legacy_gate.causal_passed is True
+
+    # Under cutoff_sampling_strategy='tail_boundary_v1', legacy green cache misses and tail leak is rejected.
+    fac_new = fac_cls(
+        None, "nere3717_tail_leak", "2026-01-05", "2026-01-07",
+        stock_pool=["BTC-USD", "ETH-USD"], slot=slot,
+        data_frequency="60min", analysis_mode="time_series",
+        pit_enabled=False, cache_dir=str(cache_dir),
+    )
+    gate = verify_factor_causality(fac_new, cache_dir=cache_dir, use_cache=True)
     assert gate.cache_hit is False
     assert (gate.ok, gate.causal_passed, gate.status, gate.failure_reason) == (
         False, False, "failed_rejected", "lookahead_truncation_mismatch",

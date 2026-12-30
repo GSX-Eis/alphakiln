@@ -2621,10 +2621,15 @@ def test_nere3717_tail_probe_coexists_with_high_priority_cutoffs_within_budget(t
     )
     assert len(sel_np) == 3 and set(sel_np) == {boundary[0], period[0], tail}
 
-    # Supplementing active cutoffs preserves originals and selects the active output-window tail.
+    # Rebalancing active cutoffs stays within the 3-slot budget, keeps active output tail, and preserves structural probes.
     output_active = interior[10:-3]
     sup = cg._supplement_active_cutoffs([interior[0], interior[1], tail], interior[10:], output_active, period, 3, rng)
-    assert tail in sup and output_active[-1] in sup
+    assert len(sup) <= 3 and output_active[-1] in sup
+    sup_struct = cg._supplement_active_cutoffs(
+        [period[0], interior[1], tail], interior[10:], interior[-10:-3], period, 3, rng,
+        preserve_priority=period[:1],
+    )
+    assert len(sup_struct) <= 3 and period[0] in sup_struct and interior[-4] in sup_struct
 
     # End-to-end dynamic pool + month-end + NaN gap boundary + tail leak within default 3-slot budget.
     slot, _ = _build_dense_declarative_slot(tmp_path, days=("2026-01-30", "2026-02-02"), frequency="60min")
@@ -2714,3 +2719,30 @@ def test_nere3717_tail_probe_coexists_with_high_priority_cutoffs_within_budget(t
     assert (g_rleak.ok, g_rleak.status, g_rleak.failure_reason) == (
         False, "failed_rejected", "lookahead_truncation_mismatch",
     )
+
+
+@pytest.mark.parametrize("seed", [42, 0])
+def test_nere3717_sparse_warmup_keeps_effective_tail_within_default_budget(seed: int) -> None:
+    """NERE-3717 R1 P1-2: warmup with trailing NaN days keeps effective tail within default 3-slot budget."""
+    dates = pd.bdate_range("2024-01-02", periods=60)
+    raw = pd.DataFrame(dict(date=dates, code="000001.XSHE", close=100.0 + np.arange(60), factor=1.0))
+
+    class _CausalWarmup(FactorBase):
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 18
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            panel = data.pivot(index="date", columns="code", values="close")
+            panel.loc[panel.index >= dates[-2]] = np.nan
+            return panel
+
+    factor = _CausalWarmup(
+        None, f"warmup_{seed}", str(dates[18].date()), str(dates[-1].date()),
+        stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False,
+    )
+    result = verify_factor_causality(factor, seed=seed, use_cache=False)
+    assert result.ok
+    assert dates[-3].isoformat() in result.truncation_cutoffs
+    assert len(result.truncation_cutoffs) <= 3

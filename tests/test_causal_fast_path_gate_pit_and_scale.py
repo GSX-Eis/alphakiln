@@ -2578,7 +2578,8 @@ class Rolling(FactorBase):
     pit = report["effective_pit_comparisons"]
     counts = (sum(row["completed"] for row in trunc), sum(row["completed"] for row in pit))
     assert counts == (5, 5 if policy == "dynamic_pit" else 0)
-    assert any(row["skipped_reason"] == "no_finite_pairs" and not row["completed"] for row in trunc)
+    assert len(trunc) == 5 and all(row["completed"] and row["skipped_reason"] is None for row in trunc)
+    assert all(pd.Timestamp(row["cutoff"]).date().isoformat() >= "2026-02-03" for row in trunc)
     if policy == "dynamic_pit":
         assert any(pd.Timestamp(row["cutoff"]).is_month_end for row in pit)
         assert all(pd.Timestamp(row["cutoff"]).date().isoformat() >= "2026-02-03" for row in pit)

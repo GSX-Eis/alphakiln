@@ -2741,25 +2741,56 @@ def _supplement_active_cutoffs(
     period_cutoffs: list[pd.Timestamp],
     n_truncations: int,
     rng: np.random.Generator,
+    *,
+    preserve_priority: Sequence[pd.Timestamp] = (),
 ) -> list[pd.Timestamp]:
-    """Supplement existing cutoffs with active output-window cutoffs without dropping originals."""
+    """Rebalance cutoffs toward active output-window cutoffs within the n_truncations budget."""
     target_pool = output_active or active_interior
-    if not target_pool:
+    if not target_pool or n_truncations <= 0:
         return cutoffs
-    target_set, orig_set = set(target_pool), set(cutoffs)
-    need_n = min(n_truncations, len(target_pool)) - sum(1 for ts in cutoffs if ts in target_set)
-    if need_n <= 0:
+    budget = n_truncations
+    target_set = set(target_pool)
+    active_set = set(active_interior) if active_interior else target_set
+    active_tail = target_pool[-1]
+    in_target = [ts for ts in cutoffs if ts in target_set]
+    structural_set = set(preserve_priority) if preserve_priority else set(period_cutoffs[:1])
+    if (
+        len(cutoffs) <= budget
+        and len(in_target) >= min(budget, len(target_pool))
+        and (active_tail in in_target or (structural_set and all(ts in structural_set for ts in in_target)))
+    ):
         return cutoffs
-    rem = [ts for ts in target_pool if ts not in orig_set]
-    rem_set = set(rem)
-    active_tail = target_pool[-1] if target_pool[-1] not in orig_set else None
-    extra_priority = _build_truncation_priority(
-        (),
-        period=[p for p in period_cutoffs if p in rem_set],
-        tail_override=active_tail,
-    )
-    extra = _select_cutoffs(rem, need_n, rng, priority=extra_priority)
-    return sorted(dict.fromkeys([*cutoffs, *extra]))
+
+    kept_structural_outside = [
+        ts for ts in cutoffs
+        if ts not in target_set and ts in active_set and ts in structural_set
+    ][: max(0, budget - 1)]
+    target_budget = budget - len(kept_structural_outside)
+    kept_target_structural = [ts for ts in in_target if ts in structural_set]
+    kept_target: list[pd.Timestamp] = list(dict.fromkeys([
+        *kept_target_structural[: max(0, target_budget - 1)],
+        active_tail,
+        *kept_target_structural[max(0, target_budget - 1) :],
+        *[ts for ts in in_target if ts not in structural_set],
+    ]))[:target_budget]
+
+    need_n = min(target_budget, len(target_pool)) - len(kept_target)
+    if need_n > 0:
+        kept_set = set(kept_target)
+        rem = [ts for ts in target_pool if ts not in kept_set]
+        rem_set = set(rem)
+        extra = _select_cutoffs(
+            rem, need_n, rng, priority=[p for p in period_cutoffs if p in rem_set][:1],
+        )
+        kept_target = [*kept_target, *extra]
+
+    selected = list(dict.fromkeys([*kept_structural_outside, *kept_target]))
+    if len(selected) < budget:
+        selected_set = set(selected)
+        selected.extend(
+            [ts for ts in cutoffs if ts in active_set and ts not in selected_set][: budget - len(selected)]
+        )
+    return sorted(selected)
 
 
 def _eval_slot_trunc_clock(
@@ -3274,6 +3305,7 @@ def _verify_slot_factor(
             trunc_cutoffs = _supplement_active_cutoffs(
                 trunc_cutoffs, active_interior, output_active,
                 period_cutoffs, n_truncations, rng,
+                preserve_priority=[*pool_boundary_cutoffs[:1], *boundary_cutoffs[:1], *period_cutoffs[:1]],
             )
             if output_active:
                 extra_probe_tau = output_active[len(output_active) // 2]
@@ -3915,6 +3947,7 @@ def _run_dynamic_bar_truncation_checks(
     if bar_ctx["sample_active"]:
         trunc_cutoffs[:] = _supplement_active_cutoffs(
             trunc_cutoffs, active, [], period_bar_cutoffs, len(trunc_cutoffs), rng,
+            preserve_priority=bar_ctx.get("trunc_preserve_priority", ()),
         )
     for tau in trunc_cutoffs:
         if tau == first_tau and sub_pair_0 is not None:
@@ -4853,7 +4886,10 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
             if state["reason"] is None:
                 _cmp_keys(full_daily, full_out, chunk_out, obs_cutoffs[-1], "stage1_whole_chunk_stage2_parity", "lookahead_stage1_cross_day_leak")
         active = _active_interior(full_out.assign(_av=daily_times.to_numpy()), "_av", interior)
-        trunc_cutoffs = _supplement_active_cutoffs(trunc_cutoffs, active, [], period_cutoffs, len(trunc_cutoffs), rng)
+        trunc_cutoffs = _supplement_active_cutoffs(
+            trunc_cutoffs, active, [], period_cutoffs, len(trunc_cutoffs), rng,
+            preserve_priority=[*pool_cutoffs[:1], *split_cutoffs[:1], *period_cutoffs[:1]],
+        )
         def _eval_prefix(df: pd.DataFrame) -> pd.DataFrame:
             with _scoped_dynamic_pool_prefix(factor, _max_session_ts(df)) as allowed:
                 return _eval_stage2_frame(factor, df.loc[df["instrument_id"].isin(allowed)].copy() if allowed is not None else df)
@@ -4948,6 +4984,7 @@ def _verify_dynamic_bar_grid_factor(
     trunc_priority = _build_truncation_priority(
         interior, primary=pool_bar_cutoffs, secondary=boundary_bar_cutoffs, period=period_bar_cutoffs,
     )
+    bar_ctx["trunc_preserve_priority"] = [*pool_bar_cutoffs[:1], *boundary_bar_cutoffs[:1], *period_bar_cutoffs[:1]]
     trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=trunc_priority)
     bar_ctx["pit_win"] = effective_pit_window(factor)
     # Native equity acceptance needs actual finite observations. Preserve the
@@ -5922,15 +5959,32 @@ def _run_panel_rebalance_pool_probe(
                     if result_start < rts <= pool_key_end:
                         by_date[rts] = set(pool_stocks)
             decision_dates = sorted(by_date)
-            if len(decision_dates) >= 2:
+            raw_probe = orig_raw_fn()
+            raw_dates = (
+                pd.DatetimeIndex(sorted(pd.to_datetime(raw_probe["date"], errors="coerce").dropna().dt.normalize().unique()))
+                if raw_probe is not None and not raw_probe.empty and "date" in raw_probe.columns
+                else rebal_dates
+            )
+            # Collapse decisions sharing the same T-1 bar so prefix slices match full_rebal deduplication.
+            effective_decisions: list[pd.Timestamp] = []
+            last_prior_bar: pd.Timestamp | None = None
+            for d in decision_dates:
+                pos = int(raw_dates.searchsorted(d, side="left"))
+                prior_bar = raw_dates[pos - 1] if pos > 0 else None
+                if effective_decisions and prior_bar == last_prior_bar:
+                    effective_decisions[-1] = d
+                else:
+                    effective_decisions.append(d)
+                    last_prior_bar = prior_bar
+            if len(effective_decisions) >= 2:
                 prior_change = [
-                    decision_dates[i - 1] for i in range(1, len(decision_dates))
-                    if by_date[decision_dates[i]] != by_date[decision_dates[i - 1]]
+                    effective_decisions[i - 1] for i in range(1, len(effective_decisions))
+                    if by_date[effective_decisions[i]] != by_date[effective_decisions[i - 1]]
                 ]
-                candidate_cutoffs = decision_dates[:-1]
+                candidate_cutoffs = effective_decisions[:-1]
             else:
                 prior_change = []
-                candidate_cutoffs = decision_dates
+                candidate_cutoffs = effective_decisions
             observed_set = {c for c in candidate_cutoffs if not _slice_rebal(full_rebal, c).empty}
             first_observed = next(
                 (p for p in prior_change if p in observed_set),
