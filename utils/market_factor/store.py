@@ -243,7 +243,7 @@ class MarketFactorValueStore:
 
     def publish_isolated_attempts(self, run_id: str, **kwargs: Any) -> Any:
         """Pre-clean owned leftovers under writer lock and deterministically commit isolated attempts."""
-        from .attempt_publisher import publish_isolated_attempts as _publish
+        from ._attempt_core import publish_isolated_attempts as _publish
         return _publish(self, run_id, **kwargs)
 
     def verify_store(
