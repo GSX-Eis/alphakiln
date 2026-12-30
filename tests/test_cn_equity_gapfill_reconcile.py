@@ -1735,3 +1735,152 @@ def test_nere3668_r1_p1_2_macro_reconcile_rejects_masked_losses(case: str) -> No
         report = rec.reconcile_table(target, legacy, spec)
     assert report.passed is False
 
+
+# ---- 12. NERE-3703 C1–C2: DATE/TIMESTAMP coalesce_empty & corporate_freeze_events NULL start_date ----
+
+
+@pytest.mark.parametrize("reverse_target", [False, True], ids=["target_asc_legacy_desc", "target_desc_legacy_asc"])
+def test_nere3703_c1_freeze_null_start_date_multidup_reverse_order_reconciles(reverse_target: bool) -> None:
+    """NERE-3703 C1: corporate_freeze_events reconciles NULL start_date (with multi-row ties in opposite order) + non-null rows."""
+    spec = rec.select_specs(["corp.corporate_freeze_events"])[0]
+    assert spec.coalesce_empty_key_columns == ("start_date",)
+    rows = [
+        ("000001.XSHE", "2024-05-10", "HolderNull", None, 200.0, 0.2, 0.0),
+        ("000001.XSHE", "2024-05-10", "HolderNull", None, 1000.0, 1.0, 50.0),
+        ("000001.XSHE", "2024-05-10", "HolderDated", "2024-05-01", 500.0, 0.5, 10.0),
+    ]
+    t_rows = list(reversed(rows)) if reverse_target else list(rows)
+    l_rows = list(rows) if reverse_target else list(reversed(rows))
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_freeze_events("
+            "instrument_id VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number DOUBLE, frozen_total_ratio DOUBLE, unfrozen_number DOUBLE)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.shares_frozen_events("
+            "stock_code VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number DOUBLE, frozen_total_ratio DOUBLE, unfrozen_number DOUBLE)"
+        )
+        t_conn.executemany("INSERT INTO corp.corporate_freeze_events VALUES (?,?,?,?,?,?,?)", t_rows)
+        l_conn.executemany("INSERT INTO main.shares_frozen_events VALUES (?,?,?,?,?,?,?)", l_rows)
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is True, report.reasons
+    assert report.legacy_distinct_keys == 2
+    assert report.matched_keys == 2
+    assert report.key_recall == pytest.approx(1.0)
+    for col in ("frozen_number", "frozen_total_ratio", "unfrozen_number"):
+        assert report.value_metrics[col]["compared"] == 2
+        assert report.value_metrics[col]["within_tol_ratio"] == pytest.approx(1.0)
+        assert report.value_metrics[col]["max_abs_diff"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    ("col_type", "date_col", "coalesce_empty", "expected_sql"),
+    [
+        ("DATE", None, False, 'CAST("start_date" AS DATE)'),
+        ("DATE", None, True, 'COALESCE(CAST(CAST("start_date" AS DATE) AS VARCHAR), \'\')'),
+        ("TIMESTAMP", None, False, 'CAST("start_date" AS DATE)'),
+        ("TIMESTAMP", None, True, 'COALESCE(CAST(CAST("start_date" AS DATE) AS VARCHAR), \'\')'),
+        ("TIMESTAMP WITH TIME ZONE", None, True, 'COALESCE(CAST(CAST("start_date" AS DATE) AS VARCHAR), \'\')'),
+        ("VARCHAR", "start_date", False, 'CAST("start_date" AS DATE)'),
+        ("VARCHAR", "start_date", True, 'COALESCE(CAST(CAST("start_date" AS DATE) AS VARCHAR), \'\')'),
+    ],
+    ids=[
+        "date_false",
+        "date_true",
+        "timestamp_false",
+        "timestamp_true",
+        "timestamptz_true",
+        "date_col_false",
+        "date_col_true",
+    ],
+)
+def test_nere3703_c2_key_sql_date_timestamp_coalesce_contract(
+    col_type: str, date_col: str | None, coalesce_empty: bool, expected_sql: str
+) -> None:
+    """NERE-3703 C2: _key_sql preserves CAST AS DATE when coalesce_empty=False and normalizes to YYYY-MM-DD/'' when True."""
+    assert rec._key_sql("start_date", date_col, {"start_date": col_type}, coalesce_empty=coalesce_empty) == expected_sql
+
+
+@pytest.mark.parametrize("coalesce_enabled", [False, True], ids=["coalesce_false", "coalesce_true"])
+def test_nere3703_c2_timestamp_vs_date_coalesce_and_missing_null_key_recall(coalesce_enabled: bool) -> None:
+    """NERE-3703 C2: TIMESTAMP vs DATE normalizes to YYYY-MM-DD and '' under coalesce_empty=True, keeps NULL non-match when False, and penalizes missing NULL keys."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t_dt (id VARCHAR, start_date DATE, val DOUBLE)")
+        l_conn.execute("CREATE TABLE main.l_dt (id VARCHAR, start_date TIMESTAMP, val DOUBLE)")
+        t_conn.executemany(
+            "INSERT INTO main.t_dt VALUES (?,?,?)",
+            [("A", "2024-05-01", 10.0), ("B", None, 20.0)],
+        )
+        l_conn.executemany(
+            "INSERT INTO main.l_dt VALUES (?,?,?)",
+            [("A", "2024-05-01 15:30:00", 10.0), ("B", None, 20.0)],
+        )
+        spec = rec.ReconcileSpec(
+            "main.t_dt",
+            "main.l_dt",
+            None,
+            None,
+            ("id", "start_date"),
+            value_columns=("val",),
+            min_recall=1.0,
+            coalesce_empty_key_columns=("start_date",) if coalesce_enabled else (),
+        )
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    if coalesce_enabled:
+        assert report.passed is True, report.reasons
+        assert report.matched_keys == 2
+        assert report.key_recall == pytest.approx(1.0)
+    else:
+        assert report.passed is False
+        assert "recall_below_threshold" in report.reasons
+        assert report.matched_keys == 1
+        assert report.key_recall == pytest.approx(0.5)
+
+
+def test_nere3703_c2_freeze_missing_null_start_date_drops_recall_and_unique_dup_fails_closed() -> None:
+    """NERE-3703 C2: missing NULL start_date key lowers recall (never skipped); unique-key duplicate NULLs fail closed."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_freeze_events("
+            "instrument_id VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number DOUBLE, frozen_total_ratio DOUBLE, unfrozen_number DOUBLE)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.shares_frozen_events("
+            "stock_code VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number DOUBLE, frozen_total_ratio DOUBLE, unfrozen_number DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO corp.corporate_freeze_events VALUES ('000001.XSHE','2024-05-10','HolderDated','2024-05-01',500.0,0.5,10.0)"
+        )
+        l_conn.executemany(
+            "INSERT INTO main.shares_frozen_events VALUES (?,?,?,?,?,?,?)",
+            [
+                ("000001.XSHE", "2024-05-10", "HolderDated", "2024-05-01", 500.0, 0.5, 10.0),
+                ("000001.XSHE", "2024-05-10", "HolderNull", None, 200.0, 0.2, 0.0),
+            ],
+        )
+        miss_rep = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["corp.corporate_freeze_events"])[0])
+    assert miss_rep.passed is False
+    assert "recall_below_threshold" in miss_rep.reasons
+    assert miss_rep.legacy_distinct_keys == 2
+    assert miss_rep.matched_keys == 1
+    assert miss_rep.key_recall == pytest.approx(0.5)
+
+    # With require_unique_keys=True + coalesce_empty_key_columns=('start_date',), two NULL DATE keys collapse to '' and trigger duplicate_join_keys.
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t_dt (id VARCHAR, start_date DATE); INSERT INTO main.t_dt VALUES ('B', NULL), ('B', NULL)")
+        l_conn.execute("CREATE TABLE main.l_dt (id VARCHAR, start_date TIMESTAMP); INSERT INTO main.l_dt VALUES ('B', NULL)")
+        dup_spec = rec.ReconcileSpec(
+            "main.t_dt", "main.l_dt", None, None, ("id", "start_date"),
+            require_unique_keys=True, coalesce_empty_key_columns=("start_date",),
+        )
+        dup_rep = rec.reconcile_table(t_conn, l_conn, dup_spec)
+    assert dup_rep.passed is False
+    assert "duplicate_join_keys" in dup_rep.reasons
+    assert dup_rep.special_metrics["target_duplicate_rows"] == 1
+
+
+
