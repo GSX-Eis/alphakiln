@@ -1883,4 +1883,320 @@ def test_nere3703_c2_freeze_missing_null_start_date_drops_recall_and_unique_dup_
     assert dup_rep.special_metrics["target_duplicate_rows"] == 1
 
 
+# ---- 13. NERE-3711 C1–C5: Tier 4 4-Table Preset & details_json Projection Fixes ----
+
+
+@pytest.mark.parametrize(
+    ("case", "expect_pass", "expect_reason"),
+    [
+        ("dual_source_record_id_pass", True, None),
+        ("dup_same_source_record_id", False, "duplicate_join_keys"),
+        ("tamper_report_date", False, "exact_mismatch:report_date"),
+        ("tamper_report_type", False, "exact_mismatch:report_type"),
+    ],
+)
+def test_nere3711_c1_audit_opinion_source_record_id_key_and_tamper_guards(
+    case: str, expect_pass: bool, expect_reason: str | None
+) -> None:
+    """NERE-3711 C1: audit_opinion reconciles via source_record_id while catching duplicate IDs and report_date/type tampering."""
+    spec = rec.select_specs(["alt.event_audit_opinion"])[0]
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.event_audit_opinion("
+            "instrument_id VARCHAR, source_record_id BIGINT, pub_date DATE, report_date DATE, "
+            "report_type VARCHAR, opinion_type_id INTEGER, opinion_type VARCHAR, accounting_firm VARCHAR)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.audit_opinion_events("
+            "stock_code VARCHAR, source_record_id BIGINT, pub_date DATE, report_date DATE, "
+            "report_type VARCHAR, opinion_type_id INTEGER, opinion_type VARCHAR, accounting_firm VARCHAR)"
+        )
+        base_rows = [
+            ("000001.XSHE", 1001, "2024-04-20", "2023-12-31", "annual", 1, "standard_unqualified", "FirmA"),
+            ("000001.XSHE", 1002, "2024-04-20", "2023-12-31", "annual", 2, "unqualified_with_emphasis", "FirmA"),
+        ]
+        t_rows = list(base_rows)
+        l_rows = list(base_rows)
+        if case == "dup_same_source_record_id":
+            l_rows.append(base_rows[0])
+        elif case == "tamper_report_date":
+            t_rows[1] = ("000001.XSHE", 1002, "2024-04-20", "2024-03-31", "annual", 2, "unqualified_with_emphasis", "FirmA")
+        elif case == "tamper_report_type":
+            t_rows[1] = ("000001.XSHE", 1002, "2024-04-20", "2023-12-31", "interim", 2, "unqualified_with_emphasis", "FirmA")
+        t_conn.executemany("INSERT INTO alt.event_audit_opinion VALUES (?,?,?,?,?,?,?,?)", t_rows)
+        l_conn.executemany("INSERT INTO main.audit_opinion_events VALUES (?,?,?,?,?,?,?,?)", l_rows)
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is expect_pass, report.reasons
+    if expect_pass:
+        assert report.legacy_distinct_keys == 2
+        assert report.matched_keys == 2
+        assert report.key_recall == pytest.approx(1.0)
+        for col in ("report_date", "report_type", "opinion_type_id", "opinion_type", "accounting_firm"):
+            assert report.exact_metrics[col]["match_ratio"] == pytest.approx(1.0)
+    else:
+        assert expect_reason in report.reasons
+
+
+@pytest.mark.parametrize(
+    ("case", "expect_pass", "expect_reason"),
+    [
+        ("clean_2025_off_job", True, None),
+        ("missing_2025_off_job_target", False, "recall_below_threshold"),
+        ("dup_2025_off_job_key", False, "duplicate_join_keys"),
+    ],
+)
+def test_nere3711_c2_management_appointment_on_job_filter_and_guards(
+    case: str, expect_pass: bool, expect_reason: str | None
+) -> None:
+    """NERE-3711 C2: management_appointment filters on_job='0' in 2025-01-01..2026-09-30 and catches target gaps/dups."""
+    spec = rec.select_specs(["alt.event_management_appointment"])[0]
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.event_management_appointment("
+            "instrument_id VARCHAR, source_record_id VARCHAR, pub_date DATE, person_id VARCHAR, "
+            "person_name VARCHAR, title_class_id VARCHAR, title VARCHAR, start_date DATE, leave_date DATE, on_job VARCHAR)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.management_appointment_events("
+            "stock_code VARCHAR, source_id VARCHAR, pub_date DATE, person_id VARCHAR, "
+            "person_name VARCHAR, title_class_id VARCHAR, title VARCHAR, start_date DATE, leave_date DATE, on_job VARCHAR)"
+        )
+        valid_off_job = [
+            ("000001.XSHE", "s1", "2025-03-15", "p1", "Alice", "c1", "CFO", "2022-01-01", "2025-03-14", "0"),
+            ("000002.XSHE", "s2", "2026-06-20", "p2", "Bob", "c2", "CTO", "2023-05-01", "2026-06-19", "0"),
+        ]
+        # Target has an active on_job='1' row whose pub_date drifted later; legacy has original on_job='1' + expired 2024-08-01 on_job='0'.
+        t_rows = [
+            *valid_off_job,
+            ("000001.XSHE", "s_active", "2026-02-01", "p3", "Carol", "c3", "CEO", "2024-01-01", None, "1"),
+        ]
+        l_rows = [
+            *valid_off_job,
+            ("000001.XSHE", "s_active", "2025-06-01", "p3", "Carol", "c3", "CEO", "2024-01-01", None, "1"),
+            ("000003.XSHE", "s_old", "2024-08-01", "p4", "Dave", "c4", "Director", "2021-01-01", "2024-07-31", "0"),
+        ]
+        if case == "missing_2025_off_job_target":
+            t_rows = [r for r in t_rows if r[1] != "s2"]
+        elif case == "dup_2025_off_job_key":
+            l_rows.append(valid_off_job[0])
+        t_conn.executemany("INSERT INTO alt.event_management_appointment VALUES (?,?,?,?,?,?,?,?,?,?)", t_rows)
+        l_conn.executemany("INSERT INTO main.management_appointment_events VALUES (?,?,?,?,?,?,?,?,?,?)", l_rows)
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is expect_pass, report.reasons
+    if expect_pass:
+        assert report.target_distinct_keys == 2
+        assert report.legacy_distinct_keys == 2
+        assert report.matched_keys == 2
+        assert report.key_recall == pytest.approx(1.0)
+        for col in ("person_id", "person_name", "title_class_id", "title", "start_date", "leave_date", "on_job"):
+            assert report.exact_metrics[col]["match_ratio"] == pytest.approx(1.0)
+    else:
+        assert expect_reason in report.reasons
+
+
+def test_nere3711_c2_legacy_eq_filters_with_active_lifecycle_carries_params() -> None:
+    """NERE-3711 R1: legacy_eq_filters combines cleanly with legacy_active_lifecycle base_where/base_params."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        l_conn.execute(
+            "CREATE TABLE main.security_master(stock_code VARCHAR, start_date DATE, end_date DATE); "
+            "INSERT INTO main.security_master VALUES ('000001.XSHE', '2020-01-01', '2200-01-01')"
+        )
+        t_conn.execute(
+            "CREATE TABLE main.t_lc(instrument_id VARCHAR, trade_date DATE, tag VARCHAR, flag BOOLEAN); "
+            "INSERT INTO main.t_lc VALUES ('000001.XSHE', '2025-01-02', 'keep', true)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.l_lc(stock_code VARCHAR, date DATE, tag VARCHAR, flag BOOLEAN); "
+            "INSERT INTO main.l_lc VALUES "
+            "('000001.XSHE', '2025-01-02', 'keep', true),"
+            "('000001.XSHE', '2019-06-01', 'keep', true),"
+            "('000001.XSHE', '2025-01-02', 'drop', false)"
+        )
+        spec = rec.ReconcileSpec(
+            "main.t_lc", "main.l_lc", "2019-01-01", "2025-12-31",
+            (("instrument_id", "stock_code"), ("trade_date", "date")),
+            bool_columns=("flag",),
+            special_check="legacy_active_lifecycle",
+            target_eq_filters=(("tag", "keep"),),
+            legacy_eq_filters=(("tag", "keep"),),
+        )
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is True, report.reasons
+    assert report.legacy_distinct_keys == 1
+    assert report.special_metrics["legacy_lifecycle_filtered"] is True
+    assert report.special_metrics["legacy_excluded_out_of_lifecycle_rows"] == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "expect_pass", "expect_reason"),
+    [
+        ("clean_cross_run_id", True, None),
+        ("same_run_id_duplicate", False, "duplicate_join_keys"),
+        ("legacy_has_oi_target_null_fails", False, "value_drift:open_interest"),
+    ],
+)
+def test_nere3711_c3_index_futures_details_json_projection_and_run_id_dedup(
+    case: str, expect_pass: bool, expect_reason: str | None
+) -> None:
+    """NERE-3711 C3: index_futures details_json mode dedups cross-run_id, skips secondary table, and fails closed on same-run_id dups."""
+    spec = rec.select_specs(["alt.derivatives_index_futures_1d"])[0]
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.derivatives_index_futures_1d("
+            "contract_id VARCHAR, trade_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, "
+            "close DOUBLE, volume DOUBLE, money DOUBLE, open_interest DOUBLE)"
+        )
+        t_oi = None if case == "legacy_has_oi_target_null_fails" else 50000.0
+        t_conn.executemany(
+            "INSERT INTO alt.derivatives_index_futures_1d VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                ("IF9999.CCFX", "2024-05-10", 3600.0, 3650.0, 3580.0, 3620.0, 80000.0, 8.6e10, t_oi),
+                ("IM9999.CCFX", "2024-05-10", 5400.0, 5450.0, 5360.0, 5420.0, 60000.0, 6.5e10, t_oi),
+            ],
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_index_futures_daily("
+            "run_id VARCHAR, event_date DATE, details_json VARCHAR)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_derivatives_daily("
+            "run_id VARCHAR, source_table VARCHAR, event_date DATE, details_json VARCHAR)"
+        )
+        if_payload: dict[str, Any] = {
+            "code": "IF9999.CCFX", "open": 3600.0, "high": 3650.0, "low": 3580.0,
+            "close": 3620.0, "volume": 80000.0, "money": 8.6e10,
+        }
+        im_payload: dict[str, Any] = {
+            "code": "IM9999.CCFX", "open": 5400.0, "high": 5450.0, "low": 5360.0,
+            "close": 5420.0, "volume": 60000.0, "money": 6.5e10,
+        }
+        if case == "legacy_has_oi_target_null_fails":
+            if_payload["open_interest"] = 50000.0
+            im_payload["open_interest"] = 30000.0
+        l_rows = [
+            ("r1", "2024-05-10", json.dumps({"code": "IF9999.CCFX", "open": 1.0, "high": 1.0, "low": 1.0, "close": 9999.0, "volume": 1.0, "money": 1.0})),
+            ("r2", "2024-05-10", json.dumps(if_payload)),
+            ("r2", "2024-05-10", json.dumps(im_payload)),
+            ("r2", "2024-05-10", json.dumps({"code": "T2406.CCFX", "open": 104.0, "high": 105.0, "low": 103.5, "close": 104.5, "volume": 100.0, "money": 1e8})),
+        ]
+        if case == "same_run_id_duplicate":
+            l_rows.append(("r2", "2024-05-10", json.dumps(if_payload)))
+        l_conn.executemany("INSERT INTO main.regime_factor1_index_futures_daily VALUES (?,?,?)", l_rows)
+        # Unrelated secondary table rows must not be unioned in details_json mode.
+        l_conn.execute(
+            "INSERT INTO main.regime_factor1_derivatives_daily VALUES ('r2', 'jy.SIF_FinancefutureQuote', '2024-05-10', ?)",
+            [json.dumps({"code": "IF2406.CCFX", "ClosePrice": 3620.0})],
+        )
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is expect_pass, report.reasons
+    if expect_pass:
+        assert report.legacy_distinct_keys == 2
+        assert report.matched_keys == 2
+        assert report.key_recall == pytest.approx(1.0)
+        for col in ("open", "high", "low", "close", "volume", "money"):
+            assert report.value_metrics[col]["within_tol_ratio"] == pytest.approx(1.0)
+        assert report.value_metrics["open_interest"]["compared"] == 0
+    else:
+        assert expect_reason in report.reasons
+
+
+@pytest.mark.parametrize(
+    ("case", "expect_pass", "expect_reason"),
+    [
+        ("clean_all_3_exchanges", True, None),
+        ("same_run_id_quote_duplicate", False, "duplicate_join_keys"),
+    ],
+)
+def test_nere3711_c4_option_daily_details_json_projection_and_exchange_map(
+    case: str, expect_pass: bool, expect_reason: str | None
+) -> None:
+    """NERE-3711 C4: option_daily details_json mode joins via InnerCode, maps 83/90/51 exchanges, drops commodity, and fails closed on same-run_id quote dups."""
+    spec = rec.select_specs(["alt.derivatives_option_daily_1d"])[0]
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.derivatives_option_daily_1d("
+            "contract_id VARCHAR, exchange_code VARCHAR, trade_date DATE, open DOUBLE, high DOUBLE, "
+            "low DOUBLE, close DOUBLE, settle_price DOUBLE, volume DOUBLE, open_interest DOUBLE, exercise_price DOUBLE)"
+        )
+        t_conn.executemany(
+            "INSERT INTO alt.derivatives_option_daily_1d VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("10006001.XSHG", "XSHG", "2024-05-10", 0.12, 0.15, 0.10, 0.14, 0.14, 1200.0, 5000.0, 2.5),
+                ("90001001.XSHE", "XSHE", "2024-05-10", 0.22, 0.25, 0.20, 0.24, 0.24, 800.0, 3000.0, 3.0),
+                ("IO2406-C-3500.CCFX", "CCFX", "2024-05-10", 120.0, 130.0, 115.0, 125.0, 126.0, 400.0, 2000.0, 3500.0),
+            ],
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_derivatives_daily("
+            "run_id VARCHAR, source_table VARCHAR, event_date DATE, details_json VARCHAR)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_option_contract_events("
+            "run_id VARCHAR, source_table VARCHAR, details_json VARCHAR)"
+        )
+        q101 = {"InnerCode": 101, "OpenPrice": 0.12, "HighPrice": 0.15, "LowPrice": 0.10, "ClosePrice": 0.14, "SettlePrice": 0.14, "Volume": 1200, "OpenInterest": 5000}
+        q_rows = [
+            ("r1", "jy.Opt_DailyQuote", "2024-05-10", json.dumps({**q101, "ClosePrice": 9.99})),
+            ("r2", "jy.Opt_DailyQuote", "2024-05-10", json.dumps(q101)),
+            ("r2", "jy.Opt_DailyQuote", "2024-05-10", json.dumps({"InnerCode": 102, "OpenPrice": 0.22, "HighPrice": 0.25, "LowPrice": 0.20, "ClosePrice": 0.24, "SettlePrice": 0.24, "Volume": 800, "OpenInterest": 3000})),
+            ("r2", "jy.Opt_DailyQuote", "2024-05-10", json.dumps({"InnerCode": 103, "OpenPrice": 120.0, "HighPrice": 130.0, "LowPrice": 115.0, "ClosePrice": 125.0, "SettlePrice": 126.0, "Volume": 400, "OpenInterest": 2000})),
+            ("r2", "jy.Opt_DailyQuote", "2024-05-10", json.dumps({"InnerCode": 104, "OpenPrice": 50.0, "HighPrice": 55.0, "LowPrice": 45.0, "ClosePrice": 52.0, "SettlePrice": 52.0, "Volume": 10, "OpenInterest": 20})),
+            ("r2", "jy.Opt_OptionContract", "2024-05-10", json.dumps({"InnerCode": 101, "StrikePrice": 2.5})),
+            ("r2", "jy.SIF_FinancefutureQuote", "2024-05-10", json.dumps({"InnerCode": 101, "ClosePrice": 999.0})),
+        ]
+        if case == "same_run_id_quote_duplicate":
+            q_rows.append(("r2", "jy.Opt_DailyQuote", "2024-05-10", json.dumps(q101)))
+        l_conn.executemany("INSERT INTO main.regime_factor1_derivatives_daily VALUES (?,?,?,?)", q_rows)
+        l_conn.executemany(
+            "INSERT INTO main.regime_factor1_option_contract_events VALUES (?,?,?)",
+            [
+                ("r1", "jy.Opt_OptionContract", json.dumps({"InnerCode": 101, "Exchange": "83", "ContractCode": "10006001", "TradingCode": "510050C2406M02500", "StrikePrice": 99.0})),
+                ("r2", "jy.Opt_OptionContract", json.dumps({"InnerCode": 101, "Exchange": "83", "ContractCode": "10006001", "TradingCode": "510050C2406M02500", "StrikePrice": 2.5})),
+                ("r2", "jy.Opt_OptionContract", json.dumps({"InnerCode": 101, "Exchange": "83", "ContractCode": "10006001", "TradingCode": "510050C2406M02500", "StrikePrice": 2.5})),
+                ("r2", "jy.Opt_OptionContract", json.dumps({"InnerCode": 102, "Exchange": "90", "ContractCode": "90001001", "TradingCode": "159919C2406M03000", "StrikePrice": 3.0})),
+                ("r2", "jy.Opt_OptionContract", json.dumps({"InnerCode": 103, "Exchange": "51", "ContractCode": "IO2406C3500", "TradingCode": "IO2406-C-3500", "StrikePrice": 3500.0})),
+                ("r2", "jy.Opt_OptionContract", json.dumps({"InnerCode": 104, "Exchange": "13", "ContractCode": "CU2406C70000", "TradingCode": "CU2406C70000", "StrikePrice": 70000.0})),
+            ],
+        )
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is expect_pass, report.reasons
+    if expect_pass:
+        assert report.legacy_distinct_keys == 3
+        assert report.matched_keys == 3
+        assert report.key_recall == pytest.approx(1.0)
+        for col in ("open", "high", "low", "close", "settle_price", "volume", "open_interest", "exercise_price"):
+            assert report.value_metrics[col]["within_tol_ratio"] == pytest.approx(1.0)
+    else:
+        assert expect_reason in report.reasons
+
+
+@pytest.mark.parametrize(
+    "bad_filters",
+    [
+        (("bad col; --", "0"),),
+        (("on_job",),),
+        (("on_job", "0", "extra"),),
+        (("on_job", 0),),
+        ("on_job", "0"),
+    ],
+    ids=["invalid_identifier", "single_elem_tuple", "triple_elem_tuple", "non_str_value", "flat_str_tuple"],
+)
+def test_nere3711_c5_legacy_eq_filters_validation_fails_closed(bad_filters: Any) -> None:
+    """NERE-3711 C5: invalid legacy_eq_filters identifiers or non-2-tuple entries raise ValueError in __post_init__."""
+    with pytest.raises(ValueError):
+        rec.ReconcileSpec("main.t", "main.l", None, None, ("k",), legacy_eq_filters=bad_filters)
+
+
+def test_nere3711_c5_reconcile_spec_retains_legacy_not_null_positional_slot() -> None:
+    """Gate 1 R1 P1-2: adding legacy_eq_filters keeps legacy_not_null_filters at its 28th positional slot."""
+    spec = rec.ReconcileSpec(
+        "main.t", "main.l", None, None, ("k",), (), (), 0.995, 1e-4, 1e-6, True,
+        (), None, 0.995, 0.9999, 0.995, None, None, None, None, None, False, False,
+        (), (), (), (), ("flag",),
+    )
+    assert spec.legacy_not_null_filters == ("flag",)
+    assert spec.legacy_eq_filters == ()
+
+
+
 
