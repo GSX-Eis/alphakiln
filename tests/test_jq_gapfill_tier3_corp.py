@@ -802,15 +802,50 @@ finance = _Finance()
     cfg_path = remote_work / f"ak_div_{chunk.chunk_id}.config.json"
     cfg_path.write_bytes(chunk.canonical_config_bytes())
 
+    cap_chunk = mod.plan_tier3_corp_chunks(
+        "corp.corporate_capital_change_events", start_date="2024-01-01", end_date="2024-12-31", window_years=1,
+    )[0]
+    cap_cfg = remote_work / f"ak_cap_{cap_chunk.chunk_id}.config.json"
+    cap_cfg.write_bytes(cap_chunk.canonical_config_bytes())
+
+    # Execute both standalone CLI scenarios sequentially inside one isolated subprocess to avoid
+    # redundant pandas/pyarrow cold-start overhead while preserving full per-invocation isolation.
+    driver_dir = tmp_path / "_driver"
+    driver_dir.mkdir()
+    driver_script = driver_dir / "run_scenarios.py"
+    driver_script.write_text(
+        "import contextlib, io, json, runpy, sys\n"
+        "script = sys.argv[1]\n"
+        "runs = []\n"
+        "for cfg in sys.argv[2:]:\n"
+        "    sys.modules.pop('jqdata', None)\n"
+        "    buf = io.StringIO()\n"
+        "    sys.argv = [script, '--config', cfg]\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        try:\n"
+        "            runpy.run_path(script, run_name='__main__')\n"
+        "            code = 0\n"
+        "        except SystemExit as exc:\n"
+        "            code = 0 if exc.code is None else exc.code\n"
+        "    runs.append({'returncode': code, 'stdout': buf.getvalue()})\n"
+        "print(json.dumps(runs))\n",
+        encoding="utf-8",
+    )
+
     proc = run_isolated_extractor(
-        standalone_script,
-        ["--config", str(cfg_path)],
+        driver_script,
+        [str(standalone_script), str(cfg_path), str(cap_cfg)],
         cwd=remote_work,
         repo_root=ROOT,
         extra_sys_paths=[remote_site],
     )
     assert proc.returncode == 0, f"Standalone run failed: stdout={proc.stdout}\nstderr={proc.stderr}"
-    payload = json.loads(proc.stdout)
+    runs = json.loads(proc.stdout)
+    assert len(runs) == 2
+
+    div_run, cap_run = runs
+    assert div_run["returncode"] == 0, f"Standalone dividend run failed: {div_run}"
+    payload = json.loads(div_run["stdout"])
     assert payload["rows"] == 3
     assert payload["api_calls"] == 9  # 4 window stage calls + 4 sentinel audits + 1 all-stage-NULL audit
     pq_path = remote_work / f"ak_div_{chunk.chunk_id}.parquet"
@@ -828,20 +863,13 @@ finance = _Finance()
     assert rows["implementation"]["cash_dividend_per_10"] == pytest.approx(3.5)
 
     # Also verify real _default_jq_query_page ORM predicates count missing + sentinel pub_date in standalone mode.
-    cap_chunk = mod.plan_tier3_corp_chunks(
-        "corp.corporate_capital_change_events", start_date="2024-01-01", end_date="2024-12-31", window_years=1,
-    )[0]
-    cap_cfg = remote_work / f"ak_cap_{cap_chunk.chunk_id}.config.json"
-    cap_cfg.write_bytes(cap_chunk.canonical_config_bytes())
-    cap_proc = run_isolated_extractor(
-        standalone_script,
-        ["--config", str(cap_cfg)],
-        cwd=remote_work,
-        repo_root=ROOT,
-        extra_sys_paths=[remote_site],
-    )
-    assert cap_proc.returncode == 0, f"Standalone cap run failed: {cap_proc.stderr}"
-    cap_payload = json.loads(cap_proc.stdout)
+    assert cap_run["returncode"] == 0, f"Standalone cap run failed: {cap_run}"
+    cap_payload = json.loads(cap_run["stdout"])
     assert cap_payload["rows"] == 1
     assert cap_payload["quarantined_rows"] == 2
     assert cap_payload["quarantine_reasons"] == {"missing_pub_date": 1, "sentinel_pub_date": 1}
+    cap_pq_path = remote_work / f"ak_cap_{cap_chunk.chunk_id}.parquet"
+    cap_res_path = remote_work / f"ak_cap_{cap_chunk.chunk_id}.result.json"
+    cap_sidecar, cap_row_count = verify_local_chunk(cap_pq_path, cap_res_path, cap_chunk)
+    assert cap_row_count == 1
+    assert cap_sidecar["chunk_id"] == cap_chunk.chunk_id
