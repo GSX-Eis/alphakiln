@@ -17,7 +17,7 @@ except ImportError:  # Standalone JoinQuant Research execution under isolated PY
     ChunkSpec = DatasetTableSpec = register_table_spec = None  # type: ignore[assignment]
 
 FACTOR_DATA_DATASET, FACTOR_DATA_SCHEMA, FACTOR_DATA_TABLE = "alt.equity_jq_factor_data_1d", "alt", "equity_jq_factor_data_1d"
-HARD_MAX_CELLS, DEFAULT_STOCK_BATCH_SIZE, MIN_STOCK_BATCH_SIZE, MIN_TRADE_DAYS = 200_000, 150, 50, 1
+HARD_MAX_CELLS, PRODUCTION_MAX_CELLS, DEFAULT_STOCK_BATCH_SIZE, MIN_STOCK_BATCH_SIZE, MIN_TRADE_DAYS = 200_000, 193_200, 150, 50, 1
 DEFAULT_SOURCE, DEFAULT_DATA_VERSION = "joinquant_jqfactor", "v1"
 _ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
@@ -187,10 +187,10 @@ def _canonical_config_sha256(cfg: Mapping[str, Any]) -> str:
 def plan_factor_data_chunks(
     trade_days: Sequence[Union[date, str]],
     active_stocks_by_month: Union[Mapping[str, Sequence[str]], Callable[[str, date, date], Sequence[str]], Sequence[str]],
-    *, stock_batch_size: int = DEFAULT_STOCK_BATCH_SIZE, max_cells: int = HARD_MAX_CELLS,
+    *, stock_batch_size: int = DEFAULT_STOCK_BATCH_SIZE, max_cells: int = PRODUCTION_MAX_CELLS,
     factors: Sequence[str] = JQ_FACTOR_COLUMNS_56, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
 ) -> Tuple[Any, ...]:
-    """Plan monthly x stock-batch chunks strictly bounded by ``<= 200,000`` cells per call."""
+    """Plan monthly x stock-batch chunks bounded by ``<= 193,200`` frozen production cells (hard cap ``200,000``)."""
     if isinstance(active_stocks_by_month, (str, bytes)):
         raise TypeError("active_stocks_by_month must not be str/bytes")
     factor_tuple, days = _validate_factors_56(factors), _normalize_trade_days(trade_days)
@@ -275,13 +275,15 @@ def _validate_and_flatten_batch(raw: Any, req_stocks: Tuple[str, ...], req_days:
 
 def fetch_factor_values_guarded(
     get_factor_values_fn: Callable[..., Mapping[str, pd.DataFrame]], stocks: Sequence[str], trade_days: Sequence[Union[date, str]], *,
-    factors: Sequence[str] = JQ_FACTOR_COLUMNS_56, max_cells: int = HARD_MAX_CELLS, min_stock_batch: int = MIN_STOCK_BATCH_SIZE,
-    min_trade_days: int = MIN_TRADE_DAYS, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
+    factors: Sequence[str] = JQ_FACTOR_COLUMNS_56, max_cells: int = PRODUCTION_MAX_CELLS, max_stock_batch: int = DEFAULT_STOCK_BATCH_SIZE,
+    min_stock_batch: int = MIN_STOCK_BATCH_SIZE, min_trade_days: int = MIN_TRADE_DAYS,
+    source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
     stock_listing_bounds: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> FactorFetchResult:
-    """Fetch 56-factor panel with hard 200,000-cell pre-split, recursive bisection, and 429 pass-through."""
+    """Fetch 56-factor panel with frozen production window (<=150 stocks, <=193,200 cells), recursive bisection, and 429 pass-through."""
     factor_tuple, stock_tuple, day_tuple = _validate_factors_56(factors), _normalize_stocks(stocks), _normalize_trade_days(trade_days)
     max_cells = _require_pos_int(max_cells, "max_cells", upper=HARD_MAX_CELLS)
+    max_stock_batch = _require_pos_int(max_stock_batch, "max_stock_batch")
     min_stock_batch, min_trade_days = _require_pos_int(min_stock_batch, "min_stock_batch"), _require_pos_int(min_trade_days, "min_trade_days")
     if max_cells < len(factor_tuple):
         raise ValueError(f"max_cells ({max_cells}) must be >= {len(factor_tuple)}")
@@ -302,9 +304,15 @@ def fetch_factor_values_guarded(
         nonlocal api_calls, api_raw_rows, bisections, max_cells_observed
         est_days = _inclusive_span_days(req_days)
         est_cells = len(req_stocks) * est_days * len(factor_tuple)
+        if est_cells > max_cells and len(req_days) > 1 and est_days > len(req_days):
+            _split(req_stocks, req_days, by_stocks=False)
+            return
+        if len(req_stocks) > max_stock_batch:
+            for start in range(0, len(req_stocks), max_stock_batch):
+                _run(req_stocks[start : start + max_stock_batch], req_days)
+            return
         if est_cells > max_cells:
-            prefer_days = len(req_days) > 1 and est_days > len(req_days)
-            by_stocks = (not prefer_days) and len(req_stocks) > 1 and (len(req_stocks) > min_stock_batch or len(req_days) == 1)
+            by_stocks = len(req_stocks) > 1 and (len(req_stocks) > min_stock_batch or len(req_days) == 1)
             _split(req_stocks, req_days, by_stocks=by_stocks)
             return
         api_calls += 1
@@ -461,9 +469,18 @@ def run_remote_extraction(
         stocks, auto_bounds = def_stocks_bounds(str(cfg["start_date"]), str(cfg["end_date"]))
         if stock_bounds is None:
             stock_bounds = auto_bounds
+    effective_max_cells = min(
+        _require_pos_int(cfg.get("max_cells", PRODUCTION_MAX_CELLS), "max_cells", upper=HARD_MAX_CELLS),
+        PRODUCTION_MAX_CELLS,
+    )
+    effective_max_stock_batch = min(
+        _require_pos_int(cfg.get("max_stock_batch", DEFAULT_STOCK_BATCH_SIZE), "max_stock_batch"),
+        DEFAULT_STOCK_BATCH_SIZE,
+    )
     fetched = fetch_factor_values_guarded(
         get_factor_values_fn or def_gfv, stocks=stocks, trade_days=trade_days, factors=factors,
-        max_cells=cfg.get("max_cells", HARD_MAX_CELLS), min_stock_batch=cfg.get("min_stock_batch", MIN_STOCK_BATCH_SIZE),
+        max_cells=effective_max_cells, max_stock_batch=effective_max_stock_batch,
+        min_stock_batch=cfg.get("min_stock_batch", MIN_STOCK_BATCH_SIZE),
         min_trade_days=cfg.get("min_trade_days", MIN_TRADE_DAYS),
         source=str(cfg.get("source", DEFAULT_SOURCE)), data_version=str(cfg.get("data_version", DEFAULT_DATA_VERSION)),
         stock_listing_bounds=stock_bounds,

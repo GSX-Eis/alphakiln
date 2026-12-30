@@ -2198,5 +2198,58 @@ def test_nere3711_c5_reconcile_spec_retains_legacy_not_null_positional_slot() ->
     assert spec.legacy_eq_filters == ()
 
 
+# ---- 10. NERE-3728 CE-5: alt.equity_jq_factor_data_1d legacy_active_lifecycle filter ----
+
+
+def test_nere3728_ce5_factor_data_legacy_active_lifecycle_filter() -> None:
+    """NERE-3728 CE-5: alt.equity_jq_factor_data_1d excludes pre-IPO/post-delist legacy rows when main.security_master exists."""
+    spec = rec.select_specs(["alt.equity_jq_factor_data_1d"])[0]
+    assert spec.special_check == "legacy_active_lifecycle"
+    col_defs = ", ".join(f'"{c}" DOUBLE' for c in rec.JQ_FACTOR_56_COLUMNS)
+    placeholders = ", ".join("?" for _ in range(2 + len(rec.JQ_FACTOR_56_COLUMNS)))
+    vals = tuple(float(i + 1) * 0.1 for i in range(len(rec.JQ_FACTOR_56_COLUMNS)))
+
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        l_conn.execute(
+            "CREATE TABLE main.security_master(stock_code VARCHAR, start_date DATE, end_date DATE); "
+            "INSERT INTO main.security_master VALUES "
+            "('000001.XSHE', '2020-03-02', '2200-01-01'), "
+            "('000002.XSHE', '2010-01-04', '2020-03-02'), "
+            "('000003.XSHE', '2010-01-04', NULL)"
+        )
+        t_conn.execute(f"CREATE SCHEMA alt; CREATE TABLE alt.equity_jq_factor_data_1d(instrument_id VARCHAR, trade_date DATE, {col_defs})")
+        l_conn.execute(f"CREATE TABLE main.factor_data(stock_code VARCHAR, date DATE, {col_defs})")
+
+        active_rows = [
+            ("000001.XSHE", "2020-03-02", *vals),
+            ("000002.XSHE", "2020-03-02", *vals),
+            ("000003.XSHE", "2020-03-02", *vals),
+        ]
+        ghost_rows = [
+            ("000001.XSHE", "2020-01-02", *vals),  # pre-IPO ghost
+            ("000002.XSHE", "2020-06-02", *vals),  # post-delist ghost
+        ]
+        t_conn.executemany(f"INSERT INTO alt.equity_jq_factor_data_1d VALUES ({placeholders})", active_rows)
+        l_conn.executemany(f"INSERT INTO main.factor_data VALUES ({placeholders})", [*active_rows, *ghost_rows])
+
+        ok_rep = rec.reconcile_table(t_conn, l_conn, spec)
+        assert ok_rep.passed is True, ok_rep.reasons
+        assert ok_rep.special_metrics["legacy_lifecycle_filtered"] is True
+        assert ok_rep.special_metrics["legacy_excluded_out_of_lifecycle_rows"] == 2
+        assert ok_rep.legacy_distinct_keys == 3
+        assert ok_rep.matched_keys == 3
+        assert ok_rep.key_recall == pytest.approx(1.0)
+        assert len(ok_rep.value_metrics) == 56
+        assert all(m["within_tol_ratio"] == pytest.approx(1.0) for m in ok_rep.value_metrics.values())
+
+        # Genuine missing in-lifecycle row must still fail recall_below_threshold.
+        t_conn.execute("DELETE FROM alt.equity_jq_factor_data_1d WHERE instrument_id = '000001.XSHE'")
+        gap_rep = rec.reconcile_table(t_conn, l_conn, spec)
+        assert gap_rep.passed is False
+        assert "recall_below_threshold" in gap_rep.reasons
+        assert gap_rep.special_metrics["legacy_lifecycle_filtered"] is True
+        assert gap_rep.special_metrics["legacy_excluded_out_of_lifecycle_rows"] == 2
+
+
 
 
