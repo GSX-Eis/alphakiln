@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 import json
@@ -381,6 +381,7 @@ def _build_option_json_legacy_from(
 
 def _build_option_legacy_from(
     prim: str, p_types: dict[str, str], sec: str | None, s_types: dict[str, str], l_cols: Sequence[str],
+    val_cols: Collection[str] = (),
 ) -> tuple[str, dict[str, str]]:
     if "details_json" in p_types and "contract_id" not in p_types and "code" not in p_types and sec is not None and "details_json" in s_types:
         p_json_sub = f"(SELECT * FROM {prim} WHERE {_OPTION_JSON_QUOTE_SOURCE_FILTER})" if "source_table" in p_types else prim
@@ -393,7 +394,10 @@ def _build_option_legacy_from(
     out_cols = list(dict.fromkeys((*l_cols, *(("exchange_code",) if "exchange_code" in (p_types | s_types) else ()))))
     meta_cols = [c for c in dict.fromkeys((*out_cols, "trading_code", "exchange_code")) if c.lower() in s_types]
     if sec is None or not s_types or not (use_code or use_cid) or not meta_cols:
+        _reject_bool_value_cols(set(val_cols), p_types)
         return p_standalone, dict(p_types)
+    out_col_names = {o.lower() for o in out_cols}
+    _reject_bool_value_cols({c for c in val_cols if c.lower() in out_col_names}, p_types, s_types)
     meta_aggs = ", ".join(f"ANY_VALUE({_nonempty_str_sql(identifier(c)) if _is_str_col(c, s_types) else identifier(c)}) AS {identifier(c)}" for c in meta_cols)
     joins, aliases = [], []
     if use_code:
@@ -490,8 +494,7 @@ def _build_legacy_from(
         from_sql, eff_types = _build_macro_legacy_from(prim, p_types)
         return from_sql, [], eff_types, (), frozenset()
     if spec.special_check == "option_daily":
-        _reject_bool_value_cols(val_cols, p_types, s_types)
-        from_sql, eff_types = _build_option_legacy_from(prim, p_types, sec, s_types, l_cols)
+        from_sql, eff_types = _build_option_legacy_from(prim, p_types, sec, s_types, l_cols, val_cols)
         return from_sql, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, (), frozenset()
     if spec.special_check == "index_futures" and "details_json" in p_types and "contract_id" not in p_types:
         from_sql, eff_types = _build_index_futures_json_legacy_from(prim, p_types)

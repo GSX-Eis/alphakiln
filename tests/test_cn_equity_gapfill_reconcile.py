@@ -2480,6 +2480,109 @@ def test_nere3734_c5_rejects_legacy_bool_before_projection(branch: str) -> None:
             rec.reconcile_table(target, legacy, spec)
 
 
+# ---- 12. NERE-3742 R1-R4: Option physical BOOLEAN precheck scoped to projected columns ----
 
 
+def test_nere3742_r1_r2_option_unjoined_secondary_bool_ignored() -> None:
+    """NERE-3742 R1/R2: unjoined secondary option table with same-named BOOLEAN column does not abort reconciliation."""
+    # R1: default option_daily preset with empty unjoined secondary containing `"open" BOOLEAN`.
+    preset = rec.select_specs(["alt.derivatives_option_daily_1d"])[0]
+    cols = ", ".join(f'1.0::DOUBLE AS "{c}"' for c in preset.value_columns)
+    keys = "'O1' contract_id, 'XSHG' exchange_code, DATE '2024-01-02'"
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(f"CREATE SCHEMA alt; CREATE TABLE alt.derivatives_option_daily_1d AS SELECT {keys} trade_date, {cols}")
+        l_conn.execute(f"CREATE TABLE main.regime_factor1_derivatives_daily AS SELECT {keys} event_date, {cols}")
+        l_conn.execute('CREATE TABLE main.regime_factor1_option_contract_events (unrelated VARCHAR, "open" BOOLEAN)')
+        r1 = rec.reconcile_table(t_conn, l_conn, preset)
+    assert r1.passed is True, r1.reasons
+    assert r1.matched_keys == 1
+    assert r1.value_metrics["open"]["within_tol_ratio"] == pytest.approx(1.0)
+
+    # R2: custom option_daily spec with populated unjoined secondary containing `TRUE exercise_price`.
+    spec = rec.ReconcileSpec(
+        "main.t", "main.l", None, None, ("contract_id",),
+        value_columns=("exercise_price",), secondary_legacy_table="main.s", special_check="option_daily",
+    )
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t AS SELECT 'O1' contract_id, 10::DOUBLE exercise_price")
+        l_conn.execute("CREATE TABLE main.l AS SELECT 'O1' contract_id, 10::DOUBLE exercise_price")
+        l_conn.execute("CREATE TABLE main.s AS SELECT TRUE exercise_price")
+        r2 = rec.reconcile_table(t_conn, l_conn, spec)
+    assert r2.passed is True, r2.reasons
+    assert r2.value_metrics["exercise_price"]["within_tol_ratio"] == pytest.approx(1.0)
+    assert r2.value_metrics["exercise_price"]["max_abs_diff"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("bool_side", ["primary", "secondary", "both"])
+def test_nere3742_r3_option_json_path_ignores_unreferenced_physical_bool(bool_side: str) -> None:
+    """NERE-3742 R3: option details_json path ignores unreferenced physical BOOLEAN columns on primary/secondary."""
+    spec = rec.select_specs(["alt.derivatives_option_daily_1d"])[0]
+    quote_json = json.dumps({
+        "InnerCode": 101, "OpenPrice": 0.12, "HighPrice": 0.15, "LowPrice": 0.10,
+        "ClosePrice": 0.14, "SettlePrice": 0.14, "Volume": 1200, "OpenInterest": 5000,
+    })
+    contract_json = json.dumps({
+        "InnerCode": 101, "Exchange": "83", "ContractCode": "10006001",
+        "TradingCode": "510050C2406M02500", "StrikePrice": 2.5,
+    })
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.derivatives_option_daily_1d AS "
+            "SELECT '10006001.XSHG' contract_id, 'XSHG' exchange_code, DATE '2024-05-10' trade_date, "
+            '0.12::DOUBLE "open", 0.15::DOUBLE high, 0.10::DOUBLE low, 0.14::DOUBLE "close", '
+            "0.14::DOUBLE settle_price, 1200.0::DOUBLE volume, 5000.0::DOUBLE open_interest, 2.5::DOUBLE exercise_price"
+        )
+        p_extra_col = ', "open" BOOLEAN' if bool_side in ("primary", "both") else ""
+        p_extra_val = ", TRUE" if bool_side in ("primary", "both") else ""
+        l_conn.execute(
+            f"CREATE TABLE main.regime_factor1_derivatives_daily ("
+            f"run_id VARCHAR, source_table VARCHAR, event_date DATE, details_json VARCHAR{p_extra_col})"
+        )
+        l_conn.execute(
+            f"INSERT INTO main.regime_factor1_derivatives_daily VALUES ('r1', 'jy.Opt_DailyQuote', '2024-05-10', ?{p_extra_val})",
+            [quote_json],
+        )
+        s_extra_col = ', "open" BOOLEAN, exercise_price BOOLEAN' if bool_side in ("secondary", "both") else ""
+        s_extra_val = ", FALSE, TRUE" if bool_side in ("secondary", "both") else ""
+        l_conn.execute(
+            f"CREATE TABLE main.regime_factor1_option_contract_events ("
+            f"run_id VARCHAR, source_table VARCHAR, details_json VARCHAR{s_extra_col})"
+        )
+        l_conn.execute(
+            f"INSERT INTO main.regime_factor1_option_contract_events VALUES ('r1', 'jy.Opt_OptionContract', ?{s_extra_val})",
+            [contract_json],
+        )
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is True, report.reasons
+    assert report.matched_keys == 1
+    assert report.value_metrics["open"]["within_tol_ratio"] == pytest.approx(1.0)
+    assert report.value_metrics["exercise_price"]["within_tol_ratio"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["joined_code_secondary_bool", "joined_cid_primary_bool", "joined_cid_secondary_bool", "standalone_primary_bool"],
+)
+def test_nere3742_r4_option_projected_bool_still_rejected(case: str) -> None:
+    """NERE-3742 R4: physical BOOLEAN columns that actually participate in JOIN/COALESCE or standalone fallback raise ValueError."""
+    spec = rec.ReconcileSpec(
+        "main.t", "main.l", None, None, ("contract_id",),
+        value_columns=("exercise_price",), secondary_legacy_table="main.s", special_check="option_daily",
+    )
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t AS SELECT 'O1' contract_id, 10.0::DOUBLE exercise_price")
+        if case == "joined_code_secondary_bool":
+            l_conn.execute("CREATE TABLE main.l AS SELECT 'C1' code, 'O1' contract_id, 10.0::DOUBLE exercise_price")
+            l_conn.execute("CREATE TABLE main.s AS SELECT 'C1' code, 'O1' trading_code, TRUE exercise_price")
+        elif case == "joined_cid_primary_bool":
+            l_conn.execute("CREATE TABLE main.l AS SELECT 'O1' contract_id, TRUE exercise_price")
+            l_conn.execute("CREATE TABLE main.s AS SELECT 'O1' trading_code, 10.0::DOUBLE exercise_price")
+        elif case == "joined_cid_secondary_bool":
+            l_conn.execute("CREATE TABLE main.l AS SELECT 'O1' contract_id, 10.0::DOUBLE exercise_price")
+            l_conn.execute("CREATE TABLE main.s AS SELECT 'O1' contract_id, TRUE exercise_price")
+        else:
+            l_conn.execute("CREATE TABLE main.l AS SELECT 'O1' contract_id, TRUE exercise_price")
+            l_conn.execute("CREATE TABLE main.s AS SELECT 'X' unrelated")
+        with pytest.raises(ValueError, match="Boolean dtype not allowed in numeric column: 'exercise_price'"):
+            rec.reconcile_table(t_conn, l_conn, spec)
 
