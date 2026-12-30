@@ -11,7 +11,7 @@ from typing import Any
 import duckdb
 from utils.data_store import connect_read_only
 from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
-from utils.market_factor.attempt_staging import stage_factor_values_attempt
+from utils.market_factor.attempt_publisher import stage_factor_values_attempt
 from utils.market_factor.schema import validate_factor_id
 from utils.market_factor.store import MarketFactorValueStore
 

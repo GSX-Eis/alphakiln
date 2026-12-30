@@ -1607,9 +1607,21 @@ def test_f1_i7_1d_bar_local_mp_batch_adjustment_scale_invariance(
     np.testing.assert_allclose(v_got[finite], v_ref[finite], rtol=1e-7, atol=1e-9)
 
 
+def test_nere3745_legacy_attempt_publisher_imports() -> None:
+    """NERE-3745 R1 P1-1: preserve legacy attempt_publisher staging imports and MarketFactorValueStore inheritance."""
+    from utils.market_factor import MarketFactorValueStore
+    from utils.market_factor.attempt_publisher import (
+        _AttemptStagingStore,
+        stage_factor_values_attempt,
+    )
+
+    assert callable(stage_factor_values_attempt)
+    assert issubclass(_AttemptStagingStore, MarketFactorValueStore)
+
+
 def test_nere3745_attempt_staging_and_publisher_store_contract(tmp_path: Path) -> None:
     """NERE-3745 T2F-1: _AttemptStagingStore preserves MarketFactorValueStore subclassing and AttemptPublisher validates store contract."""
-    from utils.market_factor.attempt_staging import _AttemptStagingStore
+    from utils.market_factor.attempt_publisher import _AttemptStagingStore
 
     store = MarketFactorValueStore(tmp_path / "live", write_owner="pub")
     proxy = _AttemptStagingStore(store, tmp_path / "attempts", ("run1", 1, "w1", None))
