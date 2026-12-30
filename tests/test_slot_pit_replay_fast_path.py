@@ -3442,11 +3442,11 @@ def _nere3709_s1b1_run(_cn_eq_batch_shared_slot_5m):
     pools = {
         days[0]: ["000001.XSHE", "000002.XSHE"],
         days[2]: ["000001.XSHE"],
-        days[4]: ["000001.XSHE", "000002.XSHE"],
+        days[3]: ["000001.XSHE", "000002.XSHE"],
     }
     specs = ((2, 1.0), (3, -0.5))
     make = lambda idx: _SharedTwoStage5MinFactor(
-        None, f"f{idx}", days[0], days[6],
+        None, f"f{idx}", days[0], days[4],
         slot=slot, data_frequency="5min", output_frequency="1d",
         analysis_mode="cross_sectional", chunk_sessions=2,
         use_dynamic_pool=True, stock_pools_by_period=pools,
@@ -3692,7 +3692,7 @@ def _nere3709_r1_p1_1_run(_cn_eq_batch_shared_slot_5m):
 
     def make(name: str, weight: float) -> _SparseTwoStage:
         return _SparseTwoStage(
-            None, name, days[0], days[6], slot=slot, chunk_sessions=2,
+            None, name, days[0], days[4], slot=slot, chunk_sessions=2,
             stock_pool=["000001.XSHE", "000002.XSHE"], data_frequency="5min",
             output_frequency="1d", analysis_mode="cross_sectional", weight=weight,
         )
@@ -3746,48 +3746,85 @@ def test_nere3709_r1_p1_2_lockstep_reject_disk_cache_parity(
 
 
 @pytest.fixture(scope="module")
-def _nere3709_r2_p1_3_cold_runs(_cn_eq_batch_shared_slot_5m, tmp_path_factory: pytest.TempPathFactory):
+def _nere3709_r2_p1_3_cache_cls(tmp_path_factory: pytest.TempPathFactory):
     import inspect
     from _causal_fast_path_gate_helpers import _write_and_load_factor
-    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
 
     base = tmp_path_factory.mktemp("nere3709_p1_3")
     source = "import pandas as pd\nfrom utils.factor_base import FactorBase\n"
     cls, _ = _write_and_load_factor(base / "cache_factor.py", source + inspect.getsource(_SharedTwoStage5MinFactor))
+    return cls
+
+
+@pytest.mark.parametrize("mode", ["solo", "batch"])
+def test_nere3709_r2_p1_3_shared_slot_connection_disk_cache_parity(
+    _cn_eq_batch_shared_slot_5m,
+    _nere3709_r2_p1_3_cache_cls,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """NERE-3709 R2 P1-3: factors borrowing slot.bar_feed.connection deduplicate source identity and hit disk cache."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    # Keep default suite well under 2s by skipping the full-repo AST source walk while exercising real
+    # _resolve_reliable_data_revision, build_causal_gate_cache_key, and on-disk cache write/load.
+    monkeypatch.setattr(cgc, "_collect_factor_sources", lambda _f: ({"cache_factor.py": "fixed"}, "fixed_fp"))
+    cls = _nere3709_r2_p1_3_cache_cls
+    slot, days = _cn_eq_batch_shared_slot_5m
+    kwargs = dict(
+        slot=slot, data_frequency="5min", output_frequency="1d",
+        analysis_mode="cross_sectional", chunk_sessions=2, window_days=1,
+        stock_pool=["000001.XSHE", "000002.XSHE"],
+    )
+    opts = dict(use_cache=True, n_truncations=1, n_pit_samples=1, cache_dir=tmp_path / f"gate_{mode}")
+    if mode == "solo":
+        cold = verify_factor_causality(cls(slot.bar_feed.connection, "alpha", days[0], days[3], **kwargs), **opts)
+        warm = verify_factor_causality(cls(slot.bar_feed.connection, "alpha", days[0], days[3], **kwargs), **opts)
+        assert cold.ok and warm.ok
+        assert (cold.cache_hit, warm.cache_hit) == (False, True)
+    else:
+        make_pair = lambda: [
+            cls(slot.bar_feed.connection, "alpha", days[0], days[3], weight=1.0, **kwargs),
+            cls(slot.bar_feed.connection, "beta", days[0], days[3], weight=-0.5, **kwargs),
+        ]
+        cold = batch_verify_factor_causality(make_pair(), batch_size=2, max_entries=2, **opts)
+        warm = batch_verify_factor_causality(make_pair(), batch_size=2, max_entries=2, **opts)
+        assert all(r.ok and not r.cache_hit for r in cold.results)
+        assert all(r.ok and r.cache_hit for r in warm.results)
+
+
+@pytest.mark.slow
+def test_nere3709_r2_p1_3_shared_slot_connection_disk_cache_full_closure(
+    _cn_eq_batch_shared_slot_5m,
+    _nere3709_r2_p1_3_cache_cls,
+    tmp_path: Path,
+) -> None:
+    """NERE-3709 R2 P1-3 (slow): full unmocked AST source-closure disk cache parity for solo & batch."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    cls = _nere3709_r2_p1_3_cache_cls
     slot, days = _cn_eq_batch_shared_slot_5m
     kwargs = dict(
         slot=slot, data_frequency="5min", output_frequency="1d",
         analysis_mode="cross_sectional", chunk_sessions=2,
         stock_pool=["000001.XSHE", "000002.XSHE"],
     )
-    solo_opts = dict(use_cache=True, n_truncations=1, n_pit_samples=1, cache_dir=base / "gate_solo")
-    batch_opts = dict(use_cache=True, n_truncations=1, n_pit_samples=1, cache_dir=base / "gate_batch")
+    solo_opts = dict(use_cache=True, n_truncations=1, n_pit_samples=1, cache_dir=tmp_path / "gate_solo")
     solo_cold = verify_factor_causality(cls(slot.bar_feed.connection, "alpha", days[0], days[6], **kwargs), **solo_opts)
+    solo_warm = verify_factor_causality(cls(slot.bar_feed.connection, "alpha", days[0], days[6], **kwargs), **solo_opts)
+    assert solo_cold.ok and solo_warm.ok and (solo_cold.cache_hit, solo_warm.cache_hit) == (False, True)
+
+    batch_opts = dict(use_cache=True, n_truncations=1, n_pit_samples=1, cache_dir=tmp_path / "gate_batch")
     make_pair = lambda: [
         cls(slot.bar_feed.connection, "alpha", days[0], days[6], weight=1.0, **kwargs),
         cls(slot.bar_feed.connection, "beta", days[0], days[6], weight=-0.5, **kwargs),
     ]
     batch_cold = batch_verify_factor_causality(make_pair(), batch_size=2, max_entries=2, **batch_opts)
-    return cls, slot, days, kwargs, solo_opts, batch_opts, solo_cold, batch_cold, make_pair
-
-
-@pytest.mark.parametrize("mode", ["solo", "batch"])
-def test_nere3709_r2_p1_3_shared_slot_connection_disk_cache_parity(
-    _nere3709_r2_p1_3_cold_runs,
-    mode: str,
-) -> None:
-    """NERE-3709 R2 P1-3: factors borrowing slot.bar_feed.connection deduplicate source identity and hit disk cache."""
-    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
-
-    cls, slot, days, kwargs, solo_opts, batch_opts, solo_cold, batch_cold, make_pair = _nere3709_r2_p1_3_cold_runs
-    if mode == "solo":
-        warm = verify_factor_causality(cls(slot.bar_feed.connection, "alpha", days[0], days[6], **kwargs), **solo_opts)
-        assert solo_cold.ok and warm.ok
-        assert (solo_cold.cache_hit, warm.cache_hit) == (False, True)
-    else:
-        warm = batch_verify_factor_causality(make_pair(), batch_size=2, max_entries=2, **batch_opts)
-        assert all(r.ok and not r.cache_hit for r in batch_cold.results)
-        assert all(r.ok and r.cache_hit for r in warm.results)
+    batch_warm = batch_verify_factor_causality(make_pair(), batch_size=2, max_entries=2, **batch_opts)
+    assert all(r.ok and not r.cache_hit for r in batch_cold.results)
+    assert all(r.ok and r.cache_hit for r in batch_warm.results)
 
 
 @pytest.mark.parametrize("vector", ["new_connect", "preheld_swallow"])
@@ -4199,3 +4236,151 @@ def test_nere3745_cached_tensor_base_omitted_when_none(
     monkeypatch.setattr(bsbc, "_build_tensor_base", lambda *a, **kw: sentinel)
     bsbc._reduce_frozen_chunk(_TensorStub(), grid, None, stub_hit, chunk_tensors={}, cache_key="k_hit")
     assert got_cached == [sentinel]
+
+
+# ---------------------------------------------------------------------------
+# NERE-3751: Gate 2 R1 remediation (CB-1, CB-3, CB-5)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("chunk_sessions", [1, 2])
+@pytest.mark.parametrize("mode", ["solo", "batch"])
+def test_nere3751_cb1_single_session_and_tail_chunk_tensor_gate_parity(
+    _cn_eq_batch_shared_slot_5m,
+    chunk_sessions: int,
+    mode: str,
+) -> None:
+    """NERE-3751 G2A-1 (CB-1 / I1): single-session chunks and [2,2,1] tail chunks cross-check tensor vs Pandas."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+    from utils.slots.intraday_tensor_stage1 import masked_first, masked_last
+
+    class _CleanTensor(_SharedTwoStage5MinFactor):
+        STAGE1_TENSOR_FIELDS = ("open", "close")
+
+        def reduce_intraday_tensor(self, view):
+            o0 = masked_first(view["open"], view.valid_mask)
+            c1 = masked_last(view["close"], view.valid_mask)
+            return {"intra_ret": np.where(np.isfinite(o0) & np.isfinite(c1) & (o0 != 0.0), c1 / o0 - 1.0, np.nan)}
+
+    class _SingleSessionDivergentTensor(_CleanTensor):
+        def reduce_intraday_tensor(self, view):
+            out = super().reduce_intraday_tensor(view)
+            if view.n_sessions == 1:
+                out = {"intra_ret": np.where(view.session_valid_mask, out["intra_ret"] + 10.0, np.nan)}
+            return out
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    common = dict(
+        stock_pool=["000001.XSHE", "000002.XSHE"], slot=slot,
+        data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        chunk_sessions=chunk_sessions, pit_enabled=False, window_days=1,
+    )
+    opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+    clean = _CleanTensor(None, "clean_cb1", days[0], days[4], **common)
+    bad = _SingleSessionDivergentTensor(None, "bad_cb1", days[0], days[4], **common)
+    if mode == "solo":
+        v_bad = verify_factor_causality(bad, **opts)
+        v_clean = verify_factor_causality(clean, **opts)
+        assert v_bad.ok is False and v_bad.causal_passed is False
+        assert v_bad.failure_reason == "lookahead_stage1_cross_day_leak"
+        assert v_clean.ok is True and v_clean.causal_passed is True
+    else:
+        bat = batch_verify_factor_causality([clean, bad], batch_size=2, max_entries=2, **opts)
+        assert bat.results[0].ok is True and bat.results[0].causal_passed is True
+        assert bat.results[1].ok is False and bat.results[1].causal_passed is False
+        assert bat.results[1].failure_reason == "lookahead_stage1_cross_day_leak"
+
+
+@pytest.mark.parametrize("use_dynamic_pool", [False, True])
+def test_nere3751_cb3_shared_tensor_view_shape_isolation(
+    _cn_eq_batch_shared_slot_5m,
+    use_dynamic_pool: bool,
+) -> None:
+    """NERE-3751 G2A-2 (CB-3 / I1 / I4): mutating ndarray.shape on shared tensor view cannot corrupt peer factors."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+    from utils.slots.intraday_tensor_stage1 import masked_first, masked_last
+
+    class _CleanReader(_SharedTwoStage5MinFactor):
+        STAGE1_TENSOR_FIELDS = ("open", "close")
+
+        def reduce_intraday_tensor(self, view):
+            o0 = masked_first(view["open"], view.valid_mask)
+            c1 = masked_last(view["close"], view.valid_mask)
+            return {"intra_ret": np.where(np.isfinite(o0) & np.isfinite(c1) & (o0 != 0.0), c1 / o0 - 1.0, np.nan)}
+
+    class _ShapeMutator(_CleanReader):
+        def reduce_intraday_tensor(self, view):
+            out = super().reduce_intraday_tensor(view)
+            view["close"].shape = (view["close"].size,)
+            view.valid_mask.shape = (view.valid_mask.size,)
+            view.timestamp_ns.shape = (view.timestamp_ns.size,)
+            return out
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    pools = {days[0]: ["000001.XSHE", "000002.XSHE"], days[2]: ["000001.XSHE"]}
+    common: dict[str, Any] = dict(
+        stock_pool=["000001.XSHE", "000002.XSHE"], slot=slot,
+        data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        chunk_sessions=2, pit_enabled=False, window_days=1,
+    )
+    if use_dynamic_pool:
+        common.update(use_dynamic_pool=True, dynamic_pool_mode="both", stock_pools_by_period=pools)
+
+    # 1. Cold causal gate batch isolation
+    opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+    solo_ref = verify_factor_causality(_CleanReader(None, "peer_b", days[0], days[3], **common), **opts)
+    bat_gate = batch_verify_factor_causality(
+        [
+            _ShapeMutator(None, "mut_a", days[0], days[3], **common),
+            _CleanReader(None, "peer_b", days[0], days[3], **common),
+        ],
+        batch_size=2, max_entries=2, **opts,
+    )
+    assert solo_ref.ok and bat_gate.results[0].ok and bat_gate.results[1].ok
+    assert bat_gate.results[1].semantic_summary() == solo_ref.semantic_summary()
+
+    # 2. Warm batch_materialize_bar_factors isolation
+    mut_u = _unlock_intraday_streaming_for_test(_ShapeMutator(None, "mut_a", days[0], days[3], **common))
+    peer_u = _unlock_intraday_streaming_for_test(_CleanReader(None, "peer_b", days[0], days[3], **common))
+    solo_u = _unlock_intraday_streaming_for_test(_CleanReader(None, "peer_b", days[0], days[3], **common))
+    ref_mat = solo_u.get_factor_values()
+    bat_mat = batch_materialize_bar_factors([mut_u, peer_u], batch_size=2)
+    pd.testing.assert_frame_equal(bat_mat.results[1], ref_mat)
+
+
+def test_nere3751_cb5_masked_sum_mean_compensated_and_no_inf_warnings() -> None:
+    """NERE-3751 G2A-3 (CB-5): Kahan compensated masked_sum/masked_mean match Pandas on [1e16, 1, 1, -1e16] with zero inf warnings."""
+    import warnings
+    from utils.slots.intraday_tensor_stage1 import masked_corr, masked_mean, masked_std, masked_sum
+
+    flow_a = [1e16, 1.0, 1.0, -1e16]
+    flow_b = [1.0, 1e16, -1e16, 1.0]
+    vals = np.array([[flow_a, flow_b]], dtype=np.float64)
+    mask = np.ones_like(vals, dtype=bool)
+    df = pd.DataFrame({
+        "inst": ["A"] * 4 + ["B"] * 4,
+        "flow": flow_a + flow_b,
+    })
+    pd_sum = df.groupby("inst", sort=True)["flow"].sum().to_numpy(dtype=np.float64)
+    pd_mean = df.groupby("inst", sort=True)["flow"].mean().to_numpy(dtype=np.float64)
+    got_sum = masked_sum(vals, mask)[0]
+    got_mean = masked_mean(vals, mask)[0]
+    np.testing.assert_allclose(got_sum, pd_sum, rtol=1e-7, atol=1e-9)
+    np.testing.assert_allclose(got_mean, pd_mean, rtol=1e-7, atol=1e-9)
+    assert got_sum[0] == 2.0 and got_mean[0] == 0.5
+    assert got_sum.tolist() == pd_sum.tolist()
+    assert got_mean.tolist() == pd_mean.tolist()
+
+    # Non-finite +/-inf and masked-out inf must emit zero RuntimeWarning and preserve IEEE/Pandas semantics.
+    inf_vals = np.array([[[1.0, np.inf, 2.0], [np.inf, -np.inf, 1.0], [np.inf, np.inf, np.nan]]], dtype=np.float64)
+    inf_mask = np.array([[[True, True, True], [True, True, True], [True, True, False]]], dtype=bool)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        s_inf = masked_sum(inf_vals, inf_mask)
+        m_inf = masked_mean(inf_vals, inf_mask)
+        sd_inf = masked_std(inf_vals, inf_mask)
+        cr_inf = masked_corr(inf_vals, inf_vals, inf_mask)
+    runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warns == [], [str(w.message) for w in runtime_warns]
+    assert np.isposinf(s_inf[0, 0]) and np.isnan(s_inf[0, 1]) and np.isposinf(s_inf[0, 2])
+    assert np.isposinf(m_inf[0, 0]) and np.isnan(m_inf[0, 1]) and np.isposinf(m_inf[0, 2])
+    assert np.isnan(sd_inf).all() and np.isnan(cr_inf).all()

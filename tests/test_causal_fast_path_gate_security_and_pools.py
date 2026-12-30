@@ -2944,7 +2944,7 @@ def assert_existing_probe_parity(reference, candidate) -> None:
 
 @pytest.fixture(scope="module")
 def _nere3705_dyn_pool_18d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
-    """18-session cn_equity_bars DB with split factor jump, halt gap, and dynamic pool reentry."""
+    """10-session cn_equity_bars DB with split factor jump, halt gap, and dynamic pool reentry (<2s setup budget)."""
     from datetime import date, datetime, timedelta, timezone
     from utils.data_revision import advance_revision
     from utils.market_db.storage import embed_market_db_profile
@@ -2954,7 +2954,7 @@ def _nere3705_dyn_pool_18d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple
     days: list[date] = []
     cal_rows: list[tuple[date, bool]] = []
     cur = date(2026, 1, 5)
-    while len(days) < 18:
+    while len(days) < 10:
         is_open = cur.weekday() < 5
         cal_rows.append((cur, is_open))
         if is_open:
@@ -2977,8 +2977,8 @@ def _nere3705_dyn_pool_18d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple
             base = 10.0 + 3.0 * idx_i
             for t, d in enumerate(days):
                 ts = datetime(d.year, d.month, d.day, 7, 0, tzinfo=timezone.utc)
-                factor_val = 1.0 if t < 9 else (2.0 if idx_i % 2 == 0 else 1.5)
-                halted = inst == "000002.XSHE" and t in (6, 7)
+                factor_val = 1.0 if t < 5 else (2.0 if idx_i % 2 == 0 else 1.5)
+                halted = inst == "000002.XSHE" and t == 3
                 px = (base + 0.35 * t + 0.2 * ((t + idx_i) % 3)) / factor_val
                 adj_rows.append((inst, d, factor_val, days[-1]))
                 halt_rows.append((inst, d, px * 0.99, px * 1.1, px * 0.9, halted))
@@ -3105,9 +3105,9 @@ def _nere3705_s1_2_clean_refs(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]])
     db_path, days = _nere3705_dyn_pool_18d_db
     pools = {
         days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
-        days[5]: ["000001.XSHE", "600000.XSHG"],
-        days[10]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
-        days[14]: ["000001.XSHE", "000002.XSHE", "600036.XSHG"],
+        days[3]: ["000001.XSHE", "600000.XSHG"],
+        days[6]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[8]: ["000001.XSHE", "000002.XSHE", "600036.XSHG"],
     }
 
     class _CleanDynFactor(FactorBase):

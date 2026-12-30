@@ -5464,6 +5464,64 @@ def test_nere3705_r2_join_key_cache_catalog_and_date_max(tmp_path: Path, case: s
             assert_unique_join_keys(conn, "keys", start_date=day, end_date=day)
 
 
+@pytest.mark.parametrize("shadow_kind", ["temp_table", "temp_view", "temp_table_upper"])
+def test_nere3751_cb2_temp_shadow_invalidates_join_key_cache(tmp_path: Path, shadow_kind: str) -> None:
+    """NERE-3751 G2A-4 (CB-2): TEMP TABLE / TEMP VIEW shadowing main.<table> bypasses range cache fail-closed."""
+    from slots.cn_equity_bars.native_schema import assert_unique_join_keys, probe_boolean_field_status
+    from utils.data_revision import advance_revision
+
+    db_path = tmp_path / f"temp_shadow_{shadow_kind}.duckdb"
+    d1, d2, d5 = date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 9)
+    tbl = "equity_daily_limits_and_halt"
+    with duckdb.connect(str(db_path)) as rw:
+        rw.execute(f"CREATE TABLE main.{tbl} (instrument_id VARCHAR, trade_date DATE, paused BOOLEAN)")
+        rw.executemany(
+            f"INSERT INTO main.{tbl} VALUES (?, ?, ?)",
+            [("A", d1, False), ("A", d2, False), ("A", d5, False), ("B", d1, False), ("B", d2, False), ("B", d5, False)],
+        )
+        advance_revision(rw)
+
+    class _CountingConn:
+        def __init__(self, inner: duckdb.DuckDBPyConnection) -> None:
+            self._inner = inner
+            self.executed_sqls: list[str] = []
+
+        def execute(self, sql: str, *args, **kwargs):
+            self.executed_sqls.append(str(sql))
+            return self._inner.execute(sql, *args, **kwargs)
+
+    with duckdb.connect(str(db_path), read_only=True) as ro:
+        proxy = _CountingConn(ro)
+        # 1. Warm range cache and verify strict subset hit stays <= 1 allowlisted SQL.
+        assert_unique_join_keys(proxy, tbl, instruments=["A", "B"], start_date=d1, end_date=d5)
+        after_warm = len(proxy.executed_sqls)
+        assert_unique_join_keys(proxy, tbl, instruments=["A"], start_date=d2, end_date=d2)
+        hit_sqls = proxy.executed_sqls[after_warm:]
+        assert len(hit_sqls) <= 1
+        assert all("duckdb_databases()" in s.lower() and tbl not in s.lower() for s in hit_sqls)
+
+        # 2. Shadow main.<table> via TEMP TABLE / TEMP VIEW containing duplicate key inside cached subset.
+        if shadow_kind == "temp_table":
+            ro.execute(f"CREATE TEMP TABLE {tbl} AS SELECT 'A' AS instrument_id, DATE '2026-01-06' AS trade_date, TRUE AS paused FROM range(2)")
+            drop_sql = f"DROP TABLE temp.main.{tbl}"
+        elif shadow_kind == "temp_table_upper":
+            ro.execute(f"CREATE TEMP TABLE {tbl.upper()} AS SELECT 'A' AS instrument_id, DATE '2026-01-06' AS trade_date, TRUE AS paused FROM range(2)")
+            drop_sql = f"DROP TABLE temp.main.{tbl.upper()}"
+        else:
+            ro.execute(f"CREATE TEMP VIEW {tbl} AS SELECT 'A' AS instrument_id, DATE '2026-01-06' AS trade_date, TRUE AS paused FROM range(2)")
+            drop_sql = f"DROP VIEW temp.main.{tbl}"
+
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            assert_unique_join_keys(proxy, tbl, instruments=["A"], start_date=d2, end_date=d2)
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            probe_boolean_field_status(proxy, tbl, "paused", d2, ["A"])
+
+        # 3. Dropping temp shadow restores clean persistent table reads.
+        ro.execute(drop_sql)
+        assert_unique_join_keys(proxy, tbl, instruments=["A"], start_date=d2, end_date=d2)
+        assert probe_boolean_field_status(proxy, tbl, "paused", d2, ["A"]) == {"A": "false"}
+
+
 @pytest.mark.parametrize(
     "case",
     [

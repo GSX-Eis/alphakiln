@@ -103,16 +103,21 @@ def _resolve_ro_table_rev(conn: Any, state: _ConnJoinKeyState, table: str) -> tu
     """Resolve current catalog/schema/file revision for ``main.<table>``; return None fail-closed."""
     try:
         rows = conn.execute(
-            "SELECT current_database(), database_name, path, readonly "
-            "FROM duckdb_databases() WHERE NOT internal AND (database_name = current_database() OR database_name = 'main')"
+            "SELECT current_database(), database_name, path, readonly, "
+            "(EXISTS (SELECT 1 FROM duckdb_tables() WHERE database_name = 'temp' AND schema_name = 'main' AND lower(table_name) = lower(?)) "
+            "OR EXISTS (SELECT 1 FROM duckdb_views() WHERE database_name = 'temp' AND schema_name = 'main' AND lower(view_name) = lower(?))) "
+            "FROM duckdb_databases() WHERE NOT internal AND (database_name = current_database() OR database_name = 'main')",
+            [table, table],
         ).fetchall()
     except (duckdb.Error, TypeError, ValueError, RuntimeError, AttributeError):
         return None
     cur_row = None
     for row in rows:
-        if len(row) != 4:
+        if len(row) != 5:
             return None
-        cur_db, db_name, raw_path, readonly = row
+        cur_db, db_name, raw_path, readonly, temp_shadowed = row
+        if temp_shadowed is not False:
+            return None
         if db_name == 'main' and db_name != cur_db:
             return None
         if db_name == cur_db:
