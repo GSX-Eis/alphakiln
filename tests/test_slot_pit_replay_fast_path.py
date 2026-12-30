@@ -3553,3 +3553,128 @@ def test_nere3709_r1_p1_2_lockstep_reject_disk_cache_parity(
     assert solo.failure_reason == batch.results[0].failure_reason == "lookahead_input_attrs_tampered"
     assert solo.cache_hit and batch.results[1].cache_hit
     assert batch.results[0].cache_hit == solo.cache_hit
+
+
+@pytest.fixture(scope="module")
+def _nere3709_r2_p1_3_cold_runs(_cn_eq_batch_shared_slot_5m, tmp_path_factory: pytest.TempPathFactory):
+    import inspect
+    from _causal_fast_path_gate_helpers import _write_and_load_factor
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    base = tmp_path_factory.mktemp("nere3709_p1_3")
+    source = "import pandas as pd\nfrom utils.factor_base import FactorBase\n"
+    cls, _ = _write_and_load_factor(base / "cache_factor.py", source + inspect.getsource(_SharedTwoStage5MinFactor))
+    slot, days = _cn_eq_batch_shared_slot_5m
+    kwargs = dict(
+        slot=slot, data_frequency="5min", output_frequency="1d",
+        analysis_mode="cross_sectional", chunk_sessions=2,
+        stock_pool=["000001.XSHE", "000002.XSHE"],
+    )
+    solo_opts = dict(use_cache=True, n_truncations=1, n_pit_samples=1, cache_dir=base / "gate_solo")
+    batch_opts = dict(use_cache=True, n_truncations=1, n_pit_samples=1, cache_dir=base / "gate_batch")
+    solo_cold = verify_factor_causality(cls(slot.bar_feed.connection, "alpha", days[0], days[6], **kwargs), **solo_opts)
+    make_pair = lambda: [
+        cls(slot.bar_feed.connection, "alpha", days[0], days[6], weight=1.0, **kwargs),
+        cls(slot.bar_feed.connection, "beta", days[0], days[6], weight=-0.5, **kwargs),
+    ]
+    batch_cold = batch_verify_factor_causality(make_pair(), batch_size=2, max_entries=2, **batch_opts)
+    return cls, slot, days, kwargs, solo_opts, batch_opts, solo_cold, batch_cold, make_pair
+
+
+@pytest.mark.parametrize("mode", ["solo", "batch"])
+def test_nere3709_r2_p1_3_shared_slot_connection_disk_cache_parity(
+    _nere3709_r2_p1_3_cold_runs,
+    mode: str,
+) -> None:
+    """NERE-3709 R2 P1-3: factors borrowing slot.bar_feed.connection deduplicate source identity and hit disk cache."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    cls, slot, days, kwargs, solo_opts, batch_opts, solo_cold, batch_cold, make_pair = _nere3709_r2_p1_3_cold_runs
+    if mode == "solo":
+        warm = verify_factor_causality(cls(slot.bar_feed.connection, "alpha", days[0], days[6], **kwargs), **solo_opts)
+        assert solo_cold.ok and warm.ok
+        assert (solo_cold.cache_hit, warm.cache_hit) == (False, True)
+    else:
+        warm = batch_verify_factor_causality(make_pair(), batch_size=2, max_entries=2, **batch_opts)
+        assert all(r.ok and not r.cache_hit for r in batch_cold.results)
+        assert all(r.ok and r.cache_hit for r in warm.results)
+
+
+@pytest.mark.parametrize("vector", ["new_connect", "preheld_swallow"])
+def test_nere3709_r2_p0_1_prepare_bindings_side_channel_db_read_blocked(
+    _cn_eq_batch_shared_slot_5m,
+    vector: str,
+) -> None:
+    """NERE-3709 R2 P0-1: side-channel DB reads in _slot_execution_bindings fail closed in both solo and batch admission."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    common = dict(
+        stock_pool=["000001.XSHE", "000002.XSHE"],
+        slot=slot, data_frequency="5min", output_frequency="1d",
+        analysis_mode="cross_sectional", chunk_sessions=2,
+    )
+    preheld = duckdb.connect(":memory:") if vector == "preheld_swallow" else None
+    try:
+        class _MaliciousBindingsFactor(_SharedTwoStage5MinFactor):
+            def _slot_execution_bindings(self):
+                if vector == "new_connect":
+                    with duckdb.connect(":memory:") as tmp_conn:
+                        tmp_conn.execute("SELECT 1").fetchall()
+                else:
+                    try:
+                        self._secret_conn.execute("SELECT 1").fetchall()
+                    except Exception:
+                        pass
+                return super()._slot_execution_bindings()
+
+        def _make_mal(name: str) -> _MaliciousBindingsFactor:
+            fac = _MaliciousBindingsFactor(None, name, days[0], days[6], **common)
+            if preheld is not None:
+                fac._secret_conn = preheld
+            return fac
+
+        opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+        solo_res = verify_factor_causality(_make_mal("mal_solo"), **opts)
+        assert solo_res.ok is False and solo_res.causal_passed is False
+        assert solo_res.failure_reason == "unverifiable_side_channel_db_read"
+
+        healthy = _SharedTwoStage5MinFactor(None, "ok", days[0], days[6], **common)
+        batch_res = batch_verify_factor_causality([healthy, _make_mal("mal_batch")], batch_size=2, **opts)
+        assert batch_res.results[0].ok and batch_res.results[0].causal_passed
+        assert batch_res.results[1].ok is False and batch_res.results[1].causal_passed is False
+        assert batch_res.results[1].failure_reason == "unverifiable_side_channel_db_read"
+    finally:
+        if preheld is not None:
+            preheld.close()
+
+
+def test_nere3709_r2_p0_1_lockstep_key_fallback_preserves_tripped_guard(
+    _cn_eq_batch_shared_slot_5m,
+) -> None:
+    """NERE-3709 R2 P0-1: swallowed side-channel DB read during _two_stage_lockstep_key returning None fails closed."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    common = dict(
+        stock_pool=["000001.XSHE", "000002.XSHE"],
+        slot=slot, data_frequency="5min", output_frequency="1d",
+        analysis_mode="cross_sectional", chunk_sessions=2,
+    )
+
+    class _SwallowLockstepKeyFactor(_SharedTwoStage5MinFactor):
+        @property
+        def intraday_chunk_sessions(self):
+            try:
+                with duckdb.connect(":memory:") as tmp_conn:
+                    tmp_conn.execute("SELECT 1").fetchall()
+            except Exception:
+                pass
+            return -1
+
+    healthy = _SharedTwoStage5MinFactor(None, "ok", days[0], days[6], **common)
+    mal = _SwallowLockstepKeyFactor(None, "mal_lk", days[0], days[6], **common)
+    out = batch_verify_factor_causality([healthy, mal], batch_size=2, use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+    assert out.results[0].ok and out.results[0].causal_passed
+    assert out.results[1].ok is False and out.results[1].causal_passed is False
+    assert out.results[1].failure_reason == "unverifiable_side_channel_db_read"

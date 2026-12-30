@@ -208,7 +208,7 @@ def resolve_reliable_data_revision(
 ) -> tuple[Any, Any, Any] | None:
     """Resolve deterministic data revision components; return None (fail-closed) when unreliable."""
     from utils.data_revision import connection_revision
-    from utils.data_store import trusted_framework_db_read
+    from utils.data_store import trusted_framework_db_read, unwrap_guarded_connection
     from utils.market_db.identity import slot_market_db_identity
 
     def _adapter_rev(adp: Any, conn_hint: Any) -> Any:
@@ -253,7 +253,7 @@ def resolve_reliable_data_revision(
         if (r := _adapter_rev(factor_adapter, factor_conn)) is None: return None
         source_revs.append(r)
     elif factor_adapter is None and getattr(factor, "parquet_dir", None): return None
-    elif factor_adapter is None and factor_conn is not None and factor_conn is not feed_conn:
+    elif factor_adapter is None and factor_conn is not None and unwrap_guarded_connection(factor_conn) is not unwrap_guarded_connection(feed_conn):
         if (r := _conn_rev_of(factor_conn, None)) is None: return None
         source_revs.append(r)
 

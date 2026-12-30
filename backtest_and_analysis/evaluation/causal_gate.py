@@ -6538,55 +6538,52 @@ def _resolve_causal_gate_outcome(
 
 
 def _prepare_causal_gate_run(
-    factor: Any, *, requested_mode: str | None, n_truncations: int, n_pit_samples: int,
-    seed: int, rtol: float, atol: float, on_failure: str, apply_to_factor: bool,
-    cache_dir: str | Path | None, use_cache: bool,
+    factor: Any, *, started: float, guard_state: Any, requested_mode: str | None,
+    seed: int, on_failure: str, apply_to_factor: bool, cache_dir: str | Path | None, use_cache: bool,
 ) -> tuple[dict[str, Any], CausalGateResult | None]:
-    """Validate arguments, resolve metadata/short-circuits, and return (meta, short_circuit_result)."""
-    _validate_causal_gate_args(
-        on_failure=on_failure, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rtol=rtol, atol=atol,
-    )
+    """Resolve metadata and short-circuits inside the caller's active side_channel_db_guard."""
+    with slot_execution_mode._causal_probe_context(factor), _guard_side_channel_db_reads(factor, guard_state), _guard_contract_attrs(factor):
+        factor_name = str(getattr(factor, "factor_name", type(factor).__name__))
+        factor_class = f"{type(factor).__module__}.{type(factor).__qualname__}"
+        requested = slot_execution_mode.validate_slot_execution_mode(
+            requested_mode if requested_mode is not None else getattr(factor, "slot_execution_mode", "auto")
+        )
+        bar_grid = bool(getattr(getattr(factor, "_frequency_route", None), "bar_grid", False))
+        has_pit_fallback = slot_execution_mode.supports_pit_replay_fallback(factor)
+        uses_adj_pricing = slot_execution_mode.uses_factor_adjusted_pricing(factor)
+        fp_requested, candidate_mode, req_reason = slot_execution_mode.fast_path_request_status(
+            factor, FactorBase, requested_mode=requested, bar_grid=bar_grid
+        )
 
-    started = time.perf_counter()
-    factor_name = str(getattr(factor, "factor_name", type(factor).__name__))
-    factor_class = f"{type(factor).__module__}.{type(factor).__qualname__}"
-    requested = slot_execution_mode.validate_slot_execution_mode(
-        requested_mode if requested_mode is not None else getattr(factor, "slot_execution_mode", "auto")
-    )
-    bar_grid = bool(getattr(getattr(factor, "_frequency_route", None), "bar_grid", False))
-    has_pit_fallback = slot_execution_mode.supports_pit_replay_fallback(factor)
-    uses_adj_pricing = slot_execution_mode.uses_factor_adjusted_pricing(factor)
-    fp_requested, candidate_mode, req_reason = slot_execution_mode.fast_path_request_status(
-        factor, FactorBase, requested_mode=requested, bar_grid=bar_grid
-    )
+        has_rev = False
+        rev_reason = "not_applicable"
+        if has_pit_fallback:
+            has_rev, rev_reason = slot_execution_mode.slot_has_historical_revision(factor)
 
-    has_rev = False
-    rev_reason = "not_applicable"
-    if has_pit_fallback:
-        has_rev, rev_reason = slot_execution_mode.slot_has_historical_revision(factor)
-
-    resolved_cache_dir = cache_dir if cache_dir is not None else getattr(factor, "cache_dir", None)
-    policy = getattr(getattr(factor, "slot", None), "adjustment_policy", None)
-    if policy is None and getattr(factor, "_uses_legacy_panel_adapter", False):
-        policy = "dynamic_pit" if _effective_pit_enabled(factor) else "none"
-    diagnostics = dict(adjustment_policy=policy, **_cache_evidence(factor, resolved_cache_dir, use_cache))
-    short_circuit, candidate_mode = _resolve_causal_gate_short_circuit(
-        factor, diagnostics=diagnostics,
-        factor_name=factor_name, factor_class=factor_class, requested=requested,
-        candidate_mode=candidate_mode, fp_requested=fp_requested, req_reason=req_reason,
-        has_pit_fallback=has_pit_fallback, uses_adj_pricing=uses_adj_pricing,
-        has_rev=has_rev, rev_reason=rev_reason, seed=seed, started=started,
-        apply_to_factor=apply_to_factor, on_failure=on_failure,
-    )
-    if short_circuit is not None:
-        if not short_circuit.ok:
-            return {}, short_circuit
-        with side_channel_db_guard() as guard_state:
+        resolved_cache_dir = cache_dir if cache_dir is not None else getattr(factor, "cache_dir", None)
+        policy = getattr(getattr(factor, "slot", None), "adjustment_policy", None)
+        if policy is None and getattr(factor, "_uses_legacy_panel_adapter", False):
+            policy = "dynamic_pit" if _effective_pit_enabled(factor) else "none"
+        if guard_state.tripped:
+            raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+        diagnostics = dict(adjustment_policy=policy, **_cache_evidence(factor, resolved_cache_dir, use_cache))
+        short_circuit, candidate_mode = _resolve_causal_gate_short_circuit(
+            factor, diagnostics=diagnostics,
+            factor_name=factor_name, factor_class=factor_class, requested=requested,
+            candidate_mode=candidate_mode, fp_requested=fp_requested, req_reason=req_reason,
+            has_pit_fallback=has_pit_fallback, uses_adj_pricing=uses_adj_pricing,
+            has_rev=has_rev, rev_reason=rev_reason, seed=seed, started=started,
+            apply_to_factor=apply_to_factor, on_failure=on_failure,
+        )
+        if guard_state.tripped:
+            raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+        if short_circuit is not None:
+            if not short_circuit.ok:
+                return {}, short_circuit
             try:
-                with _guard_side_channel_db_reads(factor, guard_state), _guard_contract_attrs(factor):
-                    rebal_ok, rebal_spec = _extract_rebalance_pool_spec(factor)
-                    if guard_state.tripped:
-                        raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+                rebal_ok, rebal_spec = _extract_rebalance_pool_spec(factor)
+                if guard_state.tripped:
+                    raise SideChannelDbReadError("unverifiable_side_channel_db_read")
             except SideChannelDbReadError:
                 res = _build_short_circuit_gate_result(
                     diagnostics=diagnostics, factor_name=factor_name, factor_class=factor_class, requested_mode=requested,
@@ -6600,21 +6597,21 @@ def _prepare_causal_gate_run(
                     factor, res, gate_passed=False, apply_to_factor=apply_to_factor,
                     on_failure=on_failure, has_pit_fallback=has_pit_fallback,
                 )
-        if not rebal_ok or rebal_spec is not None:
-            res = _build_short_circuit_gate_result(
-                diagnostics=diagnostics, factor_name=factor_name, factor_class=factor_class, requested_mode=requested,
-                candidate_mode=candidate_mode, seed=seed, started=started,
-                ok=False, causal_passed=False, status="failed_rejected", fast_path_requested=bool(fp_requested),
-                resolved_mode="rejected", resolved_reason="rejected:unverifiable_invalid_rebalance_pool_spec",
-                historical_revision=has_rev, historical_revision_reason=rev_reason,
-                checks_performed=("unverifiable_invalid_rebalance_pool_spec",),
-                failure_reason="unverifiable_invalid_rebalance_pool_spec",
-            )
-            return {}, _apply_causal_gate_to_factor(
-                factor, res, gate_passed=False, apply_to_factor=apply_to_factor,
-                on_failure=on_failure, has_pit_fallback=has_pit_fallback,
-            )
-        return {}, short_circuit
+            if not rebal_ok or rebal_spec is not None:
+                res = _build_short_circuit_gate_result(
+                    diagnostics=diagnostics, factor_name=factor_name, factor_class=factor_class, requested_mode=requested,
+                    candidate_mode=candidate_mode, seed=seed, started=started,
+                    ok=False, causal_passed=False, status="failed_rejected", fast_path_requested=bool(fp_requested),
+                    resolved_mode="rejected", resolved_reason="rejected:unverifiable_invalid_rebalance_pool_spec",
+                    historical_revision=has_rev, historical_revision_reason=rev_reason,
+                    checks_performed=("unverifiable_invalid_rebalance_pool_spec",),
+                    failure_reason="unverifiable_invalid_rebalance_pool_spec",
+                )
+                return {}, _apply_causal_gate_to_factor(
+                    factor, res, gate_passed=False, apply_to_factor=apply_to_factor,
+                    on_failure=on_failure, has_pit_fallback=has_pit_fallback,
+                )
+            return {}, short_circuit
 
     is_panel_or_dyn_bar = not has_pit_fallback or (bar_grid and uses_adj_pricing)
     meta = dict(
@@ -6790,68 +6787,84 @@ def _admit_causal_gate_factor(
     cache_dir: str | Path | None, use_cache: bool, probe_two_stage: bool,
 ) -> tuple[CausalGateResult | None, dict[str, Any] | None]:
     """Single guarded admission shared by solo verify_factor_causality and batch lockstep waves."""
-    meta, short_res = _prepare_causal_gate_run(
-        factor, requested_mode=requested_mode, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
-        seed=seed, rtol=rtol, atol=atol, on_failure=on_failure, apply_to_factor=apply_to_factor,
-        cache_dir=cache_dir, use_cache=use_cache,
+    _validate_causal_gate_args(
+        on_failure=on_failure, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rtol=rtol, atol=atol,
     )
-    if short_res is not None:
-        return short_res, None
+    started = time.perf_counter()
+    req_fallback = requested_mode if isinstance(requested_mode, str) else "auto"
+    fallback_meta: dict[str, Any] = dict(
+        started=started, factor_name=type(factor).__name__,
+        factor_class=f"{type(factor).__module__}.{type(factor).__qualname__}",
+        requested=req_fallback, bar_grid=False, has_pit_fallback=True, uses_adj_pricing=False,
+        fp_requested=False, candidate_mode="vectorized", has_rev=False, rev_reason="not_applicable",
+        resolved_cache_dir=cache_dir, policy=None, is_panel_or_dyn_bar=False, precheck_err=None,
+    )
     key_kw = dict(n_truncations=n_truncations, n_pit_samples=n_pit_samples, seed=seed, rtol=rtol, atol=atol, on_failure=on_failure, chunk_size=chunk_size)
     fin_kw = dict(apply_to_factor=apply_to_factor, on_failure=on_failure, use_cache=use_cache, seed=seed)
     state: dict[str, Any] = {"diff": None, "nan": 0, "reason": None, "samples": [], "truncation": {}, "pit": {}, "probes": {}}
     prep_state: dict[str, Any] = {"present": False, "sizes": set()}
-    gate_cache_key, post_key, cached_hit, early_out, lockstep_key = None, None, None, None, None
+    meta: dict[str, Any] = {}
+    short_res, gate_cache_key, post_key, cached_hit, early_out, lockstep_key = None, None, None, None, None, None
 
     with side_channel_db_guard() as gs:
         swapped_conns = _wrap_factor_conn_attrs(factor)
         try:
-            with slot_execution_mode._causal_probe_context(factor), _guard_side_channel_db_reads(factor, gs), _guard_contract_attrs(factor):
-                precheck_err = _panel_or_dynamic_bar_precheck(factor, bar_grid=meta["bar_grid"]) if meta["is_panel_or_dyn_bar"] else None
-                if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
-            meta["precheck_err"] = precheck_err
-            if precheck_err is not None:
-                early_out = (False, [precheck_err], [], [], None, 0, precheck_err, [], None)
-            else:
-                # Keep factor.__dict__ unpatched while hashing keys; gs + swapped_conns + internal forbidden_factor_db_read guard all hooks.
-                gate_cache_key, cached_hit = _probe_gate_cache_guarded(
-                    factor, meta, key_kw=key_kw, apply_to_factor=apply_to_factor, on_failure=on_failure, use_cache=use_cache, guard_state=gs,
-                )
-                if cached_hit is None and probe_two_stage:
-                    saved, adp = _snapshot_factor_state(factor), _resolve_factor_adapter(factor)
-                    adp_cache = getattr(adp, "use_cache", None)
-                    try:
-                        factor.cache_dir = None
-                        if not use_cache:
-                            factor.use_duckdb_cache = False; factor._batch_shared_data = None
-                            if adp_cache is not None: adp.use_cache = False
-                        with slot_execution_mode._causal_probe_context(factor), _guard_side_channel_db_reads(factor, gs), _guard_contract_attrs(factor):
-                            if (lockstep_key := _two_stage_lockstep_key(factor, meta)) is not None:
-                                if meta["is_panel_or_dyn_bar"]:
-                                    spec_ok, chunk_spec = _extract_prepared_stock_chunk_spec(factor)
-                                    if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
-                                    if not spec_ok or (meta["bar_grid"] and chunk_spec is not None):
-                                        early_out = (False, ["unverifiable_prepared_chunk_spec"], [], [], None, 0, "unverifiable_prepared_chunk_spec", [], None)
-                                if early_out is None:
-                                    rebal_ok, rebal_spec = _extract_rebalance_pool_spec(factor)
-                                    if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
-                                    if not rebal_ok or rebal_spec is not None:
-                                        early_out = (False, ["unverifiable_invalid_rebalance_pool_spec"], [], [], None, 0, "unverifiable_invalid_rebalance_pool_spec", [], None)
-                    finally:
-                        if not use_cache and adp is not None and adp_cache is not None: adp.use_cache = adp_cache
-                        _restore_factor_state(factor, saved)
-                    if early_out is not None and gate_cache_key is not None and meta["resolved_cache_dir"]:
-                        post_key = _meta_cache_key(factor, meta, key_kw)
-                        if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+            meta, short_res = _prepare_causal_gate_run(
+                factor, started=started, guard_state=gs, requested_mode=requested_mode,
+                seed=seed, on_failure=on_failure, apply_to_factor=apply_to_factor,
+                cache_dir=cache_dir, use_cache=use_cache,
+            )
+            if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+            if short_res is None:
+                with slot_execution_mode._causal_probe_context(factor), _guard_side_channel_db_reads(factor, gs), _guard_contract_attrs(factor):
+                    precheck_err = _panel_or_dynamic_bar_precheck(factor, bar_grid=meta["bar_grid"]) if meta["is_panel_or_dyn_bar"] else None
+                    if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+                meta["precheck_err"] = precheck_err
+                if precheck_err is not None:
+                    early_out = (False, [precheck_err], [], [], None, 0, precheck_err, [], None)
+                else:
+                    # Keep factor.__dict__ unpatched while hashing keys; gs + swapped_conns + internal forbidden_factor_db_read guard all hooks.
+                    gate_cache_key, cached_hit = _probe_gate_cache_guarded(
+                        factor, meta, key_kw=key_kw, apply_to_factor=apply_to_factor, on_failure=on_failure, use_cache=use_cache, guard_state=gs,
+                    )
+                    if cached_hit is None and probe_two_stage:
+                        saved, adp = _snapshot_factor_state(factor), _resolve_factor_adapter(factor)
+                        adp_cache = getattr(adp, "use_cache", None)
+                        try:
+                            factor.cache_dir = None
+                            if not use_cache:
+                                factor.use_duckdb_cache = False; factor._batch_shared_data = None
+                                if adp_cache is not None: adp.use_cache = False
+                            with slot_execution_mode._causal_probe_context(factor), _guard_side_channel_db_reads(factor, gs), _guard_contract_attrs(factor):
+                                lockstep_key = _two_stage_lockstep_key(factor, meta)
+                                if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+                                if lockstep_key is not None:
+                                    if meta["is_panel_or_dyn_bar"]:
+                                        spec_ok, chunk_spec = _extract_prepared_stock_chunk_spec(factor)
+                                        if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+                                        if not spec_ok or (meta["bar_grid"] and chunk_spec is not None):
+                                            early_out = (False, ["unverifiable_prepared_chunk_spec"], [], [], None, 0, "unverifiable_prepared_chunk_spec", [], None)
+                                    if early_out is None:
+                                        rebal_ok, rebal_spec = _extract_rebalance_pool_spec(factor)
+                                        if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+                                        if not rebal_ok or rebal_spec is not None:
+                                            early_out = (False, ["unverifiable_invalid_rebalance_pool_spec"], [], [], None, 0, "unverifiable_invalid_rebalance_pool_spec", [], None)
+                        finally:
+                            if not use_cache and adp is not None and adp_cache is not None: adp.use_cache = adp_cache
+                            _restore_factor_state(factor, saved)
+                        if early_out is not None and gate_cache_key is not None and meta["resolved_cache_dir"]:
+                            post_key = _meta_cache_key(factor, meta, key_kw)
+                            if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+            if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
         except SideChannelDbReadError:
-            cached_hit, gate_cache_key, post_key, early_out = None, None, None, _SIDE_CHANNEL_OUTCOME
+            short_res, cached_hit, gate_cache_key, post_key, early_out = None, None, None, None, _SIDE_CHANNEL_OUTCOME
         except _InputAttrsTamperedError:
-            cached_hit = None
+            short_res, cached_hit = None, None
             if gs.tripped:
                 gate_cache_key, post_key, early_out = None, None, _SIDE_CHANNEL_OUTCOME
             else:
                 early_out = _TAMPERED_OUTCOME
-                if gate_cache_key is not None and meta["resolved_cache_dir"]:
+                if gate_cache_key is not None and meta.get("resolved_cache_dir"):
                     try:
                         post_key = _meta_cache_key(factor, meta, key_kw)
                         if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
@@ -6861,12 +6874,20 @@ def _admit_causal_gate_factor(
             _restore_factor_conn_attrs(swapped_conns)
         admit_tripped = gs.tripped
 
+    eff_meta = meta if meta else fallback_meta
+    if admit_tripped:
+        return _finalize_causal_gate_run(
+            factor, eff_meta, outcome=_SIDE_CHANNEL_OUTCOME, state=state, prepared_chunk_state=prep_state,
+            gate_cache_key=None, post_key=None, cache_guard_tripped=True, **fin_kw,
+        ), None
+    if short_res is not None:
+        return short_res, None
     if cached_hit is not None:
         return cached_hit, None
     if early_out is not None:
         return _finalize_causal_gate_run(
-            factor, meta, outcome=early_out, state=state, prepared_chunk_state=prep_state,
-            gate_cache_key=gate_cache_key, post_key=post_key, cache_guard_tripped=admit_tripped, **fin_kw,
+            factor, eff_meta, outcome=early_out, state=state, prepared_chunk_state=prep_state,
+            gate_cache_key=gate_cache_key, post_key=post_key, cache_guard_tripped=False, **fin_kw,
         ), None
     return None, dict(
         factor=factor, meta=meta, state=state, prep_state=prep_state,
@@ -6885,11 +6906,14 @@ def _finalize_with_post_key(
         final_out = _TAMPERED_OUTCOME if tampered else outcome
         if final_out[6] != "unverifiable_side_channel_db_read" and gate_cache_key is not None and meta["resolved_cache_dir"]:
             with side_channel_db_guard() as pg:
+                swapped = _wrap_factor_conn_attrs(factor)
                 try:
                     post_key = _meta_cache_key(factor, meta, key_kw)
                     if pg.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
                 except SideChannelDbReadError:
                     final_out, gate_cache_key, post_key = _SIDE_CHANNEL_OUTCOME, None, None
+                finally:
+                    _restore_factor_conn_attrs(swapped)
                 cache_guard_tripped = pg.tripped
     return _finalize_causal_gate_run(
         factor, meta, outcome=final_out, state=state, prepared_chunk_state=prep_state,
@@ -6904,6 +6928,7 @@ def _execute_admitted_solo(
     factor, meta, state, prep_state = admitted["factor"], admitted["meta"], admitted["state"], admitted["prep_state"]
     gate_cache_key, post_key = admitted["gate_cache_key"], None
     with side_channel_db_guard() as gs:
+        swapped = _wrap_factor_conn_attrs(factor)
         try:
             outcome = _execute_causal_gate_verification(
                 factor, state=state, use_cache=use_cache, precheck_err=meta["precheck_err"],
@@ -6918,6 +6943,8 @@ def _execute_admitted_solo(
                 if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
         except SideChannelDbReadError:
             gate_cache_key, post_key, outcome = None, None, _SIDE_CHANNEL_OUTCOME
+        finally:
+            _restore_factor_conn_attrs(swapped)
         cache_guard_tripped = gs.tripped
     return _finalize_causal_gate_run(
         factor, meta, outcome=outcome, state=state, prepared_chunk_state=prep_state,
