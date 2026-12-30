@@ -5,11 +5,9 @@ import ast
 import builtins
 from datetime import date, timedelta
 import json
-import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 from typing import Any
 
@@ -20,6 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from _jq_gapfill_isolation import BLOCKED_REPO_PACKAGES, run_isolated_extractor
 from data_pipeline.extractors import jq_gapfill_factors as fac_mod
 from data_pipeline.extractors.jq_gapfill_factors import (
     DEFAULT_STOCK_BATCH_SIZE,
@@ -434,14 +433,12 @@ def test_ce6_standalone_isolated_pythonpath_execution(tmp_path: Path) -> None:
     cfg_path = isolated_dir / f"ak_fac_{chunk.chunk_id}.config.json"
     cfg_path.write_bytes(chunk.canonical_config_bytes())
 
-    clean_env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(isolated_dir)}
-    proc = subprocess.run(
-        [sys.executable, str(standalone_script), "--config", str(cfg_path)],
-        cwd=str(isolated_dir),
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = run_isolated_extractor(
+        standalone_script,
+        ["--config", str(cfg_path)],
+        cwd=isolated_dir,
+        repo_root=ROOT,
+        extra_sys_paths=[isolated_dir],
     )
     assert proc.returncode == 0, f"Standalone execution failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
     parsed = json.loads(proc.stdout.strip())
@@ -453,6 +450,44 @@ def test_ce6_standalone_isolated_pythonpath_execution(tmp_path: Path) -> None:
     sidecar, n_rows = verify_local_chunk(pq_path, res_path, chunk, default_expected_columns=FACTOR_DATA_ALL_COLUMNS)
     assert n_rows == len(stocks) * len(days)
     assert sidecar["dataset"] == FACTOR_DATA_DATASET
+
+
+def test_ce6_isolation_blocker_blocks_repo_packages_and_editable_finders(tmp_path: Path) -> None:
+    """NERE-3749: isolation meta_path proxy blocks repo packages even in editable/wheel installs."""
+    probe = tmp_path / "probe_isolation.py"
+    probe.write_text(
+        "import importlib, importlib.util, json, sys\n"
+        "import pandas, pyarrow\n"
+        "results = {}\n"
+        f"for pkg in {BLOCKED_REPO_PACKAGES!r}:\n"
+        "    spec_none = importlib.util.find_spec(pkg) is None\n"
+        "    try:\n"
+        "        importlib.import_module(pkg)\n"
+        "        err_type = None\n"
+        "    except ModuleNotFoundError as exc:\n"
+        "        err_type = type(exc).__name__\n"
+        "    results[pkg] = {'find_spec_is_none': spec_none, 'import_error': err_type}\n"
+        "try:\n"
+        "    import data_pipeline.extractors\n"
+        "    sub_err = None\n"
+        "except ModuleNotFoundError as exc:\n"
+        "    sub_err = type(exc).__name__\n"
+        "print(json.dumps({'pkgs': results, 'sub_err': sub_err, 'has_pandas': hasattr(pandas, 'DataFrame'), 'has_pyarrow': hasattr(pyarrow, 'Table')}))\n",
+        encoding="utf-8",
+    )
+    proc = run_isolated_extractor(
+        probe,
+        [],
+        cwd=tmp_path,
+        repo_root=ROOT,
+        extra_sys_paths=[tmp_path],
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    payload = json.loads(proc.stdout.strip())
+    for pkg in BLOCKED_REPO_PACKAGES:
+        assert payload["pkgs"][pkg] == {"find_spec_is_none": True, "import_error": "ModuleNotFoundError"}
+    assert payload["sub_err"] == "ModuleNotFoundError"
+    assert payload["has_pandas"] is True and payload["has_pyarrow"] is True
 
 
 # ---------------------------------------------------------------------------

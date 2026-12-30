@@ -4,9 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -16,6 +14,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
+from _jq_gapfill_isolation import run_isolated_extractor
 from data_pipeline.extractors import jq_gapfill_tier2 as tier2
 from data_pipeline.extractors.jq_gapfill_tier2 import (
     BILLBOARD_DATASET,
@@ -513,15 +512,12 @@ def test_ce6_standalone_remote_execution_without_alphakiln_package(tmp_path: Pat
     cfg_path = script_copy.parent / "ak_t2_mf_2024Q3_b000.config.json"
     cfg_path.write_bytes(chunk.canonical_config_bytes())
 
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["PYTHONPATH"] = str(stub_dir)
-    proc = subprocess.run(
-        [sys.executable, str(script_copy), "--config", str(cfg_path)],
-        cwd=str(script_copy.parent),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = run_isolated_extractor(
+        script_copy,
+        ["--config", str(cfg_path)],
+        cwd=script_copy.parent,
+        repo_root=ROOT,
+        extra_sys_paths=[stub_dir],
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     pq_path = script_copy.parent / "ak_t2_mf_2024Q3_b000.parquet"

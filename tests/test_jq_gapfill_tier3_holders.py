@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import date
 import ast
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,6 +16,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
+from _jq_gapfill_isolation import run_isolated_extractor
 from data_pipeline.extractors.jq_gapfill_tier3_holders import (
     TIER3_HOLDERS_TABLE_SPECS,
     build_tier3_holders_window_config,
@@ -563,15 +563,12 @@ finance = _Finance()
     cfg_path = iso_dir / f"ak_t3_fund_hld_{chunk.chunk_id}.config.json"
     cfg_path.write_bytes(chunk.canonical_config_bytes())
 
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["PYTHONPATH"] = str(iso_dir)
-    proc = subprocess.run(
-        [sys.executable, str(copied_script), "--config", str(cfg_path)],
-        cwd=str(iso_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = run_isolated_extractor(
+        copied_script,
+        ["--config", str(cfg_path)],
+        cwd=iso_dir,
+        repo_root=ROOT,
+        extra_sys_paths=[iso_dir],
     )
     assert proc.returncode == 0, f"isolated remote run failed: {proc.stderr}"
     payload = json.loads(proc.stdout)

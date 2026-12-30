@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import types
 from typing import Any
@@ -18,6 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from _jq_gapfill_isolation import run_isolated_extractor
 from data_pipeline.extractors import jq_gapfill_tier4_macro as mac
 from data_pipeline.extractors.jq_window_orchestrator import ChunkSpec, verify_local_chunk
 from data_pipeline.loaders import cn_equity_gapfill_specs as specs_mod
@@ -565,34 +565,25 @@ def test_c7_standalone_isolated_pythonpath_and_verify_local_chunk(tmp_path: Path
     cfg_path = iso_dir / "ak_t4_mac_report_calendar_2024.config.json"
     cfg_path.write_text(json.dumps(cfg, sort_keys=True, separators=(",", ":")), encoding="utf-8")
 
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["PYTHONPATH"] = str(iso_dir)
     py36_bin = os.environ.get("JQ_PY36_PYTHON")
-    if py36_bin:
-        launcher = "\n".join([
-            "import sys, pandas, pyarrow",
+    pre_checks = (
+        (
+            "import pandas, pyarrow",
             "assert sys.version_info[:3] == (3, 6, 15), sys.version_info",
             "assert pandas.__version__ == '0.23.4', pandas.__version__",
             "assert pyarrow.__version__ == '2.0.0', pyarrow.__version__",
-            "import jq_gapfill_tier4_macro as m",
-            "code = m.main(['--config', sys.argv[1]])",
-            "assert 'data_pipeline' not in sys.modules",
-            "raise SystemExit(code)",
-        ])
-        cmd = [py36_bin, "-c", launcher, str(cfg_path)]
-    else:
-        launcher = (
-            f"import sys; sys.path = [{str(iso_dir)!r}] + [p for p in sys.path if {str(ROOT)!r} not in p]; "
-            f"import jq_gapfill_tier4_macro as m; assert 'data_pipeline' not in sys.modules; "
-            f"raise SystemExit(m.main(['--config', sys.argv[1]]))"
         )
-        cmd = [sys.executable, "-c", launcher, str(cfg_path)]
-    proc = subprocess.run(
-        cmd,
+        if py36_bin
+        else ()
+    )
+    proc = run_isolated_extractor(
+        script_copy,
+        ["--config", str(cfg_path)],
         cwd=iso_dir,
-        env=env,
-        capture_output=True,
-        text=True,
+        repo_root=ROOT,
+        extra_sys_paths=[iso_dir],
+        python_executable=py36_bin or sys.executable,
+        pre_exec_checks=pre_checks,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}"
     payload = json.loads(proc.stdout.strip())
