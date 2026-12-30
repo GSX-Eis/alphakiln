@@ -281,26 +281,27 @@ def cs_scale_to(a, target, dates, in_pool=None):
 
 def _rolling_unary(a, codes, window, func):
     w = _window(window)
-    series = pd.Series(a)
-    return series.groupby(codes, group_keys=False).transform(lambda item: func(item.rolling(w, min_periods=w)))
+    series, code_series = _series_for_codes(a, codes)
+    return series.groupby(code_series, group_keys=False).transform(lambda item: func(item.rolling(w, min_periods=w)))
 
 
 def _rolling_grouped_stat(a, codes, window, method):
     w = _window(window)
-    series = pd.Series(a)
-    result = getattr(series.groupby(codes, sort=False).rolling(w, min_periods=w), method)()
+    series, code_series = _series_for_codes(a, codes)
+    result = getattr(series.groupby(code_series, sort=False).rolling(w, min_periods=w), method)()
     return result.reset_index(level=0, drop=True).reindex(series.index)
 
 
 def _rolling_full_window_transform(a, codes, window, transform):
     w = _window(window)
-    series = pd.to_numeric(pd.Series(a), errors="coerce").astype(float)
+    raw_series, code_series = _series_for_codes(a, codes)
+    series = pd.to_numeric(raw_series, errors="coerce").astype(float)
     out_values = np.full(len(series), np.nan, dtype=float)
     if series.empty:
         return pd.Series(out_values, index=series.index, dtype=float)
 
     all_values = series.to_numpy(dtype=float, copy=False)
-    for positions in series.groupby(codes, sort=False).indices.values():
+    for positions in series.groupby(code_series, sort=False).indices.values():
         pos = np.asarray(positions, dtype=np.intp)
         if pos.size < w:
             continue
@@ -317,17 +318,19 @@ def _rolling_full_window_transform(a, codes, window, transform):
 
 
 def delay(a, window, codes):
-    return pd.Series(a).groupby(codes).shift(_window(window))
+    series, code_series = _series_for_codes(a, codes)
+    return series.groupby(code_series).shift(_window(window))
 
 
 def delta(a, window, codes):
-    series = pd.Series(a)
-    return series - delay(series, window, codes)
+    series, code_series = _series_for_codes(a, codes)
+    return series - delay(series, window, code_series)
 
 
 def pct_change(a, window, codes):
-    lag = delay(a, window, codes)
-    return safe_div(pd.Series(a) - lag, lag.abs())
+    series, code_series = _series_for_codes(a, codes)
+    lag = delay(series, window, code_series)
+    return safe_div(series - lag, lag.abs())
 
 
 def ts_pctchange(a, window, codes):
@@ -479,8 +482,8 @@ def ts_zscore(a, window, codes):
 
 def ts_iqr(a, window, codes):
     w = _window(window)
-    series = pd.Series(a)
-    rolling = series.groupby(codes, sort=False).rolling(w, min_periods=w)
+    series, code_series = _series_for_codes(a, codes)
+    rolling = series.groupby(code_series, sort=False).rolling(w, min_periods=w)
     result = rolling.quantile(0.75) - rolling.quantile(0.25)
     return result.reset_index(level=0, drop=True).reindex(series.index)
 
@@ -614,8 +617,8 @@ def wma(a, window, codes):
 def sma(a, window, modifier, codes):
     w = _window(window)
     alpha = min(max(float(modifier) / float(w), 1e-6), 1.0)
-    series = pd.Series(a)
-    return series.groupby(codes, group_keys=False).transform(
+    series, code_series = _series_for_codes(a, codes)
+    return series.groupby(code_series, group_keys=False).transform(
         lambda item: item.ewm(alpha=alpha, min_periods=w, adjust=False).mean()
     )
 
@@ -623,9 +626,9 @@ def sma(a, window, modifier, codes):
 def ema(a, window, codes):
     w = _window(window)
     alpha = 2.0 / (w + 1.0)
-    series = pd.Series(a)
+    series, code_series = _series_for_codes(a, codes)
     out = pd.Series(np.nan, index=series.index, dtype=float)
-    for _, group in series.groupby(codes, sort=False):
+    for _, group in series.groupby(code_series, sort=False):
         values = group.to_numpy(dtype=float, copy=False)
         result = np.full(len(group), np.nan, dtype=float)
         state = np.nan
@@ -650,12 +653,25 @@ def _series_for_codes(value, codes):
         code_series = pd.Series(codes, index=value.index)
     else:
         code_series = pd.Series(codes)
-    return _as_series(value, index=code_series.index), code_series
+    series = _as_series(value, index=code_series.index)
+    if (
+        isinstance(value, pd.Series)
+        and isinstance(codes, pd.Series)
+        and not series.empty
+        and not code_series.empty
+        and not series.index.equals(code_series.index)
+    ):
+        if not series.index.isin(code_series.index).all() or not code_series.index.is_unique:
+            raise ValueError("Misaligned Series indices between input and grouping codes")
+        code_series = code_series.reindex(series.index)
+    return series, code_series
 
 
 def _binary_frame(a, b, codes):
     left, code_series = _series_for_codes(a, codes)
-    right = _as_series(b, index=code_series.index)
+    right, _ = _series_for_codes(b, code_series)
+    if not right.index.equals(code_series.index):
+        right = right.reindex(code_series.index)
     return pd.DataFrame({"a": left, "b": right, "code": code_series})
 
 
@@ -830,6 +846,10 @@ def logical_or(a, b):
 
 def _align_where_branch(branch, index):
     if isinstance(branch, pd.Series) and index is not None and not branch.index.equals(index):
+        if len(index) > 0 and not branch.empty and not index.isin(branch.index).any():
+            raise ValueError(
+                "Misaligned Series indices in where: condition and branch indices do not overlap"
+            )
         return branch.reindex(index)
     return branch
 
@@ -886,13 +906,8 @@ def filter(a, condition):
 
 
 def count(condition, window, codes):
-    if isinstance(codes, pd.Series):
-        code_series = codes
-    elif isinstance(condition, pd.Series):
-        code_series = pd.Series(codes, index=condition.index)
-    else:
-        code_series = pd.Series(codes)
-    mask = _condition_mask(condition, code_series.index)
+    cond_series, code_series = _series_for_codes(condition, codes)
+    mask = _condition_mask(cond_series, code_series.index)
     return ts_sum(mask.astype(float), window, code_series)
 
 

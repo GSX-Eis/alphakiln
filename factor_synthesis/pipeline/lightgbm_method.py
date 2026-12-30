@@ -271,8 +271,6 @@ def _prepare_lgb_data(
     groups = None
 
     if objective in RANKING_OBJECTIVES:
-        groups = X_sorted.groupby(level="date").size().values
-
         label_type = config.get("label_type", "raw")
 
         if label_type == "rank_pct":
@@ -294,6 +292,14 @@ def _prepare_lgb_data(
                 return (ranks <= top_k).astype(int)
 
             y_sorted = y_sorted.groupby(level="date").transform(_topk_binary)
+
+        # Drop cross-sections with non-finite ranking labels (e.g., constant-return
+        # dates under qcut binning) before computing LightGBM group sizes.
+        finite_mask = np.isfinite(y_sorted.to_numpy(dtype=float, na_value=np.nan))
+        if not finite_mask.all():
+            X_sorted = X_sorted.loc[finite_mask]
+            y_sorted = y_sorted.loc[finite_mask]
+        groups = X_sorted.groupby(level="date").size().values
 
     return X_sorted, y_sorted, groups
 
@@ -334,9 +340,33 @@ def _run_lightgbm_with_qlib_adapter(
         model: Trained model object (for saving/in-sample prediction)
     """
     n_outer_samples = len(X_final)
+    if X_final.empty or y_final.empty:
+        logger.warning(
+            "[Qlib Adapter] Skipping training: no usable samples after non-finite label cleaning (X=%d, y=%d)",
+            len(X_final),
+            len(y_final),
+        )
+        return pd.Series(dtype=float), {}, None
     train_keys, valid_keys = _resolve_inner_train_valid_indices(
         X_final, config, logger, fraction_key="lgb_validation_fraction"
     )
+    train_y = y_final.reindex(train_keys).to_numpy(dtype=float, na_value=np.nan)
+    valid_y = y_final.reindex(valid_keys).to_numpy(dtype=float, na_value=np.nan)
+    if (
+        not len(train_keys)
+        or not len(valid_keys)
+        or not np.isfinite(train_y).any()
+        or not np.isfinite(valid_y).any()
+    ):
+        logger.warning(
+            "[Qlib Adapter] Skipping training: empty inner fold after non-finite label cleaning "
+            "(train_rows=%d, train_finite=%d, valid_rows=%d, valid_finite=%d)",
+            len(train_keys),
+            int(np.isfinite(train_y).sum()),
+            len(valid_keys),
+            int(np.isfinite(valid_y).sum()),
+        )
+        return pd.Series(dtype=float), {}, None
     keep = X_final.index.isin(train_keys) | X_final.index.isin(valid_keys)
     if sample_weight is not None:
         sample_weight = np.asarray(sample_weight)[keep]
@@ -816,6 +846,52 @@ def run_lightgbm_synthesis(
     # [INTENTIONAL DIFF vs LASSO] _prepare_lgb_data: sorts data by date and
     # transforms labels for ranking objectives. LASSO skips this step.
     X_final, y_final, groups = _prepare_lgb_data(X, y, config)
+    dropped_ranking_rows = len(X) - len(X_final)
+    if dropped_ranking_rows > 0:
+        logger.warning(
+            "[RankingLabelClean] Dropped %d non-finite ranking label rows (remaining=%d)",
+            dropped_ranking_rows,
+            len(X_final),
+        )
+        min_train_samples = synthesizer.config["rolling_window"]["min_train_samples"]
+        if len(X_final) < min_train_samples:
+            logger.warning(
+                "[RankingLabelClean] Insufficient samples after cleaning non-finite ranking labels: %d < %d",
+                len(X_final),
+                min_train_samples,
+            )
+            return pd.Series(dtype=float), {}
+        val_frac = config.get("lgb_validation_fraction", 0.2)
+        if np.isfinite(val_frac) and 0 < val_frac < 1:
+            valid_dates = X_final.index.get_level_values("date").unique().sort_values()
+            split_idx = int(len(valid_dates) * (1.0 - val_frac))
+            if not (0 < split_idx < len(valid_dates)):
+                logger.warning(
+                    "[RankingLabelClean] Insufficient dates for inner split after cleaning: dates=%d, dropped=%d",
+                    len(valid_dates),
+                    dropped_ranking_rows,
+                )
+                return pd.Series(dtype=float), {}
+            boundary = pd.Timestamp(valid_dates[split_idx])
+            if not pd.isna(boundary) and str(boundary.tz) in ("None", "UTC"):
+                from factor_synthesis.qlib_adapter.panel_purged_kfold import (
+                    resolve_label_exit_dates,
+                )
+                boundary_cmp = boundary.normalize() if boundary.tz is None else boundary
+                exits = resolve_label_exit_dates(
+                    X_final.index,
+                    config.get("_label_exit_dates"),
+                    trading_calendar=config.get("_label_trading_calendar"),
+                    label_period=config.get("_label_effective_period"),
+                    calendar_source=config.get("_label_calendar_source"),
+                )
+                if not (exits < boundary_cmp).to_numpy().any():
+                    logger.warning(
+                        "[RankingLabelClean] Empty inner training fold after cleaning: boundary=%s, dropped=%d",
+                        boundary_cmp,
+                        dropped_ranking_rows,
+                    )
+                    return pd.Series(dtype=float), {}
     # Keep raw continuous forward returns aligned to y_final.index so dynamic_blend
     # computes RankIC on continuous returns even when ranking objectives discretize y_final.
     dynamic_blend_returns = valid_returns.reindex(y_final.index)
@@ -959,6 +1035,8 @@ def run_lightgbm_synthesis(
             sample_weight=sample_weight_full,
             y_raw=y_raw,
         )
+        if model is None and composite_series.empty and not model_info:
+            return pd.Series(dtype=float), {}
         
         # Save model if output_dir is provided
         if output_dir and model is not None:

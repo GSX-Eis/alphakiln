@@ -1207,3 +1207,112 @@ def test_nere3573_rolling_higher_moments_nan_reentry_and_index_edge_cases() -> N
     assert list(dup_skew.index) == dup_idx and list(dup_kurt.index) == dup_idx
     np.testing.assert_allclose(dup_skew.to_numpy(), ref_skew.to_numpy(), atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(dup_kurt.to_numpy(), ref_kurt.to_numpy(), atol=1e-12, equal_nan=True)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3721 (P1-9a): Grouping code index validation, legal reordered alignment,
+# sparse where preservation vs disjoint rejection, and ema/sma NaN regression
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("op_name", "call_args"),
+    [
+        ("ema", (2,)),
+        ("sma", (2, 1)),
+        ("ts_mean", (2,)),
+        ("ts_min", (2,)),
+        ("ts_skew", (3,)),
+        ("delay", (1,)),
+        ("ts_iqr", (2,)),
+        ("count", (2,)),
+    ],
+)
+def test_nere3721_grouping_code_index_validation_and_reordered_alignment(
+    op_name: str,
+    call_args: tuple[int, ...],
+) -> None:
+    """NERE-3721 P1-9a (I4/I5): misaligned codes raise ValueError; reordered same-label codes align identically."""
+    from factor_mining.symbolic import _runtime_ops as ops
+
+    if op_name == "count":
+        a = pd.Series([True, False, True, True, False, True], index=[10, 11, 12, 13, 14, 15])
+    else:
+        a = pd.Series([1.0, 20.0, 2.0, 40.0, 4.0, 80.0], index=[10, 11, 12, 13, 14, 15])
+    codes_ordered = pd.Series(["A", "B", "A", "B", "A", "B"], index=[10, 11, 12, 13, 14, 15])
+    codes_reordered = codes_ordered.iloc[::-1]
+    codes_disjoint = pd.Series(["A", "B", "A", "B", "A", "B"], index=[0, 1, 2, 3, 4, 5])
+    codes_partial = pd.Series(["A", "B", "A", "B", "A", "B"], index=[10, 11, 12, 13, 99, 100])
+
+    op = getattr(ops, op_name)
+    expected = op(a, *call_args, codes_ordered)
+    reordered = op(a, *call_args, codes_reordered)
+    pd.testing.assert_series_equal(reordered, expected, atol=1e-12, rtol=0.0)
+
+    for bad_codes in (codes_disjoint, codes_partial):
+        with pytest.raises(ValueError, match="Misaligned Series indices between input and grouping codes"):
+            op(a, *call_args, bad_codes)
+
+    # Compiled runtime closure (I5) enforces identical behavior.
+    compiled_ns: dict = {"np": np, "pd": pd}
+    exec(runtime_source_for_operators({op_name}), compiled_ns)
+    compiled_op = compiled_ns[op_name]
+    pd.testing.assert_series_equal(compiled_op(a, *call_args, codes_reordered), expected, atol=1e-12, rtol=0.0)
+    with pytest.raises(ValueError, match="Misaligned Series indices between input and grouping codes"):
+        compiled_op(a, *call_args, codes_disjoint)
+
+
+def test_nere3721_where_sparse_overlap_preserved_and_disjoint_rejected() -> None:
+    """NERE-3721 P1-9a (I4): where keeps partial-overlap alignment and rejects disjoint non-empty Series axes."""
+    from factor_mining.symbolic import _runtime_ops as ops
+
+    cond = pd.Series([True, True], index=[10, 11])
+    sparse_true = pd.Series([3.0], index=[10])
+    got = ops.where(cond, sparse_true, 0.0)
+    expected = pd.Series([3.0, np.nan], index=[10, 11])
+    pd.testing.assert_series_equal(got, expected, atol=1e-12, rtol=0.0)
+
+    # Reordered full overlap aligns by label.
+    reordered_true = pd.Series([4.0, 3.0], index=[11, 10])
+    pd.testing.assert_series_equal(
+        ops.where(cond, reordered_true, 0.0),
+        pd.Series([3.0, 4.0], index=[10, 11]),
+        atol=1e-12,
+        rtol=0.0,
+    )
+
+    # Completely disjoint non-empty Series branches raise ValueError.
+    disjoint = pd.Series([3.0, 4.0], index=[0, 1])
+    with pytest.raises(ValueError, match="Misaligned Series indices in where"):
+        ops.where(cond, disjoint, 0.0)
+    with pytest.raises(ValueError, match="Misaligned Series indices in where"):
+        ops.where(pd.Series([False, False], index=[10, 11]), 0.0, disjoint)
+
+
+def test_nere3721_ema_sma_existing_nan_semantics_regression() -> None:
+    """NERE-3721 P1-9b boundary lock: preserve existing ema NaN-reset and sma ewm-carry semantics unchanged."""
+    from factor_mining.symbolic import _runtime_ops as ops
+
+    a = pd.Series([1.0, 2.0, np.nan, 4.0, 5.0], index=[10, 11, 12, 13, 14])
+    codes = pd.Series(["A"] * 5, index=[10, 11, 12, 13, 14])
+    codes_reordered = pd.Series(["A"] * 5, index=[14, 13, 12, 11, 10])
+
+    ema_out = ops.ema(a, 2, codes)
+    sma_out = ops.sma(a, 2, 1, codes)
+
+    np.testing.assert_allclose(
+        ema_out.to_numpy(dtype=float),
+        [np.nan, 5.0 / 3.0, np.nan, np.nan, 14.0 / 3.0],
+        atol=1e-12,
+        rtol=0.0,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        sma_out.to_numpy(dtype=float),
+        [np.nan, 1.5, 1.5, 19.0 / 6.0, 49.0 / 12.0],
+        atol=1e-12,
+        rtol=0.0,
+        equal_nan=True,
+    )
+    pd.testing.assert_series_equal(ops.ema(a, 2, codes_reordered), ema_out, atol=1e-12, rtol=0.0)
+    pd.testing.assert_series_equal(ops.sma(a, 2, 1, codes_reordered), sma_out, atol=1e-12, rtol=0.0)
