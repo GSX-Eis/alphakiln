@@ -69,10 +69,16 @@ class QuantileFit:
 
     def directional_signal(self, factor: FloatArray) -> FloatArray:
         """Compute the sign of the standardized factor without overflow or underflow."""
+        values = np.asarray(factor, dtype=np.float64)
         if self.standardization is None:
-            return factor
-        centers = np.array([np.nan if fit.center is None else fit.center for fit in self.instruments])
-        return (factor > centers).astype(float) - (factor < centers)
+            return np.where(np.isfinite(values), values, np.nan)
+        centers = np.array(
+            [np.nan if fit.center is None else fit.center for fit in self.instruments],
+            dtype=np.float64,
+        )
+        valid = np.isfinite(values) & np.isfinite(centers)
+        signed = (values > centers).astype(np.float64) - (values < centers)
+        return np.where(valid, signed, np.nan)
 
 
 def _training_edges(values: FloatArray, probabilities: FloatArray) -> FloatArray:

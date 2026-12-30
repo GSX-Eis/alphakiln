@@ -1146,3 +1146,114 @@ def test_portfolio_partial_missing_returns_preserves_small_real_leg_i7(
         ).portfolio_metrics
         assert pm is not None and pm.status == "ok" and pm.n_days == 1
         assert pm.returns == pytest.approx(oracle["returns"], **TOL)
+
+
+@pytest.mark.parametrize("standardization", ["zscore", "median_mad", None])
+def test_nere3720_p1_7_quantile_fit_directional_signal_nonfinite_and_missing_center(
+    standardization: str | None,
+) -> None:
+    """NERE-3720 P1-7 (I4): directional_signal propagates NaN for non-finite inputs and missing centers."""
+    from backtest_and_analysis.evaluation.quantiles import InstrumentFit, QuantileFit
+
+    fit = QuantileFit(
+        assets=("A", "B"),
+        instruments=(
+            InstrumentFit(edges=(0.0, 1.0, 2.0), center=1.0 if standardization is not None else None, scale=1.0 if standardization is not None else None),
+            InstrumentFit(edges=(), center=None, scale=None),
+        ),
+        n_quantiles=2,
+        direction=1,
+        standardization=standardization,  # type: ignore[arg-type]
+    )
+    probe = np.array([
+        [np.nan, 1.0],
+        [1.0, 2.0],
+        [2.0, np.nan],
+        [0.5, np.inf],
+        [np.inf, -np.inf],
+        [-np.inf, 0.0],
+    ], dtype=np.float64)
+    got = fit.directional_signal(probe)
+    if standardization is None:
+        exp_a = np.array([np.nan, 1.0, 2.0, 0.5, np.nan, np.nan])
+        exp_b = np.array([1.0, 2.0, np.nan, np.nan, np.nan, 0.0])
+    else:
+        exp_a = np.array([np.nan, 0.0, 1.0, -1.0, np.nan, np.nan])
+        exp_b = np.full(len(probe), np.nan)
+    np.testing.assert_array_equal(np.isnan(got[:, 0]), np.isnan(exp_a))
+    np.testing.assert_array_equal(np.isnan(got[:, 1]), np.isnan(exp_b))
+    np.testing.assert_allclose(got[np.isfinite(exp_a), 0], exp_a[np.isfinite(exp_a)], **ARRAY_TOL)
+    np.testing.assert_allclose(got[np.isfinite(exp_b), 1], exp_b[np.isfinite(exp_b)], **ARRAY_TOL)
+    # Overflow-safe check on extreme finite bounds.
+    if standardization is not None:
+        extreme = QuantileFit(
+            assets=("A",),
+            instruments=(InstrumentFit(edges=(-1.6e308, 0.0, 1.6e308), center=0.0, scale=1.6e308),),
+            n_quantiles=2,
+            direction=1,
+            standardization=standardization,  # type: ignore[arg-type]
+        ).directional_signal(np.array([[-1.6e308], [0.0], [1.6e308]], dtype=np.float64))
+        np.testing.assert_array_equal(extreme[:, 0], [-1.0, 0.0, 1.0])
+
+
+@pytest.mark.parametrize("standardization", ["zscore", "median_mad"])
+def test_nere3720_p1_7_time_series_eval_preserves_positions_and_i1_i4(standardization: str) -> None:
+    """NERE-3720 P1-7 (I1/I4): NaN directional_signal preserves time-series positions, accuracy, and prefix invariance."""
+    from backtest_and_analysis.evaluation.split import SplitConfig, evaluate_splits
+
+    times = pd.date_range("2025-01-02 14:30Z", periods=8, freq="1h")
+    entries = np.repeat(times.tz_localize(None).to_numpy()[:, None], 2, axis=1)
+    exits = entries + np.timedelta64(1, "h")
+    # Asset A has training center=1.0; asset B is all-NaN in train (center=None) and re-enters in OOS.
+    base_factor = np.array([
+        [0.0, np.nan],
+        [1.0, np.nan],
+        [2.0, np.nan],
+        [1.0, np.nan],
+        [np.nan, 5.0],
+        [1.0, 6.0],
+        [2.0, -3.0],
+        [0.5, 4.0],
+    ], dtype=np.float64)
+    base_ret = np.array([
+        [-0.01, 0.02],
+        [0.01, 0.02],
+        [0.02, 0.02],
+        [-0.01, 0.02],
+        [0.03, 0.03],
+        [0.02, 0.02],
+        [0.04, -0.02],
+        [-0.02, 0.01],
+    ], dtype=np.float64)
+
+    def _run(factor: np.ndarray, ret: np.ndarray):
+        idx = pd.MultiIndex.from_product([times, ["A", "B"]], names=["time", "asset"])
+        panel = EvaluationPanel.from_long(pd.DataFrame({"factor": factor.ravel(), 1: ret.ravel()}, index=idx))
+        return evaluate_splits(
+            panel, SplitConfig(times[3], times[4]), mode="time_series",
+            signal_available_at=times, entry_timestamps={1: entries}, exit_timestamps={1: exits},
+            n_quantiles=2, direction=1, standardization=standardization,  # type: ignore[arg-type]
+            block_length=1, n_boot=8, min_valid_replicates=4, seed=7,
+        )
+
+    res = _run(base_factor, base_ret)
+    oos = res["oos"].statistics
+    dir_a = oos.horizons[1].instruments["A"].direction
+    dir_b = oos.horizons[1].instruments["B"].direction
+    # Asset A OOS rows: [NaN (excluded), 1.0 (tie -> 0.0 abstain), 2.0 (+1 hit), 0.5 (-1 hit)] -> 2/2.
+    assert (dir_a.hits, dir_a.denominator) == (2, 2)
+    # Asset B has center=None -> directional_signal is NaN -> flat/abstain (0/0).
+    assert (dir_b.hits, dir_b.denominator) == (0, 0)
+    pm = oos.portfolio_metrics
+    assert pm is not None
+    pm_a, pm_b = pm.instruments["A"], pm.instruments["B"]
+    assert pm_a.status == "ok" and pm_a.long_short_count.long_min == 0
+    assert pm_b.long_short_count.long_mean == 0.0 and pm_b.long_short_count.short_mean == 0.0
+    # I1 prefix invariance: perturbing OOS factors/returns must not alter train fit or train stats.
+    pert_factor = base_factor.copy()
+    pert_factor[4:, :] = np.array([[1e6, -1e6], [np.nan, 1e6], [-1e6, np.nan], [1e6, 1e6]])
+    pert_ret = base_ret.copy()
+    pert_ret[4:, :] = -9.0
+    res_pert = _run(pert_factor, pert_ret)
+    assert res["oos"].fit_identity == res_pert["oos"].fit_identity
+    assert res["train"].statistics.horizons[1].instruments["A"].direction == res_pert["train"].statistics.horizons[1].instruments["A"].direction

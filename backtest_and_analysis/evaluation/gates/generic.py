@@ -1017,6 +1017,24 @@ def _purge_reason(p_count: int | None, cov_err: str | None) -> str:
     )
 
 
+def _narrow_train_window_safe(
+    store: _EvidenceStore, eff_win: GateWindow | None, cov_err: str | None,
+) -> bool:
+    """Allow zero-purge narrow-window fallback only when strictly before train_end/oos_start."""
+    if cov_err != "split_extends_beyond_window" or eff_win is None or store.te_bound is None:
+        return False
+    if eff_win.end >= store.te_bound.date_val:
+        return False
+    if store.te_bound.kind == "utc":
+        te_ns = _bound_ns(store.te_bound)
+        win_end_ns = ((date.fromisoformat(eff_win.end) - date(1970, 1, 1)).days + 1) * 86_400_000_000_000
+        if te_ns is None or win_end_ns >= te_ns:
+            return False
+    if store.os_bound is not None and eff_win.end >= _bound_upper_for_train(store.os_bound, True):
+        return False
+    return True
+
+
 def _train_purge_status(
     summary: Mapping[str, Any] | None, split_name: str | None, horizon: int, ref: GateInputRefV2,
     *, segment: str | None = None,
@@ -1089,16 +1107,18 @@ def _resolve_direction_v2(
         split_name = _resolve_split_name(store.summary, "is")
         eff_win = store._seg_window("is")
         needs_purge, p_count = _train_purge_status(store.summary, split_name, horizon, req.input_ref, segment="is")
-        if needs_purge and (p_count != 0 or not store.summary.get("cross_sections")):
+        if needs_purge or split_name in ("is", "train"):
             ok_cov, cov_err = _cov(store, split_name, eff_win, horizon, req.input_ref)
+            if cov_err and cov_err.startswith("__blocked__:"):
+                return None, "is_mean_ic_sign", cov_err
             if ok_cov and (row := _select_split_horizon(store.summary, split_name, horizon, req.input_ref)) is not None:
                 ic_obj = row.get("ic") or {}
                 raw_mean = _finite(ic_obj.get("mean") if "mean" in ic_obj else ic_obj.get("spearman_ic"))
                 if raw_mean is not None:
                     return (None if raw_mean == 0.0 else (1 if raw_mean > 0.0 else -1)), "is_mean_ic_sign", None
-            if cov_err and cov_err.startswith("__blocked__:"):
-                return None, "is_mean_ic_sign", cov_err
-            if p_count != 0:
+                if not needs_purge or p_count == 0:
+                    return None, "is_mean_ic_sign", "no_valid_cross_sections"
+            if needs_purge and (p_count != 0 or not _narrow_train_window_safe(store, eff_win, cov_err)):
                 return None, "is_mean_ic_sign", _purge_reason(p_count, cov_err)
     ev = store.get_ic(horizon, segment="is")
     if ev.blocked_reason is not None:
@@ -1259,9 +1279,11 @@ def _extract_split_ic_metric(
     ic_o, hac_o = row.get("ic") or {}, row.get("hac") or {}
     nv = ic_o.get("n_valid") if "n_valid" in ic_o else ic_o.get("sample_count")
     if metric == "valid_cross_sections":
+        gs = _finite(hac_o.get("grid_size"))
+        extra = {"n_total": int(gs)} if (nv is not None and gs is not None and gs >= 0) else {}
         return True, (_finite(nv) if nv is not None else None), (
             None if nv is not None else "valid_cross_sections_missing"
-        ), {}
+        ), extra
     if metric == "coverage":
         gs = _finite(hac_o.get("grid_size"))
         if not gs or nv is None:
@@ -1402,7 +1424,7 @@ def _extract_metric(
         )
 
     needs_purge, p_count = _train_purge_status(summary, split_name, horizon, req.input_ref, segment=seg)
-    if needs_purge and (p_count != 0 or not bool((summary or {}).get("cross_sections"))):
+    if needs_purge or (summary is not None and split_name in ("is", "train")):
         ok_cov, cov_err = _cov(store, split_name, eff_win, horizon, req.input_ref)
         if cov_err is not None and cov_err.startswith("__blocked__:"):
             return None, cov_err, {}
@@ -1410,9 +1432,11 @@ def _extract_metric(
             if dir_err is not None and metric not in ("valid_cross_sections", "coverage"):
                 return None, dir_err, {}
             handled, val, rsn, ex = _extract_split_ic_metric(metric, row, resolved_dir)
-            if handled and (val is not None or rsn not in (None, f"{metric}_missing")):
+            if handled and (val is not None or rsn not in (None, f"{metric}_missing") or not needs_purge or p_count == 0):
                 return val, rsn, ex
-        if p_count != 0:
+            if not handled and needs_purge and p_count == 0 and metric == "positive_ic_ratio":
+                return None, "positive_ic_ratio_missing", {}
+        if needs_purge and (p_count != 0 or not _narrow_train_window_safe(store, eff_win, cov_err)):
             return None, _purge_reason(p_count, cov_err), {}
 
     if dir_err is not None and metric not in ("valid_cross_sections", "coverage"):
