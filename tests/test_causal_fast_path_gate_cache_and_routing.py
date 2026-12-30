@@ -1575,7 +1575,7 @@ def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path, monkeypatch)
     day = "2026-01-05"
     slot_90 = _build_1m_prefix_crypto_slot(tmp_path, 90, tag="e1_90")
     obs_start = pd.Timestamp("2026-01-05T00:00:00+00:00")
-    obs_end = pd.Timestamp("2026-01-05T01:29:00+00:00")
+    obs_avail_end = pd.Timestamp("2026-01-05T01:30:00+00:00")
 
     # E1: 90 observed bars on 1440-slot calendar must reject close.shift(-1) for all seeds 0..19.
     for seed in range(20):
@@ -1589,7 +1589,7 @@ def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path, monkeypatch)
         assert gate.resolved_mode == "pit_replay"
         assert gate.failure_reason == "lookahead_truncation_mismatch"
         assert gate.truncation_cutoffs
-        assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate.truncation_cutoffs)
+        assert all(obs_start <= pd.Timestamp(ts) < obs_avail_end for ts in gate.truncation_cutoffs)
 
     # E3: legitimate causal return factor passes on the same 90-bar prefix with observed cutoffs only.
     fac_ok = _PrefixCausalReturnFactor(
@@ -1613,8 +1613,8 @@ def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path, monkeypatch)
     assert gate_ok.resolved_mode == "vectorized" and gate_ok.fast_path_allowed is True
     assert gate_ok.truncation_cutoffs and len(observed) == 5
     assert gate_ok.pit_sample_cutoffs == gate_ok.effective_pit_comparisons == ()
-    assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_ok.truncation_cutoffs)
-    assert all(obs_start <= pd.Timestamp(ts) <= obs_end for ts in observed)
+    assert all(obs_start <= pd.Timestamp(ts) < obs_avail_end for ts in gate_ok.truncation_cutoffs)
+    assert all(obs_start <= pd.Timestamp(ts) <= obs_avail_end for ts in observed)
 
     # E2: full 1440-bar slot continues to reject lookahead with lookahead_truncation_mismatch.
     slot_full = _build_1m_prefix_crypto_slot(tmp_path, 1440, tag="e2_full")
@@ -1776,7 +1776,8 @@ def test_dynamic_bar_use_slot_clock_prefix_coverage_e5_i1_i2(tmp_path: Path) -> 
     """E5 (I1/I2): dynamic bar path (use_slot_clock=True) restricts cutoffs to observed prefix."""
     day = "2026-03-02"
     slot_90, ts_list = _build_us_1m_dyn_slot(tmp_path, 90, tag="dyn_90")
-    obs_start, obs_end = pd.Timestamp(ts_list[0]), pd.Timestamp(ts_list[89])
+    obs_start = pd.Timestamp(ts_list[0])
+    obs_avail_end = pd.Timestamp(ts_list[89]) + pd.Timedelta(minutes=1)
 
     fac_la = _PrefixLookaheadReturnFactor(
         None, "e5_la", day, day, stock_pool=["AAPL.XNAS"], slot=slot_90,
@@ -1785,7 +1786,7 @@ def test_dynamic_bar_use_slot_clock_prefix_coverage_e5_i1_i2(tmp_path: Path) -> 
     gate_la = verify_factor_causality(fac_la, seed=42, use_cache=False)
     assert gate_la.causal_passed is False and gate_la.failure_reason == "lookahead_truncation_mismatch"
     assert gate_la.truncation_cutoffs
-    assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_la.truncation_cutoffs)
+    assert all(obs_start <= pd.Timestamp(ts) < obs_avail_end for ts in gate_la.truncation_cutoffs)
 
     fac_ok = _PrefixCausalReturnFactor(
         None, "e5_ok", day, day, stock_pool=["AAPL.XNAS"], slot=slot_90,
@@ -1794,7 +1795,7 @@ def test_dynamic_bar_use_slot_clock_prefix_coverage_e5_i1_i2(tmp_path: Path) -> 
     gate_ok = verify_factor_causality(fac_ok, seed=42, use_cache=False)
     assert gate_ok.ok is True and gate_ok.causal_passed is True
     assert gate_ok.truncation_cutoffs
-    assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_ok.truncation_cutoffs)
+    assert all(obs_start <= pd.Timestamp(ts) < obs_avail_end for ts in gate_ok.truncation_cutoffs)
 
     slot_1, _ = _build_us_1m_dyn_slot(tmp_path, 1, tag="dyn_1")
     fac_1 = _PrefixCausalReturnFactor(
@@ -3505,3 +3506,92 @@ def test_nere3562_overlap_causal_gate_cache_restore_and_param_expiry(
         for m in loaded_mods:
             sys.modules.pop(m, None)
         gc.collect()
+
+
+def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3717: gate_params encodes cutoff_sampling_strategy='tail_boundary_v1' so legacy green caches invalidate."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+
+    monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
+    slot, _ = _build_dense_declarative_slot(tmp_path, days=("2026-01-05", "2026-01-07"), frequency="60min")
+    cache_dir = tmp_path / "gate_cache"
+    fpy = tmp_path / "nere3717_tail_leak_factor.py"
+    fac_cls, _ = _write_and_load_factor(
+        fpy,
+        "import pandas as pd\n"
+        "from utils.factor_base import FactorBase\n"
+        "class Nere3717TailLeakFactor(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:\n"
+        "        ordered = data.sort_values(['instrument_id', 'timestamp_utc']).copy()\n"
+        "        vals = ordered['close'].astype(float).copy()\n"
+        "        for _, grp in ordered.groupby('instrument_id', sort=False):\n"
+        "            if len(grp) >= 72:\n"
+        "                vals.loc[grp.index[70]] = float(grp['close'].iloc[71])\n"
+        "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=vals)\n",
+    )
+    fac = fac_cls(
+        None, "nere3717_tail_leak", "2026-01-05", "2026-01-07",
+        stock_pool=["BTC-USD", "ETH-USD"], slot=slot,
+        data_frequency="60min", analysis_mode="time_series",
+        pit_enabled=False, cache_dir=str(cache_dir),
+    )
+    key_kwargs = dict(
+        schema_version=CAUSAL_GATE_SCHEMA_VERSION, requested_mode="auto", candidate_mode="vectorized",
+        n_truncations=3, n_pit_samples=5, seed=42, rtol=1e-10, atol=1e-12, on_failure="reject",
+        chunk_size=None, has_pit_fallback=True, has_rev=False, rev_reason="immutable_no_revision",
+    )
+    captured_payloads: list[dict[str, object]] = []
+    orig_sha = cgc._sha256
+
+    def _spy_sha(val: object) -> str:
+        if isinstance(val, dict) and "gate_params" in val:
+            captured_payloads.append(val)
+        return orig_sha(val)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cgc, "_sha256", _spy_sha)
+        cur_key = cgc.build_causal_gate_cache_key(fac, **key_kwargs)
+    assert cur_key is not None and len(captured_payloads) == 1
+    gate_params = captured_payloads[0]["gate_params"]
+    assert isinstance(gate_params, dict)
+    assert gate_params["cutoff_sampling_strategy"] == "tail_boundary_v1"
+
+    legacy_payload = {
+        **captured_payloads[0],
+        "gate_params": {k: v for k, v in gate_params.items() if k != "cutoff_sampling_strategy"},
+    }
+    legacy_key = orig_sha(legacy_payload)
+    assert legacy_key != cur_key
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cgc, "CUTOFF_SAMPLING_STRATEGY", "legacy_v0")
+        mutated_key = cgc.build_causal_gate_cache_key(fac, **key_kwargs)
+    assert mutated_key is not None and mutated_key != cur_key
+
+    stale_dir = cache_dir / cgc._CACHE_SUBDIR
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    stale_pass_payload = {
+        "cache_schema": cgc._CACHE_SCHEMA,
+        "cache_key": legacy_key,
+        "verified_prepared_chunk_sizes": None,
+        "gate_result": {
+            "schema_version": CAUSAL_GATE_SCHEMA_VERSION, "ok": True, "causal_passed": True, "status": "passed",
+            "factor_name": "nere3717_tail_leak", "factor_class": f"{fac_cls.__module__}.{fac_cls.__qualname__}",
+            "fast_path_requested": True, "fast_path_allowed": True, "requested_mode": "auto",
+            "candidate_mode": "vectorized", "resolved_mode": "vectorized", "resolved_reason": "auto_causal_vectorized",
+            "historical_revision": False, "historical_revision_reason": "immutable_no_revision",
+            "checks_performed": ["random_time_truncation"], "seed": 42,
+            "truncation_cutoffs": [], "pit_sample_cutoffs": [], "max_abs_diff": 0.0, "nan_mismatch_count": 0,
+            "failure_reason": None, "mismatched_samples": [], "elapsed_sec": 0.01, "price_scale_invariant": None,
+        },
+    }
+    (stale_dir / f"{legacy_key}.json").write_text(json.dumps(stale_pass_payload), encoding="utf-8")
+
+    gate = verify_factor_causality(fac, cache_dir=cache_dir, use_cache=True)
+    assert gate.cache_hit is False
+    assert (gate.ok, gate.causal_passed, gate.status, gate.failure_reason) == (
+        False, False, "failed_rejected", "lookahead_truncation_mismatch",
+    )

@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field, replace
 import math
 from pathlib import Path
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -1255,6 +1255,27 @@ def _find_period_boundary_cutoffs(
         *reversed(cal_month_ends[len(cal_month_ends) // 2 + 1 :]),
     ]
     return [*ordered_cal, *reversed(trading_only)]
+
+
+def _build_truncation_priority(
+    candidates: Sequence[pd.Timestamp],
+    *,
+    primary: Sequence[pd.Timestamp] = (),
+    secondary: Sequence[pd.Timestamp] = (),
+    period: Sequence[pd.Timestamp] = (),
+    tail_override: pd.Timestamp | None = None,
+) -> list[pd.Timestamp]:
+    """Assemble deduplicated truncation priority, reserving a slot for the tail cutoff."""
+    tail = tail_override if tail_override is not None else (candidates[-1] if candidates else None)
+    ordered: list[pd.Timestamp] = [
+        *primary[:1],
+        *secondary[:1],
+        *([tail] if tail is not None else ()),
+        *period[:1],
+        *primary[1:],
+        *secondary[1:],
+    ]
+    return list(dict.fromkeys(ordered))
 
 
 def _select_cutoffs(
@@ -2730,7 +2751,14 @@ def _supplement_active_cutoffs(
     if need_n <= 0:
         return cutoffs
     rem = [ts for ts in target_pool if ts not in orig_set]
-    extra = _select_cutoffs(rem, need_n, rng, priority=[p for p in period_cutoffs if p in set(rem)][:1])
+    rem_set = set(rem)
+    active_tail = target_pool[-1] if target_pool[-1] not in orig_set else None
+    extra_priority = _build_truncation_priority(
+        (),
+        period=[p for p in period_cutoffs if p in rem_set],
+        tail_override=active_tail,
+    )
+    extra = _select_cutoffs(rem, need_n, rng, priority=extra_priority)
     return sorted(dict.fromkeys([*cutoffs, *extra]))
 
 
@@ -3198,7 +3226,9 @@ def _verify_slot_factor(
             else []
         )
         p_cutoffs = _find_period_boundary_cutoffs(obs_interior, obs_cutoffs)
-        priority = list(dict.fromkeys([*pool_b_cutoffs, *b_cutoffs[:1], *p_cutoffs[:1], *b_cutoffs[1:]]))
+        priority = _build_truncation_priority(
+            obs_interior, primary=pool_b_cutoffs, secondary=b_cutoffs, period=p_cutoffs,
+        )
         selected = _select_cutoffs(obs_interior, n_truncations, rng, priority=priority)
         return obs_cutoffs, obs_interior, b_cutoffs, pool_b_cutoffs, p_cutoffs, priority, selected
 
@@ -4803,7 +4833,14 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
         split_cutoffs = [ts for s in split_sessions if pd.notna(ts := sess_avail.get(s)) and ts in interior_set]
         pool_cutoffs = [ts for s in pool_sessions if pd.notna(ts := sess_avail.get(s)) and ts in interior_set]
         period_cutoffs = _find_period_boundary_cutoffs(interior, obs_cutoffs)
-        trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=list(dict.fromkeys([*pool_cutoffs, *split_cutoffs[:2], *period_cutoffs[:1]])))
+        trunc_cutoffs = _select_cutoffs(
+            interior,
+            n_truncations,
+            rng,
+            priority=_build_truncation_priority(
+                interior, primary=pool_cutoffs, secondary=split_cutoffs[:2], period=period_cutoffs,
+            ),
+        )
         full_out, full_union_out = (_eval_stage2_frame(factor, full_daily, return_unfiltered=True) if (dyn_active and getattr(factor, "dynamic_pool_mode", "factor") == "factor") else (_eval_stage2_frame(factor, full_daily), None))
         if state["reason"] is None and not stage1_exact_parity:
             full_daily_chunk = pd.concat(chunk_daily_parts, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True)
@@ -4908,9 +4945,9 @@ def _verify_dynamic_bar_grid_factor(
         factor, bar_ctx["raw_work"], bar_ctx["raw_times"], cutoffs, interior,
     )
     period_bar_cutoffs = _find_period_boundary_cutoffs(interior, cutoffs)
-    trunc_priority = list(dict.fromkeys([
-        *pool_bar_cutoffs, *boundary_bar_cutoffs[:1], *period_bar_cutoffs[:1], *boundary_bar_cutoffs[1:],
-    ]))
+    trunc_priority = _build_truncation_priority(
+        interior, primary=pool_bar_cutoffs, secondary=boundary_bar_cutoffs, period=period_bar_cutoffs,
+    )
     trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=trunc_priority)
     bar_ctx["pit_win"] = effective_pit_window(factor)
     # Native equity acceptance needs actual finite observations. Preserve the
@@ -5077,7 +5114,9 @@ def _prepare_panel_verification_context(
     multi_session_pending = pending_inferred_daily and len(obs_sess_cutoffs) >= _MIN_OBSERVED_CUTOFFS
     interior = cutoffs[:-1]
     period_cutoffs = _find_period_boundary_cutoffs(interior, cutoffs)
-    trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=period_cutoffs[:1])
+    trunc_cutoffs = _select_cutoffs(
+        interior, n_truncations, rng, priority=_build_truncation_priority(interior, period=period_cutoffs),
+    )
     initial_last_raw_data = getattr(factor, "last_raw_data", None)
     min_rows = int(getattr(type(factor), "MIN_REQUIRED_ROWS", 0) or 0)
     pit_win = effective_pit_window(factor)
@@ -5208,7 +5247,10 @@ def _run_panel_truncation_checks(
             ctx["interior"] = obs_sess_cutoffs[:-1]
             ctx["period_cutoffs"] = _find_period_boundary_cutoffs(ctx["interior"], ctx["cutoffs"])
             ctx["trunc_cutoffs"] = _select_cutoffs(
-                ctx["interior"], n_truncations, rng, priority=ctx["period_cutoffs"][:1],
+                ctx["interior"],
+                n_truncations,
+                rng,
+                priority=_build_truncation_priority(ctx["interior"], period=ctx["period_cutoffs"]),
             )
 
     warmup_sessions = pit_replay.resolve_warmup_sessions(factor)
@@ -5894,7 +5936,11 @@ def _run_panel_rebalance_pool_probe(
                 (p for p in prior_change if p in observed_set),
                 next((c for c in candidate_cutoffs if c in observed_set), None),
             )
-            priority_cutoffs = [*([first_observed] if first_observed is not None else []), *prior_change]
+            priority_cutoffs = _build_truncation_priority(
+                candidate_cutoffs,
+                primary=([first_observed] if first_observed is not None else ()),
+                secondary=prior_change,
+            )
             cutoffs = _select_cutoffs(
                 candidate_cutoffs,
                 n_truncations,
@@ -5912,7 +5958,16 @@ def _run_panel_rebalance_pool_probe(
                         if pre is not None and pre not in priority:
                             priority.append(pre)
             if len(rebal_dates) >= 2:
-                cutoffs = _select_cutoffs(list(rebal_dates[:-1]), n_truncations, rng, priority=[p for p in priority if p < rebal_dates[-1]])
+                rebal_interior = list(rebal_dates[:-1])
+                rebal_priority = [p for p in priority if p < rebal_dates[-1]]
+                cutoffs = _select_cutoffs(
+                    rebal_interior,
+                    n_truncations,
+                    rng,
+                    priority=_build_truncation_priority(
+                        rebal_interior, primary=rebal_priority[:1], secondary=rebal_priority[1:],
+                    ),
+                )
             else:
                 cutoffs = [p for p in priority if p < result_end][:1]
         if not cutoffs:

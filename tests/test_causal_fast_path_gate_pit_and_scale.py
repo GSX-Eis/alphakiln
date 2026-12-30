@@ -1729,7 +1729,8 @@ def test_causal_gate_hot_path_comparison_helpers_i1() -> None:
 def test_future_probe_keeps_independent_prefix_i1() -> None:
     """B1 (I1): future_factor_probe compares against an independent probe_tau prefix."""
     dates = pd.bdate_range("2024-01-02", periods=7)
-    raw = pd.DataFrame({"date": dates, "code": "000001.XSHE", "close": [10., 10., 11., 12., 13., 14., 15.], "factor": 1.})
+    # Match close[-2] == close[-1] so the single tail truncation cutoff passes and future_factor_probe is exercised.
+    raw = pd.DataFrame({"date": dates, "code": "000001.XSHE", "close": [10., 11., 12., 13., 14., 15., 15.], "factor": 1.})
 
     class _Lead(FactorBase):
         CAUSAL_VECTORIZED = True
