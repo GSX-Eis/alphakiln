@@ -926,6 +926,16 @@ def filter(a, condition):
 
 def count(condition, window, codes):
     cond_series, code_series = _series_for_codes(condition, codes)
+    if (
+        isinstance(codes, pd.Series)
+        and isinstance(condition, pd.Series)
+        and not codes.empty
+        and not cond_series.empty
+        and not codes.index.isin(cond_series.index).all()
+    ):
+        if not cond_series.index.is_unique:
+            raise ValueError("Misaligned Series indices between input and grouping codes")
+        code_series = codes
     mask = _condition_mask(cond_series, code_series.index)
     return ts_sum(mask.astype(float), window, code_series)
 
