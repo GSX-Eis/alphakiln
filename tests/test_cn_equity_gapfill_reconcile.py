@@ -1,13 +1,17 @@
 """Unit tests for the 25-table CN equity gap-fill read-only overlap reconciler (NERE-3669)."""
 from __future__ import annotations
 
+import ast
 from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
 from typing import Any
+import warnings
 
 import duckdb
+import numpy as np
+import pandas as pd
 import pytest
 
 from data_pipeline.loaders import cn_equity_gapfill_reconcile as rec
@@ -2249,6 +2253,176 @@ def test_nere3728_ce5_factor_data_legacy_active_lifecycle_filter() -> None:
         assert "recall_below_threshold" in gap_rep.reasons
         assert gap_rep.special_metrics["legacy_lifecycle_filtered"] is True
         assert gap_rep.special_metrics["legacy_excluded_out_of_lifecycle_rows"] == 2
+
+
+# ---- 11. NERE-3734 C1/C3/C4/C5: Py3.11 syntax, non-finite diff, float bool, numeric bool rejection ----
+
+
+def test_nere3734_c1_py311_syntax_and_option_legacy_join_sql() -> None:
+    """NERE-3734 C1: module parses under Python 3.11 grammar and option legacy JOIN SQL preserves all 3 paths."""
+    src_path = Path(rec.__file__).resolve()
+    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path), feature_version=(3, 11))
+    assert isinstance(tree, ast.Module)
+
+    l_cols = ("contract_id", "event_date", "exercise_price")
+    code_sql, _ = rec._build_option_legacy_from(
+        '"main"."prim"',
+        {"code": "VARCHAR", "event_date": "DATE"},
+        '"main"."sec"',
+        {"code": "VARCHAR", "trading_code": "VARCHAR", "exercise_price": "DOUBLE"},
+        l_cols,
+    )
+    assert 'LEFT JOIN (SELECT' in code_sql and 'mc ON' in code_sql and 'mt ON' not in code_sql
+
+    cid_sql, _ = rec._build_option_legacy_from(
+        '"main"."prim"',
+        {"contract_id": "VARCHAR", "event_date": "DATE"},
+        '"main"."sec"',
+        {"trading_code": "VARCHAR", "exercise_price": "DOUBLE"},
+        l_cols,
+    )
+    assert 'mt ON' in cid_sql and 'mc ON' not in cid_sql and 'mc."_m_key" IS NULL' not in cid_sql
+
+    dual_sql, dual_types = rec._build_option_legacy_from(
+        '"main"."prim"',
+        {"code": "VARCHAR", "contract_id": "VARCHAR", "event_date": "DATE"},
+        '"main"."sec"',
+        {"code": "VARCHAR", "trading_code": "VARCHAR", "exercise_price": "DOUBLE"},
+        l_cols,
+    )
+    assert 'mc ON' in dual_sql and 'mt ON' in dual_sql and 'AND mc."_m_key" IS NULL' in dual_sql
+    assert dual_types["contract_id"] == "VARCHAR"
+
+    with duckdb.connect(":memory:") as conn:
+        conn.execute(
+            "CREATE TABLE main.prim AS "
+            "SELECT 'C1' code, 'T1' contract_id, DATE '2024-01-02' event_date "
+            "UNION ALL SELECT '' code, 'T2' contract_id, DATE '2024-01-02' event_date"
+        )
+        conn.execute(
+            "CREATE TABLE main.sec AS "
+            "SELECT 'C1' code, 'T1' trading_code, 10.0::DOUBLE exercise_price "
+            "UNION ALL SELECT 'C2' code, 'T2' trading_code, 20.0::DOUBLE exercise_price"
+        )
+        rows = conn.execute(f'SELECT "contract_id", "exercise_price" FROM {dual_sql} ORDER BY 1').fetchall()
+    assert rows == [("T1", 10.0), ("T2", 20.0)]
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "exp_ratio", "exp_diff"),
+    [
+        ([1.0, np.inf], [1.0, 1.0], 0.5, float("inf")),
+        ([-np.inf], [np.inf], 0.0, float("inf")),
+        ([np.inf], [np.inf], 1.0, 0.0),
+        ([-np.inf], [-np.inf], 1.0, 0.0),
+        ([1.0, np.inf], [2.0, 1.0], 0.0, float("inf")),
+        ([1.0, np.inf], [2.0, np.inf], 0.5, 1.0),
+    ],
+    ids=["finite_match_plus_inf_vs_finite", "neg_inf_vs_pos_inf", "pos_inf_eq", "neg_inf_eq", "finite_diff_plus_inf_mismatch", "finite_diff_plus_inf_eq"],
+)
+def test_nere3734_c3_compare_numeric_nonfinite_max_abs_diff_and_no_warning(
+    left: list[float], right: list[float], exp_ratio: float, exp_diff: float
+) -> None:
+    """NERE-3734 C3: non-finite mismatches yield max_abs_diff=inf and identical infs emit zero RuntimeWarning."""
+    with np.errstate(invalid="raise"), warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res = rec._compare_numeric(pd.Series(left), pd.Series(right), rtol=1e-4, atol=1e-6, strict_null=False)
+    assert res["within_tol_ratio"] == pytest.approx(exp_ratio)
+    assert res["max_abs_diff"] == exp_diff
+
+
+def test_nere3734_c3_reconcile_table_inf_conflict_reports_inf_max_abs_diff() -> None:
+    """NERE-3734 C3: end-to-end reconcile_table reports value_drift with max_abs_diff=inf on inf vs finite."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t AS SELECT 'A' k, 1.0::DOUBLE v UNION ALL SELECT 'B', 'inf'::DOUBLE")
+        l_conn.execute("CREATE TABLE main.l AS SELECT 'A' k, 1.0::DOUBLE v UNION ALL SELECT 'B', 1.0::DOUBLE")
+        spec = rec.ReconcileSpec("main.t", "main.l", None, None, ("k",), value_columns=("v",))
+        with np.errstate(invalid="raise"), warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            rep = rec.reconcile_table(t_conn, l_conn, spec)
+    assert rep.passed is False
+    assert "value_drift:v" in rep.reasons
+    assert rep.value_metrics["v"]["within_tol_ratio"] == pytest.approx(0.5)
+    assert rep.value_metrics["v"]["max_abs_diff"] == float("inf")
+
+
+def test_nere3734_c4_parse_bool_float_boundaries_and_duckdb_reconcile() -> None:
+    """NERE-3734 C4: _parse_bool accepts exact 0.0/-0.0/1.0 floats, rejects non-0/1/NaN/inf/'1.0', and passes DuckDB DOUBLE vs BOOLEAN."""
+    discrete = rec._compare_discrete(
+        pd.Series([1.0, 0.0]), pd.Series([True, False]), is_bool=True, strict_null=True
+    )
+    assert discrete == {"compared": 2, "match_ratio": 1.0}
+
+    for scalar in (float, np.float32, np.float64):
+        assert rec._parse_bool(scalar(1.0)) is True
+        assert rec._parse_bool(scalar(0.0)) is False
+        assert rec._parse_bool(scalar(-0.0)) is False
+        for bad in (np.nan, np.inf, -np.inf, 1.5, -1.0):
+            assert rec._parse_bool(scalar(bad)) is None
+    assert rec._parse_bool("1.0") is None
+
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE TABLE main.ref_trading_calendar(calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN); "
+            "INSERT INTO main.ref_trading_calendar VALUES "
+            "('XSHG', '2024-01-02', TRUE), ('XSHG', '2024-01-03', FALSE), ('XSHG', '2024-01-04', FALSE)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.trading_calendar(calendar_id VARCHAR, date DATE, is_open DOUBLE); "
+            "INSERT INTO main.trading_calendar VALUES "
+            "('XSHG', '2024-01-02', 1.0), ('XSHG', '2024-01-03', 0.0), ('XSHG', '2024-01-04', -0.0)"
+        )
+        spec = rec.select_specs(["main.ref_trading_calendar"])[0]
+        ok_rep = rec.reconcile_table(t_conn, l_conn, spec)
+        assert ok_rep.passed is True, ok_rep.reasons
+        assert ok_rep.bool_metrics["is_open"] == {"compared": 3, "match_ratio": 1.0}
+
+        l_conn.execute("UPDATE main.trading_calendar SET is_open = 1.5 WHERE date = DATE '2024-01-02'")
+        bad_rep = rec.reconcile_table(t_conn, l_conn, spec)
+        assert bad_rep.passed is False
+        assert "bool_mismatch:is_open" in bad_rep.reasons
+        assert bad_rep.bool_metrics["is_open"]["match_ratio"] == pytest.approx(2.0 / 3.0)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [
+        ("object", [True, 2.0]),
+        ("object", [np.bool_(True), 2.0]),
+        ("object", [True, None]),
+        ("bool", [True, False]),
+        ("boolean", [True, pd.NA]),
+    ],
+    ids=["object_py_bool", "object_np_bool", "object_bool_none", "numpy_bool_dtype", "nullable_boolean_dtype"],
+)
+def test_nere3734_c5_numeric_reconcile_and_dedup_reject_all_booleans(dtype: str, values: list[Any]) -> None:
+    """NERE-3734 C5: _compare_numeric and _dedup_deterministic reject pure bool, nullable boolean, and mixed object bools."""
+    bad = pd.Series(values, dtype=dtype)
+    good = pd.Series([1.0, 2.0], dtype="float64")
+    with pytest.raises(ValueError, match="Boolean"):
+        rec._compare_numeric(bad, good, rtol=1e-4, atol=1e-6, strict_null=False)
+    with pytest.raises(ValueError, match="Boolean"):
+        rec._compare_numeric(good, bad, rtol=1e-4, atol=1e-6, strict_null=False)
+
+    dup_df = pd.DataFrame({"k": ["A", "A"], "v": bad})
+    with pytest.raises(ValueError, match="Boolean"):
+        rec._dedup_deterministic(dup_df, ["k"], ["v"], {"v"}, set())
+
+
+@pytest.mark.parametrize("require_unique_keys", [True, False], ids=["unique_keys", "dedup_keys"])
+def test_nere3734_c5_duckdb_boolean_as_value_column_raises_value_error(require_unique_keys: bool) -> None:
+    """NERE-3734 C5: DuckDB BOOLEAN column configured as value_columns fails closed with ValueError."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute("CREATE TABLE main.t AS SELECT 'A' k, TRUE v UNION ALL SELECT 'A', FALSE")
+        l_conn.execute("CREATE TABLE main.l AS SELECT 'A' k, 1.0::DOUBLE v")
+        if require_unique_keys:
+            t_conn.execute("DELETE FROM main.t WHERE v = FALSE")
+        spec = rec.ReconcileSpec(
+            "main.t", "main.l", None, None, ("k",), value_columns=("v",), require_unique_keys=require_unique_keys
+        )
+        with pytest.raises(ValueError, match="Boolean"):
+            rec.reconcile_table(t_conn, l_conn, spec)
+
 
 
 

@@ -1241,6 +1241,50 @@ def test_nere3728_ce3_non_divisible_full_month_batches_and_i1_prefix_invariance(
     pd.testing.assert_frame_equal(trunc_res.dataframe.isna(), pert_prefix.isna())
 
 
+@pytest.mark.parametrize(
+    "col_values",
+    [
+        [True, 2.0],
+        [np.bool_(True), 2.0],
+        [False, 2.0],
+        [np.bool_(False), None],
+    ],
+    ids=["py_true_mixed", "np_true_mixed", "py_false_mixed", "np_false_none"],
+)
+def test_nere3734_c2_mixed_object_bool_rejected_by_factor_extractor(col_values: list[Any]) -> None:
+    """NERE-3734 C2: dtype=object columns containing Python bool or np.bool_ raise FactorAxisIntegrityError."""
+    days = (date(2025, 1, 2), date(2025, 1, 3))
+    frame = pd.DataFrame({"000001.XSHE": col_values}, index=days, dtype=object)
+
+    def _fetch(**kwargs: Any) -> dict[str, pd.DataFrame]:
+        return {name: frame for name in kwargs["factors"]}
+
+    with pytest.raises(FactorAxisIntegrityError, match="Boolean"):
+        fetch_factor_values_guarded(_fetch, ("000001.XSHE",), days, min_trade_days=2)
+
+
+@pytest.mark.parametrize(
+    ("col_values", "expected"),
+    [
+        (["1.5", "2.0"], [1.5, 2.0]),
+        ([1.0, None], [1.0, np.nan]),
+        ([1.0, pd.NA], [1.0, np.nan]),
+    ],
+    ids=["numeric_strings", "float_with_none", "float_with_pd_na"],
+)
+def test_nere3734_c2_valid_object_factor_values_still_pass(col_values: list[Any], expected: list[float]) -> None:
+    """NERE-3734 C2: numeric strings and missing sentinels in object columns still parse to float64."""
+    days = (date(2025, 1, 2), date(2025, 1, 3))
+    frame = pd.DataFrame({"000001.XSHE": col_values}, index=days, dtype=object)
+
+    def _fetch(**kwargs: Any) -> dict[str, pd.DataFrame]:
+        return {name: frame for name in kwargs["factors"]}
+
+    res = fetch_factor_values_guarded(_fetch, ("000001.XSHE",), days, min_trade_days=2)
+    np.testing.assert_allclose(res.dataframe["ACCA"].to_numpy(dtype=np.float64), np.asarray(expected, dtype=np.float64), equal_nan=True)
+
+
+
 
 
 
