@@ -141,11 +141,27 @@ class BatchCausalGateResult:
     batches: int
 
 
+def _partition_distinct_waves(members: Sequence[tuple[int, Any]]) -> list[list[tuple[int, Any]]]:
+    """Ensure identical factor instances (same id) never interleave in the same lockstep wave."""
+    waves: list[list[tuple[int, Any]]] = []
+    for item in members:
+        fid = id(item[1])
+        placed = False
+        for wave in waves:
+            if all(id(existing) != fid for _, existing in wave):
+                wave.append(item)
+                placed = True
+                break
+        if not placed:
+            waves.append([item])
+    return waves
+
+
 def batch_verify_factor_causality(
     factors: Sequence[Any], *, batch_size: int = DEFAULT_BATCH_SIZE, max_entries: int = DEFAULT_MAX_ENTRIES, **verify_kwargs: Any,
 ) -> BatchCausalGateResult:
     """Run verify_factor_causality across same-slot/same-pool batches with shared read-only loads."""
-    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from backtest_and_analysis.evaluation.causal_gate import _run_two_stage_lockstep_wave, verify_factor_causality
 
     k, cap, factor_list = _validate_non_bool_int("batch_size", batch_size, 1), _validate_non_bool_int("max_entries", max_entries, 1), list(factors)
     totals = {"hits": 0, "misses": 0, "bypasses": 0, "evictions": 0, "entries": 0, "baseline_hits": 0, "baseline_misses": 0, "batches": 0}
@@ -157,8 +173,18 @@ def batch_verify_factor_causality(
     results: list[Any] = [None] * len(factor_list)
     for bucket in groups.values():
         for offset in range(0, len(bucket), k):
+            chunk = bucket[offset : offset + k]
             with BatchSharedCausalGateContext(max_entries=cap) as ctx:
-                for orig_idx, factor in bucket[offset : offset + k]:
+                solo: list[tuple[int, Any]] = []
+                if len(chunk) >= 2:
+                    for wave in _partition_distinct_waves(chunk):
+                        if len(wave) >= 2:
+                            solo.extend(_run_two_stage_lockstep_wave(ctx, wave, results, **verify_kwargs))
+                        else:
+                            solo.extend(wave)
+                else:
+                    solo.extend(chunk)
+                for orig_idx, factor in solo:
                     results[orig_idx] = verify_factor_causality(factor, **verify_kwargs)
             for sk, sv in ctx.stats().items():
                 totals[sk] += sv
