@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar
 import copy
 from dataclasses import asdict, dataclass, field, replace
 import math
@@ -4413,19 +4412,6 @@ def _run_stage1_dynamic_pool_isolation_probe(
 
 
 def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any], n_truncations: int, n_pit_samples: int, rng: np.random.Generator, pit_enabled: bool, pit_factor_col: str, rtol: float, atol: float, bar_factor_frame: Any, price_adjusted_attr: str) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
-    gen = _verify_two_stage_intraday_bar_factor_gen(
-        factor, state=state, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rng=rng,
-        pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, rtol=rtol, atol=atol,
-        bar_factor_frame=bar_factor_frame, price_adjusted_attr=price_adjusted_attr, _chunk_barrier=False,
-    )
-    try:
-        next(gen)
-    except StopIteration as done:
-        return done.value
-    raise RuntimeError("two-stage causal gate generator yielded without _chunk_barrier")
-
-
-def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, Any], n_truncations: int, n_pit_samples: int, rng: np.random.Generator, pit_enabled: bool, pit_factor_col: str, rtol: float, atol: float, bar_factor_frame: Any, price_adjusted_attr: str, _chunk_barrier: bool = False):
     """Scope-Bound two-stage causal gate: hoisted single-day Stage-1 isolation/I7/parity + full-history Stage-2 matrix gate."""
     from dataclasses import replace
     from utils.slots.frame_helpers import _clone_slot_attrs
@@ -4558,23 +4544,11 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
             if chunk_clock.empty:
                 seen_sessions.update(c_sessions)
                 continue
-        if _chunk_barrier:
-            yield c_idx
         cc = chunk_clock[_AVAILABLE].max()
-        gate_ctx = get_active_batch_causal_gate_context()
         c_bars, c_raw, c_cals = _read_gate_slot_bars(factor, execution=False, expected=chunk_clock, as_of=cc, adjust_signal=False)
         if getattr(c_bars, "attrs", {}).get(price_adjusted_attr) or getattr(c_raw, "attrs", {}).get(price_adjusted_attr):
             return False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
-        bar_key = gate_ctx.last_bar_cache_key if gate_ctx is not None else None
-        if gate_ctx is not None and bar_key is not None:
-            bl_key = f"{bar_key}|s1_chunk_v1|{pit_enabled}|{pit_factor_col}|{_normalize_as_of_key(cc)}"
-            def _build_chunk_in() -> tuple[pd.DataFrame | None, pd.DataFrame]:
-                ci = _prepare_bar_window_input(factor, c_bars, c_raw, c_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc)
-                return getattr(factor, "market_bars", None), ci
-            c_adj_bars, c_in = gate_ctx.get_or_build_baseline(bl_key, _build_chunk_in)
-            _bind_bar_context(factor, c_adj_bars, c_in, c_cals)
-        else:
-            c_in = _prepare_bar_window_input(factor, c_bars, c_raw, c_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc)
+        c_in = _prepare_bar_window_input(factor, c_bars, c_raw, c_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc)
         c_splits = []
         if pit_factor_col in c_raw.columns and not c_raw.empty:
             obs_f = c_raw.loc[c_raw["observed"], ["session_id", "instrument_id", pit_factor_col]].drop_duplicates(subset=["session_id", "instrument_id"], keep="last").sort_values(["session_id", "instrument_id"])
@@ -4739,9 +4713,6 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
         if state["reason"] is not None:
             par_raw_parts.clear(); par_bars_parts.clear(); par_red_parts.clear(); par_cals.clear()
             return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
-
-    if _chunk_barrier:
-        yield None
 
     if pit_enabled and pit_budget > 0 and state["reason"] is None and stage1_psi is not False and len(stage1_pit_cutoffs) < pit_target:
         rem_unprobed = [s for s in avail_pit_sessions if s not in probed_s]
@@ -6396,14 +6367,6 @@ def _try_load_cached_causal_gate(
     )
 
 
-class _CacheProbeMiss(Exception):
-    """Internal control-flow signal for cache-only pre-probing in batch_verify_factor_causality."""
-
-
-_CACHE_PROBE_ONLY = object()
-_TWO_STAGE_OUTCOME_OVERRIDE: ContextVar[Any] = ContextVar("_two_stage_outcome_override", default=None)
-
-
 def _execute_causal_gate_verification(
     factor: Any,
     *,
@@ -6424,16 +6387,6 @@ def _execute_causal_gate_verification(
 ) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
     if precheck_err is not None:
         return False, [precheck_err], [], [], None, 0, precheck_err, [], None
-    if (override := _TWO_STAGE_OUTCOME_OVERRIDE.get()) is _CACHE_PROBE_ONLY:
-        raise _CacheProbeMiss()
-    if override is not None:
-        res_ov, state_ov, tripped_ov, tampered_ov = override
-        state.update(state_ov)
-        if tripped_ov:
-            return False, ["side_channel_db_read_guard"], [], [], None, 0, "unverifiable_side_channel_db_read", [], None
-        if tampered_ov:
-            return False, ["input_contract_attrs_guard"], [], [], None, 0, "lookahead_input_attrs_tampered", [], None
-        return res_ov
     saved = _snapshot_factor_state(factor)
     adapter = getattr(factor, "_duckdb_adapter", None)
     if adapter is None:

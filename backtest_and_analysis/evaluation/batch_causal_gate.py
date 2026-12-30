@@ -7,13 +7,9 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
-from utils.data_store import SideChannelDbReadError, side_channel_db_guard
 from utils.factor_base import FactorBase
-from utils.factor_core import intraday_streaming, slot_execution_mode
-from utils.session_calendar import pin_overrides_cache
 from utils.slots.batch_bar_context import (
     DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES, _FrozenBarEntry, _SafeFrozenFrame,
     _batch_group_key, _build_shared_bar_key, _validate_non_bool_int,
@@ -22,6 +18,7 @@ from utils.slots.batch_bar_context import (
 
 class _GateScope:
     __slots__ = ("ctx", "parent", "active")
+
     def __init__(self, ctx: BatchSharedCausalGateContext, parent: _GateScope | None) -> None:
         self.ctx, self.parent, self.active = ctx, parent, True
 
@@ -144,124 +141,6 @@ class BatchCausalGateResult:
     batches: int
 
 
-def _two_stage_subgroup_key(factor: Any, verify_kwargs: dict[str, Any]) -> tuple[Any, ...] | None:
-    if (
-        not getattr(getattr(factor, "_frequency_route", None), "bar_grid", False)
-        or not intraday_streaming.is_intraday_to_daily_bar_slot(factor)
-        or not intraday_streaming.factor_supports_two_stage_intraday(factor)
-        or getattr(factor, "CAUSAL_VECTORIZED", None) is False
-        or (isinstance(factor, FactorBase) and type(factor)._fetch_market_bars is not FactorBase._fetch_market_bars)
-        or getattr(factor, "AUX_FEATURES", None) or getattr(factor, "PIT_FINANCIAL_TABLES", None)
-    ):
-        return None
-    req = str(verify_kwargs.get("requested_mode") or getattr(factor, "slot_execution_mode", "auto"))
-    if req not in ("auto", "vectorized"):
-        return None
-    try:
-        chunk_sessions = intraday_streaming.resolve_intraday_chunk_sessions(factor)
-    except (ValueError, TypeError):
-        return None
-    return (chunk_sessions, id(getattr(getattr(factor, "slot", None), "calendar", None)), req, bool(getattr(factor, "pit_enabled", False)))
-
-
-@pin_overrides_cache()
-def _run_two_stage_chunk_outer(
-    ctx: BatchSharedCausalGateContext, members: Sequence[tuple[int, Any]], results: list[Any], verify_kwargs: dict[str, Any],
-) -> list[tuple[int, Any]]:
-    """Drive >=2 two-stage 5min->1d cold gates lockstep chunk-by-chunk with O(1) chunk memory."""
-    from backtest_and_analysis.evaluation import causal_gate as cg
-    from utils.contracts.factor_bridge import bar_factor_frame
-    from utils.price_adjustment import PRICE_ADJUSTED_ATTR
-
-    n_trunc, n_pit = int(verify_kwargs.get("n_truncations", 3)), int(verify_kwargs.get("n_pit_samples", 5))
-    seed, rtol, atol = int(verify_kwargs.get("seed", 42)), float(verify_kwargs.get("rtol", 1e-10)), float(verify_kwargs.get("atol", 1e-12))
-    use_cache, cache_dir_kw = bool(verify_kwargs.get("use_cache", True)), verify_kwargs.get("cache_dir")
-    cg._validate_causal_gate_args(on_failure=str(verify_kwargs.get("on_failure", "reject")), n_truncations=n_trunc, n_pit_samples=n_pit, rtol=rtol, atol=atol)
-
-    tasks: list[dict[str, Any]] = []
-    fallback: list[tuple[int, Any]] = []
-    for orig_idx, f in members:
-        has_pit_fb, uses_adj = slot_execution_mode.supports_pit_replay_fallback(f), slot_execution_mode.uses_factor_adjusted_pricing(f)
-        is_dyn = not has_pit_fb or uses_adj
-        spec_ok, chunk_spec = cg._extract_prepared_stock_chunk_spec(f) if is_dyn else (True, None)
-        rebal_ok, rebal_spec = cg._extract_rebalance_pool_spec(f)
-        if (is_dyn and cg._panel_or_dynamic_bar_precheck(f, bar_grid=True) is not None) or not spec_ok or chunk_spec is not None or not rebal_ok or rebal_spec is not None:
-            fallback.append((orig_idx, f)); continue
-        if use_cache and (cache_dir_kw if cache_dir_kw is not None else getattr(f, "cache_dir", None)) is not None:
-            tok = cg._TWO_STAGE_OUTCOME_OVERRIDE.set(cg._CACHE_PROBE_ONLY)
-            try:
-                results[orig_idx] = cg.verify_factor_causality(f, **verify_kwargs)
-                continue
-            except cg._CacheProbeMiss:
-                pass
-            finally:
-                cg._TWO_STAGE_OUTCOME_OVERRIDE.reset(tok)
-        tasks.append(dict(
-            orig_idx=orig_idx, factor=f, is_dyn=is_dyn,
-            state={"diff": None, "nan": 0, "reason": None, "samples": [], "truncation": {}, "pit": {}, "probes": {}},
-            tripped=False, tampered=False, outcome=None, token=None, saved=None, adapter=None, adapter_cache=None, gen=None,
-        ))
-    if len(tasks) < 2:
-        return [*fallback, *((t["orig_idx"], t["factor"]) for t in tasks)]
-
-    _DONE = object()
-
-    def _step(task: dict[str, Any]) -> None:
-        f = task["factor"]
-        try:
-            with side_channel_db_guard() as sg, slot_execution_mode._causal_probe_context(f), cg._guard_side_channel_db_reads(f, sg), cg._guard_contract_attrs(f):
-                try:
-                    task["token"] = next(task["gen"])
-                    if sg.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
-                except StopIteration as done:
-                    if sg.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
-                    task["outcome"], task["token"] = done.value, _DONE
-        except SideChannelDbReadError:
-            task["tripped"], task["token"] = True, _DONE
-        except cg._InputAttrsTamperedError:
-            task["tampered"], task["token"] = True, _DONE
-
-    try:
-        for t in tasks:
-            f = t["factor"]
-            t["saved"] = cg._snapshot_factor_state(f)
-            adp = getattr(f, "_duckdb_adapter", None) or getattr(getattr(getattr(f, "slot", None), "bar_feed", None), "adapter", None)
-            t["adapter"], t["adapter_cache"] = adp, getattr(adp, "use_cache", None)
-            f.cache_dir = None
-            if not use_cache:
-                f.use_duckdb_cache = False; f._batch_shared_data = None
-                if t["adapter_cache"] is not None: adp.use_cache = False
-            pit_en = cg._effective_pit_enabled(f) if t["is_dyn"] else False
-            t["gen"] = cg._verify_two_stage_intraday_bar_factor_gen(
-                f, state=t["state"], n_truncations=n_trunc, n_pit_samples=n_pit, rng=np.random.default_rng(seed),
-                pit_enabled=pit_en, pit_factor_col=cg._gate_pit_factor_column(f), rtol=rtol, atol=atol,
-                bar_factor_frame=bar_factor_frame, price_adjusted_attr=PRICE_ADJUSTED_ATTR, _chunk_barrier=True,
-            )
-            _step(t)
-        while any(isinstance(t["token"], int) for t in tasks):
-            cur = min(t["token"] for t in tasks if isinstance(t["token"], int))
-            for t in tasks:
-                if t["token"] == cur: _step(t)
-            ctx.clear()
-        for t in tasks:
-            if t["token"] is not _DONE: _step(t)
-    finally:
-        for t in tasks:
-            if t["gen"] is not None: t["gen"].close()
-            if not use_cache and t["adapter"] is not None and t["adapter_cache"] is not None:
-                t["adapter"].use_cache = t["adapter_cache"]
-            if t["saved"] is not None:
-                cg._restore_factor_state(t["factor"], t["saved"])
-
-    for t in tasks:
-        tok = cg._TWO_STAGE_OUTCOME_OVERRIDE.set((t["outcome"], t["state"], t["tripped"], t["tampered"]))
-        try:
-            results[t["orig_idx"]] = cg.verify_factor_causality(t["factor"], **verify_kwargs)
-        finally:
-            cg._TWO_STAGE_OUTCOME_OVERRIDE.reset(tok)
-    return fallback
-
-
 def batch_verify_factor_causality(
     factors: Sequence[Any], *, batch_size: int = DEFAULT_BATCH_SIZE, max_entries: int = DEFAULT_MAX_ENTRIES, **verify_kwargs: Any,
 ) -> BatchCausalGateResult:
@@ -278,21 +157,8 @@ def batch_verify_factor_causality(
     results: list[Any] = [None] * len(factor_list)
     for bucket in groups.values():
         for offset in range(0, len(bucket), k):
-            chunk = bucket[offset : offset + k]
             with BatchSharedCausalGateContext(max_entries=cap) as ctx:
-                ts_groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = {}
-                solo: list[tuple[int, Any]] = []
-                for orig_idx, factor in chunk:
-                    if len(chunk) >= 2 and (sk := _two_stage_subgroup_key(factor, verify_kwargs)) is not None:
-                        ts_groups.setdefault(sk, []).append((orig_idx, factor))
-                    else:
-                        solo.append((orig_idx, factor))
-                for members in ts_groups.values():
-                    if len(members) >= 2:
-                        solo.extend(_run_two_stage_chunk_outer(ctx, members, results, verify_kwargs))
-                    else:
-                        solo.extend(members)
-                for orig_idx, factor in solo:
+                for orig_idx, factor in bucket[offset : offset + k]:
                     results[orig_idx] = verify_factor_causality(factor, **verify_kwargs)
             for sk, sv in ctx.stats().items():
                 totals[sk] += sv

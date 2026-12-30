@@ -3275,7 +3275,7 @@ def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
 ) -> None:
     """NERE-3705 S1-5 / P1-3 (I7): batch shared cold causal gate preserves cross-scale numeric values and gate parity."""
     import shutil
-    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
     from slots.cn_equity_bars import build_cn_equity_bars
 
     src_db, days = _nere3705_dyn_pool_18d_db
@@ -3305,6 +3305,9 @@ def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
         assert bat.results[0].price_scale_invariant is True
         assert bat.results[1].price_scale_invariant is False
         assert bat.results[1].semantic_summary() == ref_nom_gate.semantic_summary()
+        for i, (cls, name) in enumerate(((dim_cls, "dim"), (nom_cls, "nom"))):
+            solo = verify_factor_causality(cls(None, name, days[0], days[-1], **common), **gate_kw)
+            assert bat.results[i].semantic_summary() == solo.semantic_summary()
 
 
 def test_nere3705_r2_p1_1_uncached_non_pit_batch_preserves_checks(tmp_path: Path) -> None:

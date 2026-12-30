@@ -5375,34 +5375,41 @@ def test_nere3705_s1_4_range_aware_unique_join_keys_cache(tmp_path: Path) -> Non
     class _CountingConn:
         def __init__(self, inner: duckdb.DuckDBPyConnection) -> None:
             self._inner = inner
-            self.scan_sql_count = 0
+            self.executed_sqls: list[str] = []
 
         def execute(self, sql: str, *args, **kwargs):
-            if "equity_adjustment_factors_1d" in sql or "information_schema.columns" in sql:
-                self.scan_sql_count += 1
+            self.executed_sqls.append(str(sql))
             return self._inner.execute(sql, *args, **kwargs)
 
     with duckdb.connect(str(db_path), read_only=True) as ro:
         proxy = _CountingConn(ro)
         # 1. Cold validate [d1..d5] for [A, B] -> SQL runs and populates cache.
         assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B"], start_date=d1, end_date=d5)
-        after_first = proxy.scan_sql_count
-        assert after_first > 0
+        after_first = len(proxy.executed_sqls)
+        assert any("equity_adjustment_factors_1d" in s for s in proxy.executed_sqls)
 
-        # 2. Strict subset [d2..d4] for [A] -> cache HIT, zero table/schema scan SQL executed.
+        # 2. Strict subset [d2..d4] for [A] -> cache HIT: <=1 total SQL, allowlisted to duckdb_databases() only (zero table/schema/rev scans).
         assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A"], start_date=d2, end_date=d4)
-        assert proxy.scan_sql_count == after_first
+        hit_delta_sqls = proxy.executed_sqls[after_first:]
+        assert len(hit_delta_sqls) <= 1
+        for sql in hit_delta_sqls:
+            low = sql.lower()
+            assert "duckdb_databases()" in low
+            assert "equity_adjustment_factors_1d" not in low
+            assert "information_schema" not in low
+            assert "cache_revision" not in low
 
-        # 3. Expanding window to [d1..d10] must miss and raise NATIVE_JOIN_KEY_DUPLICATE.
+        # 3. Expanding window to [d1..d10] must miss, execute table scan, and raise NATIVE_JOIN_KEY_DUPLICATE.
+        before_expand = len(proxy.executed_sqls)
         with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
             assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B"], start_date=d1, end_date=d10)
-        assert proxy.scan_sql_count > after_first
+        assert any("equity_adjustment_factors_1d" in s for s in proxy.executed_sqls[before_expand:])
 
-        # 4. Adding unverified instrument C must miss and raise NATIVE_JOIN_KEY_DUPLICATE.
-        before_c = proxy.scan_sql_count
+        # 4. Adding unverified instrument C must miss, execute table scan, and raise NATIVE_JOIN_KEY_DUPLICATE.
+        before_c = len(proxy.executed_sqls)
         with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
             assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B", "C"], start_date=d1, end_date=d5)
-        assert proxy.scan_sql_count > before_c
+        assert any("equity_adjustment_factors_1d" in s for s in proxy.executed_sqls[before_c:])
 
         # 5. Unbounded instruments=None or dates=None must miss and raise NATIVE_JOIN_KEY_DUPLICATE.
         with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
