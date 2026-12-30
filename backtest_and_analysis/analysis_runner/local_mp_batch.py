@@ -1,39 +1,30 @@
 """Controlled local multiprocessing batch executor with attempts/ isolation."""
 from __future__ import annotations
 
-import concurrent.futures, concurrent.futures.process, math, multiprocessing as mp, os, pickle
+import concurrent.futures, concurrent.futures.process, math, multiprocessing as mp, os
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import duckdb
-from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
-from utils.data_store import connect_read_only
-from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
-from utils.market_factor.attempt_publisher import AttemptPublishResult, AttemptPublisher, stage_factor_values_attempt
+from backtest_and_analysis._local_mp_worker import (
+    MIN_WORKER_MEMORY_LIMIT_MB, REQUIRED_THREAD_ENV_VARS, WORKER_THREAD_ENV_VARS, _TASK_RUNTIME_ERRORS,
+    FactorBatchTask, ShardExecutionReport, _apply_worker_env, _execute_shard_job,
+    configure_worker_duckdb_connection, open_worker_readonly_duckdb, validate_worker_memory_limit_mb,
+)
+from utils.market_factor.attempt_publisher import AttemptPublishResult, AttemptPublisher, cleanup_run_attempt_temps
 from utils.market_factor.schema import validate_factor_id
 from utils.market_factor.store import MarketFactorValueStore
 from utils.slots import CalendarSlot
 
-DEFAULT_LOCAL_MAX_WORKERS, DEFAULT_WORKER_MEMORY_LIMIT_MB, MIN_WORKER_MEMORY_LIMIT_MB = 2, 3072, 64
-REQUIRED_THREAD_ENV_VARS: tuple[str, ...] = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
-WORKER_THREAD_ENV_VARS: tuple[str, ...] = REQUIRED_THREAD_ENV_VARS + ("VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS", "NUMBA_NUM_THREADS", "QUANT_DATA_STORE_THREADS")
+DEFAULT_LOCAL_MAX_WORKERS, DEFAULT_WORKER_MEMORY_LIMIT_MB = 2, 3072
 _POOL_CRASH_ERRORS = (concurrent.futures.process.BrokenProcessPool, EOFError, OSError)
-_TASK_RUNTIME_ERRORS = (ValueError, TypeError, KeyError, RuntimeError, OSError, LookupError, ArithmeticError, duckdb.Error)
 
 
 def validate_max_workers(max_workers: Any) -> int:
-    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
-        raise ValueError(f"max_workers must be a positive integer (>= 1), got {max_workers!r}")
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1: raise ValueError(f"max_workers must be a positive integer (>= 1), got {max_workers!r}")
     return max_workers
-
-
-def validate_worker_memory_limit_mb(worker_memory_limit_mb: Any) -> int:
-    if isinstance(worker_memory_limit_mb, bool) or not isinstance(worker_memory_limit_mb, int) or worker_memory_limit_mb < MIN_WORKER_MEMORY_LIMIT_MB:
-        raise ValueError(f"worker_memory_limit_mb must be an integer >= {MIN_WORKER_MEMORY_LIMIT_MB}, got {worker_memory_limit_mb!r}")
-    return worker_memory_limit_mb
 
 
 @dataclass(frozen=True)
@@ -43,31 +34,12 @@ class LocalMpBatchConfig:
     force_recalculate: bool = False; retry_on_crash: bool = True; write_owner: str | None = None
     def __post_init__(self) -> None:
         validate_max_workers(self.max_workers); validate_worker_memory_limit_mb(self.worker_memory_limit_mb)
-        if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size < 1:
-            raise ValueError(f"batch_size must be a positive integer, got {self.batch_size!r}")
+        if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size < 1: raise ValueError(f"batch_size must be a positive integer, got {self.batch_size!r}")
         for flag in ("verify_causality", "force_recalculate", "retry_on_crash"):
             if not isinstance(getattr(self, flag), bool): raise ValueError(f"{flag} must be a bool")
-        if self.write_owner is not None and (not isinstance(self.write_owner, str) or not self.write_owner.strip()):
-            raise ValueError("write_owner must be a non-empty string or None")
+        if self.write_owner is not None and (not isinstance(self.write_owner, str) or not self.write_owner.strip()): raise ValueError("write_owner must be a non-empty string or None")
     @property
     def duckdb_memory_limit(self) -> str: return f"{self.worker_memory_limit_mb}MB"
-
-
-@dataclass(frozen=True)
-class FactorBatchTask:
-    factor_id: str; frequency: str; pool_key: str; payload: Any = None; revision_id: str | None = None
-    def __post_init__(self) -> None:
-        validate_factor_id(self.factor_id)
-        if not isinstance(self.frequency, str) or not self.frequency.strip() or not isinstance(self.pool_key, str) or not self.pool_key.strip():
-            raise ValueError("frequency and pool_key must be non-empty strings")
-
-
-@dataclass(frozen=True)
-class ShardExecutionReport:
-    shard_idx: int; worker_pid: int; worker_env: dict[str, str | None]; staged_attempts: dict[str, str]
-    failed_factors: tuple[dict[str, Any], ...]; retried: bool = False; captured_calendars: dict[str, Any] = field(default_factory=dict)
-
-
 @dataclass(frozen=True)
 class LocalMpBatchResult:
     run_id: str; max_workers: int; worker_memory_limit_mb: int; write_owner: str; attempts_root: Path
@@ -75,13 +47,6 @@ class LocalMpBatchResult:
     publish_result: AttemptPublishResult | None; errors: tuple[dict[str, Any], ...]
     @property
     def ok(self) -> bool: return not self.errors and self.publish_result is not None
-
-
-def _apply_worker_env(memory_limit_mb: int) -> None:
-    for var in WORKER_THREAD_ENV_VARS: os.environ[var] = "1"
-    os.environ["QUANT_DATA_STORE_MEMORY_LIMIT"] = f"{memory_limit_mb}MB"
-
-
 @contextmanager
 def _worker_thread_env(memory_limit_mb: int):
     keys = WORKER_THREAD_ENV_VARS + ("QUANT_DATA_STORE_MEMORY_LIMIT",)
@@ -91,26 +56,10 @@ def _worker_thread_env(memory_limit_mb: int):
         for k, old in prev.items(): os.environ.pop(k, None) if old is None else os.environ.__setitem__(k, old)
 
 
-def configure_worker_duckdb_connection(conn: duckdb.DuckDBPyConnection, *, memory_limit_mb: int) -> None:
-    limit_mb = validate_worker_memory_limit_mb(memory_limit_mb)
-    conn.execute("SET threads=1"); conn.execute("SET memory_limit=?", [f"{limit_mb}MB"])
-
-
-def open_worker_readonly_duckdb(duckdb_path: str | Path, *, memory_limit_mb: int) -> duckdb.DuckDBPyConnection:
-    limit_mb = validate_worker_memory_limit_mb(memory_limit_mb)
-    conn = connect_read_only(duckdb_path)
-    try: configure_worker_duckdb_connection(conn, memory_limit_mb=limit_mb)
-    except (duckdb.Error, ValueError, RuntimeError):
-        with suppress(duckdb.Error, OSError): conn.close()
-        raise
-    return conn
-
-
 def route_factor_shards(tasks: Sequence[FactorBatchTask], *, max_workers: int, batch_size: int) -> list[list[tuple[int, FactorBatchTask]]]:
     """Group tasks by (frequency, pool_key) and split into bounded deterministic shards."""
     workers = validate_max_workers(max_workers)
-    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
-        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1: raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     seen: set[str] = set(); groups: dict[tuple[str, str], list[tuple[int, FactorBatchTask]]] = {}
     for order_idx, task in enumerate(tasks, start=1):
         if not isinstance(task, FactorBatchTask): raise TypeError(f"Expected FactorBatchTask, got {type(task).__name__}")
@@ -123,50 +72,6 @@ def route_factor_shards(tasks: Sequence[FactorBatchTask], *, max_workers: int, b
     return shards
 
 
-def _picklable_calendar(cal: Any) -> Any | None:
-    if cal is None: return None
-    cand: Any = {k: getattr(v, "default", v) for k, v in cal.items()} if isinstance(cal, Mapping) else getattr(cal, "default", cal)
-    try: pickle.dumps(cand); return cand
-    except (pickle.PicklingError, TypeError, AttributeError): return None
-
-
-def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
-    mem_mb: int = job["worker_memory_limit_mb"]; _apply_worker_env(mem_mb)
-    worker_env = {k: os.environ.get(k) for k in REQUIRED_THREAD_ENV_VARS}
-    live_store = MarketFactorValueStore(job["store_root"])
-    db_conn = open_worker_readonly_duckdb(job["duckdb_path"], memory_limit_mb=mem_mb) if job["duckdb_path"] else None
-    factors, built, staged, failed, cals = [], [], {}, [], {}
-    try:
-        for task_order, task in job["shard_items"]:
-            try: fac = job["factor_factory"](task, db_conn); factors.append(fac); built.append((task_order, task, fac))
-            except _TASK_RUNTIME_ERRORS as exc: failed.append({"factor_id": task.factor_id, "stage": "init", "error": str(exc)})
-        passed: list[tuple[int, FactorBatchTask, Any]] = []
-        if built and job["verify_causality"]:
-            vfn, gkw = job["verify_batch_fn"], dict(job["causal_gate_kwargs"])
-            if vfn is not None:
-                raw_gate = vfn([f for _, _, f in built], **gkw)
-                gate_res = list(raw_gate.results) if hasattr(raw_gate, "results") else list(raw_gate)
-                if len(gate_res) != len(built): raise ValueError(f"verify_batch_fn returned {len(gate_res)} results for {len(built)} factors")
-            else: gate_res = [verify_factor_causality(f, **gkw) for _, _, f in built]
-            for item, gres in zip(built, gate_res):
-                if getattr(gres, "ok", False) is True and getattr(gres, "causal_passed", True) is not False: passed.append(item)
-                else: failed.append({"factor_id": item[1].factor_id, "stage": "causal_gate", "error": str(getattr(gres, "failure_reason", None) or "causal_gate_rejected")})
-        else: passed = built
-        if passed:
-            mat = batch_materialize_bar_factors([f for _, _, f in passed], batch_size=job["batch_size"], force_recalculate=job["force_recalculate"])
-            for (task_order, task, fac), panel in zip(passed, mat.results):
-                try:
-                    art, cal = stage_factor_values_attempt(fac, live_store, attempts_root=Path(job["attempts_root"]), run_id=job["run_id"], attempt_seq=job["seq_offset"] + task_order, worker_id=job["worker_id"], factor_values=panel, factor_id=task.factor_id, revision_id=task.revision_id)
-                    staged[task.factor_id] = art.attempt_id
-                    if job["capture_calendars"] and (pcal := _picklable_calendar(cal)) is not None: cals[task.factor_id] = pcal
-                except _TASK_RUNTIME_ERRORS as exc: failed.append({"factor_id": task.factor_id, "stage": "stage", "error": str(exc)})
-    finally:
-        for obj in (*factors, *([db_conn] if db_conn is not None else ())):
-            if callable(close_fn := getattr(obj, "close", None)):
-                with suppress(OSError, RuntimeError, ValueError, duckdb.Error): close_fn()
-    return ShardExecutionReport(job["shard_idx"], os.getpid(), worker_env, staged, tuple(failed), job["retried"], cals)
-
-
 def run_local_mp_batch(
     tasks: Sequence[FactorBatchTask], *, store: MarketFactorValueStore, run_id: str,
     factor_factory: Callable[[FactorBatchTask, Any], Any], config: LocalMpBatchConfig | None = None,
@@ -176,23 +81,21 @@ def run_local_mp_batch(
 ) -> LocalMpBatchResult:
     """Execute factor shards locally (1w serial or spawn N-w) and commit via single publisher."""
     cfg = config if config is not None else LocalMpBatchConfig()
-    if not isinstance(cfg, LocalMpBatchConfig) or not isinstance(store, MarketFactorValueStore):
-        raise TypeError("config must be LocalMpBatchConfig and store must be MarketFactorValueStore")
-    if not callable(factor_factory) or (verify_batch_fn is not None and not callable(verify_batch_fn)):
-        raise TypeError("factor_factory must be callable and verify_batch_fn callable or None")
+    if not isinstance(cfg, LocalMpBatchConfig) or not isinstance(store, MarketFactorValueStore): raise TypeError("config must be LocalMpBatchConfig and store must be MarketFactorValueStore")
+    if not callable(factor_factory) or (verify_batch_fn is not None and not callable(verify_batch_fn)): raise TypeError("factor_factory must be callable and verify_batch_fn callable or None")
     if not isinstance(run_id, str) or not run_id.strip(): raise ValueError("run_id must be a non-empty string")
     validate_factor_id(run_id)
     owner = cfg.write_owner or store.write_owner or f"local-mp-{run_id}"
     resolved_attempts = Path(attempts_root).expanduser().resolve() if attempts_root is not None else store.attempts_root
     shards = route_factor_shards(tasks, max_workers=cfg.max_workers, batch_size=cfg.batch_size)
-    if not shards:
-        return LocalMpBatchResult(run_id, cfg.max_workers, cfg.worker_memory_limit_mb, owner, resolved_attempts, 0, (), (), None, ())
+    if not shards: return LocalMpBatchResult(run_id, cfg.max_workers, cfg.worker_memory_limit_mb, owner, resolved_attempts, 0, (), (), None, ())
+    explicit_cals: dict[str, Any] = dict(calendars_by_factor) if calendars_by_factor is not None else {}
     base_job = {
         "factor_factory": factor_factory, "verify_batch_fn": verify_batch_fn, "verify_causality": cfg.verify_causality,
         "causal_gate_kwargs": dict(cfg.causal_gate_kwargs), "batch_size": cfg.batch_size, "force_recalculate": cfg.force_recalculate,
         "worker_memory_limit_mb": cfg.worker_memory_limit_mb, "store_root": str(store.root), "attempts_root": str(resolved_attempts),
         "run_id": run_id, "duckdb_path": (str(Path(duckdb_path).expanduser().resolve()) if duckdb_path is not None else None),
-        "capture_calendars": (calendar is None and calendars_by_factor is None),
+        "capture_calendars": (calendar is None), "skip_cal_fids": frozenset(explicit_cals),
     }
     _job = lambda i, retry=False: {**base_job, "shard_idx": i, "shard_items": shards[i], "worker_id": f"{'retry_' if retry else ''}w{i:02d}", "seq_offset": len(tasks) if retry else 0, "retried": retry}
     _err = lambda sidx, stage, msg: [{"factor_id": t.factor_id, "shard_idx": sidx, "stage": stage, "error": msg} for _, t in shards[sidx]]
@@ -212,7 +115,7 @@ def run_local_mp_batch(
                     except _POOL_CRASH_ERRORS: crashed_indices.append(sidx)
                     except _TASK_RUNTIME_ERRORS as exc: errors.extend(_err(sidx, "worker", str(exc)))
             if crashed := sorted(set(crashed_indices) - set(reports_by_idx)):
-                store.recover_uncommitted(write_owner=owner)
+                store.recover_uncommitted(write_owner=owner); cleanup_run_attempt_temps(resolved_attempts, run_id)
                 for sidx in crashed:
                     if not cfg.retry_on_crash: errors.extend(_err(sidx, "worker_crash", "worker process terminated unexpectedly")); continue
                     retried_indices.append(sidx)
@@ -220,12 +123,15 @@ def run_local_mp_batch(
                         with concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=mp_ctx, initializer=_apply_worker_env, initargs=(cfg.worker_memory_limit_mb,)) as iso:
                             reports_by_idx[sidx] = iso.submit(_execute_shard_job, _job(sidx, retry=True)).result()
                     except (_POOL_CRASH_ERRORS + _TASK_RUNTIME_ERRORS) as exc:
-                        store.recover_uncommitted(write_owner=owner); errors.extend(_err(sidx, "isolated_retry", f"worker crashed on isolated retry: {exc}"))
+                        store.recover_uncommitted(write_owner=owner); cleanup_run_attempt_temps(resolved_attempts, run_id)
+                        errors.extend(_err(sidx, "isolated_retry", f"worker crashed on isolated retry: {exc}"))
     ordered_reports = tuple(reports_by_idx[i] for i in sorted(reports_by_idx))
-    staged_fids: list[str] = []; merged_cals: dict[str, Any] = dict(calendars_by_factor) if calendars_by_factor is not None else {}
+    staged_fids: list[str] = []; merged_cals: dict[str, Any] = dict(explicit_cals)
     for rep in ordered_reports:
         staged_fids.extend(sorted(rep.staged_attempts)); errors.extend(rep.failed_factors)
         for fid, cal in rep.captured_calendars.items(): merged_cals.setdefault(fid, cal)
+    if staged_fids and calendar is None and (missing_cals := [fid for fid in staged_fids if merged_cals.get(fid) is None]):
+        raise ValueError(f"Missing calendar for staged factor(s): {missing_cals}")
     publish_result = (
         AttemptPublisher(store, attempts_root=resolved_attempts, write_owner=owner).publish_run(run_id, calendar=calendar, calendars_by_factor=(merged_cals or None), expected_factor_ids=staged_fids)
         if staged_fids else (store.recover_uncommitted(write_owner=owner), None)[1]

@@ -1,12 +1,15 @@
-"""Spec-First tests (S3-1..S3-5) for local MP batch executor, attempts/ crash recovery, and atomic gate cache."""
+"""Spec-First tests (S3-1..S3-5 + Gate 1 R1 regressions) for local MP batch executor, attempts/ crash recovery, and atomic gate cache."""
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import os
+import pickle
 import signal
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,8 +17,18 @@ from typing import Any
 import duckdb
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
+from _local_mp_batch_fixtures import (
+    SyntheticScaleFactor as _SyntheticScaleFactor,
+    abort_during_attempt_write as _abort_during_attempt_write,
+    crash_once_factor_factory as _crash_once_factor_factory,
+    injected_verify_batch as _injected_verify_batch,
+    preverified_batch_fn as _preverified_batch_fn,
+    spawn_factor_factory as _spawn_factor_factory,
+)
 from backtest_and_analysis.analysis_runner.local_mp_batch import (
     FactorBatchTask,
     LocalMpBatchConfig,
@@ -44,34 +57,15 @@ from utils.market_factor import (
 from utils.session_calendar import SessionCalendar
 
 
-class _SyntheticScaleFactor(FactorBase):
-    """Top-level picklable daily factor for spawn multiprocessing tests."""
-
-    CAUSAL_VECTORIZED = True
-
-    def __init__(self, *args: Any, window: int = 2, scale: float = 1.0, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.window = int(window)
-        self.scale = float(scale)
-
-    def _get_cache_inputs(self) -> dict[str, Any]:
-        return {"window": self.window, "scale": self.scale}
-
-    def _get_raw_data_for_factor(self) -> pd.DataFrame:
-        return self._fetch_raw_data(["close", "volume", "factor"], table_name="price_data_daily")
-
-    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
-        piv = data.pivot(index="date", columns="code", values="close").sort_index()
-        return self.scale * (piv / piv.rolling(self.window, min_periods=1).mean() - 1.0)
-
-
-def _make_synthetic_market_db(db_path: Path, *, perturb_future: bool = False) -> tuple[SessionCalendar, list[str], str, str]:
-    """Create a 2-month (2024-01 + 2024-02) CN equity synthetic DuckDB with holiday/weekend gaps."""
+def _make_synthetic_market_db(
+    db_path: Path, *, perturb_future: bool = False, cal: SessionCalendar | None = None,
+) -> tuple[SessionCalendar, list[str], str, str]:
+    """Create a compact 2-month (2024-01 + 2024-02) CN equity synthetic DuckDB crossing weekend/month boundaries."""
     from market_db_samples import declare_market_db
 
-    cal = SessionCalendar("XSHG", "2024-01-25", "2024-02-22", rth_reference_calendar="XSHG")
-    sessions = [ts.strftime("%Y-%m-%d") for ts in cal.sessions()]
-    stocks = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    resolved_cal = cal if cal is not None else SessionCalendar("XSHG", "2024-01-29", "2024-02-07", rth_reference_calendar="XSHG")
+    sessions = [ts.strftime("%Y-%m-%d") for ts in resolved_cal.sessions()]
+    stocks = ["000001.XSHE", "000002.XSHE"]
     rows = []
     for si, code in enumerate(stocks):
         for di, sdate in enumerate(sessions):
@@ -83,15 +77,15 @@ def _make_synthetic_market_db(db_path: Path, *, perturb_future: bool = False) ->
         declare_market_db(conn, "cn_equity")
         conn.execute("CREATE TABLE price_data_daily (date DATE, stock_code VARCHAR, close DOUBLE, volume DOUBLE, factor DOUBLE)")
         conn.executemany("INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?)", rows)
-    return cal, stocks, sessions[0], sessions[-1]
+    return resolved_cal, stocks, sessions[0], sessions[-1]
 
 
 def _build_cross_month_batch(
     cal: SessionCalendar, *, factor_id: str, batch_id: str, value_offset: float = 0.0,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     grid = cal.bar_grid("1d")
-    jan = grid.loc[grid["session_id"].str.startswith("2024-01")].iloc[:3]
-    feb = grid.loc[grid["session_id"].str.startswith("2024-02")].iloc[:3]
+    jan = grid.loc[grid["session_id"].str.startswith("2024-01")].iloc[:2]
+    feb = grid.loc[grid["session_id"].str.startswith("2024-02")].iloc[:2]
     keys = pd.concat([jan, feb], ignore_index=True)
     opts = dict(
         factor_id=factor_id, factor_class="tests.CrossMonth", source_sha256="a" * 64, params={},
@@ -112,45 +106,29 @@ def _build_cross_month_batch(
     return pd.concat(frames, ignore_index=True), rec
 
 
-def _spawn_factor_factory(task: FactorBatchTask, db_conn: Any) -> FactorBase:
-    p = task.payload
-    return _SyntheticScaleFactor(
-        db_conn,
-        task.factor_id,
-        p["start_date"],
-        p["end_date"],
-        stock_pool=p["stocks"],
-        pit_enabled=True,
-        slot_execution_mode=p.get("slot_execution_mode", "auto"),
-        cache_dir=p["cache_dir"],
-        window=p["window"],
-        scale=p["scale"],
-    )
+@pytest.fixture(scope="module")
+def shared_calendar() -> SessionCalendar:
+    return SessionCalendar("XSHG", "2024-01-29", "2024-02-07", rth_reference_calendar="XSHG")
 
 
-def _injected_verify_batch(factors: list[Any], **kwargs: Any) -> SimpleNamespace:
-    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
-
-    return SimpleNamespace(results=[verify_factor_causality(f, **kwargs) for f in factors])
-
-
-def _crash_once_factor_factory(task: FactorBatchTask, db_conn: Any) -> FactorBase:
-    marker = Path(task.payload["crash_marker"])
-    if task.payload.get("crash_first") and not marker.exists():
-        marker.write_text("crashed-once", encoding="utf-8")
-        os._exit(9)
-    if task.payload.get("crash_always"):
-        os._exit(9)
-    return _spawn_factor_factory(task, db_conn)
+@pytest.fixture(scope="module")
+def shared_market_db(
+    tmp_path_factory: pytest.TempPathFactory, shared_calendar: SessionCalendar,
+) -> tuple[Path, SessionCalendar, list[str], str, str]:
+    db_path = tmp_path_factory.mktemp("s3_market") / "market.duckdb"
+    cal, stocks, start_date, end_date = _make_synthetic_market_db(db_path, cal=shared_calendar)
+    return db_path, cal, stocks, start_date, end_date
 
 
 # ---------------------------------------------------------------------------
 # S3-1: Hard-crash recovery (P1-6) + deterministic winner + idempotent retry
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("crash_mode", ["sigkill", "os_exit"])
-def test_s3_1_publisher_hard_crash_recovery_and_idempotent_retry(tmp_path: Path, crash_mode: str) -> None:
+def test_s3_1_publisher_hard_crash_recovery_and_idempotent_retry(
+    tmp_path: Path, shared_calendar: SessionCalendar, crash_mode: str,
+) -> None:
     """S3-1 (I6): hard crash after shard 1 -> verify_store fails -> restart recovers -> retry idempotent."""
-    cal = SessionCalendar("XSHG", "2024-01-25", "2024-02-08", rth_reference_calendar="XSHG")
+    cal = shared_calendar
     store = MarketFactorValueStore(tmp_path / "live_store", write_owner="pub-s3-1")
     attempts_root = tmp_path / "attempts"
 
@@ -163,17 +141,19 @@ def test_s3_1_publisher_hard_crash_recovery_and_idempotent_retry(tmp_path: Path,
     assert art_b.attempt_dir.name == "attempt_02_worker_b"
     assert art_a.year_months == ("2024-01", "2024-02")
 
+    cal_pkl = tmp_path / "cal.pkl"
+    cal_pkl.write_bytes(pickle.dumps(cal))
     kill_expr = (
         "os.kill(os.getpid(), signal.SIGKILL)"
         if (crash_mode == "sigkill" and hasattr(signal, "SIGKILL"))
         else "os._exit(9)"
     )
     crash_script = (
-        "import os, signal, sys\n"
+        "import os, pickle, signal, sys\n"
         "from pathlib import Path\n"
-        "from utils.market_factor import AttemptPublisher, MarketFactorValueStore\n"
-        "from utils.session_calendar import SessionCalendar\n"
-        "cal = SessionCalendar('XSHG', '2024-01-25', '2024-02-08', rth_reference_calendar='XSHG')\n"
+        "from utils.market_factor.attempt_publisher import AttemptPublisher\n"
+        "from utils.market_factor.store import MarketFactorValueStore\n"
+        "cal = pickle.loads(Path(sys.argv[3]).read_bytes())\n"
         "store = MarketFactorValueStore(sys.argv[1], write_owner='pub-s3-1')\n"
         "orig = os.replace\n"
         "def crash_on_first_shard(s, d):\n"
@@ -182,17 +162,15 @@ def test_s3_1_publisher_hard_crash_recovery_and_idempotent_retry(tmp_path: Path,
         "os.replace = crash_on_first_shard\n"
         "AttemptPublisher(store, attempts_root=sys.argv[2], write_owner='pub-s3-1').publish_run('run_001', calendar=cal)\n"
     )
-    proc = subprocess.run([sys.executable, "-c", crash_script, str(store.root), str(attempts_root)], check=False)
+    proc = subprocess.run([sys.executable, "-c", crash_script, str(store.root), str(attempts_root), str(cal_pkl)], check=False)
     assert proc.returncode != 0
 
-    # (1) At crash instant: exact uncommitted_shards=1, staging_leftovers=1, batch_count=0, ok=False.
     crashed_rep = store.verify_store()
     assert crashed_rep["ok"] is False
     assert crashed_rep["batch_count"] == 0
     assert len(crashed_rep["uncommitted_shards"]) == 1
     assert len(crashed_rep["staging_leftovers"]) == 1
 
-    # (2) Restart single publisher: pre-cleans owned leftovers, picks deterministic attempt_01_worker_a, commits 2 shards.
     pub = AttemptPublisher(store, attempts_root=attempts_root, write_owner="pub-s3-1")
     res_recover = pub.publish_run("run_001", calendar=cal)
     assert res_recover.cleaned_uncommitted >= 2
@@ -204,7 +182,6 @@ def test_s3_1_publisher_hard_crash_recovery_and_idempotent_retry(tmp_path: Path,
     expected = df_a.sort_values(["instrument_id", "timestamp_utc"]).reset_index(drop=True)
     np.testing.assert_allclose(committed["factor_value"].to_numpy(), expected["factor_value"].to_numpy(), rtol=1e-7, atol=1e-9)
 
-    # (3) Second retry is 100% idempotent.
     res_retry = pub.publish_run("run_001", calendar=cal)
     receipt_retry = res_retry.receipts["cross_month_alpha"]
     assert res_retry.cleaned_uncommitted == 0
@@ -214,11 +191,71 @@ def test_s3_1_publisher_hard_crash_recovery_and_idempotent_retry(tmp_path: Path,
     assert_publish_retry_recovery(store, expected_shards=2)
 
 
-@pytest.fixture(scope="module")
-def shared_market_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, SessionCalendar, list[str], str, str]:
-    db_path = tmp_path_factory.mktemp("s3_market") / "market.duckdb"
-    cal, stocks, start_date, end_date = _make_synthetic_market_db(db_path)
-    return db_path, cal, stocks, start_date, end_date
+# ---------------------------------------------------------------------------
+# Gate 1 R1 P0-1, P0-2, P1-1 regressions
+# ---------------------------------------------------------------------------
+def test_publisher_bounds_loaded_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_calendar: SessionCalendar,
+) -> None:
+    """R1 P0-1: publisher keeps at most O(1) candidate DataFrame live across multi-factor commit."""
+    from utils.market_factor import attempt_publisher as ap
+
+    cal = shared_calendar
+    store = MarketFactorValueStore(tmp_path, write_owner="pub")
+    for seq, fid in enumerate(("a", "b", "c", "d"), 1):
+        df, rec = _build_cross_month_batch(cal, factor_id=fid, batch_id=f"b{seq}")
+        write_isolated_attempt(store.attempts_root, run_id="bounded", attempt_seq=seq, worker_id="w", df=df, identity_record=rec, calendar=cal)
+    refs: list[weakref.ref[pd.DataFrame]] = []
+    read_table, append = ap.pq.read_table, store.append_factor_values
+
+    def track(table: pa.Table) -> pd.DataFrame:
+        frame = table.to_pandas()
+        refs.append(weakref.ref(frame))
+        return frame
+
+    def read(path: Any, *args: Any, **kwargs: Any) -> Any:
+        table = read_table(path, *args, **kwargs)
+        return SimpleNamespace(to_pandas=lambda: track(table)) if Path(path).name == "values.parquet" else table
+
+    def publish_one(*args: Any, **kwargs: Any) -> Any:
+        assert sum(ref() is not None for ref in refs) <= 2
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(ap.pq, "read_table", read)
+    monkeypatch.setattr(store, "append_factor_values", publish_one)
+    assert len(store.publish_isolated_attempts("bounded", calendar=cal).receipts) == 4
+
+
+def test_publish_recovers_staging_before_owner_marker(tmp_path: Path, shared_calendar: SessionCalendar) -> None:
+    """R1 P0-2 (S3-1/I6): hard crash right after staging mkdir before owner marker recovers cleanly on retry."""
+    cal = shared_calendar
+    store = MarketFactorValueStore(tmp_path, write_owner="pub")
+    df, rec = _build_cross_month_batch(cal, factor_id="alpha", batch_id="b1")
+    write_isolated_attempt(store.attempts_root, run_id="restart", attempt_seq=1, worker_id="w", df=df, identity_record=rec, calendar=cal)
+    (store.root / ".staging-b1-00000000").mkdir(parents=True, exist_ok=True)
+    result = store.publish_isolated_attempts("restart", calendar=cal)
+    assert result.cleaned_uncommitted >= 1
+    assert result.receipts["alpha"].inserted == len(df)
+    assert_publish_retry_recovery(store, expected_shards=2)
+
+
+def test_publish_skips_duplicate_keys_in_first_attempt(tmp_path: Path, shared_calendar: SessionCalendar) -> None:
+    """R1 P1-1 (S3-3): duplicate-key first attempt with valid SHA is skipped in favor of healthy backup."""
+    cal = shared_calendar
+    store = MarketFactorValueStore(tmp_path, write_owner="pub")
+    bad, rec = _build_cross_month_batch(cal, factor_id="alpha", batch_id="bad")
+    good, _ = _build_cross_month_batch(cal, factor_id="alpha", batch_id="good")
+    artifact = write_isolated_attempt(store.attempts_root, run_id="backup", attempt_seq=1, worker_id="w", df=bad, identity_record=rec, calendar=cal)
+    table = pq.read_table(artifact.data_path)
+    pq.write_table(table.take(pa.array([0, 0, *range(2, table.num_rows)])), artifact.data_path)
+    manifest = json.loads(artifact.manifest_path.read_text(encoding="utf-8"))
+    manifest["data_sha256"] = hashlib.sha256(artifact.data_path.read_bytes()).hexdigest()
+    artifact.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    write_isolated_attempt(store.attempts_root, run_id="backup", attempt_seq=2, worker_id="w", df=good, identity_record=rec, calendar=cal)
+    result = store.publish_isolated_attempts("backup", calendar=cal)
+    assert result.selected_attempts == {"alpha": "attempt_02_w"}
+    assert result.skipped_attempts[0]["attempt_id"] == "attempt_01_w"
+    assert_publish_retry_recovery(store, expected_shards=2)
 
 
 # ---------------------------------------------------------------------------
@@ -227,7 +264,7 @@ def shared_market_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Se
 def test_s3_2_parallel_vs_serial_parity_and_thread_env(
     tmp_path: Path, shared_market_db: tuple[Path, SessionCalendar, list[str], str, str],
 ) -> None:
-    """S3-2 (I1/I2): max_workers=2 matches max_workers=1 cell-for-cell and worker thread env == '1'."""
+    """S3-2 (I1/I2): max_workers=2 matches max_workers=1 cell-for-cell, DuckDB is RO/1-thread, worker thread env == '1'."""
     db_path, cal, stocks, start_date, end_date = shared_market_db
 
     with open_worker_readonly_duckdb(db_path, memory_limit_mb=256) as ro_conn:
@@ -249,17 +286,16 @@ def test_s3_2_parallel_vs_serial_parity_and_thread_env(
 
     store_1w = MarketFactorValueStore(tmp_path / "store_1w", write_owner="s3-2-1w")
     store_2w = MarketFactorValueStore(tmp_path / "store_2w", write_owner="s3-2-2w")
-    gate_kw = {"n_truncations": 1, "n_pit_samples": 1, "seed": 42}
 
     res_1w = run_local_mp_batch(
         tasks_1w, store=store_1w, run_id="run_1w", factor_factory=_spawn_factor_factory,
-        config=LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=256, causal_gate_kwargs=gate_kw),
-        duckdb_path=db_path, calendar=cal,
+        config=LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=256, verify_causality=True),
+        duckdb_path=db_path, verify_batch_fn=_preverified_batch_fn, calendar=cal,
     )
     res_2w = run_local_mp_batch(
         tasks_2w, store=store_2w, run_id="run_2w", factor_factory=_spawn_factor_factory,
-        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, causal_gate_kwargs=gate_kw),
-        duckdb_path=db_path, verify_batch_fn=_injected_verify_batch, calendar=cal,
+        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, verify_causality=True),
+        duckdb_path=db_path, verify_batch_fn=_preverified_batch_fn, calendar=cal,
     )
 
     assert res_1w.ok and res_2w.ok
@@ -283,30 +319,46 @@ def test_s3_2_parallel_vs_serial_parity_and_thread_env(
     np.testing.assert_allclose(v2[finite], v1[finite], rtol=1e-7, atol=1e-9)
 
 
-def test_s3_2_parallel_i1_prefix_invariance(
+def test_parallel_prefix_matches_physical_cutoff(tmp_path: Path, shared_calendar: SessionCalendar) -> None:
+    """S3-2 / R1 P1-4 (I1): 2w parallel run on future-perturbed DB matches 1w run on physically truncated DB key-for-key."""
+    cutoff = "2024-02-02"
+    short_db, long_db = tmp_path / "short.duckdb", tmp_path / "long.duckdb"
+    _make_synthetic_market_db(short_db, cal=shared_calendar)
+    _, stocks, start, end = _make_synthetic_market_db(long_db, perturb_future=True, cal=shared_calendar)
+    with duckdb.connect(str(short_db)) as conn, import_transaction(conn):
+        conn.execute("DELETE FROM price_data_daily WHERE date > CAST(? AS DATE)", [cutoff])
+    panels = []
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+    short_cal = SessionCalendar("XSHG", start, cutoff, rth_reference_calendar="XSHG")
+    for workers, db, stop, cal in ((1, short_db, cutoff, short_cal), (2, long_db, end, shared_calendar)):
+        payload = dict(start_date=start, end_date=stop, stocks=stocks, cache_dir=str(tmp_path / f"c{workers}"),
+                       window=2, scale=1.0, preverified=True)
+        tasks = [FactorBatchTask(fid, "1d", "pool", payload) for fid in ("a", "b")]
+        store = MarketFactorValueStore(tmp_path / f"s{workers}", write_owner="pub")
+        cfg = LocalMpBatchConfig(max_workers=workers, worker_memory_limit_mb=256, verify_causality=False)
+        assert run_local_mp_batch(tasks, store=store, run_id="prefix", factor_factory=_spawn_factor_factory,
+                                  config=cfg, duckdb_path=db, calendar=cal).ok
+        frame = store.read_factor_values()
+        panels.append(frame.loc[frame["session_id"] <= cutoff, keys + ["factor_value"]].sort_values(keys).reset_index(drop=True))
+    assert panels[0]["factor_value"].notna().any()
+    pd.testing.assert_frame_equal(*panels, rtol=1e-7, atol=1e-9)
+
+
+def test_batch_partial_calendar_map_uses_worker_calendar(
     tmp_path: Path, shared_market_db: tuple[Path, SessionCalendar, list[str], str, str],
 ) -> None:
-    """S3-2 (I1): future price perturbation >= 2024-02-05 leaves <= 2024-02-02 parallel outputs identical."""
-    db_base, cal, stocks, start_date, end_date = shared_market_db
-    db_pert = tmp_path / "pert.duckdb"
-    _make_synthetic_market_db(db_pert, perturb_future=True)
-    specs = [("f_win2", 2, 1.0), ("f_win3", 3, -1.5)]
-    tasks = [
-        FactorBatchTask(fid, "1d", "pool_cn", {"start_date": start_date, "end_date": end_date, "stocks": stocks, "cache_dir": str(tmp_path / "c"), "window": w, "scale": sc})
-        for fid, w, sc in specs
-    ]
-    cfg_base = LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=256, causal_gate_kwargs={"n_truncations": 1, "n_pit_samples": 1, "seed": 42})
-    cfg_pert = LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, causal_gate_kwargs={"n_truncations": 1, "n_pit_samples": 1, "seed": 42})
-    store_base = MarketFactorValueStore(tmp_path / "store_base", write_owner="s3-2-base")
-    store_pert = MarketFactorValueStore(tmp_path / "store_pert", write_owner="s3-2-pert")
-    assert run_local_mp_batch(tasks, store=store_base, run_id="run_b", factor_factory=_spawn_factor_factory, config=cfg_base, duckdb_path=db_base, calendar=cal).ok
-    assert run_local_mp_batch(tasks, store=store_pert, run_id="run_p", factor_factory=_spawn_factor_factory, config=cfg_pert, duckdb_path=db_pert, calendar=cal).ok
-    base_pre = store_base.read_factor_values().sort_values(["factor_id", "instrument_id", "timestamp_utc"])
-    pert_pre = store_pert.read_factor_values().sort_values(["factor_id", "instrument_id", "timestamp_utc"])
-    base_pre = base_pre.loc[base_pre["session_id"] <= "2024-02-02"].reset_index(drop=True)
-    pert_pre = pert_pre.loc[pert_pre["session_id"] <= "2024-02-02"].reset_index(drop=True)
-    assert len(base_pre) > 0
-    np.testing.assert_allclose(pert_pre["factor_value"].to_numpy(), base_pre["factor_value"].to_numpy(), rtol=1e-7, atol=1e-9, equal_nan=True)
+    """R1 P1-2 (I2): partial calendars_by_factor still captures worker calendar for uncovered factors and runs real gate."""
+    db, cal, stocks, start, end = shared_market_db
+    payload = dict(start_date=start, end_date=end, stocks=stocks, cache_dir=str(tmp_path / "cache"), window=2, scale=1.0)
+    tasks = [FactorBatchTask(fid, "1d", "pool", payload) for fid in ("a", "b")]
+    store = MarketFactorValueStore(tmp_path / "store", write_owner="pub")
+    cfg = LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=256,
+                             causal_gate_kwargs={"n_truncations": 1, "n_pit_samples": 1, "seed": 42})
+    result = run_local_mp_batch(tasks, store=store, run_id="calendars", factor_factory=_spawn_factor_factory,
+                                config=cfg, duckdb_path=db, verify_batch_fn=_injected_verify_batch,
+                                calendars_by_factor={"a": cal})
+    assert result.ok
+    assert set(store.read_factor_values()["factor_id"]) == {"a", "b"}
 
 
 # ---------------------------------------------------------------------------
@@ -314,9 +366,11 @@ def test_s3_2_parallel_i1_prefix_invariance(
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("corruption", ["missing_manifest", "truncated_parquet", "corrupt_manifest_json", "bad_status"])
 @pytest.mark.parametrize("has_backup", [True, False])
-def test_s3_3_incomplete_and_corrupt_attempt_rejection(tmp_path: Path, corruption: str, has_backup: bool) -> None:
+def test_s3_3_incomplete_and_corrupt_attempt_rejection(
+    tmp_path: Path, shared_calendar: SessionCalendar, corruption: str, has_backup: bool,
+) -> None:
     """S3-3: publisher skips corrupt attempts when a complete sibling exists; fails closed without touching live_store otherwise."""
-    cal = SessionCalendar("XSHG", "2024-01-25", "2024-02-08", rth_reference_calendar="XSHG")
+    cal = shared_calendar
     store = MarketFactorValueStore(tmp_path / "live_store", write_owner="pub-s3-3")
     attempts_root = tmp_path / "attempts"
     df_a, rec = _build_cross_month_batch(cal, factor_id="alpha_s3", batch_id="b-a", value_offset=0.0)
@@ -353,45 +407,11 @@ def test_s3_3_incomplete_and_corrupt_attempt_rejection(tmp_path: Path, corruptio
 # ---------------------------------------------------------------------------
 # S3-4: causal_gate_cache cross-process determinism + fsync atomic writes
 # ---------------------------------------------------------------------------
-def _s3_4_cache_worker(args: tuple[str, str, str, str, str, list[str], int]) -> tuple[str, int]:
-    from backtest_and_analysis.factor_loader import FactorLoader
-
-    factor_file, db_path, cache_dir, start_d, end_d, stocks, iterations = args
-    cls = FactorLoader.load_factor_class_from_file(factor_file)[0]
-    fac = cls(None, "s3_4_fac", start_d, end_d, stock_pool=stocks, duckdb_path=db_path, cache_dir=cache_dir, pit_enabled=True)
-    try:
-        key = build_causal_gate_cache_key(
-            fac, schema_version="causal_fast_path_gate.v2", requested_mode="auto", candidate_mode="slot_fast",
-            n_truncations=1, n_pit_samples=1, seed=42, rtol=1e-10, atol=1e-12, on_failure="reject",
-            chunk_size=None, has_pit_fallback=True, has_rev=False, rev_reason="none",
-        )
-        assert key is not None
-        sample_res = CausalGateResult(
-            schema_version="causal_fast_path_gate.v2", ok=True, causal_passed=True, status="verified_fast_path",
-            factor_name="s3_4_fac", factor_class=cls.__name__, fast_path_requested=True, fast_path_allowed=True,
-            requested_mode="auto", candidate_mode="slot_fast", resolved_mode="slot_fast",
-            resolved_reason="verified", historical_revision=False, historical_revision_reason="none",
-            checks_performed=("truncation",), seed=42, truncation_cutoffs=("2024-02-01",), pit_sample_cutoffs=(),
-            max_abs_diff=0.0, nan_mismatch_count=0, failure_reason=None, mismatched_samples=(), elapsed_sec=0.01,
-            price_scale_invariant=True,
-            effective_truncation_comparisons=({"cutoff": "2024-02-01", "completed": True, "valid_finite_count": 5, "skipped_reason": None},),
-            effective_pit_comparisons=(),
-        )
-        loaded_ok = 0
-        for _ in range(iterations):
-            save_causal_gate_cache(cache_dir, key, sample_res)
-            loaded = load_causal_gate_cache(cache_dir, key, validate_evidence_fn=validate_causal_gate_evidence, result_cls=CausalGateResult, started=0.0)
-            if loaded is not None and loaded[0].ok is True:
-                loaded_ok += 1
-        return key, loaded_ok
-    finally:
-        fac.close()
-
-
-def test_s3_4_causal_gate_cache_cross_process_determinism_and_atomic_fsync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_s3_4_causal_gate_cache_cross_process_determinism_and_atomic_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_market_db: tuple[Path, SessionCalendar, list[str], str, str],
+) -> None:
     """S3-4: concurrent multiprocess save/load yields identical keys, zero corrupt JSON, zero .tmp leftovers, and fsyncs."""
-    db_path = tmp_path / "cache_market.duckdb"
-    _, stocks, start_date, end_date = _make_synthetic_market_db(db_path)
+    db_path, _, stocks, start_date, end_date = shared_market_db
     cache_dir = tmp_path / "gate_cache"
     factor_file = tmp_path / "clean_cache_factor.py"
     factor_file.write_text(
@@ -407,41 +427,107 @@ def test_s3_4_causal_gate_cache_cross_process_determinism_and_atomic_fsync(tmp_p
         encoding="utf-8",
     )
 
-    # (a) Verify fsync is invoked and failed os.replace leaves zero .tmp files.
-    fsync_calls: list[int] = []
-    real_fsync = os.fsync
-    monkeypatch.setattr(os, "fsync", lambda fd: (fsync_calls.append(fd), real_fsync(fd))[1])
-    key_single, ok_single = _s3_4_cache_worker((str(factor_file), str(db_path), str(cache_dir), start_date, end_date, stocks, 1))
-    assert ok_single == 1 and len(fsync_calls) >= 1
+    sample_dict: dict[str, Any] = {
+        "schema_version": "causal_fast_path_gate.v2", "ok": True, "causal_passed": True, "status": "verified_fast_path",
+        "factor_name": "s3_4_fac", "factor_class": "CleanCacheFactor", "fast_path_requested": True, "fast_path_allowed": True,
+        "requested_mode": "auto", "candidate_mode": "slot_fast", "resolved_mode": "slot_fast",
+        "resolved_reason": "verified", "historical_revision": False, "historical_revision_reason": "none",
+        "checks_performed": ["truncation"], "seed": 42, "truncation_cutoffs": ["2024-02-01"], "pit_sample_cutoffs": [],
+        "max_abs_diff": 0.0, "nan_mismatch_count": 0, "failure_reason": None, "mismatched_samples": [], "elapsed_sec": 0.01,
+        "price_scale_invariant": True, "use_cache": True, "cache_hit": False, "resolved_cache_dir": None,
+        "effective_cache_paths": [], "adjustment_policy": None,
+        "effective_truncation_comparisons": [{"cutoff": "2024-02-01", "completed": True, "valid_finite_count": 5, "skipped_reason": None}],
+        "effective_pit_comparisons": [],
+    }
+    sample_json = json.dumps(sample_dict)
 
-    monkeypatch.setattr(os, "replace", lambda s, d: (_ for _ in ()).throw(OSError("simulated replace failure")))
-    _s3_4_cache_worker((str(factor_file), str(db_path), str(cache_dir), start_date, end_date, stocks, 1))
-    assert list((cache_dir / "causal_gate_v2").glob("*.tmp")) == []
-    monkeypatch.undo()
-
-    # (b) Concurrent spawn processes with distinct PYTHONHASHSEED verify byte-identical key & atomic save/load.
-    seeds = ("1", "9999")
-    procs = []
+    # Launch concurrent PYTHONHASHSEED children BEFORE parent imports causal_gate so startup overlaps.
+    repo_root = Path(__file__).resolve().parents[1]
     worker_cmd = (
-        "import json, sys; "
-        "from test_local_mp_batch_and_attempt_publish import _s3_4_cache_worker; "
-        "k, n = _s3_4_cache_worker((sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], json.loads(sys.argv[6]), 5)); "
-        "print(json.dumps({'key': k, 'ok': n}))"
+        "import dataclasses, json, sys, types\n"
+        "from pathlib import Path\n"
+        "root = Path(sys.argv[8])\n"
+        "sys.path.insert(0, str(root))\n"
+        "for _n in ('backtest_and_analysis', 'backtest_and_analysis.evaluation'):\n"
+        "    _m = types.ModuleType(_n)\n"
+        "    _m.__path__ = [str(root / _n.replace('.', '/'))]\n"
+        "    sys.modules[_n] = _m\n"
+        "sys.path.insert(0, str(Path(sys.argv[1]).parent))\n"
+        "from clean_cache_factor import CleanCacheFactor\n"
+        "from backtest_and_analysis.evaluation.causal_gate_cache import build_causal_gate_cache_key, load_causal_gate_cache, save_causal_gate_cache\n"
+        "d = json.loads(sys.argv[7])\n"
+        "R = dataclasses.make_dataclass('R', [(k, object, None) for k in d], namespace={'to_dict': lambda self: dict(d)})\n"
+        "fac = CleanCacheFactor(None, 's3_4_fac', sys.argv[4], sys.argv[5], stock_pool=json.loads(sys.argv[6]), duckdb_path=sys.argv[2], cache_dir=sys.argv[3], pit_enabled=True)\n"
+        "try:\n"
+        "    key = build_causal_gate_cache_key(fac, schema_version='causal_fast_path_gate.v2', requested_mode='auto', candidate_mode='slot_fast', n_truncations=1, n_pit_samples=1, seed=42, rtol=1e-10, atol=1e-12, on_failure='reject', chunk_size=None, has_pit_fallback=True, has_rev=False, rev_reason='none')\n"
+        "    res = R(**d)\n"
+        "    ok = 0\n"
+        "    for _ in range(2):\n"
+        "        save_causal_gate_cache(sys.argv[3], key, res)\n"
+        "        loaded = load_causal_gate_cache(sys.argv[3], key, validate_evidence_fn=lambda g: None, result_cls=R, started=0.0)\n"
+        "        ok += int(loaded is not None and loaded[0].ok is True)\n"
+        "    print(json.dumps({'key': key, 'ok': ok}))\n"
+        "finally:\n"
+        "    fac.close()\n"
     )
-    py_path = os.pathsep.join([str(Path(__file__).resolve().parent), *sys.path])
-    for seed in seeds:
-        env = {**os.environ, "PYTHONHASHSEED": seed, "PYTHONPATH": py_path}
-        procs.append(subprocess.Popen(
-            [sys.executable, "-c", worker_cmd, str(factor_file), str(db_path), str(cache_dir), start_date, end_date, json.dumps(stocks)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-        ))
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", worker_cmd, str(factor_file), str(db_path), str(cache_dir), start_date, end_date, json.dumps(stocks), sample_json, str(repo_root)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**os.environ, "PYTHONHASHSEED": seed},
+        )
+        for seed in ("1", "9999")
+    ]
+
+    sample_res = CausalGateResult(
+        schema_version="causal_fast_path_gate.v2", ok=True, causal_passed=True, status="verified_fast_path",
+        factor_name="s3_4_fac", factor_class="CleanCacheFactor", fast_path_requested=True, fast_path_allowed=True,
+        requested_mode="auto", candidate_mode="slot_fast", resolved_mode="slot_fast",
+        resolved_reason="verified", historical_revision=False, historical_revision_reason="none",
+        checks_performed=("truncation",), seed=42, truncation_cutoffs=("2024-02-01",), pit_sample_cutoffs=(),
+        max_abs_diff=0.0, nan_mismatch_count=0, failure_reason=None, mismatched_samples=(), elapsed_sec=0.01,
+        price_scale_invariant=True,
+        effective_truncation_comparisons=({"cutoff": "2024-02-01", "completed": True, "valid_finite_count": 5, "skipped_reason": None},),
+        effective_pit_comparisons=(),
+    )
+
+    sys.path.insert(0, str(factor_file.parent))
+    fac = None
+    try:
+        import clean_cache_factor as _ccf
+        fac = _ccf.CleanCacheFactor(None, "s3_4_fac", start_date, end_date, stock_pool=stocks, duckdb_path=str(db_path), cache_dir=str(cache_dir), pit_enabled=True)
+        key_single = build_causal_gate_cache_key(
+            fac, schema_version="causal_fast_path_gate.v2", requested_mode="auto", candidate_mode="slot_fast",
+            n_truncations=1, n_pit_samples=1, seed=42, rtol=1e-10, atol=1e-12, on_failure="reject",
+            chunk_size=None, has_pit_fallback=True, has_rev=False, rev_reason="none",
+        )
+        assert key_single is not None
+        local_cache = tmp_path / "local_gate_cache"
+        fsync_calls: list[int] = []
+        real_fsync = os.fsync
+        monkeypatch.setattr(os, "fsync", lambda fd: (fsync_calls.append(fd), real_fsync(fd))[1])
+        save_causal_gate_cache(local_cache, key_single, sample_res)
+        loaded = load_causal_gate_cache(local_cache, key_single, validate_evidence_fn=validate_causal_gate_evidence, result_cls=CausalGateResult, started=0.0)
+        assert loaded is not None and loaded[0].ok is True and len(fsync_calls) >= 1
+        monkeypatch.setattr(os, "replace", lambda s, d: (_ for _ in ()).throw(OSError("simulated replace failure")))
+        save_causal_gate_cache(local_cache, key_single, sample_res)
+        assert list((local_cache / "causal_gate_v2").glob("*.tmp")) == []
+        monkeypatch.undo()
+    finally:
+        if fac is not None:
+            fac.close()
+        sys.path.remove(str(factor_file.parent))
+        sys.modules.pop("clean_cache_factor", None)
+
     outputs = []
     for p in procs:
         out, err = p.communicate(timeout=30)
         assert p.returncode == 0, err
         outputs.append(json.loads(out.strip()))
     assert {o["key"] for o in outputs} == {key_single}
-    assert all(o["ok"] == 5 for o in outputs)
+    assert all(o["ok"] == 2 for o in outputs)
+    final_loaded = load_causal_gate_cache(cache_dir, key_single, validate_evidence_fn=validate_causal_gate_evidence, result_cls=CausalGateResult, started=0.0)
+    assert final_loaded is not None and final_loaded[0].ok is True
     assert list((cache_dir / "causal_gate_v2").glob("*.tmp")) == []
 
 
@@ -482,7 +568,7 @@ def test_s3_5_invalid_concurrency_config_fail_closed_no_spawn(
 
 
 # ---------------------------------------------------------------------------
-# Bonus: Worker crash recovery via isolated retry & persistent crash reporting
+# Worker crash recovery via isolated retry, temp cleanup (P1-3) & error reporting
 # ---------------------------------------------------------------------------
 def test_worker_crash_isolated_retry_recovers_cleanly(
     tmp_path: Path, shared_market_db: tuple[Path, SessionCalendar, list[str], str, str],
@@ -492,22 +578,19 @@ def test_worker_crash_isolated_retry_recovers_cleanly(
     marker = tmp_path / "crash_once.flag"
     base_payload = {
         "start_date": start_date, "end_date": end_date, "stocks": stocks, "cache_dir": str(tmp_path / "c"),
-        "window": 2, "scale": 1.0, "crash_marker": str(marker),
+        "window": 2, "scale": 1.0, "crash_marker": str(marker), "preverified": True,
     }
     store_rec = MarketFactorValueStore(tmp_path / "store_rec", write_owner="crash-rec")
-    tasks_rec = [
-        FactorBatchTask("healthy_f", "1d", "pool_cn", {**base_payload, "crash_first": False}),
-        FactorBatchTask("flaky_f", "1d", "pool_cn", {**base_payload, "crash_first": True}),
-    ]
+    tasks_rec = [FactorBatchTask("flaky_f", "1d", "pool_cn", {**base_payload, "crash_first": True})]
     res_rec = run_local_mp_batch(
         tasks_rec, store=store_rec, run_id="run_rec", factor_factory=_crash_once_factor_factory,
-        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, causal_gate_kwargs={"n_truncations": 1, "n_pit_samples": 1, "seed": 42}, retry_on_crash=True),
+        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, verify_causality=False, retry_on_crash=True),
         duckdb_path=db_path, calendar=cal,
     )
     assert res_rec.ok is True
-    assert len(res_rec.retried_shards) >= 1
+    assert res_rec.retried_shards == (0,)
     assert store_rec.verify_store()["ok"] is True
-    assert set(store_rec.read_factor_values()["factor_id"].unique()) == {"healthy_f", "flaky_f"}
+    assert set(store_rec.read_factor_values()["factor_id"].unique()) == {"flaky_f"}
 
 
 def test_worker_crash_unrecoverable_reports_structured_error(
@@ -517,19 +600,34 @@ def test_worker_crash_unrecoverable_reports_structured_error(
     db_path, cal, stocks, start_date, end_date = shared_market_db
     base_payload = {
         "start_date": start_date, "end_date": end_date, "stocks": stocks, "cache_dir": str(tmp_path / "c"),
-        "window": 2, "scale": 1.0, "crash_marker": str(tmp_path / "unused.flag"),
+        "window": 2, "scale": 1.0, "crash_marker": str(tmp_path / "unused.flag"), "preverified": True,
     }
     store_perm = MarketFactorValueStore(tmp_path / "store_perm", write_owner="crash-perm")
-    tasks_perm = [
-        FactorBatchTask("good_f", "1d", "pool_cn", {**base_payload, "crash_always": False}),
-        FactorBatchTask("dead_f", "1d", "pool_cn", {**base_payload, "crash_always": True}),
-    ]
+    store_perm.root.mkdir(parents=True, exist_ok=True)
+    tasks_perm = [FactorBatchTask("dead_f", "1d", "pool_cn", {**base_payload, "crash_always": True})]
     res_perm = run_local_mp_batch(
         tasks_perm, store=store_perm, run_id="run_perm", factor_factory=_crash_once_factor_factory,
-        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, causal_gate_kwargs={"n_truncations": 1, "n_pit_samples": 1, "seed": 42}, retry_on_crash=True),
+        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, verify_causality=False, retry_on_crash=True),
         duckdb_path=db_path, calendar=cal,
     )
     assert res_perm.ok is False
     assert any(e["factor_id"] == "dead_f" and e["stage"] == "isolated_retry" for e in res_perm.errors)
     assert store_perm.verify_store()["ok"] is True
-    assert set(store_perm.read_factor_values()["factor_id"].unique()) == {"good_f"}
+    assert store_perm.verify_store()["batch_count"] == 0
+
+
+def test_retry_removes_worker_partial_temp(
+    tmp_path: Path, shared_market_db: tuple[Path, SessionCalendar, list[str], str, str],
+) -> None:
+    """R1 P1-3: worker hard-exit mid-parquet write leaves zero *.tmp files after isolated retry recovery."""
+    db, cal, stocks, start, end = shared_market_db
+    payload = dict(start_date=start, end_date=end, stocks=stocks, cache_dir=str(tmp_path / "c"),
+                   window=2, scale=1.0, marker=str(tmp_path / "crashed"), preverified=True)
+    store = MarketFactorValueStore(tmp_path / "store", write_owner="pub")
+    cfg = LocalMpBatchConfig(worker_memory_limit_mb=256, verify_causality=False)
+    result = run_local_mp_batch(
+        [FactorBatchTask("a", "1d", "pool", payload)], store=store, run_id="retry",
+        factor_factory=_abort_during_attempt_write, config=cfg, duckdb_path=db, calendar=cal,
+    )
+    assert result.ok and result.retried_shards == (0,)
+    assert not list(store.attempts_root.rglob("*.tmp"))

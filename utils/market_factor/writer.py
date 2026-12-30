@@ -180,11 +180,13 @@ def append_factor_values(
             del sort_idx
 
         staging_dir = root / f".staging-{batch_id}-{uuid.uuid4().hex[:8]}"
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        (staging_dir / ".writer_meta.json").write_text(
-            json.dumps({"batch_id": batch_id, "factor_id": fid, "write_owner": write_owner, "pid": os.getpid()}, sort_keys=True),
-            encoding="utf-8",
-        )
+        init_dir = root / f".init-staging-{batch_id}-{uuid.uuid4().hex[:8]}"
+        init_dir.mkdir(parents=True, exist_ok=True)
+        with (init_dir / ".writer_meta.json").open("w", encoding="utf-8") as mf:
+            mf.write(json.dumps({"batch_id": batch_id, "factor_id": fid, "write_owner": write_owner, "pid": os.getpid()}, sort_keys=True))
+            mf.flush()
+            os.fsync(mf.fileno())
+        os.rename(init_dir, staging_dir)
         shards_meta: list[dict[str, Any]] = []
         shards_written: list[str] = []
         replaced_dest_files: list[Path] = []
@@ -278,8 +280,9 @@ def append_factor_values(
                             dest_file.unlink()
                     except OSError:
                         pass
-            if staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
+            for tmp_dir in (init_dir, staging_dir):
+                if tmp_dir.exists():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
 
         return FactorWriteReceipt(
             batch_id=batch_id,

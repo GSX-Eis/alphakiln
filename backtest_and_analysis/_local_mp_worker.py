@@ -1,0 +1,100 @@
+"""Lightweight spawn-worker runtime for local_mp_batch (avoids analysis_runner/__init__ eager imports)."""
+from __future__ import annotations
+
+import os, pickle
+from collections.abc import Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from utils.data_store import connect_read_only
+from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+from utils.market_factor.attempt_publisher import stage_factor_values_attempt
+from utils.market_factor.schema import validate_factor_id
+from utils.market_factor.store import MarketFactorValueStore
+
+MIN_WORKER_MEMORY_LIMIT_MB = 64
+REQUIRED_THREAD_ENV_VARS: tuple[str, ...] = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+WORKER_THREAD_ENV_VARS: tuple[str, ...] = REQUIRED_THREAD_ENV_VARS + ("VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS", "NUMBA_NUM_THREADS", "QUANT_DATA_STORE_THREADS")
+_TASK_RUNTIME_ERRORS = (ValueError, TypeError, KeyError, RuntimeError, OSError, LookupError, ArithmeticError, duckdb.Error)
+
+
+def validate_worker_memory_limit_mb(worker_memory_limit_mb: Any) -> int:
+    if isinstance(worker_memory_limit_mb, bool) or not isinstance(worker_memory_limit_mb, int) or worker_memory_limit_mb < MIN_WORKER_MEMORY_LIMIT_MB:
+        raise ValueError(f"worker_memory_limit_mb must be an integer >= {MIN_WORKER_MEMORY_LIMIT_MB}, got {worker_memory_limit_mb!r}")
+    return worker_memory_limit_mb
+
+
+@dataclass(frozen=True)
+class FactorBatchTask:
+    factor_id: str; frequency: str; pool_key: str; payload: Any = None; revision_id: str | None = None
+    def __post_init__(self) -> None:
+        validate_factor_id(self.factor_id)
+        if not isinstance(self.frequency, str) or not self.frequency.strip() or not isinstance(self.pool_key, str) or not self.pool_key.strip():
+            raise ValueError("frequency and pool_key must be non-empty strings")
+
+
+@dataclass(frozen=True)
+class ShardExecutionReport:
+    shard_idx: int; worker_pid: int; worker_env: dict[str, str | None]; staged_attempts: dict[str, str]
+    failed_factors: tuple[dict[str, Any], ...]; retried: bool = False; captured_calendars: dict[str, Any] = field(default_factory=dict)
+
+
+def _apply_worker_env(memory_limit_mb: int) -> None:
+    for var in WORKER_THREAD_ENV_VARS: os.environ[var] = "1"
+    os.environ["QUANT_DATA_STORE_MEMORY_LIMIT"] = f"{memory_limit_mb}MB"
+def configure_worker_duckdb_connection(conn: duckdb.DuckDBPyConnection, *, memory_limit_mb: int) -> None:
+    limit_mb = validate_worker_memory_limit_mb(memory_limit_mb); conn.execute("SET threads=1"); conn.execute("SET memory_limit=?", [f"{limit_mb}MB"])
+def open_worker_readonly_duckdb(duckdb_path: str | Path, *, memory_limit_mb: int) -> duckdb.DuckDBPyConnection:
+    limit_mb = validate_worker_memory_limit_mb(memory_limit_mb); conn = connect_read_only(duckdb_path)
+    try: configure_worker_duckdb_connection(conn, memory_limit_mb=limit_mb)
+    except (duckdb.Error, ValueError, RuntimeError):
+        with suppress(duckdb.Error, OSError): conn.close()
+        raise
+    return conn
+def _picklable_calendar(cal: Any) -> Any | None:
+    if cal is None: return None
+    cand: Any = {k: getattr(v, "default", v) for k, v in cal.items()} if isinstance(cal, Mapping) else getattr(cal, "default", cal)
+    try: pickle.dumps(cand); return cand
+    except (pickle.PicklingError, TypeError, AttributeError): return None
+
+
+def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
+    mem_mb: int = job["worker_memory_limit_mb"]; _apply_worker_env(mem_mb)
+    worker_env = {k: os.environ.get(k) for k in REQUIRED_THREAD_ENV_VARS}
+    live_store = MarketFactorValueStore(job["store_root"])
+    db_conn = open_worker_readonly_duckdb(job["duckdb_path"], memory_limit_mb=mem_mb) if job["duckdb_path"] else None
+    factors, built, staged, failed, cals = [], [], {}, [], {}
+    try:
+        for task_order, task in job["shard_items"]:
+            try: fac = job["factor_factory"](task, db_conn); factors.append(fac); built.append((task_order, task, fac))
+            except _TASK_RUNTIME_ERRORS as exc: failed.append({"factor_id": task.factor_id, "stage": "init", "error": str(exc)})
+        passed: list[tuple[int, FactorBatchTask, Any]] = []
+        if built and job["verify_causality"]:
+            vfn, gkw = job["verify_batch_fn"], dict(job["causal_gate_kwargs"])
+            if vfn is not None:
+                raw_gate = vfn([f for _, _, f in built], **gkw)
+                gate_res = list(raw_gate.results) if hasattr(raw_gate, "results") else list(raw_gate)
+                if len(gate_res) != len(built): raise ValueError(f"verify_batch_fn returned {len(gate_res)} results for {len(built)} factors")
+            else:
+                from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+                gate_res = [verify_factor_causality(f, **gkw) for _, _, f in built]
+            for item, gres in zip(built, gate_res):
+                if getattr(gres, "ok", False) is True and getattr(gres, "causal_passed", True) is not False: passed.append(item)
+                else: failed.append({"factor_id": item[1].factor_id, "stage": "causal_gate", "error": str(getattr(gres, "failure_reason", None) or "causal_gate_rejected")})
+        else: passed = built
+        if passed:
+            mat = batch_materialize_bar_factors([f for _, _, f in passed], batch_size=job["batch_size"], force_recalculate=job["force_recalculate"])
+            for (task_order, task, fac), panel in zip(passed, mat.results):
+                try:
+                    art, cal = stage_factor_values_attempt(fac, live_store, attempts_root=Path(job["attempts_root"]), run_id=job["run_id"], attempt_seq=job["seq_offset"] + task_order, worker_id=job["worker_id"], factor_values=panel, factor_id=task.factor_id, revision_id=task.revision_id)
+                    staged[task.factor_id] = art.attempt_id
+                    if job["capture_calendars"] and task.factor_id not in job["skip_cal_fids"] and (pcal := _picklable_calendar(cal)) is not None: cals[task.factor_id] = pcal
+                except _TASK_RUNTIME_ERRORS as exc: failed.append({"factor_id": task.factor_id, "stage": "stage", "error": str(exc)})
+    finally:
+        for obj in (*factors, *([db_conn] if db_conn is not None else ())):
+            if callable(close_fn := getattr(obj, "close", None)):
+                with suppress(OSError, RuntimeError, ValueError, duckdb.Error): close_fn()
+    return ShardExecutionReport(job["shard_idx"], os.getpid(), worker_env, staged, tuple(failed), job["retried"], cals)
