@@ -576,12 +576,11 @@ def _select_horizon(run: Mapping[str, Any], f_splits: Sequence[Mapping[str, Any]
 def _select_quantile_rows(
     split_stats: Mapping[str, Any], f_q: Sequence[Mapping[str, Any]], split_used: str, horizon: int | None, instrument_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
+    del instrument_id  # Per-bucket summary selection is handled by analytics.compute_quantile_diagnostics.
     if split_used != "full":
         split_q = _split_quantiles_from_metrics(split_stats.get("metrics") or {})
         return (split_q, f"split:{split_used}") if split_q else ([], f"split:{split_used}:unavailable")
     q_rows = [dict(r) for r in f_q if horizon is None or int(r["horizon_bars"]) == int(horizon)]
-    if instrument_id is None and any(r.get("instrument_id") is None for r in q_rows):
-        q_rows = [r for r in q_rows if r.get("instrument_id") is None]
     return q_rows, "split:full"
 
 
@@ -2176,8 +2175,6 @@ def _resolve_exclusion_scope(
     if not ic_rows:
         return "full_run"
     rows = list(ic_rows)
-    if any(r.get("scope") in ("multi_instrument_summary", "overall") for r in rows):
-        rows = [r for r in rows if r.get("scope") in ("multi_instrument_summary", "overall")]
     freq_part = freq_used or next((str(r["frequency"]) for r in rows if r.get("frequency")), None)
     if used_horizon_slice and selected_h is not None:
         h_part = f"H={int(selected_h)}"
@@ -2189,7 +2186,7 @@ def _resolve_exclusion_scope(
     else:
         scopes = {r.get("scope") for r in rows if r.get("scope")}
         insts = sorted({str(r["instrument_id"]) for r in rows if r.get("instrument_id") and r.get("instrument_id") != "__ALL__"})
-        if "multi_instrument_summary" in scopes or len(insts) > 1:
+        if "multi_instrument_summary" in scopes or len(insts) > 1 or ("overall" in scopes and insts):
             inst_part = "all_instruments"
         elif len(insts) == 1:
             inst_part = insts[0]

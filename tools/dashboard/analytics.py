@@ -299,14 +299,27 @@ def _aggregate_quantile_metric(grp: Sequence[Mapping[str, Any]], key: str) -> fl
 
 
 def _dedupe_quantile_group(grp: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    summaries = [
+    scoped_summaries = [
         r for r in grp
         if r.get("instrument_id") in (None, "__ALL__") and r.get("scope") in ("overall", "multi_instrument_summary")
     ]
-    if not summaries:
-        return list(grp)
-    overall = [r for r in summaries if r.get("scope") == "overall"]
-    return overall if overall else summaries
+    if scoped_summaries:
+        overall = [r for r in scoped_summaries if r.get("scope") == "overall"]
+        return overall if overall else scoped_summaries
+    has_per_inst = any(
+        isinstance(r.get("instrument_id"), str) and bool(r["instrument_id"].strip()) and r["instrument_id"] != "__ALL__"
+        for r in grp
+    )
+    id_summaries = [
+        r for r in grp
+        if r.get("instrument_id") in (None, "__ALL__") and r.get("scope") != "per_instrument"
+    ]
+    if has_per_inst and id_summaries:
+        null_summaries = [r for r in id_summaries if r.get("instrument_id") is None]
+        return null_summaries if null_summaries else id_summaries
+    if any(r.get("instrument_id") is None for r in id_summaries) and any(r.get("instrument_id") == "__ALL__" for r in id_summaries):
+        return [r for r in id_summaries if r.get("instrument_id") is None]
+    return list(grp)
 
 
 def compute_quantile_diagnostics(
