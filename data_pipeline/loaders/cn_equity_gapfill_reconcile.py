@@ -631,7 +631,8 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
 
     col_rtols, col_mins, val_metrics = dict(spec.column_rtols), dict(spec.column_min_ratios), {}
     for col, _ in val_pairs:
-        st, sl = _pair(col)
+        st_raw, sl_raw = _pair(col)
+        st, sl = pd.to_numeric(st_raw, errors="coerce"), pd.to_numeric(sl_raw, errors="coerce")
         nt, nl = pd.notna(st), pd.notna(sl)
         both, n_both, n_any = nt & nl, int((nt & nl).sum()), int((nt | nl).sum())
         if n_both == 0:

@@ -2,7 +2,7 @@
 
 import argparse
 from datetime import date, datetime, timedelta
-import hashlib, json, math, re
+import errno, hashlib, json, math, os, re, shutil, tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -474,6 +474,22 @@ def extract_chunk_rows(
     return _rows_to_table(out_rows, meta, _build_schema(meta)), stats
 
 
+def _publish_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(str(src), str(dst))
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        local_tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+        try:
+            shutil.copy2(str(src), str(local_tmp))
+            os.replace(str(local_tmp), str(dst))
+        finally:
+            if local_tmp.exists():
+                local_tmp.unlink()
+
+
 def run_remote_extraction(
     config_path: Union[Path, str], *, parquet_path: Optional[Union[Path, str]] = None,
     result_path: Optional[Union[Path, str]] = None, fetch_page: Optional[FetchPageFn] = None,
@@ -489,38 +505,41 @@ def run_remote_extraction(
     stem = cfg_path.name[:-len(".config.json")] if cfg_path.name.endswith(".config.json") else cfg_path.stem
     pq_path = Path(parquet_path) if parquet_path is not None else cfg_path.with_name(f"{stem}.parquet")
     res_path = Path(result_path) if result_path is not None else cfg_path.with_name(f"{stem}.result.json")
-    pq_path.parent.mkdir(parents=True, exist_ok=True)
-    writer = pq.ParquetWriter(str(pq_path), schema)
-    wrote_any, completed = False, False
+    stage_dir = Path(tempfile.mkdtemp(prefix="ak_t3_stage_"))
+    stage_pq = stage_dir / f"{stem}.parquet"
+    stage_res = stage_dir / f"{stem}.result.json"
     try:
-        def _write_page(page_rows: List[Dict[str, Any]]) -> None:
-            nonlocal wrote_any
-            writer.write_table(_rows_to_table(page_rows, meta, schema))
-            wrote_any = True
+        writer = pq.ParquetWriter(str(stage_pq), schema)
+        wrote_any = False
+        try:
+            def _write_page(page_rows: List[Dict[str, Any]]) -> None:
+                nonlocal wrote_any
+                writer.write_table(_rows_to_table(page_rows, meta, schema))
+                wrote_any = True
 
-        _, stats = _stream_chunk(config, on_page=_write_page, fetch_page=fetch_page, fetch_null_pit_page=fetch_null_pit_page)
-        if not wrote_any:
-            writer.write_table(_rows_to_table([], meta, schema))
-        completed = True
+            _, stats = _stream_chunk(config, on_page=_write_page, fetch_page=fetch_page, fetch_null_pit_page=fetch_null_pit_page)
+            if not wrote_any:
+                writer.write_table(_rows_to_table([], meta, schema))
+        finally:
+            writer.close()
+        h = hashlib.sha256()
+        with stage_pq.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                h.update(block)
+        cfg_bytes = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        sidecar = {
+            "chunk_id": str(config.get("chunk_id") or stem), "dataset": str(config["dataset"]),
+            "config_sha256": hashlib.sha256(cfg_bytes).hexdigest(), "sha256": h.hexdigest(),
+            "rows": stats["rows"], "api_calls": stats["api_calls"], "api_raw_rows": stats["api_raw_rows"],
+            "quarantined_rows": stats["quarantined_rows"], "quarantine_reasons": stats["quarantine_reasons"],
+            "start_date": str(config["start_date"]), "end_date": str(config["end_date"]),
+        }
+        stage_res.write_text(json.dumps(sidecar, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+        _publish_file(stage_pq, pq_path)
+        _publish_file(stage_res, res_path)
+        return sidecar
     finally:
-        writer.close()
-        if not completed and pq_path.exists():
-            pq_path.unlink()
-    h = hashlib.sha256()
-    with pq_path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            h.update(block)
-    cfg_bytes = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    sidecar = {
-        "chunk_id": str(config.get("chunk_id") or stem), "dataset": str(config["dataset"]),
-        "config_sha256": hashlib.sha256(cfg_bytes).hexdigest(), "sha256": h.hexdigest(),
-        "rows": stats["rows"], "api_calls": stats["api_calls"], "api_raw_rows": stats["api_raw_rows"],
-        "quarantined_rows": stats["quarantined_rows"], "quarantine_reasons": stats["quarantine_reasons"],
-        "start_date": str(config["start_date"]), "end_date": str(config["end_date"]),
-    }
-    res_path.parent.mkdir(parents=True, exist_ok=True)
-    res_path.write_text(json.dumps(sidecar, sort_keys=True, ensure_ascii=False), encoding="utf-8")
-    return sidecar
+        shutil.rmtree(str(stage_dir), ignore_errors=True)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

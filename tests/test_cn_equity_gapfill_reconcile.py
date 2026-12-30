@@ -1405,3 +1405,52 @@ def test_nere3697_c6_non_unique_deterministic_dedup_order_and_type_invariant(rev
     assert all(m["within_tol_ratio"] == pytest.approx(1.0) for m in c_rep.value_metrics.values())
     assert c_rep.exact_metrics["change_type"]["match_ratio"] == pytest.approx(1.0)
 
+
+@pytest.mark.parametrize(
+    ("target_unfrozen", "legacy_pair", "expect_pass"),
+    [
+        (None, (None, "NaN"), True),
+        (None, (None, ""), True),
+        (None, ("NaN", ""), True),
+        (100.0, (None, "NaN"), False),
+    ],
+    ids=["target_null_null_vs_nan", "target_null_null_vs_empty", "target_null_nan_vs_empty", "target_finite_null_vs_nan"],
+)
+def test_nere3697_r1_p1_1_freeze_missing_value_tie_is_order_invariant(
+    target_unfrozen: float | None, legacy_pair: tuple[str | None, str | None], expect_pass: bool
+) -> None:
+    """Gate 1 R1 P1-1: mixed SQL NULL / VARCHAR 'NaN' / '' ties produce identical verdict and metrics in either scan order."""
+
+    def _compare(values: tuple[str | None, str | None]) -> tuple[bool, list[str], dict[str, dict[str, Any]]]:
+        with duckdb.connect(":memory:") as target, duckdb.connect(":memory:") as legacy:
+            target.execute(
+                "CREATE SCHEMA corp; CREATE TABLE corp.corporate_freeze_events("
+                "instrument_id VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+                "frozen_number DOUBLE, frozen_total_ratio DOUBLE, unfrozen_number DOUBLE)"
+            )
+            legacy.execute(
+                "CREATE TABLE main.shares_frozen_events("
+                "stock_code VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+                "frozen_number VARCHAR, frozen_total_ratio VARCHAR, unfrozen_number VARCHAR)"
+            )
+            key = ("000001.XSHE", "2024-05-10", "Holder", "2024-05-01")
+            target.execute("INSERT INTO corp.corporate_freeze_events VALUES (?,?,?,?,1000,1,?)", [*key, target_unfrozen])
+            legacy.executemany(
+                "INSERT INTO main.shares_frozen_events VALUES (?,?,?,?,'1000','1',?)",
+                [(*key, value) for value in values],
+            )
+            spec = rec.select_specs(["corp.corporate_freeze_events"])[0]
+            report = rec.reconcile_table(target, legacy, spec)
+            assert report.key_recall == pytest.approx(1.0)
+            return report.passed, report.reasons, report.value_metrics
+
+    fwd = _compare(legacy_pair)
+    rev = _compare((legacy_pair[1], legacy_pair[0]))
+    assert fwd == rev
+    assert fwd[0] is expect_pass
+    if expect_pass:
+        assert fwd[2]["unfrozen_number"]["within_tol_ratio"] == pytest.approx(1.0)
+    else:
+        assert "value_drift:unfrozen_number" in fwd[1]
+        assert fwd[2]["unfrozen_number"]["within_tol_ratio"] == pytest.approx(0.0)
+

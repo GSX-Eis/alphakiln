@@ -813,3 +813,90 @@ def test_nere3697_c2_fund_holding_peak_split_preserves_first_50_and_totals_100()
     assert [c.chunk_id for c in plan_tier3_holders_chunks("corp.fund_holding_events", start_date="2024-03-30", end_date="2024-03-31")] == ["20240330_20240331"]
     assert [c.chunk_id for c in plan_tier3_holders_chunks("corp.fund_holding_events", start_date="2024-01-01", end_date="2024-03-29")] == ["20240101_20240329"]
     assert [c.chunk_id for c in plan_tier3_holders_chunks("corp.fund_holding_events", start_date="2024-03-29", end_date="2024-03-30")] == ["20240329_20240329", "20240330_20240330"]
+
+
+def test_nere3697_r1_p0_1_interrupted_stream_and_failed_rerun_preserve_resume_contract(tmp_path: Path) -> None:
+    """Gate 1 R1 P0-1: hard exit mid-stream publishes no partial Parquet; run_window retries cleanly; failed rerun preserves verified files."""
+    # 1) Exact Gate 1 R1 repro: os._exit(71) after page 1 leaves neither chunk.parquet nor chunk.result.json.
+    crash_dir = tmp_path / "hard_exit"
+    crash_dir.mkdir(parents=True, exist_ok=True)
+    cfg = crash_dir / "chunk.config.json"
+    cfg.write_text(
+        json.dumps(dict(chunk_id="chunk", dataset="corp.fund_holding_events", start_date="2021-03-29", end_date="2021-03-29", page_size=1)),
+        encoding="utf-8",
+    )
+    crash_script = """
+import os, sys
+import pandas as pd
+from data_pipeline.extractors.jq_gapfill_tier3_holders import run_remote_extraction
+def page(table, col, start, end, last_id, size):
+    if last_id:
+        os._exit(71)
+    return pd.DataFrame([dict(id=1, code="F1", symbol="600000", period_end="2021-03-28",
+                              pub_date="2021-03-29", report_type_id=403001)])
+run_remote_extraction(sys.argv[1], fetch_page=page)
+"""
+    proc = subprocess.run([sys.executable, "-c", crash_script, str(cfg)], cwd=str(ROOT), timeout=5)
+    assert proc.returncode == 71
+    assert not (crash_dir / "chunk.parquet").exists()
+    assert not (crash_dir / "chunk.result.json").exists()
+    assert sorted(p.name for p in crash_dir.iterdir()) == ["chunk.config.json"]
+
+    # 2) End-to-end orchestrator retry after hard crash succeeds without resume_partial_remote_artifacts.
+    wcfg = build_tier3_holders_window_config(
+        "corp.fund_holding_events", work_dir=tmp_path / "work", start_date="2021-03-29", end_date="2021-03-29", page_size=1
+    )
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+    ok_rows = [
+        {"id": 1, "code": "F1", "symbol": "600000", "period_end": "2021-03-28", "pub_date": "2021-03-29", "report_type_id": 403001},
+        {"id": 2, "code": "F1", "symbol": "000001", "period_end": "2021-03-28", "pub_date": "2021-03-29", "report_type_id": 403001},
+    ]
+    attempts = {"count": 0}
+
+    class _CrashThenRecoverTransport:
+        def list_remote(self) -> list[str]:
+            return sorted(p.name for p in remote_dir.iterdir() if p.is_file())
+        def upload_bytes(self, remote_name: str, data: bytes) -> None:
+            (remote_dir / remote_name).write_bytes(data)
+        def run_extractor(self, _ext: str, remote_config: str, *, notebook_name: str | None = None) -> RemoteRunResult:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                p = subprocess.run([sys.executable, "-c", crash_script, str(remote_dir / remote_config)], cwd=str(ROOT), timeout=5)
+                assert p.returncode == 71
+                return RemoteRunResult(ok=False, http_status=500, error="kernel died")
+            run_remote_extraction(remote_dir / remote_config, fetch_page=_in_memory_fetcher({"FUND_PORTFOLIO_STOCK": ok_rows}))
+            return RemoteRunResult(ok=True, http_status=200)
+        def download_file(self, remote_name: str, dest: Path) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(remote_dir / remote_name, dest)
+        def delete_remote(self, remote_name: str) -> None:
+            (remote_dir / remote_name).unlink()
+
+    res = run_window(wcfg, _CrashThenRecoverTransport())
+    assert res.ok is True
+    assert attempts["count"] == 2
+    assert res.completed_chunks == ["20210329_20210329"]
+    assert res.remote_residuals == []
+
+    # 3) Failed rerun against an existing verified output path preserves both existing Parquet and sidecar intact.
+    rerun_dir = tmp_path / "rerun_preserve"
+    rerun_dir.mkdir(parents=True, exist_ok=True)
+    rerun_cfg = rerun_dir / "verified.config.json"
+    rerun_cfg.write_text(
+        json.dumps(dict(chunk_id="verified", dataset="corp.fund_holding_events", start_date="2021-03-29", end_date="2021-03-29", page_size=1)),
+        encoding="utf-8",
+    )
+    run_remote_extraction(rerun_cfg, fetch_page=_in_memory_fetcher({"FUND_PORTFOLIO_STOCK": ok_rows}))
+    pq_file, res_file = rerun_dir / "verified.parquet", rerun_dir / "verified.result.json"
+    orig_pq, orig_res = pq_file.read_bytes(), res_file.read_bytes()
+
+    def _fail_page2(_t: str, _dc: str, _s: str, _e: str, last_id: int, _ps: int) -> pd.DataFrame:
+        if last_id:
+            raise RuntimeError("transient query failure")
+        return pd.DataFrame([ok_rows[0]])
+
+    with pytest.raises(RuntimeError, match="transient query failure"):
+        run_remote_extraction(rerun_cfg, fetch_page=_fail_page2)
+    assert pq_file.read_bytes() == orig_pq
+    assert res_file.read_bytes() == orig_res
