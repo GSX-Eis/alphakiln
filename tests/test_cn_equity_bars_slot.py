@@ -5566,11 +5566,13 @@ def test_nere3733_native_schema_one_shot_iterables(tmp_path: Path, case: str) ->
         )
     with duckdb.connect(str(db_path), read_only=True) as ro:
         expected_all = {"A": "true", "B": "false", "C": "null", "D": "missing_row"}
-        got_iter_all = probe_boolean_field_status(ro, "st_unique", "flag", day, iter(["A", "B", "C", "D"]))
-        got_list_all = probe_boolean_field_status(ro, "st_unique", "flag", day, ["A", "B", "C", "D"])
+        instrument_ids = ["D", "B", "A", "C"]
+        got_iter_all = probe_boolean_field_status(ro, "st_unique", "flag", day, iter(instrument_ids))
+        got_list_all = probe_boolean_field_status(ro, "st_unique", "flag", day, instrument_ids)
         assert got_iter_all == expected_all == got_list_all
-        assert list(got_iter_all.keys()) == ["A", "B", "C", "D"]
-        assert probe_boolean_field_status(ro, "st_unique", "flag", day, iter(["A", "B"])) == {"A": "true", "B": "false"}
+        assert list(got_iter_all) == list(got_list_all) == instrument_ids
+        assert probe_boolean_field_status(ro, "st_unique", "flag", day, iter(["B", "A"])) == {"B": "false", "A": "true"}
+        assert list(probe_boolean_field_status(ro, "st_unique", "flag", day, iter(["B", "A"]))) == ["B", "A"]
         proxy = _CountingConn(ro)
         assert probe_boolean_field_status(proxy, "st_unique", "flag", day, iter([])) == {}
         assert not any("unnest" in s.lower() or "group by" in s.lower() for s in proxy.executed_sqls)
