@@ -3015,3 +3015,97 @@ def test_nere3730_sparse_tail_without_warmup_multistock_and_slot(tmp_path: Path,
     expected_active_tail = sorted(avail_clock)[-3]
     assert expected_active_tail.isoformat() in g_ok.truncation_cutoffs
     assert {pd.Timestamp(ts) for ts in g_ok.truncation_cutoffs} <= avail_clock
+
+
+def test_nere3730_keeps_month_end_with_nan_output() -> None:
+    """NERE-3730 Gate 1 R1 P1-1 (I1): retain structural month-end cutoff whose prefix still has finite comparable output."""
+    from unittest.mock import patch
+
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    days = pd.bdate_range("2024-01-02", periods=60)
+    raw = pd.DataFrame(dict(date=days, code="000001.XSHE", close=100.0 + np.arange(60), factor=1.0))
+
+    class SparsePanel(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = 0
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            out = data.pivot(index="date", columns="code", values="close").sort_index()
+            if pd.Timestamp("2024-03-01") in out.index:
+                out.loc["2024-02-28"] = out.loc["2024-03-01"]
+            out.loc[(out.index > days[-3]) | (out.index == pd.Timestamp("2024-02-29"))] = np.nan
+            return out
+
+    class SparseCausalPanel(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = 0
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            out = data.pivot(index="date", columns="code", values="close").sort_index()
+            out.loc[(out.index > days[-3]) | (out.index == pd.Timestamp("2024-02-29"))] = np.nan
+            return out
+
+    factor = SparsePanel(
+        None, "review_month", "2024-01-02", "2024-03-25",
+        stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False,
+    )
+    result = verify_factor_causality(factor, use_cache=False, seed=42)
+    assert (result.ok, result.failure_reason) == (False, "lookahead_truncation_mismatch")
+    assert len(result.truncation_cutoffs) <= 3
+    assert {"2024-02-29T00:00:00", days[-3].isoformat()} <= set(result.truncation_cutoffs)
+
+    causal_factor = SparseCausalPanel(
+        None, "review_month_ok", "2024-01-02", "2024-03-25",
+        stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False,
+    )
+    original = cg._run_panel_truncation_checks
+    executed: list[pd.Timestamp] = []
+
+    def _count_truncations(*args, **kwargs):
+        with patch.object(cg, "_eval_panel_trunc_at", wraps=cg._eval_panel_trunc_at) as calls:
+            output = original(*args, **kwargs)
+            executed.extend(call.args[3] for call in calls.call_args_list)
+        return output
+
+    with patch.object(cg, "_run_panel_truncation_checks", _count_truncations):
+        ok_res = verify_factor_causality(causal_factor, use_cache=False, seed=42)
+    assert (ok_res.ok, ok_res.status, ok_res.failure_reason) == (True, "passed", None)
+    assert len(executed) == len(ok_res.truncation_cutoffs) == 3
+    assert {ts.isoformat() for ts in executed} == set(ok_res.truncation_cutoffs)
+    assert {"2024-01-09T00:00:00", "2024-02-29T00:00:00", days[-3].isoformat()} == set(ok_res.truncation_cutoffs)
+
+    # Structural cutoff strictly before first active output has no comparable prefix and must not consume a slot.
+    interior = list(days[:-1])
+    jan_end = pd.Timestamp("2024-01-31")
+    feb_end = pd.Timestamp("2024-02-29")
+    post_feb_active = [d for d in interior if d >= pd.Timestamp("2024-02-15") and d <= days[-3]]
+    rng = np.random.default_rng(42)
+    sup_pre = cg._supplement_active_cutoffs(
+        [interior[5], jan_end, interior[-1]],
+        post_feb_active,
+        [],
+        [jan_end],
+        3,
+        rng,
+        pinned_cutoffs=(interior[5],),
+    )
+    assert len(sup_pre) <= 3 and jan_end not in sup_pre and days[-3] in sup_pre
+    # Two outside structural cutoffs cannot evict pinned_in_target or active_tail within 3-slot budget.
+    sup_two = cg._supplement_active_cutoffs(
+        [interior[5], jan_end, feb_end],
+        [d for d in interior if d <= days[-3] and d not in {jan_end, feb_end}],
+        [],
+        [jan_end, feb_end],
+        3,
+        rng,
+        preserve_priority=[jan_end, feb_end],
+        pinned_cutoffs=(interior[5],),
+    )
+    assert len(sup_two) == 3 and {interior[5], days[-3]} <= set(sup_two) and (jan_end in sup_two or feb_end in sup_two)

@@ -2803,14 +2803,16 @@ def _supplement_active_cutoffs(
     ):
         return cutoffs
 
+    first_active = min(active_interior) if active_interior else min(target_pool)
     pinned_outside = [ts for ts in pinned if ts not in target_set]
     pinned_in_target = [ts for ts in pinned if ts in target_set]
-    outside_budget = max(0, budget - 1)
+    required_in_target = list(dict.fromkeys([*pinned_in_target, active_tail]))
+    outside_budget = max(0, budget - len(required_in_target))
     kept_outside = list(dict.fromkeys([
         *pinned_outside,
         *[
             ts for ts in cutoffs
-            if ts not in target_set and ts not in pinned_set and ts in active_set and ts in structural_set
+            if ts not in target_set and ts not in pinned_set and ts >= first_active and ts in structural_set
         ][: max(0, outside_budget - len(pinned_outside))],
     ]))[:budget]
 
