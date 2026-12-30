@@ -266,6 +266,9 @@ def _validate_and_flatten_batch(raw: Any, req_stocks: Tuple[str, ...], req_days:
         if any(pd.api.types.is_bool_dtype(dt) for dt in aligned.dtypes):
             raise FactorAxisIntegrityError(f"Boolean dtype not allowed in factor {fname!r}")
         if any(not pd.api.types.is_numeric_dtype(dt) for dt in aligned.dtypes):
+            for col_name, dt in zip(aligned.columns, aligned.dtypes):
+                if not pd.api.types.is_numeric_dtype(dt) and any(isinstance(v, (bool, np.bool_)) for v in aligned[col_name]):
+                    raise FactorAxisIntegrityError(f"Boolean values not allowed in factor {fname!r}")
             aligned = aligned.apply(pd.to_numeric, errors="raise")
             if any(pd.api.types.is_bool_dtype(dt) for dt in aligned.dtypes):
                 raise FactorAxisIntegrityError(f"Boolean values not allowed in factor {fname!r}")

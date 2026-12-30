@@ -151,6 +151,12 @@ def _parse_bool(val: Any) -> bool | None:
         return bool(val)
     if isinstance(val, (int, np.integer)) and val in (0, 1):
         return bool(val)
+    if isinstance(val, (float, np.floating)):
+        if val == 0.0:
+            return False
+        if val == 1.0:
+            return True
+        return None
     if isinstance(val, str) and (low := val.strip(_TRIM_WS).lower()) in ("true", "1", "t", "yes", "false", "0", "f", "no"):
         return low in ("true", "1", "t", "yes")
     return None
@@ -391,12 +397,13 @@ def _build_option_legacy_from(
     meta_aggs = ", ".join(f"ANY_VALUE({_nonempty_str_sql(identifier(c)) if _is_str_col(c, s_types) else identifier(c)}) AS {identifier(c)}" for c in meta_cols)
     joins, aliases = [], []
     if use_code:
-        k = _nonempty_str_sql('"code"')
-        joins.append(f"LEFT JOIN (SELECT {k} AS \"_m_key\", {meta_aggs} FROM {sec} WHERE {k} IS NOT NULL GROUP BY 1) mc ON {_nonempty_str_sql('p.\"code\"')} = mc.\"_m_key\"")
+        k, p_code = _nonempty_str_sql('"code"'), _nonempty_str_sql('p."code"')
+        joins.append(f'LEFT JOIN (SELECT {k} AS "_m_key", {meta_aggs} FROM {sec} WHERE {k} IS NOT NULL GROUP BY 1) mc ON {p_code} = mc."_m_key"')
         aliases.append("mc")
     if use_cid and cid_m_key is not None:
-        k, guard = _nonempty_str_sql(identifier(cid_m_key)), (' AND mc."_m_key" IS NULL' if use_code else "")
-        joins.append(f"LEFT JOIN (SELECT {k} AS \"_m_key\", {meta_aggs} FROM {sec} WHERE {k} IS NOT NULL GROUP BY 1) mt ON {_nonempty_str_sql('p.\"contract_id\"')} = mt.\"_m_key\"{guard}")
+        k, p_cid = _nonempty_str_sql(identifier(cid_m_key)), _nonempty_str_sql('p."contract_id"')
+        guard = ' AND mc."_m_key" IS NULL' if use_code else ""
+        joins.append(f'LEFT JOIN (SELECT {k} AS "_m_key", {meta_aggs} FROM {sec} WHERE {k} IS NOT NULL GROUP BY 1) mt ON {p_cid} = mt."_m_key"{guard}')
         aliases.append("mt")
     select_exprs: list[str] = []
     for col in out_cols:
@@ -465,6 +472,12 @@ def _build_index_futures_json_legacy_from(prim: str, p_types: Mapping[str, str])
     return sql, {"contract_id": "VARCHAR", "event_date": "DATE", **{c: "DOUBLE" for c in _INDEX_FUTURES_JSON_VALS}}
 
 
+def _reject_bool_value_cols(val_cols: set[str], *type_maps: Mapping[str, str]) -> None:
+    for col in sorted(val_cols):
+        if any(tm.get(col.lower()) == "BOOLEAN" for tm in type_maps):
+            raise ValueError(f"Boolean dtype not allowed in numeric column: {col!r}")
+
+
 def _build_legacy_from(
     legacy_conn: duckdb.DuckDBPyConnection, spec: ReconcileSpec, l_cols: Sequence[str],
     required_keys: set[str], val_cols: set[str], bool_cols: set[str],
@@ -473,9 +486,11 @@ def _build_legacy_from(
     sec = _sql_ref(spec.secondary_legacy_table) if spec.secondary_legacy_table else None
     s_types = _table_col_types(legacy_conn, spec.secondary_legacy_table) if spec.secondary_legacy_table else {}
     if spec.special_check == "macro_i1":
+        _reject_bool_value_cols(val_cols, p_types)
         from_sql, eff_types = _build_macro_legacy_from(prim, p_types)
         return from_sql, [], eff_types, (), frozenset()
     if spec.special_check == "option_daily":
+        _reject_bool_value_cols(val_cols, p_types, s_types)
         from_sql, eff_types = _build_option_legacy_from(prim, p_types, sec, s_types, l_cols)
         return from_sql, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, (), frozenset()
     if spec.special_check == "index_futures" and "details_json" in p_types and "contract_id" not in p_types:
@@ -484,6 +499,7 @@ def _build_legacy_from(
     is_div = spec.special_check == "dividend_i1"
     req_check = {c.lower() for c in required_keys} - ({"lifecycle_stage"} if is_div else set())
     if sec is not None and s_types and req_check <= set(p_types) and req_check <= set(s_types):
+        _reject_bool_value_cols(val_cols, p_types, s_types)
         p_sql = _project_branch(prim, p_types, s_types, l_cols, val_cols, bool_cols, synth_dividend_stage=is_div)
         sec_where = _FUTURES_SOURCE_FILTER if (spec.special_check == "index_futures" and "source_table" in s_types) else ""
         s_sql = _project_branch(sec, s_types, p_types, l_cols, val_cols, bool_cols, synth_dividend_stage=is_div, where_clause=sec_where)
@@ -666,9 +682,16 @@ def _compare_numeric(st_raw: pd.Series, sl_raw: pd.Series, *, rtol: float, atol:
     else:
         a, b = st[both].to_numpy(dtype=np.float64), sl[both].to_numpy(dtype=np.float64)
         finite = np.isfinite(a) & np.isfinite(b)
-        within = np.where(finite, np.abs(a - b) <= (atol + rtol * np.abs(b)), a == b)
+        nonfinite = ~finite
+        finite_diffs = np.abs(a[finite] - b[finite])
+        finite_within = finite_diffs <= (atol + rtol * np.abs(b[finite]))
+        nonfinite_eq = a[nonfinite] == b[nonfinite]
         denom = n_any if strict_null else n_both
-        ratio, max_diff = float(np.sum(within) / denom), (float(np.max(np.abs(a[finite] - b[finite]))) if bool(finite.any()) else 0.0)
+        ratio = float((int(np.sum(finite_within)) + int(np.sum(nonfinite_eq))) / denom)
+        if bool(nonfinite.any()) and not bool(np.all(nonfinite_eq)):
+            max_diff = float("inf")
+        else:
+            max_diff = float(np.max(finite_diffs)) if len(finite_diffs) > 0 else 0.0
     return {"compared": denom, "within_tol_ratio": ratio, "max_abs_diff": max_diff}
 
 
@@ -723,6 +746,8 @@ _NUMERIC_MISSING_TOKENS = frozenset({"", "nan", "none", "null", "na", "n/a", "na
 
 
 def _clean_numeric_scalar(val: Any) -> Any:
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"Boolean value not allowed in numeric column: {val!r}")
     if isinstance(val, str):
         text = val.strip(_TRIM_WS)
         return None if text.lower() in _NUMERIC_MISSING_TOKENS else text
@@ -730,9 +755,11 @@ def _clean_numeric_scalar(val: Any) -> Any:
 
 
 def _parse_numeric_series(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_bool_dtype(series):
+        raise ValueError("Boolean dtype not allowed in numeric column")
     if len(series) == 0:
         return pd.Series([], index=series.index, dtype="float64")
-    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+    if pd.api.types.is_numeric_dtype(series):
         return series
     return pd.to_numeric(series.astype(object).map(_clean_numeric_scalar), errors="raise")
 
