@@ -1035,7 +1035,10 @@ def test_f1_1_1d_dynamic_pit_staging_zero_reread_and_parity(
 
         monkeypatch.setattr(local_mp_batch_mod.concurrent.futures, "ProcessPoolExecutor", _InlinePool)
 
-    inproc_state: dict[str, Any] = {"active_fid": None, "records": {}, "factors": [], "slots": {}, "live_grids": []}
+    inproc_state: dict[str, Any] = {
+        "active_fid": None, "records": {}, "factors": [], "slots": {},
+        "live_grids": [], "aux_released_in_stage": [], "shared_grid_mem": [],
+    }
     orig_fetch = bar_bridge._fetch_market_bars
     orig_stage = wmod.stage_factor_values_attempt
     orig_batch_mat = wmod.batch_materialize_bar_factors
@@ -1051,6 +1054,9 @@ def test_f1_1_1d_dynamic_pit_staging_zero_reread_and_parity(
         fid = str(kwargs.get("factor_id") or getattr(fac, "factor_name", ""))
         rec = inproc_state["records"].setdefault(fid, {"stage_fetch_calls": 0, "grid_alive_in_stage": False})
         rec["grid_alive_in_stage"] = getattr(fac, "market_bar_grid", None) is not None
+        inproc_state["aux_released_in_stage"].append(
+            getattr(fac, "last_raw_data", None) is None and getattr(fac, "market_bars", None) is None
+        )
         prev = inproc_state["active_fid"]
         inproc_state["active_fid"] = fid
         try:
@@ -1062,7 +1068,15 @@ def test_f1_1_1d_dynamic_pit_staging_zero_reread_and_parity(
         stage_cb = kwargs.pop("on_factor_materialized", None)
 
         def _observe(i: int, factor: Any, panel: Any) -> None:
-            inproc_state["live_grids"].append(sum(getattr(f, "market_bar_grid", None) is not None for f in factors))
+            live = [f for f in factors if getattr(f, "market_bar_grid", None) is not None]
+            inproc_state["live_grids"].append(len(live))
+            if len(live) >= 2:
+                inproc_state["shared_grid_mem"].append(
+                    bool(np.shares_memory(
+                        live[0].market_bar_grid["close"].to_numpy(copy=False),
+                        live[1].market_bar_grid["close"].to_numpy(copy=False),
+                    ))
+                )
             assert stage_cb is not None
             stage_cb(i, factor, panel)
 
@@ -1117,7 +1131,10 @@ def test_f1_1_1d_dynamic_pit_staging_zero_reread_and_parity(
     assert store.verify_store()["ok"] is True
     assert len(res.worker_reports) == max_workers
     assert len(inproc_state["factors"]) == 2
-    assert len(inproc_state["live_grids"]) == 2 and max(inproc_state["live_grids"]) <= 1
+    assert inproc_state["live_grids"] == ([2, 1] if max_workers == 1 else [1, 1])
+    assert inproc_state["aux_released_in_stage"] == [True, True]
+    if max_workers == 1:
+        assert inproc_state["shared_grid_mem"] == [True]
     for fid, _, _ in specs:
         rec = inproc_state["records"][fid]
         assert rec["grid_alive_in_stage"] is True
@@ -1306,7 +1323,24 @@ def test_f1_2_two_stage_5min_shared_fast_path_preserved_in_local_mp_batch(
 
     batch_stats_captured: list[dict[str, int]] = []
     live_grid_counts: list[int] = []
+    compact_parts_refs: dict[str, list[weakref.ReferenceType[pd.DataFrame]]] = {}
+    orig_process_chunk = bsbc._process_shared_two_stage_chunk
+    orig_stage_attempt = wmod.stage_factor_values_attempt
     orig_batch_mat = wmod.batch_materialize_bar_factors
+
+    def _track_compact_parts(ctx: Any, states: Any, *args: Any, **kwargs: Any) -> None:
+        orig_process_chunk(ctx, states, *args, **kwargs)
+        for st in states:
+            compact_parts_refs[st.member.factor.factor_name] = [weakref.ref(p) for p in st.compact_parts]
+
+    def _assert_sibling_parts_released_stage(factor: Any, *args: Any, **kwargs: Any) -> Any:
+        assert compact_parts_refs and all(
+            ref() is None
+            for name, refs in compact_parts_refs.items()
+            if name != factor.factor_name
+            for ref in refs
+        )
+        return orig_stage_attempt(factor, *args, **kwargs)
 
     def _spy_batch_mat(factors: Any, *args: Any, **kwargs: Any) -> Any:
         stage_cb = kwargs.pop("on_factor_materialized", None)
@@ -1321,6 +1355,8 @@ def test_f1_2_two_stage_5min_shared_fast_path_preserved_in_local_mp_batch(
         return res
 
     monkeypatch.setattr(bsbc, "_run_shared_two_stage_group", _spy_two_stage)
+    monkeypatch.setattr(bsbc, "_process_shared_two_stage_chunk", _track_compact_parts)
+    monkeypatch.setattr(wmod, "stage_factor_values_attempt", _assert_sibling_parts_released_stage)
     monkeypatch.setattr(wmod, "batch_materialize_bar_factors", _spy_batch_mat)
 
     shared_state: dict[str, Any] = {"slot": None, "reads": 0}
@@ -1357,7 +1393,8 @@ def test_f1_2_two_stage_5min_shared_fast_path_preserved_in_local_mp_batch(
     assert shared_group_calls == 1
     assert len(batch_stats_captured) == 1 and batch_stats_captured[0]["hits"] > 0
     assert shared_state["reads"] == solo_reads_first
-    assert len(live_grid_counts) == 2 and max(live_grid_counts) <= 1
+    assert len(compact_parts_refs) == 2 and all(len(refs) > 0 for refs in compact_parts_refs.values())
+    assert live_grid_counts == [0, 0] and max(live_grid_counts) <= 1
 
     keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
     got_df = store.read_factor_values().sort_values(keys).reset_index(drop=True)

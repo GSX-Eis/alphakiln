@@ -1712,6 +1712,36 @@ def test_nere3727_f1_4_on_factor_materialized_preserves_preexisting_and_releases
         assert pre_existing.market_bar_grid is original_grid
 
 
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_stage_waits_for_successful_chunk_exit(monkeypatch: pytest.MonkeyPatch, fail_second: bool) -> None:
+    """R2 P1-6 (NERE-3727): on_factor_materialized runs only after BatchSharedBarContext exits cleanly in chunk order."""
+    from types import SimpleNamespace
+    from utils.factor_core import batch_shared_bar_context as batch
+
+    factors = [SimpleNamespace(factor_name=name) for name in ("a", "b")]
+    monkeypatch.setattr(batch, "_batch_group_key", lambda *_: ("same-chunk",))
+    observed: list[tuple[int, Any, bool]] = []
+
+    def materialize(factor: Any) -> str:
+        if fail_second and factor is factors[1]:
+            raise RuntimeError("materialization failed")
+        factor.market_bar_grid = object()
+        return factor.factor_name
+
+    def stage(idx: int, factor: Any, panel: Any) -> None:
+        observed.append((idx, batch.get_active_batch_shared_bar_context(), factor.market_bar_grid is not None))
+
+    options = dict(materialize_fn=materialize, on_factor_materialized=stage)
+    if fail_second:
+        with pytest.raises(RuntimeError, match="materialization failed"):
+            batch.batch_materialize_bar_factors(factors, **options)
+        assert observed == []
+    else:
+        batch.batch_materialize_bar_factors(factors, **options)
+        assert observed == [(0, None, True), (1, None, True)]
+    assert all(getattr(f, "market_bar_grid", None) is None for f in factors)
+
+
 # ---------------------------------------------------------------------------
 # NERE-3566: BatchSharedBarContext 5min->1d two-stage chunk-outer sharing
 # ---------------------------------------------------------------------------
