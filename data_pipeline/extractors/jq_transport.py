@@ -20,9 +20,18 @@ _EVALUABLE_RULE_TYPES = frozenset({"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", 
 
 
 class TransportError(RuntimeError):
-    def __init__(self, message: str, *, http_status: int | None = None, output: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        output: str = "",
+        cleanup_ok: bool = True,
+        cleanup_error: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.http_status, self.output = http_status, output
+        self.cleanup_ok, self.cleanup_error = cleanup_ok, cleanup_error
 
 @dataclass(frozen=True)
 class RemoteRunResult:
@@ -30,6 +39,8 @@ class RemoteRunResult:
     http_status: int | None = None
     output: str = ""
     error: str | None = None
+    cleanup_ok: bool = True
+    cleanup_error: str | None = None
 
 @dataclass(frozen=True)
 class EgressCheckResult:
@@ -219,8 +230,22 @@ class SubprocessJqTransport:
         proc, payload = self._call("run", *extra, check=False)
         stderr_txt = (proc.stderr or "").strip()
         output = "\n".join(p for p in (str(payload.get("output") or proc.stdout or "").strip(), stderr_txt) if p)
-        ok = proc.returncode == 0 and payload.get("ok", True) is not False
-        return RemoteRunResult(ok=ok, http_status=payload.get("http_status"), output=output, error=None if ok else str(payload.get("error") or stderr_txt or f"rc={proc.returncode}").strip())
+        cleanup_error = str(payload.get("cleanup_error") or "").strip() or None
+        cleanup_ok = (
+            payload.get("cleanup_ok") is not False
+            and payload.get("kernel_cleaned") is not False
+            and payload.get("notebook_cleaned") is not False
+            and cleanup_error is None
+        )
+        ok = proc.returncode == 0 and payload.get("ok", True) is not False and cleanup_ok
+        return RemoteRunResult(
+            ok=ok,
+            http_status=payload.get("http_status"),
+            output=output,
+            error=None if ok else str(payload.get("error") or cleanup_error or stderr_txt or f"rc={proc.returncode}").strip(),
+            cleanup_ok=cleanup_ok,
+            cleanup_error=cleanup_error,
+        )
 
     def download_file(self, remote_name: str, dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)

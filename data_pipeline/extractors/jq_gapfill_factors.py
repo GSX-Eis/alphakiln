@@ -189,6 +189,7 @@ def plan_factor_data_chunks(
     active_stocks_by_month: Union[Mapping[str, Sequence[str]], Callable[[str, date, date], Sequence[str]], Sequence[str]],
     *, stock_batch_size: int = DEFAULT_STOCK_BATCH_SIZE, max_cells: int = PRODUCTION_MAX_CELLS,
     factors: Sequence[str] = JQ_FACTOR_COLUMNS_56, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION,
+    stock_listing_bounds: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> Tuple[Any, ...]:
     """Plan monthly x stock-batch chunks bounded by ``<= 193,200`` frozen production cells (hard cap ``200,000``)."""
     if isinstance(active_stocks_by_month, (str, bytes)):
@@ -198,6 +199,7 @@ def plan_factor_data_chunks(
     max_cells = _require_pos_int(max_cells, "max_cells", upper=HARD_MAX_CELLS)
     if max_cells < len(factor_tuple):
         raise ValueError(f"max_cells ({max_cells}) must be >= {len(factor_tuple)}")
+    parsed_bounds = _normalize_listing_bounds(stock_listing_bounds) if stock_listing_bounds is not None else None
     by_month: Dict[str, List[date]] = {}
     for d in days:
         by_month.setdefault(f"{d.year:04d}-{d.month:02d}", []).append(d)
@@ -228,13 +230,22 @@ def plan_factor_data_chunks(
             eff_batch = min(stock_batch_size, max_cells // (span_days * len(factor_tuple)))
             for b_idx, s_start in enumerate(range(0, len(uniq_stocks), eff_batch)):
                 cid = f"{ym}_b{b_idx:03d}" if len(day_windows) == 1 else f"{ym}_d{d_idx:02d}_b{b_idx:03d}"
-                cfg = {
+                batch_stocks = uniq_stocks[s_start : s_start + eff_batch]
+                cfg: Dict[str, Any] = {
                     "chunk_id": cid, "dataset": FACTOR_DATA_DATASET, "start_date": sub_days[0].isoformat(),
                     "end_date": sub_days[-1].isoformat(), "trade_days": [d.isoformat() for d in sub_days],
-                    "stocks": uniq_stocks[s_start : s_start + eff_batch], "factors": list(factor_tuple),
+                    "stocks": batch_stocks, "factors": list(factor_tuple),
                     "max_cells": max_cells, "min_stock_batch": MIN_STOCK_BATCH_SIZE, "min_trade_days": MIN_TRADE_DAYS,
                     "source": source, "data_version": data_version,
                 }
+                if parsed_bounds is not None:
+                    missing = [s for s in batch_stocks if s not in parsed_bounds]
+                    if missing:
+                        raise ValueError(f"Missing stock_listing_bounds for planned stocks: {missing[:5]!r}")
+                    cfg["stock_listing_bounds"] = {
+                        s: [parsed_bounds[s][0].isoformat(), parsed_bounds[s][1].isoformat() if parsed_bounds[s][1] is not None else None]
+                        for s in batch_stocks
+                    }
                 chunks.append(ChunkSpec(chunk_id=cid, config=cfg, expected_columns=FACTOR_DATA_ALL_COLUMNS) if ChunkSpec is not None else cfg)
     return tuple(chunks)
 
@@ -464,14 +475,26 @@ def run_remote_extraction(
     factors = _validate_factors_56(cfg["factors"] if "factors" in cfg and cfg["factors"] is not None else JQ_FACTOR_COLUMNS_56)
     trade_days = cfg["trade_days"] if "trade_days" in cfg and cfg["trade_days"] is not None else (trade_days_fn or def_days)(str(cfg["start_date"]), str(cfg["end_date"]))
     stock_bounds: Optional[Mapping[str, Sequence[Any]]] = cfg.get("stock_listing_bounds")
+    skip_listing_bounds = bool(cfg.get("skip_listing_bounds", False))
     if "stocks" in cfg and cfg["stocks"] is not None:
-        stocks = cfg["stocks"]
+        stocks = list(_normalize_stocks(cfg["stocks"]))
     elif active_stocks_fn is not None:
-        stocks = active_stocks_fn(str(cfg["start_date"]), str(cfg["end_date"]))
+        stocks = list(_normalize_stocks(active_stocks_fn(str(cfg["start_date"]), str(cfg["end_date"]))))
     else:
         stocks, auto_bounds = def_stocks_bounds(str(cfg["start_date"]), str(cfg["end_date"]))
-        if stock_bounds is None:
+        if stock_bounds is None and not skip_listing_bounds:
             stock_bounds = auto_bounds
+    if stock_bounds is None and not skip_listing_bounds:
+        try:
+            _resolve_jq_attr("get_all_securities")
+            has_sec_api = True
+        except (ImportError, AttributeError):
+            has_sec_api = False
+        if has_sec_api:
+            norm_days = _normalize_trade_days(trade_days)
+            bounds_start = str(cfg.get("start_date") or norm_days[0].isoformat())
+            bounds_end = str(cfg.get("end_date") or norm_days[-1].isoformat())
+            _, stock_bounds = def_stocks_bounds(bounds_start, bounds_end)
     effective_max_cells = min(
         _require_pos_int(cfg.get("max_cells", PRODUCTION_MAX_CELLS), "max_cells", upper=HARD_MAX_CELLS),
         PRODUCTION_MAX_CELLS,

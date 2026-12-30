@@ -532,3 +532,137 @@ def test_jqdata_namespace_missing_attr_fails_closed_tier4(
     with pytest.raises(AttributeError, match="get_price"):
         live.get_price(["IF2406.CCFX"], start_date="2024-06-01", end_date="2024-06-03", frequency="daily", fields=["close"])
 
+
+# ---------------------------------------------------------------------------
+# NERE-3756 CB6: Index futures contract lifetime & OHLC-NULL placeholder guard
+# ---------------------------------------------------------------------------
+def test_nere3756_cb6_index_futures_filters_outside_lifetime_and_ohlc_null_placeholders() -> None:
+    """NERE-3756 CB6: drop pre-list/post-expire/out-of-window/all-OHLC-NULL rows while keeping valid volume=0 rows."""
+    code = "IF2001.CCFX"
+    meta = pd.DataFrame([{"code": code, "start_date": "2020-01-06", "end_date": "2020-01-17"}])
+    prices = pd.DataFrame([
+        # Pre-listing placeholder (OHLC=NaN, volume=0.0) -> dropped.
+        {"code": code, "time": "2020-01-03", "open": None, "high": None, "low": None, "close": None, "volume": 0.0, "money": 0.0, "open_interest": 0.0},
+        # In-lifetime all-OHLC-NULL placeholder (volume=0.0) -> dropped.
+        {"code": code, "time": "2020-01-06", "open": float("nan"), "high": float("nan"), "low": float("nan"), "close": float("nan"), "volume": 0.0, "money": 0.0, "open_interest": 0.0},
+        # In-lifetime valid price with zero volume -> kept.
+        {"code": code, "time": "2020-01-07", "open": 4100.0, "high": 4105.0, "low": 4095.0, "close": 4102.0, "volume": 0.0, "money": 0.0, "open_interest": 120.0},
+        # In-lifetime expire_date boundary -> kept.
+        {"code": code, "time": "2020-01-17", "open": 4150.0, "high": 4160.0, "low": 4140.0, "close": 4155.0, "volume": 10.0, "money": 1.2e7, "open_interest": 0.0},
+        # Post-expiry row even with non-null OHLC -> dropped.
+        {"code": code, "time": "2020-01-20", "open": 4155.0, "high": 4155.0, "low": 4155.0, "close": 4155.0, "volume": 0.0, "money": 0.0, "open_interest": 0.0},
+    ])
+    backend = FakeTier4Backend(futures_securities=meta, futures_prices=prices)
+    table, meta_out = t4.extract_chunk(
+        {"dataset": "alt.derivatives_index_futures_1d", "start_date": "2020-01-01", "end_date": "2020-01-31", "product_root": "IF"},
+        backend=backend,
+    )
+    rows = table.to_pylist()
+    assert meta_out["rows"] == 2
+    assert [r["trade_date"] for r in rows] == [date(2020, 1, 7), date(2020, 1, 17)]
+    assert rows[0]["volume"] == pytest.approx(0.0) and rows[0]["close"] == pytest.approx(4102.0)
+
+    # Also enforce query [start_date, end_date] clamp when upstream returns in-lifetime dates outside the chunk window.
+    clamped, _ = t4.extract_chunk(
+        {"dataset": "alt.derivatives_index_futures_1d", "start_date": "2020-01-07", "end_date": "2020-01-10", "product_root": "IF"},
+        backend=backend,
+    )
+    assert clamped["trade_date"].to_pylist() == [date(2020, 1, 7)]
+
+
+# ---------------------------------------------------------------------------
+# NERE-3756 CB10: Fail-closed no-overwrite guard across all 6 Tier 1-4 extractors
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("extractor_name", ["tier1", "tier2", "tier3_corp", "tier3_holders", "tier4", "tier4_macro"])
+@pytest.mark.parametrize("existing_kind", ["parquet_only", "result_only", "dangling_symlink"])
+def test_nere3756_cb10_all_six_extractors_fail_closed_on_existing_targets(
+    tmp_path: Path, extractor_name: str, existing_kind: str
+) -> None:
+    """NERE-3756 CB10: all 6 Tier 1-4 extractors fail closed with FileExistsError and preserve existing artifacts byte-for-byte."""
+    from data_pipeline.extractors import (
+        jq_gapfill_tier1 as t1,
+        jq_gapfill_tier2 as t2,
+        jq_gapfill_tier3_corp as t3a,
+        jq_gapfill_tier3_holders as t3b,
+        jq_gapfill_tier4_macro as t4m,
+    )
+
+    work = tmp_path / f"{extractor_name}_{existing_kind}"
+    work.mkdir()
+    pq_path = work / "chunk.parquet"
+    res_path = work / "chunk.result.json"
+    orig_pq = b"PREEXISTING_PARQUET_SENTINEL"
+    orig_res = b'{"preexisting":true}\n'
+    if existing_kind == "parquet_only":
+        pq_path.write_bytes(orig_pq)
+    elif existing_kind == "result_only":
+        res_path.write_bytes(orig_res)
+    else:
+        pq_path.symlink_to(work / "missing_target.parquet")
+
+    called = {"n": 0}
+
+    def _poison(*_a: Any, **_kw: Any) -> Any:
+        called["n"] += 1
+        raise AssertionError("Extractor must fail closed before calling upstream API")
+
+    class _PoisonApi:
+        def __getattr__(self, _name: str) -> Any:
+            return _poison
+
+    cfg_path = work / "chunk.config.json"
+    if extractor_name == "tier1":
+        cfg_path.write_text(json.dumps({"dataset": "ref_security_master", "chunk_id": "chunk"}), encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            t1.run_remote_chunk(cfg_path, jq_api=_PoisonApi())
+    elif extractor_name == "tier2":
+        cfg_path.write_text(json.dumps({"dataset": t2.BILLBOARD_DATASET, "chunk_id": "chunk", "start_date": "2024-01-02", "end_date": "2024-01-02"}), encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            t2.run_remote_chunk(cfg_path, jq_api=_PoisonApi())
+    elif extractor_name == "tier3_corp":
+        cfg_path.write_text(json.dumps({"dataset": "corp.corporate_capital_change_events", "chunk_id": "chunk", "start_date": "2024-01-01", "end_date": "2024-12-31"}), encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            t3a.extract_chunk_to_files(cfg_path, query_page=_poison)
+    elif extractor_name == "tier3_holders":
+        cfg_path.write_text(json.dumps({"dataset": "corp.shareholder_count_events", "chunk_id": "chunk", "start_date": "2024-01-01", "end_date": "2024-12-31"}), encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            t3b.run_remote_extraction(cfg_path, fetch_page=_poison)
+    elif extractor_name == "tier4":
+        cfg_path.write_text(json.dumps({"dataset": "alt.event_employee_info", "chunk_id": "chunk", "start_date": "2024-01-01", "end_date": "2024-12-31"}), encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            t4.run_remote_chunk(cfg_path, backend=_PoisonApi())  # type: ignore[arg-type]
+    else:
+        cfg_path.write_text(json.dumps({"dataset": t4m.MACRO_DATASET, "chunk_id": "chunk", "source_table": "macro.MAC_LEND_RATE", "start_date": "2024-01-01", "end_date": "2024-12-31"}), encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            t4m.run_remote_chunk(cfg_path, backend=_PoisonApi())  # type: ignore[arg-type]
+
+    assert called["n"] == 0
+    if existing_kind == "parquet_only":
+        assert pq_path.read_bytes() == orig_pq and not res_path.exists()
+    elif existing_kind == "result_only":
+        assert res_path.read_bytes() == orig_res and not pq_path.exists()
+    else:
+        assert pq_path.is_symlink() and not res_path.exists()
+
+
+def test_nere3756_cb10_mid_run_appearing_target_fails_closed_without_stray_artifacts(tmp_path: Path) -> None:
+    """NERE-3756 CB10: if target file appears mid-extraction (TOCTOU), commit fails closed and leaves zero partial artifacts."""
+    cfg_path = tmp_path / "toctou.config.json"
+    cfg_path.write_text(
+        json.dumps({"dataset": "alt.event_employee_info", "chunk_id": "toctou", "start_date": "2024-01-01", "end_date": "2024-12-31"}),
+        encoding="utf-8",
+    )
+    pq_path, res_path = tmp_path / "toctou.parquet", tmp_path / "toctou.result.json"
+
+    class _RaceBackend(FakeTier4Backend):
+        def query_orm(self, namespace: str, table_name: str, **kwargs: Any) -> pd.DataFrame:
+            res_path.write_bytes(b'{"raced":true}\n')
+            return super().query_orm(namespace, table_name, **kwargs)
+
+    backend = _RaceBackend(orm_tables={("finance", "STK_EMPLOYEE_INFO"): pd.DataFrame([{"id": 1, "code": "000001.XSHE", "pub_date": "2024-04-20", "employee": 10.0}])})
+    with pytest.raises(FileExistsError):
+        t4.run_remote_chunk(cfg_path, backend=backend)
+    assert res_path.read_bytes() == b'{"raced":true}\n'
+    assert not pq_path.exists()
+    assert not list(tmp_path.glob("*.tmp*"))
+

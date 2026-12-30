@@ -23,6 +23,16 @@ from data_pipeline.extractors.jq_transport import (
 )
 
 RATE_LIMIT_KEYWORDS: tuple[str, ...] = ("rate limit", "ratelimit", "too many requests", "quota", "频繁", "上限", "限流", "超限")
+_CLEANUP_FAILURE_TOKENS: tuple[str, ...] = (
+    "kernel_still_alive",
+    "kernel_shutdown",
+    "kernel_delete_failed",
+    "kernel_inventory_failed",
+    "invalid_kernel_inventory",
+    "session_inventory_failed",
+    "invalid_session_inventory",
+    "notebook_cleanup",
+)
 _HTTP_429_RE = re.compile(
     r"(?:\b(?:http(?:/\d(?:\.\d)?)?(?:[_\s]?status)?|status(?:[_\s]?code)?)[\"']?\s*[:=\s]\s*429\b"
     r"|\b429\s+(?:too many requests|client error)\b"
@@ -109,6 +119,15 @@ def _sha256_file(path: Path) -> str:
 def is_rate_limited(http_status: int | None, output: str | None, error: str | None = None) -> bool:
     combined = f"{output or ''}\n{error or ''}"
     return http_status == 429 or bool(_HTTP_429_RE.search(combined)) or any(k in combined.lower() for k in RATE_LIMIT_KEYWORDS)
+
+
+def _cleanup_failure_reason(cleanup_ok: bool, cleanup_error: str | None, error: str | None = None) -> str | None:
+    detail = f"{cleanup_error or ''}\n{error or ''}".lower()
+    if "kernel_still_alive" in detail:
+        return "kernel_still_alive"
+    if not cleanup_ok or bool((cleanup_error or "").strip()) or any(tok in detail for tok in _CLEANUP_FAILURE_TOKENS):
+        return "kernel_cleanup_failed"
+    return None
 
 def verify_local_chunk(parquet_path: Path, result_path: Path, chunk: ChunkSpec, *, default_expected_columns: tuple[str, ...] = ()) -> tuple[dict[str, Any], int]:
     """Validate local Parquet and ``.result.json`` integrity before atomic commit or remote delete."""
@@ -354,8 +373,14 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
                     if not resuming_remote:
                         transport.upload_bytes(cfg_remote, chunk.canonical_config_bytes())
                         run_res = transport.run_extractor(config.remote_extractor, cfg_remote, notebook_name=config.rolling_notebook)
-                        if not run_res.ok or run_res.http_status == 429:
-                            raise TransportError(run_res.error or run_res.output or "remote extractor failed", http_status=run_res.http_status, output=run_res.output)
+                        if not run_res.ok or run_res.http_status == 429 or not run_res.cleanup_ok or run_res.cleanup_error:
+                            raise TransportError(
+                                run_res.error or run_res.cleanup_error or run_res.output or "remote extractor failed",
+                                http_status=run_res.http_status,
+                                output=run_res.output,
+                                cleanup_ok=run_res.cleanup_ok,
+                                cleanup_error=run_res.cleanup_error,
+                            )
                     transport.download_file(pq_remote, staged_pq)
                     transport.download_file(res_remote, staged_res)
                     sidecar, row_count = verify_local_chunk(staged_pq, staged_res, chunk, default_expected_columns=config.expected_columns)
@@ -367,6 +392,26 @@ def run_window(config: WindowConfig, transport: RemoteTransport, *, dry_run: boo
                     return _abort("chunk_failed", f"validation_failed:{exc}", c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="validation_failed", error=str(exc), api_calls=api_calls, api_raw_rows=api_raw_rows)
                 except _OP_ERRORS as exc:
                     http_status, output_txt = (exc.http_status, exc.output) if isinstance(exc, TransportError) else (None, "")
+                    cleanup_ok = exc.cleanup_ok if isinstance(exc, TransportError) else True
+                    cleanup_error = exc.cleanup_error if isinstance(exc, TransportError) else None
+                    cleanup_reason = _cleanup_failure_reason(cleanup_ok, cleanup_error, str(exc))
+                    if cleanup_reason is not None:
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+                        return _abort(
+                            "chunk_failed",
+                            cleanup_reason,
+                            c_start,
+                            c_t0,
+                            chunk_id=chunk.chunk_id,
+                            attempt=attempt,
+                            status=cleanup_reason,
+                            http_status=http_status,
+                            error=str(exc),
+                            cleanup_ok=False,
+                            cleanup_error=cleanup_error or str(exc),
+                            api_calls="unknown",
+                            api_raw_rows="unknown",
+                        )
                     if is_rate_limited(http_status, output_txt, str(exc)):
                         shutil.rmtree(staging_dir, ignore_errors=True)
                         return _abort("chunk_failed", "rate_limited", c_start, c_t0, chunk_id=chunk.chunk_id, attempt=attempt, status="rate_limited", http_status=http_status, error=str(exc), api_calls="unknown", api_raw_rows="unknown")

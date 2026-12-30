@@ -662,3 +662,79 @@ def test_nere3676_c3_same_millisecond_consecutive_gets_produce_distinct_urls() -
     c1, _ = _exec_js_snippets_in_node([list_js], fixed_now=1700000000000)
     c2, _ = _exec_js_snippets_in_node([list_js], fixed_now=1700000000000)
     assert c1[0]["url"] != c2[0]["url"]
+
+
+# ---- NERE-3756 CB4: End-to-end bridge -> SubprocessJqTransport -> orchestrator kernel_still_alive ----
+
+
+def test_nere3756_cb4_kernel_still_alive_propagates_to_orchestrator_without_resume_mask(tmp_path: Path) -> None:
+    """NERE-3756 CB4: bridge kernel_still_alive sets cleanup_ok=False and halts run_window even with valid remote pair."""
+    import hashlib
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    c1, c2 = ChunkSpec("c1", {"window": "c1"}), ChunkSpec("c2", {"window": "c2"})
+    table = pa.table({"instrument_id": ["000001.XSHE"], "trade_date": ["2024-01-02"]})
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)
+    pq_bytes = sink.getvalue().to_pybytes()
+    res_bytes = json.dumps({
+        "chunk_id": "c1",
+        "config_sha256": c1.config_sha256(),
+        "sha256": hashlib.sha256(pq_bytes).hexdigest(),
+        "rows": 1,
+        "api_calls": 1,
+        "api_raw_rows": 1,
+    }).encode("utf-8")
+
+    class _WriteThenRefuseShutdownBrowser(FakeAgentBrowser):
+        def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(cmd) >= 2 and "new win.WebSocket(" in cmd[-1]:
+                self.remote_files["t_c1.parquet"] = pq_bytes
+                self.remote_files["t_c1.result.json"] = res_bytes
+            return super().__call__(cmd, **kwargs)
+
+    fake = _WriteThenRefuseShutdownBrowser(
+        remote_files={"t_ext.py": b"print('ok')"},
+        kernel_refuses_shutdown=True,
+    )
+    run_payloads: list[dict[str, Any]] = []
+
+    def _inprocess_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        argv = cmd[2:]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = bridge.main(argv, command_runner=fake, sleep_fn=lambda _: None)
+        out = buf.getvalue()
+        if "--op" in argv and argv[argv.index("--op") + 1] == "run":
+            run_payloads.append(json.loads(out.strip()))
+        return subprocess.CompletedProcess(cmd, rc, out, "")
+
+    transport = SubprocessJqTransport(
+        runner_script=Path(bridge.__file__),
+        session="tmpalign",
+        command_runner=_inprocess_runner,
+    )
+    cfg = WindowConfig(
+        dataset="demo_ds",
+        task_prefix="t_",
+        remote_extractor="t_ext.py",
+        work_dir=tmp_path,
+        chunks=(c1, c2),
+        max_consecutive_failures=3,
+    )
+    res = run_window(cfg, transport)
+
+    assert len(run_payloads) == 1
+    assert run_payloads[0]["ok"] is False
+    assert run_payloads[0]["cleanup_ok"] is False
+    assert run_payloads[0]["kernel_cleaned"] is False
+    assert run_payloads[0]["cleanup_error"] == "kernel_still_alive"
+    assert res.ok is False
+    assert res.stop_reason == "kernel_still_alive"
+    assert res.completed_chunks == []
+    assert res.failed_chunks == ["c1"]
+    assert "t_c2.config.json" not in fake.remote_files
+    audit_lines = [json.loads(ln) for ln in cfg.resolved_audit_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(ev["event"] == "chunk_failed" and ev["status"] == "kernel_still_alive" for ev in audit_lines)
+    assert audit_lines[-1]["event"] == "window_aborted" and audit_lines[-1]["stop_reason"] == "kernel_still_alive"

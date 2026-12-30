@@ -388,27 +388,53 @@ def extract_industry_membership(
     return pd.concat(frames, ignore_index=True).sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(drop=True), api_calls, api_raw_rows
 
 
+def _assert_targets_absent(*paths: Path) -> None:
+    """Fail closed if any target output artifact already exists (never overwrite pre-existing files)."""
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Refusing to overwrite existing output artifact: {path}")
+
+
 def _write_chunk_artifacts(
     dataset: str, df: pd.DataFrame, *, chunk_id: str, config_sha256: str, parquet_path: Path,
     result_path: Path, api_calls: int, api_raw_rows: int, quarantined_rows: int = 0,
 ) -> Dict[str, Any]:
     if df.empty:
         raise ValueError(f"Refusing to emit empty chunk {chunk_id!r} for {dataset!r}")
+    _assert_targets_absent(parquet_path, result_path)
     table = pa.Table.from_arrays(
         [pa.array(df[col].tolist(), type=_PA_TYPES[typ], from_pandas=True) for col, typ in _SCHEMA_SPEC[dataset]],
         schema=_ARROW_SCHEMAS[dataset],
     )
-    parquet_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, str(parquet_path))
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)
+    pq_bytes = sink.getvalue().to_pybytes()
     row_count = int(table.num_rows)
     sidecar: Dict[str, Any] = {
         "dataset": dataset, "chunk_id": chunk_id, "config_sha256": config_sha256,
-        "sha256": hashlib.sha256(parquet_path.read_bytes()).hexdigest(), "rows": row_count,
+        "sha256": hashlib.sha256(pq_bytes).hexdigest(), "rows": row_count,
         "row_count": row_count, "api_calls": int(api_calls), "api_raw_rows": int(api_raw_rows),
         "quarantined_rows": int(quarantined_rows),
     }
-    result_path.write_text(json.dumps(sidecar, sort_keys=True, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return sidecar
+    sidecar_text = json.dumps(sidecar, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+    parquet_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    created: List[Path] = []
+    committed = False
+    try:
+        with parquet_path.open("xb") as pq_handle:
+            created.append(parquet_path)
+            pq_handle.write(pq_bytes)
+        with result_path.open("x", encoding="utf-8") as res_handle:
+            created.append(result_path)
+            res_handle.write(sidecar_text)
+        committed = True
+        return sidecar
+    finally:
+        if not committed:
+            for partial in reversed(created):
+                if partial.exists():
+                    partial.unlink()
 
 
 class _JqApiProxy:
@@ -447,6 +473,8 @@ def run_remote_chunk(config_path: Union[str, Path], *, jq_api: Any = None, outpu
     stem = cfg_path.name[:-len(".config.json")] if cfg_path.name.endswith(".config.json") else cfg_path.stem
     chunk_id = str(cfg.get("chunk_id") or stem).strip()
     out_dir = Path(output_dir) if output_dir is not None else cfg_path.parent
+    pq_path, res_path = out_dir / f"{stem}.parquet", out_dir / f"{stem}.result.json"
+    _assert_targets_absent(pq_path, res_path)
     source, data_version = str(cfg.get("source") or DEFAULT_SOURCE), str(cfg.get("data_version") or DEFAULT_DATA_VERSION)
     api: Any = _load_live_jq_api() if jq_api is None else jq_api
 
@@ -482,7 +510,7 @@ def run_remote_chunk(config_path: Union[str, Path], *, jq_api: Any = None, outpu
         api_calls = 2 + calls
     return _write_chunk_artifacts(
         dataset, df, chunk_id=chunk_id, config_sha256=config_sha256,
-        parquet_path=out_dir / f"{stem}.parquet", result_path=out_dir / f"{stem}.result.json",
+        parquet_path=pq_path, result_path=res_path,
         api_calls=api_calls, api_raw_rows=api_raw_rows, quarantined_rows=0,
     )
 

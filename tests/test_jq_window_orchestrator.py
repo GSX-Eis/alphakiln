@@ -1239,3 +1239,62 @@ def test_nere3680_c5_true_rate_limit_signals_still_stop_with_zero_retries(
     assert res.stop_reason == "rate_limited"
     assert transport.run_calls == 1
     assert transport.ops_for_chunk("c2") == []
+
+
+# ---- NERE-3756 CB4: Kernel cleanup failure fail-closed (never masked by resume recovery) ----
+
+
+@pytest.mark.parametrize(
+    ("case_id", "run_result_kwargs", "expected_stop"),
+    [
+        (
+            "cleanup_ok_false_kernel_still_alive",
+            {"ok": False, "http_status": 200, "output": "done", "error": "kernel_still_alive", "cleanup_ok": False, "cleanup_error": "kernel_still_alive"},
+            "kernel_still_alive",
+        ),
+        (
+            "legacy_error_kernel_still_alive",
+            {"ok": False, "http_status": 200, "output": "done", "error": "kernel_still_alive"},
+            "kernel_still_alive",
+        ),
+        (
+            "ok_true_with_cleanup_ok_false",
+            {"ok": True, "http_status": 200, "output": "done", "error": None, "cleanup_ok": False, "cleanup_error": "kernel_delete_failed:503"},
+            "kernel_cleanup_failed",
+        ),
+    ],
+)
+def test_nere3756_cb4_cleanup_failure_is_terminal_and_never_masked_by_resume(
+    tmp_path: Path, case_id: str, run_result_kwargs: dict[str, Any], expected_stop: str
+) -> None:
+    """NERE-3756 CB4: valid remote artifacts plus cleanup failure must abort immediately without resume recovery."""
+    cfg = _make_config(tmp_path / case_id, ("c1", "c2"), max_consecutive_failures=3)
+    run_result = RemoteRunResult(**run_result_kwargs)
+
+    def _write_then_cleanup_fail(tr: FakeRemoteTransport, _ext: str, remote_cfg: str, count: int) -> RemoteRunResult:
+        cid = remote_cfg.removeprefix(cfg.task_prefix).removesuffix(".config.json")
+        chunk = next(c for c in cfg.chunks if c.chunk_id == cid)
+        pq_b, res_b = _valid_chunk_artifacts(chunk)
+        tr.files[f"{cfg.task_prefix}{cid}.parquet"] = pq_b
+        tr.files[f"{cfg.task_prefix}{cid}.result.json"] = res_b
+        if count == 1:
+            return run_result
+        return RemoteRunResult(ok=True, http_status=200)
+
+    tr = FakeRemoteTransport(run_hook=_write_then_cleanup_fail)
+    res = run_window(cfg, tr)
+
+    assert res.ok is False
+    assert res.stop_reason == expected_stop
+    assert tr.run_calls == 1
+    assert res.completed_chunks == []
+    assert res.failed_chunks == ["c1"]
+    assert tr.ops_for_chunk("c2") == []
+    assert tr.delete_calls == 0
+    events = _read_audit(cfg.resolved_audit_log)
+    assert not any(e["event"] == "chunk_resume_recovered" for e in events)
+    fail_ev = next(e for e in events if e["event"] == "chunk_failed" and e["chunk_id"] == "c1")
+    assert fail_ev["status"] == expected_stop
+    assert fail_ev["cleanup_ok"] is False
+    assert events[-1]["event"] == "window_aborted"
+    assert events[-1]["stop_reason"] == expected_stop

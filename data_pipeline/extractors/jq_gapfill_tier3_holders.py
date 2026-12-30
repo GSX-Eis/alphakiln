@@ -474,20 +474,28 @@ def extract_chunk_rows(
     return _rows_to_table(out_rows, meta, _build_schema(meta)), stats
 
 
-def _publish_file(src: Path, dst: Path) -> None:
+def _assert_targets_absent(*paths: Path) -> None:
+    """Fail closed if any target output artifact already exists (never overwrite pre-existing files)."""
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Refusing to overwrite existing output artifact: {path}")
+
+
+def _publish_file_exclusive(src: Path, dst: Path, created: List[Path]) -> None:
+    _assert_targets_absent(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.replace(str(src), str(dst))
+        os.link(str(src), str(dst))
+        created.append(dst)
+        return
     except OSError as exc:
-        if exc.errno != errno.EXDEV:
+        if exc.errno == errno.EEXIST:
+            raise FileExistsError(f"Refusing to overwrite existing output artifact: {dst}") from exc
+        if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, getattr(errno, "ENOTSUP", -1), getattr(errno, "EOPNOTSUPP", -1)):
             raise
-        local_tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
-        try:
-            shutil.copy2(str(src), str(local_tmp))
-            os.replace(str(local_tmp), str(dst))
-        finally:
-            if local_tmp.exists():
-                local_tmp.unlink()
+    with src.open("rb") as src_h, dst.open("xb") as dst_h:
+        created.append(dst)
+        shutil.copyfileobj(src_h, dst_h, length=1024 * 1024)
 
 
 def run_remote_extraction(
@@ -495,7 +503,7 @@ def run_remote_extraction(
     result_path: Optional[Union[Path, str]] = None, fetch_page: Optional[FetchPageFn] = None,
     fetch_null_pit_page: Optional[FetchNullPitPageFn] = None,
 ) -> Dict[str, Any]:
-    """Self-contained remote chunk extraction entrypoint streaming pages to Parquet and .result.json."""
+    """Self-contained remote chunk extraction entrypoint streaming pages to Parquet and .result.json fail-closed."""
     cfg_path = Path(config_path)
     config = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
@@ -505,9 +513,12 @@ def run_remote_extraction(
     stem = cfg_path.name[:-len(".config.json")] if cfg_path.name.endswith(".config.json") else cfg_path.stem
     pq_path = Path(parquet_path) if parquet_path is not None else cfg_path.with_name(f"{stem}.parquet")
     res_path = Path(result_path) if result_path is not None else cfg_path.with_name(f"{stem}.result.json")
+    _assert_targets_absent(pq_path, res_path)
     stage_dir = Path(tempfile.mkdtemp(prefix="ak_t3_stage_"))
     stage_pq = stage_dir / f"{stem}.parquet"
     stage_res = stage_dir / f"{stem}.result.json"
+    created: List[Path] = []
+    committed = False
     try:
         writer = pq.ParquetWriter(str(stage_pq), schema)
         wrote_any = False
@@ -535,10 +546,16 @@ def run_remote_extraction(
             "start_date": str(config["start_date"]), "end_date": str(config["end_date"]),
         }
         stage_res.write_text(json.dumps(sidecar, sort_keys=True, ensure_ascii=False), encoding="utf-8")
-        _publish_file(stage_pq, pq_path)
-        _publish_file(stage_res, res_path)
+        _assert_targets_absent(pq_path, res_path)
+        _publish_file_exclusive(stage_pq, pq_path, created)
+        _publish_file_exclusive(stage_res, res_path, created)
+        committed = True
         return sidecar
     finally:
+        if not committed:
+            for partial in reversed(created):
+                if partial.exists():
+                    partial.unlink()
         shutil.rmtree(str(stage_dir), ignore_errors=True)
 
 

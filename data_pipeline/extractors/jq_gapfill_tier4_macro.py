@@ -1,6 +1,6 @@
 """Tier 4 macro (alt.macro_indicator_events) Option-A strict-I1 spec, planner, and standalone JoinQuant extractor."""
 
-import argparse, hashlib, importlib, json, re
+import argparse, errno, hashlib, importlib, json, os, re, shutil, tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
@@ -289,20 +289,59 @@ def extract_chunk(cfg: Mapping[str, Any], *, backend: Optional[JqTier4MacroBacke
     return table, {"rows": int(table.num_rows), "api_calls": stats.api_calls, "api_raw_rows": stats.api_raw_rows, "quarantined_rows": stats.quarantined_rows}
 
 
+def _assert_targets_absent(*paths: Path) -> None:
+    """Fail closed if any target output artifact already exists (never overwrite pre-existing files)."""
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Refusing to overwrite existing output artifact: {path}")
+
+
+def _publish_file_exclusive(src: Path, dst: Path, created: List[Path]) -> None:
+    _assert_targets_absent(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(str(src), str(dst))
+        created.append(dst)
+        return
+    except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            raise FileExistsError(f"Refusing to overwrite existing output artifact: {dst}") from exc
+        if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, getattr(errno, "ENOTSUP", -1), getattr(errno, "EOPNOTSUPP", -1)):
+            raise
+    with src.open("rb") as src_h, dst.open("xb") as dst_h:
+        created.append(dst)
+        shutil.copyfileobj(src_h, dst_h, length=1024 * 1024)
+
+
 def run_remote_chunk(config_path: Union[Path, str], *, backend: Optional[JqTier4MacroBackend] = None) -> Dict[str, Any]:
-    """Self-contained JoinQuant remote entry point: write Parquet + ``.result.json`` sidecar."""
+    """Self-contained JoinQuant remote entry point: write Parquet + ``.result.json`` sidecar fail-closed."""
     cfg_path = Path(config_path)
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     chunk_id, task_prefix = str(cfg["chunk_id"]), str(cfg.get("task_prefix", ""))
     canonical_cfg = json.dumps(cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     out_dir = Path(cfg["output_dir"]) if cfg.get("output_dir") else cfg_path.parent
-    out_dir.mkdir(parents=True, exist_ok=True)
     pq_path, res_path = out_dir / f"{task_prefix}{chunk_id}.parquet", out_dir / f"{task_prefix}{chunk_id}.result.json"
+    _assert_targets_absent(pq_path, res_path)
     table, meta = extract_chunk(cfg, backend=backend)
-    pq.write_table(table, str(pq_path))
-    sidecar = {"dataset": str(cfg.get("dataset", MACRO_DATASET)), "chunk_id": chunk_id, "config_sha256": hashlib.sha256(canonical_cfg).hexdigest(), "sha256": hashlib.sha256(pq_path.read_bytes()).hexdigest(), "parquet_file": pq_path.name, **meta}
-    res_path.write_text(json.dumps(sidecar, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
-    return sidecar
+    _assert_targets_absent(pq_path, res_path)
+    stage_dir = Path(tempfile.mkdtemp(prefix="ak_t4m_stage_"))
+    stage_pq, stage_res = stage_dir / pq_path.name, stage_dir / res_path.name
+    created: List[Path] = []
+    committed = False
+    try:
+        pq.write_table(table, str(stage_pq))
+        sidecar = {"dataset": str(cfg.get("dataset", MACRO_DATASET)), "chunk_id": chunk_id, "config_sha256": hashlib.sha256(canonical_cfg).hexdigest(), "sha256": hashlib.sha256(stage_pq.read_bytes()).hexdigest(), "parquet_file": pq_path.name, **meta}
+        stage_res.write_text(json.dumps(sidecar, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+        _publish_file_exclusive(stage_pq, pq_path, created)
+        _publish_file_exclusive(stage_res, res_path, created)
+        committed = True
+        return sidecar
+    finally:
+        if not committed:
+            for partial in reversed(created):
+                if partial.exists():
+                    partial.unlink()
+        shutil.rmtree(str(stage_dir), ignore_errors=True)
 
 
 def build_tier4_macro_window_configs(work_dir: Union[Path, str], *, end_date: date = date(2026, 12, 14), source_tables: Optional[Sequence[str]] = None, source: str = DEFAULT_SOURCE, data_version: str = DEFAULT_DATA_VERSION, page_size: int = DEFAULT_PAGE_SIZE) -> Dict[str, Any]:
