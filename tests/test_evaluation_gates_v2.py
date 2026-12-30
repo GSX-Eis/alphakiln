@@ -1953,3 +1953,192 @@ def test_nere3720_overnight_train_clock(
         assert verdict.statistics["resolved_direction"] == -1
         assert verdict.checks["n"].statistic == verdict.statistics["n_valid"] == expected
         assert (verdict.statistics["n_total"], verdict.statistics["n_missing"]) == (expected + 1, 1)
+
+
+@pytest.mark.parametrize("artifact_index", [0, 1], ids=["negative_shock", "positive_shock"])
+@pytest.mark.parametrize("direction", [-1, "auto_from_is_mean_ic"])
+@pytest.mark.parametrize("narrow", [False, True])
+def test_nere3729_overnight_cme_ic_significance_train_clock_parity(
+    _nere3720_overnight_cme_fixture: tuple[Path, list[tuple[Path, Path, str]]],
+    artifact_index: int, direction: int | str, narrow: bool,
+) -> None:
+    """NERE-3729 CB1 (I1/I2): zero-purge train ic_significance uses verified availability clock across JSON & DuckDB."""
+    root, artifacts = _nere3720_overnight_cme_fixture
+    _prof(root, "nere3729_both", [
+        _chk("sig", "ic_significance", "alpha", 0.05, seg="train"),
+        _chk("n", "valid_cross_sections", ">=", 1, seg="train"),
+        _chk("avg", "mean_ic", ">", 0.0, seg="train"),
+    ])
+    summary, db, identity = artifacts[artifact_index]
+    start, end = ("2026-01-05", "2026-01-05") if narrow else ("2026-01-04", "2026-01-06")
+    expected = 4 if narrow else 5
+    for kind, path, ref in (
+        ("bar_evaluation_summary", summary, {}),
+        ("duckdb_bar_evaluation", db, {"identity_hash": identity}),
+    ):
+        req = _req(kind, path, "nere3729_both", direction=direction, start=start, end=end, ref_extra=ref)
+        v = evaluate_gate_v2(req, profiles_dir=root)
+        sig_det = v.checks["sig"].details
+        assert sig_det["n_valid"] == v.statistics["n_valid"] == v.checks["n"].statistic == expected
+        assert sig_det["signed_mean_ic"] == pytest.approx(v.checks["avg"].statistic) == pytest.approx(1.0)
+        assert v.statistics["resolved_direction"] == -1
+
+
+@pytest.fixture(scope="module")
+def _nere3729_daily_utc_fixture(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, list[tuple[Path, Path, str]]]:
+    import numpy as np
+    import pandas as pd
+    from backtest_and_analysis.time_series import BarReturnLabeler, evaluate_bars
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis import BarSchedule
+
+    root = tmp_path_factory.mktemp("nere3729_daily")
+    cal = SessionCalendar("UTC_24X7", "2026-01-01", "2026-03-15")
+    sched = BarSchedule(cal, "1d")
+    slots = pd.concat(
+        [sched.for_session(d.strftime("%Y-%m-%d")) for d in cal.sessions("2026-01-02", "2026-02-20")],
+        ignore_index=True,
+    )
+    _prof(root, "sig_daily", [
+        _chk("sig", "ic_significance", "alpha", 0.05, seg="train"),
+        _chk("n", "valid_cross_sections", ">=", 1, seg="train"),
+        _chk("avg", "mean_ic", ">", 0.0, seg="train"),
+    ])
+    artifacts: list[tuple[Path, Path, str]] = []
+    for shock in (-1, 1):
+        rng = np.random.default_rng(7)
+        bars = pd.DataFrame([
+            dict(
+                timestamp_utc=row.start_utc, instrument_id=a, frequency="1d",
+                open=100.0, high=200.0, low=50.0,
+                close=(100.0 + r * shock * 5.0) if i == 20 else (
+                    100.0 + r * (1.0 + 0.1 * (i % 3)) + float(rng.normal(0.0, 0.2))
+                ),
+                volume=10.0, is_complete=True, factor_value=float(r),
+                source="synthetic", data_version="v1",
+            )
+            for i, row in slots.iterrows() for r, a in enumerate("ABCDEF", 1)
+        ])
+        lbl = BarReturnLabeler(cal, horizons=[1])
+        lbl.boundary_policy = "cross_session"
+        ev = evaluate_bars(
+            bars, labeler=lbl, analysis_mode="cross_sectional", n_quantiles=2,
+            split={"train_end": "2026-01-21T12:00:00Z", "oos_start": "2026-01-25T00:00:00Z"},
+        )
+        assert ev.splits["train"]["horizons"][0]["split_purged_count"] == 0
+        artifacts.append(_write_and_ingest_bar_eval(root, f"daily_{shock}", ev, cal))
+    return root, artifacts
+
+
+@pytest.mark.parametrize("narrow", [False, True], ids=["full_train", "narrow_train"])
+def test_nere3729_daily_ic_significance_zero_purge_invariance_and_fail_closed(
+    _nere3729_daily_utc_fixture: tuple[Path, list[tuple[Path, Path, str]]],
+    tmp_path: Path, narrow: bool,
+) -> None:
+    """NERE-3729 CB1 (I1/I2): daily 1d zero-purge ic_significance is invariant to post-train_end bar shock & fails closed."""
+    root, artifacts = _nere3729_daily_utc_fixture
+    start, end = ("2026-01-05", "2026-01-21") if narrow else ("2026-01-02", "2026-01-21")
+    expected_n = 16 if narrow else 19
+    by_kind: dict[str, list[tuple[float | None, float | None, int, int]]] = {
+        "bar_evaluation_summary": [], "duckdb_bar_evaluation": [],
+    }
+    for sum_p, db_p, id_hash in artifacts:
+        for kind, path, ref in (
+            ("bar_evaluation_summary", sum_p, {}),
+            ("duckdb_bar_evaluation", db_p, {"identity_hash": id_hash}),
+        ):
+            v = evaluate_gate_v2(
+                _req(kind, path, "sig_daily", direction=1, start=start, end=end, ref_extra=ref),
+                profiles_dir=root,
+            )
+            det = v.checks["sig"].details
+            assert det["n_valid"] == v.statistics["n_valid"] == v.checks["n"].statistic == expected_n
+            assert det["grid_size"] == v.statistics["n_total"] == expected_n
+            assert det["n_missing"] == 0
+            assert det["signed_mean_ic"] == pytest.approx(v.checks["avg"].statistic, abs=1e-12)
+            by_kind[kind].append((det["signed_mean_ic"], v.checks["sig"].statistic, det["n_valid"], det["grid_size"]))
+
+    for kind, results in by_kind.items():
+        (m0, p0, nv0, gs0), (m1, p1, nv1, gs1) = results
+        assert (nv0, gs0) == (nv1, gs1) == (expected_n, expected_n), kind
+        assert m0 == pytest.approx(m1, abs=1e-12), kind
+        assert p0 == p1 or (p0 is not None and p1 is not None and p0 == pytest.approx(p1, abs=1e-12)), kind
+
+    first_sum_path = artifacts[0][0]
+    raw = json.loads(first_sum_path.read_text(encoding="utf-8"))
+    # Missing or mismatched calendar_identity fails closed for both narrow and full zero-purge train windows.
+    for tag, bad_cal in (
+        ("empty", {}),
+        ("bad_hash", {**raw["calendar_identity"], "calendar_hash": "0" * 64}),
+    ):
+        unver_p = tmp_path / f"daily_unver_{tag}_{narrow}.json"
+        unver_p.write_text(json.dumps({**raw, "calendar_identity": bad_cal}), encoding="utf-8")
+        v_unver = evaluate_gate_v2(
+            _req("bar_evaluation_summary", unver_p, "sig_daily", direction=1, start=start, end=end),
+            profiles_dir=root,
+        )
+        assert v_unver.checks["sig"].status == "indeterminate"
+        assert v_unver.checks["sig"].statistic is None
+        assert v_unver.calibration_status == "uncalibrated"
+        assert v_unver.checks["sig"].reason == (
+            "split_extends_beyond_window" if narrow else "split_coverage_unverified"
+        )
+    # Positive purge (p_count > 0) keeps existing fail-closed interception.
+    raw_purged = json.loads(first_sum_path.read_text(encoding="utf-8"))
+    raw_purged["splits"]["train"]["split_purged_count"] = {"1": 2}
+    raw_purged["splits"]["train"]["horizons"][0]["split_purged_count"] = 2
+    purged_p = tmp_path / f"daily_purged_{narrow}.json"
+    purged_p.write_text(json.dumps(raw_purged), encoding="utf-8")
+    v_purged = evaluate_gate_v2(
+        _req("bar_evaluation_summary", purged_p, "sig_daily", direction=1, start=start, end=end),
+        profiles_dir=root,
+    )
+    assert v_purged.checks["sig"].status == "indeterminate"
+    assert v_purged.checks["sig"].reason == "purged_train_series_unavailable"
+    assert v_purged.calibration_status == "uncalibrated"
+
+
+def test_nere3729_window_session_mapping_compatibility(
+    _nere3729_daily_utc_fixture: tuple[Path, list[tuple[Path, Path, str]]],
+) -> None:
+    """NERE-3729 R1 P1-1: seg='window' preserves baseline session mapping on 24/7 daily bars."""
+    root, artifacts = _nere3729_daily_utc_fixture
+    summary, db, identity = artifacts[0]
+    _prof(root, "window_compat", [
+        _chk("sig", "ic_significance", "alpha", 0.05, seg="window"),
+        _chk("avg", "mean_ic", ">", 0.0, seg="window"),
+    ])
+    for kind, path, ref in (
+        ("bar_evaluation_summary", summary, {}),
+        ("duckdb_bar_evaluation", db, {"identity_hash": identity}),
+    ):
+        request = _req(
+            kind, path, "window_compat", direction=1,
+            start="2026-01-20", end="2026-01-20", ref_extra=ref,
+        )
+        verdict = evaluate_gate_v2(request, profiles_dir=root)
+        assert verdict.checks["sig"].details["signed_mean_ic"] == -1.0
+        assert verdict.checks["avg"].statistic == -1.0
+
+
+def test_nere3729_daily_grid_excludes_pre_sample_session(
+    _nere3729_daily_utc_fixture: tuple[Path, list[tuple[Path, Path, str]]],
+) -> None:
+    """NERE-3729 R1 P1-2: train HAC grid intersects verified split bounds and excludes pre-sample sessions."""
+    root, artifacts = _nere3729_daily_utc_fixture
+    summary, db, identity = artifacts[0]
+    for kind, path, ref in (
+        ("bar_evaluation_summary", summary, {}),
+        ("duckdb_bar_evaluation", db, {"identity_hash": identity}),
+    ):
+        request = _req(
+            kind, path, "sig_daily", direction=1,
+            start="2026-01-01", end="2026-01-21", ref_extra=ref,
+        )
+        verdict = evaluate_gate_v2(request, profiles_dir=root)
+        sig = verdict.checks["sig"].details
+        assert sig["n_valid"] == verdict.statistics["n_valid"] == 19
+        assert sig["grid_size"] == verdict.statistics["n_total"] == 19
+        assert sig["n_missing"] == verdict.statistics["n_missing"] == 0
