@@ -372,17 +372,21 @@ def _is_constant_valid(vals: np.ndarray, eff: np.ndarray) -> np.ndarray:
 
 
 def _compensated_sum_axis2(vals: np.ndarray, eff: np.ndarray) -> np.ndarray:
-    """Vectorized Kahan compensated FP64 sum along axis=2 (matches Pandas groupby.sum precision)."""
+    """Vectorized Kahan compensated FP64 sum along axis=2 (matches Pandas groupby.sum/mean)."""
     total = np.zeros(vals.shape[:2], dtype=np.float64)
     comp = np.zeros(vals.shape[:2], dtype=np.float64)
     with np.errstate(invalid="ignore", over="ignore"):
         for bar_idx in range(vals.shape[2]):
-            x = np.where(eff[:, :, bar_idx], vals[:, :, bar_idx], 0.0)
+            active = eff[:, :, bar_idx]
+            x = np.where(active, vals[:, :, bar_idx], 0.0)
             y = x - comp
             nxt = total + y
-            fin = np.isfinite(nxt)
-            comp = np.where(fin, (nxt - total) - y, 0.0)
-            total = nxt
+            # Match Pandas kahan_sum: only update compensation on active finite additions so true
+            # +/-inf inputs keep comp=0 ([+inf, 1, 2] -> +inf) while finite overflow sets comp=+/-inf
+            # ([1e308, 1e308, -1e308, ...] -> NaN).
+            upd = active & np.isfinite(total) & np.isfinite(x)
+            comp = np.where(upd, (nxt - total) - y, comp)
+            total = np.where(active, nxt, total)
     return total
 
 

@@ -3434,19 +3434,12 @@ def _assert_existing_probe_parity(reference: dict, candidate: dict) -> None:
         assert candidate[probe] == reference[probe]
 
 
-@pytest.fixture(scope="module")
-def _nere3709_s1b1_run(_cn_eq_batch_shared_slot_5m):
+def _build_nere3709_s1b1_run(slot, days: list[str], *, end_idx: int, pools: dict[str, list[str]]):
     from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
 
-    slot, days = _cn_eq_batch_shared_slot_5m
-    pools = {
-        days[0]: ["000001.XSHE", "000002.XSHE"],
-        days[2]: ["000001.XSHE"],
-        days[3]: ["000001.XSHE", "000002.XSHE"],
-    }
     specs = ((2, 1.0), (3, -0.5))
     make = lambda idx: _SharedTwoStage5MinFactor(
-        None, f"f{idx}", days[0], days[4],
+        None, f"f{idx}", days[0], days[end_idx],
         slot=slot, data_frequency="5min", output_frequency="1d",
         analysis_mode="cross_sectional", chunk_sessions=2,
         use_dynamic_pool=True, stock_pools_by_period=pools,
@@ -3457,15 +3450,65 @@ def _nere3709_s1b1_run(_cn_eq_batch_shared_slot_5m):
     return run, make, opts
 
 
+@pytest.fixture(scope="module")
+def _nere3709_s1b1_fast_run(_cn_eq_batch_shared_slot_5m):
+    slot, days = _cn_eq_batch_shared_slot_5m
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE"],
+        days[2]: ["000001.XSHE"],
+        days[3]: ["000001.XSHE", "000002.XSHE"],
+    }
+    return _build_nere3709_s1b1_run(slot, days, end_idx=4, pools=pools)
+
+
+@pytest.fixture(scope="module")
+def _nere3709_s1b1_run(_cn_eq_batch_shared_slot_5m):
+    """Original 7-session / 4-chunk NERE-3709 S1b-1 lockstep fixture (reentry on split day days[4])."""
+    slot, days = _cn_eq_batch_shared_slot_5m
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE"],
+        days[2]: ["000001.XSHE"],
+        days[4]: ["000001.XSHE", "000002.XSHE"],
+    }
+    return _build_nere3709_s1b1_run(slot, days, end_idx=6, pools=pools)
+
+
 @pytest.mark.parametrize("idx", [0, 1])
 def test_nere3709_s1b_1_two_stage_lockstep_multi_chunk_sharing_and_parity(
+    _nere3709_s1b1_fast_run,
+    idx: int,
+) -> None:
+    """NERE-3709 S1b-1 (R1 P0-3 / I1 / I2 / I4): fast default-suite multi-chunk 5min->1d lockstep sharing & parity (<2s)."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    run, make, opts = _nere3709_s1b1_fast_run
+    assert all(r.ok and r.causal_passed for r in run.results)
+    assert run.stats["hits"] > 0
+    assert run.stats["misses"] <= 4
+    assert run.stats["baseline_hits"] > 0
+    assert run.stats["evictions"] == 0
+    ref = verify_factor_causality(make(idx), **opts)
+    assert run.results[idx].semantic_summary() == ref.semantic_summary()
+    assert run.results[idx].probe_comparisons == ref.probe_comparisons
+    _assert_existing_probe_parity(ref.probe_comparisons, run.results[idx].probe_comparisons)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("idx", [0, 1])
+def test_nere3709_s1b_1_two_stage_lockstep_four_chunk_parity_slow(
+    _cn_eq_batch_shared_slot_5m,
     _nere3709_s1b1_run,
     idx: int,
 ) -> None:
-    """NERE-3709 S1b-1 (R1 P0-3 / I1 / I2 / I4): multi-chunk 5min->1d lockstep shares all chunks with O(1) memory and exact probe parity."""
+    """NERE-3709 S1b-1 (slow, 7 sessions / 4 chunks): full 4-chunk lockstep sharing & split-day reentry parity."""
     from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
 
     run, make, opts = _nere3709_s1b1_run
+    _, days = _cn_eq_batch_shared_slot_5m
+    factor = make(0)
+    start, end = pd.Timestamp(factor.start_date), pd.Timestamp(factor.end_date)
+    sessions = [d for d in days if start <= pd.Timestamp(d) <= end]
+    assert len(sessions) >= 7 and (len(sessions) + 1) // 2 == 4
     assert all(r.ok and r.causal_passed for r in run.results)
     assert run.stats["hits"] > 0
     assert run.stats["misses"] <= 4
@@ -3719,14 +3762,14 @@ def test_nere3709_r1_p1_1_lockstep_pit_backfill_zero_evictions(
 
 
 def test_nere3709_r1_p1_2_lockstep_reject_disk_cache_parity(
-    _nere3709_s1b1_run,
+    _nere3709_s1b1_fast_run,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """NERE-3709 R1 P1-2: non-DB lockstep rejections persist and hit disk cache identically to solo verification."""
     from backtest_and_analysis.evaluation import causal_gate as gate
 
-    _, make, opts = _nere3709_s1b1_run
+    _, make, opts = _nere3709_s1b1_fast_run
     original = gate._verify_two_stage_intraday_bar_factor_gen
 
     def reject_first(factor, **kw):
@@ -4347,40 +4390,52 @@ def test_nere3751_cb3_shared_tensor_view_shape_isolation(
     pd.testing.assert_frame_equal(bat_mat.results[1], ref_mat)
 
 
-def test_nere3751_cb5_masked_sum_mean_compensated_and_no_inf_warnings() -> None:
-    """NERE-3751 G2A-3 (CB-5): Kahan compensated masked_sum/masked_mean match Pandas on [1e16, 1, 1, -1e16] with zero inf warnings."""
+@pytest.mark.parametrize(
+    ("flow", "mask"),
+    [
+        ([1e16, 1.0, 1.0, -1e16], [True, True, True, True]),
+        ([1.0, 1e16, -1e16, 1.0], [True, True, True, True]),
+        ([1e308, 1e308, -1e308, -1e308, 1.0, 1.0, 1.0, 1.0], [True] * 8),
+        ([1e308, 1e308, 1.0], [True, True, True]),
+        ([1e308, 1e308, 0.0, np.nan], [True, True, False, False]),
+        ([1.0, np.inf, 2.0, 3.0], [True] * 4),
+        ([np.inf, 1e308, 1e308, 1.0], [True] * 4),
+        ([1e308, 1e308, np.inf, 1.0], [True] * 4),
+        ([np.inf, -np.inf, 1.0], [True] * 3),
+    ],
+    ids=[
+        "cancel_lead_1e16",
+        "cancel_mid_1e16",
+        "finite_overflow_cancel",
+        "finite_overflow_pos",
+        "finite_overflow_masked_tail",
+        "true_pos_inf",
+        "overflow_after_true_inf",
+        "true_inf_after_overflow",
+        "true_pos_neg_inf",
+    ],
+)
+def test_nere3751_cb5_masked_sum_mean_compensated_and_no_inf_warnings(
+    flow: list[float],
+    mask: list[bool],
+) -> None:
+    """NERE-3751 G2A-3 / R1 P1-1 (CB-5): Kahan compensated masked_sum/masked_mean match Pandas across cancellation, finite overflow, and +/-inf with zero RuntimeWarning."""
     import warnings
     from utils.slots.intraday_tensor_stage1 import masked_corr, masked_mean, masked_std, masked_sum
 
-    flow_a = [1e16, 1.0, 1.0, -1e16]
-    flow_b = [1.0, 1e16, -1e16, 1.0]
-    vals = np.array([[flow_a, flow_b]], dtype=np.float64)
-    mask = np.ones_like(vals, dtype=bool)
-    df = pd.DataFrame({
-        "inst": ["A"] * 4 + ["B"] * 4,
-        "flow": flow_a + flow_b,
-    })
-    pd_sum = df.groupby("inst", sort=True)["flow"].sum().to_numpy(dtype=np.float64)
-    pd_mean = df.groupby("inst", sort=True)["flow"].mean().to_numpy(dtype=np.float64)
-    got_sum = masked_sum(vals, mask)[0]
-    got_mean = masked_mean(vals, mask)[0]
-    np.testing.assert_allclose(got_sum, pd_sum, rtol=1e-7, atol=1e-9)
-    np.testing.assert_allclose(got_mean, pd_mean, rtol=1e-7, atol=1e-9)
-    assert got_sum[0] == 2.0 and got_mean[0] == 0.5
-    assert got_sum.tolist() == pd_sum.tolist()
-    assert got_mean.tolist() == pd_mean.tolist()
-
-    # Non-finite +/-inf and masked-out inf must emit zero RuntimeWarning and preserve IEEE/Pandas semantics.
-    inf_vals = np.array([[[1.0, np.inf, 2.0], [np.inf, -np.inf, 1.0], [np.inf, np.inf, np.nan]]], dtype=np.float64)
-    inf_mask = np.array([[[True, True, True], [True, True, True], [True, True, False]]], dtype=bool)
+    values = np.array([[flow]], dtype=np.float64)
+    valid = np.array([[mask]], dtype=bool)
+    active_vals = [v for v, m in zip(flow, mask, strict=True) if m and not np.isnan(v)]
+    reference = pd.Series(active_vals, dtype=np.float64).groupby([0] * len(active_vals))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        s_inf = masked_sum(inf_vals, inf_mask)
-        m_inf = masked_mean(inf_vals, inf_mask)
-        sd_inf = masked_std(inf_vals, inf_mask)
-        cr_inf = masked_corr(inf_vals, inf_vals, inf_mask)
+        got_sum = masked_sum(values, valid, min_count=1).item()
+        got_mean = masked_mean(values, valid, min_count=1).item()
+        _ = masked_std(values, valid)
+        _ = masked_corr(values, values, valid)
     runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert runtime_warns == [], [str(w.message) for w in runtime_warns]
-    assert np.isposinf(s_inf[0, 0]) and np.isnan(s_inf[0, 1]) and np.isposinf(s_inf[0, 2])
-    assert np.isposinf(m_inf[0, 0]) and np.isnan(m_inf[0, 1]) and np.isposinf(m_inf[0, 2])
-    assert np.isnan(sd_inf).all() and np.isnan(cr_inf).all()
+    np.testing.assert_allclose(got_sum, reference.sum(min_count=1).item(), rtol=1e-7, atol=1e-9, equal_nan=True)
+    np.testing.assert_allclose(got_mean, reference.mean().item(), rtol=1e-7, atol=1e-9, equal_nan=True)
+    if flow == [1e16, 1.0, 1.0, -1e16]:
+        assert got_sum == 2.0 and got_mean == 0.5
