@@ -1159,6 +1159,37 @@ def test_nere3728_ce2_run_remote_extraction_clamps_legacy_200k_plan_to_productio
         run_remote_extraction(bad_batch_cfg, get_factor_values_fn=get_values)
 
 
+def test_remote_legacy_cell_cap_independent_of_stock_cap(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-1 (NERE-3728): legacy max_cells=200_000 clamps to 193_200 even when stock count <= 150."""
+    days = [d.isoformat() for d in _make_trade_days(date(2025, 7, 1), 24)]
+    stocks = _make_stocks(144)
+    config = tmp_path / "cell_cap.config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "chunk_id": "cell_cap",
+                "stocks": stocks,
+                "trade_days": days,
+                "max_cells": 200_000,
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[int] = []
+
+    def fetch(*, securities: list[str], factors: list[str], start_date: str, end_date: str) -> dict[str, pd.DataFrame]:
+        window = [d for d in days if start_date <= d <= end_date]
+        calls.append(len(securities) * len(window) * len(factors))
+        frame = pd.DataFrame(1.0, index=window, columns=securities)
+        return dict.fromkeys(factors, frame)
+
+    result = run_remote_extraction(config, get_factor_values_fn=fetch)
+    assert result["rows"] == 144 * 24
+    assert calls and max(calls) <= 193_200
+    assert len(calls) == 2
+    assert result["max_cells_observed"] == 96_768
+
+
 @pytest.mark.parametrize(
     ("n_stocks", "start_day", "n_days", "seed"),
     [
@@ -1192,7 +1223,7 @@ def test_nere3728_ce3_non_divisible_full_month_batches_and_i1_prefix_invariance(
     assert len(calls) == 2
     assert all(n <= DEFAULT_STOCK_BATCH_SIZE and cells <= PRODUCTION_MAX_CELLS for n, cells in calls)
     assert full_res.max_cells_observed <= PRODUCTION_MAX_CELLS
-    pd.testing.assert_frame_equal(full_res.dataframe, expected, check_exact=False, rtol=1e-12, atol=1e-12)
+    pd.testing.assert_frame_equal(full_res.dataframe, expected, check_exact=True)
     pd.testing.assert_frame_equal(full_res.dataframe.isna(), expected.isna())
 
     # I1 prefix invariance: truncating at midpoint matches full panel with perturbed future values bit-for-bit.
@@ -1206,7 +1237,7 @@ def test_nere3728_ce3_non_divisible_full_month_batches_and_i1_prefix_invariance(
     trunc_res = fetch_factor_values_guarded(_recording_fetch(panel, record=False), stocks, days[: n_days // 2])
     pert_res = fetch_factor_values_guarded(_recording_fetch(perturbed, record=False), stocks, days)
     pert_prefix = pert_res.dataframe.loc[pert_res.dataframe["trade_date"] <= cutoff].reset_index(drop=True)
-    pd.testing.assert_frame_equal(trunc_res.dataframe, pert_prefix, check_exact=False, rtol=1e-12, atol=1e-12)
+    pd.testing.assert_frame_equal(trunc_res.dataframe, pert_prefix, check_exact=True)
     pd.testing.assert_frame_equal(trunc_res.dataframe.isna(), pert_prefix.isna())
 
 
