@@ -517,6 +517,7 @@ class _EvidenceStore:
     has_split_hint: bool = False
     bound_summary_dep: tuple[str, str] | None = None
     ic_cache: dict[tuple[int, str, str], DailyICEvidence] = field(default_factory=dict)
+    narrow_ic_cache: dict[tuple[int, str, str], DailyICEvidence | None] = field(default_factory=dict)
     corr_cache: dict[tuple[str, str, str], PoolCorrelationResult] = field(default_factory=dict)
 
     def _seg_window(self, segment: str) -> GateWindow | None:
@@ -594,6 +595,24 @@ class _EvidenceStore:
             self.ic_cache[key] = ev
         return self.ic_cache[key]
 
+    def get_verified_narrow_train_ic(
+        self, horizon: int, eff_win: GateWindow | None, cov_err: str | None,
+    ) -> DailyICEvidence | None:
+        if (
+            cov_err != "split_extends_beyond_window" or eff_win is None
+            or self.summary is None or not self.summary.get("cross_sections")
+        ):
+            return None
+        key = (horizon, eff_win.start, eff_win.end)
+        if key not in self.narrow_ic_cache:
+            if self.blocked_reason is not None:
+                self.narrow_ic_cache[key] = _blocked(
+                    self.blocked_reason, self.blocked_detail, source_sha256=self.source_sha256,
+                )
+            else:
+                self.narrow_ic_cache[key] = _load_verified_narrow_train_ic(self, horizon, eff_win)
+        return self.narrow_ic_cache[key]
+
 
 def _blk_store(
     ref: GateInputRefV2, win: GateWindow, sha: str | None, base: str | Path | None, reason: str, detail: str,
@@ -668,35 +687,37 @@ def discover_duckdb_bar_bound_summary_paths(
 
 def _load_bound_duckdb_summary_config(
     raw_sum_path: Any, raw_sum_sha: Any, db_resolved: Path, base_dir: str | Path | None,
-) -> tuple[dict[str, Any] | None, str | None, str | None, str | None, str | None]:
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, str | None, str | None, str | None]:
     if not isinstance(raw_sum_sha, str) or not _SHA256_RE.fullmatch(raw_sum_sha):
-        return None, None, None, "missing_bound_summary", "bound summary_sha256 is missing or invalid"
+        return None, None, None, None, "missing_bound_summary", "bound summary_sha256 is missing or invalid"
     try:
         candidates = resolve_bound_duckdb_summary_paths(raw_sum_path, db_resolved, base_dir)
     except ValueError as exc:
-        return None, None, None, "invalid_bar_evaluation_summary", str(exc)
+        return None, None, None, None, "invalid_bar_evaluation_summary", str(exc)
     if not candidates:
-        return None, None, None, "missing_bound_summary", "bound summary_path is missing or invalid"
+        return None, None, None, None, "missing_bound_summary", "bound summary_path is missing or invalid"
     target = next((c for c in candidates if c.is_file()), None)
     if target is None:
-        return None, None, None, "missing_bound_summary", f"bound summary.json not found: {raw_sum_path}"
+        return None, None, None, None, "missing_bound_summary", f"bound summary.json not found: {raw_sum_path}"
     try:
         raw_bytes = target.read_bytes()
     except OSError as exc:
-        return None, None, None, "missing_bound_summary", f"{type(exc).__name__}: {exc}"
+        return None, None, None, None, "missing_bound_summary", f"{type(exc).__name__}: {exc}"
     got_sha = hashlib.sha256(raw_bytes).hexdigest()
     if got_sha != raw_sum_sha:
-        return None, str(target), got_sha, "evidence_sha256_mismatch", f"bound summary.json expected {raw_sum_sha}, got {got_sha}"
+        return None, None, str(target), got_sha, "evidence_sha256_mismatch", f"bound summary.json expected {raw_sum_sha}, got {got_sha}"
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        return None, str(target), got_sha, "invalid_bar_evaluation_summary", f"{type(exc).__name__}: {exc}"
+        return None, None, str(target), got_sha, "invalid_bar_evaluation_summary", f"{type(exc).__name__}: {exc}"
     if not isinstance(parsed, Mapping):
-        return None, str(target), got_sha, "invalid_bar_evaluation_summary", "bound summary.json must be an object"
+        return None, None, str(target), got_sha, "invalid_bar_evaluation_summary", "bound summary.json must be an object"
     cfg = parsed.get("config")
     if cfg is not None and not isinstance(cfg, Mapping):
-        return None, str(target), got_sha, "invalid_bar_evaluation_summary", "bound summary.json config must be an object"
-    return (dict(cfg) if isinstance(cfg, Mapping) else {}), str(target), got_sha, None, None
+        return None, None, str(target), got_sha, "invalid_bar_evaluation_summary", "bound summary.json config must be an object"
+    cal = parsed.get("calendar_identity")
+    bound_cal = dict(cal) if isinstance(cal, Mapping) else None
+    return (dict(cfg) if isinstance(cfg, Mapping) else {}), bound_cal, str(target), got_sha, None, None
 
 
 def _load_duckdb_bar_summary(
@@ -740,7 +761,7 @@ def _load_duckdb_bar_summary(
          "long_short_count": {k2: pm.get(k1) for k1, k2 in _LSC_COUNT_KEYS}}
         for pm in detail["portfolio_metrics"]
     ]
-    bound_cfg, bound_path, bound_sha, cfg_err, cfg_det = _load_bound_duckdb_summary_config(
+    bound_cfg, bound_cal, bound_path, bound_sha, cfg_err, cfg_det = _load_bound_duckdb_summary_config(
         run.get("summary_path"), run.get("summary_sha256"), resolved, base_dir,
     )
     dep = (bound_path, bound_sha) if (bound_path is not None and bound_sha is not None) else None
@@ -748,10 +769,13 @@ def _load_duckdb_bar_summary(
         return _blk_store(ref, window, sha, base_dir, cfg_err, cfg_det or cfg_err, bound_summary_dep=dep)
     freqs = run.get("frequencies") or []
     cal_keys = ("calendar_id", "calendar_hash", "view", "boundary_policy", "bucket_strategy")
+    cal_identity = {k: run.get(k) for k in cal_keys}
+    if bound_cal is not None:
+        cal_identity = {**bound_cal, **{k: v for k, v in cal_identity.items() if v is not None}}
     summary: dict[str, Any] = {
         "result_schema_version": run.get("result_schema_version") or "bar_evaluation.v2",
         "analysis_mode": run.get("analysis_mode"), "frequency": freqs[0] if len(freqs) == 1 else "bar",
-        "calendar_identity": {k: run.get(k) for k in cal_keys},
+        "calendar_identity": cal_identity,
         "data_identity": run.get("data_identity") or {}, "cross_sections": detail["cross_sections"],
         "ic_by_horizon": detail["ic_by_horizon"], "quantile_stats": detail["quantile_stats"],
         "splits": splits, "portfolio_metrics": pms,
@@ -1017,22 +1041,123 @@ def _purge_reason(p_count: int | None, cov_err: str | None) -> str:
     )
 
 
-def _narrow_train_window_safe(
-    store: _EvidenceStore, eff_win: GateWindow | None, cov_err: str | None,
-) -> bool:
-    """Allow zero-purge narrow-window fallback only when strictly before train_end/oos_start."""
-    if cov_err != "split_extends_beyond_window" or eff_win is None or store.te_bound is None:
-        return False
-    if eff_win.end >= store.te_bound.date_val:
-        return False
-    if store.te_bound.kind == "utc":
-        te_ns = _bound_ns(store.te_bound)
-        win_end_ns = ((date.fromisoformat(eff_win.end) - date(1970, 1, 1)).days + 1) * 86_400_000_000_000
-        if te_ns is None or win_end_ns >= te_ns:
-            return False
-    if store.os_bound is not None and eff_win.end >= _bound_upper_for_train(store.os_bound, True):
-        return False
-    return True
+def _verified_bar_availability_map(
+    summary: Mapping[str, Any], rows: list[Mapping[str, Any]],
+) -> dict[tuple[str, int], int] | None:
+    """Reconstruct verified (frequency, signal_timestamp_ns) -> available_at_ns from calendar_identity."""
+    cal_id = summary.get("calendar_identity")
+    if not isinstance(cal_id, Mapping) or (view := cal_id.get("view")) not in ("ETH", "RTH"):
+        return None
+    from backtest_and_analysis.bar_evaluation.grid_validation import BarEvaluationIntegrityError, matching_calendars
+    from backtest_and_analysis.time_series.labels import scheduled_bar_grid
+    from utils.time_axis import BarSchedule, Frequency
+
+    try:
+        calendars = matching_calendars({
+            **summary,
+            "data_identity": summary["data_identity"] if isinstance(summary.get("data_identity"), Mapping) else {},
+        })
+    except (BarEvaluationIntegrityError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if not calendars:
+        return None
+    cals = list({id(cal): cal for cal in calendars.values()}.values())
+    cfg = summary.get("config") if isinstance(summary.get("config"), Mapping) else {}
+    cont = cfg.get("continuous_futures") if isinstance(cfg.get("continuous_futures"), Mapping) else {}
+    strategy = cal_id.get("bucket_strategy")
+    if strategy is None:
+        strategy = cfg.get("bucket_strategy", cont.get("bucket_strategy"))
+
+    by_freq: dict[str, list[int]] = {}
+    for row in rows:
+        freq, ts_ns = row.get("frequency"), _parse_row_ts_utc(row.get("signal_timestamp"))
+        if not isinstance(freq, str) or not freq.strip() or ts_ns is None:
+            return None
+        by_freq.setdefault(freq.strip(), []).append(ts_ns)
+
+    avail_map: dict[tuple[str, int], int] = {}
+    for freq, ts_list in by_freq.items():
+        try:
+            parsed = Frequency.parse(freq)
+        except ValueError:
+            return None
+        uniq_ns = sorted(set(ts_list))
+        starts = pd.to_datetime(uniq_ns, unit="ns", utc=True)
+        resolved_ends: np.ndarray | None = None
+        for cal in cals:
+            try:
+                if parsed.kind not in ("session", "week"):
+                    if cal.is_domestic_futures and strategy is None:
+                        return None
+                    grid, ends, _ = scheduled_bar_grid(cal, freq, starts[0], starts[-1], view, strategy)
+                    pos = grid.get_indexer(starts)
+                    if (pos < 0).any():
+                        return None
+                    cal_ends = ends.take(pos).as_unit("ns").asi8
+                else:
+                    sched = BarSchedule(
+                        cal, parsed, view=view,
+                        bucket_strategy=strategy or ("session" if parsed.kind == "session" else None),
+                    )
+                    first_d = starts[0].tz_convert(cal.timezone).tz_localize(None).normalize()
+                    last_d = starts[-1].tz_convert(cal.timezone).tz_localize(None).normalize()
+                    pad = pd.Timedelta(days=7 if parsed.kind == "week" else 1)
+                    dates = cal.sessions(max(first_d - pad, cal.start), min(last_d + pad, cal.end))
+                    opening, sessions, availability = [], [], []
+                    for day in dates:
+                        sess = cal.session_on(day.strftime("%Y-%m-%d"), view)
+                        slots = sched.for_session(sess) if sess is not None else None
+                        if slots is not None and not slots.empty:
+                            opening.append(slots.start_utc.iloc[0])
+                            sessions.append(sess)
+                            availability.append(slots.end_utc.iloc[0])
+                    sched_ends = pd.DatetimeIndex(availability, tz="UTC")
+                    anchors = pd.DatetimeIndex([cal._session_anchor(s) for s in sessions], tz="UTC")
+                    cal_ends = None
+                    for cand in (pd.DatetimeIndex(opening, tz="UTC"), sched_ends, anchors):
+                        pos = cand.get_indexer(starts)
+                        if (pos >= 0).all():
+                            cal_ends = sched_ends.take(pos).as_unit("ns").asi8
+                            break
+                    if cal_ends is None:
+                        return None
+            except (ValueError, RuntimeError, KeyError, TypeError):
+                return None
+            if resolved_ends is None:
+                resolved_ends = cal_ends
+            elif not np.array_equal(resolved_ends, cal_ends):
+                return None
+        if resolved_ends is None:
+            return None
+        for ts_ns, end_ns in zip(uniq_ns, resolved_ends.tolist(), strict=True):
+            avail_map[(freq, ts_ns)] = int(end_ns)
+    return avail_map
+
+
+def _load_verified_narrow_train_ic(
+    store: _EvidenceStore, horizon: int, eff_win: GateWindow,
+) -> DailyICEvidence | None:
+    assert store.summary is not None
+    matched = _match_rows(list(store.summary.get("cross_sections") or ()), horizon=horizon, ref=store.ref)
+    if not matched:
+        return None
+    avail_map = _verified_bar_availability_map(store.summary, matched)
+    if avail_map is None:
+        return None
+    filtered: list[Mapping[str, Any]] = []
+    for row in matched:
+        freq = row.get("frequency")
+        ts_ns = _parse_row_ts_utc(row.get("signal_timestamp"))
+        if not isinstance(freq, str) or ts_ns is None or (freq.strip(), ts_ns) not in avail_map:
+            return None
+        avail_ns = avail_map[(freq.strip(), ts_ns)]
+        avail_ts = pd.Timestamp(avail_ns, unit="ns", tz="UTC")
+        avail_date = avail_ts.strftime("%Y-%m-%d")
+        if _row_matches_split(avail_date, avail_ns, "train", store.te_bound, store.os_bound):
+            filtered.append({**row, "signal_timestamp": avail_ts.isoformat()})
+    ref = DailyICRef("bar_evaluation_summary", store.ref.path, store.ref.sha256,
+                     horizon_bars=horizon, frequency=store.ref.frequency)
+    return _load_bar_evidence({**store.summary, "cross_sections": filtered}, ref, eff_win, store.source_sha256 or "")
 
 
 def _train_purge_status(
@@ -1118,8 +1243,20 @@ def _resolve_direction_v2(
                     return (None if raw_mean == 0.0 else (1 if raw_mean > 0.0 else -1)), "is_mean_ic_sign", None
                 if not needs_purge or p_count == 0:
                     return None, "is_mean_ic_sign", "no_valid_cross_sections"
-            if needs_purge and (p_count != 0 or not _narrow_train_window_safe(store, eff_win, cov_err)):
-                return None, "is_mean_ic_sign", _purge_reason(p_count, cov_err)
+            if needs_purge:
+                if p_count != 0:
+                    return None, "is_mean_ic_sign", _purge_reason(p_count, cov_err)
+                ev_narrow = store.get_verified_narrow_train_ic(horizon, eff_win, cov_err)
+                if ev_narrow is None:
+                    return None, "is_mean_ic_sign", _purge_reason(p_count, cov_err)
+                if ev_narrow.blocked_reason is not None:
+                    return None, "is_mean_ic_sign", f"__blocked__:{ev_narrow.blocked_reason}"
+                obs_n = ev_narrow.values[np.isfinite(ev_narrow.values)]
+                if obs_n.size:
+                    raw_mean = _finite(_ic_summary(obs_n).mean)
+                    if raw_mean is not None:
+                        return (None if raw_mean == 0.0 else (1 if raw_mean > 0.0 else -1)), "is_mean_ic_sign", None
+                return None, "is_mean_ic_sign", "no_valid_cross_sections"
     ev = store.get_ic(horizon, segment="is")
     if ev.blocked_reason is not None:
         return None, "is_mean_ic_sign", f"__blocked__:{ev.blocked_reason}"
@@ -1423,6 +1560,7 @@ def _extract_metric(
             metric, summary, split_name, horizon, req.input_ref, resolved_dir, eff_win, store,
         )
 
+    ev_override: DailyICEvidence | None = None
     needs_purge, p_count = _train_purge_status(summary, split_name, horizon, req.input_ref, segment=seg)
     if needs_purge or (summary is not None and split_name in ("is", "train")):
         ok_cov, cov_err = _cov(store, split_name, eff_win, horizon, req.input_ref)
@@ -1436,13 +1574,17 @@ def _extract_metric(
                 return val, rsn, ex
             if not handled and needs_purge and p_count == 0 and metric == "positive_ic_ratio":
                 return None, "positive_ic_ratio_missing", {}
-        if needs_purge and (p_count != 0 or not _narrow_train_window_safe(store, eff_win, cov_err)):
-            return None, _purge_reason(p_count, cov_err), {}
+        if needs_purge:
+            if p_count != 0:
+                return None, _purge_reason(p_count, cov_err), {}
+            ev_override = store.get_verified_narrow_train_ic(horizon, eff_win, cov_err)
+            if ev_override is None:
+                return None, _purge_reason(p_count, cov_err), {}
 
     if dir_err is not None and metric not in ("valid_cross_sections", "coverage"):
         return None, dir_err, {}
-    if summary is None or bool(summary.get("cross_sections")):
-        ev = store.get_ic(horizon, segment=seg)
+    if ev_override is not None or summary is None or bool(summary.get("cross_sections")):
+        ev = ev_override if ev_override is not None else store.get_ic(horizon, segment=seg)
         if ev.blocked_reason is not None:
             return None, f"__blocked__:{ev.blocked_reason}", {"detail": ev.blocked_detail}
         obs = ev.values[np.isfinite(ev.values)]
@@ -1549,6 +1691,31 @@ def _run_ic_sig_check(
         res.statistic, res.reason, conv, det,
     )
     return check_res, cal
+
+
+def _summary_sample_counts(
+    req: GateRequestV2, store: _EvidenceStore, horizon: int,
+) -> tuple[int | None, int | None, int | None]:
+    """Resolve top-level n_valid/n_total/n_missing from the same train evidence as gate checks."""
+    if store.summary is not None:
+        split_name = _resolve_split_name(store.summary, "is")
+        eff_win = store._seg_window("is")
+        needs_purge, p_count = _train_purge_status(store.summary, split_name, horizon, req.input_ref, segment="is")
+        if needs_purge or split_name in ("is", "train"):
+            ok_cov, cov_err = _cov(store, split_name, eff_win, horizon, req.input_ref)
+            if ok_cov and (row := _select_split_horizon(store.summary, split_name, horizon, req.input_ref)) is not None:
+                ic_o, hac_o = row.get("ic") or {}, row.get("hac") or {}
+                nv = _nonneg_strict_int(ic_o.get("n_valid") if "n_valid" in ic_o else ic_o.get("sample_count"))
+                if nv is not None:
+                    gs = _nonneg_strict_int(hac_o.get("grid_size"))
+                    n_total = gs if gs is not None else nv
+                    return nv, n_total, max(0, n_total - nv)
+            if needs_purge:
+                if p_count == 0 and (ev_narrow := store.get_verified_narrow_train_ic(horizon, eff_win, cov_err)) is not None:
+                    return ev_narrow.n_valid, ev_narrow.n_total, ev_narrow.n_missing
+                return None, None, None
+    ev0 = store.get_ic(horizon)
+    return ev0.n_valid, ev0.n_total, ev0.n_missing
 
 
 def _infer_calibration_status(
@@ -1718,11 +1885,11 @@ def evaluate_gate_v2(
         for r in results.values() if r.mode == "advisory" and not r.passed
     ]
     resolved_dir0, dir_src0, _ = dir_cache.get(primary_h) or _resolve_direction_v2(req, store, primary_h)
-    ev0 = store.get_ic(primary_h)
+    n_valid0, n_total0, n_missing0 = _summary_sample_counts(req, store, primary_h)
     stats: dict[str, Any] = {
         **{cid: r.statistic for cid, r in results.items()}, "direction": resolved_dir0,
-        "resolved_direction": resolved_dir0, "direction_source": dir_src0, "n_valid": ev0.n_valid,
-        "n_total": ev0.n_total, "n_missing": ev0.n_missing, "input_kind": req.input_ref.kind,
+        "resolved_direction": resolved_dir0, "direction_source": dir_src0, "n_valid": n_valid0,
+        "n_total": n_total0, "n_missing": n_missing0, "input_kind": req.input_ref.kind,
         "evidence_sha256": store.source_sha256,
     }
     corr_res = [

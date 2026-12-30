@@ -611,15 +611,11 @@ def test_b4_intraday_split_clocks_and_invalid_bounds(tmp_path: Path) -> None:
     p.write_text(json.dumps(s), encoding="utf-8")
     v_ok = evaluate_gate_v2(_req("bar_evaluation_summary", p, "p_is"), profiles_dir=tmp_path)
     assert v_ok.status == "passed" and v_ok.checks["ic"].statistic == pytest.approx(0.05)
-    # Narrow window touching intraday train_end without verified availability clocks fails closed.
+    # Narrow window without verified availability clocks fails closed.
     v_sub = evaluate_gate_v2(_req("bar_evaluation_summary", p, "p_is", start="2020-01-03"), profiles_dir=tmp_path)
     assert v_sub.status == "indeterminate" and v_sub.reason == "split_extends_beyond_window"
     assert v_sub.checks["ic"].statistic is None
-    # Narrow window ending strictly before train_end date remains valid.
-    v_early = evaluate_gate_v2(
-        _req("bar_evaluation_summary", p, "p_is", start="2020-01-03", end="2020-01-15"), profiles_dir=tmp_path,
-    )
-    assert v_early.status == "passed" and v_early.checks["ic"].statistic == pytest.approx(0.64 / 13)
+    assert v_sub.statistics["n_valid"] is None
 
     s_bad = _bar_summary(_IS_DAYS, oos_rows=_OOS_DAYS)
     s_bad["splits"]["train"]["train_end"] = s_bad["splits"]["oos"]["train_end"] = "2020-01-18"
@@ -1881,16 +1877,81 @@ def test_nere3720_p0_1_zero_purge_narrow_window_boundary(
     )
     assert ev.splits["train"]["horizons"][0]["split_purged_count"] == 0
     sum_path, _, _ = _write_and_ingest_bar_eval(tmp_path, f"narrow_{direction}", ev, cal)
-    # Boundary-touching narrow window (2026-01-02..2026-01-02) must fail closed.
-    v_touch = evaluate_gate_v2(
-        _req("bar_evaluation_summary", sum_path, "reverse", direction=direction, start="2026-01-02", end="2026-01-02"),
+    # With verified calendar_identity, narrow windows filter by availability clock (excluding 03:00->04:00).
+    for win_day in ("2026-01-02", "2026-01-01"):
+        v_ver = evaluate_gate_v2(
+            _req("bar_evaluation_summary", sum_path, "reverse", direction=direction, start=win_day, end=win_day),
+            profiles_dir=tmp_path,
+        )
+        assert (v_ver.status, v_ver.checks["pos"].statistic) == ("passed", pytest.approx(1.0))
+    # Without verifiable calendar_identity, narrow zero-purge window fails closed.
+    raw = json.loads(sum_path.read_text(encoding="utf-8"))
+    raw["calendar_identity"] = {}
+    unver_path = tmp_path / f"narrow_unver_{direction}.json"
+    unver_path.write_text(json.dumps(raw), encoding="utf-8")
+    v_unver = evaluate_gate_v2(
+        _req("bar_evaluation_summary", unver_path, "reverse", direction=direction, start="2026-01-02", end="2026-01-02"),
         profiles_dir=tmp_path,
     )
-    assert v_touch.status == "indeterminate" and v_touch.reason == "split_extends_beyond_window"
-    assert v_touch.checks["pos"].statistic is None
-    # Strictly earlier narrow window (2026-01-01..2026-01-01) remains valid and uncontaminated.
-    v_early = evaluate_gate_v2(
-        _req("bar_evaluation_summary", sum_path, "reverse", direction=direction, start="2026-01-01", end="2026-01-01"),
-        profiles_dir=tmp_path,
-    )
-    assert (v_early.status, v_early.checks["pos"].statistic) == ("passed", pytest.approx(1.0))
+    assert v_unver.status == "indeterminate" and v_unver.reason == "split_extends_beyond_window"
+    assert v_unver.checks["pos"].statistic is None and v_unver.statistics["n_valid"] is None
+
+
+@pytest.fixture(scope="module")
+def _nere3720_overnight_cme_fixture(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, list[tuple[Path, Path, str]]]:
+    import pandas as pd
+    from backtest_and_analysis.time_series import BarReturnLabeler, evaluate_bars
+    from utils.session_calendar import SessionCalendar
+
+    root = tmp_path_factory.mktemp("nere3720_cme")
+    cal = SessionCalendar("CME", "2026-01-05", "2026-01-06")
+    times = cal.bar_grid("4h").timestamp_utc
+    _prof(root, "p", [
+        _chk("pos", "positive_ic_ratio", ">=", 0.9, seg="train"),
+        _chk("n", "valid_cross_sections", ">=", 1, seg="train"),
+    ])
+    artifacts: list[tuple[Path, Path, str]] = []
+    for shock in (-1, 1):
+        bars = pd.DataFrame([
+            dict(
+                timestamp_utc=t, instrument_id=a, frequency="4h", open=100.0, high=105.0, low=95.0,
+                close=100.0 + r * (shock if i == 7 else -1), volume=10.0, is_complete=True,
+                factor_value=float(r), source="synthetic", data_version="v1",
+            )
+            for i, t in enumerate(times) for r, a in enumerate("ABCD", 1)
+        ])
+        ev = evaluate_bars(
+            bars, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode="cross_sectional",
+            n_quantiles=2, split={"train_end": "2026-01-06 01:00Z", "oos_start": "2026-01-06 10:00Z"},
+        )
+        assert ev.splits["train"]["horizons"][0]["split_purged_count"] == 0
+        artifacts.append(_write_and_ingest_bar_eval(root, f"shock_{shock}", ev, cal))
+    return root, artifacts
+
+
+@pytest.mark.parametrize("direction", [-1, "auto_from_is_mean_ic"])
+@pytest.mark.parametrize("narrow", [True, False])
+def test_nere3720_overnight_train_clock(
+    _nere3720_overnight_cme_fixture: tuple[Path, list[tuple[Path, Path, str]]],
+    narrow: bool, direction: int | str,
+) -> None:
+    """NERE-3720 R1 P0-1 & P1-1 (I1/I2): overnight 4h CME bar excluded by availability clock; n_valid matches split."""
+    root, artifacts = _nere3720_overnight_cme_fixture
+    outcomes = []
+    for summary, db, identity in artifacts:
+        for kind, path, ref in (
+            ("bar_evaluation_summary", summary, {}),
+            ("duckdb_bar_evaluation", db, {"identity_hash": identity}),
+        ):
+            start, end = ("2026-01-05", "2026-01-05") if narrow else ("2026-01-04", "2026-01-06")
+            verdict = evaluate_gate_v2(
+                _req(kind, path, direction=direction, start=start, end=end, ref_extra=ref), profiles_dir=root,
+            )
+            assert verdict.checks["n"].statistic == verdict.statistics["n_valid"] == 5
+            assert verdict.statistics["resolved_direction"] == -1
+            if narrow:
+                outcomes.append((verdict.status, verdict.checks["pos"].statistic))
+    if narrow:
+        assert outcomes == [outcomes[0]] * 4 and outcomes[0] in {("passed", 1.0), ("indeterminate", None)}
