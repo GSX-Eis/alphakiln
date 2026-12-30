@@ -42,6 +42,7 @@ READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "slots/frame_helpers.py",
     "slots/intraday_clock.py",
     "slots/intraday_protocol.py",
+    "slots/intraday_tensor_stage1.py",
     "slots/pit_manifest.py",
     "time_axis/frequency.py",
     "time_axis/schedule.py",
