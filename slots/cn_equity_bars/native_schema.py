@@ -2,14 +2,23 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import date, datetime
+from itertools import count
+import os
+from pathlib import Path
+import stat
+import threading
 from types import MappingProxyType
+from typing import Any
+import weakref
 
 import duckdb
 import numpy as np
 import pandas as pd
 
 from utils.bars.catalog import identifier
+from utils.data_store import unwrap_guarded_connection
 
 PROVIDER_KIND, MARKET_DOMAIN, TIMEZONE, CALENDAR_ID = 'cn_equity_bars', 'cn_equity', 'Asia/Shanghai', 'XSHG'
 BAR_KEYS: tuple[str, ...] = ('instrument_id', 'timestamp_utc', 'session_id')
@@ -67,14 +76,128 @@ def assert_single_ref_date(conn: duckdb.DuckDBPyConnection) -> date:
     return _to_date(ref_val)
 
 
+_JOIN_KEY_CACHE_LOCK, _JOIN_KEY_CONN_SEQ, _MAX_VERIFIED_RANGES = threading.RLock(), count(1), 64
+
+
+@dataclass
+class _ConnJoinKeyState:
+    token: int
+    catalog_gens: dict[tuple[str, str, tuple[int, int, int, int, int]], str | None] = field(default_factory=dict)
+    verified: dict[tuple[Any, ...], list[tuple[frozenset[str] | None, date | None, date | None]]] = field(default_factory=dict)
+
+
+_JOIN_KEY_CONN_STATES: weakref.WeakKeyDictionary[Any, _ConnJoinKeyState] = weakref.WeakKeyDictionary()
+
+
+def _file_stat_sig(resolved: Path, orig: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        if orig.resolve(strict=True) != resolved or os.path.lexists(f'{resolved}.wal') or os.path.lexists(f'{orig}.wal'):
+            return None
+        st = resolved.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) if (stat.S_ISREG(st.st_mode) and st.st_size > 0) else None
+    except OSError:
+        return None
+
+
+def _resolve_ro_table_rev(conn: Any, state: _ConnJoinKeyState, table: str) -> tuple[Any, ...] | None:
+    """Resolve current catalog/schema/file revision for ``main.<table>``; return None fail-closed."""
+    try:
+        rows = conn.execute(
+            "SELECT current_database(), database_name, path, readonly "
+            "FROM duckdb_databases() WHERE NOT internal AND (database_name = current_database() OR database_name = 'main')"
+        ).fetchall()
+    except (duckdb.Error, TypeError, ValueError, RuntimeError, AttributeError):
+        return None
+    cur_row = None
+    for row in rows:
+        if len(row) != 4:
+            return None
+        cur_db, db_name, raw_path, readonly = row
+        if db_name == 'main' and db_name != cur_db:
+            return None
+        if db_name == cur_db:
+            cur_row = (db_name, raw_path, readonly)
+    if cur_row is None or cur_row[2] is not True or not isinstance(cur_row[1], str) or cur_row[1].strip() in ('', ':memory:'):
+        return None
+    db_name, raw_path, _ = cur_row
+    orig = Path(raw_path.strip())
+    try:
+        resolved = orig.resolve(strict=True)
+    except OSError:
+        return None
+    sig = _file_stat_sig(resolved, orig)
+    if sig is None:
+        return None
+    cat_key = (db_name, str(resolved), sig)
+    with _JOIN_KEY_CACHE_LOCK:
+        has_gen = cat_key in state.catalog_gens
+        gen = state.catalog_gens.get(cat_key)
+    if not has_gen:
+        gen = None
+        try:
+            if conn.execute(
+                "SELECT 1 FROM duckdb_tables() WHERE database_name = ? AND schema_name = 'meta' AND table_name = 'cache_revision' LIMIT 1",
+                [db_name],
+            ).fetchone():
+                rev_rows = conn.execute(f'SELECT generation FROM {identifier(db_name)}.meta.cache_revision').fetchall()
+                if len(rev_rows) != 1 or not isinstance(rev_rows[0][0], str) or not rev_rows[0][0].strip():
+                    return None
+                gen = rev_rows[0][0]
+        except (duckdb.Error, TypeError, ValueError, RuntimeError, AttributeError):
+            return None
+        with _JOIN_KEY_CACHE_LOCK:
+            state.catalog_gens[cat_key] = gen
+    return (state.token, db_name, 'main', table, str(resolved), sig, gen)
+
+
+def _range_covers(verified: tuple[frozenset[str] | None, date | None, date | None], req_ids: frozenset[str] | None, req_start: date | None, req_end: date | None) -> bool:
+    v_ids, v_start, v_end = verified
+    if v_ids is not None and (req_ids is None or not (req_ids <= v_ids)):
+        return False
+    return (v_start is None and v_end is None) or (None not in (req_start, req_end, v_start, v_end) and v_start <= req_start and req_end <= v_end)
+
+
+def _record_verified_range(ranges: list[tuple[frozenset[str] | None, date | None, date | None]], req_ids: frozenset[str] | None, req_start: date | None, req_end: date | None) -> None:
+    new_start, new_end, kept = req_start, req_end, []
+    for entry in ranges:
+        v_ids, v_start, v_end = entry
+        if v_ids == req_ids and None not in (new_start, new_end, v_start, v_end) and (v_start - new_end).days <= 1 and (new_start - v_end).days <= 1:
+            new_start, new_end = min(new_start, v_start), max(new_end, v_end)
+        elif not _range_covers((req_ids, new_start, new_end), v_ids, v_start, v_end):
+            kept.append(entry)
+    kept.append((req_ids, new_start, new_end))
+    ranges[:] = kept[-_MAX_VERIFIED_RANGES:]
+
+
 def assert_unique_join_keys(conn: duckdb.DuckDBPyConnection, table: str, *, instruments: Sequence[str] | None = None, start_date: date | None = None, end_date: date | None = None) -> None:
+    has_dates = start_date is not None and end_date is not None
+    req_start, req_end = (_to_date(start_date), _to_date(end_date)) if has_dates else (None, None)
+    req_ids = frozenset(instruments) if instruments is not None else None
+    state: _ConnJoinKeyState | None = None
+    rev_key: tuple[Any, ...] | None = None
+    if (req_ids is None or bool(req_ids)) and (not has_dates or (req_start is not None and req_end is not None and req_start <= req_end)):
+        raw_conn = unwrap_guarded_connection(conn)
+        with _JOIN_KEY_CACHE_LOCK:
+            if (state := _JOIN_KEY_CONN_STATES.get(raw_conn)) is None:
+                try:
+                    state = _ConnJoinKeyState(token=next(_JOIN_KEY_CONN_SEQ))
+                    _JOIN_KEY_CONN_STATES[raw_conn] = state
+                except TypeError:
+                    state = None
+        if state is not None and (rev_key := _resolve_ro_table_rev(conn, state, table)) is not None:
+            with _JOIN_KEY_CACHE_LOCK:
+                if any(_range_covers(r, req_ids, req_start, req_end) for r in state.verified.get(rev_key, ())):
+                    return
     require_native_table(conn, table, required_columns=('instrument_id', 'trade_date'))
-    clauses = [*(['instrument_id IN (SELECT unnest(?))'] if instruments is not None else []), *(['CAST(trade_date AS DATE) BETWEEN ? AND ?'] if start_date is not None and end_date is not None else [])]
-    params: list[object] = [*([list(instruments)] if instruments is not None else []), *([start_date, end_date] if start_date is not None and end_date is not None else [])]
+    clauses = [*(['instrument_id IN (SELECT unnest(?))'] if instruments is not None else []), *(['CAST(trade_date AS DATE) BETWEEN ? AND ?'] if has_dates else [])]
+    params: list[object] = [*([list(instruments)] if instruments is not None else []), *([req_start, req_end] if has_dates else [])]
     where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ''
     bad = conn.execute(f'SELECT instrument_id, CAST(trade_date AS DATE) AS td, count(*) FROM main.{identifier(table)}{where_clause} GROUP BY 1, 2 HAVING instrument_id IS NULL OR td IS NULL OR count(*) > 1 LIMIT 1', params).fetchone()
     if bad is not None:
         raise NativeSchemaError(NATIVE_JOIN_KEY_DUPLICATE, f'{table} invalid/duplicate key ({bad[0]!r}, {bad[1]}, n={bad[2]})')
+    if state is not None and rev_key is not None:
+        with _JOIN_KEY_CACHE_LOCK:
+            _record_verified_range(state.verified.setdefault(rev_key, []), req_ids, req_start, req_end)
 
 
 _CORE_BAR_COLS: tuple[str, ...] = ('open', 'high', 'low', 'close', 'volume')

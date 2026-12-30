@@ -15,7 +15,7 @@ from utils.market_db.identity import slot_market_db_identity
 from utils.slots.batch_bar_context import (
     BatchMaterializationResult, BatchSharedBarContext, DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES,
     _ACTIVE_BATCH_SHARED_BAR_SCOPE, _BAR_KEYS, _BATCH_RELEASE_ATTRS, _ContextScope, _FrozenBarEntry,
-    _FrozenFrame, _GRID_KEY_COLUMNS, _INVALID, _batch_group_key, _build_shared_bar_key,
+    _FrozenFrame, _GRID_KEY_COLUMNS, _INVALID, _SafeFrozenFrame, _batch_group_key, _build_shared_bar_key,
     _frame_digest_no_attrs, _freeze_column, _hash_expected_grid, _is_utc_tz, _normalize_as_of_key,
     _opt_str, _release_factor_batch_frames, _resolve_bar_feed_revision, _snapshot_factor_batch_frames,
     _validate_non_bool_int, get_active_batch_shared_bar_context,
@@ -204,13 +204,13 @@ def _commit_deferred_cache_hits(deferred_hits: Sequence[_DeferredCacheHit], resu
 def _reduce_frozen_chunk(
     factor: Any, chunk_grid: pd.DataFrame, pool_mask_fn: Callable[..., Any] | None, intraday_streaming: Any,
 ) -> pd.DataFrame:
-    """Run structurally per-session Stage-1 reducer on a read-only chunk, preserving writeable=False."""
+    """Run structurally per-session Stage-1 reducer on a read-only chunk with chunk-level O(1) freezing."""
     return intraday_streaming.reduce_stage1_bar_grid(
         factor,
         chunk_grid,
         pool_mask_fn=pool_mask_fn,
         per_session=True,
-        prepare_slice=lambda sub: _FrozenFrame.from_dataframe(sub).checkout(),
+        read_only=True,
     )
 
 
@@ -251,7 +251,7 @@ def _process_shared_two_stage_chunk(
                 st.merged_cals.update(c_cals)
                 st.last_attrs = dict(c_bars.attrs)
                 if read_meta is None and not c_grid.empty:
-                    c_grid = _FrozenFrame.from_dataframe(c_grid).checkout()
+                    c_grid = _SafeFrozenFrame.from_dataframe(c_grid).checkout()
                 st.daily_parts.append(_reduce_frozen_chunk(st.member.factor, c_grid, st.pool_mask_fn, intraday_streaming))
             finally:
                 del c_bars, c_grid
@@ -430,5 +430,6 @@ def batch_materialize_bar_factors(
 
 __all__ = [
     "BatchMaterializationResult", "BatchSharedBarContext", "DEFAULT_BATCH_SIZE",
-    "DEFAULT_MAX_ENTRIES", "batch_materialize_bar_factors", "get_active_batch_shared_bar_context",
+    "DEFAULT_MAX_ENTRIES", "_SafeFrozenFrame", "batch_materialize_bar_factors",
+    "get_active_batch_shared_bar_context",
 ]

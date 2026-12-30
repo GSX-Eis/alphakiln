@@ -2930,3 +2930,413 @@ def test_dynamic_pool_three_stock_reentry_binary_bit_isolation_cb1(
                 )
             else:
                 assert gate.ok and gate.causal_passed and gate.failure_reason is None, (case, gate)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3705: BatchSharedCausalGateContext (S1-1), Hard Gate A-1 (S1-2), I7 (S1-5)
+# ---------------------------------------------------------------------------
+def assert_existing_probe_parity(reference, candidate) -> None:
+    """Hard gate A-1 (NERE-3701 R3 P1-3): verify all 3 probes have valid_finite_count > 0 and exact parity."""
+    for probe in ("future_factor_probe", "dynamic_pool_out_of_pool_isolation", "dynamic_pool_union_truncation"):
+        assert reference[probe]["valid_finite_count"] > 0
+        assert candidate[probe] == reference[probe]
+
+
+@pytest.fixture(scope="module")
+def _nere3705_dyn_pool_18d_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[str]]:
+    """18-session cn_equity_bars DB with split factor jump, halt gap, and dynamic pool reentry."""
+    from datetime import date, datetime, timedelta, timezone
+    from utils.data_revision import advance_revision
+    from utils.market_db.storage import embed_market_db_profile
+    from fixtures.native_cn_equity_mini import make_cn_equity_bars_profile
+
+    db_path = tmp_path_factory.mktemp("nere3705_dyn18") / "dyn18.duckdb"
+    days: list[date] = []
+    cal_rows: list[tuple[date, bool]] = []
+    cur = date(2026, 1, 5)
+    while len(days) < 18:
+        is_open = cur.weekday() < 5
+        cal_rows.append((cur, is_open))
+        if is_open:
+            days.append(cur)
+        cur += timedelta(days=1)
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600036.XSHG"]
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute("CREATE TABLE main.ref_trading_calendar (exchange VARCHAR, trade_date DATE, is_open BOOLEAN)")
+        conn.executemany("INSERT INTO main.ref_trading_calendar VALUES ('XSHG', ?, ?)", cal_rows)
+        conn.execute("CREATE TABLE main.ref_security_master (instrument_id VARCHAR, list_date DATE, delist_date DATE, exchange VARCHAR, board VARCHAR, security_type VARCHAR)")
+        conn.executemany(
+            "INSERT INTO main.ref_security_master VALUES (?, DATE '2020-01-01', NULL, ?, 'main', 'stock')",
+            [(i, "XSHE" if i.endswith(".XSHE") else "XSHG") for i in insts],
+        )
+        conn.execute("CREATE TABLE main.market_bars_1d (instrument_id VARCHAR, timestamp_utc TIMESTAMPTZ, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, is_complete BOOLEAN)")
+        conn.execute("CREATE TABLE main.equity_adjustment_factors_1d (instrument_id VARCHAR, trade_date DATE, factor DOUBLE, ref_date DATE)")
+        conn.execute("CREATE TABLE main.equity_daily_limits_and_halt (instrument_id VARCHAR, trade_date DATE, pre_close DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused BOOLEAN)")
+        bar_rows, adj_rows, halt_rows = [], [], []
+        for idx_i, inst in enumerate(insts):
+            base = 10.0 + 3.0 * idx_i
+            for t, d in enumerate(days):
+                ts = datetime(d.year, d.month, d.day, 7, 0, tzinfo=timezone.utc)
+                factor_val = 1.0 if t < 9 else (2.0 if idx_i % 2 == 0 else 1.5)
+                halted = inst == "000002.XSHE" and t in (6, 7)
+                px = (base + 0.35 * t + 0.2 * ((t + idx_i) % 3)) / factor_val
+                adj_rows.append((inst, d, factor_val, days[-1]))
+                halt_rows.append((inst, d, px * 0.99, px * 1.1, px * 0.9, halted))
+                if not halted:
+                    vol = 1000.0 * (1.0 + 0.1 * t) * factor_val
+                    bar_rows.append((inst, ts, px * 0.995, px * 1.01, px * 0.99, px, vol, px * vol, True))
+        conn.executemany("INSERT INTO main.market_bars_1d VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", bar_rows)
+        conn.executemany("INSERT INTO main.equity_adjustment_factors_1d VALUES (?, ?, ?, ?)", adj_rows)
+        conn.executemany("INSERT INTO main.equity_daily_limits_and_halt VALUES (?, ?, ?, ?, ?, ?)", halt_rows)
+        advance_revision(conn)
+    embed_market_db_profile(
+        db_path,
+        make_cn_equity_bars_profile(
+            db_id="nere3705_dyn18",
+            coverage_start=days[0].isoformat(),
+            coverage_end=days[-1].isoformat(),
+        ),
+    )
+    return db_path, [d.isoformat() for d in days]
+
+
+def test_nere3705_s1_1_batch_shared_causal_gate_isolation_and_hits(
+    _nere3705_dyn_pool_18d_db: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3705 S1-1 (I1): BatchSharedCausalGateContext shares read-only loads, blocks in-place writes, and isolates mutable objects/attrs."""
+    from backtest_and_analysis.evaluation.causal_gate import (
+        BatchSharedCausalGateContext,
+        verify_factor_causality,
+    )
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db_path, days = _nere3705_dyn_pool_18d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+
+    class _CleanRetFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def __init__(self, *args, scale: float = 1.0, **kwargs):
+            self.scale = scale
+            super().__init__(*args, **kwargs)
+
+        def _get_cache_inputs(self) -> dict[str, object]:
+            return {"scale": self.scale}
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=(data["close"] / ma - 1.0) * self.scale)
+
+    class _InplaceNumericMutator(_CleanRetFactor):
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            data["close"].to_numpy()[0] = 99999.0
+            return super().calculate_factor(data)
+
+    class _MutableObjectAndAttrsMutator(_CleanRetFactor):
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            if "extra_mut" in data.columns:
+                data["extra_mut"].iloc[0].append("poison")
+            data.attrs["custom_poison"] = ["bad"]
+            return super().calculate_factor(data)
+
+    class _ObserverPeer(_CleanRetFactor):
+        def __init__(self, *args, **kwargs):
+            self.seen_extra: list[Any] = []
+            self.seen_poison_attr = False
+            super().__init__(*args, **kwargs)
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            if "extra_mut" in data.columns:
+                self.seen_extra.append(list(data["extra_mut"].iloc[0]))
+            if "custom_poison" in data.attrs:
+                self.seen_poison_attr = True
+            return super().calculate_factor(data)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        common = dict(stock_pool=insts, slot=slot, analysis_mode="cross_sectional")
+        ref_b = verify_factor_causality(
+            _CleanRetFactor(None, "ref_b", days[0], days[-1], scale=1.5, **common),
+            seed=42, n_truncations=2, n_pit_samples=2, use_cache=False,
+        )
+        assert ref_b.ok and ref_b.causal_passed
+
+        orig_read = slot.bar_feed.read_raw_signal_bars
+        load_calls = 0
+
+        def _counting_read_with_mut(*args, **kwargs):
+            nonlocal load_calls
+            load_calls += 1
+            df = orig_read(*args, **kwargs)
+            df["extra_mut"] = pd.Series([["ok"] for _ in range(len(df))], index=df.index, dtype=object)
+            return df
+
+        monkeypatch.setattr(slot.bar_feed, "read_raw_signal_bars", _counting_read_with_mut)
+
+        bad_ro = _InplaceNumericMutator(None, "bad_ro", days[0], days[-1], **common)
+        bad_mut = _MutableObjectAndAttrsMutator(None, "bad_mut", days[0], days[-1], **common)
+        peer_b = _ObserverPeer(None, "ref_b", days[0], days[-1], scale=1.5, **common)
+        with BatchSharedCausalGateContext() as ctx:
+            with pytest.raises(ValueError, match="read-only"):
+                verify_factor_causality(bad_ro, seed=42, n_truncations=2, n_pit_samples=2, use_cache=False)
+            res_mut = verify_factor_causality(bad_mut, seed=42, n_truncations=2, n_pit_samples=2, use_cache=False)
+            res_b = verify_factor_causality(peer_b, seed=42, n_truncations=2, n_pit_samples=2, use_cache=False)
+            assert ctx.hits >= 2
+            assert ctx.baseline_hits >= 1
+
+        assert load_calls == 1
+        assert res_mut.ok and res_mut.causal_passed
+        assert peer_b.seen_extra and all(item == ["ok"] for item in peer_b.seen_extra)
+        assert peer_b.seen_poison_attr is False
+        assert res_b.semantic_summary() == ref_b.semantic_summary()
+        assert res_b.probe_comparisons == ref_b.probe_comparisons
+        assert res_b.effective_truncation_comparisons == ref_b.effective_truncation_comparisons
+        assert res_b.effective_pit_comparisons == ref_b.effective_pit_comparisons
+
+
+@pytest.fixture(scope="module")
+def _nere3705_s1_2_clean_refs(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]]):
+    """Module-scoped solo reference gate results for S1-2 clean dynamic-pool factors."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db_path, days = _nere3705_dyn_pool_18d_db
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[5]: ["000001.XSHE", "600000.XSHG"],
+        days[10]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[14]: ["000001.XSHE", "000002.XSHE", "600036.XSHG"],
+    }
+
+    class _CleanDynFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def __init__(self, *args, win: int = 2, **kwargs):
+            self.win = win
+            super().__init__(*args, **kwargs)
+
+        def _get_cache_inputs(self) -> dict[str, object]:
+            return {"win": self.win}
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma = self.session_rolling(data, "close", self.win, min_periods=self.win, within_session=False)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / ma - 1.0)
+
+    gate_kw = dict(seed=42, n_truncations=1, n_pit_samples=1, use_cache=False)
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        common = dict(
+            slot=slot, analysis_mode="cross_sectional",
+            use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools,
+        )
+        refs = [
+            verify_factor_causality(_CleanDynFactor(None, f"clean_w{w}", days[0], days[-1], win=w, **common), **gate_kw)
+            for w in (2, 3)
+        ]
+    return _CleanDynFactor, pools, gate_kw, refs
+
+
+@pytest.mark.parametrize("suite", ["clean_batch_parity", "clean_shard_parity", "cheat_detection"])
+def test_nere3705_s1_2_a1_probe_parity_and_cheat_detection(
+    _nere3705_dyn_pool_18d_db: tuple[Path, list[str]],
+    _nere3705_s1_2_clean_refs,
+    suite: str,
+) -> None:
+    """NERE-3705 S1-2 / Hard Gate A-1 (I1/I4): assert_existing_probe_parity holds across reference, batch shared, and sharded paths, with zero cheat misses."""
+    from backtest_and_analysis.evaluation.causal_gate import (
+        batch_verify_factor_causality,
+        verify_factor_causality,
+    )
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db_path, days = _nere3705_dyn_pool_18d_db
+    clean_cls, pools, gate_kw, clean_refs = _nere3705_s1_2_clean_refs
+
+    class _LookaheadCheatFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            p = data.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index()
+            return p.shift(-1) / p - 1.0
+
+    class _OutOfPoolLeakFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            cs_mean = data.groupby("session_id")["close"].transform("mean")
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / cs_mean - 1.0)
+
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        common = dict(
+            slot=slot, analysis_mode="cross_sectional",
+            use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools,
+        )
+
+        if suite in ("clean_batch_parity", "clean_shard_parity"):
+            is_batch = suite == "clean_batch_parity"
+            factors = [clean_cls(None, f"clean_w{w}", days[0], days[-1], win=w, **common) for w in (2, 3)]
+            cand_out = batch_verify_factor_causality(factors, batch_size=(2 if is_batch else 1), **gate_kw)
+            if is_batch:
+                assert cand_out.batches == 1 and cand_out.stats["hits"] == 1 and cand_out.stats["baseline_hits"] == 1
+            else:
+                assert cand_out.batches == 2
+            for ref_r, cand_r in zip(clean_refs, cand_out.results, strict=True):
+                assert ref_r.ok and ref_r.causal_passed
+                assert_existing_probe_parity(ref_r.probe_comparisons, cand_r.probe_comparisons)
+                assert cand_r.semantic_summary() == ref_r.semantic_summary()
+            return
+
+        def _make_cheats() -> list[FactorBase]:
+            return [
+                _LookaheadCheatFactor(None, "cheat_lookahead", days[0], days[-1], **common),
+                _OutOfPoolLeakFactor(None, "cheat_oop", days[0], days[-1], **common),
+            ]
+
+        ref_results = [verify_factor_causality(f, **gate_kw) for f in _make_cheats()]
+        batch_out = batch_verify_factor_causality(_make_cheats(), batch_size=2, **gate_kw)
+        shard_out = batch_verify_factor_causality(_make_cheats(), batch_size=1, **gate_kw)
+        assert batch_out.batches == 1 and batch_out.stats["hits"] == 1 and batch_out.stats["baseline_hits"] == 1
+        assert shard_out.batches == 2
+        for idx in (0, 1):
+            ref_r, bat_r, shd_r = ref_results[idx], batch_out.results[idx], shard_out.results[idx]
+            assert ref_r.ok is False and ref_r.causal_passed is False
+            assert (bat_r.ok, bat_r.causal_passed, bat_r.failure_reason) == (False, False, ref_r.failure_reason)
+            assert (shd_r.ok, shd_r.causal_passed, shd_r.failure_reason) == (False, False, ref_r.failure_reason)
+
+
+def assert_cold_gate_scale_parity(ref_frame: pd.DataFrame, scaled_frame: pd.DataFrame, ref_gate, scaled_gate) -> None:
+    """NERE-3705 R2 P1-3: assert cross-scale finite values, NaN mask, and cold causal gate outcome parity."""
+    cols = ["timestamp_utc", "instrument_id"]
+    ref = ref_frame.set_index(cols)["factor_value"].sort_index()
+    scaled = scaled_frame.set_index(cols)["factor_value"].sort_index()
+    assert ref.notna().any()
+    pd.testing.assert_index_equal(ref.index, scaled.index)
+    np.testing.assert_array_equal(ref.isna(), scaled.isna())
+    np.testing.assert_allclose(ref, scaled, rtol=1e-7, atol=1e-9, equal_nan=True)
+    assert (ref_gate.ok, ref_gate.causal_passed, ref_gate.price_scale_invariant) == (
+        scaled_gate.ok, scaled_gate.causal_passed, scaled_gate.price_scale_invariant,
+    )
+
+
+@pytest.fixture(scope="module")
+def _nere3705_s1_5_unscaled_ref(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]]):
+    """Module-scoped unscaled batch cold-gate baseline for P1-3 cross-scale numeric parity."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    src_db, days = _nere3705_dyn_pool_18d_db
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+
+    class _DimlessFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def __init__(self, *args, **kwargs):
+            self.captured_full: pd.DataFrame | None = None
+            super().__init__(*args, **kwargs)
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            out = data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / ma - 1.0)
+            if self.captured_full is None or len(out) > len(self.captured_full):
+                self.captured_full = out.copy()
+            return out
+
+    class _NominalPriceFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"])
+
+    gate_kw = dict(seed=42, n_truncations=1, n_pit_samples=1, use_cache=False)
+    with duckdb.connect(str(src_db), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        common = dict(stock_pool=insts, slot=slot, analysis_mode="cross_sectional")
+        dim_f = _DimlessFactor(None, "dim", days[0], days[-1], **common)
+        nom_f = _NominalPriceFactor(None, "nom", days[0], days[-1], **common)
+        bat = batch_verify_factor_causality([dim_f, nom_f], batch_size=4, **gate_kw)
+    assert dim_f.captured_full is not None
+    return _DimlessFactor, _NominalPriceFactor, insts, gate_kw, dim_f.captured_full, bat.results[0], bat.results[1]
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_nere3705_s1_5_i7_batch_shared_causal_gate_scale_invariance(
+    _nere3705_dyn_pool_18d_db: tuple[Path, list[str]],
+    _nere3705_s1_5_unscaled_ref,
+    tmp_path: Path,
+    scale_k: float,
+) -> None:
+    """NERE-3705 S1-5 / P1-3 (I7): batch shared cold causal gate preserves cross-scale numeric values and gate parity."""
+    import shutil
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    src_db, days = _nere3705_dyn_pool_18d_db
+    dim_cls, nom_cls, insts, gate_kw, ref_dim_frame, ref_dim_gate, ref_nom_gate = _nere3705_s1_5_unscaled_ref
+
+    scaled_db = tmp_path / f"i7_gate_{scale_k}.duckdb"
+    shutil.copy2(src_db, scaled_db)
+    with duckdb.connect(str(scaled_db)) as rw:
+        rw.execute(
+            "UPDATE main.market_bars_1d SET open = open * ?, high = high * ?, low = low * ?, close = close * ?, volume = volume / ?",
+            [scale_k, scale_k, scale_k, scale_k, scale_k],
+        )
+        rw.execute(
+            "UPDATE main.equity_daily_limits_and_halt SET pre_close = pre_close * ?, high_limit = high_limit * ?, low_limit = low_limit * ?",
+            [scale_k, scale_k, scale_k],
+        )
+
+    with duckdb.connect(str(scaled_db), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+        common = dict(stock_pool=insts, slot=slot, analysis_mode="cross_sectional")
+        dim_f = dim_cls(None, "dim", days[0], days[-1], **common)
+        nom_f = nom_cls(None, "nom", days[0], days[-1], **common)
+        bat = batch_verify_factor_causality([dim_f, nom_f], batch_size=4, **gate_kw)
+        assert bat.stats["hits"] == 1
+        assert dim_f.captured_full is not None
+        assert_cold_gate_scale_parity(ref_dim_frame, dim_f.captured_full, ref_dim_gate, bat.results[0])
+        assert bat.results[0].price_scale_invariant is True
+        assert bat.results[1].price_scale_invariant is False
+        assert bat.results[1].semantic_summary() == ref_nom_gate.semantic_summary()
+        for i, (cls, name) in enumerate(((dim_cls, "dim"), (nom_cls, "nom"))):
+            solo = verify_factor_causality(cls(None, name, days[0], days[-1], **common), **gate_kw)
+            assert bat.results[i].semantic_summary() == solo.semantic_summary()
+
+
+def test_nere3705_r2_p1_1_uncached_non_pit_batch_preserves_checks(tmp_path: Path) -> None:
+    """NERE-3705 R2 P1-1: cache-bypassed non-PIT factor in batch_verify_factor_causality matches reference checks."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+    from fixtures.native_cn_equity_mini import OPEN_DAYS, build_native_cn_equity_mini_db
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    class LocalTransform(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            close = data["close"].to_numpy()
+            close[:] *= 2
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=close / data["open"])
+
+    db = build_native_cn_equity_mini_db(tmp_path / "mini.duckdb", include_5m=False)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        slot = build_cn_equity_bars(conn, frequency="1d")
+
+        def make():
+            return LocalTransform(
+                None, "f", str(OPEN_DAYS[0]), str(OPEN_DAYS[-1]),
+                stock_pool=["000001.XSHE"], slot=slot, analysis_mode="cross_sectional", pit_enabled=False,
+            )
+
+        opts = dict(use_cache=False, n_truncations=2, n_pit_samples=1, seed=42)
+        ref = verify_factor_causality(make(), **opts)
+        run = batch_verify_factor_causality([make()], **opts)
+        assert run.stats["bypasses"] == 1
+        assert run.results[0].semantic_summary() == ref.semantic_summary()

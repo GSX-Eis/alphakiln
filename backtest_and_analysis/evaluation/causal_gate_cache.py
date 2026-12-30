@@ -1014,6 +1014,30 @@ def build_causal_gate_cache_key(
 _COMPARISON_KEYS = ("effective_truncation_comparisons", "effective_pit_comparisons")
 _RUNTIME_KEYS = ("use_cache", "cache_hit", "resolved_cache_dir", "effective_cache_paths")
 _NEW_KEYS = {*_COMPARISON_KEYS, *_RUNTIME_KEYS, "adjustment_policy"}
+_OPT_KEYS = frozenset({"probe_comparisons"})
+_PROBE_ENTRY_KEYS = frozenset({
+    "passed", "comparisons", "valid_finite_count", "nan_mismatch_count", "max_abs_diff", "failure_reason",
+})
+
+
+def _valid_probe_comparisons(probes: Any) -> bool:
+    if not isinstance(probes, dict):
+        return False
+    for name, row in probes.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(row, dict) or set(row) != _PROBE_ENTRY_KEYS:
+            return False
+        if type(row["passed"]) is not bool:
+            return False
+        for k in ("comparisons", "valid_finite_count", "nan_mismatch_count"):
+            if type(row[k]) is not int or row[k] < 0:
+                return False
+        md = row["max_abs_diff"]
+        if md is not None and (type(md) is bool or not isinstance(md, (int, float)) or not math.isfinite(float(md))):
+            return False
+        fr = row["failure_reason"]
+        if fr is not None and not isinstance(fr, str):
+            return False
+    return True
 
 
 def _valid_comparisons(rows: Any, cutoffs: list[str]) -> bool:
@@ -1070,7 +1094,9 @@ def load_causal_gate_cache(
         g = pl.get("gate_result") if isinstance(pl, dict) else None
         if (not isinstance(pl, dict) or set(pl.keys()) != _PAYLOAD_KEYS or pl.get("cache_schema") != _CACHE_SCHEMA
                 or pl.get("cache_key") != cache_key or not isinstance(g, dict)
-                or set(g) not in (fields, fields - _NEW_KEYS)):
+                or (set(g) - _OPT_KEYS) not in (fields - _OPT_KEYS, fields - _OPT_KEYS - _NEW_KEYS)):
+            return None
+        if "probe_comparisons" in g and not _valid_probe_comparisons(g["probe_comparisons"]):
             return None
         validate_evidence_fn(g)
         if "adjustment_policy" in g:

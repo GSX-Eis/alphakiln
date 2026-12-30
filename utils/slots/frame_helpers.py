@@ -43,8 +43,14 @@ def _copy_flat_dict(item: dict) -> dict:
     return dict(item) if isinstance(item, dict) and all(v is None or v is pd.NaT or isinstance(v, _FLAT_ATOMS) for v in item.values()) else copy.deepcopy(item)
 
 
+def _copy_cov_dict(item: dict) -> dict:
+    if all(isinstance(v, tuple) and all(x is None or x is pd.NaT or isinstance(x, _FLAT_ATOMS) for x in v) for v in item.values()):
+        return dict(item)
+    return copy.deepcopy(item)
+
+
 def _clone_slot_attrs(attrs: dict) -> dict:
-    return {k: (dict(v) if k in ('raw_coverage_by_instrument', 'raw_coverage_by_key') and isinstance(v, dict)
+    return {k: (_copy_cov_dict(v) if k in ('raw_coverage_by_instrument', 'raw_coverage_by_key') and isinstance(v, dict)
                 else _copy_flat_dict(v) if k == 'calendar_hash' and isinstance(v, dict)
                 else [_copy_flat_dict(x) for x in v] if k == 'instrument_metadata' and isinstance(v, list)
                 else list(v) if isinstance(v, list) and all(x is None or x is pd.NaT or isinstance(x, _FLAT_ATOMS) for x in v)

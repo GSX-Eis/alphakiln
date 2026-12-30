@@ -2077,6 +2077,7 @@ def test_cache_evidence_replay_and_bypass(_cold_gate_evidence, monkeypatch):
     assert any(p["cache_hit"] and p["cache_enabled"] for p in hot.effective_cache_paths)
     assert hot.effective_truncation_comparisons == cold.effective_truncation_comparisons
     assert hot.effective_pit_comparisons == cold.effective_pit_comparisons
+    assert hot.probe_comparisons == cold.probe_comparisons
     assert hot.adjustment_policy == cold.adjustment_policy == "dynamic_pit"
     assert hot.price_scale_invariant is cold.price_scale_invariant
     before = entry.stat().st_mtime_ns
