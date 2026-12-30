@@ -4,10 +4,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import date
 import json
-import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 from typing import Any
 
@@ -17,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from _jq_gapfill_isolation import run_isolated_extractor
 from data_pipeline.extractors import jq_gapfill_tier4 as t4
 from data_pipeline.extractors.jq_window_orchestrator import ChunkSpec, verify_local_chunk
 from data_pipeline.loaders import cn_equity_gapfill_specs as specs_mod
@@ -415,11 +414,12 @@ def test_ce6_standalone_isolated_pythonpath_passes_verify_local_chunk(tmp_path: 
     cfg_path = iso_dir / "ak_t4_ei_2024_2025.config.json"
     cfg_path.write_text(json.dumps(cfg, sort_keys=True, separators=(",", ":")), encoding="utf-8")
 
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["PYTHONPATH"] = str(iso_dir)
-    proc = subprocess.run(
-        [sys.executable, "-c", f"import sys; sys.path = [{str(iso_dir)!r}] + [p for p in sys.path if {str(ROOT)!r} not in p]; import jq_gapfill_tier4 as m; assert 'data_pipeline' not in sys.modules; raise SystemExit(m.main(['--config', {str(cfg_path)!r}]))"],
-        cwd=iso_dir, env=env, capture_output=True, text=True,
+    proc = run_isolated_extractor(
+        script_copy,
+        ["--config", str(cfg_path)],
+        cwd=iso_dir,
+        repo_root=ROOT,
+        extra_sys_paths=[iso_dir],
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}"
     payload = json.loads(proc.stdout.strip())

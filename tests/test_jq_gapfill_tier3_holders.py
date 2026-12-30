@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import date
 import ast
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,6 +16,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
+from _jq_gapfill_isolation import run_isolated_extractor
 from data_pipeline.extractors.jq_gapfill_tier3_holders import (
     TIER3_HOLDERS_TABLE_SPECS,
     build_tier3_holders_window_config,
@@ -563,15 +563,12 @@ finance = _Finance()
     cfg_path = iso_dir / f"ak_t3_fund_hld_{chunk.chunk_id}.config.json"
     cfg_path.write_bytes(chunk.canonical_config_bytes())
 
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["PYTHONPATH"] = str(iso_dir)
-    proc = subprocess.run(
-        [sys.executable, str(copied_script), "--config", str(cfg_path)],
-        cwd=str(iso_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = run_isolated_extractor(
+        copied_script,
+        ["--config", str(cfg_path)],
+        cwd=iso_dir,
+        repo_root=ROOT,
+        extra_sys_paths=[iso_dir],
     )
     assert proc.returncode == 0, f"isolated remote run failed: {proc.stderr}"
     payload = json.loads(proc.stdout)
@@ -600,17 +597,49 @@ def test_ce6_standalone_cli_python38_runtime_safety(tmp_path: Path) -> None:
         if isinstance(node, ast.Attribute) and node.attr in {"removesuffix", "removeprefix", "file_digest"}:
             raise AssertionError(f"Avoid Python 3.9+/3.11+ attribute {node.attr!r} in standalone remote extractor")
 
-    script = tmp_path / EXTRACTOR_PATH.name
+    run_dir = tmp_path / "py38_cli_run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    script = run_dir / EXTRACTOR_PATH.name
     shutil.copyfile(EXTRACTOR_PATH, script)
     py_exe = shutil.which("python3.8") or sys.executable
-    completed = subprocess.run(
-        [py_exe, "-I", str(script), "--help"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=True,
+    completed = run_isolated_extractor(
+        script,
+        ["--help"],
+        cwd=run_dir,
+        repo_root=ROOT,
+        extra_sys_paths=[],
+        python_executable=py_exe,
+        extra_python_args=("-I",),
     )
+    assert completed.returncode == 0, f"stderr={completed.stderr}\nstdout={completed.stdout}"
     assert "--config" in completed.stdout
+
+
+def test_ce6_help_isolates_site_packages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3749 R1 P1-1: standalone CLI --help test must block repo packages installed in site-packages."""
+    import venv
+
+    builder = venv.EnvBuilder(with_pip=False)
+    env_dir = tmp_path / "venv"
+    builder.create(env_dir)
+    executable = builder.ensure_directories(env_dir).env_exe
+    site_packages = Path(
+        subprocess.check_output(
+            [executable, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+    )
+    (site_packages / "data_pipeline.py").touch()
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "from importlib.util import find_spec\n"
+        "assert find_spec('data_pipeline') is None\n"
+        "print('--config')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "EXTRACTOR_PATH", probe)
+    monkeypatch.setattr(shutil, "which", lambda _: executable)
+    test_ce6_standalone_cli_python38_runtime_safety(tmp_path)
 
 
 # ---------------------------------------------------------------------------

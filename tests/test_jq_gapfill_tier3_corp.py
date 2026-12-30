@@ -3,10 +3,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import json
-import os
 from pathlib import Path
-import subprocess
-import sys
 from typing import Any
 
 import duckdb
@@ -14,6 +11,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
+from _jq_gapfill_isolation import run_isolated_extractor
 from data_pipeline.extractors import jq_gapfill_tier3_corp as mod
 from data_pipeline.extractors.jq_window_orchestrator import ChunkSpec, verify_local_chunk
 from data_pipeline.loaders import cn_equity_gapfill_specs as specs_mod
@@ -804,14 +802,12 @@ finance = _Finance()
     cfg_path = remote_work / f"ak_div_{chunk.chunk_id}.config.json"
     cfg_path.write_bytes(chunk.canonical_config_bytes())
 
-    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(remote_site)}
-    proc = subprocess.run(
-        [sys.executable, str(standalone_script), "--config", str(cfg_path)],
-        cwd=str(remote_work),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = run_isolated_extractor(
+        standalone_script,
+        ["--config", str(cfg_path)],
+        cwd=remote_work,
+        repo_root=ROOT,
+        extra_sys_paths=[remote_site],
     )
     assert proc.returncode == 0, f"Standalone run failed: stdout={proc.stdout}\nstderr={proc.stderr}"
     payload = json.loads(proc.stdout)
@@ -837,13 +833,12 @@ finance = _Finance()
     )[0]
     cap_cfg = remote_work / f"ak_cap_{cap_chunk.chunk_id}.config.json"
     cap_cfg.write_bytes(cap_chunk.canonical_config_bytes())
-    cap_proc = subprocess.run(
-        [sys.executable, str(standalone_script), "--config", str(cap_cfg)],
-        cwd=str(remote_work),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    cap_proc = run_isolated_extractor(
+        standalone_script,
+        ["--config", str(cap_cfg)],
+        cwd=remote_work,
+        repo_root=ROOT,
+        extra_sys_paths=[remote_site],
     )
     assert cap_proc.returncode == 0, f"Standalone cap run failed: {cap_proc.stderr}"
     cap_payload = json.loads(cap_proc.stdout)

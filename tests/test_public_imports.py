@@ -13,18 +13,117 @@ from data_pipeline.loaders.portfolio_data_to_duckdb import DATASETS, import_data
 from utils.factor_base import FactorBase
 
 
+_CLOUD_RUNTIME_FILENAMES = frozenset({"jq_factor_adapter.py", "factor_base.py"})
+_LAZY_REMOTE_EXTRACTOR_RELPATHS = frozenset({
+    "data_pipeline/extractors/jq_gapfill_tier1.py",
+    "data_pipeline/extractors/jq_gapfill_tier2.py",
+    "data_pipeline/extractors/jq_gapfill_tier3_corp.py",
+    "data_pipeline/extractors/jq_gapfill_tier3_holders.py",
+    "data_pipeline/extractors/jq_gapfill_tier4.py",
+    "data_pipeline/extractors/jq_gapfill_tier4_macro.py",
+    "data_pipeline/extractors/jq_gapfill_factors.py",
+})
+_CLOUD_JQ_ROOTS = frozenset({"jqdata", "jqfactor"})
+
+
+def _imported_module_names(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.ImportFrom):
+        return [node.module] if node.module else []
+    if isinstance(node, ast.Import):
+        return [item.name for item in node.names]
+    return []
+
+
+def _find_non_function_jq_imports(tree: ast.AST) -> list[tuple[int, str]]:
+    """Return ``(lineno, module)`` for ``jqdata``/``jqfactor`` imports outside function scopes."""
+    hits: list[tuple[int, str]] = []
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+        for mod in _imported_module_names(node):
+            if mod.split(".")[0] in _CLOUD_JQ_ROOTS:
+                hits.append((getattr(node, "lineno", 0), mod))
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(tree)
+    return hits
+
+
+def _assert_online_imports_stay_in_cloud_runtime(root: Path, *, require_all_extractors: bool = True) -> None:
+    if require_all_extractors:
+        missing = sorted(rel for rel in _LAZY_REMOTE_EXTRACTOR_RELPATHS if not (root / rel).is_file())
+        assert not missing, f"Whitelisted remote extractors missing: {missing}"
+    for name in ("utils", "data_pipeline", "factor_synthesis"):
+        pkg_dir = root / name
+        if not pkg_dir.exists():
+            continue
+        for path in pkg_dir.rglob("*.py"):
+            source = path.read_text(encoding="utf-8")
+            if source.isascii() and "jqdata" not in source and "jqfactor" not in source:
+                continue
+            tree = ast.parse(source, filename=str(path))
+            rel = path.relative_to(root).as_posix()
+            for node in ast.walk(tree):
+                modules = _imported_module_names(node)
+                assert not any(m.split(".")[0] == "jqdatasdk" for m in modules), (
+                    f"Forbidden jqdatasdk import in {rel}:{getattr(node, 'lineno', 0)}"
+                )
+                if path.name not in _CLOUD_RUNTIME_FILENAMES and rel not in _LAZY_REMOTE_EXTRACTOR_RELPATHS:
+                    assert not any(m.split(".")[0] in _CLOUD_JQ_ROOTS for m in modules), (
+                        f"Forbidden cloud import in {rel}:{getattr(node, 'lineno', 0)}: {modules}"
+                    )
+            if rel in _LAZY_REMOTE_EXTRACTOR_RELPATHS:
+                top_hits = _find_non_function_jq_imports(tree)
+                assert not top_hits, (
+                    f"Remote extractor {rel} must not import jqdata/jqfactor outside function scopes: {top_hits}"
+                )
+
+
 def test_online_imports_stay_in_cloud_runtime(monkeypatch):
     root = Path(__file__).resolve().parents[1]
-    for name in ("utils", "data_pipeline", "factor_synthesis"):
-        for path in (root / name).rglob("*.py"):
-            for node in ast.walk(ast.parse(path.read_text())):
-                modules = ([node.module] if isinstance(node, ast.ImportFrom) else
-                           [item.name for item in node.names] if isinstance(node, ast.Import) else [])
-                assert not any(m and m.split(".")[0] == "jqdatasdk" for m in modules)
-                if path.name not in {"jq_factor_adapter.py", "factor_base.py"}:
-                    assert not any(m and m.split(".")[0] in {"jqdata", "jqfactor"} for m in modules)
+    _assert_online_imports_stay_in_cloud_runtime(root)
     monkeypatch.setenv("JQ_RUNNING", "1")
     assert FactorBase._is_cloud_environment(None) is True
+
+
+@pytest.mark.parametrize(
+    ("source", "should_fail"),
+    [
+        ("import jqdata\n", True),
+        ("from jqdata import query\n", True),
+        ("import jqfactor\n", True),
+        ("from jqfactor import get_factor_values\n", True),
+        ("try:\n    import jqdata\nexcept ImportError:\n    pass\n", True),
+        ("if True:\n    from jqdata.apis import get_trade_days\n", True),
+        ("class _E:\n    import jqdata\n", True),
+        ("def _f():\n    import jqdata\n", False),
+        ("class _E:\n    def _m(self):\n        from jqfactor import get_factor_values\n", False),
+        ("async def _af():\n    import jqdata.exceptions\n", False),
+    ],
+)
+def test_remote_extractor_top_level_jq_import_guard(
+    tmp_path: Path, source: str, should_fail: bool
+) -> None:
+    """NERE-3749: whitelisted remote extractors must reject module/class-level jqdata/jqfactor imports."""
+    target = tmp_path / "data_pipeline" / "extractors" / "jq_gapfill_tier1.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(source, encoding="utf-8")
+    if should_fail:
+        with pytest.raises(AssertionError, match="outside function scopes"):
+            _assert_online_imports_stay_in_cloud_runtime(tmp_path, require_all_extractors=False)
+    else:
+        _assert_online_imports_stay_in_cloud_runtime(tmp_path, require_all_extractors=False)
+
+
+def test_remote_extractor_still_forbids_jqdatasdk(tmp_path: Path) -> None:
+    """NERE-3749: jqdatasdk remains strictly forbidden even inside functions of whitelisted extractors."""
+    target = tmp_path / "data_pipeline" / "extractors" / "jq_gapfill_factors.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("def _f():\n    import jqdatasdk\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="jqdatasdk"):
+        _assert_online_imports_stay_in_cloud_runtime(tmp_path, require_all_extractors=False)
 
 
 def test_index_import_upserts_and_bad_replace_rolls_back(tmp_path):

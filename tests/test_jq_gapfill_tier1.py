@@ -4,10 +4,8 @@ from __future__ import annotations
 import ast
 from datetime import date, timedelta
 import json
-import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 from typing import Any
 
@@ -18,6 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from _jq_gapfill_isolation import run_isolated_extractor
 from data_pipeline.extractors.jq_gapfill_tier1 import (
     TIER1_COLUMNS,
     active_stocks_in_range,
@@ -419,11 +418,13 @@ def test_ce6_standalone_remote_subprocess_isolated_pythonpath(tmp_path: Path) ->
     cfg_path = remote_dir / "ak_t1_master_full.config.json"
     cfg_path.write_bytes(chunk.canonical_config_bytes())
 
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["PYTHONPATH"] = str(remote_dir)
-    proc = subprocess.run(
-        [sys.executable, str(copied_script), "--config", str(cfg_path)],
-        cwd=str(remote_dir), env=env, capture_output=True, text=True, check=False, timeout=30,
+    proc = run_isolated_extractor(
+        copied_script,
+        ["--config", str(cfg_path)],
+        cwd=remote_dir,
+        repo_root=ROOT,
+        extra_sys_paths=[remote_dir],
+        timeout=30,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     payload = json.loads(proc.stdout.strip())
