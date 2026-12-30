@@ -2630,6 +2630,13 @@ def test_nere3717_tail_probe_coexists_with_high_priority_cutoffs_within_budget(t
         preserve_priority=period[:1],
     )
     assert len(sup_struct) <= 3 and period[0] in sup_struct and interior[-4] in sup_struct
+    pinned_out = interior[2]
+    sup_pinned = cg._supplement_active_cutoffs(
+        [pinned_out, period[0], tail], interior[10:], output_active, period, 3, rng,
+        preserve_priority=period[:1],
+        pinned_cutoffs=(pinned_out,),
+    )
+    assert len(sup_pinned) <= 3 and pinned_out in sup_pinned and output_active[-1] in sup_pinned
 
     # End-to-end dynamic pool + month-end + NaN gap boundary + tail leak within default 3-slot budget.
     slot, _ = _build_dense_declarative_slot(tmp_path, days=("2026-01-30", "2026-02-02"), frequency="60min")
@@ -2723,7 +2730,11 @@ def test_nere3717_tail_probe_coexists_with_high_priority_cutoffs_within_budget(t
 
 @pytest.mark.parametrize("seed", [42, 0])
 def test_nere3717_sparse_warmup_keeps_effective_tail_within_default_budget(seed: int) -> None:
-    """NERE-3717 R1 P1-2: warmup with trailing NaN days keeps effective tail within default 3-slot budget."""
+    """NERE-3717 R1/R2 P1-2: warmup with trailing NaN days keeps effective tail and actual evals within 3-slot budget."""
+    from unittest.mock import patch
+
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
     dates = pd.bdate_range("2024-01-02", periods=60)
     raw = pd.DataFrame(dict(date=dates, code="000001.XSHE", close=100.0 + np.arange(60), factor=1.0))
 
@@ -2742,7 +2753,21 @@ def test_nere3717_sparse_warmup_keeps_effective_tail_within_default_budget(seed:
         None, f"warmup_{seed}", str(dates[18].date()), str(dates[-1].date()),
         stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False,
     )
-    result = verify_factor_causality(factor, seed=seed, use_cache=False)
+    original = cg._run_panel_truncation_checks
+    executed: list[pd.Timestamp] = []
+
+    def count_truncations(*args, **kwargs):
+        with patch.object(cg, "_eval_panel_trunc_at", wraps=cg._eval_panel_trunc_at) as calls:
+            output = original(*args, **kwargs)
+            executed.extend(call.args[3] for call in calls.call_args_list)
+        return output
+
+    with patch.object(cg, "_run_panel_truncation_checks", count_truncations):
+        result = verify_factor_causality(factor, seed=seed, use_cache=False)
     assert result.ok
+    assert 0 < len(executed) <= 3, executed
+    assert len(executed) == len(result.truncation_cutoffs)
+    assert {ts.isoformat() for ts in executed} == set(result.truncation_cutoffs)
     assert dates[-3].isoformat() in result.truncation_cutoffs
+    assert pd.Timestamp("2024-02-29").isoformat() in result.truncation_cutoffs
     assert len(result.truncation_cutoffs) <= 3
