@@ -1,5 +1,5 @@
 """Tier 2 (`flow` schema) declarative specs, window planner, and standalone JoinQuant extractor."""
-import argparse, hashlib, importlib, json, os
+import argparse, hashlib, importlib, json
 from bisect import bisect_right
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -547,8 +547,15 @@ def extract_tier2_chunk(config: Dict[str, Any], *, jq_api: Any = None) -> Tuple[
     return out_df, {**stats, **meta}
 
 
+def _assert_targets_absent(*paths: Path) -> None:
+    """Fail closed if any target output artifact already exists (never overwrite pre-existing files)."""
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Refusing to overwrite existing output artifact: {path}")
+
+
 def run_remote_chunk(config_path: Union[Path, str], *, output_dir: Optional[Union[Path, str]] = None, jq_api: Any = None) -> Dict[str, Any]:
-    """Execute one Tier 2 chunk config and atomically emit `<prefix><chunk_id>.parquet` + `.result.json`."""
+    """Execute one Tier 2 chunk config and fail-closed emit `<prefix><chunk_id>.parquet` + `.result.json`."""
     cfg_file = Path(config_path)
     cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
     if not isinstance(cfg, dict):
@@ -557,33 +564,44 @@ def run_remote_chunk(config_path: Union[Path, str], *, output_dir: Optional[Unio
     chunk_id, dataset, prefix = str(cfg["chunk_id"]), str(cfg["dataset"]), str(cfg.get("output_prefix") or "")
     out_root = Path(output_dir) if output_dir is not None else cfg_file.parent
     pq_path, res_path = out_root / f"{prefix}{chunk_id}.parquet", out_root / f"{prefix}{chunk_id}.result.json"
+    _assert_targets_absent(pq_path, res_path)
 
     df, meta = extract_tier2_chunk(cfg, jq_api=jq_api)
+    _assert_targets_absent(pq_path, res_path)
     cols = _TABLE_DEF_BY_DATASET[dataset].columns
     table = pa.Table.from_arrays(
         [pa.array(df[c].tolist() if c in df.columns else [], type=_ARROW_TYPES[t], from_pandas=True) for c, t in cols],
         schema=pa.schema([(c, _ARROW_TYPES[t]) for c, t in cols]),
     )
-    pq_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_pq = pq_path.with_name(f".{pq_path.name}.tmp")
-    pq.write_table(table, str(tmp_pq))
-    os.replace(str(tmp_pq), str(pq_path))
-    hasher = hashlib.sha256()
-    with pq_path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            hasher.update(block)
-    pq_sha = hasher.hexdigest()
-
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)
+    pq_bytes = sink.getvalue().to_pybytes()
     sidecar = {
-        "chunk_id": chunk_id, "dataset": dataset, "config_sha256": config_sha, "sha256": pq_sha, "rows": int(table.num_rows),
+        "chunk_id": chunk_id, "dataset": dataset, "config_sha256": config_sha,
+        "sha256": hashlib.sha256(pq_bytes).hexdigest(), "rows": int(table.num_rows),
         "api_calls": int(meta["api_calls"]), "api_raw_rows": int(meta["api_raw_rows"]),
         "quarantined_rows": int(meta["quarantined_rows"]), "quarantine_reasons": dict(meta["quarantine_reasons"]),
         "filtered_rows": int(meta["filtered_rows"]),
     }
-    tmp_res = res_path.with_name(f".{res_path.name}.tmp")
-    tmp_res.write_text(json.dumps(sidecar, sort_keys=True, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(str(tmp_res), str(res_path))
-    return sidecar
+    sidecar_text = json.dumps(sidecar, sort_keys=True, ensure_ascii=False, indent=2)
+    pq_path.parent.mkdir(parents=True, exist_ok=True)
+    res_path.parent.mkdir(parents=True, exist_ok=True)
+    created: List[Path] = []
+    committed = False
+    try:
+        with pq_path.open("xb") as pq_handle:
+            created.append(pq_path)
+            pq_handle.write(pq_bytes)
+        with res_path.open("x", encoding="utf-8") as res_handle:
+            created.append(res_path)
+            res_handle.write(sidecar_text)
+        committed = True
+        return sidecar
+    finally:
+        if not committed:
+            for partial in reversed(created):
+                if partial.exists():
+                    partial.unlink()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

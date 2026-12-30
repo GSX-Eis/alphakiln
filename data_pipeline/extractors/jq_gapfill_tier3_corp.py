@@ -4,7 +4,6 @@ from datetime import date, datetime
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import re
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -477,11 +476,18 @@ def extract_tier3_corp_table(config: Mapping[str, Any], *, query_page: Optional[
     return table, {"dataset": ds, "rows": int(table.num_rows), "api_calls": api_calls, "api_raw_rows": api_raw_rows, "quarantined_rows": quarantined, "quarantine_reasons": quarantine_reasons}
 
 
+def _assert_targets_absent(*paths: Path) -> None:
+    """Fail closed if any target output artifact already exists (never overwrite pre-existing files)."""
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Refusing to overwrite existing output artifact: {path}")
+
+
 def extract_chunk_to_files(
     config_path: Union[Path, str], *, output_parquet: Optional[Union[Path, str]] = None,
     output_result: Optional[Union[Path, str]] = None, query_page: Optional[QueryPageFn] = None,
 ) -> Dict[str, Any]:
-    """Run one config-driven Tier 3A corp chunk and write Parquet + ``.result.json`` sidecar."""
+    """Run one config-driven Tier 3A corp chunk and write Parquet + ``.result.json`` sidecar fail-closed."""
     cfg_path = Path(config_path)
     config = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or not isinstance(config.get("chunk_id"), str) or not config["chunk_id"].strip():
@@ -490,31 +496,33 @@ def extract_chunk_to_files(
     stem = cfg_path.name[: -len(".config.json")] if cfg_path.name.endswith(".config.json") else f"{config.get('task_prefix') or ''}{chunk_id}"
     pq_path = Path(output_parquet) if output_parquet is not None else cfg_path.parent / f"{stem}.parquet"
     res_path = Path(output_result) if output_result is not None else cfg_path.parent / f"{stem}.result.json"
+    _assert_targets_absent(pq_path, res_path)
     table, stats = extract_tier3_corp_table(config, query_page=query_page)
+    _assert_targets_absent(pq_path, res_path)
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)
+    pq_bytes = sink.getvalue().to_pybytes()
+    cfg_sha256 = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    sidecar: Dict[str, Any] = {"chunk_id": chunk_id, "config_sha256": cfg_sha256, "sha256": hashlib.sha256(pq_bytes).hexdigest(), **stats}
+    sidecar_text = json.dumps(sidecar, ensure_ascii=False, sort_keys=True)
     pq_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.parent.mkdir(parents=True, exist_ok=True)
-    pq_tmp, res_tmp = pq_path.with_suffix(pq_path.suffix + ".tmp"), res_path.with_suffix(res_path.suffix + ".tmp")
-    pq_committed = res_committed = False
+    created: List[Path] = []
+    committed = False
     try:
-        pq.write_table(table, str(pq_tmp))
-        os.replace(str(pq_tmp), str(pq_path))
-        pq_committed = True
-        hasher = hashlib.sha256()
-        with pq_path.open("rb") as handle:
-            for block in iter(lambda: handle.read(1 << 20), b""):
-                hasher.update(block)
-        pq_sha256 = hasher.hexdigest()
-        cfg_sha256 = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
-        sidecar: Dict[str, Any] = {"chunk_id": chunk_id, "config_sha256": cfg_sha256, "sha256": pq_sha256, **stats}
-        res_tmp.write_text(json.dumps(sidecar, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-        os.replace(str(res_tmp), str(res_path))
-        res_committed = True
+        with pq_path.open("xb") as pq_handle:
+            created.append(pq_path)
+            pq_handle.write(pq_bytes)
+        with res_path.open("x", encoding="utf-8") as res_handle:
+            created.append(res_path)
+            res_handle.write(sidecar_text)
+        committed = True
         return sidecar
     finally:
-        if not pq_committed and pq_tmp.exists():
-            pq_tmp.unlink()
-        if not res_committed and res_tmp.exists():
-            res_tmp.unlink()
+        if not committed:
+            for partial in reversed(created):
+                if partial.exists():
+                    partial.unlink()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

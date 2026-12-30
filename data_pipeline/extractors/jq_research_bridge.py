@@ -369,9 +369,10 @@ def op_run(client: BrowserClient, remote_extractor: str, remote_config: str, *, 
     ok = bool(primary.get("ok")) and error_txt is None and http_status != 429 and not observed_429
     if observed_429 or http_status == 429 or _HTTP_429_RE.search(f"{output_txt}\n{error_txt or ''}"):
         http_status, ok, error_txt = 429, False, (error_txt or "http_429_rate_limited")
-    if ok and cleanup_errors:
-        ok, error_txt = False, cleanup_errors[0]
-    res: dict[str, Any] = {"ok": ok, "http_status": http_status, "output": output_txt, "error": None if ok else (error_txt or "remote_run_failed")}
+    cleanup_ok = not cleanup_errors and kernel_cleaned is not False and notebook_cleaned is not False
+    if ok and not cleanup_ok:
+        ok, error_txt = False, (cleanup_errors[0] if cleanup_errors else "kernel_cleanup_failed")
+    res: dict[str, Any] = {"ok": ok, "http_status": http_status, "output": output_txt, "error": None if ok else (error_txt or "remote_run_failed"), "cleanup_ok": cleanup_ok}
     for key, val in (("kernel_cleaned", kernel_cleaned), ("notebook_cleaned", notebook_cleaned), ("cleanup_error", "; ".join(cleanup_errors) or None)):
         if val is not None:
             res[key] = val

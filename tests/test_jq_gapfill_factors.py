@@ -1324,6 +1324,132 @@ def test_nere3734_c2_valid_object_factor_values_still_pass(col_values: list[Any]
     np.testing.assert_allclose(res.dataframe["ACCA"].to_numpy(dtype=np.float64), np.asarray(expected, dtype=np.float64), equal_nan=True)
 
 
+# ---------------------------------------------------------------------------
+# NERE-3756 CB5: Default planned factor_data path enforces listing lifecycle bounds
+# ---------------------------------------------------------------------------
+def test_nere3756_cb5_planned_default_path_applies_listing_bounds_and_preserves_warmup_nan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NERE-3756 CB5: planned chunks filter pre-IPO/post-delist keys via auto get_all_securities or explicit bounds while keeping post-IPO NaNs."""
+    from types import SimpleNamespace
+
+    days = [date(2020, 1, 9), date(2020, 1, 10), date(2020, 1, 13)]
+    a, b, c = _make_stocks(3)
+    master = pd.DataFrame(
+        {
+            "start_date": ["2019-01-01", "2020-01-10", "2019-01-01"],
+            "end_date": ["2200-01-01", "2200-01-01", "2020-01-10"],
+        },
+        index=[a, b, c],
+    )
+    panel = _build_synthetic_panel([a, b, c], days, warmup_nan_factors=("roic_ttm",), seed=3756)
+    for frame in panel.values():
+        frame.loc[pd.Timestamp(days[0]), b] = np.nan
+        frame.loc[pd.Timestamp(days[2]), c] = np.nan
+
+    expected_keys = [
+        (a, days[0]), (c, days[0]),
+        (a, days[1]), (b, days[1]), (c, days[1]),
+        (a, days[2]), (b, days[2]),
+    ]
+
+    # 1) Default plan_factor_data_chunks (without explicit stock_listing_bounds) auto-fetches bounds via jqdata.get_all_securities.
+    monkeypatch.setitem(sys.modules, "jqdata", SimpleNamespace(get_all_securities=lambda **_: master))
+    default_chunk = plan_factor_data_chunks(days, [a, b, c])[0]
+    assert "stock_listing_bounds" not in default_chunk.config
+    cfg_auto = tmp_path / "planned_auto.config.json"
+    cfg_auto.write_bytes(default_chunk.canonical_config_bytes())
+    run_remote_extraction(cfg_auto, get_factor_values_fn=lambda **kw: _slice_panel(panel, **kw))
+    auto_df = pq.read_table(tmp_path / "planned_auto.parquet").to_pandas()
+    assert list(zip(auto_df["instrument_id"], auto_df["trade_date"])) == expected_keys
+    assert auto_df.loc[(auto_df["instrument_id"] == b) & (auto_df["trade_date"] == days[1]), "roic_ttm"].isna().all()
+
+    # 2) Explicit stock_listing_bounds passed to plan_factor_data_chunks is sliced per batch and works offline without jqdata.
+    monkeypatch.delitem(sys.modules, "jqdata", raising=False)
+    monkeypatch.delitem(sys.modules, "jqdata.apis", raising=False)
+    explicit_bounds = {
+        a: ("2019-01-01", None),
+        b: (date(2020, 1, 10), date(2200, 1, 1)),
+        c: ("2019-01-01", "2020-01-10"),
+    }
+    sliced_chunks = plan_factor_data_chunks(days, [a, b, c], stock_batch_size=2, stock_listing_bounds=explicit_bounds)
+    assert len(sliced_chunks) == 2
+    for ch in sliced_chunks:
+        assert set(ch.config["stock_listing_bounds"]) == set(ch.config["stocks"])
+
+    explicit_chunk = plan_factor_data_chunks(days, [a, b, c], stock_listing_bounds=explicit_bounds)[0]
+    cfg_exp = tmp_path / "planned_explicit.config.json"
+    cfg_exp.write_bytes(explicit_chunk.canonical_config_bytes())
+    run_remote_extraction(cfg_exp, get_factor_values_fn=lambda **kw: _slice_panel(panel, **kw))
+    exp_df = pq.read_table(tmp_path / "planned_explicit.parquet").to_pandas()
+    assert list(zip(exp_df["instrument_id"], exp_df["trade_date"])) == expected_keys
+    assert exp_df["roic_ttm"].isna().all()
+
+    # Missing stock in stock_listing_bounds fails closed.
+    with pytest.raises(ValueError, match="stock_listing_bounds"):
+        plan_factor_data_chunks(days, [a, b, c], stock_listing_bounds={a: ("2019-01-01", None)})
+
+    # 3) Explicit skip_listing_bounds=True bypasses get_all_securities even when available; runtime API errors propagate fail-closed.
+    def _boom(**_: Any) -> pd.DataFrame:
+        raise RuntimeError("429 Too Many Requests")
+
+    monkeypatch.setitem(sys.modules, "jqdata", SimpleNamespace(get_all_securities=_boom))
+    cfg_skip = tmp_path / "planned_skip.config.json"
+    cfg_skip.write_text(json.dumps({**default_chunk.config, "skip_listing_bounds": True}), encoding="utf-8")
+    run_remote_extraction(cfg_skip, get_factor_values_fn=lambda **kw: _slice_panel(panel, **kw))
+    assert pq.read_table(tmp_path / "planned_skip.parquet").num_rows == len([a, b, c]) * len(days)
+
+    cfg_err = tmp_path / "planned_err.config.json"
+    cfg_err.write_bytes(default_chunk.canonical_config_bytes())
+    with pytest.raises(RuntimeError, match="429"):
+        run_remote_extraction(cfg_err, get_factor_values_fn=lambda **kw: _slice_panel(panel, **kw))
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_calls", "expected_api_calls"),
+    [
+        ("default_plan_auto_bounds", ["stock_master", "factor_values"], 2),
+        ("explicit_bounds", ["factor_values"], 1),
+        ("skip_listing_bounds", ["factor_values"], 1),
+    ],
+)
+def test_nere3756_r1_p1_1_default_plan_counts_listing_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, expected_calls: list[str], expected_api_calls: int
+) -> None:
+    """NERE-3756 Gate 1 R1 P1-1: count actual get_all_securities lookup in sidecar api_calls while preserving explicit/skip counts."""
+    from types import SimpleNamespace
+
+    day, stock = date(2020, 1, 10), _make_stocks(1)[0]
+    calls: list[str] = []
+
+    def get_securities(**_: Any) -> pd.DataFrame:
+        calls.append("stock_master")
+        return pd.DataFrame(
+            {"start_date": ["2020-01-10"], "end_date": ["2200-01-01"]}, index=[stock]
+        )
+
+    def get_factors(*, securities: list[str], factors: list[str], **_: Any) -> dict[str, pd.DataFrame]:
+        calls.append("factor_values")
+        frame = pd.DataFrame([[1.0]], index=[day], columns=securities)
+        return dict.fromkeys(factors, frame)
+
+    monkeypatch.setitem(sys.modules, "jqdata", SimpleNamespace(get_all_securities=get_securities))
+    cfg = tmp_path / f"{mode}.config.json"
+    if mode == "explicit_bounds":
+        chunk = plan_factor_data_chunks([day], [stock], stock_listing_bounds={stock: ("2020-01-10", None)})[0]
+        cfg.write_bytes(chunk.canonical_config_bytes())
+    elif mode == "skip_listing_bounds":
+        chunk = plan_factor_data_chunks([day], [stock])[0]
+        cfg.write_text(json.dumps({**chunk.config, "skip_listing_bounds": True}), encoding="utf-8")
+    else:
+        cfg.write_bytes(plan_factor_data_chunks([day], [stock])[0].canonical_config_bytes())
+
+    sidecar = run_remote_extraction(cfg, get_factor_values_fn=get_factors)
+    assert calls == expected_calls
+    assert sidecar["api_calls"] == expected_api_calls
+    assert json.loads((tmp_path / f"{mode}.result.json").read_text(encoding="utf-8"))["api_calls"] == expected_api_calls
+
+
 
 
 
