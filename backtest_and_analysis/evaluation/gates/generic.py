@@ -1154,7 +1154,7 @@ def _load_verified_narrow_train_ic(
         avail_ts = pd.Timestamp(avail_ns, unit="ns", tz="UTC")
         avail_date = avail_ts.strftime("%Y-%m-%d")
         if _row_matches_split(avail_date, avail_ns, "train", store.te_bound, store.os_bound):
-            filtered.append({**row, "signal_timestamp": avail_ts.isoformat()})
+            filtered.append(row)
     ref = DailyICRef("bar_evaluation_summary", store.ref.path, store.ref.sha256,
                      horizon_bars=horizon, frequency=store.ref.frequency)
     return _load_bar_evidence({**store.summary, "cross_sections": filtered}, ref, eff_win, store.source_sha256 or "")

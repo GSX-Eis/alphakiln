@@ -1931,27 +1931,25 @@ def _nere3720_overnight_cme_fixture(
     return root, artifacts
 
 
+@pytest.mark.parametrize("artifact_index", [0, 1], ids=["negative_shock", "positive_shock"])
 @pytest.mark.parametrize("direction", [-1, "auto_from_is_mean_ic"])
 @pytest.mark.parametrize("narrow", [True, False])
 def test_nere3720_overnight_train_clock(
     _nere3720_overnight_cme_fixture: tuple[Path, list[tuple[Path, Path, str]]],
-    narrow: bool, direction: int | str,
+    narrow: bool, direction: int | str, artifact_index: int,
 ) -> None:
-    """NERE-3720 R1 P0-1 & P1-1 (I1/I2): overnight 4h CME bar excluded by availability clock; n_valid matches split."""
+    """NERE-3720 R1/R2 P0-1, P1-1..P1-3 (I1/I2): availability-clock split + original request window & aligned counts."""
     root, artifacts = _nere3720_overnight_cme_fixture
-    outcomes = []
-    for summary, db, identity in artifacts:
-        for kind, path, ref in (
-            ("bar_evaluation_summary", summary, {}),
-            ("duckdb_bar_evaluation", db, {"identity_hash": identity}),
-        ):
-            start, end = ("2026-01-05", "2026-01-05") if narrow else ("2026-01-04", "2026-01-06")
-            verdict = evaluate_gate_v2(
-                _req(kind, path, direction=direction, start=start, end=end, ref_extra=ref), profiles_dir=root,
-            )
-            assert verdict.checks["n"].statistic == verdict.statistics["n_valid"] == 5
-            assert verdict.statistics["resolved_direction"] == -1
-            if narrow:
-                outcomes.append((verdict.status, verdict.checks["pos"].statistic))
-    if narrow:
-        assert outcomes == [outcomes[0]] * 4 and outcomes[0] in {("passed", 1.0), ("indeterminate", None)}
+    summary, db, identity = artifacts[artifact_index]
+    start, end = ("2026-01-05", "2026-01-05") if narrow else ("2026-01-04", "2026-01-06")
+    expected = 4 if narrow else 5
+    for kind, path, ref in (
+        ("bar_evaluation_summary", summary, {}),
+        ("duckdb_bar_evaluation", db, {"identity_hash": identity}),
+    ):
+        req = _req(kind, path, direction=direction, start=start, end=end, ref_extra=ref)
+        verdict = evaluate_gate_v2(req, profiles_dir=root)
+        assert (verdict.status, verdict.checks["pos"].statistic) == ("passed", 1.0)
+        assert verdict.statistics["resolved_direction"] == -1
+        assert verdict.checks["n"].statistic == verdict.statistics["n_valid"] == expected
+        assert (verdict.statistics["n_total"], verdict.statistics["n_missing"]) == (expected + 1, 1)
