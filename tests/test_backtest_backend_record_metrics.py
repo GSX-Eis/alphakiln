@@ -687,3 +687,25 @@ def test_nere3719_p0_2_compute_sharpe_ratio_backward_compat_and_fail_closed(bad_
     assert compute_sharpe_ratio(np.array([1e-300, 2e-300]), ann_sqrt, scale_reference=1e300) is None
     extreme_hi = compute_sharpe_ratio(np.array([1e300, 2e300]), ann_sqrt, scale_reference=1e-300)
     assert extreme_hi == pytest.approx(base_sr, rel=1e-12, abs=0.0)
+
+
+@pytest.mark.parametrize(("sample", "reference", "scale_tol", "expect_none"), [
+    ([2.0**-600, 2.0**-599], 2.0**450, 2.0**-1070, False),
+    ([2.0**-600, 2.0**-599], 2.0**450, 2.0**-1049, True),
+    ([2.0**-600, 2.0**-599], 2.0**-500, 2.0**-600, False),
+    ([2.0**600, 2.0**601], 2.0**600, 2.0**500, True),
+])
+def test_nere3719_p0_2_sharpe_scale_noise_floor_extreme_exponents(
+    sample: list[float], reference: float, scale_tol: float, expect_none: bool,
+) -> None:
+    """NERE-3719 Gate 1 R1 P1-1: mantissa/exponent decomposition avoids intermediate overflow or underflow."""
+    from backtest_and_analysis._sharpe import compute_sharpe_ratio
+
+    annualizer = float(np.sqrt(252.0))
+    expected = compute_sharpe_ratio(sample, annualizer)
+    assert expected is not None and np.isfinite(expected)
+    got = compute_sharpe_ratio(sample, annualizer, scale_reference=reference, scale_tol=scale_tol)
+    if expect_none:
+        assert got is None
+    else:
+        assert got == expected

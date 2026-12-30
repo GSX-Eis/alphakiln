@@ -48,7 +48,7 @@ def compute_sharpe_ratio(
     if not isfinite(max_abs) or max_abs <= 0.0:
         return None
     # Power-of-two scaling prevents overflow/underflow while keeping IEEE-754 mantissas intact.
-    _, exp = frexp(max_abs)
+    max_m, exp = frexp(max_abs)
     with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
         scaled = np.ldexp(arr, -exp)
         max_abs_scaled = float(np.max(np.abs(scaled)))
@@ -56,8 +56,10 @@ def compute_sharpe_ratio(
         if not isfinite(max_abs_scaled) or max_abs_scaled <= 0.0 or not isfinite(std_scaled):
             return None
         if scale_ref_f is not None and scale_tol_f > 0.0:
-            ref_scaled = float(np.ldexp(scale_ref_f, -exp))
-            if max_abs_scaled <= ref_scaled * scale_tol_f:
+            ref_m, ref_exp = frexp(scale_ref_f)
+            tol_m, tol_exp = frexp(scale_tol_f)
+            rhs_m, rhs_shift = frexp(ref_m * tol_m)
+            if (exp, max_m) <= (ref_exp + tol_exp + rhs_shift, rhs_m):
                 return None
         if (std_scaled / max_abs_scaled) <= rel_tol:
             return None
