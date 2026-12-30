@@ -1454,3 +1454,46 @@ def test_nere3697_r1_p1_1_freeze_missing_value_tie_is_order_invariant(
         assert "value_drift:unfrozen_number" in fwd[1]
         assert fwd[2]["unfrozen_number"]["within_tol_ratio"] == pytest.approx(0.0)
 
+
+@pytest.mark.parametrize(
+    ("require_unique_keys", "target_val", "legacy_val"),
+    [
+        (False, 100.0, "bad-number"),
+        (False, None, "bad-number"),
+        (True, 100.0, "bad-number"),
+    ],
+    ids=["non_unique_finite_vs_bad", "non_unique_null_vs_bad", "unique_finite_vs_bad"],
+)
+def test_nere3697_r2_p1_2_invalid_numeric_value_fails_closed(
+    require_unique_keys: bool, target_val: float | None, legacy_val: str
+) -> None:
+    """Gate 1 R2 P1-2: unparseable numeric strings fail closed instead of silently dropping out of compared denominator."""
+    with duckdb.connect(":memory:") as target, duckdb.connect(":memory:") as legacy:
+        target.execute(
+            "CREATE SCHEMA corp; CREATE TABLE corp.corporate_freeze_events("
+            "instrument_id VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number DOUBLE, frozen_total_ratio DOUBLE, unfrozen_number DOUBLE)"
+        )
+        legacy.execute(
+            "CREATE TABLE main.shares_frozen_events("
+            "stock_code VARCHAR, pub_date DATE, frozen_person VARCHAR, start_date DATE, "
+            "frozen_number VARCHAR, frozen_total_ratio VARCHAR, unfrozen_number VARCHAR)"
+        )
+        rows = [("A", 100.0, "100"), ("B", target_val, legacy_val)]
+        for holder, t_v, l_v in rows:
+            key = ("000001.XSHE", "2024-05-10", holder, "2024-05-01")
+            target.execute("INSERT INTO corp.corporate_freeze_events VALUES (?,?,?,?,1000,1,?)", [*key, t_v])
+            legacy.execute("INSERT INTO main.shares_frozen_events VALUES (?,?,?,?,'1000','1',?)", [*key, l_v])
+        base_spec = rec.select_specs(["corp.corporate_freeze_events"])[0]
+        spec = (
+            base_spec
+            if not require_unique_keys
+            else rec.ReconcileSpec(
+                base_spec.target_table, base_spec.legacy_table, base_spec.overlap_start, base_spec.overlap_end,
+                base_spec.join_keys, value_columns=base_spec.value_columns, require_unique_keys=True,
+                date_column=base_spec.date_column,
+            )
+        )
+        with pytest.raises(ValueError, match="bad-number"):
+            rec.reconcile_table(target, legacy, spec)
+

@@ -516,9 +516,27 @@ def _compare_discrete(st: pd.Series, sl: pd.Series, *, is_bool: bool, strict_nul
     return {"compared": denom, "match_ratio": float(matches / denom)}
 
 
+_NUMERIC_MISSING_TOKENS = frozenset({"", "nan", "none", "null", "na", "n/a", "nat"})
+
+
+def _clean_numeric_scalar(val: Any) -> Any:
+    if isinstance(val, str):
+        text = val.strip(_TRIM_WS)
+        return None if text.lower() in _NUMERIC_MISSING_TOKENS else text
+    return None if (val is None or pd.isna(val)) else val
+
+
+def _parse_numeric_series(series: pd.Series) -> pd.Series:
+    if len(series) == 0:
+        return pd.Series([], index=series.index, dtype="float64")
+    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+        return series
+    return pd.to_numeric(series.astype(object).map(_clean_numeric_scalar), errors="raise")
+
+
 def _sort_key_series(series: pd.Series, col: str, val_cols: set[str], bool_cols: set[str]) -> pd.Series:
     if col in val_cols:
-        return pd.to_numeric(series, errors="coerce")
+        return _parse_numeric_series(series)
     if col in bool_cols:
         return series.astype(object).map(lambda x: None if (b := _parse_bool(x)) is None else ("1" if b else "0"))
     sentinel = col == "delist_date"
@@ -632,7 +650,7 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
     col_rtols, col_mins, val_metrics = dict(spec.column_rtols), dict(spec.column_min_ratios), {}
     for col, _ in val_pairs:
         st_raw, sl_raw = _pair(col)
-        st, sl = pd.to_numeric(st_raw, errors="coerce"), pd.to_numeric(sl_raw, errors="coerce")
+        st, sl = _parse_numeric_series(st_raw), _parse_numeric_series(sl_raw)
         nt, nl = pd.notna(st), pd.notna(sl)
         both, n_both, n_any = nt & nl, int((nt & nl).sum()), int((nt | nl).sum())
         if n_both == 0:
