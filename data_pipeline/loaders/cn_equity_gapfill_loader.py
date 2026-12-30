@@ -147,6 +147,26 @@ def _assert_skip_target_exists(conn: duckdb.DuckDBPyConnection, spec: DatasetTab
         )
 
 
+def _assert_existing_calendar_start_boundary(
+    conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, expected_start_date: date | None
+) -> None:
+    if expected_start_date is None or spec.qualified_name != _CALENDAR_QUALIFIED:
+        return
+    rows = conn.execute(
+        f'SELECT CAST("calendar_id" AS VARCHAR), MIN(CAST("trade_date" AS DATE)) '
+        f"FROM {spec.sql_table} GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    if not rows:
+        raise ValueError("I2 calendar violation (existing): calendar is empty")
+    for cal_id, min_raw in rows:
+        lo = _to_date(min_raw)
+        if lo is None or lo > expected_start_date:
+            raise ValueError(
+                f"I2 calendar start boundary violation (existing) for {str(cal_id)!r}: "
+                f"min trade_date {lo} > expected_start_date {expected_start_date}"
+            )
+
+
 def _record_chunk_and_meta(
     conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput, row_count: int, imported_cols: set[str]
 ) -> int:
@@ -367,6 +387,7 @@ def load_chunks(
         if (existing_sha := _lookup_chunk_sha(conn, spec.dataset, chunk.chunk_id)) is not None:
             if existing_sha == actual_sha:
                 _assert_skip_target_exists(conn, spec, chunk.chunk_id)
+                _assert_existing_calendar_start_boundary(conn, spec, expected_start_date)
                 skipped_chunks += 1
                 continue
             raise ValueError(f"Chunk SHA-256 drift for ({spec.dataset!r}, {chunk.chunk_id!r})")
@@ -379,6 +400,7 @@ def load_chunks(
             if (txn_sha := _lookup_chunk_sha(conn, spec.dataset, chunk.chunk_id)) is not None:
                 if txn_sha == actual_sha:
                     _assert_skip_target_exists(conn, spec, chunk.chunk_id)
+                    _assert_existing_calendar_start_boundary(conn, spec, expected_start_date)
                     skipped_chunks += 1
                     total_rows = int(conn.execute(f"SELECT count(*) FROM {spec.sql_table}").fetchone()[0])
                     continue

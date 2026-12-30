@@ -614,22 +614,11 @@ def test_registered_dataset_retarget_cannot_skip_missing_table(tmp_path: Path, m
 # ---------------------------------------------------------------------------
 # NERE-3755 Gate 2 fixes: CB1 cold-start auto-registration & CB7 calendar start boundary
 # ---------------------------------------------------------------------------
-def test_nere3755_cb1_cold_start_auto_registers_all_26_specs_and_cli(tmp_path: Path) -> None:
-    """NERE-3755 CB1: clean subprocess resolves all 26 specs, preserves CHECK subclasses, and runs Tier 2+ CLI."""
-    mf_spec = get_table_spec("flow.equity_money_flow_1d")
-    pq_path = tmp_path / "money_flow.parquet"
-    values = {"instrument_id": "'000001.XSHE'", "trade_date": "DATE '2025-01-02'", "source": "'fixture'", "data_version": "'v1'"}
-    fields = ", ".join(f"CAST({values.get(c, 'NULL')} AS {t}) AS {c}" for c, t in mf_spec.columns)
-    with duckdb.connect() as db:
-        db.execute(f"COPY (SELECT {fields}) TO ? (FORMAT PARQUET)", [str(pq_path)])
-    sha = compute_file_sha256(pq_path)
-    db_path = tmp_path / "cold_cli.duckdb"
-
+def test_nere3755_cb1_cold_start_auto_registers_all_26_specs() -> None:
+    """NERE-3755 CB1: clean subprocess resolves all 26 specs and preserves _CheckedDatasetTableSpec CHECK constraints."""
     script = (
-        "import io, json, sys\n"
-        "from contextlib import redirect_stdout\n"
+        "import json\n"
         "from data_pipeline.loaders.cn_equity_gapfill_specs import get_table_spec, list_table_specs\n"
-        "from data_pipeline.loaders.cn_equity_gapfill_loader import main as cli_main\n"
         "specs = list_table_specs()\n"
         "assert len(specs) == 26, len(specs)\n"
         "mf = get_table_spec('flow.equity_money_flow_1d')\n"
@@ -641,16 +630,10 @@ def test_nere3755_cb1_cold_start_auto_registers_all_26_specs_and_cli(tmp_path: P
         "mac_sql = mac.create_table_sql()\n"
         "assert 'CHECK (' in mac_sql and \"'macro.MAC_LEND_RATE'\" in mac_sql, mac_sql\n"
         "assert \"pub_date >= DATE '1990-01-01'\" in emp.create_table_sql()\n"
-        "argv = ['--db', sys.argv[1], '--dataset', 'flow.equity_money_flow_1d', '--parquet', sys.argv[2], '--chunk-id', 'c1', '--sha256', sys.argv[3]]\n"
-        "b1, b2 = io.StringIO(), io.StringIO()\n"
-        "with redirect_stdout(b1):\n"
-        "    rc1 = cli_main(argv)\n"
-        "with redirect_stdout(b2):\n"
-        "    rc2 = cli_main(argv)\n"
-        "print(json.dumps({'count': len(specs), 'rc1': rc1, 'r1': json.loads(b1.getvalue()), 'rc2': rc2, 'r2': json.loads(b2.getvalue())}))\n"
+        "print(json.dumps({'count': len(specs), 'mf': mf.qualified_name, 'fac': fac.qualified_name}))\n"
     )
     proc = subprocess.run(
-        [sys.executable, "-c", script, str(db_path), str(pq_path), sha],
+        [sys.executable, "-c", script],
         cwd=str(ROOT),
         capture_output=True,
         text=True,
@@ -658,9 +641,55 @@ def test_nere3755_cb1_cold_start_auto_registers_all_26_specs_and_cli(tmp_path: P
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     payload = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert payload["count"] == 26
-    assert payload["rc1"] == 0 and payload["r1"]["inserted_rows"] == 1 and payload["r1"]["target_table"] == "flow.equity_money_flow_1d"
-    assert payload["rc2"] == 0 and payload["r2"]["inserted_rows"] == 0 and payload["r2"]["skipped_chunks"] == 1
+    assert payload == {
+        "count": 26,
+        "mf": "flow.equity_money_flow_1d",
+        "fac": "alt.equity_jq_factor_data_1d",
+    }
+
+
+def test_nere3755_cb1_money_flow_cli_from_cold_process(tmp_path: Path) -> None:
+    """NERE-3755 CB1 (Gate 1 R1 P1-2): cold `python -m` CLI directly loads Tier 2 Parquet without pre-calling list_table_specs."""
+    dataset = "flow.equity_money_flow_1d"
+    spec = get_table_spec(dataset)
+    path = tmp_path / "flow.parquet"
+    values = {
+        "instrument_id": "'000001.XSHE'",
+        "trade_date": "DATE '2025-01-02'",
+        "source": "'fixture'",
+        "data_version": "'v1'",
+    }
+    fields = ", ".join(f"CAST({values.get(c, 'NULL')} AS {t}) AS {c}" for c, t in spec.columns)
+    with duckdb.connect() as conn:
+        conn.execute(f"COPY (SELECT {fields}) TO ? (FORMAT PARQUET)", [str(path)])
+    db_path = tmp_path / "cold.duckdb"
+    sha = compute_file_sha256(path)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "data_pipeline.loaders.cn_equity_gapfill_loader",
+            "--dataset",
+            dataset,
+            "--db",
+            str(db_path),
+            "--parquet",
+            str(path),
+            "--chunk-id",
+            "flow",
+            "--sha256",
+            sha,
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    report = json.loads(proc.stdout)
+    assert (report["target_table"], report["inserted_rows"]) == (dataset, 1)
+    # Verify persisted row and idempotent replay without spawning a second heavy subprocess.
+    rep2 = load_gapfill_duckdb(db_path, dataset, [ChunkInput("flow", path, sha)])
+    assert (rep2.inserted_rows, rep2.skipped_chunks, rep2.total_rows) == (0, 1, 1)
 
 
 def test_nere3755_cb1_isolated_registry_preserves_custom_spec_without_clash() -> None:
@@ -731,3 +760,31 @@ def test_nere3755_cb7_calendar_upgrade_accepts_contract_start_extension_and_wide
         assert conn.execute("SELECT MIN(trade_date), MAX(trade_date) FROM main.ref_trading_calendar").fetchone() == (
             date(2004, 12, 31), date(2005, 1, 15)
         )
+
+
+@pytest.mark.parametrize("skip_layer", ["outer_skip", "in_txn_skip"])
+def test_nere3755_cb7_calendar_upgrade_validates_start_on_chunk_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_layer: str
+) -> None:
+    """NERE-3755 CB7 (Gate 1 R1 P1-1): replaying same chunk SHA enforces start boundary on both outer and in-txn skip paths."""
+    start, end = date(2005, 1, 2), date(2005, 1, 3)
+    chunk = _write_chunk(tmp_path / "short.parquet", _calendar_df(start, end, set()), chunk_id="short")
+    with duckdb.connect() as conn:
+        assert load_chunks(conn, "ref_trading_calendar", [chunk]).inserted_rows == 2
+        if skip_layer == "in_txn_skip":
+            real_lookup = loader_mod._lookup_chunk_sha
+            calls = {"n": 0}
+
+            def _miss_once(*args, **kwargs):
+                calls["n"] += 1
+                return None if calls["n"] == 1 else real_lookup(*args, **kwargs)
+
+            monkeypatch.setattr(loader_mod, "_lookup_chunk_sha", _miss_once)
+        with pytest.raises(ValueError, match="2005-01-01"):
+            upgrade_trading_calendar(conn, chunk)
+        assert conn.execute("SELECT min(trade_date) FROM main.ref_trading_calendar").fetchone() == (start,)
+        assert conn.execute("SELECT count(*) FROM meta.imported_chunks").fetchone() == (1,)
+
+        # Valid start boundary still skips with zero writes on replay.
+        ok_rep = upgrade_trading_calendar(conn, chunk, expected_start_date=start)
+        assert (ok_rep.inserted_rows, ok_rep.skipped_chunks, ok_rep.total_rows) == (0, 1, 2)
