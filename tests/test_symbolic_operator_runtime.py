@@ -1279,6 +1279,10 @@ def test_nere3721_ts_corr_keeps_missing_bar_on_group_axis_and_rejects_misaligned
     with pytest.raises(ValueError, match="Misaligned Series indices between input and grouping codes"):
         ops.ts_corr(pd.Series([1.0, 3.0], index=[0, 1]), b, 2, codes)
 
+    # NERE-3721 R2 P1: ema/sma keep sparse input axis rather than inserting missing group bars.
+    pd.testing.assert_series_equal(ops.ema(a, 2, codes), pd.Series([np.nan, 7.0 / 3.0], index=a.index))
+    pd.testing.assert_series_equal(ops.sma(a, 2, 1, codes), pd.Series([np.nan, 2.0], index=a.index))
+
 
 def test_nere3721_where_sparse_overlap_preserved_and_disjoint_rejected() -> None:
     """NERE-3721 P1-9a (I4): where keeps partial-overlap alignment and rejects disjoint non-empty Series axes."""

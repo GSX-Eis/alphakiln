@@ -663,19 +663,27 @@ def _series_for_codes(value, codes):
     ):
         if not series.index.isin(code_series.index).all() or not code_series.index.is_unique:
             raise ValueError("Misaligned Series indices between input and grouping codes")
-        if code_series.index.isin(series.index).all():
-            code_series = code_series.reindex(series.index)
-        else:
-            if not series.index.is_unique:
-                raise ValueError("Misaligned Series indices between input and grouping codes")
-            series = series.reindex(code_series.index)
+        code_series = code_series.reindex(series.index)
     return series, code_series
 
 
 def _binary_frame(a, b, codes):
     left, code_series = _series_for_codes(a, codes)
+    if (
+        isinstance(codes, pd.Series)
+        and isinstance(a, pd.Series)
+        and not codes.empty
+        and not left.empty
+        and not codes.index.isin(left.index).all()
+    ):
+        if not left.index.is_unique:
+            raise ValueError("Misaligned Series indices between input and grouping codes")
+        left = left.reindex(codes.index)
+        code_series = codes
     right, _ = _series_for_codes(b, code_series)
     if not right.index.equals(code_series.index):
+        if not right.index.is_unique:
+            raise ValueError("Misaligned Series indices between input and grouping codes")
         right = right.reindex(code_series.index)
     return pd.DataFrame({"a": left, "b": right, "code": code_series})
 
