@@ -3141,9 +3141,22 @@ def test_nere3706_r1_p0_1_tensor_gate_rejects_chunk_dependent_stage1(_cn_eq_batc
 
 
 def test_nere3706_r1_p0_2_batch_tensor_backing_cannot_change_next_factor(_cn_eq_batch_shared_slot_5m) -> None:
-    """NERE-3706 R1 P0-2: shared tensor backing arrays cannot be re-enabled for write via setflags(write=True)."""
+    """NERE-3706 R1/R2 P0-2: shared tensor fields/masks/axes terminate in immutable bytes and cannot be mutated via .base/memoryview."""
     from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
     from utils.slots.intraday_tensor_stage1 import masked_first
+
+    def _assert_immutable_chain(arr: np.ndarray) -> None:
+        cur: Any = arr
+        while isinstance(cur, (np.ndarray, memoryview)):
+            if isinstance(cur, np.ndarray):
+                assert not cur.flags.writeable
+                with pytest.raises(ValueError):
+                    cur.setflags(write=True)
+                cur = cur.base
+            else:
+                assert cur.readonly
+                cur = cur.obj
+        assert isinstance(cur, bytes)
 
     class Reader(_SharedTwoStage5MinFactor):
         STAGE1_TENSOR_FIELDS = ("close",)
@@ -3153,11 +3166,24 @@ def test_nere3706_r1_p0_2_batch_tensor_backing_cannot_change_next_factor(_cn_eq_
 
     class Normalizer(Reader):
         def reduce_intraday_tensor(self, view):
-            close = view["close"]
-            with pytest.raises(ValueError):
-                close.setflags(write=True)
-            with pytest.raises(ValueError):
-                close[:1].setflags(write=True)
+            for arr in (
+                *view.fields.values(),
+                view.in_grid_mask,
+                view.observed_mask,
+                view.in_pool_mask,
+                view.valid_mask,
+                view.session_in_grid_mask,
+                view.session_valid_mask,
+                view.timestamp_ns,
+                view.session_bar_counts,
+                *([view.is_complete_mask] if view.is_complete_mask is not None else []),
+            ):
+                _assert_immutable_chain(arr)
+            backing: Any = view["close"]
+            while isinstance(backing, memoryview) or (isinstance(backing, np.ndarray) and backing.base is not None):
+                backing = backing.obj if isinstance(backing, memoryview) else backing.base
+            if isinstance(backing, np.ndarray) and backing.flags.writeable:
+                backing[:] /= 2
             return super().reduce_intraday_tensor(view)
 
     slot, days = _cn_eq_batch_shared_slot_5m
@@ -3169,7 +3195,8 @@ def test_nere3706_r1_p0_2_batch_tensor_backing_cannot_change_next_factor(_cn_eq_
         _unlock_intraday_streaming_for_test(cls(None, name, days[0], days[3], **opts))
         for cls, name in [(Normalizer, "normalizer"), (Reader, "reader")]
     ]
-    pd.testing.assert_frame_equal(batch_materialize_bar_factors([a, b]).results[1], b.get_factor_values())
+    ref = b.get_factor_values()
+    pd.testing.assert_frame_equal(batch_materialize_bar_factors([a, b]).results[1], ref)
 
 
 def test_nere3706_r1_p1_2_rejects_budget_before_dense_allocation(monkeypatch: pytest.MonkeyPatch) -> None:

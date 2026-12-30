@@ -49,9 +49,8 @@ def resolve_stage1_tensor_fields(factor: Any) -> tuple[str, ...] | None:
 
 
 def _ro_array(arr: np.ndarray) -> np.ndarray:
-    owner = np.ascontiguousarray(arr)
-    owner.setflags(write=False)
-    return np.frombuffer(memoryview(owner).toreadonly(), dtype=owner.dtype).reshape(owner.shape)
+    contiguous = np.ascontiguousarray(arr)
+    return np.frombuffer(contiguous.tobytes(), dtype=contiguous.dtype).reshape(contiguous.shape)
 
 
 @dataclass(frozen=True)
