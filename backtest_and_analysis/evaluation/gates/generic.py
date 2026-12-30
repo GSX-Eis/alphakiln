@@ -36,8 +36,9 @@ from .profiles import (
 )
 from .schema import (
     AUTO_DIRECTION, DailyICEvidence, DailyICRef, GateRequest, GateValidationError, GateWindow,
-    _MISSING_FIELD, _SHA256_RE, _SQL_IDENT_RE, _blocked, _file_sha256, _find_nonempty_wal, _load_bar_evidence,
-    _load_tabular_rows, _opt_sha256, _parse_row_date, _req_int, _req_mapping, _req_str, load_daily_ic_evidence,
+    _MISSING_FIELD, _SHA256_RE, _SQL_IDENT_RE, _blocked, _file_sha256, _find_nonempty_wal, _is_daily_session_freq,
+    _load_bar_evidence, _load_tabular_rows, _opt_sha256, _parse_row_date, _req_int, _req_mapping, _req_str,
+    load_daily_ic_evidence,
 )
 from .significance import evaluate_ic_significance, json_safe
 
@@ -517,7 +518,7 @@ class _EvidenceStore:
     has_split_hint: bool = False
     bound_summary_dep: tuple[str, str] | None = None
     ic_cache: dict[tuple[int, str, str], DailyICEvidence] = field(default_factory=dict)
-    narrow_ic_cache: dict[tuple[int, str, str], DailyICEvidence | None] = field(default_factory=dict)
+    verified_train_ic_cache: dict[tuple[int, str, str], DailyICEvidence | None] = field(default_factory=dict)
     corr_cache: dict[tuple[str, str, str], PoolCorrelationResult] = field(default_factory=dict)
 
     def _seg_window(self, segment: str) -> GateWindow | None:
@@ -595,23 +596,27 @@ class _EvidenceStore:
             self.ic_cache[key] = ev
         return self.ic_cache[key]
 
-    def get_verified_narrow_train_ic(
-        self, horizon: int, eff_win: GateWindow | None, cov_err: str | None,
+    def get_verified_train_ic(
+        self, horizon: int, eff_win: GateWindow | None,
     ) -> DailyICEvidence | None:
-        if (
-            cov_err != "split_extends_beyond_window" or eff_win is None
-            or self.summary is None or not self.summary.get("cross_sections")
-        ):
+        if eff_win is None or self.summary is None or not self.summary.get("cross_sections"):
             return None
         key = (horizon, eff_win.start, eff_win.end)
-        if key not in self.narrow_ic_cache:
+        if key not in self.verified_train_ic_cache:
             if self.blocked_reason is not None:
-                self.narrow_ic_cache[key] = _blocked(
+                self.verified_train_ic_cache[key] = _blocked(
                     self.blocked_reason, self.blocked_detail, source_sha256=self.source_sha256,
                 )
             else:
-                self.narrow_ic_cache[key] = _load_verified_narrow_train_ic(self, horizon, eff_win)
-        return self.narrow_ic_cache[key]
+                self.verified_train_ic_cache[key] = _load_verified_train_ic(self, horizon, eff_win)
+        return self.verified_train_ic_cache[key]
+
+    def get_verified_narrow_train_ic(
+        self, horizon: int, eff_win: GateWindow | None, cov_err: str | None,
+    ) -> DailyICEvidence | None:
+        if cov_err != "split_extends_beyond_window":
+            return None
+        return self.get_verified_train_ic(horizon, eff_win)
 
 
 def _blk_store(
@@ -1041,16 +1046,13 @@ def _purge_reason(p_count: int | None, cov_err: str | None) -> str:
     )
 
 
-def _verified_bar_availability_map(
-    summary: Mapping[str, Any], rows: list[Mapping[str, Any]],
-) -> dict[tuple[str, int], int] | None:
-    """Reconstruct verified (frequency, signal_timestamp_ns) -> available_at_ns from calendar_identity."""
+def _verified_calendar_context(
+    summary: Mapping[str, Any],
+) -> tuple[list[Any], str, str | None] | None:
     cal_id = summary.get("calendar_identity")
     if not isinstance(cal_id, Mapping) or (view := cal_id.get("view")) not in ("ETH", "RTH"):
         return None
     from backtest_and_analysis.bar_evaluation.grid_validation import BarEvaluationIntegrityError, matching_calendars
-    from backtest_and_analysis.time_series.labels import scheduled_bar_grid
-    from utils.time_axis import BarSchedule, Frequency
 
     try:
         calendars = matching_calendars({
@@ -1067,6 +1069,20 @@ def _verified_bar_availability_map(
     strategy = cal_id.get("bucket_strategy")
     if strategy is None:
         strategy = cfg.get("bucket_strategy", cont.get("bucket_strategy"))
+    return cals, view, strategy
+
+
+def _verified_bar_availability_map(
+    summary: Mapping[str, Any], rows: list[Mapping[str, Any]],
+    *, _ctx: tuple[list[Any], str, str | None] | None = None,
+) -> dict[tuple[str, int], int] | None:
+    """Reconstruct verified (frequency, signal_timestamp_ns) -> available_at_ns from calendar_identity."""
+    ctx = _ctx if _ctx is not None else _verified_calendar_context(summary)
+    if ctx is None:
+        return None
+    cals, view, strategy = ctx
+    from backtest_and_analysis.time_series.labels import scheduled_bar_grid
+    from utils.time_axis import BarSchedule, Frequency
 
     by_freq: dict[str, list[int]] = {}
     for row in rows:
@@ -1134,30 +1150,76 @@ def _verified_bar_availability_map(
     return avail_map
 
 
-def _load_verified_narrow_train_ic(
+def _verified_daily_train_grid_end(
+    cals: list[Any], view: str, strategy: str | None, eff_win: GateWindow,
+    te_bound: _SplitBound | None, os_bound: _SplitBound | None,
+) -> str | None:
+    """Find the latest daily trading session in eff_win whose bar availability falls within train."""
+    from utils.time_axis import BarSchedule, Frequency
+
+    parsed = Frequency.parse("1d")
+    start_ts, end_ts = pd.Timestamp(eff_win.start), pd.Timestamp(eff_win.end)
+    latest: str | None = None
+    for cal in cals:
+        s0, s1 = max(start_ts, cal.start), min(end_ts, cal.end)
+        if s0 > s1:
+            continue
+        sched = BarSchedule(cal, parsed, view=view, bucket_strategy=strategy or "session")
+        for day in reversed(cal.sessions(s0, s1)):
+            day_str = day.strftime("%Y-%m-%d")
+            sess = cal.session_on(day_str, view)
+            slots = sched.for_session(sess) if sess is not None else None
+            if slots is None or slots.empty:
+                continue
+            avail_ts = pd.Timestamp(slots.end_utc.iloc[0]).tz_convert("UTC")
+            avail_ns = int(avail_ts.as_unit("ns").value)
+            if _row_matches_split(avail_ts.strftime("%Y-%m-%d"), avail_ns, "train", te_bound, os_bound):
+                if latest is None or day_str > latest:
+                    latest = day_str
+                break
+    return latest
+
+
+def _load_verified_train_ic(
     store: _EvidenceStore, horizon: int, eff_win: GateWindow,
 ) -> DailyICEvidence | None:
     assert store.summary is not None
     matched = _match_rows(list(store.summary.get("cross_sections") or ()), horizon=horizon, ref=store.ref)
     if not matched:
         return None
-    avail_map = _verified_bar_availability_map(store.summary, matched)
+    ctx = _verified_calendar_context(store.summary)
+    if ctx is None:
+        return None
+    avail_map = _verified_bar_availability_map(store.summary, matched, _ctx=ctx)
     if avail_map is None:
         return None
     filtered: list[Mapping[str, Any]] = []
+    freqs: set[str] = set()
     for row in matched:
         freq = row.get("frequency")
         ts_ns = _parse_row_ts_utc(row.get("signal_timestamp"))
         if not isinstance(freq, str) or ts_ns is None or (freq.strip(), ts_ns) not in avail_map:
             return None
-        avail_ns = avail_map[(freq.strip(), ts_ns)]
+        f_clean = freq.strip()
+        freqs.add(f_clean)
+        avail_ns = avail_map[(f_clean, ts_ns)]
         avail_ts = pd.Timestamp(avail_ns, unit="ns", tz="UTC")
         avail_date = avail_ts.strftime("%Y-%m-%d")
         if _row_matches_split(avail_date, avail_ns, "train", store.te_bound, store.os_bound):
             filtered.append(row)
+    grid_win = eff_win
+    if len(freqs) == 1 and _is_daily_session_freq(next(iter(freqs))):
+        cals, view, strategy = ctx
+        last_day = _verified_daily_train_grid_end(
+            cals, view, strategy, eff_win, store.te_bound, store.os_bound,
+        )
+        if last_day is None:
+            filtered = []
+        elif last_day < eff_win.end:
+            grid_win = GateWindow(eff_win.start, last_day, eff_win.period)
     ref = DailyICRef("bar_evaluation_summary", store.ref.path, store.ref.sha256,
                      horizon_bars=horizon, frequency=store.ref.frequency)
-    return _load_bar_evidence({**store.summary, "cross_sections": filtered}, ref, eff_win, store.source_sha256 or "")
+    return _load_bar_evidence({**store.summary, "cross_sections": filtered}, ref, grid_win, store.source_sha256 or "")
 
 
 def _train_purge_status(
@@ -1646,13 +1708,26 @@ def _run_ic_sig_check(
         return _blocked_check(c, "indeterminate", "empty_segment_window", {}), "uncalibrated"
     split_name = _resolve_split_name(store.summary, c.segment) if store.summary is not None else None
     needs_purge, p_count = _train_purge_status(store.summary, split_name, c.horizon, req.input_ref, segment=c.segment)
-    if needs_purge and p_count != 0:
-        return _blocked_check(c, "indeterminate", _purge_reason(p_count, None), {}), "uncalibrated"
+    ev: DailyICEvidence | None = None
+    if needs_purge:
+        ok_cov, cov_err = _cov(store, split_name, eff_win, c.horizon, req.input_ref)
+        if cov_err is not None and cov_err.startswith("__blocked__:"):
+            return _blocked_check(c, "evidence_blocked", cov_err.removeprefix("__blocked__:"), {}), "uncalibrated"
+        if p_count != 0:
+            return _blocked_check(c, "indeterminate", _purge_reason(p_count, cov_err), {}), "uncalibrated"
+        if dir_err is not None and dir_err.startswith("__blocked__:"):
+            return _blocked_check(c, "evidence_blocked", dir_err.removeprefix("__blocked__:"), {}), "uncalibrated"
+        if not ok_cov and cov_err != "split_extends_beyond_window":
+            return _blocked_check(c, "indeterminate", cov_err or "split_coverage_unverified", {}), "uncalibrated"
+        ev = store.get_verified_train_ic(c.horizon, eff_win)
+        if ev is None:
+            return _blocked_check(c, "indeterminate", _purge_reason(p_count, cov_err), {}), "uncalibrated"
     if dir_err is not None:
         if dir_err.startswith("__blocked__:"):
             return _blocked_check(c, "evidence_blocked", dir_err.removeprefix("__blocked__:"), {}), "uncalibrated"
         return _blocked_check(c, "indeterminate", dir_err, {}), "uncalibrated"
-    ev = store.get_ic(c.horizon, segment=c.segment)
+    if ev is None:
+        ev = store.get_ic(c.horizon, segment=c.segment)
     if ev.blocked_reason is not None:
         return _blocked_check(c, "evidence_blocked", ev.blocked_reason, {"detail": ev.blocked_detail}), "uncalibrated"
     if resolved_dir is None:

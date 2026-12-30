@@ -553,13 +553,23 @@ def _try_verifiable_daily_calendars(payload: Mapping[str, Any]) -> tuple[list[An
 def _resolve_bar_row_session(ts_utc: Any, cals: list[Any], view: str, ns_delta: Any) -> str | None:
     for cal in cals:
         try:
-            item = cal.session_at(ts_utc, view, frequency="1d") or cal.session_at(ts_utc, view)
-            if item is None and (cand := cal.session_at(ts_utc - ns_delta, view)) is not None and cand.segments and ts_utc == cand.segments[-1][1]:
-                item = cand
-            if item is not None:
-                return item.session_date
+            item = cal.session_at(ts_utc, view)
         except ValueError:
-            continue
+            item = None
+        if item is None:
+            try:
+                item = cal.session_at(ts_utc, view, frequency="1d")
+            except ValueError:
+                item = None
+        if item is None:
+            try:
+                cand = cal.session_at(ts_utc - ns_delta, view)
+            except ValueError:
+                cand = None
+            if cand is not None and cand.segments and ts_utc == cand.segments[-1][1]:
+                item = cand
+        if item is not None:
+            return item.session_date
     return None
 
 
