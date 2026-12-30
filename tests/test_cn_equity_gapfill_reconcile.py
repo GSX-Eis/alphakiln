@@ -517,11 +517,11 @@ def test_p1_4_factor_value_sampling_preserves_full_window_recall_denominator() -
 def test_presets_inventory_industry_split_p1_5_and_p0_8_readonly_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Exact 25 finalized native tables -> 26 preset specs; macro deferred to NERE-3668.
+    # Exact 26 finalized native tables -> 27 preset specs (industry split pre/post 2021-12-13; macro Option A).
     target_tables = {s.target_table for s in rec.DEFAULT_RECONCILE_SPECS}
-    assert len(rec.DEFAULT_RECONCILE_SPECS) == 26
-    assert len(target_tables) == 25
-    assert "alt.macro_indicator_events" not in target_tables
+    assert len(rec.DEFAULT_RECONCILE_SPECS) == 27
+    assert len(target_tables) == 26
+    assert "alt.macro_indicator_events" in target_tables
     assert len(rec.JQ_FACTOR_56_COLUMNS) == 56 and len(set(rec.JQ_FACTOR_56_COLUMNS)) == 56
 
     # P1-5: unknown or blank table alongside valid preset raises KeyError.
@@ -1496,4 +1496,242 @@ def test_nere3697_r2_p1_2_invalid_numeric_value_fails_closed(
         )
         with pytest.raises(ValueError, match="bad-number"):
             rec.reconcile_table(target, legacy, spec)
+
+
+# ---- 10. NERE-3668 C8: alt.macro_indicator_events Option-A reconcile & macro_i1 ----
+
+
+def test_nere3668_c8_macro_reconcile_option_a_multi_run_id_and_ignores_monthly() -> None:
+    """NERE-3668 C8: latest run_id wins, legacy monthly tables ignored, allowed 2 tables match cleanly."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.macro_indicator_events("
+            "indicator_id VARCHAR, source_table VARCHAR, source_record_id BIGINT, "
+            "event_date DATE, pub_date DATE, announced_at_utc TIMESTAMPTZ, "
+            "pub_date_source VARCHAR, value DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO alt.macro_indicator_events VALUES "
+            "('interest_rate', 'macro.MAC_LEND_RATE', 101, '2024-01-02', '2024-01-02', NULL, 'native_day', 1.85),"
+            "('report_calendar', 'macro.MAC_STATS_REPORT_CALENDAR', 9693, '2022-10-18', '2022-10-18', TIMESTAMPTZ '2022-10-18 02:00:00+00', 'official_calendar', NULL)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_macro_events("
+            "run_id VARCHAR, source_table VARCHAR, event_date DATE, availability_date DATE, details_json VARCHAR)"
+        )
+        l_conn.executemany(
+            "INSERT INTO main.regime_factor1_macro_events VALUES (?,?,?,?,?)",
+            [
+                # Stale run_id (wrong rate 9.99) superseded by latest run_id '2026-09-30_02' (1.85).
+                ("2026-09-30_01", "MAC_LEND_RATE", "2024-01-02", "2024-01-02", json.dumps({"id": 101, "day": "2024-01-02", "interest_rate": 9.99})),
+                ("2026-09-30_02", "macro.MAC_LEND_RATE", "2024-01-02", "2024-01-02", json.dumps({"id": 101, "day": "2024-01-02", "interest_rate": 1.85})),
+                ("2026-09-30_02", "MAC_STATS_REPORT_CALENDAR", "2022-10-18", "2022-10-18", json.dumps({"id": 9693, "report_date": "2022-10-18 10:00:00", "content": "FAI"})),
+                # All 5 quarantined monthly tables present in legacy must be ignored automatically.
+                ("2026-09-30_02", "macro.MAC_CPI_MONTH", "2024-01-31", None, json.dumps({"id": 1, "stat_month": "2024-01", "cpi_month": "100.8"})),
+                ("2026-09-30_02", "MAC_MONEY_SUPPLY_MONTH", "2024-01-31", None, json.dumps({"id": 2, "stat_month": "2024-01", "m2": 297.0})),
+                ("2026-09-30_02", "macro.MAC_FIXED_INVESTMENT", "2024-01-31", None, json.dumps({"id": 3, "stat_month": "2024-01", "fixed_assets_investment": 50.0})),
+                ("2026-09-30_02", "MAC_INDUSTRY_ESTATE_INVEST_MONTH", "2024-01-31", None, json.dumps({"id": 4, "stat_month": "2024-01", "invest": 10.0})),
+                ("2026-09-30_02", "macro.MAC_SOCIAL_SCALE_FINANCE_MONTH", "2024-01-31", None, json.dumps({"id": 5, "stat_month": "2024-01", "social_finance_scale": 60.0})),
+            ],
+        )
+        spec = rec.select_specs(["alt.macro_indicator_events"])[0]
+        report = rec.reconcile_table(t_conn, l_conn, spec)
+    assert report.passed is True
+    assert report.legacy_distinct_keys == 2 and report.matched_keys == 2
+    assert report.key_recall == pytest.approx(1.0)
+    assert report.value_metrics["value"]["within_tol_ratio"] == pytest.approx(1.0)
+    assert report.exact_metrics["event_date"]["match_ratio"] == pytest.approx(1.0)
+    assert report.exact_metrics["pub_date"]["match_ratio"] == pytest.approx(1.0)
+    assert report.special_metrics["disallowed_source_table_rows"] == 0
+    assert report.special_metrics["calendar_missing_utc_rows"] == 0
+    assert report.special_metrics["native_day_nonnull_utc_rows"] == 0
+    assert report.special_metrics["sentinel_or_null_pub_date_rows"] == 0
+
+
+@pytest.mark.parametrize(
+    ("bad_row", "expect_reason"),
+    [
+        (
+            ("cpi_month", "macro.MAC_CPI_MONTH", 555, "2024-01-31", "2024-02-09", "2024-02-09 01:30:00+00", "official_calendar", 100.8),
+            "macro_disallowed_source_table",
+        ),
+        (
+            ("report_calendar", "macro.MAC_STATS_REPORT_CALENDAR", 9694, "2024-02-09", "2024-02-09", None, "official_calendar", None),
+            "macro_calendar_missing_announced_at_utc",
+        ),
+        (
+            ("interest_rate", "macro.MAC_LEND_RATE", 102, "2024-01-03", "2024-01-03", "2024-01-03 07:00:00+00", "native_day", 1.80),
+            "macro_native_day_unexpected_announced_at_utc",
+        ),
+        (
+            ("interest_rate", "macro.MAC_LEND_RATE", 103, "1989-12-31", "1989-12-31", None, "native_day", 1.50),
+            "macro_sentinel_or_null_pub_date",
+        ),
+    ],
+    ids=["disallowed_monthly_table", "calendar_null_utc", "native_day_nonnull_utc", "sentinel_pub_date"],
+)
+def test_nere3668_c8_macro_i1_target_violations_fail_closed(
+    bad_row: tuple[Any, ...], expect_reason: str
+) -> None:
+    """NERE-3668 C8: macro_i1 rejects disallowed tables, missing/unexpected UTC, and sentinel pub_date."""
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.macro_indicator_events("
+            "indicator_id VARCHAR, source_table VARCHAR, source_record_id BIGINT, "
+            "event_date DATE, pub_date DATE, announced_at_utc TIMESTAMPTZ, "
+            "pub_date_source VARCHAR, value DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO alt.macro_indicator_events VALUES "
+            "('interest_rate', 'macro.MAC_LEND_RATE', 101, '2024-01-02', '2024-01-02', NULL, 'native_day', 1.85)"
+        )
+        t_conn.execute(
+            "INSERT INTO alt.macro_indicator_events VALUES (?,?,?,?,?,CAST(? AS TIMESTAMPTZ),?,?)",
+            list(bad_row),
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_macro_events("
+            "run_id VARCHAR, source_table VARCHAR, event_date DATE, availability_date DATE, details_json VARCHAR)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.regime_factor1_macro_events VALUES (?,?,?,?,?)",
+            ["2026-09-30_01", "macro.MAC_LEND_RATE", "2024-01-02", "2024-01-02", json.dumps({"id": 101, "day": "2024-01-02", "interest_rate": 1.85})],
+        )
+        report = rec.reconcile_table(t_conn, l_conn, rec.select_specs(["alt.macro_indicator_events"])[0])
+    assert report.passed is False
+    assert expect_reason in report.reasons
+
+
+def test_nere3668_c8_macro_same_run_id_duplicate_and_value_drift_fail_closed() -> None:
+    """NERE-3668 C8: duplicate key within the same latest run_id still fails closed; rate drift fails value_drift:value."""
+    spec = rec.select_specs(["alt.macro_indicator_events"])[0]
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.macro_indicator_events("
+            "indicator_id VARCHAR, source_table VARCHAR, source_record_id BIGINT, "
+            "event_date DATE, pub_date DATE, announced_at_utc TIMESTAMPTZ, "
+            "pub_date_source VARCHAR, value DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO alt.macro_indicator_events VALUES "
+            "('interest_rate', 'macro.MAC_LEND_RATE', 101, '2024-01-02', '2024-01-02', NULL, 'native_day', 1.85)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_macro_events("
+            "run_id VARCHAR, source_table VARCHAR, event_date DATE, availability_date DATE, details_json VARCHAR)"
+        )
+        l_conn.executemany(
+            "INSERT INTO main.regime_factor1_macro_events VALUES (?,?,?,?,?)",
+            [
+                ("r2", "macro.MAC_LEND_RATE", "2024-01-02", "2024-01-02", json.dumps({"id": 101, "day": "2024-01-02", "interest_rate": 1.85})),
+                ("r2", "macro.MAC_LEND_RATE", "2024-01-02", "2024-01-02", json.dumps({"id": 101, "day": "2024-01-02", "interest_rate": 1.85})),
+            ],
+        )
+        dup_rep = rec.reconcile_table(t_conn, l_conn, spec)
+        assert dup_rep.passed is False and "duplicate_join_keys" in dup_rep.reasons
+
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_conn.execute(
+            "CREATE SCHEMA alt; CREATE TABLE alt.macro_indicator_events("
+            "indicator_id VARCHAR, source_table VARCHAR, source_record_id BIGINT, "
+            "event_date DATE, pub_date DATE, announced_at_utc TIMESTAMPTZ, "
+            "pub_date_source VARCHAR, value DOUBLE)"
+        )
+        t_conn.execute(
+            "INSERT INTO alt.macro_indicator_events VALUES "
+            "('interest_rate', 'macro.MAC_LEND_RATE', 101, '2024-01-02', '2024-01-02', NULL, 'native_day', 2.50)"
+        )
+        l_conn.execute(
+            "CREATE TABLE main.regime_factor1_macro_events("
+            "run_id VARCHAR, source_table VARCHAR, event_date DATE, availability_date DATE, details_json VARCHAR)"
+        )
+        l_conn.execute(
+            "INSERT INTO main.regime_factor1_macro_events VALUES (?,?,?,?,?)",
+            ["r2", "macro.MAC_LEND_RATE", "2024-01-02", "2024-01-02", json.dumps({"id": 101, "day": "2024-01-02", "interest_rate": 1.85})],
+        )
+        drift_rep = rec.reconcile_table(t_conn, l_conn, spec)
+        assert drift_rep.passed is False and "value_drift:value" in drift_rep.reasons
+
+
+@pytest.mark.parametrize(
+    ("raw_report_date", "expected_day", "expected_utc"),
+    [
+        ("2024-05-01 00:30:00", "2024-05-01", "2024-04-30 16:30:00+00"),
+        ("2024-04-30T16:30:00Z", "2024-05-01", "2024-04-30 16:30:00+00"),
+    ],
+    ids=["shanghai_naive", "utc_z_cross_day"],
+)
+def test_nere3668_r1_p1_1_macro_reconcile_uses_eligible_native_calendar_dates(
+    raw_report_date: str, expected_day: str, expected_utc: str
+) -> None:
+    """Gate 1 R1 P1-1: calendar reconcile excludes timeless report_date rows and projects Shanghai date from details_json."""
+    with duckdb.connect() as target, duckdb.connect() as legacy:
+        target.execute(
+            "CREATE SCHEMA alt;"
+            "CREATE TABLE alt.macro_indicator_events(indicator_id VARCHAR, "
+            "source_table VARCHAR, source_record_id BIGINT, event_date DATE, "
+            "pub_date DATE, announced_at_utc TIMESTAMPTZ, pub_date_source VARCHAR, value DOUBLE);"
+            "INSERT INTO alt.macro_indicator_events VALUES ('report_calendar', "
+            "'macro.MAC_STATS_REPORT_CALENDAR', 1, ?, ?, CAST(? AS TIMESTAMPTZ), 'official_calendar', NULL)",
+            [expected_day, expected_day, expected_utc],
+        )
+        legacy.execute(
+            "CREATE TABLE main.regime_factor1_macro_events(run_id VARCHAR, "
+            "source_table VARCHAR, event_date DATE, availability_date DATE, details_json VARCHAR)"
+        )
+        legacy.executemany(
+            "INSERT INTO main.regime_factor1_macro_events VALUES (?,?,?,?,?)",
+            [
+                ("r1", "MAC_STATS_REPORT_CALENDAR", "2024-05-01", "2024-05-02", json.dumps({"id": 1, "report_date": raw_report_date, "content": "scheduled"})),
+                ("r1", "MAC_STATS_REPORT_CALENDAR", "2024-05-01", "2024-05-01", json.dumps({"id": 2, "report_date": "2024-05-01", "content": "timeless"})),
+            ],
+        )
+        spec, = rec.select_specs(["alt.macro_indicator_events"])
+        report = rec.reconcile_table(target, legacy, spec)
+    assert report.passed, report.reasons
+    assert report.legacy_distinct_keys == report.matched_keys == 1
+
+
+@pytest.mark.parametrize("case", ["missing_calendar", "null_lend_rate", "calendar_date_mismatch_masked"])
+def test_nere3668_r1_p1_2_macro_reconcile_rejects_masked_losses(case: str) -> None:
+    """Gate 1 R1 P1-2: enforce per-source recall/date thresholds and one-sided NULL parity on lend-rate value."""
+    with duckdb.connect() as target, duckdb.connect() as legacy:
+        target.execute(
+            "CREATE SCHEMA alt;"
+            "CREATE TABLE alt.macro_indicator_events(indicator_id VARCHAR, "
+            "source_table VARCHAR, source_record_id BIGINT, event_date DATE, "
+            "pub_date DATE, announced_at_utc TIMESTAMPTZ, pub_date_source VARCHAR, value DOUBLE)"
+        )
+        legacy.execute(
+            "CREATE TABLE main.regime_factor1_macro_events(run_id VARCHAR, source_table VARCHAR, details_json VARCHAR)"
+        )
+        stop = 201 if case != "null_lend_rate" else 3
+        target.execute(
+            "INSERT INTO alt.macro_indicator_events "
+            "SELECT 'interest_rate','macro.MAC_LEND_RATE',i,'2024-05-01','2024-05-01',"
+            "NULL,'native_day', CASE WHEN ? AND i=1 THEN NULL ELSE 1.5 END "
+            "FROM range(1, ?) r(i)",
+            [case == "null_lend_rate", stop],
+        )
+        legacy.execute(
+            "INSERT INTO main.regime_factor1_macro_events SELECT 'r1', "
+            "'MAC_LEND_RATE',json_object('id',i,'day','2024-05-01','interest_rate',1.5) "
+            "FROM range(1, ?) r(i)",
+            [stop],
+        )
+        if case in ("missing_calendar", "calendar_date_mismatch_masked"):
+            legacy.execute(
+                "INSERT INTO main.regime_factor1_macro_events VALUES "
+                "('r1','MAC_STATS_REPORT_CALENDAR',?)",
+                [json.dumps({"id": 1, "report_date": "2024-05-01 09:30:00", "content": "scheduled"})],
+            )
+        if case == "calendar_date_mismatch_masked":
+            target.execute(
+                "INSERT INTO alt.macro_indicator_events VALUES ('report_calendar', "
+                "'macro.MAC_STATS_REPORT_CALENDAR', 1, '2024-05-02', '2024-05-02', "
+                "TIMESTAMPTZ '2024-05-02 01:30:00+00', 'official_calendar', NULL)"
+            )
+        spec, = rec.select_specs(["alt.macro_indicator_events"])
+        report = rec.reconcile_table(target, legacy, spec)
+    assert report.passed is False
 

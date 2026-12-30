@@ -38,6 +38,12 @@ _TRIM_WS = _ASCII_WS + "\u3000"
 _TRIM_WS_SQL = _ASCII_WS_SQL + " || chr(12288)"
 _OPTION_SOURCE_FILTER = "LOWER(CAST(\"source_table\" AS VARCHAR)) LIKE '%opt%' AND LOWER(CAST(\"source_table\" AS VARCHAR)) NOT LIKE '%future%'"
 _FUTURES_SOURCE_FILTER = "LOWER(CAST(\"source_table\" AS VARCHAR)) LIKE '%sif_financefuturequote%'"
+_MACRO_ALLOWED_SOURCE_SQL = (
+    "CASE WHEN UPPER(TRIM(CAST(\"source_table\" AS VARCHAR))) IN ('MACRO.MAC_LEND_RATE', 'MAC_LEND_RATE') THEN 'macro.MAC_LEND_RATE' "
+    "WHEN UPPER(TRIM(CAST(\"source_table\" AS VARCHAR))) IN ('MACRO.MAC_STATS_REPORT_CALENDAR', 'MAC_STATS_REPORT_CALENDAR') THEN 'macro.MAC_STATS_REPORT_CALENDAR' END"
+)
+_MACRO_CAL_DT_RE = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:?[0-9]{2})?$"
+_MACRO_CAL_TZ_RE = r"(Z|[+-][0-9]{2}:?[0-9]{2})$"
 _DIVIDEND_I1_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("board_plan", "dividend_board_plan_future_field_leak",
      ("shareholders_plan_pub_date", "implementation_pub_date", "bonus_cancel_pub_date", "registration_date", "ex_dividend_date", "bonus_date", "bonus_amount_rmb")),
@@ -342,6 +348,42 @@ def _build_option_legacy_from(
     return f"(SELECT {', '.join(select_exprs)} FROM {p_sub} p {' '.join(joins)}) AS _lsrc", {**s_types, **p_types, "contract_id": "VARCHAR"}
 
 
+def _sql_coalesce(cands: Sequence[str], fallback: str) -> str:
+    return f"COALESCE({', '.join(cands)})" if len(cands) > 1 else (cands[0] if cands else fallback)
+
+
+def _build_macro_legacy_from(prim: str, p_types: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+    """Project eligible Option-A macro rows from legacy JSON, latest-``run_id`` deduplicated."""
+    j = "details_json" in p_types
+    rid_expr = _sql_coalesce([*(('TRY_CAST("source_record_id" AS BIGINT)',) if "source_record_id" in p_types else ()), *(("TRY_CAST(json_extract_string(\"details_json\", '$.id') AS BIGINT)",) if j else ())], "CAST(NULL AS BIGINT)")
+    fallback_d = _sql_coalesce([*(('TRY_CAST(SUBSTR(TRIM(CAST("event_date" AS VARCHAR)), 1, 10) AS DATE)',) if "event_date" in p_types else ()), *(('TRY_CAST(SUBSTR(TRIM(CAST("availability_date" AS VARCHAR)), 1, 10) AS DATE)',) if "availability_date" in p_types else ()), *(('TRY_CAST(SUBSTR(TRIM(CAST("pub_date" AS VARCHAR)), 1, 10) AS DATE)',) if "pub_date" in p_types else ())], "CAST(NULL AS DATE)")
+    lend_d = _sql_coalesce([*(("TRY_CAST(SUBSTR(TRIM(json_extract_string(\"details_json\", '$.day')), 1, 10) AS DATE)",) if j else ()), fallback_d], "CAST(NULL AS DATE)")
+    if j:
+        raw_rd = "TRIM(json_extract_string(\"details_json\", '$.report_date'))"
+        cal_d = (
+            f"CASE WHEN REGEXP_MATCHES({raw_rd}, '{_MACRO_CAL_DT_RE}') THEN "
+            f"(CASE WHEN REGEXP_MATCHES({raw_rd}, '{_MACRO_CAL_TZ_RE}') "
+            f"THEN CAST((TRY_CAST({raw_rd} AS TIMESTAMPTZ) AT TIME ZONE 'UTC') + INTERVAL 8 HOUR AS DATE) "
+            f"ELSE TRY_CAST(SUBSTR({raw_rd}, 1, 10) AS DATE) END) ELSE NULL END"
+        )
+    else:
+        cal_d = fallback_d
+    day_expr = f"CASE WHEN {_MACRO_ALLOWED_SOURCE_SQL} = 'macro.MAC_LEND_RATE' THEN {lend_d} ELSE {cal_d} END"
+    val_expr = _sql_coalesce([*(("TRY_CAST(json_extract_string(\"details_json\", '$.interest_rate') AS DOUBLE)",) if j else ()), *(('TRY_CAST("value" AS DOUBLE)',) if "value" in p_types else ())], "CAST(NULL AS DOUBLE)")
+    run_sel = ', "run_id"' if "run_id" in p_types else ""
+    qualify = ' QUALIFY "run_id" IS NOT DISTINCT FROM MAX("run_id") OVER (PARTITION BY "source_table", "source_record_id", "indicator_id")' if "run_id" in p_types else ""
+    sql = (
+        f'(SELECT "source_table", "source_record_id", "indicator_id", "event_date", "pub_date", "value" FROM ('
+        f'SELECT "source_table", "source_record_id", "indicator_id", "event_date", "pub_date", "value" FROM ('
+        f'SELECT {_MACRO_ALLOWED_SOURCE_SQL} AS "source_table", {rid_expr} AS "source_record_id", '
+        f"CASE WHEN {_MACRO_ALLOWED_SOURCE_SQL} = 'macro.MAC_LEND_RATE' THEN 'interest_rate' ELSE 'report_calendar' END AS \"indicator_id\", "
+        f'{day_expr} AS "event_date", {day_expr} AS "pub_date", {val_expr} AS "value"{run_sel} '
+        f'FROM {prim} WHERE {_MACRO_ALLOWED_SOURCE_SQL} IS NOT NULL) _m0{qualify}) _m1 '
+        f'WHERE "pub_date" IS NOT NULL AND "pub_date" >= DATE \'1990-01-01\') AS _lsrc'
+    )
+    return sql, {"source_table": "VARCHAR", "source_record_id": "BIGINT", "indicator_id": "VARCHAR", "event_date": "DATE", "pub_date": "DATE", "value": "DOUBLE"}
+
+
 def _build_legacy_from(
     legacy_conn: duckdb.DuckDBPyConnection, spec: ReconcileSpec, l_cols: Sequence[str],
     required_keys: set[str], val_cols: set[str], bool_cols: set[str],
@@ -349,6 +391,9 @@ def _build_legacy_from(
     prim, p_types = _sql_ref(spec.legacy_table), _table_col_types(legacy_conn, spec.legacy_table)
     sec = _sql_ref(spec.secondary_legacy_table) if spec.secondary_legacy_table else None
     s_types = _table_col_types(legacy_conn, spec.secondary_legacy_table) if spec.secondary_legacy_table else {}
+    if spec.special_check == "macro_i1":
+        from_sql, eff_types = _build_macro_legacy_from(prim, p_types)
+        return from_sql, [], eff_types, ()
     if spec.special_check == "option_daily":
         from_sql, eff_types = _build_option_legacy_from(prim, p_types, sec, s_types, l_cols)
         return from_sql, _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, ()
@@ -455,6 +500,32 @@ def check_northbound_quarterly_invariants(
     return [c for c, n in checks if n > 0], metrics
 
 
+def _check_macro_i1(target_conn: duckdb.DuckDBPyConnection, target_table: str) -> tuple[list[str], dict[str, Any]]:
+    """Enforce Option-A strict-I1 macro invariants across the full target table."""
+    q_tbl, cols = _sql_ref(target_table), _table_col_types(target_conn, target_table)
+    if not {"source_table", "pub_date", "pub_date_source", "announced_at_utc"} <= set(cols):
+        return ["macro_missing_pit_columns"], {"missing_pit_columns": True}
+    row = target_conn.execute(
+        f"SELECT "
+        f"COALESCE(SUM(CASE WHEN \"source_table\" IS NULL OR \"source_table\" NOT IN ('macro.MAC_LEND_RATE', 'macro.MAC_STATS_REPORT_CALENDAR') THEN 1 ELSE 0 END), 0), "
+        f"COALESCE(SUM(CASE WHEN \"pub_date_source\" = 'official_calendar' AND \"announced_at_utc\" IS NULL THEN 1 ELSE 0 END), 0), "
+        f"COALESCE(SUM(CASE WHEN \"pub_date_source\" = 'native_day' AND \"announced_at_utc\" IS NOT NULL THEN 1 ELSE 0 END), 0), "
+        f"COALESCE(SUM(CASE WHEN \"pub_date\" IS NULL OR CAST(\"pub_date\" AS DATE) < DATE '1990-01-01' THEN 1 ELSE 0 END), 0), "
+        f"COALESCE(SUM(CASE WHEN \"pub_date_source\" IS NULL OR \"pub_date_source\" NOT IN ('native_day', 'official_calendar') "
+        f"OR (\"source_table\" = 'macro.MAC_LEND_RATE' AND \"pub_date_source\" != 'native_day') "
+        f"OR (\"source_table\" = 'macro.MAC_STATS_REPORT_CALENDAR' AND \"pub_date_source\" != 'official_calendar') THEN 1 ELSE 0 END), 0) "
+        f"FROM {q_tbl}"
+    ).fetchone()
+    checks = (
+        ("macro_disallowed_source_table", "disallowed_source_table_rows", int(row[0])),
+        ("macro_calendar_missing_announced_at_utc", "calendar_missing_utc_rows", int(row[1])),
+        ("macro_native_day_unexpected_announced_at_utc", "native_day_nonnull_utc_rows", int(row[2])),
+        ("macro_sentinel_or_null_pub_date", "sentinel_or_null_pub_date_rows", int(row[3])),
+        ("macro_invalid_pub_date_source", "invalid_pub_date_source_rows", int(row[4])),
+    )
+    return [code for code, _, n in checks if n > 0], {metric: n for _, metric, n in checks}
+
+
 def _check_dividend_i1(target_conn: duckdb.DuckDBPyConnection, target_table: str, overlap_start: str | None, overlap_end: str | None) -> tuple[list[str], dict[str, Any]]:
     """Scan target dividend plans independently by ``pub_date`` window for future-stage field leaks."""
     q_tbl, cols = _sql_ref(target_table), _table_col_types(target_conn, target_table)
@@ -500,6 +571,54 @@ def _sample_factor_where(
         return (f"{base_w} AND {extra}" if base_w else f" WHERE {extra}"), [*base_p, *ps]
 
     return (*_augment(t_where, t_params, d_t, i_t, t_types), *_augment(l_where, l_params, d_l, i_l, l_types))
+
+
+def _compare_numeric(st_raw: pd.Series, sl_raw: pd.Series, *, rtol: float, atol: float, strict_null: bool) -> dict[str, Any]:
+    st, sl = _parse_numeric_series(st_raw), _parse_numeric_series(sl_raw)
+    nt, nl = pd.notna(st), pd.notna(sl)
+    both, n_both, n_any = nt & nl, int((nt & nl).sum()), int((nt | nl).sum())
+    if n_both == 0:
+        ratio, max_diff, denom = (0.0 if n_any > 0 else 1.0), 0.0, (n_any if strict_null else 0)
+    else:
+        a, b = st[both].to_numpy(dtype=np.float64), sl[both].to_numpy(dtype=np.float64)
+        finite = np.isfinite(a) & np.isfinite(b)
+        within = np.where(finite, np.abs(a - b) <= (atol + rtol * np.abs(b)), a == b)
+        denom = n_any if strict_null else n_both
+        ratio, max_diff = float(np.sum(within) / denom), (float(np.max(np.abs(a[finite] - b[finite]))) if bool(finite.any()) else 0.0)
+    return {"compared": denom, "within_tol_ratio": ratio, "max_abs_diff": max_diff}
+
+
+def _check_macro_per_source(
+    legacy_conn: duckdb.DuckDBPyConnection, l_from: str, l_where: str, l_params: list[Any], merged: pd.DataFrame, spec: ReconcileSpec,
+) -> tuple[list[str], dict[str, Any]]:
+    """Enforce Section 7 per-source-table recall, date match, and lend-rate strict-NULL numeric parity."""
+    counts = legacy_conn.execute(f'SELECT "source_table", COUNT(*) FROM {l_from}{l_where} GROUP BY 1', l_params).fetchall()
+    reasons: list[str] = []
+    by_src: dict[str, Any] = {}
+    for src_tbl, l_cnt_raw in counts:
+        l_cnt = int(l_cnt_raw)
+        if not src_tbl or l_cnt <= 0:
+            continue
+        sub = merged.loc[merged["source_table"] == str(src_tbl)]
+        matched_n = int(len(sub))
+        rec_ratio = matched_n / l_cnt
+        entry: dict[str, Any] = {"legacy_keys": l_cnt, "matched_keys": matched_n, "key_recall": rec_ratio}
+        if rec_ratio < spec.min_recall:
+            reasons.append(f"macro_source_recall_below_threshold:{src_tbl}")
+        if matched_n > 0:
+            for col in ("event_date", "pub_date"):
+                if f"{col}_t" in sub.columns:
+                    em = _compare_discrete(sub[f"{col}_t"], sub[f"{col}_l"], is_bool=False, strict_null=True)
+                    entry[col] = em
+                    if em["match_ratio"] < spec.min_exact_match_ratio:
+                        reasons.append(f"macro_source_exact_mismatch:{src_tbl}:{col}")
+            if str(src_tbl) == "macro.MAC_LEND_RATE" and "value_t" in sub.columns:
+                vm = _compare_numeric(sub["value_t"], sub["value_l"], rtol=spec.rtol, atol=spec.atol, strict_null=True)
+                entry["value"] = vm
+                if vm["within_tol_ratio"] < spec.min_within_tol_ratio:
+                    reasons.append(f"macro_source_value_drift:{src_tbl}:value")
+        by_src[str(src_tbl)] = entry
+    return reasons, {"by_source_table": by_src}
 
 
 def _compare_discrete(st: pd.Series, sl: pd.Series, *, is_bool: bool, strict_null: bool = False, sentinel_date_null: bool = False) -> dict[str, Any]:
@@ -606,6 +725,10 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
         d_reasons, d_metrics = _check_dividend_i1(target_conn, spec.target_table, spec.overlap_start, spec.overlap_end)
         reasons.extend(d_reasons)
         special_metrics.update(d_metrics)
+    if spec.special_check == "macro_i1":
+        m_reasons, m_metrics = _check_macro_i1(target_conn, spec.target_table)
+        reasons.extend(m_reasons)
+        special_metrics.update(m_metrics)
     t_dups, l_dups = t_total - t_distinct, (l_total - l_distinct) + src_dups
     if spec.require_unique_keys and (t_dups > 0 or l_dups > 0):
         reasons.append("duplicate_join_keys")
@@ -649,31 +772,24 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
 
     col_rtols, col_mins, val_metrics = dict(spec.column_rtols), dict(spec.column_min_ratios), {}
     for col, _ in val_pairs:
-        st_raw, sl_raw = _pair(col)
-        st, sl = _parse_numeric_series(st_raw), _parse_numeric_series(sl_raw)
-        nt, nl = pd.notna(st), pd.notna(sl)
-        both, n_both, n_any = nt & nl, int((nt & nl).sum()), int((nt | nl).sum())
-        if n_both == 0:
-            ratio, max_diff, denom = (0.0 if n_any > 0 else 1.0), 0.0, (n_any if spec.strict_null_parity else 0)
-        else:
-            a, b = st[both].to_numpy(dtype=np.float64), sl[both].to_numpy(dtype=np.float64)
-            finite = np.isfinite(a) & np.isfinite(b)
-            within = np.where(finite, np.abs(a - b) <= (spec.atol + col_rtols.get(col, spec.rtol) * np.abs(b)), a == b)
-            denom = n_any if spec.strict_null_parity else n_both
-            ratio, max_diff = float(np.sum(within) / denom), (float(np.max(np.abs(a[finite] - b[finite]))) if bool(finite.any()) else 0.0)
-        val_metrics[col] = {"compared": denom, "within_tol_ratio": ratio, "max_abs_diff": max_diff}
-        if ratio < col_mins.get(col, spec.min_within_tol_ratio):
+        m = _compare_numeric(*_pair(col), rtol=col_rtols.get(col, spec.rtol), atol=spec.atol, strict_null=spec.strict_null_parity)
+        val_metrics[col] = m
+        if m["within_tol_ratio"] < col_mins.get(col, spec.min_within_tol_ratio):
             reasons.append(f"value_drift:{col}")
 
     bool_metrics = {c: _compare_discrete(*_pair(c), is_bool=True, strict_null=spec.strict_null_parity) for c, _ in bool_pairs}
     exact_metrics = {c: _compare_discrete(*_pair(c), is_bool=False, strict_null=spec.strict_null_parity, sentinel_date_null=(c == "delist_date")) for c, _ in exact_pairs}
     reasons.extend(f"bool_mismatch:{c}" for c, m in bool_metrics.items() if m["match_ratio"] < col_mins.get(c, spec.min_bool_match_ratio))
     reasons.extend(f"exact_mismatch:{c}" for c, m in exact_metrics.items() if m["match_ratio"] < col_mins.get(c, spec.min_exact_match_ratio))
+    if spec.special_check == "macro_i1":
+        ms_reasons, ms_metrics = _check_macro_per_source(legacy_conn, l_from, l_where, l_params, merged, spec)
+        reasons.extend(ms_reasons)
+        special_metrics.update(ms_metrics)
     return ReconcileReport(spec.label, spec.target_table, spec.legacy_table, not reasons, reasons, t_total, l_total, t_distinct, l_distinct, matched, recall, val_metrics, bool_metrics, exact_metrics, special_metrics)
 
 
 _IK = (("instrument_id", "stock_code"), ("trade_date", "date"))
-# 25 finalized native tables -> 26 presets (industry split pre/post 2021-12-13); macro deferred to NERE-3668.
+# 26 finalized native tables -> 27 presets (industry split pre/post 2021-12-13; macro Option A 2 allowed sources).
 DEFAULT_RECONCILE_SPECS: tuple[ReconcileSpec, ...] = (
     ReconcileSpec("main.ref_security_master", "main.security_master", None, "2026-09-30", (("instrument_id", "stock_code"),), exact_columns=(("list_date", "start_date"), ("delist_date", "end_date"), "display_name"), date_column=("list_date", "start_date"), min_recall=1.0, min_exact_match_ratio=0.995, column_min_ratios=(("list_date", 1.0), ("display_name", 0.0))),
     ReconcileSpec("main.ref_trading_calendar", "main.trading_calendar", "2016-01-04", "2026-09-30", (("trade_date", "date"),), bool_columns=("is_open",), min_recall=1.0, min_bool_match_ratio=1.0, require_exact_key_set=True, strict_null_parity=True),
@@ -698,6 +814,7 @@ DEFAULT_RECONCILE_SPECS: tuple[ReconcileSpec, ...] = (
     ReconcileSpec("alt.event_audit_opinion", "main.audit_opinion_events", "2016-01-04", "2026-08-31", (("instrument_id", "stock_code"), "pub_date", "report_date", "report_type"), exact_columns=("opinion_type_id", "opinion_type", "accounting_firm"), min_recall=0.995, min_exact_match_ratio=0.995, date_column="pub_date", column_min_ratios=(("opinion_type_id", 0.999),)),
     ReconcileSpec("alt.event_management_appointment", "main.management_appointment_events", "2016-02-24", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "person_id", "title"), exact_columns=("person_name", "title_class_id", "start_date", "leave_date", "on_job"), min_recall=0.99, min_exact_match_ratio=0.995, date_column="pub_date"),
     ReconcileSpec("alt.event_employee_info", "main.employee_info_events", "2016-01-16", "2026-09-24", (("instrument_id", "stock_code"), "pub_date", "end_date"), value_columns=("employee", "retirement", "graduate_rate", "college_rate", "middle_rate"), min_recall=0.995, rtol=1e-4, atol=1e-6, date_column="pub_date"),
+    ReconcileSpec("alt.macro_indicator_events", "main.regime_factor1_macro_events", "2016-01-09", "2026-09-30", ("source_table", "source_record_id", "indicator_id"), value_columns=("value",), exact_columns=("event_date", "pub_date"), min_recall=0.995, rtol=1e-5, atol=1e-6, min_exact_match_ratio=0.995, date_column="pub_date", special_check="macro_i1", strict_null_parity=True),
     ReconcileSpec("alt.derivatives_index_futures_1d", "main.regime_factor1_index_futures_daily", "2016-01-04", "2026-09-30", ("contract_id", ("trade_date", "event_date")), value_columns=("open", "high", "low", "close", "volume", "money", "open_interest"), min_recall=0.995, rtol=1e-4, atol=1e-4, secondary_legacy_table="main.regime_factor1_derivatives_daily", special_check="index_futures", column_rtols=(("volume", 1e-3), ("open_interest", 1e-3))),
     ReconcileSpec("alt.derivatives_option_daily_1d", "main.regime_factor1_derivatives_daily", "2016-01-04", "2026-09-30", ("contract_id", ("trade_date", "event_date")), value_columns=("open", "high", "low", "close", "settle_price", "volume", "open_interest", "exercise_price"), min_recall=0.99, rtol=1e-4, atol=1e-4, secondary_legacy_table="main.regime_factor1_option_contract_events", special_check="option_daily"),
     ReconcileSpec("alt.equity_jq_factor_data_1d", "main.factor_data", "2016-01-04", "2026-09-30", _IK, value_columns=JQ_FACTOR_56_COLUMNS, min_recall=0.995, rtol=1e-4, atol=1e-6, min_within_tol_ratio=0.995, sample_dates=10, sample_instruments=50),
