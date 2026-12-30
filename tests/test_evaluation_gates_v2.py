@@ -2098,3 +2098,47 @@ def test_nere3729_daily_ic_significance_zero_purge_invariance_and_fail_closed(
     assert v_purged.checks["sig"].status == "indeterminate"
     assert v_purged.checks["sig"].reason == "purged_train_series_unavailable"
     assert v_purged.calibration_status == "uncalibrated"
+
+
+def test_nere3729_window_session_mapping_compatibility(
+    _nere3729_daily_utc_fixture: tuple[Path, list[tuple[Path, Path, str]]],
+) -> None:
+    """NERE-3729 R1 P1-1: seg='window' preserves baseline session mapping on 24/7 daily bars."""
+    root, artifacts = _nere3729_daily_utc_fixture
+    summary, db, identity = artifacts[0]
+    _prof(root, "window_compat", [
+        _chk("sig", "ic_significance", "alpha", 0.05, seg="window"),
+        _chk("avg", "mean_ic", ">", 0.0, seg="window"),
+    ])
+    for kind, path, ref in (
+        ("bar_evaluation_summary", summary, {}),
+        ("duckdb_bar_evaluation", db, {"identity_hash": identity}),
+    ):
+        request = _req(
+            kind, path, "window_compat", direction=1,
+            start="2026-01-20", end="2026-01-20", ref_extra=ref,
+        )
+        verdict = evaluate_gate_v2(request, profiles_dir=root)
+        assert verdict.checks["sig"].details["signed_mean_ic"] == -1.0
+        assert verdict.checks["avg"].statistic == -1.0
+
+
+def test_nere3729_daily_grid_excludes_pre_sample_session(
+    _nere3729_daily_utc_fixture: tuple[Path, list[tuple[Path, Path, str]]],
+) -> None:
+    """NERE-3729 R1 P1-2: train HAC grid intersects verified split bounds and excludes pre-sample sessions."""
+    root, artifacts = _nere3729_daily_utc_fixture
+    summary, db, identity = artifacts[0]
+    for kind, path, ref in (
+        ("bar_evaluation_summary", summary, {}),
+        ("duckdb_bar_evaluation", db, {"identity_hash": identity}),
+    ):
+        request = _req(
+            kind, path, "sig_daily", direction=1,
+            start="2026-01-01", end="2026-01-21", ref_extra=ref,
+        )
+        verdict = evaluate_gate_v2(request, profiles_dir=root)
+        sig = verdict.checks["sig"].details
+        assert sig["n_valid"] == verdict.statistics["n_valid"] == 19
+        assert sig["grid_size"] == verdict.statistics["n_total"] == 19
+        assert sig["n_missing"] == verdict.statistics["n_missing"] == 0

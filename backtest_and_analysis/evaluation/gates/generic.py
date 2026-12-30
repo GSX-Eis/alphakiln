@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import csv
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import io
@@ -36,9 +36,9 @@ from .profiles import (
 )
 from .schema import (
     AUTO_DIRECTION, DailyICEvidence, DailyICRef, GateRequest, GateValidationError, GateWindow,
-    _MISSING_FIELD, _SHA256_RE, _SQL_IDENT_RE, _blocked, _file_sha256, _find_nonempty_wal, _is_daily_session_freq,
-    _load_bar_evidence, _load_tabular_rows, _opt_sha256, _parse_row_date, _req_int, _req_mapping, _req_str,
-    load_daily_ic_evidence,
+    _MISSING_FIELD, _SHA256_RE, _SQL_IDENT_RE, _WIDTH_KEYS_BAR, _blocked, _extract_row_width, _file_sha256,
+    _find_nonempty_wal, _is_daily_session_freq, _load_bar_evidence, _load_tabular_rows, _opt_sha256,
+    _parse_ic, _parse_row_date, _req_int, _req_mapping, _req_str, load_daily_ic_evidence,
 )
 from .significance import evaluate_ic_significance, json_safe
 
@@ -1072,11 +1072,11 @@ def _verified_calendar_context(
     return cals, view, strategy
 
 
-def _verified_bar_availability_map(
+def _verified_bar_schedule_map(
     summary: Mapping[str, Any], rows: list[Mapping[str, Any]],
     *, _ctx: tuple[list[Any], str, str | None] | None = None,
-) -> dict[tuple[str, int], int] | None:
-    """Reconstruct verified (frequency, signal_timestamp_ns) -> available_at_ns from calendar_identity."""
+) -> tuple[dict[tuple[str, int], int], dict[tuple[str, int], str]] | None:
+    """Reconstruct verified (frequency, signal_timestamp_ns) -> available_at_ns and daily session_date."""
     ctx = _ctx if _ctx is not None else _verified_calendar_context(summary)
     if ctx is None:
         return None
@@ -1092,6 +1092,7 @@ def _verified_bar_availability_map(
         by_freq.setdefault(freq.strip(), []).append(ts_ns)
 
     avail_map: dict[tuple[str, int], int] = {}
+    session_map: dict[tuple[str, int], str] = {}
     for freq, ts_list in by_freq.items():
         try:
             parsed = Frequency.parse(freq)
@@ -1100,6 +1101,7 @@ def _verified_bar_availability_map(
         uniq_ns = sorted(set(ts_list))
         starts = pd.to_datetime(uniq_ns, unit="ns", utc=True)
         resolved_ends: np.ndarray | None = None
+        resolved_days: list[str] | None = None
         for cal in cals:
             try:
                 if parsed.kind not in ("session", "week"):
@@ -1110,6 +1112,7 @@ def _verified_bar_availability_map(
                     if (pos < 0).any():
                         return None
                     cal_ends = ends.take(pos).as_unit("ns").asi8
+                    cal_days: list[str] | None = None
                 else:
                     sched = BarSchedule(
                         cal, parsed, view=view,
@@ -1130,10 +1133,13 @@ def _verified_bar_availability_map(
                     sched_ends = pd.DatetimeIndex(availability, tz="UTC")
                     anchors = pd.DatetimeIndex([cal._session_anchor(s) for s in sessions], tz="UTC")
                     cal_ends = None
+                    cal_days = None
                     for cand in (pd.DatetimeIndex(opening, tz="UTC"), sched_ends, anchors):
                         pos = cand.get_indexer(starts)
                         if (pos >= 0).all():
                             cal_ends = sched_ends.take(pos).as_unit("ns").asi8
+                            if parsed.kind == "session":
+                                cal_days = [sessions[int(idx)].session_date for idx in pos]
                             break
                     if cal_ends is None:
                         return None
@@ -1141,31 +1147,91 @@ def _verified_bar_availability_map(
                 return None
             if resolved_ends is None:
                 resolved_ends = cal_ends
-            elif not np.array_equal(resolved_ends, cal_ends):
+                resolved_days = cal_days
+            elif not np.array_equal(resolved_ends, cal_ends) or resolved_days != cal_days:
                 return None
         if resolved_ends is None:
             return None
-        for ts_ns, end_ns in zip(uniq_ns, resolved_ends.tolist(), strict=True):
+        for idx, (ts_ns, end_ns) in enumerate(zip(uniq_ns, resolved_ends.tolist(), strict=True)):
             avail_map[(freq, ts_ns)] = int(end_ns)
-    return avail_map
+            if resolved_days is not None:
+                session_map[(freq, ts_ns)] = resolved_days[idx]
+    return avail_map, session_map
 
 
-def _verified_daily_train_grid_end(
-    cals: list[Any], view: str, strategy: str | None, eff_win: GateWindow,
-    te_bound: _SplitBound | None, os_bound: _SplitBound | None,
-) -> str | None:
-    """Find the latest daily trading session in eff_win whose bar availability falls within train."""
+def _verified_bar_availability_map(
+    summary: Mapping[str, Any], rows: list[Mapping[str, Any]],
+    *, _ctx: tuple[list[Any], str, str | None] | None = None,
+) -> dict[tuple[str, int], int] | None:
+    """Reconstruct verified (frequency, signal_timestamp_ns) -> available_at_ns from calendar_identity."""
+    sched = _verified_bar_schedule_map(summary, rows, _ctx=_ctx)
+    return sched[0] if sched is not None else None
+
+
+def _build_verified_daily_train_evidence(
+    store: _EvidenceStore, horizon: int, eff_win: GateWindow,
+    cals: list[Any], view: str, strategy: str | None,
+    kept_rows: list[Mapping[str, Any]], session_map: dict[tuple[str, int], str],
+) -> DailyICEvidence:
+    """Build daily train DailyICEvidence using verified bar session ownership and split grid bounds."""
     from utils.time_axis import BarSchedule, Frequency
 
+    assert store.summary is not None
+    sha = store.source_sha256 or ""
+    base = _load_tabular_rows(
+        kept_rows, date_key="signal_timestamp", ic_key="spearman_ic", window=eff_win,
+        source_sha256=sha, unique_by="bar_timestamp", width_keys=_WIDTH_KEYS_BAR, filter_window=False,
+    )
+    if base.blocked_reason is not None or not kept_rows:
+        return base
+    top_freq = store.summary.get("frequency")
+    if isinstance(top_freq, str) and top_freq.strip() not in ("", "bar") and not _is_daily_session_freq(top_freq.strip()):
+        return replace(
+            base,
+            daily_grid_issue=f"frequency: bar_evaluation_summary frequency {top_freq.strip()!r} is not daily ('1d'/'daily')",
+        )
+    obs: dict[str, tuple[float, int | None]] = {}
+    for row in kept_rows:
+        freq = str(row["frequency"]).strip()
+        ts_ns = _parse_row_ts_utc(row["signal_timestamp"])
+        assert ts_ns is not None
+        sday = session_map[(freq, ts_ns)]
+        if sday in obs:
+            return replace(base, daily_grid_issue=f"frequency: multiple bar observations map to trading session {sday}")
+        obs[sday] = (_parse_ic(row["spearman_ic"])[1], _extract_row_width(row, _WIDTH_KEYS_BAR)[2])
+
+    cfg = store.summary.get("config") if isinstance(store.summary.get("config"), Mapping) else {}
+    cfg_s = _parse_row_date(cfg["start_date"]) if cfg.get("start_date") is not None else None
+    cfg_e = _parse_row_date(cfg["end_date"]) if cfg.get("end_date") is not None else None
+    if (cfg.get("start_date") is not None and cfg_s is None) or (cfg.get("end_date") is not None and cfg_e is None):
+        return replace(base, daily_grid_issue="calendar_grid_unverifiable: invalid config start_date/end_date")
+    cal_s, cal_e = min(c.start for c in cals).strftime("%Y-%m-%d"), max(c.end for c in cals).strftime("%Y-%m-%d")
+    start_ts = pd.Timestamp(max(eff_win.start, cfg_s or cal_s))
+    end_ts = pd.Timestamp(min(eff_win.end, cfg_e or cal_e))
+    if start_ts > end_ts:
+        return replace(base, daily_grid_issue="calendar_grid_mismatch: empty configured daily calendar grid in window")
+    if (cfg_s is not None and all(start_ts < c.start for c in cals)) or (cfg_e is not None and all(end_ts > c.end for c in cals)):
+        return replace(base, daily_grid_issue="calendar_grid_unverifiable: configured range extends outside calendar coverage")
+
+    split_name = _resolve_split_name(store.summary, "is")
+    hrow = _select_split_horizon(store.summary, split_name, horizon, store.ref)
+    gs_b = (
+        _parse_split_bound(hrow.get("grid_start_utc"))
+        if isinstance(hrow, Mapping) and hrow.get("grid_start_utc") is not None else None
+    )
+    ge_b = (
+        _parse_split_bound(hrow.get("grid_end_utc"))
+        if isinstance(hrow, Mapping) and hrow.get("grid_end_utc") is not None else None
+    )
+    is_ts_mode = store.summary.get("analysis_mode") == "time_series"
     parsed = Frequency.parse("1d")
-    start_ts, end_ts = pd.Timestamp(eff_win.start), pd.Timestamp(eff_win.end)
-    latest: str | None = None
+    expected_set: set[str] = set()
     for cal in cals:
         s0, s1 = max(start_ts, cal.start), min(end_ts, cal.end)
         if s0 > s1:
             continue
         sched = BarSchedule(cal, parsed, view=view, bucket_strategy=strategy or "session")
-        for day in reversed(cal.sessions(s0, s1)):
+        for day in cal.sessions(s0, s1):
             day_str = day.strftime("%Y-%m-%d")
             sess = cal.session_on(day_str, view)
             slots = sched.for_session(sess) if sess is not None else None
@@ -1173,11 +1239,32 @@ def _verified_daily_train_grid_end(
                 continue
             avail_ts = pd.Timestamp(slots.end_utc.iloc[0]).tz_convert("UTC")
             avail_ns = int(avail_ts.as_unit("ns").value)
-            if _row_matches_split(avail_ts.strftime("%Y-%m-%d"), avail_ns, "train", te_bound, os_bound):
-                if latest is None or day_str > latest:
-                    latest = day_str
-                break
-    return latest
+            if not _row_matches_split(avail_ts.strftime("%Y-%m-%d"), avail_ns, "train", store.te_bound, store.os_bound):
+                continue
+            axis_ts = pd.Timestamp(slots.start_utc.iloc[0]).tz_convert("UTC") if is_ts_mode else avail_ts
+            axis_ns = int(axis_ts.as_unit("ns").value)
+            if gs_b is not None and not _cmp_split_bound(gs_b, day_str, axis_ns, ">="):
+                continue
+            if ge_b is not None and not _cmp_split_bound(ge_b, day_str, axis_ns, "<="):
+                continue
+            expected_set.add(day_str)
+    expected = sorted(expected_set)
+    if not expected or any(d not in expected_set for d in obs):
+        return replace(
+            base,
+            daily_grid_issue="calendar_grid_mismatch: bar observations disagree with reconstructed trading calendar grid",
+        )
+    grid_vals = np.full(len(expected), np.nan, dtype=np.float64)
+    grid_sizes = (
+        np.zeros(len(expected), dtype=np.intp)
+        if (base.cross_section_sizes is not None and base.width_issue is None) else None
+    )
+    for idx, day in enumerate(expected):
+        if day in obs:
+            grid_vals[idx], w = obs[day]
+            if grid_sizes is not None and math.isfinite(grid_vals[idx]) and w is not None:
+                grid_sizes[idx] = w
+    return replace(base, daily_grid_values=grid_vals, daily_grid_sizes=grid_sizes, daily_grid_issue=None)
 
 
 def _load_verified_train_ic(
@@ -1190,9 +1277,10 @@ def _load_verified_train_ic(
     ctx = _verified_calendar_context(store.summary)
     if ctx is None:
         return None
-    avail_map = _verified_bar_availability_map(store.summary, matched, _ctx=ctx)
-    if avail_map is None:
+    sched_maps = _verified_bar_schedule_map(store.summary, matched, _ctx=ctx)
+    if sched_maps is None:
         return None
+    avail_map, session_map = sched_maps
     filtered: list[Mapping[str, Any]] = []
     freqs: set[str] = set()
     for row in matched:
@@ -1207,19 +1295,20 @@ def _load_verified_train_ic(
         avail_date = avail_ts.strftime("%Y-%m-%d")
         if _row_matches_split(avail_date, avail_ns, "train", store.te_bound, store.os_bound):
             filtered.append(row)
-    grid_win = eff_win
     if len(freqs) == 1 and _is_daily_session_freq(next(iter(freqs))):
+        kept_daily = [
+            row for row in filtered
+            if (ts_ns := _parse_row_ts_utc(row.get("signal_timestamp"))) is not None
+            and (sday := session_map.get((str(row["frequency"]).strip(), ts_ns))) is not None
+            and eff_win.start <= sday <= eff_win.end
+        ]
         cals, view, strategy = ctx
-        last_day = _verified_daily_train_grid_end(
-            cals, view, strategy, eff_win, store.te_bound, store.os_bound,
+        return _build_verified_daily_train_evidence(
+            store, horizon, eff_win, cals, view, strategy, kept_daily, session_map,
         )
-        if last_day is None:
-            filtered = []
-        elif last_day < eff_win.end:
-            grid_win = GateWindow(eff_win.start, last_day, eff_win.period)
     ref = DailyICRef("bar_evaluation_summary", store.ref.path, store.ref.sha256,
                      horizon_bars=horizon, frequency=store.ref.frequency)
-    return _load_bar_evidence({**store.summary, "cross_sections": filtered}, ref, grid_win, store.source_sha256 or "")
+    return _load_bar_evidence({**store.summary, "cross_sections": filtered}, ref, eff_win, store.source_sha256 or "")
 
 
 def _train_purge_status(
