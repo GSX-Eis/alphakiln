@@ -193,7 +193,12 @@ def _probe_two_stage_pre_cache(
     )
 
 
-def _commit_deferred_cache_hits(deferred_hits: Sequence[_DeferredCacheHit], results: list[Any]) -> None:
+def _commit_deferred_cache_hits(
+    deferred_hits: Sequence[_DeferredCacheHit],
+    results: list[Any],
+    *,
+    on_emit: Callable[[int, Any], None] | None = None,
+) -> None:
     for hit in deferred_hits:
         factor = hit.member.factor
         factor.instrument_metadata = hit.instrument_metadata
@@ -202,6 +207,8 @@ def _commit_deferred_cache_hits(deferred_hits: Sequence[_DeferredCacheHit], resu
         factor.rth_reference_calendar = hit.rth_reference_calendar
         _apply_two_stage_metrics(hit.member, hit.cached, cache_hit=True, extra_metrics=hit.extra_metrics)
         results[hit.member.orig_idx] = hit.panel
+        if on_emit is not None:
+            on_emit(hit.member.orig_idx, factor)
 
 
 def _reduce_frozen_chunk(
@@ -300,6 +307,7 @@ def _run_shared_two_stage_group(
     force_recalculate: bool,
     bar_bridge: Any,
     intraday_streaming: Any,
+    on_emit: Callable[[int, Any], None] | None = None,
 ) -> list[tuple[int, Any]]:
     """Run chunk-outer, factor-inner shared two-stage execution; return any single fallback item."""
     from utils.data_revision import capture_factor_inputs
@@ -329,6 +337,8 @@ def _run_shared_two_stage_group(
             )
             _apply_two_stage_metrics(member, values, cache_hit=False, extra_metrics=stream_metrics)
             results[member.orig_idx] = _finalize_two_stage_panel(member.factor, values)
+            if on_emit is not None:
+                on_emit(member.orig_idx, member.factor)
         return []
 
     states: list[_TwoStageFactorState] = []
@@ -384,6 +394,8 @@ def _run_shared_two_stage_group(
         if member.pre_key is not None:
             member.bindings[3].save_slot_pre_read_cache(factor, member.pre_key, values, remember=True)
         results[member.orig_idx] = _finalize_two_stage_panel(factor, values)
+        if on_emit is not None:
+            on_emit(member.orig_idx, factor)
     return []
 
 
@@ -418,8 +430,22 @@ def batch_materialize_bar_factors(
         for offset in range(0, len(bucket), k):
             chunk = bucket[offset : offset + k]
             snapshots = _snapshot_factor_batch_frames([factor for _, factor in chunk])
+            snap_by_idx = {orig_idx: snap for (orig_idx, _), snap in zip(chunk, snapshots, strict=True)}
+            remaining = len(chunk)
             try:
                 with BatchSharedBarContext(batch_size=k, max_entries=cap) as ctx:
+                    def _emit(orig_idx: int, factor: Any) -> None:
+                        nonlocal remaining
+                        remaining -= 1
+                        if on_factor_materialized is None:
+                            return
+                        if remaining == 0:
+                            ctx.clear()
+                        try:
+                            on_factor_materialized(orig_idx, factor, results[orig_idx])
+                        finally:
+                            _release_factor_batch_frames((snap_by_idx[orig_idx],))
+
                     if materialize_fn is None and len(chunk) >= 2:
                         two_stage_groups: dict[tuple[Any, ...], tuple[Any, Any, list[_SharedTwoStageMember]]] = {}
                         solo_items: list[tuple[int, Any]] = []
@@ -442,21 +468,18 @@ def batch_materialize_bar_factors(
                                     ctx, members, results, deferred_hits,
                                     force_recalculate=force_recalculate,
                                     bar_bridge=g_bb, intraday_streaming=g_is,
+                                    on_emit=_emit,
                                 ))
                             else:
                                 solo_items.append((members[0].orig_idx, members[0].factor))
                         for orig_idx, factor in solo_items:
                             results[orig_idx] = runner(factor)
-                        _commit_deferred_cache_hits(deferred_hits, results)
+                            _emit(orig_idx, factor)
+                        _commit_deferred_cache_hits(deferred_hits, results, on_emit=_emit)
                     else:
                         for orig_idx, factor in chunk:
                             results[orig_idx] = runner(factor)
-                if on_factor_materialized is not None:
-                    for (orig_idx, factor), snapshot in zip(chunk, snapshots, strict=True):
-                        try:
-                            on_factor_materialized(orig_idx, factor, results[orig_idx])
-                        finally:
-                            _release_factor_batch_frames((snapshot,))
+                            _emit(orig_idx, factor)
             finally:
                 _release_factor_batch_frames(snapshots)
             for stat_key, stat_val in ctx.stats().items():

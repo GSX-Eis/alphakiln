@@ -87,6 +87,7 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
         else: passed = built
         if passed:
             attempts_root = Path(job["attempts_root"])
+            stage_failed: list[tuple[int, dict[str, Any]]] = []
 
             def _stage_materialized(idx: int, fac: Any, panel: Any) -> None:
                 task_order, task, _ = passed[idx]
@@ -100,7 +101,7 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
                     if job["capture_calendars"] and task.factor_id not in job["skip_cal_fids"] and (pcal := _picklable_calendar(cal)) is not None:
                         cals[task.factor_id] = pcal
                 except _TASK_RUNTIME_ERRORS as exc:
-                    failed.append({"factor_id": task.factor_id, "stage": "stage", "error": str(exc)})
+                    stage_failed.append((idx, {"factor_id": task.factor_id, "stage": "stage", "error": str(exc)}))
 
             batch_materialize_bar_factors(
                 [f for _, _, f in passed],
@@ -108,6 +109,7 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
                 force_recalculate=job["force_recalculate"],
                 on_factor_materialized=_stage_materialized,
             )
+            failed.extend(err for _, err in sorted(stage_failed, key=lambda item: item[0]))
     finally:
         for obj in (*factors, *([db_conn] if db_conn is not None else ())):
             if callable(close_fn := getattr(obj, "close", None)):

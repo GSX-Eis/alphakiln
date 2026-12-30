@@ -941,12 +941,24 @@ def _native_cn_equity_bar_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[
     return db_path, [d.isoformat() for d in OPEN_DAYS]
 
 
+def _assert_bitwise_fp64_parity(got_df: pd.DataFrame, ref_df: pd.DataFrame, keys: list[str]) -> None:
+    """Verify exact key order, NaN mask, and FP64 bit-pattern equality (rejects 1-ULP drift)."""
+    assert got_df[keys].equals(ref_df[keys])
+    v_got = np.ascontiguousarray(got_df["factor_value"].to_numpy(), dtype=np.float64)
+    v_ref = np.ascontiguousarray(ref_df["factor_value"].to_numpy(), dtype=np.float64)
+    assert np.array_equal(np.isnan(v_got), np.isnan(v_ref))
+    finite = ~np.isnan(v_ref)
+    assert finite.any()
+    np.testing.assert_array_equal(v_got[finite].view(np.uint64), v_ref[finite].view(np.uint64))
+
+
 @pytest.fixture(scope="module")
 def _f1_1_reference_values(
     tmp_path_factory: pytest.TempPathFactory,
     _native_cn_equity_bar_db: tuple[Path, list[str]],
-) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], pd.DataFrame]:
-    """Module-scoped reference save_factor_values output for F1-1 parity (<2s per test case)."""
+) -> tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], Path, pd.DataFrame]:
+    """Module-scoped reference save_factor_values output & warmed causal_gate_v2 cache for fast F1-1 (<2s)."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import batch_verify_factor_causality
     from slots.cn_equity_bars import build_cn_equity_bars
     from utils.market_factor.bridge import save_factor_values
 
@@ -960,24 +972,31 @@ def _f1_1_reference_values(
     }
     specs = [("bar1d_w2", 2, 1.0), ("bar1d_w3", 3, -0.5)]
     ref_root = tmp_path_factory.mktemp("f1_1_ref")
+    gate_cache_dir = ref_root / "gate_cache"
     ref_store = MarketFactorValueStore(ref_root / "store", write_owner="f1-1-ref")
     with open_worker_readonly_duckdb(db_path, memory_limit_mb=256) as conn:
         ref_slot = build_cn_equity_bars(conn, frequency="1d")
-        for fid, w, wt in specs:
-            ref_fac = _SyntheticBar1dRatioFactor(
+        ref_facs = [
+            _SyntheticBar1dRatioFactor(
                 None, fid, days[0], days[-1], stock_pool=insts, slot=ref_slot,
                 data_frequency="1d", analysis_mode="cross_sectional",
-                cache_dir=str(ref_root / "cache"), window=w, weight=wt,
+                cache_dir=str(gate_cache_dir), window=w, weight=wt,
                 use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="both",
             )
-            try:
-                panel = ref_fac.get_factor_values()
+            for fid, w, wt in specs
+        ]
+        try:
+            gate = batch_verify_factor_causality(ref_facs, n_truncations=1, n_pit_samples=1, seed=42)
+            assert all(r.ok and r.causal_passed for r in gate.results)
+            for (fid, _, _), ref_fac in zip(specs, ref_facs, strict=True):
+                panel = ref_fac.get_factor_values(force_recalculate=True)
                 save_factor_values(ref_fac, ref_store, factor_values=panel, factor_id=fid)
-            finally:
+        finally:
+            for ref_fac in ref_facs:
                 ref_fac.close()
     keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
     ref_df = ref_store.read_factor_values().sort_values(keys).reset_index(drop=True)
-    return days, insts, pools, specs, ref_df
+    return days, insts, pools, specs, gate_cache_dir, ref_df
 
 
 @pytest.mark.parametrize("max_workers", [1, 2])
@@ -985,63 +1004,92 @@ def test_f1_1_1d_dynamic_pit_staging_zero_reread_and_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _native_cn_equity_bar_db: tuple[Path, list[str]],
-    _f1_1_reference_values: tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], pd.DataFrame],
+    _f1_1_reference_values: tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], Path, pd.DataFrame],
     max_workers: int,
 ) -> None:
-    """F1-1 (P0-1 / I4): 1d dynamic_pit Bar factor staging does 0 extra _fetch_market_bars, matches save_factor_values, and releases grid."""
+    """F1-1 fast (<2s, P0-1/I4/P1-4): 1d dynamic_pit staging does 0 extra _fetch_market_bars, holds <=1 grid, matches FP64 bits, releases grid."""
     import backtest_and_analysis._local_mp_worker as wmod
     from backtest_and_analysis.evaluation.batch_causal_gate import batch_verify_factor_causality
     from slots.cn_equity_bars import build_cn_equity_bars
     from utils.factor_core import bar_bridge
 
     db_path, _ = _native_cn_equity_bar_db
-    days, insts, pools, specs, ref_df = _f1_1_reference_values
-    trace_dir = tmp_path / f"trace_{max_workers}w"
-    trace_dir.mkdir(parents=True, exist_ok=True)
+    days, insts, pools, specs, gate_cache_dir, ref_df = _f1_1_reference_values
 
-    inproc_state: dict[str, Any] = {"active_fid": None, "records": {}, "factors": [], "slot": None}
-    if max_workers == 1:
-        orig_fetch = bar_bridge._fetch_market_bars
-        orig_stage = wmod.stage_factor_values_attempt
+    if max_workers == 2:
+        class _InlinePool:
+            def __init__(self, *, max_workers: int, mp_context: Any, initializer: Any, initargs: tuple[Any, ...]) -> None:
+                self.max_workers = max_workers
+                initializer(*initargs)
 
-        def _counted_fetch(self: Any) -> pd.DataFrame:
-            fid = inproc_state["active_fid"]
-            if fid is not None:
-                rec = inproc_state["records"].setdefault(fid, {"stage_fetch_calls": 0, "grid_alive_in_stage": False})
-                rec["stage_fetch_calls"] += 1
-            return orig_fetch(self)
+            def __enter__(self) -> _InlinePool:
+                return self
 
-        def _traced_stage(fac: Any, *args: Any, **kwargs: Any) -> Any:
-            fid = str(kwargs.get("factor_id") or getattr(fac, "factor_name", ""))
+            def __exit__(self, *args: Any) -> bool:
+                return False
+
+            def submit(self, fn: Any, *args: Any, **kwargs: Any) -> concurrent.futures.Future[Any]:
+                fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+                try:
+                    fut.set_result(fn(*args, **kwargs))
+                except BaseException as exc:
+                    fut.set_exception(exc)
+                return fut
+
+        monkeypatch.setattr(local_mp_batch_mod.concurrent.futures, "ProcessPoolExecutor", _InlinePool)
+
+    inproc_state: dict[str, Any] = {"active_fid": None, "records": {}, "factors": [], "slots": {}, "live_grids": []}
+    orig_fetch = bar_bridge._fetch_market_bars
+    orig_stage = wmod.stage_factor_values_attempt
+    orig_batch_mat = wmod.batch_materialize_bar_factors
+
+    def _counted_fetch(self: Any) -> pd.DataFrame:
+        fid = inproc_state["active_fid"]
+        if fid is not None:
             rec = inproc_state["records"].setdefault(fid, {"stage_fetch_calls": 0, "grid_alive_in_stage": False})
-            rec["grid_alive_in_stage"] = getattr(fac, "market_bar_grid", None) is not None
-            prev = inproc_state["active_fid"]
-            inproc_state["active_fid"] = fid
-            try:
-                return orig_stage(fac, *args, **kwargs)
-            finally:
-                inproc_state["active_fid"] = prev
+            rec["stage_fetch_calls"] += 1
+        return orig_fetch(self)
 
-        monkeypatch.setattr(bar_bridge, "_fetch_market_bars", _counted_fetch)
-        monkeypatch.setattr(wmod, "stage_factor_values_attempt", _traced_stage)
+    def _traced_stage(fac: Any, *args: Any, **kwargs: Any) -> Any:
+        fid = str(kwargs.get("factor_id") or getattr(fac, "factor_name", ""))
+        rec = inproc_state["records"].setdefault(fid, {"stage_fetch_calls": 0, "grid_alive_in_stage": False})
+        rec["grid_alive_in_stage"] = getattr(fac, "market_bar_grid", None) is not None
+        prev = inproc_state["active_fid"]
+        inproc_state["active_fid"] = fid
+        try:
+            return orig_stage(fac, *args, **kwargs)
+        finally:
+            inproc_state["active_fid"] = prev
 
-        def _factory_1w(task: FactorBatchTask, conn: Any) -> FactorBase:
-            if inproc_state["slot"] is None:
-                inproc_state["slot"] = build_cn_equity_bars(conn, frequency="1d")
-            p = task.payload
-            fac = _SyntheticBar1dRatioFactor(
-                None, task.factor_id, p["start_date"], p["end_date"],
-                stock_pool=p["stocks"], slot=inproc_state["slot"],
-                data_frequency="1d", analysis_mode="cross_sectional",
-                cache_dir=p["cache_dir"], window=p["window"], weight=p["weight"],
-                use_dynamic_pool=True, stock_pools_by_period=p["stock_pools_by_period"], dynamic_pool_mode="both",
-            )
-            inproc_state["factors"].append(fac)
-            return fac
+    def _watched_batch_mat(factors: Any, *args: Any, **kwargs: Any) -> Any:
+        stage_cb = kwargs.pop("on_factor_materialized", None)
 
-        factory: Any = _factory_1w
-    else:
-        factory = _bar_1d_dynamic_pit_factory
+        def _observe(i: int, factor: Any, panel: Any) -> None:
+            inproc_state["live_grids"].append(sum(getattr(f, "market_bar_grid", None) is not None for f in factors))
+            assert stage_cb is not None
+            stage_cb(i, factor, panel)
+
+        return orig_batch_mat(factors, *args, on_factor_materialized=_observe, **kwargs)
+
+    monkeypatch.setattr(bar_bridge, "_fetch_market_bars", _counted_fetch)
+    monkeypatch.setattr(wmod, "stage_factor_values_attempt", _traced_stage)
+    monkeypatch.setattr(wmod, "batch_materialize_bar_factors", _watched_batch_mat)
+
+    def _factory(task: FactorBatchTask, conn: Any) -> FactorBase:
+        slot = inproc_state["slots"].get(id(conn))
+        if slot is None:
+            slot = build_cn_equity_bars(conn, frequency="1d")
+            inproc_state["slots"][id(conn)] = slot
+        p = task.payload
+        fac = _SyntheticBar1dRatioFactor(
+            None, task.factor_id, p["start_date"], p["end_date"],
+            stock_pool=p["stocks"], slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional",
+            cache_dir=p["cache_dir"], window=p["window"], weight=p["weight"],
+            use_dynamic_pool=True, stock_pools_by_period=p["stock_pools_by_period"], dynamic_pool_mode="both",
+        )
+        inproc_state["factors"].append(fac)
+        return fac
 
     tasks = [
         FactorBatchTask(
@@ -1049,8 +1097,7 @@ def test_f1_1_1d_dynamic_pit_staging_zero_reread_and_parity(
             {
                 "start_date": days[0], "end_date": days[-1], "stocks": insts,
                 "stock_pools_by_period": pools, "dynamic_pool_mode": "both",
-                "cache_dir": str(tmp_path / f"cache_{max_workers}w"),
-                "window": w, "weight": wt, "trace_dir": str(trace_dir), "parent_pid": os.getpid(),
+                "cache_dir": str(gate_cache_dir), "window": w, "weight": wt,
             },
         )
         for fid, w, wt in specs
@@ -1058,41 +1105,83 @@ def test_f1_1_1d_dynamic_pit_staging_zero_reread_and_parity(
     store = MarketFactorValueStore(tmp_path / f"store_{max_workers}w", write_owner=f"f1-1-{max_workers}w")
     cfg = LocalMpBatchConfig(
         max_workers=max_workers, worker_memory_limit_mb=256, verify_causality=True,
+        force_recalculate=True,
         causal_gate_kwargs={"n_truncations": 1, "n_pit_samples": 1, "seed": 42},
     )
     res = run_local_mp_batch(
-        tasks, store=store, run_id=f"f1_1_{max_workers}w", factor_factory=factory,
+        tasks, store=store, run_id=f"f1_1_{max_workers}w", factor_factory=_factory,
         config=cfg, duckdb_path=db_path, verify_batch_fn=batch_verify_factor_causality,
     )
     assert res.ok is True, res.errors
     assert store.verify_store()["ok"] is True
-
-    if max_workers == 1:
-        assert len(inproc_state["factors"]) == 2
-        for fid, _, _ in specs:
-            rec = inproc_state["records"][fid]
-            assert rec["grid_alive_in_stage"] is True
-            assert rec["stage_fetch_calls"] == 0
-        for fac in inproc_state["factors"]:
-            assert fac.market_bar_grid is None
-            assert fac.market_bars is None
-    else:
-        for fid, _, _ in specs:
-            tr = json.loads((trace_dir / f"{fid}.json").read_text(encoding="utf-8"))
-            assert tr["pid"] != os.getpid()
-            assert tr["grid_alive_in_stage"] is True
-            assert tr["stage_fetch_calls"] == 0
-            assert tr["grid_after_batch_is_none"] is True
-            assert tr["bars_after_batch_is_none"] is True
+    assert len(res.worker_reports) == max_workers
+    assert len(inproc_state["factors"]) == 2
+    assert len(inproc_state["live_grids"]) == 2 and max(inproc_state["live_grids"]) <= 1
+    for fid, _, _ in specs:
+        rec = inproc_state["records"][fid]
+        assert rec["grid_alive_in_stage"] is True
+        assert rec["stage_fetch_calls"] == 0
+    for fac in inproc_state["factors"]:
+        assert fac.market_bar_grid is None
+        assert fac.market_bars is None
 
     keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
     got_df = store.read_factor_values().sort_values(keys).reset_index(drop=True)
-    assert got_df[keys].equals(ref_df[keys])
-    v_got, v_ref = got_df["factor_value"].to_numpy(), ref_df["factor_value"].to_numpy()
-    assert np.array_equal(np.isnan(v_got), np.isnan(v_ref))
-    finite = ~np.isnan(v_ref)
-    assert finite.any()
-    np.testing.assert_allclose(v_got[finite], v_ref[finite], rtol=1e-7, atol=1e-9)
+    _assert_bitwise_fp64_parity(got_df, ref_df, keys)
+    # P1-4 guard: confirm FP64 bit-pattern check rejects 1-ULP drift.
+    one_ulp_df = ref_df.copy()
+    first_finite = int(np.flatnonzero(one_ulp_df["factor_value"].notna().to_numpy())[0])
+    one_ulp_df.loc[first_finite, "factor_value"] = float(np.nextafter(one_ulp_df.loc[first_finite, "factor_value"], np.inf))
+    with pytest.raises(AssertionError):
+        _assert_bitwise_fp64_parity(one_ulp_df, ref_df, keys)
+
+
+@pytest.mark.slow
+def test_f1_1_slow_spawn_cold_causal_gate_zero_reread_and_parity(
+    tmp_path: Path,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+    _f1_1_reference_values: tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], Path, pd.DataFrame],
+) -> None:
+    """F1-1 slow E2E (P1-5): real 2-worker spawn + cold batch_verify_factor_causality + zero-reread staging + FP64 bit parity."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import batch_verify_factor_causality
+
+    db_path, _ = _native_cn_equity_bar_db
+    days, insts, pools, specs, _, ref_df = _f1_1_reference_values
+    trace_dir = tmp_path / "trace_spawn_2w"
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    tasks = [
+        FactorBatchTask(
+            fid, "1d", "cn_eq_dyn",
+            {
+                "start_date": days[0], "end_date": days[-1], "stocks": insts,
+                "stock_pools_by_period": pools, "dynamic_pool_mode": "both",
+                "cache_dir": str(tmp_path / "cold_cache_2w"),
+                "window": w, "weight": wt, "trace_dir": str(trace_dir), "parent_pid": os.getpid(),
+            },
+        )
+        for fid, w, wt in specs
+    ]
+    store = MarketFactorValueStore(tmp_path / "store_spawn_2w", write_owner="f1-1-spawn-2w")
+    cfg = LocalMpBatchConfig(
+        max_workers=2, worker_memory_limit_mb=256, verify_causality=True,
+        causal_gate_kwargs={"n_truncations": 1, "n_pit_samples": 1, "seed": 42},
+    )
+    res = run_local_mp_batch(
+        tasks, store=store, run_id="f1_1_spawn_2w", factor_factory=_bar_1d_dynamic_pit_factory,
+        config=cfg, duckdb_path=db_path, verify_batch_fn=batch_verify_factor_causality,
+    )
+    assert res.ok is True, res.errors
+    assert store.verify_store()["ok"] is True
+    for fid, _, _ in specs:
+        tr = json.loads((trace_dir / f"{fid}.json").read_text(encoding="utf-8"))
+        assert tr["pid"] != os.getpid()
+        assert tr["grid_alive_in_stage"] is True
+        assert tr["stage_fetch_calls"] == 0
+        assert tr["grid_after_batch_is_none"] is True
+        assert tr["bars_after_batch_is_none"] is True
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+    got_df = store.read_factor_values().sort_values(keys).reset_index(drop=True)
+    _assert_bitwise_fp64_parity(got_df, ref_df, keys)
 
 
 def test_f1_2_two_stage_5min_shared_fast_path_preserved_in_local_mp_batch(
@@ -1100,7 +1189,7 @@ def test_f1_2_two_stage_5min_shared_fast_path_preserved_in_local_mp_batch(
     monkeypatch: pytest.MonkeyPatch,
     _native_cn_equity_bar_db: tuple[Path, list[str]],
 ) -> None:
-    """F1-2: 2x 5min->1d two-stage factors via run_local_mp_batch(1w) keep _run_shared_two_stage_group active (hits>0, 1 read pass)."""
+    """F1-2 (P1-1 / P1-4): 2x 5min->1d two-stage factors keep _run_shared_two_stage_group active, <=1 live grid per stage, and FP64 bit parity."""
     from slots.cn_equity_bars import build_cn_equity_bars
     from utils.factor_core import batch_shared_bar_context as bsbc
     from utils.factor_core.intraday_streaming import build_intraday_streaming_proof
@@ -1157,10 +1246,18 @@ def test_f1_2_two_stage_5min_shared_fast_path_preserved_in_local_mp_batch(
         return orig_two_stage(*args, **kwargs)
 
     batch_stats_captured: list[dict[str, int]] = []
+    live_grid_counts: list[int] = []
     orig_batch_mat = wmod.batch_materialize_bar_factors
 
-    def _spy_batch_mat(*args: Any, **kwargs: Any) -> Any:
-        res = orig_batch_mat(*args, **kwargs)
+    def _spy_batch_mat(factors: Any, *args: Any, **kwargs: Any) -> Any:
+        stage_cb = kwargs.pop("on_factor_materialized", None)
+
+        def _observe(i: int, factor: Any, panel: Any) -> None:
+            live_grid_counts.append(sum(getattr(f, "market_bar_grid", None) is not None for f in factors))
+            assert stage_cb is not None
+            stage_cb(i, factor, panel)
+
+        res = orig_batch_mat(factors, *args, on_factor_materialized=_observe, **kwargs)
         batch_stats_captured.append(dict(res.stats))
         return res
 
@@ -1201,16 +1298,91 @@ def test_f1_2_two_stage_5min_shared_fast_path_preserved_in_local_mp_batch(
     assert shared_group_calls == 1
     assert len(batch_stats_captured) == 1 and batch_stats_captured[0]["hits"] > 0
     assert shared_state["reads"] == solo_reads_first
+    assert len(live_grid_counts) == 2 and max(live_grid_counts) <= 1
 
     keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
     got_df = store.read_factor_values().sort_values(keys).reset_index(drop=True)
     ref_df = ref_store.read_factor_values().sort_values(keys).reset_index(drop=True)
-    assert got_df[keys].equals(ref_df[keys])
-    v_got, v_ref = got_df["factor_value"].to_numpy(), ref_df["factor_value"].to_numpy()
-    assert np.array_equal(np.isnan(v_got), np.isnan(v_ref))
-    finite = ~np.isnan(v_ref)
-    assert finite.any()
-    np.testing.assert_allclose(v_got[finite], v_ref[finite], rtol=1e-7, atol=1e-9)
+    _assert_bitwise_fp64_parity(got_df, ref_df, keys)
+
+
+def test_f1_3_stage_errors_preserve_input_order_across_batch_groups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+) -> None:
+    """R1 P1-2: stage failures across A/B/A batch groups preserve exact input task order and prior stage ordering."""
+    import backtest_and_analysis._local_mp_worker as wmod
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db, days = _native_cn_equity_bar_db
+    slots: list[Any] = []
+
+    def factory(task: FactorBatchTask, conn: Any) -> FactorBase:
+        if task.payload == "init_fail":
+            raise ValueError("init rejected")
+        if not slots:
+            slots.append(build_cn_equity_bars(conn, frequency="1d"))
+        return _SyntheticBar1dRatioFactor(
+            None, task.factor_id, days[0], task.payload, slot=slots[0],
+            stock_pool=["000001.XSHE"], data_frequency="1d", analysis_mode="cross_sectional",
+        )
+
+    def reject(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("stage rejected")
+
+    monkeypatch.setattr(wmod, "stage_factor_values_attempt", reject)
+    tasks = [
+        FactorBatchTask("z_init", "1d", "pool", "init_fail"),
+        *[FactorBatchTask(fid, "1d", "pool", end) for fid, end in zip(("a", "b", "c"), (days[4], days[5], days[4]), strict=True)],
+    ]
+    result = run_local_mp_batch(
+        tasks, store=MarketFactorValueStore(tmp_path / "store"), run_id="order",
+        factor_factory=factory, duckdb_path=db,
+        config=LocalMpBatchConfig(max_workers=1, verify_causality=False),
+    )
+    assert [(e["factor_id"], e["stage"]) for e in result.errors] == [
+        ("z_init", "init"), ("a", "stage"), ("b", "stage"), ("c", "stage"),
+    ]
+
+
+def test_f1_i1_1d_dynamic_bar_published_prefix_invariance(
+    tmp_path: Path,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+) -> None:
+    """R1 P1-3 (I1): 1d dynamic_pit Bar published prefix matches physical truncation under future +1e6 shock."""
+    from shutil import copy2
+    from utils.data_revision import advance_revision
+
+    src, days = _native_cn_equity_bar_db
+    cutoff, boundary = days[4], pd.Timestamp(days[5], tz="Asia/Shanghai").to_pydatetime()
+    keys = ["instrument_id", "session_id", "timestamp_utc"]
+    frames: list[pd.DataFrame] = []
+    for tag, end, sql in (
+        ("short", cutoff, "DELETE FROM market_bars_1d WHERE timestamp_utc >= ?"),
+        ("future", days[-1], "UPDATE market_bars_1d SET open=open+1e6, high=high+1e6, low=low+1e6, close=close+1e6 WHERE timestamp_utc >= ?"),
+    ):
+        db = copy2(src, tmp_path / f"{tag}.duckdb")
+        with duckdb.connect(str(db)) as conn:
+            conn.execute(sql, [boundary])
+            advance_revision(conn)
+        task = FactorBatchTask(
+            "prefix", "1d", "pool",
+            dict(
+                start_date=days[0], end_date=end, stocks=["000001.XSHE", "600000.XSHG"],
+                parent_pid=os.getpid(), cache_dir=str(tmp_path / f"cache_{tag}"),
+            ),
+        )
+        store = MarketFactorValueStore(tmp_path / tag)
+        assert run_local_mp_batch(
+            [task], store=store, run_id=tag, duckdb_path=db, factor_factory=_bar_1d_dynamic_pit_factory,
+            config=LocalMpBatchConfig(max_workers=1, verify_causality=False),
+        ).ok
+        df = store.read_factor_values().query("session_id <= @cutoff")
+        frames.append(df[keys + ["factor_value"]].sort_values(keys).reset_index(drop=True))
+    assert frames[0]["factor_value"].notna().any()
+    pd.testing.assert_frame_equal(*frames, check_exact=True)
+    _assert_bitwise_fp64_parity(frames[1], frames[0], keys)
 
 
 def test_f1_3_single_factor_stage_error_isolated_and_batch_frames_released(
