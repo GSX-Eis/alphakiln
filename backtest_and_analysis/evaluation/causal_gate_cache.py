@@ -1130,20 +1130,30 @@ def save_causal_gate_cache(
     unfiltered_union_verified: bool | None = None,
     intraday_streaming_verified: Mapping[str, Any] | None = None,
 ) -> None:
-    """Atomically persist validated Causal Gate v2 evidence via temp file + os.replace."""
+    """Atomically persist validated Causal Gate v2 evidence via fsync + os.replace."""
     subdir, tmp_path = Path(cache_dir) / _CACHE_SUBDIR, None
     target = subdir / f"{cache_key}.json"
     try:
+        serialized = _json_dumps({
+            "cache_schema": _CACHE_SCHEMA, "cache_key": cache_key,
+            "gate_result": result.to_dict(), "verified_prepared_chunk_sizes": verified_prepared_chunk_sizes,
+            "causal_gate_scope": (dict(causal_gate_scope) if causal_gate_scope is not None else None),
+            "unfiltered_union_verified": (bool(unfiltered_union_verified) if unfiltered_union_verified is not None else None),
+            "intraday_streaming_verified": (dict(intraday_streaming_verified) if intraday_streaming_verified is not None else None),
+        })
         subdir.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=f".{cache_key}.", suffix=".tmp", dir=subdir)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            tmp_path = Path(tmp_name)
-            handle.write(_json_dumps({
-                "cache_schema": _CACHE_SCHEMA, "cache_key": cache_key,
-                "gate_result": result.to_dict(), "verified_prepared_chunk_sizes": verified_prepared_chunk_sizes,
-                "causal_gate_scope": (dict(causal_gate_scope) if causal_gate_scope is not None else None),
-                "unfiltered_union_verified": (bool(unfiltered_union_verified) if unfiltered_union_verified is not None else None),
-                "intraday_streaming_verified": (dict(intraday_streaming_verified) if intraday_streaming_verified is not None else None)}))
+        tmp_path = Path(tmp_name)
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except OSError:
+            with suppress(OSError):
+                os.close(fd)
+            raise
+        with handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, target)
         tmp_path = None
     except (OSError, TypeError, ValueError) as exc:

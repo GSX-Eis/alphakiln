@@ -203,8 +203,8 @@ class FactorBase:
             self.pit_window = pit_window
             _legacy_storage.initialize_stock_pool(self, FactorBase, DynamicStockPoolManager, stock_pools_by_period)
 
-            if self.cache_dir and not os.path.exists(self.cache_dir):
-                os.makedirs(self.cache_dir)
+            if self.cache_dir:
+                os.makedirs(self.cache_dir, exist_ok=True)
 
             pool_info = f"动态股票池({len(self.all_stocks)}只股票)" if use_dynamic_pool else f"固定股票池({len(stock_pool) if stock_pool else 0}只股票)"
             self.logger.info(f"初始化因子 {factor_name}，时间范围: {start_date} 到 {end_date}，{pool_info}")
