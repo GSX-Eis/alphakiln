@@ -30,7 +30,7 @@ from utils.market_db.identity import slot_market_db_identity
 
 logger = logging.getLogger(__name__)
 _CACHE_SUBDIR, _CACHE_SCHEMA, _REPO_ROOT = "causal_gate_v2", "causal_gate_v2", Path(__file__).resolve().parents[2]
-CUTOFF_SAMPLING_STRATEGY = "tail_boundary_v1"
+CUTOFF_SAMPLING_STRATEGY = "tail_boundary_v2"
 _CORE_FILES = tuple(_REPO_ROOT / r for r in (
     "backtest_and_analysis/evaluation/causal_gate.py", "backtest_and_analysis/evaluation/causal_gate_cache.py",
     "utils/contracts/factor_contract.py", "utils/contracts/execution_result.py",
