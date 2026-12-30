@@ -700,6 +700,7 @@ def test_r1_p1_2_plan_rejects_missing_monthly_universe() -> None:
 PY36_COMPAT_EXTRACTORS: tuple[Path, ...] = (
     ROOT / "data_pipeline" / "extractors" / "jq_gapfill_tier3_holders.py",
     ROOT / "data_pipeline" / "extractors" / "jq_gapfill_tier4.py",
+    ROOT / "data_pipeline" / "extractors" / "jq_gapfill_tier4_macro.py",
     ROOT / "data_pipeline" / "extractors" / "jq_gapfill_factors.py",
 )
 _PEP585_BUILTINS = frozenset({"list", "dict", "tuple", "set", "frozenset", "type"})
