@@ -1984,6 +1984,7 @@ def test_nere3711_c2_management_appointment_on_job_filter_and_guards(
         report = rec.reconcile_table(t_conn, l_conn, spec)
     assert report.passed is expect_pass, report.reasons
     if expect_pass:
+        assert report.target_distinct_keys == 2
         assert report.legacy_distinct_keys == 2
         assert report.matched_keys == 2
         assert report.key_recall == pytest.approx(1.0)
@@ -2140,6 +2141,7 @@ def test_nere3711_c4_option_daily_details_json_projection_and_exchange_map(
             ("r2", "jy.Opt_DailyQuote", "2024-05-10", json.dumps({"InnerCode": 102, "OpenPrice": 0.22, "HighPrice": 0.25, "LowPrice": 0.20, "ClosePrice": 0.24, "SettlePrice": 0.24, "Volume": 800, "OpenInterest": 3000})),
             ("r2", "jy.Opt_DailyQuote", "2024-05-10", json.dumps({"InnerCode": 103, "OpenPrice": 120.0, "HighPrice": 130.0, "LowPrice": 115.0, "ClosePrice": 125.0, "SettlePrice": 126.0, "Volume": 400, "OpenInterest": 2000})),
             ("r2", "jy.Opt_DailyQuote", "2024-05-10", json.dumps({"InnerCode": 104, "OpenPrice": 50.0, "HighPrice": 55.0, "LowPrice": 45.0, "ClosePrice": 52.0, "SettlePrice": 52.0, "Volume": 10, "OpenInterest": 20})),
+            ("r2", "jy.Opt_OptionContract", "2024-05-10", json.dumps({"InnerCode": 101, "StrikePrice": 2.5})),
             ("r2", "jy.SIF_FinancefutureQuote", "2024-05-10", json.dumps({"InnerCode": 101, "ClosePrice": 999.0})),
         ]
         if case == "same_run_id_quote_duplicate":
@@ -2183,6 +2185,17 @@ def test_nere3711_c5_legacy_eq_filters_validation_fails_closed(bad_filters: Any)
     """NERE-3711 C5: invalid legacy_eq_filters identifiers or non-2-tuple entries raise ValueError in __post_init__."""
     with pytest.raises(ValueError):
         rec.ReconcileSpec("main.t", "main.l", None, None, ("k",), legacy_eq_filters=bad_filters)
+
+
+def test_nere3711_c5_reconcile_spec_retains_legacy_not_null_positional_slot() -> None:
+    """Gate 1 R1 P1-2: adding legacy_eq_filters keeps legacy_not_null_filters at its 28th positional slot."""
+    spec = rec.ReconcileSpec(
+        "main.t", "main.l", None, None, ("k",), (), (), 0.995, 1e-4, 1e-6, True,
+        (), None, 0.995, 0.9999, 0.995, None, None, None, None, None, False, False,
+        (), (), (), (), ("flag",),
+    )
+    assert spec.legacy_not_null_filters == ("flag",)
+    assert spec.legacy_eq_filters == ()
 
 
 

@@ -37,6 +37,7 @@ _ASCII_WS_SQL = "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)"
 _TRIM_WS = _ASCII_WS + "\u3000"
 _TRIM_WS_SQL = _ASCII_WS_SQL + " || chr(12288)"
 _OPTION_SOURCE_FILTER = "LOWER(CAST(\"source_table\" AS VARCHAR)) LIKE '%opt%' AND LOWER(CAST(\"source_table\" AS VARCHAR)) NOT LIKE '%future%'"
+_OPTION_JSON_QUOTE_SOURCE_FILTER = "LOWER(TRIM(CAST(\"source_table\" AS VARCHAR))) = 'jy.opt_dailyquote'"
 _FUTURES_SOURCE_FILTER = "LOWER(CAST(\"source_table\" AS VARCHAR)) LIKE '%sif_financefuturequote%'"
 _MACRO_ALLOWED_SOURCE_SQL = (
     "CASE WHEN UPPER(TRIM(CAST(\"source_table\" AS VARCHAR))) IN ('MACRO.MAC_LEND_RATE', 'MAC_LEND_RATE') THEN 'macro.MAC_LEND_RATE' "
@@ -186,8 +187,8 @@ class ReconcileSpec:
     column_min_ratios: tuple[tuple[str, float], ...] = ()
     coalesce_empty_key_columns: tuple[str, ...] = ()
     target_eq_filters: tuple[tuple[str, str], ...] = ()
-    legacy_eq_filters: tuple[tuple[str, str], ...] = ()
     legacy_not_null_filters: tuple[str, ...] = ()
+    legacy_eq_filters: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         normalize_table_ref(self.target_table)
@@ -375,9 +376,10 @@ def _build_option_json_legacy_from(
 def _build_option_legacy_from(
     prim: str, p_types: dict[str, str], sec: str | None, s_types: dict[str, str], l_cols: Sequence[str],
 ) -> tuple[str, dict[str, str]]:
-    p_sub = f"(SELECT * FROM {prim} WHERE {_OPTION_SOURCE_FILTER})" if "source_table" in p_types else prim
     if "details_json" in p_types and "contract_id" not in p_types and "code" not in p_types and sec is not None and "details_json" in s_types:
-        return _build_option_json_legacy_from(p_sub, p_types, sec, s_types)
+        p_json_sub = f"(SELECT * FROM {prim} WHERE {_OPTION_JSON_QUOTE_SOURCE_FILTER})" if "source_table" in p_types else prim
+        return _build_option_json_legacy_from(p_json_sub, p_types, sec, s_types)
+    p_sub = f"(SELECT * FROM {prim} WHERE {_OPTION_SOURCE_FILTER})" if "source_table" in p_types else prim
     p_standalone = f"{p_sub} AS _pbase" if "source_table" in p_types else prim
     use_code = "code" in p_types and "code" in s_types
     cid_m_key = "trading_code" if "trading_code" in s_types else ("contract_id" if "contract_id" in s_types else None)
