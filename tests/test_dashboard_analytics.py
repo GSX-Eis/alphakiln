@@ -1717,3 +1717,164 @@ def test_nere2457_excluded_factors_merge(tmp_path: Path, monkeypatch: pytest.Mon
     pay = adapter.build_correlation_payload(db)
     assert [e["id"] for e in pay["excluded_factors"]] == ["daily:f3", "daily:f2"]
     assert pay["pca_meta"]["excluded_factors"] == pay["excluded_factors"]
+
+
+@pytest.mark.parametrize(
+    ("ic_rows", "summary", "exp_scopes", "exp_counts", "exp_reasons"),
+    [
+        pytest.param(
+            [
+                {"frequency": "1d", "horizon_bars": 5, "scope": "overall", "total_count": 100, "valid_count": 90, "excluded_count": 10, "exclusion_counts": {"factor_missing": 10}},
+                {"frequency": "1d", "horizon_bars": 5, "scope": "multi_instrument_summary", "total_count": 100, "valid_count": 90, "excluded_count": 10, "exclusion_counts": {"factor_missing": 10}},
+                {"frequency": "1d", "horizon_bars": 5, "scope": "per_instrument", "instrument_id": "A", "total_count": 50, "valid_count": 45, "excluded_count": 5, "exclusion_counts": {"factor_missing": 5}},
+            ],
+            {"total_count": 999, "valid_count": 999, "excluded_count": 0},
+            ["overall"],
+            (100, 90, 10),
+            {"factor_missing": 10},
+            id="dedup_overall_over_multi_and_per_inst",
+        ),
+        pytest.param(
+            [
+                {"frequency": "1d", "horizon_bars": 5, "scope": "overall", "total_count": None, "valid_count": None, "excluded_count": None, "exclusion_counts": {}},
+                {"frequency": "1d", "horizon_bars": 5, "scope": "multi_instrument_summary", "total_count": 100, "valid_count": 90, "excluded_count": 10, "exclusion_counts": {"factor_missing": 10}},
+            ],
+            {"total_count": 999},
+            ["multi_instrument_summary"],
+            (100, 90, 10),
+            {"factor_missing": 10},
+            id="empty_overall_falls_back_to_multi",
+        ),
+        pytest.param(
+            [
+                {"frequency": "1d", "horizon_bars": 1, "scope": "overall", "total_count": 50, "valid_count": 40, "excluded_count": 10, "exclusion_counts": {"missing_bar": 10}},
+                {"frequency": "1d", "horizon_bars": 1, "scope": "multi_instrument_summary", "total_count": 50, "valid_count": 40, "excluded_count": 10, "exclusion_counts": {"missing_bar": 10}},
+                {"frequency": "1d", "horizon_bars": 5, "scope": "multi_instrument_summary", "total_count": 60, "valid_count": 50, "excluded_count": 10, "exclusion_counts": {"factor_missing": 10}},
+            ],
+            None,
+            ["overall", "multi_instrument_summary"],
+            (110, 90, 20),
+            {"factor_missing": 10, "missing_bar": 10},
+            id="multi_horizon_sums_deduped_groups",
+        ),
+        pytest.param(
+            [
+                {"frequency": "1d", "horizon_bars": 5, "scope": "overall", "total_count": None, "valid_count": None, "excluded_count": None, "exclusion_counts": {}},
+                {"frequency": "1d", "horizon_bars": 5, "scope": "multi_instrument_summary", "total_count": None, "valid_count": None, "excluded_count": None},
+            ],
+            {"total_count": 40, "valid_count": 35, "excluded_count": 5, "missing_bar": 5},
+            [],
+            (40, 35, 5),
+            {"missing_bar": 5},
+            id="all_empty_falls_back_to_summary",
+        ),
+        pytest.param(
+            [
+                {"frequency": "1d", "horizon_bars": 5, "scope": "overall", "total_count": 20, "valid_count": 20, "excluded_count": 0, "exclusion_counts": {}},
+                {"frequency": "1d", "horizon_bars": 5, "scope": "multi_instrument_summary", "total_count": 20, "valid_count": 20, "excluded_count": 0, "exclusion_counts": {}},
+            ],
+            {"total_count": 99, "valid_count": 90, "excluded_count": 9, "missing_bar": 9},
+            ["overall"],
+            (20, 20, 0),
+            {},
+            id="zero_excluded_does_not_fallback_or_double_count",
+        ),
+    ],
+)
+def test_nere3718_p1_1_exclusion_dedup_and_fallback(
+    ic_rows: list[dict[str, object]],
+    summary: dict[str, object] | None,
+    exp_scopes: list[str],
+    exp_counts: tuple[int, int, int],
+    exp_reasons: dict[str, int],
+) -> None:
+    selected = da.select_exclusion_ic_rows(ic_rows)
+    assert [r.get("scope") for r in selected] == exp_scopes
+    bd = da.compute_exclusion_breakdown(summary, ic_rows)
+    assert (bd["total_count"], bd["valid_count"], bd["excluded_count"]) == exp_counts
+    assert {item["reason"]: item["count"] for item in bd["breakdown"]} == exp_reasons
+
+
+@pytest.mark.parametrize(
+    ("q_rows", "exp_mean", "exp_med", "exp_pos", "exp_count"),
+    [
+        pytest.param(
+            [
+                {"quantile": 1, "sample_count": 99, "mean_return_pct": 2.0, "positive_ratio": 1.0, "median_return_pct": 1.5, "quantile_status": "ok"},
+                {"quantile": 1, "sample_count": 1, "mean_return_pct": -10.0, "positive_ratio": 0.0, "median_return_pct": -10.0, "quantile_status": "ok"},
+            ],
+            1.88, None, 0.99, 100,
+            id="weighted_by_sample_count_drops_median",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "sample_count": 10, "mean_return_pct": 2.0, "positive_ratio": 0.8, "median_return_pct": 1.5, "quantile_status": "ok"},
+            ],
+            2.0, 1.5, 0.8, 10,
+            id="single_row_preserves_median",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "total_sample_count": 90, "mean_return_pct": 2.0, "positive_ratio": 1.0, "median_return_pct": 1.0},
+                {"quantile": 1, "total_sample_count": 10, "mean_return_pct": -8.0, "positive_ratio": 0.0, "median_return_pct": -8.0},
+            ],
+            1.0, None, 0.9, 100,
+            id="weight_fallback_total_sample_count",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "cross_section_count": 80, "mean_return_pct": 3.0, "positive_ratio": 0.75, "median_return_pct": 2.5},
+                {"quantile": 1, "cross_section_count": 20, "mean_return_pct": -2.0, "positive_ratio": 0.25, "median_return_pct": -1.5},
+            ],
+            2.0, None, 0.65, 0,
+            id="weight_fallback_cross_section_count",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "mean_return_pct": 2.0, "positive_ratio": 1.0, "median_return_pct": 1.5},
+                {"quantile": 1, "mean_return_pct": -10.0, "positive_ratio": 0.0, "median_return_pct": -10.0},
+            ],
+            -4.0, None, 0.5, 0,
+            id="legacy_missing_counts_falls_back_to_equal_weight",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "instrument_id": None, "scope": "overall", "sample_count": 100, "mean_return_pct": 1.88, "positive_ratio": 0.99, "median_return_pct": 1.7},
+                {"quantile": 1, "instrument_id": "A", "scope": "per_instrument", "sample_count": 99, "mean_return_pct": 2.0, "positive_ratio": 1.0, "median_return_pct": 1.5},
+                {"quantile": 1, "instrument_id": "B", "scope": "per_instrument", "sample_count": 1, "mean_return_pct": -10.0, "positive_ratio": 0.0, "median_return_pct": -10.0},
+            ],
+            1.88, 1.7, 0.99, 100,
+            id="mixed_summary_and_per_instrument_prefers_summary",
+        ),
+    ],
+)
+def test_nere3718_p1_2_quantile_weighted_aggregation(
+    q_rows: list[dict[str, object]],
+    exp_mean: float,
+    exp_med: float | None,
+    exp_pos: float,
+    exp_count: int,
+) -> None:
+    diag = da.compute_quantile_diagnostics(q_rows)
+    row = diag["rows"][0]
+    assert row["quantile"] == 1
+    assert row["mean_return_pct"] == pytest.approx(exp_mean, abs=1e-12)
+    assert row["positive_ratio"] == pytest.approx(exp_pos, abs=1e-12)
+    assert row["sample_count"] == exp_count
+    assert (row["median_return_pct"] is None) if exp_med is None else (row["median_return_pct"] == pytest.approx(exp_med, abs=1e-12))
+
+
+def test_nere3718_p1_2_paired_spread_and_direction_priority_preserved() -> None:
+    q_rows = [
+        {"quantile": 1, "sample_count": 99, "mean_return_pct": 2.0, "positive_ratio": 1.0},
+        {"quantile": 1, "sample_count": 1, "mean_return_pct": -10.0, "positive_ratio": 0.0},
+        {"quantile": 5, "sample_count": 99, "mean_return_pct": 4.0, "positive_ratio": 1.0},
+        {"quantile": 5, "sample_count": 1, "mean_return_pct": 0.0, "positive_ratio": 0.0},
+    ]
+    paired = da.compute_quantile_diagnostics(q_rows, paired_spread=0.77, direction_accuracy=0.61, positive_ic_ratio=0.9)
+    assert paired["spread_top_minus_bottom"] == pytest.approx(0.77) and paired["spread_method"] == "paired_spread"
+    assert paired["hit_rate"] == pytest.approx(0.61) and paired["hit_rate_basis"] == "conditional_direction_accuracy"
+    fallback = da.compute_quantile_diagnostics(q_rows, positive_ic_ratio=0.9)
+    assert fallback["spread_top_minus_bottom"] == pytest.approx(3.96 - 1.88, abs=1e-12)
+    assert fallback["spread_method"] == "bucket_mean_diff_fallback"
+    assert fallback["hit_rate"] == pytest.approx(0.9) and fallback["hit_rate_basis"] == "positive_ic_ratio_fallback"

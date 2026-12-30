@@ -278,6 +278,37 @@ def compute_ic_series_metrics(
     return json_safe({"rolling_window": rolling_window, "timestamps": list(timestamps), "raw_ic": clean, "rolling_ic": rolling, "cumulative_ic": cumulative, "brush_summary": brush_summary})
 
 
+def _quantile_row_weight(row: Mapping[str, Any]) -> float | None:
+    for key in ("sample_count", "total_sample_count", "cross_section_count"):
+        val = _finite_float(row.get(key))
+        if val is not None and val > 0.0:
+            return val
+    return None
+
+
+def _aggregate_quantile_metric(grp: Sequence[Mapping[str, Any]], key: str) -> float | None:
+    pairs = [(v, _quantile_row_weight(x)) for x in grp if (v := _finite_float(x.get(key))) is not None]
+    if not pairs:
+        return None
+    if len(pairs) == 1:
+        return pairs[0][0]
+    if all(w is not None for _, w in pairs):
+        total_w = math.fsum(w for _, w in pairs if w is not None)
+        return float(math.fsum(w * v for v, w in pairs if w is not None) / total_w)
+    return float(np.mean([v for v, _ in pairs]))
+
+
+def _dedupe_quantile_group(grp: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    summaries = [
+        r for r in grp
+        if r.get("instrument_id") in (None, "__ALL__") and r.get("scope") in ("overall", "multi_instrument_summary")
+    ]
+    if not summaries:
+        return list(grp)
+    overall = [r for r in summaries if r.get("scope") == "overall"]
+    return overall if overall else summaries
+
+
 def compute_quantile_diagnostics(
     quantile_rows: Sequence[Mapping[str, Any]], *, positive_ic_ratio: float | None = None, headline_ic: float | None = None,
     return_unit: str = "percent", paired_spread: float | None = None, direction_accuracy: float | None = None,
@@ -287,10 +318,27 @@ def compute_quantile_diagnostics(
     by_q: dict[int, list[Mapping[str, Any]]] = {}
     for r in quantile_rows:
         by_q.setdefault(int(r["quantile"]), []).append(r)
-    avg = lambda grp, k: (float(np.mean(vs)) if (vs := [float(x[k]) for x in grp if x.get(k) is not None and math.isfinite(float(x[k]))]) else None)
-    rows = [{"quantile": q, "mean_return_pct": avg(g, "mean_return_pct"), "median_return_pct": avg(g, "median_return_pct"),
-             "positive_ratio": avg(g, "positive_ratio"), "sample_count": sum(int(x.get("sample_count") or x.get("total_sample_count") or 0) for x in g),
-             "quantile_status": g[0].get("quantile_status")} for q, g in sorted(by_q.items())]
+    rows: list[dict[str, Any]] = []
+    for q, raw_g in sorted(by_q.items()):
+        g = _dedupe_quantile_group(raw_g)
+        sample_count = sum(
+            int(_finite_float(x.get("sample_count")) or _finite_float(x.get("total_sample_count")) or 0)
+            for x in g
+        )
+        if len(g) == 1:
+            row0 = g[0]
+            mean_ret = _finite_float(row0.get("mean_return_pct"))
+            med_ret = _finite_float(row0.get("median_return_pct"))
+            pos_ratio = _finite_float(row0.get("positive_ratio"))
+        else:
+            mean_ret = _aggregate_quantile_metric(g, "mean_return_pct")
+            med_ret = None
+            pos_ratio = _aggregate_quantile_metric(g, "positive_ratio")
+        rows.append({
+            "quantile": q, "mean_return_pct": mean_ret, "median_return_pct": med_ret,
+            "positive_ratio": pos_ratio, "sample_count": sample_count,
+            "quantile_status": g[0].get("quantile_status"),
+        })
     valid = [(r["quantile"], r["mean_return_pct"]) for r in rows if r["mean_return_pct"] is not None]
     if (ps := _finite_float(paired_spread)) is not None:
         spread, spread_method = ps, "paired_spread"
@@ -309,19 +357,30 @@ def compute_quantile_diagnostics(
                       "monotonicity_spearman": mono, "hit_rate": hit, "hit_rate_basis": hit_rate_basis})
 
 
-def select_exclusion_ic_rows(ic_rows: Sequence[Mapping[str, Any]] | None) -> list[Mapping[str, Any]]:
-    """Select IC rows carrying exclusion count fields, or [] when falling back to run summary."""
-    rows = list(ic_rows or ())
-    if any(r.get("scope") in ("multi_instrument_summary", "overall") for r in rows):
-        rows = [r for r in rows if r.get("scope") in ("multi_instrument_summary", "overall")]
-    has_row_counts = any(
-        r.get("total_count") is not None
-        or r.get("valid_count") is not None
-        or r.get("excluded_count") is not None
-        or (isinstance(r.get("exclusion_counts"), Mapping) and bool(r.get("exclusion_counts")))
-        for r in rows
+def _row_has_exclusion_counts(row: Mapping[str, Any]) -> bool:
+    return (
+        _finite_float(row.get("total_count")) is not None
+        or _finite_float(row.get("valid_count")) is not None
+        or _finite_float(row.get("excluded_count")) is not None
+        or (isinstance(row.get("exclusion_counts"), Mapping) and bool(row.get("exclusion_counts")))
     )
-    return rows if has_row_counts else []
+
+
+def select_exclusion_ic_rows(ic_rows: Sequence[Mapping[str, Any]] | None) -> list[Mapping[str, Any]]:
+    """Select deduplicated IC rows carrying exclusion counts per (frequency, horizon_bars), or []."""
+    grouped: dict[tuple[Any, Any], list[Mapping[str, Any]]] = {}
+    for r in ic_rows or ():
+        if _row_has_exclusion_counts(r):
+            grouped.setdefault((r.get("frequency"), r.get("horizon_bars")), []).append(r)
+    selected: list[Mapping[str, Any]] = []
+    for grp in grouped.values():
+        overall = [r for r in grp if r.get("scope") == "overall"]
+        if overall:
+            selected.extend(overall)
+        else:
+            multi = [r for r in grp if r.get("scope") == "multi_instrument_summary"]
+            selected.extend(multi if multi else grp)
+    return selected
 
 
 def compute_exclusion_breakdown(exclusion_summary: Mapping[str, Any] | None, ic_rows: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
@@ -330,13 +389,13 @@ def compute_exclusion_breakdown(exclusion_summary: Mapping[str, Any] | None, ic_
     rows = select_exclusion_ic_rows(ic_rows)
     reasons: dict[str, int] = {}
     if rows:
-        total = sum(int(r.get("total_count") or 0) for r in rows)
-        valid = sum(int(r.get("valid_count") or 0) for r in rows)
-        excluded = sum(int(r.get("excluded_count") or 0) for r in rows)
+        total = sum(int(_finite_float(r.get("total_count")) or 0) for r in rows)
+        valid = sum(int(_finite_float(r.get("valid_count")) or 0) for r in rows)
+        excluded = sum(int(_finite_float(r.get("excluded_count")) or 0) for r in rows)
         for src in (r.get("exclusion_counts") or {} for r in rows):
             if isinstance(src, Mapping):
                 for k, v in src.items():
-                    if str(k) not in _SUMMARY_COUNT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    if str(k) not in _SUMMARY_COUNT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                         reasons[str(k)] = reasons.get(str(k), 0) + int(v)
     else:
         total = int(summary.get("total_count") or summary.get("total") or 0)
