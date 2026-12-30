@@ -236,3 +236,31 @@ def bar_1d_dynamic_pit_factory(task: Any, db_conn: Any) -> FactorBase:
 
         fac.close = _traced_close  # type: ignore[method-assign]
     return fac
+
+
+def spawn_resource_probe_factory(task: Any, db_conn: Any) -> FactorBase:
+    """Picklable factory recording live BLAS/OpenMP threadpool counts in spawn workers."""
+    import numpy as np
+    from threadpoolctl import threadpool_info
+
+    p = task.payload
+    pools = threadpool_info()
+    blas_threads = [int(pool["num_threads"]) for pool in pools if pool.get("user_api") == "blas"]
+    openmp_threads = [int(pool["num_threads"]) for pool in pools if pool.get("user_api") == "openmp"]
+    info = {
+        "factor_id": task.factor_id,
+        "pid": os.getpid(),
+        "blas": blas_threads,
+        "openmp": openmp_threads,
+        "allocated": False,
+    }
+    trace_path = Path(p["trace_dir"]) / f"{task.factor_id}.json"
+    trace_path.write_text(json.dumps(info), encoding="utf-8")
+    alloc_mb = int(p.get("alloc_mb", 0))
+    if alloc_mb > 0:
+        buf = np.full(alloc_mb * 1024 * 1024, 1, dtype=np.uint8)
+        info["allocated"] = bool(buf.nbytes >= alloc_mb * 1024 * 1024)
+        trace_path.write_text(json.dumps(info), encoding="utf-8")
+        if p.get("probe_only"):
+            raise ValueError("probe complete")
+    return spawn_factor_factory(task, db_conn)

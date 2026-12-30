@@ -10,8 +10,9 @@ from typing import Any
 
 from backtest_and_analysis._local_mp_worker import (
     MIN_WORKER_MEMORY_LIMIT_MB, REQUIRED_THREAD_ENV_VARS, WORKER_THREAD_ENV_VARS, _TASK_RUNTIME_ERRORS,
-    FactorBatchTask, ShardExecutionReport, _apply_worker_env, _execute_shard_job,
-    configure_worker_duckdb_connection, open_worker_readonly_duckdb, validate_worker_memory_limit_mb,
+    FactorBatchTask, ShardExecutionReport, _apply_worker_env, _execute_shard_job, _format_runtime_error,
+    _worker_thread_limits, configure_worker_duckdb_connection, open_worker_readonly_duckdb,
+    validate_worker_memory_limit_mb,
 )
 from utils.market_factor.attempt_publisher import AttemptPublishResult, AttemptPublisher, cleanup_run_attempt_temps
 from utils.market_factor.schema import validate_factor_id
@@ -51,7 +52,9 @@ class LocalMpBatchResult:
 def _worker_thread_env(memory_limit_mb: int):
     keys = WORKER_THREAD_ENV_VARS + ("QUANT_DATA_STORE_MEMORY_LIMIT",)
     prev = {k: os.environ.get(k) for k in keys}; _apply_worker_env(memory_limit_mb)
-    try: yield
+    try:
+        with _worker_thread_limits():
+            yield
     finally:
         for k, old in prev.items(): os.environ.pop(k, None) if old is None else os.environ.__setitem__(k, old)
 
@@ -102,7 +105,9 @@ def run_local_mp_batch(
     reports_by_idx: dict[int, ShardExecutionReport] = {}; errors: list[dict[str, Any]] = []; crashed_indices, retried_indices = [], []
     with _worker_thread_env(cfg.worker_memory_limit_mb):
         if cfg.max_workers == 1:
-            for sidx in range(len(shards)): reports_by_idx[sidx] = _execute_shard_job(_job(sidx))
+            for sidx in range(len(shards)):
+                try: reports_by_idx[sidx] = _execute_shard_job(_job(sidx))
+                except _TASK_RUNTIME_ERRORS as exc: errors.extend(_err(sidx, "worker", _format_runtime_error(exc)))
         else:
             mp_ctx = mp.get_context("spawn"); futures: dict[concurrent.futures.Future[ShardExecutionReport], int] = {}
             with concurrent.futures.ProcessPoolExecutor(max_workers=min(cfg.max_workers, len(shards)), mp_context=mp_ctx, initializer=_apply_worker_env, initargs=(cfg.worker_memory_limit_mb,)) as ex:
@@ -113,7 +118,7 @@ def run_local_mp_batch(
                     sidx = futures[fut]
                     try: reports_by_idx[sidx] = fut.result()
                     except _POOL_CRASH_ERRORS: crashed_indices.append(sidx)
-                    except _TASK_RUNTIME_ERRORS as exc: errors.extend(_err(sidx, "worker", str(exc)))
+                    except _TASK_RUNTIME_ERRORS as exc: errors.extend(_err(sidx, "worker", _format_runtime_error(exc)))
             if crashed := sorted(set(crashed_indices) - set(reports_by_idx)):
                 store.recover_uncommitted(write_owner=owner); cleanup_run_attempt_temps(resolved_attempts, run_id)
                 for sidx in crashed:

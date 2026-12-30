@@ -31,6 +31,7 @@ from _local_mp_batch_fixtures import (
     injected_verify_batch as _injected_verify_batch,
     preverified_batch_fn as _preverified_batch_fn,
     spawn_factor_factory as _spawn_factor_factory,
+    spawn_resource_probe_factory as _spawn_resource_probe_factory,
 )
 from backtest_and_analysis.analysis_runner import local_mp_batch as local_mp_batch_mod
 from backtest_and_analysis.analysis_runner.local_mp_batch import (
@@ -1630,3 +1631,173 @@ def test_nere3745_attempt_staging_and_publisher_store_contract(tmp_path: Path) -
         AttemptPublisher("not_a_store")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="MarketFactorValueStore"):
         assert_publish_retry_recovery("not_a_store", 1)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# NERE-3750 (Gate 2 R1 CB-4 / CB-6 / Gemini N3): G2B-1 & G2B-2 regressions
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("omit_mode", ["delete_key", "none_value"])
+def test_g2b_1_attempt_publisher_skips_unregistered_missing_identity_and_reuses_registered(
+    tmp_path: Path, shared_calendar: SessionCalendar, omit_mode: str,
+) -> None:
+    """G2B-1 (CB-4): empty store skips attempt_01 lacking identity_record for attempt_02; registered identity allows reuse."""
+    cal = shared_calendar
+    store = MarketFactorValueStore(tmp_path / "store", write_owner="pub")
+    for seq in (1, 2):
+        df, rec = _build_cross_month_batch(cal, factor_id="alpha", batch_id=f"b-{seq}", value_offset=float(seq))
+        art = write_isolated_attempt(
+            store.attempts_root, run_id="r1", worker_id="w", attempt_seq=seq,
+            df=df, identity_record=(None if (seq == 1 and omit_mode == "none_value") else rec), calendar=cal,
+        )
+        if seq == 1 and omit_mode == "delete_key":
+            manifest = json.loads(art.manifest_path.read_text(encoding="utf-8"))
+            del manifest["identity_record"]
+            art.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Gemini N3: unterminated trailing line in revision_bindings.jsonl is trimmed symmetrically under write lock.
+    store.root.mkdir(parents=True, exist_ok=True)
+    store.revision_bindings_path.write_text('{"corrupt_partial": true', encoding="utf-8")
+
+    res = store.publish_isolated_attempts("r1", calendar=cal)
+    assert res.selected_attempts == {"alpha": "attempt_02_w"}
+    assert any(s["attempt_id"] == "attempt_01_w" for s in res.skipped_attempts)
+    assert store.verify_store()["ok"] is True
+    assert store.revision_bindings_path.read_text(encoding="utf-8") == ""
+
+    # After identity is registered in identities.jsonl, an attempt omitting identity_record is allowed to reuse it.
+    df_reuse, _ = _build_cross_month_batch(cal, factor_id="alpha", batch_id="b-reuse", value_offset=2.0)
+    art_reuse = write_isolated_attempt(
+        store.attempts_root, run_id="r2", worker_id="w", attempt_seq=1,
+        df=df_reuse, identity_record=None, calendar=cal,
+    )
+    if omit_mode == "delete_key":
+        manifest = json.loads(art_reuse.manifest_path.read_text(encoding="utf-8"))
+        del manifest["identity_record"]
+        art_reuse.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    res_reuse = store.publish_isolated_attempts("r2", calendar=cal)
+    assert res_reuse.selected_attempts == {"alpha": "attempt_01_w"}
+    assert store.verify_store()["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["del_identity_record", "none_identity_record", "del_batch_id", "del_year_months", "mismatch_batch_id"],
+)
+def test_g2b_1_attempt_publisher_fail_closed_before_write_when_all_uncommittable(
+    tmp_path: Path, shared_calendar: SessionCalendar, tamper: str,
+) -> None:
+    """G2B-1 (CB-4): empty store fails closed with AttemptPublishError before writing any shard/ledger when no attempt is committable."""
+    cal = shared_calendar
+    store = MarketFactorValueStore(tmp_path / "store", write_owner="pub")
+    store.root.mkdir(parents=True, exist_ok=True)
+    # Include a second healthy factor to verify multi-factor pre-write fail-closed atomicity.
+    df_ok, rec_ok = _build_cross_month_batch(cal, factor_id="alpha_ok", batch_id="b-ok")
+    write_isolated_attempt(store.attempts_root, run_id="r_fail", worker_id="w", attempt_seq=1, df=df_ok, identity_record=rec_ok, calendar=cal)
+
+    df_bad, rec_bad = _build_cross_month_batch(cal, factor_id="beta_bad", batch_id="b-bad")
+    art = write_isolated_attempt(
+        store.attempts_root, run_id="r_fail", worker_id="w", attempt_seq=2, df=df_bad,
+        identity_record=(None if tamper == "none_identity_record" else rec_bad), calendar=cal,
+    )
+    if tamper != "none_identity_record":
+        manifest = json.loads(art.manifest_path.read_text(encoding="utf-8"))
+        if tamper == "del_identity_record":
+            del manifest["identity_record"]
+        elif tamper == "del_batch_id":
+            del manifest["batch_id"]
+        elif tamper == "del_year_months":
+            del manifest["year_months"]
+        elif tamper == "mismatch_batch_id":
+            manifest["batch_id"] = "other-batch-id"
+        art.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(AttemptPublishError):
+        store.publish_isolated_attempts("r_fail", calendar=cal)
+    rep = store.verify_store()
+    assert rep["ok"] is True
+    assert rep["batch_count"] == 0
+    assert rep["committed_shard_count"] == 0
+    assert rep["identity_count"] == 0
+
+
+def test_g2b_2_serial_worker_enforces_blas_threads_and_memory_limit_with_restore(tmp_path: Path) -> None:
+    """G2B-2 (CB-6): 1w enforces live BLAS threadpool=1 and Linux RLIMIT_AS 64MB cap, records MemoryError, and restores caller state."""
+    from threadpoolctl import threadpool_info, threadpool_limits
+
+    try:
+        import resource as _res_mod
+    except ImportError:
+        _res_mod = None  # type: ignore[assignment]
+
+    seen: dict[str, Any] = {"allocated": False, "blas": [], "openmp": []}
+
+    def build(task: FactorBatchTask, conn: Any) -> Any:
+        pools = threadpool_info()
+        seen["blas"] = [int(p["num_threads"]) for p in pools if p.get("user_api") == "blas"]
+        seen["openmp"] = [int(p["num_threads"]) for p in pools if p.get("user_api") == "openmp"]
+        buf = np.full(72 * 1024**2, 1, dtype=np.uint8)
+        seen["allocated"] = bool(buf.nbytes > 64 * 1024**2)
+        raise ValueError("probe complete")
+
+    orig_rlimit = _res_mod.getrlimit(_res_mod.RLIMIT_AS) if (_res_mod is not None and hasattr(_res_mod, "RLIMIT_AS")) else None
+    store = MarketFactorValueStore(tmp_path / "store", write_owner="g2b2-1w")
+    store.root.mkdir(parents=True, exist_ok=True)
+    with threadpool_limits(limits=2, user_api="blas"):
+        outer_blas_before = [int(p["num_threads"]) for p in threadpool_info() if p.get("user_api") == "blas"]
+        res = run_local_mp_batch(
+            [FactorBatchTask("synthetic", "1d", "pool")],
+            store=store, run_id="review_g2b2",
+            factor_factory=build,
+            config=LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=64),
+        )
+        outer_blas_after = [int(p["num_threads"]) for p in threadpool_info() if p.get("user_api") == "blas"]
+
+    if outer_blas_before:
+        assert seen["blas"] and max(seen["blas"]) == 1
+        assert outer_blas_after == outer_blas_before
+    if seen["openmp"]:
+        assert max(seen["openmp"]) == 1
+    assert res.ok is False
+    assert any(err["factor_id"] == "synthetic" and err["stage"] == "init" for err in res.errors)
+    assert store.verify_store()["ok"] is True
+    if orig_rlimit is not None:
+        assert _res_mod.getrlimit(_res_mod.RLIMIT_AS) == orig_rlimit
+    if sys.platform.startswith("linux"):
+        assert not seen["allocated"]
+        assert any("allocate" in err["error"].lower() or "memory" in err["error"].lower() for err in res.errors)
+
+
+def test_g2b_2_spawn_workers_enforce_blas_threads_and_normal_budget(
+    tmp_path: Path, shared_market_db: tuple[Path, SessionCalendar, list[str], str, str],
+) -> None:
+    """G2B-2 (CB-6): max_workers=2 spawn workers clamp BLAS/OpenMP threads to 1 and succeed under normal memory budget."""
+    db_path, cal, stocks, start_date, end_date = shared_market_db
+    trace_dir = tmp_path / "traces"
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    base_payload = {
+        "start_date": start_date, "end_date": end_date, "stocks": stocks,
+        "cache_dir": str(tmp_path / "cache"), "window": 2, "scale": 1.0,
+        "preverified": True, "trace_dir": str(trace_dir), "alloc_mb": 4,
+    }
+    tasks = [
+        FactorBatchTask("sp_a", "1d", "pool_cn", dict(base_payload)),
+        FactorBatchTask("sp_b", "1d", "pool_cn", dict(base_payload)),
+    ]
+    store = MarketFactorValueStore(tmp_path / "store_2w", write_owner="g2b2-2w")
+    res = run_local_mp_batch(
+        tasks, store=store, run_id="g2b2_2w",
+        factor_factory=_spawn_resource_probe_factory,
+        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, verify_causality=False),
+        duckdb_path=db_path, calendar=cal,
+    )
+    assert res.ok is True, res.errors
+    assert store.verify_store()["ok"] is True
+    assert len(res.worker_reports) == 2
+    for fid in ("sp_a", "sp_b"):
+        tr = json.loads((trace_dir / f"{fid}.json").read_text(encoding="utf-8"))
+        assert tr["pid"] != os.getpid()
+        assert tr["allocated"] is True
+        if tr["blas"]:
+            assert max(tr["blas"]) == 1
+        if tr["openmp"]:
+            assert max(tr["openmp"]) == 1
