@@ -1,7 +1,7 @@
 """Lightweight spawn-worker runtime for local_mp_batch (avoids analysis_runner/__init__ eager imports)."""
 from __future__ import annotations
 
-import ctypes, os, pickle, sys, threading
+import ctypes, os, pickle, shutil, sys, threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -229,6 +229,7 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
 
                 def _stage_materialized(idx: int, fac: Any, panel: Any) -> None:
                     task_order, task, _ = passed[idx]
+                    art: Any = None
                     try:
                         check_memory_budget()
                         art, cal = stage_factor_values_attempt(
@@ -241,6 +242,10 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
                         if job["capture_calendars"] and task.factor_id not in job["skip_cal_fids"] and (pcal := _picklable_calendar(cal)) is not None:
                             cals[task.factor_id] = pcal
                     except _TASK_RUNTIME_ERRORS as exc:
+                        if art is not None:
+                            with suppress(OSError):
+                                art.manifest_path.unlink(missing_ok=True)
+                            shutil.rmtree(art.attempt_dir, ignore_errors=True)
                         stage_failed.append((idx, {"factor_id": task.factor_id, "stage": "stage", "error": _format_runtime_error(exc)}))
 
                 batch_materialize_bar_factors(

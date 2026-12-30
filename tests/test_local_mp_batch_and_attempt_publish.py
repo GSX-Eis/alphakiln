@@ -1941,3 +1941,32 @@ def test_g2b_r1_macos_worker_reports_process_memory_overage(tmp_path: Path) -> N
         e["factor_id"] == "alpha" and ("memory" in e["error"].lower() or "allocate" in e["error"].lower())
         for e in result.errors
     )
+
+
+def test_g2b_r2_stage_budget_rejection_cannot_be_published(
+    tmp_path: Path,
+    shared_market_db: tuple[Path, SessionCalendar, list[str], str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 1 R2 P1-5 (CB-6/I6): post-stage budget rejection removes the staged attempt so recovery publish cannot commit it."""
+    from backtest_and_analysis import _local_mp_worker as worker
+
+    db, cal, stocks, start, end = shared_market_db
+    store = MarketFactorValueStore(tmp_path / "store", write_owner="probe")
+    payload = dict(
+        start_date=start, end_date=end, stocks=stocks,
+        cache_dir=str(tmp_path / "cache"), window=2, scale=1.0, preverified=True,
+    )
+    samples = iter([0, 0, 0, 72 * 1024**2, 0])
+    monkeypatch.setattr(worker, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(worker, "_read_darwin_malloc_in_use_bytes", lambda: next(samples, 0))
+    result = run_local_mp_batch(
+        [FactorBatchTask("alpha", "1d", "pool", payload)], run_id="mac_stage",
+        store=store, factor_factory=_spawn_factor_factory, duckdb_path=db, calendar=cal,
+        config=LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=64, verify_causality=False),
+    )
+    assert result.publish_result is None
+    assert any("memory delta" in e["error"] for e in result.errors)
+    with pytest.raises(AttemptPublishError):
+        store.publish_isolated_attempts("mac_stage", calendar=cal)
+    assert store.verify_store()["batch_count"] == 0
