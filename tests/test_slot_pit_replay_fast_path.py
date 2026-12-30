@@ -3678,3 +3678,273 @@ def test_nere3709_r2_p0_1_lockstep_key_fallback_preserves_tripped_guard(
     assert out.results[0].ok and out.results[0].causal_passed
     assert out.results[1].ok is False and out.results[1].causal_passed is False
     assert out.results[1].failure_reason == "unverifiable_side_channel_db_read"
+
+
+# ---------------------------------------------------------------------------
+# NERE-3726: F2-1..F2-3 (_SafeFrozenFrame zero-copy/MutStr, lockstep _CachedTensorBase & clock hash)
+# ---------------------------------------------------------------------------
+def test_nere3726_f2_1_safe_frozen_frame_mutstr_list_dict_isolation() -> None:
+    """NERE-3726 F2-1: MutStr(str) subclass, list, and dict are flagged mutable and isolated across checkouts."""
+    from utils.slots.batch_bar_context import _SafeFrozenFrame
+
+    class _MutStr(str):
+        def __new__(cls, val: str, tag: list[str] | None = None):
+            obj = super().__new__(cls, val)
+            obj.meta = ["orig"] if tag is None else list(tag)
+            return obj
+
+        def __deepcopy__(self, memo: dict[int, Any]):
+            return _MutStr(str(self), list(self.meta))
+
+    src_ms = _MutStr("000001.XSHE")
+    df = pd.DataFrame({
+        "mut_str": pd.Series([src_ms, _MutStr("000002.XSHE")], dtype=object),
+        "mut_list": pd.Series([[1, 2], [3, 4]], dtype=object),
+        "mut_dict": pd.Series([{"k": [10]}, {"k": [20]}], dtype=object),
+        "plain_str": pd.Series(["000001.XSHE", "000002.XSHE"], dtype=object),
+    })
+    frozen = _SafeFrozenFrame.from_dataframe(df)
+    mut_flags = {name: hm for name, _, hm in frozen.columns}
+    assert mut_flags == {"mut_str": True, "mut_list": True, "mut_dict": True, "plain_str": False}
+
+    # Mutate original source after freeze -> must not affect frozen frame.
+    src_ms.meta.append("src_poison")
+    df["mut_list"].iloc[0].append(99)
+    df["mut_dict"].iloc[0]["k"].append(99)
+
+    for getter in (frozen.checkout, lambda: frozen.slice_checkout(0, 2)):
+        c1 = getter()
+        c1["mut_str"].iloc[0].meta.append("c1_poison")
+        c1["mut_list"].iloc[0].append(777)
+        c1["mut_dict"].iloc[0]["k"].append(777)
+
+        c2 = getter()
+        assert c2["mut_str"].iloc[0].meta == ["orig"]
+        assert c2["mut_list"].iloc[0] == [1, 2]
+        assert c2["mut_dict"].iloc[0] == {"k": [10]}
+
+
+def test_nere3726_f2_2_verified_ro_zero_copy_and_writable_base_fail_closed() -> None:
+    """NERE-3726 F2-2 + R1 P1-1/P1-2: verified_ro & bytes-backed reuse; re-enabled external source & external expected grids fail closed."""
+    from types import SimpleNamespace as NS
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+    from utils.slots.batch_bar_context import _SafeFrozenFrame, _hash_expected_grid_cached
+
+    df = pd.DataFrame({
+        "instrument_id": pd.Series(["000001.XSHE", "000002.XSHE", "600000.XSHG"], dtype=object),
+        "session_id": pd.Series(["2026-01-05", "2026-01-05", "2026-01-05"], dtype=object),
+        "timestamp_utc": pd.to_datetime(
+            ["2026-01-05 01:35:00Z", "2026-01-05 01:40:00Z", "2026-01-05 01:45:00Z"],
+        ),
+        "observed": np.array([True, True, False], dtype=bool),
+        "volume": np.array([100.0, 200.0, 300.0], dtype=np.float64),
+        "close": np.array([10.0, 20.0, 30.0], dtype=np.float64),
+    })
+    fr1 = _SafeFrozenFrame.from_dataframe(df)
+    verified_ro: dict[int, tuple[Any, bool]] = {}
+    for _, data, has_mut in fr1.columns:
+        verified_ro[id(data)] = (data, has_mut)
+        if isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
+            verified_ro[id(inner)] = (data, has_mut)
+
+    derived = fr1.checkout()
+    derived["close"] = derived["close"].to_numpy() * 2.0
+    fr2 = _SafeFrozenFrame.from_dataframe(derived, verified_ro=verified_ro)
+
+    c1 = {name: data for name, data, _ in fr1.columns}
+    c2 = {name: data for name, data, _ in fr2.columns}
+    for col in ("instrument_id", "session_id", "observed", "volume"):
+        assert c2[col] is c1[col]
+        assert not c2[col].flags.writeable
+    assert c2["timestamp_utc"] is c1["timestamp_utc"]
+    assert not c2["timestamp_utc"]._ndarray.flags.writeable
+    assert c2["close"] is not c1["close"]
+    assert not c2["close"].flags.writeable
+
+    # Immutable bytes-backed numeric column can be reused zero-copy without verified_ro.
+    bytes_backed = np.frombuffer(np.array([5.0, 6.0], dtype=np.float64).tobytes(), dtype=np.float64)
+    fr_bytes = _SafeFrozenFrame.from_dataframe(pd.DataFrame({"close": bytes_backed}, copy=False))
+    assert fr_bytes.columns[0][1] is bytes_backed
+
+    # R1 P1-1: unverified external RO array with .base is None must NOT be reused (caller can re-enable writeable).
+    source = np.array([5.0, 6.0])
+    source.setflags(write=False)
+    frozen_src = _SafeFrozenFrame.from_dataframe(pd.DataFrame({"close": source}, copy=False))
+    source.setflags(write=True)
+    source[0] = 99.0
+    source.setflags(write=False)
+    assert frozen_src.checkout()["close"].tolist() == [5.0, 6.0]
+
+    # External read-only view over a writable base must NEVER trigger zero-copy reuse.
+    writable_base = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    ro_view = writable_base.view()
+    ro_view.setflags(write=False)
+    ext_df = pd.DataFrame({"x": ro_view}, copy=False)
+    fr_ext_plain = _SafeFrozenFrame.from_dataframe(ext_df)
+    fr_ext_vro = _SafeFrozenFrame.from_dataframe(ext_df, verified_ro={id(ro_view): (ro_view, False)})
+    writable_base[0] = 999.0
+    for fr_ext in (fr_ext_plain, fr_ext_vro):
+        assert fr_ext.columns[0][1] is not ro_view
+        assert not np.shares_memory(fr_ext.columns[0][1], writable_base)
+        assert fr_ext.checkout()["x"].to_numpy().tolist() == [1.0, 2.0, 3.0]
+
+    # R1 P1-2: external expected grids are never cached/pinned; updating producer buffer misses bar cache,
+    # while context-owned frozen chunk_clock digests are bounded and evicted in lockstep with max_entries.
+    slot = NS(slot_id="synthetic", bar_feed=NS(), calendar=NS(calendar_hash="v1"))
+    factor = NS(slot=slot, session_view="RTH", source_revision="v1", _frequency_route=NS(frequency=NS(canonical="5min")))
+    producer = _SafeFrozenFrame.from_dataframe(pd.DataFrame({
+        "instrument_id": ["A", "B"], "session_id": ["2026-01-05"] * 2,
+        "timestamp_utc": pd.date_range("2026-01-05", periods=2, freq="5min", tz="UTC"),
+    }))
+    expected = producer.checkout()
+    ids = next(data for name, data, _ in producer.columns if name == "instrument_id")
+
+    def _load(_factor, *, expected, **_kwargs):
+        frame = expected.copy()
+        return frame, frame, {}
+
+    with BatchSharedCausalGateContext(max_entries=2) as ctx:
+        ctx.read_or_load(factor, loader=_load, expected=expected)
+        ids.setflags(write=True)
+        ids[0] = "C"
+        ids.setflags(write=False)
+        assert ctx.read_or_load(factor, loader=_load, expected=expected)[1].instrument_id.tolist() == ["C", "B"]
+        for k in range(4):
+            ext_k = _SafeFrozenFrame.from_dataframe(pd.DataFrame({
+                "instrument_id": [f"S{k}", "B"], "session_id": ["2026-01-05"] * 2,
+                "timestamp_utc": pd.date_range("2026-01-05", periods=2, freq="5min", tz="UTC"),
+            })).checkout()
+            ctx.read_or_load(factor, loader=_load, expected=ext_k)
+        assert len(ctx._expected_grid_cache) == 0
+
+        # Owned chunk_clock caches digest, rejects column replacement, and evicts alongside _chunk_clock_cache.
+        clk0 = ctx.get_or_build_chunk_clock(("k", 0), lambda: df[["instrument_id", "session_id", "timestamp_utc"]].copy())
+        assert len(ctx._expected_grid_cache) == 1 and id(clk0) in ctx._expected_grid_cache
+        d1 = _hash_expected_grid_cached(clk0, ctx._expected_grid_cache)
+        clk0_copy = clk0.copy(deep=False)
+        clk0_copy["session_id"] = pd.Series(["2026-01-06"] * 3, dtype=object)
+        assert _hash_expected_grid_cached(clk0_copy, ctx._expected_grid_cache) != d1
+        ctx.get_or_build_chunk_clock(("k", 1), lambda: df[["instrument_id", "session_id", "timestamp_utc"]].copy())
+        ctx.get_or_build_chunk_clock(("k", 2), lambda: df[["instrument_id", "session_id", "timestamp_utc"]].copy())
+        assert len(ctx._chunk_clock_cache) == 2 and len(ctx._expected_grid_cache) == 2 and id(clk0) not in ctx._expected_grid_cache
+
+
+@pytest.fixture(scope="module")
+def _nere3726_f2_3_setup(_cn_eq_batch_shared_slot_5m):
+    """Module-scoped solo reference runs for NERE-3726 F2-3 so each test case stays well under 2s."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.slots import intraday_tensor_stage1 as ts_mod
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    win_start, win_end = days[0], days[7]  # 8 sessions -> 4 chunks at chunk_sessions=2
+    insts = ["000001.XSHE", "000002.XSHE"]
+    pools = {days[0]: insts, days[4]: ["000001.XSHE"], days[6]: insts}
+
+    class _CleanTensorLockstep(_SharedTwoStage5MinFactor):
+        STAGE1_TENSOR_FIELDS = ("open", "close")
+
+        def reduce_intraday_tensor(self, view):
+            o0 = ts_mod.masked_first(view["open"], view.valid_mask)
+            c1 = ts_mod.masked_last(view["close"], view.valid_mask)
+            return {"intra_ret": np.where(np.isfinite(o0) & np.isfinite(c1) & (o0 != 0.0), c1 / o0 - 1.0, np.nan)}
+
+    class _ChunkDepTensor(_CleanTensorLockstep):
+        def reduce_intraday_tensor(self, view):
+            return {"intra_ret": np.where(view.session_valid_mask, float(view.n_sessions), np.nan)}
+
+    common = dict(
+        stock_pool=insts, slot=slot, data_frequency="5min", output_frequency="1d",
+        analysis_mode="cross_sectional", chunk_sessions=2, window_days=2,
+        use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools,
+    )
+    opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+    solo_a = verify_factor_causality(_CleanTensorLockstep(None, "t_a", win_start, win_end, weight=1.0, **common), **opts)
+    solo_b = verify_factor_causality(_CleanTensorLockstep(None, "t_b", win_start, win_end, weight=-0.5, **common), **opts)
+    assert solo_a.ok and solo_b.ok
+    return _CleanTensorLockstep, _ChunkDepTensor, win_start, win_end, common, opts, solo_a, solo_b
+
+
+@pytest.mark.parametrize("scenario", ["shared_clean", "mixed_chunk_dependent"])
+def test_nere3726_f2_3_lockstep_tensor_base_sharing_clear_and_malicious_rejection(
+    _nere3726_f2_3_setup,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """NERE-3726 F2-3 (I1/I2/I4): lockstep cold gate shares _CachedTensorBase & clock hash across factors, clears per chunk, rejects ChunkDependent."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+    from test_causal_fast_path_gate_security_and_pools import assert_existing_probe_parity
+    from utils.slots import batch_bar_context as bbc_mod
+    from utils.slots import intraday_tensor_stage1 as ts_mod
+
+    clean_cls, bad_cls, win_start, win_end, common, opts, solo_a, solo_b = _nere3726_f2_3_setup
+
+    if scenario == "mixed_chunk_dependent":
+        mixed = batch_verify_factor_causality(
+            [
+                clean_cls(None, "mix_clean", win_start, win_end, weight=1.0, **common),
+                bad_cls(None, "mix_bad", win_start, win_end, weight=1.0, **common),
+            ],
+            batch_size=2, max_entries=2, **opts,
+        )
+        assert mixed.results[0].ok is True and mixed.results[0].causal_passed is True
+        assert mixed.results[1].ok is False and mixed.results[1].causal_passed is False
+        assert mixed.results[1].failure_reason == "lookahead_stage1_cross_day_leak"
+        return
+
+    orig_build = ts_mod._build_tensor_base
+    orig_baseline = BatchSharedCausalGateContext.get_or_build_baseline
+    orig_hash = bbc_mod._hash_expected_grid
+    orig_clear = BatchSharedCausalGateContext.clear
+    baseline_grids: list[tuple[str, pd.DataFrame]] = []
+    tensor_grids: list[pd.DataFrame] = []
+    grid_hashes = 0
+    post_clear_sizes: list[tuple[int, int, int]] = []
+
+    def _track_baseline(self_ctx, key, builder):
+        bars, grid = orig_baseline(self_ctx, key, builder)
+        if "|s1_chunk_v1|" in key and grid["session_id"].nunique() == 2:
+            baseline_grids.append((key, grid))
+        return bars, grid
+
+    def _track_build(grid, *a, **kw):
+        tensor_grids.append(grid)
+        return orig_build(grid, *a, **kw)
+
+    def _counting_hash(*a, **kw):
+        nonlocal grid_hashes
+        grid_hashes += 1
+        return orig_hash(*a, **kw)
+
+    def _tracking_clear(self_ctx):
+        orig_clear(self_ctx)
+        post_clear_sizes.append((
+            len(self_ctx._tensor_base_cache),
+            len(self_ctx._chunk_clock_cache),
+            len(self_ctx._expected_grid_cache),
+        ))
+
+    monkeypatch.setattr(BatchSharedCausalGateContext, "get_or_build_baseline", _track_baseline)
+    monkeypatch.setattr(ts_mod, "_build_tensor_base", _track_build)
+    monkeypatch.setattr(bbc_mod, "_hash_expected_grid", _counting_hash)
+    monkeypatch.setattr(BatchSharedCausalGateContext, "clear", _tracking_clear)
+
+    bat = batch_verify_factor_causality(
+        [
+            clean_cls(None, "t_a", win_start, win_end, weight=1.0, **common),
+            clean_cls(None, "t_b", win_start, win_end, weight=-0.5, **common),
+        ],
+        batch_size=2, max_entries=2, **opts,
+    )
+    # R1 P1-3: verify exact per-chunk 1x _build_tensor_base across all 4 two-session baseline chunks.
+    counts = {
+        key: sum(any(k == key and built is frame for k, frame in baseline_grids) for built in tensor_grids)
+        for key, _ in baseline_grids
+    }
+    assert len(counts) == 4 and set(counts.values()) == {1}
+    assert grid_hashes == 4
+    assert bat.stats["evictions"] == 0 and bat.stats["hits"] == 4 and bat.stats["baseline_hits"] == 4
+    assert post_clear_sizes and all(sz == (0, 0, 0) for sz in post_clear_sizes)
+    for got, ref in ((bat.results[0], solo_a), (bat.results[1], solo_b)):
+        assert got.semantic_summary() == ref.semantic_summary()
+        assert_existing_probe_parity(ref.probe_comparisons, got.probe_comparisons)

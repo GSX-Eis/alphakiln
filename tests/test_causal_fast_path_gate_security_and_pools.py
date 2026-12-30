@@ -3382,3 +3382,78 @@ def test_nere3717_rebalance_tail_compares_same_decision(variant: str) -> None:
         assert (result.ok, result.status, result.failure_reason) == (
             False, "failed_rejected", "lookahead_truncation_mismatch",
         )
+
+
+@pytest.fixture(scope="module")
+def _nere3726_f2_4_slot_1d(_nere3705_dyn_pool_18d_db: tuple[Path, list[str]]):
+    """Module-scoped read-only 1d cn_equity_bars Slot to keep F2-4 call duration well under 2s."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db_path, days = _nere3705_dyn_pool_18d_db
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        yield build_cn_equity_bars(conn, frequency="1d"), days
+    finally:
+        conn.close()
+
+
+def test_nere3726_f2_4_baseline_zero_secondary_copy_and_i1_i4_i7_parity(
+    _nere3726_f2_4_slot_1d,
+    _nere3705_s1_2_clean_refs,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3726 F2-4 (I1/I4/I7): get_or_build_baseline reuses _bar_cache RO backing arrays with 0 evictions & exact solo parity."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    slot, days = _nere3726_f2_4_slot_1d
+    clean_cls, pools, gate_kw, clean_refs = _nere3705_s1_2_clean_refs
+
+    orig_build_bl = BatchSharedCausalGateContext.get_or_build_baseline
+    reused_grid_cols: list[set[str]] = []
+    reused_bars_cols: list[set[str]] = []
+
+    def _inspecting_build_bl(self_ctx: BatchSharedCausalGateContext, cache_key: str, builder):
+        was_cached = cache_key in self_ctx._baseline_cache
+        res = orig_build_bl(self_ctx, cache_key, builder)
+        if not was_cached and cache_key in self_ctx._baseline_cache and self_ctx._bar_cache:
+            bar_entry = next(reversed(self_ctx._bar_cache.values()))
+            bl_bars, bl_grid = self_ctx._baseline_cache[cache_key]
+            raw_map = {n: d for n, d, _ in bar_entry.grid.columns}
+            in_map = {n: d for n, d, _ in bl_grid.columns}
+            reused_grid_cols.append({
+                n for n in in_map
+                if n in raw_map and (
+                    in_map[n] is raw_map[n]
+                    or (getattr(in_map[n], "_ndarray", None) is not None and in_map[n]._ndarray is getattr(raw_map[n], "_ndarray", None))
+                )
+            })
+            if bl_bars is not None:
+                bars_map = {n: d for n, d, _ in bar_entry.bars.columns}
+                adj_map = {n: d for n, d, _ in bl_bars.columns}
+                reused_bars_cols.append({
+                    n for n in adj_map
+                    if n in bars_map and (
+                        adj_map[n] is bars_map[n]
+                        or (getattr(adj_map[n], "_ndarray", None) is not None and adj_map[n]._ndarray is getattr(bars_map[n], "_ndarray", None))
+                    )
+                })
+        return res
+
+    monkeypatch.setattr(BatchSharedCausalGateContext, "get_or_build_baseline", _inspecting_build_bl)
+
+    common = dict(
+        slot=slot, analysis_mode="cross_sectional",
+        use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools,
+    )
+    factors = [clean_cls(None, f"clean_w{w}", days[0], days[-1], win=w, **common) for w in (2, 3)]
+    bat = batch_verify_factor_causality(factors, batch_size=2, max_entries=2, **gate_kw)
+
+    assert bat.batches == 1 and bat.stats["evictions"] == 0
+    assert bat.stats["hits"] == 1 and bat.stats["baseline_hits"] == 1
+    assert reused_grid_cols and {"instrument_id", "session_id", "timestamp_utc"} <= reused_grid_cols[0]
+    assert reused_bars_cols and {"instrument_id", "session_id", "timestamp_utc"} <= reused_bars_cols[0]
+    for ref_r, cand_r in zip(clean_refs, bat.results, strict=True):
+        assert cand_r.ok and cand_r.causal_passed
+        assert_existing_probe_parity(ref_r.probe_comparisons, cand_r.probe_comparisons)
+        assert cand_r.semantic_summary() == ref_r.semantic_summary()

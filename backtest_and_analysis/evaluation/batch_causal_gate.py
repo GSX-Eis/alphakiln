@@ -2,18 +2,77 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from utils.factor_base import FactorBase
+from utils.slots import batch_bar_context as _bbc_mod
 from utils.slots.batch_bar_context import (
     DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES, _FrozenBarEntry, _SafeFrozenFrame,
-    _batch_group_key, _build_shared_bar_key, _validate_non_bool_int,
+    _batch_group_key, _build_shared_bar_key, _is_ro_buffer_chain, _ro_expected_grid_buffers, _validate_non_bool_int,
 )
+from utils.slots.intraday_tensor_stage1 import _CachedTensorBase
+
+
+def _is_identical_column_data(cand: Any, pinned: Any) -> bool:
+    """Return True iff cand is bit-exact (numeric/bool/dt) or PyObject*-identical (object) to pinned."""
+    if type(cand) is not type(pinned):
+        return False
+    if isinstance(cand, np.ndarray):
+        if cand.dtype != pinned.dtype or cand.shape != pinned.shape or cand.ndim != 1 or cand.size == 0:
+            return False
+        if not (cand.flags.c_contiguous and pinned.flags.c_contiguous):
+            return False
+        if cand.dtype == object:
+            return bool(np.array_equal(
+                np.frombuffer(memoryview(cand).cast("B"), dtype=np.uintp),
+                np.frombuffer(memoryview(pinned).cast("B"), dtype=np.uintp),
+            ))
+        if cand.dtype.hasobject:
+            return False
+        return bool(np.array_equal(cand.view(np.uint8), pinned.view(np.uint8)))
+    if type(cand) in (pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray) and cand.dtype == pinned.dtype:
+        return _is_identical_column_data(getattr(cand, "_ndarray", None), getattr(pinned, "_ndarray", None))
+    return False
+
+
+def _rebind_identical_ro_columns(
+    frame: pd.DataFrame,
+    by_col: Mapping[str, list[Any]],
+) -> pd.DataFrame:
+    """Replace writable columns whose bytes/PyObject* match live frozen buffers with those pinned RO buffers."""
+    if frame.empty or not by_col:
+        return frame
+    cols: dict[str, Any] = {}
+    rebound = False
+    for i, col in enumerate(frame.columns):
+        vals = frame.iloc[:, i]._values
+        buf = getattr(vals, "_ndarray", vals) if isinstance(frame.iloc[:, i].dtype, pd.api.extensions.ExtensionDtype) else vals
+        if isinstance(buf, np.ndarray) and not buf.flags.writeable and _is_ro_buffer_chain(buf):
+            cols[col] = vals
+            continue
+        matched = None
+        if (cands := by_col.get(col)) is not None:
+            for pinned in cands:
+                if _is_identical_column_data(vals, pinned):
+                    matched = pinned
+                    break
+        if matched is not None:
+            cols[col] = matched
+            rebound = True
+        else:
+            cols[col] = vals
+    if not rebound:
+        return frame
+    out = pd.DataFrame(cols, index=frame.index, copy=False)
+    if frame.attrs:
+        out.attrs = dict(frame.attrs)
+    return out
 
 
 class _GateScope:
@@ -40,6 +99,9 @@ class BatchSharedCausalGateContext:
         self._max_entries = _validate_non_bool_int("max_entries", max_entries, 1)
         self._bar_cache: OrderedDict[str, _FrozenBarEntry] = OrderedDict()
         self._baseline_cache: OrderedDict[str, tuple[_SafeFrozenFrame | None, _SafeFrozenFrame]] = OrderedDict()
+        self._tensor_base_cache: OrderedDict[tuple[str, tuple[str, ...] | None], _CachedTensorBase | None] = OrderedDict()
+        self._chunk_clock_cache: OrderedDict[tuple[Any, ...], pd.DataFrame] = OrderedDict()
+        self._expected_grid_cache: dict[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] = {}
         self._frames: list[tuple[_GateScope, Token[_GateScope | None]]] = []
         self.hits = self.misses = self.bypasses = self.evictions = self.baseline_hits = self.baseline_misses = 0
         self.last_bar_cache_key: str | None = None
@@ -56,7 +118,58 @@ class BatchSharedCausalGateContext:
         }
 
     def clear(self) -> None:
-        self._bar_cache.clear(); self._baseline_cache.clear(); self.last_bar_cache_key = None
+        self._bar_cache.clear()
+        self._baseline_cache.clear()
+        self._tensor_base_cache.clear()
+        self._chunk_clock_cache.clear()
+        self._expected_grid_cache.clear()
+        self.last_bar_cache_key = None
+
+    def get_or_build_chunk_clock(self, clock_key: tuple[Any, ...], builder: Callable[[], pd.DataFrame]) -> pd.DataFrame:
+        if (clk := self._chunk_clock_cache.get(clock_key)) is not None:
+            self._chunk_clock_cache.move_to_end(clock_key)
+            return clk
+        built = builder()
+        if built.empty or not built.columns.is_unique:
+            return built
+        frozen = _SafeFrozenFrame.from_dataframe(built).checkout()
+        self._chunk_clock_cache[clock_key] = frozen
+        self._chunk_clock_cache.move_to_end(clock_key)
+        if (sigs := _ro_expected_grid_buffers(frozen)) is not None and (info := _bbc_mod._hash_expected_grid(frozen)) is not None:
+            self._expected_grid_cache[id(frozen)] = (frozen, sigs, info)
+        while len(self._chunk_clock_cache) > self._max_entries:
+            _, evicted = self._chunk_clock_cache.popitem(last=False)
+            self._expected_grid_cache.pop(id(evicted), None)
+        return frozen
+
+    def get_or_build_tensor_base(
+        self, cache_key: str, fields: tuple[str, ...] | None, builder: Callable[[], _CachedTensorBase | None],
+    ) -> _CachedTensorBase | None:
+        t_key = (cache_key, fields)
+        if t_key in self._tensor_base_cache:
+            self._tensor_base_cache.move_to_end(t_key)
+            return self._tensor_base_cache[t_key]
+        built = builder()
+        self._tensor_base_cache[t_key] = built
+        self._tensor_base_cache.move_to_end(t_key)
+        while len(self._tensor_base_cache) > self._max_entries:
+            self._tensor_base_cache.popitem(last=False)
+        return built
+
+    def _collect_live_bar_ro(self) -> tuple[dict[int, tuple[Any, bool]], dict[str, list[Any]], dict[str, list[Any]]]:
+        verified_ro: dict[int, tuple[Any, bool]] = {}
+        bars_by_col: dict[str, list[Any]] = {}
+        grid_by_col: dict[str, list[Any]] = {}
+        for entry in self._bar_cache.values():
+            for frame, bucket in ((entry.bars, bars_by_col), (entry.grid, grid_by_col)):
+                for name, data, has_mut in frame.columns:
+                    if has_mut:
+                        continue
+                    verified_ro[id(data)] = (data, False)
+                    if isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
+                        verified_ro[id(inner)] = (data, False)
+                    bucket.setdefault(name, []).append(data)
+        return verified_ro, bars_by_col, grid_by_col
 
     def __enter__(self) -> BatchSharedCausalGateContext:
         scope = _GateScope(self, _ACTIVE_GATE_SCOPE.get())
@@ -86,7 +199,10 @@ class BatchSharedCausalGateContext:
     ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
         self.last_bar_cache_key = None
         if self._should_bypass(factor, execution=execution) or (
-            key_info := _build_shared_bar_key(factor, expected=expected, as_of=as_of, adjust_signal=adjust_signal)
+            key_info := _build_shared_bar_key(
+                factor, expected=expected, as_of=as_of, adjust_signal=adjust_signal,
+                expected_hash_cache=self._expected_grid_cache,
+            )
         ) is None:
             self.bypasses += 1
             return loader(factor, execution=execution, expected=expected, as_of=as_of, adjust_signal=adjust_signal)
@@ -121,8 +237,14 @@ class BatchSharedCausalGateContext:
         bars_out, grid_out = builder()
         if not grid_out.columns.is_unique or (bars_out is not None and not bars_out.columns.is_unique):
             return bars_out, grid_out
+        verified_ro, bars_by_col, grid_by_col = self._collect_live_bar_ro()
         try:
-            pair = (_SafeFrozenFrame.from_dataframe(bars_out) if bars_out is not None else None, _SafeFrozenFrame.from_dataframe(grid_out))
+            bars_src = _rebind_identical_ro_columns(bars_out, bars_by_col) if bars_out is not None else None
+            grid_src = _rebind_identical_ro_columns(grid_out, grid_by_col)
+            pair = (
+                _SafeFrozenFrame.from_dataframe(bars_src, verified_ro=verified_ro) if bars_src is not None else None,
+                _SafeFrozenFrame.from_dataframe(grid_src, verified_ro=verified_ro),
+            )
         except (TypeError, ValueError):
             return bars_out, grid_out
         self.baseline_misses += 1
