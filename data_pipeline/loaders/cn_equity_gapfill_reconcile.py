@@ -102,7 +102,8 @@ def _nonempty_str_sql(expr: str) -> str:
 def _key_sql(col: str, date_col: str | None, col_types: Mapping[str, str], *, coalesce_empty: bool = False) -> str:
     quoted = identifier(col)
     if col == date_col or col_types.get(col.lower(), "").startswith(("DATE", "TIMESTAMP")):
-        return f"CAST({quoted} AS DATE)"
+        expr = f"CAST({quoted} AS DATE)"
+        return f"COALESCE(CAST({expr} AS VARCHAR), '')" if coalesce_empty else expr
     expr = _norm_str_sql(quoted)
     return f"COALESCE({expr}, '')" if coalesce_empty else expr
 
@@ -804,7 +805,7 @@ DEFAULT_RECONCILE_SPECS: tuple[ReconcileSpec, ...] = (
     ReconcileSpec("corp.corporate_capital_change_events", "main.capital_change_events", "2016-01-01", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "change_date"), value_columns=("share_total", "share_non_trade", "share_limited", ("share_trade", "share_trade_total")), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
     ReconcileSpec("corp.corporate_unlock_events", "main.limited_share_unlock_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), ("source_record_id", "source_id"), "pub_date"), value_columns=(("expected_num", "expected_unlimited_number"), ("actual_num", "actual_unlimited_number"), ("actual_ratio", "actual_unlimited_ratio")), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date", target_eq_filters=(("record_kind", "list"),)),
     ReconcileSpec("corp.corporate_pledge_events", "main.shares_pledge_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), ("source_record_id", "source_id"), "pub_date"), value_columns=("pledge_number", "pledge_total_ratio", "unpledged_number"), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date", legacy_not_null_filters=("source_id",)),
-    ReconcileSpec("corp.corporate_freeze_events", "main.shares_frozen_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "frozen_person", "start_date"), value_columns=("frozen_number", "frozen_total_ratio", "unfrozen_number"), min_recall=0.99, rtol=1e-4, atol=1e-6, require_unique_keys=False, date_column="pub_date"),
+    ReconcileSpec("corp.corporate_freeze_events", "main.shares_frozen_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "frozen_person", "start_date"), value_columns=("frozen_number", "frozen_total_ratio", "unfrozen_number"), min_recall=0.99, rtol=1e-4, atol=1e-6, require_unique_keys=False, date_column="pub_date", coalesce_empty_key_columns=("start_date",)),
     ReconcileSpec("corp.shareholder_count_events", "main.holder_num", "2016-01-04", "2026-09-29", (("instrument_id", "stock_code"), "pub_date", "end_date"), value_columns=("share_holders", "a_share_holders", "b_share_holders", "h_share_holders"), min_recall=0.995, rtol=1e-5, atol=1e-6, date_column="pub_date"),
     ReconcileSpec("corp.shareholder_top10_events", "main.shareholder_top10_events", "2016-01-01", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "end_date", "holder_scope", "shareholder_name"), value_columns=("share_number", "share_ratio"), min_recall=0.99, rtol=1e-4, atol=1e-6, require_unique_keys=False, date_column="pub_date", legacy_not_null_filters=("holder_rank",)),
     ReconcileSpec("corp.shareholder_change_events", "main.shareholder_share_change_events", "2019-01-02", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "end_date", "shareholder_name"), value_columns=("change_number", "change_ratio", "price_ceiling", "after_change_ratio"), exact_columns=(("change_type", "type"),), min_recall=0.99, rtol=1e-4, atol=1e-6, require_unique_keys=False, date_column="pub_date"),
