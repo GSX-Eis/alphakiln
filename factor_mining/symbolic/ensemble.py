@@ -27,6 +27,7 @@ measures its real OOS IC and runs it through the same hard gates.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Optional, Sequence
 
 import numpy as np
@@ -144,28 +145,34 @@ def build_ensemble_expression(
     than ``min_members`` usable members remain or the feature space lacks a
     required operator.
     """
+    min_required = max(2, int(min_members))
     usable = [m for m in members if np.isfinite(m.ic) and abs(m.ic) > 0.0]
-    if len(usable) < max(2, int(min_members)):
+    if len(usable) < min_required:
         return None
     if available_operators is not None and not set(REQUIRED_OPERATORS).issubset(
         set(available_operators)
     ):
         return None
     total = float(sum(abs(m.ic) for m in usable))
-    if total <= 0.0:
+    if not math.isfinite(total) or total <= 0.0:
+        return None
+
+    decimals = int(weight_decimals)
+    kept = [m for m in usable if round(abs(m.ic) / total, decimals) > 0.0]
+    if len(kept) < min_required:
+        return None
+
+    kept_total = math.fsum(abs(m.ic) for m in kept)
+    if not math.isfinite(kept_total) or kept_total <= 0.0:
         return None
 
     terms: list[ExpressionNode] = []
-    for member in usable:
+    for member in kept:
         oriented = member.expression if member.ic >= 0 else _op("neg", member.expression)
         normalized = _op("cs_zscore", oriented)
-        weight = round(abs(member.ic) / total, int(weight_decimals))
-        if weight <= 0.0:
-            continue
+        weight = abs(member.ic) / kept_total
         terms.append(_op("mul", _const(weight), normalized))
 
-    if len(terms) < max(2, int(min_members)):
-        return None
     composite = terms[0]
     for term in terms[1:]:
         composite = _op("add", composite, term)

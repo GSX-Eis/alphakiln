@@ -912,3 +912,133 @@ def test_estimate_pbo_i1_embargoed_zone_perturbation_invariance(
         assert result["available"] is True
         assert result["n_combos"] == 2
         assert result["value"] == pytest.approx(1.0, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("ics", "expected_weights"),
+    [
+        ([0.4, -0.4, 0.4, 0.00004], [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]),
+        ([0.4, -0.4, 0.4], [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]),
+        ([0.5, -0.3, 0.2, 0.00001], [0.5, 0.3, 0.2]),
+    ],
+    ids=["dropped_small_weight_equal_ties", "no_drop_repeating_thirds", "dropped_small_weight_5_3_2"],
+)
+def test_build_ensemble_expression_renormalizes_weights_and_matches_compiled_i5(
+    tmp_path: Path,
+    ics: list[float],
+    expected_weights: list[float],
+) -> None:
+    """NERE-3721 P1-8 (I5): post-filter weights sum to 1.0, preserve exact ties/ratios, and match compiled replay."""
+    import math
+    import sys
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from factor_mining.symbolic.compiler import compile_factor_file
+    from factor_mining.symbolic.ensemble import EnsembleMember, build_ensemble_expression
+    from factor_mining.symbolic.expression import (
+        deserialize_expression,
+        iter_constants,
+        serialize_expression,
+    )
+
+    feature_names = ["daily_close", "daily_open", "daily_high", "daily_low"]
+    members = [
+        EnsembleMember(
+            rank=idx + 1,
+            expression=_feat(feature_names[idx]),
+            ic=ic,
+            family=f"fam_{idx}",
+        )
+        for idx, ic in enumerate(ics)
+    ]
+    expr = build_ensemble_expression(members)
+    assert expr is not None
+
+    weights = list(iter_constants(expr))
+    assert len(weights) == len(expected_weights)
+    assert math.isclose(math.fsum(weights), 1.0, rel_tol=0.0, abs_tol=1e-12)
+    np.testing.assert_allclose(weights, expected_weights, rtol=0.0, atol=1e-12)
+    if expected_weights[0] == expected_weights[1] == expected_weights[2]:
+        assert weights[0] == weights[1] == weights[2]
+
+    # Serialization round-trip preserves exact float64 constants and sum == 1.0.
+    rt_expr = deserialize_expression(json.loads(json.dumps(serialize_expression(expr))))
+    rt_weights = list(iter_constants(rt_expr))
+    assert rt_weights == weights
+    assert math.isclose(math.fsum(rt_weights), 1.0, rel_tol=0.0, abs_tol=1e-12)
+
+    # I5 mining vs compiled replay parity on a deterministic multi-asset panel.
+    days = pd.bdate_range("2024-01-02", periods=6)
+    rng = np.random.default_rng(3721)
+    rows = []
+    for day in days:
+        for code in ("A", "B", "C", "D"):
+            close = float(rng.uniform(10.0, 50.0))
+            rows.append(
+                {
+                    "date": day,
+                    "code": code,
+                    "open": close * float(rng.uniform(0.95, 1.05)),
+                    "high": close * float(rng.uniform(1.01, 1.08)),
+                    "low": close * float(rng.uniform(0.92, 0.99)),
+                    "close": close,
+                    "factor": 1.0,
+                }
+            )
+    raw = pd.DataFrame(rows)
+    panel = raw.rename(
+        columns={
+            "open": "daily_open",
+            "high": "daily_high",
+            "low": "daily_low",
+            "close": "daily_close",
+        }
+    )
+    mined = evaluate_expression(expr, panel)
+    rt_mined = evaluate_expression(rt_expr, panel)
+    pd.testing.assert_series_equal(mined, rt_mined, atol=1e-12, rtol=0.0)
+
+    cfg = {
+        "search": {"enable_full_dsl": True},
+        "features": {"daily_price_fields": ["open", "high", "low", "close"]},
+    }
+    out_file = compile_factor_file(
+        SearchCandidate(expr, {}, {}, 0.1, expression_complexity(expr)),
+        cfg,
+        build_feature_space(cfg),
+        tmp_path / f"ens_{len(ics)}.py",
+    )
+    compiled_cls = FactorLoader.load_factor_class_from_file(str(out_file))[0]
+    try:
+        compiled_df = compiled_cls(
+            None, "ens_i5", str(days[0].date()), str(days[-1].date()), ["A", "B", "C", "D"], pit_enabled=False
+        ).calculate_factor(raw)
+    finally:
+        sys.modules.pop(FactorLoader._module_name_for_path(out_file), None)
+    mined_df = (
+        panel[["date", "code"]]
+        .assign(factor=mined)
+        .pivot(index="date", columns="code", values="factor")
+        .sort_index()
+    )
+    pd.testing.assert_frame_equal(compiled_df, mined_df, atol=1e-12, rtol=0.0)
+
+
+def test_build_ensemble_expression_preserves_original_rounded_member_set() -> None:
+    """NERE-3721 R1 P1-4: Stage-1 member screening keeps original float(sum(...)) denominator."""
+    import math
+    from factor_mining.symbolic.ensemble import EnsembleMember, build_ensemble_expression
+    from factor_mining.symbolic.expression import iter_constants
+
+    ics = [0.2, 0.199975, 0.1, 0.000025]
+    members = [
+        EnsembleMember(i, _feat(f"f{i}"), ic, f"g{i}")
+        for i, ic in enumerate(ics)
+    ]
+    old_total = float(sum(abs(ic) for ic in ics))
+    kept = sum(round(abs(ic) / old_total, 4) > 0 for ic in ics)
+    tree = build_ensemble_expression(members)
+    assert tree is not None
+    weights = list(iter_constants(tree))
+    assert len(weights) == kept
+    assert math.isclose(math.fsum(weights), 1.0, rel_tol=0.0, abs_tol=1e-12)
+    assert (build_ensemble_expression(members, min_members=4) is None) == (kept < 4)

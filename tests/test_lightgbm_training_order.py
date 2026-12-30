@@ -538,3 +538,148 @@ def test_global_sharpe_loss_float32_inputs_match_float64_and_scale() -> None:
         expected = loss(p64, y64, weights)
         for observed, reference in zip(actual, expected):
             np.testing.assert_allclose(observed, reference, rtol=1e-12, atol=0.0)
+
+
+def test_prepare_lgb_data_binning_drops_constant_cross_sections_and_preserves_prefix_i1() -> None:
+    """NERE-3721 P1-6 (I1): ranking binning drops constant-return dates, recomputes groups, and preserves prefix invariance."""
+    dates = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+    stocks = [f"S{i:02d}" for i in range(5)]
+    idx_2 = pd.MultiIndex.from_product([dates[:2], stocks], names=["date", "stock_code"])
+    X_2 = pd.DataFrame({"f0": np.arange(len(idx_2), dtype=float)}, index=idx_2)
+    y_2 = pd.Series([0.01] * 5 + [0.0, 1.0, 2.0, 3.0, 4.0], index=idx_2)
+
+    cfg = {"objective": "lambdarank", "label_type": "binning"}
+    X_clean, y_clean, groups = _prepare_lgb_data(X_2, y_2, cfg)
+
+    assert len(X_clean) == 5
+    assert len(y_clean) == 5
+    assert y_clean.notna().all()
+    assert groups is not None
+    assert groups.tolist() == [5]
+    assert int(groups.sum()) == len(X_clean) == len(y_clean)
+    assert X_clean.index.get_level_values("date").unique().tolist() == [dates[1]]
+
+    # All-constant panel yields empty features/labels and empty groups without NaNs.
+    y_all_const = pd.Series([0.01] * len(idx_2), index=idx_2)
+    X_empty, y_empty, g_empty = _prepare_lgb_data(X_2, y_all_const, cfg)
+    assert len(X_empty) == 0 and len(y_empty) == 0 and y_empty.notna().all()
+    assert g_empty is not None and g_empty.tolist() == []
+
+    # I1 prefix invariance: future dates (varying, extreme, or constant) never alter earlier rows or groups.
+    idx_3 = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+    X_3 = pd.DataFrame({"f0": np.arange(len(idx_3), dtype=float)}, index=idx_3)
+    for future_returns in ([10.0, 20.0, 30.0, 40.0, 50.0], [1e6, -1e6, 1e6, 0.0, 5e5], [0.01] * 5):
+        y_3 = pd.Series([0.01] * 5 + [0.0, 1.0, 2.0, 3.0, 4.0] + future_returns, index=idx_3)
+        X_full, y_full, g_full = _prepare_lgb_data(X_3, y_3, cfg)
+        prefix_mask = X_full.index.get_level_values("date") <= dates[1]
+        pd.testing.assert_frame_equal(X_full.loc[prefix_mask], X_clean)
+        pd.testing.assert_series_equal(y_full.loc[prefix_mask], y_clean)
+        assert g_full is not None and int(g_full[0]) == 5
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "all_constant_pipeline",
+        "constant_valid_fold_pipeline",
+        "constant_train_fold_pipeline",
+        "constant_valid_fold_adapter",
+        "partial_constant_pipeline",
+    ],
+)
+def test_lightgbm_ranking_binning_constant_folds_graceful_empty_and_partial_fit(case: str) -> None:
+    """NERE-3721 P1-6: emptied original train/valid folds return empty without re-splitting; partial constant days fit cleanly."""
+    import logging
+    from types import SimpleNamespace
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from factor_synthesis.pipeline.lightgbm_method import (
+        _run_lightgbm_with_qlib_adapter,
+        run_lightgbm_synthesis,
+    )
+
+    rng = np.random.default_rng(3721)
+    dates = pd.bdate_range("2025-01-06", periods=10)
+    stocks = [f"S{i:02d}" for i in range(5)]
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+    panel = pd.DataFrame(
+        {"f0": rng.normal(size=len(idx)), "f1": rng.normal(size=len(idx))},
+        index=idx,
+    )
+    train_dates = dates[:6]
+    exit_map = {dates[i]: dates[i + 1] for i in range(len(dates) - 1)}
+
+    base_cfg = {
+        "objective": "lambdarank",
+        "label_type": "binning",
+        "lgb_validation_fraction": 0.2,
+        "lgb_n_estimators": 8,
+        "lgb_early_stopping_rounds": 3,
+        "lgb_min_child_samples": 2,
+        "lgb_n_jobs": 1,
+        "lgb_random_state": 42,
+        "preprocess": {"f0": "rank_zscore", "f1": "rank_zscore"},
+        "standardize": True,
+    }
+    synth = SimpleNamespace(
+        logger=logging.getLogger("test_nere3721_p1_6"),
+        config={
+            "rolling_window": {"predict_window_days": 4, "min_train_samples": 10},
+            "factor_groups": {"all": {"factors": ["f0", "f1"]}},
+        },
+        _apply_feature_preprocessing=apply_feature_preprocessing,
+    )
+
+    if case == "constant_valid_fold_adapter":
+        train_idx = pd.MultiIndex.from_product([train_dates, stocks], names=["date", "stock_code"])
+        pred_idx = pd.MultiIndex.from_product([dates[6:], stocks], names=["date", "stock_code"])
+        X_tr = panel.loc[train_idx].copy()
+        # Simulate an all-NaN validation fold (last 2 dates) directly into DataConverter -> QlibLGBWrapper adapter.
+        y_tr = pd.Series(
+            np.concatenate([np.tile(np.arange(5, dtype=float), 4), np.full(10, np.nan)]),
+            index=train_idx,
+        )
+        cfg = {**base_cfg, "_label_exit_dates": exit_map}
+        preds, info, model = _run_lightgbm_with_qlib_adapter(
+            synth,
+            X_tr,
+            y_tr,
+            panel.loc[pred_idx],
+            str(train_dates[0].date()),
+            str(train_dates[-1].date()),
+            cfg,
+            synth.logger,
+        )
+        assert preds.empty and info == {} and model is None
+        return
+
+    raw_returns = np.tile(np.array([0.0, 0.01, 0.02, 0.03, 0.04]), len(dates))
+    labels = pd.Series(raw_returns, index=idx, name="fwd_ret")
+    if case == "all_constant_pipeline":
+        labels[:] = 0.01
+    elif case == "constant_valid_fold_pipeline":
+        # Outer purge leaves dates[0..4]; dates[4] is the sole validation day -> must not re-split onto dates[3].
+        labels.loc[dates[4]] = 0.01
+    elif case == "constant_train_fold_pipeline":
+        # Outer purge leaves dates[0..4]; inner purge leaves dates[0..2] as train -> emptying train returns empty.
+        labels.loc[dates[:3]] = 0.01
+    else:
+        # First training date is constant; remaining train + original valid fold stay non-empty.
+        labels.loc[dates[0]] = 0.01
+    labels = labels.loc[labels.index.get_level_values("date") < dates[-1]].copy()
+    labels.attrs["label_exit_dates"] = exit_map
+
+    preds, info = run_lightgbm_synthesis(
+        synth,
+        panel,
+        labels,
+        str(train_dates[0].date()),
+        str(train_dates[-1].date()),
+        base_cfg,
+    )
+    if case in {"all_constant_pipeline", "constant_valid_fold_pipeline", "constant_train_fold_pipeline"}:
+        assert preds.empty and info == {}
+    else:
+        assert not preds.empty and np.isfinite(preds.to_numpy(dtype=float)).all()
+        # Outer exit purge leaves 5 dates (25 rows); dropping the constant first day leaves 20 rows.
+        assert info.get("n_train_samples") == 20
+        assert info.get("best_iteration", 0) >= 1
