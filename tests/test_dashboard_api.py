@@ -1669,3 +1669,97 @@ def test_nere3098_cb1_legacy_split_turnover_stripped_and_window_guarded(tmp_path
     app_mod.adapter._clear_snapshot_cache()
     assert client.get("/api/factors/f/tearsheet").json()["available_neutralizations"] == ["raw", "industry", "market_cap"]
     assert client.get("/api/factors/f/tearsheet", params={"neutralization": "both"}).status_code == 404
+
+
+def test_nere3718_tearsheet_exclusion_dedup_and_weighted_quantiles(tmp_path: Path) -> None:
+    db = tmp_path / "nere3718.duckdb"
+    hid = "h_3718_" + "9" * 57
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        insert_run_row(
+            conn, identity_hash=hid, analysis_mode="time_series", has_split=False,
+            factor_id="f_3718", slot_id="slot_a",
+            exclusion_summary={"total_count": 999, "valid_count": 900, "excluded_count": 99, "missing_bar": 99},
+        )
+        insert_ic_rows(conn, [
+            {"identity_hash": hid, "row_index": 0, "analysis_mode": "time_series", "scope": "overall", "frequency": "5min", "horizon_bars": 1, "total_count": 100, "valid_count": 90, "excluded_count": 10, "exclusion_counts": {"factor_missing": 10}, "mean_spearman_ic": 0.12},
+            {"identity_hash": hid, "row_index": 1, "analysis_mode": "time_series", "scope": "multi_instrument_summary", "instrument_id": "__ALL__", "frequency": "5min", "horizon_bars": 1, "total_count": 100, "valid_count": 90, "excluded_count": 10, "exclusion_counts": {"factor_missing": 10}, "mean_spearman_ic": 0.12},
+        ])
+        insert_quantile_rows(conn, [
+            {"identity_hash": hid, "row_index": 0, "analysis_mode": "time_series", "instrument_id": "AAPL", "frequency": "5min", "horizon_bars": 1, "quantile": 1, "sample_count": 99, "mean_return_pct": 2.0, "positive_ratio": 1.0},
+            {"identity_hash": hid, "row_index": 1, "analysis_mode": "time_series", "instrument_id": "MSFT", "frequency": "5min", "horizon_bars": 1, "quantile": 1, "sample_count": 1, "mean_return_pct": -10.0, "positive_ratio": 0.0},
+            {"identity_hash": hid, "row_index": 2, "analysis_mode": "time_series", "instrument_id": "AAPL", "frequency": "5min", "horizon_bars": 1, "quantile": 5, "sample_count": 99, "mean_return_pct": 4.0, "positive_ratio": 1.0},
+            {"identity_hash": hid, "row_index": 3, "analysis_mode": "time_series", "instrument_id": "MSFT", "frequency": "5min", "horizon_bars": 1, "quantile": 5, "sample_count": 1, "mean_return_pct": 0.0, "positive_ratio": 0.0},
+        ])
+        conn.execute("UPDATE bar_evaluation_quantiles SET median_return_pct = 1.5 WHERE row_index = 0")
+        conn.execute("UPDATE bar_evaluation_quantiles SET median_return_pct = -10.0 WHERE row_index = 1")
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    ts_resp = client.get(f"/api/factors/{hid}/tearsheet", params={"split": "full", "horizon_bars": 1})
+    assert ts_resp.status_code == 200
+    ts = ts_resp.json()
+    json.dumps(ts, allow_nan=False)
+    ex = ts["exclusions"]
+    assert (ex["total_count"], ex["valid_count"], ex["excluded_count"]) == (100, 90, 10)
+    assert ex["breakdown"] == [{"reason": "factor_missing", "count": 10, "pct": pytest.approx(10.0)}]
+    assert ex["exclusion_scope"] == "5min / H=1 / overall"
+    q_rows = ts["quantiles"]["rows"]
+    assert q_rows[0]["quantile"] == 1 and q_rows[0]["sample_count"] == 100
+    assert q_rows[0]["mean_return_pct"] == pytest.approx(1.88) and q_rows[0]["positive_ratio"] == pytest.approx(0.99)
+    assert q_rows[0]["median_return_pct"] is None
+    assert q_rows[1]["quantile"] == 5 and q_rows[1]["mean_return_pct"] == pytest.approx(3.96) and q_rows[1]["median_return_pct"] is None
+    assert ts["quantiles"]["spread_top_minus_bottom"] == pytest.approx(3.96 - 1.88)
+    fs = client.get("/api/factor-space", params={"split": "full"}).json()
+    assert fs["factors"][0]["quick_quantiles"][0]["mean_return_pct"] == pytest.approx(1.88)
+    assert fs["factors"][0]["quick_quantiles"][1]["mean_return_pct"] == pytest.approx(3.96)
+
+
+def test_nere3718_r1_exclusion_scope_shows_all_counted_horizons(tmp_path: Path) -> None:
+    db = tmp_path / "review_excl_scope.duckdb"
+    hid = "a" * 64
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        insert_run_row(conn, identity_hash=hid, analysis_mode="time_series", has_split=False)
+        common = {"identity_hash": hid, "analysis_mode": "time_series"}
+        insert_ic_rows(conn, [
+            {**common, "row_index": 0, "horizon_bars": 1, "total_count": None, "valid_count": None, "excluded_count": None},
+            {**common, "row_index": 1, "horizon_bars": 5, "total_count": 50, "valid_count": 40, "excluded_count": 10},
+            {**common, "row_index": 2, "horizon_bars": 10, "scope": "per_instrument", "instrument_id": "A", "total_count": 60, "valid_count": 50, "excluded_count": 10},
+        ])
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    resp = client.get(f"/api/factors/{hid}/tearsheet", params={"horizon_bars": 1})
+    assert resp.status_code == 200
+    ex = resp.json()["exclusions"]
+    assert (ex["total_count"], ex["valid_count"], ex["excluded_count"]) == (110, 90, 20)
+    assert "all_horizons" in ex["exclusion_scope"]
+
+
+@pytest.mark.parametrize("summary_id", [None, "__ALL__"])
+def test_nere3718_r1_full_quantiles_choose_summary_per_bucket(tmp_path: Path, summary_id: str | None) -> None:
+    db = tmp_path / f"review_q_{summary_id or 'null'}.duckdb"
+    hid = "b" * 64
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        insert_run_row(conn, identity_hash=hid, analysis_mode="time_series", has_split=False)
+        common = {"identity_hash": hid, "analysis_mode": "time_series"}
+        insert_ic_rows(conn, [{**common, "row_index": 0, "mean_spearman_ic": 0.1}])
+        insert_quantile_rows(conn, [
+            {**common, "row_index": 0, "quantile": 1, "instrument_id": summary_id, "sample_count": 100, "mean_return_pct": 2.0},
+            {**common, "row_index": 1, "quantile": 1, "instrument_id": "A", "sample_count": 80, "mean_return_pct": -1.0},
+            {**common, "row_index": 2, "quantile": 5, "instrument_id": "A", "sample_count": 80, "mean_return_pct": 4.0},
+        ])
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    resp = client.get(f"/api/factors/{hid}/tearsheet", params={"horizon_bars": 1})
+    assert resp.status_code == 200
+    q = resp.json()["quantiles"]
+    assert [(r["quantile"], r["sample_count"], r["mean_return_pct"]) for r in q["rows"]] == [
+        (1, 100, 2.0), (5, 80, 4.0),
+    ]
+    assert q["spread_top_minus_bottom"] == pytest.approx(2.0)
+    fs = client.get("/api/factor-space", params={"split": "full"}).json()
+    assert [(r["quantile"], r["mean_return_pct"]) for r in fs["factors"][0]["quick_quantiles"]] == [
+        (1, 2.0), (5, 4.0),
+    ]
+    assert fs["factors"][0]["quick_quantile_spread"] == pytest.approx(2.0)
