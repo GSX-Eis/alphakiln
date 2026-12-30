@@ -1,7 +1,7 @@
 """Canonical schema definitions and fail-closed validators for ``cn_equity_bars``."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from itertools import count
@@ -169,7 +169,7 @@ def _record_verified_range(ranges: list[tuple[frozenset[str] | None, date | None
     ranges[:] = kept[-_MAX_VERIFIED_RANGES:]
 
 
-def assert_unique_join_keys(conn: duckdb.DuckDBPyConnection, table: str, *, instruments: Sequence[str] | None = None, start_date: date | None = None, end_date: date | None = None) -> None:
+def assert_unique_join_keys(conn: duckdb.DuckDBPyConnection, table: str, *, instruments: Iterable[str] | None = None, start_date: date | None = None, end_date: date | None = None) -> None:
     has_dates = start_date is not None and end_date is not None
     req_start, req_end = (_to_date(start_date), _to_date(end_date)) if has_dates else (None, None)
     req_ids = frozenset(instruments) if instruments is not None else None
@@ -189,8 +189,8 @@ def assert_unique_join_keys(conn: duckdb.DuckDBPyConnection, table: str, *, inst
                 if any(_range_covers(r, req_ids, req_start, req_end) for r in state.verified.get(rev_key, ())):
                     return
     require_native_table(conn, table, required_columns=('instrument_id', 'trade_date'))
-    clauses = [*(['instrument_id IN (SELECT unnest(?))'] if instruments is not None else []), *(['CAST(trade_date AS DATE) BETWEEN ? AND ?'] if has_dates else [])]
-    params: list[object] = [*([list(instruments)] if instruments is not None else []), *([req_start, req_end] if has_dates else [])]
+    clauses = [*(['instrument_id IN (SELECT unnest(?))'] if req_ids is not None else []), *(['CAST(trade_date AS DATE) BETWEEN ? AND ?'] if has_dates else [])]
+    params: list[object] = [*([list(req_ids)] if req_ids is not None else []), *([req_start, req_end] if has_dates else [])]
     where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ''
     bad = conn.execute(f'SELECT instrument_id, CAST(trade_date AS DATE) AS td, count(*) FROM main.{identifier(table)}{where_clause} GROUP BY 1, 2 HAVING instrument_id IS NULL OR td IS NULL OR count(*) > 1 LIMIT 1', params).fetchone()
     if bad is not None:
@@ -262,13 +262,14 @@ def table_date_coverage(conn: duckdb.DuckDBPyConnection, table: str, *, date_col
     return _to_date(lo), _to_date(hi)
 
 
-def probe_boolean_field_status(conn: duckdb.DuckDBPyConnection, table: str, field: str, trade_date: date, instruments: Sequence[str]) -> dict[str, str]:
+def probe_boolean_field_status(conn: duckdb.DuckDBPyConnection, table: str, field: str, trade_date: date, instruments: Iterable[str]) -> dict[str, str]:
     require_native_table(conn, table, required_columns=('instrument_id', 'trade_date', field), field=field)
     lo, hi = table_date_coverage(conn, table, field=field)
     if trade_date < lo or trade_date > hi:
         raise MissingNativeFieldError(field, table=table, reason=f'out_of_coverage:{trade_date}_not_in_{lo}..{hi}')
-    if not instruments:
+    inst_list = list(instruments)
+    if not inst_list:
         return {}
-    assert_unique_join_keys(conn, table, instruments=instruments, start_date=trade_date, end_date=trade_date)
-    by_id = dict(conn.execute(f'SELECT instrument_id, CAST({identifier(field)} AS BOOLEAN) FROM main.{identifier(table)} WHERE CAST(trade_date AS DATE)=? AND instrument_id IN (SELECT unnest(?))', [trade_date, list(instruments)]).fetchall())
-    return {i: ('missing_row' if i not in by_id else ('null' if by_id[i] is None else ('true' if by_id[i] else 'false'))) for i in instruments}
+    assert_unique_join_keys(conn, table, instruments=inst_list, start_date=trade_date, end_date=trade_date)
+    by_id = dict(conn.execute(f'SELECT instrument_id, CAST({identifier(field)} AS BOOLEAN) FROM main.{identifier(table)} WHERE CAST(trade_date AS DATE)=? AND instrument_id IN (SELECT unnest(?))', [trade_date, inst_list]).fetchall())
+    return {i: ('missing_row' if i not in by_id else ('null' if by_id[i] is None else ('true' if by_id[i] else 'false'))) for i in inst_list}
