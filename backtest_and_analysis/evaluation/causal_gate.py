@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import copy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import math
 from pathlib import Path
 import time
@@ -12,6 +12,12 @@ from typing import Any, Mapping
 import numpy as np
 import pandas as pd
 
+from backtest_and_analysis.evaluation.batch_causal_gate import (
+    BatchCausalGateResult,
+    BatchSharedCausalGateContext,
+    batch_verify_factor_causality,
+    get_active_batch_causal_gate_context,
+)
 from backtest_and_analysis.evaluation.causal_gate_cache import (
     build_causal_gate_cache_key,
     extract_rebalance_pool_spec,
@@ -32,6 +38,14 @@ from utils.factor_base import FactorBase
 from utils.factor_core import bar_bridge, execution, intraday_streaming, slot_execution_mode, slot_fast_path, slot_replay
 from utils.pit import ADJUSTABLE_PRICE_FIELDS
 from utils.session_calendar import pin_overrides_cache
+from utils.slots.batch_bar_context import _SafeFrozenFrame, _normalize_as_of_key
+from utils.slots.frame_helpers import _clone_slot_attrs
+
+_TRACKED_PROBES: frozenset[str] = frozenset({
+    "future_factor_probe",
+    "dynamic_pool_out_of_pool_isolation",
+    "dynamic_pool_union_truncation",
+})
 
 CAUSAL_GATE_SCHEMA_VERSION = "causal_fast_path_gate.v2"
 _SEMANTIC_GATE_FIELDS: tuple[str, ...] = (
@@ -127,6 +141,7 @@ class CausalGateResult:
     effective_truncation_comparisons: tuple[dict[str, Any], ...] = ()
     effective_pit_comparisons: tuple[dict[str, Any], ...] = ()
     adjustment_policy: str | None = None
+    probe_comparisons: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -136,6 +151,7 @@ class CausalGateResult:
         for name in ("mismatched_samples", "effective_cache_paths", "effective_truncation_comparisons",
                      "effective_pit_comparisons"):
             payload[name] = list(payload[name])
+        payload["probe_comparisons"] = copy.deepcopy(self.probe_comparisons)
         return payload
 
     def semantic_summary(self) -> dict[str, Any]:
@@ -567,6 +583,8 @@ def _eval_bar_grid_factor_frame(
     mode = getattr(factor, "dynamic_pool_mode", "factor")
     mask_input = mode != "factor"
     calc_in = bar_bridge.mask_bar_grid_out_of_pool(win_in, pool_mask) if mask_input else win_in
+    if mask_input and get_active_batch_causal_gate_context() is not None and calc_in.columns.is_unique:
+        calc_in = _SafeFrozenFrame.from_dataframe(calc_in).checkout()
     expected = win_in[_BAR_KEYS].reset_index(drop=True)
     expected.attrs = {}
     if mask_input and not pool_mask.any():
@@ -979,12 +997,19 @@ def _run_dynamic_pool_isolation_probe(
             del sub_grid
         future_full = future_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
         future_iso = future_keys.merge(local_iso_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+        iso_counts: dict[str, int] = {}
         passed, diff, nan_cnt, samples = _compare_long_values(
             future_full, future_iso, keys=_BAR_KEYS,
             cutoff_label=_format_ts(pd.Timestamp(iso_sess)),
             check_type="dynamic_pool_out_of_pool_isolation", rtol=rtol, atol=atol,
+            counts=iso_counts,
         )
         if passed:
+            _record_probe_outcome(
+                state, "dynamic_pool_out_of_pool_isolation",
+                passed=True, diff=diff, nan_cnt=nan_cnt,
+                valid_finite_count=int(sum(iso_counts.values())), reason="out_of_pool_section_contamination",
+            )
             state["diff"] = _merge_max_diff(state["diff"], diff)
             state["nan"] += nan_cnt
             return
@@ -1018,6 +1043,11 @@ def _run_dynamic_pool_isolation_probe(
                     )
                     del cf_full_df, cf_iso_df, aug_grid
                     return
+        _record_probe_outcome(
+            state, "dynamic_pool_out_of_pool_isolation",
+            passed=False, diff=diff, nan_cnt=nan_cnt,
+            valid_finite_count=int(sum(iso_counts.values())), reason="out_of_pool_section_contamination",
+        )
         state["diff"] = _merge_max_diff(state["diff"], diff)
         state["nan"] += nan_cnt
         if state["reason"] is None:
@@ -2544,6 +2574,20 @@ def _run_panel_bfill_min_rows_fallback(
     return False, False, None, 0, [], "bfill_nan_probe_unverifiable:min_required_rows"
 
 
+def _read_gate_slot_bars(
+    factor: Any, *, execution: bool = False, expected: Any = None, as_of: Any = None, adjust_signal: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    gate_ctx = get_active_batch_causal_gate_context()
+    if gate_ctx is not None:
+        return gate_ctx.read_or_load(
+            factor, loader=bar_bridge._read_slot_bars_uncached, execution=execution,
+            expected=expected, as_of=as_of, adjust_signal=adjust_signal,
+        )
+    return bar_bridge._read_slot_bars(
+        factor, execution=execution, expected=expected, as_of=as_of, adjust_signal=adjust_signal,
+    )
+
+
 def _prepare_slot_prefetch(
     factor: Any,
     full_clock: pd.DataFrame,
@@ -2560,9 +2604,14 @@ def _prepare_slot_prefetch(
     adj_bars = adj_grid = None
     single_anchor_reader = None
     captured_uncached: list[tuple[pd.DataFrame, pd.DataFrame, dict]] = []
+    gate_ctx = get_active_batch_causal_gate_context()
 
     def _capturing_read(f: Any, **kw: Any):
-        res = bar_bridge._read_slot_bars_uncached(f, **kw)
+        res = (
+            _read_gate_slot_bars(f, **kw)
+            if gate_ctx is not None
+            else bar_bridge._read_slot_bars_uncached(f, **kw)
+        )
         if not kw.get("execution", False):
             captured_uncached.append(res)
         return res
@@ -2586,6 +2635,9 @@ def _prepare_slot_prefetch(
                 pristine_full_grid = bar_bridge.mask_bar_grid_out_of_pool(
                     cached_grid.copy(deep=True), bar_bridge._pool_mask(factor, cached_grid),
                 )
+            elif gate_ctx is not None:
+                pristine_full_grid = cached_grid.copy(deep=False)
+                pristine_full_grid.attrs = _clone_slot_attrs(dict(cached_grid.attrs))
             else:
                 pristine_full_grid = cached_grid.copy(deep=True)
         elif (
@@ -3340,19 +3392,46 @@ def _comparison_rows(cutoffs: list[str], counts: dict[str, int | str]) -> tuple[
     return tuple(rows)
 
 
+def _record_probe_outcome(
+    state: dict[str, Any], check_type: str, *, passed: bool, diff: float | None, nan_cnt: int, valid_finite_count: int, reason: str,
+) -> None:
+    if check_type not in _TRACKED_PROBES:
+        return
+    entry = state.setdefault("probes", {}).setdefault(check_type, {
+        "passed": True, "comparisons": 0, "valid_finite_count": 0,
+        "nan_mismatch_count": 0, "max_abs_diff": None, "failure_reason": None,
+    })
+    entry["comparisons"] += 1
+    entry["valid_finite_count"] += int(valid_finite_count)
+    entry["nan_mismatch_count"] += int(nan_cnt)
+    entry["max_abs_diff"] = _merge_max_diff(entry["max_abs_diff"], diff)
+    if not passed:
+        entry["passed"] = False
+        entry["failure_reason"] = entry["failure_reason"] or reason
+
+
 def _record_compare(
     state: dict[str, Any], full_df: pd.DataFrame, trunc_df: pd.DataFrame, *,
     keys: list[str] | None, cutoff: pd.Timestamp, check_type: str, reason: str, rtol: float, atol: float,
     interior_pit: bool = False,
 ) -> None:
-    kw = {"cutoff_label": _format_ts(cutoff), "check_type": check_type, "rtol": rtol, "atol": atol}
+    kw: dict[str, Any] = {"cutoff_label": _format_ts(cutoff), "check_type": check_type, "rtol": rtol, "atol": atol}
+    probe_counts: dict[str, int] | None = None
     if check_type == "random_time_truncation" or interior_pit:
         counts = state["pit" if interior_pit else "truncation"]
         counts[kw["cutoff_label"]] = 0
         kw["counts"] = counts
+    elif check_type in _TRACKED_PROBES:
+        probe_counts = {}
+        kw["counts"] = probe_counts
     passed, diff, nan_cnt, samples = (
         _compare_wide_panels(full_df, trunc_df, **kw) if keys is None else _compare_long_values(full_df, trunc_df, keys=keys, **kw)
     )
+    if probe_counts is not None:
+        _record_probe_outcome(
+            state, check_type, passed=passed, diff=diff, nan_cnt=nan_cnt,
+            valid_finite_count=int(sum(probe_counts.values())), reason=reason,
+        )
     state["diff"] = _merge_max_diff(state["diff"], diff)
     state["nan"] += nan_cnt
     if not passed:
@@ -3654,6 +3733,7 @@ def _load_dynamic_bar_grid_inputs(
     factor: Any, *, pit_enabled: bool, pit_factor_col: str, price_adjusted_attr: str,
 ) -> tuple[dict[str, Any] | None, tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None] | None]:
     custom_fetch = type(factor)._fetch_market_bars is not FactorBase._fetch_market_bars
+    bar_cache_key: str | None = None
     if custom_fetch:
         raw = factor._fetch_market_bars()
         bars_pre = getattr(factor, "market_bars", None)
@@ -3661,7 +3741,9 @@ def _load_dynamic_bar_grid_inputs(
             return None, (False, ["unverifiable_custom_fetch_market_bars"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None)
         bars, calendars = (bars_pre.copy() if bars_pre is not None else None), getattr(factor, "market_calendars", None)
     else:
-        bars, raw, calendars = bar_bridge._read_slot_bars(factor, execution=False, adjust_signal=False)
+        gate_ctx = get_active_batch_causal_gate_context()
+        bars, raw, calendars = _read_gate_slot_bars(factor, execution=False, adjust_signal=False)
+        bar_cache_key = gate_ctx.last_bar_cache_key if gate_ctx is not None else None
         if getattr(bars, "attrs", {}).get(price_adjusted_attr) or getattr(raw, "attrs", {}).get(price_adjusted_attr):
             return None, (False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None)
     if raw is None or raw.empty:
@@ -3699,6 +3781,7 @@ def _load_dynamic_bar_grid_inputs(
         "cutoffs": cutoffs,
         "interior": cutoffs[:-1],
         "terminal_cutoff": terminal_cutoff,
+        "bar_cache_key": bar_cache_key,
     }, None
 
 
@@ -3726,14 +3809,19 @@ def _run_dynamic_bar_truncation_checks(
     cutoffs = bar_ctx["cutoffs"]
     max_cutoff = bar_ctx["terminal_cutoff"] if use_slot_clock else None
 
-    fixed_full_in = (
-        _prepare_bar_window_input(
-            factor, bars, raw_work.copy(), calendars, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=max_cutoff,
-        )
-        if pit_enabled
-        else None
-    )
-    fixed_full_bars = getattr(factor, "market_bars", None) if pit_enabled else None
+    gate_ctx, bar_cache_key = get_active_batch_causal_gate_context(), bar_ctx.get("bar_cache_key")
+    if pit_enabled and gate_ctx is not None and bar_cache_key is not None:
+        baseline_key = f"{bar_cache_key}|pit_baseline_v1|{pit_factor_col}|{_normalize_as_of_key(max_cutoff)}"
+        def _build_pit_baseline() -> tuple[pd.DataFrame | None, pd.DataFrame]:
+            adj_in = _prepare_bar_window_input(factor, bars, raw_work.copy(), calendars, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=max_cutoff)
+            return getattr(factor, "market_bars", None), adj_in
+        fixed_full_bars, fixed_full_in = gate_ctx.get_or_build_baseline(baseline_key, _build_pit_baseline)
+        _bind_bar_context(factor, fixed_full_bars, fixed_full_in, calendars)
+    elif pit_enabled:
+        fixed_full_in = _prepare_bar_window_input(factor, bars, raw_work.copy(), calendars, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=max_cutoff)
+        fixed_full_bars = getattr(factor, "market_bars", None)
+    else:
+        fixed_full_in, fixed_full_bars = None, None
     fixed_times = (
         (_map_bar_available_at(fixed_full_in, key_avail) if use_slot_clock and key_avail is not None else pd.to_datetime(fixed_full_in["timestamp_utc"]))
         if pit_enabled
@@ -3765,12 +3853,25 @@ def _run_dynamic_bar_truncation_checks(
     if pit_enabled:
         assert fixed_full_in is not None
         _bind_bar_context(factor, fixed_full_bars, fixed_full_in, calendars)
+        if gate_ctx is not None:
+            full_eval_in = fixed_full_in.copy(deep=False)
+            full_eval_in.attrs = _clone_slot_attrs(dict(fixed_full_in.attrs))
+        else:
+            full_eval_in = fixed_full_in.copy()
         if _is_dynamic_pool_active(factor) and getattr(factor, "dynamic_pool_mode", "factor") == "factor":
             full_df, bar_ctx["full_union_df"] = _eval_bar_grid_factor_frame(
-                factor, fixed_full_in.copy(), bar_factor_frame=bar_factor_frame, return_unfiltered=True,
+                factor, full_eval_in, bar_factor_frame=bar_factor_frame, return_unfiltered=True,
             )
         else:
-            full_df = _eval_bar_grid_factor_frame(factor, fixed_full_in.copy(), bar_factor_frame=bar_factor_frame)
+            full_df = _eval_bar_grid_factor_frame(factor, full_eval_in, bar_factor_frame=bar_factor_frame)
+    elif gate_ctx is not None:
+        raw_ro = raw_work.copy(deep=False)
+        ro_attrs = _clone_slot_attrs(dict(raw_work.attrs))
+        if bars is not None:
+            ro_attrs.update({k: _clone_slot_attrs({k: bars.attrs[k]})[k] for k in _RAW_COVERAGE_KEYS if k in bars.attrs})
+        raw_ro.attrs = ro_attrs
+        _bind_bar_context(factor, bars, raw_ro, calendars)
+        full_df = _eval_bar_grid_factor_frame(factor, raw_ro, bar_factor_frame=bar_factor_frame)
     else:
         full_df = eval_bar_win(raw_work.copy(), None)
 
@@ -4444,7 +4545,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                 seen_sessions.update(c_sessions)
                 continue
         cc = chunk_clock[_AVAILABLE].max()
-        c_bars, c_raw, c_cals = bar_bridge._read_slot_bars(factor, execution=False, expected=chunk_clock, as_of=cc, adjust_signal=False)
+        c_bars, c_raw, c_cals = _read_gate_slot_bars(factor, execution=False, expected=chunk_clock, as_of=cc, adjust_signal=False)
         if getattr(c_bars, "attrs", {}).get(price_adjusted_attr) or getattr(c_raw, "attrs", {}).get(price_adjusted_attr):
             return False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
         c_in = _prepare_bar_window_input(factor, c_bars, c_raw, c_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc)
@@ -4630,7 +4731,7 @@ def _verify_two_stage_intraday_bar_factor(factor: Any, *, state: dict[str, Any],
                 if s_clk.empty:
                     probed_s.add(s); pit_skip_reasons.add("no_observed_rows"); continue
                 s_cc = s_clk[_AVAILABLE].max()
-                sb, sr, sc = bar_bridge._read_slot_bars(factor, execution=False, expected=s_clk, as_of=s_cc, adjust_signal=False)
+                sb, sr, sc = _read_gate_slot_bars(factor, execution=False, expected=s_clk, as_of=s_cc, adjust_signal=False)
                 si = _prepare_bar_window_input(factor, sb, sr, sc, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=s_cc)
                 s_red_bf = _run_s1(si, True)
                 bf_cols = [c for c in s_red_bf.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
@@ -6497,7 +6598,7 @@ def verify_factor_causality(
             on_failure=on_failure, chunk_size=chunk_size, has_pit_fallback=has_pit_fallback, has_rev=has_rev, rev_reason=rev_reason,
         )
 
-    state = {"diff": None, "nan": 0, "reason": None, "samples": [], "truncation": {}, "pit": {}}
+    state = {"diff": None, "nan": 0, "reason": None, "samples": [], "truncation": {}, "pit": {}, "probes": {}}
     prepared_chunk_state: dict[str, Any] = {"present": False, "sizes": set()}
     cached_hit: CausalGateResult | None = None
     post_key: str | None = None
@@ -6600,6 +6701,7 @@ def verify_factor_causality(
             **_cache_evidence(factor, resolved_cache_dir, use_cache, enabled=gate_cache_key is not None),
             effective_truncation_comparisons=_comparison_rows(trunc_strs, state["truncation"]),
             effective_pit_comparisons=_comparison_rows(pit_strs, state["pit"]),
+            probe_comparisons=copy.deepcopy(state["probes"]),
             truncation_cutoffs=tuple(trunc_strs),
             pit_sample_cutoffs=tuple(pit_strs),
             max_abs_diff=max_diff,

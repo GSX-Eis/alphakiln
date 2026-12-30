@@ -5348,3 +5348,81 @@ def test_nere3647_cb5_two_stage_pit_cross_chunk_priority_boundaries(
                 assert gate.fast_path_allowed is False
                 assert gate.failure_reason == "lookahead_price_scale_invariant_contract_mismatch"
 
+
+def test_nere3705_s1_4_range_aware_unique_join_keys_cache(tmp_path: Path) -> None:
+    """NERE-3705 S1-4: range-aware assert_unique_join_keys cache hits on strict subsets and blocks expanded/added/mutated duplicates."""
+    from slots.cn_equity_bars.native_schema import assert_unique_join_keys
+    from utils.data_revision import advance_revision
+
+    db_path = tmp_path / "join_key_cache.duckdb"
+    d1, d2, d4, d5, d6, d10 = (
+        date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 8),
+        date(2026, 1, 9), date(2026, 1, 12), date(2026, 1, 16),
+    )
+    with duckdb.connect(str(db_path)) as rw:
+        rw.execute("CREATE TABLE main.equity_adjustment_factors_1d (instrument_id VARCHAR, trade_date DATE, factor DOUBLE)")
+        rows = [
+            ("A", d1, 1.0), ("A", d2, 1.0), ("A", d4, 1.0), ("A", d5, 1.0),
+            ("B", d1, 1.0), ("B", d2, 1.0), ("B", d4, 1.0), ("B", d5, 1.0),
+            # Duplicate in unverified date window [d6..d10]
+            ("A", d6, 1.0), ("A", d6, 1.0), ("B", d10, 1.0),
+            # Duplicate in unverified instrument C inside [d1..d5]
+            ("C", d2, 1.0), ("C", d2, 1.0),
+        ]
+        rw.executemany("INSERT INTO main.equity_adjustment_factors_1d VALUES (?, ?, ?)", rows)
+        advance_revision(rw)
+
+    class _CountingConn:
+        def __init__(self, inner: duckdb.DuckDBPyConnection) -> None:
+            self._inner = inner
+            self.sql_count = 0
+
+        def execute(self, *args, **kwargs):
+            self.sql_count += 1
+            return self._inner.execute(*args, **kwargs)
+
+    with duckdb.connect(str(db_path), read_only=True) as ro:
+        proxy = _CountingConn(ro)
+        # 1. Cold validate [d1..d5] for [A, B] -> SQL runs and populates cache.
+        assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B"], start_date=d1, end_date=d5)
+        after_first = proxy.sql_count
+        assert after_first > 0
+
+        # 2. Strict subset [d2..d4] for [A] -> cache HIT, zero SQL executed.
+        assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A"], start_date=d2, end_date=d4)
+        assert proxy.sql_count == after_first
+
+        # 3. Expanding window to [d1..d10] must miss and raise NATIVE_JOIN_KEY_DUPLICATE.
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B"], start_date=d1, end_date=d10)
+        assert proxy.sql_count > after_first
+
+        # 4. Adding unverified instrument C must miss and raise NATIVE_JOIN_KEY_DUPLICATE.
+        before_c = proxy.sql_count
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B", "C"], start_date=d1, end_date=d5)
+        assert proxy.sql_count > before_c
+
+        # 5. Unbounded instruments=None or dates=None must miss and raise NATIVE_JOIN_KEY_DUPLICATE.
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=None, start_date=d1, end_date=d5)
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            assert_unique_join_keys(proxy, "equity_adjustment_factors_1d", instruments=["A", "B"], start_date=None, end_date=None)
+
+    # 6. Mutating DB file + advancing revision invalidates cache on reopened read-only connection.
+    with duckdb.connect(str(db_path)) as rw:
+        rw.execute("INSERT INTO main.equity_adjustment_factors_1d VALUES ('A', ?, 1.0)", [d2])
+        advance_revision(rw)
+    with duckdb.connect(str(db_path), read_only=True) as ro2:
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            assert_unique_join_keys(ro2, "equity_adjustment_factors_1d", instruments=["A", "B"], start_date=d1, end_date=d5)
+
+    # 7. Read-write connection must fail closed (never skip SQL after mutation).
+    with duckdb.connect(":memory:") as mem:
+        mem.execute("CREATE TABLE main.equity_adjustment_factors_1d (instrument_id VARCHAR, trade_date DATE, factor DOUBLE)")
+        mem.executemany("INSERT INTO main.equity_adjustment_factors_1d VALUES (?, ?, ?)", [("A", d1, 1.0), ("A", d2, 1.0)])
+        assert_unique_join_keys(mem, "equity_adjustment_factors_1d", instruments=["A"], start_date=d1, end_date=d2)
+        mem.execute("INSERT INTO main.equity_adjustment_factors_1d VALUES ('A', ?, 1.0)", [d2])
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            assert_unique_join_keys(mem, "equity_adjustment_factors_1d", instruments=["A"], start_date=d1, end_date=d2)
+

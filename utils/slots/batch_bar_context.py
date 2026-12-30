@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
+import copy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 from numbers import Integral
 import struct
@@ -73,40 +75,103 @@ def get_active_batch_shared_bar_context() -> BatchSharedBarContext | None:
     return scope.ctx if scope is not None else None
 
 
-def _freeze_column(series: pd.Series) -> Any:
-    """Copy a column into private storage and freeze all underlying NumPy buffers."""
+_EXACT_IMMUTABLE_TYPES: frozenset[type] = frozenset({
+    type(None), str, bytes, int, float, bool, complex, Decimal,
+    date, datetime, timedelta, pd.Timestamp, pd.Timedelta, type(pd.NaT), type(pd.NA),
+})
+
+
+def _is_immutable_val(v: Any) -> bool:
+    t = type(v)
+    if t in _EXACT_IMMUTABLE_TYPES or isinstance(v, np.generic):
+        return True
+    return t in (tuple, frozenset) and all(_is_immutable_val(x) for x in v)
+
+
+def _has_mutable_objects(arr: np.ndarray) -> bool:
+    if arr.dtype != object or arr.size == 0:
+        return False
+    if {type(v) for v in arr.flat} <= _EXACT_IMMUTABLE_TYPES:
+        return False
+    return any(not _is_immutable_val(v) for v in arr.flat)
+
+
+def _freeze_buffer(buf: Any) -> None:
+    if isinstance(buf, np.ndarray):
+        buf.setflags(write=False)
+    else:
+        for attr in ("_ndarray", "_data", "_mask", "_codes"):
+            if isinstance(inner := getattr(buf, attr, None), np.ndarray):
+                inner.setflags(write=False)
+
+
+def _freeze_column(series: pd.Series) -> tuple[Any, bool]:
+    """Copy a column into private read-only storage; flag mutable object containers."""
     if not isinstance(series.dtype, pd.api.extensions.ExtensionDtype):
         raw = series.to_numpy(copy=True)
+        has_mut = _has_mutable_objects(raw)
+        if has_mut:
+            raw = copy.deepcopy(raw)
         raw.setflags(write=False)
-        return raw
+        return raw, has_mut
     arr = series.array.copy()
-    for attr in ("_ndarray", "_data", "_mask", "_codes"):
-        if isinstance(buf := getattr(arr, attr, None), np.ndarray):
-            buf.setflags(write=False)
-    return arr
+    inner = getattr(arr, "_ndarray", None)
+    has_mut = isinstance(inner, np.ndarray) and inner.dtype == object and _has_mutable_objects(inner)
+    if has_mut:
+        arr = copy.deepcopy(arr)
+    _freeze_buffer(arr)
+    return arr, has_mut
 
 
 @dataclass(frozen=True)
-class _FrozenFrame:
-    """Immutable column backing arrays + isolated attrs for shallow-shell checkout."""
+class _SafeFrozenFrame:
+    """Immutable column backing arrays + mutable-object isolation + isolated attrs."""
 
-    columns: tuple[tuple[str, Any], ...]
+    columns: tuple[tuple[str, Any, bool], ...]
     index: pd.Index
+    index_has_mutable: bool
     attrs: dict[str, Any]
 
     @classmethod
-    def from_dataframe(cls, frame: pd.DataFrame) -> _FrozenFrame:
-        cols = tuple((col, _freeze_column(frame.iloc[:, idx])) for idx, col in enumerate(frame.columns))
+    def from_dataframe(cls, frame: pd.DataFrame) -> _SafeFrozenFrame:
+        cols = tuple((col, *_freeze_column(frame.iloc[:, i])) for i, col in enumerate(frame.columns))
         idx = frame.index.copy()
-        if isinstance(idx_values := getattr(idx, "_values", None), np.ndarray):
-            idx_values.setflags(write=False)
-        return cls(columns=cols, index=idx, attrs=_clone_slot_attrs(dict(frame.attrs)))
+        idx_vals = getattr(idx, "_values", None)
+        idx_mut = isinstance(idx_vals, np.ndarray) and idx_vals.dtype == object and _has_mutable_objects(idx_vals)
+        if idx_mut:
+            idx = copy.deepcopy(idx)
+            idx_vals = getattr(idx, "_values", None)
+        if isinstance(idx_vals, np.ndarray):
+            idx_vals.setflags(write=False)
+        return cls(columns=cols, index=idx, index_has_mutable=idx_mut, attrs=_clone_slot_attrs(dict(frame.attrs)))
+
+    def _build_shell(self, start: int | None = None, stop: int | None = None, *, attrs: Mapping[str, Any] | None = None) -> pd.DataFrame:
+        idx = self.index[start:stop] if start is not None else self.index.copy(deep=False)
+        if self.index_has_mutable:
+            idx = copy.deepcopy(idx)
+        if isinstance(idx_vals := getattr(idx, "_values", None), np.ndarray):
+            idx_vals.setflags(write=False)
+        col_map: dict[str, Any] = {}
+        for name, data, has_mut in self.columns:
+            part = data[start:stop] if start is not None else data
+            if has_mut:
+                part = copy.deepcopy(part)
+            if has_mut or start is not None:
+                _freeze_buffer(part)
+            col_map[name] = part
+        shell = pd.DataFrame(col_map, index=idx, copy=False) if col_map else pd.DataFrame(index=idx)
+        src = self.attrs if attrs is None else attrs
+        shell.attrs = _clone_slot_attrs(dict(src)) if src else {}
+        return shell
 
     def checkout(self) -> pd.DataFrame:
-        idx = self.index.copy(deep=False)
-        shell = pd.DataFrame(dict(self.columns), index=idx, copy=False) if self.columns else pd.DataFrame(index=idx)
-        shell.attrs = _clone_slot_attrs(self.attrs)
-        return shell
+        return self._build_shell()
+
+    def slice_checkout(self, start: int, stop: int, *, attrs: Mapping[str, Any] | None = None) -> pd.DataFrame:
+        return self._build_shell(start, stop, attrs=attrs)
+
+
+_FrozenFrame = _SafeFrozenFrame
 
 
 @dataclass(frozen=True)
@@ -343,13 +408,17 @@ class BatchSharedBarContext:
         if not bars.columns.is_unique or not grid.columns.is_unique:
             self._bypasses += 1
             return bars, grid, calendars
-        self._misses += 1
         grid_digest = _frame_digest_no_attrs(grid) if self._capture_grid_digest else None
-        frozen = _FrozenBarEntry(
-            bars=_FrozenFrame.from_dataframe(bars), grid=_FrozenFrame.from_dataframe(grid),
-            calendars=dict(calendars), pinned_refs=pinned_refs,
-            grid_digest_no_attrs=grid_digest,
-        )
+        try:
+            frozen = _FrozenBarEntry(
+                bars=_SafeFrozenFrame.from_dataframe(bars), grid=_SafeFrozenFrame.from_dataframe(grid),
+                calendars=dict(calendars), pinned_refs=pinned_refs,
+                grid_digest_no_attrs=grid_digest,
+            )
+        except (TypeError, ValueError):
+            self._bypasses += 1
+            return bars, grid, calendars
+        self._misses += 1
         self._cache[cache_key] = frozen
         self._cache.move_to_end(cache_key)
         while len(self._cache) > self._max_entries:

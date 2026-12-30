@@ -2338,3 +2338,166 @@ def test_daily_gate_accepts_instance_slot_execution_bindings(binding_kind: str) 
     factor.slot_execution_mode = "pit_replay"
     assert factor._slot_execution_bindings()[0] is FactorBase
     assert _run_causal_gate_for_factor(factor, {}) is None
+
+
+# ---------------------------------------------------------------------------
+# NERE-3705: _SafeFrozenFrame, chunk-level O(1) Stage-1 freeze (S1-3), I7 5min (S1-5)
+# ---------------------------------------------------------------------------
+def test_nere3705_s1_1_safe_frozen_frame_isolation() -> None:
+    """NERE-3705 S1-1: _SafeFrozenFrame enforces writeable=False, immutable whitelist, and mutable-object/attrs isolation."""
+    from datetime import date, datetime, timezone
+    from decimal import Decimal
+    from utils.factor_core.batch_shared_bar_context import _SafeFrozenFrame
+
+    df = pd.DataFrame({
+        "close": np.array([10.0, 20.0, 30.0], dtype=np.float64),
+        "immut": pd.Series(["a", None, ("k", Decimal("1.5"), date(2026, 1, 5), datetime(2026, 1, 5, tzinfo=timezone.utc))], dtype=object),
+        "mut_list": pd.Series([[1, 2], [3, 4], [5, 6]], dtype=object),
+        "mut_nested": pd.Series([({"x": [1]},), ({"x": [2]},), ({"x": [3]},)], dtype=object),
+    })
+    df.attrs = {"nested": {"items": [1, 2]}, "tag": "orig"}
+
+    frozen = _SafeFrozenFrame.from_dataframe(df)
+    assert dict((name, mut) for name, _, mut in frozen.columns)["immut"] is False
+    assert dict((name, mut) for name, _, mut in frozen.columns)["mut_list"] is True
+    assert dict((name, mut) for name, _, mut in frozen.columns)["mut_nested"] is True
+
+    # Mutating original frame after freeze does not affect checkouts.
+    df["mut_list"].iloc[0].append(99)
+    df.attrs["nested"]["items"].append(99)
+
+    c1 = frozen.checkout()
+    with pytest.raises(ValueError, match="read-only"):
+        c1["close"].to_numpy()[0] = 999.0
+    with pytest.raises(ValueError, match="read-only"):
+        c1["mut_list"].to_numpy()[0] = ["poison"]
+    c1["mut_list"].iloc[0].append(777)
+    c1["mut_nested"].iloc[0][0]["x"].append(777)
+    c1.attrs["nested"]["items"].append(777)
+    c1.attrs["tag"] = "mutated"
+
+    c2 = frozen.checkout()
+    assert c2["close"].to_numpy().tolist() == [10.0, 20.0, 30.0]
+    assert c2["mut_list"].iloc[0] == [1, 2]
+    assert c2["mut_nested"].iloc[0] == ({"x": [1]},)
+    assert c2.attrs == {"nested": {"items": [1, 2]}, "tag": "orig"}
+
+    s1 = frozen.slice_checkout(0, 2)
+    with pytest.raises(ValueError, match="read-only"):
+        s1["close"].to_numpy()[0] = 888.0
+    s1["mut_list"].iloc[0].append(555)
+    s1.attrs["nested"]["items"].append(555)
+    s2 = frozen.slice_checkout(0, 2)
+    assert s2["mut_list"].iloc[0] == [1, 2]
+    assert s2.attrs == {"nested": {"items": [1, 2]}, "tag": "orig"}
+
+
+def test_nere3705_s1_3_two_stage_chunk_freeze_o1_and_i2_parity(
+    _cn_eq_batch_shared_slot_5m,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3705 S1-3 (I2): 5min->1d batch Stage-1 freezes O(1) per chunk, preserves writeable=False/attrs isolation & exact parity."""
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+    from utils.slots.batch_bar_context import _FrozenFrame, _SafeFrozenFrame
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    win_start, win_end = days[0], days[6]  # 7 sessions spanning weekend
+    insts = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE"],
+        days[3]: ["000001.XSHE", "600000.XSHG"],
+        days[5]: insts,
+    }
+    observed_flags: list[tuple[str, bool, bool]] = []
+
+    class _InspectingTwoStage(_SharedTwoStage5MinFactor):
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            ro_close = not bar_chunk["close"].to_numpy().flags.writeable
+            had_poison = "poison" in bar_chunk.attrs
+            bar_chunk.attrs["poison"] = "yes"
+            observed_flags.append((str(bar_chunk["session_id"].iloc[0]), ro_close, had_poison))
+            return super().reduce_intraday_session(bar_chunk)
+
+    common = dict(
+        stock_pool=insts, slot=slot,
+        data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        chunk_sessions=7, window_days=2,
+        use_dynamic_pool=True, dynamic_pool_mode="both", stock_pools_by_period=pools,
+    )
+    solo_a = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, "solo_s13_a", win_start, win_end, weight=1.0, **common))
+    solo_b = _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(None, "solo_s13_b", win_start, win_end, weight=-0.5, **common))
+    exp_a, exp_b = solo_a.get_factor_values(), solo_b.get_factor_values()
+
+    freeze_calls = 0
+    orig_from_df = _SafeFrozenFrame.from_dataframe.__func__
+
+    @classmethod  # type: ignore[misc]
+    def _counting_from_df(cls, frame: pd.DataFrame):
+        nonlocal freeze_calls
+        freeze_calls += 1
+        return orig_from_df(cls, frame)
+
+    monkeypatch.setattr(_SafeFrozenFrame, "from_dataframe", _counting_from_df)
+    assert _FrozenFrame is _SafeFrozenFrame
+
+    batch_a = _unlock_intraday_streaming_for_test(_InspectingTwoStage(None, "batch_s13_a", win_start, win_end, weight=1.0, **common))
+    batch_b = _unlock_intraday_streaming_for_test(_InspectingTwoStage(None, "batch_s13_b", win_start, win_end, weight=-0.5, **common))
+    res = batch_materialize_bar_factors([batch_a, batch_b], batch_size=10)
+
+    # 7 sessions * 2 factors = 14 session invocations; all must see writeable=False & zero attrs poison.
+    assert len(observed_flags) == 14
+    assert all(ro and not poisoned for _, ro, poisoned in observed_flags)
+    # 1 chunk read (2 frames: bars+grid) + O(1) freeze per factor in Stage-1 (2) = 4 total (not 2 + 14 = 16).
+    assert freeze_calls <= 4, f"Expected O(1) chunk-level freezes, got {freeze_calls}"
+    for got, exp in ((res.results[0], exp_a), (res.results[1], exp_b)):
+        np.testing.assert_array_equal(got.isna().to_numpy(), exp.isna().to_numpy())
+        valid = got.notna()
+        np.testing.assert_allclose(got.to_numpy()[valid], exp.to_numpy()[valid], rtol=1e-7, atol=1e-9)
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_nere3705_s1_5_i7_batch_5min_scale_invariance(
+    _cn_eq_batch_shared_db: tuple[Path, list[str]],
+    tmp_path: Path,
+    scale_k: float,
+) -> None:
+    """NERE-3705 S1-5 (I7): 5min->1d batch path is invariant under (P'=k*P, V'=V/k, Amt'=Amt)."""
+    import shutil
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.factor_core.batch_shared_bar_context import batch_materialize_bar_factors
+
+    src_db, days = _cn_eq_batch_shared_db
+    win_start, win_end = days[0], days[4]
+    insts = ["000001.XSHE", "000002.XSHE"]
+
+    def _run_batch(db_path: Path) -> list[pd.DataFrame]:
+        with duckdb.connect(str(db_path), read_only=True) as conn:
+            slot = build_cn_equity_bars(conn, frequency="5min")
+            factors = [
+                _unlock_intraday_streaming_for_test(_SharedTwoStage5MinFactor(
+                    None, f"i7_5m_{i}", win_start, win_end,
+                    stock_pool=insts, slot=slot,
+                    data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+                    chunk_sessions=3, window_days=2, weight=wt,
+                ))
+                for i, wt in enumerate((1.0, -0.5))
+            ]
+            return batch_materialize_bar_factors(factors, batch_size=10).results
+
+    ref_outs = _run_batch(src_db)
+    scaled_db = tmp_path / f"scaled_{scale_k}.duckdb"
+    shutil.copy2(src_db, scaled_db)
+    with duckdb.connect(str(scaled_db)) as conn:
+        conn.execute(
+            "UPDATE main.market_bars_5min SET open = open * ?, high = high * ?, low = low * ?, close = close * ?, volume = volume / ?",
+            [scale_k, scale_k, scale_k, scale_k, scale_k],
+        )
+        conn.execute(
+            "UPDATE main.equity_daily_limits_and_halt SET pre_close = pre_close * ?, high_limit = high_limit * ?, low_limit = low_limit * ?",
+            [scale_k, scale_k, scale_k],
+        )
+    scaled_outs = _run_batch(scaled_db)
+    for got, exp in zip(scaled_outs, ref_outs, strict=True):
+        np.testing.assert_array_equal(got.isna().to_numpy(), exp.isna().to_numpy())
+        valid = got.notna()
+        np.testing.assert_allclose(got.to_numpy()[valid], exp.to_numpy()[valid], rtol=1e-7, atol=1e-9)

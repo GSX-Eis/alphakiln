@@ -15,6 +15,7 @@ from utils.contracts.factor_contract import effective_factor_contract, explicit_
 from utils.data_revision import capture_factor_inputs, frame_digest
 from utils.market_db.identity import slot_market_db_identity
 from utils.pit_replay import resolve_warmup_sessions
+from utils.slots.batch_bar_context import _SafeFrozenFrame
 from utils.slots.frame_helpers import _clone_slot_attrs
 from utils.slots.intraday_clock import IntradaySessionSchedule, iter_lazy_intraday_session_chunks
 from utils.slots.intraday_protocol import (
@@ -131,6 +132,7 @@ def reduce_stage1_bar_grid(
     pool_mask_fn: Callable | None = None,
     per_session: bool = True,
     prepare_slice: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
+    read_only: bool = False,
 ) -> pd.DataFrame:
     if bar_grid.empty:
         return daily_keys_from_bar_grid(bar_grid)
@@ -146,7 +148,7 @@ def reduce_stage1_bar_grid(
     calc = mask_bar_grid_out_of_pool(bar_grid, pm) if (mask_in and pm is not None) else bar_grid
     saved_attrs = bar_grid.attrs
     if not per_session:
-        sub = calc.copy(deep=False)
+        sub = _SafeFrozenFrame.from_dataframe(calc).checkout() if (read_only and calc.columns.is_unique) else calc.copy(deep=False)
         if saved_attrs:
             sub.attrs = _clone_slot_attrs(saved_attrs)
         if prepare_slice is not None:
@@ -158,15 +160,27 @@ def reduce_stage1_bar_grid(
         pos_map = calc.groupby("session_id", sort=False).indices
         single_sess = len(pos_map) == 1
         parts: list[pd.DataFrame] = []
-        for sid, pos in pos_map.items():
-            if mask_in and pm is not None and not pm[pos].any():
-                continue
-            sub = calc.copy(deep=False) if single_sess else calc.iloc[pos]
-            if saved_attrs:
-                sub.attrs = _clone_slot_attrs(saved_attrs)
-            if prepare_slice is not None:
-                sub = prepare_slice(sub)
-            parts.append(_validate_stage1_session_part(factor.reduce_intraday_session(sub), str(sid)))
+        if read_only and prepare_slice is None and calc.columns.is_unique:
+            active_slices = [(sid, pos) for sid, pos in pos_map.items() if not (mask_in and pm is not None and not pm[pos].any())]
+            if active_slices:
+                order = np.concatenate([pos for _, pos in active_slices])
+                chunk_src = calc if (len(order) == len(calc) and np.array_equal(order, np.arange(len(calc)))) else calc.iloc[order]
+                frozen_chunk = _SafeFrozenFrame.from_dataframe(chunk_src)
+                offset = 0
+                for sid, pos in active_slices:
+                    stop = offset + len(pos)
+                    parts.append(_validate_stage1_session_part(factor.reduce_intraday_session(frozen_chunk.slice_checkout(offset, stop, attrs=saved_attrs)), str(sid)))
+                    offset = stop
+        else:
+            for sid, pos in pos_map.items():
+                if mask_in and pm is not None and not pm[pos].any():
+                    continue
+                sub = calc.copy(deep=False) if single_sess else calc.iloc[pos]
+                if saved_attrs:
+                    sub.attrs = _clone_slot_attrs(saved_attrs)
+                if prepare_slice is not None:
+                    sub = prepare_slice(sub)
+                parts.append(_validate_stage1_session_part(factor.reduce_intraday_session(sub), str(sid)))
     finally:
         calc.attrs = calc_saved_attrs
         bar_grid.attrs = saved_attrs
