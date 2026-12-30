@@ -4,7 +4,7 @@ import argparse
 from datetime import date, datetime, timedelta
 import hashlib, json, math, re
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import pandas as pd
 import pyarrow as pa
@@ -75,7 +75,7 @@ _DATASET_DEFS: Dict[str, Dict[str, Any]] = {
         "fund_holding_events",
         "fund_code:VARCHAR,instrument_id:VARCHAR,raw_symbol:VARCHAR,is_a_share:BOOLEAN,source_record_id:BIGINT,report_end_date:DATE,pub_date:DATE,report_type_id:INTEGER,report_type:VARCHAR,rank:INTEGER,shares:DOUBLE,market_cap:DOUBLE,proportion:DOUBLE,source:VARCHAR,data_version:VARCHAR",
         ("fund_code", "instrument_id", "report_end_date", "pub_date", "report_type_id", "source_record_id"), ("pub_date", "instrument_id", "fund_code"),
-        date(2005, 1, 1), "1q", "ak_t3_fund_hld_",
+        date(2005, 1, 1), "1q_peak_split", "ak_t3_fund_hld_",
         {"fund_code": ("code", "fund_code"), "source_record_id": ("id", "source_record_id"), "report_end_date": ("period_end", "report_end_date")},
         jq_table="FUND_PORTFOLIO_STOCK", null_pit_window_col="period_end", extra_not_null=("raw_symbol", "is_a_share"),
     ),
@@ -214,9 +214,16 @@ def _plan_date_windows(start: date, end: date, unit: str) -> List[Tuple[date, da
             span_end = min(date(cur.year + 1, 12, 31), end)
         elif unit in ("1y", "1y_scope"):
             span_end = min(date(cur.year, 12, 31), end)
-        elif unit == "1q":
+        elif unit in ("1q", "1q_peak_split"):
             qm = ((cur.month - 1) // 3 + 1) * 3
             span_end = min(date(cur.year + (1 if qm == 12 else 0), 1 if qm == 12 else qm + 1, 1) - timedelta(days=1), end)
+            if unit == "1q_peak_split" and cur.year >= 2021 and qm in (3, 9):
+                cut = date(cur.year, 3 if qm == 3 else 8, 29)
+                if cur <= cut < span_end:
+                    windows.append((cur, cut))
+                    windows.append((cut + timedelta(days=1), span_end))
+                    cur = span_end + timedelta(days=1)
+                    continue
         else:
             raise ValueError(f"Unsupported chunk_unit: {unit!r}")
         windows.append((cur, span_end))
@@ -307,17 +314,18 @@ def _default_jq_fetch_null_pit_page(
     return res if isinstance(res, pd.DataFrame) else pd.DataFrame()
 
 
-def _paginate_window(fetch_page: FetchPageFn, *, table_name: str, date_col: str, start_date: str, end_date: str, page_size: int) -> Tuple[List[Dict[str, Any]], int, int]:
-    """Paginate strictly within one time window starting at local last_id = 0."""
-    last_id, api_calls, api_raw_rows, records = 0, 0, 0, []
+def _iter_window_pages(
+    fetch_page: FetchPageFn, *, table_name: str, date_col: str, start_date: str, end_date: str, page_size: int
+) -> Iterator[List[Dict[str, Any]]]:
+    """Yield validated pages strictly within one time window starting at local last_id = 0."""
+    last_id = 0
     while True:
         frame = fetch_page(table_name, date_col, start_date, end_date, last_id, page_size)
-        api_calls += 1
         if frame is None or len(frame) == 0:
+            yield []
             break
         batch = frame.to_dict(orient="records")
-        api_raw_rows += len(batch)
-        ids = []
+        ids: List[int] = []
         for row in batch:
             rec_id = _parse_int(row.get("id") if "id" in row else row.get("source_record_id"))
             if rec_id is None:
@@ -328,10 +336,20 @@ def _paginate_window(fetch_page: FetchPageFn, *, table_name: str, date_col: str,
         if len(set(ids)) != len(ids):
             raise RuntimeError(f"Duplicate pagination id in {table_name} page after last_id={last_id}")
         last_id = max(ids)
-        records.extend(batch)
+        yield batch
         if len(batch) < page_size:
             break
-    return records, api_calls, api_raw_rows
+
+
+def _build_schema(meta: Mapping[str, Any]) -> pa.Schema:
+    return pa.schema([pa.field(col, _ARROW_TYPES[dtype]) for col, dtype in meta["columns"]])
+
+
+def _rows_to_table(rows: Sequence[Mapping[str, Any]], meta: Mapping[str, Any], schema: pa.Schema) -> pa.Table:
+    return pa.Table.from_arrays(
+        [pa.array([r[col] for r in rows], type=_ARROW_TYPES[dtype]) for col, dtype in meta["columns"]],
+        schema=schema,
+    )
 
 
 def _pick(row: Mapping[str, Any], *keys: str) -> Any:
@@ -371,11 +389,10 @@ def _normalize_record(
     return out
 
 
-def extract_chunk_rows(
-    config: Mapping[str, Any], *, fetch_page: Optional[FetchPageFn] = None,
-    fetch_null_pit_page: Optional[FetchNullPitPageFn] = None,
-) -> Tuple[pa.Table, Dict[str, Any]]:
-    """Extract and normalize one Tier 3B chunk strictly using window-local id cursor pagination."""
+def _stream_chunk(
+    config: Mapping[str, Any], *, on_page: Callable[[List[Dict[str, Any]]], None],
+    fetch_page: Optional[FetchPageFn] = None, fetch_null_pit_page: Optional[FetchNullPitPageFn] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     dataset = str(config["dataset"]).strip()
     meta = _get_meta(dataset)
     start_dt, end_dt = _parse_date(config["start_date"]), _parse_date(config["end_date"])
@@ -397,55 +414,98 @@ def extract_chunk_rows(
         targets = [(meta["jq_scope_tables"][sc], sc) for sc in scopes]
     else:
         targets = [(meta["jq_table"], None)]
-    out_rows, quarantine_reasons, total_calls, total_raw = [], {}, 0, 0
+    quarantine_reasons: Dict[str, int] = {}
+    total_rows, total_calls, total_raw = 0, 0, 0
     pit_col, pit_aliases = meta["pit_clock_column"], meta["aliases"].get(meta["pit_clock_column"], (meta["pit_clock_column"],))
     for table_name, scope in targets:
         source = str(config.get("source") or f"joinquant:finance.{table_name}")
-        raw_rows, calls, raw_count = _paginate_window(fetcher, table_name=table_name, date_col=meta["jq_date_col"], start_date=start_dt.isoformat(), end_date=end_dt.isoformat(), page_size=page_size)
-        total_calls, total_raw = total_calls + calls, total_raw + raw_count
         seen_null_ids: Set[int] = set()
-        for row in raw_rows:
-            norm = _normalize_record(dataset, meta, row, source=source, data_version=data_version, holder_scope=scope, master_index=master_index, reasons=quarantine_reasons)
-            if norm is not None:
-                out_rows.append(norm)
-            elif _parse_date(_pick(row, *pit_aliases)) is None:
-                rid = _parse_int(row.get("id") if "id" in row else row.get("source_record_id"))
-                if rid is not None:
-                    seen_null_ids.add(rid)
+        for batch in _iter_window_pages(
+            fetcher, table_name=table_name, date_col=meta["jq_date_col"],
+            start_date=start_dt.isoformat(), end_date=end_dt.isoformat(), page_size=page_size,
+        ):
+            total_calls += 1
+            if not batch:
+                continue
+            total_raw += len(batch)
+            page_rows: List[Dict[str, Any]] = []
+            for row in batch:
+                norm = _normalize_record(dataset, meta, row, source=source, data_version=data_version, holder_scope=scope, master_index=master_index, reasons=quarantine_reasons)
+                if norm is not None:
+                    page_rows.append(norm)
+                elif _parse_date(_pick(row, *pit_aliases)) is None:
+                    rid = _parse_int(row.get("id") if "id" in row else row.get("source_record_id"))
+                    if rid is not None:
+                        seen_null_ids.add(rid)
+            if page_rows:
+                total_rows += len(page_rows)
+                on_page(page_rows)
         if null_fetcher is not None and null_win_col is not None:
-            q_rows, q_calls, q_raw = _paginate_window(
+            for q_batch in _iter_window_pages(
                 lambda tbl, _dc, s, e, lid, ps: null_fetcher(tbl, meta["jq_date_col"], null_win_col, s, e, lid, ps),
                 table_name=table_name, date_col=null_win_col, start_date=start_dt.isoformat(), end_date=end_dt.isoformat(), page_size=page_size,
-            )
-            total_calls, total_raw = total_calls + q_calls, total_raw + q_raw
-            for row in q_rows:
-                if _parse_date(_pick(row, *pit_aliases)) is not None:
-                    raise RuntimeError(f"Non-null {pit_col} returned by NULL-PIT quarantine query for {table_name}")
-                rid = _parse_int(row.get("id") if "id" in row else row.get("source_record_id"))
-                if rid is not None and rid in seen_null_ids:
+            ):
+                total_calls += 1
+                if not q_batch:
                     continue
-                if rid is not None:
-                    seen_null_ids.add(rid)
-                quarantine_reasons[f"missing_{pit_col}"] = quarantine_reasons.get(f"missing_{pit_col}", 0) + 1
+                total_raw += len(q_batch)
+                for row in q_batch:
+                    if _parse_date(_pick(row, *pit_aliases)) is not None:
+                        raise RuntimeError(f"Non-null {pit_col} returned by NULL-PIT quarantine query for {table_name}")
+                    rid = _parse_int(row.get("id") if "id" in row else row.get("source_record_id"))
+                    if rid is not None and rid in seen_null_ids:
+                        continue
+                    if rid is not None:
+                        seen_null_ids.add(rid)
+                    quarantine_reasons[f"missing_{pit_col}"] = quarantine_reasons.get(f"missing_{pit_col}", 0) + 1
+    return meta, {"rows": total_rows, "api_calls": total_calls, "api_raw_rows": total_raw, "quarantined_rows": int(sum(quarantine_reasons.values())), "quarantine_reasons": dict(sorted(quarantine_reasons.items()))}
+
+
+def extract_chunk_rows(
+    config: Mapping[str, Any], *, fetch_page: Optional[FetchPageFn] = None,
+    fetch_null_pit_page: Optional[FetchNullPitPageFn] = None,
+) -> Tuple[pa.Table, Dict[str, Any]]:
+    """Extract and normalize one Tier 3B chunk strictly using window-local id cursor pagination."""
+    out_rows: List[Dict[str, Any]] = []
+    meta, stats = _stream_chunk(config, on_page=out_rows.extend, fetch_page=fetch_page, fetch_null_pit_page=fetch_null_pit_page)
     sort_order = tuple(dict.fromkeys((*meta["sort_keys"], *meta["primary_key"])))
     if out_rows:
         out_rows.sort(key=lambda r: tuple((r[k] is None, r[k]) for k in sort_order))
-    table = pa.Table.from_arrays([pa.array([r[col] for r in out_rows], type=_ARROW_TYPES[dtype]) for col, dtype in meta["columns"]], names=[col for col, _ in meta["columns"]])
-    return table, {"rows": int(table.num_rows), "api_calls": total_calls, "api_raw_rows": total_raw, "quarantined_rows": int(sum(quarantine_reasons.values())), "quarantine_reasons": dict(sorted(quarantine_reasons.items()))}
+    return _rows_to_table(out_rows, meta, _build_schema(meta)), stats
 
 
-def run_remote_extraction(config_path: Union[Path, str], *, parquet_path: Optional[Union[Path, str]] = None, result_path: Optional[Union[Path, str]] = None, fetch_page: Optional[FetchPageFn] = None) -> Dict[str, Any]:
-    """Self-contained remote chunk extraction entrypoint producing Parquet and .result.json."""
+def run_remote_extraction(
+    config_path: Union[Path, str], *, parquet_path: Optional[Union[Path, str]] = None,
+    result_path: Optional[Union[Path, str]] = None, fetch_page: Optional[FetchPageFn] = None,
+    fetch_null_pit_page: Optional[FetchNullPitPageFn] = None,
+) -> Dict[str, Any]:
+    """Self-contained remote chunk extraction entrypoint streaming pages to Parquet and .result.json."""
     cfg_path = Path(config_path)
     config = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("Chunk config JSON must be an object")
+    meta = _get_meta(str(config["dataset"]).strip())
+    schema = _build_schema(meta)
     stem = cfg_path.name[:-len(".config.json")] if cfg_path.name.endswith(".config.json") else cfg_path.stem
     pq_path = Path(parquet_path) if parquet_path is not None else cfg_path.with_name(f"{stem}.parquet")
     res_path = Path(result_path) if result_path is not None else cfg_path.with_name(f"{stem}.result.json")
-    table, stats = extract_chunk_rows(config, fetch_page=fetch_page)
     pq_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, str(pq_path))
+    writer = pq.ParquetWriter(str(pq_path), schema)
+    wrote_any, completed = False, False
+    try:
+        def _write_page(page_rows: List[Dict[str, Any]]) -> None:
+            nonlocal wrote_any
+            writer.write_table(_rows_to_table(page_rows, meta, schema))
+            wrote_any = True
+
+        _, stats = _stream_chunk(config, on_page=_write_page, fetch_page=fetch_page, fetch_null_pit_page=fetch_null_pit_page)
+        if not wrote_any:
+            writer.write_table(_rows_to_table([], meta, schema))
+        completed = True
+    finally:
+        writer.close()
+        if not completed and pq_path.exists():
+            pq_path.unlink()
     h = hashlib.sha256()
     with pq_path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):

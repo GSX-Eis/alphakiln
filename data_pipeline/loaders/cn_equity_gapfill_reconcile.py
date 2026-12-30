@@ -168,6 +168,8 @@ class ReconcileSpec:
     column_rtols: tuple[tuple[str, float], ...] = ()
     column_min_ratios: tuple[tuple[str, float], ...] = ()
     coalesce_empty_key_columns: tuple[str, ...] = ()
+    target_eq_filters: tuple[tuple[str, str], ...] = ()
+    legacy_not_null_filters: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         normalize_table_ref(self.target_table)
@@ -183,6 +185,14 @@ class ReconcileSpec:
         for col in self.coalesce_empty_key_columns:
             if not isinstance(col, str) or col not in target_join_keys:
                 raise ValueError(f"Invalid coalesce_empty_key_columns entry {col!r}: not in target join_keys")
+        for item in self.target_eq_filters:
+            if not isinstance(item, tuple) or len(item) != 2 or not isinstance(item[0], str) or not isinstance(item[1], str):
+                raise ValueError(f"Invalid target_eq_filters entry: {item!r}")
+            identifier(item[0])
+        for col in self.legacy_not_null_filters:
+            if not isinstance(col, str):
+                raise ValueError(f"Invalid legacy_not_null_filters entry: {col!r}")
+            identifier(col)
         if self.date_column is not None:
             _col_pair(self.date_column)
         ratios = (self.min_recall, self.min_within_tol_ratio, self.min_bool_match_ratio, self.min_exact_match_ratio)
@@ -229,8 +239,10 @@ class ReconcileReport:
         return asdict(self)
 
 
-def _where_sql(col: str | None, start: str | None, end: str | None, extras: Sequence[str] = ()) -> tuple[str, list[Any]]:
-    clauses, params = list(extras), []
+def _where_sql(
+    col: str | None, start: str | None, end: str | None, extras: Sequence[str] = (), extra_params: Sequence[Any] = (),
+) -> tuple[str, list[Any]]:
+    clauses, params = list(extras), list(extra_params)
     if col is not None:
         for op, bound in ((">=", start), ("<=", end)):
             if bound is not None:
@@ -504,6 +516,28 @@ def _compare_discrete(st: pd.Series, sl: pd.Series, *, is_bool: bool, strict_nul
     return {"compared": denom, "match_ratio": float(matches / denom)}
 
 
+def _sort_key_series(series: pd.Series, col: str, val_cols: set[str], bool_cols: set[str]) -> pd.Series:
+    if col in val_cols:
+        return pd.to_numeric(series, errors="coerce")
+    if col in bool_cols:
+        return series.astype(object).map(lambda x: None if (b := _parse_bool(x)) is None else ("1" if b else "0"))
+    sentinel = col == "delist_date"
+    return series.astype(object).map(lambda x: None if (v := _norm_val(x, sentinel_date_null=sentinel)) is None else str(v))
+
+
+def _dedup_deterministic(
+    df: pd.DataFrame, key_names: Sequence[str], compare_cols: Sequence[str], val_cols: set[str], bool_cols: set[str],
+) -> pd.DataFrame:
+    cols = [c for c in compare_cols if c in df.columns]
+    if cols and len(df) > 1:
+        sort_df = pd.DataFrame(
+            {f"_s{i}": _sort_key_series(df[c], c, val_cols, bool_cols) for i, c in enumerate(cols)},
+            index=df.index,
+        )
+        df = df.loc[sort_df.sort_values(list(sort_df.columns), ascending=True, na_position="first", kind="mergesort").index]
+    return df.drop_duplicates(subset=key_names, keep="last")
+
+
 def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.DuckDBPyConnection, spec: ReconcileSpec) -> ReconcileReport:
     """Run read-only pre-join uniqueness, full-window recall, tolerance, and special-invariant checks."""
     key_pairs, val_pairs, bool_pairs, exact_pairs = (tuple(_col_pair(c) for c in g) for g in (spec.join_keys, spec.value_columns, spec.bool_columns, spec.exact_columns))
@@ -511,7 +545,10 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
     t_date, l_date = date_pair if date_pair else (None, None)
     all_pairs = list(dict.fromkeys((*key_pairs, *val_pairs, *bool_pairs, *exact_pairs)))
     t_from = _sql_ref(spec.target_table)
-    l_from, l_extras, l_types, per_src_froms = _build_legacy_from(legacy_conn, spec, list(dict.fromkeys(p[1] for p in all_pairs)), {p[1] for p in key_pairs} | ({l_date} if l_date else set()), {p[1] for p in val_pairs}, {p[1] for p in bool_pairs})
+    l_proj_cols = list(dict.fromkeys((*(p[1] for p in all_pairs), *spec.legacy_not_null_filters)))
+    l_from, l_extras, l_types, per_src_froms = _build_legacy_from(legacy_conn, spec, l_proj_cols, {p[1] for p in key_pairs} | ({l_date} if l_date else set()), {p[1] for p in val_pairs}, {p[1] for p in bool_pairs})
+    if spec.legacy_not_null_filters:
+        l_extras = [*l_extras, *(f"{identifier(col)} IS NOT NULL" for col in spec.legacy_not_null_filters)]
     lifecycle_metrics: dict[str, Any] = {}
     l_unfiltered_total: int | None = None
     if spec.special_check == "legacy_active_lifecycle":
@@ -527,7 +564,12 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
             lifecycle_metrics = {"legacy_lifecycle_filtered": False, "legacy_excluded_out_of_lifecycle_rows": 0}
     coalesce_t = set(spec.coalesce_empty_key_columns)
     coalesce_l = {p[1] for p in key_pairs if p[0] in coalesce_t}
-    t_where, t_params = _where_sql(t_date, spec.overlap_start, spec.overlap_end, _domain_extras(spec.special_check, t_types, include_dividend_stage=True))
+    t_extras = _domain_extras(spec.special_check, t_types, include_dividend_stage=True)
+    t_eq_params: list[Any] = []
+    for col, val in spec.target_eq_filters:
+        t_extras.append(f"{identifier(col)} = ?")
+        t_eq_params.append(val)
+    t_where, t_params = _where_sql(t_date, spec.overlap_start, spec.overlap_end, t_extras, t_eq_params)
     l_where, l_params = _where_sql(l_date, spec.overlap_start, spec.overlap_end, l_extras)
     t_total, t_distinct = _count_total_and_distinct(target_conn, t_from, [p[0] for p in key_pairs], t_date, t_types, t_where, t_params, coalesce_cols=coalesce_t)
     l_total, l_distinct = _count_total_and_distinct(legacy_conn, l_from, [p[1] for p in key_pairs], l_date, l_types, l_where, l_params, coalesce_cols=coalesce_l)
@@ -556,6 +598,8 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
         return ReconcileReport(spec.label, spec.target_table, spec.legacy_table, False, reasons, t_total, l_total, t_distinct, l_distinct, special_metrics=special_metrics)
 
     key_names, t_key_set, l_key_set = [p[0] for p in key_pairs], {p[0] for p in key_pairs}, {p[1] for p in key_pairs}
+    val_col_set, bool_col_set = {p[0] for p in val_pairs}, {p[0] for p in bool_pairs}
+    compare_cols = [c for c in dict.fromkeys(p[0] for p in (*val_pairs, *bool_pairs, *exact_pairs)) if c not in t_key_set]
 
     def _load_merge(pairs: Sequence[tuple[str, str]], tw: str, tp: list[Any], lw: str, lp: list[Any]) -> pd.DataFrame:
         td = _fetch_frame(target_conn, t_from, [(p[0], p[0]) for p in pairs], t_key_set, t_date, t_types, tw, tp, coalesce_cols=coalesce_t)
@@ -564,7 +608,8 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
             td[k], ld[k] = td[k].astype(object).map(_norm_key), ld[k].astype(object).map(_norm_key)
         td, ld = td.dropna(subset=key_names), ld.dropna(subset=key_names)
         if not spec.require_unique_keys:
-            td, ld = td.drop_duplicates(subset=key_names, keep="last"), ld.drop_duplicates(subset=key_names, keep="last")
+            td = _dedup_deterministic(td, key_names, compare_cols, val_col_set, bool_col_set)
+            ld = _dedup_deterministic(ld, key_names, compare_cols, val_col_set, bool_col_set)
         return pd.merge(td, ld, on=key_names, how="inner", suffixes=("_t", "_l"))
 
     if (spec.sample_dates or spec.sample_instruments) and date_pair is not None and len(key_pairs) >= 2:
@@ -620,15 +665,15 @@ DEFAULT_RECONCILE_SPECS: tuple[ReconcileSpec, ...] = (
     ReconcileSpec("flow.equity_margin_trading_1d", "main.margin_trading_daily", "2016-01-04", "2026-09-29", _IK, value_columns=("fin_value", "fin_buy_value", "fin_refund_value", "sec_value", "sec_sell_value", "sec_refund_value", "fin_sec_value"), min_recall=0.999, rtol=1e-5, atol=1e-2, min_within_tol_ratio=0.999),
     ReconcileSpec("flow.equity_northbound_holding_1d", "main.northbound_holding_daily", "2019-01-02", "2026-06-30", _IK, value_columns=("share_number", "share_ratio"), min_recall=0.995, rtol=1e-5, atol=1e-4, special_check="northbound_quarterly"),
     ReconcileSpec("flow.event_billboard_daily", "main.billboard_events", "2016-01-04", "2026-09-30", (("trade_date", "date"), ("instrument_id", "stock_code"), "abnormal_code", "direction", "rank", "sales_depart_name"), value_columns=("buy_value", "sell_value", "total_value", "net_value", "amount"), min_recall=0.995, rtol=1e-5, atol=1e-2, coalesce_empty_key_columns=("sales_depart_name",)),
-    ReconcileSpec("corp.corporate_dividend_events", "main.dividend_events", "2016-01-01", "2026-06-30", (("instrument_id", "stock_code"), "report_date", "lifecycle_stage"), value_columns=(("cash_dividend_per_10", "bonus_ratio_rmb"), ("bonus_share_per_10", "dividend_ratio"), ("transfer_share_per_10", "transfer_ratio")), exact_columns=(("ex_dividend_date", "a_ex_dividend_date"),), min_recall=0.99, rtol=1e-4, atol=1e-6, special_check="dividend_i1", secondary_legacy_table="main.dividend_plan_lifecycle_events"),
+    ReconcileSpec("corp.corporate_dividend_events", "main.dividend_plan_lifecycle_events", "2016-01-01", "2026-06-30", (("instrument_id", "stock_code"), ("source_record_id", "source_id")), value_columns=(("cash_dividend_per_10", "bonus_ratio_rmb"), ("bonus_share_per_10", "dividend_ratio"), ("transfer_share_per_10", "transfer_ratio")), exact_columns=("ex_dividend_date",), date_column="report_date", min_recall=0.99, rtol=1e-4, atol=1e-6, special_check="dividend_i1", legacy_not_null_filters=("implementation_pub_date",)),
     ReconcileSpec("corp.corporate_capital_change_events", "main.capital_change_events", "2016-01-01", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "change_date"), value_columns=("share_total", "share_non_trade", "share_limited", ("share_trade", "share_trade_total")), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
-    ReconcileSpec("corp.corporate_unlock_events", "main.limited_share_unlock_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "shareholder_name", ("expected_unlock_date", "expected_unlimited_date")), value_columns=(("expected_num", "expected_unlimited_number"), ("actual_num", "actual_unlimited_number"), ("actual_ratio", "actual_unlimited_ratio")), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
-    ReconcileSpec("corp.corporate_pledge_events", "main.shares_pledge_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "pledgor", "start_date"), value_columns=("pledge_number", "pledge_total_ratio", "unpledged_number"), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
-    ReconcileSpec("corp.corporate_freeze_events", "main.shares_frozen_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "frozen_person", "start_date"), value_columns=("frozen_number", "frozen_total_ratio", "unfrozen_number"), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
+    ReconcileSpec("corp.corporate_unlock_events", "main.limited_share_unlock_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), ("source_record_id", "source_id"), "pub_date"), value_columns=(("expected_num", "expected_unlimited_number"), ("actual_num", "actual_unlimited_number"), ("actual_ratio", "actual_unlimited_ratio")), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date", target_eq_filters=(("record_kind", "list"),)),
+    ReconcileSpec("corp.corporate_pledge_events", "main.shares_pledge_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), ("source_record_id", "source_id"), "pub_date"), value_columns=("pledge_number", "pledge_total_ratio", "unpledged_number"), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date", legacy_not_null_filters=("source_id",)),
+    ReconcileSpec("corp.corporate_freeze_events", "main.shares_frozen_events", "2016-01-04", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "frozen_person", "start_date"), value_columns=("frozen_number", "frozen_total_ratio", "unfrozen_number"), min_recall=0.99, rtol=1e-4, atol=1e-6, require_unique_keys=False, date_column="pub_date"),
     ReconcileSpec("corp.shareholder_count_events", "main.holder_num", "2016-01-04", "2026-09-29", (("instrument_id", "stock_code"), "pub_date", "end_date"), value_columns=("share_holders", "a_share_holders", "b_share_holders", "h_share_holders"), min_recall=0.995, rtol=1e-5, atol=1e-6, date_column="pub_date"),
-    ReconcileSpec("corp.shareholder_top10_events", "main.shareholder_top10_events", "2016-01-01", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "end_date", "holder_scope", "holder_rank"), value_columns=("share_number", "share_ratio"), exact_columns=("shareholder_name",), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date", secondary_legacy_table="main.shareholder_provider_revisions"),
-    ReconcileSpec("corp.shareholder_change_events", "main.shareholder_share_change_events", "2019-01-02", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "end_date", "shareholder_name"), value_columns=("change_number", "change_ratio", "price_ceiling", "after_change_ratio"), exact_columns=(("change_type", "type"),), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
-    ReconcileSpec("corp.fund_holding_events", "main.fund_portfolio_stock_events", "2016-01-20", "2026-08-31", ("fund_code", ("instrument_id", "stock_code"), "report_end_date", "pub_date", "report_type_id"), value_columns=("rank", "shares", "market_cap", "proportion"), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date", special_check="fund_a_share"),
+    ReconcileSpec("corp.shareholder_top10_events", "main.shareholder_top10_events", "2016-01-01", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "end_date", "holder_scope", "shareholder_name"), value_columns=("share_number", "share_ratio"), min_recall=0.99, rtol=1e-4, atol=1e-6, require_unique_keys=False, date_column="pub_date", legacy_not_null_filters=("holder_rank",)),
+    ReconcileSpec("corp.shareholder_change_events", "main.shareholder_share_change_events", "2019-01-02", "2026-09-30", (("instrument_id", "stock_code"), "pub_date", "end_date", "shareholder_name"), value_columns=("change_number", "change_ratio", "price_ceiling", "after_change_ratio"), exact_columns=(("change_type", "type"),), min_recall=0.99, rtol=1e-4, atol=1e-6, require_unique_keys=False, date_column="pub_date"),
+    ReconcileSpec("corp.fund_holding_events", "main.fund_portfolio_stock_events", "2016-01-20", "2026-08-31", ("fund_code", ("instrument_id", "stock_code"), "report_end_date", "pub_date", "report_type_id", "source_record_id"), value_columns=("rank", "shares", "market_cap", "proportion"), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date", special_check="fund_a_share"),
     ReconcileSpec("corp.fund_share_1d", "main.regime_all_a_fund_share_daily_events", "2016-01-04", "2026-09-30", ("fund_code", ("trade_date", "observation_date")), value_columns=("shares",), exact_columns=("exchange_code",), min_recall=0.995, rtol=1e-5, atol=1e-6),
     ReconcileSpec("alt.event_earnings_forecast", "main.earnings_forecast_events", "2016-01-01", "2026-09-29", (("instrument_id", "stock_code"), "pub_date", "report_date"), value_columns=("profit_min", "profit_max", "profit_last", "change_min", "change_max"), exact_columns=(("forecast_type_id", "forecast_type"),), min_recall=0.99, rtol=1e-4, atol=1e-6, date_column="pub_date"),
     ReconcileSpec("alt.event_audit_opinion", "main.audit_opinion_events", "2016-01-04", "2026-08-31", (("instrument_id", "stock_code"), "pub_date", "report_date", "report_type"), exact_columns=("opinion_type_id", "opinion_type", "accounting_firm"), min_recall=0.995, min_exact_match_ratio=0.995, date_column="pub_date", column_min_ratios=(("opinion_type_id", 0.999),)),

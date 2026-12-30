@@ -672,23 +672,144 @@ def test_planner_rejects_invalid_inputs_fail_closed(kwargs: dict[str, Any], exc_
         plan_tier3_holders_chunks(**kwargs)
 
 
-def test_run_remote_extraction_passes_str_path_to_pyarrow_write_table(
+def test_nere3697_c1_streaming_parquet_writer_multipage_and_empty_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """NERE-3677: pyarrow 2.0.0 compatibility requires str path in pq.write_table."""
+    """NERE-3697 C1: run_remote_extraction streams page-by-page via pq.ParquetWriter(str), handles 0-row windows."""
     seen_targets: list[Any] = []
-    orig_write_table = pq.write_table
+    batch_sizes: list[int] = []
+    closed_count = 0
+    orig_writer_cls = pq.ParquetWriter
 
-    def _spy_write_table(table: Any, where: Any, *args: Any, **kwargs: Any) -> Any:
-        seen_targets.append(where)
-        return orig_write_table(table, where, *args, **kwargs)
+    class _SpyParquetWriter:
+        def __init__(self, where: Any, schema: Any, *args: Any, **kwargs: Any) -> None:
+            seen_targets.append(where)
+            self._inner = orig_writer_cls(where, schema, *args, **kwargs)
 
-    monkeypatch.setattr(pq, "write_table", _spy_write_table)
-    cfg_path = tmp_path / "str_check.config.json"
-    cfg_path.write_text(
-        json.dumps({"chunk_id": "str_check", "dataset": "corp.shareholder_count_events", "start_date": "2024-01-01", "end_date": "2024-12-31"}),
+        def write_table(self, table: Any, *args: Any, **kwargs: Any) -> Any:
+            batch_sizes.append(int(table.num_rows))
+            return self._inner.write_table(table, *args, **kwargs)
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+            self._inner.close()
+
+    monkeypatch.setattr(pq, "ParquetWriter", _SpyParquetWriter)
+
+    # 5 raw rows with page_size=2 (includes 1 NULL pub_date quarantined row -> 4 valid rows across 3 pages).
+    rows = [
+        {"id": 10, "code": "000001.OF", "symbol": "600519", "period_end": "2024-03-31", "pub_date": "2024-04-20", "report_type_id": 403001, "rank": 1, "shares": 100.0},
+        {"id": 20, "code": "000001.OF", "symbol": "000001", "period_end": "2024-03-31", "pub_date": "2024-04-21", "report_type_id": 403001, "rank": 2, "shares": 200.0},
+        {"id": 30, "code": "000001.OF", "symbol": "300750", "period_end": "2024-03-31", "pub_date": None, "report_type_id": 403001, "rank": 3, "shares": 300.0},
+        {"id": 40, "code": "000001.OF", "symbol": "00700", "period_end": "2024-03-31", "pub_date": "2024-04-22", "report_type_id": 403001, "rank": 4, "shares": 400.0},
+        {"id": 50, "code": "000001.OF", "symbol": "600000", "period_end": "2024-03-31", "pub_date": "2024-04-23", "report_type_id": 403001, "rank": 5, "shares": 500.0},
+    ]
+    null_rows = [
+        {"id": 30, "code": "000001.OF", "symbol": "300750", "period_end": "2024-04-15", "pub_date": None, "report_type_id": 403001},
+        {"id": 60, "code": "000001.OF", "symbol": "600001", "period_end": "2024-04-16", "pub_date": None, "report_type_id": 403001},
+    ]
+
+    def _null_fetch(_tbl: str, _dc: str, _wc: str, _s: str, _e: str, last_id: int, page_size: int) -> pd.DataFrame:
+        return pd.DataFrame([r for r in null_rows if int(r["id"]) > last_id][:page_size])
+
+    chunk = plan_tier3_holders_chunks(
+        "corp.fund_holding_events", start_date="2024-04-01", end_date="2024-06-30", page_size=2
+    )[0]
+    cfg_path = tmp_path / f"{chunk.chunk_id}.config.json"
+    cfg_path.write_bytes(chunk.canonical_config_bytes())
+    fetcher = _in_memory_fetcher({"FUND_PORTFOLIO_STOCK": rows})
+
+    sidecar = run_remote_extraction(cfg_path, fetch_page=fetcher, fetch_null_pit_page=_null_fetch)
+    ref_table, ref_stats = extract_chunk_rows(chunk.config, fetch_page=fetcher, fetch_null_pit_page=_null_fetch)
+
+    assert seen_targets and all(isinstance(target, str) for target in seen_targets)
+    assert len(batch_sizes) == 3 and all(1 <= n <= 2 for n in batch_sizes) and sum(batch_sizes) == 4
+    assert closed_count == 1
+    for key in ("rows", "api_calls", "api_raw_rows", "quarantined_rows", "quarantine_reasons"):
+        assert sidecar[key] == ref_stats[key]
+    pq_path = tmp_path / f"{chunk.chunk_id}.parquet"
+    res_path = tmp_path / f"{chunk.chunk_id}.result.json"
+    verified_sidecar, row_count = verify_local_chunk(pq_path, res_path, chunk)
+    assert row_count == 4 and verified_sidecar["rows"] == 4
+    disk_df = pq.read_table(pq_path).to_pandas().sort_values(["pub_date", "instrument_id", "fund_code", "source_record_id"]).reset_index(drop=True)
+    ref_df = ref_table.to_pandas().sort_values(["pub_date", "instrument_id", "fund_code", "source_record_id"]).reset_index(drop=True)
+    pd.testing.assert_frame_equal(disk_df, ref_df)
+
+    # 0-row window must still produce a valid Parquet with exact schema.
+    seen_targets.clear()
+    batch_sizes.clear()
+    empty_cfg = tmp_path / "empty_window.config.json"
+    empty_cfg.write_text(
+        json.dumps({"chunk_id": "empty_window", "dataset": "corp.fund_holding_events", "start_date": "2024-04-01", "end_date": "2024-06-30", "page_size": 2}),
         encoding="utf-8",
     )
-    rows = [{"id": 1, "code": "000001.XSHE", "pub_date": "2024-04-10", "end_date": "2024-03-31", "share_holders": 100.0}]
-    run_remote_extraction(cfg_path, fetch_page=_in_memory_fetcher({"STK_HOLDER_NUM": rows}))
+    empty_sidecar = run_remote_extraction(empty_cfg, fetch_page=_in_memory_fetcher({"FUND_PORTFOLIO_STOCK": []}))
+    empty_pq = tmp_path / "empty_window.parquet"
+    empty_tbl = pq.read_table(empty_pq)
     assert seen_targets and all(isinstance(target, str) for target in seen_targets)
+    assert batch_sizes == [0]
+    assert empty_sidecar["rows"] == 0 and empty_sidecar["api_calls"] == 1
+    assert empty_tbl.num_rows == 0
+    assert empty_tbl.schema == ref_table.schema
+
+
+def test_nere3697_c2_fund_holding_peak_split_preserves_first_50_and_totals_100() -> None:
+    """NERE-3697 C2: fund_holding peak split keeps 2005Q1..2017Q2 byte-identical and splits 2021+ Q1/Q3 into 100 contiguous chunks."""
+    import hashlib
+    from datetime import timedelta
+
+    chunks = plan_tier3_holders_chunks("corp.fund_holding_events", start_date="2005-01-01", end_date="2026-12-14")
+    assert len(chunks) == 100
+
+    # 1) First 50 chunks (2005Q1..2017Q2) must match legacy 1q chunk_id & config_sha256 byte-for-byte.
+    legacy_50_bounds: list[tuple[date, date]] = []
+    cur = date(2005, 1, 1)
+    while cur <= date(2017, 6, 30):
+        qm = ((cur.month - 1) // 3 + 1) * 3
+        span_end = date(cur.year + (1 if qm == 12 else 0), 1 if qm == 12 else qm + 1, 1) - timedelta(days=1)
+        legacy_50_bounds.append((cur, span_end))
+        cur = span_end + timedelta(days=1)
+    assert len(legacy_50_bounds) == 50
+    for idx, (ws, we) in enumerate(legacy_50_bounds):
+        expected_cid = f"{ws.strftime('%Y%m%d')}_{we.strftime('%Y%m%d')}"
+        expected_cfg = {
+            "chunk_id": expected_cid, "dataset": "corp.fund_holding_events",
+            "start_date": ws.isoformat(), "end_date": we.isoformat(),
+            "data_version": "v1", "page_size": 5000,
+        }
+        expected_sha = hashlib.sha256(
+            json.dumps(expected_cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        assert chunks[idx].chunk_id == expected_cid
+        assert chunks[idx].config_sha256() == expected_sha
+
+    # 2) 2017Q3..2020Q4 remains 14 full quarterly chunks.
+    mid_chunks = chunks[50:64]
+    assert len(mid_chunks) == 14
+    assert mid_chunks[0].chunk_id == "20170701_20170930"
+    assert mid_chunks[-1].chunk_id == "20201001_20201231"
+
+    # 3) 2021..2026 has exactly 6 chunks per year (Q1 split at 03-29, Q3 split at 08-29).
+    peak_chunks = chunks[64:]
+    assert len(peak_chunks) == 36
+    for yr_idx, year in enumerate(range(2021, 2027)):
+        yr_ids = [c.chunk_id for c in peak_chunks[yr_idx * 6 : (yr_idx + 1) * 6]]
+        q4_end = "1214" if year == 2026 else "1231"
+        assert yr_ids == [
+            f"{year}0101_{year}0329", f"{year}0330_{year}0331", f"{year}0401_{year}0630",
+            f"{year}0701_{year}0829", f"{year}0830_{year}0930", f"{year}1001_{year}{q4_end}",
+        ]
+
+    # 4) Global continuity: strictly contiguous, zero overlap, zero gaps.
+    assert chunks[0].config["start_date"] == "2005-01-01"
+    assert chunks[-1].config["end_date"] == "2026-12-14"
+    for prev_ch, next_ch in zip(chunks, chunks[1:]):
+        prev_end = date.fromisoformat(prev_ch.config["end_date"])
+        next_start = date.fromisoformat(next_ch.config["start_date"])
+        assert next_start == prev_end + timedelta(days=1)
+
+    # 5) Partial window boundary guards: split only when qs <= cut < qe.
+    assert [c.chunk_id for c in plan_tier3_holders_chunks("corp.fund_holding_events", start_date="2024-03-30", end_date="2024-03-31")] == ["20240330_20240331"]
+    assert [c.chunk_id for c in plan_tier3_holders_chunks("corp.fund_holding_events", start_date="2024-01-01", end_date="2024-03-29")] == ["20240101_20240329"]
+    assert [c.chunk_id for c in plan_tier3_holders_chunks("corp.fund_holding_events", start_date="2024-03-29", end_date="2024-03-30")] == ["20240329_20240329", "20240330_20240330"]
