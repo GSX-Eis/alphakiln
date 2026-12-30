@@ -5463,3 +5463,123 @@ def test_nere3705_r2_join_key_cache_catalog_and_date_max(tmp_path: Path, case: s
         for day in (date(9999, 12, 29), date.max):
             assert_unique_join_keys(conn, "keys", start_date=day, end_date=day)
 
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "c1_duplicate_ro_no_cache_pollution",
+        "c2_unique_ro_cache_hit",
+        "c3_none_vs_empty_iterable",
+        "c4_probe_boolean_field_status",
+    ],
+)
+def test_nere3733_native_schema_one_shot_iterables(tmp_path: Path, case: str) -> None:
+    """NERE-3733: assert_unique_join_keys and probe_boolean_field_status materialize one-shot iterables once."""
+    from slots.cn_equity_bars.native_schema import _JOIN_KEY_CONN_STATES, assert_unique_join_keys
+
+    day = date(2025, 1, 2)
+    db_path = tmp_path / f"{case}.duckdb"
+
+    class _CountingConn:
+        def __init__(self, inner: duckdb.DuckDBPyConnection) -> None:
+            self._inner = inner
+            self.executed_sqls: list[str] = []
+
+        def execute(self, sql: str, *args, **kwargs):
+            self.executed_sqls.append(str(sql))
+            return self._inner.execute(sql, *args, **kwargs)
+
+    if case == "c1_duplicate_ro_no_cache_pollution":
+        with duckdb.connect(str(db_path)) as rw:
+            rw.execute(
+                "CREATE TABLE bars AS SELECT 'A' AS instrument_id, "
+                "DATE '2025-01-02' AS trade_date FROM range(2)"
+            )
+        with duckdb.connect(str(db_path), read_only=True) as ro:
+            with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+                assert_unique_join_keys(ro, "bars", instruments=iter(["A"]))
+            state = _JOIN_KEY_CONN_STATES.get(ro)
+            assert state is None or not any(state.verified.values())
+            with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+                assert_unique_join_keys(ro, "bars", instruments=["A"])
+            with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+                assert_unique_join_keys(ro, "bars", instruments=iter(["A"]), start_date=day, end_date=day)
+            with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+                assert_unique_join_keys(ro, "bars", instruments=["A"], start_date=day, end_date=day)
+        return
+
+    if case == "c2_unique_ro_cache_hit":
+        with duckdb.connect(str(db_path)) as rw:
+            rw.execute(
+                "CREATE TABLE single AS SELECT 'A' AS instrument_id, "
+                "DATE '2025-01-02' AS trade_date"
+            )
+        with duckdb.connect(str(db_path), read_only=True) as ro:
+            proxy = _CountingConn(ro)
+            assert_unique_join_keys(proxy, "single", instruments=iter(["A"]), start_date=day, end_date=day)
+            after_first = len(proxy.executed_sqls)
+            assert any("single" in s for s in proxy.executed_sqls)
+            assert_unique_join_keys(proxy, "single", instruments=["A"], start_date=day, end_date=day)
+            hit_sqls = proxy.executed_sqls[after_first:]
+            assert len(hit_sqls) <= 1
+            for sql in hit_sqls:
+                low = sql.lower()
+                assert "duckdb_databases()" in low
+                assert "single" not in low
+                assert "information_schema" not in low
+        return
+
+    if case == "c3_none_vs_empty_iterable":
+        with duckdb.connect(str(db_path)) as rw:
+            rw.execute(
+                "CREATE TABLE dup_tbl AS SELECT 'A' AS instrument_id, "
+                "DATE '2025-01-02' AS trade_date FROM range(2)"
+            )
+            rw.execute(
+                "CREATE TABLE clean_tbl AS SELECT 'A' AS instrument_id, "
+                "DATE '2025-01-02' AS trade_date"
+            )
+        with duckdb.connect(str(db_path), read_only=True) as ro:
+            assert_unique_join_keys(ro, "dup_tbl", instruments=iter([]), start_date=day, end_date=day)
+            assert_unique_join_keys(ro, "dup_tbl", instruments=[], start_date=day, end_date=day)
+            assert _JOIN_KEY_CONN_STATES.get(ro) is None
+            with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+                assert_unique_join_keys(ro, "dup_tbl", instruments=None, start_date=day, end_date=day)
+            assert_unique_join_keys(ro, "clean_tbl", instruments=iter([]), start_date=day, end_date=day)
+            assert_unique_join_keys(ro, "clean_tbl", instruments=[], start_date=day, end_date=day)
+            state_before_none = _JOIN_KEY_CONN_STATES.get(ro)
+            assert state_before_none is None or not any(state_before_none.verified.values())
+            assert_unique_join_keys(ro, "clean_tbl", instruments=None, start_date=day, end_date=day)
+            assert any(_JOIN_KEY_CONN_STATES[ro].verified.values())
+        return
+
+    # c4_probe_boolean_field_status
+    with duckdb.connect(str(db_path)) as rw:
+        rw.execute("CREATE TABLE st_unique (instrument_id VARCHAR, trade_date DATE, flag BOOLEAN)")
+        rw.executemany(
+            "INSERT INTO st_unique VALUES (?, ?, ?)",
+            [("A", day, True), ("B", day, False), ("C", day, None)],
+        )
+        rw.execute(
+            "CREATE TABLE st_dup AS SELECT 'A' AS instrument_id, "
+            "DATE '2025-01-02' AS trade_date, TRUE AS flag FROM range(2)"
+        )
+    with duckdb.connect(str(db_path), read_only=True) as ro:
+        expected_all = {"A": "true", "B": "false", "C": "null", "D": "missing_row"}
+        instrument_ids = ["D", "B", "A", "C"]
+        got_iter_all = probe_boolean_field_status(ro, "st_unique", "flag", day, iter(instrument_ids))
+        got_list_all = probe_boolean_field_status(ro, "st_unique", "flag", day, instrument_ids)
+        assert got_iter_all == expected_all == got_list_all
+        assert list(got_iter_all) == list(got_list_all) == instrument_ids
+        assert probe_boolean_field_status(ro, "st_unique", "flag", day, iter(["B", "A"])) == {"B": "false", "A": "true"}
+        assert list(probe_boolean_field_status(ro, "st_unique", "flag", day, iter(["B", "A"]))) == ["B", "A"]
+        proxy = _CountingConn(ro)
+        assert probe_boolean_field_status(proxy, "st_unique", "flag", day, iter([])) == {}
+        assert not any("unnest" in s.lower() or "group by" in s.lower() for s in proxy.executed_sqls)
+        with pytest.raises(MissingNativeFieldError, match="out_of_coverage"):
+            probe_boolean_field_status(ro, "st_unique", "flag", date(2025, 1, 10), iter([]))
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            probe_boolean_field_status(ro, "st_dup", "flag", day, iter(["A"]))
+        with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
+            probe_boolean_field_status(ro, "st_dup", "flag", day, ["A"])
+
