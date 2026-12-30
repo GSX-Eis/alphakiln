@@ -1801,3 +1801,143 @@ def test_g2b_2_spawn_workers_enforce_blas_threads_and_normal_budget(
             assert max(tr["blas"]) == 1
         if tr["openmp"]:
             assert max(tr["openmp"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# NERE-3750 Gate 1 R1 regressions (P0-1, P1-1..P1-4)
+# ---------------------------------------------------------------------------
+def test_g2b_r1_overlapping_serial_batches_restore_rlimit_and_env(tmp_path: Path) -> None:
+    """Gate 1 R1 P0-1 (CB-6): overlapping 1w batches serialize process-global guardrails and restore RLIMIT_AS & env."""
+    from threading import Event
+
+    try:
+        import resource as _res_mod
+    except ImportError:
+        _res_mod = None  # type: ignore[assignment]
+
+    has_rlimit = sys.platform.startswith("linux") and _res_mod is not None and hasattr(_res_mod, "RLIMIT_AS")
+    original = _res_mod.getrlimit(_res_mod.RLIMIT_AS) if has_rlimit else None
+    orig_mem_env = os.environ.get("QUANT_DATA_STORE_MEMORY_LIMIT")
+    a_active, b_active, a_done = Event(), Event(), Event()
+    b_rlimit_during: list[tuple[int, int]] = []
+
+    def run(name: str, mb: int, prerequisite: Event | None, ready: Event, release: Event, timeout: float) -> Any:
+        assert prerequisite is None or prerequisite.wait(5)
+
+        def build(*_: Any) -> Any:
+            ready.set()
+            if name == "b" and has_rlimit:
+                b_rlimit_during.append(_res_mod.getrlimit(_res_mod.RLIMIT_AS))
+            release.wait(timeout)
+            raise ValueError("probe complete")
+
+        return run_local_mp_batch(
+            [FactorBatchTask(name, "1d", "pool")], run_id=name, factor_factory=build,
+            store=MarketFactorValueStore(tmp_path / name, write_owner="probe"),
+            config=LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=mb),
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        b = pool.submit(run, "b", 64, a_active, b_active, a_done, 5)
+        try:
+            run("a", 512, None, a_active, b_active, 0.5)
+            a_done.set()
+            b.result(timeout=5)
+            assert os.environ.get("QUANT_DATA_STORE_MEMORY_LIMIT") == orig_mem_env
+            if has_rlimit:
+                assert b_rlimit_during and b_rlimit_during[0][0] != _res_mod.RLIM_INFINITY
+                assert _res_mod.getrlimit(_res_mod.RLIMIT_AS) == original
+        finally:
+            a_done.set()
+            if has_rlimit and original is not None:
+                _res_mod.setrlimit(_res_mod.RLIMIT_AS, original)
+
+
+def test_g2b_r1_mixed_batch_ids_skip_to_backup(tmp_path: Path, shared_calendar: SessionCalendar) -> None:
+    """Gate 1 R1 P1-1 (CB-4): attempt Parquet containing mixed batch_id rows is rejected in favor of healthy backup."""
+    cal = shared_calendar
+    store = MarketFactorValueStore(tmp_path / "store", write_owner="probe")
+    for seq in (1, 2):
+        df, rec = _build_cross_month_batch(cal, factor_id="alpha", batch_id=f"b-{seq}")
+        art = write_isolated_attempt(
+            store.attempts_root, run_id="mixed", worker_id="w",
+            attempt_seq=seq, df=df, identity_record=rec, calendar=cal,
+        )
+        if seq == 1:
+            table = pq.read_table(art.data_path)
+            idx = table.schema.get_field_index("batch_id")
+            values = table["batch_id"].to_pylist()
+            values[-1] = "other"
+            pq.write_table(table.set_column(idx, "batch_id", pa.array(values)), art.data_path)
+            manifest = json.loads(art.manifest_path.read_text(encoding="utf-8"))
+            manifest["data_sha256"] = hashlib.sha256(art.data_path.read_bytes()).hexdigest()
+            art.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = store.publish_isolated_attempts("mixed", calendar=cal)
+    assert result.selected_attempts == {"alpha": "attempt_02_w"}
+    assert any(s["attempt_id"] == "attempt_01_w" and s["reason"] == "payload_batch_id_mismatch" for s in result.skipped_attempts)
+    assert store.verify_store()["ok"] is True
+
+
+def test_g2b_r1_uncommittable_run_preserves_revision_ledger(tmp_path: Path, shared_calendar: SessionCalendar) -> None:
+    """Gate 1 R1 P1-2 (CB-4): fail-closed publish with no committable attempts must not mutate revision_bindings.jsonl."""
+    cal = shared_calendar
+    store = MarketFactorValueStore(tmp_path / "store", write_owner="probe")
+    df, _ = _build_cross_month_batch(cal, factor_id="alpha", batch_id="b-1")
+    write_isolated_attempt(
+        store.attempts_root, run_id="missing", worker_id="w",
+        attempt_seq=1, df=df, calendar=cal,
+    )
+    tail = b'{"partial":'
+    store.revision_bindings_path.write_bytes(tail)
+    with pytest.raises(AttemptPublishError):
+        store.publish_isolated_attempts("missing", calendar=cal)
+    assert store.revision_bindings_path.read_bytes() == tail
+
+
+def test_g2b_r1_core_install_clamps_loaded_blas(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-3 (CB-6): core install exposes threadpoolctl and clamps loaded BLAS threads to 1 then restores."""
+    from threadpoolctl import threadpool_info, threadpool_limits
+
+    def blas_counts() -> list[int]:
+        return [int(p["num_threads"]) for p in threadpool_info() if p.get("user_api") == "blas"]
+
+    seen: list[int] = []
+
+    def build(*_: Any) -> Any:
+        seen.extend(blas_counts())
+        raise ValueError("probe complete")
+
+    with threadpool_limits(limits=2, user_api="blas"):
+        before = blas_counts()
+        if sys.platform.startswith("linux"):
+            assert before and min(before) == 2
+        run_local_mp_batch(
+            [FactorBatchTask("alpha", "1d", "pool")], run_id="blas", factor_factory=build,
+            store=MarketFactorValueStore(tmp_path / "store", write_owner="probe"),
+            config=LocalMpBatchConfig(max_workers=1),
+        )
+        if before:
+            assert seen and max(seen) == 1
+            assert blas_counts() == before
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS fallback")
+def test_g2b_r1_macos_worker_reports_process_memory_overage(tmp_path: Path) -> None:
+    """Gate 1 R1 P1-4 (CB-6): macOS fallback monitors live process malloc delta and rejects over-budget factor before gate."""
+    def build(*_: Any) -> Any:
+        return SimpleNamespace(allocation=np.full(72 * 1024**2, 1, dtype=np.uint8))
+
+    def gate(factors: list[Any]) -> list[Any]:
+        return [SimpleNamespace(ok=False, failure_reason="reached_gate") for _ in factors]
+
+    result = run_local_mp_batch(
+        [FactorBatchTask("alpha", "1d", "pool")], run_id="mac_budget",
+        store=MarketFactorValueStore(tmp_path / "store", write_owner="probe"),
+        factor_factory=build, verify_batch_fn=gate,
+        config=LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=64),
+    )
+    assert not result.ok
+    assert any(
+        e["factor_id"] == "alpha" and ("memory" in e["error"].lower() or "allocate" in e["error"].lower())
+        for e in result.errors
+    )

@@ -109,7 +109,8 @@ def write_isolated_attempt(
     else:
         for col in ("factor_id", "factor_identity_hash", "frequency", "session_view"):
             if not _validate_text_series(df[col], col): raise ValueError(f"Single attempt must share one {col}")
-        _validate_text_series(df["batch_id"], "batch_id")
+    if not _validate_text_series(df["batch_id"], "batch_id"):
+        raise ValueError("Single attempt must share one batch_id")
     fid, fhash = validate_factor_id(str(df["factor_id"].iloc[0])), validate_sha256_hex(str(df["factor_identity_hash"].iloc[0]), "factor_identity_hash")
     parsed_freq, view = Frequency.parse(str(df["frequency"].iloc[0])), _require_nonempty_str(str(df["session_view"].iloc[0]), "session_view")
     if not parsed_freq.is_valid or view not in VALID_VIEWS: raise ValueError(f"Invalid frequency={df['frequency'].iloc[0]!r} or session_view={view!r}")
@@ -263,6 +264,7 @@ def _load_validated_attempt(
         df = pq.read_table(str(data_path)).to_pandas()
         if len(df) != row_count or any(c not in df.columns for c in TABLE_COLUMNS): return None, "corrupt_parquet_payload", parsed_fid
         if not bool((df["factor_id"] == fid).all()) or not bool((df["factor_identity_hash"] == fhash).all()): return None, "payload_identity_mismatch", parsed_fid
+        if not bool((df["batch_id"] == batch_id).all()): return None, "payload_batch_id_mismatch", parsed_fid
         clean = _prepare_batch(df, calendar=fcal)
         if clean.frequency != parsed_freq.canonical or clean.session_view != view or clean.batch_id != batch_id:
             return None, "payload_manifest_mismatch", parsed_fid
@@ -340,10 +342,6 @@ class AttemptPublisher:
         if not valid_by_factor: raise AttemptPublishError(f"No valid complete attempts found under {run_dir}; skipped={skipped}")
         receipts, selected = {}, {}
         with self.store._write_lock():
-            ledger._trim_unterminated_trailing_line(self.store.identities_path)
-            ledger._trim_unterminated_trailing_line(self.store.batches_path)
-            if (rev_path := getattr(self.store, "revision_bindings_path", None)) is not None:
-                ledger._trim_unterminated_trailing_line(rev_path)
             identities, committed_batches = self.store._load_committed_state()
             committable_by_factor: dict[str, list[_ValidatedAttempt]] = {}
             for fid, cands in sorted(valid_by_factor.items()):
@@ -360,6 +358,10 @@ class AttemptPublisher:
                 raise AttemptPublishError(f"All attempts uncommittable/corrupt for factor(s) {orphaned}; skipped={skipped}")
             if not committable_by_factor:
                 raise AttemptPublishError(f"No committable complete attempts found under {run_dir}; skipped={skipped}")
+            ledger._trim_unterminated_trailing_line(self.store.identities_path)
+            ledger._trim_unterminated_trailing_line(self.store.batches_path)
+            if (rev_path := getattr(self.store, "revision_bindings_path", None)) is not None:
+                ledger._trim_unterminated_trailing_line(rev_path)
             winners = {fid: min(cands, key=lambda x: x.sort_key) for fid, cands in sorted(committable_by_factor.items())}
             run_bids = {c.batch_id for cands in committable_by_factor.values() for c in cands}
             cleaned = writer._cleanup_uncommitted_owned_locked(self.store.root, self.store.parquet_root, committed_batches, self.write_owner)

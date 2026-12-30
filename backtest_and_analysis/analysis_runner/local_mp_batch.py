@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from backtest_and_analysis._local_mp_worker import (
-    MIN_WORKER_MEMORY_LIMIT_MB, REQUIRED_THREAD_ENV_VARS, WORKER_THREAD_ENV_VARS, _TASK_RUNTIME_ERRORS,
+    MIN_WORKER_MEMORY_LIMIT_MB, REQUIRED_THREAD_ENV_VARS, WORKER_THREAD_ENV_VARS,
+    _PROCESS_RESOURCE_GUARD_LOCK, _TASK_RUNTIME_ERRORS,
     FactorBatchTask, ShardExecutionReport, _apply_worker_env, _execute_shard_job, _format_runtime_error,
     _worker_thread_limits, configure_worker_duckdb_connection, open_worker_readonly_duckdb,
     validate_worker_memory_limit_mb,
@@ -51,12 +52,13 @@ class LocalMpBatchResult:
 @contextmanager
 def _worker_thread_env(memory_limit_mb: int):
     keys = WORKER_THREAD_ENV_VARS + ("QUANT_DATA_STORE_MEMORY_LIMIT",)
-    prev = {k: os.environ.get(k) for k in keys}; _apply_worker_env(memory_limit_mb)
-    try:
-        with _worker_thread_limits():
-            yield
-    finally:
-        for k, old in prev.items(): os.environ.pop(k, None) if old is None else os.environ.__setitem__(k, old)
+    with _PROCESS_RESOURCE_GUARD_LOCK:
+        prev = {k: os.environ.get(k) for k in keys}; _apply_worker_env(memory_limit_mb)
+        try:
+            with _worker_thread_limits():
+                yield
+        finally:
+            for k, old in prev.items(): os.environ.pop(k, None) if old is None else os.environ.__setitem__(k, old)
 
 
 def route_factor_shards(tasks: Sequence[FactorBatchTask], *, max_workers: int, batch_size: int) -> list[list[tuple[int, FactorBatchTask]]]:
