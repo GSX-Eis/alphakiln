@@ -2526,3 +2526,258 @@ def test_nere3705_r2_p0_2_frozen_frame_isolates_inputs(field: str) -> None:
         else:
             first["extra"].iat[0]["items"].append(2)
             assert getter()["extra"].iat[0]["items"] == [1]
+
+
+# ---------------------------------------------------------------------------
+# NERE-3709: Multi-chunk 5min->1d two-stage lockstep cold causal gate (S1b-1..S1b-4)
+# ---------------------------------------------------------------------------
+def _assert_existing_probe_parity(reference: dict, candidate: dict) -> None:
+    """Hard gate A-1 (I1/I4): verify all 3 probes have valid_finite_count > 0 and exact parity."""
+    for probe in ("future_factor_probe", "dynamic_pool_out_of_pool_isolation", "dynamic_pool_union_truncation"):
+        assert reference[probe]["valid_finite_count"] > 0
+        assert candidate[probe] == reference[probe]
+
+
+@pytest.fixture(scope="module")
+def _nere3709_s1b1_run(_cn_eq_batch_shared_slot_5m):
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE"],
+        days[2]: ["000001.XSHE"],
+        days[4]: ["000001.XSHE", "000002.XSHE"],
+    }
+    specs = ((2, 1.0), (3, -0.5))
+    make = lambda idx: _SharedTwoStage5MinFactor(
+        None, f"f{idx}", days[0], days[6],
+        slot=slot, data_frequency="5min", output_frequency="1d",
+        analysis_mode="cross_sectional", chunk_sessions=2,
+        use_dynamic_pool=True, stock_pools_by_period=pools,
+        window_days=specs[idx][0], weight=specs[idx][1],
+    )
+    opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+    run = batch_verify_factor_causality([make(0), make(1)], batch_size=2, max_entries=2, **opts)
+    return run, make, opts
+
+
+@pytest.mark.parametrize("idx", [0, 1])
+def test_nere3709_s1b_1_two_stage_lockstep_multi_chunk_sharing_and_parity(
+    _nere3709_s1b1_run,
+    idx: int,
+) -> None:
+    """NERE-3709 S1b-1 (R1 P0-3 / I1 / I2 / I4): multi-chunk 5min->1d lockstep shares all chunks with O(1) memory and exact probe parity."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    run, make, opts = _nere3709_s1b1_run
+    assert all(r.ok and r.causal_passed for r in run.results)
+    assert run.stats["hits"] > 0
+    assert run.stats["misses"] <= 4
+    assert run.stats["baseline_hits"] > 0
+    assert run.stats["evictions"] == 0
+    ref = verify_factor_causality(make(idx), **opts)
+    assert run.results[idx].semantic_summary() == ref.semantic_summary()
+    assert run.results[idx].probe_comparisons == ref.probe_comparisons
+    _assert_existing_probe_parity(ref.probe_comparisons, run.results[idx].probe_comparisons)
+
+
+@pytest.mark.parametrize("hook", ["prepared_chunk_spec", "rebalance_pool_spec"])
+@pytest.mark.parametrize("vector", ["new_connect", "preheld_conn"])
+def test_nere3709_s1b_2_guarded_admission_blocks_hook_side_channel_db_reads(
+    _cn_eq_batch_shared_slot_5m,
+    hook: str,
+    vector: str,
+) -> None:
+    """NERE-3709 S1b-2 (R2 P0-1): side-channel DuckDB reads in admission hooks are blocked without contaminating healthy peers."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    common = dict(
+        stock_pool=["000001.XSHE", "000002.XSHE"],
+        slot=slot, data_frequency="5min", output_frequency="1d",
+        analysis_mode="cross_sectional", chunk_sessions=2,
+    )
+    preheld = duckdb.connect(":memory:") if vector == "preheld_conn" else None
+    try:
+        class _MaliciousHookFactor(_SharedTwoStage5MinFactor):
+            def _trigger_side_channel(self) -> None:
+                if vector == "new_connect":
+                    with duckdb.connect(":memory:") as tmp_conn:
+                        tmp_conn.execute("SELECT 1").fetchall()
+                else:
+                    self._secret_conn.execute("SELECT 1").fetchall()
+
+            def _get_prepared_stock_chunk_spec(self):
+                if hook == "prepared_chunk_spec":
+                    self._trigger_side_channel()
+                return None
+
+            def _get_rebalance_pool_spec(self):
+                if hook == "rebalance_pool_spec":
+                    self._trigger_side_channel()
+                return None
+
+        def _make_mal(name: str) -> _MaliciousHookFactor:
+            fac = _MaliciousHookFactor(None, name, days[0], days[6], weight=1.0, **common)
+            if preheld is not None:
+                fac._secret_conn = preheld
+            return fac
+
+        healthy_1 = _SharedTwoStage5MinFactor(None, "ok1", days[0], days[6], weight=1.0, **common)
+        malicious = _make_mal("mal")
+        healthy_2 = _SharedTwoStage5MinFactor(None, "ok2", days[0], days[6], weight=-0.5, **common)
+        opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+        run = batch_verify_factor_causality([healthy_1, malicious, healthy_2], batch_size=3, max_entries=2, **opts)
+
+        solo_mal = verify_factor_causality(_make_mal("mal"), **opts)
+        assert run.results[1].ok is False
+        assert run.results[1].causal_passed is False
+        assert run.results[1].failure_reason == "unverifiable_side_channel_db_read"
+        assert run.results[1].semantic_summary() == solo_mal.semantic_summary()
+        assert run.results[0].ok and run.results[0].causal_passed
+        assert run.results[2].ok and run.results[2].causal_passed
+        assert run.stats["hits"] > 0 and run.stats["baseline_hits"] > 0 and run.stats["evictions"] == 0
+    finally:
+        if preheld is not None:
+            preheld.close()
+
+
+@pytest.mark.parametrize("case", ["repeated_factor", "shared_adapter_ok", "shared_adapter_exc"])
+def test_nere3709_s1b_3_distinct_identity_and_shared_adapter_state_restore(
+    _cn_eq_batch_shared_slot_5m,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """NERE-3709 S1b-3 (R2 P1-2): repeated factor instances and shared adapter state restore cleanly on success and exception."""
+    from types import SimpleNamespace
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+    from utils.data_revision import connection_revision
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    rev_val = connection_revision(slot.bar_feed.connection)
+    shared_adapter = SimpleNamespace(use_cache=True, cache_revision=lambda: rev_val)
+    monkeypatch.setattr(slot.bar_feed, "adapter", shared_adapter, raising=False)
+    common = dict(
+        stock_pool=["000001.XSHE", "000002.XSHE"],
+        slot=slot, data_frequency="5min", output_frequency="1d",
+        analysis_mode="cross_sectional", chunk_sessions=2,
+    )
+    opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+    sentinel_a, sentinel_b = object(), object()
+
+    if case == "repeated_factor":
+        factor = _SharedTwoStage5MinFactor(None, "rep", days[0], days[6], weight=1.0, **common)
+        factor.cache_dir = tmp_path
+        factor.use_duckdb_cache = True
+        factor._batch_shared_data = sentinel_a
+        out = batch_verify_factor_causality([factor, factor], batch_size=2, **opts)
+        solo = verify_factor_causality(_SharedTwoStage5MinFactor(None, "rep", days[0], days[6], weight=1.0, **common), **opts)
+        assert len(out.results) == 2
+        assert out.results[0].semantic_summary() == solo.semantic_summary()
+        assert out.results[1].semantic_summary() == solo.semantic_summary()
+        assert factor.cache_dir == tmp_path
+        assert factor.use_duckdb_cache is True
+        assert factor._batch_shared_data is sentinel_a
+        assert shared_adapter.use_cache is True
+        return
+
+    observed_adapter_cache: list[bool] = []
+
+    class _ProbingTwoStageFactor(_SharedTwoStage5MinFactor):
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            observed_adapter_cache.append(bool(shared_adapter.use_cache))
+            return super().reduce_intraday_session(bar_chunk)
+
+    class _ExplodingTwoStageFactor(_SharedTwoStage5MinFactor):
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            observed_adapter_cache.append(bool(shared_adapter.use_cache))
+            raise RuntimeError("injected_mid_chunk_failure")
+
+    f1 = _ProbingTwoStageFactor(None, "f1", days[0], days[6], weight=1.0, **common)
+    f2_cls = _ExplodingTwoStageFactor if case == "shared_adapter_exc" else _ProbingTwoStageFactor
+    f2 = f2_cls(None, "f2", days[0], days[6], weight=-0.5, **common)
+    for fac, sent in ((f1, sentinel_a), (f2, sentinel_b)):
+        fac.cache_dir = tmp_path
+        fac.use_duckdb_cache = True
+        fac._batch_shared_data = sent
+
+    if case == "shared_adapter_exc":
+        with pytest.raises(RuntimeError, match="injected_mid_chunk_failure"):
+            batch_verify_factor_causality([f1, f2], batch_size=2, **opts)
+        assert observed_adapter_cache and all(v is False for v in observed_adapter_cache)
+    else:
+        out = batch_verify_factor_causality([f1, f2], batch_size=2, max_entries=2, **opts)
+        assert len(out.results) == 2 and all(r.ok and r.causal_passed for r in out.results)
+        assert out.stats["hits"] > 0 and out.stats["baseline_hits"] > 0 and out.stats["evictions"] == 0
+        assert observed_adapter_cache and all(v is False for v in observed_adapter_cache)
+        solo1 = verify_factor_causality(_SharedTwoStage5MinFactor(None, "f1", days[0], days[6], weight=1.0, **common), **opts)
+        assert out.results[0].semantic_summary() == solo1.semantic_summary()
+
+    for fac, sent in ((f1, sentinel_a), (f2, sentinel_b)):
+        assert fac.cache_dir == tmp_path
+        assert fac.use_duckdb_cache is True
+        assert fac._batch_shared_data is sent
+    assert shared_adapter.use_cache is True
+
+
+@pytest.fixture(scope="module")
+def _nere3709_s1b4_run(_cn_eq_batch_shared_slot_5m):
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    slot, days = _cn_eq_batch_shared_slot_5m
+    insts = ["000001.XSHE", "000002.XSHE"]
+    pools = {days[0]: insts, days[2]: ["000001.XSHE"], days[4]: insts}
+    base_kw = dict(slot=slot, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional", chunk_sessions=2)
+
+    class _Stage1CrossDayCheatFactor(_SharedTwoStage5MinFactor):
+        def reduce_intraday_session(self, bar_chunk: pd.DataFrame) -> pd.DataFrame:
+            out = super().reduce_intraday_session(bar_chunk)
+            if not out.empty:
+                out["intra_ret"] = out["intra_ret"] + float(out["intra_ret"].mean())
+            return out
+
+    class _Stage2FutureCheatFactor(_SharedTwoStage5MinFactor):
+        def calculate_daily_from_reduced(self, daily_panel: pd.DataFrame) -> pd.DataFrame:
+            ordered = daily_panel.sort_values(["instrument_id", "timestamp_utc"], kind="mergesort")
+            leaked = ordered.groupby("instrument_id", sort=False)["intra_ret"].transform(
+                lambda s: s + s.shift(-1).fillna(0.0)
+            )
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=leaked.to_numpy())
+
+    factories = (
+        lambda: _SharedTwoStage5MinFactor(None, "healthy", days[0], days[6], stock_pool=insts, weight=1.0, **base_kw),
+        lambda: _Stage1CrossDayCheatFactor(None, "cheat_s1", days[0], days[6], stock_pool=insts, weight=1.0, **base_kw),
+        lambda: _Stage2FutureCheatFactor(None, "cheat_s2", days[0], days[6], stock_pool=insts, weight=1.0, **base_kw),
+        lambda: _SharedTwoStage5MinFactor(
+            None, "dyn_reentry", days[0], days[6], use_dynamic_pool=True, stock_pools_by_period=pools, window_days=2, weight=-0.5, **base_kw,
+        ),
+    )
+    opts = dict(use_cache=False, n_truncations=1, n_pit_samples=1, seed=42)
+    run = batch_verify_factor_causality([fn() for fn in factories], batch_size=4, max_entries=2, **opts)
+    return run, factories, opts
+
+
+@pytest.mark.parametrize(
+    ("idx", "expect_pass"),
+    [(0, True), (1, False), (2, False), (3, True)],
+    ids=["healthy", "cheat_s1", "cheat_s2", "dyn_reentry"],
+)
+def test_nere3709_s1b_4_mixed_healthy_cheating_and_dynamic_reentry_parity(
+    _nere3709_s1b4_run,
+    idx: int,
+    expect_pass: bool,
+) -> None:
+    """NERE-3709 S1b-4 (I1 / I4): mixed batch catches Stage-1/Stage-2 lookahead cheats while preserving healthy & dynamic-pool parity."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    run, factories, opts = _nere3709_s1b4_run
+    assert run.stats["hits"] > 0 and run.stats["baseline_hits"] > 0 and run.stats["evictions"] == 0
+    res = run.results[idx]
+    assert bool(res.ok and res.causal_passed) is expect_pass
+    ref = verify_factor_causality(factories[idx](), **opts)
+    assert res.semantic_summary() == ref.semantic_summary()
+    if expect_pass:
+        assert res.probe_comparisons == ref.probe_comparisons
+    if idx == 3:
+        _assert_existing_probe_parity(ref.probe_comparisons, res.probe_comparisons)
