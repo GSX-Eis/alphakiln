@@ -611,8 +611,11 @@ def test_b4_intraday_split_clocks_and_invalid_bounds(tmp_path: Path) -> None:
     p.write_text(json.dumps(s), encoding="utf-8")
     v_ok = evaluate_gate_v2(_req("bar_evaluation_summary", p, "p_is"), profiles_dir=tmp_path)
     assert v_ok.status == "passed" and v_ok.checks["ic"].statistic == pytest.approx(0.05)
+    # Narrow window without verified availability clocks fails closed.
     v_sub = evaluate_gate_v2(_req("bar_evaluation_summary", p, "p_is", start="2020-01-03"), profiles_dir=tmp_path)
-    assert v_sub.status == "passed" and v_sub.checks["ic"].statistic == pytest.approx(0.04928571428571429)
+    assert v_sub.status == "indeterminate" and v_sub.reason == "split_extends_beyond_window"
+    assert v_sub.checks["ic"].statistic is None
+    assert v_sub.statistics["n_valid"] is None
 
     s_bad = _bar_summary(_IS_DAYS, oos_rows=_OOS_DAYS)
     s_bad["splits"]["train"]["train_end"] = s_bad["splits"]["oos"]["train_end"] = "2020-01-18"
@@ -1651,6 +1654,7 @@ def test_nere3570_h4_reverse_positive_ic_ratio_uses_purged_negative_fraction(
     ("c6_above_one_purged", 2, True, 1.5, "purged_train_series_unavailable"),
     ("c6_bool_purged", 2, True, True, "purged_train_series_unavailable"),
     ("c6_legacy_unpurged_no_cs", 0, False, "__omit__", "positive_ic_ratio_missing"),
+    ("c6_legacy_unpurged_with_cs", 0, True, "__omit__", "positive_ic_ratio_missing"),
 ])
 def test_nere3570_h4_reverse_positive_ic_ratio_missing_or_invalid_fails_closed(
     tmp_path: Path, case_id: str, split_purged: int, with_cs: bool, neg_val: Any, exp_reason: str,
@@ -1729,3 +1733,223 @@ def test_nere3570_h4_reverse_ic_uses_actual_purge(tmp_path: Path, future_ic: int
         profiles_dir=tmp_path,
     )
     assert (v.status, v.checks["pos"].statistic) == ("passed", 0.5)
+
+
+def _write_and_ingest_bar_eval(
+    tmp_path: Path, name: str, ev: Any, cal: Any,
+) -> tuple[Path, Path, str]:
+    from backtest_and_analysis.bar_evaluation import ingest_evaluation
+    from backtest_and_analysis.time_series import (
+        RESULT_SCHEMA_VERSION, ResultIdentity, write_evaluation_artifacts,
+    )
+
+    out_dir = tmp_path / name
+    ident = ResultIdentity(
+        hashlib.sha256(name.encode("utf-8")).hexdigest(),
+        {"bars": "b" * 64},
+        cal.calendar_hash,
+        "test",
+        RESULT_SCHEMA_VERSION,
+    )
+    paths = write_evaluation_artifacts(ev, out_dir, result_identity=ident)
+    db_path = tmp_path / f"{name}.duckdb"
+    receipt = ingest_evaluation(
+        db_path, out_dir, artifacts=paths,
+        expected_hashes={k: _sha(Path(v)) for k, v in paths.items()},
+    )
+    return Path(paths["summary"]), db_path, receipt.identity_hash
+
+
+@pytest.mark.parametrize("direction", [-1, "auto_from_is_mean_ic"])
+@pytest.mark.parametrize("shock", [1, -1])
+def test_nere3720_p0_1_zero_purge_availability_clock_parity(
+    tmp_path: Path, direction: int | str, shock: int,
+) -> None:
+    """NERE-3720 P0-1 (I1/I2): zero-purge train gate consumes availability-clocked splits across JSON & DuckDB."""
+    import pandas as pd
+    from backtest_and_analysis.time_series import BarReturnLabeler, evaluate_bars
+    from utils.session_calendar import SessionCalendar
+
+    times = pd.date_range("2026-01-02", periods=8, freq="h", tz="UTC")
+    cal = SessionCalendar("UTC_24X7", "2026-01-02", "2026-01-02")
+    _prof(tmp_path, "reverse", [_chk("pos", "positive_ic_ratio", ">=", 0.9, seg="train")])
+    bars = pd.DataFrame([
+        dict(
+            timestamp_utc=t, instrument_id=a, frequency="1h",
+            open=100.0, high=105.0, low=95.0,
+            close=100.0 + r * (shock if i == 4 else -1),
+            volume=10.0, is_complete=True, factor_value=float(r),
+            source="synthetic", data_version="v1",
+        )
+        for i, t in enumerate(times) for r, a in enumerate("ABCD", 1)
+    ])
+    ev = evaluate_bars(
+        bars, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode="cross_sectional",
+        n_quantiles=2, split={"train_end": times[3], "oos_start": times[5]},
+    )
+    assert ev.splits["train"]["horizons"][0]["split_purged_count"] == 0
+    sum_path, db_path, id_hash = _write_and_ingest_bar_eval(tmp_path, f"s_{shock}_{direction}", ev, cal)
+    for kind, path, ref_extra in (
+        ("bar_evaluation_summary", sum_path, {}),
+        ("duckdb_bar_evaluation", db_path, {"identity_hash": id_hash}),
+    ):
+        req = _req(
+            kind, path, "reverse", direction=direction,
+            start="2026-01-02", end="2026-01-02", ref_extra=ref_extra,
+        )
+        verdict = evaluate_gate_v2(req, profiles_dir=tmp_path)
+        chk = verdict.checks["pos"]
+        assert (verdict.status, chk.status, chk.statistic) == ("passed", "passed", pytest.approx(1.0))
+        assert verdict.statistics["resolved_direction"] == -1
+
+
+@pytest.mark.parametrize("direction", [-1, "auto_from_is_mean_ic"])
+def test_nere3720_p0_1_zero_purge_entry_offset_2_parity(
+    tmp_path: Path, direction: int | str,
+) -> None:
+    """NERE-3720 P0-1 (I1/I2): entry_offset_bars=2 zero-purge train ratio matches splits['train'] (2/3, not 0.75)."""
+    import pandas as pd
+    from backtest_and_analysis.time_series import BarReturnLabeler, evaluate_bars
+    from utils.session_calendar import SessionCalendar
+
+    times = pd.date_range("2026-01-02", periods=8, freq="h", tz="UTC")
+    cal = SessionCalendar("UTC_24X7", "2026-01-02", "2026-01-02")
+    _prof(tmp_path, "reverse", [_chk("pos", "positive_ic_ratio", ">=", 0.6, seg="train")])
+    # Bar 2 (avail 03:00, enters 04:00, exits 05:00) gets +1 IC; bars 0, 1, 3 get -1 IC.
+    # splits['train'] has bars {0, 1, 2} -> negative_fraction = 2/3, whereas cross_sections <= 03:00 gives 3/4.
+    bars = pd.DataFrame([
+        dict(
+            timestamp_utc=t, instrument_id=a, frequency="1h",
+            open=100.0, high=105.0, low=95.0,
+            close=100.0 + r * (1 if i == 4 else -1),
+            volume=10.0, is_complete=True, factor_value=float(r),
+            source="synthetic", data_version="v1",
+        )
+        for i, t in enumerate(times) for r, a in enumerate("ABCD", 1)
+    ])
+    ev = evaluate_bars(
+        bars, labeler=BarReturnLabeler(cal, entry_offset_bars=2, horizons=[1]),
+        analysis_mode="cross_sectional", n_quantiles=2,
+        split={"train_end": times[3], "oos_start": times[5]},
+    )
+    assert ev.splits["train"]["horizons"][0]["split_purged_count"] == 0
+    assert ev.splits["train"]["horizons"][0]["ic"]["negative_fraction"] == pytest.approx(2 / 3)
+    sum_path, db_path, id_hash = _write_and_ingest_bar_eval(tmp_path, f"off2_{direction}", ev, cal)
+    for kind, path, ref_extra in (
+        ("bar_evaluation_summary", sum_path, {}),
+        ("duckdb_bar_evaluation", db_path, {"identity_hash": id_hash}),
+    ):
+        req = _req(
+            kind, path, "reverse", direction=direction,
+            start="2026-01-02", end="2026-01-02", ref_extra=ref_extra,
+        )
+        verdict = evaluate_gate_v2(req, profiles_dir=tmp_path)
+        chk = verdict.checks["pos"]
+        assert (verdict.status, chk.status, chk.statistic) == ("passed", "passed", pytest.approx(2 / 3))
+
+
+@pytest.mark.parametrize("direction", [-1, "auto_from_is_mean_ic"])
+def test_nere3720_p0_1_zero_purge_narrow_window_boundary(
+    tmp_path: Path, direction: int | str,
+) -> None:
+    """NERE-3720 P0-1 (I1/I2): narrow zero-purge window touching train_end fails closed; strictly earlier passes."""
+    import pandas as pd
+    from backtest_and_analysis.time_series import BarReturnLabeler, evaluate_bars
+    from utils.session_calendar import SessionCalendar
+
+    times = pd.date_range("2026-01-01 20:00", periods=12, freq="h", tz="UTC")
+    cal = SessionCalendar("UTC_24X7", "2026-01-01", "2026-01-02")
+    _prof(tmp_path, "reverse", [_chk("pos", "positive_ic_ratio", ">=", 0.9, seg="train")])
+    # times[4] == 2026-01-02T00:00Z, times[7] == 2026-01-02T03:00Z, times[9] == 2026-01-02T05:00Z.
+    bars = pd.DataFrame([
+        dict(
+            timestamp_utc=t, instrument_id=a, frequency="1h",
+            open=100.0, high=105.0, low=95.0,
+            close=100.0 + r * (1 if i == 8 else -1),
+            volume=10.0, is_complete=True, factor_value=float(r),
+            source="synthetic", data_version="v1",
+        )
+        for i, t in enumerate(times) for r, a in enumerate("ABCD", 1)
+    ])
+    ev = evaluate_bars(
+        bars, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode="cross_sectional",
+        n_quantiles=2, split={"train_end": times[7], "oos_start": times[9]},
+    )
+    assert ev.splits["train"]["horizons"][0]["split_purged_count"] == 0
+    sum_path, _, _ = _write_and_ingest_bar_eval(tmp_path, f"narrow_{direction}", ev, cal)
+    # With verified calendar_identity, narrow windows filter by availability clock (excluding 03:00->04:00).
+    for win_day in ("2026-01-02", "2026-01-01"):
+        v_ver = evaluate_gate_v2(
+            _req("bar_evaluation_summary", sum_path, "reverse", direction=direction, start=win_day, end=win_day),
+            profiles_dir=tmp_path,
+        )
+        assert (v_ver.status, v_ver.checks["pos"].statistic) == ("passed", pytest.approx(1.0))
+    # Without verifiable calendar_identity, narrow zero-purge window fails closed.
+    raw = json.loads(sum_path.read_text(encoding="utf-8"))
+    raw["calendar_identity"] = {}
+    unver_path = tmp_path / f"narrow_unver_{direction}.json"
+    unver_path.write_text(json.dumps(raw), encoding="utf-8")
+    v_unver = evaluate_gate_v2(
+        _req("bar_evaluation_summary", unver_path, "reverse", direction=direction, start="2026-01-02", end="2026-01-02"),
+        profiles_dir=tmp_path,
+    )
+    assert v_unver.status == "indeterminate" and v_unver.reason == "split_extends_beyond_window"
+    assert v_unver.checks["pos"].statistic is None and v_unver.statistics["n_valid"] is None
+
+
+@pytest.fixture(scope="module")
+def _nere3720_overnight_cme_fixture(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, list[tuple[Path, Path, str]]]:
+    import pandas as pd
+    from backtest_and_analysis.time_series import BarReturnLabeler, evaluate_bars
+    from utils.session_calendar import SessionCalendar
+
+    root = tmp_path_factory.mktemp("nere3720_cme")
+    cal = SessionCalendar("CME", "2026-01-05", "2026-01-06")
+    times = cal.bar_grid("4h").timestamp_utc
+    _prof(root, "p", [
+        _chk("pos", "positive_ic_ratio", ">=", 0.9, seg="train"),
+        _chk("n", "valid_cross_sections", ">=", 1, seg="train"),
+    ])
+    artifacts: list[tuple[Path, Path, str]] = []
+    for shock in (-1, 1):
+        bars = pd.DataFrame([
+            dict(
+                timestamp_utc=t, instrument_id=a, frequency="4h", open=100.0, high=105.0, low=95.0,
+                close=100.0 + r * (shock if i == 7 else -1), volume=10.0, is_complete=True,
+                factor_value=float(r), source="synthetic", data_version="v1",
+            )
+            for i, t in enumerate(times) for r, a in enumerate("ABCD", 1)
+        ])
+        ev = evaluate_bars(
+            bars, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode="cross_sectional",
+            n_quantiles=2, split={"train_end": "2026-01-06 01:00Z", "oos_start": "2026-01-06 10:00Z"},
+        )
+        assert ev.splits["train"]["horizons"][0]["split_purged_count"] == 0
+        artifacts.append(_write_and_ingest_bar_eval(root, f"shock_{shock}", ev, cal))
+    return root, artifacts
+
+
+@pytest.mark.parametrize("artifact_index", [0, 1], ids=["negative_shock", "positive_shock"])
+@pytest.mark.parametrize("direction", [-1, "auto_from_is_mean_ic"])
+@pytest.mark.parametrize("narrow", [True, False])
+def test_nere3720_overnight_train_clock(
+    _nere3720_overnight_cme_fixture: tuple[Path, list[tuple[Path, Path, str]]],
+    narrow: bool, direction: int | str, artifact_index: int,
+) -> None:
+    """NERE-3720 R1/R2 P0-1, P1-1..P1-3 (I1/I2): availability-clock split + original request window & aligned counts."""
+    root, artifacts = _nere3720_overnight_cme_fixture
+    summary, db, identity = artifacts[artifact_index]
+    start, end = ("2026-01-05", "2026-01-05") if narrow else ("2026-01-04", "2026-01-06")
+    expected = 4 if narrow else 5
+    for kind, path, ref in (
+        ("bar_evaluation_summary", summary, {}),
+        ("duckdb_bar_evaluation", db, {"identity_hash": identity}),
+    ):
+        req = _req(kind, path, direction=direction, start=start, end=end, ref_extra=ref)
+        verdict = evaluate_gate_v2(req, profiles_dir=root)
+        assert (verdict.status, verdict.checks["pos"].statistic) == ("passed", 1.0)
+        assert verdict.statistics["resolved_direction"] == -1
+        assert verdict.checks["n"].statistic == verdict.statistics["n_valid"] == expected
+        assert (verdict.statistics["n_total"], verdict.statistics["n_missing"]) == (expected + 1, 1)
