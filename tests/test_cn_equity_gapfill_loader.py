@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import date, timedelta
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import duckdb
 import pandas as pd
@@ -107,7 +109,8 @@ def test_tier1_specs_align_with_native_capability_and_protected_core_tables() ->
     assert {"sw_version", "source", "data_version"} <= set(
         get_table_spec("equity_industry_membership_1d").effective_not_null_columns
     )
-    assert set(list_table_specs()) == {s.dataset for s in TIER1_TABLE_SPECS}
+    assert {s.dataset for s in TIER1_TABLE_SPECS} <= set(list_table_specs())
+    assert len(list_table_specs()) == 26
 
 
 # ---------------------------------------------------------------------------
@@ -383,20 +386,20 @@ def test_ce6_i2_calendar_lossless_upgrade_and_guards(tmp_path: Path) -> None:
 
         # Missing day rejected; 3-col table preserved untouched.
         with pytest.raises(ValueError, match="I2 calendar gap"):
-            upgrade_trading_calendar(conn, gap_chunk)
+            upgrade_trading_calendar(conn, gap_chunk, expected_start_date=date(2025, 12, 29))
         # Overlap is_open flip rejected; 3-col table preserved untouched.
         with pytest.raises(ValueError, match="overlap conflict"):
-            upgrade_trading_calendar(conn, flip_chunk)
+            upgrade_trading_calendar(conn, flip_chunk, expected_start_date=date(2025, 12, 29))
         # Invalid prev_trade_date >= trade_date rejected.
         with pytest.raises(ValueError, match="order violation"):
-            upgrade_trading_calendar(conn, bad_order_chunk)
+            upgrade_trading_calendar(conn, bad_order_chunk, expected_start_date=date(2025, 12, 29))
         assert [r[0] for r in conn.execute("DESCRIBE main.ref_trading_calendar").fetchall()] == [
             "calendar_id", "trade_date", "is_open"
         ]
         assert conn.execute("SELECT count(*) FROM main.ref_trading_calendar").fetchone()[0] == len(old_df)
 
         # Valid wider 6-col upgrade succeeds losslessly (only net-new dates counted in inserted_rows).
-        rep = upgrade_trading_calendar(conn, full_chunk)
+        rep = upgrade_trading_calendar(conn, full_chunk, expected_start_date=date(2025, 12, 29))
         assert (rep.inserted_rows, rep.loaded_chunks, rep.skipped_chunks, rep.total_rows) == (
             len(full_df) - len(old_df), 1, 0, len(full_df)
         )
@@ -420,7 +423,7 @@ def test_ce6_i2_calendar_lossless_upgrade_and_guards(tmp_path: Path) -> None:
         assert {d.strftime("%Y-%m-%d") for d in cal.sessions()} == expected_open
 
         # Re-running same upgrade chunk is idempotent.
-        rep2 = upgrade_trading_calendar(conn, full_chunk)
+        rep2 = upgrade_trading_calendar(conn, full_chunk, expected_start_date=date(2025, 12, 29))
         assert (rep2.inserted_rows, rep2.loaded_chunks, rep2.skipped_chunks, rep2.total_rows) == (0, 0, 1, len(full_df))
 
 
@@ -547,7 +550,7 @@ def test_calendar_upgrade_preserves_existing_staging_name(tmp_path: Path) -> Non
     chunk = _write_chunk(tmp_path / "cal.parquet", _calendar_df(start, end, set()), chunk_id="cal")
     with duckdb.connect() as conn:
         conn.execute("CREATE TABLE main._ref_trading_calendar_upgrade_tmp AS SELECT 123 AS marker")
-        assert upgrade_trading_calendar(conn, chunk).total_rows == 2
+        assert upgrade_trading_calendar(conn, chunk, expected_start_date=start).total_rows == 2
         assert conn.execute("SELECT marker FROM main._ref_trading_calendar_upgrade_tmp").fetchall() == [(123,)]
 
 
@@ -560,7 +563,7 @@ def test_calendar_overlap_counts_only_new_dates(tmp_path: Path) -> None:
             "CREATE TABLE main.ref_trading_calendar AS SELECT "
             "'XSHG' AS calendar_id, DATE '2026-01-05' AS trade_date, true AS is_open"
         )
-        report = upgrade_trading_calendar(conn, chunk)
+        report = upgrade_trading_calendar(conn, chunk, expected_start_date=start)
         assert (report.inserted_rows, report.total_rows) == (1, 2)
         assert conn.execute("SELECT row_count FROM meta.imported_chunks WHERE chunk_id='cal'").fetchone() == (2,)
 
@@ -573,8 +576,8 @@ def test_calendar_import_accepts_all_closed_extension(tmp_path: Path) -> None:
     closed["prev_trade_date"], closed["next_trade_date"] = d6, d9
     chunk = _write_chunk(tmp_path / "closed.parquet", closed, chunk_id="closed")
     with duckdb.connect() as conn:
-        upgrade_trading_calendar(conn, base)
-        rep = upgrade_trading_calendar(conn, chunk)
+        upgrade_trading_calendar(conn, base, expected_start_date=d5)
+        rep = upgrade_trading_calendar(conn, chunk, expected_start_date=d5)
         assert (rep.inserted_rows, rep.total_rows) == (2, 4)
         assert conn.execute(
             "SELECT is_open FROM main.ref_trading_calendar WHERE trade_date >= DATE '2026-01-07' ORDER BY trade_date"
@@ -582,7 +585,7 @@ def test_calendar_import_accepts_all_closed_extension(tmp_path: Path) -> None:
 
     # Standalone all-closed calendar with no open days anywhere still fails closed on merged check.
     with duckdb.connect() as empty_conn, pytest.raises(ValueError, match="no open trading days"):
-        upgrade_trading_calendar(empty_conn, chunk)
+        upgrade_trading_calendar(empty_conn, chunk, expected_start_date=d7)
 
 
 @pytest.mark.parametrize("mode", ["registered_overwrite", "direct_spec", "kv_dataset_meta", "missing_target_no_dataset_meta"])
@@ -606,3 +609,182 @@ def test_registered_dataset_retarget_cannot_skip_missing_table(tmp_path: Path, m
             else:
                 target = register_table_spec(replace(original, table="renamed"), overwrite=True)
                 load_chunks(conn, target.dataset, [chunk])
+
+
+# ---------------------------------------------------------------------------
+# NERE-3755 Gate 2 fixes: CB1 cold-start auto-registration & CB7 calendar start boundary
+# ---------------------------------------------------------------------------
+def test_nere3755_cb1_cold_start_auto_registers_all_26_specs() -> None:
+    """NERE-3755 CB1: clean subprocess resolves all 26 specs and preserves _CheckedDatasetTableSpec CHECK constraints."""
+    script = (
+        "import json\n"
+        "from data_pipeline.loaders.cn_equity_gapfill_specs import get_table_spec, list_table_specs\n"
+        "specs = list_table_specs()\n"
+        "assert len(specs) == 26, len(specs)\n"
+        "mf = get_table_spec('flow.equity_money_flow_1d')\n"
+        "fac = get_table_spec('alt.equity_jq_factor_data_1d')\n"
+        "mac = get_table_spec('alt.macro_indicator_events')\n"
+        "emp = get_table_spec('alt.event_employee_info')\n"
+        "assert mf.qualified_name == 'flow.equity_money_flow_1d'\n"
+        "assert fac.qualified_name == 'alt.equity_jq_factor_data_1d'\n"
+        "mac_sql = mac.create_table_sql()\n"
+        "assert 'CHECK (' in mac_sql and \"'macro.MAC_LEND_RATE'\" in mac_sql, mac_sql\n"
+        "assert \"pub_date >= DATE '1990-01-01'\" in emp.create_table_sql()\n"
+        "print(json.dumps({'count': len(specs), 'mf': mf.qualified_name, 'fac': fac.qualified_name}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload == {
+        "count": 26,
+        "mf": "flow.equity_money_flow_1d",
+        "fac": "alt.equity_jq_factor_data_1d",
+    }
+
+
+def test_nere3755_cb1_money_flow_cli_from_cold_process(tmp_path: Path) -> None:
+    """NERE-3755 CB1 (Gate 1 R1 P1-2): cold `python -m` CLI directly loads Tier 2 Parquet without pre-calling list_table_specs."""
+    dataset = "flow.equity_money_flow_1d"
+    spec = get_table_spec(dataset)
+    path = tmp_path / "flow.parquet"
+    values = {
+        "instrument_id": "'000001.XSHE'",
+        "trade_date": "DATE '2025-01-02'",
+        "source": "'fixture'",
+        "data_version": "'v1'",
+    }
+    fields = ", ".join(f"CAST({values.get(c, 'NULL')} AS {t}) AS {c}" for c, t in spec.columns)
+    with duckdb.connect() as conn:
+        conn.execute(f"COPY (SELECT {fields}) TO ? (FORMAT PARQUET)", [str(path)])
+    db_path = tmp_path / "cold.duckdb"
+    sha = compute_file_sha256(path)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "data_pipeline.loaders.cn_equity_gapfill_loader",
+            "--dataset",
+            dataset,
+            "--db",
+            str(db_path),
+            "--parquet",
+            str(path),
+            "--chunk-id",
+            "flow",
+            "--sha256",
+            sha,
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    report = json.loads(proc.stdout)
+    assert (report["target_table"], report["inserted_rows"]) == (dataset, 1)
+    # Verify persisted row and idempotent replay without spawning a second heavy subprocess.
+    rep2 = load_gapfill_duckdb(db_path, dataset, [ChunkInput("flow", path, sha)])
+    assert (rep2.inserted_rows, rep2.skipped_chunks, rep2.total_rows) == (0, 1, 1)
+
+
+def test_nere3755_cb1_isolated_registry_preserves_custom_spec_without_clash() -> None:
+    """NERE-3755 CB1: auto-registration skips custom synthetic specs already registered in isolated test registries."""
+    custom = register_table_spec(_dividend_spec())
+    all_specs = list_table_specs()
+    assert all_specs[custom.dataset] == custom
+    assert get_table_spec("corp.corporate_dividend_events") == custom
+    assert get_table_spec("flow.equity_money_flow_1d").qualified_name == "flow.equity_money_flow_1d"
+    assert "CHECK (" in get_table_spec("alt.macro_indicator_events").create_table_sql()
+
+
+@pytest.mark.parametrize("seed_legacy", [False, True], ids=["empty_db", "legacy_3col_db"])
+def test_nere3755_cb7_calendar_upgrade_rejects_missing_contract_start_date(
+    tmp_path: Path, seed_legacy: bool
+) -> None:
+    """NERE-3755 CB7: default upgrade_trading_calendar rejects calendars starting after 2005-01-01 without modifying DB."""
+    short_df = _calendar_df(date(2005, 1, 2), date(2005, 1, 10), {date(2005, 1, 2), date(2005, 1, 3), date(2005, 1, 8), date(2005, 1, 9)})
+    short_chunk = _write_chunk(tmp_path / "cal_short.parquet", short_df, chunk_id="cal_short")
+
+    with duckdb.connect(str(tmp_path / f"cb7_{seed_legacy}.duckdb")) as conn:
+        if seed_legacy:
+            legacy_df = short_df.loc[short_df["trade_date"] >= date(2005, 1, 5), ["calendar_id", "trade_date", "is_open"]]
+            conn.execute("CREATE TABLE main.ref_trading_calendar (calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN)")
+            conn.register("_legacy", legacy_df)
+            conn.execute("INSERT INTO main.ref_trading_calendar SELECT * FROM _legacy")
+            conn.unregister("_legacy")
+            before_rows = conn.execute("SELECT * FROM main.ref_trading_calendar ORDER BY trade_date").fetchall()
+
+        with pytest.raises(ValueError, match="2005-01-01"):
+            upgrade_trading_calendar(conn, short_chunk)
+
+        if seed_legacy:
+            assert [r[0] for r in conn.execute("DESCRIBE main.ref_trading_calendar").fetchall()] == [
+                "calendar_id", "trade_date", "is_open"
+            ]
+            assert conn.execute("SELECT * FROM main.ref_trading_calendar ORDER BY trade_date").fetchall() == before_rows
+        else:
+            assert conn.execute(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='ref_trading_calendar'"
+            ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema='meta' AND table_name='imported_chunks'"
+        ).fetchone()[0] == 0
+
+
+def test_nere3755_cb7_calendar_upgrade_accepts_contract_start_extension_and_wider_existing(tmp_path: Path) -> None:
+    """NERE-3755 CB7: valid 2005-01-01 upgrade, future incremental extension, and wider pre-existing non-shrink all pass."""
+    closed = {date(2005, 1, 1), date(2005, 1, 2), date(2005, 1, 3), date(2005, 1, 8), date(2005, 1, 9), date(2005, 1, 15)}
+    full_15 = _calendar_df(date(2005, 1, 1), date(2005, 1, 15), closed)
+    base_chunk = _write_chunk(tmp_path / "base.parquet", full_15.loc[full_15["trade_date"] <= date(2005, 1, 10)], chunk_id="cal_base")
+    ext_chunk = _write_chunk(tmp_path / "ext.parquet", full_15.loc[full_15["trade_date"] >= date(2005, 1, 11)], chunk_id="cal_ext")
+
+    with duckdb.connect(str(tmp_path / "cb7_ok.duckdb")) as conn:
+        # Pre-existing wider start date (2004-12-31) must be preserved non-shrinkingly.
+        conn.execute(
+            "CREATE TABLE main.ref_trading_calendar (calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN); "
+            "INSERT INTO main.ref_trading_calendar VALUES ('XSHG', '2004-12-31', true), ('XSHG', '2005-01-01', false)"
+        )
+        r1 = upgrade_trading_calendar(conn, base_chunk)
+        assert (r1.inserted_rows, r1.total_rows) == (9, 11)
+        assert conn.execute("SELECT MIN(trade_date), MAX(trade_date) FROM main.ref_trading_calendar").fetchone() == (
+            date(2004, 12, 31), date(2005, 1, 10)
+        )
+        # Subsequent incremental extension chunk passes default expected_start_date=2005-01-01 because merged min <= 2005-01-01.
+        r2 = upgrade_trading_calendar(conn, ext_chunk)
+        assert (r2.inserted_rows, r2.total_rows) == (5, 16)
+        assert conn.execute("SELECT MIN(trade_date), MAX(trade_date) FROM main.ref_trading_calendar").fetchone() == (
+            date(2004, 12, 31), date(2005, 1, 15)
+        )
+
+
+@pytest.mark.parametrize("skip_layer", ["outer_skip", "in_txn_skip"])
+def test_nere3755_cb7_calendar_upgrade_validates_start_on_chunk_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_layer: str
+) -> None:
+    """NERE-3755 CB7 (Gate 1 R1 P1-1): replaying same chunk SHA enforces start boundary on both outer and in-txn skip paths."""
+    start, end = date(2005, 1, 2), date(2005, 1, 3)
+    chunk = _write_chunk(tmp_path / "short.parquet", _calendar_df(start, end, set()), chunk_id="short")
+    with duckdb.connect() as conn:
+        assert load_chunks(conn, "ref_trading_calendar", [chunk]).inserted_rows == 2
+        if skip_layer == "in_txn_skip":
+            real_lookup = loader_mod._lookup_chunk_sha
+            calls = {"n": 0}
+
+            def _miss_once(*args, **kwargs):
+                calls["n"] += 1
+                return None if calls["n"] == 1 else real_lookup(*args, **kwargs)
+
+            monkeypatch.setattr(loader_mod, "_lookup_chunk_sha", _miss_once)
+        with pytest.raises(ValueError, match="2005-01-01"):
+            upgrade_trading_calendar(conn, chunk)
+        assert conn.execute("SELECT min(trade_date) FROM main.ref_trading_calendar").fetchone() == (start,)
+        assert conn.execute("SELECT count(*) FROM meta.imported_chunks").fetchone() == (1,)
+
+        # Valid start boundary still skips with zero writes on replay.
+        ok_rep = upgrade_trading_calendar(conn, chunk, expected_start_date=start)
+        assert (ok_rep.inserted_rows, ok_rep.skipped_chunks, ok_rep.total_rows) == (0, 1, 2)

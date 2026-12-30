@@ -13,7 +13,7 @@ import pandas as pd
 
 from data_pipeline.loaders._path_defaults import resolve_loader_memory_limit
 from data_pipeline.loaders.cn_equity_gapfill_specs import (
-    DatasetTableSpec, assert_writable_target, get_table_spec,
+    DatasetTableSpec, assert_writable_target, ensure_all_table_specs_registered, get_table_spec,
 )
 from utils.bars.catalog import identifier
 from utils.db_transactions import import_transaction
@@ -21,6 +21,7 @@ from utils.duckdb_lock import acquire_exclusive_write_conn
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CALENDAR_QUALIFIED = "main.ref_trading_calendar"
+CALENDAR_CONTRACT_START_DATE = date(2005, 1, 1)
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,26 @@ def _assert_skip_target_exists(conn: duckdb.DuckDBPyConnection, spec: DatasetTab
         )
 
 
+def _assert_existing_calendar_start_boundary(
+    conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, expected_start_date: date | None
+) -> None:
+    if expected_start_date is None or spec.qualified_name != _CALENDAR_QUALIFIED:
+        return
+    rows = conn.execute(
+        f'SELECT CAST("calendar_id" AS VARCHAR), MIN(CAST("trade_date" AS DATE)) '
+        f"FROM {spec.sql_table} GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    if not rows:
+        raise ValueError("I2 calendar violation (existing): calendar is empty")
+    for cal_id, min_raw in rows:
+        lo = _to_date(min_raw)
+        if lo is None or lo > expected_start_date:
+            raise ValueError(
+                f"I2 calendar start boundary violation (existing) for {str(cal_id)!r}: "
+                f"min trade_date {lo} > expected_start_date {expected_start_date}"
+            )
+
+
 def _record_chunk_and_meta(
     conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput, row_count: int, imported_cols: set[str]
 ) -> int:
@@ -190,7 +211,11 @@ def _open_neighbors(dates: list[date], opens: list[bool]) -> tuple[list[date | N
 
 
 def _validate_calendar_rows(
-    rows: list[tuple[str, date, bool, date | None, date | None, str]], *, label: str, require_open: bool = True
+    rows: list[tuple[str, date, bool, date | None, date | None, str]],
+    *,
+    label: str,
+    require_open: bool = True,
+    expected_start_date: date | None = None,
 ) -> None:
     if not rows:
         raise ValueError(f"I2 calendar violation ({label}): calendar is empty")
@@ -203,6 +228,11 @@ def _validate_calendar_rows(
         if len(set(dates)) != len(dates):
             raise ValueError(f"I2 calendar violation ({label}): duplicate trade_date for {cal_id!r}")
         lo, hi = dates[0], dates[-1]
+        if expected_start_date is not None and lo > expected_start_date:
+            raise ValueError(
+                f"I2 calendar start boundary violation ({label}) for {cal_id!r}: "
+                f"min trade_date {lo} > expected_start_date {expected_start_date}"
+            )
         expected = (hi - lo).days + 1
         if len(dates) != expected:
             present = set(dates)
@@ -219,7 +249,13 @@ def _validate_calendar_rows(
                 raise ValueError(f"I2 calendar neighbor mismatch ({label}) on {td}: got ({prev_td}, {next_td}), expected ({ep}, {en})")
 
 
-def _stage_and_insert_calendar(conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput) -> tuple[int, int]:
+def _stage_and_insert_calendar(
+    conn: duckdb.DuckDBPyConnection,
+    spec: DatasetTableSpec,
+    chunk: ChunkInput,
+    *,
+    expected_start_date: date | None = None,
+) -> tuple[int, int]:
     raw_in = conn.execute(
         'SELECT CAST("calendar_id" AS VARCHAR), CAST("trade_date" AS DATE), CAST("is_open" AS BOOLEAN), '
         'CAST("prev_trade_date" AS DATE), CAST("next_trade_date" AS DATE), CAST("source" AS VARCHAR) FROM read_parquet(?)',
@@ -270,7 +306,7 @@ def _stage_and_insert_calendar(conn: duckdb.DuckDBPyConnection, spec: DatasetTab
         prev_exp, next_exp = _open_neighbors([x[0] for x in items], [x[1] for x in items])
         for (td, opn, p, n, s), ep, en in zip(items, prev_exp, next_exp, strict=True):
             rebuilt.append((cal_id, td, opn, ep if ep is not None else p, en if en is not None else n, s))
-    _validate_calendar_rows(rebuilt, label="merged", require_open=True)
+    _validate_calendar_rows(rebuilt, label="merged", require_open=True, expected_start_date=expected_start_date)
 
     stage_name = f"_ref_trading_calendar_stage_{uuid.uuid4().hex}"
     while _table_columns(conn, spec.schema, stage_name):
@@ -326,9 +362,18 @@ def _stage_and_insert_standard(
 
 
 def load_chunks(
-    conn: duckdb.DuckDBPyConnection, spec_or_dataset: DatasetTableSpec | str, chunks: Sequence[ChunkInput]
+    conn: duckdb.DuckDBPyConnection,
+    spec_or_dataset: DatasetTableSpec | str,
+    chunks: Sequence[ChunkInput],
+    *,
+    expected_start_date: date | None = None,
 ) -> LoadReport:
     """Atomically and idempotently ingest verified Parquet chunks into Option-A DuckDB tables."""
+    if expected_start_date is not None:
+        if isinstance(expected_start_date, datetime):
+            expected_start_date = expected_start_date.date()
+        elif not isinstance(expected_start_date, date):
+            raise ValueError(f"expected_start_date must be a datetime.date or None: {expected_start_date!r}")
     spec = get_table_spec(spec_or_dataset) if isinstance(spec_or_dataset, str) else spec_or_dataset
     assert_writable_target(spec.schema, spec.table)
     _assert_dataset_target_binding(conn, spec)
@@ -342,6 +387,7 @@ def load_chunks(
         if (existing_sha := _lookup_chunk_sha(conn, spec.dataset, chunk.chunk_id)) is not None:
             if existing_sha == actual_sha:
                 _assert_skip_target_exists(conn, spec, chunk.chunk_id)
+                _assert_existing_calendar_start_boundary(conn, spec, expected_start_date)
                 skipped_chunks += 1
                 continue
             raise ValueError(f"Chunk SHA-256 drift for ({spec.dataset!r}, {chunk.chunk_id!r})")
@@ -354,12 +400,13 @@ def load_chunks(
             if (txn_sha := _lookup_chunk_sha(conn, spec.dataset, chunk.chunk_id)) is not None:
                 if txn_sha == actual_sha:
                     _assert_skip_target_exists(conn, spec, chunk.chunk_id)
+                    _assert_existing_calendar_start_boundary(conn, spec, expected_start_date)
                     skipped_chunks += 1
                     total_rows = int(conn.execute(f"SELECT count(*) FROM {spec.sql_table}").fetchone()[0])
                     continue
                 raise ValueError(f"Chunk SHA-256 drift for ({spec.dataset!r}, {chunk.chunk_id!r})")
             added, chunk_rows = (
-                _stage_and_insert_calendar(conn, spec, chunk)
+                _stage_and_insert_calendar(conn, spec, chunk, expected_start_date=expected_start_date)
                 if spec.qualified_name == _CALENDAR_QUALIFIED
                 else _stage_and_insert_standard(conn, spec, chunk, parquet_cols)
             )
@@ -369,19 +416,29 @@ def load_chunks(
     return LoadReport(spec.dataset, spec.qualified_name, inserted_rows, loaded_chunks, skipped_chunks, total_rows)
 
 
-def upgrade_trading_calendar(conn: duckdb.DuckDBPyConnection, chunk: ChunkInput) -> LoadReport:
+def upgrade_trading_calendar(
+    conn: duckdb.DuckDBPyConnection,
+    chunk: ChunkInput,
+    *,
+    expected_start_date: date | None = CALENDAR_CONTRACT_START_DATE,
+) -> LoadReport:
     """Losslessly upgrade ``main.ref_trading_calendar`` from 3 columns to 6 columns with I2 checks."""
-    return load_chunks(conn, get_table_spec("ref_trading_calendar"), [chunk])
+    return load_chunks(conn, get_table_spec("ref_trading_calendar"), [chunk], expected_start_date=expected_start_date)
 
 
 def load_gapfill_duckdb(
     db_path: str | Path, spec_or_dataset: DatasetTableSpec | str, chunks: Sequence[ChunkInput], *, memory_limit: str | None = None
 ) -> LoadReport:
     """Acquire the exclusive DuckDB write lock and ingest gapfill chunks."""
+    if isinstance(spec_or_dataset, str):
+        ensure_all_table_specs_registered()
+        spec = get_table_spec(spec_or_dataset)
+    else:
+        spec = spec_or_dataset
     resolved_limit = resolve_loader_memory_limit(memory_limit)
     with acquire_exclusive_write_conn(db_path) as session:
         session.conn.execute("SET memory_limit = ?", [resolved_limit])
-        return load_chunks(session.conn, spec_or_dataset, chunks)
+        return load_chunks(session.conn, spec, chunks)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -195,6 +195,7 @@ class ReconcileSpec:
     target_eq_filters: tuple[tuple[str, str], ...] = ()
     legacy_not_null_filters: tuple[str, ...] = ()
     legacy_eq_filters: tuple[tuple[str, str], ...] = ()
+    penalize_target_null_when_legacy_non_null: bool = False
 
     def __post_init__(self) -> None:
         normalize_table_ref(self.target_table)
@@ -629,18 +630,17 @@ def _check_macro_i1(target_conn: duckdb.DuckDBPyConnection, target_table: str) -
     return [code for code, _, n in checks if n > 0], {metric: n for _, metric, n in checks}
 
 
-def _check_dividend_i1(target_conn: duckdb.DuckDBPyConnection, target_table: str, overlap_start: str | None, overlap_end: str | None) -> tuple[list[str], dict[str, Any]]:
-    """Scan target dividend plans independently by ``pub_date`` window for future-stage field leaks."""
+def _check_dividend_i1(target_conn: duckdb.DuckDBPyConnection, target_table: str) -> tuple[list[str], dict[str, Any]]:
+    """Scan the full target dividend table (unbounded by legacy overlap dates) for future-stage field leaks."""
     q_tbl, cols = _sql_ref(target_table), _table_col_types(target_conn, target_table)
     if "lifecycle_stage" not in cols:
         return [], {}
-    pub_where, pub_params = _where_sql("pub_date" if "pub_date" in cols else None, overlap_start, overlap_end)
     reasons, metrics = [], {}
     for stage, code, forbidden in _DIVIDEND_I1_RULES:
         if not (present := [col for col in forbidden if col in cols]):
             continue
         leak_pred = f"\"lifecycle_stage\" = '{stage}' AND (" + " OR ".join(f"{identifier(c)} IS NOT NULL" for c in present) + ")"
-        leaks = int(target_conn.execute(f"SELECT COUNT(*) FROM {q_tbl}" + (f"{pub_where} AND {leak_pred}" if pub_where else f" WHERE {leak_pred}"), pub_params).fetchone()[0])
+        leaks = int(target_conn.execute(f"SELECT COUNT(*) FROM {q_tbl} WHERE {leak_pred}").fetchone()[0])
         metrics[f"{stage}_future_leaks"] = leaks
         if leaks > 0:
             reasons.append(code)
@@ -676,12 +676,34 @@ def _sample_factor_where(
     return (*_augment(t_where, t_params, d_t, i_t, t_types), *_augment(l_where, l_params, d_l, i_l, l_types))
 
 
-def _compare_numeric(st_raw: pd.Series, sl_raw: pd.Series, *, rtol: float, atol: float, strict_null: bool) -> dict[str, Any]:
+def _compare_numeric(
+    st_raw: pd.Series,
+    sl_raw: pd.Series,
+    *,
+    rtol: float,
+    atol: float,
+    strict_null: bool,
+    penalize_target_null_when_legacy_non_null: bool = False,
+) -> dict[str, Any]:
     st, sl = _parse_numeric_series(st_raw), _parse_numeric_series(sl_raw)
     nt, nl = pd.notna(st), pd.notna(sl)
     both, n_both, n_any = nt & nl, int((nt & nl).sum()), int((nt | nl).sum())
+    n_legacy_non_null_target_null = int((nl & ~nt).sum())
+    n_legacy_null_target_non_null = int((~nl & nt).sum())
+    if strict_null:
+        denom = n_any
+    elif penalize_target_null_when_legacy_non_null:
+        denom = n_both + n_legacy_non_null_target_null
+    else:
+        denom = n_both
     if n_both == 0:
-        ratio, max_diff, denom = (0.0 if n_any > 0 else 1.0), 0.0, (n_any if strict_null else 0)
+        if strict_null:
+            ratio = 0.0 if n_any > 0 else 1.0
+        elif penalize_target_null_when_legacy_non_null:
+            ratio = 0.0 if n_legacy_non_null_target_null > 0 else 1.0
+        else:
+            ratio = 0.0 if n_any > 0 else 1.0
+        max_diff = 0.0
     else:
         a, b = st[both].to_numpy(dtype=np.float64), sl[both].to_numpy(dtype=np.float64)
         finite = np.isfinite(a) & np.isfinite(b)
@@ -689,13 +711,18 @@ def _compare_numeric(st_raw: pd.Series, sl_raw: pd.Series, *, rtol: float, atol:
         finite_diffs = np.abs(a[finite] - b[finite])
         finite_within = finite_diffs <= (atol + rtol * np.abs(b[finite]))
         nonfinite_eq = a[nonfinite] == b[nonfinite]
-        denom = n_any if strict_null else n_both
         ratio = float((int(np.sum(finite_within)) + int(np.sum(nonfinite_eq))) / denom)
         if bool(nonfinite.any()) and not bool(np.all(nonfinite_eq)):
             max_diff = float("inf")
         else:
             max_diff = float(np.max(finite_diffs)) if len(finite_diffs) > 0 else 0.0
-    return {"compared": denom, "within_tol_ratio": ratio, "max_abs_diff": max_diff}
+    return {
+        "compared": denom,
+        "within_tol_ratio": ratio,
+        "max_abs_diff": max_diff,
+        "legacy_non_null_target_null_count": n_legacy_non_null_target_null,
+        "legacy_null_target_non_null_count": n_legacy_null_target_non_null,
+    }
 
 
 def _check_macro_per_source(
@@ -840,7 +867,7 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
     if lifecycle_metrics:
         special_metrics.update(lifecycle_metrics)
     if spec.special_check == "dividend_i1":
-        d_reasons, d_metrics = _check_dividend_i1(target_conn, spec.target_table, spec.overlap_start, spec.overlap_end)
+        d_reasons, d_metrics = _check_dividend_i1(target_conn, spec.target_table)
         reasons.extend(d_reasons)
         special_metrics.update(d_metrics)
     if spec.special_check == "macro_i1":
@@ -891,7 +918,14 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
     col_rtols, col_mins, val_metrics = dict(spec.column_rtols), dict(spec.column_min_ratios), {}
     for col, _ in val_pairs:
         st_col, sl_col = _pair(col)
-        m = _compare_numeric(st_col, sl_col, rtol=col_rtols.get(col, spec.rtol), atol=spec.atol, strict_null=spec.strict_null_parity)
+        m = _compare_numeric(
+            st_col,
+            sl_col,
+            rtol=col_rtols.get(col, spec.rtol),
+            atol=spec.atol,
+            strict_null=spec.strict_null_parity,
+            penalize_target_null_when_legacy_non_null=spec.penalize_target_null_when_legacy_non_null,
+        )
         val_metrics[col] = m
         if col in legacy_optional_cols and m["compared"] == 0 and not pd.notna(_parse_numeric_series(sl_col)).any():
             continue
@@ -917,7 +951,7 @@ DEFAULT_RECONCILE_SPECS: tuple[ReconcileSpec, ...] = (
     ReconcileSpec("main.equity_st_status_1d", "main.historical_st_daily", "2016-01-04", "2026-09-30", _IK, bool_columns=("is_st",), min_recall=0.999, min_bool_match_ratio=0.9999, special_check="legacy_active_lifecycle"),
     ReconcileSpec("main.equity_industry_membership_1d", "main.industry_membership", "2016-01-04", "2021-12-10", _IK, exact_columns=("sw_l1_code", "sw_l2_code", "zjw_code"), min_recall=0.995, min_exact_match_ratio=0.995, special_check="legacy_active_lifecycle", name="main.equity_industry_membership_1d:pre_20211213"),
     ReconcileSpec("main.equity_industry_membership_1d", "main.industry_membership", "2021-12-13", "2026-09-30", _IK, exact_columns=("zjw_code",), min_recall=0.995, min_exact_match_ratio=0.995, special_check="legacy_active_lifecycle", name="main.equity_industry_membership_1d:post_20211213"),
-    ReconcileSpec("flow.equity_money_flow_1d", "main.money_flow_daily", "2016-01-04", "2026-09-30", _IK, value_columns=("change_pct", "net_amount_main", "net_pct_main", "net_amount_xl", "net_pct_xl", "net_amount_l", "net_pct_l", "net_amount_m", "net_pct_m", "net_amount_s", "net_pct_s"), min_recall=0.999, rtol=1e-5, atol=1e-4, min_within_tol_ratio=0.999),
+    ReconcileSpec("flow.equity_money_flow_1d", "main.money_flow_daily", "2016-01-04", "2026-09-30", _IK, value_columns=("change_pct", "net_amount_main", "net_pct_main", "net_amount_xl", "net_pct_xl", "net_amount_l", "net_pct_l", "net_amount_m", "net_pct_m", "net_amount_s", "net_pct_s"), min_recall=0.999, rtol=1e-5, atol=1e-4, min_within_tol_ratio=0.999, penalize_target_null_when_legacy_non_null=True),
     ReconcileSpec("flow.equity_margin_trading_1d", "main.margin_trading_daily", "2016-01-04", "2026-09-29", _IK, value_columns=("fin_value", "fin_buy_value", "fin_refund_value", "sec_value", "sec_sell_value", "sec_refund_value", "fin_sec_value"), min_recall=0.999, rtol=1e-5, atol=1e-2, min_within_tol_ratio=0.999),
     ReconcileSpec("flow.equity_northbound_holding_1d", "main.northbound_holding_daily", "2019-01-02", "2026-06-30", _IK, value_columns=("share_number", "share_ratio"), min_recall=0.995, rtol=1e-5, atol=1e-4, special_check="northbound_quarterly"),
     ReconcileSpec("flow.event_billboard_daily", "main.billboard_events", "2016-01-04", "2026-09-30", (("trade_date", "date"), ("instrument_id", "stock_code"), "abnormal_code", "direction", "rank", "sales_depart_name"), value_columns=("buy_value", "sell_value", "total_value", "net_value", "amount"), min_recall=0.995, rtol=1e-5, atol=1e-2, coalesce_empty_key_columns=("sales_depart_name",)),
