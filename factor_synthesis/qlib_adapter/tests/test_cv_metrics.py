@@ -463,3 +463,13 @@ def test_return_keys_preserve_prefix_and_reentry():
         dates = prefix.get_level_values(0)
         score = evaluator.evaluate(predictions[:len(prefix)], actual, dates)
         assert score == pytest.approx(np.mean(expected[:dates.nunique()]))
+
+
+def test_r2_is_scale_invariant_for_nonconstant_truth():
+    evaluator = CVMetricEvaluator("r2", {})
+    dates = np.zeros(5)
+    for scale in np.geomspace(1e-200, 1e150, 20).tolist() + [1e-10]:
+        truth = np.arange(5.) * scale
+        assert evaluator.evaluate(truth, truth, dates) == 1.
+        assert evaluator.evaluate(truth + scale, truth, dates) == pytest.approx(.5)
+        assert evaluator.evaluate(truth, np.full(5, scale), dates) == 0.

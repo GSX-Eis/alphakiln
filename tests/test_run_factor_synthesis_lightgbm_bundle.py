@@ -636,3 +636,67 @@ def test_run_factor_synthesis_cli_wrapper_contract_2b3_ce3(tmp_path: Path, monke
     assert captured[0][1]["slot_config"] == "jq_ashare_local"
     assert captured[0][1]["slot_id"] == "jq_ashare_local"
     assert captured[0][1]["frequency"] == "1d"
+
+
+def test_experiment_semantics_on_model_artifacts(tmp_path):
+    import json
+    from factor_synthesis.orchestration import rolling_runner as runner
+
+    old = tmp_path / "lgb_model_bundle_old.json"
+    original = b'{"index":{"models": [{"train_end": "2024-01-31"}]}}\n'
+    old.write_bytes(original)
+    synth = SimpleNamespace(config={"output_settings": {"weights_output_dir": str(tmp_path)}},
+                            logger=logging.getLogger(__name__))
+    plan = SimpleNamespace(synthesis_name="m", factor_group="f", method="lasso", synthesis_config={},
+                           model_output_dir=tmp_path, training_factor_names=["a"])
+    info = {"validation_start": "2025-01-02", "coefficients": {"a": .2}, "alpha": .01}
+    state = runner.RollingFitState(model_infos=[info],
+                                   lasso_weight_rows=[pd.Series({"a": .2}, name="2025-01-02")],
+                                   lasso_selection_records=[{"alpha": .01}])
+    runner._persist_lasso_outputs(synth, plan, state)
+    evidence = runner._build_algorithm_model_evidence(
+        method="lasso", synthesis_name="m", model_infos=[info], diagnostics={},
+    )
+    runner._write_algorithm_model_evidence(tmp_path, evidence)
+    model = tmp_path / "model.txt"
+    model.write_text("tree\nleaf\n")
+    state.model_infos = [{"model_path": str(model), "feature_names": ["a"], "train_end": "2025-01-01"}]
+    runner._persist_lightgbm_index_and_bundle(synth, plan, state)
+
+    def read(name):
+        return json.loads((tmp_path / name).read_bytes())
+
+    evidence_file = read("algorithm_model_evidence.json")
+    selection = read("lasso_model_selection_m.json")
+    index = read("model_index_m.json")
+    assert evidence_file["version"] == selection["version"] == "1.0"
+    assert selection["windows"] == [{"alpha": .01}]
+    assert index["models"][0]["model_file"] == model.name
+    for payload in [evidence_file, evidence_file["syntheses"]["m"], selection, index]:
+        assert payload["experiment_semantics_version"] == 2
+    from factor_synthesis.vectorbt_adapter.equity_runner.target_weights import load_bundle
+
+    for path, expected in [(old, 1), (tmp_path / "lgb_model_bundle_m.json", 2)]:
+        reader = SimpleNamespace(_bundle_data=None, bundle_path=path, logger=synth.logger)
+        loaded = load_bundle(reader)["index"]
+        assert loaded.get("experiment_semantics_version", 1) == expected
+        assert reader._bundle_models[0]["train_end"] == ("2024-01-31" if expected == 1 else "2025-01-01")
+    assert old.read_bytes() == original
+
+
+def test_experiment_semantics_on_return_metadata(tmp_path):
+    import json
+    from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import write_return_series_artifact_body
+
+    runner = SimpleNamespace(
+        return_series_output_dir=tmp_path, return_series_trial_id="new",
+        return_series_metadata={"experiment_semantics_version": 1, "run_id": "test"},
+        frequency="1d", slot=None, top_pct=None, top_k=3,
+        _slot_provider=SimpleNamespace(market_db_identity={}), logger=logging.getLogger(__name__),
+    )
+    returns = pd.Series([-.1, .2], index=pd.date_range("2025-01-01", periods=2))
+    result = write_return_series_artifact_body(runner, SimpleNamespace(returns=lambda: returns))
+    assert result["trial_id"] == "new"
+    metadata = json.loads((tmp_path / "new.metadata.json").read_bytes())
+    assert metadata["schema_version"] == "1.0" and metadata["row_count"] == 2
+    assert metadata["experiment_semantics_version"] == 2

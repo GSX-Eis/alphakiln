@@ -21,6 +21,23 @@ Strict isolation remains enforced across all supervised and PCA synthesis pipeli
 
 When end-to-end factor computation and teaching price labels are needed, `examples/local_factor_workflow.py` also produces forward returns via an explicit `TUTORIAL_SYNTHETIC` calendar and real label computation paths. Teaching demos prove only that the interfaces run, and should not be taken as strict CV acceptance across models. When integrating training methods yourself, pass a real producer's exit mapping or a sourced full trading calendar and valid horizons. Historical outputs are preserved and never rewritten.
 
+## Experiment semantics version 2
+
+New rolling experiments write `experiment_semantics_version: 2` in `algorithm_model_evidence.json` (also per synthesis), `lasso_model_selection_*.json`, the LightGBM `model_index_*.json` and the embedded LightGBM index. Return exports record the same field in `*.metadata.json`. Read a missing field as historical semantics with `metadata.get("experiment_semantics_version", 1)`. Existing artifacts need no migration. File format versions and the `strict_label_exit_v2` label isolation contract stay unchanged. Compare runs within a semantics version or retrain before comparing versions.
+
+| Affected experiments | What can change on rerun |
+| --- | --- |
+| `lasso.yaml` and its `elasticnet.yaml` extension | Both retain IC selection on cross-sectionally ranked targets and daily decay. Each inner training fold now determines eligible features and fitted transforms. Linear outer-fold reports use full timestamps, the declared annualization frequency and the initial equity for drawdown. |
+| `lightgbm.yaml` | The preset evaluates ten candidates across five expanding, purged folds before the final early-stopping window. Candidate and final fits use the same native objective, ranking groups, early stopping and feature ordering. The grid overrides the fixed learning rate, depth, leaf count and child sample count during search. Top-4 scores use original forward returns. The allowed train–validation gap is 0.0 in decimal return units. Selected parameters, scores and predictions can change. |
+| Supervised and size-conditional models | Missingness, feature selection, target clipping and weighting use eligible training keys. Return metrics and IC-based weights use aligned raw returns even when labels are clipped or ranked. Positive half-life takes precedence over decay. IC and target losses keep their target definitions. CV R² now gives 1 for a perfect nonconstant prediction even at scale `1e-10`, and 0 for constant truth. The `score_weighted` excess threshold stays at `1e-8`. |
+| Equity and futures backtests | Daily, weekly and monthly intraday schedules use the first executable bar of the designated calendar session. Annual returns compound by session year, including overnight sessions. Drawdown includes the first loss relative to initial equity. |
+
+### Training options
+
+- Set `lasso_n_jobs` to a nonzero integer for LassoCV, ElasticNetCV and joblib grid scoring. The default and demo use one worker. Negative values follow joblib conventions. Legacy JSON and Python accept `cv_n_jobs` when `lasso_n_jobs` is absent. An explicit `lasso_n_jobs` wins on conflict. Omit `lasso_backend` because no backend selector exists.
+- LightGBM supports only `adaptive_grid` for `lgb_search_strategy`. Omit the selector to use that strategy. The preset uses `label_type: rank_pct` for LambdaRank. Regression target transforms apply only to regression, and `label_top_k` applies only to `topk_vs_rest`. The search uses `lgb_param_search_top_k`. Supply monotonic directions by feature name in `monotone_constraints`. With `linear_tree=true`, LightGBM constrains splits only. The fitted linear functions inside leaves can violate monotonicity.
+- Strict preset YAML rejects legacy `cv_n_jobs` and runtime-only options. In JSON or Python set `target_winsorize` and `sample_weight_ic_based` on the method, and `rebalance_freq` under `performance_evaluation.top_k_strategy`. Unsupported selectors and search metrics raise errors at configuration validation.
+
 ## Modules
 
 | Directory or File | Capabilities |

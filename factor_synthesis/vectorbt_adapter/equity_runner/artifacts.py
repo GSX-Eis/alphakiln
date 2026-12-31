@@ -725,6 +725,7 @@ def write_return_series_artifact_body(
 
         metadata: Dict[str, Any] = {
             "schema_version": "1.0",
+            "experiment_semantics_version": 2,
             "run_id": runner.return_series_metadata.get("run_id", ""),
             "trial_id": safe_trial_id,
             "selected_config_path": runner.return_series_metadata.get(

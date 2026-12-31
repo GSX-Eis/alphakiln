@@ -146,6 +146,8 @@ def run_demo(
                     output_dir=str(staging),
                 )
             else:
+                if method in ("elasticnet", "quantile_elasticnet"):
+                    common_cfg["l1_ratio_range"] = [0.2, 0.5, 0.8]
                 predictions, _ = run_lasso_synthesis(
                     context, X, y, train_start, train_end,
                     {
@@ -154,7 +156,6 @@ def run_demo(
                         "lasso_cv_folds": 3,
                         "lasso_alpha_range": [1e-3, 1e-1],
                         "n_alphas": 5,
-                        "l1_ratio_range": [0.2, 0.5, 0.8],
                         "lasso_n_jobs": 1,
                     },
                 )

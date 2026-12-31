@@ -392,3 +392,40 @@ def test_harness_runtime_config_excludes_export_requirements_and_repo_config_lin
     ) == []
 
 
+
+
+@pytest.mark.parametrize("name,key,value", [
+    ("lasso", "lasso_backend", "unused"),
+    ("lasso", "lasso_n_jobs", 0),
+    ("elasticnet", "param_search_metric", "unknown"),
+    ("elasticnet", "sample_weight_method", "unused"),
+    ("lightgbm", "label_type", "unknown"),
+    ("lightgbm", "lgb_search_strategy", "random"),
+    ("lightgbm", "monotone_constraints_method", "auto"),
+    ("lightgbm", "lgb_param_search_metric", "unknown"),
+])
+def test_synthesis_rejects_unsupported_options(tmp_path, name, key, value):
+    from utils.config.schemas.synthesis import SynthesisPresetConfig, load_synthesis_config_dict
+
+    path = Path(__file__).resolve().parents[1] / "config/synthesis/presets" / f"{name}.yaml"
+    data = load_synthesis_config_dict(path, schema=SynthesisPresetConfig)
+    data["synthesis_methods"]["default"][key] = value
+    for suffix in ("yaml", "json"):
+        file = tmp_path / f"bad.{suffix}"
+        file.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError, match=key):
+            load_synthesis_config_dict(file, schema=SynthesisPresetConfig)
+
+
+@pytest.mark.parametrize("field", ["rebalance_freq", "target_winsorize", "sample_weight_ic_based", "cv_n_jobs"])
+def test_synthesis_runtime_keys_stay_out_of_strict_yaml(field):
+    from utils.config.schemas.synthesis import SynthesisPresetConfig, load_synthesis_config_dict
+
+    path = Path(__file__).resolve().parents[1] / "config/synthesis/presets/lasso.yaml"
+    data = load_synthesis_config_dict(path, schema=SynthesisPresetConfig)
+    if field == "rebalance_freq":
+        data["performance_evaluation"]["top_k_strategy"][field] = "daily"
+    else:
+        data["synthesis_methods"]["default"][field] = 1 if field == "cv_n_jobs" else True
+    with pytest.raises(ValidationError, match=field):
+        SynthesisPresetConfig.model_validate(data)

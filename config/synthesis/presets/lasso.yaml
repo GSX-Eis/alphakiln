@@ -43,12 +43,12 @@ synthesis_methods:
     factor_group: default
     model_type: lasso
     lasso_cv_folds: 5
+    lasso_n_jobs: 1
     pre_selection: {enabled: false, metrics: {min_abs_ic: 0.03, min_abs_ir: 0.5, min_abs_t_stat: 0.5}}
     lasso_alpha_range: [0.00001, 0.01]
     n_alphas: 20
     lasso_max_iter: 10000
     param_search_metric: ic
-    top_k_size: 5
     sample_weight_decay: 0.999
     target_period: 5
     target_cs_rank: true

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Literal
 
@@ -165,12 +166,36 @@ class _PreSelectionConfig(_StrictSynthesisModel):
     metrics: dict[Literal["min_abs_ic", "min_abs_ir", "min_abs_t_stat"], float | None] = Field(default_factory=dict)
 
 
+_CV_METRICS = ("ic", "r2", "top_k", "topk_return", "sharpe", "topk_sharpe",
+               "deflated_sharpe", "net_topk_dsr", "mse", "gt_score")
+
+
+def validate_synthesis_options(config: dict[str, Any]) -> None:
+    """Check shared training options without applying strict YAML to runtime-only keys."""
+    if "lasso_backend" in config:
+        raise ValueError("Remove unsupported lasso_backend")
+    for key, choices in (
+        ("lgb_search_strategy", ("adaptive_grid",)),
+        ("monotone_constraints_method", ("config",)),
+        ("param_search_metric", _CV_METRICS),
+        ("lgb_param_search_metric", (*_CV_METRICS, "rmse")),
+        ("sample_weight_method", (None, "none", "return_magnitude", "quantile", "softmax", "asymmetric_linear")),
+        ("label_type", ("raw", "rank_pct", "binning", "topk_vs_rest")),
+    ):
+        if key in config and config[key] not in choices:
+            raise ValueError(f"Unsupported value for {key}")
+    key = "lasso_n_jobs" if "lasso_n_jobs" in config else "cv_n_jobs"
+    jobs = config.get(key, 1)
+    if isinstance(jobs, bool) or not isinstance(jobs, Integral) or jobs == 0:
+        raise ValueError(f"{key} must be a nonzero integer")
+
+
 class SynthesisMethodConfig(_StrictSynthesisModel):
     method: SynthesisMethodName
     description: str | None = None
     factor_group: str
     model_type: LinearModelType | None = None
-    lasso_backend: str | None = None
+    lasso_n_jobs: int = 1
     random_state: int | None = None
     lasso_cv_folds: int | None = Field(default=None, gt=1)
     pre_selection: _PreSelectionConfig | None = None
@@ -232,6 +257,13 @@ class SynthesisMethodConfig(_StrictSynthesisModel):
     monotone_constraints_method: str | None = None
     monotone_constraints: dict[str, int] | None = None
     preprocess: dict[str, PreprocessMode] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_options(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            validate_synthesis_options(data)
+        return data
 
 
 class _TopKStrategyConfig(_StrictSynthesisModel):
@@ -369,6 +401,16 @@ def load_synthesis_config_dict(
     data = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Synthesis config root must be a mapping, got {type(data).__name__}")
+    methods = data.get("synthesis_methods")
+    if schema is SynthesisMethodConfig:
+        methods = {"default": data}
+    if isinstance(methods, dict):
+        for method in methods.values():
+            if not isinstance(method, dict):
+                continue
+            validate_synthesis_options(method)
+            if "cv_n_jobs" in method:
+                method.setdefault("lasso_n_jobs", method["cv_n_jobs"])
     return data
 
 

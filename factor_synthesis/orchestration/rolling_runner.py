@@ -30,6 +30,7 @@ from factor_synthesis.factor_reader import DEFAULT_SLOT_ID
 from factor_synthesis.pipeline.preprocessing import format_panel_time
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
 from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+from utils.config.schemas.synthesis import validate_synthesis_options
 from utils.market_db.guards import require_single_market_db
 from utils.market_db.identity import slot_market_db_identity
 from utils.session_calendar import calendar_annual_periods
@@ -258,6 +259,7 @@ def _build_algorithm_model_evidence(
 
     return {
         "version": "1.0",
+        "experiment_semantics_version": 2,
         "synthesis_name": synthesis_name,
         "method": method,
         "windows": windows,
@@ -289,7 +291,10 @@ def _write_algorithm_model_evidence(
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "algorithm_model_evidence.json"
     path.write_text(
-        json.dumps({"version": "1.0", "syntheses": syntheses}, ensure_ascii=False, indent=2)
+        json.dumps(
+            {"version": "1.0", "experiment_semantics_version": 2, "syntheses": syntheses},
+            ensure_ascii=False, indent=2,
+        )
         + "\n",
         encoding="utf-8",
     )
@@ -1054,6 +1059,7 @@ def prepare_rolling_execution(
     """Stage 1: resolve label/data contracts, load panels, and plan rolling windows."""
     synth.logger.info(f"开始滚动窗口合成: {synthesis_name}")
 
+    validate_synthesis_options(synthesis_config)
     factor_group = synthesis_config["factor_group"]
     training_factor_names = list(synth.config["factor_groups"][factor_group]["factors"])
     method = synthesis_config["method"]
@@ -1459,6 +1465,7 @@ def _persist_lasso_outputs(
         )
         selection_data = {
             "version": "1.0",
+            "experiment_semantics_version": 2,
             "synthesis_name": plan.synthesis_name,
             "method": plan.method,
             "windows": records,
@@ -1559,7 +1566,7 @@ def _preemit_lightgbm_bundle(
         experiment = synth.config.get("output_settings", {}).get(
             "composite_factor_prefix", "LightGBM"
         )
-        index_models, _, bundle_data = _build_lightgbm_bundle_payload(
+        index_models, index_data, bundle_data = _build_lightgbm_bundle_payload(
             state.model_infos,
             plan.synthesis_name,
             plan.factor_group,
@@ -1567,6 +1574,7 @@ def _preemit_lightgbm_bundle(
             created_at=created_at,
         )
         if index_models:
+            index_data["experiment_semantics_version"] = 2
             if prepared_plan := getattr(synth, "_active_rebalance_plan", None):
                 bundle_data["rebalance_plan"] = prepared_plan.identity()
             with open(bundle_path, "w", encoding="utf-8") as f_bundle:
@@ -1813,6 +1821,7 @@ def _persist_lightgbm_index_and_bundle(
             return
         if prepared_plan := getattr(synth, "_active_rebalance_plan", None):
             bundle_data["rebalance_plan"] = prepared_plan.identity()
+        index_data["experiment_semantics_version"] = 2
         with open(index_path, "w", encoding="utf-8") as handle:
             json.dump(index_data, handle, ensure_ascii=False, indent=2)
         synth.logger.info(
