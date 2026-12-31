@@ -2556,3 +2556,38 @@ def test_nere3765_default_gate_rejects_result_count_mismatch(
     assert result.publish_result is None
     assert {e["factor_id"] for e in result.errors} == {"a0", "a1"}
     assert all(f"returned {count} results for 2 factors" in e["error"] for e in result.errors)
+
+
+def test_nere3765_r2_jq_batch_keeps_distinct_index_tables(tmp_path: Path) -> None:
+    """NERE-3765 R2 P1: JoinQuant slots with distinct DynamicStockPoolManager index tables stay isolated."""
+    from market_db_samples import declare_market_db
+    from slots.jq_ashare_local import build_jq_ashare_local
+    from utils.dynamic_stock_pool import DynamicStockPoolManager
+
+    db, index = tmp_path / "pools.duckdb", "000300.XSHG"
+    pairs = [("pool_a", "000001.XSHE"), ("pool_b", "000002.XSHE")]
+    with duckdb.connect(str(db)) as conn:
+        declare_market_db(conn, "cn_equity")
+        for table, stock in pairs:
+            conn.execute(f"CREATE TABLE {table} (index_code VARCHAR, date DATE, stock_code VARCHAR)")
+            conn.execute(f"INSERT INTO {table} VALUES (?, DATE '2026-01-05', ?)", [index, stock])
+
+    def factory(task: FactorBatchTask, conn: Any) -> Any:
+        slot = build_jq_ashare_local(conn, start="2026-01-05", end="2026-01-06")
+        slot.universe.manager = DynamicStockPoolManager(conn, index_constituents_table=task.factor_id, data_bindings={})
+        return SimpleNamespace(slot=slot)
+
+    observed: list[list[str]] = []
+
+    def verify(factors: list[Any], **kwargs: Any) -> list[Any]:
+        as_of = pd.Timestamp("2026-01-05T08:00:00Z")
+        observed.extend(f.slot.universe.resolve_universe(index, as_of_utc=as_of) for f in factors)
+        return [SimpleNamespace(ok=False) for _ in factors]
+
+    run_local_mp_batch(
+        [FactorBatchTask(table, "1d", "same") for table, _ in pairs],
+        store=MarketFactorValueStore(tmp_path / "store"), run_id="jq_pool_sources",
+        config=LocalMpBatchConfig(max_workers=1), duckdb_path=db,
+        factor_factory=factory, verify_batch_fn=verify,
+    )
+    assert observed == [[stock] for _, stock in pairs]

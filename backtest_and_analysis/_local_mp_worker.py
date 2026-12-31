@@ -233,21 +233,14 @@ def _native_slot_source_key(slot: Any, task: FactorBatchTask) -> tuple[Any, ...]
     feed, univ = slot.bar_feed, slot.universe
     feed_cls = (type(feed).__module__, type(feed).__qualname__)
     univ_cls = (type(univ).__module__, type(univ).__qualname__)
-    if feed_cls == ("slots.cn_equity_bars.feed", "CnEquityBarFeed") and univ_cls == ("slots.cn_equity_bars.universe", "CnEquityUniverse"):
-        if not (set(feed.__dict__) <= {"connection", "calendar", "adjustment", "frequency"}):
-            return None
-        if not (set(univ.__dict__) <= {"connection", "calendar", "universes", "_policy_path", "_spec_cache"}):
-            return None
-        feed_extra: tuple[Any, ...] = (feed.adjustment, getattr(feed.frequency, "canonical", None))
-        univ_extra: tuple[Any, ...] = (str(Path(univ._policy_path).resolve()),)
-    elif feed_cls == ("slots.jq_ashare_local.feed", "AShareBarFeed") and univ_cls == ("utils.jq_ashare_local.universe", "AShareUniverse"):
-        if not (set(feed.__dict__) <= {"connection", "calendar"}):
-            return None
-        if not (set(univ.__dict__) <= {"connection", "calendar", "universes", "manager"}):
-            return None
-        feed_extra, univ_extra = (), ()
-    else:
+    if feed_cls != ("slots.cn_equity_bars.feed", "CnEquityBarFeed") or univ_cls != ("slots.cn_equity_bars.universe", "CnEquityUniverse"):
         return None
+    if not (set(feed.__dict__) <= {"connection", "calendar", "adjustment", "frequency"}):
+        return None
+    if not (set(univ.__dict__) <= {"connection", "calendar", "universes", "_policy_path", "_spec_cache"}):
+        return None
+    feed_extra: tuple[Any, ...] = (feed.adjustment, getattr(feed.frequency, "canonical", None))
+    univ_extra: tuple[Any, ...] = (str(Path(univ._policy_path).resolve()),)
 
     conn = getattr(feed, "connection", None)
     if conn is None or getattr(univ, "connection", None) is not conn:
