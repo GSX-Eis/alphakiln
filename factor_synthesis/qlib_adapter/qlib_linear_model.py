@@ -161,7 +161,7 @@ class QlibLinearWrapper:
                 - top_k_size: int, number of top stocks for Top-K metrics
                 - positive: bool
         """
-        validate_synthesis_options(config)
+        validate_synthesis_options(dict(config, method="lasso"))
         self.n_jobs = config.get("lasso_n_jobs", config.get("cv_n_jobs", 1))
         self.config = config
         self.logger = logger or logging.getLogger(__name__)

@@ -238,14 +238,8 @@ def test_m5_skips_single_asset_days_and_returns_neg_inf_when_all_invalid(metric)
     assert all_n1_score == float("-inf")
     assert not np.isfinite(all_n1_score)
 
-    # top_k <= 0 -> k_eff < 1 -> None and -inf
-    zero_k_eval = CVMetricEvaluator(metric, {"top_k_size": 0, "target_period": 1})
-    assert zero_k_eval._compute_long_short_daily_diff(df_valid_only) is None
-    assert zero_k_eval.evaluate(
-        df_valid_only["y_pred"].to_numpy(),
-        df_valid_only["y_true"].to_numpy(),
-        df_valid_only["date"].to_numpy(),
-    ) == float("-inf")
+    with pytest.raises(ValueError, match="top_k_size"):
+        CVMetricEvaluator(metric, {"top_k_size": 0, "target_period": 1})
 
 
 def test_m5_bottom_truncation_interaction_prevents_overlap():

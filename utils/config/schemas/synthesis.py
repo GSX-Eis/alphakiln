@@ -170,8 +170,34 @@ _CV_METRICS = ("ic", "r2", "top_k", "topk_return", "sharpe", "topk_sharpe",
                "deflated_sharpe", "net_topk_dsr", "mse", "gt_score")
 
 
+def resolve_cv_options(config: dict[str, Any]) -> tuple[int, str]:
+    """Resolve selection width independently of the execution strategy's top_k."""
+    method = config.get("method") or str(config.get("model_type", "")).lower()
+    if method == "lightgbm" and "param_search_metric" in config:
+        raise ValueError("Use lgb_param_search_metric instead of param_search_metric for LightGBM")
+    if method in ("lasso", "ridge", "elasticnet", "quantile_elasticnet", "size_conditional_elasticnet"):
+        for key in ("lgb_param_search_top_k", "lgb_param_search_metric"):
+            if key in config:
+                raise ValueError(f"{key} is not supported by linear models")
+    mode = config.get("cv_weight_mode", "fixed_k")
+    if not isinstance(mode, str) or mode not in ("fixed_k", "score_weighted"):
+        raise ValueError("cv_weight_mode must be fixed_k or score_weighted")
+    width = None
+    for key in ("top_k_size", "lgb_param_search_top_k"):
+        if key not in config:
+            continue
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+            raise ValueError(f"{key} must be a positive integer")
+        if width is not None and width != value:
+            raise ValueError("top_k_size and lgb_param_search_top_k must agree")
+        width = int(value)
+    return (10 if width is None else width), mode
+
+
 def validate_synthesis_options(config: dict[str, Any]) -> None:
     """Check shared training options without applying strict YAML to runtime-only keys."""
+    resolve_cv_options(config)
     if "lasso_backend" in config:
         raise ValueError("Remove unsupported lasso_backend")
     for key, choices in (
@@ -221,6 +247,7 @@ class SynthesisMethodConfig(_StrictSynthesisModel):
     eval_truncate_bottom_pct: float | None = Field(default=None, ge=0, lt=1)
     rerank_top_m: int | None = Field(default=None, gt=0)
     top_k_size: int | None = Field(default=None, gt=0)
+    cv_weight_mode: str = "fixed_k"
     lgb_n_estimators: int | None = Field(default=None, gt=0)
     lgb_learning_rate: float | None = Field(default=None, gt=0)
     lgb_lr_grid: list[float] | None = None
