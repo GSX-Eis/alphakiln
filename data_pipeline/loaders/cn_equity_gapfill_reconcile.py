@@ -529,6 +529,31 @@ def _count_total_and_distinct(
     return int(row[0]), int(row[1])
 
 
+def _numeric_quality(
+    conn: duckdb.DuckDBPyConnection, from_sql: str, columns: Sequence[str], where_sql: str, params: list[Any],
+) -> dict[str, dict[str, int]]:
+    """Count source values in the filtered overlap before sampling, deduplication or pandas conversion."""
+    # Bind the effective projection (including UNION coercions) without reading rows.
+    source = conn.sql(f"SELECT * FROM {from_sql}")
+    types = {name.lower(): str(dtype) for name, dtype in zip(source.columns, source.types, strict=True)}
+    columns = [col for col in columns if col.lower() in types]
+    if not columns:
+        return {}
+    counts = []
+    for col in columns:
+        raw = identifier(col)
+        numeric = _norm_str_sql(raw) if _is_str_col(col, types) else raw
+        value = f"TRY_CAST({numeric} AS DOUBLE)"
+        counts.append(
+            f"struct_pack(sql_null := count(*) FILTER (WHERE {raw} IS NULL), "
+            f"nan := count(*) FILTER (WHERE isnan({value})), "
+            f"pos_inf := count(*) FILTER (WHERE {value} = 'inf'::DOUBLE), "
+            f"neg_inf := count(*) FILTER (WHERE {value} = '-inf'::DOUBLE))"
+        )
+    row = conn.execute(f"SELECT {', '.join(counts)} FROM {from_sql}{where_sql}", params).fetchone()
+    return dict(zip(columns, row, strict=True))
+
+
 def _fetch_frame(
     conn: duckdb.DuckDBPyConnection, from_sql: str, col_aliases: Sequence[tuple[str, str]], key_set: set[str],
     date_col: str | None, col_types: Mapping[str, str], where_sql: str, params: list[Any], *, coalesce_cols: set[str] | frozenset[str] = frozenset(),
@@ -864,6 +889,11 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
 
     run_nb = spec.special_check == "northbound_quarterly" or (spec.special_check is None and normalize_table_ref(spec.target_table)[1] == "equity_northbound_holding_1d")
     reasons, special_metrics = check_northbound_quarterly_invariants(target_conn, spec.target_table) if run_nb else ([], {})
+    if val_pairs:
+        special_metrics["numeric_quality"] = {
+            "target": _numeric_quality(target_conn, t_from, [t for t, _ in val_pairs], t_where, t_params),
+            "legacy": _numeric_quality(legacy_conn, l_from, [l for _, l in val_pairs], l_where, l_params),
+        }
     if lifecycle_metrics:
         special_metrics.update(lifecycle_metrics)
     if spec.special_check == "dividend_i1":

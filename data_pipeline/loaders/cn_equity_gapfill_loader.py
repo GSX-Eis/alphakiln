@@ -21,6 +21,7 @@ from utils.duckdb_lock import acquire_exclusive_write_conn
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CALENDAR_QUALIFIED = "main.ref_trading_calendar"
+_FACTOR_QUALIFIED = "alt.equity_jq_factor_data_1d"
 CALENDAR_CONTRACT_START_DATE = date(2005, 1, 1)
 
 
@@ -281,6 +282,12 @@ def _stage_and_insert_calendar(
         prev_e = 'CAST("prev_trade_date" AS DATE)' if "prev_trade_date" in existing_cols else "CAST(NULL AS DATE)"
         next_e = 'CAST("next_trade_date" AS DATE)' if "next_trade_date" in existing_cols else "CAST(NULL AS DATE)"
         src_e = 'CAST("source" AS VARCHAR)' if "source" in existing_cols else "'legacy'"
+        # Python maps DuckDB infinities to finite date extrema on fetch.
+        if conn.execute(
+            f'SELECT 1 FROM {spec.sql_table} WHERE NOT isfinite(CAST("trade_date" AS DATE)) '
+            f"OR NOT isfinite({prev_e}) OR NOT isfinite({next_e}) LIMIT 1"
+        ).fetchone():
+            raise ValueError(f"I2 calendar violation (existing): non-finite date in {spec.qualified_name}")
         for cal_id, td_raw, is_open, prev_td, next_td, src in conn.execute(
             f'SELECT CAST("calendar_id" AS VARCHAR), CAST("trade_date" AS DATE), CAST("is_open" AS BOOLEAN), {prev_e}, {next_e}, {src_e} FROM {spec.sql_table}'
         ).fetchall():
@@ -331,14 +338,46 @@ def _stage_and_insert_calendar(
     return new_rows, len(in_rows)
 
 
+def _validated_chunk_projection(
+    conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput,
+) -> str:
+    parquet = conn.read_parquet(str(chunk.parquet_path))
+    types = dict(zip(parquet.columns, map(str, parquet.types), strict=True))
+    if missing := [c for c in spec.required_columns if c not in types]:
+        raise ValueError(f"Missing required columns for {spec.qualified_name}: {missing}")
+
+    expressions = []
+    checks = {}
+    finite_types = ("DATE", "TIMESTAMP", "DOUBLE", "FLOAT", "REAL")
+    for col, dtype in spec.columns:
+        src = identifier(col) if col in types else "NULL"
+        target = dtype.strip().upper()
+        value = f"CAST({src} AS {dtype})"
+        if spec.qualified_name == _FACTOR_QUALIFIED and target == "DOUBLE":
+            value = f"NULLIF({value}, 'NaN'::DOUBLE)"
+        expressions.append(f"{value} AS {identifier(col)}")
+
+        # Check the projected clock/float, but never cast NaN to TRUE or an integer first.
+        if target.startswith(finite_types):
+            checks[col] = value
+        elif types.get(col, "").startswith(finite_types):
+            checks[col] = src
+        elif types.get(col) == "VARCHAR" and target not in {"VARCHAR", "TEXT"}:
+            checks[col] = f"TRY_CAST({src} AS DOUBLE)"
+
+    if checks:
+        aggregates = ", ".join(f"bool_or(NOT isfinite({expr}))" for expr in checks.values())
+        flags = conn.execute(f"SELECT {aggregates} FROM read_parquet(?)", [str(chunk.parquet_path)]).fetchone()
+        invalid = [col for col, flag in zip(checks, flags, strict=True) if flag]
+        if invalid:
+            raise ValueError(f"Invalid non-finite values in {spec.qualified_name} chunk {chunk.chunk_id!r}: {invalid}")
+    return f"SELECT {', '.join(expressions)} FROM read_parquet(?)"
+
+
 def _stage_and_insert_standard(
-    conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput, parquet_cols: set[str]
+    conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput, projection: str
 ) -> tuple[int, int]:
-    select_exprs = [
-        f"CAST({identifier(c)} AS {t}) AS {identifier(c)}" if c in parquet_cols else f"CAST(NULL AS {t}) AS {identifier(c)}"
-        for c, t in spec.columns
-    ]
-    cte_sql, path_arg = f"WITH staged AS (SELECT {', '.join(select_exprs)} FROM read_parquet(?))", [str(chunk.parquet_path)]
+    cte_sql, path_arg = f"WITH staged AS ({projection})", [str(chunk.parquet_path)]
     row_count = int(conn.execute(f"{cte_sql} SELECT count(*) FROM staged", path_arg).fetchone()[0])
     if chunk.expected_rows is not None and row_count != chunk.expected_rows:
         raise ValueError(f"Row count mismatch for {chunk.chunk_id}: expected {chunk.expected_rows}, got {row_count}")
@@ -380,6 +419,8 @@ def load_chunks(
 
     inserted_rows = loaded_chunks = skipped_chunks = 0
     total_rows = int(conn.execute(f"SELECT count(*) FROM {spec.sql_table}").fetchone()[0]) if _table_columns(conn, spec.schema, spec.table) else 0
+    # Reject non-finite inputs across the batch before any per-chunk commit.
+    pending: list[tuple[ChunkInput, str]] = []
     for chunk in chunks:
         actual_sha = compute_file_sha256(chunk.parquet_path)
         if actual_sha != chunk.sha256:
@@ -391,14 +432,15 @@ def load_chunks(
                 skipped_chunks += 1
                 continue
             raise ValueError(f"Chunk SHA-256 drift for ({spec.dataset!r}, {chunk.chunk_id!r})")
-        parquet_cols = set(conn.read_parquet(str(chunk.parquet_path)).columns)
-        if missing := [c for c in spec.required_columns if c not in parquet_cols]:
-            raise ValueError(f"Missing required columns for {spec.qualified_name}: {missing}")
+        projection = _validated_chunk_projection(conn, spec, chunk)
+        pending.append((chunk, projection))
+
+    for chunk, projection in pending:
         with import_transaction(conn):
             imported_cols = _ensure_meta_tables(conn)
             _assert_dataset_target_binding(conn, spec)
             if (txn_sha := _lookup_chunk_sha(conn, spec.dataset, chunk.chunk_id)) is not None:
-                if txn_sha == actual_sha:
+                if txn_sha == chunk.sha256:
                     _assert_skip_target_exists(conn, spec, chunk.chunk_id)
                     _assert_existing_calendar_start_boundary(conn, spec, expected_start_date)
                     skipped_chunks += 1
@@ -408,7 +450,7 @@ def load_chunks(
             added, chunk_rows = (
                 _stage_and_insert_calendar(conn, spec, chunk, expected_start_date=expected_start_date)
                 if spec.qualified_name == _CALENDAR_QUALIFIED
-                else _stage_and_insert_standard(conn, spec, chunk, parquet_cols)
+                else _stage_and_insert_standard(conn, spec, chunk, projection)
             )
             total_rows = _record_chunk_and_meta(conn, spec, chunk, chunk_rows, imported_cols)
         inserted_rows += added
