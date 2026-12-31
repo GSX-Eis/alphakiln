@@ -15,6 +15,7 @@ import pandas as pd
 from backtest_and_analysis.evaluation.batch_causal_gate import (
     BatchCausalGateResult,
     BatchSharedCausalGateContext,
+    _rebind_identical_ro_columns,
     batch_verify_factor_causality,
     get_active_batch_causal_gate_context,
 )
@@ -534,6 +535,58 @@ def _is_dynamic_pool_active(factor: Any) -> bool:
     return bool(getattr(factor, "use_dynamic_pool", False)) and bool(getattr(factor, "stock_pools_by_period", None))
 
 
+def _gate_pool_mask(factor: Any, frame: pd.DataFrame) -> np.ndarray:
+    gate_ctx = get_active_batch_causal_gate_context()
+    if gate_ctx is not None:
+        return gate_ctx.get_or_build_pool_mask(factor, frame, lambda: bar_bridge._pool_mask(factor, frame))
+    return bar_bridge._pool_mask(factor, frame)
+
+
+def _gate_find_split_interior_dates(
+    raw: pd.DataFrame, row_times: pd.Series, interior: list[pd.Timestamp], pit_factor_col: str,
+    *, bar_cache_key: str | None = None, use_slot_clock: bool = True,
+) -> list[pd.Timestamp]:
+    gate_ctx = get_active_batch_causal_gate_context()
+    if gate_ctx is not None and bar_cache_key is not None and interior:
+        key = ("split_interior_v1", bar_cache_key, pit_factor_col, bool(use_slot_clock), tuple(interior))
+        return list(gate_ctx.get_or_build_meta(
+            key, lambda: tuple(_find_split_interior_dates(raw, row_times, interior, pit_factor_col)),
+        ))
+    return _find_split_interior_dates(raw, row_times, interior, pit_factor_col)
+
+
+def _gate_find_boundary_cutoffs(
+    grid: pd.DataFrame, clock: pd.DataFrame, interior: list[pd.Timestamp], *, bar_cache_key: str | None = None,
+) -> list[pd.Timestamp]:
+    gate_ctx = get_active_batch_causal_gate_context()
+    if gate_ctx is not None and bar_cache_key is not None and interior:
+        key = ("boundary_cutoffs_v1", bar_cache_key, tuple(interior))
+        return list(gate_ctx.get_or_build_meta(
+            key, lambda: tuple(_find_boundary_cutoffs(grid, clock, interior)),
+        ))
+    return _find_boundary_cutoffs(grid, clock, interior)
+
+
+def _gate_find_dynamic_pool_boundary_cutoffs(
+    factor: Any, frame: pd.DataFrame | None, times: pd.Series | None,
+    cutoffs: list[pd.Timestamp], interior: list[pd.Timestamp],
+    *, bar_cache_key: str | None = None, use_slot_clock: bool = True,
+) -> list[pd.Timestamp]:
+    gate_ctx = get_active_batch_causal_gate_context()
+    if (
+        gate_ctx is not None
+        and bar_cache_key is not None
+        and (pool_sig := gate_ctx.pool_signature(factor)) is not None
+        and interior
+        and len(cutoffs) >= 2
+    ):
+        key = ("dyn_pool_boundary_v1", bar_cache_key, pool_sig, bool(use_slot_clock), tuple(cutoffs), tuple(interior))
+        return list(gate_ctx.get_or_build_meta(
+            key, lambda: tuple(_find_dynamic_pool_boundary_cutoffs(factor, frame, times, cutoffs, interior)),
+        ))
+    return _find_dynamic_pool_boundary_cutoffs(factor, frame, times, cutoffs, interior)
+
+
 def _max_session_ts(frame: pd.DataFrame | None) -> pd.Timestamp | None:
     if frame is None or frame.empty or "session_id" not in frame.columns:
         return None
@@ -579,7 +632,7 @@ def _eval_bar_grid_factor_frame(
     if not _is_dynamic_pool_active(factor) or win_in.empty or "session_id" not in win_in.columns:
         out = bar_factor_frame(factor.calculate_factor(win_in))
         return (out, out) if return_unfiltered else out
-    pool_mask = bar_bridge._pool_mask(factor, win_in)
+    pool_mask = _gate_pool_mask(factor, win_in)
     mode = getattr(factor, "dynamic_pool_mode", "factor")
     mask_input = mode != "factor"
     calc_in = bar_bridge.mask_bar_grid_out_of_pool(win_in, pool_mask) if mask_input else win_in
@@ -621,7 +674,7 @@ def _select_out_of_pool_isolation_sessions(
     """Select priority isolation sessions (up to max_sessions), appending 1 lag-capable session if needed."""
     if max_sessions <= 0 or grid is None or grid.empty or "session_id" not in grid.columns:
         return []
-    pool_mask = bar_bridge._pool_mask(factor, grid)
+    pool_mask = _gate_pool_mask(factor, grid)
     obs = grid["observed"].astype(bool).to_numpy() if "observed" in grid.columns else np.ones(len(grid), dtype=bool)
     sessions_col = grid["session_id"].astype(str)
     in_sessions = set(sessions_col.loc[obs & pool_mask].unique())
@@ -948,7 +1001,7 @@ def _run_dynamic_pool_isolation_probe(
     """Reject dynamic-pool factors leaking out-of-pool values, row counts, or lagged reentry sections."""
     if grid.empty or "session_id" not in grid.columns:
         return
-    pool_mask = bar_bridge._pool_mask(factor, grid)
+    pool_mask = _gate_pool_mask(factor, grid)
     mode = getattr(factor, "dynamic_pool_mode", "factor")
     if mode != "factor":
         if not pool_mask.any():
@@ -1145,6 +1198,12 @@ def _find_dynamic_pool_boundary_cutoffs(
         .to_dict()
     )
     interior_set = set(interior)
+    gate_ctx = get_active_batch_causal_gate_context()
+    cached_members = (
+        gate_ctx.get_pool_members_for_sessions(factor, list(dict.fromkeys(ts_to_sess.values())))
+        if gate_ctx is not None
+        else None
+    )
     found: list[pd.Timestamp] = []
     for idx, ts in enumerate(cutoffs[:-1]):
         if ts not in interior_set:
@@ -1152,7 +1211,9 @@ def _find_dynamic_pool_boundary_cutoffs(
         cur_sess, nxt_sess = ts_to_sess.get(ts), ts_to_sess.get(cutoffs[idx + 1])
         if cur_sess is None or nxt_sess is None or cur_sess == nxt_sess:
             continue
-        if set(factor.get_stock_pool_for_date(cur_sess)) != set(factor.get_stock_pool_for_date(nxt_sess)):
+        cur_pool = cached_members[cur_sess] if cached_members is not None else set(factor.get_stock_pool_for_date(cur_sess))
+        nxt_pool = cached_members[nxt_sess] if cached_members is not None else set(factor.get_stock_pool_for_date(nxt_sess))
+        if cur_pool != nxt_pool:
             found.append(ts)
     return found
 
@@ -1172,7 +1233,7 @@ def _observed_cutoffs_from_frame(
         return []
     if set(_BAR_KEYS) <= set(obs.columns):
         if _is_dynamic_pool_active(factor) and "session_id" in obs.columns:
-            obs = obs.loc[bar_bridge._pool_mask(factor, obs)]
+            obs = obs.loc[_gate_pool_mask(factor, obs)]
             if obs.empty:
                 return []
         avail = _map_bar_available_at(obs, _clock_avail_map(clock)).dropna()
@@ -2677,7 +2738,7 @@ def _prepare_slot_prefetch(
             read_slot_bars = prefetched
             if getattr(factor, "use_dynamic_pool", False) and getattr(factor, "dynamic_pool_mode", "both") != "factor":
                 pristine_full_grid = bar_bridge.mask_bar_grid_out_of_pool(
-                    cached_grid.copy(deep=True), bar_bridge._pool_mask(factor, cached_grid),
+                    cached_grid.copy(deep=True), _gate_pool_mask(factor, cached_grid),
                 )
             elif gate_ctx is not None:
                 pristine_full_grid = cached_grid.copy(deep=False)
@@ -2733,7 +2794,7 @@ def _build_slot_runner(
                 factor, c, t,
                 read_slot_bars=read_slot_bars,
                 remember_market_bars=bar_bridge._remember_market_bars,
-                pool_mask_fn=bar_bridge._pool_mask,
+                pool_mask_fn=_gate_pool_mask,
                 remember=False,
             ))
             if candidate_mode == "vectorized"
@@ -2741,7 +2802,7 @@ def _build_slot_runner(
                 factor, c, t,
                 read_slot_bars=read_slot_bars,
                 remember_market_bars=bar_bridge._remember_market_bars,
-                pool_mask_fn=bar_bridge._pool_mask,
+                pool_mask_fn=_gate_pool_mask,
                 get_incremental_spec_fn=slot_execution_mode.get_incremental_spec,
                 remember=False,
             ))
@@ -3901,14 +3962,52 @@ def _load_dynamic_bar_grid_inputs(
         raw_work = raw.copy(deep=False)
         raw_work.attrs = _strip_coverage_attrs(raw.attrs)
 
-    clock = None if custom_fetch else factor._slot_clock()
-    key_avail = _clock_avail_map(clock) if clock is not None and not clock.empty else None
-    raw_avail = _map_bar_available_at(raw_work, key_avail) if key_avail is not None else None
-    use_slot_clock = raw_avail is not None and not raw_avail.isna().any()
-    raw_times = raw_avail if use_slot_clock else pd.to_datetime(raw_work["timestamp_utc"])
-    obs_mask = _observed_row_mask(raw_work, pit_factor_col=pit_factor_col)
+    clock_cacheable = (
+        not custom_fetch
+        and isinstance(factor, FactorBase)
+        and type(factor)._slot_clock is FactorBase._slot_clock
+        and "_slot_clock" not in getattr(factor, "__dict__", ())
+    )
+    gate_ctx_2a = get_active_batch_causal_gate_context()
+    if clock_cacheable and gate_ctx_2a is not None and bar_cache_key is not None:
+        def _build_2a_bundle() -> tuple[_SafeFrozenFrame | None, _SafeFrozenFrame | None, bool, Any, np.ndarray]:
+            clk = factor._slot_clock()
+            ka = _clock_avail_map(clk) if clk is not None and not clk.empty else None
+            ra = _map_bar_available_at(raw_work, ka) if ka is not None else None
+            usc = ra is not None and not ra.isna().any()
+            rt = ra if usc else pd.to_datetime(raw_work["timestamp_utc"])
+            om = _observed_row_mask(raw_work, pit_factor_col=pit_factor_col).to_numpy(dtype=bool, copy=True)
+            om.setflags(write=False)
+            verified_ro, _, grid_by_col = gate_ctx_2a._collect_live_bar_ro()
+            f_clk = _SafeFrozenFrame.from_dataframe(_rebind_identical_ro_columns(clk, grid_by_col), verified_ro=verified_ro) if (clk is not None and clk.columns.is_unique) else None
+            f_ka = None
+            if ka is not None and ka.columns.is_unique:
+                if f_clk is not None:
+                    for cname, cdata, has_mut in f_clk.columns:
+                        if not has_mut:
+                            verified_ro[id(cdata)] = (cdata, False)
+                            if isinstance(inner := getattr(cdata, "_ndarray", None), np.ndarray): verified_ro[id(inner)] = (cdata, False)
+                            grid_by_col.setdefault(cname, []).append(cdata)
+                f_ka = _SafeFrozenFrame.from_dataframe(_rebind_identical_ro_columns(ka, grid_by_col), verified_ro=verified_ro)
+            rt_arr = rt.array.copy()
+            if isinstance(inner_rt := getattr(rt_arr, "_ndarray", rt_arr), np.ndarray): inner_rt.setflags(write=False)
+            return f_clk, f_ka, usc, rt_arr, om
+        f_clk, f_ka, use_slot_clock, rt_arr, om_arr = gate_ctx_2a.get_or_build_meta(
+            ("bar_grid_2a_bundle_v1", bar_cache_key, pit_factor_col), _build_2a_bundle, size_bytes=len(raw_work) * 17 + 1024,
+        )
+        clock = f_clk.checkout() if isinstance(f_clk, _SafeFrozenFrame) else (factor._slot_clock() if f_clk is None else f_clk)
+        key_avail = f_ka.checkout() if isinstance(f_ka, _SafeFrozenFrame) else (_clock_avail_map(clock) if (f_ka is None and clock is not None and not clock.empty) else f_ka)
+        raw_times = pd.Series(rt_arr, index=raw_work.index, copy=False)
+        obs_mask = pd.Series(om_arr, index=raw_work.index, copy=False)
+    else:
+        clock = None if custom_fetch else factor._slot_clock()
+        key_avail = _clock_avail_map(clock) if clock is not None and not clock.empty else None
+        raw_avail = _map_bar_available_at(raw_work, key_avail) if key_avail is not None else None
+        use_slot_clock = raw_avail is not None and not raw_avail.isna().any()
+        raw_times = raw_avail if use_slot_clock else pd.to_datetime(raw_work["timestamp_utc"])
+        obs_mask = _observed_row_mask(raw_work, pit_factor_col=pit_factor_col)
     if _is_dynamic_pool_active(factor) and "session_id" in raw_work.columns:
-        obs_mask = obs_mask & pd.Series(bar_bridge._pool_mask(factor, raw_work), index=raw_work.index)
+        obs_mask = obs_mask & pd.Series(_gate_pool_mask(factor, raw_work), index=raw_work.index)
     cutoffs = list(pd.DatetimeIndex(raw_times.loc[obs_mask].dropna().drop_duplicates().sort_values()))
     if len(cutoffs) < _MIN_OBSERVED_CUTOFFS:
         return None, _insufficient_observed_rejection()
@@ -3929,6 +4028,7 @@ def _load_dynamic_bar_grid_inputs(
         "interior": cutoffs[:-1],
         "terminal_cutoff": terminal_cutoff,
         "bar_cache_key": bar_cache_key,
+        "clock_cacheable": clock_cacheable,
     }, None
 
 
@@ -4131,7 +4231,14 @@ def _run_dynamic_bar_future_and_scale_probes(
             state=state, checks=checks, rtol=rtol, atol=atol,
         )
 
-    split_bar_cutoffs = _find_split_interior_dates(raw_work, raw_times, interior, pit_factor_col) if pit_enabled else []
+    split_bar_cutoffs = (
+        _gate_find_split_interior_dates(
+            raw_work, raw_times, interior, pit_factor_col,
+            bar_cache_key=(bar_ctx.get("bar_cache_key") if bar_ctx.get("clock_cacheable", True) or not use_slot_clock else None),
+            use_slot_clock=use_slot_clock,
+        )
+        if pit_enabled else []
+    )
     pit_candidates = _select_cutoffs(interior, n_pit_samples, rng, priority=split_bar_cutoffs) if split_bar_cutoffs else []
     pit_cutoffs: list[pd.Timestamp] = []
 
@@ -4443,7 +4550,7 @@ def _compare_stage1_frames(actual: pd.DataFrame, expected: pd.DataFrame, *, feat
 
 
 def _eval_stage2_frame(factor: Any, daily_in: pd.DataFrame, *, return_unfiltered: bool = False) -> Any:
-    return intraday_streaming.eval_stage2_daily_panel(factor, daily_in, pool_mask_fn=(bar_bridge._pool_mask if _is_dynamic_pool_active(factor) else None), return_unfiltered=return_unfiltered)
+    return intraday_streaming.eval_stage2_daily_panel(factor, daily_in, pool_mask_fn=(_gate_pool_mask if _is_dynamic_pool_active(factor) else None), return_unfiltered=return_unfiltered)
 
 
 def _verify_overlap_window_invariance(factor: Any, *, full_grid: pd.DataFrame, full_df: pd.DataFrame, clock: pd.DataFrame | None, state: dict[str, Any], checks: list[str], rtol: float, atol: float, bar_factor_frame: Any) -> None:
@@ -4505,11 +4612,11 @@ def _run_stage1_dynamic_pool_isolation_probe(
             if state["reason"] is not None or budget[key] >= cap or pd.isna(sess_avail.get(s)):
                 continue
             s_ref = ref_red.loc[ref_sess.eq(s)].reset_index(drop=True)
-            pm_ref = bar_bridge._pool_mask(factor, s_ref) if not s_ref.empty else np.zeros(0, dtype=bool)
+            pm_ref = _gate_pool_mask(factor, s_ref) if not s_ref.empty else np.zeros(0, dtype=bool)
             if not pm_ref.any():
                 continue
             s_in = c_in.loc[in_sess.eq(s)].copy()
-            if not (s_in["observed"].astype(bool).to_numpy() & bar_bridge._pool_mask(factor, s_in)).any():
+            if not (s_in["observed"].astype(bool).to_numpy() & _gate_pool_mask(factor, s_in)).any():
                 continue
             _cmp_subset(_append_ghost_out_of_pool_instrument(s_in), s_ref, set(s_ref.loc[pm_ref, "instrument_id"]), s, "stage1_dynamic_pool_out_of_pool_isolation")
             budget[key] += 1
@@ -4528,7 +4635,7 @@ def _run_stage1_dynamic_pool_isolation_probe(
             if not allowed_prefix or not (s_insts - allowed_prefix):
                 continue
             s_ref = ref_red.loc[ref_sess.eq(s)].reset_index(drop=True)
-            if s_ref.empty or not bar_bridge._pool_mask(factor, s_ref).any():
+            if s_ref.empty or not _gate_pool_mask(factor, s_ref).any():
                 continue
             s_prefix = s_in.loc[s_in["instrument_id"].isin(allowed_prefix)].copy()
             if not s_prefix["observed"].astype(bool).any():
@@ -4543,7 +4650,7 @@ def _run_stage1_dynamic_pool_isolation_probe(
         if state["reason"] is not None or pd.isna(sess_avail.get(s)):
             continue
         s_in = c_in.loc[in_sess.eq(s)].copy()
-        pm_s, obs_s = bar_bridge._pool_mask(factor, s_in), s_in["observed"].astype(bool).to_numpy()
+        pm_s, obs_s = _gate_pool_mask(factor, s_in), s_in["observed"].astype(bool).to_numpy()
         if not (obs_s & pm_s).any():
             continue
         has_oop = bool((obs_s & ~pm_s).any())
@@ -4551,7 +4658,7 @@ def _run_stage1_dynamic_pool_isolation_probe(
         if budget[key] >= cap:
             continue
         s_ref = ref_red.loc[ref_sess.eq(s)].reset_index(drop=True)
-        pm_ref = bar_bridge._pool_mask(factor, s_ref)
+        pm_ref = _gate_pool_mask(factor, s_ref)
         if not pm_ref.any():
             continue
         in_ids = set(s_ref.loc[pm_ref, "instrument_id"])
@@ -4592,7 +4699,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
     if len(all_sessions) < _MIN_OBSERVED_CUTOFFS: return _insufficient_observed_rejection()
     chunk_schedule = schedule if len(all_sessions) == len(schedule.sessions) else replace(schedule, sessions=tuple(all_sessions))
     dyn_active, daily_parts, chunk_daily_parts, split_sessions, pool_sessions = _is_dynamic_pool_active(factor), [], [], [], []
-    pfn, declared_psi = (bar_bridge._pool_mask if dyn_active else None), _declared_price_scale_invariant(factor)
+    pfn, declared_psi = (_gate_pool_mask if dyn_active else None), _declared_price_scale_invariant(factor)
     sess_avail = schedule.session_available_at
     checks = ["stage1_single_day_isolation", "random_time_truncation"]
     cur_tensor_scope: tuple[BatchSharedCausalGateContext, str, pd.DataFrame] | None = None
@@ -4654,9 +4761,11 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
     pit_target = min(len(avail_pit_sessions), pit_budget) if pit_enabled else 0
     pool_change_sessions: list[str] = []
     if dyn_active:
-        _pp_pre: set[str] | None = None
+        gate_ctx_5m = get_active_batch_causal_gate_context()
+        cached_5m_members = gate_ctx_5m.get_pool_members_for_sessions(factor, all_sessions) if gate_ctx_5m is not None else None
+        _pp_pre: set[str] | frozenset[str] | None = None
         for _sid in all_sessions:
-            _cp_pre = set(factor.get_stock_pool_for_date(_sid))
+            _cp_pre = cached_5m_members[_sid] if cached_5m_members is not None else set(factor.get_stock_pool_for_date(_sid))
             if _pp_pre is not None and _cp_pre != _pp_pre:
                 pool_change_sessions.append(_sid)
             _pp_pre = _cp_pre
@@ -4998,7 +5107,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
 
     full_daily = pd.concat(daily_parts, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True); full_daily.attrs = {}
     feature_cols = [c for c in full_daily.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
-    obs_mask = full_daily["observed"].astype(bool) & (pd.Series(bar_bridge._pool_mask(factor, full_daily), index=full_daily.index) if dyn_active else True)
+    obs_mask = full_daily["observed"].astype(bool) & (pd.Series(_gate_pool_mask(factor, full_daily), index=full_daily.index) if dyn_active else True)
     obs_sessions = sorted(full_daily.loc[obs_mask, "session_id"].astype(str).unique())
     if not feature_cols or len(obs_sessions) < _MIN_OBSERVED_CUTOFFS: return _insufficient_observed_rejection()
 
@@ -5116,13 +5225,16 @@ def _verify_dynamic_bar_grid_factor(
     assert bar_ctx is not None
     bars, calendars = bar_ctx["bars"], bar_ctx["calendars"]
     cutoffs, interior = bar_ctx["cutoffs"], bar_ctx["interior"]
+    meta_bar_key = bar_ctx.get("bar_cache_key") if bar_ctx.get("clock_cacheable", True) else None
     boundary_bar_cutoffs = (
-        _find_boundary_cutoffs(bar_ctx["raw_work"], bar_ctx["clock"], interior)
+        _gate_find_boundary_cutoffs(bar_ctx["raw_work"], bar_ctx["clock"], interior, bar_cache_key=meta_bar_key)
         if (bar_ctx["use_slot_clock"] and bar_ctx["clock"] is not None)
         else []
     )
-    pool_bar_cutoffs = _find_dynamic_pool_boundary_cutoffs(
+    pool_bar_cutoffs = _gate_find_dynamic_pool_boundary_cutoffs(
         factor, bar_ctx["raw_work"], bar_ctx["raw_times"], cutoffs, interior,
+        bar_cache_key=(meta_bar_key if bar_ctx["use_slot_clock"] else bar_ctx.get("bar_cache_key")),
+        use_slot_clock=bar_ctx["use_slot_clock"],
     )
     period_bar_cutoffs = _find_period_boundary_cutoffs(interior, cutoffs)
     trunc_priority = _build_truncation_priority(

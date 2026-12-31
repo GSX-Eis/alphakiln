@@ -5,6 +5,8 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+import hashlib
+import struct
 from typing import Any
 
 import numpy as np
@@ -14,9 +16,104 @@ from utils.factor_base import FactorBase
 from utils.slots import batch_bar_context as _bbc_mod
 from utils.slots.batch_bar_context import (
     DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES, _FrozenBarEntry, _SafeFrozenFrame,
-    _batch_group_key, _build_shared_bar_key, _is_ro_buffer_chain, _ro_expected_grid_buffers, _validate_non_bool_int,
+    _batch_group_key, _build_shared_bar_key, _is_ro_buffer_chain, _ro_expected_grid_buffers,
+    _same_ndarray_extent, _unwrap_ro_view, _validate_non_bool_int,
 )
+from utils.slots.causal_scope import _resolve_scope_calendar_hash
 from utils.slots.intraday_tensor_stage1 import _CachedTensorBase
+
+DEFAULT_MAX_META_ENTRIES = 16
+DEFAULT_MAX_META_CACHE_BYTES = 32 * 1024 * 1024
+_POOL_MASK_LUT_MAX_CELLS = 4_000_000
+
+
+def _estimate_meta_bytes(obj: Any) -> int:
+    """Fast shallow byte estimate for bounded metadata cache accounting."""
+    if obj is None: return 16
+    if isinstance(obj, np.ndarray): return int(obj.nbytes)
+    if isinstance(obj, _SafeFrozenFrame):
+        return 64 + sum(int(arr.nbytes) if isinstance(arr := getattr(d, "_ndarray", d), np.ndarray) else 64 for _, d, _ in obj.columns)
+    if isinstance(obj, pd.DataFrame): return int(obj.memory_usage(index=True, deep=False).sum())
+    if isinstance(obj, pd.Series): return int(obj.memory_usage(index=True, deep=False))
+    if isinstance(obj, (str, bytes)): return len(obj) + 48
+    if isinstance(obj, (frozenset, set)): return 216 + 32 * len(obj)
+    if isinstance(obj, (tuple, list)): return 64 + sum(_estimate_meta_bytes(x) for x in obj)
+    if isinstance(obj, Mapping): return 240 + sum(64 + _estimate_meta_bytes(k) + _estimate_meta_bytes(v) for k, v in obj.items())
+    return 64
+
+
+def _canonical_str_set_bytes(items: Any) -> bytes | None:
+    if isinstance(items, (str, bytes)) or not isinstance(items, (Sequence, set, frozenset)) or any(not isinstance(s, str) for s in items):
+        return None
+    return "".join(f"{len(s)}:{s}" for s in sorted(set(items))).encode("utf-8")
+
+
+def _build_pool_signature(factor: Any) -> tuple[Any, ...] | None:
+    """Build fail-closed content signature for FactorBase dynamic pool membership; None to bypass."""
+    fdict = getattr(factor, "__dict__", ())
+    if (
+        not isinstance(factor, FactorBase) or not bool(getattr(factor, "use_dynamic_pool", False))
+        or type(factor).get_stock_pool_for_date is not FactorBase.get_stock_pool_for_date or "get_stock_pool_for_date" in fdict
+        or type(factor)._get_stock_pool_intervals is not FactorBase._get_stock_pool_intervals or "_get_stock_pool_intervals" in fdict
+        or type(factor)._parse_stock_pool_intervals is not FactorBase._parse_stock_pool_intervals
+    ):
+        return None
+    pools = getattr(factor, "stock_pools_by_period", None)
+    if not isinstance(pools, Mapping) or not pools:
+        return None
+    hasher = hashlib.sha256(b"pool_sig_v1")
+    for period_key in sorted(pools.keys()):
+        if not isinstance(period_key, str) or not period_key or (vb := _canonical_str_set_bytes(pools[period_key])) is None:
+            return None
+        kb = period_key.encode("utf-8")
+        hasher.update(struct.pack("!QQ", len(kb), len(vb)) + kb + vb)
+    stock_pool = getattr(factor, "stock_pool", None)
+    sp_digest: str | None = None
+    if stock_pool is not None:
+        if (sp_raw := _canonical_str_set_bytes(stock_pool)) is None:
+            return None
+        sp_digest = hashlib.sha256(sp_raw).hexdigest()
+    slot = getattr(factor, "slot", None)
+    cal_hash = _resolve_scope_calendar_hash(factor, slot) if slot is not None else None
+    freq_canonical = getattr(getattr(getattr(factor, "_frequency_route", None), "frequency", None), "canonical", None)
+    return (hasher.hexdigest(), sp_digest, cal_hash, getattr(factor, "session_view", None), freq_canonical)
+
+
+def _factorize_str_col(series: pd.Series) -> tuple[np.ndarray, list[str]] | None:
+    if series.isna().any():
+        return None
+    codes, uniques = pd.factorize(series, sort=False, use_na_sentinel=True)
+    uniq_list = uniques.tolist()
+    return None if any(not isinstance(u, str) for u in uniq_list) else (np.ascontiguousarray(codes, dtype=np.int64), uniq_list)
+
+
+def _digest_factorized_keys(n_rows: int, ic: np.ndarray, iu: list[str], sc: np.ndarray, su: list[str]) -> str:
+    hasher = hashlib.sha256(b"pool_mask_keys_v1" + struct.pack("!Q", n_rows))
+    for uniques, codes in ((iu, ic), (su, sc)):
+        hasher.update(struct.pack("!Q", len(uniques)))
+        for item in uniques:
+            raw = item.encode("utf-8")
+            hasher.update(struct.pack("!Q", len(raw)) + raw)
+        hasher.update(codes.tobytes())
+    return hasher.hexdigest()
+
+
+def _build_bool_pool_mask(ic: np.ndarray, iu: list[str], sc: np.ndarray, su: list[str], members: Mapping[str, frozenset[str]]) -> np.ndarray:
+    n_sess, n_inst = len(su), len(iu)
+    if n_sess == 0 or n_inst == 0:
+        mask = np.zeros(len(ic), dtype=bool)
+    elif n_sess * n_inst <= _POOL_MASK_LUT_MAX_CELLS:
+        lut = np.zeros((n_sess, n_inst), dtype=bool)
+        idx_map = {inst: idx for idx, inst in enumerate(iu)}
+        for s_idx, day in enumerate(su):
+            if cols := [idx_map[m] for m in members[day] if m in idx_map]:
+                lut[s_idx, cols] = True
+        mask = lut[sc, ic]
+    else:
+        day_sets = [members[day] for day in su]
+        mask = np.fromiter((iu[i] in day_sets[s] for i, s in zip(ic.tolist(), sc.tolist())), dtype=bool, count=len(ic))
+    mask.setflags(write=False)
+    return mask
 
 
 def _is_identical_column_data(cand: Any, pinned: Any) -> bool:
@@ -95,26 +192,51 @@ def get_active_batch_causal_gate_context() -> BatchSharedCausalGateContext | Non
 class BatchSharedCausalGateContext:
     """Share read-only _SafeFrozenFrame Bar loads and baselines across K factors in cold causal gates."""
 
-    def __init__(self, *, max_entries: int = DEFAULT_MAX_ENTRIES) -> None:
+    def __init__(
+        self,
+        *,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
+        max_meta_entries: int = DEFAULT_MAX_META_ENTRIES,
+        max_meta_cache_bytes: int = DEFAULT_MAX_META_CACHE_BYTES,
+    ) -> None:
         self._max_entries = _validate_non_bool_int("max_entries", max_entries, 1)
+        self._max_meta_entries = _validate_non_bool_int("max_meta_entries", max_meta_entries, 1)
+        self._max_meta_cache_bytes = _validate_non_bool_int("max_meta_cache_bytes", max_meta_cache_bytes, 1)
         self._bar_cache: OrderedDict[str, _FrozenBarEntry] = OrderedDict()
         self._baseline_cache: OrderedDict[str, tuple[_SafeFrozenFrame | None, _SafeFrozenFrame]] = OrderedDict()
         self._tensor_base_cache: OrderedDict[tuple[str, tuple[str, ...] | None], _CachedTensorBase | None] = OrderedDict()
         self._chunk_clock_cache: OrderedDict[tuple[Any, ...], pd.DataFrame] = OrderedDict()
         self._expected_grid_cache: dict[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] = {}
+        self._meta_cache: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
+        self._pool_mask_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, int]] = OrderedDict()
+        self._pool_members_cache: OrderedDict[tuple[Any, ...], tuple[dict[str, frozenset[str]], int]] = OrderedDict()
+        self._ro_col_tokens: dict[int, tuple[Any, int]] = {}
+        self._ro_token_seq: int = 0
+        self._meta_bytes: int = 0
         self._frames: list[tuple[_GateScope, Token[_GateScope | None]]] = []
         self.hits = self.misses = self.bypasses = self.evictions = self.baseline_hits = self.baseline_misses = 0
+        self.meta_hits = self.meta_misses = self.meta_bypasses = self.meta_evictions = 0
         self.last_bar_cache_key: str | None = None
 
     @property
     def max_entries(self) -> int: return self._max_entries
     @property
     def entries(self) -> int: return len(self._bar_cache)
+    @property
+    def max_meta_entries(self) -> int: return self._max_meta_entries
+    @property
+    def max_meta_cache_bytes(self) -> int: return self._max_meta_cache_bytes
+    @property
+    def meta_entries(self) -> int: return len(self._meta_cache) + len(self._pool_mask_cache) + len(self._pool_members_cache)
+    @property
+    def meta_bytes(self) -> int: return self._meta_bytes
 
     def stats(self) -> dict[str, int]:
         return {
             "hits": self.hits, "misses": self.misses, "bypasses": self.bypasses, "evictions": self.evictions,
             "entries": len(self._bar_cache), "baseline_hits": self.baseline_hits, "baseline_misses": self.baseline_misses,
+            "meta_hits": self.meta_hits, "meta_misses": self.meta_misses,
+            "meta_bypasses": self.meta_bypasses, "meta_evictions": self.meta_evictions,
         }
 
     def clear(self) -> None:
@@ -123,7 +245,145 @@ class BatchSharedCausalGateContext:
         self._tensor_base_cache.clear()
         self._chunk_clock_cache.clear()
         self._expected_grid_cache.clear()
+        self._meta_cache.clear()
+        self._pool_mask_cache.clear()
+        self._pool_members_cache.clear()
+        self._ro_col_tokens.clear()
+        self._meta_bytes = 0
         self.last_bar_cache_key = None
+
+    def _store_meta_entry(self, target: OrderedDict[Any, tuple[Any, int]], key: Any, value: Any, nbytes: int) -> None:
+        while target and len(target) >= self._max_meta_entries:
+            _, (_, ev_bytes) = target.popitem(last=False)
+            self._meta_bytes = max(0, self._meta_bytes - ev_bytes)
+            self.meta_evictions += 1
+        evict_order = [target] + [c for c in (self._pool_mask_cache, self._meta_cache, self._pool_members_cache) if c is not target]
+        while self._meta_bytes + nbytes > self._max_meta_cache_bytes:
+            for cache in evict_order:
+                if cache:
+                    _, (_, ev_bytes) = cache.popitem(last=False)
+                    self._meta_bytes = max(0, self._meta_bytes - ev_bytes)
+                    self.meta_evictions += 1
+                    break
+            else:
+                break
+        target[key] = (value, nbytes)
+        target.move_to_end(key)
+        self._meta_bytes += nbytes
+
+    def get_or_build_meta(self, meta_key: Any, builder: Callable[[], Any], *, size_bytes: int | None = None) -> Any:
+        """Bounded LRU cache for read-only factor-independent gate metadata."""
+        if not self._frames:
+            self.meta_bypasses += 1
+            return builder()
+        if (hit := self._meta_cache.get(meta_key)) is not None:
+            self._meta_cache.move_to_end(meta_key); self.meta_hits += 1
+            return hit[0]
+        built = builder()
+        nbytes = _estimate_meta_bytes(built) if size_bytes is None else _validate_non_bool_int("size_bytes", size_bytes, 0)
+        if nbytes > self._max_meta_cache_bytes:
+            self.meta_bypasses += 1
+            return built
+        self.meta_misses += 1
+        self._store_meta_entry(self._meta_cache, meta_key, built, nbytes)
+        return built
+
+    def pool_signature(self, factor: Any) -> tuple[Any, ...] | None:
+        return _build_pool_signature(factor) if self._frames else None
+
+    def _pinned_ro_token(self, arr: np.ndarray) -> int:
+        if (cur := self._ro_col_tokens.get(id(arr))) is not None and cur[0] is arr:
+            return cur[1]
+        self._ro_token_seq += 1
+        self._ro_col_tokens[id(arr)] = (arr, self._ro_token_seq)
+        return self._ro_token_seq
+
+    def _match_pinned_ro_pair(self, inst_s: pd.Series, sess_s: pd.Series) -> tuple[int, int] | None:
+        iv, sv = inst_s._values, sess_s._values
+        if not self._bar_cache or not (isinstance(iv, np.ndarray) and isinstance(sv, np.ndarray)):
+            return None
+        live: dict[str, list[np.ndarray]] = {"instrument_id": [], "session_id": []}
+        for entry in self._bar_cache.values():
+            for name, data, has_mut in entry.grid.columns:
+                if not has_mut and isinstance(data, np.ndarray) and name in live:
+                    live[name].append(data)
+        if not live["instrument_id"] or not live["session_id"]:
+            return None
+
+        def _match_one(cand: np.ndarray, pinned_list: list[np.ndarray]) -> int | None:
+            if not cand.flags.writeable and _is_ro_buffer_chain(cand):
+                unwrapped = _unwrap_ro_view(cand)
+                for p in pinned_list:
+                    if unwrapped is p and _same_ndarray_extent(cand, p):
+                        return self._pinned_ro_token(p)
+            return next((self._pinned_ro_token(p) for p in pinned_list if _is_identical_column_data(cand, p)), None)
+
+        ti, ts = _match_one(iv, live["instrument_id"]), _match_one(sv, live["session_id"])
+        return (ti, ts) if (ti is not None and ts is not None) else None
+
+    def get_pool_members_for_sessions(
+        self, factor: Any, sessions: Sequence[str], *, pool_sig: tuple[Any, ...] | None = None,
+    ) -> dict[str, frozenset[str]] | None:
+        """Return cached session -> frozenset[str] pool membership for canonical dynamic-pool factors."""
+        if not self._frames or (sig := (pool_sig if pool_sig is not None else _build_pool_signature(factor))) is None:
+            return None
+        hit = self._pool_members_cache.get(sig)
+        members, old_bytes = hit if hit is not None else ({}, 0)
+        missing = [s for s in dict.fromkeys(sessions) if s not in members]
+        if hit is not None and not missing:
+            self._pool_members_cache.move_to_end(sig)
+            return members
+        intern: dict[frozenset[str], frozenset[str]] = {}
+        for day in missing:
+            fset = frozenset(factor.get_stock_pool_for_date(day))
+            members[day] = intern.setdefault(fset, fset)
+        nbytes = 240 + 96 * len(members) + sum(216 + 32 * len(fs) for fs in {id(v): v for v in members.values()}.values())
+        if hit is not None:
+            self._pool_members_cache.pop(sig, None)
+            self._meta_bytes = max(0, self._meta_bytes - old_bytes)
+        if nbytes <= self._max_meta_cache_bytes:
+            self._store_meta_entry(self._pool_members_cache, sig, members, nbytes)
+        return members
+
+    def get_or_build_pool_mask(self, factor: Any, frame: pd.DataFrame, builder: Callable[[], np.ndarray]) -> np.ndarray:
+        """Share read-only bool pool masks keyed by exact (row_key_sig, pool_sig); fail-closed bypass."""
+        if (
+            not self._frames or (pool_sig := _build_pool_signature(factor)) is None
+            or not isinstance(frame, pd.DataFrame) or not frame.columns.is_unique
+            or "instrument_id" not in frame.columns or "session_id" not in frame.columns
+        ):
+            self.meta_bypasses += 1
+            return builder()
+        if frame.empty:
+            empty = np.zeros(0, dtype=bool); empty.setflags(write=False)
+            return empty
+        inst_s, sess_s = frame["instrument_id"], frame["session_id"]
+        pinned_pair = self._match_pinned_ro_pair(inst_s, sess_s)
+        fact_inst = fact_sess = None
+        if pinned_pair is not None:
+            mask_key: tuple[Any, ...] = ("pinned", pinned_pair, pool_sig)
+        else:
+            if (fact_inst := _factorize_str_col(inst_s)) is None or (fact_sess := _factorize_str_col(sess_s)) is None:
+                self.meta_bypasses += 1
+                return builder()
+            mask_key = ("digest", _digest_factorized_keys(len(frame), fact_inst[0], fact_inst[1], fact_sess[0], fact_sess[1]), pool_sig)
+        if (hit := self._pool_mask_cache.get(mask_key)) is not None:
+            self._pool_mask_cache.move_to_end(mask_key); self.meta_hits += 1
+            return hit[0]
+        if fact_inst is None or fact_sess is None:
+            if (fact_inst := _factorize_str_col(inst_s)) is None or (fact_sess := _factorize_str_col(sess_s)) is None:
+                self.meta_bypasses += 1
+                return builder()
+        if (members := self.get_pool_members_for_sessions(factor, fact_sess[1], pool_sig=pool_sig)) is None:
+            self.meta_bypasses += 1
+            return builder()
+        mask = _build_bool_pool_mask(fact_inst[0], fact_inst[1], fact_sess[0], fact_sess[1], members)
+        if (nbytes := int(mask.nbytes)) > self._max_meta_cache_bytes:
+            self.meta_bypasses += 1
+            return mask
+        self.meta_misses += 1
+        self._store_meta_entry(self._pool_mask_cache, mask_key, mask, nbytes)
+        return mask
 
     def get_or_build_chunk_clock(self, clock_key: tuple[Any, ...], builder: Callable[[], pd.DataFrame]) -> pd.DataFrame:
         if (clk := self._chunk_clock_cache.get(clock_key)) is not None:
@@ -224,7 +484,10 @@ class BatchSharedCausalGateContext:
         self._bar_cache[cache_key] = frozen
         self._bar_cache.move_to_end(cache_key)
         while len(self._bar_cache) > self._max_entries:
-            self._bar_cache.popitem(last=False); self.evictions += 1
+            _, evicted_bar = self._bar_cache.popitem(last=False)
+            for _, data, _ in evicted_bar.grid.columns:
+                self._ro_col_tokens.pop(id(data), None)
+            self.evictions += 1
         self.last_bar_cache_key = cache_key
         return frozen.checkout()
 
@@ -280,13 +543,28 @@ def _partition_distinct_waves(members: Sequence[tuple[int, Any]]) -> list[list[t
 
 
 def batch_verify_factor_causality(
-    factors: Sequence[Any], *, batch_size: int = DEFAULT_BATCH_SIZE, max_entries: int = DEFAULT_MAX_ENTRIES, **verify_kwargs: Any,
+    factors: Sequence[Any],
+    *,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    max_meta_entries: int = DEFAULT_MAX_META_ENTRIES,
+    max_meta_cache_bytes: int = DEFAULT_MAX_META_CACHE_BYTES,
+    **verify_kwargs: Any,
 ) -> BatchCausalGateResult:
     """Run verify_factor_causality across same-slot/same-pool batches with shared read-only loads."""
     from backtest_and_analysis.evaluation.causal_gate import _run_two_stage_lockstep_wave, verify_factor_causality
 
-    k, cap, factor_list = _validate_non_bool_int("batch_size", batch_size, 1), _validate_non_bool_int("max_entries", max_entries, 1), list(factors)
-    totals = {"hits": 0, "misses": 0, "bypasses": 0, "evictions": 0, "entries": 0, "baseline_hits": 0, "baseline_misses": 0, "batches": 0}
+    k = _validate_non_bool_int("batch_size", batch_size, 1)
+    cap = _validate_non_bool_int("max_entries", max_entries, 1)
+    meta_cap = _validate_non_bool_int("max_meta_entries", max_meta_entries, 1)
+    meta_bytes_cap = _validate_non_bool_int("max_meta_cache_bytes", max_meta_cache_bytes, 1)
+    factor_list = list(factors)
+    totals = {
+        "hits": 0, "misses": 0, "bypasses": 0, "evictions": 0, "entries": 0,
+        "baseline_hits": 0, "baseline_misses": 0,
+        "meta_hits": 0, "meta_misses": 0, "meta_bypasses": 0, "meta_evictions": 0,
+        "batches": 0,
+    }
     if not factor_list:
         return BatchCausalGateResult(results=[], by_name={}, stats={**totals, "factors": 0}, batches=0)
     groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = {}
@@ -296,7 +574,9 @@ def batch_verify_factor_causality(
     for bucket in groups.values():
         for offset in range(0, len(bucket), k):
             chunk = bucket[offset : offset + k]
-            with BatchSharedCausalGateContext(max_entries=cap) as ctx:
+            with BatchSharedCausalGateContext(
+                max_entries=cap, max_meta_entries=meta_cap, max_meta_cache_bytes=meta_bytes_cap,
+            ) as ctx:
                 solo: list[tuple[int, Any]] = []
                 if len(chunk) >= 2:
                     for wave in _partition_distinct_waves(chunk):
