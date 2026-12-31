@@ -504,49 +504,31 @@ class SlotDataProvider:
             raise
         except Exception:
             cal = None
-        utc_dates, session_to_bars = self._session_bars_map(common_dates, cal)
-        sorted_utc = sorted(pd.Timestamp(ts).as_unit("ns") for ts in utc_dates)
-        utc_lookup = {ts: ts.to_pydatetime() for ts in sorted_utc}
-
-        resolved: List[Any] = []
-        seen: set[pd.Timestamp] = set()
-        keyed = sorted(
-            (
-                (
-                    self.resolve_pool_key_timestamp(
-                        key, daily_naive=False, cal=cal, session_to_bars=session_to_bars
-                    ),
-                    key,
-                )
-                for key in pool_keys
-            ),
-            key=lambda item: item[0],
-        )
-        for eff_ts, key in keyed:
+        bars = pd.to_datetime(common_dates, utc=True).as_unit("ns").sort_values()
+        sessions = []
+        resolved: set[pd.Timestamp] = set()
+        for key in pool_keys:
             if self._is_date_only_key(key):
-                day_str = pd.Timestamp(key).strftime("%Y-%m-%d")
-                bars = session_to_bars.get(day_str)
-                if bars:
-                    bar_ts = pd.Timestamp(bars[0]).as_unit("ns")
-                    if bar_ts not in seen:
-                        resolved.append(bars[0].to_pydatetime())
-                        seen.add(bar_ts)
+                sessions.append(pd.Timestamp(key))
                 continue
 
-            bar_dt = utc_lookup.get(eff_ts)
-            if bar_dt is not None:
-                if eff_ts not in seen:
-                    resolved.append(bar_dt)
-                    seen.add(eff_ts)
-                continue
-            if sorted_utc and sorted_utc[0] <= eff_ts <= sorted_utc[-1]:
-                idx = bisect_left(sorted_utc, eff_ts)
-                if idx < len(sorted_utc):
-                    bar_ts = sorted_utc[idx]
-                    if bar_ts not in seen:
-                        resolved.append(bar_ts.to_pydatetime())
-                        seen.add(bar_ts)
-        return resolved
+            # Only explicit times may advance to the next available bar.
+            ts = self.resolve_pool_key_timestamp(key, daily_naive=False)
+            if bars[0] <= ts <= bars[-1]:
+                resolved.add(bars[bars.searchsorted(ts)])
+
+        if self._freq_obj.kind == "intraday":
+            if cal is not None:
+                resolved.update(self.session_open_bars(cal, bars, sessions))
+            elif sessions:
+                raise ValueError("Intraday pool dates require a declared calendar")
+        elif sessions:
+            _, session_to_bars = self._session_bars_map(common_dates, cal)
+            for day in sessions:
+                candidates = session_to_bars.get(day.strftime("%Y-%m-%d"))
+                if candidates:
+                    resolved.add(candidates[0])
+        return [ts.to_pydatetime() for ts in sorted(resolved)]
 
     def read_execution_price_frame(
         self,

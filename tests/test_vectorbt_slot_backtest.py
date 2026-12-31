@@ -1366,14 +1366,12 @@ def test_truncated_window_date_pool_does_not_override_same_day_update(tmp_path: 
     assert tw.loc[t_14, "B"] == pytest.approx(100_000.0)
     assert pd.isna(tw.loc[t_14, "A"])
 
-    # Also verify automatic pool rebalance date mapping stays in-sample while preserving 00:00Z < 12:00Z order
+    # Pre-window updates determine membership but cannot schedule a catch-up trade.
     reb = runner._slot_provider.resolve_pool_rebalance_dates(trunc_close.index, dynamic_pools.keys())
-    assert reb == [pd.Timestamp("2026-01-05 13:00:00Z").to_pydatetime()]
+    assert reb == []
     res_auto = runner.run_backtest(scores, trunc_close, open_df=trunc_open, dynamic_pools=dynamic_pools)
     runner.close()
-    assert res_auto.get("error") == "All weights NaN" or not (
-        res_auto["portfolio"].orders.records_readable["Column"].astype(str).eq("A").any()
-    )
+    assert res_auto["portfolio"].orders.records_readable.empty
 
 
 def test_overlay_reallocation_rechecks_directional_masks_for_restricted_short(
@@ -3409,14 +3407,22 @@ def _order_symbol(column):
     return column[-1] if isinstance(column, tuple) else column
 
 
+# Multi-asset order sequencing compiles a Numba kernel on a cold checkout.
+_order_universes = pytest.mark.parametrize("symbols", [
+    pytest.param(("A",), id="single"),
+    pytest.param(("A", "B"), id="rotation", marks=pytest.mark.slow),
+])
+
+
+@_order_universes
 @pytest.mark.parametrize("freq,first", [("daily", 24), ("weekly", 48), ("monthly", 48)])
-def test_intraday_session_orders(tmp_path, freq, first):
+def test_intraday_session_orders(tmp_path, freq, first, symbols):
+    start, end = ("2026-01-01", "2026-01-07") if freq == "monthly" else ("2026-01-05", "2026-01-11")
     slot, close, opened = _make_24x7_hourly_slot(
-        tmp_path, start="2026-01-01", end="2026-01-31", allow_short=False, commission_bps=5,
+        tmp_path, start=start, end=end, allow_short=False, commission_bps=5, symbols=symbols,
     )
-    start = "2026-01-05" if freq != "monthly" else "2026-01-01"
-    close = close.loc[start:].iloc[:168]
-    scores = pd.DataFrame(np.tile([[2., 1.], [1., 2.]], (84, 1)), index=close.index, columns=close.columns)
+    scores = pd.DataFrame(np.tile([[2., 1.], [1., 2.]], (84, 1)), index=close.index, columns=["A", "B"])
+    scores = scores[list(symbols)]
     top = dict(top_k=1, holding_period=1, score_source="input_factor", nth_trading_day=3)
     runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1h")
     try:
@@ -3424,7 +3430,7 @@ def test_intraday_session_orders(tmp_path, freq, first):
         assert "error" not in result, result
         orders = result["portfolio"].orders.records_readable
         assert orders["Timestamp"].tolist() == [close.index[first]]
-        assert orders["Column"].map(_order_symbol).tolist() == ["B"]
+        assert orders["Column"].map(_order_symbol).tolist() == [symbols[-1]]
     finally:
         runner.close()
 
@@ -3553,15 +3559,61 @@ def test_intraday_label_order_parity(tmp_path, field):
         pd.testing.assert_frame_equal(direct, replayed)
 
 
-def test_intraday_pool_reentry_and_rejected_fill(tmp_path):
-    slot, close, opened = _make_24x7_hourly_slot(tmp_path, allow_short=False)
-    scores = pd.DataFrame({"A": 2., "B": 1.}, index=close.index)
-    anchors = close.index[24::24]
-    pools = {t.date().isoformat(): pool for t, pool in zip(anchors, [["A"], ["B"], ["A"], ["B"], ["A"]])}
+def test_intraday_pool_does_not_move_label_anchor(tmp_path):
+    slot, prices, _ = _make_24x7_hourly_slot(
+        tmp_path, start="2026-01-05", end="2026-01-08", allow_short=False,
+    )
+    top = dict(top_k=1, holding_period=1, score_source="input_factor", rebalance_freq="daily")
+    synth = _hourly_synth(slot, top)
+    synth.config["stock_pool"]["use_dynamic_pools"] = True
+    pools = {f"2026-01-0{day}": ["A", "B"] for day in (5, 6, 7)}
+    synth._compute_dynamic_pools_for_topk = lambda *_: pools
+    panel = prices.iloc[1:49].rename_axis(index="date", columns="stock_code").stack().to_frame("alpha")
+    labels = synth.calculate_forward_returns(panel)
+    assert labels.index.get_level_values("date").unique().tolist() == [pd.Timestamp("2026-01-06 00:00Z")]
+    assert labels.attrs["label_exit_dates"] == {prices.index[24].isoformat(): prices.index[48].isoformat()}
+    pools["2026-01-05 01:30Z"] = ["B"]
+    assert synth._label_rebalance_dates(panel) == prices.index[[2, 24, 48]].tolist()
+
+
+def test_intraday_pool_skips_clipped_open_before_holding_period(tmp_path):
+    slot, prices, opened = _make_24x7_hourly_slot(
+        tmp_path, start="2026-01-05", end="2026-01-08", allow_short=False,
+    )
+    pools = {f"2026-01-0{day}": ["B"] for day in (5, 6, 7)}
+    # A spurious first anchor would consume the first stride even without a prior signal.
+    top = dict(top_k=1, holding_period=2, score_source="input_factor", rebalance_freq="daily")
+    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1h")
+    try:
+        window = prices.iloc[1:49][["B"]]
+        result = runner.run_backtest(window, window, open_df=opened, dynamic_pools=pools)
+        orders = result["portfolio"].orders.records_readable
+        assert orders.Timestamp.tolist() == [prices.index[24]]
+        assert orders.Column.map(_order_symbol).tolist() == ["B"]
+    finally:
+        runner.close()
+
+
+@_order_universes
+def test_intraday_pool_reentry_and_rejected_fill(tmp_path, symbols):
     from dataclasses import replace
     from slots.declarative.source import FrameSource
     from utils.slots import ProviderConfig
 
+    slot, close, opened = _make_24x7_hourly_slot(tmp_path, allow_short=False)
+    if len(symbols) == 1:
+        # Two bars per session retain the prior signal and all five pool transitions.
+        cal = SessionCalendar("short", "2026-01-04", "2026-01-09", custom_sessions={
+            "timezone": "UTC", "weekdays": list(range(7)),
+            "segments": [{"open": "00:00", "close": "02:00", "open_day_offset": 0, "close_day_offset": 0}],
+        })
+        slot = replace(slot, calendar=cal, microstructure=replace(slot.microstructure, calendar=cal))
+        bars = pd.DatetimeIndex(cal.bar_grid("1h").timestamp_utc)
+        close = close.loc[bars, list(symbols)]
+        opened = opened.loc[bars, list(symbols)]
+    scores = pd.DataFrame({"A": 2., "B": 1.}, index=close.index)[list(symbols)]
+    anchors = slot.calendar.bar_grid("1h").drop_duplicates("session_id").timestamp_utc.tolist()[1:6]
+    pools = {t.date().isoformat(): list(symbols[1:]) if i % 2 else ["A"] for i, t in enumerate(anchors)}
     pd.DataFrame({
         "instrument_id": ["A", "A", "B"], "available_at_utc": [anchors[1], anchors[2], anchors[0]],
         "tradable": [False, True, True],
@@ -3676,6 +3728,9 @@ def test_night_plugin_uses_first_bar_of_declared_session(tmp_path):
         {"top_k_strategy": dict(top, score_source="input_factor")}, slot=slot, frequency="1h",
     )
     try:
+        provider = runner._slot_provider
+        assert provider.resolve_pool_rebalance_dates(bars[1:], dates) == expected
+        assert provider.resolve_pool_rebalance_dates(bars.delete(4), dates) == [bars[0], bars[8]]
         prices = scores * 0 + 100
         result = runner.run_backtest(
             scores, prices, open_df=prices, dynamic_pools={bars[0].isoformat(): ["A", "B"]},
