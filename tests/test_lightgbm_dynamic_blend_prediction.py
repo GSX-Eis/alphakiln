@@ -603,6 +603,9 @@ def test_rank_scoring_returns_do_not_change_weights(search, _isolated_qlib_track
     if search:
         cfg.update(lgb_param_search_metric="topk_return", lgb_param_search_top_k=5,
                    lgb_search_n_candidates=1)
+    with pytest.raises(ValueError, match="all zero"):
+        run_lightgbm_synthesis(synth, panel, labels, start, end, dict(cfg))
+    cfg["sample_weight_config"] = {"epsilon": 0.01}
     scores, info = run_lightgbm_synthesis(synth, panel, labels, start, end, cfg)
     assert len(scores) == 15
     assert np.isfinite(scores).all()

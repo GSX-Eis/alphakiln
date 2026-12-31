@@ -421,14 +421,13 @@ class QlibLGBWrapper:
     def fit(
         self,
         dataset: FactorPilotDataset,
-        sample_weight: Optional[np.ndarray] = None
+        sample_weight: Optional[np.ndarray] = None,
     ) -> dict:
         """
         训练模型
         
         Args:
             dataset: FactorPilotDataset, 由DataConverter.create_dataset_from_factors创建
-            sample_weight: 可选的样本权重 (已弃用，内部重新计算以避免维度不匹配)
             
         Returns:
             model_info: dict
@@ -440,6 +439,8 @@ class QlibLGBWrapper:
                 - train_score: float
                 - feature_names: List[str]
         """
+        if sample_weight is not None:
+            raise ValueError("Configure fold weights instead of passing positional sample_weight")
         self.logger.info("[QlibLGBWrapper] 开始训练模型...")
         
         # 准备训练和验证数据
@@ -494,68 +495,17 @@ class QlibLGBWrapper:
             f"[QlibLGBWrapper] 训练数据: {len(X_train)} 样本, {len(self.feature_names)} 特征"
         )
         
-        # ---- Sample weight computation (aligned with QlibLinearWrapper) ----
-        # Deferred import to avoid circular: qlib_adapter <-> pipeline
-        from factor_synthesis.pipeline.sample_weighting import (
-            compute_return_based_weights,
-            combine_weights,
-        )
+        from factor_synthesis.pipeline.sample_weighting import training_weights
 
-        # Step 1: Time-decay weights
-        time_weights: np.ndarray | None = None
-        weight_decay = self.config.get("sample_weight_decay", 1.0)
-        half_life = float(self.config.get("sample_weight_half_life", 0.0))
-        if weight_decay < 1.0 or half_life > 0:
-            try:
-                train_dates = pd.to_datetime(
-                    X_train.index.get_level_values("datetime")
-                )
-                max_date = train_dates.max()
-                days_diff = np.array(
-                    [(max_date - d).days for d in train_dates], dtype=float
-                )
-                if half_life > 0:
-                    time_weights = np.exp(-np.log(2) * days_diff / half_life)
-                else:
-                    time_weights = np.power(weight_decay, days_diff)
-                time_weights = time_weights / time_weights.mean()
-                self.logger.info(
-                    "[QlibLGBWrapper] 应用时间衰减样本权重 (decay=%.4f, half_life=%.1f, n=%d)",
-                    weight_decay, half_life, len(time_weights),
-                )
-            except LabelIsolationError:
-                raise
-            except Exception as e:
-                self.logger.warning(
-                    f"[QlibLGBWrapper] 计算时间衰减权重失败: {e}"
-                )
-                time_weights = None
+        raw_ret = getattr(dataset, "raw_returns", None)
+        # Standalone regression datasets may supply untransformed returns as labels.
+        weight_returns = raw_ret
+        if raw_ret is None and not self._is_ranking and not any(self.config.get(key) for key in (
+            "target_cs_rank", "target_cs_demean", "target_cs_standardize", "target_winsorize",
+        )):
+            weight_returns = y_train
+        sample_weight = training_weights(X_train, weight_returns, self.config, self.logger)
 
-        # Step 2: Return-based weights (from raw returns, not preprocessed labels)
-        # Preprocessed labels (cs_rank + cs_demean) are demeaned ranks, which
-        # distort magnitude-based weighting methods. Use raw returns instead.
-        return_weights: np.ndarray | None = None
-        try:
-            raw_ret = getattr(dataset, "raw_returns", None)
-            labels = raw_ret.reindex(X_train.index) if raw_ret is not None else y_train
-            y_for_weights = labels.to_numpy(dtype=float, na_value=np.nan)
-            return_weights = compute_return_based_weights(
-                y_for_weights, X_train.index, self.config, log=self.logger,
-            )
-        except Exception as e:
-            self.logger.warning(f"[QlibLGBWrapper] 计算收益率权重失败: {e}")
-            raise
-
-        # Step 3: Combine multiplicatively (configurable)
-        sw_cfg = self.config.get("sample_weight_config", {})
-        do_combine = sw_cfg.get("combine_with_time_decay", True)
-        sample_weight = combine_weights(time_weights, return_weights, combine=do_combine)
-        if sample_weight is not None and (
-            not np.isfinite(sample_weight).all() or (sample_weight < 0).any()
-            or not (sample_weight > 0).any()
-        ):
-            raise ValueError("LightGBM sample weights must be finite, nonnegative and not all zero")
-        
         # Parameter search if enabled
         if self.enable_param_search and self.param_search_metric not in ('mse', 'rmse', None):
             if self.param_search_metric in RETURN_METRICS:

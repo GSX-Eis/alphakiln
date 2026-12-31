@@ -1371,3 +1371,96 @@ def test_lgb_min_samples_after_training_row_cleanup(lgb_fold, cleaning):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@pytest.mark.parametrize("backend", ["ranker", "native"] + (["qlib"] if find_spec("qlib") else []))
+def test_fold_weights_reach_booster(backend, monkeypatch, tmp_path, request):
+    """Compare actual LightGBM training datasets to a keyed, per-day oracle."""
+    import lightgbm
+    from factor_synthesis.qlib_adapter import qlib_lgb_model as lgb
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    if backend == "qlib":
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        monkeypatch.setenv("QUANT_EXECUTION_DIR", str(tmp_path / "tracking"))
+        from qlib.workflow import R
+        request.addfinalizer(lambda: R.end_exp())
+    else:
+        monkeypatch.setattr(lgb, "QLIB_LGB_AVAILABLE", False)
+
+    dates = pd.date_range("2025-01-06", periods=8)
+    keys = pd.MultiIndex.from_product([dates, list("ABCDEFGHIJ")], names=["datetime", "instrument"])
+    features = pd.DataFrame({"x": np.arange(len(keys), dtype=float)}, index=keys)
+    raw = pd.Series((features.x % 10) ** 2 / 1000, index=keys)
+    raw.loc[[dates[2]]] *= -1
+    ranks = raw.groupby(level=0).rank(pct=True).mul(4.99).astype(int)
+    raw = raw.drop((dates[1], "J"))
+    # The second date has only nine valid returns. J re-enters on the third.
+    expected = pd.Series(0., index=keys[:40])
+    for day in dates[:4]:
+        ret = raw.loc[[day]]
+        ic = np.corrcoef(features.loc[ret.index, "x"], ret)[0, 1] if len(ret) >= 10 else 0
+        w = ret.clip(lower=0) + .01
+        expected.loc[ret.index] = w / w.mean() * (1 + 10 * max(ic, 0)) * 2 ** (-(dates[3] - day).days / 2)
+    expected /= expected.mean()
+
+    seen = []
+    init = lightgbm.Dataset.__init__
+
+    def capture(self, data, *args, **kwargs):
+        init(self, data, *args, **kwargs)
+        if self.weight is not None:
+            rows = np.asarray(data)[:, 0].astype(int)
+            seen.append(pd.Series(np.asarray(self.weight).copy(), index=keys[rows]).sort_index())
+
+    monkeypatch.setattr(lightgbm.Dataset, "__init__", capture)
+    cfg = dict(_label_exit_dates=dict(zip(dates[:5], dates[1:6])),
+               lgb_n_jobs=1, lgb_n_estimators=4, lgb_min_child_samples=2,
+               sample_weight_ic_based=True, sample_weight_half_life=2,
+               sample_weight_method="return_magnitude")
+    if backend == "ranker":
+        cfg.update(objective="lambdarank", lgb_enable_param_search=True, lgb_search_n_candidates=1,
+                   lgb_param_search_metric="topk_return", lgb_param_search_top_k=1)
+    for n in (6, 8):
+        frame = features.iloc[:10*n].sample(frac=1, random_state=n)
+        data = FactorPilotDataset(frame, ranks.to_frame("label"), {
+            "train": (dates[0], dates[4]), "valid": (dates[5], dates[n-1]),
+        })
+        data.raw_returns = raw.reindex(frame.index[::-1]).copy()
+        if n == 8:
+            data.raw_returns.loc[data.raw_returns.index.get_level_values(0) >= dates[4]] = 1e6
+        model = lgb.QlibLGBWrapper(cfg)
+        model.fit(data)
+        if backend == "qlib":
+            assert model.qlib_model.model.num_trees() > 0
+        assert len(seen) == (2 if backend == "ranker" else 1)
+        for weights in seen:
+            pd.testing.assert_series_equal(weights, expected, atol=1e-9, rtol=1e-7)
+        seen.clear()
+
+
+def test_ic_and_tied_zero_weights_by_key():
+    from factor_synthesis.pipeline.sample_weighting import training_weights
+
+    dates = pd.date_range("2025-01-06", periods=3)
+    index = pd.MultiIndex.from_product([dates, range(10)], names=["datetime", "instrument"])
+    x = np.tile(np.arange(10.), 3)
+    frame = pd.DataFrame({"signal": x, "constant": 1.}, index=index)
+    raw = pd.Series(np.r_[x[:10], -x[:10], x[:10]], index=index)
+    raw.iloc[19] = np.nan
+    ic = np.repeat([11., 1., 11.], 10)
+    ic[19] = 0.
+    cfg = dict(sample_weight_ic_based=True)
+    for seed in range(20):
+        shuffled = frame.sample(frac=1, random_state=seed)
+        weights = training_weights(shuffled, raw.iloc[::-1], cfg, logging.getLogger())
+        actual = pd.Series(weights, index=shuffled.index).sort_index()
+        np.testing.assert_allclose(actual, ic / ic.mean(), rtol=1e-12)
+
+    tied = pd.Series([-.1, -.1, .01, .02], index=index[:4])
+    cfg.update(sample_weight_method="quantile", sample_weight_half_life=2,
+               sample_weight_config={"bottom_weight": 0., "mid_weight": 0.})
+    weights = training_weights(frame.iloc[:4], tied, cfg, logging.getLogger())
+    np.testing.assert_array_equal(weights, [0., 0., 0., 4.])
+    with pytest.raises(ValueError, match="all zero"):
+        training_weights(frame.iloc[:4], tied * 0, cfg, logging.getLogger())

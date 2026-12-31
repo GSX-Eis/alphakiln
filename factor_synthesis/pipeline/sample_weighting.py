@@ -34,14 +34,14 @@ def compute_return_based_weights(
     log: Optional[logging.Logger] = None,
 ) -> Optional[np.ndarray]:
     """
-    Compute return-based sample weights from forward returns (or processed labels).
+    Compute return-based sample weights from forward returns.
 
     The weights are computed cross-sectionally (per date) by default so that
     the relative ranking within each date determines the weight, not the
     absolute magnitude across dates.
 
     Args:
-        y_values: 1-D array of label values (forward returns or processed labels).
+        y_values: 1-D array of raw forward returns.
         y_index: MultiIndex aligned with y_values (level 0 = datetime).
         config: Synthesis config dict containing ``sample_weight_method``
                 and ``sample_weight_config``.
@@ -261,6 +261,53 @@ def _asymmetric_linear_weights(y: np.ndarray, cfg: dict) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # Combination helpers
 # ---------------------------------------------------------------------------
+
+def _ic_weights(features: pd.DataFrame, returns: np.ndarray) -> np.ndarray:
+    """Upweight dates with positive mean factor IC across at least ten valid pairs."""
+    weights = np.zeros(len(features))
+    for rows in features.groupby(level=0, sort=False).indices.values():
+        rows = rows[np.isfinite(returns[rows])]
+        weights[rows] = 1.0
+        if len(rows) < 10:
+            continue
+        x = features.iloc[rows]
+        y = pd.Series(returns[rows], index=x.index)
+        x = x.where(np.isfinite(x))
+        x = x.loc[:, (x.count() >= 10) & (x.nunique() > 1)]
+        if not x.empty and y.nunique() > 1:
+            daily_ic = x.corrwith(y).mean()
+            if np.isfinite(daily_ic):
+                weights[rows] += 10 * max(0.0, daily_ic)
+    return weights / weights.mean() if weights.any() else weights
+
+
+def training_weights(
+    features: pd.DataFrame, raw_returns: Optional[pd.Series], config: dict, log: logging.Logger,
+) -> Optional[np.ndarray]:
+    """Compute weights only after purging, feature selection and training-row filtering."""
+    from .preprocessing import compute_sample_weights
+
+    time = compute_sample_weights(
+        features, weight_decay=float(config.get("sample_weight_decay", 1.0)),
+        half_life=float(config.get("sample_weight_half_life", 0.0)), logger=log,
+    )
+    weights = None
+    if config.get("sample_weight_method") not in (None, "none") or config.get("sample_weight_ic_based"):
+        if raw_returns is None or not raw_returns.index.is_unique or not features.index.is_unique:
+            raise ValueError("Sample weights require unique keyed raw_returns")
+        values = raw_returns.reindex(features.index).to_numpy(dtype=float, na_value=np.nan)
+        weights = compute_return_based_weights(values, features.index, config, log)
+        if config.get("sample_weight_ic_based"):
+            weights = combine_weights(_ic_weights(features, values), weights)
+
+    combine = config.get("sample_weight_config", {}).get("combine_with_time_decay", True)
+    weights = combine_weights(time, weights, combine=combine)
+    if weights is not None and (
+        not np.isfinite(weights).all() or (weights < 0).any() or not (weights > 0).any()
+    ):
+        raise ValueError("Sample weights must be finite, nonnegative and not all zero")
+    return weights
+
 
 def combine_weights(
     time_weights: Optional[np.ndarray],

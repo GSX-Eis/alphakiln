@@ -785,7 +785,6 @@ def _run_lasso_with_qlib_adapter(
     train_end: str,
     config: dict,
     logger,
-    sample_weight: Optional[np.ndarray] = None,
     y_raw: Optional[pd.Series] = None,
     baseline_scores: Optional[pd.Series] = None,
     *,
@@ -805,7 +804,7 @@ def _run_lasso_with_qlib_adapter(
         train_start/end: Training period dates
         config: Synthesis configuration
         logger: Logger instance
-        sample_weight: Optional sample weights
+        y_raw: Forward returns before residualization or label transforms
 
     Returns:
         composite_series: Prediction Series
@@ -851,14 +850,10 @@ def _run_lasso_with_qlib_adapter(
         logger=logger
     )
 
-    # Attach raw returns for return-based sample weighting
     if y_raw is not None:
-        raw_aligned = y_raw.reindex(all_factors.index).dropna()
-        if not raw_aligned.empty:
-            qlib_idx = DataConverter.convert_index_to_qlib_format(raw_aligned.index)
-            dataset.raw_returns = pd.Series(
-                raw_aligned.values, index=qlib_idx, name="raw_returns"
-            )
+        dataset.raw_returns = y_raw.reindex(X.index).set_axis(
+            DataConverter.convert_index_to_qlib_format(X.index)
+        )
     if baseline_scores is not None:
         baseline_aligned = baseline_scores.reindex(all_factors.index).dropna()
         if not baseline_aligned.empty:
@@ -873,7 +868,7 @@ def _run_lasso_with_qlib_adapter(
     dataset.linear_fold_features = fold_features
     dataset.linear_selection = selection
     model = QlibLinearWrapper(config, logger)
-    model_info = model.fit(dataset, sample_weight=sample_weight)
+    model_info = model.fit(dataset, sample_weight=None)
     if predict_factors.empty:
         return pd.Series(dtype=float), model_info
     if "intercept" not in model_info:
@@ -1458,16 +1453,6 @@ def _fit_lasso_window(
             training_window_audit,
         )
 
-    # Time-decay sample weights (using Qlib Processor)
-    from .preprocessing import compute_sample_weights
-    
-    weight_decay = config.get("sample_weight_decay", 1.0)
-    half_life = config.get("sample_weight_half_life", 0.0)
-    sample_weight = compute_sample_weights(
-        X, weight_decay=weight_decay, half_life=half_life, logger=logger
-    )
-
-
     # Prepare prediction period data
     logger.info("=" * 60)
     logger.info("[LASSO] 使用 Qlib 适配器模式")
@@ -1523,7 +1508,6 @@ def _fit_lasso_window(
             train_end=train_end,
             config=config,
             logger=logger,
-            sample_weight=sample_weight,
             y_raw=y_raw,
             baseline_scores=baseline_scores,
             train_keys=train_keys,
