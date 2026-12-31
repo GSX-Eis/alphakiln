@@ -53,6 +53,7 @@ from factor_synthesis.core import (
     cross_sectional_standardize,
     describe_skip_rules as core_describe_skip_rules,
     get_all_pool_stocks as core_get_all_pool_stocks,
+    get_complete_price_data as core_get_complete_price_data,
     get_open_price_data as core_get_open_price_data,
     get_pricing_data as core_get_pricing_data,
     initialize_local_tables,
@@ -68,7 +69,9 @@ from factor_synthesis.core.feature_preprocessor import restore_pandas_attrs, str
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
 from factor_synthesis.research_split import apply_research_split
 from factor_synthesis.vectorbt_adapter import VectorBTBacktestRunner
+from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
 from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates
+from utils.time_axis import Frequency
 from utils.config import load_pit_config
 from utils.duckdb_results_writer import connect_read_only_with_retry
 from utils.market_db.identity import slot_market_db_identity
@@ -600,7 +603,6 @@ class FactorSynthesizer:
     def _init_slot_and_store(self) -> None:
         from slots.jq_ashare_local import daily_slot_config
         from utils.slots import SlotConfig, load_slot_config, resolve_slot_declaration_path
-        from utils.time_axis import Frequency
 
         config_dir = Path(self.config_path).expanduser().resolve().parent
         raw_slot = (
@@ -1053,7 +1055,6 @@ class FactorSynthesizer:
 
     def _prepare_unified_rebalance_plan(self, start_date, end_date, holding_period, slot):
         from factor_synthesis.core.pool_manager import PoolQuerySpec
-        from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
         from utils.stock_pool_schedule import generate_rebalance_dates, load_pool_policy, resolve_schedule
 
         pool = PoolQuerySpec.from_config(self.config)
@@ -1117,6 +1118,37 @@ class FactorSynthesizer:
             return plan.between(dates.min(), dates.max())
         if "rebalance_plan" in top_k_cfg:
             raise UnifiedRebalancePlanError("Unified rebalance plan requires a prepared rolling synthesis")
+        if Frequency.parse(getattr(self, "frequency", "1d")).kind == "intraday":
+            if factor_dates.tz is None:
+                raise ValueError("Intraday label dates must be timezone-aware")
+            if factor_dates.empty:
+                return []
+            slot = self._get_label_slot()
+            provider = SlotDataProvider(slot=slot, frequency=self.frequency)
+            # Missing factor rows mask samples, never the execution bars between them.
+            window = pd.DatetimeIndex([factor_dates.min(), factor_dates.max()]).tz_convert("UTC")
+            grid = provider.intraday_grid(slot.calendar, window)
+            bars = pd.DatetimeIndex(grid.timestamp_utc)
+            bars = bars[(bars >= window[0]) & (bars <= window[1])]
+            if bars.empty:
+                return []
+            plugin = _backtest_bridge._resolve_strategy_plugin_rebalance_dates(top_k_cfg)
+            if plugin is not None:
+                return provider.session_open_bars(slot.calendar, bars, sorted(plugin))
+            step = max(1, int(top_k_cfg.get("holding_period", 5)))
+            if self.config.get("stock_pool", {}).get("use_dynamic_pools"):
+                pools = self._compute_dynamic_pools_for_topk(
+                    str(grid.session_id.iloc[0]), str(grid.session_id.iloc[-1]),
+                )
+                if pools:
+                    return list(pd.DatetimeIndex(provider.resolve_pool_rebalance_dates(bars, pools))[::step])
+            frequency = top_k_cfg.get("rebalance_freq") or "weekly"
+            if frequency not in ("daily", "weekly", "monthly"):
+                return bars[::step].tolist()
+            return provider.intraday_rebalance_dates(
+                slot.calendar, bars, frequency, int(top_k_cfg.get("nth_trading_day", 3)),
+            )
+
         start_date = dates.min().strftime("%Y-%m-%d")
         end_date = dates.max().strftime("%Y-%m-%d")
         dynamic_pools = self._compute_dynamic_pools_for_topk(start_date, end_date)
@@ -1157,22 +1189,36 @@ class FactorSynthesizer:
         price_dates: pd.Index,
     ) -> List[Tuple[pd.Timestamp, pd.Timestamp]]:
         """Resolve production holding events, including skip-window liquidation."""
-        schedule = pd.DatetimeIndex(pd.to_datetime(rebalance_dates)).normalize()
+        schedule = pd.DatetimeIndex(pd.to_datetime(rebalance_dates))
+        if schedule.tz is None:
+            schedule = schedule.normalize()
         schedule = schedule.drop_duplicates().sort_values()
         if len(schedule) < 2:
             return []
 
-        price_calendar = pd.DatetimeIndex(pd.to_datetime(price_dates)).normalize()
+        price_calendar = pd.DatetimeIndex(pd.to_datetime(price_dates))
+        if price_calendar.tz is None:
+            price_calendar = price_calendar.normalize()
         price_calendar = price_calendar.drop_duplicates().sort_values()
         apply_skip = bool(getattr(self, "skip_months_backtest", True))
         skip_rules = getattr(self, "skip_months", None) if apply_skip else None
-        in_skip = core_skip_mask(price_calendar, skip_rules)
+        skip_dates = price_calendar
+        entry_dates = schedule
+        if skip_rules and schedule.tz is not None:
+            slot = self._get_label_slot()
+            provider = SlotDataProvider(slot=slot, frequency=self.frequency)
+            grid = provider.intraday_grid(slot.calendar, price_calendar.union(schedule))
+            sessions = grid.set_index("timestamp_utc").session_id
+            skip_dates = sessions.loc[price_calendar]
+            entry_dates = sessions.loc[schedule]
+        in_skip = core_skip_mask(skip_dates, skip_rules)
+        skipped_entries = core_skip_mask(entry_dates, skip_rules)
         previous_in_skip = np.concatenate(([False], in_skip[:-1]))
         forced_exits = price_calendar[in_skip & ~previous_in_skip]
 
         pairs: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
-        for entry, next_rebalance in zip(schedule[:-1], schedule[1:]):
-            if bool(core_skip_mask([entry], skip_rules)[0]):
+        for entry, next_rebalance, skipped in zip(schedule[:-1], schedule[1:], skipped_entries):
+            if skipped:
                 continue
             later_forced = forced_exits[forced_exits > entry]
             exit_date = pd.Timestamp(next_rebalance)
@@ -1206,6 +1252,13 @@ class FactorSynthesizer:
                 prices = self._get_open_price_data(
                     stocks, rebalance_dates[0], rebalance_dates[-1], for_label=True
                 )
+            elif rebalance_dates[0].tzinfo is not None:
+                prices = core_get_complete_price_data(
+                    self._get_label_price_conn(), self.price_table, stocks,
+                    rebalance_dates[0], rebalance_dates[-1], custom_logger=self.logger,
+                    pit_enabled=self._effective_pit_enabled(), slot=self._get_label_slot(),
+                    frequency=self.frequency,
+                )
             else:
                 prices, _ = self._get_complete_price_data_for_vectorbt(
                     stocks,
@@ -1230,6 +1283,15 @@ class FactorSynthesizer:
                 custom_logger=self.logger,
                 concrete_instrument_df=prices.attrs.get("concrete_instrument_id"),
             )
+            if label_mode == LABEL_MODE_NEXT_REBALANCE_CLOSE and rebalance_dates[0].tzinfo is not None:
+                from factor_synthesis.core.pool_manager import synthesis_bar_schedule
+
+                # A close fill is keyed by bar open, but training must wait for the close.
+                schedule = synthesis_bar_schedule(self._get_label_slot(), self.frequency)
+                result.attrs["label_exit_dates"] = {
+                    entry.isoformat(): schedule.available_at(exit_).isoformat()
+                    for entry, exit_ in entry_exit_dates
+                }
             result.attrs["label_definition"] = label_contract
             if plan is not None:
                 result.attrs["rebalance_plan"] = plan.identity()

@@ -441,7 +441,7 @@ class VectorBTBacktestRunner:
         factor_ratio_df: Optional[pd.DataFrame] = None,
         dynamic_pools: Optional[Dict[str, List[str]]] = None,
         rebalance_dates: Optional[List[datetime]] = None,
-        rebalance_freq: str = "weekly",
+        rebalance_freq: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Run vectorized portfolio backtest.
@@ -627,8 +627,17 @@ class VectorBTBacktestRunner:
                 "[QUALITY_FILTER] PIT dividend quality applied: %s",
                 self._quality_filter_diagnostics,
             )
+        intraday = Frequency.parse(self.frequency).kind == "intraday"
+        if rebalance_freq is None:
+            top = self.config.get("top_k_strategy", {})
+            rebalance_freq = (top.get("rebalance_freq") if intraday else None) or "weekly"
         if rebalance_dates is None:
             rebalance_dates = self._load_strategy_rebalance_dates()
+            if intraday and rebalance_dates is not None:
+                rebalance_dates = self._slot_provider.session_open_bars(
+                    market_calendar, common_dates, rebalance_dates,
+                )
+                no_planned_rebalances = not rebalance_dates
         if rebalance_dates is None:
             if dynamic_pools:
                 # Get all pool dates sorted and aligned to backtest bar index
@@ -652,6 +661,11 @@ class VectorBTBacktestRunner:
                     )
                 else:
                     rebalance_dates = all_pool_dates
+            elif intraday and rebalance_freq in ("daily", "weekly", "monthly"):
+                rebalance_dates = self._slot_provider.intraday_rebalance_dates(
+                    market_calendar, common_dates, rebalance_freq, self.nth_trading_day,
+                )
+                no_planned_rebalances = not rebalance_dates
             elif self.frequency != "1d" or common_dates.tz is not None:
                 step = max(1, int(self.holding_period or 1))
                 if rebalance_freq in ("daily", "weekly", "monthly"):

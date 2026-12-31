@@ -3404,3 +3404,283 @@ def test_nere3476_slot_provider_and_record_artifacts_sparse_and_weekly_annualiza
         runner_1h.close()
         runner_1w.close()
 
+
+def _order_symbol(column):
+    return column[-1] if isinstance(column, tuple) else column
+
+
+@pytest.mark.parametrize("freq,first", [("daily", 24), ("weekly", 48), ("monthly", 48)])
+def test_intraday_session_orders(tmp_path, freq, first):
+    slot, close, opened = _make_24x7_hourly_slot(
+        tmp_path, start="2026-01-01", end="2026-01-31", allow_short=False, commission_bps=5,
+    )
+    start = "2026-01-05" if freq != "monthly" else "2026-01-01"
+    close = close.loc[start:].iloc[:168]
+    scores = pd.DataFrame(np.tile([[2., 1.], [1., 2.]], (84, 1)), index=close.index, columns=close.columns)
+    top = dict(top_k=1, holding_period=1, score_source="input_factor", nth_trading_day=3)
+    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1h")
+    try:
+        result = runner.run_backtest(scores, close, open_df=opened, rebalance_freq=freq)
+        assert "error" not in result, result
+        orders = result["portfolio"].orders.records_readable
+        assert orders["Timestamp"].tolist() == [close.index[first]]
+        assert orders["Column"].map(_order_symbol).tolist() == ["B"]
+    finally:
+        runner.close()
+
+
+def _hourly_synth(slot, top, field="open"):
+    import logging
+    from factor_synthesis.orchestration.synthesizer import FactorSynthesizer
+
+    synth = object.__new__(FactorSynthesizer)
+    synth._slot, synth._slot_is_explicit = slot, True
+    synth.frequency = "1h"
+    synth.price_table = "prices"
+    synth.logger = logging.getLogger(__name__)
+    synth.config = {
+        "label_definition": {"mode": f"next_rebalance_{field}"},
+        "performance_evaluation": {"top_k_strategy": top},
+        "stock_pool": {"rebalance_schedule": "weekly"},
+    }
+    return synth
+
+
+def test_intraday_short_period_prefix_and_night_session(tmp_path):
+    from dataclasses import replace
+    from factor_synthesis.core.calendar_skip import parse_skip_rules
+
+    slot, _, _ = _make_24x7_hourly_slot(tmp_path, allow_short=False)
+    spec = {
+        "timezone": "UTC", "dates": ["2026-01-01", "2026-01-02", "2026-01-05",
+                                     "2026-01-06", "2026-01-08", "2026-02-02", "2026-02-03"],
+        "segments": [{"open": "22:00", "close": "02:00", "open_day_offset": -1, "close_day_offset": 0}],
+    }
+    cal = SessionCalendar("night", "2025-12-29", "2026-02-28", custom_sessions=spec)
+    slot = replace(slot, calendar=cal, microstructure=replace(slot.microstructure, calendar=cal))
+    top = dict(top_k=1, score_source="input_factor", rebalance_freq="weekly", nth_trading_day=4)
+    synth = _hourly_synth(slot, top)
+    bars = pd.DatetimeIndex(cal.bar_grid("1h").timestamp_utc)
+    scores = pd.DataFrame({"A": 2., "B": 1.}, index=bars)
+    scores.loc[bars[15], "B"] = 3.
+    panel = scores.rename_axis(index="date", columns="stock_code").stack().to_frame("f")
+    expected = [bars[4], bars[16], bars[24]]
+    assert synth._label_rebalance_dates(panel) == expected
+    assert synth._label_rebalance_dates(panel.loc[bars[5]:]) == expected[1:]
+    for cut in np.random.default_rng(3802).choice(len(bars), size=20, replace=False):
+        assert synth._label_rebalance_dates(panel.loc[:bars[cut]]) == [t for t in expected if t <= bars[cut]]
+    top.update(rebalance_freq="monthly", nth_trading_day=1)
+    assert synth._label_rebalance_dates(panel) == [pd.Timestamp("2025-12-31 22:00Z"), bars[20]]
+    synth.skip_months = parse_skip_rules([2])
+    assert synth._label_entry_exit_dates([bars[16], bars[24]], bars) == [(bars[16], bars[20])]
+    top.update(nth_trading_day=8)
+    assert synth._label_rebalance_dates(panel) == [bars[16], bars[24]]
+    top.update(rebalance_freq="weekly", nth_trading_day=4)
+    synth._slot = replace(slot, calendar=SessionCalendar("partial", "2025-12-29", "2026-01-06", custom_sessions=spec))
+    assert synth._label_rebalance_dates(panel.loc[:bars[15]]) == [bars[4]]
+
+    close = scores * 0 + 100
+    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1h")
+    try:
+        def replay(frame):
+            prices = close.loc[frame.index]
+            result = runner.run_backtest(frame, prices, open_df=prices)
+            assert "error" not in result, result
+            return result["portfolio"].orders.records_readable
+
+        orders = replay(scores)
+        assert orders["Timestamp"].unique().tolist() == expected
+        changed = scores.copy()
+        changed.iloc[15:] *= -1e6
+        prefix = replay(scores.iloc[:15])
+        for longer in (orders, replay(changed)):
+            pd.testing.assert_frame_equal(prefix, longer[longer.Timestamp < bars[15]])
+        assert replay(scores.iloc[:4]).empty
+        assert replay(scores.iloc[5:16]).empty
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("field", ["open", "close"])
+def test_intraday_label_order_parity(tmp_path, field):
+    slot, close, opened = _make_24x7_hourly_slot(
+        tmp_path, start="2026-01-05", end="2026-01-08", allow_short=False, entry_price_field=field,
+    )
+    bars = close.index
+    scores = pd.DataFrame({"A": np.where(bars.day % 2, 2., -2.), "B": 0.}, index=bars)
+    top = dict(top_k=1, holding_period=1, rebalance_freq="daily")
+    panel = scores.rename_axis(index="date", columns="stock_code").stack().to_frame("f")
+    synth = _hourly_synth(slot, top, field)
+    labels = synth.calculate_forward_returns(panel)
+    assert labels.index.tolist() == [(d, code) for d in bars[:-24:24] for code in ("A", "B")]
+    np.testing.assert_allclose(labels, 0.)
+    pairs = synth._label_entry_exit_dates(synth._label_rebalance_dates(panel), bars)
+    exits = [exit_ for _, exit_ in pairs]
+    assert exits == bars[24::24].tolist()
+    available = bars[25::24] if field == "close" else bars[24::24]
+    assert labels.attrs["label_exit_dates"] == {
+        entry.isoformat(): end.isoformat() for entry, end in zip(bars[::24], available)
+    }
+
+    store = tmp_path / "factors"
+    grid = slot.calendar.bar_grid("1h").merge(pd.DataFrame({"instrument_id": ["A", "B"]}), how="cross")
+    identity = _save_scheme_b_factor(
+        store, slot_id=slot.slot_id, slot_config_hash=slot.slot_config_hash, calendar=slot.calendar,
+        factor_id="f", frequency="1h", frame=grid.assign(factor_value=scores.to_numpy().ravel()),
+        market_db=slot_market_db_identity(slot),
+    )
+    bundle = tmp_path / "bundle.json"
+    model = {"train_end": "2026-01-04", "weights": {"f": 1.0}, "feature_names": ["f"],
+             "standardization_method": {"ALL": "raw_zscore"}}
+    bundle.write_text(json.dumps({"index": {"models": [model]}}), encoding="utf-8")
+    evidence = []
+    for source in ("input_factor", "bundle"):
+        runner = VectorBTBacktestRunner(
+            {"top_k_strategy": dict(top, score_source=source)}, slot=slot, frequency="1h",
+            **(dict(bundle_path=str(bundle), factor_values_store=store, factor_identities={"f": identity})
+               if source == "bundle" else {}),
+        )
+        try:
+            result = runner.run_backtest(scores if source == "input_factor" else scores * 0, close, open_df=opened)
+            assert "error" not in result, result
+            orders = result["portfolio"].orders.records_readable
+            assert orders.Timestamp.unique().tolist() == exits
+            assert orders.loc[orders.Side == "Buy", "Column"].map(_order_symbol).tolist() == ["A", "B", "A"]
+            evidence.append((runner._last_target_weights, orders))
+        finally:
+            runner.close()
+    for direct, replayed in zip(*evidence):
+        pd.testing.assert_frame_equal(direct, replayed)
+
+
+def test_intraday_pool_reentry_and_rejected_fill(tmp_path):
+    slot, close, opened = _make_24x7_hourly_slot(tmp_path, allow_short=False)
+    scores = pd.DataFrame({"A": 2., "B": 1.}, index=close.index)
+    anchors = close.index[24::24]
+    pools = {t.date().isoformat(): pool for t, pool in zip(anchors, [["A"], ["B"], ["A"], ["B"], ["A"]])}
+    from dataclasses import replace
+    from slots.declarative.source import FrameSource
+    from utils.slots import ProviderConfig
+
+    pd.DataFrame({
+        "instrument_id": ["A", "A", "B"], "available_at_utc": [anchors[1], anchors[2], anchors[0]],
+        "tradable": [False, True, True],
+    }).to_csv(tmp_path / "halts.csv", index=False)
+    source = FrameSource(ProviderConfig("csv_files", {"paths": ["halts.csv"]}), tmp_path, ["instrument_id"])
+    slot = replace(slot, microstructure=replace(slot.microstructure, source=source))
+    runner = VectorBTBacktestRunner(
+        {"top_k_strategy": dict(top_k=1, holding_period=1, score_source="input_factor", rebalance_freq="monthly")},
+        slot=slot, frequency="1h",
+    )
+    try:
+        result = runner.run_backtest(scores, close, open_df=opened, dynamic_pools=pools)
+        assert "error" not in result, result
+        pf = result["portfolio"]
+        orders = pf.orders.records_readable
+        assert anchors[1] not in orders.Timestamp.tolist()
+        shares = pf.asset_value(group_by=False) / 100
+        shares.columns = shares.columns.get_level_values(-1)
+        assert shares.loc[anchors[1], "A"] == pytest.approx(1000)
+        assert shares.loc[anchors[3], "A"] == 0
+        assert shares.loc[anchors[4], "A"] == pytest.approx(1000)
+        fills = close * 0.
+        cash = pd.Series(0., index=close.index)
+        for order in orders.itertuples():
+            delta = order.Size if order.Side == "Buy" else -order.Size
+            fills.loc[order.Timestamp, _order_symbol(order.Column)] += delta
+            cash.loc[order.Timestamp] -= delta * order.Price + order.Fees
+        np.testing.assert_allclose(shares, fills.cumsum())
+        np.testing.assert_allclose(pf.cash(), 100_000 + cash.cumsum(), atol=1e-8)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("freq", ["weekly", "monthly"])
+def test_calendar_start_mid_period_does_not_renumber(freq):
+    from factor_synthesis.vectorbt_adapter.utils import intraday_rebalance_sessions
+
+    cal = SessionCalendar("UTC_24X7", "2026-01-07", "2026-01-11")
+    assert intraday_rebalance_sessions(cal, freq, 3).empty
+    full = SessionCalendar("UTC_24X7", "2026-01-01", "2026-01-07")
+    expected = "2026-01-07" if freq == "weekly" else "2026-01-03"
+    assert intraday_rebalance_sessions(full, freq, 3).tolist() == [pd.Timestamp(expected)]
+
+
+def test_sparse_factor_row_preserves_next_executed_exit(tmp_path):
+    slot, close, opened = _make_24x7_hourly_slot(
+        tmp_path, start="2026-01-05", end="2026-01-08", allow_short=False,
+    )
+    bars = close.index
+    scores = pd.DataFrame({"A": np.where(bars.day % 2, 2., -2.), "B": 0.}, index=bars)
+    scores = scores.drop(bars[48])
+    panel = scores.rename_axis(index="date", columns="stock_code").stack().to_frame("f")
+    top = dict(top_k=1, holding_period=1, score_source="input_factor", rebalance_freq="daily")
+    labels = _hourly_synth(slot, top).calculate_forward_returns(panel)
+    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1h")
+    try:
+        result = runner.run_backtest(scores, close, open_df=opened)
+        orders = result["portfolio"].orders.records_readable
+        assert bars[48] in orders.Timestamp.tolist()
+        assert labels.index.get_level_values("date").unique().tolist() == [bars[0], bars[24]]
+        assert pd.Timestamp(labels.attrs["label_exit_dates"][bars[24].isoformat()]) == bars[48]
+    finally:
+        runner.close()
+
+
+def test_next_rebalance_close_respects_strict_availability(tmp_path):
+    from factor_synthesis.core.pool_manager import synthesis_bar_schedule
+    from factor_synthesis.qlib_adapter.panel_purged_kfold import resolve_label_exit_dates
+
+    slot, close, _ = _make_24x7_hourly_slot(tmp_path, entry_price_field="close")
+    bars = close.index[:5]
+    panel = close.loc[bars].rename_axis(index="date", columns="stock_code").stack().to_frame("f")
+    top = dict(top_k=1, holding_period=1, rebalance_freq="bar")
+    labels = _hourly_synth(slot, top, "close").calculate_forward_returns(panel)
+    exits = resolve_label_exit_dates(labels.index, labels.attrs["label_exit_dates"])
+    cutoff = synthesis_bar_schedule(slot, "1h").available_at(bars[1])
+    assert cutoff == bars[2]
+    assert exits.loc[(bars[0], "A")] == cutoff
+
+    from factor_synthesis.pipeline.lasso_method import _strict_label_exit_index
+    from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+
+    config = {"_label_exit_dates": labels.attrs["label_exit_dates"]}
+    with pytest.raises(LabelIsolationError, match="no training labels"):
+        _strict_label_exit_index(labels.index, config, cutoff)
+    assert _strict_label_exit_index(labels.index, config, bars[3]).equals(labels.index[:2])
+
+
+def test_night_plugin_uses_first_bar_of_declared_session(tmp_path):
+    from dataclasses import replace
+    from hashlib import sha256
+
+    slot, _, _ = _make_24x7_hourly_slot(tmp_path, allow_short=False)
+    dates = ["2026-01-05", "2026-01-06", "2026-01-07"]
+    spec = {"timezone": "UTC", "dates": dates, "segments": [
+        {"open": "22:00", "close": "02:00", "open_day_offset": -1, "close_day_offset": 0}]}
+    cal = SessionCalendar("night", dates[0], dates[-1], custom_sessions=spec)
+    slot = replace(slot, calendar=cal, microstructure=replace(slot.microstructure, calendar=cal))
+    grid = cal.bar_grid("1h")
+    path = tmp_path / "rebalance.json"
+    path.write_text(json.dumps({"dates": dates[1:]}), encoding="utf-8")
+    source = dict(path=str(path), field="dates", sha256=sha256(path.read_bytes()).hexdigest())
+    top = dict(top_k=1, strategy_plugin={"rebalance_dates_source": source})
+    bars = pd.DatetimeIndex(grid.timestamp_utc)
+    scores = pd.DataFrame({"A": 2., "B": 1.}, index=bars)
+    panel = scores.rename_axis(index="date", columns="stock_code").stack().to_frame("f")
+    expected = grid.drop_duplicates("session_id").timestamp_utc.iloc[1:].tolist()
+    assert _hourly_synth(slot, top)._label_rebalance_dates(panel) == expected
+
+    scores.loc[bars[7], "B"] = 3.
+    runner = VectorBTBacktestRunner(
+        {"top_k_strategy": dict(top, score_source="input_factor")}, slot=slot, frequency="1h",
+    )
+    try:
+        prices = scores * 0 + 100
+        result = runner.run_backtest(
+            scores, prices, open_df=prices, dynamic_pools={bars[0].isoformat(): ["A", "B"]},
+        )
+        assert "error" not in result, result
+        assert result["portfolio"].orders.records_readable.Timestamp.unique().tolist() == expected
+    finally:
+        runner.close()
