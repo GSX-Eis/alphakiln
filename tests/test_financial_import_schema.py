@@ -60,3 +60,28 @@ def test_reordered_existing_columns_are_written_by_name_and_updates_work(tmp_pat
         csv.write_text(csv.read_text().replace('100.5', '200.25'))
         import_statement(conn, 'income', source, contract)
         assert conn.execute(f'select id, revenue from {TABLE}').fetchall() == [(1, 200.25)]
+
+
+@pytest.mark.parametrize('field,bad', [
+    ('revenue', 'NaN'), ('revenue', '+Inf'), ('revenue', '-Inf'),
+    ('pub_date', '-inf'), ('end_date', 'infinity'), ('id', 'NaN'),
+])
+def test_nonfinite_statement_partition_rolls_back(tmp_path, field, bad):
+    source, contract = inputs(tmp_path)
+    first = source / 'income/raw_income_statement_2024.csv'
+    second = first.with_name('raw_income_statement_2025.csv')
+    with duckdb.connect() as conn:
+        import_statement(conn, 'income', source, contract)
+        generation = conn.execute('SELECT generation FROM meta.cache_revision').fetchone()
+        first.write_text(first.read_text().replace('100.5', '0'))
+        row = ['2', 'B', '2025-04-01', '2024-12-31', '1']
+        row[COLUMNS.index(field)] = bad
+        second.write_text(','.join(COLUMNS) + '\n' + ','.join(row) + '\n')
+        with pytest.raises(ValueError, match='non-finite'):
+            import_statement(conn, 'income', source, contract)
+        assert conn.execute(f'SELECT id, revenue FROM {TABLE}').fetchall() == [(1, 100.5)]
+        assert conn.execute('SELECT generation FROM meta.cache_revision').fetchone() == generation
+        second.write_text(','.join(COLUMNS) + '\n2,B,2025-04-01,,\n')
+        import_statement(conn, 'income', source, contract)
+        assert conn.execute(f'SELECT id, revenue, end_date IS NULL FROM {TABLE} ORDER BY id').fetchall() == [
+            (1, 0, False), (2, None, True)]

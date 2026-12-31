@@ -69,16 +69,27 @@ def import_statement(
                 f"Schema mismatch for {table}: expected {expected_schema}, found {actual_schema}"
             )
         target_columns = ", ".join(_quoted(column) for column in columns)
+        # Check the original tokens before TRY_CAST or key filters can hide them.
+        conn.execute(f"""CREATE TEMP TABLE _statement_raw AS
+            SELECT {target_columns} FROM read_csv('{source_sql}', header=true, all_varchar=true,
+                union_by_name=true, strict_mode=false, null_padding=true,
+                ignore_errors=false, parallel=false, max_line_size=10000000)""")
+        invalid = " OR ".join(
+            f"NOT isfinite(try_cast({_quoted(column)} AS DOUBLE))"
+            for column in columns if column not in TEXT_COLUMNS
+        )
+        for column in DATE_COLUMNS.intersection(columns):
+            invalid += f" OR NOT isfinite(try_cast({_quoted(column)} AS DATE))"
+        if conn.execute(f"SELECT 1 FROM _statement_raw WHERE {invalid} LIMIT 1").fetchone():
+            raise ValueError(f"{statement}: non-finite number or date")
         changed = conn.execute(
             f"""insert or replace into {_quoted(table)} ({target_columns})
-                select {casts}
-                from read_csv('{source_sql}', header=true, all_varchar=true,
-                    union_by_name=true, strict_mode=false, null_padding=true,
-                    ignore_errors=false, parallel=false, max_line_size=10000000)
+                select {casts} from _statement_raw
                 where try_cast("id" as bigint) is not null
                   and try_cast("pub_date" as date) is not null
                   and "code" is not null"""
         ).fetchone()[0]
+        conn.execute("DROP TABLE _statement_raw")
         advance_revision(conn)
         conn.execute(f"create index if not exists idx_raw_{statement}_pub_date on {_quoted(table)}(pub_date)")
         conn.execute(f"create index if not exists idx_raw_{statement}_code on {_quoted(table)}(code, end_date)")

@@ -229,3 +229,34 @@ def test_price_resume_and_failed_batch_preserve_existing_data(tmp_path):
         assert importer.conn.execute("select count(*) from import_progress").fetchone()[0] == 1
     finally:
         importer.close()
+
+
+@pytest.mark.parametrize("dataset,header,row,field,bad,nullable", [
+    ("holder_num", "stock_code,end_date,pub_date,share_holders,a_share_holders,b_share_holders,h_share_holders",
+     "A,2024-03-31,,100,0,,", "share_holders", "NaN", "pub_date"),
+    ("locked_shares", "stock_code,date,num,rate1,rate2",
+     "A,2024-04-01,10,0,", "date", "-inf", "rate2"),
+    ("locked_shares", "stock_code,date,num,rate1,rate2",
+     "A,2024-04-01,10,0,", "rate2", "inf", "rate2"),
+    ("shares_pledge", "stock_code,pub_date,pledgor,pledgee,pledge_item,pledge_nature,pledge_number,"
+     "pledge_total_ratio,start_date,end_date,unpledged_date,unpledged_number,is_buy_back",
+     "A,2024-04-01,H,B,i,n,100,0.1,2024-04-01,2025-01-08,,,N", "pledge_total_ratio", "-Inf", "unpledged_date"),
+    ("shareholder_top10", "stock_code,pub_date,end_date,report_type,holder_scope,holder_rank,shareholder_name,"
+     "shareholder_class_id,share_number,share_ratio",
+     "A,2024-04-01,2024-03-31,3,total,1,Demo,9,1000,", "share_number", "Inf", "share_ratio"),
+], ids=["holder", "trade-date", "sparse-rate", "pledge", "top10"])
+def test_nonfinite_portfolio_replace_is_atomic(tmp_path, dataset, header, row, field, bad, nullable):
+    spec = DATASETS[dataset]
+    csv = tmp_path / spec.csv_glob.replace("*", "2024")
+    csv.write_text(f"{header}\n{row}\n")
+    with duckdb.connect() as conn:
+        import_dataset(conn, spec, tmp_path, False)
+        generation = conn.execute("SELECT generation FROM meta.cache_revision").fetchone()
+        invalid = row.split(",")
+        invalid[0] = "C"
+        invalid[header.split(",").index(field)] = bad
+        csv.write_text(f"{header}\nB{row[1:]}\n{','.join(invalid)}\n")
+        with pytest.raises(ValueError, match="non-finite"):
+            import_dataset(conn, spec, tmp_path, True)
+        assert conn.execute(f"SELECT stock_code, {nullable} FROM {spec.table}").fetchall() == [("A", None)]
+        assert conn.execute("SELECT generation FROM meta.cache_revision").fetchone() == generation

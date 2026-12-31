@@ -48,13 +48,29 @@ def load_history(kind, db, source=None):
                 expressions.append(f'round(100.0*CAST({value} AS DOUBLE)/nullif(CAST(amount AS DOUBLE),0),4) AS {name}')
             else:
                 expressions.append(f'CAST("{name}" AS {dtype}) AS "{name}"')
+        csv = 'read_csv(?, header=true, all_varchar=true)'
+        params = [[str(p) for p in files]]
+        if kind == 'billboard':
+            # The export may omit rates. Check supplied rates even though we recompute them.
+            available = {r[0].lower() for r in con.execute(f'DESCRIBE SELECT * FROM {csv}', params).fetchall()}
+            for rate in ('buy_rate', 'sell_rate'):
+                if rate in available:
+                    expressions.append(f'TRY_CAST({rate} AS DOUBLE) AS _source_{rate}')
         casts=', '.join(expressions)
-        con.execute(f'CREATE TEMP TABLE incoming AS SELECT {casts} FROM read_csv(?, header=true, all_varchar=true)', [[str(p) for p in files]])
+        con.execute(f'CREATE TEMP TABLE incoming AS SELECT {casts} FROM {csv}', params)
+        # Validate every version, including recomputed rates, before deduplication.
+        invalid = ' OR '.join(
+            f'NOT isfinite("{name}")' for name, dtype, *_ in con.execute('DESCRIBE incoming').fetchall()
+            if dtype in ('DOUBLE', 'FLOAT', 'DATE') or dtype.startswith('TIMESTAMP')
+        )
+        if invalid and con.execute(f'SELECT 1 FROM incoming WHERE {invalid} LIMIT 1').fetchone():
+            raise ValueError(f'{kind}: non-finite number or clock')
         assert con.execute(f"SELECT count(*) FROM incoming WHERE {day} IS NULL OR stock_code IS NULL OR {day} < DATE '2016-01-01' OR {day} >= DATE '{cutoff}'").fetchone()[0] == 0
         if kind == 'analyst':
             con.execute('CREATE TEMP TABLE dedup AS SELECT * FROM incoming QUALIFY row_number() OVER (PARTITION BY stock_code,asof_date,forecast_year_level ORDER BY source_id DESC)=1')
         else:
-            con.execute('CREATE TEMP TABLE dedup AS SELECT DISTINCT * FROM incoming')
+            target_cols = ', '.join(f'"{name}"' for name, *_ in cols)
+            con.execute(f'CREATE TEMP TABLE dedup AS SELECT DISTINCT {target_cols} FROM incoming')
             assert con.execute('SELECT count(*) FROM (SELECT stock_code,date,direction,rank,abnormal_code,sales_depart_name FROM dedup GROUP BY ALL HAVING count(*)>1)').fetchone()[0] == 0
         key = ['stock_code', day, 'forecast_year_level'] if kind == 'analyst' else ['stock_code','date','direction','rank','abnormal_code','sales_depart_name']
         source_id_key = False
