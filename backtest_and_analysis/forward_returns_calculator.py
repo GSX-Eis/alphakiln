@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import json
 import logging
@@ -271,14 +272,26 @@ class ForwardReturnsCalculator:
             return self.calculate_forward_returns(pricing, periods, execution_lag)
         if not isinstance(pricing, pd.Series) or not isinstance(pricing.index, pd.MultiIndex):
             return self.calculate_forward_returns(pricing, periods, execution_lag)
+        profile = pricing.attrs.get('execution_profile')
+        if profile is not None and not (dataclasses.is_dataclass(profile) and not isinstance(profile, type)):
+            return self.calculate_forward_returns(pricing, periods, execution_lag)
         calendar = self._calendar(pricing)
-        signature = hashlib.sha256(json.dumps({
-            'source': source_signature,
-            'calendar': calendar.fingerprint,
-            'index_names': pricing.index.names,
-            'index_dtypes': [str(level.dtype) for level in pricing.index.levels],
-            'price_dtype': str(pricing.dtype),
-        }).encode())
+        try:
+            profile_signature = None if profile is None else {
+                'type': f'{type(profile).__module__}.{type(profile).__qualname__}',
+                'fields': dataclasses.asdict(profile),
+            }
+            signature_payload = json.dumps({
+                'source': source_signature,
+                'calendar': calendar.fingerprint,
+                'index_names': pricing.index.names,
+                'index_dtypes': [str(level.dtype) for level in pricing.index.levels],
+                'price_dtype': str(pricing.dtype),
+                'execution_profile': profile_signature,
+            }, sort_keys=True, allow_nan=False).encode()
+        except (TypeError, ValueError, RecursionError):
+            return self.calculate_forward_returns(pricing, periods, execution_lag)
+        signature = hashlib.sha256(signature_payload)
         signature.update(pd.util.hash_pandas_object(pricing, index=True).values.tobytes())
         if pd.api.types.is_object_dtype(pricing.dtype):
             # pandas may hash object floats and their string representations identically.

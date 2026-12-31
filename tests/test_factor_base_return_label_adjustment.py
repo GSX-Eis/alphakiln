@@ -38,6 +38,7 @@ from utils.price_adjustment import (
     SignalView,
     adjust_execution_grid_prices,
     adjust_prices_by_factor,
+    adjust_signal_grid_prices,
     collect_adjustment_attrs,
     require_price_scale,
     resolve_price_scale,
@@ -1725,3 +1726,112 @@ def test_concat_prepared_parts_partial_attrs_and_conflicts() -> None:
         mode="dateless", min_total_rows=0,
     )
     assert out_dl.loc[pd.Timestamp("2024-01-02"), "A"] == pytest.approx(10.0)
+
+
+@pytest.mark.parametrize("entry", ["signal", "execution"])
+@pytest.mark.parametrize("dup_index", [[0, 1, 0, 1], ["d0", "d1", "d0", "d1"]], ids=["int-dup", "str-dup"])
+def test_mixed_price_adjustment_duplicate_index_preserves_none_instrument(entry: str, dup_index: list) -> None:
+    """NERE-3774 C4 (I7): positional writeback with duplicate grid index preserves price_adjustment='none' rows."""
+    grid = pd.DataFrame(
+        {
+            "instrument_id": ["A", "A", "B", "B"],
+            "timestamp_utc": pd.to_datetime(
+                ["2025-01-02", "2025-01-03", "2025-01-02", "2025-01-03"], utc=True
+            ),
+            "close": [10.0, 10.0, 20.0, 20.0],
+            "volume": [100.0, 200.0, 300.0, 400.0],
+            "factor": [1.0, 2.0, 1.0, 4.0],
+        },
+        index=dup_index,
+    )
+    grid.attrs["instrument_metadata"] = [
+        {"instrument_id": "A", "price_adjustment": "split_dividend_factor"},
+        {"instrument_id": "B", "price_adjustment": "none"},
+    ]
+    unique_grid = grid.reset_index(drop=True)
+    unique_grid.attrs = dict(grid.attrs)
+
+    if entry == "signal":
+        out = adjust_signal_grid_prices(grid)
+        ref = adjust_signal_grid_prices(unique_grid)
+        expected_a_close, expected_a_vol = [5.0, 10.0], [200.0, 200.0]
+    else:
+        out = adjust_execution_grid_prices(grid, price_type="close", pit_enabled=False)
+        ref = adjust_execution_grid_prices(unique_grid, price_type="close", pit_enabled=False)
+        expected_a_close, expected_a_vol = [10.0, 20.0], [100.0, 100.0]
+
+    assert out.index.tolist() == list(dup_index)
+    np.testing.assert_allclose(out.iloc[0:2]["close"].to_numpy(), expected_a_close, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(out.iloc[0:2]["volume"].to_numpy(), expected_a_vol, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(out.iloc[2:4]["close"].to_numpy(), [20.0, 20.0], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(out.iloc[2:4]["volume"].to_numpy(), [300.0, 400.0], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(out.iloc[2:4]["factor"].to_numpy(), [1.0, 4.0], rtol=0, atol=1e-12)
+    pd.testing.assert_frame_equal(out.reset_index(drop=True), ref, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("entry", ["signal", "execution"])
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_mixed_price_adjustment_multi_adjusted_duplicate_index_scale_invariance(entry: str, scale_k: float) -> None:
+    """NERE-3774 C5 (I7): multiple adjusted instruments with duplicate index labels obey scale invariance."""
+    dup_index = [0, 1, 0, 1, 0, 1]
+    base_close = np.array([10.0, 6.0, 40.0, 22.0, 20.0, 25.0])
+    base_vol = np.array([100.0, 200.0, 50.0, 100.0, 300.0, 400.0])
+    base_factor = np.array([1.0, 2.0, 1.0, 2.0, 1.0, 4.0])
+    meta = [
+        {"instrument_id": "A1", "price_adjustment": "split_dividend_factor"},
+        {"instrument_id": "A2", "price_adjustment": "split_dividend_factor"},
+        {"instrument_id": "B", "price_adjustment": "none"},
+    ]
+
+    def _build(close_vals, vol_vals):
+        df = pd.DataFrame(
+            {
+                "instrument_id": ["A1", "A1", "A2", "A2", "B", "B"],
+                "timestamp_utc": pd.to_datetime(
+                    ["2025-01-02", "2025-01-03"] * 3, utc=True
+                ),
+                "close": close_vals,
+                "volume": vol_vals,
+                "factor": base_factor.copy(),
+            },
+            index=dup_index,
+        )
+        df.attrs["instrument_metadata"] = meta
+        return df
+
+    scaled_close = base_close.copy()
+    scaled_vol = base_vol.copy()
+    scaled_close[:4] *= scale_k
+    scaled_vol[:4] /= scale_k
+
+    g_base = _build(base_close.copy(), base_vol.copy())
+    g_scaled = _build(scaled_close, scaled_vol)
+
+    if entry == "signal":
+        out_base = adjust_signal_grid_prices(g_base)
+        out_scaled = adjust_signal_grid_prices(g_scaled)
+    else:
+        out_base = adjust_execution_grid_prices(g_base, price_type="close", pit_enabled=False)
+        out_scaled = adjust_execution_grid_prices(g_scaled, price_type="close", pit_enabled=False)
+
+    assert out_base.index.tolist() == dup_index
+    assert out_scaled.index.tolist() == dup_index
+
+    # Unadjusted instrument B remains strictly untouched.
+    for out in (out_base, out_scaled):
+        np.testing.assert_allclose(out.iloc[4:6]["close"].to_numpy(), [20.0, 25.0], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(out.iloc[4:6]["volume"].to_numpy(), [300.0, 400.0], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(out.iloc[4:6]["factor"].to_numpy(), [1.0, 4.0], rtol=0, atol=1e-12)
+
+    # Dimensionless returns, volume ratios, and notional amounts on A1/A2 are invariant under (k*P, V/k).
+    for sl, expected_ret in ((slice(0, 2), 0.20), (slice(2, 4), 0.10)):
+        ret_base = out_base.iloc[sl]["close"].iloc[1] / out_base.iloc[sl]["close"].iloc[0] - 1.0
+        ret_scaled = out_scaled.iloc[sl]["close"].iloc[1] / out_scaled.iloc[sl]["close"].iloc[0] - 1.0
+        assert ret_base == pytest.approx(expected_ret, abs=1e-12)
+        assert ret_scaled == pytest.approx(ret_base, abs=1e-12)
+        vol_ratio_base = out_base.iloc[sl]["volume"].iloc[1] / out_base.iloc[sl]["volume"].iloc[0]
+        vol_ratio_scaled = out_scaled.iloc[sl]["volume"].iloc[1] / out_scaled.iloc[sl]["volume"].iloc[0]
+        assert vol_ratio_scaled == pytest.approx(vol_ratio_base, abs=1e-12)
+        amt_base = (out_base.iloc[sl]["close"] * out_base.iloc[sl]["volume"]).to_numpy()
+        amt_scaled = (out_scaled.iloc[sl]["close"] * out_scaled.iloc[sl]["volume"]).to_numpy()
+        np.testing.assert_allclose(amt_scaled, amt_base, rtol=1e-12, atol=1e-10)
