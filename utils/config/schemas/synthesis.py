@@ -197,10 +197,6 @@ def resolve_cv_options(config: dict[str, Any]) -> tuple[int, str]:
 
 def validate_synthesis_options(config: dict[str, Any]) -> None:
     """Check shared training options without applying strict YAML to runtime-only keys."""
-    # The standalone linear wrapper defaults to Lasso. Methodless LightGBM
-    # pipeline calls identify their search with lgb_enable_param_search.
-    if "method" not in config and "model_type" not in config:
-        config = dict(config, method="lightgbm" if "lgb_enable_param_search" in config else "lasso")
     resolve_cv_options(config)
     if "lasso_backend" in config:
         raise ValueError("Remove unsupported lasso_backend")

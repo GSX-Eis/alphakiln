@@ -1141,12 +1141,15 @@ def test_search_options_reject_wrong_model_and_invalid_values(model, tmp_path):
             wrapper(options)
 
 
-def test_search_options_default_linear_model_rejects_lgb_keys():
+@pytest.mark.parametrize("options", [
+    {}, {"lgb_enable_param_search": False}, {"lgb_enable_param_search": True},
+], ids=["omitted", "disabled", "enabled"])
+def test_search_options_default_linear_model_rejects_lgb_keys(options):
     from factor_synthesis.qlib_adapter.qlib_linear_model import QlibLinearWrapper
 
     for key, value in [("lgb_param_search_top_k", 2), ("lgb_param_search_metric", "ic")]:
         with pytest.raises(ValueError, match=key):
-            QlibLinearWrapper({key: value})
+            QlibLinearWrapper({**options, key: value})
 
 
 def test_ranker_search_prefix_with_future_perturbation():
@@ -1344,13 +1347,19 @@ def test_public_ranker_preset_reaches_native_fit(tmp_path, monkeypatch, runtime,
     np.testing.assert_allclose(w, expected / expected.mean())
 
 
-def test_public_ranker_fixed_parameters_when_search_disabled():
+@pytest.mark.parametrize("explicit", [True, False], ids=["disabled", "omitted"])
+def test_public_ranker_fixed_parameters_when_search_disabled(explicit):
     from factor_synthesis.pipeline import run_lightgbm_synthesis
 
     cfg, args = _public_training_case("lightgbm")
     cfg.update(lgb_enable_param_search=False, lgb_n_jobs=1)
+    if not explicit:
+        cfg.pop("method")
+        cfg.pop("lgb_enable_param_search")
+        cfg.update(lgb_n_estimators=5, lgb_param_search_top_k=4)
     scores, info = run_lightgbm_synthesis(*args, cfg)
-    assert "param_search_info" not in info and np.isfinite(scores).all()
+    assert len(scores) == 240 and np.isfinite(scores).all()
+    assert "param_search_info" not in info
     assert info["standardize"] == cfg["standardize"]
     for key in ("learning_rate", "num_leaves", "max_depth", "min_child_samples", "n_jobs"):
         assert info["lgb_params"][key] == cfg["lgb_" + key]
