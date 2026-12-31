@@ -294,18 +294,33 @@ class QlibLinearWrapper:
         
         return X_values, y_values, valid_train_index, sample_weight, metric_y, baseline_y
 
+    def _selected_weights(self, X, index, raw_returns, weights, train=None):
+        """Only IC depends on the columns that survived selection."""
+        if not self.config.get("sample_weight_ic_based"):
+            return weights
+        from factor_synthesis.pipeline.sample_weighting import training_weights
+
+        frame = pd.DataFrame(X, index=index)
+        if train is None:
+            return training_weights(frame, raw_returns, self.config, self.logger)
+        # Keep validation unweighted and the original fold intact for other thresholds.
+        aligned = np.ones(len(index))
+        aligned[train] = training_weights(frame.iloc[train], raw_returns, self.config, self.logger)
+        return aligned
+
     def _fit_linear(self, dataset, stable_mode, folds, selection, arrays):
+        raw_returns = getattr(dataset, "raw_returns", None)
         X_values, y_values, X_index, sample_weight, metric_y, baseline_y = arrays
         if selection is not None:
             # Preserve the independent holdout score. Never search or score on the refit.
-            return self._fit_selected(X_values, y_values, X_index, sample_weight, selection)
+            return self._fit_selected(X_values, y_values, X_index, sample_weight, selection, raw_returns)
         if stable_mode:
             model_info = self._fit_with_stable_support(
                 X_values,
                 y_values,
                 X_index,
                 sample_weight,
-                raw_returns=getattr(dataset, "raw_returns", None),
+                raw_returns=raw_returns,
                 metric_y=metric_y,
                 baseline_y=baseline_y, folds=folds,
             )
@@ -316,6 +331,7 @@ class QlibLinearWrapper:
                 y_values,
                 X_index,
                 sample_weight,
+                raw_returns=raw_returns,
                 metric_y=metric_y,
                 baseline_y=baseline_y, folds=folds,
             )
@@ -739,6 +755,8 @@ class QlibLinearWrapper:
                 f"support_stability retained {len(retained)} factors; minimum is {minimum}"
             )
 
+        fit_X = X[:, retained]
+        sample_weight = self._selected_weights(fit_X, X_index, raw_returns, sample_weight)
         final_target = min(target, len(retained))
         final_model: ElasticNet | None = None
         final_choice: tuple[int, float] | None = None
@@ -752,7 +770,7 @@ class QlibLinearWrapper:
                 random_state=seed,
             )
             _fit_linear_estimator(
-                candidate_model, X[:, retained], y, sample_weight=sample_weight
+                candidate_model, fit_X, y, sample_weight=sample_weight
             )
             count = int((np.abs(candidate_model.coef_) > 1e-10).sum())
             choice = (abs(count - final_target), -float(alpha))
@@ -783,7 +801,7 @@ class QlibLinearWrapper:
             "selected_features": selected_features,
             "n_selected": len(selected_features),
             "n_features": len(all_names),
-            "r2_score": float(self.model.score(X[:, retained], y)),
+            "r2_score": float(self.model.score(fit_X, y)),
             "feature_names": self.feature_names,
             "cv_score": None,
             "cv_metric": "complementary_block_stability",
@@ -1044,7 +1062,6 @@ class QlibLinearWrapper:
         factor_counts: Optional[List[int]] = None,
         metric_y: Optional[np.ndarray] = None,
         baseline_y: Optional[np.ndarray] = None,
-        fold_feature_indices: Optional[List[np.ndarray]] = None,
     ) -> Dict[tuple, Dict[str, float]]:
         """
         Evaluate a grid of (alpha, l1_ratio) pairs via cross-validation.
@@ -1139,7 +1156,6 @@ class QlibLinearWrapper:
             l1: float,
             alphas_desc: List[float],
             fold: _Fold,
-            feature_idx: Optional[np.ndarray],
         ) -> List[tuple]:
             X, y, X_index, sample_weight, metric_y, baseline_y, _, train_idx, val_idx, _ = fold
             date_groups = X_index.get_level_values(0)
@@ -1153,9 +1169,6 @@ class QlibLinearWrapper:
                 if not len(val_idx):
                     return []
             X_tr, X_val = X[train_idx], X[val_idx]
-            if feature_idx is not None:
-                X_tr = X_tr[:, feature_idx]
-                X_val = X_val[:, feature_idx]
             y_tr = y[train_idx]
             y_val = metric_y[val_idx] if metric_y is not None else y[val_idx]
             sw = sample_weight[train_idx] if sample_weight is not None else None
@@ -1231,10 +1244,9 @@ class QlibLinearWrapper:
                 split if isinstance(split, _Fold) else _Fold(
                     X, y, X_index, sample_weight, metric_y, baseline_y, self.feature_names, *split
                 ),
-                None if fold_feature_indices is None else fold_feature_indices[fold],
             )
             for (l1, alphas_desc) in grouped
-            for fold, split in enumerate(cv_splits)
+            for split in cv_splits
         ]
 
         if n_jobs != 1 and len(tasks) > 1:
@@ -1443,6 +1455,7 @@ class QlibLinearWrapper:
         X_index: pd.MultiIndex,
         sample_weight: Optional[np.ndarray] = None,
         *,
+        raw_returns: Optional[pd.Series] = None,
         metric_y: Optional[np.ndarray] = None,
         baseline_y: Optional[np.ndarray] = None,
         folds=None,
@@ -1533,22 +1546,25 @@ class QlibLinearWrapper:
                     nested_folds[threshold].append(dict(cell, fold=number))
             score_cells = {}
             for threshold, selections in nested_folds.items():
-                feature_indices = [
-                    np.asarray([fold.names.index(name) for name in cell["selected_features"]])
-                    for fold, cell in zip(matrices, selections)
-                ]
+                selected_folds = []
+                for fold, cell in zip(matrices, selections):
+                    names = cell["selected_features"]
+                    design = fold.X[:, [fold.names.index(name) for name in names]]
+                    weights = self._selected_weights(
+                        design, fold.index, raw_returns, fold.weight, fold.train
+                    )
+                    selected_folds.append(fold._replace(X=design, names=names, weight=weights))
                 score_cells[threshold] = self._score_param_grid_cv(
                     X,
                     y,
                     X_index,
                     sample_weight,
-                    cv_splits,
+                    selected_folds,
                     param_grid,
                     evaluator,
                     factor_counts=factor_counts or None,
                     metric_y=metric_y,
                     baseline_y=baseline_y,
-                    fold_feature_indices=feature_indices,
                 )
             nested_audit = {
                 "candidate_thresholds": [float(value) for value in nested_folds],
@@ -1683,7 +1699,7 @@ class QlibLinearWrapper:
         }
         if nested_audit is not None:
             model_info["nested_hierarchical_cv"] = dict(nested_audit, selected_threshold=float(best_threshold))
-        return self._fit_selected(X, y, X_index, sample_weight, model_info)
+        return self._fit_selected(X, y, X_index, sample_weight, model_info, raw_returns)
 
     def _selected_design(self, X, y, X_index, model_info):
         nested_audit = model_info.get("nested_hierarchical_cv")
@@ -1739,9 +1755,11 @@ class QlibLinearWrapper:
         else:
             self.model = Ridge(alpha=best_alpha, random_state=random_state)
 
-    def _fit_selected(self, X, y, X_index, sample_weight, selection):
+    def _fit_selected(self, X, y, X_index, sample_weight, selection, raw_returns):
         model_info = dict(selection)
         fit_X = self._selected_design(X, y, X_index, model_info)
+        if model_info.get("nested_hierarchical_cv") is not None:
+            sample_weight = self._selected_weights(fit_X, X_index, raw_returns, sample_weight)
         self._set_estimator(model_info["alpha"], model_info["l1_ratio"])
         best_factor_count = model_info.get("cv_factor_count")
         _fit_linear_estimator(self.model, fit_X, y, sample_weight=sample_weight)

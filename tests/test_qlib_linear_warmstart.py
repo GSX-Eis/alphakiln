@@ -431,3 +431,67 @@ def test_zero_weight_training_fold_fails():
     data.raw_returns.loc[data.raw_returns.index.get_level_values(0) < data.feature_df.index[-1][0]] = -.1
     with pytest.raises(ValueError, match="all zero"):
         QlibLinearWrapper(cfg).fit(data)
+
+
+def test_stable_support_refit_weights_use_retained_features():
+    from unittest.mock import patch
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    days = pd.date_range("2025-01-06", periods=4)
+    keys = pd.MultiIndex.from_product([days, range(10)], names=["datetime", "instrument"])
+    x = np.tile(np.arange(10.), 4)
+    features = pd.DataFrame({"signal": x, "opposite": -x}, index=keys)
+    labels = pd.DataFrame({"target": x}, index=keys)
+    data = FactorPilotDataset(features, labels, {
+        "train": (days[0], days[1]), "valid": (days[2], days[3]),
+    })
+    data.raw_returns = pd.Series(x * np.repeat([1, 1, -1, -1], 10) / 100, index=keys).iloc[::-1]
+    config = dict(model_type="elasticnet", positive=True, lasso_alpha_range=[.001],
+                  l1_ratio_range=[.5], sample_weight_ic_based=True, support_stability=dict(
+                      enabled=True, block_trading_days=1, complementary_pairs=1,
+                      support_target=1, minimum_support=1, maximum_support=1))
+    with patch.object(_mod, "_fit_linear_estimator", wraps=_mod._fit_linear_estimator) as fit:
+        info = QlibLinearWrapper(config).fit(data)
+    assert info["feature_names"] == ["signal"]
+    weights = fit.call_args.kwargs["sample_weight"]
+    np.testing.assert_allclose(weights, np.repeat([11., 11., 1., 1.], 10) / 6)
+
+
+@pytest.mark.parametrize("metric", ["ic", "topk_return"])
+def test_nested_ic_weights_use_representatives(metric):
+    from unittest.mock import patch
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    days = pd.date_range("2025-01-06", periods=6)
+    keys = pd.MultiIndex.from_product([days, range(10)], names=["datetime", "instrument"])
+    x = np.tile(np.arange(10.), len(days))
+    # The full design has zero mean IC. Absolute correlation clusters all ten
+    # features together, with the name tie-break selecting the positive f0.
+    features = pd.DataFrame({f"f{i}": (-1)**i * x for i in range(10)}, index=keys)
+    data = FactorPilotDataset(features, pd.DataFrame({"target": x}, index=keys), {
+        "train": (days[0], days[-1]), "valid": (days[-1], days[-1]),
+    })
+    signs = (-1.) ** np.arange(len(days))
+    data.raw_returns = pd.Series(x * signs.repeat(10) / 100, index=keys).iloc[::-1]
+    cfg = dict(model_type="elasticnet", lasso_alpha_range=[.001], l1_ratio_range=[.5],
+               param_search_metric=metric, top_k_size=1, lasso_cv_folds=2, cv_n_jobs=1,
+               _label_exit_dates=dict(zip(days, days + pd.Timedelta(days=1))),
+               sample_weight_ic_based=True, sample_weight_half_life=2,
+               sample_weight_method="return_magnitude",
+               hierarchical_clustering=dict(selection_metric="ic", bypass_global_cache=True,
+                                            nested_distance_thresholds=[.2, .5, .8]))
+    with patch.object(_mod, "_fit_linear_estimator", wraps=_mod._fit_linear_estimator) as fit:
+        data.linear_selection = QlibLinearWrapper(cfg).fit(data)
+        info = QlibLinearWrapper(cfg).fit(data)
+    assert info["feature_names"] == ["f0"]
+    # Three thresholds, two purged folds, then selection and frozen-choice refits.
+    assert [len(call.args[1]) for call in fit.call_args_list] == [10, 30] * 3 + [60, 60]
+    for call in fit.call_args_list:
+        design = call.args[1]
+        n = len(design) // 10
+        np.testing.assert_array_equal(design, x[:len(design), None])
+        magnitude = np.where(signs[:n, None] > 0, 1 + np.arange(10.), 1.)
+        decay = 2. ** ((np.arange(n) - n + 1) / 2)
+        expected = magnitude / magnitude.mean(axis=1, keepdims=True)
+        expected *= (decay * np.where(signs[:n] > 0, 11., 1.))[:, None]
+        np.testing.assert_allclose(call.kwargs["sample_weight"], expected.ravel() / expected.mean())
