@@ -1149,3 +1149,13 @@ def test_date_only_pmc_preserves_open_new_year(tmp_path):
     verified.verify_pmc_consistency(overrides_path=path)
     for calendar in (clock, snapshot, verified, TradingCalendar.from_calendar(verified, end="2024-01-04")):
         assert intraday_rebalance_sessions(calendar, "weekly", 3).empty
+
+
+def test_monthly_rebalance_preserves_anchor_after_8day_xshg_holiday():
+    start, end = pd.Timestamp("2025-10-09"), pd.Timestamp("2025-11-28")
+    for left in (start, pd.Timestamp("2025-09-01")):
+        cal = SessionCalendar("XSHG", left, end)
+        for source in (cal, TradingCalendar.from_calendar(cal, start=start, end=end)):
+            assert compute_rebalance_dates(source, start, end, "monthly") == [
+                start, pd.Timestamp("2025-11-03"),
+            ]

@@ -10,7 +10,7 @@ from typing import List, Set
 import pandas as pd
 import numpy as np
 
-from utils.session_calendar import VERIFIED_XSHG, SessionCalendar, TradingCalendar
+from utils.session_calendar import CALENDAR_EDGE_PADDING, VERIFIED_XSHG, SessionCalendar, TradingCalendar
 from utils.slots.contracts import CalendarSlot
 
 
@@ -18,6 +18,13 @@ def _choice(name: str, value: object, allowed: tuple[str, ...]) -> str:
     if not isinstance(value, str) or value not in allowed:
         raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
     return value
+
+
+def format_rebalance_date(value: datetime) -> str:
+    ts = pd.Timestamp(value)
+    if ts.tz is None and ts == ts.normalize():
+        return ts.date().isoformat()
+    return ts.isoformat()
 
 
 def parse_rebalance_freq(value: object, *, intraday: bool = False) -> str:
@@ -56,12 +63,11 @@ def intraday_rebalance_sessions(calendar, frequency: str, nth: int) -> pd.Dateti
 
 def _calendar_gap_closed(calendar, start: pd.Timestamp, end: pd.Timestamp) -> bool:
     """Require evidence that every date in the inclusive gap was closed."""
+    if end - start >= CALENDAR_EDGE_PADDING:
+        return False
     padded = getattr(calendar, "_padded_sessions", None)
     if padded is not None:
-        # SessionCalendar retains seven days of the original schedule on each side.
         days = pd.date_range(start, end)
-        if len(days) > 7:
-            return False
         return not any(getattr(padded["ETH"].get(day), "segments", ()) for day in days.strftime("%Y-%m-%d"))
 
     if not isinstance(calendar, TradingCalendar) or getattr(calendar, "_is_synthetic_fixture", False):
@@ -109,14 +115,28 @@ def _rebalance_sessions(
     return sessions[known_start & ((position == nth) | (known_end & last & (position < nth)))]
 
 
-def weekly_bar_rebalance_dates(bars: pd.DatetimeIndex, frequency: str, nth: int) -> list[pd.Timestamp]:
-    """Each weekly bar already represents a completed week, not a single daily session."""
-    if parse_rebalance_freq(frequency) != "monthly":
+def weekly_bar_rebalance_dates(
+    bars: pd.DatetimeIndex, frequency: str, nth: int, calendar: CalendarSlot | None = None,
+) -> list[pd.Timestamp]:
+    """Number completed weekly bars before clipping to the available window."""
+    if nth < 1:
+        raise ValueError("nth_trading_day must be positive")
+    if parse_rebalance_freq(frequency) != "monthly" or bars.empty:
         return bars.tolist()
-    months = bars.tz_localize(None).to_period("M")
-    position = bars.to_series().groupby(months).cumcount().to_numpy() + 1
-    last = ~months.duplicated(keep="last")
-    return bars[(position == nth) | (last & (position < nth))].tolist()
+    grid = bars
+    if calendar is not None:
+        grid = pd.DatetimeIndex(calendar.bar_grid("1w").timestamp_utc)
+        if bars.tz is None:
+            grid = grid.tz_localize(None)
+    months = grid.tz_localize(None).to_period("M")
+    position = grid.to_series().groupby(months).cumcount().to_numpy() + 1
+    selected = position == nth
+    # Only the declared calendar can prove a short month, never the sample tail.
+    end = getattr(getattr(calendar, "default", calendar), "end", None)
+    if end is not None:
+        covered = months.end_time.normalize() <= pd.Timestamp(end)
+        selected |= covered & ~months.duplicated(keep="last") & (position < nth)
+    return grid[selected & grid.isin(bars)].tolist()
 
 
 def compute_rebalance_dates(

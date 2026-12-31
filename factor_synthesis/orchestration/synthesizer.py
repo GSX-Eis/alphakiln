@@ -1141,6 +1141,8 @@ class FactorSynthesizer:
                 return []
             plugin = _backtest_bridge._resolve_strategy_plugin_rebalance_dates(top_k_cfg)
             if plugin is not None:
+                if next(iter(plugin)).tzinfo is not None:
+                    return bars.intersection(plugin).tolist()
                 return provider.session_open_bars(slot.calendar, bars, sorted(plugin))
             step = max(1, int(top_k_cfg.get("holding_period", 5)))
             if self.config.get("stock_pool", {}).get("use_dynamic_pools"):
@@ -1180,9 +1182,11 @@ class FactorSynthesizer:
             return selected
 
         nth = int(top_k_cfg.get("nth_trading_day", 3))
-        if kind == "week":
-            return weekly_bar_rebalance_dates(factor_dates.unique().sort_values(), frequency, nth)
         slot = self._get_label_slot()
+        if kind == "week":
+            return weekly_bar_rebalance_dates(
+                factor_dates.unique().sort_values(), frequency, nth, getattr(slot, "calendar", None),
+            )
         if slot is not None:
             calendar = slot.calendar
         elif (conn := self._get_label_price_conn()) is not None:

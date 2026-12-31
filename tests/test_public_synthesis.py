@@ -1532,10 +1532,10 @@ def test_hourly_active_metrics():
     from factor_synthesis.vectorbt_adapter.benchmark_suite import _active_metrics
 
     series = pd.Series(_hourly_scores()[0])
-    for p, h in [(8760, 1), (8760, 6), (252, 1)]:
-        active = _active_metrics(series, series * 0, "pool", periods_per_year=p, target_period=h)
-        assert active["tracking_error"] == pytest.approx(series.std() * np.sqrt(p / h))
-        assert active["annual_active_return"] == pytest.approx((1 + series).prod() ** (p / h / len(series)) - 1)
+    for p in (8760, 252):
+        active = _active_metrics(series, series * 0, "pool", periods_per_year=p)
+        assert active["tracking_error"] == pytest.approx(series.std() * np.sqrt(p))
+        assert active["annual_active_return"] == pytest.approx((1 + series).prod() ** (p / len(series)) - 1)
 
 
 @pytest.mark.parametrize("cfg", [
@@ -1573,7 +1573,8 @@ def test_hourly_scheduled_labels_use_calendar_not_date_gaps():
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_hourly_benchmark_bridge(tmp_path, monkeypatch, explicit):
+@pytest.mark.parametrize("h", [1, 6])
+def test_hourly_benchmark_bridge(tmp_path, monkeypatch, explicit, h):
     from factor_synthesis.orchestration.backtest_bridge import run_p2_benchmark_suite
     from factor_synthesis.vectorbt_adapter import benchmark_suite
     from test_vectorbt_slot_backtest import _make_24x7_hourly_slot
@@ -1581,7 +1582,7 @@ def test_hourly_benchmark_bridge(tmp_path, monkeypatch, explicit):
     slot, prices, opens = _make_24x7_hourly_slot(tmp_path)
     returns = pd.Series(_hourly_scores()[0], index=prices.index[:20])
     cfg = dict(analysis_period={"start_date": "2026-01-03", "end_date": "2026-01-09"},
-               synthesis_methods={"other": {"target_period": 2}, "chosen": {"method": "lasso", "target_period": 6}},
+               synthesis_methods={"other": {"target_period": 2}, "chosen": {"method": "lasso", "target_period": h}},
                label_definition={"mode": " CLOSE_TO_CLOSE "},
                performance_evaluation={"top_k_strategy": {"rebalance_freq": "weekly"},
                                        "benchmark_suite": {"cache_fixed_benchmarks": False}})
@@ -1601,9 +1602,10 @@ def test_hourly_benchmark_bridge(tmp_path, monkeypatch, explicit):
         factor1_name="parent", factor1_panel_override=prices, rank_average_factors=[], quality_filter_factors=[],
         random_seeds=0, rebalance_dates=dates, synthesis_name="chosen",
     )
-    assert report["assumptions"]["effective_periods_per_year"] == 1460
+    assert report["assumptions"]["effective_periods_per_year"] == 8760
+    assert report["assumptions"]["target_period"] == 1
     for key in ("active", "active_vs_parent"):
-        assert report["benchmarks"]["candidate"][key]["tracking_error"] == pytest.approx(returns.std() * np.sqrt(1460))
+        assert report["benchmarks"]["candidate"][key]["tracking_error"] == pytest.approx(returns.std() * np.sqrt(8760))
 
 
 @pytest.mark.parametrize("mode", ["next_rebalance_open", "next_rebalance_close"])
@@ -1657,3 +1659,73 @@ def test_weekly_label_treats_non_dict_calendar_filters_as_empty(filters):
     expected = resolve_label_annualization({**root, "calendar_filters": {}}, {}, None, "1d")
     assert expected["effective_periods_per_year"] == 52
     assert resolve_label_annualization(root, {}, None, "1d") == expected
+
+
+@pytest.mark.parametrize("method", ["lasso", "lightgbm", "size_conditional_elasticnet"])
+def test_p2_benchmark_suite_uses_bar_cadence_not_label_horizon(monkeypatch, method):
+    from factor_synthesis.orchestration.backtest_bridge import run_p2_benchmark_suite
+    from factor_synthesis.vectorbt_adapter import benchmark_suite
+
+    daily = pd.Series(np.tile([.011, -.009], 126), index=pd.bdate_range("2025-01-01", periods=252))
+    prices = (1 + daily).cumprod().to_frame("A")
+    cfg = dict(analysis_period=dict(start_date="2025-01-01", end_date="2025-12-31"),
+               synthesis_methods={"chosen": dict(method=method, target_period=5)},
+               label_definition={"mode": "next_rebalance_open"}, calendar_filters={"skip_months": [2]},
+               performance_evaluation={"benchmark_suite": {"cache_fixed_benchmarks": False}})
+    synth = SimpleNamespace(config=cfg, frequency="1d", _use_slot_feeds=lambda: False,
+                            load_factor_data=lambda *a, **kw: prices)
+    monkeypatch.setattr(benchmark_suite, "_run_one", lambda *a, **kw: ({}, daily * 0))
+    report = run_p2_benchmark_suite(
+        synth, base_config={}, price_wide=prices, open_wide=prices, factor_ratio_df=None, dynamic_pools={},
+        candidate_result={"portfolio": SimpleNamespace(returns=lambda: daily)}, candidate_gross_result=None,
+        factor1_name="parent", factor1_panel_override=prices, rank_average_factors=[], quality_filter_factors=[],
+        random_seeds=0, synthesis_name="chosen",
+    )
+    active = report["benchmarks"]["candidate"]["active"]
+    assert active["annual_active_return_vs_pool_ew"] == pytest.approx((1 + daily).prod() - 1)
+    assert active["tracking_error"] == pytest.approx(daily.std(ddof=1) * np.sqrt(252))
+
+
+@pytest.mark.parametrize("old", [b'{"experiment_semantics_version": 2}', b'{}', b'{bad'])
+def test_benchmark_report_preserves_v2(tmp_path, old):
+    from factor_synthesis.orchestration.backtest_bridge import write_p2_benchmark_report
+
+    synth = SimpleNamespace(config={"output_settings": {"diagnostics_output_dir": tmp_path}})
+    path = tmp_path / "benchmark_report.json"
+    path.write_bytes(old)
+    with pytest.raises(FileExistsError):
+        write_p2_benchmark_report(synth, {})
+    assert path.read_bytes() == old
+    path.unlink()
+    write_p2_benchmark_report(synth, {})
+    assert json.loads(path.read_bytes())["experiment_semantics_version"] == 3
+
+
+def test_benchmark_cache_distinguishes_intraday_plans(tmp_path, monkeypatch):
+    from factor_synthesis.orchestration.backtest_bridge import run_p2_benchmark_suite
+    from factor_synthesis.vectorbt_adapter import benchmark_suite
+    from test_vectorbt_slot_backtest import _make_24x7_hourly_slot
+
+    slot, prices, opens = _make_24x7_hourly_slot(tmp_path)
+    cfg = dict(analysis_period=dict(start_date="2026-01-03", end_date="2026-01-09"),
+               performance_evaluation={"benchmark_suite": {"fixed_cache_dir": tmp_path}})
+    synth = SimpleNamespace(config=cfg, frequency="1h", _get_slot=lambda: slot, _use_slot_feeds=lambda: True,
+                            _get_price_conn=lambda: None, load_factor_data=lambda *a, **kw: prices)
+
+    def benchmark(*args, **kwargs):
+        assert kwargs["rebalance_dates"] == dates
+        return {}, prices.iloc[:, 0] * 0
+
+    monkeypatch.setattr(benchmark_suite, "_run_one", benchmark)
+    for hour, hit in [(6, False), (12, False), (6, True)]:
+        dates = list(prices.index[hour::24])
+        timestamps = [d.isoformat() for d in dates]
+        candidate = {"selection_diagnostics": {"rows": [{"date": t} for t in timestamps]}}
+        report = run_p2_benchmark_suite(
+            synth, base_config={"top_k_strategy": {"rebalance_freq": "bar"}},
+            price_wide=prices, open_wide=opens, factor_ratio_df=None, dynamic_pools={},
+            candidate_result=candidate, candidate_gross_result=None, factor1_name="parent",
+            factor1_panel_override=prices, rank_average_factors=[], quality_filter_factors=[], random_seeds=0,
+        )
+        assert report["fixed_benchmark_cache"]["hit"] is hit
+        assert report["assumptions"]["rebalance_dates"] == timestamps

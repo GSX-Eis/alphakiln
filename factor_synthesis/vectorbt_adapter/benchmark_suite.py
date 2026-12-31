@@ -21,13 +21,16 @@ import pandas as pd
 
 from factor_synthesis.qlib_adapter.cv_metrics import calendar_periods, label_annualization
 from utils.contracts.execution_result import comparable_ratio, ratio_status
+from utils.time_axis import Frequency
 
 from .backtest_runner import VectorBTBacktestRunner
+from .equity_runner.artifacts import EXPERIMENT_SEMANTICS_VERSION
 from .factor_loader import cross_sectional_zscore
+from .utils import format_rebalance_date, parse_rebalance_freq
 
 
 _CACHE_KEY_VERSION = 4
-_CACHE_SCHEMA_VERSION = 5
+_CACHE_SCHEMA_VERSION = 6
 
 
 def _frame_digest(frame: Optional[pd.DataFrame]) -> str:
@@ -38,6 +41,20 @@ def _frame_digest(frame: Optional[pd.DataFrame]) -> str:
     digest.update(repr(tuple(map(str, frame.columns))).encode())
     digest.update(pd.util.hash_pandas_object(frame, index=True).values.tobytes())
     return digest.hexdigest()
+
+
+def benchmark_rebalance_dates(
+    candidate: Optional[Mapping[str, Any]], explicit: Optional[list[pd.Timestamp]],
+) -> Optional[list[pd.Timestamp]]:
+    """Prefer the full execution plan, including bars without a selection."""
+    if explicit is not None:
+        return explicit
+    if candidate is None:
+        return None
+    if "rebalance_dates" in candidate:
+        return candidate["rebalance_dates"]
+    rows = candidate.get("selection_diagnostics", {}).get("rows", [])
+    return [pd.Timestamp(row["date"]) for row in rows if isinstance(row, Mapping) and row.get("date")] or None
 
 
 def fixed_benchmark_cache_path(
@@ -53,7 +70,7 @@ def fixed_benchmark_cache_path(
     quality_score: Optional[pd.DataFrame],
     candidate_is_rank_average: bool,
     random_seeds: int,
-    rebalance_dates: list[pd.Timestamp],
+    rebalance_dates: Optional[list[pd.Timestamp]],
     execution_config: Optional[Mapping[str, Any]] = None,
 ) -> Path:
     """Build a content-addressed path for candidate-independent benchmarks."""
@@ -74,7 +91,7 @@ def fixed_benchmark_cache_path(
         "quality": _frame_digest(quality_score),
         "candidate_is_rank_average": candidate_is_rank_average,
         "random_seeds": int(random_seeds),
-        "rebalance_dates": [str(pd.Timestamp(date).date()) for date in rebalance_dates],
+        "rebalance_dates": None if rebalance_dates is None else [format_rebalance_date(d) for d in rebalance_dates],
     }
     if execution_config is not None:
         payload["execution_config"] = dict(execution_config)
@@ -274,7 +291,6 @@ def _run_one(
             open_df=open_df,
             factor_ratio_df=factor_ratio_df,
             dynamic_pools=dict(dynamic_pools),
-            rebalance_freq="weekly",
             rebalance_dates=rebalance_dates,
         )
         return result, _returns(result)
@@ -301,7 +317,6 @@ def run_benchmark_suite(
     slot: Optional[Any] = None,
     frequency: Optional[str] = None,
     periods_per_year: Optional[float] = None,
-    target_period: int = 1,
     rebalance_dates: Optional[list[pd.Timestamp]] = None,
     price_db_conn: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -313,19 +328,13 @@ def run_benchmark_suite(
     """
     if periods_per_year is None:
         periods_per_year = calendar_periods(slot, frequency)
-    annualization = label_annualization(dict(periods_per_year=periods_per_year, target_period=target_period))
-    selection_rows = (
-        candidate_result.get("selection_diagnostics", {}).get("rows", [])
-        if isinstance(candidate_result, Mapping)
-        else []
+    # Portfolio returns contain one observation per bar, regardless of the training horizon.
+    annualization = label_annualization({"periods_per_year": periods_per_year})
+    runner_dates = benchmark_rebalance_dates(candidate_result, rebalance_dates)
+    rebalance_freq = parse_rebalance_freq(
+        (candidate_result or {}).get("rebalance_freq", base_config.get("top_k_strategy", {}).get("rebalance_freq")),
+        intraday=Frequency.parse(frequency).kind == "intraday",
     )
-    explicit_dates = rebalance_dates is not None
-    rebalance_dates = rebalance_dates if explicit_dates else [
-        pd.Timestamp(row["date"]).normalize()
-        for row in selection_rows
-        if isinstance(row, Mapping) and row.get("date")
-    ]
-    runner_dates = rebalance_dates if explicit_dates else (rebalance_dates or None)
     suite_kwargs = {"slot": slot} if slot is not None else {}
     if frequency is not None:
         suite_kwargs["frequency"] = frequency
@@ -455,7 +464,7 @@ def run_benchmark_suite(
         pool_active = _active_metrics(
             candidate_returns,
             return_series.get("pool_ew", pd.Series(dtype=float)),
-            "pool_ew", periods_per_year=periods_per_year, target_period=target_period,
+            "pool_ew", periods_per_year=periods_per_year,
         )
         if pool_active:
             records["candidate"]["active"] = {
@@ -469,7 +478,7 @@ def run_benchmark_suite(
         parent_active = _active_metrics(
             candidate_returns,
             return_series.get(parent_benchmark, pd.Series(dtype=float)),
-            parent_benchmark, periods_per_year=periods_per_year, target_period=target_period,
+            parent_benchmark, periods_per_year=periods_per_year,
         )
         if parent_active:
             records["candidate"]["active_vs_parent"] = parent_active
@@ -483,17 +492,16 @@ def run_benchmark_suite(
 
     return {
         "schema_version": "1.0",
+        "experiment_semantics_version": EXPERIMENT_SEMANTICS_VERSION,
         "engine": "VectorBTBacktestRunner",
         "parent_benchmark": parent_benchmark,
         "assumptions": {
             **annualization,
             "calendar_filters": dict(base_config.get("calendar_filters", {})),
             "top_k_strategy": dict(base_config.get("top_k_strategy", {})),
-            "rebalance_frequency": "weekly",
+            "rebalance_frequency": rebalance_freq,
             "execution": "next_open_when_available",
-            "rebalance_dates": [
-                str(pd.Timestamp(date).date()) for date in rebalance_dates
-            ],
+            "rebalance_dates": [format_rebalance_date(d) for d in runner_dates] if runner_dates is not None else [],
             **({"rebalance_plan": base_config["rebalance_plan"]} if "rebalance_plan" in base_config else {}),
         },
         "benchmarks": records,
@@ -510,10 +518,8 @@ def _active_metrics(
     benchmark_returns: pd.Series,
     benchmark_name: str,
     periods_per_year: Optional[float] = None,
-    target_period: int = 1,
 ) -> Dict[str, Any]:
-    annualization = label_annualization(dict(periods_per_year=periods_per_year, target_period=target_period))
-    periods_per_year = annualization["effective_periods_per_year"]
+    periods_per_year = label_annualization({"periods_per_year": periods_per_year})["periods_per_year"]
     aligned = pd.concat(
         [candidate_returns, benchmark_returns], axis=1, join="inner"
     ).dropna()
@@ -532,7 +538,7 @@ def _active_metrics(
         "annual_active_return": float(active_return) if np.isfinite(active_return) else None,
         "tracking_error": float(tracking_error) if np.isfinite(tracking_error) else None,
         "information_ratio": float(information_ratio) if np.isfinite(information_ratio) else None,
-        "comparison_start": str(pd.Timestamp(aligned.index.min()).date()),
-        "comparison_end": str(pd.Timestamp(aligned.index.max()).date()),
+        "comparison_start": format_rebalance_date(aligned.index.min()),
+        "comparison_end": format_rebalance_date(aligned.index.max()),
         "observations": int(len(aligned)),
     }

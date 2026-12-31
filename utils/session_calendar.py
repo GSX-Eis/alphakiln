@@ -31,6 +31,7 @@ Segment = tuple[pd.Timestamp, pd.Timestamp]
 DEFAULT_OVERRIDES = Path(__file__).resolve().parents[1] / 'config/markets/_shared/calendar_overrides.yaml'
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'config/markets/cn_equity/calendar.yaml'
 VERIFIED_XSHG = 'LOCAL_A_SHARE_XSHG_CROSSCHECKED'
+CALENDAR_EDGE_PADDING = pd.Timedelta(days=14)
 UTC_24X7 = 'UTC_24X7'
 BINANCE_UTC = 'BINANCE_UTC'
 # Exact 24/7 UTC half-open [00:00, next 00:00) schedule matching legacy crypto_binance_spot_v1.
@@ -616,7 +617,7 @@ def _slice_hash_context(
         {
             day: segments
             for day, segments in ctx.custom_eth.items()
-            if start - pd.Timedelta(days=7) <= pd.Timestamp(day) <= end + pd.Timedelta(days=7)
+            if start - CALENDAR_EDGE_PADDING <= pd.Timestamp(day) <= end + CALENDAR_EDGE_PADDING
         }
         if ctx.custom_eth is not None
         else None
@@ -687,7 +688,7 @@ class SessionCalendar:
         spec, raw = _load_overrides(overrides_path)
         overrides = spec['calendars']
         # Padding identifies uncovered overnight owners and incomplete weeks.
-        left, right = self.start - pd.Timedelta(days=7), self.end + pd.Timedelta(days=7)
+        left, right = self.start - CALENDAR_EDGE_PADDING, self.end + CALENDAR_EDGE_PADDING
         if effective_custom is None:
             eth, self.timezone = _schedule(self.calendar_id, left, right, overrides)
         else:
@@ -824,7 +825,7 @@ class SessionCalendar:
             raise ValueError('Verified sessions must be nonempty, sorted, distinct, and within coverage bounds')
 
         spec, raw = _load_overrides(overrides_path)
-        left, right = start_day - pd.Timedelta(days=7), end_day + pd.Timedelta(days=7)
+        left, right = start_day - CALENDAR_EDGE_PADDING, end_day + CALENDAR_EDGE_PADDING
         eth, tz_name = _schedule(template_calendar, left, right, spec['calendars'])
 
         verified_strs = set(verified_days.strftime('%Y-%m-%d'))
@@ -980,9 +981,9 @@ class SessionCalendar:
         return pmc_calendar
 
     def _edge_closures(self, start: pd.Timestamp, end: pd.Timestamp) -> frozenset[pd.Timestamp]:
-        """Keep only proven closures within the seven-day padding of a date snapshot."""
-        before = pd.date_range(end=start, periods=8)[:-1]
-        after = pd.date_range(start=end, periods=8)[1:]
+        """Keep only proven closures within the schedule padding of a date snapshot."""
+        before = pd.date_range(end=start, periods=CALENDAR_EDGE_PADDING.days + 1)[:-1]
+        after = pd.date_range(start=end, periods=CALENDAR_EDGE_PADDING.days + 1)[1:]
         edges = before.append(after)
         if hasattr(self, '_padded_sessions'):
             schedule = self._padded_sessions['ETH']
