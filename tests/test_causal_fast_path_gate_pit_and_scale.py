@@ -3057,3 +3057,72 @@ def test_window_prefix_and_calendar(seed):
     prefix = factor.calculate_factor(raw.loc[raw.date <= cutoff])
     raw.loc[raw.date > cutoff, "close"] *= 1e6
     pd.testing.assert_frame_equal(factor.calculate_factor(raw).loc[:cutoff], prefix)
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["panel", "prepared_refetch"])
+def test_window_clips_by_exchange_session(prepared):
+    days = pd.bdate_range("2018-01-02", periods=6 * 252)
+    cal = SessionCalendar.from_verified_sessions(days, days[0], days[-1])
+    raw = pd.DataFrame({"date": days.tz_localize("Asia/Shanghai").tz_convert("UTC"),
+                        "code": "A", "close": np.arange(len(days), dtype=float)})
+    bounds, chunk_days = [], []
+
+    class Factor(FactorBase):
+        CAUSAL_VECTORIZED = True
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def _get_prepared_stock_chunk_spec(self):
+            def prepare(data):
+                chunk_days.extend(data.date.dt.tz_convert("Asia/Shanghai").dt.tz_localize(None))
+                return data
+
+            return (prepare, self.calculate_factor, "session_clip", 0) if prepared else None
+
+        def calculate_factor(self, data):
+            out = data.pivot(index="date", columns="code", values="close")
+            out.index = out.index.tz_convert("Asia/Shanghai").tz_localize(None)
+            bounds.extend(out.index)
+            return out
+
+    pool = (dict(use_dynamic_pool=True, dynamic_pool_mode="raw", stock_pools_by_period={str(days[0].date()): ["A"]})
+            if prepared else dict(stock_pool=["A"]))
+    factor = Factor(None, "zone", str(days[0].date()), str(days[-2].date()),
+                    **pool, data_bindings={}, pit_enabled=False, session_calendar=cal)
+    gate = verify_factor_causality(factor, causal_gate_window_years=0.5, use_cache=False)
+    assert gate.ok and min(bounds) == pd.Timestamp(gate.effective_gate_start_date)
+    assert max(bounds) == pd.Timestamp(factor.end_date)
+    assert set(bounds) == set(days[-127:-1])
+    if prepared:
+        assert "prepared_chunk_spec" in gate.checks_performed
+        assert set(chunk_days) == set(bounds)
+
+
+@pytest.mark.parametrize("missing,expected", [(150, 3.0), (125, 3.0), (756, 5.0), (1512, "full")])
+def test_empty_tail_expands_to_observed_history(missing, expected):
+    days = pd.bdate_range("2018-01-02", periods=6 * 252)
+    cal = SessionCalendar.from_verified_sessions(days, days[0], days[-1])
+    raw = pd.DataFrame({"date": days[:-missing], "code": "A",
+                        "close": np.arange(len(days) - missing, dtype=float)})
+
+    class Factor(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw.loc[raw.date.between(self.start_date, self.end_date)].copy()
+
+        def calculate_factor(self, data):
+            return data.pivot(index="date", columns="code", values="close")
+
+    factor = Factor(None, "sparse", str(days[0].date()), str(days[-1].date()),
+                    stock_pool=["A"], data_bindings={}, pit_enabled=False, session_calendar=cal)
+    gate = verify_factor_causality(factor, causal_gate_window_years=0.5, use_cache=False)
+    assert gate.gate_window_expanded and gate.effective_gate_window_years == expected
+    assert gate.gate_window_expansion_reason == "insufficient_observed_cutoffs"
+    assert factor.start_date == str(days[0].date())
+    if raw.empty:
+        assert not gate.ok and gate.failure_reason == "insufficient_observed_cutoffs"
+    else:
+        assert gate.ok and sum(r["completed"] for r in gate.effective_truncation_comparisons) >= 3

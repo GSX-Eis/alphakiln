@@ -3972,12 +3972,8 @@ def _extract_rebalance_pool_spec(factor: Any) -> tuple[bool, dict[str, Any] | No
         return False, None
 
 
-def _align_panel_session_dates(
-    factor: Any,
-    raw_dates: pd.Series,
-    *,
-    obs_mask: pd.Series | None = None,
-) -> tuple[pd.Series, list[pd.Timestamp]]:
+def _panel_session_days(factor: Any, raw_dates: pd.Series) -> tuple[Any, pd.Series]:
+    """Assign exchange dates before clipping or checking calendar coverage."""
     cal = None
     resolver = getattr(factor, "_resolve_trading_calendar", None)
     if callable(resolver):
@@ -3994,7 +3990,16 @@ def _align_panel_session_dates(
         row_sessions = raw_dates.dt.tz_convert(getattr(cal, "timezone", None) or "Asia/Shanghai").dt.normalize().dt.tz_localize(None)
     else:
         row_sessions = raw_dates.dt.normalize()
+    return cal, row_sessions
 
+
+def _align_panel_session_dates(
+    factor: Any,
+    raw_dates: pd.Series,
+    *,
+    obs_mask: pd.Series | None = None,
+) -> tuple[pd.Series, list[pd.Timestamp]]:
+    cal, row_sessions = _panel_session_days(factor, raw_dates)
     checked_sessions = (
         row_sessions
         if obs_mask is None
@@ -6001,6 +6006,7 @@ def _run_panel_prepared_chunk_parity(
     *,
     requested_chunk_size: int | None,
     pit_enabled: bool,
+    pit_factor_col: str,
     state: dict[str, Any],
     checks: list[str],
     rtol: float,
@@ -6034,7 +6040,7 @@ def _run_panel_prepared_chunk_parity(
     checks.append("prepared_chunk_spec")
     if need_refetch:
         with _unfiltered_pool_state(factor):
-            unfiltered_raw = _clip_gate_panel(factor._get_raw_data_for_factor(), state["window"])
+            unfiltered_raw = _clip_gate_panel(factor, factor._get_raw_data_for_factor(), state["window"])
         unf_raw_dates = pd.to_datetime(unfiltered_raw["date"])
         unf_obs_mask = _observed_row_mask(unfiltered_raw, pit_factor_col=pit_factor_col)
         unfiltered_dates = (
@@ -6750,11 +6756,11 @@ def _run_panel_rebalance_pool_probe(
             inst_dict.pop("_get_raw_data_for_factor", None)
 
 
-def _clip_gate_panel(raw: pd.DataFrame, window: _GateWindow) -> pd.DataFrame:
+def _clip_gate_panel(factor: Any, raw: pd.DataFrame, window: _GateWindow) -> pd.DataFrame:
     # Custom readers can return a superset even with start_date set.
     if not window.target:
         return raw
-    days = pd.to_datetime(raw["date"]).dt.tz_localize(None).dt.normalize()
+    _, days = _panel_session_days(factor, pd.to_datetime(raw["date"]))
     keep = days.between(window.start, window.end)
     if keep.all():
         return raw
@@ -6787,7 +6793,9 @@ def _verify_panel_route_factor(
         return _insufficient_observed_rejection()
 
     window = state["window"]
-    raw = _clip_gate_panel(raw, window)
+    raw = _clip_gate_panel(factor, raw, window)
+    if raw.empty:
+        return _insufficient_observed_rejection()
     ctx = _prepare_panel_verification_context(
         factor, raw, target=window.target, n_truncations=n_truncations, rng=rng, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
     )
@@ -6805,7 +6813,7 @@ def _verify_panel_route_factor(
     state["finite"] = _has_finite_obs(full_panel, wide=True)
     chunk_ctx = _run_panel_prepared_chunk_parity(
         factor, raw, full_panel, ctx, chunk_spec,
-        requested_chunk_size=requested_chunk_size, pit_enabled=pit_enabled,
+        requested_chunk_size=requested_chunk_size, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
         state=state, checks=checks, rtol=rtol, atol=atol,
     )
     active_probe_tau = _run_panel_future_probe(
@@ -7767,7 +7775,13 @@ def _execute_admitted_solo(
                 finally:
                     _restore_factor_conn_attrs(swapped)
                 tripped = tripped or gs.tripped
-        if tripped or tampered or not outcome[0]:
+        if tripped or tampered:
+            break
+        if not outcome[0]:
+            # An empty or single-observation slice has no causal verdict yet.
+            if window.target and outcome[6] == "insufficient_observed_cutoffs" and state["reason"] is None:
+                reason = outcome[6]
+                continue
             break
         reason = _window_shortfall(outcome, state, meta, key_kw["n_truncations"], key_kw["n_pit_samples"])
         if reason is None:

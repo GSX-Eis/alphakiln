@@ -4871,3 +4871,19 @@ def test_window_batch_reentry(_window_batch):
         assert set(factors[0].get_stock_pool_for_date(day)) == set(pools[day])
     probe = batch.results[0].probe_comparisons["dynamic_pool_out_of_pool_isolation"]
     assert probe["passed"] and probe["valid_finite_count"] > 0
+
+
+def test_window_batch_retries_single_observation(_window_batch, monkeypatch):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    _, factors, days, _, _ = _window_batch
+    # One session cannot supply an interior cutoff on either native route.
+    monkeypatch.setattr(cg, "MIN_CAUSAL_GATE_TARGET_SESSIONS", 1)
+    batch = cg.batch_verify_factor_causality(
+        factors[:2], causal_gate_window_years=0.004, use_cache=False, apply_to_factor=False,
+        n_truncations=1, n_pit_samples=1,
+    )
+    for gate in batch.results:
+        assert gate.ok and gate.gate_window_expanded and gate.effective_gate_start_date == days[0]
+        assert gate.gate_window_expansion_reason == "insufficient_observed_cutoffs"
+        assert any(r["completed"] for r in gate.effective_truncation_comparisons)
