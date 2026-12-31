@@ -361,6 +361,15 @@ def get_active_batch_causal_gate_context() -> BatchSharedCausalGateContext | Non
     return scope.ctx if scope is not None else None
 
 
+@contextmanager
+def _without_batch_gate_context():
+    token = _ACTIVE_GATE_SCOPE.set(None)
+    try:
+        yield
+    finally:
+        _ACTIVE_GATE_SCOPE.reset(token)
+
+
 class BatchSharedCausalGateContext:
     """Share read-only _SafeFrozenFrame Bar loads and baselines across K factors in cold causal gates."""
 
@@ -865,7 +874,9 @@ def batch_verify_factor_causality(
     **verify_kwargs: Any,
 ) -> BatchCausalGateResult:
     """Run verify_factor_causality across same-slot/same-pool batches with shared read-only loads."""
-    from backtest_and_analysis.evaluation.causal_gate import _run_two_stage_lockstep_wave, verify_factor_causality
+    from backtest_and_analysis.evaluation.causal_gate import _normalize_gate_years, _run_two_stage_lockstep_wave, verify_factor_causality
+
+    _normalize_gate_years(verify_kwargs.get("causal_gate_window_years"))
 
     k = _validate_non_bool_int("batch_size", batch_size, 1)
     cap = _validate_non_bool_int("max_entries", max_entries, 1)

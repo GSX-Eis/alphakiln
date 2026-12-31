@@ -3580,6 +3580,8 @@ def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_le
 
     expected_scope = cg.slot_execution_mode.build_causal_gate_scope(fac)
     stale_pass_result = cg.CausalGateResult(
+        gate_window_years=2.0, effective_gate_window_years=2.0,
+        effective_gate_start_date="2026-01-05", effective_gate_end_date="2026-01-07",
         schema_version=CAUSAL_GATE_SCHEMA_VERSION, ok=True, causal_passed=True, status="passed",
         factor_name="nere3717_tail_leak", factor_class=f"{fac_cls.__module__}.{fac_cls.__qualname__}",
         fast_path_requested=True, fast_path_allowed=True, requested_mode="auto",
@@ -3622,3 +3624,69 @@ def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_le
     assert (gate.ok, gate.causal_passed, gate.status, gate.failure_reason) == (
         False, False, "failed_rejected", "lookahead_truncation_mismatch",
     )
+
+
+def test_window_cache_isolation_and_evidence(tmp_path, monkeypatch):
+    from backtest_and_analysis.evaluation import causal_gate_cache
+
+    # Keep real key construction and disk reads, avoiding unrelated transitive source walks.
+    monkeypatch.setattr(causal_gate_cache, "_parse_repo_infra_imports", lambda *_: ())
+    days = pd.bdate_range("2018-01-02", periods=6 * 252)
+    calendar = SessionCalendar.from_verified_sessions(days, days[0], days[-1])
+    cls, _ = _write_and_load_factor(tmp_path / "window_factor.py", """
+import pandas as pd
+from utils.factor_base import FactorBase
+
+class WindowFactor(FactorBase):
+    CAUSAL_VECTORIZED = True
+    def _get_cache_inputs(self):
+        return {}
+
+    def _get_raw_data_for_factor(self):
+        dates = self.slot.calendar.sessions(self.start_date, self.end_date)
+        return pd.DataFrame({"date": dates, "code": "A", "close": dates.dayofyear.astype(float)})
+
+    def calculate_factor(self, data):
+        return data.pivot(index="date", columns="code", values="close").rolling(250).mean()
+""")
+    def run(years):
+        factor = cls(None, "window", str(days[0].date()), str(days[-1].date()), stock_pool=["A"],
+                     data_bindings={}, session_calendar=calendar, pit_enabled=False, source_revision="v1")
+        return verify_factor_causality(factor, cache_dir=tmp_path, causal_gate_window_years=years)
+
+    first = run(None)
+    assert first.ok and first.gate_window_years == 2.0 and not first.cache_hit
+    path, = (tmp_path / "causal_gate_v2").glob("*.json")
+    for years in (3.0, 5.0, "full"):
+        gate = run(years)
+        assert gate.ok and not gate.cache_hit and gate.effective_gate_window_years == years
+        assert gate.effective_gate_start_date == str(days[0 if years == "full" else -int(years * 252)].date())
+    assert run(2).cache_hit
+    expanded = run(0.5)
+    assert expanded.ok and not expanded.cache_hit and expanded.gate_window_expanded
+    assert expanded.effective_gate_window_years == 3.0 and run(0.5).cache_hit
+    payload = json.loads(path.read_text())
+    payload["gate_result"]["gate_window_years"] = 3.0
+    path.write_text(json.dumps(payload))
+    assert not run(2).cache_hit
+    for key in ("gate_window_years", "effective_gate_window_years", "effective_gate_start_date",
+                "effective_gate_end_date", "gate_window_expanded", "gate_window_expansion_reason"):
+        evidence = first.to_dict()
+        del evidence[key]
+        with pytest.raises(ValueError):
+            validate_causal_gate_evidence(evidence)
+    for key, invalid in (("gate_window_years", True), ("effective_gate_window_years", "full"),
+                         ("effective_gate_start_date", "2024-02-31"), ("effective_gate_end_date", "2001-01-01"),
+                         ("gate_window_expanded", 0), ("gate_window_expansion_reason", "unexpected")):
+        with pytest.raises(ValueError):
+            validate_causal_gate_evidence({**first.to_dict(), key: invalid})
+
+
+@pytest.mark.parametrize("years", [0, -1, True, float("nan"), float("inf"), "2y", "2", "FULL", [], {}])
+def test_window_invalid_years(years):
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    with pytest.raises(ValueError, match="causal_gate_window_years"):
+        verify_factor_causality(object(), causal_gate_window_years=years)
+    with pytest.raises(ValueError, match="causal_gate_window_years"):
+        batch_verify_factor_causality([], causal_gate_window_years=years)
