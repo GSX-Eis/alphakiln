@@ -554,7 +554,7 @@ def run_lightgbm_synthesis(
             except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                 raise LabelIsolationError("invalid label exit mapping") from exc
             gaps = gaps[label_clock(gaps.get_level_values("date")).isin(mapped)]
-        outer_keys = outer_keys.append(gaps)
+        outer_keys = train_factors.index.intersection(outer_keys.append(gaps))
     if len(outer_keys):
         outer_keys = _strict_label_exit_index(outer_keys, config, prediction_boundary)
     common_index = outer_keys.intersection(valid_returns.index) if keep_gaps else outer_keys
@@ -567,7 +567,8 @@ def run_lightgbm_synthesis(
         if keep_gaps and (not common_index.isin(train_keys).any() or not common_index.isin(valid_keys).any()):
             raise LabelIsolationError("empty LightGBM inner fold before feature filtering")
         inner_folds = (train_keys, valid_keys)
-    X_raw = train_factors.loc[common_index]
+    # A missing validation label must not change the feature missing-rate denominator.
+    X_raw = train_factors.loc[outer_keys]
     y = valid_returns.loc[common_index]
 
     if len(X_raw) == 0 or len(y) == 0:
@@ -675,6 +676,10 @@ def run_lightgbm_synthesis(
         logger.info(f"[预处理] 已对 {len(X_train_data.columns)} 个因子执行预处理（筛选前）")
     else:
         X_preprocessed = X_train_data.copy()
+
+    # Only supervised steps require a non-null label for every row.
+    if len(outer_keys) != len(common_index):
+        X_preprocessed = X_preprocessed.loc[common_index]
 
     # =========================================================================
     # Phase 3: 预筛选（接收预处理后的因子！）

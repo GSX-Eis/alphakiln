@@ -691,3 +691,35 @@ def test_winsorize_split_failures(case):
         labels.loc[dates[9:12]] = np.nan
     with pytest.raises(LabelIsolationError):
         run_lightgbm_synthesis(synth, panel, labels, start, end, cfg)
+
+
+@pytest.mark.parametrize("gap_size", [5, 1], ids=["full-day", "single-key"])
+def test_winsorize_ignores_validation_label_gaps(gap_size, monkeypatch, _isolated_qlib_tracking):
+    synth, panel, labels, dates, stocks, start, end = _make_lgb_panel_and_labels(n_dates=16, n_stocks=5)
+    labels.iloc[0] = 10.0
+    panel.loc[[(dates[i], stocks[0]) for i in (0, 10, 11)], "f_beta"] = np.nan
+    cfg = dict(target_winsorize=True, target_winsorize_lower=.2, target_winsorize_upper=.8,
+               target_cs_demean=False, lgb_validation_fraction=.25, objective="regression_l1",
+               preprocess={"ALL": "none"}, _training_factor_names=["f_alpha", "f_beta"],
+               lgb_n_jobs=1, lgb_n_estimators=5, lgb_early_stopping_rounds=0)
+    changed = labels.copy()
+    changed.loc[[(dates[9], stock) for stock in stocks[:gap_size]]] = np.nan
+    fitted = []
+    fit = lightgbm_method.QlibLGBWrapper.fit
+
+    def record(model, dataset, **kwargs):
+        fitted.append(dataset.prepare("train", col_set="label")["LABEL0"].copy())
+        return fit(model, dataset, **kwargs)
+
+    monkeypatch.setattr(lightgbm_method.QlibLGBWrapper, "fit", record)
+    for target in (labels, changed):
+        scores, info = run_lightgbm_synthesis(synth, panel, target, start, end, cfg)
+        assert not scores.empty
+        assert info["training_window_audit"]["missing_rate_by_factor"]["f_beta"] == 3 / 60
+    pd.testing.assert_series_equal(fitted[0], fitted[1], check_exact=True)
+    # Eight training days minus the incomplete first key. The next day exits at validation.
+    raw = labels.loc[:dates[7]].iloc[1:]
+    expected = raw.clip(*np.quantile(raw, [.2, .8])).set_axis(
+        lightgbm_method.DataConverter.convert_index_to_qlib_format(raw.index)
+    )
+    pd.testing.assert_series_equal(fitted[0], expected, check_exact=True, check_names=False)
