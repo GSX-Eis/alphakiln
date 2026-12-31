@@ -49,6 +49,63 @@ def test_import_preserves_unknown_and_zero_money(tmp_path, frequency, mode):
         importer.close()
 
 
+@pytest.mark.parametrize("freq", ["daily", "5m"])
+def test_nullable_factor_and_resumption_at_scale(tmp_path, freq):
+    """NERE-3799 (I2/I4/I7): preserve the suspension and Monday resumption at every scale."""
+    table = f"price_data_{freq}"
+    days = ["2024-01-04", "2024-01-05", "2024-01-08"]
+    stamps = [d + " 09:35:00" if freq == "5m" else d for d in days]
+    scales = [n / 100 for n in range(1, 11)] + list(range(1, 11))
+    for i, k in enumerate(scales):
+        rows = ["date,open,close,high,low,volume,money,paused,factor"]
+        for stamp, price, volume, factor in zip(stamps, (10, 10, 12), (2520, 0, 2520), ("2", "NaN", "")):
+            p = price * k
+            rows.append(f"{stamp},{p},{p},{p},{p},{round(volume / k)},{price * volume},{int(not volume)},{factor}")
+        (tmp_path / f"A{i}.csv").write_text("\n".join(rows) + "\n")
+
+    importer = DuckDBPriceImporter(str(tmp_path / "price.duckdb"))
+    try:
+        importer.init_tables()
+        assert importer.import_directory(freq, str(tmp_path), table) == (20, 20, 60)
+        for i, k in enumerate(scales):
+            rows = importer.conn.execute(
+                f"SELECT date, open, close, high, low, volume, money, factor FROM {table} "
+                "WHERE stock_code = ? ORDER BY date", [f"A{i}"]
+            ).fetchall()
+            assert [str(row[0]) for row in rows] == stamps
+            assert [row[7] for row in rows] == [2.0, None, None]
+            for row, price, volume in zip(rows, (10, 10, 12), (2520, 0, 2520)):
+                assert row[1:5] == pytest.approx([price * k] * 4)
+                assert row[5] * k == pytest.approx(volume)
+                assert row[6] == price * volume
+        if freq == "daily":
+            assert importer.conn.execute(
+                "SELECT date::VARCHAR, paused, count(*) FROM price_data_daily GROUP BY ALL ORDER BY 1"
+            ).fetchall() == list(zip(days, (0, 1, 0), (20, 20, 20)))
+    finally:
+        importer.close()
+
+
+@pytest.mark.parametrize("field", ["high_limit", "low_limit", "pre_close"])
+def test_nonfinite_daily_price_extension(tmp_path, field):
+    path = tmp_path / "A.csv"
+    path.write_text(
+        f"date,open,close,high,low,volume,money,{field}\n"
+        "2024-01-05,10,10,11,9,100,1000,\n"
+        "2024-01-08,10,10,11,9,100,1000,NaN\n"
+    )
+    importer = DuckDBPriceImporter(str(tmp_path / "price.duckdb"))
+    try:
+        importer.init_tables()
+        importer.conn.execute("BEGIN")
+        with pytest.raises(ValueError, match="Non-finite"):
+            importer.import_csv_file(str(path), "price_data_daily", "daily")
+        importer.conn.execute("ROLLBACK")
+        assert importer.conn.execute("SELECT count(*) FROM price_data_daily").fetchone() == (0,)
+    finally:
+        importer.close()
+
+
 @pytest.fixture
 def temp_db_path() -> Generator[Path, None, None]:
     """Create a temporary database file path."""

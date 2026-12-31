@@ -26,6 +26,51 @@ def csv(directory, name="A"):
     )
 
 
+@pytest.mark.parametrize("freq", ["daily", "5m"])
+@pytest.mark.parametrize(
+    "field,first,second",
+    [
+        ("open", "Inf", "Inf"),
+        ("close", "10", "NaN"),
+        ("high", "11", "-Inf"),
+        ("low", "9", "+Inf"),
+        ("volume", "100", "NaN"),
+        ("money", "1000", "-Inf"),
+        ("money", "NaN", "+Inf"),
+        ("factor", "1", "+Inf"),
+        ("factor", "1", "-Inf"),
+    ],
+)
+def test_nonfinite_batch_rolls_back(importer, tmp_path, monkeypatch, freq, field, first, second):
+    """NERE-3799: a bad second batch must undo the first batch and its receipt."""
+    monkeypatch.setattr("data_pipeline.loaders.price_data_to_duckdb.BULK_BATCH_SIZE", 1)
+    table = f"price_data_{freq}"
+    source = tmp_path / freq
+    csv(source)
+    assert importer.import_directory(freq, str(source), table) == (1, 1, 1)
+    queries = [
+        f"SELECT * FROM {table}",
+        "SELECT * FROM import_progress",
+        "SELECT * FROM meta.cache_revision",
+    ]
+    before = [importer.conn.execute(sql).fetchall() for sql in queries]
+
+    csv(source, "B")
+    row = dict(open=10, close=10, high=11, low=9, volume=100, money=1000, factor=1)
+    lines = ["date," + ",".join(row)]
+    for day, value in (("2024-01-05", first), ("2024-01-08", second)):
+        row[field] = value
+        stamp = day if freq == "daily" else day + " 09:35:00"
+        lines.append(stamp + "," + ",".join(map(str, row.values())))
+    (source / "C.csv").write_text("\n".join(lines) + "\n")
+    with pytest.raises(RuntimeError, match="rolled back"):
+        importer.import_directory(freq, str(source), table)
+    assert [importer.conn.execute(sql).fetchall() for sql in queries] == before
+    csv(source, "C")
+    assert importer.import_directory(freq, str(source), table) == (3, 2, 2)
+    assert importer.get_imported_files() == {f"{freq}/{code}.csv" for code in "ABC"}
+
+
 @pytest.mark.parametrize("operation", ["read", "write"])
 def test_progress_sql_failure_propagates(importer, operation):
     if operation == "read":
