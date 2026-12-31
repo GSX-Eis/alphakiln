@@ -289,7 +289,7 @@ class ForwardReturnsCalculator:
                 'price_dtype': str(pricing.dtype),
                 'execution_profile': profile_signature,
             }, sort_keys=True, allow_nan=False).encode()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return self.calculate_forward_returns(pricing, periods, execution_lag)
         signature = hashlib.sha256(signature_payload)
         signature.update(pd.util.hash_pandas_object(pricing, index=True).values.tobytes())

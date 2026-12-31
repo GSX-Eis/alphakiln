@@ -539,6 +539,33 @@ def test_forward_return_cache_bypasses_non_dataclass_profiles(tmp_path, bad_kind
     assert len(list(tmp_path.glob("forward_returns_*.pkl"))) == 1
 
 
+@pytest.mark.parametrize("meta_kind", ["recursive_dict", "unserializable_object"])
+def test_cache_bypasses_unhashable_execution_profile_subclass_metadata(tmp_path, meta_kind) -> None:
+    """NERE-3774 Gate 1 P1: valid ExecutionProfile subclass with cyclic/unserializable metadata bypasses cache."""
+    from dataclasses import dataclass, field
+    from utils.slots.contracts import ExecutionProfile
+
+    @dataclass(frozen=True)
+    class AnnotatedProfile(ExecutionProfile):
+        metadata: dict = field(default_factory=dict)
+
+    dates = pd.DatetimeIndex(["2025-01-02", "2025-01-03", "2025-01-07", "2025-01-08"])
+    index = pd.MultiIndex.from_product([["A"], dates], names=["asset", "date"])
+    prices = pd.Series([10.0, 10.5, 11.0, 12.5], index=index)
+    profile = AnnotatedProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session")
+    if meta_kind == "recursive_dict":
+        profile.metadata["self"] = profile.metadata
+    else:
+        profile.metadata["obj"] = object()
+    prices.attrs["execution_profile"] = profile
+    cal = TradingCalendar(dates, dates[0], dates[-1])
+    calc = ForwardReturnsCalculator(str(tmp_path), trading_calendar=cal)
+    expected = calc.calculate_forward_returns(prices, (1,), 1)
+    actual = calc.calculate_or_load_forward_returns(prices, ["A"], "2025-01-02", "2025-01-08", (1,), 1)
+    pd.testing.assert_frame_equal(actual, expected)
+    assert not list(tmp_path.glob("forward_returns_*.pkl"))
+
+
 @pytest.mark.parametrize("return_unit", ["decimal", "percent"])
 def test_forward_return_cache_prefix_invariance_with_execution_profile(tmp_path, return_unit) -> None:
     """NERE-3774 C3 (I1): truncation and extreme future mutations leave t <= T_1 labels strictly invariant."""
