@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 import copy
 from dataclasses import dataclass
 import hashlib
 import struct
 import sys
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -18,7 +20,7 @@ from utils.factor_base import FactorBase
 from utils.slots import batch_bar_context as _bbc_mod
 from utils.slots.batch_bar_context import (
     DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES, _FrozenBarEntry, _SafeFrozenFrame,
-    _batch_group_key, _build_shared_bar_key, _freeze_buffer, _freeze_index,
+    _batch_group_key, _build_shared_bar_key, _copy_range_index, _freeze_buffer, _freeze_index,
     _is_ro_buffer_chain, _lookup_verified_ro_ndarray, _ro_expected_grid_buffers,
     _same_ndarray_extent, _unwrap_ro_view, _validate_non_bool_int,
 )
@@ -45,7 +47,7 @@ def _ro_1d_view(arr: np.ndarray) -> np.ndarray:
 
 def _isolated_ro_index(idx: pd.Index) -> Any:
     """Wrap a read-only Index so caller .shape mutations cannot leak, or return _UNISOLATABLE."""
-    if isinstance(idx, pd.RangeIndex): return idx.copy(deep=False)
+    if isinstance(idx, pd.RangeIndex): return _copy_range_index(idx)
     if isinstance(idx, pd.MultiIndex):
         lvls = [_isolated_ro_index(lvl) for lvl in idx.levels]
         if any(lvl is _UNISOLATABLE for lvl in lvls): return _UNISOLATABLE
@@ -120,16 +122,20 @@ def _bool_mask_digest(mask: pd.Series | np.ndarray) -> str:
 
 
 def _root_ndarray_backing(arr: np.ndarray) -> tuple[np.ndarray, Any, int]:
-    """Walk .base chain to root ndarray and optional memoryview/bytes/bytearray owner."""
-    cur = arr
-    while isinstance(cur.base, np.ndarray): cur = cur.base
-    base = cur.base
-    if isinstance(base, memoryview):
-        owner = base.obj if base.obj is not None else base
-        return cur, owner, max(int(cur.nbytes), int(base.nbytes), len(owner) if isinstance(owner, (bytes, bytearray)) else 0)
-    if isinstance(base, (bytes, bytearray)):
-        return cur, base, max(int(cur.nbytes), len(base))
-    return cur, cur, int(cur.nbytes)
+    """Follow alternating ndarray and memoryview links to the retained allocation."""
+    root = arr
+    owner: Any = arr
+    while isinstance(owner, (np.ndarray, memoryview)):
+        if isinstance(owner, memoryview):
+            owner = owner.obj
+        else:
+            root = owner
+            if root.base is None and root.flags.owndata:
+                return root, root, int(root.nbytes)
+            owner = root.base
+    if isinstance(owner, (bytes, bytearray)):
+        return root, owner, len(owner)
+    raise ValueError("Unknown probe buffer owner")
 
 
 def _column_backing_bytes(data: Any, has_mut: bool, seen_ids: set[int]) -> int:
@@ -499,7 +505,7 @@ class BatchSharedCausalGateContext:
 
     def get_pool_members_for_sessions(
         self, factor: Any, sessions: Sequence[str], *, pool_sig: tuple[Any, ...] | None = None,
-    ) -> dict[str, frozenset[str]] | None:
+    ) -> Mapping[str, frozenset[str]] | None:
         """Return cached session -> frozenset[str] pool membership for canonical dynamic-pool factors."""
         if not self._frames or (sig := (pool_sig if pool_sig is not None else _build_pool_signature(factor))) is None:
             return None
@@ -509,7 +515,7 @@ class BatchSharedCausalGateContext:
         missing = [s for s in dict.fromkeys(sessions) if s not in members]
         if hit is not None and not missing:
             self._meta_cache.move_to_end(storage_key)
-            return members
+            return MappingProxyType(members)
         intern: dict[frozenset[str], frozenset[str]] = {}
         for day in missing:
             fset = frozenset(factor.get_stock_pool_for_date(day))
@@ -521,7 +527,7 @@ class BatchSharedCausalGateContext:
         elif hit is not None:
             self._meta_cache.pop(storage_key, None)
             self._meta_bytes = max(0, self._meta_bytes - old_bytes)
-        return members
+        return MappingProxyType(members)
 
     def get_or_build_pool_mask(self, factor: Any, frame: pd.DataFrame, builder: Callable[[], np.ndarray]) -> np.ndarray:
         """Share read-only bool pool masks keyed by exact (row_key_sig, pool_sig); fail-closed bypass."""
@@ -628,7 +634,11 @@ class BatchSharedCausalGateContext:
         for key in list(self._probe_cache.keys()):
             payload, _ = self._probe_cache[key]
             seen_ids: set[int] = set()
-            nbytes = _estimate_meta_bytes(key) + sum(_frozen_incremental_bytes(f, live_ro, seen_ids) for f in payload if f is not None)
+            try:
+                nbytes = _estimate_meta_bytes(key) + sum(_frozen_incremental_bytes(f, live_ro, seen_ids) for f in payload if f is not None)
+            except (TypeError, ValueError):
+                # An upstream pin may have masked an unmeasurable external owner.
+                nbytes = self._max_probe_cache_bytes + 1
             if nbytes > self._max_probe_cache_bytes:
                 self._probe_cache.pop(key, None); self.probe_evictions += 1
             else:
@@ -813,6 +823,12 @@ class BatchSharedCausalGateContext:
 
 
 @dataclass(frozen=True)
+class _FactorGateFailure:
+    failure_reason: str
+    ok: bool = False
+
+
+@dataclass(frozen=True)
 class BatchCausalGateResult:
     results: list[Any]
     by_name: dict[str, Any]
@@ -845,6 +861,7 @@ def batch_verify_factor_causality(
     max_meta_cache_bytes: int = DEFAULT_MAX_META_CACHE_BYTES,
     max_probe_entries: int = DEFAULT_MAX_PROBE_ENTRIES,
     max_probe_cache_bytes: int = DEFAULT_MAX_PROBE_CACHE_BYTES,
+    _isolate_errors: tuple[type[Exception], ...] = (),
     **verify_kwargs: Any,
 ) -> BatchCausalGateResult:
     """Run verify_factor_causality across same-slot/same-pool batches with shared read-only loads."""
@@ -866,10 +883,23 @@ def batch_verify_factor_causality(
     }
     if not factor_list:
         return BatchCausalGateResult(results=[], by_name={}, stats={**totals, "factors": 0}, batches=0)
+    results: list[Any] = [None] * len(factor_list)
+    retries: list[int] = []
+
+    @contextmanager
+    def isolate(idx: int, *, shared: bool = False):
+        # Only the default worker opts in. Never retain tracebacks pinning shared frames.
+        try:
+            yield
+        except _isolate_errors as exc:
+            if shared and isinstance(exc, ValueError) and "read-only" in str(exc):
+                retries.append(idx)
+            results[idx] = _FactorGateFailure(str(exc) or type(exc).__name__)
+
     groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = {}
     for idx, factor in enumerate(factor_list):
-        groups.setdefault(_batch_group_key(factor, idx), []).append((idx, factor))
-    results: list[Any] = [None] * len(factor_list)
+        with isolate(idx):
+            groups.setdefault(_batch_group_key(factor, idx), []).append((idx, factor))
     for bucket in groups.values():
         for offset in range(0, len(bucket), k):
             chunk = bucket[offset : offset + k]
@@ -884,17 +914,26 @@ def batch_verify_factor_causality(
                 if len(chunk) >= 2:
                     for wave in _partition_distinct_waves(chunk):
                         if len(wave) >= 2:
-                            solo.extend(_run_two_stage_lockstep_wave(ctx, wave, results, **verify_kwargs))
+                            solo.extend(_run_two_stage_lockstep_wave(ctx, wave, results, isolate=isolate, **verify_kwargs))
                         else:
                             solo.extend(wave)
                 else:
                     solo.extend(chunk)
                 for orig_idx, factor in solo:
-                    results[orig_idx] = verify_factor_causality(factor, **verify_kwargs)
+                    with isolate(orig_idx, shared=True):
+                        results[orig_idx] = verify_factor_causality(factor, **verify_kwargs)
+            # All generators, factor state and shared buffers are released before retry.
+            for idx in retries:
+                with isolate(idx):
+                    results[idx] = verify_factor_causality(factor_list[idx], **verify_kwargs)
+            retries.clear()
             for sk, sv in ctx.stats().items():
                 totals[sk] += sv
             totals["batches"] += 1
-    by_name = {str(getattr(f, "factor_name", f"factor_{i}")): results[i] for i, f in enumerate(factor_list)}
+    by_name = {}
+    for idx, factor in enumerate(factor_list):
+        with isolate(idx):
+            by_name[str(getattr(factor, "factor_name", f"factor_{idx}"))] = results[idx]
     return BatchCausalGateResult(results=results, by_name=by_name, stats={**totals, "factors": len(factor_list)}, batches=totals["batches"])
 
 

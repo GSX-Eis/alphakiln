@@ -4651,3 +4651,109 @@ def test_nere3769_r2_p1_readonly_probe_checkout_preserves_index_freq(kind: str):
         for view in (first, hit):
             assert view.index.freq == index.freq
             pd.testing.assert_index_equal(view.index.shift(1), index.shift(1))
+
+
+def test_probe_range_index_isolation():
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    src = pd.DataFrame({"x": range(4)})
+    with BatchSharedCausalGateContext() as ctx:
+        first = ctx.get_or_build_probe_frame("k", lambda: src)
+        first.index.values.shape = (4, 1)
+        peer = ctx.get_or_build_probe_frame("k", lambda: None)
+        assert peer.index.values.shape == (4,)
+        assert src.index.values.shape == (4,)
+
+
+@pytest.mark.parametrize("case", ["memoryview", "range", "eviction", "unknown"])
+def test_probe_backing_budget(case):
+    from array import array
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    a = np.frombuffer(bytes(8192), dtype=float)
+    x = np.frombuffer(memoryview(a)[:2], dtype=float)
+    with BatchSharedCausalGateContext(max_entries=1, max_probe_cache_bytes=1024) as ctx:
+        if case == "range":
+            src = pd.DataFrame({"x": np.zeros(512, "i1")})
+            one = ctx.get_or_build_probe_frame("r", lambda: src)
+            two = ctx.get_or_build_probe_frame("r", lambda: None)
+            assert two is not None and "_data" not in src.index._cache
+            assert not np.shares_memory(one.index.values, two.index.values)
+            return
+        if case == "eviction":
+            ctx.get_or_build_baseline("old", lambda: (None, pd.DataFrame({"x": x}, copy=False)))
+            ctx.get_or_build_probe_frame("k", lambda: ctx.checkout_baseline("old")[1])
+            assert ctx.probe_entries == 1
+            ctx.get_or_build_baseline("new", lambda: (None, pd.DataFrame({"x": [1.]})))
+            assert ctx.probe_evictions == 1
+        elif case == "unknown":
+            buf = np.frombuffer(memoryview(array("d", range(1024)))[:2], dtype=float)
+            ctx.get_or_build_probe_frame("k", lambda: pd.DataFrame({"x": [1., 2.]}, index=buf))
+        else:
+            ctx.get_or_build_probe_frame("k", lambda: pd.DataFrame({"x": x}, copy=False))
+        assert ctx.get_or_build_probe_frame("k", lambda: None) is None
+        assert ctx.probe_entries == ctx.probe_bytes == 0
+
+
+def test_probe_budget_counts_ndarray_behind_memoryview():
+    import gc
+    import weakref
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    owner = np.arange(131_072, dtype=np.int64)
+    ref = weakref.ref(owner)
+    small = np.frombuffer(memoryview(owner)[100:104], dtype=np.int64)
+    frame = pd.DataFrame({"close": [1., 2., 3., 4.]}, index=pd.Index(small, copy=False))
+    with BatchSharedCausalGateContext(max_probe_cache_bytes=2048) as ctx:
+        ctx.get_or_build_probe_frame("window", lambda: frame)
+        assert (ctx.probe_entries, ctx.probe_bytes, ctx.probe_bypasses) == (0, 0, 1)
+        del frame, small, owner
+        gc.collect()
+        assert ref() is None
+
+
+def test_pool_members_isolation(_nere3769_p5_solo_refs, _nere3726_f2_4_slot_1d):
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    make, refs, opts = _nere3769_p5_solo_refs
+    _, days = _nere3726_f2_4_slot_1d
+    assert refs[0].ok
+    with BatchSharedCausalGateContext() as ctx:
+        for sessions in (days[:1], days, days):
+            members = ctx.get_pool_members_for_sessions(make()[0], sessions)
+            assert members[days[0]]
+            with pytest.raises(TypeError):
+                members[days[0]] = frozenset()
+        got = verify_factor_causality(make()[0], **opts)
+        assert got.semantic_summary() == refs[0].semantic_summary()
+
+
+
+def test_probe_shared_root_charged_once():
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    owner = np.frombuffer(bytes(8192), dtype=float)
+    for start in np.random.default_rng(42).integers(1, 1000, size=20):
+        left = np.frombuffer(memoryview(owner)[start:start + 2], dtype=float)
+        right = np.frombuffer(memoryview(owner)[start + 2:start + 4], dtype=float)
+        with BatchSharedCausalGateContext(max_probe_cache_bytes=9216) as ctx:
+            ctx.get_or_build_probe_frame("pair", lambda: pd.DataFrame({"x": left, "y": right}, copy=False))
+            assert 8192 <= ctx.probe_bytes <= 9216
+            assert ctx.probe_entries == 1
+
+
+def test_default_batch_gate_propagates_readonly_write(_nere3726_f2_4_slot_1d):
+    from backtest_and_analysis.evaluation.batch_causal_gate import batch_verify_factor_causality
+
+    class Writer(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data):
+            data["close"].to_numpy()[0] = 0.
+
+    slot, days = _nere3726_f2_4_slot_1d
+    factors = [Writer(None, name, days[0], days[-1], slot=slot, analysis_mode="cross_sectional",
+                      stock_pool=["000001.XSHE", "000002.XSHE"]) for name in ("a", "b")]
+    with pytest.raises(ValueError, match="read-only"):
+        batch_verify_factor_causality(factors, use_cache=False)

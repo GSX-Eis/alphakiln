@@ -2486,7 +2486,7 @@ def test_nere3765_c1_equivalent_native_slots_reuse_and_isolation(
         slot_pit = build_cn_equity_bars(conn_a, frequency="1d", adjustment="dynamic_pit")
         slot_none = build_cn_equity_bars(conn_a, frequency="1d", adjustment="none")
         slot_other_conn = build_cn_equity_bars(conn_b, frequency="1d", adjustment="dynamic_pit")
-        cache: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+        cache: dict[tuple[Any, ...], tuple[Any, Any, Any]] = {}
         f_pit = SimpleNamespace(slot=slot_pit)
         f_none = SimpleNamespace(slot=slot_none)
         f_other = SimpleNamespace(slot=slot_other_conn)
@@ -2496,6 +2496,9 @@ def test_nere3765_c1_equivalent_native_slots_reuse_and_isolation(
         wmod._canonicalize_native_slot_source(f_other, t_ref, cache)
         assert f_none.slot.bar_feed is not f_pit.slot.bar_feed
         assert f_other.slot.bar_feed is not f_pit.slot.bar_feed
+        from dataclasses import replace
+        mismatch = replace(slot_pit, calendar=slot_other_conn.calendar)
+        assert wmod._native_slot_source_key(mismatch, t_ref) is None
 
 
 @pytest.mark.slow
@@ -2543,6 +2546,8 @@ def test_nere3765_default_gate_rejects_result_count_mismatch(
     kwargs = dict(batch_size=2, max_entries=3, seed=137)
 
     def verify(factors: Any, **received: Any) -> Any:
+        from backtest_and_analysis._local_mp_worker import _TASK_RUNTIME_ERRORS
+        assert received.pop("_isolate_errors") == _TASK_RUNTIME_ERRORS
         assert len(factors) == 2 and received == kwargs
         return SimpleNamespace(results=[SimpleNamespace(ok=True, causal_passed=True)] * count)
 
@@ -2591,3 +2596,135 @@ def test_nere3765_r2_jq_batch_keeps_distinct_index_tables(tmp_path: Path) -> Non
         factor_factory=factory, verify_batch_fn=verify,
     )
     assert observed == [[stock] for _, stock in pairs]
+
+
+def test_nere3765_5m_fresh_native_slots_share_calendar_and_lockstep(
+    tmp_path, monkeypatch, _native_cn_equity_bar_db,
+):
+    from backtest_and_analysis.evaluation import batch_causal_gate as gate
+    from slots.cn_equity_bars import CnEquityBarFeed, build_cn_equity_bars
+
+    db, days = _native_cn_equity_bar_db
+    reads, stats = [], {}
+    read, verify = CnEquityBarFeed.read_raw_signal_bars, gate.batch_verify_factor_causality
+
+    def counted(feed, *args, **kwargs):
+        reads.append(feed)
+        return read(feed, *args, **kwargs)
+
+    def checked(factors, **kwargs):
+        result = verify(factors, **kwargs)
+        stats.update(result.stats)
+        assert factors[1].slot.calendar is factors[0].slot.calendar is factors[1].slot.bar_feed.calendar
+        return result
+
+    monkeypatch.setattr(CnEquityBarFeed, "read_raw_signal_bars", counted)
+    monkeypatch.setattr(gate, "batch_verify_factor_causality", checked)
+
+    def build(task, conn):
+        return _SyntheticTwoStage5MinFactor(
+            None, task.factor_id, days[0], days[5], stock_pool=["000001.XSHE", "000002.XSHE"],
+            slot=build_cn_equity_bars(conn, frequency="5min"), data_frequency="5min", output_frequency="1d",
+            analysis_mode="cross_sectional", cache_dir=str(tmp_path / "c"), chunk_sessions=2, window_days=task.payload,
+        )
+
+    tasks = [FactorBatchTask(f"m{w}", "5min", "cn", w, data_revision="r1", adjustment_key="pit") for w in (2, 3)]
+    cfg = LocalMpBatchConfig(max_workers=1, causal_gate_kwargs=dict(seed=42, n_truncations=1, n_pit_samples=2, use_cache=False))
+    res = run_local_mp_batch(
+        tasks, store=MarketFactorValueStore(tmp_path / "s"), run_id="m5_cal",
+        factor_factory=build, config=cfg, duckdb_path=db, verify_batch_fn=None,
+    )
+    assert res.ok, res.errors
+    assert (stats["hits"], stats["baseline_hits"], stats["evictions"], len(reads)) == (3, 3, 0, 3)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_default_worker_accepts_local_pandas_write(tmp_path, _native_cn_equity_bar_db, mixed, monkeypatch):
+    from backtest_and_analysis.evaluation import causal_gate
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.contracts.factor_contract import FactorContract
+
+    db, days = _native_cn_equity_bar_db
+    stocks = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    pools = {days[0]: stocks, days[2]: stocks[::2], days[5]: stocks}
+
+    class Ratio(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+        FACTOR_CONTRACT = FactorContract(price_scale_invariant=True, required_fields=("open", "close"))
+
+        def calculate_factor(self, data):
+            if self.factor_name == "broken":
+                raise RuntimeError("factor failed")
+            if self.factor_name in ("same_cell", "future") and len(data):
+                col = data.columns.get_loc("close")
+                data.iloc[0, col] = data.iloc[0, col]
+            values = data.close / data.open - 1
+            if self.factor_name == "future":
+                values = values.groupby(data.instrument_id).shift(-1)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=values)
+
+    def build(task, conn):
+        return Ratio(
+            None, task.factor_id, days[0], days[-1], slot=build_cn_equity_bars(conn, frequency="1d"),
+            analysis_mode="cross_sectional", use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="raw",
+        )
+
+    names = ("future", "broken", "healthy") if mixed else ("healthy", "same_cell")
+    tasks = [FactorBatchTask(fid, "1d", "same_pool") for fid in names]
+    gkw = dict(seed=17, n_truncations=2, n_pit_samples=2, use_cache=False)
+    retries = []
+    verify = causal_gate.verify_factor_causality
+
+    def checked(factor, **kwargs):
+        assert causal_gate.get_active_batch_causal_gate_context() is None
+        assert kwargs == gkw
+        retries.append(factor.factor_name)
+        return verify(factor, **kwargs)
+
+    monkeypatch.setattr(causal_gate, "verify_factor_causality", checked)
+    cfg = LocalMpBatchConfig(max_workers=1, batch_size=4, worker_memory_limit_mb=1024, causal_gate_kwargs=gkw)
+    store = MarketFactorValueStore(tmp_path / "store")
+    result = run_local_mp_batch(tasks, store=store, run_id="run", factor_factory=build, config=cfg, duckdb_path=db)
+    assert result.ok is not mixed and result.publish_result is not None, result.errors
+    assert retries == ["future" if mixed else "same_cell"]
+    if mixed:
+        errors = {e["factor_id"]: e["error"] for e in result.errors}
+        assert set(errors) == {"future", "broken"} and errors["broken"] == "factor failed"
+        assert errors["future"].startswith("lookahead_"), errors
+        assert all(e["stage"] == "causal_gate" for e in result.errors)
+    assert set(store.read_factor_values()["factor_id"]) == ({"healthy"} if mixed else set(names))
+
+
+def test_default_worker_isolates_lockstep_errors(tmp_path, _native_cn_equity_bar_db):
+    from backtest_and_analysis.evaluation.batch_causal_gate import get_active_batch_causal_gate_context
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db, days = _native_cn_equity_bar_db
+    calls = set()
+
+    class TwoStage(_SyntheticTwoStage5MinFactor):
+        def reduce_intraday_session(self, bar_chunk):
+            ctx = get_active_batch_causal_gate_context()
+            calls.add((self.factor_name, ctx is not None))
+            if self.factor_name == "broken":
+                raise RuntimeError("chunk failed")
+            if self.factor_name == "writer" and ctx is not None:
+                frame = ctx.get_or_build_probe_frame("scratch", lambda: bar_chunk[["close"]])
+                frame.iloc[0, 0] = frame.iloc[0, 0]
+            return super().reduce_intraday_session(bar_chunk)
+
+    def build(task, conn):
+        return TwoStage(
+            None, task.factor_id, days[0], days[3], stock_pool=["000001.XSHE", "000002.XSHE"],
+            slot=build_cn_equity_bars(conn, frequency="5min"), data_frequency="5min", output_frequency="1d",
+            analysis_mode="cross_sectional", chunk_sessions=2,
+        )
+
+    tasks = [FactorBatchTask(fid, "5min", "cn") for fid in ("writer", "broken", "healthy")]
+    cfg = LocalMpBatchConfig(max_workers=1, batch_size=3, causal_gate_kwargs=dict(n_truncations=1, n_pit_samples=1, use_cache=False))
+    store = MarketFactorValueStore(tmp_path / "store")
+    result = run_local_mp_batch(tasks, store=store, run_id="m5_errors", factor_factory=build, config=cfg, duckdb_path=db)
+    assert [(e["factor_id"], e["stage"], e["error"]) for e in result.errors] == [("broken", "causal_gate", "chunk failed")]
+    assert set(store.read_factor_values()["factor_id"]) == {"healthy", "writer"}
+    assert ("writer", True) in calls and ("writer", False) in calls and ("healthy", True) in calls

@@ -107,7 +107,14 @@ def _freeze_buffer(buf: Any) -> None:
                 inner.setflags(write=False)
 
 
+def _copy_range_index(idx: pd.RangeIndex) -> pd.RangeIndex:
+    # RangeIndex.copy shares its lazy array cache, including the mutable shape.
+    return pd.RangeIndex(idx.start, idx.stop, idx.step, name=idx.name)
+
+
 def _freeze_index(idx: pd.Index) -> None:
+    if isinstance(idx, pd.RangeIndex):
+        return
     if isinstance(idx, pd.MultiIndex):
         for lvl in idx.levels:
             _freeze_index(lvl)
@@ -249,6 +256,9 @@ class _SafeFrozenFrame:
         verified_ro: Mapping[int, tuple[Any, bool]] | None = None,
     ) -> _SafeFrozenFrame:
         cols = tuple((col, *_freeze_column(frame.iloc[:, i], verified_ro=verified_ro)) for i, col in enumerate(frame.columns))
+        if isinstance(frame.index, pd.RangeIndex):
+            return cls(columns=cols, index=_copy_range_index(frame.index), index_has_mutable=False,
+                       attrs=_clone_slot_attrs(dict(frame.attrs)))
         idx = frame.index.copy()
         idx_vals = getattr(idx, "_values", None)
         idx_mut = isinstance(idx_vals, np.ndarray) and (idx_vals.dtype == object or idx_vals.dtype.hasobject) and _has_mutable_objects(idx_vals)
@@ -259,7 +269,9 @@ class _SafeFrozenFrame:
 
     def _build_shell(self, start: int | None = None, stop: int | None = None, *, attrs: Mapping[str, Any] | None = None) -> pd.DataFrame:
         idx = self.index[start:stop] if start is not None else self.index.copy(deep=False)
-        if self.index_has_mutable:
+        if isinstance(idx, pd.RangeIndex):
+            idx = _copy_range_index(idx)
+        elif self.index_has_mutable:
             idx = copy.deepcopy(idx)
         _freeze_index(idx)
         col_map: dict[str, Any] = {}
