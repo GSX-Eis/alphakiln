@@ -522,6 +522,62 @@ def test_integrity_ieee_cli(
     assert all(error in text and f"{table}.{column}" in error for error in result["errors"])
 
 
+@pytest.mark.parametrize(
+    "volume,money,expected",
+    [
+        pytest.param(100, 1000, 1, id="observed"),
+        pytest.param(100, 0, 1, id="volume-only"),
+        pytest.param(0, 1000, 1, id="money-only"),
+        pytest.param(0, 0, 0, id="placeholder"),
+    ],
+)
+def test_integrity_observed_bar_nan_with_paused_flag(volume, money, expected):
+    from data_pipeline.loaders.check_data_integrity import DataIntegrityChecker
+
+    checker = DataIntegrityChecker()
+    with duckdb.connect() as conn:
+        checker.conn = conn
+        conn.execute(f"""
+            CREATE TABLE price_data_daily AS SELECT 10.0 AS open,
+                'NaN'::DOUBLE AS close, 11.0 AS high, 9.0 AS low,
+                {volume}.0 AS volume, {money}.0 AS money, 1 AS paused;
+            CREATE TABLE factor_data AS SELECT 1.0 AS alpha;
+        """)
+        quality = checker.check_data_quality()
+        close = quality["price_data_daily"]["close"]
+        assert close["nan_count"] == 1
+        assert close["active_nan_count"] == expected
+        assert len(checker.errors) == expected
+        assert all("price_data_daily.close" in error for error in checker.errors)
+
+
+@pytest.mark.parametrize(
+    "value,key,label",
+    [("Inf", "pos_inf_count", "+Inf"), ("-Inf", "neg_inf_count", "-Inf")],
+    ids=["positive", "negative"],
+)
+def test_integrity_keeps_inf_counts_when_variance_overflows(value, key, label):
+    from data_pipeline.loaders.check_data_integrity import DataIntegrityChecker
+
+    checker = DataIntegrityChecker()
+    with duckdb.connect() as conn:
+        checker.conn = conn
+        conn.execute(f"""
+            CREATE TABLE factor_data(val_pe_ratio DOUBLE, other_factor DOUBLE, val_pb_ratio DOUBLE);
+            INSERT INTO factor_data VALUES
+                (1e200, 1, 2), (-1e200, '{value}'::DOUBLE, 3), (-1e200, 1, 4);
+        """)
+        rates = checker.check_null_rates()
+        assert rates["other_factor"][key] == 1
+        assert any("factor_data.other_factor" in error for error in checker.errors)
+        assert rates["val_pe_ratio"]["sample_variance"] is None
+        assert rates["val_pb_ratio"]["sample_variance"] == 1
+        report = checker.generate_report()
+        assert "factor_data.val_pe_ratio: sample_variance unavailable" in report
+        assert any("factor_data.other_factor:" in line and f"{label}=1" in line
+                   for line in report.splitlines())
+
+
 def test_integrity_finite_sample_variance():
     from data_pipeline.loaders.check_data_integrity import DataIntegrityChecker
 

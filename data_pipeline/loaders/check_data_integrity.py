@@ -14,6 +14,7 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 import sys
 from contextlib import redirect_stdout
@@ -282,6 +283,10 @@ class DataIntegrityChecker:
         """Count SQL missingness and IEEE values in DuckDB before any Pandas conversion."""
         types = {name: dtype for name, dtype, *_ in self._fetchall(f"DESCRIBE {table}")}
         factors = table == 'factor_data'
+        # A halt flag alone cannot mask a bar with recorded trades.
+        placeholder = "FALSE"
+        if {'paused', 'volume', 'money'} <= types.keys():
+            placeholder = "paused = 1 AND volume = 0 AND money = 0"
         expressions = {}
         for name, dtype in types.items():
             if name in self.METADATA_COLS or (not factors and name.lower() not in self.PRICE_FIELDS):
@@ -296,14 +301,7 @@ class DataIntegrityChecker:
                 ])
                 if not factors and 'paused' in types and name.lower() != 'factor':
                     fields.append(f"active_nan_count := count(*) FILTER "
-                                  f"(WHERE paused IS DISTINCT FROM 1 AND isnan({col}))")
-            if factors and name in self.KEY_FACTORS and (
-                dtype in ('FLOAT', 'DOUBLE', 'INTEGER', 'UINTEGER')
-                or dtype.endswith('INT') or dtype.startswith('DECIMAL(')
-            ):
-                finite = f"FILTER (WHERE isfinite({col}))"
-                fields.extend([f"mean := avg({col}) {finite}",
-                               f"sample_variance := var_samp({col}) {finite}"])
+                                  f"(WHERE ({placeholder}) IS NOT TRUE AND isnan({col}))")
             expressions[name] = f"struct_pack({', '.join(fields)})"
 
         if not expressions:
@@ -326,7 +324,28 @@ class DataIntegrityChecker:
                 invalid += stats.get('active_nan_count', stats['nan_count'])
             if invalid:
                 self.errors.append(f"❌ {table}.{name}: {invalid} invalid non-finite values")
+        if factors:
+            for name in self.KEY_FACTORS:
+                dtype = types.get(name, '')
+                if (dtype in ('FLOAT', 'DOUBLE', 'INTEGER', 'UINTEGER')
+                        or dtype.endswith('INT') or dtype.startswith('DECIMAL(')):
+                    self._factor_stats(name, counts[name])
         return counts
+
+    def _factor_stats(self, name: str, stats: Dict) -> None:
+        """Isolate numeric overflow from the counts and from other factors."""
+        col = _quote_ident(name)
+        try:
+            mean, variance = self._fetchone(f"""
+                SELECT avg({col}), var_samp({col}) FROM factor_data WHERE isfinite({col})
+            """)
+        except duckdb.OutOfRangeException:
+            mean, variance = None, None
+            self.errors.append(f"❌ factor_data.{name}: sample_variance unavailable (overflow)")
+        if mean is not None and not math.isfinite(mean):
+            mean = None
+            self.errors.append(f"❌ factor_data.{name}: mean unavailable (overflow)")
+        stats.update(mean=mean, sample_variance=variance)
 
     def check_null_rates(self) -> Dict:
         """Keep legitimate missing factor observations separate from IEEE values."""
@@ -399,7 +418,7 @@ class DataIntegrityChecker:
             for factor in self.KEY_FACTORS:
                 stats = rates.get(factor, {})
                 variance = stats.get('sample_variance')
-                if variance is not None and variance > 0:
+                if stats.get('mean') is not None and variance is not None and variance > 0:
                     col = _quote_ident(factor)
                     quality[f'{factor}_extreme_values'] = self.conn.execute(f"""
                         SELECT count(*) FROM factor_data
