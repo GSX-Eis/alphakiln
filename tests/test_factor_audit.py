@@ -2994,3 +2994,127 @@ def test_nere3557_cb3_cb4_catalog_and_self_join_exclude_duckdb_parity(
     assert rec["reason"].startswith(expected_prefix) if expected_prefix else rec["reason"] == ""
     assert rec["missing_tables"] == expected_tables
     assert rec["missing_fields"] == expected_fields
+
+
+# NERE-3834: compare the same declared data across managed and external sources.
+_NATIVE_SQL = "SELECT close FROM market_bars_1d"
+
+
+@pytest.mark.parametrize(("imports", "body"), [
+    pytest.param("import duckdb", """duckdb.sql("SELECT * FROM 'ext.parquet'")""", id="C1-file"),
+    pytest.param("from duckdb import sql", f"sql({_NATIVE_SQL!r})", id="C1-import"),
+    pytest.param("import duckdb as db", f"db.sql({_NATIVE_SQL!r})", id="C1-shadow"),
+    pytest.param("import duckdb as ddb", f"con = ddb.connect('ext.db'); con.execute({_NATIVE_SQL!r})", id="C2-alias"),
+    pytest.param("from duckdb import connect", f"with connect('ext.db') as con: con.sql({_NATIVE_SQL!r})", id="C2-with"),
+    *[pytest.param("import duckdb", f"duckdb.{api}('example')", id=f"C3-{api}")
+      for api in ("read_parquet", "read_csv", "read_json", "from_parquet", "query")],
+    *[pytest.param("import pandas as pd", f"pd.read_{fmt}('example')", id=f"C4-{fmt}")
+      for fmt in ("parquet", "csv", "pickle", "json", "feather", "excel", "hdf", "table")],
+    pytest.param("", "pd.read_csv('a.csv')", id="C4-implicit"),
+    pytest.param("from pandas import read_csv as read", "read('a.csv')", id="C4-import"),
+    pytest.param("import pandas", f"pandas.read_sql({_NATIVE_SQL!r}, 'sqlite:///ext.db')", id="C4-sql"),
+    pytest.param("import pyarrow.parquet", "pyarrow.parquet.read_table('ext.parquet')", id="C5-parquet"),
+    pytest.param("import pyarrow.dataset as ds", "ds.dataset('example')", id="C5-dataset"),
+    pytest.param("from pyarrow import csv", "csv.read_csv('a.csv')", id="C5-csv"),
+    pytest.param("import polars as pl", "pl.read_parquet('ext.parquet')", id="C5-polars"),
+    pytest.param("import polars", "polars.scan_csv('a.csv')", id="C5-scan"),
+    pytest.param("import sqlite3", "sqlite3.connect('ext.db')", id="C6-sqlite"),
+    pytest.param("from sqlalchemy import create_engine", "create_engine(url)", id="C6-engine"),
+    *[pytest.param("import numpy as np", f"np.{api}('example')", id=f"C6-{api}")
+      for api in ("load", "loadtxt", "genfromtxt")],
+    pytest.param("", "open('a.csv')", id="C6-open"),
+    *[pytest.param("from pathlib import Path", f"Path('a.csv').{api}()", id=f"C6-{api}-path")
+      for api in ("read_text", "read_bytes", "open")],
+    pytest.param("import pathlib as p", "file = p.Path('a.csv'); file.read_text()", id="C6-assigned"),
+])
+def test_external_data_source(tmp_path: Path, imports: str, body: str) -> None:
+    path = tmp_path / "factor.py"
+    path.write_text(f"{imports}\nclass F(FactorBase):\n    def load(self):\n        {body}\n", encoding="utf-8")
+    rec, _ = scan_file(path)
+    assert rec and rec["verdict"] == "blocked", rec
+    assert "external_data_source" in rec["reason"], rec
+    assert any(e["line"] == 4 and "external_data_source" in e["detail"] for e in rec["evidence"])
+
+
+@pytest.mark.parametrize("body", [
+    f"unknown_conn.execute({_NATIVE_SQL!r})",
+    f"conn = factory(); conn.sql({_NATIVE_SQL!r})",
+    f"self.conn = factory(); self.conn.execute({_NATIVE_SQL!r})",
+    f"pd.read_sql_query(sql={_NATIVE_SQL!r}, con=unknown_conn)",
+    "importlib.import_module('pandas').read_csv('a.csv')",
+    "lib = __import__('numpy'); lib.load('values.npy')",
+])
+def test_unknown_data_source_requires_review(tmp_path: Path, body: str) -> None:
+    path = tmp_path / "factor.py"
+    path.write_text(
+        f"import importlib, pandas as pd\nclass F(FactorBase):\n    def load(self): {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(path)
+    assert rec and rec["verdict"] == "blocked"
+    assert rec["reason"].startswith("[dynamic_unresolved]") and "data source" in rec["reason"]
+
+
+@pytest.mark.parametrize("body", [
+    pytest.param("return self.slot.read_aux_features(data, ['equity_valuation_1d.market_cap'])", id="P1-aux"),
+    pytest.param("return data['close']", id="P1-bar"),
+    pytest.param(f"return self.db_connection.execute({_NATIVE_SQL!r})", id="P2-attr"),
+    pytest.param(f"return conn.sql({_NATIVE_SQL!r})", id="P2-param"),
+    pytest.param(f"return self.conn.query({_NATIVE_SQL!r})", id="P2-query"),
+    pytest.param(f"return pd.read_sql({_NATIVE_SQL!r}, con=self.conn)", id="P2-pandas"),
+    pytest.param("return pd.DataFrame({'x': [np.mean([1, 2])]})", id="P3-memory"),
+    pytest.param("return io.StringIO('abc')", id="P3-io"),
+    pytest.param("helper.read_csv(); box.open()", id="P3-custom"),
+])
+def test_managed_data_source(tmp_path: Path, body: str) -> None:
+    path = tmp_path / "factor.py"
+    path.write_text(
+        "import io, numpy as np, pandas as pd\nclass F(FactorBase):\n"
+        f"    def calculate_factor(self, data, conn): {body}\n", encoding="utf-8",
+    )
+    rec, _ = scan_file(path)
+    assert rec and (rec["verdict"], rec["reason"], rec["evidence"]) == ("native", "", [])
+
+
+def test_module_data_source(tmp_path: Path) -> None:
+    path = tmp_path / "factor.py"
+    path.write_text(
+        "import duckdb as db\nrows = db.query('SELECT close FROM market_bars_1d')\n"
+        "class F(FactorBase):\n    def load(self): return rows\n", encoding="utf-8",
+    )
+    rec, _ = scan_file(path)
+    assert rec and rec["verdict"] == "blocked" and "external_data_source" in rec["reason"]
+    assert rec["evidence"][0]["line"] == 2
+
+
+def test_data_source_capability_parity(tmp_path: Path) -> None:
+    """I5: only the injected connection inherits the manifest's table mappings."""
+    cap = load_capability()
+    path = tmp_path / "factor.py"
+    for table, fields in cap.tables.items():
+        sql = f'SELECT "{min(fields)}" FROM {table}'
+        for receiver, expected in (("self.conn", "native"), ("duckdb", "blocked")):
+            path.write_text(
+                "import duckdb\nclass F(FactorBase):\n"
+                f"    def load(self): return {receiver}.sql({sql!r})\n", encoding="utf-8",
+            )
+            rec, _ = scan_file(path, cap)
+            assert rec and rec["verdict"] == expected, (table, receiver, rec)
+            assert rec["capability_hash"] == cap.capability_hash
+
+
+def test_data_source_connection_names_are_manifest_bound(tmp_path: Path) -> None:
+    raw = yaml.safe_load((ROOT / "tools/factor_audit/native_capability.yaml").read_text(encoding="utf-8"))
+    raw["managed_connections"] = ["injected"]
+    manifest = tmp_path / "cap.yaml"
+    manifest.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    cap = load_capability(manifest)
+    assert cap.capability_hash != load_capability().capability_hash
+    path = tmp_path / "factor.py"
+    for receiver, verdict in (("self.injected", "native"), ("self.conn", "blocked")):
+        path.write_text(
+            f"class F(FactorBase):\n    def load(self): return {receiver}.execute({_NATIVE_SQL!r})\n",
+            encoding="utf-8",
+        )
+        rec, _ = scan_file(path, cap)
+        assert rec and rec["verdict"] == verdict, rec

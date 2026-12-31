@@ -57,6 +57,7 @@ class CapabilityManifest:
     aux_datasets: frozenset[str]
     tables: Mapping[str, frozenset[str]]
     capability_hash: str
+    managed_connections: frozenset[str] = frozenset()
 
     def has_table(self, table: str) -> bool:
         return qualify_table_name(table) in self.tables
@@ -91,6 +92,7 @@ def load_capability(path: str | Path | None = None) -> CapabilityManifest:
         "supported_output_frequencies": sorted({normalize_frequency(f) for f in _str_list(raw.get("supported_output_frequencies"), "supported_output_frequencies")}),
         "bar_columns": _str_list(raw.get("bar_columns"), "bar_columns"), "pool_fields": _str_list(raw.get("pool_fields"), "pool_fields"),
         "aux_datasets": _str_list(raw.get("aux_datasets", []), "aux_datasets"),
+        "managed_connections": _str_list(raw.get("managed_connections", []), "managed_connections"),
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
     return CapabilityManifest(
@@ -98,4 +100,5 @@ def load_capability(path: str | Path | None = None) -> CapabilityManifest:
         supported_data_frequencies=frozenset(payload["supported_data_frequencies"]), supported_output_frequencies=frozenset(payload["supported_output_frequencies"]),
         bar_columns=frozenset(payload["bar_columns"]), pool_fields=frozenset(payload["pool_fields"]), aux_datasets=frozenset(payload["aux_datasets"]),
         tables=MappingProxyType({k: frozenset(v) for k, v in canonical_tables.items()}), capability_hash=digest,
+        managed_connections=frozenset(payload["managed_connections"]),
     )
