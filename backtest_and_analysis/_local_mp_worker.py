@@ -4,7 +4,7 @@ from __future__ import annotations
 import ctypes, math, os, pickle, shutil, sys, threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from numbers import Real
 from pathlib import Path
 from typing import Any
@@ -212,18 +212,99 @@ def _picklable_calendar(cal: Any) -> Any | None:
     except (pickle.PicklingError, TypeError, AttributeError): return None
 
 
+def _freeze_slot_key_val(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+        return value
+    if isinstance(value, Mapping):
+        return tuple((str(k), _freeze_slot_key_val(v)) for k, v in sorted(value.items(), key=lambda kv: str(kv[0])))
+    if isinstance(value, (tuple, list)):
+        return tuple(_freeze_slot_key_val(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_slot_key_val(v) for v in value)
+    raise TypeError(f"Unsupported slot equivalence key value: {type(value).__name__}")
+
+
+def _native_slot_source_key(slot: Any, task: FactorBatchTask) -> tuple[Any, ...] | None:
+    """Build a fail-closed equivalence key for verified native DuckDB MarketSlots within one worker."""
+    from utils.slots.contracts import MarketSlot
+
+    if type(slot) is not MarketSlot:
+        return None
+    feed, univ = slot.bar_feed, slot.universe
+    feed_cls = (type(feed).__module__, type(feed).__qualname__)
+    univ_cls = (type(univ).__module__, type(univ).__qualname__)
+    if feed_cls == ("slots.cn_equity_bars.feed", "CnEquityBarFeed") and univ_cls == ("slots.cn_equity_bars.universe", "CnEquityUniverse"):
+        if not (set(feed.__dict__) <= {"connection", "calendar", "adjustment", "frequency"}):
+            return None
+        if not (set(univ.__dict__) <= {"connection", "calendar", "universes", "_policy_path", "_spec_cache"}):
+            return None
+        feed_extra: tuple[Any, ...] = (feed.adjustment, getattr(feed.frequency, "canonical", None))
+        univ_extra: tuple[Any, ...] = (str(Path(univ._policy_path).resolve()),)
+    elif feed_cls == ("slots.jq_ashare_local.feed", "AShareBarFeed") and univ_cls == ("utils.jq_ashare_local.universe", "AShareUniverse"):
+        if not (set(feed.__dict__) <= {"connection", "calendar"}):
+            return None
+        if not (set(univ.__dict__) <= {"connection", "calendar", "universes", "manager"}):
+            return None
+        feed_extra, univ_extra = (), ()
+    else:
+        return None
+
+    conn = getattr(feed, "connection", None)
+    if conn is None or getattr(univ, "connection", None) is not conn:
+        return None
+    f_cal_hash = getattr(getattr(feed, "calendar", None), "calendar_hash", None)
+    u_cal_hash = getattr(getattr(univ, "calendar", None), "calendar_hash", None)
+    if not isinstance(f_cal_hash, str) or not f_cal_hash or not isinstance(u_cal_hash, str) or not u_cal_hash:
+        return None
+    try:
+        univ_defs = tuple(sorted(univ.universes.items()))
+        hash(univ_defs)
+        fp_key = _freeze_slot_key_val(slot.slot_data_fingerprint)
+        profile = slot.market_db_profile
+        prof_key = (profile.db_id, profile.profile_hash, profile.market_domain) if profile is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return (
+        feed_cls, univ_cls, id(conn), slot.slot_id, slot.slot_config_hash, slot.adjustment_policy,
+        fp_key, prof_key, f_cal_hash, u_cal_hash, feed_extra, univ_extra, univ_defs,
+        task.data_revision or "", task.adjustment_key or "",
+    )
+
+
+def _canonicalize_native_slot_source(
+    fac: Any, task: FactorBatchTask, cache: dict[tuple[Any, ...], tuple[Any, Any]],
+) -> None:
+    """Reuse verified-equivalent native bar_feed/universe within a worker so batch gates share raw loads."""
+    fdict = getattr(fac, "__dict__", None)
+    if not isinstance(fdict, dict) or "slot" not in fdict or getattr(fac, "_uses_legacy_panel_adapter", False):
+        return
+    slot = fdict["slot"]
+    key = _native_slot_source_key(slot, task)
+    if key is None:
+        return
+    cached = cache.get(key)
+    if cached is None:
+        cache[key] = (slot.bar_feed, slot.universe)
+        return
+    canon_feed, canon_univ = cached
+    if slot.bar_feed is not canon_feed or slot.universe is not canon_univ:
+        fdict["slot"] = replace(slot, bar_feed=canon_feed, universe=canon_univ)
+
+
 def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
     mem_mb: int = job["worker_memory_limit_mb"]; _apply_worker_env(mem_mb)
     worker_env = {k: os.environ.get(k) for k in REQUIRED_THREAD_ENV_VARS}
     live_store = MarketFactorValueStore(job["store_root"])
     db_conn = open_worker_readonly_duckdb(job["duckdb_path"], memory_limit_mb=mem_mb) if job["duckdb_path"] else None
     factors, built, staged, failed, cals = [], [], {}, [], {}
+    canonical_native_sources: dict[tuple[Any, ...], tuple[Any, Any]] = {}
     try:
         with _worker_thread_limits(), _worker_memory_limit(mem_mb) as check_memory_budget:
             for task_order, task in job["shard_items"]:
                 fac = None
                 try:
                     fac = job["factor_factory"](task, db_conn)
+                    _canonicalize_native_slot_source(fac, task, canonical_native_sources)
                     check_memory_budget()
                     factors.append(fac)
                     built.append((task_order, task, fac))

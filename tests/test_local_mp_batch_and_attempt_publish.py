@@ -2436,3 +2436,123 @@ def test_nere3765_c7_kwargs_passthrough_and_i4_i7_1w_vs_2w_parity(
         np.testing.assert_allclose(v_got[finite], v_ref[finite], rtol=1e-7, atol=1e-9)
     else:
         _assert_bitwise_fp64_parity(got_df, ref_df, keys)
+
+
+def test_nere3765_c1_equivalent_native_slots_reuse_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+) -> None:
+    """NERE-3765 R1 P1-1: fresh equivalent native slots on same connection reuse bar_feed/universe (1 read); distinct sources stay isolated."""
+    from backtest_and_analysis import _local_mp_worker as wmod
+    from backtest_and_analysis.evaluation import batch_causal_gate as gate
+    from slots.cn_equity_bars import CnEquityBarFeed, build_cn_equity_bars
+
+    db, days = _native_cn_equity_bar_db
+    reads: list[Any] = []
+    read, verify = CnEquityBarFeed.read_raw_signal_bars, gate.batch_verify_factor_causality
+
+    def counted(feed: Any, *args: Any, **kwargs: Any) -> Any:
+        reads.append(feed)
+        return read(feed, *args, **kwargs)
+
+    def checked(factors: Any, **kwargs: Any) -> Any:
+        result = verify(factors, **kwargs)
+        assert len(reads) == 1
+        assert result.batches == 1 and result.stats["hits"] >= 1
+        return result
+
+    monkeypatch.setattr(CnEquityBarFeed, "read_raw_signal_bars", counted)
+    monkeypatch.setattr(gate, "batch_verify_factor_causality", checked)
+    payload = dict(
+        start_date=days[0], end_date=days[4], stocks=["000001.XSHE", "000002.XSHE"],
+        cache_dir=str(tmp_path / "cache"), parent_pid=os.getpid(),
+    )
+    tasks = [
+        FactorBatchTask(fid, "1d", "cn", payload, data_revision="r1", adjustment_key="pit")
+        for fid in ("a0", "a1")
+    ]
+    config = LocalMpBatchConfig(
+        max_workers=1,
+        causal_gate_kwargs=dict(n_truncations=1, n_pit_samples=1, seed=42, use_cache=False),
+    )
+    assert run_local_mp_batch(
+        tasks, run_id="c1_native", duckdb_path=db, config=config,
+        store=MarketFactorValueStore(tmp_path / "store"), factor_factory=_bar_1d_dynamic_pit_factory,
+    ).ok
+
+    # Cross-source isolation: different adjustment or different DuckDB connection must never coalesce.
+    with open_worker_readonly_duckdb(db, memory_limit_mb=256) as conn_a, open_worker_readonly_duckdb(db, memory_limit_mb=256) as conn_b:
+        slot_pit = build_cn_equity_bars(conn_a, frequency="1d", adjustment="dynamic_pit")
+        slot_none = build_cn_equity_bars(conn_a, frequency="1d", adjustment="none")
+        slot_other_conn = build_cn_equity_bars(conn_b, frequency="1d", adjustment="dynamic_pit")
+        cache: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+        f_pit = SimpleNamespace(slot=slot_pit)
+        f_none = SimpleNamespace(slot=slot_none)
+        f_other = SimpleNamespace(slot=slot_other_conn)
+        t_ref = FactorBatchTask("iso_ref", "1d", "cn", data_revision="r1", adjustment_key="pit")
+        wmod._canonicalize_native_slot_source(f_pit, t_ref, cache)
+        wmod._canonicalize_native_slot_source(f_none, t_ref, cache)
+        wmod._canonicalize_native_slot_source(f_other, t_ref, cache)
+        assert f_none.slot.bar_feed is not f_pit.slot.bar_feed
+        assert f_other.slot.bar_feed is not f_pit.slot.bar_feed
+
+
+@pytest.mark.slow
+def test_nere3765_c7_default_gate_spawn(
+    tmp_path: Path,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+    _f1_1_reference_values: tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], pd.DataFrame],
+) -> None:
+    """NERE-3765 R1 P1-2: real 2w spawn with verify_batch_fn=None and explicit causal_gate_kwargs matches reference FP64 bits."""
+    db, _ = _native_cn_equity_bar_db
+    days, stocks, pools, specs, ref = _f1_1_reference_values
+    payload = dict(
+        start_date=days[0], end_date=days[-1], stocks=stocks,
+        stock_pools_by_period=pools, cache_dir=str(tmp_path / "cache"), parent_pid=os.getpid(),
+    )
+    tasks = [
+        FactorBatchTask(fid, "1d", "cn", dict(payload, window=w, weight=wt), data_revision="r1", adjustment_key="pit")
+        for fid, w, wt in specs
+    ]
+    store = MarketFactorValueStore(tmp_path / "store")
+    config = LocalMpBatchConfig(
+        max_workers=2, worker_memory_limit_mb=256,
+        causal_gate_kwargs=dict(batch_size=2, max_entries=2, seed=42, n_truncations=1, n_pit_samples=1, use_cache=False),
+    )
+    result = run_local_mp_batch(
+        tasks, run_id="c7_spawn", store=store, config=config, duckdb_path=db,
+        factor_factory=_bar_1d_dynamic_pit_factory, verify_batch_fn=None,
+    )
+    assert result.ok, result.errors
+    assert len(result.worker_reports) == 2
+    assert all(report.worker_pid != os.getpid() for report in result.worker_reports)
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+    _assert_bitwise_fp64_parity(store.read_factor_values().sort_values(keys).reset_index(drop=True), ref, keys)
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_nere3765_default_gate_rejects_result_count_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+) -> None:
+    """NERE-3765 R1 P1-3: default batch gate enforces explicit kwargs precedence and rejects mismatched result counts."""
+    from backtest_and_analysis.evaluation import batch_causal_gate as gate
+
+    kwargs = dict(batch_size=2, max_entries=3, seed=137)
+
+    def verify(factors: Any, **received: Any) -> Any:
+        assert len(factors) == 2 and received == kwargs
+        return SimpleNamespace(results=[SimpleNamespace(ok=True, causal_passed=True)] * count)
+
+    monkeypatch.setattr(gate, "batch_verify_factor_causality", verify)
+    result = run_local_mp_batch(
+        [FactorBatchTask(fid, "1d", "cn") for fid in ("a0", "a1")],
+        run_id="bad_count", store=MarketFactorValueStore(tmp_path / "store"),
+        factor_factory=lambda task, conn: object(),
+        config=LocalMpBatchConfig(max_workers=1, batch_size=10, causal_gate_kwargs=kwargs),
+    )
+    assert result.publish_result is None
+    assert {e["factor_id"] for e in result.errors} == {"a0", "a1"}
+    assert all(f"returned {count} results for 2 factors" in e["error"] for e in result.errors)
