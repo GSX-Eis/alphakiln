@@ -2719,3 +2719,31 @@ def test_nere3755_cb8_dividend_i1_scans_full_target_table_outside_overlap_window
         assert expect_reason in report.reasons
         assert report.special_metrics[f"{stage}_future_leaks"] == 1
 
+
+def test_numeric_quality_by_source_before_join() -> None:
+    spec = rec.ReconcileSpec(
+        "main.t", "main.l", "2025-01-03", "2025-01-06", ("k", "trade_date"),
+        value_columns=(("amount", "cash"),), strict_null_parity=True,
+    )
+    with duckdb.connect() as target, duckdb.connect() as legacy:
+        for conn, table, col, values in (
+            (target, "t", "amount", "NULL, 'NaN', 'inf', '-inf', NULL, 'inf'"),
+            (legacy, "l", "cash", "'NaN', NULL, 'inf', '-inf', 'NaN'"),
+        ):
+            conn.execute(f"""
+                CREATE TABLE {table} AS SELECT ord AS k, DATE '2025-01-03' AS trade_date, x::DOUBLE AS {col}
+                FROM unnest([{values}]) WITH ORDINALITY AS u(x, ord)
+            """)
+        before = rec.reconcile_table(target, legacy, spec)
+        target.execute("INSERT INTO t VALUES (7, '2025-01-07', '-inf')")
+        legacy.execute("INSERT INTO l VALUES (7, '2025-01-07', 1e30)")
+        report = rec.reconcile_table(target, legacy, spec)
+        assert report == before
+    assert report.passed and report.matched_keys == 5
+    assert report.value_metrics["amount"]["compared"] == 2
+    assert report.value_metrics["amount"]["within_tol_ratio"] == 1.0
+    assert report.value_metrics["amount"]["max_abs_diff"] == 0.0
+    assert report.to_dict()["special_metrics"]["numeric_quality"] == {
+        "target": {"amount": {"sql_null": 2, "nan": 1, "pos_inf": 2, "neg_inf": 1}},
+        "legacy": {"cash": {"sql_null": 1, "nan": 2, "pos_inf": 1, "neg_inf": 1}},
+    }

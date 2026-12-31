@@ -788,3 +788,94 @@ def test_nere3755_cb7_calendar_upgrade_validates_start_on_chunk_replay(
         # Valid start boundary still skips with zero writes on replay.
         ok_rep = upgrade_trading_calendar(conn, chunk, expected_start_date=start)
         assert (ok_rep.inserted_rows, ok_rep.skipped_chunks, ok_rep.total_rows) == (0, 1, 2)
+
+
+def _sql_chunk(conn: duckdb.DuckDBPyConnection, path: Path, query: str) -> ChunkInput:
+    # Preserve IEEE NaN and infinite clocks without a pandas round trip.
+    conn.sql(query).write_parquet(str(path))
+    return ChunkInput(path.stem, path, compute_file_sha256(path))
+
+
+@pytest.mark.parametrize(
+    ("column", "bad"),
+    [
+        ("amount", "'NaN'::DOUBLE"),
+        ("amount", "'inf'::DOUBLE"),
+        ("amount", "'-inf'::DOUBLE"),
+        ("pub_time", "'-infinity'::TIMESTAMPTZ"),
+        ("trade_date", "'infinity'::DATE"),
+        ("end_date", "'-infinity'::DATE"),
+    ],
+)
+def test_nonfinite_batch_preserves_prefix(tmp_path: Path, column: str, bad: str) -> None:
+    spec = DatasetTableSpec(
+        "events", "alt", "events",
+        (("trade_date", "DATE"), ("pub_time", "TIMESTAMPTZ"), ("amount", "DOUBLE"), ("end_date", "DATE")),
+        ("trade_date",), ("trade_date",), pit_clock_column="pub_time",
+    )
+    with duckdb.connect() as conn:
+        def event(day: str) -> str:
+            return (f"SELECT DATE '{day}' AS trade_date, TIMESTAMPTZ '{day} 09:00:00+08' AS pub_time, "
+                    "NULL::DOUBLE AS amount, NULL::DATE AS end_date")
+
+        first = _sql_chunk(conn, tmp_path / "first.parquet", event("2025-01-03"))
+        load_chunks(conn, spec, [first])
+        monday = _sql_chunk(conn, tmp_path / "monday.parquet", event("2025-01-06"))
+        tail = _sql_chunk(conn, tmp_path / "tail.parquet",
+                          f"SELECT * REPLACE ({bad} AS {column}) FROM ({event('2025-01-07')})")
+        with pytest.raises(ValueError, match=column):
+            load_chunks(conn, spec, [monday, tail])
+        assert conn.execute("SELECT trade_date, amount, end_date FROM alt.events").fetchall() == [
+            (date(2025, 1, 3), None, None)
+        ]
+        assert conn.execute("SELECT chunk_id FROM meta.imported_chunks").fetchall() == [("first",)]
+        assert conn.execute("SELECT row_count, chunk_count FROM meta.dataset_meta").fetchone() == (1, 1)
+        assert load_chunks(conn, spec, [first, monday]).skipped_chunks == 1
+        assert conn.execute("SELECT trade_date FROM alt.events ORDER BY 1").fetchall() == [
+            (date(2025, 1, 3),), (date(2025, 1, 6),)
+        ]
+
+
+@pytest.mark.parametrize("column", ["trade_date", "prev_trade_date", "next_trade_date"])
+def test_calendar_rejects_infinite_dates(tmp_path: Path, column: str) -> None:
+    with duckdb.connect() as conn:
+        token = "-infinity" if column == "prev_trade_date" else "infinity"
+        chunk = _sql_chunk(conn, tmp_path / "calendar.parquet", f"""
+            SELECT * REPLACE (DATE '{token}' AS {column}) FROM (
+                SELECT 'XSHG' AS calendar_id, DATE '2025-01-03' AS trade_date, true AS is_open,
+                       NULL::DATE AS prev_trade_date, NULL::DATE AS next_trade_date, 'fixture' AS source
+            )
+        """)
+        with pytest.raises(ValueError, match=column):
+            load_chunks(conn, "ref_trading_calendar", [chunk])
+        assert not conn.execute("SHOW TABLES").fetchall()
+
+
+def test_calendar_rejects_infinite_existing_neighbor(tmp_path: Path) -> None:
+    with duckdb.connect() as conn:
+        conn.execute("""
+            CREATE TABLE ref_trading_calendar AS
+            SELECT 'XSHG' AS calendar_id, DATE '2025-01-03' AS trade_date, true AS is_open,
+                   DATE '-infinity' AS prev_trade_date, NULL::DATE AS next_trade_date, 'fixture' AS source
+        """)
+        day = date(2025, 1, 4)
+        extension = _write_chunk(tmp_path / "sat.parquet", _calendar_df(day, day, {day}), chunk_id="sat")
+        with pytest.raises(ValueError, match="non-finite"):
+            load_chunks(conn, "ref_trading_calendar", [extension])
+        assert conn.execute("SELECT isinf(prev_trade_date) FROM ref_trading_calendar").fetchall() == [(True,)]
+
+
+def test_factor_nan_is_sql_null_but_infinity_is_invalid(tmp_path: Path) -> None:
+    spec = get_table_spec("alt.equity_jq_factor_data_1d")
+    values = [c for c, dtype in spec.columns if dtype == "DOUBLE"]
+    with duckdb.connect() as conn:
+        def factors(name: str, token: str) -> ChunkInput:
+            cols = ", ".join(f"""'{token}'::DOUBLE AS "{c}" """ for c in values)
+            return _sql_chunk(conn, tmp_path / f"{name}.parquet",
+                              f"SELECT '{name}' AS instrument_id, DATE '2025-01-03' AS trade_date, "
+                              f"{cols}, 'fixture' AS source, '1' AS data_version")
+
+        load_chunks(conn, spec, [factors("missing", "NaN")])
+        assert conn.execute(f'SELECT "{values[0]}", "{values[-1]}" FROM {spec.sql_table}').fetchone() == (None, None)
+        with pytest.raises(ValueError, match="non-finite"):
+            load_chunks(conn, spec, [factors("bad", "inf")])
