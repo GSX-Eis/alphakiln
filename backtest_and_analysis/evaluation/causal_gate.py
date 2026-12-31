@@ -16,6 +16,7 @@ from backtest_and_analysis.evaluation.batch_causal_gate import (
     BatchCausalGateResult,
     BatchSharedCausalGateContext,
     _rebind_identical_ro_columns,
+    _timestamp_seq_digest,
     batch_verify_factor_causality,
     get_active_batch_causal_gate_context,
 )
@@ -548,7 +549,7 @@ def _gate_find_split_interior_dates(
 ) -> list[pd.Timestamp]:
     gate_ctx = get_active_batch_causal_gate_context()
     if gate_ctx is not None and bar_cache_key is not None and interior:
-        key = ("split_interior_v1", bar_cache_key, pit_factor_col, bool(use_slot_clock), tuple(interior))
+        key = ("split_interior_v1", bar_cache_key, pit_factor_col, bool(use_slot_clock), _timestamp_seq_digest(interior))
         return list(gate_ctx.get_or_build_meta(
             key, lambda: tuple(_find_split_interior_dates(raw, row_times, interior, pit_factor_col)),
         ))
@@ -560,7 +561,7 @@ def _gate_find_boundary_cutoffs(
 ) -> list[pd.Timestamp]:
     gate_ctx = get_active_batch_causal_gate_context()
     if gate_ctx is not None and bar_cache_key is not None and interior:
-        key = ("boundary_cutoffs_v1", bar_cache_key, tuple(interior))
+        key = ("boundary_cutoffs_v1", bar_cache_key, _timestamp_seq_digest(interior))
         return list(gate_ctx.get_or_build_meta(
             key, lambda: tuple(_find_boundary_cutoffs(grid, clock, interior)),
         ))
@@ -580,7 +581,7 @@ def _gate_find_dynamic_pool_boundary_cutoffs(
         and interior
         and len(cutoffs) >= 2
     ):
-        key = ("dyn_pool_boundary_v1", bar_cache_key, pool_sig, bool(use_slot_clock), tuple(cutoffs), tuple(interior))
+        key = ("dyn_pool_boundary_v1", bar_cache_key, pool_sig, bool(use_slot_clock), _timestamp_seq_digest(cutoffs), _timestamp_seq_digest(interior))
         return list(gate_ctx.get_or_build_meta(
             key, lambda: tuple(_find_dynamic_pool_boundary_cutoffs(factor, frame, times, cutoffs, interior)),
         ))

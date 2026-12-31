@@ -3568,8 +3568,10 @@ class _Nere3768TwoStage5mFactor(FactorBase):
 @pytest.fixture(scope="module")
 def _nere3768_m1_solo_refs(_nere3726_f2_4_slot_1d, _nere3768_slot_5m):
     """Module-scoped solo references & call counts for M1 so parametrized calls stay < 2s."""
+    from collections import defaultdict
     from backtest_and_analysis.evaluation import causal_gate as cg
     from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.slots.causal_scope import _ACTIVE_CAUSAL_PROBE_IDS as active_probe_ids
 
     gate_kw = dict(seed=42, n_truncations=1, n_pit_samples=1, use_cache=False)
     slot, days = _nere3726_f2_4_slot_1d
@@ -3610,24 +3612,34 @@ def _nere3768_m1_solo_refs(_nere3726_f2_4_slot_1d, _nere3768_slot_5m):
     )
     make_5m = lambda: [_Nere3768TwoStage5mFactor(None, f"m{w}", days5[0], days5[-1], window_days=w, **common5) for w in (2, 3)]
 
-    orig_pool, orig_split = FactorBase.get_stock_pool_for_date, cg._find_split_interior_dates
-    out: dict[str, tuple[Any, list[Any], int, int]] = {}
+    orig_pool, orig_split, orig_cmp = FactorBase.get_stock_pool_for_date, cg._find_split_interior_dates, cg._compare_value_arrays
+    out: dict[str, tuple[Any, list[Any], int, int, dict[str, list[Any]]]] = {}
     for key, factory in (("1d", make_1d), ("5min_lockstep", make_5m)):
         cnt = {"pool": 0, "split": 0}
+        seen_nan: dict[str, list[Any]] = defaultdict(list)
+        factors = factory()
+        id_to_name = {id(f): f.factor_name for f in factors}
         def _sp(self_f, d: str, _c=cnt):
             _c["pool"] += 1
             return orig_pool(self_f, d)
         def _ss(*a, _c=cnt, **kw):
             _c["split"] += 1
             return orig_split(*a, **kw)
+        def _sc(expected, actual, _s=seen_nan, _m=id_to_name, **opts):
+            for fid in active_probe_ids.get() & _m.keys():
+                _s[_m[fid]].append(tuple((a.shape, np.isnan(a).tobytes()) for a in (expected, actual)))
+            return orig_cmp(expected, actual, **opts)
         FactorBase.get_stock_pool_for_date = _sp  # type: ignore[assignment]
         cg._find_split_interior_dates = _ss  # type: ignore[assignment]
+        cg._compare_value_arrays = _sc  # type: ignore[assignment]
         try:
-            solo = [verify_factor_causality(f, **gate_kw) for f in factory()]
+            solo = [verify_factor_causality(f, **gate_kw) for f in factors]
         finally:
             FactorBase.get_stock_pool_for_date = orig_pool  # type: ignore[assignment]
             cg._find_split_interior_dates = orig_split  # type: ignore[assignment]
-        out[key] = (factory, solo, cnt["pool"], cnt["split"])
+            cg._compare_value_arrays = orig_cmp  # type: ignore[assignment]
+        assert set(seen_nan) == set(id_to_name.values())
+        out[key] = (factory, solo, cnt["pool"], cnt["split"], {k: sorted(v) for k, v in seen_nan.items()})
     return out, gate_kw
 
 
@@ -3637,16 +3649,22 @@ def test_nere3768_m1_shared_2a_meta_parity_and_hit_reduction(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    """NERE-3768 M1 (I1/I2/I4/I7): 1d & 5min lockstep exact parity with meta_hits > 0 and call count reduction."""
+    """NERE-3768 M1 (I1/I2/I4/I7): 1d & 5min lockstep exact parity (incl. NaN positions & per-cutoff counts) + call reduction."""
+    from collections import defaultdict
     from backtest_and_analysis.evaluation import causal_gate as cg
     from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+    from utils.slots.causal_scope import _ACTIVE_CAUSAL_PROBE_IDS as active_probe_ids
 
     refs_by_mode, gate_kw = _nere3768_m1_solo_refs
-    make_factors, solo_res, solo_pool, solo_split = refs_by_mode[mode]
+    make_factors, solo_res, solo_pool, solo_split, solo_nan_sigs = refs_by_mode[mode]
 
     orig_pool = FactorBase.get_stock_pool_for_date
     orig_split = cg._find_split_interior_dates
+    orig_cmp = cg._compare_value_arrays
     counts = {"pool": 0, "split": 0}
+    bat_factors = make_factors()
+    id_to_name = {id(f): f.factor_name for f in bat_factors}
+    bat_nan: dict[str, list[Any]] = defaultdict(list)
 
     def _spy_pool(self_f, date: str):
         counts["pool"] += 1
@@ -3656,10 +3674,16 @@ def test_nere3768_m1_shared_2a_meta_parity_and_hit_reduction(
         counts["split"] += 1
         return orig_split(*args, **kwargs)
 
+    def _spy_cmp(expected, actual, **opts):
+        for fid in active_probe_ids.get() & id_to_name.keys():
+            bat_nan[id_to_name[fid]].append(tuple((a.shape, np.isnan(a).tobytes()) for a in (expected, actual)))
+        return orig_cmp(expected, actual, **opts)
+
     monkeypatch.setattr(FactorBase, "get_stock_pool_for_date", _spy_pool)
     monkeypatch.setattr(cg, "_find_split_interior_dates", _spy_split)
+    monkeypatch.setattr(cg, "_compare_value_arrays", _spy_cmp)
 
-    bat = batch_verify_factor_causality(make_factors(), batch_size=4, **gate_kw)
+    bat = batch_verify_factor_causality(bat_factors, batch_size=4, **gate_kw)
     bat_pool, bat_split = counts["pool"], counts["split"]
 
     assert bat.batches == 1
@@ -3668,11 +3692,15 @@ def test_nere3768_m1_shared_2a_meta_parity_and_hit_reduction(
     if mode == "1d":
         assert bat_pool * 2 < solo_pool
         assert solo_split == 2 and bat_split == 1
+    assert set(bat_nan) == set(solo_nan_sigs)
+    assert {k: sorted(v) for k, v in bat_nan.items()} == solo_nan_sigs
     for ref_r, cand_r in zip(solo_res, bat.results, strict=True):
         assert cand_r.ok and cand_r.causal_passed
         assert cand_r.checks_performed == ref_r.checks_performed
         assert cand_r.truncation_cutoffs == ref_r.truncation_cutoffs
         assert cand_r.pit_sample_cutoffs == ref_r.pit_sample_cutoffs
+        assert cand_r.effective_truncation_comparisons == ref_r.effective_truncation_comparisons
+        assert cand_r.effective_pit_comparisons == ref_r.effective_pit_comparisons
         assert cand_r.probe_comparisons == ref_r.probe_comparisons
         assert cand_r.semantic_summary() == ref_r.semantic_summary()
         if mode == "1d":
@@ -3825,9 +3853,15 @@ def test_nere3768_m4_readonly_mutation_guard_and_exit_cleanup(_nere3726_f2_4_slo
         bkey = ctx.last_bar_cache_key
         assert bkey is not None
         pm = _gate_pool_mask(f, grid)
+        pm_orig = pm.copy()
         assert pm.flags.writeable is False
         with pytest.raises(ValueError, match="read-only"):
             pm[0] = not pm[0]
+        # R1 P1-3: mutating .shape on a returned mask view must not leak to peer cache hits.
+        pm.shape = (len(pm), 1)
+        pm_peer = _gate_pool_mask(f, grid)
+        assert pm_peer.shape == (len(grid),) and pm_peer.flags.writeable is False
+        np.testing.assert_array_equal(pm_peer, pm_orig)
 
         clk = f._slot_clock()
         avail = _map_bar_available_at(grid, _clock_avail_map(clk))
@@ -3855,10 +3889,10 @@ def test_nere3768_m4_readonly_mutation_guard_and_exit_cleanup(_nere3726_f2_4_slo
         dp1.clear()
         dp2 = _gate_find_dynamic_pool_boundary_cutoffs(f, grid, avail, cutoffs, interior, bar_cache_key=bkey)
         assert dp2 == dp_orig
-        assert ctx.meta_entries > 0 and ctx.meta_bytes > 0 and ctx.meta_hits >= 3
+        assert ctx.meta_entries > 0 and ctx.meta_bytes > 0 and ctx.meta_hits >= 4
 
     assert ctx.entries == 0 and ctx.meta_entries == 0 and ctx.meta_bytes == 0
-    assert not ctx._meta_cache and not ctx._pool_mask_cache and not ctx._pool_members_cache
+    assert not ctx._meta_cache
 
 
 @pytest.fixture(scope="module")
@@ -3911,17 +3945,39 @@ def _nere3768_m5_solo_refs(_nere3726_f2_4_slot_1d):
 
 @pytest.mark.parametrize("budget_case", ["max_meta_entries_1", "tiny_meta_bytes"])
 def test_nere3768_m5_i1_i7_zero_degradation_and_budget_eviction(
+    _nere3726_f2_4_slot_1d,
     _nere3768_m5_solo_refs,
     budget_case: str,
 ) -> None:
-    """NERE-3768 M5 (I1/I7): lookahead & scale-sensitive cheaters rejected under tight entry/byte budgets with exact solo parity."""
+    """NERE-3768 M5 (I1/I7): lookahead & scale-sensitive cheaters rejected under unified entry/byte budgets (incl. key bytes)."""
     from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
-    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+    from backtest_and_analysis.evaluation.causal_gate import _gate_pool_mask, batch_verify_factor_causality
 
     with pytest.raises(ValueError, match="max_meta_entries"):
         BatchSharedCausalGateContext(max_meta_entries=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="max_meta_cache_bytes"):
         BatchSharedCausalGateContext(max_meta_cache_bytes=0)
+
+    if budget_case == "max_meta_entries_1":
+        # R1 P1-1: unified entry cap enforced across generic meta, pool members, and pool masks.
+        slot, days = _nere3726_f2_4_slot_1d
+        f_cap = FactorBase(
+            None, "cap", days[0], days[-1], slot=slot, data_frequency="1d",
+            output_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, stock_pools_by_period={days[0]: ["000001.XSHE"]},
+        )
+        grid_cap = pd.DataFrame({"instrument_id": ["000001.XSHE"], "session_id": [days[0]]})
+        with BatchSharedCausalGateContext(max_meta_entries=1) as ctx_cap:
+            ctx_cap.get_or_build_meta("clock", lambda: ("clock",))
+            np.testing.assert_array_equal(_gate_pool_mask(f_cap, grid_cap), [True])
+            assert ctx_cap.meta_entries <= 1
+    else:
+        # R1 P1-2: byte budget counts retained cache key bytes alongside value bytes.
+        large_cutoffs = tuple(pd.date_range("2020-01-01", periods=1000, freq="D"))
+        with BatchSharedCausalGateContext(max_meta_cache_bytes=128) as ctx_key:
+            assert ctx_key.get_or_build_meta(("cutoffs", large_cutoffs), tuple) == ()
+            assert ctx_key.meta_entries == 0
+            assert ctx_key.meta_bypasses == 1
 
     make_all, solo_res, gate_kw = _nere3768_m5_solo_refs
     budget_kw = {"max_meta_entries": 1} if budget_case == "max_meta_entries_1" else {"max_meta_cache_bytes": 16}

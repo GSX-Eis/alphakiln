@@ -27,6 +27,22 @@ DEFAULT_MAX_META_CACHE_BYTES = 32 * 1024 * 1024
 _POOL_MASK_LUT_MAX_CELLS = 4_000_000
 
 
+def _ro_1d_view(arr: np.ndarray) -> np.ndarray:
+    """Return an independent read-only view sharing the immutable backing buffer (isolates .shape)."""
+    view = arr.view()
+    view.setflags(write=False)
+    return view
+
+
+def _timestamp_seq_digest(seq: Sequence[pd.Timestamp]) -> str:
+    """Fixed-length exact SHA-256 digest for an ordered Timestamp sequence (avoids retaining huge keys)."""
+    idx = pd.DatetimeIndex(seq)
+    tz_bytes = str(idx.tz).encode("utf-8")
+    hasher = hashlib.sha256(b"ts_seq_v1" + struct.pack("!QQ", len(idx), len(tz_bytes)) + tz_bytes)
+    hasher.update(np.ascontiguousarray(idx.as_unit("ns").asi8, dtype=np.int64).tobytes())
+    return hasher.hexdigest()
+
+
 def _estimate_meta_bytes(obj: Any) -> int:
     """Fast shallow byte estimate for bounded metadata cache accounting."""
     if obj is None: return 16
@@ -208,8 +224,6 @@ class BatchSharedCausalGateContext:
         self._chunk_clock_cache: OrderedDict[tuple[Any, ...], pd.DataFrame] = OrderedDict()
         self._expected_grid_cache: dict[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] = {}
         self._meta_cache: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
-        self._pool_mask_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, int]] = OrderedDict()
-        self._pool_members_cache: OrderedDict[tuple[Any, ...], tuple[dict[str, frozenset[str]], int]] = OrderedDict()
         self._ro_col_tokens: dict[int, tuple[Any, int]] = {}
         self._ro_token_seq: int = 0
         self._meta_bytes: int = 0
@@ -227,7 +241,7 @@ class BatchSharedCausalGateContext:
     @property
     def max_meta_cache_bytes(self) -> int: return self._max_meta_cache_bytes
     @property
-    def meta_entries(self) -> int: return len(self._meta_cache) + len(self._pool_mask_cache) + len(self._pool_members_cache)
+    def meta_entries(self) -> int: return len(self._meta_cache)
     @property
     def meta_bytes(self) -> int: return self._meta_bytes
 
@@ -246,29 +260,19 @@ class BatchSharedCausalGateContext:
         self._chunk_clock_cache.clear()
         self._expected_grid_cache.clear()
         self._meta_cache.clear()
-        self._pool_mask_cache.clear()
-        self._pool_members_cache.clear()
         self._ro_col_tokens.clear()
         self._meta_bytes = 0
         self.last_bar_cache_key = None
 
-    def _store_meta_entry(self, target: OrderedDict[Any, tuple[Any, int]], key: Any, value: Any, nbytes: int) -> None:
-        while target and len(target) >= self._max_meta_entries:
-            _, (_, ev_bytes) = target.popitem(last=False)
+    def _store_meta_entry(self, key: Any, value: Any, nbytes: int) -> None:
+        if (prev := self._meta_cache.pop(key, None)) is not None:
+            self._meta_bytes = max(0, self._meta_bytes - prev[1])
+        while self._meta_cache and (len(self._meta_cache) >= self._max_meta_entries or self._meta_bytes + nbytes > self._max_meta_cache_bytes):
+            _, (_, ev_bytes) = self._meta_cache.popitem(last=False)
             self._meta_bytes = max(0, self._meta_bytes - ev_bytes)
             self.meta_evictions += 1
-        evict_order = [target] + [c for c in (self._pool_mask_cache, self._meta_cache, self._pool_members_cache) if c is not target]
-        while self._meta_bytes + nbytes > self._max_meta_cache_bytes:
-            for cache in evict_order:
-                if cache:
-                    _, (_, ev_bytes) = cache.popitem(last=False)
-                    self._meta_bytes = max(0, self._meta_bytes - ev_bytes)
-                    self.meta_evictions += 1
-                    break
-            else:
-                break
-        target[key] = (value, nbytes)
-        target.move_to_end(key)
+        self._meta_cache[key] = (value, nbytes)
+        self._meta_cache.move_to_end(key)
         self._meta_bytes += nbytes
 
     def get_or_build_meta(self, meta_key: Any, builder: Callable[[], Any], *, size_bytes: int | None = None) -> Any:
@@ -276,16 +280,18 @@ class BatchSharedCausalGateContext:
         if not self._frames:
             self.meta_bypasses += 1
             return builder()
-        if (hit := self._meta_cache.get(meta_key)) is not None:
-            self._meta_cache.move_to_end(meta_key); self.meta_hits += 1
+        storage_key = ("meta", meta_key)
+        if (hit := self._meta_cache.get(storage_key)) is not None:
+            self._meta_cache.move_to_end(storage_key); self.meta_hits += 1
             return hit[0]
         built = builder()
-        nbytes = _estimate_meta_bytes(built) if size_bytes is None else _validate_non_bool_int("size_bytes", size_bytes, 0)
+        val_bytes = _estimate_meta_bytes(built) if size_bytes is None else _validate_non_bool_int("size_bytes", size_bytes, 0)
+        nbytes = _estimate_meta_bytes(storage_key) + val_bytes
         if nbytes > self._max_meta_cache_bytes:
             self.meta_bypasses += 1
             return built
         self.meta_misses += 1
-        self._store_meta_entry(self._meta_cache, meta_key, built, nbytes)
+        self._store_meta_entry(storage_key, built, nbytes)
         return built
 
     def pool_signature(self, factor: Any) -> tuple[Any, ...] | None:
@@ -327,22 +333,24 @@ class BatchSharedCausalGateContext:
         """Return cached session -> frozenset[str] pool membership for canonical dynamic-pool factors."""
         if not self._frames or (sig := (pool_sig if pool_sig is not None else _build_pool_signature(factor))) is None:
             return None
-        hit = self._pool_members_cache.get(sig)
+        storage_key = ("pool_members", sig)
+        hit = self._meta_cache.get(storage_key)
         members, old_bytes = hit if hit is not None else ({}, 0)
         missing = [s for s in dict.fromkeys(sessions) if s not in members]
         if hit is not None and not missing:
-            self._pool_members_cache.move_to_end(sig)
+            self._meta_cache.move_to_end(storage_key)
             return members
         intern: dict[frozenset[str], frozenset[str]] = {}
         for day in missing:
             fset = frozenset(factor.get_stock_pool_for_date(day))
             members[day] = intern.setdefault(fset, fset)
-        nbytes = 240 + 96 * len(members) + sum(216 + 32 * len(fs) for fs in {id(v): v for v in members.values()}.values())
-        if hit is not None:
-            self._pool_members_cache.pop(sig, None)
-            self._meta_bytes = max(0, self._meta_bytes - old_bytes)
+        val_bytes = 240 + 96 * len(members) + sum(216 + 32 * len(fs) for fs in {id(v): v for v in members.values()}.values())
+        nbytes = _estimate_meta_bytes(storage_key) + val_bytes
         if nbytes <= self._max_meta_cache_bytes:
-            self._store_meta_entry(self._pool_members_cache, sig, members, nbytes)
+            self._store_meta_entry(storage_key, members, nbytes)
+        elif hit is not None:
+            self._meta_cache.pop(storage_key, None)
+            self._meta_bytes = max(0, self._meta_bytes - old_bytes)
         return members
 
     def get_or_build_pool_mask(self, factor: Any, frame: pd.DataFrame, builder: Callable[[], np.ndarray]) -> np.ndarray:
@@ -356,20 +364,20 @@ class BatchSharedCausalGateContext:
             return builder()
         if frame.empty:
             empty = np.zeros(0, dtype=bool); empty.setflags(write=False)
-            return empty
+            return _ro_1d_view(empty)
         inst_s, sess_s = frame["instrument_id"], frame["session_id"]
         pinned_pair = self._match_pinned_ro_pair(inst_s, sess_s)
         fact_inst = fact_sess = None
         if pinned_pair is not None:
-            mask_key: tuple[Any, ...] = ("pinned", pinned_pair, pool_sig)
+            mask_key: tuple[Any, ...] = ("pool_mask", "pinned", pinned_pair, pool_sig)
         else:
             if (fact_inst := _factorize_str_col(inst_s)) is None or (fact_sess := _factorize_str_col(sess_s)) is None:
                 self.meta_bypasses += 1
                 return builder()
-            mask_key = ("digest", _digest_factorized_keys(len(frame), fact_inst[0], fact_inst[1], fact_sess[0], fact_sess[1]), pool_sig)
-        if (hit := self._pool_mask_cache.get(mask_key)) is not None:
-            self._pool_mask_cache.move_to_end(mask_key); self.meta_hits += 1
-            return hit[0]
+            mask_key = ("pool_mask", "digest", _digest_factorized_keys(len(frame), fact_inst[0], fact_inst[1], fact_sess[0], fact_sess[1]), pool_sig)
+        if (hit := self._meta_cache.get(mask_key)) is not None:
+            self._meta_cache.move_to_end(mask_key); self.meta_hits += 1
+            return _ro_1d_view(hit[0])
         if fact_inst is None or fact_sess is None:
             if (fact_inst := _factorize_str_col(inst_s)) is None or (fact_sess := _factorize_str_col(sess_s)) is None:
                 self.meta_bypasses += 1
@@ -378,12 +386,13 @@ class BatchSharedCausalGateContext:
             self.meta_bypasses += 1
             return builder()
         mask = _build_bool_pool_mask(fact_inst[0], fact_inst[1], fact_sess[0], fact_sess[1], members)
-        if (nbytes := int(mask.nbytes)) > self._max_meta_cache_bytes:
+        nbytes = _estimate_meta_bytes(mask_key) + int(mask.nbytes)
+        if nbytes > self._max_meta_cache_bytes:
             self.meta_bypasses += 1
-            return mask
+            return _ro_1d_view(mask)
         self.meta_misses += 1
-        self._store_meta_entry(self._pool_mask_cache, mask_key, mask, nbytes)
-        return mask
+        self._store_meta_entry(mask_key, mask, nbytes)
+        return _ro_1d_view(mask)
 
     def get_or_build_chunk_clock(self, clock_key: tuple[Any, ...], builder: Callable[[], pd.DataFrame]) -> pd.DataFrame:
         if (clk := self._chunk_clock_cache.get(clock_key)) is not None:
