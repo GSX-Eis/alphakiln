@@ -33,15 +33,21 @@ def main():
         before = connection.execute("SELECT COUNT(*) FROM regime_all_a_paused_daily_v1").fetchone()[0]
         connection.execute(f"""
             CREATE OR REPLACE TEMP TABLE _paused_stage AS
-            SELECT CAST(run_id AS VARCHAR) run_id, TRY_CAST(partition_year AS INTEGER) partition_year,
-                   TRY_CAST(date AS DATE) date, CAST(stock_code AS VARCHAR) stock_code,
-                   TRY_CAST(paused AS UTINYINT) paused,
-                   TRY_CAST(source_snapshot_date AS DATE) source_snapshot_date
-            FROM read_csv_auto('{pattern}', header=true, union_by_name=true)
+            SELECT CAST(run_id AS VARCHAR) AS run_id,
+                   TRY_CAST(partition_year AS INTEGER) AS partition_year,
+                   TRY_CAST(date AS DATE) AS date,
+                   CAST(stock_code AS VARCHAR) AS stock_code,
+                   CAST(paused AS VARCHAR) AS raw_paused,
+                   TRY_CAST(TRIM(CAST(paused AS VARCHAR)) AS UTINYINT) AS paused,
+                   TRY_CAST(source_snapshot_date AS DATE) AS source_snapshot_date
+            FROM read_csv_auto('{pattern}', header=true, union_by_name=true, all_varchar=true)
         """)
         bad = connection.execute("""
             SELECT COUNT(*) FROM _paused_stage
-            WHERE date IS NULL OR stock_code IS NULL OR paused NOT IN (0, 1)
+            WHERE date IS NULL
+               OR stock_code IS NULL OR TRIM(stock_code) = ''
+               OR raw_paused IS NULL OR TRIM(raw_paused) NOT IN ('0', '1')
+               OR paused IS NULL OR paused NOT IN (0, 1)
                OR source_snapshot_date IS NULL
         """).fetchone()[0]
         duplicates = connection.execute("""
@@ -52,7 +58,11 @@ def main():
         if bad or duplicates:
             raise ValueError(f"invalid paused staging rows: bad={bad} duplicate_keys={duplicates}")
         staged = connection.execute("SELECT COUNT(*) FROM _paused_stage").fetchone()[0]
-        connection.execute("INSERT OR REPLACE INTO regime_all_a_paused_daily_v1 SELECT * FROM _paused_stage")
+        connection.execute("""
+            INSERT OR REPLACE INTO regime_all_a_paused_daily_v1
+            SELECT run_id, partition_year, date, stock_code, paused, source_snapshot_date
+            FROM _paused_stage
+        """)
         after = connection.execute("SELECT COUNT(*) FROM regime_all_a_paused_daily_v1").fetchone()[0]
         print(f"[OK] regime_all_a_paused_daily_v1: staged={staged} before={before} after={after} (+{after - before})")
     return 0

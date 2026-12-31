@@ -320,40 +320,155 @@ class TestFactorImport:
 
         importer.close()
 
-    def test_import_csv_with_null_factor_uses_default(
+    def test_import_csv_with_null_factor_preserves_null(
         self, temp_db_path: Path, temp_csv_dir: Path
     ) -> None:
-        """Verify NULL factor values default to 1.0."""
-        # Create test CSV with some NULL factors
-        csv_content = """date,open,close,high,low,volume,money,paused,high_limit,low_limit,pre_close,factor
-2024-01-01,10.0,10.5,11.0,9.5,1000000,10500000,0,11.55,9.45,10.0,2.0
-2024-01-02,10.5,11.0,11.5,10.0,1100000,12100000,0,12.1,9.9,10.5,
-2024-01-03,11.0,10.8,11.2,10.5,900000,9720000,0,12.1,9.9,11.0,2.0
-"""
-        csv_path = temp_csv_dir / "000003.XSHE.csv"
-        csv_path.write_text(csv_content)
+        """NERE-3773 (C2, I7): Explicit factor column empty cells stay NULL and fail PIT closed."""
+        from utils.pit import apply_pit_adjustment
 
-        # Import
+        initial_csv = (
+            "date,open,close,high,low,volume,money,paused,high_limit,low_limit,pre_close,factor\n"
+            "2024-01-01,10.0,10.0,11.0,9.5,1000000,10000000,0,11.55,9.45,10.0,2.0\n"
+            "2024-01-02,10.0,10.0,11.0,9.5,1000000,10000000,0,11.55,9.45,10.0,2.0\n"
+            "2024-01-03,10.0,10.0,11.0,9.5,1000000,10000000,0,11.55,9.45,10.0,2.0\n"
+        )
+        reimport_csv = (
+            "date,open,close,high,low,volume,money,paused,high_limit,low_limit,pre_close,factor\n"
+            "2024-01-01,10.0,10.0,11.0,9.5,1000000,10000000,0,11.55,9.45,10.0,2.0\n"
+            "2024-01-02,10.0,10.0,11.0,9.5,1000000,10000000,0,11.55,9.45,10.0,\n"
+            "2024-01-03,10.0,10.0,11.0,9.5,1000000,10000000,0,11.55,9.45,10.0,2.0\n"
+        )
+        csv_path = temp_csv_dir / "000003.XSHE.csv"
+        csv_path.write_text(initial_csv, encoding="utf-8")
+
         importer = DuckDBPriceImporter(db_path=str(temp_db_path))
         importer.connect()
+        try:
+            importer.init_tables()
+            assert importer.import_csv_file(str(csv_path), "price_data_daily", "daily") == 3
+            csv_path.write_text(reimport_csv, encoding="utf-8")
+            assert importer.import_csv_file(str(csv_path), "price_data_daily", "daily") == 3
+
+            result = importer.conn.execute("""
+                SELECT date, factor FROM price_data_daily
+                WHERE stock_code = '000003.XSHE'
+                ORDER BY date
+            """).fetchall()
+            assert [row[1] for row in result] == [2.0, None, 2.0]
+
+            df = importer.conn.execute("""
+                SELECT date, stock_code AS code, open, close, high, low, volume, money, factor
+                FROM price_data_daily
+                WHERE stock_code = '000003.XSHE'
+                ORDER BY date
+            """).df()
+            with pytest.raises(ValueError, match="pit_factor_missing_or_invalid"):
+                apply_pit_adjustment(df)
+        finally:
+            importer.close()
+
+
+@pytest.mark.parametrize("frequency", ["daily", "5m"])
+@pytest.mark.parametrize("case", ["conflict_forward", "conflict_reverse", "identical_null_factor"])
+def test_price_duplicate_conflict_raises_and_identical_dedups_nere3773(
+    tmp_path: Path, frequency: str, case: str
+) -> None:
+    """NERE-3773 (C1, I2/I7): Conflicting duplicate (stock_code, date) fails closed; identical rows dedup."""
+    table = "price_data_daily" if frequency == "daily" else "price_data_5m"
+    ts = "2024-01-02" if frequency == "daily" else "2024-01-02 09:35:00"
+    if frequency == "daily":
+        header = "date,open,close,high,low,volume,money,paused,high_limit,low_limit,pre_close,factor\n"
+        row_a = f"{ts},10,10.5,11,9.5,100,1050,0,11,9,10,\n"
+        row_b = f"{ts},20,21.0,22,19.0,200,4200,0,22,18,20,2.0\n"
+    else:
+        header = "date,open,close,high,low,volume,money,factor\n"
+        row_a = f"{ts},10,10.5,11,9.5,100,1050,\n"
+        row_b = f"{ts},20,21.0,22,19.0,200,4200,2.0\n"
+
+    rows = {
+        "conflict_forward": [row_a, row_b],
+        "conflict_reverse": [row_b, row_a],
+        "identical_null_factor": [row_a, row_a],
+    }[case]
+    csv_path = tmp_path / "000001.XSHE.csv"
+    csv_path.write_text(header + "".join(rows), encoding="utf-8")
+
+    importer = DuckDBPriceImporter(db_path=str(tmp_path / f"dup_{frequency}_{case}.duckdb"))
+    importer.connect()
+    try:
         importer.init_tables()
+        if case.startswith("conflict"):
+            importer.conn.execute("BEGIN TRANSACTION")
+            with pytest.raises(ValueError, match="Conflicting price payloads"):
+                importer.import_csv_file(str(csv_path), table, frequency)
+            importer.conn.execute("ROLLBACK")
+            assert importer.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+        else:
+            assert importer.import_csv_file(str(csv_path), table, frequency) == 1
+            assert importer.conn.execute(
+                f"SELECT open, close, factor FROM {table}"
+            ).fetchall() == [(10.0, 10.5, None)]
+    finally:
+        importer.close()
 
-        records = importer.import_csv_file(str(csv_path), "price_data_daily", "daily")
 
-        assert records == 3, "Should import 3 records"
+@pytest.mark.parametrize("frequency", ["daily", "5m"])
+def test_price_mixed_batch_factor_semantics_nere3773(tmp_path: Path, frequency: str) -> None:
+    """NERE-3773 (C2, I7): Mixed batch keeps 1.0 for no-factor CSV, NULL for blank cell, and explicit value."""
+    from utils.pit import apply_pit_adjustment
 
-        # Verify factor values
-        result = importer.conn.execute("""
-            SELECT date, factor FROM price_data_daily 
-            WHERE stock_code = '000003.XSHE'
-            ORDER BY date
-        """).fetchall()
+    table = "price_data_daily" if frequency == "daily" else "price_data_5m"
+    ts = ["2024-01-02", "2024-01-03", "2024-01-04"] if frequency == "daily" else [
+        "2024-01-02 09:35:00",
+        "2024-01-02 09:40:00",
+        "2024-01-02 09:45:00",
+    ]
+    src_dir = tmp_path / frequency
+    src_dir.mkdir()
+    (src_dir / "000001.XSHE.csv").write_text(
+        "date,open,close,high,low,volume,money\n"
+        + "".join(f"{t},10,10,11,9,100,1000\n" for t in ts),
+        encoding="utf-8",
+    )
+    (src_dir / "000002.XSHE.csv").write_text(
+        "date,open,close,high,low,volume,money,factor\n"
+        f"{ts[0]},10,10,11,9,100,1000,2.0\n"
+        f"{ts[1]},10,10,11,9,100,1000,\n"
+        f"{ts[2]},10,10,11,9,100,1000,2.0\n",
+        encoding="utf-8",
+    )
+    (src_dir / "000003.XSHE.csv").write_text(
+        "date,open,close,high,low,volume,money,factor\n"
+        + "".join(f"{t},10,10,11,9,100,1000,2.0\n" for t in ts),
+        encoding="utf-8",
+    )
 
-        assert len(result) == 3
-        assert result[0][1] == 2.0, "First row factor should be 2.0"
-        assert result[1][1] == 1.0, "Second row factor should default to 1.0"
-        assert result[2][1] == 2.0, "Third row factor should be 2.0"
+    importer = DuckDBPriceImporter(db_path=str(tmp_path / f"mixed_{frequency}.duckdb"))
+    importer.connect()
+    try:
+        importer.init_tables()
+        total_files, success_files, total_records = importer.import_directory(
+            frequency, str(src_dir), table
+        )
+        assert (total_files, success_files, total_records) == (3, 3, 9)
+        for code, expected in [
+            ("000001.XSHE", [1.0, 1.0, 1.0]),
+            ("000002.XSHE", [2.0, None, 2.0]),
+            ("000003.XSHE", [2.0, 2.0, 2.0]),
+        ]:
+            rows = importer.conn.execute(
+                f"SELECT factor FROM {table} WHERE stock_code = ? ORDER BY date",
+                [code],
+            ).fetchall()
+            assert [row[0] for row in rows] == expected
 
+        df_missing = importer.conn.execute(
+            f"SELECT date, stock_code AS code, open, close, high, low, volume, money, factor "
+            f"FROM {table} WHERE stock_code = '000002.XSHE' ORDER BY date"
+        ).df()
+        with pytest.raises(ValueError, match="pit_factor_missing_or_invalid"):
+            apply_pit_adjustment(df_missing)
+    finally:
         importer.close()
 
 
