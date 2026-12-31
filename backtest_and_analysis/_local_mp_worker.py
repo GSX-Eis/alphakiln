@@ -1,10 +1,11 @@
 """Lightweight spawn-worker runtime for local_mp_batch (avoids analysis_runner/__init__ eager imports)."""
 from __future__ import annotations
 
-import ctypes, os, pickle, shutil, sys, threading
+import ctypes, math, os, pickle, shutil, sys, threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -62,13 +63,36 @@ def validate_worker_memory_limit_mb(worker_memory_limit_mb: Any) -> int:
     return worker_memory_limit_mb
 
 
+def validate_positive_duration(value: Any, name: str = "duration") -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out) or out <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return out
+
+
 @dataclass(frozen=True)
 class FactorBatchTask:
-    factor_id: str; frequency: str; pool_key: str; payload: Any = None; revision_id: str | None = None
+    factor_id: str
+    frequency: str
+    pool_key: str
+    payload: Any = None
+    revision_id: str | None = None
+    data_revision: str | None = None
+    adjustment_key: str | None = None
+    estimated_duration_s: float | None = None
+
     def __post_init__(self) -> None:
         validate_factor_id(self.factor_id)
         if not isinstance(self.frequency, str) or not self.frequency.strip() or not isinstance(self.pool_key, str) or not self.pool_key.strip():
             raise ValueError("frequency and pool_key must be non-empty strings")
+        for opt_name in ("data_revision", "adjustment_key"):
+            val = getattr(self, opt_name)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise ValueError(f"{opt_name} must be a non-empty string or None")
+        if self.estimated_duration_s is not None:
+            validate_positive_duration(self.estimated_duration_s, "estimated_duration_s")
 
 
 @dataclass(frozen=True)
@@ -213,11 +237,16 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
                 vfn, gkw = job["verify_batch_fn"], dict(job["causal_gate_kwargs"])
                 if vfn is not None:
                     raw_gate = vfn([f for _, _, f in built], **gkw)
-                    gate_res = list(raw_gate.results) if hasattr(raw_gate, "results") else list(raw_gate)
-                    if len(gate_res) != len(built): raise ValueError(f"verify_batch_fn returned {len(gate_res)} results for {len(built)} factors")
                 else:
-                    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
-                    gate_res = [verify_factor_causality(f, **gkw) for _, _, f in built]
+                    from backtest_and_analysis.evaluation.batch_causal_gate import batch_verify_factor_causality
+                    gate_batch_size = gkw.pop("batch_size", job["batch_size"])
+                    raw_gate = batch_verify_factor_causality(
+                        [f for _, _, f in built], batch_size=gate_batch_size, **gkw,
+                    )
+                gate_res = list(raw_gate.results) if hasattr(raw_gate, "results") else list(raw_gate)
+                if len(gate_res) != len(built):
+                    caller = "verify_batch_fn" if vfn is not None else "batch_verify_factor_causality"
+                    raise ValueError(f"{caller} returned {len(gate_res)} results for {len(built)} factors")
                 check_memory_budget()
                 for item, gres in zip(built, gate_res):
                     if getattr(gres, "ok", False) is True and getattr(gres, "causal_passed", True) is not False: passed.append(item)

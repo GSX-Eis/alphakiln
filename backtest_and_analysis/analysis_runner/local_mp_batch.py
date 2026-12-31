@@ -13,7 +13,7 @@ from backtest_and_analysis._local_mp_worker import (
     _PROCESS_RESOURCE_GUARD_LOCK, _TASK_RUNTIME_ERRORS,
     FactorBatchTask, ShardExecutionReport, _apply_worker_env, _execute_shard_job, _format_runtime_error,
     _worker_thread_limits, configure_worker_duckdb_connection, open_worker_readonly_duckdb,
-    validate_worker_memory_limit_mb,
+    validate_positive_duration, validate_worker_memory_limit_mb,
 )
 from utils.market_factor.attempt_publisher import AttemptPublishResult, AttemptPublisher, cleanup_run_attempt_temps
 from utils.market_factor.schema import validate_factor_id
@@ -22,6 +22,8 @@ from utils.slots import CalendarSlot
 
 DEFAULT_LOCAL_MAX_WORKERS, DEFAULT_WORKER_MEMORY_LIMIT_MB = 2, 3072
 _POOL_CRASH_ERRORS = (concurrent.futures.process.BrokenProcessPool, EOFError, OSError)
+_IMBALANCE_PEAK_RATIO = 1.25
+_MIN_PEAK_REDUCTION_RATIO = 0.15
 
 
 def validate_max_workers(max_workers: Any) -> int:
@@ -61,20 +63,149 @@ def _worker_thread_env(memory_limit_mb: int):
             for k, old in prev.items(): os.environ.pop(k, None) if old is None else os.environ.__setitem__(k, old)
 
 
-def route_factor_shards(tasks: Sequence[FactorBatchTask], *, max_workers: int, batch_size: int) -> list[list[tuple[int, FactorBatchTask]]]:
-    """Group tasks by (frequency, pool_key) and split into bounded deterministic shards."""
+def _resolve_task_weights(
+    tasks: Sequence[FactorBatchTask],
+    duration_hints: Mapping[str, float] | None,
+) -> dict[str, float]:
+    validated_hints: dict[str, float] = {}
+    if duration_hints is not None:
+        if not isinstance(duration_hints, Mapping):
+            raise TypeError(f"duration_hints must be a Mapping or None, got {type(duration_hints).__name__}")
+        for fid, raw_w in duration_hints.items():
+            validated_hints[fid] = validate_positive_duration(raw_w, f"duration_hints[{fid!r}]")
+    weights: dict[str, float] = {}
+    for task in tasks:
+        if task.factor_id in validated_hints:
+            weights[task.factor_id] = validated_hints[task.factor_id]
+        elif task.estimated_duration_s is not None:
+            weights[task.factor_id] = validate_positive_duration(
+                task.estimated_duration_s, f"estimated_duration_s[{task.factor_id!r}]",
+            )
+        else:
+            weights[task.factor_id] = 1.0
+    return weights
+
+
+def _pack_group_lpt(
+    bucket: Sequence[tuple[int, FactorBatchTask]],
+    weights: Mapping[str, float],
+    shard_count: int,
+    batch_size: int,
+) -> list[tuple[float, list[tuple[int, FactorBatchTask]]]]:
+    if shard_count == 1:
+        items = list(bucket)
+        return [(math.fsum(weights[t.factor_id] for _, t in items), items)]
+    bins: list[list[tuple[int, FactorBatchTask]]] = [[] for _ in range(shard_count)]
+    loads: list[float] = [0.0] * shard_count
+    for item in sorted(bucket, key=lambda entry: (-weights[entry[1].factor_id], entry[0])):
+        best_idx = min(
+            (i for i in range(shard_count) if len(bins[i]) < batch_size),
+            key=lambda i: (loads[i], len(bins[i]), i),
+        )
+        bins[best_idx].append(item)
+        loads[best_idx] = math.fsum(weights[t.factor_id] for _, t in bins[best_idx])
+    packed: list[tuple[float, list[tuple[int, FactorBatchTask]]]] = []
+    for items in bins:
+        items.sort(key=lambda entry: entry[0])
+        packed.append((math.fsum(weights[t.factor_id] for _, t in items), items))
+    return packed
+
+
+def _lpt_makespan(shard_weights: Sequence[float], workers: int) -> float:
+    if not shard_weights:
+        return 0.0
+    worker_loads = [0.0] * min(workers, len(shard_weights))
+    for w in sorted(shard_weights, reverse=True):
+        idx = min(range(len(worker_loads)), key=worker_loads.__getitem__)
+        worker_loads[idx] += w
+    return max(worker_loads)
+
+
+def route_factor_shards(
+    tasks: Sequence[FactorBatchTask],
+    *,
+    max_workers: int,
+    batch_size: int,
+    duration_hints: Mapping[str, float] | None = None,
+) -> list[list[tuple[int, FactorBatchTask]]]:
+    """Group tasks by homogeneous source key and split with anti-shattering bounded LPT packing."""
     workers = validate_max_workers(max_workers)
-    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1: raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
-    seen: set[str] = set(); groups: dict[tuple[str, str], list[tuple[int, FactorBatchTask]]] = {}
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    seen: set[str] = set()
+    groups: dict[tuple[str, str, str, str], list[tuple[int, FactorBatchTask]]] = {}
     for order_idx, task in enumerate(tasks, start=1):
-        if not isinstance(task, FactorBatchTask): raise TypeError(f"Expected FactorBatchTask, got {type(task).__name__}")
-        if task.factor_id in seen: raise ValueError(f"Duplicate factor_id in batch tasks: {task.factor_id!r}")
-        seen.add(task.factor_id); groups.setdefault((task.frequency, task.pool_key), []).append((order_idx, task))
-    shards: list[list[tuple[int, FactorBatchTask]]] = []
-    for key in sorted(groups):
-        bucket = groups[key]; step = min(batch_size, max(1, math.ceil(len(bucket) / workers)))
-        shards.extend(bucket[i : i + step] for i in range(0, len(bucket), step))
-    return shards
+        if not isinstance(task, FactorBatchTask):
+            raise TypeError(f"Expected FactorBatchTask, got {type(task).__name__}")
+        if task.factor_id in seen:
+            raise ValueError(f"Duplicate factor_id in batch tasks: {task.factor_id!r}")
+        seen.add(task.factor_id)
+        key = (task.frequency, task.pool_key, task.data_revision or "", task.adjustment_key or "")
+        groups.setdefault(key, []).append((order_idx, task))
+    weights = _resolve_task_weights(tasks, duration_hints)
+    if not groups:
+        return []
+
+    sorted_keys = sorted(groups)
+    shard_counts = {key: math.ceil(len(groups[key]) / batch_size) for key in sorted_keys}
+    packed_by_key = {key: _pack_group_lpt(groups[key], weights, shard_counts[key], batch_size) for key in sorted_keys}
+
+    # Ensure parallelism floor min(workers, len(tasks)) without splitting every group blindly.
+    min_total_shards = min(workers, len(tasks))
+    total_shards = sum(shard_counts.values())
+    while total_shards < min_total_shards:
+        best: tuple[tuple[float, float, int], tuple[str, str, str, str], list[tuple[float, list[tuple[int, FactorBatchTask]]]]] | None = None
+        for key_idx, key in enumerate(sorted_keys):
+            if shard_counts[key] >= len(groups[key]):
+                continue
+            cur_peak = max(w for w, _ in packed_by_key[key])
+            trial = _pack_group_lpt(groups[key], weights, shard_counts[key] + 1, batch_size)
+            rank = (cur_peak, cur_peak - max(w for w, _ in trial), -key_idx)
+            if best is None or rank > best[0]:
+                best = (rank, key, trial)
+        if best is None:
+            break
+        shard_counts[best[1]] += 1
+        packed_by_key[best[1]] = best[2]
+        total_shards += 1
+
+    # Split overweight homogeneous groups only when doing so meaningfully lowers global LPT makespan.
+    if workers > 1:
+        total_weight = math.fsum(weights.values())
+        peak_threshold = (total_weight / workers) * _IMBALANCE_PEAK_RATIO
+        best_makespan = _lpt_makespan([w for p in packed_by_key.values() for w, _ in p], workers)
+        best_packed = dict(packed_by_key)
+        while True:
+            cand: tuple[tuple[float, float, int], tuple[str, str, str, str], list[tuple[float, list[tuple[int, FactorBatchTask]]]]] | None = None
+            for key_idx, key in enumerate(sorted_keys):
+                if shard_counts[key] >= len(groups[key]):
+                    continue
+                cur_peak = max(w for w, _ in packed_by_key[key])
+                if cur_peak <= peak_threshold:
+                    continue
+                trial = _pack_group_lpt(groups[key], weights, shard_counts[key] + 1, batch_size)
+                peak_drop = cur_peak - max(w for w, _ in trial)
+                if peak_drop < cur_peak * _MIN_PEAK_REDUCTION_RATIO:
+                    continue
+                rank = (cur_peak, peak_drop, -key_idx)
+                if cand is None or rank > cand[0]:
+                    cand = (rank, key, trial)
+            if cand is None:
+                break
+            shard_counts[cand[1]] += 1
+            packed_by_key[cand[1]] = cand[2]
+            new_makespan = _lpt_makespan([w for p in packed_by_key.values() for w, _ in p], workers)
+            if new_makespan <= best_makespan * (1.0 - _MIN_PEAK_REDUCTION_RATIO):
+                best_makespan = new_makespan
+                best_packed = dict(packed_by_key)
+        packed_by_key = best_packed
+
+    dispatched: list[tuple[float, tuple[str, str, str, str], int, list[tuple[int, FactorBatchTask]]]] = []
+    for key in sorted_keys:
+        for shard_weight, shard_items in packed_by_key[key]:
+            dispatched.append((shard_weight, key, shard_items[0][0], shard_items))
+    dispatched.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
+    return [entry[3] for entry in dispatched]
 
 
 def run_local_mp_batch(
@@ -83,6 +214,7 @@ def run_local_mp_batch(
     attempts_root: str | Path | None = None, duckdb_path: str | Path | None = None,
     verify_batch_fn: Callable[..., Any] | None = None, calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
     calendars_by_factor: Mapping[str, CalendarSlot | Mapping[str, CalendarSlot]] | None = None,
+    duration_hints: Mapping[str, float] | None = None,
 ) -> LocalMpBatchResult:
     """Execute factor shards locally (1w serial or spawn N-w) and commit via single publisher."""
     cfg = config if config is not None else LocalMpBatchConfig()
@@ -92,7 +224,7 @@ def run_local_mp_batch(
     validate_factor_id(run_id)
     owner = cfg.write_owner or store.write_owner or f"local-mp-{run_id}"
     resolved_attempts = Path(attempts_root).expanduser().resolve() if attempts_root is not None else store.attempts_root
-    shards = route_factor_shards(tasks, max_workers=cfg.max_workers, batch_size=cfg.batch_size)
+    shards = route_factor_shards(tasks, max_workers=cfg.max_workers, batch_size=cfg.batch_size, duration_hints=duration_hints)
     if not shards: return LocalMpBatchResult(run_id, cfg.max_workers, cfg.worker_memory_limit_mb, owner, resolved_attempts, 0, (), (), None, ())
     explicit_cals: dict[str, Any] = dict(calendars_by_factor) if calendars_by_factor is not None else {}
     base_job = {

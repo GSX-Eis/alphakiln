@@ -110,6 +110,19 @@ class SyntheticBar1dRatioFactor(FactorBase):
         return (wide / wide.rolling(self.window, min_periods=1).mean() - 1.0) * self.weight
 
 
+class SyntheticBar1dLookaheadFactor(FactorBase):
+    """Intentional shift(-1) look-ahead 1d Bar factor for I1 causal gate rejection tests."""
+
+    CAUSAL_VECTORIZED = True
+
+    def _get_cache_inputs(self) -> dict[str, Any]:
+        return {"lookahead": True}
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        wide = data.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index()
+        return wide.shift(-1) / wide - 1.0
+
+
 class SyntheticTwoStage5MinFactor(FactorBase):
     """Top-level 5min->1d two-stage Bar factor for shared chunk-outer fast-path tests."""
 
