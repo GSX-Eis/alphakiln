@@ -7713,9 +7713,6 @@ def _window_shortfall(outcome: tuple, state: Mapping[str, Any], meta: Mapping[st
     window = state["window"]
     if not state.get("finite"):
         return "insufficient_gate_evidence"
-    # A negative I7 verdict stops sampling and forces replay for dynamic PIT bars.
-    if outcome[8] is False and meta["bar_grid"] and meta["has_pit_fallback"] and meta["policy"] == "dynamic_pit":
-        return None
     avail = max(1, state.get("active_interior_count", 0)) if window.short_history else 3
     trunc = sum(row["completed"] for row in _comparison_rows(outcome[2], state["truncation"]))
     pit = sum(row["completed"] for row in _comparison_rows(outcome[3], state["pit"]))
@@ -7738,7 +7735,11 @@ def _window_shortfall(outcome: tuple, state: Mapping[str, Any], meta: Mapping[st
         return None
     if trunc < min(n_truncations, 3, avail):
         return "insufficient_truncation_comparisons" if window.target else "insufficient_gate_evidence"
-    if pit_short:
+    # Negative I7 stops PIT sampling for nominal bars. Replay still needs the other checks above.
+    nominal_replay = (
+        outcome[8] is False and meta["bar_grid"] and meta["has_pit_fallback"] and meta["policy"] == "dynamic_pit"
+    )
+    if pit_short and not nominal_replay:
         return "insufficient_pit_comparisons" if window.target else "insufficient_gate_evidence"
     return None
 
