@@ -15,8 +15,12 @@ import pandas as pd
 from backtest_and_analysis.evaluation.batch_causal_gate import (
     BatchCausalGateResult,
     BatchSharedCausalGateContext,
+    _bool_mask_digest,
     _rebind_identical_ro_columns,
+    _scale_map_digest,
+    _str_set_digest,
     _timestamp_seq_digest,
+    _ts_key,
     batch_verify_factor_causality,
     get_active_batch_causal_gate_context,
 )
@@ -588,13 +592,121 @@ def _gate_find_dynamic_pool_boundary_cutoffs(
     return _find_dynamic_pool_boundary_cutoffs(factor, frame, times, cutoffs, interior)
 
 
-def _max_session_ts(frame: pd.DataFrame | None) -> pd.Timestamp | None:
+def _max_session_ts(frame: pd.DataFrame | None, mask: pd.Series | None = None) -> pd.Timestamp | None:
     if frame is None or frame.empty or "session_id" not in frame.columns:
         return None
-    sessions = frame["session_id"].dropna().astype(str)
-    if sessions.empty:
-        return None
-    return pd.Timestamp(sessions.max()).normalize()
+    col = frame["session_id"] if mask is None else frame.loc[mask, "session_id"]
+    sessions = col.dropna().astype(str)
+    return None if sessions.empty else pd.Timestamp(sessions.max()).normalize()
+
+
+def _probe_bar_key(bar_ctx: Mapping[str, Any]) -> str | None:
+    return bar_ctx.get("bar_cache_key") if (bar_ctx.get("clock_cacheable", True) or not bar_ctx["use_slot_clock"]) else None
+
+
+def _probe_pool_sig(factor: Any, gate_ctx: BatchSharedCausalGateContext | None) -> tuple[Any, ...] | str | None:
+    if gate_ctx is None: return None
+    return gate_ctx.pool_signature(factor) if _is_dynamic_pool_active(factor) else "static"
+
+
+def _prepare_bar_window_pair(factor: Any, bars: pd.DataFrame | None, window_raw: pd.DataFrame, calendars: Any, **kw: Any) -> tuple[pd.DataFrame | None, pd.DataFrame]:
+    win_in = _prepare_bar_window_input(factor, bars, window_raw, calendars, readonly_output=True, **kw)
+    return getattr(factor, "market_bars", None), win_in
+
+
+def _pristine_bar_pair(
+    gate_ctx: BatchSharedCausalGateContext | None, bar_key: str | None,
+    fallback_bars: pd.DataFrame | None, fallback_raw: pd.DataFrame, *, strip_cov: bool = True,
+) -> tuple[pd.DataFrame | None, pd.DataFrame]:
+    if gate_ctx is not None and bar_key is not None and (pair := gate_ctx.checkout_bar(bar_key)) is not None:
+        b, g = pair
+        if strip_cov and any(k in g.attrs for k in _RAW_COVERAGE_KEYS):
+            g.attrs = _strip_coverage_attrs(g.attrs)
+        return b, g
+    return fallback_bars, fallback_raw
+
+
+def _eval_cached_bar_pit_int(
+    factor: Any, bar_ctx: Mapping[str, Any], src_fn: Any, d: pd.Timestamp, scale_tag: str,
+    *, pit_factor_col: str, eval_bar_win: Any, bar_factor_frame: Any, return_unfiltered: bool = False,
+    mut_src_fn: Any = None, is_mut_branch: bool = False,
+) -> Any:
+    gate_ctx, pkey = get_active_batch_causal_gate_context(), _probe_bar_key(bar_ctx)
+    pool_sig = _probe_pool_sig(factor, gate_ctx)
+    pit_win, raw_times = bar_ctx["pit_win"], bar_ctx["raw_times"]
+    if gate_ctx is not None and pkey is not None and pool_sig is not None:
+        d_key = _ts_key(d)
+        pit_key = (pkey, "pit_int", d_key, pit_win, pit_factor_col, scale_tag, d_key, pool_sig, bool(bar_ctx["use_slot_clock"]))
+        if mut_src_fn is not None:
+            def _build_pit_quad() -> tuple[pd.DataFrame | None, pd.DataFrame, pd.DataFrame | None, pd.DataFrame]:
+                p_bars, p_raw = _pristine_bar_pair(gate_ctx, pkey, bar_ctx["bars"], bar_ctx["raw_work"])
+                rb, rg = _prepare_bar_window_pair(factor, p_bars, _slice_bar_pit_window(p_raw, raw_times, d, pit_win), bar_ctx["calendars"], pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=d)
+                mb, mg = _prepare_bar_window_pair(factor, p_bars, _slice_bar_pit_window(mut_src_fn(), raw_times, d, pit_win), bar_ctx["calendars"], pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=d)
+                return rb, rg, mb, mg
+            pair = gate_ctx.get_or_build_probe_frames(
+                pit_key, _build_pit_quad, kinds=("bars", "grid", "bars", "grid"),
+                checkout_idx=((2, 3) if is_mut_branch else (0, 1)),
+            )
+        else:
+            def _build_pit_int() -> tuple[pd.DataFrame | None, pd.DataFrame]:
+                p_bars, p_raw = _pristine_bar_pair(gate_ctx, pkey, bar_ctx["bars"], bar_ctx["raw_work"])
+                src_df = p_raw if scale_tag == "raw" else src_fn()
+                return _prepare_bar_window_pair(factor, p_bars, _slice_bar_pit_window(src_df, raw_times, d, pit_win), bar_ctx["calendars"], pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=d)
+            pair = gate_ctx.get_or_build_probe_pair(pit_key, _build_pit_int)
+        assert pair is not None and pair[1] is not None
+        _bind_bar_context(factor, pair[0], pair[1], bar_ctx["calendars"])
+        return _eval_bar_grid_factor_frame(factor, pair[1], bar_factor_frame=bar_factor_frame, return_unfiltered=return_unfiltered)
+    return eval_bar_win(_slice_bar_pit_window((mut_src_fn() if is_mut_branch and mut_src_fn is not None else src_fn()), raw_times, d, pit_win), d, return_unfiltered=return_unfiltered)
+
+
+def _eval_cached_bar_trunc(
+    factor: Any, bar_ctx: Mapping[str, Any], fixed_full_in: pd.DataFrame | None, fixed_full_bars: pd.DataFrame | None,
+    fixed_times: pd.Series | None, scoped_mask: pd.Series, tau: pd.Timestamp, allowed_stocks: set[str] | None,
+    *, pit_enabled: bool, pit_factor_col: str, eval_bar_win: Any, bar_factor_frame: Any, use_probe_cache: bool = True,
+) -> pd.DataFrame:
+    gate_ctx, pkey = (get_active_batch_causal_gate_context(), _probe_bar_key(bar_ctx)) if use_probe_cache else (None, None)
+    allowed_sig = _str_set_digest(allowed_stocks) if (gate_ctx is not None and pkey is not None) else None
+    raw_work, bars, calendars = bar_ctx["raw_work"], bar_ctx["bars"], bar_ctx["calendars"]
+    def _pre_adj(src_in: pd.DataFrame | None) -> pd.DataFrame | None:
+        if not pit_enabled: return None
+        assert src_in is not None and fixed_times is not None
+        pm = fixed_times.le(tau) & src_in["instrument_id"].isin(allowed_stocks) if allowed_stocks is not None else fixed_times.le(tau)
+        return src_in.loc[pm]
+    if gate_ctx is not None and pkey is not None and allowed_sig is not None:
+        max_k = _ts_key(bar_ctx["terminal_cutoff"] if bar_ctx["use_slot_clock"] else None)
+        t_key = (pkey, "1d_trunc", _ts_key(tau), allowed_sig, bool(pit_enabled), pit_factor_col, max_k, bool(bar_ctx["use_slot_clock"]))
+        def _build_trunc() -> tuple[pd.DataFrame | None, pd.DataFrame]:
+            p_bars, p_raw = _pristine_bar_pair(gate_ctx, pkey, bars, raw_work)
+            bl_key = bar_ctx.get("baseline_key")
+            bl_pair = gate_ctx.checkout_baseline(bl_key) if (pit_enabled and bl_key is not None) else None
+            src_bl_bars, src_bl_in = bl_pair if bl_pair is not None else (fixed_full_bars, fixed_full_in)
+            return _prepare_bar_window_pair(
+                factor, p_bars, p_raw.loc[scoped_mask].copy(), calendars,
+                pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=(tau if pit_enabled else None),
+                pre_adjusted=_pre_adj(src_bl_in), pre_adjusted_bars=(src_bl_bars if pit_enabled else None),
+            )
+        pair = gate_ctx.get_or_build_probe_pair(t_key, _build_trunc)
+        assert pair is not None
+        _bind_bar_context(factor, pair[0], pair[1], calendars)
+        return _eval_bar_grid_factor_frame(factor, pair[1], bar_factor_frame=bar_factor_frame)
+    return eval_bar_win(raw_work.loc[scoped_mask].copy(), tau if pit_enabled else None, pre_adj=_pre_adj(fixed_full_in), pre_bars=(fixed_full_bars if pit_enabled else None))
+
+
+def _gate_i7_scale_rounds(gate_ctx: BatchSharedCausalGateContext | None, meta_key: tuple[Any, ...] | None, *scale_frames: pd.DataFrame | None) -> tuple[list[dict[Any, float]], bool]:
+    if gate_ctx is not None and meta_key is not None:
+        def _build() -> tuple[tuple[tuple[tuple[Any, float], ...], ...], bool]:
+            rounds, covered = _build_i7_scale_rounds(*scale_frames)
+            return tuple(tuple(r.items()) for r in rounds), covered
+        stored, covered = gate_ctx.get_or_build_meta(meta_key, _build)
+        return [dict(r) for r in stored], covered
+    return _build_i7_scale_rounds(*scale_frames)
+
+
+def _gate_shock_bar_rows(gate_ctx: BatchSharedCausalGateContext | None, src_key: Any, shock_kind: str, sess_id: Any, df: pd.DataFrame, mask: pd.Series, *, pit_factor_col: str | None = None) -> pd.DataFrame:
+    if gate_ctx is not None and src_key is not None:
+        if (cached := gate_ctx.get_or_build_probe_frame((src_key, "shock", shock_kind, sess_id, _bool_mask_digest(mask), pit_factor_col), lambda: _shock_bar_rows(df, mask, pit_factor_col=pit_factor_col))) is not None:
+            return cached
+    return _shock_bar_rows(df, mask, pit_factor_col=pit_factor_col)
 
 
 def _prefix_dynamic_pool_parts(
@@ -932,6 +1044,7 @@ def _run_dynamic_pool_union_truncation(
     state: dict[str, Any],
     rtol: float,
     atol: float,
+    eval_trunc_mask_fn: Any = None,
 ) -> None:
     """Verify unfiltered union values persisted for T-1 reentry, scoped to prefix pool members <= tau."""
     with _unfiltered_pool_state(factor):
@@ -939,21 +1052,27 @@ def _run_dynamic_pool_union_truncation(
         for tau in cutoffs:
             if state["reason"] is not None:
                 break
-            sub_frame = full_frame.loc[times.le(tau)].copy()
-            with _scoped_dynamic_pool_prefix(factor, _max_session_ts(sub_frame), require_active=False) as allowed_stocks:
+            mask_tau = times.le(tau)
+            with _scoped_dynamic_pool_prefix(factor, _max_session_ts(full_frame, mask_tau), require_active=False) as allowed_stocks:
                 if not allowed_stocks:
                     continue
-                scoped = sub_frame.loc[sub_frame["instrument_id"].isin(allowed_stocks)].copy()
-                if scoped.empty:
+                scoped_mask = mask_tau & full_frame["instrument_id"].isin(allowed_stocks)
+                if not scoped_mask.any():
                     continue
-                union_trunc_df = eval_trunc_fn(scoped, tau, allowed_stocks)
-            union_full_slice = scoped[_BAR_KEYS].merge(union_full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+                if eval_trunc_mask_fn is not None:
+                    union_trunc_df = eval_trunc_mask_fn(scoped_mask, tau, allowed_stocks)
+                    scoped_keys = full_frame.loc[scoped_mask, _BAR_KEYS]
+                else:
+                    scoped = full_frame.loc[scoped_mask].copy()
+                    union_trunc_df = eval_trunc_fn(scoped, tau, allowed_stocks)
+                    scoped_keys = scoped[_BAR_KEYS]
+            union_full_slice = scoped_keys.merge(union_full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
             _record_compare(
                 state, union_full_slice, union_trunc_df, keys=_BAR_KEYS, cutoff=tau,
                 check_type="dynamic_pool_union_truncation", reason="lookahead_truncation_mismatch",
                 rtol=rtol, atol=atol,
             )
-            del sub_frame, scoped, union_trunc_df, union_full_slice
+            del scoped_keys, union_trunc_df, union_full_slice
         del union_full_df
 
 
@@ -1664,43 +1783,47 @@ _POWER_OF_TWO_EXPONENTS_LT1 = (-4, -3, -2, -1)
 _POWER_OF_TWO_EXPONENTS_GT1 = (1, 2, 3, 4)
 
 
-def _mutate_global_factor_scale(
-    raw: pd.DataFrame, pit_factor_col: str, rng: np.random.Generator,
-) -> tuple[pd.DataFrame | None, bool]:
-    """Scale the entire factor column by exact powers of 2 per stock (eliminating 1-ULP rank flips)."""
-    if pit_factor_col not in raw.columns or raw.empty:
-        return None, False
+def _draw_global_factor_scale_spec(
+    raw: pd.DataFrame | Callable[[], pd.DataFrame], pit_factor_col: str, rng: np.random.Generator,
+    *, gate_ctx: BatchSharedCausalGateContext | None = None, meta_key: tuple[Any, ...] | None = None,
+) -> tuple[dict[Any, float] | float | None, str | None, bool]:
+    """Draw exact power-of-2 global scale spec from rng without mutating raw."""
+    def _scan_meta() -> tuple[bool, str | None, tuple[Any, ...]]:
+        df = raw() if callable(raw) else raw
+        if pit_factor_col not in df.columns or df.empty: return False, None, ()
+        numeric = pd.to_numeric(df[pit_factor_col], errors="coerce")
+        valid = numeric.notna() & np.isfinite(numeric) & numeric.gt(0)
+        if not valid.any(): return False, None, ()
+        if (scol := next((c for c in ("instrument_id", "code", "stock_code") if c in df.columns), None)) is None: return True, None, ()
+        return True, scol, tuple(sorted(df.loc[valid, scol].dropna().unique().tolist(), key=str))
+    has_valid, sym_col, valid_syms = gate_ctx.get_or_build_meta(meta_key, _scan_meta) if (gate_ctx is not None and meta_key is not None) else _scan_meta()
+    if not has_valid: return None, None, False
+    if sym_col is None: return float(np.ldexp(1.0, int(rng.choice(_POWER_OF_TWO_EXPONENTS_GT1)))), None, True
+    return {sym: float(np.ldexp(1.0, int(rng.choice(_POWER_OF_TWO_EXPONENTS_LT1 if idx % 2 == 0 else _POWER_OF_TWO_EXPONENTS_GT1)))) for idx, sym in enumerate(valid_syms)}, sym_col, True
+
+
+def _apply_global_factor_scale_spec(raw: pd.DataFrame, pit_factor_col: str, sym_col: str | None, scale_spec: dict[Any, float] | float) -> pd.DataFrame:
     numeric = pd.to_numeric(raw[pit_factor_col], errors="coerce")
     valid = numeric.notna() & np.isfinite(numeric) & numeric.gt(0)
-    if not valid.any():
-        return None, False
-    sym_col = next((col for col in ("instrument_id", "code", "stock_code") if col in raw.columns), None)
     mutated = raw.copy()
-    if sym_col is None:
-        exp = int(rng.choice(_POWER_OF_TWO_EXPONENTS_GT1))
-        _perturb_future_factor(mutated, valid, pit_factor_col, uniform_scale=float(np.ldexp(1.0, exp)))
-    else:
-        valid_syms = sorted(raw.loc[valid, sym_col].dropna().unique().tolist(), key=str)
-        scale_map = {
-            sym: float(
-                np.ldexp(
-                    1.0,
-                    int(rng.choice(_POWER_OF_TWO_EXPONENTS_LT1 if idx % 2 == 0 else _POWER_OF_TWO_EXPONENTS_GT1)),
-                )
-            )
-            for idx, sym in enumerate(valid_syms)
-        }
-        _perturb_future_factor(mutated, valid, pit_factor_col, scale_map=scale_map)
-    return mutated, True
+    _perturb_future_factor(mutated, valid, pit_factor_col, **({"uniform_scale": float(scale_spec)} if sym_col is None else {"scale_map": scale_spec}))
+    return mutated
+
+
+def _mutate_global_factor_scale(raw: pd.DataFrame, pit_factor_col: str, rng: np.random.Generator) -> tuple[pd.DataFrame | None, bool]:
+    """Scale the entire factor column by exact powers of 2 per stock (eliminating 1-ULP rank flips)."""
+    scale_spec, sym_col, ok = _draw_global_factor_scale_spec(raw, pit_factor_col, rng)
+    return (_apply_global_factor_scale_spec(raw, pit_factor_col, sym_col, scale_spec), True) if (ok and scale_spec is not None) else (None, False)
 
 
 def _run_global_factor_scale_probe(
     raw: pd.DataFrame, pit_factor_col: str, base_full: pd.DataFrame, *,
     keys: list[str] | None, cutoff: pd.Timestamp, eval_probe_fn: Any, rng: np.random.Generator,
     state: dict[str, Any], checks: list[str], rtol: float, atol: float,
+    mutated_override: tuple[pd.DataFrame | None, bool] | None = None,
 ) -> pd.DataFrame | None:
     """Verify PIT outputs are invariant to per-stock exact power-of-2 scaling of the factor column."""
-    mutated, ok = _mutate_global_factor_scale(raw, pit_factor_col, rng)
+    mutated, ok = mutated_override if mutated_override is not None else _mutate_global_factor_scale(raw, pit_factor_col, rng)
     if not ok or mutated is None:
         return None
     checks.append("global_factor_scale_probe")
@@ -1920,6 +2043,7 @@ def _measure_price_scale_invariant(
     factor: Any, *, pit_cutoffs: list[pd.Timestamp], scale_frames: tuple[pd.DataFrame | None, ...],
     eval_pit_pair_fn: Any, eval_full_scaled_fn: Any, full_out: pd.DataFrame,
     state: dict[str, Any], checks: list[str], cutoff_label: str, rtol: float, atol: float, wide: bool = False,
+    scale_rounds_override: tuple[list[dict[Any, float]], bool] | None = None,
 ) -> bool | None:
     """Measure I7 price-scale invariance via sampled PIT anchors + base-24 dyadic (P*k_i, V/k_i) rounds."""
     checks.append("price_scale_invariant_probe")
@@ -1943,7 +2067,7 @@ def _measure_price_scale_invariant(
 
     if not _has_finite_obs(full_out, wide=wide):
         return None
-    scale_rounds, covered = _build_i7_scale_rounds(*scale_frames)
+    scale_rounds, covered = scale_rounds_override if scale_rounds_override is not None else _build_i7_scale_rounds(*scale_frames)
     if not covered or not scale_rounds:
         return None
     if not _has_price_or_volume_columns(*scale_frames):
@@ -4058,12 +4182,14 @@ def _run_dynamic_bar_truncation_checks(
     max_cutoff = bar_ctx["terminal_cutoff"] if use_slot_clock else None
 
     gate_ctx, bar_cache_key = get_active_batch_causal_gate_context(), bar_ctx.get("bar_cache_key")
+    baseline_key: str | None = None
     if pit_enabled and gate_ctx is not None and bar_cache_key is not None:
         baseline_key = f"{bar_cache_key}|pit_baseline_v1|{pit_factor_col}|{_normalize_as_of_key(max_cutoff)}"
         def _build_pit_baseline() -> tuple[pd.DataFrame | None, pd.DataFrame]:
             adj_in = _prepare_bar_window_input(factor, bars, raw_work, calendars, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=max_cutoff, readonly_output=True)
             return getattr(factor, "market_bars", None), adj_in
         fixed_full_bars, fixed_full_in = gate_ctx.get_or_build_baseline(baseline_key, _build_pit_baseline)
+        bar_ctx["baseline_key"] = baseline_key
         _bind_bar_context(factor, fixed_full_bars, fixed_full_in, calendars)
     elif pit_enabled:
         fixed_full_in = _prepare_bar_window_input(factor, bars, raw_work.copy(), calendars, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=max_cutoff)
@@ -4076,24 +4202,18 @@ def _run_dynamic_bar_truncation_checks(
         else None
     )
 
-    def _eval_bar_trunc(tau: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame]:
-        sub_raw = raw_work.loc[raw_times.le(tau)].copy()
-        with _scoped_dynamic_pool_prefix(factor, _max_session_ts(sub_raw)) as allowed_stocks:
-            scoped_raw = (
-                sub_raw.loc[sub_raw["instrument_id"].isin(allowed_stocks)].copy()
-                if allowed_stocks is not None
-                else sub_raw
+    def _eval_bar_trunc(tau: pd.Timestamp, *, use_probe_cache: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
+        mask_tau = raw_times.le(tau)
+        with _scoped_dynamic_pool_prefix(factor, _max_session_ts(raw_work, mask_tau)) as allowed_stocks:
+            scoped_mask = mask_tau & raw_work["instrument_id"].isin(allowed_stocks) if allowed_stocks is not None else mask_tau
+            sub_out = _eval_cached_bar_trunc(
+                factor, bar_ctx, fixed_full_in, fixed_full_bars, fixed_times, scoped_mask, tau, allowed_stocks,
+                pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, eval_bar_win=eval_bar_win,
+                bar_factor_frame=bar_factor_frame, use_probe_cache=use_probe_cache,
             )
-            if pit_enabled:
-                assert fixed_full_in is not None and fixed_times is not None
-                pre_adj_slice = fixed_full_in.loc[fixed_times.le(tau)]
-                if allowed_stocks is not None:
-                    pre_adj_slice = pre_adj_slice.loc[pre_adj_slice["instrument_id"].isin(allowed_stocks)]
-                sub_out = eval_bar_win(scoped_raw, tau, pre_adj=pre_adj_slice, pre_bars=fixed_full_bars)
-            else:
-                sub_out = eval_bar_win(scoped_raw, None)
+        sub_raw = raw_work.loc[mask_tau, _BAR_KEYS]
         if _is_dynamic_pool_active(factor):
-            sub_out = sub_raw[_BAR_KEYS].merge(sub_out, on=_BAR_KEYS, how="left", validate="one_to_one")
+            sub_out = sub_raw.merge(sub_out, on=_BAR_KEYS, how="left", validate="one_to_one")
         return sub_raw, sub_out
 
     first_tau = _pick_pre_eval_cutoff(
@@ -4104,12 +4224,14 @@ def _run_dynamic_bar_truncation_checks(
     sub_pair_0 = _eval_bar_trunc(first_tau) if first_tau is not None else None
     if pit_enabled:
         assert fixed_full_in is not None
-        _bind_bar_context(factor, fixed_full_bars, fixed_full_in, calendars)
-        if gate_ctx is not None and bar_cache_key is not None:
-            full_eval_in = fixed_full_in.copy(deep=False)
+        if gate_ctx is not None and baseline_key is not None and (iso_bl := gate_ctx.checkout_baseline(baseline_key)) is not None:
+            full_eval_bars, full_eval_in = iso_bl
+        elif gate_ctx is not None and bar_cache_key is not None:
+            full_eval_bars, full_eval_in = fixed_full_bars, fixed_full_in.copy(deep=False)
             full_eval_in.attrs = _clone_slot_attrs(dict(fixed_full_in.attrs))
         else:
-            full_eval_in = fixed_full_in.copy()
+            full_eval_bars, full_eval_in = fixed_full_bars, fixed_full_in.copy()
+        _bind_bar_context(factor, full_eval_bars, full_eval_in, calendars)
         if _is_dynamic_pool_active(factor) and getattr(factor, "dynamic_pool_mode", "factor") == "factor":
             full_df, bar_ctx["full_union_df"] = _eval_bar_grid_factor_frame(
                 factor, full_eval_in, bar_factor_frame=bar_factor_frame, return_unfiltered=True,
@@ -4228,7 +4350,7 @@ def _run_dynamic_bar_future_and_scale_probes(
         _run_future_factor_probe(
             probe_src, probe_times.gt(probe_tau), pit_factor_col, probe_tau, keys=_BAR_KEYS,
             eval_probe_fn=_eval_mut_bar,
-            base_slice_fn=lambda: pkeys.merge(eval_bar_trunc(probe_tau)[1], on=_BAR_KEYS, how="left", validate="one_to_one"),
+            base_slice_fn=lambda: pkeys.merge(eval_bar_trunc(probe_tau, use_probe_cache=False)[1], on=_BAR_KEYS, how="left", validate="one_to_one"),
             state=state, checks=checks, rtol=rtol, atol=atol,
         )
 
@@ -4244,20 +4366,48 @@ def _run_dynamic_bar_future_and_scale_probes(
     pit_cutoffs: list[pd.Timestamp] = []
 
     if pit_enabled and state["reason"] is None and cutoffs:
+        gate_ctx, probe_bar_key, bars = get_active_batch_causal_gate_context(), _probe_bar_key(bar_ctx), bar_ctx["bars"]
         full_union_df = bar_ctx.get("full_union_df")
         union_pit_ok = True if full_union_df is not None else None
         bar_pit_union_cache: dict[pd.Timestamp, pd.DataFrame] = {}
 
+        gfs_scale_digest: str | None = None
+        mut_override: tuple[pd.DataFrame | None, bool] | None = None
+        mutated_raw_box: list[pd.DataFrame | None] = [None]
+        gfs_sym_col: str | None = None
+        gfs_scale_spec: dict[Any, float] | float | None = None
+        if gate_ctx is not None and probe_bar_key is not None:
+            gfs_scale_spec, gfs_sym_col, gfs_ok = _draw_global_factor_scale_spec(
+                raw_work, pit_factor_col, rng, gate_ctx=gate_ctx, meta_key=("gfs_valid_syms_1d_v1", probe_bar_key, pit_factor_col),
+            )
+            gfs_scale_digest = _scale_map_digest(gfs_scale_spec) if (gfs_ok and gfs_scale_spec is not None) else None
+            mut_override = (raw_work, True) if gfs_scale_digest is not None else (None, False)
+
+        def _get_mutated_raw(fallback: pd.DataFrame) -> pd.DataFrame:
+            if gfs_scale_spec is None: return fallback
+            if mutated_raw_box[0] is None:
+                _, p_raw = _pristine_bar_pair(gate_ctx, probe_bar_key, bars, raw_work)
+                mutated_raw_box[0] = _apply_global_factor_scale_spec(p_raw, pit_factor_col, gfs_sym_col, gfs_scale_spec)
+            return mutated_raw_box[0]
+
         def _eval_global_mut(mut: pd.DataFrame) -> pd.DataFrame:
             nonlocal union_pit_ok
-            if full_union_df is None:
-                return eval_bar_win(mut, max_cutoff)
-            masked_m, unfilt_m = eval_bar_win(mut, max_cutoff, return_unfiltered=True)
-            ok_u, _, _, _ = _compare_long_values(
-                full_union_df, unfilt_m, keys=_BAR_KEYS, cutoff_label=_format_ts(cutoffs[-1]),
-                check_type="global_factor_scale_probe", rtol=rtol, atol=atol,
-            )
-            if not ok_u:
+            if gate_ctx is not None and probe_bar_key is not None and gfs_scale_digest is not None:
+                def _build_gfs() -> tuple[pd.DataFrame | None, pd.DataFrame]:
+                    p_bars, _ = _pristine_bar_pair(gate_ctx, probe_bar_key, bars, raw_work)
+                    return _prepare_bar_window_pair(factor, p_bars, _get_mutated_raw(mut), calendars, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=max_cutoff)
+                pair = gate_ctx.get_or_build_probe_pair(
+                    (probe_bar_key, "1d_gfs_prep", pit_factor_col, gfs_scale_digest, _ts_key(max_cutoff)),
+                    _build_gfs,
+                )
+                assert pair is not None
+                _bind_bar_context(factor, pair[0], pair[1], calendars)
+                res = _eval_bar_grid_factor_frame(factor, pair[1], bar_factor_frame=bar_factor_frame, return_unfiltered=(full_union_df is not None))
+            else:
+                res = eval_bar_win(mut, max_cutoff, return_unfiltered=(full_union_df is not None))
+            if full_union_df is None: return res
+            masked_m, unfilt_m = res
+            if not _compare_long_values(full_union_df, unfilt_m, keys=_BAR_KEYS, cutoff_label=_format_ts(cutoffs[-1]), check_type="global_factor_scale_probe", rtol=rtol, atol=atol)[0]:
                 union_pit_ok = False
             del unfilt_m
             return masked_m
@@ -4265,13 +4415,11 @@ def _run_dynamic_bar_future_and_scale_probes(
         mutated_bar_raw = _run_global_factor_scale_probe(
             raw_work, pit_factor_col, full_df, keys=_BAR_KEYS, cutoff=cutoffs[-1],
             eval_probe_fn=_eval_global_mut, rng=rng, state=state, checks=checks, rtol=rtol, atol=atol,
+            mutated_override=mut_override,
         )
         if mutated_bar_raw is not None and state["reason"] is None and len(cutoffs) >= 2:
             if bar_ctx["sample_active"]:
-                pts = _build_interior_pit_pts(
-                    split_bar_cutoffs, period_bar_cutoffs, active_bar_probe_tau, trunc_cutoffs,
-                    n_pit_samples=n_pit_samples, active=active,
-                )
+                pts = _build_interior_pit_pts(split_bar_cutoffs, period_bar_cutoffs, active_bar_probe_tau, trunc_cutoffs, n_pit_samples=n_pit_samples, active=active)
             else:
                 pts = _build_interior_pit_pts(pit_candidates, period_bar_cutoffs, active_bar_probe_tau, trunc_cutoffs)
             pending_union_raw: dict[pd.Timestamp, pd.DataFrame] = {}
@@ -4279,27 +4427,30 @@ def _run_dynamic_bar_future_and_scale_probes(
             def _store_trimmed_bar_pit(d: pd.Timestamp, raw_out: pd.DataFrame) -> None:
                 bar_pit_cache[d] = _trim_bar_pit_cache_entry(raw_work, raw_times, d, raw_out)
 
+            pit_pair_tag = gfs_scale_digest if gfs_scale_digest is not None else "mut"
+            mut_raw_fn = lambda: _get_mutated_raw(mutated_bar_raw)
+
             def _eval_int_raw(d: pd.Timestamp) -> pd.DataFrame:
-                win = _slice_bar_pit_window(raw_work, raw_times, d, pit_win)
-                if full_union_df is None:
-                    return eval_bar_win(win, d)
-                masked_r, unfilt_r = eval_bar_win(win, d, return_unfiltered=True)
-                pending_union_raw[d] = unfilt_r
-                return masked_r
+                res = _eval_cached_bar_pit_int(
+                    factor, bar_ctx, lambda: raw_work, d, pit_pair_tag, pit_factor_col=pit_factor_col,
+                    eval_bar_win=eval_bar_win, bar_factor_frame=bar_factor_frame, return_unfiltered=(full_union_df is not None),
+                    mut_src_fn=mut_raw_fn, is_mut_branch=False,
+                )
+                if full_union_df is None: return res
+                pending_union_raw[d] = res[1]
+                return res[0]
 
             def _eval_int_mut(d: pd.Timestamp) -> pd.DataFrame:
                 nonlocal union_pit_ok
-                win = _slice_bar_pit_window(mutated_bar_raw, raw_times, d, pit_win)
-                if full_union_df is None:
-                    return eval_bar_win(win, d)
-                masked_m, unfilt_m = eval_bar_win(win, d, return_unfiltered=True)
-                raw_u = pending_union_raw.pop(d, None)
-                if raw_u is not None:
-                    ok_u, _, _, _ = _compare_long_values(
-                        raw_u, unfilt_m, keys=_BAR_KEYS, cutoff_label=_format_ts(d),
-                        check_type="global_factor_scale_probe", rtol=rtol, atol=atol,
-                    )
-                    if not ok_u:
+                res = _eval_cached_bar_pit_int(
+                    factor, bar_ctx, mut_raw_fn, d, pit_pair_tag, pit_factor_col=pit_factor_col,
+                    eval_bar_win=eval_bar_win, bar_factor_frame=bar_factor_frame, return_unfiltered=(full_union_df is not None),
+                    mut_src_fn=mut_raw_fn, is_mut_branch=True,
+                )
+                if full_union_df is None: return res
+                masked_m, unfilt_m = res
+                if (raw_u := pending_union_raw.pop(d, None)) is not None:
+                    if not _compare_long_values(raw_u, unfilt_m, keys=_BAR_KEYS, cutoff_label=_format_ts(d), check_type="global_factor_scale_probe", rtol=rtol, atol=atol)[0]:
                         union_pit_ok = False
                     bar_pit_union_cache[d] = _trim_bar_pit_cache_entry(raw_work, raw_times, d, raw_u)
                     del raw_u
@@ -4307,14 +4458,13 @@ def _run_dynamic_bar_future_and_scale_probes(
                 return masked_m
 
             pit_cutoffs = _run_interior_global_scale_checks(
-                pts, keys=_BAR_KEYS,
-                eval_raw_fn=_eval_int_raw,
-                eval_mut_fn=_eval_int_mut,
+                pts, keys=_BAR_KEYS, eval_raw_fn=_eval_int_raw, eval_mut_fn=_eval_int_mut,
                 state=state, rtol=rtol, atol=atol, on_cutoff_compared=_store_trimmed_bar_pit,
             )
             pending_union_raw.clear()
         bar_ctx["union_pit_ok"] = union_pit_ok
         bar_ctx["bar_pit_union_cache"] = bar_pit_union_cache
+        mutated_raw_box.clear()
         del mutated_bar_raw
 
     return active_bar_probe_tau, pit_cutoffs, pit_candidates, split_bar_cutoffs
@@ -4420,11 +4570,9 @@ def _run_dynamic_bar_i7_probe(
     rtol: float,
     atol: float,
 ) -> bool | None:
-    raw_work = bar_ctx["raw_work"]
-    calendars = bar_ctx["calendars"]
-    raw_times = bar_ctx["raw_times"]
-    cutoffs = bar_ctx["cutoffs"]
-    pit_win = bar_ctx["pit_win"]
+    raw_work, calendars, raw_times, cutoffs = bar_ctx["raw_work"], bar_ctx["calendars"], bar_ctx["raw_times"], bar_ctx["cutoffs"]
+    max_cutoff_key = _ts_key(bar_ctx["terminal_cutoff"] if bar_ctx["use_slot_clock"] else None)
+    gate_ctx, probe_bar_key = get_active_batch_causal_gate_context(), _probe_bar_key(bar_ctx)
 
     i7_bar_pts = _distinct_split_sample_cutoffs(
         raw_work, raw_times, pit_cutoffs, pit_candidates, set(split_bar_cutoffs), pit_factor_col, n_pit_samples,
@@ -4440,14 +4588,12 @@ def _run_dynamic_bar_i7_probe(
         pit_d = bar_pit_cache.get(d)
         pit_union_d = bar_pit_union_cache.get(d) if full_union_df is not None else None
         if pit_d is None:
-            win = _slice_bar_pit_window(raw_work, raw_times, d, pit_win)
+            res = _eval_cached_bar_pit_int(factor, bar_ctx, lambda: raw_work, d, "raw", pit_factor_col=pit_factor_col, eval_bar_win=eval_bar_win, bar_factor_frame=bar_factor_frame, return_unfiltered=(full_union_df is not None))
             if full_union_df is not None:
-                masked_d, unfilt_d = eval_bar_win(win, d, return_unfiltered=True)
-                pit_d = _trim_bar_pit_cache_entry(raw_work, raw_times, d, masked_d)
-                pit_union_d = _trim_bar_pit_cache_entry(raw_work, raw_times, d, unfilt_d)
-                del masked_d, unfilt_d
+                pit_d = _trim_bar_pit_cache_entry(raw_work, raw_times, d, res[0])
+                pit_union_d = _trim_bar_pit_cache_entry(raw_work, raw_times, d, res[1])
             else:
-                pit_d = _trim_bar_pit_cache_entry(raw_work, raw_times, d, eval_bar_win(win, d))
+                pit_d = _trim_bar_pit_cache_entry(raw_work, raw_times, d, res)
         else:
             aligned_pit, _, _ = _keys_equal_aligned(dkeys, pit_d, _BAR_KEYS)
             if not aligned_pit:
@@ -4471,14 +4617,24 @@ def _run_dynamic_bar_i7_probe(
         full_plain.attrs = {}
         return pit_d, dkeys.merge(full_plain, on=_BAR_KEYS, how="left", validate="one_to_one")
 
+    i7_round_idx = 0
+
     def _bar_scaled_full(s_map: Mapping[Any, float]) -> pd.DataFrame | None:
+        nonlocal i7_round_idx
+        r_idx = i7_round_idx; i7_round_idx += 1
         assert fixed_full_in is not None
-        scaled_in, did_grid = _apply_i7_price_volume_scale(fixed_full_in, s_map)
-        scaled_bars, did_bars = (
-            _apply_i7_price_volume_scale(fixed_full_bars, s_map) if fixed_full_bars is not None else (None, False)
+        def _build_i7() -> tuple[pd.DataFrame | None, pd.DataFrame] | None:
+            bl_pair = gate_ctx.checkout_baseline(bl_k) if (gate_ctx is not None and (bl_k := bar_ctx.get("baseline_key")) is not None) else None
+            src_bars, src_in = bl_pair if bl_pair is not None else (fixed_full_bars, fixed_full_in)
+            s_in, dg = _apply_i7_price_volume_scale(src_in, s_map)
+            s_bars, db = _apply_i7_price_volume_scale(src_bars, s_map) if src_bars is not None else (None, False)
+            return (s_bars, s_in) if (dg or db) else None
+        pair = (
+            gate_ctx.get_or_build_probe_pair((probe_bar_key, "1d_i7", r_idx, _scale_map_digest(s_map), pit_factor_col, max_cutoff_key), _build_i7)
+            if (gate_ctx is not None and probe_bar_key is not None) else _build_i7()
         )
-        if not (did_grid or did_bars):
-            return None
+        if pair is None: return None
+        scaled_bars, scaled_in = pair
         _bind_bar_context(factor, scaled_bars, scaled_in, calendars)
         if full_union_df is not None:
             out, unfilt_s = _eval_bar_grid_factor_frame(
@@ -4504,11 +4660,17 @@ def _run_dynamic_bar_i7_probe(
         del scaled_in, scaled_bars
         return out
 
+    i7_rounds_override = (
+        _gate_i7_scale_rounds(gate_ctx, ("i7_rounds_v1", probe_bar_key, "1d_i7", pit_factor_col, max_cutoff_key), fixed_full_in, fixed_full_bars)
+        if (gate_ctx is not None and probe_bar_key is not None)
+        else None
+    )
     psi = _measure_price_scale_invariant(
         factor, pit_cutoffs=i7_bar_pts, scale_frames=(fixed_full_in, fixed_full_bars),
         eval_pit_pair_fn=_bar_pit_pair, eval_full_scaled_fn=_bar_scaled_full,
         full_out=full_df, state=state, checks=checks,
         cutoff_label=_format_ts(cutoffs[-1]) if cutoffs else "", rtol=rtol, atol=atol,
+        scale_rounds_override=i7_rounds_override,
     )
     if full_union_df is not None:
         needs_scale_rounds = _has_price_or_volume_columns(fixed_full_in, fixed_full_bars)
@@ -4587,6 +4749,7 @@ def _run_stage1_dynamic_pool_isolation_probe(
     c_sessions: list[str], c_pools: list[str], sess_avail: Mapping[str, Any], pit_factor_col: str,
     run_s1: Callable[..., pd.DataFrame], rec_s1: Callable[..., bool],
     state: dict[str, Any], checks: list[str], budget: dict[str, int],
+    *, gate_ctx: BatchSharedCausalGateContext | None = None, chunk_bl_key: str | None = None,
 ) -> None:
     """Probe Stage-1 reduce_intraday_session against out-of-pool, ghost, and future-member contamination."""
     if not f_cols or state["reason"] is not None or c_in.empty:
@@ -4666,7 +4829,10 @@ def _run_stage1_dynamic_pool_isolation_probe(
         s_mg = _append_ghost_out_of_pool_instrument(bar_bridge.mask_bar_grid_out_of_pool(s_in, pm_s) if has_oop else s_in)
         _cmp_subset(s_mg, s_ref, in_ids, s, "stage1_dynamic_pool_out_of_pool_isolation")
         if state["reason"] is None and has_oop:
-            _cmp_subset(_shock_bar_rows(s_in, pd.Series(~pm_s, index=s_in.index), pit_factor_col=pit_factor_col), s_ref, in_ids, s, "stage1_dynamic_pool_out_of_pool_isolation")
+            _cmp_subset(
+                _gate_shock_bar_rows(gate_ctx, chunk_bl_key, "s1_dyn_pool_oop", s, s_in, pd.Series(~pm_s, index=s_in.index), pit_factor_col=pit_factor_col),
+                s_ref, in_ids, s, "stage1_dynamic_pool_out_of_pool_isolation",
+            )
         budget[key] += 1
         if not is_pb:
             break
@@ -4783,14 +4949,17 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
     par_min_chunks = 2 if n_chunks >= 2 else 1
     declared_wb = max(pit_replay.resolve_warmup_sessions(factor), intraday_streaming.resolve_overlap_sessions(factor) or 0)
     par_max_sessions = min(len(all_sessions), min(260, max(85, 2 * chunk_sessions, declared_wb + chunk_sessions + 2)))
-    par_raw_parts, par_bars_parts, par_red_parts, par_cals = [], [], [], {}
+    par_raw_parts, par_bars_parts, par_red_parts, par_cals, par_bar_keys = [], [], [], {}, []
     par_last_raw_attrs, par_last_bars_attrs, par_sessions_count, par_has_split = {}, {}, 0, False
 
     s1_dyn_budget = {"raw": 0, "raw_pool": 0, "future": 0, "future_pool": 0, "oop": 0, "oop_pool": 0, "ghost_only": 0}
     checked_unobs, checked_shock = False, False
-    stage1_psi, stage1_scale_obs, stage1_pit_cutoffs, stage1_pit_prios, prev_fac, prev_c_in = None, False, [], [], {}, None
+    stage1_psi, stage1_scale_obs, stage1_pit_cutoffs, stage1_pit_prios, prev_fac, prev_c_in, prev_bl_key = None, False, [], [], {}, None, None
 
-    def _probe_one_pit_session(s: str, src_bars: pd.DataFrame, src_raw: pd.DataFrame, src_in: pd.DataFrame, src_cals: Any, src_red: pd.DataFrame, f_cols_s: list[str], *, prio: int = 0) -> None:
+    def _probe_one_pit_session(
+        s: str, src_bars: pd.DataFrame, src_raw: pd.DataFrame, src_in: pd.DataFrame, src_cals: Any, src_red: pd.DataFrame, f_cols_s: list[str],
+        *, prio: int = 0, p_gate_ctx: BatchSharedCausalGateContext | None = None, chunk_bar_key: str | None = None, chunk_bl_key: str | None = None, chunk_cc: Any = None,
+    ) -> None:
         nonlocal stage1_psi, stage1_scale_obs, pit_shortfall
         probed_s.add(s)
         single_in = src_in.loc[src_in["session_id"].astype(str).eq(s)].copy()
@@ -4799,26 +4968,52 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
             if s in planned_pit_set: pit_shortfall += 1
             return
         s_label = _format_ts(sess_avail[s])
+        s_as_of_key = _ts_key(sess_avail[s])
         single_red = src_red.loc[src_red["session_id"].astype(str).eq(s)].reset_index(drop=True)
-        s_raw = src_raw.loc[src_raw["session_id"].astype(str).eq(s)].copy()
-        if "session_id" in src_bars.columns:
-            saved_cb_attrs = src_bars.attrs; src_bars.attrs = {}
-            try: s_bars = src_bars.loc[src_bars["session_id"].astype(str).eq(s)].copy(deep=False)
-            finally: src_bars.attrs = saved_cb_attrs
-            if saved_cb_attrs: s_bars.attrs = _clone_slot_attrs(saved_cb_attrs)
-        else:
-            s_bars = src_bars
-        mut_f, f_ok = _mutate_global_factor_scale(s_raw, pit_factor_col, rng)
-        s_own_red = _run_s1(_prepare_bar_window_input(factor, s_bars, s_raw, src_cals, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=sess_avail[s]), True)
-        if f_ok and mut_f is not None:
-            _rec_s1(_run_s1(_prepare_bar_window_input(factor, s_bars, mut_f, src_cals, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=sess_avail[s]), True), s_own_red, f_cols_s, s_label, "global_factor_scale_probe", "lookahead_global_factor_scale_mismatch")
+        s_cache: list[tuple[pd.DataFrame, pd.DataFrame] | None] = [None]
+
+        def _get_s_raw_bars() -> tuple[pd.DataFrame, pd.DataFrame]:
+            if s_cache[0] is None:
+                sr = src_raw.loc[src_raw["session_id"].astype(str).eq(s)].copy()
+                if "session_id" in src_bars.columns:
+                    saved_a = src_bars.attrs; src_bars.attrs = {}
+                    try: sb = src_bars.loc[src_bars["session_id"].astype(str).eq(s)].copy(deep=False)
+                    finally: src_bars.attrs = saved_a
+                    if saved_a: sb.attrs = _clone_slot_attrs(saved_a)
+                else: sb = src_bars
+                s_cache[0] = (sr, sb)
+            return s_cache[0]
+
+        use_p = p_gate_ctx is not None and chunk_bar_key is not None
+        scale_spec, sym_col, f_ok = _draw_global_factor_scale_spec(
+            lambda: _get_s_raw_bars()[0], pit_factor_col, rng,
+            gate_ctx=(p_gate_ctx if use_p else None), meta_key=(("gfs_valid_syms_5m_v1", chunk_bar_key, s, pit_factor_col) if use_p else None),
+        )
+        def _prep_s_pair(mut: bool) -> tuple[pd.DataFrame | None, pd.DataFrame]:
+            sr, sb = _get_s_raw_bars()
+            raw_use = _apply_global_factor_scale_spec(sr, pit_factor_col, sym_col, scale_spec) if mut else sr  # type: ignore[arg-type]
+            return _prepare_bar_window_pair(factor, sb, raw_use, src_cals, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=sess_avail[s])
+        own_pair = p_gate_ctx.get_or_build_probe_pair((chunk_bar_key, "5m_pit_sess", s, "raw", pit_factor_col, s_as_of_key), lambda: _prep_s_pair(False)) if use_p else _prep_s_pair(False)  # type: ignore[union-attr]
+        assert own_pair is not None
+        _bind_bar_context(factor, own_pair[0], own_pair[1], src_cals)
+        s_own_red = _run_s1(own_pair[1], True)
+        if f_ok and scale_spec is not None:
+            mut_pair = p_gate_ctx.get_or_build_probe_pair((chunk_bar_key, "5m_pit_sess", s, _scale_map_digest(scale_spec), pit_factor_col, s_as_of_key), lambda: _prep_s_pair(True)) if use_p else _prep_s_pair(True)  # type: ignore[union-attr]
+            assert mut_pair is not None
+            _bind_bar_context(factor, mut_pair[0], mut_pair[1], src_cals)
+            _rec_s1(_run_s1(mut_pair[1], True), s_own_red, f_cols_s, s_label, "global_factor_scale_probe", "lookahead_global_factor_scale_mismatch")
         if state["reason"] is None and stage1_psi is not False:
-            scale_rounds, covered = _build_i7_scale_rounds(single_in)
+            cc_key = _ts_key(chunk_cc)
+            scale_rounds, covered = _gate_i7_scale_rounds(p_gate_ctx, (("i7_rounds_v1", chunk_bar_key, ("5m_i7", s), pit_factor_col, cc_key) if use_p else None), single_in)
             if covered and scale_rounds:
                 fin_s = 0
-                for s_map in scale_rounds:
-                    sc_in, did_sc = _apply_i7_price_volume_scale(single_in, s_map)
-                    if not did_sc: continue
+                for r_idx, s_map in enumerate(scale_rounds):
+                    def _mk_i7(sm: Mapping[Any, float] = s_map) -> pd.DataFrame | None:
+                        base_i7 = (iso[1].loc[iso[1]["session_id"].astype(str).eq(s)] if (use_p and chunk_bl_key is not None and (iso := p_gate_ctx.checkout_baseline(chunk_bl_key)) is not None) else single_in)  # type: ignore[union-attr]
+                        res = _apply_i7_price_volume_scale(base_i7, sm)
+                        return res[0] if res[1] else None
+                    sc_in = p_gate_ctx.get_or_build_probe_frame((chunk_bar_key, ("5m_i7", s), r_idx, _scale_map_digest(s_map), pit_factor_col, cc_key), _mk_i7) if use_p else _mk_i7()  # type: ignore[union-attr]
+                    if sc_in is None: continue
                     ok_i7, d_i7, n_i7, smp_i7, f_cnt = _compare_stage1_frames(_run_s1(sc_in, True), single_red, feature_cols=f_cols_s, cutoff_label=s_label, check_type="price_scale_invariant_probe", rtol=rtol, atol=atol)
                     fin_s = max(fin_s, f_cnt)
                     if not ok_i7:
@@ -4878,6 +5073,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
         if getattr(c_bars, "attrs", {}).get(price_adjusted_attr) or getattr(c_raw, "attrs", {}).get(price_adjusted_attr):
             return False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
         bar_key = gate_ctx.last_bar_cache_key if gate_ctx is not None else None
+        bl_key: str | None = None
         if gate_ctx is not None and bar_key is not None:
             bl_key = f"{bar_key}|s1_chunk_v1|{pit_enabled}|{pit_factor_col}|{_normalize_as_of_key(cc)}"
             def _build_chunk_in() -> tuple[pd.DataFrame | None, pd.DataFrame]:
@@ -4928,23 +5124,33 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
         chunk_daily_parts.append(c_red if c_red is not None else ref_red)
         if state["reason"] is not None:
             return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
+        if gate_ctx is not None and bl_key is not None:
+            if (iso_c := gate_ctx.checkout_baseline(bl_key)) is not None: c_in = iso_c[1]
+            iso_c = None
 
         if dyn_active and f_cols and state["reason"] is None:
-            _run_stage1_dynamic_pool_isolation_probe(factor, c_in, ref_red, f_cols, c_sessions, c_pools, sess_avail, pit_factor_col, _run_s1, _rec_s1, state, checks, s1_dyn_budget)
+            _run_stage1_dynamic_pool_isolation_probe(
+                factor, c_in, ref_red, f_cols, c_sessions, c_pools, sess_avail, pit_factor_col,
+                _run_s1, _rec_s1, state, checks, s1_dyn_budget, gate_ctx=gate_ctx, chunk_bl_key=bl_key,
+            )
 
         if f_cols and state["reason"] is None and not checked_unobs and (~c_in["observed"]).any():
             u_s = str(c_in.loc[~c_in["observed"], "session_id"].iloc[0])
             u_in = c_in.loc[c_in["session_id"].astype(str).eq(u_s)].copy()
-            _rec_s1(_run_s1(_shock_bar_rows(u_in, ~u_in["observed"].astype(bool)), True), ref_red.loc[ref_red["session_id"].astype(str).eq(u_s)].reset_index(drop=True), f_cols, _format_ts(sess_avail[u_s]), "stage1_unobserved_isolation", "lookahead_stage1_unobserved_leak")
-            checked_unobs = True
+            u_shock = _gate_shock_bar_rows(gate_ctx, bl_key, "s1_unobs", u_s, u_in, ~u_in["observed"].astype(bool))
+            _rec_s1(_run_s1(u_shock, True), ref_red.loc[ref_red["session_id"].astype(str).eq(u_s)].reset_index(drop=True), f_cols, _format_ts(sess_avail[u_s]), "stage1_unobserved_isolation", "lookahead_stage1_unobserved_leak")
+            del u_in, u_shock; checked_unobs = True
         if f_cols and state["reason"] is None and not checked_shock:
             w_pair = c_in if len(c_sessions) >= 2 else (pd.concat([prev_c_in, c_in], ignore_index=True) if prev_c_in is not None else None)
             if w_pair is not None:
                 t_s = c_sessions[0]; t_mask = w_pair["session_id"].astype(str).eq(t_s)
                 if (~t_mask).any():
-                    cand_s = _run_s1(_shock_bar_rows(w_pair, ~t_mask, pit_factor_col=pit_factor_col), False)
+                    shock_src_key = bl_key if len(c_sessions) >= 2 else ((prev_bl_key, bl_key) if (prev_bl_key is not None and bl_key is not None) else None)
+                    w_shock = _gate_shock_bar_rows(gate_ctx, shock_src_key, "s1_cross_day", t_s, w_pair, ~t_mask, pit_factor_col=pit_factor_col)
+                    cand_s = _run_s1(w_shock, False)
                     _rec_s1(cand_s.loc[cand_s["session_id"].astype(str).eq(t_s)].reset_index(drop=True), ref_red.loc[ref_red["session_id"].astype(str).eq(t_s)].reset_index(drop=True), f_cols, _format_ts(sess_avail[t_s]), "stage1_single_day_isolation", "lookahead_stage1_cross_day_leak")
-                    checked_shock = True
+                    del w_shock, cand_s; checked_shock = True
+            w_pair = None
 
         if f_cols and state["reason"] is None and pit_enabled and pit_budget > 0:
             c_splits_set = set(c_splits)
@@ -4974,7 +5180,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                     if s in probed_s or pd.isna(sess_avail.get(s)): continue
                     if in_plan: planned_rem -= 1
                     s_prio = 2 if s in c_splits_set else (1 if s in pool_change_set else 0)
-                    _probe_one_pit_session(s, c_bars, c_raw, c_in, c_cals, ref_red, f_cols, prio=s_prio)
+                    _probe_one_pit_session(s, c_bars, c_raw, c_in, c_cals, ref_red, f_cols, prio=s_prio, p_gate_ctx=gate_ctx, chunk_bar_key=bar_key, chunk_bl_key=bl_key, chunk_cc=cc)
             if state["reason"] is None and stage1_psi is not False:
                 for s_cand, p_cand in [*((sp, 2) for sp in c_splits), *((pp, 1) for pp in c_pools)]:
                     if state["reason"] is not None or stage1_psi is False: break
@@ -4983,13 +5189,13 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                         if p_cand < 2: continue
                     elif not stage1_pit_prios or min(stage1_pit_prios) >= p_cand:
                         break
-                    _probe_one_pit_session(s_cand, c_bars, c_raw, c_in, c_cals, ref_red, f_cols, prio=p_cand)
+                    _probe_one_pit_session(s_cand, c_bars, c_raw, c_in, c_cals, ref_red, f_cols, prio=p_cand, p_gate_ctx=gate_ctx, chunk_bar_key=bar_key, chunk_bl_key=bl_key, chunk_cc=cc)
         seen_sessions.update(c_sessions)
 
         if state["reason"] is None and not par_done:
             raw_na, bars_na = c_raw.copy(deep=False), c_bars.copy(deep=False)
             raw_na.attrs = {}; bars_na.attrs = {}
-            par_raw_parts.append(raw_na); par_bars_parts.append(bars_na); par_red_parts.append(ref_red)
+            par_raw_parts.append(raw_na); par_bars_parts.append(bars_na); par_red_parts.append(ref_red); par_bar_keys.append(bar_key)
             par_cals.update(c_cals); par_last_raw_attrs = dict(c_raw.attrs); par_last_bars_attrs = dict(c_bars.attrs)
             par_sessions_count += len(c_sessions); par_has_split = par_has_split or bool(c_splits)
             is_last_par = (c_idx == n_chunks - 1) or (par_sessions_count >= par_max_sessions)
@@ -4997,14 +5203,24 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                 par_red = _concat_chunk_frames(par_red_parts, {})
                 s2_probe = _eval_stage2_frame(factor, par_red)
                 if _has_finite_obs(s2_probe, wide=False) or is_last_par:
-                    par_raw, par_bars = _concat_chunk_frames(par_raw_parts, par_last_raw_attrs), _concat_chunk_frames(par_bars_parts, par_last_bars_attrs)
-                    par_in = _prepare_bar_window_input(factor, par_bars, par_raw, par_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc)
+                    par_key = (tuple(par_bar_keys), "5m_par_in", bool(pit_enabled), pit_factor_col, _ts_key(cc)) if (gate_ctx is not None and all(k is not None for k in par_bar_keys)) else None
+                    def _build_par_in() -> tuple[pd.DataFrame | None, pd.DataFrame]:
+                        return _prepare_bar_window_pair(factor, _concat_chunk_frames(par_bars_parts, par_last_bars_attrs), _concat_chunk_frames(par_raw_parts, par_last_raw_attrs), par_cals, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, pit_as_of=cc)
+                    par_pair = gate_ctx.get_or_build_probe_pair(par_key, _build_par_in) if (gate_ctx is not None and par_key is not None) else _build_par_in()
+                    assert par_pair is not None
+                    par_bars, par_in = par_pair
+                    del par_pair
+                    par_eval_pair = gate_ctx.checkout_probe_pair(par_key) if (gate_ctx is not None and par_key is not None) else None
+                    if par_eval_pair is None:
+                        par_eval_pair = ((par_bars.copy() if par_bars is not None else None), par_in.copy())
+                    _bind_bar_context(factor, par_eval_pair[0], par_eval_pair[1], par_cals)
+                    par_eval_in = par_eval_pair[1]
                     if pit_enabled and par_has_split and len(par_red_parts) >= 2:
                         par_red_eval = _run_s1(par_in, True); s2_probe = _eval_stage2_frame(factor, par_red_eval)
                     else:
                         par_red_eval = par_red
                     if "stage1_calculate_factor_parity" not in checks: checks.append("stage1_calculate_factor_parity")
-                    ref_out = _eval_bar_grid_factor_frame(factor, par_in.copy(), bar_factor_frame=bar_factor_frame)
+                    ref_out = _eval_bar_grid_factor_frame(factor, par_eval_in, bar_factor_frame=bar_factor_frame)
                     obs_red = par_red_eval.loc[par_red_eval["observed"].astype(bool)]
                     k_obs = obs_red[_BAR_KEYS].reset_index(drop=True); k_obs.attrs = {}
                     lhs_p, rhs_p = k_obs.merge(ref_out, on=_BAR_KEYS, how="left", validate="one_to_one"), k_obs.merge(s2_probe, on=_BAR_KEYS, how="left", validate="one_to_one")
@@ -5033,10 +5249,13 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                         if probe_tau_fb is not None and probe_keys_fb is not None:
                             checks.append("stage1_intraday_future_bar_probe")
                             fb_k = probe_keys_fb[_BAR_KEYS].reset_index(drop=True); fb_k.attrs = {}
-                            fb_shock = _eval_bar_grid_factor_frame(factor, _shock_bar_rows(par_in, par_in["timestamp_utc"].gt(probe_tau_fb)), bar_factor_frame=bar_factor_frame)
+                            fb_shock_in = _gate_shock_bar_rows(gate_ctx, par_key, "s1_par_future_bar", _ts_key(probe_tau_fb), par_in, par_in["timestamp_utc"].gt(probe_tau_fb))
+                            _bind_bar_context(factor, par_bars, fb_shock_in, par_cals)
+                            fb_shock = _eval_bar_grid_factor_frame(factor, fb_shock_in, bar_factor_frame=bar_factor_frame)
                             fb_counts: dict[str, int] = {}
                             fb_lbl = _format_ts(probe_tau_fb)
                             ok_fb, diff_fb, nan_fb, smp_fb = _compare_long_values(fb_k.merge(ref_out, on=_BAR_KEYS, how="left", validate="one_to_one"), fb_k.merge(fb_shock, on=_BAR_KEYS, how="left", validate="one_to_one"), keys=_BAR_KEYS, cutoff_label=fb_lbl, check_type="stage1_intraday_future_bar_probe", rtol=rtol, atol=atol, counts=fb_counts)
+                            del fb_shock_in, fb_shock
                             state["diff"], state["nan"] = _merge_max_diff(state["diff"], diff_fb), state["nan"] + nan_fb
                             if not ok_fb:
                                 state["reason"] = state["reason"] or "lookahead_intraday_future_bar_leak"
@@ -5044,16 +5263,19 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                             elif int(fb_counts.get(fb_lbl, 0)) > 0:
                                 par_future_bar_verified_finite = True
                             par_future_bar_done = True
-                    del par_raw, par_bars, par_in, ref_out, lhs_p, rhs_p
+                    del par_bars, par_in, par_eval_pair, par_eval_in, ref_out, lhs_p, rhs_p
+                    factor.market_bars = factor.market_bar_grid = factor.last_raw_data = None
                     if (par_verified_finite and par_future_bar_verified_finite) or is_last_par:
                         par_done = True
-                        par_raw_parts.clear(); par_bars_parts.clear(); par_red_parts.clear(); par_cals.clear()
+                        par_raw_parts.clear(); par_bars_parts.clear(); par_red_parts.clear(); par_cals.clear(); par_bar_keys.clear()
                 del par_red, s2_probe
         cur_tensor_scope = None
         prev_c_in = c_in if len(c_sessions) == 1 else None
+        prev_bl_key = bl_key if len(c_sessions) == 1 else None
+        factor.market_bars = factor.market_bar_grid = factor.last_raw_data = None
         del c_bars, c_raw, c_in, c_red, ref_red, chunk_clock
         if state["reason"] is not None:
-            par_raw_parts.clear(); par_bars_parts.clear(); par_red_parts.clear(); par_cals.clear()
+            par_raw_parts.clear(); par_bars_parts.clear(); par_red_parts.clear(); par_cals.clear(); par_bar_keys.clear()
             return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
 
     if pit_enabled and pit_budget > 0 and state["reason"] is None and stage1_psi is not False and len(stage1_pit_cutoffs) < pit_target:
@@ -5091,7 +5313,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
                 bf_cols = [c for c in s_red_bf.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
                 if bf_cols:
                     bf_prio = 2 if s in split_set else (1 if s in pool_change_set else 0)
-                    _probe_one_pit_session(s, sb, sr, si, sc, s_red_bf, bf_cols, prio=bf_prio)
+                    _probe_one_pit_session(s, sb, sr, si, sc, s_red_bf, bf_cols, prio=bf_prio, p_gate_ctx=gate_ctx, chunk_bar_key=bar_key, chunk_cc=s_cc)
                 del sb, sr, si, s_red_bf, s_clk
         if state["reason"] is not None:
             return False, checks, [], [], state["diff"], state["nan"], state["reason"], state["samples"], None
@@ -5290,6 +5512,10 @@ def _verify_dynamic_bar_grid_factor(
             factor, bar_ctx["raw_work"], bar_ctx["raw_times"],
             sorted(dict.fromkeys([*trunc_cutoffs, *pool_bar_cutoffs])),
             eval_full_fn=_eval_union_full, eval_trunc_fn=_eval_union_trunc,
+            eval_trunc_mask_fn=lambda sm, tau, alw: _eval_cached_bar_trunc(
+                factor, bar_ctx, fixed_full_in, fixed_full_bars, fixed_times, sm, tau, alw,
+                pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, eval_bar_win=_eval_bar_win, bar_factor_frame=bar_factor_frame,
+            ),
             state=state, rtol=rtol, atol=atol,
         )
     if (

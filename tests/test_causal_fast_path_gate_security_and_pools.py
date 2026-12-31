@@ -3993,3 +3993,661 @@ def test_nere3768_m5_i1_i7_zero_degradation_and_budget_eviction(
     for ref_r, cand_r in zip(solo_res, bat.results, strict=True):
         assert cand_r.semantic_summary() == ref_r.semantic_summary()
         assert cand_r.probe_comparisons == ref_r.probe_comparisons
+
+
+class _Nere3769TwoStage5mWithCalcFactor(_Nere3768TwoStage5mFactor):
+    """5min two-stage factor also implementing calculate_factor to cover 5m_par_in & s1_par_future_bar probes."""
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        obs = data.loc[data["observed"].astype(bool)]
+        if obs.empty:
+            return pd.DataFrame(columns=["timestamp_utc", "instrument_id", "factor_value"])
+        first_open = obs.groupby(["instrument_id", "session_id"], sort=False)["open"].first()
+        last_close = obs.groupby(["instrument_id", "session_id"], sort=False)["close"].last()
+        ret = (last_close / first_open - 1.0).rename("ret_intra").reset_index()
+        sess_ts = data.groupby(["instrument_id", "session_id"], sort=False)["timestamp_utc"].max().reset_index()
+        daily = sess_ts.merge(ret, on=["instrument_id", "session_id"], how="left")
+        return self.calculate_daily_from_reduced(daily)
+
+
+@pytest.fixture(scope="module")
+def _nere3769_slot_5m(tmp_path_factory: pytest.TempPathFactory):
+    """Module-scoped read-only 5min cn_equity_bars Slot with data_revision enabled for shared bar/probe cache."""
+    from fixtures.native_cn_equity_mini import OPEN_DAYS, build_native_cn_equity_mini_db
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_revision import advance_revision
+
+    db_path = build_native_cn_equity_mini_db(tmp_path_factory.mktemp("nere3769_5m") / "mini5m.duckdb", include_5m=True)
+    with duckdb.connect(str(db_path)) as rw_conn:
+        advance_revision(rw_conn)
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        yield build_cn_equity_bars(conn, frequency="5min"), [str(d) for d in OPEN_DAYS[:6]]
+    finally:
+        conn.close()
+
+
+@pytest.fixture(scope="module")
+def _nere3769_p1_solo_refs(_nere3726_f2_4_slot_1d, _nere3769_slot_5m):
+    """Module-scoped solo references & NaN-position traces for NERE-3769 P1 (keeps each test < 2s)."""
+    from collections import defaultdict
+    from backtest_and_analysis.evaluation import causal_gate as cg
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.slots.causal_scope import _ACTIVE_CAUSAL_PROBE_IDS as active_probe_ids
+
+    gate_kw = dict(seed=42, n_truncations=1, n_pit_samples=2, use_cache=False)
+    slot, days = _nere3726_f2_4_slot_1d
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[3]: ["000001.XSHE", "600000.XSHG"],
+        days[6]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[8]: ["000001.XSHE", "000002.XSHE", "600036.XSHG"],
+    }
+
+    class _Warmup1dFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def __init__(self, *args, win: int = 2, **kwargs):
+            self.win = win
+            super().__init__(*args, **kwargs)
+
+        def _get_cache_inputs(self) -> dict[str, object]:
+            return {"win": self.win}
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma = self.session_rolling(data, "close", self.win, min_periods=self.win, within_session=False)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / ma - 1.0)
+
+    c1 = dict(slot=slot, analysis_mode="cross_sectional", use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools)
+    make_1d = lambda: [_Warmup1dFactor(None, f"p1_w{w}", days[0], days[-1], win=w, **c1) for w in (2, 3)]
+
+    slot5, days5 = _nere3769_slot_5m
+    pools5 = {
+        days5[0]: ["000001.XSHE", "000002.XSHE"],
+        days5[2]: ["000001.XSHE"],
+        days5[4]: ["000001.XSHE", "000002.XSHE"],
+    }
+    c5 = dict(
+        slot=slot5, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        chunk_sessions=2, use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools5,
+    )
+    make_5m = lambda: [_Nere3769TwoStage5mWithCalcFactor(None, f"p1_m{w}", days5[0], days5[-1], window_days=w, **c5) for w in (2, 3)]
+
+    orig_cmp = cg._compare_value_arrays
+    out: dict[str, tuple[Any, list[Any], dict[str, list[Any]]]] = {}
+    for key, factory in (("1d", make_1d), ("5min_lockstep", make_5m)):
+        seen_nan: dict[str, list[Any]] = defaultdict(list)
+        factors = factory()
+        id_to_name = {id(f): f.factor_name for f in factors}
+        def _spy_cmp(expected, actual, _s=seen_nan, _m=id_to_name, **opts):
+            for fid in active_probe_ids.get() & _m.keys():
+                _s[_m[fid]].append(tuple((a.shape, np.isnan(a).tobytes()) for a in (expected, actual)))
+            return orig_cmp(expected, actual, **opts)
+        cg._compare_value_arrays = _spy_cmp  # type: ignore[assignment]
+        try:
+            solo = [verify_factor_causality(f, **gate_kw) for f in factors]
+        finally:
+            cg._compare_value_arrays = orig_cmp  # type: ignore[assignment]
+        assert set(seen_nan) == set(id_to_name.values())
+        out[key] = (factory, solo, {k: sorted(v) for k, v in seen_nan.items()})
+    return out, gate_kw
+
+
+@pytest.mark.parametrize("mode", ["1d", "5min_lockstep"])
+def test_nere3769_p1_probe_cache_exact_parity_and_hits(
+    _nere3769_p1_solo_refs,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """NERE-3769 P1 (I1/I4/I7): 1d & 5min lockstep exact parity (probes/cutoffs/finite counts/NaN positions) + probe_hits > 0."""
+    from collections import defaultdict
+    from backtest_and_analysis.evaluation import causal_gate as cg
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+    from utils.slots.causal_scope import _ACTIVE_CAUSAL_PROBE_IDS as active_probe_ids
+
+    refs_by_mode, gate_kw = _nere3769_p1_solo_refs
+    make_factors, solo_res, solo_nan_sigs = refs_by_mode[mode]
+
+    orig_cmp = cg._compare_value_arrays
+    bat_factors = make_factors()
+    id_to_name = {id(f): f.factor_name for f in bat_factors}
+    bat_nan: dict[str, list[Any]] = defaultdict(list)
+
+    def _spy_cmp(expected, actual, **opts):
+        for fid in active_probe_ids.get() & id_to_name.keys():
+            bat_nan[id_to_name[fid]].append(tuple((a.shape, np.isnan(a).tobytes()) for a in (expected, actual)))
+        return orig_cmp(expected, actual, **opts)
+
+    monkeypatch.setattr(cg, "_compare_value_arrays", _spy_cmp)
+    bat = batch_verify_factor_causality(bat_factors, batch_size=4, **gate_kw)
+
+    assert bat.batches == 1
+    assert bat.stats["probe_hits"] > 0
+    assert bat.stats["probe_misses"] > 0
+    assert bat.stats["probe_bytes"] == 0
+    assert set(bat_nan) == set(solo_nan_sigs)
+    assert {k: sorted(v) for k, v in bat_nan.items()} == solo_nan_sigs
+    for ref_r, cand_r in zip(solo_res, bat.results, strict=True):
+        assert cand_r.ok and cand_r.causal_passed and cand_r.price_scale_invariant is True
+        assert cand_r.checks_performed == ref_r.checks_performed
+        assert cand_r.truncation_cutoffs == ref_r.truncation_cutoffs
+        assert cand_r.pit_sample_cutoffs == ref_r.pit_sample_cutoffs
+        assert cand_r.effective_truncation_comparisons == ref_r.effective_truncation_comparisons
+        assert cand_r.effective_pit_comparisons == ref_r.effective_pit_comparisons
+        assert cand_r.probe_comparisons == ref_r.probe_comparisons
+        assert cand_r.semantic_summary() == ref_r.semantic_summary()
+
+
+@pytest.fixture(scope="module")
+def _nere3769_p2_solo_refs(_nere3726_f2_4_slot_1d):
+    """Module-scoped solo references for NERE-3769 P2 rng-drift isolation (< 2s call)."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+
+    slot, days = _nere3726_f2_4_slot_1d
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[4]: ["000001.XSHE", "600000.XSHG"],
+        days[7]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+    }
+
+    class _VarWarmupFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def __init__(self, *args, win: int = 2, **kwargs):
+            self.win = win
+            super().__init__(*args, **kwargs)
+
+        def _get_cache_inputs(self) -> dict[str, object]:
+            return {"win": self.win}
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma = self.session_rolling(data, "close", self.win, min_periods=self.win, within_session=False)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / ma - 1.0)
+
+    common = dict(slot=slot, analysis_mode="cross_sectional", use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools)
+    gate_kw = dict(seed=42, n_truncations=3, n_pit_samples=1, use_cache=False)
+    make_pair = lambda: [
+        _VarWarmupFactor(None, "low_w2", days[0], days[-1], win=2, **common),
+        _VarWarmupFactor(None, "high_w6", days[0], days[-1], win=6, **common),
+    ]
+    solo = [verify_factor_causality(f, **gate_kw) for f in make_pair()]
+    return make_pair, solo, gate_kw
+
+
+def test_nere3769_p2_rng_drift_global_scale_digest_isolation(
+    _nere3769_p2_solo_refs,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3769 P2: high-warmup _supplement_active_cutoffs rng drift produces distinct global_scale keys with zero cross-hit."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    make_pair, solo, gate_kw = _nere3769_p2_solo_refs
+    assert solo[0].truncation_cutoffs != solo[1].truncation_cutoffs
+
+    gfs_keys: list[Any] = []
+    orig_get_pair = BatchSharedCausalGateContext.get_or_build_probe_pair
+
+    def _spy_pair(self_ctx, probe_key, builder):
+        if isinstance(probe_key, tuple) and len(probe_key) >= 4 and probe_key[1] == "1d_gfs_prep":
+            gfs_keys.append((probe_key[3], probe_key in self_ctx._probe_cache))
+        return orig_get_pair(self_ctx, probe_key, builder)
+
+    monkeypatch.setattr(BatchSharedCausalGateContext, "get_or_build_probe_pair", _spy_pair)
+    bat = batch_verify_factor_causality(make_pair(), batch_size=2, **gate_kw)
+
+    assert len(gfs_keys) == 2
+    assert gfs_keys[0][0] != gfs_keys[1][0]
+    assert gfs_keys[0][1] is False and gfs_keys[1][1] is False
+    for ref_r, cand_r in zip(solo, bat.results, strict=True):
+        assert cand_r.ok and cand_r.causal_passed
+        assert cand_r.truncation_cutoffs == ref_r.truncation_cutoffs
+        assert cand_r.pit_sample_cutoffs == ref_r.pit_sample_cutoffs
+        assert cand_r.effective_truncation_comparisons == ref_r.effective_truncation_comparisons
+        assert cand_r.effective_pit_comparisons == ref_r.effective_pit_comparisons
+        assert cand_r.probe_comparisons == ref_r.probe_comparisons
+        assert cand_r.semantic_summary() == ref_r.semantic_summary()
+
+
+def test_nere3769_p3_probe_readonly_and_view_isolation(_nere3726_f2_4_slot_1d) -> None:
+    """NERE-3769 P3: numeric RO writes fail; mutable objects, attrs, and .shape mutations never leak across factors."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    ts_idx = pd.date_range("2026-01-05 07:00", periods=4, freq="D", tz="UTC")
+    base_df = pd.DataFrame({
+        "timestamp_utc": ts_idx,
+        "instrument_id": ["000001.XSHE"] * 4,
+        "close": np.array([10.0, 11.0, 12.0, 13.0], dtype=float),
+        "meta": [["a"], ["b"], ["c"], ["d"]],
+    })
+    base_df.attrs = {"pit_as_of": ts_idx[-1], "nested": {"tags": ["orig"]}}
+    with BatchSharedCausalGateContext() as ctx:
+        f1 = ctx.get_or_build_probe_frame(("p3", "direct"), lambda: base_df.copy())
+        assert f1 is not None
+        with pytest.raises(ValueError, match="read-only"):
+            f1["close"]._values[0] = 999.0
+        f1["close"]._values.shape = (len(f1), 1)
+        f1["timestamp_utc"].array._ndarray.shape = (len(f1), 1)
+        f1["meta"].iloc[0].append("evil")
+        f1.attrs["pit_as_of"] = "tampered"
+        f1.attrs["nested"]["tags"].append("evil")
+
+        f2 = ctx.get_or_build_probe_frame(("p3", "direct"), lambda: pytest.fail("must hit"))
+        assert f2 is not None and ctx.probe_hits == 1
+        assert f2["close"]._values.shape == (4,)
+        assert f2["timestamp_utc"].array._ndarray.shape == (4,)
+        assert f2["meta"].iloc[0] == ["a"]
+        assert f2.attrs == {"pit_as_of": ts_idx[-1], "nested": {"tags": ["orig"]}}
+        np.testing.assert_array_equal(f2["close"].to_numpy(), [10.0, 11.0, 12.0, 13.0])
+
+    slot, days = _nere3726_f2_4_slot_1d
+    ro_blocked: list[bool] = []
+    peer_saw_tamper: list[bool] = []
+
+    class _TamperFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            out = data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / ma - 1.0)
+            if not data["close"]._values.flags.writeable:
+                try:
+                    data["close"]._values[0] = -1.0
+                    ro_blocked.append(False)
+                except ValueError:
+                    ro_blocked.append(True)
+                data["close"]._values.shape = (len(data), 1)
+                data["timestamp_utc"].array._ndarray.shape = (len(data), 1)
+                data.attrs["evil_probe_marker"] = True
+            return out
+
+    class _PeerFactor(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            if data.attrs.get("evil_probe_marker") or data["close"]._values.shape != (len(data),) or data["timestamp_utc"].array._ndarray.shape != (len(data),):
+                peer_saw_tamper.append(True)
+            ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / ma - 1.0)
+
+    common = dict(slot=slot, analysis_mode="cross_sectional", stock_pool=["000001.XSHE", "000002.XSHE", "600000.XSHG"])
+    gate_kw = dict(seed=42, n_truncations=1, n_pit_samples=1, use_cache=False)
+    solo_peer = verify_factor_causality(_PeerFactor(None, "peer", days[0], days[-1], **common), **gate_kw)
+    bat = batch_verify_factor_causality(
+        [_TamperFactor(None, "evil", days[0], days[-1], **common), _PeerFactor(None, "peer", days[0], days[-1], **common)],
+        batch_size=2, **gate_kw,
+    )
+    assert bat.stats["probe_hits"] > 0
+    assert len(ro_blocked) >= 4 and all(ro_blocked)
+    assert not peer_saw_tamper
+    assert bat.results[0].ok and bat.results[1].ok
+    assert bat.results[1].semantic_summary() == solo_peer.semantic_summary()
+
+
+@pytest.mark.parametrize("case", ["chunk_release", "tiny_budget_bypass"])
+def test_nere3769_p4_dual_budget_bypass_lru_eviction_and_5m_chunk_release(
+    _nere3769_slot_5m,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """NERE-3769 P4: fail-closed oversize bypass preserves healthy entries, LRU enforces dual caps, 5min chunks clear probe_bytes."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    if case == "chunk_release":
+        with pytest.raises(ValueError, match="max_probe_entries"):
+            BatchSharedCausalGateContext(max_probe_entries=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_probe_entries"):
+            BatchSharedCausalGateContext(max_probe_entries=0)
+        with pytest.raises(ValueError, match="max_probe_cache_bytes"):
+            BatchSharedCausalGateContext(max_probe_cache_bytes=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_probe_cache_bytes"):
+            BatchSharedCausalGateContext(max_probe_cache_bytes=0)
+
+        small_df = pd.DataFrame({"x": np.arange(16, dtype=np.float64)})
+        big_df = pd.DataFrame({"x": np.arange(1024, dtype=np.float64)})
+        dup_df = pd.DataFrame([[1.0, 2.0]], columns=["dup", "dup"])
+        # (1) Fail-closed oversize / duplicate-column / huge-key bypass must NOT evict existing healthy entries.
+        with BatchSharedCausalGateContext(max_probe_entries=4, max_probe_cache_bytes=2048) as ctx:
+            assert ctx.get_or_build_probe_frame("healthy", lambda: small_df.copy()) is not None
+            assert ctx.probe_entries == 1 and 0 < ctx.probe_bytes <= 2048
+            assert ctx.get_or_build_probe_frame("oversize", lambda: big_df.copy()) is not None
+            assert ctx.get_or_build_probe_frame("dup_cols", lambda: dup_df.copy()) is not None
+            assert ctx.get_or_build_probe_frame(("huge_key", tuple(range(500))), lambda: small_df.copy()) is not None
+            assert ctx.probe_bypasses == 3 and ctx.probe_evictions == 0 and ctx.probe_entries == 1
+            assert ctx.get_or_build_probe_frame("healthy", lambda: pytest.fail("healthy entry was evicted")) is not None
+            assert ctx.probe_hits == 1
+        assert ctx.probe_entries == 0 and ctx.probe_bytes == 0
+
+        # (2) Entry & byte LRU eviction strictly respects both caps and recency order.
+        with BatchSharedCausalGateContext(max_probe_entries=2, max_probe_cache_bytes=2048) as ctx_lru:
+            for k in ("k1", "k2"):
+                ctx_lru.get_or_build_probe_frame(k, lambda: small_df.copy())
+            ctx_lru.get_or_build_probe_frame("k1", lambda: pytest.fail("k1 must hit"))
+            ctx_lru.get_or_build_probe_frame("k3", lambda: small_df.copy())
+            assert ctx_lru.probe_entries <= 2 and ctx_lru.probe_bytes <= 2048 and ctx_lru.probe_evictions >= 1
+            assert "k1" in ctx_lru._probe_cache and "k3" in ctx_lru._probe_cache and "k2" not in ctx_lru._probe_cache
+
+        with BatchSharedCausalGateContext(max_probe_entries=10, max_probe_cache_bytes=1200) as ctx_b:
+            for i in range(4):
+                ctx_b.get_or_build_probe_frame(f"b{i}", lambda: small_df.copy())
+                assert ctx_b.probe_bytes <= ctx_b.max_probe_cache_bytes and ctx_b.probe_entries <= ctx_b.max_probe_entries
+            assert ctx_b.probe_evictions >= 1
+
+    # (3) 5min multi-chunk lockstep: chunk_release checks probe_bytes==0 per chunk; tiny_budget_bypass checks fail-closed bypass.
+    slot5, days5 = _nere3769_slot_5m
+    pools5 = {days5[0]: ["000001.XSHE", "000002.XSHE"], days5[2]: ["000001.XSHE"], days5[4]: ["000001.XSHE", "000002.XSHE"]}
+    c5 = dict(
+        slot=slot5, data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+        chunk_sessions=2, use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools5,
+    )
+    if case == "chunk_release":
+        clear_trace: list[tuple[int, int]] = []
+        orig_clear = BatchSharedCausalGateContext.clear
+
+        def _spy_clear(self_ctx):
+            before = self_ctx.probe_bytes
+            orig_clear(self_ctx)
+            clear_trace.append((before, self_ctx.probe_bytes))
+
+        monkeypatch.setattr(BatchSharedCausalGateContext, "clear", _spy_clear)
+        factors5 = [_Nere3769TwoStage5mWithCalcFactor(None, f"p4_m{w}", days5[0], days5[-1], window_days=w, **c5) for w in (2, 3)]
+        bat = batch_verify_factor_causality(factors5, batch_size=2, seed=42, n_truncations=1, n_pit_samples=2, use_cache=False)
+        assert bat.stats["probe_hits"] > 0
+        assert bat.stats["probe_bytes"] == 0
+        assert len(clear_trace) >= 3
+        assert any(before > 0 for before, _ in clear_trace)
+        assert all(after == 0 for _, after in clear_trace)
+    else:
+        factors5_b = [_Nere3769TwoStage5mWithCalcFactor(None, f"p4_tb{w}", days5[0], days5[-1], window_days=w, **c5) for w in (2, 3)]
+        bat_tiny = batch_verify_factor_causality(
+            factors5_b, batch_size=2, max_probe_cache_bytes=64, seed=42, n_truncations=1, n_pit_samples=1, use_cache=False,
+        )
+        assert bat_tiny.stats["probe_bypasses"] > 0 and bat_tiny.stats["probe_bytes"] == 0
+        assert all(r.ok and r.causal_passed for r in bat_tiny.results)
+
+
+@pytest.fixture(scope="module")
+def _nere3769_p5_solo_refs(_nere3726_f2_4_slot_1d):
+    """Module-scoped solo references for NERE-3769 P5 I1/I4/I7 zero-degradation checks (< 2s call)."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.contracts.factor_contract import FactorContract
+
+    slot, days = _nere3726_f2_4_slot_1d
+    pools = {
+        days[0]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+        days[3]: ["000001.XSHE", "600000.XSHG"],
+        days[6]: ["000001.XSHE", "000002.XSHE", "600000.XSHG"],
+    }
+
+    class _CleanDimless(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ma = self.session_rolling(data, "close", 2, min_periods=2, within_session=False)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / ma - 1.0)
+
+    class _LookaheadShift(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            p = data.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index()
+            return p.shift(-1) / p - 1.0
+
+    class _OopReentryLeak(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            cs_mean = data.groupby("session_id")["close"].transform("mean")
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"] / cs_mean - 1.0)
+
+    class _ScaleSensitiveDeclared(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+        FACTOR_CONTRACT = FactorContract(price_scale_invariant=True, required_fields=("close",))
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"])
+
+    common = dict(slot=slot, analysis_mode="cross_sectional", use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools)
+    gate_kw = dict(seed=42, n_truncations=1, n_pit_samples=1, use_cache=False)
+    make_all = lambda: [
+        _CleanDimless(None, "p5_clean_a", days[0], days[-1], **common),
+        _CleanDimless(None, "p5_clean_b", days[0], days[-1], **common),
+        _LookaheadShift(None, "p5_cheat_i1", days[0], days[-1], **common),
+        _OopReentryLeak(None, "p5_cheat_i4", days[0], days[-1], **common),
+        _ScaleSensitiveDeclared(None, "p5_cheat_i7", days[0], days[-1], **common),
+    ]
+    solo_res = [verify_factor_causality(f, **gate_kw) for f in make_all()]
+    return make_all, solo_res, gate_kw
+
+
+def test_nere3769_p5_i1_i4_i7_zero_degradation_adversarial(_nere3769_p5_solo_refs) -> None:
+    """NERE-3769 P5 (I1/I4/I7): lookahead, out-of-pool reentry leak, and I7-violating cheaters all rejected with shared probes."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    make_all, solo_res, gate_kw = _nere3769_p5_solo_refs
+    bat = batch_verify_factor_causality(make_all(), batch_size=5, **gate_kw)
+
+    assert bat.stats["probe_hits"] > 0 and bat.stats["probe_bytes"] == 0
+    assert bat.results[0].ok and bat.results[0].causal_passed and bat.results[0].price_scale_invariant is True
+    assert bat.results[1].ok and bat.results[1].causal_passed and bat.results[1].price_scale_invariant is True
+    assert bat.results[2].ok is False and bat.results[2].causal_passed is False
+    assert bat.results[3].ok is False and bat.results[3].failure_reason == "out_of_pool_section_contamination"
+    assert bat.results[4].ok is False and bat.results[4].failure_reason == "lookahead_price_scale_invariant_contract_mismatch"
+    for ref_r, cand_r in zip(solo_res, bat.results, strict=True):
+        assert cand_r.semantic_summary() == ref_r.semantic_summary()
+        assert cand_r.probe_comparisons == ref_r.probe_comparisons
+
+
+@pytest.mark.parametrize("max_probe_cache_bytes", [128 * 1024 * 1024, 64])
+def test_nere3769_r1_p0_5m_parity_input_isolated_from_future_shock(_nere3769_slot_5m, max_probe_cache_bytes: int):
+    """P0-1: calculate_factor column replacement must not corrupt 5min future-bar shock on cache hit or budget bypass."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    class ScratchColumn(_Nere3769TwoStage5mWithCalcFactor):
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            result = super().calculate_factor(data)
+            data["close"] = np.nan
+            return result
+
+    slot, days = _nere3769_slot_5m
+
+    def make(name: str):
+        return ScratchColumn(
+            None, name, days[0], days[-1], slot=slot, window_days=2,
+            data_frequency="5min", output_frequency="1d", chunk_sessions=2,
+            analysis_mode="cross_sectional", stock_pool=["000001.XSHE", "000002.XSHE"],
+        )
+
+    opts = dict(seed=42, n_truncations=1, n_pit_samples=2, use_cache=False)
+    solo = verify_factor_causality(make("solo"), **opts)
+    batch = batch_verify_factor_causality([make("a"), make("b")], max_probe_cache_bytes=max_probe_cache_bytes, **opts)
+    assert solo.ok
+    if max_probe_cache_bytes > 64:
+        assert batch.stats["probe_hits"] > 0
+    else:
+        assert batch.stats["probe_bypasses"] > 0
+    assert all(r.ok and r.probe_comparisons == solo.probe_comparisons for r in batch.results)
+
+
+@pytest.mark.parametrize("target", ["index", "nullable", "unisolatable_bypass"])
+def test_nere3769_r1_p1_probe_checkout_isolates_index_and_extension_shape(target: str):
+    """P1-1: Index and supported ExtensionArray shapes stay isolated across checkouts; unsupported types bypass fail-closed."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    if target == "unisolatable_bypass":
+        frame = pd.DataFrame({"s": pd.arrays.SparseArray([0.0, 1.0, 0.0])})
+        with BatchSharedCausalGateContext() as ctx:
+            ctx.get_or_build_probe_frame("healthy", lambda: pd.DataFrame({"x": [1, 2, 3]}))
+            out = ctx.get_or_build_probe_frame("sparse", lambda: frame)
+            pd.testing.assert_frame_equal(out, frame)
+            assert (ctx.probe_entries, ctx.probe_bypasses, ctx.probe_evictions) == (1, 1, 0)
+            ctx.get_or_build_probe_frame("healthy", lambda: pytest.fail("healthy entry evicted"))
+        return
+
+    frame = pd.DataFrame({"x": pd.array([1, pd.NA, 2], dtype="Int64")}, index=[3, 5, 7])
+    with BatchSharedCausalGateContext() as ctx:
+        first = ctx.get_or_build_probe_frame("k", lambda: frame)
+        if target == "index":
+            first.index._values.shape = (3, 1)
+        else:
+            first["x"].array._data.shape = (3, 1)
+        peer = ctx.get_or_build_probe_frame("k", lambda: pytest.fail("expected cache hit"))
+        pd.testing.assert_frame_equal(peer, frame)
+        assert peer.index._values.shape == (3,)
+        assert peer["x"].array._data.shape == (3,)
+
+
+@pytest.mark.parametrize("case", ["categorical_payload", "baseline_eviction"])
+def test_nere3769_r1_p1_probe_budget_accounts_backing_and_upstream_eviction(case: str):
+    """P1-2: Probe byte budget counts Categorical dictionary payloads and reconciles after upstream eviction."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    if case == "categorical_payload":
+        with BatchSharedCausalGateContext(max_probe_cache_bytes=4096) as ctx:
+            ctx.get_or_build_probe_frame("healthy", lambda: pd.DataFrame({"x": [0]}))
+            ctx.get_or_build_probe_frame("large", lambda: pd.DataFrame({
+                "x": pd.Categorical(["x" * 4096, "y" * 4096]),
+            }))
+            assert (ctx.probe_entries, ctx.probe_bypasses, ctx.probe_evictions) == (1, 1, 0)
+            ctx.get_or_build_probe_frame("healthy", lambda: pytest.fail("healthy entry evicted"))
+    else:
+        def make(value: int) -> pd.DataFrame:
+            return pd.DataFrame({"x": np.full(1024, value, dtype="float64")})
+
+        with BatchSharedCausalGateContext(max_entries=1, max_probe_cache_bytes=1024) as ctx:
+            for value in range(3):
+                ctx.get_or_build_baseline(str(value), lambda v=value: (None, make(v)))
+                ctx.get_or_build_probe_frame(value, lambda v=value: make(v))
+            assert ctx.probe_entries == 1
+            assert ctx.probe_bytes <= 1024
+
+
+def test_nere3769_r1_p1_5m_chunk_releases_parity_checkouts(_nere3769_slot_5m, monkeypatch):
+    """P1-3: 5min lockstep chunk clear releases all local parity checkouts before yielding next chunk."""
+    import weakref
+    from backtest_and_analysis.evaluation.batch_causal_gate import (
+        BatchSharedCausalGateContext as Context, batch_verify_factor_causality,
+    )
+
+    refs: list[Any] = []
+    live_after_clear: list[int] = []
+    get_pair, clear = Context.get_or_build_probe_pair, Context.clear
+
+    def track_pair(self, key, builder):
+        pair = get_pair(self, key, builder)
+        if key[1] == "5m_par_in":
+            refs.append(weakref.ref(pair[1]))
+        return pair
+
+    def track_clear(self):
+        clear(self)
+        live_after_clear.append(sum(ref() is not None for ref in refs))
+
+    monkeypatch.setattr(Context, "get_or_build_probe_pair", track_pair)
+    monkeypatch.setattr(Context, "clear", track_clear)
+    slot, days = _nere3769_slot_5m
+    kw = dict(
+        slot=slot, data_frequency="5min", output_frequency="1d", chunk_sessions=2,
+        analysis_mode="cross_sectional", stock_pool=["000001.XSHE", "000002.XSHE"],
+    )
+    factors = [_Nere3769TwoStage5mWithCalcFactor(None, str(i), days[0], days[-1], **kw) for i in (1, 2)]
+    batch_verify_factor_causality(factors, seed=42, n_truncations=1, n_pit_samples=2, use_cache=False)
+    assert len(refs) >= 2 and not any(live_after_clear)
+
+
+def test_nere3769_r1_p1_i4_reentry_lookahead_from_last_out_of_pool_bar(_nere3726_f2_4_slot_1d):
+    """P1-4: I4 reentry lookahead from out-of-pool last bar into reentry day is rejected via dynamic_pool_union_truncation."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    slot, days = _nere3726_f2_4_slot_1d
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+
+    class Ret(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / data.open)
+
+    class ExitLead(Ret):
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            last_out = data.instrument_id.eq(b) & data.session_id.eq(days[5])
+            lead = data.groupby("instrument_id").close.shift(-1) / data.close
+            out = super().calculate_factor(data)
+            return out.assign(factor_value=out.factor_value.where(~last_out, lead))
+
+    kw = dict(
+        slot=slot, analysis_mode="cross_sectional", use_dynamic_pool=True, dynamic_pool_mode="factor",
+        stock_pools_by_period={days[0]: [a, b, c], days[3]: [a, c], days[6]: [a, b, c]},
+    )
+    opts = dict(seed=42, n_truncations=3, n_pit_samples=1, use_cache=False)
+    make = lambda cls, name: cls(None, name, days[0], days[-1], **kw)
+    solo = verify_factor_causality(make(ExitLead, "solo"), **opts)
+    bat = batch_verify_factor_causality([make(Ret, "a"), make(Ret, "b"), make(ExitLead, "bad")], **opts)
+    assert bat.stats["probe_hits"] > 0 and all(r.ok for r in bat.results[:2])
+    assert bat.results[2].failure_reason == solo.failure_reason == "lookahead_truncation_mismatch"
+    assert "dynamic_pool_union_truncation" in bat.results[2].probe_comparisons
+    assert any(s.get("check_type") == "dynamic_pool_union_truncation" for s in bat.results[2].mismatched_samples)
+    assert bat.results[2].probe_comparisons == solo.probe_comparisons
+
+
+@pytest.mark.parametrize("case", ["evicted_sliced_baseline", "unshared_bytes_slice_bypass"])
+def test_nere3769_r2_p1_2_probe_budget_counts_root_backing_storage(case: str):
+    """P1-2 (R3): Root backing storage is charged on insert bypass and after upstream eviction of sliced views."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    if case == "evicted_sliced_baseline":
+        def make(value: int) -> pd.DataFrame:
+            return pd.DataFrame({"x": np.full(1024, value, dtype="float64")})
+
+        with BatchSharedCausalGateContext(max_entries=1, max_probe_cache_bytes=1024) as ctx:
+            ctx.get_or_build_baseline("old", lambda: (None, make(0)))
+            ctx.get_or_build_probe_frame(
+                "old_probe", lambda: ctx.checkout_baseline("old")[1].iloc[:2],
+            )
+            ctx.get_or_build_baseline("new", lambda: (None, make(1)))
+            cached = ctx.get_or_build_probe_frame("old_probe", lambda: None)
+            if cached is not None:
+                backing = cached["x"]._values
+                while isinstance(backing.base, np.ndarray):
+                    backing = backing.base
+                assert backing.nbytes <= ctx.probe_bytes
+            assert ctx.probe_bytes <= 1024
+    else:
+        raw_bytes = bytes(8192)
+        sliced_ro = np.frombuffer(raw_bytes, dtype=np.float64)[:2]
+        with BatchSharedCausalGateContext(max_probe_cache_bytes=1024) as ctx:
+            ctx.get_or_build_probe_frame("healthy", lambda: pd.DataFrame({"x": [1.0, 2.0]}))
+            out = ctx.get_or_build_probe_frame("big_slice", lambda: pd.DataFrame({"x": sliced_ro}, copy=False))
+            assert len(out) == 2
+            assert (ctx.probe_entries, ctx.probe_bypasses, ctx.probe_evictions) == (1, 1, 0)
+            ctx.get_or_build_probe_frame("healthy", lambda: pytest.fail("healthy entry evicted"))
+
+
+@pytest.mark.parametrize("kind", ["datetime", "timedelta"])
+def test_nere3769_r2_p1_readonly_probe_checkout_preserves_index_freq(kind: str):
+    """P1-R2-1 (R3): Isolated DatetimeIndex / TimedeltaIndex checkouts preserve .freq and .shift(1)."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    index = (
+        pd.date_range("2026-01-05", periods=3, freq="D")
+        if kind == "datetime"
+        else pd.timedelta_range("1D", periods=3, freq="D")
+    )
+    frame = pd.DataFrame({"x": [1, 2, 3]}, index=index)
+    with BatchSharedCausalGateContext() as ctx:
+        first = ctx.get_or_build_probe_frame("freq_k", lambda: frame)
+        hit = ctx.get_or_build_probe_frame("freq_k", lambda: pytest.fail("expected cache hit"))
+        for view in (first, hit):
+            assert view.index.freq == index.freq
+            pd.testing.assert_index_equal(view.index.shift(1), index.shift(1))

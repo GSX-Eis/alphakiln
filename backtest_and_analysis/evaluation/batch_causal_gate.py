@@ -4,9 +4,11 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
+import copy
 from dataclasses import dataclass
 import hashlib
 import struct
+import sys
 from typing import Any
 
 import numpy as np
@@ -16,15 +18,22 @@ from utils.factor_base import FactorBase
 from utils.slots import batch_bar_context as _bbc_mod
 from utils.slots.batch_bar_context import (
     DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES, _FrozenBarEntry, _SafeFrozenFrame,
-    _batch_group_key, _build_shared_bar_key, _is_ro_buffer_chain, _ro_expected_grid_buffers,
+    _batch_group_key, _build_shared_bar_key, _freeze_buffer, _freeze_index,
+    _is_ro_buffer_chain, _lookup_verified_ro_ndarray, _ro_expected_grid_buffers,
     _same_ndarray_extent, _unwrap_ro_view, _validate_non_bool_int,
 )
 from utils.slots.causal_scope import _resolve_scope_calendar_hash
+from utils.slots.frame_helpers import _clone_slot_attrs
 from utils.slots.intraday_tensor_stage1 import _CachedTensorBase
 
 DEFAULT_MAX_META_ENTRIES = 16
 DEFAULT_MAX_META_CACHE_BYTES = 32 * 1024 * 1024
+DEFAULT_MAX_PROBE_ENTRIES = 16
+DEFAULT_MAX_PROBE_CACHE_BYTES = 128 * 1024 * 1024
 _POOL_MASK_LUT_MAX_CELLS = 4_000_000
+
+
+_UNISOLATABLE = object()
 
 
 def _ro_1d_view(arr: np.ndarray) -> np.ndarray:
@@ -32,6 +41,139 @@ def _ro_1d_view(arr: np.ndarray) -> np.ndarray:
     view = arr.view()
     view.setflags(write=False)
     return view
+
+
+def _isolated_ro_index(idx: pd.Index) -> Any:
+    """Wrap a read-only Index so caller .shape mutations cannot leak, or return _UNISOLATABLE."""
+    if isinstance(idx, pd.RangeIndex): return idx.copy(deep=False)
+    if isinstance(idx, pd.MultiIndex):
+        lvls = [_isolated_ro_index(lvl) for lvl in idx.levels]
+        if any(lvl is _UNISOLATABLE for lvl in lvls): return _UNISOLATABLE
+        return pd.MultiIndex(levels=lvls, codes=[_ro_1d_view(c) for c in idx.codes], names=idx.names, verify_integrity=False)
+    if isinstance(idx, (pd.DatetimeIndex, pd.TimedeltaIndex, pd.CategoricalIndex)):
+        arr = _isolated_ro_array(idx._data)
+        return _UNISOLATABLE if arr is _UNISOLATABLE else type(idx)._simple_new(arr, name=idx.name)
+    if type(idx) is pd.Index:
+        raw = getattr(idx, "_data", None)
+        if isinstance(raw, np.ndarray): return pd.Index._simple_new(_ro_1d_view(raw), name=idx.name)
+        arr = _isolated_ro_array(raw)
+        return _UNISOLATABLE if arr is _UNISOLATABLE else pd.Index._simple_new(arr, name=idx.name)
+    return _UNISOLATABLE
+
+
+def _isolated_ro_array(data: Any) -> Any:
+    """Wrap a frozen read-only column in a zero-copy view isolating .shape edits, or _UNISOLATABLE."""
+    if isinstance(data, np.ndarray): return _ro_1d_view(data)
+    if type(data) in (pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray) and isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
+        return type(data)._simple_new(_ro_1d_view(inner), dtype=data.dtype, freq=data.freq)
+    if isinstance(data, pd.core.arrays.BaseMaskedArray):
+        return type(data)(_ro_1d_view(data._data), _ro_1d_view(data._mask), copy=False)
+    if isinstance(data, pd.arrays.StringArray) and isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
+        return type(data)(_ro_1d_view(inner), copy=False)
+    if isinstance(data, pd.Categorical):
+        if (iso_cats := _isolated_ro_index(data.categories)) is _UNISOLATABLE: return _UNISOLATABLE
+        return pd.Categorical._simple_new(_ro_1d_view(data._codes), dtype=pd.CategoricalDtype(categories=iso_cats, ordered=data.ordered))
+    return _UNISOLATABLE
+
+
+def _checkout_isolated_frame(frozen: _SafeFrozenFrame) -> pd.DataFrame | None:
+    """Zero-copy checkout isolating index/column .shape, mutable objects, and attrs; None if un-isolatable."""
+    idx = copy.deepcopy(frozen.index) if frozen.index_has_mutable else _isolated_ro_index(frozen.index)
+    if idx is _UNISOLATABLE: return None
+    _freeze_index(idx)
+    col_map: dict[str, Any] = {}
+    for name, data, has_mut in frozen.columns:
+        part = copy.deepcopy(data) if has_mut else _isolated_ro_array(data)
+        if part is _UNISOLATABLE: return None
+        if has_mut: _freeze_buffer(part)
+        col_map[name] = part
+    shell = pd.DataFrame(col_map, index=idx, copy=False) if col_map else pd.DataFrame(index=idx)
+    shell.attrs = _clone_slot_attrs(dict(frozen.attrs)) if frozen.attrs else {}
+    return shell
+
+
+def _ts_key(ts: Any) -> tuple[int, str] | None:
+    if ts is None: return None
+    t = pd.Timestamp(ts)
+    return (int(t.as_unit("ns").value), str(t.tz))
+
+
+def _scale_map_digest(scale_map: Mapping[Any, float] | float | None) -> str:
+    """Exact binary64 SHA-256 digest for per-symbol scale_map or uniform scale."""
+    if scale_map is None: return "raw"
+    if isinstance(scale_map, (int, float)): return hashlib.sha256(b"scale_uniform_v1" + struct.pack("!d", float(scale_map))).hexdigest()
+    hasher = hashlib.sha256(b"scale_map_v1" + struct.pack("!Q", len(scale_map)))
+    for sym, val in sorted(scale_map.items(), key=lambda kv: (type(kv[0]).__qualname__, str(kv[0]))):
+        tk = f"{type(sym).__qualname__}:{sym}".encode("utf-8")
+        hasher.update(struct.pack("!Q", len(tk)) + tk + struct.pack("!d", float(val)))
+    return hasher.hexdigest()
+
+
+def _str_set_digest(items: Any) -> str | None:
+    if items is None: return "all"
+    return None if (raw := _canonical_str_set_bytes(items)) is None else hashlib.sha256(b"str_set_v1" + raw).hexdigest()
+
+
+def _bool_mask_digest(mask: pd.Series | np.ndarray) -> str:
+    arr = np.ascontiguousarray(mask.to_numpy(dtype=bool, na_value=False) if isinstance(mask, pd.Series) else np.asarray(mask, dtype=bool))
+    return hashlib.sha256(b"bool_mask_v1" + struct.pack("!Q", len(arr)) + np.packbits(arr).tobytes()).hexdigest()
+
+
+def _root_ndarray_backing(arr: np.ndarray) -> tuple[np.ndarray, Any, int]:
+    """Walk .base chain to root ndarray and optional memoryview/bytes/bytearray owner."""
+    cur = arr
+    while isinstance(cur.base, np.ndarray): cur = cur.base
+    base = cur.base
+    if isinstance(base, memoryview):
+        owner = base.obj if base.obj is not None else base
+        return cur, owner, max(int(cur.nbytes), int(base.nbytes), len(owner) if isinstance(owner, (bytes, bytearray)) else 0)
+    if isinstance(base, (bytes, bytearray)):
+        return cur, base, max(int(cur.nbytes), len(base))
+    return cur, cur, int(cur.nbytes)
+
+
+def _column_backing_bytes(data: Any, has_mut: bool, seen_ids: set[int]) -> int:
+    if isinstance(data, np.ndarray):
+        root_arr, root_obj, root_nbytes = _root_ndarray_backing(data)
+        if (bid := id(root_obj)) in seen_ids: return 0
+        seen_ids.add(bid)
+        total = root_nbytes
+        if root_arr.dtype == object:
+            total += sum(_estimate_meta_bytes(x) for x in root_arr.flat) if has_mut else sum(sys.getsizeof(v) for v in {id(v): v for v in root_arr.flat if v is not None}.values())
+        return total
+    if isinstance(data, pd.Categorical):
+        return _column_backing_bytes(data._codes, False, seen_ids) + _index_backing_bytes(data.categories, {}, seen_ids)
+    if isinstance(data, pd.core.arrays.BaseMaskedArray):
+        return _column_backing_bytes(data._data, False, seen_ids) + _column_backing_bytes(data._mask, False, seen_ids)
+    if isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
+        return _column_backing_bytes(inner, has_mut, seen_ids)
+    return sum(_column_backing_bytes(b, False, seen_ids) for a in ("_data", "_mask", "_codes") if isinstance(b := getattr(data, a, None), np.ndarray)) or 64
+
+
+def _index_backing_bytes(idx: pd.Index, shared_ro: Mapping[int, tuple[Any, bool]], seen_ids: set[int]) -> int:
+    if isinstance(idx, pd.RangeIndex): return int(idx.memory_usage(deep=False))
+    if isinstance(idx, pd.MultiIndex):
+        return sum(_index_backing_bytes(lvl, shared_ro, seen_ids) for lvl in idx.levels) + sum(_column_backing_bytes(c, False, seen_ids) for c in idx.codes)
+    if isinstance(idx, pd.CategoricalIndex): return _column_backing_bytes(idx._data, False, seen_ids)
+    if (iid := id(idx)) in seen_ids: return 0
+    seen_ids.add(iid)
+    base_mem = int(idx.memory_usage(deep=True))
+    if (raw := getattr(idx, "_data", None)) is None: return base_mem
+    inner = getattr(raw, "_ndarray", raw)
+    if shared_ro and (id(raw) in shared_ro or id(inner) in shared_ro or (isinstance(inner, np.ndarray) and _lookup_verified_ro_ndarray(inner, shared_ro) is not None)):
+        return base_mem
+    return max(base_mem, _column_backing_bytes(raw, False, seen_ids))
+
+
+def _frozen_incremental_bytes(frozen: _SafeFrozenFrame, shared_ro: Mapping[int, tuple[Any, bool]], seen_ids: set[int]) -> int:
+    """Count only newly allocated non-shared root backing storage, index, and attrs for probe byte budgeting."""
+    total = 128 + _index_backing_bytes(frozen.index, shared_ro, seen_ids) + (_estimate_meta_bytes(frozen.attrs) if frozen.attrs else 0)
+    for _, data, has_mut in frozen.columns:
+        inner = getattr(data, "_ndarray", data)
+        if not has_mut and (id(data) in shared_ro or id(inner) in shared_ro or (isinstance(inner, np.ndarray) and _lookup_verified_ro_ndarray(inner, shared_ro) is not None)):
+            continue
+        total += _column_backing_bytes(data, has_mut, seen_ids)
+    return total
 
 
 def _timestamp_seq_digest(seq: Sequence[pd.Timestamp]) -> str:
@@ -154,6 +296,18 @@ def _is_identical_column_data(cand: Any, pinned: Any) -> bool:
     return False
 
 
+def _freeze_frame_fast(frame: pd.DataFrame, verified_ro: Mapping[int, tuple[Any, bool]] | None = None) -> _SafeFrozenFrame:
+    """Freeze frame without pandas Series.__finalize__ deepcopying frame.attrs per column."""
+    saved_attrs = frame.attrs
+    if saved_attrs: frame.attrs = {}
+    try: frozen = _SafeFrozenFrame.from_dataframe(frame, verified_ro=verified_ro)
+    finally:
+        if saved_attrs: frame.attrs = saved_attrs
+    for _, cdata, _ in frozen.columns:
+        if isinstance(cdata, pd.Categorical): _freeze_index(cdata.categories)
+    return frozen if not saved_attrs else _SafeFrozenFrame(columns=frozen.columns, index=frozen.index, index_has_mutable=frozen.index_has_mutable, attrs=_clone_slot_attrs(dict(saved_attrs)))
+
+
 def _rebind_identical_ro_columns(
     frame: pd.DataFrame,
     by_col: Mapping[str, list[Any]],
@@ -163,28 +317,24 @@ def _rebind_identical_ro_columns(
         return frame
     cols: dict[str, Any] = {}
     rebound = False
-    for i, col in enumerate(frame.columns):
-        vals = frame.iloc[:, i]._values
-        buf = getattr(vals, "_ndarray", vals) if isinstance(frame.iloc[:, i].dtype, pd.api.extensions.ExtensionDtype) else vals
-        if isinstance(buf, np.ndarray) and not buf.flags.writeable and _is_ro_buffer_chain(buf):
-            cols[col] = vals
-            continue
-        matched = None
-        if (cands := by_col.get(col)) is not None:
-            for pinned in cands:
-                if _is_identical_column_data(vals, pinned):
-                    matched = pinned
-                    break
-        if matched is not None:
-            cols[col] = matched
-            rebound = True
-        else:
-            cols[col] = vals
+    saved_attrs = frame.attrs
+    if saved_attrs: frame.attrs = {}
+    try:
+        for i, col in enumerate(frame.columns):
+            series = frame.iloc[:, i]
+            vals = series._values
+            buf = getattr(vals, "_ndarray", vals) if isinstance(series.dtype, pd.api.extensions.ExtensionDtype) else vals
+            if isinstance(buf, np.ndarray) and not buf.flags.writeable and _is_ro_buffer_chain(buf):
+                cols[col] = vals; continue
+            matched = next((p for p in by_col.get(col, ()) if _is_identical_column_data(vals, p)), None)
+            if matched is not None: cols[col], rebound = matched, True
+            else: cols[col] = vals
+    finally:
+        if saved_attrs: frame.attrs = saved_attrs
     if not rebound:
         return frame
     out = pd.DataFrame(cols, index=frame.index, copy=False)
-    if frame.attrs:
-        out.attrs = dict(frame.attrs)
+    if saved_attrs: out.attrs = dict(saved_attrs)
     return out
 
 
@@ -214,22 +364,29 @@ class BatchSharedCausalGateContext:
         max_entries: int = DEFAULT_MAX_ENTRIES,
         max_meta_entries: int = DEFAULT_MAX_META_ENTRIES,
         max_meta_cache_bytes: int = DEFAULT_MAX_META_CACHE_BYTES,
+        max_probe_entries: int = DEFAULT_MAX_PROBE_ENTRIES,
+        max_probe_cache_bytes: int = DEFAULT_MAX_PROBE_CACHE_BYTES,
     ) -> None:
         self._max_entries = _validate_non_bool_int("max_entries", max_entries, 1)
         self._max_meta_entries = _validate_non_bool_int("max_meta_entries", max_meta_entries, 1)
         self._max_meta_cache_bytes = _validate_non_bool_int("max_meta_cache_bytes", max_meta_cache_bytes, 1)
+        self._max_probe_entries = _validate_non_bool_int("max_probe_entries", max_probe_entries, 1)
+        self._max_probe_cache_bytes = _validate_non_bool_int("max_probe_cache_bytes", max_probe_cache_bytes, 1)
         self._bar_cache: OrderedDict[str, _FrozenBarEntry] = OrderedDict()
         self._baseline_cache: OrderedDict[str, tuple[_SafeFrozenFrame | None, _SafeFrozenFrame]] = OrderedDict()
         self._tensor_base_cache: OrderedDict[tuple[str, tuple[str, ...] | None], _CachedTensorBase | None] = OrderedDict()
         self._chunk_clock_cache: OrderedDict[tuple[Any, ...], pd.DataFrame] = OrderedDict()
         self._expected_grid_cache: dict[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] = {}
         self._meta_cache: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
+        self._probe_cache: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
         self._ro_col_tokens: dict[int, tuple[Any, int]] = {}
         self._ro_token_seq: int = 0
         self._meta_bytes: int = 0
+        self._probe_bytes: int = 0
         self._frames: list[tuple[_GateScope, Token[_GateScope | None]]] = []
         self.hits = self.misses = self.bypasses = self.evictions = self.baseline_hits = self.baseline_misses = 0
         self.meta_hits = self.meta_misses = self.meta_bypasses = self.meta_evictions = 0
+        self.probe_hits = self.probe_misses = self.probe_bypasses = self.probe_evictions = 0
         self.last_bar_cache_key: str | None = None
 
     @property
@@ -244,6 +401,14 @@ class BatchSharedCausalGateContext:
     def meta_entries(self) -> int: return len(self._meta_cache)
     @property
     def meta_bytes(self) -> int: return self._meta_bytes
+    @property
+    def max_probe_entries(self) -> int: return self._max_probe_entries
+    @property
+    def max_probe_cache_bytes(self) -> int: return self._max_probe_cache_bytes
+    @property
+    def probe_entries(self) -> int: return len(self._probe_cache)
+    @property
+    def probe_bytes(self) -> int: return self._probe_bytes
 
     def stats(self) -> dict[str, int]:
         return {
@@ -251,6 +416,9 @@ class BatchSharedCausalGateContext:
             "entries": len(self._bar_cache), "baseline_hits": self.baseline_hits, "baseline_misses": self.baseline_misses,
             "meta_hits": self.meta_hits, "meta_misses": self.meta_misses,
             "meta_bypasses": self.meta_bypasses, "meta_evictions": self.meta_evictions,
+            "probe_hits": self.probe_hits, "probe_misses": self.probe_misses,
+            "probe_bypasses": self.probe_bypasses, "probe_evictions": self.probe_evictions,
+            "probe_bytes": self._probe_bytes,
         }
 
     def clear(self) -> None:
@@ -260,8 +428,10 @@ class BatchSharedCausalGateContext:
         self._chunk_clock_cache.clear()
         self._expected_grid_cache.clear()
         self._meta_cache.clear()
+        self._probe_cache.clear()
         self._ro_col_tokens.clear()
         self._meta_bytes = 0
+        self._probe_bytes = 0
         self.last_bar_cache_key = None
 
     def _store_meta_entry(self, key: Any, value: Any, nbytes: int) -> None:
@@ -401,7 +571,7 @@ class BatchSharedCausalGateContext:
         built = builder()
         if built.empty or not built.columns.is_unique:
             return built
-        frozen = _SafeFrozenFrame.from_dataframe(built).checkout()
+        frozen = _freeze_frame_fast(built).checkout()
         self._chunk_clock_cache[clock_key] = frozen
         self._chunk_clock_cache.move_to_end(clock_key)
         if (sigs := _ro_expected_grid_buffers(frozen)) is not None and (info := _bbc_mod._hash_expected_grid(frozen)) is not None:
@@ -425,20 +595,118 @@ class BatchSharedCausalGateContext:
             self._tensor_base_cache.popitem(last=False)
         return built
 
-    def _collect_live_bar_ro(self) -> tuple[dict[int, tuple[Any, bool]], dict[str, list[Any]], dict[str, list[Any]]]:
+    def _collect_live_bar_ro(
+        self, *, include_baselines: bool = False,
+    ) -> tuple[dict[int, tuple[Any, bool]], dict[str, list[Any]], dict[str, list[Any]]]:
         verified_ro: dict[int, tuple[Any, bool]] = {}
         bars_by_col: dict[str, list[Any]] = {}
         grid_by_col: dict[str, list[Any]] = {}
-        for entry in self._bar_cache.values():
-            for frame, bucket in ((entry.bars, bars_by_col), (entry.grid, grid_by_col)):
+        seen: tuple[set[tuple[str, int]], set[tuple[str, int]]] = (set(), set())
+        pairs: list[tuple[_SafeFrozenFrame | None, _SafeFrozenFrame]] = [(e.bars, e.grid) for e in self._bar_cache.values()]
+        if include_baselines: pairs.extend(self._baseline_cache.values())
+        for b_f, g_f in pairs:
+            for frame, bucket, sb in ((b_f, bars_by_col, seen[0]), (g_f, grid_by_col, seen[1])):
+                if frame is None: continue
                 for name, data, has_mut in frame.columns:
-                    if has_mut:
-                        continue
+                    if has_mut: continue
                     verified_ro[id(data)] = (data, False)
-                    if isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
-                        verified_ro[id(inner)] = (data, False)
-                    bucket.setdefault(name, []).append(data)
+                    if isinstance(inner := getattr(data, "_ndarray", None), np.ndarray): verified_ro[id(inner)] = (data, False)
+                    if (sig := (name, id(data))) not in sb: sb.add(sig); bucket.setdefault(name, []).append(data)
         return verified_ro, bars_by_col, grid_by_col
+
+    def _store_probe_entry(self, key: Any, payload: Any, nbytes: int) -> None:
+        if (prev := self._probe_cache.pop(key, None)) is not None: self._probe_bytes = max(0, self._probe_bytes - prev[1])
+        while self._probe_cache and (len(self._probe_cache) >= self._max_probe_entries or self._probe_bytes + nbytes > self._max_probe_cache_bytes):
+            _, (_, ev_bytes) = self._probe_cache.popitem(last=False)
+            self._probe_bytes = max(0, self._probe_bytes - ev_bytes); self.probe_evictions += 1
+        self._probe_cache[key] = (payload, nbytes); self._probe_cache.move_to_end(key); self._probe_bytes += nbytes
+
+    def _reconcile_probe_cache(self) -> None:
+        if not self._probe_cache: return
+        live_ro = self._collect_live_bar_ro(include_baselines=True)[0]
+        total = 0
+        for key in list(self._probe_cache.keys()):
+            payload, _ = self._probe_cache[key]
+            seen_ids: set[int] = set()
+            nbytes = _estimate_meta_bytes(key) + sum(_frozen_incremental_bytes(f, live_ro, seen_ids) for f in payload if f is not None)
+            if nbytes > self._max_probe_cache_bytes:
+                self._probe_cache.pop(key, None); self.probe_evictions += 1
+            else:
+                self._probe_cache[key] = (payload, nbytes); total += nbytes
+        self._probe_bytes = total
+        while self._probe_cache and self._probe_bytes > self._max_probe_cache_bytes:
+            _, (_, ev_bytes) = self._probe_cache.popitem(last=False)
+            self._probe_bytes = max(0, self._probe_bytes - ev_bytes); self.probe_evictions += 1
+
+    def _checkout_probe_payload(
+        self, payload: tuple[_SafeFrozenFrame | None, ...], *, unwrap_single: bool = False, checkout_idx: tuple[int, ...] | None = None,
+    ) -> Any:
+        if unwrap_single:
+            assert payload[0] is not None
+            return _checkout_isolated_frame(payload[0])
+        out = tuple(_checkout_isolated_frame(payload[i]) if payload[i] is not None else None for i in (range(len(payload)) if checkout_idx is None else checkout_idx))
+        return None if any(payload[i] is not None and f is None for i, f in zip((range(len(payload)) if checkout_idx is None else checkout_idx), out)) else out
+
+    def checkout_probe_pair(self, probe_key: Any) -> tuple[pd.DataFrame | None, pd.DataFrame] | None:
+        """Return a fresh isolated checkout of an already-cached probe pair without altering stats."""
+        if (hit := self._probe_cache.get(probe_key)) is None: return None
+        return self._checkout_probe_payload(hit[0])
+
+    def _get_or_build_probe(
+        self, probe_key: Any, builder: Callable[[], Any], *,
+        kinds: tuple[str, ...], unwrap_single: bool = False, checkout_idx: tuple[int, ...] | None = None,
+    ) -> Any:
+        def _slice(seq: tuple[Any, ...]) -> Any:
+            return seq[0] if unwrap_single else (seq if checkout_idx is None else tuple(seq[i] for i in checkout_idx))
+        if not self._frames:
+            self.probe_bypasses += 1
+            return None if (built_nc := builder()) is None else _slice(built_nc)
+        if (hit := self._probe_cache.get(probe_key)) is not None:
+            self._probe_cache.move_to_end(probe_key); self.probe_hits += 1
+            return self._checkout_probe_payload(hit[0], unwrap_single=unwrap_single, checkout_idx=checkout_idx)
+        if (built := builder()) is None: return None
+        if len(built) != len(kinds) or any(f is not None and (not isinstance(f, pd.DataFrame) or not f.columns.is_unique) for f in built) or all(f is None for f in built):
+            self.probe_bypasses += 1; return _slice(built)
+        base_ro, base_bars_cols, base_grid_cols = self._collect_live_bar_ro(include_baselines=True)
+        local_ro = dict(base_ro)
+        local_cols = {"bars": {k: list(v) for k, v in base_bars_cols.items()}, "grid": {k: list(v) for k, v in base_grid_cols.items()}}
+        frozen_list: list[_SafeFrozenFrame | None] = []
+        seen_ids: set[int] = set()
+        val_bytes = 0
+        try:
+            for df, kind in zip(built, kinds):
+                if df is None: frozen_list.append(None); continue
+                f_frozen = _freeze_frame_fast(_rebind_identical_ro_columns(df, local_cols["bars" if kind == "bars" else "grid"]), verified_ro=local_ro)
+                if (not f_frozen.index_has_mutable and _isolated_ro_index(f_frozen.index) is _UNISOLATABLE) or any(not hm and _isolated_ro_array(cd) is _UNISOLATABLE for _, cd, hm in f_frozen.columns):
+                    self.probe_bypasses += 1; return _slice(built)
+                frozen_list.append(f_frozen); val_bytes += _frozen_incremental_bytes(f_frozen, base_ro, seen_ids)
+                for cname, cdata, has_mut in f_frozen.columns:
+                    if not has_mut:
+                        local_ro[id(cdata)] = (cdata, False)
+                        if isinstance(inner := getattr(cdata, "_ndarray", None), np.ndarray): local_ro[id(inner)] = (cdata, False)
+                        local_cols["bars"].setdefault(cname, []).append(cdata); local_cols["grid"].setdefault(cname, []).append(cdata)
+        except (TypeError, ValueError):
+            self.probe_bypasses += 1; return _slice(built)
+        frozen_payload = tuple(frozen_list)
+        if (nbytes := _estimate_meta_bytes(probe_key) + val_bytes) > self._max_probe_cache_bytes:
+            self.probe_bypasses += 1; return _slice(built)
+        self.probe_misses += 1; self._store_probe_entry(probe_key, frozen_payload, nbytes)
+        return self._checkout_probe_payload(frozen_payload, unwrap_single=unwrap_single, checkout_idx=checkout_idx)
+
+    def get_or_build_probe_frame(self, probe_key: Any, builder: Callable[[], pd.DataFrame | None], *, rebind_kind: str = "grid") -> pd.DataFrame | None:
+        """Dual-budget (bytes + entries) LRU cache for a single read-only probe input DataFrame."""
+        return self._get_or_build_probe(probe_key, lambda: None if (f := builder()) is None else (f,), kinds=(rebind_kind,), unwrap_single=True)
+
+    def get_or_build_probe_pair(self, probe_key: Any, builder: Callable[[], tuple[pd.DataFrame | None, pd.DataFrame] | None]) -> tuple[pd.DataFrame | None, pd.DataFrame] | None:
+        """Dual-budget (bytes + entries) LRU cache for a read-only (bars, grid) probe input pair."""
+        return self._get_or_build_probe(probe_key, builder, kinds=("bars", "grid"))
+
+    def get_or_build_probe_frames(
+        self, probe_key: Any, builder: Callable[[], tuple[pd.DataFrame | None, ...] | None],
+        *, kinds: tuple[str, ...], checkout_idx: tuple[int, ...] | None = None,
+    ) -> tuple[pd.DataFrame | None, ...] | None:
+        """Dual-budget LRU cache for a correlated tuple of read-only probe frames with intra-tuple column rebinding."""
+        return self._get_or_build_probe(probe_key, builder, kinds=kinds, checkout_idx=checkout_idx)
 
     def __enter__(self) -> BatchSharedCausalGateContext:
         scope = _GateScope(self, _ACTIVE_GATE_SCOPE.get())
@@ -485,20 +753,35 @@ class BatchSharedCausalGateContext:
             self.bypasses += 1
             return bars, grid, calendars
         try:
-            frozen = _FrozenBarEntry(bars=_SafeFrozenFrame.from_dataframe(bars), grid=_SafeFrozenFrame.from_dataframe(grid), calendars=dict(calendars), pinned_refs=pinned_refs)
+            frozen = _FrozenBarEntry(bars=_freeze_frame_fast(bars), grid=_freeze_frame_fast(grid), calendars=dict(calendars), pinned_refs=pinned_refs)
         except (TypeError, ValueError):
             self.bypasses += 1
             return bars, grid, calendars
         self.misses += 1
         self._bar_cache[cache_key] = frozen
         self._bar_cache.move_to_end(cache_key)
+        bar_evicted = False
         while len(self._bar_cache) > self._max_entries:
             _, evicted_bar = self._bar_cache.popitem(last=False)
             for _, data, _ in evicted_bar.grid.columns:
                 self._ro_col_tokens.pop(id(data), None)
-            self.evictions += 1
+            self.evictions += 1; bar_evicted = True
+        if bar_evicted: self._reconcile_probe_cache()
         self.last_bar_cache_key = cache_key
         return frozen.checkout()
+
+    def checkout_bar(self, cache_key: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+        """Return a fresh isolated read-only (bars, grid) checkout from _bar_cache without altering stats."""
+        if (entry := self._bar_cache.get(cache_key)) is None: return None
+        b, g = _checkout_isolated_frame(entry.bars), _checkout_isolated_frame(entry.grid)
+        return (entry.bars.checkout() if b is None else b), (entry.grid.checkout() if g is None else g)
+
+    def checkout_baseline(self, cache_key: str) -> tuple[pd.DataFrame | None, pd.DataFrame] | None:
+        """Return a fresh isolated read-only checkout of an already-cached baseline without altering stats."""
+        if (pair := self._baseline_cache.get(cache_key)) is None: return None
+        b = None if pair[0] is None else (pair[0].checkout() if (cb := _checkout_isolated_frame(pair[0])) is None else cb)
+        g = pair[1].checkout() if (cg := _checkout_isolated_frame(pair[1])) is None else cg
+        return b, g
 
     def get_or_build_baseline(
         self, cache_key: str, builder: Callable[[], tuple[pd.DataFrame | None, pd.DataFrame]],
@@ -514,16 +797,18 @@ class BatchSharedCausalGateContext:
             bars_src = _rebind_identical_ro_columns(bars_out, bars_by_col) if bars_out is not None else None
             grid_src = _rebind_identical_ro_columns(grid_out, grid_by_col)
             pair = (
-                _SafeFrozenFrame.from_dataframe(bars_src, verified_ro=verified_ro) if bars_src is not None else None,
-                _SafeFrozenFrame.from_dataframe(grid_src, verified_ro=verified_ro),
+                _freeze_frame_fast(bars_src, verified_ro=verified_ro) if bars_src is not None else None,
+                _freeze_frame_fast(grid_src, verified_ro=verified_ro),
             )
         except (TypeError, ValueError):
             return bars_out, grid_out
         self.baseline_misses += 1
         self._baseline_cache[cache_key] = pair
         self._baseline_cache.move_to_end(cache_key)
+        bl_evicted = False
         while len(self._baseline_cache) > self._max_entries:
-            self._baseline_cache.popitem(last=False)
+            self._baseline_cache.popitem(last=False); bl_evicted = True
+        if bl_evicted: self._reconcile_probe_cache()
         return (pair[0].checkout() if pair[0] is not None else None), pair[1].checkout()
 
 
@@ -558,6 +843,8 @@ def batch_verify_factor_causality(
     max_entries: int = DEFAULT_MAX_ENTRIES,
     max_meta_entries: int = DEFAULT_MAX_META_ENTRIES,
     max_meta_cache_bytes: int = DEFAULT_MAX_META_CACHE_BYTES,
+    max_probe_entries: int = DEFAULT_MAX_PROBE_ENTRIES,
+    max_probe_cache_bytes: int = DEFAULT_MAX_PROBE_CACHE_BYTES,
     **verify_kwargs: Any,
 ) -> BatchCausalGateResult:
     """Run verify_factor_causality across same-slot/same-pool batches with shared read-only loads."""
@@ -567,11 +854,14 @@ def batch_verify_factor_causality(
     cap = _validate_non_bool_int("max_entries", max_entries, 1)
     meta_cap = _validate_non_bool_int("max_meta_entries", max_meta_entries, 1)
     meta_bytes_cap = _validate_non_bool_int("max_meta_cache_bytes", max_meta_cache_bytes, 1)
+    probe_cap = _validate_non_bool_int("max_probe_entries", max_probe_entries, 1)
+    probe_bytes_cap = _validate_non_bool_int("max_probe_cache_bytes", max_probe_cache_bytes, 1)
     factor_list = list(factors)
     totals = {
         "hits": 0, "misses": 0, "bypasses": 0, "evictions": 0, "entries": 0,
         "baseline_hits": 0, "baseline_misses": 0,
         "meta_hits": 0, "meta_misses": 0, "meta_bypasses": 0, "meta_evictions": 0,
+        "probe_hits": 0, "probe_misses": 0, "probe_bypasses": 0, "probe_evictions": 0, "probe_bytes": 0,
         "batches": 0,
     }
     if not factor_list:
@@ -584,7 +874,11 @@ def batch_verify_factor_causality(
         for offset in range(0, len(bucket), k):
             chunk = bucket[offset : offset + k]
             with BatchSharedCausalGateContext(
-                max_entries=cap, max_meta_entries=meta_cap, max_meta_cache_bytes=meta_bytes_cap,
+                max_entries=cap,
+                max_meta_entries=meta_cap,
+                max_meta_cache_bytes=meta_bytes_cap,
+                max_probe_entries=probe_cap,
+                max_probe_cache_bytes=probe_bytes_cap,
             ) as ctx:
                 solo: list[tuple[int, Any]] = []
                 if len(chunk) >= 2:
