@@ -1,5 +1,6 @@
 """Regression coverage for atomic price and factor CSV imports."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -449,6 +450,101 @@ def test_integrity_checker_direct_cli_without_pythonpath() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert "--db-path" in completed.stdout
+
+
+@pytest.mark.parametrize(
+    "table, column, value, counts, exit_code",
+    [
+        pytest.param("price_data_daily", "open", "NaN", (1, 0, 0), 1, id="resume-nan"),
+        pytest.param("price_data_daily", "volume", "Inf", (0, 1, 0), 1, id="volume-inf"),
+        pytest.param("price_data_daily", "low", "-Inf", (0, 0, 1), 1, id="low-neg-inf"),
+        pytest.param("price_data_5m", "money", "-Inf", (0, 0, 1), 1, id="5m-money"),
+        pytest.param("factor_data", 'a"b', "Inf", (0, 1, 0), 1, id="quoted-factor"),
+        pytest.param("factor_data", "val_pe_ratio", "-Inf", (0, 0, 1), 1, id="factor-neg-inf"),
+        pytest.param("factor_data", "val_pe_ratio", "NaN", (1, 0, 0), 0, id="factor-nan"),
+        pytest.param("factor_data", "val_pe_ratio", None, (0, 0, 0), 0, id="healthy"),
+    ],
+)
+def test_integrity_ieee_cli(
+    tmp_path, monkeypatch, capsys, table, column, value, counts, exit_code
+):
+    """Only the resumed session changes across the weekend and suspension."""
+    from data_pipeline.loaders.check_data_integrity import main
+
+    db = tmp_path / "integrity.duckdb"
+    report = tmp_path / "report.txt"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("""
+            CREATE TABLE price_data_daily(
+                stock_code VARCHAR, date DATE, open DOUBLE, close DOUBLE, high DOUBLE,
+                low DOUBLE, volume DOUBLE, money DOUBLE, paused INT, factor DOUBLE
+            );
+            INSERT INTO price_data_daily VALUES
+                ('A', '2024-01-05', 10, 10, 11, 9, 100, 1000, 0, 1),
+                ('A', '2024-01-08', NULL, 'NaN', NULL, NULL, 0, 0, 1, NULL),
+                ('A', '2024-01-09', 11, 10, 11, 9, 100, 1000, NULL, 1);
+            CREATE TABLE price_data_5m AS
+                SELECT stock_code, date::TIMESTAMP AS date, money
+                FROM price_data_daily WHERE paused IS DISTINCT FROM 1;
+            CREATE TABLE index_constituents AS SELECT stock_code, date FROM price_data_daily;
+            CREATE TABLE factor_data AS
+                SELECT stock_code, date, open AS val_pe_ratio, 1::FLOAT AS alpha,
+                       'NaN' AS roe_ttm FROM price_data_daily
+        """)
+        if column == 'a"b':
+            conn.execute('ALTER TABLE factor_data RENAME alpha TO "a""b"')
+        if value:
+            name = column.replace('"', '""')
+            conn.execute(f"""UPDATE {table} SET "{name}" = '{value}'::DOUBLE
+                             WHERE date = '2024-01-09'""")
+
+    monkeypatch.setattr(sys, "argv", ["check", "--db-path", str(db), "--json",
+                                      "--output-report", str(report)])
+    assert main() == exit_code
+    result = json.loads(capsys.readouterr().out)
+    text = report.read_text(encoding="utf-8")
+    quality = result["data_quality"]
+    assert quality["negative_prices"] == quality["high_less_than_low"] == 0
+    assert quality["paused_records"] == 1
+    assert quality["price_data_daily"]["close"]["nan_count"] == 1
+    assert quality["price_data_daily"]["close"]["active_nan_count"] == 0
+    if column != "val_pe_ratio" or value is None:
+        assert quality["val_pe_ratio_extreme_values"] == 0
+    assert result["date_coverage"]["price_data_daily"]["date_count"] == 3
+    assert result["null_rates"]["val_pe_ratio"]["null_rate"] == 0.3333
+    assert result["null_rates"]["roe_ttm"]["nan_count"] == 0
+    stats = result["null_rates"][column] if table == "factor_data" else quality[table][column]
+    nulls = int(column in {"open", "low", "val_pe_ratio"})
+    assert stats["null_count"] == nulls
+    assert (stats["nan_count"], stats["pos_inf_count"], stats["neg_inf_count"]) == counts
+    assert f"{table}.{column}: NULL={nulls}, NaN={counts[0]}, +Inf={counts[1]}, -Inf={counts[2]}" in text
+    assert len(result["errors"]) == exit_code
+    assert all(error in text and f"{table}.{column}" in error for error in result["errors"])
+
+
+def test_integrity_finite_sample_variance():
+    from data_pipeline.loaders.check_data_integrity import DataIntegrityChecker
+
+    checker = DataIntegrityChecker()
+    with duckdb.connect() as conn:
+        checker.conn = conn
+        conn.execute("""
+            CREATE TABLE price_data_daily AS
+                SELECT 1 AS open, 1 AS close, 1 AS high, 1 AS low, 1 AS volume, 0 AS paused;
+            CREATE TABLE factor_data(val_pe_ratio DOUBLE, val_pb_ratio DOUBLE);
+            INSERT INTO factor_data VALUES
+                (2, 1), (4, NULL), (NULL, NULL), ('NaN', NULL), ('Inf', NULL), ('-Inf', NULL)
+        """)
+        rates = checker.check_null_rates()
+        stats = rates["val_pe_ratio"]
+        assert [stats[key] for key in ("null_count", "nan_count", "pos_inf_count", "neg_inf_count")] == [1] * 4
+        assert stats["mean"] == 3
+        assert stats["sample_variance"] == 2
+        assert rates["val_pb_ratio"]["sample_variance"] is None
+        quality = checker.check_data_quality()
+        assert quality["val_pe_ratio_extreme_values"] == 0
+        assert "val_pb_ratio_extreme_values" not in quality
+        assert "sample_variance=2.0" in checker.generate_report()
 
 
 
