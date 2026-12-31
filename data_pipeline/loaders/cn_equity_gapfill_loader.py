@@ -338,32 +338,40 @@ def _stage_and_insert_calendar(
     return new_rows, len(in_rows)
 
 
-def _chunk_projection(spec: DatasetTableSpec, parquet_cols: set[str]) -> str:
+def _validated_chunk_projection(
+    conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, chunk: ChunkInput,
+) -> str:
+    parquet = conn.read_parquet(str(chunk.parquet_path))
+    types = dict(zip(parquet.columns, map(str, parquet.types), strict=True))
+    if missing := [c for c in spec.required_columns if c not in types]:
+        raise ValueError(f"Missing required columns for {spec.qualified_name}: {missing}")
+
     expressions = []
+    checks = {}
+    finite_types = ("DATE", "TIMESTAMP", "DOUBLE", "FLOAT", "REAL")
     for col, dtype in spec.columns:
-        src = identifier(col) if col in parquet_cols else "NULL"
+        src = identifier(col) if col in types else "NULL"
+        target = dtype.strip().upper()
         value = f"CAST({src} AS {dtype})"
-        if spec.qualified_name == _FACTOR_QUALIFIED and dtype.upper() == "DOUBLE":
+        if spec.qualified_name == _FACTOR_QUALIFIED and target == "DOUBLE":
             value = f"NULLIF({value}, 'NaN'::DOUBLE)"
         expressions.append(f"{value} AS {identifier(col)}")
+
+        # Check the projected clock/float, but never cast NaN to TRUE or an integer first.
+        if target.startswith(finite_types):
+            checks[col] = value
+        elif types.get(col, "").startswith(finite_types):
+            checks[col] = src
+        elif types.get(col) == "VARCHAR" and target not in {"VARCHAR", "TEXT"}:
+            checks[col] = f"TRY_CAST({src} AS DOUBLE)"
+
+    if checks:
+        aggregates = ", ".join(f"bool_or(NOT isfinite({expr}))" for expr in checks.values())
+        flags = conn.execute(f"SELECT {aggregates} FROM read_parquet(?)", [str(chunk.parquet_path)]).fetchone()
+        invalid = [col for col, flag in zip(checks, flags, strict=True) if flag]
+        if invalid:
+            raise ValueError(f"Invalid non-finite values in {spec.qualified_name} chunk {chunk.chunk_id!r}: {invalid}")
     return f"SELECT {', '.join(expressions)} FROM read_parquet(?)"
-
-
-def _check_finite(
-    conn: duckdb.DuckDBPyConnection, spec: DatasetTableSpec, projection: str, chunk: ChunkInput,
-) -> None:
-    # SQL NULL is allowed here. Required fields are checked separately.
-    columns = [
-        col for col, dtype in spec.columns
-        if dtype.strip().upper().startswith(("DATE", "TIMESTAMP", "DOUBLE", "FLOAT", "REAL"))
-    ]
-    if not columns:
-        return
-    checks = ", ".join(f"bool_or(NOT isfinite({identifier(col)}))" for col in columns)
-    flags = conn.execute(f"SELECT {checks} FROM ({projection})", [str(chunk.parquet_path)]).fetchone()
-    invalid = [col for col, flag in zip(columns, flags, strict=True) if flag]
-    if invalid:
-        raise ValueError(f"Invalid non-finite values in {spec.qualified_name} chunk {chunk.chunk_id!r}: {invalid}")
 
 
 def _stage_and_insert_standard(
@@ -424,11 +432,7 @@ def load_chunks(
                 skipped_chunks += 1
                 continue
             raise ValueError(f"Chunk SHA-256 drift for ({spec.dataset!r}, {chunk.chunk_id!r})")
-        parquet_cols = set(conn.read_parquet(str(chunk.parquet_path)).columns)
-        if missing := [c for c in spec.required_columns if c not in parquet_cols]:
-            raise ValueError(f"Missing required columns for {spec.qualified_name}: {missing}")
-        projection = _chunk_projection(spec, parquet_cols)
-        _check_finite(conn, spec, projection, chunk)
+        projection = _validated_chunk_projection(conn, spec, chunk)
         pending.append((chunk, projection))
 
     for chunk, projection in pending:

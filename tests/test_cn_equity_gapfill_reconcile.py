@@ -2747,3 +2747,31 @@ def test_numeric_quality_by_source_before_join() -> None:
         "target": {"amount": {"sql_null": 2, "nan": 1, "pos_inf": 2, "neg_inf": 1}},
         "legacy": {"cash": {"sql_null": 1, "nan": 2, "pos_inf": 1, "neg_inf": 1}},
     }
+
+
+def test_numeric_quality_uses_legacy_numeric_whitespace():
+    spec = rec.ReconcileSpec(
+        "main.t", "main.l", None, None, ("k",), value_columns=(("amount", "cash"),),
+    )
+    with duckdb.connect() as target, duckdb.connect() as legacy:
+        target.execute("CREATE TABLE t AS SELECT 1 AS k, 'inf'::DOUBLE AS amount")
+        legacy.execute("CREATE TABLE l (k INTEGER, cash VARCHAR)")
+        legacy.execute("INSERT INTO l VALUES (1, ?)", ["\u3000+inf\u3000"])
+        report = rec.reconcile_table(target, legacy, spec)
+    assert report.value_metrics["amount"]["within_tol_ratio"] == 1.0
+    assert report.special_metrics["numeric_quality"]["legacy"]["cash"]["pos_inf"] == 1
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_quality_scan_preserves_prejoin_verdict(duplicate):
+    spec = rec.ReconcileSpec(
+        "main.t", "main.l", None, None, ("k",), value_columns=(("amount", "cash"),),
+    )
+    with duckdb.connect() as target, duckdb.connect() as legacy:
+        target.execute("CREATE TABLE t AS SELECT 1 AS k, 1.0 AS amount")
+        legacy.execute("CREATE TABLE l (k INTEGER)")
+        if duplicate:
+            legacy.execute("INSERT INTO l VALUES (1), (1)")
+        report = rec.reconcile_table(target, legacy, spec)
+    assert report.passed is False
+    assert report.reasons == (["duplicate_join_keys"] if duplicate else ["empty_overlap"])

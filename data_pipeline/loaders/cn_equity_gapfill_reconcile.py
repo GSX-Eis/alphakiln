@@ -533,10 +533,17 @@ def _numeric_quality(
     conn: duckdb.DuckDBPyConnection, from_sql: str, columns: Sequence[str], where_sql: str, params: list[Any],
 ) -> dict[str, dict[str, int]]:
     """Count source values in the filtered overlap before sampling, deduplication or pandas conversion."""
+    # Bind the effective projection (including UNION coercions) without reading rows.
+    source = conn.sql(f"SELECT * FROM {from_sql}")
+    types = {name.lower(): str(dtype) for name, dtype in zip(source.columns, source.types, strict=True)}
+    columns = [col for col in columns if col.lower() in types]
+    if not columns:
+        return {}
     counts = []
     for col in columns:
         raw = identifier(col)
-        value = f"TRY_CAST({raw} AS DOUBLE)"
+        numeric = _norm_str_sql(raw) if _is_str_col(col, types) else raw
+        value = f"TRY_CAST({numeric} AS DOUBLE)"
         counts.append(
             f"struct_pack(sql_null := count(*) FILTER (WHERE {raw} IS NULL), "
             f"nan := count(*) FILTER (WHERE isnan({value})), "

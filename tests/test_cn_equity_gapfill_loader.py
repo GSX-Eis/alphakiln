@@ -879,3 +879,24 @@ def test_factor_nan_is_sql_null_but_infinity_is_invalid(tmp_path: Path) -> None:
         assert conn.execute(f'SELECT "{values[0]}", "{values[-1]}" FROM {spec.sql_table}').fetchone() == (None, None)
         with pytest.raises(ValueError, match="non-finite"):
             load_chunks(conn, spec, [factors("bad", "inf")])
+
+
+@pytest.mark.parametrize("dtype", ["BOOLEAN", "BIGINT"])
+def test_nonfinite_raw_value_rolls_back_batch(tmp_path, dtype):
+    spec = DatasetTableSpec(
+        "events", "alt", "events", (("trade_date", "DATE"), ("qty", dtype)),
+        ("trade_date",), ("trade_date",),
+    )
+    with duckdb.connect() as conn:
+        def chunk(name, day, qty):
+            return _sql_chunk(conn, tmp_path / f"{name}.parquet", (
+                f"SELECT DATE '{day}' AS trade_date, {qty} AS qty"
+            ))
+
+        load_chunks(conn, spec, [chunk("prefix", "2025-01-03", "1")])
+        monday = chunk("monday", "2025-01-06", "1")
+        bad = chunk("bad", "2025-01-07", "'NaN'::DOUBLE")
+        with pytest.raises((ValueError, duckdb.ConversionException)):
+            load_chunks(conn, spec, [monday, bad])
+        assert conn.sql("SELECT trade_date FROM alt.events").fetchall() == [(date(2025, 1, 3),)]
+        assert conn.sql("SELECT chunk_id FROM meta.imported_chunks").fetchall() == [("prefix",)]
