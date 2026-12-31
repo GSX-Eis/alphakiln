@@ -48,16 +48,17 @@ def main() -> int:
             f"""
             CREATE OR REPLACE TEMP TABLE _industry_raw AS
             SELECT *
-            FROM read_csv_auto('{source_sql}', header=true, union_by_name=true, all_varchar=true)
+            FROM read_csv_auto('{source_sql}', header=true, union_by_name=true)
             """
         )
-        raw_cols = {row[0] for row in conn.execute("DESCRIBE _industry_raw").fetchall()}
+        raw_cols = {row[0].lower() for row in conn.execute("DESCRIBE _industry_raw").fetchall()}
         value_select_sql = ",\n                ".join(
             f"NULLIF(TRIM(CAST({col} AS VARCHAR)), '') AS {col}"
-            if col in raw_cols
+            if col.lower() in raw_cols
             else f"CAST(NULL AS VARCHAR) AS {col}"
             for col in INDUSTRY_VALUE_COLUMNS
         )
+        col_list = ", ".join(INDUSTRY_VALUE_COLUMNS)
         conn.execute(
             f"""
             CREATE OR REPLACE TEMP TABLE _industry_stage_raw AS
@@ -70,7 +71,7 @@ def main() -> int:
             )
             WHERE date IS NOT NULL
               AND stock_code IS NOT NULL
-              AND COALESCE(sw_l1_code, sw_l2_code, zjw_code) IS NOT NULL
+              AND COALESCE({col_list}) IS NOT NULL
             """
         )
         conflict_predicates = " OR ".join(
@@ -105,7 +106,6 @@ def main() -> int:
             """
         )
         staged = conn.execute("SELECT COUNT(*) FROM _industry_stage").fetchone()[0]
-        col_list = ", ".join(INDUSTRY_VALUE_COLUMNS)
         update_set_sql = ",\n                ".join(
             f"{col} = COALESCE(EXCLUDED.{col}, industry_membership.{col})"
             for col in INDUSTRY_VALUE_COLUMNS

@@ -472,6 +472,66 @@ def test_price_mixed_batch_factor_semantics_nere3773(tmp_path: Path, frequency: 
         importer.close()
 
 
+@pytest.mark.parametrize("freq", ["daily", "5m"])
+def test_mixed_price_factor_header_case_nere3773(tmp_path: Path, freq: str) -> None:
+    """NERE-3773 R1 P0 (C2/I7): Case-insensitive factor header detection in mixed batches."""
+    from utils.pit import apply_pit_adjustment
+
+    dates = ["2024-01-02", "2024-01-03"]
+    if freq == "5m":
+        dates = [f"{day} 09:35:00" for day in dates]
+    header = "date,open,close,high,low,volume,money"
+    a, b = [f"{day},10,10,11,9,100,1000" for day in dates]
+    (tmp_path / "A.csv").write_text(f"{header},FACTOR\n{a},2\n{b},4\n", encoding="utf-8")
+    (tmp_path / "B.csv").write_text(f"{header},factor\n{a},3\n", encoding="utf-8")
+    (tmp_path / "C.csv").write_text(f"{header}\n{a}\n", encoding="utf-8")
+    importer = DuckDBPriceImporter(db_path=str(tmp_path / "price.duckdb"))
+    table = f"price_data_{freq}"
+    try:
+        importer.init_tables()
+        assert importer.import_directory(freq, str(tmp_path), table) == (3, 3, 4)
+        df_a = importer.conn.execute(
+            f"SELECT * FROM {table} WHERE stock_code = 'A' ORDER BY date"
+        ).df()
+        assert df_a["factor"].tolist() == [2.0, 4.0]
+        assert apply_pit_adjustment(df_a)["close"].tolist() == [5.0, 10.0]
+        assert importer.conn.execute(
+            f"SELECT stock_code, factor FROM {table} WHERE stock_code IN ('B', 'C') ORDER BY stock_code"
+        ).fetchall() == [("B", 3.0), ("C", 1.0)]
+    finally:
+        importer.close()
+
+
+@pytest.mark.parametrize("freq", ["daily", "5m"])
+def test_imported_pit_return_scale_nere3773(tmp_path: Path, freq: str) -> None:
+    """NERE-3773 R1 P1 (I7): Imported PIT returns stay scale-invariant across (k*P, V/k)."""
+    from utils.pit import apply_pit_adjustment
+
+    times = ["2024-01-02", "2024-01-03"]
+    if freq == "5m":
+        times = [f"{day} 09:35:00" for day in times]
+    for k in (1.0, 3.7):
+        src = tmp_path / f"scale_{k}"
+        src.mkdir()
+        header = "date,open,close,high,low,volume,money,factor\n"
+        rows = [
+            f"{ts},{10 * k},{10 * k},{11 * k},{9 * k},{round(370 / k)},3700,{factor}\n"
+            for ts, factor in zip(times, (2, 4))
+        ]
+        (src / "A.csv").write_text(header + "".join(rows), encoding="utf-8")
+        importer = DuckDBPriceImporter(db_path=str(src / "price.duckdb"))
+        try:
+            importer.init_tables()
+            table = f"price_data_{freq}"
+            assert importer.import_directory(freq, str(src), table) == (1, 1, 2)
+            df = importer.conn.execute(f"SELECT * FROM {table} ORDER BY date").df()
+            assert apply_pit_adjustment(df)["close"].pct_change().iloc[-1] == pytest.approx(
+                1.0, abs=1e-12
+            )
+        finally:
+            importer.close()
+
+
 @pytest.mark.parametrize(
     ("bindings", "env_db", "expected_suffix"),
     [

@@ -40,7 +40,12 @@ def main():
                    CAST(paused AS VARCHAR) AS raw_paused,
                    TRY_CAST(TRIM(CAST(paused AS VARCHAR)) AS UTINYINT) AS paused,
                    TRY_CAST(source_snapshot_date AS DATE) AS source_snapshot_date
-            FROM read_csv_auto('{pattern}', header=true, union_by_name=true, all_varchar=true)
+            FROM read_csv_auto(
+                '{pattern}',
+                header=true,
+                union_by_name=true,
+                types={{'run_id': 'VARCHAR', 'stock_code': 'VARCHAR', 'paused': 'VARCHAR'}}
+            )
         """)
         bad = connection.execute("""
             SELECT COUNT(*) FROM _paused_stage

@@ -301,13 +301,17 @@ class DuckDBPriceImporter:
             return 0, {}
 
         headers = self._validate_csv_headers(filepaths)
-        all_columns = set().union(*headers.values())
+        headers_lower = {
+            filepath: {col.lower() for col in columns}
+            for filepath, columns in headers.items()
+        }
+        all_columns = set().union(*headers_lower.values())
         expected_codes = {os.path.splitext(os.path.basename(filepath))[0] for filepath in filepaths}
 
         stock_code_expr = "regexp_extract(filename, '([^/]+)\\.csv$', 1, 'i')"
         codes_without_factor = sorted(
             os.path.splitext(os.path.basename(filepath))[0]
-            for filepath, columns in headers.items()
+            for filepath, columns in headers_lower.items()
             if "factor" not in columns
         )
         if "factor" not in all_columns:

@@ -962,3 +962,105 @@ def test_industry_membership_partitions_coalesce_merge_and_conflict_nere3773(
             "SELECT sw_l1_code, sw_l1_name, sw_l2_code, sw_l2_name, zjw_code, zjw_name "
             "FROM industry_membership WHERE stock_code = '000001.XSHE'"
         ).fetchall() == [("L1b", "OneB", "L2", "Two", "C", "Three")]
+
+
+@pytest.mark.parametrize(
+    ("header", "row", "code"),
+    [
+        ("sw_l1_name", "New", "L1"),
+        ("SW_L1_CODE,SW_L1_NAME,sw_l2_code", "L1b,New,L2", "L1b"),
+    ],
+)
+def test_industry_sparse_or_uppercase_patch_nere3773(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header: str, row: str, code: str
+) -> None:
+    """NERE-3773 R1 P1 (C5): Name-only patches and uppercase headers upsert without data loss."""
+    from data_pipeline.loaders import import_industry_membership_partitions_duckdb as loader
+
+    db = tmp_path / "industry.duckdb"
+    src = tmp_path / "industry_membership_a.csv"
+    monkeypatch.setattr(sys, "argv", ["loader", "--source", str(tmp_path), "--db", str(db)])
+    src.write_text(
+        "date,stock_code,sw_l1_code,sw_l1_name,sw_l2_code\n2024-01-02,A,L1,Old,L2\n",
+        encoding="utf-8",
+    )
+    assert loader.main() == 0
+    src.write_text(f"date,stock_code,{header}\n2024-01-02,A,{row}\n", encoding="utf-8")
+    assert loader.main() == 0
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT sw_l1_code, sw_l1_name, sw_l2_code FROM industry_membership"
+        ).fetchall() == [(code, "New", "L2")]
+
+
+@pytest.mark.parametrize(
+    ("module", "table", "file", "header", "row"),
+    [
+        (
+            "import_all_a_paused_daily_duckdb",
+            "regime_all_a_paused_daily_v1",
+            "paused_daily_a.csv",
+            "run_id,partition_year,date,stock_code,paused,source_snapshot_date",
+            "r,2024,31/01/2024,A,0,31/01/2024",
+        ),
+        (
+            "import_industry_membership_partitions_duckdb",
+            "industry_membership",
+            "industry_membership_a.csv",
+            "date,stock_code,sw_l1_code,sw_l1_name,sw_l2_code,sw_l2_name,zjw_code,zjw_name",
+            "31/01/2024,A,L1,One,L2,Two,C,Three",
+        ),
+    ],
+)
+def test_loader_preserves_csv_date_inference_nere3773(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    module: str,
+    table: str,
+    file: str,
+    header: str,
+    row: str,
+) -> None:
+    """NERE-3773 R1 P1 (I2): Paused and industry loaders preserve DuckDB CSV date inference."""
+    import importlib
+
+    db = tmp_path / "out.duckdb"
+    (tmp_path / file).write_text(f"{header}\n{row}\n", encoding="utf-8")
+    loader = importlib.import_module(f"data_pipeline.loaders.{module}")
+    monkeypatch.setattr(sys, "argv", [module, "--source", str(tmp_path), "--db", str(db)])
+    assert loader.main() == 0
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(f"SELECT CAST(date AS VARCHAR) FROM {table}").fetchall() == [
+            ("2024-01-31",)
+        ]
+
+
+def test_imported_pause_masks_only_halt_session_nere3773(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NERE-3773 R1 P1 (I4): Imported pause flags mask halt sessions and survive rejected bad patches."""
+    import pandas as pd
+    from data_pipeline.loaders import import_all_a_paused_daily_duckdb as loader
+    from utils.jq_ashare_local.microstructure import AShareMicrostructure
+    from utils.session_calendar import SessionCalendar
+
+    days = ["2024-01-05", "2024-01-08", "2024-01-09"]
+    db = tmp_path / "paused.duckdb"
+    src = tmp_path / "paused_daily_a.csv"
+    header = "run_id,partition_year,date,stock_code,paused,source_snapshot_date\n"
+    src.write_text(
+        header + "".join(f"r,2024,{d},A,{f},{d}\n" for d, f in zip(days, (0, 1, 0))),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["loader", "--source", str(tmp_path), "--db", str(db)])
+    assert loader.main() == 0
+    src.write_text(header + f"r,2024,{days[1]},A,0.4,{days[1]}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="bad=1"):
+        loader.main()
+    grid = pd.DataFrame({"session_id": days, "raw_close": [10.0, 10.0, 10.0]})
+    calendar = SessionCalendar.from_sessions(days, days[0], days[-1])
+    with duckdb.connect(str(db), read_only=True) as conn:
+        mask = AShareMicrostructure(conn, calendar).tradability_mask(
+            grid, instrument_id="A", exclude_st=False
+        )
+        assert mask.tolist() == [True, False, True]
