@@ -4801,3 +4801,162 @@ def test_frozen_range_levels_stay_lazy_and_independent(sliced):
         assert idx.levels[1].values.shape == (4,)
         pd.testing.assert_index_equal(idx, index, exact=True)
     pd.testing.assert_index_equal(frozen.slice_checkout(1, 3).index, index[1:3], exact=True)
+
+
+@pytest.mark.parametrize("storage", ["python", "pyarrow"])
+@pytest.mark.parametrize("path", ["bar", "baseline", "probe"])
+def test_string_cache_checkout(storage, path):
+    from types import SimpleNamespace as NS
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    dtype = pd.StringDtype(storage=storage)
+
+    def panel():
+        return pd.DataFrame({
+            "instrument_id": pd.array(["A", None, "C"], dtype=dtype),
+            "close": [1., 2., 3.],
+        }, index=pd.Index(["a", "b", "c"], dtype=dtype, name="row"))
+
+    source = panel()
+    with BatchSharedCausalGateContext() as ctx:
+        if path == "bar":
+            factor = NS(slot=NS(slot_id="test", bar_feed=NS(), calendar=NS(calendar_hash="v1")),
+                        session_view="RTH", source_revision="v1", _frequency_route=NS(frequency=NS(canonical="5min")),
+                        start_date="2026-01-05", end_date="2026-01-06", all_stocks=["A"])
+            ctx.read_or_load(factor, loader=lambda *a, **kw: (source, source, {}))
+
+            def checkout():
+                return ctx.checkout_bar(ctx.last_bar_cache_key)[0]
+        elif path == "baseline":
+            ctx.get_or_build_baseline("key", lambda: (source, source))
+
+            def checkout():
+                return ctx.checkout_baseline("key")[1]
+        else:
+            def checkout():
+                return ctx.get_or_build_probe_frame("key", lambda: source)
+
+        first = checkout()
+        pd.testing.assert_frame_equal(first, panel())
+        assert ctx.probe_bypasses == 0
+        for array in (first["instrument_id"].array, first.index.array):
+            if storage == "python":
+                with pytest.raises(ValueError, match="read-only"):
+                    array[0] = "X"
+                array._ndarray.shape = (3, 1)
+            else:
+                # Arrow assignment swaps the array on this wrapper only.
+                array[0] = "X"
+        first["close"] = 0.
+        pd.testing.assert_frame_equal(checkout(), panel())
+        pd.testing.assert_frame_equal(source, panel())
+        if path == "probe":
+            assert (ctx.probe_hits, ctx.probe_misses, ctx.probe_bypasses) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("sliced", [False, True])
+def test_extension_shell_and_levels(sliced):
+    from utils.slots.batch_bar_context import _SafeFrozenFrame
+
+    def panel():
+        index = pd.MultiIndex(
+            levels=[pd.RangeIndex(3), pd.Index([1, 2], dtype="Int64"),
+                    pd.CategoricalIndex(["x", "y"]), pd.date_range("2026-01-01", periods=3)],
+            codes=[[0, 1, 2], [0, 1, 0], [1, 0, 1], [0, 1, 2]], verify_integrity=False,
+        )
+        return pd.DataFrame({
+            "i": pd.array([1, None, 3], dtype="Int64"),
+            "f": pd.array([1., 2., None], dtype="Float64"),
+            "b": pd.array([True, None, False], dtype="boolean"),
+            "c": pd.Categorical(["a", "b", None], ordered=True),
+        }, index=index)
+
+    src = panel()
+    frozen = _SafeFrozenFrame.from_dataframe(src)
+    first = frozen.slice_checkout(1, 3) if sliced else frozen.checkout()
+    levels = first.index.levels
+    levels[0].values.shape = (3, 1)
+    buffers = [levels[1].array._data, levels[1].array._mask, levels[2].categories.values,
+               levels[3].array._ndarray, *first.index.codes, first.c.array._codes, first.c.cat.categories.values]
+    for name in ("i", "f", "b"):
+        buffers.extend([first[name].array._data, first[name].array._mask])
+    for buf in buffers:
+        assert not buf.flags.writeable
+        buf.shape = (len(buf), 1)
+    pd.testing.assert_frame_equal(frozen.checkout(), panel())
+    pd.testing.assert_frame_equal(frozen.slice_checkout(1, 3), panel().iloc[1:3])
+    pd.testing.assert_frame_equal(src, panel())
+
+
+@pytest.mark.parametrize("storage", ["python", "pyarrow"])
+def test_extension_probe_byte_eviction(storage):
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    def build():
+        return pd.DataFrame({
+            "s": pd.array(["x" * 4096, None], dtype=pd.StringDtype(storage=storage)),
+            "n": pd.array([1, None], dtype="Int64"),
+            "c": pd.Categorical(["a", "b"]),
+        }, index=pd.MultiIndex.from_arrays([pd.RangeIndex(2), [1, 2]]))
+
+    with BatchSharedCausalGateContext(max_probe_cache_bytes=8000) as ctx:
+        for key in ("a", "b"):
+            view = ctx.get_or_build_probe_frame(key, build)
+            pd.testing.assert_frame_equal(view, build())
+            assert 4096 <= ctx.probe_bytes <= 8000
+            view.n.array._mask.shape = (2, 1)
+            view.c.cat.categories.values.shape = (2, 1)
+            view.index.codes[0].shape = (2, 1)
+            pd.testing.assert_frame_equal(ctx.get_or_build_probe_frame(key, lambda: None), build())
+        assert (ctx.probe_hits, ctx.probe_evictions, ctx.probe_entries, ctx.probe_bypasses) == (2, 1, 1, 0)
+        assert ctx.get_or_build_probe_frame("a", lambda: None) is None
+
+
+def test_chunk_clock_prefix_isolation():
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+    from utils.slots.batch_bar_context import _hash_expected_grid_cached
+
+    def replay(frame, stop):
+        with BatchSharedCausalGateContext() as ctx:
+            clk = ctx.get_or_build_chunk_clock(("day",), lambda: frame)
+            clk["timestamp_utc"].array._ndarray.shape = (len(clk), 1)
+            clk["session_id"] = "changed"
+            clk.index.name = "changed"
+            peer = ctx.get_or_build_chunk_clock(("day",), lambda: pytest.fail("clock rebuilt"))
+            pd.testing.assert_frame_equal(peer, frame)
+            assert _hash_expected_grid_cached(peer, ctx._expected_grid_cache) == _hash_expected_grid_cached(frame, None)
+            return peer.iloc[:stop]
+
+    full = pd.DataFrame({
+        "timestamp_utc": pd.date_range("2026-01-05", periods=24, freq="5min", tz="UTC").repeat(3),
+        "instrument_id": ["A", "B", "C"] * 24,
+        "session_id": "2026-01-05",
+    })
+    for stop in range(3, 63, 3):
+        changed = full.copy()
+        changed.loc[stop:, "instrument_id"] = "future"
+        changed.loc[stop:, "timestamp_utc"] += pd.Timedelta(days=10)
+        prefix = replay(full.iloc[:stop], stop)
+        pd.testing.assert_frame_equal(prefix, full.iloc[:stop])
+        pd.testing.assert_frame_equal(replay(changed, stop), prefix)
+
+
+def test_arrow_slice_and_column_levels():
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    raw = pd.array(["z" * 8192, "A", None], dtype="string[pyarrow]")
+    src = pd.DataFrame({"s": raw[1:]}, copy=False)
+    src.columns = pd.MultiIndex.from_arrays([pd.Index(["x"], dtype="string[python]"), ["s"]],
+                                            names=["kind", "field"])
+    with BatchSharedCausalGateContext(max_probe_cache_bytes=1024) as ctx:
+        ctx.get_or_build_probe_frame("small", lambda: pd.DataFrame({"x": [1]}))
+        ctx.get_or_build_probe_frame("slice", lambda: src)
+        assert (ctx.probe_entries, ctx.probe_bypasses, ctx.probe_evictions) == (1, 1, 0)
+    with BatchSharedCausalGateContext() as ctx:
+        view = ctx.get_or_build_probe_frame("slice", lambda: src)
+        assert ctx.probe_bytes >= 8192
+        for buf in view.iloc[:, 0].array._pa_array.chunk(0).buffers():
+            if buf is not None:
+                assert memoryview(buf).readonly
+        view.columns.levels[0].array._ndarray.shape = (1, 1)
+        pd.testing.assert_frame_equal(ctx.get_or_build_probe_frame("slice", lambda: None), src)

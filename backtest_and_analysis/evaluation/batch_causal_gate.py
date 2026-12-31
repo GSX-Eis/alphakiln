@@ -5,8 +5,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import struct
 import sys
@@ -20,7 +19,7 @@ from utils.factor_base import FactorBase
 from utils.slots import batch_bar_context as _bbc_mod
 from utils.slots.batch_bar_context import (
     DEFAULT_BATCH_SIZE, DEFAULT_MAX_ENTRIES, _FrozenBarEntry, _SafeFrozenFrame,
-    _batch_group_key, _build_shared_bar_key, _copy_range_index, _freeze_buffer, _freeze_index,
+    _batch_group_key, _build_shared_bar_key,
     _is_ro_buffer_chain, _lookup_verified_ro_ndarray, _ro_expected_grid_buffers,
     _same_ndarray_extent, _unwrap_ro_view, _validate_non_bool_int,
 )
@@ -35,63 +34,11 @@ DEFAULT_MAX_PROBE_CACHE_BYTES = 128 * 1024 * 1024
 _POOL_MASK_LUT_MAX_CELLS = 4_000_000
 
 
-_UNISOLATABLE = object()
-
-
 def _ro_1d_view(arr: np.ndarray) -> np.ndarray:
     """Return an independent read-only view sharing the immutable backing buffer (isolates .shape)."""
     view = arr.view()
     view.setflags(write=False)
     return view
-
-
-def _isolated_ro_index(idx: pd.Index) -> Any:
-    """Wrap a read-only Index so caller .shape mutations cannot leak, or return _UNISOLATABLE."""
-    if isinstance(idx, pd.RangeIndex): return _copy_range_index(idx)
-    if isinstance(idx, pd.MultiIndex):
-        lvls = [_isolated_ro_index(lvl) for lvl in idx.levels]
-        if any(lvl is _UNISOLATABLE for lvl in lvls): return _UNISOLATABLE
-        return pd.MultiIndex(levels=lvls, codes=[_ro_1d_view(c) for c in idx.codes], names=idx.names, verify_integrity=False)
-    if isinstance(idx, (pd.DatetimeIndex, pd.TimedeltaIndex, pd.CategoricalIndex)):
-        arr = _isolated_ro_array(idx._data)
-        return _UNISOLATABLE if arr is _UNISOLATABLE else type(idx)._simple_new(arr, name=idx.name)
-    if type(idx) is pd.Index:
-        raw = getattr(idx, "_data", None)
-        if isinstance(raw, np.ndarray): return pd.Index._simple_new(_ro_1d_view(raw), name=idx.name)
-        arr = _isolated_ro_array(raw)
-        return _UNISOLATABLE if arr is _UNISOLATABLE else pd.Index._simple_new(arr, name=idx.name)
-    return _UNISOLATABLE
-
-
-def _isolated_ro_array(data: Any) -> Any:
-    """Wrap a frozen read-only column in a zero-copy view isolating .shape edits, or _UNISOLATABLE."""
-    if isinstance(data, np.ndarray): return _ro_1d_view(data)
-    if type(data) in (pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray) and isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
-        return type(data)._simple_new(_ro_1d_view(inner), dtype=data.dtype, freq=data.freq)
-    if isinstance(data, pd.core.arrays.BaseMaskedArray):
-        return type(data)(_ro_1d_view(data._data), _ro_1d_view(data._mask), copy=False)
-    if isinstance(data, pd.arrays.StringArray) and isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
-        return type(data)(_ro_1d_view(inner), copy=False)
-    if isinstance(data, pd.Categorical):
-        if (iso_cats := _isolated_ro_index(data.categories)) is _UNISOLATABLE: return _UNISOLATABLE
-        return pd.Categorical._simple_new(_ro_1d_view(data._codes), dtype=pd.CategoricalDtype(categories=iso_cats, ordered=data.ordered))
-    return _UNISOLATABLE
-
-
-def _checkout_isolated_frame(frozen: _SafeFrozenFrame) -> pd.DataFrame | None:
-    """Zero-copy checkout isolating index/column .shape, mutable objects, and attrs; None if un-isolatable."""
-    idx = copy.deepcopy(frozen.index) if frozen.index_has_mutable else _isolated_ro_index(frozen.index)
-    if idx is _UNISOLATABLE: return None
-    _freeze_index(idx)
-    col_map: dict[str, Any] = {}
-    for name, data, has_mut in frozen.columns:
-        part = copy.deepcopy(data) if has_mut else _isolated_ro_array(data)
-        if part is _UNISOLATABLE: return None
-        if has_mut: _freeze_buffer(part)
-        col_map[name] = part
-    shell = pd.DataFrame(col_map, index=idx, copy=False) if col_map else pd.DataFrame(index=idx)
-    shell.attrs = _clone_slot_attrs(dict(frozen.attrs)) if frozen.attrs else {}
-    return shell
 
 
 def _ts_key(ts: Any) -> tuple[int, str] | None:
@@ -153,7 +100,9 @@ def _column_backing_bytes(data: Any, has_mut: bool, seen_ids: set[int]) -> int:
         return _column_backing_bytes(data._data, False, seen_ids) + _column_backing_bytes(data._mask, False, seen_ids)
     if isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
         return _column_backing_bytes(inner, has_mut, seen_ids)
-    return sum(_column_backing_bytes(b, False, seen_ids) for a in ("_data", "_mask", "_codes") if isinstance(b := getattr(data, a, None), np.ndarray)) or 64
+    if isinstance(data, pd.arrays.ArrowExtensionArray):
+        return data._pa_array.get_total_buffer_size()
+    raise TypeError("Unknown probe extension storage")
 
 
 def _index_backing_bytes(idx: pd.Index, shared_ro: Mapping[int, tuple[Any, bool]], seen_ids: set[int]) -> int:
@@ -163,7 +112,8 @@ def _index_backing_bytes(idx: pd.Index, shared_ro: Mapping[int, tuple[Any, bool]
     if isinstance(idx, pd.CategoricalIndex): return _column_backing_bytes(idx._data, False, seen_ids)
     if (iid := id(idx)) in seen_ids: return 0
     seen_ids.add(iid)
-    base_mem = int(idx.memory_usage(deep=True))
+    # Pandas deep object accounting requests a writable buffer. Count objects below.
+    base_mem = int(idx.memory_usage(deep=False))
     if (raw := getattr(idx, "_data", None)) is None: return base_mem
     inner = getattr(raw, "_ndarray", raw)
     if shared_ro and (id(raw) in shared_ro or id(inner) in shared_ro or (isinstance(inner, np.ndarray) and _lookup_verified_ro_ndarray(inner, shared_ro) is not None)):
@@ -174,6 +124,7 @@ def _index_backing_bytes(idx: pd.Index, shared_ro: Mapping[int, tuple[Any, bool]
 def _frozen_incremental_bytes(frozen: _SafeFrozenFrame, shared_ro: Mapping[int, tuple[Any, bool]], seen_ids: set[int]) -> int:
     """Count only newly allocated non-shared root backing storage, index, and attrs for probe byte budgeting."""
     total = 128 + _index_backing_bytes(frozen.index, shared_ro, seen_ids) + (_estimate_meta_bytes(frozen.attrs) if frozen.attrs else 0)
+    total += _index_backing_bytes(frozen.column_index, {}, seen_ids)
     for _, data, has_mut in frozen.columns:
         inner = getattr(data, "_ndarray", data)
         if not has_mut and (id(data) in shared_ro or id(inner) in shared_ro or (isinstance(inner, np.ndarray) and _lookup_verified_ro_ndarray(inner, shared_ro) is not None)):
@@ -309,9 +260,7 @@ def _freeze_frame_fast(frame: pd.DataFrame, verified_ro: Mapping[int, tuple[Any,
     try: frozen = _SafeFrozenFrame.from_dataframe(frame, verified_ro=verified_ro)
     finally:
         if saved_attrs: frame.attrs = saved_attrs
-    for _, cdata, _ in frozen.columns:
-        if isinstance(cdata, pd.Categorical): _freeze_index(cdata.categories)
-    return frozen if not saved_attrs else _SafeFrozenFrame(columns=frozen.columns, index=frozen.index, index_has_mutable=frozen.index_has_mutable, attrs=_clone_slot_attrs(dict(saved_attrs)))
+    return replace(frozen, attrs=_clone_slot_attrs(dict(saved_attrs))) if saved_attrs else frozen
 
 
 def _rebind_identical_ro_columns(
@@ -340,6 +289,7 @@ def _rebind_identical_ro_columns(
     if not rebound:
         return frame
     out = pd.DataFrame(cols, index=frame.index, copy=False)
+    out.columns = frame.columns
     if saved_attrs: out.attrs = dict(saved_attrs)
     return out
 
@@ -381,7 +331,7 @@ class BatchSharedCausalGateContext:
         self._bar_cache: OrderedDict[str, _FrozenBarEntry] = OrderedDict()
         self._baseline_cache: OrderedDict[str, tuple[_SafeFrozenFrame | None, _SafeFrozenFrame]] = OrderedDict()
         self._tensor_base_cache: OrderedDict[tuple[str, tuple[str, ...] | None], _CachedTensorBase | None] = OrderedDict()
-        self._chunk_clock_cache: OrderedDict[tuple[Any, ...], pd.DataFrame] = OrderedDict()
+        self._chunk_clock_cache: OrderedDict[tuple[Any, ...], tuple[_SafeFrozenFrame, int | None]] = OrderedDict()
         self._expected_grid_cache: dict[int, tuple[pd.DataFrame, tuple[tuple[Any, Any], ...], tuple[str, tuple[str, ...]]]] = {}
         self._meta_cache: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
         self._probe_cache: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
@@ -571,21 +521,33 @@ class BatchSharedCausalGateContext:
         return _ro_1d_view(mask)
 
     def get_or_build_chunk_clock(self, clock_key: tuple[Any, ...], builder: Callable[[], pd.DataFrame]) -> pd.DataFrame:
-        if (clk := self._chunk_clock_cache.get(clock_key)) is not None:
-            self._chunk_clock_cache.move_to_end(clock_key)
-            return clk
-        built = builder()
-        if built.empty or not built.columns.is_unique:
-            return built
-        frozen = _freeze_frame_fast(built).checkout()
-        self._chunk_clock_cache[clock_key] = frozen
-        self._chunk_clock_cache.move_to_end(clock_key)
-        if (sigs := _ro_expected_grid_buffers(frozen)) is not None and (info := _bbc_mod._hash_expected_grid(frozen)) is not None:
-            self._expected_grid_cache[id(frozen)] = (frozen, sigs, info)
+        entry = self._chunk_clock_cache.pop(clock_key, None)
+        if entry is None:
+            built = builder()
+            if built.empty or not built.columns.is_unique:
+                return built
+            try:
+                frozen = _freeze_frame_fast(built)
+            except (TypeError, ValueError):
+                return built
+            previous = None
+        else:
+            frozen, shell_id = entry
+            previous = self._expected_grid_cache.pop(shell_id, None) if shell_id is not None else None
+
+        shell = frozen.checkout()
+        shell_id = None
+        if (sigs := _ro_expected_grid_buffers(shell)) is not None:
+            info = previous[2] if previous is not None else _bbc_mod._hash_expected_grid(shell)
+            if info is not None:
+                shell_id = id(shell)
+                self._expected_grid_cache[shell_id] = (shell, sigs, info)
+        self._chunk_clock_cache[clock_key] = (frozen, shell_id)
         while len(self._chunk_clock_cache) > self._max_entries:
-            _, evicted = self._chunk_clock_cache.popitem(last=False)
-            self._expected_grid_cache.pop(id(evicted), None)
-        return frozen
+            _, (_, evicted_id) = self._chunk_clock_cache.popitem(last=False)
+            if evicted_id is not None:
+                self._expected_grid_cache.pop(evicted_id, None)
+        return shell
 
     def get_or_build_tensor_base(
         self, cache_key: str, fields: tuple[str, ...] | None, builder: Callable[[], _CachedTensorBase | None],
@@ -653,9 +615,9 @@ class BatchSharedCausalGateContext:
     ) -> Any:
         if unwrap_single:
             assert payload[0] is not None
-            return _checkout_isolated_frame(payload[0])
-        out = tuple(_checkout_isolated_frame(payload[i]) if payload[i] is not None else None for i in (range(len(payload)) if checkout_idx is None else checkout_idx))
-        return None if any(payload[i] is not None and f is None for i, f in zip((range(len(payload)) if checkout_idx is None else checkout_idx), out)) else out
+            return payload[0].checkout()
+        indices = range(len(payload)) if checkout_idx is None else checkout_idx
+        return tuple(payload[i].checkout() if payload[i] is not None else None for i in indices)
 
     def checkout_probe_pair(self, probe_key: Any) -> tuple[pd.DataFrame | None, pd.DataFrame] | None:
         """Return a fresh isolated checkout of an already-cached probe pair without altering stats."""
@@ -686,9 +648,11 @@ class BatchSharedCausalGateContext:
         try:
             for df, kind in zip(built, kinds):
                 if df is None: frozen_list.append(None); continue
+                # Reject unknown or oversized external index owners before copying a short view.
+                if _index_backing_bytes(df.index, {}, set()) > self._max_probe_cache_bytes:
+                    self.probe_bypasses += 1
+                    return _slice(built)
                 f_frozen = _freeze_frame_fast(_rebind_identical_ro_columns(df, local_cols["bars" if kind == "bars" else "grid"]), verified_ro=local_ro)
-                if (not f_frozen.index_has_mutable and _isolated_ro_index(f_frozen.index) is _UNISOLATABLE) or any(not hm and _isolated_ro_array(cd) is _UNISOLATABLE for _, cd, hm in f_frozen.columns):
-                    self.probe_bypasses += 1; return _slice(built)
                 frozen_list.append(f_frozen); val_bytes += _frozen_incremental_bytes(f_frozen, base_ro, seen_ids)
                 for cname, cdata, has_mut in f_frozen.columns:
                     if not has_mut:
@@ -783,15 +747,12 @@ class BatchSharedCausalGateContext:
     def checkout_bar(self, cache_key: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
         """Return a fresh isolated read-only (bars, grid) checkout from _bar_cache without altering stats."""
         if (entry := self._bar_cache.get(cache_key)) is None: return None
-        b, g = _checkout_isolated_frame(entry.bars), _checkout_isolated_frame(entry.grid)
-        return (entry.bars.checkout() if b is None else b), (entry.grid.checkout() if g is None else g)
+        return entry.bars.checkout(), entry.grid.checkout()
 
     def checkout_baseline(self, cache_key: str) -> tuple[pd.DataFrame | None, pd.DataFrame] | None:
         """Return a fresh isolated read-only checkout of an already-cached baseline without altering stats."""
         if (pair := self._baseline_cache.get(cache_key)) is None: return None
-        b = None if pair[0] is None else (pair[0].checkout() if (cb := _checkout_isolated_frame(pair[0])) is None else cb)
-        g = pair[1].checkout() if (cg := _checkout_isolated_frame(pair[1])) is None else cg
-        return b, g
+        return (pair[0].checkout() if pair[0] is not None else None), pair[1].checkout()
 
     def get_or_build_baseline(
         self, cache_key: str, builder: Callable[[], tuple[pd.DataFrame | None, pd.DataFrame]],

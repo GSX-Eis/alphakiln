@@ -112,33 +112,64 @@ def _copy_range_index(idx: pd.RangeIndex) -> pd.RangeIndex:
     return pd.RangeIndex(idx.start, idx.stop, idx.step, name=idx.name)
 
 
-def _has_range_level(idx: pd.Index) -> bool:
-    return isinstance(idx, pd.MultiIndex) and any(isinstance(level, pd.RangeIndex) for level in idx.levels)
+def _snapshot_arrow(data: Any) -> Any:
+    # Arrow .copy() only replaces the wrapper. Its source buffers can be writable.
+    import pyarrow as pa
+
+    raw = data._pa_array
+    if not (pa.types.is_string(raw.type) or pa.types.is_large_string(raw.type)):
+        return data.take(np.arange(len(data), dtype=np.intp))
+    chunks = [
+        pa.Array.from_buffers(
+            chunk.type, len(chunk),
+            [None if buf is None else pa.py_buffer(bytes(buf)) for buf in chunk.buffers()],
+            offset=chunk.offset,
+        )
+        for chunk in raw.chunks
+    ]
+    return type(data)(pa.chunked_array(chunks, type=raw.type))
 
 
-def _copy_frame_index(idx: pd.Index) -> pd.Index:
+def _isolated_array(data: Any, *, snapshot: bool) -> Any:
+    """Own buffers at freeze time and give each reader independent array metadata."""
+    if isinstance(data, pd.Categorical):
+        categories = _copy_frame_index(data.categories, snapshot=snapshot)
+        dtype = pd.CategoricalDtype(categories=categories, ordered=data.ordered)
+        codes = data._codes.copy() if snapshot else data._codes.view()
+        out = pd.Categorical._simple_new(codes, dtype=dtype)
+    elif isinstance(data, pd.arrays.ArrowExtensionArray):
+        if isinstance(data, pd.arrays.ArrowStringArray) and not snapshot:
+            return data.copy()
+        return _snapshot_arrow(data)
+    elif isinstance(data, pd.arrays.StringArray):
+        # StringArray.__init__ normalizes missing values in place, even with copy=False.
+        values = data._ndarray.copy() if snapshot else data._ndarray.view()
+        out = type(data)._simple_new(values, dtype=data.dtype)
+    elif isinstance(data, (np.ndarray, pd.core.arrays.BaseMaskedArray, pd.arrays.DatetimeArray,
+                           pd.arrays.TimedeltaArray, pd.arrays.PeriodArray)):
+        out = data.copy() if snapshot else data[:]
+    else:
+        out = data.copy()
+    _freeze_buffer(out)
+    return out
+
+
+def _copy_frame_index(idx: pd.Index, *, snapshot: bool) -> pd.Index:
     if isinstance(idx, pd.RangeIndex):
         return _copy_range_index(idx)
-    if _has_range_level(idx):
-        return pd.MultiIndex(
-            levels=[_copy_range_index(level) if isinstance(level, pd.RangeIndex) else level for level in idx.levels],
-            codes=idx.codes, names=idx.names, sortorder=idx.sortorder, verify_integrity=False,
-        )
-    return idx.copy(deep=False)
-
-
-def _freeze_index(idx: pd.Index) -> None:
-    if isinstance(idx, pd.RangeIndex):
-        return
     if isinstance(idx, pd.MultiIndex):
-        for lvl in idx.levels:
-            _freeze_index(lvl)
-        for code in idx.codes:
-            _freeze_buffer(code)
-        if _has_range_level(idx):
-            return  # Building the tuple array would materialize the range levels.
-    _freeze_buffer(getattr(idx, "_values", None))
-    _freeze_buffer(getattr(idx, "_data", None))
+        return pd.MultiIndex(
+            levels=[_copy_frame_index(level, snapshot=snapshot) for level in idx.levels],
+            codes=[_isolated_array(code, snapshot=snapshot) for code in idx.codes],
+            names=idx.names, sortorder=idx.sortorder, verify_integrity=False,
+        )
+    raw = idx._data
+    if isinstance(raw, np.ndarray) and _has_mutable_objects(raw):
+        data = copy.deepcopy(raw)
+        _freeze_buffer(data)
+    else:
+        data = _isolated_array(raw, snapshot=snapshot)
+    return type(idx)._simple_new(data, name=idx.name)
 
 
 def _is_ro_buffer_chain(arr: Any, *, require_bytes: bool = False) -> bool:
@@ -248,12 +279,12 @@ def _freeze_column(
         if isinstance(inner, np.ndarray) and not inner.flags.writeable and _is_ro_buffer_chain(inner, require_bytes=True):
             unwrapped = _unwrap_ro_view(inner)
             return (src if unwrapped is inner else type(src)._simple_new(unwrapped, dtype=src.dtype)), False
-    arr = src.copy()
+    arr = _isolated_array(src, snapshot=True)
     inner = getattr(arr, "_ndarray", None)
     has_mut = isinstance(inner, np.ndarray) and (inner.dtype == object or inner.dtype.hasobject) and _has_mutable_objects(inner)
     if has_mut:
         arr = copy.deepcopy(arr)
-    _freeze_buffer(arr)
+        _freeze_buffer(arr)
     return arr, has_mut
 
 
@@ -263,7 +294,7 @@ class _SafeFrozenFrame:
 
     columns: tuple[tuple[str, Any, bool], ...]
     index: pd.Index
-    index_has_mutable: bool
+    column_index: pd.Index
     attrs: dict[str, Any]
 
     @classmethod
@@ -273,31 +304,25 @@ class _SafeFrozenFrame:
         verified_ro: Mapping[int, tuple[Any, bool]] | None = None,
     ) -> _SafeFrozenFrame:
         cols = tuple((col, *_freeze_column(frame.iloc[:, i], verified_ro=verified_ro)) for i, col in enumerate(frame.columns))
-        idx = _copy_frame_index(frame.index)
-        levels = idx.levels if _has_range_level(idx) else (idx,)
-        idx_mut = any(
-            isinstance(values := getattr(level, "_values", None), np.ndarray) and _has_mutable_objects(values)
-            for level in levels if not isinstance(level, pd.RangeIndex)
+        return cls(
+            columns=cols, index=_copy_frame_index(frame.index, snapshot=True),
+            column_index=_copy_frame_index(frame.columns, snapshot=True),
+            attrs=_clone_slot_attrs(dict(frame.attrs)),
         )
-        if idx_mut:
-            idx = copy.deepcopy(idx)
-        _freeze_index(idx)
-        return cls(columns=cols, index=idx, index_has_mutable=idx_mut, attrs=_clone_slot_attrs(dict(frame.attrs)))
 
     def _build_shell(self, start: int | None = None, stop: int | None = None, *, attrs: Mapping[str, Any] | None = None) -> pd.DataFrame:
-        idx = _copy_frame_index(self.index[start:stop] if start is not None else self.index)
-        if self.index_has_mutable:
-            idx = copy.deepcopy(idx)
-        _freeze_index(idx)
-        col_map: dict[str, Any] = {}
-        for name, data, has_mut in self.columns:
+        idx = _copy_frame_index(self.index[start:stop] if start is not None else self.index, snapshot=False)
+        col_map: dict[int, Any] = {}
+        for i, (_, data, has_mut) in enumerate(self.columns):
             part = data[start:stop] if start is not None else data
             if has_mut:
                 part = copy.deepcopy(part)
-            if has_mut or start is not None:
                 _freeze_buffer(part)
-            col_map[name] = part
-        shell = pd.DataFrame(col_map, index=idx, copy=False) if col_map else pd.DataFrame(index=idx)
+            else:
+                part = _isolated_array(part, snapshot=False)
+            col_map[i] = part
+        shell = pd.DataFrame(col_map, index=idx, copy=False)
+        shell.columns = _copy_frame_index(self.column_index, snapshot=False)
         src = self.attrs if attrs is None else attrs
         shell.attrs = _clone_slot_attrs(dict(src)) if src else {}
         return shell
