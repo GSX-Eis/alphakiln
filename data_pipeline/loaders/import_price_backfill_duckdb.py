@@ -3,11 +3,15 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
 import tempfile
 from pathlib import Path
+
+import duckdb
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from data_pipeline.loaders._path_defaults import resolve_source_path
 from utils.data_revision import advance_revision
@@ -31,6 +35,51 @@ def sha(path):
         for b in iter(lambda: f.read(1024 * 1024), b""):
             h.update(b)
     return h.hexdigest()
+
+
+def _valid(alias, field):
+    value = f"{alias}.{field}"
+    bound = ">=0" if field in ("volume", "money") else ">0"
+    return f"({value} IS NOT NULL AND isfinite({value}) AND {value}{bound})"
+
+
+def _stage_prices(conn, directory, expected_rows):
+    path = str(directory / "prices.csv")
+    columns = conn.read_csv(path, header=True, all_varchar=True).columns
+    if not {"stock_code", "date", *FIELDS}.issubset(columns):
+        raise ValueError("Monthly price schema mismatch")
+    # Check volume before rounding to BIGINT. Keep the original integer precision.
+    paused = "OR (paused IS NOT NULL AND NOT isfinite(CAST(paused AS DOUBLE)))" if "paused" in columns else ""
+    sql = f"""
+        CREATE TEMP TABLE stage AS
+        SELECT stock_code, try_cast(date AS TIMESTAMP) AS date,
+               cast(open AS DOUBLE) AS open, cast(close AS DOUBLE) AS close,
+               cast(high AS DOUBLE) AS high, cast(low AS DOUBLE) AS low,
+               try_cast(volume AS BIGINT) AS volume, cast(money AS DOUBLE) AS money,
+               cast(factor AS DOUBLE) AS factor,
+               (volume IS NOT NULL AND (try_cast(volume AS BIGINT) IS NULL
+                  OR cast(volume AS DOUBLE)<0
+                  OR abs(cast(volume AS DOUBLE)-round(cast(volume AS DOUBLE)))>1e-6))
+               {paused} AS invalid_input
+        FROM read_csv(?, header=true, all_varchar=true)"""
+    try:
+        conn.execute(sql, [path])
+    except duckdb.ConversionException as exc:
+        raise ValueError("Invalid monthly numeric field") from exc
+    invalid = " OR ".join(f"(s.{k} IS NOT NULL AND NOT {_valid('s', k)})" for k in FIELDS)
+    bad_key = conn.execute(f"""
+        SELECT stock_code,date FROM stage s WHERE invalid_input OR stock_code IS NULL OR trim(stock_code)=''
+            OR date IS NULL OR NOT isfinite(date) OR date_trunc('minute',date)<>date
+            OR extract(minute FROM date)%5<>0 OR {invalid} LIMIT 1""").fetchone()
+    if bad_key:
+        raise ValueError(f"Invalid monthly price key, timestamp or numeric field: {bad_key}")
+    count, keys = conn.execute(
+        "SELECT count(*),count(DISTINCT (stock_code,date)) FROM stage"
+    ).fetchone()
+    if count != keys or count != expected_rows:
+        raise ValueError("Monthly price rows are missing or duplicated")
+    conn.execute("ALTER TABLE stage DROP COLUMN invalid_input")
+    return columns
 
 
 def validate_partition(directory, expected_request=None):
@@ -75,28 +124,19 @@ def validate_partition(directory, expected_request=None):
         conn = session.conn
         conn.execute("SET threads=2")
         conn.execute("SET memory_limit='3GB'")
-        conn.read_csv(
-            str(directory / "prices.csv"), header=True, all_varchar=True
-        ).create_view("p")
-        columns = [r[0] for r in conn.execute("DESCRIBE p").fetchall()]
+        count = sum(e["expected_rows"] for e in entries)
+        columns = _stage_prices(conn, directory, count)
         if (
             columns != ["stock_code", "date", *FIELDS, "paused"]
             or columns != result["fields"]
         ):
             raise ValueError("Monthly price schema mismatch")
-        count, keys = conn.execute(
-            "SELECT count(*),count(DISTINCT (stock_code,date)) FROM p"
-        ).fetchone()
-        if (
-            count != keys
-            or count != result["rows"]
-            or count != sum(e["expected_rows"] for e in entries)
-        ):
-            raise ValueError("Monthly price rows are missing or duplicated")
+        if count != result["rows"]:
+            raise ValueError("Monthly price row count mismatch")
         actual = {
             r[0]: r[1:]
             for r in conn.execute(
-                "SELECT stock_code,min(CAST(date AS DATE))::VARCHAR,max(CAST(date AS DATE))::VARCHAR,count(*) FROM p GROUP BY 1"
+                "SELECT stock_code,min(CAST(date AS DATE))::VARCHAR,max(CAST(date AS DATE))::VARCHAR,count(*) FROM stage GROUP BY 1"
             ).fetchall()
         }
         if set(actual) != {e["stock_code"] for e in entries}:
@@ -108,15 +148,6 @@ def validate_partition(directory, expected_request=None):
                 or rows != entry["expected_rows"]
             ):
                 raise ValueError("Monthly price range/coverage mismatch")
-        for column in columns[2:]:
-            if conn.execute(
-                f"SELECT 1 FROM p WHERE {column} IS NOT NULL AND (try_cast({column} AS DOUBLE) IS NULL OR NOT isfinite(cast({column} AS DOUBLE))) LIMIT 1"
-            ).fetchone():
-                raise ValueError("Invalid monthly numeric field: " + column)
-        if conn.execute(
-            "SELECT 1 FROM p WHERE stock_code IS NULL OR date IS NULL OR CAST(volume AS DOUBLE)<0 OR abs(CAST(volume AS DOUBLE)-round(CAST(volume AS DOUBLE)))>1e-6 OR extract(second FROM CAST(date AS TIMESTAMP))<>0 OR extract(minute FROM CAST(date AS TIMESTAMP))%5<>0 LIMIT 1"
-        ).fetchone():
-            raise ValueError("Invalid monthly price key, timestamp or volume")
     checked = {
         "rows": count,
         "sha256": {
@@ -136,6 +167,8 @@ def import_partition(db, directory, *, defer_factors=False):
     manifest = json.loads((directory / "manifest.json").read_text())
     if (directory / "config.json").exists():
         validate_partition(directory)
+    if "prices.csv" not in manifest["sha256"]:
+        raise ValueError("Missing monthly price hash")
     for name, source_hash in manifest["sha256"].items():
         if (directory / name).resolve().parent != directory.resolve():
             raise ValueError("Monthly manifest references a file outside its partition")
@@ -173,6 +206,8 @@ def import_partition(db, directory, *, defer_factors=False):
         ):
             raise ValueError("Price partition receipt has no matching staging data")
         if not versioned:
+            if previous.get("source_sha256") != manifest["sha256"]["prices.csv"]:
+                raise ValueError("Price partition receipt source mismatch")
             return previous
     if authorization and (
         authorization.get("partition") != directory.name
@@ -182,10 +217,7 @@ def import_partition(db, directory, *, defer_factors=False):
     with acquire_exclusive_write_conn(db) as session:
         c = session.conn
         c.execute("SET threads=2")
-        c.execute(
-            "CREATE TEMP TABLE stage AS SELECT stock_code,cast(date AS TIMESTAMP) AS date,cast(open AS DOUBLE) AS open,cast(close AS DOUBLE) AS close,cast(high AS DOUBLE) AS high,cast(low AS DOUBLE) AS low,cast(volume AS BIGINT) AS volume,cast(money AS DOUBLE) AS money,cast(factor AS DOUBLE) AS factor FROM read_csv(?,header=true,all_varchar=true)",
-            [str(directory / "prices.csv")],
-        )
+        _stage_prices(c, directory, manifest["rows"])
         if previous:
             checked = audit_relation(
                 c,
@@ -196,24 +228,46 @@ def import_partition(db, directory, *, defer_factors=False):
                     "Price partition staging no longer matches its receipt"
                 )
             return previous
-        if versioned:
-            seed_input_rows(
-                c, "price_data_5m", "stage", ["stock_code", "date"], bindings=bindings
-            )
         c.execute("BEGIN TRANSACTION")
         try:
+            if versioned:
+                seed_input_rows(
+                    c, "price_data_5m", "stage", ["stock_code", "date"], bindings=bindings
+                )
+            duplicate = c.execute("""
+                SELECT stock_code,date FROM price_data_5m SEMI JOIN stage USING(stock_code,date)
+                GROUP BY stock_code,date HAVING count(*)>1 LIMIT 1""").fetchone()
+            if duplicate:
+                raise ValueError(f"Monthly target contains duplicate key: {duplicate}")
+
+            fields = RAW_FIELDS if defer_factors else FIELDS
+            unrepairable = " OR ".join(
+                f"(p.{k} IS NOT NULL AND NOT {_valid('p', k)} AND s.{k} IS NULL)"
+                for k in fields
+            )
+            if defer_factors:
+                # A deferred refresh cannot repair a corrupt factor in this batch.
+                unrepairable += f" OR (p.factor IS NOT NULL AND NOT {_valid('p', 'factor')})"
+            missing = c.execute(
+                f"SELECT stock_code,date FROM price_data_5m p JOIN stage s USING(stock_code,date) WHERE {unrepairable} LIMIT 1"
+            ).fetchone()
+            if missing:
+                raise ValueError(f"No valid monthly price repair available for key: {missing}")
             # Historical source factor reference dates can differ by legacy partition.
             # A constant, well-observed overlap ratio changes no within-partition return.
             scales = (
                 []
                 if defer_factors
-                else c.execute("""SELECT p.stock_code,count(*),min(p.factor/s.factor),max(p.factor/s.factor),avg(p.factor/s.factor)
+                else c.execute(f"""SELECT p.stock_code,count(*),min(p.factor/s.factor),max(p.factor/s.factor),avg(p.factor/s.factor)
                 FROM price_data_5m p JOIN stage s USING(stock_code,date)
-                WHERE p.factor>0 AND s.factor>0 AND p.close>0 AND s.close>0 AND p.open>0 AND s.open>0
+                WHERE {_valid('p', 'factor')} AND {_valid('p', 'close')} AND {_valid('p', 'open')}
+                  AND s.factor IS NOT NULL AND s.close IS NOT NULL AND s.open IS NOT NULL
                 GROUP BY 1""").fetchall()
             )
             normalizations = []
             for code, n, low, high, scale in scales:
+                if not math.isfinite(scale) or low <= 0:
+                    raise ValueError("Invalid monthly factor ratio: " + code)
                 if abs(scale - 1) > 1e-9:
                     if n < 48 or high - low > max(1e-10, abs(scale) * 1e-9):
                         raise ValueError(
@@ -232,10 +286,14 @@ def import_partition(db, directory, *, defer_factors=False):
                             "ratio_max": high,
                         }
                     )
-            # Existing non-null/positive values are immutable; source disagreement is explicit.
-            fields = [k for k in FIELDS if k != "factor" or not defer_factors]
+            if normalizations and c.execute(
+                f"SELECT 1 FROM stage s WHERE factor IS NOT NULL AND NOT {_valid('s', 'factor')} LIMIT 1"
+            ).fetchone():
+                raise ValueError("Invalid monthly normalized factor")
+
+            # Compare only valid pairs. Missing or corrupt values are repaired below.
             mismatch = " OR ".join(
-                f"(p.{k} IS NOT NULL AND s.{k} IS NOT NULL AND p.{k}{'>=0' if k in ('volume', 'money') else '>0'} AND abs(p.{k}-s.{k})>greatest(1e-7,abs(p.{k})*1e-9))"
+                f"({_valid('p', k)} AND s.{k} IS NOT NULL AND abs(p.{k}-s.{k})>greatest(1e-7,abs(p.{k})*1e-9))"
                 for k in fields
             )
             conflicts = c.execute(
@@ -247,10 +305,7 @@ def import_partition(db, directory, *, defer_factors=False):
                     f"{conflicts} existing/source conflicts; refusing mixed data"
                 )
             if conflicts:
-                invalid = " OR ".join(
-                    f"s.{k} IS NULL OR s.{k}{'<0' if k in ('volume', 'money') else '<=0'}"
-                    for k in RAW_FIELDS
-                )
+                invalid = " OR ".join(f"s.{k} IS NULL" for k in RAW_FIELDS)
                 if c.execute(
                     f"SELECT count(*) FROM price_data_5m p JOIN stage s USING(stock_code,date) WHERE ({mismatch}) AND ({invalid})"
                 ).fetchone()[0]:
@@ -291,27 +346,15 @@ def import_partition(db, directory, *, defer_factors=False):
             c.execute(
                 "INSERT INTO price_data_5m SELECT s.* FROM stage s ANTI JOIN price_data_5m p USING(stock_code,date)"
             )
-            conditions = {
-                k: f"(p.{k} IS NULL"
-                + (" OR p." + k + "<=0" if k not in ("volume", "money") else "")
-                + ")"
-                for k in fields
+            repairs = {
+                k: f"(NOT {_valid('p', k)} AND s.{k} IS NOT NULL)" for k in fields
             }
-            useful = " OR ".join(
-                f"({conditions[k]} AND s.{k} IS NOT NULL"
-                + (
-                    f" AND s.{k}>0"
-                    if k not in ("volume", "money")
-                    else f" AND s.{k}>=0"
-                )
-                + ")"
-                for k in fields
-            )
+            useful = " OR ".join(repairs.values())
             repaired = c.execute(
                 f"SELECT count(*) FROM price_data_5m p JOIN stage s USING(stock_code,date) WHERE {useful}"
             ).fetchone()[0]
             assignments = ",".join(
-                f"{k}=CASE WHEN {conditions[k]} AND s.{k}{'>=0' if k in ('volume', 'money') else '>0'} THEN s.{k} ELSE p.{k} END"
+                f"{k}=CASE WHEN {repairs[k]} THEN s.{k} ELSE p.{k} END"
                 for k in fields
             )
             c.execute(
@@ -320,7 +363,8 @@ def import_partition(db, directory, *, defer_factors=False):
             matched = c.execute(
                 "SELECT count(*) FROM stage s JOIN price_data_5m p USING(stock_code,date)"
             ).fetchone()[0]
-            assert matched == manifest["rows"]
+            if matched != manifest["rows"]:
+                raise ValueError("Monthly matched key count mismatch")
             staged_audit = (
                 audit_relation(
                     c,
@@ -382,10 +426,8 @@ def main():
         receipt = path.parent / "imported.json"
         if receipt.exists() and os.environ.get("QUANT_INPUT_BATCH_STAGING") != "1":
             result = json.loads(receipt.read_text())
-            assert (
-                result["source_sha256"]
-                == json.loads(path.read_text())["sha256"]["prices.csv"]
-            )
+            if result["source_sha256"] != json.loads(path.read_text())["sha256"]["prices.csv"]:
+                raise ValueError("Price partition receipt source mismatch")
             reports.append(result)
         else:
             reports.append(
