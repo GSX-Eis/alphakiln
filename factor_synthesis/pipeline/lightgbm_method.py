@@ -26,7 +26,7 @@ Shared pipeline (identical to LASSO):
 Intentional LightGBM-specific differences (NOT alignment bugs):
     - distribution_prefilter uses model_type="lightgbm" (event -> binning, not winsorize_zscore)
     - _create_interaction_features: optional product-term feature engineering
-    - target_winsorize: optional extreme clipping before training
+    - target_winsorize: optional clipping fitted on the purged training fold
     - _prepare_lgb_data: date-sort + ranking label transform
     - sample_weight_ic_based: optional IC-weighted training samples
     - QlibLGBWrapper recomputes weights internally (aligned with QlibLinearWrapper)
@@ -42,6 +42,7 @@ import pandas as pd
 
 # Qlib Adapter (required)
 from factor_synthesis.qlib_adapter import DataConverter, QlibLGBWrapper
+from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError, label_clock
 
 # Dynamic blend module
 from ..core.factor_ops import WINSORIZED_BEFORE_NEUTRALIZATION_ATTR, residual_preprocess_config
@@ -137,25 +138,6 @@ def _create_interaction_features(X: pd.DataFrame, config: dict) -> pd.DataFrame:
 
 # [ALIGNED] Use _filter_by_pool_date_range from lasso_method.py (imported above)
 _filter_by_pool_date_range = _lasso_filter_by_pool_date_range
-
-
-def _winsorize_target(
-    y: pd.Series, lower: float = 0.01, upper: float = 0.99
-) -> pd.Series:
-    """
-    Winsorize target variable to clip extreme values.
-
-    Args:
-        y: Target variable (returns)
-        lower: Lower quantile
-        upper: Upper quantile
-
-    Returns:
-        Winsorized target variable
-    """
-    lower_bound = y.quantile(lower)
-    upper_bound = y.quantile(upper)
-    return y.clip(lower_bound, upper_bound)
 
 
 def _compute_ic_based_weights(
@@ -557,14 +539,36 @@ def run_lightgbm_synthesis(
         train_factors = train_factors[available_training_cols]
         logger.info("[LightGBM训练] 使用 %d 个训练因子", len(available_training_cols))
 
-    # Align target on non-null labels before strict exit isolation so dates with
-    # all-NaN labels do not trigger missing-exit errors while active label exits
-    # remain strictly checked.
     valid_returns = forward_returns.dropna()
-    common_index = train_factors.index.intersection(valid_returns.index)
-    if len(common_index):
-        common_index = _strict_label_exit_index(common_index, config, prediction_boundary)
-    X_raw = train_factors.loc[common_index]
+    winsorize = config.get("target_winsorize", False)
+    outer_keys = train_factors.index.intersection(valid_returns.index)
+    keep_gaps = winsorize and len(valid_returns) < len(forward_returns)
+    if keep_gaps:
+        # A missing validation day with known exits must not shift the split.
+        # Keep unmapped NaN rows out, but always validate every active label.
+        gaps = train_factors.index.intersection(forward_returns.index[forward_returns.isna()])
+        exits = config.get("_label_exit_dates")
+        if len(gaps) and exits is not None:
+            try:
+                mapped = label_clock([pd.Timestamp(day) for day in exits.keys()])
+            except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+                raise LabelIsolationError("invalid label exit mapping") from exc
+            gaps = gaps[label_clock(gaps.get_level_values("date")).isin(mapped)]
+        outer_keys = train_factors.index.intersection(outer_keys.append(gaps))
+    if len(outer_keys):
+        outer_keys = _strict_label_exit_index(outer_keys, config, prediction_boundary)
+    common_index = outer_keys.intersection(valid_returns.index) if keep_gaps else outer_keys
+    inner_folds = None
+    if winsorize:
+        # Validate the split before feature filtering can skip the window.
+        train_keys, valid_keys = _resolve_inner_train_valid_indices(
+            pd.DataFrame(index=outer_keys), config, logger, fraction_key="lgb_validation_fraction"
+        )
+        if keep_gaps and (not common_index.isin(train_keys).any() or not common_index.isin(valid_keys).any()):
+            raise LabelIsolationError("empty LightGBM inner fold before feature filtering")
+        inner_folds = (train_keys, valid_keys)
+    # A missing validation label must not change the feature missing-rate denominator.
+    X_raw = train_factors.loc[outer_keys]
     y = valid_returns.loc[common_index]
 
     if len(X_raw) == 0 or len(y) == 0:
@@ -672,6 +676,10 @@ def run_lightgbm_synthesis(
         logger.info(f"[预处理] 已对 {len(X_train_data.columns)} 个因子执行预处理（筛选前）")
     else:
         X_preprocessed = X_train_data.copy()
+
+    # Only supervised steps require a non-null label for every row.
+    if len(outer_keys) != len(common_index):
+        X_preprocessed = X_preprocessed.loc[common_index]
 
     # =========================================================================
     # Phase 3: 预筛选（接收预处理后的因子！）
@@ -791,18 +799,22 @@ def run_lightgbm_synthesis(
     objective = config.get("objective", "regression")
     is_ranking = objective in RANKING_OBJECTIVES
 
-    # [INTENTIONAL DIFF vs LASSO] Target winsorize: prevents gradient explosion
-    # in GBDT. LASSO does not need this step (linear model is less sensitive).
-    # Applied BEFORE Drop-NaN to use full cross-section for quantile computation.
-    if config.get("target_winsorize", False):
-        winsorize_lower = float(config.get("target_winsorize_lower", 0.01))
-        winsorize_upper = float(config.get("target_winsorize_upper", 0.99))
-        y = _winsorize_target(y, winsorize_lower, winsorize_upper)
-        logger.info(
-            "[Winsorize] 目标变量截断 [%.2f%%, %.2f%%]",
-            winsorize_lower * 100,
-            winsorize_upper * 100,
-        )
+    complete_features = X.notna().all(axis=1)
+    if inner_folds is not None:
+        train_keys, valid_keys = inner_folds
+        # Fit only on rows that survive feature cleaning. Apply the frozen
+        # bounds before the existing full cross-section target transforms.
+        usable = X.index[complete_features]
+        train_keys = train_keys.intersection(usable)
+        valid_keys = valid_keys.intersection(usable)
+        if train_keys.empty or valid_keys.empty:
+            raise LabelIsolationError("empty LightGBM inner fold before target winsorization")
+        inner_folds = (train_keys, valid_keys)
+        lower = float(config.get("target_winsorize_lower", 0.01))
+        upper = float(config.get("target_winsorize_upper", 0.99))
+        bounds = y.loc[train_keys].quantile([lower, upper])
+        y = y.clip(*bounds)
+        logger.info("[Winsorize] Training bounds: %g, %g", *bounds)
 
     # [ALIGNED WITH LASSO] Target CS preprocessing BEFORE Drop-NaN
     # LASSO computes cross-sectional mean/std using ALL stocks per date
@@ -836,7 +848,7 @@ def run_lightgbm_synthesis(
     # [ALIGNED WITH LASSO] Drop-NaN: drop rows where any feature or target is NaN
     # Moved AFTER target CS preprocessing to match LASSO pipeline order.
     initial_len = len(X)
-    valid_mask = X.notna().all(axis=1) & y.notna()
+    valid_mask = complete_features & y.notna()
     X = X.loc[valid_mask]
     y = y.loc[valid_mask]
     
@@ -854,7 +866,6 @@ def run_lightgbm_synthesis(
     # [INTENTIONAL DIFF vs LASSO] _prepare_lgb_data: sorts data by date and
     # transforms labels for ranking objectives. LASSO skips this step.
     X_final, y_final, groups = _prepare_lgb_data(X, y, config)
-    inner_folds: Optional[Tuple[pd.MultiIndex, pd.MultiIndex]] = None
     dropped_ranking_rows = len(X) - len(X_final)
     if dropped_ranking_rows > 0:
         logger.warning(
@@ -872,7 +883,7 @@ def run_lightgbm_synthesis(
             return pd.Series(dtype=float), {}
         # Lock purged inner fold membership on pre-clean X so emptying an original
         # fold never silently shifts the validation boundary onto earlier training dates.
-        orig_train_keys, orig_valid_keys = _resolve_inner_train_valid_indices(
+        orig_train_keys, orig_valid_keys = inner_folds or _resolve_inner_train_valid_indices(
             X, config, logger, fraction_key="lgb_validation_fraction"
         )
         clean_train_keys = X_final.index[X_final.index.isin(orig_train_keys)]
