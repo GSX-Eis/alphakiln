@@ -3407,7 +3407,23 @@ def _order_symbol(column):
     return column[-1] if isinstance(column, tuple) else column
 
 
-# Multi-asset order sequencing compiles a Numba kernel on a cold checkout.
+@pytest.fixture
+def _intraday_order_kernels(request, monkeypatch):
+    """Run VectorBT's original Python kernels on tiny cases, with JIT coverage in slow."""
+    if request.node.get_closest_marker("slow"):
+        return
+    from numba.core.registry import CPUDispatcher
+
+    compiled = CPUDispatcher.__call__
+
+    def dispatch(kernel, *args, **kwargs):
+        if kernel.py_func.__module__.startswith("vectorbt."):
+            return kernel.py_func(*args, **kwargs)
+        return compiled(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(CPUDispatcher, "__call__", dispatch)
+
+
 _order_universes = pytest.mark.parametrize("symbols", [
     pytest.param(("A",), id="single"),
     pytest.param(("A", "B"), id="rotation", marks=pytest.mark.slow),
@@ -3416,7 +3432,7 @@ _order_universes = pytest.mark.parametrize("symbols", [
 
 @_order_universes
 @pytest.mark.parametrize("freq,first", [("daily", 24), ("weekly", 48), ("monthly", 48)])
-def test_intraday_session_orders(tmp_path, freq, first, symbols):
+def test_intraday_session_orders(tmp_path, freq, first, symbols, _intraday_order_kernels):
     start, end = ("2026-01-01", "2026-01-07") if freq == "monthly" else ("2026-01-05", "2026-01-11")
     slot, close, opened = _make_24x7_hourly_slot(
         tmp_path, start=start, end=end, allow_short=False, commission_bps=5, symbols=symbols,
@@ -3431,6 +3447,8 @@ def test_intraday_session_orders(tmp_path, freq, first, symbols):
         orders = result["portfolio"].orders.records_readable
         assert orders["Timestamp"].tolist() == [close.index[first]]
         assert orders["Column"].map(_order_symbol).tolist() == [symbols[-1]]
+        assert orders["Side"].tolist() == ["Buy"]
+        assert orders["Fees"].iloc[0] == pytest.approx(orders["Size"].iloc[0] * 100 * 0.0005)
     finally:
         runner.close()
 
@@ -3576,7 +3594,7 @@ def test_intraday_pool_does_not_move_label_anchor(tmp_path):
     assert synth._label_rebalance_dates(panel) == prices.index[[2, 24, 48]].tolist()
 
 
-def test_intraday_pool_skips_clipped_open_before_holding_period(tmp_path):
+def test_intraday_pool_skips_clipped_open_before_holding_period(tmp_path, _intraday_order_kernels):
     slot, prices, opened = _make_24x7_hourly_slot(
         tmp_path, start="2026-01-05", end="2026-01-08", allow_short=False,
     )
@@ -3595,7 +3613,7 @@ def test_intraday_pool_skips_clipped_open_before_holding_period(tmp_path):
 
 
 @_order_universes
-def test_intraday_pool_reentry_and_rejected_fill(tmp_path, symbols):
+def test_intraday_pool_reentry_and_rejected_fill(tmp_path, symbols, _intraday_order_kernels):
     from dataclasses import replace
     from slots.declarative.source import FrameSource
     from utils.slots import ProviderConfig
