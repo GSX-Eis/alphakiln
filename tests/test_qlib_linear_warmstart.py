@@ -384,3 +384,50 @@ def test_nested_elasticnet_uses_fold_candidates_before_late_missingness():
         assert first["train_end"] == str(days[4].date())
         assert second["validation_start"] == str(days[12].date())
     assert info["cv_score"] == pytest.approx(11.)
+
+
+@pytest.mark.parametrize("method", ["none", "return_magnitude"])
+@pytest.mark.parametrize("mode", ["topk_return", "r2", "bagging"])
+def test_half_life_on_each_fit(method, mode, monkeypatch):
+    data, cfg = _rank_panel()
+    cfg.update(sample_weight_method=method, sample_weight_half_life=3., sample_weight_decay=.1,
+               sample_weight_config={"cross_sectional": False})
+    keys = data.feature_df.index
+    data.feature_df["x"] = np.arange(len(keys), dtype=float)
+    if mode == "bagging":
+        cfg.update(model_type="elasticnet", support_stability={
+            "enabled": True, "aggregation": "equal_weight_bagging",
+            "block_trading_days": 3, "complementary_pairs": 1,
+        })
+    else:
+        cfg.update(param_search_metric=mode)
+    data.raw_returns = data.raw_returns.drop(keys[4])
+    seen = []
+    fit = _mod._fit_linear_estimator
+
+    def record(model, X, y, *, sample_weight):
+        seen.append((keys[X[:, 0].astype(int)], sample_weight.copy()))
+        return fit(model, X, y, sample_weight=sample_weight)
+
+    monkeypatch.setattr(_mod, "_fit_linear_estimator", record)
+    QlibLinearWrapper(cfg).fit(data)
+    if mode == "bagging":
+        assert len(seen) == 2
+        assert seen[0][0].append(seen[1][0]).sort_values().equals(keys)
+    else:
+        assert len({len(index) for index, _ in seen}) >= 3
+    for index, actual in seen:
+        days = index.get_level_values(0)
+        expected = 2. ** (-(days.max() - days).days.to_numpy() / 3.)
+        if method != "none":
+            raw = data.raw_returns.reindex(index)
+            expected *= (raw.clip(lower=0) + .01).fillna(0).values
+        np.testing.assert_allclose(actual, expected / expected.mean(), rtol=1e-12)
+
+
+def test_zero_weight_training_fold_fails():
+    data, cfg = _rank_panel()
+    cfg.update(sample_weight_method="return_magnitude", sample_weight_config={"epsilon": 0.})
+    data.raw_returns.loc[data.raw_returns.index.get_level_values(0) < data.feature_df.index[-1][0]] = -.1
+    with pytest.raises(ValueError, match="all zero"):
+        QlibLinearWrapper(cfg).fit(data)

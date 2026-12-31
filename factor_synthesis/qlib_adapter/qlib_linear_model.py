@@ -181,7 +181,7 @@ class QlibLinearWrapper:
         
         Args:
             dataset: FactorPilotDataset
-            sample_weight: Optional[np.ndarray], 样本权重 (已弃用，内部重新计算)
+            sample_weight: Positional weights are unsupported. Configure weighting per fold.
             
         Returns:
             model_info: dict
@@ -194,6 +194,9 @@ class QlibLinearWrapper:
         """
         self.logger.info(f"[QlibLinearWrapper] 开始训练 {self.model_type} 模型...")
         
+        if sample_weight is not None:
+            raise ValueError("Configure fold weights instead of passing positional sample_weight")
+
         # Stable-support mode owns its inner selection and therefore refits on
         # the complete rolling outer-train (the existing train+valid span).
         stability_cfg = self.config.get("support_stability", {})
@@ -232,13 +235,13 @@ class QlibLinearWrapper:
         )
         
         selection = getattr(dataset, "linear_selection", None)
+        arrays = self._training_arrays(dataset, X_train, y_train)
         folds = None
         if selection is None and (not stable_mode or stability_cfg.get("nested_complementary_pairs")):
-            folds = self._prepare_folds(dataset, X_train, y_train)
-        arrays = self._training_arrays(dataset, X_train, y_train)
+            folds = self._prepare_folds(dataset, X_train, y_train, weighted=arrays[3] is not None)
         return self._fit_linear(dataset, stable_mode, folds, selection, arrays)
 
-    def _training_arrays(self, dataset, X_train, y_train):
+    def _training_arrays(self, dataset, X_train, y_train, boundary=None):
         stability_cfg = self.config.get("support_stability", {})
         stable_mode = bool(stability_cfg.get("enabled", False))
         # 不再使用 StandardScaler - 数据已通过 rank_zscore 标准化
@@ -248,64 +251,28 @@ class QlibLinearWrapper:
         
         # 处理NaN
         valid_mask = ~(np.isnan(X_values).any(axis=1) | np.isnan(y_values))
-        X_values = X_values[valid_mask]
+        frame = X_train.loc[valid_mask]
+        X_values = frame.values
         y_values = y_values[valid_mask]
         
-        # ---- Sample weight computation ----
-        # Deferred import to avoid circular: qlib_adapter <-> pipeline
-        from factor_synthesis.pipeline.sample_weighting import (
-            compute_return_based_weights,
-            combine_weights,
-        )
+        from factor_synthesis.pipeline.sample_weighting import training_weights
 
-        # Step 1: Time-decay weights (existing behaviour)
-        valid_train_index = X_train.index[valid_mask]
-        time_weights: np.ndarray | None = None
-        weight_decay = self.config.get("sample_weight_decay", 1.0)
-        if weight_decay < 1.0:
-            try:
-                train_dates = pd.to_datetime(valid_train_index.get_level_values("datetime"))
-                max_date = train_dates.max()
-                days_diff = np.array([(max_date - d).days for d in train_dates], dtype=float)
-                time_weights = np.power(weight_decay, days_diff)
-                time_weights = time_weights / time_weights.mean()
-                self.logger.info(f"[QlibLinearWrapper] 应用时间衰减样本权重 (decay={weight_decay})")
-            except LabelIsolationError:
-                raise
-            except Exception as e:
-                self.logger.warning(f"[QlibLinearWrapper] 计算时间衰减权重失败: {e}")
-                time_weights = None
-
-        # Step 2: Return-based weights (from raw returns, not preprocessed labels)
-        # Preprocessed labels (cs_rank + cs_demean) are demeaned ranks, which
-        # distort magnitude-based weighting methods. Use raw returns instead.
-        return_weights: np.ndarray | None = None
+        valid_train_index = frame.index
         raw_ret = getattr(dataset, "raw_returns", None)
-        metric_y: np.ndarray | None = None
-        baseline_y: np.ndarray | None = None
-        try:
-            if raw_ret is not None:
-                y_for_weights = raw_ret.reindex(valid_train_index).values
-                if np.isnan(y_for_weights).any():
-                    self.logger.warning(
-                        "[QlibLinearWrapper] raw_returns contains NaN, "
-                        "falling back to preprocessed labels"
-                    )
-                    y_for_weights = y_values
-            else:
-                y_for_weights = y_values
-
-            return_weights = compute_return_based_weights(
-                y_for_weights, valid_train_index, self.config, log=self.logger,
-            )
-        except Exception as e:
-            self.logger.warning(f"[QlibLinearWrapper] 计算收益率权重失败: {e}")
-            raise
-
-        # Step 3: Combine multiplicatively (configurable)
-        sw_cfg = self.config.get("sample_weight_config", {})
-        do_combine = sw_cfg.get("combine_with_time_decay", True)
-        sample_weight = combine_weights(time_weights, return_weights, combine=do_combine)
+        metric_y = baseline_y = None
+        if boundary is None:
+            sample_weight = training_weights(frame, raw_ret, self.config, self.logger)
+        else:
+            # Fold arrays include validation for scoring. Only train rows may
+            # set the reference date, IC, buckets or normalization.
+            train = valid_train_index.get_level_values(0) < boundary
+            if not train.any() or train.all():
+                raise LabelIsolationError(f"empty linear fold after selection at {boundary}")
+            sample_weight = training_weights(frame.loc[train], raw_ret, self.config, self.logger)
+            if sample_weight is not None:
+                aligned = np.ones(len(frame))
+                aligned[train] = sample_weight
+                sample_weight = aligned
 
         if stable_mode:
             if stability_cfg.get("nested_complementary_pairs"):
@@ -338,6 +305,7 @@ class QlibLinearWrapper:
                 y_values,
                 X_index,
                 sample_weight,
+                raw_returns=getattr(dataset, "raw_returns", None),
                 metric_y=metric_y,
                 baseline_y=baseline_y, folds=folds,
             )
@@ -375,10 +343,10 @@ class QlibLinearWrapper:
         cv = PanelPurgedKFold(n_splits=self.config.get("lasso_cv_folds", 5))
         return list(cv.split(index, groups=index.get_level_values(0), label_exit_dates=exits))
 
-    def _prepare_folds(self, dataset, X, y):
+    def _prepare_folds(self, dataset, X, y, *, weighted):
         """Split raw rows once, then share each frozen design across grid candidates."""
         prepare = getattr(dataset, "linear_fold_features", None)
-        if prepare is None and not (X.isna().any().any() or y.isna().any()):
+        if prepare is None and not weighted and not (X.isna().any().any() or y.isna().any()):
             return None
         folds = []
         for train, valid in self._splits(X.index):
@@ -387,12 +355,10 @@ class QlibLinearWrapper:
             if not len(frame.columns):
                 raise LabelIsolationError("no surviving features in linear CV fold")
             frame.index = X.index[positions]
-            arrays = self._training_arrays(dataset, frame, y.iloc[positions])
             boundary = X.index.get_level_values(0)[valid[0]]
+            arrays = self._training_arrays(dataset, frame, y.iloc[positions], boundary)
             dates = arrays[2].get_level_values(0)
             tr, va = np.flatnonzero(dates < boundary), np.flatnonzero(dates >= boundary)
-            if not len(tr) or not len(va):
-                raise LabelIsolationError(f"empty linear fold after selection at {boundary}")
             folds.append(_Fold(*arrays, list(frame.columns), tr, va, boundary))
         return folds
 
@@ -401,7 +367,7 @@ class QlibLinearWrapper:
         X: np.ndarray,
         y: np.ndarray,
         X_index: pd.MultiIndex,
-        sample_weight: Optional[np.ndarray],
+        raw_returns: Optional[pd.Series],
         *,
         pair_count: int,
         block_days: int,
@@ -412,6 +378,8 @@ class QlibLinearWrapper:
         require_valid: bool,
         feature_names=None,
     ) -> dict:
+        from factor_synthesis.pipeline.sample_weighting import training_weights
+
         dates = pd.DatetimeIndex(X_index.get_level_values(0))
         unique_dates = dates.unique().sort_values()
         blocks = [
@@ -449,10 +417,12 @@ class QlibLinearWrapper:
                     warm_start=True,
                 )
                 best: tuple[int, float, np.ndarray, float, int] | None = None
-                weights = sample_weight[rows] if sample_weight is not None else None
+                # Each complementary member has its own decay anchor and return universe.
+                subset = pd.DataFrame(X[rows], index=X_index[rows], columns=all_names)
+                weights = training_weights(subset, raw_returns, self.config, self.logger)
                 for alpha in alphas:
                     model.alpha = float(alpha)
-                    _fit_linear_estimator(model, X[rows], y[rows], sample_weight=weights)
+                    _fit_linear_estimator(model, subset.values, y[rows], sample_weight=weights)
                     fitted = np.asarray(model.coef_, dtype=float).copy()
                     count = int((np.abs(fitted) > 1e-10).sum())
                     candidate = (
@@ -508,7 +478,6 @@ class QlibLinearWrapper:
         X: np.ndarray,
         y: np.ndarray,
         X_index: pd.MultiIndex,
-        sample_weight: Optional[np.ndarray],
         metric_y: np.ndarray,
         baseline_y: np.ndarray,
         *,
@@ -526,11 +495,11 @@ class QlibLinearWrapper:
         if pair_cells[0] < 1:
             raise ValueError("nested_complementary_pairs must be positive")
         if folds is None:
-            folds = [_Fold(X, y, X_index, sample_weight, metric_y, baseline_y, self.feature_names, tr, va)
+            folds = [_Fold(X, y, X_index, None, metric_y, baseline_y, self.feature_names, tr, va)
                      for tr, va in self._splits(X_index)]
         chunks: Dict[int, list] = {cell: [] for cell in pair_cells}
         fold_audit = []
-        for X, y, X_index, sample_weight, metric_y, baseline_y, names, train_idx, valid_idx, boundary in folds:
+        for X, y, X_index, _, metric_y, baseline_y, names, train_idx, valid_idx, boundary in folds:
             dates = X_index.get_level_values(0)
             instruments = X_index.get_level_values(1).values
             if baseline_y is None:
@@ -539,7 +508,7 @@ class QlibLinearWrapper:
                 X[train_idx],
                 y[train_idx],
                 X_index[train_idx],
-                sample_weight[train_idx] if sample_weight is not None else None,
+                pd.Series(metric_y[train_idx], index=X_index[train_idx]),
                 pair_count=pair_cells[-1], feature_names=names,
                 block_days=block_days,
                 target=target,
@@ -614,6 +583,7 @@ class QlibLinearWrapper:
         y: np.ndarray,
         X_index: pd.MultiIndex,
         sample_weight: Optional[np.ndarray],
+        raw_returns: Optional[pd.Series],
         metric_y: Optional[np.ndarray] = None,
         baseline_y: Optional[np.ndarray] = None,
         folds=None,
@@ -665,7 +635,6 @@ class QlibLinearWrapper:
                 X,
                 y,
                 X_index,
-                sample_weight,
                 np.asarray(metric_y, dtype=float),
                 np.asarray(baseline_y, dtype=float),
                 pair_cells=pair_cells, folds=folds,
@@ -681,7 +650,7 @@ class QlibLinearWrapper:
             X,
             y,
             X_index,
-            sample_weight,
+            raw_returns,
             pair_count=pair_count,
             block_days=block_days,
             target=target,

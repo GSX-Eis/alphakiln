@@ -28,8 +28,6 @@ Intentional LightGBM-specific differences (NOT alignment bugs):
     - _create_interaction_features: optional product-term feature engineering
     - target_winsorize: optional clipping fitted on the purged training fold
     - _prepare_lgb_data: date-sort + ranking label transform
-    - sample_weight_ic_based: optional IC-weighted training samples
-    - QlibLGBWrapper recomputes weights internally (aligned with QlibLinearWrapper)
 """
 
 from __future__ import annotations
@@ -140,53 +138,6 @@ def _create_interaction_features(X: pd.DataFrame, config: dict) -> pd.DataFrame:
 _filter_by_pool_date_range = _lasso_filter_by_pool_date_range
 
 
-def _compute_ic_based_weights(
-    X: pd.DataFrame, y: pd.Series, logger
-) -> Optional[np.ndarray]:
-    """
-    Compute sample weights based on factor IC.
-    High IC dates get higher weights.
-
-    Args:
-        X: Factor data
-        y: Target variable
-        logger: Logger instance
-
-    Returns:
-        Sample weight array, or None for empty input; calculation errors propagate
-    """
-    if len(X) == 0:
-        return None
-    try:
-        dates = X.index.get_level_values("date").unique()
-        weights = np.ones(len(X))
-
-        for date in dates:
-            mask = X.index.get_level_values("date") == date
-            if mask.sum() < 10:
-                continue
-
-            X_daily = X.loc[mask]
-            y_daily = y.loc[mask]
-
-            daily_ic = X_daily.corrwith(y_daily).mean()
-
-            if not np.isnan(daily_ic):
-                weights[mask] = 1 + max(0, daily_ic * 10)
-
-        weights = weights / weights.mean()
-        logger.info(
-            "[IC加权] 权重范围: [%.3f, %.3f], 均值=%.3f",
-            weights.min(),
-            weights.max(),
-            weights.mean(),
-        )
-        return weights
-    except Exception as e:
-        logger.exception("[IC加权] 计算失败: %s", e)
-        raise
-
-
 # [ALIGNED] Use _blend_with_original from lasso_method.py (cloud-aligned, verified correct)
 # LASSO version uses simple groupby zscore + fillna(0) - no pool-aware logic needed
 # because predictions.index already reflects the pool-filtered stock universe.
@@ -295,17 +246,15 @@ def _run_lightgbm_with_qlib_adapter(
     train_end: str,
     config: dict,
     logger,
-    sample_weight: Optional[np.ndarray] = None,
     y_raw: Optional[pd.Series] = None,
     inner_folds: Optional[Tuple[pd.MultiIndex, pd.MultiIndex]] = None,
-    scoring_returns: Optional[pd.Series] = None,
 ) -> Tuple[pd.Series, Dict]:
     """
     Run LightGBM training and prediction using Qlib adapter.
     
     [ALIGNED WITH LASSO] Matches _run_lasso_with_qlib_adapter structure:
     - Embargo gap between train and valid periods
-    - Sample weight threading
+    - Keyed raw returns for scoring and training weights
     - Precomputed neutralized inputs are loaded before training when enabled
     
     Args:
@@ -316,7 +265,7 @@ def _run_lightgbm_with_qlib_adapter(
         train_start/end: Training period dates
         config: Synthesis configuration
         logger: Logger instance
-        sample_weight: Optional sample weights
+        y_raw: Forward returns before clipping or label transforms
         
     Returns:
         composite_series: Prediction Series
@@ -355,8 +304,6 @@ def _run_lightgbm_with_qlib_adapter(
         )
         return pd.Series(dtype=float), {}, None
     keep = X_final.index.isin(train_keys) | X_final.index.isin(valid_keys)
-    if sample_weight is not None:
-        sample_weight = np.asarray(sample_weight)[keep]
     X_final = X_final.loc[keep]
     y_final = y_final.reindex(X_final.index)
     train_end_adj = format_panel_time(train_keys.get_level_values("date").max())
@@ -398,24 +345,14 @@ def _run_lightgbm_with_qlib_adapter(
         logger=logger
     )
     
-    # Preserve the pre-CS weighting input. Rankers use their training labels.
     if y_raw is not None:
-        raw_aligned = y_raw.reindex(X_final.index).dropna()
-        if not raw_aligned.empty:
-            qlib_idx = DataConverter.convert_index_to_qlib_format(raw_aligned.index)
-            dataset.raw_returns = pd.Series(
-                raw_aligned.values, index=qlib_idx, name="raw_returns"
-            )
-    
-    if scoring_returns is not None and config.get("lgb_enable_param_search"):
-        dataset.scoring_returns = scoring_returns.reindex(X_final.index).set_axis(
+        dataset.raw_returns = y_raw.reindex(X_final.index).set_axis(
             DataConverter.convert_index_to_qlib_format(X_final.index)
         )
 
-    # [ALIGNED WITH LASSO] Create and train model with sample weights
     model = QlibLGBWrapper(config, logger)
-    model_info = model.fit(dataset, sample_weight=sample_weight)
-    
+    model_info = model.fit(dataset)
+
     # Predict
     predictions = model.predict(dataset, segment="test")
     
@@ -816,7 +753,6 @@ def run_lightgbm_synthesis(
     # (including those with NaN features), then drops NaN.
     # Previously this was AFTER Drop-NaN, causing slightly different target
     # values due to different cross-sectional universes.
-    y_raw = None
     if not is_ranking:
         try:
             from .preprocessing import apply_target_cs_preprocessing
@@ -827,7 +763,6 @@ def run_lightgbm_synthesis(
             eps = float(config.get("target_cs_eps", 1e-8))
 
             if target_cs_demean or target_cs_standardize or target_cs_rank:
-                y_raw = y.copy()
                 y = apply_target_cs_preprocessing(
                     y,
                     cs_demean=target_cs_demean,
@@ -880,34 +815,6 @@ def run_lightgbm_synthesis(
         inner_folds = (train_keys, valid_keys)
     # Scoring and blending require returns from before clipping and ranking.
     scoring_returns = valid_returns.reindex(y_final.index)
-
-    # Sample weights (using Qlib Processor)
-    # NOTE: These weights are computed here but QlibLGBWrapper.fit() will
-    # RECOMPUTE them internally to match the actual train segment after
-    # train/valid split (aligned with QlibLinearWrapper behavior).
-    from .preprocessing import compute_sample_weights
-    
-    half_life = float(config.get("sample_weight_half_life", 0.0))
-    weight_decay = float(config.get("sample_weight_decay", 1.0))
-    try:
-        sample_weight_full = compute_sample_weights(
-            X_final, weight_decay=weight_decay, half_life=half_life, logger=logger
-        )
-    except Exception as e:
-        logger.exception("[样本权重] 构造样本权重失败: %s", e)
-        raise
-
-    # [INTENTIONAL DIFF vs LASSO] IC-based sample weights: experimental
-    # feature unique to LightGBM that up-weights dates with higher factor IC.
-    if config.get("sample_weight_ic_based", False):
-        ic_weights = _compute_ic_based_weights(X_final, y_final, logger)
-        if ic_weights is not None:
-            if sample_weight_full is not None:
-                sample_weight_full = sample_weight_full * ic_weights
-                sample_weight_full = sample_weight_full / sample_weight_full.mean()
-                logger.info("[样本权重] IC权重与时间权重组合")
-            else:
-                sample_weight_full = ic_weights
 
     # =========================================================================
     # Qlib Adapter - Main Training Path
@@ -1017,9 +924,7 @@ def run_lightgbm_synthesis(
             train_end=train_end,
             config=config,
             logger=logger,
-            sample_weight=sample_weight_full,
-            y_raw=y_raw,
-            scoring_returns=scoring_returns,
+            y_raw=scoring_returns,
             inner_folds=inner_folds,
         )
         if model is None and composite_series.empty and not model_info:
