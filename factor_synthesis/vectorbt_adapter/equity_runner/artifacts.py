@@ -422,13 +422,13 @@ def extract_results(
             if detail["status"] == "error":
                 return {**ratios, "error": f"{key}: {detail['reason']}", "portfolio": portfolio}
 
-        annual_rets: Dict[int, float] = {}
+        annual_rets: Dict[int, Optional[float]] = {}
         try:
             ar = _compute_annual_returns(portfolio, runner)
             if isinstance(ar, pd.Series) and not ar.empty:
                 for k, v in ar.items():
                     year = k.year if hasattr(k, "year") else int(k)
-                    annual_rets[year] = float(v)
+                    annual_rets[year] = None if pd.isna(v) else float(v)
             else:
                 runner.logger.warning(
                     f"[VectorBT] annual_returns() returned empty: type={type(ar)}, value={ar}"
@@ -1398,6 +1398,7 @@ def format_results(results: Dict[str, Any]) -> str:
     if annual_rets:
         lines.append("📅 年度收益分解:")
         for year in sorted(annual_rets.keys()):
-            lines.append(f"  {year}: {annual_rets[year] * 100:.1f}%")
+            value = annual_rets[year]
+            lines.append(f"  {year}: undefined" if value is None else f"  {year}: {value * 100:.1f}%")
 
     return "\n".join(lines)

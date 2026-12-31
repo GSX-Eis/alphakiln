@@ -329,7 +329,16 @@ class FuturesPortfolio:
         # Accessor annual() uses elapsed durations and cannot see overnight sessions.
         if self._returns.empty:
             return pd.Series(dtype=float)
-        return (1.0 + self._returns).groupby(self._session_dates.year).prod() - 1.0
+        years = self._session_dates.year
+        yearly = (1.0 + self._returns).groupby(years).prod() - 1.0
+        # The simulator records zero bar returns after non-positive equity.
+        # Reconcile only affected years, leaving zero opening NAV undefined.
+        nonpositive = self._equity.shift(fill_value=self._init_cash) <= 0
+        if nonpositive.any():
+            closing = self._equity.groupby(years).last()
+            opening = closing.shift(fill_value=self._init_cash)
+            yearly = yearly.mask(nonpositive.groupby(years).any(), closing / opening.where(opening != 0) - 1.0)
+        return yearly
 
 
 def _normalize_utc_timestamp(value: Any) -> pd.Timestamp:

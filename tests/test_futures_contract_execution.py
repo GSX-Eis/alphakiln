@@ -2164,3 +2164,34 @@ def test_conflicting_futures_session_years_rejected(monkeypatch):
             slot=slot, frequency="1h", init_cash=100., buy_cost_rate=0., sell_cost_rate=0., slippage=0.,
             config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=0.1),
         )
+
+
+@pytest.mark.parametrize("close,nav", [(40., -20.), (50., 0.)], ids=["negative", "zero"])
+def test_futures_yearly_returns_reconcile_after_negative_nav(close, nav):
+    from factor_synthesis.vectorbt_adapter.equity_runner import extract_results, format_results
+
+    dates = pd.to_datetime(["2024-12-31", "2025-01-02"])
+    pf, _ = simulate_futures_contract_portfolio(
+        target_weights=pd.DataFrame({"A": [1., np.nan]}, index=dates),
+        price_aligned=pd.DataFrame({"A": [close, 80.]}, index=dates),
+        open_aligned=pd.DataFrame({"A": [100., close]}, index=dates),
+        use_open=True, slot=None, frequency="1d", init_cash=100., year_freq="240D",
+        buy_cost_rate=0., sell_cost_rate=0., slippage=0.,
+        config=FuturesExecutionConfig(
+            execution_mode="futures_contract", margin_rate=0.1,
+            maintenance_margin_rate=0.05, liquidation_policy="record", leverage=2.,
+        ),
+    )
+    np.testing.assert_allclose(pf.value(), [nav, 60.])
+    yearly = pf.annual_returns()
+    assert list(yearly.index) == [2024, 2025]
+    assert pf.total_return() == pytest.approx(-0.4)
+    report = extract_results(VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}}), pf)
+    if nav == 0.:
+        assert yearly[2024] == -1. and pd.isna(yearly[2025])
+        assert report["annual_returns"] == {2024: -1., 2025: None}
+        assert "2025: undefined" in format_results(report)
+    else:
+        assert yearly.to_dict() == pytest.approx({2024: -1.2, 2025: -4.})
+        assert report["annual_returns"] == yearly.to_dict()
+        assert (1. + yearly).prod() - 1. == pytest.approx(pf.total_return())
