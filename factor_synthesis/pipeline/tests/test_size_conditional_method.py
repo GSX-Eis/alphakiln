@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 import factor_synthesis.pipeline.size_conditional_method as size_conditional_method
+from factor_synthesis.orchestration.bundle_emitter import write_size_conditional_model_bundle
 from factor_synthesis.pipeline.size_conditional_method import (
     FIXED_BUCKET_EDGES,
     FIXED_GATE_CANDIDATES,
@@ -640,3 +641,167 @@ def test_top10_utility_prefix_invariance_i1():
 
     pd.testing.assert_series_equal(weekly_full.loc[:cutoff], weekly_trunc)
     pd.testing.assert_series_equal(weekly_full.loc[:cutoff], weekly_perturbed.loc[:cutoff])
+
+
+def _size_window():
+    import logging
+    from types import SimpleNamespace
+    from factor_synthesis.core.feature_preprocessor import cross_sectional_standardize
+
+    days = pd.bdate_range("2025-01-06", periods=25)
+    stocks = [f"S{i:02}" for i in range(11)]
+    keys = pd.MultiIndex.from_product([days, stocks], names=["date", "stock_code"])
+    rng = np.random.default_rng(3806)
+    frame = pd.DataFrame(
+        rng.normal(size=(len(keys), 4)), index=keys, columns=["signal", "early", "sparse", "edge"]
+    )
+    labels = 0.08 * frame.signal + 0.05 * frame.early + 0.02 * frame["sparse"]
+    cap = pd.Series(np.tile(np.arange(11), len(days)), index=keys)
+    frame.loc[days[0], "sparse"] = np.nan
+    frame.loc[days[[2, 5]], "edge"] = np.nan
+    # The first inner validation starts on day 6. Both days 2 and 5 exit exactly then.
+    exits = dict(zip(days, days + pd.offsets.BDay(1)))
+    exits[days[2]] = days[6]
+    cfg = _valid_config()
+    cfg.update(
+        target_period=1, lasso_alpha_range=[0.001], l1_ratio_range=[0.9],
+        data_quality={"max_factor_missing_rate": 0.2}, _label_exit_dates=exits,
+    )
+    cfg["size_conditioning"].update(inner_folds=2, interaction_shrinkage_grid=[1], stability_threshold=0.5)
+    synth = SimpleNamespace(
+        config={"rolling_window": {"predict_window_days": 20},
+                "performance_evaluation": {"top_k_strategy": _top_k()}},
+        logger=logging.getLogger(__name__),
+        _apply_feature_preprocessing=lambda df, config: cross_sectional_standardize(df),
+    )
+    return synth, days, frame, labels, cap, cfg
+
+
+def _size_snapshots(root, synth, frame, labels, cap, cfg):
+    identity = size_conditional_snapshot_identity(
+        {}, cfg, list(frame), "2025-01-06", "2025-02-07", []
+    )
+    for status in ("miss", "hit"):
+        panel, meta = load_or_build_size_conditional_snapshot(
+            root, identity,
+            lambda: size_conditional_method.prepare_size_conditional_panel(
+                synth, frame, labels, cap, cfg
+            ),
+            enabled=True,
+        )
+        assert meta["status"] == status
+        yield panel
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "snapshot"])
+def test_size_fold_isolation(tmp_path, monkeypatch, prepared):
+    synth, days, frame, labels, cap, cfg = _size_window()
+    # Exercise a transform that replaces missing values with zero before caching.
+    cfg["preprocess"] = {"ALL": "raw_zscore"}
+    fits, paths = [], []
+    fit = size_conditional_method._fit_elasticnet
+    prepare = size_conditional_method.prepare_elasticnet_path
+
+    def record_path(X, *args, **kwargs):
+        if len(X) == 44:  # Four safe sessions in the full gate.
+            paths.append(X.copy())
+        return prepare(X, *args, **kwargs)
+
+    def record_fit(X, *args, **kwargs):
+        model = fit(X, *args, **kwargs)
+        fits.append((X.copy(), model.predict(X)))
+        return model
+
+    monkeypatch.setattr(size_conditional_method, "prepare_elasticnet_path", record_path)
+    monkeypatch.setattr(size_conditional_method, "_fit_elasticnet", record_fit)
+    reference = None
+    for shock in (False, True):
+        if shock:
+            frame.loc[days[6:12], "early"] = np.nan
+            labels.loc[days[6:12]] = 1e4 - labels.loc[days[6:12]]
+        panels = _size_snapshots(tmp_path / str(shock), synth, frame, labels, cap, cfg) if prepared else [None]
+        for panel in panels:
+            fits.clear()
+            paths.clear()
+            _, info = size_conditional_method.run_size_conditional_synthesis(
+                synth, frame, labels, cap, str(days[0].date()), str(days[18].date()), cfg,
+                prepared_panel=panel,
+            )
+            # Only the full gate has ten stocks every week, so the refit is fixed.
+            assert info["selected_policy"]["gate"] == [0, 100]
+            matrix, predictions = fits[0]
+            assert matrix.shape == (44, 15)
+            np.testing.assert_array_equal(paths[0], matrix)
+            if reference is None:
+                reference = matrix, predictions
+            np.testing.assert_array_equal(matrix, reference[0])
+            np.testing.assert_array_equal(predictions, reference[1])
+            first, second = info["inner_folds"]
+            assert first["training_window_audit"]["missing_rate_by_factor"] == {
+                "signal": 0, "early": 0, "sparse": 0.25, "edge": 0,
+            }
+            assert first["training_window_audit"]["removed_factors"] == ["sparse"]
+            assert second["training_window_audit"]["removed_factors"] == (["early"] if shock else [])
+            assert info["training_window_audit"]["removed_factors"] == (["early"] if shock else [])
+            assert info["stability"]["early"]["selection_frequency"] == (0.5 if shock else 1)
+            if shock:
+                assert "early" not in info["stable_support"]
+                assert "early" not in info["coefficients"]["global_coefficients"]
+
+
+def test_size_prefix_reentry_and_bundle_replay(tmp_path):
+    synth, days, frame, labels, cap, cfg = _size_window()
+    stocks = set(frame.index.get_level_values(1))
+    pools = {days[19]: stocks, days[20]: stocks - {"S00"}, days[21]: stocks}
+    frame.loc[days[6:12], "early"] = np.nan
+    cap.loc[(days[20], "S00")] = np.nan
+    labels += 0.15 * frame.signal * (cap < 2)
+    frame.loc[(days[21], "S00"), "signal"] = np.nan
+    prefix = frame.loc[:days[22]]
+    frame.loc[days[23]:, "signal"] = 1e6
+    labels.loc[days[23]:] = -1e6
+    scores, info = size_conditional_method.run_size_conditional_synthesis(
+        synth, frame, labels, cap, "2025-01-06", str(days[18].date()), cfg, daily_pools=pools
+    )
+    assert (days[20], "S00") not in scores.index
+    assert (days[21], "S00") in scores.index
+    for panel in _size_snapshots(tmp_path, synth, prefix, labels.loc[:days[22]], cap, cfg):
+        before, previous = size_conditional_method.run_size_conditional_synthesis(
+            synth, None, labels, cap, "2025-01-06", str(days[18].date()), cfg,
+            daily_pools=pools, prepared_panel=panel,
+        )
+        pd.testing.assert_series_equal(before, scores.loc[:days[22]])
+        for key in ("inner_folds", "training_window_audit", "stable_support", "coefficients"):
+            assert previous[key] == info[key]
+
+    path = write_size_conditional_model_bundle(
+        output_dir=tmp_path, synthesis_name="size", factor_group="synthetic",
+        model_infos=[info], synthesis_config=cfg,
+    )
+    model = json.loads(path.read_text())["index"]["models"][0]
+    assert model["feature_names"] == ["signal", "sparse", "edge"]
+    coeff = model["coefficients"]["effective_bucket_coefficients"]
+    assert len(set(coeff["signal"].values())) > 1
+    replay = {}
+    for day in days[19:]:
+        members = pools.get(day, stocks)
+        ranks = cap.loc[[(day, stock) for stock in sorted(members)]].rank(pct=True)
+        for key, rank in ranks.items():
+            low = min(int(rank * 5), 4) * 20
+            bucket = f"{low}_{low + 20}"
+            replay[key] = model["intercept"] + sum(
+                frame.loc[key, name] * by_bucket[bucket] if pd.notna(frame.loc[key, name]) else 0
+                for name, by_bucket in coeff.items()
+            )
+    pd.testing.assert_index_equal(scores.index, pd.MultiIndex.from_tuples(replay, names=frame.index.names))
+    np.testing.assert_allclose(scores, list(replay.values()), rtol=1e-6, atol=1e-7)
+
+
+def test_size_fold_survival_fails_before_validation_can_rescue_it():
+    synth, days, frame, labels, cap, cfg = _size_window()
+    cfg["data_quality"]["min_surviving_factor_ratio"] = 1
+    with pytest.raises(size_conditional_method.InsufficientSurvivingFactorsError) as exc:
+        size_conditional_method.run_size_conditional_synthesis(
+            synth, frame, labels, cap, "2025-01-06", str(days[18].date()), cfg
+        )
+    assert exc.value.audit["missing_rate_by_factor"]["sparse"] == 0.25

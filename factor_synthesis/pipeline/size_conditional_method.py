@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import math
 import os
 import tempfile
@@ -49,7 +50,7 @@ from .preprocessing import (
 
 
 FIXED_BUCKET_EDGES = (0.0, 20.0, 40.0, 60.0, 80.0, 100.0)
-PREPARED_SNAPSHOT_SCHEMA = "size_conditional_prepared.v4"
+PREPARED_SNAPSHOT_SCHEMA = "size_conditional_prepared.v5"
 FIXED_GATE_CANDIDATES = (
     (0.0, 40.0),
     (20.0, 60.0),
@@ -307,6 +308,7 @@ def prepare_size_conditional_panel(
     if "label_definition" in forward_returns.attrs:
         context["_effective_label_definition"] = forward_returns.attrs["label_definition"]
     label_context = _snapshot_label_context(train_raw.index, context)
+    train_missing = train_raw.isna()
     train_factors = (
         preprocess_synthesis_features(synthesizer, train_raw, preprocess, history=factor_df)
         if preprocess
@@ -327,6 +329,7 @@ def prepare_size_conditional_panel(
     return {
         "label_context": label_context,
         "train_factors": train_factors,
+        "train_missing": train_missing,
         "predict_factors": predict_factors,
         "raw_returns": raw_returns,
         "fit_target": fit_target,
@@ -367,6 +370,8 @@ def _snapshot_frame(panel: Mapping[str, Any]) -> pd.DataFrame:
     frame = predict_factors.add_prefix("__predict__").join(
         train_factors.add_prefix("__train__"), how="outer"
     )
+    if "train_missing" in panel:
+        frame = frame.join(panel["train_missing"].add_prefix("__missing__"))
     frame.attrs = _snapshot_attrs(frame.attrs)
     frame["__value__train_member"] = frame.index.isin(train_factors.index)
     frame["__value__predict_member"] = frame.index.isin(predict_factors.index)
@@ -437,6 +442,10 @@ def load_or_build_size_conditional_snapshot(
                     f"__value__{role}_order", kind="stable"
                 ).index
                 panel[f"{role}_factors"] = panel[f"{role}_factors"].reindex(index)
+            if "train_missing" in metadata["panel_metadata"]:
+                panel["train_missing"] = frame.loc[
+                    panel["train_factors"].index, [f"__missing__{c}" for c in factor_columns]
+                ].rename(columns=lambda c: c.removeprefix("__missing__")).astype(bool)
             for key_name, role in (("raw_returns", "predict"), ("fit_target", "train"),
                                    ("train_percentiles", "train"), ("predict_percentiles", "predict")):
                 panel[key_name] = panel[key_name].reindex(panel[f"{role}_factors"].index)
@@ -724,6 +733,33 @@ def _policy_key(record: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _training_columns(evidence: pd.DataFrame, config: Mapping[str, Any], logger):
+    """Fit the quality gate on unfilled observations for one purged training set."""
+    quality = config.get("data_quality", {})
+    names = config.get("_training_factor_names") or list(evidence.columns)
+    kept, _, audit = _filter_by_missing_rate(
+        evidence,
+        float(quality.get("max_factor_missing_rate", 0.05)),
+        logger,
+        min_surviving_ratio=float(quality.get("min_surviving_factor_ratio", 0.0)),
+        configured_factor_count=len(names),
+        configured_factor_names=names,
+        return_audit=True,
+    )
+    if kept.empty:
+        raise InsufficientSurvivingFactorsError(audit)
+    return list(kept.columns), audit
+
+
+def _training_weights(frame, config, logger):
+    return compute_sample_weights(
+        frame,
+        weight_decay=float(config.get("sample_weight_decay", 1.0)),
+        half_life=float(config.get("sample_weight_half_life", 0.0)),
+        logger=logger,
+    )
+
+
 def select_inner_policy(
     factors: pd.DataFrame,
     fit_target: pd.Series,
@@ -733,6 +769,7 @@ def select_inner_policy(
     normalized_config: Mapping[str, Any],
     *,
     label_context: Optional[Mapping[str, Any]] = None,
+    missing_evidence: Optional[pd.DataFrame] = None,
 ) -> dict[str, Any]:
     """Select exactly one policy without receiving outer-window labels."""
     common = factors.index.intersection(fit_target.dropna().index)
@@ -744,7 +781,7 @@ def select_inner_policy(
         weights = pd.Series(sample_weight, index=factors.index).reindex(common).to_numpy(dtype=float)
     else:
         weights = None
-    factors = factors.reindex(common).fillna(0.0)
+    factors = factors.reindex(common)
     fit_target = fit_target.reindex(common)
     raw_returns = raw_returns.reindex(common)
     percentiles = percentiles.reindex(common)
@@ -770,6 +807,25 @@ def select_inner_policy(
     if len(splits) < 2:
         raise ValueError("fewer than two valid purged inner folds")
 
+    # All size gates use the same purged training universe. Freeze its columns
+    # once per fold, before any validation rows or zero imputation enter the fit.
+    logger = logging.getLogger(__name__)
+    evidence = factors if missing_evidence is None else missing_evidence.reindex(common, copy=False)
+    names = context.get("_training_factor_names") or list(factors.columns)
+    if list(factors.columns) != names:
+        factors = factors.reindex(columns=names)
+    if not evidence.columns.equals(factors.columns):
+        evidence = evidence.reindex(columns=factors.columns)
+    fold_columns, fold_audits, fold_weights = [], [], []
+    for train_idx, _ in splits:
+        train = evidence.iloc[train_idx]
+        columns, audit = _training_columns(train, context, logger)
+        fold_columns.append(factors.columns.get_indexer(columns))
+        fold_audits.append(audit)
+        fold_weights.append(
+            weights[train_idx] if weights is not None else _training_weights(train, context, logger)
+        )
+    factors = factors.fillna(0.0)
     trials: list[dict[str, Any]] = []
     performance = {
         "validation_context_prepare_count": 0,
@@ -781,7 +837,7 @@ def select_inner_policy(
     for gate in normalized_config["gate_candidates"]:
         gate_folds: list[dict[str, Any]] = []
         valid_fold_data = True
-        for train_idx, validation_idx in splits:
+        for i, (train_idx, validation_idx) in enumerate(splits):
             train_gate = gate_mask(percentiles.iloc[train_idx], gate)
             validation_gate = gate_mask(percentiles.iloc[validation_idx], gate)
             if (
@@ -796,11 +852,12 @@ def select_inner_policy(
             validation_index = factors.index[validation_rows]
             gate_folds.append(
                 {
+                    "columns": fold_columns[i],
                     "train_rows": train_rows,
                     "validation_rows": validation_rows,
                     "train_target": fit_target.iloc[train_rows].to_numpy(dtype=float),
-                    "train_weight": weights[train_rows]
-                    if weights is not None
+                    "train_weight": fold_weights[i][train_gate]
+                    if fold_weights[i] is not None
                     else None,
                     "validation_context": prepare_top10_context(
                         validation_return,
@@ -816,13 +873,13 @@ def select_inner_policy(
             if valid_fold_data:
                 for fold in gate_folds:
                     X_train, _, _ = build_effect_coded_features(
-                        factors.iloc[fold["train_rows"]],
+                        factors.iloc[fold["train_rows"], fold["columns"]],
                         percentiles.iloc[fold["train_rows"]],
                         normalized_config["bucket_edges"],
                         shrinkage,
                     )
                     X_validation, _, _ = build_effect_coded_features(
-                        factors.iloc[fold["validation_rows"]],
+                        factors.iloc[fold["validation_rows"], fold["columns"]],
                         percentiles.iloc[fold["validation_rows"]],
                         normalized_config["bucket_edges"],
                         shrinkage,
@@ -964,12 +1021,12 @@ def select_inner_policy(
 
     support_count: Counter[str] = Counter()
     sign_count: dict[str, Counter[int]] = defaultdict(Counter)
-    feature_names: list[str] = []
-    for train_idx, _ in splits:
+    feature_names: dict[str, None] = {}
+    for i, (train_idx, _) in enumerate(splits):
         train_gate = gate_mask(percentiles.iloc[train_idx], selected_gate)
         train_rows = train_idx[train_gate]
-        X_train, feature_names, _ = build_effect_coded_features(
-            factors.iloc[train_rows],
+        X_train, fold_names, _ = build_effect_coded_features(
+            factors.iloc[train_rows, fold_columns[i]],
             percentiles.iloc[train_rows],
             normalized_config["bucket_edges"],
             selected_shrinkage,
@@ -979,11 +1036,12 @@ def select_inner_policy(
             fit_target.iloc[train_rows].to_numpy(dtype=float),
             alpha=float(selected["alpha"]),
             l1_ratio=float(selected["l1_ratio"]),
-            sample_weight=weights[train_rows] if weights is not None else None,
+            sample_weight=fold_weights[i][train_gate] if fold_weights[i] is not None else None,
             max_iter=int(normalized_config["max_iter"]),
             tol=float(normalized_config["tol"]),
         )
-        for name, coefficient in zip(feature_names, model.coef_):
+        feature_names.update(dict.fromkeys(fold_names))
+        for name, coefficient in zip(fold_names, model.coef_):
             if abs(float(coefficient)) > 1e-12:
                 support_count[name] += 1
                 sign_count[name][1 if coefficient > 0 else -1] += 1
@@ -1044,6 +1102,7 @@ def select_inner_policy(
         "performance": performance,
         "inner_folds": [
             {
+                "training_window_audit": fold_audits[i],
                 "train_start": str(pd.Timestamp(groups[train_idx].min()).date()),
                 "train_end": str(pd.Timestamp(groups[train_idx].max()).date()),
                 "validation_start": str(
@@ -1053,7 +1112,7 @@ def select_inner_policy(
                     pd.Timestamp(groups[validation_idx].max()).date()
                 ),
             }
-            for train_idx, validation_idx in splits
+            for i, (train_idx, validation_idx) in enumerate(splits)
         ],
     }
 
@@ -1161,25 +1220,15 @@ def run_size_conditional_synthesis(
     if X_train_raw.empty:
         raise ValueError("no aligned size-conditional training rows")
 
-    quality = config.get("data_quality", {})
-    X_train_raw, _, audit = _filter_by_missing_rate(
-        X_train_raw,
-        float(quality.get("max_factor_missing_rate", 0.05)),
-        logger,
-        min_surviving_ratio=float(quality.get("min_surviving_factor_ratio", 0.0)),
-        configured_factor_count=len(training_names),
-        configured_factor_names=training_names,
-        return_audit=True,
-    )
-    if X_train_raw.empty:
-        raise InsufficientSurvivingFactorsError(audit)
-
-    columns = list(X_train_raw.columns)
-    X_predict_raw = factor_df.loc[predict_index, columns]
-
+    evidence = X_train_raw
+    X_predict_raw = factor_df.loc[predict_index, available]
     if prepared_panel is not None:
-        X_train = X_train_raw.fillna(0.0)
-        X_predict = X_predict_raw.fillna(0.0)
+        if "train_missing" in prepared_panel:
+            # A transform can both fill raw gaps and introduce warm-up NaNs.
+            missing = prepared_panel["train_missing"].loc[common, available]
+            evidence = missing.astype("float32").mask(missing)
+        X_train = X_train_raw
+        X_predict = X_predict_raw
         fit_target = prepared_panel["fit_target"].reindex(X_train.index)
         train_percentiles = prepared_panel["train_percentiles"].reindex(X_train.index)
         predict_percentiles = prepared_panel["predict_percentiles"].reindex(
@@ -1193,8 +1242,8 @@ def run_size_conditional_synthesis(
             if preprocess
             else combined
         )
-        X_train = processed.reindex(X_train_raw.index).fillna(0.0)
-        X_predict = processed.reindex(X_predict_raw.index).fillna(0.0)
+        X_train = processed.reindex(X_train_raw.index)
+        X_predict = processed.reindex(X_predict_raw.index)
         fit_target = apply_target_cs_preprocessing(
             raw_train_returns,
             cs_demean=bool(config.get("target_cs_demean", True)),
@@ -1204,21 +1253,21 @@ def run_size_conditional_synthesis(
         )
         train_percentiles = daily_size_percentile(log_market_cap, X_train.index)
         predict_percentiles = daily_size_percentile(log_market_cap, X_predict.index)
-    weights = compute_sample_weights(
-        X_train,
-        weight_decay=float(config.get("sample_weight_decay", 1.0)),
-        half_life=float(config.get("sample_weight_half_life", 0.0)),
-        logger=logger,
-    )
     selection = select_inner_policy(
         X_train,
         fit_target,
         raw_train_returns,
         train_percentiles,
-        weights,
+        None,
         normalized,
         label_context=config,
+        missing_evidence=evidence,
     )
+    # Outer refitting has its own eligible columns, independent of the last fold.
+    columns, audit = _training_columns(evidence, config, logger)
+    X_train = X_train.reindex(columns=columns).fillna(0.0)
+    X_predict = X_predict.reindex(columns=columns).fillna(0.0)
+    weights = _training_weights(X_train, config, logger)
     policy = selection["selected_policy"]
     gate = tuple(policy["gate"])
     train_gate = gate_mask(train_percentiles, gate)
@@ -1231,11 +1280,12 @@ def run_size_conditional_synthesis(
         normalized["bucket_edges"],
         float(policy["interaction_shrinkage"]),
     )
-    stable_positions = [
-        feature_names.index(name) for name in selection["stable_support"]
-    ]
+    stable = set(selection["stable_support"])
+    stable_positions = [i for i, name in enumerate(feature_names) if name in stable]
+    selection["stable_support"] = [feature_names[i] for i in stable_positions]
     stability_fallback = None
     if not stable_positions:
+        selection["stability_status"] = "no_stable_support"
         # The policy was selected solely from purged inner Top10 utility.  An
         # empty 60%-frequency support is an instability diagnostic, not proof
         # that the selected ElasticNet has no signal.  Keep the final selected
