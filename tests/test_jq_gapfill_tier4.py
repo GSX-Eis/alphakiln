@@ -676,6 +676,8 @@ def test_nere3756_cb10_mid_run_appearing_target_fails_closed_without_stray_artif
         "datetime_index_with_code",
         "str_date_index_with_code",
         "datetime_index_no_code_single_contract",
+        "int_yyyymmdd_index_no_code_single_contract",
+        "int_yyyymmdd_index_with_code",
         "explicit_time_and_code",
         "datetime_index_named_code_with_code_col",
     ],
@@ -684,6 +686,7 @@ def test_nere3772_p1_3_c1_index_futures_date_index_and_code_layouts(layout: str)
     """NERE-3772 C1 (I2): decouple date-index extraction from code backfill across cross-holiday/weekend dates."""
     code = "IF2603.CCFX"
     days = ["2025-12-31", "2026-01-05"]  # Crosses New Year holiday + weekend
+    int_days = [20251231, 20260105]
     sec = pd.DataFrame([{"start_date": "2025-07-01", "end_date": "2026-03-20"}], index=pd.Index([code], name="code"))
 
     if layout == "datetime_index_with_code":
@@ -700,6 +703,16 @@ def test_nere3772_p1_3_c1_index_futures_date_index_and_code_layouts(layout: str)
         px = pd.DataFrame(
             {"open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
             index=pd.DatetimeIndex(days),
+        )
+    elif layout == "int_yyyymmdd_index_no_code_single_contract":
+        px = pd.DataFrame(
+            {"open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
+            index=pd.Index(int_days),
+        )
+    elif layout == "int_yyyymmdd_index_with_code":
+        px = pd.DataFrame(
+            {"code": [code, code], "open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
+            index=pd.Index(int_days),
         )
     elif layout == "datetime_index_named_code_with_code_col":
         px = pd.DataFrame(
@@ -737,6 +750,7 @@ def test_nere3772_p1_3_c1_index_futures_date_index_and_code_layouts(layout: str)
     [
         pytest.param(pd.RangeIndex(0, 2), id="range_0_2"),
         pytest.param(pd.RangeIndex(2024, 2026), id="range_year_like_2024_2026"),
+        pytest.param(pd.Index([2024, 2025]), id="int_year_like_2024_2025"),
         pytest.param(pd.Index(["not-a-date", "bad-date"]), id="non_date_strings"),
     ],
 )

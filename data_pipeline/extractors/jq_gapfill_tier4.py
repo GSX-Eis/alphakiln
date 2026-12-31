@@ -292,14 +292,16 @@ def _extract_index_futures(backend: JqTier4Backend, cfg: Mapping[str, Any], stat
     if not any(c in px.columns for c in ("time", "date", "trade_date")):
         first_idx = (
             None
-            if isinstance(px.index, (pd.RangeIndex, pd.MultiIndex)) or pd.api.types.is_numeric_dtype(px.index)
+            if isinstance(px.index, (pd.RangeIndex, pd.MultiIndex))
             else next((v for v in px.index if not _is_null(v)), None)
         )
-        if (
-            isinstance(px.index, pd.DatetimeIndex)
-            or px.index.name in ("time", "date", "trade_date")
-            or (first_idx is not None and _parse_date(first_idx) is not None)
-        ):
+        is_int_idx = first_idx is not None and not isinstance(first_idx, bool) and pd.api.types.is_integer(first_idx)
+        has_valid_idx_val = (
+            first_idx is not None
+            and (not is_int_idx or 10000101 <= int(first_idx) <= 99991231)
+            and _parse_date(first_idx) is not None
+        )
+        if isinstance(px.index, pd.DatetimeIndex) or px.index.name in ("time", "date", "trade_date") or has_valid_idx_val:
             idx_vals = px.index
             px = px.reset_index(drop=True)
             px["time"] = idx_vals
