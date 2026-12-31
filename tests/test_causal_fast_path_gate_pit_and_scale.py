@@ -3010,11 +3010,23 @@ def test_window_empty_rejected(years):
         return read()
 
     factor._get_raw_data_for_factor = record_load
-    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years=years)
-    assert not gate.ok and gate.causal_passed is False and gate.failure_reason == "insufficient_gate_evidence"
+    solo = verify_factor_causality(factor, use_cache=False, causal_gate_window_years=years)
     steps = {None: [2, 3, 5], 3.5: [3.5, 5], 5: [5], "full": []}
     assert starts == [str(days[-int(y * 252)].date()) for y in steps[years]] + [str(days[0].date())]
-    assert gate.gate_window_expanded == (years != "full") and gate.effective_gate_window_years == "full"
+    gates = [solo]
+    if years is None:
+        batched = type(factor)(None, "empty", factor.start_date, factor.end_date, stock_pool=["A"],
+                               pit_enabled=True, data_bindings={}, session_calendar=factor.session_calendar,
+                               source_revision="window-v1")
+        batch = batch_verify_factor_causality([batched], use_cache=False).results[0]
+        assert solo.semantic_summary() == batch.semantic_summary()
+        gates.append(batch)
+    for gate in gates:
+        assert gate.gate_window_expanded == (years != "full") and gate.effective_gate_window_years == "full"
+        assert not gate.ok and gate.failure_reason == "insufficient_gate_evidence"
+        assert gate.causal_passed is gate.fast_path_allowed is False
+        rows = (*gate.effective_truncation_comparisons, *gate.effective_pit_comparisons)
+        assert not any(row["completed"] and row["valid_finite_count"] > 0 for row in rows)
 
 
 @pytest.mark.parametrize("kind", ["shift", "zscore", "bfill", "qfq", "threshold"])

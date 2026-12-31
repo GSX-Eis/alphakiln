@@ -640,7 +640,7 @@ def native_materialization(tmp_path, inputs, monkeypatch, *, disable_pread=False
                                      use_cache=False, analysis_mode="cross_sectional"))
 
 
-@pytest.mark.parametrize("raw,years", [("3", 3.0), ("3", 3), ("full", "full")])
+@pytest.mark.parametrize("raw,years", [("3", 3.0), ("3", 3), ("full", "full"), ("1e308", 1e308)])
 def test_native_gate_window_binding(tmp_path, native_inputs, monkeypatch, capsys, raw, years):
     args = native_materialization(tmp_path, native_inputs, monkeypatch)
     raw_report = native_gate(tmp_path, native_inputs, capsys, "--causal-gate-window-years", raw)
@@ -650,7 +650,10 @@ def test_native_gate_window_binding(tmp_path, native_inputs, monkeypatch, capsys
         binding.build_acceptance_binding_record(**args)
     args["gate_parameters"][key] = years
     record = binding.build_acceptance_binding_record(**args)
-    assert record["gate_parameters"][key] == record["gate"]["gate_window_years"] == years
+    gate = record["gate"]
+    assert record["gate_parameters"][key] == gate["gate_window_years"] == gate["effective_gate_window_years"] == years
+    assert gate["effective_gate_start_date"] == "2026-01-05"
+    assert gate["effective_gate_end_date"] == "2026-01-16"
     for change in ("omit", "report", "seed_type", 2.0, None, True, "3"):
         metrics = json.loads(raw_report)["metrics"]
         if change == "omit":

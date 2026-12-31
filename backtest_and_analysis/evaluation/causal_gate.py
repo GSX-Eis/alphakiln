@@ -257,7 +257,7 @@ def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWind
         # Use the declared range, never the number of observations in a sparse feed.
         if span < MIN_CAUSAL_GATE_TARGET_SESSIONS:
             return [replace(full, years=years, short_history=True)]
-        if span >= 200 and (years == "full" or span <= years * 252):
+        if span >= 200 and (years == "full" or years >= span / 252):
             return [replace(full, years=years)]
         resolver = getattr(factor, "_resolve_trading_calendar", None)
         calendar = resolver() if callable(resolver) else None
@@ -277,6 +277,9 @@ def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWind
 def _plan_gate_windows(full: _GateWindow, years: float | Literal["full"],
                        sessions: pd.DatetimeIndex) -> list[_GateWindow]:
     """Plan retries on declared sessions, independently of observed factor rows."""
+    # Check coverage before multiplying a potentially huge finite request by 252.
+    if years != "full" and years >= len(sessions) / 252:
+        return [replace(full, years=years)]
     warmup = full.warmup
     windows = []
     for step in (years, *_EXPANSION_STEPS):
