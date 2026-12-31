@@ -32,6 +32,7 @@ from contextlib import ExitStack
 import glob
 import time
 from pathlib import Path
+from string import ascii_lowercase, ascii_uppercase
 from typing import List, Optional, Dict, Any, Tuple
 
 from data_pipeline.loaders._path_defaults import (
@@ -68,6 +69,9 @@ DEFAULT_CSV_DIR = str(resolve_source_path('stock_data'))
 BULK_BATCH_SIZE = 32
 REQUIRED_FACTOR_COLUMNS = {"date"}
 RESERVED_FACTOR_COLUMNS = {"code", "stock_code", "filename", "rn"}
+# DuckDB trims Unicode space separators (Zs) from CSV headers, but not tabs.
+_CSV_SPACES = " \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"
+_ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
 DATE_FORMATS = (
     ('\\d{4}-\\d{2}-\\d{2}', '%Y-%m-%d'),
     ('\\d{4}/\\d{2}/\\d{2}', '%Y/%m/%d'),
@@ -85,6 +89,11 @@ def _sql_string(value: str) -> str:
 
 def _sql_path_list(paths: List[str]) -> str:
     return "[" + ", ".join(_sql_string(path) for path in paths) + "]"
+
+
+def _column_key(name: str) -> str:
+    """DuckDB identifiers compare case-insensitively only for ASCII letters."""
+    return name.translate(_ASCII_LOWER)
 
 
 def _quote_ident(name: str) -> str:
@@ -197,9 +206,11 @@ class DuckDBFactorImporter:
                 df = pd.read_csv(filepath, nrows=100)
                 
                 for col in df.columns:
-                    all_columns.setdefault(col.lower(), col)
+                    name = col.strip(_CSV_SPACES)
+                    key = _column_key(name)
+                    all_columns.setdefault(key, name)
                     if df[col].dtype in [np.float64, np.int64, np.float32, np.int32]:
-                        numeric_columns.add(col.lower())
+                        numeric_columns.add(key)
             except Exception:
                 continue
                 
@@ -250,7 +261,7 @@ class DuckDBFactorImporter:
             try:
                 with open(filepath, newline="", encoding="utf-8-sig") as handle:
                     header = next(csv.reader(handle), [])
-                    columns = [column.strip().lower() for column in header]
+                    columns = [_column_key(column.strip(_CSV_SPACES)) for column in header]
             except (OSError, UnicodeDecodeError, csv.Error) as exc:
                 invalid.append(f"{os.path.basename(filepath)} unreadable ({exc})")
                 continue
@@ -258,12 +269,12 @@ class DuckDBFactorImporter:
             duplicates = sorted(name for name, count in Counter(columns).items() if name and count > 1)
             if duplicates:
                 invalid.append(f"{os.path.basename(filepath)} duplicate column(s): {', '.join(duplicates)}")
-            if not columns or "" in columns:
+            if not columns or any(not name.strip() for name in columns):
                 invalid.append(f"{os.path.basename(filepath)} empty column name")
             reserved = sorted(RESERVED_FACTOR_COLUMNS.intersection(columns))
             if reserved:
                 invalid.append(f"{os.path.basename(filepath)} reserved column(s): {', '.join(reserved)}")
-            headers[filepath] = {name.lower() for name in header}
+            headers[filepath] = set(columns)
             missing = sorted(REQUIRED_FACTOR_COLUMNS - headers[filepath])
             if missing:
                 invalid.append(
@@ -305,7 +316,9 @@ class DuckDBFactorImporter:
             with open(filepath, newline="", encoding="utf-8-sig") as handle:
                 reader = csv.reader(handle)
                 header = next(reader)
-                date_column = next(i for i, name in enumerate(header) if name.lower() == "date")
+                date_column = next(
+                    i for i, name in enumerate(header) if _column_key(name.strip(_CSV_SPACES)) == "date"
+                )
                 for row_number, row in enumerate(reader, start=2):
                     value = row[date_column].strip() if len(row) > date_column else ""
                     if not value or value in valid_dates:
@@ -364,19 +377,14 @@ class DuckDBFactorImporter:
                     row[0]: row[1] for row in self.conn.execute("DESCRIBE _factor_raw").fetchall()
                 }
                 declared = set().union(*(headers[path] for path in batch))
-                if {col.lower() for col in raw_types} != declared | {"filename"}:
+                if {_column_key(col) for col in raw_types} != declared | {"filename"}:
                     raise ValueError("DuckDB projection does not match factor CSV headers")
-                factor_cols = [col for col in raw_types if col.lower() not in {"date", "filename"}]
+                factor_cols = [col for col in raw_types if _column_key(col) not in {"date", "filename"}]
                 select_cols = ",\n                        ".join(
                     _factor_projection(col, raw_types[col]) for col in factor_cols
                 )
                 trailing_cols = ",\n                        " + select_cols if select_cols else ""
-                dropped = self.conn.execute("""
-                    SELECT count(*) FROM _factor_raw
-                    WHERE date IS NULL OR TRIM(CAST(date AS VARCHAR)) = ''
-                """).fetchone()[0]
-                if dropped:
-                    print(f"Dropped {dropped} rows with missing or empty date")
+                # Materialize every factor projection before discarding undated rows.
                 self.conn.execute(f"""
                     CREATE OR REPLACE TEMPORARY TABLE _factor_stage_raw AS
                     SELECT
@@ -384,9 +392,12 @@ class DuckDBFactorImporter:
                         CAST(date AS VARCHAR) AS date
                         {trailing_cols}
                     FROM _factor_raw
-                    WHERE date IS NOT NULL
-                      AND TRIM(CAST(date AS VARCHAR)) <> ''
                 """)
+                dropped = self.conn.execute("""
+                    DELETE FROM _factor_stage_raw WHERE date IS NULL OR TRIM(date) = ''
+                """).fetchone()[0]
+                if dropped:
+                    print(f"Dropped {dropped} rows with missing or empty date")
                 if factor_cols:
                     payload = "struct_pack(" + ", ".join(
                         f"{_quote_ident(col)} := {_quote_ident(col)}" for col in factor_cols
@@ -439,11 +450,11 @@ class DuckDBFactorImporter:
                     raise ValueError(f"Historical duplicate factor keys (stock_code, date, count): {duplicates}")
 
                 existing_cols = {
-                    row[0].lower() for row in self.conn.execute("DESCRIBE factor_data").fetchall()
+                    _column_key(row[0]) for row in self.conn.execute("DESCRIBE factor_data").fetchall()
                 }
                 # Add new columns to factor_data if needed
                 for col in factor_cols:
-                    if col.lower() not in existing_cols:
+                    if _column_key(col) not in existing_cols:
                         raw_type = raw_types.get(col, "VARCHAR").upper()
                         dtype = (
                             "DOUBLE"
@@ -459,10 +470,10 @@ class DuckDBFactorImporter:
                 # Only explicit NULL clears a value. Absent columns retain their prior values.
                 target_cols = [row[0] for row in self.conn.execute("DESCRIBE factor_data").fetchall()]
                 for filepath in batch:
-                    file_factors = [col for col in factor_cols if col.lower() in headers[filepath]]
+                    file_factors = [col for col in factor_cols if _column_key(col) in headers[filepath]]
                     insert_cols = ["stock_code", "date", *file_factors]
-                    present_columns = {col.lower() for col in insert_cols}
-                    missing_cols = [col for col in target_cols if col.lower() not in present_columns]
+                    present_columns = {_column_key(col) for col in insert_cols}
+                    missing_cols = [col for col in target_cols if _column_key(col) not in present_columns]
                     code = os.path.splitext(os.path.basename(filepath))[0]
                     # Snapshot absent values before replacing the validated keys.
                     projection = ", ".join(

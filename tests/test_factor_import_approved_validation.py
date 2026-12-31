@@ -152,3 +152,37 @@ def test_missing_factor_payloads_match_before_deduplication(factor_import):
     assert importer.conn.execute("SELECT date,alpha,label FROM factor_data ORDER BY date").fetchall() == [
         ("2024-04-03", None, None), ("2024-04-08", 1, "ok")
     ]
+
+
+@pytest.mark.parametrize("header,body,projection,expected", [
+    (" date ,column_alpha", "1", '"column_alpha"', (1,)),
+    ("date, alpha ", "2", '"alpha"', (2,)),
+    ("date,Ä,ä", "3,4", '"Ä", "ä"', (3, 4)),
+])
+def test_valid_factor_header_names(factor_import, header, body, projection, expected):
+    importer, source = factor_import
+    (source / "A.csv").write_text(
+        f"{header}\n2024-04-03,{body}\n", encoding="utf-8"
+    )
+    assert importer.import_csv_files(str(source)) == (1, 1, 1)
+    assert importer.conn.execute(
+        f"SELECT date, {projection} FROM factor_data"
+    ).fetchall() == [("2024-04-03", *expected)]
+
+
+def test_distinct_unicode_headers_across_files(factor_import):
+    importer, source = factor_import
+    (source / "A.csv").write_text("date,Ä\n2024-04-03,1\n", encoding="utf-8")
+    (source / "B.csv").write_text("date,ä\n2024-04-08,2\n", encoding="utf-8")
+    assert importer.import_csv_files(str(source)) == (2, 2, 2)
+    assert importer.conn.execute(
+        'SELECT stock_code, "Ä", "ä" FROM factor_data ORDER BY stock_code'
+    ).fetchall() == [("A", 1, None), ("B", None, 2)]
+
+
+def test_infinite_factor_without_date_rolls_back(factor_import):
+    importer, source = factor_import
+    (source / "A.csv").write_text("date,alpha\n2024-04-03,1\n,+Inf\n")
+    with pytest.raises((ValueError, duckdb.InvalidInputException), match="infinite.*alpha"):
+        importer.import_csv_files(str(source))
+    assert importer.conn.execute("SHOW TABLES").fetchall() == []
