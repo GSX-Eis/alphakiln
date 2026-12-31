@@ -21,8 +21,12 @@ from factor_synthesis.core import (
 )
 from factor_synthesis.core.factor_data_loader import PITValidationError
 from factor_synthesis.vectorbt_adapter import VectorBTBacktestRunner
-from factor_synthesis.qlib_adapter.cv_metrics import resolve_label_annualization
+from factor_synthesis.qlib_adapter.cv_metrics import calendar_periods
+from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import (
+    EXPERIMENT_SEMANTICS_VERSION, check_experiment_output,
+)
 from factor_synthesis.vectorbt_adapter.benchmark_suite import (
+    benchmark_rebalance_dates,
     fixed_benchmark_cache_path,
     is_equal_rank_average_config,
     run_benchmark_suite,
@@ -224,19 +228,16 @@ def get_complete_price_data_for_vectorbt(
 
 def write_p2_benchmark_report(synth: Any, report: Dict[str, Any]) -> Optional[str]:
     """Record benchmark report in execution metrics and persist JSON if configured."""
+    report = {**report, "experiment_semantics_version": EXPERIMENT_SEMANTICS_VERSION}
+    output_dir = synth.config.get("output_settings", {}).get("diagnostics_output_dir")
+    if output_dir:
+        path = Path(output_dir).expanduser() / "benchmark_report.json"
+        check_experiment_output(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if hasattr(synth, "_execution_metrics"):
         synth._execution_metrics["benchmark_reports"].append(report)
-    output_dir = synth.config.get("output_settings", {}).get(
-        "diagnostics_output_dir"
-    )
-    if not output_dir:
-        return None
-    path = Path(output_dir).expanduser() / "benchmark_report.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    return str(path)
+    return str(path) if output_dir else None
 
 
 def run_p2_benchmark_suite(
@@ -318,28 +319,14 @@ def run_p2_benchmark_suite(
     parent_benchmark = str(
         benchmark_config.get("parent_benchmark", "factor1_top")
     )
-    selection_rows = (
-        candidate_result.get("selection_diagnostics", {}).get("rows", [])
-        if isinstance(candidate_result, dict)
-        else []
-    )
-    candidate_rebalance_dates = rebalance_dates if rebalance_dates is not None else [
-        pd.Timestamp(row["date"]).normalize()
-        for row in selection_rows
-        if isinstance(row, dict) and row.get("date")
-    ]
+    candidate_rebalance_dates = benchmark_rebalance_dates(candidate_result, rebalance_dates)
     top_k = base_config.get("top_k_strategy", {})
     costs = {"cost_rate": top_k.get("cost_rate", 0.003), "slippage": top_k.get("slippage", 0.0)}
     frequency = getattr(synth, "frequency", "1d")
     slot = synth._get_slot() if synth._use_slot_feeds() else None
-    label_config = dict(method_config)
-    if method_config.get("method") in ("lightgbm", "lasso"):
-        label_config.setdefault("target_period", 5)
-    annualization = resolve_label_annualization(
-        synth.config, label_config, slot, frequency, getattr(synth, "trading_calendar", None),
-    )
+    periods_per_year = calendar_periods(slot, frequency, getattr(synth, "trading_calendar", None))
     execution_config = {"frequency": frequency}
-    plan_kwargs = {}
+    price_conn = None
     if slot is not None or rebalance_dates is not None:
         provider = SlotDataProvider(slot=slot, frequency=frequency)
         buy_fee, sell_fee = provider.resolve_cost_rates(top_k)
@@ -353,7 +340,7 @@ def run_p2_benchmark_suite(
             "profile": vars(profile) if profile is not None else None,
             **costs,
         }
-        plan_kwargs = dict(rebalance_dates=rebalance_dates, price_db_conn=synth._get_price_conn())
+        price_conn = synth._get_price_conn()
     if benchmark_config.get("cache_fixed_benchmarks", True):
         cache_dir = benchmark_config.get(
             "fixed_cache_dir", "outputs/synthesis/benchmark_cache"
@@ -389,9 +376,8 @@ def run_p2_benchmark_suite(
         random_seeds=random_seeds,
         fixed_cache_path=cache_path,
         parent_benchmark=parent_benchmark,
-        slot=slot, frequency=frequency, periods_per_year=annualization["periods_per_year"],
-        target_period=annualization["target_period"],
-        **plan_kwargs,
+        slot=slot, frequency=frequency, periods_per_year=periods_per_year,
+        rebalance_dates=candidate_rebalance_dates, price_db_conn=price_conn,
     )
     report["assumptions"]["pit"] = dict(getattr(synth, "pit_config", {}) or {})
     report["assumptions"]["tradability"] = {
@@ -635,8 +621,8 @@ def _resolve_strategy_plugin_rebalance_dates(top_k_cfg: Mapping[str, Any]) -> Op
         if not isinstance(payload, Mapping) or key not in payload:
             raise ValueError("strategy rebalance-date field is missing")
         payload = payload[key]
-    dates = pd.DatetimeIndex(pd.to_datetime(payload, errors="coerce")).normalize()
-    if dates.hasnans or dates.empty or dates.duplicated().any() or not dates.is_monotonic_increasing:
+    dates = pd.DatetimeIndex(pd.to_datetime(payload, errors="coerce"))
+    if dates.hasnans or dates.duplicated().any() or not dates.is_monotonic_increasing:
         raise ValueError("strategy rebalance dates must be unique and increasing")
     return set(dates)
 
