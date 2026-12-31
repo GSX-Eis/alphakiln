@@ -661,6 +661,10 @@ def test_experiment_semantics_on_model_artifacts(tmp_path):
     model = tmp_path / "model.txt"
     model.write_text("tree\nleaf\n")
     state.model_infos = [{"model_path": str(model), "feature_names": ["a"], "train_end": "2025-01-01"}]
+    runner._preemit_lightgbm_bundle(synth, plan, state)
+    bundle = tmp_path / "lgb_model_bundle_m.json"
+    initial = json.loads(bundle.read_bytes())["index"]
+    assert initial["experiment_semantics_version"] == 3
     runner._persist_lightgbm_index_and_bundle(synth, plan, state)
 
     def read(name):
@@ -673,15 +677,20 @@ def test_experiment_semantics_on_model_artifacts(tmp_path):
     assert selection["windows"] == [{"alpha": .01}]
     assert index["models"][0]["model_file"] == model.name
     for payload in [evidence_file, evidence_file["syntheses"]["m"], selection, index]:
-        assert payload["experiment_semantics_version"] == 2
+        assert payload["experiment_semantics_version"] == 3
     from factor_synthesis.vectorbt_adapter.equity_runner.target_weights import load_bundle
 
-    for path, expected in [(old, 1), (tmp_path / "lgb_model_bundle_m.json", 2)]:
+    assert read(bundle.name)["index"] == index
+    assert initial["models"] == index["models"]
+    previous = tmp_path / "lgb_model_bundle_previous.json"
+    v2 = original.replace(b'"models"', b'"experiment_semantics_version":2,"models"')
+    previous.write_bytes(v2)
+    for path, expected in [(old, 1), (previous, 2), (bundle, 3)]:
         reader = SimpleNamespace(_bundle_data=None, bundle_path=path, logger=synth.logger)
         loaded = load_bundle(reader)["index"]
         assert loaded.get("experiment_semantics_version", 1) == expected
-        assert reader._bundle_models[0]["train_end"] == ("2024-01-31" if expected == 1 else "2025-01-01")
-    assert old.read_bytes() == original
+        assert reader._bundle_models[0]["train_end"] == ("2024-01-31" if expected < 3 else "2025-01-01")
+    assert old.read_bytes() == original and previous.read_bytes() == v2
 
 
 def test_experiment_semantics_on_return_metadata(tmp_path):
@@ -699,7 +708,7 @@ def test_experiment_semantics_on_return_metadata(tmp_path):
     assert result["trial_id"] == "new"
     metadata = json.loads((tmp_path / "new.metadata.json").read_bytes())
     assert metadata["schema_version"] == "1.0" and metadata["row_count"] == 2
-    assert metadata["experiment_semantics_version"] == 2
+    assert metadata["experiment_semantics_version"] == 3
 
 
 def test_model_evidence_preserves_legacy_bytes_on_collision(tmp_path):
@@ -708,16 +717,20 @@ def test_model_evidence_preserves_legacy_bytes_on_collision(tmp_path):
     old = tmp_path / "algorithm_model_evidence.json"
     original = b'{"version":"1.0","syntheses":{"old":{}}}\n'
     old.write_bytes(original)
-    evidence = {"synthesis_name": "new", "experiment_semantics_version": 2}
-    try:
+    evidence = {"synthesis_name": "new", "experiment_semantics_version": 3}
+    with pytest.raises(FileExistsError, match=old.name):
         _write_algorithm_model_evidence(tmp_path, evidence)
-    except FileExistsError:
-        pass
     assert old.read_bytes() == original
 
 
 @pytest.mark.parametrize("original", [
-    b'{"experiment_semantics_version":1}', b'{"experiment_semantics_version":3}', b'[]', b'{',
+    b'{"experiment_semantics_version":1}', b'{"experiment_semantics_version":2}', b'[]', b'{',
+    b'{"experiment_semantics_version":3.0}', b'{"experiment_semantics_version":"3"}',
+    b'{"experiment_semantics_version":2,"experiment_semantics_version":3}',
+    b'{"experiment_semantics_version":3,"invalid":NaN}',
+    b'{"experiment_semantics_version":4}', b'{"experiment_semantics_version":3,"syntheses":[]}',
+    b'{"experiment_semantics_version":3,"syntheses":{"old":{}}}',
+    b'{"experiment_semantics_version":3,"syntheses":{"old":{"experiment_semantics_version":2}}}',
 ])
 def test_evidence_collision_rejects_before_accumulation(tmp_path, original):
     from factor_synthesis.orchestration.rolling_runner import _write_algorithm_model_evidence
@@ -726,8 +739,23 @@ def test_evidence_collision_rejects_before_accumulation(tmp_path, original):
     path.write_bytes(original)
     methods = {}
     with pytest.raises(FileExistsError, match=path.name):
-        _write_algorithm_model_evidence(tmp_path, {"synthesis_name": "m"}, syntheses=methods)
+        _write_algorithm_model_evidence(tmp_path, {"synthesis_name": "m", "experiment_semantics_version": 3},
+                                        syntheses=methods)
     assert path.read_bytes() == original and not methods
+
+
+@pytest.mark.parametrize("incoming,accumulated", [(2, 3), (3, 2)])
+def test_evidence_rejects_mixed_versions_in_memory(tmp_path, incoming, accumulated):
+    from factor_synthesis.orchestration.rolling_runner import _write_algorithm_model_evidence
+
+    methods = {"old": {"experiment_semantics_version": accumulated}}
+    with pytest.raises(ValueError, match="experiment_semantics_version"):
+        _write_algorithm_model_evidence(
+            tmp_path, {"synthesis_name": "m", "experiment_semantics_version": incoming},
+            syntheses=methods,
+        )
+    assert methods == {"old": {"experiment_semantics_version": accumulated}}
+    assert not list(tmp_path.iterdir())
 
 
 def test_current_evidence_accumulates_methods(tmp_path):
@@ -736,7 +764,7 @@ def test_current_evidence_accumulates_methods(tmp_path):
 
     methods = {}
     for name in ("lasso", "lightgbm"):
-        evidence = {"synthesis_name": name, "experiment_semantics_version": 2}
+        evidence = {"synthesis_name": name, "experiment_semantics_version": 3}
         path = _write_algorithm_model_evidence(tmp_path, evidence, syntheses=methods)
     assert set(json.loads(path.read_bytes())["syntheses"]) == {"lasso", "lightgbm"}
 
@@ -747,15 +775,19 @@ def test_current_evidence_accumulates_methods(tmp_path):
     ("_preemit_lightgbm_bundle", "model_index_m.json", ["lgb_model_bundle_m.json"]),
     ("_persist_lightgbm_index_and_bundle", "model_index_m.json", ["lgb_model_bundle_m.json"]),
 ])
-def test_model_collision_preserves_companions(tmp_path, writer, metadata, companions):
+@pytest.mark.parametrize("existing", [b'{"version":"1.0"}', b'{"experiment_semantics_version":2}', b'{'])
+def test_model_collision_preserves_companions(tmp_path, writer, metadata, companions, existing):
     from factor_synthesis.orchestration import rolling_runner as runner
 
     synth = SimpleNamespace(config={"output_settings": {"weights_output_dir": str(tmp_path)}},
                             logger=logging.getLogger(__name__))
-    plan = SimpleNamespace(synthesis_name="m", model_output_dir=tmp_path, training_factor_names=["a"])
-    state = runner.RollingFitState(model_infos=[{"feature_names": ["a"]}],
-                                   lasso_weight_rows=[pd.Series({"a": .2})])
-    original = {metadata: b'{"version":"1.0"}\n', **dict.fromkeys(companions, b"original\n")}
+    plan = SimpleNamespace(synthesis_name="m", model_output_dir=tmp_path, training_factor_names=["a"],
+                           method="lasso", factor_group="f", synthesis_config={})
+    model = tmp_path / "model.txt"
+    state = runner.RollingFitState(model_infos=[{"model_path": str(model), "feature_names": ["a"]}],
+                                   lasso_weight_rows=[pd.Series({"a": .2}, name="2025-01-02")],
+                                   lasso_selection_records=[{"alpha": .01}])
+    original = {metadata: existing, model.name: b"tree", **dict.fromkeys(companions, b"original\n")}
     for name, content in original.items():
         (tmp_path / name).write_bytes(content)
     with pytest.raises(FileExistsError, match=metadata):
@@ -763,12 +795,34 @@ def test_model_collision_preserves_companions(tmp_path, writer, metadata, compan
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == original
 
 
-def test_return_collision_preserves_csv(tmp_path):
+@pytest.mark.parametrize("writer", ["_preemit_lightgbm_bundle", "_persist_lightgbm_index_and_bundle"])
+@pytest.mark.parametrize("existing", [
+    b'{"index":{}}', b'{"index":{"experiment_semantics_version":2}}', b'{',
+])
+def test_embedded_index_checked_before_writing(tmp_path, writer, existing):
+    from factor_synthesis.orchestration import rolling_runner as runner
+
+    bundle = tmp_path / "lgb_model_bundle_m.json"
+    bundle.write_bytes(existing)
+    synth = SimpleNamespace(config={}, logger=logging.getLogger(__name__))
+    plan = SimpleNamespace(synthesis_name="m", model_output_dir=tmp_path, factor_group="f")
+    model = tmp_path / "model.txt"
+    model.write_text("tree")
+    state = runner.RollingFitState(model_infos=[{"model_path": str(model), "feature_names": ["a"]}])
+    with pytest.raises(FileExistsError, match=bundle.name):
+        getattr(runner, writer)(synth, plan, state)
+    assert bundle.read_bytes() == existing and not (tmp_path / "model_index_m.json").exists()
+
+
+@pytest.mark.parametrize("existing", [None, b'{"schema_version":"1.0"}', b'{"experiment_semantics_version":2}', b'{'])
+def test_return_collision_preserves_csv(tmp_path, existing):
     from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import (
         extract_results, write_return_series_artifact_body,
     )
 
     runner = SimpleNamespace(return_series_output_dir=tmp_path, return_series_trial_id="old/trial",
+                             frequency="1d", slot=None, top_pct=None, top_k=3, return_series_metadata={},
+                             _slot_provider=SimpleNamespace(market_db_identity={}),
                              logger=logging.getLogger(__name__), _vbt_freq_and_year_freq=lambda _: ("1d", "252d"))
     runner._write_return_series_artifact = lambda portfolio: write_return_series_artifact_body(runner, portfolio)
     returns = pd.Series([-.1], index=pd.date_range("2025-01-01", periods=1))
@@ -776,9 +830,115 @@ def test_return_collision_preserves_csv(tmp_path):
                                 annualized_return=lambda year_freq: .9 ** 252 - 1)
     metadata = tmp_path / "old_trial.metadata.json"
     csv = tmp_path / "old_trial.csv"
-    metadata.write_bytes(b'{"schema_version":"1.0"}\n')
+    if existing is not None:
+        metadata.write_bytes(existing)
     csv.write_bytes(b"original\n")
     with pytest.raises(FileExistsError, match=metadata.name):
         extract_results(runner, portfolio)
-    assert metadata.read_bytes() == b'{"schema_version":"1.0"}\n'
+    assert (metadata.read_bytes() if metadata.exists() else None) == existing
     assert csv.read_bytes() == b"original\n"
+
+
+@pytest.mark.parametrize("embedded,version,fields", [
+    (False, 2, ("model_file", "model_path")),
+    (False, None, ("model_path",)),
+    (True, 2, ("model_file",)),
+])
+def test_lightgbm_preflight_protects_other_legacy_index(tmp_path, monkeypatch, embedded, version, fields):
+    import json
+    from factor_synthesis.orchestration import rolling_runner as runner
+
+    day = "2025-01-02"
+    model = tmp_path / f"lgb_model_{day}.txt"
+    model.write_bytes(b"legacy model")
+    references = {"model_file": model.name, "model_path": str(model)}
+    index = {"models": [{key: references[key] for key in fields}]}
+    if version is not None:
+        index["experiment_semantics_version"] = version
+    path = tmp_path / ("lgb_model_bundle_old.json" if embedded else "model_index_old.json")
+    path.write_text(json.dumps({"index": index} if embedded else index))
+    # An additional current index cannot release another experiment's reference.
+    current = tmp_path / "model_index_new.json"
+    current.write_text(json.dumps({"experiment_semantics_version": 3, "models": [references]}))
+    plan = SimpleNamespace(synthesis_name="new", method="lightgbm", diagnostics_output_dir=None,
+                           model_output_dir=tmp_path, windows=[SimpleNamespace(train_end_str=day)])
+    monkeypatch.setattr(runner, "prepare_rolling_execution", lambda *args: plan)
+    monkeypatch.setattr(runner, "dispatch_rolling_windows",
+                        lambda *args: pytest.fail("legacy collision reached fit"))
+    with pytest.raises(FileExistsError, match=path.name):
+        runner.run_rolling_window_synthesis(SimpleNamespace(), "new", {})
+    assert model.read_bytes() == b"legacy model"
+    plan.windows[0].train_end_str = "2025-01-03"
+    runner._check_lightgbm_model_writes(plan)
+    plan.windows[0].train_end_str = day
+    path.unlink()
+    runner._check_lightgbm_model_writes(plan)
+
+
+@pytest.mark.parametrize("existing", [None, b'{}', b'{"experiment_semantics_version":2}', b'{'])
+def test_lasso_collision_leaves_replay_cache(tmp_path, existing):
+    from factor_synthesis.orchestration import rolling_runner as runner
+
+    cache = tmp_path / "composite_cache_m.parquet"
+    cache.write_bytes(b"legacy cache")
+    if existing is not None:
+        (tmp_path / "lasso_model_selection_m.json").write_bytes(existing)
+    (tmp_path / "lasso_model_bundle_m.json").write_bytes(b"legacy bundle")
+    (tmp_path / "lasso_weights_m.csv").write_bytes(b"legacy weights")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    synth = SimpleNamespace(logger=logging.getLogger(__name__), config={"output_settings": {
+        "weights_output_dir": str(tmp_path), "composite_factor_prefix": "x"}},
+        _save_composite_cache=lambda *args: cache.write_bytes(b"new cache"))
+    plan = SimpleNamespace(diagnostics_output_dir=tmp_path, method="lasso", synthesis_name="m",
+                           training_factor_names=["a"])
+    state = runner.RollingFitState(all_composite_factors=[pd.Series([1.0])],
+                                   lasso_weight_rows=[pd.Series({"a": 1.0})])
+    with pytest.raises(FileExistsError, match="lasso_model_selection_m"):
+        runner.aggregate_rolling_results(synth, plan, state)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("existing", [None, b'{}', b'{"experiment_semantics_version":2}', b'{'])
+def test_cross_directory_reuse_preserves_legacy_selection(tmp_path, existing):
+    from factor_synthesis.orchestration.bundle_emitter import collect_lasso_model_artifacts
+    from factor_synthesis.orchestration.synthesizer import FactorSynthesizer
+
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    bundle = "lasso_model_bundle_m.json"
+    selection = "lasso_model_selection_m.json"
+    (src / bundle).write_text('{"run":3,"index":{"models":[]}}')
+    (src / selection).write_text('{"experiment_semantics_version":3}')
+    (src / "lasso_weights_m.csv").write_bytes(b"new weights")
+    (src / "composite_cache_m.parquet").write_bytes(b"cache")
+    (dst / bundle).write_text('{"run":2,"index":{"models":[]}}')
+    (dst / "lasso_weights_m.csv").write_bytes(b"legacy weights")
+    if existing is not None:
+        (dst / selection).write_bytes(existing)
+    before = {p.name: p.read_bytes() for p in dst.iterdir()}
+    with pytest.raises(FileExistsError, match=selection):
+        collect_lasso_model_artifacts("m", source_dir=src, dest_dir=dst)
+    synth = object.__new__(FactorSynthesizer)
+    synth.logger = logging.getLogger(__name__)
+    synth.config = {"synthesis_reuse": {"enabled": True, "source_dir": str(src)},
+                    "output_settings": {"weights_output_dir": str(dst)}}
+    with pytest.raises(FileExistsError, match=selection):
+        synth._maybe_reuse_synthesis("m", {}, "lasso")
+    assert {p.name: p.read_bytes() for p in dst.iterdir()} == before
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_lasso_reuse_reads_legacy_in_place_and_copies_current(tmp_path, version):
+    from factor_synthesis.orchestration.bundle_emitter import collect_lasso_model_artifacts
+
+    (tmp_path / "lasso_model_bundle_m.json").write_text('{"index":{"models":[{"train_end":"2025-01-02"}]}}')
+    (tmp_path / "lasso_model_selection_m.json").write_text(
+        '{}' if version == 1 else f'{{"experiment_semantics_version":{version}}}'
+    )
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    dest = tmp_path / "copy" if version == 3 else tmp_path
+    files, models = collect_lasso_model_artifacts("m", source_dir=tmp_path, dest_dir=dest)
+    assert models == [{"train_end": "2025-01-02"}]
+    assert {role for role, _ in files} == {"model_bundle", "model_selection"}
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == before

@@ -21,9 +21,9 @@ Strict isolation remains enforced across all supervised and PCA synthesis pipeli
 
 When end-to-end factor computation and teaching price labels are needed, `examples/local_factor_workflow.py` also produces forward returns via an explicit `TUTORIAL_SYNTHETIC` calendar and real label computation paths. Teaching demos prove only that the interfaces run, and should not be taken as strict CV acceptance across models. When integrating training methods yourself, pass a real producer's exit mapping or a sourced full trading calendar and valid horizons. Historical outputs are preserved and never rewritten.
 
-## Experiment semantics version 2
+## Experiment semantics version 3
 
-New rolling experiments write `experiment_semantics_version: 2` in `algorithm_model_evidence.json` (also per synthesis), `lasso_model_selection_*.json`, the LightGBM `model_index_*.json` and the embedded LightGBM index. Return exports record the same field in `*.metadata.json`. Read a missing field as historical semantics with `metadata.get("experiment_semantics_version", 1)`. Existing artifacts need no migration. File format versions and the `strict_label_exit_v2` label isolation contract stay unchanged. Compare runs within a semantics version or retrain before comparing versions.
+New rolling experiments write `experiment_semantics_version: 3` in `algorithm_model_evidence.json` (also per synthesis), `lasso_model_selection_*.json`, the LightGBM `model_index_*.json` and the embedded LightGBM index. Return exports record the same field in `*.metadata.json`. Read a missing field as historical semantics with `metadata.get("experiment_semantics_version", 1)`. Versions 1 and 2 remain readable without migration. File format versions and the `strict_label_exit_v2` label isolation contract stay unchanged. Compare runs within a semantics version or retrain before comparing versions.
 
 | Affected experiments | What can change on rerun |
 | --- | --- |
@@ -32,7 +32,9 @@ New rolling experiments write `experiment_semantics_version: 2` in `algorithm_mo
 | Supervised and size-conditional models | Missingness, feature selection, target clipping and weighting use eligible training keys. Return metrics and IC-based weights use aligned raw returns even when labels are clipped or ranked. Positive half-life takes precedence over decay. IC and target losses keep their target definitions. CV R² now gives 1 for a perfect nonconstant prediction even at scale `1e-10`, and 0 for constant truth. The `score_weighted` excess threshold stays at `1e-8`. |
 | Equity and futures backtests | Daily, weekly and monthly intraday schedules use the first executable bar of the designated calendar session. Annual returns compound by session year, including overnight sessions. Drawdown includes the first loss relative to initial equity. |
 
-If an evidence, selection, index or return metadata file already exists, writers require semantics version 2 before replacing it or its companion CSV or bundle. Use a fresh output directory or trial name for historical runs.
+Lasso outer folds record `annual_return_status` as `ok`, `bankrupt`, `empty` or `overflow`. Annual return is null unless the status is `ok`. Any nonpositive NAV makes a fold bankrupt even if it recovers. The worst fold is the bankrupt fold with the deepest drawdown, breaking ties by earliest fold number. Otherwise the lowest finite annual return wins.
+
+Writers require integer semantics version 3 on existing evidence (including each synthesis), selection, standalone and embedded LightGBM indexes, and return metadata before replacing them or their companion files. Use a fresh output directory or trial name for historical runs.
 
 ### Training options
 

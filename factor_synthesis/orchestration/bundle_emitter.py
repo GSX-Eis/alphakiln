@@ -238,6 +238,13 @@ def collect_lasso_model_artifacts(
     if source_dir is not None:
         if not src_bundle.is_file():
             raise FileNotFoundError(f"LASSO model bundle not found: {src_bundle}")
+        if src_root != dest_root:
+            from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import check_experiment_output
+
+            check_experiment_output(
+                dest_root / f"lasso_model_selection_{synthesis_name}.json",
+                companions=(dest_bundle, dest_root / f"lasso_weights_{synthesis_name}.csv"),
+            )
         dest_root.mkdir(parents=True, exist_ok=True)
         if src_bundle.resolve() != dest_bundle.resolve():
             shutil.copy2(src_bundle, dest_bundle)
