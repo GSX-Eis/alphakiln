@@ -302,9 +302,9 @@ class QlibLGBWrapper:
         if children is None:
             children = [base["min_child_samples"]]
         if not isinstance(children, (list, tuple)) or not children or any(
-            isinstance(n, bool) or not isinstance(n, Integral) or n <= 0 for n in children
+            isinstance(n, bool) or not isinstance(n, Integral) or n < 0 for n in children
         ):
-            raise ValueError("lgb_min_child_samples_grid requires positive integers")
+            raise ValueError("lgb_min_child_samples_grid requires nonnegative integers")
 
         # Put child sizes first so budgeted strides still cover distinct sizes.
         param_grid = [
@@ -573,9 +573,10 @@ class QlibLGBWrapper:
             model_info["param_search_info"] = search_info
             return model_info
 
+        linear = self.config.get("linear_tree")
         if (QLIB_LGB_AVAILABLE and not self.custom_objective_name
                 and self.config.get("objective", "regression") == "regression"
-                and self.config.get("linear_tree") is None
+                and (linear is None or linear is False)
                 and self.config.get("monotone_constraints") is None
                 and _ensure_qlib_initialized()):
             keyed_weight = (None if sample_weight is None else
