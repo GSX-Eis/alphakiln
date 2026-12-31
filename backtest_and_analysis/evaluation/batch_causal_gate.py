@@ -85,6 +85,17 @@ def _root_ndarray_backing(arr: np.ndarray) -> tuple[np.ndarray, Any, int]:
     raise ValueError("Unknown probe buffer owner")
 
 
+def _retained_object_bytes(value: Any, seen_ids: set[int]) -> int:
+    """Charge immutable container members once, including shared index labels."""
+    if value is None or id(value) in seen_ids:
+        return 0
+    seen_ids.add(id(value))
+    size = sys.getsizeof(value)
+    if isinstance(value, (tuple, frozenset)):
+        size += sum(_retained_object_bytes(item, seen_ids) for item in value)
+    return size
+
+
 def _column_backing_bytes(data: Any, has_mut: bool, seen_ids: set[int]) -> int:
     if isinstance(data, np.ndarray):
         root_arr, root_obj, root_nbytes = _root_ndarray_backing(data)
@@ -92,7 +103,10 @@ def _column_backing_bytes(data: Any, has_mut: bool, seen_ids: set[int]) -> int:
         seen_ids.add(bid)
         total = root_nbytes
         if root_arr.dtype == object:
-            total += sum(_estimate_meta_bytes(x) for x in root_arr.flat) if has_mut else sum(sys.getsizeof(v) for v in {id(v): v for v in root_arr.flat if v is not None}.values())
+            if has_mut:
+                total += sum(_estimate_meta_bytes(x) for x in root_arr.flat)
+            else:
+                total += sum(_retained_object_bytes(x, seen_ids) for x in root_arr.flat)
         return total
     if isinstance(data, pd.Categorical):
         return _column_backing_bytes(data._codes, False, seen_ids) + _index_backing_bytes(data.categories, {}, seen_ids)

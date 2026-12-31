@@ -4960,3 +4960,74 @@ def test_arrow_slice_and_column_levels():
                 assert memoryview(buf).readonly
         view.columns.levels[0].array._ndarray.shape = (1, 1)
         pd.testing.assert_frame_equal(ctx.get_or_build_probe_frame("slice", lambda: None), src)
+
+
+@pytest.mark.parametrize("path", ["bar", "baseline", "probe"])
+def test_arrow_dictionary_snapshot(path):
+    from types import SimpleNamespace as NS
+    import pyarrow as pa
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    raw = np.array([10, 20], dtype="int64")
+    encoded = pa.DictionaryArray.from_arrays(pa.array([0, 1]), pa.array(raw))
+    frame = pd.DataFrame({"x": pd.array(encoded, dtype=pd.ArrowDtype(encoded.type))})
+    with BatchSharedCausalGateContext() as ctx:
+        if path == "bar":
+            factor = NS(slot=NS(slot_id="test", bar_feed=NS(), calendar=NS(calendar_hash="v1")),
+                        session_view="RTH", source_revision="v1", _frequency_route=NS(frequency=NS(canonical="5min")),
+                        start_date="2026-01-05", end_date="2026-01-06", all_stocks=["A"])
+            ctx.read_or_load(factor, loader=lambda *a, **kw: (frame, frame, {}))
+
+            def checkout():
+                return ctx.checkout_bar(ctx.last_bar_cache_key)[0]
+        elif path == "baseline":
+            ctx.get_or_build_baseline("b", lambda: (None, frame))
+
+            def checkout():
+                return ctx.checkout_baseline("b")[1]
+        else:
+            def checkout():
+                return ctx.get_or_build_probe_frame("p", lambda: frame)
+
+        first = checkout()
+        raw[0] = 99
+        assert frame.x.tolist() == [99, 20]
+        assert first.x.tolist() == [10, 20]
+        values = first.x.array._pa_array.chunk(0).dictionary.buffers()[1]
+        if values.is_mutable:
+            np.frombuffer(values, dtype="int64")[0] = 90
+        assert checkout().x.tolist() == [10, 20]
+        if path == "probe":
+            assert (ctx.probe_hits, ctx.probe_bypasses) == (1, 0)
+
+
+@pytest.mark.parametrize("kind", ["integer", "block"])
+def test_sparse_baseline_index_isolated(kind):
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    frame = pd.DataFrame({"x": pd.arrays.SparseArray([1., 0., 0.], fill_value=0., kind=kind)})
+    with BatchSharedCausalGateContext() as ctx:
+        ctx.get_or_build_baseline("b", lambda: (None, frame))
+        first = ctx.checkout_baseline("b")[1].x.array
+        assert first.kind == kind
+        positions = first.sp_index.indices if kind == "integer" else first.sp_index.blocs
+        if positions.flags.writeable:
+            positions[0] = 1
+        assert frame.x.tolist() == [1., 0., 0.]
+        assert ctx.checkout_baseline("b")[1].x.tolist() == [1., 0., 0.]
+
+
+@pytest.mark.parametrize("location", ["index", "categorical"])
+def test_probe_budget_counts_nested_index_payload(location):
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    label = ("z" * 8192,)
+    if location == "index":
+        frame = pd.DataFrame({"x": [1]}, index=pd.Index([label], tupleize_cols=False))
+    else:
+        frame = pd.DataFrame({"x": pd.Categorical([label])})
+    with BatchSharedCausalGateContext(max_probe_cache_bytes=1024) as ctx:
+        ctx.get_or_build_probe_frame("healthy", lambda: pd.DataFrame({"x": [1]}))
+        ctx.get_or_build_probe_frame("oversized", lambda: frame)
+        assert (ctx.probe_entries, ctx.probe_bypasses, ctx.probe_evictions) == (1, 1, 0)
+        assert ctx.get_or_build_probe_frame("healthy", lambda: None) is not None

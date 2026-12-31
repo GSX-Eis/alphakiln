@@ -118,7 +118,8 @@ def _snapshot_arrow(data: Any) -> Any:
 
     raw = data._pa_array
     if not (pa.types.is_string(raw.type) or pa.types.is_large_string(raw.type)):
-        return data.take(np.arange(len(data), dtype=np.intp))
+        # take() may retain dictionary buffers owned by the producer.
+        return type(data)(copy.deepcopy(raw))
     chunks = [
         pa.Array.from_buffers(
             chunk.type, len(chunk),
@@ -141,6 +142,11 @@ def _isolated_array(data: Any, *, snapshot: bool) -> Any:
         if isinstance(data, pd.arrays.ArrowStringArray) and not snapshot:
             return data.copy()
         return _snapshot_arrow(data)
+    elif isinstance(data, pd.arrays.SparseArray):
+        # SparseArray.copy() shares its mutable position index, including block offsets.
+        return pd.arrays.SparseArray(
+            copy.deepcopy(data.sp_values), sparse_index=copy.deepcopy(data.sp_index), dtype=data.dtype,
+        )
     elif isinstance(data, pd.arrays.StringArray):
         # StringArray.__init__ normalizes missing values in place, even with copy=False.
         values = data._ndarray.copy() if snapshot else data._ndarray.view()
