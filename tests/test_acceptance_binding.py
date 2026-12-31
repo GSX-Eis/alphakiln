@@ -1980,3 +1980,39 @@ def test_frozen_snapshot_requires_embedded_profile(tmp_path):
         assert binding.read_market_db_profile(conn)[1] == "sidecar"
         with pytest.raises(ValueError, match="market_db_profile"):
             binding.database_snapshot(conn, snapshot_mode=binding.SNAPSHOT_MODE_FROZEN_READONLY)
+
+
+def test_acceptance_binding_rejects_non_default_window_in_6key_mode(tmp_path, native_inputs, monkeypatch, capsys):
+    args = native_materialization(tmp_path, native_inputs, monkeypatch)
+    raw_report = native_gate(tmp_path, native_inputs, capsys, "--causal-gate-window-years", "0.5")
+    metrics = json.loads(raw_report)["metrics"]
+    del metrics["gate_parameters"]["causal_gate_window_years"]
+    assert metrics["causal_gate"]["gate_window_years"] == 0.5
+    with pytest.raises(ValueError, match="gate parameters|causal_gate_window_years"):
+        binding.build_acceptance_binding_record(**(args | {"causal_report_bytes": harness(metrics)}))
+
+
+@pytest.mark.parametrize("change", [
+    {"effective_gate_window_years": 2.0},
+    {"effective_gate_start_date": "2026-02-31"},
+    {"effective_gate_start_date": "2026-01-06"},
+    {"effective_gate_end_date": "2025-12-31"},
+    {"gate_window_expanded": True, "gate_window_expansion_reason": "unexpected"},
+])
+def test_full_binding_rejects_contradictory_effective_window(tmp_path, calendar, change):
+    args = setup_binding(tmp_path, calendar)
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    key = "causal_gate_window_years"
+    args["gate_parameters"][key] = metrics["gate_parameters"][key] = "full"
+    report = metrics["causal_gate"]
+    report.update(gate_window_years="full", effective_gate_window_years="full",
+                  effective_gate_start_date=metrics["start_date"],
+                  effective_gate_end_date=metrics["end_date"],
+                  gate_window_expanded=False, gate_window_expansion_reason=None)
+    metrics["causal_gates"] = [report]
+    args["causal_report_bytes"] = harness(metrics)
+    assert binding.build_acceptance_binding_record(**args)
+    report.update(change)
+    args["causal_report_bytes"] = harness(metrics)
+    with pytest.raises(ValueError):
+        binding.build_acceptance_binding_record(**args)

@@ -1374,7 +1374,14 @@ def test_p02_money_only_promotes_one_pass_and_preserves_fail_closed_ce5(monkeypa
     for cls_b in (_EmptyMoney, _UnperturbedPrice):
         fb = cls_b(None, "ce5b", str(dates[0].date()), str(dates[-1].date()), stock_pool=stocks, data_bindings={}, pit_enabled=True)
         gb = verify_factor_causality(fb, n_truncations=2, n_pit_samples=4, seed=42)
-        assert gb.ok and gb.price_scale_invariant is None
+        validate_causal_gate_evidence(gb.to_dict())
+        assert gb.price_scale_invariant is None and fb._causal_gate_price_scale_invariant is None
+        if cls_b is _EmptyMoney:
+            assert not gb.ok and gb.causal_passed is False and not gb.fast_path_allowed
+            assert gb.failure_reason == "insufficient_gate_evidence"
+            assert all(r["valid_finite_count"] == 0 for r in (*gb.effective_truncation_comparisons, *gb.effective_pit_comparisons))
+        else:
+            assert gb.ok
 
     with monkeypatch.context() as mp:
         mp.setattr(cg, "_build_i7_scale_rounds", lambda *dfs: ([], False))
