@@ -12,7 +12,7 @@ must match lasso_method.py to ensure comparable results.
 Shared pipeline (identical to LASSO):
     1. Embargo cutoff (_compute_embargo_cutoff)
     2. Train mask + filter _training_factor_names
-    3. Align target (common_index)
+    3. Freeze purged train and validation keys before fitting feature rules
     4. Missing rate filter (_filter_by_missing_rate)
     5. Phase 1: Distribution analysis
     6. Phase 2: Feature preprocessing (_apply_feature_preprocessing)
@@ -541,53 +541,54 @@ def run_lightgbm_synthesis(
 
     valid_returns = forward_returns.dropna()
     winsorize = config.get("target_winsorize", False)
-    outer_keys = train_factors.index.intersection(valid_returns.index)
-    keep_gaps = winsorize and len(valid_returns) < len(forward_returns)
-    if keep_gaps:
-        # A missing validation day with known exits must not shift the split.
-        # Keep unmapped NaN rows out, but always validate every active label.
-        gaps = train_factors.index.intersection(forward_returns.index[forward_returns.isna()])
-        exits = config.get("_label_exit_dates")
-        if len(gaps) and exits is not None:
-            try:
-                mapped = label_clock([pd.Timestamp(day) for day in exits.keys()])
-            except (AttributeError, TypeError, ValueError, OverflowError) as exc:
-                raise LabelIsolationError("invalid label exit mapping") from exc
-            gaps = gaps[label_clock(gaps.get_level_values("date")).isin(mapped)]
-        outer_keys = train_factors.index.intersection(outer_keys.append(gaps))
+    exits = config.get("_label_exit_dates")
+    if exits is None:
+        outer_keys = train_factors.index.intersection(forward_returns.index)
+    else:
+        # Scheduled labels may omit an entire day of missing returns. Keep
+        # planned dates for splitting and require exit evidence for active keys.
+        try:
+            mapped = label_clock([pd.Timestamp(day) for day in exits.keys()])
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            raise LabelIsolationError("invalid label exit mapping") from exc
+        planned = label_clock(train_factors.index.get_level_values("date")).isin(mapped)
+        outer_keys = train_factors.index[planned | train_factors.index.isin(valid_returns.index)]
     if len(outer_keys):
         outer_keys = _strict_label_exit_index(outer_keys, config, prediction_boundary)
-    common_index = outer_keys.intersection(valid_returns.index) if keep_gaps else outer_keys
-    inner_folds = None
-    if winsorize:
-        # Validate the split before feature filtering can skip the window.
-        train_keys, valid_keys = _resolve_inner_train_valid_indices(
-            pd.DataFrame(index=outer_keys), config, logger, fraction_key="lgb_validation_fraction"
-        )
-        if keep_gaps and (not common_index.isin(train_keys).any() or not common_index.isin(valid_keys).any()):
-            raise LabelIsolationError("empty LightGBM inner fold before feature filtering")
-        inner_folds = (train_keys, valid_keys)
-    # A missing validation label must not change the feature missing-rate denominator.
-    X_raw = train_factors.loc[outer_keys]
-    y = valid_returns.loc[common_index]
-
-    if len(X_raw) == 0 or len(y) == 0:
-        # [DEBUG] 详细诊断无有效数据的原因
-        logger.warning("训练期 %s 到 %s 无有效数据", train_start, train_end)
-        logger.warning(
-            f"[DEBUG] train_factors: {len(train_factors)} 行, "
-            f"forward_returns: {len(forward_returns)} 行, "
-            f"common_index: {len(common_index)} 行"
-        )
+    common_index = outer_keys.intersection(valid_returns.index)
+    blend_weights = config.get("blend_weights", {})
+    # Skip a provably undersized window before a split can fail. Preserve
+    # strict winsorization checks and the model-free blend fallback.
+    rolling = synthesizer.config["rolling_window"]
+    if not winsorize and (
+        common_index.empty or (not blend_weights and len(common_index) < rolling["min_train_samples"])
+    ):
+        logger.warning("Insufficient labeled samples in training window: %d", len(common_index))
         return pd.Series(dtype=float), {}
+
+    # A single-date blend can finish without fitting a model. The adapter
+    # still requires a strict split if this path reaches actual training.
+    X_raw = train_factors.loc[outer_keys]
+    if blend_weights and not winsorize and outer_keys.get_level_values("date").nunique() == 1:
+        train_keys, valid_keys = common_index, None
+    else:
+        # Freeze membership before any column selection or complete-case filtering.
+        train_keys, valid_keys = _resolve_inner_train_valid_indices(
+            X_raw, config, logger, fraction_key="lgb_validation_fraction"
+        )
+        train_keys = train_keys.intersection(common_index)
+        valid_keys = valid_keys.intersection(common_index)
+        if train_keys.empty or valid_keys.empty:
+            raise LabelIsolationError("empty LightGBM inner fold before feature filtering")
+    y = valid_returns.loc[common_index]
 
     # [ALIGNED WITH LASSO] 按训练窗口过滤高缺失率因子
     data_quality_cfg = config.get('data_quality', {})
     max_missing_rate = data_quality_cfg.get('max_factor_missing_rate', 0.05)
     min_surviving_ratio = float(data_quality_cfg.get('min_surviving_factor_ratio', 0.0))
     configured_factor_count = len(training_factor_names or X_raw.columns)
-    X_raw, removed_factors, training_window_audit = _filter_by_missing_rate(
-        X_raw,
+    fit_features, _, training_window_audit = _filter_by_missing_rate(
+        X_raw.loc[train_keys],
         max_missing_rate,
         logger,
         min_surviving_ratio=min_surviving_ratio,
@@ -595,11 +596,18 @@ def run_lightgbm_synthesis(
         configured_factor_names=training_factor_names,
         return_audit=True,
     )
-    if X_raw.empty:
+    if fit_features.empty:
         logger.warning("训练窗口 %s~%s: 过滤后无因子剩余", train_start, train_end)
         return pd.Series(dtype=float), {}
 
-    X_train_data = X_raw
+    # Preserve outer-window coverage for reporting only. Decisions use fold rates.
+    fit_rates = training_window_audit["missing_rate_by_factor"]
+    if fit_rates:
+        training_window_audit["inner_train_missing_rate_by_factor"] = fit_rates
+        coverage = X_raw.isna().mean()
+        coverage.index = coverage.index.map(str)
+        training_window_audit["missing_rate_by_factor"] = coverage.reindex(fit_rates, fill_value=1.).to_dict()
+    X_raw = X_raw.reindex(columns=fit_features.columns)
 
     # =========================================================================
     # Phase 1: 分布分析 + 预处理配置（在筛选之前！）
@@ -630,7 +638,7 @@ def run_lightgbm_synthesis(
         )
         
         # 分析因子分布
-        dist_report = analyzer.analyze(X_train_data)
+        dist_report = analyzer.analyze(fit_features)
         logger.info("[分布配置] distribution_config_version=sampling_controls_v2")
         
         # 获取 Config 中的显式覆盖配置
@@ -672,10 +680,10 @@ def run_lightgbm_synthesis(
     # [ALIGNED WITH LASSO] Always preprocess if config exists (no standardize guard)
     # =========================================================================
     if isinstance(final_preprocess_cfg, dict) and final_preprocess_cfg:
-        X_preprocessed = preprocess_synthesis_features(synthesizer, X_train_data, final_preprocess_cfg, history=raw_factor_df)
-        logger.info(f"[预处理] 已对 {len(X_train_data.columns)} 个因子执行预处理（筛选前）")
+        X_preprocessed = preprocess_synthesis_features(synthesizer, X_raw, final_preprocess_cfg, history=raw_factor_df)
+        logger.info(f"[预处理] 已对 {len(X_raw.columns)} 个因子执行预处理（筛选前）")
     else:
-        X_preprocessed = X_train_data.copy()
+        X_preprocessed = X_raw.copy()
 
     # Only supervised steps require a non-null label for every row.
     if len(outer_keys) != len(common_index):
@@ -693,6 +701,7 @@ def run_lightgbm_synthesis(
     pre_sel_cfg = config.get('pre_selection', {})
     hierarchical_cfg = config.get('hierarchical_clustering', {})
     
+    selector = None
     if barra_cfg.get('enabled', False):
         # Barra 分组预筛选 - 忽略传统 pre_selection 和 factor_groups
         from factor_synthesis.preselection.barra_grouped_strategy import BarraGroupedPreSelector
@@ -709,38 +718,26 @@ def run_lightgbm_synthesis(
             cross_group_config=cross_group_cfg,
             logger=logger
         )
-        # [CHANGED] 传入预处理后的因子 X_preprocessed
-        selected_features = selector.select(X_preprocessed, y)
-        
-        # 记录分组报告 (debug级别)
-        group_report = selector.get_group_report()
-        if not group_report.empty:
-            logger.debug(f"[Barra预筛选] 分组筛选报告:\n{group_report.to_string()}")
-        
-    elif hierarchical_cfg.get('enabled', False):
-        # 层次聚类预筛选 - 激进降维到15-20个因子
-        logger.info("[层次聚类] 启用层次聚类预筛选（接收预处理后数据）")
+    elif hierarchical_cfg.get("enabled") or pre_sel_cfg.get("enabled"):
         from factor_synthesis.preselection import get_preselection_strategy
-        
-        strategy = get_preselection_strategy('hierarchical_clustering', hierarchical_cfg, logger)
-        selected_features = strategy.select(X_preprocessed, y)
-        
-        logger.info(f"[层次聚类] 筛选完成，保留 {len(selected_features)} 个代表因子")
-        
-    elif pre_sel_cfg.get('enabled', False):
-        # 传统预筛选 (IC/IR/dCor)
-        from factor_synthesis.preselection import get_preselection_strategy
-        strategy_name = pre_sel_cfg.get('strategy', 'ic_ir')
-        strategy = get_preselection_strategy(strategy_name, pre_sel_cfg, logger)
-        # [CHANGED] 传入预处理后的因子 X_preprocessed
-        selected_features = strategy.select(X_preprocessed, y)
-    else:
+
+        if hierarchical_cfg.get("enabled"):
+            selector = get_preselection_strategy("hierarchical_clustering", hierarchical_cfg, logger)
+        else:
+            selector = get_preselection_strategy(pre_sel_cfg.get("strategy", "ic_ir"), pre_sel_cfg, logger)
+
+    if selector is None:
         selected_features = list(X_preprocessed.columns)
-    
+    else:
+        selected_features = selector.select(X_preprocessed.loc[train_keys], y.loc[train_keys])
+        if barra_cfg.get("enabled"):
+            group_report = selector.get_group_report()
+            if not group_report.empty:
+                logger.debug("[Barra] Group selection report\n%s", group_report)
+
     # [FIX] 当无特征被选中时，检查是否可以使用 blend_weights 进行纯混合
     static_blend_ratio = float(config.get("blend_with_original_ratio", 0.0))
-    blend_weights = config.get("blend_weights", {})
-    
+
     # [ALIGNED WITH LASSO] 当无特征被选中时，使用 blend_weights 进行纯混合
     if not selected_features:
         if static_blend_ratio > 0 and blend_weights:
@@ -800,8 +797,7 @@ def run_lightgbm_synthesis(
     is_ranking = objective in RANKING_OBJECTIVES
 
     complete_features = X.notna().all(axis=1)
-    if inner_folds is not None:
-        train_keys, valid_keys = inner_folds
+    if winsorize:
         # Fit only on rows that survive feature cleaning. Apply the frozen
         # bounds before the existing full cross-section target transforms.
         usable = X.index[complete_features]
@@ -809,7 +805,6 @@ def run_lightgbm_synthesis(
         valid_keys = valid_keys.intersection(usable)
         if train_keys.empty or valid_keys.empty:
             raise LabelIsolationError("empty LightGBM inner fold before target winsorization")
-        inner_folds = (train_keys, valid_keys)
         lower = float(config.get("target_winsorize_lower", 0.01))
         upper = float(config.get("target_winsorize_upper", 0.99))
         bounds = y.loc[train_keys].quantile([lower, upper])
@@ -859,10 +854,6 @@ def run_lightgbm_synthesis(
             dropped, dropped / initial_len * 100
         )
 
-    if len(X) < synthesizer.config["rolling_window"]["min_train_samples"]:
-        logger.warning("训练样本不足: %d", len(X))
-        return pd.Series(dtype=float), {}
-
     # [INTENTIONAL DIFF vs LASSO] _prepare_lgb_data: sorts data by date and
     # transforms labels for ranking objectives. LASSO skips this step.
     X_final, y_final, groups = _prepare_lgb_data(X, y, config)
@@ -873,31 +864,20 @@ def run_lightgbm_synthesis(
             dropped_ranking_rows,
             len(X_final),
         )
-        min_train_samples = synthesizer.config["rolling_window"]["min_train_samples"]
-        if len(X_final) < min_train_samples:
-            logger.warning(
-                "[RankingLabelClean] Insufficient samples after cleaning non-finite ranking labels: %d < %d",
-                len(X_final),
-                min_train_samples,
-            )
+    # Count only rows that can reach the estimator after feature and label cleaning.
+    usable = X_final.index[np.isfinite(y_final.to_numpy(dtype=float, na_value=np.nan))]
+    train_keys = usable[usable.isin(train_keys)]
+    if train_keys.empty or len(train_keys) < rolling["min_train_samples"]:
+        logger.warning("Insufficient inner training samples after cleaning: %d", len(train_keys))
+        return pd.Series(dtype=float), {}
+
+    inner_folds = None
+    if valid_keys is not None:
+        valid_keys = usable[usable.isin(valid_keys)]
+        if valid_keys.empty:
+            logger.warning("Empty original LightGBM validation fold after cleaning, skipping training")
             return pd.Series(dtype=float), {}
-        # Lock purged inner fold membership on pre-clean X so emptying an original
-        # fold never silently shifts the validation boundary onto earlier training dates.
-        orig_train_keys, orig_valid_keys = inner_folds or _resolve_inner_train_valid_indices(
-            X, config, logger, fraction_key="lgb_validation_fraction"
-        )
-        clean_train_keys = X_final.index[X_final.index.isin(orig_train_keys)]
-        clean_valid_keys = X_final.index[X_final.index.isin(orig_valid_keys)]
-        if clean_train_keys.empty or clean_valid_keys.empty:
-            logger.warning(
-                "[RankingLabelClean] Empty original inner fold after cleaning "
-                "(train_rows=%d, valid_rows=%d, dropped=%d); skipping training",
-                len(clean_train_keys),
-                len(clean_valid_keys),
-                dropped_ranking_rows,
-            )
-            return pd.Series(dtype=float), {}
-        inner_folds = (clean_train_keys, clean_valid_keys)
+        inner_folds = (train_keys, valid_keys)
     # Scoring and blending require returns from before clipping and ranking.
     scoring_returns = valid_returns.reindex(y_final.index)
 

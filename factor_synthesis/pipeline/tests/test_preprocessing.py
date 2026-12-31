@@ -1157,5 +1157,217 @@ def test_nere3288_quantile_weight_sum_bounds_schema_and_runtime(top_pct, bottom_
         assert w_full is not None and np.all(np.isfinite(w_full))
 
 
+@pytest.fixture
+def lgb_fold():
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+
+    days, panel, labels, cal, *_ = _make_nere2129_panel_and_labels(16, factors=["price", "volume"])
+    x = np.tile(np.arange(12), len(days))
+    panel["price"] = 100.0 + x
+    panel["volume"] = 1000.0 + (x * 5) % 12
+    labels[:] = (x - 5.5) / 100
+    # Twelve outer dates, validation starts at day 9. Days 2 and 8 both exit at 9.
+    labels.attrs["label_exit_dates"][str(days[2].date())] = str(days[9].date())
+    synth = SimpleNamespace(
+        config={"rolling_window": {"predict_window_days": 10, "min_train_samples": 20}},
+        logger=logging.getLogger(__name__), trading_calendar=cal,
+        _apply_feature_preprocessing=apply_feature_preprocessing,
+    )
+    cfg = dict(
+        objective="regression_l1", lgb_validation_fraction=.25, target_cs_demean=False,
+        lgb_n_estimators=6, lgb_min_child_samples=2, lgb_n_jobs=1,
+        lgb_enable_param_search=False, lgb_early_stopping_rounds=0,
+        distribution_prefilter={"enabled": True, "skew_event_threshold": .5},
+    )
+    return synth, days, panel, labels, cfg
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_lgb_fold_validation_invariance(lgb_fold, seed, monkeypatch):
+    from factor_synthesis.pipeline import lightgbm_method as lgb
+
+    synth, days, panel, labels, cfg = lgb_fold
+    cfg.update(target_winsorize=bool(seed % 2), target_winsorize_lower=.2, target_winsorize_upper=.8)
+    fitted = []
+    fit = lgb.QlibLGBWrapper.fit
+
+    def record(model, dataset, **kwargs):
+        fitted.append(dataset.prepare("train", col_set=["feature", "label"]).copy())
+        return fit(model, dataset, **kwargs)
+
+    monkeypatch.setattr(lgb.QlibLGBWrapper, "fit", record)
+    args = str(days[0].date()), str(days[12].date()), cfg
+    baseline, reference = lgb.run_lightgbm_synthesis(synth, panel, labels.loc[:days[11]], *args)
+    assert len(baseline) == 36 and baseline.nunique() > 1
+    assert reference["feature_names"] == ["price", "volume"]
+    rng = np.random.default_rng(seed)
+    # Absent for one validation day, then re-enter with an extreme cross-section.
+    panel.loc[days[9], "price"] = np.nan
+    panel.loc[days[10], "price"] = rng.permutation(12).astype(float)
+    panel.loc[days[9:12], "volume"] = np.tile([1e8] + [1.] * 11, 3)
+    labels.loc[days[9:12]] = rng.normal(size=36) * 1e6
+    if seed % 4 >= 2:
+        labels.loc[days[10]] = np.nan
+    scores, info = lgb.run_lightgbm_synthesis(synth, panel, labels, *args)
+    assert info["feature_names"] == reference["feature_names"]
+    assert info["preprocess_config"] == reference["preprocess_config"]
+    assert info["preprocess_config"]["volume"] == "rank_zscore"
+    pd.testing.assert_frame_equal(fitted[1], fitted[0], check_exact=True)
+    train = labels.loc[days[[0, 1, 3, 4, 5, 6, 7]]]
+    expected = train.clip(*np.quantile(train, [.2, .8])) if seed % 2 else train
+    np.testing.assert_array_equal(fitted[1]["label"]["LABEL0"], expected)
+    pd.testing.assert_series_equal(scores, baseline, check_exact=True)
+
+
+@pytest.mark.parametrize("method", ["pre_selection", "barra_preselection", "hierarchical_clustering"])
+def test_lgb_fold_exit_and_scale(lgb_fold, method, tmp_path, monkeypatch):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+    from factor_synthesis.preselection.barra_grouped_strategy import BarraGroupedPreSelector
+    from factor_synthesis.preselection.hierarchical_clustering_strategy import HierarchicalClusteringStrategy
+    from factor_synthesis.preselection.ic_ir_strategy import ICIRPreSelectionStrategy
+
+    synth, days, panel, labels, cfg = lgb_fold
+    if method == "barra_preselection":
+        import json
+
+        path = tmp_path / "groups.json"
+        strategy = dict(method="ic_ir", min_abs_ic=.9, top_n_per_group=1)
+        path.write_text(json.dumps({
+            "groups": {"g": {"factors": ["price", "volume"], "strategy": strategy}},
+            "cross_group_settings": {"min_total_factors": 1},
+        }), encoding="utf-8")
+        cfg[method] = dict(enabled=True, config_path=str(path))
+        selector = BarraGroupedPreSelector
+    elif method == "hierarchical_clustering":
+        # Require real clustering instead of the small-universe fallback.
+        for offset in range(1, 9):
+            panel[f"shift{offset}"] = np.roll(panel["price"], offset)
+        cfg[method] = dict(enabled=True, selection_metric="ic", n_clusters=1, strict_no_fallback=True,
+                           min_metric_threshold=0., parallel={"enabled": False})
+        selector = HierarchicalClusteringStrategy
+    else:
+        cfg[method] = dict(enabled=True, strategy="ic_ir", metrics={"min_abs_ic": .9})
+        selector = ICIRPreSelectionStrategy
+
+    labels.loc[days[[2, 8]]] *= -1
+    train = labels.loc[days[[0, 1, 3, 4, 5, 6, 7]]]
+    select = selector.select
+    observed = []
+
+    def verify(self, X, y):
+        pd.testing.assert_index_equal(X.index, train.index)
+        pd.testing.assert_series_equal(y, train, check_exact=True)
+        observed.append(X)
+        return select(self, X, y)
+
+    monkeypatch.setattr(selector, "select", verify)
+    args = str(days[0].date()), str(days[12].date()), cfg
+    baseline, info = run_lightgbm_synthesis(synth, panel, labels, *args)
+    assert info["feature_names"] == ["price"] and baseline.nunique() > 1
+    panel["price"] *= 8
+    panel["volume"] /= 8
+    labels.loc[days[9:12]] *= -1e6
+    scores, info = run_lightgbm_synthesis(synth, panel, labels, *args)
+    assert info["feature_names"] == ["price"]
+    pd.testing.assert_frame_equal(observed[0], observed[1], check_exact=True)
+    pd.testing.assert_series_equal(scores, baseline, check_exact=True)
+
+
+def test_lgb_fold_missing_threshold(lgb_fold):
+    from factor_synthesis.pipeline.lasso_method import InsufficientSurvivingFactorsError
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    synth, days, panel, labels, cfg = lgb_fold
+    panel.iloc[:5, 1] = np.nan  # 5/84 exceeds 5%, but 5/144 would pass.
+    panel.loc[days[[2, 8]], "price"] = np.nan
+    args = synth, panel, labels, str(days[0].date()), str(days[12].date()), cfg
+    scores, info = run_lightgbm_synthesis(*args)
+    assert scores.nunique() > 1 and info["feature_names"] == ["price"]
+    audit = info["training_window_audit"]
+    assert audit["inner_train_missing_rate_by_factor"] == {"price": 0., "volume": 5 / 84}
+    assert audit["missing_rate_by_factor"] == {"price": 24 / 144, "volume": 5 / 144}
+    assert audit["removed_factors"] == ["volume"]
+    cfg["data_quality"] = {"min_surviving_factor_ratio": 1.}
+    with pytest.raises(InsufficientSurvivingFactorsError) as exc:
+        run_lightgbm_synthesis(*args)
+    assert exc.value.audit["removed_factors"] == ["volume"]
+
+
+def test_lgb_fold_single_day_blend_cannot_train(lgb_fold):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+    from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+
+    synth, days, panel, labels, cfg = lgb_fold
+    synth.config["rolling_window"]["min_train_samples"] = 4
+    cfg.update(blend_weights={"price": 1.}, blend_with_original_ratio=.5)
+    with pytest.raises(LabelIsolationError, match="insufficient dates"):
+        run_lightgbm_synthesis(synth, panel, labels.loc[:days[0]], str(days[0].date()), str(days[1].date()), cfg)
+
+
+@pytest.mark.parametrize("winsorize", [False, True])
+@pytest.mark.parametrize("missing_day", [9, 11])
+def test_lgb_fold_omitted_validation_date(lgb_fold, missing_day, winsorize):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    synth, days, panel, labels, cfg = lgb_fold
+    cfg["target_winsorize"] = winsorize
+    panel.loc[days[7], "price"] = np.nan
+    nan_labels = labels.copy()
+    nan_labels.loc[days[missing_day]] = np.nan
+    omitted = nan_labels.dropna()
+    args = str(days[0].date()), str(days[12].date()), cfg
+    expected, reference = run_lightgbm_synthesis(synth, panel, nan_labels, *args)
+    actual, info = run_lightgbm_synthesis(synth, panel, omitted, *args)
+    assert len(actual) == 36 and actual.nunique() > 1
+    assert reference["training_window_audit"] == info["training_window_audit"]
+    assert reference["feature_names"] == info["feature_names"] == ["volume"]
+    pd.testing.assert_series_equal(actual, expected, check_exact=True)
+
+
+@pytest.mark.parametrize("minimum, expected", [(84, 36), (85, 0), (140, 0)])
+def test_lgb_min_samples_independent_of_validation(lgb_fold, minimum, expected):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    synth, days, panel, labels, cfg = lgb_fold
+    synth.config["rolling_window"]["min_train_samples"] = minimum
+    args = str(days[0].date()), str(days[12].date()), cfg
+    before, _ = run_lightgbm_synthesis(synth, panel, labels, *args)
+    panel.loc[days[9], "price"] = np.nan
+    after, _ = run_lightgbm_synthesis(synth, panel, labels, *args)
+    assert len(before) == expected
+    pd.testing.assert_series_equal(after, before, check_exact=True)
+
+
+@pytest.mark.parametrize("minimum", [13, 20])
+def test_lgb_skips_insufficient_samples_before_inner_split(lgb_fold, minimum):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    synth, days, panel, labels, cfg = lgb_fold
+    synth.config["rolling_window"]["min_train_samples"] = minimum
+    scores, info = run_lightgbm_synthesis(
+        synth, panel, labels.loc[:days[0]],
+        str(days[0].date()), str(days[1].date()), cfg,
+    )
+    assert scores.empty and info == {}
+
+
+@pytest.mark.parametrize("cleaning", ["feature", "ranking"])
+def test_lgb_min_samples_after_training_row_cleanup(lgb_fold, cleaning):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    synth, days, panel, labels, cfg = lgb_fold
+    synth.config["rolling_window"]["min_train_samples"] = 84
+    if cleaning == "feature":
+        panel.iloc[0, 0] = np.nan
+        cfg["distribution_prefilter"]["enabled"] = False
+    else:
+        cfg.update(objective="lambdarank", label_type="binning")
+        labels.loc[days[0]] = 0.
+    scores, info = run_lightgbm_synthesis(
+        synth, panel, labels, str(days[0].date()), str(days[12].date()), cfg,
+    )
+    assert scores.empty and info == {}
+
+
 if __name__ == '__main__':
     unittest.main()
