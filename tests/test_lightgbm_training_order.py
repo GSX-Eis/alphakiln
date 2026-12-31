@@ -883,3 +883,254 @@ def test_native_search_refits_with_prefix_invariance(search_panel, objective):
     assert a["lgb_params"]["min_child_samples"] == 2
     expected = first.predict(prefix)
     pd.testing.assert_series_equal(expected, second.predict(changed).reindex(expected.index), check_exact=True)
+
+
+@pytest.fixture
+def expanding_panel():
+    import logging
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from types import SimpleNamespace
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    # 32 outer dates, 25 before validation and 24 after purging. Skip a long weekend.
+    dates = pd.bdate_range("2025-03-03", periods=39).delete([4, 5])
+    keys = pd.MultiIndex.from_product([dates, list("ABCDEFGHIJ")], names=["date", "stock_code"])
+    signal = np.tile(np.arange(10.), len(dates))
+    features = pd.DataFrame({"alpha": signal, "late": signal % 2}, index=keys)
+    features.loc[dates[:2], "late"] = np.nan
+    returns = pd.Series(signal + np.repeat(np.arange(len(dates)), 10) / 10, index=keys)
+    returns = returns.iloc[:-10]
+    returns.attrs["label_exit_dates"] = dict(zip(dates, dates[1:]))
+    synth = SimpleNamespace(
+        config={"rolling_window": {"predict_window_days": 10, "min_train_samples": 10}},
+        logger=logging.getLogger("expanding_panel"),
+        _apply_feature_preprocessing=apply_feature_preprocessing,
+    )
+
+    def run(**options):
+        config = dict(
+            target_winsorize=True, target_winsorize_lower=.15, target_winsorize_upper=.85,
+            target_cs_demean=False, data_quality={"max_factor_missing_rate": .2},
+            sample_weight_half_life=7, lgb_enable_param_search=True,
+            lgb_search_strategy="adaptive_grid", lgb_search_n_candidates=2,
+            lgb_min_child_samples_grid=[500, 2], lgb_lr_grid=[.2, .3],
+            lgb_max_depth_grid=[3], lgb_num_leaves_grid=[7], lgb_n_estimators=5,
+            lgb_feature_fraction=1., lgb_bagging_freq=0, lgb_n_jobs=1,
+        )
+        return run_lightgbm_synthesis(
+            synth, features, returns, str(dates[0].date()), str(dates[32].date()), config | options,
+        )
+
+    return dates, features, returns, run
+
+
+@pytest.mark.parametrize("k", [2, 5])
+def test_expanding_search_purges_and_refits(expanding_panel, monkeypatch, k):
+    """I1/I2/I5: compare real fits to independently truncated panels and loss scores."""
+    dates, features, returns, run = expanding_panel
+    fits = []
+    fit = QlibLGBWrapper._fit_with_native
+
+    def record(self, x, y, xv, yv, w, **kwargs):
+        result = fit(self, x, y, xv, yv, w, **kwargs)
+        fits.append((x, y, xv, yv, w, self.model))
+        return result
+
+    monkeypatch.setattr(QlibLGBWrapper, "_fit_with_native", record)
+    predictions, info = run(lgb_search_cv_folds=k)
+    assert len(fits) == k * 2 + 1
+    search = info["param_search_info"]
+    assert search["n_candidates"] == search["n_evaluated"] == 2
+    assert search["metric"] == "mse" and search["n_folds"] == k
+    assert search["top3_results"][0]["params"] == info["lgb_params"]
+    assert info["lgb_params"]["min_child_samples"] == 2
+    losses = {500: [], 2: []}
+    width = 24 // (k + 1)
+    for x, y, xv, yv, weights, model in fits:
+        start = dates.get_loc(xv.index[0][0])
+        stop = 32 if start == 25 else start + width
+        train = features.loc[dates[:start - 1]]
+        train = train.loc[:, train.isna().mean() <= .2].dropna()
+        valid = features.loc[dates[start:stop], train.columns]
+        for actual, expected in ((x, train), (xv, valid)):
+            assert list(actual.index) == [(date, "SH" + code) for date, code in expected.index]
+        np.testing.assert_array_equal(x, train)
+        np.testing.assert_array_equal(xv, valid)
+        bounds = returns.loc[train.index].quantile([.15, .85])
+        np.testing.assert_allclose(y, returns.loc[train.index].clip(*bounds))
+        np.testing.assert_allclose(yv, returns.loc[valid.index].clip(*bounds))
+        age = (dates[start - 2] - train.index.get_level_values(0)).days.to_numpy()
+        oracle = 2. ** (-age / 7)
+        np.testing.assert_allclose(weights, oracle / oracle.mean())
+        if start != 25:
+            loss = np.mean((model.predict(xv.values) - yv.values) ** 2)
+            losses[model.min_child_samples].append((start, loss))
+    for row in search["top3_results"]:
+        scores = sorted(losses[row["params"]["min_child_samples"]])
+        assert [start for start, _ in scores] == list(range(width, 24, width))
+        np.testing.assert_allclose(row["fold_scores"], [-loss for _, loss in scores])
+        assert row["val_score"] == pytest.approx(-np.mean([loss for _, loss in scores]))
+        assert np.isfinite(row["final_score"])
+    assert fits[-1][2].index[0][0] == dates[25]
+    np.testing.assert_allclose(predictions, fits[-1][-1].predict(features.loc[predictions.index].values))
+
+    # Perturb future labels and missingness without changing the first training prefix.
+    first = fits[1]
+    fits.clear()
+    returns.loc[dates[width]:] *= -1000
+    features.loc[dates[width]:, "late"] = np.nan
+    run(lgb_search_cv_folds=k)
+    pd.testing.assert_frame_equal(fits[1][0], first[0])
+    pd.testing.assert_series_equal(fits[1][1], first[1])
+    np.testing.assert_array_equal(fits[1][4], first[4])
+    np.testing.assert_allclose(fits[1][-1].predict(first[0].values), first[-1].predict(first[0].values))
+
+
+@pytest.mark.parametrize("key,value", [
+    ("lgb_search_strategy", "random"), ("lgb_param_search_metric", "unknown"),
+    ("lgb_param_search_metric", None), ("lgb_backend", "qlib"),
+    ("lgb_search_n_candidates", 0), ("lgb_search_n_candidates", True),
+    ("lgb_search_cv_folds", 1), ("lgb_search_cv_folds", 2.5),
+    ("lgb_max_overfitting_gap", np.nan), ("lgb_lr_grid", [np.inf]),
+])
+def test_expanding_search_rejects_invalid_options(expanding_panel, key, value):
+    with pytest.raises(ValueError, match=key):
+        expanding_panel[-1](**{key: value})
+
+
+def test_expanding_search_requires_all_folds(expanding_panel):
+    from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+
+    with pytest.raises(LabelIsolationError, match="fold=1"):
+        expanding_panel[-1](lgb_search_cv_folds=12)
+
+
+@pytest.mark.parametrize("metric", ["mse", "rmse"])
+def test_expanding_search_standalone_loss(search_panel, metric):
+    dataset, config = search_panel
+    wrapper = QlibLGBWrapper(dict(config, lgb_param_search_metric=metric, lgb_search_cv_folds=2))
+    info = wrapper.fit(dataset)
+    best = info["param_search_info"]["top3_results"][0]
+    assert best["params"] == info["lgb_params"]
+    assert best["params"]["min_child_samples"] == 2
+    assert -1 < best["val_score"] < 0
+
+
+def test_expanding_search_rejects_nonfinite_fold(search_panel):
+    dataset, config = search_panel
+    # The second validation block still has finite returns.
+    dates = dataset.scoring_returns.index.get_level_values(0)
+    dataset.scoring_returns.loc[dates.isin(pd.bdate_range("2025-03-05", periods=2))] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        QlibLGBWrapper(dict(config, lgb_search_cv_folds=2)).fit(dataset)
+
+
+def test_expanding_search_excludes_early_stopping_set(expanding_panel):
+    dates, features, returns, run = expanding_panel
+    options = dict(lgb_search_cv_folds=2, lgb_param_search_metric="topk_return",
+                   lgb_param_search_top_k=10, objective="lambdarank", label_type="rank_pct",
+                   lgb_early_stopping_rounds=2)
+    _, baseline = run(**options)
+    returns.loc[dates[25]:] *= -1e6
+    features.loc[dates[25]:, "alpha"] *= -1
+    _, changed = run(**options)
+    assert baseline["param_search_info"] == changed["param_search_info"]
+    winner = baseline["param_search_info"]["top3_results"][0]
+    assert winner["val_score"] == pytest.approx(4.5 + np.arange(8, 24).mean() / 10)
+
+
+def test_expanding_search_freezes_planned_dates(expanding_panel, monkeypatch):
+    """A missing validation date must not shift boundaries or change earlier IC selection."""
+    dates, features, returns, run = expanding_panel
+    features["late"] = features.alpha
+    features.loc[dates[:8], "late"] = features.loc[dates[:8], "alpha"] % 2
+    features.loc[dates[8]:, "alpha"] %= 2
+    returns.loc[dates[8]] = np.nan
+    train_days = []
+    fit = QlibLGBWrapper._fit_with_native
+
+    def record(self, x, y, xv, yv, w, **kwargs):
+        train_days.append((x.index[-1][0], xv.index[0][0], list(x), kwargs["params"]["monotone_constraints"]))
+        return fit(self, x, y, xv, yv, w, **kwargs)
+
+    monkeypatch.setattr(QlibLGBWrapper, "_fit_with_native", record)
+    run(lgb_search_cv_folds=2, lgb_search_n_candidates=1, lgb_min_child_samples_grid=[2],
+        pre_selection={"enabled": True, "metrics": {"min_abs_ic": .9}, "fallback_top_n": 1},
+        _training_factor_names=["alpha", "late"], monotone_constraints={"alpha": 1, "late": 0})
+    assert train_days == [
+        (dates[6], dates[9], ["alpha"], [1]),
+        (dates[14], dates[16], ["alpha"], [1]),
+        (dates[23], dates[25], ["late"], [0]),
+    ]
+
+
+def test_expanding_search_propagates_native_failure(expanding_panel):
+    with pytest.raises(ValueError, match="ranking"):
+        expanding_panel[-1](objective="lambdarank", label_type="rank_pct",
+                            lgb_custom_objective="sharpe_surrogate", lgb_search_cv_folds=2)
+    with pytest.raises(ValueError, match="IC training cannot start"):
+        expanding_panel[-1](lgb_custom_objective="pearson_ic", lgb_search_cv_folds=2)
+
+
+@pytest.mark.parametrize("day", [2, 8], ids=["train", "valid"])
+def test_cv_cross_section_ignores_missing_future_return(expanding_panel, monkeypatch, day):
+    dates, _, returns, run = expanding_panel
+    returns.loc[(dates[day], "J")] = np.nan
+    folds = []
+    fit = QlibLGBWrapper._fit_with_native
+
+    def record(self, x, y, xv, yv, w, **kwargs):
+        folds.append((x, xv))
+        assert x.index.equals(y.index) and len(w) == len(x)
+        assert xv.index.equals(yv.index)
+        return fit(self, x, y, xv, yv, w, **kwargs)
+
+    monkeypatch.setattr(QlibLGBWrapper, "_fit_with_native", record)
+    run(lgb_search_cv_folds=2, preprocess={"ALL": "rank"})
+    frame = folds[0][0 if day == 2 else 1]
+    assert (dates[day], "SHJ") not in frame.index
+    assert frame.loc[(dates[day], "SHA"), "alpha"] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("start,stop", [(0, 7), (8, 16), (16, 24)])
+def test_cv_rank_binning_empty_fold_returns_empty(expanding_panel, start, stop):
+    dates, _, returns, run = expanding_panel
+    returns.loc[dates[start:stop]] = 1.0
+    predictions, info = run(
+        lgb_search_cv_folds=2, objective="lambdarank", label_type="binning",
+        target_winsorize=False,
+    )
+    assert predictions.empty and info == {}
+
+
+def test_cv_empty_features_still_reject_fold(expanding_panel):
+    from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+
+    dates, features, _, run = expanding_panel
+    features.loc[dates[8:16], "alpha"] = np.nan
+    with pytest.raises(LabelIsolationError, match="fold=1"):
+        run(lgb_search_cv_folds=2, objective="lambdarank", label_type="binning",
+            target_winsorize=False, data_quality={"max_factor_missing_rate": .9})
+
+
+@pytest.mark.parametrize("k", [2, 5])
+def test_cv_projects_constraints_for_fold_local_interactions(expanding_panel, monkeypatch, k):
+    _, _, _, run = expanding_panel
+    directions = []
+    fit = QlibLGBWrapper._fit_with_native
+
+    def record(self, x, *args, **kwargs):
+        result = fit(self, x, *args, **kwargs)
+        directions.append((list(x), self.model.booster_.params["monotone_constraints"]))
+        return result
+
+    monkeypatch.setattr(QlibLGBWrapper, "_fit_with_native", record)
+    options = dict(lgb_search_cv_folds=k, feature_interaction=True, _training_factor_names=["alpha", "late"])
+    _, info = run(**options, monotone_constraints={"alpha_x_late": 1})
+    assert info["param_search_info"]["n_folds"] == k
+    assert info["lgb_params"]["monotone_constraints"] == [0, 0, 1]
+    early = (["alpha"], [0])
+    full = (["alpha", "late", "alpha_x_late"], [0, 0, 1])
+    assert directions == [early] * (2 if k == 2 else 4) + [full] * (3 if k == 2 else 7)
+    with pytest.raises(ValueError, match="unknown features"):
+        run(**options, monotone_constraints={"alpha_x_typo": 1})
