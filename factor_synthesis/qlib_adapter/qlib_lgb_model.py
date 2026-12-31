@@ -7,7 +7,7 @@ Qlib LightGBM模型包装器
 """
 
 from itertools import product
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Dict, List, Optional, Tuple
 import warnings
 import pandas as pd
@@ -90,13 +90,60 @@ except ImportError:
 
 from factor_synthesis.lgb_compat import lgb_eval_kwargs
 from .data_converter import FactorPilotDataset
-from .panel_purged_kfold import LabelIsolationError, resolve_label_exit_dates
+from .panel_purged_kfold import LabelIsolationError, PanelPurgedKFold, resolve_label_exit_dates
 from .custom_objectives import QlibCustomObjectives
 from .cv_metrics import CVMetricEvaluator, RETURN_METRICS, aligned_returns
 
 
 RANKING_OBJECTIVES = {"lambdarank", "rank_xendcg"}
 SHARPE_OBJECTIVES = {"sharpe_surrogate", "topk_sharpe"}
+
+
+def validate_search_config(config: dict) -> None:
+    enabled = config.get("lgb_enable_param_search", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("lgb_enable_param_search must be boolean")
+    if not enabled:
+        return
+    if config.get("lgb_search_strategy", "adaptive_grid") != "adaptive_grid":
+        raise ValueError("lgb_search_strategy must be adaptive_grid")
+    if config.get("lgb_backend", "native") != "native":
+        raise ValueError("lgb_backend must be native for parameter search")
+    metric = config.get("lgb_param_search_metric", "mse")
+    if not isinstance(metric, str) or metric not in CVMetricEvaluator.SUPPORTED_METRICS | {"mse", "rmse"}:
+        raise ValueError(f"Unknown lgb_param_search_metric: {metric}")
+    for key, minimum in (("lgb_search_cv_folds", 2), ("lgb_search_n_candidates", 1),
+                         ("lgb_param_search_top_k", 1)):
+        value = config.get(key, minimum)
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
+            raise ValueError(f"{key} must be an integer >= {minimum}")
+    gap = config.get("lgb_max_overfitting_gap")
+    if gap is not None and (isinstance(gap, bool) or not isinstance(gap, Real)
+                            or not np.isfinite(gap) or gap < 0):
+        raise ValueError("lgb_max_overfitting_gap must be nonnegative and finite")
+    for key, kind, minimum in (("lgb_lr_grid", Real, 0), ("lgb_num_leaves_grid", Integral, 1),
+                               ("lgb_max_depth_grid", Integral, 0)):
+        if key not in config:
+            continue
+        grid = config[key]
+        if not isinstance(grid, (list, tuple)) or not grid or any(
+            isinstance(n, bool) or not isinstance(n, kind) or not np.isfinite(n)
+            or (n <= minimum and not (key == "lgb_max_depth_grid" and n == -1)) for n in grid
+        ):
+            raise ValueError(f"Invalid {key}")
+
+
+def search_splits(index, config):
+    """Only the outer fit prefix (never the early-stopping set) can enter CV."""
+    exits = resolve_label_exit_dates(
+        index, config.get("_label_exit_dates"),
+        trading_calendar=config.get("_label_trading_calendar"),
+        label_period=config.get("_label_effective_period"),
+        calendar_source=config.get("_label_calendar_source"),
+    )
+    splitter = PanelPurgedKFold(n_splits=config["lgb_search_cv_folds"])
+    for train, valid in splitter.split(index, groups=index.get_level_values(0), label_exit_dates=exits):
+        yield index[train], index[valid]
 
 
 def _monotone_constraints(constraints, features: List[str], declared: List[str]) -> List[int]:
@@ -164,7 +211,7 @@ class QlibLGBWrapper:
         if self._is_ranking and self.custom_objective_name:
             raise ValueError("A custom objective cannot be combined with a ranking objective")
 
-        # Parameter search settings
+        validate_search_config(config)
         self.enable_param_search = config.get('lgb_enable_param_search', False)
         self.param_search_metric = config.get('lgb_param_search_metric', 'mse')
         
@@ -318,81 +365,76 @@ class QlibLGBWrapper:
         
         return param_grid
     
-    def _run_param_search(
-        self,
-        X_train: pd.DataFrame,
-        y_train: pd.Series,
-        X_valid: pd.DataFrame,
-        y_valid: pd.Series,
-        train_truth: np.ndarray,
-        valid_truth: np.ndarray,
-        sample_weight: Optional[np.ndarray] = None,
-    ) -> Tuple[Dict, Dict]:
-        """
-        Run parameter search with custom CV metric
-        
-        Returns:
-            best_params: dict
-            search_info: dict with search results
-        """
+    def _run_param_search(self, folds, n_samples, final_weights) -> Tuple[Dict, Dict]:
+        """Evaluate a fixed budget on every fold. Keep only complete candidates."""
         if not LIGHTGBM_AVAILABLE:
             raise ImportError("LightGBM not available")
-        
-        self.logger.info(f"[QlibLGBWrapper] 开始参数搜索, metric={self.param_search_metric}")
-        
-        param_grid = self._generate_param_grid(len(X_train), len(X_train.columns))
-        
-        # Initialize CV metric evaluator
-        evaluator = CVMetricEvaluator(
-            self.param_search_metric, self.config, self.logger, n_trials=len(param_grid)
+        from factor_synthesis.pipeline.sample_weighting import training_weights
+
+        param_grid = self._generate_param_grid(n_samples, len(self.feature_names))
+        metric = self.param_search_metric
+        evaluator = None if metric in ("mse", "rmse") else CVMetricEvaluator(
+            metric, self.config, self.logger, n_trials=len(param_grid)
         )
-        
+
+        def score(model, X, truth):
+            pred = model.predict(X.values)
+            if evaluator is None:
+                # All search scores are maximized, including negative losses.
+                mse = np.mean(np.square(pred - truth))
+                return -float(np.sqrt(mse) if metric == "rmse" else mse)
+            return evaluator.evaluate(
+                pred, truth, X.index.get_level_values("datetime"), X.index.get_level_values("instrument"),
+            )
+
         max_gap = self.config.get("lgb_max_overfitting_gap")
         if max_gap is None:
-            # Decimal Top-K returns have no scale-independent positive tolerance.
-            max_gap = 0.0 if self.param_search_metric in ("top_k", "topk_return") else 0.1
+            max_gap = 0.0 if metric in ("top_k", "topk_return") else 0.1
+
+        scores = [[] for _ in param_grid]
+        n_folds = self.config.get("lgb_search_cv_folds", 1)
+        for X_train, y_train, X_valid, y_valid, raw, returns in folds:
+            weights = final_weights if n_folds == 1 else training_weights(X_train, raw, self.config, self.logger)
+            if metric in RETURN_METRICS:
+                train_truth = aligned_returns(returns, X_train.index)
+                valid_truth = aligned_returns(returns, X_valid.index)
+            else:
+                train_truth, valid_truth = y_train.values, y_valid.values
+
+            trial = copy(self)
+            trial.feature_names = list(X_train.columns)
+            constraints = self.config.get("monotone_constraints")
+            fold_grid = param_grid
+            if constraints is not None and trial.feature_names != self.feature_names:
+                if not isinstance(constraints, dict):
+                    constraints = dict(zip(self.feature_names, param_grid[0]["monotone_constraints"]))
+                    if set(trial.feature_names).difference(constraints):
+                        raise ValueError("Use named monotone_constraints for different fold features")
+                directions = _monotone_constraints(
+                    constraints, trial.feature_names, self.config.get("_training_factor_names") or self.feature_names,
+                )
+                fold_grid = [dict(p, monotone_constraints=directions) for p in param_grid]
+            for params, history in zip(fold_grid, scores):
+                trial._fit_with_native(X_train, y_train, X_valid, y_valid, weights, params=params)
+                val = score(trial.model, X_valid, valid_truth)
+                train = score(trial.model, X_train, train_truth)
+                gap = train - val
+                final = val - 0.5 * max(0, gap - max_gap)
+                history.append((val, train, gap, final))
 
         results = []
-        for idx, params in enumerate(param_grid):
-            # Keep trial models private until the winner has been refitted.
-            trial = copy(self)
-            trial._fit_with_native(X_train, y_train, X_valid, y_valid, sample_weight, params=params)
-            model = trial.model
-            score = evaluator.evaluate(
-                model.predict(X_valid.values), valid_truth,
-                X_valid.index.get_level_values("datetime"),
-                X_valid.index.get_level_values("instrument"),
-            )
-            train_score = evaluator.evaluate(
-                model.predict(X_train.values), train_truth,
-                X_train.index.get_level_values("datetime"),
-                X_train.index.get_level_values("instrument"),
-            )
-
-            if not (np.isfinite(score) and np.isfinite(train_score)):
+        for params, history in zip(param_grid, scores):
+            if len(history) != n_folds:
+                raise LabelIsolationError(f"Expected {n_folds} LightGBM search folds, got {len(history)}")
+            if not np.isfinite(history).all():
                 continue
-
-            gap = train_score - score
-
-            # Apply overfitting penalty
-            gap_excess = max(0, gap - max_gap)
-            final_score = score - 0.5 * gap_excess
-
-            if not np.isfinite(final_score):
-                continue
-
-            results.append({
-                'params': params,
-                'val_score': score,
-                'train_score': train_score,
-                'gap': gap,
-                'final_score': final_score,
-            })
-
-            self.logger.debug(
-                f"[参数搜索] {idx+1}/{len(param_grid)}: "
-                f"val={score:.4f}, train={train_score:.4f}, gap={gap:.4f}"
-            )
+            means = np.mean(history, axis=0)
+            if np.isfinite(means).all():
+                results.append({
+                    "params": params, "val_score": float(means[0]), "train_score": float(means[1]),
+                    "gap": float(means[2]), "final_score": float(means[3]),
+                    "fold_scores": [float(row[0]) for row in history],
+                })
 
         if not results:
             raise ValueError(
@@ -403,6 +445,7 @@ class QlibLGBWrapper:
         results.sort(key=lambda x: x['final_score'], reverse=True)
         
         search_info = {
+            'n_folds': n_folds,
             'n_candidates': len(param_grid),
             'n_evaluated': len(results),
             'best_val_score': results[0]['val_score'],
@@ -422,12 +465,15 @@ class QlibLGBWrapper:
         self,
         dataset: FactorPilotDataset,
         sample_weight: Optional[np.ndarray] = None,
+        *,
+        search_folds=None,
     ) -> dict:
         """
         训练模型
         
         Args:
             dataset: FactorPilotDataset, 由DataConverter.create_dataset_from_factors创建
+            search_folds: Pipeline folds with independently prepared targets and keyed raw returns.
             
         Returns:
             model_info: dict
@@ -506,17 +552,19 @@ class QlibLGBWrapper:
             weight_returns = y_train
         sample_weight = training_weights(X_train, weight_returns, self.config, self.logger)
 
-        # Parameter search if enabled
-        if self.enable_param_search and self.param_search_metric not in ('mse', 'rmse', None):
-            if self.param_search_metric in RETURN_METRICS:
-                scoring_returns = getattr(dataset, "scoring_returns", raw_ret)
-                train_truth = aligned_returns(scoring_returns, X_train.index)
-                valid_truth = aligned_returns(scoring_returns, X_valid.index)
+        if self.enable_param_search:
+            scoring = getattr(dataset, "scoring_returns", raw_ret)
+            if search_folds is not None:
+                folds = search_folds
+            elif self.config.get("lgb_search_cv_folds") is not None:
+                # Standalone datasets supply ready-to-fit features and targets.
+                folds = (
+                    (X_train.loc[t], y_train.loc[t], X_train.loc[v], y_train.loc[v], weight_returns, scoring)
+                    for t, v in search_splits(X_train.index, self.config)
+                )
             else:
-                train_truth, valid_truth = y_train.values, y_valid.values
-            best_params, search_info = self._run_param_search(
-                X_train, y_train, X_valid, y_valid, train_truth, valid_truth, sample_weight
-            )
+                folds = [(X_train, y_train, X_valid, y_valid, weight_returns, scoring)]
+            best_params, search_info = self._run_param_search(folds, len(X_train), sample_weight)
             model_info = self._fit_with_native(
                 X_train, y_train, X_valid, y_valid, sample_weight, params=best_params
             )
