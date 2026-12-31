@@ -235,6 +235,7 @@ def test_exact_rank_average_reuses_candidate_result(monkeypatch):
     )
 
     report = benchmark_suite.run_benchmark_suite(
+        frequency="1d",
         base_config={"top_k_strategy": {"top_pct": 0.1}},
         price_df=panel,
         open_df=panel,
@@ -263,7 +264,7 @@ def test_active_metrics_are_recorded_against_declared_parent():
     candidate = pd.Series([0.0, 0.02, -0.01, 0.03], index=dates)
     parent = pd.Series([0.0, 0.01, -0.01, 0.01], index=dates)
 
-    active = benchmark_suite._active_metrics(candidate, parent, "factor1_top")
+    active = benchmark_suite._active_metrics(candidate, parent, "factor1_top", periods_per_year=252)
 
     assert active["benchmark"] == "factor1_top"
     assert active["comparison_start"] == "2023-01-02"

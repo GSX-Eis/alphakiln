@@ -33,12 +33,11 @@ from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import (
     EXPERIMENT_SEMANTICS_VERSION, check_experiment_output, is_current_experiment,
     read_experiment_metadata,
 )
-from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+from factor_synthesis.qlib_adapter.cv_metrics import calendar_periods, label_annualization
 from utils.config.schemas.synthesis import validate_synthesis_options
 from utils.local_outputs import json_compatible, write_json
 from utils.market_db.guards import require_single_market_db
 from utils.market_db.identity import slot_market_db_identity
-from utils.session_calendar import calendar_annual_periods
 
 from .backtest_bridge import (
     build_backtest_signature as _build_backtest_signature,
@@ -48,6 +47,7 @@ from .backtest_bridge import (
 from .bundle_emitter import (
     build_lasso_bundle_model as _build_lasso_bundle_model,
     build_lasso_selection_record as _build_lasso_selection_record,
+    build_lightgbm_selection_record,
     build_lightgbm_bundle_payload as _build_lightgbm_bundle_payload,
     collect_lasso_model_artifacts as _collect_lasso_model_artifacts,
     finite_float as _finite_float,
@@ -198,15 +198,7 @@ def _build_algorithm_model_evidence(
         elif method != "lightgbm":
             selection = _build_lasso_selection_record(info, synthesis_config or {})
         else:
-            selection = {
-                "cv_score": _finite_float(info.get("cv_score")),
-                "cv_metric": info.get("cv_metric"),
-                "cv_candidate_count": info.get("cv_candidate_count"),
-                "cv_folds": info.get("cv_folds"),
-                "cv_fallback_reason": info.get("cv_fallback_reason"),
-                "n_selected": info.get("n_selected"),
-                "n_features": info.get("n_features"),
-            }
+            selection = build_lightgbm_selection_record(info)
         pinball = {}
         if method == "lasso":
             for key in ("train_pinball", "validation_pinball"):
@@ -317,9 +309,10 @@ def _lasso_outer_fold_diagnostics(
     model_infos: List[dict],
     backtests: List[dict],
     *,
-    periods_per_year: float = calendar_annual_periods(None),
+    periods_per_year: Optional[float] = None,
 ) -> dict:
     """Summarize untouched rolling OOS returns by prediction window."""
+    periods_per_year = label_annualization(dict(periods_per_year=periods_per_year))["periods_per_year"]
     summary = next(
         (
             item
@@ -1190,6 +1183,9 @@ def prepare_rolling_execution(
     if method in ["lasso", "lightgbm", "pca"]:
         target_period = synthesis_config.get("target_period", 5)
         forward_returns = synth.calculate_forward_returns(factor_df, target_period)
+        if method in {"lasso", "lightgbm"}:
+            synthesis_config = dict(synthesis_config, target_period=target_period)
+            market_inputs_kwargs.setdefault("frequency", getattr(synth, "frequency", "1d"))
         if forward_returns.attrs.get("label_exit_dates"):
             synthesis_config["_label_exit_dates"] = dict(forward_returns.attrs["label_exit_dates"])
             synthesis_config["_effective_label_definition"] = dict(effective_label)
@@ -1768,13 +1764,7 @@ def _emit_method_diagnostics_and_evidence(
     if plan.method == "lasso" and getattr(synth, "_vectorbt_result_summaries", None):
         slot = plan.market_inputs_kwargs.get("slot")
         frequency = plan.market_inputs_kwargs.get("frequency", getattr(synth, "frequency", "1d"))
-        if slot is not None:
-            provider = SlotDataProvider(slot=slot, frequency=frequency)
-            _, _, periods_per_year = provider.annualization_spec(calendar=slot.calendar)
-        else:
-            periods_per_year = calendar_annual_periods(
-                getattr(synth, "trading_calendar", None), frequency, series_unit="period",
-            )
+        periods_per_year = calendar_periods(slot, frequency, getattr(synth, "trading_calendar", None))
         diagnostics = _lasso_outer_fold_diagnostics(
             state.model_infos,
             synth._vectorbt_result_summaries,

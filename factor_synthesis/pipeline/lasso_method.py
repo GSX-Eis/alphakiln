@@ -914,6 +914,22 @@ def _run_lasso_with_qlib_adapter(
     return composite_series, model_info
 
 
+def _bind_label_annualization(synth, panel, labels, config, inputs):
+    from factor_synthesis.qlib_adapter.cv_metrics import resolve_label_annualization
+
+    root = getattr(synth, "config", {})
+    sources = panel.attrs.get("market_factor_inputs", {}).get("factors", [])
+    frequency = (inputs.get("frequency") or config.get("frequency") or root.get("frequency")
+                 or (sources[0]["frequency"] if sources else getattr(synth, "frequency", None)))
+    slot = inputs.get("slot") or config.get("slot") or root.get("slot")
+    if slot is None and callable(getattr(synth, "_use_slot_feeds", None)) and synth._use_slot_feeds():
+        slot = synth._get_slot()
+    if "label_definition" in labels.attrs:
+        config = dict(config, _effective_label_definition=labels.attrs["label_definition"])
+    spec = resolve_label_annualization(root, config, slot, frequency, getattr(synth, "trading_calendar", None))
+    return dict(config, periods_per_year=spec["periods_per_year"], _annualization_horizon=spec["target_period"])
+
+
 def run_lasso_synthesis(
     synthesizer,
     factor_df: pd.DataFrame | None,
@@ -943,6 +959,8 @@ def run_lasso_synthesis(
     factor_df, config = bind_synthesis_panel(
         synthesizer, factor_df, config, market_inputs, forward_returns, method="lasso",
     )
+    if config.get("param_search_metric") in {"sharpe", "topk_sharpe", "gt_score"}:
+        config = _bind_label_annualization(synthesizer, factor_df, forward_returns, config, market_inputs)
     raw_factor_df = factor_df
     factor_df = strip_pandas_attrs(raw_factor_df)
     forward_returns = strip_pandas_attrs(forward_returns)

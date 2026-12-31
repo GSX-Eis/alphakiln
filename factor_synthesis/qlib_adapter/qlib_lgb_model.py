@@ -89,11 +89,11 @@ except ImportError:
     lgb = None
 
 from factor_synthesis.lgb_compat import lgb_eval_kwargs
-from utils.config.schemas.synthesis import validate_synthesis_options
+from utils.config.schemas.synthesis import resolve_cv_options, validate_synthesis_options
 from .data_converter import FactorPilotDataset
 from .panel_purged_kfold import LabelIsolationError, PanelPurgedKFold, resolve_label_exit_dates
 from .custom_objectives import QlibCustomObjectives
-from .cv_metrics import CVMetricEvaluator, RETURN_METRICS, aligned_returns
+from .cv_metrics import CVMetricEvaluator, RETURN_METRICS, aligned_returns, label_annualization
 
 
 RANKING_OBJECTIVES = {"lambdarank", "rank_xendcg"}
@@ -389,6 +389,7 @@ class QlibLGBWrapper:
         if max_gap is None:
             max_gap = 0.0 if metric in ("top_k", "topk_return") else 0.1
 
+        annualization = label_annualization(self.config)
         scores = [[] for _ in param_grid]
         n_folds = self.config.get("lgb_search_cv_folds", 1)
         for X_train, y_train, X_valid, y_valid, raw, returns in folds:
@@ -446,15 +447,18 @@ class QlibLGBWrapper:
             'n_folds': n_folds,
             'n_candidates': len(param_grid),
             'n_evaluated': len(results),
+            'best_final_score': results[0]['final_score'],
             'best_val_score': results[0]['val_score'],
+            'lgb_max_overfitting_gap': float(max_gap),
+            'top_k_size': resolve_cv_options(self.config)[0],
+            **annualization,
             'best_train_score': results[0]['train_score'],
             'metric': self.param_search_metric,
             'top3_results': results[:3],
         }
         
         self.logger.info(
-            f"[QlibLGBWrapper] 参数搜索完成, "
-            f"最佳score={search_info['best_val_score']:.4f}"
+            "[QlibLGBWrapper] Best final score=%.4f", search_info["best_final_score"]
         )
         
         return results[0]['params'], search_info
@@ -613,7 +617,11 @@ class QlibLGBWrapper:
         # Select appropriate eval metric based on objective type
         # Sharpe objectives use sharpe eval metric, others use IC
         if self.custom_objective_name in SHARPE_OBJECTIVES:
-            eval_metric_fn = QlibCustomObjectives.get_lgb_eval_metric('sharpe')
+            annualization = label_annualization(self.config)
+            eval_metric_fn = QlibCustomObjectives.get_lgb_eval_metric(
+                "sharpe", periods_per_year=annualization["periods_per_year"],
+                target_period=annualization["target_period"],
+            )
             self.logger.info("[QlibLGBWrapper] 使用 Sharpe 评估指标")
         else:
             eval_metric_fn = QlibCustomObjectives.get_lgb_eval_metric('ic')

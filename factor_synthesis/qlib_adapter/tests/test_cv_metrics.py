@@ -61,7 +61,7 @@ class TestCVMetricEvaluator(unittest.TestCase):
         y_pred, y_true, dates = create_synthetic_cv_data()
         cfg = {"top_k_size": 5, "target_period": 1}
 
-        evaluator = CVMetricEvaluator("gt_score", cfg)
+        evaluator = CVMetricEvaluator("gt_score", dict(cfg, frequency="1d"))
         score = evaluator.evaluate(y_pred, y_true, dates)
 
         self.assertTrue(np.isfinite(score))
@@ -164,7 +164,7 @@ def test_m5_long_short_half_shrinking_and_zero_overlap(
     case_id, top_k, y_pred, y_true, expected_diff
 ):
     """NERE-3596 M5 (C1/C2/C3): small cross-sections shrink k_eff to n//2 with zero overlap."""
-    evaluator = CVMetricEvaluator("sharpe", {"top_k_size": top_k, "target_period": 1})
+    evaluator = CVMetricEvaluator("sharpe", {"frequency": "1d", "top_k_size": top_k, "target_period": 1})
     df = pd.DataFrame({
         "y_pred": np.asarray(y_pred, dtype=float),
         "y_true": np.asarray(y_true, dtype=float),
@@ -186,7 +186,7 @@ def test_m5_long_short_half_shrinking_and_zero_overlap(
 )
 def test_m5_skips_single_asset_days_and_returns_neg_inf_when_all_invalid(metric):
     """NERE-3596 M5 (C2): n<2 days are skipped without 0.0 dilution; all-invalid returns -inf."""
-    evaluator = CVMetricEvaluator(metric, {"top_k_size": 4, "target_period": 1})
+    evaluator = CVMetricEvaluator(metric, {"frequency": "1d", "top_k_size": 4, "target_period": 1})
 
     # Mixed panel: 2 valid days (n=4) + 1 single-asset day (n=1)
     d1, d2, d3 = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
@@ -249,7 +249,7 @@ def test_m5_bottom_truncation_interaction_prevents_overlap():
         "target_period": 1,
         "eval_truncate_bottom_pct": 0.4,
     }
-    evaluator = CVMetricEvaluator("sharpe", cfg)
+    evaluator = CVMetricEvaluator("sharpe", dict(cfg, frequency="1d"))
     d1, d2 = pd.to_datetime(["2024-01-02", "2024-01-03"])
     y_pred = np.array([10, 9, 8, 7, 6, 5, 4, 3, 2, 1] * 2, dtype=float)
     # After 40% bottom truncation on [10..1] (quantile 0.4 = 4.6), remaining 6 are [10,9,8,7,6,5]
@@ -374,7 +374,7 @@ def test_m5_m6_invariants_i1_prefix_and_i4_dynamic_cross_section():
     full_df = pd.DataFrame(rows, columns=["date", "instrument", "y_pred", "y_true"])
 
     # I4: Vectorized M5 & M6 match stateless day-by-day isolated oracle
-    ls_eval = CVMetricEvaluator("sharpe", {"top_k_size": 4, "target_period": 1})
+    ls_eval = CVMetricEvaluator("sharpe", {"frequency": "1d", "top_k_size": 4, "target_period": 1})
     sw_eval = CVMetricEvaluator(
         "top_k", {"cv_weight_mode": "score_weighted", "cv_top_pct": 0.25, "top_k_size": 4}
     )

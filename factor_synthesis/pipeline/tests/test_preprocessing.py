@@ -1419,7 +1419,7 @@ def test_fold_weights_reach_booster(backend, monkeypatch, tmp_path, request):
                sample_weight_ic_based=True, sample_weight_half_life=2,
                sample_weight_method="return_magnitude")
     if backend == "ranker":
-        cfg.update(objective="lambdarank", lgb_enable_param_search=True, lgb_search_n_candidates=1,
+        cfg.update(frequency="1d", objective="lambdarank", lgb_enable_param_search=True, lgb_search_n_candidates=1,
                    lgb_param_search_metric="topk_return", lgb_param_search_top_k=1)
     for n in (6, 8):
         frame = features.iloc[:10*n].sample(frac=1, random_state=n)

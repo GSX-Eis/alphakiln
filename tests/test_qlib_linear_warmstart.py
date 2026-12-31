@@ -287,7 +287,7 @@ def _rank_panel():
     )
     data.raw_returns = raw.iloc[::-1].copy()
     cfg = {
-        "param_search_metric": "topk_return", "top_k_size": 1, "cv_n_jobs": 1,
+        "frequency": "1d", "param_search_metric": "topk_return", "top_k_size": 1, "cv_n_jobs": 1,
         "lasso_cv_folds": 2, "lasso_alpha_range": [0.001], "l1_ratio_range": [0.5],
         "_label_exit_dates": dict(zip(days, days + pd.Timedelta(days=1))),
     }

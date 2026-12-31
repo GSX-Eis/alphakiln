@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from examples.synthesis_demo import METHODS, run_demo, synthetic_panel, synthetic_price_panel
-from factor_synthesis.qlib_adapter.cv_metrics import CVMetricEvaluator
+from factor_synthesis.qlib_adapter.cv_metrics import CVMetricEvaluator, resolve_label_annualization
 from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
 from tools.demo_cli import main
 
@@ -1047,7 +1047,7 @@ def _public_training_case(name):
     X = X.iloc[:, :len(columns)].set_axis(columns, axis=1)
     dates = X.index.get_level_values("date").unique()
     synth = SimpleNamespace(
-        config=dict(data, rolling_window=dict(data["rolling_window"], min_train_samples=10)),
+        frequency="1d", config=dict(data, rolling_window=dict(data["rolling_window"], min_train_samples=10)),
         logger=logging.getLogger(name), _apply_feature_preprocessing=apply_feature_preprocessing,
     )
     return method, (synth, X, y, str(dates[0].date()), str(dates[-21].date()))
@@ -1228,7 +1228,7 @@ def test_net_dsr_validates_identity_before_filtering(ids):
 
 @pytest.mark.parametrize("metric", ["ic", "sharpe"])
 def test_no_turnover_metric_accepts_omitted_ids(metric):
-    evaluator = CVMetricEvaluator(metric, {"top_k_size": 1})
+    evaluator = CVMetricEvaluator(metric, {"frequency": "1d", "top_k_size": 1})
     score = evaluator.evaluate([3, 2, 1] * 2, [.02, 0, -.01, .01, 0, -.01], [0] * 3 + [1] * 3)
     assert np.isfinite(score)
 
@@ -1496,3 +1496,164 @@ def test_public_ranker_gt_score_without_truncation():
     assert len(scores) == 240 and np.isfinite(scores).all()
     assert info["param_search_info"]["metric"] == "gt_score"
     assert np.isfinite(info["param_search_info"]["best_val_score"])
+
+
+def _hourly_scores():
+    returns = np.tile([.011, -.009], 10)
+    dates = pd.date_range("2026-01-02 17:00", periods=20, freq="h", tz="UTC")
+    return returns, np.tile([3., 2., 1.], 20), np.repeat(returns, 3) * np.tile([1, 0, 0], 20), dates.repeat(3)
+
+
+@pytest.mark.parametrize("h", [1, 6])
+def test_hourly_label_sharpe(h):
+    returns, pred, truth, dates = _hourly_scores()
+    for metric in ("sharpe", "topk_sharpe"):
+        cfg = dict(periods_per_year=8760, target_period=h, top_k_size=1)
+        score = CVMetricEvaluator(metric, cfg).evaluate(pred, truth, dates)
+        assert score == pytest.approx(returns.mean() / returns.std(ddof=1) * np.sqrt(8760 / h))
+    for metric in ("net_topk_dsr", "deflated_sharpe"):
+        values = [CVMetricEvaluator(metric, dict(cfg, periods_per_year=p)).evaluate(
+            pred, truth, dates, np.tile(list("ABC"), 20)) for p in (252, 8760)]
+        assert np.isfinite(values[0]) and values[0] == values[1]
+
+
+def test_hourly_grouped_sharpe_callbacks_are_independent():
+    from factor_synthesis.qlib_adapter.custom_objectives import QlibCustomObjectives
+
+    returns, pred, truth, _ = _hourly_scores()
+    data = SimpleNamespace(get_label=lambda: truth, get_group=lambda: np.full(20, 3))
+    callbacks = [QlibCustomObjectives.get_lgb_eval_metric(
+        "sharpe", periods_per_year=p, target_period=h) for p, h in [(8760, 1), (8760, 6), (252, 1)]]
+    for callback, effective in zip(callbacks, [8760, 1460, 252]):
+        assert callback(pred, data)[1] == pytest.approx(returns.mean() / (returns.std() + 1e-8) * np.sqrt(effective))
+
+
+def test_hourly_active_metrics():
+    from factor_synthesis.vectorbt_adapter.benchmark_suite import _active_metrics
+
+    series = pd.Series(_hourly_scores()[0])
+    for p, h in [(8760, 1), (8760, 6), (252, 1)]:
+        active = _active_metrics(series, series * 0, "pool", periods_per_year=p, target_period=h)
+        assert active["tracking_error"] == pytest.approx(series.std() * np.sqrt(p / h))
+        assert active["annual_active_return"] == pytest.approx((1 + series).prod() ** (p / h / len(series)) - 1)
+
+
+@pytest.mark.parametrize("cfg", [
+    {}, {"frequency": "1h"}, *[{"periods_per_year": p} for p in (0, -1, True, np.inf, np.nan)],
+    *[{"periods_per_year": 8760, "target_period": h} for h in (False, 0, -1, np.inf, np.nan, 1.2)],
+])
+def test_hourly_invalid_annualization(cfg):
+    with pytest.raises(ValueError):
+        CVMetricEvaluator("topk_sharpe", cfg)
+
+
+def test_hourly_scheduled_labels_use_calendar_not_date_gaps():
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar("night", "2026-03-06", "2026-03-13", custom_sessions={
+        "timezone": "UTC", "weekdays": list(range(5)),
+        "segments": [{"open": "21:00", "close": "03:00"}],
+        "overrides": {"2026-03-10": None},
+    })
+    grid = cal.bar_grid("1h")
+    assert "2026-03-10" not in set(grid.session_id.astype(str))
+    assert grid.timestamp_utc.diff().max() > pd.Timedelta(days=2)
+    slot = SimpleNamespace(calendar=cal, market_db_profile=None)
+    top = {"holding_period": 2}
+    root = dict(label_definition={"mode": "next_rebalance_open"}, performance_evaluation={"top_k_strategy": top})
+    for cadence, effective in [("bar", 756), ("daily", 252), ("weekly", 52), ("monthly", 12)]:
+        top["rebalance_freq"] = cadence
+        spec = resolve_label_annualization(root, {"target_period": 99}, slot, "1h")
+        assert spec["effective_periods_per_year"] == effective
+    root["stock_pool"] = dict(use_dynamic_pools=True, rebalance_schedule="weekly")
+    assert resolve_label_annualization(root, {}, slot, "1h")["effective_periods_per_year"] == 26
+    top["rebalance_dates"] = ["2026-03-06", "2026-03-11"]
+    with pytest.raises(ValueError, match="irregular"):
+        resolve_label_annualization(root, {}, slot, "1h")
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_hourly_benchmark_bridge(tmp_path, monkeypatch, explicit):
+    from factor_synthesis.orchestration.backtest_bridge import run_p2_benchmark_suite
+    from factor_synthesis.vectorbt_adapter import benchmark_suite
+    from test_vectorbt_slot_backtest import _make_24x7_hourly_slot
+
+    slot, prices, opens = _make_24x7_hourly_slot(tmp_path)
+    returns = pd.Series(_hourly_scores()[0], index=prices.index[:20])
+    cfg = dict(analysis_period={"start_date": "2026-01-03", "end_date": "2026-01-09"},
+               synthesis_methods={"other": {"target_period": 2}, "chosen": {"method": "lasso", "target_period": 6}},
+               label_definition={"mode": " CLOSE_TO_CLOSE "},
+               performance_evaluation={"top_k_strategy": {"rebalance_freq": "weekly"},
+                                       "benchmark_suite": {"cache_fixed_benchmarks": False}})
+    synth = SimpleNamespace(config=cfg, frequency="1h", _get_slot=lambda: slot, _use_slot_feeds=lambda: True,
+                            _get_price_conn=lambda: None, load_factor_data=lambda *a, **kw: prices)
+    dates = list(returns.index[::6]) if explicit else None
+
+    def benchmark(*args, **kwargs):
+        assert kwargs["slot"] is slot and kwargs["frequency"] == "1h"
+        assert kwargs["rebalance_dates"] == dates
+        return {}, 0 * returns
+
+    monkeypatch.setattr(benchmark_suite, "_run_one", benchmark)
+    report = run_p2_benchmark_suite(
+        synth, base_config={}, price_wide=prices, open_wide=opens, factor_ratio_df=None, dynamic_pools={},
+        candidate_result={"portfolio": SimpleNamespace(returns=lambda: returns)}, candidate_gross_result=None,
+        factor1_name="parent", factor1_panel_override=prices, rank_average_factors=[], quality_filter_factors=[],
+        random_seeds=0, rebalance_dates=dates, synthesis_name="chosen",
+    )
+    assert report["assumptions"]["effective_periods_per_year"] == 1460
+    for key in ("active", "active_vs_parent"):
+        assert report["benchmarks"]["candidate"][key]["tracking_error"] == pytest.approx(returns.std() * np.sqrt(1460))
+
+
+@pytest.mark.parametrize("mode", ["next_rebalance_open", "next_rebalance_close"])
+@pytest.mark.parametrize("frequency, config", [("1d", {}), ("1h", {"periods_per_year": 8760})])
+def test_scheduled_label_default_matches_explicit_weekly(mode, frequency, config):
+    base = {"label_definition": {"mode": mode}}
+    weekly = {**base, "performance_evaluation": {
+        "top_k_strategy": {"rebalance_freq": "weekly"}}}
+    expected = resolve_label_annualization(weekly, config, None, frequency)
+    assert expected["effective_periods_per_year"] == 52
+    assert resolve_label_annualization(base, config, None, frequency) == expected
+
+
+@pytest.mark.parametrize("rule", ["02-02:02-05", 2])
+def test_annualization_rejects_unresolved_skip_window(rule):
+    from factor_synthesis.orchestration.synthesizer import FactorSynthesizer
+
+    dates = pd.to_datetime(["2026-01-28", "2026-02-04", "2026-02-11"])
+    prices = pd.bdate_range(dates[0], dates[-1])
+    synth = SimpleNamespace(skip_months={rule}, skip_months_backtest=True)
+    pairs = FactorSynthesizer._label_entry_exit_dates(synth, dates, prices)
+    assert pairs == [(dates[0], pd.Timestamp("2026-02-02"))]
+    root = {"label_definition": {"mode": "next_rebalance_open"},
+            "calendar_filters": {"skip_months": [rule]},
+            "performance_evaluation": {"top_k_strategy": {"rebalance_freq": "weekly"}}}
+    with pytest.raises(ValueError, match="skip windows"):
+        resolve_label_annualization(root, {}, None, "1d")
+    root["calendar_filters"]["apply_to_backtest"] = False
+    assert resolve_label_annualization(root, {}, None, "1d")["effective_periods_per_year"] == 52
+
+
+@pytest.mark.parametrize("source", ["root", "label_definition", "_effective_label_definition"])
+def test_active_benchmark_resolves_normalized_fixed_label(source):
+    root = {"performance_evaluation": {"top_k_strategy": {"rebalance_freq": "weekly"}}}
+    cfg = {"periods_per_year": 8760, "target_period": 6}
+    label = {"mode": " CLOSE_TO_CLOSE "}
+    if source == "root":
+        root["label_definition"] = label
+    else:
+        root["calendar_filters"] = {"skip_months": [2]}
+        cfg[source] = label
+        assert CVMetricEvaluator("sharpe", cfg).annualization_factor == pytest.approx(np.sqrt(1460))
+    assert resolve_label_annualization(root, cfg, None, "1h")["effective_periods_per_year"] == 1460
+
+
+@pytest.mark.parametrize("filters", [None, [2], "legacy"])
+def test_weekly_label_treats_non_dict_calendar_filters_as_empty(filters):
+    root = {"calendar_filters": filters,
+            "label_definition": {"mode": "next_rebalance_open"},
+            "performance_evaluation": {"top_k_strategy": {"rebalance_freq": "weekly"}}}
+    expected = resolve_label_annualization({**root, "calendar_filters": {}}, {}, None, "1d")
+    assert expected["effective_periods_per_year"] == 52
+    assert resolve_label_annualization(root, {}, None, "1d") == expected
