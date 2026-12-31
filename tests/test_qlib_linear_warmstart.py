@@ -348,3 +348,39 @@ def test_rank_cv_net_dsr_charges_reentry_turnover():
     net = pd.Series([.02, .01, .01, .02, .02, .02]) - .012 * np.array([1, 2, 0, 2, 0, 0])
     expected = CVMetricEvaluator("net_topk_dsr", cfg)._deflated_sharpe_from_returns(net)
     assert result["cv_score"] == pytest.approx(expected)
+
+
+@pytest.mark.slow
+def test_nested_elasticnet_uses_fold_candidates_before_late_missingness():
+    from types import SimpleNamespace
+    from factor_synthesis.pipeline.lasso_method import run_lasso_synthesis
+
+    days = pd.bdate_range("2025-03-03", periods=27)
+    idx = pd.MultiIndex.from_product([days, list("ABCDEFGHIJKL")], names=["date", "stock_code"])
+    rng = np.random.default_rng(93)
+    target = pd.Series(np.tile(np.arange(12.), len(days)), index=idx)
+    panel = pd.DataFrame({f"f{i}": target + rng.normal(0, 1, len(idx)) for i in range(10)})
+    panel["early"] = target
+    cfg = {
+        "_label_exit_dates": dict(zip(days, days[1:])), "cv_n_jobs": 1, "lasso_cv_folds": 2,
+        "lasso_alpha_range": [.001], "l1_ratio_range": [.5], "model_type": "elasticnet",
+        "param_search_metric": "topk_return", "top_k_size": 1,
+        "hierarchical_clustering": {
+            "enabled": True, "selection_metric": "ic", "parallel": {"enabled": False},
+            "nested_distance_thresholds": [.2, .5, .8],
+        },
+    }
+    synth = SimpleNamespace(logger=LOGGER, config={"rolling_window": {
+        "min_train_samples": 2, "predict_window_days": 3,
+    }})
+    panel.loc[days[12:16], "early"] = np.nan
+    _, info = run_lasso_synthesis(synth, panel, target.loc[days[:25]], str(days[0].date()),
+                                  str(days[25].date()), cfg)
+    audit = info["nested_hierarchical_cv"]
+    assert "early" not in audit["outer_selected_features"]
+    assert len(audit["folds"]) == 3
+    for first, second in audit["folds"].values():
+        assert first["selected_features"] == second["selected_features"] == ["early"]
+        assert first["train_end"] == str(days[4].date())
+        assert second["validation_start"] == str(days[12].date())
+    assert info["cv_score"] == pytest.approx(11.)
