@@ -20,6 +20,7 @@ from test_slot_pit_replay_fast_path import _build_minute_declarative_slot
 from tools.agent_harness import cli as harness_cli
 from backtest_and_analysis.evaluation.causal_gate import (
     CAUSAL_GATE_SCHEMA_VERSION,
+    batch_verify_factor_causality,
     validate_causal_gate_evidence,
     verify_factor_causality,
 )
@@ -438,15 +439,24 @@ def test_ashare_probe_prefers_nonempty_warmup_cutoff_and_records_no_active_inter
     f_ok = _WarmupFactor(None, "warm_ok", "2024-01-02", "2024-01-11", stock_pool=["A"], data_bindings={}, pit_enabled=True)
     g_ok = cg.verify_factor_causality(f_ok, n_truncations=1, seed=42)
     assert g_ok.ok and seen == [(dates[6], 1)]
+    assert any(r["completed"] and r["valid_finite_count"] > 0 for r in g_ok.effective_truncation_comparisons)
 
     # When valid values only exist on cutoffs[-1] (all interior days are NaN), skip probes truthfully.
     seen.clear()
     f_last_only = _WarmupFactor(None, "warm_last", "2024-01-02", "2024-01-10", stock_pool=["A"], data_bindings={}, pit_enabled=True)
     raw_7 = raw.iloc[:7].copy()
     f_last_only._get_raw_data_for_factor = lambda: raw_7.copy()
-    g_last = cg.verify_factor_causality(f_last_only, n_truncations=1, seed=42)
-    assert g_last.ok and not seen
-    assert verify_factor_causality(f_last_only, n_truncations=1, causal_gate_window_years="full").ok
+    for years in (None, "full"):
+        kw = dict(n_truncations=1, n_pit_samples=1, seed=42, causal_gate_window_years=years, use_cache=False)
+        g_last = cg.verify_factor_causality(f_last_only, **kw)
+        batch = cg.batch_verify_factor_causality([f_last_only], **kw).results[0]
+        for result in (g_last, batch):
+            assert not any(r["completed"] for r in (
+                *result.effective_truncation_comparisons, *result.effective_pit_comparisons,
+            ))
+            assert result.causal_passed is result.fast_path_allowed is False
+            assert result.failure_reason == "insufficient_gate_evidence"
+    assert not seen
     assert "future_factor_probe" not in g_last.checks_performed
     assert "bfill_nan_probe" not in g_last.checks_performed
     assert {"future_factor_probe_skipped:no_active_interior", "bfill_nan_probe_skipped:no_active_interior"} <= set(g_last.checks_performed)
@@ -2913,6 +2923,9 @@ def test_nere3541_g2_seven_probes_zero_degradation_parity(
         assert fast_res.ok and fast_res.price_scale_invariant is True
     elif scenario == "non_scale_invariant":
         assert fast_res.ok and fast_res.price_scale_invariant is False
+        assert fast_res.resolved_mode == "pit_replay" and not fast_res.fast_path_allowed
+        assert sum(r["completed"] and r["valid_finite_count"] > 0
+                   for r in fast_res.effective_truncation_comparisons) >= 2
     elif scenario == "monthly_yyyy_mm_pool":
         assert fast_res.ok and fast_res.price_scale_invariant is True
         assert {kind for kind, _ in fast_compared} == {
@@ -2997,11 +3010,23 @@ def test_window_empty_rejected(years):
         return read()
 
     factor._get_raw_data_for_factor = record_load
-    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years=years)
-    assert not gate.ok and gate.causal_passed is False and gate.failure_reason == "insufficient_gate_evidence"
+    solo = verify_factor_causality(factor, use_cache=False, causal_gate_window_years=years)
     steps = {None: [2, 3, 5], 3.5: [3.5, 5], 5: [5], "full": []}
     assert starts == [str(days[-int(y * 252)].date()) for y in steps[years]] + [str(days[0].date())]
-    assert gate.gate_window_expanded == (years != "full") and gate.effective_gate_window_years == "full"
+    gates = [solo]
+    if years is None:
+        batched = type(factor)(None, "empty", factor.start_date, factor.end_date, stock_pool=["A"],
+                               pit_enabled=True, data_bindings={}, session_calendar=factor.session_calendar,
+                               source_revision="window-v1")
+        batch = batch_verify_factor_causality([batched], use_cache=False).results[0]
+        assert solo.semantic_summary() == batch.semantic_summary()
+        gates.append(batch)
+    for gate in gates:
+        assert gate.gate_window_expanded == (years != "full") and gate.effective_gate_window_years == "full"
+        assert not gate.ok and gate.failure_reason == "insufficient_gate_evidence"
+        assert gate.causal_passed is gate.fast_path_allowed is False
+        rows = (*gate.effective_truncation_comparisons, *gate.effective_pit_comparisons)
+        assert not any(row["completed"] and row["valid_finite_count"] > 0 for row in rows)
 
 
 @pytest.mark.parametrize("kind", ["shift", "zscore", "bfill", "qfq", "threshold"])
@@ -3261,7 +3286,11 @@ def test_window_without_required_bfill_evidence_rejects(years):
 def test_short_window_no_finite_output(years):
     factor, days = _window_panel("empty")
     factor.start_date = str(days[-378].date())
-    gate = verify_factor_causality(factor, causal_gate_window_years=years, use_cache=False)
+    kw = dict(causal_gate_window_years=years, use_cache=False)
+    gate = verify_factor_causality(factor, **kw)
+    batch = batch_verify_factor_causality([factor], **kw).results[0]
+    assert gate.semantic_summary() == batch.semantic_summary()
+    assert gate.causal_passed is gate.fast_path_allowed is False
     assert not gate.ok and gate.failure_reason == "insufficient_gate_evidence"
 
 
@@ -3342,7 +3371,11 @@ def test_target_only_needs_panel_pit_replay(pit_enabled):
         return (prices / prices.expanding().max()).tail(1)
 
     factor.calculate_factor = tail
-    gate = verify_factor_causality(factor, n_truncations=2, use_cache=False)
+    kw = dict(n_truncations=2, use_cache=False)
+    gate = verify_factor_causality(factor, **kw)
+    batch = batch_verify_factor_causality([factor], **kw).results[0]
+    assert gate.semantic_summary() == batch.semantic_summary()
+    assert gate.effective_pit_comparisons == batch.effective_pit_comparisons
     assert gate.ok is pit_enabled
     if pit_enabled:
         assert all(row["skipped_reason"] == "missing_target" for row in gate.effective_truncation_comparisons)

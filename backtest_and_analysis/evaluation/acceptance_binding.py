@@ -12,6 +12,7 @@ import sys
 import threading
 from collections import OrderedDict
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from utils.data_store import quote
 from utils.market_db.errors import MarketDbProfileError
 from utils.market_db.storage import read_market_db_profile
 from utils.market_factor.schema import TABLE_COLUMNS, canonical_float_bits
+from utils.session_calendar import SessionCalendar, overrides_cache_key
 from utils.time_axis.frequency import Frequency
 
 SNAPSHOT_MODE_FULL = "full_sha256"
@@ -658,13 +660,83 @@ def _validate_snapshot_evidence(mapping) -> str:
     return mode
 
 
+_GATE_PARAMETERS = {"seed", "n_truncations", "n_pit_samples", "analysis_mode", "on_failure", "use_cache"}
+
+
+def read_archived_causal_report(raw: bytes, *, trusted_sha256: str) -> dict:
+    """Read a pinned six-parameter archive for inspection only, without issuing a binding."""
+    _require(_sha(raw) == trusted_sha256, "archive digest")
+    payload = json.loads(raw)
+    metrics = payload.get("metrics") if isinstance(payload, dict) else None
+    _require(isinstance(metrics, dict) and isinstance(metrics.get("gate_parameters"), dict)
+             and metrics["gate_parameters"].keys() == _GATE_PARAMETERS
+             and isinstance(metrics.get("causal_gate"), dict), "archived causal report")
+    return payload
+
+
+@lru_cache(maxsize=4)
+def _native_calendar(calendar_id, start, end, sessions, overrides_key):
+    return SessionCalendar.from_verified_sessions(
+        sessions, start, end, calendar_id=calendar_id, overrides_path=overrides_key[0],
+    )
+
+
+def _check_gate_window(metrics, mat, report):
+    from .causal_gate import CAUSAL_GATE_SCHEMA_VERSION, _GateWindow, _plan_gate_windows, _validate_gate_window_evidence
+
+    _require(report.get("schema_version") == CAUSAL_GATE_SCHEMA_VERSION, "gate window schema")
+    _validate_gate_window_evidence(report, required=True)
+    warmup = report.get("gate_warmup_sessions")
+    _require(type(warmup) is int and warmup >= 0, "gate window warmup")
+    start, end = _day(metrics.get("start_date")), _day(metrics.get("end_date"))
+    _require((start, end) == (mat.get("start_date"), mat.get("end_date"))
+             and report["effective_gate_end_date"] == end and start <= report["effective_gate_start_date"],
+             "gate window bounds")
+    schedule = report.get("gate_calendar")
+    _require(isinstance(schedule, dict) and isinstance(schedule.get("sessions"), list)
+             and _text(metrics.get("calendar_id")) and metrics["calendar_id"] == mat.get("calendar_id"),
+             "gate window calendar")
+    try:
+        calendar = _native_calendar(metrics["calendar_id"], _day(schedule.get("start")), _day(schedule.get("end")),
+                                    tuple(_day(day) for day in schedule["sessions"]), overrides_cache_key())
+        sessions = calendar.sessions(start, end)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("Invalid gate window calendar") from exc
+    _require(len(sessions) and metrics.get("calendar_hash") == mat.get("calendar_hash") == calendar.calendar_hash,
+             "gate window calendar hash")
+    full = _GateWindow("full", start, end, warmup=warmup)
+    plans = _plan_gate_windows(full, report["gate_window_years"], sessions)
+    plan = next((w for w in plans if w.years == report["effective_gate_window_years"]), None)
+    if report["gate_window_expansion_reason"] == "unresolved_calendar_or_warmup":
+        _require(report["effective_gate_window_years"] == "full", "gate window fallback")
+        plan = full
+    _require(plan is not None and plan.start == report["effective_gate_start_date"], "gate window plan")
+    target = pd.Timestamp(plan.target or start)
+    for kind in ("truncation", "pit"):
+        rows = report.get(f"effective_{kind}_comparisons")
+        _require(isinstance(rows, list), "gate window comparisons")
+        for row in rows:
+            _require(isinstance(row, dict), "gate window comparison")
+            if row.get("completed") is not True:
+                continue
+            cutoff = row.get("cutoff")
+            _require(_text(cutoff), "gate window cutoff")
+            try:
+                stamp = pd.Timestamp(datetime.fromisoformat(cutoff))
+                if stamp.tzinfo is not None:
+                    stamp = stamp.tz_convert(calendar.timezone).tz_localize(None)
+                day = stamp.normalize()
+            except (ValueError, OverflowError) as exc:
+                raise ValueError("Invalid gate window cutoff") from exc
+            _require(day >= target and day in sessions, "gate window cutoff")
+
+
 def _check_gate_provenance(metrics, expected, mat, mat_inputs, gate_inputs) -> str:
-    from .causal_gate import DEFAULT_CAUSAL_GATE_WINDOW_YEARS, _normalize_gate_years, _validate_gate_window_evidence
-    from .causal_gate_cache import _WINDOW_FIELDS
+    from .causal_gate import DEFAULT_CAUSAL_GATE_WINDOW_YEARS, _normalize_gate_years
 
     params = metrics.get("gate_parameters")
     report = metrics["causal_gate"]
-    fields = {"seed", "n_truncations", "n_pit_samples", "analysis_mode", "on_failure", "use_cache"}
+    fields = _GATE_PARAMETERS.copy()
     window = "causal_gate_window_years"
     if isinstance(expected, dict) and window in expected:
         fields.add(window)
@@ -679,12 +751,7 @@ def _check_gate_provenance(metrics, expected, mat, mat_inputs, gate_inputs) -> s
         _require(report["gate_window_years"] is not None
                  and _normalize_gate_years(report["gate_window_years"]) == DEFAULT_CAUSAL_GATE_WINDOW_YEARS,
                  "gate parameters: causal_gate_window_years")
-    if _WINDOW_FIELDS.intersection(report):
-        _validate_gate_window_evidence(report, required=True)
-        if report["effective_gate_window_years"] == "full":
-            for key in ("start_date", "end_date"):
-                if key in metrics:
-                    _require(report[f"effective_gate_{key}"] == _day(metrics[key]), "full gate window")
+    _check_gate_window(metrics, mat, report)
     _require(isinstance(params, dict) and params.keys() == fields and _json(params) == _json(expected)
              and params["analysis_mode"] == "cross_sectional" and params["on_failure"] == "reject"
              and params["use_cache"] is False and report.get("use_cache") is False

@@ -2097,25 +2097,26 @@ def test_cache_evidence_replay_and_bypass(_cold_gate_evidence, monkeypatch):
     assert not {"use_cache", "cache_hit", "resolved_cache_dir", "effective_cache_paths"} & hot.semantic_summary().keys()
 
 
-@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "invalid_count"])
-def test_cache_evidence_compatibility(_cold_gate_evidence, tmp_path, legacy):
+@pytest.mark.parametrize("case", ["legacy", "invalid_count", "not_compared"])
+def test_cache_evidence_compatibility(_cold_gate_evidence, tmp_path, case):
     src, env, _, entry = _cold_gate_evidence
     payload = json.loads(entry.read_text())
-    if legacy:
+    if case == "legacy":
         for key in ("use_cache", "cache_hit", "resolved_cache_dir", "effective_cache_paths",
                     "effective_truncation_comparisons", "effective_pit_comparisons", "adjustment_policy"):
             del payload["gate_result"][key]
+    elif case == "not_compared":
+        for kind in ("truncation", "pit"):
+            for row in payload["gate_result"][f"effective_{kind}_comparisons"]:
+                row.update(completed=False, valid_finite_count=0, skipped_reason="not_compared")
     else:
         payload["gate_result"]["effective_truncation_comparisons"][0]["valid_finite_count"] = -1
     target = tmp_path / "causal_gate_v2" / entry.name
     target.parent.mkdir()
     target.write_text(json.dumps(payload))
     gate, _ = _gate_call(src, "cache", (*env[:3], tmp_path))
-    assert gate.resolved_cache_dir == str(tmp_path) and gate.cache_hit is legacy
-    if legacy:
-        assert gate.effective_pit_comparisons == gate.effective_truncation_comparisons == ()
-    else:
-        assert gate.effective_truncation_comparisons[0]["valid_finite_count"] > 0
+    assert gate.resolved_cache_dir == str(tmp_path) and not gate.cache_hit
+    assert gate.causal_passed and gate.effective_truncation_comparisons[0]["valid_finite_count"] > 0
 
 
 def test_no_cache_isolates_factor_and_restores_settings(tmp_path, _managed_gate_env_mod):
@@ -3586,6 +3587,7 @@ def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_le
     from backtest_and_analysis.evaluation import causal_gate as cg
 
     expected_scope = cg.slot_execution_mode.build_causal_gate_scope(fac)
+    cutoffs = ("2026-01-05", "2026-01-06", "2026-01-07")
     stale_pass_result = cg.CausalGateResult(
         gate_window_years=2.0, effective_gate_window_years=2.0,
         effective_gate_start_date="2026-01-05", effective_gate_end_date="2026-01-07",
@@ -3595,9 +3597,11 @@ def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_le
         candidate_mode="vectorized", resolved_mode="vectorized", resolved_reason="auto_causal_vectorized",
         historical_revision=False, historical_revision_reason="immutable_no_revision",
         checks_performed=("random_time_truncation",), seed=42,
-        truncation_cutoffs=(), pit_sample_cutoffs=(), max_abs_diff=0.0, nan_mismatch_count=0,
+        truncation_cutoffs=cutoffs, pit_sample_cutoffs=(), max_abs_diff=0.0, nan_mismatch_count=0,
         failure_reason=None, mismatched_samples=(), elapsed_sec=0.01, price_scale_invariant=None,
-        effective_truncation_comparisons=(), effective_pit_comparisons=(), adjustment_policy="none",
+        effective_truncation_comparisons=tuple(
+            dict(cutoff=c, completed=True, valid_finite_count=1, skipped_reason=None) for c in cutoffs
+        ), effective_pit_comparisons=(), adjustment_policy="none",
     )
     for stale_key in (legacy_key, v1_key):
         cgc.save_causal_gate_cache(
