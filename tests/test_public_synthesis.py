@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from examples.synthesis_demo import METHODS, run_demo, synthetic_panel, synthetic_price_panel
+from factor_synthesis.qlib_adapter.cv_metrics import CVMetricEvaluator
 from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
 from tools.demo_cli import main
 
@@ -1109,13 +1110,169 @@ def test_public_linear_preset_reaches_ic_fit(name, monkeypatch):
         pd.testing.assert_series_equal(replay, scores.droplevel(0), check_names=False, atol=1e-9)
 
 
-@pytest.mark.parametrize("runtime", [False, True], ids=["yaml", "json"])
-def test_public_ranker_preset_reaches_native_fit(tmp_path, monkeypatch, runtime):
+@pytest.mark.parametrize("model", ["ridge", "lasso", "elasticnet", "quantile_elasticnet", "lightgbm"])
+def test_search_options_reject_wrong_model_and_invalid_values(model, tmp_path):
+    from factor_synthesis.qlib_adapter.qlib_linear_model import QlibLinearWrapper
+    from utils.config.schemas.synthesis import SynthesisMethodConfig, load_synthesis_config_dict
+
+    cfg = {"factor_group": "f"}
+    bad = [("cv_weight_mode", "BAD")]
+    keys = ["top_k_size"]
+    if model == "lightgbm":
+        cfg.update(method=model, lgb_enable_param_search=True)
+        wrapper = QlibLGBWrapper
+        keys.append("lgb_param_search_top_k")
+        bad.append(("param_search_metric", "ic"))
+    else:
+        cfg.update(method="lasso", model_type=model)
+        wrapper = QlibLinearWrapper
+        bad.extend([("lgb_param_search_top_k", 2), ("param_search_metric", "rmse"),
+                    ("lgb_param_search_metric", "ic")])
+    bad.extend((key, k) for key in keys for k in (True, False, 0, -1, 1.5, None))
+    path = tmp_path / "method.json"
+    for key, value in bad:
+        options = {**cfg, key: value}
+        path.write_text(json.dumps(options))
+        with pytest.raises(ValueError, match=key):
+            load_synthesis_config_dict(path, schema=SynthesisMethodConfig)
+        with pytest.raises(ValueError, match=key):
+            SynthesisMethodConfig.model_validate(options)
+        with pytest.raises(ValueError, match=key):
+            wrapper(options)
+
+
+def test_search_options_default_linear_model_rejects_lgb_keys():
+    from factor_synthesis.qlib_adapter.qlib_linear_model import QlibLinearWrapper
+
+    for key, value in [("lgb_param_search_top_k", 2), ("lgb_param_search_metric", "ic")]:
+        with pytest.raises(ValueError, match=key):
+            QlibLinearWrapper({key: value})
+
+
+def test_ranker_search_prefix_with_future_perturbation():
     from factor_synthesis.pipeline import run_lightgbm_synthesis
-    from factor_synthesis.qlib_adapter.cv_metrics import CVMetricEvaluator
+
+    cfg, (synth, x, y, start, end) = _public_training_case("lightgbm")
+    cfg.update(top_k_size=4, lgb_n_jobs=1, lgb_n_estimators=5, lgb_search_cv_folds=2,
+               lgb_search_n_candidates=2, lgb_min_child_samples_grid=[5, 20])
+    dates = x.index.get_level_values("date")
+    cutoff = dates.unique()[-11]
+    before, base = run_lightgbm_synthesis(synth, x.loc[:cutoff], y.loc[:cutoff], start, end, cfg)
+    x.loc[dates > cutoff] *= -1e6
+    y.loc[y.index.get_level_values("date") > cutoff] *= 1e6
+    after, changed = run_lightgbm_synthesis(synth, x, y, start, end, cfg)
+    assert len(before) == 120 and len(after) == 240
+    pd.testing.assert_series_equal(before, after.loc[before.index], check_exact=True)
+    assert base["param_search_info"] == changed["param_search_info"]
+
+
+@pytest.mark.parametrize("k", [1, 8])
+def test_search_options_conflicting_k(k):
+    from factor_synthesis.qlib_adapter.qlib_lgb_model import validate_search_config
+    from utils.config.schemas.synthesis import SynthesisMethodConfig
+
+    cfg = dict(method="lightgbm", factor_group="f", top_k_size=k, lgb_param_search_top_k=4)
+    for validate in (SynthesisMethodConfig.model_validate, validate_search_config, QlibLGBWrapper,
+                     lambda options: CVMetricEvaluator("top_k", options)):
+        with pytest.raises(ValueError, match="top_k_size"):
+            validate(cfg)
+
+
+@pytest.mark.parametrize("options", [
+    {"top_k_size": True}, {"lgb_param_search_top_k": -1}, {"cv_weight_mode": "BAD"},
+])
+def test_search_options_direct_evaluator_rejects_invalid_values(options):
+    with pytest.raises(ValueError, match=next(iter(options))):
+        CVMetricEvaluator("top_k", options)
+
+
+def test_search_options_execution_k_independent_and_valid_weight_modes():
+    from utils.config.schemas.synthesis import SynthesisMethodConfig
+
+    cfg = dict(method="lasso", factor_group="f", top_k_size=2)
+    for mode, expected in [("fixed_k", .15), ("score_weighted", .2)]:
+        cfg["cv_weight_mode"] = mode
+        SynthesisMethodConfig.model_validate(cfg)
+        evaluator = CVMetricEvaluator("top_k", dict(cfg, top_k=1))
+        assert evaluator.evaluate([2, 1, 0], [.2, .1, -.3], [0] * 3) == pytest.approx(expected)
+    assert CVMetricEvaluator("top_k", {"top_k": 1}).top_k == 10
+
+
+def test_search_options_top_k_matches_daily_reference():
+    rng = np.random.default_rng(3836)
+    for k in range(1, 21):
+        pred = rng.integers(0, 5, size=(6, 20))
+        returns = rng.normal(size=pred.shape)
+        returns[1:4, 0] = np.nan
+        expected = []
+        for scores, values in zip(pred, returns):
+            valid = [i for i in range(len(values)) if np.isfinite(values[i])]
+            ranked = sorted(valid, key=lambda i: -scores[i])
+            expected.append(values[ranked[:k]].mean())
+        cfg = dict(lgb_param_search_top_k=k, top_k=99)
+        evaluator = CVMetricEvaluator("topk_return", cfg)
+        actual = evaluator.evaluate(pred.ravel(), returns.ravel(), np.repeat(np.arange(6), 20))
+        assert actual == pytest.approx(np.mean(expected))
+
+
+@pytest.mark.parametrize("ids", [None, [], ["A", None], ["A", np.nan], ["A", pd.NA],
+                                 ["A", ""], ["A", "  "], ["A", "A"]])
+def test_net_dsr_validates_identity_before_filtering(ids):
+    evaluator = CVMetricEvaluator("net_topk_dsr", {"top_k_size": 1})
+    with pytest.raises(ValueError, match="instrument"):
+        evaluator.evaluate([1., 0.], [.01, np.nan], [0, 0], ids)
+
+
+@pytest.mark.parametrize("metric", ["ic", "sharpe"])
+def test_no_turnover_metric_accepts_omitted_ids(metric):
+    evaluator = CVMetricEvaluator(metric, {"top_k_size": 1})
+    score = evaluator.evaluate([3, 2, 1] * 2, [.02, 0, -.01, .01, 0, -.01], [0] * 3 + [1] * 3)
+    assert np.isfinite(score)
+
+
+@pytest.mark.parametrize("ids,fees,golden", [
+    ("A" * 20, .001, .661373), ("AB" * 10, .039, .340163),
+    ("A" * 5 + "B" * 5 + "A" * 10, .005, .628534),
+])
+def test_net_dsr_turnover_and_prefix(ids, fees, golden, monkeypatch):
+    evaluator = CVMetricEvaluator("net_topk_dsr", {"top_k_size": 1, "cv_cost_rate": .001})
+    gross = np.tile([.011, -.009], 10)
+    costs = np.array([.001] + [.002 * (a != b) for a, b in zip(ids, ids[1:])])
+    assert costs.sum() == pytest.approx(fees)
+    observed = []
+    score = evaluator._deflated_sharpe_from_returns
+
+    def capture(net):
+        observed.append(net.to_numpy())
+        return score(net)
+
+    monkeypatch.setattr(evaluator, "_deflated_sharpe_from_returns", capture)
+    dates = np.arange(20)
+    actual = evaluator.evaluate(np.ones(20), gross, dates, list(ids))
+    np.testing.assert_allclose(observed[-1], gross - costs, atol=1e-15)
+    assert actual == pytest.approx(golden, abs=1e-6)
+    for stop in (5, 10, 13):
+        evaluator.evaluate(np.ones(stop), gross[:stop], dates[:stop], list(ids[:stop]))
+        changed = gross.copy()
+        changed[stop:] *= -1e6
+        evaluator.evaluate(np.ones(20), changed, dates, list(ids[:stop] + "Z" * (20 - stop)))
+        np.testing.assert_array_equal(observed[-1][:stop], observed[-2])
+        np.testing.assert_array_equal(observed[-2], observed[0][:stop])
+
+
+@pytest.mark.parametrize("runtime,k_keys", [
+    pytest.param(False, "lgb", id="yaml"), pytest.param(True, "lgb", id="json"),
+    (True, "both"), (True, "generic"),
+])
+def test_public_ranker_preset_reaches_native_fit(tmp_path, monkeypatch, runtime, k_keys):
+    from factor_synthesis.pipeline import run_lightgbm_synthesis
     from utils.config.schemas.synthesis import load_synthesis_config_dict
 
     cfg, args = _public_training_case("lightgbm")
+    if k_keys != "lgb":
+        cfg["top_k_size"] = cfg["lgb_param_search_top_k"]
+    if k_keys == "generic":
+        del cfg["lgb_param_search_top_k"]
     if runtime:
         file = tmp_path / "runtime.json"
         method = dict(cfg, target_winsorize=True, target_winsorize_lower=.2,
@@ -1129,8 +1286,8 @@ def test_public_ranker_preset_reaches_native_fit(tmp_path, monkeypatch, runtime)
 
     def check_top_k(self, pred, truth, dates, instruments):
         value = evaluate(self, pred, truth, dates, instruments)
+        assert self.top_k == 4
         if not metrics:
-            assert self.top_k == cfg["lgb_param_search_top_k"] == 4
             assert self.target_period == cfg["target_period"]
             # Independent daily Top-K mean, preserving input order for ties.
             raw = args[2].loc[dates.unique()].to_numpy().reshape(-1, 12)

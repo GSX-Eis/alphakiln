@@ -12,6 +12,8 @@ import pandas as pd
 import logging
 from scipy.stats import skew, kurtosis, norm
 
+from utils.config.schemas.synthesis import resolve_cv_options
+
 
 RETURN_METRICS = {
     "top_k", "topk_return", "sharpe", "topk_sharpe", "deflated_sharpe", "net_topk_dsr", "gt_score",
@@ -81,8 +83,7 @@ class CVMetricEvaluator:
         self.n_trials = max(1, int(n_trials))
         
         # Extract config values
-        self.top_k = config.get("top_k_size", config.get("lgb_param_search_top_k", 10))
-        self.weight_mode = config.get("cv_weight_mode", "fixed_k")
+        self.top_k, self.weight_mode = resolve_cv_options(config)
         self.top_pct = config.get("cv_top_pct", 0.2)
         self.target_period = config.get("target_period", 1)
         
@@ -146,6 +147,7 @@ class CVMetricEvaluator:
             y_pred: Model predictions
             y_true: Actual returns/values
             dates: Date array for cross-sectional grouping
+            instruments: Nonempty asset IDs, unique per date, required for net_topk_dsr.
             
         Returns:
             float: Metric score (higher is better for all metrics)
@@ -157,6 +159,8 @@ class CVMetricEvaluator:
             raise ValueError("predictions, labels, dates and instruments must be one-dimensional")
         if any(len(values) != len(y_pred) for values in vectors[1:]):
             raise ValueError("predictions, labels, dates and instruments must have equal length")
+        if self.metric == "net_topk_dsr" and (instruments is None or len(instruments) == 0):
+            raise ValueError("net_topk_dsr requires explicit instruments")
         if len(y_pred) == 0:
             return float("-inf")
         
@@ -165,8 +169,16 @@ class CVMetricEvaluator:
             "y_pred": y_pred,
             "y_true": y_true,
             "date": dates,
-            "instrument": instruments if instruments is not None else np.arange(len(y_pred)),
         })
+        if instruments is not None:
+            df["instrument"] = pd.Index(instruments)
+        if self.metric == "net_topk_dsr":
+            # A filtered row must not hide an ambiguous position or turnover cost.
+            ids = df["instrument"]
+            if ids.isna().any() or ids.astype(str).str.strip().eq("").any():
+                raise ValueError("net_topk_dsr requires nonempty instrument IDs")
+            if df.duplicated(["date", "instrument"]).any():
+                raise ValueError("net_topk_dsr requires unique (date, instrument) pairs")
         
         # Drop NaN values
         df = df.dropna()
@@ -274,8 +286,7 @@ class CVMetricEvaluator:
 
         When a trading day has fewer than ``2 * top_k`` valid assets, shrinks
         the effective leg width to ``min(top_k, n // 2)`` so long and short legs
-        never overlap. Days with fewer than 2 valid assets (or ``top_k < 1``)
-        are skipped.
+        never overlap. Days with fewer than 2 valid assets are skipped.
         """
         pred_ranks = df.groupby("date", observed=True)["y_pred"].rank(
             method="first", ascending=False

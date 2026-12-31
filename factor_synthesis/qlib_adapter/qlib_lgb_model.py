@@ -101,20 +101,15 @@ SHARPE_OBJECTIVES = {"sharpe_surrogate", "topk_sharpe"}
 
 
 def validate_search_config(config: dict) -> None:
+    validate_synthesis_options(dict(config, method="lightgbm"))
     enabled = config.get("lgb_enable_param_search", False)
     if not isinstance(enabled, bool):
         raise ValueError("lgb_enable_param_search must be boolean")
-    if config.get("lgb_search_strategy", "adaptive_grid") != "adaptive_grid":
-        raise ValueError("lgb_search_strategy must be adaptive_grid")
     if not enabled:
         return
     if config.get("lgb_backend", "native") != "native":
         raise ValueError("lgb_backend must be native for parameter search")
-    metric = config.get("lgb_param_search_metric", "mse")
-    if not isinstance(metric, str) or metric not in CVMetricEvaluator.SUPPORTED_METRICS | {"mse", "rmse"}:
-        raise ValueError(f"Unknown lgb_param_search_metric: {metric}")
-    for key, minimum in (("lgb_search_cv_folds", 2), ("lgb_search_n_candidates", 1),
-                         ("lgb_param_search_top_k", 1)):
+    for key, minimum in (("lgb_search_cv_folds", 2), ("lgb_search_n_candidates", 1)):
         value = config.get(key, minimum)
         if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
             raise ValueError(f"{key} must be an integer >= {minimum}")
@@ -197,8 +192,10 @@ class QlibLGBWrapper:
                 
             logger: logging.Logger
         """
-        validate_synthesis_options(config)
-        self.config = config
+        validate_search_config(config)
+        self.config = dict(config)
+        if "lgb_param_search_top_k" in self.config:
+            self.config["top_k_size"] = self.config.pop("lgb_param_search_top_k")
         self.logger = logger or logging.getLogger(__name__)
         self.model = None
         self.qlib_model: Optional[LGBModel] = None
@@ -213,7 +210,6 @@ class QlibLGBWrapper:
         if self._is_ranking and self.custom_objective_name:
             raise ValueError("A custom objective cannot be combined with a ranking objective")
 
-        validate_search_config(config)
         self.enable_param_search = config.get('lgb_enable_param_search', False)
         self.param_search_metric = config.get('lgb_param_search_metric', 'mse')
         
