@@ -741,6 +741,8 @@ def _daily_diagnostics(tmp_path, *samples):
     ([-1.25], [-1.5], 2, -1.5),
     ([-1.5], [-1.5], 1, -1.5),
     ([-.99], [-1.], 2, -1.),
+    ([1e6] * 52 + [-1.25], [1e6] * 52 + [-1.5], 2, -1.5),
+    ([1e6] * 52 + [-1., -2.], [-1.5], 2, -1.5),
 ])
 def test_bankrupt_outer_fold_evidence(tmp_path, first, second, worst, drawdown):
     from factor_synthesis.orchestration.rolling_runner import (
@@ -762,6 +764,18 @@ def test_bankrupt_outer_fold_evidence(tmp_path, first, second, worst, drawdown):
     assert saved["summary"]["outer"]["worst_outer_fold"] == selected
     for fold, window in zip(result["outer_folds"], saved["windows"], strict=True):
         assert {k: window["outer_fold"][k] for k in fold} == fold
+
+
+@pytest.mark.parametrize("first,status", [
+    ([1e6] * 52 + [-1.0], "bankrupt"),
+    ([-.99] * 180, "ok"),
+])
+def test_fold_status_survives_nav_range(tmp_path, first, status):
+    result, _ = _daily_diagnostics(tmp_path, first, [-.01] * 5)
+    assert result["outer_folds"][0]["annual_return_status"] == status
+    assert result["outer_folds"][0]["max_drawdown"] == pytest.approx(-1.0)
+    assert result["worst_outer_fold"]["fold"] == 1
+    json.dumps(result, allow_nan=False)
 
 
 def test_outer_fold_status_and_prefix(tmp_path):

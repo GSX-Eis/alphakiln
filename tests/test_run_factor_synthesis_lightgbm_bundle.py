@@ -837,3 +837,108 @@ def test_return_collision_preserves_csv(tmp_path, existing):
         extract_results(runner, portfolio)
     assert (metadata.read_bytes() if metadata.exists() else None) == existing
     assert csv.read_bytes() == b"original\n"
+
+
+@pytest.mark.parametrize("embedded,version,fields", [
+    (False, 2, ("model_file", "model_path")),
+    (False, None, ("model_path",)),
+    (True, 2, ("model_file",)),
+])
+def test_lightgbm_preflight_protects_other_legacy_index(tmp_path, monkeypatch, embedded, version, fields):
+    import json
+    from factor_synthesis.orchestration import rolling_runner as runner
+
+    day = "2025-01-02"
+    model = tmp_path / f"lgb_model_{day}.txt"
+    model.write_bytes(b"legacy model")
+    references = {"model_file": model.name, "model_path": str(model)}
+    index = {"models": [{key: references[key] for key in fields}]}
+    if version is not None:
+        index["experiment_semantics_version"] = version
+    path = tmp_path / ("lgb_model_bundle_old.json" if embedded else "model_index_old.json")
+    path.write_text(json.dumps({"index": index} if embedded else index))
+    # An additional current index cannot release another experiment's reference.
+    current = tmp_path / "model_index_new.json"
+    current.write_text(json.dumps({"experiment_semantics_version": 3, "models": [references]}))
+    plan = SimpleNamespace(synthesis_name="new", method="lightgbm", diagnostics_output_dir=None,
+                           model_output_dir=tmp_path, windows=[SimpleNamespace(train_end_str=day)])
+    monkeypatch.setattr(runner, "prepare_rolling_execution", lambda *args: plan)
+    monkeypatch.setattr(runner, "dispatch_rolling_windows",
+                        lambda *args: pytest.fail("legacy collision reached fit"))
+    with pytest.raises(FileExistsError, match=path.name):
+        runner.run_rolling_window_synthesis(SimpleNamespace(), "new", {})
+    assert model.read_bytes() == b"legacy model"
+    plan.windows[0].train_end_str = "2025-01-03"
+    runner._check_lightgbm_model_writes(plan)
+    plan.windows[0].train_end_str = day
+    path.unlink()
+    runner._check_lightgbm_model_writes(plan)
+
+
+@pytest.mark.parametrize("existing", [None, b'{}', b'{"experiment_semantics_version":2}', b'{'])
+def test_lasso_collision_leaves_replay_cache(tmp_path, existing):
+    from factor_synthesis.orchestration import rolling_runner as runner
+
+    cache = tmp_path / "composite_cache_m.parquet"
+    cache.write_bytes(b"legacy cache")
+    if existing is not None:
+        (tmp_path / "lasso_model_selection_m.json").write_bytes(existing)
+    (tmp_path / "lasso_model_bundle_m.json").write_bytes(b"legacy bundle")
+    (tmp_path / "lasso_weights_m.csv").write_bytes(b"legacy weights")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    synth = SimpleNamespace(logger=logging.getLogger(__name__), config={"output_settings": {
+        "weights_output_dir": str(tmp_path), "composite_factor_prefix": "x"}},
+        _save_composite_cache=lambda *args: cache.write_bytes(b"new cache"))
+    plan = SimpleNamespace(diagnostics_output_dir=tmp_path, method="lasso", synthesis_name="m",
+                           training_factor_names=["a"])
+    state = runner.RollingFitState(all_composite_factors=[pd.Series([1.0])],
+                                   lasso_weight_rows=[pd.Series({"a": 1.0})])
+    with pytest.raises(FileExistsError, match="lasso_model_selection_m"):
+        runner.aggregate_rolling_results(synth, plan, state)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("existing", [None, b'{}', b'{"experiment_semantics_version":2}', b'{'])
+def test_cross_directory_reuse_preserves_legacy_selection(tmp_path, existing):
+    from factor_synthesis.orchestration.bundle_emitter import collect_lasso_model_artifacts
+    from factor_synthesis.orchestration.synthesizer import FactorSynthesizer
+
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    bundle = "lasso_model_bundle_m.json"
+    selection = "lasso_model_selection_m.json"
+    (src / bundle).write_text('{"run":3,"index":{"models":[]}}')
+    (src / selection).write_text('{"experiment_semantics_version":3}')
+    (src / "lasso_weights_m.csv").write_bytes(b"new weights")
+    (src / "composite_cache_m.parquet").write_bytes(b"cache")
+    (dst / bundle).write_text('{"run":2,"index":{"models":[]}}')
+    (dst / "lasso_weights_m.csv").write_bytes(b"legacy weights")
+    if existing is not None:
+        (dst / selection).write_bytes(existing)
+    before = {p.name: p.read_bytes() for p in dst.iterdir()}
+    with pytest.raises(FileExistsError, match=selection):
+        collect_lasso_model_artifacts("m", source_dir=src, dest_dir=dst)
+    synth = object.__new__(FactorSynthesizer)
+    synth.logger = logging.getLogger(__name__)
+    synth.config = {"synthesis_reuse": {"enabled": True, "source_dir": str(src)},
+                    "output_settings": {"weights_output_dir": str(dst)}}
+    with pytest.raises(FileExistsError, match=selection):
+        synth._maybe_reuse_synthesis("m", {}, "lasso")
+    assert {p.name: p.read_bytes() for p in dst.iterdir()} == before
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_lasso_reuse_reads_legacy_in_place_and_copies_current(tmp_path, version):
+    from factor_synthesis.orchestration.bundle_emitter import collect_lasso_model_artifacts
+
+    (tmp_path / "lasso_model_bundle_m.json").write_text('{"index":{"models":[{"train_end":"2025-01-02"}]}}')
+    (tmp_path / "lasso_model_selection_m.json").write_text(
+        '{}' if version == 1 else f'{{"experiment_semantics_version":{version}}}'
+    )
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    dest = tmp_path / "copy" if version == 3 else tmp_path
+    files, models = collect_lasso_model_artifacts("m", source_dir=tmp_path, dest_dir=dest)
+    assert models == [{"train_end": "2025-01-02"}]
+    assert {role for role, _ in files} == {"model_bundle", "model_selection"}
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == before

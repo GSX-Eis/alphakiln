@@ -31,6 +31,7 @@ from factor_synthesis.pipeline.preprocessing import format_panel_time
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
 from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import (
     EXPERIMENT_SEMANTICS_VERSION, check_experiment_output, is_current_experiment,
+    read_experiment_metadata,
 )
 from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
 from utils.config.schemas.synthesis import validate_synthesis_options
@@ -336,6 +337,7 @@ def _lasso_outer_fold_diagnostics(
         if info.get("validation_start")
     )
     folds = []
+    bankrupt = []
     for index, (start, configured_end) in enumerate(windows):
         left = returns.index.searchsorted(start)
         next_start = windows[index + 1][0] if index + 1 < len(windows) else None
@@ -363,16 +365,24 @@ def _lasso_outer_fold_diagnostics(
         folds.append(metrics)
         if fold.empty:
             continue
-        with np.errstate(over="ignore", invalid="ignore"):
-            curve = (1.0 + fold).cumprod()
-            peak = curve.cummax().clip(lower=1.0)
-            drawdown = (curve / peak - 1.0).min()
-            # A later sign reversal can make the ending NAV positive again.
-            if (curve <= 0).any():
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
+            changes = fold.to_numpy(dtype=float)
+            # Only a nonpositive gross return can take an initially positive NAV through zero.
+            if (changes <= -1).any():
                 status, annual_return = "bankrupt", None
+                gross = 1.0 + changes
+                signs = np.cumprod(np.sign(gross))
+                log_size = np.cumsum(np.log(np.abs(gross)), dtype=np.longdouble)
+                log_peak = np.maximum.accumulate(np.where(signs > 0, log_size, 0).clip(min=0))
+                # A zero stays zero. Among negative NAVs the largest magnitude is worst.
+                depth = np.max((log_size - log_peak)[signs < 0], initial=-np.inf)
+                drawdown = -1.0 - float(np.exp(depth))
+                bankrupt.append((depth, metrics))
             else:
-                years = len(fold) / periods_per_year
-                annual_return = _finite_float(curve.iloc[-1] ** (1.0 / years) - 1.0)
+                log_nav = np.log1p(changes).cumsum()
+                log_peak = np.maximum.accumulate(log_nav.clip(min=0))
+                drawdown = np.expm1((log_nav - log_peak).min())
+                annual_return = _finite_float(np.expm1(log_nav[-1] * periods_per_year / len(fold)))
                 status = "ok" if annual_return is not None else "overflow"
             volatility = fold.std()
             metrics.update(
@@ -384,9 +394,9 @@ def _lasso_outer_fold_diagnostics(
                 ),
                 max_drawdown=drawdown,
             )
-    bankrupt = [item for item in folds if item["annual_return_status"] == "bankrupt"]
     if bankrupt:
-        worst = min(bankrupt, key=lambda item: (item["max_drawdown"], item["fold"]))
+        # Compare before rounding or overflow. max keeps the earliest fold on ties.
+        worst = max(bankrupt, key=lambda pair: pair[0])[1]
     else:
         worst = min(
             (item for item in folds if item["annual_return"] is not None),
@@ -1452,6 +1462,17 @@ def _concat_and_dedup_series(
     return combined
 
 
+def _checked_lasso_paths(synth: Any, name: str) -> tuple[Path, Path, Path]:
+    root = Path(synth.config.get("output_settings", {}).get("weights_output_dir", "./results"))
+    selection = root / f"lasso_model_selection_{name}.json"
+    weights = root / f"lasso_weights_{name}.csv"
+    bundle = root / f"lasso_model_bundle_{name}.json"
+    cache_path = getattr(synth, "_composite_cache_path", None)
+    cache = cache_path(name) if cache_path else root / f"composite_cache_{name}.parquet"
+    check_experiment_output(selection, companions=(weights, bundle, cache))
+    return selection, weights, bundle
+
+
 def _persist_lasso_outputs(
     synth: Any, plan: RollingExecutionPlan, state: RollingFitState
 ) -> None:
@@ -1468,14 +1489,9 @@ def _persist_lasso_outputs(
             )
             coef_df = coef_df[~coef_df.index.duplicated(keep="last")]
 
-        output_dir = synth.config.get("output_settings", {}).get(
-            "weights_output_dir", "./results"
-        )
-        os.makedirs(output_dir, exist_ok=True)
-        selection_path = Path(output_dir) / f"lasso_model_selection_{plan.synthesis_name}.json"
-        output_path = Path(output_dir) / f"lasso_weights_{plan.synthesis_name}.csv"
-        bundle_path = Path(output_dir) / f"lasso_model_bundle_{plan.synthesis_name}.json"
-        check_experiment_output(selection_path, companions=(output_path, bundle_path))
+        selection_path, output_path, bundle_path = _checked_lasso_paths(synth, plan.synthesis_name)
+        output_dir = selection_path.parent
+        output_dir.mkdir(parents=True, exist_ok=True)
         coef_df.to_csv(output_path, encoding="utf-8-sig")
         synth.logger.info(f"已保存LASSO权重CSV: {output_path} (形状={coef_df.shape})")
 
@@ -1573,6 +1589,50 @@ def _checked_lightgbm_index_path(plan: RollingExecutionPlan) -> Path:
         path.with_name(f"lgb_model_bundle_{plan.synthesis_name}.json"), embedded_index=True,
     )
     return path
+
+
+def _lightgbm_model_paths(path: Path, index: Any) -> set[Path]:
+    if not isinstance(index, dict) or not isinstance(index.get("models"), list):
+        raise FileExistsError(f"Cannot verify LightGBM model references: {path}")
+    references = set()
+    for model in index["models"]:
+        if not isinstance(model, dict):
+            raise FileExistsError(f"Invalid LightGBM model reference: {path}")
+        for key in ("model_file", "model_path"):
+            ref = model.get(key)
+            if not ref:
+                continue
+            if not isinstance(ref, str):
+                raise FileExistsError(f"Invalid LightGBM model reference: {path}")
+            references.add((path.parent / ref).resolve())
+            # The fitting process may have stored a working-directory-relative path.
+            if key == "model_path":
+                references.add(Path(ref).resolve())
+    return references
+
+
+def _check_lightgbm_model_writes(plan: RollingExecutionPlan) -> None:
+    """Model filenames depend on train_end alone, even across synthesis names."""
+    root = Path(plan.model_output_dir)
+    targets = {root / f"lgb_model_{window.train_end_str}.txt" for window in plan.windows}
+    existing = {path.resolve() for path in targets if path.exists()}
+    if not existing:
+        return
+    verified = set()
+    for pattern, embedded in (("model_index_*.json", False), ("lgb_model_bundle_*.json", True)):
+        for path in root.glob(pattern):
+            metadata = read_experiment_metadata(path)
+            index = metadata.get("index") if embedded else metadata
+            overlap = existing.intersection(_lightgbm_model_paths(path, index))
+            if not overlap:
+                continue
+            if not is_current_experiment(index) or (
+                embedded and "experiment_semantics_version" in metadata and not is_current_experiment(metadata)
+            ):
+                raise FileExistsError(f"Cannot overwrite LightGBM model referenced by {path}")
+            verified.update(overlap)
+    if unverified := existing - verified:
+        raise FileExistsError(f"Cannot verify LightGBM model version: {min(unverified)}")
 
 
 def _preemit_lightgbm_bundle(
@@ -1950,6 +2010,8 @@ def aggregate_rolling_results(
     synth: Any, plan: RollingExecutionPlan, state: RollingFitState
 ) -> None:
     """Stage 3: merge window predictions, persist bundles/artifacts, and evaluate."""
+    if plan.method == "lasso":
+        _checked_lasso_paths(synth, plan.synthesis_name)
     _write_training_window_audits(
         plan.diagnostics_output_dir,
         plan.synthesis_name,
@@ -1968,8 +2030,8 @@ def aggregate_rolling_results(
             f"{synth.config['output_settings']['composite_factor_prefix']}_{plan.synthesis_name}"
         )
         if plan.method == "lasso":
-            synth._save_composite_cache(plan.synthesis_name, final_composite)
             _persist_lasso_outputs(synth, plan, state)
+            synth._save_composite_cache(plan.synthesis_name, final_composite)
         if plan.method == "lightgbm":
             _preemit_lightgbm_bundle(synth, plan, state)
         if plan.method == "lasso":
@@ -2011,7 +2073,10 @@ def run_rolling_window_synthesis(
     # Window fitting can write model files before the final evidence and index.
     if plan.diagnostics_output_dir is not None:
         check_experiment_output(plan.diagnostics_output_dir / "algorithm_model_evidence.json")
+    if plan.method == "lasso":
+        _checked_lasso_paths(synth, plan.synthesis_name)
     if plan.method == "lightgbm" and plan.model_output_dir:
         _checked_lightgbm_index_path(plan)
+        _check_lightgbm_model_writes(plan)
     state = dispatch_rolling_windows(synth, plan)
     aggregate_rolling_results(synth, plan, state)

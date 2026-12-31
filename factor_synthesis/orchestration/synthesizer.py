@@ -2962,7 +2962,7 @@ class FactorSynthesizer:
                 },
             )
             return True
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, FileExistsError, ValueError):
             raise
         except Exception as e:
             self.logger.error(f"[REUSE] 复用合成失败，回退到完整合成: {e}")

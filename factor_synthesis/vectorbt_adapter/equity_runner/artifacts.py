@@ -689,21 +689,29 @@ def _reject_constant(value):
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
+def read_experiment_metadata(path: Path) -> dict:
+    try:
+        metadata = json.loads(
+            path.read_bytes(), object_pairs_hook=_unique_fields, parse_constant=_reject_constant,
+        )
+    except ValueError as exc:
+        raise FileExistsError(f"Invalid experiment metadata: {path}") from exc
+    if not isinstance(metadata, dict):
+        raise FileExistsError(f"Invalid experiment metadata: {path}")
+    return metadata
+
+
 def check_experiment_output(
     path: Path, *, embedded_index: bool = False, companions: tuple[Path, ...] = (),
 ) -> None:
     """Protect historical metadata and its companion files before writing either."""
     try:
-        metadata = json.loads(
-            path.read_bytes(), object_pairs_hook=_unique_fields, parse_constant=_reject_constant,
-        )
+        metadata = read_experiment_metadata(path)
     except FileNotFoundError:
         if any(companion.exists() for companion in companions):
             raise FileExistsError(f"Cannot verify experiment without metadata: {path}") from None
         return
-    except ValueError as exc:
-        raise FileExistsError(f"Invalid experiment metadata: {path}") from exc
-    if embedded_index and isinstance(metadata, dict):
+    if embedded_index:
         if "experiment_semantics_version" in metadata and not is_current_experiment(metadata):
             raise FileExistsError(f"Cannot overwrite incompatible experiment metadata: {path}")
         metadata = metadata.get("index")
