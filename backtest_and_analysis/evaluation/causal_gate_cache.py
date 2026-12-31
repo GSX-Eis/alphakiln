@@ -63,7 +63,12 @@ _SCALAR_CONTRACT_ATTRS = (
     "sort_by ascending rebalance_period_months rebalance_schedule pool_schedule universe_id data_frequency "
     "output_frequency analysis_mode session_view pit_factor_column pit_window price_table fundamental_table "
     "data_bindings data_version db_backend source_policy label_config").split()
+_WINDOW_FIELDS = frozenset({
+    "gate_window_years", "effective_gate_window_years", "effective_gate_start_date",
+    "effective_gate_end_date", "gate_window_expanded", "gate_window_expansion_reason",
+})
 _PAYLOAD_KEYS = frozenset({
+    "window_digest",
     "cache_schema", "cache_key", "gate_result", "verified_prepared_chunk_sizes", "causal_gate_scope",
     "unfiltered_union_verified", "intraday_streaming_verified",
 })
@@ -915,6 +920,8 @@ def build_causal_gate_cache_key(
     factor: Any, *, schema_version: str, requested_mode: str, candidate_mode: str, n_truncations: int,
     n_pit_samples: int, seed: int, rtol: float, atol: float, on_failure: str, chunk_size: int | None,
     has_pit_fallback: bool, has_rev: bool, rev_reason: str,
+    causal_gate_window_years: float | str | None = None,
+    gate_start_date: str | None = None, gate_end_date: str | None = None,
 ) -> str | None:
     """Build deterministic fail-closed cache key for Causal Gate v2, or return None to skip."""
     try:
@@ -990,7 +997,14 @@ def build_causal_gate_cache_key(
             "historical_revision_reason": rev_reason,
             "bar_grid": bool(getattr(getattr(factor, "_frequency_route", None), "bar_grid", False))}
         is_i2d = intraday_streaming.is_intraday_to_daily_bar_slot(factor)
+        from .causal_gate import _gate_windows, _normalize_gate_years
+
+        years = _normalize_gate_years(causal_gate_window_years)
+        if gate_start_date is None or gate_end_date is None:
+            initial = _gate_windows(factor, years)[0]
+            gate_start_date, gate_end_date = initial.start, initial.end
         gate_params = {
+            "causal_gate_window_years": years, "gate_start_date": gate_start_date, "gate_end_date": gate_end_date,
             "factor_name": str(getattr(factor, "factor_name", type(factor).__name__)), "factor_class": _qname(factor),
             "requested_mode": requested_mode, "candidate_mode": candidate_mode, "n_truncations": int(n_truncations),
             "n_pit_samples": int(n_pit_samples), "seed": int(seed),
@@ -1083,6 +1097,10 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _window_digest(cache_key: str, evidence: Mapping[str, Any]) -> str:
+    return _sha256([cache_key, {key: evidence[key] for key in _WINDOW_FIELDS}])
+
+
 def load_causal_gate_cache(
     cache_dir: str | Path, cache_key: str, *, validate_evidence_fn: Callable[[Mapping[str, Any]], None],
     result_cls: type, started: float, require_prepared_chunks: bool = False,
@@ -1100,6 +1118,8 @@ def load_causal_gate_cache(
                 or (set(g) - _OPT_KEYS) not in (fields - _OPT_KEYS, fields - _OPT_KEYS - _NEW_KEYS)):
             return None
         if "probe_comparisons" in g and not _valid_probe_comparisons(g["probe_comparisons"]):
+            return None
+        if pl["window_digest"] != _window_digest(cache_key, g):
             return None
         validate_evidence_fn(g)
         if "adjustment_policy" in g:
@@ -1147,7 +1167,7 @@ def load_causal_gate_cache(
             **g, **{k: tuple(g[k]) for k in _GATE_TUPLE_KEYS}, "mismatched_samples": tuple(samples),
             "max_abs_diff": (float(max_diff) if max_diff is not None else None),
             "elapsed_sec": time.perf_counter() - started}), cs, validated_scope, unfiltered_union_verified, intraday_streaming_verified
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, json.JSONDecodeError) as exc:
         logger.debug("Ignoring invalid causal gate cache %s: %s", target, exc)
         return None
 
@@ -1163,9 +1183,11 @@ def save_causal_gate_cache(
     subdir, tmp_path = Path(cache_dir) / _CACHE_SUBDIR, None
     target = subdir / f"{cache_key}.json"
     try:
+        evidence = result.to_dict()
         serialized = _json_dumps({
+            "window_digest": _window_digest(cache_key, evidence),
             "cache_schema": _CACHE_SCHEMA, "cache_key": cache_key,
-            "gate_result": result.to_dict(), "verified_prepared_chunk_sizes": verified_prepared_chunk_sizes,
+            "gate_result": evidence, "verified_prepared_chunk_sizes": verified_prepared_chunk_sizes,
             "causal_gate_scope": (dict(causal_gate_scope) if causal_gate_scope is not None else None),
             "unfiltered_union_verified": (bool(unfiltered_union_verified) if unfiltered_union_verified is not None else None),
             "intraday_streaming_verified": (dict(intraday_streaming_verified) if intraday_streaming_verified is not None else None),

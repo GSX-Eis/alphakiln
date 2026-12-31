@@ -4801,3 +4801,89 @@ def test_frozen_range_levels_stay_lazy_and_independent(sliced):
         assert idx.levels[1].values.shape == (4,)
         pd.testing.assert_index_equal(idx, index, exact=True)
     pd.testing.assert_index_equal(frozen.slice_checkout(1, 3).index, index[1:3], exact=True)
+
+
+@pytest.fixture(scope="module", params=["1d", "5min"])
+def _window_batch(request, _nere3726_f2_4_slot_1d, _nere3769_slot_5m):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    frequency = request.param
+    slot, days = _nere3769_slot_5m if frequency == "5min" else _nere3726_f2_4_slot_1d
+    both = ["000001.XSHE", "000002.XSHE"]
+    pools = {days[0]: both, days[-3]: both[:1], days[-2]: both}
+    seen = set()
+
+    def values(factor, data, col):
+        seen.add((factor.factor_name, factor.start_date, cg.get_active_batch_causal_gate_context() is not None))
+        wide = data.pivot(index="timestamp_utc", columns="instrument_id", values=col).sort_index()
+        if factor.factor_name == "leak":
+            out = wide.shift(-1)
+        else:
+            out = wide.rolling(5 if factor.factor_name == "long" else 1).mean()
+        return out.stack(future_stack=True).rename("factor_value").reset_index()
+
+    class Minute(_Nere3768TwoStage5mFactor):
+        def _get_cache_inputs(self):
+            return super()._get_cache_inputs()
+
+        def calculate_daily_from_reduced(self, daily_panel):
+            return values(self, daily_panel, "ret_intra")
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+
+        def _get_cache_inputs(self):
+            return {}
+
+        def calculate_factor(self, data):
+            return values(self, data, "close")
+
+    cls = Minute if frequency == "5min" else Daily
+    kwargs = {"chunk_sessions": 6} if frequency == "5min" else {}
+    factors = [cls(None, name, days[0], days[-1], slot=slot, data_frequency=frequency, **kwargs,
+                   output_frequency="1d", analysis_mode="cross_sectional", use_dynamic_pool=True,
+                   dynamic_pool_mode="factor", stock_pools_by_period=pools)
+               for name in ("clean", "long", "leak")]
+    # Scale only the session floor to fit the native mini DB. Share the batch across both checks.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cg, "MIN_CAUSAL_GATE_TARGET_SESSIONS", 4)
+        batch = cg.batch_verify_factor_causality(factors, causal_gate_window_years=0.01, use_cache=False,
+                                                 n_truncations=1, n_pit_samples=1)
+    return batch, factors, days, pools, seen
+
+
+def test_window_batch_isolates_retries(_window_batch):
+    batch, factors, days, pools, seen = _window_batch
+    clean, long, leak = batch.results
+    assert clean.ok and not clean.gate_window_expanded
+    assert batch.stats["hits"] > 0 and batch.stats["baseline_hits"] > 0
+    assert long.ok and long.gate_window_expanded and long.effective_gate_start_date == days[0]
+    assert any(r["completed"] for r in long.effective_truncation_comparisons)
+    assert not leak.ok and not leak.gate_window_expanded and "lookahead" in leak.failure_reason
+    assert ("long", days[0], False) in seen and ("clean", days[-4], True) in seen
+    assert all(f.start_date == days[0] and f.stock_pools_by_period == pools for f in factors)
+
+
+def test_window_batch_reentry(_window_batch):
+    batch, factors, days, pools, _ = _window_batch
+    for day in days[-3:-1]:
+        assert set(factors[0].get_stock_pool_for_date(day)) == set(pools[day])
+    probe = batch.results[0].probe_comparisons["dynamic_pool_out_of_pool_isolation"]
+    assert probe["passed"] and probe["valid_finite_count"] > 0
+
+
+def test_window_batch_retries_single_observation(_window_batch, monkeypatch):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    _, factors, days, _, _ = _window_batch
+    # One session cannot supply an interior cutoff on either native route.
+    monkeypatch.setattr(cg, "MIN_CAUSAL_GATE_TARGET_SESSIONS", 1)
+    batch = cg.batch_verify_factor_causality(
+        factors[:2], causal_gate_window_years=0.004, use_cache=False, apply_to_factor=False,
+        n_truncations=1, n_pit_samples=1,
+    )
+    for gate in batch.results:
+        assert gate.ok and gate.gate_window_expanded and gate.effective_gate_start_date == days[0]
+        assert gate.gate_window_expansion_reason == "insufficient_observed_cutoffs"
+        assert any(r["completed"] for r in gate.effective_truncation_comparisons)

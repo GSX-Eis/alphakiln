@@ -573,6 +573,12 @@ def test_s3_3_incomplete_and_corrupt_attempt_rejection(
 # ---------------------------------------------------------------------------
 # S3-4: causal_gate_cache determinism + fsync atomic writes (fast + slow MP)
 # ---------------------------------------------------------------------------
+def _cache_window_evidence(start_date: str, end_date: str) -> dict[str, Any]:
+    return dict(gate_window_years=2.0, effective_gate_window_years=2.0,
+                effective_gate_start_date=start_date, effective_gate_end_date=end_date,
+                gate_window_expanded=False, gate_window_expansion_reason=None)
+
+
 def test_fast_causal_gate_cache_determinism_and_atomic_fsync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_market_db: tuple[Path, SessionCalendar, list[str], str, str],
 ) -> None:
@@ -592,6 +598,7 @@ def test_fast_causal_gate_cache_determinism_and_atomic_fsync(
         encoding="utf-8",
     )
     sample_res = CausalGateResult(
+        **_cache_window_evidence(start_date, end_date),
         schema_version="causal_fast_path_gate.v2", ok=True, causal_passed=True, status="verified_fast_path",
         factor_name="s3_4_fast", factor_class="FastCleanCacheFactor", fast_path_requested=True, fast_path_allowed=True,
         requested_mode="auto", candidate_mode="slot_fast", resolved_mode="slot_fast",
@@ -656,6 +663,7 @@ def test_s3_4_causal_gate_cache_cross_process_determinism_and_atomic_fsync(
     )
 
     sample_dict: dict[str, Any] = {
+        **_cache_window_evidence(start_date, end_date),
         "schema_version": "causal_fast_path_gate.v2", "ok": True, "causal_passed": True, "status": "verified_fast_path",
         "factor_name": "s3_4_fac", "factor_class": "CleanCacheFactor", "fast_path_requested": True, "fast_path_allowed": True,
         "requested_mode": "auto", "candidate_mode": "slot_fast", "resolved_mode": "slot_fast",
@@ -708,6 +716,7 @@ def test_s3_4_causal_gate_cache_cross_process_determinism_and_atomic_fsync(
     ]
 
     sample_res = CausalGateResult(
+        **_cache_window_evidence(start_date, end_date),
         schema_version="causal_fast_path_gate.v2", ok=True, causal_passed=True, status="verified_fast_path",
         factor_name="s3_4_fac", factor_class="CleanCacheFactor", fast_path_requested=True, fast_path_allowed=True,
         requested_mode="auto", candidate_mode="slot_fast", resolved_mode="slot_fast",
