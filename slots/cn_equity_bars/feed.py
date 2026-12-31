@@ -170,34 +170,34 @@ class CnEquityBarFeed:
         wk_adj['week_sid'] = pd.to_datetime(wk_adj['td']).dt.date.map(day_to_week)
         wk_adj = wk_adj.dropna(subset=['week_sid'])
         split_pairs = {k for k, g in wk_adj.groupby(['instrument_id', 'week_sid']) if g['factor'].nunique(dropna=False) > 1}
-        if not split_pairs:
+        assert_unique_join_keys(self.connection, 'equity_daily_limits_and_halt', instruments=ids, start_date=lo, end_date=hi)
+        halted_days = set(self.connection.execute(
+            'SELECT instrument_id, CAST(trade_date AS DATE)::VARCHAR FROM main.equity_daily_limits_and_halt '
+            'WHERE instrument_id IN (SELECT unnest(?)) AND CAST(trade_date AS DATE) BETWEEN ? AND ? '
+            'AND CAST(paused AS BOOLEAN)', [ids, lo, hi],
+        ).fetchall())
+        # A full halt requires confirmation on the anchor and every other open session.
+        full_halts = {
+            (inst, sid) for inst, sid in halted_days
+            if sid in week_days and all((inst, d) in halted_days for d in week_days[sid])
+        }
+        if not split_pairs and not full_halts:
             return self._adjust_pit_frame(raw)
         split_ids = sorted({inst for inst, _ in split_pairs})
-        assert_unique_join_keys(self.connection, 'equity_daily_limits_and_halt', instruments=split_ids, start_date=lo, end_date=hi)
-        halted_days = {
-            (i, sid) for i, sid, p in self.connection.execute(
-                'SELECT instrument_id, CAST(trade_date AS DATE)::VARCHAR, CAST(paused AS BOOLEAN) '
-                'FROM main.equity_daily_limits_and_halt WHERE instrument_id IN (SELECT unnest(?)) AND CAST(trade_date AS DATE) BETWEEN ? AND ?',
-                [split_ids, lo, hi],
-            ).fetchall() if p is True
-        }
         wk_open_utc = min(self.calendar.session_on(days[0]).segments[0][0] for days in week_days.values() if days)
         daily = self._query(split_ids, Frequency.parse('1d'), wk_open_utc, as_of, split_week_daily=True)
         out = raw.copy()
-        out['_full_week_halt'] = False
-        for idx, row in out.iterrows():
+        keys = pd.MultiIndex.from_frame(out[['instrument_id', 'session_id']])
+        out['_full_week_halt'] = keys.isin(full_halts)
+        halted = out['_full_week_halt']
+        # Synthetic zeros would count as observations and require a PIT factor.
+        out.loc[halted, ['open', 'high', 'low', 'close', 'volume', 'money']] = np.nan
+        out.loc[halted, 'paused'] = 1.0
+        out.loc[halted, 'is_complete'] = False
+        for idx, row in out.loc[keys.isin(split_pairs - full_halts)].iterrows():
             key = (row['instrument_id'], row['session_id'])
-            if key not in split_pairs:
-                continue
             # Confirmed halts cover the calendar but contribute no daily observations.
             expected = [d for d in week_days[key[1]] if (key[0], d) not in halted_days]
-            if not expected:
-                # Synthetic zeros would count as observations and require a PIT factor.
-                out.loc[idx, ['open', 'high', 'low', 'close', 'volume', 'money']] = np.nan
-                out.loc[idx, '_full_week_halt'] = True
-                out.loc[idx, 'paused'] = 1.0
-                out.loc[idx, 'is_complete'] = False
-                continue
             sub = daily.loc[(daily['instrument_id'] == key[0]) & (daily['session_id'].isin(expected))].sort_values('timestamp_utc')
             observed = set(sub['session_id'])
             missing = [d for d in expected if d not in observed]
