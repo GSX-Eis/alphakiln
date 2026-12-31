@@ -1647,3 +1647,13 @@ def test_active_benchmark_resolves_normalized_fixed_label(source):
         cfg[source] = label
         assert CVMetricEvaluator("sharpe", cfg).annualization_factor == pytest.approx(np.sqrt(1460))
     assert resolve_label_annualization(root, cfg, None, "1h")["effective_periods_per_year"] == 1460
+
+
+@pytest.mark.parametrize("filters", [None, [2], "legacy"])
+def test_weekly_label_treats_non_dict_calendar_filters_as_empty(filters):
+    root = {"calendar_filters": filters,
+            "label_definition": {"mode": "next_rebalance_open"},
+            "performance_evaluation": {"top_k_strategy": {"rebalance_freq": "weekly"}}}
+    expected = resolve_label_annualization({**root, "calendar_filters": {}}, {}, None, "1d")
+    assert expected["effective_periods_per_year"] == 52
+    assert resolve_label_annualization(root, {}, None, "1d") == expected

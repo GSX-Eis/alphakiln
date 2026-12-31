@@ -83,6 +83,8 @@ def resolve_label_annualization(root, config, slot, frequency, calendar=None):
     from utils.stock_pool_schedule import load_pool_policy, resolve_schedule
 
     filters = root.get("calendar_filters", {})
+    if not isinstance(filters, dict):
+        filters = {}
     if filters.get("apply_to_backtest", True) and parse_skip_rules(filters.get("skip_months")):
         # Skipped entries and forced exits depend on the execution price calendar.
         raise ValueError("Cannot determine annualization for rebalance labels with active skip windows")
