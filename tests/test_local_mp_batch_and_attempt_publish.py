@@ -22,6 +22,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from _local_mp_batch_fixtures import (
+    SyntheticBar1dLookaheadFactor as _SyntheticBar1dLookaheadFactor,
     SyntheticBar1dRatioFactor as _SyntheticBar1dRatioFactor,
     SyntheticScaleFactor as _SyntheticScaleFactor,
     SyntheticTwoStage5MinFactor as _SyntheticTwoStage5MinFactor,
@@ -2066,3 +2067,527 @@ def test_g2b_r2_stage_budget_rejection_cannot_be_published(
     with pytest.raises(AttemptPublishError):
         store.publish_isolated_attempts("mac_stage", calendar=cal)
     assert store.verify_store()["batch_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# NERE-3765 (Improvement B): C1..C7 default batch causal gate, anti-shattering
+# homogeneous sharding, and bounded LPT duration-aware scheduling (I1/I2/I4/I7)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("frequency", ["1d", "5min"])
+def test_nere3765_c1_default_batch_causal_gate_shared_reads_and_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+    frequency: str,
+) -> None:
+    """C1 (I1/I2): verify_batch_fn=None invokes batch_verify_factor_causality with 1 raw bar read and matches solo parity."""
+    from backtest_and_analysis.evaluation import batch_causal_gate as bcg_mod
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.market_factor.bridge import save_factor_values
+
+    db_path, all_days = _native_cn_equity_bar_db
+    days = all_days[:5]
+    insts = ["000001.XSHE", "000002.XSHE"]
+    gate_kw = {"n_truncations": 1, "n_pit_samples": 1, "seed": 42, "use_cache": False}
+    specs = [("b_f1", 2, 1.0), ("b_f2", 3, -0.5)] if frequency == "1d" else [("b_5m_1", 2, 1.0), ("b_5m_2", 3, -0.5)]
+
+    def _build_factor(slot: Any, fid: str, w: int, wt: float, cache_dir: str) -> FactorBase:
+        if frequency == "1d":
+            return _SyntheticBar1dRatioFactor(
+                None, fid, days[0], days[-1], stock_pool=insts, slot=slot,
+                data_frequency="1d", analysis_mode="cross_sectional",
+                cache_dir=cache_dir, window=w, weight=wt,
+            )
+        return _SyntheticTwoStage5MinFactor(
+            None, fid, days[0], days[-1], stock_pool=insts, slot=slot,
+            data_frequency="5min", output_frequency="1d", analysis_mode="cross_sectional",
+            cache_dir=cache_dir, chunk_sessions=len(days), window_days=w, weight=wt,
+        )
+
+    # Solo reference using verify_factor_causality one by one.
+    ref_store = MarketFactorValueStore(tmp_path / f"ref_{frequency}", write_owner=f"c1-ref-{frequency}")
+    with open_worker_readonly_duckdb(db_path, memory_limit_mb=256) as conn:
+        ref_slot = build_cn_equity_bars(conn, frequency=frequency)
+        for fid, w, wt in specs:
+            fac = _build_factor(ref_slot, fid, w, wt, str(tmp_path / f"ref_cache_{frequency}"))
+            try:
+                gres = verify_factor_causality(fac, **gate_kw)
+                assert gres.ok and gres.causal_passed
+                save_factor_values(fac, ref_store, factor_values=fac.get_factor_values(), factor_id=fid)
+            finally:
+                fac.close()
+
+    # Default run_local_mp_batch(..., verify_batch_fn=None) path.
+    batch_calls: list[int] = []
+    orig_batch_verify = bcg_mod.batch_verify_factor_causality
+
+    def _spy_batch_verify(factors: Any, **kwargs: Any) -> Any:
+        batch_calls.append(len(factors))
+        return orig_batch_verify(factors, **kwargs)
+
+    monkeypatch.setattr(bcg_mod, "batch_verify_factor_causality", _spy_batch_verify)
+
+    read_state: dict[str, Any] = {"slot": None, "raw_reads": 0}
+
+    def _factory(task: FactorBatchTask, conn: Any) -> FactorBase:
+        if read_state["slot"] is None:
+            slot = build_cn_equity_bars(conn, frequency=frequency)
+            orig_raw = slot.bar_feed.read_raw_signal_bars
+
+            def _counted_raw(*args: Any, **kwargs: Any) -> Any:
+                read_state["raw_reads"] += 1
+                return orig_raw(*args, **kwargs)
+
+            slot.bar_feed.read_raw_signal_bars = _counted_raw  # type: ignore[method-assign]
+            read_state["slot"] = slot
+        p = task.payload
+        return _build_factor(read_state["slot"], task.factor_id, p["w"], p["wt"], p["cache_dir"])
+
+    tasks = [
+        FactorBatchTask(fid, frequency, f"cn_eq_{frequency}", {"w": w, "wt": wt, "cache_dir": str(tmp_path / f"bat_cache_{frequency}")})
+        for fid, w, wt in specs
+    ]
+    bat_store = MarketFactorValueStore(tmp_path / f"bat_{frequency}", write_owner=f"c1-bat-{frequency}")
+    cfg = LocalMpBatchConfig(max_workers=1, worker_memory_limit_mb=256, verify_causality=True, causal_gate_kwargs=gate_kw)
+    res = run_local_mp_batch(
+        tasks, store=bat_store, run_id=f"c1_{frequency}", factor_factory=_factory,
+        config=cfg, duckdb_path=db_path, verify_batch_fn=None,
+    )
+    assert res.ok is True, res.errors
+    assert batch_calls == [len(specs)]
+    assert read_state["raw_reads"] == 1
+    assert bat_store.verify_store()["ok"] is True
+
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+    got_df = bat_store.read_factor_values().sort_values(keys).reset_index(drop=True)
+    ref_df = ref_store.read_factor_values().sort_values(keys).reset_index(drop=True)
+    _assert_bitwise_fp64_parity(got_df, ref_df, keys)
+
+
+def test_nere3765_c2_default_batch_gate_rejects_lookahead_zero_degradation(
+    tmp_path: Path,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+) -> None:
+    """C2 (I1): verify_batch_fn=None publishes healthy factor and rejects shift(-1) look-ahead factor at stage='causal_gate'."""
+    from slots.cn_equity_bars import build_cn_equity_bars
+
+    db_path, all_days = _native_cn_equity_bar_db
+    days = all_days[:5]
+    insts = ["000001.XSHE", "000002.XSHE"]
+    slot_box: list[Any] = []
+
+    def _factory(task: FactorBatchTask, conn: Any) -> FactorBase:
+        if not slot_box:
+            slot_box.append(build_cn_equity_bars(conn, frequency="1d"))
+        cls = _SyntheticBar1dLookaheadFactor if task.payload["cheat"] else _SyntheticBar1dRatioFactor
+        return cls(
+            None, task.factor_id, days[0], days[-1], stock_pool=insts, slot=slot_box[0],
+            data_frequency="1d", analysis_mode="cross_sectional", cache_dir=str(tmp_path / "cache"),
+        )
+
+    tasks = [
+        FactorBatchTask("healthy_1d", "1d", "cn_eq", {"cheat": False}),
+        FactorBatchTask("cheat_lookahead", "1d", "cn_eq", {"cheat": True}),
+    ]
+    store = MarketFactorValueStore(tmp_path / "store", write_owner="c2-i1")
+    cfg = LocalMpBatchConfig(
+        max_workers=1, worker_memory_limit_mb=256, verify_causality=True,
+        causal_gate_kwargs={"n_truncations": 1, "n_pit_samples": 1, "seed": 42, "use_cache": False},
+    )
+    res = run_local_mp_batch(
+        tasks, store=store, run_id="c2_i1", factor_factory=_factory,
+        config=cfg, duckdb_path=db_path, verify_batch_fn=None,
+    )
+    assert res.ok is False
+    assert len(res.errors) == 1
+    assert res.errors[0]["factor_id"] == "cheat_lookahead"
+    assert res.errors[0]["stage"] == "causal_gate"
+    assert res.errors[0]["error"]
+    assert store.verify_store()["ok"] is True
+    published = store.read_factor_values()
+    assert set(published["factor_id"].unique()) == {"healthy_1d"}
+    assert published["factor_value"].notna().any()
+
+
+def test_nere3765_c3_c5_anti_shattering_and_single_group_parallelism() -> None:
+    """C3 & C5: multi-group homogeneous tasks stay batched without shattering; single 2-task group still splits across 2 workers."""
+    # C3: 2 homogeneous groups x 3 factors, max_workers=2, batch_size=10 -> exactly 2 shards of 3.
+    tasks_c3 = [
+        *[FactorBatchTask(f"ga_{i}", "1d", "pool_a") for i in range(3)],
+        *[FactorBatchTask(f"gb_{i}", "1d", "pool_b") for i in range(3)],
+    ]
+    shards_c3 = route_factor_shards(tasks_c3, max_workers=2, batch_size=10)
+    assert len(shards_c3) == 2
+    assert [len(s) for s in shards_c3] == [3, 3]
+    assert {tuple(t.pool_key for _, t in s) for s in shards_c3} == {("pool_a",) * 3, ("pool_b",) * 3}
+
+    # Anti-shattering on mild imbalance (3 vs 2 equal-weight tasks) and single-dominant outlier ([100, 1, 1] vs [1, 1]).
+    mild_tasks = [
+        *[FactorBatchTask(f"ma_{i}", "1d", "pool_a") for i in range(3)],
+        *[FactorBatchTask(f"mb_{i}", "1d", "pool_b") for i in range(2)],
+    ]
+    assert [len(s) for s in route_factor_shards(mild_tasks, max_workers=2, batch_size=10)] == [3, 2]
+
+    outlier_tasks = [
+        FactorBatchTask("oa_0", "1d", "pool_a", estimated_duration_s=100.0),
+        FactorBatchTask("oa_1", "1d", "pool_a", estimated_duration_s=1.0),
+        FactorBatchTask("oa_2", "1d", "pool_a", estimated_duration_s=1.0),
+        FactorBatchTask("ob_0", "1d", "pool_b", estimated_duration_s=1.0),
+        FactorBatchTask("ob_1", "1d", "pool_b", estimated_duration_s=1.0),
+    ]
+    assert [len(s) for s in route_factor_shards(outlier_tasks, max_workers=2, batch_size=10)] == [3, 2]
+
+    # C5: single homogeneous group of 2 tasks with max_workers=2, batch_size=10 -> 2 shards (parallelism preserved).
+    tasks_c5 = [FactorBatchTask("s_1", "1d", "pool_cn"), FactorBatchTask("s_2", "1d", "pool_cn")]
+    shards_c5 = route_factor_shards(tasks_c5, max_workers=2, batch_size=10)
+    assert len(shards_c5) == 2
+    assert [len(s) for s in shards_c5] == [1, 1]
+
+
+def test_nere3765_c4_homogeneous_revision_and_adjustment_isolation() -> None:
+    """C4: identical (frequency, pool_key) with different data_revision or adjustment_key never share a shard."""
+    tasks = [
+        FactorBatchTask("r1_pit_a", "1d", "pool_cn", data_revision="rev_1", adjustment_key="pit"),
+        FactorBatchTask("r1_pit_b", "1d", "pool_cn", data_revision="rev_1", adjustment_key="pit"),
+        FactorBatchTask("r2_pit_a", "1d", "pool_cn", data_revision="rev_2", adjustment_key="pit"),
+        FactorBatchTask("r1_raw_a", "1d", "pool_cn", data_revision="rev_1", adjustment_key="raw"),
+        FactorBatchTask("none_a", "1d", "pool_cn"),
+    ]
+    shards = route_factor_shards(tasks, max_workers=2, batch_size=10)
+    assert len(shards) == 4
+    shard_sigs = [{(t.frequency, t.pool_key, t.data_revision or "", t.adjustment_key or "") for _, t in s} for s in shards]
+    assert all(len(sig) == 1 for sig in shard_sigs)
+    assert len({next(iter(sig)) for sig in shard_sigs}) == 4
+    assert [len(s) for s in shards][0] == 2
+
+
+@pytest.mark.parametrize(
+    ("bad_kwargs", "match"),
+    [
+        ({"data_revision": ""}, "data_revision"),
+        ({"data_revision": "   "}, "data_revision"),
+        ({"data_revision": 123}, "data_revision"),
+        ({"adjustment_key": ""}, "adjustment_key"),
+        ({"adjustment_key": "\t\n"}, "adjustment_key"),
+        ({"adjustment_key": 456}, "adjustment_key"),
+        ({"estimated_duration_s": 0}, "estimated_duration_s"),
+        ({"estimated_duration_s": -1.0}, "estimated_duration_s"),
+        ({"estimated_duration_s": float("nan")}, "estimated_duration_s"),
+        ({"estimated_duration_s": float("inf")}, "estimated_duration_s"),
+        ({"estimated_duration_s": float("-inf")}, "estimated_duration_s"),
+        ({"estimated_duration_s": True}, "estimated_duration_s"),
+        ({"estimated_duration_s": False}, "estimated_duration_s"),
+        ({"estimated_duration_s": "2.0"}, "estimated_duration_s"),
+    ],
+)
+def test_nere3765_c4_c6_task_field_validation_fail_closed(bad_kwargs: dict[str, Any], match: str) -> None:
+    """C4 & C6: invalid data_revision, adjustment_key, or estimated_duration_s fail closed with ValueError."""
+    with pytest.raises(ValueError, match=match):
+        FactorBatchTask("valid_fid", "1d", "pool_cn", **bad_kwargs)
+
+
+def test_nere3765_c6_lpt_balanced_packing_dispatch_order_and_duration_hints() -> None:
+    """C6: bounded LPT packs uneven weights better than sequential slicing, dispatches descending deterministically, and honors duration_hints."""
+    # Single group uneven weights: [100, 90, 20, 15, 10, 5], batch_size=4, max_workers=2.
+    raw_weights = [100.0, 90.0, 20.0, 15.0, 10.0, 5.0]
+    tasks = [
+        FactorBatchTask(f"w_{i}", "1d", "pool_cn", estimated_duration_s=w)
+        for i, w in enumerate(raw_weights)
+    ]
+    shards_a = route_factor_shards(tasks, max_workers=2, batch_size=4)
+    shards_b = route_factor_shards(tasks, max_workers=2, batch_size=4)
+    assert shards_a == shards_b
+    assert len(shards_a) == 2
+    assert all(len(s) <= 4 for s in shards_a)
+    shard_totals = [sum(float(t.estimated_duration_s or 1.0) for _, t in s) for s in shards_a]
+    seq_max = max(sum(raw_weights[:3]), sum(raw_weights[3:]))
+    assert shard_totals == [120.0, 120.0]
+    assert max(shard_totals) < seq_max
+
+    # Cross-group heavy/light mix: heavy group splits cleanly to cut makespan; output shards strictly weight-descending.
+    mixed = [
+        *[FactorBatchTask(f"light_{i}", "1d", "pool_light", estimated_duration_s=10.0) for i in range(2)],
+        *[FactorBatchTask(f"heavy_{i}", "1d", "pool_heavy", estimated_duration_s=100.0) for i in range(4)],
+    ]
+    mixed_shards = route_factor_shards(mixed, max_workers=2, batch_size=10)
+    mixed_totals = [sum(float(t.estimated_duration_s or 1.0) for _, t in s) for s in mixed_shards]
+    assert mixed_totals == [200.0, 200.0, 20.0]
+    assert mixed_totals == sorted(mixed_totals, reverse=True)
+
+    # duration_hints overrides task.estimated_duration_s and controls dispatch order.
+    override_tasks = [
+        FactorBatchTask("slow_default", "1d", "pool_a", estimated_duration_s=100.0),
+        FactorBatchTask("fast_default", "1d", "pool_b", estimated_duration_s=5.0),
+    ]
+    overridden = route_factor_shards(
+        override_tasks, max_workers=2, batch_size=10,
+        duration_hints={"slow_default": 2.0, "fast_default": 50.0},
+    )
+    assert [[t.factor_id for _, t in s] for s in overridden] == [["fast_default"], ["slow_default"]]
+
+
+@pytest.mark.parametrize("bad_weight", [0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True, False, None, "3.0"])
+def test_nere3765_c6_invalid_duration_hints_fail_closed(bad_weight: Any) -> None:
+    """C6: non-finite, <=0, bool, or non-numeric duration_hints fail closed with ValueError."""
+    tasks = [FactorBatchTask("f_a", "1d", "pool_cn")]
+    with pytest.raises(ValueError, match="duration_hints"):
+        route_factor_shards(tasks, max_workers=2, batch_size=4, duration_hints={"f_a": bad_weight})
+
+
+@pytest.mark.parametrize("mode", ["1w", "2w", "i7_scaled_1w"])
+def test_nere3765_c7_kwargs_passthrough_and_i4_i7_1w_vs_2w_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+    _f1_1_reference_values: tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], pd.DataFrame],
+    mode: str,
+) -> None:
+    """C7 (I4/I7): explicit batch_size/max_entries/seed kwargs pass cleanly without TypeError; 1w, 2w, and scaled (P*k, V/k) match."""
+    import shutil
+    from slots.cn_equity_bars import build_cn_equity_bars
+    from utils.data_revision import advance_revision
+
+    src_db, _ = _native_cn_equity_bar_db
+    days, insts, pools, specs, ref_df = _f1_1_reference_values
+
+    if mode == "2w":
+        class _InlinePool:
+            def __init__(self, *, max_workers: int, mp_context: Any, initializer: Any, initargs: tuple[Any, ...]) -> None:
+                self.max_workers = max_workers
+                initializer(*initargs)
+
+            def __enter__(self) -> _InlinePool:
+                return self
+
+            def __exit__(self, *args: Any) -> bool:
+                return False
+
+            def submit(self, fn: Any, *args: Any, **kwargs: Any) -> concurrent.futures.Future[Any]:
+                fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+                try:
+                    fut.set_result(fn(*args, **kwargs))
+                except BaseException as exc:
+                    fut.set_exception(exc)
+                return fut
+
+        monkeypatch.setattr(local_mp_batch_mod.concurrent.futures, "ProcessPoolExecutor", _InlinePool)
+
+    db = src_db
+    if mode == "i7_scaled_1w":
+        db = tmp_path / "scaled_c7.duckdb"
+        scale_k = 3.7
+        shutil.copy2(src_db, db)
+        with duckdb.connect(str(db)) as conn:
+            conn.execute(
+                "UPDATE main.market_bars_1d SET open = open * ?, high = high * ?, low = low * ?, close = close * ?, volume = volume / ?",
+                [scale_k, scale_k, scale_k, scale_k, scale_k],
+            )
+            conn.execute(
+                "UPDATE main.equity_daily_limits_and_halt SET pre_close = pre_close * ?, high_limit = high_limit * ?, low_limit = low_limit * ?",
+                [scale_k, scale_k, scale_k],
+            )
+            advance_revision(conn)
+
+    slots_by_conn: dict[int, Any] = {}
+
+    def _factory(task: FactorBatchTask, conn: Any) -> FactorBase:
+        slot = slots_by_conn.get(id(conn))
+        if slot is None:
+            slot = build_cn_equity_bars(conn, frequency="1d")
+            slots_by_conn[id(conn)] = slot
+        p = task.payload
+        return _SyntheticBar1dRatioFactor(
+            None, task.factor_id, days[0], days[-1], stock_pool=insts, slot=slot,
+            data_frequency="1d", analysis_mode="cross_sectional",
+            cache_dir=str(tmp_path / f"cache_{mode}"), window=p["w"], weight=p["wt"],
+            use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="both",
+        )
+
+    workers = 2 if mode == "2w" else 1
+    tasks = [
+        FactorBatchTask(fid, "1d", "cn_eq_dyn", {"w": w, "wt": wt}, data_revision="rev_a", adjustment_key="pit")
+        for fid, w, wt in specs
+    ]
+    store = MarketFactorValueStore(tmp_path / f"store_{mode}", write_owner=f"c7-{mode}")
+    cfg = LocalMpBatchConfig(
+        max_workers=workers, worker_memory_limit_mb=256, verify_causality=True,
+        causal_gate_kwargs={
+            "batch_size": 2, "max_entries": 2, "n_truncations": 1, "n_pit_samples": 1, "seed": 42, "use_cache": False,
+        },
+    )
+    res = run_local_mp_batch(
+        tasks, store=store, run_id=f"c7_{mode}", factor_factory=_factory,
+        config=cfg, duckdb_path=db, verify_batch_fn=None,
+        duration_hints={specs[0][0]: 12.0, specs[1][0]: 4.0},
+    )
+    assert res.ok is True, res.errors
+    assert store.verify_store()["ok"] is True
+    assert len(res.worker_reports) == workers
+
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+    got_df = store.read_factor_values().sort_values(keys).reset_index(drop=True)
+    if mode == "i7_scaled_1w":
+        assert got_df[keys].equals(ref_df[keys])
+        v_got, v_ref = got_df["factor_value"].to_numpy(), ref_df["factor_value"].to_numpy()
+        assert np.array_equal(np.isnan(v_got), np.isnan(v_ref))
+        finite = ~np.isnan(v_ref)
+        assert finite.any()
+        np.testing.assert_allclose(v_got[finite], v_ref[finite], rtol=1e-7, atol=1e-9)
+    else:
+        _assert_bitwise_fp64_parity(got_df, ref_df, keys)
+
+
+def test_nere3765_c1_equivalent_native_slots_reuse_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+) -> None:
+    """NERE-3765 R1 P1-1: fresh equivalent native slots on same connection reuse bar_feed/universe (1 read); distinct sources stay isolated."""
+    from backtest_and_analysis import _local_mp_worker as wmod
+    from backtest_and_analysis.evaluation import batch_causal_gate as gate
+    from slots.cn_equity_bars import CnEquityBarFeed, build_cn_equity_bars
+
+    db, days = _native_cn_equity_bar_db
+    reads: list[Any] = []
+    read, verify = CnEquityBarFeed.read_raw_signal_bars, gate.batch_verify_factor_causality
+
+    def counted(feed: Any, *args: Any, **kwargs: Any) -> Any:
+        reads.append(feed)
+        return read(feed, *args, **kwargs)
+
+    def checked(factors: Any, **kwargs: Any) -> Any:
+        result = verify(factors, **kwargs)
+        assert len(reads) == 1
+        assert result.batches == 1 and result.stats["hits"] >= 1
+        return result
+
+    monkeypatch.setattr(CnEquityBarFeed, "read_raw_signal_bars", counted)
+    monkeypatch.setattr(gate, "batch_verify_factor_causality", checked)
+    payload = dict(
+        start_date=days[0], end_date=days[4], stocks=["000001.XSHE", "000002.XSHE"],
+        cache_dir=str(tmp_path / "cache"), parent_pid=os.getpid(),
+    )
+    tasks = [
+        FactorBatchTask(fid, "1d", "cn", payload, data_revision="r1", adjustment_key="pit")
+        for fid in ("a0", "a1")
+    ]
+    config = LocalMpBatchConfig(
+        max_workers=1,
+        causal_gate_kwargs=dict(n_truncations=1, n_pit_samples=1, seed=42, use_cache=False),
+    )
+    assert run_local_mp_batch(
+        tasks, run_id="c1_native", duckdb_path=db, config=config,
+        store=MarketFactorValueStore(tmp_path / "store"), factor_factory=_bar_1d_dynamic_pit_factory,
+    ).ok
+
+    # Cross-source isolation: different adjustment or different DuckDB connection must never coalesce.
+    with open_worker_readonly_duckdb(db, memory_limit_mb=256) as conn_a, open_worker_readonly_duckdb(db, memory_limit_mb=256) as conn_b:
+        slot_pit = build_cn_equity_bars(conn_a, frequency="1d", adjustment="dynamic_pit")
+        slot_none = build_cn_equity_bars(conn_a, frequency="1d", adjustment="none")
+        slot_other_conn = build_cn_equity_bars(conn_b, frequency="1d", adjustment="dynamic_pit")
+        cache: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+        f_pit = SimpleNamespace(slot=slot_pit)
+        f_none = SimpleNamespace(slot=slot_none)
+        f_other = SimpleNamespace(slot=slot_other_conn)
+        t_ref = FactorBatchTask("iso_ref", "1d", "cn", data_revision="r1", adjustment_key="pit")
+        wmod._canonicalize_native_slot_source(f_pit, t_ref, cache)
+        wmod._canonicalize_native_slot_source(f_none, t_ref, cache)
+        wmod._canonicalize_native_slot_source(f_other, t_ref, cache)
+        assert f_none.slot.bar_feed is not f_pit.slot.bar_feed
+        assert f_other.slot.bar_feed is not f_pit.slot.bar_feed
+
+
+@pytest.mark.slow
+def test_nere3765_c7_default_gate_spawn(
+    tmp_path: Path,
+    _native_cn_equity_bar_db: tuple[Path, list[str]],
+    _f1_1_reference_values: tuple[list[str], list[str], dict[str, list[str]], list[tuple[str, int, float]], pd.DataFrame],
+) -> None:
+    """NERE-3765 R1 P1-2: real 2w spawn with verify_batch_fn=None and explicit causal_gate_kwargs matches reference FP64 bits."""
+    db, _ = _native_cn_equity_bar_db
+    days, stocks, pools, specs, ref = _f1_1_reference_values
+    payload = dict(
+        start_date=days[0], end_date=days[-1], stocks=stocks,
+        stock_pools_by_period=pools, cache_dir=str(tmp_path / "cache"), parent_pid=os.getpid(),
+    )
+    tasks = [
+        FactorBatchTask(fid, "1d", "cn", dict(payload, window=w, weight=wt), data_revision="r1", adjustment_key="pit")
+        for fid, w, wt in specs
+    ]
+    store = MarketFactorValueStore(tmp_path / "store")
+    config = LocalMpBatchConfig(
+        max_workers=2, worker_memory_limit_mb=256,
+        causal_gate_kwargs=dict(batch_size=2, max_entries=2, seed=42, n_truncations=1, n_pit_samples=1, use_cache=False),
+    )
+    result = run_local_mp_batch(
+        tasks, run_id="c7_spawn", store=store, config=config, duckdb_path=db,
+        factor_factory=_bar_1d_dynamic_pit_factory, verify_batch_fn=None,
+    )
+    assert result.ok, result.errors
+    assert len(result.worker_reports) == 2
+    assert all(report.worker_pid != os.getpid() for report in result.worker_reports)
+    keys = ["factor_id", "instrument_id", "session_id", "timestamp_utc"]
+    _assert_bitwise_fp64_parity(store.read_factor_values().sort_values(keys).reset_index(drop=True), ref, keys)
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_nere3765_default_gate_rejects_result_count_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+) -> None:
+    """NERE-3765 R1 P1-3: default batch gate enforces explicit kwargs precedence and rejects mismatched result counts."""
+    from backtest_and_analysis.evaluation import batch_causal_gate as gate
+
+    kwargs = dict(batch_size=2, max_entries=3, seed=137)
+
+    def verify(factors: Any, **received: Any) -> Any:
+        assert len(factors) == 2 and received == kwargs
+        return SimpleNamespace(results=[SimpleNamespace(ok=True, causal_passed=True)] * count)
+
+    monkeypatch.setattr(gate, "batch_verify_factor_causality", verify)
+    result = run_local_mp_batch(
+        [FactorBatchTask(fid, "1d", "cn") for fid in ("a0", "a1")],
+        run_id="bad_count", store=MarketFactorValueStore(tmp_path / "store"),
+        factor_factory=lambda task, conn: object(),
+        config=LocalMpBatchConfig(max_workers=1, batch_size=10, causal_gate_kwargs=kwargs),
+    )
+    assert result.publish_result is None
+    assert {e["factor_id"] for e in result.errors} == {"a0", "a1"}
+    assert all(f"returned {count} results for 2 factors" in e["error"] for e in result.errors)
+
+
+def test_nere3765_r2_jq_batch_keeps_distinct_index_tables(tmp_path: Path) -> None:
+    """NERE-3765 R2 P1: JoinQuant slots with distinct DynamicStockPoolManager index tables stay isolated."""
+    from market_db_samples import declare_market_db
+    from slots.jq_ashare_local import build_jq_ashare_local
+    from utils.dynamic_stock_pool import DynamicStockPoolManager
+
+    db, index = tmp_path / "pools.duckdb", "000300.XSHG"
+    pairs = [("pool_a", "000001.XSHE"), ("pool_b", "000002.XSHE")]
+    with duckdb.connect(str(db)) as conn:
+        declare_market_db(conn, "cn_equity")
+        for table, stock in pairs:
+            conn.execute(f"CREATE TABLE {table} (index_code VARCHAR, date DATE, stock_code VARCHAR)")
+            conn.execute(f"INSERT INTO {table} VALUES (?, DATE '2026-01-05', ?)", [index, stock])
+
+    def factory(task: FactorBatchTask, conn: Any) -> Any:
+        slot = build_jq_ashare_local(conn, start="2026-01-05", end="2026-01-06")
+        slot.universe.manager = DynamicStockPoolManager(conn, index_constituents_table=task.factor_id, data_bindings={})
+        return SimpleNamespace(slot=slot)
+
+    observed: list[list[str]] = []
+
+    def verify(factors: list[Any], **kwargs: Any) -> list[Any]:
+        as_of = pd.Timestamp("2026-01-05T08:00:00Z")
+        observed.extend(f.slot.universe.resolve_universe(index, as_of_utc=as_of) for f in factors)
+        return [SimpleNamespace(ok=False) for _ in factors]
+
+    run_local_mp_batch(
+        [FactorBatchTask(table, "1d", "same") for table, _ in pairs],
+        store=MarketFactorValueStore(tmp_path / "store"), run_id="jq_pool_sources",
+        config=LocalMpBatchConfig(max_workers=1), duckdb_path=db,
+        factor_factory=factory, verify_batch_fn=verify,
+    )
+    assert observed == [[stock] for _, stock in pairs]
