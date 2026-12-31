@@ -1,5 +1,7 @@
 schema_version: cn_equity_bars_capability.v1
 provider: cn_equity_bars
+# Framework-injected parameters and self attributes. SQL still requires declared tables and fields.
+managed_connections: [conn, connection, db, db_connection]
 reserved_namespaces: [flow, corp, alt]
 supported_data_frequencies: [1d, 5min, 15min, 30min, 60min, 1w]
 supported_output_frequencies: [1d]

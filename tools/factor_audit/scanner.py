@@ -11,21 +11,21 @@ from typing import Any
 
 from .capability import CapabilityManifest, load_capability, normalize_frequency, qualify_table_name
 
-MANIFEST_SCHEMA_VERSION, ANALYZER_VERSION, _MAX_REASON_LEN = "factor_audit_manifest.v1", "1.0.0", 200
+MANIFEST_SCHEMA_VERSION, ANALYZER_VERSION, _MAX_REASON_LEN = "factor_audit_manifest.v1", "1.1.0", 200
 _CATEGORY_PRIORITY: tuple[str, ...] = ("dynamic_unresolved", "missing_data", "pool_dependency", "missing_impl")
 _DEFAULT_CATALOGS = frozenset({"memory", "temp"})
 _SUPPORTED_TABLE_FUNCS = frozenset({"range", "generate_series", "unnest"})
 _SQL_CALLS = frozenset({"execute", "sql", "read_sql", "read_sql_query"})
+_CONNECTION_SQL = {**{api: api for api in _SQL_CALLS}, "query": "sql"}
 _SAFE_CONN_ATTRS = frozenset({"description"})
 _PANDAS_SQL_DISPATCH: dict[str, str] = {
     "pandas.read_sql": "read_sql", "pandas.io.sql.read_sql": "read_sql",
     "pandas.read_sql_query": "read_sql_query", "pandas.io.sql.read_sql_query": "read_sql_query",
     "pandas.read_sql_table": "read_sql_table", "pandas.io.sql.read_sql_table": "read_sql_table",
 }
-_UNIMPORTED_PD_SQL: dict[str, str] = {
-    "pd.read_sql": "read_sql", "pandas.read_sql": "read_sql",
-    "pd.read_sql_query": "read_sql_query", "pandas.read_sql_query": "read_sql_query",
-    "pd.read_sql_table": "read_sql_table", "pandas.read_sql_table": "read_sql_table",
+# Standalone factor snippets can rely on pre-bound names. Explicit bindings win.
+_IMPLICIT_IMPORTS = {
+    "pd": "pandas", "np": "numpy", "pl": "polars", "Path": "pathlib.Path", "open": "builtins.open",
 }
 _UNSUPPORTED_READ_SQL_TABLE_NOTE = (
     "unsupported_api: pandas.read_sql_table requires SQLAlchemy and is unsupported on native DuckDB connections"
@@ -1130,6 +1130,12 @@ class _LocalModules:
         self.root = root
         self.trees = {path: tree}
         self.imports = {}
+        self.bound_names: dict[Path, set[str]] = {}
+
+    def module_names(self, path: Path) -> set[str]:
+        if path not in self.bound_names:
+            self.bound_names[path] = _collect_scope_info(self.trees[path].body, set())[0]
+        return self.bound_names[path]
 
     def bindings(self, path: Path, body: list[ast.stmt]) -> dict[str, tuple[Path | None, str]]:
         bindings = {}
@@ -1160,12 +1166,13 @@ class _LocalModules:
                         continue
         return bindings
 
-    def external_name(
-        self, path: Path, name: str, local: dict[str, tuple[Path | None, str]] | None = None,
-    ) -> str:
+    def module_imports(self, path: Path) -> dict[str, tuple[Path | None, str]]:
         if path not in self.imports:
             self.imports[path] = self.bindings(path, self.trees[path].body)
-        bindings = {**self.imports[path], **local} if local else self.imports[path]
+        return self.imports[path]
+
+    @staticmethod
+    def external_name(name: str, bindings: dict[str, tuple[Path | None, str]]) -> str:
         key, _, suffix = name.partition(".")
         while suffix and key not in bindings:
             part, _, suffix = suffix.partition(".")
@@ -1176,14 +1183,11 @@ class _LocalModules:
         return ".".join(filter(None, (imported[1], suffix)))
 
     def resolve(
-        self, path: Path, name: str, local: dict[str, tuple[Path | None, str]] | None = None,
+        self, path: Path, name: str, bindings: dict[str, tuple[Path | None, str]] | None = None,
     ) -> tuple[Path | None, ast.ClassDef | None, ast.FunctionDef | ast.AsyncFunctionDef | None]:
-        if path not in self.imports:
-            self.imports[path] = self.bindings(path, self.trees[path].body)
+        if bindings is None:
+            bindings = self.module_imports(path)
         key, _, suffix = name.partition(".")
-        bindings = self.imports[path]
-        if local:
-            bindings = {**bindings, **local}
         while suffix and key not in bindings:
             part, _, suffix = suffix.partition(".")
             key += "." + part
@@ -1331,7 +1335,24 @@ def _collect_scope_info(body: list[ast.stmt], params: set[str]) -> tuple[set[str
     return local_bound, nonlocals, frozenset((loads - local_bound - globals_) | nonlocals)
 
 
-_CONN_ATTRS = frozenset({"connection", "db_connection", "db", "conn"})
+def _external_reader(name: str) -> bool:
+    """Match resolved library APIs, never a method name alone."""
+    module, _, api = name.rpartition(".")
+    if module == "duckdb":
+        return api in {"connect", "execute", "sql", "query", "table", "query_df"} or (
+            api.startswith(("read_", "from_")) and api not in {"from_df", "from_arrow"}
+        )
+    if module == "pandas" or module.startswith("pandas.io."):
+        return api.startswith("read_")
+    if module == "polars":
+        return api.startswith(("read_", "scan_"))
+    if module in {"pyarrow.parquet", "pyarrow.csv", "pyarrow.dataset"}:
+        return api.startswith(("read_", "open_")) or api in {"dataset", "ParquetFile", "ParquetDataset"}
+    return name in {
+        "sqlite3.connect", "sqlalchemy.create_engine", "sqlalchemy.engine.create_engine",
+        "numpy.load", "numpy.loadtxt", "numpy.genfromtxt", "builtins.open", "io.open",
+        "pathlib.Path.open", "pathlib.Path.read_text", "pathlib.Path.read_bytes",
+    }
 
 
 def _is_connection(
@@ -1341,11 +1362,10 @@ def _is_connection(
         expr = expr.value
     if isinstance(expr, ast.Name):
         return expr.id in aliases
-    allowed = _CONN_ATTRS | self_conn_attrs
     if isinstance(expr, ast.Attribute):
-        return expr.attr in allowed and isinstance(expr.value, ast.Name) and expr.value.id == "self"
+        return expr.attr in self_conn_attrs and isinstance(expr.value, ast.Name) and expr.value.id == "self"
     if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "getattr" and len(expr.args) >= 2 and isinstance(expr.args[0], ast.Name) and expr.args[0].id == "self":
-        return (attr := _const_str(expr.args[1], consts or {})) is not None and attr in allowed
+        return (attr := _const_str(expr.args[1], consts or {})) is not None and attr in self_conn_attrs
     return False
 
 
@@ -1420,6 +1440,13 @@ class _FactorFileAuditor:
         self.evidence: list[EvidenceItem] = []
         self.categories: set[str] = set()
         self.impl_notes, self.dyn_notes, self.pool_missing = [], [], set()
+        self.unresolved_sql: dict[ast.Call, str] = {}
+        self.rebound_connections: dict[ast.ClassDef, set[str]] = defaultdict(set)
+
+    def _external_source(self, line: int, name: str) -> None:
+        note = f"external_data_source: {name}"
+        self.impl_notes.append(note)
+        self._add(line, "missing_impl", note)
 
     def _add(self, line: int, cat: str, detail: str) -> None:
         self.categories.add(cat)
@@ -2177,12 +2204,26 @@ class _FactorFileAuditor:
                     elif (seq := _str_seq(cs, consts)) is not None:
                         assigned_cols.update(seq)
 
+        # Framework names may be injected into the namespace or passed explicitly.
+        # A real import or assignment takes precedence over the injected default.
+        module_names = self.modules.module_names(self.path)
+        injected = set(self.cap.managed_connections) - module_names - local_bound
         connections, instances, callables, conn_derived, self_conn_attrs, self_conn_derived = (
             (set(init_state[0]), dict(init_state[1]), dict(init_state[2]), set(init_state[3]), set(init_state[4]), set(init_state[5]))
             if init_state is not None
-            else ({"conn", "connection", "db", "db_connection"}, ({"self": self.owner.name, "cls": self.owner.name} if self.owner else {}), {}, set(), set(), set())
+            else (
+                injected | (params & self.cap.managed_connections),
+                {"self": self.owner.name, "cls": self.owner.name} if self.owner else {},
+                {}, set(), set(self.cap.managed_connections) - self.rebound_connections.get(self.owner, set()), set(),
+            )
         )
-        returns_conn, local = False, self.modules.bindings(self.path, fn.body)
+        returns_conn = False
+        # Mask module imports at the root name before applying explicit local imports.
+        imports = {
+            key: binding for key, binding in self.modules.module_imports(self.path).items()
+            if key.partition(".")[0] not in local_bound
+        }
+        imports.update(self.modules.bindings(self.path, fn.body))
         _sets = (connections, conn_derived, self_conn_attrs, self_conn_derived)
 
         def _snap():
@@ -2275,6 +2316,8 @@ class _FactorFileAuditor:
                         self_conn_attrs.add(target.attr); self_conn_derived.discard(target.attr)
                     else:
                         self_conn_attrs.discard(target.attr)
+                        if self.owner and target.attr in self.cap.managed_connections:
+                            self.rebound_connections[self.owner].add(target.attr)
                         self_conn_derived.add(target.attr) if _has_conn(value) else self_conn_derived.discard(target.attr)
                 elif _has_conn(value):
                     _taint_target(target)
@@ -2344,7 +2387,7 @@ class _FactorFileAuditor:
                 callables[name] = _CallableBinding(target=value.id); conn_derived.discard(name)
             elif isinstance(value, ast.Attribute) and isinstance(value.value, (ast.Name, ast.Attribute)) and not _has_conn(value.value):
                 key = ast.unparse(value.value)
-                callables[name] = _CallableBinding(target=f"{instances.get(key, key)}.{value.attr}", method_attr=value.attr if value.attr in _DATA_METHODS else None)
+                callables[name] = _CallableBinding(target=f"{instances.get(key, key)}.{value.attr}", method_attr=value.attr)
                 conn_derived.discard(name)
             else:
                 callables.pop(name, None)
@@ -2497,17 +2540,17 @@ class _FactorFileAuditor:
                             conn_derived.add(func.id); callables.pop(func.id, None)
                     if isinstance(func, ast.Attribute) and func.attr == "get" and isinstance(func.value, ast.Name) and func.value.id in aliases and node.args:
                         self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {func.value.id}.get(...)")
-                    handled, skip_call, eff_name, b_attr, target = False, False, None, None, None
+                    handled, eff_name, b_attr, target = False, None, None, None
                     if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2 and _is_conn(node.args[0]):
                         handled = _const_str(node.args[1], consts) in _SAFE_CONN_ATTRS
                     elif isinstance(func, ast.Attribute) and _is_conn(func.value):
-                        if func.attr in _SQL_CALLS:
-                            eff_name, handled = func.attr, True
+                        eff_name = _CONNECTION_SQL.get(func.attr)
+                        handled = eff_name is not None
                     elif isinstance(func, ast.Name) and func.id in callables:
                         b = callables[func.id]
                         if b.conn_attr is not None:
-                            if b.conn_attr in _SQL_CALLS:
-                                eff_name, handled = b.conn_attr, True
+                            eff_name = _CONNECTION_SQL.get(b.conn_attr)
+                            handled = eff_name is not None
                         else:
                             target, b_attr = b.target, b.method_attr
                     elif isinstance(func, ast.Name):
@@ -2519,40 +2562,75 @@ class _FactorFileAuditor:
                             target = f"{instances.get(key, key)}.{func.attr}"
 
                     if target and not handled:
-                        source, owner, method = self.modules.resolve(self.path, target, local)
+                        source, owner, method = self.modules.resolve(self.path, target, imports)
                         if owner and not method:
                             method = next((m for m in owner.body if isinstance(m, _METHOD) and m.name == "__init__"), None)
                         if method:
                             self.pending.append((source, owner, method)); handled = True
-                        elif source is None:
-                            api = _PANDAS_SQL_DISPATCH.get(self.modules.external_name(self.path, target, local))
-                            if api == "read_sql_table":
-                                self._unsupported_read_sql_table(node.lineno); handled = skip_call = True
-                            elif api is not None:
-                                eff_name, handled = api, True
-                            else:
-                                if _call_has_conn(node):
-                                    self._dyn(node.lineno, f"unresolved imported helper {target}()"); handled = skip_call = True
-                                elif target.rsplit(".", 1)[-1] in _SQL_CALLS:
-                                    skip_call = True
-                        elif source != self.path and not owner:
+                        elif source is not None and source != self.path and not owner:
                             self._dyn(node.lineno, f"unresolved local helper {target}()"); handled = True
-                        elif (api := _UNIMPORTED_PD_SQL.get(target)) is not None:
+                        else:
+                            external = self.modules.external_name(target, imports)
+                            root, dot, suffix = target.partition(".")
+                            if not external and root not in local_bound and root not in module_names:
+                                external = _IMPLICIT_IMPORTS.get(root, root) + dot + suffix
+                            api = _PANDAS_SQL_DISPATCH.get(external)
+                            origin, _, attr = (external or target).rpartition(".")
                             if api == "read_sql_table":
-                                self._unsupported_read_sql_table(node.lineno); handled = skip_call = True
-                            else:
+                                self._unsupported_read_sql_table(node.lineno)
+                                return
+                            if api:
+                                args, kw, _ = _resolve_call_args(node, consts)
+                                con = args[1] if len(args) > 1 else kw.get("con")
+                                if con is None or not _is_conn(con):
+                                    if isinstance(con, ast.Constant) and isinstance(con.value, str):
+                                        self._external_source(node.lineno, f"pandas.{api}")
+                                    else:
+                                        self._dyn(node.lineno, f"unresolved data source for pandas.{api}")
+                                    return
                                 eff_name, handled = api, True
-                        elif b_attr in _DATA_METHODS:
+                            elif _external_reader(external):
+                                self._external_source(node.lineno, external)
+                                return
+                            elif attr == "query" and (
+                                origin in {"pandas.DataFrame", "pandas.Series"} or origin in aliases
+                                or isinstance(func, ast.Attribute) and _is_dataframe_expr(func.value, aliases, masks)
+                            ):
+                                return
+                            elif origin in {"importlib.import_module", "__import__", "builtins.__import__"} and (
+                                attr.startswith(("read_", "scan_", "from_")) or attr in {
+                                    "execute", "sql", "query", "connect", "create_engine", "dataset",
+                                    "load", "loadtxt", "genfromtxt", "open",
+                                }
+                            ):
+                                self._dyn(node.lineno, "unresolved data source from dynamic import")
+                                return
+                            elif origin in {"duckdb.connect", "sqlite3.connect", "sqlalchemy.create_engine"}:
+                                # The constructor was already reported, including in a with statement.
+                                return
+                            elif source is None and _call_has_conn(node):
+                                self._dyn(node.lineno, f"unresolved imported helper {target}()")
+                                return
+                            elif source is None and attr in _CONNECTION_SQL:
+                                self._dyn(node.lineno, f"unresolved data source for {target}()")
+                                return
+
+                    if not handled:
+                        if b_attr in _DATA_METHODS - _SQL_CALLS:
                             eff_name, handled = b_attr, True
                         elif isinstance(func, ast.Attribute) and func.attr in ((_DATA_METHODS - _SQL_CALLS) | {"__init__"}):
                             handled = True
 
-                    if not handled:
-                        if _call_has_conn(node) or _has_conn(func):
-                            self._dyn(node.lineno, f"unresolved callable with connection access: {target or ast.unparse(func)}")
-                            skip_call = True
-                    if not skip_call:
-                        self._audit_call(node, consts, dyn, params, assigned_cols, passthrough, name_override=eff_name)
+                    if eff_name in _SQL_CALLS:
+                        self.unresolved_sql.pop(node, None)
+                    elif not handled and (b_attr in _CONNECTION_SQL or isinstance(func, ast.Attribute) and func.attr in _CONNECTION_SQL):
+                        # A later closure pass can resolve a captured connection alias.
+                        self.unresolved_sql[node] = self.source_path
+                        return
+                    if not handled and (_call_has_conn(node) or _has_conn(func)):
+                        self._dyn(node.lineno, f"unresolved callable with connection access: {target or ast.unparse(func)}")
+                        return
+                    self._audit_call(node, consts, dyn, params, assigned_cols, passthrough, name_override=eff_name)
                     return
                 for child in ast.iter_child_nodes(node):
                     _walk(child, conditional=conditional)
@@ -2669,6 +2747,16 @@ class _FactorFileAuditor:
             self._audit_class_attrs(cls, context(source)[0])
             frequencies[cls] = self.class_has_out_freq, self.data_freq
             self.pending.extend((source, cls, fn) for fn in cls.body if isinstance(fn, _METHOD))
+        # Audit executable module and class statements with the same binding rules as methods.
+        for source, owner in [(path, None), *((src, cls) for cls, src in classes.items())]:
+            scope = owner or self.modules.trees[source]
+            body = [st for st in scope.body if not isinstance(st, (*_METHOD, ast.ClassDef))]
+            if any(isinstance(n, ast.Call) for st in body for n in ast.walk(st)):
+                block = ast.FunctionDef(
+                    name="<scope>", body=body, decorator_list=[],
+                    args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                )
+                self.pending.append((source, owner, block))
         seen = set()
         while self.pending:
             self.path, owner, fn = self.pending.pop()
@@ -2679,7 +2767,17 @@ class _FactorFileAuditor:
             self.owner = owner
             self.class_has_out_freq, self.data_freq = frequencies.get(owner, (False, "1d"))
             panel = owner in classes and fn.name == "calculate_factor" and len(fn.args.args) >= 2
+            previous = len(self.rebound_connections.get(owner, ()))
             self._audit_body(fn, *context(self.path, owner), {fn.args.args[1].arg} if panel else set())
+            if owner and len(self.rebound_connections[owner]) > previous:
+                # Revisit consumers regardless of definition order. Each pass revokes a new name.
+                for method in owner.body:
+                    if method in seen and method is not fn:
+                        seen.remove(method)
+                        self.pending.append((self.path, owner, method))
+        for call, source_path in self.unresolved_sql.items():
+            self.source_path = source_path
+            self._dyn(call.lineno, "unresolved SQL data source")
         return True
 
     def build_result(self, factor_id: str, module_name: str, source_sha256: str) -> dict[str, Any]:
