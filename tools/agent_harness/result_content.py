@@ -8,7 +8,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from utils.causal_gate_window import resolve_gate_window
 from tools.agent_harness.run_result import _is_sha256_hex, expected_synthesis_items
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -577,6 +576,8 @@ def apply_analysis_cli_overrides(
     neutralization_modes: Sequence[str] | None = None,
     filter_pools: bool = False,
 ) -> dict[str, Any]:
+    from utils.causal_gate_window import resolve_gate_window
+
     if factor:
         config["factor_file"] = factor
     if use_dynamic:
@@ -643,6 +644,7 @@ def resolve_effective_analysis_config(
         else:
             raw_config = json.loads(cfg_file.read_text(encoding="utf-8"))
     if raw_config is not None:
+        from utils.causal_gate_window import resolve_gate_window
         from utils.config.analysis import resolve_optional_db_snapshot_mode, resolve_optional_factor_id
 
         configured_window = resolve_gate_window(raw_config)

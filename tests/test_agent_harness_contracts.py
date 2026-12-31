@@ -567,3 +567,25 @@ def test_gate_window_invalid_rejected_before_execution(tmp_path, capsys, bad):
                        "--causal-gate-window-years", str(bad)])
         result = json.loads(capsys.readouterr().out)
         assert rc == runner.EXIT_PRECONDITION and key in json.dumps(result), result
+
+
+def test_gate_window_yaml_and_cli_precedence(tmp_path):
+    import yaml
+    from tools.agent_harness.result_content import resolve_effective_analysis_config
+
+    path = tmp_path / "pipeline.yaml"
+    key = "causal_gate_window_years"
+    cfg = {
+        "database": {"price_table": "px", "factor_table": "fx", "fundamental_table": "fd"},
+        "results_database": {"duckdb_path": "out.duckdb", "output_table": "res", "monthly_output_table": "mres"},
+        "analysis_period": {"start_date": "2024-01-02", "end_date": "2024-01-12"},
+        "analysis_settings": {"factor_dir": "factors", key: "3.5"},
+        "dynamic_pools": {"main": {"enabled": True}},
+    }
+    path.write_text(yaml.safe_dump(cfg))
+    assert resolve_effective_analysis_config(config_path=path, default_config={})[key] == 3.5
+    assert resolve_effective_analysis_config(config_path=path, default_config={}, **{key: "full"})[key] == "full"
+    for bad in (True, -1, "full"):
+        path.write_text(yaml.safe_dump({**cfg, key: bad}))
+        with pytest.raises(ValueError, match=key):
+            resolve_effective_analysis_config(config_path=path, default_config={})

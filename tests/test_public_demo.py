@@ -21,7 +21,7 @@ def test_full_public_demo_and_no_output_overwrite(tmp_path):
     frame = make_prices(sessions=80)
     frame.to_csv(tmp_path / "input.csv", index=False)
     config = {
-        "input_csv": "input.csv", "output_dir": "result",
+        "input_csv": "input.csv", "output_dir": "result", "causal_gate_window_years": "3.5",
         "calendar_file": str(Path(__file__).resolve().parents[1] / "config/demo_calendar.json"),
         "factor_file": str(Path(__file__).resolve().parents[1] / "examples/momentum.py"),
         "factor_class": "DemoMomentum", "periods": [1, 5], "execution_lag": 1,
@@ -38,6 +38,7 @@ def test_full_public_demo_and_no_output_overwrite(tmp_path):
     assert result["ic_observations"]["5D"] == 69
     assert np.isfinite(list(result["ic_mean"].values())).all()
     assert result["causal_gate"]["ok"] is True
+    assert result["causal_gate"]["gate_window_years"] == 3.5
     assert result["causal_gate"]["status"] == "passed"
     assert result["causal_gate"]["causal_passed"] is True
     assert result["causal_gate"]["resolved_mode"] == "vectorized"
@@ -363,7 +364,6 @@ def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path, de
             "calendar_file": calendar_file,
             "factor_file": str(factor_file),
             "factor_class": "ValidCausalFactor",
-            "causal_gate_window_years": "3.5",
             "periods": [1, 5],
             "execution_lag": 1,
         }),
@@ -383,7 +383,6 @@ def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path, de
     assert valid_payload["exit_code"] == 0
     assert valid_payload["factor"] == "ValidCausalFactor"
     assert valid_payload["causal_gate"]["ok"] is True
-    assert valid_payload["causal_gate"]["gate_window_years"] == 3.5
     assert valid_payload["causal_gate"]["status"] == "passed"
     assert valid_payload["causal_gate"]["causal_passed"] is True
     assert valid_payload["causal_gate"]["resolved_mode"] == "vectorized"
