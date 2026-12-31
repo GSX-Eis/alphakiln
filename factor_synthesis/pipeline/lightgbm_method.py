@@ -541,31 +541,34 @@ def run_lightgbm_synthesis(
 
     valid_returns = forward_returns.dropna()
     winsorize = config.get("target_winsorize", False)
-    outer_keys = train_factors.index.intersection(valid_returns.index)
-    keep_gaps = len(valid_returns) < len(forward_returns)
-    if keep_gaps:
-        # A missing validation day with known exits must not shift the split.
-        # Keep unmapped NaN rows out, but always validate every active label.
-        gaps = train_factors.index.intersection(forward_returns.index[forward_returns.isna()])
-        exits = config.get("_label_exit_dates")
-        if len(gaps) and exits is not None:
-            try:
-                mapped = label_clock([pd.Timestamp(day) for day in exits.keys()])
-            except (AttributeError, TypeError, ValueError, OverflowError) as exc:
-                raise LabelIsolationError("invalid label exit mapping") from exc
-            gaps = gaps[label_clock(gaps.get_level_values("date")).isin(mapped)]
-        outer_keys = train_factors.index.intersection(outer_keys.append(gaps))
+    exits = config.get("_label_exit_dates")
+    if exits is None:
+        outer_keys = train_factors.index.intersection(forward_returns.index)
+    else:
+        # Scheduled labels may omit an entire day of missing returns. Keep
+        # planned dates for splitting and require exit evidence for active keys.
+        try:
+            mapped = label_clock([pd.Timestamp(day) for day in exits.keys()])
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            raise LabelIsolationError("invalid label exit mapping") from exc
+        planned = label_clock(train_factors.index.get_level_values("date")).isin(mapped)
+        outer_keys = train_factors.index[planned | train_factors.index.isin(valid_returns.index)]
     if len(outer_keys):
         outer_keys = _strict_label_exit_index(outer_keys, config, prediction_boundary)
-    common_index = outer_keys.intersection(valid_returns.index) if keep_gaps else outer_keys
-    if common_index.empty and not winsorize:
-        logger.warning("No usable labels in training window %s to %s", train_start, train_end)
+    common_index = outer_keys.intersection(valid_returns.index)
+    blend_weights = config.get("blend_weights", {})
+    # Skip a provably undersized window before a split can fail. Preserve
+    # strict winsorization checks and the model-free blend fallback.
+    rolling = synthesizer.config["rolling_window"]
+    if not winsorize and (
+        common_index.empty or (not blend_weights and len(common_index) < rolling["min_train_samples"])
+    ):
+        logger.warning("Insufficient labeled samples in training window: %d", len(common_index))
         return pd.Series(dtype=float), {}
 
     # A single-date blend can finish without fitting a model. The adapter
     # still requires a strict split if this path reaches actual training.
     X_raw = train_factors.loc[outer_keys]
-    blend_weights = config.get("blend_weights", {})
     if blend_weights and not winsorize and outer_keys.get_level_values("date").nunique() == 1:
         train_keys, valid_keys = common_index, None
     else:
@@ -851,10 +854,6 @@ def run_lightgbm_synthesis(
             dropped, dropped / initial_len * 100
         )
 
-    if len(X) < synthesizer.config["rolling_window"]["min_train_samples"]:
-        logger.warning("训练样本不足: %d", len(X))
-        return pd.Series(dtype=float), {}
-
     # [INTENTIONAL DIFF vs LASSO] _prepare_lgb_data: sorts data by date and
     # transforms labels for ranking objectives. LASSO skips this step.
     X_final, y_final, groups = _prepare_lgb_data(X, y, config)
@@ -865,21 +864,18 @@ def run_lightgbm_synthesis(
             dropped_ranking_rows,
             len(X_final),
         )
-        min_train_samples = synthesizer.config["rolling_window"]["min_train_samples"]
-        if len(X_final) < min_train_samples:
-            logger.warning(
-                "[RankingLabelClean] Insufficient samples after cleaning non-finite ranking labels: %d < %d",
-                len(X_final),
-                min_train_samples,
-            )
-            return pd.Series(dtype=float), {}
-    # Cleaning can shrink a fold, never move its boundary or fill purged holes.
+    # Count only rows that can reach the estimator after feature and label cleaning.
+    usable = X_final.index[np.isfinite(y_final.to_numpy(dtype=float, na_value=np.nan))]
+    train_keys = usable[usable.isin(train_keys)]
+    if train_keys.empty or len(train_keys) < rolling["min_train_samples"]:
+        logger.warning("Insufficient inner training samples after cleaning: %d", len(train_keys))
+        return pd.Series(dtype=float), {}
+
     inner_folds = None
     if valid_keys is not None:
-        train_keys = X_final.index[X_final.index.isin(train_keys)]
-        valid_keys = X_final.index[X_final.index.isin(valid_keys)]
-        if train_keys.empty or valid_keys.empty:
-            logger.warning("Empty original LightGBM fold after cleaning, skipping training")
+        valid_keys = usable[usable.isin(valid_keys)]
+        if valid_keys.empty:
+            logger.warning("Empty original LightGBM validation fold after cleaning, skipping training")
             return pd.Series(dtype=float), {}
         inner_folds = (train_keys, valid_keys)
     # Scoring and blending require returns from before clipping and ranking.

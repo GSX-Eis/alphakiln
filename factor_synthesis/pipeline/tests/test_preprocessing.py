@@ -1304,5 +1304,70 @@ def test_lgb_fold_single_day_blend_cannot_train(lgb_fold):
         run_lightgbm_synthesis(synth, panel, labels.loc[:days[0]], str(days[0].date()), str(days[1].date()), cfg)
 
 
+@pytest.mark.parametrize("winsorize", [False, True])
+@pytest.mark.parametrize("missing_day", [9, 11])
+def test_lgb_fold_omitted_validation_date(lgb_fold, missing_day, winsorize):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    synth, days, panel, labels, cfg = lgb_fold
+    cfg["target_winsorize"] = winsorize
+    panel.loc[days[7], "price"] = np.nan
+    nan_labels = labels.copy()
+    nan_labels.loc[days[missing_day]] = np.nan
+    omitted = nan_labels.dropna()
+    args = str(days[0].date()), str(days[12].date()), cfg
+    expected, reference = run_lightgbm_synthesis(synth, panel, nan_labels, *args)
+    actual, info = run_lightgbm_synthesis(synth, panel, omitted, *args)
+    assert len(actual) == 36 and actual.nunique() > 1
+    assert reference["training_window_audit"] == info["training_window_audit"]
+    assert reference["feature_names"] == info["feature_names"] == ["volume"]
+    pd.testing.assert_series_equal(actual, expected, check_exact=True)
+
+
+@pytest.mark.parametrize("minimum, expected", [(84, 36), (85, 0), (140, 0)])
+def test_lgb_min_samples_independent_of_validation(lgb_fold, minimum, expected):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    synth, days, panel, labels, cfg = lgb_fold
+    synth.config["rolling_window"]["min_train_samples"] = minimum
+    args = str(days[0].date()), str(days[12].date()), cfg
+    before, _ = run_lightgbm_synthesis(synth, panel, labels, *args)
+    panel.loc[days[9], "price"] = np.nan
+    after, _ = run_lightgbm_synthesis(synth, panel, labels, *args)
+    assert len(before) == expected
+    pd.testing.assert_series_equal(after, before, check_exact=True)
+
+
+@pytest.mark.parametrize("minimum", [13, 20])
+def test_lgb_skips_insufficient_samples_before_inner_split(lgb_fold, minimum):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    synth, days, panel, labels, cfg = lgb_fold
+    synth.config["rolling_window"]["min_train_samples"] = minimum
+    scores, info = run_lightgbm_synthesis(
+        synth, panel, labels.loc[:days[0]],
+        str(days[0].date()), str(days[1].date()), cfg,
+    )
+    assert scores.empty and info == {}
+
+
+@pytest.mark.parametrize("cleaning", ["feature", "ranking"])
+def test_lgb_min_samples_after_training_row_cleanup(lgb_fold, cleaning):
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    synth, days, panel, labels, cfg = lgb_fold
+    synth.config["rolling_window"]["min_train_samples"] = 84
+    if cleaning == "feature":
+        panel.iloc[0, 0] = np.nan
+        cfg["distribution_prefilter"]["enabled"] = False
+    else:
+        cfg.update(objective="lambdarank", label_type="binning")
+        labels.loc[days[0]] = 0.
+    scores, info = run_lightgbm_synthesis(
+        synth, panel, labels, str(days[0].date()), str(days[12].date()), cfg,
+    )
+    assert scores.empty and info == {}
+
+
 if __name__ == '__main__':
     unittest.main()
