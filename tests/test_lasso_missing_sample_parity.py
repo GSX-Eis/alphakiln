@@ -674,6 +674,7 @@ def test_hourly_evidence_keeps_empty_first_fold(tmp_path):
         [{"return_series_artifact": {"path": path}}], periods_per_year=8760)
     first, last = _build_algorithm_model_evidence(method="lasso", synthesis_name="hourly",
         model_infos=state.model_infos, diagnostics=diagnostics)["windows"]
+    assert first["outer_fold"]["annual_return_status"] == "empty"
     assert first["outer_fold"]["observations"] is None
     assert last["outer_fold"]["observations"] == 1
     assert last["outer_fold"]["fold"] == 2
@@ -706,6 +707,7 @@ def test_single_hour_tail_has_strict_json_diagnostics(tmp_path, prior):
     tail = result["outer_folds"][-1]
     assert tail["observations"] == 1
     assert tail["annual_return"] is None
+    assert tail["annual_return_status"] == "overflow"
     if prior:
         worst = result["worst_outer_fold"]
         assert worst["fold"] == 1
@@ -716,6 +718,65 @@ def test_single_hour_tail_has_strict_json_diagnostics(tmp_path, prior):
     json.dumps(result, allow_nan=False)
     evidence = json.loads((tmp_path / "algorithm_model_evidence.json").read_text())
     json.dumps(evidence, allow_nan=False)
+
+
+def _daily_diagnostics(tmp_path, *samples):
+    from factor_synthesis.orchestration.rolling_runner import _lasso_outer_fold_diagnostics
+
+    path = tmp_path / "daily.csv"
+    values = np.concatenate(samples)
+    dates = pd.date_range("2025-01-01", periods=len(values))
+    pd.DataFrame({"date": dates, "net_return": values}).to_csv(path, index=False)
+    starts = np.cumsum([0] + [len(sample) for sample in samples[:-1]])
+    infos = [{"validation_start": str(dates[i].date())} for i in starts]
+    summary = {"return_series_artifact": {"path": path}, "max_drawdown": np.nan,
+               "annual_turnover": np.inf, "cost_rate": np.nan, "slippage": -np.inf}
+    return _lasso_outer_fold_diagnostics(infos, [summary], periods_per_year=252), infos
+
+
+@pytest.mark.parametrize("first,second,worst,drawdown", [
+    ([-.5, -1.5, 0, 0, 0], [-.01] * 5, 1, -1.25),
+    ([-1.], [-.99], 1, -1.),
+    ([-1.5, -2.], [-.01], 1, -1.5),  # Positive ending NAV after crossing zero.
+    ([-1.25], [-1.5], 2, -1.5),
+    ([-1.5], [-1.5], 1, -1.5),
+    ([-.99], [-1.], 2, -1.),
+])
+def test_bankrupt_outer_fold_evidence(tmp_path, first, second, worst, drawdown):
+    from factor_synthesis.orchestration.rolling_runner import (
+        _build_algorithm_model_evidence, _write_algorithm_model_evidence,
+    )
+
+    result, infos = _daily_diagnostics(tmp_path, first, second)
+    selected = result["worst_outer_fold"]
+    assert selected == result["outer_folds"][worst - 1]
+    assert selected["max_drawdown"] == drawdown
+    assert selected["annual_return"] is None
+    assert selected["annual_return_status"] == "bankrupt"
+    json.dumps(result, allow_nan=False)
+    evidence = _build_algorithm_model_evidence(
+        method="lasso", synthesis_name="m", model_infos=infos, diagnostics=result,
+    )
+    path = _write_algorithm_model_evidence(tmp_path, evidence)
+    saved = json.loads(path.read_bytes())["syntheses"]["m"]
+    assert saved["summary"]["outer"]["worst_outer_fold"] == selected
+    for fold, window in zip(result["outer_folds"], saved["windows"], strict=True):
+        assert {k: window["outer_fold"][k] for k in fold} == fold
+
+
+def test_outer_fold_status_and_prefix(tmp_path):
+    samples = [[-.99], [-.01] * 5, [-.5, -1.5, 0, 0, 0]]
+    normal, _ = _daily_diagnostics(tmp_path, *samples[:2])
+    assert normal["worst_outer_fold"]["fold"] == 1
+    assert normal["worst_outer_fold"]["annual_return"] == -1.
+    assert normal["worst_outer_fold"]["annual_return_status"] == "ok"
+    assert normal["outer_folds"][1]["annual_return"] == pytest.approx(.99 ** 252 - 1)
+    prefix, _ = _daily_diagnostics(tmp_path, *samples)
+    assert prefix["outer_folds"][:2] == normal["outer_folds"]
+    for future in np.random.default_rng(3837).uniform(-1e6, 1e6, (20, 5)):
+        extended, _ = _daily_diagnostics(tmp_path, *samples, future)
+        assert extended["outer_folds"][:3] == prefix["outer_folds"]
+        json.dumps(extended, allow_nan=False)
 
 
 def _selection_panel():

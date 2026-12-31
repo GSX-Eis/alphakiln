@@ -29,9 +29,12 @@ from factor_synthesis.core.factor_data_loader import (
 from factor_synthesis.factor_reader import DEFAULT_SLOT_ID
 from factor_synthesis.pipeline.preprocessing import format_panel_time
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
-from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import check_experiment_output
+from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import (
+    EXPERIMENT_SEMANTICS_VERSION, check_experiment_output, is_current_experiment,
+)
 from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
 from utils.config.schemas.synthesis import validate_synthesis_options
+from utils.local_outputs import json_compatible, write_json
 from utils.market_db.guards import require_single_market_db
 from utils.market_db.identity import slot_market_db_identity
 from utils.session_calendar import calendar_annual_periods
@@ -260,7 +263,7 @@ def _build_algorithm_model_evidence(
 
     return {
         "version": "1.0",
-        "experiment_semantics_version": 2,
+        "experiment_semantics_version": EXPERIMENT_SEMANTICS_VERSION,
         "synthesis_name": synthesis_name,
         "method": method,
         "windows": windows,
@@ -285,22 +288,21 @@ def _build_algorithm_model_evidence(
 def _write_algorithm_model_evidence(
     output_dir: Optional[Path], evidence: Dict[str, Any], *, syntheses=None
 ) -> Optional[Path]:
-    if output_dir is not None:
-        path = output_dir / "algorithm_model_evidence.json"
+    path = output_dir / "algorithm_model_evidence.json" if output_dir is not None else None
+    if path is not None:
         check_experiment_output(path)
     syntheses = syntheses if syntheses is not None else {}
-    syntheses[str(evidence["synthesis_name"])] = evidence
-    if output_dir is None:
-        return None
-    output_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {"version": "1.0", "experiment_semantics_version": 2, "syntheses": syntheses},
-            ensure_ascii=False, indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    if not is_current_experiment(evidence) or not all(map(is_current_experiment, syntheses.values())):
+        raise ValueError("Incompatible experiment_semantics_version in synthesis evidence")
+    name = str(evidence["synthesis_name"])
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(path, {
+            "version": "1.0",
+            "experiment_semantics_version": EXPERIMENT_SEMANTICS_VERSION,
+            "syntheses": {**syntheses, name: evidence},
+        })
+    syntheses[name] = evidence
     return path
 
 
@@ -354,42 +356,54 @@ def _lasso_outer_fold_diagnostics(
             "end": format_panel_time(configured_end) if configured_end is not None else None,
             "observations": None,
             "annual_return": None,
+            "annual_return_status": "empty",
             "sharpe_ratio": None,
             "max_drawdown": None,
         }
         folds.append(metrics)
         if fold.empty:
             continue
-        curve = (1.0 + fold).cumprod()
-        peak = curve.cummax().clip(lower=1.0)
-        years = len(fold) / periods_per_year
         with np.errstate(over="ignore", invalid="ignore"):
-            annual_return = _finite_float(curve.iloc[-1] ** (1.0 / years) - 1.0)
-        volatility = fold.std()
-        metrics.update(
-            observations=len(fold),
-            annual_return=annual_return,
-            sharpe_ratio=(
-                float(np.sqrt(periods_per_year) * fold.mean() / volatility)
-                if volatility > 0 else 0.0
-            ),
-            max_drawdown=float((curve / peak - 1.0).min()),
-        )
-    return {
-        "method": "lasso",
-        "outer_fold_count": len(folds),
-        "outer_folds": folds,
-        "worst_outer_fold": min(
+            curve = (1.0 + fold).cumprod()
+            peak = curve.cummax().clip(lower=1.0)
+            drawdown = (curve / peak - 1.0).min()
+            # A later sign reversal can make the ending NAV positive again.
+            if (curve <= 0).any():
+                status, annual_return = "bankrupt", None
+            else:
+                years = len(fold) / periods_per_year
+                annual_return = _finite_float(curve.iloc[-1] ** (1.0 / years) - 1.0)
+                status = "ok" if annual_return is not None else "overflow"
+            volatility = fold.std()
+            metrics.update(
+                observations=len(fold),
+                annual_return=annual_return,
+                annual_return_status=status,
+                sharpe_ratio=(
+                    np.sqrt(periods_per_year) * fold.mean() / volatility if volatility > 0 else 0.0
+                ),
+                max_drawdown=drawdown,
+            )
+    bankrupt = [item for item in folds if item["annual_return_status"] == "bankrupt"]
+    if bankrupt:
+        worst = min(bankrupt, key=lambda item: (item["max_drawdown"], item["fold"]))
+    else:
+        worst = min(
             (item for item in folds if item["annual_return"] is not None),
             key=lambda item: item["annual_return"],
             default=None,
-        ),
+        )
+    return json_compatible({
+        "method": "lasso",
+        "outer_fold_count": len(folds),
+        "outer_folds": folds,
+        "worst_outer_fold": worst,
         "net_annual_return": _finite_float(summary.get("annual_return")),
         "net_max_drawdown": summary.get("max_drawdown"),
         "annual_turnover": summary.get("annual_turnover"),
         "cost_rate": summary.get("cost_rate"),
         "slippage": summary.get("slippage"),
-    }
+    })
 
 
 def _mean_or_none(values: List[float]) -> Optional[float]:
@@ -1459,15 +1473,16 @@ def _persist_lasso_outputs(
         )
         os.makedirs(output_dir, exist_ok=True)
         selection_path = Path(output_dir) / f"lasso_model_selection_{plan.synthesis_name}.json"
-        check_experiment_output(selection_path)
-        output_path = os.path.join(output_dir, f"lasso_weights_{plan.synthesis_name}.csv")
+        output_path = Path(output_dir) / f"lasso_weights_{plan.synthesis_name}.csv"
+        bundle_path = Path(output_dir) / f"lasso_model_bundle_{plan.synthesis_name}.json"
+        check_experiment_output(selection_path, companions=(output_path, bundle_path))
         coef_df.to_csv(output_path, encoding="utf-8-sig")
         synth.logger.info(f"已保存LASSO权重CSV: {output_path} (形状={coef_df.shape})")
 
         records = state.lasso_selection_records
         selection_data = {
             "version": "1.0",
-            "experiment_semantics_version": 2,
+            "experiment_semantics_version": EXPERIMENT_SEMANTICS_VERSION,
             "synthesis_name": plan.synthesis_name,
             "method": plan.method,
             "windows": records,
@@ -1480,16 +1495,12 @@ def _persist_lasso_outputs(
                 "l1_upper_boundary_count": sum(bool(r.get("l1_at_upper_bound")) for r in records),
             },
         }
-        with open(selection_path, "w", encoding="utf-8") as f_selection:
-            json.dump(selection_data, f_selection, ensure_ascii=False, indent=2)
+        write_json(selection_path, selection_data)
         synth.logger.info(
             "已保存LASSO参数选择审计: %s (窗口=%d)", selection_path, len(records)
         )
 
         try:
-            bundle_path = os.path.join(
-                output_dir, f"lasso_model_bundle_{plan.synthesis_name}.json"
-            )
             parent_baseline_contract = _materialize_parent_baseline_contract(
                 plan.synthesis_config, output_dir
             )
@@ -1535,8 +1546,7 @@ def _persist_lasso_outputs(
                 }
                 if prepared_plan := getattr(synth, "_active_rebalance_plan", None):
                     bundle_data["rebalance_plan"] = prepared_plan.identity()
-                with open(bundle_path, "w", encoding="utf-8") as f_bundle:
-                    json.dump(bundle_data, f_bundle, ensure_ascii=False, indent=2)
+                write_json(bundle_path, bundle_data)
                 if dynamic_blend_count > 0:
                     synth.logger.info(
                         f"已生成 Lasso 模型打包文件: {bundle_path} "
@@ -1559,6 +1569,9 @@ def _persist_lasso_outputs(
 def _checked_lightgbm_index_path(plan: RollingExecutionPlan) -> Path:
     path = Path(plan.model_output_dir) / f"model_index_{plan.synthesis_name}.json"
     check_experiment_output(path)
+    check_experiment_output(
+        path.with_name(f"lgb_model_bundle_{plan.synthesis_name}.json"), embedded_index=True,
+    )
     return path
 
 
@@ -1585,11 +1598,10 @@ def _preemit_lightgbm_bundle(
             created_at=created_at,
         )
         if index_models:
-            index_data["experiment_semantics_version"] = 2
+            index_data["experiment_semantics_version"] = EXPERIMENT_SEMANTICS_VERSION
             if prepared_plan := getattr(synth, "_active_rebalance_plan", None):
                 bundle_data["rebalance_plan"] = prepared_plan.identity()
-            with open(bundle_path, "w", encoding="utf-8") as f_bundle:
-                json.dump(bundle_data, f_bundle, ensure_ascii=False)
+            write_json(bundle_path, bundle_data)
             synth.logger.info(
                 f"已在回测前生成 LightGBM 模型打包文件: {bundle_path} (包含 {len(bundle_data['models'])} 个模型)"
             )
@@ -1834,9 +1846,8 @@ def _persist_lightgbm_index_and_bundle(
             return
         if prepared_plan := getattr(synth, "_active_rebalance_plan", None):
             bundle_data["rebalance_plan"] = prepared_plan.identity()
-        index_data["experiment_semantics_version"] = 2
-        with open(index_path, "w", encoding="utf-8") as handle:
-            json.dump(index_data, handle, ensure_ascii=False, indent=2)
+        index_data["experiment_semantics_version"] = EXPERIMENT_SEMANTICS_VERSION
+        write_json(index_path, index_data)
         synth.logger.info(
             f"已保存 LightGBM 模型索引文件: {index_path} (模型数={len(index_models)})"
         )
@@ -1844,8 +1855,7 @@ def _persist_lightgbm_index_and_bundle(
             bundle_path = os.path.join(
                 plan.model_output_dir, f"lgb_model_bundle_{plan.synthesis_name}.json"
             )
-            with open(bundle_path, "w", encoding="utf-8") as f_bundle:
-                json.dump(bundle_data, f_bundle, ensure_ascii=False)
+            write_json(bundle_path, bundle_data)
             synth.logger.info(
                 f"已生成 LightGBM 模型打包文件: {bundle_path} (包含 {len(bundle_data['models'])} 个模型)"
             )

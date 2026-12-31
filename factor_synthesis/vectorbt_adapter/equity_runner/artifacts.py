@@ -38,6 +38,9 @@ from utils.session_calendar import CalendarCoverageError, SessionCalendar, calen
 from utils.time_axis import BarSchedule, Frequency
 
 
+EXPERIMENT_SEMANTICS_VERSION = 3
+
+
 def resolve_return_series_frequency(
     frequency: Any,
     *,
@@ -670,16 +673,45 @@ def write_portfolio_audit_artifacts(
         return None
 
 
-def check_experiment_output(path: Path) -> None:
+def is_current_experiment(metadata: Any) -> bool:
+    version = metadata.get("experiment_semantics_version") if isinstance(metadata, dict) else None
+    return type(version) is int and version == EXPERIMENT_SEMANTICS_VERSION
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate experiment metadata field")
+    return fields
+
+
+def _reject_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def check_experiment_output(
+    path: Path, *, embedded_index: bool = False, companions: tuple[Path, ...] = (),
+) -> None:
     """Protect historical metadata and its companion files before writing either."""
     try:
-        metadata = json.loads(path.read_bytes())
+        metadata = json.loads(
+            path.read_bytes(), object_pairs_hook=_unique_fields, parse_constant=_reject_constant,
+        )
     except FileNotFoundError:
+        if any(companion.exists() for companion in companions):
+            raise FileExistsError(f"Cannot verify experiment without metadata: {path}") from None
         return
-    except ValueError:
-        metadata = None
-    if not isinstance(metadata, dict) or metadata.get("experiment_semantics_version") != 2:
+    except ValueError as exc:
+        raise FileExistsError(f"Invalid experiment metadata: {path}") from exc
+    if embedded_index and isinstance(metadata, dict):
+        if "experiment_semantics_version" in metadata and not is_current_experiment(metadata):
+            raise FileExistsError(f"Cannot overwrite incompatible experiment metadata: {path}")
+        metadata = metadata.get("index")
+    if not is_current_experiment(metadata):
         raise FileExistsError(f"Cannot overwrite incompatible experiment metadata: {path}")
+    syntheses = metadata.get("syntheses", {})
+    if not isinstance(syntheses, dict) or not all(map(is_current_experiment, syntheses.values())):
+        raise FileExistsError(f"Cannot overwrite incompatible synthesis evidence: {path}")
 
 
 def write_return_series_artifact_body(
@@ -714,7 +746,7 @@ def write_return_series_artifact_body(
         metadata_path = (
             runner.return_series_output_dir / f"{safe_trial_id}.metadata.json"
         )
-        check_experiment_output(metadata_path)
+        check_experiment_output(metadata_path, companions=(csv_path,))
 
         resolved_frequency = resolve_return_series_frequency(
             runner.frequency, slot=runner.slot, index=series.index
@@ -740,7 +772,6 @@ def write_return_series_artifact_body(
 
         metadata: Dict[str, Any] = {
             "schema_version": "1.0",
-            "experiment_semantics_version": 2,
             "run_id": runner.return_series_metadata.get("run_id", ""),
             "trial_id": safe_trial_id,
             "selected_config_path": runner.return_series_metadata.get(
@@ -765,10 +796,8 @@ def write_return_series_artifact_body(
                 if key not in metadata and value is not None
             } | runner._slot_provider.market_db_identity
         )
-        metadata_path.write_text(
-            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        metadata["experiment_semantics_version"] = EXPERIMENT_SEMANTICS_VERSION
+        write_json(metadata_path, metadata)
 
         refs = publish_outputs({"backtest.returns": csv_path})
         metadata["data_refs"] = refs
