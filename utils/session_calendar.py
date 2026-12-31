@@ -1089,12 +1089,25 @@ class SessionCalendar:
             raise ValueError(f'Daily anchor is outside the trading session {session.session_date}')
         return anchor
 
-    def _week_on(self, session_id: str, view: View) -> list[Session]:
-        day = pd.Timestamp(session_id)
+    def _padded_week(self, day: pd.Timestamp, view: View) -> list[Session]:
         monday = day - pd.Timedelta(days=day.weekday())
         schedule = self._padded_sessions[view]
-        week = [schedule[label] for label in pd.date_range(monday, periods=7).strftime('%Y-%m-%d')
+        return [schedule[label] for label in pd.date_range(monday, periods=7).strftime('%Y-%m-%d')
                 if label in schedule and schedule[label].segments]
+
+    def weekly_grid_stop_utc(self, view: View = 'ETH') -> pd.Timestamp:
+        """Exclusive UTC bound for completed weeks, including overnight anchors."""
+        self._view(view)
+        # The padding covers the rest of this week and the entire following week.
+        for day in (self.end, self.end + pd.Timedelta(weeks=1)):
+            week = self._padded_week(day, view)
+            if week and week[-1].session_date > self.end.date().isoformat():
+                return self._session_anchor(week[-1])
+        # No additional weekly close in either week, even across timezone offsets.
+        return (self.end + pd.Timedelta(days=1)).tz_localize('UTC')
+
+    def _week_on(self, session_id: str, view: View) -> list[Session]:
+        week = self._padded_week(pd.Timestamp(session_id), view)
         if any(item.session_date not in self._sessions[view] for item in week):
             return []
         return week

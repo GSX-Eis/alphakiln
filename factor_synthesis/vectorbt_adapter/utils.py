@@ -131,10 +131,12 @@ def weekly_bar_rebalance_dates(
     months = grid.tz_localize(None).to_period("M")
     position = grid.to_series().groupby(months).cumcount().to_numpy() + 1
     selected = position == nth
-    # Only the declared calendar can prove a short month, never the sample tail.
-    end = getattr(getattr(calendar, "default", calendar), "end", None)
-    if end is not None:
-        covered = months.end_time.normalize() <= pd.Timestamp(end)
+    # A local session in the next month can still close in this UTC month.
+    if calendar is not None and len(months):
+        clock = getattr(calendar, "default", calendar)
+        covered = months < months[-1]
+        if position[-1] < nth and isinstance(clock, SessionCalendar):
+            covered |= months.end_time.tz_localize("UTC") < clock.weekly_grid_stop_utc()
         selected |= covered & ~months.duplicated(keep="last") & (position < nth)
     return grid[selected & grid.isin(bars)].tolist()
 

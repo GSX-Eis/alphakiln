@@ -472,7 +472,6 @@ class VectorBTBacktestRunner:
         unified_plan = top.get("rebalance_plan") == "unified"
         if unified_plan and rebalance_dates is None:
             raise ValueError("Unified rebalance plan requires explicit rebalance_dates from rolling synthesis")
-        no_planned_rebalances = rebalance_dates is not None and len(rebalance_dates) == 0
         # Keep the runner importable without the extra and preserve backend import failures.
         try:
             import vectorbt  # noqa: F401
@@ -632,14 +631,14 @@ class VectorBTBacktestRunner:
             )
         if rebalance_dates is None:
             rebalance_dates = self._load_strategy_rebalance_dates()
-            if intraday and rebalance_dates is not None:
+            if intraday and rebalance_dates:
                 if rebalance_dates[0].tzinfo is not None:
                     rebalance_dates = common_dates.intersection(rebalance_dates).tolist()
                 else:
                     rebalance_dates = self._slot_provider.session_open_bars(
                         market_calendar, common_dates, rebalance_dates,
                     )
-                no_planned_rebalances = not rebalance_dates
+        no_planned_rebalances = rebalance_dates is not None and len(rebalance_dates) == 0
         if rebalance_dates is None:
             if dynamic_pools:
                 # Get all pool dates sorted and aligned to backtest bar index
@@ -1500,7 +1499,7 @@ class VectorBTBacktestRunner:
                 raise ValueError("strategy rebalance-date field is missing")
             payload = payload[key]
         dates = pd.DatetimeIndex(pd.to_datetime(payload, errors="coerce"))
-        if dates.hasnans or dates.empty or dates.duplicated().any() or not dates.is_monotonic_increasing:
+        if dates.hasnans or dates.duplicated().any() or not dates.is_monotonic_increasing:
             raise ValueError("strategy rebalance dates must be unique and increasing")
         return [date.to_pydatetime() for date in dates]
 

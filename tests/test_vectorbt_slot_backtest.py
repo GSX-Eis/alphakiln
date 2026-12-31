@@ -3932,24 +3932,38 @@ def test_hourly_same_asset_active(tmp_path, _intraday_order_kernels):
     ]
 
 
-def test_hourly_benchmark_plan_replay(tmp_path, _intraday_order_kernels):
+@pytest.mark.parametrize("hours", [[], [6, 12, 18]], ids=["empty", "intraday"])
+def test_hourly_benchmark_plan_replay(tmp_path, _intraday_order_kernels, hours):
     from hashlib import sha256
+    from types import SimpleNamespace
+    from factor_synthesis.orchestration.backtest_bridge import write_p2_benchmark_report
+    from factor_synthesis.vectorbt_adapter.benchmark_suite import run_benchmark_suite
 
     slot, prices, opened = _make_24x7_hourly_slot(tmp_path, symbols=("A",), allow_short=False)
-    prices = prices.iloc[:24].rename_axis("date")
-    dates = prices.index[[6, 12, 18]]
-    path = tmp_path / "benchmark_report.json"
-    path.write_text(json.dumps({"assumptions": {"rebalance_dates": [d.isoformat() for d in dates]}}))
-    source = dict(path=str(path), sha256=sha256(path.read_bytes()).hexdigest())
-    top = dict(top_k=1, score_source="input_factor", strategy_plugin={"rebalance_dates_source": source})
-    assert _hourly_synth(slot, top)._label_rebalance_dates(prices) == list(dates)
-    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1h")
+    prices, opened = prices.iloc[:24].rename_axis("date"), opened.iloc[:24]
+    dates = [prices.index[hour] for hour in hours]
+    top = dict(top_k=1, score_source="input_factor", rebalance_freq="bar", holding_period=6)
+    cfg = {"top_k_strategy": top}
+    runner = VectorBTBacktestRunner(cfg, slot=slot, frequency="1h")
     try:
-        result = runner.run_backtest(prices, prices, open_df=opened.iloc[:24])
-        assert result["portfolio"].orders.records_readable.Timestamp.tolist() == [dates[0]]
-        assert result["rebalance_dates"] == list(dates)
+        candidate = runner.run_backtest(prices, prices, open_df=opened, rebalance_dates=dates)
     finally:
         runner.close()
+    report = run_benchmark_suite(base_config=cfg, price_df=prices, open_df=opened,
+        factor_ratio_df=None, dynamic_pools={}, candidate_result=candidate,
+        random_seeds=0, slot=slot, frequency="1h")
+    synth = SimpleNamespace(config={"output_settings": {"diagnostics_output_dir": tmp_path}})
+    path = Path(write_p2_benchmark_report(synth, report))
+    top["strategy_plugin"] = {"rebalance_dates_source": dict(
+        path=str(path), sha256=sha256(path.read_bytes()).hexdigest())}
+    assert _hourly_synth(slot, top)._label_rebalance_dates(prices) == dates
+    replay = VectorBTBacktestRunner(cfg, slot=slot, frequency="1h")
+    try:
+        result = replay.run_backtest(prices, prices, open_df=opened)
+        assert result["rebalance_dates"] == dates
+        assert result["portfolio"].orders.records_readable.Timestamp.tolist() == dates[:1]
+    finally:
+        replay.close()
 
 
 @pytest.mark.parametrize("nth", [2, 3, 5])
@@ -3994,3 +4008,24 @@ def test_weekly_bar_rejects_zero_ordinal():
 
     with pytest.raises(ValueError, match="nth_trading_day"):
         weekly_bar_rebalance_dates(pd.DatetimeIndex([]), "monthly", 0)
+
+
+@pytest.mark.parametrize("close, last_january", [
+    ("06:00", "2026-01-31T22:00:00Z"),
+    ("16:00", "2026-01-25T08:00:00Z"),
+])
+def test_monthly_weekly_fallback_waits_for_utc_month_grid(close, last_january):
+    from factor_synthesis.vectorbt_adapter.utils import weekly_bar_rebalance_dates
+
+    spec = {"timezone": "Asia/Shanghai", "weekdays": list(range(7)),
+            "segments": [{"open": "00:00", "close": close}]}
+    full = SessionCalendar("synthetic", "2025-12-29", "2026-02-08", custom_sessions=spec)
+    grid = pd.DatetimeIndex(full.bar_grid("1w").timestamp_utc)
+    expected = pd.Timestamp(last_january)
+    assert weekly_bar_rebalance_dates(grid[grid.month == 1], "monthly", 5, full) == [expected]
+    for end in ("2026-01-25", "2026-01-31"):
+        short = SessionCalendar("synthetic", "2025-12-29", end, custom_sessions=spec)
+        prefix = pd.DatetimeIndex(short.bar_grid("1w").timestamp_utc)
+        prefix_expected = [expected] if expected in prefix else []
+        for calendar in (full, short):
+            assert weekly_bar_rebalance_dates(prefix, "monthly", 5, calendar) == prefix_expected

@@ -1141,6 +1141,8 @@ class FactorSynthesizer:
                 return []
             plugin = _backtest_bridge._resolve_strategy_plugin_rebalance_dates(top_k_cfg)
             if plugin is not None:
+                if not plugin:
+                    return []
                 if next(iter(plugin)).tzinfo is not None:
                     return bars.intersection(plugin).tolist()
                 return provider.session_open_bars(slot.calendar, bars, sorted(plugin))

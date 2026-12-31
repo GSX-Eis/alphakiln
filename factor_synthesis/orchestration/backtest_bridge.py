@@ -622,7 +622,7 @@ def _resolve_strategy_plugin_rebalance_dates(top_k_cfg: Mapping[str, Any]) -> Op
             raise ValueError("strategy rebalance-date field is missing")
         payload = payload[key]
     dates = pd.DatetimeIndex(pd.to_datetime(payload, errors="coerce"))
-    if dates.hasnans or dates.empty or dates.duplicated().any() or not dates.is_monotonic_increasing:
+    if dates.hasnans or dates.duplicated().any() or not dates.is_monotonic_increasing:
         raise ValueError("strategy rebalance dates must be unique and increasing")
     return set(dates)
 
