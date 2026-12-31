@@ -23,13 +23,21 @@ RETURN_METRICS = {
 }
 
 
+def _fixed_label(config, root=None):
+    from factor_synthesis.core.factor_ops import LABEL_MODE_CLOSE_TO_CLOSE, resolve_label_definition
+
+    label = config.get("_effective_label_definition") or config.get("label_definition")
+    if not label and root is not None:
+        label = root.get("label_definition")
+    return resolve_label_definition(label)["mode"] == LABEL_MODE_CLOSE_TO_CLOSE
+
+
 def label_annualization(config):
     """Return the rate and horizon in the same unit, independent of sample dates."""
     periods = config.get("periods_per_year")
     if "periods_per_year" not in config and config.get("frequency") in ("1d", "daily"):
         periods = calendar_annual_sessions(None)
-    label = config.get("_effective_label_definition") or config.get("label_definition") or {}
-    if label.get("mode", "close_to_close") != "close_to_close" and "_annualization_horizon" not in config:
+    if not _fixed_label(config) and "_annualization_horizon" not in config:
         raise ValueError("Scheduled labels require a resolved annualization horizon")
     horizon = config.get("_annualization_horizon", config.get("_label_effective_period"))
     if horizon is None:
@@ -66,22 +74,25 @@ def resolve_label_annualization(root, config, slot, frequency, calendar=None):
         label_annualization({"periods_per_year": periods})
     if slot is not None or calendar is not None or periods is None:
         periods = calendar_periods(slot, frequency, calendar)
-    label = config.get("_effective_label_definition") or config.get("label_definition") or root.get("label_definition") or {}
-    if label.get("mode", "close_to_close") == "close_to_close":
+    if _fixed_label(config, root):
         return label_annualization(dict(config, periods_per_year=periods))
 
-    from factor_synthesis.core.factor_ops import resolve_label_definition
+    from factor_synthesis.core.calendar_skip import parse_skip_rules
     from factor_synthesis.core.pool_manager import PoolQuerySpec
+    from factor_synthesis.vectorbt_adapter.utils import parse_rebalance_freq
     from utils.stock_pool_schedule import load_pool_policy, resolve_schedule
 
-    resolve_label_definition(label)
+    filters = root.get("calendar_filters", {})
+    if filters.get("apply_to_backtest", True) and parse_skip_rules(filters.get("skip_months")):
+        # Skipped entries and forced exits depend on the execution price calendar.
+        raise ValueError("Cannot determine annualization for rebalance labels with active skip windows")
     top = root.get("performance_evaluation", {}).get("top_k_strategy", {})
     plugin = top.get("strategy_plugin") or {}
     if plugin.get("rebalance_dates_source") or top.get("rebalance_dates") is not None:
         raise ValueError("Cannot determine annualization for irregular rebalance dates")
     pool = PoolQuerySpec.from_config(root)
     kind = Frequency.parse(frequency).kind
-    cadence = top.get("rebalance_freq")
+    cadence = parse_rebalance_freq(top.get("rebalance_freq"), intraday=kind == "intraday")
     if pool.use_dynamic_pools:
         schedule = resolve_schedule(load_pool_policy(), pool.schedule, legacy=pool.rebalance_schedule,
                                     months=pool.rebalance_period_months)
@@ -92,9 +103,9 @@ def resolve_label_annualization(root, config, slot, frequency, calendar=None):
             periods = len(schedule["months"])
         periods /= schedule["interval"]
         horizon = top.get("holding_period", 5 if kind == "intraday" else 1)
-    elif cadence == "bar" and kind == "intraday":
+    elif cadence == "bar":
         horizon = top.get("holding_period", 5)
-    elif cadence in ("daily", "weekly", "monthly"):
+    else:
         # The label producer takes every scheduled event on this path.
         if kind == "week" and cadence != "monthly":
             periods = 52
@@ -106,8 +117,6 @@ def resolve_label_annualization(root, config, slot, frequency, calendar=None):
         else:
             periods = 52 if cadence == "weekly" else 12
         horizon = 1
-    else:
-        raise ValueError("Cannot determine annualization without a declared label schedule")
     return label_annualization(dict(periods_per_year=periods, target_period=horizon))
 
 

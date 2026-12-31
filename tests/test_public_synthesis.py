@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from examples.synthesis_demo import METHODS, run_demo, synthetic_panel, synthetic_price_panel
-from factor_synthesis.qlib_adapter.cv_metrics import CVMetricEvaluator
+from factor_synthesis.qlib_adapter.cv_metrics import CVMetricEvaluator, resolve_label_annualization
 from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
 from tools.demo_cli import main
 
@@ -1548,7 +1548,6 @@ def test_hourly_invalid_annualization(cfg):
 
 
 def test_hourly_scheduled_labels_use_calendar_not_date_gaps():
-    from factor_synthesis.qlib_adapter.cv_metrics import resolve_label_annualization
     from utils.session_calendar import SessionCalendar
 
     cal = SessionCalendar("night", "2026-03-06", "2026-03-13", custom_sessions={
@@ -1583,7 +1582,9 @@ def test_hourly_benchmark_bridge(tmp_path, monkeypatch, explicit):
     returns = pd.Series(_hourly_scores()[0], index=prices.index[:20])
     cfg = dict(analysis_period={"start_date": "2026-01-03", "end_date": "2026-01-09"},
                synthesis_methods={"other": {"target_period": 2}, "chosen": {"method": "lasso", "target_period": 6}},
-               performance_evaluation={"benchmark_suite": {"cache_fixed_benchmarks": False}})
+               label_definition={"mode": " CLOSE_TO_CLOSE "},
+               performance_evaluation={"top_k_strategy": {"rebalance_freq": "weekly"},
+                                       "benchmark_suite": {"cache_fixed_benchmarks": False}})
     synth = SimpleNamespace(config=cfg, frequency="1h", _get_slot=lambda: slot, _use_slot_feeds=lambda: True,
                             _get_price_conn=lambda: None, load_factor_data=lambda *a, **kw: prices)
     dates = list(returns.index[::6]) if explicit else None
@@ -1603,3 +1604,46 @@ def test_hourly_benchmark_bridge(tmp_path, monkeypatch, explicit):
     assert report["assumptions"]["effective_periods_per_year"] == 1460
     for key in ("active", "active_vs_parent"):
         assert report["benchmarks"]["candidate"][key]["tracking_error"] == pytest.approx(returns.std() * np.sqrt(1460))
+
+
+@pytest.mark.parametrize("mode", ["next_rebalance_open", "next_rebalance_close"])
+@pytest.mark.parametrize("frequency, config", [("1d", {}), ("1h", {"periods_per_year": 8760})])
+def test_scheduled_label_default_matches_explicit_weekly(mode, frequency, config):
+    base = {"label_definition": {"mode": mode}}
+    weekly = {**base, "performance_evaluation": {
+        "top_k_strategy": {"rebalance_freq": "weekly"}}}
+    expected = resolve_label_annualization(weekly, config, None, frequency)
+    assert expected["effective_periods_per_year"] == 52
+    assert resolve_label_annualization(base, config, None, frequency) == expected
+
+
+@pytest.mark.parametrize("rule", ["02-02:02-05", 2])
+def test_annualization_rejects_unresolved_skip_window(rule):
+    from factor_synthesis.orchestration.synthesizer import FactorSynthesizer
+
+    dates = pd.to_datetime(["2026-01-28", "2026-02-04", "2026-02-11"])
+    prices = pd.bdate_range(dates[0], dates[-1])
+    synth = SimpleNamespace(skip_months={rule}, skip_months_backtest=True)
+    pairs = FactorSynthesizer._label_entry_exit_dates(synth, dates, prices)
+    assert pairs == [(dates[0], pd.Timestamp("2026-02-02"))]
+    root = {"label_definition": {"mode": "next_rebalance_open"},
+            "calendar_filters": {"skip_months": [rule]},
+            "performance_evaluation": {"top_k_strategy": {"rebalance_freq": "weekly"}}}
+    with pytest.raises(ValueError, match="skip windows"):
+        resolve_label_annualization(root, {}, None, "1d")
+    root["calendar_filters"]["apply_to_backtest"] = False
+    assert resolve_label_annualization(root, {}, None, "1d")["effective_periods_per_year"] == 52
+
+
+@pytest.mark.parametrize("source", ["root", "label_definition", "_effective_label_definition"])
+def test_active_benchmark_resolves_normalized_fixed_label(source):
+    root = {"performance_evaluation": {"top_k_strategy": {"rebalance_freq": "weekly"}}}
+    cfg = {"periods_per_year": 8760, "target_period": 6}
+    label = {"mode": " CLOSE_TO_CLOSE "}
+    if source == "root":
+        root["label_definition"] = label
+    else:
+        root["calendar_filters"] = {"skip_months": [2]}
+        cfg[source] = label
+        assert CVMetricEvaluator("sharpe", cfg).annualization_factor == pytest.approx(np.sqrt(1460))
+    assert resolve_label_annualization(root, cfg, None, "1h")["effective_periods_per_year"] == 1460
