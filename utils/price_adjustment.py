@@ -287,15 +287,20 @@ def _adjust_grid_by_instrument_policy(
         return grid
     if adjust_mask.all():
         return adjust_fn(grid)
-    sub = grid.loc[adjust_mask].copy()
+    row_positions = np.flatnonzero(adjust_mask.to_numpy(dtype=bool))
+    sub = grid.iloc[row_positions].copy()
     sub.attrs = {}
     adjusted_part = adjust_fn(sub)
+    if len(adjusted_part) != len(row_positions):
+        raise ValueError(
+            f"Adjusted partition length mismatch: expected {len(row_positions)}, got {len(adjusted_part)}"
+        )
     result = grid.copy()
     adjusted_cols = [col for col in (*ADJUSTABLE_PRICE_FIELDS, "volume", factor_column) if col in result.columns]
     for col in adjusted_cols:
         if result[col].dtype != adjusted_part[col].dtype:
             result[col] = result[col].astype(adjusted_part[col].dtype)
-    result.loc[adjusted_part.index, adjusted_cols] = adjusted_part[adjusted_cols]
+        result.iloc[row_positions, result.columns.get_loc(col)] = adjusted_part[col].to_numpy()
     adjusted_scale = resolve_price_scale(adjusted_part)
     if adjusted_scale is not None and adjusted_scale.is_adjusted:
         tag_price_scale(

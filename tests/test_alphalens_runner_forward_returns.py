@@ -431,3 +431,146 @@ def test_alphalens_and_synthesizer_exclude_futures_roll_gaps_for_multi_instrumen
     assert pd.isna(res_jump["ic"].loc[dates[10], "2D"])
     assert (2, dates[10]) not in res_jump["quantile_returns"].index
 
+
+@pytest.mark.parametrize(
+    "case_id,override,expect_error",
+    [
+        ("c1-return-unit-percent", {"return_unit": "percent"}, None),
+        ("c2-exit-adjustment-1", {"exit_adjustment": 1}, None),
+        ("c2-min-entry-offset-2", {"min_entry_offset_bars": 2}, "contract"),
+        ("c2-commission-100bps", {"commission_bps": 100.0}, None),
+        ("c2-slippage-100bps", {"slippage_bps": 100.0}, None),
+        ("c2-none-vs-default", None, None),
+    ],
+)
+def test_forward_return_cache_isolates_execution_profile_variants(
+    tmp_path, monkeypatch, case_id, override, expect_error
+) -> None:
+    """NERE-3774 C1/C2 (I1, I2): cache key includes execution_profile fields and never cross-serves profiles."""
+    from dataclasses import replace
+    from utils.contracts.bar_contracts import ContractValidationError
+    from utils.slots.contracts import ExecutionProfile
+
+    dates = pd.bdate_range("2025-01-02", periods=5).delete(2)
+    cal = TradingCalendar(dates, dates.min(), dates.max())
+    idx = pd.MultiIndex.from_product([["A"], dates], names=["asset", "date"])
+    base_profile = ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session")
+
+    p_base = pd.Series([10.0, 10.5, 11.0, 12.5], index=idx)
+    p_base.attrs["execution_profile"] = base_profile
+
+    p_alt = pd.Series([10.0, 10.5, 11.0, 12.5], index=idx)
+    if override is not None:
+        p_alt.attrs["execution_profile"] = replace(base_profile, **override)
+
+    calc = ForwardReturnsCalculator(cache_dir=str(tmp_path), trading_calendar=cal)
+    calls = 0
+    original = calc.calculate_forward_returns
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(calc, "calculate_forward_returns", counted)
+    start_s, end_s = str(dates.min().date()), str(dates.max().date())
+
+    res_base = calc.calculate_or_load_forward_returns(p_base, ["A"], start_s, end_s, (1,), execution_lag=1)
+    assert calls == 1
+    assert res_base.loc[(dates[0], "A"), "1D"] == pytest.approx((11.0 / 10.5) - 1.0, abs=1e-12)
+    assert len(list(tmp_path.glob("forward_returns_*.pkl"))) == 1
+
+    if expect_error == "contract":
+        with pytest.raises(ContractValidationError):
+            calc.calculate_or_load_forward_returns(p_alt, ["A"], start_s, end_s, (1,), execution_lag=1)
+        assert calls == 2
+        assert len(list(tmp_path.glob("forward_returns_*.pkl"))) == 1
+        return
+
+    res_alt = calc.calculate_or_load_forward_returns(p_alt, ["A"], start_s, end_s, (1,), execution_lag=1)
+    assert calls == 2
+    assert len(list(tmp_path.glob("forward_returns_*.pkl"))) == 2
+    direct_alt = original(p_alt, (1,), execution_lag=1)
+    pd.testing.assert_frame_equal(res_alt, direct_alt, rtol=0, atol=1e-12)
+    if case_id == "c1-return-unit-percent":
+        assert res_alt.loc[(dates[0], "A"), "1D"] == pytest.approx(((11.0 / 10.5) - 1.0) * 100.0, abs=1e-12)
+        assert res_base.loc[(dates[0], "A"), "1D"] == pytest.approx((11.0 / 10.5) - 1.0, abs=1e-12)
+    elif case_id == "c2-exit-adjustment-1":
+        assert res_alt.loc[(dates[0], "A"), "1D"] == pytest.approx((12.5 / 10.5) - 1.0, abs=1e-12)
+
+    # Re-reading p_base hits its own cache without recomputing or seeing p_alt values.
+    res_base_again = calc.calculate_or_load_forward_returns(p_base, ["A"], start_s, end_s, (1,), execution_lag=1)
+    assert calls == 2
+    pd.testing.assert_frame_equal(res_base_again, res_base, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("bad_kind", ["dict", "str", "class_obj", "plain_object", "unserializable_dataclass"])
+def test_forward_return_cache_bypasses_non_dataclass_profiles(tmp_path, bad_kind) -> None:
+    """NERE-3774 C2: non-dataclass or unserializable execution_profile bypasses cache and never pollutes it."""
+    from dataclasses import dataclass
+    from utils.slots.contracts import ExecutionProfile
+
+    @dataclass
+    class _UnserializableProfile:
+        payload: object
+
+    dates = pd.bdate_range("2025-01-02", periods=4)
+    cal = TradingCalendar(dates, dates.min(), dates.max())
+    idx = pd.MultiIndex.from_product([["A"], dates], names=["asset", "date"])
+    valid = pd.Series([10.0, 10.5, 11.0, 12.5], index=idx)
+    valid.attrs["execution_profile"] = ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session")
+
+    calc = ForwardReturnsCalculator(cache_dir=str(tmp_path), trading_calendar=cal)
+    start_s, end_s = str(dates.min().date()), str(dates.max().date())
+    calc.calculate_or_load_forward_returns(valid, ["A"], start_s, end_s, (1,), execution_lag=1)
+    assert len(list(tmp_path.glob("forward_returns_*.pkl"))) == 1
+
+    bad_profiles = {
+        "dict": {"return_unit": "percent"},
+        "str": "percent",
+        "class_obj": ExecutionProfile,
+        "plain_object": object(),
+        "unserializable_dataclass": _UnserializableProfile(payload=object()),
+    }
+    dirty = pd.Series([10.0, 10.5, 11.0, 12.5], index=idx)
+    dirty.attrs["execution_profile"] = bad_profiles[bad_kind]
+    with pytest.raises(ValueError, match="Supply an ExecutionProfile"):
+        calc.calculate_or_load_forward_returns(dirty, ["A"], start_s, end_s, (1,), execution_lag=1)
+    assert len(list(tmp_path.glob("forward_returns_*.pkl"))) == 1
+
+
+@pytest.mark.parametrize("return_unit", ["decimal", "percent"])
+def test_forward_return_cache_prefix_invariance_with_execution_profile(tmp_path, return_unit) -> None:
+    """NERE-3774 C3 (I1): truncation and extreme future mutations leave t <= T_1 labels strictly invariant."""
+    from utils.slots.contracts import ExecutionProfile
+
+    dates = pd.bdate_range("2025-01-02", periods=7).delete(2)
+    cal = TradingCalendar(dates, dates.min(), dates.max())
+    profile = ExecutionProfile("close", "close", 0, 0, return_unit, "endpoints_only", "cross_session")
+
+    full_vals = [10.0, 10.5, 11.0, 12.5, 13.0, 14.0]
+    perturbed_vals = [10.0, 10.5, 11.0, 12.5, 1e6, 1e6]
+    cutoff_idx = 4  # T_1 = dates[3]; signal dates[0..1] exit on dates[2..3] <= T_1
+
+    def _series(d_slice, vals):
+        s = pd.Series(vals, index=pd.MultiIndex.from_product([["A"], d_slice], names=["asset", "date"]))
+        s.attrs["execution_profile"] = profile
+        return s
+
+    s_full = _series(dates, full_vals)
+    s_pert = _series(dates, perturbed_vals)
+    s_trunc = _series(dates[:cutoff_idx], full_vals[:cutoff_idx])
+
+    calc = ForwardReturnsCalculator(cache_dir=str(tmp_path), trading_calendar=cal)
+    start_s, end_s, trunc_end_s = str(dates[0].date()), str(dates[-1].date()), str(dates[cutoff_idx - 1].date())
+
+    res_full = calc.calculate_or_load_forward_returns(s_full, ["A"], start_s, end_s, (1,), execution_lag=1)
+    res_pert = calc.calculate_or_load_forward_returns(s_pert, ["A"], start_s, end_s, (1,), execution_lag=1)
+    res_trunc = calc.calculate_or_load_forward_returns(s_trunc, ["A"], start_s, trunc_end_s, (1,), execution_lag=1)
+    direct_trunc = calc.calculate_forward_returns(s_trunc, (1,), execution_lag=1)
+
+    prefix_keys = [(dates[0], "A"), (dates[1], "A")]
+    pd.testing.assert_frame_equal(res_trunc, direct_trunc, rtol=0, atol=1e-12)
+    pd.testing.assert_frame_equal(res_full.loc[prefix_keys], res_trunc.loc[prefix_keys], rtol=0, atol=1e-12)
+    pd.testing.assert_frame_equal(res_pert.loc[prefix_keys], res_trunc.loc[prefix_keys], rtol=0, atol=1e-12)
+
