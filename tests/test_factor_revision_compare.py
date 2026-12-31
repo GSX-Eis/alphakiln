@@ -528,3 +528,49 @@ def test_compare_collects_database_profile_sidecars(tmp_path: Path, db_role: str
     assert target_db.with_name(f"{target_db.name}.market_profile.json") in protected
 
 
+@pytest.mark.parametrize("slot", [False, True])
+def test_compare_respects_full(tmp_path, revision_compare_fixtures, capsys, monkeypatch, slot):
+    from backtest_and_analysis.evaluation import causal_gate as gate
+
+    cfg = json.loads(revision_compare_fixtures["static_cfg"].read_text())
+    if slot:
+        cfg = {"slot": str(revision_compare_fixtures["slot_json"]),
+               "analysis_settings": {"causal_gate_window_years": "full"}}
+    else:
+        cfg["causal_gate_window_years"] = "full"
+    path = tmp_path / "compare.json"
+    path.write_text(json.dumps(cfg))
+    body = _DAILY_PIVOT_TPL.replace(
+        "    def _get_raw_data_for_factor",
+        "    CAUSAL_VECTORIZED = True\n    def _get_raw_data_for_factor",
+    ).format(body="out = out.pct_change(fill_method=None)")
+    if slot:
+        body = """from utils.factor_base import FactorBase
+class BarRev(FactorBase):
+    CAUSAL_VECTORIZED = True
+    def calculate_factor(self, data):
+        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=data.close)
+"""
+    old = _write_factor(tmp_path / "old.py", body)
+    new = _write_factor(tmp_path / "new.py", body)
+    verify, seen = gate.verify_factor_causality, []
+
+    def record(factor, **kwargs):
+        result = verify(factor, **kwargs)
+        seen.append(result.gate_window_years)
+        return result
+
+    monkeypatch.setattr(gate, "verify_factor_causality", record)
+    rc, _ = _run_cli(["--old-factor", str(old), "--new-factor", str(new),
+                      "--config", str(path), "--output-root", str(tmp_path / "out")], capsys)
+    assert rc == 0 and seen == ["full", "full"]
+
+
+def test_compare_invalid_window_precondition(tmp_path, revision_compare_fixtures, capsys):
+    path = tmp_path / "bad.json"
+    cfg = json.loads(revision_compare_fixtures["static_cfg"].read_text())
+    path.write_text(json.dumps({**cfg, "causal_gate_window_years": False}))
+    src = _write_factor(tmp_path / "old.py", _DAILY_PIVOT_TPL.format(body="pass"))
+    rc, _ = _run_cli(["--old-factor", str(src), "--new-factor", str(src), "--config", str(path),
+                      "--dry-run", "--output-root", str(tmp_path / "out")], capsys)
+    assert rc == cli.EXIT_PRECONDITION

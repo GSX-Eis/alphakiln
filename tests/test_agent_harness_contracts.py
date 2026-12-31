@@ -624,14 +624,13 @@ def test_gate_window_nested_override(tmp_path, capsys, outer, inner, expected):
     rc = cli.main(["time-series-analysis", "--config", str(path), "--dry-run",
                    "--output-root", str(tmp_path / "cli")])
     result = json.loads(capsys.readouterr().out)
-    mcp = mcp_server.verify_factor_causality(
-        config_path=str(path), dry_run=True, output_root=str(tmp_path / "mcp"),
-    )
     if expected is None:
+        mcp = mcp_server.verify_factor_causality(
+            config_path=str(path), dry_run=True, output_root=str(tmp_path / "mcp"),
+        )
         assert (rc, mcp["exit_code"]) == (2, 2)
     else:
-        assert rc == mcp["exit_code"] == 0
-        assert result["metrics"][key] == mcp["metrics"][key] == expected
+        assert rc == 0 and result["metrics"][key] == expected
 
 
 @pytest.mark.parametrize("raw", ["0", "3.5", "full", None])

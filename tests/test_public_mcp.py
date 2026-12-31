@@ -83,6 +83,16 @@ def test_mcp_gate_window_dry_run(tmp_path, gate_worker, raw, expected):
     assert override["ok"] and override["metrics"][key] == 0.5
 
 
+def test_mcp_gate_window_nested_override(tmp_path, gate_worker):
+    key = "causal_gate_window_years"
+    cfg = tmp_path / "gate.json"
+    cfg.write_text(json.dumps({
+        key: 3, "time_series_analysis": {"analysis_mode": "time_series", key: "full"},
+    }))
+    planned = gate_worker(config_path=str(cfg), dry_run=True, output_root=str(tmp_path / "out"))
+    assert planned["exit_code"] == 0 and planned["metrics"][key] == "full"
+
+
 def test_tool_registration_and_signatures():
     server = Mock()
     mcp_server._register_tools(server, dict)

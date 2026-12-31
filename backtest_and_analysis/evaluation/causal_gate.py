@@ -213,6 +213,7 @@ class _GateWindow:
     target: str | None = None
     warmup: int = 0
     reason: str | None = None
+    short_history: bool = False
 
     def evidence(self, requested: float | str) -> dict[str, Any]:
         return dict(gate_window_years=requested, effective_gate_window_years=self.years,
@@ -241,6 +242,7 @@ def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWind
     """Plan every retry against the same original session calendar, before touching the factor."""
     start = pd.Timestamp(factor.start_date).date().isoformat()
     end = pd.Timestamp(factor.end_date).date().isoformat()
+    span = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
     full = _GateWindow("full", start, end)
     sessions = None
     with _optional_history_resolution(factor):
@@ -248,10 +250,10 @@ def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWind
         if intraday_streaming.is_intraday_to_daily_bar_slot(factor) and intraday_streaming.factor_supports_two_stage_intraday(factor):
             warmup = max(warmup, intraday_streaming.resolve_overlap_sessions(factor) or 0)
         full = replace(full, warmup=warmup)
-        if years == "full":
-            return [full]
-        # Avoid instantiating a lazy calendar when even daily trading cannot fill the window.
-        if (pd.Timestamp(end) - pd.Timestamp(start)).days + 1 <= max(MIN_CAUSAL_GATE_TARGET_SESSIONS, years * 252) + warmup:
+        # Use the declared range, never the number of observations in a sparse feed.
+        if span < MIN_CAUSAL_GATE_TARGET_SESSIONS:
+            return [replace(full, years=years, short_history=True)]
+        if span >= 200 and (years == "full" or span <= years * 252 + warmup):
             return [replace(full, years=years)]
         resolver = getattr(factor, "_resolve_trading_calendar", None)
         calendar = resolver() if callable(resolver) else None
@@ -262,6 +264,9 @@ def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWind
             sessions = days[(days >= start) & (days <= end)]
     if sessions is None or sessions.empty:
         return [replace(full, reason="unresolved_calendar_or_warmup")]
+
+    if span < 200 and len(sessions) < MIN_CAUSAL_GATE_TARGET_SESSIONS:
+        return [replace(full, years=years, short_history=True)]
 
     windows = []
     for step in (years, *_EXPANSION_STEPS):
@@ -449,7 +454,7 @@ def _pair_keys_unique(k0_i8: np.ndarray, k1_arr: np.ndarray) -> bool:
 
 def _compare_long_values(
     actual_df: pd.DataFrame, expected_df: pd.DataFrame, *, keys: list[str],
-    sampled_targets: pd.DataFrame | None = None,
+    sampled_targets: pd.DataFrame | None = None, target_keys: pd.MultiIndex | None = None,
     cutoff_label: str, check_type: str, rtol: float, atol: float, max_samples: int = 5,
     counts: dict[str, int] | None = None,
 ) -> tuple[bool, float | None, int, list[dict[str, Any]]]:
@@ -468,6 +473,8 @@ def _compare_long_values(
         act_vals = _series_to_float_array(actual_df["factor_value"])
         if counts is not None:
             finite = np.isfinite(exp_vals) & np.isfinite(act_vals)
+            if target_keys is not None:
+                finite &= pd.MultiIndex.from_frame(expected_df[keys]).isin(target_keys)
             if sampled_targets is None:
                 counts[cutoff_label] = int(finite.sum())
             else:
@@ -520,6 +527,8 @@ def _compare_long_values(
     act_vals = _series_to_float_array(merged["_actual"])
     if counts is not None:
         finite = np.isfinite(exp_vals) & np.isfinite(act_vals)
+        if target_keys is not None:
+            finite &= pd.MultiIndex.from_frame(merged[keys]).isin(target_keys)
         if sampled_targets is None:
             counts[cutoff_label] = int(finite.sum())
         else:
@@ -548,7 +557,7 @@ def _panel_to_float_array(panel: pd.DataFrame) -> np.ndarray:
 def _compare_wide_panels(
     actual_panel: pd.DataFrame, expected_panel: pd.DataFrame, *,
     cutoff_label: str, check_type: str, rtol: float, atol: float, max_samples: int = 5,
-    counts: dict[str, int] | None = None,
+    counts: dict[str, int] | None = None, target: str | None = None,
 ) -> tuple[bool, float | None, int, list[dict[str, Any]]]:
     if actual_panel.empty and expected_panel.empty:
         return True, 0.0, 0, []
@@ -561,7 +570,10 @@ def _compare_wide_panels(
         return True, 0.0, 0, []
     exp_flat, act_flat = _panel_to_float_array(exp_a).ravel(), _panel_to_float_array(act_a).ravel()
     if counts is not None:
-        counts[cutoff_label] = int(np.count_nonzero(np.isfinite(exp_flat) & np.isfinite(act_flat)))
+        finite = np.isfinite(exp_flat) & np.isfinite(act_flat)
+        if target:
+            finite = finite.reshape(act_a.shape)[dates >= _ts_like_index(pd.Timestamp(target), dates)]
+        counts[cutoff_label] = int(finite.sum())
     passed, max_abs_diff, nan_cnt, any_mismatch = _compare_value_arrays(exp_flat, act_flat, rtol=rtol, atol=atol)
     samples = [
         _mismatch_sample(check_type, cutoff_label, cols[c], act_flat[flat_idx], exp_flat[flat_idx], "date", dates[r])
@@ -3069,42 +3081,17 @@ def _build_slot_runner(
     return _panel_runner
 
 
-def _pick_pre_eval_cutoff(
-    trunc_cutoffs: Sequence[pd.Timestamp],
-    interior: Sequence[pd.Timestamp],
-    *,
-    warmup_sessions: int = 0,
-    output_bounds: tuple[pd.Timestamp, pd.Timestamp] | None = None,
-    output_timestamps: set[pd.Timestamp] | None = None,
-) -> pd.Timestamp | None:
-    """Choose the pre-evaluated truncation cutoff, preferring a post-warmup active candidate."""
-    if not trunc_cutoffs:
-        return None
-    if warmup_sessions <= 0:
-        return trunc_cutoffs[0]
-    unique_days = sorted({pd.Timestamp(ts).date() for ts in interior})
-    warmup_floor = unique_days[warmup_sessions] if warmup_sessions < len(unique_days) else None
+def _pin_comparable_prefix(first: pd.Timestamp | None, active: list[pd.Timestamp]) -> tuple[pd.Timestamp, ...]:
+    # A prefix before the first finite row cannot supply evidence. Leave its slot for supplementation.
+    return (first,) if first is not None and active and first >= active[0] else ()
 
-    def _in_output(ts: pd.Timestamp) -> bool:
-        if output_timestamps is not None:
-            return ts in output_timestamps
-        if output_bounds is not None:
-            lo, hi = output_bounds
-            return lo <= pd.Timestamp(ts).normalize() <= hi
-        return True
 
-    def _past_warmup(ts: pd.Timestamp) -> bool:
-        return warmup_floor is None or pd.Timestamp(ts).date() >= warmup_floor
-
-    for pred in (
-        lambda ts: _past_warmup(ts) and _in_output(ts),
-        _in_output,
-        _past_warmup,
-    ):
-        for ts in trunc_cutoffs:
-            if pred(ts):
-                return ts
-    return trunc_cutoffs[0]
+def _including_pre_eval(
+    cutoffs: list[pd.Timestamp], first: pd.Timestamp | None, *, replay: bool,
+) -> list[pd.Timestamp]:
+    # Always compare the independent prefix, even if supplemented. Slot PIT also replays
+    # the selected cutoffs after full evaluation to catch cache drift at fixed cost.
+    return [first, *cutoffs] if first is not None and (replay or first not in cutoffs) else cutoffs
 
 
 def _supplement_active_cutoffs(
@@ -3209,12 +3196,12 @@ def _run_slot_truncation_checks(
     rtol: float,
     atol: float,
 ) -> None:
-    for idx, tau in enumerate(trunc_cutoffs):
+    for tau in trunc_cutoffs:
         sub_clock = clock.loc[clock[_AVAILABLE].le(tau)].copy()
-        use_pre = (tau == pre_tau_0) if pre_tau_0 is not None else (idx == 0)
-        trunc_df = trunc_0_df if (use_pre and trunc_0_df is not None) else _eval_slot_trunc_clock(
-            factor, runner_fn, sub_clock, bar_grid=bar_grid,
-        )
+        if tau == pre_tau_0 and trunc_0_df is not None:
+            trunc_df, trunc_0_df = trunc_0_df, None
+        else:
+            trunc_df = _eval_slot_trunc_clock(factor, runner_fn, sub_clock, bar_grid=bar_grid)
         full_slice = sub_clock[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
         _record_compare(
             state,
@@ -3296,7 +3283,7 @@ def _run_slot_pit_replay_check(
             keys=_BAR_KEYS,
             cutoff_label=",".join(_format_ts(ts) for ts in pit_cutoffs[:3]),
             check_type="pit_replay_sample_comparison",
-            sampled_targets=sampled_targets, counts=state["pit"],
+            sampled_targets=sampled_targets, counts=state["pit"], target_keys=state.get("target_keys"),
             rtol=rtol,
             atol=atol,
         )
@@ -3615,6 +3602,7 @@ def _verify_slot_factor(
     uses_adj_pricing = slot_execution_mode.uses_factor_adjusted_pricing(factor)
     pit_enabled = _effective_pit_enabled(factor)
     pit_factor_col = _gate_pit_factor_column(factor)
+    _set_target_times(state, clock)
     max_cutoff = clock[_AVAILABLE].max()
     full_clock = clock.sort_values(["instrument_id", "timestamp_utc"])
     prefetch = _prepare_slot_prefetch(
@@ -3672,11 +3660,7 @@ def _verify_slot_factor(
             return _insufficient_observed_rejection()
         cutoffs, interior, boundary_cutoffs, pool_boundary_cutoffs, period_cutoffs, trunc_priority, pre_trunc_cutoffs = resolved
         if pre_trunc_cutoffs:
-            pre_tau_0 = _pick_pre_eval_cutoff(
-                pre_trunc_cutoffs, interior,
-                warmup_sessions=warmup_sessions, output_timestamps=target_avail_ts,
-            )
-            assert pre_tau_0 is not None
+            pre_tau_0 = pre_trunc_cutoffs[0]
             sub_clock_0 = clock.loc[clock[_AVAILABLE].le(pre_tau_0)].copy()
             trunc_0_df = _eval_slot_trunc_clock(factor, runner_fn, sub_clock_0, bar_grid=bar_grid)
 
@@ -3698,6 +3682,7 @@ def _verify_slot_factor(
         if not finite_df.empty:
             active_ts = set(pd.to_datetime(finite_df.merge(clock[[*_BAR_KEYS, _AVAILABLE]], on=_BAR_KEYS, how="left")[_AVAILABLE]).tolist())
             active_interior = [ts for ts in interior if ts in active_ts]
+            state["active_interior_count"] = len(active_interior)
             output_active: list[pd.Timestamp] = []
             if warmup_sessions > 0:
                 target_ts = target_avail_ts if target_avail_ts is not None else set(pd.to_datetime(target_clock[_AVAILABLE]).tolist())
@@ -3706,7 +3691,7 @@ def _verify_slot_factor(
                 trunc_cutoffs, active_interior, output_active,
                 period_cutoffs, n_truncations, rng,
                 preserve_priority=[*pool_boundary_cutoffs[:1], *boundary_cutoffs[:1], *period_cutoffs[:1]],
-                pinned_cutoffs=((pre_tau_0,) if (pre_tau_0 is not None and trunc_0_df is not None) else ()),
+                pinned_cutoffs=_pin_comparable_prefix(pre_tau_0, active_interior),
             )
             if warmup_sessions > 0:
                 if output_active:
@@ -3717,7 +3702,7 @@ def _verify_slot_factor(
 
     checks: list[str] = ["random_time_truncation"]
     _run_slot_truncation_checks(
-        factor, clock, runner_fn, full_df, trunc_cutoffs, trunc_0_df,
+        factor, clock, runner_fn, full_df, _including_pre_eval(trunc_cutoffs, pre_tau_0, replay=pit_enabled), trunc_0_df,
         bar_grid=bar_grid, pre_tau_0=pre_tau_0, state=state, rtol=rtol, atol=atol,
     )
     if state["reason"] is None and bar_grid and _is_dynamic_pool_active(factor):
@@ -3874,6 +3859,12 @@ def _record_probe_outcome(
         entry["failure_reason"] = entry["failure_reason"] or reason
 
 
+def _set_target_times(state: dict[str, Any], grid: pd.DataFrame) -> None:
+    # Simultaneous bars can belong to different sessions on different exchanges.
+    if target := state["window"].target:
+        state["target_keys"] = pd.MultiIndex.from_frame(grid.loc[grid["session_id"].astype(str) >= target, _BAR_KEYS])
+
+
 def _record_compare(
     state: dict[str, Any], full_df: pd.DataFrame, trunc_df: pd.DataFrame, *,
     keys: list[str] | None, cutoff: pd.Timestamp, check_type: str, reason: str, rtol: float, atol: float,
@@ -3885,6 +3876,11 @@ def _record_compare(
         counts = state["pit" if interior_pit else "truncation"]
         counts[kw["cutoff_label"]] = 0
         kw["counts"] = counts
+        # Limit evidence only. Any mismatch in the warmup prefix must still fail.
+        if keys is None:
+            kw["target"] = state["window"].target
+        else:
+            kw["target_keys"] = state.get("target_keys")
     elif check_type in _TRACKED_PROBES:
         probe_counts = {}
         kw["counts"] = probe_counts
@@ -4352,11 +4348,7 @@ def _run_dynamic_bar_truncation_checks(
             sub_out = sub_raw.merge(sub_out, on=_BAR_KEYS, how="left", validate="one_to_one")
         return sub_raw, sub_out
 
-    first_tau = _pick_pre_eval_cutoff(
-        trunc_cutoffs,
-        bar_ctx["interior"],
-        warmup_sessions=state["window"].warmup,
-    )
+    first_tau = trunc_cutoffs[0] if trunc_cutoffs else None
     sub_pair_0 = _eval_bar_trunc(first_tau) if first_tau is not None else None
     if pit_enabled:
         assert fixed_full_in is not None
@@ -4392,13 +4384,14 @@ def _run_dynamic_bar_truncation_checks(
     else:
         active = _active_interior(full_df, "timestamp_utc", bar_ctx["interior"])
     bar_ctx["active_interior"] = active
+    state["active_interior_count"] = len(active)
     if active:
         trunc_cutoffs[:] = _supplement_active_cutoffs(
             trunc_cutoffs, active, [], period_bar_cutoffs, len(trunc_cutoffs), rng,
             preserve_priority=bar_ctx.get("trunc_preserve_priority", ()),
-            pinned_cutoffs=((first_tau,) if (first_tau is not None and sub_pair_0 is not None) else ()),
+            pinned_cutoffs=_pin_comparable_prefix(first_tau, active),
         )
-    for tau in trunc_cutoffs:
+    for tau in _including_pre_eval(trunc_cutoffs, first_tau, replay=pit_enabled):
         if tau == first_tau and sub_pair_0 is not None:
             sub_raw, sub_df = sub_pair_0
             sub_pair_0 = None
@@ -5474,6 +5467,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
     obs_sessions = sorted(full_daily.loc[obs_mask, "session_id"].astype(str).unique())
     if not feature_cols or len(obs_sessions) < _MIN_OBSERVED_CUTOFFS: return _insufficient_observed_rejection()
 
+    _set_target_times(state, full_daily)
     daily_times = full_daily["session_id"].astype(str).map(sess_avail)
     obs_cutoffs = sorted(pd.DatetimeIndex(daily_times.loc[obs_mask].dropna().drop_duplicates()))
     interior, trunc_cutoffs, price_scale_invariant = obs_cutoffs[:-1], [], (False if stage1_psi is False else None)
@@ -5503,6 +5497,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
             if state["reason"] is None:
                 _cmp_keys(full_daily, full_out, chunk_out, obs_cutoffs[-1], "stage1_whole_chunk_stage2_parity", "lookahead_stage1_cross_day_leak")
         active = _active_interior(full_out.assign(_av=daily_times.to_numpy()), "_av", interior)
+        state["active_interior_count"] = len(active)
         trunc_cutoffs = _supplement_active_cutoffs(
             trunc_cutoffs, active, [], period_cutoffs, len(trunc_cutoffs), rng,
             preserve_priority=[*pool_cutoffs[:1], *split_cutoffs[:1], *period_cutoffs[:1]],
@@ -5587,6 +5582,7 @@ def _verify_dynamic_bar_grid_factor(
     if early is not None:
         return early
     assert bar_ctx is not None
+    _set_target_times(state, bar_ctx["raw_work"])
     bars, calendars = bar_ctx["bars"], bar_ctx["calendars"]
     cutoffs, interior = bar_ctx["cutoffs"], bar_ctx["interior"]
     meta_bar_key = bar_ctx.get("bar_cache_key") if bar_ctx.get("clock_cacheable", True) else None
@@ -5863,7 +5859,7 @@ def _run_panel_truncation_checks(
     rtol: float,
     atol: float,
 ) -> tuple[pd.DataFrame, tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None] | None]:
-    # Evaluate minimal truncation before full_panel so monotonic state latches (CE-2) are caught;
+    # Evaluate a truncation before full_panel so monotonic state latches (CE-2) are caught;
     # for undeclared intraday inputs, keep normalized pit_as_of before inferring output freq (B2/B3/P-04).
     multi_session_pending = ctx["multi_session_pending"]
     pending_inferred_daily = ctx["pending_inferred_daily"]
@@ -5876,23 +5872,9 @@ def _run_panel_truncation_checks(
 
     warmup_sessions = state["window"].warmup
     out_start, out_end = getattr(factor, "start_date", None), getattr(factor, "end_date", None)
-    output_bounds: tuple[pd.Timestamp, pd.Timestamp] | None = None
-    if warmup_sessions > 0 and ctx["interior"] and out_start is not None and out_end is not None:
-        ts_tz = getattr(ctx["interior"][0], "tzinfo", None)
-        output_bounds = (
-            pit_replay._tz_like(pd.Timestamp(out_start).normalize(), ts_tz),
-            pit_replay._tz_like(pd.Timestamp(out_end).normalize(), ts_tz),
-        )
-    pre_tau = (
-        obs_sess_cutoffs[0]
-        if multi_session_pending
-        else _pick_pre_eval_cutoff(
-            # Pin the tail on a cropped window so undeclared rolling warmup cannot
-            # consume a comparison slot before active cutoffs can be selected.
-            (ctx["trunc_cutoffs"][-1:] if state["window"].target else ctx["trunc_cutoffs"]),
-            ctx["interior"], warmup_sessions=warmup_sessions, output_bounds=output_bounds,
-        )
-    )
+    # Evaluate the earliest selected prefix before any longer input can populate a factor cache.
+    candidates = obs_sess_cutoffs if multi_session_pending else ctx["trunc_cutoffs"]
+    pre_tau = candidates[0] if candidates else None
     trunc_0 = (
         _eval_panel_trunc_at(
             factor, raw, ctx, pre_tau, pit_enabled=pit_enabled,
@@ -5938,20 +5920,20 @@ def _run_panel_truncation_checks(
             idx = pd.to_datetime(full_panel.index)
             valid_ts = set(idx[finite_rows].tolist())
             active_interior = [ts for ts in ctx["interior"] if _ts_like_index(ts, idx) in valid_ts]
+            if pit_enabled and 0 < min_rows <= len(adj_full):
+                earliest = ctx["adj_dates"].nsmallest(min_rows).max()
+                active_interior = [ts for ts in active_interior if ts >= earliest]
+            state["active_interior_count"] = len(active_interior)
+            ctx["active_interior"] = active_interior
             output_active: list[pd.Timestamp] = []
             if warmup_sessions > 0 and active_interior and out_start is not None and out_end is not None:
                 ts_tz = getattr(active_interior[0], "tzinfo", None)
                 lo = pit_replay._tz_like(pd.Timestamp(out_start).normalize(), ts_tz)
                 hi = pit_replay._tz_like(pd.Timestamp(out_end).normalize(), ts_tz)
                 output_active = [ts for ts in active_interior if lo <= pd.Timestamp(ts).normalize() <= hi]
-            pinned = (
-                (pre_tau,)
-                if (not multi_session_pending and not inferred_daily_realigned and pre_tau is not None and trunc_0 is not None)
-                else ()
-            )
             ctx["trunc_cutoffs"] = _supplement_active_cutoffs(
                 ctx["trunc_cutoffs"], active_interior, output_active, ctx["period_cutoffs"], n_truncations, rng,
-                pinned_cutoffs=pinned,
+                pinned_cutoffs=() if multi_session_pending else _pin_comparable_prefix(pre_tau, active_interior),
             )
             if warmup_sessions > 0 and output_active:
                 ctx["output_active_interior"] = output_active
@@ -5973,14 +5955,14 @@ def _run_panel_truncation_checks(
         else:
             state["truncation"][_format_ts(pre_tau)] = "insufficient_warmup" if trunc_0[1].empty else "missing_target"
 
-    for idx, tau in enumerate(ctx["trunc_cutoffs"]):
+    first = None if multi_session_pending else pre_tau
+    for tau in _including_pre_eval(ctx["trunc_cutoffs"], first, replay=False):
         if multi_session_pending and inferred_daily_realigned and pre_tau is not None and tau == pre_tau:
             continue
-        sub_len, sub_out = (
-            trunc_0
-            if (not multi_session_pending and not inferred_daily_realigned and pre_tau is not None and tau == pre_tau and trunc_0 is not None)
-            else _eval_panel_trunc_at(factor, raw, ctx, tau, pit_enabled=pit_enabled)
-        )
+        if tau == first and trunc_0 is not None:
+            sub_len, sub_out = trunc_0
+        else:
+            sub_len, sub_out = _eval_panel_trunc_at(factor, raw, ctx, tau, pit_enabled=pit_enabled)
         if pit_enabled and sub_out.empty and min_rows > 0 and adj_full is not None and sub_len < min_rows and len(adj_full) >= min_rows:
             state["truncation"][_format_ts(tau)] = "insufficient_warmup"
             continue
@@ -6295,11 +6277,10 @@ def _run_panel_scale_probes(
     )
     pts = _build_interior_pit_pts(
         pit_candidates, ctx["period_cutoffs"], active_probe_tau, ctx["trunc_cutoffs"],
-        n_pit_samples=n_pit_samples,
+        n_pit_samples=n_pit_samples, active=ctx.get("active_interior", []),
     )
     if len(pts) < n_pit_samples:
-        active = _active_interior(full_panel, None, interior)
-        pts = list(dict.fromkeys([*pts, *active[:n_pit_samples], *interior[:n_pit_samples]]))[:n_pit_samples]
+        pts = list(dict.fromkeys([*pts, *interior[:n_pit_samples]]))[:n_pit_samples]
     if mutated_raw is not None and state["reason"] is None and len(cutoffs) >= 2:
         pit_cutoffs = _run_interior_global_scale_checks(
             pts, keys=None,
@@ -6821,7 +6802,7 @@ def _verify_panel_route_factor(
         pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
         state=state, checks=checks, rtol=rtol, atol=atol,
     )
-    if window.years == "full" and n_truncations == 1 and len(ctx["cutoffs"]) <= MIN_CAUSAL_GATE_TARGET_SESSIONS:
+    if window.short_history and n_truncations == 1:
         state["last_only"] = active_probe_tau is None and bool(_active_interior(full_panel, None, ctx["cutoffs"][-1:]))
     direct_pit_cache: dict[pd.Timestamp, pd.DataFrame] = {}
     pit_cutoffs, pit_candidates, split_cutoffs = _run_panel_scale_probes(
@@ -7729,22 +7710,31 @@ def _finalize_with_post_key(
 def _window_shortfall(outcome: tuple, state: Mapping[str, Any], meta: Mapping[str, Any],
                       n_truncations: int, n_pit_samples: int) -> str | None:
     window = state["window"]
-    # Uncropped short histories keep their original probe semantics.
-    if not window.target and window.years != "full":
-        return None
+    if not state.get("finite"):
+        return "insufficient_gate_evidence"
+    avail = max(1, state.get("active_interior_count", 0)) if window.short_history else 3
     trunc = sum(row["completed"] for row in _comparison_rows(outcome[2], state["truncation"]))
     pit = sum(row["completed"] for row in _comparison_rows(outcome[3], state["pit"]))
-    if not window.target:
-        if not state.get("finite") or (not trunc and not state.get("last_only")):
-            return "insufficient_gate_evidence"
-        return None
-    if trunc < min(n_truncations, 3):
-        return "insufficient_truncation_comparisons"
-    if meta["pit_required"] and pit < min(n_pit_samples, 2):
-        return "insufficient_pit_comparisons"
+    pit_short = meta["pit_required"] and pit < min(n_pit_samples, 2, avail)
+    # Target-only PIT panels are evaluated by per-date replay at execution time.
+    target_only = (
+        meta["pit_required"] and not meta["bar_grid"] and not pit_short and bool(outcome[2])
+        and all(state["truncation"].get(c) == "missing_target" for c in outcome[2])
+    )
+    last_only = (
+        window.short_history and n_truncations == 1 and state.get("last_only")
+        and "missing_target" not in state["truncation"].values()
+    )
     for check in outcome[1]:
-        if check in ("future_factor_probe_skipped:no_active_interior", "bfill_nan_probe_skipped:no_active_interior"):
-            return check
+        if check.startswith(("future_factor_probe_skipped:", "bfill_nan_probe_skipped:")):
+            if not ((last_only or target_only) and check.endswith(":no_active_interior")):
+                return check
+    if last_only or target_only:
+        return None
+    if trunc < min(n_truncations, 3, avail):
+        return "insufficient_truncation_comparisons" if window.target else "insufficient_gate_evidence"
+    if pit_short:
+        return "insufficient_pit_comparisons" if window.target else "insufficient_gate_evidence"
     return None
 
 
@@ -7779,7 +7769,8 @@ def _execute_admitted_solo(
             break
         if not outcome[0]:
             # An empty or single-observation slice has no causal verdict yet.
-            if window.target and outcome[6] == "insufficient_observed_cutoffs" and state["reason"] is None:
+            if (window.target and outcome[6] == "insufficient_observed_cutoffs"
+                    and state["reason"] in (None, "insufficient_observed_cutoffs")):
                 reason = outcome[6]
                 continue
             break
@@ -7980,7 +7971,11 @@ def validate_causal_gate_evidence(evidence: Mapping[str, Any]) -> None:
     if type(evidence.get("nan_mismatch_count")) is not int or evidence["nan_mismatch_count"] < 0:
         raise ValueError("causal_gate nan_mismatch_count must be a non-negative integer")
 
-    if _WINDOW_FIELDS.intersection(evidence) or causal_passed_val is True:
+    _validate_gate_window_evidence(evidence, required=causal_passed_val is True)
+
+
+def _validate_gate_window_evidence(evidence: Mapping[str, Any], *, required: bool) -> None:
+    if _WINDOW_FIELDS.intersection(evidence) or required:
         if not _WINDOW_FIELDS.issubset(evidence):
             raise ValueError("causal_gate evidence missing window fields")
         requested, effective = evidence["gate_window_years"], evidence["effective_gate_window_years"]
@@ -7991,7 +7986,7 @@ def validate_causal_gate_evidence(evidence: Mapping[str, Any]) -> None:
                 _normalize_gate_years(value)
         if type(expanded) is not bool or (not expanded and reason is not None):
             raise ValueError("invalid causal_gate expansion")
-        if effective is None and start is None and end is None and not expanded and causal_passed_val is not True:
+        if effective is None and start is None and end is None and not expanded and not required:
             return
         if requested is None or effective is None or expanded != (effective != requested):
             raise ValueError("inconsistent causal_gate window")

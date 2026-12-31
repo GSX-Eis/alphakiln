@@ -25,6 +25,7 @@ from tools.agent_harness.handlers.gates import (
     _is_writable_output_dir, _paths_overlap, _protected_directories, _write_authorized_json,
 )
 from tools.agent_harness.run_result import SCHEMA_VERSION, config_sha256, validate_execution_result_payload
+from utils.causal_gate_window import GateWindowError, resolve_gate_window
 from utils.data_store import validate_binding_contract
 from utils.protected_paths import (
     expand_db_sidecar_paths, extract_binding_protected_paths,
@@ -210,14 +211,18 @@ def compare_factor_outputs(old_df: pd.DataFrame, new_df: pd.DataFrame, *, is_bar
     return _compare_aligned_vectors([d for d in all_dates for _ in range(len(all_cols))], list(all_cols) * len(all_dates), _to_strict_float_array(old_w.reindex(index=all_dates, columns=all_cols)).ravel(), _to_strict_float_array(new_w.reindex(index=all_dates, columns=all_cols)).ravel(), np.outer(all_dates.isin(old_w.index), all_cols.isin(old_w.columns)).ravel(), np.outer(all_dates.isin(new_w.index), all_cols.isin(new_w.columns)).ravel(), rtol=rtol, atol=atol, max_samples=max_samples, is_bar=False)
 
 
-def _run_causal_gate_if_needed(factor: Any) -> None:
+def _run_causal_gate_if_needed(factor: Any, *, causal_gate_window_years=None) -> None:
     from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
     from utils.factor_base import FactorBase
     from utils.factor_core.slot_execution_mode import fast_path_request_status, supports_pit_replay_fallback
     bar_grid = bool(getattr(getattr(factor, "_frequency_route", None), "bar_grid", False))
     if not fast_path_request_status(factor, FactorBase, bar_grid=bar_grid)[0] and getattr(factor, "CAUSAL_VECTORIZED", None) is not True:
         return
-    if not (gate := verify_factor_causality(factor, on_failure="fallback" if supports_pit_replay_fallback(factor) else "reject", apply_to_factor=True, use_cache=False)).ok:
+    gate = verify_factor_causality(
+        factor, on_failure="fallback" if supports_pit_replay_fallback(factor) else "reject",
+        apply_to_factor=True, use_cache=False, causal_gate_window_years=causal_gate_window_years,
+    )
+    if not gate.ok:
         raise RuntimeError(f"Causal fast-path gate rejected {gate.factor_name}: {gate.failure_reason}")
 
 
@@ -324,13 +329,14 @@ def _run_slot_comparison(args: argparse.Namespace, raw_config: Mapping[str, Any]
                 instruments, pool_mode, pool_name = _default_instruments_for_slot(slot, None), "slot_default", None
             except ValueError as exc:
                 raise _PreconditionError(str(exc)) from exc
+        gate_years = resolve_gate_window(cfg)
         outputs: list[tuple[pd.DataFrame, bool]] = []
         for cls in (old_cls, new_cls):
             factor = cls(None, cls.__name__, start_date, end_date, stock_pool=instruments, cache_dir=None, use_duckdb_cache=False, slot=slot, data_frequency=frequency, analysis_mode=analysis_mode, session_view=view, slot_execution_mode=slot_exec_mode)
             is_bar = bool(factor._frequency_route.bar_grid and not _session_rollup(factor))
             try:
                 try:
-                    _run_causal_gate_if_needed(factor)
+                    _run_causal_gate_if_needed(factor, causal_gate_window_years=gate_years)
                     frame = bar_factor_frame(factor.get_bar_factor_frame(force_recalculate=True)) if is_bar else factor.get_factor_values(force_recalculate=True)
                 except ContractValidationError as exc:
                     if not (is_bar and "infinite" in str(exc).lower()):
@@ -432,6 +438,7 @@ def _run_daily_comparison(args: argparse.Namespace, raw_config: Mapping[str, Any
             pool_meta = {"mode": "dynamic", "pool_name": pool_name, "instruments": sorted({c for cs in monthly_pools.values() for c in (cs or ())}), "period_count": len(monthly_pools)}
         else:
             pool_meta = {"mode": "static", "pool_name": None, "instruments": list(code_list), "period_count": None}
+        gate_years = resolve_gate_window(effective)
         frames: list[pd.DataFrame] = []
         common_kw = dict(cache_dir=None, pit_enabled=bool(pit_cfg.get("enabled", True)), pit_factor_column=str(pit_cfg.get("factor_column", "factor")), **db_kw)
         for cls in (old_cls, new_cls):
@@ -439,7 +446,7 @@ def _run_daily_comparison(args: argparse.Namespace, raw_config: Mapping[str, Any
             extra_kw = dict(factor_name=f"{cls.__name__}_{pool_name}", use_dynamic_pool=True, stock_filters=filters, max_stocks_per_month=pool_cfg.get("max_stocks"), monthly_stock_pools=monthly_pools, **sched_kw) if pool_cfg is not None else dict(factor_name=cls.__name__, stock_pool=code_list)
             factor = cls(db_connection=engine, start_date=f_start, end_date=end_date, **extra_kw, **common_kw)
             try:
-                _run_causal_gate_if_needed(factor)
+                _run_causal_gate_if_needed(factor, causal_gate_window_years=gate_years)
                 df = factor.get_factor_values_unfiltered(force_recalculate=True) if pool_cfg is not None else factor.get_factor_values(force_recalculate=True)
                 if not df.empty:
                     dates = pd.to_datetime(df.index)
@@ -611,6 +618,7 @@ def handle_compare_factor_revisions(args: argparse.Namespace) -> tuple[dict[str,
                     raise _PreconditionError(f"Config must be a JSON object: {config_path}")
             elif not dry_run:
                 raise _PreconditionError(f"Config file not found: {config_path}")
+        resolve_gate_window(raw_config or {})
         protected_inputs = _collect_protected_inputs(args, raw_config, config_path, [old_path, new_path, *([config_path] if config_path is not None else [])])
         if not _is_writable_output_dir(output_dir) or any(_paths_overlap(output_dir, p) for p in protected_inputs):
             raise _PreconditionError(f"Output directory overlaps protected path or is unavailable: {output_dir}")
@@ -639,7 +647,7 @@ def handle_compare_factor_revisions(args: argparse.Namespace) -> tuple[dict[str,
             err_msg = {"empty_factor_output": "Factor revisions produced empty output", "no_comparable_finite_values": "Factor revisions produced no comparable finite values"}.get(comparison["reason"], f"Factor revisions differ (mismatch_count={comparison['summary']['mismatch_count']})")
             payload = _build_payload(ok=equivalent, cfg_sha=request_sha, errors=[] if equivalent else [{"item": action, "error": err_msg}], artifacts=[{"artifact_type": "comparison_summary", "path": str(sum_path.resolve()), "sha256": summary_sha}], metrics={"dry_run": False, **comparison, **shared_meta, "comparison_summary": {"path": str(sum_path.resolve()), "sha256": summary_sha}})
             exit_code = runner.EXIT_SUCCESS if equivalent else runner.EXIT_QUALITY_GATE
-    except (_PreconditionError, _GateHandlerError) as exc:
+    except (_PreconditionError, _GateHandlerError, GateWindowError) as exc:
         payload, exit_code = _err_payload(exc, reason="factor_compare_precondition_failed", cfg_sha=request_sha), runner.EXIT_PRECONDITION
     except Exception as exc:
         payload, exit_code = _err_payload(exc, reason=phase, cfg_sha=request_sha), runner.EXIT_EXECUTION

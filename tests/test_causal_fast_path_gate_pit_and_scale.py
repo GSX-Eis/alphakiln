@@ -2150,7 +2150,7 @@ def test_causal_gate_v2_price_scale_invariant_no_split_window_ce5(
 @pytest.mark.parametrize("bar_grid", [True, False], ids=["dynamic_bar", "dynamic_slot_panel"])
 @pytest.mark.parametrize(("variant", "expect_ok", "expect_reason", "expect_psi"), [
     ("nominal_lying", False, "lookahead_price_scale_invariant_contract_mismatch", False),
-    ("all_nan", True, None, None),
+    ("all_nan", False, "insufficient_gate_evidence", None),
 ])
 def test_causal_gate_v2_dynamic_bar_and_slot_i7_contract_ce5(
     tmp_path: Path, bar_grid: bool, variant: str, expect_ok: bool, expect_reason: str | None, expect_psi: bool | None,
@@ -2178,6 +2178,9 @@ def test_causal_gate_v2_dynamic_bar_and_slot_i7_contract_ce5(
     assert (gate.ok, gate.failure_reason, gate.price_scale_invariant, fac._causal_gate_price_scale_invariant) == (
         expect_ok, expect_reason, expect_psi, expect_psi
     )
+    if variant == "all_nan":
+        assert gate.causal_passed is False and not gate.fast_path_allowed
+        assert all(r["valid_finite_count"] == 0 for r in (*gate.effective_truncation_comparisons, *gate.effective_pit_comparisons))
 
 
 @pytest.mark.parametrize("declared", [None, True])
@@ -2251,7 +2254,12 @@ def test_i7_all_nan_is_not_positive_evidence(case: str, expect_psi: bool | None)
     f = F(None, case, str(dates[0].date()), str(dates[-1].date()), stock_pool=stocks, data_bindings={}, pit_enabled=True)
     g = verify_factor_causality(f, seed=42, on_failure="reject")
     validate_causal_gate_evidence(g.to_dict())
-    assert g.ok and g.price_scale_invariant is expect_psi and f._causal_gate_price_scale_invariant is expect_psi
+    assert g.price_scale_invariant is expect_psi and f._causal_gate_price_scale_invariant is expect_psi
+    if case.startswith("all_nan"):
+        assert not g.ok and g.causal_passed is False and not g.fast_path_allowed
+        assert g.failure_reason == "insufficient_gate_evidence"
+    else:
+        assert g.ok
     assert "price_scale_invariant_probe" in g.checks_performed
     assert g.to_dict()["price_scale_invariant"] is expect_psi
     if expect_psi is None:
@@ -3144,3 +3152,262 @@ def test_empty_tail_expands_to_observed_history(missing, expected):
         assert not gate.ok and gate.failure_reason == "insufficient_observed_cutoffs"
     else:
         assert gate.ok and sum(r["completed"] for r in gate.effective_truncation_comparisons) >= 3
+
+
+@pytest.mark.parametrize("pit_enabled", [False, True])
+def test_warmup_does_not_count(pit_enabled):
+    factor, days = _window_panel("clean", 40)
+    factor.pit_enabled = pit_enabled
+    calc = type(factor).calculate_factor
+
+    def sparse(self, data):
+        out = calc(self, data)
+        keep = (out.index < days[-504]) | (out.index == days[-2])
+        return out.where(keep[:, None])
+
+    type(factor).calculate_factor = sparse
+    gate = verify_factor_causality(factor, use_cache=False)
+    assert gate.ok and gate.gate_window_expanded
+    assert gate.effective_gate_window_years == 3.0
+    assert gate.gate_window_expansion_reason == "insufficient_truncation_comparisons"
+    active = days[-756:-504].union(days[-2:-1])
+    for row in (*gate.effective_truncation_comparisons, *gate.effective_pit_comparisons):
+        assert row["valid_finite_count"] == (active <= pd.Timestamp(row["cutoff"])).sum()
+
+
+def test_warmup_violation_still_rejects():
+    factor, _ = _window_panel("clean", 40)
+    calc = factor.calculate_factor
+
+    def leak(data):
+        out = calc(data)
+        out.iloc[0] = data.date.max().dayofyear
+        return out
+
+    factor.calculate_factor = leak
+    gate = verify_factor_causality(factor, use_cache=False)
+    assert not gate.ok and not gate.gate_window_expanded
+    assert gate.failure_reason == "lookahead_truncation_mismatch"
+
+
+def test_warmup_does_not_count_bar(tmp_path, monkeypatch):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    monkeypatch.setattr(cg, "MIN_CAUSAL_GATE_TARGET_SESSIONS", 4)
+    days = ("2026-01-01", "2026-01-10")
+    slot, _ = _build_dense_declarative_slot(tmp_path, days=days, instruments=("BTC-USD",))
+
+    class Bar(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = 2
+
+        def calculate_factor(self, data):
+            ts = data.timestamp_utc
+            keep = (ts.dt.day < 7) | ((ts.dt.day == 10) & (ts.dt.hour == 22))
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close.where(keep))
+
+    factor = Bar(None, "bar", *days, stock_pool=["BTC-USD"], slot=slot,
+                 data_frequency="60min", analysis_mode="time_series")
+    gate = verify_factor_causality(factor, causal_gate_window_years=0.01, use_cache=False)
+    assert gate.ok and gate.gate_window_expanded and gate.effective_gate_window_years == "full"
+    assert gate.gate_window_expansion_reason == "insufficient_truncation_comparisons"
+
+
+def test_rebalance_pool_narrow_window_expands_on_insufficient_cutoffs():
+    days = pd.bdate_range("2018-01-02", periods=6 * 252)
+    cal = SessionCalendar.from_verified_sessions(days, days[0], days[-1])
+    raw = pd.concat([
+        pd.DataFrame({"date": days, "code": c, "close": 100.0 + np.arange(len(days)) * (1 + i), "factor": 1.0})
+        for i, c in enumerate(("A", "B"))
+    ], ignore_index=True)
+    pools = {f"{yr}-01-15": (["A", "B"] if yr % 2 == 0 else ["A"]) for yr in range(2018, 2024)}
+
+    class AnnualRebal(FactorBase):
+        CAUSAL_VECTORIZED = True
+        def _get_rebalance_pool_spec(self):
+            return {"window_bars": 5, "warmup_calendar_days": 15, "rebalance_only": True}
+        def _get_raw_data_for_factor(self):
+            return raw.loc[raw["date"].between(self.start_date, self.end_date)].copy()
+        def calculate_factor(self, data):
+            return data.pivot(index="date", columns="code", values="close").sort_index().pct_change(fill_method=None)
+
+    fac = AnnualRebal(None, "rebal", str(days[0].date()), str(days[-1].date()),
+                      use_dynamic_pool=True, dynamic_pool_mode="factor",
+                      stock_pools_by_period=pools, pit_enabled=True, data_bindings={}, session_calendar=cal)
+    gate = verify_factor_causality(fac, causal_gate_window_years=0.5, use_cache=False)
+    assert gate.ok and gate.gate_window_expanded and gate.effective_gate_window_years == 3.0
+    assert gate.gate_window_expansion_reason == "insufficient_observed_cutoffs"
+
+
+@pytest.mark.parametrize("years", [None, "full"])
+def test_window_without_required_bfill_evidence_rejects(years):
+    factor, _ = _window_panel("constant")
+    factor.pit_enabled = False
+
+    def calc(data):
+        if data.close.isna().any():
+            raise ValueError("factor kernel requires finite close")
+        return data.pivot(index="date", columns="code", values="close").bfill()
+
+    factor.calculate_factor = calc
+    report = verify_factor_causality(factor, causal_gate_window_years=years, use_cache=False)
+    assert report.effective_gate_window_years == "full"
+    assert not report.ok and report.causal_passed is False and not report.fast_path_allowed
+    assert report.failure_reason == "bfill_nan_probe_skipped:ValueError"
+    assert "bfill_nan_probe_skipped:ValueError" in report.checks_performed
+
+
+@pytest.mark.parametrize("years", [None, "full"])
+def test_short_window_no_finite_output(years):
+    factor, days = _window_panel("empty")
+    factor.start_date = str(days[-378].date())
+    gate = verify_factor_causality(factor, causal_gate_window_years=years, use_cache=False)
+    assert not gate.ok and gate.failure_reason == "insufficient_gate_evidence"
+
+
+@pytest.mark.parametrize("years", [None, "full"])
+def test_sparse_window_exhausted(years):
+    factor, days = _window_panel("clean")
+    factor.pit_enabled = False
+    raw = factor._get_raw_data_for_factor().iloc[:2]
+    factor._get_raw_data_for_factor = lambda: raw.loc[raw.date.between(factor.start_date, factor.end_date)].copy()
+    factor.calculate_factor = lambda data: data.pivot(index="date", columns="code", values="close")
+    gate = verify_factor_causality(factor, causal_gate_window_years=years, use_cache=False)
+    assert gate.gate_window_expanded == (years is None) and gate.effective_gate_window_years == "full"
+    assert sum(r["completed"] for r in gate.effective_truncation_comparisons) == 1
+    assert not gate.ok and not gate.fast_path_allowed and gate.failure_reason == "insufficient_gate_evidence"
+
+
+@pytest.mark.parametrize("years", [None, "full"])
+@pytest.mark.parametrize("sessions", [8, 121, 122, 252])
+def test_short_history_uses_declared_sessions(years, sessions):
+    factor, days = _window_panel("constant")
+    factor.start_date = str(days[-sessions].date())
+    raw = factor._get_raw_data_for_factor().iloc[-8:]
+    factor._get_raw_data_for_factor = lambda: raw.copy()
+
+    def rolling(data):
+        prices = data.pivot(index="date", columns="code", values="close")
+        return prices / prices.rolling(7).mean()
+
+    factor.calculate_factor = rolling
+    gate = verify_factor_causality(factor, causal_gate_window_years=years, use_cache=False)
+    assert sum(r["completed"] for r in gate.effective_truncation_comparisons) == 1
+    assert sum(r["completed"] for r in gate.effective_pit_comparisons) == 1
+    assert gate.ok is (sessions < 122)
+    if not gate.ok:
+        assert gate.failure_reason == "insufficient_gate_evidence"
+
+
+@pytest.mark.parametrize("pit_enabled", [True, False])
+def test_target_only_needs_panel_pit_replay(pit_enabled):
+    factor, days = _window_panel("constant")
+    factor.start_date = str(days[-8].date())
+    factor.pit_enabled = pit_enabled
+
+    def tail(data):
+        prices = data.pivot(index="date", columns="code", values="close")
+        return (prices / prices.expanding().max()).tail(1)
+
+    factor.calculate_factor = tail
+    gate = verify_factor_causality(factor, n_truncations=2, use_cache=False)
+    assert gate.ok is pit_enabled
+    if pit_enabled:
+        assert all(row["skipped_reason"] == "missing_target" for row in gate.effective_truncation_comparisons)
+        assert any(row["completed"] for row in gate.effective_pit_comparisons)
+        assert len(factor.get_factor_values(force_recalculate=True)) == 8
+        assert factor.last_performance_metrics["pit_execution_mode"] == "pit_replay"
+    else:
+        assert not gate.fast_path_allowed
+
+
+@pytest.mark.parametrize("empty_prefix", [False, True])
+def test_late_prefix_cannot_prime_earlier_truncation(empty_prefix):
+    days = pd.bdate_range("2024-01-02", periods=30)
+    data = pd.DataFrame(dict(date=days, code="A", close=100.0, factor=1.0))
+    calendar = SessionCalendar.from_verified_sessions(days, days[0], days[-1])
+
+    class CachedAnchor(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return data.copy()
+
+        def calculate_factor(self, raw):
+            anchor = getattr(self, "_anchor", float(raw.date.iloc[min(14, len(raw) - 1)].dayofyear))
+            if len(raw) >= 15:
+                self._anchor = anchor
+            out = raw.pivot(index="date", columns="code", values="close") * 0 + anchor
+            if empty_prefix and len(raw) >= 15:
+                # Supplementation must not discard the mismatch on the replaced prefix.
+                out.iloc[:10] = np.nan
+            return out
+
+    factor = CachedAnchor(None, "anchor", "2024-01-02", "2024-02-12", stock_pool=["A"],
+                          pit_enabled=False, data_bindings={}, session_calendar=calendar)
+    result = verify_factor_causality(factor, n_truncations=3, use_cache=False)
+    assert not result.fast_path_allowed
+    assert result.failure_reason == "lookahead_truncation_mismatch"
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_late_prefix_cannot_prime_bar_truncation(tmp_path, dynamic):
+    if dynamic:
+        slot, start, end, pool = _make_dyn_5m_gate_slot(tmp_path, n_days=2, const_factor=True)
+        kwargs = dict(data_frequency="5m", session_view="RTH", pit_enabled=True)
+    else:
+        start, end, pool = "2026-01-05", "2026-01-07", ["BTC-USD", "ETH-USD"]
+        slot, _ = _build_dense_declarative_slot(tmp_path, days=(start, end), frequency="60min")
+        kwargs = dict(data_frequency="60min", pit_enabled=False)
+
+    class CachedBar(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data):
+            length = data.timestamp_utc.nunique()
+            threshold = 4 if dynamic else 36
+            anchor = getattr(self, "_anchor", float(min(length, threshold)))
+            if length >= threshold:
+                self._anchor = anchor
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=anchor)
+
+    factor = CachedBar(None, "anchor", start, end, stock_pool=pool, slot=slot, analysis_mode="cross_sectional", **kwargs)
+    gate = verify_factor_causality(factor, n_truncations=3, use_cache=False)
+    assert not gate.fast_path_allowed and gate.failure_reason == "lookahead_truncation_mismatch"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("target_value,expected", [(np.nan, 0), (2.0, 1)])
+def test_bar_window_counts_per_instrument_session(reverse, target_value, expected):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    stamp = pd.Timestamp("2026-01-02 20:00", tz="UTC")
+    grid = pd.DataFrame({"timestamp_utc": [stamp, stamp], "instrument_id": ["A", "B"],
+                         "session_id": ["2026-01-02", "2026-01-05"],
+                         "factor_value": [1.0, target_value], cg._AVAILABLE: stamp})
+    keys = ["timestamp_utc", "instrument_id"]
+    values = grid[[*keys, "factor_value"]]
+    comparison = values.iloc[::-1].reset_index(drop=True) if reverse else values
+    state = cg._new_gate_state()
+    state["window"] = cg._GateWindow(2.0, "2026-01-02", "2026-01-06", target="2026-01-05")
+    cg._set_target_times(state, grid)
+    cg._record_compare(state, values, comparison, keys=keys, cutoff=stamp,
+                       check_type="random_time_truncation", reason="lookahead_truncation_mismatch",
+                       rtol=1e-10, atol=1e-12)
+    assert state["reason"] is None
+    assert list(state["truncation"].values()) == [expected]
+
+    counts = {stamp.isoformat(): 0}
+    passed, *_ = cg._compare_long_values(
+        values, comparison, keys=keys, sampled_targets=grid, target_keys=state["target_keys"],
+        cutoff_label=stamp.isoformat(), check_type="pit_replay_sample_comparison",
+        counts=counts, rtol=1e-10, atol=1e-12,
+    )
+    assert passed and list(counts.values()) == [expected]
+    changed = comparison.copy()
+    changed.loc[changed.instrument_id == "A", "factor_value"] = 9.0
+    cg._record_compare(state, values, changed, keys=keys, cutoff=stamp, interior_pit=True,
+                       check_type="global_factor_scale_probe", reason="lookahead_global_factor_scale_mismatch",
+                       rtol=1e-10, atol=1e-12)
+    assert state["reason"] == "lookahead_global_factor_scale_mismatch"
+    assert list(state["pit"].values()) == [expected]

@@ -659,13 +659,14 @@ def _validate_snapshot_evidence(mapping) -> str:
 
 
 def _check_gate_provenance(metrics, expected, mat, mat_inputs, gate_inputs) -> str:
+    from .causal_gate import DEFAULT_CAUSAL_GATE_WINDOW_YEARS, _normalize_gate_years, _validate_gate_window_evidence
+    from .causal_gate_cache import _WINDOW_FIELDS
+
     params = metrics.get("gate_parameters")
     report = metrics["causal_gate"]
     fields = {"seed", "n_truncations", "n_pit_samples", "analysis_mode", "on_failure", "use_cache"}
     window = "causal_gate_window_years"
     if isinstance(expected, dict) and window in expected:
-        from .causal_gate import _normalize_gate_years
-
         fields.add(window)
         error = "gate parameters: causal_gate_window_years"
         _require(isinstance(params, dict) and params.get(window) is not None
@@ -674,6 +675,16 @@ def _check_gate_provenance(metrics, expected, mat, mat_inputs, gate_inputs) -> s
         _require(years == _normalize_gate_years(report["gate_window_years"]), error)
         expected = {**expected, window: years}
         params = {**params, window: _normalize_gate_years(params[window])}
+    elif "gate_window_years" in report:
+        _require(report["gate_window_years"] is not None
+                 and _normalize_gate_years(report["gate_window_years"]) == DEFAULT_CAUSAL_GATE_WINDOW_YEARS,
+                 "gate parameters: causal_gate_window_years")
+    if _WINDOW_FIELDS.intersection(report):
+        _validate_gate_window_evidence(report, required=True)
+        if report["effective_gate_window_years"] == "full":
+            for key in ("start_date", "end_date"):
+                if key in metrics:
+                    _require(report[f"effective_gate_{key}"] == _day(metrics[key]), "full gate window")
     _require(isinstance(params, dict) and params.keys() == fields and _json(params) == _json(expected)
              and params["analysis_mode"] == "cross_sectional" and params["on_failure"] == "reject"
              and params["use_cache"] is False and report.get("use_cache") is False

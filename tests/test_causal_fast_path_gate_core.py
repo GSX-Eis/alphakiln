@@ -725,7 +725,8 @@ def test_causal_gate_non_blocking_diagnostics_and_time_series_helpers(tmp_path: 
         data_frequency="60min", analysis_mode="time_series",
     )
     probe_gate = verify_factor_causality(probe_err_factor, n_truncations=2, n_pit_samples=2, seed=3)
-    assert probe_gate.ok is True
+    assert not probe_gate.ok and probe_gate.causal_passed is False and not probe_gate.fast_path_allowed
+    assert probe_gate.failure_reason == "bfill_nan_probe_skipped:ValueError"
     assert "bfill_nan_probe_skipped:ValueError" in probe_gate.checks_performed
 
     # 3. _default_slot_instruments inference across static, specs, root, and missing universe.
@@ -984,7 +985,9 @@ def test_ashare_causal_gate_rejects_factor_end_leak_and_accepts_causal_factors(t
 
     strict_ok = _make_daily(const_factor_raw, _strict_close)(None, "strict_ok", "2024-01-02", "2024-01-05", stock_pool=["000001.XSHE", "000002.XSHE"], data_bindings={}, pit_enabled=True)
     strict_ok_gate = verify_factor_causality(strict_ok, n_truncations=2, seed=42)
-    assert strict_ok_gate.causal_passed and "future_factor_probe" in strict_ok_gate.checks_performed and "bfill_nan_probe_skipped:ValueError" in strict_ok_gate.checks_performed
+    assert not strict_ok_gate.ok and strict_ok_gate.causal_passed is False and not strict_ok_gate.fast_path_allowed
+    assert strict_ok_gate.failure_reason == "bfill_nan_probe_skipped:ValueError"
+    assert "future_factor_probe" in strict_ok_gate.checks_performed and "bfill_nan_probe_skipped:ValueError" in strict_ok_gate.checks_performed
 
     # 5m A-share bar_grid factor (marked slow; keeps full 2-day 96-cutoff assertions; daily & lightweight cases stay <1s).
     db_5m, db_5m_const = tmp_path / "gate_5m.duckdb", tmp_path / "gate_5m_const.duckdb"
@@ -1066,7 +1069,9 @@ def test_ashare_causal_gate_rejects_factor_end_leak_and_accepts_causal_factors(t
         strict_l5 = verify_factor_causality(_Strict5mConstFactor(conn, "strict_l5", "2024-01-02", "2024-01-03", pit_enabled=False, leak=True, **kw5), n_truncations=2, seed=42)
         assert not strict_l5.causal_passed and strict_l5.failure_reason == "lookahead_future_factor_probe_mismatch" and "future_factor_probe" in strict_l5.checks_performed
         strict_ok5 = verify_factor_causality(_Strict5mConstFactor(conn, "strict_ok5", "2024-01-02", "2024-01-03", pit_enabled=True, leak=False, **kw5), n_truncations=2, seed=42)
-        assert strict_ok5.causal_passed and "future_factor_probe" in strict_ok5.checks_performed and "bfill_nan_probe_skipped:ValueError" in strict_ok5.checks_performed
+        assert not strict_ok5.ok and strict_ok5.causal_passed is False and not strict_ok5.fast_path_allowed
+        assert strict_ok5.failure_reason == "bfill_nan_probe_skipped:ValueError"
+        assert "future_factor_probe" in strict_ok5.checks_performed and "bfill_nan_probe_skipped:ValueError" in strict_ok5.checks_performed
 
 
 @pytest.mark.parametrize(
