@@ -733,3 +733,334 @@ def test_loader_memory_limit_parameterized_no_hardcoded_8gb_nere3274(tmp_path: P
             assert reported == "488.2MiB"
         finally:
             imp.close()
+
+
+@pytest.mark.parametrize(
+    ("stock_code", "raw_paused"),
+    [
+        ("000001.XSHE", ""),
+        ("000001.XSHE", "invalid"),
+        ("000001.XSHE", "0.4"),
+        ("000001.XSHE", "1.4"),
+        ("000001.XSHE", "2"),
+        ("000001.XSHE", "-1"),
+        ("", "1"),
+        ("   ", "0"),
+    ],
+)
+def test_paused_loader_rejects_invalid_and_rolls_back_nere3773(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stock_code: str, raw_paused: str
+) -> None:
+    """NERE-3773 (C3, I2/I4): Paused loader rejects empty, non-binary, float, and blank stock_code rows."""
+    from data_pipeline.loaders import import_all_a_paused_daily_duckdb as paused_loader
+
+    src = tmp_path / "paused_bad"
+    src.mkdir()
+    (src / "paused_daily_2024.csv").write_text(
+        "run_id,partition_year,date,stock_code,paused,source_snapshot_date\n"
+        f"r1,2024,2024-01-02,{stock_code},{raw_paused},2024-01-03\n",
+        encoding="utf-8",
+    )
+    db = tmp_path / "paused.duckdb"
+    monkeypatch.setattr(sys, "argv", ["paused", "--source", str(src), "--db", str(db)])
+    with pytest.raises(ValueError, match="invalid paused staging rows: bad=1"):
+        paused_loader.main()
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'regime_all_a_paused_daily_v1'"
+        ).fetchone() == (0,)
+
+
+def test_paused_loader_accepts_binary_flags_nere3773(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NERE-3773 (C3, I2/I4): Valid 0/1 paused rows persist cleanly as UTINYINT."""
+    from data_pipeline.loaders import import_all_a_paused_daily_duckdb as paused_loader
+
+    src = tmp_path / "paused_ok"
+    src.mkdir()
+    (src / "paused_daily_2024.csv").write_text(
+        "run_id,partition_year,date,stock_code,paused,source_snapshot_date\n"
+        "r1,2024,2024-01-02,000001.XSHE,0,2024-01-03\n"
+        "r1,2024,2024-01-03,000001.XSHE,1,2024-01-04\n",
+        encoding="utf-8",
+    )
+    db = tmp_path / "paused_ok.duckdb"
+    monkeypatch.setattr(sys, "argv", ["paused", "--source", str(src), "--db", str(db)])
+    assert paused_loader.main() == 0
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT date, paused FROM regime_all_a_paused_daily_v1 ORDER BY date"
+        ).fetchall() == [(conn.execute("SELECT DATE '2024-01-02'").fetchone()[0], 0), (conn.execute("SELECT DATE '2024-01-03'").fetchone()[0], 1)]
+        col_types = {row[0]: row[1] for row in conn.execute("DESCRIBE regime_all_a_paused_daily_v1").fetchall()}
+        assert col_types["paused"] == "UTINYINT"
+
+
+_REGIME_NULL_CASES = [
+    ("cninfo_equity_incentive_drafts", col, "")
+    for col in (
+        "announcement_id",
+        "issuer_stock_code",
+        "announcement_timestamp_ms",
+        "initial_plan_flag",
+        "board_approval_verified",
+        "board_approval_excerpt_sha256",
+        "official_url",
+        "content_sha256",
+    )
+] + [
+    ("cninfo_equity_incentive_drafts", "announcement_id", "   "),
+] + [
+    ("cninfo_financial_controller_appointments", col, "")
+    for col in (
+        "announcement_id",
+        "issuer_stock_code",
+        "announcement_timestamp_ms",
+        "appointment_verified",
+        "appointment_excerpt_sha256",
+        "official_url",
+        "content_sha256",
+    )
+] + [
+    ("cninfo_material_litigation", col, "")
+    for col in (
+        "announcement_id",
+        "issuer_stock_code",
+        "announcement_timestamp_ms",
+        "case_id",
+        "initial_case_flag",
+        "official_url",
+        "content_sha256",
+    )
+] + [
+    ("cninfo_material_litigation", "case_id", "   "),
+] + [
+    ("csrc_issuer_penalty", col, "")
+    for col in (
+        "publication_timestamp",
+        "publication_date",
+        "issuer_stock_code",
+        "subject_role",
+        "official_url",
+        "content_sha256",
+    )
+] + [
+    ("exchange_final_discipline", col, "")
+    for col in (
+        "exchange",
+        "decision_id",
+        "issuer_stock_code",
+        "issuer_role",
+        "sanction_type",
+        "publication_timestamp",
+        "content_sha256",
+    )
+] + [
+    ("exchange_final_discipline", "decision_id", "   "),
+]
+
+
+@pytest.mark.parametrize(("spec_key", "blank_column", "bad_value"), _REGIME_NULL_CASES)
+def test_regime_events_null_required_columns_rejected_nere3773(
+    tmp_path: Path, spec_key: str, blank_column: str, bad_value: str
+) -> None:
+    """NERE-3773 (C4, I1/I2): Every validated column across all 5 regime tables fails closed on NULL/blank."""
+    from data_pipeline.loaders._regime_events import REGIME_EVENT_SPECS, import_regime_events
+
+    _, csv_name, header, rows, _, _, _ = _REGIME_EVENT_FIXTURES[spec_key]
+    spec = REGIME_EVENT_SPECS[spec_key]
+    cols = header.split(",")
+    vals = rows[0].split(",")
+    idx = cols.index(blank_column)
+    vals[idx] = bad_value
+
+    tag = "ws" if bad_value else "null"
+    src = tmp_path / f"{spec_key}_{blank_column}_{tag}"
+    src.mkdir()
+    (src / csv_name).write_text("\n".join([header, ",".join(vals)]) + "\n", encoding="utf-8")
+    db = tmp_path / f"{spec_key}_{blank_column}_{tag}.duckdb"
+
+    with pytest.raises(ValueError, match=f"{spec.error_label}: bad=1"):
+        import_regime_events(spec_key, src, db)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            f"SELECT COUNT(*) FROM information_schema.tables WHERE table_name = '{spec.table_name}'"
+        ).fetchone() == (0,)
+
+
+def test_industry_membership_partitions_coalesce_merge_and_conflict_nere3773(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NERE-3773 (C5, I2/I4): Supplemental partitions preserve non-nulls, merge complements, reject conflicts."""
+    from data_pipeline.loaders import import_industry_membership_partitions_duckdb as ind_loader
+
+    db = tmp_path / "industry.duckdb"
+    hdr = "date,stock_code,sw_l1_code,sw_l1_name,sw_l2_code,sw_l2_name,zjw_code,zjw_name\n"
+
+    # 1. Seed full 6-column row.
+    src_full = tmp_path / "full"
+    src_full.mkdir()
+    (src_full / "industry_membership_2024.csv").write_text(
+        hdr + "2024-01-02,000001.XSHE,L1,One,L2,Two,C,Three\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["ind", "--source", str(src_full), "--db", str(db)])
+    assert ind_loader.main() == 0
+
+    # 2. Supplemental partition with only (L1b, OneB) and empty remaining 4 columns preserves existing non-nulls.
+    src_supp = tmp_path / "supp"
+    src_supp.mkdir()
+    (src_supp / "industry_membership_2024.csv").write_text(
+        hdr + "2024-01-02,000001.XSHE,L1b,OneB, , , ,\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["ind", "--source", str(src_supp), "--db", str(db)])
+    assert ind_loader.main() == 0
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT sw_l1_code, sw_l1_name, sw_l2_code, sw_l2_name, zjw_code, zjw_name "
+            "FROM industry_membership WHERE stock_code = '000001.XSHE'"
+        ).fetchall() == [("L1b", "OneB", "L2", "Two", "C", "Three")]
+
+    # 3. Same-batch complementary partitions merge into one complete row.
+    src_merge = tmp_path / "merge"
+    src_merge.mkdir()
+    (src_merge / "industry_membership_part1.csv").write_text(
+        "date,stock_code,sw_l1_code,sw_l1_name\n"
+        "2024-01-03,000002.XSHE,L1m,OneM\n",
+        encoding="utf-8",
+    )
+    (src_merge / "industry_membership_part2.csv").write_text(
+        "date,stock_code,sw_l2_code,sw_l2_name,zjw_code,zjw_name\n"
+        "2024-01-03,000002.XSHE,L2m,TwoM,Cm,ThreeM\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["ind", "--source", str(src_merge), "--db", str(db)])
+    assert ind_loader.main() == 0
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT sw_l1_code, sw_l1_name, sw_l2_code, sw_l2_name, zjw_code, zjw_name "
+            "FROM industry_membership WHERE stock_code = '000002.XSHE'"
+        ).fetchall() == [("L1m", "OneM", "L2m", "TwoM", "Cm", "ThreeM")]
+
+    # 4. Same-batch conflicting non-null values raise ValueError and roll back cleanly.
+    src_conflict = tmp_path / "conflict"
+    src_conflict.mkdir()
+    (src_conflict / "industry_membership_part1.csv").write_text(
+        hdr + "2024-01-02,000001.XSHE,L1x,OneX,,,,\n",
+        encoding="utf-8",
+    )
+    (src_conflict / "industry_membership_part2.csv").write_text(
+        hdr + "2024-01-02,000001.XSHE,L1y,OneY,,,,\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["ind", "--source", str(src_conflict), "--db", str(db)])
+    with pytest.raises(ValueError, match="Conflicting industry membership values"):
+        ind_loader.main()
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT sw_l1_code, sw_l1_name, sw_l2_code, sw_l2_name, zjw_code, zjw_name "
+            "FROM industry_membership WHERE stock_code = '000001.XSHE'"
+        ).fetchall() == [("L1b", "OneB", "L2", "Two", "C", "Three")]
+
+
+@pytest.mark.parametrize(
+    ("header", "row", "code"),
+    [
+        ("sw_l1_name", "New", "L1"),
+        ("SW_L1_CODE,SW_L1_NAME,sw_l2_code", "L1b,New,L2", "L1b"),
+    ],
+)
+def test_industry_sparse_or_uppercase_patch_nere3773(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header: str, row: str, code: str
+) -> None:
+    """NERE-3773 R1 P1 (C5): Name-only patches and uppercase headers upsert without data loss."""
+    from data_pipeline.loaders import import_industry_membership_partitions_duckdb as loader
+
+    db = tmp_path / "industry.duckdb"
+    src = tmp_path / "industry_membership_a.csv"
+    monkeypatch.setattr(sys, "argv", ["loader", "--source", str(tmp_path), "--db", str(db)])
+    src.write_text(
+        "date,stock_code,sw_l1_code,sw_l1_name,sw_l2_code\n2024-01-02,A,L1,Old,L2\n",
+        encoding="utf-8",
+    )
+    assert loader.main() == 0
+    src.write_text(f"date,stock_code,{header}\n2024-01-02,A,{row}\n", encoding="utf-8")
+    assert loader.main() == 0
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT sw_l1_code, sw_l1_name, sw_l2_code FROM industry_membership"
+        ).fetchall() == [(code, "New", "L2")]
+
+
+@pytest.mark.parametrize(
+    ("module", "table", "file", "header", "row"),
+    [
+        (
+            "import_all_a_paused_daily_duckdb",
+            "regime_all_a_paused_daily_v1",
+            "paused_daily_a.csv",
+            "run_id,partition_year,date,stock_code,paused,source_snapshot_date",
+            "r,2024,31/01/2024,A,0,31/01/2024",
+        ),
+        (
+            "import_industry_membership_partitions_duckdb",
+            "industry_membership",
+            "industry_membership_a.csv",
+            "date,stock_code,sw_l1_code,sw_l1_name,sw_l2_code,sw_l2_name,zjw_code,zjw_name",
+            "31/01/2024,A,L1,One,L2,Two,C,Three",
+        ),
+    ],
+)
+def test_loader_preserves_csv_date_inference_nere3773(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    module: str,
+    table: str,
+    file: str,
+    header: str,
+    row: str,
+) -> None:
+    """NERE-3773 R1 P1 (I2): Paused and industry loaders preserve DuckDB CSV date inference."""
+    import importlib
+
+    db = tmp_path / "out.duckdb"
+    (tmp_path / file).write_text(f"{header}\n{row}\n", encoding="utf-8")
+    loader = importlib.import_module(f"data_pipeline.loaders.{module}")
+    monkeypatch.setattr(sys, "argv", [module, "--source", str(tmp_path), "--db", str(db)])
+    assert loader.main() == 0
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(f"SELECT CAST(date AS VARCHAR) FROM {table}").fetchall() == [
+            ("2024-01-31",)
+        ]
+
+
+def test_imported_pause_masks_only_halt_session_nere3773(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NERE-3773 R1 P1 (I4): Imported pause flags mask halt sessions and survive rejected bad patches."""
+    import pandas as pd
+    from data_pipeline.loaders import import_all_a_paused_daily_duckdb as loader
+    from utils.jq_ashare_local.microstructure import AShareMicrostructure
+    from utils.session_calendar import SessionCalendar
+
+    days = ["2024-01-05", "2024-01-08", "2024-01-09"]
+    db = tmp_path / "paused.duckdb"
+    src = tmp_path / "paused_daily_a.csv"
+    header = "run_id,partition_year,date,stock_code,paused,source_snapshot_date\n"
+    src.write_text(
+        header + "".join(f"r,2024,{d},A,{f},{d}\n" for d, f in zip(days, (0, 1, 0))),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["loader", "--source", str(tmp_path), "--db", str(db)])
+    assert loader.main() == 0
+    src.write_text(header + f"r,2024,{days[1]},A,0.4,{days[1]}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="bad=1"):
+        loader.main()
+    grid = pd.DataFrame({"session_id": days, "raw_close": [10.0, 10.0, 10.0]})
+    calendar = SessionCalendar.from_sessions(days, days[0], days[-1])
+    with duckdb.connect(str(db), read_only=True) as conn:
+        mask = AShareMicrostructure(conn, calendar).tradability_mask(
+            grid, instrument_id="A", exclude_st=False
+        )
+        assert mask.tolist() == [True, False, True]

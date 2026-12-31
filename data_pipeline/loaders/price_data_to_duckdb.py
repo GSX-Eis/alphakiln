@@ -301,21 +301,36 @@ class DuckDBPriceImporter:
             return 0, {}
 
         headers = self._validate_csv_headers(filepaths)
-        all_columns = set().union(*headers.values())
+        headers_lower = {
+            filepath: {col.lower() for col in columns}
+            for filepath, columns in headers.items()
+        }
+        all_columns = set().union(*headers_lower.values())
         expected_codes = {os.path.splitext(os.path.basename(filepath))[0] for filepath in filepaths}
 
-        factor_expr = (
-            "COALESCE(CAST(factor AS DOUBLE), 1.0)"
-            if "factor" in all_columns
-            else "1.0"
+        stock_code_expr = "regexp_extract(filename, '([^/]+)\\.csv$', 1, 'i')"
+        codes_without_factor = sorted(
+            os.path.splitext(os.path.basename(filepath))[0]
+            for filepath, columns in headers_lower.items()
+            if "factor" not in columns
         )
+        if "factor" not in all_columns:
+            factor_expr = "1.0"
+        elif not codes_without_factor:
+            factor_expr = "CAST(factor AS DOUBLE)"
+        else:
+            no_factor_codes_sql = ", ".join(_sql_string(code) for code in codes_without_factor)
+            factor_expr = (
+                f"CASE WHEN {stock_code_expr} IN ({no_factor_codes_sql}) "
+                "THEN 1.0 ELSE CAST(factor AS DOUBLE) END"
+            )
         paths_sql = _sql_path_list(filepaths)
 
         if freq_type == "5m":
             self.conn.execute(f"""
                 CREATE OR REPLACE TEMPORARY TABLE _price_stage_raw AS
                 SELECT
-                    regexp_extract(filename, '([^/]+)\\.csv$', 1, 'i') AS stock_code,
+                    {stock_code_expr} AS stock_code,
                     CAST(date AS TIMESTAMP) AS date,
                     CAST(open AS DOUBLE) AS open,
                     CAST(close AS DOUBLE) AS close,
@@ -357,7 +372,7 @@ class DuckDBPriceImporter:
             self.conn.execute(f"""
                 CREATE OR REPLACE TEMPORARY TABLE _price_stage_raw AS
                 SELECT
-                    regexp_extract(filename, '([^/]+)\\.csv$', 1, 'i') AS stock_code,
+                    {stock_code_expr} AS stock_code,
                     CAST(date AS DATE) AS date,
                     CAST(open AS DOUBLE) AS open,
                     CAST(close AS DOUBLE) AS close,
@@ -379,6 +394,26 @@ class DuckDBPriceImporter:
                 )
                 WHERE date IS NOT NULL
             """)
+
+        payload_cols = ["open", "close", "high", "low", "volume", "money"]
+        if freq_type != "5m":
+            payload_cols.extend(["paused", "high_limit", "low_limit", "pre_close"])
+        payload_cols.append("factor")
+        payload_expr = "struct_pack(" + ", ".join(
+            f"{col} := {col}" for col in payload_cols
+        ) + ")"
+        conflicts = self.conn.execute(f"""
+            SELECT COUNT(*) FROM (
+                SELECT stock_code, date
+                FROM _price_stage_raw
+                GROUP BY stock_code, date
+                HAVING COUNT(DISTINCT {payload_expr}) > 1
+            )
+        """).fetchone()[0]
+        if conflicts:
+            raise ValueError(
+                f"Conflicting price payloads for {conflicts} duplicate (stock_code, date) key(s)"
+            )
 
         self.conn.execute("""
             CREATE OR REPLACE TEMPORARY TABLE _price_stage AS
