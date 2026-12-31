@@ -221,6 +221,7 @@ def _build_ts_effective_config(
     preloaded_config: Mapping[str, Any] | None = None,
 ) -> tuple[Path | None, Dict[str, Any], Exception | None, Dict[str, Any]]:
     from tools.agent_harness.time_series_analysis import _flatten_ts_config_payload, load_config
+    from utils.causal_gate_window import resolve_gate_window
     config_error = None
     config_path = (
         _resolve_ts_cli_path(args.config, public_output=public_output)
@@ -233,6 +234,9 @@ def _build_ts_effective_config(
             config = load_config(config_path) if config_path is not None else {}
     except Exception as exc:
         config, config_error = {}, exc
+    years = resolve_gate_window(config, getattr(args, "causal_gate_window_years", None))
+    if years is not None:
+        config["causal_gate_window_years"] = years
     for name in ("bars_csv", "factors_csv", "analysis_mode", "view", "calendar",
                  "entry_offset_bars", "n_quantiles", "slot", "slot_id", "market_db"):
         value = getattr(args, name, None)
@@ -382,14 +386,14 @@ def _handle_time_series_analysis(
     common = dict(action=action, output_dir=output_dir, run_id=args.run_id,
                   started_at=started_at, command=command)
     phase = "preflight"
-    config_path, config, config_error, guard_config = _build_ts_effective_config(args, public_output=public_output)
-    selection = None
-    diagnostics_override = getattr(args, 'diagnostics_report', None)
-    diagnostics_requested = (guard_config.get('diagnostics_report') is True
-                             if diagnostics_override is None else diagnostics_override)
     guard_reason = "time_series_precondition_failed"
     remote_snap_stack = ExitStack()
     try:
+        config_path, config, config_error, guard_config = _build_ts_effective_config(args, public_output=public_output)
+        selection = None
+        diagnostics_override = getattr(args, 'diagnostics_report', None)
+        diagnostics_requested = (guard_config.get('diagnostics_report') is True
+                                 if diagnostics_override is None else diagnostics_override)
         if isolated_resolve_error is not None:
             raise isolated_resolve_error
         _resolve_public_config_paths(
@@ -461,6 +465,8 @@ def _handle_time_series_analysis(
         return runner._fake_result(**common, fake_result=args.fake_result, json_out=args.json_out)
     if args.dry_run and public_output is None:
         dry_metrics: Dict[str, Any] = {"planned_config": args.config or ""}
+        if config.get("causal_gate_window_years") is not None:
+            dry_metrics["causal_gate_window_years"] = config["causal_gate_window_years"]
         if selection is not None:
             dry_metrics["market_db"] = selection
         if getattr(args, "results_db", None) is not None:
@@ -482,6 +488,8 @@ def _handle_time_series_analysis(
             from tools.agent_harness.time_series_analysis import evaluate
 
             plan = evaluate(config, None)
+            if config.get("causal_gate_window_years") is not None:
+                plan["causal_gate_window_years"] = config["causal_gate_window_years"]
             plan.update(config=str(config_path) if args.config else None,
                         planned_config=args.config,
                         output_dir=str(guarded_destination), output_root=str(output_root),

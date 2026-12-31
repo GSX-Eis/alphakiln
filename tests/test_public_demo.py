@@ -363,6 +363,7 @@ def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path, de
             "calendar_file": calendar_file,
             "factor_file": str(factor_file),
             "factor_class": "ValidCausalFactor",
+            "causal_gate_window_years": "3.5",
             "periods": [1, 5],
             "execution_lag": 1,
         }),
@@ -382,6 +383,7 @@ def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path, de
     assert valid_payload["exit_code"] == 0
     assert valid_payload["factor"] == "ValidCausalFactor"
     assert valid_payload["causal_gate"]["ok"] is True
+    assert valid_payload["causal_gate"]["gate_window_years"] == 3.5
     assert valid_payload["causal_gate"]["status"] == "passed"
     assert valid_payload["causal_gate"]["causal_passed"] is True
     assert valid_payload["causal_gate"]["resolved_mode"] == "vectorized"
@@ -1639,6 +1641,7 @@ def test_cli_colab_ts_overrides_and_market_slot_e2e(
     ts_ov.write_text(json.dumps({**write_demo_bars(tmp_path / "ov_bars.csv"), "calendar_by_instrument": {"DEMO": "XSHG"}}), encoding="utf-8")
     remote_dir, l_out, c_out = tmp_path / "drive", tmp_path / "loc_slot", tmp_path / "col_slot"
     assert main(["time-series-analysis", "--config", str(ts_ov), "--causal-gate-policy", "fallback", "--calendar", "NYSE",
+                 "--causal-gate-window-years", "3",
                  "--executor", "colab", "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
     import tarfile
 
@@ -1646,6 +1649,7 @@ def test_cli_colab_ts_overrides_and_market_slot_e2e(
     with tarfile.open(next((remote_dir / "jobs" / "pending" / ov_id).glob("*.tar.gz"))) as tf:
         member = next(m for m in tf.getmembers() if m.name.endswith("tools/_remote_inputs/config.json"))
         ov_cfg = json.loads(tf.extractfile(member).read().decode("utf-8"))
+    assert ov_cfg["causal_gate_window_years"] == 3.0
     assert ov_cfg["causal_gate_policy"] == "fallback" and "calendar_by_instrument" not in ov_cfg and ov_cfg["calendar"] == "NYSE"
 
     cfg_path = tmp_path / "slot_ts.json"

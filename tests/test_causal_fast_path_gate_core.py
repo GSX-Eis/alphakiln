@@ -508,12 +508,14 @@ class BadShiftFactor(FactorBase):
         "--factor", str(good_py),
         "--analysis-mode", "time_series",
         "--config", str(ts_cfg),
+        "--causal-gate-window-years", "full",
         "--output-root", str(tmp_path / "out_ts_good"),
     )
     assert ts_good.returncode == 0, f"stderr={ts_good.stderr}\nstdout={ts_good.stdout}"
     ts_good_payload = json.loads(ts_good.stdout)
     assert ts_good_payload["ok"] is True
     assert ts_good_payload["metrics"]["causal_gate"]["status"] == "passed"
+    assert ts_good_payload["metrics"]["causal_gate"]["gate_window_years"] == "full"
     assert ts_good_payload["metrics"]["causal_gate"]["resolved_mode"] == "vectorized"
 
     ts_fallback = _run_cli_inprocess(

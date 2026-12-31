@@ -241,6 +241,7 @@ def _validate_bar_output_workspace_fields(args: argparse.Namespace) -> None:
 
 def _prepare_single_factor_inputs(
     config_path: Path, output_dir: Path | None, *, overwrite: bool,
+    causal_gate_window_years: float | str | None = None,
 ) -> tuple[Path, dict[str, Any], list[int], int, int, Path | None, Any, Path, Any, Path]:
     from backtest_and_analysis.alphalens_runner import InsufficientCrossSectionAssets
     from utils.trading_calendar import load_trading_calendar
@@ -249,6 +250,10 @@ def _prepare_single_factor_inputs(
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("config must be a JSON object with input_csv, factor_file and factor_class")
+    from utils.causal_gate_window import resolve_gate_window
+
+    if (years := resolve_gate_window(config, causal_gate_window_years)) is not None:
+        config["causal_gate_window_years"] = years
     keys = ("input_csv", "factor_file", "factor_class")
     if output_dir is None and "output_dir" in config:
         keys += ("output_dir",)
@@ -301,6 +306,7 @@ def _prepare_single_factor_inputs(
 
 def analyze(
     config_path: Path, output_dir: Path | None = None, *, overwrite: bool = False, dry_run: bool = False,
+    causal_gate_window_years: float | str | None = None,
 ) -> dict[str, Any]:
     import inspect
 
@@ -312,7 +318,8 @@ def analyze(
 
     _restore_public_config_in_worker()
     config_path, config, periods, lag, quantiles, target, calendar, prices, frame, factor_path = (
-        _prepare_single_factor_inputs(config_path, output_dir, overwrite=overwrite)
+        _prepare_single_factor_inputs(config_path, output_dir, overwrite=overwrite,
+                                      causal_gate_window_years=causal_gate_window_years)
     )
     assets = int(frame.stock_code.nunique())
     if dry_run:
@@ -323,6 +330,8 @@ def analyze(
                      factor=config["factor_class"], rows=len(frame), assets=assets,
                      calendar_id=calendar.calendar_id, calendar_sha256=calendar.fingerprint,
                      periods=periods, execution_lag=lag, n_quantiles=quantiles,
+                     **({"causal_gate_window_years": config["causal_gate_window_years"]}
+                        if config.get("causal_gate_window_years") is not None else {}),
                      **_output_plan(target, Path("outputs/daily"), overwrite))
     from tools.agent_harness.causal_gate import CausalFastPathGateError, verify_factor_causality
     from utils.factor_base import FactorBase
@@ -354,7 +363,10 @@ def analyze(
         factor._require_causal_verification = True
         gate_report: dict[str, Any] | None = None
         if isinstance(factor, FactorBase):
-            gate = verify_factor_causality(factor, on_failure="reject", apply_to_factor=True)
+            gate = verify_factor_causality(
+                factor, on_failure="reject", apply_to_factor=True,
+                causal_gate_window_years=config.get("causal_gate_window_years"),
+            )
             gate_dict = gate.to_dict()
             if not gate.ok:
                 raise CausalFastPathGateError(
@@ -968,7 +980,8 @@ def _submit_single_factor_colab(args: argparse.Namespace) -> dict[str, Any]:
     audited_factor = _audit_single_factor_colab_inputs(args.config)
     wait_sec = _effective_wait_sec(args.wait, args.wait_sec)
     _, config, periods, lag, quantiles, target, calendar, prices, frame, factor_path = (
-        _prepare_single_factor_inputs(args.config, args.output_dir, overwrite=args.overwrite)
+        _prepare_single_factor_inputs(args.config, args.output_dir, overwrite=args.overwrite,
+                                      causal_gate_window_years=getattr(args, "causal_gate_window_years", None))
     )
     factor_path = _assert_audited(factor_path, audited_factor, "factor_file")
     if factor_path.suffix != ".py" or not config["factor_class"].isidentifier():
@@ -980,6 +993,8 @@ def _submit_single_factor_colab(args: argparse.Namespace) -> dict[str, Any]:
         "factor_class": config["factor_class"], "calendar_file": "calendar.json",
         "periods": periods, "execution_lag": lag, "n_quantiles": quantiles,
     }
+    if config.get("causal_gate_window_years") is not None:
+        remote_cfg["causal_gate_window_years"] = config["causal_gate_window_years"]
     cal_sessions = calendar.sessions()
     cal_start = calendar.start.strftime("%Y-%m-%d") if getattr(calendar, "start", None) is not None else start_str
     cal_end = calendar.end.strftime("%Y-%m-%d") if getattr(calendar, "end", None) is not None else end_str
@@ -1892,6 +1907,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command", required=True)
     single = commands.add_parser("single-factor-analysis", help="Evaluate a daily multi-asset CSV")
     single.add_argument("--config", type=Path, required=True)
+    single.add_argument("--causal-gate-window-years", help="Positive number of years (default 2) or 'full'")
     _add_remote_arguments(single)
     remote = commands.add_parser("remote", help="Inspect, collect, or cancel remote Colab jobs")
     remote_actions = remote.add_subparsers(dest="remote_action", required=True)
@@ -1994,7 +2010,7 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
         result = _submit_single_factor_colab(args)
     else:
         _effective_wait_sec(args.wait, args.wait_sec)
-        result = analyze(args.config, args.output_dir, **options)
+        result = analyze(args.config, args.output_dir, causal_gate_window_years=args.causal_gate_window_years, **options)
     return args.command, result
 
 

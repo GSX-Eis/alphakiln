@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
+from utils.causal_gate_window import GateWindowYears
 from utils.config.loader import resolve_yaml_dict
 from utils.config.registry import ConfigBaseModel, SchemaRule
 
@@ -279,6 +280,7 @@ class _AnalysisDatabaseConfig(_StrictSynthesisModel):
 
 class _AnalysisSettingsConfig(_StrictSynthesisModel):
     factor_dir: str
+    causal_gate_window_years: GateWindowYears = None
     cache_dir: str | None = None
     code_list: list[str] = Field(default_factory=list)
     n_quantiles: int = Field(default=5, gt=1)
@@ -305,6 +307,7 @@ class _ResultsDatabaseConfig(_StrictSynthesisModel):
 
 class SynthesisPipelineConfig(_StrictSynthesisModel):
     """Schema for ``config/synthesis/pipelines/*.yaml`` materialization configs."""
+    causal_gate_window_years: GateWindowYears = None
     database: _AnalysisDatabaseConfig
     analysis_period: AnalysisPeriodConfig
     analysis_settings: _AnalysisSettingsConfig

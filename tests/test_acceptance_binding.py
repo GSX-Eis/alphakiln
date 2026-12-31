@@ -572,11 +572,11 @@ def native_inputs(native_factor, warm_market_calendars):
     return db, *native_factor
 
 
-def native_gate(tmp_path, inputs, capsys):
+def native_gate(tmp_path, inputs, capsys, *extra):
     from tools.agent_harness.cli import main
 
     db, source, slot = inputs
-    rc = main(["verify-factor-causality", "--factor", str(source), "--slot", str(slot),
+    rc = main(["verify-factor-causality", *extra, "--factor", str(source), "--slot", str(slot),
                "--slot-db", str(db), "--instruments", "000001.XSHE,600000.XSHG",
                "--start-date", "2026-01-05", "--end-date", "2026-01-16", "--no-cache",
                "--analysis-mode", "cross_sectional", "--n-truncations", "5", "--n-pit-samples", "3",
@@ -635,10 +635,36 @@ def native_materialization(tmp_path, inputs, monkeypatch, *, disable_pread=False
                                      use_cache=False, analysis_mode="cross_sectional"))
 
 
+@pytest.mark.parametrize("raw,years", [("3", 3.0), ("full", "full")])
+def test_native_gate_window_binding(tmp_path, native_inputs, monkeypatch, capsys, raw, years):
+    args = native_materialization(tmp_path, native_inputs, monkeypatch)
+    raw_report = native_gate(tmp_path, native_inputs, capsys, "--causal-gate-window-years", raw)
+    args["causal_report_bytes"] = raw_report
+    key = "causal_gate_window_years"
+    with pytest.raises(ValueError, match="gate parameters"):
+        binding.build_acceptance_binding_record(**args)
+    args["gate_parameters"][key] = years
+    record = binding.build_acceptance_binding_record(**args)
+    assert record["gate_parameters"][key] == record["gate"]["gate_window_years"] == years
+    for change in ("omit", "params", "report"):
+        metrics = json.loads(raw_report)["metrics"]
+        if change == "omit":
+            del metrics["gate_parameters"][key]
+        elif change == "params":
+            metrics["gate_parameters"][key] = 2.0
+        else:
+            metrics["causal_gate"]["gate_window_years"] = 2.0
+            metrics["causal_gates"] = [metrics["causal_gate"]]
+        with pytest.raises(ValueError, match="gate parameters"):
+            binding.build_acceptance_binding_record(**(args | {"causal_report_bytes": harness(metrics)}))
+
+
 def test_native_two_stage_binding(tmp_path, native_inputs, monkeypatch, capsys):
     args = native_materialization(tmp_path, native_inputs, monkeypatch)
     args["causal_report_bytes"] = native_gate(tmp_path, native_inputs, capsys)
     metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    assert metrics["gate_parameters"] == args["gate_parameters"] and len(args["gate_parameters"]) == 6
+    assert metrics["causal_gate"]["gate_window_years"] == 2.0
     assert binding.build_acceptance_binding_record(**args)["gate_parameters"] == args["gate_parameters"]
     for field, key, value in (("gate_parameters", "n_pit_samples", 30), ("db_snapshot", "db_inode", 0)):
         changed = json.loads(args["causal_report_bytes"])

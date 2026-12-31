@@ -284,6 +284,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         result.error["message"] = msg
         return runner._complete_result(result, json_out=getattr(args, "json_out", ""))
 
+    if params.causal_gate_window_years is not None:
+        command.extend(["--causal-gate-window-years", str(params.causal_gate_window_years)])
     if params.no_cache:
         command.append("--no-cache")
     if params.period_pools_json is not None:
@@ -303,6 +305,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             "n_pit_samples": params.n_pit_samples,
             "seed": params.seed,
         }
+        if params.causal_gate_window_years is not None:
+            dry_metrics["causal_gate_window_years"] = params.causal_gate_window_years
         if params.period_pools_json is not None:
             dry_metrics["planned_period_pools_json"] = params.period_pools_json
         if params.db_snapshot_mode != "full_sha256":
@@ -419,6 +423,8 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             snapshot = try_database_snapshot(connection, snapshot_mode=params.db_snapshot_mode)
             gate_parameters = dict(n_truncations=params.n_truncations, n_pit_samples=params.n_pit_samples,
                                    seed=params.seed, on_failure=params.on_failure, use_cache=not params.no_cache)
+            if params.causal_gate_window_years is not None:
+                gate_parameters["causal_gate_window_years"] = params.causal_gate_window_years
             modes = set()
             reports: list[dict[str, Any]] = []
             warnings: list[str] = []

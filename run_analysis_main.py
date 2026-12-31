@@ -719,6 +719,7 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--analysis-mode", choices=("cross_sectional", "time_series"), default=None)
     parser.add_argument("--dry-run", action="store_true", help="Plan a --market-db Slot evaluation")
     parser.add_argument("--bar-results-db", type=Path)
+    parser.add_argument("--causal-gate-window-years", help="Positive number of years (default 2) or 'full'")
     parser.add_argument(
         "--causal-gate-policy",
         choices=("reject", "fallback"),
@@ -828,6 +829,7 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                 factor=args.factor, pools=args.pools or (), use_dynamic=args.use_dynamic,
                 materialize_only=args.materialize_only, mining_only=args.mining_only,
                 causal_gate_policy=getattr(args, 'causal_gate_policy', None),
+                causal_gate_window_years=args.causal_gate_window_years,
                 neutralization_modes=parsed_neu_modes, filter_pools=True,
                 dynamic_pool_available=DYNAMIC_POOL_AVAILABLE, parse_pool_filters=True,
             )

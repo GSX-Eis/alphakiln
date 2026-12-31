@@ -313,6 +313,8 @@ def build_parser(
         help="Run automatic causal verification gate for fast-path Slot/FactorBase factors",
     )
     add_common(verify_causal)
+    for entry in (analyze, bar_analysis, verify_causal):
+        entry.add_argument("--causal-gate-window-years", help="Positive number of years (default 2) or 'full'")
     verify_causal.add_argument("--factor", default="", help="Factor module .py path")
     verify_causal.add_argument("--factor-class", default=None, help="Optional factor class name")
     verify_causal.add_argument("--slot", "--slot-config", dest="slot", default=None, help="SlotConfig YAML/JSON path or jq_ashare_local")

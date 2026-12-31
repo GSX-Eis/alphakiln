@@ -2953,6 +2953,24 @@ def _window_panel(kind, warmup=0):
                  pit_enabled=True, data_bindings={}, session_calendar=calendar, source_revision="window-v1"), days
 
 
+@pytest.mark.parametrize("raw,years", [(None, 2.0), ("3", 3.0), ("full", "full")])
+def test_daily_window_matches_python_and_detects_lookahead(raw, years):
+    from backtest_and_analysis.analysis_runner.daily_evaluation import _run_causal_gate_for_factor
+    from backtest_and_analysis.evaluation.causal_gate import CausalFastPathGateError
+
+    config = {} if raw is None else {"causal_gate_window_years": raw}
+    direct = verify_factor_causality(_window_panel("clean")[0], causal_gate_window_years=years, use_cache=False)
+    report = _run_causal_gate_for_factor(_window_panel("clean")[0], config)
+    assert report["ok"] and direct.ok
+    assert report["gate_window_years"] == direct.gate_window_years == years
+    assert report["effective_gate_start_date"] == direct.effective_gate_start_date
+    assert report["truncation_cutoffs"] == direct.to_dict()["truncation_cutoffs"]
+    with pytest.raises(CausalFastPathGateError):
+        _run_causal_gate_for_factor(_window_panel("shift")[0], config)
+    assert config["_causal_gate_failure"]["gate_window_years"] == years
+    assert config["_causal_gate_failure"]["failure_reason"].startswith("lookahead_")
+
+
 @pytest.mark.parametrize("kind", ["clean", "constant"])
 def test_window_panel_pit_budget(kind):
     gate = verify_factor_causality(_window_panel(kind)[0], n_pit_samples=5, use_cache=False)

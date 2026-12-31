@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from backtest_and_analysis._local_mp_worker import (
     MIN_WORKER_MEMORY_LIMIT_MB, REQUIRED_THREAD_ENV_VARS, WORKER_THREAD_ENV_VARS,
@@ -36,12 +36,25 @@ class LocalMpBatchConfig:
     max_workers: int = DEFAULT_LOCAL_MAX_WORKERS; worker_memory_limit_mb: int = DEFAULT_WORKER_MEMORY_LIMIT_MB
     batch_size: int = 10; verify_causality: bool = True; causal_gate_kwargs: Mapping[str, Any] = field(default_factory=dict)
     force_recalculate: bool = False; retry_on_crash: bool = True; write_owner: str | None = None
+    causal_gate_window_years: float | Literal["full"] | None = None
+
     def __post_init__(self) -> None:
         validate_max_workers(self.max_workers); validate_worker_memory_limit_mb(self.worker_memory_limit_mb)
         if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size < 1: raise ValueError(f"batch_size must be a positive integer, got {self.batch_size!r}")
         for flag in ("verify_causality", "force_recalculate", "retry_on_crash"):
             if not isinstance(getattr(self, flag), bool): raise ValueError(f"{flag} must be a bool")
         if self.write_owner is not None and (not isinstance(self.write_owner, str) or not self.write_owner.strip()): raise ValueError("write_owner must be a non-empty string or None")
+        key = "causal_gate_window_years"
+        direct, nested = self.causal_gate_window_years, self.causal_gate_kwargs.get(key)
+        if direct is not None or nested is not None:
+            from backtest_and_analysis.evaluation.causal_gate import _normalize_gate_years
+
+            years = _normalize_gate_years(direct if direct is not None else nested)
+            if nested is not None and _normalize_gate_years(nested) != years:
+                raise ValueError("Conflicting causal_gate_window_years in causal_gate_kwargs")
+            object.__setattr__(self, key, years)
+            object.__setattr__(self, "causal_gate_kwargs", {**self.causal_gate_kwargs, key: years})
+
     @property
     def duckdb_memory_limit(self) -> str: return f"{self.worker_memory_limit_mb}MB"
 @dataclass(frozen=True)

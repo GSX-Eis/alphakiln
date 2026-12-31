@@ -514,3 +514,56 @@ def test_nere3278_cli_emit_json_rejects_non_finite_values(bad_value: float) -> N
         cli._emit_json({"metrics": {"score": bad_value}}, exit_code=0)
     with pytest.raises(ValueError, match="allow_nan=True"):
         cli._emit_json({"ok": True}, exit_code=0, allow_nan=True)
+
+
+@pytest.mark.parametrize("raw,expected", [("3", 3.0), ("3.5", 3.5), ("full", "full")])
+def test_gate_window_cli_and_config_parity(tmp_path, capsys, raw, expected):
+    from tools.agent_harness.result_content import resolve_effective_analysis_config
+    from utils.config.analysis import parse_analysis_config_dict
+
+    key = "causal_gate_window_years"
+    cfg = {"database": {"duckdb_path": "unused.duckdb"}, "analysis_settings": {key: raw}}
+    assert parse_analysis_config_dict(cfg)[1][key] == expected
+    assert resolve_effective_analysis_config(cfg, default_config={})[key] == expected
+    path = tmp_path / "daily.json"
+    path.write_text(json.dumps({**cfg, "analysis_settings": {key: 1}}))
+    for command in ("verify-factor-causality", "single-factor-analysis", "time-series-analysis"):
+        extra = {
+            "verify-factor-causality": [],
+            "single-factor-analysis": ["--config", str(path)],
+            "time-series-analysis": ["--analysis-mode", "time_series"],
+        }[command]
+        rc = cli.main([command, "--dry-run", "--output-root", str(tmp_path / "out"),
+                       "--causal-gate-window-years", raw, *extra])
+        result = json.loads(capsys.readouterr().out)
+        assert rc == 0 and result["metrics"][key] == expected, result
+        if command != "time-series-analysis":
+            argv = result["command"]["argv"]
+            assert argv[argv.index("--causal-gate-window-years") + 1] == str(expected)
+
+
+@pytest.mark.parametrize("bad", [0, -2, True, float("nan"), float("inf"), "3y", ""])
+def test_gate_window_invalid_rejected_before_execution(tmp_path, capsys, bad):
+    from backtest_and_analysis.analysis_runner.daily_evaluation import _run_causal_gate_for_factor
+    from tools import mcp_server
+    from tools.agent_harness.result_content import resolve_effective_analysis_config
+
+    key = "causal_gate_window_years"
+    cfg = {key: bad}
+    path = tmp_path / "gate.json"
+    path.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match=key):
+        contracts.VerifyFactorCausalityInput.model_validate(cfg)
+    with pytest.raises(ValueError, match=key):
+        contracts.merge_causality_config(str(path))
+    with pytest.raises(ValueError, match=key):
+        resolve_effective_analysis_config(cfg, default_config={})
+    with pytest.raises(ValueError, match=key):
+        _run_causal_gate_for_factor(object(), cfg)
+    for kwargs in (cfg, {"config_path": str(path)}):
+        assert mcp_server.verify_factor_causality(dry_run=True, **kwargs)["exit_code"] == 2
+    for command in ("verify-factor-causality", "single-factor-analysis", "time-series-analysis"):
+        rc = cli.main([command, "--dry-run", "--output-root", str(tmp_path / "out"),
+                       "--causal-gate-window-years", str(bad)])
+        result = json.loads(capsys.readouterr().out)
+        assert rc == runner.EXIT_PRECONDITION and key in json.dumps(result), result
