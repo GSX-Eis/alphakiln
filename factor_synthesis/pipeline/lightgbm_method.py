@@ -415,11 +415,9 @@ def _run_lightgbm_with_qlib_adapter(
         logger=logger
     )
     
-    # Attach raw returns for return-based sample weighting
-    # (weights must be computed from raw returns, not preprocessed labels)
-    # Must convert to Qlib index format (datetime, instrument) to match dataset
+    # Only training and validation keys can supply scoring returns and weights.
     if y_raw is not None:
-        raw_aligned = y_raw.reindex(all_factors.index).dropna()
+        raw_aligned = y_raw.reindex(X_final.index).dropna()
         if not raw_aligned.empty:
             qlib_idx = DataConverter.convert_index_to_qlib_format(raw_aligned.index)
             dataset.raw_returns = pd.Series(
@@ -805,7 +803,6 @@ def run_lightgbm_synthesis(
     # (including those with NaN features), then drops NaN.
     # Previously this was AFTER Drop-NaN, causing slightly different target
     # values due to different cross-sectional universes.
-    y_raw: Optional[pd.Series] = None  # Raw returns for sample weighting
     if not is_ranking:
         try:
             from .preprocessing import apply_target_cs_preprocessing
@@ -816,7 +813,6 @@ def run_lightgbm_synthesis(
             eps = float(config.get("target_cs_eps", 1e-8))
 
             if target_cs_demean or target_cs_standardize or target_cs_rank:
-                y_raw = y.copy()  # Save raw returns before preprocessing
                 y = apply_target_cs_preprocessing(
                     y,
                     cs_demean=target_cs_demean,
@@ -883,9 +879,8 @@ def run_lightgbm_synthesis(
             )
             return pd.Series(dtype=float), {}
         inner_folds = (clean_train_keys, clean_valid_keys)
-    # Keep raw continuous forward returns aligned to y_final.index so dynamic_blend
-    # computes RankIC on continuous returns even when ranking objectives discretize y_final.
-    dynamic_blend_returns = valid_returns.reindex(y_final.index)
+    # Scoring, weighting and blending share returns from before clipping and ranking.
+    y_raw = valid_returns.reindex(y_final.index)
 
     # Sample weights (using Qlib Processor)
     # NOTE: These weights are computed here but QlibLGBWrapper.fit() will
@@ -1100,7 +1095,7 @@ def run_lightgbm_synthesis(
                             blend_result = compute_dynamic_blend_ratio(
                                 ml_predictions=ml_train_pred,
                                 prior_composite=prior_composite_train,
-                                forward_returns=dynamic_blend_returns,
+                                forward_returns=y_raw,
                                 config=dyn_config,
                                 logger=logger,
                             )

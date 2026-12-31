@@ -60,7 +60,7 @@ synthesis_methods:
     lgb_enable_param_search: true
     lgb_search_n_candidates: 10
     lgb_search_cv_folds: 5
-    lgb_max_overfitting_gap: 0.1
+    lgb_max_overfitting_gap: 0.0  # Decimal Top-K return gap
     lgb_search_strategy: adaptive_grid
     lgb_param_search_metric: topk_return
     lgb_param_search_top_k: 4
