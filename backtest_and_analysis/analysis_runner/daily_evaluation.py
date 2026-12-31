@@ -416,9 +416,11 @@ def _compute_mining_only_ic(
 
 def _run_causal_gate_for_factor(factor: Any, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Run the automatic causal verification gate when required or fast-path execution is requested."""
+    from utils.causal_gate_window import parse_gate_window
     from utils.factor_base import FactorBase
     from utils.factor_core.slot_execution_mode import fast_path_request_status, supports_pit_replay_fallback
 
+    years = parse_gate_window(config.get("causal_gate_window_years"))
     if not isinstance(factor, FactorBase):
         return None
     if not supports_pit_replay_fallback(factor):
@@ -434,7 +436,8 @@ def _run_causal_gate_for_factor(factor: Any, config: Dict[str, Any]) -> Optional
     policy = config.get("causal_gate_policy") or "reject"
     raw_chunk = int(config.get("five_minute_stock_chunk_size", 0) or 0)
     gate = verify_factor_causality(
-        factor, on_failure=policy, apply_to_factor=True, chunk_size=raw_chunk if raw_chunk > 0 else None,
+        factor, on_failure=policy, apply_to_factor=True, causal_gate_window_years=years,
+        chunk_size=raw_chunk if raw_chunk > 0 else None,
     )
     report = gate.to_dict()
     config.setdefault("_causal_gate_reports", []).append(report)

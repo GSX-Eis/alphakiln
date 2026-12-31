@@ -514,3 +514,143 @@ def test_nere3278_cli_emit_json_rejects_non_finite_values(bad_value: float) -> N
         cli._emit_json({"metrics": {"score": bad_value}}, exit_code=0)
     with pytest.raises(ValueError, match="allow_nan=True"):
         cli._emit_json({"ok": True}, exit_code=0, allow_nan=True)
+
+
+@pytest.mark.parametrize("raw,expected", [("3", 3.0), ("3.5", 3.5), ("full", "full")])
+def test_gate_window_cli_and_config_parity(tmp_path, capsys, raw, expected):
+    from tools.agent_harness.result_content import resolve_effective_analysis_config
+    from utils.config.analysis import parse_analysis_config_dict
+
+    key = "causal_gate_window_years"
+    cfg = {"database": {"duckdb_path": "unused.duckdb"}, "analysis_settings": {key: raw}}
+    assert parse_analysis_config_dict(cfg)[1][key] == expected
+    assert resolve_effective_analysis_config(cfg, default_config={})[key] == expected
+    path = tmp_path / "daily.json"
+    path.write_text(json.dumps({**cfg, "analysis_settings": {key: 1}}))
+    for command in ("verify-factor-causality", "single-factor-analysis", "time-series-analysis"):
+        extra = {
+            "verify-factor-causality": [],
+            "single-factor-analysis": ["--config", str(path)],
+            "time-series-analysis": ["--analysis-mode", "time_series"],
+        }[command]
+        rc = cli.main([command, "--dry-run", "--output-root", str(tmp_path / "out"),
+                       "--causal-gate-window-years", raw, *extra])
+        result = json.loads(capsys.readouterr().out)
+        assert rc == 0 and result["metrics"][key] == expected, result
+        if command != "time-series-analysis":
+            argv = result["command"]["argv"]
+            assert argv[argv.index("--causal-gate-window-years") + 1] == str(expected)
+
+
+@pytest.mark.parametrize("bad", [0, -2, True, float("nan"), float("inf"), "3y", ""])
+def test_gate_window_invalid_rejected_before_execution(tmp_path, capsys, bad):
+    from backtest_and_analysis.analysis_runner.daily_evaluation import _run_causal_gate_for_factor
+    from tools import mcp_server
+    from tools.agent_harness.result_content import resolve_effective_analysis_config
+
+    key = "causal_gate_window_years"
+    cfg = {key: bad}
+    path = tmp_path / "gate.json"
+    path.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match=key):
+        contracts.VerifyFactorCausalityInput.model_validate(cfg)
+    with pytest.raises(ValueError, match=key):
+        contracts.merge_causality_config(str(path))
+    with pytest.raises(ValueError, match=key):
+        resolve_effective_analysis_config(cfg, default_config={})
+    with pytest.raises(ValueError, match=key):
+        _run_causal_gate_for_factor(object(), cfg)
+    for kwargs in (cfg, {"config_path": str(path)}):
+        assert mcp_server.verify_factor_causality(dry_run=True, **kwargs)["exit_code"] == 2
+    for command in ("verify-factor-causality", "single-factor-analysis", "time-series-analysis"):
+        rc = cli.main([command, "--dry-run", "--output-root", str(tmp_path / "out"),
+                       "--causal-gate-window-years", str(bad)])
+        result = json.loads(capsys.readouterr().out)
+        assert rc == runner.EXIT_PRECONDITION and key in json.dumps(result), result
+
+
+def test_gate_window_yaml_and_cli_precedence(tmp_path):
+    import yaml
+    from tools.agent_harness.result_content import resolve_effective_analysis_config
+
+    path = tmp_path / "pipeline.yaml"
+    key = "causal_gate_window_years"
+    cfg = {
+        "database": {"price_table": "px", "factor_table": "fx", "fundamental_table": "fd"},
+        "results_database": {"duckdb_path": "out.duckdb", "output_table": "res", "monthly_output_table": "mres"},
+        "analysis_period": {"start_date": "2024-01-02", "end_date": "2024-01-12"},
+        "analysis_settings": {"factor_dir": "factors", key: "3.5"},
+        "dynamic_pools": {"main": {"enabled": True}},
+    }
+    path.write_text(yaml.safe_dump(cfg))
+    assert resolve_effective_analysis_config(config_path=path, default_config={})[key] == 3.5
+    assert resolve_effective_analysis_config(config_path=path, default_config={}, **{key: "full"})[key] == "full"
+    for bad in (True, -1, "full"):
+        path.write_text(yaml.safe_dump({**cfg, key: bad}))
+        with pytest.raises(ValueError, match=key):
+            resolve_effective_analysis_config(config_path=path, default_config={})
+
+
+@pytest.mark.parametrize("override,expected", [("full", "full"), ("3.5", 3.5), (None, 2.0)])
+def test_gate_window_remote_round_trip(tmp_path, override, expected):
+    from examples.synthetic_bars import write_demo_bars
+    from tools.agent_harness.handlers.remote import _build_remote_plan
+    from tools.agent_harness.handlers.time_series import _build_ts_effective_config
+
+    key = "causal_gate_window_years"
+    path = tmp_path / "input.json"
+    raw = write_demo_bars(tmp_path / "bars.csv")
+    path.write_text(json.dumps({**raw, "analysis_settings": {key: 2, "n_quantiles": 5}}))
+    parser = build_parser()
+    command = ["time-series-analysis", "--config", str(path)]
+    flags = ["--causal-gate-window-years", override] if override else []
+    plan = _build_remote_plan(parser.parse_args(command + flags), tmp_path / "snapshot", out_dir=tmp_path / "out")
+    packed = plan[6]["tools/_remote_inputs/config.json"]
+    assert json.loads(packed)["analysis_settings"] == {"n_quantiles": 5}
+    path.write_bytes(packed)
+    _, config, error, _ = _build_ts_effective_config(parser.parse_args(command))
+    assert error is None and config[key] == expected
+
+
+@pytest.mark.parametrize("outer,inner,expected", [(0, "full", None), (3, False, None), (3, "full", "full")])
+def test_gate_window_nested_override(tmp_path, capsys, outer, inner, expected):
+    from tools import mcp_server
+
+    key = "causal_gate_window_years"
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps({
+        key: outer, "time_series_analysis": {"analysis_mode": "time_series", key: inner},
+    }))
+    rc = cli.main(["time-series-analysis", "--config", str(path), "--dry-run",
+                   "--output-root", str(tmp_path / "cli")])
+    result = json.loads(capsys.readouterr().out)
+    mcp = mcp_server.verify_factor_causality(
+        config_path=str(path), dry_run=True, output_root=str(tmp_path / "mcp"),
+    )
+    if expected is None:
+        assert (rc, mcp["exit_code"]) == (2, 2)
+    else:
+        assert rc == mcp["exit_code"] == 0
+        assert result["metrics"][key] == mcp["metrics"][key] == expected
+
+
+@pytest.mark.parametrize("raw", ["0", "3.5", "full", None])
+def test_market_db_runner_gate_window(monkeypatch, raw):
+    from run_analysis_main import cli_main
+
+    forwarded = []
+
+    def dispatch(argv):
+        forwarded.extend(argv)
+        return 0
+
+    monkeypatch.setattr(cli, "main", dispatch)
+    flag = "--causal-gate-window-years"
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["--config", "slot.json", "--market-db", "fixture", "--dry-run",
+                  *([flag, raw] if raw is not None else [])])
+    assert exc.value.code == 0
+    if raw is None:
+        assert flag not in forwarded
+    else:
+        assert forwarded[forwarded.index(flag) + 1] == raw

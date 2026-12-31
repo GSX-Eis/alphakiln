@@ -57,10 +57,30 @@ SCHEMAS = {
         "period_pools_json": None,
         "slot_execution_mode": None, "n_truncations": None, "n_pit_samples": None, "seed": None,
         "on_failure": "reject", "output_root": None, "run_id": None, "timeout_sec": None,
-        "dry_run": False, "no_cache": False,
+        "dry_run": False, "no_cache": False, "causal_gate_window_years": None,
     },
     "evaluate_gate": {"request_path": None, "input_path": None, "output_root": None, "run_id": None, "dry_run": False},
 }
+
+
+@pytest.fixture(scope="module")
+def gate_worker(tmp_path_factory):
+    out = tmp_path_factory.mktemp("gate_worker")
+    default = mcp_server.verify_factor_causality(dry_run=True, output_root=str(out))
+    assert default["ok"] and "causal_gate_window_years" not in default["metrics"]
+    return mcp_server.verify_factor_causality
+
+
+@pytest.mark.parametrize("raw,expected", [("3", 3.0), (3.5, 3.5), ("full", "full")])
+def test_mcp_gate_window_dry_run(tmp_path, gate_worker, raw, expected):
+    cfg = tmp_path / "gate.json"
+    key = "causal_gate_window_years"
+    cfg.write_text(json.dumps({"time_series_analysis": {key: raw}}))
+    options = dict(config_path=str(cfg), dry_run=True, output_root=str(tmp_path / "out"))
+    planned = gate_worker(**options)
+    assert planned["ok"] and planned["metrics"][key] == expected
+    override = gate_worker(**options, causal_gate_window_years=0.5)
+    assert override["ok"] and override["metrics"][key] == 0.5
 
 
 def test_tool_registration_and_signatures():

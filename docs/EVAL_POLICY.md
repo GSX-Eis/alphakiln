@@ -174,6 +174,8 @@ results and fixture links.
 
 ### Layered Factor Gate Protocol (`gate_request.v2` / `gate_verdict.v2`)
 
+The causal gate starts with `causal_gate_window_years` (default `2.0`, any finite positive number, or `"full"`). Warmup precedes the comparison window. Insufficient evidence triggers expansion up to full history, then rejection if still insufficient. Detected violations fail immediately. Cache reuse requires the same requested window and verification dates.
+
 - **Three-layer architecture**:
   - *Hard non-configurable*: causal gates (`causal_gate.py`) and Harness content-integrity / path-custody / mid-flight tamper checks cannot be disabled or bypassed by profile config.
   - *Mandatory non-configurable accounting & OOS verification boundary*: `TrialLedger` multiplicity registration (`trial-ledger-adjust`) and OOS exposure declaration (`allow_oos=True` + non-empty `oos_exposure_ref`, plus optional `oos_exposure_sha256` digest binding the upstream ledger credential, whenever any check targets `segment="oos"` / `metric="oos_retention"` or `window`/`full` crosses split OOS boundaries) remain mandatory. Because this execution repository is stateless with respect to external governance ledgers, the wrapper enforces the declaration fail-closed and persists immutable `allow_oos`, `oos_accessed`, `oos_exposure_ref`, and `oos_exposure_sha256` audit fields into `GateVerdictV2` (`gate_verdict`), `evidence.json`, and `execution_result.metrics`, while upstream `task_manager` verifies that the referenced exposure entry actually exists in the governance ledger.

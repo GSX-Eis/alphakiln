@@ -769,7 +769,8 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
         from backtest_and_analysis.factor_loader import FactorLoader
         import run_analysis_main as ram
         from tools.agent_harness.result_content import resolve_effective_analysis_config
-        eff = resolve_effective_analysis_config(raw_cfg or None, config_path=cfg_path, factor=args.factor, pools=args.pool or (), use_dynamic=args.use_dynamic, materialize_only=args.materialize_only, mining_only=args.mining_only, causal_gate_policy=getattr(args, "causal_gate_policy", None), filter_pools=True)
+        eff = resolve_effective_analysis_config(raw_cfg or None, config_path=cfg_path, factor=args.factor, pools=args.pool or (), use_dynamic=args.use_dynamic, materialize_only=args.materialize_only, mining_only=args.mining_only, causal_gate_policy=getattr(args, "causal_gate_policy", None),
+                                                causal_gate_window_years=getattr(args, "causal_gate_window_years", None), filter_pools=True)
         factor_src = _audit_explicit_input_file(args.factor, allowed_exts={".py"}, label="factor") if args.factor else None
         duckdb_path, results_db = eff.get("duckdb_path") or contract.get("input_db"), eff.get("results_duckdb_path") or contract.get("output_db")
         start_str, end_str = str(eff["start_date"]), str(eff["end_date"])
@@ -785,6 +786,8 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
         bindings, b_hash, p_hash = _bind(win, duckdb_path, results_db, [(duckdb_path, [price_tbl, eff.get("fundamental_table", "factor_data"), "trading_calendar", "market_db_profile"])], label_shadow_tables=(price_tbl,))
         extra[f"{_IN}/config.json"] = _jbytes({**(raw_cfg or eff), **({"duckdb_path": str(_res_path(duckdb_path))} if duckdb_path else {}), **({"results_duckdb_path": str(_res_path(results_db))} if results_db else {})})
         argv = ["--config", f"{_WS}/config.json", "--output-root", "@workspace/.harness_out", *( ["--factor", f"{_WS}/factor_impl.py"] if factor_src is not None else []), *(f for f, a in (("--use-dynamic", "use_dynamic"), ("--materialize-only", "materialize_only"), ("--mining-only", "mining_only")) if getattr(args, a, False)), *(x for p in (getattr(args, "pool", ()) or ()) for x in ("--pool", p)), *(["--causal-gate-policy", args.causal_gate_policy] if getattr(args, "causal_gate_policy", None) is not None else [])]
+        if getattr(args, "causal_gate_window_years", None) is not None:
+            argv.extend(["--causal-gate-window-years", str(eff["causal_gate_window_years"])])
         if factor_src is not None:
             extra[f"{_IN}/factor_impl.py"] = factor_src.read_bytes()
         if (tdb := _res_path(results_db)) is not None:

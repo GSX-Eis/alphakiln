@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from utils.causal_gate_window import resolve_gate_window
 from utils.dynamic_stock_pool import StockFilter
 
 from .loader import ConfigError, resolve_yaml_dict
@@ -220,6 +221,8 @@ def parse_analysis_config_dict(
             analysis_config["factor_values_store"] = results_database["factor_values_store"]
 
     analysis_config.update(_require_optional_mapping(resolved_config, "database_safety"))
+    if (years := resolve_gate_window(resolved_config)) is not None:
+        analysis_config["causal_gate_window_years"] = years
     return database_config, analysis_config, pool_configs
 
 

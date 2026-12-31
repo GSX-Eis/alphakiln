@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, StrictFloat, StrictInt
 
+from utils.causal_gate_window import GateWindowYears
 from utils.config.registry import ConfigBaseModel, SchemaRule
 
 _StrictFiniteFloat = Annotated[StrictFloat, Field(allow_inf_nan=False)]
@@ -18,6 +19,7 @@ class _EvaluationRelativePaths(ConfigBaseModel):
 
 
 class EvaluationDefaultsConfig(ConfigBaseModel):
+    causal_gate_window_years: GateWindowYears = None
     start_date: str
     end_date: str
     code_list: list[str]

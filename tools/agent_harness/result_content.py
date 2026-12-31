@@ -572,9 +572,12 @@ def apply_analysis_cli_overrides(
     materialize_only: bool = False,
     mining_only: bool = False,
     causal_gate_policy: str | None = None,
+    causal_gate_window_years: float | str | None = None,
     neutralization_modes: Sequence[str] | None = None,
     filter_pools: bool = False,
 ) -> dict[str, Any]:
+    from utils.causal_gate_window import resolve_gate_window
+
     if factor:
         config["factor_file"] = factor
     if use_dynamic:
@@ -585,6 +588,8 @@ def apply_analysis_cli_overrides(
         config["mining_only"] = True
     if causal_gate_policy:
         config["causal_gate_policy"] = causal_gate_policy
+    if (years := resolve_gate_window(config, causal_gate_window_years)) is not None:
+        config["causal_gate_window_years"] = years
     if neutralization_modes is not None:
         from factor_synthesis.core.single_factor_neutralization import validate_neutralization_modes
         config["neutralization_modes"] = list(validate_neutralization_modes(neutralization_modes))
@@ -607,6 +612,7 @@ def resolve_effective_analysis_config(
     materialize_only: bool = False,
     mining_only: bool = False,
     causal_gate_policy: str | None = None,
+    causal_gate_window_years: float | str | None = None,
     neutralization_modes: Sequence[str] | None = None,
     filter_pools: bool = False,
     dynamic_pool_available: bool = True,
@@ -638,8 +644,10 @@ def resolve_effective_analysis_config(
         else:
             raw_config = json.loads(cfg_file.read_text(encoding="utf-8"))
     if raw_config is not None:
+        from utils.causal_gate_window import resolve_gate_window
         from utils.config.analysis import resolve_optional_db_snapshot_mode, resolve_optional_factor_id
 
+        configured_window = resolve_gate_window(raw_config)
         configured_factor_id = resolve_optional_factor_id(raw_config)
         configured_db_snapshot_mode = resolve_optional_db_snapshot_mode(raw_config)
         has_configured_snapshot_mode = "db_snapshot_mode" in raw_config or (
@@ -742,6 +750,8 @@ def resolve_effective_analysis_config(
                 effective["data_config_path"] = str(
                     (Path(config_path).resolve().parent / Path(str(effective["data_config_path"])).expanduser()).resolve()
                 )
+        if configured_window is not None:
+            effective["causal_gate_window_years"] = configured_window
         if configured_factor_id is not None:
             effective["factor_id"] = configured_factor_id
         if has_configured_snapshot_mode:
@@ -762,6 +772,7 @@ def resolve_effective_analysis_config(
         materialize_only=materialize_only,
         mining_only=mining_only,
         causal_gate_policy=causal_gate_policy,
+        causal_gate_window_years=causal_gate_window_years,
         neutralization_modes=neutralization_modes,
         filter_pools=filter_pools,
     )

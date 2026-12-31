@@ -233,10 +233,13 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             **({"slot_id": args.slot_id} if getattr(args, "slot_id", None) is not None else {}),
             **({"market_db": args.market_db} if getattr(args, "market_db", None) is not None else {}),
         }
-    if args.materialize_only and not single_raw_pool:
-        effective_config: dict = {}
-    else:
-        try:
+    try:
+        if args.materialize_only and not single_raw_pool:
+            from utils.causal_gate_window import resolve_gate_window
+
+            years = resolve_gate_window(effective_raw_config or {}, getattr(args, "causal_gate_window_years", None))
+            effective_config = {"causal_gate_window_years": years} if years is not None else {}
+        else:
             effective_config = resolve_effective_analysis_config(
                 effective_raw_config,
                 config_path=resolved_config_path,
@@ -247,29 +250,30 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                 materialize_only=args.materialize_only,
                 mining_only=args.mining_only,
                 causal_gate_policy=getattr(args, "causal_gate_policy", None),
+                causal_gate_window_years=getattr(args, "causal_gate_window_years", None),
                 neutralization_modes=parsed_neu_modes,
                 filter_pools=True,
                 parse_pool_filters=native_cs_slot and args.dry_run and single_raw_pool,
             )
-        except (OSError, ValueError, TypeError) as exc:
-            preflight_artifacts = runner._common_artifacts(output_dir) + [
-                {"artifact_type": "analysis_output_dir", "path": str(output_dir)}
-            ]
-            result = runner._failure_result(
-                action=action,
-                mode="preflight",
-                output_dir=output_dir,
-                run_id=args.run_id,
-                command=command,
-                started_at=started_at,
-                reason="invalid_config",
-                exit_code=runner.EXIT_PRECONDITION,
-                metrics={"error": str(exc), "failure_reason": "invalid_config"},
-                artifacts=preflight_artifacts,
-                stderr_tail=str(exc),
-            )
-            result.error["message"] = str(exc)
-            return runner._complete_result(result, json_out=args.json_out)
+    except (OSError, ValueError, TypeError) as exc:
+        preflight_artifacts = runner._common_artifacts(output_dir) + [
+            {"artifact_type": "analysis_output_dir", "path": str(output_dir)}
+        ]
+        result = runner._failure_result(
+            action=action,
+            mode="preflight",
+            output_dir=output_dir,
+            run_id=args.run_id,
+            command=command,
+            started_at=started_at,
+            reason="invalid_config",
+            exit_code=runner.EXIT_PRECONDITION,
+            metrics={"error": str(exc), "failure_reason": "invalid_config"},
+            artifacts=preflight_artifacts,
+            stderr_tail=str(exc),
+        )
+        result.error["message"] = str(exc)
+        return runner._complete_result(result, json_out=args.json_out)
 
     evaluation_db = None
     if getattr(args, "results_db", None) is not None:
@@ -444,6 +448,8 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
         ])
     if getattr(args, "causal_gate_policy", None) is not None:
         command.extend(["--causal-gate-policy", args.causal_gate_policy])
+    if getattr(args, "causal_gate_window_years", None) is not None:
+        command.extend(["--causal-gate-window-years", str(effective_config["causal_gate_window_years"])])
     if raw_neu_modes is not None:
         command.extend(["--neutralization-modes", raw_neu_modes])
     if args.use_dynamic:
@@ -470,6 +476,8 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             "planned_factor": args.factor or "",
             "planned_config": args.config or "",
             "planned_materialize_only": bool(args.materialize_only),
+            **({"causal_gate_window_years": effective_config["causal_gate_window_years"]}
+               if effective_config.get("causal_gate_window_years") is not None else {}),
             **dry_inputs,
             **({"slot_identity": native_slot_meta, **native_slot_meta} if native_slot_meta else {}),
         }

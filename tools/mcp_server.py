@@ -12,6 +12,8 @@ import sys
 import threading
 from typing import Any, Literal
 
+from utils.causal_gate_window import GateWindowYears
+
 INSTALL = "python3 -m pip install '.[mcp]' (from a local checkout) or python3 -m pip install 'alphakiln[mcp]'"
 _UNSET = object()
 
@@ -434,6 +436,7 @@ def verify_factor_causality(
     on_failure: Literal["reject", "fallback"] = "reject",
     output_root: str | None = None, run_id: str | None = None, timeout_sec: int | None = None,
     dry_run: bool = False, no_cache: bool = False,
+    causal_gate_window_years: GateWindowYears = None,
 ) -> dict[str, Any]:
     """Run the automatic causal verification gate (read-only on research inputs)."""
     opts: dict[str, Any] = {
@@ -444,7 +447,7 @@ def verify_factor_causality(
         "slot_execution_mode": slot_execution_mode, "n_truncations": n_truncations,
         "n_pit_samples": n_pit_samples, "seed": seed, "on_failure": on_failure,
         "output_root": output_root, "run_id": run_id, "timeout_sec": timeout_sec, "dry_run": dry_run,
-        "no_cache": no_cache,
+        "no_cache": no_cache, "causal_gate_window_years": causal_gate_window_years,
     }
     if period_pools_json is not None:
         from tools.agent_harness import contracts
@@ -462,7 +465,7 @@ def verify_factor_causality(
             return _structured_error(2, "invalid_input", str(exc), "Pass a valid JSON config file.")
     non_null_fields = frozenset({
         "factor", "output_root", "run_id", "view",
-        "n_truncations", "n_pit_samples", "seed", "timeout_sec", "dry_run", "no_cache",
+        "causal_gate_window_years", "n_truncations", "n_pit_samples", "seed", "timeout_sec", "dry_run", "no_cache",
     })
     payload = {k: v for k, v in opts.items() if not (k in non_null_fields and v is None)}
     model, err = _validate_harness("verify-factor-causality", payload, fix="Pass valid verify-factor-causality arguments.")

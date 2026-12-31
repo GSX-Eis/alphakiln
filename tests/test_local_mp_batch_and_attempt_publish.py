@@ -429,6 +429,30 @@ def test_parallel_prefix_matches_physical_cutoff(tmp_path: Path, shared_calendar
     pd.testing.assert_frame_equal(*panels, rtol=1e-7, atol=1e-9)
 
 
+@pytest.mark.parametrize("direct,nested,expected", [
+    (None, None, None), (3, None, 3.0), (None, "full", "full"), (3, 3.0, 3.0),
+])
+def test_batch_gate_window_merge(direct, nested, expected):
+    kwargs = {"seed": 7}
+    if nested is not None:
+        kwargs["causal_gate_window_years"] = nested
+    original = kwargs.copy()
+    cfg = LocalMpBatchConfig(causal_gate_window_years=direct, causal_gate_kwargs=kwargs)
+    assert kwargs == original
+    assert cfg.causal_gate_window_years == expected
+    assert cfg.causal_gate_kwargs == ({"seed": 7} if expected is None else
+                                      {"seed": 7, "causal_gate_window_years": expected})
+
+
+@pytest.mark.parametrize("direct,nested", [
+    (3, "full"), ("full", 2), (True, 1), (1, True), (0, None), (None, -2),
+    (float("nan"), None), (None, float("inf")), ("3y", None), (None, ""),
+])
+def test_batch_gate_window_rejects_conflicts_and_invalid_inputs(direct, nested):
+    with pytest.raises(ValueError, match="causal_gate_window_years"):
+        LocalMpBatchConfig(causal_gate_window_years=direct, causal_gate_kwargs={"causal_gate_window_years": nested})
+
+
 def test_batch_runs_default_causal_gate(
     tmp_path: Path, shared_market_db: tuple[Path, SessionCalendar, list[str], str, str],
 ) -> None:
@@ -832,6 +856,8 @@ def test_fast_broken_pool_isolated_retry_and_temp_cleanup(
 
             def submit(self, fn: Any, job: dict[str, Any]) -> concurrent.futures.Future[Any]:
                 fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+                if job["run_id"] == "fast_rec":
+                    assert job["causal_gate_kwargs"]["causal_gate_window_years"] == "full"
                 if self._attempt == 1 or fail_retry:
                     orphan_dir = Path(job["attempts_root"]) / job["run_id"] / f"attempt_01_{job['worker_id']}"
                     orphan_dir.mkdir(parents=True, exist_ok=True)
@@ -848,7 +874,7 @@ def test_fast_broken_pool_isolated_retry_and_temp_cleanup(
     res_rec = run_local_mp_batch(
         [FactorBatchTask("flaky_fast", "1d", "pool_cn", payload)], store=store_rec, run_id="fast_rec",
         factor_factory=_spawn_factor_factory,
-        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, verify_causality=False, retry_on_crash=True),
+        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, causal_gate_window_years="full"),
         duckdb_path=db_path, calendar=cal,
     )
     assert res_rec.ok is True and res_rec.retried_shards == (0,)
@@ -885,7 +911,7 @@ def test_worker_crash_isolated_retry_recovers_cleanly(
     tasks_rec = [FactorBatchTask("flaky_f", "1d", "pool_cn", {**base_payload, "crash_first": True})]
     res_rec = run_local_mp_batch(
         tasks_rec, store=store_rec, run_id="run_rec", factor_factory=_crash_once_factor_factory,
-        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, verify_causality=False, retry_on_crash=True),
+        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, causal_gate_window_years="full"),
         duckdb_path=db_path, calendar=cal,
     )
     assert res_rec.ok is True
@@ -2687,12 +2713,15 @@ def test_default_worker_accepts_local_pandas_write(tmp_path, _native_cn_equity_b
 
     def checked(factor, **kwargs):
         assert causal_gate.get_active_batch_causal_gate_context() is None
-        assert kwargs == gkw
+        assert kwargs == {**gkw, "causal_gate_window_years": "full"}
         retries.append(factor.factor_name)
-        return verify(factor, **kwargs)
+        gate = verify(factor, **kwargs)
+        assert gate.gate_window_years == "full"
+        return gate
 
     monkeypatch.setattr(causal_gate, "verify_factor_causality", checked)
-    cfg = LocalMpBatchConfig(max_workers=1, batch_size=4, worker_memory_limit_mb=1024, causal_gate_kwargs=gkw)
+    cfg = LocalMpBatchConfig(max_workers=1, batch_size=4, worker_memory_limit_mb=1024,
+                             causal_gate_window_years="full", causal_gate_kwargs=gkw)
     store = MarketFactorValueStore(tmp_path / "store")
     result = run_local_mp_batch(tasks, store=store, run_id="run", factor_factory=build, config=cfg, duckdb_path=db)
     assert result.ok is not mixed and result.publish_result is not None, result.errors

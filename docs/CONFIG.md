@@ -21,6 +21,8 @@ The configuration is a UTF-8 JSON object. A relative `--config` path is resolved
 
 ## Optional Keys and Defaults
 
+Set `causal_gate_window_years` to a finite positive number (default `2.0`) or `"full"` for all history. The CLI option `--causal-gate-window-years 3.5` overrides the configured value. The gate can expand the window when evidence is insufficient. Cache entries are isolated by requested window and actual verification dates. Factor materialization still covers the entire requested period.
+
 | Key | Default | Validation |
 | --- | --- | --- |
 | `output_dir` | `outputs/daily/run-*/` | Non-empty string. When omitted, a dedicated directory is allocated each run. CLI `--output-dir` takes precedence |

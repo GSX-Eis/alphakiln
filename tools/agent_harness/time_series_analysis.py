@@ -61,12 +61,16 @@ class BarEvaluationStoreFailure(Exception):
 
 def _flatten_ts_config_payload(payload: Any) -> dict[str, Any]:
     """Flatten optional time_series_analysis overrides while enforcing calendar precedence."""
+    from utils.causal_gate_window import validate_window_before_override
+
     if not isinstance(payload, dict):
         raise ValueError('Bar analysis config must be a mapping object')
     out = dict(payload)
     block = out.pop('time_series_analysis', {})
     if not isinstance(block, dict):
         raise ValueError('time_series_analysis must be a mapping object')
+    if block:
+        validate_window_before_override(out)
     if 'calendar' in block:
         out.pop('calendar_by_instrument', None)
     if 'calendar_by_instrument' in block:
@@ -322,6 +326,7 @@ def _evaluate_slot(config: dict[str, Any], options: dict[str, Any], *, destinati
             gate = verify_factor_causality(
                 factor,
                 on_failure=causal_gate_policy,
+                causal_gate_window_years=config.get("causal_gate_window_years"),
                 apply_to_factor=True,
                 **({'cache_dir': gate_cache_dir} if gate_cache_dir is not None else {}),
             )
@@ -392,6 +397,10 @@ def _evaluate_slot(config: dict[str, Any], options: dict[str, Any], *, destinati
 
 
 def evaluate(config: dict[str, Any], destination: Path | None) -> dict[str, Any]:
+    from utils.causal_gate_window import parse_gate_window
+
+    if "causal_gate_window_years" in config:
+        config = {**config, "causal_gate_window_years": parse_gate_window(config["causal_gate_window_years"])}
     if 'evaluation_v2' in config:
         raise ValueError(
             'The Bar config key "evaluation_v2" has been removed. Remove it and set '
