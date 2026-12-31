@@ -1350,3 +1350,58 @@ def test_hourly_search_calendar_and_prefix(method, tmp_path):
                        dict(cfg, periods_per_year=252), frequency="1h")
         assert daily["cv_score"] != 0
         assert first["cv_score"] == pytest.approx(daily["cv_score"] * np.sqrt(8760 / 252))
+
+
+def test_skip_short_week_needs_resolved_calendar():
+    from factor_synthesis.qlib_adapter.cv_metrics import resolve_label_annualization
+    from utils.session_calendar import SessionCalendar
+    from utils.stock_pool_schedule import generate_rebalance_dates, load_pool_policy, resolve_schedule
+
+    schedule = dict(unit="week", session=5, short_period="skip", include_previous=False)
+    root = dict(label_definition={"mode": "next_rebalance_open"},
+                stock_pool=dict(use_dynamic_pools=True, schedule=schedule))
+    with pytest.raises(ValueError, match="calendar"):
+        resolve_label_annualization(root, {}, None, "1d")
+    cal = SessionCalendar("short", "2026-01-05", "2026-02-01", custom_sessions={
+        "timezone": "UTC", "weekdays": list(range(5)),
+        "segments": [{"open": "09:00", "close": "16:00"}],
+        "overrides": {"2026-01-14": None, "2026-01-28": None},
+    })
+    slot = SimpleNamespace(calendar=cal, market_db_profile=None)
+    for rule, expected in [("skip", [9, 23]), ("last_session", [9, 16, 23, 30])]:
+        schedule["short_period"] = rule
+        spec = resolve_schedule(load_pool_policy(), schedule)
+        dates = generate_rebalance_dates(cal, cal.start, cal.end, spec)
+        assert dates.day.tolist() == expected
+        rate = resolve_label_annualization(root, {}, slot, "1d")
+        assert rate["effective_periods_per_year"] == 52 * len(dates) / 4
+    schedule["short_period"] = "raise"
+    with pytest.raises(ValueError, match="fewer than 5"):
+        resolve_label_annualization(root, {}, slot, "1d")
+    schedule.update(short_period="skip", interval=2, anchor="2026-01-05")
+    assert resolve_label_annualization(root, {}, slot, "1d")["periods_per_year"] == 26
+    schedule["anchor"] = "2026-01-12"
+    with pytest.raises(ValueError, match="No eligible"):
+        resolve_label_annualization(root, {}, slot, "1d")
+
+
+def test_skip_short_month_uses_declared_coverage_and_holding_period():
+    from factor_synthesis.qlib_adapter.cv_metrics import resolve_label_annualization
+    from utils.session_calendar import SessionCalendar
+
+    schedule = dict(unit="month", session=-2, short_period="skip")
+    root = dict(label_definition={"mode": "next_rebalance_close"},
+                stock_pool=dict(use_dynamic_pools=True, schedule=schedule),
+                performance_evaluation={"top_k_strategy": {"holding_period": 2}})
+    sessions = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-02-02", "2026-04-01", "2026-04-02"])
+    cal = SessionCalendar.from_sessions(sessions, "2026-01-01", "2026-04-30")
+    result = resolve_label_annualization(root, {}, None, "1d", cal)
+    assert result == dict(periods_per_year=6, target_period=2, effective_periods_per_year=3)
+    partial = SessionCalendar.from_sessions(sessions, "2026-01-02", "2026-04-30")
+    with pytest.raises(ValueError, match="calendar"):
+        resolve_label_annualization(root, {}, None, "1d", partial)
+    schedule["months"] = [1, 3]
+    assert resolve_label_annualization(root, {}, None, "1d", cal)["periods_per_year"] == 1
+    schedule["session"] = 3
+    with pytest.raises(ValueError):
+        resolve_label_annualization(root, {}, None, "1d", cal)

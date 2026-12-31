@@ -18,9 +18,8 @@ from utils.session_calendar import calendar_annual_periods, calendar_annual_sess
 from utils.time_axis import Frequency
 
 
-RETURN_METRICS = {
-    "top_k", "topk_return", "sharpe", "topk_sharpe", "deflated_sharpe", "net_topk_dsr", "gt_score",
-}
+ANNUALIZED_METRICS = {"sharpe", "topk_sharpe", "gt_score"}
+RETURN_METRICS = ANNUALIZED_METRICS | {"top_k", "topk_return", "deflated_sharpe", "net_topk_dsr"}
 
 
 def _fixed_label(config, root=None):
@@ -67,6 +66,30 @@ def calendar_periods(slot, frequency, calendar=None):
     return calendar_annual_periods(calendar, frequency, series_unit="period")
 
 
+def _scheduled_event_fraction(calendar, schedule):
+    """Count scheduled events over complete declared periods, including full closures."""
+    from utils.stock_pool_schedule import generate_rebalance_dates
+
+    start, end = getattr(calendar, "start", None), getattr(calendar, "end", None)
+    if start is None or end is None or not callable(getattr(calendar, "validate_coverage", None)):
+        raise ValueError("A complete declared calendar is required for short-period schedules")
+    freq = "W-SUN" if schedule["unit"] == "week" else "M"
+    periods = pd.period_range(start, end, freq=freq)
+    if not len(periods) or start != periods[0].start_time or end != periods[-1].end_time.normalize():
+        raise ValueError("The declared calendar must cover complete rebalance periods")
+
+    # Compare only periods eligible under the same anchor and month filters.
+    if schedule["interval"] > 1:
+        anchor = pd.Period(schedule["anchor"], freq=freq)
+        periods = periods[(periods.asi8 - anchor.ordinal) % schedule["interval"] == 0]
+    if "months" in schedule:
+        periods = periods[periods.month.isin(schedule["months"])]
+    dates = generate_rebalance_dates(calendar, start, end, schedule, allow_missing_previous=True)
+    if dates.empty:
+        raise ValueError("No eligible rebalance dates in the declared calendar")
+    return len(dates) / len(periods)
+
+
 def resolve_label_annualization(root, config, slot, frequency, calendar=None):
     """Bind P and h to the label producer, never to observed/surviving rows."""
     periods = config.get("periods_per_year")
@@ -104,6 +127,9 @@ def resolve_label_annualization(root, config, slot, frequency, calendar=None):
                 raise ValueError("Cannot determine annualization for filtered multi-month labels")
             periods = len(schedule["months"])
         periods /= schedule["interval"]
+        if schedule["short_period"] in {"skip", "raise"}:
+            cal = getattr(slot, "calendar", None)
+            periods *= _scheduled_event_fraction(calendar if cal is None else cal, schedule)
         horizon = top.get("holding_period", 5 if kind == "intraday" else 1)
     elif cadence == "bar":
         horizon = top.get("holding_period", 5)
@@ -190,7 +216,7 @@ class CVMetricEvaluator:
         self.top_k, self.weight_mode = resolve_cv_options(config)
         self.top_pct = config.get("cv_top_pct", 0.2)
         self.target_period = config.get("target_period", 1)
-        if metric in {"sharpe", "topk_sharpe", "gt_score"} or "periods_per_year" in config:
+        if metric in ANNUALIZED_METRICS or "periods_per_year" in config:
             self.annualization_factor = np.sqrt(label_annualization(config)["effective_periods_per_year"])
         
         # Long-only truncation: discard bottom N% of predictions per date

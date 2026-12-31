@@ -41,6 +41,7 @@ import pandas as pd
 
 # Qlib Adapter (required)
 from factor_synthesis.qlib_adapter import DataConverter, QlibLGBWrapper
+from factor_synthesis.qlib_adapter.cv_metrics import ANNUALIZED_METRICS
 from factor_synthesis.qlib_adapter.qlib_lgb_model import SHARPE_OBJECTIVES, search_splits, validate_search_config
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError, label_clock
 
@@ -727,7 +728,10 @@ def run_lightgbm_synthesis(
         synthesizer, factor_df, config, market_inputs, forward_returns, method="lightgbm",
     )
     validate_search_config(config)
-    if config.get("lgb_enable_param_search") or config.get("lgb_custom_objective") in SHARPE_OBJECTIVES:
+    annualized_search = (
+        config.get("lgb_enable_param_search") and config.get("lgb_param_search_metric") in ANNUALIZED_METRICS
+    )
+    if annualized_search or config.get("lgb_custom_objective") in SHARPE_OBJECTIVES:
         config = _bind_label_annualization(synthesizer, factor_df, forward_returns, config, market_inputs)
     raw_factor_df = factor_df
     factor_df = strip_pandas_attrs(raw_factor_df)
