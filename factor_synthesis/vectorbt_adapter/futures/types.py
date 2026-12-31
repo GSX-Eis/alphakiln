@@ -217,7 +217,9 @@ class FuturesPortfolio:
         roll_events: List[Dict[str, Any]],
         liquidation_events: List[Dict[str, Any]],
         diagnostics: Dict[str, Any],
+        session_dates: Optional[pd.DatetimeIndex] = None,
     ) -> None:
+        self._session_dates = session_dates if session_dates is not None else pd.DatetimeIndex(returns.index)
         self._equity = equity
         self._returns = returns
         self._asset_values = asset_values
@@ -297,26 +299,14 @@ class FuturesPortfolio:
         return float(self._returns.mean() / std * math.sqrt(self._ann_factor(year_freq)))
 
     def max_drawdown(self) -> float:
-        acc = self._accessor()
-        if acc is not None:
-            try:
-                return float(acc.max_drawdown())
-            except Exception:
-                pass
         if self._equity.empty:
             return 0.0
-        peak = self._equity.cummax()
+        peak = self._equity.cummax().clip(lower=self._init_cash)
         dd = self._equity / peak.where(peak > 0, np.nan) - 1.0
         val = float(dd.min())
         return val if math.isfinite(val) else 0.0
 
     def calmar_ratio(self, year_freq: Any = None) -> float:
-        acc = self._accessor(year_freq)
-        if acc is not None:
-            try:
-                return float(acc.calmar_ratio())
-            except Exception:
-                pass
         mdd = abs(self.max_drawdown())
         if mdd <= 0.0:
             return float("nan")
@@ -336,19 +326,19 @@ class FuturesPortfolio:
         return float(self._returns.mean() / dd_dev * math.sqrt(self._ann_factor(year_freq)))
 
     def annual_returns(self) -> pd.Series:
-        acc = self._accessor()
-        if acc is not None:
-            try:
-                res = acc.annual()
-                if isinstance(res, pd.Series) and not res.empty:
-                    return res
-            except Exception:
-                pass
+        # Accessor annual() uses elapsed durations and cannot see overnight sessions.
         if self._returns.empty:
             return pd.Series(dtype=float)
-        years = pd.DatetimeIndex(self._returns.index).year
-        grouped = (1.0 + self._returns).groupby(years).prod() - 1.0
-        return grouped
+        years = self._session_dates.year
+        yearly = (1.0 + self._returns).groupby(years).prod() - 1.0
+        # The simulator records zero bar returns after non-positive equity.
+        # Reconcile only affected years, leaving zero opening NAV undefined.
+        nonpositive = self._equity.shift(fill_value=self._init_cash) <= 0
+        if nonpositive.any():
+            closing = self._equity.groupby(years).last()
+            opening = closing.shift(fill_value=self._init_cash)
+            yearly = yearly.mask(nonpositive.groupby(years).any(), closing / opening.where(opening != 0) - 1.0)
+        return yearly
 
 
 def _normalize_utc_timestamp(value: Any) -> pd.Timestamp:

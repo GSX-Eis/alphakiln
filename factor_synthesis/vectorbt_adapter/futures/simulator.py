@@ -1483,7 +1483,19 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
         if getattr(ctx.policy.runner, "emit_target_positions", False):  # type: ignore[union-attr]
             diagnostics["active_contract"] = dict(ctx.prefetched.active_contract)
 
+    # An account return has one owner year, independent of instrument ordering.
+    first, *others = ctx.instruments
+    session_ids = []
+    for pos, ts in enumerate(ctx.all_dates):
+        sid = ctx.prefetched.session_ids[pos, first]
+        for inst in others:
+            other = ctx.prefetched.session_ids[pos, inst]
+            if other != sid and pd.Timestamp(other).year != pd.Timestamp(sid).year:
+                raise FuturesExecutionError(f"Conflicting session years at {ts}: {sid}, {other}")
+        session_ids.append(sid)
+
     portfolio = FuturesPortfolio(
+        session_dates=pd.DatetimeIndex(session_ids),
         equity=equity_series,
         returns=returns_series,
         asset_values=asset_val_df,
