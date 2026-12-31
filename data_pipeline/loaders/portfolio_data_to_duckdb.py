@@ -22,8 +22,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -150,6 +152,28 @@ ROBUST_CSV_OPTS = (
     "null_padding=true, parallel=false, max_line_size=10000000, ignore_errors=false"
 )
 
+_SHARES_PLEDGE_KEY_COLS: tuple[str, ...] = (
+    "stock_code",
+    "pub_date",
+    "pledgor",
+    "pledgee",
+    "pledge_number",
+    "start_date",
+)
+_SHARES_PLEDGE_PAYLOAD_COLS: tuple[str, ...] = (
+    "pledge_item",
+    "pledge_nature",
+    "pledge_total_ratio",
+    "end_date",
+    "unpledged_date",
+    "unpledged_number",
+    "is_buy_back",
+)
+_INSERT_OR_REPLACE_RE = re.compile(
+    r"^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+(?P<table>[A-Za-z_][A-Za-z0-9_]*)\b",
+    re.IGNORECASE,
+)
+
 
 class LoaderError(Exception):
     """Raised when a dataset import cannot proceed."""
@@ -215,8 +239,9 @@ DATASETS: dict[str, DatasetSpec] = {
             SELECT
                 CAST(stock_code AS VARCHAR),
                 TRY_CAST(date AS DATE),
-                TRY_CAST(is_st AS BOOLEAN)
-            FROM read_csv('{source}', header=true, auto_detect=true, ignore_errors=false)
+                TRY_CAST(TRIM(CAST(is_st AS VARCHAR)) AS BOOLEAN)
+            FROM read_csv('{source}', header=true, auto_detect=true, ignore_errors=false,
+                          types={'is_st': 'VARCHAR'})
             WHERE stock_code IS NOT NULL AND TRY_CAST(date AS DATE) IS NOT NULL
         """,
         index_sql=(
@@ -845,7 +870,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(id AS BIGINT),
                 CAST(code AS VARCHAR),
                 TRY_CAST(pub_date AS DATE),
-                (SELECT MIN(date) FROM price_data_daily WHERE date > TRY_CAST(pub_date AS DATE)),
+                (SELECT MIN(session_date) FROM _audit_opinion_sessions WHERE session_date > TRY_CAST(pub_date AS DATE)),
                 TRY_CAST(end_date AS DATE),
                 TRY_CAST(report_type AS INTEGER),
                 CAST(accounting_firm AS VARCHAR),
@@ -856,7 +881,6 @@ DATASETS: dict[str, DatasetSpec] = {
             WHERE TRY_CAST(id AS BIGINT) IS NOT NULL
               AND code IS NOT NULL
               AND TRY_CAST(pub_date AS DATE) IS NOT NULL
-              AND (SELECT MIN(date) FROM price_data_daily WHERE date > TRY_CAST(pub_date AS DATE)) IS NOT NULL
         """,
         index_sql=(
             "CREATE INDEX IF NOT EXISTS idx_audit_opinion_pub_date ON audit_opinion_events(pub_date)",
@@ -1134,46 +1158,27 @@ DATASETS: dict[str, DatasetSpec] = {
             )
         """,
         insert_sql=f"""
-            INSERT INTO shares_pledge_events (
+            INSERT INTO _shares_pledge_stage (
                 "stock_code", "pub_date", "pledgor", "pledgee", "pledge_item", "pledge_nature",
                 "pledge_number", "pledge_total_ratio", "start_date", "end_date",
                 "unpledged_date", "unpledged_number", "is_buy_back"
             )
-            SELECT stock_code, pub_date, pledgor, pledgee, pledge_item, pledge_nature,
-                   pledge_number, pledge_total_ratio, start_date, end_date,
-                   unpledged_date, unpledged_number, is_buy_back
-            FROM (
-                SELECT
-                    CAST(stock_code AS VARCHAR) AS stock_code,
-                    TRY_CAST(pub_date AS DATE) AS pub_date,
-                    CAST(pledgor AS VARCHAR) AS pledgor,
-                    CAST(pledgee AS VARCHAR) AS pledgee,
-                    CAST(pledge_item AS VARCHAR) AS pledge_item,
-                    CAST(pledge_nature AS VARCHAR) AS pledge_nature,
-                    TRY_CAST(pledge_number AS DOUBLE) AS pledge_number,
-                    TRY_CAST(pledge_total_ratio AS DOUBLE) AS pledge_total_ratio,
-                    TRY_CAST(start_date AS DATE) AS start_date,
-                    TRY_CAST(end_date AS DATE) AS end_date,
-                    TRY_CAST(unpledged_date AS DATE) AS unpledged_date,
-                    TRY_CAST(unpledged_number AS DOUBLE) AS unpledged_number,
-                    CAST(is_buy_back AS VARCHAR) AS is_buy_back,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY stock_code, pub_date, pledgor, pledgee, pledge_number, start_date
-                    ) AS natural_key_rank
-                FROM read_csv('{{source}}', {ROBUST_CSV_OPTS})
-                WHERE TRY_CAST(pub_date AS DATE) IS NOT NULL AND stock_code IS NOT NULL
-            ) AS incoming
-            WHERE incoming.natural_key_rank = 1
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM shares_pledge_events AS existing
-                  WHERE existing.stock_code IS NOT DISTINCT FROM incoming.stock_code
-                    AND existing.pub_date IS NOT DISTINCT FROM incoming.pub_date
-                    AND existing.pledgor IS NOT DISTINCT FROM incoming.pledgor
-                    AND existing.pledgee IS NOT DISTINCT FROM incoming.pledgee
-                    AND existing.pledge_number IS NOT DISTINCT FROM incoming.pledge_number
-                    AND existing.start_date IS NOT DISTINCT FROM incoming.start_date
-              )
+            SELECT
+                CAST(stock_code AS VARCHAR) AS stock_code,
+                TRY_CAST(pub_date AS DATE) AS pub_date,
+                CAST(pledgor AS VARCHAR) AS pledgor,
+                CAST(pledgee AS VARCHAR) AS pledgee,
+                CAST(pledge_item AS VARCHAR) AS pledge_item,
+                CAST(pledge_nature AS VARCHAR) AS pledge_nature,
+                TRY_CAST(pledge_number AS DOUBLE) AS pledge_number,
+                TRY_CAST(pledge_total_ratio AS DOUBLE) AS pledge_total_ratio,
+                TRY_CAST(start_date AS DATE) AS start_date,
+                TRY_CAST(end_date AS DATE) AS end_date,
+                TRY_CAST(unpledged_date AS DATE) AS unpledged_date,
+                TRY_CAST(unpledged_number AS DOUBLE) AS unpledged_number,
+                CAST(is_buy_back AS VARCHAR) AS is_buy_back
+            FROM read_csv('{{source}}', {ROBUST_CSV_OPTS})
+            WHERE TRY_CAST(pub_date AS DATE) IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
             "CREATE INDEX IF NOT EXISTS idx_shares_pledge_pub_date ON shares_pledge_events(pub_date)",
@@ -1329,6 +1334,221 @@ DEFAULT_SOURCES: dict[str, Path] = {
 _INITIAL_DEFAULT_SOURCES = dict(DEFAULT_SOURCES)
 
 
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _main_table_columns(conn: duckdb.DuckDBPyConnection, table_name: str) -> set[str]:
+    rows = conn.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?",
+        [table_name],
+    ).fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def _prepare_audit_opinion_sessions(
+    conn: duckdb.DuckDBPyConnection,
+) -> tuple[str, object]:
+    """Materialize distinct open session dates for audit_opinion_events activation resolution."""
+    candidates: tuple[tuple[str, tuple[str, ...], bool], ...] = (
+        ("ref_trading_calendar", ("trade_date", "date"), True),
+        ("trading_calendar", ("date", "trade_date"), True),
+        ("price_data_daily", ("date",), False),
+    )
+    empty_fallback: str | None = None
+    for table_name, date_candidates, check_open in candidates:
+        cols = _main_table_columns(conn, table_name)
+        date_col = next((col for col in date_candidates if col in cols), None)
+        if date_col is None:
+            continue
+        qualified = f"main.{_quote_ident(table_name)}"
+        if conn.execute(f"SELECT COUNT(*) FROM {qualified}").fetchone()[0] == 0:
+            if empty_fallback is None:
+                empty_fallback = f"main.{table_name}"
+            continue
+        open_pred = (
+            ' AND TRY_CAST("is_open" AS BOOLEAN) IS TRUE'
+            if check_open and "is_open" in cols
+            else ""
+        )
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions AS "
+            f"SELECT DISTINCT TRY_CAST({_quote_ident(date_col)} AS DATE) AS session_date "
+            f"FROM {qualified} "
+            f"WHERE TRY_CAST({_quote_ident(date_col)} AS DATE) IS NOT NULL{open_pred}"
+        )
+        max_session = conn.execute(
+            "SELECT MAX(session_date) FROM _audit_opinion_sessions"
+        ).fetchone()[0]
+        return f"main.{table_name}", max_session
+
+    conn.execute("CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions (session_date DATE)")
+    return empty_fallback or "none", None
+
+
+def _validate_historical_st_source(
+    conn: duckdb.DuckDBPyConnection,
+    escaped_source: str,
+) -> None:
+    """Reject non-empty is_st values that fail BOOLEAN parsing instead of writing NULL."""
+    bad_rows = conn.execute(
+        f"SELECT COUNT(*) FROM read_csv('{escaped_source}', header=true, "
+        "auto_detect=true, ignore_errors=false, types={'is_st': 'VARCHAR'}) "
+        "WHERE stock_code IS NOT NULL "
+        "AND TRY_CAST(date AS DATE) IS NOT NULL "
+        "AND NULLIF(TRIM(CAST(is_st AS VARCHAR)), '') IS NOT NULL "
+        "AND TRY_CAST(TRIM(CAST(is_st AS VARCHAR)) AS BOOLEAN) IS NULL"
+    ).fetchone()[0]
+    if bad_rows:
+        raise ValueError(
+            f"historical_st: {bad_rows} row(s) have invalid non-empty is_st value(s)"
+        )
+
+
+def _check_stage_key_conflicts(
+    conn: duckdb.DuckDBPyConnection,
+    stage_table: str,
+    key_cols: Sequence[str],
+    payload_cols: Sequence[str],
+    *,
+    dataset_name: str,
+) -> None:
+    if not key_cols or not payload_cols:
+        return
+    key_expr = ", ".join(_quote_ident(col) for col in key_cols)
+    payload_expr = ", ".join(
+        f"{_quote_ident(col)} := {_quote_ident(col)}" for col in payload_cols
+    )
+    conflicts = conn.execute(
+        f"SELECT COUNT(*) FROM ("
+        f"SELECT {key_expr} FROM {_quote_ident(stage_table)} "
+        f"GROUP BY {key_expr} "
+        f"HAVING count(DISTINCT struct_pack({payload_expr})) > 1"
+        f")"
+    ).fetchone()[0]
+    if conflicts:
+        raise ValueError(
+            f"{dataset_name}: conflicting payloads for {conflicts} duplicate key(s) in batch"
+        )
+
+
+def _import_shares_pledge(
+    conn: duckdb.DuckDBPyConnection,
+    spec: DatasetSpec,
+    rendered_sql: str,
+    *,
+    replace: bool,
+) -> None:
+    quoted_table = _quote_ident(spec.table)
+    conn.execute(
+        f"CREATE OR REPLACE TEMP TABLE _shares_pledge_stage AS "
+        f"SELECT * FROM {quoted_table} WHERE 1 = 0"
+    )
+    conn.execute(rendered_sql)
+    if os.environ.get("QUANT_INPUT_BATCH_STAGING") == "1":
+        from utils.input_store import seed_input_rows
+
+        parents = json.loads(os.environ.get("QUANT_INPUT_PARENT_BINDINGS", "{}"))
+        seed_input_rows(
+            conn,
+            spec.table,
+            "_shares_pledge_stage",
+            list(_SHARES_PLEDGE_KEY_COLS),
+            bindings=parents,
+        )
+    if replace:
+        print(f"[INFO] clearing existing rows in {spec.table}")
+        conn.execute(f"DELETE FROM {quoted_table}")
+
+    _check_stage_key_conflicts(
+        conn,
+        "_shares_pledge_stage",
+        _SHARES_PLEDGE_KEY_COLS,
+        _SHARES_PLEDGE_PAYLOAD_COLS,
+        dataset_name=spec.name,
+    )
+    key_join = " AND ".join(
+        f"existing.{_quote_ident(col)} IS NOT DISTINCT FROM incoming.{_quote_ident(col)}"
+        for col in _SHARES_PLEDGE_KEY_COLS
+    )
+    if not replace:
+        payload_diff = " OR ".join(
+            f"existing.{_quote_ident(col)} IS DISTINCT FROM incoming.{_quote_ident(col)}"
+            for col in _SHARES_PLEDGE_PAYLOAD_COLS
+        )
+        key_select = ", ".join(
+            f"incoming.{_quote_ident(col)}" for col in _SHARES_PLEDGE_KEY_COLS
+        )
+        cross_conflicts = conn.execute(
+            f"SELECT COUNT(*) FROM ("
+            f"SELECT DISTINCT {key_select} "
+            f"FROM _shares_pledge_stage AS incoming "
+            f"JOIN {quoted_table} AS existing ON {key_join} "
+            f"WHERE {payload_diff}"
+            f")"
+        ).fetchone()[0]
+        if cross_conflicts:
+            raise ValueError(
+                f"{spec.name}: conflicting payloads for {cross_conflicts} existing natural key(s)"
+            )
+    conn.execute(
+        f"INSERT INTO {quoted_table} "
+        f"SELECT DISTINCT incoming.* FROM _shares_pledge_stage AS incoming "
+        f"WHERE NOT EXISTS ("
+        f"SELECT 1 FROM {quoted_table} AS existing WHERE {key_join}"
+        f")"
+    )
+    conn.execute("DROP TABLE IF EXISTS _shares_pledge_stage")
+
+
+def _import_pk_staged(
+    conn: duckdb.DuckDBPyConnection,
+    spec: DatasetSpec,
+    rendered_sql: str,
+    pk_cols: Sequence[str],
+    non_pk_cols: Sequence[str],
+    *,
+    calendar_source: str | None = None,
+    max_session_date: object = None,
+) -> None:
+    quoted_table = _quote_ident(spec.table)
+    conn.execute(
+        f"CREATE OR REPLACE TEMP TABLE _import_stage AS "
+        f"SELECT * FROM {quoted_table} WHERE 1 = 0"
+    )
+    staged_sql, replaced = _INSERT_OR_REPLACE_RE.subn(
+        "INSERT INTO _import_stage", rendered_sql, count=1
+    )
+    if replaced != 1:
+        raise LoaderError(f"{spec.name}: unexpected insert SQL shape for PK staging")
+    conn.execute(staged_sql)
+
+    if spec.name == "audit_opinion_events":
+        unresolved_count, max_unresolved_pub = conn.execute(
+            "SELECT COUNT(*), MAX(pub_date) FROM _import_stage WHERE activation_date IS NULL"
+        ).fetchone()
+        if unresolved_count:
+            raise ValueError(
+                f"audit_opinion_events: {unresolved_count} row(s) have unresolved activation_date "
+                f"(max(pub_date)={max_unresolved_pub}, calendar_source={calendar_source}, "
+                f"max_available_session={max_session_date}); backfill trading calendar or "
+                "price_data_daily and replay"
+            )
+
+    _check_stage_key_conflicts(
+        conn,
+        "_import_stage",
+        pk_cols,
+        non_pk_cols,
+        dataset_name=spec.name,
+    )
+    conn.execute(
+        f"INSERT OR REPLACE INTO {quoted_table} SELECT DISTINCT * FROM _import_stage"
+    )
+    conn.execute("DROP TABLE IF EXISTS _import_stage")
+
+
 @atomic_import
 def import_dataset(
     conn: duckdb.DuckDBPyConnection,
@@ -1341,30 +1561,47 @@ def import_dataset(
         raise LoaderError(f"no files matching '{spec.csv_glob}' in {source_dir}")
 
     source_pattern = str(source_dir / spec.csv_glob)
+    escaped_source = source_pattern.replace("'", "''")
     print(f"\n[INFO] === {spec.name} -> {spec.table} ===")
     print(f"[INFO] source: {source_pattern} ({len(matches)} files)")
 
     start = time.time()
     conn.execute(spec.create_sql)
-    if spec.name == 'shares_pledge' and os.environ.get('QUANT_INPUT_BATCH_STAGING') == '1':
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-        from utils.input_store import seed_input_rows
-
-        parents = json.loads(os.environ.get('QUANT_INPUT_PARENT_BINDINGS', '{}'))
-        conn.execute(f'''CREATE OR REPLACE TEMP TABLE pledge_keys AS SELECT
-            CAST(stock_code AS VARCHAR) AS stock_code, TRY_CAST(pub_date AS DATE) AS pub_date,
-            CAST(pledgor AS VARCHAR) AS pledgor, CAST(pledgee AS VARCHAR) AS pledgee,
-            TRY_CAST(pledge_number AS DOUBLE) AS pledge_number, TRY_CAST(start_date AS DATE) AS start_date
-            FROM read_csv(?, {ROBUST_CSV_OPTS})''', [source_pattern])
-        seed_input_rows(conn, spec.table, 'pledge_keys',
-                        ['stock_code','pub_date','pledgor','pledgee','pledge_number','start_date'], bindings=parents)
     for stmt in spec.migration_sql:
         conn.execute(stmt)
-    if replace:
-        print(f"[INFO] clearing existing rows in {spec.table}")
-        conn.execute(f"DELETE FROM {spec.table}")
 
-    conn.execute(spec.insert_sql.replace("{source}", source_pattern.replace("'", "''")))
+    rendered_sql = spec.insert_sql.replace("{source}", escaped_source)
+    if spec.name == "shares_pledge":
+        _import_shares_pledge(conn, spec, rendered_sql, replace=replace)
+    else:
+        if spec.name == "historical_st":
+            _validate_historical_st_source(conn, escaped_source)
+        calendar_source: str | None = None
+        max_session_date: object = None
+        if spec.name == "audit_opinion_events":
+            calendar_source, max_session_date = _prepare_audit_opinion_sessions(conn)
+        if replace:
+            print(f"[INFO] clearing existing rows in {spec.table}")
+            conn.execute(f"DELETE FROM {_quote_ident(spec.table)}")
+
+        table_info = conn.execute(f"PRAGMA table_info({_quote_ident(spec.table)})").fetchall()
+        pk_cols = [str(row[1]) for row in table_info if row[5]]
+        non_pk_cols = [str(row[1]) for row in table_info if not row[5]]
+        if pk_cols or spec.name == "audit_opinion_events":
+            _import_pk_staged(
+                conn,
+                spec,
+                rendered_sql,
+                pk_cols,
+                non_pk_cols,
+                calendar_source=calendar_source,
+                max_session_date=max_session_date,
+            )
+            if spec.name == "audit_opinion_events":
+                conn.execute("DROP TABLE IF EXISTS _audit_opinion_sessions")
+        else:
+            conn.execute(rendered_sql)
+
     for stmt in spec.index_sql:
         conn.execute(stmt)
 
