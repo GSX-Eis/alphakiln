@@ -29,14 +29,6 @@ from utils.time_axis import Frequency
 
 from ..portfolio_plugins import get_position_plugin, get_strategy_plugin
 
-try:
-    import vectorbt as vbt
-
-    VECTORBT_AVAILABLE = True
-except ImportError:
-    VECTORBT_AVAILABLE = False
-    vbt = None
-
 from .utils import (
     build_trading_calendar,
     compute_rebalance_dates,
@@ -430,9 +422,6 @@ class VectorBTBacktestRunner:
                 f"[VectorBT] Alignment data collection enabled -> {self.alignment_output_dir}/{self.experiment_name}"
             )
 
-        if not VECTORBT_AVAILABLE:
-            self.logger.warning("VectorBT not installed. Backtest will not run.")
-
     def run_backtest(
         self,
         factor_df: pd.DataFrame,
@@ -474,9 +463,13 @@ class VectorBTBacktestRunner:
         if unified_plan and rebalance_dates is None:
             raise ValueError("Unified rebalance plan requires explicit rebalance_dates from rolling synthesis")
         no_planned_rebalances = unified_plan and rebalance_dates is not None and len(rebalance_dates) == 0
-        if not VECTORBT_AVAILABLE:
-            self.logger.error("VectorBT not available. Cannot run backtest.")
-            return {"error": "VectorBT not installed"}
+        # Keep the runner importable without the extra and preserve backend import failures.
+        try:
+            import vectorbt  # noqa: F401
+        except ModuleNotFoundError as exc:
+            if exc.name == "vectorbt":
+                exc.add_note("Install VectorBT with python3 -m pip install 'alphakiln[backtest]'.")
+            raise
 
         # Validate inputs
         if factor_df.empty or price_df.empty:

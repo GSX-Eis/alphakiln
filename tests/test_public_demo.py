@@ -1300,6 +1300,69 @@ def test_mining_demo_compiles_causal_factor_with_prefix_invariance(
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
+@pytest.mark.parametrize("extra,python_version,upper", [
+    ("core", "3.12", "3"),
+    ("backtest", "3.12", "2.6"),
+    ("synthesis", "3.12", "2.6"),
+    ("acceleration", "3.12", "2.6"),
+    ("qlib", "3.12", "2"),
+    ("qlib", "3.13", "3"),
+    ("all", "3.12", "2"),
+    ("all", "3.13", "2.6"),
+])
+def test_numpy_extra_bounds(extra, python_version, upper):
+    import tomllib
+    from packaging.requirements import Requirement
+    from packaging.specifiers import SpecifierSet
+
+    path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    project = tomllib.loads(path.read_text(encoding="utf-8"))["project"]
+    groups = project["optional-dependencies"]
+    requirements = list(project["dependencies"])
+    if extra == "all":
+        (bundle,) = map(Requirement, groups["all"])
+        assert bundle.name == project["name"]
+        assert {"backtest", "synthesis", "acceleration", "qlib"} <= bundle.extras
+        for name in bundle.extras:
+            requirements.extend(groups[name])
+    elif extra != "core":
+        requirements.extend(groups[extra])
+
+    bounds = SpecifierSet()
+    for req in map(Requirement, requirements):
+        if req.name == "numpy" and (not req.marker or req.marker.evaluate({"python_version": python_version})):
+            bounds &= req.specifier
+    expected = SpecifierSet(f">=1.26.4,<{upper}")
+    for version in ("1.26.3", "1.26.4", "2.0", "2.5.5", "2.6.0", "2.9", "3.0"):
+        assert (version in bounds) == (version in expected), (version, bounds)
+
+
+@pytest.mark.parametrize("error", [
+    ModuleNotFoundError("No module named 'vectorbt'", name="vectorbt"),
+    ModuleNotFoundError("No module named 'numba'", name="numba"),
+    ImportError("Numba needs NumPy 2.5 or less. Got NumPy 2.6."),
+    ImportError("binary ABI mismatch", name="vectorbt._extension"),
+], ids=["missing", "missing-numba", "numpy-version", "binary"])
+def test_backtest_preserves_import_error(monkeypatch, error):
+    import builtins
+    from contextlib import closing
+    from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+
+    original_import = builtins.__import__
+
+    def fail_vectorbt(name, *args, **kwargs):
+        if name == "vectorbt":
+            raise error
+        return original_import(name, *args, **kwargs)
+
+    with closing(VectorBTBacktestRunner({})) as runner:
+        monkeypatch.setattr(builtins, "__import__", fail_vectorbt)
+        with pytest.raises(ImportError) as caught:
+            runner.run_backtest(pd.DataFrame(), pd.DataFrame())
+    assert caught.value is error
+    assert any("[backtest]" in note for note in getattr(error, "__notes__", [])) == (error.name == "vectorbt")
+
+
 def test_backtest_demo_missing_dependency_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
