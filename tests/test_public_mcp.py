@@ -63,15 +63,23 @@ SCHEMAS = {
 }
 
 
+@pytest.fixture(scope="module")
+def gate_worker(tmp_path_factory):
+    out = tmp_path_factory.mktemp("gate_worker")
+    default = mcp_server.verify_factor_causality(dry_run=True, output_root=str(out))
+    assert default["ok"] and "causal_gate_window_years" not in default["metrics"]
+    return mcp_server.verify_factor_causality
+
+
 @pytest.mark.parametrize("raw,expected", [("3", 3.0), (3.5, 3.5), ("full", "full")])
-def test_mcp_gate_window_dry_run(tmp_path, raw, expected):
+def test_mcp_gate_window_dry_run(tmp_path, gate_worker, raw, expected):
     cfg = tmp_path / "gate.json"
     key = "causal_gate_window_years"
     cfg.write_text(json.dumps({"time_series_analysis": {key: raw}}))
     options = dict(config_path=str(cfg), dry_run=True, output_root=str(tmp_path / "out"))
-    planned = mcp_server.verify_factor_causality(**options)
+    planned = gate_worker(**options)
     assert planned["ok"] and planned["metrics"][key] == expected
-    override = mcp_server.verify_factor_causality(**options, causal_gate_window_years=0.5)
+    override = gate_worker(**options, causal_gate_window_years=0.5)
     assert override["ok"] and override["metrics"][key] == 0.5
 
 
