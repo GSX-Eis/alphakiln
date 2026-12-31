@@ -1347,44 +1347,101 @@ def _main_table_columns(conn: duckdb.DuckDBPyConnection, table_name: str) -> set
     return {str(row[0]) for row in rows}
 
 
+def _configured_legacy_calendar_id() -> str:
+    from utils.session_calendar import DEFAULT_CONFIG, _load_mapping_file
+
+    return str(_load_mapping_file(DEFAULT_CONFIG)["calendar_id"])
+
+
 def _prepare_audit_opinion_sessions(
     conn: duckdb.DuckDBPyConnection,
-) -> tuple[str, object]:
-    """Materialize distinct open session dates for audit_opinion_events activation resolution."""
-    candidates: tuple[tuple[str, tuple[str, ...], bool], ...] = (
-        ("ref_trading_calendar", ("trade_date", "date"), True),
-        ("trading_calendar", ("date", "trade_date"), True),
-        ("price_data_daily", ("date",), False),
+) -> tuple[str, object, bool]:
+    """Materialize CN-equity open sessions and coverage days for audit_opinion_events."""
+    declarative_candidates: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+        ("ref_trading_calendar", ("trade_date", "date"), ("XSHG",)),
+        (
+            "trading_calendar",
+            ("date", "trade_date"),
+            tuple(dict.fromkeys((_configured_legacy_calendar_id(), "XSHG"))),
+        ),
     )
     empty_fallback: str | None = None
-    for table_name, date_candidates, check_open in candidates:
+    for table_name, date_candidates, allowed_cal_ids in declarative_candidates:
         cols = _main_table_columns(conn, table_name)
         date_col = next((col for col in date_candidates if col in cols), None)
-        if date_col is None:
+        if date_col is None or "is_open" not in cols:
             continue
         qualified = f"main.{_quote_ident(table_name)}"
-        if conn.execute(f"SELECT COUNT(*) FROM {qualified}").fetchone()[0] == 0:
+        cal_pred = ""
+        cal_params: list[object] = []
+        if "calendar_id" in cols:
+            selected_cal_id = next(
+                (
+                    cid
+                    for cid in allowed_cal_ids
+                    if conn.execute(
+                        f'SELECT COUNT(*) FROM {qualified} WHERE "calendar_id" = ?',
+                        [cid],
+                    ).fetchone()[0]
+                    > 0
+                ),
+                None,
+            )
+            if selected_cal_id is None:
+                if empty_fallback is None:
+                    empty_fallback = f"main.{table_name}"
+                continue
+            cal_pred = ' AND "calendar_id" = ?'
+            cal_params = [selected_cal_id]
+        elif conn.execute(f"SELECT COUNT(*) FROM {qualified}").fetchone()[0] == 0:
             if empty_fallback is None:
                 empty_fallback = f"main.{table_name}"
             continue
-        open_pred = (
-            ' AND TRY_CAST("is_open" AS BOOLEAN) IS TRUE'
-            if check_open and "is_open" in cols
-            else ""
+
+        quoted_date = _quote_ident(date_col)
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE _audit_opinion_calendar_days AS "
+            f"SELECT DISTINCT TRY_CAST({quoted_date} AS DATE) AS cal_date "
+            f"FROM {qualified} "
+            f"WHERE TRY_CAST({quoted_date} AS DATE) IS NOT NULL "
+            f'AND TRY_CAST("is_open" AS BOOLEAN) IS NOT NULL{cal_pred}',
+            cal_params,
         )
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions AS "
-            f"SELECT DISTINCT TRY_CAST({_quote_ident(date_col)} AS DATE) AS session_date "
+            f"SELECT DISTINCT TRY_CAST({quoted_date} AS DATE) AS session_date "
             f"FROM {qualified} "
-            f"WHERE TRY_CAST({_quote_ident(date_col)} AS DATE) IS NOT NULL{open_pred}"
+            f"WHERE TRY_CAST({quoted_date} AS DATE) IS NOT NULL "
+            f'AND TRY_CAST("is_open" AS BOOLEAN) IS TRUE{cal_pred}',
+            cal_params,
         )
         max_session = conn.execute(
             "SELECT MAX(session_date) FROM _audit_opinion_sessions"
         ).fetchone()[0]
-        return f"main.{table_name}", max_session
+        return f"main.{table_name}", max_session, True
 
+    price_cols = _main_table_columns(conn, "price_data_daily")
+    if "date" in price_cols:
+        if conn.execute('SELECT COUNT(*) FROM main."price_data_daily"').fetchone()[0] > 0:
+            conn.execute(
+                "CREATE OR REPLACE TEMP TABLE _audit_opinion_calendar_days (cal_date DATE)"
+            )
+            conn.execute(
+                'CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions AS '
+                'SELECT DISTINCT TRY_CAST("date" AS DATE) AS session_date '
+                'FROM main."price_data_daily" '
+                'WHERE TRY_CAST("date" AS DATE) IS NOT NULL'
+            )
+            max_session = conn.execute(
+                "SELECT MAX(session_date) FROM _audit_opinion_sessions"
+            ).fetchone()[0]
+            return "main.price_data_daily", max_session, False
+        if empty_fallback is None:
+            empty_fallback = "main.price_data_daily"
+
+    conn.execute("CREATE OR REPLACE TEMP TABLE _audit_opinion_calendar_days (cal_date DATE)")
     conn.execute("CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions (session_date DATE)")
-    return empty_fallback or "none", None
+    return empty_fallback or "none", None, False
 
 
 def _validate_historical_st_source(
@@ -1511,6 +1568,7 @@ def _import_pk_staged(
     *,
     calendar_source: str | None = None,
     max_session_date: object = None,
+    enforce_calendar_coverage: bool = False,
 ) -> None:
     quoted_table = _quote_ident(spec.table)
     conn.execute(
@@ -1525,9 +1583,20 @@ def _import_pk_staged(
     conn.execute(staged_sql)
 
     if spec.name == "audit_opinion_events":
-        unresolved_count, max_unresolved_pub = conn.execute(
-            "SELECT COUNT(*), MAX(pub_date) FROM _import_stage WHERE activation_date IS NULL"
-        ).fetchone()
+        if enforce_calendar_coverage:
+            unresolved_count, max_unresolved_pub = conn.execute(
+                "SELECT COUNT(*), MAX(pub_date) FROM _import_stage "
+                "WHERE activation_date IS NULL "
+                "OR ("
+                "SELECT COUNT(*) FROM _audit_opinion_calendar_days AS cal "
+                "WHERE cal.cal_date > _import_stage.pub_date "
+                "AND cal.cal_date <= _import_stage.activation_date"
+                ") <> date_diff('day', _import_stage.pub_date, _import_stage.activation_date)"
+            ).fetchone()
+        else:
+            unresolved_count, max_unresolved_pub = conn.execute(
+                "SELECT COUNT(*), MAX(pub_date) FROM _import_stage WHERE activation_date IS NULL"
+            ).fetchone()
         if unresolved_count:
             raise ValueError(
                 f"audit_opinion_events: {unresolved_count} row(s) have unresolved activation_date "
@@ -1578,8 +1647,13 @@ def import_dataset(
             _validate_historical_st_source(conn, escaped_source)
         calendar_source: str | None = None
         max_session_date: object = None
+        enforce_calendar_coverage = False
         if spec.name == "audit_opinion_events":
-            calendar_source, max_session_date = _prepare_audit_opinion_sessions(conn)
+            (
+                calendar_source,
+                max_session_date,
+                enforce_calendar_coverage,
+            ) = _prepare_audit_opinion_sessions(conn)
         if replace:
             print(f"[INFO] clearing existing rows in {spec.table}")
             conn.execute(f"DELETE FROM {_quote_ident(spec.table)}")
@@ -1596,9 +1670,11 @@ def import_dataset(
                 non_pk_cols,
                 calendar_source=calendar_source,
                 max_session_date=max_session_date,
+                enforce_calendar_coverage=enforce_calendar_coverage,
             )
             if spec.name == "audit_opinion_events":
                 conn.execute("DROP TABLE IF EXISTS _audit_opinion_sessions")
+                conn.execute("DROP TABLE IF EXISTS _audit_opinion_calendar_days")
         else:
             conn.execute(rendered_sql)
 

@@ -238,18 +238,25 @@ def test_audit_opinion_tail_fail_closed_backfill_and_prefix_invariance_nere3771(
             (3, dt.date(2024, 1, 5), dt.date(2024, 1, 8)),
         ]
 
-    # Secondary calendar priority: main.trading_calendar (date, is_open) beats shorter price_data_daily.
+    # Secondary calendar priority: main.trading_calendar (configured A-share calendar_id, dense dates)
+    # beats shorter price_data_daily and ignores non-CN calendar_ids.
+    from utils.session_calendar import VERIFIED_XSHG
+
     with duckdb.connect(str(tmp_path / "audit_cal.duckdb")) as conn:
         _seed_price_dates(conn, ["2024-01-02", "2024-01-03", "2024-01-04"])
         conn.execute("CREATE TABLE main.trading_calendar (calendar_id VARCHAR, date DATE, is_open BOOLEAN)")
         conn.executemany(
-            "INSERT INTO main.trading_calendar VALUES ('XSHG', CAST(? AS DATE), ?)",
+            "INSERT INTO main.trading_calendar VALUES (?, CAST(? AS DATE), ?)",
             [
-                ("2024-01-02", True),
-                ("2024-01-03", True),
-                ("2024-01-04", True),
-                ("2024-01-05", False),
-                ("2024-01-08", True),
+                (VERIFIED_XSHG, "2024-01-02", True),
+                (VERIFIED_XSHG, "2024-01-03", True),
+                (VERIFIED_XSHG, "2024-01-04", True),
+                (VERIFIED_XSHG, "2024-01-05", False),
+                (VERIFIED_XSHG, "2024-01-06", False),
+                (VERIFIED_XSHG, "2024-01-07", False),
+                (VERIFIED_XSHG, "2024-01-08", True),
+                ("24/7", "2024-01-05", True),
+                ("24/7", "2024-01-06", True),
             ],
         )
         import_dataset(conn, DATASETS["audit_opinion_events"], src_all, replace=False)
@@ -260,6 +267,82 @@ def test_audit_opinion_tail_fail_closed_backfill_and_prefix_invariance_nere3771(
             (2, dt.date(2024, 1, 8)),
             (3, dt.date(2024, 1, 8)),
         ]
+
+
+@pytest.mark.parametrize(
+    "calendar_mode",
+    ["ref_with_other_market", "ref_missing_is_open", "legacy_missing_is_open"],
+    ids=["ref_with_other_market", "ref_missing_is_open", "legacy_missing_is_open"],
+)
+def test_audit_opinion_uses_cn_equity_open_sessions_nere3771(
+    tmp_path: Path, calendar_mode: str
+) -> None:
+    """R1 P1-1 (I2): Audit opinion activation filters by CN equity calendar_id and requires is_open."""
+    src = _write_csv(
+        tmp_path,
+        "audit_opinion_events_2024.csv",
+        _AUDIT_HEADER + "1,000001.XSHE,2024-01-05,2023-12-31,0,Firm,Acc,1,unqualified\n",
+    )
+    with duckdb.connect() as conn:
+        _seed_price_dates(conn, ["2024-01-08"])
+        if calendar_mode == "ref_with_other_market":
+            conn.execute(
+                "CREATE TABLE ref_trading_calendar (calendar_id VARCHAR, "
+                "trade_date DATE, is_open BOOLEAN, PRIMARY KEY (calendar_id, trade_date))"
+            )
+            conn.execute(
+                "INSERT INTO ref_trading_calendar VALUES "
+                "('XSHG','2024-01-05',true), ('XSHG','2024-01-06',false), "
+                "('XSHG','2024-01-07',false), ('XSHG','2024-01-08',true), "
+                "('24/7','2024-01-06',true)"
+            )
+        elif calendar_mode == "ref_missing_is_open":
+            conn.execute("CREATE TABLE ref_trading_calendar (trade_date DATE)")
+            conn.execute("INSERT INTO ref_trading_calendar VALUES ('2024-01-06'), ('2024-01-08')")
+        else:
+            conn.execute("CREATE TABLE trading_calendar (date DATE)")
+            conn.execute("INSERT INTO trading_calendar VALUES ('2024-01-06'), ('2024-01-08')")
+
+        import_dataset(conn, DATASETS["audit_opinion_events"], src, replace=False)
+        assert conn.execute("SELECT activation_date FROM audit_opinion_events").fetchall() == [
+            (dt.date(2024, 1, 8),)
+        ]
+
+
+@pytest.mark.parametrize(
+    "calendar_rows",
+    [
+        [("XSHG", "2024-01-10", True)],
+        [("XSHG", "2024-01-05", True), ("XSHG", "2024-01-08", True)],
+    ],
+    ids=["late_calendar_start", "missing_intermediate_closed_days"],
+)
+def test_audit_opinion_replay_preserves_prefix_with_incomplete_calendar_nere3771(
+    tmp_path: Path, calendar_rows: list[tuple[str, str, bool]]
+) -> None:
+    """R1 P1-2 (I1/I2): Incomplete/late calendar fails closed on replay and preserves historical prefix."""
+    src = _write_csv(
+        tmp_path,
+        "audit_opinion_events_2024.csv",
+        _AUDIT_HEADER + "1,000001.XSHE,2024-01-05,2023-12-31,0,Firm,Acc,1,unqualified\n",
+    )
+    spec = DATASETS["audit_opinion_events"]
+    with duckdb.connect() as conn:
+        _seed_price_dates(conn, ["2024-01-08", "2024-01-10"])
+        import_dataset(conn, spec, src, replace=False)
+        conn.execute(
+            "CREATE TABLE ref_trading_calendar (calendar_id VARCHAR, trade_date DATE, is_open BOOLEAN)"
+        )
+        conn.executemany(
+            "INSERT INTO ref_trading_calendar VALUES (?, CAST(? AS DATE), ?)",
+            calendar_rows,
+        )
+        with pytest.raises(ValueError, match="unresolved activation_date"):
+            import_dataset(conn, spec, src, replace=False)
+        assert conn.execute(
+            "SELECT source_record_id, activation_date FROM audit_opinion_events "
+            "WHERE activation_date <= DATE '2024-01-08'"
+        ).fetchall() == [(1, dt.date(2024, 1, 8))]
 
 
 @pytest.mark.parametrize(
