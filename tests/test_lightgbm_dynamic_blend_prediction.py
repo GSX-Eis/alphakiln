@@ -536,3 +536,78 @@ def test_pit_lightgbm_postprocess_before_execution_pool(tmp_path, _isolated_qlib
     actual, _ = run_lightgbm_synthesis(synth, panel, labels, start, end, config, output_dir=str(tmp_path))
     assert (trade, stocks[-1]) in expected.index
     pd.testing.assert_series_equal(actual, expected.drop((trade, stocks[-1])), atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("objective", ["lambdarank", "regression_l1"])
+def test_rank_search_uses_unclipped_returns(tmp_path, monkeypatch, _isolated_qlib_tracking, objective):
+    import yaml
+
+    synth, panel, labels, dates, stocks, start, end = _make_lgb_panel_and_labels(n_stocks=5)
+    panel["f_alpha"] = np.tile([5., 4., 3., 2., 1.], len(dates))
+    labels[:] = np.tile([.04, .01, 0., -.01, -.03], len(dates) - 1)
+    labels.loc[dates[22]:] -= .06
+    labels.iloc[0] = .46  # Clipped for training only.
+    preset = Path(__file__).resolve().parents[1] / "config/synthesis/presets/lightgbm.yaml"
+    method = yaml.safe_load(preset.read_text(encoding="utf-8"))["synthesis_methods"]["default"]
+    cfg = {
+        "objective": objective, "label_type": "rank_pct", "target_cs_rank": True,
+        "target_winsorize": True, "target_period": 1, "_training_factor_names": ["f_alpha"],
+        "preprocess": {"ALL": "rank_zscore"},
+        "lgb_enable_param_search": True, "lgb_param_search_metric": method["lgb_param_search_metric"],
+        "lgb_param_search_top_k": 1, "lgb_search_n_candidates": 1,
+        "lgb_n_estimators": 6, "lgb_min_child_samples": 2, "lgb_n_jobs": 1,
+    }
+    targets = []
+    prepare = lightgbm_method._prepare_lgb_data
+
+    def record_targets(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        targets.append(result[1].copy())
+        return result
+
+    monkeypatch.setattr(lightgbm_method, "_prepare_lgb_data", record_targets)
+    for scale in (1, 10):
+        if scale == 10:
+            cfg["lgb_max_overfitting_gap"] = method["lgb_max_overfitting_gap"]
+        scores, info = run_lightgbm_synthesis(
+            synth, panel, labels * scale, start, end, dict(cfg), output_dir=str(tmp_path)
+        )
+        row = info["param_search_info"]["top3_results"][0]
+        # 21 training dates, one purged date, then six validation dates.
+        assert row["train_score"] == pytest.approx((.46 + 20 * .04) / 21 * scale)
+        assert row["val_score"] == pytest.approx(-.02 * scale)
+        assert row["gap"] == pytest.approx(.08 * scale)
+        assert row["final_score"] == pytest.approx(-.06 * scale)
+        assert not scores.empty
+        replay = _replay_lgb_from_panel(
+            panel, info, tmp_path / "bundle.json", scores.index.get_level_values("date").unique(), stocks,
+        )
+        np.testing.assert_allclose(scores, replay.reindex(scores.index), rtol=0, atol=1e-12)
+    pd.testing.assert_series_equal(*targets, check_exact=True)
+    assert targets[0].iloc[0] == pytest.approx(4 if objective == "lambdarank" else .4)
+    assert method["lgb_max_overfitting_gap"] == 0.0
+
+
+@pytest.mark.parametrize("search", [False, True], ids=["disabled", "enabled"])
+def test_rank_scoring_returns_do_not_change_weights(search, _isolated_qlib_tracking):
+    synth, panel, labels, dates, _, start, end = _make_lgb_panel_and_labels(n_stocks=5)
+    panel["f_alpha"] = np.tile(np.arange(5.), len(dates))
+    labels[:] = np.tile([-.05, -.04, -.03, -.02, -.01], len(dates) - 1)
+    cfg = {
+        "objective": "lambdarank", "label_type": "rank_pct", "target_period": 1,
+        "preprocess": {"ALL": "rank_zscore"}, "_training_factor_names": ["f_alpha"],
+        "lgb_enable_param_search": search, "lgb_n_estimators": 6,
+        "lgb_min_child_samples": 2, "lgb_n_jobs": 1,
+        "sample_weight_method": "return_magnitude", "sample_weight_config": {"epsilon": 0.0},
+    }
+    if search:
+        cfg.update(lgb_param_search_metric="topk_return", lgb_param_search_top_k=5,
+                   lgb_search_n_candidates=1)
+    scores, info = run_lightgbm_synthesis(synth, panel, labels, start, end, cfg)
+    assert len(scores) == 15
+    assert np.isfinite(scores).all()
+    if search:
+        row = info["param_search_info"]["top3_results"][0]
+        np.testing.assert_allclose([row["train_score"], row["val_score"], row["final_score"]], -.03)
+    else:
+        assert "param_search_info" not in info

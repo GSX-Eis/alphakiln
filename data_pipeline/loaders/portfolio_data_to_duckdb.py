@@ -147,6 +147,7 @@ MARGIN_TRADING_FIELDS = [
 
 # Event tables without database primary keys use their individual SQL contracts:
 # billboard/frozen/share_change compare whole rows; pledge compares six natural-key columns.
+UNION_CSV_OPTS = "header=true, auto_detect=true, union_by_name=true, ignore_errors=false"
 ROBUST_CSV_OPTS = (
     "header=true, delim=',', quote='\"', escape='\"', strict_mode=false, "
     "null_padding=true, parallel=false, max_line_size=10000000, ignore_errors=false"
@@ -169,8 +170,8 @@ _SHARES_PLEDGE_PAYLOAD_COLS: tuple[str, ...] = (
     "unpledged_number",
     "is_buy_back",
 )
-_INSERT_OR_REPLACE_RE = re.compile(
-    r"^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+(?P<table>[A-Za-z_][A-Za-z0-9_]*)"
+_INSERT_RE = re.compile(
+    r"^\s*INSERT\s+(?P<replace>OR\s+REPLACE\s+)?INTO\s+(?P<table>[A-Za-z_][A-Za-z0-9_]*)"
     r"\s*\((?P<columns>[^)]+)\)",
     re.IGNORECASE,
 )
@@ -190,6 +191,7 @@ class DatasetSpec:
     index_sql: tuple[str, ...]
     summary_sql: str
     migration_sql: tuple[str, ...] = ()
+    csv_options: str = "header=true, auto_detect=true, ignore_errors=false"
 
 
 def _doubles(columns: list[str]) -> str:
@@ -217,7 +219,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(start_date AS DATE),
                 TRY_CAST(end_date AS DATE),
                 CAST(security_type AS VARCHAR)
-            FROM read_csv('{source}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE stock_code IS NOT NULL
         """,
         index_sql=(
@@ -233,6 +235,7 @@ DATASETS: dict[str, DatasetSpec] = {
         table="historical_st_daily",
         csv_glob="historical_st_*.csv",
         create_sql=get_table_ddl("historical_st_daily"),
+        csv_options="header=true, auto_detect=true, ignore_errors=false, types={'is_st': 'VARCHAR'}",
         insert_sql="""
             INSERT OR REPLACE INTO historical_st_daily (
                 "stock_code", "date", "is_st"
@@ -241,8 +244,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(stock_code AS VARCHAR),
                 TRY_CAST(date AS DATE),
                 TRY_CAST(TRIM(CAST(is_st AS VARCHAR)) AS BOOLEAN)
-            FROM read_csv('{source}', header=true, auto_detect=true, ignore_errors=false,
-                          types={'is_st': 'VARCHAR'})
+            FROM _portfolio_raw
             WHERE stock_code IS NOT NULL AND TRY_CAST(date AS DATE) IS NOT NULL
         """,
         index_sql=(
@@ -271,7 +273,8 @@ DATASETS: dict[str, DatasetSpec] = {
                 share_ratio DOUBLE
             )
         """,
-        insert_sql=f"""
+        csv_options=ROBUST_CSV_OPTS,
+        insert_sql="""
             INSERT INTO shareholder_top10_events (
                 "stock_code", "pub_date", "end_date", "report_type", "holder_scope",
                 "holder_rank", "shareholder_name", "shareholder_class_id", "share_number",
@@ -289,7 +292,7 @@ DATASETS: dict[str, DatasetSpec] = {
                     TRY_CAST(shareholder_class_id AS INTEGER),
                     TRY_CAST(share_number AS DOUBLE),
                     TRY_CAST(share_ratio AS DOUBLE)
-                FROM read_csv('{{source}}', {ROBUST_CSV_OPTS})
+                FROM _portfolio_raw
                 WHERE stock_code IS NOT NULL AND TRY_CAST(pub_date AS DATE) IS NOT NULL
                 EXCEPT SELECT "stock_code", "pub_date", "end_date", "report_type", "holder_scope", "holder_rank", "shareholder_name", "shareholder_class_id", "share_number", "share_ratio" FROM shareholder_top10_events
             )
@@ -318,7 +321,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(stock_code AS VARCHAR) AS stock_code,
                 CAST(date AS DATE) AS date,
                 {_casts(VALUATION_FIELDS)}
-            FROM read_csv('{{source}}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE date IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -344,7 +347,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(stock_code AS VARCHAR) AS stock_code,
                 CAST(date AS DATE) AS date,
                 {_casts(STYLE_FACTORS)}
-            FROM read_csv('{{source}}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE date IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -360,6 +363,7 @@ DATASETS: dict[str, DatasetSpec] = {
         table="industry_membership",
         csv_glob="industry_membership.csv",
         create_sql=get_table_ddl("industry_membership"),
+        csv_options="header=true, auto_detect=true, ignore_errors=false, types={'sw_l1_code': 'VARCHAR', 'sw_l2_code': 'VARCHAR', 'zjw_code': 'VARCHAR'}",
         insert_sql="""
             INSERT OR REPLACE INTO industry_membership (
                 "date", "stock_code", "sw_l1_code", "sw_l1_name", "sw_l2_code", "sw_l2_name",
@@ -374,8 +378,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(sw_l2_name AS VARCHAR) AS sw_l2_name,
                 CAST(zjw_code AS VARCHAR) AS zjw_code,
                 CAST(zjw_name AS VARCHAR) AS zjw_name
-            FROM read_csv('{source}', header=true, auto_detect=true, ignore_errors=false,
-                          types={'sw_l1_code': 'VARCHAR', 'sw_l2_code': 'VARCHAR', 'zjw_code': 'VARCHAR'})
+            FROM _portfolio_raw
             WHERE date IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -420,7 +423,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(low AS DOUBLE) AS low,
                 CAST(volume AS DOUBLE) AS volume,
                 CAST(money AS DOUBLE) AS money
-            FROM read_csv('{source}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE date IS NOT NULL AND index_code IS NOT NULL
         """,
         index_sql=(
@@ -453,7 +456,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(stock_code AS VARCHAR) AS stock_code,
                 CAST(date AS DATE) AS date,
                 {_casts(MONEY_FLOW_FIELDS)}
-            FROM read_csv('{{source}}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE date IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -485,7 +488,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(stock_code AS VARCHAR) AS stock_code,
                 CAST(date AS DATE) AS date,
                 {_casts(NORTHBOUND_HOLD_FIELDS)}
-            FROM read_csv('{{source}}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE date IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -516,6 +519,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 PRIMARY KEY (stock_code, pub_date, report_date)
             )
         """,
+        csv_options=ROBUST_CSV_OPTS,
         insert_sql="""
             INSERT OR REPLACE INTO earnings_forecast_events (
                 "stock_code", "pub_date", "report_date", "forecast_type", "forecast_abstract",
@@ -534,18 +538,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(profit_last AS DOUBLE) AS profit_last,
                 CAST(change_min AS DOUBLE) AS change_min,
                 CAST(change_max AS DOUBLE) AS change_max
-            FROM read_csv(
-                '{source}',
-                header=true,
-                delim=',',
-                quote='"',
-                escape='"',
-                strict_mode=false,
-                null_padding=true,
-                parallel=false,
-                max_line_size=10000000,
-                ignore_errors=false
-            )
+            FROM _portfolio_raw
             WHERE TRY_CAST(pub_date AS DATE) IS NOT NULL
               AND TRY_CAST(report_date AS DATE) IS NOT NULL
               AND stock_code IS NOT NULL
@@ -585,6 +578,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 PRIMARY KEY (statement_type, source_record_id)
             )
         """,
+        csv_options=UNION_CSV_OPTS,
         insert_sql="""
             INSERT OR REPLACE INTO dividend_quality_financial_events (
                 "statement_type", "source_record_id", "stock_code", "pub_date", "start_date",
@@ -602,7 +596,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(total_assets AS DOUBLE), TRY_CAST(operating_revenue AS DOUBLE),
                 TRY_CAST(total_operating_revenue AS DOUBLE), TRY_CAST(operating_profit AS DOUBLE),
                 TRY_CAST(total_profit AS DOUBLE), TRY_CAST(income_net_profit AS DOUBLE)
-            FROM read_csv('{source}', header=true, auto_detect=true, union_by_name=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE statement_type IS NOT NULL AND TRY_CAST(source_record_id AS BIGINT) IS NOT NULL
               AND stock_code IS NOT NULL AND TRY_CAST(pub_date AS DATE) IS NOT NULL
               AND TRY_CAST(end_date AS DATE) IS NOT NULL
@@ -647,6 +641,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 PRIMARY KEY (stock_code, report_end_date, pub_date)
             )
         """,
+        csv_options=UNION_CSV_OPTS,
         insert_sql="""
             INSERT OR REPLACE INTO earned_equity_financial_events (
                 "run_id", "partition_year", "source_record_id", "stock_code", "report_end_date",
@@ -662,7 +657,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(total_owners_equity AS DOUBLE), TRY_CAST(paid_in_capital AS DOUBLE),
                 TRY_CAST(capital_reserve AS DOUBLE), TRY_CAST(surplus_reserve AS DOUBLE),
                 TRY_CAST(parent_company_owner_equity AS DOUBLE), TRY_CAST(minority_interests AS DOUBLE)
-            FROM read_csv('{source}', header=true, auto_detect=true, union_by_name=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE run_id IS NOT NULL AND TRY_CAST(partition_year AS INTEGER) IS NOT NULL
               AND TRY_CAST(source_record_id AS BIGINT) IS NOT NULL AND stock_code IS NOT NULL
               AND TRY_CAST(report_end_date AS DATE) IS NOT NULL AND TRY_CAST(pub_date AS DATE) IS NOT NULL
@@ -707,6 +702,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 PRIMARY KEY (stock_code, report_end_date, pub_date)
             )
         """,
+        csv_options=UNION_CSV_OPTS,
         insert_sql="""
             INSERT OR REPLACE INTO statutory_cash_claim_events (
                 run_id, partition_year, source_record_id, stock_code,
@@ -725,7 +721,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(deferred_tax_assets AS DOUBLE),
                 TRY_CAST(bill_and_account_payable AS DOUBLE),
                 TRY_CAST(lease_liability AS DOUBLE)
-            FROM read_csv('{source}', header=true, auto_detect=true, union_by_name=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE run_id IS NOT NULL AND TRY_CAST(partition_year AS INTEGER) IS NOT NULL
               AND TRY_CAST(source_record_id AS BIGINT) IS NOT NULL AND stock_code IS NOT NULL
               AND TRY_CAST(report_end_date AS DATE) IS NOT NULL AND TRY_CAST(pub_date AS DATE) IS NOT NULL
@@ -770,6 +766,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 proportion DOUBLE
             )
         """,
+        csv_options=UNION_CSV_OPTS,
         insert_sql="""
             INSERT OR REPLACE INTO fund_portfolio_stock_events (
                 "run_id", "partition_year", "source_record_id", "fund_code", "stock_code",
@@ -784,7 +781,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(report_type AS VARCHAR), TRY_CAST(rank AS INTEGER),
                 TRY_CAST(shares AS DOUBLE), TRY_CAST(market_cap AS DOUBLE),
                 TRY_CAST(proportion AS DOUBLE)
-            FROM read_csv('{source}', header=true, auto_detect=true, union_by_name=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE run_id IS NOT NULL AND TRY_CAST(partition_year AS INTEGER) IS NOT NULL
               AND TRY_CAST(source_record_id AS BIGINT) IS NOT NULL
               AND fund_code IS NOT NULL AND stock_code IS NOT NULL
@@ -818,6 +815,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 public_status VARCHAR NOT NULL
             )
         """,
+        csv_options=UNION_CSV_OPTS,
         insert_sql="""
             INSERT OR REPLACE INTO listing_compliance_status_events (
                 "id", "code", "pub_date", "change_date", "change_type", "change_reason",
@@ -828,7 +826,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(pub_date AS DATE), TRY_CAST(change_date AS DATE),
                 CAST(change_type AS VARCHAR), CAST(change_reason AS VARCHAR),
                 CAST(public_status AS VARCHAR)
-            FROM read_csv('{source}', header=true, auto_detect=true, union_by_name=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE TRY_CAST(id AS BIGINT) IS NOT NULL AND code IS NOT NULL
               AND TRY_CAST(pub_date AS DATE) IS NOT NULL
               AND TRY_CAST(change_date AS DATE) IS NOT NULL AND change_type IS NOT NULL
@@ -878,7 +876,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(accountant AS VARCHAR),
                 TRY_CAST(opinion_type_id AS INTEGER),
                 CAST(opinion_type AS VARCHAR)
-            FROM read_csv('{source}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE TRY_CAST(id AS BIGINT) IS NOT NULL
               AND code IS NOT NULL
               AND TRY_CAST(pub_date AS DATE) IS NOT NULL
@@ -921,7 +919,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(report_type AS INTEGER) AS report_type,
                 CAST(holder_num AS DOUBLE) AS holder_num,
                 {_casts(SHAREHOLDER_STRUCTURE_FIELDS[3:])}
-            FROM read_csv('{{source}}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE end_date IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -960,7 +958,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(change_reason_id AS VARCHAR) AS change_reason_id,
                 CAST(change_reason AS VARCHAR) AS change_reason,
                 {_casts(CAPITAL_CHANGE_FIELDS)}
-            FROM read_csv('{{source}}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE TRY_CAST(change_date AS DATE) IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -992,7 +990,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 CAST(stock_code AS VARCHAR) AS stock_code,
                 CAST(date AS DATE) AS date,
                 {_casts(MARGIN_TRADING_FIELDS)}
-            FROM read_csv('{{source}}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE date IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -1025,7 +1023,8 @@ DATASETS: dict[str, DatasetSpec] = {
                 amount DOUBLE
             )
         """,
-        insert_sql=f"""
+        csv_options=ROBUST_CSV_OPTS,
+        insert_sql="""
             INSERT INTO billboard_events (
                 "stock_code", "date", "direction", "rank", "abnormal_code", "abnormal_name",
                 "sales_depart_name", "buy_value", "buy_rate", "sell_value", "sell_rate",
@@ -1047,7 +1046,7 @@ DATASETS: dict[str, DatasetSpec] = {
                     TRY_CAST(total_value AS DOUBLE) AS total_value,
                     TRY_CAST(net_value AS DOUBLE) AS net_value,
                     TRY_CAST(amount AS DOUBLE) AS amount
-                FROM read_csv('{{source}}', {ROBUST_CSV_OPTS})
+                FROM _portfolio_raw
                 WHERE TRY_CAST(date AS DATE) IS NOT NULL AND stock_code IS NOT NULL
                 EXCEPT
                 SELECT "stock_code", "date", "direction", "rank", "abnormal_code", "abnormal_name", "sales_depart_name", "buy_value", "buy_rate", "sell_value", "sell_rate", "total_value", "net_value", "amount" FROM billboard_events
@@ -1091,7 +1090,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(a_share_holders AS DOUBLE) AS a_share_holders,
                 TRY_CAST(b_share_holders AS DOUBLE) AS b_share_holders,
                 TRY_CAST(h_share_holders AS DOUBLE) AS h_share_holders
-            FROM read_csv('{source}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE TRY_CAST(end_date AS DATE) IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -1126,7 +1125,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(num AS DOUBLE) AS num,
                 TRY_CAST(rate1 AS DOUBLE) AS rate1,
                 TRY_CAST(rate2 AS DOUBLE) AS rate2
-            FROM read_csv('{source}', header=true, auto_detect=true, ignore_errors=false)
+            FROM _portfolio_raw
             WHERE TRY_CAST(date AS DATE) IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -1158,7 +1157,8 @@ DATASETS: dict[str, DatasetSpec] = {
                 is_buy_back VARCHAR
             )
         """,
-        insert_sql=f"""
+        csv_options=ROBUST_CSV_OPTS,
+        insert_sql="""
             INSERT INTO _shares_pledge_stage (
                 "stock_code", "pub_date", "pledgor", "pledgee", "pledge_item", "pledge_nature",
                 "pledge_number", "pledge_total_ratio", "start_date", "end_date",
@@ -1178,7 +1178,7 @@ DATASETS: dict[str, DatasetSpec] = {
                 TRY_CAST(unpledged_date AS DATE) AS unpledged_date,
                 TRY_CAST(unpledged_number AS DOUBLE) AS unpledged_number,
                 CAST(is_buy_back AS VARCHAR) AS is_buy_back
-            FROM read_csv('{{source}}', {ROBUST_CSV_OPTS})
+            FROM _portfolio_raw
             WHERE TRY_CAST(pub_date AS DATE) IS NOT NULL AND stock_code IS NOT NULL
         """,
         index_sql=(
@@ -1211,7 +1211,8 @@ DATASETS: dict[str, DatasetSpec] = {
                 unfrozen_number DOUBLE
             )
         """,
-        insert_sql=f"""
+        csv_options=ROBUST_CSV_OPTS,
+        insert_sql="""
             INSERT INTO shares_frozen_events (
                 "stock_code", "pub_date", "frozen_person", "frozen_reason",
                 "frozen_share_nature", "frozen_number", "frozen_total_ratio",
@@ -1233,7 +1234,7 @@ DATASETS: dict[str, DatasetSpec] = {
                     TRY_CAST(end_date AS DATE) AS end_date,
                     TRY_CAST(unfrozen_date AS DATE) AS unfrozen_date,
                     TRY_CAST(unfrozen_number AS DOUBLE) AS unfrozen_number
-                FROM read_csv('{{source}}', {ROBUST_CSV_OPTS})
+                FROM _portfolio_raw
                 WHERE TRY_CAST(pub_date AS DATE) IS NOT NULL AND stock_code IS NOT NULL
                 EXCEPT
                 SELECT "stock_code", "pub_date", "frozen_person", "frozen_reason", "frozen_share_nature", "frozen_number", "frozen_total_ratio", "freeze_applicant", "freeze_executor", "start_date", "end_date", "unfrozen_date", "unfrozen_number" FROM shares_frozen_events
@@ -1265,7 +1266,8 @@ DATASETS: dict[str, DatasetSpec] = {
                 after_change_ratio DOUBLE
             )
         """,
-        insert_sql=f"""
+        csv_options=ROBUST_CSV_OPTS,
+        insert_sql="""
             INSERT INTO shareholder_share_change_events (
                 "stock_code", "pub_date", "end_date", "type", "shareholder_name",
                 "change_number", "change_ratio", "price_ceiling", "after_change_ratio"
@@ -1281,7 +1283,7 @@ DATASETS: dict[str, DatasetSpec] = {
                     TRY_CAST(change_ratio AS DOUBLE) AS change_ratio,
                     TRY_CAST(price_ceiling AS DOUBLE) AS price_ceiling,
                     TRY_CAST(after_change_ratio AS DOUBLE) AS after_change_ratio
-                FROM read_csv('{{source}}', {ROBUST_CSV_OPTS})
+                FROM _portfolio_raw
                 WHERE TRY_CAST(pub_date AS DATE) IS NOT NULL AND stock_code IS NOT NULL
                 EXCEPT
                 SELECT "stock_code", "pub_date", "end_date", "type", "shareholder_name", "change_number", "change_ratio", "price_ceiling", "after_change_ratio" FROM shareholder_share_change_events
@@ -1451,14 +1453,43 @@ def _prepare_audit_opinion_sessions(
     return empty_fallback or "none", None, False
 
 
-def _validate_historical_st_source(
-    conn: duckdb.DuckDBPyConnection,
-    escaped_source: str,
+def _stage_portfolio_source(
+    conn: duckdb.DuckDBPyConnection, spec: DatasetSpec, source_pattern: str,
 ) -> None:
+    """Check one CSV snapshot before key filters, casts and whole-row EXCEPT."""
+    match = _INSERT_RE.match(spec.insert_sql)
+    if match is None:
+        raise LoaderError(f"{spec.name}: missing insert column list")
+    # Project only consumed fields so unrelated CSV values need no conversion.
+    aliases = {}
+    if spec.name == "audit_opinion_events":
+        aliases = {"source_record_id": "id", "stock_code": "code", "report_date": "end_date", "activation_date": None}
+    targets = [col.strip().strip('"').lower() for col in match["columns"].split(",")]
+    sources = {name: aliases.get(name, name) for name in targets}
+    projection = ", ".join(_quote_ident(name) for name in sources.values() if name is not None)
+    conn.execute(
+        f"CREATE TEMP TABLE _portfolio_raw AS SELECT {projection} FROM read_csv(?, {spec.csv_options})",
+        [source_pattern],
+    )
+    raw = {name.lower(): dtype for name, dtype, *_ in conn.execute("DESCRIBE _portfolio_raw").fetchall()}
+    invalid = []
+    for name, dtype, *_ in conn.execute(f"DESCRIBE {_quote_ident(spec.table)}").fetchall():
+        source = sources.get(name.lower())
+        if source not in raw or dtype not in {"DATE", "TIMESTAMP", "DOUBLE", "FLOAT", "INTEGER", "BIGINT"}:
+            continue
+        column = _quote_ident(source)
+        invalid.append(f"NOT isfinite(TRY_CAST({column} AS DOUBLE))")
+        # A sparse numeric column containing just "inf" can be inferred as DATE.
+        if dtype in {"DATE", "TIMESTAMP"} or raw[source].startswith(("DATE", "TIMESTAMP")):
+            invalid.append(f"NOT isfinite(TRY_CAST({column} AS DATE))")
+    if invalid and conn.execute(f"SELECT 1 FROM _portfolio_raw WHERE {' OR '.join(invalid)} LIMIT 1").fetchone():
+        raise ValueError(f"{spec.name}: non-finite number or date")
+
+
+def _validate_historical_st_source(conn: duckdb.DuckDBPyConnection) -> None:
     """Reject non-empty is_st values that fail BOOLEAN parsing instead of writing NULL."""
     bad_rows = conn.execute(
-        f"SELECT COUNT(*) FROM read_csv('{escaped_source}', header=true, "
-        "auto_detect=true, ignore_errors=false, types={'is_st': 'VARCHAR'}) "
+        "SELECT COUNT(*) FROM _portfolio_raw "
         "WHERE stock_code IS NOT NULL "
         "AND TRY_CAST(date AS DATE) IS NOT NULL "
         "AND NULLIF(TRIM(CAST(is_st AS VARCHAR)), '') IS NOT NULL "
@@ -1500,7 +1531,6 @@ def _check_stage_key_conflicts(
 def _import_shares_pledge(
     conn: duckdb.DuckDBPyConnection,
     spec: DatasetSpec,
-    rendered_sql: str,
     *,
     replace: bool,
 ) -> None:
@@ -1509,7 +1539,7 @@ def _import_shares_pledge(
         f"CREATE OR REPLACE TEMP TABLE _shares_pledge_stage AS "
         f"SELECT * FROM {quoted_table} WHERE 1 = 0"
     )
-    conn.execute(rendered_sql)
+    conn.execute(spec.insert_sql)
     if os.environ.get("QUANT_INPUT_BATCH_STAGING") == "1":
         from utils.input_store import seed_input_rows
 
@@ -1569,7 +1599,6 @@ def _import_shares_pledge(
 def _import_pk_staged(
     conn: duckdb.DuckDBPyConnection,
     spec: DatasetSpec,
-    rendered_sql: str,
     pk_cols: Sequence[str],
     non_pk_cols: Sequence[str],
     *,
@@ -1578,8 +1607,8 @@ def _import_pk_staged(
     enforce_calendar_coverage: bool = False,
 ) -> None:
     quoted_table = _quote_ident(spec.table)
-    match = _INSERT_OR_REPLACE_RE.match(rendered_sql)
-    if match is None:
+    match = _INSERT_RE.match(spec.insert_sql)
+    if match is None or not match["replace"]:
         raise LoaderError(f"{spec.name}: unexpected insert SQL shape for PK staging")
     # CTAS does not copy defaults. Leave omitted columns to the target table.
     insert_cols_sql = match["columns"]
@@ -1587,10 +1616,12 @@ def _import_pk_staged(
         f"CREATE OR REPLACE TEMP TABLE _import_stage AS "
         f"SELECT {insert_cols_sql} FROM {quoted_table} WHERE 1 = 0"
     )
-    conn.execute("INSERT INTO _import_stage" + rendered_sql[match.end("table"):])
+    conn.execute("INSERT INTO _import_stage" + spec.insert_sql[match.end("table"):])
     stage_cols = {row[0].lower() for row in conn.execute("DESCRIBE _import_stage").fetchall()}
 
     if spec.name == "audit_opinion_events":
+        if conn.execute("SELECT 1 FROM _import_stage WHERE NOT isfinite(activation_date) LIMIT 1").fetchone():
+            raise ValueError("audit_opinion_events: non-finite activation_date")
         if enforce_calendar_coverage:
             unresolved_count, max_unresolved_pub = conn.execute(
                 "SELECT COUNT(*), MAX(pub_date) FROM _import_stage "
@@ -1639,7 +1670,6 @@ def import_dataset(
         raise LoaderError(f"no files matching '{spec.csv_glob}' in {source_dir}")
 
     source_pattern = str(source_dir / spec.csv_glob)
-    escaped_source = source_pattern.replace("'", "''")
     print(f"\n[INFO] === {spec.name} -> {spec.table} ===")
     print(f"[INFO] source: {source_pattern} ({len(matches)} files)")
 
@@ -1648,12 +1678,12 @@ def import_dataset(
     for stmt in spec.migration_sql:
         conn.execute(stmt)
 
-    rendered_sql = spec.insert_sql.replace("{source}", escaped_source)
+    _stage_portfolio_source(conn, spec, source_pattern)
     if spec.name == "shares_pledge":
-        _import_shares_pledge(conn, spec, rendered_sql, replace=replace)
+        _import_shares_pledge(conn, spec, replace=replace)
     else:
         if spec.name == "historical_st":
-            _validate_historical_st_source(conn, escaped_source)
+            _validate_historical_st_source(conn)
         calendar_source: str | None = None
         max_session_date: object = None
         enforce_calendar_coverage = False
@@ -1674,7 +1704,6 @@ def import_dataset(
             _import_pk_staged(
                 conn,
                 spec,
-                rendered_sql,
                 pk_cols,
                 non_pk_cols,
                 calendar_source=calendar_source,
@@ -1685,8 +1714,9 @@ def import_dataset(
                 conn.execute("DROP TABLE IF EXISTS _audit_opinion_sessions")
                 conn.execute("DROP TABLE IF EXISTS _audit_opinion_calendar_days")
         else:
-            conn.execute(rendered_sql)
+            conn.execute(spec.insert_sql)
 
+    conn.execute("DROP TABLE _portfolio_raw")
     for stmt in spec.index_sql:
         conn.execute(stmt)
 

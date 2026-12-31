@@ -1,13 +1,14 @@
 """Automatic causal verification gate for Slot and FactorBase fast paths."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import copy
 from dataclasses import asdict, dataclass, field, replace
+from datetime import date
 import math
 from pathlib import Path
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -21,10 +22,12 @@ from backtest_and_analysis.evaluation.batch_causal_gate import (
     _str_set_digest,
     _timestamp_seq_digest,
     _ts_key,
+    _without_batch_gate_context,
     batch_verify_factor_causality,
     get_active_batch_causal_gate_context,
 )
 from backtest_and_analysis.evaluation.causal_gate_cache import (
+    _WINDOW_FIELDS,
     build_causal_gate_cache_key,
     extract_rebalance_pool_spec,
     load_causal_gate_cache,
@@ -85,6 +88,11 @@ _KEY_OR_META_COLS = {
     "stock_code",
 }
 _SNAPSHOT_ATTRS = (
+    "start_date",
+    "end_date",
+    "stock_pools_by_period",
+    "_slot_input_window",
+    "_bypass_warmup_fetch",
     "cache_dir",
     "use_duckdb_cache",
     "_batch_shared_data",
@@ -148,6 +156,12 @@ class CausalGateResult:
     effective_pit_comparisons: tuple[dict[str, Any], ...] = ()
     adjustment_policy: str | None = None
     probe_comparisons: dict[str, dict[str, Any]] = field(default_factory=dict)
+    gate_window_years: float | str | None = None
+    effective_gate_window_years: float | str | None = None
+    effective_gate_start_date: str | None = None
+    effective_gate_end_date: str | None = None
+    gate_window_expanded: bool = False
+    gate_window_expansion_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -169,6 +183,115 @@ def causal_gate_semantic_summary(gate_result: CausalGateResult | Mapping[str, An
     """Extract deterministic semantic fields from a gate result, stripping runtime diagnostics."""
     source = gate_result.to_dict() if isinstance(gate_result, CausalGateResult) else dict(gate_result)
     return {field: source[field] for field in _SEMANTIC_GATE_FIELDS if field in source}
+
+
+DEFAULT_CAUSAL_GATE_WINDOW_YEARS: float = 2.0
+MIN_CAUSAL_GATE_TARGET_SESSIONS: int = 122
+_EXPANSION_STEPS = (3.0, 5.0, "full")
+
+
+def _normalize_gate_years(value: Any) -> float | Literal["full"]:
+    if value is None:
+        return DEFAULT_CAUSAL_GATE_WINDOW_YEARS
+    if isinstance(value, str) and value == "full":
+        return "full"
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
+        try:
+            years = float(value)
+            if math.isfinite(years) and years > 0:
+                return years
+        except OverflowError:
+            pass
+    raise ValueError("causal_gate_window_years must be a finite positive number or 'full'")
+
+
+@dataclass(frozen=True)
+class _GateWindow:
+    years: float | str
+    start: str
+    end: str
+    target: str | None = None
+    warmup: int = 0
+    reason: str | None = None
+
+    def evidence(self, requested: float | str) -> dict[str, Any]:
+        return dict(gate_window_years=requested, effective_gate_window_years=self.years,
+                    effective_gate_start_date=self.start, effective_gate_end_date=self.end,
+                    gate_window_expanded=self.years != requested,
+                    gate_window_expansion_reason=self.reason if self.years != requested else None)
+
+
+@contextmanager
+def _optional_history_resolution(factor: Any):
+    """Let callers fall back on missing calendar/warmup metadata, never on a guard violation."""
+    saved = _snapshot_factor_state(factor)
+    _isolate_gate_pools(factor)
+    try:
+        yield
+    except (SideChannelDbReadError, _InputAttrsTamperedError):
+        raise
+    except Exception:
+        # User-supplied history resolvers can raise their own exception types.
+        return
+    finally:
+        _restore_factor_state(factor, saved)
+
+
+def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWindow]:
+    """Plan every retry against the same original session calendar, before touching the factor."""
+    start = pd.Timestamp(factor.start_date).date().isoformat()
+    end = pd.Timestamp(factor.end_date).date().isoformat()
+    full = _GateWindow("full", start, end)
+    sessions = None
+    with _optional_history_resolution(factor):
+        warmup = pit_replay.resolve_warmup_sessions(factor)
+        if intraday_streaming.is_intraday_to_daily_bar_slot(factor) and intraday_streaming.factor_supports_two_stage_intraday(factor):
+            warmup = max(warmup, intraday_streaming.resolve_overlap_sessions(factor) or 0)
+        full = replace(full, warmup=warmup)
+        if years == "full":
+            return [full]
+        # Avoid instantiating a lazy calendar when even daily trading cannot fill the window.
+        if (pd.Timestamp(end) - pd.Timestamp(start)).days + 1 <= max(MIN_CAUSAL_GATE_TARGET_SESSIONS, years * 252) + warmup:
+            return [replace(full, years=years)]
+        resolver = getattr(factor, "_resolve_trading_calendar", None)
+        calendar = resolver() if callable(resolver) else None
+        if calendar is None:
+            calendar = getattr(factor, "session_calendar", None) or factor.slot.calendar
+        days = pd.DatetimeIndex(calendar.sessions(start, end)).tz_localize(None).normalize()
+        if not days.hasnans and days.is_monotonic_increasing and days.is_unique:
+            sessions = days[(days >= start) & (days <= end)]
+    if sessions is None or sessions.empty:
+        return [replace(full, reason="unresolved_calendar_or_warmup")]
+
+    windows = []
+    for step in (years, *_EXPANSION_STEPS):
+        if step == "full":
+            windows.append(full)
+            break
+        if windows and step <= years:
+            continue
+        count = max(round(step * 252), MIN_CAUSAL_GATE_TARGET_SESSIONS)
+        if count + warmup >= len(sessions):
+            windows.append(full if windows else replace(full, years=years))
+            break
+        windows.append(_GateWindow(step, sessions[-count - warmup].date().isoformat(), end,
+                                   sessions[-count].date().isoformat(), warmup))
+    return windows
+
+
+def _isolate_gate_pools(factor: Any) -> None:
+    if getattr(factor, "stock_pools_by_period", None) is not None:
+        factor.stock_pools_by_period = copy.deepcopy(factor.stock_pools_by_period)
+
+
+def _apply_gate_window(factor: Any, window: _GateWindow) -> None:
+    if window.target is not None or window.years == "full":
+        factor.__dict__.pop("_slot_input_window", None)
+    _isolate_gate_pools(factor)
+    if window.target is not None or window.reason == "unresolved_calendar_or_warmup":
+        factor.start_date = window.start
+        # The gate has already included the prefix or fallen back to all available history.
+        factor._bypass_warmup_fetch = True
 
 
 def _snapshot_factor_state(factor: Any) -> dict[str, Any]:
@@ -2131,7 +2254,7 @@ def _build_interior_pit_pts(
     n_pit_samples: int = 3,
     active: list[pd.Timestamp] | None = None,
 ) -> list[pd.Timestamp]:
-    """Prefer active split, month-end and midpoint probes. Legacy panels retain their fixed call budget."""
+    """Prefer active split, month-end and midpoint probes. Honor the requested PIT sample budget."""
     limit = max(3, n_pit_samples)
     splits, periods = pit_candidates, period_cutoffs
     fallback = []
@@ -2440,7 +2563,10 @@ def _guard_contract_attrs(factor: Any):
         bars = getattr(factor, "market_bars", None)
         snap_d = _snapshot_contract_attrs(getattr(data, "attrs", None))
         snap_b = _snapshot_contract_attrs(getattr(bars, "attrs", None)) if isinstance(bars, pd.DataFrame) else None
+        pools = getattr(factor, "stock_pools_by_period", None)
         out = orig_calc(data)
+        if getattr(factor, "stock_pools_by_period", None) is not pools:
+            raise ValueError("Factor changed stock_pools_by_period during verification")
         d_bad = _verify_and_restore_attrs(snap_d, getattr(data, "attrs", None))
         cur_bars = getattr(factor, "market_bars", None)
         b_bad = snap_b is not None and (cur_bars is not bars or _verify_and_restore_attrs(snap_b, getattr(cur_bars, "attrs", None)))
@@ -3481,8 +3607,9 @@ def _verify_slot_factor(
     target_clock = factor._slot_clock()
     if target_clock is None or target_clock.empty:
         return _insufficient_observed_rejection()
-    warmup_sessions = pit_replay.resolve_warmup_sessions(factor)
-    clock = target_clock if (bar_grid or warmup_sessions <= 0) else pit_replay.build_slot_history_clock(factor, target_clock)
+    window = state["window"]
+    warmup_sessions = window.warmup
+    clock = target_clock if (bar_grid or window.target or warmup_sessions <= 0) else pit_replay.build_slot_history_clock(factor, target_clock)
 
     has_rev, _ = slot_execution_mode.slot_has_historical_revision(factor)
     uses_adj_pricing = slot_execution_mode.uses_factor_adjusted_pricing(factor)
@@ -3508,6 +3635,9 @@ def _verify_slot_factor(
         grid: pd.DataFrame | None,
     ) -> tuple[list[pd.Timestamp], ...] | None:
         obs_cutoffs = _observed_cutoffs_from_frame(grid, clock, factor=factor, pit_factor_col=pit_factor_col)
+        if window.target:
+            target_times = set(clock.loc[clock["session_id"].astype(str) >= window.target, _AVAILABLE])
+            obs_cutoffs = [ts for ts in obs_cutoffs if ts in target_times]
         if len(obs_cutoffs) < _MIN_OBSERVED_CUTOFFS:
             return None
         obs_interior = obs_cutoffs[:-1]
@@ -3551,6 +3681,7 @@ def _verify_slot_factor(
             trunc_0_df = _eval_slot_trunc_clock(factor, runner_fn, sub_clock_0, bar_grid=bar_grid)
 
     full_df = runner_fn(clock, clock)
+    state["finite"] = _has_finite_obs(full_df, wide=False)
     full_grid = pristine_full_grid if pristine_full_grid is not None else getattr(factor, "last_raw_data", None)
 
     if pre_trunc_cutoffs is None:
@@ -3841,19 +3972,13 @@ def _extract_rebalance_pool_spec(factor: Any) -> tuple[bool, dict[str, Any] | No
         return False, None
 
 
-def _align_panel_session_dates(
-    factor: Any,
-    raw_dates: pd.Series,
-    *,
-    obs_mask: pd.Series | None = None,
-) -> tuple[pd.Series, list[pd.Timestamp]]:
+def _panel_session_days(factor: Any, raw_dates: pd.Series) -> tuple[Any, pd.Series]:
+    """Assign exchange dates before clipping or checking calendar coverage."""
     cal = None
     resolver = getattr(factor, "_resolve_trading_calendar", None)
     if callable(resolver):
-        try:
+        with _optional_history_resolution(factor):
             cal = resolver()
-        except Exception:
-            cal = None
     if cal is None:
         cal = getattr(factor, "session_calendar", None)
     if cal is None:
@@ -3865,7 +3990,16 @@ def _align_panel_session_dates(
         row_sessions = raw_dates.dt.tz_convert(getattr(cal, "timezone", None) or "Asia/Shanghai").dt.normalize().dt.tz_localize(None)
     else:
         row_sessions = raw_dates.dt.normalize()
+    return cal, row_sessions
 
+
+def _align_panel_session_dates(
+    factor: Any,
+    raw_dates: pd.Series,
+    *,
+    obs_mask: pd.Series | None = None,
+) -> tuple[pd.Series, list[pd.Timestamp]]:
+    cal, row_sessions = _panel_session_days(factor, raw_dates)
     checked_sessions = (
         row_sessions
         if obs_mask is None
@@ -4063,7 +4197,7 @@ def _slice_bar_pit_window(
 
 
 def _load_dynamic_bar_grid_inputs(
-    factor: Any, *, pit_enabled: bool, pit_factor_col: str, price_adjusted_attr: str,
+    factor: Any, *, target: str | None, pit_enabled: bool, pit_factor_col: str, price_adjusted_attr: str,
 ) -> tuple[dict[str, Any] | None, tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None] | None]:
     custom_fetch = type(factor)._fetch_market_bars is not FactorBase._fetch_market_bars
     bar_cache_key: str | None = None
@@ -4133,6 +4267,8 @@ def _load_dynamic_bar_grid_inputs(
         obs_mask = _observed_row_mask(raw_work, pit_factor_col=pit_factor_col)
     if _is_dynamic_pool_active(factor) and "session_id" in raw_work.columns:
         obs_mask = obs_mask & pd.Series(_gate_pool_mask(factor, raw_work), index=raw_work.index)
+    if target:
+        obs_mask = obs_mask & raw_work["session_id"].astype(str).ge(target)
     cutoffs = list(pd.DatetimeIndex(raw_times.loc[obs_mask].dropna().drop_duplicates().sort_values()))
     if len(cutoffs) < _MIN_OBSERVED_CUTOFFS:
         return None, _insufficient_observed_rejection()
@@ -4219,7 +4355,7 @@ def _run_dynamic_bar_truncation_checks(
     first_tau = _pick_pre_eval_cutoff(
         trunc_cutoffs,
         bar_ctx["interior"],
-        warmup_sessions=pit_replay.resolve_warmup_sessions(factor),
+        warmup_sessions=state["window"].warmup,
     )
     sub_pair_0 = _eval_bar_trunc(first_tau) if first_tau is not None else None
     if pit_enabled:
@@ -4279,6 +4415,7 @@ def _run_dynamic_bar_truncation_checks(
             check_type="random_time_truncation", reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol,
         )
         del sub_raw, sub_df, full_inner, full_slice
+    state["finite"] = _has_finite_obs(full_df, wide=False)
     return full_df, fixed_full_in, fixed_full_bars, fixed_times, _eval_bar_trunc
 
 
@@ -4923,7 +5060,8 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
 
     # CB-5: PIT / I7 sampling budget strictly driven by n_pit_samples across all available sessions.
     pit_budget = max(0, int(n_pit_samples))
-    avail_pit_sessions = [s for s in all_sessions if pd.notna(sess_avail.get(s))]
+    target = state["window"].target
+    avail_pit_sessions = [s for s in all_sessions if (not target or s >= target) and pd.notna(sess_avail.get(s))]
     avail_pit_set = set(avail_pit_sessions)
     pit_target = min(len(avail_pit_sessions), pit_budget) if pit_enabled else 0
     pool_change_sessions: list[str] = []
@@ -4947,7 +5085,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
     has_calc = type(factor).calculate_factor is not FactorBase.calculate_factor
     par_done = par_verified_finite = par_future_bar_done = par_future_bar_verified_finite = not has_calc
     par_min_chunks = 2 if n_chunks >= 2 else 1
-    declared_wb = max(pit_replay.resolve_warmup_sessions(factor), intraday_streaming.resolve_overlap_sessions(factor) or 0)
+    declared_wb = state["window"].warmup
     par_max_sessions = min(len(all_sessions), min(260, max(85, 2 * chunk_sessions, declared_wb + chunk_sessions + 2)))
     par_raw_parts, par_bars_parts, par_red_parts, par_cals, par_bar_keys = [], [], [], {}, []
     par_last_raw_attrs, par_last_bars_attrs, par_sessions_count, par_has_split = {}, {}, 0, False
@@ -5331,6 +5469,8 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
     full_daily = pd.concat(daily_parts, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True); full_daily.attrs = {}
     feature_cols = [c for c in full_daily.columns if c not in ("timestamp_utc", "instrument_id", "session_id", "observed")]
     obs_mask = full_daily["observed"].astype(bool) & (pd.Series(_gate_pool_mask(factor, full_daily), index=full_daily.index) if dyn_active else True)
+    if target:
+        obs_mask &= full_daily["session_id"].astype(str).ge(target)
     obs_sessions = sorted(full_daily.loc[obs_mask, "session_id"].astype(str).unique())
     if not feature_cols or len(obs_sessions) < _MIN_OBSERVED_CUTOFFS: return _insufficient_observed_rejection()
 
@@ -5351,6 +5491,7 @@ def _verify_two_stage_intraday_bar_factor_gen(factor: Any, *, state: dict[str, A
             ),
         )
         full_out, full_union_out = (_eval_stage2_frame(factor, full_daily, return_unfiltered=True) if (dyn_active and getattr(factor, "dynamic_pool_mode", "factor") == "factor") else (_eval_stage2_frame(factor, full_daily), None))
+        state["finite"] = _has_finite_obs(full_out, wide=False)
         if state["reason"] is None and not stage1_exact_parity:
             full_daily_chunk = pd.concat(chunk_daily_parts, ignore_index=True).sort_values(["instrument_id", "timestamp_utc"], kind="mergesort").reset_index(drop=True)
             full_daily_chunk.attrs = {}
@@ -5441,7 +5582,7 @@ def _verify_dynamic_bar_grid_factor(
     if intraday_streaming.is_intraday_to_daily_bar_slot(factor) and intraday_streaming.factor_supports_two_stage_intraday(factor):
         return _verify_two_stage_intraday_bar_factor(factor, state=state, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rng=rng, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, rtol=rtol, atol=atol, bar_factor_frame=bar_factor_frame, price_adjusted_attr=price_adjusted_attr)
     bar_ctx, early = _load_dynamic_bar_grid_inputs(
-        factor, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, price_adjusted_attr=price_adjusted_attr,
+        factor, target=state["window"].target, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, price_adjusted_attr=price_adjusted_attr,
     )
     if early is not None:
         return early
@@ -5469,7 +5610,7 @@ def _verify_dynamic_bar_grid_factor(
     # Native equity acceptance needs actual finite observations. Preserve the
     # fixed probe budget for legacy grids without a declared warmup.
     bar_ctx["sample_active"] = (
-        pit_replay.resolve_warmup_sessions(factor) > 0
+        state["window"].warmup > 0
         or getattr(factor.slot, "provider_kind", None) == "cn_equity_bars"
     )
     checks = ["random_time_truncation"]
@@ -5609,6 +5750,7 @@ def _prepare_panel_verification_context(
     factor: Any,
     raw: pd.DataFrame,
     *,
+    target: str | None = None,
     n_truncations: int,
     rng: np.random.Generator,
     pit_enabled: bool,
@@ -5619,6 +5761,8 @@ def _prepare_panel_verification_context(
     is_daily_output, row_sessions, all_cutoffs = _resolve_panel_session_dates(
         factor, raw_dates, obs_mask=obs_mask
     )
+    if target:
+        obs_mask = obs_mask & row_sessions.ge(_ts_like_series(pd.Timestamp(target), row_sessions))
     cutoffs = _intersect_observed_cutoffs(row_sessions, all_cutoffs, obs_mask)
     if len(cutoffs) < _MIN_OBSERVED_CUTOFFS:
         return {"cutoffs": cutoffs}
@@ -5730,7 +5874,7 @@ def _run_panel_truncation_checks(
     adj_full = ctx["adj_full"]
     min_rows = ctx["min_rows"]
 
-    warmup_sessions = pit_replay.resolve_warmup_sessions(factor)
+    warmup_sessions = state["window"].warmup
     out_start, out_end = getattr(factor, "start_date", None), getattr(factor, "end_date", None)
     output_bounds: tuple[pd.Timestamp, pd.Timestamp] | None = None
     if warmup_sessions > 0 and ctx["interior"] and out_start is not None and out_end is not None:
@@ -5743,8 +5887,10 @@ def _run_panel_truncation_checks(
         obs_sess_cutoffs[0]
         if multi_session_pending
         else _pick_pre_eval_cutoff(
-            ctx["trunc_cutoffs"], ctx["interior"],
-            warmup_sessions=warmup_sessions, output_bounds=output_bounds,
+            # Pin the tail on a cropped window so undeclared rolling warmup cannot
+            # consume a comparison slot before active cutoffs can be selected.
+            (ctx["trunc_cutoffs"][-1:] if state["window"].target else ctx["trunc_cutoffs"]),
+            ctx["interior"], warmup_sessions=warmup_sessions, output_bounds=output_bounds,
         )
     )
     trunc_0 = (
@@ -5860,6 +6006,7 @@ def _run_panel_prepared_chunk_parity(
     *,
     requested_chunk_size: int | None,
     pit_enabled: bool,
+    pit_factor_col: str,
     state: dict[str, Any],
     checks: list[str],
     rtol: float,
@@ -5893,7 +6040,7 @@ def _run_panel_prepared_chunk_parity(
     checks.append("prepared_chunk_spec")
     if need_refetch:
         with _unfiltered_pool_state(factor):
-            unfiltered_raw = factor._get_raw_data_for_factor()
+            unfiltered_raw = _clip_gate_panel(factor, factor._get_raw_data_for_factor(), state["window"])
         unf_raw_dates = pd.to_datetime(unfiltered_raw["date"])
         unf_obs_mask = _observed_row_mask(unfiltered_raw, pit_factor_col=pit_factor_col)
         unfiltered_dates = (
@@ -6146,9 +6293,13 @@ def _run_panel_scale_probes(
         ),
         rng=rng, state=state, checks=checks, rtol=rtol, atol=atol,
     )
-    pts = _build_interior_pit_pts(pit_candidates, ctx["period_cutoffs"], active_probe_tau, ctx["trunc_cutoffs"])
-    if not pts and len(cutoffs) >= 2 and interior:
-        pts = [interior[len(interior) // 2]]
+    pts = _build_interior_pit_pts(
+        pit_candidates, ctx["period_cutoffs"], active_probe_tau, ctx["trunc_cutoffs"],
+        n_pit_samples=n_pit_samples,
+    )
+    if len(pts) < n_pit_samples:
+        active = _active_interior(full_panel, None, interior)
+        pts = list(dict.fromkeys([*pts, *active[:n_pit_samples], *interior[:n_pit_samples]]))[:n_pit_samples]
     if mutated_raw is not None and state["reason"] is None and len(cutoffs) >= 2:
         pit_cutoffs = _run_interior_global_scale_checks(
             pts, keys=None,
@@ -6605,6 +6756,19 @@ def _run_panel_rebalance_pool_probe(
             inst_dict.pop("_get_raw_data_for_factor", None)
 
 
+def _clip_gate_panel(factor: Any, raw: pd.DataFrame, window: _GateWindow) -> pd.DataFrame:
+    # Custom readers can return a superset even with start_date set.
+    if not window.target:
+        return raw
+    _, days = _panel_session_days(factor, pd.to_datetime(raw["date"]))
+    keep = days.between(window.start, window.end)
+    if keep.all():
+        return raw
+    clipped = raw.loc[keep].copy()
+    clipped.attrs = pit_replay._clip_coverage_attrs(dict(raw.attrs), clipped, pd.Timestamp(window.end))
+    return clipped
+
+
 def _verify_panel_route_factor(
     factor: Any,
     chunk_spec: tuple[Any, Any, str, int] | None,
@@ -6628,8 +6792,12 @@ def _verify_panel_route_factor(
     if raw is None or raw.empty:
         return _insufficient_observed_rejection()
 
+    window = state["window"]
+    raw = _clip_gate_panel(factor, raw, window)
+    if raw.empty:
+        return _insufficient_observed_rejection()
     ctx = _prepare_panel_verification_context(
-        factor, raw, n_truncations=n_truncations, rng=rng, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
+        factor, raw, target=window.target, n_truncations=n_truncations, rng=rng, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
     )
     if len(ctx["cutoffs"]) < _MIN_OBSERVED_CUTOFFS:
         return _insufficient_observed_rejection()
@@ -6642,9 +6810,10 @@ def _verify_panel_route_factor(
     if early is not None:
         return early
 
+    state["finite"] = _has_finite_obs(full_panel, wide=True)
     chunk_ctx = _run_panel_prepared_chunk_parity(
         factor, raw, full_panel, ctx, chunk_spec,
-        requested_chunk_size=requested_chunk_size, pit_enabled=pit_enabled,
+        requested_chunk_size=requested_chunk_size, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
         state=state, checks=checks, rtol=rtol, atol=atol,
     )
     active_probe_tau = _run_panel_future_probe(
@@ -6652,6 +6821,8 @@ def _verify_panel_route_factor(
         pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
         state=state, checks=checks, rtol=rtol, atol=atol,
     )
+    if window.years == "full" and n_truncations == 1 and len(ctx["cutoffs"]) <= MIN_CAUSAL_GATE_TARGET_SESSIONS:
+        state["last_only"] = active_probe_tau is None and bool(_active_interior(full_panel, None, ctx["cutoffs"][-1:]))
     direct_pit_cache: dict[pd.Timestamp, pd.DataFrame] = {}
     pit_cutoffs, pit_candidates, split_cutoffs = _run_panel_scale_probes(
         factor, raw, full_panel, ctx, chunk_ctx, chunk_spec,
@@ -6967,6 +7138,8 @@ def _try_load_cached_causal_gate(
     *,
     resolved_cache_dir: Any,
     gate_cache_key: str | None,
+    windows: Sequence[_GateWindow],
+    requested_years: float | str,
     bar_grid: bool,
     started: float,
     apply_to_factor: bool,
@@ -6996,6 +7169,12 @@ def _try_load_cached_causal_gate(
     if hit is None:
         return None
     cached_result, cached_chunk_sizes, cached_scope, cached_unfiltered_union, cached_intraday_streaming = hit
+    if cached_result.gate_window_years != requested_years or not any(
+        (w.years, w.start, w.end) == (cached_result.effective_gate_window_years,
+                                   cached_result.effective_gate_start_date, cached_result.effective_gate_end_date)
+        for w in windows
+    ):
+        return None
     if cached_result.causal_passed is True and cached_scope is not None:
         scope_ok, _ = slot_execution_mode.causal_gate_scope_matches(factor, stored_scope=cached_scope)
         if not scope_ok:
@@ -7040,6 +7219,7 @@ def _execute_causal_gate_verification(
         adapter = getattr(getattr(getattr(factor, "slot", None), "bar_feed", None), "adapter", None)
     adapter_cache = getattr(adapter, "use_cache", None)
     try:
+        _apply_gate_window(factor, state["window"])
         # Only the gate evidence may be reused. Probes must recompute factor values.
         factor.cache_dir = None
         if not use_cache:
@@ -7125,6 +7305,7 @@ def _resolve_causal_gate_outcome(
         return True, "passed", resolved_mode, resolved_reason, fast_allowed
     if not has_pit_fallback or failure_reason in (
         "insufficient_observed_cutoffs",
+        "insufficient_gate_evidence",
         "unverifiable_side_channel_db_read",
         "unverifiable_invalid_rebalance_pool_spec",
     ):
@@ -7293,6 +7474,7 @@ def _finalize_causal_gate_run(
             seed=seed,
             adjustment_policy=policy,
             **_cache_evidence(factor, resolved_cache_dir, use_cache, enabled=gate_cache_key is not None),
+            **(state["window"].evidence(meta["years"]) if "window" in state else {}),
             effective_truncation_comparisons=_comparison_rows(trunc_strs, state["truncation"]),
             effective_pit_comparisons=_comparison_rows(pit_strs, state["pit"]),
             probe_comparisons=copy.deepcopy(state["probes"]),
@@ -7345,6 +7527,8 @@ def _meta_cache_key(factor: Any, meta: Mapping[str, Any], kw: Mapping[str, Any])
         factor, schema_version=CAUSAL_GATE_SCHEMA_VERSION, requested_mode=meta["requested"],
         candidate_mode=meta["candidate_mode"], has_pit_fallback=meta["has_pit_fallback"],
         has_rev=meta["has_rev"], rev_reason=meta["rev_reason"], **kw,
+        causal_gate_window_years=meta["years"], gate_start_date=meta["windows"][0].start,
+        gate_end_date=meta["windows"][0].end,
     )
 
 
@@ -7357,12 +7541,13 @@ def _probe_gate_cache_guarded(
     factor: Any, meta: Mapping[str, Any], *, key_kw: Mapping[str, Any],
     apply_to_factor: bool, on_failure: str, use_cache: bool, guard_state: Any,
 ) -> tuple[str | None, CausalGateResult | None]:
-    if not (meta["precheck_err"] is None and use_cache and meta["resolved_cache_dir"]):
+    if meta["windows"][0].reason or not (meta["precheck_err"] is None and use_cache and meta["resolved_cache_dir"]):
         return None, None
     key = _meta_cache_key(factor, meta, key_kw)
     if guard_state.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
     hit = _try_load_cached_causal_gate(
         factor, resolved_cache_dir=meta["resolved_cache_dir"], gate_cache_key=key,
+        windows=meta["windows"], requested_years=meta["years"],
         bar_grid=meta["bar_grid"], started=meta["started"], apply_to_factor=apply_to_factor,
         on_failure=on_failure, has_pit_fallback=meta["has_pit_fallback"], guard_state=guard_state,
     )
@@ -7386,15 +7571,20 @@ def _two_stage_lockstep_key(factor: Any, meta: Mapping[str, Any]) -> tuple[Any, 
         chunk_sessions = intraday_streaming.resolve_intraday_chunk_sessions(factor)
     except (ValueError, TypeError):
         return None
-    return (chunk_sessions, id(getattr(getattr(factor, "slot", None), "calendar", None)), meta["requested"], bool(getattr(factor, "pit_enabled", False)))
+    return (meta["windows"][0], chunk_sessions, id(getattr(getattr(factor, "slot", None), "calendar", None)), meta["requested"], bool(getattr(factor, "pit_enabled", False)))
+
+
+def _new_gate_state() -> dict[str, Any]:
+    return {"diff": None, "nan": 0, "reason": None, "samples": [], "truncation": {}, "pit": {}, "probes": {}}
 
 
 def _admit_causal_gate_factor(
     factor: Any, *, requested_mode: str | None, n_truncations: int, n_pit_samples: int, seed: int,
     rtol: float, atol: float, on_failure: str, apply_to_factor: bool, chunk_size: int | None,
-    cache_dir: str | Path | None, use_cache: bool, probe_two_stage: bool,
+    cache_dir: str | Path | None, use_cache: bool, probe_two_stage: bool, causal_gate_window_years: Any,
 ) -> tuple[CausalGateResult | None, dict[str, Any] | None]:
     """Single guarded admission shared by solo verify_factor_causality and batch lockstep waves."""
+    years = _normalize_gate_years(causal_gate_window_years)
     _validate_causal_gate_args(
         on_failure=on_failure, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rtol=rtol, atol=atol,
     )
@@ -7409,7 +7599,7 @@ def _admit_causal_gate_factor(
     )
     key_kw = dict(n_truncations=n_truncations, n_pit_samples=n_pit_samples, seed=seed, rtol=rtol, atol=atol, on_failure=on_failure, chunk_size=chunk_size)
     fin_kw = dict(apply_to_factor=apply_to_factor, on_failure=on_failure, use_cache=use_cache, seed=seed)
-    state: dict[str, Any] = {"diff": None, "nan": 0, "reason": None, "samples": [], "truncation": {}, "pit": {}, "probes": {}}
+    state = _new_gate_state()
     prep_state: dict[str, Any] = {"present": False, "sizes": set()}
     meta: dict[str, Any] = {}
     short_res, gate_cache_key, post_key, cached_hit, early_out, lockstep_key = None, None, None, None, None, None
@@ -7425,6 +7615,10 @@ def _admit_causal_gate_factor(
             if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
             if short_res is None:
                 with slot_execution_mode._causal_probe_context(factor), _guard_side_channel_db_reads(factor, gs), _guard_contract_attrs(factor):
+                    meta["years"] = years
+                    meta["windows"] = _gate_windows(factor, years)
+                    state["window"] = meta["windows"][0]
+                    meta["pit_required"] = _effective_pit_enabled(factor) and meta["policy"] != "none"
                     precheck_err = _panel_or_dynamic_bar_precheck(factor, bar_grid=meta["bar_grid"]) if meta["is_panel_or_dyn_bar"] else None
                     if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
                 meta["precheck_err"] = precheck_err
@@ -7489,6 +7683,9 @@ def _admit_causal_gate_factor(
             gate_cache_key=None, post_key=None, cache_guard_tripped=True, **fin_kw,
         ), None
     if short_res is not None:
+        short_res = replace(short_res, gate_window_years=years)
+        if apply_to_factor:
+            factor._causal_gate_report = short_res.to_dict()
         return short_res, None
     if cached_hit is not None:
         return cached_hit, None
@@ -7529,34 +7726,72 @@ def _finalize_with_post_key(
     )
 
 
+def _window_shortfall(outcome: tuple, state: Mapping[str, Any], meta: Mapping[str, Any],
+                      n_truncations: int, n_pit_samples: int) -> str | None:
+    window = state["window"]
+    # Uncropped short histories keep their original probe semantics.
+    if not window.target and window.years != "full":
+        return None
+    trunc = sum(row["completed"] for row in _comparison_rows(outcome[2], state["truncation"]))
+    pit = sum(row["completed"] for row in _comparison_rows(outcome[3], state["pit"]))
+    if not window.target:
+        if not state.get("finite") or (not trunc and not state.get("last_only")):
+            return "insufficient_gate_evidence"
+        return None
+    if trunc < min(n_truncations, 3):
+        return "insufficient_truncation_comparisons"
+    if meta["pit_required"] and pit < min(n_pit_samples, 2):
+        return "insufficient_pit_comparisons"
+    for check in outcome[1]:
+        if check in ("future_factor_probe_skipped:no_active_interior", "bfill_nan_probe_skipped:no_active_interior"):
+            return check
+    return None
+
+
 def _execute_admitted_solo(
-    admitted: Mapping[str, Any], *, use_cache: bool, n_truncations: int, n_pit_samples: int,
-    seed: int, rtol: float, atol: float, chunk_size: int | None, key_kw: Mapping[str, Any], fin_kw: Mapping[str, Any],
+    admitted: Mapping[str, Any], *, key_kw: Mapping[str, Any], fin_kw: Mapping[str, Any],
 ) -> CausalGateResult:
+    """Consume an optional completed wave attempt, then retry only evidence shortfalls in isolation."""
     factor, meta, state, prep_state = admitted["factor"], admitted["meta"], admitted["state"], admitted["prep_state"]
-    gate_cache_key, post_key = admitted["gate_cache_key"], None
-    with side_channel_db_guard() as gs:
-        swapped = _wrap_factor_conn_attrs(factor)
-        try:
-            outcome = _execute_causal_gate_verification(
-                factor, state=state, use_cache=use_cache, precheck_err=meta["precheck_err"],
-                is_panel_or_dyn_bar=meta["is_panel_or_dyn_bar"], bar_grid=meta["bar_grid"],
-                candidate_mode=meta["candidate_mode"], n_truncations=n_truncations, n_pit_samples=n_pit_samples,
-                seed=seed, rtol=rtol, atol=atol, chunk_size=chunk_size, prepared_chunk_state=prep_state, guard_state=gs,
-            )
-            if gs.tripped and outcome[6] != "unverifiable_side_channel_db_read":
-                raise SideChannelDbReadError("unverifiable_side_channel_db_read")
-            if not gs.tripped and outcome[6] != "unverifiable_side_channel_db_read" and gate_cache_key is not None and meta["resolved_cache_dir"]:
-                post_key = _meta_cache_key(factor, meta, key_kw)
-                if gs.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
-        except SideChannelDbReadError:
-            gate_cache_key, post_key, outcome = None, None, _SIDE_CHANNEL_OUTCOME
-        finally:
-            _restore_factor_conn_attrs(swapped)
-        cache_guard_tripped = gs.tripped
-    return _finalize_causal_gate_run(
-        factor, meta, outcome=outcome, state=state, prepared_chunk_state=prep_state,
-        gate_cache_key=gate_cache_key, post_key=post_key, cache_guard_tripped=cache_guard_tripped, **fin_kw,
+    tripped, tampered = admitted.get("tripped", False), admitted.get("tampered", False)
+    outcome = admitted.get("outcome")
+    reason = None
+    for index, window in enumerate(meta["windows"]):
+        if index:
+            state, prep_state = _new_gate_state(), {"present": False, "sizes": set()}
+            state["window"] = replace(window, reason=reason)
+        if not tripped and not tampered and (index or outcome is None):
+            with (_without_batch_gate_context() if index else nullcontext()), side_channel_db_guard() as gs:
+                swapped = _wrap_factor_conn_attrs(factor)
+                try:
+                    outcome = _execute_causal_gate_verification(
+                        factor, state=state, use_cache=fin_kw["use_cache"], precheck_err=meta["precheck_err"],
+                        is_panel_or_dyn_bar=meta["is_panel_or_dyn_bar"], bar_grid=meta["bar_grid"],
+                        candidate_mode=meta["candidate_mode"], prepared_chunk_state=prep_state, guard_state=gs,
+                        **{k: v for k, v in key_kw.items() if k != "on_failure"},
+                    )
+                except SideChannelDbReadError:
+                    tripped = True
+                finally:
+                    _restore_factor_conn_attrs(swapped)
+                tripped = tripped or gs.tripped
+        if tripped or tampered:
+            break
+        if not outcome[0]:
+            # An empty or single-observation slice has no causal verdict yet.
+            if window.target and outcome[6] == "insufficient_observed_cutoffs" and state["reason"] is None:
+                reason = outcome[6]
+                continue
+            break
+        reason = _window_shortfall(outcome, state, meta, key_kw["n_truncations"], key_kw["n_pit_samples"])
+        if reason is None:
+            break
+        if not window.target:
+            outcome = (False, *outcome[1:6], reason, *outcome[7:])
+            break
+    return _finalize_with_post_key(
+        factor, meta, outcome=outcome, state=state, prep_state=prep_state, gate_cache_key=admitted["gate_cache_key"],
+        tripped=tripped, tampered=tampered, key_kw=key_kw, fin_kw=fin_kw,
     )
 
 
@@ -7565,23 +7800,20 @@ def verify_factor_causality(
     factor: Any, *, requested_mode: str | None = None, n_truncations: int = 3, n_pit_samples: int = 5,
     seed: int = 42, rtol: float = 1e-10, atol: float = 1e-12, on_failure: str = "reject",
     apply_to_factor: bool = True, chunk_size: int | None = None, cache_dir: str | Path | None = None,
-    use_cache: bool = True,
+    use_cache: bool = True, causal_gate_window_years: float | Literal["full"] | None = None,
 ) -> CausalGateResult:
     """Verify causality via random time truncation and sampled PIT replay before enabling fast paths."""
     done_res, admitted = _admit_causal_gate_factor(
         factor, requested_mode=requested_mode, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
         seed=seed, rtol=rtol, atol=atol, on_failure=on_failure, apply_to_factor=apply_to_factor,
-        chunk_size=chunk_size, cache_dir=cache_dir, use_cache=use_cache, probe_two_stage=False,
+        chunk_size=chunk_size, cache_dir=cache_dir, use_cache=use_cache, probe_two_stage=False, causal_gate_window_years=causal_gate_window_years,
     )
     if done_res is not None:
         return done_res
     assert admitted is not None
     key_kw = dict(n_truncations=n_truncations, n_pit_samples=n_pit_samples, seed=seed, rtol=rtol, atol=atol, on_failure=on_failure, chunk_size=chunk_size)
     fin_kw = dict(apply_to_factor=apply_to_factor, on_failure=on_failure, use_cache=use_cache, seed=seed)
-    return _execute_admitted_solo(
-        admitted, use_cache=use_cache, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
-        seed=seed, rtol=rtol, atol=atol, chunk_size=chunk_size, key_kw=key_kw, fin_kw=fin_kw,
-    )
+    return _execute_admitted_solo(admitted, key_kw=key_kw, fin_kw=fin_kw)
 
 
 @pin_overrides_cache()
@@ -7590,6 +7822,7 @@ def _run_two_stage_lockstep_wave(
     requested_mode: str | None = None, n_truncations: int = 3, n_pit_samples: int = 5, seed: int = 42,
     rtol: float = 1e-10, atol: float = 1e-12, on_failure: str = "reject", apply_to_factor: bool = True,
     chunk_size: int | None = None, cache_dir: str | Path | None = None, use_cache: bool = True,
+    causal_gate_window_years: float | Literal["full"] | None = None,
 ) -> list[tuple[int, Any]]:
     """Single guarded admission + O(1)-chunk/PIT lockstep verification for distinct factors."""
     from utils.contracts.factor_bridge import bar_factor_frame
@@ -7610,7 +7843,7 @@ def _run_two_stage_lockstep_wave(
             done_res, admitted = _admit_causal_gate_factor(
                 factor, requested_mode=requested_mode, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
                 seed=seed, rtol=rtol, atol=atol, on_failure=on_failure, apply_to_factor=apply_to_factor,
-                chunk_size=chunk_size, cache_dir=cache_dir, use_cache=use_cache, probe_two_stage=True,
+                chunk_size=chunk_size, cache_dir=cache_dir, use_cache=use_cache, probe_two_stage=True, causal_gate_window_years=causal_gate_window_years,
             )
             if done_res is not None:
                 results[orig_idx] = done_res
@@ -7654,6 +7887,7 @@ def _run_two_stage_lockstep_wave(
                 with isolate(t["orig_idx"]):
                     f = t["factor"]
                     t["saved"] = _snapshot_factor_state(f)
+                    _apply_gate_window(f, t["state"]["window"])
                     adp = _resolve_factor_adapter(f)
                     f.cache_dir = None
                     if not use_cache:
@@ -7696,17 +7930,11 @@ def _run_two_stage_lockstep_wave(
             if results[t["orig_idx"]] is not None:
                 continue
             with isolate(t["orig_idx"]):
-                results[t["orig_idx"]] = _finalize_with_post_key(
-                    t["factor"], t["meta"], outcome=t["outcome"], state=t["state"], prep_state=t["prep_state"],
-                    gate_cache_key=t["gate_cache_key"], tripped=t["tripped"], tampered=t["tampered"], key_kw=key_kw, fin_kw=fin_kw,
-                )
+                results[t["orig_idx"]] = _execute_admitted_solo(t, key_kw=key_kw, fin_kw=fin_kw)
 
     for orig_idx, admitted in solo_admitted:
         with isolate(orig_idx, shared=True):
-            results[orig_idx] = _execute_admitted_solo(
-                admitted, use_cache=use_cache, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
-                seed=seed, rtol=rtol, atol=atol, chunk_size=chunk_size, key_kw=key_kw, fin_kw=fin_kw,
-            )
+            results[orig_idx] = _execute_admitted_solo(admitted, key_kw=key_kw, fin_kw=fin_kw)
     return fallback
 
 
@@ -7751,3 +7979,28 @@ def validate_causal_gate_evidence(evidence: Mapping[str, Any]) -> None:
             raise ValueError("causal_gate price_scale_invariant must be a boolean or None")
     if type(evidence.get("nan_mismatch_count")) is not int or evidence["nan_mismatch_count"] < 0:
         raise ValueError("causal_gate nan_mismatch_count must be a non-negative integer")
+
+    if _WINDOW_FIELDS.intersection(evidence) or causal_passed_val is True:
+        if not _WINDOW_FIELDS.issubset(evidence):
+            raise ValueError("causal_gate evidence missing window fields")
+        requested, effective = evidence["gate_window_years"], evidence["effective_gate_window_years"]
+        start, end = evidence["effective_gate_start_date"], evidence["effective_gate_end_date"]
+        expanded, reason = evidence["gate_window_expanded"], evidence["gate_window_expansion_reason"]
+        for value in (requested, effective):
+            if value is not None:
+                _normalize_gate_years(value)
+        if type(expanded) is not bool or (not expanded and reason is not None):
+            raise ValueError("invalid causal_gate expansion")
+        if effective is None and start is None and end is None and not expanded and causal_passed_val is not True:
+            return
+        if requested is None or effective is None or expanded != (effective != requested):
+            raise ValueError("inconsistent causal_gate window")
+        if expanded and (requested == "full" or effective not in _EXPANSION_STEPS
+                         or (effective != "full" and effective <= requested)
+                         or not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("invalid causal_gate expansion evidence")
+        for day in (start, end):
+            if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+                raise ValueError("invalid causal_gate date")
+        if start > end:
+            raise ValueError("inverted causal_gate window")

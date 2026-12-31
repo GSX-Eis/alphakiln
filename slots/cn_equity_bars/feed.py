@@ -65,7 +65,8 @@ class CnEquityBarFeed:
             raise ValueError(f'{PROVIDER_KIND} supports frequencies {sorted(BAR_TABLES)}, got {frequency!r}')
         return parsed
 
-    def _query(self, ids: list[str], frequency: Frequency, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    def _query(self, ids: list[str], frequency: Frequency, start: pd.Timestamp, end: pd.Timestamp,
+               *, split_week_daily: bool = False) -> pd.DataFrame:
         if start > end or not ids:
             return _empty_bars(self.calendar)
         assert_single_ref_date(self.connection)
@@ -138,8 +139,16 @@ class CnEquityBarFeed:
         opt = lambda c: f'CAST(l.{c} AS DOUBLE) AS {c}' if c in halt_cols else f'CAST(NULL AS DOUBLE) AS {c}'
         adj = self.connection.execute(f"SELECT instrument_id, strftime({adj_td}, '%Y-%m-%d') AS session_id, CAST(factor AS DOUBLE) AS factor FROM main.equity_adjustment_factors_1d WHERE instrument_id IN (SELECT unnest(?)) AND {adj_td} BETWEEN ? AND ?", [obs_ids, join_lo, join_hi]).fetchdf()
         halt = self.connection.execute(f"SELECT l.instrument_id, strftime({halt_td}, '%Y-%m-%d') AS session_id, {opt('pre_close')}, {opt('high_limit')}, {opt('low_limit')}, CAST(l.paused AS DOUBLE) AS paused FROM main.equity_daily_limits_and_halt l WHERE l.instrument_id IN (SELECT unnest(?)) AND {halt_td} BETWEEN ? AND ?", [obs_ids, join_lo, join_hi]).fetchdf()
-        daily_meta = adj.merge(halt, on=['instrument_id', 'session_id'], how='outer', validate='one_to_one')
-        result = raw.merge(daily_meta, on=['instrument_id', 'session_id'], how='left', validate='many_to_one')[[*BAR_KEYS, *_OUTPUT_FIELDS]]
+        daily_meta = adj.merge(halt, on=['instrument_id', 'session_id'], how='outer',
+                               validate='one_to_one', indicator=split_week_daily)
+        result = raw.merge(daily_meta, on=['instrument_id', 'session_id'], how='left', validate='many_to_one')
+        if split_week_daily:
+            # A halt may have pre_close but no factor record. Explicit invalid factors still fail.
+            unmatched = result.loc[result['_merge'].eq('right_only') & result['paused'].eq(1)]
+            if not unmatched.empty:
+                empty = halted_placeholder_mask(unmatched.assign(volume=unmatched['volume'].replace(0, np.nan)))
+                result = result.drop(index=unmatched.index[empty])
+        result = result[[*BAR_KEYS, *_OUTPUT_FIELDS]]
         result['is_complete'] = result['is_complete'].eq(True).to_numpy(dtype=bool, na_value=False)
         allow_halted = frequency.canonical == '5min'
         validate_observed_factors(result, allow_halted_placeholders=allow_halted)
@@ -150,11 +159,11 @@ class CnEquityBarFeed:
         result.attrs.update(sources=[table, 'equity_adjustment_factors_1d', 'equity_daily_limits_and_halt'], calendar_id=self.calendar.calendar_id, calendar_hash=self.calendar.calendar_hash)
         return result
 
-    def _reaggregate_split_weeks(self, raw: pd.DataFrame, ids: list[str], as_of: pd.Timestamp) -> pd.DataFrame:
+    def _adjust_weekly(self, raw: pd.DataFrame, ids: list[str], as_of: pd.Timestamp) -> pd.DataFrame:
         week_days = {sid: [s.session_date for s in self.calendar._week_on(sid, 'ETH')] for sid in raw['session_id'].unique()}
         day_to_week = {pd.Timestamp(d).date(): sid for sid, days in week_days.items() for d in days}
         if not day_to_week:
-            return raw
+            return self._adjust_pit_frame(raw)
         lo, hi = min(day_to_week), max(day_to_week)
         assert_unique_join_keys(self.connection, 'equity_adjustment_factors_1d', instruments=ids, start_date=lo, end_date=hi)
         wk_adj = self.connection.execute('SELECT instrument_id, CAST(trade_date AS DATE) AS td, CAST(factor AS DOUBLE) AS factor FROM main.equity_adjustment_factors_1d WHERE instrument_id IN (SELECT unnest(?)) AND CAST(trade_date AS DATE) BETWEEN ? AND ?', [ids, lo, hi]).fetchdf()
@@ -162,7 +171,7 @@ class CnEquityBarFeed:
         wk_adj = wk_adj.dropna(subset=['week_sid'])
         split_pairs = {k for k, g in wk_adj.groupby(['instrument_id', 'week_sid']) if g['factor'].nunique(dropna=False) > 1}
         if not split_pairs:
-            return raw
+            return self._adjust_pit_frame(raw)
         split_ids = sorted({inst for inst, _ in split_pairs})
         assert_unique_join_keys(self.connection, 'equity_daily_limits_and_halt', instruments=split_ids, start_date=lo, end_date=hi)
         halted_days = {
@@ -173,18 +182,27 @@ class CnEquityBarFeed:
             ).fetchall() if p is True
         }
         wk_open_utc = min(self.calendar.session_on(days[0]).segments[0][0] for days in week_days.values() if days)
-        daily = self._query(split_ids, Frequency.parse('1d'), wk_open_utc, as_of)
+        daily = self._query(split_ids, Frequency.parse('1d'), wk_open_utc, as_of, split_week_daily=True)
         out = raw.copy()
+        out['_full_week_halt'] = False
         for idx, row in out.iterrows():
             key = (row['instrument_id'], row['session_id'])
             if key not in split_pairs:
                 continue
-            expected = week_days[key[1]]
+            # Confirmed halts cover the calendar but contribute no daily observations.
+            expected = [d for d in week_days[key[1]] if (key[0], d) not in halted_days]
+            if not expected:
+                # Synthetic zeros would count as observations and require a PIT factor.
+                out.loc[idx, ['open', 'high', 'low', 'close', 'volume', 'money']] = np.nan
+                out.loc[idx, '_full_week_halt'] = True
+                out.loc[idx, 'paused'] = 1.0
+                out.loc[idx, 'is_complete'] = False
+                continue
             sub = daily.loc[(daily['instrument_id'] == key[0]) & (daily['session_id'].isin(expected))].sort_values('timestamp_utc')
             observed = set(sub['session_id'])
-            missing = [d for d in expected if (key[0], d) not in halted_days and d not in observed]
-            if sub.empty or missing:
-                raise MissingNativeFieldError('1d', table='market_bars_1d', reason=f'missing_daily_bars_for_intraweek_split:{key[0]}:{key[1]}:{",".join(missing or expected)}')
+            missing = [d for d in expected if d not in observed]
+            if missing:
+                raise MissingNativeFieldError('1d', table='market_bars_1d', reason=f'missing_daily_bars_for_intraweek_split:{key[0]}:{key[1]}:{",".join(missing)}')
             ratio = sub['factor'].to_numpy(dtype=float) / float(row['factor'])
             out.loc[idx, 'open'] = float(sub['open'].iloc[0] * ratio[0])
             out.loc[idx, 'high'] = float((sub['high'].to_numpy(dtype=float) * ratio).max())
@@ -193,7 +211,9 @@ class CnEquityBarFeed:
             out.loc[idx, 'volume'] = float((sub['volume'].to_numpy(dtype=float) / ratio).sum())
             out.loc[idx, 'money'] = float(sub['money'].sum()) if sub['money'].notna().any() else np.nan
             out.loc[idx, 'is_complete'] = bool(row['is_complete'] is True and sub['is_complete'].eq(True).all())
-        return out
+        adjusted = self._adjust_pit_frame(out)
+        adjusted.loc[adjusted.pop('_full_week_halt'), ['volume', 'money']] = 0.0
+        return adjusted
 
     def read_execution_bars(self, instruments: Sequence[str], frequency: str | Frequency, *, start_utc: datetime, end_utc: datetime) -> pd.DataFrame:
         ids, (start, end) = _instrument_ids(instruments), _bounds(start_utc, end_utc)
@@ -248,8 +268,9 @@ class CnEquityBarFeed:
             if 'frequency' in work.columns and (work['frequency'] == '1w').any():
                 ids = _instrument_ids(instruments) if instruments else sorted(work['instrument_id'].astype(str).unique().tolist())
                 latest = pd.Timestamp(as_of_utc).tz_convert('UTC') if as_of_utc is not None else pd.to_datetime(work['timestamp_utc'], utc=True).max()
-                work = self._reaggregate_split_weeks(work, ids, latest)
-            out = self._adjust_pit_frame(work, allow_halted_placeholders=self._is_5min_bars(work, saved))
+                out = self._adjust_weekly(work, ids, latest)
+            else:
+                out = self._adjust_pit_frame(work, allow_halted_placeholders=self._is_5min_bars(work, saved))
         out.attrs = {**saved, **({'pit_as_of': as_of_utc} if as_of_utc is not None else {})}
         tag_price_scale(out, scale)
         return out
@@ -266,8 +287,9 @@ class CnEquityBarFeed:
             result = raw.loc[raw['timestamp_utc'].le(end)].reset_index(drop=True)
         else:
             if parsed.kind == 'week':
-                raw = self._reaggregate_split_weeks(raw, ids, latest)
-            adjusted = self._adjust_pit_frame(raw, allow_halted_placeholders=parsed.canonical == '5min')
+                adjusted = self._adjust_weekly(raw, ids, latest)
+            else:
+                adjusted = self._adjust_pit_frame(raw, allow_halted_placeholders=parsed.canonical == '5min')
             result = adjusted.loc[adjusted['timestamp_utc'].le(end)].reset_index(drop=True)
         result.attrs.update(sources=raw.attrs.get('sources', []), calendar_id=self.calendar.calendar_id, calendar_hash=self.calendar.calendar_hash)
         tag_price_scale(result, scale)

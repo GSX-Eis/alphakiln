@@ -563,3 +563,88 @@ def test_nere3502_automatic_record_path_preserves_distinct_annualization(tmp_pat
     assert read_execution_record(first).metadata.periods_per_year == 1008.0
     assert read_execution_record(second).metadata.periods_per_year == 756.0
     assert export("session_clock") == second
+
+
+@pytest.mark.parametrize("gap", [None, 0., 50., -30.], ids=["equity", "flat", "up", "down"])
+def test_session_year_report(gap, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3804: the roll and recovery at 23:00 UTC belong to next year's session."""
+    import vectorbt as vbt
+    from factor_synthesis.vectorbt_adapter.futures import types
+
+    cal = SessionCalendar("night", "2024-12-31", "2025-01-01", custom_sessions={
+        "timezone": "UTC", "weekdays": [0, 1, 2, 3, 4],
+        "segments": [{"open": "23:00", "close": "01:00"}],
+    })
+    bars = cal.bar_grid("1h")
+    axis = pd.DatetimeIndex(bars["timestamp_utc"])
+    assert axis[2] == pd.Timestamp("2024-12-31 23:00Z")
+    slot = SimpleNamespace(
+        slot_id="night", calendar=cal, market_db_profile=None,
+        microstructure=SimpleNamespace(
+            execution_profile=ExecutionProfile("open", "open", 0, 0, "decimal", "endpoints_only", "cross_session"),
+            has_explicit_fees=False, is_tradable=lambda **kw: True,
+            tradability_mask=lambda grid, **kw: pd.Series(True, index=range(len(grid))),
+        ),
+    )
+    if gap is None:
+        pf = vbt.Portfolio.from_orders(
+            pd.Series([90., 90., 99., 99.], index=axis), [1., 0., 0., 0.],
+            price=100., init_cash=100., freq="1h",
+        )
+    else:
+        bars["instrument_id"] = "A"
+        bars["concrete_instrument_id"] = ["C1", "C1", "C2", "C2"]
+        bars["open"] = [100., 90., 90. + gap, 99. + gap]
+        bars["close"] = [90., 90., 99. + gap, 99. + gap]
+        old = bars.iloc[[2]].assign(instrument_id="C1", concrete_instrument_id="C1", open=90., close=90.)
+        feed = pd.concat([bars, old], ignore_index=True)
+        slot.bar_feed = SimpleNamespace(
+            frequency="1h", options={},
+            read_execution_bars=lambda insts, frequency, **kw: feed[feed.instrument_id.isin(insts)].copy(),
+        )
+        slot.universe = SimpleNamespace(
+            resolve_active_contract=lambda inst, **kw: "C1" if kw["session_date"] == "2024-12-31" else "C2",
+            instrument_spec=lambda cid: InstrumentSpec(cid, "futures", "CNY", contract_multiplier=1., lot_size=1),
+        )
+        pf, diag = simulate_futures_contract_portfolio(
+            target_weights=pd.DataFrame({"A": [1., np.nan, np.nan, np.nan]}, index=axis),
+            price_aligned=pd.DataFrame({"A": bars["close"].to_numpy()}, index=axis),
+            open_aligned=pd.DataFrame({"A": bars["open"].to_numpy()}, index=axis),
+            use_open=True, slot=slot, frequency="1h", vbt_freq="1h", year_freq=pd.Timedelta(hours=504),
+            init_cash=100., buy_cost_rate=0., sell_cost_rate=0., slippage=0.,
+            config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=0.1, roll_sizing="same_lots"),
+        )
+        assert diag["roll_events"][0]["price_gap"] == pytest.approx(gap)
+        assert list(pf.lots_history["A"]) == [1, 1, 1, 1]
+        with monkeypatch.context() as mp:
+            for available in (True, False):
+                mp.setattr(types, "_VBT_AVAILABLE", available)
+                assert (pf._accessor() is not None) == available
+                assert pf.annual_returns().to_dict() == pytest.approx({2024: -0.1, 2025: 0.1})
+                assert pf.max_drawdown() == pytest.approx(-0.1)
+
+    runner = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}}, slot=slot, frequency="1h")
+    report = extract_results(runner, pf)
+    np.testing.assert_allclose(pf.returns(), [-0.1, 0., 0.1, 0.])
+    assert report["annual_returns"] == pytest.approx({2024: -0.1, 2025: 0.1})
+    assert np.prod([1 + r for r in report["annual_returns"].values()]) - 1 == pytest.approx(report["total_return"])
+    assert report["annual_return"] == pytest.approx(0.99 ** (504 / 4) - 1)
+    assert report["max_drawdown"] == pytest.approx(-0.1)
+    assert report["calmar_ratio"] == pytest.approx(report["annual_return"] / 0.1)
+
+
+def test_equity_first_loss_and_year_prefix() -> None:
+    import vectorbt as vbt
+
+    dates = pd.to_datetime(["2024-02-29", "2024-12-31", "2025-01-02"])
+    cal = SessionCalendar.from_verified_sessions(dates, dates[0], dates[-1], calendar_id="XSHG")
+    slot = SimpleNamespace(calendar=cal, microstructure=SimpleNamespace(execution_profile=None))
+    runner = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}}, slot=slot)
+    for prices in ([90., 90.], [90., 90., 99.], [90., 90., 1.]):
+        pf = vbt.Portfolio.from_orders(
+            pd.Series(prices, index=dates[:len(prices)]), [1., 0., 0.][:len(prices)],
+            price=100., init_cash=100., freq="1d",
+        )
+        report = extract_results(runner, pf)
+        assert report["max_drawdown"] == pytest.approx(min(prices) / 100. - 1)
+        assert report["annual_returns"][2024] == pytest.approx(-0.1)

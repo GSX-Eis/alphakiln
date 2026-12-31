@@ -305,8 +305,14 @@ def _gate_call(cls: type[FactorBase] | tuple[Path, str], name: str, env: Any, *,
 
 def _track_cold_gates(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     from backtest_and_analysis.evaluation import causal_gate as cg_mod
-    runs, orig = [0], cg_mod._snapshot_factor_state
-    monkeypatch.setattr(cg_mod, "_snapshot_factor_state", lambda f: (runs.__setitem__(0, runs[0] + 1), orig(f))[1])
+    # Planning snapshots also run on cache hits. Only cold attempts apply a window.
+    runs, orig = [0], cg_mod._apply_gate_window
+
+    def track(factor, window):
+        runs[0] += 1
+        return orig(factor, window)
+
+    monkeypatch.setattr(cg_mod, "_apply_gate_window", track)
     return runs
 
 

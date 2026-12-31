@@ -13,8 +13,11 @@ Usage:
 """
 
 import argparse
+import json
+import math
 import os
 import sys
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -23,6 +26,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from data_pipeline.loaders.schema_registry import _quote_ident
 from utils.data_store import connect_read_only
 
 try:
@@ -52,6 +56,9 @@ class DataIntegrityChecker:
     # NULL 率警告阈值
     NULL_RATE_WARNING_THRESHOLD = 0.10  # 10%
     NULL_RATE_ERROR_THRESHOLD = 0.50    # 50%
+    KEY_FACTORS = ('val_pe_ratio', 'val_pb_ratio', 'roe_ttm')
+    PRICE_FIELDS = {'open', 'close', 'high', 'low', 'volume', 'money',
+                    'factor', 'high_limit', 'low_limit', 'pre_close'}
     
     def __init__(self, db_path: str = DEFAULT_DB_PATH):
         """
@@ -272,40 +279,80 @@ class DataIntegrityChecker:
     # 检查项 4: 数据质量 - NULL 值比例
     # =========================================================================
     
-    def check_null_rates(self) -> Dict:
-        """
-        检查各列的 NULL 值比例
-        
-        Returns:
-            Dict with NULL rate analysis
-        """
-        print("\n🔍 检查 NULL 值比例...")
-        
-        null_rates = {}
-        
+    def _column_counts(self, table: str) -> Dict:
+        """Count SQL missingness and IEEE values in DuckDB before any Pandas conversion."""
+        types = {name: dtype for name, dtype, *_ in self._fetchall(f"DESCRIBE {table}")}
+        factors = table == 'factor_data'
+        # A halt flag alone cannot mask a bar with recorded trades.
+        placeholder = "FALSE"
+        if {'paused', 'volume', 'money'} <= types.keys():
+            placeholder = "paused = 1 AND volume = 0 AND money = 0"
+        expressions = {}
+        for name, dtype in types.items():
+            if name in self.METADATA_COLS or (not factors and name.lower() not in self.PRICE_FIELDS):
+                continue
+            col = _quote_ident(name)
+            fields = [f"null_count := count(*) - count({col})"]
+            if dtype in ('FLOAT', 'DOUBLE'):
+                fields.extend([
+                    f"nan_count := count(*) FILTER (WHERE isnan({col}))",
+                    f"pos_inf_count := count(*) FILTER (WHERE {col} = 'Inf'::DOUBLE)",
+                    f"neg_inf_count := count(*) FILTER (WHERE {col} = '-Inf'::DOUBLE)",
+                ])
+                if not factors and 'paused' in types and name.lower() != 'factor':
+                    fields.append(f"active_nan_count := count(*) FILTER "
+                                  f"(WHERE ({placeholder}) IS NOT TRUE AND isnan({col}))")
+            expressions[name] = f"struct_pack({', '.join(fields)})"
+
+        if not expressions:
+            return {}
+        row = self._fetchone(f"SELECT count(*), {', '.join(expressions.values())} FROM {table}")
+        total = row[0]
+        counts = dict(zip(expressions, row[1:]))
+        for name, stats in counts.items():
+            for key in ('nan_count', 'pos_inf_count', 'neg_inf_count'):
+                stats.setdefault(key, 0)
+            if factors:
+                rate = stats['null_count'] / total if total else 0
+                stats.update(total_count=total, null_rate=round(rate, 4))
+                if rate >= self.NULL_RATE_ERROR_THRESHOLD:
+                    self.errors.append(f"❌ 因子 {name} NULL 率过高: {rate:.1%}")
+                elif rate >= self.NULL_RATE_WARNING_THRESHOLD:
+                    self.warnings.append(f"⚠️ 因子 {name} NULL 率: {rate:.1%}")
+            invalid = stats['pos_inf_count'] + stats['neg_inf_count']
+            if not factors:
+                invalid += stats.get('active_nan_count', stats['nan_count'])
+            if invalid:
+                self.errors.append(f"❌ {table}.{name}: {invalid} invalid non-finite values")
+        if factors:
+            for name in self.KEY_FACTORS:
+                dtype = types.get(name, '')
+                if (dtype in ('FLOAT', 'DOUBLE', 'INTEGER', 'UINTEGER')
+                        or dtype.endswith('INT') or dtype.startswith('DECIMAL(')):
+                    self._factor_stats(name, counts[name])
+        return counts
+
+    def _factor_stats(self, name: str, stats: Dict) -> None:
+        """Isolate numeric overflow from the counts and from other factors."""
+        col = _quote_ident(name)
         try:
-            # 获取 factor_data 的所有列
-            cols = [c[0] for c in self._fetchall("DESCRIBE factor_data")]
-            factor_cols = [c for c in cols if c not in self.METADATA_COLS]
-            
-            total_count = self._fetchone("SELECT COUNT(*) FROM factor_data")[0]
-            
-            for col in factor_cols:
-                null_count = self._fetchone(f'SELECT COUNT(*) FROM factor_data WHERE "{col}" IS NULL')[0]
-                null_rate = null_count / total_count if total_count > 0 else 0
-                
-                null_rates[col] = {
-                    'null_count': null_count,
-                    'total_count': total_count,
-                    'null_rate': round(null_rate, 4)
-                }
-                
-                # 根据阈值报警
-                if null_rate >= self.NULL_RATE_ERROR_THRESHOLD:
-                    self.errors.append(f"❌ 因子 {col} NULL 率过高: {null_rate*100:.1f}%")
-                elif null_rate >= self.NULL_RATE_WARNING_THRESHOLD:
-                    self.warnings.append(f"⚠️ 因子 {col} NULL 率: {null_rate*100:.1f}%")
-                    
+            mean, variance = self._fetchone(f"""
+                SELECT avg({col}), var_samp({col}) FROM factor_data WHERE isfinite({col})
+            """)
+        except duckdb.OutOfRangeException:
+            mean, variance = None, None
+            self.errors.append(f"❌ factor_data.{name}: sample_variance unavailable (overflow)")
+        if mean is not None and not math.isfinite(mean):
+            mean = None
+            self.errors.append(f"❌ factor_data.{name}: mean unavailable (overflow)")
+        stats.update(mean=mean, sample_variance=variance)
+
+    def check_null_rates(self) -> Dict:
+        """Keep legitimate missing factor observations separate from IEEE values."""
+        print("\n🔍 检查 NULL 值比例...")
+        null_rates = {}
+        try:
+            null_rates = self._column_counts('factor_data')
         except Exception as e:
             self.errors.append(f"NULL 值检查失败: {e}")
             null_rates['error'] = str(e)
@@ -329,11 +376,16 @@ class DataIntegrityChecker:
         quality = {}
         
         try:
+            quality['price_data_daily'] = self._column_counts('price_data_daily')
+            if ('price_data_5m',) in self._fetchall("SHOW TABLES"):
+                quality['price_data_5m'] = self._column_counts('price_data_5m')
+
             # 检查价格数据异常
             # 1. 负价格
             neg_prices = self._fetchone("""
                 SELECT COUNT(*) FROM price_data_daily 
-                WHERE open < 0 OR close < 0 OR high < 0 OR low < 0
+                WHERE (isfinite(open) AND open < 0) OR (isfinite(close) AND close < 0)
+                   OR (isfinite(high) AND high < 0) OR (isfinite(low) AND low < 0)
             """)[0]
             quality['negative_prices'] = neg_prices
             if neg_prices > 0:
@@ -354,32 +406,25 @@ class DataIntegrityChecker:
             
             # 4. 检查 high < low 的异常情况
             hl_anomaly = self._fetchone("""
-                SELECT COUNT(*) FROM price_data_daily WHERE high < low
+                SELECT COUNT(*) FROM price_data_daily WHERE isfinite(high) AND isfinite(low) AND high < low
             """)[0]
             quality['high_less_than_low'] = hl_anomaly
             if hl_anomaly > 0:
                 self.errors.append(f"❌ 发现 {hl_anomaly} 条 high < low 的异常记录")
             
-            # 5. 检查因子值极端异常（超过 ±100 标准差）
-            # 这里只抽查几个关键因子
-            key_factors = ['val_pe_ratio', 'val_pb_ratio', 'roe_ttm']
-            for factor in key_factors:
-                try:
-                    stats = self._fetchone(f'''
-                        SELECT AVG("{factor}"), STDDEV("{factor}") FROM factor_data
-                        WHERE "{factor}" IS NOT NULL
-                    ''')
-                    if stats[0] is not None and stats[1] is not None and stats[1] > 0:
-                        mean, std = stats[0], stats[1]
-                        extreme_count = self._fetchone(f'''
-                            SELECT COUNT(*) FROM factor_data
-                            WHERE "{factor}" IS NOT NULL 
-                            AND (ABS("{factor}" - {mean}) > {std * 100})
-                        ''')[0]
-                        quality[f'{factor}_extreme_values'] = extreme_count
-                except:
-                    pass
-                    
+            rates = self.results.get('null_rates')
+            if rates is None:
+                rates = self.check_null_rates()
+            for factor in self.KEY_FACTORS:
+                stats = rates.get(factor, {})
+                variance = stats.get('sample_variance')
+                if stats.get('mean') is not None and variance is not None and variance > 0:
+                    col = _quote_ident(factor)
+                    quality[f'{factor}_extreme_values'] = self.conn.execute(f"""
+                        SELECT count(*) FROM factor_data
+                        WHERE isfinite({col}) AND abs({col} - ?) > ?
+                    """, [stats['mean'], 100 * variance ** 0.5]).fetchone()[0]
+
         except Exception as e:
             self.errors.append(f"数据质量检查失败: {e}")
             quality['error'] = str(e)
@@ -487,13 +532,29 @@ class DataIntegrityChecker:
         if 'data_quality' in self.results:
             lines.append("【数据质量】")
             dq = self.results['data_quality']
-            if dq.get('negative_prices', 0) == 0:
+            if dq.get('negative_prices') == 0:
                 lines.append("  ✓ 无负价格记录")
-            if dq.get('high_less_than_low', 0) == 0:
+            if dq.get('high_less_than_low') == 0:
                 lines.append("  ✓ 无 high < low 异常")
-            lines.append(f"  ℹ️ 停牌记录数: {dq.get('paused_records', 'N/A'):,}")
+            if 'paused_records' in dq:
+                lines.append(f"  ℹ️ 停牌记录数: {dq['paused_records']:,}")
             lines.append("")
         
+        dq = self.results.get('data_quality', {})
+        for table, columns in (
+            ('price_data_daily', dq.get('price_data_daily', {})),
+            ('price_data_5m', dq.get('price_data_5m', {})),
+            ('factor_data', self.results.get('null_rates', {})),
+        ):
+            for name, stats in columns.items():
+                if not isinstance(stats, dict):
+                    continue
+                line = (f"  {table}.{name}: NULL={stats['null_count']}, NaN={stats['nan_count']}, "
+                        f"+Inf={stats['pos_inf_count']}, -Inf={stats['neg_inf_count']}")
+                if 'sample_variance' in stats:
+                    line += f", mean={stats['mean']}, sample_variance={stats['sample_variance']}"
+                lines.append(line)
+
         # NULL 值统计 (仅显示警告级别以上的)
         if 'null_rates' in self.results:
             lines.append("【NULL 值统计】")
@@ -600,12 +661,13 @@ def main():
     checker = DataIntegrityChecker(db_path=args.db_path)
     
     try:
-        checker.run_all_checks()
+        with redirect_stdout(sys.stderr if args.json else sys.stdout):
+            checker.run_all_checks()
         report = checker.generate_report()
         
         if args.json:
-            import json
-            print(json.dumps(checker.results, indent=2, ensure_ascii=False, default=str))
+            print(json.dumps({**checker.results, "errors": checker.errors, "warnings": checker.warnings},
+                             indent=2, ensure_ascii=False, default=str, allow_nan=False))
         else:
             print(report)
         
@@ -613,7 +675,7 @@ def main():
         if args.output_report:
             with open(args.output_report, 'w', encoding='utf-8') as f:
                 f.write(report)
-            print(f"\n📄 报告已保存到: {args.output_report}")
+            print(f"\n📄 报告已保存到: {args.output_report}", file=sys.stderr if args.json else sys.stdout)
         
         # 返回码: 有错误返回1，仅警告返回0
         return 1 if checker.errors else 0

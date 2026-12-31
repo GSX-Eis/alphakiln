@@ -324,6 +324,9 @@ class DuckDBPriceImporter:
                 f"CASE WHEN {stock_code_expr} IN ({no_factor_codes_sql}) "
                 "THEN 1.0 ELSE CAST(factor AS DOUBLE) END"
             )
+        # DuckDB compares NaNs as equal. Normalize missing factors before deduplication.
+        if "factor" in all_columns:
+            factor_expr = f"NULLIF({factor_expr}, 'NaN'::DOUBLE)"
         paths_sql = _sql_path_list(filepaths)
 
         if freq_type == "5m":
@@ -399,6 +402,17 @@ class DuckDBPriceImporter:
         if freq_type != "5m":
             payload_cols.extend(["paused", "high_limit", "low_limit", "pre_close"])
         payload_cols.append("factor")
+
+        # SQL NULL stays unknown, while IEEE NaN and either infinity fail the batch.
+        invalid = " OR ".join(f"NOT isfinite({col})" for col in payload_cols)
+        bad_key = self.conn.execute(f"""
+            SELECT stock_code, date FROM _price_stage_raw
+            WHERE {invalid}
+            LIMIT 1
+        """).fetchone()
+        if bad_key:
+            raise ValueError(f"Non-finite price payload for {bad_key[0]} at {bad_key[1]}")
+
         payload_expr = "struct_pack(" + ", ".join(
             f"{col} := {col}" for col in payload_cols
         ) + ")"

@@ -269,3 +269,82 @@ def test_nere3265_import_qlib_linear_model_preserves_global_rng_state():
     a = (np.random.rand(), random.random())
     reloaded.set_random_seed(7)
     assert (np.random.rand(), random.random()) == a
+
+
+def _rank_panel():
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    days = pd.bdate_range("2024-01-02", periods=18)
+    keys = pd.MultiIndex.from_product([days, list("ABCDE")], names=["datetime", "instrument"])
+    signal = np.tile(np.arange(5.), len(days))
+    raw = pd.Series((signal - 2) / 100, index=keys)
+    rank = raw.groupby(level=0).rank(pct=True) - 0.6
+    data = FactorPilotDataset(
+        pd.DataFrame({"x": signal}, index=keys), rank.to_frame("target"),
+        {"train": (days[0], days[-1]), "valid": (days[-1], days[-1])},
+    )
+    data.raw_returns = raw.iloc[::-1].copy()
+    cfg = {
+        "param_search_metric": "topk_return", "top_k_size": 1, "cv_n_jobs": 1,
+        "lasso_cv_folds": 2, "lasso_alpha_range": [0.001], "l1_ratio_range": [0.5],
+        "_label_exit_dates": dict(zip(days, days + pd.Timedelta(days=1))),
+    }
+    return data, cfg
+
+
+@pytest.mark.parametrize("model", ["lasso", "ridge", "elasticnet", "quantile_elasticnet"])
+def test_rank_cv_return_scale(model):
+    data, cfg = _rank_panel()
+    cfg["model_type"] = model
+    first = QlibLinearWrapper(cfg).fit(data)
+    data.raw_returns *= 10
+    data.label_df["target"] = data.raw_returns.groupby(level=0).rank(pct=True) - 0.6
+    scaled = QlibLinearWrapper(cfg).fit(data)
+    assert first["cv_score"] == pytest.approx(0.02)
+    assert scaled["cv_score"] == pytest.approx(0.20)
+    assert scaled["coefficients"] == first["coefficients"]
+    assert first["coefficients"]["x"] > 0
+
+
+@pytest.mark.parametrize("custom", [True, False], ids=["grid", "rerank"])
+def test_rank_cv_tail_reverses_selection(custom):
+    data, cfg = _rank_panel()
+    days = data.feature_df.index.levels[0]
+    # E disappears twice, re-enters and suffers a tail loss on the final day.
+    data.raw_returns = data.raw_returns.drop((days[7], "E"))
+    data.raw_returns.loc[(days[12], "E")] = np.inf
+    data.raw_returns.loc[(days[-1], "E")] = -0.9
+    data.label_df.loc[days[-1], "target"] = [-0.2, 0., 0.2, 0.4, -0.4]
+    cfg.update(lasso_use_cv=custom, lasso_alpha_range=[0.001, 10.], n_alphas=2,
+               eval_truncate_bottom_pct=0.3, rerank_top_m=2)
+    result = QlibLinearWrapper(cfg).fit(data)
+    # Small alpha picks E (D when E is absent), all tied predictions pick A.
+    assert result["alpha"] == pytest.approx(10.)
+    assert result["cv_score" if custom else "rerank_score"] == pytest.approx(-0.02)
+    if custom:
+        assert result["cv_results"][0]["score"] == pytest.approx((9 * .02 + 2 * .01 - .90) / 12)
+
+
+@pytest.mark.parametrize("model", ["lasso", "elasticnet"])
+def test_rank_cv_requires_raw_returns(model):
+    data, cfg = _rank_panel()
+    cfg["model_type"] = model
+    data.raw_returns[:] = np.nan
+    for custom in (True, False):
+        with pytest.raises(ValueError, match="No finite topk_return"):
+            QlibLinearWrapper(dict(cfg, lasso_use_cv=custom, eval_truncate_bottom_pct=.2)).fit(data)
+    del data.raw_returns
+    with pytest.raises(ValueError, match="raw_returns"):
+        QlibLinearWrapper(cfg).fit(data)
+
+
+def test_rank_cv_net_dsr_charges_reentry_turnover():
+    data, cfg = _rank_panel()
+    cfg.update(param_search_metric="net_topk_dsr", cv_cost_rate=0.012)
+    days = data.feature_df.index.levels[0]
+    # Each validation fold holds E, D, D, E, E, E after removing unavailable keys.
+    data.raw_returns = data.raw_returns.drop([(days[i], "E") for i in (7, 8, 13, 14)])
+    result = QlibLinearWrapper(cfg).fit(data)
+    net = pd.Series([.02, .01, .01, .02, .02, .02]) - .012 * np.array([1, 2, 0, 2, 0, 0])
+    expected = CVMetricEvaluator("net_topk_dsr", cfg)._deflated_sharpe_from_returns(net)
+    assert result["cv_score"] == pytest.approx(expected)

@@ -78,3 +78,108 @@ def test_history_preserves_parent_checks_and_retries(tmp_path, monkeypatch, kind
             load_history(kind, tmp_path / 'wrong-mode.duckdb', downloads)
     pd.testing.assert_frame_equal(after, read_reference(live, DataRef(**result['results'][0]['ref'])))
     assert not source.exists()
+
+
+@pytest.mark.parametrize('field,bad', [
+    ('value', 'NaN'), ('value', '-inf'), ('asof_date', 'inf'), ('published', '-infinity'),
+])
+def test_nonfinite_analyst_before_dedup(tmp_path, field, bad):
+    db = tmp_path / 'analyst.duckdb'
+    table = 'regime_all_a_analyst_consensus_daily'
+    columns = ['stock_code', 'asof_date', 'forecast_year_level', 'source_id', 'value', 'published']
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(f'CREATE TABLE {table}(stock_code VARCHAR, asof_date DATE, forecast_year_level INTEGER, '
+                     'source_id BIGINT, value DOUBLE, published TIMESTAMP)')
+    valid = ['A', '2016-01-04', 1, 2, None, None]
+    invalid = ['A', '2016-01-04', 1, 1, 42, None]
+    invalid[columns.index(field)] = bad
+    download(tmp_path, 'analyst', columns, [valid, invalid])
+    with pytest.raises(ValueError, match='non-finite'):
+        load_history('analyst', db, tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        assert conn.execute(f'SELECT * FROM {table}').fetchall() == []
+    download(tmp_path, 'analyst', columns, [valid])
+    load_history('analyst', db, tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        assert conn.execute(f'SELECT source_id,value,published FROM {table}').fetchall() == [(2, None, None)]
+
+
+@pytest.mark.parametrize('buy_value,buy_rate', [(1e308, None), (1, 'Inf')], ids=['overflow', 'source'])
+def test_nonfinite_billboard_rate_prevents_replacement(tmp_path, buy_value, buy_rate):
+    db = tmp_path / 'billboard.duckdb'
+    with duckdb.connect(str(db)) as conn:
+        conn.execute('CREATE TABLE billboard_events(stock_code VARCHAR,date DATE,direction VARCHAR,rank INTEGER,'
+                     'abnormal_code VARCHAR,sales_depart_name VARCHAR,buy_value DOUBLE,sell_value DOUBLE,'
+                     'amount DOUBLE,buy_rate DOUBLE,sell_rate DOUBLE)')
+        conn.execute("INSERT INTO billboard_events VALUES ('A','2019-01-02','buy',1,'x','d',1,1,10,10,10)")
+        columns = [row[0] for row in conn.execute('DESCRIBE billboard_events').fetchall()]
+    download(tmp_path, 'billboard', columns, [
+        ['A', '2019-01-02', 'buy', 1, 'x', 'd', 2, 1, 10, 20, 10],
+        ['B', '2019-01-02', 'buy', 2, 'y', 'd', buy_value, 1, 1, buy_rate, None],
+    ])
+    with pytest.raises(ValueError, match='non-finite'):
+        load_history('billboard', db, tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        assert conn.execute('SELECT stock_code,buy_rate FROM billboard_events').fetchall() == [('A', 10)]
+
+
+@pytest.mark.parametrize('key,clock,bad', [
+    ('cninfo_material_litigation', 'announcement_timestamp_ms', 'inf'),
+    ('cninfo_material_litigation', 'announcement_timestamp_ms', 'NaN'),
+    ('csrc_issuer_penalty', 'publication_timestamp', '-inf'),
+    ('csrc_issuer_penalty', 'publication_date', 'infinity'),
+    ('csrc_issuer_penalty', 'decision_document_date', '-inf'),
+    ('csrc_issuer_penalty', 'decision_document_date', '+Inf'),
+    ('exchange_final_discipline', 'publication_timestamp', 'inf'),
+])
+def test_nonfinite_event_clock_rolls_back(tmp_path, key, clock, bad):
+    from data_pipeline.loaders._regime_events import REGIME_EVENT_SPECS, import_regime_events
+    from data_pipeline.loaders.tests.test_import_batch_validation import _REGIME_EVENT_FIXTURES
+
+    _, filename, header, rows, *_ = _REGIME_EVENT_FIXTURES[key]
+    db = tmp_path / 'events.duckdb'
+    source = tmp_path / filename
+    source.write_text(f'{header}\n{rows[0]}\n', encoding='utf-8')
+    import_regime_events(key, tmp_path, db)
+    invalid = rows[2].split(',')
+    invalid[header.split(',').index(clock)] = bad
+    source.write_text('\n'.join([header, rows[1], ','.join(invalid)]) + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='invalid'):
+        import_regime_events(key, tmp_path, db)
+    with duckdb.connect(str(db)) as conn:
+        spec = REGIME_EVENT_SPECS[key]
+        assert conn.execute(f'SELECT title FROM {spec.table_name}').fetchall() == [
+            (rows[0].split(',')[header.split(',').index('title')],)]
+
+
+@pytest.mark.parametrize("rate,bad", [("buy_rate", "Inf"), ("sell_rate", "-Inf"), ("buy_rate", "NaN")])
+def test_billboard_rejects_nonfinite_rate_in_later_partition(tmp_path, rate, bad):
+    db = tmp_path / "billboard.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE billboard_events(stock_code VARCHAR,date DATE,direction VARCHAR,"
+                     "rank INTEGER,abnormal_code VARCHAR,sales_depart_name VARCHAR,buy_value DOUBLE,"
+                     "sell_value DOUBLE,amount DOUBLE,buy_rate DOUBLE,sell_rate DOUBLE)")
+        conn.execute("INSERT INTO billboard_events VALUES ('A','2019-01-02','buy',1,'x','d',1,1,10,10,10)")
+        cols = [row[0] for row in conn.execute("DESCRIBE billboard_events").fetchall()]
+    download(tmp_path, "billboard", cols[:-2], [])
+    def partition(year, fields, row):
+        path = tmp_path / f"billboard_{year}.csv.gz"
+        pd.DataFrame([row], columns=fields).to_csv(path, index=False)
+        path.with_suffix(".manifest.json").write_text(json.dumps({
+            "validated": True, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }))
+
+    partition(2018, cols[:-2], ["B", "2018-01-02", "buy", 1, "x", "d", 2, 1, 10])
+    current = ["A", "2019-01-02", "buy", 1, "x", "d", 3, 1, 10]
+    partition(2019, cols[:-2] + [rate], [*current, bad])
+    with pytest.raises(ValueError, match="non-finite"):
+        load_history("billboard", db, tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        assert conn.execute("SELECT buy_value,buy_rate FROM billboard_events").fetchall() == [(1, 10)]
+
+    partition(2019, cols, [*current, 20, None])
+    load_history("billboard", db, tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        assert conn.execute(
+            "SELECT stock_code,buy_rate,sell_rate FROM billboard_events ORDER BY 1"
+        ).fetchall() == [("A", 30, 10), ("B", 20, 10)]

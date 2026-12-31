@@ -13,6 +13,19 @@ import logging
 from scipy.stats import skew, kurtosis, norm
 
 
+RETURN_METRICS = {
+    "top_k", "topk_return", "sharpe", "topk_sharpe", "deflated_sharpe", "net_topk_dsr", "gt_score",
+}
+
+
+def aligned_returns(raw_returns: Optional[pd.Series], index: pd.MultiIndex) -> np.ndarray:
+    """Keep panel positions intact until the evaluator filters the scoring universe."""
+    if raw_returns is None:
+        raise ValueError("Return-based selection requires keyed raw_returns")
+    values = raw_returns.reindex(index).to_numpy(dtype=float, na_value=np.nan)
+    return np.where(np.isfinite(values), values, np.nan)
+
+
 class CVMetricEvaluator:
     """
     Cross-validation metric evaluator for parameter search
@@ -32,10 +45,7 @@ class CVMetricEvaluator:
       are irrelevant to portfolio returns.
     """
     
-    SUPPORTED_METRICS = {
-        "top_k", "topk_return", "ic", "sharpe", "topk_sharpe", "r2",
-        "deflated_sharpe", "net_topk_dsr", "gt_score"
-    }
+    SUPPORTED_METRICS = RETURN_METRICS | {"ic", "r2"}
     
     def __init__(
         self,
