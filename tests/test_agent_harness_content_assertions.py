@@ -1389,3 +1389,36 @@ def test_resolve_effective_analysis_config_rejects_invalid_factor_id(bad_cfg):
 
     with pytest.raises(ValueError, match="factor_id"):
         resolve_effective_analysis_config(bad_cfg, default_config={})
+
+
+@pytest.mark.parametrize("drawdown", [-1.2, -1.0])
+def test_harness_accepts_recorded_bankruptcy(tmp_path, drawdown):
+    from tools.agent_harness.run_result import expected_backtest_trials
+
+    config = {
+        "synthesis_methods": {"principal": {"method": "pca", "n_components": 1}},
+        "output_settings": {"composite_factor_prefix": "combo"},
+        "performance_evaluation": {"top_k_strategy": {"enabled": True}},
+    }
+    trial, = expected_backtest_trials(config)
+    status = dict(status="undefined", reason="nonpositive_futures_nav", n_obs=2,
+                  basis={"freq": "1D", "year_freq": "240D"})
+    row = dict(trial, annual_return=None, calmar_ratio=None, sharpe_ratio=-1.0,
+               total_return=-0.4, max_drawdown=drawdown, metric_status={"calmar_ratio": status})
+    metrics = {"backtest_runs": [row], "ic_summaries": [synthesis_item("principal", trial["factor_name"])]}
+    actual = bound(tmp_path, "factor-synthesis", metrics, config_payload=config)
+    assert actual["backtest_summary"]["backtest_signature"]["annual_return"] is None
+    assert actual["backtest_summary"]["backtest_signature"]["max_drawdown"] == drawdown
+
+    for invalid in (
+        *({k: v for k, v in row.items() if k != key} for key in ("annual_return", "calmar_ratio")),
+        *(dict(row, max_drawdown=d) for d in (-0.99, False, float("nan"), float("inf"), float("-inf"))),
+        dict(row, metric_status={}),
+        dict(row, metric_status={"calmar_ratio": dict(status, basis={})}),
+        dict(row, metric_status={"calmar_ratio": dict(status, status="insufficient_sample")}),
+        dict(row, metric_status={"calmar_ratio": dict(status, reason="zero_drawdown")}),
+        dict(row, calmar_ratio=0.0),
+        dict(row, sharpe_ratio=None),
+    ):
+        with pytest.raises(ValueError, match="backtest_metrics_missing"):
+            bound(tmp_path, "factor-synthesis", dict(metrics, backtest_runs=[invalid]), config_payload=config)

@@ -653,3 +653,35 @@ def test_market_db_runner_gate_window(monkeypatch, raw):
         assert flag not in forwarded
     else:
         assert forwarded[forwarded.index(flag) + 1] == raw
+
+
+@pytest.mark.parametrize("drawdown", [-1.2, -1.0])
+def test_bundle_performance_accepts_recorded_bankruptcy(tmp_path, drawdown):
+    from dataclasses import replace
+    from factor_synthesis.orchestration.bundle_emitter import _performance_summary
+    from factor_synthesis.strategy_bundle import StrategyBundleError, load_strategy_bundle
+
+    bundle, sources = _make_sample_strategy_bundle(tmp_path)
+    status = dict(status="undefined", reason="nonpositive_futures_nav", n_obs=2,
+                  basis={"freq": "1D", "year_freq": "240D"})
+    row = dict(bundle.performance_summary, annual_return=None, calmar_ratio=None,
+               total_return=-0.4, max_drawdown=drawdown, metric_status={"calmar_ratio": status})
+    summary = _performance_summary(row)
+    with pytest.raises(StrategyBundleError, match="bundle_hash mismatch"):
+        replace(bundle, performance_summary=summary)
+    result = replace(bundle, performance_summary=summary, bundle_hash="")
+    assert result.performance_summary["annual_return"] is None
+    assert result.performance_summary["max_drawdown"] == drawdown
+    path = write_strategy_bundle(result, tmp_path / "bundle", source_files=sources)
+    assert load_strategy_bundle(path).performance_summary == result.performance_summary
+
+    for invalid in (
+        {k: v for k, v in row.items() if k != "annual_return"},
+        dict(row, metric_status={}),
+        dict(row, metric_status={"calmar_ratio": dict(status, reason="zero_drawdown")}),
+        dict(row, max_drawdown=-0.99),
+        dict(row, calmar_ratio=0.0),
+        dict(row, annual_turnover=None),
+    ):
+        with pytest.raises(StrategyBundleError, match="performance_summary"):
+            replace(bundle, performance_summary=invalid, bundle_hash="")

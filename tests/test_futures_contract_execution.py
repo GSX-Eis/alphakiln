@@ -2265,3 +2265,29 @@ def test_record_annual_report_and_validation(record_portfolio, close, last, tmp_
     summary.pop("metric_status")
     with pytest.raises(RuntimeError, match="backtest_metrics_missing"):
         validate_synthesis_backtest_outcomes(synth, "demo", {}, [summary])
+
+
+@pytest.mark.parametrize("opening", [90., 0., -20.])
+def test_record_session_year_prefix_with_overnight_recovery(opening):
+    from factor_synthesis.vectorbt_adapter.futures.types import FuturesPortfolio
+
+    bars = pd.to_datetime(["2025-12-30T22:00Z", "2025-12-31T22:00Z", "2026-01-01T02:00Z"])
+    sessions = pd.to_datetime(["2025-12-31", "2026-01-01", "2026-01-01"])
+
+    def make(values):
+        nav = pd.Series(values, index=bars[:len(values)], dtype=float)
+        prev = nav.shift(fill_value=100.)
+        returns = (nav / prev.where(prev > 0.) - 1.).fillna(0.)
+        return FuturesPortfolio(
+            equity=nav, returns=returns, asset_values=nav.to_frame("A"), orders=pd.DataFrame(),
+            trades=pd.DataFrame(), trade_count=0, win_rate=0., logs=pd.DataFrame(), init_cash=100.,
+            vbt_freq="1h", year_freq="240D", lots_history=nav.to_frame("A") * 0.,
+            margin_used=nav * 0., margin_utilization=nav * 0., roll_events=[],
+            liquidation_events=[], diagnostics={}, session_dates=sessions[:len(values)],
+        ).annual_returns()
+
+    prefix = make([opening])
+    for last in (-20., 50.):
+        years = make([opening, 0., last])
+        assert years[2025] == pytest.approx(prefix[2025])
+        assert years[2026] == pytest.approx(last / opening - 1.) if opening > 0. else pd.isna(years[2026])

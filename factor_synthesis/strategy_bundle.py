@@ -12,7 +12,12 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
 
-from utils.contracts.execution_result import RATIO_KEYS, UNAVAILABLE_RATIO_STATUSES, valid_ratio_status
+from utils.contracts.execution_result import (
+    RATIO_KEYS,
+    UNAVAILABLE_RATIO_STATUSES,
+    has_undefined_futures_annual_return,
+    valid_ratio_status,
+)
 from utils.market_db.identity import market_db_identity
 from utils.slots.contracts import ExecutionProfile
 from utils.time_axis import Frequency
@@ -528,6 +533,8 @@ class StrategyBundle:
                 raise StrategyBundleError(f"invalid performance_summary.metric_status[{key!r}]")
         for key in _REQUIRED_PERFORMANCE_KEYS:
             val = perf_frozen[key]
+            if key == "annual_return" and has_undefined_futures_annual_return(perf_frozen):
+                continue
             if key in statuses:
                 continue
             if type(val) not in (int, float) or not math.isfinite(float(val)):

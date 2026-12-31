@@ -66,6 +66,24 @@ def valid_ratio_status(entry: Any) -> bool:
     )
 
 
+def has_undefined_futures_annual_return(result: Mapping[str, Any]) -> bool:
+    """Require explicit evidence of non-positive futures NAV for a null annual return."""
+    if "annual_return" not in result or result["annual_return"] is not None:
+        return False
+    drawdown = result.get("max_drawdown")
+    statuses = result.get("metric_status")
+    if not isinstance(statuses, Mapping) or "calmar_ratio" not in statuses:
+        return False
+    entry = statuses["calmar_ratio"]
+    return (
+        _is_finite_real(drawdown) and drawdown <= -1.0
+        and "calmar_ratio" in result and result["calmar_ratio"] is None
+        and valid_ratio_status(entry)
+        and entry["status"] == "undefined"
+        and entry["reason"] == "nonpositive_futures_nav"
+    )
+
+
 def backtest_metric_errors(result: Mapping[str, Any]) -> list[str]:
     """Check reported values for backtest completion, independent of ranking eligibility."""
     errors = []
@@ -81,6 +99,8 @@ def backtest_metric_errors(result: Mapping[str, Any]) -> list[str]:
         elif entry["status"] == "error" or result[key] is not None:
             errors.append(f"{key} ({entry['status']}: {entry['reason']})")
     for key in ("annual_return", "sharpe_ratio", "max_drawdown"):
+        if key == "annual_return" and has_undefined_futures_annual_return(result):
+            continue
         if key == "sharpe_ratio" and key in statuses:
             continue
         value = result.get(key)
