@@ -168,6 +168,19 @@ def _bar(date, **values):
     return ["a", date, *fields.values()]
 
 
+def test_missing_adjustment_factor_is_sql_null(monthly):
+    db, write = monthly
+    part = write([
+        _bar("2019-01-04 15:00"),
+        _bar("2019-01-07 09:35", factor="NaN"),
+    ])
+    assert import_partition(db, part)["inserted"] == 2
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT factor, factor IS NULL FROM price_data_5m ORDER BY date"
+        ).fetchall() == [(1.0, False), (None, True)]
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -180,6 +193,7 @@ def _bar(date, **values):
         {"low": -1},
         {"high": 0},
         {"factor": "Inf"},
+        {"factor": "-Inf"},
         {"factor": -1},
         {"high": "invalid"},
         {"volume": 1.5},
@@ -214,16 +228,19 @@ def test_unrepairable_backfill_rolls_back(monthly, missing):
     assert not (part / "imported.json").exists()
 
 
-def test_deferred_refresh_cannot_publish_corrupt_factor(monthly):
+@pytest.mark.parametrize("defer_factors,source_factor", [(True, 1), (False, "NaN")])
+def test_backfill_cannot_leave_corrupt_factor(monthly, defer_factors, source_factor):
     db, write = monthly
     with duckdb.connect(str(db)) as conn:
         conn.execute(
             """INSERT INTO price_data_5m VALUES
             ('a','2019-01-07 09:35',10,10,10,10,100,1000,'Inf')"""
         )
-    part = write([_bar("2019-01-07 09:35")])
+    part = write([_bar("2019-01-04 15:00"), _bar("2019-01-07 09:35", factor=source_factor)])
     with pytest.raises(ValueError, match="repair"):
-        import_partition(db, part, defer_factors=True)
+        import_partition(db, part, defer_factors=defer_factors)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute("SELECT factor FROM price_data_5m").fetchall() == [(float("inf"),)]
     assert not (part / "imported.json").exists()
 
 

@@ -56,7 +56,7 @@ def _stage_prices(conn, directory, expected_rows):
                cast(open AS DOUBLE) AS open, cast(close AS DOUBLE) AS close,
                cast(high AS DOUBLE) AS high, cast(low AS DOUBLE) AS low,
                try_cast(volume AS BIGINT) AS volume, cast(money AS DOUBLE) AS money,
-               cast(factor AS DOUBLE) AS factor,
+               nullif(cast(factor AS DOUBLE), 'NaN'::DOUBLE) AS factor,
                (volume IS NOT NULL AND (try_cast(volume AS BIGINT) IS NULL
                   OR cast(volume AS DOUBLE)<0
                   OR abs(cast(volume AS DOUBLE)-round(cast(volume AS DOUBLE)))>1e-6))
