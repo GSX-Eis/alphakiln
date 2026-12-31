@@ -6777,6 +6777,7 @@ def _verify_panel_route_factor(
     raw = _clip_gate_panel(factor, raw, window)
     if raw.empty:
         return _insufficient_observed_rejection()
+    state["panel_has_pit_column"] = pit_factor_col in raw.columns
     ctx = _prepare_panel_verification_context(
         factor, raw, target=window.target, n_truncations=n_truncations, rng=rng, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
     )
@@ -7712,13 +7713,17 @@ def _window_shortfall(outcome: tuple, state: Mapping[str, Any], meta: Mapping[st
     window = state["window"]
     if not state.get("finite"):
         return "insufficient_gate_evidence"
+    # A negative I7 verdict stops sampling and forces replay for dynamic PIT bars.
+    if outcome[8] is False and meta["bar_grid"] and meta["has_pit_fallback"] and meta["policy"] == "dynamic_pit":
+        return None
     avail = max(1, state.get("active_interior_count", 0)) if window.short_history else 3
     trunc = sum(row["completed"] for row in _comparison_rows(outcome[2], state["truncation"]))
     pit = sum(row["completed"] for row in _comparison_rows(outcome[3], state["pit"]))
-    pit_short = meta["pit_required"] and pit < min(n_pit_samples, 2, avail)
+    pit_required = meta["pit_required"] and state.get("panel_has_pit_column", True)
+    pit_short = pit_required and pit < min(n_pit_samples, 2, avail)
     # Target-only PIT panels are evaluated by per-date replay at execution time.
     target_only = (
-        meta["pit_required"] and not meta["bar_grid"] and not pit_short and bool(outcome[2])
+        pit_required and not meta["bar_grid"] and not pit_short and bool(outcome[2])
         and all(state["truncation"].get(c) == "missing_target" for c in outcome[2])
     )
     last_only = (

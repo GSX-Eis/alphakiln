@@ -4495,6 +4495,7 @@ def test_nere3564_c3a_lazy_gate_no_degradation(
             monkeypatch.setattr(fac, "_slot_clock", _forbid_eager_clock)
             gate = verify_factor_causality(fac, n_truncations=1, n_pit_samples=1, seed=7, use_cache=False)
             assert gate.price_scale_invariant is False and gate.resolved_mode == "pit_replay"
+            assert gate.ok and gate.causal_passed and not gate.fast_path_allowed
         elif case == "stage1_leak":
             base_ts = _make_two_stage_5min_factor(chunk_sessions=4, window_days=2, with_calculate_factor=False)
 

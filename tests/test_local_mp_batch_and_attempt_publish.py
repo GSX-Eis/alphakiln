@@ -911,7 +911,8 @@ def test_worker_crash_isolated_retry_recovers_cleanly(
     tasks_rec = [FactorBatchTask("flaky_f", "1d", "pool_cn", {**base_payload, "crash_first": True})]
     res_rec = run_local_mp_batch(
         tasks_rec, store=store_rec, run_id="run_rec", factor_factory=_crash_once_factor_factory,
-        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=256, causal_gate_window_years="full"),
+        # Cold Linux retries can reserve over 256 MiB of additional address space during verification.
+        config=LocalMpBatchConfig(max_workers=2, worker_memory_limit_mb=320, causal_gate_window_years="full"),
         duckdb_path=db_path, calendar=cal,
     )
     assert res_rec.ok is True
