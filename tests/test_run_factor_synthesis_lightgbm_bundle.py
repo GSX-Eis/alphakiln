@@ -225,14 +225,15 @@ def test_build_algorithm_model_evidence_keeps_removed_factor_without_coefficient
     assert removed["removed"] is True
 
 
+@pytest.mark.parametrize("search", [False, True])
 def test_lightgbm_bundle_export_and_vectorbt_replay_parity(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, search
 ) -> None:
     """[I5] Bundle payload carries postprocess/preprocess metadata for exact VectorBT replay."""
     monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
     monkeypatch.setenv("QUANT_EXECUTION_DIR", str(tmp_path / "model-tracking"))
     try:
-        _run_lightgbm_bundle_export_and_vectorbt_replay_parity(tmp_path)
+        _run_lightgbm_bundle_export_and_vectorbt_replay_parity(tmp_path, search)
     finally:
         from factor_synthesis.qlib_adapter.qlib_lgb_model import QLIB_LGB_AVAILABLE, _QLIB_INITIALIZED
 
@@ -242,7 +243,7 @@ def test_lightgbm_bundle_export_and_vectorbt_replay_parity(
             R.end_exp()
 
 
-def _run_lightgbm_bundle_export_and_vectorbt_replay_parity(tmp_path) -> None:
+def _run_lightgbm_bundle_export_and_vectorbt_replay_parity(tmp_path, search) -> None:
     rng = np.random.default_rng(31)
     dates = pd.bdate_range("2025-02-03", periods=28)
     stocks = [f"S{i:02d}" for i in range(10)]
@@ -294,6 +295,8 @@ def _run_lightgbm_bundle_export_and_vectorbt_replay_parity(tmp_path) -> None:
         "lgb_n_jobs": 1,
         "lgb_random_state": 42,
     }
+    if search:
+        cfg.update(lgb_enable_param_search=True, lgb_param_search_metric="ic", lgb_search_n_candidates=1)
     scores, model_info = run_lightgbm_synthesis(
         synth, panel, labels, train_start, train_end, cfg, output_dir=str(tmp_path), daily_pools=daily_pools
     )
@@ -309,6 +312,11 @@ def _run_lightgbm_bundle_export_and_vectorbt_replay_parity(tmp_path) -> None:
     assert index_models[0]["postprocess_cs_standardize"] is True
     assert index_models[0]["standardization_method"] == {"ALL": "rank_zscore"}
     assert index_models[0]["blend_with_original_ratio"] == pytest.approx(0.5)
+    if search:
+        selection = index_models[0]["selection"]
+        assert selection["cv_metric"] == "ic"
+        assert selection["cv_score"] == model_info["param_search_info"]["best_final_score"]
+        assert selection["effective_periods_per_year"] is None
 
     bundle_path = tmp_path / "lgb_bundle.json"
     import json
@@ -1002,3 +1010,97 @@ def test_hourly_selection_evidence(tmp_path, monkeypatch, gap, winners):
                         periods_per_year=p, target_period=1, effective_periods_per_year=p,
                         lgb_max_overfitting_gap=gap, top3_results=search["top3_results"])
         assert {key: selection[key] for key in expected} == expected
+
+
+@pytest.fixture
+def lgb_search_panel():
+    days = pd.bdate_range("2026-03-02", periods=40)
+    index = pd.MultiIndex.from_product([days, list("ABCDEF")], names=["date", "stock_code"])
+    rng = np.random.default_rng(3846)
+    panel = pd.DataFrame({"alpha": rng.normal(size=len(index))}, index=index)
+    labels = .01 * (panel.alpha + rng.normal(size=len(index)))
+    cfg = dict(lgb_enable_param_search=True, lgb_search_n_candidates=1, top_k_size=2,
+               lgb_n_jobs=1, lgb_n_estimators=5, lgb_min_child_samples=2, target_period=1,
+               _label_exit_dates=dict(zip(days, days[1:])))
+    return days, panel, labels, cfg
+
+
+@pytest.mark.parametrize("metric", [
+    "mse", "rmse", "ic", "top_k", "topk_return", "deflated_sharpe", "net_topk_dsr",
+])
+def test_lgb_non_annualized_param_search_requires_no_periods_per_year(lgb_search_panel, metric):
+    from factor_synthesis.qlib_adapter import DataConverter, QlibLGBWrapper
+
+    days, panel, labels, cfg = lgb_search_panel
+    dataset = DataConverter.create_dataset_from_factors(
+        panel, labels, days[0], days[24], days[26], days[34], days[35], days[-1],
+    )
+    dataset.raw_returns = dataset.label_df.iloc[:, 0]
+    cfg.update(lgb_param_search_metric=metric)
+    info = QlibLGBWrapper(cfg).fit(dataset)
+    search = info["param_search_info"]
+    assert search["metric"] == metric and np.isfinite(search["best_final_score"])
+    assert search.get("effective_periods_per_year") is None
+    explicit = QlibLGBWrapper(dict(cfg, periods_per_year=8760)).fit(dataset)["param_search_info"]
+    assert explicit["effective_periods_per_year"] == 8760
+    assert explicit["top3_results"] == search["top3_results"]
+
+
+@pytest.mark.parametrize("metric", ["ic", "net_topk_dsr", "sharpe", "topk_sharpe", "gt_score", None])
+def test_lgb_skip_windows_require_annualization_only_for_sharpe(lgb_search_panel, metric):
+    days, panel, labels, cfg = lgb_search_panel
+    synth = SimpleNamespace(
+        config=dict(rolling_window=dict(predict_window_days=10, min_train_samples=10),
+                    label_definition={"mode": "next_rebalance_open"}, calendar_filters={"skip_months": [2]}),
+        logger=logging.getLogger(__name__), _apply_feature_preprocessing=apply_feature_preprocessing,
+        frequency="1d",
+    )
+    if metric is None:
+        cfg.update(lgb_enable_param_search=False, lgb_custom_objective="sharpe_surrogate")
+    else:
+        cfg.update(lgb_param_search_metric=metric)
+    window = str(days[0].date()), str(days[31].date())
+    if metric not in {"ic", "net_topk_dsr"}:
+        with pytest.raises(ValueError, match="skip windows"):
+            run_lightgbm_synthesis(synth, panel, labels, *window, cfg)
+        return
+
+    prefix, first = run_lightgbm_synthesis(synth, panel.loc[:days[35]], labels.loc[:days[35]], *window, cfg)
+    panel.loc[days[36]:] *= -1e6
+    labels.loc[days[36]:] *= 1e6
+    scores, info = run_lightgbm_synthesis(synth, panel, labels, *window, cfg)
+    assert len(scores) > len(prefix) > 0 and np.isfinite(scores).all()
+    pd.testing.assert_series_equal(prefix, scores.loc[prefix.index], check_exact=True)
+    assert first["param_search_info"] == info["param_search_info"]
+    assert info["param_search_info"]["metric"] == metric
+    assert info["param_search_info"].get("periods_per_year") is None
+
+
+@pytest.mark.parametrize("metric", ["ic", "net_topk_dsr"])
+@pytest.mark.parametrize("rate", [{"frequency": "1d"}, {"periods_per_year": 252}])
+def test_lgb_with_scheduled_labels_and_explicit_rate(lgb_search_panel, rate, metric):
+    from factor_synthesis.qlib_adapter import DataConverter, QlibLGBWrapper
+
+    days, panel, labels, cfg = lgb_search_panel
+    definition = {"mode": "next_rebalance_open"}
+    synth = SimpleNamespace(
+        config=dict(rolling_window=dict(predict_window_days=10, min_train_samples=10),
+                    label_definition=definition, calendar_filters={"skip_months": [2]}),
+        logger=logging.getLogger(__name__), frequency="1d",
+        _apply_feature_preprocessing=apply_feature_preprocessing,
+    )
+    cfg = dict(cfg, lgb_param_search_metric=metric, _effective_label_definition=definition, **rate)
+    args = synth, panel, labels, str(days[0].date()), str(days[31].date())
+    scores, info = run_lightgbm_synthesis(*args, cfg)
+    assert len(scores) == 48 and np.isfinite(scores).all()
+    assert info["param_search_info"]["metric"] == metric
+    assert info["param_search_info"].get("effective_periods_per_year") is None
+    with pytest.raises(ValueError, match="skip windows"):
+        run_lightgbm_synthesis(*args, dict(cfg, lgb_param_search_metric="topk_sharpe"))
+
+    dataset = DataConverter.create_dataset_from_factors(
+        panel, labels, days[0], days[24], days[26], days[34], days[35], days[-1],
+    )
+    dataset.raw_returns = dataset.label_df.iloc[:, 0]
+    with pytest.raises(ValueError, match="resolved annualization horizon"):
+        QlibLGBWrapper(cfg).fit(dataset)

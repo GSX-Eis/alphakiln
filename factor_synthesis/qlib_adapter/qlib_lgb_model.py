@@ -93,7 +93,7 @@ from utils.config.schemas.synthesis import resolve_cv_options, validate_synthesi
 from .data_converter import FactorPilotDataset
 from .panel_purged_kfold import LabelIsolationError, PanelPurgedKFold, resolve_label_exit_dates
 from .custom_objectives import QlibCustomObjectives
-from .cv_metrics import CVMetricEvaluator, RETURN_METRICS, aligned_returns, label_annualization
+from .cv_metrics import ANNUALIZED_METRICS, CVMetricEvaluator, RETURN_METRICS, aligned_returns, label_annualization
 
 
 RANKING_OBJECTIVES = {"lambdarank", "rank_xendcg"}
@@ -389,7 +389,9 @@ class QlibLGBWrapper:
         if max_gap is None:
             max_gap = 0.0 if metric in ("top_k", "topk_return") else 0.1
 
-        annualization = label_annualization(self.config)
+        annualization = {}
+        if metric in ANNUALIZED_METRICS or "periods_per_year" in self.config or "frequency" in self.config:
+            annualization = label_annualization(self.config)
         scores = [[] for _ in param_grid]
         n_folds = self.config.get("lgb_search_cv_folds", 1)
         for X_train, y_train, X_valid, y_valid, raw, returns in folds:
