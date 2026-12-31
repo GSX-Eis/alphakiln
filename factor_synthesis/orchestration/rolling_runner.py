@@ -328,41 +328,55 @@ def _lasso_outer_fold_diagnostics(
     folds = []
     for index, (start, configured_end) in enumerate(windows):
         left = returns.index.searchsorted(start)
-        if configured_end is not None:
+        next_start = windows[index + 1][0] if index + 1 < len(windows) else None
+        if next_start is not None and (configured_end is None or configured_end >= next_start):
+            right = returns.index.searchsorted(next_start)
+            configured_end = None
+        elif configured_end is not None:
             right = returns.index.searchsorted(configured_end, side="right")
-        elif index + 1 < len(windows):
-            right = returns.index.searchsorted(windows[index + 1][0])
         else:
             right = len(returns)
         fold = returns.iloc[left:right].dropna()
+        # Preserve the window position used to join diagnostics to rolling model evidence.
+        if configured_end is None and not fold.empty:
+            configured_end = fold.index[-1]
+        metrics = {
+            "fold": index + 1,
+            "start": format_panel_time(start),
+            "end": format_panel_time(configured_end) if configured_end is not None else None,
+            "observations": None,
+            "annual_return": None,
+            "sharpe_ratio": None,
+            "max_drawdown": None,
+        }
+        folds.append(metrics)
         if fold.empty:
             continue
         curve = (1.0 + fold).cumprod()
         peak = curve.cummax().clip(lower=1.0)
         years = len(fold) / periods_per_year
-        folds.append(
-            {
-                "fold": index + 1,
-                "start": format_panel_time(start),
-                "end": format_panel_time(configured_end or fold.index[-1]),
-                "observations": len(fold),
-                "annual_return": float(curve.iloc[-1] ** (1.0 / years) - 1.0),
-                "sharpe_ratio": (
-                    float(np.sqrt(periods_per_year) * fold.mean() / fold.std())
-                    if fold.std() > 0
-                    else 0.0
-                ),
-                "max_drawdown": float((curve / peak - 1.0).min()),
-            }
+        with np.errstate(over="ignore", invalid="ignore"):
+            annual_return = _finite_float(curve.iloc[-1] ** (1.0 / years) - 1.0)
+        volatility = fold.std()
+        metrics.update(
+            observations=len(fold),
+            annual_return=annual_return,
+            sharpe_ratio=(
+                float(np.sqrt(periods_per_year) * fold.mean() / volatility)
+                if volatility > 0 else 0.0
+            ),
+            max_drawdown=float((curve / peak - 1.0).min()),
         )
     return {
         "method": "lasso",
         "outer_fold_count": len(folds),
         "outer_folds": folds,
-        "worst_outer_fold": (
-            min(folds, key=lambda item: item["annual_return"]) if folds else None
+        "worst_outer_fold": min(
+            (item for item in folds if item["annual_return"] is not None),
+            key=lambda item: item["annual_return"],
+            default=None,
         ),
-        "net_annual_return": summary.get("annual_return"),
+        "net_annual_return": _finite_float(summary.get("annual_return")),
         "net_max_drawdown": summary.get("max_drawdown"),
         "annual_turnover": summary.get("annual_turnover"),
         "cost_rate": summary.get("cost_rate"),

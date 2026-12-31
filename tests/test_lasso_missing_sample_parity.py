@@ -531,11 +531,13 @@ def test_i4_lasso_sparse_history_keeps_calendar_axis() -> None:
     assert pd.isna(local.iloc[0, 0]) and replay.empty
 
 
+@pytest.mark.slow
 def test_hourly_lasso_two_window_diagnostics(tmp_path):
     from factor_synthesis.orchestration.rolling_runner import (
         RollingFitState, _emit_method_diagnostics_and_evidence,
     )
     from test_synthesis_slot_input import _crypto_slot, _inputs
+    from test_vectorbt_slot_backtest import _make_24x7_hourly_slot
 
     stocks = ["BTC-USD", "ETH-USD", "SOL-USD"]
     slot = _crypto_slot(tmp_path, stocks)
@@ -561,11 +563,29 @@ def test_hourly_lasso_two_window_diagnostics(tmp_path):
         predictions.append(scores)
 
     scores = pd.concat(predictions)
-    winners = scores.groupby(level="date").idxmax()
-    returns = (panel.alpha.loc[list(winners)] * 0.0001).droplevel("stock_code")
-    path = tmp_path / "returns.csv"
-    returns.rename("net_return").to_csv(path)
-    synth._vectorbt_result_summaries = [{"return_series_artifact": {"path": path}}]
+    execution_dir = tmp_path / "execution"
+    execution_dir.mkdir()
+    slot, close, open_ = _make_24x7_hourly_slot(
+        execution_dir, start="2026-01-05", end="2026-01-10",
+        symbols=tuple(stocks), allow_short=False,
+    )
+    wide = scores.unstack("stock_code").sort_index()
+    close = close.loc[wide.index.min():wide.index.max()]
+    runner = VectorBTBacktestRunner(
+        {"top_k_strategy": {"top_k": 1, "holding_period": 1,
+                            "score_source": "input_factor", "cost_rate": 0.0}},
+        slot=slot, frequency="1h", return_series_output_dir=str(tmp_path),
+        return_series_trial_id="hourly",
+    )
+    try:
+        result = runner.run_backtest(wide, close, open_df=open_.reindex_like(close), rebalance_freq="bar")
+    finally:
+        runner.close()
+    assert "error" not in result and result["trade_count"] > 0
+    artifact = result["return_series_artifact"]
+    returns = pd.read_csv(artifact["path"], parse_dates=["date"]).set_index("date")["net_return"]
+    pd.testing.assert_index_equal(returns.index, wide.index)
+    synth._vectorbt_result_summaries = [result]
     plan = SimpleNamespace(
         method="lasso", synthesis_name="hourly", synthesis_config=config,
         market_inputs_kwargs={"slot": slot, "frequency": "1h"}, diagnostics_output_dir=tmp_path,
@@ -581,7 +601,8 @@ def test_hourly_lasso_two_window_diagnostics(tmp_path):
         assert (fold["start"], fold["end"]) == (sample.index[0].isoformat(), sample.index[-1].isoformat())
         assert np.isfinite([fold["annual_return"], fold["sharpe_ratio"], fold["max_drawdown"]]).all()
         assert fold["annual_return"] == pytest.approx((1 + sample).prod() ** 365 - 1)
-        assert fold["sharpe_ratio"] == pytest.approx(np.sqrt(365 * 24) * sample.mean() / sample.std())
+        assert fold["sharpe_ratio"] == 0.0
+        assert fold["max_drawdown"] == pytest.approx(0.0)
 
 
 def test_hourly_blend_only_keeps_declared_utc_bounds():
@@ -599,3 +620,99 @@ def test_hourly_blend_only_keeps_declared_utc_bounds():
     assert info["validation_start"] == start.isoformat()
     assert info["validation_end"] == (start + pd.Timedelta(days=10)).isoformat()
     pd.testing.assert_index_equal(scores.index, index)
+
+
+@pytest.mark.slow
+def test_adjacent_hourly_folds_own_boundary_once(tmp_path):
+    from factor_synthesis.orchestration.rolling_runner import _lasso_outer_fold_diagnostics
+    from test_synthesis_slot_input import _crypto_slot, _inputs
+
+    stocks = ["BTC-USD", "ETH-USD", "SOL-USD"]
+    slot = _crypto_slot(tmp_path, stocks)
+    panel = _inputs(slot, "1h", stocks, end="2026-01-09")
+    synth = _synthesizer()
+    synth.config["rolling_window"]["predict_window_days"] = 1
+    config = {"blend_with_original_ratio": 1.0, "blend_weights": {"alpha": 1.0}}
+    labels = pd.Series(np.nan, index=panel.index)
+    first, last = [
+        run_lasso_synthesis(synth, panel, labels, "2026-01-05", cutoff,
+                            config, slot=slot, frequency="1h")
+        for cutoff in ("2026-01-06", "2026-01-07")
+    ]
+    dates = first[0].index.unique("date").union(last[0].index.unique("date"))
+    returns = pd.Series(0.0, index=dates, name="net_return")
+    returns.loc[pd.Timestamp("2026-01-08", tz="UTC")] = -0.1
+    path = tmp_path / "returns.csv"
+    returns.to_csv(path, index_label="date")
+    folds = _lasso_outer_fold_diagnostics([first[1], last[1]],
+        [{"return_series_artifact": {"path": path}}], periods_per_year=8760)["outer_folds"]
+    assert sum(fold["observations"] for fold in folds) == len(dates)
+    assert [fold["observations"] for fold in folds] == [24, 25]
+    assert folds[0]["end"] == dates[23].isoformat()
+    assert folds[1]["end"] == dates[-1].isoformat()
+    assert [fold["max_drawdown"] for fold in folds] == pytest.approx([0.0, -0.1])
+
+
+def test_hourly_evidence_keeps_empty_first_fold(tmp_path):
+    from factor_synthesis.orchestration.rolling_runner import (
+        RollingFitState, _build_algorithm_model_evidence, _lasso_outer_fold_diagnostics,
+        _record_supervised_window_outcome, plan_rolling_windows,
+    )
+
+    tasks = plan_rolling_windows(start_date="2026-01-06", end_date="2026-01-07",
+        train_window_days=1, predict_window_days=1, step_size_days=1)
+    starts = pd.date_range("2026-01-07", periods=2, freq="D", tz="UTC")
+    state = RollingFitState()
+    plan = SimpleNamespace(method="lasso", synthesis_config={})
+    for task, start in zip(tasks, starts):
+        info = dict(validation_start=start.isoformat(), validation_end=start.isoformat())
+        _record_supervised_window_outcome(_synthesizer(), plan, task, state,
+                                          pd.Series([1.0], index=[start]), info)
+    path = tmp_path / "returns.csv"
+    pd.Series([0.001], index=starts[1:], name="net_return").to_csv(path, index_label="date")
+    diagnostics = _lasso_outer_fold_diagnostics(state.model_infos,
+        [{"return_series_artifact": {"path": path}}], periods_per_year=8760)
+    first, last = _build_algorithm_model_evidence(method="lasso", synthesis_name="hourly",
+        model_infos=state.model_infos, diagnostics=diagnostics)["windows"]
+    assert first["outer_fold"]["observations"] is None
+    assert last["outer_fold"]["observations"] == 1
+    assert last["outer_fold"]["fold"] == 2
+    assert diagnostics["worst_outer_fold"]["fold"] == 2
+
+
+@pytest.mark.parametrize("prior", [[], [-0.001, 0.0005]], ids=["overflow-only", "finite-and-overflow"])
+def test_single_hour_tail_has_strict_json_diagnostics(tmp_path, prior):
+    from factor_synthesis.orchestration.rolling_runner import (
+        RollingFitState, _emit_method_diagnostics_and_evidence,
+    )
+    from test_synthesis_slot_input import _crypto_slot
+
+    values = [*prior, 0.10]
+    dates = pd.date_range(end="2026-01-09", periods=len(values), freq="h", tz="UTC")
+    path = tmp_path / "returns.csv"
+    pd.DataFrame({"date": dates, "net_return": values}).to_csv(path, index=False)
+    synth = _synthesizer()
+    synth._execution_metrics = {"synthesis_diagnostics": []}
+    synth._vectorbt_result_summaries = [{"return_series_artifact": {"path": path}}]
+    slot = _crypto_slot(tmp_path, ["BTC-USD"])
+    plan = SimpleNamespace(
+        method="lasso", synthesis_name="tail", synthesis_config={},
+        market_inputs_kwargs={"slot": slot, "frequency": "1h"}, diagnostics_output_dir=tmp_path,
+    )
+    starts = dates[[0, -1]] if prior else dates
+    state = RollingFitState(model_infos=[{"validation_start": t.isoformat()} for t in starts])
+    _emit_method_diagnostics_and_evidence(synth, plan, state, "tail", pd.Series(dtype=float))
+    result, = synth._execution_metrics["synthesis_diagnostics"]
+    tail = result["outer_folds"][-1]
+    assert tail["observations"] == 1
+    assert tail["annual_return"] is None
+    if prior:
+        worst = result["worst_outer_fold"]
+        assert worst["fold"] == 1
+        assert worst["annual_return"] == pytest.approx(np.prod(1 + np.array(prior)) ** 4380 - 1)
+        assert worst["sharpe_ratio"] == pytest.approx(np.sqrt(8760) * np.mean(prior) / np.std(prior, ddof=1))
+    else:
+        assert result["worst_outer_fold"] is None
+    json.dumps(result, allow_nan=False)
+    evidence = json.loads((tmp_path / "algorithm_model_evidence.json").read_text())
+    json.dumps(evidence, allow_nan=False)
