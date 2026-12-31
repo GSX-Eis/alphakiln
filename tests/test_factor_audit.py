@@ -3011,6 +3011,7 @@ _NATIVE_SQL = "SELECT close FROM market_bars_1d"
     *[pytest.param("import pandas as pd", f"pd.read_{fmt}('example')", id=f"C4-{fmt}")
       for fmt in ("parquet", "csv", "pickle", "json", "feather", "excel", "hdf", "table")],
     pytest.param("", "pd.read_csv('a.csv')", id="C4-implicit"),
+    pytest.param("import io as helper", "import pandas as helper; helper.read_csv('a.csv')", id="C4-local-import"),
     pytest.param("from pandas import read_csv as read", "read('a.csv')", id="C4-import"),
     pytest.param("import pandas", f"pandas.read_sql({_NATIVE_SQL!r}, 'sqlite:///ext.db')", id="C4-sql"),
     pytest.param("import pyarrow.parquet", "pyarrow.parquet.read_table('ext.parquet')", id="C5-parquet"),
@@ -3038,6 +3039,9 @@ def test_external_data_source(tmp_path: Path, imports: str, body: str) -> None:
 
 @pytest.mark.parametrize("body", [
     f"unknown_conn.execute({_NATIVE_SQL!r})",
+    f"unknown_conn.query({_NATIVE_SQL!r})",
+    f"run = unknown_conn.query; run({_NATIVE_SQL!r})",
+    f"from unknown import conn as other; other.query({_NATIVE_SQL!r})",
     f"conn = factory(); conn.sql({_NATIVE_SQL!r})",
     f"self.conn = factory(); self.conn.execute({_NATIVE_SQL!r})",
     f"pd.read_sql_query(sql={_NATIVE_SQL!r}, con=unknown_conn)",
@@ -3063,6 +3067,8 @@ def test_unknown_data_source_requires_review(tmp_path: Path, body: str) -> None:
     pytest.param(f"return self.conn.query({_NATIVE_SQL!r})", id="P2-query"),
     pytest.param(f"return pd.read_sql({_NATIVE_SQL!r}, con=self.conn)", id="P2-pandas"),
     pytest.param("return pd.DataFrame({'x': [np.mean([1, 2])]})", id="P3-memory"),
+    pytest.param("return data.query('close > 0')", id="P3-dataframe-query"),
+    pytest.param("return pd.DataFrame({'x': [1]}).query('x > 0')", id="P3-memory-query"),
     pytest.param("return io.StringIO('abc')", id="P3-io"),
     pytest.param("helper.read_csv(); box.open()", id="P3-custom"),
 ])
@@ -3118,3 +3124,38 @@ def test_data_source_connection_names_are_manifest_bound(tmp_path: Path) -> None
         )
         rec, _ = scan_file(path, cap)
         assert rec and rec["verdict"] == verdict, rec
+
+
+@pytest.mark.parametrize("method", ["read_csv", "open"])
+def test_memory_method_shadows_import(tmp_path: Path, method: str) -> None:
+    path = tmp_path / "factor.py"
+    path.write_text(
+        f"import {'pandas' if method == 'read_csv' else 'io'} as helper\n"
+        "from utils.factor_base import FactorBase\n"
+        "class MemoryReader:\n"
+        f"    def {method}(self): return 1\n"
+        f"def memory_read(helper): return helper.{method}()\n"
+        "class F(FactorBase):\n"
+        "    def calculate_factor(self, data):\n"
+        "        return memory_read(MemoryReader())\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(path)
+    assert rec and (rec["verdict"], rec["reason"]) == ("native", "")
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("factory()", "blocked"),
+    ("conn", "native"),
+])
+@pytest.mark.parametrize("init_first", [True, False])
+def test_instance_connection_origin(tmp_path: Path, value: str, expected: str, init_first: bool) -> None:
+    path = tmp_path / "factor.py"
+    init = f"    def __init__(self, conn): self.db_connection = {value}\n"
+    read = f"    def calculate_factor(self, data): return self.db_connection.execute({_NATIVE_SQL!r})\n"
+    path.write_text("class F(FactorBase):\n" + (init + read if init_first else read + init), encoding="utf-8")
+    rec, _ = scan_file(path)
+    assert rec and rec["verdict"] == expected, rec
+    if expected == "blocked":
+        assert rec["reason"].startswith("[dynamic_unresolved]")
+        assert rec["evidence"][0]["line"] == (3 if init_first else 2)

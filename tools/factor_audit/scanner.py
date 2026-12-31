@@ -1166,12 +1166,13 @@ class _LocalModules:
                         continue
         return bindings
 
-    def external_name(
-        self, path: Path, name: str, local: dict[str, tuple[Path | None, str]] | None = None,
-    ) -> str:
+    def module_imports(self, path: Path) -> dict[str, tuple[Path | None, str]]:
         if path not in self.imports:
             self.imports[path] = self.bindings(path, self.trees[path].body)
-        bindings = {**self.imports[path], **local} if local else self.imports[path]
+        return self.imports[path]
+
+    @staticmethod
+    def external_name(name: str, bindings: dict[str, tuple[Path | None, str]]) -> str:
         key, _, suffix = name.partition(".")
         while suffix and key not in bindings:
             part, _, suffix = suffix.partition(".")
@@ -1182,14 +1183,11 @@ class _LocalModules:
         return ".".join(filter(None, (imported[1], suffix)))
 
     def resolve(
-        self, path: Path, name: str, local: dict[str, tuple[Path | None, str]] | None = None,
+        self, path: Path, name: str, bindings: dict[str, tuple[Path | None, str]] | None = None,
     ) -> tuple[Path | None, ast.ClassDef | None, ast.FunctionDef | ast.AsyncFunctionDef | None]:
-        if path not in self.imports:
-            self.imports[path] = self.bindings(path, self.trees[path].body)
+        if bindings is None:
+            bindings = self.module_imports(path)
         key, _, suffix = name.partition(".")
-        bindings = self.imports[path]
-        if local:
-            bindings = {**bindings, **local}
         while suffix and key not in bindings:
             part, _, suffix = suffix.partition(".")
             key += "." + part
@@ -1443,6 +1441,7 @@ class _FactorFileAuditor:
         self.categories: set[str] = set()
         self.impl_notes, self.dyn_notes, self.pool_missing = [], [], set()
         self.unresolved_sql: dict[ast.Call, str] = {}
+        self.rebound_connections: dict[ast.ClassDef, set[str]] = defaultdict(set)
 
     def _external_source(self, line: int, name: str) -> None:
         note = f"external_data_source: {name}"
@@ -2215,10 +2214,16 @@ class _FactorFileAuditor:
             else (
                 injected | (params & self.cap.managed_connections),
                 {"self": self.owner.name, "cls": self.owner.name} if self.owner else {},
-                {}, set(), set(self.cap.managed_connections), set(),
+                {}, set(), set(self.cap.managed_connections) - self.rebound_connections.get(self.owner, set()), set(),
             )
         )
-        returns_conn, local = False, self.modules.bindings(self.path, fn.body)
+        returns_conn = False
+        # Mask module imports at the root name before applying explicit local imports.
+        imports = {
+            key: binding for key, binding in self.modules.module_imports(self.path).items()
+            if key.partition(".")[0] not in local_bound
+        }
+        imports.update(self.modules.bindings(self.path, fn.body))
         _sets = (connections, conn_derived, self_conn_attrs, self_conn_derived)
 
         def _snap():
@@ -2311,6 +2316,8 @@ class _FactorFileAuditor:
                         self_conn_attrs.add(target.attr); self_conn_derived.discard(target.attr)
                     else:
                         self_conn_attrs.discard(target.attr)
+                        if self.owner and target.attr in self.cap.managed_connections:
+                            self.rebound_connections[self.owner].add(target.attr)
                         self_conn_derived.add(target.attr) if _has_conn(value) else self_conn_derived.discard(target.attr)
                 elif _has_conn(value):
                     _taint_target(target)
@@ -2380,7 +2387,7 @@ class _FactorFileAuditor:
                 callables[name] = _CallableBinding(target=value.id); conn_derived.discard(name)
             elif isinstance(value, ast.Attribute) and isinstance(value.value, (ast.Name, ast.Attribute)) and not _has_conn(value.value):
                 key = ast.unparse(value.value)
-                callables[name] = _CallableBinding(target=f"{instances.get(key, key)}.{value.attr}", method_attr=value.attr if value.attr in _DATA_METHODS else None)
+                callables[name] = _CallableBinding(target=f"{instances.get(key, key)}.{value.attr}", method_attr=value.attr)
                 conn_derived.discard(name)
             else:
                 callables.pop(name, None)
@@ -2555,7 +2562,7 @@ class _FactorFileAuditor:
                             target = f"{instances.get(key, key)}.{func.attr}"
 
                     if target and not handled:
-                        source, owner, method = self.modules.resolve(self.path, target, local)
+                        source, owner, method = self.modules.resolve(self.path, target, imports)
                         if owner and not method:
                             method = next((m for m in owner.body if isinstance(m, _METHOD) and m.name == "__init__"), None)
                         if method:
@@ -2563,7 +2570,7 @@ class _FactorFileAuditor:
                         elif source is not None and source != self.path and not owner:
                             self._dyn(node.lineno, f"unresolved local helper {target}()"); handled = True
                         else:
-                            external = self.modules.external_name(self.path, target, local)
+                            external = self.modules.external_name(target, imports)
                             root, dot, suffix = target.partition(".")
                             if not external and root not in local_bound and root not in module_names:
                                 external = _IMPLICIT_IMPORTS.get(root, root) + dot + suffix
@@ -2585,6 +2592,11 @@ class _FactorFileAuditor:
                             elif _external_reader(external):
                                 self._external_source(node.lineno, external)
                                 return
+                            elif attr == "query" and (
+                                origin in {"pandas.DataFrame", "pandas.Series"} or origin in aliases
+                                or isinstance(func, ast.Attribute) and _is_dataframe_expr(func.value, aliases, masks)
+                            ):
+                                return
                             elif origin in {"importlib.import_module", "__import__", "builtins.__import__"} and (
                                 attr.startswith(("read_", "scan_", "from_")) or attr in {
                                     "execute", "sql", "query", "connect", "create_engine", "dataset",
@@ -2599,7 +2611,7 @@ class _FactorFileAuditor:
                             elif source is None and _call_has_conn(node):
                                 self._dyn(node.lineno, f"unresolved imported helper {target}()")
                                 return
-                            elif source is None and attr in _SQL_CALLS:
+                            elif source is None and attr in _CONNECTION_SQL:
                                 self._dyn(node.lineno, f"unresolved data source for {target}()")
                                 return
 
@@ -2611,7 +2623,7 @@ class _FactorFileAuditor:
 
                     if eff_name in _SQL_CALLS:
                         self.unresolved_sql.pop(node, None)
-                    elif not handled and (b_attr in _SQL_CALLS or isinstance(func, ast.Attribute) and func.attr in _SQL_CALLS):
+                    elif not handled and (b_attr in _CONNECTION_SQL or isinstance(func, ast.Attribute) and func.attr in _CONNECTION_SQL):
                         # A later closure pass can resolve a captured connection alias.
                         self.unresolved_sql[node] = self.source_path
                         return
@@ -2755,7 +2767,14 @@ class _FactorFileAuditor:
             self.owner = owner
             self.class_has_out_freq, self.data_freq = frequencies.get(owner, (False, "1d"))
             panel = owner in classes and fn.name == "calculate_factor" and len(fn.args.args) >= 2
+            previous = len(self.rebound_connections.get(owner, ()))
             self._audit_body(fn, *context(self.path, owner), {fn.args.args[1].arg} if panel else set())
+            if owner and len(self.rebound_connections[owner]) > previous:
+                # Revisit consumers regardless of definition order. Each pass revokes a new name.
+                for method in owner.body:
+                    if method in seen and method is not fn:
+                        seen.remove(method)
+                        self.pending.append((self.path, owner, method))
         for call, source_path in self.unresolved_sql.items():
             self.source_path = source_path
             self._dyn(call.lineno, "unresolved SQL data source")
