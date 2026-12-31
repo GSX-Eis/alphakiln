@@ -681,6 +681,9 @@ def test_winsorize_split_failures(case):
     if case == "missing_exit":
         del labels.attrs["label_exit_dates"][dates[2]]
     elif case == "one_date":
+        # Filtering the sole feature would otherwise hide the impossible split.
+        cfg["_training_factor_names"] = ["f_alpha"]
+        panel.iloc[0, 0] = np.nan
         labels = labels.loc[:dates[0]]
     elif case == "empty_train":
         labels.attrs["label_exit_dates"].update(dict.fromkeys(dates[:9], dates[9]))

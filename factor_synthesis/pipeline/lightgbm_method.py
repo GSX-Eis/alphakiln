@@ -558,8 +558,15 @@ def run_lightgbm_synthesis(
     if len(outer_keys):
         outer_keys = _strict_label_exit_index(outer_keys, config, prediction_boundary)
     common_index = outer_keys.intersection(valid_returns.index) if keep_gaps else outer_keys
-    if winsorize and common_index.empty:
-        raise LabelIsolationError("no usable labels for LightGBM inner split")
+    inner_folds = None
+    if winsorize:
+        # Validate the split before feature filtering can skip the window.
+        train_keys, valid_keys = _resolve_inner_train_valid_indices(
+            pd.DataFrame(index=outer_keys), config, logger, fraction_key="lgb_validation_fraction"
+        )
+        if keep_gaps and (not common_index.isin(train_keys).any() or not common_index.isin(valid_keys).any()):
+            raise LabelIsolationError("empty LightGBM inner fold before feature filtering")
+        inner_folds = (train_keys, valid_keys)
     X_raw = train_factors.loc[common_index]
     y = valid_returns.loc[common_index]
 
@@ -788,11 +795,8 @@ def run_lightgbm_synthesis(
     is_ranking = objective in RANKING_OBJECTIVES
 
     complete_features = X.notna().all(axis=1)
-    inner_folds = None
-    if winsorize:
-        train_keys, valid_keys = _resolve_inner_train_valid_indices(
-            pd.DataFrame(index=outer_keys), config, logger, fraction_key="lgb_validation_fraction"
-        )
+    if inner_folds is not None:
+        train_keys, valid_keys = inner_folds
         # Fit only on rows that survive feature cleaning. Apply the frozen
         # bounds before the existing full cross-section target transforms.
         usable = X.index[complete_features]
