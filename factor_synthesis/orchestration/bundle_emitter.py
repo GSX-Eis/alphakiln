@@ -9,6 +9,7 @@ import shutil
 from contextlib import suppress
 from dataclasses import asdict, replace
 from datetime import datetime
+from numbers import Real
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -358,9 +359,17 @@ def build_lasso_bundle_model(
     blend_ratio, blend_info = lasso_bundle_blend_ratio(info, configured_ratio)
     clean_weights = {str(key): float(value) for key, value in weights.items()}
     parent_contract = dict(parent_baseline)
-    if not clean_weights and not (
-        blend_ratio > 0 and (blend_weights or parent_contract)
-    ):
+    # With an active blend, research uses an empty model score for zero support.
+    has_blend = blend_ratio > 0 and bool(blend_weights or parent_contract)
+    if not clean_weights and not has_blend and info and not info.get("blend_only"):
+        # Rolling exports omit zeros. Retain the fitted feature mask for intercept-only replay.
+        coefficients = info.get("coefficients")
+        if isinstance(coefficients, Mapping) and coefficients and all(
+            isinstance(value, Real) and not isinstance(value, bool) and value == 0
+            for value in coefficients.values()
+        ):
+            clean_weights = {str(name): 0.0 for name in coefficients}
+    if not clean_weights and not has_blend:
         return None
 
     actual_preprocess = (
