@@ -177,7 +177,7 @@ def test_bridge_ce1_preserves_baseline_summary_and_exports_record(tmp_path: Path
     """D4 (CE-1, CE-2, CE-3): real run_vectorbt_backtest -> Harness preserves exact b7273e07 baseline fields."""
     if mode == "equity":
         dates = pd.bdate_range("2024-01-02", periods=10)
-        cal_stub = TradingCalendar(dates, dates[0], dates[-1])
+        cal_stub = TradingCalendar(dates, "2024-01-01", "2024-01-21", annual_sessions_basis=252.0)
         monkeypatch.setattr("utils.trading_calendar.load_trading_calendar", lambda *a, **k: cal_stub)
         stocks = ["A", "B", "C", "D"]
         scores = pd.DataFrame([[4., 3., 2., 1.]] * 5 + [[1., 2., 3., 4.]] * 5, index=dates, columns=stocks)

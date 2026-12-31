@@ -10,6 +10,7 @@ from typing import List, Set
 import pandas as pd
 import numpy as np
 
+from utils.session_calendar import VERIFIED_XSHG, SessionCalendar, TradingCalendar
 from utils.slots.contracts import CalendarSlot
 
 
@@ -53,6 +54,33 @@ def intraday_rebalance_sessions(calendar, frequency: str, nth: int) -> pd.Dateti
     return _rebalance_sessions(calendar, parse_rebalance_freq(frequency), nth)
 
 
+def _calendar_gap_closed(calendar, start: pd.Timestamp, end: pd.Timestamp) -> bool:
+    """Require evidence that every date in the inclusive gap was closed."""
+    padded = getattr(calendar, "_padded_sessions", None)
+    if padded is not None:
+        # SessionCalendar retains seven days of the original schedule on each side.
+        days = pd.date_range(start, end)
+        if len(days) > 7:
+            return False
+        return not any(getattr(padded["ETH"].get(day), "segments", ()) for day in days.strftime("%Y-%m-%d"))
+
+    if not isinstance(calendar, TradingCalendar) or getattr(calendar, "_is_synthetic_fixture", False):
+        return False
+    closed = getattr(calendar, "_closed_edge_dates", None)
+    if closed is not None:
+        return all(day in closed for day in pd.date_range(start, end))
+    # Older snapshots lack edge evidence. A market name cannot recover their overrides.
+    if hasattr(calendar, "_hash_context") or hasattr(calendar, "_source_calendar_hash"):
+        return False
+    market = calendar.calendar_id
+    if not market or market == "explicit":
+        return False
+    try:
+        return SessionCalendar("XSHG" if market == VERIFIED_XSHG else market, start, end).sessions().empty
+    except (KeyError, ValueError, RuntimeError):
+        return False
+
+
 def _rebalance_sessions(
     calendar: CalendarSlot | pd.DatetimeIndex, frequency: str, nth: int,
 ) -> pd.DatetimeIndex:
@@ -62,12 +90,19 @@ def _rebalance_sessions(
         return sessions
     if nth < 1:
         raise ValueError("nth_trading_day must be positive")
+    if sessions.empty:
+        return sessions
     periods = sessions.to_period({"weekly": "W-SUN", "monthly": "M"}[frequency])
     position = sessions.to_series().groupby(periods).cumcount().to_numpy() + 1
     # Only a fully covered period proves that the nth session will never come.
     bounds = getattr(calendar, "default", calendar)
     start = getattr(bounds, "start", sessions.min())
     end = getattr(bounds, "end", sessions.max())
+    first, last_end = periods[0].start_time, periods[-1].end_time.normalize()
+    if first < start and _calendar_gap_closed(bounds, first, start - timedelta(days=1)):
+        start = first
+    if position[-1] < nth and end < last_end and _calendar_gap_closed(bounds, end + timedelta(days=1), last_end):
+        end = last_end
     known_start = periods.start_time >= start
     known_end = periods.end_time.normalize() <= end
     last = ~periods.duplicated(keep="last")

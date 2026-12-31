@@ -24,9 +24,11 @@ from factor_synthesis.orchestration.rolling_runner import _prepare_size_conditio
 from factor_synthesis.pipeline.lasso_method import _strict_label_exit_index
 from factor_synthesis.vectorbt_adapter import benchmark_suite
 from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates, intraday_rebalance_sessions
 from market_db_samples import declare_market_db
 from run_factor_synthesis import FactorSynthesizer
 from utils.output_paths import bind_output_defaults
+from utils.session_calendar import SessionCalendar
 from utils.stock_pool_schedule import generate_rebalance_dates, load_pool_policy, resolve_schedule
 from utils.trading_calendar import TradingCalendar, load_trading_calendar
 
@@ -973,7 +975,6 @@ def test_size_conditional_bundle_and_record_bind_rebalance_plan(tmp_path, monkey
 
 @pytest.mark.parametrize("bad", ["Daily", "bar", "", 0, "unknown"])
 def test_strict_daily_rebalance_freq(tmp_path, bad):
-    from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates
     from utils.config.schemas.synthesis import load_synthesis_config_dict
 
     dates = pd.bdate_range("2026-01-05", periods=5)
@@ -987,6 +988,8 @@ def test_strict_daily_rebalance_freq(tmp_path, bad):
     panel = pd.DataFrame({"f": 1.}, index=dates.rename("date"))
     with pytest.raises(ValueError, match="rebalance_freq"):
         compute_rebalance_dates(dates, dates[0], dates[-1], bad)
+    with pytest.raises(ValueError, match="rebalance_freq"):
+        intraday_rebalance_sessions(pd.DatetimeIndex([]), bad, 3)
     runner = VectorBTBacktestRunner(synth.config["performance_evaluation"])
     try:
         with pytest.raises(ValueError, match="rebalance_freq"):
@@ -1040,6 +1043,60 @@ def test_daily_default_uses_weekly_even_with_pool_schedule(top):
     assert synth._label_rebalance_dates(pd.DataFrame(index=dates)) == [dates[2]]
 
 
+@pytest.mark.parametrize("end", ["2024-01-15", "2024-01-19"])
+def test_weekly_rebalance_after_new_year_has_no_monday_cutoff_anchor(end):
+    dates = pd.bdate_range("2024-01-02", end)
+    expected = [pd.Timestamp("2024-01-04"), pd.Timestamp("2024-01-10")]
+    for calendar in (TradingCalendar(dates, "2024-01-01", end), SessionCalendar("XSHG", dates[0], end)):
+        for cutoff in dates[:10]:
+            actual = compute_rebalance_dates(calendar, dates[0], cutoff, "weekly", nth_trading_day=3)
+            assert actual == [day for day in expected if day <= cutoff]
+
+
+@pytest.mark.parametrize("market", ["XSHG", "NYSE", "explicit"])
+def test_monthly_rebalance_after_weekend(market):
+    dates = pd.bdate_range("2026-03-02", periods=22)
+    if market == "explicit":
+        calendar = TradingCalendar(dates, "2026-03-01", dates[-1])
+    else:
+        calendar = SessionCalendar(market, dates[0], dates[-1])
+    assert intraday_rebalance_sessions(calendar, "monthly", 3).tolist() == [dates[2]]
+    assert compute_rebalance_dates(calendar, dates[1], dates[-1], "monthly", nth_trading_day=3) == [dates[2]]
+
+
+def test_date_only_rebalance_uses_declared_market_at_both_edges():
+    verified = TradingCalendar.from_pmc("2016-01-04", "2016-01-31")
+    assert intraday_rebalance_sessions(verified, "monthly", 3).tolist() == [pd.Timestamp("2016-01-06")]
+    # Memorial Day and the closing weekend leave four NYSE sessions.
+    dates = pd.bdate_range("2024-05-28", "2024-05-31")
+    for market, expected in [("NYSE", [dates[-1]]), ("XSHG", []), ("UTC_24X7", []), ("unknown", [])]:
+        calendar = TradingCalendar(dates, dates[0], dates[-1], calendar_id=market)
+        assert intraday_rebalance_sessions(calendar, "weekly", 5).tolist() == expected
+
+
+def test_monthly_rebalance_does_not_assume_chinese_holidays():
+    dates = pd.bdate_range("2024-10-08", "2024-10-31")
+    synthetic = TradingCalendar(dates, dates[0], dates[-1], calendar_id="XSHG")
+    synthetic._is_synthetic_fixture = True
+    for calendar in (dates, TradingCalendar(dates, dates[0], dates[-1]), synthetic):
+        assert compute_rebalance_dates(calendar, dates[0], dates[-1], "monthly", nth_trading_day=3) == []
+
+
+@pytest.mark.parametrize("freq", ["weekly", "monthly"])
+def test_rebalance_distinguishes_missing_sessions_from_closures(freq):
+    start, end = pd.Timestamp("2026-01-07"), pd.Timestamp("2026-01-09")
+    dates = pd.bdate_range(start, end)
+    for calendar in (dates, TradingCalendar(dates, start, end), SessionCalendar("UTC_24X7", start, end)):
+        assert compute_rebalance_dates(calendar, start, end, freq, nth_trading_day=3) == []
+    closed = SessionCalendar("holiday", start, end, custom_sessions={
+        "timezone": "UTC", "dates": dates.strftime("%Y-%m-%d").tolist(),
+        "segments": [{"open": "09:00", "close": "16:00"}],
+    })
+    assert intraday_rebalance_sessions(closed, freq, 3).tolist() == [end]
+    assert intraday_rebalance_sessions(closed, freq, 4).tolist() == ([end] if freq == "weekly" else [])
+    assert compute_rebalance_dates(pd.DatetimeIndex([]), start, end, freq) == []
+
+
 @pytest.mark.parametrize("freq", ["weekly", "monthly"])
 def test_daily_schedule_has_no_phantom_anchor_at_cutoff(freq):
     dates = pd.bdate_range("2026-03-02", periods=5, name="date")
@@ -1058,3 +1115,37 @@ def test_daily_schedule_has_no_phantom_anchor_at_cutoff(freq):
         prefix = synth._label_rebalance_dates(pd.DataFrame(index=dates[:2]))
     assert full == [dates[2]]
     assert prefix == [date for date in full if date <= dates[1]]
+
+
+@pytest.mark.parametrize("saturday_open", [True, False])
+def test_date_only_slice_keeps_custom_open_day_at_week_end(saturday_open):
+    start, cutoff, end = map(pd.Timestamp, ("2024-05-27", "2024-05-31", "2024-06-02"))
+    dates = ["2024-05-28", "2024-05-29", "2024-05-30", "2024-05-31"]
+    if saturday_open:
+        dates.append("2024-06-01")
+    calendar = SessionCalendar("NYSE", start, end, custom_sessions={
+        "timezone": "UTC",
+        "dates": dates,
+        "segments": [{"open": "09:00", "close": "16:00"}],
+    })
+    full = TradingCalendar.from_calendar(calendar)
+    assert compute_rebalance_dates(full, start, end, "weekly", nth_trading_day=5) == [pd.Timestamp(dates[-1])]
+    for parent in (calendar, full):
+        prefix = TradingCalendar.from_calendar(parent, start=start, end=cutoff)
+        expected = [] if saturday_open else [cutoff]
+        assert compute_rebalance_dates(prefix, start, cutoff, "weekly", nth_trading_day=5) == expected
+
+
+def test_date_only_pmc_preserves_open_new_year(tmp_path):
+    path = tmp_path / "overrides.json"
+    path.write_text(json.dumps({"schema_version": 1, "calendars": {"XSHG": {"add_sessions": [{
+        "session_date": "2024-01-01", "source": "synthetic opening",
+        "segments": [["2024-01-01T01:30Z", "2024-01-01T02:30Z"]],
+    }]}}}))
+    start, end = "2024-01-02", "2024-01-05"
+    clock = SessionCalendar("XSHG", start, end, overrides_path=path)
+    snapshot = TradingCalendar.from_pmc(start, end, overrides_path=path)
+    verified = TradingCalendar(clock.sessions(), start, end, calendar_id="XSHG")
+    verified.verify_pmc_consistency(overrides_path=path)
+    for calendar in (clock, snapshot, verified, TradingCalendar.from_calendar(verified, end="2024-01-04")):
+        assert intraday_rebalance_sessions(calendar, "weekly", 3).empty

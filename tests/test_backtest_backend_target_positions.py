@@ -91,7 +91,7 @@ def test_ce1_ce2_default_off_and_on_off_invariance(
 ) -> None:
     """CE1 & CE2: off matches golden; on preserves hashes/record_key and old fields."""
     eq_d = pd.bdate_range("2024-01-02", periods=10)
-    cal_stub = TradingCalendar(eq_d, eq_d[0], eq_d[-1])
+    cal_stub = TradingCalendar(eq_d, "2024-01-01", "2024-01-21", annual_sessions_basis=252.0)
     monkeypatch.setattr("utils.trading_calendar.load_trading_calendar", lambda *a, **k: cal_stub)
     stocks = ["A", "B", "C", "D"]
     eq_s = pd.DataFrame([[4., 3., 2., 1.]] * 5 + [[1., 2., 3., 4.]] * 5, index=eq_d, columns=stocks)
