@@ -1289,3 +1289,21 @@ def test_quantile_config_rejects_explicit_null_tau():
     del cfg["quantile_tau"]
     assert SynthesisMethodConfig.model_validate(cfg, strict=True).quantile_tau == .8
     assert QlibLinearWrapper(cfg).quantile_tau == .8
+
+
+@pytest.mark.parametrize("ratio", [.5, 0., 1.])
+def test_quantile_intercept_only_winner_matches_static_blend_replay(tmp_path, ratio):
+    days, panel, labels, cfg = _objective_panel("quantile_elasticnet", "r2", True)
+    cfg.update(quantile_tau=.8, blend_with_original_ratio=ratio,
+               blend_weights={"early": 1.0})
+    local, info = _run_objective(days, panel, labels, cfg)
+    assert (info["alpha"], info["l1_ratio"]) == pytest.approx((2.7, .75))
+    assert info["n_selected"] == 0
+    day = days[-1]
+    replay = _bundle_replay(tmp_path, panel.xs(day), list("ABCDEF"), day, info, cfg)
+    pd.testing.assert_series_equal(local.xs(day).rename(replay.name), replay, atol=1e-12)
+    model, = json.loads((tmp_path / "lasso_model_bundle_test.json").read_bytes())["index"]["models"]
+    assert model["blend_only"] is (ratio > 0)
+    assert ("intercept" in model) is (ratio == 0)
+    expected = panel.xs(day)["early"] * ratio if ratio else info["intercept"]
+    np.testing.assert_allclose(replay, expected, rtol=0, atol=1e-12)

@@ -358,7 +358,10 @@ def build_lasso_bundle_model(
     info = dict(model_info) if isinstance(model_info, Mapping) else None
     blend_ratio, blend_info = lasso_bundle_blend_ratio(info, configured_ratio)
     clean_weights = {str(key): float(value) for key, value in weights.items()}
-    if not clean_weights and info and not info.get("blend_only"):
+    parent_contract = dict(parent_baseline)
+    # With an active blend, research uses an empty model score for zero support.
+    has_blend = blend_ratio > 0 and bool(blend_weights or parent_contract)
+    if not clean_weights and not has_blend and info and not info.get("blend_only"):
         # Rolling exports omit zeros. Retain the fitted feature mask for intercept-only replay.
         coefficients = info.get("coefficients")
         if isinstance(coefficients, Mapping) and coefficients and all(
@@ -366,10 +369,7 @@ def build_lasso_bundle_model(
             for value in coefficients.values()
         ):
             clean_weights = {str(name): 0.0 for name in coefficients}
-    parent_contract = dict(parent_baseline)
-    if not clean_weights and not (
-        blend_ratio > 0 and (blend_weights or parent_contract)
-    ):
+    if not clean_weights and not has_blend:
         return None
 
     actual_preprocess = (
