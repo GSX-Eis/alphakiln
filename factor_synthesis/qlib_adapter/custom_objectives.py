@@ -6,9 +6,13 @@ Provides custom loss functions (gradient/hessian) and evaluation metrics
 for LightGBM models, supporting both global and cross-sectional IC optimization.
 """
 
-from typing import Tuple, Optional, Callable, Union
-import numpy as np
+from functools import partial
 import logging
+from typing import Tuple, Optional, Callable, Union
+
+import numpy as np
+
+from .cv_metrics import label_annualization
 
 try:
     import lightgbm as lgb
@@ -75,7 +79,7 @@ class QlibCustomObjectives:
         return getattr(cls, method_name)
     
     @classmethod
-    def get_lgb_eval_metric(cls, name: str) -> Callable:
+    def get_lgb_eval_metric(cls, name: str, *, periods_per_year=None, target_period=1, frequency=None) -> Callable:
         """
         Get LightGBM custom evaluation metric by name
         
@@ -92,6 +96,12 @@ class QlibCustomObjectives:
             )
         
         method_name = cls.EVAL_METRICS[name]
+        if method_name == "sharpe_eval_metric":
+            cfg = dict(target_period=target_period, frequency=frequency)
+            if periods_per_year is not None:
+                cfg["periods_per_year"] = periods_per_year
+            rate = label_annualization(cfg)["effective_periods_per_year"]
+            return partial(cls.sharpe_eval_metric, periods_per_year=rate)
         return getattr(cls, method_name)
     
     @staticmethod
@@ -582,7 +592,7 @@ class QlibCustomObjectives:
         return grad, hess
     
     @staticmethod
-    def sharpe_eval_metric(preds: np.ndarray, train_data) -> Tuple[str, float, bool]:
+    def sharpe_eval_metric(preds: np.ndarray, train_data, *, periods_per_year=None, target_period=1) -> Tuple[str, float, bool]:
         """
         Custom Evaluation Metric: Top-K Sharpe Ratio.
         
@@ -605,9 +615,10 @@ class QlibCustomObjectives:
                 "sharpe_eval_metric requires a native LightGBM Dataset; "
                 "sklearn evaluation is not supported"
             )
+        rate = label_annualization(dict(periods_per_year=periods_per_year, target_period=target_period))
         labels = train_data.get_label()
         groups = train_data.get_group()
-        
+
         preds, labels = np.asarray(preds), np.asarray(labels)
         if preds.ndim != 1 or labels.ndim != 1 or preds.shape != labels.shape:
             raise ValueError("predictions and labels must be one-dimensional arrays of equal length")
@@ -645,8 +656,7 @@ class QlibCustomObjectives:
             mean_ret = np.mean(daily_returns)
             std_ret = np.std(daily_returns)
             
-            # Annualize (assuming daily data, ~252 trading days)
-            sharpe = (mean_ret / (std_ret + eps)) * np.sqrt(252)
+            sharpe = (mean_ret / (std_ret + eps)) * np.sqrt(rate["effective_periods_per_year"])
             
             return 'sharpe', float(sharpe) if not np.isnan(sharpe) else 0.0, True
         

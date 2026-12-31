@@ -942,3 +942,63 @@ def test_lasso_reuse_reads_legacy_in_place_and_copies_current(tmp_path, version)
     assert models == [{"train_end": "2025-01-02"}]
     assert {role for role, _ in files} == {"model_bundle", "model_selection"}
     assert {p.name: p.read_bytes() for p in dest.iterdir()} == before
+
+
+@pytest.mark.parametrize("gap, winners", [(.1, [0, 1]), (.08, [0, 1]), (0., [1, 1])])
+def test_hourly_selection_evidence(tmp_path, monkeypatch, gap, winners):
+    import json
+    from factor_synthesis.orchestration import rolling_runner as runner
+    from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
+
+    # Two deterministic rankings, each buying four instruments. Control only
+    # predictions so selection, penalty, aggregation and both writers are real.
+    dates = pd.date_range("2026-01-01", periods=40, freq="h", tz="UTC")
+    keys = pd.MultiIndex.from_product([dates, list("ABCDEFGH")], names=["datetime", "instrument"])
+    x = pd.DataFrame(np.tile(np.repeat(np.eye(2), 4, axis=0), (40, 1)), index=keys)
+    noise = np.tile([.01, -.01], 20)
+    means = np.column_stack([np.repeat([1.11, 1.02], 20), np.ones(40)]) * noise[:20].std(ddof=1) / np.sqrt(252)
+    raw = pd.Series(np.repeat(means + noise[:, None], 4, axis=1).ravel(), index=keys)
+    fold = (x.iloc[:160], raw.iloc[:160], x.iloc[160:], raw.iloc[160:], raw, raw)
+
+    def fit(self, *args, params):
+        self.model = SimpleNamespace(predict=lambda features: features[:, params["column"]])
+
+    monkeypatch.setattr(QlibLGBWrapper, "_fit_with_native", fit)
+    model = tmp_path / "model.txt"
+    model.write_text("tree\nleaf\n")
+    synth = SimpleNamespace(config={"output_settings": {"weights_output_dir": str(tmp_path)}},
+                            logger=logging.getLogger(__name__))
+    for p, winner in zip((252, 8760), winners):
+        cfg = dict(lgb_enable_param_search=True, lgb_param_search_metric="topk_sharpe",
+                   lgb_param_search_top_k=4, lgb_max_overfitting_gap=gap, periods_per_year=p, target_period=1)
+        wrapper = QlibLGBWrapper(cfg)
+        wrapper.feature_names = list(x.columns)
+        wrapper._generate_param_grid = lambda *_: [{"column": 0}, {"column": 1}]
+        params, search = wrapper._run_param_search([fold], len(x), None)
+        assert params["column"] == winner
+        scale = np.sqrt(p / 252)
+        first = next(row for row in search["top3_results"] if row["params"]["column"] == 0)
+        assert first["final_score"] == pytest.approx(1.02 * scale - .5 * max(0, .09 * scale - gap))
+        best = search["top3_results"][0]
+        assert search["best_final_score"] == best["final_score"]
+        if gap == .08 and p == 252:
+            assert best["final_score"] == pytest.approx(1.015)
+            assert best["val_score"] == pytest.approx(1.02)
+        info = dict(model_path=str(model), feature_names=["a"], param_search_info=search)
+        name = f"m{p}"
+        plan = SimpleNamespace(synthesis_name=name, factor_group="f", method="lightgbm", synthesis_config=cfg,
+                               model_output_dir=tmp_path, training_factor_names=["a"])
+        runner._persist_lightgbm_index_and_bundle(synth, plan, runner.RollingFitState(model_infos=[info]))
+        evidence = runner._build_algorithm_model_evidence(
+            method="lightgbm", synthesis_name=name, model_infos=[info], diagnostics={})
+        runner._write_algorithm_model_evidence(tmp_path, evidence)
+        saved = json.loads((tmp_path / "algorithm_model_evidence.json").read_bytes())["syntheses"][name]
+        index = json.loads((tmp_path / f"model_index_{name}.json").read_bytes())
+        selection = saved["windows"][0]["selection"]
+        assert index["experiment_semantics_version"] == saved["experiment_semantics_version"] == 3
+        assert selection == index["models"][0]["selection"]
+        expected = dict(cv_metric="topk_sharpe", cv_folds=1, cv_candidate_count=2, top_k_size=4,
+                        cv_score=best["final_score"], final_score=best["final_score"], val_score=best["val_score"],
+                        periods_per_year=p, target_period=1, effective_periods_per_year=p,
+                        lgb_max_overfitting_gap=gap, top3_results=search["top3_results"])
+        assert {key: selection[key] for key in expected} == expected

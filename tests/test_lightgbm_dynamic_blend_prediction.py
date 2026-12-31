@@ -106,6 +106,7 @@ def _make_lgb_panel_and_labels(
     train_start = dates[0].strftime("%Y-%m-%d")
     train_end = dates[-4].strftime("%Y-%m-%d")
     synth = SimpleNamespace(
+        frequency="1d",
         logger=logging.getLogger("test_lightgbm_dynamic_blend"),
         config={
             "rolling_window": {"predict_window_days": 10, "min_train_samples": 20},

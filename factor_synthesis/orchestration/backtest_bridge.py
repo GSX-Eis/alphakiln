@@ -21,6 +21,7 @@ from factor_synthesis.core import (
 )
 from factor_synthesis.core.factor_data_loader import PITValidationError
 from factor_synthesis.vectorbt_adapter import VectorBTBacktestRunner
+from factor_synthesis.qlib_adapter.cv_metrics import resolve_label_annualization
 from factor_synthesis.vectorbt_adapter.benchmark_suite import (
     fixed_benchmark_cache_path,
     is_equal_rank_average_config,
@@ -252,6 +253,7 @@ def run_p2_benchmark_suite(
     rank_average_factors: List[str],
     quality_filter_factors: List[str],
     random_seeds: int,
+    synthesis_name: Optional[str] = None,
     factor1_panel_override: Optional[pd.DataFrame] = None,
     rebalance_dates: Optional[list[pd.Timestamp]] = None,
 ) -> Dict[str, Any]:
@@ -295,7 +297,7 @@ def run_p2_benchmark_suite(
             quality_score = mean_rank.where(mean_rank >= 0.5)
 
     methods = synth.config.get("synthesis_methods", {})
-    method_config = next(iter(methods.values()), {}) if len(methods) == 1 else {}
+    method_config = methods.get(synthesis_name, next(iter(methods.values())) if len(methods) == 1 else {})
     factor_group = method_config.get("factor_group")
     candidate_factors = (
         synth.config.get("factor_groups", {})
@@ -328,22 +330,30 @@ def run_p2_benchmark_suite(
     ]
     top_k = base_config.get("top_k_strategy", {})
     costs = {"cost_rate": top_k.get("cost_rate", 0.003), "slippage": top_k.get("slippage", 0.0)}
-    execution_config = None
+    frequency = getattr(synth, "frequency", "1d")
+    slot = synth._get_slot() if synth._use_slot_feeds() else None
+    label_config = dict(method_config)
+    if method_config.get("method") in ("lightgbm", "lasso"):
+        label_config.setdefault("target_period", 5)
+    annualization = resolve_label_annualization(
+        synth.config, label_config, slot, frequency, getattr(synth, "trading_calendar", None),
+    )
+    execution_config = {"frequency": frequency}
     plan_kwargs = {}
-    if rebalance_dates is not None:
-        slot = synth._get_slot() if synth._use_slot_feeds() else None
-        provider = SlotDataProvider(slot=slot)
+    if slot is not None or rebalance_dates is not None:
+        provider = SlotDataProvider(slot=slot, frequency=frequency)
         buy_fee, sell_fee = provider.resolve_cost_rates(top_k)
         costs = {"cost_rate": buy_fee, "sell_cost_rate": sell_fee, "slippage": provider.resolve_slippage(top_k)}
         profile = provider.execution_profile
         execution_config = {
+            "frequency": frequency,
             "slot_id": getattr(slot, "slot_id", None),
             "slot_config_hash": getattr(slot, "slot_config_hash", None),
             "calendar_hash": getattr(getattr(slot, "calendar", None), "calendar_hash", None),
             "profile": vars(profile) if profile is not None else None,
             **costs,
         }
-        plan_kwargs = dict(rebalance_dates=rebalance_dates, slot=slot, price_db_conn=synth._get_price_conn())
+        plan_kwargs = dict(rebalance_dates=rebalance_dates, price_db_conn=synth._get_price_conn())
     if benchmark_config.get("cache_fixed_benchmarks", True):
         cache_dir = benchmark_config.get(
             "fixed_cache_dir", "outputs/synthesis/benchmark_cache"
@@ -379,6 +389,8 @@ def run_p2_benchmark_suite(
         random_seeds=random_seeds,
         fixed_cache_path=cache_path,
         parent_benchmark=parent_benchmark,
+        slot=slot, frequency=frequency, periods_per_year=annualization["periods_per_year"],
+        target_period=annualization["target_period"],
         **plan_kwargs,
     )
     report["assumptions"]["pit"] = dict(getattr(synth, "pit_config", {}) or {})
@@ -1472,6 +1484,7 @@ def run_vectorbt_backtest(
                     synth, "_p2_benchmark_done", False
                 ):
                     benchmark_report = synth._run_p2_benchmark_suite(
+                        synthesis_name=method_name,
                         base_config=iter_runner_config,
                         price_wide=price_wide,
                         open_wide=open_wide,

@@ -107,6 +107,7 @@ def test_outer_diagnostics_report_worst_untouched_fold(tmp_path):
                 "return_series_artifact": {"path": str(path)},
             }
         ],
+        periods_per_year=252,
     )
 
     assert result["outer_fold_count"] == 2
@@ -120,7 +121,7 @@ def test_outer_fold_includes_initial_capital(tmp_path):
     pd.DataFrame({"date": dates, "net_return": [-0.1, 0.0, 0.01]}).to_csv(path, index=False)
     result = _lasso_outer_fold_diagnostics(
         [{"validation_start": dates[0]}, {"validation_start": dates[2]}],
-        [{"return_series_artifact": {"path": path}}],
+        [{"return_series_artifact": {"path": path}}], periods_per_year=252,
     )
     fold, last = result["outer_folds"]
     assert (fold["observations"], last["observations"]) == (2, 1)

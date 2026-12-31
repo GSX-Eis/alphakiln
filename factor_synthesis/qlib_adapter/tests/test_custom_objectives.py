@@ -86,7 +86,7 @@ class TestLgbTrainEndToEnd(unittest.TestCase):
         x, y, groups = self._panel()
         dtrain = lgb.Dataset(x, label=y, group=groups, weight=np.abs(y) + 0.1)
         obj = QlibCustomObjectives.get_lgb_objective("topk_sharpe")
-        feval = QlibCustomObjectives.get_lgb_eval_metric("sharpe")
+        feval = QlibCustomObjectives.get_lgb_eval_metric("sharpe", frequency="1d")
         model = lgb.train(
             {"objective": obj, "verbose": -1, "num_leaves": 7, "learning_rate": 0.05},
             dtrain,

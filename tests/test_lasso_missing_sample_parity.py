@@ -953,7 +953,7 @@ def test_early_fit_matches_truncated_panel_through_reentry(tmp_path, monkeypatch
     from factor_synthesis.qlib_adapter import qlib_linear_model as linear
 
     days, panel, labels, cfg = _selection_panel()
-    cfg.update(param_search_metric="gt_score", top_k_size=1,
+    cfg.update(frequency="1d", param_search_metric="gt_score", top_k_size=1,
                eval_truncate_bottom_pct=.2, rerank_top_m=1)
     if selector == "barra":
         cfg.pop("pre_selection")
@@ -1307,3 +1307,46 @@ def test_quantile_intercept_only_winner_matches_static_blend_replay(tmp_path, ra
     assert ("intercept" in model) is (ratio == 0)
     expected = panel.xs(day)["early"] * ratio if ratio else info["intercept"]
     np.testing.assert_allclose(replay, expected, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("method", ["lasso", "lightgbm"])
+def test_hourly_search_calendar_and_prefix(method, tmp_path):
+    from factor_synthesis.pipeline import run_lightgbm_synthesis
+    from test_vectorbt_slot_backtest import _make_24x7_hourly_slot
+
+    slot, prices, _ = _make_24x7_hourly_slot(tmp_path, symbols=tuple("ABCDEF"))
+    dates = prices.index[:100]
+    index = pd.MultiIndex.from_product([dates, list("ABCDEF")], names=["date", "stock_code"])
+    x = pd.DataFrame({"alpha": np.tile(np.arange(6.), len(dates))}, index=index)
+    y = x.alpha * .001 + np.repeat(np.tile([.01, -.01], 50), 6)
+    cfg = dict(_label_exit_dates=dict(zip(dates, dates[6:])), target_period=6, top_k_size=1,
+               target_cs_demean=False, cv_n_jobs=1)
+    if method == "lasso":
+        fit = run_lasso_synthesis
+        cfg.update(param_search_metric="topk_sharpe", lasso_cv_folds=2, lasso_alpha_range=[.0001])
+    else:
+        fit = run_lightgbm_synthesis
+        cfg.update(lgb_enable_param_search=True, lgb_param_search_metric="topk_sharpe",
+                   lgb_search_cv_folds=2, lgb_search_n_candidates=1, lgb_n_jobs=1,
+                   lgb_n_estimators=5, lgb_min_child_samples_grid=[2])
+
+    def train(panel, labels):
+        return fit(_synthesizer(), panel, labels, dates[0].isoformat(), dates[69].isoformat(),
+                   cfg, slot=slot, frequency="1h")
+
+    prefix, first = train(x.loc[:dates[84]], y.loc[:dates[84]])
+    x.loc[dates[85]:] *= -1e6
+    y.loc[dates[85]:] *= 1e6
+    extended, other = train(x, y)
+    assert len(prefix) and len(extended) > len(prefix)
+    pd.testing.assert_series_equal(prefix, extended.loc[prefix.index], check_exact=True)
+    if method == "lightgbm":
+        search = first["param_search_info"]
+        assert search == other["param_search_info"]
+        assert search["periods_per_year"] == 8760 and search["effective_periods_per_year"] == 1460
+    else:
+        assert first["cv_score"] == other["cv_score"] and np.isfinite(first["cv_score"])
+        _, daily = fit(_synthesizer(), x, y, dates[0].isoformat(), dates[69].isoformat(),
+                       dict(cfg, periods_per_year=252), frequency="1h")
+        assert daily["cv_score"] != 0
+        assert first["cv_score"] == pytest.approx(daily["cv_score"] * np.sqrt(8760 / 252))

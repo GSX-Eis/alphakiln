@@ -315,7 +315,7 @@ def test_active_metrics_undefined_compounding(loss, n):
     from factor_synthesis.vectorbt_adapter.benchmark_suite import _active_metrics
 
     active = pd.Series([loss] + [0.] * (n - 1))
-    result = _active_metrics(active, active * 0., "baseline")
+    result = _active_metrics(active, active * 0., "baseline", periods_per_year=252)
     assert result["annual_active_return"] is None
     assert result["information_ratio"] is None
     if n > 1:

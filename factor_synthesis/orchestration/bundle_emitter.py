@@ -409,6 +409,33 @@ def build_lasso_bundle_model(
     return model
 
 
+def build_lightgbm_selection_record(info: dict) -> dict:
+    """Use the penalized winner for selection, preserving validation as a separate diagnostic."""
+    search = info.get("param_search_info") or {}
+    record = {
+        "cv_metric": search.get("metric", info.get("cv_metric")),
+        "cv_folds": search.get("n_folds", info.get("cv_folds")),
+        "cv_candidate_count": search.get("n_candidates", info.get("cv_candidate_count")),
+        "cv_evaluated_candidate_count": search.get("n_evaluated"),
+        "cv_fallback_reason": info.get("cv_fallback_reason"),
+        "n_selected": info.get("n_selected"),
+        "n_features": info.get("n_features"),
+    }
+    ranked = search.get("top3_results") or []
+    best = ranked[0] if ranked else {}
+    final = finite_float(search.get("best_final_score", best.get("final_score")))
+    record["cv_score"] = final if search else finite_float(info.get("cv_score"))
+    if search:
+        record.update(
+            final_score=final, val_score=finite_float(search.get("best_val_score", best.get("val_score"))),
+            top3_results=ranked,
+        )
+        for key in ("top_k_size", "periods_per_year", "target_period", "effective_periods_per_year",
+                    "lgb_max_overfitting_gap"):
+            record[key] = search.get(key)
+    return record
+
+
 def collect_lightgbm_index_models(model_infos: List[dict]) -> List[Dict[str, Any]]:
     """Normalize LightGBM model metadata for bundle/index generation."""
     index_models: List[Dict[str, Any]] = []
@@ -430,6 +457,7 @@ def collect_lightgbm_index_models(model_infos: List[dict]) -> List[Dict[str, Any
                 "predict_start": mi.get("predict_start"),
                 "predict_end": mi.get("predict_end"),
                 "model_file": model_file,
+                "selection": build_lightgbm_selection_record(mi),
                 "model_path": model_path,
                 "n_train_samples": mi.get("n_train_samples"),
                 "n_features": mi.get("n_features"),

@@ -19,6 +19,7 @@ from typing import Any, Dict, Mapping, Optional
 import numpy as np
 import pandas as pd
 
+from factor_synthesis.qlib_adapter.cv_metrics import calendar_periods, label_annualization
 from utils.contracts.execution_result import comparable_ratio, ratio_status
 
 from .backtest_runner import VectorBTBacktestRunner
@@ -260,10 +261,9 @@ def _run_one(
         # EW intentionally assigns a common score to every eligible name; the
         # candidate's anti-tie quality gate is not applicable to that reference.
         top_cfg["selection_quality"] = {"enabled": False}
-    runner_kwargs: Dict[str, Any] = {"tradeability_cache": tradeability_cache}
+    runner_kwargs: Dict[str, Any] = {"tradeability_cache": tradeability_cache, "frequency": frequency}
     if slot is not None:
         runner_kwargs["slot"] = slot
-        runner_kwargs["frequency"] = frequency
     if price_db_conn is not None:
         runner_kwargs["price_db_conn"] = price_db_conn
     runner = VectorBTBacktestRunner(runner_config, **runner_kwargs)
@@ -299,7 +299,9 @@ def run_benchmark_suite(
     fixed_cache_path: Optional[Path] = None,
     parent_benchmark: str = "factor1_top",
     slot: Optional[Any] = None,
-    frequency: str = "1d",
+    frequency: Optional[str] = None,
+    periods_per_year: Optional[float] = None,
+    target_period: int = 1,
     rebalance_dates: Optional[list[pd.Timestamp]] = None,
     price_db_conn: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -309,6 +311,9 @@ def run_benchmark_suite(
     LightGBM result.  It is retained as a same-engine net result; gross is
     separately rerun where a score panel is available.
     """
+    if periods_per_year is None:
+        periods_per_year = calendar_periods(slot, frequency)
+    annualization = label_annualization(dict(periods_per_year=periods_per_year, target_period=target_period))
     selection_rows = (
         candidate_result.get("selection_diagnostics", {}).get("rows", [])
         if isinstance(candidate_result, Mapping)
@@ -321,7 +326,9 @@ def run_benchmark_suite(
         if isinstance(row, Mapping) and row.get("date")
     ]
     runner_dates = rebalance_dates if explicit_dates else (rebalance_dates or None)
-    suite_kwargs = {"slot": slot, "frequency": frequency} if slot is not None else {}
+    suite_kwargs = {"slot": slot} if slot is not None else {}
+    if frequency is not None:
+        suite_kwargs["frequency"] = frequency
     if price_db_conn is not None:
         suite_kwargs["price_db_conn"] = price_db_conn
     cached = _load_fixed_cache(fixed_cache_path)
@@ -448,7 +455,7 @@ def run_benchmark_suite(
         pool_active = _active_metrics(
             candidate_returns,
             return_series.get("pool_ew", pd.Series(dtype=float)),
-            "pool_ew",
+            "pool_ew", periods_per_year=periods_per_year, target_period=target_period,
         )
         if pool_active:
             records["candidate"]["active"] = {
@@ -462,7 +469,7 @@ def run_benchmark_suite(
         parent_active = _active_metrics(
             candidate_returns,
             return_series.get(parent_benchmark, pd.Series(dtype=float)),
-            parent_benchmark,
+            parent_benchmark, periods_per_year=periods_per_year, target_period=target_period,
         )
         if parent_active:
             records["candidate"]["active_vs_parent"] = parent_active
@@ -479,6 +486,7 @@ def run_benchmark_suite(
         "engine": "VectorBTBacktestRunner",
         "parent_benchmark": parent_benchmark,
         "assumptions": {
+            **annualization,
             "calendar_filters": dict(base_config.get("calendar_filters", {})),
             "top_k_strategy": dict(base_config.get("top_k_strategy", {})),
             "rebalance_frequency": "weekly",
@@ -501,8 +509,11 @@ def _active_metrics(
     candidate_returns: pd.Series,
     benchmark_returns: pd.Series,
     benchmark_name: str,
-    periods_per_year: float = 252.0,
+    periods_per_year: Optional[float] = None,
+    target_period: int = 1,
 ) -> Dict[str, Any]:
+    annualization = label_annualization(dict(periods_per_year=periods_per_year, target_period=target_period))
+    periods_per_year = annualization["effective_periods_per_year"]
     aligned = pd.concat(
         [candidate_returns, benchmark_returns], axis=1, join="inner"
     ).dropna()

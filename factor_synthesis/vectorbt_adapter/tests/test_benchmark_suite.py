@@ -33,6 +33,7 @@ def test_candidate_percentile_uses_only_comparable_sharpes(monkeypatch, candidat
     monkeypatch.setattr(benchmark_suite, "_run_one", lambda *a, **k: (next(results), portfolio.returns()))
     panel = pd.DataFrame(1.0, index=portfolio.returns().index, columns=["A"])
     report = benchmark_suite.run_benchmark_suite(
+        frequency="1d",
         base_config={"top_k_strategy": {"top_k": 1}}, price_df=panel,
         open_df=panel, factor_ratio_df=None, dynamic_pools={},
         candidate_result={**candidate, "portfolio": portfolio}, random_seeds=len(refs),
@@ -71,6 +72,7 @@ def test_exact_rank_average_reuses_candidate_result(monkeypatch):
     )
 
     report = benchmark_suite.run_benchmark_suite(
+        frequency="1d",
         base_config={"top_k_strategy": {"top_pct": 0.1}},
         price_df=panel,
         open_df=panel,
@@ -132,6 +134,7 @@ def test_fixed_benchmark_cache_reuses_references_but_not_candidate(
         "portfolio": _Portfolio([0.0, 0.02]),
     }
     first = benchmark_suite.run_benchmark_suite(
+        frequency="1d",
         base_config={"top_k_strategy": {"top_k": 10}},
         price_df=panel,
         open_df=panel,
@@ -151,6 +154,7 @@ def test_fixed_benchmark_cache_reuses_references_but_not_candidate(
         "portfolio": _Portfolio([0.0, 0.03]),
     }
     second = benchmark_suite.run_benchmark_suite(
+        frequency="1d",
         base_config={"top_k_strategy": {"top_k": 10}},
         price_df=panel,
         open_df=panel,

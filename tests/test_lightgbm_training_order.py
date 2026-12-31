@@ -702,7 +702,7 @@ def search_panel():
     })
     dataset.scoring_returns = labels.y * 0.01 - 0.02
     config = dict(
-        _label_exit_dates=dict(zip(dates[:7], dates[1:8])),
+        frequency="1d", _label_exit_dates=dict(zip(dates[:7], dates[1:8])),
         lgb_enable_param_search=True, lgb_param_search_metric="topk_return", lgb_param_search_top_k=1,
         lgb_lr_grid=[0.2], lgb_max_depth_grid=[3], lgb_num_leaves_grid=[7],
         lgb_min_child_samples_grid=[100, 2], lgb_search_n_candidates=2,
@@ -757,11 +757,15 @@ def test_native_search_replays_winner(search_panel, monkeypatch, objective):
 
 def test_native_search_custom_loss(search_panel, monkeypatch):
     dataset, config = search_panel
-    config.update(lgb_custom_objective="sharpe_surrogate", lgb_min_child_samples_grid=[2])
+    config.update(lgb_custom_objective="sharpe_surrogate", lgb_min_child_samples_grid=[2],
+                  periods_per_year=8760, target_period=6)
     train = lgb.train
     boosters = []
 
     def observe(params, train_set, **options):
+        data = lgb.Dataset(np.ones((6, 1)), label=[.011, 0., 0., -.009, 0., 0.], group=[3, 3])
+        actual = options["feval"](np.tile([2., 1., 0.], 2), data)[1]
+        assert actual == pytest.approx(.001 / (.01 + 1e-8) * np.sqrt(1460))
         model = train(params, train_set, **options)
         boosters.append(model)
         return model
@@ -911,7 +915,7 @@ def expanding_panel():
         config = dict(
             target_winsorize=True, target_winsorize_lower=.15, target_winsorize_upper=.85,
             target_cs_demean=False, data_quality={"max_factor_missing_rate": .2},
-            sample_weight_half_life=7, lgb_enable_param_search=True,
+            frequency="1d", sample_weight_half_life=7, lgb_enable_param_search=True,
             lgb_search_strategy="adaptive_grid", lgb_search_n_candidates=2,
             lgb_min_child_samples_grid=[500, 2], lgb_lr_grid=[.2, .3],
             lgb_max_depth_grid=[3], lgb_num_leaves_grid=[7], lgb_n_estimators=5,

@@ -6,6 +6,7 @@ Provides custom metrics for hyperparameter search in cross-validation,
 supporting IC, Top-K Return, Sharpe, and other quantitative metrics.
 """
 
+from numbers import Integral, Real
 from typing import Dict, List, Optional, Union
 import numpy as np
 import pandas as pd
@@ -13,11 +14,101 @@ import logging
 from scipy.stats import skew, kurtosis, norm
 
 from utils.config.schemas.synthesis import resolve_cv_options
+from utils.session_calendar import calendar_annual_periods, calendar_annual_sessions
+from utils.time_axis import Frequency
 
 
 RETURN_METRICS = {
     "top_k", "topk_return", "sharpe", "topk_sharpe", "deflated_sharpe", "net_topk_dsr", "gt_score",
 }
+
+
+def label_annualization(config):
+    """Return the rate and horizon in the same unit, independent of sample dates."""
+    periods = config.get("periods_per_year")
+    if "periods_per_year" not in config and config.get("frequency") in ("1d", "daily"):
+        periods = calendar_annual_sessions(None)
+    label = config.get("_effective_label_definition") or config.get("label_definition") or {}
+    if label.get("mode", "close_to_close") != "close_to_close" and "_annualization_horizon" not in config:
+        raise ValueError("Scheduled labels require a resolved annualization horizon")
+    horizon = config.get("_annualization_horizon", config.get("_label_effective_period"))
+    if horizon is None:
+        horizon = config.get("target_period", 1)
+    if isinstance(periods, bool) or not isinstance(periods, Real) or not np.isfinite(periods) or periods <= 0:
+        raise ValueError("periods_per_year must be finite and positive or declare frequency='1d'")
+    if isinstance(horizon, bool) or not isinstance(horizon, Integral) or horizon < 1:
+        raise ValueError("target_period must be a positive integer")
+    effective = float(periods) / int(horizon)
+    if not np.isfinite(effective) or effective <= 0:
+        raise ValueError("Effective periods_per_year must be positive")
+    return dict(periods_per_year=float(periods), target_period=int(horizon), effective_periods_per_year=effective)
+
+
+def calendar_periods(slot, frequency, calendar=None):
+    if not Frequency.parse(frequency).is_valid:
+        raise ValueError("An explicit frequency is required for calendar annualization")
+    if slot is not None:
+        from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+        calendar = getattr(slot, "calendar", None)
+        if calendar is not None:
+            provider = SlotDataProvider(slot=slot, frequency=frequency)
+            return provider.annualization_spec(calendar=calendar)[2]
+    if calendar is None and frequency not in ("1d", "daily"):
+        raise ValueError("A bound calendar or explicit periods_per_year is required")
+    return calendar_annual_periods(calendar, frequency, series_unit="period")
+
+
+def resolve_label_annualization(root, config, slot, frequency, calendar=None):
+    """Bind P and h to the label producer, never to observed/surviving rows."""
+    periods = config.get("periods_per_year")
+    if "periods_per_year" in config:
+        label_annualization({"periods_per_year": periods})
+    if slot is not None or calendar is not None or periods is None:
+        periods = calendar_periods(slot, frequency, calendar)
+    label = config.get("_effective_label_definition") or config.get("label_definition") or root.get("label_definition") or {}
+    if label.get("mode", "close_to_close") == "close_to_close":
+        return label_annualization(dict(config, periods_per_year=periods))
+
+    from factor_synthesis.core.factor_ops import resolve_label_definition
+    from factor_synthesis.core.pool_manager import PoolQuerySpec
+    from utils.stock_pool_schedule import load_pool_policy, resolve_schedule
+
+    resolve_label_definition(label)
+    top = root.get("performance_evaluation", {}).get("top_k_strategy", {})
+    plugin = top.get("strategy_plugin") or {}
+    if plugin.get("rebalance_dates_source") or top.get("rebalance_dates") is not None:
+        raise ValueError("Cannot determine annualization for irregular rebalance dates")
+    pool = PoolQuerySpec.from_config(root)
+    kind = Frequency.parse(frequency).kind
+    cadence = top.get("rebalance_freq")
+    if pool.use_dynamic_pools:
+        schedule = resolve_schedule(load_pool_policy(), pool.schedule, legacy=pool.rebalance_schedule,
+                                    months=pool.rebalance_period_months)
+        periods = 52 if schedule["unit"] == "week" else 12
+        if "months" in schedule:
+            if schedule["interval"] != 1:
+                raise ValueError("Cannot determine annualization for filtered multi-month labels")
+            periods = len(schedule["months"])
+        periods /= schedule["interval"]
+        horizon = top.get("holding_period", 5 if kind == "intraday" else 1)
+    elif cadence == "bar" and kind == "intraday":
+        horizon = top.get("holding_period", 5)
+    elif cadence in ("daily", "weekly", "monthly"):
+        # The label producer takes every scheduled event on this path.
+        if kind == "week" and cadence != "monthly":
+            periods = 52
+        elif cadence == "daily":
+            cal = getattr(slot, "calendar", calendar)
+            if cal is None and kind != "session":
+                raise ValueError("Daily rebalance labels require a session calendar")
+            periods = periods if kind == "session" else calendar_annual_sessions(cal)
+        else:
+            periods = 52 if cadence == "weekly" else 12
+        horizon = 1
+    else:
+        raise ValueError("Cannot determine annualization without a declared label schedule")
+    return label_annualization(dict(periods_per_year=periods, target_period=horizon))
 
 
 def aligned_returns(raw_returns: Optional[pd.Series], index: pd.MultiIndex) -> np.ndarray:
@@ -66,6 +157,7 @@ class CVMetricEvaluator:
                 - top_k_size: int, number of top stocks to select (default: 10)
                 - cv_weight_mode: str, "fixed_k" or "score_weighted"
                 - cv_top_pct: float, top percentage for score weighting
+                - periods_per_year: annual bar count (required for Sharpe unless frequency="1d")
                 - target_period: int, holding period for annualization
                 - eval_truncate_bottom_pct: float, fraction of bottom predictions
                   to discard per date before evaluation (default: 0.0 = no truncation)
@@ -87,6 +179,8 @@ class CVMetricEvaluator:
         self.top_k, self.weight_mode = resolve_cv_options(config)
         self.top_pct = config.get("cv_top_pct", 0.2)
         self.target_period = config.get("target_period", 1)
+        if metric in {"sharpe", "topk_sharpe", "gt_score"} or "periods_per_year" in config:
+            self.annualization_factor = np.sqrt(label_annualization(config)["effective_periods_per_year"])
         
         # Long-only truncation: discard bottom N% of predictions per date
         # before computing any metric. Aligns evaluation with A-share long-only
@@ -336,7 +430,7 @@ class CVMetricEvaluator:
             return 0.0
         
         # Annualize with adjustment for target period
-        ann_factor = np.sqrt(252.0 / max(1, self.target_period))
+        ann_factor = self.annualization_factor
         sharpe = (ret_mean / ret_std) * ann_factor
         
         return float(sharpe)
@@ -369,7 +463,7 @@ class CVMetricEvaluator:
             return 0.0
         
         # Annualize
-        ann_factor = np.sqrt(252.0 / max(1, self.target_period))
+        ann_factor = self.annualization_factor
         sharpe = (ret_mean / ret_std) * ann_factor
         
         return float(sharpe)
@@ -485,7 +579,7 @@ class CVMetricEvaluator:
         ret_std = daily_diff.std()
         n_obs = int(len(daily_diff))
         
-        ann_factor = np.sqrt(252.0 / max(1, self.target_period))
+        ann_factor = self.annualization_factor
         sharpe = (ret_mean / (ret_std + eps)) * ann_factor
         
         t_stat = ret_mean / (ret_std / np.sqrt(n_obs) + eps)
