@@ -30,11 +30,11 @@ from utils.time_axis import Frequency
 from ..portfolio_plugins import get_position_plugin, get_strategy_plugin
 
 from .utils import (
-    build_trading_calendar,
     compute_rebalance_dates,
     parse_output_format,
     parse_rebalance_freq,
     parse_score_source,
+    weekly_bar_rebalance_dates,
 )
 from ..core.calendar_skip import (
     SkipRules,
@@ -663,39 +663,22 @@ class VectorBTBacktestRunner:
             elif rebalance_freq == "bar":
                 step = max(1, int(self.holding_period or 1))
                 rebalance_dates = [d.to_pydatetime() for d in common_dates[::step]]
-            elif intraday:
+            elif self.frequency == "1w":
+                rebalance_dates = weekly_bar_rebalance_dates(common_dates, rebalance_freq, self.nth_trading_day)
+            elif intraday or common_dates.tz is not None:
                 rebalance_dates = self._slot_provider.intraday_rebalance_dates(
                     market_calendar, common_dates, rebalance_freq, self.nth_trading_day,
                 )
                 no_planned_rebalances = not rebalance_dates
-            elif self.frequency != "1d" or common_dates.tz is not None:
-                naive_idx = (
-                    common_dates.tz_convert("UTC").tz_localize(None)
-                    if common_dates.tz is not None
-                    else common_dates
-                )
-                rebalance_dates = compute_rebalance_dates(
-                    naive_idx,
-                    start_date=naive_idx.min(),
-                    end_date=naive_idx.max(),
-                    rebalance_freq=rebalance_freq,
-                    nth_trading_day=self.nth_trading_day,
-                )
-                if common_dates.tz is not None:
-                    rebalance_dates = [
-                        pd.Timestamp(d).tz_localize("UTC").to_pydatetime()
-                        for d in rebalance_dates
-                    ]
             else:
-                # Fallback: compute rebalance dates from trading calendar
-                trading_calendar = build_trading_calendar(price_aligned, calendar=self._trading_calendar())
                 rebalance_dates = compute_rebalance_dates(
-                    trading_calendar,
+                    market_calendar,
                     start_date=common_dates.min(),
                     end_date=common_dates.max(),
                     rebalance_freq=rebalance_freq,
                     nth_trading_day=self.nth_trading_day,
                 )
+                no_planned_rebalances = not rebalance_dates
 
         # self.logger.info(f"[VectorBT] Rebalance dates: {len(rebalance_dates)} (nth_day={self.nth_trading_day})")
 

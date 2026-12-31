@@ -702,7 +702,7 @@ def _check_first_bar_prewindow_signal(
                     return "first_bar_prewindow_signal_mismatch"
                 aligned_cal = cal.align(price_wide).index
                 rebalance_dates = compute_rebalance_dates(
-                    aligned_cal,
+                    cal,
                     start_date=aligned_cal.min(),
                     end_date=aligned_cal.max(),
                     rebalance_freq=rebalance_freq,
