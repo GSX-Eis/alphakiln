@@ -4446,3 +4446,156 @@ def test_nere3769_p5_i1_i4_i7_zero_degradation_adversarial(_nere3769_p5_solo_ref
     for ref_r, cand_r in zip(solo_res, bat.results, strict=True):
         assert cand_r.semantic_summary() == ref_r.semantic_summary()
         assert cand_r.probe_comparisons == ref_r.probe_comparisons
+
+
+@pytest.mark.parametrize("max_probe_cache_bytes", [128 * 1024 * 1024, 64])
+def test_nere3769_r1_p0_5m_parity_input_isolated_from_future_shock(_nere3769_slot_5m, max_probe_cache_bytes: int):
+    """P0-1: calculate_factor column replacement must not corrupt 5min future-bar shock on cache hit or budget bypass."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    class ScratchColumn(_Nere3769TwoStage5mWithCalcFactor):
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            result = super().calculate_factor(data)
+            data["close"] = np.nan
+            return result
+
+    slot, days = _nere3769_slot_5m
+
+    def make(name: str):
+        return ScratchColumn(
+            None, name, days[0], days[-1], slot=slot, window_days=2,
+            data_frequency="5min", output_frequency="1d", chunk_sessions=2,
+            analysis_mode="cross_sectional", stock_pool=["000001.XSHE", "000002.XSHE"],
+        )
+
+    opts = dict(seed=42, n_truncations=1, n_pit_samples=2, use_cache=False)
+    solo = verify_factor_causality(make("solo"), **opts)
+    batch = batch_verify_factor_causality([make("a"), make("b")], max_probe_cache_bytes=max_probe_cache_bytes, **opts)
+    assert solo.ok
+    if max_probe_cache_bytes > 64:
+        assert batch.stats["probe_hits"] > 0
+    else:
+        assert batch.stats["probe_bypasses"] > 0
+    assert all(r.ok and r.probe_comparisons == solo.probe_comparisons for r in batch.results)
+
+
+@pytest.mark.parametrize("target", ["index", "nullable", "unisolatable_bypass"])
+def test_nere3769_r1_p1_probe_checkout_isolates_index_and_extension_shape(target: str):
+    """P1-1: Index and supported ExtensionArray shapes stay isolated across checkouts; unsupported types bypass fail-closed."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    if target == "unisolatable_bypass":
+        frame = pd.DataFrame({"s": pd.arrays.SparseArray([0.0, 1.0, 0.0])})
+        with BatchSharedCausalGateContext() as ctx:
+            ctx.get_or_build_probe_frame("healthy", lambda: pd.DataFrame({"x": [1, 2, 3]}))
+            out = ctx.get_or_build_probe_frame("sparse", lambda: frame)
+            pd.testing.assert_frame_equal(out, frame)
+            assert (ctx.probe_entries, ctx.probe_bypasses, ctx.probe_evictions) == (1, 1, 0)
+            ctx.get_or_build_probe_frame("healthy", lambda: pytest.fail("healthy entry evicted"))
+        return
+
+    frame = pd.DataFrame({"x": pd.array([1, pd.NA, 2], dtype="Int64")}, index=[3, 5, 7])
+    with BatchSharedCausalGateContext() as ctx:
+        first = ctx.get_or_build_probe_frame("k", lambda: frame)
+        if target == "index":
+            first.index._values.shape = (3, 1)
+        else:
+            first["x"].array._data.shape = (3, 1)
+        peer = ctx.get_or_build_probe_frame("k", lambda: pytest.fail("expected cache hit"))
+        pd.testing.assert_frame_equal(peer, frame)
+        assert peer.index._values.shape == (3,)
+        assert peer["x"].array._data.shape == (3,)
+
+
+@pytest.mark.parametrize("case", ["categorical_payload", "baseline_eviction"])
+def test_nere3769_r1_p1_probe_budget_accounts_backing_and_upstream_eviction(case: str):
+    """P1-2: Probe byte budget counts Categorical dictionary payloads and reconciles after upstream eviction."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    if case == "categorical_payload":
+        with BatchSharedCausalGateContext(max_probe_cache_bytes=4096) as ctx:
+            ctx.get_or_build_probe_frame("healthy", lambda: pd.DataFrame({"x": [0]}))
+            ctx.get_or_build_probe_frame("large", lambda: pd.DataFrame({
+                "x": pd.Categorical(["x" * 4096, "y" * 4096]),
+            }))
+            assert (ctx.probe_entries, ctx.probe_bypasses, ctx.probe_evictions) == (1, 1, 0)
+            ctx.get_or_build_probe_frame("healthy", lambda: pytest.fail("healthy entry evicted"))
+    else:
+        def make(value: int) -> pd.DataFrame:
+            return pd.DataFrame({"x": np.full(1024, value, dtype="float64")})
+
+        with BatchSharedCausalGateContext(max_entries=1, max_probe_cache_bytes=1024) as ctx:
+            for value in range(3):
+                ctx.get_or_build_baseline(str(value), lambda v=value: (None, make(v)))
+                ctx.get_or_build_probe_frame(value, lambda v=value: make(v))
+            assert ctx.probe_entries == 1
+            assert ctx.probe_bytes <= 1024
+
+
+def test_nere3769_r1_p1_5m_chunk_releases_parity_checkouts(_nere3769_slot_5m, monkeypatch):
+    """P1-3: 5min lockstep chunk clear releases all local parity checkouts before yielding next chunk."""
+    import weakref
+    from backtest_and_analysis.evaluation.batch_causal_gate import (
+        BatchSharedCausalGateContext as Context, batch_verify_factor_causality,
+    )
+
+    refs: list[Any] = []
+    live_after_clear: list[int] = []
+    get_pair, clear = Context.get_or_build_probe_pair, Context.clear
+
+    def track_pair(self, key, builder):
+        pair = get_pair(self, key, builder)
+        if key[1] == "5m_par_in":
+            refs.append(weakref.ref(pair[1]))
+        return pair
+
+    def track_clear(self):
+        clear(self)
+        live_after_clear.append(sum(ref() is not None for ref in refs))
+
+    monkeypatch.setattr(Context, "get_or_build_probe_pair", track_pair)
+    monkeypatch.setattr(Context, "clear", track_clear)
+    slot, days = _nere3769_slot_5m
+    kw = dict(
+        slot=slot, data_frequency="5min", output_frequency="1d", chunk_sessions=2,
+        analysis_mode="cross_sectional", stock_pool=["000001.XSHE", "000002.XSHE"],
+    )
+    factors = [_Nere3769TwoStage5mWithCalcFactor(None, str(i), days[0], days[-1], **kw) for i in (1, 2)]
+    batch_verify_factor_causality(factors, seed=42, n_truncations=1, n_pit_samples=2, use_cache=False)
+    assert len(refs) >= 2 and not any(live_after_clear)
+
+
+def test_nere3769_r1_p1_i4_reentry_lookahead_from_last_out_of_pool_bar(_nere3726_f2_4_slot_1d):
+    """P1-4: I4 reentry lookahead from out-of-pool last bar into reentry day is rejected via dynamic_pool_union_truncation."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality, verify_factor_causality
+
+    slot, days = _nere3726_f2_4_slot_1d
+    a, b, c = "000001.XSHE", "000002.XSHE", "600000.XSHG"
+
+    class Ret(FactorBase):
+        DATA_FREQUENCY = OUTPUT_FREQUENCY = "1d"
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close / data.open)
+
+    class ExitLead(Ret):
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            last_out = data.instrument_id.eq(b) & data.session_id.eq(days[5])
+            lead = data.groupby("instrument_id").close.shift(-1) / data.close
+            out = super().calculate_factor(data)
+            return out.assign(factor_value=out.factor_value.where(~last_out, lead))
+
+    kw = dict(
+        slot=slot, analysis_mode="cross_sectional", use_dynamic_pool=True, dynamic_pool_mode="factor",
+        stock_pools_by_period={days[0]: [a, b, c], days[3]: [a, c], days[6]: [a, b, c]},
+    )
+    opts = dict(seed=42, n_truncations=3, n_pit_samples=1, use_cache=False)
+    make = lambda cls, name: cls(None, name, days[0], days[-1], **kw)
+    solo = verify_factor_causality(make(ExitLead, "solo"), **opts)
+    bat = batch_verify_factor_causality([make(Ret, "a"), make(Ret, "b"), make(ExitLead, "bad")], **opts)
+    assert bat.stats["probe_hits"] > 0 and all(r.ok for r in bat.results[:2])
+    assert bat.results[2].failure_reason == solo.failure_reason == "lookahead_truncation_mismatch"
+    assert "dynamic_pool_union_truncation" in bat.results[2].probe_comparisons
+    assert any(s.get("check_type") == "dynamic_pool_union_truncation" for s in bat.results[2].mismatched_samples)
+    assert bat.results[2].probe_comparisons == solo.probe_comparisons
