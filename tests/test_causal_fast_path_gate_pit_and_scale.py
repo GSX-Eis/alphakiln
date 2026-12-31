@@ -3319,3 +3319,95 @@ def test_target_only_needs_panel_pit_replay(pit_enabled):
         assert factor.last_performance_metrics["pit_execution_mode"] == "pit_replay"
     else:
         assert not gate.fast_path_allowed
+
+
+@pytest.mark.parametrize("empty_prefix", [False, True])
+def test_late_prefix_cannot_prime_earlier_truncation(empty_prefix):
+    days = pd.bdate_range("2024-01-02", periods=30)
+    data = pd.DataFrame(dict(date=days, code="A", close=100.0, factor=1.0))
+    calendar = SessionCalendar.from_verified_sessions(days, days[0], days[-1])
+
+    class CachedAnchor(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return data.copy()
+
+        def calculate_factor(self, raw):
+            anchor = getattr(self, "_anchor", float(raw.date.iloc[min(14, len(raw) - 1)].dayofyear))
+            if len(raw) >= 15:
+                self._anchor = anchor
+            out = raw.pivot(index="date", columns="code", values="close") * 0 + anchor
+            if empty_prefix and len(raw) >= 15:
+                # Supplementation must not discard the mismatch on the replaced prefix.
+                out.iloc[:10] = np.nan
+            return out
+
+    factor = CachedAnchor(None, "anchor", "2024-01-02", "2024-02-12", stock_pool=["A"],
+                          pit_enabled=False, data_bindings={}, session_calendar=calendar)
+    result = verify_factor_causality(factor, n_truncations=3, use_cache=False)
+    assert not result.fast_path_allowed
+    assert result.failure_reason == "lookahead_truncation_mismatch"
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_late_prefix_cannot_prime_bar_truncation(tmp_path, dynamic):
+    if dynamic:
+        slot, start, end, pool = _make_dyn_5m_gate_slot(tmp_path, n_days=2, const_factor=True)
+        kwargs = dict(data_frequency="5m", session_view="RTH", pit_enabled=True)
+    else:
+        start, end, pool = "2026-01-05", "2026-01-07", ["BTC-USD", "ETH-USD"]
+        slot, _ = _build_dense_declarative_slot(tmp_path, days=(start, end), frequency="60min")
+        kwargs = dict(data_frequency="60min", pit_enabled=False)
+
+    class CachedBar(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def calculate_factor(self, data):
+            length = data.timestamp_utc.nunique()
+            threshold = 4 if dynamic else 36
+            anchor = getattr(self, "_anchor", float(min(length, threshold)))
+            if length >= threshold:
+                self._anchor = anchor
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=anchor)
+
+    factor = CachedBar(None, "anchor", start, end, stock_pool=pool, slot=slot, analysis_mode="cross_sectional", **kwargs)
+    gate = verify_factor_causality(factor, n_truncations=3, use_cache=False)
+    assert not gate.fast_path_allowed and gate.failure_reason == "lookahead_truncation_mismatch"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("target_value,expected", [(np.nan, 0), (2.0, 1)])
+def test_bar_window_counts_per_instrument_session(reverse, target_value, expected):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    stamp = pd.Timestamp("2026-01-02 20:00", tz="UTC")
+    grid = pd.DataFrame({"timestamp_utc": [stamp, stamp], "instrument_id": ["A", "B"],
+                         "session_id": ["2026-01-02", "2026-01-05"],
+                         "factor_value": [1.0, target_value], cg._AVAILABLE: stamp})
+    keys = ["timestamp_utc", "instrument_id"]
+    values = grid[[*keys, "factor_value"]]
+    comparison = values.iloc[::-1].reset_index(drop=True) if reverse else values
+    state = cg._new_gate_state()
+    state["window"] = cg._GateWindow(2.0, "2026-01-02", "2026-01-06", target="2026-01-05")
+    cg._set_target_times(state, grid)
+    cg._record_compare(state, values, comparison, keys=keys, cutoff=stamp,
+                       check_type="random_time_truncation", reason="lookahead_truncation_mismatch",
+                       rtol=1e-10, atol=1e-12)
+    assert state["reason"] is None
+    assert list(state["truncation"].values()) == [expected]
+
+    counts = {stamp.isoformat(): 0}
+    passed, *_ = cg._compare_long_values(
+        values, comparison, keys=keys, sampled_targets=grid, target_keys=state["target_keys"],
+        cutoff_label=stamp.isoformat(), check_type="pit_replay_sample_comparison",
+        counts=counts, rtol=1e-10, atol=1e-12,
+    )
+    assert passed and list(counts.values()) == [expected]
+    changed = comparison.copy()
+    changed.loc[changed.instrument_id == "A", "factor_value"] = 9.0
+    cg._record_compare(state, values, changed, keys=keys, cutoff=stamp, interior_pit=True,
+                       check_type="global_factor_scale_probe", reason="lookahead_global_factor_scale_mismatch",
+                       rtol=1e-10, atol=1e-12)
+    assert state["reason"] == "lookahead_global_factor_scale_mismatch"
+    assert list(state["pit"].values()) == [expected]
