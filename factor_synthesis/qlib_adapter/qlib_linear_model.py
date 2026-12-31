@@ -26,7 +26,7 @@ from sklearn.linear_model import (
 from .quantile_elasticnet import QuantileElasticNet, QuantileElasticNetCV
 
 from .data_converter import FactorPilotDataset
-from .cv_metrics import CVMetricEvaluator
+from .cv_metrics import CVMetricEvaluator, RETURN_METRICS, aligned_returns
 from .panel_purged_kfold import (
     PanelPurgedKFold, LabelIsolationError, resolve_label_exit_dates,
 )
@@ -284,17 +284,14 @@ class QlibLinearWrapper:
         do_combine = sw_cfg.get("combine_with_time_decay", True)
         sample_weight = combine_weights(time_weights, return_weights, combine=do_combine)
 
-        if self.param_search_metric in {"deflated_sharpe", "net_topk_dsr"} and raw_ret is not None:
-            candidate = np.asarray(
-                raw_ret.reindex(valid_train_index).values, dtype=float
-            )
-            if np.isfinite(candidate).all():
-                metric_y = candidate
-            else:
-                self.logger.warning(
-                    "[QlibLinearWrapper] DSR raw returns unavailable; "
-                    "falling back to processed labels"
-                )
+        if stable_mode:
+            if stability_cfg.get("nested_complementary_pairs"):
+                metric_y = aligned_returns(raw_ret, valid_train_index)
+        elif self.param_search_metric in RETURN_METRICS and (
+            (self.use_cv and self.param_search_metric in self.CUSTOM_CV_METRICS)
+            or self.config.get("eval_truncate_bottom_pct", 0.0) > 0
+        ):
+            metric_y = aligned_returns(raw_ret, valid_train_index)
         baseline_scores = getattr(dataset, "baseline_scores", None)
         if baseline_scores is not None:
             candidate = np.asarray(
@@ -329,7 +326,7 @@ class QlibLinearWrapper:
         else:
             # 使用sklearn内置交叉验证 (PanelPurgedKFold pre-computed splits)
             model_info = self._fit_with_sklearn_cv(
-                X_values, y_values, X_index, sample_weight
+                X_values, y_values, X_index, sample_weight, metric_y=metric_y,
             )
         model_info["train_r2"] = model_info.get("r2_score")
         model_info["validation_r2"] = (
@@ -504,6 +501,7 @@ class QlibLinearWrapper:
                     ),
                 }
             )
+            valid_idx = valid_idx[np.isfinite(metric_y[valid_idx])]
             for cell in pair_cells:
                 member_count = 2 * cell
                 coefficients = sequence["coefficients"][:member_count].mean(axis=0)
@@ -813,7 +811,9 @@ class QlibLinearWrapper:
         X: np.ndarray,
         y: np.ndarray,
         X_index: pd.MultiIndex,
-        sample_weight: Optional[np.ndarray] = None
+        sample_weight: Optional[np.ndarray] = None,
+        *,
+        metric_y: Optional[np.ndarray] = None,
     ) -> dict:
         """使用sklearn内置交叉验证训练 (with PanelPurgedKFold splits)"""
         cfg = self.config
@@ -903,7 +903,7 @@ class QlibLinearWrapper:
         # with long-only A-share portfolio construction.
         # Only re-trains the final model if reranking picks a different alpha.
         rerank_result = self._rerank_top_alphas(
-            X, y, X_index, sample_weight, cv,
+            X, y, X_index, sample_weight, cv, metric_y=metric_y,
         )
         if rerank_result is not None:
             new_alpha, new_l1, rerank_score = rerank_result
@@ -1127,6 +1127,10 @@ class QlibLinearWrapper:
             val_idx: np.ndarray,
             feature_idx: Optional[np.ndarray],
         ) -> List[tuple]:
+            if metric_y is not None:
+                val_idx = val_idx[np.isfinite(metric_y[val_idx])]
+                if not len(val_idx):
+                    return []
             X_tr, X_val = X[train_idx], X[val_idx]
             if feature_idx is not None:
                 X_tr = X_tr[:, feature_idx]
@@ -1277,6 +1281,8 @@ class QlibLinearWrapper:
         X_index: pd.MultiIndex,
         sample_weight: Optional[np.ndarray],
         cv_splits: List[Tuple[np.ndarray, np.ndarray]],
+        *,
+        metric_y: Optional[np.ndarray] = None,
     ) -> Optional[Tuple[float, float, float]]:
         """
         Post-hoc reranking of top-M alpha candidates using truncated evaluation.
@@ -1326,33 +1332,16 @@ class QlibLinearWrapper:
         # ------------------------------------------------------------------
         # Extract candidate (alpha, l1_ratio) pairs from sklearn's mse_path_
         # ------------------------------------------------------------------
-        alphas_arr = self.model.alphas_  # shape: (n_alphas,)
-        
-        candidates: List[Tuple[float, float, float]] = []  # (alpha, l1_ratio, mean_mse)
-        
-        if self.model_type == 'elasticnet':
-            # sklearn squeezes singleton l1/alpha axes; recover them from
-            # the fitted grid rather than inferring model type from ndim.
-            l1_ratios = np.atleast_1d(self.model.l1_ratio)
-            alphas_arr = np.asarray(alphas_arr)
-            mean_mse = mse_path.reshape(
-                len(l1_ratios), alphas_arr.shape[-1], -1
-            ).mean(axis=-1)
-            for li, l1 in enumerate(l1_ratios):
-                alpha_grid = alphas_arr if alphas_arr.ndim == 1 else alphas_arr[li]
-                for ai, alpha in enumerate(alpha_grid):
-                    candidates.append((float(alpha), float(l1), float(mean_mse[li, ai])))
-        elif mse_path.ndim == 2:
-            # LassoCV: mse_path_ shape = (n_alphas, n_folds)
-            mean_mse = mse_path.mean(axis=1)
-            for i in range(len(alphas_arr)):
-                candidates.append((float(alphas_arr[i]), 1.0, float(mean_mse[i])))
-        else:
-            self.logger.warning(
-                "[Rerank] Unexpected mse_path_ ndim=%d, skipping", mse_path.ndim,
-            )
-            return None
-        
+        # sklearn squeezes singleton alpha and l1 axes, including single-alpha Lasso.
+        alphas_arr = np.atleast_1d(self.model.alphas_)
+        l1_ratios = np.atleast_1d(self.model.l1_ratio if self.model_type == "elasticnet" else 1.0)
+        mean_mse = mse_path.reshape(len(l1_ratios), alphas_arr.shape[-1], -1).mean(axis=-1)
+        candidates: List[Tuple[float, float, float]] = []
+        for li, l1 in enumerate(l1_ratios):
+            alpha_grid = alphas_arr if alphas_arr.ndim == 1 else alphas_arr[li]
+            for ai, alpha in enumerate(alpha_grid):
+                candidates.append((float(alpha), float(l1), float(mean_mse[li, ai])))
+
         # Sort by MSE (ascending = best first) and take top-M
         candidates.sort(key=lambda x: x[2])
         candidates = candidates[:top_m]
@@ -1381,7 +1370,10 @@ class QlibLinearWrapper:
         param_pairs = [(alpha, l1) for alpha, l1, _ in candidates]
         scores = self._score_param_grid_cv(
             X, y, X_index, sample_weight, cv_splits, param_pairs, evaluator,
+            metric_y=metric_y,
         )
+        if not scores and self.param_search_metric in RETURN_METRICS:
+            raise ValueError(f"No finite {self.param_search_metric} reranking scores")
         # Count candidates with a finite aggregate score, not requested top-M.
         self._rerank_evaluated_candidate_count = len(scores)
 

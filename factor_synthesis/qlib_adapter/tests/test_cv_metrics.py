@@ -437,3 +437,29 @@ def test_m5_m6_invariants_i1_prefix_and_i4_dynamic_cross_section():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_return_keys_preserve_prefix_and_reentry():
+    from factor_synthesis.qlib_adapter.cv_metrics import aligned_returns
+
+    days = pd.bdate_range("2024-03-01", periods=16)
+    keys = pd.MultiIndex.from_product([days, list("ABC")], names=["datetime", "instrument"])
+    raw = pd.Series(np.arange(len(keys)) / 1000, index=keys)
+    raw = raw.drop([(day, "A") for day in days[5:10]])
+    raw.loc[(days[3], "B")] = -np.inf
+    evaluator = CVMetricEvaluator("top_k", {"top_k_size": 1})
+    predictions = np.tile([2., 2., 1.], len(days))
+    expected = [raw.get((day, "A"), raw[day, "B"]) for day in days]
+    for seed in range(20):
+        cutoff = days[7 + seed % 8]
+        prefix = keys[keys.get_level_values(0) <= cutoff]
+        shuffled = raw.sample(frac=1, random_state=seed)
+        future = shuffled.index.get_level_values(0) > cutoff
+        before = aligned_returns(shuffled[~future], prefix)
+        shuffled.loc[future] = 1e6
+        actual = aligned_returns(shuffled, keys)[:len(prefix)]
+        np.testing.assert_equal(actual, before)
+        assert np.isnan(actual[10])
+        dates = prefix.get_level_values(0)
+        score = evaluator.evaluate(predictions[:len(prefix)], actual, dates)
+        assert score == pytest.approx(np.mean(expected[:dates.nunique()]))

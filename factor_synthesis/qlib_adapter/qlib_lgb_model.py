@@ -89,7 +89,7 @@ from factor_synthesis.lgb_compat import lgb_eval_kwargs
 from .data_converter import FactorPilotDataset, DataConverter
 from .panel_purged_kfold import LabelIsolationError, resolve_label_exit_dates
 from .custom_objectives import QlibCustomObjectives
-from .cv_metrics import CVMetricEvaluator
+from .cv_metrics import CVMetricEvaluator, RETURN_METRICS, aligned_returns
 
 
 RANKING_OBJECTIVES = {"lambdarank", "rank_xendcg"}
@@ -286,8 +286,9 @@ class QlibLGBWrapper:
         X_train: pd.DataFrame,
         y_train: pd.Series,
         X_valid: pd.DataFrame,
-        y_valid: pd.Series,
-        sample_weight: Optional[np.ndarray] = None
+        train_truth: np.ndarray,
+        valid_truth: np.ndarray,
+        sample_weight: Optional[np.ndarray] = None,
     ) -> Tuple[Dict, Dict]:
         """
         Run parameter search with custom CV metric
@@ -308,6 +309,11 @@ class QlibLGBWrapper:
             self.param_search_metric, self.config, self.logger, n_trials=len(param_grid)
         )
         
+        max_gap = self.config.get("lgb_max_overfitting_gap")
+        if max_gap is None:
+            # Decimal Top-K returns have no scale-independent positive tolerance.
+            max_gap = 0.0 if self.param_search_metric in ("top_k", "topk_return") else 0.1
+
         best_score = float('-inf')
         best_params = param_grid[0] if param_grid else {}
         results = []
@@ -333,37 +339,21 @@ class QlibLGBWrapper:
                 else:
                     model.fit(X_train.values, y_train.values)
                 
-                # Predict on validation
-                y_pred = model.predict(X_valid.values)
-                
-                # Evaluate with custom metric
-                dates = X_valid.index.get_level_values('datetime')
-                score = (
-                    evaluator.evaluate(
-                        y_pred, y_valid.values, dates,
-                        X_valid.index.get_level_values('instrument'),
-                    )
-                    if self.param_search_metric == 'net_topk_dsr'
-                    else evaluator.evaluate(y_pred, y_valid.values, dates)
+                score = evaluator.evaluate(
+                    model.predict(X_valid.values), valid_truth,
+                    X_valid.index.get_level_values("datetime"),
+                    X_valid.index.get_level_values("instrument"),
                 )
-                
-                # Track train score for overfitting check
-                y_pred_train = model.predict(X_train.values)
-                train_dates = X_train.index.get_level_values('datetime')
-                train_score = (
-                    evaluator.evaluate(
-                        y_pred_train, y_train.values, train_dates,
-                        X_train.index.get_level_values('instrument'),
-                    )
-                    if self.param_search_metric == 'net_topk_dsr'
-                    else evaluator.evaluate(y_pred_train, y_train.values, train_dates)
+                train_score = evaluator.evaluate(
+                    model.predict(X_train.values), train_truth,
+                    X_train.index.get_level_values("datetime"),
+                    X_train.index.get_level_values("instrument"),
                 )
 
                 if not (np.isfinite(score) and np.isfinite(train_score)):
                     continue
                 
                 gap = train_score - score
-                max_gap = self.config.get('lgb_max_overfitting_gap', 0.1)
                 
                 # Apply overfitting penalty
                 gap_excess = max(0, gap - max_gap)
@@ -560,9 +550,15 @@ class QlibLGBWrapper:
         # Parameter search if enabled
         param_search_info = None
         if self.enable_param_search and self.param_search_metric not in ('mse', 'rmse', None):
+            if self.param_search_metric in RETURN_METRICS:
+                scoring_returns = getattr(dataset, "scoring_returns", raw_ret)
+                train_truth = aligned_returns(scoring_returns, X_train.index)
+                valid_truth = aligned_returns(scoring_returns, X_valid.index)
+            else:
+                train_truth, valid_truth = y_train.values, y_valid.values
             try:
                 best_params, param_search_info = self._run_param_search(
-                    X_train, y_train, X_valid, y_valid, sample_weight
+                    X_train, y_train, X_valid, train_truth, valid_truth, sample_weight
                 )
                 # Update config with best params
                 for k, v in best_params.items():
