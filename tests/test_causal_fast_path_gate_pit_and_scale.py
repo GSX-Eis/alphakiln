@@ -3299,6 +3299,38 @@ def test_short_history_uses_declared_sessions(years, sessions):
         assert gate.failure_reason == "insufficient_gate_evidence"
 
 
+@pytest.mark.parametrize("case", ["plain", "missing_evidence", "target_only", "lookahead"])
+def test_custom_panel_without_pit_comparisons(case, monkeypatch):
+    factor, days = _window_panel("constant")
+    factor.start_date = str(days[-8].date())
+    raw = factor._get_raw_data_for_factor().rename(columns={"close": "value"})
+    if case == "missing_evidence":
+        # A present adjustment column still requires actual PIT comparisons.
+        monkeypatch.setattr("backtest_and_analysis.evaluation.causal_gate._mutate_global_factor_scale",
+                            lambda *args: (None, False))
+    else:
+        raw = raw.drop(columns="factor")
+    factor._get_raw_data_for_factor = lambda: raw.copy()
+
+    def calculate(data):
+        values = data.pivot(index="date", columns="code", values="value")
+        if case == "target_only":
+            return values.tail(1)
+        return values.shift(-1) if case == "lookahead" else values
+
+    factor.calculate_factor = calculate
+    gate = verify_factor_causality(factor, use_cache=False)
+    assert not gate.effective_pit_comparisons
+    assert gate.ok is gate.fast_path_allowed is (case == "plain")
+    if case == "plain":
+        assert sum(row["completed"] for row in gate.effective_truncation_comparisons) == 3
+        assert "bfill_nan_probe" in gate.checks_performed
+    elif case == "missing_evidence":
+        assert gate.failure_reason == "insufficient_gate_evidence"
+    elif case == "lookahead":
+        assert gate.failure_reason == "lookahead_truncation_mismatch"
+
+
 @pytest.mark.parametrize("pit_enabled", [True, False])
 def test_target_only_needs_panel_pit_replay(pit_enabled):
     factor, days = _window_panel("constant")
