@@ -529,3 +529,73 @@ def test_i4_lasso_sparse_history_keeps_calendar_axis() -> None:
     local = _preprocess_lasso_panel(raw, ["f"], cfg, True, hist)
     replay, _ = linear_signal(raw.droplevel("date"), {"weights": {"f": 1.}, "standardization_method": cfg, "postprocess_cs_standardize": False}, history=hist, asof=days[-1])
     assert pd.isna(local.iloc[0, 0]) and replay.empty
+
+
+def test_hourly_lasso_two_window_diagnostics(tmp_path):
+    from factor_synthesis.orchestration.rolling_runner import (
+        RollingFitState, _emit_method_diagnostics_and_evidence,
+    )
+    from test_synthesis_slot_input import _crypto_slot, _inputs
+
+    stocks = ["BTC-USD", "ETH-USD", "SOL-USD"]
+    slot = _crypto_slot(tmp_path, stocks)
+    panel = _inputs(slot, "1h", stocks, end="2026-01-09")
+    dates = panel.index.unique("date")
+    synth = _synthesizer()
+    synth.config["rolling_window"]["predict_window_days"] = 1
+    synth._execution_metrics = {"synthesis_diagnostics": []}
+    config = {
+        "_label_exit_dates": dict(zip(dates, dates[1:])),
+        "target_cs_demean": False, "lasso_cv_folds": 2, "cv_n_jobs": 1,
+        "lasso_alpha_range": [0.001], "l1_ratio_range": [1.0],
+    }
+    state = RollingFitState()
+    predictions = []
+    for cutoff in (59, 83):
+        scores, info = run_lasso_synthesis(
+            synth, panel, panel.alpha * 0.01, dates[0].isoformat(), dates[cutoff].isoformat(), config,
+        )
+        assert info["qlib_adapter"]
+        pd.testing.assert_index_equal(scores.index.unique("date"), dates[cutoff + 1:cutoff + 25])
+        state.model_infos.append(info)
+        predictions.append(scores)
+
+    scores = pd.concat(predictions)
+    winners = scores.groupby(level="date").idxmax()
+    returns = (panel.alpha.loc[list(winners)] * 0.0001).droplevel("stock_code")
+    path = tmp_path / "returns.csv"
+    returns.rename("net_return").to_csv(path)
+    synth._vectorbt_result_summaries = [{"return_series_artifact": {"path": path}}]
+    plan = SimpleNamespace(
+        method="lasso", synthesis_name="hourly", synthesis_config=config,
+        market_inputs_kwargs={"slot": slot, "frequency": "1h"}, diagnostics_output_dir=tmp_path,
+    )
+    _emit_method_diagnostics_and_evidence(synth, plan, state, "hourly", scores)
+    result, = synth._execution_metrics["synthesis_diagnostics"]
+    assert result["outer_fold_count"] == 2
+    evidence = json.loads((tmp_path / "algorithm_model_evidence.json").read_text())
+    windows = evidence["syntheses"]["hourly"]["windows"]
+    assert [w["outer_fold"]["start"] for w in windows] == [t.isoformat() for t in dates[[60, 84]]]
+    for fold, sample in zip(result["outer_folds"], (returns[:24], returns[24:])):
+        assert fold["observations"] == 24
+        assert (fold["start"], fold["end"]) == (sample.index[0].isoformat(), sample.index[-1].isoformat())
+        assert np.isfinite([fold["annual_return"], fold["sharpe_ratio"], fold["max_drawdown"]]).all()
+        assert fold["annual_return"] == pytest.approx((1 + sample).prod() ** 365 - 1)
+        assert fold["sharpe_ratio"] == pytest.approx(np.sqrt(365 * 24) * sample.mean() / sample.std())
+
+
+def test_hourly_blend_only_keeps_declared_utc_bounds():
+    dates = pd.date_range("2025-01-02 10:00", periods=3, freq="h", tz="UTC")
+    index = pd.MultiIndex.from_product([dates, list("ABC")], names=["date", "stock_code"])
+    panel = pd.DataFrame({"f": [1.0, 2.0, 3.0] * 3}, index=index)
+    synth = _synthesizer()
+    start = dates[0]
+    scores, info = run_lasso_synthesis(
+        synth, panel, pd.Series(np.nan, index=index), "2024-12-01",
+        (start - pd.Timedelta(nanoseconds=1)).isoformat(),
+        {"blend_with_original_ratio": 1.0, "blend_weights": {"f": 1.0}},
+    )
+    assert info["blend_only"]
+    assert info["validation_start"] == start.isoformat()
+    assert info["validation_end"] == (start + pd.Timedelta(days=10)).isoformat()
+    pd.testing.assert_index_equal(scores.index, index)

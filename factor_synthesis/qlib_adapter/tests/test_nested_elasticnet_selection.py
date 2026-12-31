@@ -112,3 +112,50 @@ def test_outer_diagnostics_report_worst_untouched_fold(tmp_path):
     assert result["outer_fold_count"] == 2
     assert result["worst_outer_fold"]["fold"] == 2
     assert result["annual_turnover"] == 8.0
+
+
+def test_outer_fold_includes_initial_capital(tmp_path):
+    path = tmp_path / "daily.csv"
+    dates = ["2024-12-30", "2024-12-31", "2025-01-02"]
+    pd.DataFrame({"date": dates, "net_return": [-0.1, 0.0, 0.01]}).to_csv(path, index=False)
+    result = _lasso_outer_fold_diagnostics(
+        [{"validation_start": dates[0]}, {"validation_start": dates[2]}],
+        [{"return_series_artifact": {"path": path}}],
+    )
+    fold, last = result["outer_folds"]
+    assert (fold["observations"], last["observations"]) == (2, 1)
+    assert last["start"] == last["end"] == dates[2]
+    assert (fold["start"], fold["end"]) == ("2024-12-30", "2024-12-31")
+    np.testing.assert_allclose(fold["max_drawdown"], -0.1)
+    np.testing.assert_allclose(fold["annual_return"], 0.9 ** 126 - 1)
+
+
+def test_hourly_outer_fold_boundaries_and_prefix(tmp_path):
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar("UTC_24X7", "2024-12-30", "2025-01-02")
+    grid = cal.bar_grid("1h", "2024-12-31", "2025-01-01")
+    bars = list(grid.timestamp_utc[21:27])
+    path = tmp_path / "hourly.csv"
+    windows = [{"validation_start": t.isoformat()} for t in bars[::3]]
+
+    def diagnose(infos, values):
+        pd.DataFrame({"date": bars[:len(values)], "net_return": values}).to_csv(path, index=False)
+        return _lasso_outer_fold_diagnostics(
+            infos, [{"return_series_artifact": {"path": path}}], periods_per_year=8760,
+        )["outer_folds"]
+
+    prefix = [0.001, -0.002, 0.0]
+    first, = diagnose(windows[:1], prefix)
+    assert (first["start"], first["end"]) == (bars[0].isoformat(), bars[2].isoformat())
+    for future in np.random.default_rng(42).uniform(-0.0002, 0.0002, (20, 3)):
+        earlier, last = diagnose(windows, [*prefix, *future])
+        assert earlier == first
+        assert [earlier["observations"], last["observations"]] == [3, 3]
+        assert last["end"] == bars[-1].isoformat()
+        np.testing.assert_allclose(last["annual_return"], np.prod(1 + future) ** 2920 - 1)
+    explicit = [dict(windows[0], validation_end=bars[1].isoformat()), windows[1]]
+    earlier, last = diagnose(explicit, [*prefix, -0.1, 0.0, 0.0])
+    assert earlier["observations"] == 2
+    assert earlier["end"] == bars[1].isoformat()
+    np.testing.assert_allclose(last["max_drawdown"], -0.1)
