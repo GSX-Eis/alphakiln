@@ -168,29 +168,9 @@ def _resolve_orders_frame(
     return frame
 
 
-def _resolve_year_freq_timedelta(portfolio: Any) -> pd.Timedelta:
-    """Resolve VectorBT's annualization resample window without triggering Numba."""
-    raw_yf = getattr(portfolio, "_default_year_freq", None)
-    if raw_yf is None:
-        vbt_mod = sys.modules.get("vectorbt")
-        if vbt_mod is not None:
-            try:
-                raw_yf = vbt_mod._settings.settings["returns"]["year_freq"]
-            except Exception:
-                raw_yf = None
-    if raw_yf is None:
-        raw_yf = "365D"
-    if isinstance(raw_yf, pd.Timedelta):
-        return raw_yf
-    text = str(raw_yf).strip()
-    if text and not text[0].isdigit():
-        return pd.Timedelta(1, unit=text)
-    return pd.Timedelta(text)
-
-
-def _compute_annual_returns(portfolio: Any) -> pd.Series:
-    """Compute annual returns in pure Pandas/NumPy matching VectorBT without JIT."""
-    if not hasattr(portfolio, "returns"):
+def _compute_annual_returns(portfolio: Any, runner: Any = None) -> pd.Series:
+    """Compound by trading session year, independently of the annualization factor."""
+    if hasattr(portfolio, "lots_history") or not hasattr(portfolio, "returns"):
         return portfolio.annual_returns()
     returns = portfolio.returns()
     if isinstance(returns, pd.DataFrame):
@@ -201,22 +181,36 @@ def _compute_annual_returns(portfolio: Any) -> pd.Series:
         series = pd.Series(returns)
     if series.empty:
         return pd.Series(dtype=float)
-    if not isinstance(series.index, pd.DatetimeIndex):
-        series = series.copy()
-        series.index = pd.to_datetime(series.index)
-    yf_td = _resolve_year_freq_timedelta(portfolio)
-    wrapper_freq = getattr(getattr(portfolio, "wrapper", None), "freq", None)
-    if wrapper_freq is not None and wrapper_freq == yf_td:
-        return series
-    numeric = (
-        series.astype(float, copy=False)
-        if np.issubdtype(series.dtype, np.number)
-        else pd.to_numeric(series, errors="coerce")
-    )
-    resampled = (1.0 + numeric).resample(yf_td)
-    ar = resampled.prod() - 1.0
-    sizes = numeric.resample(yf_td).size()
-    return ar.where(sizes > 0, np.nan)
+    dates = pd.DatetimeIndex(series.index)
+    slot = getattr(runner, "slot", None) or getattr(getattr(runner, "_slot_provider", None), "_auto_slot", None)
+    calendar = getattr(slot, "calendar", None)
+    frequency = _resolve_declared_record_frequency(runner)
+    if dates.tz is not None and frequency and hasattr(calendar, "session_at"):
+        utc = dates.tz_convert("UTC")
+        if Frequency.parse(frequency).kind == "intraday" and hasattr(calendar, "session_dates_at"):
+            dates = pd.DatetimeIndex(calendar.session_dates_at(utc))
+            if dates.hasnans:
+                raise ValueError("Return bar outside declared trading sessions")
+        else:
+            dates = pd.DatetimeIndex([
+                resolve_session_date(calendar, ts, bar_frequency=frequency) for ts in utc
+            ])
+    numeric = pd.to_numeric(series, errors="coerce")
+    return (1.0 + numeric).groupby(dates.year).prod() - 1.0
+
+
+def _max_drawdown(portfolio: Any) -> float:
+    if hasattr(portfolio, "lots_history") or not hasattr(portfolio, "returns"):
+        return portfolio.max_drawdown()
+    returns = portfolio.returns()
+    if isinstance(returns, pd.DataFrame):
+        returns = returns.iloc[:, 0]
+    returns = pd.Series(returns)
+    # The native peak already covers initial NAV unless the first fill lost money.
+    if returns.empty or returns.iloc[0] >= 0:
+        return portfolio.max_drawdown()
+    nav = (1.0 + returns).cumprod()
+    return (nav / nav.cummax().clip(lower=1.0) - 1.0).min()
 
 
 def compute_turnover_metrics(
@@ -352,7 +346,7 @@ def compute_turnover_metrics(
     return metrics
 
 
-def _extract_ratios(portfolio: Any, freq: Any, year_freq: Any, max_dd: float) -> dict:
+def _extract_ratios(portfolio: Any, freq: Any, year_freq: Any, max_dd: float, annual_ret: float) -> dict:
     basis = {"freq": str(freq), "year_freq": str(year_freq)}
     n_obs = 0
     try:
@@ -380,7 +374,10 @@ def _extract_ratios(portfolio: Any, freq: Any, year_freq: Any, max_dd: float) ->
             status, reason = "undefined", "zero_volatility"
         else:
             try:
-                raw = getattr(portfolio, key)(year_freq=year_freq)
+                if key == "calmar_ratio" and max_dd < 0:
+                    raw = annual_ret / abs(max_dd)
+                else:
+                    raw = getattr(portfolio, key)(year_freq=year_freq)
                 if isinstance(raw, pd.Series):
                     raw = raw.iloc[0] if len(raw) else np.nan
                 if np.isfinite(raw):
@@ -419,15 +416,15 @@ def extract_results(
         )
         total_ret = _scalar(portfolio.total_return())
         annual_ret = _scalar(portfolio.annualized_return(year_freq=year_freq))
-        max_dd = _scalar(portfolio.max_drawdown())
-        ratios = _extract_ratios(portfolio, freq, year_freq, max_dd)
+        max_dd = _scalar(_max_drawdown(portfolio))
+        ratios = _extract_ratios(portfolio, freq, year_freq, max_dd, annual_ret)
         for key, detail in ratios["metric_status"].items():
             if detail["status"] == "error":
                 return {**ratios, "error": f"{key}: {detail['reason']}", "portfolio": portfolio}
 
         annual_rets: Dict[int, float] = {}
         try:
-            ar = _compute_annual_returns(portfolio)
+            ar = _compute_annual_returns(portfolio, runner)
             if isinstance(ar, pd.Series) and not ar.empty:
                 for k, v in ar.items():
                     year = k.year if hasattr(k, "year") else int(k)

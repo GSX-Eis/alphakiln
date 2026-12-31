@@ -2095,3 +2095,72 @@ def test_min_notional_rejection_keeps_sell_side_and_single_roll_reason() -> None
     )
     (revent,) = rdiag["blocked_order_events"]
     assert revent["reason"] == rdiag["roll_events"][0]["open_block_reason"] == "below_min_notional"
+
+
+@pytest.mark.parametrize("accessor", [True, False])
+def test_futures_first_loss_then_flat(monkeypatch, accessor):
+    from factor_synthesis.vectorbt_adapter.futures import types
+
+    dates = pd.to_datetime(["2024-02-29", "2024-12-31", "2025-01-02"])
+    close = pd.DataFrame({"A": [90., 90., 90.]}, index=dates)
+    pf, _ = simulate_futures_contract_portfolio(
+        target_weights=pd.DataFrame({"A": [1., np.nan, np.nan]}, index=dates),
+        price_aligned=close, open_aligned=pd.DataFrame({"A": [100., 90., 90.]}, index=dates),
+        use_open=True, slot=None, frequency="1d", init_cash=100., year_freq="240D",
+        buy_cost_rate=0., sell_cost_rate=0., slippage=0.,
+        config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=0.1),
+    )
+    monkeypatch.setattr(types, "_VBT_AVAILABLE", accessor)
+    assert (pf._accessor() is not None) == accessor
+    np.testing.assert_allclose(pf.value(), [90., 90., 90.])
+    assert pf.max_drawdown() == pytest.approx(-0.1)
+    assert pf.annual_returns().to_dict() == pytest.approx({2024: -0.1, 2025: 0.})
+    assert pf.annualized_return() == pytest.approx(0.9 ** 80 - 1)
+    assert pf.calmar_ratio() == pytest.approx((0.9 ** 80 - 1) / 0.1)
+
+
+def test_futures_session_year_prefix_and_later_peaks():
+    dates = pd.to_datetime(["2024-02-29", "2024-12-31", "2025-01-02", "2025-01-03"])
+
+    def simulate(prices):
+        axis = dates[:len(prices)]
+        pf, _ = simulate_futures_contract_portfolio(
+            target_weights=pd.DataFrame({"A": [1.] + [np.nan] * (len(axis) - 1)}, index=axis),
+            price_aligned=pd.DataFrame({"A": prices}, index=axis),
+            open_aligned=pd.DataFrame({"A": [100.] + prices[:-1]}, index=axis),
+            use_open=True, slot=None, frequency="1d", init_cash=100.,
+            buy_cost_rate=0., sell_cost_rate=0., slippage=0.,
+            config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=0.1),
+        )
+        return pf
+
+    prefix = simulate([90., 95.])
+    assert prefix.annual_returns().to_dict() == pytest.approx({2024: -0.05})
+    for high, last in np.random.default_rng(3804).uniform([110., 40.], [160., 95.], (20, 2)):
+        full = simulate([90., 95., high, last])
+        pd.testing.assert_series_equal(full.value().iloc[:2], prefix.value())
+        assert full.annual_returns().to_dict() == pytest.approx({2024: -0.05, 2025: last / 95. - 1})
+        assert full.max_drawdown() == pytest.approx(last / high - 1)
+
+
+def test_conflicting_futures_session_years_rejected(monkeypatch):
+    from test_futures_single_account_and_tradability import _make_mock_futures_slot
+
+    dates = pd.DatetimeIndex(["2024-12-31 23:00Z"])
+    prices = pd.DataFrame({"A": [100.], "B": [100.]}, index=dates)
+    panel = prices.to_dict("list")
+    slot = _make_mock_futures_slot(dates=dates, instruments=["A", "B"], open_panel=panel, close_panel=panel)
+    read = slot.bar_feed.read_execution_bars
+
+    def conflicting_bars(*args, **kwargs):
+        bars = read(*args, **kwargs)
+        bars.loc[bars.instrument_id == "B", "session_id"] = "2025-01-01"
+        return bars
+
+    monkeypatch.setattr(slot.bar_feed, "read_execution_bars", conflicting_bars)
+    with pytest.raises(FuturesExecutionError, match="Conflicting session years"):
+        simulate_futures_contract_portfolio(
+            target_weights=prices * 0., price_aligned=prices, open_aligned=prices, use_open=True,
+            slot=slot, frequency="1h", init_cash=100., buy_cost_rate=0., sell_cost_rate=0., slippage=0.,
+            config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=0.1),
+        )
