@@ -25,10 +25,10 @@ from sklearn.linear_model import (
 
 from utils.config.schemas.synthesis import validate_synthesis_options
 
-from .quantile_elasticnet import QuantileElasticNet, QuantileElasticNetCV
+from .quantile_elasticnet import QuantileElasticNet, QuantileElasticNetCV, pinball_score
 
 from .data_converter import FactorPilotDataset
-from .cv_metrics import CVMetricEvaluator, RETURN_METRICS, aligned_returns
+from .cv_metrics import CVMetricEvaluator, RETURN_METRICS, aligned_returns, regression_r2
 from .panel_purged_kfold import (
     PanelPurgedKFold, LabelIsolationError, resolve_label_exit_dates,
 )
@@ -115,6 +115,14 @@ def _fitted_regularization_param(model: Any, name: str, default: float) -> float
     return float(default)
 
 
+class _RerankResult(NamedTuple):
+    alpha: float
+    l1_ratio: float
+    score: float
+    n_folds: int
+    n_candidates: int
+
+
 class _Fold(NamedTuple):
     X: np.ndarray
     y: np.ndarray
@@ -136,11 +144,7 @@ class QlibLinearWrapper:
     支持自定义CV指标进行参数搜索 (IC, Top-K, Sharpe)。
     """
     
-    # Metrics requiring a custom CV loop (cannot use sklearn's internal MSE path).
-    # Note: 'r2' and 'gt_score' are intentionally EXCLUDED.
-    # They route to _fit_with_sklearn_cv which already uses PanelPurgedKFold
-    # pre-computed splits AND sklearn's warm-start coordinate descent — more
-    # numerically stable and efficient than independent per-alpha training.
+    # These objectives score the full grid even when evaluation is truncated.
     CUSTOM_CV_METRICS = {
         'ic', 'top_k', 'topk_return', 'sharpe', 'topk_sharpe',
         'deflated_sharpe', 'net_topk_dsr',
@@ -172,18 +176,17 @@ class QlibLinearWrapper:
         # 提取模型类型
         self.model_type = config.get('model_type', 'lasso').lower()
         self.use_cv = config.get('lasso_use_cv', True)
-        default_metric = 'mse' if self.model_type == 'ridge' else 'r2'
+        default_metric = "pinball_score" if self.model_type == "quantile_elasticnet" else "mse"
         self.param_search_metric = config.get('param_search_metric', default_metric)
         self.quantile_tau = config.get('quantile_tau', 0.8)
 
     @property
     def _native_cv_metric(self) -> str:
-        if self.model_type == "quantile_elasticnet":
-            return "pinball_score"
-        if self.model_type == "ridge" and self.param_search_metric == "r2":
-            return "r2"
-        return "mse"
-        
+        # A truncated search always screens by untruncated MSE first.
+        if self.config.get("eval_truncate_bottom_pct", 0):
+            return "mse"
+        return self.param_search_metric
+
     def fit(
         self,
         dataset: FactorPilotDataset,
@@ -354,9 +357,10 @@ class QlibLinearWrapper:
                 X_values, y_values, X_index, sample_weight, metric_y=metric_y, folds=folds,
             )
         model_info["train_r2"] = model_info.get("r2_score")
-        model_info["validation_r2"] = (
-            None if stable_mode else self._segment_r2(dataset, "valid")
-        )
+        validation = {} if stable_mode else self._validation_scores(dataset)
+        model_info["validation_r2"] = validation.get("r2")
+        if self.model_type == "quantile_elasticnet":
+            model_info["validation_pinball"] = validation.get("pinball")
         model_info.setdefault(
             "intercept", float(getattr(self.model, "intercept_", 0.0))
         )
@@ -844,10 +848,17 @@ class QlibLinearWrapper:
             },
         }
 
-    def _segment_r2(self, dataset: FactorPilotDataset, segment: str) -> Optional[float]:
+    def _fit_scores(self, X, y):
+        if self.model_type != "quantile_elasticnet":
+            return {"r2": float(self.model.score(X, y))}
+        prediction = self.model.predict(X)
+        return {"r2": regression_r2(y, prediction),
+                "pinball": pinball_score(y, prediction, self.quantile_tau)}
+
+    def _validation_scores(self, dataset: FactorPilotDataset) -> dict:
         """Score an already-defined dataset segment without creating a new split."""
         try:
-            frame = dataset.prepare(segment, col_set=["feature", "label"])
+            frame = dataset.prepare("valid", col_set=["feature", "label"])
             features = frame["feature"].reindex(columns=self.feature_names)
             labels = frame["label"]
             if isinstance(labels, pd.DataFrame):
@@ -855,13 +866,13 @@ class QlibLinearWrapper:
             X = features.to_numpy(dtype=float)
             y = labels.to_numpy(dtype=float)
             valid = ~(np.isnan(X).any(axis=1) | np.isnan(y))
-            if int(valid.sum()) < 2:
-                return None
-            score = float(self.model.score(X[valid], y[valid]))
-            return score if np.isfinite(score) else None
+            if valid.sum() < (1 if self.model_type == "quantile_elasticnet" else 2):
+                return {}
+            scores = self._fit_scores(X[valid], y[valid])
+            return {name: value for name, value in scores.items() if np.isfinite(value)}
         except (KeyError, TypeError, ValueError):
-            return None
-    
+            return {}
+
     def _fit_with_sklearn_cv(
         self,
         X: np.ndarray,
@@ -889,10 +900,13 @@ class QlibLinearWrapper:
         
         scores = None
         l1_ratios = cfg.get("l1_ratio_range", [0.1, 0.5, 0.7, 0.9, 0.95, 0.99])
-        if folds is not None:
-            # Native CV classes require a shared matrix. Score the same estimators
-            # on the separate designs, retaining their objective and tie order.
-            ratios = l1_ratios if self.model_type in ("elasticnet", "quantile_elasticnet") else [1.]
+        # Built-in paths need a shared design and a matching selection loss.
+        explicit_grid = (
+            self.model_type in ("lasso", "elasticnet") and self._native_cv_metric == "r2"
+            or self.model_type == "quantile_elasticnet" and self._native_cv_metric != "pinball_score"
+        )
+        ratios = l1_ratios if self.model_type in ("elasticnet", "quantile_elasticnet") else [1.]
+        if folds is not None or explicit_grid:
             if self.model_type in ("ridge", "quantile_elasticnet"):
                 grid = [(a, r) for a in alphas for r in ratios]
             elif self.model_type in ("lasso", "elasticnet"):
@@ -967,10 +981,10 @@ class QlibLinearWrapper:
             fold_scores=scores,
         )
         if rerank_result is not None:
-            new_alpha, new_l1, rerank_score = rerank_result
+            new_alpha, new_l1 = rerank_result.alpha, rerank_result.l1_ratio
             old_alpha = _fitted_regularization_param(self.model, 'alpha', 0.0)
             old_l1 = _fitted_regularization_param(self.model, 'l1_ratio', 1.0)
-            if abs(new_alpha - old_alpha) > 1e-12 or abs(new_l1 - old_l1) > 1e-12:
+            if (new_alpha, new_l1) != (old_alpha, old_l1):
                 # Re-train with the reranked-best alpha on full training data
                 self._set_estimator(new_alpha, new_l1)
                 _fit_linear_estimator(self.model, X, y, sample_weight=sample_weight)
@@ -989,14 +1003,27 @@ class QlibLinearWrapper:
             if abs(coef) > 1e-10
         ]
         
-        r2_score = float(self.model.score(X, y))
+        fit_scores = self._fit_scores(X, y)
+        r2_score = fit_scores["r2"]
         
-        sklearn_cv_score = (max(cell["score"] for cell in scores.values()) if scores
-                            else getattr(self.model, "best_score_", None))
-        if sklearn_cv_score is None:
-            mse_path = getattr(self.model, 'mse_path_', None)
-            if mse_path is not None:
-                sklearn_cv_score = -float(np.min(np.mean(mse_path, axis=-1)))
+        candidate_count = len(alphas) * len(ratios)
+        evaluated = candidate_count
+        n_folds = len(cv)
+        if rerank_result is not None:
+            cv_score = rerank_result.score
+            n_folds = rerank_result.n_folds
+            evaluated = rerank_result.n_candidates
+        elif scores:
+            winner = scores[alpha, l1_ratio]
+            cv_score = winner["score"]
+            n_folds = winner["n_folds"]
+            evaluated = len(scores)
+        elif self.model_type in ("lasso", "elasticnet"):
+            cv_score = -np.min(np.mean(self.model.mse_path_, axis=-1))
+        else:
+            cv_score = self.model.best_score_
+            if self.model_type == "quantile_elasticnet":
+                evaluated = self.model.n_evaluated_candidates_
 
         model_info = {
             'method': self.model_type,
@@ -1008,31 +1035,19 @@ class QlibLinearWrapper:
             'n_features': len(self.feature_names),
             'r2_score': r2_score,
             'feature_names': self.feature_names,
-            # Reranking replaces both the native score and its metric.
-            'cv_score': float(rerank_result[2]) if rerank_result is not None else (
-                float(sklearn_cv_score) if sklearn_cv_score is not None else None
-            ),
-            'cv_metric': self.param_search_metric if rerank_result is not None else self._native_cv_metric,
-            'cv_candidate_count': len(alphas) * (
-                len(l1_ratios) if self.model_type == 'elasticnet' else 1
-            ),
-            'cv_evaluated_candidate_count': (
-                self._rerank_evaluated_candidate_count if rerank_result is not None
-                else len(alphas) * (len(l1_ratios) if self.model_type == 'elasticnet' else 1)
-            ),
-            'cv_folds': len(cv),
+            'cv_score': float(cv_score),
+            'cv_metric': self.param_search_metric,
+            'cv_candidate_count': candidate_count,
+            'cv_evaluated_candidate_count': evaluated,
+            'cv_folds': n_folds,
             'alpha_grid_min': float(np.min(alphas)) if len(alphas) else None,
             'alpha_grid_max': float(np.max(alphas)) if len(alphas) else None,
-            'l1_ratio_grid': [
-                float(value) for value in (
-                    l1_ratios if self.model_type == 'elasticnet' else [1.0]
-                )
-            ],
+            'l1_ratio_grid': [float(value) for value in ratios],
         }
-        
+
         # Add reranking metadata if applicable
         if rerank_result is not None:
-            model_info['rerank_score'] = float(rerank_result[2])
+            model_info['rerank_score'] = float(rerank_result.score)
             model_info['rerank_metric'] = self.param_search_metric
             model_info['rerank_truncate_pct'] = float(
                 cfg.get('eval_truncate_bottom_pct', 0.0)
@@ -1042,20 +1057,13 @@ class QlibLinearWrapper:
         if self.model_type == 'quantile_elasticnet':
             model_info['quantile_tau'] = self.quantile_tau
             model_info['n_irls_iterations'] = self.model.n_iter_irls_
-            model_info['cv_candidate_count'] = len(alphas) * len(l1_ratios)
-            # Candidates with at least one contributing validation score;
-            # cv_folds describes the actual split list, not successful folds.
-            model_info['cv_evaluated_candidate_count'] = len(scores) if scores else self.model.n_evaluated_candidates_
-            model_info['l1_ratio_grid'] = [float(value) for value in l1_ratios]
-            score_label = "pinball_score"
-        else:
-            score_label = "R²"
+            model_info["train_pinball"] = fit_scores["pinball"]
         
         self.logger.info(
             f"[QlibLinearWrapper] sklearn CV训练完成: "
             f"alpha={alpha:.6f}, l1_ratio={l1_ratio:.2f}, "
             f"selected={len(selected_features)}/{len(self.feature_names)}, "
-            f"{score_label}={r2_score:.4f}"
+            f"R²={r2_score:.4f}"
         )
         
         return model_info
@@ -1207,7 +1215,9 @@ class QlibLinearWrapper:
                     )
                     continue
                 if evaluator is None:
-                    if native_metric != "mse":
+                    if native_metric == "r2" and model_type != "ridge":
+                        score = regression_r2(y_val, model.predict(X_val))
+                    elif native_metric != "mse":
                         score = model.score(X_val, y_val)
                     else:
                         weights = None if sample_weight is None else sample_weight[val_idx]
@@ -1340,38 +1350,10 @@ class QlibLinearWrapper:
         *,
         metric_y: Optional[np.ndarray] = None,
         fold_scores=None,
-    ) -> Optional[Tuple[float, float, float]]:
-        """
-        Post-hoc reranking of top-M alpha candidates using truncated evaluation.
-        
-        After sklearn's efficient warm-start MSE-based CV selects an alpha,
-        this method re-evaluates the top-M MSE candidates using a metric
-        that discards the bottom N% of predictions per date. This aligns
-        parameter selection with long-only portfolio construction in markets
-        without short selling (e.g. A-share).
-        
-        Theoretical basis:
-        - Clarke, de Silva & Thorley (2002): long-only constraints reduce
-          the transfer coefficient; evaluation should reflect constraints.
-        - Haitong Securities Research: A-share factors often derive 70-78%
-          of long-short return from the short side, which is not executable.
-        
-        Only applies to LassoCV / ElasticNetCV (which expose ``mse_path_``).
-        Skipped for QuantileElasticNetCV and RidgeCV.
-        
-        Args:
-            X: Training feature matrix
-            y: Training labels
-            X_index: MultiIndex (datetime, instrument) for date grouping
-            sample_weight: Optional sample weights
-            cv_splits: Pre-computed CV splits (train_idx, val_idx) tuples
-            
-        Returns:
-            (best_alpha, best_l1_ratio, best_score) or None if disabled
-        """
+    ) -> Optional[_RerankResult]:
+        """Return winning parameters, score, contributing folds and finite candidate count."""
         cfg = self.config
         truncate_pct = cfg.get('eval_truncate_bottom_pct', 0.0)
-        self._rerank_evaluated_candidate_count = 0
         if truncate_pct <= 0:
             return None
         
@@ -1389,76 +1371,22 @@ class QlibLinearWrapper:
                 alpha_grid = alphas_arr if alphas_arr.ndim == 1 else alphas_arr[li]
                 for ai, alpha in enumerate(alpha_grid):
                     candidates.append((float(alpha), float(l1), float(mean_mse[li, ai])))
-        candidates.sort(key=lambda x: x[2])
-        candidates = candidates[:top_m]
-        
-        sklearn_alpha = _fitted_regularization_param(self.model, 'alpha', 0.0)
-        sklearn_l1 = _fitted_regularization_param(self.model, 'l1_ratio', 1.0)
-        
-        self.logger.info(
-            "[Rerank] Re-evaluating top-%d MSE candidates with truncated %s "
-            "(truncate_bottom=%.0f%%). sklearn baseline: alpha=%.6f, l1=%.2f",
-            len(candidates), self.param_search_metric,
-            truncate_pct * 100, sklearn_alpha, sklearn_l1,
-        )
-        
-        # ------------------------------------------------------------------
-        # Re-evaluate each candidate with truncated metric.
-        # Uses the shared warm-start + joblib grid scorer. Tie-breaking order is
-        # preserved: candidates are already sorted by MSE ascending, and we scan
-        # them in that order keeping the first strict maximum.
-        # ------------------------------------------------------------------
-        evaluator = CVMetricEvaluator(
-            self.param_search_metric, cfg, self.logger,
-            n_trials=len(candidates),
-        )
-
-        param_pairs = [(alpha, l1) for alpha, l1, _ in candidates]
+        # Both sources enumerate ratios in config order and alphas descending.
+        # MSE controls membership only. Break ties in either stage by grid order.
+        finite = [row for row in candidates if np.isfinite(row[2])]
+        shortlist = sorted(finite, key=lambda row: row[2])[:top_m]
+        pairs = {(a, r) for a, r, _ in shortlist}
+        ordered = [(a, r) for a, r, _ in finite if (a, r) in pairs]
+        evaluator = CVMetricEvaluator(self.param_search_metric, cfg, self.logger, n_trials=len(ordered))
         scores = self._score_param_grid_cv(
-            X, y, X_index, sample_weight, cv_splits, param_pairs, evaluator,
-            metric_y=metric_y,
+            X, y, X_index, sample_weight, cv_splits, ordered, evaluator, metric_y=metric_y,
         )
-        if not scores and self.param_search_metric in RETURN_METRICS:
+        if not scores:
             raise ValueError(f"No finite {self.param_search_metric} reranking scores")
-        # Count candidates with a finite aggregate score, not requested top-M.
-        self._rerank_evaluated_candidate_count = len(scores)
+        winner = max((pair for pair in ordered if pair in scores), key=lambda pair: scores[pair]["score"])
+        best = scores[winner]
+        return _RerankResult(*winner, best["score"], best["n_folds"], len(scores))
 
-        best_score = -np.inf
-        best_alpha = sklearn_alpha
-        best_l1 = sklearn_l1
-
-        for alpha, l1_ratio, mse_val in candidates:
-            entry = scores.get((alpha, l1_ratio))
-            if entry is None:
-                continue
-            avg = entry['score']
-            self.logger.debug(
-                "[Rerank] alpha=%.6f, l1=%.2f, MSE=%.6f, %s=%.4f (%d folds)",
-                alpha, l1_ratio, mse_val,
-                self.param_search_metric, avg, entry['n_folds'],
-            )
-            if avg > best_score:
-                best_score = avg
-                best_alpha = alpha
-                best_l1 = l1_ratio
-        
-        # Log reranking outcome
-        if abs(best_alpha - sklearn_alpha) > 1e-12 or abs(best_l1 - sklearn_l1) > 1e-12:
-            self.logger.info(
-                "[Rerank] Alpha overridden: %.6f -> %.6f, l1: %.2f -> %.2f, "
-                "truncated %s=%.4f",
-                sklearn_alpha, best_alpha, sklearn_l1, best_l1,
-                self.param_search_metric, best_score,
-            )
-        else:
-            self.logger.info(
-                "[Rerank] sklearn alpha confirmed: %.6f (l1=%.2f), "
-                "truncated %s=%.4f",
-                best_alpha, best_l1, self.param_search_metric, best_score,
-            )
-        
-        return (best_alpha, best_l1, best_score)
-    
     def _fit_with_custom_cv(
         self,
         X: np.ndarray,
@@ -1489,7 +1417,7 @@ class QlibLinearWrapper:
         )
         
         # 参数网格搜索
-        if self.model_type == 'elasticnet':
+        if self.model_type in ('elasticnet', 'quantile_elasticnet'):
             param_grid = [(a, l1) for a in alphas for l1 in l1_ratios]
         else:
             param_grid = [(a, 1.0) for a in alphas]
@@ -1791,7 +1719,8 @@ class QlibLinearWrapper:
             if abs(coef) > 1e-10
         ]
 
-        r2_score = float(self.model.score(fit_X, y))
+        fit_scores = self._fit_scores(fit_X, y)
+        r2_score = fit_scores["r2"]
         
         model_info.update(
             coefficients=coefficients, selected_features=selected_features,
@@ -1804,14 +1733,12 @@ class QlibLinearWrapper:
         if self.model_type == 'quantile_elasticnet':
             model_info['quantile_tau'] = self.quantile_tau
             model_info['n_irls_iterations'] = getattr(self.model, 'n_iter_irls_', 0)
-            score_label = "pinball_score"
-        else:
-            score_label = "R²"
+            model_info["train_pinball"] = fit_scores["pinball"]
         
         self.logger.info(
             f"[QlibLinearWrapper] Fitted selected model: "
             f"selected={len(selected_features)}/{len(self.feature_names)}, "
-            f"{score_label}={r2_score:.4f}"
+            f"R²={r2_score:.4f}"
         )
         
         return model_info

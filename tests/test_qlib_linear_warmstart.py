@@ -253,7 +253,9 @@ def test_nere3265_import_qlib_linear_model_preserves_global_rng_state():
 
     np.random.set_state(np_state_before)
     random.setstate(py_state_before)
-    reloaded = importlib.reload(_mod)
+    # Execute the import without replacing the class already bound by the pipeline.
+    reloaded = importlib.util.module_from_spec(_mod.__spec__)
+    _mod.__spec__.loader.exec_module(reloaded)
     np_state_after = np.random.get_state()
     py_state_after = random.getstate()
 
@@ -306,8 +308,7 @@ def test_rank_cv_return_scale(model):
     assert first["coefficients"]["x"] > 0
 
 
-@pytest.mark.parametrize("custom", [True, False], ids=["grid", "rerank"])
-def test_rank_cv_tail_reverses_selection(custom):
+def test_rank_cv_tail_reverses_selection():
     data, cfg = _rank_panel()
     days = data.feature_df.index.levels[0]
     # E disappears twice, re-enters and suffers a tail loss on the final day.
@@ -315,14 +316,14 @@ def test_rank_cv_tail_reverses_selection(custom):
     data.raw_returns.loc[(days[12], "E")] = np.inf
     data.raw_returns.loc[(days[-1], "E")] = -0.9
     data.label_df.loc[days[-1], "target"] = [-0.2, 0., 0.2, 0.4, -0.4]
-    cfg.update(lasso_use_cv=custom, lasso_alpha_range=[0.001, 10.], n_alphas=2,
-               eval_truncate_bottom_pct=0.3, rerank_top_m=2)
+    cfg.update(lasso_alpha_range=[0.001, 10.], n_alphas=2,
+               eval_truncate_bottom_pct=0.3, rerank_top_m=1)
     result = QlibLinearWrapper(cfg).fit(data)
     # Small alpha picks E (D when E is absent), all tied predictions pick A.
     assert result["alpha"] == pytest.approx(10.)
-    assert result["cv_score" if custom else "rerank_score"] == pytest.approx(-0.02)
-    if custom:
-        assert result["cv_results"][0]["score"] == pytest.approx((9 * .02 + 2 * .01 - .90) / 12)
+    assert result["cv_score"] == pytest.approx(-0.02)
+    assert len(result["cv_results"]) == 2
+    assert result["cv_results"][0]["score"] == pytest.approx((9 * .02 + 2 * .01 - .90) / 12)
 
 
 @pytest.mark.parametrize("model", ["lasso", "elasticnet"])
@@ -330,9 +331,9 @@ def test_rank_cv_requires_raw_returns(model):
     data, cfg = _rank_panel()
     cfg["model_type"] = model
     data.raw_returns[:] = np.nan
-    for custom in (True, False):
-        with pytest.raises(ValueError, match="No finite topk_return"):
-            QlibLinearWrapper(dict(cfg, lasso_use_cv=custom, eval_truncate_bottom_pct=.2)).fit(data)
+    for metric in ("topk_return", "gt_score"):
+        with pytest.raises(ValueError, match=f"No finite {metric}"):
+            QlibLinearWrapper(dict(cfg, param_search_metric=metric, eval_truncate_bottom_pct=.2)).fit(data)
     del data.raw_returns
     with pytest.raises(ValueError, match="raw_returns"):
         QlibLinearWrapper(cfg).fit(data)
@@ -395,6 +396,7 @@ def test_half_life_on_each_fit(method, mode, monkeypatch):
     keys = data.feature_df.index
     data.feature_df["x"] = np.arange(len(keys), dtype=float)
     if mode == "bagging":
+        cfg.pop("param_search_metric")
         cfg.update(model_type="elasticnet", support_stability={
             "enabled": True, "aggregation": "equal_weight_bagging",
             "block_trading_days": 3, "complementary_pairs": 1,
@@ -495,3 +497,93 @@ def test_nested_ic_weights_use_representatives(metric):
         expected = magnitude / magnitude.mean(axis=1, keepdims=True)
         expected *= (decay * np.where(signs[:n] > 0, 11., 1.))[:, None]
         np.testing.assert_allclose(call.kwargs["sample_weight"], expected.ravel() / expected.mean())
+
+
+@pytest.mark.parametrize("model", ["lasso", "elasticnet"])
+@pytest.mark.parametrize("foldwise", [False, True])
+@pytest.mark.parametrize("metric", ["mse", "r2", "gt_score"])
+def test_truncated_objective_parallel(model, foldwise, metric):
+    data, cfg = _rank_panel()
+    cfg.update(model_type=model, param_search_metric=metric, eval_truncate_bottom_pct=.2,
+               lasso_alpha_range=[.001, 10.], n_alphas=2, rerank_top_m=2, cv_backend="threading")
+    if foldwise:
+        data.linear_fold_features = lambda tr, va: data.feature_df.iloc[np.r_[tr, va]].copy()
+    serial, parallel = [QlibLinearWrapper(dict(cfg, lasso_n_jobs=j)).fit(data) for j in (1, 2)]
+    for key in ("alpha", "l1_ratio", "cv_metric", "cv_score", "coefficients"):
+        assert serial[key] == parallel[key]
+    assert serial["cv_metric"] == serial["rerank_metric"] == metric
+    assert serial["cv_score"] == serial["rerank_score"]
+    assert serial["cv_evaluated_candidate_count"] == serial["cv_folds"] == 2
+    assert serial["alpha"] == pytest.approx(.001)
+    if metric == "gt_score":
+        assert serial["cv_score"] > 0
+    else:
+        # Drop A each day. The response is exactly .2 * (x - 2).
+        ratio = .5 if model == "elasticnet" else 1.
+        slope = (.4 - .001 * ratio) / (2 + .001 * (1 - ratio))
+        mse = np.mean(((slope - .2) * np.arange(-1, 3)) ** 2)
+        assert serial["cv_score"] == pytest.approx(-mse if metric == "mse" else 1 - mse / .05)
+
+
+@pytest.mark.parametrize("options", [
+    *[{"rerank_top_m": m} for m in (True, 0, -1, 1.5)],
+    *[{"model_type": model, "eval_truncate_bottom_pct": .2}
+      for model in ("ridge", "quantile_elasticnet")],
+    {"model_type": "elasticnet", "support_stability": {"enabled": True},
+     "eval_truncate_bottom_pct": .2},
+    {"model_type": "elasticnet", "support_stability": {"enabled": True},
+     "param_search_metric": "r2"},
+    {"param_search_metric": "pinball_score"},
+    {"lasso_use_cv": False, "param_search_metric": "topk_return",
+     "eval_truncate_bottom_pct": .3, "rerank_top_m": 2},
+    {"lasso_use_cv": False, "param_search_metric": "ic"},
+    {"lasso_use_cv": False, "param_search_metric": "r2"},
+    {"lasso_use_cv": False, "eval_truncate_bottom_pct": .2},
+    {"lasso_use_cv": False, "model_type": "quantile_elasticnet", "param_search_metric": "mse"},
+])
+def test_linear_objective_rejects_unsupported_options(options):
+    from utils.config.schemas.synthesis import validate_synthesis_options
+
+    for check in (validate_synthesis_options, QlibLinearWrapper):
+        with pytest.raises(ValueError):
+            check(options)
+
+
+def test_truncated_objective_finite_folds_and_ties():
+    data, cfg = _rank_panel()
+    cfg.update(lasso_alpha_range=[10., 20.], n_alphas=2, eval_truncate_bottom_pct=.2,
+               param_search_metric="gt_score", rerank_top_m=100)
+    days = data.feature_df.index.levels[0]
+    data.raw_returns.loc[days[6:12]] = np.nan
+    result = QlibLinearWrapper(cfg).fit(data)
+    assert result["cv_evaluated_candidate_count"] == 2
+    assert result["cv_folds"] == 1 and result["alpha"] == pytest.approx(20.)
+    assert np.isfinite(result["cv_score"])
+
+
+def test_truncated_objective_undefined_r2():
+    data, cfg = _rank_panel()
+    cfg.update(eval_truncate_bottom_pct=.2, param_search_metric="r2")
+    days = data.feature_df.index.levels[0]
+    # Leave one validation observation in each fold. R² needs at least two.
+    data.label_df.loc[days[6:], "target"] = np.nan
+    for i in (6, 12):
+        data.label_df.loc[(days[i], "A"), "target"] = -.4
+    with pytest.raises(ValueError, match="No finite r2 reranking"):
+        QlibLinearWrapper(cfg).fit(data)
+
+
+def test_truncated_objective_constant_and_scaled_targets():
+    rng = np.random.default_rng(3840)
+    for scale in np.geomspace(1e-7, 1e7, 20):
+        pred = rng.normal(size=12) * scale
+        y = rng.normal(size=12) * scale
+        dates = np.repeat([0, 1], 6)
+        keep = pred >= np.repeat(np.sort(pred.reshape(2, 6))[:, 1], 6)
+        mse = np.mean((pred[keep] - y[keep]) ** 2)
+        for metric, score in (("mse", -mse), ("r2", 1 - mse / np.var(y[keep]))):
+            evaluator = CVMetricEvaluator(metric, {"eval_truncate_bottom_pct": .2})
+            assert evaluator.evaluate(pred, y, dates) == pytest.approx(score)
+    evaluator = CVMetricEvaluator("r2", {})
+    assert evaluator.evaluate(np.ones(3), np.ones(3), np.zeros(3)) == 1.
+    assert evaluator.evaluate(np.zeros(3), np.ones(3), np.zeros(3)) == 0.

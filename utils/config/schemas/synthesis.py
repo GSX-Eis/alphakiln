@@ -203,27 +203,38 @@ def validate_synthesis_options(config: dict[str, Any]) -> None:
     for key, choices in (
         ("lgb_search_strategy", ("adaptive_grid",)),
         ("monotone_constraints_method", ("config",)),
-        ("param_search_metric", _CV_METRICS),
+        ("param_search_metric", (*_CV_METRICS, "pinball_score")),
         ("lgb_param_search_metric", (*_CV_METRICS, "rmse")),
         ("sample_weight_method", (None, "none", "return_magnitude", "quantile", "softmax", "asymmetric_linear")),
         ("label_type", ("raw", "rank_pct", "binning", "topk_vs_rest")),
     ):
         if key in config and config[key] not in choices:
             raise ValueError(f"Unsupported value for {key}")
-    if config.get("param_search_metric") == "gt_score":
+    top_m = config.get("rerank_top_m", 10)
+    if isinstance(top_m, bool) or not isinstance(top_m, Integral) or top_m < 1:
+        raise ValueError("param_search_metric rerank_top_m must be a positive integer")
+    if config.get("method") != "lightgbm":
+        model = str(config.get("model_type", "lasso")).lower()
+        default = "pinball_score" if model == "quantile_elasticnet" else "mse"
+        metric = config.get("param_search_metric", default)
         truncate = config.get("eval_truncate_bottom_pct", 0)
-        top_m = config.get("rerank_top_m", 10)
-        if (
-            str(config.get("model_type", "lasso")).lower() not in ("lasso", "elasticnet")
-            or not config.get("lasso_use_cv", True)
-            or config.get("support_stability", {}).get("enabled")
-            or not isinstance(truncate, Real) or not 0 < truncate < 1
-            or isinstance(top_m, bool) or not isinstance(top_m, Integral) or top_m < 1
+        if isinstance(truncate, bool) or not isinstance(truncate, Real) or not 0 <= truncate < 1:
+            raise ValueError("param_search_metric requires 0 <= eval_truncate_bottom_pct < 1")
+        if metric == "pinball_score" and model != "quantile_elasticnet":
+            raise ValueError("param_search_metric=pinball_score requires quantile_elasticnet")
+        if not config.get("lasso_use_cv", True) and (metric != default or truncate):
+            raise ValueError("lasso_use_cv=False requires the default param_search_metric without truncation")
+        if config.get("support_stability", {}).get("enabled") and (
+            truncate or "param_search_metric" in config or "rerank_top_m" in config
         ):
-            raise ValueError(
-                "param_search_metric=gt_score requires lasso or elasticnet CV without "
-                "support_stability, 0 < eval_truncate_bottom_pct < 1 and positive rerank_top_m"
-            )
+            raise ValueError("support_stability owns selection and conflicts with param_search_metric or reranking")
+        if metric == "gt_score" and not truncate:
+            raise ValueError("param_search_metric=gt_score requires eval_truncate_bottom_pct > 0")
+        # Custom objectives truncate directly across the full grid, without a shortlist.
+        if truncate and metric in ("gt_score", "mse", "r2", "pinball_score") and model not in (
+            "lasso", "elasticnet",
+        ):
+            raise ValueError("Truncated param_search_metric reranking requires lasso or elasticnet")
     key = "lasso_n_jobs" if "lasso_n_jobs" in config else "cv_n_jobs"
     jobs = config.get(key, 1)
     if isinstance(jobs, bool) or not isinstance(jobs, Integral) or jobs == 0:
@@ -235,6 +246,8 @@ class SynthesisMethodConfig(_StrictSynthesisModel):
     description: str | None = None
     factor_group: str
     model_type: LinearModelType | None = None
+    lasso_use_cv: bool = True
+    quantile_tau: float | None = Field(default=None, gt=0, lt=1)
     lasso_n_jobs: int = 1
     random_state: int | None = None
     lasso_cv_folds: int | None = Field(default=None, gt=1)

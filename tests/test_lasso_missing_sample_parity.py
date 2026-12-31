@@ -889,7 +889,7 @@ def test_cv_recovers_early_feature_after_late_missingness(metric, model):
             "lasso": Lasso(alpha=.001), "ridge": Ridge(alpha=.001),
             "elasticnet": ElasticNet(alpha=.001, l1_ratio=.5),
             "quantile_elasticnet": QuantileElasticNet(
-                alpha=.001, l1_ratio=1. if metric == "topk_return" else .5, quantile=.8, tol=1e-4,
+                alpha=.001, l1_ratio=.5, quantile=.8, tol=1e-5 if metric == "topk_return" else 1e-4,
             ),
         }[model]
         estimator.fit(train.values, labels.loc[train.index].values)
@@ -897,10 +897,8 @@ def test_cv_recovers_early_feature_after_late_missingness(metric, model):
         pred = estimator.predict(valid.values)
         if metric == "topk_return":
             scores.append(target[pred.argmax()])
-        elif model in ("ridge", "quantile_elasticnet"):
-            scores.append(estimator.score(valid.values, target))
         else:
-            scores.append(-np.mean((pred - target) ** 2))
+            scores.append(1 - np.mean((pred - target) ** 2) / np.var(target))
     assert info["cv_score"] == pytest.approx(np.mean(scores), abs=1e-8)
 
 
@@ -955,7 +953,7 @@ def test_early_fit_matches_truncated_panel_through_reentry(tmp_path, monkeypatch
     from factor_synthesis.qlib_adapter import qlib_linear_model as linear
 
     days, panel, labels, cfg = _selection_panel()
-    cfg.update(lasso_use_cv=False, param_search_metric="topk_return", top_k_size=1,
+    cfg.update(param_search_metric="gt_score", top_k_size=1,
                eval_truncate_bottom_pct=.2, rerank_top_m=1)
     if selector == "barra":
         cfg.pop("pre_selection")
@@ -1091,3 +1089,129 @@ def test_fixed_design_refits_without_searching_again(model, metric, monkeypatch)
     np.testing.assert_allclose(list(info["coefficients"].values()), expected.coef_, atol=1e-10)
     assert info["intercept"] == pytest.approx(expected.intercept_)
     np.testing.assert_allclose(result.values, expected.predict(panel.loc[result.index].values), atol=1e-10)
+
+
+def _objective_panel(model, metric, foldwise):
+    days, panel, labels, cfg = _selection_panel()
+    labels.loc[days[6:12]] *= .1
+    labels.loc[days[12:19]] *= 5
+    cfg.update(model_type=model, lasso_alpha_range=[.001, 2.7], n_alphas=2,
+               l1_ratio_range=[.25, .75] if model == "quantile_elasticnet" else [.9])
+    if metric:
+        cfg["param_search_metric"] = metric
+    if not foldwise:
+        cfg.pop("pre_selection")
+    return days, panel[["early"]].copy(), labels, cfg
+
+
+def _run_objective(days, panel, labels, cfg):
+    return run_lasso_synthesis(_synthesizer(), panel, labels, str(days[0].date()),
+                               str(days[25].date()), cfg)
+
+
+@pytest.mark.parametrize("model", ["lasso", "elasticnet"])
+@pytest.mark.parametrize("foldwise", [True, False])
+@pytest.mark.parametrize("metric", [None, "mse", "r2"])
+def test_linear_objective_reversal(model, foldwise, metric):
+    days, panel, labels, cfg = _objective_panel(model, metric, foldwise)
+    _, info = _run_objective(days, panel, labels, cfg)
+    assert info["cv_metric"] == (metric or "mse")
+    assert info["alpha"] == pytest.approx(2.7 if metric == "r2" else .001)
+    # Closed form for a centered, one-column design.
+    ratio = .9 if model == "elasticnet" else 1.
+    alpha = info["alpha"]
+    scores = []
+    for tr, va in [(days[:5], days[6:12]), (days[:11], days[12:19])]:
+        x = panel.loc[tr, "early"]
+        slope = max(0., (x * labels.loc[tr]).mean() - alpha * ratio) / (
+            (x ** 2).mean() + alpha * (1 - ratio))
+        truth = labels.loc[va].values
+        mse = np.mean((panel.loc[va, "early"].values * slope - truth) ** 2)
+        scores.append(1 - mse / np.var(truth) if metric == "r2" else -mse)
+    assert info["cv_score"] == pytest.approx(np.mean(scores))
+
+
+@pytest.mark.parametrize("foldwise", [True, False])
+@pytest.mark.parametrize("metric", [None, "pinball_score", "mse", "r2", "topk_return"])
+def test_quantile_objective_and_diagnostics(metric, foldwise):
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+    from sklearn.metrics import mean_pinball_loss, r2_score
+
+    days, panel, labels, cfg = _objective_panel("quantile_elasticnet", metric, foldwise)
+    cfg.update(quantile_tau=.8, top_k_size=1)
+    _, info = _run_objective(days, panel, labels, cfg)
+    assert info["cv_metric"] == (metric or "pinball_score")
+    assert info["cv_candidate_count"] == 4
+    assert info["l1_ratio_grid"] == [.25, .75]
+    if metric == "topk_return":
+        np.testing.assert_allclose(
+            [(row["alpha"], row["l1_ratio"]) for row in info["cv_results"]],
+            [(a, r) for a in cfg["lasso_alpha_range"] for r in cfg["l1_ratio_range"]],
+        )
+    else:
+        assert info["cv_evaluated_candidate_count"] == 4
+        expected = (2.7, .75) if metric == "r2" else (.001, .25)
+        assert (info["alpha"], info["l1_ratio"]) == pytest.approx(expected)
+
+    def predict(train, valid, alpha, ratio):
+        estimator = QuantileElasticNet(alpha=alpha, l1_ratio=ratio, quantile=.8,
+                                       tol=1e-5 if metric == "topk_return" else 1e-4)
+        estimator.fit(panel.loc[train].values, labels.loc[train].values)
+        return labels.loc[valid].values, estimator.predict(panel.loc[valid].values)
+
+    alpha, ratio = info["alpha"], info["l1_ratio"]
+    assert ratio in cfg["l1_ratio_range"]
+    if metric != "topk_return":
+        scores = []
+        for tr, va in [(days[:5], days[6:12]), (days[:11], days[12:19])]:
+            y, pred = predict(tr, va, alpha, ratio)
+            scores.append({"mse": -np.mean((y - pred) ** 2), "r2": r2_score(y, pred),
+                           "pinball_score": -mean_pinball_loss(y, pred, alpha=.8)}[info["cv_metric"]])
+        assert info["cv_score"] == pytest.approx(np.mean(scores))
+    for name, train, valid in [("train", days[:25], days[:25]),
+                               ("validation", days[:19], days[20:25])]:
+        y, pred = predict(train, valid, alpha, ratio)
+        assert info[name + "_r2"] == pytest.approx(r2_score(y, pred))
+        assert info[name + "_pinball"] == pytest.approx(-mean_pinball_loss(y, pred, alpha=.8))
+
+
+@pytest.mark.parametrize("model", ["lasso", "elasticnet", "quantile_elasticnet"])
+def test_linear_objective_reentry_and_bundle_prefix(tmp_path, model):
+    days, panel, labels, cfg = _objective_panel(model, "r2", True)
+    # Replay requires a nonempty support. The reversal grid can select an intercept-only fit.
+    cfg["lasso_alpha_range"] = [.001, .01]
+    oos = pd.bdate_range(days[-1], periods=4)
+    last = panel.loc[[days[-1]]]
+    panel = pd.concat([panel, last.rename(index={days[-1]: oos[1]}),
+                       -last.rename(index={days[-1]: oos[2]})])
+    panel = panel.drop([(days[2], "E"), (days[3], "E"), (oos[1], "E")])
+    panel.loc[(days[8], "A"), "early"] = np.nan
+    prefix, info = _run_objective(days, panel, labels, cfg)
+    future = last.rename(index={days[-1]: oos[3]})
+    extended, later = _run_objective(days, pd.concat([panel, future * -1e6]), labels, cfg)
+    pd.testing.assert_series_equal(extended.loc[prefix.index], prefix, check_exact=True)
+    for key in ("alpha", "l1_ratio", "cv_metric", "cv_score", "coefficients", "intercept"):
+        assert later[key] == info[key]
+    assert prefix.groupby(level=0).size().tolist() == [6, 5, 6]
+    assert [(day, "E") in prefix.index for day in oos[:3]] == [True, False, True]
+    assert prefix.loc[oos[2], "E"] != prefix.loc[oos[0], "E"]
+    for day, scores in prefix.groupby(level=0):
+        replay = _bundle_replay(tmp_path, panel.xs(day), list(panel.xs(day).index), day, info, cfg)
+        pd.testing.assert_series_equal(scores.xs(day).rename(replay.name), replay, atol=1e-12)
+    saved = json.loads((tmp_path / "lasso_model_bundle_test.json").read_text())
+    selection = saved["index"]["models"][0]["selection"]
+    assert selection["cv_metric"] == "r2"
+    assert selection["cv_score"] == info["cv_score"]
+
+
+@pytest.mark.parametrize("foldwise", [False, True])
+@pytest.mark.parametrize("limit", [1, 2, 99])
+def test_truncated_r2_shortlists_by_mse(foldwise, limit):
+    days, panel, labels, cfg = _objective_panel("lasso", "r2", foldwise)
+    cfg.update(eval_truncate_bottom_pct=.2, rerank_top_m=limit)
+    _, info = _run_objective(days, panel, labels, cfg)
+    assert info["cv_candidate_count"] == 2
+    assert info["cv_evaluated_candidate_count"] == min(limit, 2)
+    assert info["alpha"] == pytest.approx(.001 if limit == 1 else 2.7)
+    if limit > 1:
+        assert info["cv_score"] == pytest.approx(.462806, abs=1e-6)

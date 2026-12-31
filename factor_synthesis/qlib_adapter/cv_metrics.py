@@ -38,6 +38,7 @@ class CVMetricEvaluator:
     - sharpe: Long-Short Sharpe ratio
     - topk_return: Alias for top_k
     - topk_sharpe: Sharpe ratio of top-K returns
+    - mse: Negative mean squared error
     - r2: R-squared (sklearn default)
     
     Supports optional bottom-truncation for long-only evaluation:
@@ -47,7 +48,7 @@ class CVMetricEvaluator:
       are irrelevant to portfolio returns.
     """
     
-    SUPPORTED_METRICS = RETURN_METRICS | {"ic", "r2"}
+    SUPPORTED_METRICS = RETURN_METRICS | {"ic", "r2", "mse"}
     
     def __init__(
         self,
@@ -203,8 +204,11 @@ class CVMetricEvaluator:
             return self._compute_net_topk_dsr(df)
         elif self.metric == "gt_score":
             return self._compute_gt_score(df)
+        elif self.metric == "mse":
+            residual = df["y_pred"].to_numpy(dtype=float) - df["y_true"].to_numpy(dtype=float)
+            return -float(np.mean(residual ** 2))
         elif self.metric == "r2":
-            return self._compute_r2(df)
+            return regression_r2(df["y_true"].to_numpy(dtype=float), df["y_pred"].to_numpy(dtype=float))
         else:
             raise ValueError(f"Metric not implemented: {self.metric}")
     
@@ -500,23 +504,17 @@ class CVMetricEvaluator:
         
         gt_score = 0.3 * sharpe + 0.3 * t_component + 0.2 * consistency + 0.2 * sortino
         return float(gt_score)
-    
-    def _compute_r2(self, df: pd.DataFrame) -> float:
-        """
-        Compute R-squared
-        
-        Args:
-            df: DataFrame with columns ["y_pred", "y_true", "date"]
-            
-        Returns:
-            float: R-squared score
-        """
-        y_true = df["y_true"].to_numpy(dtype=float)
-        if np.all(y_true == y_true[0]):
-            return 0.0
 
-        # Scale before squaring so very small, varying targets retain their variance.
-        scale = np.max(np.abs(y_true))
-        truth = y_true / scale
-        residual = truth - df["y_pred"].to_numpy(dtype=float) / scale
-        return float(1 - np.sum(residual ** 2) / np.sum((truth - truth.mean()) ** 2))
+
+def regression_r2(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Skip singleton folds. Constant targets score one only for a perfect fit."""
+    if len(y_true) < 2 or not np.isfinite(y_pred).all() or not np.isfinite(y_true).all():
+        return float("nan")
+    if np.all(y_true == y_true[0]):
+        return float(np.array_equal(y_true, y_pred))
+
+    # Scale before squaring so very small, varying targets retain their variance.
+    scale = np.max(np.abs(y_true))
+    truth = y_true / scale
+    residual = truth - y_pred / scale
+    return float(1 - np.sum(residual ** 2) / np.sum((truth - truth.mean()) ** 2))
