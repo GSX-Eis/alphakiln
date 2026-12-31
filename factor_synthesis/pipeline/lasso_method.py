@@ -738,8 +738,8 @@ def _run_blend_only_mode(
     training_factor_names = list(config.get("_training_factor_names", []))
     model_info = {
         "train_end": train_end,
-        "validation_start": predict_start.strftime("%Y-%m-%d"),
-        "validation_end": predict_end.strftime("%Y-%m-%d"),
+        "validation_start": format_panel_time(predict_start),
+        "validation_end": format_panel_time(predict_end),
         "weights": {},  # Empty weights - pure blend mode
         "coefficients": {name: 0.0 for name in training_factor_names},
         "feature_names": [],
@@ -910,9 +910,7 @@ def _run_lasso_with_qlib_adapter(
         "n_train_samples": n_outer_samples,
         "label_isolation_version": "strict_label_exit_v2",
         "validation_start": test_start,
-        "validation_end": str(
-            pd.to_datetime(predict_factors.index.get_level_values(0)).max().date()
-        ),
+        "validation_end": test_end,
         "qlib_adapter": True,
     })
 

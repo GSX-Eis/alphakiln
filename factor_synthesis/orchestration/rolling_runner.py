@@ -27,9 +27,12 @@ from factor_synthesis.core.factor_data_loader import (
     uses_live_dynamic_pool, uses_frozen_factor_bindings,
 )
 from factor_synthesis.factor_reader import DEFAULT_SLOT_ID
+from factor_synthesis.pipeline.preprocessing import format_panel_time
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
 from utils.market_db.guards import require_single_market_db
 from utils.market_db.identity import slot_market_db_identity
+from utils.session_calendar import calendar_annual_periods
 
 from .backtest_bridge import (
     build_backtest_signature as _build_backtest_signature,
@@ -296,6 +299,8 @@ def _write_algorithm_model_evidence(
 def _lasso_outer_fold_diagnostics(
     model_infos: List[dict],
     backtests: List[dict],
+    *,
+    periods_per_year: float = calendar_annual_periods(None),
 ) -> dict:
     """Summarize untouched rolling OOS returns by prediction window."""
     summary = next(
@@ -311,7 +316,7 @@ def _lasso_outer_fold_diagnostics(
     path = Path(summary["return_series_artifact"].get("path", ""))
     if not path.exists():
         return {}
-    returns = pd.read_csv(path, parse_dates=["date"]).set_index("date")["net_return"]
+    returns = pd.read_csv(path, parse_dates=["date"]).set_index("date")["net_return"].sort_index()
     windows = sorted(
         (
             pd.Timestamp(info["validation_start"]),
@@ -322,39 +327,56 @@ def _lasso_outer_fold_diagnostics(
     )
     folds = []
     for index, (start, configured_end) in enumerate(windows):
-        end = configured_end or (
-            windows[index + 1][0] - pd.Timedelta(days=1)
-            if index + 1 < len(windows)
-            else returns.index.max()
-        )
-        fold = returns.loc[(returns.index >= start) & (returns.index <= end)].dropna()
+        left = returns.index.searchsorted(start)
+        next_start = windows[index + 1][0] if index + 1 < len(windows) else None
+        if next_start is not None and (configured_end is None or configured_end >= next_start):
+            right = returns.index.searchsorted(next_start)
+            configured_end = None
+        elif configured_end is not None:
+            right = returns.index.searchsorted(configured_end, side="right")
+        else:
+            right = len(returns)
+        fold = returns.iloc[left:right].dropna()
+        # Preserve the window position used to join diagnostics to rolling model evidence.
+        if configured_end is None and not fold.empty:
+            configured_end = fold.index[-1]
+        metrics = {
+            "fold": index + 1,
+            "start": format_panel_time(start),
+            "end": format_panel_time(configured_end) if configured_end is not None else None,
+            "observations": None,
+            "annual_return": None,
+            "sharpe_ratio": None,
+            "max_drawdown": None,
+        }
+        folds.append(metrics)
         if fold.empty:
             continue
         curve = (1.0 + fold).cumprod()
-        years = len(fold) / 252.0
-        folds.append(
-            {
-                "fold": index + 1,
-                "start": str(start.date()),
-                "end": str(end.date()),
-                "observations": len(fold),
-                "annual_return": float(curve.iloc[-1] ** (1.0 / years) - 1.0),
-                "sharpe_ratio": (
-                    float(np.sqrt(252.0) * fold.mean() / fold.std())
-                    if fold.std() > 0
-                    else 0.0
-                ),
-                "max_drawdown": float((curve / curve.cummax() - 1.0).min()),
-            }
+        peak = curve.cummax().clip(lower=1.0)
+        years = len(fold) / periods_per_year
+        with np.errstate(over="ignore", invalid="ignore"):
+            annual_return = _finite_float(curve.iloc[-1] ** (1.0 / years) - 1.0)
+        volatility = fold.std()
+        metrics.update(
+            observations=len(fold),
+            annual_return=annual_return,
+            sharpe_ratio=(
+                float(np.sqrt(periods_per_year) * fold.mean() / volatility)
+                if volatility > 0 else 0.0
+            ),
+            max_drawdown=float((curve / peak - 1.0).min()),
         )
     return {
         "method": "lasso",
         "outer_fold_count": len(folds),
         "outer_folds": folds,
-        "worst_outer_fold": (
-            min(folds, key=lambda item: item["annual_return"]) if folds else None
+        "worst_outer_fold": min(
+            (item for item in folds if item["annual_return"] is not None),
+            key=lambda item: item["annual_return"],
+            default=None,
         ),
-        "net_annual_return": summary.get("annual_return"),
+        "net_annual_return": _finite_float(summary.get("annual_return")),
         "net_max_drawdown": summary.get("max_drawdown"),
         "annual_turnover": summary.get("annual_turnover"),
         "cost_rate": summary.get("cost_rate"),
@@ -1644,10 +1666,20 @@ def _emit_method_diagnostics_and_evidence(
     final_composite: pd.Series,
 ) -> None:
     model_evidence_diagnostics: Dict[str, Any] = {}
-    if plan.method == "lasso":
+    if plan.method == "lasso" and getattr(synth, "_vectorbt_result_summaries", None):
+        slot = plan.market_inputs_kwargs.get("slot")
+        frequency = plan.market_inputs_kwargs.get("frequency", getattr(synth, "frequency", "1d"))
+        if slot is not None:
+            provider = SlotDataProvider(slot=slot, frequency=frequency)
+            _, _, periods_per_year = provider.annualization_spec(calendar=slot.calendar)
+        else:
+            periods_per_year = calendar_annual_periods(
+                getattr(synth, "trading_calendar", None), frequency, series_unit="period",
+            )
         diagnostics = _lasso_outer_fold_diagnostics(
             state.model_infos,
-            getattr(synth, "_vectorbt_result_summaries", []),
+            synth._vectorbt_result_summaries,
+            periods_per_year=periods_per_year,
         )
         model_evidence_diagnostics = diagnostics
         if diagnostics:
