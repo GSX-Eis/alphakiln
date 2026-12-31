@@ -1,8 +1,10 @@
 """Tests for nominal-mode continuous futures protection and contract-level futures execution."""
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import duckdb
 import numpy as np
@@ -1944,7 +1946,7 @@ def test_c1_c3_fractional_btc_min_notional_and_position_continuity(
         assert pf.lots_history.loc[dt, "BTC"] == pytest.approx(pos_running, abs=1e-12)
 
 
-@pytest.mark.parametrize("roll_gap", [50.0, -30.0])
+@pytest.mark.parametrize("roll_gap", [0.0, 50.0, -30.0])
 def test_c2_i3_roll_gap_invariance_and_nearest_zero_regression(roll_gap: float) -> None:
     """NERE-3169 C2 (I3): non-zero roll gap Δ ∈ {+50, -30} under nearest rounding has zero gap PnL leakage."""
     from test_futures_single_account_and_tradability import _make_contract_priced_mock_slot
@@ -1975,7 +1977,8 @@ def test_c2_i3_roll_gap_invariance_and_nearest_zero_regression(roll_gap: float) 
     assert diag["roll_count"] == 1
     assert diag["roll_events"][0]["price_gap"] == pytest.approx(roll_gap)
     assert list(pf.lots_history["A"]) == [5, 5, 5, 5, 0]
-    assert pf.value().iloc[-1] == pytest.approx(10_400.0, abs=1e-9)
+    np.testing.assert_allclose(pf.value(), [10000., 10100., 10200., 10300., 10400.], rtol=0, atol=1e-9)
+    assert pf.annual_returns().to_dict() == pytest.approx({2026: 0.04})
 
 
 @pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
@@ -2166,32 +2169,125 @@ def test_conflicting_futures_session_years_rejected(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("close,nav", [(40., -20.), (50., 0.)], ids=["negative", "zero"])
-def test_futures_yearly_returns_reconcile_after_negative_nav(close, nav):
-    from factor_synthesis.vectorbt_adapter.equity_runner import extract_results, format_results
+@pytest.fixture(params=[True, False], ids=["vectorbt", "fallback"])
+def record_portfolio(request, monkeypatch):
+    from factor_synthesis.vectorbt_adapter.futures import types
 
-    dates = pd.to_datetime(["2024-12-31", "2025-01-02"])
-    pf, _ = simulate_futures_contract_portfolio(
-        target_weights=pd.DataFrame({"A": [1., np.nan]}, index=dates),
-        price_aligned=pd.DataFrame({"A": [close, 80.]}, index=dates),
-        open_aligned=pd.DataFrame({"A": [100., close]}, index=dates),
-        use_open=True, slot=None, frequency="1d", init_cash=100., year_freq="240D",
-        buy_cost_rate=0., sell_cost_rate=0., slippage=0.,
-        config=FuturesExecutionConfig(
-            execution_mode="futures_contract", margin_rate=0.1,
-            maintenance_margin_rate=0.05, liquidation_policy="record", leverage=2.,
-        ),
-    )
-    np.testing.assert_allclose(pf.value(), [nav, 60.])
+    monkeypatch.setattr(types, "_VBT_AVAILABLE", request.param)
+
+    def simulate(close, last):
+        dates = pd.to_datetime(["2024-12-31", "2025-01-02"])
+        pf, _ = simulate_futures_contract_portfolio(
+            target_weights=pd.DataFrame({"A": [1., np.nan]}, index=dates),
+            price_aligned=pd.DataFrame({"A": [close, last]}, index=dates),
+            open_aligned=pd.DataFrame({"A": [100., close]}, index=dates),
+            use_open=True, slot=None, frequency="1d", init_cash=100., year_freq="240D",
+            buy_cost_rate=0., sell_cost_rate=0., slippage=0.,
+            config=FuturesExecutionConfig(
+                execution_mode="futures_contract", margin_rate=0.1,
+                maintenance_margin_rate=0.05, liquidation_policy="record", leverage=2.,
+            ),
+        )
+        return pf
+
+    return simulate
+
+
+@pytest.mark.parametrize("close,last,nav,end", [(40., 80., -20., 60.), (50., 75., 0., 50.), (60., 80., 20., 60.)])
+def test_futures_yearly_returns_reconcile_after_negative_nav(record_portfolio, close, last, nav, end):
+    pf = record_portfolio(close, last)
+    np.testing.assert_allclose(pf.value(), [nav, end])
+    np.testing.assert_array_equal(pf.lots_history["A"], [2, 2])
+    pnl = 2 * np.diff([100., close, last])
+    np.testing.assert_allclose(pf.value(), 100. + pnl.cumsum())
+    assert pf.total_return() == pytest.approx(pnl.sum() / 100.)
+    assert pf.max_drawdown() == pytest.approx(nav / 100. - 1.)
+    for freq in ("2D", "240D", "252D"):
+        annual = pf.annualized_return(year_freq=freq)
+        calmar = pf.calmar_ratio(year_freq=freq)
+        if nav <= 0:
+            assert pd.isna(annual) and pd.isna(calmar)
+        else:
+            expected = -0.4 if freq == "2D" else -1.0
+            assert annual == pytest.approx(expected)
+            assert calmar == pytest.approx(expected / 0.8)
     yearly = pf.annual_returns()
     assert list(yearly.index) == [2024, 2025]
-    assert pf.total_return() == pytest.approx(-0.4)
-    report = extract_results(VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}}), pf)
-    if nav == 0.:
-        assert yearly[2024] == -1. and pd.isna(yearly[2025])
-        assert report["annual_returns"] == {2024: -1., 2025: None}
+    assert yearly[2024] == pytest.approx(nav / 100. - 1.)
+    if nav <= 0:
+        assert pd.isna(yearly[2025])
+    else:
+        assert yearly[2025] == pytest.approx(2.)
+        assert (1. + yearly).prod() - 1. == pytest.approx(pf.total_return())
+
+
+@pytest.mark.parametrize("close,last", [(40., 80.), (50., 75.), (60., 80.)])
+def test_record_annual_report_and_validation(record_portfolio, close, last, tmp_path):
+    from factor_synthesis.orchestration.backtest_bridge import validate_synthesis_backtest_outcomes
+    from factor_synthesis.vectorbt_adapter.equity_runner import extract_results, format_results
+    from utils.contracts.execution_record import read_execution_record
+
+    pf = record_portfolio(close, last)
+    runner = VectorBTBacktestRunner(
+        {"top_k_strategy": {"top_k": 1, "init_cash": 100.}},
+        return_series_output_dir=str(tmp_path), return_series_trial_id="test",
+    )
+    report = extract_results(runner, pf)
+    assert "error" not in report
+    report.pop("portfolio")
+    summary = json.loads(json.dumps(report, allow_nan=False))
+    ledger = read_execution_record(summary["execution_record_path"]).equity
+    np.testing.assert_allclose(ledger["equity"].to_pylist(), pf.value())
+    np.testing.assert_allclose(ledger["pnl"].to_pylist(), 2 * np.diff([100., close, last]))
+    assert summary["total_return"] == pytest.approx(pf.total_return())
+    assert summary["max_drawdown"] == pytest.approx(pf.max_drawdown())
+    if close <= 50.:
+        assert summary["annual_return"] is None and summary["calmar_ratio"] is None
+        assert summary["metric_status"]["calmar_ratio"]["status"] == "undefined"
+        assert summary["annual_returns"] == {"2024": close / 50. - 2., "2025": None}
+        assert "年化收益: N/A" in format_results(report)
         assert "2025: undefined" in format_results(report)
     else:
-        assert yearly.to_dict() == pytest.approx({2024: -1.2, 2025: -4.})
-        assert report["annual_returns"] == yearly.to_dict()
-        assert (1. + yearly).prod() - 1. == pytest.approx(pf.total_return())
+        assert summary["annual_return"] == -1.
+        assert summary["calmar_ratio"] == pytest.approx(-1.25)
+        assert "年化收益: -100.0%" in format_results(report)
+
+    synth = SimpleNamespace(
+        config={"performance_evaluation": {"top_k_strategy": {"enabled": True}}},
+        _expected_backtest_trials=lambda *_: [{"trial_id": "test"}],
+    )
+    summary["trial_id"] = "test"
+    validate_synthesis_backtest_outcomes(synth, "demo", {}, [summary])
+    del summary["annual_return"]
+    with pytest.raises(RuntimeError, match="backtest_metrics_missing"):
+        validate_synthesis_backtest_outcomes(synth, "demo", {}, [summary])
+    summary["annual_return"] = None
+    summary.pop("metric_status")
+    with pytest.raises(RuntimeError, match="backtest_metrics_missing"):
+        validate_synthesis_backtest_outcomes(synth, "demo", {}, [summary])
+
+
+@pytest.mark.parametrize("opening", [90., 0., -20.])
+def test_record_session_year_prefix_with_overnight_recovery(opening):
+    from factor_synthesis.vectorbt_adapter.futures.types import FuturesPortfolio
+
+    bars = pd.to_datetime(["2025-12-30T22:00Z", "2025-12-31T22:00Z", "2026-01-01T02:00Z"])
+    sessions = pd.to_datetime(["2025-12-31", "2026-01-01", "2026-01-01"])
+
+    def make(values):
+        nav = pd.Series(values, index=bars[:len(values)], dtype=float)
+        prev = nav.shift(fill_value=100.)
+        returns = (nav / prev.where(prev > 0.) - 1.).fillna(0.)
+        return FuturesPortfolio(
+            equity=nav, returns=returns, asset_values=nav.to_frame("A"), orders=pd.DataFrame(),
+            trades=pd.DataFrame(), trade_count=0, win_rate=0., logs=pd.DataFrame(), init_cash=100.,
+            vbt_freq="1h", year_freq="240D", lots_history=nav.to_frame("A") * 0.,
+            margin_used=nav * 0., margin_utilization=nav * 0., roll_events=[],
+            liquidation_events=[], diagnostics={}, session_dates=sessions[:len(values)],
+        ).annual_returns()
+
+    prefix = make([opening])
+    for last in (-20., 50.):
+        years = make([opening, 0., last])
+        assert years[2025] == pytest.approx(prefix[2025])
+        assert years[2026] == pytest.approx(last / opening - 1.) if opening > 0. else pd.isna(years[2026])

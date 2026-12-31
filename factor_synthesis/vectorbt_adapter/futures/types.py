@@ -272,7 +272,14 @@ class FuturesPortfolio:
             return 0.0
         return float(self._equity.iloc[-1] / self._init_cash - 1.0)
 
+    @property
+    def has_nonpositive_nav(self) -> bool:
+        return bool((self._equity <= 0).any())
+
     def annualized_return(self, year_freq: Any = None) -> float:
+        # A recovery cannot restore a compound growth rate across non-positive NAV.
+        if self.has_nonpositive_nav:
+            return float("nan")
         acc = self._accessor(year_freq)
         if acc is not None:
             try:
@@ -281,10 +288,7 @@ class FuturesPortfolio:
                 pass
         n = max(len(self._returns), 1)
         ann = self._ann_factor(year_freq)
-        tot = self.total_return()
-        if 1.0 + tot <= 0.0:
-            return -1.0
-        return float((1.0 + tot) ** (ann / n) - 1.0)
+        return float((1.0 + self.total_return()) ** (ann / n) - 1.0)
 
     def sharpe_ratio(self, year_freq: Any = None) -> float:
         acc = self._accessor(year_freq)
@@ -332,12 +336,12 @@ class FuturesPortfolio:
         years = self._session_dates.year
         yearly = (1.0 + self._returns).groupby(years).prod() - 1.0
         # The simulator records zero bar returns after non-positive equity.
-        # Reconcile only affected years, leaving zero opening NAV undefined.
+        # Reconcile only affected years. A percentage needs positive opening NAV.
         nonpositive = self._equity.shift(fill_value=self._init_cash) <= 0
         if nonpositive.any():
             closing = self._equity.groupby(years).last()
             opening = closing.shift(fill_value=self._init_cash)
-            yearly = yearly.mask(nonpositive.groupby(years).any(), closing / opening.where(opening != 0) - 1.0)
+            yearly = yearly.mask(nonpositive.groupby(years).any(), closing / opening.where(opening > 0) - 1.0)
         return yearly
 
 
