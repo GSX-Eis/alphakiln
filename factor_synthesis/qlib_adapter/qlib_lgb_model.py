@@ -103,10 +103,10 @@ def validate_search_config(config: dict) -> None:
     enabled = config.get("lgb_enable_param_search", False)
     if not isinstance(enabled, bool):
         raise ValueError("lgb_enable_param_search must be boolean")
-    if not enabled:
-        return
     if config.get("lgb_search_strategy", "adaptive_grid") != "adaptive_grid":
         raise ValueError("lgb_search_strategy must be adaptive_grid")
+    if not enabled:
+        return
     if config.get("lgb_backend", "native") != "native":
         raise ValueError("lgb_backend must be native for parameter search")
     metric = config.get("lgb_param_search_metric", "mse")

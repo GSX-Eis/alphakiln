@@ -14,9 +14,22 @@ from tools.demo_cli import main
 
 
 @pytest.mark.parametrize("method", METHODS)
-def test_synthesis_pipeline_produces_predictions(method, tmp_path):
+def test_synthesis_pipeline_produces_predictions(method, tmp_path, monkeypatch):
+    fitted = []
+    if method in ("lasso", "elasticnet"):
+        from factor_synthesis.qlib_adapter import qlib_linear_model as linear
+        fit = linear._fit_linear_estimator
+
+        def record(model, *args, **kwargs):
+            if isinstance(model, (linear.LassoCV, linear.ElasticNetCV)):
+                fitted.append((model.n_jobs, len(model.cv), len(model.alphas)))
+            return fit(model, *args, **kwargs)
+
+        monkeypatch.setattr(linear, "_fit_linear_estimator", record)
     output = tmp_path / method
     summary = run_demo(method, output)
+    if method in ("lasso", "elasticnet"):
+        assert fitted == [(1, 3, 5)]
     scores = pd.read_csv(output / "scores.csv")
     assert summary["rows"] == len(scores) > 0
     assert np.isfinite(scores.score).all()
@@ -1017,3 +1030,281 @@ def test_nere3645_cb3_hierarchical_entry_and_fallback_drop_degenerate_columns(
         assert selected == ["strong", "weak"]
         assert strategy._fallback_simple_selection(X, y) == ["strong", "weak"]
         assert not any(col.startswith(("const", "empty")) for col in selected)
+
+
+def _public_training_case(name):
+    from pathlib import Path
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from utils.config.schemas.synthesis import SynthesisPresetConfig, load_synthesis_config_dict
+
+    path = Path(__file__).resolve().parents[1] / "config/synthesis/presets" / f"{name}.yaml"
+    data = load_synthesis_config_dict(path, schema=SynthesisPresetConfig)
+    method = data["synthesis_methods"]["default"]
+    columns = data["factor_groups"][method["factor_group"]]["factors"]
+    X, y = synthetic_panel()
+    X = X.iloc[:, :len(columns)].set_axis(columns, axis=1)
+    dates = X.index.get_level_values("date").unique()
+    synth = SimpleNamespace(
+        config=dict(data, rolling_window=dict(data["rolling_window"], min_train_samples=10)),
+        logger=logging.getLogger(name), _apply_feature_preprocessing=apply_feature_preprocessing,
+    )
+    return method, (synth, X, y, str(dates[0].date()), str(dates[-21].date()))
+
+
+@pytest.mark.parametrize("name", ["lasso", "elasticnet"])
+def test_public_linear_preset_reaches_ic_fit(name, monkeypatch):
+    from factor_synthesis.pipeline import run_lasso_synthesis
+    from factor_synthesis.qlib_adapter.qlib_linear_model import QlibLinearWrapper, _resolve_alpha_grid
+    from factor_synthesis.orchestration.bundle_emitter import build_lasso_bundle_model
+    from utils.strategy_kernel import linear_signal
+
+    cfg, args = _public_training_case(name)
+    assert cfg["param_search_metric"] == "ic" and cfg["lasso_n_jobs"] == 1
+    assert cfg["method"] == "lasso" and cfg["model_type"] == name
+    np.testing.assert_allclose(_resolve_alpha_grid(cfg, args[0].logger), np.geomspace(1e-5, .01, 20))
+    # Keep all ratios and all five folds, with a smaller grid for the fast suite.
+    cfg = dict(cfg, n_alphas=3)
+    ratios = cfg.get("l1_ratio_range", [1.])
+    seen = []
+    score = QlibLinearWrapper._score_param_grid_cv
+
+    def audit(self, x, y, index, weights, splits, pairs, evaluator, **kwargs):
+        assert self.model_type == name and self.n_jobs == 1
+        assert evaluator.metric == "ic" and evaluator.target_period == cfg["target_period"]
+        assert len(splits) == cfg["lasso_cv_folds"]
+        grid = np.geomspace(*cfg["lasso_alpha_range"], cfg["n_alphas"])
+        np.testing.assert_allclose(pairs, [(a, r) for a in grid for r in ratios])
+        days = index.get_level_values(0)
+        raw = args[2].loc[days.unique()]
+        ranks = raw.groupby(level=0).rank(pct=True)
+        np.testing.assert_allclose(y, ranks - ranks.groupby(level=0).transform("mean"))
+        expected = cfg["sample_weight_decay"] ** (days.max() - days).days.to_numpy()
+        np.testing.assert_allclose(weights, expected / expected.mean())
+        seen.append(len(pairs))
+        return score(self, x, y, index, weights, splits, pairs, evaluator, **kwargs)
+
+    fit = QlibLinearWrapper.fit
+
+    def check_estimator(self, *args, **kwargs):
+        result = fit(self, *args, **kwargs)
+        assert self.model.max_iter == cfg["lasso_max_iter"]
+        return result
+
+    monkeypatch.setattr(QlibLinearWrapper, "fit", check_estimator)
+    monkeypatch.setattr(QlibLinearWrapper, "_score_param_grid_cv", audit)
+    predictions, info = run_lasso_synthesis(*args, cfg)
+    assert seen == [info["cv_candidate_count"]] == [3 * len(ratios)]
+    assert info["cv_metric"] == "ic" and np.isfinite(info["cv_score"])
+    assert info["label_isolation_version"] == "strict_label_exit_v2"
+    assert info["preprocess_config"] == cfg["preprocess"]
+    assert info["l1_ratio"] in ratios
+    assert len(predictions) == 240 and np.isfinite(predictions).all()
+    model = build_lasso_bundle_model(
+        train_end=args[-1], weights=info["coefficients"], model_info=info,
+        synthesis_config=cfg, parent_baseline={},
+    )
+    for day, scores in predictions.groupby(level=0):
+        replay, _ = linear_signal(args[1].loc[day], model)
+        pd.testing.assert_series_equal(replay, scores.droplevel(0), check_names=False, atol=1e-9)
+
+
+@pytest.mark.parametrize("runtime", [False, True], ids=["yaml", "json"])
+def test_public_ranker_preset_reaches_native_fit(tmp_path, monkeypatch, runtime):
+    from factor_synthesis.pipeline import run_lightgbm_synthesis
+    from factor_synthesis.qlib_adapter.cv_metrics import CVMetricEvaluator
+    from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
+    from utils.config.schemas.synthesis import load_synthesis_config_dict
+
+    cfg, args = _public_training_case("lightgbm")
+    if runtime:
+        file = tmp_path / "runtime.json"
+        method = dict(cfg, target_winsorize=True, target_winsorize_lower=.2,
+                      target_winsorize_upper=.8, sample_weight_ic_based=True,
+                      lgb_search_n_candidates=1, lgb_search_cv_folds=2, lgb_validation_fraction=.25)
+        file.write_text(json.dumps({"synthesis_methods": {"m": method}}))
+        cfg = load_synthesis_config_dict(file)["synthesis_methods"]["m"]
+    fits, metrics = [], []
+    fit = QlibLGBWrapper._fit_with_native
+    evaluate = CVMetricEvaluator.evaluate
+
+    def check_top_k(self, pred, truth, dates, instruments):
+        value = evaluate(self, pred, truth, dates, instruments)
+        if not metrics:
+            assert self.top_k == cfg["lgb_param_search_top_k"] == 4
+            assert self.target_period == cfg["target_period"]
+            # Independent daily Top-K mean, preserving input order for ties.
+            raw = args[2].loc[dates.unique()].to_numpy().reshape(-1, 12)
+            order = np.argsort(-pred.reshape(-1, 12), axis=1, kind="stable")
+            expected = np.take_along_axis(raw, order[:, :4], axis=1).mean()
+            assert value == pytest.approx(expected)
+        metrics.append(value)
+        return value
+
+    def record(self, x, y, xv, yv, w, **kwargs):
+        result = fit(self, x, y, xv, yv, w, **kwargs)
+        history = self.model.evals_result_["valid"]
+        rounds = len(next(iter(history.values())))
+        assert rounds == min(cfg["lgb_n_estimators"],
+                             self.model.best_iteration_ + cfg["lgb_early_stopping_rounds"])
+        fits.append((x, y, w, self.model.get_params()))
+        return result
+
+    monkeypatch.setattr(CVMetricEvaluator, "evaluate", check_top_k)
+    monkeypatch.setattr(QlibLGBWrapper, "_fit_with_native", record)
+    scores, info = run_lightgbm_synthesis(*args, dict(cfg, lgb_n_jobs=1))
+    search = info["param_search_info"]
+    assert len(scores) == 240 and np.isfinite(scores).all()
+    assert info["label_isolation_version"] == "strict_label_exit_v2"
+    assert search["metric"] == cfg["lgb_param_search_metric"] == "topk_return"
+    assert search["n_folds"] == cfg["lgb_search_cv_folds"]
+    assert search["n_evaluated"] == cfg["lgb_search_n_candidates"]
+    assert len(fits) == search["n_folds"] * search["n_evaluated"] + 1
+    assert len(metrics) == 2 * (len(fits) - 1)
+    assert info["lgb_params"] == search["top3_results"][0]["params"]
+    for x, y, w, params in fits:
+        for key in ("objective", "metric", "linear_tree"):
+            assert params[key] == cfg[key]
+        for key in ("n_estimators", "reg_alpha", "reg_lambda", "feature_fraction",
+                    "bagging_fraction", "bagging_freq"):
+            assert params[key] == cfg["lgb_" + key]
+        for key, grid in (("learning_rate", "lr"), ("max_depth", "max_depth"),
+                          ("num_leaves", "num_leaves"), ("min_child_samples", "min_child_samples")):
+            assert params[key] in cfg[f"lgb_{grid}_grid"]
+        assert params["eval_at"] == cfg["ndcg_eval_at"]
+        assert params["monotone_constraints"] == [cfg["monotone_constraints"][c] for c in x]
+    x, y, w, _ = fits[-1]
+    assert len(x) == (708 if runtime else 756)
+    assert cfg["lgb_max_overfitting_gap"] == 0.
+    days = x.index.get_level_values(0)
+    raw = args[2].loc[days.unique()].set_axis(x.index)
+    target = raw.clip(*raw.quantile([.2, .8])) if runtime else raw
+    labels = (target.groupby(level=0).rank(pct=True) * 4.99).astype(int)
+    np.testing.assert_array_equal(y, labels)
+    expected = .5 ** ((days.max() - days).days.to_numpy() / cfg["sample_weight_half_life"])
+    if runtime:
+        ic = x.groupby(level=0).apply(lambda group: group.corrwith(raw.loc[group.index]).mean())
+        expected *= 1 + 10 * ic.clip(lower=0).reindex(days).to_numpy()
+    np.testing.assert_allclose(w, expected / expected.mean())
+
+
+def test_public_ranker_fixed_parameters_when_search_disabled():
+    from factor_synthesis.pipeline import run_lightgbm_synthesis
+
+    cfg, args = _public_training_case("lightgbm")
+    cfg.update(lgb_enable_param_search=False, lgb_n_jobs=1)
+    scores, info = run_lightgbm_synthesis(*args, cfg)
+    assert "param_search_info" not in info and np.isfinite(scores).all()
+    assert info["standardize"] == cfg["standardize"]
+    for key in ("learning_rate", "num_leaves", "max_depth", "min_child_samples", "n_jobs"):
+        assert info["lgb_params"][key] == cfg["lgb_" + key]
+    assert info["lgb_params"]["objective"] == "lambdarank"
+
+
+def test_runtime_rebalance_freq_uses_declared_session_opens(tmp_path):
+    from factor_synthesis.orchestration.synthesizer import FactorSynthesizer
+    from utils.config.schemas.synthesis import load_synthesis_config_dict
+    from utils.session_calendar import SessionCalendar
+
+    spec = {"timezone": "UTC", "dates": ["2025-01-06", "2025-01-07", "2025-01-08"],
+            "segments": [{"open": "09:00", "close": "11:00"}]}
+    calendar = SessionCalendar("example", "2025-01-01", "2025-01-31", custom_sessions=spec)
+    bars = pd.DatetimeIndex(calendar.bar_grid("1h").timestamp_utc)
+    panel = pd.DataFrame(index=pd.MultiIndex.from_product([bars, ["A"]], names=["date", "stock_code"]))
+    file = tmp_path / "runtime.json"
+    file.write_text(json.dumps({"performance_evaluation": {"top_k_strategy": {"rebalance_freq": "daily"}}}))
+    synth = object.__new__(FactorSynthesizer)
+    synth.frequency = "1h"
+    synth._get_label_slot = lambda: SimpleNamespace(calendar=calendar)
+    synth.config = load_synthesis_config_dict(file)
+    assert synth._label_rebalance_dates(panel) == list(bars[::2])
+    synth.config["performance_evaluation"]["top_k_strategy"]["rebalance_freq"] = "weekly"
+    assert synth._label_rebalance_dates(panel) == [bars[4]]
+
+
+def test_public_linear_metric_is_honored_or_rejected(tmp_path):
+    from factor_synthesis.pipeline import run_lasso_synthesis
+    from utils.config.schemas.synthesis import load_synthesis_config_dict
+
+    cfg, args = _public_training_case("lasso")
+    cfg.update(param_search_metric="gt_score", n_alphas=3)
+    path = tmp_path / "runtime.json"
+    path.write_text(json.dumps({"synthesis_methods": {"default": cfg}}))
+    try:
+        loaded = load_synthesis_config_dict(path)["synthesis_methods"]["default"]
+        _, info = run_lasso_synthesis(*args, loaded)
+    except ValueError as exc:
+        assert "param_search_metric" in str(exc)
+    else:
+        assert info["cv_metric"] == "gt_score"
+
+
+def test_public_ranker_rejects_unsupported_python_strategy():
+    from factor_synthesis.pipeline import run_lightgbm_synthesis
+
+    cfg, args = _public_training_case("lightgbm")
+    cfg.update(lgb_enable_param_search=False, lgb_search_strategy="random",
+               lgb_n_jobs=1, lgb_min_child_samples=5, lgb_n_estimators=8)
+    with pytest.raises(ValueError, match="lgb_search_strategy"):
+        run_lightgbm_synthesis(*args, cfg)
+
+
+@pytest.mark.parametrize("override", [
+    {"eval_truncate_bottom_pct": 0}, {"eval_truncate_bottom_pct": -.1},
+    {"eval_truncate_bottom_pct": 1}, {"model_type": "ridge"},
+    {"model_type": "quantile_elasticnet"}, {"lasso_use_cv": False},
+    {"support_stability": {"enabled": True}}, {"rerank_top_m": 0},
+])
+def test_linear_gt_score_requires_reranking(tmp_path, override):
+    from factor_synthesis.qlib_adapter.qlib_linear_model import QlibLinearWrapper
+    from utils.config.schemas.synthesis import SynthesisMethodConfig, load_synthesis_config_dict
+
+    cfg = dict(method="lasso", factor_group="f", param_search_metric="gt_score",
+               model_type="elasticnet", eval_truncate_bottom_pct=.2)
+    cfg.update(override)
+    path = tmp_path / "runtime.json"
+    path.write_text(json.dumps({"synthesis_methods": {"m": cfg}}))
+    with pytest.raises(ValueError, match="param_search_metric"):
+        load_synthesis_config_dict(path)
+    with pytest.raises(ValueError, match="param_search_metric"):
+        QlibLinearWrapper(cfg)
+    with pytest.raises(ValueError, match="param_search_metric"):
+        SynthesisMethodConfig.model_validate(cfg, strict=True)
+
+
+@pytest.mark.parametrize("name", ["lasso", "elasticnet"])
+def test_public_linear_gt_score_reranks(name):
+    from factor_synthesis.pipeline import run_lasso_synthesis
+    from utils.config.schemas.synthesis import SynthesisMethodConfig
+
+    cfg, args = _public_training_case(name)
+    cfg.update(param_search_metric="gt_score", eval_truncate_bottom_pct=.2,
+               n_alphas=2, rerank_top_m=2, lasso_cv_folds=2)
+    SynthesisMethodConfig.model_validate(cfg, strict=True)
+    scores, info = run_lasso_synthesis(*args, cfg)
+    assert len(scores) == 240 and np.isfinite(scores).all()
+    assert info["cv_metric"] == info["rerank_metric"] == "gt_score"
+    assert info["cv_score"] == info["rerank_score"] and np.isfinite(info["cv_score"])
+    assert info["cv_evaluated_candidate_count"] == 2
+
+
+def test_ranker_search_options_when_disabled():
+    from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
+
+    cfg = dict(lgb_enable_param_search=False, lgb_search_cv_folds=1)
+    with pytest.raises(ValueError, match="lgb_search_strategy"):
+        QlibLGBWrapper(dict(cfg, lgb_search_strategy="random"))
+    assert not QlibLGBWrapper(dict(cfg, lgb_search_strategy="adaptive_grid")).enable_param_search
+
+
+def test_public_ranker_gt_score_without_truncation():
+    from factor_synthesis.pipeline import run_lightgbm_synthesis
+    from utils.config.schemas.synthesis import SynthesisMethodConfig
+
+    cfg, args = _public_training_case("lightgbm")
+    cfg.update(lgb_param_search_metric="gt_score", lgb_search_n_candidates=1,
+               lgb_search_cv_folds=2, lgb_n_estimators=8, lgb_min_child_samples_grid=[5])
+    SynthesisMethodConfig.model_validate(cfg, strict=True)
+    scores, info = run_lightgbm_synthesis(*args, dict(cfg, lgb_n_jobs=1))
+    assert len(scores) == 240 and np.isfinite(scores).all()
+    assert info["param_search_info"]["metric"] == "gt_score"
+    assert np.isfinite(info["param_search_info"]["best_val_score"])

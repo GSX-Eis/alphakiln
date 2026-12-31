@@ -500,14 +500,12 @@ class CVMetricEvaluator:
         Returns:
             float: R-squared score
         """
-        y_true = df["y_true"].values
-        y_pred = df["y_pred"].values
-        
-        ss_res = np.sum((y_true - y_pred) ** 2)
-        ss_tot = np.sum((y_true - np.mean(y_true)) ** 2)
-        
-        if ss_tot < 1e-8:
+        y_true = df["y_true"].to_numpy(dtype=float)
+        if np.all(y_true == y_true[0]):
             return 0.0
-        
-        r2 = 1 - (ss_res / ss_tot)
-        return float(r2)
+
+        # Scale before squaring so very small, varying targets retain their variance.
+        scale = np.max(np.abs(y_true))
+        truth = y_true / scale
+        residual = truth - df["y_pred"].to_numpy(dtype=float) / scale
+        return float(1 - np.sum(residual ** 2) / np.sum((truth - truth.mean()) ** 2))

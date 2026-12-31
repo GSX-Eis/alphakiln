@@ -484,6 +484,8 @@ def extract_results(
             results["overlay"] = runner._overlay_summary(runner.overlay)
         return results
 
+    except FileExistsError:
+        raise
     except Exception as e:
         runner.logger.error(f"[VectorBT] Failed to extract results: {e}")
         return {
@@ -668,6 +670,18 @@ def write_portfolio_audit_artifacts(
         return None
 
 
+def check_experiment_output(path: Path) -> None:
+    """Protect historical metadata and its companion files before writing either."""
+    try:
+        metadata = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return
+    except ValueError:
+        metadata = None
+    if not isinstance(metadata, dict) or metadata.get("experiment_semantics_version") != 2:
+        raise FileExistsError(f"Cannot overwrite incompatible experiment metadata: {path}")
+
+
 def write_return_series_artifact_body(
     runner: Any, portfolio: Any
 ) -> Optional[Dict[str, Any]]:
@@ -700,6 +714,7 @@ def write_return_series_artifact_body(
         metadata_path = (
             runner.return_series_output_dir / f"{safe_trial_id}.metadata.json"
         )
+        check_experiment_output(metadata_path)
 
         resolved_frequency = resolve_return_series_frequency(
             runner.frequency, slot=runner.slot, index=series.index
@@ -725,6 +740,7 @@ def write_return_series_artifact_body(
 
         metadata: Dict[str, Any] = {
             "schema_version": "1.0",
+            "experiment_semantics_version": 2,
             "run_id": runner.return_series_metadata.get("run_id", ""),
             "trial_id": safe_trial_id,
             "selected_config_path": runner.return_series_metadata.get(
@@ -771,6 +787,8 @@ def write_return_series_artifact_body(
             "frequency": resolved_frequency,
             "return_column": "net_return",
         }
+    except FileExistsError:
+        raise
     except Exception as exc:
         runner.logger.warning(
             f"[VectorBT] return series artifact export failed: {exc}"

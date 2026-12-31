@@ -115,3 +115,50 @@ def test_threaded_dispatch_failure_restores_limits(monkeypatch):
                                         [(np.array([0, 1]), np.array([2, 3]))],
                                         [(.001, .3), (.001, .7)], None)
         assert blas_state() == before
+
+
+@pytest.mark.parametrize("options,expected", [
+    ({"cv_n_jobs": 2}, 2), ({"lasso_n_jobs": 2}, 2),
+    ({"cv_n_jobs": 1, "lasso_n_jobs": 2}, 2),
+    ({"cv_n_jobs": 2, "lasso_n_jobs": 1}, 1),
+])
+def test_linear_cv_jobs_reach_both_engines(tmp_path, monkeypatch, options, expected):
+    import json
+    from utils.config.schemas.synthesis import load_synthesis_config_dict
+
+    file = tmp_path / "legacy.json"
+    file.write_text(json.dumps({"synthesis_methods": {"m": {"method": "lasso", **options}}}))
+    cfg = load_synthesis_config_dict(file)["synthesis_methods"]["m"]
+    assert cfg["lasso_n_jobs"] == expected
+    days = pd.bdate_range("2025-01-01", periods=21)
+    index = pd.MultiIndex.from_product([days[:-1], range(12)])
+    X = np.random.default_rng(9).normal(size=(len(index), 2))
+    y = X[:, 0] - .5 * X[:, 1]
+    cfg.update(lasso_cv_folds=2, _label_exit_dates=dict(zip(days, days[1:])),
+               lasso_alpha_range=[.01], l1_ratio_range=[.5], cv_backend="threading")
+    workers = []
+    parallel = linear.Parallel
+
+    def record(**kwargs):
+        workers.append(kwargs["n_jobs"])
+        return parallel(**kwargs)
+
+    monkeypatch.setattr(linear, "Parallel", record)
+    for kind, estimator in [("lasso", LassoCV), ("elasticnet", ElasticNetCV)]:
+        wrapper = linear.QlibLinearWrapper(dict(cfg, model_type=kind))
+        wrapper._fit_with_sklearn_cv(X, y, index)
+        assert isinstance(wrapper.model, estimator)
+        assert wrapper.model.n_jobs == expected
+        wrapper = linear.QlibLinearWrapper(dict(cfg, model_type=kind, param_search_metric="ic"))
+        info = wrapper._fit_with_custom_cv(X, y, index)
+        assert info["cv_metric"] == "ic" and info["cv_score"] > .95
+    assert workers == ([] if expected == 1 else [expected, expected])
+
+
+@pytest.mark.parametrize("key,value", [
+    ("lasso_backend", "unused"), ("lasso_n_jobs", 0), ("lasso_n_jobs", True),
+    ("cv_n_jobs", 1.2), ("param_search_metric", "invalid"),
+])
+def test_linear_wrapper_rejects_unsupported_options(key, value):
+    with pytest.raises(ValueError, match=key):
+        linear.QlibLinearWrapper({key: value})

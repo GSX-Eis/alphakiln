@@ -23,6 +23,8 @@ from sklearn.linear_model import (
 # StandardScaler removed - data is already rank_zscore normalized
 # TimeSeriesSplit replaced by PanelPurgedKFold for panel-aware purged CV
 
+from utils.config.schemas.synthesis import validate_synthesis_options
+
 from .quantile_elasticnet import QuantileElasticNet, QuantileElasticNetCV
 
 from .data_converter import FactorPilotDataset
@@ -159,6 +161,8 @@ class QlibLinearWrapper:
                 - top_k_size: int, number of top stocks for Top-K metrics
                 - positive: bool
         """
+        validate_synthesis_options(config)
+        self.n_jobs = config.get("lasso_n_jobs", config.get("cv_n_jobs", 1))
         self.config = config
         self.logger = logger or logging.getLogger(__name__)
         self.model = None
@@ -899,7 +903,7 @@ class QlibLinearWrapper:
                 max_iter=max_iter,
                 tol=tol,
                 positive=positive,
-                n_jobs=-1,
+                n_jobs=self.n_jobs,
                 random_state=random_state,  # 固定随机种子
             )
         elif self.model_type == 'elasticnet':
@@ -910,7 +914,7 @@ class QlibLinearWrapper:
                 max_iter=max_iter,
                 tol=tol,
                 positive=positive,
-                n_jobs=-1,
+                n_jobs=self.n_jobs,
                 random_state=random_state,  # 固定随机种子
             )
         elif self.model_type == 'quantile_elasticnet':
@@ -1077,7 +1081,7 @@ class QlibLinearWrapper:
            regardless of the initial point (up to ``tol``); warm-starting merely
            amortises the iteration count. ``sample_weight`` semantics are fully
            preserved because we still call ``estimator.fit(X, y, sample_weight)``.
-        2. **Parallelism** (``cv_n_jobs``): each (l1_ratio, fold) pair is an
+        2. **Parallelism** (``lasso_n_jobs``): each (l1_ratio, fold) pair is an
            independent unit dispatched via joblib. Units hold their own estimator
            and read-only views of X / y, so there is no shared mutable state.
 
@@ -1105,7 +1109,7 @@ class QlibLinearWrapper:
         tol = cfg.get('lasso_tol', 1e-4)
         warm_start_enabled = bool(cfg.get('cv_warm_start', True)) and \
             self.model_type in ('lasso', 'elasticnet')
-        n_jobs = int(cfg.get('cv_n_jobs', 4))
+        n_jobs = self.n_jobs
         backend = cfg.get('cv_backend', 'loky')
         gamma_grid = sorted({
             float(value) for value in (cfg.get("residual_gamma_grid") or [])
