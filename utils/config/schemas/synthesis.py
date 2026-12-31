@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import math
-from numbers import Integral
+from numbers import Integral, Real
 from pathlib import Path
 from typing import Any, Literal
 
@@ -184,6 +184,20 @@ def validate_synthesis_options(config: dict[str, Any]) -> None:
     ):
         if key in config and config[key] not in choices:
             raise ValueError(f"Unsupported value for {key}")
+    if config.get("param_search_metric") == "gt_score":
+        truncate = config.get("eval_truncate_bottom_pct", 0)
+        top_m = config.get("rerank_top_m", 10)
+        if (
+            str(config.get("model_type", "lasso")).lower() not in ("lasso", "elasticnet")
+            or not config.get("lasso_use_cv", True)
+            or config.get("support_stability", {}).get("enabled")
+            or not isinstance(truncate, Real) or not 0 < truncate < 1
+            or isinstance(top_m, bool) or not isinstance(top_m, Integral) or top_m < 1
+        ):
+            raise ValueError(
+                "param_search_metric=gt_score requires lasso or elasticnet CV without "
+                "support_stability, 0 < eval_truncate_bottom_pct < 1 and positive rerank_top_m"
+            )
     key = "lasso_n_jobs" if "lasso_n_jobs" in config else "cv_n_jobs"
     jobs = config.get(key, 1)
     if isinstance(jobs, bool) or not isinstance(jobs, Integral) or jobs == 0:

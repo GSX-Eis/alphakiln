@@ -1219,3 +1219,92 @@ def test_runtime_rebalance_freq_uses_declared_session_opens(tmp_path):
     assert synth._label_rebalance_dates(panel) == list(bars[::2])
     synth.config["performance_evaluation"]["top_k_strategy"]["rebalance_freq"] = "weekly"
     assert synth._label_rebalance_dates(panel) == [bars[4]]
+
+
+def test_public_linear_metric_is_honored_or_rejected(tmp_path):
+    from factor_synthesis.pipeline import run_lasso_synthesis
+    from utils.config.schemas.synthesis import load_synthesis_config_dict
+
+    cfg, args = _public_training_case("lasso")
+    cfg.update(param_search_metric="gt_score", n_alphas=3)
+    path = tmp_path / "runtime.json"
+    path.write_text(json.dumps({"synthesis_methods": {"default": cfg}}))
+    try:
+        loaded = load_synthesis_config_dict(path)["synthesis_methods"]["default"]
+        _, info = run_lasso_synthesis(*args, loaded)
+    except ValueError as exc:
+        assert "param_search_metric" in str(exc)
+    else:
+        assert info["cv_metric"] == "gt_score"
+
+
+def test_public_ranker_rejects_unsupported_python_strategy():
+    from factor_synthesis.pipeline import run_lightgbm_synthesis
+
+    cfg, args = _public_training_case("lightgbm")
+    cfg.update(lgb_enable_param_search=False, lgb_search_strategy="random",
+               lgb_n_jobs=1, lgb_min_child_samples=5, lgb_n_estimators=8)
+    with pytest.raises(ValueError, match="lgb_search_strategy"):
+        run_lightgbm_synthesis(*args, cfg)
+
+
+@pytest.mark.parametrize("override", [
+    {"eval_truncate_bottom_pct": 0}, {"eval_truncate_bottom_pct": -.1},
+    {"eval_truncate_bottom_pct": 1}, {"model_type": "ridge"},
+    {"model_type": "quantile_elasticnet"}, {"lasso_use_cv": False},
+    {"support_stability": {"enabled": True}}, {"rerank_top_m": 0},
+])
+def test_linear_gt_score_requires_reranking(tmp_path, override):
+    from factor_synthesis.qlib_adapter.qlib_linear_model import QlibLinearWrapper
+    from utils.config.schemas.synthesis import SynthesisMethodConfig, load_synthesis_config_dict
+
+    cfg = dict(method="lasso", factor_group="f", param_search_metric="gt_score",
+               model_type="elasticnet", eval_truncate_bottom_pct=.2)
+    cfg.update(override)
+    path = tmp_path / "runtime.json"
+    path.write_text(json.dumps({"synthesis_methods": {"m": cfg}}))
+    with pytest.raises(ValueError, match="param_search_metric"):
+        load_synthesis_config_dict(path)
+    with pytest.raises(ValueError, match="param_search_metric"):
+        QlibLinearWrapper(cfg)
+    with pytest.raises(ValueError, match="param_search_metric"):
+        SynthesisMethodConfig.model_validate(cfg, strict=True)
+
+
+@pytest.mark.parametrize("name", ["lasso", "elasticnet"])
+def test_public_linear_gt_score_reranks(name):
+    from factor_synthesis.pipeline import run_lasso_synthesis
+    from utils.config.schemas.synthesis import SynthesisMethodConfig
+
+    cfg, args = _public_training_case(name)
+    cfg.update(param_search_metric="gt_score", eval_truncate_bottom_pct=.2,
+               n_alphas=2, rerank_top_m=2, lasso_cv_folds=2)
+    SynthesisMethodConfig.model_validate(cfg, strict=True)
+    scores, info = run_lasso_synthesis(*args, cfg)
+    assert len(scores) == 240 and np.isfinite(scores).all()
+    assert info["cv_metric"] == info["rerank_metric"] == "gt_score"
+    assert info["cv_score"] == info["rerank_score"] and np.isfinite(info["cv_score"])
+    assert info["cv_evaluated_candidate_count"] == 2
+
+
+def test_ranker_search_options_when_disabled():
+    from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
+
+    cfg = dict(lgb_enable_param_search=False, lgb_search_cv_folds=1)
+    with pytest.raises(ValueError, match="lgb_search_strategy"):
+        QlibLGBWrapper(dict(cfg, lgb_search_strategy="random"))
+    assert not QlibLGBWrapper(dict(cfg, lgb_search_strategy="adaptive_grid")).enable_param_search
+
+
+def test_public_ranker_gt_score_without_truncation():
+    from factor_synthesis.pipeline import run_lightgbm_synthesis
+    from utils.config.schemas.synthesis import SynthesisMethodConfig
+
+    cfg, args = _public_training_case("lightgbm")
+    cfg.update(lgb_param_search_metric="gt_score", lgb_search_n_candidates=1,
+               lgb_search_cv_folds=2, lgb_n_estimators=8, lgb_min_child_samples_grid=[5])
+    SynthesisMethodConfig.model_validate(cfg, strict=True)
+    scores, info = run_lightgbm_synthesis(*args, dict(cfg, lgb_n_jobs=1))
+    assert len(scores) == 240 and np.isfinite(scores).all()
+    assert info["param_search_info"]["metric"] == "gt_score"
+    assert np.isfinite(info["param_search_info"]["best_val_score"])

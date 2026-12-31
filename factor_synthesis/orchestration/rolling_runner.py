@@ -29,6 +29,7 @@ from factor_synthesis.core.factor_data_loader import (
 from factor_synthesis.factor_reader import DEFAULT_SLOT_ID
 from factor_synthesis.pipeline.preprocessing import format_panel_time
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import check_experiment_output
 from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
 from utils.config.schemas.synthesis import validate_synthesis_options
 from utils.market_db.guards import require_single_market_db
@@ -284,12 +285,14 @@ def _build_algorithm_model_evidence(
 def _write_algorithm_model_evidence(
     output_dir: Optional[Path], evidence: Dict[str, Any], *, syntheses=None
 ) -> Optional[Path]:
+    if output_dir is not None:
+        path = output_dir / "algorithm_model_evidence.json"
+        check_experiment_output(path)
     syntheses = syntheses if syntheses is not None else {}
     syntheses[str(evidence["synthesis_name"])] = evidence
     if output_dir is None:
         return None
     output_dir.mkdir(parents=True, exist_ok=True)
-    path = output_dir / "algorithm_model_evidence.json"
     path.write_text(
         json.dumps(
             {"version": "1.0", "experiment_semantics_version": 2, "syntheses": syntheses},
@@ -1455,14 +1458,13 @@ def _persist_lasso_outputs(
             "weights_output_dir", "./results"
         )
         os.makedirs(output_dir, exist_ok=True)
+        selection_path = Path(output_dir) / f"lasso_model_selection_{plan.synthesis_name}.json"
+        check_experiment_output(selection_path)
         output_path = os.path.join(output_dir, f"lasso_weights_{plan.synthesis_name}.csv")
         coef_df.to_csv(output_path, encoding="utf-8-sig")
         synth.logger.info(f"已保存LASSO权重CSV: {output_path} (形状={coef_df.shape})")
 
         records = state.lasso_selection_records
-        selection_path = os.path.join(
-            output_dir, f"lasso_model_selection_{plan.synthesis_name}.json"
-        )
         selection_data = {
             "version": "1.0",
             "experiment_semantics_version": 2,
@@ -1548,8 +1550,16 @@ def _persist_lasso_outputs(
                 synth.logger.warning("Lasso Bundle 没有可用的模型信息，跳过打包")
         except Exception as exc:
             synth.logger.error(f"生成 Lasso 模型打包文件失败: {exc}")
+    except FileExistsError:
+        raise
     except Exception as exc:
         synth.logger.error(f"保存LASSO权重CSV失败: {exc}")
+
+
+def _checked_lightgbm_index_path(plan: RollingExecutionPlan) -> Path:
+    path = Path(plan.model_output_dir) / f"model_index_{plan.synthesis_name}.json"
+    check_experiment_output(path)
+    return path
 
 
 def _preemit_lightgbm_bundle(
@@ -1558,6 +1568,7 @@ def _preemit_lightgbm_bundle(
     if not (state.model_infos and plan.model_output_dir):
         return
     try:
+        _checked_lightgbm_index_path(plan)
         os.makedirs(plan.model_output_dir, exist_ok=True)
         bundle_path = os.path.join(
             plan.model_output_dir, f"lgb_model_bundle_{plan.synthesis_name}.json"
@@ -1586,6 +1597,8 @@ def _preemit_lightgbm_bundle(
             synth.logger.warning(
                 "LightGBM 没有可用于预生成 bundle 的模型信息，VectorBT 回测将被跳过"
             )
+    except FileExistsError:
+        raise
     except Exception as exc:
         synth.logger.error(f"回测前生成 LightGBM 模型打包文件失败: {exc}")
 
@@ -1804,7 +1817,7 @@ def _persist_lightgbm_index_and_bundle(
         else:
             synth.logger.warning("No feature importance data found.")
 
-        index_path = os.path.join(plan.model_output_dir, f"model_index_{plan.synthesis_name}.json")
+        index_path = _checked_lightgbm_index_path(plan)
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         experiment = synth.config.get("output_settings", {}).get(
             "composite_factor_prefix", "LightGBM"
@@ -1860,6 +1873,8 @@ def _persist_lightgbm_index_and_bundle(
             and synth._last_bundle_synthesis.get("synthesis_name") == plan.synthesis_name
         ):
             synth._last_bundle_synthesis["model_artifact_files"] = list(updated_files)
+    except FileExistsError:
+        raise
     except Exception as exc:
         synth.logger.error(f"保存 LightGBM 模型索引失败: {exc}")
 
@@ -1983,5 +1998,10 @@ def run_rolling_window_synthesis(
     plan = prepare_rolling_execution(synth, synthesis_name, synthesis_config)
     if plan is None:
         return
+    # Window fitting can write model files before the final evidence and index.
+    if plan.diagnostics_output_dir is not None:
+        check_experiment_output(plan.diagnostics_output_dir / "algorithm_model_evidence.json")
+    if plan.method == "lightgbm" and plan.model_output_dir:
+        _checked_lightgbm_index_path(plan)
     state = dispatch_rolling_windows(synth, plan)
     aggregate_rolling_results(synth, plan, state)
