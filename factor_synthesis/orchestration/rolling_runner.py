@@ -207,6 +207,11 @@ def _build_algorithm_model_evidence(
                 "n_selected": info.get("n_selected"),
                 "n_features": info.get("n_features"),
             }
+        pinball = {}
+        if method == "lasso":
+            for key in ("train_pinball", "validation_pinball"):
+                if (score := _finite_float(info.get(key))) is not None:
+                    pinball[key] = score
         windows.append(
             {
                 "window": index,
@@ -224,6 +229,7 @@ def _build_algorithm_model_evidence(
                 "fit": {
                     "train_r2": _finite_float(info.get("train_r2", info.get("r2_score"))),
                     "validation_r2": _finite_float(info.get("validation_r2")),
+                    **pinball,
                     "best_iteration": info.get("best_iteration"),
                     "objective": info.get("objective"),
                 },

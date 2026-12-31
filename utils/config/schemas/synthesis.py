@@ -222,8 +222,11 @@ def validate_synthesis_options(config: dict[str, Any]) -> None:
             raise ValueError("param_search_metric requires 0 <= eval_truncate_bottom_pct < 1")
         if metric == "pinball_score" and model != "quantile_elasticnet":
             raise ValueError("param_search_metric=pinball_score requires quantile_elasticnet")
-        if not config.get("lasso_use_cv", True) and (metric != default or truncate):
-            raise ValueError("lasso_use_cv=False requires the default param_search_metric without truncation")
+        if config.get("quantile_tau", 0.8) is None:
+            raise ValueError("quantile_tau cannot be null")
+        native_metric = metric == default or (model == "ridge" and metric == "r2")
+        if not config.get("lasso_use_cv", True) and (not native_metric or truncate):
+            raise ValueError("lasso_use_cv=False requires a native param_search_metric without truncation")
         if config.get("support_stability", {}).get("enabled") and (
             truncate or "param_search_metric" in config or "rerank_top_m" in config
         ):
@@ -247,7 +250,7 @@ class SynthesisMethodConfig(_StrictSynthesisModel):
     factor_group: str
     model_type: LinearModelType | None = None
     lasso_use_cv: bool = True
-    quantile_tau: float | None = Field(default=None, gt=0, lt=1)
+    quantile_tau: float = Field(default=0.8, gt=0, lt=1)
     lasso_n_jobs: int = 1
     random_state: int | None = None
     lasso_cv_folds: int | None = Field(default=None, gt=1)

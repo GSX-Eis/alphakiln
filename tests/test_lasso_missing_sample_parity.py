@@ -1178,8 +1178,6 @@ def test_quantile_objective_and_diagnostics(metric, foldwise):
 @pytest.mark.parametrize("model", ["lasso", "elasticnet", "quantile_elasticnet"])
 def test_linear_objective_reentry_and_bundle_prefix(tmp_path, model):
     days, panel, labels, cfg = _objective_panel(model, "r2", True)
-    # Replay requires a nonempty support. The reversal grid can select an intercept-only fit.
-    cfg["lasso_alpha_range"] = [.001, .01]
     oos = pd.bdate_range(days[-1], periods=4)
     last = panel.loc[[days[-1]]]
     panel = pd.concat([panel, last.rename(index={days[-1]: oos[1]}),
@@ -1194,7 +1192,10 @@ def test_linear_objective_reentry_and_bundle_prefix(tmp_path, model):
         assert later[key] == info[key]
     assert prefix.groupby(level=0).size().tolist() == [6, 5, 6]
     assert [(day, "E") in prefix.index for day in oos[:3]] == [True, False, True]
-    assert prefix.loc[oos[2], "E"] != prefix.loc[oos[0], "E"]
+    if info["n_selected"]:
+        assert prefix.loc[oos[2], "E"] != prefix.loc[oos[0], "E"]
+    else:
+        np.testing.assert_allclose(prefix, info["intercept"], atol=1e-12)
     for day, scores in prefix.groupby(level=0):
         replay = _bundle_replay(tmp_path, panel.xs(day), list(panel.xs(day).index), day, info, cfg)
         pd.testing.assert_series_equal(scores.xs(day).rename(replay.name), replay, atol=1e-12)
@@ -1215,3 +1216,76 @@ def test_truncated_r2_shortlists_by_mse(foldwise, limit):
     assert info["alpha"] == pytest.approx(.001 if limit == 1 else 2.7)
     if limit > 1:
         assert info["cv_score"] == pytest.approx(.462806, abs=1e-6)
+
+
+def test_quantile_r2_intercept_only_winner_replays(tmp_path):
+    days, panel, labels, cfg = _objective_panel("quantile_elasticnet", "r2", True)
+    cfg["quantile_tau"] = .8
+    local, info = _run_objective(days, panel, labels, cfg)
+    assert (info["alpha"], info["l1_ratio"]) == pytest.approx((2.7, .75))
+    assert info["n_selected"] == 0
+    day = days[-1]
+    replay = _bundle_replay(tmp_path, panel.xs(day), list("ABCDEF"), day, info, cfg)
+    pd.testing.assert_series_equal(local.xs(day).rename(replay.name), replay, atol=1e-12)
+
+    from factor_synthesis.orchestration import rolling_runner as runner
+
+    synth = _synthesizer()
+    synth.config["output_settings"] = {"weights_output_dir": str(tmp_path)}
+    plan = SimpleNamespace(synthesis_name="q", factor_group="f", method="lasso",
+                           synthesis_config=cfg, training_factor_names=list(panel))
+    window = SimpleNamespace(train_start_str=info["train_start"], train_end_str=info["train_end"],
+                             predict_start=day, predict_end=day)
+    state = runner.RollingFitState(lasso_weight_rows=[])
+    runner._record_supervised_window_outcome(synth, plan, window, state, local, info)
+    runner._persist_lasso_outputs(synth, plan, state)
+    index = json.loads((tmp_path / "lasso_model_bundle_q.json").read_bytes())["index"]
+    assert index["expected_model_count"] == len(index["models"]) == 1
+    model = index["models"][0]
+    assert model["weights"] == {"early": 0.0} and model["blend_only"] is False
+    assert model["intercept"] == pytest.approx(info["intercept"])
+    scores, _ = linear_signal(panel.xs(day), model)
+    assert len(scores) == 6
+    pd.testing.assert_series_equal(local.xs(day).rename(scores.name), scores, atol=1e-12)
+
+
+@pytest.mark.parametrize("foldwise", [False, True])
+def test_ridge_keeps_native_r2_without_custom_cv(foldwise):
+    days, panel, labels, cfg = _objective_panel("ridge", "r2", foldwise)
+    cfg.update(lasso_use_cv=False, lasso_alpha_range=[1., 1000.])
+    _, info = _run_objective(days, panel, labels, cfg)
+    assert info["cv_metric"] == "r2"
+    assert info["alpha"] == pytest.approx(1000.)
+    assert info["cv_score"] == pytest.approx(.49980456213317026)
+
+
+def test_quantile_pinball_is_saved_as_fit_evidence(tmp_path):
+    from factor_synthesis.orchestration.rolling_runner import (
+        _build_algorithm_model_evidence, _write_algorithm_model_evidence,
+    )
+
+    days, panel, labels, cfg = _objective_panel("quantile_elasticnet", "pinball_score", True)
+    _, info = _run_objective(days, panel, labels, cfg)
+    evidence = _build_algorithm_model_evidence(
+        method="lasso", synthesis_name="q", model_infos=[info],
+        diagnostics={}, synthesis_config=cfg,
+    )
+    path = _write_algorithm_model_evidence(tmp_path, evidence)
+    fit = json.loads(path.read_bytes())["syntheses"]["q"]["windows"][0]["fit"]
+    for key in ("train_r2", "validation_r2", "train_pinball", "validation_pinball"):
+        assert np.isfinite(info[key])
+        assert fit[key] == pytest.approx(info[key])
+
+
+def test_quantile_config_rejects_explicit_null_tau():
+    from utils.config.schemas.synthesis import SynthesisMethodConfig
+
+    cfg = dict(method="lasso", factor_group="all", model_type="quantile_elasticnet",
+               param_search_metric="r2", quantile_tau=None)
+    with pytest.raises(ValueError, match="quantile_tau"):
+        SynthesisMethodConfig.model_validate(cfg, strict=True)
+    with pytest.raises(ValueError, match="quantile_tau"):
+        QlibLinearWrapper(cfg)
+    del cfg["quantile_tau"]
+    assert SynthesisMethodConfig.model_validate(cfg, strict=True).quantile_tau == .8
+    assert QlibLinearWrapper(cfg).quantile_tau == .8
