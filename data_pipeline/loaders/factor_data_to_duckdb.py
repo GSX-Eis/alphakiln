@@ -67,6 +67,7 @@ DEFAULT_PARQUET_DIR = './data/duckdb/parquet'
 DEFAULT_CSV_DIR = str(resolve_source_path('stock_data'))
 BULK_BATCH_SIZE = 32
 REQUIRED_FACTOR_COLUMNS = {"date"}
+RESERVED_FACTOR_COLUMNS = {"code", "stock_code", "filename", "rn"}
 DATE_FORMATS = (
     ('\\d{4}-\\d{2}-\\d{2}', '%Y-%m-%d'),
     ('\\d{4}/\\d{2}/\\d{2}', '%Y/%m/%d'),
@@ -88,6 +89,26 @@ def _sql_path_list(paths: List[str]) -> str:
 
 def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+
+
+def _factor_projection(name: str, dtype: str) -> str:
+    """Normalize missing values before comparing source payloads."""
+    col = _quote_ident(name)
+    message = _sql_string(f"infinite factor value in {name}")
+    if dtype == "DATE" or dtype.startswith("TIMESTAMP"):
+        # DuckDB can infer an all-infinity CSV column as a date.
+        return f"CASE WHEN isinf({col}) THEN error({message}) ELSE {col} END AS {col}"
+    if dtype not in {"DOUBLE", "FLOAT", "VARCHAR"}:
+        return col
+
+    number = f"TRY_CAST({col} AS DOUBLE)" if dtype == "VARCHAR" else col
+    missing = f"isnan({number})"
+    if dtype == "VARCHAR":
+        missing += f" OR upper(trim({col})) IN ('', 'NULL')"
+    return (
+        f"CASE WHEN isinf({number}) THEN error({message}) "
+        f"WHEN {missing} THEN NULL ELSE {col} END AS {col}"
+    )
 
 
 class DuckDBFactorImporter:
@@ -168,26 +189,26 @@ class DuckDBFactorImporter:
             
         # Sample up to 10 files
         sample_files = csv_files[:10]
-        all_columns = set()
+        all_columns = {}
         numeric_columns = set()
         
         for filepath in sample_files:
             try:
                 df = pd.read_csv(filepath, nrows=100)
-                all_columns.update(df.columns)
                 
                 for col in df.columns:
+                    all_columns.setdefault(col.lower(), col)
                     if df[col].dtype in [np.float64, np.int64, np.float32, np.int32]:
-                        numeric_columns.add(col)
+                        numeric_columns.add(col.lower())
             except Exception:
                 continue
                 
         # Build schema
         schema = {}
-        for col in all_columns:
-            if col in ['stock_code', 'code', 'date']:
-                schema[col] = 'VARCHAR'
-            elif col in numeric_columns:
+        for key, col in all_columns.items():
+            if key == "date":
+                continue
+            if key in numeric_columns:
                 schema[col] = 'DOUBLE'
             else:
                 schema[col] = 'VARCHAR'
@@ -221,28 +242,36 @@ class DuckDBFactorImporter:
             
         print("factor_data table initialized")
 
-    def _validate_csv_headers(self, csv_files: List[str]) -> None:
-        """Require every source to expose its own date field before unioning."""
+    def _validate_csv_headers(self, csv_files: List[str]) -> Dict[str, set[str]]:
+        """Keep each file's declared columns before union_by_name fills gaps."""
+        headers = {}
         invalid = []
         for filepath in csv_files:
             try:
                 with open(filepath, newline="", encoding="utf-8-sig") as handle:
                     header = next(csv.reader(handle), [])
-                    columns = {column.strip() for column in header}
+                    columns = [column.strip().lower() for column in header]
             except (OSError, UnicodeDecodeError, csv.Error) as exc:
                 invalid.append(f"{os.path.basename(filepath)} unreadable ({exc})")
                 continue
             # Reject ambiguous identities before pandas and DuckDB rename them differently.
-            duplicates = sorted(name for name, count in Counter(header).items() if name and count > 1)
+            duplicates = sorted(name for name, count in Counter(columns).items() if name and count > 1)
             if duplicates:
                 invalid.append(f"{os.path.basename(filepath)} duplicate column(s): {', '.join(duplicates)}")
-            missing = sorted(REQUIRED_FACTOR_COLUMNS - columns)
+            if not columns or "" in columns:
+                invalid.append(f"{os.path.basename(filepath)} empty column name")
+            reserved = sorted(RESERVED_FACTOR_COLUMNS.intersection(columns))
+            if reserved:
+                invalid.append(f"{os.path.basename(filepath)} reserved column(s): {', '.join(reserved)}")
+            headers[filepath] = {name.lower() for name in header}
+            missing = sorted(REQUIRED_FACTOR_COLUMNS - headers[filepath])
             if missing:
                 invalid.append(
                     f"{os.path.basename(filepath)} missing {', '.join(missing)}"
                 )
         if invalid:
             raise ValueError("Invalid factor CSV header(s): " + "; ".join(invalid))
+        return headers
         
     @atomic_import
     def import_csv_files(self, csv_dir: str) -> Tuple[int, int, int]:
@@ -269,14 +298,14 @@ class DuckDBFactorImporter:
         )
         if not csv_files:
             raise ValueError(f"No factor CSV files found in {csv_dir}")
-        self._validate_csv_headers(csv_files)
+        headers = self._validate_csv_headers(csv_files)
         # Validate raw text without changing DuckDB's existing inferred/stored values.
         valid_dates = set()
         for filepath in csv_files:
             with open(filepath, newline="", encoding="utf-8-sig") as handle:
                 reader = csv.reader(handle)
                 header = next(reader)
-                date_column = next(i for i, name in enumerate(header) if name.strip() == "date")
+                date_column = next(i for i, name in enumerate(header) if name.lower() == "date")
                 for row_number, row in enumerate(reader, start=2):
                     value = row[date_column].strip() if len(row) > date_column else ""
                     if not value or value in valid_dates:
@@ -323,6 +352,7 @@ class DuckDBFactorImporter:
                     SELECT *
                     FROM read_csv({paths_sql},
                         header=true,
+                        delim=',',
                         auto_detect=true,
                         union_by_name=true,
                         filename=true,
@@ -330,22 +360,15 @@ class DuckDBFactorImporter:
                     )
                 """)
 
-                raw_cols_result = self.conn.execute("""
-                    SELECT column_name, data_type
-                    FROM information_schema.columns
-                    WHERE table_name = '_factor_raw'
-                    ORDER BY ordinal_position
-                """).fetchall()
-                raw_types = {name: dtype for name, dtype in raw_cols_result}
-                raw_cols = [name for name, _ in raw_cols_result]
-                factor_cols = [
-                    col for col in raw_cols
-                    if col not in {"date", "code", "stock_code", "filename"}
-                    and col
-                    and not col.startswith("column")
-                ]
+                raw_types = {
+                    row[0]: row[1] for row in self.conn.execute("DESCRIBE _factor_raw").fetchall()
+                }
+                declared = set().union(*(headers[path] for path in batch))
+                if {col.lower() for col in raw_types} != declared | {"filename"}:
+                    raise ValueError("DuckDB projection does not match factor CSV headers")
+                factor_cols = [col for col in raw_types if col.lower() not in {"date", "filename"}]
                 select_cols = ",\n                        ".join(
-                    [_quote_ident(col) for col in factor_cols]
+                    _factor_projection(col, raw_types[col]) for col in factor_cols
                 )
                 trailing_cols = ",\n                        " + select_cols if select_cols else ""
                 dropped = self.conn.execute("""
@@ -406,17 +429,21 @@ class DuckDBFactorImporter:
                         + ", ".join(missing_records)
                     )
 
-                # Get existing columns in factor_data
-                existing_cols = self.conn.execute("""
-                    SELECT column_name 
-                    FROM information_schema.columns 
-                    WHERE table_name = 'factor_data'
+                duplicates = self.conn.execute("""
+                    SELECT stock_code, date, count(*)
+                    FROM factor_data SEMI JOIN _factor_stage USING (stock_code, date)
+                    GROUP BY stock_code, date HAVING count(*) > 1
+                    ORDER BY stock_code, date LIMIT 5
                 """).fetchall()
-                existing_cols = {r[0] for r in existing_cols}
-                
+                if duplicates:
+                    raise ValueError(f"Historical duplicate factor keys (stock_code, date, count): {duplicates}")
+
+                existing_cols = {
+                    row[0].lower() for row in self.conn.execute("DESCRIBE factor_data").fetchall()
+                }
                 # Add new columns to factor_data if needed
                 for col in factor_cols:
-                    if col not in existing_cols:
+                    if col.lower() not in existing_cols:
                         raw_type = raw_types.get(col, "VARCHAR").upper()
                         dtype = (
                             "DOUBLE"
@@ -425,35 +452,19 @@ class DuckDBFactorImporter:
                             ))
                             else "VARCHAR"
                         )
-                        try:
-                            self.conn.execute(
-                                f"ALTER TABLE factor_data "
-                                f"ADD COLUMN {_quote_ident(col)} {dtype}"
-                            )
-                        except Exception:
-                            pass
+                        self.conn.execute(
+                            f"ALTER TABLE factor_data ADD COLUMN {_quote_ident(col)} {dtype}"
+                        )
 
-                # A unioned batch loses the distinction between absent and NULL.
-                # Resolve each file's actual column names using the same CSV reader,
-                # then update only those columns. Explicit NULL still clears a value.
+                # Only explicit NULL clears a value. Absent columns retain their prior values.
+                target_cols = [row[0] for row in self.conn.execute("DESCRIBE factor_data").fetchall()]
                 for filepath in batch:
-                    source_columns = {
-                        row[0].lower() for row in self.conn.execute(
-                            "DESCRIBE SELECT * FROM read_csv(?, header=true, "
-                            "auto_detect=true, union_by_name=true, filename=true, "
-                            "ignore_errors=false)", [filepath]
-                        ).fetchall()
-                    }
-                    file_factors = [col for col in factor_cols if col.lower() in source_columns]
+                    file_factors = [col for col in factor_cols if col.lower() in headers[filepath]]
                     insert_cols = ["stock_code", "date", *file_factors]
-                    target_cols = [row[0] for row in self.conn.execute(
-                        "DESCRIBE factor_data"
-                    ).fetchall()]
                     present_columns = {col.lower() for col in insert_cols}
                     missing_cols = [col for col in target_cols if col.lower() not in present_columns]
                     code = os.path.splitext(os.path.basename(filepath))[0]
-                    # Snapshot absent values before DELETE. Keep DELETE/INSERT so
-                    # existing tables without a primary key remain supported.
+                    # Snapshot absent values before replacing the validated keys.
                     projection = ", ".join(
                         f"s.{_quote_ident(col)}" for col in insert_cols
                     )
