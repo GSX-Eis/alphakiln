@@ -2114,3 +2114,35 @@ def test_nere3556_ambiguous_and_null_slot_controls(db, conn, control_case):
     assert after_cancel.history_coverage == "ambiguous_event_link"
     active = after_cancel.frame.loc[after_cancel.frame.bonus_cancel_pub_date.isna()]
     assert sorted(active.bonus_amount_rmb.tolist()) == expected_active
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("bonus_amount_rmb", "NaN"), ("bonus_ratio_rmb", "inf"), ("transfer_ratio", "-inf"),
+    ("implementation_pub_date", "-inf"), ("a_ex_dividend_date", "inf"),
+    ("bonus_cancel_pub_date", "infinity"), ("report_date", "-infinity"),
+    ("a_registration_date", "+Inf"), ("source_record_id", "NaN"),
+])
+def test_nonfinite_dividend_batch_preserves_history(db, conn, field, bad):
+    load(db, EVENT)
+    generation = query(conn, "SELECT generation FROM meta.cache_revision")
+    with pytest.raises(ValueError, match="non-finite"):
+        load(db, REVISION, dict(EVENT, stock_code="B", **{field: bad}))
+    assert query(conn, "SELECT source_record_id, transfer_ratio FROM dividend_events_history") == [(100, None)]
+    assert query(conn, "SELECT bonus_amount_rmb, a_registration_date FROM dividend_events") == [(1.0, None)]
+    assert query(conn, "SELECT generation FROM meta.cache_revision") == generation
+
+
+def test_dividend_replay_preserves_announcement_prefix(db, conn):
+    paid = dict(EVENT, source_record_id=101, bonus_amount_rmb=1.5)
+    cancelled = dict(EVENT, bonus_cancel_pub_date=T2, source_record_id=99, bonus_amount_rmb=0.0)
+    load(db, paid)
+    assert read(conn, T0).frame.empty
+    prefix = {day: read(conn, day).frame for day in (T0 + timedelta(days=1), T1, T2)}
+    for batch in [(cancelled,), (cancelled, paid)]:
+        load(db, *batch)
+        assert query(conn, "SELECT count(*) FROM dividend_events_history") == [(2,)]
+        assert query(conn, "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events") == [(1.5, None)]
+        for day, expected in prefix.items():
+            assert expected.bonus_amount_rmb.tolist() == [1.5]
+            pd.testing.assert_frame_equal(read(conn, day).frame, expected, check_exact=True)
+        assert read(conn, T2 + timedelta(days=1)).frame.bonus_amount_rmb.tolist() == [0.0]

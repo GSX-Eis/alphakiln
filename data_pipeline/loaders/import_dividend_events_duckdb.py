@@ -105,7 +105,8 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
         CREATE OR REPLACE TEMP TABLE _div_raw AS
         SELECT * FROM read_csv_auto(?, header=true, union_by_name=true)
     """, [str(csv_path)])
-    raw_cols = {row[0] for row in con.execute("DESCRIBE _div_raw").fetchall()}
+    raw_types = {name: dtype for name, dtype, *_ in con.execute("DESCRIBE _div_raw").fetchall()}
+    raw_cols = raw_types.keys()
     missing_required = sorted(DIVIDEND_REQUIRED_COLUMNS - raw_cols)
     if missing_required:
         raise ValueError(f"Dividend CSV missing required identity columns: {missing_required}")
@@ -114,6 +115,16 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
             "Dividend CSV must include at least one stage or ex-dividend clock column: "
             f"{sorted(DIVIDEND_CLOCK_COLUMNS)}"
         )
+
+    # Auto-detection can read a clock as DATE, DOUBLE or VARCHAR across partitions.
+    invalid = []
+    for name, dtype in {**DIVIDEND_COLUMNS, "source_record_id": "BIGINT"}.items():
+        if name in raw_cols and dtype != "VARCHAR":
+            invalid.append(f"NOT isfinite(TRY_CAST({name} AS DOUBLE))")
+            if dtype == "DATE" or raw_types[name].startswith(("DATE", "TIMESTAMP")):
+                invalid.append(f"NOT isfinite(TRY_CAST({name} AS DATE))")
+    if con.execute(f"SELECT 1 FROM _div_raw WHERE {' OR '.join(invalid)} LIMIT 1").fetchone():
+        raise ValueError("Dividend CSV contains a non-finite number or date")
 
     # Derive all optional columns from DIVIDEND_COLUMNS single source of truth.
     casts = ", ".join(
