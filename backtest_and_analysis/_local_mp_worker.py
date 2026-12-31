@@ -226,6 +226,7 @@ def _freeze_slot_key_val(value: Any) -> Any:
 
 def _native_slot_source_key(slot: Any, task: FactorBatchTask) -> tuple[Any, ...] | None:
     """Build a fail-closed equivalence key for verified native DuckDB MarketSlots within one worker."""
+    from utils.session_calendar import SessionCalendar
     from utils.slots.contracts import MarketSlot
 
     if type(slot) is not MarketSlot:
@@ -245,11 +246,14 @@ def _native_slot_source_key(slot: Any, task: FactorBatchTask) -> tuple[Any, ...]
     conn = getattr(feed, "connection", None)
     if conn is None or getattr(univ, "connection", None) is not conn:
         return None
-    f_cal_hash = getattr(getattr(feed, "calendar", None), "calendar_hash", None)
-    u_cal_hash = getattr(getattr(univ, "calendar", None), "calendar_hash", None)
-    if not isinstance(f_cal_hash, str) or not f_cal_hash or not isinstance(u_cal_hash, str) or not u_cal_hash:
+    cal = slot.calendar
+    if type(cal) is not SessionCalendar or cal is not getattr(feed, "calendar", None) or cal is not getattr(univ, "calendar", None):
         return None
     try:
+        if not isinstance(cal.calendar_hash, str) or not cal.calendar_hash:
+            return None
+        cal_key = (cal.calendar_id, cal.timezone, cal.start, cal.end, cal.calendar_hash)
+        hash(cal_key)
         univ_defs = tuple(sorted(univ.universes.items()))
         hash(univ_defs)
         fp_key = _freeze_slot_key_val(slot.slot_data_fingerprint)
@@ -259,15 +263,15 @@ def _native_slot_source_key(slot: Any, task: FactorBatchTask) -> tuple[Any, ...]
         return None
     return (
         feed_cls, univ_cls, id(conn), slot.slot_id, slot.slot_config_hash, slot.adjustment_policy,
-        fp_key, prof_key, f_cal_hash, u_cal_hash, feed_extra, univ_extra, univ_defs,
+        fp_key, prof_key, cal_key, feed_extra, univ_extra, univ_defs,
         task.data_revision or "", task.adjustment_key or "",
     )
 
 
 def _canonicalize_native_slot_source(
-    fac: Any, task: FactorBatchTask, cache: dict[tuple[Any, ...], tuple[Any, Any]],
+    fac: Any, task: FactorBatchTask, cache: dict[tuple[Any, ...], tuple[Any, Any, Any]],
 ) -> None:
-    """Reuse verified-equivalent native bar_feed/universe within a worker so batch gates share raw loads."""
+    """Reuse verified-equivalent native bar_feed/universe/calendar within a worker so batch gates share raw loads."""
     fdict = getattr(fac, "__dict__", None)
     if not isinstance(fdict, dict) or "slot" not in fdict or getattr(fac, "_uses_legacy_panel_adapter", False):
         return
@@ -277,11 +281,11 @@ def _canonicalize_native_slot_source(
         return
     cached = cache.get(key)
     if cached is None:
-        cache[key] = (slot.bar_feed, slot.universe)
+        cache[key] = (slot.bar_feed, slot.universe, slot.calendar)
         return
-    canon_feed, canon_univ = cached
+    canon_feed, canon_univ, canon_cal = cached
     if slot.bar_feed is not canon_feed or slot.universe is not canon_univ:
-        fdict["slot"] = replace(slot, bar_feed=canon_feed, universe=canon_univ)
+        fdict["slot"] = replace(slot, bar_feed=canon_feed, universe=canon_univ, calendar=canon_cal)
 
 
 def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
@@ -290,7 +294,7 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
     live_store = MarketFactorValueStore(job["store_root"])
     db_conn = open_worker_readonly_duckdb(job["duckdb_path"], memory_limit_mb=mem_mb) if job["duckdb_path"] else None
     factors, built, staged, failed, cals = [], [], {}, [], {}
-    canonical_native_sources: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+    canonical_native_sources: dict[tuple[Any, ...], tuple[Any, Any, Any]] = {}
     try:
         with _worker_thread_limits(), _worker_memory_limit(mem_mb) as check_memory_budget:
             for task_order, task in job["shard_items"]:
@@ -315,7 +319,7 @@ def _execute_shard_job(job: dict[str, Any]) -> ShardExecutionReport:
                     from backtest_and_analysis.evaluation.batch_causal_gate import batch_verify_factor_causality
                     gate_batch_size = gkw.pop("batch_size", job["batch_size"])
                     raw_gate = batch_verify_factor_causality(
-                        [f for _, _, f in built], batch_size=gate_batch_size, **gkw,
+                        [f for _, _, f in built], batch_size=gate_batch_size, _isolate_errors=_TASK_RUNTIME_ERRORS, **gkw,
                     )
                 gate_res = list(raw_gate.results) if hasattr(raw_gate, "results") else list(raw_gate)
                 if len(gate_res) != len(built):

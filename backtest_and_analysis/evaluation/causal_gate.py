@@ -7586,7 +7586,7 @@ def verify_factor_causality(
 
 @pin_overrides_cache()
 def _run_two_stage_lockstep_wave(
-    ctx: BatchSharedCausalGateContext, wave_members: list[tuple[int, Any]], results: list[Any], *,
+    ctx: BatchSharedCausalGateContext, wave_members: list[tuple[int, Any]], results: list[Any], *, isolate: Any,
     requested_mode: str | None = None, n_truncations: int = 3, n_pit_samples: int = 5, seed: int = 42,
     rtol: float = 1e-10, atol: float = 1e-12, on_failure: str = "reject", apply_to_factor: bool = True,
     chunk_size: int | None = None, cache_dir: str | Path | None = None, use_cache: bool = True,
@@ -7606,22 +7606,29 @@ def _run_two_stage_lockstep_wave(
         if id(factor) in seen_ids:
             fallback.append((orig_idx, factor)); continue
         seen_ids.add(id(factor))
-        done_res, admitted = _admit_causal_gate_factor(
-            factor, requested_mode=requested_mode, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
-            seed=seed, rtol=rtol, atol=atol, on_failure=on_failure, apply_to_factor=apply_to_factor,
-            chunk_size=chunk_size, cache_dir=cache_dir, use_cache=use_cache, probe_two_stage=True,
-        )
-        if done_res is not None:
-            results[orig_idx] = done_res
-        elif admitted is not None:
-            if (lkey := admitted["lockstep_key"]) is not None:
-                ts_groups.setdefault(lkey, []).append({**admitted, "orig_idx": orig_idx, "tripped": False, "tampered": False, "outcome": None, "token": None, "saved": None, "gen": None})
-            else:
-                solo_admitted.append((orig_idx, admitted))
+        with isolate(orig_idx):
+            done_res, admitted = _admit_causal_gate_factor(
+                factor, requested_mode=requested_mode, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
+                seed=seed, rtol=rtol, atol=atol, on_failure=on_failure, apply_to_factor=apply_to_factor,
+                chunk_size=chunk_size, cache_dir=cache_dir, use_cache=use_cache, probe_two_stage=True,
+            )
+            if done_res is not None:
+                results[orig_idx] = done_res
+            elif admitted is not None:
+                if (lkey := admitted["lockstep_key"]) is not None:
+                    ts_groups.setdefault(lkey, []).append({**admitted, "orig_idx": orig_idx, "tripped": False, "tampered": False, "outcome": None, "token": None, "saved": None, "gen": None})
+                else:
+                    solo_admitted.append((orig_idx, admitted))
 
     _DONE = object()
 
     def _step(task: dict[str, Any]) -> None:
+        # A failed generator must leave the barrier before its peers advance.
+        task["token"] = _DONE
+        with isolate(task["orig_idx"], shared=True):
+            _advance(task)
+
+    def _advance(task: dict[str, Any]) -> None:
         f, sg = task["factor"], None
         try:
             with side_channel_db_guard() as sg, slot_execution_mode._causal_probe_context(f), _guard_side_channel_db_reads(f, sg), _guard_contract_attrs(f):
@@ -7643,21 +7650,23 @@ def _run_two_stage_lockstep_wave(
         saved_adapters: dict[int, tuple[Any, Any]] = {}
         try:
             for t in sub_tasks:
-                f = t["factor"]
-                t["saved"] = _snapshot_factor_state(f)
-                adp = _resolve_factor_adapter(f)
-                f.cache_dir = None
-                if not use_cache:
-                    f.use_duckdb_cache = False; f._batch_shared_data = None
-                    if adp is not None and id(adp) not in saved_adapters and (adp_c := getattr(adp, "use_cache", None)) is not None:
-                        saved_adapters[id(adp)] = (adp, adp_c); adp.use_cache = False
-                pit_en = _effective_pit_enabled(f) if t["meta"]["is_panel_or_dyn_bar"] else False
-                t["gen"] = _verify_two_stage_intraday_bar_factor_gen(
-                    f, state=t["state"], n_truncations=n_truncations, n_pit_samples=n_pit_samples,
-                    rng=np.random.default_rng(seed), pit_enabled=pit_en, pit_factor_col=_gate_pit_factor_column(f),
-                    rtol=rtol, atol=atol, bar_factor_frame=bar_factor_frame, price_adjusted_attr=PRICE_ADJUSTED_ATTR, _chunk_barrier=use_barrier,
-                )
-                _step(t)
+                t["token"] = _DONE
+                with isolate(t["orig_idx"]):
+                    f = t["factor"]
+                    t["saved"] = _snapshot_factor_state(f)
+                    adp = _resolve_factor_adapter(f)
+                    f.cache_dir = None
+                    if not use_cache:
+                        f.use_duckdb_cache = False; f._batch_shared_data = None
+                        if adp is not None and id(adp) not in saved_adapters and (adp_c := getattr(adp, "use_cache", None)) is not None:
+                            saved_adapters[id(adp)] = (adp, adp_c); adp.use_cache = False
+                    pit_en = _effective_pit_enabled(f) if t["meta"]["is_panel_or_dyn_bar"] else False
+                    t["gen"] = _verify_two_stage_intraday_bar_factor_gen(
+                        f, state=t["state"], n_truncations=n_truncations, n_pit_samples=n_pit_samples,
+                        rng=np.random.default_rng(seed), pit_enabled=pit_en, pit_factor_col=_gate_pit_factor_column(f),
+                        rtol=rtol, atol=atol, bar_factor_frame=bar_factor_frame, price_adjusted_attr=PRICE_ADJUSTED_ATTR, _chunk_barrier=use_barrier,
+                    )
+                    _step(t)
             if use_barrier:
                 while any(isinstance(t["token"], tuple) and t["token"][0] == "chunk" for t in sub_tasks):
                     cur = min(t["token"][1] for t in sub_tasks if isinstance(t["token"], tuple) and t["token"][0] == "chunk")
@@ -7684,16 +7693,20 @@ def _run_two_stage_lockstep_wave(
                     for adp, orig_c in reversed(list(saved_adapters.values())): adp.use_cache = orig_c
 
         for t in sub_tasks:
-            results[t["orig_idx"]] = _finalize_with_post_key(
-                t["factor"], t["meta"], outcome=t["outcome"], state=t["state"], prep_state=t["prep_state"],
-                gate_cache_key=t["gate_cache_key"], tripped=t["tripped"], tampered=t["tampered"], key_kw=key_kw, fin_kw=fin_kw,
-            )
+            if results[t["orig_idx"]] is not None:
+                continue
+            with isolate(t["orig_idx"]):
+                results[t["orig_idx"]] = _finalize_with_post_key(
+                    t["factor"], t["meta"], outcome=t["outcome"], state=t["state"], prep_state=t["prep_state"],
+                    gate_cache_key=t["gate_cache_key"], tripped=t["tripped"], tampered=t["tampered"], key_kw=key_kw, fin_kw=fin_kw,
+                )
 
     for orig_idx, admitted in solo_admitted:
-        results[orig_idx] = _execute_admitted_solo(
-            admitted, use_cache=use_cache, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
-            seed=seed, rtol=rtol, atol=atol, chunk_size=chunk_size, key_kw=key_kw, fin_kw=fin_kw,
-        )
+        with isolate(orig_idx, shared=True):
+            results[orig_idx] = _execute_admitted_solo(
+                admitted, use_cache=use_cache, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
+                seed=seed, rtol=rtol, atol=atol, chunk_size=chunk_size, key_kw=key_kw, fin_kw=fin_kw,
+            )
     return fallback
 
 
