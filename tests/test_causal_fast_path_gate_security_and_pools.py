@@ -4757,3 +4757,47 @@ def test_default_batch_gate_propagates_readonly_write(_nere3726_f2_4_slot_1d):
                       stock_pool=["000001.XSHE", "000002.XSHE"]) for name in ("a", "b")]
     with pytest.raises(ValueError, match="read-only"):
         batch_verify_factor_causality(factors, use_cache=False)
+
+
+def test_cached_baseline_range_level_isolation():
+    import pandas as pd
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    index = pd.MultiIndex(
+        levels=[pd.RangeIndex(4), pd.Index(["a"])],
+        codes=[[0, 1], [0, 0]], verify_integrity=False,
+    )
+    src = pd.DataFrame({"x": [0.0, 1.0]}, index=index)
+    original_values = src.index.levels[0].values
+    with BatchSharedCausalGateContext() as ctx:
+        first = ctx.get_or_build_baseline("base", lambda: (None, src))[1]
+        peer = ctx.get_or_build_baseline("base", lambda: (None, src))[1]
+        assert ctx.baseline_hits == 1
+        try:
+            first.index.levels[0].values[0] = 99
+        except ValueError as exc:
+            assert "read-only" in str(exc)
+        assert peer.index.levels[0].values[0] == original_values[0] == 0
+
+
+@pytest.mark.parametrize("sliced", [False, True])
+def test_frozen_range_levels_stay_lazy_and_independent(sliced):
+    from utils.slots.batch_bar_context import _SafeFrozenFrame
+
+    index = pd.MultiIndex(
+        levels=[pd.RangeIndex(4), pd.RangeIndex(9, 1, -2), pd.Index(["a"])],
+        codes=[[0, 1, 2], [3, -1, 0], [0, 0, 0]], names=["row", "descending", "tag"],
+        sortorder=1, verify_integrity=False,
+    )
+    src = pd.DataFrame({"x": [1, 2, 3]}, index=index)
+    frozen = _SafeFrozenFrame.from_dataframe(src)
+    first = frozen.slice_checkout(1, 3) if sliced else frozen.checkout()
+    peer = frozen.checkout()
+    for idx in (src.index, frozen.index, first.index, peer.index):
+        assert all("_data" not in level._cache for level in idx.levels[:2])
+    assert peer.index.sortorder == index.sortorder
+    first.index.levels[1].values.shape = (4, 1)
+    for idx in (src.index, frozen.index, peer.index):
+        assert idx.levels[1].values.shape == (4,)
+        pd.testing.assert_index_equal(idx, index, exact=True)
+    pd.testing.assert_index_equal(frozen.slice_checkout(1, 3).index, index[1:3], exact=True)

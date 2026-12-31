@@ -112,6 +112,21 @@ def _copy_range_index(idx: pd.RangeIndex) -> pd.RangeIndex:
     return pd.RangeIndex(idx.start, idx.stop, idx.step, name=idx.name)
 
 
+def _has_range_level(idx: pd.Index) -> bool:
+    return isinstance(idx, pd.MultiIndex) and any(isinstance(level, pd.RangeIndex) for level in idx.levels)
+
+
+def _copy_frame_index(idx: pd.Index) -> pd.Index:
+    if isinstance(idx, pd.RangeIndex):
+        return _copy_range_index(idx)
+    if _has_range_level(idx):
+        return pd.MultiIndex(
+            levels=[_copy_range_index(level) if isinstance(level, pd.RangeIndex) else level for level in idx.levels],
+            codes=idx.codes, names=idx.names, sortorder=idx.sortorder, verify_integrity=False,
+        )
+    return idx.copy(deep=False)
+
+
 def _freeze_index(idx: pd.Index) -> None:
     if isinstance(idx, pd.RangeIndex):
         return
@@ -120,6 +135,8 @@ def _freeze_index(idx: pd.Index) -> None:
             _freeze_index(lvl)
         for code in idx.codes:
             _freeze_buffer(code)
+        if _has_range_level(idx):
+            return  # Building the tuple array would materialize the range levels.
     _freeze_buffer(getattr(idx, "_values", None))
     _freeze_buffer(getattr(idx, "_data", None))
 
@@ -256,22 +273,20 @@ class _SafeFrozenFrame:
         verified_ro: Mapping[int, tuple[Any, bool]] | None = None,
     ) -> _SafeFrozenFrame:
         cols = tuple((col, *_freeze_column(frame.iloc[:, i], verified_ro=verified_ro)) for i, col in enumerate(frame.columns))
-        if isinstance(frame.index, pd.RangeIndex):
-            return cls(columns=cols, index=_copy_range_index(frame.index), index_has_mutable=False,
-                       attrs=_clone_slot_attrs(dict(frame.attrs)))
-        idx = frame.index.copy()
-        idx_vals = getattr(idx, "_values", None)
-        idx_mut = isinstance(idx_vals, np.ndarray) and (idx_vals.dtype == object or idx_vals.dtype.hasobject) and _has_mutable_objects(idx_vals)
+        idx = _copy_frame_index(frame.index)
+        levels = idx.levels if _has_range_level(idx) else (idx,)
+        idx_mut = any(
+            isinstance(values := getattr(level, "_values", None), np.ndarray) and _has_mutable_objects(values)
+            for level in levels if not isinstance(level, pd.RangeIndex)
+        )
         if idx_mut:
             idx = copy.deepcopy(idx)
         _freeze_index(idx)
         return cls(columns=cols, index=idx, index_has_mutable=idx_mut, attrs=_clone_slot_attrs(dict(frame.attrs)))
 
     def _build_shell(self, start: int | None = None, stop: int | None = None, *, attrs: Mapping[str, Any] | None = None) -> pd.DataFrame:
-        idx = self.index[start:stop] if start is not None else self.index.copy(deep=False)
-        if isinstance(idx, pd.RangeIndex):
-            idx = _copy_range_index(idx)
-        elif self.index_has_mutable:
+        idx = _copy_frame_index(self.index[start:stop] if start is not None else self.index)
+        if self.index_has_mutable:
             idx = copy.deepcopy(idx)
         _freeze_index(idx)
         col_map: dict[str, Any] = {}
