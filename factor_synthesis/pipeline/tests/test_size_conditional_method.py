@@ -805,3 +805,27 @@ def test_size_fold_survival_fails_before_validation_can_rescue_it():
             synth, frame, labels, cap, "2025-01-06", str(days[18].date()), cfg
         )
     assert exc.value.audit["missing_rate_by_factor"]["sparse"] == 0.25
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "snapshot"])
+def test_size_validation_ignores_fold_excluded_feature(tmp_path, prepared):
+    synth, days, frame, _, cap, cfg = _size_window()
+    labels = 0.1 * frame.edge.fillna(0) + 0.01 * frame.signal
+    fold_scores = []
+    for shock in (False, True):
+        if shock:
+            # A positional slice of the first three columns would score sparse as edge.
+            frame.loc[days[6:12], "sparse"] = -100 * frame.loc[days[6:12], "edge"]
+        panels = _size_snapshots(tmp_path / str(shock), synth, frame, labels, cap, cfg) if prepared else [None]
+        for panel in panels:
+            _, info = size_conditional_method.run_size_conditional_synthesis(
+                synth, frame, labels, cap, str(days[0].date()), str(days[18].date()), cfg,
+                prepared_panel=panel,
+            )
+            first = info["inner_folds"][0]
+            assert first["validation_start"] == str(days[6].date())
+            assert first["training_window_audit"]["removed_factors"] == ["sparse"]
+            full_gate = next(t for t in info["inner_trials"] if t["gate"] == [0, 100])
+            fold_scores.append(full_gate["fold_scores"][0])
+    assert math.isfinite(fold_scores[0])
+    np.testing.assert_allclose(fold_scores, fold_scores[0], atol=1e-12, rtol=0)
