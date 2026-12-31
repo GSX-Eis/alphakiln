@@ -523,6 +523,57 @@ def test_split_week_halts(base_mini_db, base_calendar, tmp_path, halt_days, expe
             assert not signal(anchor).loc[0, 'is_complete']
 
 
+@pytest.mark.parametrize(('full_halt', 'volume'), [(False, None), (True, None), (False, 0)])
+def test_split_week_halt_placeholder_without_factor(base_mini_db, tmp_path, full_halt, volume):
+    inst = '000001.XSHE'
+    days = [5, 6, 8, 9] if full_halt else [6]
+    start, end = pd.Timestamp('2026-01-05 01:30Z'), pd.Timestamp('2026-01-09 07:00Z')
+    db = _clone_db(base_mini_db, tmp_path / 'halt_missing_factor.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        for col in ('open', 'high', 'low', 'close', 'volume'):
+            conn.execute(f'ALTER TABLE market_bars_1d ALTER COLUMN {col} DROP NOT NULL')
+        conn.execute("UPDATE equity_adjustment_factors_1d SET factor=2 WHERE instrument_id=? AND trade_date >= '2026-01-08'", [inst])
+        conn.execute("DELETE FROM equity_adjustment_factors_1d WHERE instrument_id=? AND trade_date='2026-01-06'", [inst])
+        conn.execute("UPDATE equity_daily_limits_and_halt SET paused=TRUE WHERE instrument_id=? AND day(trade_date) IN (SELECT unnest(?))", [inst, days])
+        halted = "instrument_id=? AND day(timezone('Asia/Shanghai', timestamp_utc)) IN (SELECT unnest(?))"
+        conn.execute("UPDATE market_bars_1d SET open=NULL,high=NULL,low=NULL,close=NULL,volume=?,money=0 WHERE " + halted, [volume, inst, days])
+        feed = build_cn_equity_bars(conn).bar_feed
+        kw = dict(start_utc=start, end_utc=end, as_of_utc=end)
+        conn.execute('BEGIN')
+        conn.execute('DELETE FROM market_bars_1d WHERE ' + halted, [inst, days])
+        absent = feed.read_signal_bars([inst], '1w', **kw)
+        assert absent.loc[0, 'timestamp_utc'] == end
+        conn.execute('ROLLBACK')
+        pd.testing.assert_frame_equal(feed.read_signal_bars([inst], '1w', **kw), absent)
+        conn.execute("UPDATE equity_daily_limits_and_halt SET paused=FALSE WHERE instrument_id=? AND trade_date='2026-01-06'", [inst])
+        with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
+            feed.read_signal_bars([inst], '1w', **kw)
+
+
+def test_all_halted_split_week_without_anchor_factor(base_mini_db, tmp_path):
+    inst = '000001.XSHE'
+    start, end = pd.Timestamp('2026-01-05 01:30Z'), pd.Timestamp('2026-01-09 07:00Z')
+    db = _clone_db(base_mini_db, tmp_path / 'halt_week_missing_factor.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        for col in ('open', 'high', 'low', 'close', 'volume'):
+            conn.execute(f'ALTER TABLE market_bars_1w ALTER COLUMN {col} DROP NOT NULL')
+        conn.execute("UPDATE market_bars_1w SET open=NULL,high=NULL,low=NULL,close=NULL,volume=NULL,money=0 WHERE instrument_id=? AND timestamp_utc<=?", [inst, end])
+        conn.execute("DELETE FROM market_bars_1d WHERE instrument_id=? AND timestamp_utc<=?", [inst, end])
+        conn.execute("UPDATE equity_daily_limits_and_halt SET paused=TRUE,pre_close=NULL,high_limit=NULL,low_limit=NULL WHERE instrument_id=? AND trade_date<='2026-01-09'", [inst])
+        conn.execute("UPDATE equity_adjustment_factors_1d SET factor=2 WHERE instrument_id=? AND trade_date='2026-01-08'", [inst])
+        conn.execute("DELETE FROM equity_adjustment_factors_1d WHERE instrument_id=? AND trade_date='2026-01-09'", [inst])
+        feed = build_cn_equity_bars(conn).bar_feed
+        raw = feed.read_execution_bars([inst], '1w', start_utc=start, end_utc=end)
+        assert raw.loc[0, 'timestamp_utc'] == end and pd.isna(raw.loc[0, 'factor'])
+        bars = feed.read_signal_bars([inst], '1w', start_utc=start, end_utc=end, as_of_utc=end)
+        row = bars.iloc[0]
+        assert row['timestamp_utc'] == end and row[['open', 'high', 'low', 'close']].isna().all()
+        assert row['volume'] == row['money'] == 0 and row['paused'] and not row['is_complete']
+        assert pd.isna(row['factor']) and bars.columns.equals(raw.columns)
+        replay = feed.adjust_signal_bars(raw.assign(frequency='1w'), as_of_utc=end)
+        pd.testing.assert_frame_equal(replay.drop(columns='frequency'), bars)
+
+
 def test_incomplete_native_bar_is_not_a_label_endpoint(base_mini_db: Path, tmp_path: Path) -> None:
     inst = '000001.XSHE'
     db = _clone_db(base_mini_db, tmp_path / 'incomplete.duckdb', (
