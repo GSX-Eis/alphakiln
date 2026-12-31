@@ -635,7 +635,7 @@ def native_materialization(tmp_path, inputs, monkeypatch, *, disable_pread=False
                                      use_cache=False, analysis_mode="cross_sectional"))
 
 
-@pytest.mark.parametrize("raw,years", [("3", 3.0), ("full", "full")])
+@pytest.mark.parametrize("raw,years", [("3", 3.0), ("3", 3), ("full", "full")])
 def test_native_gate_window_binding(tmp_path, native_inputs, monkeypatch, capsys, raw, years):
     args = native_materialization(tmp_path, native_inputs, monkeypatch)
     raw_report = native_gate(tmp_path, native_inputs, capsys, "--causal-gate-window-years", raw)
@@ -646,16 +646,18 @@ def test_native_gate_window_binding(tmp_path, native_inputs, monkeypatch, capsys
     args["gate_parameters"][key] = years
     record = binding.build_acceptance_binding_record(**args)
     assert record["gate_parameters"][key] == record["gate"]["gate_window_years"] == years
-    for change in ("omit", "params", "report"):
+    for change in ("omit", "report", "seed_type", 2.0, None, True, "3"):
         metrics = json.loads(raw_report)["metrics"]
         if change == "omit":
             del metrics["gate_parameters"][key]
-        elif change == "params":
-            metrics["gate_parameters"][key] = 2.0
-        else:
+        elif change == "seed_type":
+            metrics["gate_parameters"]["seed"] = float(args["gate_parameters"]["seed"])
+        elif change == "report":
             metrics["causal_gate"]["gate_window_years"] = 2.0
             metrics["causal_gates"] = [metrics["causal_gate"]]
-        with pytest.raises(ValueError, match="gate parameters"):
+        else:
+            metrics["gate_parameters"][key] = change
+        with pytest.raises(ValueError, match="gate parameters|causal_gate_window_years"):
             binding.build_acceptance_binding_record(**(args | {"causal_report_bytes": harness(metrics)}))
 
 

@@ -9,7 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
-from utils.causal_gate_window import GateWindowYears, resolve_gate_window
+from utils.causal_gate_window import GateWindowYears, resolve_gate_window, validate_window_before_override
 from tools.agent_harness import runner
 
 FakeResult = Literal["", "success", "failure", "degraded", "alignment_failed"]
@@ -355,7 +355,10 @@ def merge_causality_config(
     if not isinstance(raw_cfg, dict):
         raise ValueError("Config payload must be a JSON object.")
     nested = raw_cfg.get("time_series_analysis")
-    cfg = {**raw_cfg, **(nested if isinstance(nested, dict) else {})}
+    cfg = raw_cfg
+    if isinstance(nested, dict) and nested:
+        validate_window_before_override(raw_cfg)
+        cfg = {**raw_cfg, **nested}
     merged, cfg_dir = dict(opts or {}), cfg_path.parent
     years = resolve_gate_window(cfg, merged.get("causal_gate_window_years"))
     if years is not None:

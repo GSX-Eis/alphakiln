@@ -667,9 +667,13 @@ def _check_gate_provenance(metrics, expected, mat, mat_inputs, gate_inputs) -> s
         from .causal_gate import _normalize_gate_years
 
         fields.add(window)
-        years = expected[window]
-        _require(years is not None and _json(_normalize_gate_years(years)) == _json(report.get("gate_window_years")),
-                 "gate parameters: causal_gate_window_years")
+        error = "gate parameters: causal_gate_window_years"
+        _require(isinstance(params, dict) and params.get(window) is not None
+                 and expected[window] is not None and report.get("gate_window_years") is not None, error)
+        years = _normalize_gate_years(expected[window])
+        _require(years == _normalize_gate_years(report["gate_window_years"]), error)
+        expected = {**expected, window: years}
+        params = {**params, window: _normalize_gate_years(params[window])}
     _require(isinstance(params, dict) and params.keys() == fields and _json(params) == _json(expected)
              and params["analysis_mode"] == "cross_sectional" and params["on_failure"] == "reject"
              and params["use_cache"] is False and report.get("use_cache") is False

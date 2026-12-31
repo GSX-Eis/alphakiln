@@ -221,7 +221,7 @@ def _build_ts_effective_config(
     preloaded_config: Mapping[str, Any] | None = None,
 ) -> tuple[Path | None, Dict[str, Any], Exception | None, Dict[str, Any]]:
     from tools.agent_harness.time_series_analysis import _flatten_ts_config_payload, load_config
-    from utils.causal_gate_window import resolve_gate_window
+    from utils.causal_gate_window import GateWindowError, resolve_gate_window
     config_error = None
     config_path = (
         _resolve_ts_cli_path(args.config, public_output=public_output)
@@ -232,11 +232,17 @@ def _build_ts_effective_config(
             config = _flatten_ts_config_payload(deepcopy(dict(preloaded_config)))
         else:
             config = load_config(config_path) if config_path is not None else {}
+    except GateWindowError:
+        raise
     except Exception as exc:
         config, config_error = {}, exc
-    years = resolve_gate_window(config, getattr(args, "causal_gate_window_years", None))
+    key = "causal_gate_window_years"
+    years = resolve_gate_window(config, getattr(args, key, None))
+    settings = config.get("analysis_settings")
+    if isinstance(settings, Mapping) and key in settings:
+        config["analysis_settings"] = {k: v for k, v in settings.items() if k != key}
     if years is not None:
-        config["causal_gate_window_years"] = years
+        config[key] = years
     for name in ("bars_csv", "factors_csv", "analysis_mode", "view", "calendar",
                  "entry_offset_bars", "n_quantiles", "slot", "slot_id", "market_db"):
         value = getattr(args, name, None)

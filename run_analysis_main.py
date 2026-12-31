@@ -743,6 +743,8 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
         if args.materialize_only or args.mining_only or args.use_dynamic or args.pools or args.factor or args.use_legacy_alphalens:
             parser.error("--market-db evaluates committed factors from the Slot evaluation config")
         command = ["single-factor-analysis", "--config", args.config, "--market-db", args.market_db]
+        if args.causal_gate_window_years is not None:
+            command.extend(["--causal-gate-window-years", args.causal_gate_window_years])
         if args.slot_config is not None:
             command.extend(["--slot-config", args.slot_config])
         if args.bar_results_db is not None:

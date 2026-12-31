@@ -61,12 +61,16 @@ class BarEvaluationStoreFailure(Exception):
 
 def _flatten_ts_config_payload(payload: Any) -> dict[str, Any]:
     """Flatten optional time_series_analysis overrides while enforcing calendar precedence."""
+    from utils.causal_gate_window import validate_window_before_override
+
     if not isinstance(payload, dict):
         raise ValueError('Bar analysis config must be a mapping object')
     out = dict(payload)
     block = out.pop('time_series_analysis', {})
     if not isinstance(block, dict):
         raise ValueError('time_series_analysis must be a mapping object')
+    if block:
+        validate_window_before_override(out)
     if 'calendar' in block:
         out.pop('calendar_by_instrument', None)
     if 'calendar_by_instrument' in block:
