@@ -393,6 +393,10 @@ def _preprocess_implicit_blend_features(
     }, index=frame.index)
 
 
+class _EmptyBinnedFold(Exception):
+    """Ranking bins emptied a scheduled fold. Skip the window without resplitting."""
+
+
 class _PreparedFold(NamedTuple):
     X: pd.DataFrame
     y: pd.Series
@@ -402,6 +406,7 @@ class _PreparedFold(NamedTuple):
     implicit: list
     preprocess: dict
     audit: dict
+    emptied_by_binning: bool = False
 
 
 def _prepare_lgb_fold(
@@ -671,12 +676,17 @@ def _prepare_lgb_fold(
         )
     # Count only rows that can reach the estimator after feature and label cleaning.
     usable = X_final.index[np.isfinite(y_final.to_numpy(dtype=float, na_value=np.nan))]
+    nonempty_before_binning = (
+        dropped_ranking_rows > 0 and config.get("label_type") == "binning"
+        and valid_keys is not None and X.index.isin(train_keys).any() and X.index.isin(valid_keys).any()
+    )
     train_keys = usable[usable.isin(train_keys)]
     if valid_keys is not None:
         valid_keys = usable[usable.isin(valid_keys)]
     return _PreparedFold(
         X_final, y_final, train_keys, valid_keys, selected_features, implicit_blend_features,
         final_preprocess_cfg, training_window_audit,
+        emptied_by_binning=nonempty_before_binning and (train_keys.empty or valid_keys.empty),
     )
 
 
@@ -833,12 +843,15 @@ def run_lightgbm_synthesis(
     def search_folds():
         # Preserve scheduled dates even when a whole validation day has no labels.
         for number, (train, valid) in enumerate(search_splits(search_keys, config), 1):
+            # Cross-sectional transforms need the whole planned universe, even for missing labels.
+            planned = train.append(valid)
             train = train.intersection(common_index)
             valid = valid.intersection(common_index)
             if train.empty or valid.empty:
                 raise LabelIsolationError(f"fold={number}: empty LightGBM search fold before filtering")
-            keys = train.append(valid)
-            part = prepare(X_raw.loc[keys], y.loc[keys], train, valid)
+            part = prepare(X_raw.loc[planned], y.loc[train.append(valid)], train, valid)
+            if part is not None and part.emptied_by_binning:
+                raise _EmptyBinnedFold
             if part is None or not part.selected or part.train.empty or part.valid.empty:
                 raise LabelIsolationError(f"fold={number}: empty LightGBM search fold after cleaning")
             index = DataConverter.convert_index_to_qlib_format(part.X.index)
@@ -1161,6 +1174,8 @@ def run_lightgbm_synthesis(
             model_info["market_factor_inputs"] = sources
         return composite_series, model_info
         
+    except _EmptyBinnedFold:
+        return pd.Series(dtype=float), {}
     except InsufficientSurvivingFactorsError:
         raise
     except Exception as e:

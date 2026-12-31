@@ -888,6 +888,7 @@ def test_native_search_refits_with_prefix_invariance(search_panel, objective):
 @pytest.fixture
 def expanding_panel():
     import logging
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
     from types import SimpleNamespace
     from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
 
@@ -903,6 +904,7 @@ def expanding_panel():
     synth = SimpleNamespace(
         config={"rolling_window": {"predict_window_days": 10, "min_train_samples": 10}},
         logger=logging.getLogger("expanding_panel"),
+        _apply_feature_preprocessing=apply_feature_preprocessing,
     )
 
     def run(**options):
@@ -1068,3 +1070,67 @@ def test_expanding_search_propagates_native_failure(expanding_panel):
                             lgb_custom_objective="sharpe_surrogate", lgb_search_cv_folds=2)
     with pytest.raises(ValueError, match="IC training cannot start"):
         expanding_panel[-1](lgb_custom_objective="pearson_ic", lgb_search_cv_folds=2)
+
+
+@pytest.mark.parametrize("day", [2, 8], ids=["train", "valid"])
+def test_cv_cross_section_ignores_missing_future_return(expanding_panel, monkeypatch, day):
+    dates, _, returns, run = expanding_panel
+    returns.loc[(dates[day], "J")] = np.nan
+    folds = []
+    fit = QlibLGBWrapper._fit_with_native
+
+    def record(self, x, y, xv, yv, w, **kwargs):
+        folds.append((x, xv))
+        assert x.index.equals(y.index) and len(w) == len(x)
+        assert xv.index.equals(yv.index)
+        return fit(self, x, y, xv, yv, w, **kwargs)
+
+    monkeypatch.setattr(QlibLGBWrapper, "_fit_with_native", record)
+    run(lgb_search_cv_folds=2, preprocess={"ALL": "rank"})
+    frame = folds[0][0 if day == 2 else 1]
+    assert (dates[day], "SHJ") not in frame.index
+    assert frame.loc[(dates[day], "SHA"), "alpha"] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("start,stop", [(0, 7), (8, 16), (16, 24)])
+def test_cv_rank_binning_empty_fold_returns_empty(expanding_panel, start, stop):
+    dates, _, returns, run = expanding_panel
+    returns.loc[dates[start:stop]] = 1.0
+    predictions, info = run(
+        lgb_search_cv_folds=2, objective="lambdarank", label_type="binning",
+        target_winsorize=False,
+    )
+    assert predictions.empty and info == {}
+
+
+def test_cv_empty_features_still_reject_fold(expanding_panel):
+    from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+
+    dates, features, _, run = expanding_panel
+    features.loc[dates[8:16], "alpha"] = np.nan
+    with pytest.raises(LabelIsolationError, match="fold=1"):
+        run(lgb_search_cv_folds=2, objective="lambdarank", label_type="binning",
+            target_winsorize=False, data_quality={"max_factor_missing_rate": .9})
+
+
+@pytest.mark.parametrize("k", [2, 5])
+def test_cv_projects_constraints_for_fold_local_interactions(expanding_panel, monkeypatch, k):
+    _, _, _, run = expanding_panel
+    directions = []
+    fit = QlibLGBWrapper._fit_with_native
+
+    def record(self, x, *args, **kwargs):
+        result = fit(self, x, *args, **kwargs)
+        directions.append((list(x), self.model.booster_.params["monotone_constraints"]))
+        return result
+
+    monkeypatch.setattr(QlibLGBWrapper, "_fit_with_native", record)
+    options = dict(lgb_search_cv_folds=k, feature_interaction=True, _training_factor_names=["alpha", "late"])
+    _, info = run(**options, monotone_constraints={"alpha_x_late": 1})
+    assert info["param_search_info"]["n_folds"] == k
+    assert info["lgb_params"]["monotone_constraints"] == [0, 0, 1]
+    early = (["alpha"], [0])
+    full = (["alpha", "late", "alpha_x_late"], [0, 0, 1])
+    assert directions == [early] * (2 if k == 2 else 4) + [full] * (3 if k == 2 else 7)
+    with pytest.raises(ValueError, match="unknown features"):
+        run(**options, monotone_constraints={"alpha_x_typo": 1})

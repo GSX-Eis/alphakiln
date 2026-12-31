@@ -410,9 +410,9 @@ class QlibLGBWrapper:
                     constraints = dict(zip(self.feature_names, param_grid[0]["monotone_constraints"]))
                     if set(trial.feature_names).difference(constraints):
                         raise ValueError("Use named monotone_constraints for different fold features")
-                directions = _monotone_constraints(
-                    constraints, trial.feature_names, self.config.get("_training_factor_names") or self.feature_names,
-                )
+                # The validated final columns include interactions absent from earlier folds.
+                declared = self.config.get("_training_factor_names") or []
+                directions = _monotone_constraints(constraints, trial.feature_names, [*declared, *self.feature_names])
                 fold_grid = [dict(p, monotone_constraints=directions) for p in param_grid]
             for params, history in zip(fold_grid, scores):
                 trial._fit_with_native(X_train, y_train, X_valid, y_valid, weights, params=params)
