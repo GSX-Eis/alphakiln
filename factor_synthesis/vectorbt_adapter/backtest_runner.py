@@ -633,6 +633,11 @@ class VectorBTBacktestRunner:
             rebalance_freq = (top.get("rebalance_freq") if intraday else None) or "weekly"
         if rebalance_dates is None:
             rebalance_dates = self._load_strategy_rebalance_dates()
+            if intraday and rebalance_dates is not None:
+                rebalance_dates = self._slot_provider.session_open_bars(
+                    market_calendar, common_dates, rebalance_dates,
+                )
+                no_planned_rebalances = not rebalance_dates
         if rebalance_dates is None:
             if dynamic_pools:
                 # Get all pool dates sorted and aligned to backtest bar index

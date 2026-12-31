@@ -355,6 +355,13 @@ class SlotDataProvider:
         self, calendar: Any, dates: pd.DatetimeIndex, frequency: str, nth: int,
     ) -> List[pd.Timestamp]:
         sessions = intraday_rebalance_sessions(calendar, frequency, nth)
+        return self.session_open_bars(calendar, dates, sessions)
+
+    def session_open_bars(
+        self, calendar: Any, dates: pd.DatetimeIndex, sessions: Iterable[Any],
+    ) -> List[pd.Timestamp]:
+        """Bind session dates, including plugin dates, before clipping the bar window."""
+        sessions = pd.DatetimeIndex(sessions).tz_localize(None)
         grid = self.intraday_grid(calendar, dates)
         first = grid.drop_duplicates("session_id")
         anchors = first.loc[pd.to_datetime(first.session_id).isin(sessions), "timestamp_utc"]

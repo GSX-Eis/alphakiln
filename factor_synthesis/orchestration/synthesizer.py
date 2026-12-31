@@ -1121,15 +1121,22 @@ class FactorSynthesizer:
         if Frequency.parse(getattr(self, "frequency", "1d")).kind == "intraday":
             if factor_dates.tz is None:
                 raise ValueError("Intraday label dates must be timezone-aware")
-            bars = factor_dates.tz_convert("UTC").unique().sort_values()
-            plugin = _backtest_bridge._resolve_strategy_plugin_rebalance_dates(top_k_cfg)
-            if plugin is not None:
-                return bars.intersection(pd.to_datetime(sorted(plugin), utc=True)).tolist()
+            if factor_dates.empty:
+                return []
             slot = self._get_label_slot()
             provider = SlotDataProvider(slot=slot, frequency=self.frequency)
+            # Missing factor rows mask samples, never the execution bars between them.
+            window = pd.DatetimeIndex([factor_dates.min(), factor_dates.max()]).tz_convert("UTC")
+            grid = provider.intraday_grid(slot.calendar, window)
+            bars = pd.DatetimeIndex(grid.timestamp_utc)
+            bars = bars[(bars >= window[0]) & (bars <= window[1])]
+            if bars.empty:
+                return []
+            plugin = _backtest_bridge._resolve_strategy_plugin_rebalance_dates(top_k_cfg)
+            if plugin is not None:
+                return provider.session_open_bars(slot.calendar, bars, sorted(plugin))
             step = max(1, int(top_k_cfg.get("holding_period", 5)))
             if self.config.get("stock_pool", {}).get("use_dynamic_pools"):
-                grid = provider.intraday_grid(slot.calendar, bars)
                 pools = self._compute_dynamic_pools_for_topk(
                     str(grid.session_id.iloc[0]), str(grid.session_id.iloc[-1]),
                 )
@@ -1276,6 +1283,15 @@ class FactorSynthesizer:
                 custom_logger=self.logger,
                 concrete_instrument_df=prices.attrs.get("concrete_instrument_id"),
             )
+            if label_mode == LABEL_MODE_NEXT_REBALANCE_CLOSE and rebalance_dates[0].tzinfo is not None:
+                from factor_synthesis.core.pool_manager import synthesis_bar_schedule
+
+                # A close fill is keyed by bar open, but training must wait for the close.
+                schedule = synthesis_bar_schedule(self._get_label_slot(), self.frequency)
+                result.attrs["label_exit_dates"] = {
+                    entry.isoformat(): schedule.available_at(exit_).isoformat()
+                    for entry, exit_ in entry_exit_dates
+                }
             result.attrs["label_definition"] = label_contract
             if plan is not None:
                 result.attrs["rebalance_plan"] = plan.identity()

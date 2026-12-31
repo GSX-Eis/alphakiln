@@ -34,9 +34,10 @@ def intraday_rebalance_sessions(calendar, frequency: str, nth: int) -> pd.Dateti
     bounds = getattr(calendar, "default", calendar)
     start = getattr(bounds, "start", sessions.min())
     end = getattr(bounds, "end", sessions.max())
-    complete = (periods.start_time >= start) & (periods.end_time.normalize() <= end)
+    known_start = periods.start_time >= start
+    known_end = periods.end_time.normalize() <= end
     last = ~periods.duplicated(keep="last")
-    return sessions[(position == nth) | (complete & last & (position < nth))]
+    return sessions[known_start & ((position == nth) | (known_end & last & (position < nth)))]
 
 
 def compute_rebalance_dates(
