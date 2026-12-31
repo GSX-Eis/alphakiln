@@ -65,7 +65,7 @@ def _isolated_ro_array(data: Any) -> Any:
     """Wrap a frozen read-only column in a zero-copy view isolating .shape edits, or _UNISOLATABLE."""
     if isinstance(data, np.ndarray): return _ro_1d_view(data)
     if type(data) in (pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray) and isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
-        return type(data)._simple_new(_ro_1d_view(inner), dtype=data.dtype)
+        return type(data)._simple_new(_ro_1d_view(inner), dtype=data.dtype, freq=data.freq)
     if isinstance(data, pd.core.arrays.BaseMaskedArray):
         return type(data)(_ro_1d_view(data._data), _ro_1d_view(data._mask), copy=False)
     if isinstance(data, pd.arrays.StringArray) and isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
@@ -119,18 +119,30 @@ def _bool_mask_digest(mask: pd.Series | np.ndarray) -> str:
     return hashlib.sha256(b"bool_mask_v1" + struct.pack("!Q", len(arr)) + np.packbits(arr).tobytes()).hexdigest()
 
 
+def _root_ndarray_backing(arr: np.ndarray) -> tuple[np.ndarray, Any, int]:
+    """Walk .base chain to root ndarray and optional memoryview/bytes/bytearray owner."""
+    cur = arr
+    while isinstance(cur.base, np.ndarray): cur = cur.base
+    base = cur.base
+    if isinstance(base, memoryview):
+        owner = base.obj if base.obj is not None else base
+        return cur, owner, max(int(cur.nbytes), int(base.nbytes), len(owner) if isinstance(owner, (bytes, bytearray)) else 0)
+    if isinstance(base, (bytes, bytearray)):
+        return cur, base, max(int(cur.nbytes), len(base))
+    return cur, cur, int(cur.nbytes)
+
+
 def _column_backing_bytes(data: Any, has_mut: bool, seen_ids: set[int]) -> int:
     if isinstance(data, np.ndarray):
-        if (bid := id(data)) in seen_ids: return 0
+        root_arr, root_obj, root_nbytes = _root_ndarray_backing(data)
+        if (bid := id(root_obj)) in seen_ids: return 0
         seen_ids.add(bid)
-        total = int(data.nbytes)
-        if data.dtype == object:
-            total += sum(_estimate_meta_bytes(x) for x in data.flat) if has_mut else sum(sys.getsizeof(v) for v in {id(v): v for v in data.flat if v is not None}.values())
+        total = root_nbytes
+        if root_arr.dtype == object:
+            total += sum(_estimate_meta_bytes(x) for x in root_arr.flat) if has_mut else sum(sys.getsizeof(v) for v in {id(v): v for v in root_arr.flat if v is not None}.values())
         return total
     if isinstance(data, pd.Categorical):
-        total = (int(data._codes.nbytes) if id(data._codes) not in seen_ids and not seen_ids.add(id(data._codes)) else 0)
-        if (cid := id(data.categories)) not in seen_ids: seen_ids.add(cid); total += int(data.categories.memory_usage(deep=True))
-        return total
+        return _column_backing_bytes(data._codes, False, seen_ids) + _index_backing_bytes(data.categories, {}, seen_ids)
     if isinstance(data, pd.core.arrays.BaseMaskedArray):
         return _column_backing_bytes(data._data, False, seen_ids) + _column_backing_bytes(data._mask, False, seen_ids)
     if isinstance(inner := getattr(data, "_ndarray", None), np.ndarray):
@@ -138,9 +150,24 @@ def _column_backing_bytes(data: Any, has_mut: bool, seen_ids: set[int]) -> int:
     return sum(_column_backing_bytes(b, False, seen_ids) for a in ("_data", "_mask", "_codes") if isinstance(b := getattr(data, a, None), np.ndarray)) or 64
 
 
+def _index_backing_bytes(idx: pd.Index, shared_ro: Mapping[int, tuple[Any, bool]], seen_ids: set[int]) -> int:
+    if isinstance(idx, pd.RangeIndex): return int(idx.memory_usage(deep=False))
+    if isinstance(idx, pd.MultiIndex):
+        return sum(_index_backing_bytes(lvl, shared_ro, seen_ids) for lvl in idx.levels) + sum(_column_backing_bytes(c, False, seen_ids) for c in idx.codes)
+    if isinstance(idx, pd.CategoricalIndex): return _column_backing_bytes(idx._data, False, seen_ids)
+    if (iid := id(idx)) in seen_ids: return 0
+    seen_ids.add(iid)
+    base_mem = int(idx.memory_usage(deep=True))
+    if (raw := getattr(idx, "_data", None)) is None: return base_mem
+    inner = getattr(raw, "_ndarray", raw)
+    if shared_ro and (id(raw) in shared_ro or id(inner) in shared_ro or (isinstance(inner, np.ndarray) and _lookup_verified_ro_ndarray(inner, shared_ro) is not None)):
+        return base_mem
+    return max(base_mem, _column_backing_bytes(raw, False, seen_ids))
+
+
 def _frozen_incremental_bytes(frozen: _SafeFrozenFrame, shared_ro: Mapping[int, tuple[Any, bool]], seen_ids: set[int]) -> int:
-    """Count only newly allocated non-shared backing storage, index, and attrs for probe byte budgeting."""
-    total = 128 + int(frozen.index.memory_usage(deep=True)) + (_estimate_meta_bytes(frozen.attrs) if frozen.attrs else 0)
+    """Count only newly allocated non-shared root backing storage, index, and attrs for probe byte budgeting."""
+    total = 128 + _index_backing_bytes(frozen.index, shared_ro, seen_ids) + (_estimate_meta_bytes(frozen.attrs) if frozen.attrs else 0)
     for _, data, has_mut in frozen.columns:
         inner = getattr(data, "_ndarray", data)
         if not has_mut and (id(data) in shared_ro or id(inner) in shared_ro or (isinstance(inner, np.ndarray) and _lookup_verified_ro_ndarray(inner, shared_ro) is not None)):

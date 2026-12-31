@@ -4599,3 +4599,55 @@ def test_nere3769_r1_p1_i4_reentry_lookahead_from_last_out_of_pool_bar(_nere3726
     assert "dynamic_pool_union_truncation" in bat.results[2].probe_comparisons
     assert any(s.get("check_type") == "dynamic_pool_union_truncation" for s in bat.results[2].mismatched_samples)
     assert bat.results[2].probe_comparisons == solo.probe_comparisons
+
+
+@pytest.mark.parametrize("case", ["evicted_sliced_baseline", "unshared_bytes_slice_bypass"])
+def test_nere3769_r2_p1_2_probe_budget_counts_root_backing_storage(case: str):
+    """P1-2 (R3): Root backing storage is charged on insert bypass and after upstream eviction of sliced views."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    if case == "evicted_sliced_baseline":
+        def make(value: int) -> pd.DataFrame:
+            return pd.DataFrame({"x": np.full(1024, value, dtype="float64")})
+
+        with BatchSharedCausalGateContext(max_entries=1, max_probe_cache_bytes=1024) as ctx:
+            ctx.get_or_build_baseline("old", lambda: (None, make(0)))
+            ctx.get_or_build_probe_frame(
+                "old_probe", lambda: ctx.checkout_baseline("old")[1].iloc[:2],
+            )
+            ctx.get_or_build_baseline("new", lambda: (None, make(1)))
+            cached = ctx.get_or_build_probe_frame("old_probe", lambda: None)
+            if cached is not None:
+                backing = cached["x"]._values
+                while isinstance(backing.base, np.ndarray):
+                    backing = backing.base
+                assert backing.nbytes <= ctx.probe_bytes
+            assert ctx.probe_bytes <= 1024
+    else:
+        raw_bytes = bytes(8192)
+        sliced_ro = np.frombuffer(raw_bytes, dtype=np.float64)[:2]
+        with BatchSharedCausalGateContext(max_probe_cache_bytes=1024) as ctx:
+            ctx.get_or_build_probe_frame("healthy", lambda: pd.DataFrame({"x": [1.0, 2.0]}))
+            out = ctx.get_or_build_probe_frame("big_slice", lambda: pd.DataFrame({"x": sliced_ro}, copy=False))
+            assert len(out) == 2
+            assert (ctx.probe_entries, ctx.probe_bypasses, ctx.probe_evictions) == (1, 1, 0)
+            ctx.get_or_build_probe_frame("healthy", lambda: pytest.fail("healthy entry evicted"))
+
+
+@pytest.mark.parametrize("kind", ["datetime", "timedelta"])
+def test_nere3769_r2_p1_readonly_probe_checkout_preserves_index_freq(kind: str):
+    """P1-R2-1 (R3): Isolated DatetimeIndex / TimedeltaIndex checkouts preserve .freq and .shift(1)."""
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    index = (
+        pd.date_range("2026-01-05", periods=3, freq="D")
+        if kind == "datetime"
+        else pd.timedelta_range("1D", periods=3, freq="D")
+    )
+    frame = pd.DataFrame({"x": [1, 2, 3]}, index=index)
+    with BatchSharedCausalGateContext() as ctx:
+        first = ctx.get_or_build_probe_frame("freq_k", lambda: frame)
+        hit = ctx.get_or_build_probe_frame("freq_k", lambda: pytest.fail("expected cache hit"))
+        for view in (first, hit):
+            assert view.index.freq == index.freq
+            pd.testing.assert_index_equal(view.index.shift(1), index.shift(1))
