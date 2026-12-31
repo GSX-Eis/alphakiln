@@ -150,3 +150,36 @@ def test_nonfinite_event_clock_rolls_back(tmp_path, key, clock, bad):
         spec = REGIME_EVENT_SPECS[key]
         assert conn.execute(f'SELECT title FROM {spec.table_name}').fetchall() == [
             (rows[0].split(',')[header.split(',').index('title')],)]
+
+
+@pytest.mark.parametrize("rate,bad", [("buy_rate", "Inf"), ("sell_rate", "-Inf"), ("buy_rate", "NaN")])
+def test_billboard_rejects_nonfinite_rate_in_later_partition(tmp_path, rate, bad):
+    db = tmp_path / "billboard.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE billboard_events(stock_code VARCHAR,date DATE,direction VARCHAR,"
+                     "rank INTEGER,abnormal_code VARCHAR,sales_depart_name VARCHAR,buy_value DOUBLE,"
+                     "sell_value DOUBLE,amount DOUBLE,buy_rate DOUBLE,sell_rate DOUBLE)")
+        conn.execute("INSERT INTO billboard_events VALUES ('A','2019-01-02','buy',1,'x','d',1,1,10,10,10)")
+        cols = [row[0] for row in conn.execute("DESCRIBE billboard_events").fetchall()]
+    download(tmp_path, "billboard", cols[:-2], [])
+    def partition(year, fields, row):
+        path = tmp_path / f"billboard_{year}.csv.gz"
+        pd.DataFrame([row], columns=fields).to_csv(path, index=False)
+        path.with_suffix(".manifest.json").write_text(json.dumps({
+            "validated": True, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }))
+
+    partition(2018, cols[:-2], ["B", "2018-01-02", "buy", 1, "x", "d", 2, 1, 10])
+    current = ["A", "2019-01-02", "buy", 1, "x", "d", 3, 1, 10]
+    partition(2019, cols[:-2] + [rate], [*current, bad])
+    with pytest.raises(ValueError, match="non-finite"):
+        load_history("billboard", db, tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        assert conn.execute("SELECT buy_value,buy_rate FROM billboard_events").fetchall() == [(1, 10)]
+
+    partition(2019, cols, [*current, 20, None])
+    load_history("billboard", db, tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        assert conn.execute(
+            "SELECT stock_code,buy_rate,sell_rate FROM billboard_events ORDER BY 1"
+        ).fetchall() == [("A", 30, 10), ("B", 20, 10)]

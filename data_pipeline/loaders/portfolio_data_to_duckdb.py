@@ -170,8 +170,8 @@ _SHARES_PLEDGE_PAYLOAD_COLS: tuple[str, ...] = (
     "unpledged_number",
     "is_buy_back",
 )
-_INSERT_OR_REPLACE_RE = re.compile(
-    r"^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+(?P<table>[A-Za-z_][A-Za-z0-9_]*)"
+_INSERT_RE = re.compile(
+    r"^\s*INSERT\s+(?P<replace>OR\s+REPLACE\s+)?INTO\s+(?P<table>[A-Za-z_][A-Za-z0-9_]*)"
     r"\s*\((?P<columns>[^)]+)\)",
     re.IGNORECASE,
 )
@@ -1457,17 +1457,24 @@ def _stage_portfolio_source(
     conn: duckdb.DuckDBPyConnection, spec: DatasetSpec, source_pattern: str,
 ) -> None:
     """Check one CSV snapshot before key filters, casts and whole-row EXCEPT."""
+    match = _INSERT_RE.match(spec.insert_sql)
+    if match is None:
+        raise LoaderError(f"{spec.name}: missing insert column list")
+    # Project only consumed fields so unrelated CSV values need no conversion.
+    aliases = {}
+    if spec.name == "audit_opinion_events":
+        aliases = {"source_record_id": "id", "stock_code": "code", "report_date": "end_date", "activation_date": None}
+    targets = [col.strip().strip('"').lower() for col in match["columns"].split(",")]
+    sources = {name: aliases.get(name, name) for name in targets}
+    projection = ", ".join(_quote_ident(name) for name in sources.values() if name is not None)
     conn.execute(
-        f"CREATE TEMP TABLE _portfolio_raw AS SELECT * FROM read_csv(?, {spec.csv_options})",
+        f"CREATE TEMP TABLE _portfolio_raw AS SELECT {projection} FROM read_csv(?, {spec.csv_options})",
         [source_pattern],
     )
     raw = {name.lower(): dtype for name, dtype, *_ in conn.execute("DESCRIBE _portfolio_raw").fetchall()}
-    aliases = {}
-    if spec.name == "audit_opinion_events":
-        aliases = {"source_record_id": "id", "report_date": "end_date", "activation_date": None}
     invalid = []
     for name, dtype, *_ in conn.execute(f"DESCRIBE {_quote_ident(spec.table)}").fetchall():
-        source = aliases.get(name.lower(), name.lower())
+        source = sources.get(name.lower())
         if source not in raw or dtype not in {"DATE", "TIMESTAMP", "DOUBLE", "FLOAT", "INTEGER", "BIGINT"}:
             continue
         column = _quote_ident(source)
@@ -1600,8 +1607,8 @@ def _import_pk_staged(
     enforce_calendar_coverage: bool = False,
 ) -> None:
     quoted_table = _quote_ident(spec.table)
-    match = _INSERT_OR_REPLACE_RE.match(spec.insert_sql)
-    if match is None:
+    match = _INSERT_RE.match(spec.insert_sql)
+    if match is None or not match["replace"]:
         raise LoaderError(f"{spec.name}: unexpected insert SQL shape for PK staging")
     # CTAS does not copy defaults. Leave omitted columns to the target table.
     insert_cols_sql = match["columns"]

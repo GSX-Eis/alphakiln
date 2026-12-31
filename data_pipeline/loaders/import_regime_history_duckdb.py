@@ -41,24 +41,24 @@ def load_history(kind, db, source=None):
         con.execute('SET threads=2')
         parent = attach_input_parent(con, table, bindings=bindings) if versioned else table
         cols = con.execute(f'DESCRIBE {parent}').fetchall()
-        expressions=[]
+        # A rate may first appear in a later billboard partition.
+        csv = f"read_csv(?, header=true, all_varchar=true, union_by_name={kind == 'billboard'})"
+        params = [[str(p) for p in files]]
+        available = set()
+        rates = []
+        if kind == 'billboard':
+            available = {r[0].lower() for r in con.execute(f'DESCRIBE SELECT * FROM {csv}', params).fetchall()}
+            rates = [name for name, *_ in cols if name in ('buy_rate', 'sell_rate')]
+        expressions = []
         for name, dtype, *_ in cols:
-            if kind=='billboard' and name in ['buy_rate','sell_rate']:
-                value=name.replace('_rate','_value')
-                expressions.append(f'round(100.0*CAST({value} AS DOUBLE)/nullif(CAST(amount AS DOUBLE),0),4) AS {name}')
+            if name in rates:
+                raw_rate = name if name in available else 'NULL'
+                expressions.append(f'TRY_CAST({raw_rate} AS DOUBLE) AS {name}')
             else:
                 expressions.append(f'CAST("{name}" AS {dtype}) AS "{name}"')
-        csv = 'read_csv(?, header=true, all_varchar=true)'
-        params = [[str(p) for p in files]]
-        if kind == 'billboard':
-            # The export may omit rates. Check supplied rates even though we recompute them.
-            available = {r[0].lower() for r in con.execute(f'DESCRIBE SELECT * FROM {csv}', params).fetchall()}
-            for rate in ('buy_rate', 'sell_rate'):
-                if rate in available:
-                    expressions.append(f'TRY_CAST({rate} AS DOUBLE) AS _source_{rate}')
         casts=', '.join(expressions)
         con.execute(f'CREATE TEMP TABLE incoming AS SELECT {casts} FROM {csv}', params)
-        # Validate every version, including recomputed rates, before deduplication.
+        # Validate every source version before recomputing rates or deduplicating.
         invalid = ' OR '.join(
             f'NOT isfinite("{name}")' for name, dtype, *_ in con.execute('DESCRIBE incoming').fetchall()
             if dtype in ('DOUBLE', 'FLOAT', 'DATE') or dtype.startswith('TIMESTAMP')
@@ -69,8 +69,16 @@ def load_history(kind, db, source=None):
         if kind == 'analyst':
             con.execute('CREATE TEMP TABLE dedup AS SELECT * FROM incoming QUALIFY row_number() OVER (PARTITION BY stock_code,asof_date,forecast_year_level ORDER BY source_id DESC)=1')
         else:
-            target_cols = ', '.join(f'"{name}"' for name, *_ in cols)
-            con.execute(f'CREATE TEMP TABLE dedup AS SELECT DISTINCT {target_cols} FROM incoming')
+            if rates:
+                updates = ', '.join(
+                    f"{rate}=round(100.0*CAST({rate.replace('_rate', '_value')} AS DOUBLE)"
+                    "/nullif(CAST(amount AS DOUBLE),0),4)" for rate in rates
+                )
+                con.execute(f'UPDATE incoming SET {updates}')
+                overflow = ' OR '.join(f'NOT isfinite({rate})' for rate in rates)
+                if con.execute(f'SELECT 1 FROM incoming WHERE {overflow} LIMIT 1').fetchone():
+                    raise ValueError('billboard: non-finite computed rate')
+            con.execute('CREATE TEMP TABLE dedup AS SELECT DISTINCT * FROM incoming')
             assert con.execute('SELECT count(*) FROM (SELECT stock_code,date,direction,rank,abnormal_code,sales_depart_name FROM dedup GROUP BY ALL HAVING count(*)>1)').fetchone()[0] == 0
         key = ['stock_code', day, 'forecast_year_level'] if kind == 'analyst' else ['stock_code','date','direction','rank','abnormal_code','sales_depart_name']
         source_id_key = False

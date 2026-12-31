@@ -260,3 +260,19 @@ def test_nonfinite_portfolio_replace_is_atomic(tmp_path, dataset, header, row, f
             import_dataset(conn, spec, tmp_path, True)
         assert conn.execute(f"SELECT stock_code, {nullable} FROM {spec.table}").fetchall() == [("A", None)]
         assert conn.execute("SELECT generation FROM meta.cache_revision").fetchone() == generation
+
+
+@pytest.mark.parametrize("unused", ["unused", "lineage"])
+def test_locked_shares_ignores_unused_csv_column(tmp_path, unused):
+    csv = tmp_path / "locked_shares_2024.csv"
+    csv.write_text(f"stock_code,date,num,rate1,rate2,{unused}\n"
+                   + "A,2024-01-08,10,0,,1\n" * 25000
+                   + "B,2024-01-08,10,0,,note\n")
+    with duckdb.connect() as conn:
+        if unused == "lineage":
+            conn.execute(DATASETS["locked_shares"].create_sql)
+            conn.execute("ALTER TABLE locked_shares_events ADD COLUMN lineage BIGINT DEFAULT 7")
+        import_dataset(conn, DATASETS["locked_shares"], tmp_path, False)
+        assert conn.execute(
+            "SELECT stock_code, rate2 FROM locked_shares_events ORDER BY 1"
+        ).fetchall() == [("A", None), ("B", None)]
