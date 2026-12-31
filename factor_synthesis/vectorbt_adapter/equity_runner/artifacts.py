@@ -373,6 +373,8 @@ def _extract_ratios(portfolio: Any, freq: Any, year_freq: Any, max_dd: float, an
             status, reason = "undefined", "all_returns_missing"
         elif n_obs < (1 if key == "calmar_ratio" else 2):
             status, reason = "insufficient_sample", "too_few_returns"
+        elif key == "calmar_ratio" and np.isnan(annual_ret) and getattr(portfolio, "has_nonpositive_nav", False):
+            status, reason = "undefined", "nonpositive_futures_nav"
         elif key == "sharpe_ratio" and np.all(observed == observed[0]):
             status, reason = "undefined", "zero_volatility"
         else:
@@ -418,7 +420,7 @@ def extract_results(
             pd.DatetimeIndex(portfolio.wrapper.index)
         )
         total_ret = _scalar(portfolio.total_return())
-        annual_ret = _scalar(portfolio.annualized_return(year_freq=year_freq))
+        annual_ret = _scalar(portfolio.annualized_return(year_freq=year_freq), default=np.nan)
         max_dd = _scalar(_max_drawdown(portfolio))
         ratios = _extract_ratios(portfolio, freq, year_freq, max_dd, annual_ret)
         for key, detail in ratios["metric_status"].items():
@@ -431,7 +433,7 @@ def extract_results(
             if isinstance(ar, pd.Series) and not ar.empty:
                 for k, v in ar.items():
                     year = k.year if hasattr(k, "year") else int(k)
-                    annual_rets[year] = None if pd.isna(v) else float(v)
+                    annual_rets[year] = None if pd.isna(v) or not np.isfinite(v) else float(v)
             else:
                 runner.logger.warning(
                     f"[VectorBT] annual_returns() returned empty: type={type(ar)}, value={ar}"
@@ -459,7 +461,7 @@ def extract_results(
         )
 
         results = {
-            "annual_return": float(annual_ret),
+            "annual_return": annual_ret if np.isfinite(annual_ret) else None,
             "total_return": float(total_ret),
             **ratios,
             "max_drawdown": float(max_dd),
@@ -1438,9 +1440,11 @@ def format_results(results: Dict[str, Any]) -> str:
     else:
         header = "📊 VectorBT 回测结果:"
 
+    annual = results.get("annual_return")
+    annual_text = f"{annual:.1%}" if annual is not None and np.isfinite(annual) else "N/A"
     lines = [
         header,
-        f"  年化收益: {results.get('annual_return', 0) * 100:.1f}%",
+        f"  年化收益: {annual_text}",
         f"  夏普比率: {ratio_text('sharpe_ratio')}",
         f"  Calmar比率: {ratio_text('calmar_ratio')}",
         f"  Sortino比率: {ratio_text('sortino_ratio')}",

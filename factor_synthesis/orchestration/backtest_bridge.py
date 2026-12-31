@@ -32,7 +32,7 @@ from factor_synthesis.vectorbt_adapter.utils import (
     compute_rebalance_dates, parse_output_format, parse_rebalance_freq,
     parse_score_source, parse_weighting_scheme,
 )
-from utils.contracts.execution_result import backtest_metric_errors, comparable_ratio
+from utils.contracts.execution_result import backtest_metric_errors, comparable_ratio, ratio_status
 from utils.market_db.identity import market_db_identity
 from utils.time_axis import Frequency
 
@@ -1583,6 +1583,15 @@ def validate_synthesis_backtest_outcomes(
         tid = str(item.get("trial_id") or "").strip()
         has_error = "error" in item and item.get("error") is not None
         missing_metrics = backtest_metric_errors(item)
+        if (
+            missing_metrics == ["annual_return"]
+            and "annual_return" in item
+            and item["annual_return"] is None
+            and item["max_drawdown"] <= -1.0
+            and (calmar := ratio_status(item, "calmar_ratio")).get("status") == "undefined"
+            and calmar.get("reason") == "nonpositive_futures_nav"
+        ):
+            missing_metrics = []
         if has_error or missing_metrics or "error" in item:
             reason = (
                 str(item.get("error"))

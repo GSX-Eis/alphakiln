@@ -501,24 +501,26 @@ def _active_metrics(
     candidate_returns: pd.Series,
     benchmark_returns: pd.Series,
     benchmark_name: str,
+    periods_per_year: float = 252.0,
 ) -> Dict[str, Any]:
     aligned = pd.concat(
         [candidate_returns, benchmark_returns], axis=1, join="inner"
     ).dropna()
     if aligned.empty:
         return {}
-    active = aligned.iloc[:, 0] - aligned.iloc[:, 1]
-    tracking_error = (
-        float(active.std(ddof=1) * np.sqrt(252)) if len(active) > 1 else None
-    )
-    active_return = float((1.0 + active).prod() ** (252 / len(active)) - 1.0)
+    with np.errstate(over="ignore", invalid="ignore"):
+        active = aligned.iloc[:, 0] - aligned.iloc[:, 1]
+        tracking_error = active.std(ddof=1) * np.sqrt(periods_per_year) if len(active) > 1 else np.nan
+        growth = (1.0 + active).prod(skipna=False)
+        active_return = np.power(growth, periods_per_year / len(active)) - 1.0 if growth > 0 else np.nan
+        information_ratio = (
+            active_return / tracking_error if 0 < tracking_error < np.inf else np.nan
+        )
     return {
         "benchmark": benchmark_name,
-        "annual_active_return": active_return,
-        "tracking_error": tracking_error,
-        "information_ratio": active_return / tracking_error
-        if tracking_error and tracking_error > 0
-        else None,
+        "annual_active_return": float(active_return) if np.isfinite(active_return) else None,
+        "tracking_error": float(tracking_error) if np.isfinite(tracking_error) else None,
+        "information_ratio": float(information_ratio) if np.isfinite(information_ratio) else None,
         "comparison_start": str(pd.Timestamp(aligned.index.min()).date()),
         "comparison_end": str(pd.Timestamp(aligned.index.max()).date()),
         "observations": int(len(aligned)),

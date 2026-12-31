@@ -308,3 +308,25 @@ def test_portfolio_audit_sparse_export_matches_dense_stack(
     }
     manifest_disk = json.loads(Path(artifact["manifest_path"]).read_text(encoding="utf-8"))
     assert manifest_disk == expected_manifest
+
+
+@pytest.mark.parametrize("loss,n", [(-1.2, 1), (-1., 2), (-1.2, 5), (1e12, 2)])
+def test_active_metrics_undefined_compounding(loss, n):
+    from factor_synthesis.vectorbt_adapter.benchmark_suite import _active_metrics
+
+    active = pd.Series([loss] + [0.] * (n - 1))
+    result = _active_metrics(active, active * 0., "baseline")
+    assert result["annual_active_return"] is None
+    assert result["information_ratio"] is None
+    if n > 1:
+        assert result["tracking_error"] == pytest.approx(active.std() * np.sqrt(252))
+    json.dumps(result, allow_nan=False)
+
+
+def test_active_metrics_positive_compounding():
+    from factor_synthesis.vectorbt_adapter.benchmark_suite import _active_metrics
+
+    result = _active_metrics(pd.Series([0.1, -0.2]), pd.Series([0., 0.]), "baseline", periods_per_year=2.)
+    assert result["annual_active_return"] == pytest.approx(-0.12)
+    assert result["tracking_error"] == pytest.approx(0.3)
+    assert result["information_ratio"] == pytest.approx(-0.4)
