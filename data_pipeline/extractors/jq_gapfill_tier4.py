@@ -289,11 +289,31 @@ def _extract_index_futures(backend: JqTier4Backend, cfg: Mapping[str, Any], stat
     stats.api_calls += 1
     if px is None or px.empty: return []
     stats.api_raw_rows += len(px)
-    if "code" not in px.columns:
-        if not any(c in px.columns for c in ("time", "date", "trade_date")):
-            px = px.reset_index().rename(columns={px.index.name or "index": "time"})
-        if len(contracts) == 1: px["code"] = contracts[0]
-    time_col = next((c for c in ("time", "date", "trade_date") if c in px.columns), px.columns[0])
+    if not any(c in px.columns for c in ("time", "date", "trade_date")):
+        first_idx = (
+            None
+            if isinstance(px.index, (pd.RangeIndex, pd.MultiIndex))
+            else next((v for v in px.index if not _is_null(v)), None)
+        )
+        is_int_idx = first_idx is not None and not isinstance(first_idx, bool) and pd.api.types.is_integer(first_idx)
+        has_valid_idx_val = (
+            first_idx is not None
+            and (not is_int_idx or 10000101 <= int(first_idx) <= 99991231)
+            and _parse_date(first_idx) is not None
+        )
+        if isinstance(px.index, pd.DatetimeIndex) or px.index.name in ("time", "date", "trade_date") or has_valid_idx_val:
+            idx_vals = px.index
+            px = px.reset_index(drop=True)
+            px["time"] = idx_vals
+    if "code" not in px.columns and len(contracts) == 1:
+        px = px.copy()
+        px["code"] = contracts[0]
+    time_col = next((c for c in ("time", "date", "trade_date") if c in px.columns), None)
+    if time_col is None:
+        raise ValueError(
+            f"Index futures price frame missing date column or date index "
+            f"(columns={list(px.columns)!r}, index={type(px.index).__name__})"
+        )
     out: List[Dict[str, Any]] = []
     for r in px.to_dict("records"):
         cid, td = _parse_str(r.get("code")), _parse_date(r.get(time_col))

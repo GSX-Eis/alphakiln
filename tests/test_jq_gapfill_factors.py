@@ -1450,6 +1450,92 @@ def test_nere3756_r1_p1_1_default_plan_counts_listing_api(
     assert json.loads((tmp_path / f"{mode}.result.json").read_text(encoding="utf-8"))["api_calls"] == expected_api_calls
 
 
+@pytest.mark.parametrize(
+    ("case_id", "include_trade_days", "include_stocks", "inject_trade_days_fn", "inject_stocks_fn", "skip_bounds", "expected_calls", "expected_api_calls"),
+    [
+        ("omit_both_remote", False, False, False, False, False, ["trade_days", "stock_master", "factor_values"], 3),
+        ("omit_trade_days_injected_stocks_skip_bounds", False, False, False, True, True, ["trade_days", "injected_stocks", "factor_values"], 2),
+        ("explicit_trade_days_omit_stocks", True, False, False, False, False, ["stock_master", "factor_values"], 2),
+        ("explicit_both_skip_bounds", True, True, False, False, True, ["factor_values"], 1),
+        ("injected_trade_days_explicit_stocks_skip_bounds", False, True, True, False, True, ["injected_trade_days", "factor_values"], 1),
+    ],
+)
+def test_nere3772_p1_7_c3_run_remote_extraction_counts_auto_trade_days_api_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+    include_trade_days: bool,
+    include_stocks: bool,
+    inject_trade_days_fn: bool,
+    inject_stocks_fn: bool,
+    skip_bounds: bool,
+    expected_calls: list[str],
+    expected_api_calls: int,
+) -> None:
+    """NERE-3772 P1-7 (C3, I2): count default remote get_trade_days calls symmetrically with get_all_securities."""
+    from types import SimpleNamespace
+
+    days = [date(2020, 1, 10), date(2020, 1, 13)]  # Friday -> Monday across weekend
+    stock = _make_stocks(1)[0]
+    calls: list[str] = []
+
+    def remote_trade_days(start_date: str, end_date: str) -> list[date]:
+        assert (start_date, end_date) == ("2020-01-10", "2020-01-13")
+        calls.append("trade_days")
+        return list(days)
+
+    def remote_securities(**_: Any) -> pd.DataFrame:
+        calls.append("stock_master")
+        return pd.DataFrame({"start_date": ["2020-01-01"], "end_date": ["2200-01-01"]}, index=[stock])
+
+    def injected_trade_days(start_date: str, end_date: str) -> list[date]:
+        calls.append("injected_trade_days")
+        return list(days)
+
+    def injected_stocks(start_date: str, end_date: str) -> list[str]:
+        calls.append("injected_stocks")
+        return [stock]
+
+    def get_factors(*, securities: list[str], factors: list[str], **_: Any) -> dict[str, pd.DataFrame]:
+        calls.append("factor_values")
+        frame = pd.DataFrame([[1.0], [2.0]], index=days, columns=securities)
+        return dict.fromkeys(factors, frame)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "jqdata",
+        SimpleNamespace(get_trade_days=remote_trade_days, get_all_securities=remote_securities),
+    )
+
+    cfg_dict: dict[str, Any] = {
+        "chunk_id": case_id,
+        "start_date": "2020-01-10",
+        "end_date": "2020-01-13",
+    }
+    if include_trade_days:
+        cfg_dict["trade_days"] = [d.isoformat() for d in days]
+    if include_stocks:
+        cfg_dict["stocks"] = [stock]
+    if skip_bounds:
+        cfg_dict["skip_listing_bounds"] = True
+
+    cfg_path = tmp_path / f"{case_id}.config.json"
+    cfg_path.write_text(json.dumps(cfg_dict, sort_keys=True), encoding="utf-8")
+
+    sidecar = run_remote_extraction(
+        cfg_path,
+        get_factor_values_fn=get_factors,
+        trade_days_fn=injected_trade_days if inject_trade_days_fn else None,
+        active_stocks_fn=injected_stocks if inject_stocks_fn else None,
+    )
+    assert calls == expected_calls
+    assert sidecar["rows"] == len(days)
+    assert sidecar["api_calls"] == expected_api_calls
+    persisted = json.loads((tmp_path / f"{case_id}.result.json").read_text(encoding="utf-8"))
+    assert persisted["api_calls"] == expected_api_calls
+
+
+
 
 
 

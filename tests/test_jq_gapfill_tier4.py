@@ -666,3 +666,111 @@ def test_nere3756_cb10_mid_run_appearing_target_fails_closed_without_stray_artif
     assert not pq_path.exists()
     assert not list(tmp_path.glob("*.tmp*"))
 
+
+# ---------------------------------------------------------------------------
+# NERE-3772 P1-3 (C1/C2, I2): Index futures date-index extraction & fail-closed
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "datetime_index_with_code",
+        "str_date_index_with_code",
+        "datetime_index_no_code_single_contract",
+        "int_yyyymmdd_index_no_code_single_contract",
+        "int_yyyymmdd_index_with_code",
+        "explicit_time_and_code",
+        "datetime_index_named_code_with_code_col",
+    ],
+)
+def test_nere3772_p1_3_c1_index_futures_date_index_and_code_layouts(layout: str) -> None:
+    """NERE-3772 C1 (I2): decouple date-index extraction from code backfill across cross-holiday/weekend dates."""
+    code = "IF2603.CCFX"
+    days = ["2025-12-31", "2026-01-05"]  # Crosses New Year holiday + weekend
+    int_days = [20251231, 20260105]
+    sec = pd.DataFrame([{"start_date": "2025-07-01", "end_date": "2026-03-20"}], index=pd.Index([code], name="code"))
+
+    if layout == "datetime_index_with_code":
+        px = pd.DataFrame(
+            {"code": [code, code], "open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
+            index=pd.DatetimeIndex(days),
+        )
+    elif layout == "str_date_index_with_code":
+        px = pd.DataFrame(
+            {"code": [code, code], "open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
+            index=pd.Index(days),
+        )
+    elif layout == "datetime_index_no_code_single_contract":
+        px = pd.DataFrame(
+            {"open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
+            index=pd.DatetimeIndex(days),
+        )
+    elif layout == "int_yyyymmdd_index_no_code_single_contract":
+        px = pd.DataFrame(
+            {"open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
+            index=pd.Index(int_days),
+        )
+    elif layout == "int_yyyymmdd_index_with_code":
+        px = pd.DataFrame(
+            {"code": [code, code], "open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
+            index=pd.Index(int_days),
+        )
+    elif layout == "datetime_index_named_code_with_code_col":
+        px = pd.DataFrame(
+            {"code": [code, code], "open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
+            index=pd.DatetimeIndex(days, name="code"),
+        )
+    else:
+        px = pd.DataFrame(
+            {"time": days, "code": [code, code], "open": [4000.0, 4010.0], "close": [4005.0, 4020.0]}
+        )
+
+    orig_cols, orig_index = list(px.columns), px.index.copy()
+
+    class _PreserveIndexBackend(FakeTier4Backend):
+        def get_price(self, security: Sequence[str], **kwargs: Any) -> pd.DataFrame:
+            return px
+
+    table, meta = t4.extract_chunk(
+        {"dataset": "alt.derivatives_index_futures_1d", "start_date": "2025-12-31", "end_date": "2026-01-06", "product_root": "IF"},
+        backend=_PreserveIndexBackend(futures_securities=sec, futures_prices=px),
+    )
+    rows = table.to_pylist()
+    assert meta["rows"] == 2
+    assert meta["quarantined_rows"] == 0
+    assert [r["contract_id"] for r in rows] == [code, code]
+    assert [r["trade_date"] for r in rows] == [date(2025, 12, 31), date(2026, 1, 5)]
+    assert [r["close"] for r in rows] == [pytest.approx(4005.0), pytest.approx(4020.0)]
+    # Caller's price frame must never be mutated in-place.
+    assert list(px.columns) == orig_cols
+    assert px.index.equals(orig_index)
+
+
+@pytest.mark.parametrize(
+    "bad_index",
+    [
+        pytest.param(pd.RangeIndex(0, 2), id="range_0_2"),
+        pytest.param(pd.RangeIndex(2024, 2026), id="range_year_like_2024_2026"),
+        pytest.param(pd.Index([2024, 2025]), id="int_year_like_2024_2025"),
+        pytest.param(pd.Index(["not-a-date", "bad-date"]), id="non_date_strings"),
+    ],
+)
+def test_nere3772_p1_3_c2_index_futures_missing_date_fails_closed(bad_index: pd.Index) -> None:
+    """NERE-3772 C2 (I2): fail closed with ValueError when neither date column nor date index is present."""
+    code = "IF2603.CCFX"
+    sec = pd.DataFrame([{"start_date": "2025-07-01", "end_date": "2026-03-20"}], index=pd.Index([code], name="code"))
+    px = pd.DataFrame(
+        {"code": [code, code], "open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
+        index=bad_index,
+    )
+
+    class _PreserveIndexBackend(FakeTier4Backend):
+        def get_price(self, security: Sequence[str], **kwargs: Any) -> pd.DataFrame:
+            return px
+
+    with pytest.raises(ValueError, match="missing date"):
+        t4.extract_chunk(
+            {"dataset": "alt.derivatives_index_futures_1d", "start_date": "2025-12-31", "end_date": "2026-01-06", "product_root": "IF"},
+            backend=_PreserveIndexBackend(futures_securities=sec, futures_prices=px),
+        )
+
+
