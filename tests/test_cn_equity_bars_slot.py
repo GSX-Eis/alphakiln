@@ -523,6 +523,44 @@ def test_split_week_halts(base_mini_db, base_calendar, tmp_path, halt_days, expe
             assert not signal(anchor).loc[0, 'is_complete']
 
 
+@pytest.mark.parametrize('absent', [False, True])
+def test_full_halt_with_constant_factor(base_mini_db, base_calendar, tmp_path, absent):
+    """NERE-3826: the native weekly quote must not survive a confirmed full halt."""
+    inst = '000001.XSHE'
+    start, anchor, end = map(pd.Timestamp, ('2026-01-05 01:30Z', '2026-01-09 07:00Z', '2026-01-16 07:00Z'))
+    db = _clone_db(base_mini_db, tmp_path / 'halt.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        conn.execute('UPDATE equity_adjustment_factors_1d SET factor=1 WHERE instrument_id=?', [inst])
+        conn.execute("UPDATE equity_daily_limits_and_halt SET paused=TRUE "
+                     "WHERE instrument_id=? AND trade_date<='2026-01-09'", [inst])
+        if absent:
+            sql = 'DELETE FROM market_bars_1d'
+        else:
+            for col in ('open', 'high', 'low', 'close'):
+                conn.execute(f'ALTER TABLE market_bars_1d ALTER COLUMN {col} DROP NOT NULL')
+            sql = 'UPDATE market_bars_1d SET open=NULL, high=NULL, low=NULL, close=NULL, volume=0, money=0'
+        conn.execute(sql + ' WHERE instrument_id=? AND timestamp_utc<=?', [inst, anchor])
+        feed = build_cn_equity_bars(conn, calendar=base_calendar).bar_feed
+        kw = dict(start_utc=start, end_utc=anchor)
+        prefix = feed.read_signal_bars([inst], '1w', as_of_utc=anchor, **kw)
+        row = prefix.iloc[0]
+        assert row.timestamp_utc == anchor and row[['open', 'high', 'low', 'close']].isna().all()
+        assert row.volume == row.money == 0 and row.paused == 1 and not row.is_complete
+        raw = feed.read_execution_bars([inst], '1w', **kw)
+        assert raw.loc[0, 'close'] == 20 and raw.loc[0, 'is_complete']
+
+        conn.execute('UPDATE market_bars_1w SET close=1e6 WHERE timestamp_utc>?', [anchor])
+        bars = feed.read_signal_bars([inst], '1w', start_utc=start, end_utc=end, as_of_utc=end)
+        pd.testing.assert_frame_equal(bars.iloc[:1], prefix)
+        assert bars.timestamp_utc.tolist() == [anchor, end]
+        assert bars.loc[1, 'close'] == 1e6 and bars.loc[1, 'paused'] == 0 and bars.loc[1, 'is_complete']
+
+        # A missing status is not evidence that the entire week was halted.
+        conn.execute("DELETE FROM equity_daily_limits_and_halt WHERE instrument_id=? AND trade_date='2026-01-06'", [inst])
+        partial = feed.read_signal_bars([inst], '1w', as_of_utc=anchor, **kw)
+        assert partial.loc[0, 'close'] == 20 and partial.loc[0, 'is_complete']
+
+
 @pytest.mark.parametrize(('full_halt', 'volume'), [(False, None), (True, None), (False, 0)])
 def test_split_week_halt_placeholder_without_factor(base_mini_db, tmp_path, full_halt, volume):
     inst = '000001.XSHE'
