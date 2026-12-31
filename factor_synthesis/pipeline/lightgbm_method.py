@@ -32,6 +32,7 @@ Intentional LightGBM-specific differences (NOT alignment bugs):
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any, Dict, NamedTuple, Optional, Tuple, Unpack
 
@@ -59,6 +60,7 @@ from .dynamic_blend import (
 )
 
 # [ALIGNED] Import shared utilities from lasso_method to avoid duplication
+from utils.config.schemas.synthesis import validate_synthesis_options
 from utils.strategy_kernel import (
     preprocess_cross_section_series, standardize_composite_scores,
 )
@@ -718,6 +720,8 @@ def run_lightgbm_synthesis(
         composite_series: Synthesized factor Series
         model_info: Model information dict
     """
+    if isinstance(config, Mapping):
+        validate_synthesis_options(config)
     factor_df, config = bind_synthesis_panel(
         synthesizer, factor_df, config, market_inputs, forward_returns, method="lightgbm",
     )

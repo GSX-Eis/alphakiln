@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from examples.synthesis_demo import METHODS, run_demo, synthetic_panel, synthetic_price_panel
+from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
 from tools.demo_cli import main
 
 
@@ -1112,7 +1113,6 @@ def test_public_linear_preset_reaches_ic_fit(name, monkeypatch):
 def test_public_ranker_preset_reaches_native_fit(tmp_path, monkeypatch, runtime):
     from factor_synthesis.pipeline import run_lightgbm_synthesis
     from factor_synthesis.qlib_adapter.cv_metrics import CVMetricEvaluator
-    from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
     from utils.config.schemas.synthesis import load_synthesis_config_dict
 
     cfg, args = _public_training_case("lightgbm")
@@ -1238,6 +1238,30 @@ def test_public_linear_metric_is_honored_or_rejected(tmp_path):
         assert info["cv_metric"] == "gt_score"
 
 
+@pytest.mark.parametrize("key", ["monotone_constraints_method", "sample_weight_method", "label_type"])
+def test_lightgbm_direct_api_rejects_unsupported_options(key):
+    with pytest.raises(ValueError, match=key):
+        QlibLGBWrapper({"objective": "lambdarank", key: "unsupported_value"})
+
+
+@pytest.mark.parametrize("key,value", [
+    ("sample_weight_method", "return_magnitdue"),
+    ("monotone_constraints_method", "bogus"),
+    ("label_type", "bogus"),
+])
+def test_lightgbm_pipeline_rejects_unsupported_options(key, value):
+    from factor_synthesis.pipeline import run_lightgbm_synthesis
+
+    cfg, args = _public_training_case("lightgbm")
+    cfg.update(lgb_enable_param_search=False, lgb_n_jobs=1, lgb_n_estimators=2)
+    cfg[key] = value
+    with pytest.raises(ValueError, match=key):
+        run_lightgbm_synthesis(*args, cfg)
+    # Reject invalid options even before attempting to load a missing panel.
+    with pytest.raises(ValueError, match=key):
+        run_lightgbm_synthesis(args[0], None, *args[2:], cfg)
+
+
 def test_public_ranker_rejects_unsupported_python_strategy():
     from factor_synthesis.pipeline import run_lightgbm_synthesis
 
@@ -1288,8 +1312,6 @@ def test_public_linear_gt_score_reranks(name):
 
 
 def test_ranker_search_options_when_disabled():
-    from factor_synthesis.qlib_adapter.qlib_lgb_model import QlibLGBWrapper
-
     cfg = dict(lgb_enable_param_search=False, lgb_search_cv_folds=1)
     with pytest.raises(ValueError, match="lgb_search_strategy"):
         QlibLGBWrapper(dict(cfg, lgb_search_strategy="random"))
