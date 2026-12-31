@@ -28,8 +28,13 @@ from factor_synthesis.vectorbt_adapter.benchmark_suite import (
     winsorized_zscore_panel,
 )
 from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+from factor_synthesis.vectorbt_adapter.utils import (
+    compute_rebalance_dates, parse_output_format, parse_rebalance_freq,
+    parse_score_source, parse_weighting_scheme,
+)
 from utils.contracts.execution_result import backtest_metric_errors, comparable_ratio
 from utils.market_db.identity import market_db_identity
+from utils.time_axis import Frequency
 
 from .rebalance_plan import UnifiedRebalancePlanError, compare_rebalance_schedules
 
@@ -639,9 +644,9 @@ def _check_first_bar_prewindow_signal(
     """Reject A5 when bundle replay can read a pre-window signal on a first-bar rebalance."""
     if frequency != "1d" or price_wide.empty:
         return None
-    from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates
     from utils.strategy_kernel import model_for_date
 
+    rebalance_freq = parse_rebalance_freq(top_k_cfg.get("rebalance_freq"))
     price_idx = pd.DatetimeIndex(price_wide.index)
     provider = SlotDataProvider(slot=slot, frequency=frequency)
     try:
@@ -689,12 +694,11 @@ def _check_first_bar_prewindow_signal(
                     pool_dates = [d for i, d in enumerate(pool_dates) if i % holding_period == 0]
                 rebalance_set = {pd.Timestamp(d).normalize() for d in pool_dates}
             else:
-                rebalance_freq = str(top_k_cfg.get("rebalance_freq") or "weekly")
                 raw_nth = top_k_cfg.get("nth_trading_day", 3)
                 if isinstance(raw_nth, bool) or not isinstance(raw_nth, (int, np.integer)):
                     return "first_bar_prewindow_signal_mismatch"
                 nth_trading_day = int(raw_nth)
-                if nth_trading_day <= 0 or rebalance_freq not in ("daily", "weekly", "monthly"):
+                if nth_trading_day <= 0:
                     return "first_bar_prewindow_signal_mismatch"
                 aligned_cal = cal.align(price_wide).index
                 rebalance_dates = compute_rebalance_dates(
@@ -854,6 +858,19 @@ def _rebalance_plan_diagnostic(
     )
 
 
+def validate_backtest_options(config: Mapping[str, Any], frequency: str) -> str:
+    """Check runtime options before score reuse or a missing bundle can mask them."""
+    top = config.get("performance_evaluation", {}).get("top_k_strategy", {})
+    parse_score_source(top.get("score_source", "bundle"))
+    weighting = top.get("weighting")
+    if isinstance(weighting, Mapping):
+        parse_weighting_scheme(weighting.get("scheme", "equal"))
+    parse_output_format(config.get("output_settings", {}).get("alignment_output_format", "parquet"))
+    return parse_rebalance_freq(
+        top.get("rebalance_freq"), intraday=Frequency.parse(frequency).kind == "intraday",
+    )
+
+
 def run_vectorbt_backtest(
     synth: Any,
     factor_df: pd.DataFrame,
@@ -866,6 +883,8 @@ def run_vectorbt_backtest(
 ) -> None:
     """Run VectorBT Top-K strategy backtest(s) for a synthesized factor."""
     try:
+        freq_arg = getattr(synth, "frequency", "1d")
+        rebalance_freq = validate_backtest_options(synth.config, freq_arg)
         pe_config = synth.config.get("performance_evaluation", {})
         top_k_cfg = pe_config.get("top_k_strategy", {})
         plan = getattr(synth, "_active_rebalance_plan", None)
@@ -1122,8 +1141,6 @@ def run_vectorbt_backtest(
                 ):
                     runner_extra_kwargs["preloaded_factor_cache"] = preloaded_factor_cache
 
-        rebalance_freq = str(top_k_cfg.get("rebalance_freq") or "weekly")
-        freq_arg = getattr(synth, "frequency", "1d")
         store_arg = getattr(synth, "factor_values_store", None)
         identities_arg = getattr(synth, "factor_identities", None)
         fp_instruments = sorted(
@@ -1310,9 +1327,6 @@ def run_vectorbt_backtest(
                 and save_alignment_data
                 and synthesis_method == "lasso"
             ):
-                snapshot_suffix = (
-                    "parquet" if alignment_output_format == "parquet" else "csv"
-                )
                 snapshot_path = (
                     Path(
                         output_cfg.get(
@@ -1320,7 +1334,7 @@ def run_vectorbt_backtest(
                         )
                     )
                     / experiment_name
-                    / f"factor_values_snapshot.{snapshot_suffix}"
+                    / f"factor_values_snapshot.{alignment_output_format}"
                 )
                 merge_replay_scores_into_parent_cache(
                     synth._composite_cache_path(method_name), snapshot_path

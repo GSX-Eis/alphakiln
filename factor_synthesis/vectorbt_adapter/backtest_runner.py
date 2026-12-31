@@ -32,6 +32,9 @@ from ..portfolio_plugins import get_position_plugin, get_strategy_plugin
 from .utils import (
     build_trading_calendar,
     compute_rebalance_dates,
+    parse_output_format,
+    parse_rebalance_freq,
+    parse_score_source,
 )
 from ..core.calendar_skip import (
     SkipRules,
@@ -242,7 +245,7 @@ class VectorBTBacktestRunner:
         self.pretrade_fixed_targets = bool(
             top_k_cfg.get("pretrade_fixed_targets", False)
         )
-        self.score_source = str(top_k_cfg.get("score_source", "bundle"))
+        self.score_source = parse_score_source(top_k_cfg.get("score_source", "bundle"))
         self.all_equal_weight = bool(top_k_cfg.get("all_equal_weight", False))
         strategy_cfg = top_k_cfg.get("strategy_plugin") or {}
         if not isinstance(strategy_cfg, dict):
@@ -394,7 +397,7 @@ class VectorBTBacktestRunner:
             alignment_output_dir or "outputs/synthesis/alignment"
         )
         self.experiment_name = experiment_name or "unnamed_experiment"
-        self.alignment_output_format = alignment_output_format
+        self.alignment_output_format = parse_output_format(alignment_output_format)
         self._alignment_writer: Optional[AlignmentDataWriter] = None
 
         # Verbose alignment logging (default: OFF to reduce log noise)
@@ -459,7 +462,13 @@ class VectorBTBacktestRunner:
                 - trade_count: Number of trades
                 - portfolio: VectorBT Portfolio object (for advanced analysis)
         """
-        unified_plan = self.config.get("top_k_strategy", {}).get("rebalance_plan") == "unified"
+        top = self.config.get("top_k_strategy", {})
+        intraday = Frequency.parse(self.frequency).kind == "intraday"
+        rebalance_freq = parse_rebalance_freq(
+            top.get("rebalance_freq") if rebalance_freq is None else rebalance_freq,
+            intraday=intraday,
+        )
+        unified_plan = top.get("rebalance_plan") == "unified"
         if unified_plan and rebalance_dates is None:
             raise ValueError("Unified rebalance plan requires explicit rebalance_dates from rolling synthesis")
         no_planned_rebalances = unified_plan and rebalance_dates is not None and len(rebalance_dates) == 0
@@ -620,10 +629,6 @@ class VectorBTBacktestRunner:
                 "[QUALITY_FILTER] PIT dividend quality applied: %s",
                 self._quality_filter_diagnostics,
             )
-        intraday = Frequency.parse(self.frequency).kind == "intraday"
-        if rebalance_freq is None:
-            top = self.config.get("top_k_strategy", {})
-            rebalance_freq = (top.get("rebalance_freq") if intraday else None) or "weekly"
         if rebalance_dates is None:
             rebalance_dates = self._load_strategy_rebalance_dates()
             if intraday and rebalance_dates is not None:
@@ -655,33 +660,32 @@ class VectorBTBacktestRunner:
                 else:
                     rebalance_dates = all_pool_dates
                 no_planned_rebalances = intraday and not rebalance_dates
-            elif intraday and rebalance_freq in ("daily", "weekly", "monthly"):
+            elif rebalance_freq == "bar":
+                step = max(1, int(self.holding_period or 1))
+                rebalance_dates = [d.to_pydatetime() for d in common_dates[::step]]
+            elif intraday:
                 rebalance_dates = self._slot_provider.intraday_rebalance_dates(
                     market_calendar, common_dates, rebalance_freq, self.nth_trading_day,
                 )
                 no_planned_rebalances = not rebalance_dates
             elif self.frequency != "1d" or common_dates.tz is not None:
-                step = max(1, int(self.holding_period or 1))
-                if rebalance_freq in ("daily", "weekly", "monthly"):
-                    naive_idx = (
-                        common_dates.tz_convert("UTC").tz_localize(None)
-                        if common_dates.tz is not None
-                        else common_dates
-                    )
-                    rebalance_dates = compute_rebalance_dates(
-                        naive_idx,
-                        start_date=naive_idx.min(),
-                        end_date=naive_idx.max(),
-                        rebalance_freq=rebalance_freq,
-                        nth_trading_day=self.nth_trading_day,
-                    )
-                    if common_dates.tz is not None:
-                        rebalance_dates = [
-                            pd.Timestamp(d).tz_localize("UTC").to_pydatetime()
-                            for d in rebalance_dates
-                        ]
-                else:
-                    rebalance_dates = [d.to_pydatetime() for d in common_dates[::step]]
+                naive_idx = (
+                    common_dates.tz_convert("UTC").tz_localize(None)
+                    if common_dates.tz is not None
+                    else common_dates
+                )
+                rebalance_dates = compute_rebalance_dates(
+                    naive_idx,
+                    start_date=naive_idx.min(),
+                    end_date=naive_idx.max(),
+                    rebalance_freq=rebalance_freq,
+                    nth_trading_day=self.nth_trading_day,
+                )
+                if common_dates.tz is not None:
+                    rebalance_dates = [
+                        pd.Timestamp(d).tz_localize("UTC").to_pydatetime()
+                        for d in rebalance_dates
+                    ]
             else:
                 # Fallback: compute rebalance dates from trading calendar
                 trading_calendar = build_trading_calendar(price_aligned, calendar=self._trading_calendar())

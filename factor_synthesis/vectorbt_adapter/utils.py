@@ -11,6 +11,31 @@ import pandas as pd
 import numpy as np
 
 
+def _choice(name: str, value: object, allowed: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
+    return value
+
+
+def parse_rebalance_freq(value: object, *, intraday: bool = False) -> str:
+    allowed = ("daily", "weekly", "monthly")
+    if intraday:
+        allowed += ("bar",)
+    return _choice("rebalance_freq", "weekly" if value is None else value, allowed)
+
+
+def parse_score_source(value: object) -> str:
+    return _choice("score_source", value, ("bundle", "input_factor"))
+
+
+def parse_weighting_scheme(value: object) -> str:
+    return _choice("weighting.scheme", value, ("equal", "signal", "raw_score", "inverse_vol", "mvo"))
+
+
+def parse_output_format(value: object) -> str:
+    return _choice("output_format", value, ("parquet", "csv"))
+
+
 def build_trading_calendar(price_df: pd.DataFrame, *, calendar=None, slot=None) -> pd.DatetimeIndex:
     """Validate observations against the independent calendar and expose sessions."""
     if calendar is None and slot is not None:
@@ -23,6 +48,7 @@ def build_trading_calendar(price_df: pd.DataFrame, *, calendar=None, slot=None) 
 
 def intraday_rebalance_sessions(calendar, frequency: str, nth: int) -> pd.DatetimeIndex:
     """Select on the declared calendar before intersecting with available bars."""
+    frequency = parse_rebalance_freq(frequency)
     sessions = calendar.sessions()
     if frequency == "daily":
         return sessions
@@ -44,7 +70,7 @@ def compute_rebalance_dates(
     trading_calendar: pd.DatetimeIndex,
     start_date: datetime,
     end_date: datetime,
-    rebalance_freq: str = 'weekly',  # 'daily', 'weekly', 'monthly'
+    rebalance_freq: str | None = 'weekly',  # 'daily', 'weekly', 'monthly'
     weekday: int = 4,  # Friday = 4 (legacy, use nth_trading_day instead)
     nth_trading_day: int = 1,  # 1 = first trading day, 2 = second, etc.
     holding_period: int = 1,  # For weekly: rebalance every N weeks
@@ -64,6 +90,7 @@ def compute_rebalance_dates(
     Returns:
         List of rebalance dates (as datetime objects)
     """
+    rebalance_freq = parse_rebalance_freq(rebalance_freq)
     if trading_calendar.empty:
         return []
     

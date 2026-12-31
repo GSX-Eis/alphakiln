@@ -20,6 +20,7 @@ from ..slot_provider import (
     strict_returns_from_prices,
     validate_max_weight,
 )
+from ..utils import parse_weighting_scheme
 from .optimizer import parse_mvo_config
 
 
@@ -165,7 +166,7 @@ def parse_overlay_config(top_k_cfg: Dict[str, Any]) -> Dict[str, Any]:
             ),
         },
         "weighting": {
-            "scheme": str(weighting.get("scheme", "equal") or "equal"),
+            "scheme": parse_weighting_scheme(weighting.get("scheme", "equal")),
             "max_weight": validate_max_weight(weighting.get("max_weight")),
             "vol_lookback_days": max(
                 2, int(weighting.get("vol_lookback_days", 20))
@@ -292,7 +293,7 @@ def overlay_active(overlay: Dict[str, Any]) -> bool:
     if overlay["partial_rebalance"]["enabled"]:
         return True
     weighting = overlay["weighting"]
-    if weighting["scheme"] not in {"equal", ""}:
+    if weighting["scheme"] != "equal":
         return True
     if weighting["max_weight"] is not None:
         return True

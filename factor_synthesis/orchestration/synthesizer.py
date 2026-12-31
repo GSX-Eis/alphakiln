@@ -70,7 +70,7 @@ from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
 from factor_synthesis.research_split import apply_research_split
 from factor_synthesis.vectorbt_adapter import VectorBTBacktestRunner
 from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
-from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates
+from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates, parse_rebalance_freq
 from utils.time_axis import Frequency
 from utils.config import load_pit_config
 from utils.duckdb_results_writer import connect_read_only_with_retry
@@ -415,6 +415,7 @@ class FactorSynthesizer:
         }, mount_root=mount_root, expected_mount_id=mount_id)
         self.logger = self._setup_logger()
         self._init_slot_and_store()
+        _backtest_bridge.validate_backtest_options(self.config, self.frequency)
 
         # 读取后端配置 (DuckDB 与/或 MarketSlot)
         db_config = self.config.get("database", {})
@@ -1111,6 +1112,8 @@ class FactorSynthesizer:
         factor_dates = pd.DatetimeIndex(factor_df.index.get_level_values("date"))
         dates = factor_dates.normalize()
         top_k_cfg = self.config.get("performance_evaluation", {}).get("top_k_strategy", {})
+        intraday = Frequency.parse(getattr(self, "frequency", "1d")).kind == "intraday"
+        frequency = parse_rebalance_freq(top_k_cfg.get("rebalance_freq"), intraday=intraday)
         plan = getattr(self, "_active_rebalance_plan", None)
         if plan is not None:
             if factor_dates.tz is not None or not factor_dates.equals(dates):
@@ -1118,7 +1121,7 @@ class FactorSynthesizer:
             return plan.between(dates.min(), dates.max())
         if "rebalance_plan" in top_k_cfg:
             raise UnifiedRebalancePlanError("Unified rebalance plan requires a prepared rolling synthesis")
-        if Frequency.parse(getattr(self, "frequency", "1d")).kind == "intraday":
+        if intraday:
             if factor_dates.tz is None:
                 raise ValueError("Intraday label dates must be timezone-aware")
             if factor_dates.empty:
@@ -1142,8 +1145,7 @@ class FactorSynthesizer:
                 )
                 if pools:
                     return list(pd.DatetimeIndex(provider.resolve_pool_rebalance_dates(bars, pools))[::step])
-            frequency = top_k_cfg.get("rebalance_freq") or "weekly"
-            if frequency not in ("daily", "weekly", "monthly"):
+            if frequency == "bar":
                 return bars[::step].tolist()
             return provider.intraday_rebalance_dates(
                 slot.calendar, bars, frequency, int(top_k_cfg.get("nth_trading_day", 3)),
@@ -1178,7 +1180,7 @@ class FactorSynthesizer:
             pd.DatetimeIndex(dates.unique()).sort_values(),
             start_date=dates.min().to_pydatetime(),
             end_date=dates.max().to_pydatetime(),
-            rebalance_freq=stock_pool_cfg.get("rebalance_schedule", "weekly"),
+            rebalance_freq=top_k_cfg.get("rebalance_freq", stock_pool_cfg.get("rebalance_schedule")),
             nth_trading_day=int(top_k_cfg.get("nth_trading_day", 3)),
         )
         return [pd.Timestamp(date) for date in schedule]
@@ -1231,6 +1233,7 @@ class FactorSynthesizer:
         self, factor_df: pd.DataFrame, period: int = 5
     ) -> pd.Series:
         """Calculate the configured supervised label; legacy mode is the default."""
+        _backtest_bridge.validate_backtest_options(self.config, getattr(self, "frequency", "1d"))
         label_contract = self._runtime_dep("core_resolve_label_definition", core_resolve_label_definition)(
             self.config.get("label_definition")
         )
