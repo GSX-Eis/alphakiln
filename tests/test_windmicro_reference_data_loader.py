@@ -271,8 +271,7 @@ def test_audit_opinion_tail_fail_closed_backfill_and_prefix_invariance_nere3771(
 
 @pytest.mark.parametrize(
     "calendar_mode",
-    ["ref_with_other_market", "ref_missing_is_open", "legacy_missing_is_open"],
-    ids=["ref_with_other_market", "ref_missing_is_open", "legacy_missing_is_open"],
+    ["ref_with_other_market", "ref_missing_is_open", "legacy_missing_is_open", "mixed_case_prices"],
 )
 def test_audit_opinion_uses_cn_equity_open_sessions_nere3771(
     tmp_path: Path, calendar_mode: str
@@ -284,7 +283,11 @@ def test_audit_opinion_uses_cn_equity_open_sessions_nere3771(
         _AUDIT_HEADER + "1,000001.XSHE,2024-01-05,2023-12-31,0,Firm,Acc,1,unqualified\n",
     )
     with duckdb.connect() as conn:
-        _seed_price_dates(conn, ["2024-01-08"])
+        if calendar_mode == "mixed_case_prices":
+            conn.execute("CREATE TABLE Price_Data_Daily (DATE DATE)")
+            conn.execute("INSERT INTO Price_Data_Daily VALUES ('2024-01-08')")
+        else:
+            _seed_price_dates(conn, ["2024-01-08"])
         if calendar_mode == "ref_with_other_market":
             conn.execute(
                 "CREATE TABLE ref_trading_calendar (calendar_id VARCHAR, "
@@ -299,7 +302,7 @@ def test_audit_opinion_uses_cn_equity_open_sessions_nere3771(
         elif calendar_mode == "ref_missing_is_open":
             conn.execute("CREATE TABLE ref_trading_calendar (trade_date DATE)")
             conn.execute("INSERT INTO ref_trading_calendar VALUES ('2024-01-06'), ('2024-01-08')")
-        else:
+        elif calendar_mode == "legacy_missing_is_open":
             conn.execute("CREATE TABLE trading_calendar (date DATE)")
             conn.execute("INSERT INTO trading_calendar VALUES ('2024-01-06'), ('2024-01-08')")
 
@@ -471,3 +474,76 @@ def test_historical_st_rejects_invalid_boolean_and_accepts_valid_nere3771(
             "SELECT stock_code, is_st FROM historical_st_daily ORDER BY stock_code"
         ).fetchall()
         assert after == before
+
+
+@pytest.mark.parametrize("table,day,flag", [
+    ("ref_trading_calendar", "TRADE_DATE", "IS_OPEN"),
+    ("ref_trading_calendar", "trade_date", "is_open"),
+    ("Trading_Calendar", "DaTe", "Is_Open"),
+])
+def test_audit_calendar_identifier_case_nere3779(
+    tmp_path: Path, table: str, day: str, flag: str,
+) -> None:
+    src = _write_csv(
+        tmp_path, "audit_opinion_events_2024.csv",
+        _AUDIT_HEADER + "1,A,2024-01-05,2023-12-31,0,Firm,Acc,1,unqualified\n",
+    )
+    with duckdb.connect() as conn:
+        conn.execute(
+            f"CREATE TABLE {table} (CALENDAR_ID VARCHAR, {day} DATE, {flag} BOOLEAN, "
+            f"PRIMARY KEY (CALENDAR_ID, {day}))"
+        )
+        conn.execute(
+            f"INSERT INTO {table} VALUES "
+            "('XSHG','2024-01-05',true), ('XSHG','2024-01-06',false), "
+            "('XSHG','2024-01-07',false), ('XSHG','2024-01-08',true), "
+            "('24/7','2024-01-06',true)"
+        )
+        import_dataset(conn, DATASETS["audit_opinion_events"], src, replace=False)
+        assert conn.execute("SELECT activation_date FROM audit_opinion_events").fetchall() == [
+            (dt.date(2024, 1, 8),)
+        ]
+
+
+def test_audit_conflicting_open_flags_roll_back_nere3779(tmp_path: Path) -> None:
+    src = _write_csv(
+        tmp_path, "audit_opinion_events_2024.csv",
+        _AUDIT_HEADER + "1,A,2024-01-05,2023-12-31,0,Firm,Acc,1,unqualified\n",
+    )
+    with duckdb.connect() as conn:
+        conn.execute("CREATE TABLE ref_trading_calendar (trade_date DATE, is_open BOOLEAN)")
+        conn.execute(
+            "INSERT INTO ref_trading_calendar VALUES "
+            "('2024-01-06',false), ('2024-01-07',false), ('2024-01-08',true)"
+        )
+        spec = DATASETS["audit_opinion_events"]
+        import_dataset(conn, spec, src, replace=False)
+        conn.execute("INSERT INTO ref_trading_calendar VALUES ('2024-01-06',true)")
+        with pytest.raises(ValueError, match="conflicting.*is_open"):
+            import_dataset(conn, spec, src, replace=True)
+        assert conn.execute("SELECT activation_date FROM audit_opinion_events").fetchall() == [
+            (dt.date(2024, 1, 8),)
+        ]
+
+
+@pytest.mark.parametrize("dataset,filename,header,row", [
+    ("security_master", "security_master.csv",
+     "stock_code,display_name,name,start_date,end_date,security_type\n",
+     "A,Original,Stock,2024-01-02,2200-01-01,stock\n"),
+    ("audit_opinion_events", "audit_opinion_events_2024.csv", _AUDIT_HEADER,
+     "1,A,2024-01-05,2023-12-31,0,Original,Acc,1,unqualified\n"),
+], ids=["security_master", "audit_opinion_events"])
+def test_pk_staging_preserves_target_defaults_nere3779(
+    tmp_path: Path, dataset: str, filename: str, header: str, row: str,
+) -> None:
+    spec = DATASETS[dataset]
+    with duckdb.connect() as conn:
+        if dataset == "audit_opinion_events":
+            _seed_price_dates(conn, ["2024-01-08"])
+        conn.execute(spec.create_sql.rsplit(")", 1)[0] + ", lineage VARCHAR NOT NULL DEFAULT 'legacy')")
+        src = _write_csv(tmp_path, filename, header + row)
+        import_dataset(conn, spec, src, replace=False)
+        assert conn.execute(f"SELECT lineage FROM {spec.table}").fetchall() == [("legacy",)]
+        _write_csv(tmp_path, filename, header + row + row.replace("Original", "Other"))
+        with pytest.raises(ValueError, match="conflicting"):
+            import_dataset(conn, spec, src, replace=False)

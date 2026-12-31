@@ -1533,10 +1533,3 @@ def test_nere3772_p1_7_c3_run_remote_extraction_counts_auto_trade_days_api_calls
     assert sidecar["api_calls"] == expected_api_calls
     persisted = json.loads((tmp_path / f"{case_id}.result.json").read_text(encoding="utf-8"))
     assert persisted["api_calls"] == expected_api_calls
-
-
-
-
-
-
-
