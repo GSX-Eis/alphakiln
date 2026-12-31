@@ -1115,3 +1115,37 @@ def test_daily_schedule_has_no_phantom_anchor_at_cutoff(freq):
         prefix = synth._label_rebalance_dates(pd.DataFrame(index=dates[:2]))
     assert full == [dates[2]]
     assert prefix == [date for date in full if date <= dates[1]]
+
+
+@pytest.mark.parametrize("saturday_open", [True, False])
+def test_date_only_slice_keeps_custom_open_day_at_week_end(saturday_open):
+    start, cutoff, end = map(pd.Timestamp, ("2024-05-27", "2024-05-31", "2024-06-02"))
+    dates = ["2024-05-28", "2024-05-29", "2024-05-30", "2024-05-31"]
+    if saturday_open:
+        dates.append("2024-06-01")
+    calendar = SessionCalendar("NYSE", start, end, custom_sessions={
+        "timezone": "UTC",
+        "dates": dates,
+        "segments": [{"open": "09:00", "close": "16:00"}],
+    })
+    full = TradingCalendar.from_calendar(calendar)
+    assert compute_rebalance_dates(full, start, end, "weekly", nth_trading_day=5) == [pd.Timestamp(dates[-1])]
+    for parent in (calendar, full):
+        prefix = TradingCalendar.from_calendar(parent, start=start, end=cutoff)
+        expected = [] if saturday_open else [cutoff]
+        assert compute_rebalance_dates(prefix, start, cutoff, "weekly", nth_trading_day=5) == expected
+
+
+def test_date_only_pmc_preserves_open_new_year(tmp_path):
+    path = tmp_path / "overrides.json"
+    path.write_text(json.dumps({"schema_version": 1, "calendars": {"XSHG": {"add_sessions": [{
+        "session_date": "2024-01-01", "source": "synthetic opening",
+        "segments": [["2024-01-01T01:30Z", "2024-01-01T02:30Z"]],
+    }]}}}))
+    start, end = "2024-01-02", "2024-01-05"
+    clock = SessionCalendar("XSHG", start, end, overrides_path=path)
+    snapshot = TradingCalendar.from_pmc(start, end, overrides_path=path)
+    verified = TradingCalendar(clock.sessions(), start, end, calendar_id="XSHG")
+    verified.verify_pmc_consistency(overrides_path=path)
+    for calendar in (clock, snapshot, verified, TradingCalendar.from_calendar(verified, end="2024-01-04")):
+        assert intraday_rebalance_sessions(calendar, "weekly", 3).empty

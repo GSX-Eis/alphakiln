@@ -976,7 +976,23 @@ class SessionCalendar:
             )
         self._calendar_hash = pmc_calendar.calendar_hash
         self._hash_context = pmc_calendar._hash_context
+        self._closed_edge_dates = pmc_calendar._edge_closures(self.start, self.end)
         return pmc_calendar
+
+    def _edge_closures(self, start: pd.Timestamp, end: pd.Timestamp) -> frozenset[pd.Timestamp]:
+        """Keep only proven closures within the seven-day padding of a date snapshot."""
+        before = pd.date_range(end=start, periods=8)[:-1]
+        after = pd.date_range(start=end, periods=8)[1:]
+        edges = before.append(after)
+        if hasattr(self, '_padded_sessions'):
+            schedule = self._padded_sessions['ETH']
+            return frozenset(day for day in edges if not getattr(schedule.get(str(day.date())), 'segments', ()))
+
+        # Nested slices inherit edge evidence and any closed days inside the parent.
+        known = getattr(self, '_closed_edge_dates', ())
+        return frozenset(day for day in edges if day in known or (
+            self.start <= day <= self.end and day not in self._session_dates
+        ))
 
     def _view(self, view: View) -> None:
         if view not in ('ETH', 'RTH'):
@@ -1150,6 +1166,7 @@ class TradingCalendar(SessionCalendar):
             calendar_id=calendar.calendar_id,
             annual_sessions_basis=_calendar_base_annual_sessions(calendar),
         )
+        converted._closed_edge_dates = calendar._edge_closures(sub_start, sub_end)
         parent_hash = (
             calendar._calendar_hash
             if hasattr(calendar, '_calendar_hash')

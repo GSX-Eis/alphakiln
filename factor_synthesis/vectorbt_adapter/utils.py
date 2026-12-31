@@ -66,6 +66,12 @@ def _calendar_gap_closed(calendar, start: pd.Timestamp, end: pd.Timestamp) -> bo
 
     if not isinstance(calendar, TradingCalendar) or getattr(calendar, "_is_synthetic_fixture", False):
         return False
+    closed = getattr(calendar, "_closed_edge_dates", None)
+    if closed is not None:
+        return all(day in closed for day in pd.date_range(start, end))
+    # Older snapshots lack edge evidence. A market name cannot recover their overrides.
+    if hasattr(calendar, "_hash_context") or hasattr(calendar, "_source_calendar_hash"):
+        return False
     market = calendar.calendar_id
     if not market or market == "explicit":
         return False
