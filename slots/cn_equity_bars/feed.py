@@ -179,12 +179,19 @@ class CnEquityBarFeed:
             key = (row['instrument_id'], row['session_id'])
             if key not in split_pairs:
                 continue
-            expected = week_days[key[1]]
+            # Confirmed halts cover the calendar but contribute no daily observations.
+            expected = [d for d in week_days[key[1]] if (key[0], d) not in halted_days]
+            if not expected:
+                out.loc[idx, ['open', 'high', 'low', 'close']] = np.nan
+                out.loc[idx, ['volume', 'money']] = 0.0
+                out.loc[idx, 'paused'] = 1.0
+                out.loc[idx, 'is_complete'] = False
+                continue
             sub = daily.loc[(daily['instrument_id'] == key[0]) & (daily['session_id'].isin(expected))].sort_values('timestamp_utc')
             observed = set(sub['session_id'])
-            missing = [d for d in expected if (key[0], d) not in halted_days and d not in observed]
-            if sub.empty or missing:
-                raise MissingNativeFieldError('1d', table='market_bars_1d', reason=f'missing_daily_bars_for_intraweek_split:{key[0]}:{key[1]}:{",".join(missing or expected)}')
+            missing = [d for d in expected if d not in observed]
+            if missing:
+                raise MissingNativeFieldError('1d', table='market_bars_1d', reason=f'missing_daily_bars_for_intraweek_split:{key[0]}:{key[1]}:{",".join(missing)}')
             ratio = sub['factor'].to_numpy(dtype=float) / float(row['factor'])
             out.loc[idx, 'open'] = float(sub['open'].iloc[0] * ratio[0])
             out.loc[idx, 'high'] = float((sub['high'].to_numpy(dtype=float) * ratio).max())
