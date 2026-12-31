@@ -829,6 +829,51 @@ def test_cv_recovers_early_feature_after_late_missingness(metric, model):
     assert info["cv_score"] == pytest.approx(np.mean(scores), abs=1e-8)
 
 
+@pytest.mark.parametrize("metric", ["mse", "r2", None])
+@pytest.mark.parametrize("foldwise", [True, False], ids=["fold-designs", "ridgecv"])
+def test_ridge_cv_metric_selects_by_fold_loss(tmp_path, metric, foldwise):
+    days, panel, labels, cfg = _selection_panel()
+    panel = panel[["early"]].copy()
+    # Equally weighted folds disagree on shrinkage. R² magnifies the low-variance fold.
+    labels.loc[days[6:12]] *= .1
+    labels.loc[days[12:19]] *= 5
+    cfg.update(model_type="ridge", lasso_alpha_range=[1., 1000.], n_alphas=2)
+    if metric is not None:
+        cfg["param_search_metric"] = metric
+    if not foldwise:
+        cfg.pop("pre_selection")
+
+    def score(alpha):
+        scores = []
+        for train, valid in [(days[:5], days[6:12]), (days[:11], days[12:19])]:
+            # Centered one-feature Ridge has a closed form and zero intercept.
+            x = panel.loc[train, "early"].to_numpy()
+            slope = (x @ labels.loc[train].to_numpy()) / (x @ x + alpha)
+            y = labels.loc[valid].to_numpy()
+            mse = np.mean((slope * panel.loc[valid, "early"].to_numpy() - y) ** 2)
+            scores.append(1 - mse / np.var(y) if metric == "r2" else -mse)
+        return np.mean(scores)
+
+    expected = {a: score(a) for a in cfg["lasso_alpha_range"]}
+    winner = max(expected, key=expected.get)
+    assert winner == (1000. if metric == "r2" else 1.)
+    args = (labels, str(days[0].date()), str(days[25].date()), cfg)
+    prefix, info = run_lasso_synthesis(_synthesizer(), panel, *args)
+    assert info["alpha"] == winner
+    assert info["cv_metric"] == (metric or "mse")
+    assert info["cv_score"] == pytest.approx(expected[winner])
+    if metric != "r2":
+        assert info["cv_score"] <= 0
+
+    future = panel.loc[[days[-1]]].rename(index={days[-1]: days[-1] + pd.offsets.BDay()})
+    extended, later = run_lasso_synthesis(_synthesizer(), pd.concat([panel, future * 1e6]), *args)
+    for key in ("alpha", "cv_metric", "cv_score", "coefficients", "intercept"):
+        assert later[key] == info[key]
+    pd.testing.assert_series_equal(extended.loc[prefix.index], prefix, check_exact=True)
+    replay = _bundle_replay(tmp_path, panel.xs(days[-1]), list("ABCDEF"), days[-1], info, cfg)
+    pd.testing.assert_series_equal(prefix.xs(days[-1]).rename(replay.name), replay, atol=1e-12)
+
+
 @pytest.mark.parametrize("selector", ["ic", "barra", "cluster"])
 def test_early_fit_matches_truncated_panel_through_reentry(tmp_path, monkeypatch, selector):
     from sklearn.linear_model import Lasso

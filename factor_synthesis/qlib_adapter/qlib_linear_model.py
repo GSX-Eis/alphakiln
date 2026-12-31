@@ -157,7 +157,7 @@ class QlibLinearWrapper:
                 - l1_ratio_range: List[float] (仅elasticnet)
                 - lasso_cv_folds: int
                 - lasso_max_iter: int
-                - param_search_metric: str ("r2", "ic", "top_k", "sharpe", "topk_sharpe")
+                - param_search_metric: str ("mse", "r2", "ic", "top_k", "sharpe", "topk_sharpe")
                 - top_k_size: int, number of top stocks for Top-K metrics
                 - positive: bool
         """
@@ -172,8 +172,17 @@ class QlibLinearWrapper:
         # 提取模型类型
         self.model_type = config.get('model_type', 'lasso').lower()
         self.use_cv = config.get('lasso_use_cv', True)
-        self.param_search_metric = config.get('param_search_metric', 'r2')
+        default_metric = 'mse' if self.model_type == 'ridge' else 'r2'
+        self.param_search_metric = config.get('param_search_metric', default_metric)
         self.quantile_tau = config.get('quantile_tau', 0.8)
+
+    @property
+    def _native_cv_metric(self) -> str:
+        if self.model_type == "quantile_elasticnet":
+            return "pinball_score"
+        if self.model_type == "ridge" and self.param_search_metric == "r2":
+            return "r2"
+        return "mse"
         
     def fit(
         self,
@@ -941,6 +950,7 @@ class QlibLinearWrapper:
             self.model = RidgeCV(
                 alphas=alphas,
                 cv=cv,
+                scoring="r2" if self._native_cv_metric == "r2" else "neg_mean_squared_error",
             )
         else:
             raise ValueError(f"不支持的模型类型: {self.model_type}")
@@ -998,14 +1008,11 @@ class QlibLinearWrapper:
             'n_features': len(self.feature_names),
             'r2_score': r2_score,
             'feature_names': self.feature_names,
-            # Persist the selected score and the full search geometry.  For
-            # the production deflated-sharpe path this is the post-hoc
-            # truncated-CV score; otherwise it is explicitly marked as the
-            # sklearn MSE selection score below.
+            # Reranking replaces both the native score and its metric.
             'cv_score': float(rerank_result[2]) if rerank_result is not None else (
                 float(sklearn_cv_score) if sklearn_cv_score is not None else None
             ),
-            'cv_metric': self.param_search_metric if rerank_result is not None else 'mse',
+            'cv_metric': self.param_search_metric if rerank_result is not None else self._native_cv_metric,
             'cv_candidate_count': len(alphas) * (
                 len(l1_ratios) if self.model_type == 'elasticnet' else 1
             ),
@@ -1035,7 +1042,6 @@ class QlibLinearWrapper:
         if self.model_type == 'quantile_elasticnet':
             model_info['quantile_tau'] = self.quantile_tau
             model_info['n_irls_iterations'] = self.model.n_iter_irls_
-            model_info['cv_metric'] = 'pinball_score'
             model_info['cv_candidate_count'] = len(alphas) * len(l1_ratios)
             # Candidates with at least one contributing validation score;
             # cv_folds describes the actual split list, not successful folds.
@@ -1133,6 +1139,7 @@ class QlibLinearWrapper:
 
         max_irls = cfg.get('max_irls_iter', 30)
         model_type = self.model_type
+        native_metric = self._native_cv_metric
         quantile_tau = self.quantile_tau
 
         def _make_estimator(alpha: float, l1: float):
@@ -1200,7 +1207,7 @@ class QlibLinearWrapper:
                     )
                     continue
                 if evaluator is None:
-                    if model_type in ("ridge", "quantile_elasticnet"):
+                    if native_metric != "mse":
                         score = model.score(X_val, y_val)
                     else:
                         weights = None if sample_weight is None else sample_weight[val_idx]

@@ -89,6 +89,7 @@ except ImportError:
     lgb = None
 
 from factor_synthesis.lgb_compat import lgb_eval_kwargs
+from utils.config.schemas.synthesis import validate_synthesis_options
 from .data_converter import FactorPilotDataset
 from .panel_purged_kfold import LabelIsolationError, PanelPurgedKFold, resolve_label_exit_dates
 from .custom_objectives import QlibCustomObjectives
@@ -196,6 +197,7 @@ class QlibLGBWrapper:
                 
             logger: logging.Logger
         """
+        validate_synthesis_options(config)
         self.config = config
         self.logger = logger or logging.getLogger(__name__)
         self.model = None
