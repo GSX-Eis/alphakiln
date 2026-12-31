@@ -586,3 +586,28 @@ def test_rank_search_uses_unclipped_returns(tmp_path, monkeypatch, _isolated_qli
     pd.testing.assert_series_equal(*targets, check_exact=True)
     assert targets[0].iloc[0] == pytest.approx(4 if objective == "lambdarank" else .4)
     assert method["lgb_max_overfitting_gap"] == 0.0
+
+
+@pytest.mark.parametrize("search", [False, True], ids=["disabled", "enabled"])
+def test_rank_scoring_returns_do_not_change_weights(search, _isolated_qlib_tracking):
+    synth, panel, labels, dates, _, start, end = _make_lgb_panel_and_labels(n_stocks=5)
+    panel["f_alpha"] = np.tile(np.arange(5.), len(dates))
+    labels[:] = np.tile([-.05, -.04, -.03, -.02, -.01], len(dates) - 1)
+    cfg = {
+        "objective": "lambdarank", "label_type": "rank_pct", "target_period": 1,
+        "preprocess": {"ALL": "rank_zscore"}, "_training_factor_names": ["f_alpha"],
+        "lgb_enable_param_search": search, "lgb_n_estimators": 6,
+        "lgb_min_child_samples": 2, "lgb_n_jobs": 1,
+        "sample_weight_method": "return_magnitude", "sample_weight_config": {"epsilon": 0.0},
+    }
+    if search:
+        cfg.update(lgb_param_search_metric="topk_return", lgb_param_search_top_k=5,
+                   lgb_search_n_candidates=1)
+    scores, info = run_lightgbm_synthesis(synth, panel, labels, start, end, cfg)
+    assert len(scores) == 15
+    assert np.isfinite(scores).all()
+    if search:
+        row = info["param_search_info"]["top3_results"][0]
+        np.testing.assert_allclose([row["train_score"], row["val_score"], row["final_score"]], -.03)
+    else:
+        assert "param_search_info" not in info

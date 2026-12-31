@@ -551,8 +551,9 @@ class QlibLGBWrapper:
         param_search_info = None
         if self.enable_param_search and self.param_search_metric not in ('mse', 'rmse', None):
             if self.param_search_metric in RETURN_METRICS:
-                train_truth = aligned_returns(raw_ret, X_train.index)
-                valid_truth = aligned_returns(raw_ret, X_valid.index)
+                scoring_returns = getattr(dataset, "scoring_returns", raw_ret)
+                train_truth = aligned_returns(scoring_returns, X_train.index)
+                valid_truth = aligned_returns(scoring_returns, X_valid.index)
             else:
                 train_truth, valid_truth = y_train.values, y_valid.values
             try:

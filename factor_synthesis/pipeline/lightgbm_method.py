@@ -316,6 +316,7 @@ def _run_lightgbm_with_qlib_adapter(
     sample_weight: Optional[np.ndarray] = None,
     y_raw: Optional[pd.Series] = None,
     inner_folds: Optional[Tuple[pd.MultiIndex, pd.MultiIndex]] = None,
+    scoring_returns: Optional[pd.Series] = None,
 ) -> Tuple[pd.Series, Dict]:
     """
     Run LightGBM training and prediction using Qlib adapter.
@@ -415,7 +416,7 @@ def _run_lightgbm_with_qlib_adapter(
         logger=logger
     )
     
-    # Only training and validation keys can supply scoring returns and weights.
+    # Preserve the pre-CS weighting input. Rankers use their training labels.
     if y_raw is not None:
         raw_aligned = y_raw.reindex(X_final.index).dropna()
         if not raw_aligned.empty:
@@ -424,6 +425,11 @@ def _run_lightgbm_with_qlib_adapter(
                 raw_aligned.values, index=qlib_idx, name="raw_returns"
             )
     
+    if scoring_returns is not None and config.get("lgb_enable_param_search"):
+        dataset.scoring_returns = scoring_returns.reindex(X_final.index).set_axis(
+            DataConverter.convert_index_to_qlib_format(X_final.index)
+        )
+
     # [ALIGNED WITH LASSO] Create and train model with sample weights
     model = QlibLGBWrapper(config, logger)
     model_info = model.fit(dataset, sample_weight=sample_weight)
@@ -803,6 +809,7 @@ def run_lightgbm_synthesis(
     # (including those with NaN features), then drops NaN.
     # Previously this was AFTER Drop-NaN, causing slightly different target
     # values due to different cross-sectional universes.
+    y_raw = None
     if not is_ranking:
         try:
             from .preprocessing import apply_target_cs_preprocessing
@@ -813,6 +820,7 @@ def run_lightgbm_synthesis(
             eps = float(config.get("target_cs_eps", 1e-8))
 
             if target_cs_demean or target_cs_standardize or target_cs_rank:
+                y_raw = y.copy()
                 y = apply_target_cs_preprocessing(
                     y,
                     cs_demean=target_cs_demean,
@@ -879,8 +887,8 @@ def run_lightgbm_synthesis(
             )
             return pd.Series(dtype=float), {}
         inner_folds = (clean_train_keys, clean_valid_keys)
-    # Scoring, weighting and blending share returns from before clipping and ranking.
-    y_raw = valid_returns.reindex(y_final.index)
+    # Scoring and blending require returns from before clipping and ranking.
+    scoring_returns = valid_returns.reindex(y_final.index)
 
     # Sample weights (using Qlib Processor)
     # NOTE: These weights are computed here but QlibLGBWrapper.fit() will
@@ -1020,6 +1028,7 @@ def run_lightgbm_synthesis(
             logger=logger,
             sample_weight=sample_weight_full,
             y_raw=y_raw,
+            scoring_returns=scoring_returns,
             inner_folds=inner_folds,
         )
         if model is None and composite_series.empty and not model_info:
@@ -1095,7 +1104,7 @@ def run_lightgbm_synthesis(
                             blend_result = compute_dynamic_blend_ratio(
                                 ml_predictions=ml_train_pred,
                                 prior_composite=prior_composite_train,
-                                forward_returns=y_raw,
+                                forward_returns=scoring_returns,
                                 config=dyn_config,
                                 logger=logger,
                             )
