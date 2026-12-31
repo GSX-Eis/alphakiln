@@ -4029,3 +4029,18 @@ def test_monthly_weekly_fallback_waits_for_utc_month_grid(close, last_january):
         prefix_expected = [expected] if expected in prefix else []
         for calendar in (full, short):
             assert weekly_bar_rebalance_dates(prefix, "monthly", 5, calendar) == prefix_expected
+
+
+@pytest.mark.parametrize("start,nth,expected", [
+    ("2026-11-02", 5, []),
+    ("2026-11-02", 2, ["2026-11-13 20:30Z"]),
+    ("2026-09-28", 5, ["2026-10-30 19:30Z"]),
+    ("2026-09-28", 6, ["2026-10-30 19:30Z"]),
+])
+def test_weekly_monthly_prefix_ignores_uncovered_early_close(start, nth, expected):
+    from factor_synthesis.vectorbt_adapter.utils import weekly_bar_rebalance_dates
+
+    cal = SessionCalendar("NYSE", start, "2026-11-20", daily_anchor="15:30")
+    bars = pd.DatetimeIndex(cal.bar_grid("1w").timestamp_utc)
+    assert (bars.month == 11).sum() == 3
+    assert weekly_bar_rebalance_dates(bars, "monthly", nth, cal) == list(map(pd.Timestamp, expected))

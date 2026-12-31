@@ -136,7 +136,9 @@ def weekly_bar_rebalance_dates(
         clock = getattr(calendar, "default", calendar)
         covered = months < months[-1]
         if position[-1] < nth and isinstance(clock, SessionCalendar):
-            covered |= months.end_time.tz_localize("UTC") < clock.weekly_grid_stop_utc()
+            stop = clock.weekly_grid_stop_utc()
+            if stop is not None:
+                covered |= months.end_time.tz_localize("UTC") < stop
         selected |= covered & ~months.duplicated(keep="last") & (position < nth)
     return grid[selected & grid.isin(bars)].tolist()
 

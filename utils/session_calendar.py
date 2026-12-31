@@ -1095,14 +1095,18 @@ class SessionCalendar:
         return [schedule[label] for label in pd.date_range(monday, periods=7).strftime('%Y-%m-%d')
                 if label in schedule and schedule[label].segments]
 
-    def weekly_grid_stop_utc(self, view: View = 'ETH') -> pd.Timestamp:
-        """Exclusive UTC bound for completed weeks, including overnight anchors."""
+    def weekly_grid_stop_utc(self, view: View = 'ETH') -> pd.Timestamp | None:
+        """Exclusive UTC bound for completed weeks, or None if unproven."""
         self._view(view)
         # The padding covers the rest of this week and the entire following week.
         for day in (self.end, self.end + pd.Timedelta(weeks=1)):
             week = self._padded_week(day, view)
             if week and week[-1].session_date > self.end.date().isoformat():
-                return self._session_anchor(week[-1])
+                try:
+                    return self._session_anchor(week[-1])
+                except ValueError:
+                    # An out-of-range early close can exclude the fixed wall time.
+                    return None
         # No additional weekly close in either week, even across timezone offsets.
         return (self.end + pd.Timedelta(days=1)).tz_localize('UTC')
 
