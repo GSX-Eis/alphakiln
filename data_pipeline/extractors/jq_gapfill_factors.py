@@ -473,8 +473,14 @@ def run_remote_extraction(
     chunk_id = str(cfg.get("chunk_id") or "").strip() or stem
     def_gfv, def_days, def_stocks_bounds = _resolve_jq_defaults()
     factors = _validate_factors_56(cfg["factors"] if "factors" in cfg and cfg["factors"] is not None else JQ_FACTOR_COLUMNS_56)
-    trade_days = cfg["trade_days"] if "trade_days" in cfg and cfg["trade_days"] is not None else (trade_days_fn or def_days)(str(cfg["start_date"]), str(cfg["end_date"]))
     extra_api_calls = 0
+    if "trade_days" in cfg and cfg["trade_days"] is not None:
+        trade_days = cfg["trade_days"]
+    elif trade_days_fn is not None:
+        trade_days = trade_days_fn(str(cfg["start_date"]), str(cfg["end_date"]))
+    else:
+        trade_days = def_days(str(cfg["start_date"]), str(cfg["end_date"]))
+        extra_api_calls += 1
     stock_bounds: Optional[Mapping[str, Sequence[Any]]] = cfg.get("stock_listing_bounds")
     skip_listing_bounds = bool(cfg.get("skip_listing_bounds", False))
     if "stocks" in cfg and cfg["stocks"] is not None:
