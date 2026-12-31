@@ -75,7 +75,10 @@ def _scheduled_event_fraction(calendar, schedule):
         raise ValueError("A complete declared calendar is required for short-period schedules")
     freq = "W-SUN" if schedule["unit"] == "week" else "M"
     periods = pd.period_range(start, end, freq=freq)
-    if not len(periods) or start != periods[0].start_time or end != periods[-1].end_time.normalize():
+    if schedule["short_period"] == "last_session":
+        # A partial edge cannot prove a full closure. Only count fully covered periods.
+        periods = periods[(periods.start_time >= start) & (periods.end_time.normalize() <= end)]
+    elif not len(periods) or start != periods[0].start_time or end != periods[-1].end_time.normalize():
         raise ValueError("The declared calendar must cover complete rebalance periods")
 
     # Compare only periods eligible under the same anchor and month filters.
@@ -84,6 +87,10 @@ def _scheduled_event_fraction(calendar, schedule):
         periods = periods[(periods.asi8 - anchor.ordinal) % schedule["interval"] == 0]
     if "months" in schedule:
         periods = periods[periods.month.isin(schedule["months"])]
+    if schedule["short_period"] == "last_session":
+        if not len(periods):
+            return 1.0
+        start, end = periods[0].start_time, periods[-1].end_time.normalize()
     dates = generate_rebalance_dates(calendar, start, end, schedule, allow_missing_previous=True)
     if dates.empty:
         raise ValueError("No eligible rebalance dates in the declared calendar")
@@ -127,9 +134,11 @@ def resolve_label_annualization(root, config, slot, frequency, calendar=None):
                 raise ValueError("Cannot determine annualization for filtered multi-month labels")
             periods = len(schedule["months"])
         periods /= schedule["interval"]
-        if schedule["short_period"] in {"skip", "raise"}:
-            cal = getattr(slot, "calendar", None)
-            periods *= _scheduled_event_fraction(calendar if cal is None else cal, schedule)
+        cal = getattr(slot, "calendar", None)
+        if cal is None:
+            cal = calendar
+        if cal is not None or schedule["short_period"] != "last_session":
+            periods *= _scheduled_event_fraction(cal, schedule)
         horizon = top.get("holding_period", 5 if kind == "intraday" else 1)
     elif cadence == "bar":
         horizon = top.get("holding_period", 5)

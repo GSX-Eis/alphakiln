@@ -41,7 +41,7 @@ import pandas as pd
 
 # Qlib Adapter (required)
 from factor_synthesis.qlib_adapter import DataConverter, QlibLGBWrapper
-from factor_synthesis.qlib_adapter.cv_metrics import ANNUALIZED_METRICS
+from factor_synthesis.qlib_adapter.cv_metrics import ANNUALIZED_METRICS, _fixed_label
 from factor_synthesis.qlib_adapter.qlib_lgb_model import SHARPE_OBJECTIVES, search_splits, validate_search_config
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError, label_clock
 
@@ -733,6 +733,8 @@ def run_lightgbm_synthesis(
     )
     if annualized_search or config.get("lgb_custom_objective") in SHARPE_OBJECTIVES:
         config = _bind_label_annualization(synthesizer, factor_df, forward_returns, config, market_inputs)
+    elif config.get("lgb_enable_param_search") and "label_definition" in forward_returns.attrs:
+        config = dict(config, _effective_label_definition=forward_returns.attrs["label_definition"])
     raw_factor_df = factor_df
     factor_df = strip_pandas_attrs(raw_factor_df)
     forward_returns = strip_pandas_attrs(forward_returns)
@@ -991,6 +993,11 @@ def run_lightgbm_synthesis(
         # [ALIGNED WITH LASSO] Use Qlib adapter
         # Note: predict_factors already has the correct columns (selected_features + interaction)
         # Do NOT re-filter with selected_features here as that would drop interaction columns
+        model_config = config
+        if (config.get("lgb_enable_param_search") and not annualized_search
+                and "_annualization_horizon" not in config and not _fixed_label(config, synthesizer.config)):
+            # A bar rate alone cannot describe scheduled labels. Keep it for preprocessing only.
+            model_config = {k: v for k, v in config.items() if k not in {"frequency", "periods_per_year"}}
         composite_series, model_info, model = _run_lightgbm_with_qlib_adapter(
             synthesizer=synthesizer,
             X_final=X_final,
@@ -998,7 +1005,7 @@ def run_lightgbm_synthesis(
             predict_factors=predict_factors,
             train_start=train_start,
             train_end=train_end,
-            config=config,
+            config=model_config,
             logger=logger,
             y_raw=scoring_returns,
             inner_folds=inner_folds,

@@ -1405,3 +1405,26 @@ def test_skip_short_month_uses_declared_coverage_and_holding_period():
     schedule["session"] = 3
     with pytest.raises(ValueError):
         resolve_label_annualization(root, {}, None, "1d", cal)
+
+
+@pytest.mark.parametrize("unit, end, closed_start, closed_end, expected, rate", [
+    ("week", "2026-02-01", "2026-01-12", "2026-01-16", ["01-09", "01-23", "01-30"], 39),
+    ("month", "2026-04-30", "2026-02-01", "2026-02-28", ["01-07", "03-06", "04-07"], 9),
+])
+def test_last_session_annualization_excludes_fully_closed_period(
+    unit, end, closed_start, closed_end, expected, rate,
+):
+    from factor_synthesis.qlib_adapter.cv_metrics import resolve_label_annualization
+    from utils.session_calendar import SessionCalendar
+    from utils.stock_pool_schedule import generate_rebalance_dates, load_pool_policy, resolve_schedule
+
+    start = "2026-01-05" if unit == "week" else "2026-01-01"
+    sessions = pd.bdate_range(start, end).difference(pd.bdate_range(closed_start, closed_end))
+    cal = SessionCalendar.from_sessions(sessions, start, end)
+    schedule = dict(unit=unit, session=5, short_period="last_session", include_previous=False)
+    root = dict(label_definition={"mode": "next_rebalance_open"},
+                stock_pool=dict(use_dynamic_pools=True, schedule=schedule))
+    dates = generate_rebalance_dates(cal, start, end, resolve_schedule(load_pool_policy(), schedule))
+    assert dates.strftime("%m-%d").tolist() == expected
+    result = resolve_label_annualization(root, {}, None, "1d", cal)
+    assert result["effective_periods_per_year"] == rate

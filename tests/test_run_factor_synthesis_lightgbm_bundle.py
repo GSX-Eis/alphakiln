@@ -1074,3 +1074,33 @@ def test_lgb_skip_windows_require_annualization_only_for_sharpe(lgb_search_panel
     assert first["param_search_info"] == info["param_search_info"]
     assert info["param_search_info"]["metric"] == metric
     assert info["param_search_info"].get("periods_per_year") is None
+
+
+@pytest.mark.parametrize("metric", ["ic", "net_topk_dsr"])
+@pytest.mark.parametrize("rate", [{"frequency": "1d"}, {"periods_per_year": 252}])
+def test_lgb_with_scheduled_labels_and_explicit_rate(lgb_search_panel, rate, metric):
+    from factor_synthesis.qlib_adapter import DataConverter, QlibLGBWrapper
+
+    days, panel, labels, cfg = lgb_search_panel
+    definition = {"mode": "next_rebalance_open"}
+    synth = SimpleNamespace(
+        config=dict(rolling_window=dict(predict_window_days=10, min_train_samples=10),
+                    label_definition=definition, calendar_filters={"skip_months": [2]}),
+        logger=logging.getLogger(__name__), frequency="1d",
+        _apply_feature_preprocessing=apply_feature_preprocessing,
+    )
+    cfg = dict(cfg, lgb_param_search_metric=metric, _effective_label_definition=definition, **rate)
+    args = synth, panel, labels, str(days[0].date()), str(days[31].date())
+    scores, info = run_lightgbm_synthesis(*args, cfg)
+    assert len(scores) == 48 and np.isfinite(scores).all()
+    assert info["param_search_info"]["metric"] == metric
+    assert info["param_search_info"].get("effective_periods_per_year") is None
+    with pytest.raises(ValueError, match="skip windows"):
+        run_lightgbm_synthesis(*args, dict(cfg, lgb_param_search_metric="topk_sharpe"))
+
+    dataset = DataConverter.create_dataset_from_factors(
+        panel, labels, days[0], days[24], days[26], days[34], days[35], days[-1],
+    )
+    dataset.raw_returns = dataset.label_df.iloc[:, 0]
+    with pytest.raises(ValueError, match="resolved annualization horizon"):
+        QlibLGBWrapper(cfg).fit(dataset)
