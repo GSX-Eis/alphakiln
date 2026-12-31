@@ -716,3 +716,179 @@ def test_single_hour_tail_has_strict_json_diagnostics(tmp_path, prior):
     json.dumps(result, allow_nan=False)
     evidence = json.loads((tmp_path / "algorithm_model_evidence.json").read_text())
     json.dumps(evidence, allow_nan=False)
+
+
+def _selection_panel():
+    # Session 19 exits on the first validation session across the holiday.
+    days = pd.bdate_range(end="2025-01-24", periods=20).append(
+        pd.bdate_range("2025-02-05", periods=7)
+    )
+    keys = pd.MultiIndex.from_product([days, list("ABCDEF")], names=["date", "stock_code"])
+    x = np.tile(np.arange(6.) - 2.5, len(days))
+    other = np.tile([1., -2., 3., -3., 2., -1.], len(days))
+    panel = pd.DataFrame({"early": x, "late": other}, index=keys)
+    labels = pd.Series(x, index=keys).loc[days[:25]]
+    config = {
+        "_label_exit_dates": dict(zip(days, days[1:])),
+        "lasso_alpha_range": [0.001], "lasso_cv_folds": 2, "cv_n_jobs": 1,
+        "target_cs_demean": False, "postprocess_cs_standardize": False,
+        "pre_selection": {"enabled": True, "metrics": {"min_abs_ic": .9}, "fallback_top_n": 1},
+    }
+    return days, panel, labels, config
+
+
+def test_holdout_freezes_filter_distribution_and_ic(tmp_path):
+    days, panel, labels, cfg = _selection_panel()
+    cfg["distribution_prefilter"] = {"enabled": True, "min_samples_per_date": 4, "skew_normal_threshold": .2}
+    cfg["data_quality"] = {"max_factor_missing_rate": .01}
+
+    def run():
+        return run_lasso_synthesis(_synthesizer(), panel, labels, str(days[0].date()),
+                                   str(days[25].date()), cfg)
+
+    before, reference = run()
+    panel.loc[days[19], "early"] = np.nan
+    panel.loc[(days[20:25], "F"), "late"] = 1e6
+    panel.loc[(days[20:25], "E"), "early"] = np.nan
+    labels.loc[days[19:25]] = -1e6
+    after, actual = run()
+    assert actual["feature_names"] == reference["feature_names"] == ["early"]
+    assert actual["training_window_audit"] == reference["training_window_audit"]
+    assert actual["n_train_samples"] == reference["n_train_samples"] == 19 * 6
+    assert actual["preprocess_config"] == reference["preprocess_config"]
+    assert actual["preprocess_config"]["late"] == "rank_zscore"
+    assert actual["training_window_audit"]["missing_rate_by_factor"]["early"] == 0
+    assert actual["preselection_diagnostics"] == reference["preselection_diagnostics"]
+    assert actual["coefficients"] == reference["coefficients"]
+    pd.testing.assert_series_equal(before, after, check_exact=True)
+    replay = _bundle_replay(tmp_path, panel.xs(days[-1]), list("ABCDEF"), days[-1], actual, cfg)
+    pd.testing.assert_series_equal(after.xs(days[-1]).rename(replay.name), replay, atol=1e-12)
+
+
+@pytest.mark.parametrize("metric", ["r2", "topk_return"])
+@pytest.mark.parametrize("model", ["lasso", "elasticnet", "ridge", "quantile_elasticnet"])
+def test_cv_recovers_early_feature_after_late_missingness(metric, model):
+    from sklearn.linear_model import ElasticNet, Lasso, Ridge
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+
+    days, panel, labels, cfg = _selection_panel()
+    cfg.update(model_type=model, param_search_metric=metric, l1_ratio_range=[.5],
+               top_k_size=1, data_quality={"max_factor_missing_rate": .05})
+    # The second training prefix and final fit drop early. Fold one must retain it.
+    panel.loc[days[6:9], "early"] = np.nan
+    labels.loc[days[6:25]] = panel.loc[days[6:25], "late"]
+    _, info = run_lasso_synthesis(_synthesizer(), panel, labels, str(days[0].date()),
+                                  str(days[25].date()), cfg)
+    assert info["feature_names"] == ["late"]
+    scores = []
+    for name, tr, va in [("early", days[:5], days[6:12]), ("late", days[:11], days[12:19])]:
+        train = panel.loc[tr, [name]].dropna()
+        valid = panel.loc[va, [name]].dropna()
+        estimator = {
+            "lasso": Lasso(alpha=.001), "ridge": Ridge(alpha=.001),
+            "elasticnet": ElasticNet(alpha=.001, l1_ratio=.5),
+            "quantile_elasticnet": QuantileElasticNet(
+                alpha=.001, l1_ratio=1. if metric == "topk_return" else .5, quantile=.8, tol=1e-4,
+            ),
+        }[model]
+        estimator.fit(train.values, labels.loc[train.index].values)
+        target = labels.loc[valid.index].values
+        pred = estimator.predict(valid.values)
+        if metric == "topk_return":
+            scores.append(target[pred.argmax()])
+        elif model in ("ridge", "quantile_elasticnet"):
+            scores.append(estimator.score(valid.values, target))
+        else:
+            scores.append(-np.mean((pred - target) ** 2))
+    assert info["cv_score"] == pytest.approx(np.mean(scores), abs=1e-8)
+
+
+@pytest.mark.parametrize("selector", ["ic", "barra", "cluster"])
+def test_early_fit_matches_truncated_panel_through_reentry(tmp_path, monkeypatch, selector):
+    from sklearn.linear_model import Lasso
+    from factor_synthesis.qlib_adapter import qlib_linear_model as linear
+
+    days, panel, labels, cfg = _selection_panel()
+    cfg.update(lasso_use_cv=False, param_search_metric="topk_return", top_k_size=1,
+               eval_truncate_bottom_pct=.2, rerank_top_m=1)
+    if selector == "barra":
+        cfg.pop("pre_selection")
+        group = tmp_path / "groups.json"
+        group.write_text(json.dumps({
+            "groups": {"test": {"factors": ["early", "late"]}},
+            "default_strategy": {"method": "ic_ir", "min_abs_ic": .9, "top_n_per_group": 1},
+            "cross_group_settings": {"min_total_factors": 1},
+        }))
+        cfg["barra_preselection"] = {"enabled": True, "config_path": str(group)}
+    if selector == "cluster":
+        cfg.pop("pre_selection")
+        cfg["hierarchical_clustering"] = {
+            "enabled": True, "selection_metric": "ic", "fallback_top_n": 1, "max_factors": 1,
+        }
+    # E leaves for two sessions and re-enters in the training prefix.
+    panel = panel.drop([(days[1], "E"), (days[2], "E")])
+    prefix = panel.loc[days[:5], ["early"]]
+    expected = Lasso(alpha=.001).fit(prefix.values, labels.loc[prefix.index].values)
+    observed = []
+    fit = linear._fit_linear_estimator
+
+    def record(model, x, y, **kwargs):
+        result = fit(model, x, y, **kwargs)
+        if len(y) == len(prefix):
+            np.testing.assert_array_equal(x, prefix.values)
+            observed.append(result.predict(x))
+        return result
+
+    monkeypatch.setattr(linear, "_fit_linear_estimator", record)
+    for change in (False, True):
+        if change:
+            panel.loc[days[12:16], "early"] = np.nan
+            panel.loc[days[12:19], "late"] *= 100
+            labels.loc[days[12:19]] = -panel.loc[days[12:19], "late"]
+        _, info = run_lasso_synthesis(_synthesizer(), panel, labels, str(days[0].date()),
+                                      str(days[25].date()), cfg)
+        assert np.isfinite(info["rerank_score"])
+    assert len(observed) == 4  # First fold of native-objective CV and reranking in each run.
+    for prediction in observed:
+        np.testing.assert_array_equal(prediction, expected.predict(prefix.values))
+
+
+def test_empty_early_fold_fails_without_recutting():
+    from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+
+    days, panel, labels, cfg = _selection_panel()
+    panel.loc[days[:2], :] = np.nan
+    cfg["data_quality"] = {"max_factor_missing_rate": .2}
+    with pytest.raises(LabelIsolationError, match="no surviving features"):
+        run_lasso_synthesis(_synthesizer(), panel, labels, str(days[0].date()), str(days[25].date()), cfg)
+
+
+def test_nested_pair_search_does_not_inherit_final_support(monkeypatch):
+    days, panel, labels, cfg = _selection_panel()
+    panel["anchor"] = 0.1 * panel["early"]
+    panel.loc[days[16:19], "early"] = np.nan
+    cfg.update(
+        model_type="elasticnet", l1_ratio_range=[.5], top_k_size=1, cv_rebalance_stride=1,
+        _training_factor_names=["early", "late"],
+        target_residualization={"enabled": True, "baseline_factor": "anchor",
+                                "weights": {"anchor": 1.}, "residualize_training_target": False},
+        support_stability={"enabled": True, "aggregation": "equal_weight_bagging",
+                           "complementary_pairs": 3, "block_trading_days": 2,
+                           "nested_complementary_pairs": [1, 2, 3]},
+    )
+    members = QlibLinearWrapper._ordered_bagging_members
+    observed = []
+
+    def record(self, X, y, index, weights, **kwargs):
+        result = members(self, X, y, index, weights, **kwargs)
+        observed.append((index.unique(0), set(result["members"][0]["coefficients"])))
+        return result
+
+    monkeypatch.setattr(QlibLinearWrapper, "_ordered_bagging_members", record)
+    _, info = run_lasso_synthesis(_synthesizer(), panel, labels, str(days[0].date()),
+                                  str(days[25].date()), cfg)
+    assert [names for _, names in observed] == [{"early"}, {"early"}, {"late"}]
+    assert [len(dates) for dates, _ in observed] == [7, 15, 25]
+    audit = info["nested_subagging_cv"]
+    assert audit["folds"][1]["validation_start"] == str(days[16].date())
+    assert audit["scores"] == {"1": 0., "2": 0., "3": 0.}

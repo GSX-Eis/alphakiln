@@ -6,7 +6,7 @@ Qlib兼容的线性模型包装器
 支持自定义CV指标 (IC, Top-K, Sharpe) 进行参数搜索。
 """
 
-from typing import Dict, List, Optional, Tuple, Any
+from typing import NamedTuple, Dict, List, Optional, Tuple, Any
 from collections import defaultdict
 from contextlib import nullcontext
 import pandas as pd
@@ -111,6 +111,19 @@ def _fitted_regularization_param(model: Any, name: str, default: float) -> float
         if np.isfinite(value):
             return value
     return float(default)
+
+
+class _Fold(NamedTuple):
+    X: np.ndarray
+    y: np.ndarray
+    index: pd.MultiIndex
+    weight: Optional[np.ndarray]
+    metric: Optional[np.ndarray]
+    baseline: Optional[np.ndarray]
+    names: list
+    train: np.ndarray
+    valid: np.ndarray
+    boundary: Optional[pd.Timestamp] = None
 
 
 class QlibLinearWrapper:
@@ -218,6 +231,34 @@ class QlibLinearWrapper:
             f"{len(self.feature_names)} 特征"
         )
         
+        folds = None
+        if not stable_mode or stability_cfg.get("nested_complementary_pairs"):
+            folds = self._prepare_folds(dataset, X_train, y_train)
+        X_values, y_values, X_index, sample_weight, metric_y, baseline_y = self._training_arrays(
+            dataset, X_train, y_train,
+        )
+        if stable_mode:
+            fit = self._fit_with_stable_support
+        elif self.param_search_metric in self.CUSTOM_CV_METRICS and self.use_cv:
+            fit = self._fit_with_custom_cv
+        else:
+            fit = self._fit_with_sklearn_cv
+        model_info = fit(
+            X_values, y_values, X_index, sample_weight,
+            metric_y=metric_y, baseline_y=baseline_y, folds=folds,
+        )
+        model_info["train_r2"] = model_info.get("r2_score")
+        model_info["validation_r2"] = (
+            None if stable_mode else self._segment_r2(dataset, "valid")
+        )
+        model_info.setdefault(
+            "intercept", float(getattr(self.model, "intercept_", 0.0))
+        )
+        return model_info
+
+    def _training_arrays(self, dataset, X_train, y_train):
+        stability_cfg = self.config.get("support_stability", {})
+        stable_mode = bool(stability_cfg.get("enabled", False))
         # 不再使用 StandardScaler - 数据已通过 rank_zscore 标准化
         # 这与云端逻辑一致：rank_zscore 后直接用于训练
         X_values = X_train.values
@@ -302,40 +343,38 @@ class QlibLinearWrapper:
         
         self.logger.info(f"[QlibLinearWrapper] 有效样本数: {len(X_values)}")
         
-        # 根据配置选择训练方法
-        X_index = X_train.index[valid_mask]
-        if stable_mode:
-            model_info = self._fit_with_stable_support(
-                X_values,
-                y_values,
-                X_index,
-                sample_weight,
-                metric_y=metric_y,
-                baseline_y=baseline_y,
-            )
-        elif self.param_search_metric in self.CUSTOM_CV_METRICS and self.use_cv:
-            # 使用自定义指标进行交叉验证 (PanelPurgedKFold)
-            model_info = self._fit_with_custom_cv(
-                X_values,
-                y_values,
-                X_index,
-                sample_weight,
-                metric_y=metric_y,
-                baseline_y=baseline_y,
-            )
-        else:
-            # 使用sklearn内置交叉验证 (PanelPurgedKFold pre-computed splits)
-            model_info = self._fit_with_sklearn_cv(
-                X_values, y_values, X_index, sample_weight, metric_y=metric_y,
-            )
-        model_info["train_r2"] = model_info.get("r2_score")
-        model_info["validation_r2"] = (
-            None if stable_mode else self._segment_r2(dataset, "valid")
+        return X_values, y_values, valid_train_index, sample_weight, metric_y, baseline_y
+
+    def _splits(self, index):
+        exits = resolve_label_exit_dates(
+            index, self.config.get("_label_exit_dates"),
+            trading_calendar=self.config.get("_label_trading_calendar"),
+            label_period=self.config.get("_label_effective_period"),
+            calendar_source=self.config.get("_label_calendar_source"),
         )
-        model_info.setdefault(
-            "intercept", float(getattr(self.model, "intercept_", 0.0))
-        )
-        return model_info
+        cv = PanelPurgedKFold(n_splits=self.config.get("lasso_cv_folds", 5))
+        return list(cv.split(index, groups=index.get_level_values(0), label_exit_dates=exits))
+
+    def _prepare_folds(self, dataset, X, y):
+        """Split raw rows once, then share each frozen design across grid candidates."""
+        prepare = getattr(dataset, "linear_fold_features", None)
+        if prepare is None and not (X.isna().any().any() or y.isna().any()):
+            return None
+        folds = []
+        for train, valid in self._splits(X.index):
+            positions = np.concatenate([train, valid])
+            frame = prepare(train, valid) if prepare else X.iloc[positions]
+            if not len(frame.columns):
+                raise LabelIsolationError("no surviving features in linear CV fold")
+            frame.index = X.index[positions]
+            arrays = self._training_arrays(dataset, frame, y.iloc[positions])
+            boundary = X.index.get_level_values(0)[valid[0]]
+            dates = arrays[2].get_level_values(0)
+            tr, va = np.flatnonzero(dates < boundary), np.flatnonzero(dates >= boundary)
+            if not len(tr) or not len(va):
+                raise LabelIsolationError(f"empty linear fold after selection at {boundary}")
+            folds.append(_Fold(*arrays, list(frame.columns), tr, va, boundary))
+        return folds
 
     def _ordered_bagging_members(
         self,
@@ -351,6 +390,7 @@ class QlibLinearWrapper:
         alphas: np.ndarray,
         seed: int,
         require_valid: bool,
+        feature_names=None,
     ) -> dict:
         dates = pd.DatetimeIndex(X_index.get_level_values(0))
         unique_dates = dates.unique().sort_values()
@@ -361,7 +401,7 @@ class QlibLinearWrapper:
         if len(blocks) < 2:
             raise ValueError("support_stability requires at least two date blocks")
 
-        all_names = list(self.feature_names)
+        all_names = feature_names or self.feature_names
         support_hits = np.zeros(X.shape[1], dtype=int)
         coefficient_sum = np.zeros(X.shape[1], dtype=float)
         coefficients: List[np.ndarray] = []
@@ -459,33 +499,28 @@ class QlibLinearWrapper:
         alphas: np.ndarray,
         seed: int,
         gamma: float,
+        folds=None,
     ) -> tuple[int, dict]:
         if pair_cells != sorted(set(pair_cells)) or not 3 <= len(pair_cells) <= 6:
             raise ValueError("nested_complementary_pairs must be 3 to 6 increasing cells")
         if pair_cells[0] < 1:
             raise ValueError("nested_complementary_pairs must be positive")
-        cv = PanelPurgedKFold(
-            n_splits=int(self.config.get("lasso_cv_folds", 5)),
-            embargo_td=int(self.config.get("target_period", 5)),
-        )
-        dates = X_index.get_level_values(0).values
-        instruments = X_index.get_level_values(1).values
-        label_exits = resolve_label_exit_dates(
-            X_index, self.config.get("_label_exit_dates"),
-            trading_calendar=self.config.get("_label_trading_calendar"),
-            label_period=self.config.get("_label_effective_period"),
-            calendar_source=self.config.get("_label_calendar_source"),
-        )
-        splits = list(cv.split(X, groups=dates, label_exit_dates=label_exits))
+        if folds is None:
+            folds = [_Fold(X, y, X_index, sample_weight, metric_y, baseline_y, self.feature_names, tr, va)
+                     for tr, va in self._splits(X_index)]
         chunks: Dict[int, list] = {cell: [] for cell in pair_cells}
         fold_audit = []
-        for train_idx, valid_idx in splits:
+        for X, y, X_index, sample_weight, metric_y, baseline_y, names, train_idx, valid_idx, boundary in folds:
+            dates = X_index.get_level_values(0)
+            instruments = X_index.get_level_values(1).values
+            if baseline_y is None:
+                raise ValueError("nested subagging requires finite baseline scores")
             sequence = self._ordered_bagging_members(
                 X[train_idx],
                 y[train_idx],
                 X_index[train_idx],
                 sample_weight[train_idx] if sample_weight is not None else None,
-                pair_count=pair_cells[-1],
+                pair_count=pair_cells[-1], feature_names=names,
                 block_days=block_days,
                 target=target,
                 l1_ratio=l1_ratio,
@@ -497,7 +532,7 @@ class QlibLinearWrapper:
                 {
                     "train_end": str(pd.Timestamp(dates[train_idx].max()).date()),
                     "validation_start": str(
-                        pd.Timestamp(dates[valid_idx].min()).date()
+                        pd.Timestamp(boundary if boundary is not None else dates[valid_idx].min()).date()
                     ),
                 }
             )
@@ -561,6 +596,7 @@ class QlibLinearWrapper:
         sample_weight: Optional[np.ndarray],
         metric_y: Optional[np.ndarray] = None,
         baseline_y: Optional[np.ndarray] = None,
+        folds=None,
     ) -> dict:
         """Select a compact ElasticNet support from complementary date blocks."""
         cfg = self.config
@@ -612,7 +648,7 @@ class QlibLinearWrapper:
                 sample_weight,
                 np.asarray(metric_y, dtype=float),
                 np.asarray(baseline_y, dtype=float),
-                pair_cells=pair_cells,
+                pair_cells=pair_cells, folds=folds,
                 block_days=block_days,
                 target=target,
                 l1_ratio=l1_values[0],
@@ -806,6 +842,19 @@ class QlibLinearWrapper:
         except (KeyError, TypeError, ValueError):
             return None
     
+    def _refit_estimator(self, alpha, ratio, tol):
+        cfg = self.config
+        params = dict(alpha=alpha, random_state=cfg.get("random_state", 42))
+        if self.model_type == "ridge":
+            return Ridge(**params)
+        params.update(max_iter=cfg.get("lasso_max_iter", 10000), positive=cfg.get("positive", False), tol=tol)
+        if self.model_type == "lasso":
+            return Lasso(**params)
+        if self.model_type == "elasticnet":
+            return ElasticNet(l1_ratio=ratio, **params)
+        return QuantileElasticNet(l1_ratio=ratio, quantile=self.quantile_tau,
+                                  max_irls_iter=cfg.get("max_irls_iter", 30), **params)
+
     def _fit_with_sklearn_cv(
         self,
         X: np.ndarray,
@@ -814,36 +863,43 @@ class QlibLinearWrapper:
         sample_weight: Optional[np.ndarray] = None,
         *,
         metric_y: Optional[np.ndarray] = None,
+        baseline_y: Optional[np.ndarray] = None,
+        folds=None,
     ) -> dict:
         """使用sklearn内置交叉验证训练 (with PanelPurgedKFold splits)"""
         cfg = self.config
         
         alphas = _resolve_alpha_grid(cfg, self.logger)
         max_iter = cfg.get('lasso_max_iter', 10000)
-        cv_folds = cfg.get('lasso_cv_folds', 5)
         positive = cfg.get('positive', False)
         tol = cfg.get('lasso_tol', 1e-4)
         random_state = cfg.get('random_state', 42)  # 从配置读取，默认42
         
-        # 构建 PanelPurgedKFold 并预计算 splits
-        # LassoCV/ElasticNetCV accept cv as list-of-(train, test) index tuples
-        # Actual label exits govern isolation equally for every scoring metric.
-        cv_purged = PanelPurgedKFold(n_splits=cv_folds)
-        date_groups = X_index.get_level_values(0)
-        label_exits = resolve_label_exit_dates(
-            X_index, self.config.get("_label_exit_dates"),
-            trading_calendar=self.config.get("_label_trading_calendar"),
-            label_period=self.config.get("_label_effective_period"),
-            calendar_source=self.config.get("_label_calendar_source"),
-        )
-        cv = list(cv_purged.split(X, groups=date_groups, label_exit_dates=label_exits))
-        
+        cv = folds or self._splits(X_index)
         self.logger.info(
             "[PurgedCV-sklearn] strict actual-label-exit CV: %d folds",
             len(cv),
         )
         
-        if self.model_type == 'lasso':
+        scores = None
+        l1_ratios = cfg.get("l1_ratio_range", [0.1, 0.5, 0.7, 0.9, 0.95, 0.99])
+        if folds is not None:
+            # Native CV classes require a shared matrix. Score the same estimators
+            # on the separate designs, retaining their objective and tie order.
+            ratios = l1_ratios if self.model_type in ("elasticnet", "quantile_elasticnet") else [1.]
+            if self.model_type in ("ridge", "quantile_elasticnet"):
+                grid = [(a, r) for a in alphas for r in ratios]
+            elif self.model_type in ("lasso", "elasticnet"):
+                grid = [(a, r) for r in ratios for a in sorted(alphas, reverse=True)]
+            else:
+                raise ValueError(f"Unsupported linear model: {self.model_type}")
+            scores = self._score_param_grid_cv(X, y, X_index, sample_weight, cv, grid, None)
+            if not scores:
+                raise ValueError("No finite linear CV scores")
+            alpha, ratio = max((pair for pair in grid if pair in scores),
+                               key=lambda pair: scores[pair]["score"])
+            self.model = self._refit_estimator(alpha, ratio, tol)
+        elif self.model_type == 'lasso':
             self.model = LassoCV(
                 alphas=alphas,
                 cv=cv,
@@ -854,7 +910,6 @@ class QlibLinearWrapper:
                 random_state=random_state,  # 固定随机种子
             )
         elif self.model_type == 'elasticnet':
-            l1_ratios = cfg.get('l1_ratio_range', [0.1, 0.5, 0.7, 0.9, 0.95, 0.99])
             self.model = ElasticNetCV(
                 l1_ratio=l1_ratios,
                 alphas=alphas,
@@ -866,7 +921,6 @@ class QlibLinearWrapper:
                 random_state=random_state,  # 固定随机种子
             )
         elif self.model_type == 'quantile_elasticnet':
-            l1_ratios = cfg.get('l1_ratio_range', [0.1, 0.5, 0.7, 0.9, 0.95, 0.99])
             tau = self.quantile_tau
             max_irls = cfg.get('max_irls_iter', 30)
             self.logger.info(
@@ -894,9 +948,8 @@ class QlibLinearWrapper:
         else:
             raise ValueError(f"不支持的模型类型: {self.model_type}")
         
-        # 训练 (Stage 1: sklearn warm-start MSE-based alpha selection)
         _fit_linear_estimator(self.model, X, y, sample_weight=sample_weight)
-        
+
         # Stage 2: Post-hoc reranking with truncated evaluation
         # Re-evaluate top-M MSE candidates using a metric that discards the
         # bottom N% of predictions per date, aligning parameter selection
@@ -904,6 +957,7 @@ class QlibLinearWrapper:
         # Only re-trains the final model if reranking picks a different alpha.
         rerank_result = self._rerank_top_alphas(
             X, y, X_index, sample_weight, cv, metric_y=metric_y,
+            fold_scores=scores,
         )
         if rerank_result is not None:
             new_alpha, new_l1, rerank_score = rerank_result
@@ -911,19 +965,7 @@ class QlibLinearWrapper:
             old_l1 = _fitted_regularization_param(self.model, 'l1_ratio', 1.0)
             if abs(new_alpha - old_alpha) > 1e-12 or abs(new_l1 - old_l1) > 1e-12:
                 # Re-train with the reranked-best alpha on full training data
-                if self.model_type == 'lasso':
-                    self.model = Lasso(
-                        alpha=new_alpha, max_iter=max_iter, positive=positive,
-                        tol=tol,
-                        random_state=random_state,
-                    )
-                elif self.model_type == 'elasticnet':
-                    self.model = ElasticNet(
-                        alpha=new_alpha, l1_ratio=new_l1,
-                        tol=tol,
-                        max_iter=max_iter, positive=positive,
-                        random_state=random_state,
-                    )
+                self.model = self._refit_estimator(new_alpha, new_l1, tol)
                 _fit_linear_estimator(self.model, X, y, sample_weight=sample_weight)
         
         # 提取模型信息
@@ -942,7 +984,8 @@ class QlibLinearWrapper:
         
         r2_score = float(self.model.score(X, y))
         
-        sklearn_cv_score = getattr(self.model, 'best_score_', None)
+        sklearn_cv_score = (max(cell["score"] for cell in scores.values()) if scores
+                            else getattr(self.model, "best_score_", None))
         if sklearn_cv_score is None:
             mse_path = getattr(self.model, 'mse_path_', None)
             if mse_path is not None:
@@ -999,8 +1042,7 @@ class QlibLinearWrapper:
             model_info['cv_candidate_count'] = len(alphas) * len(l1_ratios)
             # Candidates with at least one contributing validation score;
             # cv_folds describes the actual split list, not successful folds.
-            model_info['cv_evaluated_candidate_count'] = self.model.n_evaluated_candidates_
-            model_info['cv_folds'] = self.model.n_splits_
+            model_info['cv_evaluated_candidate_count'] = len(scores) if scores else self.model.n_evaluated_candidates_
             model_info['l1_ratio_grid'] = [float(value) for value in l1_ratios]
             score_label = "pinball_score"
         else:
@@ -1021,9 +1063,9 @@ class QlibLinearWrapper:
         y: np.ndarray,
         X_index: pd.MultiIndex,
         sample_weight: Optional[np.ndarray],
-        cv_splits: List[Tuple[np.ndarray, np.ndarray]],
+        cv_splits: List[Tuple[np.ndarray, np.ndarray] | _Fold],
         param_pairs: List[Tuple[float, float]],
-        evaluator: CVMetricEvaluator,
+        evaluator: Optional[CVMetricEvaluator],
         factor_counts: Optional[List[int]] = None,
         metric_y: Optional[np.ndarray] = None,
         baseline_y: Optional[np.ndarray] = None,
@@ -1058,7 +1100,7 @@ class QlibLinearWrapper:
             sample_weight: Optional per-sample weights (aligned to X).
             cv_splits: Pre-computed (train_idx, val_idx) tuples.
             param_pairs: Candidate (alpha, l1_ratio) pairs to evaluate.
-            evaluator: Metric evaluator (higher score is better).
+            evaluator: Metric evaluator, or None for the native selection objective.
 
         Returns:
             Mapping (alpha, l1_ratio) -> {'score': mean_cv_score, 'n_folds': int}.
@@ -1078,14 +1120,11 @@ class QlibLinearWrapper:
             if np.isfinite(float(value)) and float(value) >= 0.0
         })
         pooled_overlay = (
-            self.param_search_metric in {"deflated_sharpe", "net_topk_dsr"}
+            evaluator is not None and self.param_search_metric in {"deflated_sharpe", "net_topk_dsr"}
             and bool(cfg.get("pooled_oof_dsr", False))
             and baseline_y is not None
             and bool(gamma_grid)
         )
-
-        date_groups = X_index.get_level_values(0)
-        instrument_groups = X_index.get_level_values(1).values
 
         # Group alphas by l1_ratio; within each group sort DESCENDING so the
         # warm-start chain flows from sparse (large alpha) to dense solutions.
@@ -1116,6 +1155,7 @@ class QlibLinearWrapper:
                 return QuantileElasticNet(
                     alpha=alpha, l1_ratio=l1, quantile=quantile_tau,
                     max_iter=max_iter, max_irls_iter=max_irls,
+                    tol=tol if evaluator is None else 1e-5,
                     positive=positive, random_state=random_state,
                 )
             return Ridge(alpha=alpha, random_state=random_state)
@@ -1123,10 +1163,16 @@ class QlibLinearWrapper:
         def _run_group_fold(
             l1: float,
             alphas_desc: List[float],
-            train_idx: np.ndarray,
-            val_idx: np.ndarray,
+            fold: _Fold,
             feature_idx: Optional[np.ndarray],
         ) -> List[tuple]:
+            X, y, X_index, sample_weight, metric_y, baseline_y, _, train_idx, val_idx, _ = fold
+            date_groups = X_index.get_level_values(0)
+            instrument_groups = X_index.get_level_values(1).values
+            if pooled_overlay and baseline_y is None:
+                raise ValueError("Missing baseline scores in linear CV fold")
+            if evaluator is None:
+                metric_y = None
             if metric_y is not None:
                 val_idx = val_idx[np.isfinite(metric_y[val_idx])]
                 if not len(val_idx):
@@ -1155,9 +1201,20 @@ class QlibLinearWrapper:
                 except LabelIsolationError:
                     raise
                 except Exception as e:  # noqa: BLE001 - logged, then skip candidate
+                    if evaluator is None and model_type != "quantile_elasticnet":
+                        raise
                     self.logger.debug(
                         "[CV] Fit failed alpha=%.6f, l1=%.2f: %s", alpha, l1, e,
                     )
+                    continue
+                if evaluator is None:
+                    if model_type in ("ridge", "quantile_elasticnet"):
+                        score = model.score(X_val, y_val)
+                    else:
+                        weights = None if sample_weight is None else sample_weight[val_idx]
+                        score = -np.average((model.predict(X_val) - y_val) ** 2, weights=weights)
+                    if np.isfinite(score):
+                        out.append((alpha, l1, 0, float(score)))
                     continue
                 counts = factor_counts or [0]
                 for factor_count in counts:
@@ -1196,12 +1253,13 @@ class QlibLinearWrapper:
             (
                 l1,
                 alphas_desc,
-                train_idx,
-                val_idx,
+                split if isinstance(split, _Fold) else _Fold(
+                    X, y, X_index, sample_weight, metric_y, baseline_y, self.feature_names, *split
+                ),
                 None if fold_feature_indices is None else fold_feature_indices[fold],
             )
             for (l1, alphas_desc) in grouped
-            for fold, (train_idx, val_idx) in enumerate(cv_splits)
+            for fold, split in enumerate(cv_splits)
         ]
 
         if n_jobs != 1 and len(tasks) > 1:
@@ -1280,9 +1338,10 @@ class QlibLinearWrapper:
         y: np.ndarray,
         X_index: pd.MultiIndex,
         sample_weight: Optional[np.ndarray],
-        cv_splits: List[Tuple[np.ndarray, np.ndarray]],
+        cv_splits: List[Tuple[np.ndarray, np.ndarray] | _Fold],
         *,
         metric_y: Optional[np.ndarray] = None,
+        fold_scores=None,
     ) -> Optional[Tuple[float, float, float]]:
         """
         Post-hoc reranking of top-M alpha candidates using truncated evaluation.
@@ -1318,31 +1377,20 @@ class QlibLinearWrapper:
         if truncate_pct <= 0:
             return None
         
-        # Only supported for models exposing mse_path_ (LassoCV, ElasticNetCV)
-        mse_path = getattr(self.model, 'mse_path_', None)
-        if mse_path is None:
-            self.logger.info(
-                "[Rerank] mse_path_ not available for %s, skipping reranking",
-                type(self.model).__name__,
-            )
-            return None
-        
         top_m = int(cfg.get('rerank_top_m', 10))
-
-        # ------------------------------------------------------------------
-        # Extract candidate (alpha, l1_ratio) pairs from sklearn's mse_path_
-        # ------------------------------------------------------------------
-        # sklearn squeezes singleton alpha and l1 axes, including single-alpha Lasso.
-        alphas_arr = np.atleast_1d(self.model.alphas_)
-        l1_ratios = np.atleast_1d(self.model.l1_ratio if self.model_type == "elasticnet" else 1.0)
-        mean_mse = mse_path.reshape(len(l1_ratios), alphas_arr.shape[-1], -1).mean(axis=-1)
-        candidates: List[Tuple[float, float, float]] = []
-        for li, l1 in enumerate(l1_ratios):
-            alpha_grid = alphas_arr if alphas_arr.ndim == 1 else alphas_arr[li]
-            for ai, alpha in enumerate(alpha_grid):
-                candidates.append((float(alpha), float(l1), float(mean_mse[li, ai])))
-
-        # Sort by MSE (ascending = best first) and take top-M
+        candidates = []
+        if self.model_type not in ("lasso", "elasticnet"):
+            return None
+        if fold_scores is not None:
+            candidates = [(a, r, -cell["score"]) for (a, r), cell in fold_scores.items()]
+        else:
+            alphas_arr = np.atleast_1d(self.model.alphas_)
+            l1_ratios = np.atleast_1d(self.model.l1_ratio if self.model_type == "elasticnet" else 1.0)
+            mean_mse = self.model.mse_path_.reshape(len(l1_ratios), alphas_arr.shape[-1], -1).mean(axis=-1)
+            for li, l1 in enumerate(l1_ratios):
+                alpha_grid = alphas_arr if alphas_arr.ndim == 1 else alphas_arr[li]
+                for ai, alpha in enumerate(alpha_grid):
+                    candidates.append((float(alpha), float(l1), float(mean_mse[li, ai])))
         candidates.sort(key=lambda x: x[2])
         candidates = candidates[:top_m]
         
@@ -1422,6 +1470,7 @@ class QlibLinearWrapper:
         *,
         metric_y: Optional[np.ndarray] = None,
         baseline_y: Optional[np.ndarray] = None,
+        folds=None,
     ) -> dict:
         """
         使用自定义指标(IC/Top-K/Sharpe)进行交叉验证参数搜索
@@ -1438,11 +1487,6 @@ class QlibLinearWrapper:
         random_state = cfg.get('random_state', 42)  # 从配置读取，默认42
         
         # Every validation date is retained; only immature training labels purge.
-        cv = PanelPurgedKFold(n_splits=cv_folds)
-        
-        # Extract date groups from MultiIndex for panel-aware splitting
-        date_groups = X_index.get_level_values(0)
-        
         self.logger.info(
             "[PurgedCV] strict actual-label-exit CV: %d folds",
             cv_folds,
@@ -1454,7 +1498,7 @@ class QlibLinearWrapper:
         else:
             param_grid = [(a, 1.0) for a in alphas]
         factor_counts = sorted({
-            max(1, min(int(value), X.shape[1]))
+            max(1, int(value) if folds else min(int(value), X.shape[1]))
             for value in (cfg.get('factor_count_grid') or [])
         })
 
@@ -1492,13 +1536,7 @@ class QlibLinearWrapper:
         
         # Pre-compute CV splits once (shared across all candidates) so the grid
         # scorer can warm-start and parallelise over (l1_ratio, fold) units.
-        label_exits = resolve_label_exit_dates(
-            X_index, self.config.get("_label_exit_dates"),
-            trading_calendar=self.config.get("_label_trading_calendar"),
-            label_period=self.config.get("_label_effective_period"),
-            calendar_source=self.config.get("_label_calendar_source"),
-        )
-        cv_splits = list(cv.split(X, groups=date_groups, label_exit_dates=label_exits))
+        cv_splits = folds or self._splits(X_index)
         nested_audit = None
         if nested_thresholds:
             from factor_synthesis.preselection.hierarchical_clustering_strategy import (
@@ -1506,19 +1544,27 @@ class QlibLinearWrapper:
                 select_nested_fold_representatives,
             )
 
-            X_frame = pd.DataFrame(X, index=X_index, columns=self.feature_names)
-            y_series = pd.Series(y, index=X_index)
-            nested_folds = select_nested_fold_representatives(
-                X_frame, y_series, cv_splits, hierarchical_cfg, self.logger
-            )
+            nested_folds = defaultdict(list)
+            matrices = folds or [
+                _Fold(X, y, X_index, sample_weight, metric_y, baseline_y, self.feature_names, tr, va)
+                for tr, va in cv_splits
+            ]
+            for number, fold in enumerate(matrices):
+                panel_index = fold.index.set_names(["date", "stock_code"])
+                cells = select_nested_fold_representatives(
+                    pd.DataFrame(fold.X, index=panel_index, columns=fold.names),
+                    pd.Series(fold.y, index=panel_index), [(fold.train, fold.valid)],
+                    hierarchical_cfg, self.logger,
+                )
+                for threshold, (cell,) in cells.items():
+                    if fold.boundary is not None:
+                        cell["validation_start"] = str(fold.boundary.date())
+                    nested_folds[threshold].append(dict(cell, fold=number))
             score_cells = {}
-            for threshold, folds in nested_folds.items():
+            for threshold, selections in nested_folds.items():
                 feature_indices = [
-                    np.asarray(
-                        [self.feature_names.index(name) for name in fold["selected_features"]],
-                        dtype=int,
-                    )
-                    for fold in folds
+                    np.asarray([fold.names.index(name) for name in cell["selected_features"]])
+                    for fold, cell in zip(matrices, selections)
                 ]
                 score_cells[threshold] = self._score_param_grid_cv(
                     X,
@@ -1639,9 +1685,10 @@ class QlibLinearWrapper:
             final_config = dict(hierarchical_cfg)
             final_config.pop("nested_distance_thresholds", None)
             final_config["distance_threshold"] = float(best_threshold)
+            panel_index = X_index.set_names(["date", "stock_code"])
             final_features = HierarchicalClusteringStrategy(
                 final_config, self.logger
-            ).select(pd.DataFrame(X, index=X_index, columns=self.feature_names), pd.Series(y, index=X_index))
+            ).select(pd.DataFrame(X, index=panel_index, columns=self.feature_names), pd.Series(y, index=panel_index))
             final_indices = np.asarray(
                 [self.feature_names.index(name) for name in final_features], dtype=int
             )
