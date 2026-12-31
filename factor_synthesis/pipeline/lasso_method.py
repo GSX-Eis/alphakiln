@@ -792,6 +792,7 @@ def _run_lasso_with_qlib_adapter(
     train_keys,
     valid_keys,
     fold_features,
+    selection=None,
 ) -> Tuple[pd.Series, Dict]:
     """
     Run LASSO/ElasticNet training and prediction using Qlib adapter.
@@ -870,8 +871,11 @@ def _run_lasso_with_qlib_adapter(
 
     # Create and train model
     dataset.linear_fold_features = fold_features
+    dataset.linear_selection = selection
     model = QlibLinearWrapper(config, logger)
     model_info = model.fit(dataset, sample_weight=sample_weight)
+    if predict_factors.empty:
+        return pd.Series(dtype=float), model_info
     if "intercept" not in model_info:
         fitted_model = getattr(model, "model", None)
         intercept_attr = getattr(fitted_model, "intercept_", None)
@@ -1146,6 +1150,48 @@ def _fit_lasso_features(synthesizer, raw_factor_df, X_raw, y, metric_returns, ba
     else:
         X_preprocessed = X_raw.copy()
 
+    selected, diagnostics = _select_lasso_features(
+        X_preprocessed, y, metric_returns, baseline_scores, raw_factor_df, final_preprocess_cfg,
+        synthesizer, config,
+    )
+    return selected, final_preprocess_cfg, training_window_audit, diagnostics
+
+
+def _lasso_training_target(synthesizer, raw_factor_df, X_raw, y, config):
+    logger = synthesizer.logger
+    baseline_scores = None
+    target_residualization = config.get("target_residualization", {})
+    target_residualization_applied = False
+    if target_residualization.get("enabled", False):
+        configured = target_residualization.get("baseline_factors")
+        baseline_factors = [str(item) for item in configured] if isinstance(configured, list) else []
+        if not baseline_factors:
+            baseline_factors = [str(target_residualization.get("baseline_factor", "")).strip()]
+        if any(factor in X_raw.columns for factor in baseline_factors):
+            raise ValueError(
+                "target_residualization baseline factors must be excluded from "
+                "penalized training features"
+            )
+        baseline = _target_residual_baseline(synthesizer, raw_factor_df, y.index, config)
+        baseline_scores = baseline
+        y, target_residualization_applied = _maybe_residualize_training_target(
+            y, baseline, target_residualization
+        )
+        if target_residualization_applied:
+            logger.info(
+                "[目标残差化] 已移除 %s 的同日截面暴露",
+                "父代复合信号" if _parent_baseline_scores(config) is not None else baseline_factors,
+            )
+        else:
+            logger.info("[目标残差化诊断] 保留原始训练目标，仅将基线用于组合 DSR 评分")
+    return y, baseline_scores, target_residualization_applied
+
+
+def _select_lasso_features(
+    X_preprocessed, y, metric_returns, baseline_scores, raw_factor_df, final_preprocess_cfg,
+    synthesizer, config,
+):
+    logger = synthesizer.logger
     # =========================================================================
     # Phase 3: 预筛选（接收预处理后的因子！）
     # =========================================================================
@@ -1262,7 +1308,7 @@ def _fit_lasso_features(synthesizer, raw_factor_df, X_raw, y, metric_returns, ba
     else:
         selected_features = list(X_preprocessed.columns)
         
-    return X_preprocessed[selected_features], final_preprocess_cfg, training_window_audit, preselection_diagnostics
+    return X_preprocessed[selected_features], preselection_diagnostics
 
 
 def _fit_lasso_window(
@@ -1272,35 +1318,11 @@ def _fit_lasso_window(
     logger = synthesizer.logger
     factor_df = strip_pandas_attrs(raw_factor_df)
     metric_returns = y.copy()
-    baseline_scores = None
-    target_residualization = config.get("target_residualization", {})
-    target_residualization_applied = False
-    if target_residualization.get("enabled", False):
-        configured = target_residualization.get("baseline_factors")
-        baseline_factors = [str(item) for item in configured] if isinstance(configured, list) else []
-        if not baseline_factors:
-            baseline_factors = [str(target_residualization.get("baseline_factor", "")).strip()]
-        if any(factor in X_raw.columns for factor in baseline_factors):
-            raise ValueError(
-                "target_residualization baseline factors must be excluded from "
-                "penalized training features"
-            )
-        baseline = _target_residual_baseline(synthesizer, raw_factor_df, y.index, config)
-        baseline_scores = baseline
-        y, target_residualization_applied = _maybe_residualize_training_target(
-            y, baseline, target_residualization
-        )
-        if target_residualization_applied:
-            logger.info(
-                "[目标残差化] 已移除 %s 的同日截面暴露",
-                "父代复合信号" if _parent_baseline_scores(config) is not None else baseline_factors,
-            )
-            if not y.notna().any():
-                return baseline_fallback(
-                    "parent_baseline_history_unavailable",
-                )
-        else:
-            logger.info("[目标残差化诊断] 保留原始训练目标，仅将基线用于组合 DSR 评分")
+    y, baseline_scores, target_residualization_applied = _lasso_training_target(
+        synthesizer, raw_factor_df, X_raw, y, config,
+    )
+    if target_residualization_applied and not y.notna().any():
+        return baseline_fallback("parent_baseline_history_unavailable")
 
     train_keys, valid_keys = _resolve_inner_train_valid_indices(X_raw, config, logger)
     # Stable support has its own nested selection and uses the complete outer window.
@@ -1320,8 +1342,7 @@ def _fit_lasso_window(
                     synthesizer, validation, rules, history=raw_factor_df,
                 )
             features = pd.concat([strip_pandas_attrs(features), strip_pandas_attrs(validation)])
-        features = features.reindex(train.append(valid))
-        return features, rules, audit, diagnostics
+        return features.reindex(train.append(valid)), rules, audit, diagnostics
 
     def fold_features(train, valid):
         # Positions refer to fit_keys even when another fold drops rows or columns.
@@ -1355,7 +1376,6 @@ def _fit_lasso_window(
     # Phase 4: 筛选后的因子准备（无二次预处理！）
     # =========================================================================
     # [CHANGED] 使用已预处理的因子，不再进行二次预处理
-    y = y.reindex(X_preprocessed.index)
 
     # Cross-sectional processing of the target (using Qlib Processor)
     y_raw: Optional[pd.Series] = metric_returns.reindex(y.index)
@@ -1391,9 +1411,46 @@ def _fit_lasso_window(
         logger.exception("[目标处理] 按日截面处理失败: %s", e)
         raise
 
+    learned = any(config.get(key, {}).get("enabled", False) for key in (
+        "distribution_prefilter", "pre_selection", "hierarchical_clustering", "barra_preselection",
+    ))
+    # Only complete, fixed transforms can share the native CV matrix.
+    incomplete = X_raw.loc[fit_keys].isna().any().any() or X_preprocessed.loc[fit_keys].isna().any().any()
+    prepare_fold = fold_features if learned or incomplete else None
+    selection = None
+    if not stable:
+        holdout_train = X_preprocessed.loc[train_keys]
+        complete = holdout_train.notna().all(axis=1) & y.loc[train_keys].notna()
+        if complete.sum() < synthesizer.config["rolling_window"]["min_train_samples"]:
+            return baseline_fallback("insufficient_training_samples", final_preprocess_cfg, training_window_audit)
+        _, selection = _run_lasso_with_qlib_adapter(
+            synthesizer, X_preprocessed, y, X_preprocessed.iloc[:0], train_start, train_end, config, logger,
+            y_raw=y_raw, baseline_scores=baseline_scores, train_keys=train_keys,
+            valid_keys=valid_keys, fold_features=prepare_fold,
+        )
+        # Freeze the choices, then relearn the design on all OOS-eligible raw keys.
+        train_keys = X_raw.index
+        X_preprocessed, final_preprocess_cfg, training_window_audit, preselection_diagnostics = (
+            prepare_features(train_keys, valid_keys[:0])
+        )
+        selected_features = list(X_preprocessed)
+        if not selected_features:
+            reason = "no_surviving_features" if final_preprocess_cfg is None else "preselection_empty"
+            return baseline_fallback(reason, final_preprocess_cfg, training_window_audit)
     X = X_preprocessed
-    complete = X.notna().all(axis=1) & y.notna()
-    complete_train = fit_keys[complete.loc[fit_keys]]
+
+    # Drop-NaN: LASSO (sklearn) requires complete data
+    initial_len = len(X)
+    valid_mask = X.notna().all(axis=1) & y.reindex(X.index).notna()
+    complete_train = X.index[valid_mask]
+
+    dropped = initial_len - len(complete_train)
+    if dropped > 0:
+        logger.info(
+            "[Drop-NaN] 训练数据: 丢弃 %d 行含缺失值的样本 (%.2f%%)",
+            dropped, dropped / initial_len * 100
+        )
+
     if len(complete_train) < synthesizer.config["rolling_window"]["min_train_samples"]:
         return baseline_fallback(
             "insufficient_training_samples",
@@ -1457,14 +1514,6 @@ def _fit_lasso_window(
                 training_window_audit,
             )
 
-        # A complete design with fixed transforms can use native shared-matrix CV.
-        learned = any(config.get(key, {}).get("enabled", False) for key in (
-            "distribution_prefilter", "pre_selection", "hierarchical_clustering", "barra_preselection",
-        ))
-        fixed = (
-            not learned and len(complete_train) == len(fit_keys)
-            and not X_raw.loc[fit_keys].isna().any().any()
-        )
         composite_series, model_info = _run_lasso_with_qlib_adapter(
             synthesizer=synthesizer,
             X=X,
@@ -1479,7 +1528,8 @@ def _fit_lasso_window(
             baseline_scores=baseline_scores,
             train_keys=train_keys,
             valid_keys=valid_keys,
-            fold_features=None if fixed else fold_features,
+            fold_features=prepare_fold if stable else None,
+            selection=selection,
         )
         y = y.loc[complete_train]
         model_info["n_train_samples"] = len(complete_train)

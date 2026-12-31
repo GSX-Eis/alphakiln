@@ -737,7 +737,27 @@ def _selection_panel():
     return days, panel, labels, config
 
 
-def test_holdout_freezes_filter_distribution_and_ic(tmp_path):
+def test_holdout_freezes_filter_distribution_and_ic(tmp_path, monkeypatch):
+    from factor_synthesis.pipeline import lasso_method
+
+    features = lasso_method._fit_lasso_features
+    fit = QlibLinearWrapper.fit
+    designs, holdouts = [], []
+
+    def record_features(synth, raw, train, *args):
+        result = features(synth, raw, train, *args)
+        if len(train) == 19 * 6:
+            designs.append(result)
+        return result
+
+    def record_fit(self, dataset, sample_weight):
+        result = fit(self, dataset, sample_weight)
+        if dataset.linear_selection is None:
+            holdouts.append(result)
+        return result
+
+    monkeypatch.setattr(lasso_method, "_fit_lasso_features", record_features)
+    monkeypatch.setattr(QlibLinearWrapper, "fit", record_fit)
     days, panel, labels, cfg = _selection_panel()
     cfg["distribution_prefilter"] = {"enabled": True, "min_samples_per_date": 4, "skew_normal_threshold": .2}
     cfg["data_quality"] = {"max_factor_missing_rate": .01}
@@ -752,15 +772,21 @@ def test_holdout_freezes_filter_distribution_and_ic(tmp_path):
     panel.loc[(days[20:25], "E"), "early"] = np.nan
     labels.loc[days[19:25]] = -1e6
     after, actual = run()
-    assert actual["feature_names"] == reference["feature_names"] == ["early"]
-    assert actual["training_window_audit"] == reference["training_window_audit"]
-    assert actual["n_train_samples"] == reference["n_train_samples"] == 19 * 6
-    assert actual["preprocess_config"] == reference["preprocess_config"]
-    assert actual["preprocess_config"]["late"] == "rank_zscore"
-    assert actual["training_window_audit"]["missing_rate_by_factor"]["early"] == 0
-    assert actual["preselection_diagnostics"] == reference["preselection_diagnostics"]
-    assert actual["coefficients"] == reference["coefficients"]
-    pd.testing.assert_series_equal(before, after, check_exact=True)
+    (train, rules, audit, diagnostics), changed = designs
+    pd.testing.assert_frame_equal(train, changed[0], check_exact=True)
+    assert changed[1:] == (rules, audit, diagnostics)
+    assert rules["late"] == "rank_zscore"
+    assert audit["missing_rate_by_factor"]["early"] == 0
+    first, second = holdouts
+    assert first["feature_names"] == second["feature_names"] == ["early"]
+    assert first["coefficients"] == second["coefficients"]
+    assert first["intercept"] == second["intercept"]
+    assert actual["validation_r2"] == second["validation_r2"]
+    assert actual["feature_names"] == ["late"]
+    assert reference["feature_names"] == ["early"]
+    assert actual["n_train_samples"] == reference["n_train_samples"] == 25 * 6
+    assert actual["training_window_audit"]["missing_rate_by_factor"]["early"] == pytest.approx(11 / 150)
+    assert not before.equals(after)
     replay = _bundle_replay(tmp_path, panel.xs(days[-1]), list("ABCDEF"), days[-1], actual, cfg)
     pd.testing.assert_series_equal(after.xs(days[-1]).rename(replay.name), replay, atol=1e-12)
 
@@ -892,3 +918,56 @@ def test_nested_pair_search_does_not_inherit_final_support(monkeypatch):
     audit = info["nested_subagging_cv"]
     assert audit["folds"][1]["validation_start"] == str(days[16].date())
     assert audit["scores"] == {"1": 0., "2": 0., "3": 0.}
+
+
+def test_oos_model_refits_full_eligible_window():
+    from sklearn.linear_model import Lasso
+
+    days, panel, labels, cfg = _selection_panel()
+    labels.loc[days[20:25]] *= -1
+    _, info = run_lasso_synthesis(
+        _synthesizer(), panel, labels, str(days[0].date()), str(days[25].date()), cfg,
+    )
+    expected = Lasso(alpha=.001).fit(panel.loc[labels.index, ["early"]], labels)
+    assert info["coefficients"]["early"] == pytest.approx(expected.coef_[0])
+
+    assert info["n_train_samples"] == len(labels)
+    diagnostic = Lasso(alpha=.001).fit(panel.loc[days[:19], ["early"]], labels.loc[days[:19]])
+    assert info["validation_r2"] == pytest.approx(
+        diagnostic.score(panel.loc[days[20:25], ["early"]], labels.loc[days[20:25]])
+    )
+
+
+@pytest.mark.parametrize("metric", ["r2", "topk_return"])
+@pytest.mark.parametrize("model", ["lasso", "elasticnet", "ridge", "quantile_elasticnet"])
+def test_fixed_design_refits_without_searching_again(model, metric, monkeypatch):
+    from sklearn.linear_model import ElasticNet, Lasso, Ridge
+    from factor_synthesis.qlib_adapter.quantile_elasticnet import QuantileElasticNet
+
+    days, panel, labels, cfg = _selection_panel()
+    cfg.pop("pre_selection")
+    cfg.update(model_type=model, param_search_metric=metric, l1_ratio_range=[.5],
+               lasso_alpha_range=[.001, .1], top_k_size=1)
+    labels.loc[days[20:25]] = 2 * panel.loc[days[20:25], "late"] + 1
+    splits = QlibLinearWrapper._splits
+    searches = []
+
+    def record(self, index):
+        searches.append(index.unique(0))
+        return splits(self, index)
+
+    monkeypatch.setattr(QlibLinearWrapper, "_splits", record)
+    result, info = run_lasso_synthesis(_synthesizer(), panel, labels, str(days[0].date()),
+                                       str(days[25].date()), cfg)
+    assert len(searches) == 1 and searches[0].equals(days[:19])
+    alpha, ratio = info["alpha"], info["l1_ratio"]
+    expected = {
+        "lasso": Lasso(alpha=alpha), "ridge": Ridge(alpha=alpha),
+        "elasticnet": ElasticNet(alpha=alpha, l1_ratio=ratio),
+        "quantile_elasticnet": QuantileElasticNet(
+            alpha=alpha, l1_ratio=ratio, quantile=.8, tol=1e-5 if metric == "topk_return" else 1e-4,
+        ),
+    }[model].fit(panel.loc[labels.index].values, labels.values)
+    np.testing.assert_allclose(list(info["coefficients"].values()), expected.coef_, atol=1e-10)
+    assert info["intercept"] == pytest.approx(expected.intercept_)
+    np.testing.assert_allclose(result.values, expected.predict(panel.loc[result.index].values), atol=1e-10)

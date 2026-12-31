@@ -231,30 +231,12 @@ class QlibLinearWrapper:
             f"{len(self.feature_names)} 特征"
         )
         
+        selection = getattr(dataset, "linear_selection", None)
         folds = None
-        if not stable_mode or stability_cfg.get("nested_complementary_pairs"):
+        if selection is None and (not stable_mode or stability_cfg.get("nested_complementary_pairs")):
             folds = self._prepare_folds(dataset, X_train, y_train)
-        X_values, y_values, X_index, sample_weight, metric_y, baseline_y = self._training_arrays(
-            dataset, X_train, y_train,
-        )
-        if stable_mode:
-            fit = self._fit_with_stable_support
-        elif self.param_search_metric in self.CUSTOM_CV_METRICS and self.use_cv:
-            fit = self._fit_with_custom_cv
-        else:
-            fit = self._fit_with_sklearn_cv
-        model_info = fit(
-            X_values, y_values, X_index, sample_weight,
-            metric_y=metric_y, baseline_y=baseline_y, folds=folds,
-        )
-        model_info["train_r2"] = model_info.get("r2_score")
-        model_info["validation_r2"] = (
-            None if stable_mode else self._segment_r2(dataset, "valid")
-        )
-        model_info.setdefault(
-            "intercept", float(getattr(self.model, "intercept_", 0.0))
-        )
-        return model_info
+        arrays = self._training_arrays(dataset, X_train, y_train)
+        return self._fit_linear(dataset, stable_mode, folds, selection, arrays)
 
     def _training_arrays(self, dataset, X_train, y_train):
         stability_cfg = self.config.get("support_stability", {})
@@ -344,6 +326,44 @@ class QlibLinearWrapper:
         self.logger.info(f"[QlibLinearWrapper] 有效样本数: {len(X_values)}")
         
         return X_values, y_values, valid_train_index, sample_weight, metric_y, baseline_y
+
+    def _fit_linear(self, dataset, stable_mode, folds, selection, arrays):
+        X_values, y_values, X_index, sample_weight, metric_y, baseline_y = arrays
+        if selection is not None:
+            # Preserve the independent holdout score. Never search or score on the refit.
+            return self._fit_selected(X_values, y_values, X_index, sample_weight, selection)
+        if stable_mode:
+            model_info = self._fit_with_stable_support(
+                X_values,
+                y_values,
+                X_index,
+                sample_weight,
+                metric_y=metric_y,
+                baseline_y=baseline_y, folds=folds,
+            )
+        elif self.param_search_metric in self.CUSTOM_CV_METRICS and self.use_cv:
+            # 使用自定义指标进行交叉验证 (PanelPurgedKFold)
+            model_info = self._fit_with_custom_cv(
+                X_values,
+                y_values,
+                X_index,
+                sample_weight,
+                metric_y=metric_y,
+                baseline_y=baseline_y, folds=folds,
+            )
+        else:
+            # 使用sklearn内置交叉验证 (PanelPurgedKFold pre-computed splits)
+            model_info = self._fit_with_sklearn_cv(
+                X_values, y_values, X_index, sample_weight, metric_y=metric_y, folds=folds,
+            )
+        model_info["train_r2"] = model_info.get("r2_score")
+        model_info["validation_r2"] = (
+            None if stable_mode else self._segment_r2(dataset, "valid")
+        )
+        model_info.setdefault(
+            "intercept", float(getattr(self.model, "intercept_", 0.0))
+        )
+        return model_info
 
     def _splits(self, index):
         exits = resolve_label_exit_dates(
@@ -842,19 +862,6 @@ class QlibLinearWrapper:
         except (KeyError, TypeError, ValueError):
             return None
     
-    def _refit_estimator(self, alpha, ratio, tol):
-        cfg = self.config
-        params = dict(alpha=alpha, random_state=cfg.get("random_state", 42))
-        if self.model_type == "ridge":
-            return Ridge(**params)
-        params.update(max_iter=cfg.get("lasso_max_iter", 10000), positive=cfg.get("positive", False), tol=tol)
-        if self.model_type == "lasso":
-            return Lasso(**params)
-        if self.model_type == "elasticnet":
-            return ElasticNet(l1_ratio=ratio, **params)
-        return QuantileElasticNet(l1_ratio=ratio, quantile=self.quantile_tau,
-                                  max_irls_iter=cfg.get("max_irls_iter", 30), **params)
-
     def _fit_with_sklearn_cv(
         self,
         X: np.ndarray,
@@ -863,7 +870,6 @@ class QlibLinearWrapper:
         sample_weight: Optional[np.ndarray] = None,
         *,
         metric_y: Optional[np.ndarray] = None,
-        baseline_y: Optional[np.ndarray] = None,
         folds=None,
     ) -> dict:
         """使用sklearn内置交叉验证训练 (with PanelPurgedKFold splits)"""
@@ -898,7 +904,7 @@ class QlibLinearWrapper:
                 raise ValueError("No finite linear CV scores")
             alpha, ratio = max((pair for pair in grid if pair in scores),
                                key=lambda pair: scores[pair]["score"])
-            self.model = self._refit_estimator(alpha, ratio, tol)
+            self._set_estimator(alpha, ratio)
         elif self.model_type == 'lasso':
             self.model = LassoCV(
                 alphas=alphas,
@@ -965,7 +971,7 @@ class QlibLinearWrapper:
             old_l1 = _fitted_regularization_param(self.model, 'l1_ratio', 1.0)
             if abs(new_alpha - old_alpha) > 1e-12 or abs(new_l1 - old_l1) > 1e-12:
                 # Re-train with the reranked-best alpha on full training data
-                self.model = self._refit_estimator(new_alpha, new_l1, tol)
+                self._set_estimator(new_alpha, new_l1)
                 _fit_linear_estimator(self.model, X, y, sample_weight=sample_weight)
         
         # 提取模型信息
@@ -1481,10 +1487,7 @@ class QlibLinearWrapper:
         
         alphas = _resolve_alpha_grid(cfg, self.logger)
         l1_ratios = cfg.get('l1_ratio_range', [0.5, 0.9, 0.99])
-        max_iter = cfg.get('lasso_max_iter', 10000)
         cv_folds = cfg.get('lasso_cv_folds', 5)
-        positive = cfg.get('positive', False)
-        random_state = cfg.get('random_state', 42)  # 从配置读取，默认42
         
         # Every validation date is retained; only immature training labels purge.
         self.logger.info(
@@ -1540,7 +1543,6 @@ class QlibLinearWrapper:
         nested_audit = None
         if nested_thresholds:
             from factor_synthesis.preselection.hierarchical_clustering_strategy import (
-                HierarchicalClusteringStrategy,
                 select_nested_fold_representatives,
             )
 
@@ -1680,81 +1682,12 @@ class QlibLinearWrapper:
             f"l1_ratio={best_l1_ratio:.2f}, {self.param_search_metric}={best_score:.4f}"
         )
         
-        fit_X = X
-        if nested_audit is not None:
-            final_config = dict(hierarchical_cfg)
-            final_config.pop("nested_distance_thresholds", None)
-            final_config["distance_threshold"] = float(best_threshold)
-            panel_index = X_index.set_names(["date", "stock_code"])
-            final_features = HierarchicalClusteringStrategy(
-                final_config, self.logger
-            ).select(pd.DataFrame(X, index=panel_index, columns=self.feature_names), pd.Series(y, index=panel_index))
-            final_indices = np.asarray(
-                [self.feature_names.index(name) for name in final_features], dtype=int
-            )
-            fit_X = X[:, final_indices]
-            self.feature_names = list(final_features)
-            nested_audit["selected_threshold"] = float(best_threshold)
-            nested_audit["outer_selected_features"] = list(final_features)
-
-        # 使用最优参数训练最终模型（添加 random_state 参数）
-        if self.model_type == 'lasso':
-            self.model = Lasso(
-                alpha=best_alpha, max_iter=max_iter, positive=positive,
-                tol=cfg.get('lasso_tol', 1e-4),
-                random_state=random_state  # 固定随机种子
-            )
-        elif self.model_type == 'elasticnet':
-            self.model = ElasticNet(
-                alpha=best_alpha, l1_ratio=best_l1_ratio,
-                tol=cfg.get('lasso_tol', 1e-4),
-                max_iter=max_iter, positive=positive,
-                random_state=random_state  # 固定随机种子
-            )
-        elif self.model_type == 'quantile_elasticnet':
-            self.model = QuantileElasticNet(
-                alpha=best_alpha, l1_ratio=best_l1_ratio,
-                quantile=self.quantile_tau,
-                max_iter=max_iter,
-                max_irls_iter=cfg.get('max_irls_iter', 30),
-                positive=positive,
-                random_state=random_state,
-            )
-        else:
-            self.model = Ridge(alpha=best_alpha, random_state=random_state)
-        
-        _fit_linear_estimator(self.model, fit_X, y, sample_weight=sample_weight)
-        if best_factor_count and best_factor_count < fit_X.shape[1]:
-            keep = np.argsort(np.abs(self.model.coef_))[-best_factor_count:]
-            pruned = np.zeros_like(self.model.coef_)
-            pruned[keep] = self.model.coef_[keep]
-            self.model.coef_ = pruned
-        
-        # 提取模型信息
-        coefficients = {
-            name: float(coef)
-            for name, coef in zip(self.feature_names, self.model.coef_)
-        }
-        
-        selected_features = [
-            name for name, coef in coefficients.items()
-            if abs(coef) > 1e-10
-        ]
-        
-        r2_score = float(self.model.score(fit_X, y))
-        
         model_info = {
             'method': self.model_type,
             'alpha': float(best_alpha),
             'l1_ratio': float(best_l1_ratio),
-            'coefficients': coefficients,
-            'selected_features': selected_features,
-            'n_selected': len(selected_features),
-            'n_features': len(self.feature_names),
-            'r2_score': r2_score,
             'cv_score': float(best_score),
             'cv_metric': self.param_search_metric,
-            'feature_names': self.feature_names,
             'cv_results': results[:10] if results else [],  # Top 10 results for debugging
             # Keep the search geometry with the fitted model.  The deployment
             # bundle used to retain only coefficients, which made it
@@ -1780,8 +1713,95 @@ class QlibLinearWrapper:
             'l1_ratio_grid': [float(value) for value in l1_ratios],
         }
         if nested_audit is not None:
-            model_info["nested_hierarchical_cv"] = nested_audit
+            model_info["nested_hierarchical_cv"] = dict(nested_audit, selected_threshold=float(best_threshold))
+        return self._fit_selected(X, y, X_index, sample_weight, model_info)
+
+    def _selected_design(self, X, y, X_index, model_info):
+        nested_audit = model_info.get("nested_hierarchical_cv")
+        fit_X = X
+        if nested_audit is not None:
+            from factor_synthesis.preselection.hierarchical_clustering_strategy import HierarchicalClusteringStrategy
+
+            final_config = dict(self.config["hierarchical_clustering"])
+            final_config.pop("nested_distance_thresholds", None)
+            final_config["distance_threshold"] = nested_audit["selected_threshold"]
+            panel_index = X_index.set_names(["date", "stock_code"])
+            final_features = HierarchicalClusteringStrategy(
+                final_config, self.logger
+            ).select(pd.DataFrame(X, index=panel_index, columns=self.feature_names), pd.Series(y, index=panel_index))
+            final_indices = np.asarray(
+                [self.feature_names.index(name) for name in final_features], dtype=int
+            )
+            fit_X = X[:, final_indices]
+            self.feature_names = list(final_features)
+            model_info["nested_hierarchical_cv"] = dict(nested_audit, outer_selected_features=list(final_features))
+
+        return fit_X
+
+    def _set_estimator(self, best_alpha, best_l1_ratio):
+        cfg = self.config
+        max_iter = cfg.get('lasso_max_iter', 10000)
+        positive = cfg.get('positive', False)
+        random_state = cfg.get('random_state', 42)
+        if self.model_type == 'lasso':
+            self.model = Lasso(
+                alpha=best_alpha, max_iter=max_iter, positive=positive,
+                tol=cfg.get('lasso_tol', 1e-4),
+                random_state=random_state  # 固定随机种子
+            )
+        elif self.model_type == 'elasticnet':
+            self.model = ElasticNet(
+                alpha=best_alpha, l1_ratio=best_l1_ratio,
+                tol=cfg.get('lasso_tol', 1e-4),
+                max_iter=max_iter, positive=positive,
+                random_state=random_state  # 固定随机种子
+            )
+        elif self.model_type == 'quantile_elasticnet':
+            custom = self.use_cv and self.param_search_metric in self.CUSTOM_CV_METRICS
+            self.model = QuantileElasticNet(
+                alpha=best_alpha, l1_ratio=best_l1_ratio,
+                quantile=self.quantile_tau,
+                tol=1e-5 if custom else cfg.get("lasso_tol", 1e-4),
+                max_iter=max_iter,
+                max_irls_iter=cfg.get('max_irls_iter', 30),
+                positive=positive,
+                random_state=random_state,
+            )
+        else:
+            self.model = Ridge(alpha=best_alpha, random_state=random_state)
+
+    def _fit_selected(self, X, y, X_index, sample_weight, selection):
+        model_info = dict(selection)
+        fit_X = self._selected_design(X, y, X_index, model_info)
+        self._set_estimator(model_info["alpha"], model_info["l1_ratio"])
+        best_factor_count = model_info.get("cv_factor_count")
+        _fit_linear_estimator(self.model, fit_X, y, sample_weight=sample_weight)
+        if best_factor_count and best_factor_count < fit_X.shape[1]:
+            keep = np.argsort(np.abs(self.model.coef_))[-best_factor_count:]
+            pruned = np.zeros_like(self.model.coef_)
+            pruned[keep] = self.model.coef_[keep]
+            self.model.coef_ = pruned
+
+        # 提取模型信息
+        coefficients = {
+            name: float(coef)
+            for name, coef in zip(self.feature_names, self.model.coef_)
+        }
+
+        selected_features = [
+            name for name, coef in coefficients.items()
+            if abs(coef) > 1e-10
+        ]
+
+        r2_score = float(self.model.score(fit_X, y))
         
+        model_info.update(
+            coefficients=coefficients, selected_features=selected_features,
+            n_selected=len(selected_features), n_features=len(self.feature_names),
+            feature_names=self.feature_names, r2_score=r2_score, train_r2=r2_score,
+            intercept=float(self.model.intercept_),
+        )
+
         # Add quantile-specific metadata
         if self.model_type == 'quantile_elasticnet':
             model_info['quantile_tau'] = self.quantile_tau
@@ -1791,7 +1811,7 @@ class QlibLinearWrapper:
             score_label = "R²"
         
         self.logger.info(
-            f"[QlibLinearWrapper] 自定义CV训练完成: "
+            f"[QlibLinearWrapper] Fitted selected model: "
             f"selected={len(selected_features)}/{len(self.feature_names)}, "
             f"{score_label}={r2_score:.4f}"
         )
