@@ -683,3 +683,203 @@ def test_lightgbm_ranking_binning_constant_folds_graceful_empty_and_partial_fit(
         # Outer exit purge leaves 5 dates (25 rows); dropping the constant first day leaves 20 rows.
         assert info.get("n_train_samples") == 20
         assert info.get("best_iteration", 0) >= 1
+
+
+@pytest.fixture
+def search_panel():
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    dates = pd.bdate_range("2025-03-03", periods=12)
+    keys = pd.MultiIndex.from_product([dates, list("ABCDEFGHIJ")], names=["datetime", "instrument"])
+    # Interleave unequal date groups to expose positional mistakes in ranking.
+    keys = keys.delete([1, 82, 83])
+    keys = keys[np.random.default_rng(9).permutation(len(keys))]
+    signal = np.array([ord(code) - ord("A") for code in keys.get_level_values("instrument")])
+    features = pd.DataFrame({"noise": signal % 2, "alpha": signal}, index=keys, dtype=float)
+    labels = pd.DataFrame({"y": signal // 2}, index=keys, dtype=float)
+    dataset = FactorPilotDataset(features, labels, {
+        "train": (dates[0], dates[6]), "valid": (dates[8], dates[9]), "test": (dates[10], dates[11]),
+    })
+    dataset.scoring_returns = labels.y * 0.01 - 0.02
+    config = dict(
+        _label_exit_dates=dict(zip(dates[:7], dates[1:8])),
+        lgb_enable_param_search=True, lgb_param_search_metric="topk_return", lgb_param_search_top_k=1,
+        lgb_lr_grid=[0.2], lgb_max_depth_grid=[3], lgb_num_leaves_grid=[7],
+        lgb_min_child_samples_grid=[100, 2], lgb_search_n_candidates=2,
+        lgb_n_estimators=8, lgb_early_stopping_rounds=3, lgb_n_jobs=1,
+        lgb_feature_fraction=1.0, lgb_bagging_freq=0, lgb_random_state=11,
+    )
+    return dataset, config
+
+
+@pytest.mark.parametrize("objective", ["lambdarank", "regression_l1", "regression"])
+def test_native_search_replays_winner(search_panel, monkeypatch, objective):
+    """I5: capture real estimators and compare every prediction with the winning fit."""
+    from functools import wraps
+
+    dataset, config = search_panel
+    fitted = []
+
+    def observe(fit):
+        @wraps(fit)
+        def record(self, *args, **kwargs):
+            result = fit(self, *args, **kwargs)
+            fitted.append((self, kwargs))
+            return result
+        return record
+
+    for cls in (lgb.LGBMRanker, lgb.LGBMRegressor):
+        monkeypatch.setattr(cls, "fit", observe(cls.fit))
+    wrapper = QlibLGBWrapper(dict(config, objective=objective))
+    info = wrapper.fit(dataset)
+    assert [m.objective_ for m, _ in fitted] == [objective] * 3
+    assert [m.min_child_samples for m, _ in fitted] == [100, 2, 2]
+    for model, options in fitted:
+        if objective == "lambdarank":
+            assert isinstance(model, lgb.LGBMRanker)
+            np.testing.assert_array_equal(options["group"], [9] + [10] * 6)
+            np.testing.assert_array_equal(options["eval_group"], [[8, 10]])
+        else:
+            assert isinstance(model, lgb.LGBMRegressor)
+            assert model.get_params()["metric"] == ("mae" if objective == "regression_l1" else "rmse")
+        assert "callbacks" in options
+    best = info["param_search_info"]["top3_results"][0]
+    assert best["val_score"] == pytest.approx(0.02)
+    assert best["params"]["min_child_samples"] == 2
+    assert best["params"] == info["lgb_params"]
+    assert best["params"].items() <= wrapper.model.get_params().items()
+    winner = fitted[1][0]
+    assert winner.best_iteration_ == info["best_iteration"]
+    test = dataset.prepare("test", col_set="feature")
+    predictions = wrapper.predict(dataset)
+    np.testing.assert_allclose(predictions, winner.predict(test.values), rtol=0, atol=1e-12)
+
+
+def test_native_search_custom_loss(search_panel, monkeypatch):
+    dataset, config = search_panel
+    config.update(lgb_custom_objective="sharpe_surrogate", lgb_min_child_samples_grid=[2])
+    train = lgb.train
+    boosters = []
+
+    def observe(params, train_set, **options):
+        model = train(params, train_set, **options)
+        boosters.append(model)
+        return model
+
+    monkeypatch.setattr(lgb, "train", observe)
+    wrapper = QlibLGBWrapper(config)
+    info = wrapper.fit(dataset)
+    assert info["param_search_info"]["top3_results"][0]["params"]["objective"] == "sharpe_surrogate"
+    assert len(boosters) == 2
+    test = dataset.prepare("test", col_set="feature")
+    np.testing.assert_allclose(wrapper.predict(dataset), boosters[0].predict(test.values), atol=1e-12)
+
+    def broken_loss(preds, data):
+        raise TypeError("objective failed inside candidate")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(QlibCustomObjectives, "get_lgb_objective", staticmethod(lambda name: broken_loss))
+        failed = QlibLGBWrapper(config)
+        with pytest.raises(TypeError, match="objective failed inside candidate"):
+            failed.fit(dataset)
+        assert failed.model is None
+    with pytest.raises(ValueError, match="IC training cannot start"):
+        QlibLGBWrapper(dict(config, lgb_custom_objective="pearson_ic")).fit(dataset)
+    with pytest.raises(ValueError, match="ranking"):
+        QlibLGBWrapper(dict(config, objective="lambdarank")).fit(dataset)
+
+
+@pytest.mark.parametrize("constraints", [{"alpha": 1, "noise": -1}, [-1, 1]])
+def test_native_linear_tree_reload(search_panel, tmp_path, constraints):
+    dataset, config = search_panel
+    # The first tree has constant leaves. Exercise linear fits in subsequent trees.
+    config.pop("lgb_early_stopping_rounds")
+    wrapper = QlibLGBWrapper(dict(config, objective="lambdarank", linear_tree=True,
+                                  monotone_constraints=constraints))
+    with pytest.warns(UserWarning, match="linear_tree=True.*linear leaves"):
+        info = wrapper.fit(dataset)
+    assert info["feature_names"] == ["noise", "alpha"]
+    assert info["lgb_params"]["monotone_constraints"] == [-1, 1]
+    assert info["lgb_params"]["linear_tree"] is True
+    for trial in info["param_search_info"]["top3_results"]:
+        assert trial["params"]["monotone_constraints"] == [-1, 1]
+        assert trial["params"]["linear_tree"] is True
+    path = tmp_path / "ranker.txt"
+    wrapper.save_model(str(path))
+    restored = lgb.Booster(model_file=str(path))
+    assert restored.params["linear_tree"] and restored.num_trees() > 1
+    assert restored.dump_model()["monotone_constraints"] == [-1, 1]
+    test = dataset.prepare("test", col_set="feature")
+    dataset.feature_df = dataset.feature_df[["alpha", "noise"]]
+    actual = wrapper.predict(dataset)
+    assert actual.index.equals(test.index) and np.ptp(actual.to_numpy()) > 0
+    np.testing.assert_allclose(actual, restored.predict(test.values), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("monotone_constraints", {"absent": 1}), ("monotone_constraints", [1]),
+    ("monotone_constraints", {"alpha": 2}), ("monotone_constraints", [0, True]),
+    ("lgb_min_child_samples_grid", []), ("lgb_min_child_samples_grid", [1, -2]),
+    ("lgb_min_child_samples_grid", [False]),
+    ("linear_tree", "false"),
+])
+def test_native_search_invalid_options(search_panel, key, value):
+    dataset, config = search_panel
+    with pytest.raises(ValueError, match=key):
+        QlibLGBWrapper(dict(config, **{key: value})).fit(dataset)
+
+
+@pytest.mark.parametrize("options", [
+    {"lgb_min_child_samples_grid": [0]},
+    {"lgb_min_child_samples_grid": None, "lgb_min_child_samples": 0},
+])
+def test_native_search_preserves_zero_leaf_minimum(search_panel, options):
+    dataset, config = search_panel
+    wrapper = QlibLGBWrapper(dict(config, **options))
+    info = wrapper.fit(dataset)
+    assert info["param_search_info"]["top3_results"][0]["params"]["min_child_samples"] == 0
+    assert wrapper.model.booster_.params["min_child_samples"] == 0
+
+
+def test_linear_tree_false_preserves_qlib_defaults(search_panel, monkeypatch, tmp_path, request):
+    pytest.importorskip("qlib.contrib.model.gbdt")
+    from qlib.workflow import R
+
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+    monkeypatch.setenv("QUANT_EXECUTION_DIR", str(tmp_path / "tracking"))
+    request.addfinalizer(lambda: R.end_exp())
+    dataset, config = search_panel
+    config.update(lgb_enable_param_search=False, lgb_learning_rate=0.2, lgb_min_child_samples=2)
+    config.pop("lgb_bagging_freq")
+    config.pop("lgb_early_stopping_rounds")
+    implicit = QlibLGBWrapper(config)
+    explicit = QlibLGBWrapper(dict(config, linear_tree=False))
+    implicit.fit(dataset)
+    explicit.fit(dataset)
+    assert implicit.qlib_model is not None and explicit.qlib_model is not None
+    pd.testing.assert_series_equal(implicit.predict(dataset), explicit.predict(dataset))
+
+
+@pytest.mark.parametrize("objective", ["lambdarank", "regression_l1"])
+def test_native_search_refits_with_prefix_invariance(search_panel, objective):
+    """I1: future features, labels and returns cannot affect selection or refitting."""
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    dataset, config = search_panel
+    cutoff = dataset.segments["test"][0]
+    keep = dataset.feature_df.index.get_level_values("datetime") <= cutoff
+    segments = dict(dataset.segments, test=(cutoff, cutoff))
+    prefix = FactorPilotDataset(dataset.feature_df.loc[keep], dataset.label_df.loc[keep], segments)
+    prefix.scoring_returns = dataset.scoring_returns.loc[keep]
+    features, labels = dataset.feature_df.copy(), dataset.label_df.copy()
+    features.loc[~keep], labels.loc[~keep] = 1e6, -1e6
+    changed = FactorPilotDataset(features, labels, dataset.segments)
+    changed.scoring_returns = dataset.scoring_returns.mask(~keep, -1e6)
+    first = QlibLGBWrapper(dict(config, objective=objective))
+    second = QlibLGBWrapper(dict(config, objective=objective))
+    a, b = first.fit(prefix), second.fit(changed)
+    assert a["param_search_info"] == b["param_search_info"]
+    assert a["lgb_params"] == b["lgb_params"]
+    assert a["lgb_params"]["min_child_samples"] == 2
+    expected = first.predict(prefix)
+    pd.testing.assert_series_equal(expected, second.predict(changed).reindex(expected.index), check_exact=True)

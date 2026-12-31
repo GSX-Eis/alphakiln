@@ -6,7 +6,10 @@ Qlib LightGBM模型包装器
 支持自定义目标函数(IC Loss)和参数搜索(Top-K, Sharpe)。
 """
 
-from typing import Dict, List, Optional, Tuple, Any, Callable
+from itertools import product
+from numbers import Integral
+from typing import Dict, List, Optional, Tuple
+import warnings
 import pandas as pd
 import numpy as np
 import logging
@@ -86,17 +89,34 @@ except ImportError:
     lgb = None
 
 from factor_synthesis.lgb_compat import lgb_eval_kwargs
-from .data_converter import FactorPilotDataset, DataConverter
+from .data_converter import FactorPilotDataset
 from .panel_purged_kfold import LabelIsolationError, resolve_label_exit_dates
 from .custom_objectives import QlibCustomObjectives
 from .cv_metrics import CVMetricEvaluator, RETURN_METRICS, aligned_returns
 
 
 RANKING_OBJECTIVES = {"lambdarank", "rank_xendcg"}
+SHARPE_OBJECTIVES = {"sharpe_surrogate", "topk_sharpe"}
 
 
-class _NoFiniteSearchWinnerError(ValueError):
-    """An explicitly requested search cannot fall back to default training."""
+def _monotone_constraints(constraints, features: List[str], declared: List[str]) -> List[int]:
+    """Bind named constraints after selection. Positional lists use final column order."""
+    if not features or len(set(features)) != len(features):
+        raise ValueError("monotone_constraints require unique final feature names")
+    if isinstance(constraints, dict):
+        unknown = set(constraints).difference(features, declared)
+        if unknown:
+            raise ValueError(f"monotone_constraints contain unknown features: {unknown}")
+        values = constraints.values()
+    elif isinstance(constraints, (list, tuple)) and len(constraints) == len(features):
+        values = constraints
+    else:
+        raise ValueError("monotone_constraints require a mapping or one direction per final feature")
+    if any(isinstance(v, bool) or not isinstance(v, Integral) or v not in (-1, 0, 1) for v in values):
+        raise ValueError("monotone_constraints directions must be integers in {-1, 0, 1}")
+    if isinstance(constraints, dict):
+        return [int(constraints.get(name, 0)) for name in features]
+    return list(map(int, constraints))
 
 
 class QlibLGBWrapper:
@@ -134,20 +154,16 @@ class QlibLGBWrapper:
         self.model = None
         self.qlib_model: Optional[LGBModel] = None
         self.feature_names: List[str] = []
-        # Try to initialize Qlib if available
-        self._use_qlib = QLIB_LGB_AVAILABLE and _ensure_qlib_initialized()
         self._is_ranking = config.get('objective', 'regression') in RANKING_OBJECTIVES
-        
-        if self._use_qlib:
-            self.logger.info("[QlibLGBWrapper] Qlib已初始化，将使用Qlib LGBModel")
-        else:
-            self.logger.info("[QlibLGBWrapper] Qlib未初始化，将使用原生LightGBM")
-        
+
         # Custom objective handling
         self.custom_objective_name = config.get('lgb_custom_objective', None)
         if isinstance(self.custom_objective_name, bool) and self.custom_objective_name:
             self.custom_objective_name = "pearson_ic"
         
+        if self._is_ranking and self.custom_objective_name:
+            raise ValueError("A custom objective cannot be combined with a ranking objective")
+
         # Parameter search settings
         self.enable_param_search = config.get('lgb_enable_param_search', False)
         self.param_search_metric = config.get('lgb_param_search_metric', 'mse')
@@ -211,9 +227,15 @@ class QlibLGBWrapper:
         
         objective = cfg.get('objective', 'regression')
         
+        metric = cfg.get("metric", "ndcg" if self._is_ranking else "rmse")
+        if objective in ("regression_l1", "l1"):
+            metric = "mae"
+        if self.custom_objective_name in SHARPE_OBJECTIVES:
+            metric = "None"  # Early stopping uses only the custom evaluation function.
+
         params = {
-            'objective': objective,
-            'metric': 'mae' if objective == 'regression_l1' else cfg.get('metric', 'rmse' if objective == 'regression' else 'ndcg'),
+            'objective': self.custom_objective_name or objective,
+            'metric': metric,
             'learning_rate': cfg.get('lgb_learning_rate', 0.01),
             'max_depth': cfg.get('lgb_max_depth', 3),
             'num_leaves': cfg.get('lgb_num_leaves', 7),
@@ -229,6 +251,24 @@ class QlibLGBWrapper:
             'verbose': -1,
         }
         
+        linear = cfg.get("linear_tree")
+        if linear is not None:
+            if not isinstance(linear, bool):
+                raise ValueError("linear_tree must be a boolean")
+            params["linear_tree"] = linear
+        constraints = cfg.get("monotone_constraints")
+        if constraints is not None:
+            directions = _monotone_constraints(
+                constraints, self.feature_names, cfg.get("_training_factor_names") or []
+            )
+            params["monotone_constraints"] = directions
+            if linear and any(directions):
+                warnings.warn(
+                    "With linear_tree=True monotone constraints apply to splits, "
+                    "not to the fitted models in linear leaves.",
+                    UserWarning, stacklevel=3,
+                )
+
         # Ranking specific
         if objective in RANKING_OBJECTIVES:
             params['eval_at'] = cfg.get('ndcg_eval_at', [1, 3, 5])
@@ -257,23 +297,20 @@ class QlibLGBWrapper:
         num_leaves_options = cfg.get('lgb_num_leaves_grid', num_leaves_options)
         learning_rates = cfg.get('lgb_lr_grid', learning_rates)
         
-        param_grid = []
-        for lr in learning_rates:
-            for depth in max_depths:
-                for leaves in num_leaves_options:
-                    params = {
-                        'learning_rate': lr,
-                        'max_depth': depth,
-                        'num_leaves': leaves,
-                        'reg_alpha': cfg.get('lgb_reg_alpha', 0.1),
-                        'reg_lambda': cfg.get('lgb_reg_lambda', 0.1),
-                        'n_estimators': cfg.get('lgb_n_estimators', 200),
-                        'feature_fraction': cfg.get('lgb_feature_fraction', 0.8),
-                        'bagging_fraction': cfg.get('lgb_bagging_fraction', 0.8),
-                        'min_child_samples': cfg.get('lgb_min_child_samples', 20),
-                    }
-                    param_grid.append(params)
-        
+        base = self._map_config_to_native_params()
+        children = cfg.get("lgb_min_child_samples_grid")
+        if children is None:
+            children = [base["min_child_samples"]]
+        if not isinstance(children, (list, tuple)) or not children or any(
+            isinstance(n, bool) or not isinstance(n, Integral) or n < 0 for n in children
+        ):
+            raise ValueError("lgb_min_child_samples_grid requires nonnegative integers")
+
+        # Put child sizes first so budgeted strides still cover distinct sizes.
+        param_grid = [
+            dict(base, min_child_samples=int(n), learning_rate=lr, max_depth=depth, num_leaves=leaves)
+            for n, lr, depth, leaves in product(children, learning_rates, max_depths, num_leaves_options)
+        ]
         max_candidates = cfg.get('lgb_search_n_candidates', 12)
         if len(param_grid) > max_candidates:
             step = len(param_grid) / max_candidates
@@ -286,6 +323,7 @@ class QlibLGBWrapper:
         X_train: pd.DataFrame,
         y_train: pd.Series,
         X_valid: pd.DataFrame,
+        y_valid: pd.Series,
         train_truth: np.ndarray,
         valid_truth: np.ndarray,
         sample_weight: Optional[np.ndarray] = None,
@@ -314,79 +352,50 @@ class QlibLGBWrapper:
             # Decimal Top-K returns have no scale-independent positive tolerance.
             max_gap = 0.0 if self.param_search_metric in ("top_k", "topk_return") else 0.1
 
-        best_score = float('-inf')
-        best_params = param_grid[0] if param_grid else {}
         results = []
-        
         for idx, params in enumerate(param_grid):
-            try:
-                # Train model with these params
-                full_params = {
-                    **params,
-                    'objective': 'regression',
-                    'metric': 'rmse',
-                    'random_state': self.config.get('lgb_random_state', 42),
-                    'n_jobs': self.config.get('lgb_n_jobs', -1),
-                    'verbose': -1,
-                }
-                
-                model = lgb.LGBMRegressor(**full_params)
-                
-                if sample_weight is not None:
-                    # Handle sample weight for train set only
-                    train_weight = sample_weight[:len(X_train)] if len(sample_weight) >= len(X_train) else None
-                    model.fit(X_train.values, y_train.values, sample_weight=train_weight)
-                else:
-                    model.fit(X_train.values, y_train.values)
-                
-                score = evaluator.evaluate(
-                    model.predict(X_valid.values), valid_truth,
-                    X_valid.index.get_level_values("datetime"),
-                    X_valid.index.get_level_values("instrument"),
-                )
-                train_score = evaluator.evaluate(
-                    model.predict(X_train.values), train_truth,
-                    X_train.index.get_level_values("datetime"),
-                    X_train.index.get_level_values("instrument"),
-                )
+            # Keep trial models private until the winner has been refitted.
+            trial = copy(self)
+            trial._fit_with_native(X_train, y_train, X_valid, y_valid, sample_weight, params=params)
+            model = trial.model
+            score = evaluator.evaluate(
+                model.predict(X_valid.values), valid_truth,
+                X_valid.index.get_level_values("datetime"),
+                X_valid.index.get_level_values("instrument"),
+            )
+            train_score = evaluator.evaluate(
+                model.predict(X_train.values), train_truth,
+                X_train.index.get_level_values("datetime"),
+                X_train.index.get_level_values("instrument"),
+            )
 
-                if not (np.isfinite(score) and np.isfinite(train_score)):
-                    continue
-                
-                gap = train_score - score
-                
-                # Apply overfitting penalty
-                gap_excess = max(0, gap - max_gap)
-                final_score = score - 0.5 * gap_excess
-
-                if not np.isfinite(final_score):
-                    continue
-                
-                results.append({
-                    'params': params,
-                    'val_score': score,
-                    'train_score': train_score,
-                    'gap': gap,
-                    'final_score': final_score,
-                })
-                
-                if final_score > best_score:
-                    best_score = final_score
-                    best_params = params
-                
-                self.logger.debug(
-                    f"[参数搜索] {idx+1}/{len(param_grid)}: "
-                    f"val={score:.4f}, train={train_score:.4f}, gap={gap:.4f}"
-                )
-                
-            except LabelIsolationError:
-                raise
-            except Exception as e:
-                self.logger.warning(f"[参数搜索] 参数组合 {idx+1} 失败: {e}")
+            if not (np.isfinite(score) and np.isfinite(train_score)):
                 continue
-        
+
+            gap = train_score - score
+
+            # Apply overfitting penalty
+            gap_excess = max(0, gap - max_gap)
+            final_score = score - 0.5 * gap_excess
+
+            if not np.isfinite(final_score):
+                continue
+
+            results.append({
+                'params': params,
+                'val_score': score,
+                'train_score': train_score,
+                'gap': gap,
+                'final_score': final_score,
+            })
+
+            self.logger.debug(
+                f"[参数搜索] {idx+1}/{len(param_grid)}: "
+                f"val={score:.4f}, train={train_score:.4f}, gap={gap:.4f}"
+            )
+
         if not results:
-            raise _NoFiniteSearchWinnerError(
+            raise ValueError(
                 "LightGBM parameter search has no candidate with finite train/validation/final scores"
             )
 
@@ -396,8 +405,8 @@ class QlibLGBWrapper:
         search_info = {
             'n_candidates': len(param_grid),
             'n_evaluated': len(results),
-            'best_val_score': results[0]['val_score'] if results else 0,
-            'best_train_score': results[0]['train_score'] if results else 0,
+            'best_val_score': results[0]['val_score'],
+            'best_train_score': results[0]['train_score'],
             'metric': self.param_search_metric,
             'top3_results': results[:3],
         }
@@ -407,7 +416,7 @@ class QlibLGBWrapper:
             f"最佳score={search_info['best_val_score']:.4f}"
         )
         
-        return best_params, search_info
+        return results[0]['params'], search_info
         
     def fit(
         self,
@@ -548,7 +557,6 @@ class QlibLGBWrapper:
             raise ValueError("LightGBM sample weights must be finite, nonnegative and not all zero")
         
         # Parameter search if enabled
-        param_search_info = None
         if self.enable_param_search and self.param_search_metric not in ('mse', 'rmse', None):
             if self.param_search_metric in RETURN_METRICS:
                 scoring_returns = getattr(dataset, "scoring_returns", raw_ret)
@@ -556,48 +564,35 @@ class QlibLGBWrapper:
                 valid_truth = aligned_returns(scoring_returns, X_valid.index)
             else:
                 train_truth, valid_truth = y_train.values, y_valid.values
-            try:
-                best_params, param_search_info = self._run_param_search(
-                    X_train, y_train, X_valid, train_truth, valid_truth, sample_weight
-                )
-                # Update config with best params
-                for k, v in best_params.items():
-                    self.config[f'lgb_{k}'] = v
-            except _NoFiniteSearchWinnerError:
-                raise
-            except LabelIsolationError:
-                raise
-            except Exception as e:
-                self.logger.warning(f"[QlibLGBWrapper] 参数搜索失败: {e}")
-        
-        # Train with custom objective or native
-        if self.custom_objective_name and not self._is_ranking:
-            model_info = self._fit_with_custom_objective(
-                X_train, y_train, X_valid, y_valid, sample_weight
+            best_params, search_info = self._run_param_search(
+                X_train, y_train, X_valid, y_valid, train_truth, valid_truth, sample_weight
             )
-        elif (self._use_qlib and QLIB_LGB_AVAILABLE and not self._is_ranking
-              and not self.custom_objective_name
-              and self.config.get('objective', 'regression') != 'regression_l1'):
+            model_info = self._fit_with_native(
+                X_train, y_train, X_valid, y_valid, sample_weight, params=best_params
+            )
+            model_info["param_search_info"] = search_info
+            return model_info
+
+        linear = self.config.get("linear_tree")
+        if (QLIB_LGB_AVAILABLE and not self.custom_objective_name
+                and self.config.get("objective", "regression") == "regression"
+                and (linear is None or linear is False)
+                and self.config.get("monotone_constraints") is None
+                and _ensure_qlib_initialized()):
             keyed_weight = (None if sample_weight is None else
                             pd.Series(sample_weight, index=X_train.index))
-            model_info = self._fit_with_qlib(dataset, keyed_weight)
-        else:
-            model_info = self._fit_with_native(
-                X_train, y_train, X_valid, y_valid, sample_weight
-            )
-        
-        if param_search_info:
-            model_info['param_search_info'] = param_search_info
-        
-        return model_info
-    
+            return self._fit_with_qlib(dataset, keyed_weight)
+        return self._fit_with_native(X_train, y_train, X_valid, y_valid, sample_weight)
+
     def _fit_with_custom_objective(
         self,
         X_train: pd.DataFrame,
         y_train: pd.Series,
         X_valid: pd.DataFrame,
         y_valid: pd.Series,
-        sample_weight: Optional[np.ndarray] = None
+        sample_weight: Optional[np.ndarray] = None,
+        *,
+        params: Optional[dict] = None,
     ) -> dict:
         """使用自定义目标函数训练 (Pearson IC Loss / Sharpe Surrogate Loss)"""
         if not LIGHTGBM_AVAILABLE:
@@ -621,26 +616,21 @@ class QlibLGBWrapper:
         
         # Select appropriate eval metric based on objective type
         # Sharpe objectives use sharpe eval metric, others use IC
-        sharpe_objectives = {'sharpe_surrogate', 'topk_sharpe'}
-        if self.custom_objective_name in sharpe_objectives:
+        if self.custom_objective_name in SHARPE_OBJECTIVES:
             eval_metric_fn = QlibCustomObjectives.get_lgb_eval_metric('sharpe')
             self.logger.info("[QlibLGBWrapper] 使用 Sharpe 评估指标")
         else:
             eval_metric_fn = QlibCustomObjectives.get_lgb_eval_metric('ic')
         
         # Prepare params
-        params = self._map_config_to_native_params()
+        if params is None:
+            params = self._map_config_to_native_params()
         fit_options = {}
         early_rounds = self.config.get('lgb_early_stopping_rounds')
         if early_rounds is not None and early_rounds > 0:
             fit_options['callbacks'] = [lgb.early_stopping(early_rounds, first_metric_only=True)]
         
-        # Check if we need groups for cross-sectional objectives
-        # Both cross-sectional IC and Sharpe objectives benefit from group information
-        cross_sectional_objectives = {'cross_sectional_ic', 'sharpe_surrogate', 'topk_sharpe'}
-        use_native_api = self.custom_objective_name in cross_sectional_objectives
-        
-        if use_native_api:
+        if self.custom_objective_name in SHARPE_OBJECTIVES:
             # Use native lgb.train() API for access to groups
             # Group sizes are date-sorted; rows must follow the same order.
             # Keep each date's existing order and align labels/weights by position.
@@ -664,54 +654,14 @@ class QlibLGBWrapper:
                 group=X_valid.groupby(level='datetime').size().values,
             )
             
-            # LightGBM 4.0+ requires custom objective via params['objective']
-            # instead of the deprecated 'fobj' parameter
-            lgb_params = {
-                'objective': objective_fn,  # Custom objective function
-                'learning_rate': params.get('learning_rate', 0.01),
-                'max_depth': params.get('max_depth', 3),
-                'num_leaves': params.get('num_leaves', 7),
-                'reg_alpha': params.get('reg_alpha', 0.1),
-                'reg_lambda': params.get('reg_lambda', 0.1),
-                'feature_fraction': params.get('feature_fraction', 0.8),
-                'bagging_fraction': params.get('bagging_fraction', 0.8),
-                'bagging_freq': params.get('bagging_freq', 5),
-                'min_child_samples': params.get('min_child_samples', 20),
-                'seed': params.get('random_state', 42),
-                'verbose': -1,
-            }
-            
-            # Try modern API first (LightGBM 4.0+), fallback to legacy API
-            try:
-                self.model = lgb.train(
-                    lgb_params,
-                    dtrain,
-                    num_boost_round=params.get('n_estimators', 200),
-                    valid_sets=[dvalid],
-                    valid_names=['valid'],
-                    feval=eval_metric_fn,
-                    **fit_options,
-                )
-            except TypeError as e:
-                # Fallback for older LightGBM versions that use fobj parameter
-                if 'fobj' in str(e) or 'objective' in str(e):
-                    self.logger.warning(
-                        "[QlibLGBWrapper] 检测到旧版 LightGBM API，使用 fobj 参数"
-                    )
-                    del lgb_params['objective']
-                    self.model = lgb.train(
-                        lgb_params,
-                        dtrain,
-                        num_boost_round=params.get('n_estimators', 200),
-                        valid_sets=[dvalid],
-                        valid_names=['valid'],
-                        fobj=objective_fn,
-                        feval=eval_metric_fn,
-                        **fit_options,
-                    )
-                else:
-                    raise
-            
+            # Native LightGBM 4 accepts the objective directly in the parameter map.
+            lgb_params = dict(params, objective=objective_fn)
+            rounds = lgb_params.pop("n_estimators")
+            self.model = lgb.train(
+                lgb_params, dtrain, num_boost_round=rounds,
+                valid_sets=[dvalid], valid_names=["valid"], feval=eval_metric_fn, **fit_options,
+            )
+
             feature_importance = dict(zip(
                 self.feature_names,
                 self.model.feature_importance().astype(float)
@@ -721,9 +671,7 @@ class QlibLGBWrapper:
             
         else:
             # Use sklearn API for global IC (no groups needed)
-            params['objective'] = objective_fn
-            
-            self.model = lgb.LGBMRegressor(**params)
+            self.model = lgb.LGBMRegressor(**dict(params, objective=objective_fn))
             
             fit_kwargs = {
                 'X': X_train.values,
@@ -837,13 +785,20 @@ class QlibLGBWrapper:
         y_train: pd.Series,
         X_valid: pd.DataFrame,
         y_valid: pd.Series,
-        sample_weight: Optional[np.ndarray] = None
+        sample_weight: Optional[np.ndarray] = None,
+        *,
+        params: Optional[dict] = None,
     ) -> dict:
-        """使用原生LightGBM训练"""
+        """Fit one candidate or the final native estimator with identical semantics."""
+        if self.custom_objective_name:
+            return self._fit_with_custom_objective(
+                X_train, y_train, X_valid, y_valid, sample_weight, params=params
+            )
         if not LIGHTGBM_AVAILABLE:
             raise ImportError("LightGBM未安装")
         
-        params = self._map_config_to_native_params()
+        if params is None:
+            params = self._map_config_to_native_params()
         fit_options = {}
         early_rounds = self.config.get('lgb_early_stopping_rounds')
         if early_rounds is not None and early_rounds > 0:
