@@ -37,6 +37,7 @@ from utils.slots.contracts import ExecutionProfile, MarketSlot
 from utils.time_axis import BarSchedule, Frequency
 
 from .factor_loader import FactorLoader
+from .utils import intraday_rebalance_sessions
 from factor_synthesis.core.pool_manager import call_bar_grid
 
 
@@ -132,6 +133,7 @@ class SlotDataProvider:
         self._auto_slot_key: Optional[int] = None
         self._auto_slot: Optional[MarketSlot] = None
         self._slot_scope_cache: Dict[tuple[tuple[Any, ...], Any], tuple[tuple[Any, ...], bool]] = {}
+        self._intraday_grid: Optional[tuple[Any, str, str, pd.DataFrame]] = None
         self._session_ts_cache: Dict[tuple[int, str], pd.Timestamp] = {}
         self._bar_schedule_cache: Dict[tuple[int, int, str], BarSchedule] = {}
         self._adv_cache: Dict[tuple[str, int, bool], Dict[str, Optional[float]]] = {}
@@ -331,6 +333,33 @@ class SlotDataProvider:
             return False
         return bool(_SESSION_DATE_RE.fullmatch(str(key).strip()))
 
+    def intraday_grid(self, calendar: Any, dates: pd.DatetimeIndex) -> pd.DataFrame:
+        """Keep whole boundary sessions so a missing opening bar cannot move the anchor."""
+        slot = self.slot or self._auto_slot
+        view = getattr(getattr(slot, "bar_feed", None), "view", "ETH")
+        bounds = [calendar.session_at(ts, view=view, frequency=self.frequency)
+                  for ts in (dates.min(), dates.max())]
+        if any(session is None for session in bounds):
+            raise ValueError("Intraday window is outside the declared calendar sessions")
+        start, end = bounds[0].session_date, bounds[1].session_date
+        cached = self._intraday_grid
+        if cached is not None and cached[0] is calendar and cached[1:3] == (start, end):
+            return cached[3]
+        grid = call_bar_grid(calendar, self.frequency, start, end, slot=slot, view=view)
+        if grid.empty or "session_id" not in grid or grid.session_id.isna().any():
+            raise ValueError("Intraday bar_grid requires declared session_id values")
+        self._intraday_grid = (calendar, start, end, grid)
+        return grid
+
+    def intraday_rebalance_dates(
+        self, calendar: Any, dates: pd.DatetimeIndex, frequency: str, nth: int,
+    ) -> List[pd.Timestamp]:
+        sessions = intraday_rebalance_sessions(calendar, frequency, nth)
+        grid = self.intraday_grid(calendar, dates)
+        first = grid.drop_duplicates("session_id")
+        anchors = first.loc[pd.to_datetime(first.session_id).isin(sessions), "timestamp_utc"]
+        return anchors[anchors.isin(dates)].tolist()
+
     def _session_bars_map(
         self,
         common_dates: pd.DatetimeIndex,
@@ -342,6 +371,10 @@ class SlotDataProvider:
             else common_dates.tz_convert("UTC")
         ).as_unit("ns")
         session_to_bars: Dict[str, List[pd.Timestamp]] = {}
+        if self._freq_obj.kind == "intraday" and cal is not None:
+            grid = self.intraday_grid(cal, utc_dates)
+            selected = grid.loc[grid.timestamp_utc.isin(utc_dates)]
+            return utc_dates, selected.groupby("session_id").timestamp_utc.agg(list).to_dict()
         for ts in utc_dates:
             ts_ns = pd.Timestamp(ts).as_unit("ns")
             day_str = ts_ns.strftime("%Y-%m-%d")
@@ -762,12 +795,15 @@ class SlotDataProvider:
         utc_idx = (
             idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
         ).as_unit("ns")
-        first_session = calendar.session_at(utc_idx[0], frequency=self.frequency) or calendar.session_at(utc_idx[0])
-        last_session = calendar.session_at(utc_idx[-1], frequency=self.frequency) or calendar.session_at(utc_idx[-1])
-        start_day = first_session.session_date if first_session is not None else calendar.start
-        end_day = last_session.session_date if last_session is not None else calendar.end
-        slot = getattr(self, "slot", None) or getattr(self, "_auto_slot", None)
-        grid = call_bar_grid(calendar, self.frequency, start_day, end_day, slot=slot)
+        if self._freq_obj.kind == "intraday":
+            grid = self.intraday_grid(calendar, utc_idx)
+        else:
+            first_session = calendar.session_at(utc_idx[0], frequency=self.frequency) or calendar.session_at(utc_idx[0])
+            last_session = calendar.session_at(utc_idx[-1], frequency=self.frequency) or calendar.session_at(utc_idx[-1])
+            start_day = first_session.session_date if first_session is not None else calendar.start
+            end_day = last_session.session_date if last_session is not None else calendar.end
+            slot = getattr(self, "slot", None) or getattr(self, "_auto_slot", None)
+            grid = call_bar_grid(calendar, self.frequency, start_day, end_day, slot=slot)
         expected = pd.DatetimeIndex(
             grid.loc[grid["timestamp_utc"].between(utc_idx[0], utc_idx[-1]), "timestamp_utc"]
         ).as_unit("ns")

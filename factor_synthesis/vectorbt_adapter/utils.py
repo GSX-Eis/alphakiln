@@ -21,6 +21,24 @@ def build_trading_calendar(price_df: pd.DataFrame, *, calendar=None, slot=None) 
     return calendar.align(price_df).index
 
 
+def intraday_rebalance_sessions(calendar, frequency: str, nth: int) -> pd.DatetimeIndex:
+    """Select on the declared calendar before intersecting with available bars."""
+    sessions = calendar.sessions()
+    if frequency == "daily":
+        return sessions
+    if nth < 1:
+        raise ValueError("nth_trading_day must be positive")
+    periods = sessions.to_period({"weekly": "W-SUN", "monthly": "M"}[frequency])
+    position = sessions.to_series().groupby(periods).cumcount().to_numpy() + 1
+    # Only a fully covered period proves that the nth session will never come.
+    bounds = getattr(calendar, "default", calendar)
+    start = getattr(bounds, "start", sessions.min())
+    end = getattr(bounds, "end", sessions.max())
+    complete = (periods.start_time >= start) & (periods.end_time.normalize() <= end)
+    last = ~periods.duplicated(keep="last")
+    return sessions[(position == nth) | (complete & last & (position < nth))]
+
+
 def compute_rebalance_dates(
     trading_calendar: pd.DatetimeIndex,
     start_date: datetime,

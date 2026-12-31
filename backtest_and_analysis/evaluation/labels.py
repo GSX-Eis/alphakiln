@@ -120,12 +120,18 @@ def _roll_crossed_mask(
     return pd.DataFrame(crossed, index=entry_dates, columns=columns)
 
 
-def _normalize_roll_mask_src(src: pd.DataFrame | None) -> pd.DataFrame | None:
+def _scheduled_panel(src: pd.DataFrame | None, *, daily: bool, mask: bool = False) -> pd.DataFrame | None:
     if src is None or src.empty:
         return None
     out = src.copy()
-    out.index = pd.DatetimeIndex(pd.to_datetime(out.index)).normalize()
-    return out.groupby(level=0).any().sort_index()
+    out.index = pd.DatetimeIndex(pd.to_datetime(out.index))
+    if daily:
+        out.index = out.index.normalize()
+    elif out.index.tz is not None:
+        out.index = out.index.tz_convert("UTC")
+    if mask:
+        return out.groupby(level=0).any().sort_index()
+    return out[~out.index.duplicated(keep="last")].sort_index()
 
 
 def _validate_observed_positive_prices(frame: pd.DataFrame) -> None:
@@ -665,19 +671,23 @@ class UnifiedReturnLabeler:
         if not len(factor_index) or price_df is None or price_df.empty:
             return pd.Series(dtype=float, name="forward_return")
 
-        pairs = sorted({
-            (pd.Timestamp(entry).normalize(), pd.Timestamp(exit_).normalize())
-            for entry, exit_ in entry_exit_dates
-        })
+        axis = pd.DatetimeIndex(price_df.index)
+        daily = axis.tz is None and axis.equals(axis.normalize())
+
+        def timestamp(value: Any) -> pd.Timestamp:
+            ts = pd.Timestamp(value)
+            if daily:
+                return ts.normalize()
+            return ts.tz_convert("UTC") if ts.tz is not None else ts
+
+        pairs = sorted({(timestamp(entry), timestamp(exit_)) for entry, exit_ in entry_exit_dates})
         if not pairs:
             raise ValueError("scheduled label requires at least one entry/exit pair")
         if any(exit_ <= entry for entry, exit_ in pairs):
             raise ValueError("scheduled label exits must be after entries")
 
         _validate_observed_positive_prices(price_df)
-        prices = price_df.copy()
-        prices.index = pd.DatetimeIndex(pd.to_datetime(prices.index)).normalize()
-        prices = prices[~prices.index.duplicated(keep="last")].sort_index()
+        prices = _scheduled_panel(price_df, daily=daily)
         entry_dates = pd.DatetimeIndex([entry for entry, _ in pairs])
         exit_dates = pd.DatetimeIndex([exit_ for _, exit_ in pairs])
         entry_prices = prices.reindex(entry_dates)
@@ -692,13 +702,9 @@ class UnifiedReturnLabeler:
             if concrete_instrument_df is not None
             else price_df.attrs.get("concrete_instrument_id")
         )
-        concrete_wide = None
-        if concrete_src is not None and not concrete_src.empty:
-            concrete_wide = concrete_src.copy()
-            concrete_wide.index = pd.DatetimeIndex(pd.to_datetime(concrete_wide.index)).normalize()
-            concrete_wide = concrete_wide[~concrete_wide.index.duplicated(keep="last")].sort_index()
-        ambiguous_wide = _normalize_roll_mask_src(price_df.attrs.get("_roll_ambiguous"))
-        entry_ambiguous_wide = _normalize_roll_mask_src(price_df.attrs.get("_roll_entry_ambiguous"))
+        concrete_wide = _scheduled_panel(concrete_src, daily=daily)
+        ambiguous_wide = _scheduled_panel(price_df.attrs.get("_roll_ambiguous"), daily=daily, mask=True)
+        entry_ambiguous_wide = _scheduled_panel(price_df.attrs.get("_roll_entry_ambiguous"), daily=daily, mask=True)
         if concrete_wide is not None or ambiguous_wide is not None or entry_ambiguous_wide is not None:
             crossed = _roll_crossed_mask(
                 concrete_wide,
@@ -718,7 +724,8 @@ class UnifiedReturnLabeler:
         for attr in ("concrete_instrument_id", "_roll_ambiguous", "_roll_entry_ambiguous"):
             result.attrs.pop(attr, None)
         result.attrs["label_exit_dates"] = {
-            entry.strftime("%Y-%m-%d"): exit_.strftime("%Y-%m-%d")
+            (entry.strftime("%Y-%m-%d") if daily else entry.isoformat()):
+            (exit_.strftime("%Y-%m-%d") if daily else exit_.isoformat())
             for entry, exit_ in pairs
         }
         return result

@@ -231,3 +231,24 @@ def test_scheduled_zero_column_factor_frame_remains_empty() -> None:
         actual = calculate_scheduled_price_returns(factors, prices, pairs)
         pd.testing.assert_series_equal(actual, pd.Series(dtype=float, name="forward_return"))
         assert actual.attrs == {}
+
+
+@pytest.mark.parametrize("jump", [0, 50, -30])
+def test_intraday_scheduled_prices_and_roll_masks(jump):
+    bars = pd.to_datetime(["2026-01-05 01:30Z", "2026-01-05 02:30Z", "2026-01-06 01:30Z"])
+    prices = pd.DataFrame({
+        "spot": [100, 120, 110], "roll": [100, 100 + jump, 110 + jump],
+        "amb": [100, 120, 110], "entry": [100, 120, 110],
+    }, index=bars)
+    prices.attrs["concrete_instrument_id"] = pd.DataFrame({"roll": ["F1", "F2", "F2"]}, index=bars)
+    prices.attrs["_roll_ambiguous"] = pd.DataFrame({"amb": [False, True, False]}, index=bars)
+    prices.attrs["_roll_entry_ambiguous"] = pd.DataFrame({"entry": [True, False, False]}, index=bars)
+    index = pd.MultiIndex.from_product([bars, prices.columns], names=["date", "stock_code"])
+    factors = pd.DataFrame({"signal": 1.0}, index=index)
+    labels = calculate_scheduled_price_returns(factors, prices, [(bars[0], bars[2])])
+    assert labels.index.tolist() == [(bars[0], "spot")]
+    assert labels.iloc[0] == pytest.approx(0.1)
+    assert labels.attrs["label_exit_dates"] == {bars[0].isoformat(): bars[2].isoformat()}
+    within = calculate_scheduled_price_returns(factors, prices, [(bars[0], bars[1])])
+    assert within.index.tolist() == [(bars[0], "spot")]
+    assert within.iloc[0] == pytest.approx(0.2)
