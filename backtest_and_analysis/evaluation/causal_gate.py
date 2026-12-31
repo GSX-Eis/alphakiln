@@ -28,6 +28,7 @@ from backtest_and_analysis.evaluation.batch_causal_gate import (
 )
 from backtest_and_analysis.evaluation.causal_gate_cache import (
     _WINDOW_FIELDS,
+    _valid_comparisons,
     build_causal_gate_cache_key,
     extract_rebalance_pool_spec,
     load_causal_gate_cache,
@@ -162,6 +163,8 @@ class CausalGateResult:
     effective_gate_end_date: str | None = None
     gate_window_expanded: bool = False
     gate_window_expansion_reason: str | None = None
+    gate_warmup_sessions: int = 0
+    gate_calendar: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -217,6 +220,7 @@ class _GateWindow:
 
     def evidence(self, requested: float | str) -> dict[str, Any]:
         return dict(gate_window_years=requested, effective_gate_window_years=self.years,
+                    gate_warmup_sessions=self.warmup,
                     effective_gate_start_date=self.start, effective_gate_end_date=self.end,
                     gate_window_expanded=self.years != requested,
                     gate_window_expansion_reason=self.reason if self.years != requested else None)
@@ -253,7 +257,7 @@ def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWind
         # Use the declared range, never the number of observations in a sparse feed.
         if span < MIN_CAUSAL_GATE_TARGET_SESSIONS:
             return [replace(full, years=years, short_history=True)]
-        if span >= 200 and (years == "full" or span <= years * 252 + warmup):
+        if span >= 200 and (years == "full" or span <= years * 252):
             return [replace(full, years=years)]
         resolver = getattr(factor, "_resolve_trading_calendar", None)
         calendar = resolver() if callable(resolver) else None
@@ -267,7 +271,13 @@ def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWind
 
     if span < 200 and len(sessions) < MIN_CAUSAL_GATE_TARGET_SESSIONS:
         return [replace(full, years=years, short_history=True)]
+    return _plan_gate_windows(full, years, sessions)
 
+
+def _plan_gate_windows(full: _GateWindow, years: float | Literal["full"],
+                       sessions: pd.DatetimeIndex) -> list[_GateWindow]:
+    """Plan retries on declared sessions, independently of observed factor rows."""
+    warmup = full.warmup
     windows = []
     for step in (years, *_EXPANSION_STEPS):
         if step == "full":
@@ -276,11 +286,12 @@ def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWind
         if windows and step <= years:
             continue
         count = max(round(step * 252), MIN_CAUSAL_GATE_TARGET_SESSIONS)
-        if count + warmup >= len(sessions):
+        if count >= len(sessions) or (windows and count + warmup >= len(sessions)):
             windows.append(full if windows else replace(full, years=years))
             break
-        windows.append(_GateWindow(step, sessions[-count - warmup].date().isoformat(), end,
-                                   sessions[-count].date().isoformat(), warmup))
+        # Clip a partial prefix without counting it toward the requested comparison budget.
+        start = full.start if count + warmup >= len(sessions) else sessions[-count - warmup].date().isoformat()
+        windows.append(_GateWindow(step, start, full.end, sessions[-count].date().isoformat(), warmup))
     return windows
 
 
@@ -6803,8 +6814,6 @@ def _verify_panel_route_factor(
         pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
         state=state, checks=checks, rtol=rtol, atol=atol,
     )
-    if window.short_history and n_truncations == 1:
-        state["last_only"] = active_probe_tau is None and bool(_active_interior(full_panel, None, ctx["cutoffs"][-1:]))
     direct_pit_cache: dict[pd.Timestamp, pd.DataFrame] = {}
     pit_cutoffs, pit_candidates, split_cutoffs = _run_panel_scale_probes(
         factor, raw, full_panel, ctx, chunk_ctx, chunk_spec,
@@ -7152,8 +7161,9 @@ def _try_load_cached_causal_gate(
         return None
     cached_result, cached_chunk_sizes, cached_scope, cached_unfiltered_union, cached_intraday_streaming = hit
     if cached_result.gate_window_years != requested_years or not any(
-        (w.years, w.start, w.end) == (cached_result.effective_gate_window_years,
-                                   cached_result.effective_gate_start_date, cached_result.effective_gate_end_date)
+        (w.years, w.start, w.end, w.warmup) == (
+            cached_result.effective_gate_window_years, cached_result.effective_gate_start_date,
+            cached_result.effective_gate_end_date, cached_result.gate_warmup_sessions)
         for w in windows
     ):
         return None
@@ -7457,6 +7467,7 @@ def _finalize_causal_gate_run(
             adjustment_policy=policy,
             **_cache_evidence(factor, resolved_cache_dir, use_cache, enabled=gate_cache_key is not None),
             **(state["window"].evidence(meta["years"]) if "window" in state else {}),
+            gate_calendar=meta.get("gate_calendar"),
             effective_truncation_comparisons=_comparison_rows(trunc_strs, state["truncation"]),
             effective_pit_comparisons=_comparison_rows(pit_strs, state["pit"]),
             probe_comparisons=copy.deepcopy(state["probes"]),
@@ -7599,6 +7610,14 @@ def _admit_causal_gate_factor(
                 with slot_execution_mode._causal_probe_context(factor), _guard_side_channel_db_reads(factor, gs), _guard_contract_attrs(factor):
                     meta["years"] = years
                     meta["windows"] = _gate_windows(factor, years)
+                    # Native acceptance rebuilds this schedule against the materialized calendar hash.
+                    slot = getattr(factor, "slot", None)
+                    if getattr(slot, "provider_kind", None) == "cn_equity_bars":
+                        calendar = slot.calendar
+                        meta["gate_calendar"] = dict(
+                            start=calendar.start.date().isoformat(), end=calendar.end.date().isoformat(),
+                            sessions=calendar.sessions().strftime("%Y-%m-%d").tolist(),
+                        )
                     state["window"] = meta["windows"][0]
                     meta["pit_required"] = _effective_pit_enabled(factor) and meta["policy"] != "none"
                     precheck_err = _panel_or_dynamic_bar_precheck(factor, bar_grid=meta["bar_grid"]) if meta["is_panel_or_dyn_bar"] else None
@@ -7716,6 +7735,8 @@ def _window_shortfall(outcome: tuple, state: Mapping[str, Any], meta: Mapping[st
     avail = max(1, state.get("active_interior_count", 0)) if window.short_history else 3
     trunc = sum(row["completed"] for row in _comparison_rows(outcome[2], state["truncation"]))
     pit = sum(row["completed"] for row in _comparison_rows(outcome[3], state["pit"]))
+    if not trunc and not pit:
+        return "insufficient_gate_evidence"
     pit_required = meta["pit_required"] and state.get("panel_has_pit_column", True)
     pit_short = pit_required and pit < min(n_pit_samples, 2, avail)
     # Target-only PIT panels are evaluated by per-date replay at execution time.
@@ -7723,15 +7744,11 @@ def _window_shortfall(outcome: tuple, state: Mapping[str, Any], meta: Mapping[st
         pit_required and not meta["bar_grid"] and not pit_short and bool(outcome[2])
         and all(state["truncation"].get(c) == "missing_target" for c in outcome[2])
     )
-    last_only = (
-        window.short_history and n_truncations == 1 and state.get("last_only")
-        and "missing_target" not in state["truncation"].values()
-    )
     for check in outcome[1]:
         if check.startswith(("future_factor_probe_skipped:", "bfill_nan_probe_skipped:")):
-            if not ((last_only or target_only) and check.endswith(":no_active_interior")):
+            if not (target_only and check.endswith(":no_active_interior")):
                 return check
-    if last_only or target_only:
+    if target_only:
         return None
     if trunc < min(n_truncations, 3, avail):
         return "insufficient_truncation_comparisons" if window.target else "insufficient_gate_evidence"
@@ -7977,7 +7994,17 @@ def validate_causal_gate_evidence(evidence: Mapping[str, Any]) -> None:
     if type(evidence.get("nan_mismatch_count")) is not int or evidence["nan_mismatch_count"] < 0:
         raise ValueError("causal_gate nan_mismatch_count must be a non-negative integer")
 
-    _validate_gate_window_evidence(evidence, required=causal_passed_val is True)
+    approved = causal_passed_val is True or evidence["fast_path_allowed"] is True
+    _validate_gate_window_evidence(evidence, required=approved)
+    if approved:
+        completed = False
+        for kind, cutoffs in (("truncation", "truncation_cutoffs"), ("pit", "pit_sample_cutoffs")):
+            rows = evidence.get(f"effective_{kind}_comparisons", [])
+            if not _valid_comparisons(rows, evidence[cutoffs]):
+                raise ValueError(f"Invalid causal_gate {kind} comparisons")
+            completed |= any(row["completed"] for row in rows)
+        if not completed:
+            raise ValueError("causal_gate has no effective comparisons")
 
 
 def _validate_gate_window_evidence(evidence: Mapping[str, Any], *, required: bool) -> None:

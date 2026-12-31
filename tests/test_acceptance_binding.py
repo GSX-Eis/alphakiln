@@ -212,6 +212,11 @@ def setup_binding(tmp_path, calendar, policy="dynamic_pit"):
                                   "provider", "profile_hash", "frequency", "output_frequency", "start_date", "end_date")}
     metrics["instruments"] = ["X"]
     report = dict(
+        schema_version="causal_fast_path_gate.v2", gate_window_years=2.0, effective_gate_window_years=2.0,
+        effective_gate_start_date=mat["start_date"], effective_gate_end_date=mat["end_date"],
+        gate_window_expanded=False, gate_window_expansion_reason=None, gate_warmup_sessions=0,
+        gate_calendar=dict(start=mat["start_date"], end=mat["end_date"],
+                           sessions=calendar.sessions().strftime("%Y-%m-%d").tolist()),
         status="passed", ok=True, causal_passed=True, resolved_mode="vectorized", factor_class="tests.Alpha",
         seed=12, adjustment_policy=policy, cache_hit=False, use_cache=False, resolved_cache_dir=None,
         effective_cache_paths=[dict(name=name, path=None, cache_enabled=False, cache_hit=False)
@@ -2015,4 +2020,82 @@ def test_full_binding_rejects_contradictory_effective_window(tmp_path, calendar,
     report.update(change)
     args["causal_report_bytes"] = harness(metrics)
     with pytest.raises(ValueError):
+        binding.build_acceptance_binding_record(**args)
+
+
+@pytest.fixture(scope="module")
+def gate_calendar():
+    # Deliberately missing exchange sessions, including a holiday inside the final target.
+    days = pd.bdate_range("2020-01-01", "2025-12-31").difference(pd.to_datetime(["2025-10-01", "2024-05-01"]))
+    return SessionCalendar.from_verified_sessions(days, days[0], days[-1], calendar_id="XSHG")
+
+
+@pytest.mark.parametrize("effective", [2.0, 3.0, 5.0, "full"])
+def test_bound_gate_window(tmp_path, calendar, gate_calendar, effective):
+    args = setup_binding(tmp_path, calendar)
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    params = metrics["gate_parameters"]
+    params["causal_gate_window_years"] = 2.0
+    mat = args["materialization"]["evidence"]
+    days = gate_calendar.sessions().strftime("%Y-%m-%d").tolist()
+    metrics.update(start_date=days[0], end_date=days[-1], calendar_hash=gate_calendar.calendar_hash)
+    mat.update({key: metrics[key] for key in ("start_date", "end_date", "calendar_hash")})
+    report = metrics["causal_gate"]
+    target = 0 if effective == "full" else len(days) - int(effective * 252)
+    report.update(gate_calendar=dict(start=days[0], end=days[-1], sessions=days), gate_warmup_sessions=7,
+                  effective_gate_start_date=days[max(0, target - 7)], effective_gate_end_date=days[-1],
+                  effective_gate_window_years=effective, gate_window_expanded=effective != 2.0,
+                  gate_window_expansion_reason=None if effective == 2.0 else "insufficient_gate_evidence")
+    for kind, key in (("pit", "pit_sample_cutoffs"), ("truncation", "truncation_cutoffs")):
+        for i, row in enumerate(report[f"effective_{kind}_comparisons"]):
+            row["cutoff"] = report[key][i] = days[target + i]
+
+    def check():
+        return binding._check_gate_provenance(metrics, params, mat, args["mat_inputs"], args["gate_inputs"])
+
+    assert check() == binding.SNAPSHOT_MODE_FULL
+    for start, end in [("2010-01-01", "2011-12-31"), (days[-1], days[-1]),
+                       (days[max(0, target - 7) + 1], days[-1]), (report["effective_gate_start_date"], days[-2])]:
+        metrics["causal_gate"] = dict(report, effective_gate_start_date=start, effective_gate_end_date=end)
+        with pytest.raises(ValueError, match="window"):
+            check()
+    metrics["causal_gate"] = report
+    for kind, key in (("pit", "pit_sample_cutoffs"), ("truncation", "truncation_cutoffs")):
+        row = report[f"effective_{kind}_comparisons"][0]
+        for invalid in ("2025-10-01", "2026-01-01", days[target - 1] if target else "2019-12-31"):
+            row["cutoff"] = report[key][0] = invalid
+            with pytest.raises(ValueError, match="window"):
+                check()
+        row["cutoff"] = report[key][0] = days[target]
+    if effective == 2.0:
+        # Only three warmup sessions fit. They must not enlarge the 504-session target.
+        mat["start_date"] = metrics["start_date"] = report["effective_gate_start_date"] = days[-507]
+        assert check() == binding.SNAPSHOT_MODE_FULL
+        report["effective_pit_comparisons"][0]["cutoff"] = report["pit_sample_cutoffs"][0] = days[-505]
+        with pytest.raises(ValueError, match="window"):
+            check()
+        report["effective_pit_comparisons"][0]["cutoff"] = report["pit_sample_cutoffs"][0] = days[-504]
+    report["gate_calendar"]["sessions"] = days[1:]
+    with pytest.raises(ValueError, match="window"):
+        check()
+
+
+@pytest.mark.parametrize("strip", ["all", "partial", "schema_version", "gate_calendar", "gate_warmup_sessions"])
+def test_reacceptance_requires_current_window(tmp_path, calendar, strip):
+    from backtest_and_analysis.evaluation.causal_gate_cache import _WINDOW_FIELDS
+
+    args = setup_binding(tmp_path, calendar)
+    metrics = json.loads(args["causal_report_bytes"])["metrics"]
+    report = metrics["causal_gate"]
+    for key in _WINDOW_FIELDS if strip == "all" else ["effective_gate_start_date" if strip == "partial" else strip]:
+        del report[key]
+    metrics["causal_gates"] = [report]
+    args["causal_report_bytes"] = harness(metrics)
+    if strip == "all":
+        raw = args["causal_report_bytes"]
+        archived = binding.read_archived_causal_report(raw, trusted_sha256=hashlib.sha256(raw).hexdigest())
+        assert archived["metrics"]["causal_gate"] == report
+        with pytest.raises(ValueError, match="archive digest"):
+            binding.read_archived_causal_report(raw, trusted_sha256="0" * 64)
+    with pytest.raises(ValueError, match="window"):
         binding.build_acceptance_binding_record(**args)

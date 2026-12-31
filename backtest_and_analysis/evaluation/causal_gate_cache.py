@@ -1031,7 +1031,7 @@ def build_causal_gate_cache_key(
 _COMPARISON_KEYS = ("effective_truncation_comparisons", "effective_pit_comparisons")
 _RUNTIME_KEYS = ("use_cache", "cache_hit", "resolved_cache_dir", "effective_cache_paths")
 _NEW_KEYS = {*_COMPARISON_KEYS, *_RUNTIME_KEYS, "adjustment_policy"}
-_OPT_KEYS = frozenset({"probe_comparisons"})
+_OPT_KEYS = frozenset({"probe_comparisons", "gate_warmup_sessions", "gate_calendar"})
 _PROBE_ENTRY_KEYS = frozenset({
     "passed", "comparisons", "valid_finite_count", "nan_mismatch_count", "max_abs_diff", "failure_reason",
 })
@@ -1098,7 +1098,8 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _window_digest(cache_key: str, evidence: Mapping[str, Any]) -> str:
-    return _sha256([cache_key, {key: evidence[key] for key in _WINDOW_FIELDS}])
+    return _sha256([cache_key, {key: evidence[key] for key in _WINDOW_FIELDS},
+                    evidence.get("gate_warmup_sessions"), evidence.get("gate_calendar")])
 
 
 def load_causal_gate_cache(
