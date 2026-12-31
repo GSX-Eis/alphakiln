@@ -611,3 +611,80 @@ def test_rank_scoring_returns_do_not_change_weights(search, _isolated_qlib_track
         np.testing.assert_allclose([row["train_score"], row["val_score"], row["final_score"]], -.03)
     else:
         assert "param_search_info" not in info
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_winsorize_frozen_train_keys(seed, tmp_path, monkeypatch, _isolated_qlib_tracking):
+    synth, panel, labels, dates, stocks, start, end = _make_lgb_panel_and_labels(
+        n_dates=16, n_stocks=5, seed=seed,
+    )
+    # Twelve outer dates. Two exits hit validation exactly, including a noncontiguous hole.
+    labels.attrs["label_exit_dates"][dates[2]] = dates[9]
+    labels.loc[dates[[2, 8]]] = 1e5
+    panel.iloc[0, 0] = np.nan
+    labels.iloc[0] = -1e5
+    cfg = {
+        "objective": "regression_l1", "target_cs_demean": False, "target_period": 1,
+        "target_winsorize": True, "target_winsorize_lower": .2, "target_winsorize_upper": .8,
+        "lgb_validation_fraction": .25, "_training_factor_names": ["f_alpha"],
+        "lgb_n_estimators": 5, "lgb_early_stopping_rounds": 0, "lgb_min_child_samples": 2,
+        "lgb_n_jobs": 1, "preprocess": {"ALL": "none"},
+    }
+    train = labels.loc[dates[[0, 1, 3, 4, 5, 6, 7]]].iloc[1:]
+    bounds = np.quantile(train, [.2, .8])
+    fit = lightgbm_method.QlibLGBWrapper.fit
+    observed = {}
+
+    def record_fit(model, dataset, **kwargs):
+        for segment in ("train", "valid"):
+            observed[segment] = dataset.prepare(segment, col_set="label")["LABEL0"]
+        return fit(model, dataset, **kwargs)
+
+    monkeypatch.setattr(lightgbm_method.QlibLGBWrapper, "fit", record_fit)
+    baseline = None
+    for value in (None, 1e6, -1e6, np.nan):
+        changed = labels.loc[:dates[11]].copy() if value is None else labels.copy()
+        if value is not None:
+            changed.loc[dates[9]] = value
+            changed.loc[dates[13]:] = value
+        scores, info = run_lightgbm_synthesis(
+            synth, panel, changed, start, end, cfg, output_dir=str(tmp_path),
+        )
+        valid = changed.loc[dates[9]:dates[11]].dropna()
+        for segment, raw in (("train", train), ("valid", valid)):
+            expected = raw.clip(*bounds).set_axis(
+                lightgbm_method.DataConverter.convert_index_to_qlib_format(raw.index)
+            )
+            pd.testing.assert_series_equal(observed[segment], expected, check_exact=True, check_names=False)
+        if baseline is None:
+            baseline = scores
+            replay = _replay_lgb_from_panel(
+                panel, info, tmp_path / "bundle.json", dates[13:], stocks,
+            )
+            np.testing.assert_allclose(scores, replay.reindex(scores.index), rtol=0, atol=1e-12)
+        else:
+            pd.testing.assert_series_equal(scores, baseline, check_exact=True)
+
+
+@pytest.mark.parametrize("case", ["missing_exit", "one_date", "empty_train", "empty_valid", "binning"])
+def test_winsorize_split_failures(case):
+    from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+
+    synth, panel, labels, dates, _, start, end = _make_lgb_panel_and_labels(n_dates=16, n_stocks=5)
+    cfg = {"target_winsorize": True, "target_period": 1, "lgb_validation_fraction": .25}
+    if case == "binning":
+        labels.loc[dates[9:12]] = 1e6
+        cfg.update(objective="lambdarank", label_type="binning")
+        scores, info = run_lightgbm_synthesis(synth, panel, labels, start, end, cfg)
+        assert scores.empty and info == {}
+        return
+    if case == "missing_exit":
+        del labels.attrs["label_exit_dates"][dates[2]]
+    elif case == "one_date":
+        labels = labels.loc[:dates[0]]
+    elif case == "empty_train":
+        labels.attrs["label_exit_dates"].update(dict.fromkeys(dates[:9], dates[9]))
+    else:
+        labels.loc[dates[9:12]] = np.nan
+    with pytest.raises(LabelIsolationError):
+        run_lightgbm_synthesis(synth, panel, labels, start, end, cfg)
