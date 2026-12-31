@@ -654,6 +654,7 @@ class VectorBTBacktestRunner:
                     )
                 else:
                     rebalance_dates = all_pool_dates
+                no_planned_rebalances = intraday and not rebalance_dates
             elif intraday and rebalance_freq in ("daily", "weekly", "monthly"):
                 rebalance_dates = self._slot_provider.intraday_rebalance_dates(
                     market_calendar, common_dates, rebalance_freq, self.nth_trading_day,
