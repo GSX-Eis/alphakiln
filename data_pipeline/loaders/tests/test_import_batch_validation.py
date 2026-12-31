@@ -1064,3 +1064,43 @@ def test_imported_pause_masks_only_halt_session_nere3773(
             grid, instrument_id="A", exclude_st=False
         )
         assert mask.tolist() == [True, False, True]
+
+
+def test_industry_name_only_new_key_preserves_snapshot_nere3779(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from data_pipeline.loaders import import_industry_membership_partitions_duckdb as loader
+    from utils.jq_ashare_local.aux_features import AShareAuxFeatures
+    from utils.session_calendar import SessionCalendar
+
+    db = tmp_path / "industry.duckdb"
+    src = tmp_path / "industry_membership_a.csv"
+    monkeypatch.setattr(sys, "argv", ["loader", "--source", str(tmp_path), "--db", str(db)])
+    header = "date,stock_code,sw_l1_code,sw_l1_name,sw_l2_code,sw_l2_name,zjw_code,zjw_name\n"
+    src.write_text(header + "2024-01-05,A,L1,Old,L2,Other,C,Third\n", encoding="utf-8")
+    assert loader.main() == 0
+    src.write_text(header + "2024-01-08,B,,NameWithoutCode,,,,\n", encoding="utf-8")
+    assert loader.main() == 0
+
+    cal = SessionCalendar("XSHG", "2024-01-05", "2024-01-08")
+    grid = cal.bar_grid("1d").assign(instrument_id="A")
+    feature = "industry_membership.sw_l1_code"
+    with duckdb.connect(str(db), read_only=True) as conn:
+        result = AShareAuxFeatures(conn, cal).read_aux_features(grid, features=[feature])
+        assert result.sort_values("timestamp_utc")[feature].tolist() == ["L1", "L1"]
+        assert conn.execute("SELECT stock_code FROM industry_membership").fetchall() == [("A",)]
+
+    src.write_text(
+        "date,stock_code,sw_l1_name\n2024-01-05,A,New\n2024-01-08,B,NameWithoutCode\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "industry_membership_b.csv").write_text(
+        "date,stock_code,sw_l1_code\n2024-01-08,B,L3\n", encoding="utf-8",
+    )
+    assert loader.main() == 0
+    with duckdb.connect(str(db), read_only=True) as conn:
+        assert conn.execute(
+            "SELECT stock_code, sw_l1_code, sw_l1_name FROM industry_membership ORDER BY date"
+        ).fetchall() == [("A", "L1", "New"), ("B", "L3", "NameWithoutCode")]
+        result = AShareAuxFeatures(conn, cal).read_aux_features(grid, features=[feature])
+        assert result.session_id.tolist() == ["2024-01-05"]

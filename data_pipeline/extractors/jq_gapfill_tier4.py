@@ -265,6 +265,27 @@ def _extract_stk_event(dataset: str, backend: JqTier4Backend, cfg: Mapping[str, 
     return out
 
 
+def _futures_date_index(index: pd.Index) -> bool:
+    if isinstance(index, pd.DatetimeIndex):
+        return True
+    if isinstance(index, (pd.RangeIndex, pd.MultiIndex)):
+        return False
+    # Timestamp alone fills missing months and days, so require a complete date first.
+    found = False
+    for value in index:
+        if _is_null(value):
+            continue
+        if not isinstance(value, date):
+            if not (isinstance(value, str) or pd.api.types.is_integer(value)):
+                return False
+            if not re.fullmatch(r"\d{8}|\d{4}([./-])\d{1,2}\1\d{1,2}(?:[ T].+)?", str(value).strip()):
+                return False
+            if _parse_date(value) is None:
+                return False
+        found = True
+    return found
+
+
 def _extract_index_futures(backend: JqTier4Backend, cfg: Mapping[str, Any], stats: _Stats) -> List[Dict[str, Any]]:
     start_d, end_d = _parse_iso_date(str(cfg["start_date"])), _parse_iso_date(str(cfg["end_date"]))
     roots = {str(cfg["product_root"]).upper()} if cfg.get("product_root") else set(cfg.get("product_roots") or INDEX_FUTURES_ROOTS)
@@ -289,31 +310,18 @@ def _extract_index_futures(backend: JqTier4Backend, cfg: Mapping[str, Any], stat
     stats.api_calls += 1
     if px is None or px.empty: return []
     stats.api_raw_rows += len(px)
-    if not any(c in px.columns for c in ("time", "date", "trade_date")):
-        first_idx = (
-            None
-            if isinstance(px.index, (pd.RangeIndex, pd.MultiIndex))
-            else next((v for v in px.index if not _is_null(v)), None)
-        )
-        is_int_idx = first_idx is not None and not isinstance(first_idx, bool) and pd.api.types.is_integer(first_idx)
-        has_valid_idx_val = (
-            first_idx is not None
-            and (not is_int_idx or 10000101 <= int(first_idx) <= 99991231)
-            and _parse_date(first_idx) is not None
-        )
-        if isinstance(px.index, pd.DatetimeIndex) or px.index.name in ("time", "date", "trade_date") or has_valid_idx_val:
-            idx_vals = px.index
-            px = px.reset_index(drop=True)
-            px["time"] = idx_vals
+    time_col = next((c for c in ("time", "date", "trade_date") if c in px.columns), None)
+    if time_col is None:
+        if not _futures_date_index(px.index):
+            raise ValueError(
+                f"Index futures price frame missing date column or date index "
+                f"(columns={list(px.columns)!r}, index={type(px.index).__name__})"
+            )
+        time_col = "time"
+        px = px.assign(time=px.index)
     if "code" not in px.columns and len(contracts) == 1:
         px = px.copy()
         px["code"] = contracts[0]
-    time_col = next((c for c in ("time", "date", "trade_date") if c in px.columns), None)
-    if time_col is None:
-        raise ValueError(
-            f"Index futures price frame missing date column or date index "
-            f"(columns={list(px.columns)!r}, index={type(px.index).__name__})"
-        )
     out: List[Dict[str, Any]] = []
     for r in px.to_dict("records"):
         cid, td = _parse_str(r.get("code")), _parse_date(r.get(time_col))

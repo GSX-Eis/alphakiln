@@ -170,7 +170,8 @@ _SHARES_PLEDGE_PAYLOAD_COLS: tuple[str, ...] = (
     "is_buy_back",
 )
 _INSERT_OR_REPLACE_RE = re.compile(
-    r"^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+(?P<table>[A-Za-z_][A-Za-z0-9_]*)\b",
+    r"^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+(?P<table>[A-Za-z_][A-Za-z0-9_]*)"
+    r"\s*\((?P<columns>[^)]+)\)",
     re.IGNORECASE,
 )
 
@@ -1338,13 +1339,13 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def _main_table_columns(conn: duckdb.DuckDBPyConnection, table_name: str) -> set[str]:
+def _main_table_columns(conn: duckdb.DuckDBPyConnection, table_name: str) -> tuple[str, dict[str, str]]:
     rows = conn.execute(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?",
+        "SELECT table_name, column_name FROM information_schema.columns "
+        "WHERE table_catalog = current_database() AND table_schema = 'main' AND lower(table_name) = lower(?)",
         [table_name],
     ).fetchall()
-    return {str(row[0]) for row in rows}
+    return (rows[0][0] if rows else table_name), {col.lower(): col for _, col in rows}
 
 
 def _configured_legacy_calendar_id() -> str:
@@ -1366,8 +1367,8 @@ def _prepare_audit_opinion_sessions(
         ),
     )
     empty_fallback: str | None = None
-    for table_name, date_candidates, allowed_cal_ids in declarative_candidates:
-        cols = _main_table_columns(conn, table_name)
+    for candidate, date_candidates, allowed_cal_ids in declarative_candidates:
+        table_name, cols = _main_table_columns(conn, candidate)
         date_col = next((col for col in date_candidates if col in cols), None)
         if date_col is None or "is_open" not in cols:
             continue
@@ -1375,12 +1376,13 @@ def _prepare_audit_opinion_sessions(
         cal_pred = ""
         cal_params: list[object] = []
         if "calendar_id" in cols:
+            quoted_id = _quote_ident(cols["calendar_id"])
             selected_cal_id = next(
                 (
                     cid
                     for cid in allowed_cal_ids
                     if conn.execute(
-                        f'SELECT COUNT(*) FROM {qualified} WHERE "calendar_id" = ?',
+                        f"SELECT COUNT(*) FROM {qualified} WHERE {quoted_id} = ?",
                         [cid],
                     ).fetchone()[0]
                     > 0
@@ -1391,53 +1393,58 @@ def _prepare_audit_opinion_sessions(
                 if empty_fallback is None:
                     empty_fallback = f"main.{table_name}"
                 continue
-            cal_pred = ' AND "calendar_id" = ?'
+            cal_pred = f" AND {quoted_id} = ?"
             cal_params = [selected_cal_id]
         elif conn.execute(f"SELECT COUNT(*) FROM {qualified}").fetchone()[0] == 0:
             if empty_fallback is None:
                 empty_fallback = f"main.{table_name}"
             continue
 
-        quoted_date = _quote_ident(date_col)
+        quoted_date = _quote_ident(cols[date_col])
+        quoted_open = _quote_ident(cols["is_open"])
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE _audit_opinion_calendar_days AS "
-            f"SELECT DISTINCT TRY_CAST({quoted_date} AS DATE) AS cal_date "
+            f"SELECT DISTINCT TRY_CAST({quoted_date} AS DATE) AS cal_date, "
+            f"TRY_CAST({quoted_open} AS BOOLEAN) AS is_open "
             f"FROM {qualified} "
             f"WHERE TRY_CAST({quoted_date} AS DATE) IS NOT NULL "
-            f'AND TRY_CAST("is_open" AS BOOLEAN) IS NOT NULL{cal_pred}',
+            f"AND TRY_CAST({quoted_open} AS BOOLEAN) IS NOT NULL{cal_pred}",
             cal_params,
         )
+        conflict = conn.execute(
+            "SELECT cal_date FROM _audit_opinion_calendar_days "
+            "GROUP BY cal_date HAVING COUNT(DISTINCT is_open) > 1 LIMIT 1"
+        ).fetchone()
+        if conflict:
+            raise ValueError(f"main.{table_name}: conflicting is_open flags for {conflict[0]}")
         conn.execute(
-            f"CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions AS "
-            f"SELECT DISTINCT TRY_CAST({quoted_date} AS DATE) AS session_date "
-            f"FROM {qualified} "
-            f"WHERE TRY_CAST({quoted_date} AS DATE) IS NOT NULL "
-            f'AND TRY_CAST("is_open" AS BOOLEAN) IS TRUE{cal_pred}',
-            cal_params,
+            "CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions AS "
+            "SELECT cal_date AS session_date FROM _audit_opinion_calendar_days WHERE is_open"
         )
         max_session = conn.execute(
             "SELECT MAX(session_date) FROM _audit_opinion_sessions"
         ).fetchone()[0]
         return f"main.{table_name}", max_session, True
 
-    price_cols = _main_table_columns(conn, "price_data_daily")
+    price_table, price_cols = _main_table_columns(conn, "price_data_daily")
     if "date" in price_cols:
-        if conn.execute('SELECT COUNT(*) FROM main."price_data_daily"').fetchone()[0] > 0:
+        qualified = f"main.{_quote_ident(price_table)}"
+        quoted_date = _quote_ident(price_cols["date"])
+        if conn.execute(f"SELECT COUNT(*) FROM {qualified}").fetchone()[0] > 0:
             conn.execute(
                 "CREATE OR REPLACE TEMP TABLE _audit_opinion_calendar_days (cal_date DATE)"
             )
             conn.execute(
-                'CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions AS '
-                'SELECT DISTINCT TRY_CAST("date" AS DATE) AS session_date '
-                'FROM main."price_data_daily" '
-                'WHERE TRY_CAST("date" AS DATE) IS NOT NULL'
+                "CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions AS "
+                f"SELECT DISTINCT TRY_CAST({quoted_date} AS DATE) AS session_date "
+                f"FROM {qualified} WHERE TRY_CAST({quoted_date} AS DATE) IS NOT NULL"
             )
             max_session = conn.execute(
                 "SELECT MAX(session_date) FROM _audit_opinion_sessions"
             ).fetchone()[0]
-            return "main.price_data_daily", max_session, False
+            return f"main.{price_table}", max_session, False
         if empty_fallback is None:
-            empty_fallback = "main.price_data_daily"
+            empty_fallback = f"main.{price_table}"
 
     conn.execute("CREATE OR REPLACE TEMP TABLE _audit_opinion_calendar_days (cal_date DATE)")
     conn.execute("CREATE OR REPLACE TEMP TABLE _audit_opinion_sessions (session_date DATE)")
@@ -1571,16 +1578,17 @@ def _import_pk_staged(
     enforce_calendar_coverage: bool = False,
 ) -> None:
     quoted_table = _quote_ident(spec.table)
+    match = _INSERT_OR_REPLACE_RE.match(rendered_sql)
+    if match is None:
+        raise LoaderError(f"{spec.name}: unexpected insert SQL shape for PK staging")
+    # CTAS does not copy defaults. Leave omitted columns to the target table.
+    insert_cols_sql = match["columns"]
     conn.execute(
         f"CREATE OR REPLACE TEMP TABLE _import_stage AS "
-        f"SELECT * FROM {quoted_table} WHERE 1 = 0"
+        f"SELECT {insert_cols_sql} FROM {quoted_table} WHERE 1 = 0"
     )
-    staged_sql, replaced = _INSERT_OR_REPLACE_RE.subn(
-        "INSERT INTO _import_stage", rendered_sql, count=1
-    )
-    if replaced != 1:
-        raise LoaderError(f"{spec.name}: unexpected insert SQL shape for PK staging")
-    conn.execute(staged_sql)
+    conn.execute("INSERT INTO _import_stage" + rendered_sql[match.end("table"):])
+    stage_cols = {row[0].lower() for row in conn.execute("DESCRIBE _import_stage").fetchall()}
 
     if spec.name == "audit_opinion_events":
         if enforce_calendar_coverage:
@@ -1608,12 +1616,13 @@ def _import_pk_staged(
     _check_stage_key_conflicts(
         conn,
         "_import_stage",
-        pk_cols,
-        non_pk_cols,
+        [col for col in pk_cols if col.lower() in stage_cols],
+        [col for col in non_pk_cols if col.lower() in stage_cols],
         dataset_name=spec.name,
     )
     conn.execute(
-        f"INSERT OR REPLACE INTO {quoted_table} SELECT DISTINCT * FROM _import_stage"
+        f"INSERT OR REPLACE INTO {quoted_table} ({insert_cols_sql}) "
+        f"SELECT DISTINCT {insert_cols_sql} FROM _import_stage"
     )
     conn.execute("DROP TABLE IF EXISTS _import_stage")
 

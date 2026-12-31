@@ -675,6 +675,7 @@ def test_nere3756_cb10_mid_run_appearing_target_fails_closed_without_stray_artif
     [
         "datetime_index_with_code",
         "str_date_index_with_code",
+        "compact_and_slash_dates",
         "datetime_index_no_code_single_contract",
         "int_yyyymmdd_index_no_code_single_contract",
         "int_yyyymmdd_index_with_code",
@@ -694,10 +695,10 @@ def test_nere3772_p1_3_c1_index_futures_date_index_and_code_layouts(layout: str)
             {"code": [code, code], "open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
             index=pd.DatetimeIndex(days),
         )
-    elif layout == "str_date_index_with_code":
+    elif layout in ("str_date_index_with_code", "compact_and_slash_dates"):
         px = pd.DataFrame(
             {"code": [code, code], "open": [4000.0, 4010.0], "close": [4005.0, 4020.0]},
-            index=pd.Index(days),
+            index=pd.Index(days if layout == "str_date_index_with_code" else ["20251231", "2026/01/05"]),
         )
     elif layout == "datetime_index_no_code_single_contract":
         px = pd.DataFrame(
@@ -748,6 +749,15 @@ def test_nere3772_p1_3_c1_index_futures_date_index_and_code_layouts(layout: str)
 @pytest.mark.parametrize(
     "bad_index",
     [
+        # NERE-3779: neither a name nor a valid first value certifies the index.
+        pytest.param(pd.RangeIndex(2, name="time"), id="range_time"),
+        pytest.param(pd.RangeIndex(2, name="date"), id="range_date"),
+        pytest.param(pd.Index([2025, 2026], name="time"), id="named_years"),
+        pytest.param(pd.Index(["2025", "2026"]), id="years"),
+        pytest.param(pd.Index(["2026-01", "2026-02"]), id="months"),
+        pytest.param(pd.Index(["2025-12-31", "2026-02-30"]), id="invalid_second_date"),
+        pytest.param(pd.Index([20251231, 2026]), id="short_second_integer"),
+        pytest.param(pd.MultiIndex.from_tuples([(2025, 12), (2026, 1)]), id="multi"),
         pytest.param(pd.RangeIndex(0, 2), id="range_0_2"),
         pytest.param(pd.RangeIndex(2024, 2026), id="range_year_like_2024_2026"),
         pytest.param(pd.Index([2024, 2025]), id="int_year_like_2024_2025"),
@@ -772,5 +782,3 @@ def test_nere3772_p1_3_c2_index_futures_missing_date_fails_closed(bad_index: pd.
             {"dataset": "alt.derivatives_index_futures_1d", "start_date": "2025-12-31", "end_date": "2026-01-06", "product_root": "IF"},
             backend=_PreserveIndexBackend(futures_securities=sec, futures_prices=px),
         )
-
-

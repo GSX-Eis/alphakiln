@@ -115,6 +115,12 @@ def main() -> int:
             INSERT INTO industry_membership (date, stock_code, {col_list})
             SELECT date, stock_code, {col_list}
             FROM _industry_stage
+            WHERE COALESCE(sw_l1_code, sw_l2_code, zjw_code) IS NOT NULL
+               OR EXISTS (
+                   SELECT 1 FROM industry_membership AS existing
+                   WHERE existing.date = _industry_stage.date
+                     AND existing.stock_code = _industry_stage.stock_code
+               )
             ON CONFLICT (date, stock_code) DO UPDATE SET
                 {update_set_sql}
             """
