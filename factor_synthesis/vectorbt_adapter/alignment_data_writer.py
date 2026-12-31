@@ -29,6 +29,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from .utils import parse_output_format
+
 
 @dataclass
 class RebalanceSnapshot:
@@ -106,7 +108,7 @@ class AlignmentDataWriter:
         """
         self.output_dir = Path(output_dir) / experiment_name
         self.experiment_name = experiment_name
-        self.output_format = output_format
+        self.output_format = parse_output_format(output_format)
         self.logger = logger or logging.getLogger(__name__)
         from utils.data_store import binding_contract, output_context
         self.data_bindings = binding_contract(data_bindings)

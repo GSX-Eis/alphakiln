@@ -10,6 +10,33 @@ from typing import List, Set
 import pandas as pd
 import numpy as np
 
+from utils.slots.contracts import CalendarSlot
+
+
+def _choice(name: str, value: object, allowed: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
+    return value
+
+
+def parse_rebalance_freq(value: object, *, intraday: bool = False) -> str:
+    allowed = ("daily", "weekly", "monthly")
+    if intraday:
+        allowed += ("bar",)
+    return _choice("rebalance_freq", "weekly" if value is None else value, allowed)
+
+
+def parse_score_source(value: object) -> str:
+    return _choice("score_source", value, ("bundle", "input_factor"))
+
+
+def parse_weighting_scheme(value: object) -> str:
+    return _choice("weighting.scheme", value, ("equal", "signal", "raw_score", "inverse_vol", "mvo"))
+
+
+def parse_output_format(value: object) -> str:
+    return _choice("output_format", value, ("parquet", "csv"))
+
 
 def build_trading_calendar(price_df: pd.DataFrame, *, calendar=None, slot=None) -> pd.DatetimeIndex:
     """Validate observations against the independent calendar and expose sessions."""
@@ -23,7 +50,14 @@ def build_trading_calendar(price_df: pd.DataFrame, *, calendar=None, slot=None) 
 
 def intraday_rebalance_sessions(calendar, frequency: str, nth: int) -> pd.DatetimeIndex:
     """Select on the declared calendar before intersecting with available bars."""
-    sessions = calendar.sessions()
+    return _rebalance_sessions(calendar, parse_rebalance_freq(frequency), nth)
+
+
+def _rebalance_sessions(
+    calendar: CalendarSlot | pd.DatetimeIndex, frequency: str, nth: int,
+) -> pd.DatetimeIndex:
+    """Number sessions before clipping to the label or execution window."""
+    sessions = calendar if isinstance(calendar, pd.DatetimeIndex) else calendar.sessions()
     if frequency == "daily":
         return sessions
     if nth < 1:
@@ -40,11 +74,21 @@ def intraday_rebalance_sessions(calendar, frequency: str, nth: int) -> pd.Dateti
     return sessions[known_start & ((position == nth) | (known_end & last & (position < nth)))]
 
 
+def weekly_bar_rebalance_dates(bars: pd.DatetimeIndex, frequency: str, nth: int) -> list[pd.Timestamp]:
+    """Each weekly bar already represents a completed week, not a single daily session."""
+    if parse_rebalance_freq(frequency) != "monthly":
+        return bars.tolist()
+    months = bars.tz_localize(None).to_period("M")
+    position = bars.to_series().groupby(months).cumcount().to_numpy() + 1
+    last = ~months.duplicated(keep="last")
+    return bars[(position == nth) | (last & (position < nth))].tolist()
+
+
 def compute_rebalance_dates(
-    trading_calendar: pd.DatetimeIndex,
+    trading_calendar: CalendarSlot | pd.DatetimeIndex,
     start_date: datetime,
     end_date: datetime,
-    rebalance_freq: str = 'weekly',  # 'daily', 'weekly', 'monthly'
+    rebalance_freq: str | None = 'weekly',  # 'daily', 'weekly', 'monthly'
     weekday: int = 4,  # Friday = 4 (legacy, use nth_trading_day instead)
     nth_trading_day: int = 1,  # 1 = first trading day, 2 = second, etc.
     holding_period: int = 1,  # For weekly: rebalance every N weeks
@@ -53,7 +97,7 @@ def compute_rebalance_dates(
     Compute rebalance dates based on trading calendar.
     
     Args:
-        trading_calendar: Available trading days
+        trading_calendar: Declared calendar or standalone session index
         start_date: Backtest start date
         end_date: Backtest end date
         rebalance_freq: Rebalancing frequency ('daily', 'weekly', 'monthly')
@@ -64,57 +108,12 @@ def compute_rebalance_dates(
     Returns:
         List of rebalance dates (as datetime objects)
     """
-    if trading_calendar.empty:
-        return []
-    
-    # Filter to backtest period
-    mask = (trading_calendar >= start_date) & (trading_calendar <= end_date)
-    period_dates = trading_calendar[mask]
-    
-    if period_dates.empty:
-        return []
-    
-    rebalance_dates: List[datetime] = []
-    
-    if rebalance_freq == 'daily':
-        rebalance_dates = [d.to_pydatetime() for d in period_dates]
-        
-    elif rebalance_freq == 'weekly':
-        # Group by (year, week_number) and select nth trading day
-        week_groups: dict = {}
-        for date in period_dates:
-            week_id = (date.isocalendar()[0], date.isocalendar()[1])
-            if week_id not in week_groups:
-                week_groups[week_id] = []
-            week_groups[week_id].append(date.to_pydatetime())
-        
-        # Select nth trading day every holding_period weeks
-        for i, week_id in enumerate(sorted(week_groups.keys())):
-            if i % holding_period == 0:  # Every holding_period weeks
-                week_dates = week_groups[week_id]
-                # nth_trading_day is 1-indexed
-                idx = min(nth_trading_day - 1, len(week_dates) - 1)
-                if idx >= 0:
-                    rebalance_dates.append(week_dates[idx])
-                    
-    elif rebalance_freq == 'monthly':
-        # Group by (year, month) and select nth trading day
-        month_groups: dict = {}
-        for date in period_dates:
-            month_id = (date.year, date.month)
-            if month_id not in month_groups:
-                month_groups[month_id] = []
-            month_groups[month_id].append(date.to_pydatetime())
-        
-        # Select nth trading day from each month
-        for month_id in sorted(month_groups.keys()):
-            month_dates = month_groups[month_id]
-            idx = min(nth_trading_day - 1, len(month_dates) - 1)
-            if idx >= 0:
-                rebalance_dates.append(month_dates[idx])
-    
-    return rebalance_dates
-
+    rebalance_freq = parse_rebalance_freq(rebalance_freq)
+    anchors = _rebalance_sessions(trading_calendar, rebalance_freq, nth_trading_day)
+    anchors = anchors[(anchors >= start_date) & (anchors <= end_date)]
+    if rebalance_freq == "weekly":
+        anchors = anchors[::holding_period]
+    return list(anchors.to_pydatetime())
 
 
 def filter_stocks_by_pool(

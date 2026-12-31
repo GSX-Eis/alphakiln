@@ -319,3 +319,30 @@ def test_nere3477_prefixed_trade_survives_factor_date_merge(tmp_path):
     assert parsed["2025-01-10"]["rebalance"] == {"target_count": 1, "top3": ["000002.XSHE"]}
     assert parsed["2025-01-10"]["weights"] == {}
     assert parsed["2025-01-13"]["weights"] == {"f1": 1.0}
+
+
+@pytest.mark.parametrize("bad", ["Parquet", "CSV", "unknown", "", None, 1])
+def test_strict_alignment_format_rejected_before_writes(tmp_path, bad):
+    with pytest.raises(ValueError, match="output_format"):
+        AlignmentDataWriter(str(tmp_path), "invalid", output_format=bad)
+    assert not (tmp_path / "invalid").exists()
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+def test_strict_alignment_format_roundtrip(tmp_path, fmt):
+    writer = AlignmentDataWriter(str(tmp_path), "valid", output_format=fmt, data_bindings={})
+    dates = ("2026-01-06", "2026-01-05")
+    raw = pd.DataFrame({"f": [4., 1.]}, index=["A", "B"])
+    writer.add_stage2_raw_factors(*dates, raw, {})
+    writer.add_stage3_preprocessed(*dates, raw / 10)
+    writer.add_stage4_composite(*dates, raw.f)
+    writer.add_rebalance_snapshot(*dates, list(raw.index), composite_scores=raw.f)
+    files = writer.save()
+    read = pd.read_parquet if fmt == "parquet" else pd.read_csv
+    for key, column, values in [
+        ("stage2_raw_factors", "f", [4., 1.]), ("stage3_preprocessed", "f", [.4, .1]),
+        ("stage4_composite", "composite_score", [4., 1.]), ("factor_values_snapshot", "composite_score", [4., 1.]),
+    ]:
+        path = Path(files[key])
+        assert path.suffix == "." + fmt
+        assert read(path).set_index("stock_code")[column].to_dict() == dict(zip(raw.index, values))

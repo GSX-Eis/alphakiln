@@ -954,3 +954,26 @@ def test_nere3582_b1_intraday_turnover_holiday_continuity_zero_and_i1_prefix():
     ratio_mut = _ratio_for(bars_mut)
     pd.testing.assert_series_equal(ratio_full.loc[:t1_ts], ratio_trunc.loc[:t1_ts], check_exact=False, rtol=1e-12, atol=1e-12)
     pd.testing.assert_series_equal(ratio_full.loc[:t1_ts], ratio_mut.loc[:t1_ts], check_exact=False, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("bad", ["Input_Factor", "unknown", "", None, 0])
+def test_strict_score_source(bad):
+    with pytest.raises(ValueError, match="score_source"):
+        _runner({"score_source": bad})
+
+
+@pytest.mark.parametrize("bad", ["Signal", "MVO", "unknown", "", None, False])
+def test_strict_weighting_scheme(bad):
+    with pytest.raises(ValueError, match="weighting.scheme"):
+        _runner({"weighting": {"scheme": bad}})
+
+
+@pytest.mark.parametrize("scheme,expected", [("signal", 2 / 3), ("raw_score", 0.8), ("equal", 0.5)])
+def test_strict_weighting_preserves_valid_weights(scheme, expected):
+    runner = _runner({"weighting": {"scheme": scheme}})
+    try:
+        scores = pd.Series({"A": 4., "B": 1.})
+        weights = runner._compute_overlay_weights(["A", "B"], scores, pd.DataFrame(), "2026-01-05")
+        assert weights == pytest.approx({"A": expected, "B": 1 - expected})
+    finally:
+        runner.close()

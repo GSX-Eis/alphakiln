@@ -969,3 +969,92 @@ def test_size_conditional_bundle_and_record_bind_rebalance_plan(tmp_path, monkey
     assert m_file.bundle_hash == hashlib.sha256(b1_bytes).hexdigest()
     assert m_file.backend_config_sha256 == expected_legacy_backend_cfg_sha
     assert d_file != d_leg
+
+
+@pytest.mark.parametrize("bad", ["Daily", "bar", "", 0, "unknown"])
+def test_strict_daily_rebalance_freq(tmp_path, bad):
+    from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates
+    from utils.config.schemas.synthesis import load_synthesis_config_dict
+
+    dates = pd.bdate_range("2026-01-05", periods=5)
+    cfg = tmp_path / "runtime.json"
+    cfg.write_text(json.dumps({"performance_evaluation": {"top_k_strategy": {"rebalance_freq": bad}}}))
+    synth = object.__new__(FactorSynthesizer)
+    synth.config = load_synthesis_config_dict(cfg)
+    synth.frequency = "1d"
+    synth.logger = logging.getLogger(__name__)
+    synth._compute_dynamic_pools_for_topk = lambda *_: {}
+    panel = pd.DataFrame({"f": 1.}, index=dates.rename("date"))
+    with pytest.raises(ValueError, match="rebalance_freq"):
+        compute_rebalance_dates(dates, dates[0], dates[-1], bad)
+    runner = VectorBTBacktestRunner(synth.config["performance_evaluation"])
+    try:
+        with pytest.raises(ValueError, match="rebalance_freq"):
+            runner.run_backtest(panel, panel)
+    finally:
+        runner.close()
+    with pytest.raises(ValueError, match="rebalance_freq"):
+        synth._label_rebalance_dates(panel)
+    with pytest.raises(ValueError, match="rebalance_freq"):
+        run_vectorbt_backtest(synth, panel, "f", panel.f)
+
+
+@pytest.mark.parametrize("freq,positions", [(None, [2]), ("weekly", [2]), ("daily", range(5))])
+def test_strict_daily_label_config(freq, positions):
+    dates = pd.bdate_range("2026-01-05", periods=5)
+    synth = object.__new__(FactorSynthesizer)
+    synth.config = {"performance_evaluation": {"top_k_strategy": {"rebalance_freq": freq}}}
+    synth._compute_dynamic_pools_for_topk = lambda *_: {}
+    assert synth._label_rebalance_dates(pd.DataFrame(index=dates.rename("date"))) == list(dates[positions])
+
+
+@pytest.mark.parametrize("option,value", [
+    ("rebalance_freq", "Daily"), ("score_source", "Input_Factor"),
+    ("weighting", {"scheme": "MVO"}), ("alignment_output_format", "CSV"),
+])
+def test_strict_runtime_options_before_fixed_labels_or_score_reuse(option, value):
+    synth = object.__new__(FactorSynthesizer)
+    synth.logger = logging.getLogger(__name__)
+    top = {"enabled": True, "allow_oos_score_reuse": True}
+    output = {}
+    synth.config = {"performance_evaluation": {"top_k_strategy": top}, "output_settings": output}
+    section = output if option == "alignment_output_format" else top
+    section[option] = value
+    panel = pd.DataFrame({"f": [1.]}, index=pd.DatetimeIndex(["2026-01-05"], name="date"))
+    with pytest.raises(ValueError, match=option.removeprefix("alignment_")):
+        synth.calculate_forward_returns(panel)
+    with pytest.raises(ValueError, match=option.removeprefix("alignment_")):
+        run_vectorbt_backtest(synth, panel, "f", panel.f)
+
+
+@pytest.mark.parametrize("top", [{}, {"rebalance_freq": None}])
+def test_daily_default_uses_weekly_even_with_pool_schedule(top):
+    dates = pd.bdate_range("2026-01-05", periods=5, name="date")
+    synth = object.__new__(FactorSynthesizer)
+    synth.frequency = "1d"
+    synth.config = {
+        "stock_pool": {"use_dynamic_pools": False, "rebalance_schedule": "daily"},
+        "performance_evaluation": {"top_k_strategy": top},
+    }
+    synth._compute_dynamic_pools_for_topk = lambda *_: {}
+    assert synth._label_rebalance_dates(pd.DataFrame(index=dates)) == [dates[2]]
+
+
+@pytest.mark.parametrize("freq", ["weekly", "monthly"])
+def test_daily_schedule_has_no_phantom_anchor_at_cutoff(freq):
+    dates = pd.bdate_range("2026-03-02", periods=5, name="date")
+    synth = object.__new__(FactorSynthesizer)
+    synth.frequency = "1d"
+    synth.config = {
+        "stock_pool": {"use_dynamic_pools": False, "rebalance_schedule": "daily"},
+        "performance_evaluation": {"top_k_strategy": {"rebalance_freq": freq}},
+    }
+    synth._compute_dynamic_pools_for_topk = lambda *_: {}
+    with duckdb.connect(":memory:") as conn:
+        seed_calendar(conn, "2026-03-01", "2026-03-31")
+        synth._get_slot = synth._get_label_slot = lambda: None
+        synth._get_price_conn = synth._get_label_price_conn = lambda: conn
+        full = synth._label_rebalance_dates(pd.DataFrame(index=dates))
+        prefix = synth._label_rebalance_dates(pd.DataFrame(index=dates[:2]))
+    assert full == [dates[2]]
+    assert prefix == [date for date in full if date <= dates[1]]

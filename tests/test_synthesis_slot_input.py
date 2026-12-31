@@ -3283,7 +3283,7 @@ def test_factor_synthesizer_excludes_futures_rolls_across_all_label_modes():
         days = pd.to_datetime(["2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"])
         base_cfg = {
             "stock_pool": {"rebalance_schedule": "daily"},
-            "performance_evaluation": {"top_k_strategy": {"holding_period": 1}},
+            "performance_evaluation": {"top_k_strategy": {"holding_period": 1, "rebalance_freq": "daily"}},
         }
 
         # Roll occurs on 2026-01-07 (CU2602 -> CU2603); 2026-01-07->08 and 08->09 stay on CU2603.

@@ -39,6 +39,7 @@ from utils.output_paths import open_diagnostic
 
 from ..portfolio_policy import SharedPortfolioPolicy
 from ..slot_provider import validate_max_weight
+from ..utils import parse_score_source, parse_weighting_scheme
 from .vectorized_scoring import (
     CS_PREPROCESS_METHODS as _CS_PREPROCESS_METHODS,
     get_cached_lgb_booster,
@@ -248,7 +249,7 @@ def compute_overlay_weights(
     """Compute normalized intra-portfolio weights for the selected names."""
     if not selected:
         return {}
-    scheme = runner.overlay["weighting"]["scheme"]
+    scheme = parse_weighting_scheme(runner.overlay["weighting"]["scheme"])
     raw: Dict[str, float] = {}
     if scheme == "mvo":
         mvo_weights_val = (
@@ -1176,7 +1177,7 @@ def get_synthesis_score(
     runner: Any, date_str: str, stock_list: List[str]
 ) -> Tuple[pd.Series, Optional[pd.DataFrame], Optional[pd.DataFrame]]:
     """Return cached or freshly computed composite factor scores for ``date_str``."""
-    if runner.score_source == "input_factor":
+    if parse_score_source(runner.score_source) == "input_factor":
         return runner._compute_synthesis_score(
             date_str, stock_list, return_raw_factors=True
         )
@@ -1224,7 +1225,7 @@ def compute_synthesis_score(
     return_raw_factors: bool = False,
 ) -> Tuple[pd.Series, Optional[pd.DataFrame], Optional[pd.DataFrame]]:
     """Compute composite factor score by loading raw factors and applying preprocessing."""
-    if runner.score_source == "input_factor":
+    if parse_score_source(runner.score_source) == "input_factor":
         source = getattr(runner, "_input_factor_df", None)
         if source is None:
             return pd.Series(dtype=float), None, None

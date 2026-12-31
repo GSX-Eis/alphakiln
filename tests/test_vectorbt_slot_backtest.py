@@ -3757,3 +3757,146 @@ def test_night_plugin_uses_first_bar_of_declared_session(tmp_path):
         assert result["portfolio"].orders.records_readable.Timestamp.unique().tolist() == expected
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("bad", ["Daily", "xyz", "", " ", " WEEKLY ", False, 6, ["daily"]])
+def test_strict_hourly_rebalance_freq(tmp_path, bad):
+    slot, close, opened = _make_24x7_hourly_slot(tmp_path, symbols=("A",), allow_short=False)
+    top = dict(top_k=1, holding_period=6, score_source="input_factor")
+    panel = close.rename_axis(index="date", columns="stock_code").stack().to_frame("f")
+    synth = _hourly_synth(slot, dict(top, rebalance_freq=bad))
+    with pytest.raises(ValueError, match="rebalance_freq"):
+        synth.calculate_forward_returns(panel)
+    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1h")
+    try:
+        with pytest.raises(ValueError, match="rebalance_freq"):
+            runner.run_backtest(close, close, open_df=opened, rebalance_freq=bad)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("freq,step", [("daily", 24), ("bar", 6)])
+def test_strict_hourly_anchor_parity(tmp_path, freq, step, _intraday_order_kernels):
+    slot, close, opened = _make_24x7_hourly_slot(tmp_path, symbols=("A",), allow_short=False)
+    top = dict(top_k=1, holding_period=6, score_source="input_factor", rebalance_freq=freq)
+    synth = _hourly_synth(slot, top)
+    panel = close.rename_axis(index="date", columns="stock_code").stack().to_frame("f")
+    assert len(panel) == 168
+    expected = close.index[::step]
+    assert synth._label_rebalance_dates(panel) == list(expected)
+    for cut in np.linspace(25, 167, 20, dtype=int):
+        changed = panel.copy()
+        changed.iloc[cut:] = -1e6
+        prefix = synth._label_rebalance_dates(panel.iloc[:cut])
+        assert prefix == [t for t in synth._label_rebalance_dates(changed) if t < close.index[cut]]
+    # One full holding interval and a signal are sufficient to trigger the first fill.
+    close, opened = close.iloc[:step + 2], opened.iloc[:step + 2]
+    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1h")
+    try:
+        result = runner.run_backtest(close, close, open_df=opened)
+        assert result["portfolio"].orders.records_readable.Timestamp.tolist() == [expected[1]]
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("override,first", [(None, 1), ("weekly", 2), ("dates", 3)])
+def test_strict_daily_runner_uses_config_unless_overridden(override, first, _intraday_order_kernels):
+    from calendar_test_support import seed_calendar
+
+    dates = pd.bdate_range("2026-01-05", periods=5)
+    prices = pd.DataFrame({"000001.XSHE": 10.}, index=dates)
+    top = dict(top_k=1, score_source="input_factor", enable_tday_filter=False, rebalance_freq="daily")
+    with duckdb.connect(":memory:", config={"threads": 1}) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2026-01-05", "2026-01-09")
+        runner = VectorBTBacktestRunner({"top_k_strategy": top}, price_db_conn=conn)
+        try:
+            kwargs = {}
+            if override == "dates":
+                kwargs["rebalance_dates"] = [dates[3]]
+            elif override is not None:
+                kwargs["rebalance_freq"] = override
+            result = runner.run_backtest(prices, prices, open_df=prices, **kwargs)
+            assert result["portfolio"].orders.records_readable.Timestamp.tolist() == [dates[first]]
+        finally:
+            runner.close()
+
+
+@pytest.mark.parametrize("options,left,right,short_week,expected", [
+    ({}, 0, 5, False, [2]),
+    ({"rebalance_freq": None}, 0, 5, False, [2]),
+    ({"rebalance_freq": "weekly"}, 0, 2, False, []),
+    ({"rebalance_freq": "monthly"}, 0, 2, False, []),
+    ({"rebalance_freq": "weekly"}, 1, 5, False, [2]),
+    ({"rebalance_freq": "monthly"}, 1, 5, False, [2]),
+    ({"rebalance_freq": "weekly"}, 0, 2, True, [1]),
+])
+def test_daily_calendar_label_order_parity(options, left, right, short_week, expected, _intraday_order_kernels):
+    from calendar_test_support import seed_calendar
+    from factor_synthesis.orchestration.synthesizer import FactorSynthesizer
+
+    dates = pd.bdate_range("2026-03-02", periods=5, name="date")
+    prices = pd.DataFrame({"000001.XSHE": 10.}, index=dates[left:right])
+    top = dict(options, top_k=1, score_source="input_factor", enable_tday_filter=False)
+    synth = object.__new__(FactorSynthesizer)
+    synth.frequency = "1d"
+    synth.config = {
+        "stock_pool": {"use_dynamic_pools": False, "rebalance_schedule": "daily"},
+        "performance_evaluation": {"top_k_strategy": top},
+    }
+    synth._compute_dynamic_pools_for_topk = lambda *_: {}
+    with duckdb.connect(":memory:", config={"threads": 1}) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2026-03-01", "2026-03-31")
+        if short_week:
+            conn.execute("UPDATE trading_calendar SET is_open=false WHERE date BETWEEN '2026-03-04' AND '2026-03-06'")
+        synth._get_label_slot = lambda: None
+        synth._get_label_price_conn = lambda: conn
+        anchors = synth._label_rebalance_dates(prices)
+        assert anchors == dates[expected].tolist()
+        runner = VectorBTBacktestRunner(synth.config["performance_evaluation"], price_db_conn=conn)
+        try:
+            result = runner.run_backtest(prices, prices, open_df=prices)
+            assert "error" not in result, result
+            assert result["portfolio"].orders.records_readable.Timestamp.tolist() == anchors
+        finally:
+            runner.close()
+
+
+def test_daily_utc_grid_keeps_declared_week_anchor_after_clipping(tmp_path, _intraday_order_kernels):
+    slot, _, _ = _make_24x7_hourly_slot(tmp_path, allow_short=False, symbols=("A",))
+    grid = slot.calendar.bar_grid("1d")
+    bars = pd.DatetimeIndex(grid.timestamp_utc, name="date")
+    top = dict(top_k=1, score_source="input_factor", rebalance_freq="weekly")
+    synth = _hourly_synth(slot, top)
+    synth.frequency = "1d"
+    synth._compute_dynamic_pools_for_topk = lambda *_: {}
+    prices = pd.DataFrame({"A": 100.}, index=bars[3:])
+    anchors = synth._label_rebalance_dates(prices)
+    assert anchors == [bars[4]]  # Tuesday start, Wednesday remains the third session.
+    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1d")
+    try:
+        result = runner.run_backtest(prices, prices, open_df=prices)
+        assert result["portfolio"].orders.records_readable.Timestamp.tolist() == anchors
+    finally:
+        runner.close()
+
+
+def test_daily_calendar_selection_preserves_completed_weekly_bars(tmp_path, _intraday_order_kernels):
+    slot, _, _ = _make_24x7_hourly_slot(
+        tmp_path, start="2026-01-05", end="2026-02-01", allow_short=False, symbols=("A",),
+    )
+    bars = pd.DatetimeIndex(slot.calendar.bar_grid("1w").timestamp_utc, name="date")
+    assert len(bars) == 4
+    prices = pd.DataFrame({"A": 100.}, index=bars)
+    top = dict(top_k=1, score_source="input_factor", rebalance_freq="weekly")
+    synth = _hourly_synth(slot, top)
+    synth.frequency = "1w"
+    synth._compute_dynamic_pools_for_topk = lambda *_: {}
+    assert synth._label_rebalance_dates(prices) == list(bars)
+    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1w")
+    try:
+        result = runner.run_backtest(prices, prices, open_df=prices)
+        assert result["portfolio"].orders.records_readable.Timestamp.tolist() == [bars[1]]
+    finally:
+        runner.close()
