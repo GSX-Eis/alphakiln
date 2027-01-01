@@ -17,6 +17,7 @@ from backtest_and_analysis.evaluation.batch_causal_gate import (
     BatchCausalGateResult,
     BatchSharedCausalGateContext,
     _bool_mask_digest,
+    _panel_input_key,
     _rebind_identical_ro_columns,
     _scale_map_digest,
     _str_set_digest,
@@ -1312,6 +1313,21 @@ def _run_dynamic_pool_isolation_probe(
     checks.append("dynamic_pool_out_of_pool_isolation")
     sess_series = grid["session_id"].astype(str)
 
+    def masked_input(source: pd.DataFrame, keep: np.ndarray) -> pd.DataFrame:
+        # Daily float panels need only replace feature columns. Retain the
+        # bridge's dtype-specific NA handling for mixed schemas and Bar.
+        if panel_mask is not None and "is_complete" not in source:
+            from utils.contracts.factor_bridge import _POOL_MASK_META_COLS
+            cols = [c for c in source if c not in _POOL_MASK_META_COLS]
+            if all(source[c].dtype == np.float64 for c in cols):
+                masked = source.copy(deep=False)
+                for c in cols:
+                    masked[c] = np.where(keep, source[c], np.nan)
+                if "observed" in source:
+                    masked["observed"] = source["observed"].where(keep, False)
+                return masked
+        return bar_bridge.mask_bar_grid_out_of_pool(source, keep)
+
     def _check_lagged_isolation_subset(
         iso_sess: str,
         sess_hit: np.ndarray,
@@ -1328,7 +1344,7 @@ def _run_dynamic_pool_isolation_probe(
         inst_masked = grid["instrument_id"].isin(mask_ids).to_numpy()
         local_iso_df = precomputed_iso_df
         if local_iso_df is None:
-            sub_grid = bar_bridge.mask_bar_grid_out_of_pool(grid, ~(sess_hit & inst_masked))
+            sub_grid = masked_input(grid, ~(sess_hit & inst_masked))
             local_iso_df = eval_masked_fn(sub_grid)
             del sub_grid
         future_full = future_keys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
@@ -1366,7 +1382,7 @@ def _run_dynamic_pool_isolation_probe(
                     )
                     cf_full_df = eval_masked_fn(aug_grid.copy())
                     cf_iso_df = eval_masked_fn(
-                        bar_bridge.mask_bar_grid_out_of_pool(aug_grid, ~aug_mask)
+                        masked_input(aug_grid, ~aug_mask)
                     )
                     _record_compare(
                         state,
@@ -1394,7 +1410,7 @@ def _run_dynamic_pool_isolation_probe(
         if state["reason"] is not None:
             break
         sess_hit = sess_series.eq(iso_sess).to_numpy()
-        masked_grid = bar_bridge.mask_bar_grid_out_of_pool(grid, ~(sess_hit & ~pool_mask))
+        masked_grid = masked_input(grid, ~(sess_hit & ~pool_mask))
         if idx == 0:
             masked_grid = _append_ghost_out_of_pool_instrument(masked_grid)
         iso_df = eval_masked_fn(masked_grid)
@@ -1823,9 +1839,17 @@ def _perturb_future_factor(
     mode: str = "parity_pos",
     uniform_scale: float | None = None,
     scale_map: Mapping[Any, float] | None = None,
+    prepared: tuple[np.ndarray, np.ndarray, np.ndarray, list[Any]] | None = None,
 ) -> bool:
     if factor_col not in frame.columns or not future_mask.any():
         return False
+    if prepared is not None and scale_map is not None:
+        base, positions, codes, labels = prepared
+        scales = np.asarray([scale_map.get(label, 2.) for label in labels] + [2.])
+        values = base.copy()
+        values[positions] *= scales[codes]
+        frame[factor_col] = values
+        return True
     numeric = pd.to_numeric(frame[factor_col], errors="coerce")
     valid = future_mask & numeric.notna() & np.isfinite(numeric) & numeric.gt(0)
     if not valid.any():
@@ -1928,20 +1952,27 @@ def _run_future_factor_probe(
     inactive_syms = [sym for sym in all_syms if str(sym) not in active_keys]
     k = len(inactive_syms)
 
+    # Reuse only the input row mapping. Every round still evaluates its own scale map.
+    prepared = None
+    if keys == ["date", "instrument_id"] and sym_col and n_valid > 1 and numeric.dtype == np.float64:
+        positions = np.flatnonzero(valid.to_numpy(dtype=bool))
+        codes, labels = pd.factorize(raw[sym_col].iloc[positions], sort=False)
+        prepared = numeric.to_numpy(), positions, codes, labels.tolist()
+
     def _run_round(
         *,
         mode: str = "parity_pos",
         uniform_scale: float | None = None,
         scale_map: Mapping[Any, float] | None = None,
     ) -> bool:
-        mutated = raw.copy()
+        mutated = raw.copy(deep=keys != ["date", "instrument_id"])
         _perturb_future_factor(
             mutated,
             future_mask,
             pit_factor_col,
             mode=mode,
             uniform_scale=uniform_scale,
-            scale_map=scale_map,
+            scale_map=scale_map, prepared=prepared,
         )
         _record_compare(
             state,
@@ -2045,7 +2076,7 @@ def _draw_global_factor_scale_spec(
 def _apply_global_factor_scale_spec(raw: pd.DataFrame, pit_factor_col: str, sym_col: str | None, scale_spec: dict[Any, float] | float) -> pd.DataFrame:
     numeric = pd.to_numeric(raw[pit_factor_col], errors="coerce")
     valid = numeric.notna() & np.isfinite(numeric) & numeric.gt(0)
-    mutated = raw.copy()
+    mutated = raw.copy(deep="date" not in raw)
     _perturb_future_factor(mutated, valid, pit_factor_col, **({"uniform_scale": float(scale_spec)} if sym_col is None else {"scale_map": scale_spec}))
     return mutated
 
@@ -2248,7 +2279,7 @@ def _apply_i7_price_volume_scale(
     if not price_cols and not has_vol:
         return df, False
     sym_col = next((col for col in ("instrument_id", "code", "stock_code") if col in df.columns), None)
-    scaled = df.copy()
+    scaled = df.copy(deep="date" not in df)
     default_scale = float(np.ldexp(1.0, _I7_DYADIC_EXPONENTS[0]))
     if sym_col is None or not scale_map:
         scales = pd.Series(default_scale, index=scaled.index, dtype=float)
@@ -2978,17 +3009,19 @@ def _run_panel_bfill_nan_probe(
     if not target_mask.any():
         return True, False, None, 0, [], None
 
-    probe_full = raw_data.copy()
+    probe_full = raw_data.copy(deep=False)
     for col in num_cols:
         probe_full[col] = probe_full[col].astype(float)
         probe_full.loc[target_mask, col] = np.nan
-    probe_trunc = probe_full.loc[dates.le(probe_tau)].copy()
 
     try:
-        _set_panel_raw_data(factor, probe_full)
-        full_in = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, probe_full, None) if apply_pit else probe_full
-        _set_panel_raw_data(factor, full_in)
-        full_panel = factor._normalize_factor_dataframe(factor.calculate_factor(full_in), full_in)
+        if apply_pit:
+            probe_full = probe_full.copy()
+            _set_panel_raw_data(factor, probe_full)
+            full_in = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, probe_full, None)
+        else:
+            full_in = probe_full
+        full_panel = _eval_panel_wide_raw(factor, full_in)
         if apply_pit:
             # Slice the single-anchor frame so legitimate non-I7 factors stay on one scale while bfill() still leaks.
             full_ts = pd.to_datetime(full_in[date_col])
@@ -3005,8 +3038,8 @@ def _run_panel_bfill_nan_probe(
             )
             _set_panel_raw_data(factor, trunc_in)
         else:
-            _set_panel_raw_data(factor, probe_trunc)
-            trunc_in = probe_trunc
+            trunc_in = probe_full.loc[dates.le(probe_tau)].copy()
+            _set_panel_raw_data(factor, trunc_in)
         trunc_panel = factor._normalize_factor_dataframe(factor.calculate_factor(trunc_in), trunc_in)
     except (ValueError, TypeError, KeyError, ZeroDivisionError) as exc:
         return True, False, None, 0, [], f"bfill_nan_probe_skipped:{type(exc).__name__}"
@@ -4238,7 +4271,7 @@ def _eval_prepared_chunk_panel(
         return pd.DataFrame()
     sym_col, stocks = _prepared_chunk_universe(factor, win_raw)
     if not stocks or sym_col is None:
-        chunk_stock_lists, grouped = [None], {0: win_raw}
+        chunk_stock_lists, grouped = [None], {0: win_raw.copy()}
     else:
         eff_step = len(stocks) if step <= 0 else step
         chunk_stock_lists = [stocks[offset : offset + eff_step] for offset in range(0, len(stocks), eff_step)]
@@ -5926,6 +5959,32 @@ def _find_panel_dynamic_pool_boundary_cutoffs(factor: Any, cutoffs: list[pd.Time
     return [cutoffs[i] for i in range(first, len(members) - 1) if members[i] != members[i + 1]]
 
 
+def _panel_meta(ctx: dict[str, Any], kind: str, builder: Any, *extra: Any) -> Any:
+    key = ctx.get("panel_key")
+    batch = get_active_batch_causal_gate_context()
+    if key is None or batch is None:
+        return builder()
+    value = batch.get_or_build_meta(("panel", kind, key, *extra), builder)
+    if isinstance(value, np.ndarray):
+        value.setflags(write=False)
+    return value
+
+
+def _panel_adjust(factor: Any, frame: pd.DataFrame, anchor: pd.Timestamp | None, *,
+                  baseline: bool = False, input_key: Any = None) -> pd.DataFrame:
+    def build() -> pd.DataFrame:
+        return pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, frame.copy() if baseline else frame, anchor)
+
+    batch = get_active_batch_causal_gate_context()
+    if batch is None:
+        return build()
+    key = input_key if baseline else _panel_input_key(factor, frame)
+    if key is None:
+        return build()
+    return batch.panel_adjustment((key, _ts_key(anchor)), build, baseline=baseline,
+                                  input_bytes=len(frame) * len(frame.columns) * 8)
+
+
 def _eval_panel_prefix(factor: Any, frame: pd.DataFrame, tau: pd.Timestamp, *, adjust: bool = False) -> pd.DataFrame:
     with _scoped_dynamic_pool_prefix(factor, tau.tz_localize(None)) as allowed:
         if allowed is not None:
@@ -5933,7 +5992,7 @@ def _eval_panel_prefix(factor: Any, frame: pd.DataFrame, tau: pd.Timestamp, *, a
             if frame.empty:
                 return pd.DataFrame()
         if adjust:
-            frame = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, frame, tau)
+            frame = _panel_adjust(factor, frame, tau)
         return _eval_panel_wide_raw(factor, frame)
 
 
@@ -6048,7 +6107,7 @@ def _check_panel_reentry(
     candidates = lag | mean
     if not candidates.any():
         return
-    probe = frame.copy()
+    probe = frame.copy(deep=False)
     pos = exit_pos[candidates]
     prices[pos] += 0.37 * np.maximum(np.abs(prices[pos]), 1.0)
     probe["close"] = prices
@@ -6080,14 +6139,14 @@ def _run_panel_pool_probes(
     times = ctx["adj_dates"] if ctx["adj_full"] is not None else ctx["row_sessions"]
     sessions = pd.Series(times.to_numpy(), index=native_dates)
     sessions = sessions[~sessions.index.duplicated()].sort_index()
-    grid = frame.rename(columns={code: "instrument_id"})
+    grid = frame.rename(columns={code: "instrument_id"}, copy=False)
     grid["session_id"] = times.dt.strftime("%Y-%m-%d")
     grid["timestamp_utc"] = times
     panel = _panel_output_sessions(panel, sessions)
     full = _wide_panel_to_long(panel, key_name="timestamp_utc")
 
     def evaluate(sub: pd.DataFrame) -> pd.DataFrame:
-        native = sub.rename(columns={"instrument_id": code})
+        native = sub.rename(columns={"instrument_id": code}, copy=False)
         out = _eval_panel_wide_raw(factor, native[frame.columns])
         return _wide_panel_to_long(_panel_output_sessions(out, sessions), key_name="timestamp_utc")
 
@@ -6095,7 +6154,9 @@ def _run_panel_pool_probes(
     _run_dynamic_pool_isolation_probe(
         factor, grid, times, boundaries, full,
         eval_masked_fn=evaluate, state=state, checks=checks, rtol=rtol, atol=atol,
-        panel_mask=_panel_pool_mask(factor, pd.DataFrame({"date": times, code: frame[code]})),
+        panel_mask=_panel_meta(ctx, "mask", lambda: _panel_pool_mask(
+            factor, pd.DataFrame({"date": times, code: frame[code]}),
+        )),
     )
     if state["reason"] is None:
         _check_panel_reentry(factor, frame, panel, sessions, state=state, checks=checks, rtol=rtol, atol=atol)
@@ -6110,8 +6171,10 @@ def _run_panel_pool_probes(
 
 
 def _eval_panel_wide_raw(factor: Any, win_in: pd.DataFrame) -> pd.DataFrame:
-    _set_panel_raw_data(factor, win_in)
-    return factor._normalize_factor_dataframe(factor.calculate_factor(win_in.copy()), win_in)
+    # Both factor-visible frames must be independent of shallow probe columns.
+    context = win_in.copy()
+    _set_panel_raw_data(factor, context)
+    return factor._normalize_factor_dataframe(factor.calculate_factor(win_in.copy()), context)
 
 
 def _clip_adj_sub(
@@ -6168,9 +6231,17 @@ def _prepare_panel_verification_context(
         sess_rows, all_sess_cutoffs, obs_sess_cutoffs = row_sessions, all_cutoffs, cutoffs
     multi_session_pending = pending_inferred_daily and len(obs_sess_cutoffs) >= _MIN_OBSERVED_CUTOFFS
     interior = cutoffs[:-1]
-    period_cutoffs = _find_period_boundary_cutoffs(interior, cutoffs)
     direct_pool = not declarative_rebalance and _is_dynamic_pool_active(factor)
-    pool_cutoffs = _find_panel_dynamic_pool_boundary_cutoffs(factor, cutoffs) if direct_pool else []
+    shared = {}
+    if not has_intraday_raw and get_active_batch_causal_gate_context() is not None:
+        key = _panel_input_key(factor, raw)
+        if key is not None:
+            shared["panel_key"] = (key, _timestamp_seq_digest(row_sessions), _timestamp_seq_digest(cutoffs),
+                                   direct_pool, pit_enabled, pit_factor_col)
+    period_cutoffs, pool_cutoffs = _panel_meta(shared, "boundaries", lambda: (
+        _find_period_boundary_cutoffs(interior, cutoffs),
+        _find_panel_dynamic_pool_boundary_cutoffs(factor, cutoffs) if direct_pool else [],
+    ))
     trunc_cutoffs = _initial_truncations(
         interior, n_truncations, rng, priority=_build_truncation_priority(interior, primary=pool_cutoffs, period=period_cutoffs),
     )
@@ -6183,7 +6254,7 @@ def _prepare_panel_verification_context(
         else (all_cutoffs[-1] if all_cutoffs else None)
     )
     adj_full = (
-        pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, raw.copy(), full_anchor)
+        _panel_adjust(factor, raw, full_anchor, baseline=True, input_key=shared.get("panel_key"))
         if pit_enabled
         else None
     )
@@ -6199,6 +6270,7 @@ def _prepare_panel_verification_context(
         else None
     )
     return {
+        **shared,
         "raw_dates": raw_dates,
         "pool_cutoffs": pool_cutoffs,
         "direct_pool": direct_pool,
@@ -6284,7 +6356,7 @@ def _run_panel_truncation_checks(
         if pre_tau is not None
         else None
     )
-    full_panel = _eval_panel_wide_raw(factor, adj_full if adj_full is not None else raw.copy())
+    full_panel = _eval_panel_wide_raw(factor, adj_full if adj_full is not None else raw)
 
     inferred_daily_realigned = False
     if not full_panel.empty:
@@ -6337,8 +6409,10 @@ def _run_panel_truncation_checks(
                 preserve_priority=ctx["pool_cutoffs"],
                 pinned_cutoffs=() if multi_session_pending else _pin_comparable_prefix(pre_tau, active_interior),
             )
-            events = _sparse_events(raw, ctx["row_sessions"], ctx["interior"], _gate_pit_factor_column(factor),
-                                    ctx["pool_cutoffs"], ctx["period_cutoffs"], active_interior)
+            events = _panel_meta(ctx, "events", lambda: _sparse_events(
+                raw, ctx["row_sessions"], ctx["interior"], _gate_pit_factor_column(factor),
+                ctx["pool_cutoffs"], ctx["period_cutoffs"], active_interior,
+            ), _ts_key(active_interior[0]) if active_interior else None)
             ctx["trunc_cutoffs"] = _cover_events(
                 state, ctx["trunc_cutoffs"], events, output_active or active_interior,
                 pinned=None if multi_session_pending else pre_tau,
@@ -6566,6 +6640,9 @@ def _run_panel_future_probe(
 
     def _future_panel(mut: pd.DataFrame, pt: pd.Timestamp) -> pd.DataFrame:
         out = _eval_panel_prefix(factor, mut, pt) if ctx["direct_pool"] else _eval_panel_wide_raw(factor, mut)
+        if not out.empty:
+            dates = pd.to_datetime(out.index)
+            out = out.loc[dates <= _ts_like_index(pt, dates)]
         return _wide_panel_to_long(out, key_name="date")
 
     for idx_pt, probe_tau in enumerate(probe_taus):
@@ -6575,9 +6652,7 @@ def _run_panel_future_probe(
         _run_future_factor_probe(
             probe_src_p, probe_sess_p.gt(_ts_like_series(probe_tau, probe_sess_p)), pit_factor_col, probe_tau,
             keys=["date", "instrument_id"],
-            eval_probe_fn=lambda mut, pt=probe_tau: (m := _future_panel(mut, pt)).loc[
-                m["date"].le(_ts_like_series(pt, m["date"]))
-            ],
+            eval_probe_fn=lambda mut, pt=probe_tau: _future_panel(mut, pt),
             base_slice_fn=lambda pt=probe_tau: _future_base_slice(pt),
             state=state, checks=(checks if idx_pt == 0 else []), rtol=rtol, atol=atol,
         )
@@ -6643,7 +6718,9 @@ def _eval_pit_panel_point(
 ) -> pd.DataFrame:
     mask = sess_series.le(_ts_like_series(d, sess_series)).to_numpy(dtype=bool)
     pos = np.flatnonzero(mask)
-    sub = _slice_last_sessions_raw(src_df.iloc[pos].copy(), sess_series.iloc[pos], pit_win)
+    sub = src_df.iloc[pos]
+    if pit_win is not None:
+        sub = _slice_last_sessions_raw(sub, sess_series.iloc[pos], pit_win)
     out = _eval_panel_prefix(factor, sub, d, adjust=True)
     if src_df is raw:
         direct_pit_cache[d] = out
@@ -6675,7 +6752,9 @@ def _run_panel_scale_probes(
     pit_win = ctx["pit_win"]
     initial_last_raw_data = ctx["initial_last_raw_data"]
 
-    split_cutoffs = _find_split_interior_dates(raw, row_sessions, interior, pit_factor_col) if pit_enabled else []
+    split_cutoffs = _panel_meta(ctx, "splits", lambda: _find_split_interior_dates(
+        raw, row_sessions, interior, pit_factor_col,
+    )) if pit_enabled else []
     if split_cutoffs and not full_panel.empty:
         active_set = set(pd.to_datetime(full_panel.index[np.isfinite(_panel_to_float_array(full_panel)).any(axis=1)]).tolist())
         active_splits = [d for d in split_cutoffs if _ts_like_index(d, full_panel.index) in active_set]
@@ -6691,7 +6770,7 @@ def _run_panel_scale_probes(
     mutated_raw = _run_global_factor_scale_probe(
         raw, pit_factor_col, full_panel, keys=None, cutoff=full_anchor,
         eval_probe_fn=lambda mut: _eval_panel_wide_raw(
-            factor, pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, mut, full_anchor),
+            factor, pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, mut.copy(), full_anchor),
         ),
         rng=rng, state=state, checks=checks, rtol=rtol, atol=atol,
     )
@@ -6844,13 +6923,13 @@ def _run_panel_bfill_nan_probe_step(
         num_cols = _nan_probe_columns(unfiltered_raw, pit_factor_col)
         target_mask = unfiltered_dates.eq(_ts_like_series(chunk_tau, unfiltered_dates))
         if num_cols and target_mask.any():
-            probe_full = unfiltered_raw.copy()
+            probe_full = unfiltered_raw.copy(deep=False)
             for col in num_cols:
                 probe_full[col] = probe_full[col].astype(float)
                 probe_full.loc[target_mask, col] = np.nan
             full_anchor = ctx["full_anchor"] if ctx["full_anchor"] is not None else cutoffs[-1]
             if pit_enabled:
-                probe_full_in = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, probe_full, full_anchor)
+                probe_full_in = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, probe_full.copy(), full_anchor)
                 p_full_dates = pd.to_datetime(probe_full_in["date"])
                 p_sess = (
                     p_full_dates.map(dict(zip(pd.to_datetime(unfiltered_raw["date"]), unfiltered_dates)))

@@ -3575,3 +3575,59 @@ def test_midnight_bar_period_keeps_natural_month_end_pit_anchor(freq, last):
                                        trunc, n_pit_samples=5, active=active)
     assert len(points) == 5
     assert pd.Timestamp(f"2025-12-31 {last}", tz="UTC") in points
+
+
+@pytest.mark.parametrize("position", range(5))
+def test_panel_batch_each_interior_scale_point(position):
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    def make():
+        factor, days = _window_panel("clean")
+        factor.start_date = str(days[-80].date())
+        return factor
+
+    reference = verify_factor_causality(make(), use_cache=False)
+    assert reference.ok and len(set(reference.pit_sample_cutoffs)) == 5
+    anchor = pd.Timestamp(reference.pit_sample_cutoffs[position])
+    attack = make()
+    raw = attack._get_raw_data_for_factor()
+    nominal = raw.loc[raw.date == anchor, "factor"].item()
+    calc = attack.calculate_factor
+
+    def conditional(data):
+        out = calc(data)
+        if data.attrs.get("pit_as_of") == anchor and data.date.max() == anchor:
+            out.iloc[-1] += data.factor.iloc[-1] - nominal
+        return out
+
+    attack.calculate_factor = conditional
+    result = batch_verify_factor_causality([make(), attack], use_cache=False)
+    assert result.results[0].ok
+    assert result.results[1].failure_reason == "lookahead_global_factor_scale_mismatch"
+
+
+@pytest.mark.parametrize("warmup_day", [True, False])
+def test_panel_batch_bfill_both_windows(warmup_day):
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    days = pd.bdate_range("2024-01-02", periods=20)
+    raw = pd.DataFrame(dict(date=days, code="A", close=np.arange(20.) + 10))
+    start = days[12]
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = 12
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close")
+            return x.mask(
+                np.broadcast_to(((x.index < start) == warmup_day)[:, None], x.shape), x.bfill(),
+            )
+
+    factors = [Daily(None, str(i), str(start.date()), str(days[-1].date()), stock_pool=["A"],
+                     data_bindings={}, pit_enabled=False) for i in range(2)]
+    batch = batch_verify_factor_causality(factors, use_cache=False)
+    assert [r.failure_reason for r in batch.results] == ["lookahead_bfill_nan_probe_mismatch"] * 2

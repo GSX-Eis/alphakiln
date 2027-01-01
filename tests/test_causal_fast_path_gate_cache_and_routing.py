@@ -3704,3 +3704,24 @@ def test_window_invalid_years(years):
         verify_factor_causality(object(), causal_gate_window_years=years)
     with pytest.raises(ValueError, match="causal_gate_window_years"):
         batch_verify_factor_causality([], causal_gate_window_years=years)
+
+
+def test_daily_panel_snapshot_budget_and_private_checkout():
+    from backtest_and_analysis.evaluation.batch_causal_gate import BatchSharedCausalGateContext
+
+    raw = pd.DataFrame({"close": np.arange(500.), "factor": 1.})
+    with BatchSharedCausalGateContext(max_entries=1, max_probe_cache_bytes=20000) as ctx:
+        def checkout(key, frame):
+            return ctx.panel_adjustment(key, frame.copy, baseline=True, input_bytes=frame.size * 8)
+
+        first = checkout("a", raw)
+        assert 0 < ctx.probe_bytes <= ctx.max_probe_cache_bytes
+        first["close"] *= 0
+        pd.testing.assert_frame_equal(checkout("a", raw), raw)
+        assert ctx.baseline_hits == 1
+        changed = raw + 3
+        pd.testing.assert_frame_equal(checkout("b", changed), changed)
+        assert ctx.probe_entries == 1 and ctx.probe_evictions == 1
+        pd.testing.assert_frame_equal(checkout("a", raw), raw)
+        assert ctx.baseline_hits == 1 and ctx.probe_bytes <= ctx.max_probe_cache_bytes
+    assert ctx.probe_bytes == 0
