@@ -1690,3 +1690,107 @@ def test_py36_local_type_alias_and_direct_parameter(binding):
     assert ns["direct"]([0, 0, 0, 42]) == 42
     assert ns["unshadowed"]() == List[Union[int, str]]
     assert sum(isinstance(n, ast.BitOr) for n in ast.walk(ast.parse(code))) == 1
+
+
+def test_cli_preserves_literal_alias_after_dead_branch(tmp_path, monkeypatch):
+    """NERE-3977 CB4 (I5): dead compile-time branches do not pollute Literal/Annotated aliases in py36 lowering."""
+    from runpy import run_path
+    from typing import Optional, Union, get_args
+    from targets.jq_cloud.build_strategy import main
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+
+    src, out = tmp_path / "factor.py", tmp_path / "strategy.py"
+    src.write_text(
+        "from typing import Literal, Optional\n"
+        "from utils.factor_base import FactorBase\n"
+        "class Alpha(FactorBase):\n"
+        "    required_fields = ['close']\n"
+        "    REQUIRED_HISTORY_WINDOW = 2\n"
+        "    Hint = Literal\n"
+        "    if False:\n"
+        "        Hint = Optional\n"
+        "    def probe(self) -> Hint[1 | 2]:\n"
+        "        return 3\n"
+        "    def calculate_factor(self, frame):\n"
+        "        return frame.pivot(index='date', columns='code', values='close') * int(type(self).probe.__annotations__['return'].__args__[0])\n",
+        encoding="utf-8",
+    )
+    assert main([
+        "--public", "--factor-files", str(src), "--freq", "daily", "--out", str(out),
+    ]) == 0
+    for name in ("factor_base", "utils.factor_base", "jq_adapter", "utils.jq_adapter"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    alpha = run_path(str(out))["Alpha"]
+    assert get_args(alpha.probe.__annotations__["return"]) == (3,)
+    frame = pd.DataFrame({"date": ["2023-03-01"], "code": ["000001.XSHE"], "close": [2.0]})
+    result = alpha.calculate_factor(object.__new__(alpha), frame)
+    assert float(result.iloc[0, 0]) == 6.0
+
+    # Also verify `if True:` keeps Literal and `if False: ... else:` uses the reachable branch.
+    fixed_true, issues_true = apply_py36_fixes(
+        "from typing import Literal, Optional\n"
+        "if True:\n    Hint = Literal\nelse:\n    Hint = Optional\n"
+        "def f() -> Hint[1 | 2]: return 3\n"
+    )
+    assert not issues_true
+    ns_t = {}
+    exec(compile(fixed_true, "<t>", "exec", dont_inherit=True), ns_t)
+    assert get_args(ns_t["f"].__annotations__["return"]) == (3,)
+
+    fixed_else, issues_else = apply_py36_fixes(
+        "from typing import Literal, Optional\n"
+        "if False:\n    Hint = Literal\nelse:\n    Hint = Optional\n"
+        "def f() -> Hint[int | str]: return None\n"
+    )
+    assert not issues_else
+    ns_e = {}
+    exec(compile(fixed_else, "<e>", "exec", dont_inherit=True), ns_e)
+    assert ns_e["f"].__annotations__["return"] == Optional[Union[int, str]]
+
+
+def test_py36_ambiguous_conditional_alias_diagnostics_parity(tmp_path, capsys):
+    """NERE-3977 CB4 (I5): dynamic conditional alias ambiguity fails closed with source line in py36_compat, CLI, and virtual_cloud_check."""
+    from targets.jq_cloud.build_strategy import main
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+    from targets.jq_cloud._build.virtual_cloud_check import _parse_py36
+
+    ambiguous_src = (
+        "from typing import Literal, Optional\n"
+        "from utils.factor_base import FactorBase\n"
+        "flag = False\n"
+        "class Alpha(FactorBase):\n"
+        "    required_fields = ['close']\n"
+        "    REQUIRED_HISTORY_WINDOW = 2\n"
+        "    Hint = Literal\n"
+        "    if flag:\n"
+        "        Hint = Optional\n"
+        "    def probe(self) -> Hint[1 | 2]:\n"
+        "        return 3\n"
+        "    def calculate_factor(self, frame):\n"
+        "        return frame.pivot(index='date', columns='code', values='close')\n"
+    )
+    fixed, issues = apply_py36_fixes(ambiguous_src)
+    assert any("line 10:" in item and "Hint" in item for item in issues), issues
+    assert "Union[1, 2]" not in fixed
+
+    vc_result = _parse_py36(ambiguous_src, "ambiguous.py", compiled=True)
+    assert not vc_result["passed"]
+    assert "line 10" in vc_result["reason"] and "Hint" in vc_result["reason"]
+
+    src_file, out_file = tmp_path / "ambig.py", tmp_path / "ambig_out.py"
+    src_file.write_text(ambiguous_src, encoding="utf-8")
+    rc = main(["--public", "--factor-files", str(src_file), "--freq", "daily", "--out", str(out_file)])
+    assert rc == 1
+    assert not out_file.exists()
+    err = capsys.readouterr().err
+    assert "py36_compat_unsupported" in err and "line 10" in err and "Hint" in err
+
+    # Consistent try/except typing fallback (same special-form kind) must not false-positive.
+    ok_src = (
+        "try:\n    from typing import Literal\nexcept ImportError:\n    from typing_extensions import Literal\n"
+        "def f() -> Literal[1 | 2]: return 3\n"
+    )
+    ok_fixed, ok_issues = apply_py36_fixes(ok_src)
+    assert not ok_issues
+    assert "Union[1, 2]" not in ok_fixed
+    assert _parse_py36(ok_fixed, "ok.py", compiled=True)["passed"]

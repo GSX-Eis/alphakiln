@@ -1565,6 +1565,21 @@ def test_factor_contract_alias_rewrite_is_scope_aware_and_bundle_i5_parity(tmp_p
             'from math import floor as op\ndef wipe():\n    global op\n    op = None\nwipe()\nfrom math import floor as op\nresult = op(5.9)\n',
             5,
         ),
+        (
+            'class_global_rebind_reimport',
+            'from math import floor as op\nclass Config:\n    global op\n    op = round\nfrom math import floor as op\nresult = op(1.8)\n',
+            1,
+        ),
+        (
+            'class_global_import_reimport',
+            'from math import floor as op\nclass Config:\n    global op\n    from math import ceil as op\nfrom math import floor as op\nresult = op(1.8)\n',
+            1,
+        ),
+        (
+            'class_globals_dict_reimport',
+            'from math import floor as op\nclass Config:\n    globals()["op"] = round\nfrom math import floor as op\nresult = op(1.8)\n',
+            1,
+        ),
     ],
 )
 def test_inliner_preserves_reimport_after_rebinding(tmp_path, case_id, src, expected):
@@ -1697,5 +1712,158 @@ def test_class_import_shadows_module_contract_alias(tmp_path, monkeypatch, case_
     ns = {'__name__': f'review_bundle_{case_id}'}
     exec(out.read_text(encoding='utf-8'), ns)
     assert check(ns), case_id
+
+
+def test_cli_preserves_reimport_after_class_body_global_rebind(tmp_path, monkeypatch):
+    """NERE-3977 CB1 (I5): public CLI preserves re-import after immediate class-body global rebinding."""
+    import sys
+
+    source = tmp_path / 'reimport_class_global.py'
+    source.write_text(
+        'from math import floor as op\n'
+        'from utils.factor_base import FactorBase\n'
+        'class Config:\n'
+        '    global op\n'
+        '    op = round\n'
+        'from math import floor as op\n'
+        'class ReimportFactor(FactorBase):\n'
+        '    FACTOR_CONTRACT = {"lookback_sessions": 2, "required_fields": ("close",)}\n'
+        '    def calculate_factor(self, data):\n'
+        '        return op(1.8)\n',
+        encoding='utf-8',
+    )
+    out = tmp_path / 'reimport_class_global_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source), '--single-file', '--out', str(out),
+    ]) == 0
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    ns = {'__name__': 'reimport_class_global_bundle'}
+    exec(out.read_text(encoding='utf-8'), ns)
+    assert ns['ReimportFactor'].calculate_factor(None, None) == 1
+
+
+def test_bundle_cross_factor_import_alias_conflict_and_same_origin_parity(tmp_path, monkeypatch, capsys):
+    """NERE-3977 CB2 (I5): multi-factor bundle rejects conflicting cross-factor import aliases and allows same-origin aliases."""
+    import sys
+    from targets.jq_cloud._build.compiler_pipeline import (
+        compile_single_file_strategy,
+        lift_minimal_factor_base,
+        render_single_file_strategy,
+        select_and_prepare_factors,
+    )
+
+    fa, fb = tmp_path / 'fa.py', tmp_path / 'fb.py'
+    contract = '    FACTOR_CONTRACT = {"lookback_sessions": 2, "required_fields": ("close",)}\n'
+    fa.write_text(
+        'from math import floor as op\nfrom utils.factor_base import FactorBase\n'
+        'class FA(FactorBase):\n' + contract + '    def calculate_factor(self, data): return op(1.25)\n',
+        encoding='utf-8',
+    )
+    fb.write_text(
+        'from math import ceil as op\nfrom utils.factor_base import FactorBase\n'
+        'class FB(FactorBase):\n' + contract + '    def calculate_factor(self, data): return op(1.25)\n',
+        encoding='utf-8',
+    )
+    specs = [
+        {'class_name': 'FA', 'module_file': str(fa), 'dependencies': set()},
+        {'class_name': 'FB', 'module_file': str(fb), 'dependencies': set()},
+    ]
+    with pytest.raises(ValueError, match='factor_dependency_binding_conflict'):
+        chosen = select_and_prepare_factors(specs, ['FA', 'FB'])
+        ctx = {
+            'version': '1.0', 'factor_base_code': lift_minimal_factor_base(),
+            'factor_blocks': [c['code'] for c in chosen], 'dependencies': {},
+            'default_factor': 'FA', 'freq': 'daily', 'window': 5,
+        }
+        compile_single_file_strategy(ctx, chosen, {})
+
+    out_conflict = tmp_path / 'conflict_bundle.py'
+    rc = builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(fa), str(fb), '--single-file', '--out', str(out_conflict),
+    ])
+    assert rc == 1
+    assert not out_conflict.exists()
+    assert 'factor_dependency_binding_conflict' in capsys.readouterr().err
+
+    # Defense-in-depth: render_single_file_strategy also rejects direct conflicting factor_blocks.
+    with pytest.raises(ValueError, match='factor_dependency_binding_conflict'):
+        render_single_file_strategy({
+            'version': '1.0', 'factor_base_code': lift_minimal_factor_base(),
+            'factor_blocks': ['from math import floor as op\n', 'from math import ceil as op\n'],
+            'dependencies': {}, 'default_factor': 'FA', 'freq': 'daily', 'window': 5,
+        })
+
+    # Same-origin alias across factors still compiles and executes identically.
+    fb.write_text(
+        'from math import floor as op\nfrom utils.factor_base import FactorBase\n'
+        'class FB(FactorBase):\n' + contract + '    def calculate_factor(self, data): return op(1.25)\n',
+        encoding='utf-8',
+    )
+    out_ok = tmp_path / 'same_origin_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(fa), str(fb), '--single-file', '--out', str(out_ok),
+    ]) == 0
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    ns = {'__name__': 'same_origin_bundle'}
+    exec(out_ok.read_text(encoding='utf-8'), ns)
+    assert (ns['FA'].calculate_factor(None, None), ns['FB'].calculate_factor(None, None)) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'src', 'call_args', 'expected', 'expect_error'),
+    [
+        (
+            'local_rebind_before_import',
+            'class F:\n    def run(self, x):\n        d = x\n        from factors._shared import dep as d\n        return d.calc(x)\n',
+            (7,),
+            12,
+            None,
+        ),
+        (
+            'import_then_local_rebind',
+            'class F:\n    def run(self, x):\n        from factors._shared import dep as d\n        a = d.calc(x)\n        d = x\n        return a + d\n',
+            (7,),
+            19,
+            None,
+        ),
+        (
+            'param_then_local_import',
+            'class F:\n    def run(self, d):\n        before = d + 1\n        from factors._shared import dep as d\n        return before + d.calc(1)\n',
+            (4,),
+            11,
+            None,
+        ),
+        (
+            'conditional_import_ambiguous_fail_closed',
+            'class F:\n    def run(self, x, flag):\n        d = x\n        if flag:\n            from factors._shared import dep as d\n        return d.calc(x)\n',
+            (7, True),
+            None,
+            'factor_dependency_module_ref_unsupported',
+        ),
+        (
+            'import_then_conditional_rebind_fail_closed',
+            'class F:\n    def run(self, x, flag):\n        from factors._shared import dep as d\n        if flag:\n            d = x\n        return d.calc(x)\n',
+            (7, False),
+            None,
+            'factor_dependency_module_ref_unsupported',
+        ),
+    ],
+)
+def test_inliner_function_local_rebind_with_factor_module_import(
+    tmp_path, case_id, src, call_args, expected, expect_error
+):
+    """NERE-3977 CB3 (I5): function-local rebinding tracks stripped factor-module aliases in statement order and fails closed on branch ambiguity."""
+    (tmp_path / 'factors' / '_shared').mkdir(parents=True)
+    (tmp_path / 'factors' / '_shared' / 'dep.py').write_text('def calc(v):\n    return v + 5\n', encoding='utf-8')
+    if expect_error is not None:
+        with pytest.raises(ValueError, match=expect_error):
+            inline_factors_imports(src, tmp_path, included_paths=set())
+        return
+    inlined = inline_factors_imports(src, tmp_path, included_paths=set())
+    ns: dict = {}
+    exec(compile(inlined, '<t>', 'exec'), ns, ns)
+    assert ns['F']().run(*call_args) == expected, case_id
 
 

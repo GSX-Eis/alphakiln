@@ -6,7 +6,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
-from targets.jq_cloud._build.ast_rewriter import _collect_global_written_bindings, _collect_module_named_exprs, _walk_block_bindings, extract_target_names
+from targets.jq_cloud._build.ast_rewriter import (
+    _collect_global_written_bindings,
+    _collect_module_named_exprs,
+    _iter_arg_outer_exprs,
+    _walk_block_bindings,
+    extract_target_names,
+)
+from targets.jq_cloud._build.py36_compat import legacy_typing_shim_binding
 from utils.numba_compat import normalize_numba_imports
 
 _NUMBA_MODULES = frozenset({"numba", "jq_adapter", "utils.jq_adapter", "utils.numba_compat"})
@@ -83,6 +90,23 @@ def _iter_scope_nodes(stmts: List[ast.AST]) -> Iterator[ast.AST]:
         cur = stack.pop()
         yield cur
         if not isinstance(cur, _SCOPE_NODES):
+            stack.extend(reversed(list(ast.iter_child_nodes(cur))))
+
+
+def _iter_immediate_exec_nodes(root: ast.AST) -> Iterator[ast.AST]:
+    """Yield AST nodes evaluated immediately when *root* runs, including ClassDef bodies but skipping deferred def/lambda bodies."""
+    stack: List[ast.AST] = [root]
+    while stack:
+        cur = stack.pop()
+        yield cur
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if cur.returns is not None:
+                stack.append(cur.returns)
+            stack.extend(_iter_arg_outer_exprs(cur.args))
+            stack.extend(reversed(cur.decorator_list))
+        elif isinstance(cur, ast.Lambda):
+            stack.extend(_iter_arg_outer_exprs(cur.args))
+        else:
             stack.extend(reversed(list(ast.iter_child_nodes(cur))))
 
 def _extract_scope_aliases(stmts: List[ast.AST], factor_mod_imports: Dict[int, Set[Tuple[str, ...]]]) -> Tuple[Set[str], Set[Tuple[str, ...]], Set[Tuple[str, ...]], Set[str]]:
@@ -174,6 +198,70 @@ def _collect_used_names(trees: List[ast.Module]) -> Set[str]:
     return names
 
 
+@dataclass
+class _AliasState:
+    shadowed: Set[str] = field(default_factory=set)
+    c_cls: Set[str] = field(default_factory=set)
+    c_pfx: Set[Tuple[str, ...]] = field(default_factory=set)
+    f_pfx: Set[Tuple[str, ...]] = field(default_factory=set)
+    ambiguous: Set[str] = field(default_factory=set)
+
+    def copy(self) -> "_AliasState":
+        return _AliasState(set(self.shadowed), set(self.c_cls), set(self.c_pfx), set(self.f_pfx), set(self.ambiguous))
+
+    def assign_from(self, other: "_AliasState") -> None:
+        self.shadowed, self.c_cls, self.c_pfx, self.f_pfx, self.ambiguous = (
+            set(other.shadowed), set(other.c_cls), set(other.c_pfx), set(other.f_pfx), set(other.ambiguous)
+        )
+
+    def _clear(self, roots: Set[str]) -> None:
+        self.c_cls -= roots; self.ambiguous -= roots
+        self.c_pfx = {p for p in self.c_pfx if p[0] not in roots}
+        self.f_pfx = {p for p in self.f_pfx if p[0] not in roots}
+
+    def bind_normal(self, names: Set[str]) -> None:
+        if names:
+            self._clear(names); self.shadowed.update(names)
+
+    def bind_aliases(self, c_cls: Set[str], c_pfx: Set[Tuple[str, ...]], f_pfx: Set[Tuple[str, ...]], roots: Set[str]) -> None:
+        if roots:
+            self._clear({r for r in roots if not any(len(p) > 1 and p[0] == r for p in (c_pfx | f_pfx))})
+            self.shadowed -= roots; self.ambiguous -= roots
+            self.c_cls.update(c_cls); self.c_pfx.update(c_pfx); self.f_pfx.update(f_pfx)
+
+    def mark_ambiguous(self, roots: Set[str]) -> None:
+        if roots:
+            self._clear(roots); self.shadowed -= roots; self.ambiguous.update(roots)
+
+    def alias_roots(self) -> Set[str]:
+        return self.c_cls | self.ambiguous | {p[0] for p in self.c_pfx} | {p[0] for p in self.f_pfx}
+
+
+def _join_alias_states(states: List[_AliasState]) -> _AliasState:
+    if len(states) == 1:
+        return states[0].copy()
+    out = _AliasState(shadowed=set().union(*(s.shadowed for s in states)))
+    for root in set().union(*(s.alias_roots() for s in states)):
+        sigs = [
+            None if root in s.ambiguous else (
+                root in s.shadowed, root in s.c_cls,
+                frozenset(p for p in s.c_pfx if p[0] == root), frozenset(p for p in s.f_pfx if p[0] == root),
+            )
+            for s in states
+        ]
+        if sigs[0] is not None and all(sig == sigs[0] for sig in sigs[1:]):
+            if not sigs[0][0]: out.shadowed.discard(root)
+            if sigs[0][1]: out.c_cls.add(root)
+            out.c_pfx.update(sigs[0][2]); out.f_pfx.update(sigs[0][3])
+        else:
+            out.shadowed.discard(root); out.ambiguous.add(root)
+    return out
+
+
+def _suite_terminates(stmts: List[ast.stmt]) -> bool:
+    return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise, ast.Break, ast.Continue))
+
+
 def _rewrite_aliases_in_tree(
     tree: ast.Module,
     factor_mod_imports: Dict[int, Set[Tuple[str, ...]]],
@@ -181,8 +269,9 @@ def _rewrite_aliases_in_tree(
     used_names: Set[str],
     factor_sym_aliases: Optional[Dict[int, List[Tuple[str, str, str]]]] = None,
 ) -> ast.Module:
-    """Scope-aware rewrite of stripped FactorContract and factor-module aliases with capture-free hygienic refs."""
+    """Scope- and flow-aware rewrite of stripped FactorContract and factor-module aliases with hygienic refs."""
     hygienic_refs: Dict[str, str] = {}
+    try_types = tuple(c for c in (ast.Try, getattr(ast, "TryStar", None)) if c)
 
     def _ref(target: str, node: ast.AST, shadowed: frozenset[str]) -> ast.Name:
         if target not in shadowed:
@@ -195,15 +284,104 @@ def _rewrite_aliases_in_tree(
             hygienic_refs[target] = cand
         return ast.copy_location(ast.Name(id=hygienic_refs[target], ctx=ast.Load()), node)
 
-    def _rw(node: ast.AST, enc: frozenset[str], cls_s: frozenset[str], mod_s: frozenset[str],
-            c_cls: frozenset[str], c_pfx: frozenset[Tuple[str, ...]], f_pfx: frozenset[Tuple[str, ...]]):
-        shadowed = enc | cls_s | mod_s
+    def _dirty_roots(stmts: List[ast.stmt], state: _AliasState, extra_bound: Set[str] = frozenset()) -> Set[str]:
+        s_cls, s_cpfx, s_fpfx, s_roots = _extract_scope_aliases(stmts, factor_mod_imports)
+        s_bound = _scope_bindings(stmts, exclude_alias_roots=s_roots, retained_imports_only=True, factor_sym_aliases=factor_sym_aliases)[0] | extra_bound
+        return (s_bound & state.alias_roots()) | {
+            r for r in s_roots if r in state.ambiguous or r in state.shadowed
+            or (r in s_cls) != (r in state.c_cls)
+            or {p for p in s_cpfx if p[0] == r} != {p for p in state.c_pfx if p[0] == r}
+            or {p for p in s_fpfx if p[0] == r} != {p for p in state.f_pfx if p[0] == r}
+        }
+
+    def _rw_suite(stmts: List[ast.stmt], state: _AliasState, non_class_state: _AliasState, cap_shadowed: frozenset[str], *, in_class: bool) -> List[ast.stmt]:
+        out: List[ast.stmt] = []
+        for stmt in stmts:
+            nc = non_class_state if in_class else state
+            if isinstance(stmt, ast.If):
+                stmt.test = _rw(stmt.test, state, nc, cap_shadowed)
+                const = stmt.test.value if isinstance(stmt.test, ast.Constant) and isinstance(stmt.test.value, bool) else None
+                b_st, e_st = state.copy(), state.copy()
+                stmt.body = _rw_suite(stmt.body, b_st, non_class_state, cap_shadowed, in_class=in_class)
+                stmt.orelse = _rw_suite(stmt.orelse, e_st, non_class_state, cap_shadowed, in_class=in_class)
+                if const is not None:
+                    state.assign_from(b_st if const else e_st)
+                elif live := [st for blk, st in ((stmt.body, b_st), (stmt.orelse, e_st)) if not _suite_terminates(blk)]:
+                    state.assign_from(_join_alias_states(live))
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    item.context_expr = _rw(item.context_expr, state, nc, cap_shadowed)
+                    if item.optional_vars is not None:
+                        item.optional_vars = _rw(item.optional_vars, state, nc, cap_shadowed)
+                        state.bind_normal(set(extract_target_names(item.optional_vars, include_dunder=True)))
+                stmt.body = _rw_suite(stmt.body, state, non_class_state, cap_shadowed, in_class=in_class)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                tgt = set(extract_target_names(stmt.target, include_dunder=True)) if isinstance(stmt, (ast.For, ast.AsyncFor)) else set()
+                if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    stmt.iter = _rw(stmt.iter, state, nc, cap_shadowed)
+                loop_st = state.copy(); loop_st.mark_ambiguous(_dirty_roots(stmt.body, state, tgt))
+                lnc = non_class_state if in_class else loop_st
+                if isinstance(stmt, ast.While):
+                    stmt.test = _rw(stmt.test, loop_st, lnc, cap_shadowed)
+                else:
+                    stmt.target = _rw(stmt.target, loop_st, lnc, cap_shadowed); loop_st.bind_normal(tgt)
+                stmt.body = _rw_suite(stmt.body, loop_st, non_class_state, cap_shadowed, in_class=in_class)
+                after = _join_alias_states([state, loop_st])
+                if stmt.orelse:
+                    e_st = after.copy()
+                    stmt.orelse = _rw_suite(stmt.orelse, e_st, non_class_state, cap_shadowed, in_class=in_class)
+                    after = _join_alias_states([after, e_st])
+                state.assign_from(after)
+            elif isinstance(stmt, try_types):
+                h_base = state.copy(); h_base.mark_ambiguous(_dirty_roots(stmt.body, state))
+                b_st = state.copy()
+                stmt.body = _rw_suite(stmt.body, b_st, non_class_state, cap_shadowed, in_class=in_class)
+                e_st = b_st.copy()
+                stmt.orelse = _rw_suite(stmt.orelse, e_st, non_class_state, cap_shadowed, in_class=in_class)
+                live = [] if (_suite_terminates(stmt.body) or _suite_terminates(stmt.orelse)) else [e_st]
+                for h in stmt.handlers:
+                    if h.type is not None:
+                        h.type = _rw(h.type, h_base, non_class_state if in_class else h_base, cap_shadowed)
+                    h_st = h_base.copy()
+                    if h.name: h_st.bind_normal({h.name})
+                    h.body = _rw_suite(h.body, h_st, non_class_state, cap_shadowed, in_class=in_class)
+                    if not _suite_terminates(h.body): live.append(h_st)
+                post = _join_alias_states(live) if live else h_base
+                if stmt.finalbody:
+                    stmt.finalbody = _rw_suite(stmt.finalbody, post, non_class_state, cap_shadowed, in_class=in_class)
+                state.assign_from(post)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                stmt.subject = _rw(stmt.subject, state, nc, cap_shadowed)
+                live, irrefutable = [], False
+                for case in stmt.cases:
+                    c_st = state.copy()
+                    c_st.bind_normal({nm for p in ast.walk(case.pattern) if (nm := (p.name if _MATCH_BINDING and isinstance(p, _MATCH_BINDING) else (p.rest if _MATCH_MAPPING and isinstance(p, _MATCH_MAPPING) else None)))})
+                    if case.guard is not None:
+                        case.guard = _rw(case.guard, c_st, non_class_state if in_class else c_st, cap_shadowed)
+                    case.body = _rw_suite(case.body, c_st, non_class_state, cap_shadowed, in_class=in_class)
+                    if not _suite_terminates(case.body): live.append(c_st)
+                    irrefutable |= case.guard is None and isinstance(case.pattern, getattr(ast, "MatchAs", ())) and case.pattern.pattern is None
+                if not irrefutable: live.append(state.copy())
+                if live: state.assign_from(_join_alias_states(live))
+            else:
+                stmt = _rw(stmt, state, nc, cap_shadowed)
+                s_cls, s_cpfx, s_fpfx, s_roots = _extract_scope_aliases([stmt], factor_mod_imports)
+                state.bind_aliases(s_cls, s_cpfx, s_fpfx, s_roots)
+                state.bind_normal(_scope_bindings([stmt], exclude_alias_roots=s_roots, retained_imports_only=True, factor_sym_aliases=factor_sym_aliases)[0])
+            out.append(stmt)
+        return out
+
+    def _rw(node: ast.AST, state: _AliasState, non_class_state: _AliasState, cap_shadowed: frozenset[str]):
+        ref_shadowed = cap_shadowed | state.shadowed
         if isinstance(node, ast.Name):
-            if isinstance(node.ctx, ast.Load) and node.id not in shadowed:
-                if node.id in c_cls:
-                    return _ref("FactorContract", node, shadowed)
-                if (node.id,) in f_pfx:
+            if isinstance(node.ctx, ast.Load):
+                if node.id in state.ambiguous:
                     raise ValueError(f"factor_dependency_module_ref_unsupported: {label}:{node.lineno}: {node.id}")
+                if node.id not in state.shadowed:
+                    if node.id in state.c_cls:
+                        return _ref("FactorContract", node, ref_shadowed)
+                    if (node.id,) in state.f_pfx:
+                        raise ValueError(f"factor_dependency_module_ref_unsupported: {label}:{node.lineno}: {node.id}")
             return node
         if isinstance(node, ast.Attribute):
             parts, cur = [], node
@@ -211,85 +389,84 @@ def _rewrite_aliases_in_tree(
                 parts.append(cur.attr)
                 cur = cur.value
             chain = tuple(reversed((*parts, cur.id))) if isinstance(cur, ast.Name) else None
-            if chain and chain[0] not in shadowed:
-                if chain[-1] == "FactorContract" and chain[:-1] in c_pfx and isinstance(node.ctx, ast.Load):
-                    return _ref("FactorContract", node, shadowed)
-                if chain[:-1] in f_pfx and isinstance(node.ctx, ast.Load):
-                    return _ref(chain[-1], node, shadowed)
-                if chain[:-1] in f_pfx or chain in f_pfx:
+            if chain:
+                if chain[0] in state.ambiguous:
                     raise ValueError(f"factor_dependency_module_ref_unsupported: {label}:{node.lineno}: {'.'.join(chain)}")
+                if chain[0] not in state.shadowed:
+                    if chain[-1] == "FactorContract" and chain[:-1] in state.c_pfx and isinstance(node.ctx, ast.Load):
+                        return _ref("FactorContract", node, ref_shadowed)
+                    if chain[:-1] in state.f_pfx and isinstance(node.ctx, ast.Load):
+                        return _ref(chain[-1], node, ref_shadowed)
+                    if chain[:-1] in state.f_pfx or chain in state.f_pfx:
+                        raise ValueError(f"factor_dependency_module_ref_unsupported: {label}:{node.lineno}: {'.'.join(chain)}")
         if isinstance(node, ast.Module):
-            m_cls, m_cpfx, m_fpfx, _ = _extract_scope_aliases(node.body, factor_mod_imports)
-            seen: Set[str] = set()
-            for i, s in enumerate(node.body):
-                node.body[i] = _rw(s, enc, cls_s, frozenset(seen), frozenset(m_cls), frozenset(m_cpfx), frozenset(m_fpfx))
-                _, _, _, s_roots = _extract_scope_aliases([s], factor_mod_imports)
-                seen -= s_roots
-                seen.update(_scope_bindings([s], exclude_alias_roots=s_roots, retained_imports_only=True, factor_sym_aliases=factor_sym_aliases)[0])
+            direct_imports = [s for s in node.body if isinstance(s, (ast.Import, ast.ImportFrom))]
+            m_cls, m_cpfx, m_fpfx, _ = _extract_scope_aliases(direct_imports, factor_mod_imports)
+            mod_state = _AliasState(c_cls=set(m_cls), c_pfx=set(m_cpfx), f_pfx=set(m_fpfx))
+            node.body = _rw_suite(node.body, mod_state, mod_state, frozenset(), in_class=False)
             return node
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             all_args = [*getattr(node.args, "posonlyargs", ()), *node.args.args, *node.args.kwonlyargs, *([node.args.vararg] if node.args.vararg else ()), *([node.args.kwarg] if node.args.kwarg else ())]
             for a in all_args:
                 if a.annotation is not None:
-                    a.annotation = _rw(a.annotation, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx)
-            node.args.defaults = [_rw(d, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx) for d in node.args.defaults]
-            node.args.kw_defaults = [_rw(d, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx) if d is not None else None for d in node.args.kw_defaults]
+                    a.annotation = _rw(a.annotation, state, non_class_state, cap_shadowed)
+            node.args.defaults = [_rw(d, state, non_class_state, cap_shadowed) for d in node.args.defaults]
+            node.args.kw_defaults = [_rw(d, state, non_class_state, cap_shadowed) if d is not None else None for d in node.args.kw_defaults]
             params = {a.arg for a in all_args}
             if isinstance(node, ast.Lambda):
-                node.body = _rw(node.body, enc | params, frozenset(), mod_s, c_cls, c_pfx, f_pfx)
+                lam_state = non_class_state.copy()
+                lam_state.bind_normal(params)
+                node.body = _rw(node.body, lam_state, lam_state, cap_shadowed | params)
             else:
-                node.decorator_list = [_rw(d, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx) for d in node.decorator_list]
-                node.returns = _rw(node.returns, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx) if node.returns is not None else None
-                l_cls, l_cpfx, l_fpfx, l_roots = _extract_scope_aliases(node.body, factor_mod_imports)
-                bound, globals_ = _scope_bindings(node.body, exclude_alias_roots=l_roots)
-                inner_enc = (enc - globals_ - l_roots) | ((bound | params) - globals_)
-                # If a local alias import in this function overrides an enclosing parameter/name, unshadow after binding.
-                inner_enc = inner_enc - (l_roots - params - bound)
-                node.body = [
-                    _rw(s, inner_enc, frozenset(), mod_s - l_roots, c_cls | l_cls, c_pfx | l_cpfx, f_pfx | l_fpfx)
-                    for s in node.body
-                ]
+                node.decorator_list = [_rw(d, state, non_class_state, cap_shadowed) for d in node.decorator_list]
+                node.returns = _rw(node.returns, state, non_class_state, cap_shadowed) if node.returns is not None else None
+                bound, globals_ = _scope_bindings(node.body)
+                local_vars = (bound | params) - globals_
+                fn_state = non_class_state.copy()
+                fn_state.bind_normal(local_vars)
+                fn_cap = (cap_shadowed - globals_) | local_vars
+                node.body = _rw_suite(node.body, fn_state, fn_state, fn_cap, in_class=False)
             return node
         if isinstance(node, ast.ClassDef):
-            node.decorator_list, node.bases = [_rw(d, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx) for d in node.decorator_list], [_rw(b, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx) for b in node.bases]
+            node.decorator_list = [_rw(d, state, non_class_state, cap_shadowed) for d in node.decorator_list]
+            node.bases = [_rw(b, state, non_class_state, cap_shadowed) for b in node.bases]
             for kw in node.keywords:
-                kw.value = _rw(kw.value, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx)
-            active_cls, active_cpfx, active_fpfx = set(c_cls), set(c_pfx), set(f_pfx)
-            seen_cls: Set[str] = set()
-            for i, s in enumerate(node.body):
-                node.body[i] = _rw(s, enc, frozenset(seen_cls), mod_s, frozenset(active_cls), frozenset(active_cpfx), frozenset(active_fpfx))
-                s_cls, s_cpfx, s_fpfx, s_roots = _extract_scope_aliases([s], factor_mod_imports)
-                active_cls |= s_cls
-                active_cpfx |= s_cpfx
-                active_fpfx |= s_fpfx
-                seen_cls -= s_roots
-                seen_cls.update(_scope_bindings([s], exclude_alias_roots=s_roots, retained_imports_only=True, factor_sym_aliases=factor_sym_aliases)[0])
+                kw.value = _rw(kw.value, state, non_class_state, cap_shadowed)
+            cls_state = state.copy()
+            node.body = _rw_suite(node.body, cls_state, non_class_state, cap_shadowed, in_class=True)
             return node
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)) and node.generators:
-            node.generators[0].iter = _rw(node.generators[0].iter, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx)
-            inner = enc | {n for g in node.generators for n in extract_target_names(g.target, include_dunder=True)}
+            node.generators[0].iter = _rw(node.generators[0].iter, state, non_class_state, cap_shadowed)
+            comp_locals = {n for g in node.generators for n in extract_target_names(g.target, include_dunder=True)}
+            comp_state = non_class_state.copy()
+            comp_state.bind_normal(comp_locals)
+            comp_cap = cap_shadowed | comp_locals
             for i, g in enumerate(node.generators):
-                g.target, g.ifs = _rw(g.target, inner, frozenset(), mod_s, c_cls, c_pfx, f_pfx), [_rw(c, inner, frozenset(), mod_s, c_cls, c_pfx, f_pfx) for c in g.ifs]
+                g.target = _rw(g.target, comp_state, comp_state, comp_cap)
+                g.ifs = [_rw(c, comp_state, comp_state, comp_cap) for c in g.ifs]
                 if i > 0:
-                    g.iter = _rw(g.iter, inner, frozenset(), mod_s, c_cls, c_pfx, f_pfx)
+                    g.iter = _rw(g.iter, comp_state, comp_state, comp_cap)
             if isinstance(node, ast.DictComp):
-                node.key, node.value = _rw(node.key, inner, frozenset(), mod_s, c_cls, c_pfx, f_pfx), _rw(node.value, inner, frozenset(), mod_s, c_cls, c_pfx, f_pfx)
+                node.key = _rw(node.key, comp_state, comp_state, comp_cap)
+                node.value = _rw(node.value, comp_state, comp_state, comp_cap)
             else:
-                node.elt = _rw(node.elt, inner, frozenset(), mod_s, c_cls, c_pfx, f_pfx)
+                node.elt = _rw(node.elt, comp_state, comp_state, comp_cap)
             return node
-        if factor_sym_aliases and id(node) in factor_sym_aliases and shadowed:
-            factor_sym_aliases[id(node)] = [
-                (loc, _ref(real, node, shadowed).id, mod) for loc, real, mod in factor_sym_aliases[id(node)]
-            ]
+        if factor_sym_aliases and id(node) in factor_sym_aliases:
+            if ref_shadowed:
+                factor_sym_aliases[id(node)] = [
+                    (loc, _ref(real, node, ref_shadowed).id, mod) for loc, real, mod in factor_sym_aliases[id(node)]
+                ]
             return node
         for fname, val in ast.iter_fields(node):
             if isinstance(val, list):
-                setattr(node, fname, [_rw(x, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx) if isinstance(x, ast.AST) else x for x in val])
+                setattr(node, fname, [_rw(x, state, non_class_state, cap_shadowed) if isinstance(x, ast.AST) else x for x in val])
             elif isinstance(val, ast.AST):
-                setattr(node, fname, _rw(val, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx))
+                setattr(node, fname, _rw(val, state, non_class_state, cap_shadowed))
         return node
 
-    _rw(tree, frozenset(), frozenset(), frozenset(), frozenset(), frozenset(), frozenset())
+    empty = _AliasState()
+    _rw(tree, empty, empty, frozenset())
     if hygienic_refs:
         insert_at = 0
         while insert_at < len(tree.body) and (
@@ -416,18 +593,21 @@ def _extract_module_bindings(unit: _ModuleUnit) -> Dict[str, _BindingRecord]:
         if name not in _IGNORED_META:
             (top_defs if named_def else assigns).setdefault(name, _BindingRecord(name, ("definition", unit.source_label, name), unit.source_label, line, False))
 
+    def _register_import_record(rec: _BindingRecord, *, in_cf: bool) -> None:
+        if (res := _RESERVED_BINDINGS.get(rec.local_name)) is not None and rec.origin != res:
+            raise ValueError(f"factor_dependency_binding_conflict: {rec.local_name} ({rec.source_module}:{rec.lineno} vs <bundle_reserved>:0)")
+        if in_cf:
+            cf_imports.setdefault(rec.local_name, []).append(rec)
+        elif (prev := top_imports.get(rec.local_name)) is not None and prev.origin != rec.origin:
+            raise ValueError(f"factor_dependency_binding_conflict: {rec.local_name} ({prev.source_module}:{prev.lineno} vs {rec.source_module}:{rec.lineno})")
+        else:
+            top_imports.setdefault(rec.local_name, rec)
+
     def _record_import(node: ast.Import | ast.ImportFrom, *, in_cf: bool, only_names: Optional[Set[str]] = None) -> None:
         for rec in _iter_import_records(node, unit):
             if only_names is not None and rec.local_name not in only_names:
                 continue
-            if (res := _RESERVED_BINDINGS.get(rec.local_name)) is not None and rec.origin != res:
-                raise ValueError(f"factor_dependency_binding_conflict: {rec.local_name} ({rec.source_module}:{rec.lineno} vs <bundle_reserved>:0)")
-            if in_cf:
-                cf_imports.setdefault(rec.local_name, []).append(rec)
-            elif (prev := top_imports.get(rec.local_name)) is not None and prev.origin != rec.origin:
-                raise ValueError(f"factor_dependency_binding_conflict: {rec.local_name} ({prev.source_module}:{prev.lineno} vs {rec.source_module}:{rec.lineno})")
-            else:
-                top_imports.setdefault(rec.local_name, rec)
+            _register_import_record(rec, in_cf=in_cf)
 
     def _walk_nested_global_imports(scope_node: ast.AST) -> None:
         stack = [scope_node]
@@ -451,6 +631,8 @@ def _extract_module_bindings(unit: _ModuleUnit) -> Dict[str, _BindingRecord]:
             line = getattr(node, "lineno", 1)
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 _record_import(node, in_cf=in_cf)
+            elif not in_cf and (shim := legacy_typing_shim_binding(node)) is not None:
+                _register_import_record(_BindingRecord(shim[0], ("import_from", "typing", shim[1]), unit.source_label, line, True), in_cf=False)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 _rec(node.name, line, named_def=not in_cf)
                 _walk_nested_global_imports(node)
@@ -482,7 +664,7 @@ def _extract_module_bindings(unit: _ModuleUnit) -> Dict[str, _BindingRecord]:
                     _rec(n, line)
 
     _walk(unit.tree.body, in_cf=False)
-    for gname in sorted(_collect_global_written_bindings(unit.tree, None)):
+    for gname in sorted(_collect_global_written_bindings(unit.tree, None, include_imports=False)):
         _rec(gname, next((getattr(n, "lineno", 1) for n in ast.walk(unit.tree) if isinstance(n, ast.Global) and gname in n.names), 1))
     for name, imp in top_imports.items():
         if name in top_defs:
@@ -523,12 +705,16 @@ def _clean_module_imports(
             return
         mutated: Set[str] = set()
         _walk_block_bindings([stmt], on_binding=mutated.add, on_delete=mutated.add, on_def=mutated.add)
-        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if global_written:
-                mutated.update(global_written)
-            if any(isinstance(n, ast.Name) and n.id == "globals" for n in _iter_scope_nodes([stmt])):
-                active_by_name.clear()
-                return
+        imm_nodes = list(_iter_immediate_exec_nodes(stmt))
+        if any(isinstance(n, ast.Name) and n.id in {"globals", "exec"} for n in imm_nodes):
+            active_by_name.clear()
+            return
+        if global_written and (
+            not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            or bool(stmt.decorator_list)
+            or any(isinstance(n, ast.Call) for n in imm_nodes)
+        ):
+            mutated.update(global_written)
         for name in mutated:
             active_by_name.pop(name, None)
 
@@ -584,6 +770,36 @@ def strip_package_imports(text: str) -> str:
     return ast.unparse(_clean_module_imports(_ModuleUnit("<module>", tree=tree), active_by_name=None, global_written=set(), hoist_future=False, future_feats=[]))
 
 
+def _validate_unit_bindings(units: List[_ModuleUnit], *, check_non_import_collisions: bool = True) -> None:
+    registry: Dict[str, _BindingRecord] = {}
+    for unit in units:
+        for name, rec in _extract_module_bindings(unit).items():
+            if (prev := registry.get(name)) is None:
+                registry[name] = rec
+            elif prev.is_import and rec.is_import:
+                if prev.origin != rec.origin:
+                    raise ValueError(
+                        f"factor_dependency_binding_conflict: {name} "
+                        f"({prev.source_module}:{prev.lineno} vs {rec.source_module}:{rec.lineno})"
+                    )
+            elif check_non_import_collisions or prev.is_import or rec.is_import:
+                raise ValueError(
+                    f"factor_dependency_binding_conflict: {name} "
+                    f"({prev.source_module}:{prev.lineno} vs {rec.source_module}:{rec.lineno})"
+                )
+
+
+def validate_cross_factor_bindings(blocks: List[Tuple[str, str]]) -> None:
+    """Validate that multiple prepared factor blocks have no conflicting top-level import bindings."""
+    if len(blocks) < 2:
+        return
+    units = [
+        _ModuleUnit(source_label, tree=_strip_main_guards(ast.parse(source_code)))
+        for source_label, source_code in blocks
+    ]
+    _validate_unit_bindings(units, check_non_import_collisions=False)
+
+
 def inline_factors_imports(original: str, repo_root: Path, included_paths: Set[str], allowed_paths: Optional[Set[str]] = None, *, _bindings=None) -> str:
     """Build a unified AST import plan, validate binding conflicts, and inline ``factors.*`` modules."""
     root_unit = _ModuleUnit("<root>", tree=_strip_main_guards(ast.parse(original)))
@@ -592,13 +808,7 @@ def inline_factors_imports(original: str, repo_root: Path, included_paths: Set[s
     _collect_dependencies(root_unit, repo_root, included_paths=included_paths, allowed_paths=allowed_paths, visiting=set(), collected={}, ordered=ordered_deps)
     units: List[_ModuleUnit] = [*ordered_deps, root_unit]
 
-    registry: Dict[str, _BindingRecord] = {}
-    for unit in units:
-        for name, rec in _extract_module_bindings(unit).items():
-            if (prev := registry.get(name)) is None:
-                registry[name] = rec
-            elif not (prev.is_import and rec.is_import and prev.origin == rec.origin):
-                raise ValueError(f"factor_dependency_binding_conflict: {name} ({prev.source_module}:{prev.lineno} vs {rec.source_module}:{rec.lineno})")
+    _validate_unit_bindings(units, check_non_import_collisions=True)
 
     used_names = _collect_used_names([u.tree for u in units])
     global_written = {n for u in units for n in _collect_global_written_bindings(u.tree, None)}
