@@ -1836,10 +1836,47 @@ def test_py36_ambiguous_conditional_alias_diagnostics_parity(tmp_path, capsys):
             "    def probe() -> Hint[1 | 2]: return 3\n",
             9,
         ),
+        (
+            "r2_p1_2_empty_finally_preserves_definite_literal",
+            "from typing import Literal, Optional\n"
+            "Hint = Optional\n"
+            "try:\n"
+            "    Hint = Literal\n"
+            "finally:\n"
+            "    pass\n"
+            "def probe() -> Hint[1 | 2]: return 3\n",
+            None,
+        ),
+        (
+            "r2_p1_2_may_raise_before_literal_finally_pass_post_ok",
+            "from typing import Literal, Optional\n"
+            "Hint = Optional\n"
+            "def step(): pass\n"
+            "try:\n"
+            "    step()\n"
+            "    Hint = Literal\n"
+            "finally:\n"
+            "    pass\n"
+            "def probe() -> Hint[1 | 2]: return 3\n",
+            None,
+        ),
+        (
+            "r2_p1_2_may_raise_before_literal_finally_annot_ambig_only",
+            "from typing import Literal, Optional\n"
+            "Hint = Optional\n"
+            "def step(): pass\n"
+            "try:\n"
+            "    step()\n"
+            "    Hint = Literal\n"
+            "finally:\n"
+            "    def in_finally() -> Hint[1 | 2]: return 3\n"
+            "def probe() -> Hint[1 | 2]: return 3\n",
+            8,
+        ),
     ],
 )
 def test_py36_tracks_rebinding_before_exception(case_id, src, expect_ambig_line):
-    """NERE-3977 Gate 1 R1 P1-2 (I5): except handlers see bindings before reachable exception edges and fail closed on ambiguity."""
+    """NERE-3977 Gate 1 R1/R2 P1-2 (I5): except/finally track reachable exception edges while preserving post-try definite bindings."""
     from typing import get_args
     from targets.jq_cloud._build.py36_compat import apply_py36_fixes
     from targets.jq_cloud._build.virtual_cloud_check import _parse_py36
@@ -1850,6 +1887,8 @@ def test_py36_tracks_rebinding_before_exception(case_id, src, expect_ambig_line)
             f"line {expect_ambig_line}:" in item and "ambiguous annotation alias 'Hint'" in item
             for item in issues
         ), (case_id, issues)
+        if case_id == "r2_p1_2_may_raise_before_literal_finally_annot_ambig_only":
+            assert not any("line 9:" in item for item in issues), issues
         assert "Union[1, 2]" not in emitted, case_id
         vc = _parse_py36(src, f"{case_id}.py", compiled=True)
         assert not vc["passed"] and f"line {expect_ambig_line}:" in vc["reason"], vc

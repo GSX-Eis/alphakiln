@@ -294,82 +294,95 @@ def _rewrite_aliases_in_tree(
             or {p for p in s_fpfx if p[0] == r} != {p for p in state.f_pfx if p[0] == r}
         }
 
-    def _rw_suite(stmts: List[ast.stmt], state: _AliasState, non_class_state: _AliasState, cap_shadowed: frozenset[str], *, in_class: bool) -> List[ast.stmt]:
+    def _rw_suite(
+        stmts: List[ast.stmt], state: _AliasState, non_class_state: _AliasState, cap_shadowed: frozenset[str],
+        *, in_class: bool, rewrite: bool = True,
+    ) -> List[ast.stmt]:
         out: List[ast.stmt] = []
         for stmt in stmts:
             nc = non_class_state if in_class else state
             if isinstance(stmt, ast.If):
-                stmt.test = _rw(stmt.test, state, nc, cap_shadowed)
+                if rewrite: stmt.test = _rw(stmt.test, state, nc, cap_shadowed)
                 const = stmt.test.value if isinstance(stmt.test, ast.Constant) and isinstance(stmt.test.value, bool) else None
                 b_st, e_st = state.copy(), state.copy()
-                stmt.body = _rw_suite(stmt.body, b_st, non_class_state, cap_shadowed, in_class=in_class)
-                stmt.orelse = _rw_suite(stmt.orelse, e_st, non_class_state, cap_shadowed, in_class=in_class)
+                b_body = _rw_suite(stmt.body, b_st, non_class_state, cap_shadowed, in_class=in_class, rewrite=rewrite)
+                e_body = _rw_suite(stmt.orelse, e_st, non_class_state, cap_shadowed, in_class=in_class, rewrite=rewrite)
+                if rewrite: stmt.body, stmt.orelse = b_body, e_body
                 if const is not None:
                     state.assign_from(b_st if const else e_st)
                 elif live := [st for blk, st in ((stmt.body, b_st), (stmt.orelse, e_st)) if not _suite_terminates(blk)]:
                     state.assign_from(_join_alias_states(live))
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 for item in stmt.items:
-                    item.context_expr = _rw(item.context_expr, state, nc, cap_shadowed)
+                    if rewrite: item.context_expr = _rw(item.context_expr, state, nc, cap_shadowed)
                     if item.optional_vars is not None:
-                        item.optional_vars = _rw(item.optional_vars, state, nc, cap_shadowed)
+                        if rewrite: item.optional_vars = _rw(item.optional_vars, state, nc, cap_shadowed)
                         state.bind_normal(set(extract_target_names(item.optional_vars, include_dunder=True)))
-                stmt.body = _rw_suite(stmt.body, state, non_class_state, cap_shadowed, in_class=in_class)
+                w_body = _rw_suite(stmt.body, state, non_class_state, cap_shadowed, in_class=in_class, rewrite=rewrite)
+                if rewrite: stmt.body = w_body
             elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                 tgt = set(extract_target_names(stmt.target, include_dunder=True)) if isinstance(stmt, (ast.For, ast.AsyncFor)) else set()
-                if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                if rewrite and isinstance(stmt, (ast.For, ast.AsyncFor)):
                     stmt.iter = _rw(stmt.iter, state, nc, cap_shadowed)
                 loop_st = state.copy(); loop_st.mark_ambiguous(_dirty_roots(stmt.body, state, tgt))
                 lnc = non_class_state if in_class else loop_st
                 if isinstance(stmt, ast.While):
-                    stmt.test = _rw(stmt.test, loop_st, lnc, cap_shadowed)
+                    if rewrite: stmt.test = _rw(stmt.test, loop_st, lnc, cap_shadowed)
                 else:
-                    stmt.target = _rw(stmt.target, loop_st, lnc, cap_shadowed); loop_st.bind_normal(tgt)
-                stmt.body = _rw_suite(stmt.body, loop_st, non_class_state, cap_shadowed, in_class=in_class)
+                    if rewrite: stmt.target = _rw(stmt.target, loop_st, lnc, cap_shadowed)
+                    loop_st.bind_normal(tgt)
+                l_body = _rw_suite(stmt.body, loop_st, non_class_state, cap_shadowed, in_class=in_class, rewrite=rewrite)
+                if rewrite: stmt.body = l_body
                 after = _join_alias_states([state, loop_st])
                 if stmt.orelse:
                     e_st = after.copy()
-                    stmt.orelse = _rw_suite(stmt.orelse, e_st, non_class_state, cap_shadowed, in_class=in_class)
+                    l_else = _rw_suite(stmt.orelse, e_st, non_class_state, cap_shadowed, in_class=in_class, rewrite=rewrite)
+                    if rewrite: stmt.orelse = l_else
                     after = _join_alias_states([after, e_st])
                 state.assign_from(after)
             elif isinstance(stmt, try_types):
                 h_base = state.copy(); h_base.mark_ambiguous(_dirty_roots(stmt.body, state))
                 b_st = state.copy()
-                stmt.body = _rw_suite(stmt.body, b_st, non_class_state, cap_shadowed, in_class=in_class)
+                t_body = _rw_suite(stmt.body, b_st, non_class_state, cap_shadowed, in_class=in_class, rewrite=rewrite)
+                if rewrite: stmt.body = t_body
                 e_st = b_st.copy()
-                stmt.orelse = _rw_suite(stmt.orelse, e_st, non_class_state, cap_shadowed, in_class=in_class)
+                t_else = _rw_suite(stmt.orelse, e_st, non_class_state, cap_shadowed, in_class=in_class, rewrite=rewrite)
+                if rewrite: stmt.orelse = t_else
                 live = [] if (_suite_terminates(stmt.body) or _suite_terminates(stmt.orelse)) else [e_st]
                 for h in stmt.handlers:
-                    if h.type is not None:
+                    if rewrite and h.type is not None:
                         h.type = _rw(h.type, h_base, non_class_state if in_class else h_base, cap_shadowed)
                     h_st = h_base.copy()
                     if h.name: h_st.bind_normal({h.name})
-                    h.body = _rw_suite(h.body, h_st, non_class_state, cap_shadowed, in_class=in_class)
+                    h_body = _rw_suite(h.body, h_st, non_class_state, cap_shadowed, in_class=in_class, rewrite=rewrite)
+                    if rewrite: h.body = h_body
                     if not _suite_terminates(h.body): live.append(h_st)
                 post = _join_alias_states(live) if live else h_base
                 if stmt.finalbody:
-                    try_stmts = [*stmt.body, *stmt.orelse, *(s for h in stmt.handlers for s in h.body)]
-                    h_names = {h.name for h in stmt.handlers if h.name}
-                    f_base = state.copy(); f_base.mark_ambiguous(_dirty_roots(try_stmts, state, h_names))
-                    f_state = _join_alias_states([*live, f_base]) if live else f_base
-                    stmt.finalbody = _rw_suite(stmt.finalbody, f_state, non_class_state, cap_shadowed, in_class=in_class)
-                    post = f_state
+                    if rewrite:
+                        try_stmts = [*stmt.body, *stmt.orelse, *(s for h in stmt.handlers for s in h.body)]
+                        h_names = {h.name for h in stmt.handlers if h.name}
+                        f_base = state.copy(); f_base.mark_ambiguous(_dirty_roots(try_stmts, state, h_names))
+                        f_state = _join_alias_states([*live, f_base]) if live else f_base
+                        stmt.finalbody = _rw_suite(stmt.finalbody, f_state, non_class_state, cap_shadowed, in_class=in_class, rewrite=True)
+                    _rw_suite(stmt.finalbody, post, non_class_state, cap_shadowed, in_class=in_class, rewrite=False)
                 state.assign_from(post)
             elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
-                stmt.subject = _rw(stmt.subject, state, nc, cap_shadowed)
+                if rewrite: stmt.subject = _rw(stmt.subject, state, nc, cap_shadowed)
                 live, irrefutable = [], False
                 for case in stmt.cases:
                     c_st = state.copy()
                     c_st.bind_normal({nm for p in ast.walk(case.pattern) if (nm := (p.name if _MATCH_BINDING and isinstance(p, _MATCH_BINDING) else (p.rest if _MATCH_MAPPING and isinstance(p, _MATCH_MAPPING) else None)))})
-                    if case.guard is not None:
+                    if rewrite and case.guard is not None:
                         case.guard = _rw(case.guard, c_st, non_class_state if in_class else c_st, cap_shadowed)
-                    case.body = _rw_suite(case.body, c_st, non_class_state, cap_shadowed, in_class=in_class)
+                    c_body = _rw_suite(case.body, c_st, non_class_state, cap_shadowed, in_class=in_class, rewrite=rewrite)
+                    if rewrite: case.body = c_body
                     if not _suite_terminates(case.body): live.append(c_st)
                     irrefutable |= case.guard is None and isinstance(case.pattern, getattr(ast, "MatchAs", ())) and case.pattern.pattern is None
                 if not irrefutable: live.append(state.copy())
                 if live: state.assign_from(_join_alias_states(live))
             else:
-                stmt = _rw(stmt, state, nc, cap_shadowed)
+                if rewrite: stmt = _rw(stmt, state, nc, cap_shadowed)
                 s_cls, s_cpfx, s_fpfx, s_roots = _extract_scope_aliases([stmt], factor_mod_imports)
                 state.bind_aliases(s_cls, s_cpfx, s_fpfx, s_roots)
                 state.bind_normal(_scope_bindings([stmt], exclude_alias_roots=s_roots, retained_imports_only=True, factor_sym_aliases=factor_sym_aliases)[0])

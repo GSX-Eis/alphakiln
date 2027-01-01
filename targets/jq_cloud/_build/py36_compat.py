@@ -263,46 +263,49 @@ def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _S
         target_frame.available_now.update(b)
         target_frame.defined_later.difference_update(b)
 
-    def _visit_branch(stmts: List[ast.stmt], branch_frame: _ScopeFrame, *, seq_shadow: bool) -> _ScopeFrame:
+    def _visit_branch(stmts: List[ast.stmt], branch_frame: _ScopeFrame, *, seq_shadow: bool, emit: bool = True) -> _ScopeFrame:
         saved = frames[-1]
         frames[-1] = branch_frame
         try:
-            _visit(stmts, branch_frame, seq_shadow=seq_shadow)
+            _visit(stmts, branch_frame, seq_shadow=seq_shadow, emit=emit)
         finally:
             frames[-1] = saved
         return branch_frame
 
-    def _visit(stmts: List[ast.stmt], frame: _ScopeFrame, *, seq_shadow: bool) -> None:
+    def _visit(stmts: List[ast.stmt], frame: _ScopeFrame, *, seq_shadow: bool, emit: bool = True) -> None:
         for stmt in stmts:
             if isinstance(stmt, ast.AnnAssign) and stmt.annotation is not None:
-                callback(stmt, "annotation", _resolve_scope(frames))
+                if emit:
+                    callback(stmt, "annotation", _resolve_scope(frames))
                 _apply_bindings([stmt], frame, seq_shadow=seq_shadow)
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                outer = _resolve_scope(frames)
-                all_args = [*getattr(stmt.args, "posonlyargs", ()), *stmt.args.args, *stmt.args.kwonlyargs, *(a for a in (stmt.args.vararg, stmt.args.kwarg) if a)]
-                for arg in all_args:
-                    if arg.annotation is not None:
-                        callback(arg, "annotation", outer)
-                if stmt.returns is not None:
-                    callback(stmt, "returns", outer)
-                params = {a.arg for a in all_args}
-                fn_b = _collect_bindings(stmt.body)[0]
-                frames.append(_ScopeFrame(fn_b | params, {p: "value" for p in params}, set(), False, set(params), set(fn_b)))
-                _visit(stmt.body, frames[-1], seq_shadow=True)
-                frames.pop()
+                if emit:
+                    outer = _resolve_scope(frames)
+                    all_args = [*getattr(stmt.args, "posonlyargs", ()), *stmt.args.args, *stmt.args.kwonlyargs, *(a for a in (stmt.args.vararg, stmt.args.kwarg) if a)]
+                    for arg in all_args:
+                        if arg.annotation is not None:
+                            callback(arg, "annotation", outer)
+                    if stmt.returns is not None:
+                        callback(stmt, "returns", outer)
+                    params = {a.arg for a in all_args}
+                    fn_b = _collect_bindings(stmt.body)[0]
+                    frames.append(_ScopeFrame(fn_b | params, {p: "value" for p in params}, set(), False, set(params), set(fn_b)))
+                    _visit(stmt.body, frames[-1], seq_shadow=True, emit=True)
+                    frames.pop()
                 _apply_bindings([stmt], frame, seq_shadow=seq_shadow)
             elif isinstance(stmt, ast.ClassDef):
-                frames.append(_ScopeFrame(is_class=True, defined_later=_collect_bindings(stmt.body)[0]))
-                _visit(stmt.body, frames[-1], seq_shadow=True)
-                frames.pop()
+                if emit:
+                    frames.append(_ScopeFrame(is_class=True, defined_later=_collect_bindings(stmt.body)[0]))
+                    _visit(stmt.body, frames[-1], seq_shadow=True, emit=True)
+                    frames.pop()
                 _apply_bindings([stmt], frame, seq_shadow=seq_shadow)
             elif isinstance(stmt, ast.If):
                 cond = _eval_static_condition(stmt.test, _resolve_scope(frames).typing_modules)
                 if cond is not None:
-                    _visit(stmt.body if cond else stmt.orelse, frame, seq_shadow=seq_shadow)
+                    _visit(stmt.body if cond else stmt.orelse, frame, seq_shadow=seq_shadow, emit=emit)
                 else:
-                    b_f = _visit_branch(stmt.body, frame.copy(), seq_shadow=seq_shadow)
-                    e_f = _visit_branch(stmt.orelse, frame.copy(), seq_shadow=seq_shadow)
+                    b_f = _visit_branch(stmt.body, frame.copy(), seq_shadow=seq_shadow, emit=emit)
+                    e_f = _visit_branch(stmt.orelse, frame.copy(), seq_shadow=seq_shadow, emit=emit)
                     frame.assign_from(_join_scope_frames([b_f, e_f], _resolve_scope(frames[:-1])))
             elif isinstance(stmt, try_types):
                 if (shim := legacy_typing_shim_binding(stmt)) is not None:
@@ -320,7 +323,7 @@ def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _S
                     )
                     if not infallible:
                         exc_states.append(t_frame.copy())
-                    _visit_branch([sub], t_frame, seq_shadow=seq_shadow)
+                    _visit_branch([sub], t_frame, seq_shadow=seq_shadow, emit=emit)
                     if isinstance(sub, compound_cf):
                         exc_states.append(t_frame.copy())
                     if isinstance(sub, ast.Raise):
@@ -329,35 +332,39 @@ def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _S
                 branches = []
                 if fell_through:
                     if stmt.orelse:
-                        _visit_branch(stmt.orelse, t_frame, seq_shadow=seq_shadow)
+                        _visit_branch(stmt.orelse, t_frame, seq_shadow=seq_shadow, emit=emit)
                     branches.append(t_frame)
-                exc_entry = _join_scope_frames(exc_states, outer_view) if exc_states else frame.copy()
+                exc_entry = _join_scope_frames(exc_states, outer_view) if exc_states else None
                 for h in stmt.handlers:
-                    hf = exc_entry.copy()
+                    hf = (exc_entry if exc_entry is not None else frame).copy()
                     if h.name:
                         hf.merge({h.name}, {h.name: "value"}, set()); hf.available_now.add(h.name); hf.defined_later.discard(h.name)
-                    branches.append(_visit_branch(h.body, hf, seq_shadow=seq_shadow))
-                if branches:
-                    frame.assign_from(_join_scope_frames(branches, outer_view))
+                    _visit_branch(h.body, hf, seq_shadow=seq_shadow, emit=emit)
+                    if exc_entry is not None:
+                        branches.append(hf)
+                post_frame = _join_scope_frames(branches, outer_view) if branches else (exc_entry.copy() if exc_entry is not None else frame.copy())
                 if stmt.finalbody:
-                    f_frame = _join_scope_frames([*branches, exc_entry], outer_view) if branches else exc_entry.copy()
-                    _visit_branch(stmt.finalbody, f_frame, seq_shadow=seq_shadow)
-                    frame.assign_from(f_frame)
+                    if emit:
+                        f_inputs = [*branches, *([exc_entry] if exc_entry is not None else [])]
+                        f_frame = _join_scope_frames(f_inputs, outer_view) if f_inputs else post_frame.copy()
+                        _visit_branch(stmt.finalbody, f_frame, seq_shadow=seq_shadow, emit=True)
+                    _visit_branch(stmt.finalbody, post_frame, seq_shadow=seq_shadow, emit=False)
+                frame.assign_from(post_frame)
             elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                 bf = frame.copy()
                 if isinstance(stmt, (ast.For, ast.AsyncFor)):
                     _apply_bindings([ast.Assign(targets=[stmt.target], value=ast.Constant(value=None))], bf, seq_shadow=seq_shadow)
-                _visit_branch(stmt.body, bf, seq_shadow=seq_shadow)
-                branches = [frame.copy(), bf] + ([_visit_branch(stmt.orelse, frame.copy(), seq_shadow=seq_shadow)] if stmt.orelse else [])
+                _visit_branch(stmt.body, bf, seq_shadow=seq_shadow, emit=emit)
+                branches = [frame.copy(), bf] + ([_visit_branch(stmt.orelse, frame.copy(), seq_shadow=seq_shadow, emit=emit)] if stmt.orelse else [])
                 frame.assign_from(_join_scope_frames(branches, _resolve_scope(frames[:-1])))
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 _apply_bindings([ast.Assign(targets=[it.optional_vars], value=ast.Constant(value=None)) for it in stmt.items if it.optional_vars is not None], frame, seq_shadow=seq_shadow)
-                _visit(stmt.body, frame, seq_shadow=seq_shadow)
+                _visit(stmt.body, frame, seq_shadow=seq_shadow, emit=emit)
             elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                 branches = [frame.copy()]
                 for case in stmt.cases:
                     cf = frame.copy(); _apply_bindings([case], cf, seq_shadow=seq_shadow)
-                    branches.append(_visit_branch(case.body, cf, seq_shadow=seq_shadow))
+                    branches.append(_visit_branch(case.body, cf, seq_shadow=seq_shadow, emit=emit))
                 frame.assign_from(_join_scope_frames(branches, _resolve_scope(frames[:-1])))
             else:
                 _apply_bindings([stmt], frame, seq_shadow=seq_shadow)

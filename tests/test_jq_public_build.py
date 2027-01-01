@@ -1870,6 +1870,34 @@ def test_bundle_cross_factor_import_alias_conflict_and_same_origin_parity(tmp_pa
             13,
             None,
         ),
+        (
+            'r2_p1_1_preserves_alias_after_try_finally',
+            'class F:\n    def run(self, x, flag):\n        from factors._shared import dep as d\n        class Local:\n            @staticmethod\n            def calc(v): return v * 2\n        try:\n            if flag:\n                d = Local\n                return 0\n        finally:\n            pass\n        return d.calc(x)\n',
+            (7, False),
+            12,
+            None,
+        ),
+        (
+            'r2_p1_1_preserves_alias_after_try_finally_early_ret',
+            'class F:\n    def run(self, x, flag):\n        from factors._shared import dep as d\n        class Local:\n            @staticmethod\n            def calc(v): return v * 2\n        try:\n            if flag:\n                d = Local\n                return 0\n        finally:\n            pass\n        return d.calc(x)\n',
+            (7, True),
+            0,
+            None,
+        ),
+        (
+            'r2_p1_1_finally_rebind_applies_after_try',
+            'class F:\n    def run(self, x, flag):\n        from factors._shared import dep as d\n        class Local:\n            @staticmethod\n            def calc(v): return v * 2\n        try:\n            if flag:\n                return 0\n        finally:\n            d = Local\n        return d.calc(x)\n',
+            (7, False),
+            14,
+            None,
+        ),
+        (
+            'r2_p1_1_finally_conditional_rebind_fail_closed_after_try',
+            'class F:\n    def run(self, x, flag):\n        from factors._shared import dep as d\n        class Local:\n            @staticmethod\n            def calc(v): return v * 2\n        try:\n            pass\n        finally:\n            if flag:\n                d = Local\n        return d.calc(x)\n',
+            (7, False),
+            None,
+            'factor_dependency_module_ref_unsupported',
+        ),
     ],
 )
 def test_inliner_function_local_rebind_with_factor_module_import(
