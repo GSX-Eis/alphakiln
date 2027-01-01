@@ -5493,3 +5493,62 @@ def test_panel_batch_input_isolation(variant):
         assert stats["meta_bypasses"] and stats["probe_bypasses"]
     if variant == "evict":
         assert stats["meta_evictions"] and stats["probe_evictions"]
+
+
+@pytest.mark.parametrize("target", ["last_raw_data", "argument"])
+def test_panel_future_probe_does_not_dirty_next_factor(target):
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    days = pd.bdate_range("2024-01-02", periods=24)
+    raw = pd.DataFrame(dict(date=days, code="A", close=np.arange(24.) + 10, factor=1.))
+    seen, writes = [], []
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw
+
+        def calculate_factor(self, data):
+            if len(data) == len(raw):
+                if self.factor_name == "writer" and data.factor.ne(1.).any():
+                    frame = self.last_raw_data if target == "last_raw_data" else data
+                    frame.iat[0, frame.columns.get_loc("close")] *= 2.
+                    writes.append(frame.close.iloc[0])
+                if self.factor_name == "reader":
+                    seen.append(data.close.iloc[0])
+            return data.pivot(index="date", columns="code", values="close")
+
+    bounds = (str(days[0].date()), str(days[-1].date()))
+    factors = [Daily(None, name, *bounds, stock_pool=["A"], data_bindings={}, pit_enabled=False)
+               for name in ("writer", "reader")]
+    with pd.option_context("mode.copy_on_write", False):
+        batch_verify_factor_causality(factors, use_cache=False)
+    assert writes == [20.]
+    assert seen and all(value == raw.close.iloc[0] == 10. for value in seen)
+
+
+@pytest.mark.parametrize("flag", [1., True])
+def test_panel_pool_mask_preserves_completeness_flag(flag):
+    from types import SimpleNamespace
+    import backtest_and_analysis.evaluation.causal_gate as gate
+
+    date = pd.Timestamp("2024-01-02")
+    keys = ["timestamp_utc", "instrument_id"]
+    grid = pd.DataFrame(dict(timestamp_utc=[date, date], instrument_id=["A", "B"],
+                             session_id=["2024-01-02"] * 2, close=[10., 20.],
+                             is_complete=[flag, flag], observed=[True, True]))
+    observed = []
+
+    def evaluate(frame):
+        outside = frame.loc[frame.instrument_id.eq("B"), "is_complete"]
+        observed.append((outside.dtype, outside.item()))
+        return frame[keys].assign(factor_value=1.)
+
+    gate._run_dynamic_pool_isolation_probe(
+        SimpleNamespace(dynamic_pool_mode="factor"), grid, grid.timestamp_utc, [date],
+        grid[keys].assign(factor_value=1.), eval_masked_fn=evaluate,
+        state=gate._new_gate_state(), checks=[], rtol=1e-10, atol=1e-12,
+        panel_mask=np.array([True, False]),
+    )
+    assert observed == [(np.dtype("bool"), False)]

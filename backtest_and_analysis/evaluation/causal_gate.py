@@ -1316,7 +1316,7 @@ def _run_dynamic_pool_isolation_probe(
     def masked_input(source: pd.DataFrame, keep: np.ndarray) -> pd.DataFrame:
         # Daily float panels need only replace feature columns. Retain the
         # bridge's dtype-specific NA handling for mixed schemas and Bar.
-        if panel_mask is not None:
+        if panel_mask is not None and "is_complete" not in source:
             from utils.contracts.factor_bridge import _POOL_MASK_META_COLS
             cols = [c for c in source if c not in _POOL_MASK_META_COLS]
             if all(source[c].dtype == np.float64 for c in cols):
@@ -3015,10 +3015,13 @@ def _run_panel_bfill_nan_probe(
         probe_full.loc[target_mask, col] = np.nan
 
     try:
-        _set_panel_raw_data(factor, probe_full)
-        full_in = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, probe_full, None) if apply_pit else probe_full
-        _set_panel_raw_data(factor, full_in)
-        full_panel = factor._normalize_factor_dataframe(factor.calculate_factor(full_in.copy()), full_in)
+        if apply_pit:
+            probe_full = probe_full.copy()
+            _set_panel_raw_data(factor, probe_full)
+            full_in = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, probe_full, None)
+        else:
+            full_in = probe_full
+        full_panel = _eval_panel_wide_raw(factor, full_in)
         if apply_pit:
             # Slice the single-anchor frame so legitimate non-I7 factors stay on one scale while bfill() still leaks.
             full_ts = pd.to_datetime(full_in[date_col])
@@ -4268,7 +4271,7 @@ def _eval_prepared_chunk_panel(
         return pd.DataFrame()
     sym_col, stocks = _prepared_chunk_universe(factor, win_raw)
     if not stocks or sym_col is None:
-        chunk_stock_lists, grouped = [None], {0: win_raw}
+        chunk_stock_lists, grouped = [None], {0: win_raw.copy()}
     else:
         eff_step = len(stocks) if step <= 0 else step
         chunk_stock_lists = [stocks[offset : offset + eff_step] for offset in range(0, len(stocks), eff_step)]
@@ -6168,8 +6171,10 @@ def _run_panel_pool_probes(
 
 
 def _eval_panel_wide_raw(factor: Any, win_in: pd.DataFrame) -> pd.DataFrame:
-    _set_panel_raw_data(factor, win_in)
-    return factor._normalize_factor_dataframe(factor.calculate_factor(win_in.copy()), win_in)
+    # Both factor-visible frames must be independent of shallow probe columns.
+    context = win_in.copy()
+    _set_panel_raw_data(factor, context)
+    return factor._normalize_factor_dataframe(factor.calculate_factor(win_in.copy()), context)
 
 
 def _clip_adj_sub(
@@ -6351,7 +6356,7 @@ def _run_panel_truncation_checks(
         if pre_tau is not None
         else None
     )
-    full_panel = _eval_panel_wide_raw(factor, adj_full if adj_full is not None else raw.copy())
+    full_panel = _eval_panel_wide_raw(factor, adj_full if adj_full is not None else raw)
 
     inferred_daily_realigned = False
     if not full_panel.empty:
@@ -6765,7 +6770,7 @@ def _run_panel_scale_probes(
     mutated_raw = _run_global_factor_scale_probe(
         raw, pit_factor_col, full_panel, keys=None, cutoff=full_anchor,
         eval_probe_fn=lambda mut: _eval_panel_wide_raw(
-            factor, pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, mut, full_anchor),
+            factor, pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, mut.copy(), full_anchor),
         ),
         rng=rng, state=state, checks=checks, rtol=rtol, atol=atol,
     )
@@ -6924,7 +6929,7 @@ def _run_panel_bfill_nan_probe_step(
                 probe_full.loc[target_mask, col] = np.nan
             full_anchor = ctx["full_anchor"] if ctx["full_anchor"] is not None else cutoffs[-1]
             if pit_enabled:
-                probe_full_in = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, probe_full, full_anchor)
+                probe_full_in = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, probe_full.copy(), full_anchor)
                 p_full_dates = pd.to_datetime(probe_full_in["date"])
                 p_sess = (
                     p_full_dates.map(dict(zip(pd.to_datetime(unfiltered_raw["date"]), unfiltered_dates)))
