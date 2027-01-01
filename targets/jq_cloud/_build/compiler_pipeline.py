@@ -1859,10 +1859,21 @@ def render_single_file_strategy(context: Dict[str, Any], *, entry_block: Optiona
         )
     )
     parts.append("")
+    futures = {}
     for blk in context["factor_blocks"]:
+        tree = ast.parse(blk)
+        directives = [s for s in tree.body if isinstance(s, ast.ImportFrom) and s.module == "__future__"]
+        if directives:
+            for stmt in directives:
+                for item in stmt.names:
+                    futures[ast.unparse(item)] = None
+                tree.body.remove(stmt)
+            blk = ast.unparse(tree)
         parts.append("# ---- factor implementation ----")
         parts.append(blk)
     parts.append("")
+    if futures:
+        parts[1] = "from __future__ import " + ", ".join(futures)
     parts.append("# ---- dependencies ----")
     parts.append(compose_dependencies_block(context["dependencies"]))
     parts.append("")
@@ -1915,8 +1926,15 @@ def inject_factor_required_windows(
         return code
     import json as _json
 
+    tree = ast.parse(code)
+    offset = tree.body[0].end_lineno if ast.get_docstring(tree) is not None else 0
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            offset = stmt.end_lineno
+    lines = code.splitlines(keepends=True)
     code = (
-        "FACTOR_REQUIREMENTS = "
+        "".join(lines[:offset])
+        + "FACTOR_REQUIREMENTS = "
         + repr(
             {
                 "version": "2",
@@ -1931,7 +1949,7 @@ def inject_factor_required_windows(
             }
         )
         + "\n"
-        + code
+        + "".join(lines[offset:])
     )
     return code.replace(
         "\n# ---- dependencies ----",

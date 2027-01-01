@@ -367,6 +367,43 @@ def detect_unsupported_syntax(source_code: str) -> List[str]:
             issues.append(f"line {exc.lineno}: Python 3.6 syntax error: {exc.msg}")
     return issues
 
+def _legacy_typing_imports(tree: ast.Module) -> bool:
+    """Fallback only for missing forms, without changing the shared typing module."""
+    changed = False
+
+    class Imports(ast.NodeTransformer):
+        def visit_ImportFrom(self, node):
+            nonlocal changed
+            if node.module != "typing" or node.level or not any(a.name in _SPECIAL_FORMS for a in node.names):
+                return node
+            changed = True
+            result = []
+            for item in node.names:
+                if item.name not in _SPECIAL_FORMS:
+                    result.append(ast.ImportFrom(module="typing", names=[item], level=0))
+                    continue
+                name = item.asname or item.name
+                result.extend(ast.parse(f"""
+try:
+    from typing import {item.name} as {name}
+except ImportError:
+    class {name}:
+        def __getitem__(self, args):
+            import types
+            args = args if isinstance(args, tuple) else (args,)
+            if {item.name == 'Annotated'}:
+                return types.SimpleNamespace(__origin__=args[0], __metadata__=args[1:], __args__=args[:1])
+            if hasattr(types, 'GenericAlias'):
+                return types.GenericAlias(self, args)
+            return types.SimpleNamespace(__origin__=self, __args__=args)
+    {name} = {name}()
+""").body)
+            return result
+
+    Imports().visit(tree)
+    return changed
+
+
 def apply_py36_fixes(source_code: str) -> Tuple[str, List[str]]:
     """Apply AST-based Python 3.6 & legacy pandas lowering and return ``(code, diagnostics)``."""
     try:
@@ -387,7 +424,8 @@ def apply_py36_fixes(source_code: str) -> Tuple[str, List[str]]:
         tree.body = new_body
     ann_changed, deferred_issues = _rewrite_annotations_in_tree(tree, rewrite_pep585=True, rewrite_pep604=True, handle_deferred=had_future)
     pandas_changed = _rewrite_pandas_compat_tree(tree, rewrite_sort=True, rewrite_numpy=True)
-    text = ast.unparse(ast.fix_missing_locations(tree)) if (had_future or ann_changed or pandas_changed) else source_code
+    imports_changed = _legacy_typing_imports(tree)
+    text = ast.unparse(ast.fix_missing_locations(tree)) if (imports_changed or had_future or ann_changed or pandas_changed) else source_code
     issues = list(dict.fromkeys([*deferred_issues, *syntax_issues]))
     try:
         ast.parse(text, feature_version=(3, 6))

@@ -32,6 +32,8 @@ def _check(name: str, passed: bool, reason: str = "") -> Dict[str, Any]:
 def _parse_py36(source: str, label: str, *, compiled: bool = False) -> Dict[str, Any]:
     try:
         tree = ast.parse(source, filename=label, feature_version=(3, 6))
+        if compiled:
+            compile(source, label, "exec", dont_inherit=True)
     except SyntaxError as exc:
         return _check(
             "python36_syntax", False, f"{label}: {exc.msg} (line {exc.lineno})"
