@@ -5810,6 +5810,7 @@ def _check_panel_reentry(
     gaps: list[tuple[pd.Timestamp, str]] = []
     targets: list[tuple[pd.Timestamp, str]] = []
     exits: list[tuple[pd.Timestamp, str]] = []
+    entries: list[tuple[pd.Timestamp, str]] = []
     for i, pool in enumerate(members):
         prev = members[i - 1] if i else frozenset()
         if pool is prev:
@@ -5826,6 +5827,7 @@ def _check_panel_reentry(
             gaps.extend((day, stock) for day in sessions.index[start:j])
             targets.append((dates[j], stock))
             exits.append((sessions.index[start - 1], stock))
+            entries.append((sessions.index[j], stock))
     if not targets:
         return
     checks.append("dynamic_pool_reentry")
@@ -5869,41 +5871,49 @@ def _check_panel_reentry(
     if state["reason"] is not None:
         return
 
-    # A manual selection or dropna can erase even the restored calendar slots.
-    # Confirm a stale one-step lag by changing the exit close, never membership.
-    # A coincidental equality on flat prices alone is not evidence of a splice.
+    # Manual selection and dropna can erase even the restored slots. Test the
+    # compressed lag and two-row mean against a second price history, without
+    # altering the membership used by historical section statistics.
     if "close" not in frame:
         return
-    positions = raw_keys.get_indexer(exits)
-    candidates = []
-    for key, pos in zip(targets, positions):
-        if pos < 0 or key[0] not in panel.index or key[1] not in panel.columns:
-            continue
-        close = frame["close"].iloc[pos]
-        value = panel.at[key]
-        if pd.notna(close) and pd.notna(value) and np.isfinite(close) and np.isclose(value, close, rtol=rtol, atol=atol):
-            candidates.append((key, pos))
-    if not candidates:
+    exit_pos = raw_keys.get_indexer(exits)
+    entry_pos = raw_keys.get_indexer(entries)
+    rows = target.index.get_indexer([day for day, _ in targets])
+    cols = target.columns.get_indexer([stock for _, stock in targets])
+
+    def matches(close: np.ndarray, values: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+        previous, current = close[exit_pos], close[entry_pos]
+        signal = _panel_to_float_array(values.reindex_like(target))[rows, cols]
+        valid = (exit_pos >= 0) & (entry_pos >= 0) & np.isfinite(previous) & np.isfinite(signal)
+        lag = valid & np.isclose(signal, previous, rtol=rtol, atol=atol)
+        mean = valid & np.isclose(signal, (previous + current) / 2, rtol=rtol, atol=atol)
+        return lag, mean
+
+    prices = _series_to_float_array(frame["close"]).copy()
+    lag, mean = matches(prices, panel)
+    candidates = lag | mean
+    if not candidates.any():
         return
     probe = frame.copy()
-    probe["close"] = probe["close"].astype(float)
-    col = probe.columns.get_loc("close")
-    for _, pos in candidates:
-        price = probe.iat[pos, col]
-        probe.iat[pos, col] = price + 0.37 * max(abs(price), 1.0)
-    changed = evaluate(probe).reindex_like(target)
-    # Compare confirmed copies to the one-session lag on the original pool
-    # calendar. The prior slot is absent for a gap, even after dropna.
+    pos = exit_pos[candidates]
+    prices[pos] += 0.37 * np.maximum(np.abs(prices[pos]), 1.0)
+    probe["close"] = prices
+    changed_lag, changed_mean = matches(prices, evaluate(probe))
+    lag &= changed_lag
+    mean &= changed_mean
+    if not (lag | mean).any():
+        return
+
+    # Recompute only confirmed operations on the original gap-preserving calendar.
     close = padded.set_index(["date", code])["close"]
     masked = close.mask(close.index.isin(gap_keys))
-    lag = masked.unstack().reindex(sessions.index).shift().set_axis(dates)
-    confirmed = pd.DataFrame(False, index=target.index, columns=target.columns)
-    for key, pos in candidates:
-        value = changed.at[key]
-        if pd.notna(value) and np.isclose(value, probe.iat[pos, col], rtol=rtol, atol=atol):
-            confirmed.at[key] = True
-    if confirmed.to_numpy().any():
-        compare(panel.reindex_like(target).where(confirmed), lag.reindex_like(target).where(confirmed))
+    calendar = masked.unstack().reindex(sessions.index).set_axis(dates)
+    for confirmed, operation in ((lag, "lag"), (mean, "mean")):
+        if confirmed.any():
+            reference = calendar.shift() if operation == "lag" else calendar.rolling(2).mean()
+            mask = np.zeros(target.shape, dtype=bool)
+            mask[rows[confirmed], cols[confirmed]] = True
+            compare(panel.reindex_like(target).where(mask), reference.reindex_like(target).where(mask))
 
 
 def _run_panel_pool_probes(

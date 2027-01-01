@@ -5378,3 +5378,44 @@ def test_reentry_equal_prices_do_not_imply_a_stale_lag():
             return data.pivot(index="date", columns="code", values="close").shift()
 
     assert _run_daily_pool_review(F).causal_passed is True
+
+
+@pytest.mark.parametrize("missing", [(), (10,)])
+def test_reentry_rejects_manual_pool_rolling(missing):
+    class F(ReviewDailyPoolFactor):
+        def calculate_factor(self, data):
+            members = {
+                day: set(self.get_stock_pool_for_date(str(day.date())))
+                for day in data.date.drop_duplicates()
+            }
+            inside = data.loc[
+                [code in members[day] for day, code in zip(data.date, data.code)]
+            ].copy()
+            inside["factor"] = inside.groupby("code")["close"].transform(
+                lambda prices: prices.rolling(2).mean()
+            )
+            return inside.pivot(index="date", columns="code", values="factor")
+
+    result = _run_daily_pool_review(F, missing=missing)
+    assert result.causal_passed is False
+    assert result.failure_reason == "dynamic_pool_reentry_mismatch"
+    sample = result.mismatched_samples[0]
+    assert sample["date"].startswith("2024-01-17" if missing else "2024-01-16")
+    assert sample["reference_value"] is None
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_manual_pool_rolling_preserves_calendar_gaps(flat):
+    class F(ReviewDailyPoolFactor):
+        def _get_raw_data_for_factor(self):
+            raw = super()._get_raw_data_for_factor()
+            return raw.assign(close=10.0) if flat else raw
+
+        def calculate_factor(self, data):
+            close = data.pivot(index="date", columns="code", values="close")
+            members = {day: self.get_stock_pool_for_date(str(day.date())) for day in close.index}
+            mask = pd.DataFrame([close.columns.isin(members[d]) for d in close.index],
+                                index=close.index, columns=close.columns)
+            return close.where(mask).rolling(2, min_periods=1).mean().where(mask)
+
+    assert _run_daily_pool_review(F).causal_passed is True
