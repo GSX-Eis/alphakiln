@@ -1212,6 +1212,21 @@ def test_imported_pause_masks_only_halt_session_nere3773(
     grid = pd.DataFrame({"session_id": days, "raw_close": [10.0, 10.0, 10.0]})
     calendar = SessionCalendar.from_sessions(days, days[0], days[-1])
     with duckdb.connect(str(db), read_only=True) as conn:
+        # D7=A: missing RAW daily price limits fail closed.
+        missing_limits_mask = AShareMicrostructure(conn, calendar).tradability_mask(
+            grid, instrument_id="A", exclude_st=False
+        )
+        assert missing_limits_mask.tolist() == [False, False, False]
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(
+            "CREATE TABLE price_data_daily(date DATE, stock_code VARCHAR, "
+            "close DOUBLE, high_limit DOUBLE, low_limit DOUBLE)"
+        )
+        conn.executemany(
+            "INSERT INTO price_data_daily VALUES (?, 'A', 10.0, 11.0, 9.0)",
+            [(d,) for d in days],
+        )
+    with duckdb.connect(str(db), read_only=True) as conn:
         mask = AShareMicrostructure(conn, calendar).tradability_mask(
             grid, instrument_id="A", exclude_st=False
         )
