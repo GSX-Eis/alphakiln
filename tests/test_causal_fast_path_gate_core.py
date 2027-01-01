@@ -3194,3 +3194,35 @@ def test_sparse_event_slot_year_end_at_midnight(tmp_path, bar):
     assert result.causal_passed, result
     assert "event_cutoff:period:2026-01-01T00:00:00+00:00:completed" in result.checks_performed
     assert any(c.startswith("event_cutoff:shock:") and c.endswith(":completed") for c in result.checks_performed)
+
+
+@pytest.mark.parametrize("leak", [True, False])
+def test_sparse_shock_does_not_count_multiday_gaps(leak):
+    days = pd.bdate_range("2024-05-01", periods=21)
+    a, b, c = "000001.XSHE", "000002.XSHE", "000003.XSHE"
+    raw = pd.DataFrame(
+        [(d, s, (500. if s != c and i >= 10 else 100.) * (1.2 if i >= 14 else 1.))
+         for i, d in enumerate(days) for s in (a, b, c) if s == c or not 5 <= i < 10],
+        columns=["date", "code", "close"],
+    )
+
+    class Panel(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close")
+            if leak and days[15] in x.index:
+                x.loc[days[14], c] += x.loc[days[15], c]
+            return x
+
+    f = Panel(None, "shock", "2024-05-01", "2024-05-29",
+              stock_pool=[a, b, c], pit_enabled=False, data_bindings={})
+    r = verify_factor_causality(f, use_cache=False, seed=42)
+    assert "event_cutoff:shock:2024-05-21T00:00:00:completed" in r.checks_performed
+    if leak:
+        assert (r.causal_passed, r.failure_reason) == (False, "lookahead_truncation_mismatch")
+    else:
+        assert r.causal_passed and r.failure_reason is None

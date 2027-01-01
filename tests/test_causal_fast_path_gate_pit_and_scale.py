@@ -3532,3 +3532,43 @@ def test_sparse_event_no_price_and_active_budget():
     assert cg._sparse_events(raw, raw.date, days[:-1], "factor", [], [], days[:-1]) == {}
     selected = [*days[3:8], days[-2]]
     assert cg._supplement_active_cutoffs(selected, days[2:-1], [], [], 3, np.random.default_rng(0)) == selected
+
+
+@pytest.mark.parametrize("gap_index", [1, 18])
+def test_bar_gap_pin_does_not_displace_default_random_cutoff(gap_index):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    active = list(pd.bdate_range("2024-05-01", periods=20))
+    gap = active[gap_index]
+    events = dict(pool=active[3], ex=active[7], period=active[10], shock=active[14])
+    rng = np.random.default_rng(0)
+    pool, period = [events["pool"]], [events["period"]]
+    priority = cg._build_truncation_priority(active, primary=pool, secondary=[gap], period=period)
+    initial = cg._initial_truncations(active, 3, rng, [gap, *priority])
+    draw, = set(initial) - {gap, active[-1]}
+    base = cg._supplement_active_cutoffs(initial, active, [], period, 3, rng,
+                                        preserve_priority=[*pool, gap, *period],
+                                        pinned_cutoffs=(gap,))
+    final = cg._cover_events({}, base, events, active, pinned=gap, gaps=[gap])
+    assert set(final) == {draw, active[-1], *events.values()}
+    first = cg._bar_pre_eval(initial, [gap])
+    assert first == draw
+    actual = cg._cover_events({}, base, events, active, pinned=first, gaps=[gap])
+    assert cg._including_pre_eval(actual, first, replay=False) == final
+
+
+@pytest.mark.parametrize("freq, last", [("h", "23:00"), ("30min", "23:30")])
+def test_midnight_bar_period_keeps_natural_month_end_pit_anchor(freq, last):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    cuts = pd.date_range("2025-12-29 01:00", "2026-01-08", freq=freq, tz="UTC").tolist()
+    times = pd.Series(cuts)
+    clock = pd.DataFrame({"session_id": (times - pd.Timedelta(seconds=1)).dt.strftime("%Y-%m-%d")})
+    periods = cg._bar_period_cutoffs(clock, times, cuts)
+    assert periods[0] == pd.Timestamp("2026-01-01 00:00", tz="UTC")
+    active = cuts[:-1]
+    trunc = [cuts[25], periods[0], cuts[-2]]
+    points = cg._build_interior_pit_pts([], periods, active[len(active) // 2],
+                                       trunc, n_pit_samples=5, active=active)
+    assert len(points) == 5
+    assert pd.Timestamp(f"2025-12-31 {last}", tz="UTC") in points

@@ -1638,7 +1638,11 @@ def _sparse_events(
         if not ex.empty:
             events["ex"] = ex.iloc[0]
     if price:
-        ret = daily[price].div(previous[price].shift()).sub(1).abs()
+        # A previous observation can precede a suspension by several sessions.
+        session = pd.Series(closes.index.get_indexer(daily.day), index=daily.index)
+        adjacent = session.groupby(daily.symbol, sort=False).diff().eq(1)
+        prior = previous[price].shift()
+        ret = daily[price].div(prior.where(adjacent & np.isfinite(prior))).sub(1).abs()
         scores = ret.where(np.isfinite(ret)).groupby(daily.day, sort=False).median()
         scores = scores.loc[(scores > 0) & closes.reindex(scores.index).isin(eligible)]
         if not scores.empty:
@@ -2373,6 +2377,9 @@ def _build_interior_pit_pts(
         fallback = [ts for ts in trunc_cutoffs if ts in valid] + active[:limit]
     # PIT scale probes must still catch branches on pit_as_of.is_month_end
     # when the trading year/quarter ends before the calendar month does.
+    if active and any(ts.is_month_start for ts in periods) and not any(ts.is_month_end for ts in periods):
+        # Session close may be stamped after midnight on the first of the month.
+        periods = [*[ts for ts in _find_period_boundary_cutoffs(active) if ts.is_month_end], *periods]
     periods = sorted(periods, key=lambda ts: not ts.is_month_end)
     midpoint = [active_tau] if active_tau is not None else []
     # Keep sparse probes for mismatch detection even if they have no finite pairs.
@@ -3193,6 +3200,14 @@ def _including_pre_eval(
     return [first, *cutoffs] if first is not None and (replay or first not in cutoffs) else cutoffs
 
 
+def _bar_pre_eval(selected: list[pd.Timestamp], gaps: list[pd.Timestamp]) -> pd.Timestamp | None:
+    # Pin the draw before rebalancing. A separate gap may not fit alongside four events.
+    if len(selected) == 3 and gaps and gaps[0] in selected[:-1]:
+        draw, = set(selected) - {gaps[0], selected[-1]}
+        return draw
+    return selected[0] if selected else None
+
+
 def _cover_events(
     state: dict[str, Any], cutoffs: list[pd.Timestamp], events: dict[str, pd.Timestamp],
     active: list[pd.Timestamp], *,
@@ -3208,8 +3223,10 @@ def _cover_events(
     structural = [*gaps[:1], events.get("pool"), events.get("period")]
     anchor = next((ts for ts in structural if ts in cutoffs and ts != tail), None)
     draw = next((ts for ts in cutoffs if ts != tail and ts != anchor and (ts in active or ts == pinned)), None)
-    required = list(dict.fromkeys([tail, *events.values(), *_pin_comparable_prefix(pinned, active)]))
-    for ts in (draw, *gaps[:1]):
+    if gaps and pinned in cutoffs and pinned != gaps[0]:
+        draw = pinned
+    required = list(dict.fromkeys([tail, *events.values()]))
+    for ts in (draw, *_pin_comparable_prefix(pinned, active), *gaps[:1]):
         if ts in cutoffs and ts not in required and len(required) < 6:
             required.append(ts)
     budget = max(len(cutoffs), len(required))
@@ -3757,7 +3774,7 @@ def _verify_slot_factor(
             obs_interior, primary=pool_b_cutoffs, secondary=b_cutoffs, period=p_cutoffs,
         )
         selected = _initial_truncations(obs_interior, n_truncations, rng, priority=[*b_cutoffs[:1], *priority])
-        return obs_cutoffs, obs_interior, b_cutoffs, pool_b_cutoffs, p_cutoffs, priority, selected
+        return obs_cutoffs, obs_interior, b_cutoffs, pool_b_cutoffs, p_cutoffs, selected
 
     pre_grid = pristine_full_grid if bar_grid else prefetch["raw_unadjusted_grid"]
     cutoffs: list[pd.Timestamp] = []
@@ -3765,7 +3782,6 @@ def _verify_slot_factor(
     boundary_cutoffs: list[pd.Timestamp] = []
     pool_boundary_cutoffs: list[pd.Timestamp] = []
     period_cutoffs: list[pd.Timestamp] = []
-    trunc_priority: list[pd.Timestamp] = []
     pre_trunc_cutoffs: list[pd.Timestamp] | None = None
     pre_tau_0: pd.Timestamp | None = None
     trunc_0_df: pd.DataFrame | None = None
@@ -3775,9 +3791,9 @@ def _verify_slot_factor(
         resolved = _resolve_slot_cutoffs(pre_grid)
         if resolved is None:
             return _insufficient_observed_rejection()
-        cutoffs, interior, boundary_cutoffs, pool_boundary_cutoffs, period_cutoffs, trunc_priority, pre_trunc_cutoffs = resolved
-        if pre_trunc_cutoffs:
-            pre_tau_0 = pre_trunc_cutoffs[0]
+        cutoffs, interior, boundary_cutoffs, pool_boundary_cutoffs, period_cutoffs, pre_trunc_cutoffs = resolved
+        pre_tau_0 = _bar_pre_eval(pre_trunc_cutoffs, boundary_cutoffs)
+        if pre_tau_0 is not None:
             sub_clock_0 = clock.loc[clock[_AVAILABLE].le(pre_tau_0)].copy()
             trunc_0_df = _eval_slot_trunc_clock(factor, runner_fn, sub_clock_0)
 
@@ -3789,7 +3805,7 @@ def _verify_slot_factor(
         resolved = _resolve_slot_cutoffs(full_grid)
         if resolved is None:
             return _insufficient_observed_rejection()
-        cutoffs, interior, boundary_cutoffs, pool_boundary_cutoffs, period_cutoffs, trunc_priority, trunc_cutoffs = resolved
+        cutoffs, interior, boundary_cutoffs, pool_boundary_cutoffs, period_cutoffs, trunc_cutoffs = resolved
     else:
         trunc_cutoffs = pre_trunc_cutoffs
     extra_probe_tau: pd.Timestamp | None = None
@@ -3830,7 +3846,11 @@ def _verify_slot_factor(
                     extra_probe_tau = output_active[len(output_active) // 2]
                 elif active_interior:
                     extra_probe_tau = active_interior[len(active_interior) // 2]
-    pit_cutoffs = _select_cutoffs(cutoffs, n_pit_samples, rng, priority=trunc_priority)
+    pit_periods = _find_period_boundary_cutoffs(interior, cutoffs)
+    pit_priority = _build_truncation_priority(
+        interior, primary=pool_boundary_cutoffs, secondary=boundary_cutoffs, period=pit_periods,
+    )
+    pit_cutoffs = _select_cutoffs(cutoffs, n_pit_samples, rng, priority=pit_priority)
 
     checks: list[str] = ["random_time_truncation"]
     _run_slot_truncation_checks(
@@ -3917,7 +3937,7 @@ def _verify_slot_factor(
     elif has_dyn_panel:
         pit_cutoffs, pit_candidates, pit_split_cutoffs, raw_avail = _run_slot_dynamic_pit_probes(
             factor, clock, full_clock, full_df, runner_fn, prefetch, eval_dyn_panel_single, eval_dyn_pit_point,
-            cutoffs=cutoffs, interior=interior, period_cutoffs=period_cutoffs, trunc_cutoffs=trunc_cutoffs,
+            cutoffs=cutoffs, interior=interior, period_cutoffs=pit_periods, trunc_cutoffs=trunc_cutoffs,
             max_cutoff=max_cutoff, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
             n_pit_samples=n_pit_samples, rng=rng, pit_slot_cache=pit_slot_cache,
             state=state, checks=checks, rtol=rtol, atol=atol, extra_probe_tau=extra_probe_tau,
@@ -4480,7 +4500,7 @@ def _run_dynamic_bar_truncation_checks(
             sub_out = sub_raw.merge(sub_out, on=_BAR_KEYS, how="left", validate="one_to_one")
         return sub_raw, sub_out
 
-    first_tau = trunc_cutoffs[0] if trunc_cutoffs else None
+    first_tau = _bar_pre_eval(trunc_cutoffs, bar_ctx["gap_cutoffs"])
     sub_pair_0 = _eval_bar_trunc(first_tau) if first_tau is not None else None
     if pit_enabled:
         assert fixed_full_in is not None
@@ -5835,7 +5855,7 @@ def _verify_dynamic_bar_grid_factor(
         factor, bar_ctx, full_df, fixed_full_in, fixed_full_bars, fixed_times,
         _eval_bar_win, eval_bar_trunc, bar_factor_frame,
         pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
-        period_bar_cutoffs=period_bar_cutoffs, trunc_cutoffs=trunc_cutoffs,
+        period_bar_cutoffs=_find_period_boundary_cutoffs(interior, cutoffs), trunc_cutoffs=trunc_cutoffs,
         n_pit_samples=n_pit_samples, rng=rng, bar_pit_cache=bar_pit_cache,
         state=state, checks=checks, rtol=rtol, atol=atol,
     )
