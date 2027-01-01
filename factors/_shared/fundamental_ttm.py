@@ -177,11 +177,6 @@ def _eval_period_operation(valid_values: dict[_PeriodKey, float], latest: _Perio
 class _PitScanState:
     """Per-instrument O(P) incremental state with O(1) scalar frontier and lazy max-heap fallback on NaN rollback."""
 
-    __slots__ = (
-        'operation', 'valid_values', 'latest_rev', 'latest', 'latest_dirty', 'max_heap', 'in_heap',
-        'sq_cache', 'yoy_cache', 'ttm_cache',
-    )
-
     def __init__(self, operation: str) -> None:
         self.operation = operation
         self.valid_values: dict[_PeriodKey, float] = {}

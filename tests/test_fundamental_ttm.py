@@ -642,3 +642,27 @@ def test_c6_same_cutoff_latest_nan_followed_by_older_period_and_multi_fallback(o
     got = _assert_matches_reference(events, cutoffs, value_col='net_profit', operation=operation)
     if operation == 'cumulative':
         assert got.to_list() == pytest.approx([60.0, 30.0, 12.0, 70.0, 90.0])
+
+
+# ---------------------------------------------------------------------------
+# Causal Gate Cache Fingerprinting Regression Guard (NERE-3867)
+# ---------------------------------------------------------------------------
+def test_module_globals_deterministically_fingerprintable_for_causal_gate_cache() -> None:
+    """NERE-3867: all non-dunder globals in fundamental_ttm (incl. _PitScanState) must fingerprint deterministically."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+    from factors._shared import fundamental_ttm as mod
+
+    non_dunder = {
+        name: value
+        for name, value in vars(mod).items()
+        if name == '__getattr__' or not (name.startswith('__') and name.endswith('__'))
+    }
+    assert '_PitScanState' in non_dunder
+
+    fp_first = cgc._LiveFingerprinter(None, {})
+    fp_second = cgc._LiveFingerprinter(None, {})
+    fingerprints_first = {name: fp_first.fingerprint(value) for name, value in non_dunder.items()}
+    fingerprints_second = {name: fp_second.fingerprint(value) for name, value in non_dunder.items()}
+
+    assert fingerprints_first == fingerprints_second
+    assert fingerprints_first['_PitScanState'][0] == 'local_type'
