@@ -304,8 +304,16 @@ def test_run_one_equal_weight_strips_short_plugin_and_overlays_contract(
     assert ew_top["allow_short"] is False
     assert ew_top["selection_quality"] == {"enabled": False}
     assert "score_decay" not in ew_top
-    for stripped_key in benchmark_suite._EW_BENCHMARK_STRIPPED_TOP_KEYS:
-        assert stripped_key not in ew_top
+    expected_stripped_top_keys = {
+        "strict_max_actual_holdings",
+        "banding",
+        "tranches",
+        "weighting",
+        "partial_rebalance",
+        "liquidity_cap",
+        "risk_overlay",
+    }
+    assert expected_stripped_top_keys.isdisjoint(ew_top)
     assert "liquidity_cap" not in ew_cfg
     if expected_plugin is None:
         assert "strategy_plugin" not in ew_top
