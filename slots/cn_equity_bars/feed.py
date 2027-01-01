@@ -17,8 +17,8 @@ from utils.session_calendar import SessionCalendar
 from utils.time_axis import Frequency
 
 from .native_schema import (
-    AUX_PRICE_COLS, BAR_KEYS, BAR_TABLES, MissingNativeFieldError, NATIVE_FACTOR_INVALID,
-    NativeSchemaError, PROVIDER_KIND, TIMEZONE, assert_single_ref_date, assert_unique_join_keys,
+    AUX_PRICE_COLS, BAR_KEYS, BAR_TABLES, MissingNativeFieldError,
+    PROVIDER_KIND, TIMEZONE, assert_single_ref_date, assert_unique_join_keys,
     finite_ohlc_mask, halted_placeholder_mask, invalid_factor_mask, require_native_table,
     trade_date_sql_expr, utc_to_local_trade_date, validate_observed_factors,
 )
@@ -172,10 +172,9 @@ class CnEquityBarFeed:
                 weekly_placeholder = candidate & pd.Series(keys.isin(full_halts), index=result.index, dtype=bool)
             else:
                 weekly_placeholder = pd.Series(False, index=result.index, dtype=bool)
-        allow_halted = frequency.canonical == '5min' or (weekly_placeholder is not None and bool(weekly_placeholder.any()))
         validate_observed_factors(
             result,
-            allow_halted_placeholders=allow_halted,
+            allow_halted_placeholders=frequency.canonical == '5min' or weekly_placeholder is not None,
             halted_placeholder_rows=weekly_placeholder,
         )
         if frequency.canonical == '5min':
@@ -187,9 +186,7 @@ class CnEquityBarFeed:
                 result.loc[weekly_placeholder, ['volume', 'money']] = 0.0
                 result.loc[weekly_placeholder, 'paused'] = 1.0
                 result.loc[weekly_placeholder, 'is_complete'] = False
-                no_factor = weekly_placeholder & invalid_factor_mask(result['factor'])
-                if no_factor.any():
-                    result.loc[no_factor, list(AUX_PRICE_COLS)] = np.nan
+                result.loc[weekly_placeholder, list(AUX_PRICE_COLS)] = np.nan
             _finalize_weekly_completeness(result)
         result.attrs.update(sources=[table, 'equity_adjustment_factors_1d', 'equity_daily_limits_and_halt'], calendar_id=self.calendar.calendar_id, calendar_hash=self.calendar.calendar_hash)
         return result
@@ -221,6 +218,9 @@ class CnEquityBarFeed:
 
     def _adjust_weekly(self, raw: pd.DataFrame, ids: list[str], as_of: pd.Timestamp) -> pd.DataFrame:
         week_days, halted_days, full_halts = self._weekly_halt_context(raw, ids)
+        keys = pd.MultiIndex.from_frame(raw[['instrument_id', 'session_id']])
+        halted = pd.Series(keys.isin(full_halts), index=raw.index)
+        validate_observed_factors(raw, allow_halted_placeholders=True, halted_placeholder_rows=halted)
         day_to_week = {pd.Timestamp(d).date(): sid for sid, days in week_days.items() for d in days}
         if not day_to_week:
             return _finalize_weekly_completeness(self._adjust_pit_frame(raw))
@@ -238,17 +238,13 @@ class CnEquityBarFeed:
             out['is_complete'] = out['is_complete'].eq(True).to_numpy(dtype=bool, na_value=False)
         else:
             out['is_complete'] = True
-        keys = pd.MultiIndex.from_frame(out[['instrument_id', 'session_id']])
-        out['_full_week_halt'] = keys.isin(full_halts)
-        halted = out['_full_week_halt']
+        out['_full_week_halt'] = halted
         # Synthetic zeros would count as observations and require a PIT factor.
         out.loc[halted, ['open', 'high', 'low', 'close', 'volume', 'money']] = np.nan
         out.loc[halted, 'paused'] = 1.0
         out.loc[halted, 'is_complete'] = False
         if active_split_pairs:
             active_split_mask = keys.isin(active_split_pairs)
-            if invalid_factor_mask(out.loc[active_split_mask, 'factor']).any():
-                raise NativeSchemaError(NATIVE_FACTOR_INVALID, 'Weekly split reaggregation requires valid positive anchor factor')
             split_ids = sorted({inst for inst, _ in active_split_pairs})
             wk_open_utc = min(
                 self.calendar.session_on(week_days[sid][0]).segments[0][0]
@@ -319,13 +315,10 @@ class CnEquityBarFeed:
         work.attrs = {}
         if allow_halted_placeholders and 'factor' in work.columns:
             if halted_placeholder_rows is None:
-                placeholder_mask = halted_placeholder_mask(work)
+                mask = halted_placeholder_mask(work) & invalid_factor_mask(work['factor'])
             else:
-                placeholder_mask = (
-                    halted_placeholder_rows.reindex(work.index, fill_value=False).astype(bool)
-                    & halted_placeholder_mask(work, allow_zero_volume=True)
-                )
-            mask = placeholder_mask & invalid_factor_mask(work['factor'])
+                # Weekly auxiliary quotes must never supply a PIT anchor.
+                mask = halted_placeholder_rows
             if mask.any():
                 limit_cols = [c for c in AUX_PRICE_COLS if c in work.columns]
                 if limit_cols:

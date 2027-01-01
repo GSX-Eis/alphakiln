@@ -267,7 +267,12 @@ def validate_observed_factors(
     if 'factor' not in frame.columns:
         raise NativeSchemaError(NATIVE_FACTOR_INVALID, 'factor column missing from joined bars')
     has_obs_cols = any(c in frame.columns for c in (*_CORE_BAR_COLS, *AUX_PRICE_COLS, 'money'))
-    if not has_obs_cols:
+    if allow_halted_placeholders and halted_placeholder_rows is not None:
+        # Every weekly coordinate needs a factor unless the entire week is
+        # confirmed halted and the original bar has no trade observations.
+        exempt = halted_placeholder_rows.reindex(frame.index, fill_value=False).astype(bool)
+        observed = ~(exempt & halted_placeholder_mask(frame, allow_zero_volume=True))
+    elif not has_obs_cols:
         observed = pd.Series(True, index=frame.index, dtype=bool)
     else:
         observed = _core_observed_mask(frame)
@@ -275,14 +280,7 @@ def validate_observed_factors(
         if aux_cols:
             observed = observed | frame[aux_cols].notna().any(axis=1)
         if allow_halted_placeholders:
-            if halted_placeholder_rows is None:
-                exempt = halted_placeholder_mask(frame)
-            else:
-                exempt = (
-                    halted_placeholder_rows.reindex(frame.index, fill_value=False).astype(bool)
-                    & halted_placeholder_mask(frame, allow_zero_volume=True)
-                )
-            observed = observed & ~exempt
+            observed = observed & ~halted_placeholder_mask(frame)
     if observed.any() and invalid_factor_mask(frame.loc[observed, 'factor']).any():
         raise NativeSchemaError(NATIVE_FACTOR_INVALID, 'Observed bars contain NULL/non-finite/non-positive factor')
 

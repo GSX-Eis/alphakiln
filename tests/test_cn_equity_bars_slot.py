@@ -6848,15 +6848,16 @@ def test_nere3884_weekly_unconfirmed_halt_nan_ohlc_marks_incomplete(
 
 
 @pytest.mark.parametrize(
-    ("pre_close_val", "vol_val", "drop_daily"),
+    ("pre_close_val", "vol_val", "drop_daily", "limits"),
     [
-        pytest.param(None, None, False, id="limits_only_vol_null"),
-        pytest.param(10.0, None, False, id="pre_close_vol_null"),
-        pytest.param(10.0, 0.0, True, id="pre_close_vol_zero_split_no_1d"),
+        pytest.param(None, None, False, False, id="no_aux_vol_null"),
+        pytest.param(None, None, False, True, id="limits_only_vol_null"),
+        pytest.param(10.0, None, False, True, id="pre_close_vol_null"),
+        pytest.param(10.0, 0.0, True, True, id="pre_close_vol_zero_split_no_1d"),
     ],
 )
 def test_nere3884_weekly_full_halt_aux_prices_and_partial_halt_fail_closed(
-    base_mini_db: Path, base_calendar, tmp_path: Path, pre_close_val: float | None, vol_val: float | None, drop_daily: bool,
+    base_mini_db: Path, base_calendar, tmp_path: Path, pre_close_val: float | None, vol_val: float | None, drop_daily: bool, limits: bool,
 ) -> None:
     """NERE-3884 (#29 / P2-4->P1 + split full_halts deduction): 5/5 full halt isolates aux prices; 4/5 or traded price fails closed."""
     inst = "000001.XSHE"
@@ -6871,9 +6872,9 @@ def test_nere3884_weekly_full_halt_aux_prices_and_partial_halt_fail_closed(
             [vol_val, inst],
         )
         conn.execute(
-            "UPDATE equity_daily_limits_and_halt SET paused=TRUE, pre_close=?, high_limit=11.0, low_limit=9.0 "
+            "UPDATE equity_daily_limits_and_halt SET paused=TRUE, pre_close=?, high_limit=?, low_limit=? "
             "WHERE instrument_id=? AND trade_date BETWEEN DATE '2026-01-12' AND DATE '2026-01-16'",
-            [pre_close_val, inst],
+            [pre_close_val, 11.0 if limits else None, 9.0 if limits else None, inst],
         )
         if drop_daily:
             # Intra-week factor change + missing anchor factor + dropped 1d table must not query market_bars_1d for full_halts.
@@ -6916,7 +6917,9 @@ def test_nere3884_weekly_full_halt_aux_prices_and_partial_halt_fail_closed(
             feed.read_execution_bars([inst], "1w", start_utc=start, end_utc=end)
         with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
             feed.read_signal_bars([inst], "1w", start_utc=start, end_utc=end, as_of_utc=end)
-        partial_replay = raw_exec.assign(frequency="1w", pre_close=10.0, high_limit=11.0, low_limit=9.0, factor=np.nan)
+        partial_replay = raw_exec.assign(volume=vol_val if vol_val is not None else np.nan)
+        if limits:
+            partial_replay = partial_replay.assign(pre_close=10.0, high_limit=11.0, low_limit=9.0)
         with pytest.raises((ValueError, NativeSchemaError), match=f"pit_factor_missing_or_invalid|{NATIVE_FACTOR_INVALID}"):
             feed.adjust_signal_bars(partial_replay, as_of_utc=end)
         conn.execute("ROLLBACK")
@@ -6930,6 +6933,8 @@ def test_nere3884_weekly_full_halt_aux_prices_and_partial_halt_fail_closed(
             feed.read_execution_bars([inst], "1w", start_utc=start, end_utc=end)
         with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
             feed.read_signal_bars([inst], "1w", start_utc=start, end_utc=end, as_of_utc=end)
+        with pytest.raises(NativeSchemaError, match=NATIVE_FACTOR_INVALID):
+            feed.adjust_signal_bars(raw_exec.assign(close=10.0, volume=5000.0), as_of_utc=end)
 
 
 @pytest.mark.parametrize("scale_k", [0.05, 3.7, 50.0])
@@ -6976,3 +6981,30 @@ def test_nere3884_weekly_prefix_and_scale_invariance(
         assert both_after.loc[1, "volume"] == 0.0 and pd.isna(both_after.loc[1, "pre_close"])
 
 
+@pytest.mark.parametrize('volume', [None, 0.0])
+def test_nere3884_weekly_halt_pre_close_does_not_anchor_pit(base_mini_db, tmp_path, volume):
+    inst = '000001.XSHE'
+    start, cutoff = map(pd.Timestamp, ('2026-01-05 00:00Z', '2026-01-16 07:00Z'))
+    db = _clone_db(base_mini_db, tmp_path / 'halt_anchor.duckdb')
+    with duckdb.connect(str(db)) as conn:
+        week = " WHERE instrument_id=? AND trade_date BETWEEN '2026-01-12' AND '2026-01-16'"
+        conn.execute('UPDATE equity_daily_limits_and_halt SET paused=TRUE,pre_close=NULL,'
+                     'high_limit=NULL,low_limit=NULL' + week, [inst])
+        for col in ('open', 'high', 'low', 'close', 'volume'):
+            conn.execute(f'ALTER TABLE market_bars_1w ALTER COLUMN {col} DROP NOT NULL')
+        conn.execute('UPDATE market_bars_1w SET open=NULL,high=NULL,low=NULL,close=NULL,'
+                     "volume=?,money=0 WHERE instrument_id=? AND timestamp_utc>=TIMESTAMPTZ '2026-01-12 00:00:00+00'", [volume, inst])
+        feed = build_cn_equity_bars(conn).bar_feed
+        kw = dict(start_utc=start, end_utc=cutoff)
+        before = feed.read_signal_bars([inst], '1w', as_of_utc=cutoff, **kw)
+        conn.execute('UPDATE equity_daily_limits_and_halt SET pre_close=10' + week, [inst])
+        signal = feed.read_signal_bars([inst], '1w', as_of_utc=cutoff, **kw)
+        raw = feed.read_execution_bars([inst], '1w', **kw)
+        replay = feed.adjust_signal_bars(raw, as_of_utc=cutoff)
+        pd.testing.assert_frame_equal(signal, before)
+        pd.testing.assert_frame_equal(replay, before)
+        assert raw['factor'].tolist() == [1.0, 2.0]
+        assert pd.isna(raw.iloc[-1]['pre_close'])
+        assert signal.loc[0, 'close'] == 20 and signal.loc[0, 'volume'] == 5000
+        raw.loc[1, ['pre_close', 'high_limit', 'low_limit']] = [10., 11., 9.]
+        pd.testing.assert_frame_equal(feed.adjust_signal_bars(raw, as_of_utc=cutoff), before)
